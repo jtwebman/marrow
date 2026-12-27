@@ -1,0 +1,450 @@
+namespace are
+
+/// Longer patterns are too complex.
+priv const MAX_PATTERN: u64 = 1 << 20
+/// How many ranges of characters all the sets of a pattern may have together.
+priv const MAX_RANGES: u64 = 1 << 20
+/// How many times at most something may repeat, unless there's no limit.
+priv const MAX_REPEAT: u32 = 255
+priv const FOREVER: u32 = 256
+
+/// What a quantifier wants, if it says.
+@derive(Copy, Eq)
+enum Wants { Neither, More, Less }
+
+fn Wants.of(greedy: bool) -> Wants { if greedy { .More } else { .Less } }
+
+@derive(Copy)
+priv enum Node {
+    /// Matches the empty string: a comment, or something with `{0}`.
+    Nothing
+    /// A place in `Ast.sets`.
+    Set(u32)
+    If(If)
+    Ref(u32)
+    /// Its children are in `Ast.kids`. One child is no choice at all.
+    Either { from: u32, count: u32 }
+    Sequence { from: u32, count: u32 }
+    /// `capture` is 0 if it doesn't capture.
+    Group { body: u32, capture: u32 }
+    Repeat { of: u32, least: u32, most: u32, wants: Wants }
+}
+
+@derive(Copy)
+priv struct Look { body: u32, ahead: bool, wanted: bool }
+
+/// A pattern as it was written. Children come before their parents.
+priv struct Ast {
+    nodes: Vec<Node>
+    kids: Vec<u32>
+    root: u32 = 0
+    looks: Vec<Look>
+    /// Sets of characters, each in order and without overlaps.
+    sets: Vec<Vec<Range>>
+    ranges: u64 = 0
+    captures: u32 = 0
+    /// The group that each capture stands for, once it's closed.
+    groups: Vec<u32>
+    has_refs: bool = false
+    flags: Flags
+    /// Sets that conditions need, if there are any such conditions.
+    newline: Option<u32> = .None
+    word: Option<u32> = .None
+}
+
+/// Parentheses that are still open.
+priv struct Level {
+    open: Open
+    branches: Vec<u32> = []
+    items: Vec<u32> = []
+}
+
+@derive(Copy)
+priv enum Open { Whole, Group { capture: u32 }, Look { ahead: bool, wanted: bool } }
+
+priv struct Parser {
+    lex: Lexer
+    ast: Ast
+    /// Sets for single characters and for classes, which would otherwise be made again each time.
+    known: std.BTreeMap<u32, u32>
+    /// How many lookarounds we're in. Nothing captures in there.
+    looking: u32 = 0
+}
+
+priv fn parse(pattern: str, flags: Flags) -> Ast fails { Fault } {
+    let lex = Lexer.new(pattern, flags)?
+    let p = Parser {
+        ast: Ast { nodes: [], kids: [], looks: [], sets: [], groups: [], flags: lex.flags }
+        lex: move lex
+        known: std.BTreeMap.new<u32, u32>()
+    }
+    let levels: Vec<Level> = [Level { open: .Whole }]
+    loop {
+        let top = levels.len() - 1
+        match p.lex.now {
+            .End => {
+                if top > 0 { fail .Parentheses }
+                break
+            }
+            .Bar => {
+                let items = std.mem.take(mut levels[top].items)
+                let branch = p.sequence(move items)?
+                levels[top].branches.push(branch)
+                p.lex.advance()?
+            }
+            .Open { captures } => {
+                let capture: u32 = if captures && p.looking == 0 { p.new_capture() } else { 0 }
+                levels.push(Level { open: .Group { capture } })
+                p.lex.advance()?
+            }
+            .OpenLook { ahead, wanted } => {
+                p.looking += 1
+                levels.push(Level { open: .Look { ahead, wanted } })
+                p.lex.advance()?
+            }
+            .Close => {
+                if top == 0 {
+                    if p.lex.flags.advanced || !p.lex.flags.extended { fail .Parentheses }
+                    // A plain extended pattern may close what it never opened.
+                    p.lex.now = .Char(')')
+                    continue
+                }
+                let .Some(level) = levels.try_pop() else { fail .Parentheses }
+                let item = p.close(move level)?
+                levels[top - 1].items.push(item)
+            }
+            _ => {
+                let item = p.simple()?
+                levels[top].items.push(item)
+            }
+        }
+    }
+    let .Some(last) = levels.try_pop() else { fail .Parentheses }
+    p.ast.root = p.body(last.branches, last.items)?
+    let ast = move p.ast
+    ast.flags = p.lex.flags
+    ast.has_refs = p.lex.has_refs
+    ast.captures = p.lex.captures
+    ast
+}
+
+priv fn Parser.new_capture(mut p: Parser) -> u32 {
+    p.lex.captures += 1
+    p.ast.groups.push(0)
+    p.lex.captures
+}
+
+priv fn Ast.add(mut a: Ast, n: Node) -> u32 fails { Fault } {
+    a.nodes.push(n)
+    (a.nodes.len() - 1).to_u32()
+}
+
+priv fn Ast.add_kids(mut a: Ast, kids: [u32]) -> u32 {
+    let from = a.kids.len().to_u32()
+    for k in kids { a.kids.push(k) }
+    from
+}
+
+priv fn Ast.add_set(mut a: Ast, move set: Vec<Range>) -> u32 fails { Fault } {
+    a.ranges += set.len() + 1
+    if a.ranges > MAX_RANGES { fail .TooComplex }
+    a.sets.push(move set)
+    (a.sets.len() - 1).to_u32()
+}
+
+priv fn Parser.sequence(mut p: Parser, move items: Vec<u32>) -> u32 fails { Fault } {
+    let from = p.ast.add_kids(items)
+    p.ast.add(.Sequence { from, count: items.len().to_u32() })?
+}
+
+/// All the branches between two parentheses, with `items` as the last one.
+priv fn Parser.body(mut p: Parser, branches: [u32], items: [u32]) -> u32 fails { Fault } {
+    let last = p.sequence(items.to_vec())?
+    if branches.len() == 0 { return last }
+    let from = p.ast.add_kids(branches)
+    p.ast.kids.push(last)
+    p.ast.add(.Either { from, count: branches.len().to_u32() + 1 })?
+}
+
+priv fn Parser.close(mut p: Parser, move level: Level) -> u32 fails { Fault } {
+    let body = p.body(level.branches, level.items)?
+    p.lex.advance()?
+    match level.open {
+        .Look { ahead, wanted } => {
+            p.looking -= 1
+            let cond = p.look(body, ahead, wanted)
+            return p.condition(cond)?
+        }
+        .Group { capture } => {
+            let group = p.ast.add(.Group { body, capture })?
+            // References to it may follow right in its own quantifier's branch, so it's known before that's read.
+            if capture > 0 { p.ast.groups[capture.to_u64() - 1] = group + 1 }
+            p.quantified(group)?
+        }
+        .Whole => fail .Parentheses
+    }
+}
+
+/// `(?=[a-z])` and the like only ask about one character, which is quicker to answer than a pattern.
+priv fn Parser.look(mut p: Parser, body: u32, ahead: bool, wanted: bool) -> If {
+    if p.ast.nodes[body.to_u64()] is .Sequence { from, count: 1 } {
+        if p.ast.nodes[p.ast.kids[from.to_u64()].to_u64()] is .Set(set) {
+            return if ahead { .Next { set, wanted } } else { .Last { set, wanted } }
+        }
+    }
+    p.ast.looks.push(Look { body, ahead, wanted })
+    .Look((p.ast.looks.len() - 1).to_u32())
+}
+
+/// Conditions can't be repeated.
+priv fn Parser.condition(mut p: Parser, cond: If) -> u32 fails { Fault } {
+    if p.lex.now is .Star { .. } | .Plus { .. } | .Maybe { .. } | .OpenBound { fail .Quantifier }
+    if cond is .LineStart | .LineEnd && p.ast.flags.anchor_at_newline && p.ast.newline is .None {
+        let set = p.single('\n')?
+        p.ast.newline = .Some(set)
+    }
+    if cond is .WordStart | .WordEnd | .WordEdge | .NoWordEdge && p.ast.word is .None {
+        let set = p.class(.Word, false)?
+        p.ast.word = .Some(set)
+    }
+    p.ast.add(.If(cond))?
+}
+
+/// An atom without parts that need parsing, or a condition.
+priv fn Parser.simple(mut p: Parser) -> u32 fails { Fault } {
+    let token = p.lex.now
+    let set = match token {
+        .If(cond) => {
+            p.lex.advance()?
+            return p.condition(cond)?
+        }
+        .Star { .. } | .Plus { .. } | .Maybe { .. } | .OpenBound => fail .Quantifier
+        .Char(c) => {
+            p.lex.advance()?
+            p.single(c)?
+        }
+        .Class(c) => {
+            p.lex.advance()?
+            p.class(c, false)?
+        }
+        .NotClass(c) => {
+            p.lex.advance()?
+            p.class(c, true)?
+        }
+        .Any => {
+            p.lex.advance()?
+            p.any()?
+        }
+        .OpenSet { negated } => p.brackets(negated)?
+        .Ref(n) => {
+            if p.looking > 0 || n == 0 || n > p.lex.captures || p.ast.groups[n.to_u64() - 1] == 0 { fail .BackReference }
+            p.lex.advance()?
+            let node = p.ast.add(.Ref(n))?
+            return p.quantified(node)?
+        }
+        _ => fail .BadPattern
+    }
+    let node = p.ast.add(.Set(set))?
+    p.quantified(node)?
+}
+
+priv fn Parser.quantified(mut p: Parser, of: u32) -> u32 fails { Fault } {
+    let (least, most, wants) = match p.lex.now {
+        .Star { greedy } => (0u32, FOREVER, Wants.of(greedy))
+        .Plus { greedy } => (1u32, FOREVER, Wants.of(greedy))
+        .Maybe { greedy } => (0u32, 1u32, Wants.of(greedy))
+        .OpenBound => p.bounds()?
+        _ => { return of }
+    }
+    p.lex.advance()?
+    if most == 0 { return p.ast.add(.Nothing)? }
+    p.ast.add(.Repeat { of, least, most, wants })?
+}
+
+/// Leaves the closing brace to the caller.
+priv fn Parser.bounds(mut p: Parser) -> (u32, u32, Wants) fails { Fault } {
+    p.lex.advance()?
+    let least = p.number()?
+    let most = least
+    let exact = !(p.lex.now is .Comma)
+    if !exact {
+        p.lex.advance()?
+        most = if p.lex.now is .Digit(_) { p.number()? } else { FOREVER }
+        if least > most { fail .Bounds }
+    }
+    if !(p.lex.now is .CloseBound { .. }) { fail .Bounds }
+    let greedy = p.lex.now is .CloseBound { greedy: true }
+    // `x{3}` leaves it to `x` what it prefers, `x{3,3}` doesn't.
+    (least, most, if exact { .Neither } else { Wants.of(greedy) })
+}
+
+/// None at all, as in `\{,3\}`, counts as 0.
+priv fn Parser.number(mut p: Parser) -> u32 fails { Fault } {
+    let n: u32 = 0
+    while n < MAX_REPEAT {
+        if p.lex.now is .Digit(d) {
+            n = n * 10 + d
+            p.lex.advance()?
+        } else {
+            break
+        }
+    }
+    if p.lex.now is .Digit(_) || n > MAX_REPEAT { fail .Bounds }
+    n
+}
+
+// ---- sets of characters ----
+
+/// The single character `c`, with its other case if case doesn't count.
+priv fn Parser.single(mut p: Parser, c: u32) -> u32 fails { Fault } {
+    if p.known.get_cloned(c) is .Some(set) { return set }
+    let set = p.ast.add_set(if p.ast.flags.any_case { either_case(c, p.ast.flags.ascii) } else { [Range { from: c, to: c }] })?
+    p.known.insert(c, set)
+    set
+}
+
+/// Keys above `LAST_CHAR` are for classes.
+priv fn Parser.class(mut p: Parser, class: Class, negated: bool) -> u32 fails { Fault } {
+    let key = LAST_CHAR + 2 + class.number() * 2 + (if negated { 1 } else { 0 })
+    if p.known.get_cloned(key) is .Some(set) { return set }
+    let members = class.members(p.ast.flags.ascii)
+    let set = p.ast.add_set(if negated { complement(members) } else { move members })?
+    p.known.insert(key, set)
+    set
+}
+
+/// Everything but `set`, and but newlines if those stop a match.
+priv fn Parser.outside(p: Parser, set: [Range]) -> Vec<Range> {
+    if !p.ast.flags.stop_at_newline { return complement(set) }
+    let all = set.to_vec()
+    all.push(Range { from: '\n', to: '\n' })
+    complement(normal(move all))
+}
+
+priv fn Parser.any(mut p: Parser) -> u32 fails { Fault } {
+    let key = LAST_CHAR + 1
+    if p.known.get_cloned(key) is .Some(set) { return set }
+    let set = p.ast.add_set(p.outside([]))?
+    p.known.insert(key, set)
+    set
+}
+
+priv fn Parser.brackets(mut p: Parser, negated: bool) -> u32 fails { Fault } {
+    let set: Vec<Range> = []
+    p.lex.advance()?
+    while !(p.lex.now is .CloseSet) {
+        p.part(mut set)?
+        if set.len() > MAX_RANGES { fail .TooComplex }
+    }
+    p.lex.advance()?
+    let tidy = normal(move set)
+    p.ast.add_set(if negated { p.outside(tidy) } else { move tidy })?
+}
+
+/// One member of a set in brackets.
+priv fn Parser.part(mut p: Parser, mut set: Vec<Range>) fails { Fault } {
+    let ascii = p.ast.flags.ascii
+    let start = match p.lex.now {
+        .Dash => fail .Range
+        .Char(c) => {
+            p.lex.advance()?
+            if !(p.lex.now is .Dash) {
+                p.add_single(c, mut set)
+                return
+            }
+            c
+        }
+        .OpenCollate => p.named()?
+        .OpenEqual => {
+            let c = p.named()?
+            p.add_single(c, mut set)
+            return
+        }
+        .OpenClass => {
+            let class = p.class_name()?
+            for r in class.members(ascii) { set.push(r) }
+            return
+        }
+        .Class(c) => {
+            for r in c.members(ascii) { set.push(r) }
+            p.lex.advance()?
+            return
+        }
+        .NotClass(c) => {
+            for r in complement(c.members(ascii)) { set.push(r) }
+            p.lex.advance()?
+            return
+        }
+        _ => fail .BadPattern
+    }
+    let end = start
+    if p.lex.now is .Dash {
+        p.lex.advance()?
+        end = match p.lex.now {
+            .Char(c) => {
+                p.lex.advance()?
+                c
+            }
+            .Dash => {
+                p.lex.advance()?
+                '-'
+            }
+            .OpenCollate => p.named()?
+            _ => fail .Range
+        }
+    }
+    if start > end { fail .Range }
+    let r = Range { from: start, to: end }
+    set.push(r)
+    if p.ast.flags.any_case { add_cases(r, ascii, mut set) }
+}
+
+priv fn Parser.add_single(p: Parser, c: u32, mut set: Vec<Range>) {
+    if p.ast.flags.any_case {
+        for r in either_case(c, p.ast.flags.ascii) { set.push(r) }
+    } else {
+        set.push(Range { from: c, to: c })
+    }
+}
+
+/// The text between `[.` and `.]` or the like.
+priv fn Parser.name(mut p: Parser) -> Vec<u32> fails { Fault } {
+    let name: Vec<u32> = []
+    p.lex.advance()?
+    loop {
+        let c = if p.lex.now is .Char(c) { c } else { break }
+        name.push(c)
+        p.lex.advance()?
+    }
+    p.lex.advance()?
+    name
+}
+
+/// The character that `[.` or `[=` names.
+priv fn Parser.named(mut p: Parser) -> u32 fails { Fault } {
+    let name = p.name()?
+    if name.len() == 1 { return name[0] }
+    let names: [(str, u32)] = NAMES
+    for i in 0..names.len() { if same_text(names[i].0, name) { return names[i].1 } }
+    fail .Collate
+}
+
+priv fn Parser.class_name(mut p: Parser) -> Class fails { Fault } {
+    let name = p.name()?
+    let all: [(str, Class)] = CLASSES
+    for i in 0..all.len() {
+        if same_text(all[i].0, name) {
+            let class = all[i].1
+            // Without case, letters of either case are letters.
+            return if class is .Lower | .Upper && p.ast.flags.any_case { .Alpha } else { class }
+        }
+    }
+    fail .Class
+}
+
+priv fn same_text(text: str, chars: [u32]) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() != chars.len() { return false }
+    for i in 0..chars.len() { if bytes[i].to_u32() != chars[i] { return false } }
+    true
+}
