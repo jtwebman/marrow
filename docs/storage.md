@@ -140,7 +140,7 @@ Some old versions leave work behind when nobody can see them any more: a deleted
 
 ### History (`app.db-history-1`, `-2`, ..)
 
-- **Append-only files of 64 MB,** numbered in order. Each event loop fills its own 1 MB block of the newest file, so writers don't queue for one. Flushed 4 KB sectors are never written again, as in the log.
+- **Append-only files of 64 MB,** numbered in order. Workers share up to 16 blocks of 1 MB to add to, and never more than half of those that fit in memory, so there's always a full one to write out when room is needed. (Each worker used to have its own. Then a few idle ones could hold all the memory for history, and everyone else waited for ever.) Flushed 4 KB sectors are never written again, as in the log.
 - **Cleaning up is deleting a file.** A reader needs everything since it started, so files mostly become free oldest first.
 - **Split by size, not by time:** a busy minute could be gigabytes and a quiet one nothing.
 - **Not copied into the log.** Replaying a change finds the row exactly as it was, so it can save the old version again. That keeps the log small.

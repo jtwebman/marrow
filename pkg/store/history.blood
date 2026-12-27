@@ -4,8 +4,10 @@ namespace store
 /// Block `n` is the `n % 64`th megabyte of file `n / 64`.
 priv const FILE_BLOCKS: u64 = HISTORY_FILE / HISTORY_BLOCK
 priv const NO_BLOCK: u64 = std.u64.MAX
+priv const MOST_LANES: u64 = 16
 
-/// Shared by every thread. Each loop adds to a block of its own, so nobody waits to write.
+/// Shared by every thread. Workers share a few blocks to add to, always fewer than fit in memory, so that a full one can be
+/// written out to make room no matter how many workers there are.
 /// Lock order: the list of blocks, then one block. A leaf may be locked before either.
 pub linear struct History {
     priv path: str
@@ -24,6 +26,7 @@ priv struct Block { priv id: u64, priv bytes: Vec<u8>, priv written: u64 }
 
 priv struct BlockList {
     priv there: Map<u64, BlockInfo>
+    priv lanes: Vec<Lane>
     priv free: Vec<u64>
     /// The next block to hand out.
     priv next: u64
@@ -36,6 +39,10 @@ priv struct BlockList {
 @derive(Copy)
 priv struct OnDisk { priv blocks: u64, priv made: bool }
 
+/// Some workers, and the block they add to.
+@derive(Copy)
+priv struct Lane { priv block: u64, priv workers: u64 }
+
 /// A block someone may still need.
 @derive(Copy)
 priv struct BlockInfo {
@@ -45,15 +52,15 @@ priv struct BlockInfo {
     priv open: u64
     /// Where the log records the end of the last one that finished.
     priv last_end: u64
-    /// Its loop has moved on to another.
+    /// Its lane has moved on to another.
     priv full: bool
 }
 
-/// A loop's own place to add old versions.
+/// Where a worker adds old versions.
 @derive(Copy)
-pub struct HistoryWriter { priv block: u64, priv slot: u64 }
+pub struct HistoryWriter { priv lane: Option<u64>, priv block: u64, priv slot: u64 }
 
-pub fn HistoryWriter.new() -> HistoryWriter { HistoryWriter { block: NO_BLOCK, slot: 0 } }
+pub fn HistoryWriter.new() -> HistoryWriter { HistoryWriter { lane: .None, block: NO_BLOCK, slot: 0 } }
 
 /// `first_file` must be above every file number the database ever used (R18).
 pub fn History.new(path: str, database: u64, slots: u64, first_file: u64) -> History requires slots > 0 && first_file > 0 {
@@ -63,7 +70,8 @@ pub fn History.new(path: str, database: u64, slots: u64, first_file: u64) -> His
         all.push_linear(std.sync.Mutex.new<Block>(Block { id: NO_BLOCK, bytes: [], written: 0 }))
         free.push(slots - 1 - i)
     }
-    let list = BlockList { there: Map.new<u64, BlockInfo>(), free, next: first_file * FILE_BLOCKS, files: Map.new<u64, OnDisk>(), leftover: [] }
+    let lanes = Vec.filled<Lane>(std.num.clamp(slots / 2, 1, MOST_LANES), Lane { block: NO_BLOCK, workers: 0 })
+    let list = BlockList { there: Map.new<u64, BlockInfo>(), lanes, free, next: first_file * FILE_BLOCKS, files: Map.new<u64, OnDisk>(), leftover: [] }
     History {
         path: path.clone(), database, slots: move all, list: std.sync.Mutex.new<BlockList>(move list), gate: std.sync.Semaphore.new(1)
         safe: std.sync.Atomic.new<u64>(0), stopped: std.sync.Atomic.new<u64>(0)
@@ -110,51 +118,75 @@ pub fn History.top_file(h: History) -> u64 { h.list.with { mut l => (l.next - 1)
 /// Adds a record and says where it is, or nothing if no memory is free. `blocks` are the ones its transaction has used.
 pub fn History.add(h: History, mut w: HistoryWriter, mut record: Vec<u8>, mut blocks: Vec<u64>) -> Option<row.Past>
     requires record.len() <= MAX_OLD {
-    for _ in 0..2 {
+    loop {
         if w.block != NO_BLOCK {
             // The transaction counts before the record is there, so that no flush can pass over it.
             if blocks.is_empty() || blocks[blocks.len() - 1] != w.block {
                 blocks.push(w.block)
                 h.list.with { mut l => if l.there.lookup(w.block) is .Some(k) { l.there.insert(w.block, BlockInfo { open: k.open + 1, ..k }) } }
             }
-            let at = h.slots[w.slot].with { mut b => add_to_block(mut b, mut record, h.database) }
+            let at = h.slots[w.slot].with { mut b => add_to_block(mut b, w.block, mut record, h.database) }
             if at.is_some() { return at }
         }
         if !h.next_block(mut w) { return .None }
     }
-    .None
 }
 
-priv fn add_to_block(mut b: Block, mut record: Vec<u8>, database: u64) -> Option<row.Past> {
-    if b.bytes.len() + record.len() > HISTORY_BLOCK { return .None }
+priv fn add_to_block(mut b: Block, block: u64, mut record: Vec<u8>, database: u64) -> Option<row.Past> {
+    if b.id != block || b.bytes.len() + record.len() > HISTORY_BLOCK { return .None }
     let at = place_in(b.id, b.bytes.len())
     seal_old(mut record, at, database)
     b.bytes.push_bytes(record)
     .Some(at)
 }
 
+/// Moves on to the block the others of its lane have moved on to, or takes a new one for all of them.
 priv fn History.next_block(h: History, mut w: HistoryWriter) -> bool {
-    let got = h.list.with { mut l => hand_out(mut l, w.block) }
-    let .Some((block, slot)) = got else { return false }
-    h.slots[slot].with { mut b =>
-        b.id = block
-        b.written = 0
-        b.bytes.clear()
-    }
-    w.block = block
-    w.slot = slot
-    true
+    h.list.with { mut l => h.move_on(mut l, mut w) }
+    w.block != NO_BLOCK
 }
 
-priv fn hand_out(mut l: BlockList, last: u64) -> Option<(u64, u64)> {
+priv fn History.move_on(h: History, mut l: BlockList, mut w: HistoryWriter) {
+    let i = w.lane ?? join_lane(mut l)
+    w.lane = .Some(i)
+    let lane = l.lanes[i]
+    if lane.block == w.block || lane.block == NO_BLOCK {
+        // Even if there's no other: only a full block can be written out to make room.
+        close_block(mut l, lane.block)
+        lane.block = h.hand_out(mut l) ?? NO_BLOCK
+        l.lanes[i] = lane
+    }
+    w.block = NO_BLOCK
+    if l.there.lookup(lane.block) is .Some(k) && k.slot is .Some(slot) {
+        w.block = lane.block
+        w.slot = slot
+    }
+}
+
+/// The lane with the fewest workers.
+priv fn join_lane(mut l: BlockList) -> u64 {
+    let best: u64 = 0
+    for i in 1..l.lanes.len() { if l.lanes[i].workers < l.lanes[best].workers { best = i } }
+    l.lanes[best].workers += 1
+    best
+}
+
+priv fn close_block(mut l: BlockList, block: u64) { if l.there.lookup(block) is .Some(k) { l.there.insert(block, BlockInfo { full: true, ..k }) } }
+
+/// The block is ready before anyone else can find it.
+priv fn History.hand_out(h: History, mut l: BlockList) -> Option<u64> {
     let .Ok(slot) = try l.free.pop() else { return .None }
-    if l.there.lookup(last) is .Some(k) { l.there.insert(last, BlockInfo { full: true, ..k }) }
     let block = l.next
     l.next += 1
     l.there.insert(block, BlockInfo { slot: .Some(slot), open: 0, last_end: 0, full: false })
     let file = l.files.lookup(block / FILE_BLOCKS) ?? OnDisk { blocks: 0, made: false }
     l.files.insert(block / FILE_BLOCKS, OnDisk { blocks: file.blocks + 1, ..file })
-    .Some((block, slot))
+    h.slots[slot].with { mut b =>
+        b.id = block
+        b.written = 0
+        b.bytes.clear()
+    }
+    .Some(block)
 }
 
 /// A transaction has finished with these blocks. `end` is the LSN of the record that says so, and it's already safe.
@@ -166,10 +198,17 @@ pub fn History.leave(h: History, blocks: [u64], end: u64) {
     }
 }
 
-/// Its worker is going away, so nobody adds to its block any more.
+/// Its worker is going away. If it was the last of its lane, nobody adds to that block any more.
 pub fn History.retire(h: History, mut w: HistoryWriter) {
-    h.list.with { mut l => if l.there.lookup(w.block) is .Some(k) { l.there.insert(w.block, BlockInfo { full: true, ..k }) } }
-    w.block = NO_BLOCK
+    if w.lane is .Some(i) { h.list.with { mut l => leave_lane(mut l, i) } }
+    w = HistoryWriter.new()
+}
+
+priv fn leave_lane(mut l: BlockList, i: u64) {
+    l.lanes[i].workers -= 1
+    if l.lanes[i].workers > 0 { return }
+    close_block(mut l, l.lanes[i].block)
+    l.lanes[i].block = NO_BLOCK
 }
 
 // ---- reading ----
