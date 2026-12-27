@@ -1,0 +1,684 @@
+/// Every order of making, freeing and reusing the pages of big values, with commits, rollbacks, cleaning,
+/// checkpoints and crashes, for one row and three transactions. A value is a chain: each page names the
+/// next, the value's first page and the transaction that made it.
+namespace model
+
+priv const VALUE_LOG: u8 = 24
+priv const VALUE_PLACES: u8 = 8
+priv const VALUE_TXNS: u8 = 3
+priv const NUMBERS: u8 = 6
+
+@derive(Copy, Eq)
+priv enum ValueBreak {
+    Nothing,
+    ListAfterMaking,
+    ListNotLogged,
+    StoreReservedNumbers,
+    StoreUnflushedNumbers,
+    HistoryOnlyForWrittenPages,
+    FreeWithoutLooking,
+    IgnoreMaker,
+    IgnoreFirst,
+    ProgressApart,
+    FirstPageFirst,
+    MiddlePageFirst,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum VBody { Free, Held { first: u8, maker: u8, next: u8 } }
+
+@derive(Copy, Eq, Hash)
+priv struct VPage { body: VBody, lsn: u8 }
+
+/// `value` is the first page of the row's big value.
+@derive(Copy, Eq, Hash)
+priv struct VRow { value: u8, txn: u8 }
+
+@derive(Copy, Eq, Hash)
+priv struct VLeaf { row: VRow, lsn: u8 }
+
+/// `was` is only for `value_truth`: the place of the change being undone.
+@derive(Copy, Eq, Hash)
+priv enum VRec {
+    Nothing,
+    Listed { txn: u8, place: u8, pages: [u8; 3] },
+    Made { page: u8, body: VBody },
+    Put { txn: u8, place: u8, value: u8 },
+    UndidPut { txn: u8, row: VRow, next: u8, was: u8 },
+    Freed { page: u8 },
+    /// Frees a value's first page, if there is one, and says how far the work has got.
+    FreedFirst { txn: u8, page: u8, next: u8 },
+    Committed { txn: u8, cleans: bool },
+    Ended { txn: u8 },
+    Cleaned { txn: u8 },
+}
+
+@derive(Copy, Eq, Hash)
+priv enum VOld { Gone, Pages { txn: u8, pages: [u8; 3], prev: u8 }, Row { txn: u8, row: VRow, prev: u8 } }
+
+@derive(Copy, Eq, Hash)
+priv struct VPlace { disk: VOld, mem: VOld }
+
+/// `going_back` is set while an open transaction undoes a big value, until it's all gone.
+@derive(Copy, Eq, Hash)
+priv enum VTxn {
+    Unused,
+    Open { last: u8, cleans: bool, going_back: bool },
+    Undoing { last: u8 },
+    Cleaning { at: u8, left: u8 },
+    Finished { end: u8 },
+}
+
+/// Page 0 is unused. The map is what the page map points to.
+@derive(Copy, Eq, Hash)
+priv struct VSaved { from: u8, leaf: VLeaf, pages: [VPage; 7], used: [bool; 7], txns: [VTxn; 4], next_place: u8 }
+
+@derive(Eq, Hash)
+priv struct ValueDb {
+    log: [VRec; 25],
+    end: u8,
+    flushed: u8,
+    leaf: VLeaf,
+    pages: [VPage; 7],
+    /// In use by a page whose record is in the log.
+    used: [bool; 7],
+    /// The transaction a number was handed to, until its page is made.
+    reserved: [u8; 7],
+    places: [VPlace; 9],
+    next_place: u8,
+    txns: [VTxn; 4],
+    /// Pages picked but not listed yet. Only a break has any.
+    unlisted: [u8; 3],
+    saved: VSaved,
+    /// While a checkpoint runs, its `leaf` and `pages` are what has been written so far.
+    saving: Option<VSaved>,
+    values: u8,
+    checkpoints: u8,
+    crashes: u8,
+}
+
+@derive(Copy)
+priv enum VAct {
+    PlanValue { txn: u8 },
+    MakePage { txn: u8 },
+    ListLate { txn: u8 },
+    PutValue { txn: u8 },
+    CommitTxn { txn: u8 },
+    RollBack { txn: u8 },
+    UndoOne { txn: u8 },
+    CleanOne { txn: u8 },
+    DropHistory,
+    FlushRecords,
+    StartSaving,
+    WriteLeaf,
+    WritePages { odd: bool },
+    FinishSaving,
+    Crash { log_end: u8, arrived: u8 },
+}
+
+/// A value has `size` pages, 2 or 3.
+@derive(Copy)
+priv struct ValueModel {
+    broken: ValueBreak = .Nothing,
+    size: u8 = 2,
+    txns: u8 = 2,
+    values: u8,
+    checkpoints: u8 = 0,
+    crashes: u8 = 0,
+    savepoints: bool = false,
+}
+
+priv fn value_truth(s: ValueDb) -> u8 {
+    let value: u8 = 1
+    for lsn in 1..=s.end {
+        let .Put { txn, place, value: v } = s.log[lsn] else { continue }
+        let counts = false
+        for later in lsn..=s.end {
+            if s.log[later] is .Committed { txn: t, .. } && t == txn { counts = true }
+        }
+        for later in lsn..=s.end {
+            if s.log[later] is .UndidPut { was, .. } && was == place { counts = false }
+        }
+        if counts { value = v }
+    }
+    value
+}
+
+priv fn log_value(mut s: ValueDb, r: VRec) -> bool {
+    if s.end == VALUE_LOG { return false }
+    s.end += 1
+    s.log[s.end] = r
+    true
+}
+
+priv fn v_old_at(s: ValueDb, place: u8) -> VOld { if s.places[place].mem is .Gone { s.places[place].disk } else { s.places[place].mem } }
+
+priv fn v_last(t: VTxn) -> u8 { match t { .Open { last, .. } | .Undoing { last } => last, _ => 0 } }
+
+/// Whether `page` belongs to the value of `maker` that starts at `first`.
+priv fn is_part(m: ValueModel, s: ValueDb, page: u8, first: u8, maker: u8) -> bool {
+    let .Held { first: f, maker: by, .. } = s.pages[page].body else { return false }
+    match m.broken { .FreeWithoutLooking => true, .IgnoreMaker => f == first, .IgnoreFirst => by == maker, _ => f == first && by == maker }
+}
+
+priv fn set_page(mut s: ValueDb, page: u8, body: VBody, lsn: u8) {
+    if s.pages[page].lsn >= lsn { return }
+    s.pages[page] = VPage { body, lsn }
+    s.used[page] = body is .Held { .. }
+}
+
+/// Frees one page that isn't the value's first.
+priv fn free_one(mut s: ValueDb, page: u8) -> bool {
+    if !log_value(mut s, .Freed { page }) { return false }
+    set_page(mut s, page, .Free, s.end)
+    true
+}
+
+/// The last step for a value: its first page goes together with the note of how far the work has got.
+priv fn free_first(m: ValueModel, mut s: ValueDb, txn: u8, page: u8, next: u8) -> Option<bool> {
+    if m.broken is .ProgressApart && page != 0 { return if free_one(mut s, page) { .Some(false) } else { .None } }
+    if !log_value(mut s, .FreedFirst { txn, page, next }) { return .None }
+    if page != 0 { set_page(mut s, page, .Free, s.end) }
+    .Some(true)
+}
+
+priv fn v_replay(m: ValueModel, was: ValueDb, log_end: u8, arrived: u8) -> ValueDb {
+    let s = was.clone()
+    for i in 1..=VALUE_PLACES {
+        let p = s.places[i]
+        if !(p.mem is .Gone) && arrived == 1 { p.disk = p.mem }
+        s.places[i] = VPlace { disk: p.disk, mem: .Gone }
+    }
+    s.end = log_end
+    s.flushed = log_end
+    for lsn in (log_end + 1)..25 { s.log[lsn] = .Nothing }
+    s.leaf = s.saved.leaf
+    s.pages = s.saved.pages
+    s.used = s.saved.used
+    s.reserved = [0; 7]
+    s.unlisted = [0, 0, 0]
+    s.txns = s.saved.txns
+    s.next_place = s.saved.next_place
+    for i in 1..=VALUE_PLACES { if !(s.places[i].disk is .Gone) && i >= s.next_place { s.next_place = i + 1 } }
+    for lsn in 1..=log_end {
+        if s.log[lsn] is .Listed { place, .. } | .Put { place, .. } && place >= s.next_place { s.next_place = place + 1 }
+    }
+    for lsn in (s.saved.from + 1)..=log_end {
+        match s.log[lsn] {
+            .Nothing => (),
+            .Listed { txn, place, pages } => {
+                if !(m.broken is .ListNotLogged) { s.places[place].mem = .Pages { txn, pages, prev: v_last(s.txns[txn]) } }
+                s.txns[txn] = .Open { last: place, cleans: false, going_back: false }
+            },
+            .Made { page, body } => set_page(mut s, page, body, lsn),
+            .Put { txn, place, value } => {
+                if s.leaf.lsn < lsn {
+                    s.places[place].mem = .Row { txn, row: s.leaf.row, prev: v_last(s.txns[txn]) }
+                    s.leaf = VLeaf { row: VRow { value, txn }, lsn }
+                }
+                s.txns[txn] = .Open { last: place, cleans: false, going_back: false }
+            },
+            .UndidPut { txn, row, next, was: _ } => {
+                if s.leaf.lsn < lsn { s.leaf = VLeaf { row, lsn } }
+                s.txns[txn] = .Undoing { last: next }
+            },
+            .Freed { page } => set_page(mut s, page, .Free, lsn),
+            .FreedFirst { txn, page, next } => {
+                if page != 0 { set_page(mut s, page, .Free, lsn) }
+                s.txns[txn] = if s.txns[txn] is .Cleaning { .. } { .Cleaning { at: 0, left: next } } else { .Undoing { last: next } }
+            },
+            .Committed { txn, cleans } => {
+                let left = v_last(s.txns[txn])
+                s.txns[txn] = if cleans { .Cleaning { at: 0, left } } else { .Finished { end: 0 } }
+            },
+            .Ended { txn } | .Cleaned { txn } => s.txns[txn] = .Finished { end: 0 },
+        }
+    }
+    for t in 1..=VALUE_TXNS { if s.txns[t] is .Open { last, .. } { s.txns[t] = .Undoing { last } } }
+    s.saving = .None
+    s.crashes += 1
+    s
+}
+
+/// None or all of the unflushed history survives a crash. undo_tests.blood tries every mix.
+priv fn v_arrivals(s: ValueDb) -> u8 {
+    for p in s.places { if !(p.mem is .Gone) && p.mem != p.disk { return 2 } }
+    1
+}
+
+priv fn v_list(s: ValueDb) -> [VTxn; 4] {
+    let txns = s.txns
+    for t in 1..=VALUE_TXNS {
+        txns[t] = match txns[t] {
+            .Cleaning { left, .. } => .Cleaning { at: 0, left },
+            .Finished { .. } => .Finished { end: 0 },
+            _ => txns[t],
+        }
+    }
+    txns
+}
+
+/// One step of undoing. False if the old version is missing or the log is full.
+priv fn v_undo(m: ValueModel, mut s: ValueDb, txn: u8) -> bool {
+    let last = v_last(s.txns[txn])
+    if last == 0 {
+        if !log_value(mut s, .Ended { txn }) { return false }
+        s.txns[txn] = .Finished { end: s.end }
+        return true
+    }
+    let next: u8 = 0
+    let done = true
+    match v_old_at(s, last) {
+        .Gone => return false,
+        .Row { row, prev, .. } => {
+            if !log_value(mut s, .UndidPut { txn, row, next: prev, was: last }) { return false }
+            s.leaf = VLeaf { row, lsn: s.end }
+            next = prev
+        },
+        .Pages { pages, prev, .. } => {
+            next = prev
+            for page in pages { if s.reserved[page] == txn { s.reserved[page] = 0 } }
+            let part: u8 = 0
+            for page in pages { if page != pages[0] && page != 0 && is_part(m, s, page, pages[0], txn) { part = page } }
+            if part != 0 {
+                if !free_one(mut s, part) { return false }
+                done = false
+            } else {
+                let first = if is_part(m, s, pages[0], pages[0], txn) { pages[0] } else { 0 }
+                let .Some(noted) = free_first(m, mut s, txn, first, prev) else { return false }
+                done = noted
+            }
+        },
+    }
+    s.txns[txn] = match s.txns[txn] {
+        .Open { cleans, .. } => .Open { last: if done { next } else { last }, cleans, going_back: !done },
+        _ => .Undoing { last: if done { next } else { last } },
+    }
+    true
+}
+
+/// One step of cleaning: frees the last page that's left of a value nobody can see.
+priv fn v_clean(m: ValueModel, mut s: ValueDb, txn: u8) -> bool {
+    let .Cleaning { at, left } = s.txns[txn] else { return false }
+    if left == 0 {
+        if !log_value(mut s, .Cleaned { txn }) { return false }
+        s.txns[txn] = .Finished { end: s.end }
+        return true
+    }
+    match v_old_at(s, left) {
+        .Gone => return false,
+        .Pages { prev, .. } => s.txns[txn] = .Cleaning { at, left: prev },
+        .Row { row, prev, .. } => {
+            let first = row.value
+            let chain: [u8; 3] = [first, 0, 0]
+            let n: u8 = 0
+            if s.pages[first].body is .Held { maker, next, .. } {
+                n = 1
+                let page = next
+                while page != 0 && n < 3 && is_part(m, s, page, first, maker) {
+                    chain[n] = page
+                    n += 1
+                    page = if s.pages[page].body is .Held { next: after, .. } { after } else { 0 }
+                }
+            }
+            let which: u8 = match m.broken {
+                .FirstPageFirst => 0,
+                .MiddlePageFirst => if n == 3 { 1 } else if n == 2 { 1 } else { 0 },
+                _ => if n > 0 { n - 1 } else { 0 },
+            }
+            if which != 0 { return free_one(mut s, chain[which]) }
+            let .Some(noted) = free_first(m, mut s, txn, if n == 0 { 0 } else { first }, prev) else { return false }
+            if noted { s.txns[txn] = .Cleaning { at, left: prev } }
+        },
+    }
+    true
+}
+
+/// The pages of the value `txn` is making, or nothing.
+priv fn making(s: ValueDb, txn: u8) -> [u8; 3] {
+    if !(s.txns[txn] is .Open { going_back: false, .. }) { return [0, 0, 0] }
+    if s.unlisted[0] != 0 { return s.unlisted }
+    if v_old_at(s, v_last(s.txns[txn])) is .Pages { pages, .. } { pages } else { [0, 0, 0] }
+}
+
+/// The next page to make, last one first, or 0 when they're all there.
+priv fn unmade(s: ValueDb, pages: [u8; 3]) -> u8 {
+    let page: u8 = 0
+    for p in pages { if p != 0 && s.reserved[p] != 0 { page = p } }
+    page
+}
+
+priv fn list_pages(mut s: ValueDb, txn: u8, pages: [u8; 3]) -> bool {
+    let .Open { last, cleans, .. } = s.txns[txn] else { return false }
+    let place = s.next_place
+    if place > VALUE_PLACES || !log_value(mut s, .Listed { txn, place, pages }) { return false }
+    s.places[place].mem = .Pages { txn, pages, prev: last }
+    s.next_place += 1
+    s.txns[txn] = .Open { last: place, cleans, going_back: false }
+    true
+}
+
+priv fn v_step(m: ValueModel, was: ValueDb, a: VAct) -> Option<ValueDb> {
+    let s = was.clone()
+    match a {
+        .PlanValue { txn } => {
+            if s.values >= m.values || s.unlisted[0] != 0 || txn > m.txns { return .None }
+            if s.txns[txn] is .Unused && (txn == 1 || !(s.txns[txn - 1] is .Unused)) { s.txns[txn] = .Open { last: 0, cleans: false, going_back: false } }
+            if !(s.txns[txn] is .Open { going_back: false, .. }) || making(s, txn)[0] != 0 { return .None }
+            let pages: [u8; 3] = [0, 0, 0]
+            let n: u8 = 0
+            for page in 1..=NUMBERS {
+                if n < m.size && !s.used[page] && s.reserved[page] == 0 {
+                    pages[n] = page
+                    s.reserved[page] = txn
+                    n += 1
+                }
+            }
+            if n < m.size { return .None }
+            s.values += 1
+            if m.broken is .ListAfterMaking {
+                s.unlisted = pages
+                return .Some(s)
+            }
+            if !list_pages(mut s, txn, pages) { return .None }
+        },
+        .MakePage { txn } => {
+            let pages = making(s, txn)
+            let page = unmade(s, pages)
+            if page == 0 { return .None }
+            let next = if page == pages[0] { pages[1] } else if page == pages[1] { pages[2] } else { 0 }
+            let body: VBody = .Held { first: pages[0], maker: txn, next }
+            if !log_value(mut s, .Made { page, body }) { return .None }
+            set_page(mut s, page, body, s.end)
+            s.reserved[page] = 0
+        },
+        .ListLate { txn } => {
+            let pages = s.unlisted
+            if pages[0] == 0 || making(s, txn)[0] == 0 || unmade(s, pages) != 0 { return .None }
+            s.unlisted = [0, 0, 0]
+            if !list_pages(mut s, txn, pages) { return .None }
+        },
+        .PutValue { txn } => {
+            let pages = making(s, txn)
+            if pages[0] == 0 || s.unlisted[0] != 0 || unmade(s, pages) != 0 { return .None }
+            let .Open { last, .. } = s.txns[txn] else { return .None }
+            let row = s.leaf.row
+            if row.txn != txn && s.txns[row.txn] is .Open { .. } | .Undoing { .. } { return .None }
+            let place = s.next_place
+            if place > VALUE_PLACES || !log_value(mut s, .Put { txn, place, value: pages[0] }) { return .None }
+            s.places[place].mem = .Row { txn, row, prev: last }
+            s.next_place += 1
+            s.leaf = VLeaf { row: VRow { value: pages[0], txn }, lsn: s.end }
+            s.txns[txn] = .Open { last: place, cleans: true, going_back: false }
+        },
+        .CommitTxn { txn } => {
+            let .Open { last, cleans, going_back: false } = s.txns[txn] else { return .None }
+            if making(s, txn)[0] != 0 || !log_value(mut s, .Committed { txn, cleans }) { return .None }
+            s.txns[txn] = if cleans { .Cleaning { at: s.end, left: last } } else { .Finished { end: s.end } }
+        },
+        .RollBack { txn } => {
+            let .Open { last, .. } = s.txns[txn] else { return .None }
+            if s.unlisted[0] != 0 { return .None }
+            s.txns[txn] = .Undoing { last }
+        },
+        .UndoOne { txn } => {
+            let to_savepoint = m.savepoints && s.txns[txn] is .Open { .. } && v_last(s.txns[txn]) != 0 && s.unlisted[0] == 0
+            if !to_savepoint && !(s.txns[txn] is .Undoing { .. }) { return .None }
+            if !v_undo(m, mut s, txn) { return .None }
+        },
+        .CleanOne { txn } => {
+            if !(s.txns[txn] is .Cleaning { at, .. } && at <= s.flushed) || !v_clean(m, mut s, txn) { return .None }
+        },
+        .DropHistory => {
+            let any = false
+            for i in 1..=VALUE_PLACES {
+                let .Pages { txn, .. } | .Row { txn, .. } = v_old_at(s, i) else { continue }
+                if !(s.txns[txn] is .Finished { end } && end <= s.flushed) { continue }
+                s.places[i] = VPlace { disk: .Gone, mem: .Gone }
+                any = true
+            }
+            if !any { return .None }
+        },
+        .FlushRecords => {
+            if s.flushed == s.end { return .None }
+            // Flushing at any other time takes away crashes that were already tried, and allows nothing new.
+            if s.saving.is_none() && !(s.log[s.end] is .Committed { .. } | .Ended { .. } | .Cleaned { .. }) { return .None }
+            s.flushed = s.end
+        },
+        .StartSaving => {
+            if s.saving.is_some() || s.checkpoints >= m.checkpoints || s.end == s.saved.from { return .None }
+            let next = s.saved
+            next.from = s.end
+            next.txns = v_list(s)
+            next.next_place = s.next_place
+            s.saving = .Some(next)
+            s.checkpoints += 1
+        },
+        .WriteLeaf => {
+            let .Some(next) = s.saving else { return .None }
+            if next.leaf == s.leaf { return .None }
+            next.leaf = s.leaf
+            s.saving = .Some(next)
+        },
+        .WritePages { odd } => {
+            let .Some(next) = s.saving else { return .None }
+            let any = false
+            for page in 1..=NUMBERS {
+                if (page % 2 == 1) == odd && next.pages[page] != s.pages[page] {
+                    next.pages[page] = s.pages[page]
+                    any = true
+                }
+            }
+            if !any { return .None }
+            s.saving = .Some(next)
+        },
+        .FinishSaving => {
+            let .Some(next) = s.saving else { return .None }
+            let needs = if m.broken is .StoreUnflushedNumbers { std.num.max(next.from, next.leaf.lsn) } else { s.end }
+            for page in 1..=NUMBERS {
+                needs = std.num.max(needs, next.pages[page].lsn)
+                if s.pages[page].lsn <= next.from && next.pages[page].lsn < s.pages[page].lsn { return .None }
+            }
+            if s.flushed < needs || !has_changes_before_start(s, next) { return .None }
+            for page in 1..=NUMBERS { next.used[page] = s.used[page] || (m.broken is .StoreReservedNumbers && s.reserved[page] != 0) }
+            for i in 1..=VALUE_PLACES {
+                let old = s.places[i].mem
+                let .Pages { txn, .. } | .Row { txn, .. } = old else { continue }
+                if s.txns[txn] is .Finished { end } && end <= s.flushed { continue }
+                if m.broken is .HistoryOnlyForWrittenPages && !was_written(next, old) { continue }
+                s.places[i].disk = old
+            }
+            s.saved = next
+            s.saving = .None
+        },
+        .Crash { log_end, arrived } => {
+            if s.crashes >= m.crashes || log_end < s.flushed || log_end > s.end || arrived >= v_arrivals(s) { return .None }
+            return .Some(v_replay(m, s, log_end, arrived))
+        },
+    }
+    .Some(s)
+}
+
+/// Whether everything changed at or before the checkpoint's start has been written.
+priv fn has_changes_before_start(s: ValueDb, next: VSaved) -> bool {
+    for lsn in 1..=next.from {
+        match s.log[lsn] {
+            .Put { .. } | .UndidPut { .. } => if next.leaf.lsn < lsn { return false },
+            .Made { page, .. } | .Freed { page } | .FreedFirst { page, .. } => if page != 0 && next.pages[page].lsn < lsn { return false },
+            _ => (),
+        }
+    }
+    true
+}
+
+/// Whether a page this old version belongs to has been written with the change on it.
+priv fn was_written(next: VSaved, old: VOld) -> bool {
+    match old {
+        .Gone => false,
+        .Row { txn, .. } => next.leaf.row.txn == txn,
+        .Pages { txn, pages, .. } => {
+            for page in pages { if next.pages[page].body is .Held { maker, .. } && maker == txn { return true } }
+            false
+        },
+    }
+}
+
+/// Undo what's unfinished, finish all cleaning, and look for anything wrong or left over.
+priv fn judge_values(m: ValueModel, was: ValueDb, op: str, mut broken: Vec<verify.FailureId>) {
+    let s = was.clone()
+    for t in 1..=VALUE_TXNS {
+        if s.txns[t] is .Open { last, .. } { s.txns[t] = .Undoing { last } }
+        while v_last(s.txns[t]) != 0 {
+            if !v_undo(m, mut s, t) {
+                broken.push(verify.FailureId.invariant(op, .Custom(if s.end == VALUE_LOG { "log-too-short" } else { "undo-finds-no-history" })))
+                return
+            }
+        }
+    }
+    for t in 1..=VALUE_TXNS {
+        while s.txns[t] is .Cleaning { left, .. } && left != 0 {
+            if !v_clean(m, mut s, t) {
+                broken.push(verify.FailureId.invariant(op, .Custom(if s.end == VALUE_LOG { "log-too-short" } else { "cleaning-finds-no-history" })))
+                return
+            }
+        }
+    }
+    let first = s.leaf.row.value
+    if first != value_truth(was) { broken.push(verify.FailureId.invariant(op, .Custom("wrong-row"))) }
+    let mine: [bool; 7] = [false; 7]
+    let page = first
+    let maker = s.leaf.row.txn
+    for _ in 0..m.size {
+        if !(s.pages[page].body is .Held { first: f, maker: by, .. } && f == first && by == maker) {
+            broken.push(verify.FailureId.invariant(op, .Custom("value-lost-a-page")))
+            return
+        }
+        mine[page] = true
+        page = if s.pages[page].body is .Held { next, .. } { next } else { 0 }
+    }
+    for p in 1..=NUMBERS {
+        if s.pages[p].body is .Held { .. } && !mine[p] { broken.push(verify.FailureId.invariant(op, .Custom("page-left-over"))) }
+        if s.used[p] != (s.pages[p].body is .Held { .. }) { broken.push(verify.FailureId.invariant(op, .Custom("number-wrong"))) }
+        if s.reserved[p] != 0 { broken.push(verify.FailureId.invariant(op, .Custom("number-still-reserved"))) }
+    }
+}
+
+impl verify.Model<ValueDb, VAct> for ValueModel {
+    fn init(m: Self, mut out: Vec<ValueDb>) {
+        let leaf = VLeaf { row: VRow { value: 1, txn: 0 }, lsn: 0 }
+        let pages: [VPage; 7] = [VPage { body: .Free, lsn: 0 }; 7]
+        let used: [bool; 7] = [false; 7]
+        for page in 1..=m.size {
+            pages[page] = VPage { body: .Held { first: 1, maker: 0, next: if page == m.size { 0 } else { page + 1 } }, lsn: 0 }
+            used[page] = true
+        }
+        let txns: [VTxn; 4] = [VTxn.Unused; 4]
+        out.push(ValueDb {
+            log: [VRec.Nothing; 25], end: 0, flushed: 0, leaf, pages, used, reserved: [0; 7],
+            places: [VPlace { disk: .Gone, mem: .Gone }; 9], next_place: 1, txns, unlisted: [0, 0, 0],
+            saved: VSaved { from: 0, leaf, pages, used, txns, next_place: 1 },
+            saving: .None, values: 0, checkpoints: 0, crashes: 0,
+        })
+    }
+
+    fn actions(m: Self, s: ValueDb, mut out: Vec<VAct>) {
+        let all: Vec<VAct> = [.DropHistory, .FlushRecords, .StartSaving, .WriteLeaf, .WritePages { odd: true }, .WritePages { odd: false }, .FinishSaving]
+        for txn in 1..=VALUE_TXNS {
+            all.push(.PlanValue { txn })
+            all.push(.MakePage { txn })
+            all.push(.ListLate { txn })
+            all.push(.PutValue { txn })
+            all.push(.CommitTxn { txn })
+            all.push(.RollBack { txn })
+            all.push(.UndoOne { txn })
+            all.push(.CleanOne { txn })
+        }
+        if s.crashes < m.crashes {
+            for log_end in s.flushed..=s.end { for arrived in 0..v_arrivals(s) { all.push(.Crash { log_end, arrived }) } }
+        }
+        for a in all { if v_step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+
+    fn step(m: Self, s: ValueDb, a: VAct) -> Option<ValueDb> { v_step(m, s, a) }
+
+    fn check(m: Self, s: ValueDb, mut broken: Vec<verify.FailureId>) {
+        if s.unlisted[0] == 0 { judge_values(m, s, "finish", mut broken) }
+        for log_end in s.flushed..=s.end {
+            for arrived in 0..v_arrivals(s) { judge_values(m, v_replay(m, s, log_end, arrived), "recover", mut broken) }
+        }
+    }
+}
+
+impl verify.Named<VAct> for ValueModel {
+    fn action_name(_m: Self, a: VAct) -> str {
+        match a {
+            .PlanValue { txn } => "txn $txn plans a value",
+            .MakePage { txn } => "txn $txn makes a page",
+            .ListLate { txn } => "txn $txn lists its pages",
+            .PutValue { txn } => "txn $txn puts the value in the row",
+            .CommitTxn { txn } => "commit $txn",
+            .RollBack { txn } => "roll back $txn",
+            .UndoOne { txn } => "undo a step of $txn",
+            .CleanOne { txn } => "clean a step of $txn",
+            .DropHistory => "drop history",
+            .FlushRecords => "flush log",
+            .StartSaving => "start checkpoint",
+            .WriteLeaf => "write the row's page",
+            .WritePages { odd } => if odd { "write odd pages" } else { "write even pages" },
+            .FinishSaving => "finish checkpoint",
+            .Crash { log_end, arrived } => "crash, log kept to $log_end, history $arrived",
+        }
+    }
+}
+
+priv fn explore_values(m: ValueModel) -> verify.Proof<VAct> {
+    verify.spec<ValueModel, ValueDb, VAct>(m).try_explore(.{ name: "values", max_states: .Some(2_000_000) }).verdict
+}
+
+test "a crash while making or freeing a big value leaves nothing over" {
+    for size in 2u8..=3 {
+        explore_values(ValueModel { size, values: 1, checkpoints: 1, crashes: 1 }).assert_proved()
+    }
+}
+
+test "freed pages can be used again while cleaning and undo go on" {
+    explore_values(ValueModel { values: 2 }).assert_proved()
+}
+
+test "big values and savepoints survive any crash" {
+    explore_values(ValueModel { txns: 1, values: 2, savepoints: true, crashes: 1 }).assert_proved()
+}
+
+test "the maker's number alone tells whose page it is, so the first page is a second lock" {
+    explore_values(ValueModel { broken: .IgnoreFirst, values: 2 }).assert_proved()
+}
+
+test "long random runs of big values" {
+    let m = ValueModel { txns: 3, values: 4, checkpoints: 2, crashes: 2, savepoints: true }
+    verify.spec<ValueModel, ValueDb, VAct>(m).campaign(.{ name: "values", trials: 20_000, max_steps: 60 })
+}
+
+test "breaking any big value rule is caught" {
+    let one = ValueModel { values: 1, checkpoints: 1, crashes: 1 }
+    let three_pages = ValueModel { size: 3, values: 1, checkpoints: 1, crashes: 1 }
+    let two = ValueModel { values: 2, crashes: 1 }
+    let rules: Vec<(str, ValueBreak, ValueModel)> = [
+        ("R24 say how far the work is after freeing the first page", .ProgressApart, two),
+        ("R24 free the first page first", .FirstPageFirst, one),
+        ("R24 free a list page before the pages it names", .MiddlePageFirst, three_pages),
+        ("R24 free pages without looking whose they are", .FreeWithoutLooking, two),
+        ("R24 don't look who made a page", .IgnoreMaker, two),
+        ("R25 list pages after making them", .ListAfterMaking, one),
+        ("R25 keep the list only in history", .ListNotLogged, one),
+        ("R25 flush only the history of pages that were written", .HistoryOnlyForWrittenPages, one),
+        ("store reserved numbers as used", .StoreReservedNumbers, one),
+        ("R21 store the used numbers before the log", .StoreUnflushedNumbers, one),
+    ]
+    let verdicts: Vec<verify.BreakVerdict> = []
+    for rule in rules {
+        let m = rule.2
+        m.broken = rule.1
+        verdicts.push(verify.breaks(rule.0, explore_values(m), .{}))
+    }
+    verify.assert_all_break(verdicts)
+}

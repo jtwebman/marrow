@@ -16,6 +16,9 @@ priv enum Break {
     MarkChangedLate,
     TrustHeaderOnOpen,
     RewriteGoodHeaderFirst,
+    HeaderBeforeLog,
+    CountPagesSinceStart,
+    ForgetPagesBeforeStart,
 }
 
 @derive(Copy, Eq, Hash)
@@ -67,6 +70,8 @@ priv struct Db {
     heads: [HeadCopy; 2],
     first_head: u8,
     phase: Phase,
+    /// The newest LSN written since the checkpoint started. Only kept for the breaks that count it.
+    since_start: u8,
     crashes: u8,
 }
 
@@ -89,8 +94,9 @@ priv enum Act {
     Kill,
 }
 
+/// `log_first` flushes the log before each page is written, instead of once before the header.
 @derive(Copy)
-priv struct Model { broken: Break, changes: u8, checkpoints: u8, crashes: u8 }
+priv struct Model { broken: Break, changes: u8, checkpoints: u8, crashes: u8, log_first: bool = false }
 
 priv fn head_after(h: HeadCopy, how: After) -> Option<Head> {
     if !h.queued { return if how is .Old { .Some(h.disk) } else { .None } }
@@ -155,6 +161,20 @@ priv fn flush_all(mut s: Db) {
     }
 }
 
+/// How far the log must be flushed before a header that points to `map` is written.
+priv fn log_needed(m: Model, s: Db, from: u8, map: [u8; 2]) -> u8 {
+    match m.broken {
+        .HeaderBeforeLog => return from,
+        .CountPagesSinceStart => return std.num.max(from, s.since_start),
+        .ForgetPagesBeforeStart => return s.since_start,
+        _ => (),
+    }
+    let lsn = from
+    if m.log_first { return lsn }
+    for p in 0..PAGES { if s.slots[map[p]].seen is .Page { lsn: of, .. } { lsn = std.num.max(lsn, of) } }
+    lsn
+}
+
 priv fn put_head(mut s: Db, i: u8, at: Checkpoint) {
     let x = last_write(s.heads[0].seen)
     let y = last_write(s.heads[1].seen)
@@ -192,6 +212,8 @@ priv fn reopen(m: Model, mut s: Db, log_end: u8) -> bool {
             }
         }
     }
+    // No header points here, so what's left in it can't matter. Forgetting it keeps the model small.
+    for i in 0..SLOTS { if s.uses[i] is .Free { s.slots[i] = Slot { disk: .Empty, seen: .Empty, queued: false } } }
     s.phase = .Opened
     if m.broken is .TrustHeaderOnOpen {
         release(mut s)
@@ -223,7 +245,7 @@ priv fn step(m: Model, was: Db, a: Act) -> Option<Db> {
         },
         .WritePage { page, to } => {
             if stopped || s.changed_at[page] == 0 || !(s.uses[to] is .Free) { return .None }
-            if s.flushed < s.lsn[page] && !(m.broken is .WriteBeforeLog) { return .None }
+            if m.log_first && s.flushed < s.lsn[page] && !(m.broken is .WriteBeforeLog) { return .None }
             for lower in 0..to { if s.uses[lower] is .Free { return .None } }
             let old = s.map[page]
             let free_now = (s.uses[old] is .Live { fresh: true }) || m.broken is .FreeAtOnce
@@ -232,6 +254,9 @@ priv fn step(m: Model, was: Db, a: Act) -> Option<Db> {
             s.slots[to].seen = .Page { page, lsn: s.lsn[page] }
             s.slots[to].queued = true
             s.map[page] = to
+            if m.broken is .CountPagesSinceStart | .ForgetPagesBeforeStart && s.phase is .Started { .. } {
+                s.since_start = std.num.max(s.since_start, s.lsn[page])
+            }
             s.changed_at[page] = 0
         },
         .Start => {
@@ -239,6 +264,7 @@ priv fn step(m: Model, was: Db, a: Act) -> Option<Db> {
             let .Some(found) = newest(s.heads[0].seen, s.heads[1].seen) else { return .None }
             if found.1.number >= m.checkpoints || s.end == found.1.from { return .None }
             s.phase = .Started { from: s.end }
+            s.since_start = 0
         },
         .Freeze => {
             let .Started { from } = s.phase else { return .None }
@@ -291,7 +317,7 @@ priv fn step(m: Model, was: Db, a: Act) -> Option<Db> {
                     s.phase = .Idle
                 },
                 .Frozen { from, map, saved } => {
-                    if saved < PAGES || s.flushed < from { return .None }
+                    if saved < PAGES || s.flushed < log_needed(m, s, from, map) { return .None }
                     let .Some(found) = newest(s.heads[0].seen, s.heads[1].seen) else { return .None }
                     s.phase = .DataFlushed { next: Checkpoint { number: found.1.number + 1, from, map } }
                 },
@@ -376,7 +402,7 @@ impl verify.Model<Db, Act> for Model {
             lsn: [0, 0], changed_at: [0, 0], map: [0, 1],
             slots: [empty, empty, empty, empty, empty, empty],
             uses: [.Free, .Free, .Free, .Free, .Free, .Free],
-            heads: [head, head], first_head: 0, phase: .Idle, crashes: 0,
+            heads: [head, head], first_head: 0, phase: .Idle, since_start: 0, crashes: 0,
         }
         for p in 0..PAGES {
             let cell: Cell = .Page { page: p, lsn: 0 }
@@ -434,9 +460,18 @@ test "checkpoints always leave a database that opens" {
     explore(Model { broken: .Nothing, changes: 3, checkpoints: 3, crashes: 2 }, 5_000_000).assert_proved()
 }
 
+test "flushing the log before each page instead is safe too" {
+    explore(Model { broken: .Nothing, changes: 3, checkpoints: 2, crashes: 2, log_first: true }, 5_000_000).assert_proved()
+}
+
+test "pages written before a checkpoint started need no counting" {
+    explore(Model { broken: .CountPagesSinceStart, changes: 3, checkpoints: 2, crashes: 2 }, 5_000_000).assert_proved()
+}
+
 test "breaking any checkpoint rule is caught" {
     let rules: Vec<(str, Break)> = [
-        ("R4 write a page before its log", .WriteBeforeLog),
+        ("R4 write the header before the log", .HeaderBeforeLog),
+        ("R4 count only pages written since the start, not the start itself", .ForgetPagesBeforeStart),
         ("R6 write the header before the data", .HeaderBeforeData),
         ("R7 reuse slots after one header", .ReuseAfterOneHeader),
         ("R8 free a replaced slot at once", .FreeAtOnce),
@@ -450,6 +485,8 @@ test "breaking any checkpoint rule is caught" {
         verdicts.push(verify.breaks(rule.0, explore(m, 5_000_000), .{}))
     }
     let mixed = Model { broken: .MixedMap, changes: 4, checkpoints: 1, crashes: 0 }
+    let early = Model { broken: .WriteBeforeLog, changes: 3, checkpoints: 2, crashes: 2, log_first: true }
+    verdicts.push(verify.breaks("write a page before its log, and check nothing later", explore(early, 5_000_000), .{}))
     verdicts.push(verify.breaks("R5 save a mixed map", explore(mixed, 5_000_000), .{}))
     verify.assert_all_break(verdicts)
 }

@@ -1,0 +1,563 @@
+/// Every order of deletes, inserts over deleted rows, commits, rollbacks, cleaning, readers, checkpoints
+/// and crashes for three transactions on two rows, each on its own page. A delete leaves a marker, and
+/// cleaning removes it once everyone sees the delete. undo_tests.blood earns what's taken for granted here.
+namespace model
+
+priv const CLEAN_LOG: u8 = 16
+priv const CLEAN_PLACES: u8 = 6
+priv const CLEAN_TXNS: u8 = 3
+priv const ABSENT: u8 = 255
+
+@derive(Copy, Eq)
+priv enum CleanBreak {
+    Nothing,
+    RestoreSettledMarker,
+    NeverRestoreMarker,
+    SettledReadTooEarly,
+    RemoveAnyMarker,
+    CleanBeforeEveryoneSees,
+    RemoveWithoutLog,
+    CommittedIsFinished,
+    ListAsCleaned,
+    CommitDoesNotSay,
+    DropWhileCleaning,
+    DropBeforeCleanedIsFlushed,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RowCell { Nothing, Live { value: u8, txn: u8, old: u8 }, Marker { txn: u8, old: u8 } }
+
+@derive(Copy, Eq, Hash)
+priv struct CleanLeaf { cell: RowCell, lsn: u8 }
+
+/// `was` is only for `clean_truth`: the place of the change being undone.
+@derive(Copy, Eq, Hash)
+priv enum CleanRec {
+    Nothing,
+    Wrote { txn: u8, key: u8, deletes: bool, place: u8 },
+    Undid { txn: u8, key: u8, cell: RowCell, next: u8, was: u8 },
+    Committed { txn: u8, deletes: bool },
+    Ended { txn: u8 },
+    Removed { txn: u8, key: u8, next: u8 },
+    Cleaned { txn: u8 },
+}
+
+@derive(Copy, Eq, Hash)
+priv enum OldCell { Gone, Kept { txn: u8, key: u8, deletes: bool, cell: RowCell, prev: u8 } }
+
+@derive(Copy, Eq, Hash)
+priv struct CleanPlace { disk: OldCell, mem: OldCell }
+
+/// `at` is where the commit is in the log, 0 after a crash. `left` is the next place to clean, and `end`
+/// the record after which the transaction's history isn't needed.
+@derive(Copy, Eq, Hash)
+priv enum CleanTxn {
+    Unused,
+    Open { last: u8, deletes: bool },
+    Undoing { last: u8, saw: u8 },
+    Ended { at: u8 },
+    Cleaning { at: u8, left: u8 },
+    Done { at: u8, end: u8 },
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CleanSaved { from: u8, leaves: [CleanLeaf; 2], txns: [CleanTxn; 4], next_place: u8 }
+
+@derive(Eq, Hash)
+priv struct CleanDb {
+    log: [CleanRec; 17],
+    end: u8,
+    flushed: u8,
+    leaves: [CleanLeaf; 2],
+    map: [CleanLeaf; 2],
+    places: [CleanPlace; 7],
+    next_place: u8,
+    txns: [CleanTxn; 4],
+    saved: CleanSaved,
+    saving: Option<CleanSaved>,
+    reader: Option<u8>,
+    /// Every snapshot, now and later, sees what committed at or before this.
+    settled: u8,
+    changes: u8,
+    checkpoints: u8,
+    crashes: u8,
+}
+
+@derive(Copy)
+priv enum CleanAct {
+    WriteKey { txn: u8, key: u8 },
+    CommitTxn { txn: u8 },
+    RollBack { txn: u8 },
+    UndoOne { txn: u8 },
+    CleanOne { txn: u8 },
+    Settle,
+    DropHistory,
+    FlushRecords,
+    StartSaving,
+    WriteLeaf { key: u8 },
+    FinishSaving,
+    OpenReader,
+    CloseReader,
+    Crash { log_end: u8, arrived: u8 },
+}
+
+@derive(Copy)
+priv struct CleanModel {
+    broken: CleanBreak = .Nothing,
+    keys: u8 = 2,
+    changes: u8,
+    checkpoints: u8 = 0,
+    crashes: u8 = 0,
+    readers: bool = false,
+    savepoints: bool = false,
+}
+
+priv fn clean_commit_of(s: CleanDb, txn: u8) -> u8 {
+    for lsn in 1..=s.end { if s.log[lsn] is .Committed { txn: t, .. } && t == txn { return lsn } }
+    ABSENT
+}
+
+/// The LSN that wrote what `key` shows to someone who sees the commits up to `snap`, or `ABSENT`.
+priv fn clean_truth(s: CleanDb, snap: u8, key: u8) -> u8 {
+    let value: u8 = 0
+    for lsn in 1..=s.end {
+        let .Wrote { txn, key: k, deletes, place } = s.log[lsn] else { continue }
+        if k != key || clean_commit_of(s, txn) > snap { continue }
+        let undone = false
+        for later in lsn..=s.end { if s.log[later] is .Undid { was, .. } && was == place { undone = true } }
+        if !undone { value = if deletes { ABSENT } else { lsn } }
+    }
+    value
+}
+
+priv fn put_record(mut s: CleanDb, r: CleanRec) -> bool {
+    if s.end == CLEAN_LOG { return false }
+    s.end += 1
+    s.log[s.end] = r
+    true
+}
+
+priv fn change_cell(mut s: CleanDb, key: u8, cell: RowCell) { s.leaves[key] = CleanLeaf { cell, lsn: s.end } }
+
+priv fn old_at(s: CleanDb, place: u8) -> OldCell { if s.places[place].mem is .Gone { s.places[place].disk } else { s.places[place].mem } }
+
+priv fn txn_of(c: RowCell) -> u8 { match c { .Nothing => 0, .Live { txn, .. } | .Marker { txn, .. } => txn } }
+
+priv fn is_running(t: CleanTxn) -> bool { t is .Open { .. } | .Undoing { .. } }
+
+priv fn newest_of(t: CleanTxn) -> u8 { match t { .Open { last, .. } | .Undoing { last, .. } => last, _ => 0 } }
+
+/// Whether nothing can need the transaction's history any more, except readers.
+priv fn needs_no_history(m: CleanModel, t: CleanTxn, flushed: u8) -> bool {
+    match t {
+        .Ended { at } => at <= flushed,
+        .Done { end, .. } => end <= flushed,
+        .Cleaning { at, .. } => m.broken is .CommittedIsFinished && at <= flushed,
+        _ => false,
+    }
+}
+
+priv fn is_settled(s: CleanDb, txn: u8, settled: u8) -> bool {
+    s.txns[txn] is .Cleaning { at, .. } | .Done { at, .. } && at <= settled
+}
+
+/// What undoing a change puts back.
+priv fn put_back(m: CleanModel, s: CleanDb, cell: RowCell, settled: u8) -> RowCell {
+    let .Marker { txn, .. } = cell else { return cell }
+    let gone = match m.broken {
+        .RestoreSettledMarker => false,
+        .NeverRestoreMarker => true,
+        _ => is_settled(s, txn, settled),
+    }
+    if gone { .Nothing } else { cell }
+}
+
+priv fn is_marker_of(m: CleanModel, c: RowCell, txn: u8) -> bool {
+    c is .Marker { txn: t, .. } && (t == txn || m.broken is .RemoveAnyMarker)
+}
+
+priv fn clean_replay(m: CleanModel, was: CleanDb, log_end: u8, arrived: u8) -> CleanDb {
+    let s = was.clone()
+    let rest = arrived
+    for i in 1..=CLEAN_PLACES {
+        let p = s.places[i]
+        if !(p.mem is .Gone) && p.mem != p.disk {
+            if rest % 2 == 1 { p.disk = p.mem }
+            rest = rest / 2
+        }
+        s.places[i] = CleanPlace { disk: p.disk, mem: .Gone }
+    }
+    s.end = log_end
+    s.flushed = log_end
+    for lsn in (log_end + 1)..17 { s.log[lsn] = .Nothing }
+    s.leaves = s.saved.leaves
+    s.map = s.saved.leaves
+    s.txns = s.saved.txns
+    s.next_place = s.saved.next_place
+    for i in 1..=CLEAN_PLACES { if !(s.places[i].disk is .Gone) && i >= s.next_place { s.next_place = i + 1 } }
+    for lsn in 1..=log_end { if s.log[lsn] is .Wrote { place, .. } && place >= s.next_place { s.next_place = place + 1 } }
+    for lsn in (s.saved.from + 1)..=log_end {
+        match s.log[lsn] {
+            .Nothing => (),
+            .Wrote { txn, key, deletes, place } => {
+                let before = s.txns[txn]
+                if s.leaves[key].lsn < lsn {
+                    s.places[place].mem = .Kept { txn, key, deletes, cell: s.leaves[key].cell, prev: newest_of(before) }
+                    s.leaves[key] = CleanLeaf { cell: if deletes { .Marker { txn, old: place } } else { .Live { value: lsn, txn, old: place } }, lsn }
+                }
+                s.txns[txn] = .Open { last: place, deletes: deletes || (before is .Open { deletes: true, .. }) }
+            },
+            .Undid { txn, key, cell, next, was: _ } => {
+                if s.leaves[key].lsn < lsn { s.leaves[key] = CleanLeaf { cell, lsn } }
+                s.txns[txn] = .Open { last: next, deletes: s.txns[txn] is .Open { deletes: true, .. } }
+            },
+            .Committed { txn, deletes } => {
+                let left = newest_of(s.txns[txn])
+                let cleans = if m.broken is .CommitDoesNotSay { s.txns[txn] is .Open { deletes: true, .. } } else { deletes }
+                s.txns[txn] = if cleans { .Cleaning { at: 0, left } } else { .Done { at: 0, end: 0 } }
+            },
+            .Ended { txn } => s.txns[txn] = .Ended { at: 0 },
+            .Removed { txn, key, next } => {
+                if s.leaves[key].lsn < lsn { s.leaves[key] = CleanLeaf { cell: .Nothing, lsn } }
+                s.txns[txn] = .Cleaning { at: 0, left: next }
+            },
+            .Cleaned { txn } => s.txns[txn] = .Done { at: 0, end: 0 },
+        }
+    }
+    for t in 1..=CLEAN_TXNS { if s.txns[t] is .Open { last, .. } { s.txns[t] = .Undoing { last, saw: 0 } } }
+    s.saving = .None
+    s.reader = .None
+    s.settled = if m.readers { 0 } else { log_end }
+    s.crashes += 1
+    s
+}
+
+priv fn arrivals(s: CleanDb) -> u8 {
+    let n: u8 = 1
+    for p in s.places { if !(p.mem is .Gone) && p.mem != p.disk { n *= 2 } }
+    n
+}
+
+priv fn clean_list(m: CleanModel, s: CleanDb) -> [CleanTxn; 4] {
+    let txns = s.txns
+    for t in 1..=CLEAN_TXNS {
+        txns[t] = match txns[t] {
+            .Open { last, deletes } => .Open { last, deletes: deletes && !(m.broken is .CommitDoesNotSay) },
+            .Undoing { last, .. } => .Undoing { last, saw: 0 },
+            .Cleaning { left, .. } => if m.broken is .ListAsCleaned { .Done { at: 0, end: 0 } } else { .Cleaning { at: 0, left } },
+            .Done { .. } => .Done { at: 0, end: 0 },
+            .Ended { .. } => .Ended { at: 0 },
+            .Unused => .Unused,
+        }
+    }
+    txns
+}
+
+/// One step of undoing. None if the old version is missing or the log is full.
+priv fn undo_newest(m: CleanModel, mut s: CleanDb, txn: u8) -> bool {
+    let last = newest_of(s.txns[txn])
+    if last == 0 {
+        if !put_record(mut s, .Ended { txn }) { return false }
+        s.txns[txn] = .Ended { at: s.end }
+        return true
+    }
+    let .Kept { key, cell, prev, .. } = old_at(s, last) else { return false }
+    let settled = if m.broken is .SettledReadTooEarly && s.txns[txn] is .Undoing { saw, .. } { saw } else { s.settled }
+    let back = put_back(m, s, cell, settled)
+    if !put_record(mut s, .Undid { txn, key, cell: back, next: prev, was: last }) { return false }
+    change_cell(mut s, key, back)
+    s.txns[txn] = match s.txns[txn] {
+        .Undoing { saw, .. } => .Undoing { last: prev, saw },
+        .Open { deletes, .. } => .Open { last: prev, deletes },
+        _ => s.txns[txn],
+    }
+    true
+}
+
+/// One step of cleaning. False if the old version is missing or the log is full.
+priv fn clean_newest(m: CleanModel, mut s: CleanDb, txn: u8) -> bool {
+    let .Cleaning { at, left } = s.txns[txn] else { return false }
+    if left == 0 {
+        if !put_record(mut s, .Cleaned { txn }) { return false }
+        s.txns[txn] = .Done { at, end: s.end }
+        return true
+    }
+    let .Kept { key, deletes, prev, .. } = old_at(s, left) else { return false }
+    if deletes && is_marker_of(m, s.leaves[key].cell, txn) {
+        if m.broken is .RemoveWithoutLog { s.leaves[key].cell = .Nothing }
+        else {
+            if !put_record(mut s, .Removed { txn, key, next: prev }) { return false }
+            change_cell(mut s, key, .Nothing)
+        }
+    }
+    s.txns[txn] = .Cleaning { at, left: prev }
+    true
+}
+
+priv fn clean_step(m: CleanModel, was: CleanDb, a: CleanAct) -> Option<CleanDb> {
+    let s = was.clone()
+    match a {
+        .WriteKey { txn, key } => {
+            if s.changes >= m.changes || key >= m.keys || (s.changes == 0 && key != 0) { return .None }
+            let started = s.txns[txn] is .Open { .. }
+            if !started && !(s.txns[txn] is .Unused && (txn == 1 || !(s.txns[txn - 1] is .Unused))) { return .None }
+            let cell = s.leaves[key].cell
+            if txn_of(cell) != txn && is_running(s.txns[txn_of(cell)]) { return .None }
+            let place = s.next_place
+            if place > CLEAN_PLACES { return .None }
+            let deletes = cell is .Live { .. }
+            if !put_record(mut s, .Wrote { txn, key, deletes, place }) { return .None }
+            s.places[place].mem = .Kept { txn, key, deletes, cell, prev: newest_of(s.txns[txn]) }
+            change_cell(mut s, key, if deletes { .Marker { txn, old: place } } else { .Live { value: s.end, txn, old: place } })
+            s.txns[txn] = .Open { last: place, deletes: deletes || (s.txns[txn] is .Open { deletes: true, .. }) }
+            s.next_place += 1
+            s.changes += 1
+        },
+        .CommitTxn { txn } => {
+            let .Open { last, deletes } = s.txns[txn] else { return .None }
+            if !put_record(mut s, .Committed { txn, deletes }) { return .None }
+            s.txns[txn] = if deletes { .Cleaning { at: s.end, left: last } } else { .Done { at: s.end, end: s.end } }
+        },
+        .RollBack { txn } => {
+            let .Open { last, .. } = s.txns[txn] else { return .None }
+            s.txns[txn] = .Undoing { last, saw: if m.broken is .SettledReadTooEarly { s.settled } else { 0 } }
+        },
+        .UndoOne { txn } => {
+            let to_savepoint = m.savepoints && s.txns[txn] is .Open { .. } && newest_of(s.txns[txn]) != 0
+            if !to_savepoint && !(s.txns[txn] is .Undoing { .. }) { return .None }
+            if !undo_newest(m, mut s, txn) { return .None }
+        },
+        .CleanOne { txn } => {
+            let seen = if m.broken is .CleanBeforeEveryoneSees { s.flushed } else { s.settled }
+            if !is_settled(s, txn, seen) || !clean_newest(m, mut s, txn) { return .None }
+        },
+        .Settle => {
+            let to = std.num.min(s.flushed, s.reader ?? ABSENT)
+            if to <= s.settled { return .None }
+            s.settled = to
+        },
+        .DropHistory => {
+            let any = false
+            for i in 1..=CLEAN_PLACES {
+                let .Kept { txn, .. } = old_at(s, i) else { continue }
+                let free = match s.txns[txn] {
+                    .Ended { at } => at <= s.settled,
+                    .Done { at, end } => at <= s.settled && (end <= s.flushed || m.broken is .DropBeforeCleanedIsFlushed),
+                    .Cleaning { at, .. } => at <= s.settled && m.broken is .DropWhileCleaning,
+                    _ => false,
+                }
+                if !free { continue }
+                s.places[i] = CleanPlace { disk: .Gone, mem: .Gone }
+                any = true
+            }
+            if !any { return .None }
+        },
+        .FlushRecords => {
+            if s.flushed == s.end { return .None }
+            // Flushing at any other time takes away crashes that were already tried, and allows nothing new.
+            if s.saving.is_none() && !(s.log[s.end] is .Committed { .. } | .Ended { .. } | .Cleaned { .. }) { return .None }
+            s.flushed = s.end
+            // Without readers, settling later than this only makes more states.
+            if !m.readers { s.settled = s.end }
+        },
+        .StartSaving => {
+            if s.saving.is_some() || s.checkpoints >= m.checkpoints || s.end == s.saved.from { return .None }
+            s.saving = .Some(CleanSaved { from: s.end, leaves: s.saved.leaves, txns: clean_list(m, s), next_place: s.next_place })
+            s.checkpoints += 1
+        },
+        .WriteLeaf { key } => {
+            if s.saving.is_none() || s.map[key] == s.leaves[key] { return .None }
+            s.map[key] = s.leaves[key]
+        },
+        .FinishSaving => {
+            let .Some(next) = s.saving else { return .None }
+            if s.flushed < next.from { return .None }
+            for key in 0u8..2 {
+                if s.flushed < s.map[key].lsn { return .None }
+                for lsn in 1..=next.from {
+                    let changed: u8 = match s.log[lsn] { .Wrote { key: k, .. } | .Undid { key: k, .. } | .Removed { key: k, .. } => k, _ => 2 }
+                    if changed == key && s.map[key].lsn < lsn { return .None }
+                }
+            }
+            for i in 1..=CLEAN_PLACES {
+                let .Kept { txn, .. } = s.places[i].mem else { continue }
+                if !needs_no_history(m, s.txns[txn], s.flushed) { s.places[i].disk = s.places[i].mem }
+            }
+            next.leaves = s.map
+            s.saved = next
+            s.saving = .None
+        },
+        .OpenReader => {
+            if !m.readers || s.reader.is_some() { return .None }
+            s.reader = .Some(s.flushed)
+        },
+        .CloseReader => {
+            if s.reader.is_none() { return .None }
+            s.reader = .None
+        },
+        .Crash { log_end, arrived } => {
+            if s.crashes >= m.crashes || log_end < s.flushed || log_end > s.end || arrived >= arrivals(s) { return .None }
+            return .Some(clean_replay(m, s, log_end, arrived))
+        },
+    }
+    .Some(s)
+}
+
+/// Undo what's unfinished, finish all cleaning, and look for anything wrong or left behind.
+priv fn judge_finished(m: CleanModel, was: CleanDb, op: str, mut broken: Vec<verify.FailureId>) {
+    let s = was.clone()
+    let end = s.end
+    for t in 1..=CLEAN_TXNS {
+        if s.txns[t] is .Open { last, .. } { s.txns[t] = .Undoing { last, saw: s.settled } }
+        while newest_of(s.txns[t]) != 0 {
+            s.end = end
+            if !undo_newest(m, mut s, t) {
+                broken.push(verify.FailureId.invariant(op, .Custom("undo-finds-no-old-version")))
+                return
+            }
+        }
+    }
+    for t in 1..=CLEAN_TXNS {
+        while s.txns[t] is .Cleaning { left, .. } && left != 0 {
+            s.end = end
+            if !clean_newest(m, mut s, t) {
+                broken.push(verify.FailureId.invariant(op, .Custom("cleaning-finds-no-old-version")))
+                return
+            }
+        }
+    }
+    for key in 0u8..2 {
+        let shown: u8 = match s.leaves[key].cell { .Live { value, .. } => value, _ => ABSENT }
+        if s.leaves[key].cell is .Marker { .. } { broken.push(verify.FailureId.invariant(op, .Custom("marker-left"))) }
+        if shown != clean_truth(was, was.end, key) { broken.push(verify.FailureId.invariant(op, .Custom("wrong-row"))) }
+    }
+}
+
+priv fn judge_clean_reader(s: CleanDb, snap: u8, key: u8, mut broken: Vec<verify.FailureId>) {
+    let cell = s.leaves[key].cell
+    loop {
+        let old: u8 = match cell { .Nothing => 0, .Live { old, .. } | .Marker { old, .. } => old }
+        if txn_of(cell) == 0 || is_settled(s, txn_of(cell), snap) { break }
+        let .Kept { cell: older, .. } = old_at(s, old) else {
+            broken.push(verify.FailureId.invariant("read", .Custom("old-version-missing")))
+            return
+        }
+        cell = older
+    }
+    let shown: u8 = match cell { .Live { value, .. } => value, _ => ABSENT }
+    if shown != clean_truth(s, snap, key) { broken.push(verify.FailureId.invariant("read", .Custom("wrong-row"))) }
+}
+
+impl verify.Model<CleanDb, CleanAct> for CleanModel {
+    fn init(_m: Self, mut out: Vec<CleanDb>) {
+        let leaf = CleanLeaf { cell: .Live { value: 0, txn: 0, old: 0 }, lsn: 0 }
+        let txns: [CleanTxn; 4] = [CleanTxn.Unused; 4]
+        out.push(CleanDb {
+            log: [CleanRec.Nothing; 17], end: 0, flushed: 0, leaves: [leaf, leaf], map: [leaf, leaf],
+            places: [CleanPlace { disk: .Gone, mem: .Gone }; 7], next_place: 1, txns,
+            saved: CleanSaved { from: 0, leaves: [leaf, leaf], txns, next_place: 1 },
+            saving: .None, reader: .None, settled: 0, changes: 0, checkpoints: 0, crashes: 0,
+        })
+    }
+
+    fn actions(m: Self, s: CleanDb, mut out: Vec<CleanAct>) {
+        let all: Vec<CleanAct> = [.Settle, .DropHistory, .FlushRecords, .StartSaving, .FinishSaving, .OpenReader, .CloseReader]
+        for key in 0..m.keys {
+            all.push(.WriteLeaf { key })
+            for txn in 1..=CLEAN_TXNS { all.push(.WriteKey { txn, key }) }
+        }
+        for txn in 1..=CLEAN_TXNS {
+            all.push(.CommitTxn { txn })
+            all.push(.RollBack { txn })
+            all.push(.UndoOne { txn })
+            all.push(.CleanOne { txn })
+        }
+        if s.crashes < m.crashes {
+            for log_end in s.flushed..=s.end { for arrived in 0..arrivals(s) { all.push(.Crash { log_end, arrived }) } }
+        }
+        for a in all { if clean_step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+
+    fn step(m: Self, s: CleanDb, a: CleanAct) -> Option<CleanDb> { clean_step(m, s, a) }
+
+    fn check(m: Self, s: CleanDb, mut broken: Vec<verify.FailureId>) {
+        if s.reader is .Some(snap) { for key in 0..m.keys { judge_clean_reader(s, snap, key, mut broken) } }
+        let calm = s.clone()
+        calm.reader = .None
+        calm.settled = calm.end
+        judge_finished(m, calm, "finish", mut broken)
+        for log_end in s.flushed..=s.end {
+            for arrived in 0..arrivals(s) { judge_finished(m, clean_replay(m, s, log_end, arrived), "recover", mut broken) }
+        }
+    }
+}
+
+impl verify.Named<CleanAct> for CleanModel {
+    fn action_name(_m: Self, a: CleanAct) -> str {
+        match a {
+            .WriteKey { txn, key } => "txn $txn deletes or inserts $key",
+            .CommitTxn { txn } => "commit $txn",
+            .RollBack { txn } => "roll back $txn",
+            .UndoOne { txn } => "undo one of $txn",
+            .CleanOne { txn } => "clean one of $txn",
+            .Settle => "settle what everyone sees",
+            .DropHistory => "drop history",
+            .FlushRecords => "flush log",
+            .StartSaving => "start checkpoint",
+            .WriteLeaf { key } => "write page $key",
+            .FinishSaving => "finish checkpoint",
+            .OpenReader => "open reader",
+            .CloseReader => "close reader",
+            .Crash { log_end, arrived } => "crash, log kept to $log_end, history $arrived",
+        }
+    }
+}
+
+priv fn explore_clean(m: CleanModel) -> verify.Proof<CleanAct> {
+    verify.spec<CleanModel, CleanDb, CleanAct>(m).try_explore(.{ name: "clean", max_states: .Some(3_000_000) }).verdict
+}
+
+test "deletes are cleaned whatever a crash or checkpoint does" {
+    explore_clean(CleanModel { changes: 2, checkpoints: 1, crashes: 1 }).assert_proved()
+}
+
+test "readers see deleted rows until they close" {
+    explore_clean(CleanModel { keys: 1, changes: 3, readers: true }).assert_proved()
+}
+
+test "going back to a savepoint leaves no marker" {
+    explore_clean(CleanModel { keys: 1, changes: 3, savepoints: true }).assert_proved()
+}
+
+test "long random runs of deletes and cleaning" {
+    let m = CleanModel { changes: 5, checkpoints: 2, crashes: 2, readers: true, savepoints: true }
+    verify.spec<CleanModel, CleanDb, CleanAct>(m).campaign(.{ name: "clean", trials: 20_000, max_steps: 60 })
+}
+
+test "breaking any cleaning rule is caught" {
+    let with_readers: Vec<(str, CleanBreak)> = [
+        ("R23 undo puts back a marker everyone sees", .RestoreSettledMarker),
+        ("R23 undo never puts a marker back", .NeverRestoreMarker),
+        ("R23 undo looks before it locks the leaf", .SettledReadTooEarly),
+        ("R23 remove another transaction's marker", .RemoveAnyMarker),
+        ("R13 clean before everyone sees the delete", .CleanBeforeEveryoneSees),
+    ]
+    let with_crashes: Vec<(str, CleanBreak)> = [
+        ("R23 remove a marker without logging it", .RemoveWithoutLog),
+        ("R23 count a commit with cleaning left as finished", .CommittedIsFinished),
+        ("R23 leave the cleaning out of the checkpoint", .ListAsCleaned),
+        ("R23 commit without saying there's cleaning", .CommitDoesNotSay),
+        ("R13 drop history that cleaning needs", .DropWhileCleaning),
+        ("R13 drop history before the end of cleaning is flushed", .DropBeforeCleanedIsFlushed),
+    ]
+    let verdicts: Vec<verify.BreakVerdict> = []
+    for rule in with_readers {
+        let m = CleanModel { broken: rule.1, keys: 1, changes: 3, readers: true }
+        verdicts.push(verify.breaks(rule.0, explore_clean(m), .{}))
+    }
+    for rule in with_crashes {
+        let m = CleanModel { broken: rule.1, keys: 1, changes: 2, checkpoints: 1, crashes: 1 }
+        verdicts.push(verify.breaks(rule.0, explore_clean(m), .{}))
+    }
+    verify.assert_all_break(verdicts)
+}
