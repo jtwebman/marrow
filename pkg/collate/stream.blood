@@ -1,0 +1,227 @@
+/// Turns text into collation elements, a few at a time: 32 bits of primary weight, 16 of secondary, 16 of tertiary.
+///
+/// The top two bits of the tertiary are the case and bits 7 and 6 the quaternary weight. An element with nothing but a primary
+/// weight is a space or a sign that only counts at the fourth level.
+namespace collate
+
+/// Ends more than this many characters before the end of what's read are safe: no run of characters is longer.
+priv const LONGEST_RUN: u64 = 32
+
+struct Stream {
+    at: u64
+    /// Characters taken apart that belong together, from `from` on. `ended` once the last of them is in.
+    window: Vec<u32>
+    from: u64
+    ended: bool
+    elements: Vec<u64>
+    next: u64
+    after_variable: bool
+}
+
+fn Stream.new(at: u64) -> Stream {
+    Stream { at, window: [], from: 0, ended: true, elements: [], next: 0, after_variable: false }
+}
+
+/// The next element, or 0 at the end. Elements that weigh nothing are left out.
+@inline
+fn Stream.element(mut s: Stream, o: Collation, text: [u8]) -> u64 {
+    loop {
+        if s.next < s.elements.len() {
+            let e = s.elements[s.next]
+            s.next += 1
+            return e
+        }
+        s.elements.clear()
+        s.next = 0
+        if !s.read(o, text) { return 0 }
+    }
+}
+
+/// Reads one character, or one number, or one step of what's in the window. False at the end of the text.
+priv fn Stream.read(mut s: Stream, o: Collation, text: [u8]) -> bool {
+    if s.from < s.window.len() {
+        s.read_window(o, text)
+        return true
+    }
+    if s.at >= text.len() { return false }
+    let r = read_at(text, s.at)
+    if o.numbers && digit_value(r.c).is_some() {
+        s.at = push_number(mut s.elements, o, text, s.at)
+        s.after_variable = false
+        return true
+    }
+    let after = s.at + r.size
+    let syllable = is_hangul_syllable(r.c)
+    let alone = after >= text.len() || !o.language.is_tail(read_at(text, after).c)
+    if alone && !(o.language.flags & HANGUL != 0 && (syllable || r.c >= 0x1100 && r.c < 0x1200)) {
+        s.at = after
+        if syllable {
+            let parts: Vec<u32> = Vec.with_capacity(3)
+            push_parts(mut parts, r.c)
+            for c in parts { s.push_entry(o, o.language.entry(c), c) }
+        } else {
+            s.push_entry(o, o.language.entry(r.c), r.c)
+        }
+        return true
+    }
+    s.window.clear()
+    s.from = 0
+    s.ended = false
+    s.fill(o, text)
+    s.read_window(o, text)
+    true
+}
+
+/// Reads on until there's enough to look ahead, or up to the first character that doesn't belong to what's before it.
+priv fn Stream.fill(mut s: Stream, o: Collation, text: [u8]) {
+    if s.from > 0 {
+        s.window.drop_front(s.from)
+        s.from = 0
+    }
+    while !s.ended && s.window.len() < 2 * LONGEST_RUN {
+        s.at = push_segment(mut s.window, text, s.at)
+        s.ended = s.at >= text.len() || !s.joins(o, text)
+    }
+}
+
+priv fn Stream.joins(s: Stream, o: Collation, text: [u8]) -> bool {
+    let c = read_at(text, s.at).c
+    if o.numbers && digit_value(c).is_some() { return false }
+    o.language.is_tail(c) || (o.language.flags & HANGUL != 0 && is_hangul_syllable(c))
+}
+
+/// The longest run of characters that has an entry of its own, then the marks after it that go with it too.
+/// https://www.unicode.org/reports/tr10/#S2.1
+priv fn Stream.read_window(mut s: Stream, o: Collation, text: [u8]) {
+    if !s.ended && s.window.len() - s.from < LONGEST_RUN { s.fill(o, text) }
+    let c = s.window[s.from] & CHARACTER
+    s.from += 1
+    let entry = o.language.entry(c)
+    if entry.word & 0xFF != RUNS {
+        s.push_entry(o, entry, c)
+        return
+    }
+    let own = entry.own
+    let node = Place { at: (entry.word >> 8).to_u64(), own, ends: false }
+    let best = node.word()
+    let end = s.from
+    let deep = node
+    for i in s.from..s.window.len() {
+        let .Some(below) = deep.below(s.window[i] & CHARACTER) else { break }
+        deep = below
+        if deep.word() != NOTHING {
+            best = deep.word()
+            node = deep
+            end = i + 1
+        }
+    }
+    s.from = end
+    let last: u32 = 0
+    let i = end
+    while i < s.window.len() {
+        let class = class_of(s.window[i])
+        if class == 0 { break }
+        // A mark with one of its own class before it that's left out stays with that one.
+        if class > last && node.below(s.window[i] & CHARACTER) is .Some(below) && below.word() != NOTHING {
+            best = below.word()
+            node = below
+            for j in i + 1..s.window.len() { s.window[j - 1] = s.window[j] }
+            s.window.truncate(s.window.len() - 1)
+        } else {
+            last = class
+            i += 1
+        }
+    }
+    s.push_entry(o, Entry { word: best, own }, c)
+}
+
+/// A place in the tree of runs that start with one character.
+@derive(Copy)
+struct Place { at: u64, own: bool, ends: bool }
+
+fn Place.field(p: Place, i: u64) -> u32 {
+    if p.own { own_word(LANGUAGE_NODES + (p.at + i) * 4) } else { root_word(ROOT_NODES + (p.at + i) * 4) }
+}
+
+priv fn Place.word(p: Place) -> u32 { p.field(0) }
+
+fn Place.below(p: Place, c: u32) -> Option<Place> {
+    if p.ends { return .None }
+    let low: u64 = 0
+    let high = p.field(1).to_u64()
+    while low < high {
+        let middle = (low + high) / 2
+        let link = p.field(2 + middle * 2)
+        let there = link & ~LAST
+        if there == c {
+            // What ends here has its entry in place of where the next node is.
+            return .Some(if link & LAST != 0 {
+                Place { at: p.at + 3 + middle * 2, own: p.own, ends: true }
+            } else {
+                Place { at: p.field(3 + middle * 2).to_u64(), own: p.own, ends: false }
+            })
+        }
+        if there < c { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+fn Stream.push_entry(mut s: Stream, o: Collation, entry: Entry, c: u32) {
+    let word = entry.word
+    let tag = word & 0xFF
+    if tag < NOTHING {
+        s.push_element(o, simple_element(word))
+    } else if tag == LONG_PRIMARY {
+        s.push_element(o, (word & 0xFFFF_FF00).to_u64() << 32 | COMMON_LOWER)
+    } else if tag == FULL {
+        s.push_element(o, full_element(word, entry.own))
+    } else if tag == FEW {
+        let at = (word >> 13).to_u64() * 4 + if entry.own { LANGUAGE_FEW } else { ROOT_FEW }
+        for i in 0..(word >> 8 & 31).to_u64() {
+            let one = if entry.own { own_word(at + i * 4) } else { root_word(at + i * 4) }
+            s.push_entry(o, Entry { word: one, own: entry.own }, c)
+        }
+    } else if tag == RUNS {
+        s.push_entry(o, Entry { word: Place { at: (word >> 8).to_u64(), own: entry.own, ends: false }.word(), own: entry.own }, c)
+    } else if tag == LINEAR {
+        s.push_element(o, linear_primary(word, c) << 32 | COMMON_LOWER)
+    } else {
+        s.push_element(o, implicit_primary(c) << 32 | COMMON_LOWER)
+    }
+}
+
+@inline
+fn simple_element(word: u32) -> u64 {
+    let w = word.to_u64()
+    (w >> 16) << 48 | (w >> 8 & 0xFF) << 24 | (w & 0xFF) << 8
+}
+
+priv fn full_element(word: u32, own: bool) -> u64 {
+    let at = (word >> 8).to_u64() * 8
+    if own {
+        let t: [u8] = LANGUAGES
+        std.bytes.load_u64_le(t, LANGUAGE_FULL + at)
+    } else {
+        let t: [u8] = ROOT
+        std.bytes.load_u64_le(t, ROOT_FULL + at)
+    }
+}
+
+/// U+FFFE has the lowest weight of all, which isn't a sign to leave out.
+priv const FIRST_VARIABLE: u64 = 0x0300_0000
+
+@inline
+fn Stream.push_element(mut s: Stream, o: Collation, e: u64) {
+    let p = e >> 32
+    if p == 0 {
+        if e != 0 && !s.after_variable { s.elements.push(e) }
+        return
+    }
+    if p <= o.variable_top && p >= FIRST_VARIABLE {
+        s.after_variable = true
+        if o.strength >= 4 { s.elements.push(o.reordered(p) << 32) }
+        return
+    }
+    s.after_variable = false
+    s.elements.push(if o.moves.list.is_empty() { e } else { o.reordered(p) << 32 | (e & 0xFFFF_FFFF) })
+}
