@@ -1,4 +1,4 @@
-/// Which part of a table a condition leaves to read.
+/// Which part of a path a condition leaves to read.
 namespace run
 
 struct Span {
@@ -9,52 +9,80 @@ struct Span {
     single: bool
 }
 
-/// The keys that `pins` leave. A pin whose value can't be worked out leaves them all: the filter will tell, if there's
-/// a row to tell it about.
-fn span_of(shape: Shape, pins: [expr.Pin], params: [types.Value], env: types.Env) -> Span {
+priv fn nothing() -> Span { Span { from: [], to: .Some([]), single: true } }
+
+/// The keys that the path's tests leave. A test whose value can't be worked out leaves them all: the filter will tell,
+/// if there's a row to tell it about.
+fn span_of(p: Path, params: [types.Value], env: types.Env) -> Span {
     let start: Vec<u8> = []
-    for i in 0..shape.key.len() {
-        match exact_key(shape, pins, shape.key[i], params, env) {
-            .At { value, .. } => value.push_key(mut start, types.ASC)
-            .Nothing => return Span { from: [], to: .Some([]), single: true }
-            .Everything => return part_of(shape, pins, shape.key[i], move start, params, env)
+    let has_null = false
+    for i in 0..p.keys.len() {
+        match p.exact_key(i, params, env) {
+            .At { value, .. } => {
+                value.push_key(mut start, p.keys[i].order)
+                has_null = has_null || value.is_null()
+            }
+            .Nothing => return nothing()
+            .Everything => return p.part_of(i, move start, params, env)
         }
     }
-    if shape.key.is_empty() { return Span { from: [], to: .None, single: false } }
-    Span { to: after(start), from: start, single: true }
+    if p.keys.is_empty() { return Span { from: [], to: .None, single: false } }
+    Span { to: after(start), from: start, single: p.is_unique && !(has_null && p.nulls_distinct) }
 }
 
-priv fn key_of(shape: Shape, p: expr.Pin, params: [types.Value], env: types.Env) -> expr.Key {
-    let .Ok(value) = try p.value.once(params, env) else { return .Everything }
-    p.key(move value, shape.table.columns[p.column.column].of)
+/// `.None` if the test's value can't be worked out.
+priv fn Path.key_of(p: Path, t: expr.Test, params: [types.Value], env: types.Env) -> Option<expr.Key> {
+    match t.how {
+        .Null => .Some(.At { op: .Eq, value: .Null })
+        .NotNull => .Some(.Everything)
+        .Is { op, value } => {
+            let .Ok(v) = try value.once(params, env) else { return .None }
+            .Some(expr.key_for(op, move v, p.keys[t.key].of))
+        }
+    }
 }
 
-priv fn exact_key(shape: Shape, pins: [expr.Pin], column: u32, params: [types.Value], env: types.Env) -> expr.Key {
-    let .Some(i) = expr.exact_pin(pins, expr.Place { table: 0, column }) else { return .Everything }
-    key_of(shape, pins[i], params, env)
+priv fn Path.exact_key(p: Path, i: u64, params: [types.Value], env: types.Env) -> expr.Key {
+    for t in p.tests {
+        if t.key.to_u64() == i && t.is_exact() && p.key_of(t, params, env) is .Some(k) && !(k is .Everything) { return k }
+    }
+    .Everything
 }
 
-/// The rows whose key begins with `start` and goes on with a value of `column` that suits every pin on it.
-priv fn part_of(shape: Shape, pins: [expr.Pin], column: u32, move start: Vec<u8>, params: [types.Value], env: types.Env) -> Span {
+/// The rows whose key begins with `start` and goes on with a value that suits every test on key `i`.
+priv fn Path.part_of(p: Path, i: u64, move start: Vec<u8>, params: [types.Value], env: types.Env) -> Span {
     let to: Option<Vec<u8>> = if start.is_empty() { .None } else { after(start) }
     let from = start.clone()
-    for p in pins {
-        if p.column.column != column { continue }
-        match key_of(shape, p, params, env) {
-            .Everything => ()
-            .Nothing => return Span { from: [], to: .Some([]), single: true }
+    let descending = p.keys[i].order.descending
+    for t in p.tests {
+        if t.key.to_u64() != i { continue }
+        let .Some(key) = p.key_of(t, params, env) else { continue }
+        // No test but IS NULL lets a null through.
+        let mark = start.clone()
+        types.push_key_mark(mut mark)
+        let (low, high): (Vec<u8>, Option<Vec<u8>>) = match key {
+            .Nothing => return nothing()
+            .Everything => (mark.clone(), after(mark))
             .At { op, value } => {
                 let edge = start.clone()
-                value.push_key(mut edge, types.ASC)
-                if op is .Gt | .Le { edge = after(edge) ?? edge }
-                if op is .Gt | .Ge | .Eq { if std.bytes.cmp(from, edge) is .Less { from = edge.clone() } }
-                if op is .Eq { edge = after(edge) ?? edge }
-                if op is .Lt | .Le | .Eq { if !(to is .Some(end) && !(std.bytes.cmp(edge, end) is .Less)) { to = .Some(move edge) } }
+                value.push_key(mut edge, p.keys[i].order)
+                let beyond = after(edge)
+                match if descending { mirrored(op) } else { op } {
+                    .Lt => (mark, .Some(edge))
+                    .Le => (mark, beyond)
+                    .Gt => (beyond ?? edge, after(mark))
+                    .Ge => (edge, after(mark))
+                    _ => (edge, beyond)
+                }
             }
         }
+        if std.bytes.cmp(from, low) is .Less { from = low }
+        if high is .Some(end) && !(to is .Some(now) && !(std.bytes.cmp(end, now) is .Less)) { to = .Some(end.clone()) }
     }
     Span { from, to, single: false }
 }
+
+priv fn mirrored(op: expr.Comparison) -> expr.Comparison { match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op } }
 
 /// The first key after all that begin with `key`, if there can be one.
 fn after(key: [u8]) -> Option<Vec<u8>> {

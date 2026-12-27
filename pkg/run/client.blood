@@ -119,9 +119,13 @@ pub struct Client {
     loose: Option<store.Snapshot>
     /// The tables that were made or emptied in this transaction, and how many savepoints there were.
     fresh: Vec<(u32, u64)>
+    /// The indexes that were made in this transaction, if it keeps to an older snapshot, whose rows they don't have.
+    built: Vec<u32>
     /// What VACUUM or ANALYZE found under its names so far.
     found: Vec<catalog.Named>
     change: Option<catalog.Change>
+    /// Fills an index that the change made.
+    build: Option<Build>
     answer: Option<Answer>
 }
 
@@ -140,7 +144,7 @@ pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     all.at_login("transaction_timeout", "0")
     Client {
         session, settings: all, settles: .None, shown: .None, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: Usual { modes, limits: Limits { statement: 0, lock: 0, transaction: 0, idle_in: 0, idle: 0 } }, keeps_time: false, ended: 0, kept: .None, savepoints: [], cache: catalog.Cache.new(), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
-        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], found: [], change: .None, answer: .None
+        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], built: [], found: [], change: .None, build: .None, answer: .None
     }
 }
 
@@ -171,7 +175,7 @@ pub fn Habits.new(move session: catalog.Session, move all: settings.Settings) ->
 pub fn Client.limits(c: Client) -> Limits { c.usual.limits }
 
 /// Whether no transaction is open and no statement runs.
-pub fn Client.is_idle(c: Client) -> bool { c.state is .Idle && !c.in_batch && !c.is_open && c.run.is_none() && c.change.is_none() && c.answer.is_none() }
+pub fn Client.is_idle(c: Client) -> bool { c.state is .Idle && !c.in_batch && !c.is_open && c.run.is_none() && c.change.is_none() && c.build.is_none() && c.answer.is_none() }
 
 /// Goes on as another session, and gives back what's to be kept of this one.
 pub fn Client.become(mut c: Client, move other: Habits) -> Habits requires c.is_idle() {
@@ -189,7 +193,7 @@ pub fn Client.outputs(c: Client) -> Vec<Output> { if c.shown is .Some(x) { [Outp
 pub fn Client.gives_rows(c: Client) -> bool { if c.shown is .Some(_) { true } else if c.copying is .Some(_) { false } else if c.planned is .Some(p) { p.plan.gives_rows() } else { false } }
 
 /// Whether it loads rows or changes a table, which may take long for good reasons.
-pub fn Client.does_bulk_work(c: Client) -> bool { c.change is .Some(_) || c.copying is .Some(how) && how.is_in() && c.run is .Some(_) }
+pub fn Client.does_bulk_work(c: Client) -> bool { c.change is .Some(_) || c.build is .Some(_) || c.copying is .Some(how) && how.is_in() && c.run is .Some(_) }
 
 /// How the rows of the running COPY look on the way.
 pub fn Client.copying(c: Client) -> Option<Copying> { c.copying.clone() }
@@ -378,6 +382,7 @@ pub fn Client.leave(mut c: Client, s: store.Store) {
 priv fn Client.close_work(mut c: Client, s: store.Store) {
     if std.mem.take(mut c.run) is .Some(run) { run.close(s) }
     if std.mem.take(mut c.change) is .Some(change) { change.close(s) }
+    if std.mem.take(mut c.build) is .Some(build) { build.close(s) }
     if std.mem.take(mut c.own) is .Some(at) { s.let_go(at) }
     c.reader = catalog.Reader.new()
     c.found.clear()
@@ -390,6 +395,7 @@ priv fn Client.forget_block(mut c: Client, s: store.Store) {
     if std.mem.take(mut c.kept) is .Some(at) { s.let_go(at) }
     c.savepoints.clear()
     c.fresh.clear()
+    c.built.clear()
 }
 
 /// Goes on until there are rows, it's done or it can't. The same `ast` must be given every time.
@@ -426,7 +432,7 @@ priv fn Client.advance(mut c: Client, s: store.Store, mut w: store.Worker, ast: 
             .None
         }
         .Run => c.go_on(s, mut w, numbers, mut out)
-        .Change => c.go_on_changing(s, mut w, ast)
+        .Change => if c.build is .Some(_) { c.go_on_building(s, mut w)? } else { c.go_on_changing(s, mut w, ast) }
         // Rows that can't be handed over must fail the statement, and once it commits that's too late.
         .Finish => if out.rows > 0 && c.txn.last is .Some(_) && c.state is .Idle && !c.more && !c.holds && c.answer is .Some(.Tag { .. }) { .Some(.Rows) } else { c.finish(s) }
         .Say => {
@@ -476,7 +482,8 @@ priv fn word_for(stmt: sql.Stmt) -> str {
         .Delete(_) => "DELETE"
         .CreateTable(_) => "CREATE TABLE"
         .CreateSchema { .. } => "CREATE SCHEMA"
-        .Drop { kind, .. } => if kind is .Table { "DROP TABLE" } else { "DROP SCHEMA" }
+        .CreateIndex { .. } => "CREATE INDEX"
+        .Drop { kind, .. } => match kind { .Table => "DROP TABLE", .Index => "DROP INDEX", _ => "DROP SCHEMA" }
         .Truncate { .. } => "TRUNCATE TABLE"
         _ => "SELECT"
     }
@@ -518,7 +525,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
                 .Err(e) => c.refuse(e.clone())
             }
         }
-        .CreateTable(_) | .CreateSchema { .. } | .Drop { .. } | .Truncate { .. } => {
+        .CreateTable(_) | .CreateSchema { .. } | .CreateIndex { .. } | .Drop { .. } | .Truncate { .. } => {
             if c.modes.read_only { return c.fail_with("25006", "cannot execute ${word_for(stmt)} in a read-only transaction") }
             c.keep_snapshot(s)
             c.change = .Some(catalog.Change.new(ast, c.stmt, c.txn))
@@ -762,7 +769,7 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
     let source: Option<catalog.Table> = if names.source is .Some(id) { .Some(c.find(s, mut w, at, ast, id)?) } else { .None }
     let (target, read) = (stamped(c.target), stamped(source))
     if ast.stmt(c.stmt) is .Copy(x) {
-        let (p, how) = plan_copy(ast, x, c.target, source, c.session.env, c.modes.read_only)?
+        let (p, how) = plan_copy(ast, x, c.target, source, c.session.env, c.built, c.modes.read_only)?
         c.copying = .Some(how)
         c.planned = .Some(Planned { plan: p, target, source: read, checked_at: at.at, lasts: false })
         return c.run_plan(ast)?
@@ -791,13 +798,13 @@ priv fn Client.suits(c: Client, p: Plan) -> bool { if c.promise is .Some(said) {
 /// The plan, and whether anyone else who sends this text would get the same.
 priv fn Client.make_plan(c: Client, ast: sql.Ast, source: Option<catalog.Table>) -> (Plan, bool) fails { expr.Error } {
     let given = if c.known is .Some(known) { expr.Params.of(known) } else { expr.Params.none() }
-    let .Some(said) = c.promise else { return (plan(ast, c.stmt, c.target, source, given, c.session.env)?, true) }
+    let .Some(said) = c.promise else { return (plan(ast, c.stmt, c.target, source, given, c.session.env, c.built)?, true) }
     let env = types.Env { now: said.now, ..c.session.env.clone() }
-    if (try plan(ast, c.stmt, c.target, source, given, env)) is .Ok(p) && c.suits(p) { return (p.clone(), true) }
+    if (try plan(ast, c.stmt, c.target, source, given, env, c.built)) is .Ok(p) && c.suits(p) { return (p.clone(), true) }
     // The tables changed so much that its parameters would have other types now.
     let known: Vec<Option<types.Type>> = []
     for t in said.params { known.push(.Some(t)) }
-    (plan(ast, c.stmt, c.target, source, expr.Params.of(known), env)?, false)
+    (plan(ast, c.stmt, c.target, source, expr.Params.of(known), env, c.built)?, false)
 }
 
 priv fn Client.run_plan(mut c: Client, ast: sql.Ast) fails { expr.Error } {
@@ -904,10 +911,28 @@ priv fn Client.go_on_changing(mut c: Client, s: store.Store, mut w: store.Worker
         .Done => {
             c.answer = .Some(.Tag { tag: word_for(ast.stmt(c.stmt)) })
             c.doing = .Finish
+            if change.to_build is .Some((table, place)) {
+                match try Build.new(table, place, c.most_memory) {
+                    .Ok(b) => {
+                        c.build = .Some(b)
+                        c.doing = .Change
+                    }
+                    .Err(e) => c.refuse(e)
+                }
+                if c.kept is .Some(_) { c.built.push(table.indexes[place].id) }
+            }
             for id in change.emptied { c.fresh.push((id, c.savepoints.len())) }
         }
         .Refused { error } => c.refuse(error.clone())
     }
     for n in change.notices { c.tell(n.clone()) }
+    .None
+}
+
+priv fn Client.go_on_building(mut c: Client, s: store.Store, mut w: store.Worker) -> Option<Reply> fails { store.Stop } {
+    let .Some(b) = std.mem.take(mut c.build) else { return .None }
+    let got = try b.attempt(s, mut w, mut c.txn, std.u64.MAX, c.session.env)
+    c.build = .Some(b)
+    if (move got)? is .Some(e) { c.refuse(e) } else { c.doing = .Finish }
     .None
 }

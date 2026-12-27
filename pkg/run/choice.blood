@@ -1,0 +1,168 @@
+/// Choosing how to get at a table's rows: in the order of the table's own key, or through an index.
+namespace run
+
+/// A way to a table's rows, sorted by `keys`. Whatever it finds, the statement's filter still has to run.
+struct Path {
+    /// `.None` if it's the table itself.
+    index: Option<Through>
+    keys: Vec<Path.Key>
+    /// What the statement says about the keys.
+    tests: Vec<expr.Test>
+    /// No two rows are alike in all keys, though a null may be unlike every other.
+    is_unique: bool
+    nulls_distinct: bool
+    order: store.Order
+}
+
+struct Through { id: u32, tree: store.Tree, entry: row.Layout, uses: Vec<u32> }
+
+struct Path.Key { of: types.Type, order: types.SortOrder }
+
+/// What a statement wants from a table.
+struct Wanted {
+    filter: Option<expr.Bound>
+    sort: Vec<(expr.Bound, types.SortOrder)>
+    /// It stops after some rows.
+    is_limited: bool
+}
+
+fn whole_table() -> Path { Path { index: .None, keys: [], tests: [], is_unique: false, nulls_distinct: true, order: .Up } }
+
+/// A path that could be taken, and what's good about it.
+priv struct Candidate {
+    path: Path
+    gives_order: bool
+    /// Compared from the first on. More is better.
+    merits: [u64; 7]
+}
+
+/// Picks a way to the rows of `table`, the number that the statement has for it, and says whether it gives them in the
+/// order wanted. Indexes in `blind` can't be read.
+///
+/// We don't count rows yet, so this goes by what the conditions look like: one row is best, then the way with the most
+/// keys that are given, then one with a range. A way that's only good for its order is worth it if there's a LIMIT.
+fn choose(shape: Shape, t: expr.Tree, table: u32, want: Wanted, blind: Vec<u32>) -> (Path, bool) fails { expr.Error } {
+    let m = t.matcher(want.filter, table)?
+    let best = shape.own_path(mut m, want)?
+    for ix in shape.table.indexes {
+        if blind.contains(ix.id) { continue }
+        if shape.path_through(mut m, ix, want)? is .Some(c) && c.is_better(best) { best = c }
+    }
+    (best.path, best.gives_order)
+}
+
+priv fn Candidate.is_better(a: Candidate, b: Candidate) -> bool {
+    for i in 0..7 { if a.merits[i] != b.merits[i] { return a.merits[i] > b.merits[i] } }
+    false
+}
+
+/// A key that rows are sorted by.
+priv struct Sorted { alone: expr.Alone, order: types.SortOrder, never_null: bool }
+
+priv fn Shape.sorted_column(shape: Shape, column: u32, order: types.SortOrder) -> Sorted {
+    let c = shape.table.columns[column]
+    Sorted { alone: expr.column_alone(shape.table.named(.None).columns[column], column), order, never_null: c.not_null }
+}
+
+priv fn Shape.own_path(shape: Shape, mut m: expr.Matcher, want: Wanted) -> Candidate fails { expr.Error } {
+    let keys: Vec<Sorted> = []
+    for c in shape.key { keys.push(shape.sorted_column(c, types.ASC)) }
+    let count = keys.len()
+    judge(mut m, whole_table(), keys, count, count > 0, false, count > 0, want)?
+}
+
+/// `.None` if the index doesn't have every row that the statement wants.
+priv fn Shape.path_through(shape: Shape, mut m: expr.Matcher, ix: catalog.Index, want: Wanted) -> Option<Candidate> fails { expr.Error } {
+    let t = shape.table
+    let is_partial = false
+    if t.condition_work(ix)? is .Some(x) {
+        if !m.implies(x.alone) { return .None }
+        is_partial = !x.alone.is_always()
+    }
+    let through = Through { id: ix.id, tree: ix.tree, entry: entry_layout(t, ix)?, uses: [] }
+    let keys: Vec<Sorted> = []
+    for k in ix.keys {
+        match k.of {
+            .Column(c) => {
+                keys.push(shape.sorted_column(c, k.order))
+                through.uses.push(c)
+            }
+            .Expr(w) => {
+                let x = t.key_work(w)?
+                for c in x.alone.columns() { through.uses.push(c) }
+                keys.push(Sorted { alone: x.alone.clone(), order: k.order, never_null: false })
+            }
+        }
+    }
+    // Rows that are alike in these come in the order of the table's key.
+    for c in shape.key { keys.push(shape.sorted_column(c, types.ASC)) }
+    let path = Path { index: .Some(through), nulls_distinct: ix.nulls_distinct, ..whole_table() }
+    .Some(judge(mut m, path, keys, ix.keys.len(), ix.is_unique, is_partial, shape.key.len() > 0, want)?)
+}
+
+/// `count` of the keys are the path's own.
+priv fn judge(mut m: expr.Matcher, move path: Path, keys: Vec<Sorted>, count: u64, is_unique: bool, is_partial: bool, has_key: bool, want: Wanted) -> Candidate fails { expr.Error } {
+    let alone: Vec<expr.Alone> = []
+    for k in keys { alone.push(k.alone.clone()) }
+    let tests = m.tests(alone)?
+    let exact: Vec<bool> = Vec.filled(keys.len(), false)
+    let never_null: Vec<bool> = []
+    for k in keys { never_null.push(k.never_null) }
+    let (has_low, has_high) = (Vec.filled<bool>(keys.len(), false), Vec.filled<bool>(keys.len(), false))
+    for x in tests {
+        if x.is_exact() { exact[x.key] = true }
+        if !(x.how is .Null) { never_null[x.key] = true }
+        if x.how is .Is { op: .Gt | .Ge, .. } { has_low[x.key] = true }
+        if x.how is .Is { op: .Lt | .Le, .. } { has_high[x.key] = true }
+    }
+    let given: u64 = 0
+    while given < count && exact[given] { given += 1 }
+    let all_there = true
+    for i in 0..count { all_there = all_there && never_null[i] }
+    let is_sure = is_unique && (all_there || !path.nulls_distinct)
+    let range: u64 = 0
+    if given < count { for has in [has_low[given], has_high[given], is_partial] { if has { range += 1 } } } else if is_partial { range = 1 }
+    let enough: Option<u64> = if is_sure { .Some(count) } else if has_key { .Some(keys.len()) } else { .None }
+    let order = order_of(mut m, keys, alone, exact, never_null, enough, want.sort)?
+    if order is .Some(o) { path.order = o }
+    path.is_unique = is_unique
+    for i in 0..count { path.keys.push(Path.Key { of: keys[i].alone.of, order: keys[i].order }) }
+    for x in tests { if x.key.to_u64() < count { path.tests.push(x.clone()) } }
+    let gives_order = order is .Some(_)
+    let merits: [u64; 7] = [
+        if is_sure && given == count { 1 } else { 0 }
+        given
+        range
+        if gives_order && want.is_limited { 1 } else { 0 }
+        if path.index is .None { 1 } else { 0 }
+        if gives_order { 1 } else { 0 }
+        // With less to read.
+        100 - std.num.min(count, 100)
+    ]
+    Candidate { path, gives_order, merits }
+}
+
+/// Which way to read the keys to get what ORDER BY wants, if either will do. No two rows are alike in the first `enough`.
+priv fn order_of(mut m: expr.Matcher, keys: Vec<Sorted>, alone: [expr.Alone], exact: Vec<bool>, never_null: Vec<bool>, enough: Option<u64>, sort: Vec<(expr.Bound, types.SortOrder)>) -> Option<store.Order> fails { expr.Error } {
+    if sort.is_empty() { return .None }
+    let order: Option<store.Order> = .None
+    let next: u64 = 0
+    for (x, wanted) in sort {
+        while next < keys.len() && exact[next] { next += 1 }
+        if enough is .Some(n) && next >= n { break }
+        let .Some(same) = m.keys_like(x, alone)? else { continue }
+        let says_nothing = false
+        for k in same { if exact[k] || k.to_u64() < next { says_nothing = true } }
+        if says_nothing { continue }
+        if !same.contains(next.to_u32()) { return .None }
+        let k = keys[next].order
+        let way: store.Order = if k.descending == wanted.descending { .Up } else { .Down }
+        if order is .Some(o) && o != way { return .None }
+        let nulls_first = k.nulls_first != (way is .Down)
+        if !never_null[next] && nulls_first != wanted.nulls_first { return .None }
+        order = .Some(way)
+        next += 1
+    }
+    if order is .None { return .Some(.Up) }
+    order
+}

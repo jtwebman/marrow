@@ -5,7 +5,7 @@ priv const AT_ONCE: u64 = 64
 /// How often a statement gets rows before it lets others have a turn.
 priv const FETCHES: u64 = 8
 
-/// Goes through a table's rows.
+/// Goes through a table's rows, in the order of its key or of an index.
 struct Scan {
     tree: store.Tree
     range: store.Range
@@ -17,11 +17,26 @@ struct Scan {
     ended: bool
     single: bool
     fetches: u64
+    /// If `tree` is an index, how its entries look and where the rows are.
+    index: Option<(row.Layout, store.Tree)>
+    /// The row that the entry at `next` is for, if it was read already.
+    has_row: bool
+    row_key: Vec<u8>
+    row: Vec<u8>
+    is_bad: bool
 }
 
 fn Scan.new(tree: store.Tree, span: Span, order: store.Order) -> Scan {
     let range = if span.to is .Some(end) { store.Range.new(span.from, .Some(end), order) } else { store.Range.new(span.from, .None, order) }
-    Scan { tree, range, rows: store.Rows.new(), next: 0, len: 0, ended: false, single: span.single, fetches: 0 }
+    Scan { tree, range, rows: store.Rows.new(), next: 0, len: 0, ended: false, single: span.single, fetches: 0, index: .None, has_row: false, row_key: [], row: [], is_bad: false }
+}
+
+fn Scan.along(p: Path, table: store.Tree, params: [types.Value], env: types.Env) -> Scan {
+    let span = span_of(p, params, env)
+    let .Some(x) = p.index else { return Scan.new(table, span, p.order) }
+    let c = Scan.new(x.tree, span, p.order)
+    c.index = .Some((x.entry.clone(), table))
+    c
 }
 
 fn Scan.nothing() -> Scan { Scan.new(store.Tree { id: 0, root: 0 }, Span { from: [], to: .Some([]), single: true }, .Up) }
@@ -29,7 +44,10 @@ fn Scan.nothing() -> Scan { Scan.new(store.Tree { id: 0, root: 0 }, Span { from:
 /// Makes sure there's a row to look at. False once there are none left. Now and then it stops with `.Again`, so that a
 /// long scan doesn't keep others waiting.
 fn Scan.ready(mut c: Scan, s: store.Store, mut w: store.Worker, v: store.View) -> bool fails { store.Stop } {
-    if c.next < c.len { return true }
+    if c.next < c.len {
+        c.read_row(s, mut w, v)?
+        return true
+    }
     if c.ended { return false }
     c.next = 0
     c.len = 0
@@ -41,10 +59,32 @@ fn Scan.ready(mut c: Scan, s: store.Store, mut w: store.Worker, v: store.View) -
     c.fetches += 1
     c.len = c.rows.len()
     c.ended = !more || c.single
-    c.len > 0
+    if c.len == 0 { return false }
+    c.read_row(s, mut w, v)?
+    true
 }
 
-fn Scan.key(c: Scan) -> [u8] { c.rows.key(c.next) }
+/// Goes from the entry to its row. The same view that shows one shows the other.
+priv fn Scan.read_row(mut c: Scan, s: store.Store, mut w: store.Worker, v: store.View) fails { store.Stop } {
+    let .Some((entry, table)) = c.index else { return }
+    if c.has_row { return }
+    c.row_key.clear()
+    c.is_bad = !(c.rows.value(c.next) is .Here(body) && push_row_key(entry, c.rows.key(c.next), body, mut c.row_key))
+    if !c.is_bad { c.is_bad = !s.read(mut w, v, table, c.row_key, mut c.row)? }
+    c.has_row = true
+}
 
-/// The row's bytes, or nothing if they aren't where a table has them.
-fn Scan.body(c: Scan) -> Option<[u8]> { if c.rows.value(c.next) is .Here(bytes) { .Some(bytes) } else { .None } }
+/// Leaves the row behind.
+fn Scan.pass(mut c: Scan) {
+    c.next += 1
+    c.has_row = false
+}
+
+/// The key of the table's row.
+fn Scan.key(c: Scan) -> [u8] { if c.index is .Some(_) { c.row_key } else { c.rows.key(c.next) } }
+
+/// The row's bytes, or nothing if they aren't where they should be.
+fn Scan.body(c: Scan) -> Option<[u8]> {
+    if c.index is .Some(_) { return if c.is_bad { .None } else { .Some(c.row) } }
+    if c.rows.value(c.next) is .Here(bytes) { .Some(bytes) } else { .None }
+}
