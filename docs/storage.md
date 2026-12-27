@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R36** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R40** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -32,7 +32,7 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 ## Log (`app.db-wal`)
 
 - **LSN:** a byte position in the log that only ever grows.
-- **Regions:** the file is made of 1 MB regions, reused in any order. Region `n` holds the LSNs from `n` x 1 MB. Its header has the database ID, `n`, and an **epoch**: how many times the database has been opened for writing, with random bits below that count. The header is stored at both ends of the region, because losing the one that starts an epoch would hide everything after it. If a checkpoint is slow, the log adds regions, which are filled with zeros and flushed first (R33).
+- **Regions:** the file is made of regions, reused in any order. Each is as big as 16 pages: 128 KB with pages of 8 KB, so that a small database has a small log. Region `n` holds the LSNs from `n` times that. Its header has the database ID, `n`, and an **epoch**: how many times the database has been opened for writing, with random bits below that count. The header is stored at both ends of the region, because losing the one that starts an epoch would hide everything after it. If a checkpoint is slow, the log adds regions, which are filled with zeros and flushed first (R33).
 - **Batches:** records are written in batches. A batch has its length, start LSN, epoch, where the previous batch ended and its checksum, the LSN known to be flushed when it was written, and its own checksum.
 - **R1. Flushed sectors are never written again** until their region is reused. Batches start on a 4 KB boundary, so a torn write can only hurt data nobody was promised.
 - **R2. A commit is confirmed only after a flush that covers its commit record.** One flush covers every batch written before it started, so many commits share it.
@@ -42,7 +42,7 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 
 - A record describes one atomic change to one or more pages: for a row change, the tree page; for a split, every page involved. A row change also names the place in history where the old version goes, but not the old version itself (see History). It's replayed page by page, and a page is changed only if its LSN is older than the record's.
 - No full page images are needed after a checkpoint, as Postgres has to log, because we never overwrite a page in place and so can't tear one.
-- A record is at most 96 KB: the biggest page and a few keys. Bigger values are split over overflow pages, one record each.
+- A record is at most a page and a half: a whole page and a few keys. Bigger values are split over overflow pages, one record each.
 - **Some records hold a whole page,** without its blank part. A split holds the new right page, because the left one may already be newer on disk, and then nothing else has those rows. A merge, a new root level and a new page work the same way.
 - **The log's writer sits behind a gate,** so any helper thread can ask for a flush. One flush serves everyone who was waiting. An event loop never does it itself.
 
@@ -95,7 +95,7 @@ Its changed pages and its history are written out as memory fills, and all of it
 - **History:** the same as the log. Pages that depend on it are never written (R4).
 - **Data file:** the checkpoint is abandoned and writes stop too. No header points at the new slots, so the old checkpoint and the log are untouched.
 
-A **write** to the data file or history that fails because the disk is full stops nothing: the checkpoint is given up and can be tried again, and nothing it wrote counts. In the log it does stop writes, because later batches would follow a gap. That can't happen as long as the disk lets us write over our own zeros (see Disk space).
+A **write** that fails because the disk is full stops nothing for good. In the data file or history, the checkpoint is given up and can be tried again, and nothing it wrote counts. **R38. In the log, the batches that couldn't be written stay in memory and are written again to the same place, in the same order, before anything after them.** Nobody was told that they're safe, and no flush failed, so nothing on disk is in doubt. Until that works, no new change starts. With room set aside, this only happens where the disk doesn't let us write over our own zeros (see Disk space).
 
 ## Transactions and history
 
@@ -142,7 +142,7 @@ Some old versions leave work behind when nobody can see them any more: a deleted
 
 ### History (`app.db-history-1`, `-2`, ..)
 
-- **Append-only files of up to 64 MB,** numbered in order, which grow by a block at a time. Workers share up to 16 blocks of 1 MB to add to, and never more than half of those that fit in memory, so there's always a full one to write out when room is needed. (Each worker used to have its own. Then a few idle ones could hold all the memory for history, and everyone else waited for ever.) Flushed 4 KB sectors are never written again, as in the log.
+- **Append-only files of up to 64 MB,** numbered in order, which grow by one or more blocks at a time. A block is as big as 8 pages: 64 KB with pages of 8 KB. Workers share up to 16 blocks to add to, and never more than half of those that fit in memory, so there's always a full one to write out when room is needed. (Each worker used to have its own. Then a few idle ones could hold all the memory for history, and everyone else waited for ever.) Flushed 4 KB sectors are never written again, as in the log.
 - **Cleaning up is letting go of a file.** A reader needs everything since it started, so files mostly become free oldest first. One where nothing is needed any more goes even if some of its blocks were never used, as long as that's less than half. Up to 64 MB of them are kept and renamed to the next number when room is needed, and the rest are deleted.
 - **Split by size, not by time:** a busy minute could be gigabytes and a quiet one nothing.
 - **Not copied into the log.** Replaying a change finds the row exactly as it was, so it can save the old version again. That keeps the log small.
@@ -240,21 +240,65 @@ On a full disk nothing is lost, and everything that doesn't add data goes on:
 - **R32. Before a change is made, there's room for it, for the checkpoint after it, and for the one after that.** Two, because the slots that a checkpoint replaces are free only once it's done, and because the lists it writes stay in use until the next.
   - The writer thread works out how many pages may wait to be written, from the free slots and the most that map pages and lists could take. Everyone else only compares: changed pages, plus three for each change that's being made right now (a split changes three), must stay under that number. Counting changes one by one keeps this exact. The alternative was to guess ahead how many pages a whole operation needs.
   - Writing a page uses up a slot, so it lowers the number before the page stops counting as changed.
-  - Ordinary changes leave twice 32 slots and a bit more for each 512, deletes half of that, and ending transactions and cleaning leave nothing. The log is shared out the same way.
+  - Ordinary changes leave some slots for deletes, and deletes leave half of those for ending transactions and cleaning, which leave nothing. That's twice 8 slots in a new database, twice 32 in one with 400 pages, and a bit more for each 512 after that: undoing deletes can split pages again, and a small database has few to split. The log is shared out the same way: half a region, and a quarter.
 - **R33. The log has room to be opened once more.** After a crash, opening copies whatever isn't surely on disk to a new place (R11) and starts an epoch. So a change needs room for its own record, for a second copy of everything not yet proven, and for two regions. A new region gets a mark once its zeros are flushed. A region without one, left behind by a power cut, may have no room behind it and is made again.
-- **R34. A block of history is handed out only when its megabyte is on disk as zeros.** So a checkpoint can always write out the history it needs (R4). Two blocks are kept for deletes alone, in files of their own: deleting a row saves its old version too.
+- **R34. A block of history is handed out only when all of it is on disk as zeros.** So a checkpoint can always write out the history it needs (R4). Some blocks are kept for deletes alone, in files of their own: deleting a row saves its old version too. Once nothing needs a file of theirs any more, all its room is theirs again.
 - **Pages aren't merged while deleted rows go back into them.** They look nearly empty then, but would only have to be split again, into more pages than before. Every failed delete would leave less room for the next.
 - **R35. Backups give way.** When a change needs room, the writer first tries to make the files bigger, then makes a checkpoint, and as the last resort ends every running backup, which may be what holds the old slots, log and history. The backup then fails with a clear error. That's better than refusing changes for as long as someone reads a backup slowly.
 - **After a power cut,** a file may be longer than what we flushed, with nothing behind its end. So opening trusts only the slots the header counts, the log regions with a mark, and all but the last block of each history file. The rest is filled with zeros again.
-- Blood has no built-in way to ask how much disk is free, so our own reserve is the measure.
 
-What this costs: a new, empty database takes about 9 MB: 5 for the log, 3 for history and 1 for pages. After its first change it's 11. Without the reserve it was 1.
+### How much is set aside
+
+Three things, and each has a least that one change needs, whatever the size of the database:
+
+| | At least | Grows with the database to |
+|---|---|---|
+| Slots | what R32 counts for one change, and 8 more | a quarter more than there are, up to 32 MB |
+| Log | 5 regions (640 KB) | a quarter more than is in use, up to 32 MB |
+| History for deletes | 2 blocks (128 KB) | an eighth of the database, up to 2 MB |
+
+- **Why the least is enough at any size:** a page, a region and a block are all counted in pages of this database, and so is the biggest change. It dirties three pages, logs one record of a page and a half at most, and saves one old version, which fits in a block several times. None of that depends on how many rows there are. So R32 to R34 hold for a new database as they do for a big one, and what grows is only how much can be done before the next checkpoint, and how much one transaction can delete on a full disk.
+- **Why 5 regions:** one is in use, and one is next. Both may have to be copied when the database is opened after a crash, and one more is left if that opening is cut short too. With fewer, a change near the end of a region could wait for ever, because a checkpoint sets free only the regions before the one in use.
+- **Undoing never needs more than was there:** rolling back needs a record and up to three pages for each row, and gets them from what ordinary changes and deletes leave (R32). It doesn't save old versions, so it needs no history.
+
+**How much belongs to the kind of storage, not to the engine,** so whoever opens a database says it:
+
+| `Reserve` | For | What it does |
+|---|---|---|
+| `Share` | files on a disk, the default | as in the table above |
+| `Bytes` | someone who wants more or less | about this much beyond the least: half of it for deletes' history, a quarter for the log, a quarter for slots. Files don't grow ahead by more than that |
+| `Nothing` | databases in memory, and in a browser, where zeros would use up the site's quota | see below |
+
+It isn't kept in the file. The next opening may say something else, and then sets aside what's missing.
+
+### With nothing set aside
+
+No zeros are written ahead of a change. A full disk may stop every change, deletes and rollbacks too, until there's room. Nothing is lost, and nobody is told that something is safe before it is:
+
+- **Slots** are added one at a time. **R39. The data file has no holes:** a page is written at most right after the end of what's there, and if an earlier write failed and left a gap, that's filled with zeros first. So the slots a header counts are always real, and an opening that does set room aside can trust them.
+- **The log** takes a new region when it needs one. **R40. A region that's used without zeros behind it says so in its header.** An opening that does set room aside fills it with zeros before it counts on it again.
+- **Each block of history gets a file of its own,** and only if it has to be written at all. So R34's rule for old files, that all but the last block is real, trusts none of them. Files nobody needs are deleted and not kept.
+- **If the log can't be written,** the batches wait (R38). New changes fail with `53100` at once. A commit whose record is among them fails with `08007`, because nobody can say yet whether it will last: it does as soon as there's room, and it's gone if the program ends before that. The log is tried again once a second, and whenever someone wants to change something.
+- **A checkpoint that finds no room is given up** and tried again later.
+- **Opening may fail** with `53100` on a full disk, because it needs a new region for the log. Nothing changes then.
+
+**A rollback that finds no room** hands its transaction over to the cleaner, which goes on with it once there's room. The client hears at once that its statement failed, and other sessions wait for its rows until it's undone. That goes for every setting.
+
+### Warnings
+
+- **Once a minute at most, and only if something was written since,** the server looks at how much of the disk is free. It warns in its log when less than a tenth is left (10 GB on a big disk), or when the disk would be full within half an hour if it goes on like this. It warns again each time what's left has halved, and says so when there's room again.
+- **Blood has no way to ask how much is free yet,** so that part sits behind a service of our own, `front.DiskSpace`, whose only real layer says that it doesn't know.
+- **What works without it:** as soon as a file can't be made longer ahead of need, the log says that the disk is full and only what was set aside is left. That's before the first change is refused.
+
+### What this costs
+
+COSTS
 
 **What it doesn't cover:**
 
-- **File systems that never write in place** (btrfs, ZFS, APFS) and some quotas can refuse to write over our own zeros. For pages and history that's an ordinary full disk: the checkpoint fails and is tried again. In the log it stops writes until the database is opened again. Nothing is lost.
-- **A rollback can need more pages than it gives back,** if others have filled the room its rows left. When even the last of the reserve is gone it fails with `53100` and can be tried again once there's room. Nothing is lost, and its rows stay locked until then.
-- **The deletes' own history is 2 MB.** A transaction that deletes more than that at once is refused, so delete in smaller parts. If long transactions keep it all in use, deletes have to wait for one of them to end.
+- **File systems that never write in place** (btrfs, ZFS, APFS) and some quotas can refuse to write over our own zeros. That's an ordinary full disk then: a checkpoint fails and is tried again, and so is writing the log (R38). Nothing is lost.
+- **A rollback can need more pages than it gives back,** if others have filled the room its rows left. When even the last of the reserve is gone it fails with `53100`, and the cleaner finishes it once there's room. Nothing is lost, and its rows stay locked until then.
+- **The deletes' own history is limited:** 128 KB in a small database, 2 MB in a big one, or what `Bytes` says. A transaction that deletes more than that at once is refused, so delete in smaller parts. If long transactions keep it all in use, deletes have to wait for one of them to end.
 - **One block that's still needed keeps the room of its whole history file,** up to 64 MB, because a place is never used twice (R18).
 - **Every crash while opening** on a full disk uses up a little of the log. There's surely room for one, and usually for several.
 
@@ -292,7 +336,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 | Confirmed means on disk | R1, R2, R10 |
 | A failed flush stops writes | "What a failed flush does" |
 | A crash can't leave a half-written tree | R5 to R8 |
-| A full disk loses nothing | R16, R32 to R36 |
+| A full disk loses nothing | R16, R32 to R36, R38 to R40 |
 | Damage is spotted and never overwritten | Checks in the page map, both header copies, R9, R12 |
 | Stopping is the same as being killed | There's one way to open: recovery |
 

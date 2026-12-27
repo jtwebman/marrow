@@ -1,8 +1,6 @@
 /// Old row versions, in append-only files. What's written to them has its room on disk before it's even in memory (R34).
 namespace store
 
-/// Block `n` is the `n % 64`th megabyte of file `n / 64`.
-priv const FILE_BLOCKS: u64 = HISTORY_FILE / HISTORY_BLOCK
 priv const NO_BLOCK: u64 = std.u64.MAX
 priv const MOST_LANES: u64 = 16
 
@@ -12,6 +10,12 @@ priv const MOST_LANES: u64 = 16
 pub linear struct History {
     priv path: str
     priv database: u64
+    /// How long a block is. Block `n` is in file `n / per`, where `per` of them fit in a file.
+    priv block: u64
+    priv reserve: Reserve
+    /// How many blocks to keep for deletes, and how many in files nobody needs. They depend on the size of the database.
+    priv for_deletes: std.sync.Atomic<u64>
+    priv to_keep: std.sync.Atomic<u64>
     priv slots: Vec<std.sync.Mutex<Block>>
     priv list: std.sync.Mutex<BlockList>
     /// One flush at a time.
@@ -25,6 +29,8 @@ pub linear struct History {
 priv struct Block { priv id: u64, priv bytes: Vec<u8>, priv written: u64 }
 
 priv struct BlockList {
+    /// Blocks to a file.
+    priv per: u64
     priv there: Map<u64, BlockInfo>
     priv lanes: Vec<Lane>
     priv free: Vec<u64>
@@ -47,13 +53,18 @@ priv struct FileHold { priv id: u64, priv files: Set<u64> }
 
 /// A file that has room for so many blocks, how many of them someone may still need, and how many are to be handed out.
 @derive(Copy)
-priv struct OnDisk { priv room: u64, priv used: u64, priv ready: u64 }
+priv struct OnDisk {
+    priv room: u64
+    priv used: u64
+    priv ready: u64
+    /// They're for deletes.
+    priv last: bool
+    /// It's on disk, and so is its name.
+    priv made: bool
+}
 
 @derive(Copy)
-priv struct Spare { priv file: u64, priv room: u64 }
-
-/// The most megabytes to keep in files nobody needs.
-priv const MOST_SPARE: u64 = 64
+priv struct Spare { priv file: u64, priv room: u64, priv made: bool }
 
 /// Some workers, and the block they add to.
 @derive(Copy)
@@ -82,8 +93,18 @@ pub struct HistoryWriter { priv lane: Option<u64>, priv block: u64, priv slot: u
 
 pub fn HistoryWriter.new() -> HistoryWriter { HistoryWriter { lane: .None, block: NO_BLOCK, slot: 0 } }
 
-/// `first_file` must be above every file number the database ever used (R18).
-pub fn History.new(path: str, database: u64, slots: u64, first_file: u64) -> History requires slots > 0 && first_file > 0 {
+@derive(Copy)
+pub struct HistoryHow {
+    pub page_size: u64
+    /// How many blocks fit in memory.
+    pub blocks: u64
+    /// Above every file number the database ever used (R18).
+    pub first_file: u64
+    pub reserve: Reserve
+}
+
+pub fn History.new(path: str, database: u64, how: HistoryHow) -> History requires how.blocks > 0 && how.first_file > 0 {
+    let (slots, block) = (how.blocks, history_block(how.page_size))
     let all = Vec.new_linear<std.sync.Mutex<Block>>()
     let free: Vec<u64> = []
     for i in 0..slots {
@@ -93,26 +114,35 @@ pub fn History.new(path: str, database: u64, slots: u64, first_file: u64) -> His
     // The last one belongs to no worker. See `add_last`.
     let lanes = Vec.filled<Lane>(std.num.clamp(slots / 2, 1, MOST_LANES) + 1, Lane { block: NO_BLOCK, workers: 0 })
     let list = BlockList {
-        there: Map.new<u64, BlockInfo>(), lanes, free, ready: [], last: [], next_file: first_file, files: Map.new<u64, OnDisk>(), leftover: [], spares: [], holds: []
+        per: HISTORY_FILE / block, there: Map.new<u64, BlockInfo>(), lanes, free, ready: [], last: [], next_file: how.first_file, files: Map.new<u64, OnDisk>(), leftover: [], spares: [], holds: []
     }
     History {
-        path: path.clone(), database, slots: move all, list: std.sync.Mutex.new<BlockList>(move list), gate: std.sync.Semaphore.new(1)
+        path: path.clone(), database, block, reserve: how.reserve
+        for_deletes: std.sync.Atomic.new<u64>(how.reserve.for_deletes(0, block)), to_keep: std.sync.Atomic.new<u64>(how.reserve.to_keep(0, block)), slots: move all, list: std.sync.Mutex.new<BlockList>(move list), gate: std.sync.Semaphore.new(1)
         safe: std.sync.Atomic.new<u64>(0), stopped: std.sync.Atomic.new<u64>(0)
     }
 }
 
 pub fn History.free(move h: History) {
-    let History { path: _, database: _, slots, list, gate: _, safe: _, stopped: _ } = move h
+    let History { path: _, database: _, block: _, reserve: _, for_deletes: _, to_keep: _, slots, list, gate: _, safe: _, stopped: _ } = move h
     std.Vec.drain_with(move slots) { move b => let _ = std.sync.Mutex.into_inner(move b) }
     let _ = std.sync.Mutex.into_inner(move list)
 }
 
 pub fn history_path(path: str, file: u64) -> str { "$path-history-$file" }
 
-priv fn block_of(at: row.Past) -> u64 { at.file * FILE_BLOCKS + at.offset.to_u64() / HISTORY_BLOCK }
+/// The number of the block that `at` is in, if blocks are `size` bytes.
+priv fn block_of(at: row.Past, size: u64) -> u64 { at.file * (HISTORY_FILE / size) + at.offset.to_u64() / size }
 
-priv fn place_in(block: u64, offset: u64) -> row.Past {
-    row.Past { file: block / FILE_BLOCKS, offset: (block % FILE_BLOCKS * HISTORY_BLOCK + offset).to_u32() }
+priv fn place_in(block: u64, offset: u64, size: u64) -> row.Past {
+    let per = HISTORY_FILE / size
+    row.Past { file: block / per, offset: (block % per * size + offset).to_u32() }
+}
+
+/// The database is this big now, and what's set aside goes by that.
+pub fn History.fit(h: History, database: u64) {
+    h.for_deletes.store(h.reserve.for_deletes(database, h.block), .Relaxed)
+    h.to_keep.store(h.reserve.to_keep(database, h.block), .Relaxed)
 }
 
 pub fn History.is_stopped(h: History) -> bool { h.stopped.load(.Acquire) != 0 }
@@ -144,7 +174,7 @@ pub fn History.top_file(h: History) -> u64 { h.list.with { mut l => l.next_file 
 
 /// Adds a record and says where it is, or nothing if no block is ready or no memory is free. `blocks` are the ones its transaction has used.
 pub fn History.add(h: History, mut w: HistoryWriter, mut record: Vec<u8>, mut blocks: Vec<u64>) -> Option<row.Past>
-    requires record.len() <= MAX_OLD {
+    requires record.len() <= h.block / 2 {
     loop {
         if w.block != NO_BLOCK {
             // The transaction counts before the record is there, so that no flush can pass over it.
@@ -152,7 +182,7 @@ pub fn History.add(h: History, mut w: HistoryWriter, mut record: Vec<u8>, mut bl
                 blocks.push(w.block)
                 h.list.with { mut l => if l.there.lookup(w.block) is .Some(k) { l.there.insert(w.block, BlockInfo { open: k.open + 1, ..k }) } }
             }
-            let at = h.slots[w.slot].with { mut b => add_to_block(mut b, w.block, mut record, h.database) }
+            let at = h.slots[w.slot].with { mut b => add_to_block(mut b, w.block, mut record, h.database, h.block) }
             if at.is_some() { return at }
         }
         if !h.next_block(mut w) { return .None }
@@ -160,14 +190,14 @@ pub fn History.add(h: History, mut w: HistoryWriter, mut record: Vec<u8>, mut bl
 }
 
 /// As `add`, but may use the blocks kept for deletes. Everyone who needs that shares one.
-pub fn History.add_last(h: History, mut record: Vec<u8>, mut blocks: Vec<u64>) -> Option<row.Past> requires record.len() <= MAX_OLD {
+pub fn History.add_last(h: History, mut record: Vec<u8>, mut blocks: Vec<u64>) -> Option<row.Past> requires record.len() <= h.block / 2 {
     let w = HistoryWriter { lane: .Some(h.list.with { mut l => l.lanes.len() - 1 }), block: NO_BLOCK, slot: 0 }
     h.add(mut w, mut record, mut blocks)
 }
 
-priv fn add_to_block(mut b: Block, block: u64, mut record: Vec<u8>, database: u64) -> Option<row.Past> {
-    if b.id != block || b.bytes.len() + record.len() > HISTORY_BLOCK { return .None }
-    let at = place_in(b.id, b.bytes.len())
+priv fn add_to_block(mut b: Block, block: u64, mut record: Vec<u8>, database: u64, size: u64) -> Option<row.Past> {
+    if b.id != block || b.bytes.len() + record.len() > size { return .None }
+    let at = place_in(b.id, b.bytes.len(), size)
     seal_old(mut record, at, database)
     b.bytes.push_bytes(record)
     .Some(at)
@@ -209,12 +239,18 @@ priv fn close_block(mut l: BlockList, block: u64) { if l.there.lookup(block) is 
 /// The block is empty before anyone else can find it.
 priv fn History.hand_out(h: History, mut l: BlockList, may_use_last: bool) -> Option<u64> {
     if l.free.is_empty() { return .None }
+    if l.ready.is_empty() && h.reserve is .Nothing {
+        // Each has a file of its own, which is made only if it has to be written. So no file ever has a hole.
+        let file = next_number(mut l)
+        add_blocks(mut l, OnDisk { room: 1, used: 0, ready: 0, last: false, made: false }, file, 0, 1)
+    }
     let taken = (try l.ready.pop()).ok()
     if taken.is_none() && may_use_last { taken = (try l.last.pop()).ok() }
     let .Some(block) = taken else { return .None }
     let .Ok(slot) = try l.free.pop() else { return .None }
     l.there.insert(block, BlockInfo { slot: .Some(slot), open: 0, last_end: 0, last_commit: 0, full: false, len: 0 })
-    if l.files.lookup(block / FILE_BLOCKS) is .Some(f) { l.files.insert(block / FILE_BLOCKS, OnDisk { used: f.used + 1, ready: f.ready - 1, ..f }) }
+    let file = block / l.per
+    if l.files.lookup(file) is .Some(f) { l.files.insert(file, OnDisk { used: f.used + 1, ready: f.ready - 1, ..f }) }
     h.slots[slot].with { mut b =>
         b.id = block
         b.written = 0
@@ -255,13 +291,13 @@ pub enum Seen { Here, OnDisk }
 
 /// Copies the record at `at`, whole but unchecked, if it's in memory.
 pub fn History.look(h: History, at: row.Past, mut into: Vec<u8>) -> Seen {
-    let block = block_of(at)
+    let block = block_of(at, h.block)
     let kept = h.list.with { mut l => l.there.lookup(block) }
     let .Some(k) = kept else { return .OnDisk }
     let .Some(slot) = k.slot else { return .OnDisk }
     h.slots[slot].with { mut b =>
         if b.id != block { return .OnDisk }
-        copy_old(b.bytes, at.offset.to_u64() % HISTORY_BLOCK, mut into)
+        copy_old(b.bytes, at.offset.to_u64() % h.block, mut into)
         .Here
     }
 }
@@ -369,7 +405,7 @@ priv fn take_tail(mut b: Block, block: u64, mut tail: Vec<u8>) -> u64 {
 }
 
 priv fn History.write_tail(h: History, block: u64, from: u64, tail: Vec<u8>) needs { std.sys.Fs } fails { Error } {
-    let at = place_in(block, from)
+    let at = place_in(block, from, h.block)
     let fd = io("open old rows", try std.sys.Fs.open(history_path(h.path, at.file), .ReadWriteCreate))?
     defer std.sys.close_quiet(move fd)
     let _ = io("write old rows", try std.sys.Fs.write_at(fd, at.offset.to_u64(), tail))?
@@ -377,8 +413,14 @@ priv fn History.write_tail(h: History, block: u64, from: u64, tail: Vec<u8>) nee
 
 priv fn History.sync_files(h: History, written: Vec<(Due, u64)>) needs { std.sys.Fs } fails { Error } {
     let files: Set<u64> = Set.new<u64>()
-    for (d, _) in written { let _ = files.insert(d.block / FILE_BLOCKS) }
+    for (d, _) in written { let _ = files.insert(d.block / (HISTORY_FILE / h.block)) }
     for file in files.items_view() { sync_history(h.path, file)? }
+    let new: Vec<u64> = []
+    h.list.with { mut l => for file in files.items_view() { if l.files.lookup(file) is .Some(f) && !f.made { new.push(file) } } }
+    if new.is_empty() { return }
+    // Without their names on disk, a crash would lose them.
+    sync_folder_of(h.path)?
+    h.list.with { mut l => for file in new { if l.files.lookup(file) is .Some(f) { l.files.insert(file, OnDisk { made: true, ..f }) } } }
 }
 
 priv fn sync_history(path: str, file: u64) needs { std.sys.Fs } fails { Error } {
@@ -389,28 +431,41 @@ priv fn sync_history(path: str, file: u64) needs { std.sys.Fs } fails { Error } 
 
 // ---- room on disk ----
 
-/// While one is full but still needed, the next can be filled.
-priv const LAST_BLOCKS: u64 = 2
-
 /// Makes blocks ready, and a few more for deletes, so that few have to wait for that. Fails if the disk has no room for them.
 pub fn History.make_ready(h: History) needs { std.sys.Fs } fails { Error } {
     h.gate.acquire(1)
     defer h.gate.release(1)
     if h.is_stopped() { fail .WritesStopped }
-    while h.list.with({ mut l => l.last.len() < LAST_BLOCKS }) { h.make_blocks(true)? }
-    while h.list.with({ mut l => l.ready.len() < 1 + l.lanes_in_use() / 2 }) { h.make_blocks(false)? }
+    if h.reserve is .Nothing { return }
+    let wanted = h.for_deletes.load(.Relaxed)
+    // In two files, so that one can be let go of while the other is in use.
+    while h.list.with({ mut l => l.last.len() < wanted }) { h.make_blocks(true, wanted / 2)? }
+    loop {
+        let short = h.list.with { mut l => l.short_of_ready(h.reserve.history_ahead(h.block)) }
+        if short == 0 { return }
+        h.make_blocks(false, short)?
+    }
+}
+
+/// How many blocks to make ready, if it's time for that. With more in use there are more, so that a busy database doesn't
+/// have to stop for each.
+priv fn BlockList.short_of_ready(l: BlockList, most: u64) -> u64 {
+    let least = 1 + l.lanes_in_use() / 2
+    let wanted = std.num.max(least, std.num.min(l.there.len() / 4, most))
+    if l.ready.len() >= std.num.max(least, wanted / 2) { 0 } else { wanted - l.ready.len() }
 }
 
 /// Whether a new block could be handed out for a change of this rank.
 pub fn History.is_ready(h: History, rank: Rank) -> bool {
-    h.list.with { mut l => l.free.len() > 0 && (l.ready.len() > 0 || !(rank is .Ordinary) && l.last.len() > 0) }
+    h.list.with { mut l => l.free.len() > 0 && (h.reserve is .Nothing || l.ready.len() > 0 || !(rank is .Ordinary) && l.last.len() > 0) }
 }
 
 pub fn History.has_free_memory(h: History) -> bool { h.list.with { mut l => l.free.len() > 0 } }
 
 priv fn BlockList.lanes_in_use(l: BlockList) -> u64 { l.lanes.filter({ x => x.workers > 0 }).len() }
 
-priv fn History.make_blocks(h: History, for_last: bool) needs { std.sys.Fs } fails { Error } {
+/// Makes one or more blocks, up to `count` if the disk has the room.
+priv fn History.make_blocks(h: History, for_last: bool, count: u64) needs { std.sys.Fs } fails { Error } {
     if h.list.with({ mut l => take_spare(mut l, for_last) }) is .Some(s) {
         let file = h.list.with { mut l => next_number(mut l) }
         if (try std.sys.Fs.rename(history_path(h.path, s.file), history_path(h.path, file))) is .Err(_) {
@@ -419,32 +474,57 @@ priv fn History.make_blocks(h: History, for_last: bool) needs { std.sys.Fs } fai
         }
         // A crash must not leave the old name, or undoing would need room for the new one.
         if (try sync_folder_of(h.path)) is .Err(e) { h.failed(e)? }
-        h.list.with { mut l => add_blocks(mut l, for_last, file, 0, s.room) }
+        h.list.with { mut l => add_blocks(mut l, OnDisk { room: 0, used: 0, ready: 0, last: for_last, made: true }, file, 0, s.room) }
         return
     }
     let (file, first) = h.list.with { mut l => where_to_grow(mut l, for_last) }
-    if (try make_block(history_path(h.path, file), first)) is .Err(e) {
+    let (made, why) = fill_blocks(history_path(h.path, file), h.block, first, std.num.min(count, HISTORY_FILE / h.block - first))
+    if made == 0 && why is .Some(e) {
         if e.is_disk_full() && first == 0 { let _ = try std.sys.Fs.remove(history_path(h.path, file)) }
         h.failed(e)?
     }
     if first == 0 && (try sync_folder_of(h.path)) is .Err(e) { h.failed(e)? }
-    h.list.with { mut l => add_blocks(mut l, for_last, file, first, 1) }
+    h.list.with { mut l => add_blocks(mut l, OnDisk { room: 0, used: 0, ready: 0, last: for_last, made: true }, file, first, made) }
 }
 
 /// None of its blocks is handed out any more.
-priv fn give_up(mut l: BlockList, file: u64, room: u64) -> Spare {
-    l.ready = l.ready.filter { b => b / FILE_BLOCKS != file }
-    l.last = l.last.filter { b => b / FILE_BLOCKS != file }
+priv fn give_up(mut l: BlockList, file: u64, f: OnDisk) -> Spare {
+    let per = l.per
+    l.ready = l.ready.filter { b => b / per != file }
+    l.last = l.last.filter { b => b / per != file }
     let _ = l.files.remove(file)
-    Spare { file, room }
+    Spare { file, room: f.room, made: f.made }
 }
 
-priv fn make_block(path: str, index: u64) needs { std.sys.Fs } fails { Error } {
-    let fd = io("make room for old rows", try std.sys.Fs.open(path, .ReadWriteCreate))?
-    defer std.sys.close_quiet(move fd)
-    let zeros: Vec<u8> = Vec.zeroed_u8(HISTORY_BLOCK)
-    let _ = io("make room for old rows", try std.sys.Fs.write_at(fd, index * HISTORY_BLOCK, zeros))?
-    io("flush old rows", try std.sys.Fs.sync(fd, .Stable))?
+/// Nobody waits for more than this many bytes at once.
+priv const FILL_STEP: u64 = 1 << 20
+
+/// Fills blocks from `first` on with zeros and flushes them. Says how many, and if that's fewer than `count`, why.
+priv fn fill_blocks(path: str, size: u64, first: u64, count: u64) -> (u64, Option<Error>) needs { std.sys.Fs } {
+    let done: u64 = 0
+    let got: Result<(), Error> = try {
+        let fd = io("make room for old rows", try std.sys.Fs.open(path, .ReadWriteCreate))?
+        defer std.sys.close_quiet(move fd)
+        let step = std.num.min(count, std.num.max(FILL_STEP / size, 1))
+        let zeros: Vec<u8> = Vec.zeroed_u8(step * size)
+        let (at, why) = (0u64, Option<Error>.None)
+        while at < count {
+            let now = std.num.min(step, count - at)
+            match try io("make room for old rows", try std.sys.Fs.write_at(fd, (first + at) * size, zeros[..now * size])) {
+                .Ok(_) => at += now
+                .Err(e) => {
+                    let is_over = step == 1 || !e.is_disk_full()
+                    why = .Some(e)
+                    if is_over { break }
+                    step /= 2
+                }
+            }
+        }
+        if at > 0 { io("flush old rows", try std.sys.Fs.sync(fd, .Stable))? }
+        done = at
+        if at < count && why is .Some(e) { fail e.clone() }
+    }
+    (done, got.err())
 }
 
 priv fn next_number(mut l: BlockList) -> u64 {
@@ -465,30 +545,60 @@ priv fn take_spare(mut l: BlockList, for_last: bool) -> Option<Spare> {
 priv fn where_to_grow(mut l: BlockList, for_last: bool) -> (u64, u64) {
     let newest: u64 = 0
     for file in l.files.keys_view() { newest = std.num.max(newest, file) }
-    if !for_last && l.files.lookup(newest) is .Some(f) && f.room < FILE_BLOCKS && 2 * (f.used + f.ready) > f.room && !l.last.contains(newest * FILE_BLOCKS) {
+    if !for_last && l.files.lookup(newest) is .Some(f) && f.room < l.per && 2 * (f.used + f.ready) > f.room && !f.last {
         return (newest, f.room)
     }
     (next_number(mut l), 0)
 }
 
-priv fn add_blocks(mut l: BlockList, for_last: bool, file: u64, first: u64, count: u64) {
-    let f = l.files.lookup(file) ?? OnDisk { room: 0, used: 0, ready: 0 }
+/// The file has room for `count` more blocks. If it's new, it's as `new` says.
+priv fn add_blocks(mut l: BlockList, new: OnDisk, file: u64, first: u64, count: u64) {
+    let f = l.files.lookup(file) ?? new
     l.files.insert(file, OnDisk { room: first + count, ready: f.ready + count, ..f })
     for back in 1..=count {
-        let block = file * FILE_BLOCKS + first + count - back
-        if for_last { l.last.push(block) } else { l.ready.push(block) }
+        let block = file * l.per + first + count - back
+        if f.last { l.last.push(block) } else { l.ready.push(block) }
     }
 }
 
 /// Keeps a file that nobody needs for its room, or deletes it. The caller has the gate, or is alone.
 priv fn History.recycle(h: History, s: Spare) needs { std.sys.Fs } {
+    let most = if h.reserve is .Nothing { 0 } else { HISTORY_FILE / h.block }
     let keeps = s.room > 0 && h.list.with { mut l =>
         let all: u64 = s.room
         for x in l.spares { all += x.room }
-        if all <= MOST_SPARE { l.spares.push(s) }
-        all <= MOST_SPARE
+        if all <= most { l.spares.push(s) }
+        all <= most
     }
-    if !keeps && (try std.sys.Fs.remove(history_path(h.path, s.file))).is_err() { h.list.with { mut l => l.leftover.push(s) } }
+    // It may never have been made. If it was, trying is no harm.
+    if !keeps && (try std.sys.Fs.remove(history_path(h.path, s.file))).is_err() && s.made { h.list.with { mut l => l.leftover.push(s) } }
+}
+
+/// Deletes the files that nobody needs, but for as much room as a database of this size keeps when it's opened. While it's
+/// in use it keeps more, because new files cost a flush.
+pub fn History.trim(h: History) needs { std.sys.Fs } {
+    h.gate.acquire(1)
+    defer h.gate.release(1)
+    for s in h.list.with({ mut l => std.mem.take(mut l.spares) }) { h.keep_some(s) }
+}
+
+/// Keeps as much of a file's room as is still wanted.
+priv fn History.keep_some(h: History, s: Spare) needs { std.sys.Fs } {
+    let kept = h.list.with { mut l =>
+        let all: u64 = 0
+        for x in l.spares { all += x.room }
+        all
+    }
+    let room = std.num.min(s.room, h.to_keep.load(.Relaxed).saturating_sub(kept))
+    // If that doesn't work, it only stays longer than it has to.
+    if room > 0 && room < s.room { let _ = try cut_history(history_path(h.path, s.file), room * h.block) }
+    h.recycle(Spare { room, ..s })
+}
+
+priv fn cut_history(path: str, len: u64) needs { std.sys.Fs } fails { Error } {
+    let fd = io("open old rows", try std.sys.Fs.open(path, .ReadWrite))?
+    defer std.sys.close_quiet(move fd)
+    io("make old rows shorter", try std.sys.Fs.truncate(fd, len))?
 }
 
 /// Takes over a file from before the database was opened, once nothing needs it.
@@ -498,13 +608,13 @@ pub fn History.take_over(h: History, file: u64) needs { std.sys.Fs } fails { Err
         defer std.sys.close_quiet(move fd)
         io("measure old rows", try std.sys.Fs.size(fd))?
     }
-    let room = std.num.min(size / HISTORY_BLOCK, FILE_BLOCKS)
+    let room = if h.reserve is .Nothing { 0 } else { std.num.min(size, HISTORY_FILE) / h.block }
     // Its end may be a block that a power cut left without room on disk, so that one is made again.
-    if room > 0 && (try make_block(history_path(h.path, file), room - 1)) is .Err(e) {
+    if room > 0 && fill_blocks(history_path(h.path, file), h.block, room - 1, 1).1 is .Some(e) {
         if !e.is_disk_full() { h.failed(e)? }
         room -= 1
     }
-    h.recycle(Spare { file, room })
+    h.keep_some(Spare { file, room, made: true })
 }
 
 /// The files that are only there for their room.
@@ -557,7 +667,7 @@ priv fn close_ends(mut l: BlockList, oldest: Unread) -> bool {
     let idle: Map<u64, u64> = Map.new<u64, u64>()
     for lane in l.lanes {
         if l.there.lookup(lane.block) is .Some(k) && k.last_end > 0 && k.is_over(oldest) {
-            let file = lane.block / FILE_BLOCKS
+            let file = lane.block / l.per
             idle.insert(file, (idle.lookup(file) ?? 0) + 1)
         }
     }
@@ -565,7 +675,7 @@ priv fn close_ends(mut l: BlockList, oldest: Unread) -> bool {
     for i in 0..l.lanes.len() {
         let block = l.lanes[i].block
         if block == NO_BLOCK { continue }
-        let file = block / FILE_BLOCKS
+        let file = block / l.per
         let count = idle.lookup(file) ?? 0
         if l.files.lookup(file) is .Some(f) && f.used == count && 2 * (f.ready + count) < f.room {
             close_block(mut l, block)
@@ -595,12 +705,12 @@ priv fn History.drop_blocks(h: History, mut l: BlockList, oldest: Unread) -> Vec
                 b.bytes = []
             }
         }
-        let file = block / FILE_BLOCKS
+        let file = block / l.per
         let .Some(f) = l.files.lookup(file) else { continue }
         // Neither a block's number nor its file's is ever used again (R18).
         l.files.insert(file, OnDisk { used: f.used - 1, ..f })
-        // Using the few that are left would keep the whole file from being used again.
-        if f.used == 1 && 2 * f.ready < f.room { files.push(give_up(mut l, file, f.room)) }
+        // Using the few that are left would keep the whole file from being used again. Deletes need all of theirs again.
+        if f.used == 1 && (f.last || 2 * f.ready < f.room) { files.push(give_up(mut l, file, f)) }
     }
     let free: Vec<Spare> = []
     for s in files { if l.is_held(s.file) { l.leftover.push(s) } else { free.push(s) } }
@@ -635,7 +745,7 @@ priv fn History.hold_blocks(h: History, mut l: BlockList, id: u64, log: Log) -> 
     }
     blocks.sort_by({ a, b => a.block.cmp(b.block) })
     let files: Set<u64> = Set.new<u64>()
-    for b in blocks { let _ = files.insert(b.block / FILE_BLOCKS) }
+    for b in blocks { let _ = files.insert(b.block / l.per) }
     l.holds.push(FileHold { id, files })
     OldBlocks { end, blocks }
 }
@@ -651,23 +761,23 @@ pub fn OldBlocks.len(o: OldBlocks) -> u64 { o.blocks.len() }
 /// Replaces `into` with block `i`, checked. Returns the block's number.
 pub fn History.read_block(h: History, o: OldBlocks, i: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
     let b = o.blocks[i]
-    let at = place_in(b.block, 0)
+    let at = place_in(b.block, 0, h.block)
     into.clear()
     {
         let fd = io("open old rows", try std.sys.Fs.open(history_path(h.path, at.file), .Read))?
         defer std.sys.close_quiet(move fd)
         let _ = io("read old rows", try std.sys.Fs.read_at(fd, at.offset.to_u64(), b.len, mut into))?
     }
-    if check_block(into, b.block, h.database)? != b.len { fail .HistoryLost { file: at.file, offset: at.offset } }
+    if check_block(into, b.block, h.database, h.block)? != b.len { fail .HistoryLost { file: at.file, offset: at.offset } }
     b.block
 }
 
 /// How long the records at the start of a block are, up to a whole sector. Fails if anything else is in there.
-priv fn check_block(bytes: [u8], block: u64, database: u64) -> u64 fails { Error } {
+priv fn check_block(bytes: [u8], block: u64, database: u64, size: u64) -> u64 fails { Error } {
     let at: u64 = 0
     let end: u64 = 0
     while at < bytes.len() {
-        let place = place_in(block, at)
+        let place = place_in(block, at, size)
         if Old.read(bytes[at..], place, database).is_some() {
             at += old_len(bytes[at..]) ?? 0
             end = std.num.min(next_sector(at), bytes.len())
@@ -686,12 +796,20 @@ priv fn all_zero(b: [u8]) -> bool {
     true
 }
 
-/// Writes a block from a backup to its history file at `path`, which was empty before the first of them.
-pub fn write_block(path: str, block: u64, is_first: bool, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
-    let at = place_in(block, 0)
+/// Writes a block from a backup to its history file at `path`, which was empty before the first of them. The gap before it
+/// is filled with zeros, or the next opening would take it for room.
+pub fn write_block(path: str, block: u64, size: u64, is_first: bool, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let at = place_in(block, 0, size)
     let fd = io("make old rows", try std.sys.Fs.open(history_path(path, at.file), .ReadWriteCreate))?
     defer std.sys.close_quiet(move fd)
     if is_first { io("empty old rows", try std.sys.Fs.truncate(fd, 0))? }
+    let end = io("measure old rows", try std.sys.Fs.size(fd))?
+    let zeros: Vec<u8> = Vec.zeroed_u8(size)
+    while end < at.offset.to_u64() {
+        let len = std.num.min(size, at.offset.to_u64() - end)
+        let _ = io("write old rows", try std.sys.Fs.write_at(fd, end, zeros[..len]))?
+        end += len
+    }
     let _ = io("write old rows", try std.sys.Fs.write_at(fd, at.offset.to_u64(), bytes))?
     io("flush old rows", try std.sys.Fs.sync(fd, .Stable))?
 }

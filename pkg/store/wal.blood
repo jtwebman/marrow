@@ -7,23 +7,28 @@ pub linear struct Wal {
     priv gate: std.sync.Semaphore
     priv writer: std.sync.Mutex<Option<LogWriter>>
     priv stopped: std.sync.Atomic<u64>
+    /// A full disk had no room for the last batches (R38).
+    priv stuck: std.sync.Atomic<u64>
 }
 
 pub fn Wal.new(move log: Log, move writer: LogWriter) -> Wal {
     Wal {
         log: move log, gate: std.sync.Semaphore.new(1), writer: std.sync.Mutex.new<Option<LogWriter>>(.Some(writer))
-        stopped: std.sync.Atomic.new<u64>(0)
+        stopped: std.sync.Atomic.new<u64>(0), stuck: std.sync.Atomic.new<u64>(0)
     }
 }
 
 pub fn Wal.close(move w: Wal) needs { std.sys.Fs } {
-    let Wal { log, gate: _, writer, stopped: _ } = move w
+    let Wal { log, gate: _, writer, stopped: _, stuck: _ } = move w
     let _ = std.sync.Mutex.into_inner(move writer)
     log.close()
 }
 
 /// Whether a flush failed. Then nothing may be changed until the database is opened again.
 pub fn Wal.is_stopped(w: Wal) -> bool { w.stopped.load(.Acquire) != 0 }
+
+/// Whether the log waits for room on disk. Nothing new should be changed until a flush works.
+pub fn Wal.is_stuck(w: Wal) -> bool { w.stuck.load(.Acquire) != 0 }
 
 /// Lets nothing be changed any more, because another file couldn't be flushed.
 pub fn Wal.stop(w: Wal) { w.stopped.store(1, .Release) }
@@ -44,8 +49,9 @@ priv fn Wal.flush_to(w: Wal, end: u64) needs { std.sys.Fs } fails { Error } {
     let writer = taken
     let got = try writer.flush(w.log)
     w.log.last_region.store(writer.last_region(), .Release)
+    if writer.is_stopped() { w.stopped.store(1, .Release) }
+    w.stuck.store(if got.is_err() { 1 } else { 0 }, .Release)
     w.writer.with { mut o => o = .Some(writer) }
-    if got.is_err() { w.stopped.store(1, .Release) }
     let _ = got?
 }
 
@@ -90,7 +96,7 @@ pub fn Wal.unhold(w: Wal, id: u64) {
 pub fn Wal.make_room(w: Wal, bytes: u64) needs { std.sys.Fs } fails { Error } {
     let claimed = w.claim(bytes)?
     if claimed.is_empty() { return }
-    let (made, why) = make_regions(w.log.fd, claimed)
+    let (made, why) = make_regions(w.log.fd, claimed, w.log.grid.size)
     w.gate.acquire(1)
     defer w.gate.release(1)
     let flushed: Result<(), Error> = if made > 0 { try flush_log(w.log.fd) } else { .Ok(()) }
@@ -98,7 +104,7 @@ pub fn Wal.make_room(w: Wal, bytes: u64) needs { std.sys.Fs } fails { Error } {
     let marked: u64 = 0
     let failed = why
     while flushed.is_ok() && marked < made {
-        if (try mark_made(w.log.fd, claimed[marked], w.log.database)) is .Err(e) {
+        if (try mark_made(w.log.fd, claimed[marked], w.log.database, w.log.grid)) is .Err(e) {
             failed = .Some(e)
             break
         }

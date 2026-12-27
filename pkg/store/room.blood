@@ -1,6 +1,50 @@
 /// Setting room on disk aside before a change is made, so that the next checkpoint can always finish (R16).
 namespace store
 
+/// How much room on disk to set aside. It depends on where the files are, so whoever opens the database says it, and it
+/// isn't kept in them. What one change needs at least is set aside whatever it says, unless that's nothing.
+@derive(Copy, Eq, Show)
+pub enum Reserve {
+    /// For memory and browsers. A full disk stops every change until there's room, deletes and rollbacks too.
+    Nothing
+    /// It grows with the database.
+    Share
+    /// About so many bytes more than the least.
+    Bytes { bytes: u64 }
+}
+
+/// Files never get longer by more than this ahead of need.
+priv const MOST_AHEAD: u64 = 32 << 20
+
+/// How many blocks of history to keep for deletes, in a database of so many bytes.
+fn Reserve.for_deletes(r: Reserve, database: u64, block: u64) -> u64 {
+    match r {
+        .Nothing => 0
+        // While one is full but still needed, the next can be filled.
+        .Share => std.num.clamp(database / 8 / block, 2, (2 << 20) / block)
+        .Bytes { bytes } => std.num.max(bytes / 2 / block, 2)
+    }
+}
+
+/// How many blocks of history to make ready ahead of need at most.
+fn Reserve.history_ahead(r: Reserve, block: u64) -> u64 {
+    match r { .Nothing => 0, .Share => (4 << 20) / block, .Bytes { bytes } => bytes / 4 / block }
+}
+
+/// How many to keep in old history files when the database is opened or closed.
+fn Reserve.to_keep(r: Reserve, database: u64, block: u64) -> u64 {
+    match r {
+        .Nothing => 0
+        .Share => std.num.clamp(database / 4, (r.for_deletes(database, block) + 1) * block, HISTORY_FILE) / block
+        .Bytes { .. } => r.for_deletes(database, block) + 1
+    }
+}
+
+/// How far ahead of need a file of which `there` bytes are in use gets longer.
+priv fn Reserve.ahead(r: Reserve, there: u64) -> u64 {
+    match r { .Nothing => 0, .Share => std.num.min(there / 4, MOST_AHEAD), .Bytes { bytes } => bytes / 4 }
+}
+
 /// Who may use the last of the room.
 @derive(Copy, Eq, Show)
 pub enum Rank {
@@ -13,6 +57,8 @@ pub enum Rank {
 
 /// The most pages one change makes dirty: a split changes the parent and both halves.
 priv const CHANGE_PAGES: u64 = 3
+
+priv const NO_LIMIT: u64 = std.u64.MAX
 
 /// What the writer thread has set aside in the data file, and who's using it. Every thread shares it.
 pub struct Room {
@@ -120,8 +166,8 @@ fn Count.limit(c: Count, kept: u64) -> u64 {
     low
 }
 
-/// What each rank leaves for the next.
-fn Count.kept(c: Count) -> u64 { 32 + c.slots / 512 }
+/// What each rank leaves for the next. Undoing deletes can split pages again, and a small database has few to split.
+fn Count.kept(c: Count) -> u64 { 8 + std.num.min(c.slots / 16, 24) + c.slots / 512 }
 
 /// How many slots to add so that `changed` pages have room, whatever the rank.
 fn Count.missing(c: Count, changed: u64) -> u64 {
@@ -142,20 +188,19 @@ fn PageWriter.count(w: PageWriter, p: Pager, pages: u64) -> Count {
 
 /// Says how many pages may be changed, once the slots or the map are no longer what they were. Not during a checkpoint.
 fn Store.set_limits(s: Store, mut w: PageWriter) {
+    s.history.fit(w.slots.len() * s.page_size())
+    if s.reserve is .Nothing { return s.pager.room.set(NO_LIMIT, NO_LIMIT, NO_LIMIT) }
     let c = w.count(s.pager, s.numbers.with({ mut n => n.len() }))
     s.pager.room.set(c.limit(2 * c.kept()), c.limit(c.kept()), c.limit(0))
 }
 
 // ---- changes ----
 
-/// The longest record a change may log: a page, and a few keys.
-priv fn most_in_record(page_size: u64) -> u64 { page_size / 2 * 3 }
-
 /// What so many changes add to the log at most, each in a batch of its own.
-priv fn Store.log_for(s: Store, changes: u64) -> u64 { changes * next_sector(BATCH_HEAD + 4 + most_in_record(s.page_size())) }
+priv fn Store.log_for(s: Store, changes: u64) -> u64 { changes * next_sector(BATCH_HEAD + 4 + s.wal.log.grid.most_in_record()) }
 
 /// Bytes of log that this rank leaves for the others.
-priv fn Rank.log_kept(r: Rank) -> u64 { match r { .Ordinary => REGION / 2, .Delete => REGION / 4, .Finish => 0 } }
+priv fn Store.log_kept(s: Store, r: Rank) -> u64 { match r { .Ordinary => s.wal.log.grid.size / 2, .Delete => s.wal.log.grid.size / 4, .Finish => 0 } }
 
 /// Sets room aside for one change (R32), or stops. Call `done` once its record is in the log, or if it wasn't made
 /// after all.
@@ -169,7 +214,7 @@ pub fn Store.start(s: Store, rank: Rank) fails { Stop } {
 /// As `start`, for what only adds to the log.
 pub fn Store.start_ending(s: Store) fails { Stop } {
     let others = s.pager.room.doing.fetch_add(1, .SeqCst)
-    if s.wal.log.has_room(s.log_for(others + 1)) || s.wal.log.is_quiet() { return }
+    if !s.wal.is_stuck() && s.wal.log.has_room(s.log_for(others + 1)) || s.wal.log.is_quiet() { return }
     s.done()
     fail .NoRoom { rank: .Finish }
 }
@@ -177,7 +222,7 @@ pub fn Store.start_ending(s: Store) fails { Stop } {
 pub fn Store.done(s: Store) { let _ = s.pager.room.doing.fetch_sub(1, .SeqCst) }
 
 priv fn Store.has_room_for(s: Store, changes: u64, rank: Rank) -> bool {
-    s.changed_pages(changes) <= s.pager.room.limit(rank) && s.wal.log.has_room(s.log_for(changes) + rank.log_kept())
+    s.changed_pages(changes) <= s.pager.room.limit(rank) && !s.wal.is_stuck() && s.wal.log.has_room(s.log_for(changes) + s.log_kept(rank))
 }
 
 /// Pages that may have to be written if `changes` more are made. It must be read before the limits, because the writer
@@ -195,6 +240,8 @@ pub fn Store.is_roomy(s: Store, rank: Rank) -> bool { s.has_room_for(s.pager.roo
 pub fn Store.make_room(s: Store, mut w: PageWriter, rank: Rank) needs { std.sys.Fs } fails { Error } {
     if s.wal.is_stopped() { fail .WritesStopped }
     s.let_go_backups(mut w)
+    // Nothing else helps until the log can be written (R38).
+    if s.wal.is_stuck() { s.flush()? }
     s.reuse_freed(mut w)
     s.set_limits(mut w)
     if s.is_roomy(rank) { return }
@@ -216,26 +263,32 @@ pub fn Store.make_room(s: Store, mut w: PageWriter, rank: Rank) needs { std.sys.
 
 /// Whether it's time for `grow_ahead`, so that nobody has to wait for it.
 pub fn Store.is_short(s: Store) -> bool {
+    if s.reserve is .Nothing { return false }
     let doing = s.pager.room.doing.load(.SeqCst) + 1
     let limit = s.pager.room.limit(.Ordinary)
-    s.changed_pages(doing) + limit / 4 > limit || !s.wal.log.has_room(s.log_for(doing) + (s.log_ahead() + Rank.log_kept(.Ordinary)) / 2)
+    s.changed_pages(doing) + limit / 4 > limit || !s.wal.log.has_room(s.log_for(doing) + (s.log_ahead() + s.log_kept(.Ordinary)) / 2)
 }
 
-/// Makes the files bigger if the disk has room.
-pub fn Store.grow_ahead(s: Store, mut w: PageWriter) needs { std.sys.Fs } fails { Error } {
+/// Makes the files bigger if the disk has room. Returns false if it hasn't, so that only what's set aside is left.
+pub fn Store.grow_ahead(s: Store, mut w: PageWriter) -> bool needs { std.sys.Fs } fails { Error } {
     let got = try s.grow_files(mut w)
-    if got is .Err(e) && !e.is_disk_full() { fail e }
+    if got is .Err(e) && !e.is_disk_full() { fail e.clone() }
+    got.is_ok()
 }
 
-priv fn Store.log_ahead(s: Store) -> u64 { Rank.log_kept(.Ordinary) + std.num.min(s.wal.log.last_region.load(.Acquire).saturating_sub(region_of(s.log_end())) / 4, 32) * REGION }
+priv fn Store.log_ahead(s: Store) -> u64 {
+    let g = s.wal.log.grid
+    s.log_kept(.Ordinary) + s.reserve.ahead(s.wal.log.last_region.load(.Acquire).saturating_sub(g.region(s.log_end())) * g.size)
+}
 
 priv fn Store.grow_files(s: Store, mut w: PageWriter) needs { std.sys.Fs } fails { Error } {
+    if s.reserve is .Nothing { return s.set_limits(mut w) }
     let doing = s.pager.room.doing.load(.SeqCst) + 1
     let changed = s.changed_pages(doing)
     // A small database stays small, and a growing one doesn't have to stop often.
-    let ahead = std.num.max(std.num.min(s.pager.cache.frames(), w.slots.len() + changed) / 4, 16)
+    let ahead = std.num.max(s.reserve.ahead(std.num.min(s.pager.cache.frames(), w.slots.len() + changed) * s.page_size()) / s.page_size(), 8)
     let log = try s.wal.make_room(s.log_for(doing + 1) + s.log_ahead())
-    let missing = w.count(s.pager, s.numbers.with({ mut n => n.len() })).missing(changed + std.num.min(ahead, 4096))
+    let missing = w.count(s.pager, s.numbers.with({ mut n => n.len() })).missing(changed + ahead)
     let slots: Result<(), Error> = if missing > 0 { try w.add_slots(s.pager, missing) } else { .Ok(()) }
     s.set_limits(mut w)
     log?

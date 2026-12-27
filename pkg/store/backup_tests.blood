@@ -191,12 +191,12 @@ test "a slow backup keeps neither the log nor the file from being used again, wh
             }
             assert round > 6 && steps > 16_000
             // The first checkpoints after it started need new slots, but later ones use each other's.
-            assert pw.slots.len() == slots && std.sys.Fs.read(log_path(TREE_PATH))?.len() == log && log <= 20 * REGION
+            assert pw.slots.len() == slots && std.sys.Fs.read(log_path(TREE_PATH))?.len() == log && log <= 20 << 20
             let _ = s.write_some(mut pw, 1)?
             assert holds_nothing(s, pw)
             write_backup(COPY_PATH, bytes)?
             // No room is lost to the holes.
-            assert bytes.len() < s.pages() * page_size * 5 / 4 + SLOTS_AT + (b.log.regions() + 1) * REGION
+            assert bytes.len() < s.pages() * page_size * 5 / 4 + SLOTS_AT + (b.log.regions() + 1) * s.wal.log.grid.size
             let OpenStore { store: copy, writer: cw } = open_store(COPY_PATH, MIN_FRAMES, 3)?
             defer copy.close()
             let pairs = all_pairs(copy, mut Worker.new(page_size, 6), mut cw, t, .Up)?
@@ -379,12 +379,12 @@ test "a page, log or old row that went bad stops the backup, and the page is nam
         for lsn in [from, to - SECTOR] {
             let place = s.wal.writer.with { mut w => if w is .Some(x) { x.held[x.held.len() - 1].place } else { 0 } }
             let was = std.bytes.Bytes.new()
-            let _ = std.sys.Fs.read_at(s.wal.log.fd, place * REGION + lsn % REGION, 512, mut was)?
-            faultdisk.Control.overwrite(log_path(TREE_PATH), place * REGION + lsn % REGION, [1u8, 2, 3])
+            let _ = std.sys.Fs.read_at(s.wal.log.fd, place * s.wal.log.grid.size + lsn % s.wal.log.grid.size, 512, mut was)?
+            faultdisk.Control.overwrite(log_path(TREE_PATH), place * s.wal.log.grid.size + lsn % s.wal.log.grid.size, [1u8, 2, 3])
             assert backup_error(s, mut pw)? is .Some(.LogDamaged { .. })
-            faultdisk.Control.overwrite(log_path(TREE_PATH), place * REGION + lsn % REGION, was.view_of())
+            faultdisk.Control.overwrite(log_path(TREE_PATH), place * s.wal.log.grid.size + lsn % s.wal.log.grid.size, was.view_of())
         }
-        let at = place_in(old[0].block, r.below(old_len_at(s, old[0].block)?))
+        let at = place_in(old[0].block, r.below(old_len_at(s, old[0].block)?), s.history.block)
         faultdisk.Control.overwrite(history_path(TREE_PATH, at.file), at.offset.to_u64(), [0x5au8, 0xa5, 0x5a, 0xa5, 9])
         assert backup_error(s, mut pw)? is .Some(.HistoryLost { file, .. }) && file == at.file
     }
@@ -393,7 +393,7 @@ test "a page, log or old row that went bad stops the backup, and the page is nam
 /// How long the first record of a block is.
 priv fn old_len_at(s: Store, block: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     let bytes: Vec<u8> = []
-    s.history.fetch(place_in(block, 0), mut bytes)?
+    s.history.fetch(place_in(block, 0, s.history.block), mut bytes)?
     bytes.len()
 }
 
@@ -654,7 +654,7 @@ priv fn sample_history(x: Sample) -> u64 fails { std.NotFound } {
     let end = BackupEnd.decode(x.bytes[x.bytes.len() - END_LEN..], Note.either(x.bytes, []) ?? fail std.NotFound {}, x.bytes.len()) ?? fail std.NotFound {}
     let at = x.bytes.len() - END_LEN - list_len(end.pieces)
     let from = SLOTS_AT + end.header.slots * end.header.page_size
-    for p in decode_pieces(x.bytes[at..], end.pieces, at - from) ?? [] { if p.block is .Some(block) { return block / FILE_BLOCKS } }
+    for p in decode_pieces(x.bytes[at..], end.pieces, at - from, end.header.page_size) ?? [] { if p.block is .Some(block) { return place_in(block, 0, history_block(end.header.page_size)).file } }
     fail std.NotFound {}
 }
 
@@ -674,16 +674,17 @@ test "a note, a list of parts and an end read back as they were, and bytes that 
     let note = Note { page_size: 8192, database: r.next(), id: r.next() }
     assert Note.decode(note.encode()) == .Some(note) && Note.either([], note.front()) == .Some(note)
     let pieces: Vec<Piece> = []
+    let (block_len, region_len) = (history_block(8192), Grid.of(8192).size)
     let room: u64 = 0
     for i in 0..r.below(400) {
-        let block: Option<u64> = if i < 3 { .None } else { .Some(FILE_BLOCKS + r.below(1000)) }
-        let len = if i < 3 { REGION } else { r.below(HISTORY_BLOCK + 1) }
+        let block: Option<u64> = if i < 3 { .None } else { .Some(HISTORY_FILE / block_len + r.below(1000)) }
+        let len = if i < 3 { region_len } else { r.below(block_len + 1) }
         pieces.push(Piece { block, len, checksum: r.next() })
         room += len
     }
     let list = encode_pieces(pieces)
-    assert list.len() == list_len(pieces.len()) && decode_pieces(list, pieces.len(), room) == .Some(pieces.clone())
-    assert decode_pieces(list, pieces.len(), room + 1) is .None && decode_pieces(list, list.len(), room) is .None
+    assert list.len() == list_len(pieces.len()) && decode_pieces(list, pieces.len(), room, 8192) == .Some(pieces.clone())
+    assert decode_pieces(list, pieces.len(), room + 1, 8192) is .None && decode_pieces(list, list.len(), room, 8192) is .None
     let header = Header { page_size: note.page_size, database: note.database, ..sample_header(0) }
     let total = SLOTS_AT + header.slots * header.page_size + r.below(9000)
     let end = BackupEnd { id: note.id, pieces: pieces.len(), list_sum: 5, total, header }
@@ -703,7 +704,7 @@ test "a note, a list of parts and an end read back as they were, and bytes that 
         bytes[at] = was
         if list.len() > 0 {
             list[r.below(list.len())] = r.below(256).to_u8()
-            let _ = decode_pieces(list, r.next() >> r.below(64), r.next() >> r.below(64))
+            let _ = decode_pieces(list, r.next() >> r.below(64), r.next() >> r.below(64), 4096 << r.below(5))
         }
     }
 }
