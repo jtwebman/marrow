@@ -3,19 +3,28 @@ namespace store
 
 /// Undo wants the last one of a transaction first. What memory can't hold goes to the very place it had in the history
 /// files: replay makes the same bytes again, and there's room for them (R34). But a sector that may also hold something
-/// from before the checkpoint is never written to, because nothing can make that again.
+/// from before the checkpoint is never written to, because nothing can make that again. Files are never made longer or
+/// made again, or the next opening could take a hole in them for room. What was in one that's gone goes to a file only
+/// for this.
 pub struct Redone {
     priv path: str
     priv database: u64
     priv there: Map<u64, OldStack>
-    priv held: u64
-    /// Once this much is held, some of it goes to disk.
+    held: u64
+    /// Once `most` is held, some of it goes to disk, and what can't may stay, with `step` more.
+    priv step: u64
     priv most: u64
     /// Which bytes of each block were made again, in order and without overlaps.
     priv covered: Map<u64, Vec<Stretch>>
     /// The part of a file read last, and where it starts.
     priv near: Vec<u8>
     priv near_at: Option<row.Past>
+    priv near_away: bool
+    /// How long the history files are, by number.
+    priv sizes: Map<u64, u64>
+    /// Blocks whose old versions went to files only for this, and those files.
+    priv away: Set<u64>
+    own_files: Set<u64>
 }
 
 /// How many old versions of a transaction there are, where the last one belongs, and those in memory by place.
@@ -27,10 +36,26 @@ priv struct Stretch { priv from: u64, priv to: u64 }
 /// What one costs in memory besides its bytes.
 priv const TAIL: u64 = 64
 priv const MOST_HELD: u64 = 16 << 20
+const REDO: str = "-redo"
 priv const NEAR: u64 = 256 << 10
 
-pub fn Redone.new(path: str, database: u64) -> Redone {
-    Redone { path: path.clone(), database, there: Map.new<u64, OldStack>(), held: 0, most: MOST_HELD, covered: Map.new<u64, Vec<Stretch>>(), near: [], near_at: .None }
+/// `memory` is what the pages have.
+pub fn Redone.new(path: str, database: u64, memory: u64) -> Redone {
+    Redone {
+        path: path.clone(), database, there: Map.new<u64, OldStack>(), held: 0, step: std.num.min(memory / 16, MOST_HELD), most: std.num.min(memory / 16, MOST_HELD)
+        covered: Map.new<u64, Vec<Stretch>>(), near: [], near_at: .None, near_away: false, sizes: Map.new<u64, u64>(), away: Set.new<u64>(), own_files: Set.new<u64>()
+    }
+}
+
+priv fn redo_path(path: str, file: u64) -> str { "${history_path(path, file)}$REDO" }
+
+/// Removes files that an opening that was cut short needed only for itself.
+pub fn remove_redo_files(path: str) needs { std.sys.Fs } fails { Error } {
+    for file in numbered_files(path, REDO)? { let _ = try std.sys.Fs.remove(redo_path(path, file)) }
+}
+
+pub fn Redone.close(mut r: Redone) needs { std.sys.Fs } {
+    for file in r.own_files.items_view() { let _ = try std.sys.Fs.remove(redo_path(r.path, file)) }
 }
 
 priv fn number_of(at: row.Past) -> u64 { at.file * HISTORY_FILE + at.offset.to_u64() }
@@ -91,40 +116,69 @@ priv fn Redone.spill(mut r: Redone) needs { std.sys.Fs } fails { Error } {
         for number in s.kept.keys_view() { if s.kept.get_view(number) is .Some(old) && r.owns_sectors(number, old.len()) { due.push((number, txn)) } }
     }
     due.sort()
-    let run: Vec<u8> = []
-    let start: u64 = 0
-    for (number, txn) in due {
-        if run.len() > 0 && start + run.len() != number {
-            r.write_run(start, run)?
-            run.clear()
+    let from: u64 = 0
+    while from < due.len() {
+        let end = r.end_of_run(due, from)
+        if (try r.write_run(due[from..end])) is .Err(e) {
+            if !e.is_disk_full() { fail e }
+            // Better too much memory than a database that can't be opened.
+            break
         }
-        if run.is_empty() { start = number }
-        let .Some(taken) = r.there.remove(txn) else { continue }
-        let s = taken
-        if s.kept.remove(number) is .Some(old) {
-            run.push_bytes(old)
-            r.held -= old.len() + TAIL
-        }
-        r.there.insert(txn, s)
-        if run.len() >= HISTORY_BLOCK {
-            r.write_run(start, run)?
-            run.clear()
-        }
+        from = end
     }
-    if run.len() > 0 { r.write_run(start, run)? }
-    r.most = r.held + MOST_HELD
+    r.most = r.held + r.step
 }
 
-priv fn Redone.write_run(mut r: Redone, start: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
-    r.near_at = .None
-    // A run may go on in the next file.
-    let first = std.num.min(HISTORY_FILE - start % HISTORY_FILE, bytes.len())
-    {
-        let fd = io("open old rows", try std.sys.Fs.open(history_path(r.path, start / HISTORY_FILE), .ReadWriteCreate))?
-        defer std.sys.close_quiet(move fd)
-        let _ = io("write old rows", try std.sys.Fs.write_at(fd, start % HISTORY_FILE, bytes[..first]))?
+/// Old versions that lie next to each other, all in one block.
+priv fn Redone.end_of_run(r: Redone, due: [(u64, u64)], from: u64) -> u64 {
+    let (i, at) = (from, due[from].0)
+    while i < due.len() && due[i].0 == at && at / HISTORY_BLOCK == due[from].0 / HISTORY_BLOCK {
+        at += r.kept_len(due[i])
+        i += 1
     }
-    if first < bytes.len() { r.write_run(start + first, bytes[first..])? }
+    i
+}
+
+priv fn Redone.kept_len(r: Redone, which: (u64, u64)) -> u64 {
+    let .Some(s) = r.there.get_view(which.1) else { return 0 }
+    if s.kept.get_view(which.0) is .Some(old) { old.len() } else { 0 }
+}
+
+/// Memory lets go of them only once they're written.
+priv fn Redone.write_run(mut r: Redone, run: [(u64, u64)]) needs { std.sys.Fs } fails { Error } {
+    r.near_at = .None
+    let start = run[0].0
+    let bytes: Vec<u8> = []
+    for (number, txn) in run { if r.there.get_view(txn) is .Some(s) && s.kept.get_view(number) is .Some(old) { bytes.push_bytes(old.view_of()) } }
+    let (file, block) = (start / HISTORY_FILE, start / HISTORY_BLOCK)
+    let is_away = (start % HISTORY_FILE / HISTORY_BLOCK + 1) * HISTORY_BLOCK > r.size_of(file)?
+    if is_away {
+        let _ = r.own_files.insert(file)
+        let _ = r.away.insert(block)
+    }
+    {
+        let fd = io("open old rows", try std.sys.Fs.open(if is_away { redo_path(r.path, file) } else { history_path(r.path, file) }, .ReadWriteCreate))?
+        defer std.sys.close_quiet(move fd)
+        let _ = io("write old rows", try std.sys.Fs.write_at(fd, start % HISTORY_FILE, bytes))?
+    }
+    for (number, txn) in run {
+        let .Some(taken) = r.there.remove(txn) else { continue }
+        let s = taken
+        if s.kept.remove(number) is .Some(old) { r.held -= old.len() + TAIL }
+        r.there.insert(txn, s)
+    }
+}
+
+priv fn Redone.size_of(mut r: Redone, file: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if r.sizes.lookup(file) is .Some(size) { return size }
+    let path = history_path(r.path, file)
+    let size = if io("look for old rows", try std.sys.Fs.exists(path))? {
+        let fd = io("open old rows", try std.sys.Fs.open(path, .Read))?
+        defer std.sys.close_quiet(move fd)
+        io("measure old rows", try std.sys.Fs.size(fd))?
+    } else { 0u64 }
+    r.sizes.insert(file, size)
+    size
 }
 
 /// Takes the last one if it belongs at `at`. If not, it's from before the last checkpoint.
@@ -139,7 +193,7 @@ pub fn Redone.pop(mut r: Redone, txn: u64, at: row.Past) -> Option<Vec<u8>> need
     if s.kept.remove(number_of(at)) is .Some(bytes) {
         r.held -= bytes.len() + TAIL
         old = bytes
-    } else { r.fetch(at, mut old)? }
+    } else { r.fetch_from(at, r.away.contains(block_of(at)), mut old)? }
     let .Some(o) = Old.read(old, at, r.database) else { fail .HistoryLost { file: at.file, offset: at.offset } }
     s.top = o.prev
     s.count -= 1
@@ -147,13 +201,16 @@ pub fn Redone.pop(mut r: Redone, txn: u64, at: row.Past) -> Option<Vec<u8>> need
     .Some(old)
 }
 
+/// Reads one from before the checkpoint.
+pub fn Redone.fetch(mut r: Redone, at: row.Past, mut into: Vec<u8>) needs { std.sys.Fs } fails { Error } { r.fetch_from(at, false, mut into)? }
+
 /// Undoing goes backwards through a file, so this reads what's before the record too.
-pub fn Redone.fetch(mut r: Redone, at: row.Past, mut into: Vec<u8>) needs { std.sys.Fs } fails { Error } {
-    if r.take_near(at, mut into) { return }
+priv fn Redone.fetch_from(mut r: Redone, at: row.Past, is_away: bool, mut into: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    if r.near_away == is_away && r.take_near(at, mut into) { return }
     let offset = at.offset.to_u64()
     let from = std.num.max((offset + 512).saturating_sub(NEAR), offset / HISTORY_BLOCK * HISTORY_BLOCK)
     r.near_at = .None
-    let path = history_path(r.path, at.file)
+    let path = if is_away { redo_path(r.path, at.file) } else { history_path(r.path, at.file) }
     if io("look for old rows", try std.sys.Fs.exists(path))? {
         let fd = io("open old rows", try std.sys.Fs.open(path, .Read))?
         defer std.sys.close_quiet(move fd)
@@ -161,8 +218,9 @@ pub fn Redone.fetch(mut r: Redone, at: row.Past, mut into: Vec<u8>) needs { std.
         let _ = io("read old rows", try std.sys.Fs.read_at(fd, from, offset + 512 - from, mut got))?
         r.near = std.bytes.Bytes.into_vec(got)
         r.near_at = .Some(row.Past { file: at.file, offset: from.to_u32() })
+        r.near_away = is_away
     }
-    if !r.take_near(at, mut into) { read_old(path, offset, mut into)? }
+    if r.near_at.is_none() || !r.take_near(at, mut into) { read_old(path, offset, mut into)? }
 }
 
 /// Whether the whole record is in what was read last.
