@@ -522,7 +522,7 @@ priv fn story(f: Front, mut t: Town, seed: u64, odds: Odds) needs { std.sys.Fs, 
     std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
     t.settle(f)?
     assert f.posts.open() == 0
-    for h in t.hosts { std.test.assert_eq("seed $seed: chairs", h.seated() + h.left_behind(), 0) }
+    for h in t.hosts { std.test.assert_eq("seed $seed: chairs", h.seated() + h.left_behind() + h.timed(), 0) }
     // Spare chairs stay, and so does what the catalog is remembered with.
     std.test.assert_eq("seed $seed: memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used() <= used + 2 * SPARE * CHAIR_COST, true)
     let .Some(fd) = dial() else { assert false; return }
@@ -578,7 +578,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         }
     }
     t.settle(f)?
-    for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind(), 0) }
+    for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind() + h.timed(), 0) }
     t.end(f)?
     writer = .Some(t.writer)
 }
@@ -713,18 +713,70 @@ priv fn limits(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.P
     assert t.answer(f, mut c, "rollback")?.status == 'I'
     assert t.wait(f, mut c, std.sys.Clock.now(), 600)?.is_empty() && !c.is_over
     hang_up(c.fd)
+    // Only silence counts as idle, and a pipeline isn't idle until its Sync.
+    let c = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut c, "set idle_session_timeout to 300")?.tags == ["SET"]
+    for _ in 0u64..3 {
+        assert t.wait(f, mut c, std.sys.Clock.now(), 200)?.is_empty()
+        assert t.answer(f, mut c, "select 1")?.rows == ["1"]
+    }
+    push_message(mut c.says, 'P', "\0select 1\0\0")
+    c.says.push_str("H\0\0\0\x04")
+    c.waits = true
+    c.is_prepared = true
+    assert t.wait(f, mut c, std.sys.Clock.now(), 600)?.is_empty() && !c.is_over
+    c.sync()
+    assert t.answer(f, mut c, "")?.status == 'I'
+    assert t.wait(f, mut c, std.sys.Clock.now(), 350)? == ["57P05"]
+    hang_up(c.fd)
     // Each wait for a lock counts for itself.
-    let (second, c) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
-    assert t.answer(f, mut second, "begin; update t set b = 0 where a = 2")?.status == 'T'
+    let (second, third, c) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    assert t.answer(f, mut second, "begin; update t set b = b where a = 2")?.status == 'T'
+    assert t.answer(f, mut third, "begin; update t set b = b where a = 3")?.status == 'T'
     assert t.answer(f, mut c, "set lock_timeout to 300; begin")?.status == 'T'
-    c.ask("update t set b = b where a = 2")
+    c.ask("update t set b = b where a in (2, 3)")
     assert t.wait(f, mut c, std.sys.Clock.now(), 200)?.is_empty() && c.waits
-    assert t.answer(f, mut second, "rollback")?.status == 'I' && t.answer(f, mut c, "")?.tags == ["UPDATE 1"]
+    assert t.answer(f, mut second, "rollback")?.status == 'I'
+    assert t.wait(f, mut c, std.sys.Clock.now(), 200)?.is_empty() && c.waits
+    assert t.answer(f, mut third, "rollback")?.status == 'I' && t.answer(f, mut c, "")?.tags == ["UPDATE 2"]
     c.ask("update t set b = b where a = 1")
     assert t.wait(f, mut c, std.sys.Clock.now(), 200)?.is_empty() && c.waits
     assert t.answer(f, mut c, "")?.codes == ["55P03"]
+    assert t.answer(f, mut c, "rollback; set lock_timeout to 0; set statement_timeout to 300")?.status == 'I'
+    // So does each statement of a message.
+    assert t.answer(f, mut second, "begin; update t set b = b where a = 2")?.status == 'T'
+    assert t.answer(f, mut third, "begin; update t set b = b where a = 3")?.status == 'T'
+    c.ask("update t set b = b where a = 2; update t set b = b where a = 3")
+    assert t.wait(f, mut c, std.sys.Clock.now(), 200)?.is_empty() && c.waits
+    assert t.answer(f, mut second, "rollback")?.status == 'I'
+    assert t.wait(f, mut c, std.sys.Clock.now(), 200)?.is_empty() && c.waits
+    assert t.answer(f, mut third, "rollback")?.status == 'I' && t.answer(f, mut c, "")?.tags.len() == 2
+    // Of two limits that end at the same time, the transaction's counts.
+    assert t.answer(f, mut c, "set transaction_timeout to 300")?.status == 'I'
+    c.ask("update t set b = b where a = 1")
+    assert t.wait(f, mut c, std.sys.Clock.now(), 350)? == ["25P04"]
     hang_up(c.fd)
+    hang_up(third.fd)
     hang_up(second.fd)
+    // Once it commits, nothing stops it any more, however long the disk takes.
+    let c = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut c, "set transaction_timeout to 300; set statement_timeout to 300; begin; insert into notes values (0, 'kept')")?.status == 'T'
+    c.ask("commit")
+    let (r, start) = (std.rand.seeded(4), std.sys.Clock.now())
+    while std.sys.Clock.now() < start + 600_000_000 {
+        for i in 0..t.loops.len() { assert t.loops[i].turn(f, f.posts, mut t.hosts[i], .Some(1_000_000))? }
+        c.act(mut r)
+    }
+    assert c.waits && !c.is_over && t.answer(f, mut c, "")?.tags == ["COMMIT"]
+    assert t.answer(f, mut c, "delete from notes")?.tags == ["DELETE 1"]
+    // A chained block has its own time.
+    assert t.answer(f, mut c, "set statement_timeout to 0; set transaction_timeout to 500")?.status == 'I'
+    assert t.answer(f, mut c, "begin")?.status == 'T'
+    t.wait(f, mut c, std.sys.Clock.now(), 300)?
+    assert t.answer(f, mut c, "commit and chain")?.status == 'T'
+    let start = std.sys.Clock.now()
+    assert t.wait(f, mut c, start, 450)?.is_empty() && t.wait(f, mut c, start, 550)? == ["25P04"]
+    hang_up(c.fd)
     // Those that end the connection, which leaves nothing behind.
     let cases = [
         ("transaction_timeout", "begin; update t set b = 5 where a = 2", "25P04")
