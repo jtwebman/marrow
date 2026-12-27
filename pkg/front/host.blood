@@ -58,8 +58,12 @@ priv struct Chair {
     writer: Vec<copy.Writer>
     /// A COPY from the client can't go on without more data.
     is_hungry: bool
+    /// Big rows that are on their way.
+    sending: Vec<Sending>
     /// What it was granted for data that it holds.
     copy_cost: u64
+    /// The same for `text`.
+    text_cost: u64
     /// By the clock, or 0: when its statement began, when it began to wait for a lock, and when its transaction must be over.
     asked: u64
     waits: u64
@@ -108,14 +112,16 @@ pub struct Host {
 
 /// What a connection and a chair cost.
 priv const SEAT_COST: u64 = 1 << 10
-priv const CHAIR_COST: u64 = 16 << 10
+priv const CHAIR_COST: u64 = 32 << 10
 /// How many chairs are kept though nobody uses them.
 priv const SPARE: u64 = 8
 
 pub fn Host.new(f: Front, at: u64) -> Host {
     let limit = f.house.store.shares().limit
+    let for_plans: u64 = std.num.clamp(limit / 128, 64 << 10, 4 << 20)
+    if !f.house.store.take_memory(for_plans, .Ordinary) { for_plans = 0 }
     Host {
-        at, w: store.Worker.new(f.house.store.page_size(), 16), plans: run.Plans.new(PLAN_SETS, f.house.seed), batch: run.Batch.new(), scratch: "", context: ""
+        at, w: store.Worker.new(f.house.store.page_size(), 16), plans: run.Plans.new(PLAN_SETS, f.house.seed, for_plans), batch: run.Batch.new(), scratch: "", context: ""
         seats: [], chairs: [], free: [], leaving: Map.new<u64, u64>(), dues: std.BTreeMap.new<(u64, u64), ()>(), most_memory: std.num.max(limit / 4, 1 << 20)
     }
 }
@@ -172,6 +178,8 @@ impl server.Engine<Front> for Host {
             e.drop_portals(w, c, 0)
             e.chairs[c].doing = .Nothing
             e.chairs[c].ahead = .None
+            e.stop_sending(w, c)
+            e.keep_text(w, c, "")
             e.end_copy(w, c)
             e.chairs[c].talk.leave(w.house)
             e.leave(w, id, c)
@@ -196,8 +204,16 @@ impl server.Engine<Front> for Host {
         .Some(id)
     }
 
-    fn may_hold(mut _e: Self, w: Front, bytes: u64) -> bool { w.house.store.take_memory(bytes, .Ordinary) }
+    // Without a little for its messages a connection is lost, so that may be from what queries can't have.
+    fn may_hold(mut _e: Self, w: Front, bytes: u64) -> bool { w.house.store.take_memory(bytes, if bytes <= 4 * server.CHUNK { .Urgent } else { .Ordinary }) }
     fn let_go(mut _e: Self, w: Front, bytes: u64) { w.house.store.give_memory(bytes) }
+
+    fn no_room(mut e: Self, w: Front, id: server.ConnId, at: server.Moment, input: [u8], mut out: std.bytes.Bytes) -> server.Took {
+        if e.chair_of(id) is .Some(c) && !(e.chairs[c].doing is .Nothing) { return server.Took { used: 0, next: .Read { need: 0 } } }
+        let took = e.listen(w, id, at, input, 4, mut out)
+        e.keep_time(w, id, at.clock)
+        took
+    }
 }
 
 priv fn Host.serve(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, input: [u8], mut out: std.bytes.Bytes) -> server.Took {
@@ -205,7 +221,7 @@ priv fn Host.serve(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, 
         if e.chairs[c].is_hungry { return e.take_data(w, id, c, at, input, mut out) }
         return server.Took { used: 0, next: e.go_on(w, id, c, at, mut out) }
     }
-    e.listen(w, id, at, input, mut out)
+    e.listen(w, id, at, input, std.num.min(LONGEST_MESSAGE, e.most_memory).to_u32(), mut out)
 }
 
 /// Why a connection must end now. If the server stops, a commit that's under way is finished first.
@@ -218,6 +234,7 @@ priv fn Host.end_for(mut e: Host, w: Front, id: server.ConnId, why: Limit, mut o
     let i = id.at.to_u64()
     // Someone who hasn't logged in yet may not even speak our language.
     if why is .Stop && e.seats[i].chair.is_none() && e.seats[i].habits.is_none() { return .Close }
+    if e.seats[i].chair is .Some(c) && e.is_within_row(c) { return .Close }
     e.break_off(w, id, why.error(), mut out)
 }
 
@@ -329,7 +346,7 @@ priv fn Host.free_chair(mut e: Host, w: Front) -> u64 fails { expr.Error } {
         }
     }
     talk.client.keeps_time = true
-    e.chairs.push(Chair { talk, is_free: true, doing: .Nothing, ahead: .None, portals: [], parsing: .None, text: "", must_ask: false, at: 0, all: 0, is_described: false, writer: [], is_hungry: false, copy_cost: 0, asked: 0, waits: 0, ends: 0, wait: 0, limit: 0, block: 0 })
+    e.chairs.push(Chair { talk, is_free: true, doing: .Nothing, ahead: .None, portals: [], parsing: .None, text: "", must_ask: false, at: 0, all: 0, is_described: false, writer: [], is_hungry: false, sending: [], copy_cost: 0, text_cost: 0, asked: 0, waits: 0, ends: 0, wait: 0, limit: 0, block: 0 })
     e.chairs.len() - 1
 }
 
@@ -348,6 +365,7 @@ priv fn Host.free_up(mut e: Host, w: Front, c: u64) {
     e.chairs[c].is_free = true
     e.free.push(c)
     while e.chairs.len() > SPARE && e.chairs[e.chairs.len() - 1].is_free {
+        e.chairs[e.chairs.len() - 1].talk.free(w.house)
         e.chairs.truncate(e.chairs.len() - 1)
         w.house.store.give_memory(CHAIR_COST)
     }
@@ -356,7 +374,7 @@ priv fn Host.free_up(mut e: Host, w: Front, c: u64) {
 /// Rolls back what a client left behind.
 priv fn Host.leave(mut e: Host, w: Front, id: server.ConnId, c: u64) {
     loop {
-        e.batch.clear()
+        e.batch.clear(w.house.store)
         match e.chairs[c].talk.step(w.house, w, mut e.w, mut e.batch) {
             .Done { .. } | .Failed { .. } => {
                 e.free_up(w, c)
@@ -388,11 +406,11 @@ pub fn Host.seated(e: Host) -> u64 {
 
 priv const LONGEST_MESSAGE: u64 = 256 << 20
 
-/// Handles the next message.
-priv fn Host.listen(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, input: [u8], mut out: std.bytes.Bytes) -> server.Took {
+/// Handles the next message, unless it's longer than `most`.
+priv fn Host.listen(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, input: [u8], most: u32, mut out: std.bytes.Bytes) -> server.Took {
     let i = id.at.to_u64()
     let flow = e.seats[i].flow
-    let got = try flow.read(input, std.num.min(LONGEST_MESSAGE, e.most_memory).to_u32())
+    let got = try flow.read(input, most)
     let step = match got {
         .Ok(x) => x
         .Err(x) => {
@@ -405,7 +423,18 @@ priv fn Host.listen(mut e: Host, w: Front, id: server.ConnId, at: server.Moment,
     e.seats[i].flow = flow
     let used = step.used
     let next = match step.message {
-        .Some(m) => e.hear(w, id, at, m, mut out)
+        .Some(m) => {
+            // Its text is copied a few times before anything is done with it.
+            let copies: u64 = if used > server.CHUNK && m is .Query(_) | .Parse { .. } { 3 * used } else { 0 }
+            if w.house.store.take_memory(copies, .Ordinary) {
+                let next = e.hear(w, id, at, m, mut out)
+                w.house.store.give_memory(copies)
+                next
+            } else {
+                e.seats[i].is_ready = false
+                e.go_wrong(w, id, at, expr.out_of_memory(), mut out)
+            }
+        }
         .None => server.Next.Read { need: flow.needs(input[used..]) }
     }
     server.Took { used, next }
@@ -514,14 +543,21 @@ priv fn Host.ask(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, te
         .Err(x) => return e.fail_now(w, id, x, mut out)
     }
     e.forget(w, id, "")
-    let all = e.chairs[c].talk.ask(mut e.plans, text, [])
+    let all = e.chairs[c].talk.ask(w.house, mut e.plans, text, [])
     e.chairs[c].all = all
     e.chairs[c].at = 0
     e.chairs[c].doing = .Query
-    e.chairs[c].text.clear()
-    if e.chairs[c].portals.len() > 0 { e.chairs[c].text = text.clone() }
+    if !e.keep_text(w, c, if e.chairs[c].portals.len() > 0 { text } else { "" }) { return e.go_wrong(w, id, at, expr.out_of_memory(), mut out) }
     if all == 0 && !e.chairs[c].talk.is_busy() { wire.push_empty_query(mut out) }
     e.go_on(w, id, c, at, mut out)
+}
+
+/// Keeps the text of a query for later, or drops the last one. False if there's no memory for it.
+priv fn Host.keep_text(mut e: Host, w: Front, c: u64, text: str) -> bool {
+    e.chairs[c].text = ""
+    if !run.pay(w.house.store, mut e.chairs[c].text_cost, text.len()) { return false }
+    e.chairs[c].text = text.clone()
+    true
 }
 
 /// 2000-01-01, which timestamps count from, in microseconds.
@@ -566,14 +602,19 @@ priv fn Host.fail_now(mut e: Host, w: Front, id: server.ConnId, x: expr.Error, m
 /// Goes on with what the client asked for, for as long as it's this connection's turn.
 priv fn Host.go_on(mut e: Host, w: Front, id: server.ConnId, c: u64, at: server.Moment, mut out: std.bytes.Bytes) -> server.Next {
     loop {
-        if !e.chairs[c].talk.is_busy() {
+        let is_late = !e.chairs[c].sending.is_empty()
+        if !is_late && !e.chairs[c].talk.is_busy() {
             if e.proceed(w, id, c, at, mut out) is .Some(next) { return next }
             continue
         }
-        e.batch.clear()
-        let got = e.chairs[c].talk.step(w.house, w, mut e.w, mut e.batch)
+        let got: session.Step = if is_late { .Slice } else { e.chairs[c].talk.step(w.house, w, mut e.w, mut e.batch) }
         // Also when it stopped: whatever is there by then is right.
-        if e.batch.rows > 0 && (try e.hand_over(w, c, mut out)) is .Err(error) {
+        let handed = try e.pass_on(w, c, is_late, mut got, mut out)
+        e.batch.clear(w.house.store)
+        if handed is .Ok(false) { return .More }
+        // It may have been rung for while its rows were sent, so it has to look again.
+        if is_late && got is .Wait { continue }
+        if handed is .Err(error) {
             if e.chairs[c].talk.is_busy() {
                 let _ = e.chairs[c].talk.cancel(w.house, error)
                 continue
@@ -654,7 +695,9 @@ priv fn Host.proceed(mut e: Host, w: Front, id: server.ConnId, c: u64, at: serve
             if (kind is .Leaves || !(e.chairs[c].talk.client.state() is .Failed)) && e.portal_of(c, "") is .Some(p) { e.drop_portal(w, c, p) }
             if kind is .Changes && e.read_ahead(w, c, at) { return .None }
             if std.mem.replace(mut e.chairs[c].must_ask, false) {
-                let _ = e.chairs[c].talk.ask(mut e.plans, e.chairs[c].text.clone(), [])
+                let text = std.mem.take(mut e.chairs[c].text)
+                let _ = e.chairs[c].talk.ask(w.house, mut e.plans, text, [])
+                e.chairs[c].text = text
                 if e.chairs[c].talk.is_busy() { return .None }
             }
             e.begin(w, c, at)
@@ -709,10 +752,70 @@ priv fn Host.describe(mut e: Host, c: u64, mut out: std.bytes.Bytes) fails { wir
     push_columns(mut out, e.chairs[c].talk.client.outputs(), [])?
 }
 
-/// Sends the batch, or keeps it for when it's wanted.
-priv fn Host.hand_over(mut e: Host, w: Front, c: u64, mut out: std.bytes.Bytes) fails { expr.Error } {
+/// Sends the batch, or keeps it for when it's wanted. False if the client has to take some of it first; then `got` waits
+/// for `send_on`.
+priv fn Host.hand_over(mut e: Host, w: Front, c: u64, mut got: session.Step, mut out: std.bytes.Bytes) -> bool fails { expr.Error } {
     let env = e.chairs[c].talk.client.session.env.clone()
-    if e.chairs[c].ahead is .Some(p) { return e.keep_rows(w, c, p, env)? }
+    if e.chairs[c].ahead is .Some(p) {
+        e.keep_rows(w, c, p, env)?
+        return true
+    }
+    if e.batch.weight() <= LONG {
+        e.send_all(w, c, env, mut out)?
+        return true
+    }
+    let formats: Vec<i16> = []
+    match e.chairs[c].doing {
+        .Portal { p, most, given } => if e.chairs[c].writer.is_empty() {
+            if most < std.u64.MAX {
+                e.keep_rows(w, c, p, env)?
+                return true
+            }
+            formats = e.chairs[c].portals[p].formats.clone()
+            e.chairs[c].doing = .Portal { p, most, given: given + e.batch.rows }
+        }
+        _ => if e.chairs[c].writer.is_empty() { e.describe(c, mut out) catch { x => fail error_from(x) } }
+    }
+    let binary = binary_of(formats) catch { x => fail error_from(x) }
+    e.chairs[c].sending.push(Sending.new(std.mem.replace(mut e.batch, run.Batch.new()), binary, env, std.mem.replace(mut got, .Slice)))
+    e.send_on(w, c, mut got, mut out)?
+}
+
+/// Does what's to be done about rows, if there are any.
+priv fn Host.pass_on(mut e: Host, w: Front, c: u64, is_late: bool, mut got: session.Step, mut out: std.bytes.Bytes) -> bool fails { expr.Error } {
+    if is_late { e.send_on(w, c, mut got, mut out)? } else if e.batch.rows > 0 { e.hand_over(w, c, mut got, mut out)? } else { true }
+}
+
+/// Goes on with big rows. Once they're gone, `got` is how their step ended.
+priv fn Host.send_on(mut e: Host, w: Front, c: u64, mut got: session.Step, mut out: std.bytes.Bytes) -> bool fails { expr.Error } {
+    let .Ok(x) = try e.chairs[c].sending.pop() else { return true }
+    match try x.push(w.house.store, mut e.chairs[c].writer, mut out) {
+        .Ok(true) => {
+            got = std.mem.replace(mut x.after, .Slice)
+            x.close(w.house.store)
+            true
+        }
+        .Ok(false) => {
+            e.chairs[c].sending.push(x)
+            false
+        }
+        .Err(error) => {
+            x.close(w.house.store)
+            fail error_from(error)
+        }
+    }
+}
+
+priv fn Host.stop_sending(mut e: Host, w: Front, c: u64) { if (try e.chairs[c].sending.pop()) is .Ok(x) { x.close(w.house.store) } }
+
+/// Whether the client has only a part of a row, so that it wouldn't understand anything else.
+priv fn Host.is_within_row(e: Host, c: u64) -> bool {
+    for x in e.chairs[c].sending { if x.is_within() { return true } }
+    for p in e.chairs[c].portals { if p.rest > 0 { return true } }
+    false
+}
+
+priv fn Host.send_all(mut e: Host, w: Front, c: u64, env: types.Env, mut out: std.bytes.Bytes) fails { expr.Error } {
     if !e.chairs[c].writer.is_empty() { return push_copied(mut out, mut e.chairs[c].writer[0], e.batch, env) catch { x => fail error_from(x) } }
     match e.chairs[c].doing {
         .Portal { p, most, given } => {
@@ -728,14 +831,13 @@ priv fn Host.hand_over(mut e: Host, w: Front, c: u64, mut out: std.bytes.Bytes) 
 }
 
 priv fn Host.keep_rows(mut e: Host, w: Front, c: u64, p: u64, env: types.Env) fails { expr.Error } {
-    let had = e.chairs[c].portals[p].rows.len()
-    push_rows(mut e.chairs[c].portals[p].rows, e.batch, e.chairs[c].portals[p].formats, env, mut e.scratch) catch { x => fail error_from(x) }
-    let has = e.chairs[c].portals[p].rows.len()
-    if has > e.most_memory || !w.house.store.take_memory(has - had, .Ordinary) {
-        e.chairs[c].portals[p].rows.truncate(had)
+    let binary = binary_of(e.chairs[c].portals[p].formats) catch { x => fail error_from(x) }
+    let bytes: u64 = 0
+    for i in 0..e.batch.rows { bytes += 7 + row_size(e.batch.row(i), binary, env, mut e.scratch) }
+    if e.chairs[c].portals[p].rows.len() + bytes > e.most_memory || !e.chairs[c].portals[p].make_room(w.house.store, bytes) {
         fail expr.Error { hint: "Read the other queries' rows to the end first, or ask for fewer.", ..session.refused("53200", "out of memory") }
     }
-    e.chairs[c].portals[p].cost += has - had
+    push_rows(mut e.chairs[c].portals[p].rows, e.batch, e.chairs[c].portals[p].formats, env, mut e.scratch) catch { x => fail error_from(x) }
     e.chairs[c].portals[p].waiting += e.batch.rows
 }
 
@@ -883,7 +985,7 @@ priv fn Host.parse(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, 
         .Ok(x) => x
         .Err(x) => return e.go_wrong(w, id, at, x, mut out)
     }
-    let all = e.chairs[c].talk.ask(mut e.plans, text, known)
+    let all = e.chairs[c].talk.ask(w.house, mut e.plans, text, known)
     e.chairs[c].doing = .Parse
     if !e.chairs[c].talk.is_busy() {
         if all > 1 { return e.go_wrong(w, id, at, session.refused("42601", "cannot insert multiple commands into a prepared statement"), mut out) }
@@ -959,7 +1061,7 @@ priv fn Host.describe_one(mut e: Host, w: Front, id: server.ConnId, at: server.M
 
 /// The tables may have changed since it was prepared.
 priv fn Host.describe_anew(mut e: Host, w: Front, id: server.ConnId, c: u64, at: server.Moment, found: Prepared, portal: Option<u64>, mut out: std.bytes.Bytes) -> server.Next {
-    let _ = e.chairs[c].talk.ask(mut e.plans, found.text, found.known)
+    let _ = e.chairs[c].talk.ask(w.house, mut e.plans, found.text, found.known)
     e.chairs[c].doing = .Describe { portal }
     if !e.chairs[c].talk.is_busy() {
         e.starts(w, c, at)
@@ -1028,8 +1130,17 @@ priv fn Host.bind(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, b
     }
 }
 
-/// Finds mistakes in the order that Postgres does.
+/// A parameter is there up to twice while it's read.
 priv fn Host.new_portal(mut e: Host, w: Front, id: server.ConnId, c: u64, at: server.Moment, b: wire.Bind) -> Portal fails { expr.Error } {
+    let room: u64 = if b.len() > server.CHUNK / 4 { b.len() } else { 0 }
+    if !w.house.store.take_memory(room, .Ordinary) { fail expr.out_of_memory() }
+    let got = try e.read_portal(w, id, c, at, b)
+    w.house.store.give_memory(room)
+    got?
+}
+
+/// Finds mistakes in the order that Postgres does.
+priv fn Host.read_portal(mut e: Host, w: Front, id: server.ConnId, c: u64, at: server.Moment, b: wire.Bind) -> Portal fails { expr.Error } {
     let (name, statement) = (std.text.from_utf8_lossy(b.portal), std.text.from_utf8_lossy(b.statement))
     let .Some(from) = e.prepared(id, statement) else { fail no_statement(statement) }
     let values = b.values(from.said.params.len()) catch { x => fail error_from(x) }
@@ -1063,7 +1174,7 @@ priv fn Host.new_portal(mut e: Host, w: Front, id: server.ConnId, c: u64, at: se
     let formats: Vec<i16> = []
     if !wanted.codes.is_empty() { for i in 0..columns { formats.push(wanted.code(i)) } }
     if !w.house.store.take_memory(cost, .Ordinary) { fail session.refused("53200", "out of memory") }
-    Portal { name, from, params, formats, stage: .Ready, rows: std.bytes.Bytes.new(), sent: 0, waiting: 0, tag: "SELECT ", depth: e.chairs[c].talk.client.depth(), cost }
+    Portal { name, from, params, formats, stage: .Ready, rows: std.bytes.Bytes.new(), sent: 0, rest: 0, room: 0, waiting: 0, tag: "SELECT ", depth: e.chairs[c].talk.client.depth(), cost }
 }
 
 priv fn Host.execute(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, name: str, most: u64, mut out: std.bytes.Bytes) -> server.Next {
@@ -1085,6 +1196,7 @@ priv fn Host.execute(mut e: Host, w: Front, id: server.ConnId, at: server.Moment
 /// Sends the rows that wait, then reads on if the client wants more.
 priv fn Host.go_on_with(mut e: Host, w: Front, id: server.ConnId, c: u64, p: u64, most: u64, given: u64, at: server.Moment, mut out: std.bytes.Bytes) -> Option<server.Next> {
     let sent = given + e.chairs[c].portals[p].serve(most - given, mut out)
+    e.chairs[c].portals[p].tidy(w.house.store)
     e.chairs[c].doing = .Portal { p, most, given: sent }
     if sent == most {
         e.chairs[c].doing = .Nothing
@@ -1124,7 +1236,7 @@ priv fn Host.go_on_with(mut e: Host, w: Front, id: server.ConnId, c: u64, p: u64
 priv fn Host.start_portal(mut e: Host, w: Front, c: u64, p: u64, at: server.Moment) {
     let from = e.chairs[c].portals[p].from.clone()
     let params = std.mem.take(mut e.chairs[c].portals[p].params)
-    let _ = e.chairs[c].talk.ask(mut e.plans, from.text, from.known)
+    let _ = e.chairs[c].talk.ask(w.house, mut e.plans, from.text, from.known)
     if !e.chairs[c].talk.is_busy() { e.chairs[c].talk.execute(from.known, from.said, params, now_of(at), e.until(c, at)) }
 }
 
