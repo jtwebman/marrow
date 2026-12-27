@@ -76,21 +76,28 @@ None right now.
 - done when: long random runs match a simple in-memory model, and no page bytes can make it trap (fuzzed).
 
 ### S2-5b B+tree
-- status: doing
+- status: done
+- note: `store.blood`, `tree.blood`, `scan.blood`, `values.blood`. Every step either finishes or says what it waits for (`Stop`) and changed nothing. 29 deliberate breaks are all caught, and the thread tests are clean under the thread sanitizer. Page size stays 8 KB (`docs/speed.md`).
 - deps: S2-4, S2-5a
 - do: the page map (a radix tree of map pages kept in the cache); insert, replace, delete, look up and scan both ways; large values in overflow pages; new page copies after each checkpoint.
 - done when: long random runs match a simple in-memory model, including reopening the file.
 
-### S2-6 WAL, group commit and recovery
-- status: todo
-- note: the log file itself is written (`log_format.blood`, `log.blood`): adding records from any thread, one flush for many, reading back, new epochs, and letting regions go. Left: record contents, replay onto pages, tying it to checkpoints, undo.
+### S2-6a Log every change and replay it
+- status: done
+- note: `redo.blood`, `wal.blood`, `recover.blood`. `create_store` and `open_store` are the way in, and `Store.checkpoint(mut writer)` the way to let go of the log. 25 deliberate breaks: all caught but one, which turned out harmless. A crash halfway through storing a big value leaves its pages until S2-6b.
 - deps: S2-5b
-- do: checksummed records, one flush for many commits, checkpoints, and recovery on every open. After a failed flush, stop accepting writes.
+- do: a record for each change to a tree or big value, replay on every open, and checkpoints that let go of the log. After a failed flush, accept no more changes.
+- done when: after a crash at any write, the trees equal the state after some change at or past the last flushed one, also when threads split pages while a checkpoint runs.
+
+### S2-6b Undo what didn't commit
+- status: doing
+- deps: S2-6a
+- do: transactions in the log, old versions in history files, rollback, and recovery that undoes what didn't commit, big values that nothing points to included.
 - done when: crashing at every single write in long random runs keeps every confirmed commit and shows no half-finished one.
 
 ### S2-7 Transactions and history
 - status: todo
-- deps: S2-6
+- deps: S2-6b
 - do: many open write transactions, read committed and repeatable read, row locks with deadlock detection, savepoints, old versions in the history area with cleanup at each commit, and the 10-minute limit. Refuse serializable for now.
 - done when: random concurrent histories pass an isolation check, a read held open to its limit always sees its start point, a transaction bigger than memory works, and history shrinks back afterwards.
 
@@ -116,7 +123,8 @@ None right now.
 - done when: values, messages and error codes match stock Postgres on random and edge-case input, key order matches SQL order, and fuzzed input never traps.
 
 ### S3-1b Row format
-- status: todo
+- status: done
+- note: `pkg/row`. Reading one column takes about 10 ns however many there are. `plan` says which values must leave the row, `write` builds it, and `outside_of` finds what to free. When a whole row goes to value pages, keep its change header in the leaf, or every visibility check reads another page. A column's default must be kept for good once rows can lack it.
 - deps: S2-1, S3-1a
 - do: how a row of values is stored in a page, with nulls and large values.
 - done when: random rows survive a round trip, and damaged rows are reported and never trap.
@@ -134,9 +142,15 @@ None right now.
 - do: tables, columns and schemas stored in the database itself; `CREATE TABLE`, `DROP TABLE` and `TRUNCATE` inside transactions.
 - done when: rolling back or crashing during any of them leaves no trace.
 
+### S3-4a Expressions
+- status: doing
+- deps: S3-1a, S3-2
+- do: names, types, casts, operators and aggregates checked as Postgres does, then evaluated without allocating for each row. No storage.
+- done when: random expressions give the same values, types, errors and positions as stock Postgres.
+
 ### S3-4 Run queries
 - status: todo
-- deps: S3-3
+- deps: S3-3, S3-4a
 - do: `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, `count`/`sum`/`min`/`max`/`avg`, and transaction commands. Enforce types, not null, primary key, unique and check.
 - done when: a file of SQL gives the same output on Marrow and stock Postgres.
 

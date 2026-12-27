@@ -1,6 +1,7 @@
 namespace store
 
-pub const MAX_RECORD: u64 = 65536
+/// Enough for the biggest page and a few keys.
+pub const MAX_RECORD: u64 = 98304
 
 /// The log, shared by every thread. Adding a record only copies it to memory; the `LogWriter` writes and flushes.
 pub linear struct Log {
@@ -10,6 +11,8 @@ pub linear struct Log {
     priv tail: std.sync.Mutex<Tail>
     /// Everything before this is on disk for good.
     priv flushed: std.sync.Atomic<u64>
+    /// Where the last record ends, or a little before the end of the log.
+    priv low_end: std.sync.Atomic<u64>
 }
 
 /// Records that aren't on disk yet. `batch` is the one being filled: empty, or room for its header, then records.
@@ -18,7 +21,6 @@ priv struct Tail {
     priv start: u64
     priv batch: Vec<u8>
     priv sealed: Vec<Sealed>
-    priv waiting: u64
 }
 
 priv struct Sealed { priv lsn: u64, priv prev_end: u64, priv bytes: Vec<u8> }
@@ -50,24 +52,36 @@ pub linear struct OpenLog { pub log: Log, pub writer: LogWriter, pub replay: Rep
 
 /// Adds a record and returns its LSN. It's safe once `flushed()` is past that.
 pub fn Log.append(l: Log, record: [u8]) -> u64 requires record.len() > 0 && record.len() <= MAX_RECORD {
-    l.tail.with { mut t => add_record(mut t, record) }
+    l.tail.with { mut t =>
+        let lsn = add_record(mut t, record)
+        l.low_end.store(lsn + 4 + record.len(), .Release)
+        lsn
+    }
 }
 
 /// No record added from now on gets an LSN below this.
 pub fn Log.end(l: Log) -> u64 { l.tail.with { mut t => if t.batch.is_empty() { t.end } else { t.start + t.batch.len() } } }
 
+/// As `end`, but it may be a little low, and it takes no lock.
+pub fn Log.low_end(l: Log) -> u64 { l.low_end.load(.Acquire) }
+
 /// Ends the batch being filled, so replay can start at the LSN returned. Everything added so far is before it.
 pub fn Log.cut(l: Log) -> u64 {
     l.tail.with { mut t =>
         seal(mut t)
+        l.low_end.store(t.end, .Release)
         t.end
     }
 }
 
 pub fn Log.flushed(l: Log) -> u64 { l.flushed.load(.Acquire) }
 
-/// How many bytes wait to be written. Callers hold back new work when this grows too big.
-pub fn Log.waiting(l: Log) -> u64 { l.tail.with { mut t => t.waiting + t.batch.len() } }
+/// About how many bytes wait to be flushed. Callers hold back new work when this grows too big.
+pub fn Log.waiting(l: Log) -> u64 {
+    let flushed = l.flushed()
+    let end = l.low_end()
+    if end > flushed { end - flushed } else { 0 }
+}
 
 priv fn add_record(mut t: Tail, record: [u8]) -> u64 {
     let need = 4 + record.len()
@@ -90,7 +104,6 @@ priv fn seal(mut t: Tail) {
     if t.batch.is_empty() { return }
     let bytes = std.mem.take(mut t.batch)
     let prev_end = t.end
-    t.waiting += bytes.len()
     t.end = next_sector(t.start + bytes.len())
     t.sealed.push(Sealed { lsn: t.start, prev_end, bytes })
 }
@@ -104,7 +117,6 @@ pub fn LogWriter.flush(mut w: LogWriter, l: Log) -> u64 needs { std.sys.Fs } fai
     let batches: Vec<Sealed> = []
     let end = l.tail.with { mut t =>
         seal(mut t)
-        t.waiting = 0
         batches = std.mem.take(mut t.sealed)
         t.end
     }
@@ -159,7 +171,7 @@ priv fn LogWriter.write_batch(mut w: LogWriter, fd: std.os.Fd, database: u64, re
 }
 
 pub fn Log.close(move l: Log) needs { std.sys.Fs } {
-    let Log { fd, database: _, epoch: _, tail, flushed: _ } = move l
+    let Log { fd, database: _, epoch: _, tail, flushed: _, low_end: _ } = move l
     let _ = std.sync.Mutex.into_inner(move tail)
     std.sys.close_quiet(move fd)
 }
@@ -256,8 +268,8 @@ pub fn create_log(path: str, database: u64, random: u32) -> OpenLog needs { std.
 }
 
 priv fn new_log(move fd: std.os.Fd, database: u64, epoch: u64, end: u64) -> Log {
-    let tail = Tail { end, start: end, batch: [], sealed: [], waiting: 0 }
-    Log { fd: move fd, database, epoch, tail: std.sync.Mutex.new<Tail>(move tail), flushed: std.sync.Atomic.new<u64>(end) }
+    let tail = Tail { end, start: end, batch: [], sealed: [] }
+    Log { fd: move fd, database, epoch, tail: std.sync.Mutex.new<Tail>(move tail), flushed: std.sync.Atomic.new<u64>(end), low_end: std.sync.Atomic.new<u64>(end) }
 }
 
 priv fn new_replay(move regions: Vec<Region>, move segments: Vec<Segment>, stop: u64) -> Replay {

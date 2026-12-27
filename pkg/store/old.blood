@@ -1,0 +1,147 @@
+/// What history keeps about one change: enough to undo it, and to show the row as it was.
+namespace store
+
+pub const HISTORY_FILE: u64 = 64 << 20
+/// More files and transactions than anyone can get through, so that counting on from them can't overflow.
+pub const MAX_HISTORY: u64 = 1 << 36
+pub const MAX_TXN: u64 = 1 << 62
+pub const HISTORY_BLOCK: u64 = 1 << 20
+/// A record always fits in a block. This leaves room for the biggest row, its key and its dropped values.
+pub const MAX_OLD: u64 = 256 << 10
+
+pub struct Old {
+    pub txn: u64
+    /// The same transaction's change before this one.
+    pub prev: Option<row.Past>
+    pub what: Was
+}
+
+@derive(Copy)
+pub enum Was {
+    /// The key had no row, not even a deleted one.
+    Nothing { tree: Tree, key: [u8] }
+    /// The row before the change. Once nobody can see it, `drops` are the big values to free, and if the change
+    /// `deletes`, its marker must go.
+    Row { tree: Tree, key: [u8], body: [u8], deletes: bool, drops: Drops }
+    /// Pages about to be made for the big value that starts at `first`.
+    Pages { first: u64, pages: PageNumbers }
+}
+
+/// Page numbers, as they lie in a record.
+@derive(Copy)
+pub struct PageNumbers { bytes: [u8] }
+
+pub fn PageNumbers.over(bytes: [u8]) -> PageNumbers requires bytes.len() % 8 == 0 { PageNumbers { bytes } }
+
+pub fn PageNumbers.len(n: PageNumbers) -> u64 { n.bytes.len() / 8 }
+
+pub fn PageNumbers.at(n: PageNumbers, i: u64) -> u64 requires i < n.len() { std.bytes.load_u64_le(n.bytes, i * 8) }
+
+/// Big values, as they lie in a record.
+@derive(Copy)
+pub struct Drops { priv bytes: [u8] }
+
+pub fn Drops.over(bytes: [u8]) -> Drops requires bytes.len() % 16 == 0 { Drops { bytes } }
+
+pub fn Drops.len(d: Drops) -> u64 { d.bytes.len() / 16 }
+
+pub fn Drops.at(d: Drops, i: u64) -> Outside requires i < d.len() {
+    Outside { len: std.bytes.load_u64_le(d.bytes, i * 16), page: std.bytes.load_u64_le(d.bytes, i * 16 + 8) }
+}
+
+/// Whether something is left to do once nobody can see the old version.
+pub fn Old.needs_cleaning(o: Old) -> bool { o.what is .Row { deletes, drops, .. } && (deletes || drops.len() > 0) }
+
+/// Layout: u32 checksum, u32 length, u64 transaction, u64 file and u32 offset of the previous one (file 0 for none),
+/// u8 kind, u8 zero, u16 key length, u32 tree, u64 the tree's root or the value's first page. A row goes on with
+/// u32 how many bytes of `drops`. Then the key, the drops and the row, or the page numbers.
+priv const OLD_HEAD: u64 = 44
+priv const KIND_NOTHING: u8 = 1
+priv const KIND_ROW: u8 = 2
+priv const KIND_DELETED: u8 = 3
+priv const KIND_PAGES: u8 = 4
+
+pub fn Old.len(o: Old) -> u64 {
+    OLD_HEAD + (match o.what {
+        .Nothing { key, .. } => key.len()
+        .Row { key, body, drops, .. } => 4 + key.len() + body.len() + drops.bytes.len()
+        .Pages { pages, .. } => pages.bytes.len()
+    })
+}
+
+/// Adds the record to `out` without its checksum, which depends on where it goes: see `seal_old`.
+pub fn Old.push_to(o: Old, mut out: Vec<u8>) {
+    let (kind, key_len, tree) = match o.what {
+        .Nothing { tree, key } => (KIND_NOTHING, key.len(), tree)
+        .Row { tree, key, deletes, .. } => (if deletes { KIND_DELETED } else { KIND_ROW }, key.len(), tree)
+        .Pages { first, .. } => (KIND_PAGES, 0u64, Tree { id: 0, root: first })
+    }
+    let prev = o.prev ?? row.Past { file: 0, offset: 0 }
+    out.push_u32_le(0)
+    out.push_u32_le(o.len().to_u32())
+    out.push_u64_le(o.txn)
+    out.push_u64_le(prev.file)
+    out.push_u32_le(prev.offset)
+    out.push(kind)
+    out.push(0)
+    out.push_u16_le(key_len.to_u16())
+    out.push_u32_le(tree.id)
+    out.push_u64_le(tree.root)
+    match o.what {
+        .Nothing { key, .. } => out.push_bytes(key)
+        .Row { key, body, drops, .. } => {
+            out.push_u32_le(drops.bytes.len().to_u32())
+            out.push_bytes(key)
+            out.push_bytes(drops.bytes)
+            out.push_bytes(body)
+        }
+        .Pages { pages, .. } => out.push_bytes(pages.bytes)
+    }
+}
+
+priv fn old_sum(b: [u8], at: row.Past, database: u64) -> u32 {
+    (std.hash.xxh64(b[4..], std.hash.mix64(at.file * HISTORY_FILE + at.offset.to_u64()) ^ database) & 0xffff_ffff).to_u32()
+}
+
+pub fn seal_old(mut b: [u8], at: row.Past, database: u64) requires b.len() >= OLD_HEAD {
+    std.bytes.store_u32_le_slice(mut b, 0, old_sum(b, at, database))
+}
+
+/// How long the record at the start of `b` says it is, or nothing if that can't be right.
+pub fn old_len(b: [u8]) -> Option<u64> {
+    if b.len() < 8 { return .None }
+    let len = std.bytes.load_u32_le(b, 4).to_u64()
+    if len < OLD_HEAD || len > MAX_OLD { return .None }
+    .Some(len)
+}
+
+/// Reads the record that belongs at `at`, or nothing if these bytes aren't it.
+pub fn Old.read(all: [u8], at: row.Past, database: u64) -> Option<Old> {
+    let .Some(len) = old_len(all) else { return .None }
+    if len > all.len() { return .None }
+    let b = all[..len]
+    if std.bytes.load_u32_le(b, 0) != old_sum(b, at, database) || b[29] != 0 || !is_place(b, 16) { return .None }
+    let key_len = std.bytes.load_u16_le(b, 30).to_u64()
+    let tree = Tree { id: std.bytes.load_u32_le(b, 32), root: std.bytes.load_u64_le(b, 36) }
+    if tree.root > MAX_PAGE { return .None }
+    let rest = b[OLD_HEAD..]
+    let what: Was = match b[28] {
+        1 => {
+            if key_len != rest.len() { return .None }
+            .Nothing { tree, key: rest }
+        }
+        2 | 3 => {
+            if rest.len() < 4 { return .None }
+            let drops = std.bytes.load_u32_le(rest, 0).to_u64()
+            if drops % 16 != 0 || 4 + key_len + drops > rest.len() { return .None }
+            let body_at = 4 + key_len + drops
+            .Row { tree, key: rest[4..4 + key_len], body: rest[body_at..], deletes: b[28] == 3, drops: Drops.over(rest[4 + key_len..body_at]) }
+        }
+        4 => {
+            if rest.len() % 8 != 0 || key_len != 0 || tree.id != 0 { return .None }
+            .Pages { first: tree.root, pages: PageNumbers.over(rest) }
+        }
+        _ => return .None
+    }
+    .Some(Old { txn: std.bytes.load_u64_le(b, 8), prev: read_place(b, 16), what })
+}

@@ -11,7 +11,28 @@ priv fn value_bytes(seed: u64, len: u64) -> Vec<u8> {
 
 priv fn do_save(s: Store, mut pw: PageWriter, t: Tree, bytes: [u8]) -> Outside needs { std.sys.Fs } fails { Error, Stop } {
     let v = s.begin_value(bytes.len())?
-    loop { match try s.save(t, mut v, bytes) { .Ok(o) => return o, .Err(stop) => settle(s, mut pw, stop)? } }
+    let w = Worker.new(s.page_size(), 4)
+    let x = Txn.new()
+    let o = loop { match try s.save(mut w, mut x, t, mut v, bytes) { .Ok(o) => break o, .Err(stop) => settle(s, mut pw, stop)? } }
+    let _ = s.commit(mut w, mut x)?
+    s.retire(mut w)
+    o
+}
+
+/// Has everything finished so far cleaned up, and its history forgotten.
+priv fn let_go(s: Store, mut pw: PageWriter, mut w: Worker) needs { std.sys.Fs } fails { Error, Stop } {
+    let c = Cleaner.new()
+    // Cleaning up after a transaction ends with a record that must be safe too.
+    for _ in 0..2 {
+        s.flush()?
+        while (try s.clean(mut w, mut c)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+    }
+    s.retire(mut w)
+    s.drop_history()
+}
+
+priv fn settle_with(s: Store, mut pw: PageWriter, mut w: Worker, stop: Stop) needs { std.sys.Fs } fails { Error, Stop } {
+    if stop is .Old { at } { s.fetch_old(mut w, at)? } else { settle(s, mut pw, stop)? }
 }
 
 priv fn do_read(s: Store, mut pw: PageWriter, o: Outside, at: u64, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, Stop } {
@@ -26,13 +47,6 @@ priv fn do_read(s: Store, mut pw: PageWriter, o: Outside, at: u64, most: u64) ->
 priv fn do_free(s: Store, mut pw: PageWriter, mut f: Freeing) needs { std.sys.Fs } fails { Error, Stop } {
     loop { match try s.free(mut f) { .Ok(_) => return, .Err(stop) => settle(s, mut pw, stop)? } }
 }
-
-priv fn open_store(end: u64) -> OpenStore needs { std.sys.Fs } fails { Error } {
-    let OpenPager { pager, writer, header: _, pages } = open_pager(open_file(TREE_PATH)?, MIN_FRAMES)?
-    OpenStore { store: Store.new(move pager, pages, end), writer }
-}
-
-priv linear struct OpenStore { store: Store, writer: PageWriter }
 
 /// The lengths at which a value starts to need another page or another group, and those beside them.
 priv fn edges(page_size: u64) -> Vec<u64> {
@@ -72,7 +86,7 @@ test "a value's shape covers every byte once, whatever its length" (seed: u64) {
 test "values of every awkward length come back whole and in part, and freeing them gives every page back" {
     provide { std.sys.MemFs } {
         let t = first_tree(4096)?
-        let OpenStore { store: s, writer: pw } = open_store(5)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
         defer s.close()
         for len in edges(4096) {
             let bytes = value_bytes(len, len)
@@ -92,6 +106,7 @@ test "values of every awkward length come back whole and in part, and freeing th
     }
 }
 
+@derive(Copy)
 priv struct Kept { seed: u64, len: u64, at: Outside }
 
 test "values come and go beside a tree, half-written ones too, through restarts" (seed: u64) {
@@ -100,7 +115,7 @@ test "values come and go beside a tree, half-written ones too, through restarts"
         let t = first_tree(4096)?
         let kept: Vec<Kept> = []
         for round in 1u64..4 {
-            let OpenStore { store: s, writer: pw } = open_store(round * 1_000_000)?
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
             defer s.close()
             for _ in 0..40 {
                 let pick = r.below(10)
@@ -111,8 +126,12 @@ test "values come and go beside a tree, half-written ones too, through restarts"
                 } else if pick < 7 {
                     let v = s.begin_value(len)?
                     let bytes = value_bytes(1, len)
-                    for _ in 0..r.below(6) { match try s.save(t, mut v, bytes) { .Ok(_) => break, .Err(stop) => settle(s, mut pw, stop)? } }
-                    do_free(s, mut pw, mut s.abandon(v))?
+                    let w = Worker.new(4096, 4)
+                    let x = Txn.new()
+                    for _ in 0..r.below(6) { match try s.save(mut w, mut x, t, mut v, bytes) { .Ok(_) => break, .Err(stop) => settle(s, mut pw, stop)? } }
+                    s.abandon(move v)
+                    while (try s.roll_back(mut w, mut x)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+                    s.retire(mut w)
                 } else if kept.len() > 0 {
                     let i = r.below(kept.len())
                     let k = kept[i]
@@ -132,7 +151,7 @@ test "values come and go beside a tree, half-written ones too, through restarts"
                 for g in 0..sh.groups() { pages += 1 + sh.members(g) }
                 assert do_read(s, mut pw, k.at, 0, std.u64.MAX)? == value_bytes(k.seed, k.len)
             }
-            assert s.pages() == pages
+            assert s.pages() == pages && s.numbers.with { mut n => n.reserved.len() } == 0
             save(s, mut pw)?
         }
     }
@@ -141,7 +160,7 @@ test "values come and go beside a tree, half-written ones too, through restarts"
 test "a reader sent to the wrong page says so" {
     provide { std.sys.MemFs } {
         let t = first_tree(4096)?
-        let OpenStore { store: s, writer: pw } = open_store(5)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
         defer s.close()
         let a = do_save(s, mut pw, t, value_bytes(1, 9000))?
         let b = do_save(s, mut pw, t, value_bytes(2, 9000))?
@@ -158,4 +177,35 @@ priv fn do_read_once(s: Store, o: Outside) -> u64 fails { Stop } {
     let r = o.read_from(0)
     while s.read_some(mut r, mut out)? {}
     out.len()
+}
+
+test "a page of another value, or another place in this one, is never read or freed" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let a = do_save(s, mut pw, t, value_bytes(1, 9000))?
+        let b = do_save(s, mut pw, t, value_bytes(2, 9000))?
+        let page = s.read_list(a.page, a.page, shape(9000, 4096), 0)?.pages[0]
+        let right = Part { page, first: a.page, index: 1, list: false, at: DATA_AT, len: 10 }
+        assert can_copy(s, right)
+        for wrong in [Part { first: b.page, ..right }, Part { index: 2, ..right }, Part { list: true, ..right }] { assert !can_copy(s, wrong) }
+        let before = s.pages()
+        assert (try s.free_number(page, b.page, .Free { page })) is .Err(.Damaged { .. })
+        assert (try s.free_number(MAX_PAGE + 1, a.page, .Free { page })) is .Err(.Damaged { .. })
+        let _ = s.write_some(mut pw, std.u64.MAX)?
+        assert s.pages() == before
+        assert do_read(s, mut pw, a, 0, std.u64.MAX)? == value_bytes(1, 9000)
+        s.free_number(page, a.page, .Free { page })?
+        let _ = s.write_some(mut pw, std.u64.MAX)?
+        assert s.pages() == before - 1
+        // Freed since the step that wanted it stopped, so not damage if nothing in memory leads there.
+        assert s.fetch(page, t.root)?.is_none()
+        assert s.fetch(page, NO_PAGE)? is .Some(.Damaged { .. })
+    }
+}
+
+priv fn can_copy(s: Store, part: Part) -> bool {
+    let out: Vec<u8> = []
+    (try s.copy_part(part, mut out)).is_ok()
 }

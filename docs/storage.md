@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R21** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R25** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -12,7 +12,7 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 
 ## Pages
 
-- **Size:** a power of two from 4 to 64 KB, fixed when the file is made and stored in its header. The default is 8 KB until S2-5 measures it.
+- **Size:** a power of two from 4 to 64 KB, fixed when the file is made and stored in its header. The default is 8 KB: as fast as 16 KB in memory, and half the bytes to read and write past it (`docs/speed.md`). Keys can be up to an eighth of a page, 1,014 bytes at 8 KB; Postgres allows about 2,700.
 - **Header of every page:** checksum (XXH64 of the rest), page number, LSN of the last change, kind, tree number, level, and the database's random ID.
 - **Tree pages** also carry **fences**: the lowest key the page may hold and the first key it may not.
 
@@ -42,7 +42,9 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 
 - A record describes one atomic change to one or more pages: for a row change, the tree page; for a split, every page involved. A row change also names the place in history where the old version goes, but not the old version itself (see History). It's replayed page by page, and a page is changed only if its LSN is older than the record's.
 - No full page images are needed after a checkpoint, as Postgres has to log, because we never overwrite a page in place and so can't tear one.
-- Records are at most 64 KB. Bigger values are split over overflow pages, one record each.
+- A record is at most 96 KB: the biggest page and a few keys. Bigger values are split over overflow pages, one record each.
+- **Some records hold a whole page,** without its blank part. A split holds the new right page, because the left one may already be newer on disk, and then nothing else has those rows. A merge, a new root level and a new page work the same way.
+- **The log's writer sits behind a gate,** so any helper thread can ask for a flush. One flush serves everyone who was waiting. An event loop never does it itself.
 
 ## Checkpoint
 
@@ -50,11 +52,12 @@ One writer thread does every write to `app.db`: checkpoints, and pages that must
 
 1. Note the log's end as `B`. This is where replay would start.
 2. Collect the list of open write transactions and their newest history record. One whose commit record is already in the log is listed as committed, even if it isn't flushed yet; otherwise recovery would undo it.
-3. Write every page that was first changed before `B` to a free slot. The page map changes only once the write has finished. **R4. Before a page is written, the log is flushed up to the page's last change, and so is the history of every change on it whose transaction isn't finished and flushed.** History that only readers want never has to be flushed, because no reader survives a crash. **R17. A page is marked as changed before its record enters the log,** so the checkpoint can't miss one that's changing right now.
+3. Write every page that was first changed before `B` to a free slot. The page map changes only once the write has finished. Nothing has to be flushed for that: until a header points to the new map, a crash can't show these pages, nor those written since the last checkpoint because memory ran short. **R17. A page is marked as changed before its record enters the log,** so the checkpoint can't miss one that's changing right now.
 4. Write the changed map pages to free slots, lowest level first, then the bitmaps and the transaction list. The writer thread writes no other pages until this is done. **R5. So the saved map is exactly the map at one moment,** never a mix. **R21. The log is flushed up to when the list of used page numbers was copied.** Otherwise the list could call a page free because of a change that a crash then loses, and the page would be handed out while still in use.
-5. Flush the data file. **R6. Everything the new header can reach is flushed before the header is written.**
-6. Write header copy A and flush. Then write header copy B and flush. Each header write carries a number one higher than the last.
-7. **R7. Only now** may the slots that only checkpoint N used, and the log before `B`, be reused.
+5. **R4. Before the header is written, the log is flushed past `B`, past when the lists were copied, and past the last change on any page the map points to. Then the history of every change up to there whose transaction isn't finished and flushed is written and flushed too.** It has to come after step 4 has fixed the map. History that only readers want never has to be flushed, because no reader survives a crash.
+6. Flush the data file. **R6. Everything the new header can reach is flushed before the header is written.**
+7. Write header copy A and flush. Then write header copy B and flush. Each header write carries a number one higher than the last.
+8. **R7. Only now** may the slots that only checkpoint N used, and the log before `B`, be reused.
 
 **Why both copies first:** if only A said N+1 and A were later damaged, we'd fall back to B and checkpoint N, whose slots had been reused. With both written before any reuse, whichever copy survives is safe to use. If neither is valid, we say so and stop.
 
@@ -64,7 +67,7 @@ SQLite's 2010 to 2026 corruption bug was a checkpoint and a writer disagreeing a
 
 ## Opening and recovery
 
-A new database is built as `app.db-new`, flushed, then renamed, so a crash leaves a whole database or none.
+A new database makes its log first, then `app.db-new`, flushed and renamed, so a crash leaves a whole database or none. A log without a database is taken over only if it holds no changes.
 
 Every start is the same, crash or not:
 
@@ -74,13 +77,13 @@ Every start is the same, crash or not:
 4. **R9. Tell a torn end from damage.** Batches and epoch starts say how much was already flushed. If any of them proves more than we can read, confirmed data is damaged: refuse to open and say so, and never quietly cut the log short. The limit: if the very last batch is damaged and nothing later vouches for it, it looks the same as a torn write.
 5. **R10. Don't trust the log's end until it's really on disk.** After a killed process, or a failed flush, we may be reading the system's memory, not the disk. Only ordinary batches prove what was flushed, because they're written only once an opening has fully finished. An epoch start doesn't: it may itself be only in memory. Every batch past the proven point is copied, never rewritten where it is.
 6. **R11. Start a new epoch, in two flushes.** Write the copies in a new region and flush. Then write the epoch start, which says which LSN it continues from and where the copies end, and flush again before accepting work. With one flush for both, a power cut could keep the start and lose the copies. Leftover batches from before have an old epoch, so they can never join the log later. That includes leftovers of an opening that was itself cut short: the next one may not see it and pick the same count, but its random bits differ. The checkpoint header names its epoch, so an old epoch start can be reused with the rest of the log before `B`.
-7. Replay. Old versions that replay makes again go into **new** history files; files from earlier openings are only read, so a torn write can't hurt them. Then undo every transaction with no commit or finished rollback, using its history. Undoing is logged too, so another crash partway carries on where it stopped. **R20. An undo record holds the restored row itself,** because its history may be gone by the time it's replayed.
+7. Replay. Old versions that replay makes again keep the same place (R22). Then undo every transaction with no commit or finished rollback, using its history. Undoing is logged too, so another crash partway carries on where it stopped. **R20. An undo record holds the restored row itself,** because its history may be gone by the time it's replayed.
 
 **R12. A missing or foreign log is an error,** and so is a missing history file that undo needs. Copying `app.db` without its log would silently lose commits, so opening fails with a clear message. A separate salvage command can open what's there.
 
 ### How recovery undoes changes a checkpoint already wrote
 
-Pages holding uncommitted changes may be written at any time. That's safe because R4 puts the log record and the old version on disk first. So wherever a half-finished change survives, its old version does too. If only the log record survived, replaying it makes the old version again. The checkpoint's transaction list plus the log tell us which transactions to undo and where their history starts.
+Pages holding uncommitted changes may be written at any time. That's safe because a checkpoint that points to them first puts the log record and the old version on disk (R4). So wherever a half-finished change survives, its old version does too. If only the log record survived, replaying it makes the old version again, at the same place. The checkpoint's transaction list plus the log tell us which transactions to undo and where their history starts.
 
 ### How a transaction bigger than memory commits as one
 
@@ -102,6 +105,26 @@ Its changed pages and its history are written out as memory fills, and all of it
 - **Row locks** are the unfinished change itself. Locks without a change (`FOR UPDATE`) are kept in memory only, since a crash ends every transaction anyway.
 - **Deadlocks:** a transaction waits for one other at a time, so before waiting we follow the chain. If it leads back to us, fail with `40P01`.
 - **Rollback and savepoints:** walk the transaction's history backwards, undoing each change and logging the undo.
+- **A snapshot is one number:** how far the log was flushed when it was taken. A commit is visible if its record is before that, which is R3 without any extra bookkeeping. The commit record enters the log, and its place enters the commit list, under one lock; otherwise a reader could look in between and see the same commit both ways.
+- **The commit list is short:** it holds unfinished transactions, and those that finished after the oldest snapshot. A transaction that isn't in it can be seen by everyone. A number below which that's true for all is kept beside it, so most rows need no lookup.
+- **The oldest snapshot:** each loop keeps a list of its own snapshots, and takes the flushed position while holding that list's lock. The cleaner reads the flushed position first and the lists after, so it can't miss one.
+
+### What a change does
+
+Under the leaf's lock: check who changed the row last, work out where the next old version will go, build the new row pointing there, and put it in the leaf. If it doesn't fit, nothing has changed, and the leaf is split first. Then the old version goes to history, and last the log record, which holds the new row, the transaction and that place.
+
+- **R22. Replay puts an old version back in the very place it had.** The log names it, and replay finds the row exactly as it was, so the bytes are the same too. Rows, old versions and undo records can then point at history without anything having to be translated. This replaces the earlier plan to use new places after a crash.
+- **History's order follows the log's:** the old version is in memory before its record enters the log. So "flush the history up to LSN x" means: read the log's end, then write out every block with unfinished changes. A page with a later LSN waits for the next flush (R4).
+- **A deleted row leaves a marker** in the leaf: just its last change. It's removed when nobody can see the row any more.
+
+### Cleaning up after a commit
+
+Some old versions leave work behind when nobody can see them any more: a deleted row's marker, and big values the new row no longer uses. The history record says which, and only transactions that have such records are cleaned.
+
+- **R23. A committed transaction with cleaning left counts as unfinished for history:** R4 and R13 apply to it, and the checkpoint lists it with the place its cleaning has reached. So a crash never leaves markers or values that nobody will find. Recovery finishes the cleaning before it deletes history.
+- **R24. Cleaning frees a big value's pages in a fixed order, its first page last, and each freed page's log record says how many are done.** The value's length then tells which page is next, so after a crash no page is freed twice, even if its number has a new owner by now.
+- **A deletion marker is put back by undo only if its own transaction isn't settled yet.** Once everyone sees that commit, its cleaning may already have passed, and the marker would stay for good. So undoing a row that was put over a settled marker removes the key instead.
+- **R25. The pages of a big value are listed in history before they're made,** a group at a time. If the transaction doesn't commit, undo frees the ones that exist. Each value page names the transaction that made it, because an unused number may have gone to someone else.
 
 ### History (`app.db-history-1`, `-2`, ..)
 
@@ -109,19 +132,30 @@ Its changed pages and its history are written out as memory fills, and all of it
 - **Cleaning up is deleting a file.** A reader needs everything since it started, so files mostly become free oldest first.
 - **Split by size, not by time:** a busy minute could be gigabytes and a quiet one nothing.
 - **Not copied into the log.** Replaying a change finds the row exactly as it was, so it can save the old version again. That keeps the log small.
-- **Usually never written to disk:** a block nobody needs any more is dropped from memory, and a file is only created when something must be written to it: a page with an unfinished change is written (R4), or memory runs short. A commit never waits for it. A new file's directory entry is flushed along with it.
+- **Usually never written to disk:** a block nobody needs any more is dropped from memory, and a file is only created when something must be written to it: a checkpoint saves a page with an unfinished change (R4), or memory runs short. A commit never waits for it. A new file's directory entry is flushed along with it.
 - **R13. A block or file is dropped only when no snapshot and no unfinished rollback can need anything in it,** and the end of every transaction in it is flushed to the log. This is checked as transactions end. It doesn't wait for the time limit on transactions, which only bounds how long history can be held. Deleted rows and dropped tables are removed for good at the same moment.
 - **R18. A file number is never used again.** A row points to a file number and an offset, so an old pointer can never reach newer data. The checkpoint and the log keep the highest number used, and opening starts above that and above any file it finds. The model found no wrong answer without this rule; we keep it because it's free and simpler to reason about.
-- **Every open ends by deleting them all,** because no reader survives a restart.
+- **During recovery, old versions made again go to a file of their own** if memory runs short, never into the old history files: the next opening needs those as they were if this one is cut short.
+- **Every open that finds something to do ends with a checkpoint and then deletes them all,** because no reader survives a restart. Until that checkpoint is safe, history from before the crash is still needed.
 
 ## Trees and threads
 
 - Tables are stored in primary key order; without a key, by a hidden row number. Secondary indexes store the primary key.
 - **Finding a leaf:** each loop keeps its own copies of upper pages, with the cache position of each child as a hint. It locks only the leaf. Measured: 16 million lookups a second on 4 threads, against 3.7 million with a lock on every page (`docs/speed.md`).
-- **R14. After locking a page, check its number, tree, level and fences.** A stale copy can then only send us to the wrong page, never give a wrong answer; if the check fails, refresh and start again from the top. The version number only saves work, and correctness never depends on it.
+- **R14. After locking a page, check its number, kind, tree, level and fences.** The kind matters because a freed leaf's number can go to a big value of the same tree. A stale copy can then only send us to the wrong page, never give a wrong answer; if the check fails, refresh and start again from the top. The version number only saves work, and correctness never depends on it.
 - **Scans** copy matching rows out of one leaf, unlock it, and find the next by its fence. There are no links between neighbours to keep right.
-- **Splits and merges** are the only thing that locks several tree pages: parent, then children left to right. The log comes after tree pages. History needs no lock, because each loop has its own block. That one order means no deadlocks.
+- **The root's page number never changes.** A full root moves its contents into a new page below it; a root with one child takes that child's contents back.
+- **Splits and merges** are the only thing that locks several tree pages: parent, then children left to right. A split is worked out in copies first, and dropped if the page's LSN has moved on since it was found full. If the parent is full too, it's split first and the step starts again. A leaf less than a quarter full merges with a neighbour if the two fill at most three quarters of a page. The log comes after tree pages. History needs no lock, because each loop has its own block. That one order means no deadlocks.
+- **Every page of a change stays locked while its record enters the log,** new pages included, and a new page's number counts as used before that (R17).
+- **A freed page's number is used again only after the page map says it's free** and its slot has been let go.
+- **Tries are counted.** Other threads can send a search back to the root a few times. After 12 tries it walks down holding each parent while it looks at the child, which proves whether the tree is damaged; after 40 it lets other work go first. 
 - **R15. No lock is held while waiting** for the disk, a flush or another transaction.
+
+### Big values
+
+- A value that doesn't fit beside its key goes to pages of its own, in groups: one **list page** and the data pages it names. The list page starts with data too, so a value a little too big for its row takes just one page. A byte's place follows from its offset, so reading from the middle only walks the list pages.
+- Every value page names the value's first page and its own place in the value, so a reader sent to a page that has moved on notices.
+- Values are written back to front in steps that can stop, and nothing points to one until it's finished. Freeing one reads only its list pages, and goes from the last group to the first (R24). A crash in the middle of writing one leaves pages that recovery frees (R25).
 
 ### Waiting without blocking
 
@@ -137,6 +171,7 @@ The caller sets the query aside and tries the same step again when told to. Help
 ## Memory
 
 - One budget covers the page cache, changed pages, the commit list, open transactions and query work. Page frames are allocated when the database opens. Everything else asks the budget first and gets `53200` if it's spent.
+- **At most three quarters of the cache, and never the last 16 frames, may hold changes that aren't on disk.** Without that limit, a step that needs several pages at once could keep pushing out the one it had just read.
 - Unused pages leave the cache first; changed ones are written to a free slot, and then leave.
 
 ## Disk space
@@ -186,12 +221,12 @@ Three models in `pkg/model` try every order of steps at small sizes: checkpoints
 - One flush for the epoch start and its copies could lose a confirmed commit (R11).
 - Trusting an epoch start that never reached the disk made a good log look damaged (R10).
 - Replay needs the restored row in the undo record (R20).
+- R4 used to flush the log and history before every single page. Once before the header is enough, but the log must also be flushed past when the checkpoint copied its list of transactions: otherwise a commit it lists as done can be lost, and its changes stay with nobody to undo them.
 
 They're small: two pages, up to three changes or commits and two crashes, plus random runs with up to five changes. They don't cover splits, backups, the memory budget or a full disk. The real code still has to pass the crash harness in `pkg/faultdisk`.
 
 ## Still open
 
-- **Page size:** measure 4, 8 and 16 KB in S2-5.
 - **History file size:** 64 MB is a guess until it's measured.
-- **A very big unfinished transaction makes opening slow,** because it's undone before we accept work. Its rows could stay locked and be undone in the background instead.
+- **A very big unfinished transaction makes opening slow,** because it's undone before we accept work, and so do deletes that a long reader kept from being cleaned. Its rows could stay locked and be undone in the background instead.
 - **Refetching upper pages after splits** isn't measured under heavy writes.

@@ -1,0 +1,164 @@
+/// The transactions that aren't finished.
+namespace store
+
+/// Shared by every thread. Lock order: a leaf may be locked before a shard, and the log's tail after one.
+pub struct Txns {
+    priv next: std.sync.Atomic<u64>
+    priv shards: Vec<std.sync.Mutex<Map<u64, TxnInfo>>>
+    /// Finished, but the record that says so may not be on disk yet.
+    priv ended: std.sync.Mutex<Vec<Ended>>
+}
+
+/// What the log says about a transaction so far.
+@derive(Copy, Eq, Show)
+pub struct TxnInfo {
+    pub state: TxnState
+    /// Its last change, or how far its cleaning is.
+    pub done: Cleaned
+}
+
+@derive(Copy, Eq, Show)
+pub enum TxnState {
+    Open
+    /// It left something to clean, but someone may still see what was there before.
+    Committed
+    /// Everyone sees it, and it's being cleaned up after.
+    Cleaning
+}
+
+pub struct Ended { txn: u64, end: u64, last: Option<row.Past>, cleans: bool, blocks: Vec<u64> }
+
+priv const TXN_SHARDS: u64 = 16
+
+pub fn Txns.new(next: u64) -> Txns requires next > 0 {
+    let shards = Vec.new_linear<std.sync.Mutex<Map<u64, TxnInfo>>>()
+    for _ in 0..TXN_SHARDS { shards.push_linear(std.sync.Mutex.new<Map<u64, TxnInfo>>(Map.new<u64, TxnInfo>())) }
+    Txns { next: std.sync.Atomic.new<u64>(next), shards: move shards, ended: std.sync.Mutex.new<Vec<Ended>>([]) }
+}
+
+pub fn Txns.free(move t: Txns) {
+    let Txns { next: _, shards, ended } = move t
+    std.Vec.drain_with(move shards) { move x => let _ = std.sync.Mutex.into_inner(move x) }
+    let _ = std.sync.Mutex.into_inner(move ended)
+}
+
+/// Gives out a number that's never used again.
+pub fn Txns.begin(t: Txns) -> u64 {
+    let txn = t.next.fetch_add(1, .AcqRel)
+    t.set(txn, .Some(open_at(.None)))
+    txn
+}
+
+/// Replay found `txn`, so its number is taken.
+pub fn Txns.claim(t: Txns, txn: u64) { if t.next.load(.Acquire) <= txn { t.next.store(txn + 1, .Release) } }
+
+pub fn Txns.next(t: Txns) -> u64 { t.next.load(.Acquire) }
+
+pub fn Txns.look(t: Txns, txn: u64) -> Option<TxnInfo> {
+    let shards: [std.sync.Mutex<Map<u64, TxnInfo>>] = t.shards.view_linear()
+    shards[txn % TXN_SHARDS].with { mut m => m.lookup(txn) }
+}
+
+pub fn Txns.set(t: Txns, txn: u64, info: Option<TxnInfo>) {
+    let shards: [std.sync.Mutex<Map<u64, TxnInfo>>] = t.shards.view_linear()
+    shards[txn % TXN_SHARDS].with { mut m => put_info(mut m, txn, info) }
+}
+
+priv fn put_info(mut m: Map<u64, TxnInfo>, txn: u64, info: Option<TxnInfo>) {
+    if info is .Some(i) { m.insert(txn, i) } else { let _ = m.remove(txn) }
+}
+
+/// Adds a transaction's record to the log and takes note of it in one step. Otherwise a checkpoint could copy the list
+/// with the one but not the other.
+pub fn Txns.append(t: Txns, l: Log, r: Redo, txn: u64, record: [u8]) -> u64 {
+    let shards: [std.sync.Mutex<Map<u64, TxnInfo>>] = t.shards.view_linear()
+    shards[txn % TXN_SHARDS].with { mut m =>
+        put_info(mut m, txn, r.info_after(m.lookup(txn)))
+        l.append(record)
+    }
+}
+
+priv fn open_at(at: Option<row.Past>) -> TxnInfo { TxnInfo { state: .Open, done: Cleaned { at, drops: 0, pages: 0 } } }
+
+/// What's known about the transaction of `r` after that record. Replay uses this too.
+pub fn Redo.info_after(r: Redo, was: Option<TxnInfo>) -> Option<TxnInfo> {
+    match r {
+        .Change { at, .. } | .Pages { at, .. } => .Some(open_at(.Some(at)))
+        .Undo { next, .. } | .Unmade { next, .. } => .Some(open_at(next))
+        .Commit { cleans, .. } => if cleans && was is .Some(w) { .Some(TxnInfo { state: .Committed, ..w }) } else { .None }
+        .Clean { to, .. } => .Some(TxnInfo { state: .Cleaning, done: to })
+        .End { .. } => .None
+        _ => was
+    }
+}
+
+pub fn Redo.txn(r: Redo) -> Option<u64> {
+    match r {
+        .Change { txn, .. } | .Undo { txn, .. } | .Pages { txn, .. } | .Unmade { txn, .. } | .Commit { txn, .. } | .Clean { txn, .. } | .End { txn } => .Some(txn)
+        _ => .None
+    }
+}
+
+/// A deleted row's marker from such a transaction has no use any more. Cleaning starts only after this turns true, so a
+/// marker is either found by the cleaning or never put back.
+pub fn Txns.is_settled(t: Txns, txn: u64) -> bool {
+    match t.look(txn) { .None => true, .Some(i) => i.state is .Cleaning }
+}
+
+pub fn Txns.is_open(t: Txns, txn: u64) -> bool { t.look(txn) is .Some(i) && i.state is .Open }
+
+/// All of them, by number.
+pub fn Txns.all(t: Txns) -> Vec<(u64, TxnInfo)> {
+    let shards: [std.sync.Mutex<Map<u64, TxnInfo>>] = t.shards.view_linear()
+    let out: Vec<(u64, TxnInfo)> = []
+    for i in 0..shards.len() { shards[i].with { mut m => m.for_each { txn, info => out.push((txn, info)) } } }
+    out
+}
+
+/// u64 how many, then for each: u64 transaction, u64 file and u32 offset of its place, u32 drops, u64 pages, u8 state.
+priv const TXN_LEN: u64 = 33
+
+/// The list to store with a checkpoint.
+pub fn Txns.to_bytes(t: Txns) -> Vec<u8> {
+    let all = t.all()
+    let out: Vec<u8> = []
+    if all.is_empty() { return out }
+    out.push_u64_le(all.len())
+    for (txn, info) in all {
+        out.push_u64_le(txn)
+        push_place(mut out, info.done.at)
+        out.push_u32_le(info.done.drops)
+        out.push_u64_le(info.done.pages)
+        out.push(if info.state is .Open { 0 } else { 1 })
+    }
+    out
+}
+
+/// Takes a checkpoint's list. False if it can't be one.
+pub fn Txns.load(t: Txns, b: [u8]) -> bool {
+    if b.len() == 0 { return true }
+    if b.len() < 8 { return false }
+    let count = std.bytes.load_u64_le(b, 0)
+    if count > (b.len() - 8) / TXN_LEN { return false }
+    for i in 0..count {
+        let at = 8 + i * TXN_LEN
+        let txn = std.bytes.load_u64_le(b, at)
+        if b[at + 32] > 1 || !is_place(b, at + 8) || txn == 0 || txn > MAX_TXN { return false }
+        let done = Cleaned { at: read_place(b, at + 8), drops: std.bytes.load_u32_le(b, at + 20), pages: std.bytes.load_u64_le(b, at + 24) }
+        t.set(txn, .Some(TxnInfo { state: if b[at + 32] == 0 { .Open } else { .Cleaning }, done }))
+    }
+    true
+}
+
+pub fn Txns.add_ended(t: Txns, move e: Ended) { t.ended.with { mut all => all.push(e) } }
+
+/// Takes those whose end is safely on disk, which is everything before `flushed`.
+pub fn Txns.take_ended(t: Txns, flushed: u64) -> Vec<Ended> {
+    t.ended.with { mut all =>
+        let ready: Vec<Ended> = []
+        let rest: Vec<Ended> = []
+        while (try all.pop()) is .Ok(e) { if e.end < flushed { ready.push(e) } else { rest.push(e) } }
+        all = rest
+        ready
+    }
+}

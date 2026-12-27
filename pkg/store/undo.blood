@@ -1,0 +1,105 @@
+/// Old row versions that replay makes again, for as long as it's unknown whether their transactions committed.
+namespace store
+
+/// For each transaction a stack, because undo wants the last one first. What memory can't hold goes to a file of its
+/// own: the history files from before the crash must stay as they are, in case this opening is cut short too.
+pub struct Redone {
+    priv path: str
+    priv there: Map<u64, OldStack>
+    priv held: u64
+    /// How much of the file is in use.
+    priv used: u64
+}
+
+priv struct OldStack { priv bytes: Vec<u8>, priv written: Vec<Chunk> }
+
+@derive(Copy)
+priv struct Chunk { priv at: u64, priv len: u64 }
+
+/// After each record: u64 file and u32 offset of its place, u32 its length.
+priv const TAIL: u64 = 16
+priv const MOST_IN_STACK: u64 = 1 << 20
+priv const MOST_HELD: u64 = 16 << 20
+
+pub fn Redone.new(path: str) -> Redone { Redone { path: "$path-history-redo", there: Map.new<u64, OldStack>(), held: 0, used: 0 } }
+
+pub fn Redone.is_empty(r: Redone, txn: u64) -> bool { r.there.get_view(txn) is .None || (r.there.get_view(txn) is .Some(s) && s.bytes.is_empty() && s.written.is_empty()) }
+
+pub fn Redone.drop(mut r: Redone, txn: u64) {
+    if r.there.remove(txn) is .Some(s) { r.held -= s.bytes.len() }
+}
+
+pub fn Redone.push(mut r: Redone, txn: u64, at: row.Past, old: [u8]) needs { std.sys.Fs } fails { Error } {
+    let s = r.there.remove(txn) ?? OldStack { bytes: [], written: [] }
+    s.bytes.push_bytes(old)
+    push_place(mut s.bytes, .Some(at))
+    s.bytes.push_u32_le(old.len().to_u32())
+    r.held += old.len() + TAIL
+    let is_big = s.bytes.len() >= MOST_IN_STACK || (r.held >= MOST_HELD && s.bytes.len() >= MOST_HELD / 1024)
+    if is_big { r.write(mut s)? }
+    r.there.insert(txn, s)
+}
+
+priv fn Redone.write(mut r: Redone, mut s: OldStack) needs { std.sys.Fs } fails { Error } {
+    let fd = io("open the file for undoing", try std.sys.Fs.open(r.path, .ReadWriteCreate))?
+    defer std.sys.close_quiet(move fd)
+    let _ = io("write the file for undoing", try std.sys.Fs.write_at(fd, r.used, s.bytes))?
+    s.written.push(Chunk { at: r.used, len: s.bytes.len() })
+    r.used += s.bytes.len()
+    r.held -= s.bytes.len()
+    s.bytes.clear()
+}
+
+/// Takes the last one if it belongs at `at`. If not, it's in the history files.
+pub fn Redone.pop(mut r: Redone, txn: u64, at: row.Past) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let .Some(taken) = r.there.remove(txn) else { return .None }
+    let s = taken
+    if s.bytes.is_empty() && s.written.len() > 0 { r.read_back(mut s)? }
+    let end = s.bytes.len()
+    let is_it = end > 0 && read_place(s.bytes, end - TAIL) == .Some(at)
+    let old: Vec<u8> = []
+    if is_it {
+        let len = std.bytes.load_u32_le(s.bytes, end - 4).to_u64()
+        old.push_bytes(s.bytes.view_of()[end - TAIL - len..end - TAIL])
+        s.bytes.truncate(end - TAIL - len)
+        r.held -= len + TAIL
+    }
+    r.there.insert(txn, s)
+    if is_it { .Some(old) } else { .None }
+}
+
+priv fn Redone.read_back(mut r: Redone, mut s: OldStack) needs { std.sys.Fs } fails { Error } {
+    let chunk = s.written[s.written.len() - 1]
+    s.written.truncate(s.written.len() - 1)
+    let fd = io("open the file for undoing", try std.sys.Fs.open(r.path, .Read))?
+    defer std.sys.close_quiet(move fd)
+    let got = std.bytes.Bytes.with_capacity(chunk.len)
+    while got.len() < chunk.len {
+        let n = io("read the file for undoing", try std.sys.Fs.read_at(fd, chunk.at + got.len(), chunk.len - got.len(), mut got))?
+        if n == 0 { fail .HistoryLost { file: 0, offset: 0 } }
+    }
+    r.held += chunk.len
+    s.bytes = std.bytes.Bytes.into_vec(got)
+}
+
+/// Makes the old version that a change saved, from the page as it was before.
+pub fn Redo.old_version(r: Redo, page: [u8], mut into: Vec<u8>, database: u64) -> bool fails { node.Fault } {
+    let .Change { txn, at, prev, tree, key, body, is_new, .. } = r else { return false }
+    into.clear()
+    let drops: Vec<u8> = []
+    let o = match row_in(page, key)? {
+        .None => {
+            if !is_new { return false }
+            Old { txn, prev, what: .Nothing { tree, key } }
+        }
+        .Row { body: old, .. } => {
+            if is_new || !push_dropped(old, body, mut drops) { return false }
+            let .Ok(change) = try row.change_of(body) else { return false }
+            Old { txn, prev, what: .Row { tree, key, body: old, deletes: change is .Some(c) && c.deleted, drops: Drops.over(drops) } }
+        }
+        _ => return false
+    }
+    o.push_to(mut into)
+    seal_old(mut into, at, database)
+    true
+}

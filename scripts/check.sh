@@ -7,7 +7,8 @@ exe=build/marrow; [ "${OS:-}" = Windows_NT ] && exe=build/marrow.exe
 mkdir -p build
 blood pkg fetch
 blood check
-blood test
+# The crash sweeps take up to 30 seconds each, and more on a busy machine.
+blood test --timeout 180
 blood lint
 blood build marrow_app.main -o "$exe"
 "./$exe" --version
