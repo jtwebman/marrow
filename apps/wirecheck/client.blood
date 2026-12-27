@@ -1,0 +1,387 @@
+namespace wirecheck
+
+/// One client's connection to the pretend database.
+pub struct Client {
+    priv flow: wire.Flow
+    /// What it's told of our settings when it's let in.
+    priv settings: Vec<(str, str)>
+    priv user: str
+    priv app: str
+    priv database: str
+    priv status: wire.Status
+    priv statements: Vec<Statement>
+    priv portals: Vec<Portal>
+    priv copying: bool
+    priv copy: Copy
+    /// What only our own log hears: a code and a message.
+    pub log: Vec<str>
+    /// How much of the answers may be sent. The rest waits for a Sync, a Flush or an error, as in Postgres.
+    pub due: u64
+}
+
+struct Statement { name: str, plans: Vec<Plan> }
+
+/// `Parse` allows only one.
+priv fn Statement.first(s: Statement) -> Option<Plan> { if s.plans.is_empty() { .None } else { .Some(s.plans[0]) } }
+
+struct Portal {
+    name: str
+    plan: Option<Plan>
+    parameter: Option<i32>
+    codes: Vec<u8>
+    sent: u64
+}
+
+/// A COPY from the client, and the statements still to run after it.
+struct Copy { is_binary: bool, is_simple: bool, rows: u64, partial: std.bytes.Bytes, rest: Vec<Plan> }
+
+pub fn Client.new(settings: Vec<(str, str)>) -> Client {
+    Client {
+        flow: wire.Flow.new(), settings: settings.clone(), user: "", app: "", database: "", status: .Idle
+        statements: [], portals: [], copying: false, copy: Copy.new(false, false, []), log: [], due: 0
+    }
+}
+
+pub fn Client.is_closed(c: Client) -> bool { c.flow.is_closed() }
+
+priv fn Copy.new(is_binary: bool, is_simple: bool, rest: Vec<Plan>) -> Copy {
+    Copy { is_binary, is_simple, rows: 0, partial: std.bytes.Bytes.new(), rest: rest.clone() }
+}
+
+/// Answers every whole message in `input`, and returns how many bytes are done with.
+pub fn Client.receive(mut c: Client, mut out: std.bytes.Bytes, input: [u8]) -> u64 {
+    let used: u64 = 0
+    while !c.flow.is_closed() {
+        // Blood takes the message for a view of the flow as well, so `c` could not change while it's here.
+        let flow = c.flow
+        let step = flow.read(input[used..], wire.MAX_MESSAGE) catch {
+            e => {
+                c.flow = flow
+                c.refuse(mut out, e)
+                break
+            }
+        }
+        c.flow = flow
+        used += step.used
+        let .Some(m) = step.message else { break }
+        c.handle(mut out, m) catch { e => c.refuse(mut out, e) }
+    }
+    used
+}
+
+/// The client is gone. `rest` is what it sent that isn't done with.
+pub fn Client.hung_up(mut c: Client, rest: [u8]) {
+    let .Some(e) = c.flow.hung_up(rest, c.status is .InTransaction) else { return }
+    c.log_only(e)
+    if e.severity is .Error { c.log.push("error ${e.sqlstate} ${e.message}") }
+}
+
+priv fn Client.log_only(mut c: Client, e: wire.Error) {
+    if e.severity is .Log { c.log.push("log ${e.sqlstate} ${e.message}") }
+    if !e.log.is_empty() { c.log.push("log ${wire.PROTOCOL_VIOLATION} ${e.log}") }
+}
+
+priv fn Client.refuse(mut c: Client, mut out: std.bytes.Bytes, e: wire.Error) {
+    c.log_only(e)
+    let context = e.context.clone()
+    if c.copying && !c.copy.is_binary && context.is_empty() { context = "COPY t, line ${c.copy.rows + 1}" }
+    c.copying = false
+    let r = e.report()
+    r.context = context
+    if e.sqlstate == "42601" { r.position = 1 }
+    if e.sqlstate == "23514" {
+        r.schema = "s"
+        r.table = "t"
+        r.column = "c"
+        r.data_type = "ty"
+        r.constraint = "k"
+    }
+    let after = c.flow.failed(mut out, r)
+    c.due = out.len()
+    if c.status is .InTransaction { c.status = .Failed }
+    if after is .Ready { c.ready(mut out) }
+}
+
+priv fn Client.ready(mut c: Client, mut out: std.bytes.Bytes) {
+    if c.status is .Idle { c.portals.clear() }
+    c.flow.ready(mut out, c.status)
+    c.due = out.len()
+}
+
+priv fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn wrong(sqlstate: str, message: str) -> wire.Error { wire.Error { severity: .Error, sqlstate: sqlstate.clone(), message: message.clone() } }
+
+priv fn Client.handle(mut c: Client, mut out: std.bytes.Bytes, m: wire.Message) fails { wire.Error } {
+    match m {
+        .SslRequest | .GssRequest => {
+            wire.push_refusal(mut out)
+            c.due = out.len()
+        }
+        .Startup(s) => c.start(mut out, s)?
+        .Cancel { .. } => {}
+        .Terminate | .Flush => c.due = out.len()
+        .Password(given) => if given.eq(b"secret") { c.let_in(mut out)? } else { fail c.wrong_password() }
+        .SaslStart { .. } => {
+            c.flow.continue_sasl(mut out, b"r=client-noncexxxxxxxxxxxxxxxxxxxxxxxx,s=xxxxxxxxxxxxxxxxxxxxxxxx,i=4096")
+            c.due = out.len()
+        }
+        .SaslReply(_) => {
+            c.flow.finish_sasl(mut out, b"v=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+            c.let_in(mut out)?
+        }
+        .SaslBroken(e) => {
+            c.log_only(e)
+            fail c.wrong_password()
+        }
+        .Query(sql) => {
+            let plans = c.plan(sql)?
+            if plans.is_empty() { wire.push_empty_query(mut out) }
+            c.run_all(mut out, plans)?
+        }
+        .Parse { name, query, .. } => c.parse(mut out, text(name), query)?
+        .Bind(b) => c.bind(mut out, b)?
+        .Describe { target, name } => c.describe(mut out, target, text(name))?
+        .Execute { portal, max_rows } => c.execute(mut out, text(portal), max_rows)?
+        .Close { target, name } => {
+            let gone = text(name)
+            if target is .Statement { c.statements.retain { s => s.name != gone } } else { c.portals.retain { p => p.name != gone } }
+            wire.push_close_complete(mut out)
+        }
+        .Sync => c.ready(mut out)
+        .CopyData(data) => c.copy_data(data)?
+        .CopyDone => c.copy_done(mut out)?
+        .CopyFail(reason) => fail wire.copy_failed(reason)
+        .Bad(e) => fail e.clone()
+    }
+}
+
+priv fn Client.wrong_password(c: Client) -> wire.Error {
+    let message = "password authentication failed for user \"${c.user}\""
+    wrong("28P01", message)
+}
+
+priv fn Client.start(mut c: Client, mut out: std.bytes.Bytes, s: wire.Startup) fails { wire.Error } {
+    c.flow.negotiate(mut out, s)
+    c.user = text(s.user()?)
+    let at: u64 = 0
+    while s.next_setting(mut at) is .Some(setting) {
+        if setting.name.eq(b"application_name") { c.app = text(setting.value) }
+    }
+    c.database = text(s.database())
+    match c.user {
+        "plain" => c.flow.ask_password(mut out)
+        "md5" => c.flow.ask_md5(mut out, ['s', 'a', 'l', 't'])
+        "scram" => c.flow.ask_sasl(mut out, ["SCRAM-SHA-256"])
+        _ => return c.let_in(mut out)?
+    }
+    c.due = out.len()
+}
+
+priv fn Client.let_in(mut c: Client, mut out: std.bytes.Bytes) fails { wire.Error } {
+    c.flow.accept(mut out)
+    if c.database != "postgres" {
+        fail wire.Error { severity: .Fatal, sqlstate: "3D000", message: "database \"${c.database}\" does not exist" }
+    }
+    if c.app.len() > 63 {
+        let short = c.app[..63].clone()
+        let message = "identifier \"${c.app}\" will be truncated to \"$short\""
+        wire.push_notice(mut out, wire.Report { severity: .Notice, sqlstate: "42622", message })
+        c.app = short
+    }
+    for (name, value) in c.settings {
+        match name {
+            "application_name" => wire.push_parameter(mut out, name, c.app)?
+            "session_authorization" => wire.push_parameter(mut out, name, c.user)?
+            "is_superuser" => wire.push_parameter(mut out, name, if c.user == "postgres" { "on" } else { "off" })?
+            _ => wire.push_parameter(mut out, name, value)?
+        }
+    }
+    let key = std.bytes.Bytes.zeroed(c.flow.key_len())
+    wire.push_key(mut out, 0, key)
+    c.ready(mut out)
+}
+
+priv fn Client.plan(c: Client, sql: [u8]) -> Vec<Plan> fails { wire.Error } {
+    let plans = plans_of(text(sql))?
+    if c.status is .Failed && !plans.is_empty() && !(plans[0] is .Rollback | .Commit) {
+        fail wrong("25P02", "current transaction is aborted, commands ignored until end of transaction block")
+    }
+    plans
+}
+
+priv fn Client.run_all(mut c: Client, mut out: std.bytes.Bytes, plans: Vec<Plan>) fails { wire.Error } {
+    for i in 0..plans.len() {
+        let p = plans[i]
+        if p is .CopyIn { is_binary } {
+            c.start_copy(mut out, is_binary, true, plans[i + 1..].to_vec())
+            return
+        }
+        if p.returns_rows() {
+            let columns = wire.Columns.begin(mut out)
+            p.describe(mut out, mut columns, wire.Formats { codes: b"" })
+            columns.finish(mut out)?
+        }
+        let _ = c.run(mut out, p, .None, wire.Formats { codes: b"" }, 0, .None)?
+    }
+    c.ready(mut out)
+}
+
+priv fn Client.start_copy(mut c: Client, mut out: std.bytes.Bytes, is_binary: bool, is_simple: bool, rest: Vec<Plan>) {
+    c.copying = true
+    c.copy = Copy.new(is_binary, is_simple, rest)
+    c.flow.copy_in(mut out, if is_binary { .Binary } else { .Text }, 1)
+    c.due = out.len()
+}
+
+/// Runs a statement from row `from`, and returns how many rows it sent.
+priv fn Client.run(
+    mut c: Client, mut out: std.bytes.Bytes, p: Plan, parameter: Option<i32>, formats: wire.Formats, from: u64, max: Option<u32>
+) -> u64 fails { wire.Error } {
+    if p.returns_rows() {
+        let sent: u64 = 0
+        while from + sent < p.rows() && (max is .None || max is .Some(most) && sent < most.to_u64()) {
+            p.push_row(mut out, from + sent, parameter, formats)?
+            sent += 1
+        }
+        if max is .Some(most) && sent == most.to_u64() {
+            wire.push_portal_suspended(mut out)
+        } else {
+            let tag = "SELECT $sent"
+            wire.push_command_complete(mut out, tag)?
+        }
+        return sent
+    }
+    match p {
+        .Begin => c.status = .InTransaction
+        .Commit | .Rollback => c.status = .Idle
+        .DeallocateAll => c.statements.clear()
+        _ => p.act(mut out)?
+    }
+    wire.push_command_complete(mut out, p.tag())?
+    0
+}
+
+priv fn Client.statement(c: Client, name: str) -> u64 fails { wire.Error } {
+    for i in 0..c.statements.len() { if c.statements[i].name == name { return i } }
+    let message = if name.is_empty() { "unnamed prepared statement does not exist" } else { "prepared statement \"$name\" does not exist" }
+    fail wrong("26000", message)
+}
+
+priv fn Client.portal(c: Client, name: str) -> u64 fails { wire.Error } {
+    for i in 0..c.portals.len() { if c.portals[i].name == name { return i } }
+    let message = "portal \"$name\" does not exist"
+    fail wrong("34000", message)
+}
+
+priv fn Client.parse(mut c: Client, mut out: std.bytes.Bytes, name: str, query: [u8]) fails { wire.Error } {
+    let plans = c.plan(query)?
+    if name.is_empty() {
+        c.statements.retain { s => !s.name.is_empty() }
+    } else if c.statements.any({ s => s.name == name }) {
+        let message = "prepared statement \"$name\" already exists"
+        fail wrong("42P05", message)
+    }
+    c.statements.push(Statement { name: name.clone(), plans })
+    wire.push_parse_complete(mut out)
+}
+
+priv fn Client.bind(mut c: Client, mut out: std.bytes.Bytes, b: wire.Bind) fails { wire.Error } {
+    let found = c.statement(text(b.statement))?
+    let plan: Option<Plan> = c.statements[found].first()
+    let values = b.values(if plan is .Some(.Parameter) { 1 } else { 0 })?
+    let at = values.start()
+    let parameter: Option<i32> = .None
+    while values.next_value(mut at)? is .Some(v) {
+        let .Some(bytes) = v.bytes else { continue }
+        parameter = .Some(number(v.format, bytes)?)
+    }
+    let formats = values.finish(mut at)?
+    // Postgres works constants out while it plans, which is now.
+    if plan is .Some(.DivideByZero) { Plan.DivideByZero.act(mut std.bytes.Bytes.new())? }
+    let name = text(b.portal)
+    if name.is_empty() {
+        c.portals.retain { p => !p.name.is_empty() }
+    } else if c.portals.any({ p => p.name == name }) {
+        let message = "cursor \"$name\" already exists"
+        fail wrong("42P03", message)
+    }
+    formats.check(if plan is .Some(p) { p.columns() } else { 0 })?
+    c.portals.push(Portal { name, plan, parameter, codes: formats.codes.to_vec(), sent: 0 })
+    wire.push_bind_complete(mut out)
+}
+
+priv fn number(format: wire.Format, bytes: [u8]) -> i32 fails { wire.Error } {
+    if format is .Binary {
+        // Clients name the smallest type that fits.
+        if bytes.len() == 2 { return std.bytes.load_i16_be(bytes, 0).to_i32() }
+        if bytes.len() != 4 { fail wrong("22P03", "incorrect binary data format in bind parameter 1") }
+        return std.bytes.load_u32_be(bytes, 0).to_i32()
+    }
+    let given = text(bytes)
+    std.num.parse_i32(given) catch {
+        _ => {
+            let message = "invalid input syntax for type integer: \"$given\""
+            fail wrong("22P02", message)
+        }
+    }
+}
+
+priv fn Client.describe(mut c: Client, mut out: std.bytes.Bytes, target: wire.Target, name: str) fails { wire.Error } {
+    let codes: Vec<u8> = []
+    let plan: Option<Plan> = match target {
+        .Statement => {
+            let p = c.statements[c.statement(name)?].first()
+            let types: Vec<u32> = if p is .Some(.Parameter) { [23] } else { [] }
+            wire.push_parameter_types(mut out, types)
+            p
+        }
+        .Portal => {
+            let i = c.portal(name)?
+            codes = c.portals[i].codes.clone()
+            c.portals[i].plan
+        }
+    }
+    if plan is .Some(p) && p.returns_rows() {
+        let columns = wire.Columns.begin(mut out)
+        p.describe(mut out, mut columns, wire.Formats { codes })
+        columns.finish(mut out)?
+    } else {
+        wire.push_no_data(mut out)
+    }
+}
+
+priv fn Client.execute(mut c: Client, mut out: std.bytes.Bytes, name: str, max: Option<u32>) fails { wire.Error } {
+    let i = c.portal(name)?
+    let .Some(plan) = c.portals[i].plan else { return wire.push_empty_query(mut out) }
+    if plan is .CopyIn { is_binary } { return c.start_copy(mut out, is_binary, false, []) }
+    let codes = c.portals[i].codes.clone()
+    let (parameter, sent) = (c.portals[i].parameter, c.portals[i].sent)
+    let more = c.run(mut out, plan, parameter, wire.Formats { codes }, sent, max)?
+    c.portals[i].sent += more
+}
+
+priv fn Client.copy_data(mut c: Client, data: [u8]) fails { wire.Error } {
+    if c.copy.is_binary { return }
+    c.copy.partial.push_bytes(data)
+    loop {
+        let end = std.bytes.find_byte(c.copy.partial, 0, c.copy.partial.len(), '\n')
+        if end == c.copy.partial.len() { return }
+        let line = text(c.copy.partial.view_range(0, end))
+        let _ = number(.Text, line) catch {
+            wire.Error { sqlstate, message, .. } => {
+                let context = "COPY t, line ${c.copy.rows + 1}, column n: \"$line\""
+                fail wire.Error { severity: .Error, sqlstate, message, context }
+            }
+        }
+        c.copy.rows += 1
+        c.copy.partial.consume(end + 1)
+    }
+}
+
+priv fn Client.copy_done(mut c: Client, mut out: std.bytes.Bytes) fails { wire.Error } {
+    c.copying = false
+    let tag = "COPY ${c.copy.rows}"
+    wire.push_command_complete(mut out, tag)?
+    if c.copy.is_simple { c.run_all(mut out, c.copy.rest.clone())? }
+}

@@ -1,0 +1,175 @@
+namespace wirecheck
+
+/// One recorded conversation with stock Postgres.
+struct Case { name: str, is_logged_in: bool, lines: Vec<str> }
+
+fn cases() -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Case> = []
+    let is_logged_in = false
+    for line in std.sys.Fs.read_text("pkg/wire/testdata/stock.txt")?.lines() {
+        if line.starts_with("## ") {
+            is_logged_in = true
+        } else if line.starts_with("== ") {
+            out.push(Case { name: line[3..].clone(), is_logged_in, lines: [] })
+        } else if !out.is_empty() {
+            let last = out.len() - 1
+            out[last].lines.push(line.clone())
+        }
+    }
+    out
+}
+
+/// The bytes that `\xNN` and plain letters stand for.
+fn unshow(shown: str) -> std.bytes.Bytes fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = shown
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '\\' {
+            let _ = out.push_hex_decoded(shown[i + 2..i + 4])?
+            i += 4
+        } else {
+            out.push_byte(bytes[i])
+            i += 1
+        }
+    }
+    out
+}
+
+fn show(bytes: [u8]) -> str {
+    let digits: [u8] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b >= 32 && b < 127 && b != '\\' { out.push_byte(b) } else {
+            out.push_bytes(b"\\x")
+            out.push_byte(digits[(b >> 4).to_u64()])
+            out.push_byte(digits[(b & 15).to_u64()])
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// An error or notice without where in Postgres's source it was raised, which we can't share.
+fn without_source(m: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(m[..5])
+    let at: u64 = 5
+    while m[at] != 0 {
+        let end = std.bytes.find_byte(m, at, m.len(), 0) + 1
+        if !(m[at] == 'F' || m[at] == 'L' || m[at] == 'R') { out.push_bytes(m[at..end]) }
+        at = end
+    }
+    out.push_byte(0)
+    let len = (out.len() - 1).to_u32()
+    out.put_u32_be(1, len)
+    out
+}
+
+/// What the case says the server does, with everything it sends between two packets in one piece.
+fn expected(c: Case) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = []
+    let sent = std.bytes.Bytes.new()
+    for line in c.lines {
+        if line.starts_with("< ") {
+            let m = unshow(line[2..])?
+            // The answer to a request for encryption is one letter, and one without a length is for old clients.
+            let is_report = m.len() > 5 && (m.byte(0) == 'E' || m.byte(0) == 'N') && m.byte(1) == 0
+            if is_report { sent.push_bytes(without_source(m)) } else { sent.push_bytes(m) }
+            continue
+        }
+        if !sent.is_empty() { out.push("< ${show(sent)}") }
+        sent.clear()
+        if line.starts_with("> ") { continue }
+        out.push(line.clone())
+    }
+    if !sent.is_empty() { out.push("< ${show(sent)}") }
+    out
+}
+
+fn settings_in(c: Case) -> Vec<(str, str)> fails { std.Malformed } {
+    let out: Vec<(str, str)> = []
+    for line in c.lines {
+        if !line.starts_with("< S") { continue }
+        let m = unshow(line[2..])?
+        let middle = std.bytes.find_byte(m, 5, m.len(), 0)
+        out.push((m.to_str_range(5, middle)?, m.to_str_range(middle + 1, m.len() - 1)?))
+    }
+    out
+}
+
+/// Logs a client in, as the recordings do before the cases that need it.
+fn logged_in(settings: Vec<(str, str)>) -> Client {
+    let c = Client.new(settings)
+    let out = std.bytes.Bytes.new()
+    let _ = c.receive(mut out, b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0")
+    c.due = 0
+    c
+}
+
+/// What we do in the same conversation, with each packet arriving `step` bytes at a time.
+fn ours(case: Case, settings: Vec<(str, str)>, step: u64) -> Vec<str> fails { std.Malformed } {
+    let c = if case.is_logged_in { logged_in(settings) } else { Client.new(settings) }
+    let events: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    let inbox = std.bytes.Bytes.new()
+    for line in case.lines {
+        if line == "gone" {
+            c.hung_up(inbox)
+            events.push("gone")
+        }
+        if !line.starts_with("> ") { continue }
+        let packet = unshow(line[2..])?
+        let at: u64 = 0
+        while at < packet.len() {
+            let end = std.num.min(at + step, packet.len())
+            inbox.push_bytes(packet.view_range(at, end))
+            at = end
+            let used = c.receive(mut out, inbox)
+            inbox.consume(used)
+        }
+        if c.due > 0 { events.push("< ${show(out.view_range(0, c.due))}") }
+        out.consume(c.due)
+        c.due = 0
+        if c.is_closed() {
+            events.push("closed")
+            break
+        }
+    }
+    for line in c.log { events.push(line.clone()) }
+    events
+}
+
+fn joined(lines: Vec<str>) -> str {
+    let out = ""
+    for l in lines { out.push("  $l\n") }
+    out
+}
+
+fn differences(step: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let all = cases()?
+    assert all.len() > 200
+    let settings = settings_in(all[0])?
+    assert settings.len() > 10
+    let wrong = ""
+    for c in all {
+        // A request for encryption with more behind it is only caught if both arrive together, as in Postgres.
+        if step == 1 && c.name.contains("with more behind it") && (c.name.starts_with("SSL") || c.name.starts_with("GSS")) { continue }
+        // Only our own log differs: Postgres takes it for TLS without asking first, and says nothing about that.
+        if c.name == "a TLS hello" {
+            assert joined(ours(c, settings, step)?) == "  closed\n  log 08P01 invalid length of startup packet\n"
+            continue
+        }
+        let want = joined(expected(c)?)
+        let got = joined(ours(c, settings, step)?)
+        if want != got { wrong.push("${c.name}\n${want}but we do\n$got\n") }
+    }
+    wrong
+}
+
+test "we answer every recorded conversation as stock Postgres does" {
+    provide { std.sys.Host } { assert differences(1 << 20)? == "" }
+}
+
+test "we answer the same when bytes arrive one at a time" {
+    provide { std.sys.Host } { assert differences(1)? == "" }
+}
