@@ -30,7 +30,7 @@ def text(r, depth):
 def ask(c, r):
     """One thing that may take much, and how it's named in the counts."""
     x, size = text(r, r.randrange(4)), r.choice([1000, 100_000, MB, 10 * MB, 40 * MB])
-    pick = r.randrange(16)
+    pick = r.randrange(20)
     if pick == 0: return "300 columns", lambda: c.execute(f"select {many(chr(39) * 2 + '::char(10485760)', 300)}").fetchall()
     if pick == 1:
         n = r.choice([2, 10, 100, 300])
@@ -47,6 +47,10 @@ def ask(c, r):
     if pick == 11: return "a setting", lambda: c.execute(f"set my.name{r.randrange(100)} = '{'s' * min(size, MB)}'")
     if pick == 12: return "a bad number", lambda: c.execute("select %s::text::int", ("7" * size,)).fetchall()
     if pick == 13: return "read it back", lambda: c.execute("select * from kept").fetchall()
+    if pick == 15: return "a list to look in", lambda: c.execute("select count(*) from t where a = any(%s)", (list(range(size // 100)),)).fetchall()
+    if pick == 16: return "an array of nulls", lambda: c.execute(f"select array_length(array_fill(a, array[{size}]), 1) from t where a < 9").fetchall()
+    if pick == 17: return "text taken apart", lambda: c.execute(f"select array_length(string_to_array({x}, null), 1), array_to_string(string_to_array({x}, ','), c) from t where a < 5").fetchall()
+    if pick == 18: return "an array read from text", lambda: c.execute("select array_length(%s::int8[], 1)", ("{" + "1," * (size // 2) + "1}",)).fetchall()
     if pick == 14: return "clear", lambda: c.execute("delete from kept")
     return "an update", lambda: c.execute(f"update t set c = left({x}, 20000) where a = {r.randrange(400)}" if r.randrange(2) else f"update kept set c = {x.replace('b >', 'a >')}")
 
