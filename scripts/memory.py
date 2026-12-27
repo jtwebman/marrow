@@ -1,0 +1,108 @@
+"""Asks for values that are far too big: memory.py PORT SEED SECONDS MEMORY_MB. The server must be process 1."""
+import collections, random, sys, threading, time
+import psycopg
+
+port, seed, seconds, memory = map(int, sys.argv[1:])
+where = f"host=127.0.0.1 port={port} user=postgres"
+MB = 1 << 20
+FINE = {None, "53200", "54000", "57014"}
+seen, wrong, quick, lock = collections.Counter(), [], [0, 0.0], threading.Lock()
+until = time.time() + seconds
+
+def peak(name="VmHWM"):
+    return next(int(l.split()[1]) for l in open("/proc/1/status") if l.startswith(name)) // 1024
+
+def many(text, n, between=", "):
+    return between.join([text] * n)
+
+def text(r, depth):
+    size = 1 << r.randrange(24)
+    pick = r.randrange(8 if depth else 4)
+    if pick == 0: return "c"
+    if pick == 1: return f"'x'::char({min(size, 10485760)})::text"
+    if pick == 2: return f"c::char({min(size, 10485760)})::text"
+    if pick == 3: return f"('1e{r.randrange(131000)}'::numeric + a)::text"
+    if pick < 6: return f"({text(r, depth - 1)} || {text(r, depth - 1)})"
+    if pick == 6: return f"coalesce({text(r, depth - 1)}, {text(r, depth - 1)})"
+    return f"case when b > 0 then {text(r, depth - 1)} else {text(r, depth - 1)} end"
+
+def ask(c, r):
+    """One thing that may take much, and how it's named in the counts."""
+    x, size = text(r, r.randrange(4)), r.choice([1000, 100_000, MB, 10 * MB, 40 * MB])
+    pick = r.randrange(16)
+    if pick == 0: return "300 columns", lambda: c.execute(f"select {many(chr(39) * 2 + '::char(10485760)', 300)}").fetchall()
+    if pick == 1:
+        n = r.choice([2, 10, 100, 600])
+        return f"parameter joined {n} times", lambda: c.execute(f"select {many('%(p)s::text', n, ' || ')}", {"p": "p" * size}).fetchall()
+    if pick == 2: return "rows", lambda: c.execute(f"select {many(x, r.randrange(1, 40))} from t where a < {r.randrange(400)}").fetchall()
+    if pick == 3: return "max", lambda: c.execute(f"select max({x}), min({x}) from t").fetchall()
+    if pick == 4: return "sort", lambda: c.execute(f"select a, {x} x from t order by x, a limit 3").fetchall()
+    if pick == 5: return "like", lambda: c.execute(f"select count(*) from t where {x} like %s", (many("_", 2000, "%"),)).fetchall()
+    if pick == 6: return "insert", lambda: c.execute(f"insert into kept select a, {x} from t where a < 5 returning c").fetchall()
+    if pick == 7: return "insert a parameter", lambda: c.execute("insert into kept values (1, %s)", ("q" * size,))
+    if pick == 8: return "copy out", lambda: collections.deque(c.cursor().copy(f"copy (select {x}, {x} from t) to stdout").__enter__(), 0)
+    if pick == 9: return "a long query", lambda: c.execute(f"select '{'z' * size}' || c from t where a < 3").fetchall()
+    if pick == 10: return "a big tree", lambda: c.execute("select " + many("1", r.choice([1000, 1600, 300_000]))).fetchall()
+    if pick == 11: return "a setting", lambda: c.execute(f"set my.name{r.randrange(100)} = '{'s' * min(size, MB)}'")
+    if pick == 12: return "a bad number", lambda: c.execute("select %s::text::int", ("7" * size,)).fetchall()
+    if pick == 13: return "read it back", lambda: c.execute("select * from kept").fetchall()
+    if pick == 14: return "clear", lambda: c.execute("delete from kept")
+    return "an update", lambda: c.execute(f"update t set c = {x} where a = {r.randrange(400)}; rollback" if r.randrange(2) else f"update kept set c = {x.replace('b >', 'a >')}")
+
+def heavy(k):
+    r, c = random.Random(seed * 1000 + k), None
+    while time.time() < until:
+        try:
+            if c is None or c.closed:
+                c = psycopg.connect(where, autocommit=True)
+                c.prepare_threshold = r.choice([None, 0])
+            name, run = ask(c, r)
+        except psycopg.Error as e:
+            with lock: wrong.append(f"can't connect: {e}"[:300])
+            time.sleep(1)
+            continue
+        code = None
+        try:
+            if r.randrange(10) == 0:
+                t = threading.Timer(r.random() / 5, c.cancel)
+                t.start(); run(); t.join()
+            else: run()
+        except psycopg.Error as e:
+            code = e.sqlstate or f"none: {str(e)[:100]}"
+        except MemoryError: code = "57014"
+        with lock:
+            seen[name, code] += 1
+            if code not in FINE and not (code in ("22003", "22P02") and name == "a bad number") and not (name == "a big tree" and code in ("54011", "54001")) and code not in ("40001", "40P01", "25P02"):
+                wrong.append(f"{name}: {code}")
+        if r.randrange(20) == 0: c.close()
+
+def light():
+    c, i = psycopg.connect(where, autocommit=True), 0
+    while time.time() < until:
+        i, began = i + 1, time.time()
+        try: got = c.execute("select count(*), sum(b) from fixed where a < %s", (i % 100 + 1,)).fetchall()
+        except psycopg.Error as e: got = str(e)[:200]
+        with lock:
+            quick[0] += 1; quick[1] = max(quick[1], time.time() - began)
+            if got != [(i % 100 + 1, i % 100 + 1)]: wrong.append(f"the quick one got {got}")
+        time.sleep(0.002)
+
+with psycopg.connect(where, autocommit=True) as c:
+    c.execute("create table t (a int primary key, b int, c text); create table kept (a int, c text); create table fixed (a int primary key, b int)")
+    c.cursor().executemany("insert into t values (%s, 1, %s)", [(i, f"{i}," * (3000 if i % 9 == 0 else 20)) for i in range(400)])
+    c.cursor().executemany("insert into fixed values (%s, 1)", [(i,) for i in range(100)])
+    print(f"at the start {peak('VmRSS')} MB, most {peak()} MB")
+    for columns in (1, 4, 20, 100):
+        try: said = f"{sum(len(x) for x in c.execute('select ' + many('%s::char(10000000)' % chr(39).join(['', 'x', '']), columns)).fetchall()[0])} bytes"
+        except psycopg.Error as e: said = f"{e.sqlstate} {e}"
+        print(f"a row of {columns * 10} MB: {said}, most {peak()} MB")
+        if c.closed: wrong.append("a long row closed the connection"); break
+all_of_them = [threading.Thread(target=heavy, args=(k,)) for k in range(4)] + [threading.Thread(target=light)]
+for t in all_of_them: t.start()
+for t in all_of_them: t.join()
+for (name, code), n in sorted(seen.items(), key=str): print(f"  {name}: {code or 'fine'} {n}")
+print(f"{sum(seen.values())} big ones and {quick[0]} quick ones, the slowest of which took {quick[1]:.2f} s")
+time.sleep(1)
+print(f"at the end {peak('VmRSS')} MB, most {peak()} MB, told to use {memory} MB")
+for x, n in collections.Counter(wrong).most_common(20): print(f"WRONG: {x} ({n} times)")
+sys.exit(1 if wrong or peak() > memory + 16 else 0)
