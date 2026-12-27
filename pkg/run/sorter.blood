@@ -1,54 +1,308 @@
-/// Putting rows in order, in memory.
+/// Putting rows in order, with as much memory as the statement may have.
+///
+/// Rows are gathered in chunks, and each full chunk is sorted. If all of them fit, they're merged as rows are asked for.
+/// If not, what's in memory becomes a sorted tape in the temporary file whenever memory is full, and in the end the tapes
+/// are merged: first some of them into longer ones, if there are too many to read at once.
+///
+/// Every step may stop. Do it again then, with the same row: it goes on from there.
 namespace run
 
-priv struct Sortable {
-    key: Vec<u8>
-    /// Rows that sort alike stay in the order they came in.
-    turn: u64
-    row: Vec<types.Value>
+@derive(Copy, Eq)
+priv enum Chore {
+    None
+    /// Keeping only the first rows of what's in memory.
+    Thin
+    Spill
+    /// Merging some tapes into one.
+    Join
 }
 
 struct Sorter {
-    all: Vec<Sortable>
     /// How many rows are wanted, if that's known.
     most: Option<u64>
-    turn: u64
-    /// Roughly how much memory the rows take.
-    bytes: u64
-    /// Once this many are known that sort before it, a row with a key like this or higher is of no use.
+    /// Once that many are known that come before it, a row with a key like this or higher is of no use.
     cut: Option<Vec<u8>>
+    chunks: Vec<Chunk>
+    /// How many rows are in `chunks`.
+    rows: u64
+    chore: Chore
+    pile: Pile
+    /// The chunks that thinning makes, and how many rows they have.
+    thin: Vec<Chunk>
+    thin_rows: u64
+    /// There wasn't enough memory to thin the chunks.
+    is_tight: bool
+    recorder: Recorder
+    /// The current record of the merge isn't written yet.
+    is_due: bool
+    tapes: Vec<Tape>
+    weave: Weave
+    /// Where the tapes that are being merged were in `tapes`.
+    place: u64
+    /// All rows are there and can be handed out.
+    is_ready: bool
 }
 
 /// Below this, dropping the rows that can't be among the first ones isn't worth it.
 priv const FEW: u64 = 64
+/// How many records to move in memory before others have a turn.
+priv const A_LOT: u64 = 4096
 
-fn Sorter.new(most: Option<u64>) -> Sorter { Sorter { all: [], most, turn: 0, bytes: 0, cut: .None } }
-
-fn weigh(row: [types.Value]) -> u64 {
-    let sum: u64 = 0
-    for v in row { sum += v.weight() }
-    sum
+fn Sorter.new(most: Option<u64>) -> Sorter {
+    Sorter {
+        most, cut: .None, chunks: [], rows: 0, chore: .None, pile: Pile.new(0), thin: [], thin_rows: 0, is_tight: false
+        recorder: Recorder.idle(), is_due: false, tapes: [], weave: Weave.idle(), place: 0, is_ready: false
+    }
 }
 
 /// Whether a row with this key could still be wanted.
 fn Sorter.wants(x: Sorter, key: [u8]) -> bool { !(x.cut is .Some(cut) && !(std.bytes.cmp(key, cut) is .Less)) }
 
-fn Sorter.add(mut x: Sorter, move key: Vec<u8>, move row: Vec<types.Value>) {
+fn Sorter.add(mut x: Sorter, s: store.Store, mut p: Purse, key: [u8], row: [types.Value]) fails { store.Stop, expr.Error } {
+    x.go_on(s, mut p)?
     if !x.wants(key) { return }
-    x.bytes += 64 + key.len() + weigh(row)
-    x.all.push(Sortable { key, turn: x.turn, row })
-    x.turn += 1
-    if x.most is .Some(most) && x.all.len() >= FEW && x.all.len() / 2 >= most { x.drop_rest(most) }
+    let size = size_of(key, row)?
+    x.make_room(s, mut p, size.all())?
+    // Making room may have shown that it isn't.
+    if !x.wants(key) { return }
+    let last = x.chunks.len() - 1
+    x.chunks[last].add(size, key, row)
+    x.rows += 1
 }
 
-priv fn Sorter.drop_rest(mut x: Sorter, most: u64) {
-    x.sort()
-    x.all.truncate(most)
-    x.bytes = 0
-    for r in x.all { x.bytes += 64 + r.key.len() + weigh(r.row) }
-    if most > 0 { x.cut = .Some(x.all[most - 1].key.clone()) }
+priv fn Sorter.go_on(mut x: Sorter, s: store.Store, mut p: Purse) fails { store.Stop, expr.Error } {
+    match x.chore {
+        .None => ()
+        .Thin => x.go_on_thinning(s, mut p)?
+        .Spill => x.go_on_spilling(s, mut p)?
+        .Join => x.go_on_joining(s, mut p)?
+    }
 }
 
-fn Sorter.sort(mut x: Sorter) {
-    x.all.sort_by { a, b => std.bytes.cmp(a.key, b.key).then(a.turn.cmp(b.turn)) }
+/// Makes sure that the last chunk has room for a record.
+priv fn Sorter.make_room(mut x: Sorter, s: store.Store, mut p: Purse, len: u64) fails { store.Stop, expr.Error } {
+    loop {
+        if x.chunks.len() > 0 {
+            let last = x.chunks.len() - 1
+            if x.chunks[last].has_room(len) { return }
+            x.chunks[last].sort()
+            if x.most is .Some(most) && !x.is_tight && x.rows >= FEW && x.rows / 2 >= most {
+                x.start_thinning()
+                x.go_on_thinning(s, mut p)?
+                continue
+            }
+        }
+        if grow_chunks(mut x.chunks, s, mut p, len, x.tapes.len() > 0) { return }
+        if x.chunks.is_empty() {
+            p.must(s, chunk_cost(len))?
+            x.chunks.push(Chunk.new(len))
+            return
+        }
+        x.start_spilling(s, mut p)?
+        x.go_on_spilling(s, mut p)?
+    }
+}
+
+// ---- keeping only the first rows ----
+
+priv fn Sorter.start_thinning(mut x: Sorter) {
+    x.pile = Pile.new(x.chunks.len())
+    x.thin_rows = 0
+    x.chore = .Thin
+}
+
+priv fn Sorter.go_on_thinning(mut x: Sorter, s: store.Store, mut p: Purse) fails { store.Stop } {
+    let most = x.most ?? 0
+    let turns: u64 = 0
+    while x.thin_rows < most {
+        if turns == A_LOT { fail .Again }
+        turns += 1
+        if !x.pile.next(x.chunks) { break }
+        let record = x.pile.record(x.chunks)
+        let has_room = if x.thin.is_empty() { false } else { x.thin[x.thin.len() - 1].has_room(record.len) }
+        if !has_room && !grow_chunks(mut x.thin, s, mut p, record.len, false) {
+            free_chunks(mut x.thin, mut p)
+            x.is_tight = true
+            x.chore = .None
+            return
+        }
+        let last = x.thin.len() - 1
+        x.thin[last].add_last(record)
+        x.thin_rows += 1
+    }
+    x.cut = .Some(key_in(x.pile.record(x.chunks)).to_vec())
+    free_chunks(mut x.chunks, mut p)
+    x.chunks = std.mem.replace(mut x.thin, [])
+    x.rows = x.thin_rows
+    x.chore = .None
+}
+
+// ---- writing out what's in memory ----
+
+priv fn Sorter.start_spilling(mut x: Sorter, s: store.Store, mut p: Purse) fails { expr.Error } {
+    x.recorder.open(s, mut p)?
+    x.pile = Pile.new(x.chunks.len())
+    x.is_due = false
+    x.chore = .Spill
+}
+
+/// No more records are wanted on the tape that's being written.
+priv fn Sorter.has_enough(x: Sorter) -> bool { x.most is .Some(most) && x.recorder.tape.count >= most }
+
+priv fn Sorter.go_on_spilling(mut x: Sorter, s: store.Store, mut p: Purse) fails { store.Stop, expr.Error } {
+    loop {
+        if !x.is_due {
+            if x.has_enough() || !x.pile.next(x.chunks) { break }
+            x.is_due = true
+        }
+        let record = x.pile.record(x.chunks)
+        x.recorder.add(s, mut p, record)?
+        x.is_due = false
+        if x.has_enough() && x.wants(key_in(record)) { x.cut = .Some(key_in(record).to_vec()) }
+    }
+    x.recorder.finish(s, mut p)?
+    x.tapes.push(x.recorder.let_go(s, mut p))
+    free_chunks(mut x.chunks, mut p)
+    x.rows = 0
+    x.is_tight = false
+    x.chore = .None
+}
+
+// ---- merging tapes ----
+
+/// Goes through sorted tapes in order.
+struct Weave {
+    players: Vec<Player>
+    ladder: Ladder
+    /// How many players have their first record.
+    begun: u64
+    /// The current record was handed out.
+    is_used: bool
+}
+
+priv fn Weave.idle() -> Weave { Weave { players: [], ladder: Ladder.new(0), begun: 0, is_used: false } }
+
+priv fn Weave.next(mut v: Weave, s: store.Store) -> bool fails { store.Stop, expr.Error } {
+    while v.begun < v.players.len() {
+        v.pull(s, v.begun)?
+        v.begun += 1
+    }
+    if v.is_used && v.ladder.first() is .Some(i) { v.pull(s, i)? }
+    v.is_used = true
+    v.ladder.first().is_some()
+}
+
+priv fn Weave.pull(mut v: Weave, s: store.Store, i: u64) fails { store.Stop, expr.Error } {
+    let prefix: Option<u64> = if v.players[i].next(s)? { .Some(prefix_of(key_in(v.players[i].record()))) } else { .None }
+    let all: [Player] = v.players
+    v.ladder.play(i, prefix) { a, b => std.bytes.cmp(key_in(all[a].record()), key_in(all[b].record())) }
+}
+
+priv fn Weave.record(v: Weave) -> [u8] from { v } { v.players[v.ladder.seats[0]].record() }
+
+priv fn Weave.close(mut v: Weave, s: store.Store, mut p: Purse) {
+    for i in 0..v.players.len() { v.players[i].close(s, mut p) }
+    v = Weave.idle()
+}
+
+/// Starts to merge as many tapes as there's memory for. True if that's all of them, so nothing has to be written again.
+priv fn Sorter.start_joining(mut x: Sorter, s: store.Store, mut p: Purse) -> bool fails { expr.Error } {
+    let count = x.tapes.len()
+    let room: u64 = 0
+    for t in x.tapes { room = std.num.max(room, t.longest) }
+    let each = s.temp_block() + room
+    let inputs: u64 = 0
+    while inputs < count {
+        if !p.take(s, each, 0) {
+            if inputs >= 2 { break }
+            p.must(s, each)?
+        }
+        inputs += 1
+    }
+    let is_last = inputs == count
+    if !is_last {
+        // No more than it takes for the rest to fit next time, and one less than fits, for what's written.
+        let enough = std.num.min(count - inputs + 1, std.num.max(inputs - 1, 2))
+        while inputs > enough {
+            p.give(each)
+            inputs -= 1
+        }
+        x.recorder.open(s, mut p)?
+        x.is_due = false
+        x.chore = .Join
+    }
+    x.place = x.cheapest(inputs)
+    x.weave = Weave { ladder: Ladder.new(inputs), ..Weave.idle() }
+    for i in 0..inputs { x.weave.players.push(Player.new(std.mem.replace(mut x.tapes[x.place + i], Tape.none()), room)) }
+    is_last
+}
+
+/// Where so many neighbours start that take the least to read. Only neighbours may be joined, or rows that sort alike
+/// would change places.
+priv fn Sorter.cheapest(x: Sorter, inputs: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..inputs { sum += x.tapes[i].blocks.len() }
+    let (best, at) = (sum, 0u64)
+    for i in inputs..x.tapes.len() {
+        sum = sum + x.tapes[i].blocks.len() - x.tapes[i - inputs].blocks.len()
+        if sum < best {
+            best = sum
+            at = i + 1 - inputs
+        }
+    }
+    at
+}
+
+priv fn Sorter.go_on_joining(mut x: Sorter, s: store.Store, mut p: Purse) fails { store.Stop, expr.Error } {
+    loop {
+        if !x.is_due {
+            if x.has_enough() || !x.weave.next(s)? { break }
+            x.is_due = true
+        }
+        x.recorder.add(s, mut p, x.weave.record())?
+        x.is_due = false
+    }
+    x.recorder.finish(s, mut p)?
+    x.tapes[x.place] = x.recorder.let_go(s, mut p)
+    for _ in 1..x.weave.players.len() { let _ = try x.tapes.remove(x.place + 1) }
+    x.weave.close(s, mut p)
+    x.chore = .None
+}
+
+// ---- handing out ----
+
+/// Call this once all rows are there. If it stops, do it again.
+fn Sorter.finish(mut x: Sorter, s: store.Store, mut p: Purse) fails { store.Stop, expr.Error } {
+    x.go_on(s, mut p)?
+    if x.is_ready { return }
+    if x.chunks.len() > 0 {
+        let last = x.chunks.len() - 1
+        x.chunks[last].sort()
+    }
+    if x.tapes.is_empty() {
+        x.pile = Pile.new(x.chunks.len())
+    } else {
+        if x.chunks.len() > 0 {
+            x.start_spilling(s, mut p)?
+            x.go_on_spilling(s, mut p)?
+        }
+        while !x.start_joining(s, mut p)? { x.go_on_joining(s, mut p)? }
+    }
+    p.settle(s)
+    x.is_ready = true
+}
+
+/// Moves on to the next row. False if there is none. If it stops, do it again.
+fn Sorter.next(mut x: Sorter, s: store.Store) -> bool fails { store.Stop, expr.Error } { if x.weave.players.is_empty() { x.pile.next(x.chunks) } else { x.weave.next(s)? } }
+
+/// The current row's record.
+fn Sorter.record(x: Sorter) -> [u8] from { x } { if x.weave.players.is_empty() { x.pile.record(x.chunks) } else { x.weave.record() } }
+
+fn Sorter.close(mut x: Sorter, s: store.Store, mut p: Purse) {
+    x.recorder.close(s, mut p)
+    x.weave.close(s, mut p)
+    for i in 0..x.tapes.len() { x.tapes[i].close(s, mut p) }
+    x.tapes = []
+    free_chunks(mut x.chunks, mut p)
+    free_chunks(mut x.thin, mut p)
 }

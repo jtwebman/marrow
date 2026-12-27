@@ -32,6 +32,12 @@ pub fn Batch.row(b: Batch, i: u64) -> [types.Value] {
 priv const ENOUGH_ROWS: u64 = 256
 priv const ENOUGH_BYTES: u64 = 65_536
 
+fn weigh(row: [types.Value]) -> u64 {
+    let sum: u64 = 0
+    for v in row { sum += v.weight() }
+    sum
+}
+
 fn Batch.is_full(b: Batch) -> bool { b.rows >= b.most.0 || b.bytes >= b.most.1 }
 
 fn Batch.add(mut b: Batch, mut row: Vec<types.Value>) {
@@ -46,11 +52,9 @@ fn Batch.add(mut b: Batch, mut row: Vec<types.Value>) {
 pub struct With {
     pub params: Vec<types.Value>
     pub env: types.Env
-    /// How much memory rows may take that it must have all together.
+    /// How much memory it may use for rows that it must have all together. The rest goes to the temporary file.
     pub most_memory: u64
 }
-
-fn too_big(x: With) -> expr.Error { refused("53200", "the statement needs more than ${x.most_memory >> 20} MB of memory for its rows") }
 
 /// A query that's running. It changes nothing.
 struct Reader {
@@ -60,8 +64,8 @@ struct Reader {
     next: u64
     ended: bool
     job: Job
-    /// The next sorted row to hand out, once all were read.
-    sorted: Option<u64>
+    /// All rows were read, and come from the sorter now.
+    is_sorted: bool
     skip: u64
     left: Option<u64>
     /// How many rows it gave, also in steps that stopped.
@@ -70,7 +74,7 @@ struct Reader {
 
 /// How far a row has come.
 @derive(Copy)
-priv enum At { Start, Filter, Values { next: u64 }, Sort { next: u64 } }
+priv enum At { Start, Filter, Values { next: u64 }, Sort { next: u64 }, Keep }
 
 /// What's done to each row.
 priv struct Job {
@@ -93,7 +97,7 @@ fn Reader.new() -> Reader {
         at: .Start, needs_key: false, c: Current.new(), row: [], key: [], filter: expr.Machine.idle(), values: [], sort: []
         counter: expr.Counter.idle(), group: [], sorts: false, sorter: Sorter.new(.None)
     }
-    Reader { begun: false, scan: Scan.nothing(), next: 0, ended: false, job, sorted: .None, skip: 0, left: .None, given: 0 }
+    Reader { begun: false, scan: Scan.nothing(), next: 0, ended: false, job, is_sorted: false, skip: 0, left: .None, given: 0 }
 }
 
 /// Whether a program with these inputs needs a column of the key.
@@ -138,26 +142,28 @@ priv fn Reader.begin(mut r: Reader, q: Query, x: With) fails { expr.Error } {
 
 /// Adds rows to `out` until it's full, or none are left: then it returns false. If it stops, do it again; the rows that
 /// are in `out` by then are good.
-fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
     if !r.begun { r.begin(q, x)? }
-    while r.sorted.is_none() {
+    while !r.is_sorted {
         if r.left == .Some(0) { return false }
         if out.is_full() { return true }
-        if r.read_one(s, mut w, v, q, x)? {
+        if r.read_one(s, mut w, v, q, x, mut p)? {
             if q.totals.is_none() && !r.job.sorts { r.hand_out(mut out) }
         } else if r.job.sorts {
-            r.job.sorter.sort()
-            r.sorted = .Some(0)
+            r.job.sorter.finish(s, mut p)?
+            r.is_sorted = true
         } else {
             if q.totals is .Some(t) && r.job.sum_up(q, t, x)? { r.hand_out(mut out) }
             r.left = .Some(0)
         }
     }
-    r.hand_out_sorted(mut out)
+    r.hand_out_sorted(s, mut out)?
 }
 
+fn Reader.close(mut r: Reader, s: store.Store, mut p: Purse) { r.job.sorter.close(s, mut p) }
+
 /// Reads one row and works it out: into `row`, the aggregates or the sorter. False at the end.
-priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With) -> bool fails { store.Stop, expr.Error } {
+priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
     match q.source {
         .Nothing => {
             if r.ended { return false }
@@ -165,17 +171,22 @@ priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: s
             r.job.work_alone(q, x)?
         }
         .Lists { rows } => {
-            if r.next == rows.len() { return false }
-            r.job.row.clear()
-            for p in rows[r.next] { r.job.row.push(p.once(x.params, x.env)?) }
-            r.next += 1
-            r.job.work_listed(q, x)?
+            if !(r.job.at is .Keep) {
+                if r.next == rows.len() { return false }
+                r.job.row.clear()
+                for program in rows[r.next] { r.job.row.push(program.once(x.params, x.env)?) }
+                r.next += 1
+                r.job.work_listed(q, x)?
+                r.job.at = .Keep
+            }
+            if r.job.sorts { r.job.sorter.add(s, mut p, r.job.key, r.job.row)? }
+            r.job.at = .Start
             true
         }
         .Table { shape } => {
             while r.scan.ready(s, mut w, v)? {
                 let .Some(body) = r.scan.body() else { fail damaged(shape.table) }
-                let wanted = r.job.work(s, v, q, shape, x, r.scan.key(), body)?
+                let wanted = r.job.work(s, v, q, shape, x, mut p, r.scan.key(), body)?
                 r.scan.next += 1
                 r.job.at = .Start
                 if wanted { return true }
@@ -215,7 +226,6 @@ priv fn Job.work_listed(mut j: Job, q: Query, x: With) fails { expr.Error } {
     } else {
         for p in q.values { j.row.push(with_columns(p, row, x)?) }
     }
-    if j.sorts { j.add_sorted(x)? }
 }
 
 priv fn with_columns(p: expr.Program, row: [types.Value], x: With) -> types.Value fails { expr.Error } {
@@ -227,21 +237,16 @@ priv fn with_columns(p: expr.Program, row: [types.Value], x: With) -> types.Valu
     m.value(p)
 }
 
-priv fn Job.add_sorted(mut j: Job, x: With) fails { expr.Error } {
-    j.sorter.add(std.mem.take(mut j.key), std.mem.take(mut j.row))
-    if j.sorter.bytes > x.most_memory { fail too_big(x) }
-}
-
 /// Works out a table's row. False if the filter drops it. If it stops, do it again.
-priv fn Job.work(mut j: Job, s: store.Store, v: store.View, q: Query, shape: Shape, x: With, key: [u8], body: [u8]) -> bool fails { store.Stop, expr.Error } {
+priv fn Job.work(mut j: Job, s: store.Store, v: store.View, q: Query, shape: Shape, x: With, mut p: Purse, key: [u8], body: [u8]) -> bool fails { store.Stop, expr.Error } {
     if j.at is .Start {
         j.c.turn_to(shape, key, j.needs_key)?
         j.at = .Filter
     }
     if j.at is .Filter {
-        if q.filter is .Some(p) {
-            j.c.work_out(s, v, shape, body, p, mut j.filter, x.env)?
-            if !j.filter.is_true(p) { return false }
+        if q.filter is .Some(f) {
+            j.c.work_out(s, v, shape, body, f, mut j.filter, x.env)?
+            if !j.filter.is_true(f) { return false }
         }
         j.at = .Values { next: 0 }
         j.row.clear()
@@ -271,8 +276,9 @@ priv fn Job.work(mut j: Job, s: store.Store, v: store.View, q: Query, shape: Sha
                 }
             }
         }
+        j.at = .Keep
     }
-    j.add_sorted(x)?
+    j.sorter.add(s, mut p, j.key, j.row)?
     true
 }
 
@@ -309,17 +315,23 @@ priv fn Reader.hand_out(mut r: Reader, mut out: Batch) {
     out.add(mut r.job.row)
 }
 
-priv fn Reader.hand_out_sorted(mut r: Reader, mut out: Batch) -> bool {
-    let next = r.sorted ?? 0
-    while next < r.job.sorter.all.len() && r.left != .Some(0) {
-        if out.is_full() {
-            r.sorted = .Some(next)
-            return true
+/// How many rows OFFSET skips before others have a turn.
+priv const SKIPS: u64 = 4096
+
+priv fn Reader.hand_out_sorted(mut r: Reader, s: store.Store, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    let skipped: u64 = 0
+    while r.left != .Some(0) {
+        if out.is_full() { return true }
+        if skipped == SKIPS { fail .Again }
+        if !r.job.sorter.next(s)? {
+            r.left = .Some(0)
+        } else if r.skip > 0 {
+            r.skip -= 1
+            skipped += 1
+        } else {
+            if !unpack(r.job.sorter.record(), mut r.job.row) { fail damaged_file() }
+            r.hand_out(mut out)
         }
-        r.job.row = std.mem.take(mut r.job.sorter.all[next].row)
-        next += 1
-        r.hand_out(mut out)
     }
-    r.sorted = .Some(next)
     false
 }
