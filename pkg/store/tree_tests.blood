@@ -213,8 +213,14 @@ priv fn all_pairs(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, order: O
     do_scan(s, mut w, mut pw, t, mut range, 1000, std.u64.MAX)?
 }
 
-/// Everything in the tree is right, and no page is lost: each number in use is in the tree.
+/// Everything in the only tree is right, and no page is lost: each number in use is in the tree.
 priv fn audit_tree(s: Store, mut pw: PageWriter, t: Tree, pairs: Vec<Pair>) -> Walked needs { std.sys.Fs } fails { Error, Stop } {
+    let walked = audit_rows(s, mut pw, t, pairs)?
+    assert walked.pages.len() == s.pages()
+    walked
+}
+
+priv fn audit_rows(s: Store, mut pw: PageWriter, t: Tree, pairs: Vec<Pair>) -> Walked needs { std.sys.Fs } fails { Error, Stop } {
     let w = Worker.new(s.page_size(), 3)
     assert all_pairs(s, mut w, mut pw, t, .Up)? == pairs
     let back = all_pairs(s, mut w, mut pw, t, .Down)?
@@ -223,7 +229,6 @@ priv fn audit_tree(s: Store, mut pw: PageWriter, t: Tree, pairs: Vec<Pair>) -> W
     let _ = s.write_some(mut pw, std.u64.MAX)?
     let walked = walk(s, mut pw, t)?
     assert walked.rows == pairs.len()
-    assert walked.pages.len() == s.pages()
     walked
 }
 
@@ -536,18 +541,25 @@ priv fn crowd(load: Crowd) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fa
     let dir = std.r#test.TempDir.with_prefix("marrow-tree")?
     defer dir.close_quiet()
     let path = dir.join("app.db")?
-    let m = crowd_at_work(path, load)?
+    let ms = crowd_at_work(path, load)?
     let OpenPager { pager, writer: pw, header: _, pages } = open_pager(open_file(path)?, load.frames)?
-    let s = Store.new(move pager, pages, m.end)
+    let s = Store.new(move pager, pages, ms[0].end)
     defer s.close()
-    let _ = audit_tree(s, mut pw, m.tree, m.pairs)?
+    audit_trees(s, mut pw, ms)?
 }
 
-priv fn crowd_at_work(path: str, load: Crowd) -> Session needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+priv fn audit_trees(s: Store, mut pw: PageWriter, ms: Vec<Session>) needs { std.sys.Fs } fails { Error, Stop } {
+    let pages: u64 = 0
+    for m in ms { pages += audit_rows(s, mut pw, m.tree, m.pairs)?.pages.len() }
+    assert pages == s.pages()
+}
+
+/// Two trees, which take over each other's freed pages. Odd clients work on the second.
+priv fn crowd_at_work(path: str, load: Crowd) -> Vec<Session> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
     let OpenPager { pager, writer: pw, header: _, pages } = open_pager(create_file(path, NewFile { page_size: 4096, database: 99 })?, load.frames)?
     let s = Store.new(move pager, pages, 0)
     defer s.close()
-    let t = s.create_tree(7)?
+    let trees: [Tree; 2] = [s.create_tree(7)?, s.create_tree(8)?]
     save(s, mut pw)?
     let working = std.sync.Atomic.new<u64>(load.clients + 1)
     let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
@@ -565,29 +577,33 @@ priv fn crowd_at_work(path: str, load: Crowd) -> Session needs { std.sys.Fs, std
                 .None => Finished { job, ok: false, versions: [] }
             }
         } else if job == load.clients {
-            let got: Option<()> = try value_client(s, t, load, job)
+            let got: Option<()> = try value_client(s, trees[0], load, job)
             let _ = working.fetch_sub(1, .AcqRel)
             Finished { job, ok: got.is_some(), versions: [] }
         } else {
-            let got: Option<Vec<u64>> = try tree_client(s, t, load, job)
+            let got: Option<Vec<u64>> = try tree_client(s, trees[job % 2], load, job)
             let _ = working.fetch_sub(1, .AcqRel)
             Finished { job, ok: got.is_some(), versions: got ?? [] }
         }
     })
-    let pairs: Vec<Pair> = []
     for f in done { assert f.ok }
-    for i in 0..load.keys / load.clients * load.clients {
-        for f in done {
-            if f.job == i % load.clients && f.versions[i / load.clients] != 0 {
+    let ms: Vec<Session> = []
+    for n in 0u64..2 {
+        let pairs: Vec<Pair> = []
+        for i in 0..load.keys / load.clients * load.clients {
+            for f in done {
+                if f.job != i % load.clients || f.job % 2 != n || f.versions[i / load.clients] == 0 { continue }
                 pairs.push(Pair { key: shared_key(i), value: shared_value(i, f.versions[i / load.clients]) })
             }
         }
+        ms.push(Session { tree: trees[n], pairs, end: 0 })
     }
     let .Some(back) = std.sync.Mutex.into_inner(move hand_over) else { fail .Again }
     let finisher = back
-    let _ = audit_tree(s, mut finisher, t, pairs)?
+    audit_trees(s, mut finisher, ms)?
     save(s, mut finisher)?
-    Session { tree: t, pairs, end: s.log_end() }
+    ms[0].end = s.log_end()
+    ms
 }
 
 test "threads change and scan one tree much bigger than memory, and every answer is right" (seed: u64) {
