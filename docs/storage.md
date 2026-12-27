@@ -235,13 +235,13 @@ On a full disk nothing is lost, and everything that doesn't add data goes on:
 - **After a power cut,** a file may be longer than what we flushed, with nothing behind its end. So opening trusts only the slots the header counts, the log regions with a mark, and all but the last block of each history file. The rest is filled with zeros again.
 - Blood has no built-in way to ask how much disk is free, so our own reserve is the measure.
 
-What this costs: a new, empty database takes about 9 MB: 5 for the log, 3 for history and 1 for pages.
+What this costs: a new, empty database takes about 9 MB: 5 for the log, 3 for history and 1 for pages. After its first change it's 11. Without the reserve it was 1.
 
 **What it doesn't cover:**
 
 - **File systems that never write in place** (btrfs, ZFS, APFS) and some quotas can refuse to write over our own zeros. For pages and history that's an ordinary full disk: the checkpoint fails and is tried again. In the log it stops writes until the database is opened again. Nothing is lost.
 - **A rollback can need more pages than it gives back,** if others have filled the room its rows left. When even the last of the reserve is gone it fails with `53100` and can be tried again once there's room. Nothing is lost, and its rows stay locked until then.
-- **The deletes' own history is 2 MB.** If long transactions keep it all in use, deletes have to wait for one of them to end.
+- **The deletes' own history is 2 MB.** A transaction that deletes more than that at once is refused, so delete in smaller parts. If long transactions keep it all in use, deletes have to wait for one of them to end.
 - **One block that's still needed keeps the room of its whole history file,** up to 64 MB, because a place is never used twice (R18).
 - **Every crash while opening** on a full disk uses up a little of the log. There's surely room for one, and usually for several.
 
