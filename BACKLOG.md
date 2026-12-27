@@ -4,8 +4,8 @@ What's done and what's next. How to work through it: `AGENTS.md`. Why we're doin
 Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
 
 ## Current state (2026-12-27)
-- The workspace builds and tests on Windows and Linux, but every package is a stub.
-- Next: S1-1.
+- The workspace builds and tests on Windows and Linux. The speed ceiling is measured and the threading design is chosen (`docs/speed.md`, `plan.md`).
+- Next: S2-1. Side by side: S2-3, S3-1a and S3-2.
 
 ## Questions for the user
 None right now.
@@ -22,23 +22,25 @@ None right now.
 ## Step 1: speed ceiling
 
 ### S1-1 Time a bare Blood server against stock Postgres
-- status: todo
+- status: done
+- note: `docs/speed.md`. Rows repeat within 10% except 2 and 4 threads at 8 clients, which jump between two speeds; the ranges are there.
 - deps: S0-1
 - do: `spikes/ceiling` answers every query with one fixed row, using 1, 2 or 4 threads. Fix `bench.sh` first: `psql -c 'vacuum analyze; checkpoint'` fails because VACUUM can't run in a transaction, so use two `-c` options. Then run it.
 - done when: `docs/speed.md` has simple and prepared lookups at 1, 8 and 32 clients for stock and for 1, 2 and 4 threads, from two full runs that agree within about 10%.
 
-### S1-2 One thread or many? **STOP: user decides**
-- status: todo
+### S1-2 One thread or many? **DECISION**
+- status: done
+- note: one event loop per core, all sharing the database, never a process or thread per connection. See "Threads and connections" in `plan.md`.
 - deps: S1-1
 - do: recommend a threading design from the numbers. The bare server does no SQL or storage work, so its lead over stock is the whole budget for both.
-- done when: the user has agreed and the decision is in `plan.md`. If the bare server doesn't clearly beat stock, say so plainly and rethink before step 2.
+- done when: the decision and its reasons are in `plan.md` and the user has been told. If the bare server doesn't clearly beat stock, say so plainly and rethink before step 2.
 
 ## Step 2: storage
 
 ### S2-1 Storage design
 - status: todo
 - deps: S1-2
-- do: write `docs/storage.md`: page layout, checksums (in the page and its parent), two alternating file headers, free pages, WAL records, history area, checkpoints, recovery, disk reserve, memory budget and backups. It must answer: how recovery undoes changes from an unfinished transaction that a checkpoint already wrote; how a transaction bigger than memory commits as one; and what a failed flush does.
+- do: write `docs/storage.md`: page layout, checksums (in the page and its parent), two alternating file headers, free pages, WAL records, history area, checkpoints, recovery, disk reserve, memory budget and backups. Waiting for a row lock or a flush must be something the caller can set aside, not a blocked thread. It must answer: how recovery undoes changes from an unfinished transaction that a checkpoint already wrote; how a transaction bigger than memory commits as one; and what a failed flush does.
 - done when: every ACID promise in `plan.md` points to the part of the design that keeps it. Show the user a short summary.
 
 ### S2-2 Model-check the design
@@ -50,8 +52,8 @@ None right now.
 ### S2-3 A file system that fails on purpose
 - status: todo
 - deps: S0-1
-- do: a `std.sys.Fs` layer for tests that can crash at any write, lose or tear unflushed writes, fail a flush, run out of space and damage bytes, all repeatable from a seed.
-- done when: it has its own tests, including that flushed data always survives.
+- do: Blood's `std.sim.SimDisk` and `std.sys.SimFs` already crash at any write, keep random mixes of unflushed 512-byte sectors, tear one sector, fail reads, writes and flushes, and run out of space. Build on them. Add what they lack: damaged bytes, writes the disk confirmed but lost or put in the wrong place, and older versions of a sector written twice between flushes. Add a harness that runs a storage scenario, crashes it at every write with many seeds, and checks it after reopening.
+- done when: everything it adds has tests, flushed data always survives a crash, the harness catches a deliberately broken toy store for each kind of fault, and any failure can be replayed from its seed.
 
 ### S2-4 File and pages
 - status: todo
@@ -91,11 +93,17 @@ None right now.
 
 ## Step 3: first SQL
 
-### S3-1 Types and row format
+### S3-1a Values
 - status: todo
-- deps: S2-5
-- do: bool, int2, int4, int8, float8, numeric, text, varchar, timestamp, timestamptz and uuid: stored form, sortable key form, and Postgres text input and output.
-- done when: values and error codes match stock Postgres on random and edge-case input, and key order matches SQL order.
+- deps: S0-1
+- do: `pkg/types` (no caps): bool, int2, int4, int8, float8, numeric, text, varchar, timestamp, timestamptz and uuid. Postgres text and binary input and output, comparison, a sortable key form, and the arithmetic and casts step 3 needs.
+- done when: values, messages and error codes match stock Postgres on random and edge-case input, key order matches SQL order, and fuzzed input never traps.
+
+### S3-1b Row format
+- status: todo
+- deps: S2-1, S3-1a
+- do: how a row of values is stored in a page, with nulls and large values.
+- done when: random rows survive a round trip, and damaged rows are reported and never trap.
 
 ### S3-2 SQL parser
 - status: todo
@@ -105,7 +113,7 @@ None right now.
 
 ### S3-3 Catalog and table changes
 - status: todo
-- deps: S2-7, S3-1, S3-2
+- deps: S2-7, S3-1b, S3-2
 - do: tables, columns and schemas stored in the database itself; `CREATE TABLE`, `DROP TABLE` and `TRUNCATE` inside transactions.
 - done when: rolling back or crashing during any of them leaves no trace.
 
@@ -134,6 +142,12 @@ None right now.
 - deps: S3-4, S1-2
 - do: `marrow serve app.db` on 127.0.0.1 only: startup, simple queries, errors, notices and cancel.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
+
+### S4-1b Many connections
+- status: todo
+- deps: S4-1
+- do: one event loop per core, and queries that wait (row lock, commit flush, slow client) set aside without blocking their loop.
+- done when: 100,000 idle connections stay open in a machine or VM limited to 1 GB with no swap (stock Postgres: 383), and still answer queries; memory per connection, kernel included, is in `docs/speed.md`; 10,000 active clients work without errors; the next connection past the limit gets `53300`; and one stuck client or lock never delays the others. A container's own memory count leaves out most socket memory, so measure the whole machine.
 
 ### S4-2 Prepared queries and binary values
 - status: todo
@@ -165,11 +179,11 @@ None right now.
 
 ## Step 5: go/no-go
 
-### S5-1 Race stock Postgres **STOP: user decides**
+### S5-1 Race stock Postgres **DECISION**
 - status: todo
 - deps: S3-6, S4-4, S4-5, S4-6, S2-9
 - do: run every ACID and low-resource test, then `pgbench` lookups and writes at 1, 8 and 32 clients with full durability on, against stock Postgres 19.
-- done when: the user has seen the results and chosen: carry on, tune more, or stop.
+- done when: the results are in `docs/speed.md`, and the choice to carry on or tune more is in `plan.md`.
 
 ## Later
 - **S6 Wider SQL:** serializable, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, `RETURNING`, JSONB, arrays, dates, the system tables ORMs and `\d` read, and password login.

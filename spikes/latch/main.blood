@@ -1,0 +1,136 @@
+namespace latch
+
+priv const FANOUT: u64 = 512
+priv const LEAVES: u64 = 4096
+priv const ROOT: u64 = 0
+priv const INNERS: u64 = LEAVES / FANOUT
+priv const PAGES: u64 = 1 + INNERS + LEAVES
+
+struct Page { version: u64, keys: Vec<u64>, vals: Vec<u64> }
+
+struct Slot { version: std.sync.Atomic<u64>, page: std.sync.Mutex<Page> }
+
+@derive(Copy)
+enum Mode { OneLock, LockEach, CachedInner }
+
+fn filled(first: u64, step: u64, to: u64) -> Page {
+    let keys = Vec.with_capacity<u64>(FANOUT)
+    let vals = Vec.with_capacity<u64>(FANOUT)
+    for i in 0..FANOUT {
+        keys.push(first + i * step)
+        vals.push(to + i)
+    }
+    Page { version: 1, keys, vals }
+}
+
+fn find(p: Page, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = p.keys.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if p.keys[mid] <= key { lo = mid } else { hi = mid }
+    }
+    p.vals[lo]
+}
+
+linear struct Tree { slots: Vec<Slot>, whole: std.sync.Mutex<u64> }
+
+fn Tree.new() -> Tree {
+    let slots = Vec.new_linear<Slot>()
+    let span = FANOUT * FANOUT
+    slots.push_linear(slot(filled(0, span, 1)))
+    for i in 0..INNERS { slots.push_linear(slot(filled(i * span, FANOUT, 1 + INNERS + i * FANOUT))) }
+    for i in 0..LEAVES { slots.push_linear(slot(filled(i * FANOUT, 1, i * FANOUT))) }
+    Tree { slots: move slots, whole: std.sync.Mutex.new<u64>(0) }
+}
+
+fn slot(move page: Page) -> Slot {
+    Slot {
+        version: std.sync.Atomic.new<u64>(1),
+        page: std.sync.Mutex.new<Page>(move page),
+    }
+}
+
+fn Tree.free(move t: Tree) {
+    let Tree { slots, whole } = move t
+    let _ = std.sync.Mutex.into_inner(move whole)
+    std.Vec.drain_with(move slots) { move s =>
+        let Slot { version: _, page } = move s
+        let _ = std.sync.Mutex.into_inner(move page)
+    }
+}
+
+/// Inner pages a thread keeps for itself, trusted while the shared version hasn't moved.
+struct Local { pages: Vec<Option<Page>> }
+
+fn Local.child(mut l: Local, t: Tree, at: u64, key: u64) -> u64 {
+    let slots: [Slot] = t.slots.view_linear()
+    let now = std.sync.Atomic.load(slots[at].version, .Acquire)
+    if l.pages[at] is .Some(p) && p.version == now { return find(p, key) }
+    let fresh = Page { version: 0, keys: [], vals: [] }
+    slots[at].page.with { mut p => fresh = p.clone() }
+    let to = find(fresh, key)
+    l.pages[at] = .Some(move fresh)
+    to
+}
+
+fn lookup(t: Tree, mut l: Local, mode: Mode, key: u64) -> u64 {
+    let slots: [Slot] = t.slots.view_linear()
+    match mode {
+        .OneLock => t.whole.with { mut _n =>
+            let inner = slots[ROOT].page.with { mut p => find(p, key) }
+            let leaf = slots[inner].page.with { mut p => find(p, key) }
+            slots[leaf].page.with { mut p => find(p, key) }
+        },
+        .LockEach => {
+            let inner = slots[ROOT].page.with { mut p => find(p, key) }
+            let leaf = slots[inner].page.with { mut p => find(p, key) }
+            slots[leaf].page.with { mut p => find(p, key) }
+        },
+        .CachedInner => {
+            let inner = l.child(t, ROOT, key)
+            let leaf = l.child(t, inner, key)
+            slots[leaf].page.with { mut p => find(p, key) }
+        },
+    }
+}
+
+fn work(t: Tree, mode: Mode, seed: u64, rounds: u64) -> u64 {
+    let l = Local { pages: Vec.filled<Option<Page>>(1 + INNERS, .None) }
+    let r = seed
+    let wrong: u64 = 0
+    for _ in 0..rounds {
+        r = std.hash.mix64(r.wrapping_add(0x9E37_79B9_7F4A_7C15))
+        let key = r % (LEAVES * FANOUT)
+        if lookup(t, mut l, mode, key) != key { wrong += 1 }
+    }
+    wrong
+}
+
+fn name(m: Mode) -> str {
+    match m { .OneLock => "one lock", .LockEach => "lock each page", .CachedInner => "cached inner pages" }
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    let t = Tree.new()
+    let rounds: u64 = 2_000_000
+    let modes: Vec<Mode> = [.OneLock, .LockEach, .CachedInner]
+    provide { std.tasks.PoolTasks } {
+        for pass in 0..2 {
+            for mode in modes {
+                for threads in [1u64, 2, 4] {
+                    let seeds: Vec<u64> = []
+                    for i in 0..threads { seeds.push(i + 1) }
+                    let start = std.perf.now_ns()
+                    let wrong = std.tasks.par_map(seeds) { s => work(t, mode, s, rounds) }
+                    let ns = std.perf.now_ns() - start
+                    let bad: u64 = 0
+                    for w in wrong { bad += w }
+                    let per_ms = rounds * threads * 1_000_000 / ns
+                    std.sys.Stdio.eprintln("pass $pass  ${name(mode)}  $threads threads  $per_ms lookups/ms  wrong=$bad")
+                }
+            }
+        }
+    }
+    t.free()
+}

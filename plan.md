@@ -17,6 +17,18 @@
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
 - **Safe defaults:** listens only on this computer until password login works. TLS goes in front, because Blood's own is unaudited.
 
+## Threads and connections
+- **Never a process or thread per connection.** One event loop per CPU core serves every connection, so an idle connection costs a little memory and nothing else.
+- **Nothing may block a loop.** A query waiting for a row lock, a commit flush or a slow client is set aside and picked up again when it can go on. Long scans, sorts and joins work in short slices so other connections get their turn.
+- **All cores work on one database.** Threads share the page cache, history and WAL. Nothing every query touches may sit behind a single lock. Each thread keeps its own copies of the tree's upper pages and checks their version numbers, and locks only the leaf: measured, that scales 3.9x on 4 threads, where a lock on every page doesn't scale at all.
+- **Why many threads:** measured on 2026-12-27 (`docs/speed.md`). One thread that does no database work at all only ties stock Postgres on prepared lookups at 32 clients, so one thread can't win once it does real work.
+- **Goal: 100,000 idle connections in 1 GB,** counting everything: Marrow, its cache and the kernel. Linux takes about 4 KB per socket, so an idle session gets at most 4 KB of ours. Stock Postgres held 383 on the same budget. [combd](https://github.com/jtwebman/combd) held about 105,000 on a 1 GB machine, with some swap, using the same rules:
+  - Read into a buffer the loop owns. A connection has one of its own only while a message or an answer is unfinished, and gives it back once it's empty.
+  - Sessions share plans and settings. Each keeps only its names and what differs from the defaults.
+  - Count the kernel's memory too. Watching only our own missed most of it in combd, so it swapped before it knew it was full.
+  - When full, turn new connections away and keep serving the ones we have.
+- **Spread connections evenly over the loops,** so a few busy clients can't all land on one.
+
 ## ACID, always on
 - **Atomic:** a transaction happens completely or not at all, including creating or changing tables, even if the power goes out halfway.
 - **Consistent:** a commit that breaks a rule (type, not null, primary key, unique, check, foreign key) fails and changes nothing. A rule we can't enforce yet is refused, never ignored.
@@ -59,7 +71,7 @@ Each step starts before the next is needed, and ends by itself once there's room
 - **Joins:** Qiao and others, [Robust Predicate Transfer](https://www.vldb.org/pvldb/vol19/p1278-qiao.pdf) (VLDB 2026).
 
 ## Steps
-1. **Speed ceiling:** time a bare Blood server on Linux against stock Postgres 19 with `pgbench`. This decides between one thread and many.
+1. **Speed ceiling:** time a bare Blood server on Linux against stock Postgres 19 with `pgbench`. This decides between one thread and many. Done: many, see above.
 2. **Storage:** pages, B+tree, WAL, recovery, history and cleanup, tested against a simple in-memory model. Include a read left open until its time limit and a transaction bigger than memory. Start fuzzing here, not at the end. Checksums, the disk reserve, the memory budget and full backups belong here too, because they're hard to add later. Simulate a crash or failed flush at every write: every confirmed commit must survive, and no half-finished one may appear. Model-check the checkpoint and WAL rules with Blood's `verify`.
 3. **First SQL:** create and drop table, primary keys, insert, select, update, delete; many open write transactions, with read committed and repeatable read; int, bool, text, float, numeric, timestamp and uuid.
 4. **Server:** simple and prepared queries, `COPY`, error codes, and text and binary values. Test with `psql`, `pgbench`, psycopg and node-postgres, and kill the server mid-write over and over to check ACID for real. Run many writers at once and check the results against the isolation rules.

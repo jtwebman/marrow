@@ -7,6 +7,6 @@ cd "$(dirname "$0")/.."
 docker image inspect marrow-dev >/dev/null 2>&1 || docker build -t marrow-dev docker
 here=$(pwd -W 2>/dev/null || pwd)
 # The mount is slow, so copy the sources off it first. Only the build cache outlives the container.
-MSYS_NO_PATHCONV=1 docker run --rm -v "$here:/src:ro" -v marrow-blood-cache:/root/.cache/blood \
+MSYS_NO_PATHCONV=1 docker run --rm -v "$here:/src:ro" -v "marrow-blood-cache-$(basename "$PWD"):/root/.cache/blood" \
   --entrypoint bash marrow-dev -c \
   'mkdir -p /work && cd /src && tar c --exclude=./.git --exclude=./.blood --exclude=./build . | tar x -C /work && cd /work && exec "$@"' _ "$@"

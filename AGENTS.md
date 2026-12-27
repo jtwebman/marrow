@@ -2,19 +2,20 @@
 
 Marrow is a new database written in **Blood** (anomalyco/blood). It runs like SQLite (one file, nothing to set up, usable as a library) and speaks the Postgres protocol, SQL and types, so existing Postgres drivers work. It isn't a port of anything.
 
-- `plan.md`: goals and decisions. Don't change a decision without asking the user.
+- `plan.md`: goals and decisions. Don't change a decision the user made without asking them.
 - `BACKLOG.md`: the source of truth for what's done, in progress and next.
 
 ## When the user says "go"
-1. Read `plan.md` and `BACKLOG.md`.
+1. Read `plan.md` and `BACKLOG.md`. Then, once a day, check for a newer Blood (see **Upgrading**) and move to it before starting other work.
 2. Finish anything marked `doing` first. Otherwise take the top `todo` task whose `deps` are all `done`, and set it to `doing`.
 3. Do it until its **done when** holds and the checks pass. Then set it to `done`, add a one-line note on what landed and what the next task must know, and commit.
-4. Carry on with the next task. Stop at a task marked **STOP**, or when you need a decision from the user: write it under `## Questions` in the backlog and work on something else if you can.
+4. Carry on with the next task. **Don't stop unless the user says so** (their call, 2026-12-27). At a decision, pick the best option from the evidence, record it with the reason in `plan.md`, tell the user, and keep going. Only something that can't be undone or goes outside this repo waits for them: write it under `## Questions` in the backlog and work on something else.
 5. Found new work? Add a task. Split tasks that are too big instead of half-finishing them.
 
 Report to the user in plain words: what works now, what you measured, what's next. Say so if something failed or wasn't tested.
 
 ## Rules that don't bend
+- **No shortcuts.** Do it the correct, best way even when that takes much longer. Weeks of tests, fuzzing and fixing are expected. No stubs passed off as done, no weakened or skipped tests, no "good enough for now" in a design. A task whose tests are thin isn't done.
 - **ACID first.** Never trade it for speed. "Committed" is sent only after the data is flushed. Benchmarks run with full durability on.
 - **Never a wrong answer.** SQL, types, isolation levels or options we don't support get a clear Postgres-style error with the right SQLSTATE. Never ignore or weaken them silently.
 - **Expected problems are `fails`, not traps:** bad input, overflow, full disk, damaged file, low memory. A trap ends the whole process, so use checked access (`get_view`, not `v[i]`) on anything from the network, SQL or disk. Trap on purpose only when an internal rule is broken.
@@ -28,10 +29,11 @@ Report to the user in plain words: what works now, what you measured, what's nex
 Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of it is probably wrong. Load the `blood` skill in `.claude/skills/blood/SKILL.md` before writing any Blood, and use `blood guide [topic]` (language, ownership, effects, testing, concurrency, traps, perf, packages) and `blood map --sig std/bytes.blood` for exact signatures.
 
 - **Loop:** `blood check`, `blood test`, then `blood lint` at the end. Fuzz with `blood test --fuzz 30s TARGET`. Profile with `blood profile`.
-- **Upgrading:** its own task. Read the release's `UPGRADE.md`, change the pin everywhere (including `docker/Dockerfile`), replace `.claude/skills/blood/` with the copy from the new install, and rerun everything.
+- **Upgrading:** check daily with `gh release list -R anomalyco/blood -L 5`, because it often releases several times a day. If there's a newer release, move to the latest and fix whatever breaks, in its own commit. Read every skipped release's `UPGRADE.md`, change the pin everywhere (`git grep` the old number, including `docker/Dockerfile`), replace `.claude/skills/blood/` with the copy from the new install, and rerun every test on Windows and Linux. Recheck "Things that already bit us" below. If a release has a bug we can't work around, stay put and add a backlog task saying why.
 - **Compiler source and docs:** `../blood`. That checkout is newer than our pin, so read files with `git show v0.0.25:path`.
 
 ### Write it the Blood way
+- **Few comments.** Let names, types and tests explain the code. Comment only what a reader can't see there: why something surprising is needed, or a rule another file relies on. No comments that restate the code, and one-line docs only on public items whose name isn't enough.
 - Files, network, clock and randomness come in through `needs { std.sys.Fs }` and so on, so tests can swap in `std.sys.MemFs`, a test clock or a file system that fails on purpose. Use our own `service` with a `layer` when we need a seam.
 - Keep `caps` as small as possible: SQL and wire parsing need none.
 - Errors are enums in `fails { .. }`, passed on with `?`.
@@ -41,6 +43,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Fields in `package.blood` are separated by newlines or commas, never spaces.
 - `std.os.Fd` is `linear`: it must be closed or handed over on every path, including when `?` fails.
 - Closures: `{ x => .. }` straight into a call. Stored closures can't capture. Callback types can't have `needs`. Parenthesised parameters need `-> R`.
+- Index a `Vec` of linear values (locks, `Fd`) through a slice bound first: `let slots: [Slot] = v.view_linear()`, then `slots[i].page.with { .. }`. Indexing the `Vec` in place is refused with a confusing `not_copyable`.
 - Don't run two `blood build`s in one workspace at the same time.
 - `Map` and `Set` can be slowed down by hostile keys. Use `std.SecureMap` for anything a client controls.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
@@ -58,7 +61,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Git Bash may not find Blood: `export PATH="$PATH:$(cygpath "$LOCALAPPDATA")/Programs/Blood/bin"`.
 - Linux box: `docker build -t marrow-dev docker`. It has Blood, Clang, stock Postgres 19, `psql`, `pgbench` and psycopg.
 - Mounting a folder from Git Bash: `MSYS_NO_PATHCONV=1 docker run --rm -v "C:/Users/jtweb/projects/marrow:/src:ro" marrow-dev ..`. Copy sources off the mount before building, because it's slow.
-- One benchmark at a time, with nothing else running. Stop only containers and processes you started.
+- One benchmark at a time, with nothing else running. Give scripts a way to run one part, so each piece takes about a minute. Stop only containers and processes you started.
 
 ## Neighbours (read only, never change them)
 - `../ferrogres`: the user's Postgres 19 in Rust. Reuse ideas from `crates/parser`, and run `crates/difftest` (`qfuzz --a HOST:PORT --b HOST:PORT`) to compare Marrow with stock Postgres.
