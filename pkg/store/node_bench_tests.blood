@@ -1,0 +1,214 @@
+/// What the shared prefix and the tags in the slots are worth. Each benchmark opens a random page,
+/// checks its fences, finds a key and reads its value; the next key depends on what was read.
+/// Run with `blood bench -k bench_`.
+namespace store.node
+
+@derive(Copy, Eq)
+priv enum How { Plain, PrefixOnly, TagsOnly, Both }
+
+@derive(Copy)
+priv enum Ids {
+    /// 8 bytes, counting up.
+    Int
+    /// 16 bytes that look random.
+    Uuid
+    /// 31 bytes of which the first 19 are always the same.
+    Text
+}
+
+/// `hot` fits in the processor's cache, `cold` doesn't.
+@derive(Copy)
+priv struct Shape { ids: Ids, pages: u64, per_page: u64, value: u64 }
+
+priv const SIZE: u64 = 8192
+
+priv fn Shape.keys(s: Shape) -> u64 { s.pages * s.per_page }
+
+@inline
+priv fn Shape.key(s: Shape, i: u64, mut out: [u8]) -> u64 {
+    match s.ids {
+        .Int => {
+            std.bytes.store_u64_be_slice(mut out, 0, i)
+            8
+        }
+        .Uuid => {
+            let mixed = i.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            std.bytes.store_u64_be_slice(mut out, 0, i * (std.u64.MAX / (s.keys() + 1)) + (mixed >> 44))
+            std.bytes.store_u64_be_slice(mut out, 8, mixed)
+            16
+        }
+        .Text => {
+            let _ = std.slice.copy_bytes(mut out, b"customers/europe/0000000000")
+            let left = i
+            for at in 0u64..12 {
+                out[30 - at] = 48 + (left % 10).to_u8()
+                left /= 10
+            }
+            31
+        }
+    }
+}
+
+/// The plain page: u16 count and fence lengths, then a u16 offset per cell; each cell is u16 key length,
+/// u16 value length, key, value. With a prefix, cells and the upper fence leave it out as `Node` does.
+priv fn plain_fill(mut b: [u8], s: Shape, first: u64, lower: [u8], upper: [u8], prefix: u64) {
+    let end = b.len() - upper.len()
+    copy_to(mut b, end, upper)
+    end -= lower.len()
+    copy_to(mut b, end, lower)
+    std.bytes.store_u16_le_slice(mut b, 0, s.per_page.to_u16())
+    std.bytes.store_u16_le_slice(mut b, 2, prefix.to_u16())
+    std.bytes.store_u16_le_slice(mut b, 4, lower.len().to_u16())
+    std.bytes.store_u16_le_slice(mut b, 6, upper.len().to_u16())
+    let key: Vec<u8> = Vec.zeroed_u8(32)
+    for i in 0..s.per_page {
+        let len = s.key(first + i, mut key.slice_mut(0, 32)) - prefix
+        end -= 4 + len + s.value
+        std.bytes.store_u16_le_slice(mut b, 8 + 2 * i, end.to_u16())
+        std.bytes.store_u16_le_slice(mut b, end, len.to_u16())
+        std.bytes.store_u16_le_slice(mut b, end + 2, s.value.to_u16())
+        copy_to(mut b, end + 4, key[prefix..prefix + len])
+    }
+}
+
+@inline
+priv fn plain_key(b: [u8], i: u64) -> [u8] {
+    let at = std.bytes.load_u16_le(b, 8 + 2 * i).to_u64()
+    b[at + 4..at + 4 + std.bytes.load_u16_le(b, at).to_u64()]
+}
+
+priv fn plain_find(b: [u8], key: [u8]) -> Option<[u8]> {
+    let prefix = std.bytes.load_u16_le(b, 2).to_u64()
+    let upper_at = b.len() - std.bytes.load_u16_le(b, 6).to_u64()
+    let lower = b[upper_at - std.bytes.load_u16_le(b, 4).to_u64()..upper_at]
+    if key.len() < prefix || !std.bytes.eq(key[..prefix], lower[..prefix]) { return .None }
+    let rest = key[prefix..]
+    if std.bytes.cmp(lower[prefix..], rest) is .Greater { return .None }
+    if !(std.bytes.cmp(b[upper_at..], rest) is .Greater) { return .None }
+    let lo: u64 = 0
+    let hi = std.bytes.load_u16_le(b, 0).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(plain_key(b, mid), rest) {
+            .Less => lo = mid + 1
+            .Equal => {
+                let at = std.bytes.load_u16_le(b, 8 + 2 * mid).to_u64() + 4 + rest.len()
+                return .Some(b[at..at + 8])
+            }
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+priv fn build(s: Shape, how: How) -> Vec<u8> fails { Fault } {
+    let all: Vec<u8> = Vec.zeroed_u8(s.pages * SIZE)
+    let scratch: Vec<u8> = Vec.zeroed_u8(SIZE)
+    let low: Vec<u8> = Vec.zeroed_u8(32)
+    let high: Vec<u8> = Vec.zeroed_u8(32)
+    let value: Vec<u8> = Vec.zeroed_u8(s.value)
+    for p in 0..s.pages {
+        let first = p * s.per_page
+        let page = all.slice_mut(p * SIZE, (p + 1) * SIZE)
+        let len = s.key(first, mut low.slice_mut(0, 32))
+        let _ = s.key(first + s.per_page, mut high.slice_mut(0, 32))
+        let prefix = if how is .Plain { 0 } else { std.bytes.common_prefix_len(low[..len], high[..len]) }
+        if how is .Plain | .PrefixOnly {
+            plain_fill(mut page, s, first, low[..len], high[prefix..len], prefix)
+            continue
+        }
+        if how is .Both { init_leaf(mut page, low[..len], .Some(high[..len]))? }
+        else { init_leaf(mut page, [], .Some([255u8, 255]))? }
+        for i in 0..s.per_page {
+            let _ = s.key(first + i, mut low.slice_mut(0, 32))
+            assert insert(mut page, mut scratch, low[..len], .Here(value))? is .Done
+        }
+        check_node(page)?
+    }
+    all
+}
+
+@inline
+priv fn node_find(page: [u8], key: [u8]) -> Option<[u8]> fails { Fault } {
+    let n = Node.open(page)?
+    let .At(i) = n.find(key)? else { return .None }
+    let .Here(bytes) = n.value(i)? else { return .None }
+    .Some(bytes)
+}
+
+@inline(always)
+priv fn try_lookups(mut b: std.perf.Bencher, s: Shape, how: How) -> u64 fails { Fault } {
+    let all = build(s, how)?
+    let keys = s.keys()
+    let key: Vec<u8> = Vec.zeroed_u8(32)
+    let x: u64 = 88172645463325252
+    while b.step() {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let i = ((x >> 32) * keys) >> 32
+        let len = s.key(i, mut key.slice_mut(0, 32))
+        let at = i / s.per_page * SIZE
+        let page = all[at..at + SIZE]
+        let found = if how is .Plain | .PrefixOnly { plain_find(page, key[..len]) } else { node_find(page, key[..len])? }
+        let .Some(value) = found else { fail .NoCell { at: i } }
+        x = x.wrapping_add(value[0].to_u64())
+    }
+    x
+}
+
+@inline(always)
+priv fn lookups(mut b: std.perf.Bencher, s: Shape, how: How) -> u64 {
+    match try try_lookups(mut b, s, how) {
+        .Ok(x) => x
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+priv const INT_ROWS: Shape = Shape { ids: .Int, pages: 32, per_page: 60, value: 100 }
+priv const INT_ENTRIES: Shape = Shape { ids: .Int, pages: 32, per_page: 250, value: 8 }
+priv const UUID_ENTRIES: Shape = Shape { ids: .Uuid, pages: 32, per_page: 200, value: 8 }
+priv const TEXT_ENTRIES: Shape = Shape { ids: .Text, pages: 32, per_page: 160, value: 8 }
+priv const COLD_ROWS: Shape = Shape { ids: .Int, pages: 32768, per_page: 60, value: 100 }
+
+pub fn bench_int_rows_plain(mut b: std.perf.Bencher) -> u64 { lookups(mut b, INT_ROWS, .Plain) }
+pub fn bench_int_rows_prefix(mut b: std.perf.Bencher) -> u64 { lookups(mut b, INT_ROWS, .PrefixOnly) }
+pub fn bench_int_rows_tags(mut b: std.perf.Bencher) -> u64 { lookups(mut b, INT_ROWS, .TagsOnly) }
+pub fn bench_int_rows_both(mut b: std.perf.Bencher) -> u64 { lookups(mut b, INT_ROWS, .Both) }
+
+pub fn bench_int_entries_plain(mut b: std.perf.Bencher) -> u64 { lookups(mut b, INT_ENTRIES, .Plain) }
+pub fn bench_int_entries_prefix(mut b: std.perf.Bencher) -> u64 { lookups(mut b, INT_ENTRIES, .PrefixOnly) }
+pub fn bench_int_entries_tags(mut b: std.perf.Bencher) -> u64 { lookups(mut b, INT_ENTRIES, .TagsOnly) }
+pub fn bench_int_entries_both(mut b: std.perf.Bencher) -> u64 { lookups(mut b, INT_ENTRIES, .Both) }
+
+pub fn bench_uuid_entries_plain(mut b: std.perf.Bencher) -> u64 { lookups(mut b, UUID_ENTRIES, .Plain) }
+pub fn bench_uuid_entries_prefix(mut b: std.perf.Bencher) -> u64 { lookups(mut b, UUID_ENTRIES, .PrefixOnly) }
+pub fn bench_uuid_entries_tags(mut b: std.perf.Bencher) -> u64 { lookups(mut b, UUID_ENTRIES, .TagsOnly) }
+pub fn bench_uuid_entries_both(mut b: std.perf.Bencher) -> u64 { lookups(mut b, UUID_ENTRIES, .Both) }
+
+pub fn bench_text_entries_plain(mut b: std.perf.Bencher) -> u64 { lookups(mut b, TEXT_ENTRIES, .Plain) }
+pub fn bench_text_entries_prefix(mut b: std.perf.Bencher) -> u64 { lookups(mut b, TEXT_ENTRIES, .PrefixOnly) }
+pub fn bench_text_entries_tags(mut b: std.perf.Bencher) -> u64 { lookups(mut b, TEXT_ENTRIES, .TagsOnly) }
+pub fn bench_text_entries_both(mut b: std.perf.Bencher) -> u64 { lookups(mut b, TEXT_ENTRIES, .Both) }
+
+pub fn bench_cold_rows_plain(mut b: std.perf.Bencher) -> u64 { lookups(mut b, COLD_ROWS, .Plain) }
+pub fn bench_cold_rows_prefix(mut b: std.perf.Bencher) -> u64 { lookups(mut b, COLD_ROWS, .PrefixOnly) }
+pub fn bench_cold_rows_tags(mut b: std.perf.Bencher) -> u64 { lookups(mut b, COLD_ROWS, .TagsOnly) }
+pub fn bench_cold_rows_both(mut b: std.perf.Bencher) -> u64 { lookups(mut b, COLD_ROWS, .Both) }
+
+/// One round fills a page with 250 entries in scattered order.
+pub fn bench_fill_int_entries(mut b: std.perf.Bencher) -> u64 {
+    let page: Vec<u8> = Vec.zeroed_u8(SIZE)
+    let scratch: Vec<u8> = Vec.zeroed_u8(SIZE)
+    let key: Vec<u8> = Vec.zeroed_u8(8)
+    let done: u64 = 0
+    while b.step() {
+        if (try init_leaf(mut page, [0u8, 0, 0], .Some([0u8, 0, 1]))).is_err() { return 0 }
+        for i in 0u64..250 {
+            key.put_u64_be(0, i * 77 % 250)
+            if (try insert(mut page, mut scratch, key, .Here([1u8, 2, 3, 4, 5, 6, 7, 8]))) is .Ok(.Done) { done = done.wrapping_add(1) }
+        }
+    }
+    done
+}

@@ -1,0 +1,952 @@
+namespace store.node
+
+@derive(Eq, Show)
+priv enum Stored { Bytes { bytes: Vec<u8> }, Far { len: u64, page: u64 } }
+
+priv fn own(b: [u8]) -> Vec<u8> { b.to_vec() }
+
+priv fn upto(b: [u8]) -> Option<[u8]> { .Some(b) }
+
+priv fn Stored.value(s: Stored) -> Value {
+    match s { .Bytes(bytes) => .Here(bytes.view_of()), .Far { len, page } => .Elsewhere { len, page } }
+}
+
+priv fn Stored.size(s: Stored) -> u64 { match s { .Bytes(bytes) => bytes.len(), .Far { .. } => 16 } }
+
+priv fn stored(v: Value) -> Stored {
+    match v { .Here(bytes) => .Bytes(bytes.to_vec()), .Elsewhere { len, page } => .Far { len, page } }
+}
+
+priv struct Row { key: Vec<u8>, value: Stored }
+
+/// The first row whose key isn't below `key`.
+priv fn row_for(rows: Vec<Row>, key: [u8]) -> u64 {
+    rows.view_of().partition_point { r => std.bytes.cmp(r.key, key) is .Less }
+}
+
+priv fn has(rows: Vec<Row>, key: [u8]) -> bool {
+    let i = row_for(rows, key)
+    i < rows.len() && std.bytes.eq(rows[i].key, key)
+}
+
+@derive(Copy)
+priv enum Keys { Short, Counting, SharedStart, Longest, Mixed }
+
+/// Few enough different keys that a run hits the same ones again.
+priv fn some_key(mut r: std.rand.Rng, size: u64, keys: Keys) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match keys {
+        .Short => for _ in 0..r.below(5) { out.push([0u8, 1, 97, 98, 254, 255][r.below(6)]) }
+        .Counting => out.push_u64_be(r.below(4000))
+        .SharedStart => {
+            out.push_str("tenant/0042/customers/")
+            for _ in 0..r.below(9) { out.push([0u8, 49, 50, 255][r.below(4)]) }
+        }
+        .Longest => {
+            let fill = [120u8, 121, 0][r.below(3)]
+            let differs = r.below(max_key(size))
+            for i in 0..max_key(size) { out.push(if i == differs { r.below(256).to_u8() } else { fill }) }
+            if r.below(3) == 0 { out.truncate(r.below(max_key(size) + 1)) }
+        }
+        .Mixed => return some_key(mut r, size, [Keys.Short, .Counting, .SharedStart, .Longest][r.below(4)])
+    }
+    out
+}
+
+priv fn some_value(mut r: std.rand.Rng, size: u64, key: [u8]) -> Stored {
+    let most = max_cell(size) - SLOT - 2 - key.len()
+    let len = match r.below(12) {
+        0 => 0
+        1 => return .Far { len: r.next(), page: r.next() }
+        2 => most
+        3 => r.below(most + 1)
+        _ => std.num.min(r.below(40), most)
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len { bytes.push(r.below(256).to_u8()) }
+    .Bytes(bytes)
+}
+
+/// Leaves side by side that together hold every key, beside a plain sorted list of what they should hold.
+priv struct Leaves { size: u64, pages: Vec<Vec<u8>>, rows: Vec<Row>, scratch: Vec<u8> }
+
+priv fn blank(size: u64, fill: u8) -> Vec<u8> { Vec.filled<u8>(size, fill) }
+
+priv fn Leaves.new(size: u64) -> Leaves fails { Fault } {
+    let page = blank(size, 0xa5)
+    init_leaf(mut page, [], .None)?
+    Leaves { size, pages: [page], rows: [], scratch: blank(size, 0x5a) }
+}
+
+priv fn Leaves.page_for(s: Leaves, key: [u8]) -> u64 fails { Fault } {
+    let found: Option<u64> = .None
+    for i in 0..s.pages.len() {
+        if Node.open(s.pages[i])?.holds(key) {
+            assert found.is_none()
+            found = .Some(i)
+        }
+    }
+    found ?? s.pages.len()
+}
+
+/// The page is sound and holds exactly what the list says lies between its fences.
+priv fn Leaves.check(s: Leaves, at: u64) fails { Fault } {
+    let page = s.pages[at]
+    check_node(page)?
+    for i in 0..store.PAGE_HEAD { assert page[i] == 0xa5 }
+    let n = Node.open(page)?
+    let row = row_for(s.rows, n.lower())
+    let used: u64 = 0
+    for i in 0..n.count() {
+        assert row < s.rows.len()
+        let key = n.key(i)?.to_vec()
+        assert key == s.rows[row].key && stored(n.value(i)?) == s.rows[row].value
+        used += SLOT + 2 + n.key(i)?.rest.len() + s.rows[row].value.size()
+        row += 1
+    }
+    assert n.room() == n.h.cells_end - NODE_HEAD - used
+    match n.upper() {
+        .None => assert row == s.rows.len() && at + 1 == s.pages.len()
+        .Some(upper) => {
+            assert row == row_for(s.rows, upper.to_vec())
+            assert upper.to_vec() == Node.open(s.pages[at + 1])?.lower().to_vec()
+        }
+    }
+    if at == 0 { assert n.lower().is_empty() }
+}
+
+priv fn Leaves.check_all(s: Leaves) fails { Fault } {
+    let count: u64 = 0
+    for i in 0..s.pages.len() {
+        s.check(i)?
+        count += Node.open(s.pages[i])?.count()
+    }
+    assert count == s.rows.len()
+}
+
+/// A rebuilt page mustn't carry bytes over from whatever was in the buffers before.
+priv fn gap_is_clean(page: [u8]) -> bool fails { Fault } {
+    let h = Node.open(page)?.h
+    page[NODE_HEAD + h.count * SLOT..h.cells_from].all { b => b == 0 }
+}
+
+/// Splits page `at` for a key that didn't fit, and checks where it was cut.
+priv fn Leaves.split(mut s: Leaves, at: u64, key: [u8], value: Value) fails { Fault, std.NotFound } {
+    let was = Node.open(s.pages[at])?
+    let lower = was.lower().to_vec()
+    let upper = was.upper().map { move k => k.to_vec() }
+    let right = blank(s.size, 0xa5)
+    let page = std.mem.take(mut s.pages[at])
+    let how = split_leaf(mut page, mut right, mut s.scratch, key, value)?
+    assert how is .Done
+    let l = Node.open(page)?
+    let r = Node.open(right)?
+    assert l.lower().to_vec() == lower && r.upper().map { move k => k.to_vec() } == upper
+    let separator = r.lower().to_vec()
+
+    // The separator is the shortest there is between the neighbours, counting the new key.
+    let i = row_for(s.rows, separator)
+    let below = s.rows[i - 1].key.clone()
+    let above = if i < s.rows.len() { s.rows[i].key.clone() } else { key.to_vec() }
+    if std.bytes.cmp(key, separator) is .Less { if std.bytes.cmp(below, key) is .Less { below = key.to_vec() } }
+    else if std.bytes.cmp(key, above) is .Less { above = key.to_vec() }
+    assert std.bytes.cmp(below, separator) is .Less && !(std.bytes.cmp(separator, above) is .Greater)
+    assert separator.len() == std.bytes.common_prefix_len(below, above) + 1
+    assert gap_is_clean(page)? && gap_is_clean(right)?
+
+    s.pages[at] = move page
+    s.pages.insert(at + 1, move right)?
+    s.check(at)?
+    s.check(at + 1)?
+}
+
+priv fn Leaves.insert(mut s: Leaves, key: Vec<u8>, value: Stored) fails { Fault, std.NotFound } {
+    let at = s.page_for(key)?
+    let row = row_for(s.rows, key)
+    let there = has(s.rows, key)
+    let before = s.pages[at].clone()
+    let n = Node.open(before)?
+    let need = SLOT + 2 + key.len() - n.h.prefix + value.size()
+    let how = insert(mut s.pages[at], mut s.scratch, key, value.value())?
+    if there {
+        assert how is .Exists && s.pages[at] == before
+        return
+    }
+    if how is .Full {
+        assert need > n.room() && s.pages[at] == before
+        s.split(at, key, value.value())?
+        at = s.page_for(key)?
+        assert insert(mut s.pages[at], mut s.scratch, key, value.value())? is .Done
+    } else { assert how is .Done && need <= n.room() }
+    s.rows.insert(row, Row { key: key.clone(), value: value.clone() })?
+    s.check(at)?
+}
+
+priv fn Leaves.replace(mut s: Leaves, key: Vec<u8>, value: Stored) fails { Fault, std.NotFound } {
+    let at = s.page_for(key)?
+    let row = row_for(s.rows, key)
+    let there = has(s.rows, key)
+    let before = s.pages[at].clone()
+    let how = replace(mut s.pages[at], mut s.scratch, key, value.value())?
+    if !there {
+        assert how is .Missing && s.pages[at] == before
+        return
+    }
+    let room = Node.open(before)?.room() + s.rows[row].value.size()
+    if how is .Full {
+        assert value.size() > room && s.pages[at] == before
+        s.split(at, key, value.value())?
+        at = s.page_for(key)?
+        assert replace(mut s.pages[at], mut s.scratch, key, value.value())? is .Done
+    } else { assert how is .Done && value.size() <= room }
+    s.rows[row].value = value.clone()
+    s.check(at)?
+}
+
+priv fn Leaves.remove(mut s: Leaves, key: Vec<u8>) fails { Fault, std.NotFound } {
+    let at = s.page_for(key)?
+    let how = remove(mut s.pages[at], key)?
+    if !has(s.rows, key) {
+        assert how is .Missing
+        return
+    }
+    assert how is .Done
+    let _ = s.rows.remove(row_for(s.rows, key))?
+    s.check(at)?
+}
+
+priv fn Leaves.merge(mut s: Leaves, at: u64) fails { Fault, std.NotFound } {
+    if at + 1 >= s.pages.len() { return }
+    let page = s.pages[at].clone()
+    let l = Node.open(page)?
+    let r = Node.open(s.pages[at + 1])?
+    let lower = l.lower().to_vec()
+    let upper = r.upper().map { move k => k.to_vec() }
+    let prefix = if upper is .Some(u) { std.bytes.common_prefix_len(lower, u) } else { 0 }
+    let need = lower.len() + (if upper is .Some(u) { u.len() - prefix } else { 0 })
+    for i in 0..l.count() { need += SLOT + 2 + l.key(i)?.len() - prefix + stored(l.value(i)?).size() }
+    for i in 0..r.count() { need += SLOT + 2 + r.key(i)?.len() - prefix + stored(r.value(i)?).size() }
+
+    let right = s.pages[at + 1].clone()
+    let merged = merge(mut s.pages[at], right, mut s.scratch)?
+    assert merged == (need <= s.size - NODE_HEAD)
+    if !merged {
+        assert s.pages[at] == page
+        return
+    }
+    let _ = s.pages.remove(at + 1)?
+    s.check(at)?
+}
+
+priv fn Leaves.look(s: Leaves, key: Vec<u8>) fails { Fault } {
+    let at = s.page_for(key)?
+    let n = Node.open(s.pages[at])?
+    let index = row_for(s.rows, key) - row_for(s.rows, n.lower())
+    let found = n.find(key)?
+    if has(s.rows, key) { assert found == Place.At(index) } else { assert found == Place.Before(index) }
+    for i in 0..s.pages.len() { if i != at { assert Node.open(s.pages[i])?.find(key)? is .Outside } }
+}
+
+priv fn run_leaves(seed: u64, size: u64, keys: Keys, steps: u64) fails { Fault, std.NotFound } {
+    let r = std.rand.seeded(seed * 31 + size)
+    let s = Leaves.new(size)?
+    for step in 0..steps {
+        // Spells of mostly adding and mostly deleting, so pages both split and merge.
+        let growing = step / 200 % 3 != 2
+        let key = some_key(mut r, size, keys)
+        let value = some_value(mut r, size, key)
+        let dice = r.below(10)
+        if dice < (if growing { 6 } else { 2 }) { s.insert(key, value)? }
+        else if dice < 7 { s.remove(key)? }
+        else if dice == 7 { s.replace(key, value)? }
+        else if dice == 8 { s.look(key)? }
+        else if !growing || r.below(8) == 0 {
+            let at = r.below(s.pages.len())
+            if r.below(2) == 0 { s.merge(at)? } else {
+                compact(mut s.pages[at], mut s.scratch)?
+                assert Node.open(s.pages[at])?.h.dead == 0
+                assert gap_is_clean(s.pages[at])?
+                s.check(at)?
+            }
+        }
+        if step % 100 == 0 { s.check_all()? }
+    }
+    s.check_all()?
+    while s.rows.len() > 0 { s.remove(s.rows[r.below(s.rows.len())].key.clone())? }
+    while s.pages.len() > 1 { s.merge(0)? }
+    s.check_all()?
+    assert Node.open(s.pages[0])?.room() == size - NODE_HEAD
+}
+
+test "leaves match a sorted list through long random runs, 4 KB" (seed: u64) {
+    for keys in [Keys.Short, .Counting, .SharedStart, .Longest, .Mixed] { run_leaves(seed, 4096, keys, 1500)? }
+}
+
+test "leaves match a sorted list through long random runs, 8 and 16 KB" (seed: u64) {
+    for size in [8192u64, 16384] {
+        for keys in [Keys.Counting, .SharedStart, .Longest, .Mixed] { run_leaves(seed, size, keys, 1200)? }
+    }
+}
+
+test "leaves match a sorted list through long random runs, 32 and 64 KB" (seed: u64) {
+    for size in [32768u64, 65536] {
+        for keys in [Keys.Counting, .Longest, .Mixed] { run_leaves(seed, size, keys, 1000)? }
+    }
+}
+
+/// Branches side by side. A child's number is made from the key it starts at, so it's easy to check.
+priv struct Branches { size: u64, pages: Vec<Vec<u8>>, keys: Vec<Vec<u8>>, scratch: Vec<u8> }
+
+priv fn child_of(key: [u8]) -> u64 { std.hash.xxh64(key, 7) }
+
+priv fn key_place(keys: Vec<Vec<u8>>, key: [u8]) -> u64 {
+    keys.view_of().partition_point { k => std.bytes.cmp(k, key) is .Less }
+}
+
+priv fn Branches.page_for(s: Branches, key: [u8]) -> u64 fails { Fault } {
+    for i in 0..s.pages.len() { if Node.open(s.pages[i])?.holds(key) { return i } }
+    s.pages.len()
+}
+
+priv fn Branches.check(s: Branches, at: u64) fails { Fault } {
+    let page = s.pages[at]
+    check_node(page)?
+    for i in 0..store.PAGE_HEAD { assert page[i] == 0xa5 }
+    let n = Node.open(page)?
+    // The page's lower fence is a separator too: the one its first child starts at.
+    let k = key_place(s.keys, n.lower())
+    assert s.keys[k] == n.lower().to_vec() && n.child(0)? == child_of(n.lower())
+    k += 1
+    for i in 0..n.count() {
+        assert n.key(i)?.to_vec() == s.keys[k] && n.child(i + 1)? == child_of(s.keys[k])
+        k += 1
+    }
+    match n.upper() {
+        .None => assert k == s.keys.len()
+        .Some(upper) => assert upper.to_vec() == s.keys[k] && s.keys[k] == Node.open(s.pages[at + 1])?.lower().to_vec()
+    }
+}
+
+priv fn Branches.insert(mut s: Branches, key: Vec<u8>) fails { Fault, std.NotFound } {
+    let k = key_place(s.keys, key)
+    let there = k < s.keys.len() && s.keys[k] == key
+    let at = s.page_for(key)?
+    let before = s.pages[at].clone()
+    let how = insert_child(mut s.pages[at], mut s.scratch, key, child_of(key))?
+    if there {
+        assert how is .Exists && s.pages[at] == before
+        return
+    }
+    if how is .Full {
+        assert s.pages[at] == before
+        let right = blank(s.size, 0xa5)
+        assert split_branch(mut s.pages[at], mut right, mut s.scratch, key)? is .Done
+        s.pages.insert(at + 1, move right)?
+        s.check(at)?
+        s.check(at + 1)?
+        at = s.page_for(key)?
+        how = insert_child(mut s.pages[at], mut s.scratch, key, child_of(key))?
+    }
+    assert how is .Done
+    s.keys.insert(k, key.clone())?
+    s.check(at)?
+}
+
+priv fn Branches.look(s: Branches, key: Vec<u8>) fails { Fault } {
+    let k = key_place(s.keys, key)
+    if k == s.keys.len() || s.keys[k] != key { k -= 1 }
+    let n = Node.open(s.pages[s.page_for(key)?])?
+    let .Some(i) = n.route(key)? else { fail .NotNeighbours }
+    assert n.child(i)? == child_of(s.keys[k])
+}
+
+priv fn run_branches(seed: u64, size: u64, keys: Keys, steps: u64) fails { Fault, std.NotFound } {
+    let r = std.rand.seeded(seed * 17 + size)
+    let page = blank(size, 0xa5)
+    init_branch(mut page, [], .None, child_of([]))?
+    let s = Branches { size, pages: [page], keys: [[]], scratch: blank(size, 9) }
+    for step in 0..steps {
+        let growing = step / 200 % 3 != 2
+        let key = some_key(mut r, size, keys)
+        let dice = r.below(10)
+        if key.is_empty() || dice == 9 { s.look(key)? }
+        else if dice < (if growing { 7 } else { 2 }) { s.insert(key)? }
+        else if dice < 7 {
+            let at = s.page_for(key)?
+            if remove(mut s.pages[at], key)? is .Done {
+                let _ = s.keys.remove(key_place(s.keys, key))?
+                s.check(at)?
+            }
+        } else if s.pages.len() > 1 {
+            let at = r.below(s.pages.len() - 1)
+            let before = s.pages[at].clone()
+            let right = s.pages[at + 1].clone()
+            if merge(mut s.pages[at], right, mut s.scratch)? {
+                let _ = s.pages.remove(at + 1)?
+                s.check(at)?
+            } else { assert s.pages[at] == before }
+        }
+    }
+    for i in 0..s.pages.len() { s.check(i)? }
+}
+
+test "branches match a sorted list through long random runs" (seed: u64) {
+    for size in [4096u64, 8192, 65536] {
+        for keys in [Keys.Short, .Counting, .SharedStart, .Longest, .Mixed] { run_branches(seed, size, keys, 1000)? }
+    }
+}
+
+priv fn long_key(size: u64, first: u8) -> Vec<u8> {
+    let k = Vec.filled<u8>(max_key(size), 'k')
+    k[0] = first
+    k
+}
+
+test "with the longest fences, 3 of the largest cells fit and a split makes room for any 4th" {
+    for size in [4096u64, 8192, 16384, 32768, 65536] {
+        for new_at in 0u8..4 {
+            for big_key in [true, false] {
+                let page = blank(size, 0)
+                let scratch = blank(size, 0)
+                let right = blank(size, 0)
+                let top = long_key(size, 200)
+                init_leaf(mut page, long_key(size, 1), upto(top))?
+                for i in 0u8..4 {
+                    if i == new_at { continue }
+                    let key = if big_key { long_key(size, 10 + i) } else { own([10 + i]) }
+                    let value = blank(max_cell(size) - SLOT - 2 - key.len(), i)
+                    assert fits_here(size, key.len(), value.len()) && !fits_here(size, key.len(), value.len() + 1)
+                    assert insert(mut page, mut scratch, key, .Here(value))? is .Done
+                }
+                let key = if big_key { long_key(size, 10 + new_at) } else { own([10 + new_at]) }
+                let value = blank(max_cell(size) - SLOT - 2 - key.len(), new_at)
+                assert insert(mut page, mut scratch, key, .Here(value))? is .Full
+                assert split_leaf(mut page, mut right, mut scratch, key, .Here(value))? is .Done
+                check_node(page)?
+                check_node(right)?
+                let goes_left = Node.open(page)?.holds(key)
+                assert goes_left != Node.open(right)?.holds(key)
+                if goes_left { assert insert(mut page, mut scratch, key, .Here(value))? is .Done }
+                else { assert insert(mut right, mut scratch, key, .Here(value))? is .Done }
+                check_node(page)?
+                check_node(right)?
+                assert Node.open(page)?.count() + Node.open(right)?.count() == 4
+            }
+        }
+    }
+}
+
+test "with the longest fences, 5 of the largest separators fit and a split makes room for any 6th" {
+    for size in [4096u64, 8192, 16384, 32768, 65536] {
+        for new_at in 0u8..6 {
+            let page = blank(size, 0)
+            let scratch = blank(size, 0)
+            let right = blank(size, 0)
+            let top = long_key(size, 200)
+            init_branch(mut page, long_key(size, 1), upto(top), 99)?
+            for i in 0u8..6 {
+                if i != new_at { assert insert_child(mut page, mut scratch, long_key(size, 10 + i), 1)? is .Done }
+            }
+            let key = long_key(size, 10 + new_at)
+            assert insert_child(mut page, mut scratch, key, 1)? is .Full
+            assert split_branch(mut page, mut right, mut scratch, key)? is .Done
+            let goes_left = Node.open(page)?.holds(key)
+            if goes_left { assert insert_child(mut page, mut scratch, key, 1)? is .Done }
+            else { assert insert_child(mut right, mut scratch, key, 1)? is .Done }
+            check_node(page)?
+            check_node(right)?
+            assert Node.open(page)?.count() + Node.open(right)?.count() == 5
+        }
+    }
+}
+
+priv fn filled(size: u64, lower: [u8], upper: Option<[u8]>, from: u64, step: u64, value: [u8]) -> Vec<u8> fails { Fault } {
+    let page = blank(size, 0)
+    let scratch = blank(size, 0)
+    init_leaf(mut page, lower, upper)?
+    let i = from
+    loop {
+        let key: Vec<u8> = []
+        key.push_u64_be(i)
+        if !(insert(mut page, mut scratch, key, .Here(value))? is .Done) { break }
+        i += step
+    }
+    page
+}
+
+test "keys that arrive in order leave full pages behind, others split down the middle" {
+    let scratch = blank(8192, 0)
+    let right = blank(8192, 0)
+    let page = filled(8192, [], .None, 0, 2, b"twenty bytes of data")?
+    let count = Node.open(page)?.count()
+    let next: Vec<u8> = []
+    next.push_u64_be(count * 2)
+    let in_order = page.clone()
+    assert split_leaf(mut in_order, mut right, mut scratch, next, .Here(b"twenty bytes of data"))? is .Done
+    assert Node.open(in_order)?.count() == count && Node.open(right)?.count() == 0
+    assert Node.open(right)?.holds(next)
+
+    let inside: Vec<u8> = []
+    inside.push_u64_be(21)
+    assert split_leaf(mut page, mut right, mut scratch, inside, .Here(b"twenty bytes of data"))? is .Done
+    let l = Node.open(page)?.count()
+    let r = Node.open(right)?.count()
+    assert l + r == count && l < r + 3 && r < l + 3
+}
+
+test "separators that arrive in order leave full branches behind, others split down the middle" {
+    let scratch = blank(4096, 0)
+    let right = blank(4096, 0)
+    let page = blank(4096, 0)
+    init_branch(mut page, [], .None, 0)?
+    let key: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let next: u64 = 2
+    loop {
+        key.put_u64_be(0, next)
+        if !(insert_child(mut page, mut scratch, key, next)? is .Done) { break }
+        next += 2
+    }
+    let count = Node.open(page)?.count()
+    let in_order = page.clone()
+    assert split_branch(mut in_order, mut right, mut scratch, key)? is .Done
+    assert Node.open(in_order)?.count() == count - 1 && Node.open(right)?.count() == 0
+    assert Node.open(right)?.child(0)? == next - 2 && Node.open(right)?.holds(key)
+
+    key.put_u64_be(0, 5)
+    assert split_branch(mut page, mut right, mut scratch, key)? is .Done
+    let l = Node.open(page)?.count()
+    let r = Node.open(right)?.count()
+    assert l + r == count - 1 && l < r + 3 && r < l + 3
+}
+
+test "the prefix the fences share is stored once" {
+    let lower = b"customers/europe/a"
+    let upper = b"customers/europe/c"
+    let page = blank(4096, 0)
+    let scratch = blank(4096, 0)
+    init_leaf(mut page, lower, upto(upper))?
+    let empty = Node.open(page)?.room()
+    assert empty == 4096 - NODE_HEAD - lower.len() - 1
+    assert insert(mut page, mut scratch, b"customers/europe/berlin", .Here(b""))? is .Done
+    assert Node.open(page)?.room() == empty - SLOT - 2 - 6
+    let k = Node.open(page)?.key(0)?
+    assert k.prefix.to_vec() == own(b"customers/europe/") && k.rest.to_vec() == own(b"berlin")
+}
+
+test "a key outside the fences is refused by everything and changes nothing" {
+    let page = blank(4096, 0)
+    let scratch = blank(4096, 0)
+    let right = blank(4096, 0)
+    init_leaf(mut page, b"bb", upto(b"bf"))?
+    assert insert(mut page, mut scratch, b"bb", .Here(b"1"))? is .Done
+    assert insert(mut page, mut scratch, b"be\xff\xff\xff\xff\xff", .Here(b"2"))? is .Done
+    let before = page.clone()
+    for key in [own(b""), own(b"b"), own(b"ba\xff"), own(b"bf"), own(b"bf\0"), own(b"c"), own(b"a")] {
+        assert !Node.open(page)?.holds(key) && Node.open(page)?.find(key)? is .Outside
+        assert insert(mut page, mut scratch, key, .Here(b""))? is .Outside
+        assert replace(mut page, mut scratch, key, .Here(b""))? is .Outside
+        assert remove(mut page, key)? is .Outside
+        assert split_leaf(mut page, mut right, mut scratch, key, .Here(b""))? is .Outside
+        assert page == before
+    }
+}
+
+test "too long a key and too big a cell are refused" {
+    let page = blank(4096, 0)
+    let scratch = blank(4096, 0)
+    init_leaf(mut page, [], .None)?
+    let long = Vec.filled<u8>(max_key(4096) + 1, 'x')
+    let before = page.clone()
+    assert insert(mut page, mut scratch, long, .Here(b""))? is .TooBig
+    assert insert(mut page, mut scratch, b"k", .Here(blank(max_cell(4096) - SLOT - 2, 0)))? is .TooBig
+    assert !fits_here(4096, 1, max_cell(4096) - SLOT - 2) && !fits_here(4096, 0, std.u64.MAX)
+    assert page == before
+    assert insert(mut page, mut scratch, long[1..], .Elsewhere { len: std.u64.MAX, page: 5 })? is .Done
+    assert stored(Node.open(page)?.value(0)?) == Stored.Far { len: std.u64.MAX, page: 5 }
+    check_node(page)?
+}
+
+test "pages that aren't neighbours don't merge" {
+    let a = blank(4096, 0)
+    let b = blank(4096, 0)
+    let scratch = blank(4096, 0)
+    init_leaf(mut a, b"a", upto(b"b"))?
+    init_leaf(mut b, b"c", upto(b"d"))?
+    assert (try merge(mut a, b, mut scratch)) is .Err(.NotNeighbours)
+    init_branch(mut b, b"b", upto(b"d"), 1)?
+    assert (try merge(mut a, b, mut scratch)) is .Err(.WrongKind)
+    init_leaf(mut a, b"a", .None)?
+    init_leaf(mut b, b"b", .None)?
+    assert (try merge(mut a, b, mut scratch)) is .Err(.NotNeighbours)
+}
+
+test "fences that make no sense are refused" {
+    let page = blank(4096, 0)
+    for upper in [own(b""), own(b"a"), own(b"b")] {
+        assert (try init_leaf(mut page, b"b", upto(upper))) is .Err(.BadFences)
+    }
+    let long = Vec.filled<u8>(max_key(4096) + 1, 'x')
+    assert (try init_leaf(mut page, long, .None)) is .Err(.BadFences)
+    assert (try init_leaf(mut page, b"", upto(long))) is .Err(.BadFences)
+    assert (try init_leaf(mut page[..4095], b"", .None)) is .Err(.BadLength { len: 4095 })
+}
+
+/// A small leaf with one of everything, for the checker's tests.
+priv fn sample() -> Vec<u8> fails { Fault } {
+    let page = blank(4096, 0)
+    let scratch = blank(4096, 0)
+    init_leaf(mut page, b"ab", upto(b"ad"))?
+    for key in [own(b"abc"), own(b"abcdefg"), own(b"abcdefh"), own(b"ac"), own(b"acxx")] {
+        assert insert(mut page, mut scratch, key, .Here(b"value"))? is .Done
+    }
+    assert remove(mut page, b"abcdefg")? is .Done
+    check_node(page)?
+    page
+}
+
+test "the checker names each kind of damage" {
+    let good = sample()?
+    let h = Node.open(good)?.h
+    assert h.count == 4 && h.prefix == 1 && h.dead == 13
+
+    let p = good.clone()
+    p[KIND_AT] = 3
+    assert (try check_node(p)) is .Err(.BadHeader)
+    p = good.clone()
+    p.put_u32_le(CELLS_AT, 5000)
+    assert (try check_node(p)) is .Err(.BadHeader)
+    p = good.clone()
+    p.put_u16_le(COUNT_AT, 60000)
+    assert (try check_node(p)) is .Err(.BadHeader)
+    p = good.clone()
+    p.put_u32_le(DEAD_AT, 12)
+    assert (try check_node(p)) is .Err(.BadSizes)
+    p = good.clone()
+    p[4095] = 'b'
+    assert (try check_node(p)) is .Err(.BadFences)
+    p = good.clone()
+    p.put_u16_le(PREFIX_AT, 0)
+    assert (try check_node(p)).is_err()
+    p = good.clone()
+    p[NODE_HEAD + SLOT + 7] = 'z'
+    assert (try check_node(p)) is .Err(.BadTag { at: 1 })
+    p = good.clone()
+    write_slot(mut p, 2, slot_at(good, 2) | 0xffff)
+    assert (try check_node(p)) is .Err(.BadCell { at: 2 })
+    write_slot(mut p, 2, slot_at(good, 2) & ~0xffff | 2000)
+    assert (try check_node(p)) is .Err(.BadCell { at: 2 })
+    p = good.clone()
+    write_slot(mut p, 1, slot_at(good, 0))
+    assert (try check_node(p)) is .Err(.Unsorted { at: 1 })
+    p = good.clone()
+    write_slot(mut p, 1, slot_at(good, 2))
+    write_slot(mut p, 2, slot_at(good, 1))
+    assert (try check_node(p)) is .Err(.Unsorted { at: 2 })
+    p = good.clone()
+    let last = read_cell(good, h, 3)?
+    p[last.rest_from] = 'd'
+    let tag = tag_of(p[last.rest_from..last.rest_to])
+    write_slot(mut p, 3, (tag << 16) | last.from)
+    assert (try check_node(p)) is .Err(.OutsideFences { at: 3 })
+    p = good.clone()
+    p[last.rest_from] = 'a'
+    tag = tag_of(p[last.rest_from..last.rest_to])
+    write_slot(mut p, 3, (tag << 16) | last.from)
+    assert (try check_node(p)) is .Err(.OutsideFences { at: 3 })
+    p = good.clone()
+    let first = read_cell(good, h, 0)?
+    p.put_u16_le(last.from, 5 + (first.to - first.from + 1).to_u16())
+    assert (try check_node(p)) is .Err(.Overlap { .. })
+    p = good.clone()
+    p.put_u16_le(last.from, 0x8005)
+    assert (try check_node(p)) is .Err(.BadCell { at: 3 })
+    p = good.clone()
+    p[FIRST_CHILD_AT] = 1
+    assert (try check_node(p)) is .Err(.BadHeader)
+    assert (try check_node(good[..4000])) is .Err(.BadLength { len: 4000 })
+}
+
+test "a prefix shorter than what the fences share is caught" {
+    let page = blank(4096, 0)
+    init_leaf(mut page, b"ab", upto(b"cd"))?
+    check_node(page)?
+    page[4094] = 'a'
+    page.put_u64_le(UPPER_AT, tag_of(b"ad"))
+    assert (try check_node(page)) is .Err(.BadFences)
+}
+
+test "a cell over the size limit is caught even where it would fit" {
+    let page = blank(4096, 0)
+    init_leaf(mut page, [], .None)?
+    let h = Node.open(page)?.h
+    let big = blank(max_cell(4096), 0)
+    add_cell(mut page, mut h, 0, whole(b"k"), .Value(.Here(big)))
+    assert (try check_node(page)) is .Err(.CellTooBig { at: 0 })
+}
+
+test "asking for a cell that isn't there, or the wrong kind of page, is an error" {
+    let leaf = sample()?
+    let n = Node.open(leaf)?
+    assert (try n.key(4)) is .Err(.NoCell { at: 4 })
+    assert (try n.value(std.u64.MAX)) is .Err(.NoCell { .. })
+    assert (try n.child(0)) is .Err(.WrongKind) && (try n.route(b"abc")) is .Err(.WrongKind)
+    let scratch = blank(4096, 0)
+    let right = blank(4096, 0)
+    assert (try insert_child(mut leaf, mut scratch, b"abd", 1)) is .Err(.WrongKind)
+    assert (try split_branch(mut leaf, mut right, mut scratch, b"abd")) is .Err(.WrongKind)
+    let branch = blank(4096, 0)
+    init_branch(mut branch, [], .None, 7)?
+    assert (try Node.open(branch)?.value(0)) is .Err(.WrongKind)
+    assert (try insert(mut branch, mut scratch, b"a", .Here(b""))) is .Err(.WrongKind)
+    assert (try replace(mut branch, mut scratch, b"a", .Here(b""))) is .Err(.WrongKind)
+    assert (try split_leaf(mut branch, mut right, mut scratch, b"a", .Here(b""))) is .Err(.WrongKind)
+}
+
+test "a split won't move a cell that doesn't belong between the new fences" {
+    let scratch = blank(4096, 0)
+    let right = blank(4096, 0)
+    let page = blank(4096, 0)
+    init_leaf(mut page, b"aaaaa", .None)?
+    for key in [b"aaaaa1", b"aaaaa2", b"aaaaa3", b"aaaaa4"] {
+        assert insert(mut page, mut scratch, key, .Here(b"value"))? is .Done
+    }
+    // Cut the first key down to "a", then change its second byte, both behind the page's back.
+    let cut_short = page.clone()
+    write_slot(mut cut_short, 0, slot_at(page, 0) & ~(0xffff << 16) | (1 << 16))
+    assert (try split_leaf(mut cut_short, mut right, mut scratch, b"aaaaa25", .Here(b"")))
+        is .Err(.OutsideFences { at: 0 })
+    let changed = page.clone()
+    changed[read_cell(page, Node.open(page)?.h, 0)?.rest_from + 1] = 'b'
+    assert (try split_leaf(mut changed, mut right, mut scratch, b"aaaaa25", .Here(b"")))
+        is .Err(.OutsideFences { at: 0 })
+    assert split_leaf(mut page, mut right, mut scratch, b"aaaaa25", .Here(b""))? is .Done
+}
+
+test "a page that claims more unused bytes than it has is caught before anything is written" {
+    let scratch = blank(4096, 0)
+    let page = filled(4096, [], .None, 0, 2, b"twenty bytes of data")?
+    page.put_u32_le(DEAD_AT, 2000)
+    let before = page.clone()
+    let key = blank(8, 0)
+    assert (try replace(mut page, mut scratch, key, .Here(blank(500, 1)))) is .Err(.BadSizes)
+    assert page == before
+    key[7] = 1
+    assert (try insert(mut page, mut scratch, key, .Here(blank(500, 1)))) is .Err(.BadSizes)
+    assert page == before
+    assert (try check_node(page)) is .Err(.BadSizes)
+}
+
+test "a change that would count more unused bytes than there can be is caught before anything is written" {
+    let scratch = blank(4096, 0)
+    let page = blank(4096, 0)
+    init_leaf(mut page, [], .None)?
+    for key in [b"a", b"b", b"c"] { assert insert(mut page, mut scratch, key, .Here(b"value"))? is .Done }
+    let h = Node.open(page)?.h
+    page.put_u32_le(DEAD_AT, (h.cells_end - h.cells_from).to_u32())
+    let before = page.clone()
+    assert (try remove(mut page, b"a")) is .Err(.BadSizes) && page == before
+    assert (try replace(mut page, mut scratch, b"a", .Here(b""))) is .Err(.BadSizes) && page == before
+    assert (try replace(mut page, mut scratch, b"a", .Here(b"longer value"))) is .Err(.BadSizes) && page == before
+}
+
+test "a split counts the new size of a value that's growing" {
+    let scratch = blank(4096, 0)
+    let right = blank(4096, 0)
+    let page = blank(4096, 0)
+    let longest = max_key(4096)
+    // By the old sizes the best cut is before `x`. That leaves too little room beside a separator this
+    // long, so only a cut that counts the new size works.
+    let b = Vec.filled<u8>(longest, 'b')
+    let x = b.clone()
+    x[longest - 1] = 'x'
+    init_leaf(mut page, [], upto(Vec.filled<u8>(longest, 'z')))?
+    assert insert(mut page, mut scratch, b"a", .Here(blank(742, 0)))? is .Done
+    assert insert(mut page, mut scratch, b, .Here(b""))? is .Done
+    assert insert(mut page, mut scratch, x, .Here(blank(492, 0)))? is .Done
+    assert insert(mut page, mut scratch, b"d", .Here(blank(989, 0)))? is .Done
+    assert insert(mut page, mut scratch, b"e", .Here(blank(219, 0)))? is .Done
+    assert insert(mut page, mut scratch, b"t", .Here(b""))? is .Done
+    let grown = blank(max_cell(4096) - SLOT - 3, 7)
+    assert replace(mut page, mut scratch, b"t", .Here(grown))? is .Full
+    assert split_leaf(mut page, mut right, mut scratch, b"t", .Here(grown))? is .Done
+    assert replace(mut right, mut scratch, b"t", .Here(grown))? is .Done
+    check_node(page)?
+    check_node(right)?
+}
+
+test "a branch won't take its own lower fence as a separator" {
+    let scratch = blank(4096, 0)
+    let right = blank(4096, 0)
+    for lower in [own(b"m"), own([])] {
+        let page = blank(4096, 0)
+        init_branch(mut page, lower, .None, 1)?
+        assert insert_child(mut page, mut scratch, b"n", 2)? is .Done
+        let before = page.clone()
+        assert insert_child(mut page, mut scratch, lower, 3)? is .Exists
+        assert split_branch(mut page, mut right, mut scratch, lower)? is .Exists
+        assert page == before && Node.open(page)?.route(lower)? == .Some(0)
+        let h = Node.open(page)?.h
+        add_cell(mut page, mut h, 0, whole(lower), .Child(3))
+        assert (try check_node(page)) is .Err(.OutsideFences { at: 0 })
+    }
+}
+
+/// A page that starts out sound and is then damaged a little, or was never one at all.
+priv fn damaged_page(mut t: std.Tape, size: u64) -> Vec<u8> fails { Fault } {
+    let r = std.rand.seeded(t.pick(1 << 32))
+    let page = blank(size, 0)
+    let scratch = blank(size, 0)
+    let leaf = t.pick(2) == 0
+    let kind = t.pick(8)
+    if kind == 0 {
+        for i in store.PAGE_HEAD..size { page[i] = r.below(256).to_u8() }
+        if t.pick(4) != 0 {
+            page[KIND_AT] = if leaf { 1 } else { 2 }
+            page[OPEN_AT] = t.pick(2).to_u8()
+            page.put_u16_le(ZERO_AT, 0)
+            page.put_u16_le(COUNT_AT, t.pick(200).to_u16())
+            page.put_u16_le(PREFIX_AT, t.pick(20).to_u16())
+            page.put_u16_le(LOWER_AT, t.pick(20).to_u16())
+            page.put_u16_le(UPPER_AT, t.pick(20).to_u16())
+            page.put_u32_le(CELLS_AT, (1700 + t.pick(size - 1700)).to_u32())
+            page.put_u32_le(DEAD_AT, t.pick(100).to_u32())
+        }
+        return page
+    }
+    let fenced = t.pick(3) != 0
+    let lower: Vec<u8> = if fenced { own(b"tenant/0041") } else { [] }
+    let upper: Option<[u8]> = if fenced { upto(b"tenant/0043") } else { .None }
+    if leaf { init_leaf(mut page, lower, upper)? } else { init_branch(mut page, lower, upper, 3)? }
+    let keys = [Keys.SharedStart, .Mixed][t.pick(2)]
+    for _ in 0..t.pick(120) {
+        let key = some_key(mut r, size, keys)
+        if r.below(5) == 0 { let _ = remove(mut page, key)? }
+        else if leaf { let _ = insert(mut page, mut scratch, key, some_value(mut r, size, key).value())? }
+        else { let _ = insert_child(mut page, mut scratch, key, r.next())? }
+    }
+    check_node(page)?
+    let n = Node.open(page)?
+    let slots = std.num.max(n.count(), 1) * SLOT
+    let cells_from = std.num.min(n.h.cells_from, size - 1)
+    for _ in 0..t.pick(6) {
+        let at = match t.pick(4) {
+            0 => store.PAGE_HEAD + t.pick(NODE_HEAD - store.PAGE_HEAD)
+            1 => NODE_HEAD + t.pick(slots)
+            2 => cells_from + t.pick(size - cells_from)
+            _ => size - 1 - t.pick(24)
+        }
+        page[at] = match t.pick(3) { 0 => t.pick(256).to_u8(), 1 => page[at] ^ (1u8 << t.pick(8).to_u8()), _ => [0u8, 255][t.pick(2)] }
+    }
+    page
+}
+
+priv fn key_in(page: [u8], pick: u64) -> Vec<u8> fails { Fault } {
+    let n = Node.open(page)?
+    n.key(pick % std.num.max(n.count(), 1))?.to_vec()
+}
+
+priv fn some_key_of(mut t: std.Tape, page: [u8]) -> Vec<u8> {
+    let r = std.rand.seeded(t.pick(1 << 32))
+    if t.pick(2) == 0 {
+        // One that's there, or nearly: these get deepest into a damaged page.
+        let there = (try key_in(page, t.pick(200))).ok() ?? []
+        if t.pick(3) == 0 { there.push(t.pick(256).to_u8()) }
+        return there
+    }
+    some_key(mut r, page.len(), .Mixed)
+}
+
+/// After a change: a fault or a refusal left the page alone, and a sound page stays sound and never faults.
+priv fn judge(before: Vec<u8>, after: Vec<u8>, how: Result<Change, Fault>) {
+    let sound = (try check_node(before)).is_ok()
+    assert before[..store.PAGE_HEAD] == after[..store.PAGE_HEAD]
+    match how {
+        .Ok(.Done) => assert !sound || (try check_node(after)).is_ok()
+        .Ok(_) => assert before == after
+        .Err(fault) => assert before == after && (!sound || fault is .WrongKind)
+    }
+}
+
+priv fn read_everything(page: [u8], key: [u8]) fails { Fault } {
+    let n = Node.open(page)?
+    let _ = n.lower().len() + n.room()
+    if n.upper() is .Some(k) { let _ = k.to_vec() }
+    let _ = n.holds(key)
+    let _ = try n.find(key)
+    let _ = try n.route(key)
+    let _ = try n.child(0)
+    for i in 0..n.count() + 1 {
+        if (try n.key(i)) is .Ok(k) { let _ = k.to_vec() }
+        if (try n.value(i)) is .Ok(v) { let _ = stored(v) }
+        let _ = try n.child(i + 1)
+    }
+}
+
+priv fn use_damaged_page(mut t: std.Tape) fails { Fault } {
+    let size: u64 = if t.pick(8) == 0 { 8192 } else { 4096 }
+    let page = damaged_page(mut t, size)?
+    let key = some_key_of(mut t, page)
+    let r = std.rand.seeded(t.pick(1 << 32))
+    let value = some_value(mut r, size, key[..std.num.min(key.len(), max_key(size))])
+    let scratch = blank(size, 0x33)
+    let right = blank(size, 0x44)
+    let _ = try check_node(page)
+    let _ = try read_everything(page, key)
+
+    let p = page.clone()
+    let how = try insert(mut p, mut scratch, key, value.value())
+    judge(page, p, how)
+    p = page.clone()
+    how = try insert_child(mut p, mut scratch, key, 9)
+    judge(page, p, how)
+    p = page.clone()
+    how = try replace(mut p, mut scratch, key, value.value())
+    judge(page, p, how)
+    p = page.clone()
+    how = try remove(mut p, key)
+    judge(page, p, how)
+    p = page.clone()
+    let done = try compact(mut p, mut scratch)
+    how = if done is .Err(fault) { .Err(fault) } else { .Ok(.Done) }
+    judge(page, p, how)
+
+    p = page.clone()
+    how = try split_leaf(mut p, mut right, mut scratch, key, value.value())
+    judge(page, p, how)
+    if (try merge(mut p, right, mut scratch)) is .Ok(true) { let _ = try check_node(p) }
+    p = page.clone()
+    how = try split_branch(mut p, mut right, mut scratch, key)
+    judge(page, p, how)
+    let other = damaged_page(mut t, size)?
+    let q = page.clone()
+    let merged = try merge(mut q, other, mut scratch)
+    if !(merged is .Ok(true)) { assert q == page }
+    q = page.clone()
+    let _ = try merge(mut q, right, mut scratch)
+    q = p.clone()
+    let _ = try merge(mut q, right, mut scratch)
+}
+
+test "no damage to a page can cause a trap, and a fault changes nothing" (seed: u64, mut t: std.Tape) {
+    use_damaged_page(mut t)?
+}
+
+test "nor in many thousands of tries" (seed: u64) {
+    verify.property(seed: seed * 1_000_000, trials: 2500) { mut t =>
+        try { use_damaged_page(mut t)? } catch { _ => assert false }
+        true
+    }
+}
+
+test "a page of the wrong length is refused by everything" {
+    let scratch = blank(8192, 0)
+    for len in [0u64, 1, 39, 40, 80, 4095, 4097, 5000] {
+        let p = blank(len, 1)
+        assert (try check_node(p)) is .Err(.BadLength { .. })
+        assert (try insert(mut p, mut scratch, b"k", .Here(b""))) is .Err(.BadLength { .. })
+        assert (try replace(mut p, mut scratch, b"k", .Here(b""))) is .Err(.BadLength { .. })
+        assert (try remove(mut p, b"k")) is .Err(.BadLength { .. })
+        assert (try compact(mut p, mut scratch)) is .Err(.BadLength { .. })
+        assert (try init_branch(mut p, b"", .None, 0)) is .Err(.BadLength { .. })
+    }
+}

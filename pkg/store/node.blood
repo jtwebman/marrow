@@ -1,0 +1,824 @@
+/// The inside of a B+tree page: sorted keys between two fences. Nothing here touches files or locks,
+/// and no page contents, however damaged, can cause a trap.
+///
+/// After the 40 bytes that belong to `page.blood`:
+///
+///   40 u16 number of cells       48 u32 where the cells start
+///   42 u16 length of the prefix  52 u32 unused bytes between cells
+///   44 u8  1 leaf, 2 branch      56 u64 tag of the lower fence
+///   45 u8  1 if open above       64 u64 tag of the upper fence
+///   46 u16 zero                  72 u64 first child (branch), or zero
+///   80     slots, in key order; free space; cells; the fences, up to the end of the page
+///
+/// Every key a page may hold starts with what its two fences share, the prefix. It's stored once, as
+/// the start of the lower fence. The upper fence and the cells hold only what follows it, the rest.
+///
+/// A slot is a u64: the rest's first four bytes as a big-endian number, then its length (u16), then
+/// where the cell is (u16). Without that last part it's a tag, and tags sort as the keys do unless both
+/// keys go on after the same four bytes.
+///
+/// Leaf cell: u16 length of the value, rest of the key, value. If the top bit of the length is set, the
+/// value is in overflow pages and its total length and first page are here instead.
+/// Branch cell: u64 child, rest of the key. The child holds keys from this one up to the next.
+namespace store.node
+
+pub const NODE_HEAD: u64 = 80
+
+priv const COUNT_AT: u64 = 40
+priv const PREFIX_AT: u64 = 42
+priv const KIND_AT: u64 = 44
+priv const OPEN_AT: u64 = 45
+priv const ZERO_AT: u64 = 46
+priv const CELLS_AT: u64 = 48
+priv const DEAD_AT: u64 = 52
+priv const LOWER_AT: u64 = 56
+priv const UPPER_AT: u64 = 64
+priv const FIRST_CHILD_AT: u64 = 72
+
+priv const SLOT: u64 = 8
+/// How much of a key its tag holds.
+priv const HEAD: u64 = 4
+priv const ELSEWHERE: u64 = 0x8000
+priv const ELSEWHERE_LEN: u64 = 16
+
+/// What's wrong with a page. `at` is the number of the cell.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    BadLength { len: u64 }
+    BadHeader
+    BadFences
+    BadCell { at: u64 }
+    /// The slot's copy of the key's first bytes doesn't match the cell.
+    BadTag { at: u64 }
+    CellTooBig { at: u64 }
+    Unsorted { at: u64 }
+    OutsideFences { at: u64 }
+    Overlap { at: u64 }
+    /// The cells and the unused bytes between them don't add up.
+    BadSizes
+    /// A leaf where a branch was needed, or the other way round.
+    WrongKind
+    /// Asked for a cell the page doesn't have.
+    NoCell { at: u64 }
+    /// Asked to merge pages whose fences don't meet.
+    NotNeighbours
+}
+
+/// A key as the page stores it, in two pieces.
+@derive(Copy)
+pub struct Key { pub prefix: [u8], pub rest: [u8] }
+
+@derive(Copy)
+pub enum Value {
+    Here { bytes: [u8] }
+    /// In overflow pages, starting at `page`.
+    Elsewhere { len: u64, page: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Place {
+    At { index: u64 }
+    /// Not there, but it would go before this cell.
+    Before { index: u64 }
+    /// Not between the fences: this is the wrong page for the key.
+    Outside
+}
+
+/// How a change went. Anything but `Done` left the page as it was.
+@derive(Copy, Eq, Show)
+pub enum Change { Done, Full, TooBig, Exists, Missing, Outside }
+
+/// The longest key a page of this size takes.
+///
+/// With keys up to 1/8 of the room and cells up to 1/4, a page with the longest fences still holds 3
+/// of the largest leaf cells or 5 of the largest separators. Splitting always leaves both sides with
+/// room: the bigger one is at most (room - lower fence) / 2 + one cell, which fits beside two of the
+/// longest fences as long as keys are no more than 1/6.
+pub fn max_key(page_size: u64) -> u64 requires store.is_page_size(page_size) { (page_size - NODE_HEAD) / 8 }
+
+/// The most a leaf cell may take, with its slot and its whole key.
+pub fn max_cell(page_size: u64) -> u64 requires store.is_page_size(page_size) { (page_size - NODE_HEAD) / 4 }
+
+/// Whether a value may be stored next to its key. Otherwise it must go to overflow pages.
+pub fn fits_here(page_size: u64, key_len: u64, value_len: u64) -> bool requires store.is_page_size(page_size) {
+    let most = max_cell(page_size)
+    key_len <= max_key(page_size) && value_len <= most && SLOT + 2 + key_len + value_len <= most
+}
+
+pub fn Key.len(k: Key) -> u64 { k.prefix.len() + k.rest.len() }
+
+pub fn Key.push_to(k: Key, mut out: Vec<u8>) {
+    out.push_bytes(k.prefix)
+    out.push_bytes(k.rest)
+}
+
+pub fn Key.to_vec(k: Key) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(k.len())
+    k.push_to(mut out)
+    out
+}
+
+priv fn whole(bytes: [u8]) -> Key { Key { prefix: bytes, rest: bytes[bytes.len()..] } }
+
+priv fn Key.byte(k: Key, i: u64) -> u8 {
+    let split = k.prefix.len()
+    if i < split { k.prefix[i] } else { k.rest[i - split] }
+}
+
+priv fn Key.first(k: Key, n: u64) -> Key {
+    let split = k.prefix.len()
+    if n <= split { Key { prefix: k.prefix[..n], rest: k.rest[..0] } }
+    else { Key { prefix: k.prefix, rest: k.rest[..n - split] } }
+}
+
+priv fn Key.without_first(k: Key, n: u64) -> Key {
+    let split = k.prefix.len()
+    if n <= split { Key { prefix: k.prefix[n..], rest: k.rest } }
+    else { Key { prefix: k.prefix[split..], rest: k.rest[n - split..] } }
+}
+
+priv fn shared_len(a: Key, b: Key) -> u64 {
+    let most = std.num.min(a.len(), b.len())
+    let n: u64 = 0
+    while n < most && a.byte(n) == b.byte(n) { n += 1 }
+    n
+}
+
+priv fn cmp_keys(a: Key, b: Key) -> Ordering {
+    let n = shared_len(a, b)
+    if n < a.len() && n < b.len() { a.byte(n).cmp(b.byte(n)) } else { a.len().cmp(b.len()) }
+}
+
+@inline
+priv fn tag_of(rest: [u8]) -> u64 {
+    let len = rest.len()
+    let head: u64 = 0
+    if len >= HEAD { head = std.bytes.load_u32_be(rest, 0).to_u64() } else {
+        for i in 0..len { head = head | (rest[i].to_u64() << (24 - 8 * i)) }
+    }
+    (head << 16) | std.num.min(len, 0xffff)
+}
+
+@inline
+priv fn tag_len(tag: u64) -> u64 { tag & 0xffff }
+
+@inline
+priv fn cmp_rest(a_tag: u64, a: [u8], b_tag: u64, b: [u8]) -> Ordering {
+    if a_tag >> 16 == b_tag >> 16 && a.len() > HEAD && b.len() > HEAD { std.bytes.cmp(a[HEAD..], b[HEAD..]) }
+    else { a_tag.cmp(b_tag) }
+}
+
+/// The page's header, checked far enough that slots and fences are all inside the page.
+@derive(Copy)
+priv struct Head {
+    leaf: bool
+    open_above: bool
+    count: u64
+    prefix: u64
+    cells_from: u64
+    /// Where the cells end and the fences start.
+    cells_end: u64
+    dead: u64
+    lower: u64
+    upper: u64
+}
+
+@inline
+priv fn read_head(b: [u8]) -> Head fails { Fault } {
+    let size = b.len()
+    if !store.is_page_size(size) { fail .BadLength { len: size } }
+    let kind = b[KIND_AT]
+    let open = b[OPEN_AT]
+    if (kind != 1 && kind != 2) || open > 1 || std.bytes.load_u16_le(b, ZERO_AT) != 0 { fail .BadHeader }
+    let h = Head {
+        leaf: kind == 1, open_above: open == 1
+        count: std.bytes.load_u16_le(b, COUNT_AT).to_u64()
+        prefix: std.bytes.load_u16_le(b, PREFIX_AT).to_u64()
+        cells_from: std.bytes.load_u32_le(b, CELLS_AT).to_u64()
+        cells_end: 0
+        dead: std.bytes.load_u32_le(b, DEAD_AT).to_u64()
+        lower: std.bytes.load_u64_le(b, LOWER_AT)
+        upper: std.bytes.load_u64_le(b, UPPER_AT)
+    }
+    let fences = h.prefix + tag_len(h.lower) + tag_len(h.upper)
+    if fences > size - NODE_HEAD { fail .BadHeader }
+    h.cells_end = size - fences
+    if h.slots_end() > h.cells_from || h.cells_from > h.cells_end || h.dead > h.cells_end - h.cells_from {
+        fail .BadHeader
+    }
+    h
+}
+
+priv fn write_head(mut b: [u8], h: Head) {
+    std.bytes.store_u16_le_slice(mut b, COUNT_AT, h.count.to_u16())
+    std.bytes.store_u32_le_slice(mut b, CELLS_AT, h.cells_from.to_u32())
+    std.bytes.store_u32_le_slice(mut b, DEAD_AT, h.dead.to_u32())
+}
+
+@inline
+priv fn Head.slots_end(h: Head) -> u64 { NODE_HEAD + h.count * SLOT }
+
+priv fn Head.gap(h: Head) -> u64 { h.cells_from - h.slots_end() }
+
+/// What a cell holds before the rest of its key.
+@inline
+priv fn Head.lead(h: Head) -> u64 { if h.leaf { 2 } else { 8 } }
+
+@inline
+@overflow(wrap)
+priv fn slot_at(b: [u8], i: u64) -> u64 { std.bytes.load_u64_le(b, NODE_HEAD + i * SLOT) }
+
+@derive(Copy)
+priv struct Cell { from: u64, rest_from: u64, rest_to: u64, to: u64, elsewhere: bool }
+
+priv fn Cell.size(c: Cell) -> u64 { c.to - c.from }
+
+@inline
+priv fn read_cell(b: [u8], h: Head, i: u64) -> Cell fails { Fault } {
+    if i >= h.count { fail .NoCell { at: i } }
+    let slot = slot_at(b, i)
+    let from = slot & 0xffff
+    let rest_from = from + h.lead()
+    let rest_to = rest_from + tag_len(slot >> 16)
+    if from < h.cells_from || rest_to > h.cells_end { fail .BadCell { at: i } }
+    if !h.leaf { return Cell { from, rest_from, rest_to, to: rest_to, elsewhere: false } }
+    let len = std.bytes.load_u16_le(b, from).to_u64()
+    let elsewhere = len & ELSEWHERE != 0
+    let body = len & (ELSEWHERE - 1)
+    if rest_to + body > h.cells_end || (elsewhere && body != ELSEWHERE_LEN) { fail .BadCell { at: i } }
+    Cell { from, rest_from, rest_to, to: rest_to + body, elsewhere }
+}
+
+/// A page open for reading.
+pub struct Node { priv b: [u8], priv h: Head }
+
+@inline
+pub fn Node.open(page: [u8]) -> Node fails { Fault } { Node { b: page, h: read_head(page)? } }
+
+pub fn Node.is_leaf(n: Node) -> bool { n.h.leaf }
+
+pub fn Node.count(n: Node) -> u64 { n.h.count }
+
+/// Bytes left for more cells and their slots, once the page is compacted.
+pub fn Node.room(n: Node) -> u64 { n.h.gap() + n.h.dead }
+
+priv fn Node.prefix(n: Node) -> [u8] { n.b[n.h.cells_end..n.h.cells_end + n.h.prefix] }
+
+/// The lowest key this page may hold. Empty means there's no limit.
+pub fn Node.lower(n: Node) -> [u8] {
+    let from = n.h.cells_end
+    n.b[from..from + n.h.prefix + tag_len(n.h.lower)]
+}
+
+priv fn Node.lower_rest(n: Node) -> [u8] {
+    let from = n.h.cells_end + n.h.prefix
+    n.b[from..from + tag_len(n.h.lower)]
+}
+
+priv fn Node.upper_rest(n: Node) -> [u8] { n.b[n.b.len() - tag_len(n.h.upper)..] }
+
+/// The first key this page may not hold.
+pub fn Node.upper(n: Node) -> Option<Key> {
+    if n.h.open_above { return .None }
+    .Some(Key { prefix: n.prefix(), rest: n.upper_rest() })
+}
+
+@derive(Copy)
+priv struct Probe { rest: [u8], tag: u64 }
+
+/// The key without the page's prefix, or nothing if it isn't between the fences.
+@inline
+priv fn Node.probe(n: Node, key: [u8]) -> Option<Probe> {
+    let skip = n.h.prefix
+    if key.len() < skip || !std.bytes.eq(key[..skip], n.prefix()) { return .None }
+    let rest = key[skip..]
+    let tag = tag_of(rest)
+    if cmp_rest(n.h.lower, n.lower_rest(), tag, rest) is .Greater { return .None }
+    if !n.h.open_above && !(cmp_rest(n.h.upper, n.upper_rest(), tag, rest) is .Greater) { return .None }
+    .Some(Probe { rest, tag })
+}
+
+/// A branch's lower fence is already a separator, the one its first child starts at.
+priv fn Node.starts_at(n: Node, p: Probe) -> bool { std.bytes.eq(p.rest, n.lower_rest()) }
+
+/// Whether the key lies between the fences.
+pub fn Node.holds(n: Node, key: [u8]) -> bool { n.probe(key).is_some() }
+
+/// The first slot whose tag isn't below `tag`. Written without a branch on the comparison, because the
+/// processor can't guess it and each wrong guess costs more than the whole step.
+@inline
+@overflow(wrap)
+priv fn first_not_below(b: [u8], count: u64, tag: u64) -> u64 {
+    if count == 0 { return 0 }
+    let base: u64 = 0
+    let left = count
+    while left > 1 {
+        let half = left / 2
+        base += half * tag_below(slot_at(b, base + half - 1) >> 16, tag)
+        left -= half
+    }
+    base + tag_below(slot_at(b, base) >> 16, tag)
+}
+
+/// 1 if `a` is below `b`. Tags have 48 bits, so the difference's top bit says it.
+@inline
+@overflow(wrap)
+priv fn tag_below(a: u64, b: u64) -> u64 { (a - b) >> 63 }
+
+@inline
+priv fn Node.seek(n: Node, p: Probe) -> Place fails { Fault } {
+    let count = n.h.count
+    if p.rest.len() <= HEAD {
+        let i = first_not_below(n.b, count, p.tag)
+        return if i < count && slot_at(n.b, i) >> 16 == p.tag { .At(i) } else { .Before(i) }
+    }
+    let head = p.tag >> 16
+    let i = first_not_below(n.b, count, (head << 16) | (HEAD + 1))
+    if i == count || slot_at(n.b, i) >> 32 != head { return .Before(i) }
+    n.seek_in_cells(p, head, i)?
+}
+
+/// Looks among the keys that share the first four bytes with `p` and go on after them.
+priv fn Node.seek_in_cells(n: Node, p: Probe, head: u64, first: u64) -> Place fails { Fault } {
+    let lo = first
+    let hi = n.h.count
+    // Usually there's only one, so look there before halving what's left of the page.
+    let mid = lo
+    while lo < hi {
+        if slot_at(n.b, mid) >> 32 != head { hi = mid } else {
+            let c = read_cell(n.b, n.h, mid)?
+            if c.rest_to - c.rest_from <= HEAD { fail .Unsorted { at: mid } }
+            match std.bytes.cmp(n.b[c.rest_from + HEAD..c.rest_to], p.rest[HEAD..]) {
+                .Less => lo = mid + 1
+                .Equal => return .At(mid)
+                .Greater => hi = mid
+            }
+        }
+        mid = (lo + hi) / 2
+    }
+    .Before(lo)
+}
+
+/// Checks the fences and looks the key up.
+pub fn Node.find(n: Node, key: [u8]) -> Place fails { Fault } {
+    let .Some(p) = n.probe(key) else { return .Outside }
+    n.seek(p)?
+}
+
+/// Which child covers the key, or nothing if this is the wrong page for it.
+pub fn Node.route(n: Node, key: [u8]) -> Option<u64> fails { Fault } {
+    if n.h.leaf { fail .WrongKind }
+    match n.find(key)? { .At(i) => .Some(i + 1), .Before(i) => .Some(i), .Outside => .None }
+}
+
+/// A branch with `count` keys has `count + 1` children: child `i` holds keys below key `i`, and child
+/// `i + 1` holds that key and up.
+pub fn Node.child(n: Node, i: u64) -> u64 fails { Fault } {
+    if n.h.leaf { fail .WrongKind }
+    if i == 0 { return std.bytes.load_u64_le(n.b, FIRST_CHILD_AT) }
+    std.bytes.load_u64_le(n.b, read_cell(n.b, n.h, i - 1)?.from)
+}
+
+pub fn Node.key(n: Node, i: u64) -> Key fails { Fault } {
+    let c = read_cell(n.b, n.h, i)?
+    Key { prefix: n.prefix(), rest: n.b[c.rest_from..c.rest_to] }
+}
+
+pub fn Node.value(n: Node, i: u64) -> Value fails { Fault } {
+    if !n.h.leaf { fail .WrongKind }
+    let c = read_cell(n.b, n.h, i)?
+    if c.elsewhere {
+        let len = std.bytes.load_u64_le(n.b, c.rest_to)
+        return .Elsewhere { len, page: std.bytes.load_u64_le(n.b, c.rest_to + 8) }
+    }
+    .Here(n.b[c.rest_to..c.to])
+}
+
+/// What a cell holds besides its key.
+@derive(Copy)
+priv enum Body { Value { value: Value }, Child { page: u64 } }
+
+priv fn cell_size(rest_len: u64, body: Body) -> u64 {
+    match body {
+        .Value(.Here(bytes)) => 2 + rest_len + bytes.len()
+        .Value(.Elsewhere { .. }) => 2 + rest_len + ELSEWHERE_LEN
+        .Child(_) => 8 + rest_len
+    }
+}
+
+priv fn Node.body(n: Node, i: u64) -> Body fails { Fault } {
+    if n.h.leaf { .Value(n.value(i)?) } else { .Child(n.child(i + 1)?) }
+}
+
+priv fn copy_to(mut b: [u8], at: u64, bytes: [u8]) {
+    let _ = std.slice.copy_bytes(mut b[at..at + bytes.len()], bytes)
+}
+
+priv fn write_value(mut b: [u8], cell_from: u64, at: u64, value: Value) {
+    match value {
+        .Here(bytes) => {
+            std.bytes.store_u16_le_slice(mut b, cell_from, bytes.len().to_u16())
+            copy_to(mut b, at, bytes)
+        }
+        .Elsewhere { len, page } => {
+            std.bytes.store_u16_le_slice(mut b, cell_from, (ELSEWHERE | ELSEWHERE_LEN).to_u16())
+            std.bytes.store_u64_le_slice(mut b, at, len)
+            std.bytes.store_u64_le_slice(mut b, at + 8, page)
+        }
+    }
+}
+
+/// Writes a cell into the gap, which must have room, and returns its slot.
+priv fn write_cell(mut b: [u8], mut h: Head, rest: Key, body: Body) -> u64 {
+    let len = rest.len()
+    let from = h.cells_from - cell_size(len, body)
+    let rest_from = from + h.lead()
+    copy_to(mut b, rest_from, rest.prefix)
+    copy_to(mut b, rest_from + rest.prefix.len(), rest.rest)
+    match body {
+        .Value(value) => write_value(mut b, from, rest_from + len, value)
+        .Child(page) => std.bytes.store_u64_le_slice(mut b, from, page)
+    }
+    h.cells_from = from
+    (tag_of(b[rest_from..rest_from + len]) << 16) | from
+}
+
+priv fn write_slot(mut b: [u8], i: u64, slot: u64) { std.bytes.store_u64_le_slice(mut b, NODE_HEAD + i * SLOT, slot) }
+
+/// Adds a cell in the gap, which must have room for it and its slot.
+priv fn add_cell(mut b: [u8], mut h: Head, i: u64, rest: Key, body: Body) {
+    let slot = write_cell(mut b, mut h, rest, body)
+    let at = NODE_HEAD + i * SLOT
+    std.slice.copy_within(mut b, at + SLOT, at, (h.count - i) * SLOT)
+    write_slot(mut b, i, slot)
+    h.count += 1
+    write_head(mut b, h)
+}
+
+/// Starts an empty page between two fences, leaving the store's own bytes alone.
+priv fn begin(mut b: [u8], leaf: bool, lower: Key, upper: Option<Key>, first_child: u64) -> Head fails { Fault } {
+    let size = b.len()
+    if !store.is_page_size(size) { fail .BadLength { len: size } }
+    if lower.len() > max_key(size) { fail .BadFences }
+    let h = Head {
+        leaf, open_above: upper.is_none(), count: 0, prefix: 0, cells_from: 0, cells_end: 0, dead: 0, lower: 0, upper: 0
+    }
+    std.slice.fill(mut b[store.PAGE_HEAD..], 0)
+    let end = size
+    if upper is .Some(key) {
+        if key.len() > max_key(size) || !(cmp_keys(lower, key) is .Less) { fail .BadFences }
+        h.prefix = shared_len(lower, key)
+        let rest = key.without_first(h.prefix)
+        end = size - rest.len()
+        copy_to(mut b, end, rest.prefix)
+        copy_to(mut b, end + rest.prefix.len(), rest.rest)
+        h.upper = tag_of(b[end..])
+    }
+    let from = end - lower.len()
+    copy_to(mut b, from, lower.prefix)
+    copy_to(mut b, from + lower.prefix.len(), lower.rest)
+    h.lower = tag_of(b[from + h.prefix..end])
+    h.cells_from = from
+    h.cells_end = from
+    b[KIND_AT] = if leaf { 1 } else { 2 }
+    b[OPEN_AT] = if h.open_above { 1 } else { 0 }
+    std.bytes.store_u16_le_slice(mut b, PREFIX_AT, h.prefix.to_u16())
+    std.bytes.store_u64_le_slice(mut b, LOWER_AT, h.lower)
+    std.bytes.store_u64_le_slice(mut b, UPPER_AT, h.upper)
+    std.bytes.store_u64_le_slice(mut b, FIRST_CHILD_AT, first_child)
+    write_head(mut b, h)
+    h
+}
+
+/// Adds a cell after all others while a page is being rebuilt from pages that may be damaged.
+priv fn append(mut b: [u8], mut h: Head, key: Key, body: Body, at: u64) fails { Fault } {
+    if key.len() < h.prefix { fail .OutsideFences { at } }
+    let prefix = b[h.cells_end..h.cells_end + h.prefix]
+    if !(cmp_keys(key.first(h.prefix), whole(prefix)) is .Equal) { fail .OutsideFences { at } }
+    let rest = key.without_first(h.prefix)
+    if cell_size(rest.len(), body) + SLOT > h.gap() { fail .BadSizes }
+    add_cell(mut b, mut h, h.count, rest, body)
+}
+
+priv fn copy_cells(n: Node, from: u64, to: u64, mut b: [u8], mut h: Head) fails { Fault } {
+    for i in from..to { append(mut b, mut h, n.key(i)?, n.body(i)?, i)? }
+}
+
+/// Rebuilds the page in `out` with no unused bytes, leaving out cell `skip`.
+priv fn pack(n: Node, mut out: [u8], skip: u64) -> Head fails { Fault } {
+    let h = begin(mut out, n.h.leaf, whole(n.lower()), n.upper(), std.bytes.load_u64_le(n.b, FIRST_CHILD_AT))?
+    copy_cells(n, 0, std.num.min(skip, n.h.count), mut out, mut h)?
+    if skip < n.h.count { copy_cells(n, skip + 1, n.h.count, mut out, mut h)? }
+    h
+}
+
+priv fn adopt(mut page: [u8], scratch: [u8]) {
+    let size = page.len()
+    let _ = std.slice.copy_bytes(mut page[store.PAGE_HEAD..], scratch[store.PAGE_HEAD..size])
+}
+
+/// An empty leaf for keys from `lower` up to but not including `upper`.
+pub fn init_leaf(mut page: [u8], lower: [u8], upper: Option<[u8]>) fails { Fault } {
+    let _ = begin(mut page, true, whole(lower), upper.map { move x => whole(x) }, 0)?
+}
+
+/// A branch with one child for everything between the fences.
+pub fn init_branch(mut page: [u8], lower: [u8], upper: Option<[u8]>, first_child: u64) fails { Fault } {
+    let _ = begin(mut page, false, whole(lower), upper.map { move x => whole(x) }, first_child)?
+}
+
+priv fn too_big(page_size: u64, key: [u8], body: Body) -> bool {
+    key.len() > max_key(page_size) || (body is .Value(_) && SLOT + cell_size(key.len(), body) > max_cell(page_size))
+}
+
+priv fn put(mut page: [u8], mut scratch: [u8], leaf: bool, key: [u8], body: Body) -> Change fails { Fault } {
+    let n = Node.open(page)?
+    if n.h.leaf != leaf { fail .WrongKind }
+    if too_big(page.len(), key, body) { return .TooBig }
+    let .Some(p) = n.probe(key) else { return .Outside }
+    if !leaf && n.starts_at(p) { return .Exists }
+    let .Before(i) = n.seek(p)? else { return .Exists }
+    let h = n.h
+    let rest = key[h.prefix..]
+    let need = cell_size(rest.len(), body) + SLOT
+    if need <= h.gap() {
+        add_cell(mut page, mut h, i, whole(rest), body)
+        return .Done
+    }
+    if need > h.gap() + h.dead { return .Full }
+    let packed = pack(n, mut scratch[..page.len()], h.count)?
+    if need > packed.gap() { fail .BadSizes }
+    add_cell(mut scratch, mut packed, i, whole(rest), body)
+    adopt(mut page, scratch)
+    .Done
+}
+
+/// Adds a key that isn't there yet. `scratch` is any buffer as long as the page; its contents don't matter.
+pub fn insert(mut page: [u8], mut scratch: [u8], key: [u8], value: Value) -> Change fails { Fault }
+    requires scratch.len() >= page.len() {
+    put(mut page, mut scratch, true, key, .Value(value))?
+}
+
+/// Adds a separator to a branch: `child` holds keys from `key` up to the next separator.
+pub fn insert_child(mut page: [u8], mut scratch: [u8], key: [u8], child: u64) -> Change fails { Fault }
+    requires scratch.len() >= page.len() {
+    put(mut page, mut scratch, false, key, .Child(child))?
+}
+
+/// Gives a key that's there a new value.
+pub fn replace(mut page: [u8], mut scratch: [u8], key: [u8], value: Value) -> Change fails { Fault }
+    requires scratch.len() >= page.len() {
+    let n = Node.open(page)?
+    if !n.h.leaf { fail .WrongKind }
+    let body = Body.Value(value)
+    if too_big(page.len(), key, body) { return .TooBig }
+    let .Some(p) = n.probe(key) else { return .Outside }
+    let .At(i) = n.seek(p)? else { return .Missing }
+    let h = n.h
+    let rest = key[h.prefix..]
+    let old = read_cell(page, h, i)?
+    let need = cell_size(rest.len(), body)
+    if need <= old.size() {
+        h.dead += old.size() - need
+        if h.dead > h.cells_end - h.cells_from { fail .BadSizes }
+        write_value(mut page, old.from, old.rest_to, value)
+        write_head(mut page, h)
+        return .Done
+    }
+    if need <= h.gap() {
+        h.dead += old.size()
+        if h.dead > h.cells_end - h.cells_from { fail .BadSizes }
+        write_slot(mut page, i, write_cell(mut page, mut h, whole(rest), body))
+        write_head(mut page, h)
+        return .Done
+    }
+    if need > h.gap() + h.dead + old.size() { return .Full }
+    let packed = pack(n, mut scratch[..page.len()], i)?
+    if need + SLOT > packed.gap() { fail .BadSizes }
+    add_cell(mut scratch, mut packed, i, whole(rest), body)
+    adopt(mut page, scratch)
+    .Done
+}
+
+/// Takes out a key and its value, or a separator and the child that starts at it.
+pub fn remove(mut page: [u8], key: [u8]) -> Change fails { Fault } {
+    let n = Node.open(page)?
+    let .Some(p) = n.probe(key) else { return .Outside }
+    let .At(i) = n.seek(p)? else { return .Missing }
+    let h = n.h
+    let old = read_cell(page, h, i)?
+    if old.from == h.cells_from { h.cells_from = old.to } else { h.dead += old.size() }
+    if h.dead > h.cells_end - h.cells_from { fail .BadSizes }
+    let at = NODE_HEAD + i * SLOT
+    std.slice.copy_within(mut page, at, at + SLOT, (h.count - i - 1) * SLOT)
+    h.count -= 1
+    write_head(mut page, h)
+    .Done
+}
+
+/// Moves all unused bytes into the gap. Changes do this by themselves when they need to.
+pub fn compact(mut page: [u8], mut scratch: [u8]) fails { Fault } requires scratch.len() >= page.len() {
+    let n = Node.open(page)?
+    let _ = pack(n, mut scratch[..page.len()], n.h.count)?
+    adopt(mut page, scratch)
+}
+
+/// Splits a leaf so that `key` with `value`, new or replacing what's there, fits on the side that holds
+/// it. `right` becomes the new page, and its lower fence is the separator for the parent. If this
+/// fails, `right` is garbage but `page` is untouched. `Missing` means there was nothing to split.
+pub fn split_leaf(mut page: [u8], mut right: [u8], mut scratch: [u8], key: [u8], value: Value) -> Change
+    fails { Fault } requires right.len() == page.len() && scratch.len() >= page.len() {
+    let n = Node.open(page)?
+    if !n.h.leaf { fail .WrongKind }
+    if too_big(page.len(), key, .Value(value)) { return .TooBig }
+    let .Some(p) = n.probe(key) else { return .Outside }
+    let (at, is_new) = match n.seek(p)? { .At(i) => (i, false), .Before(i) => (i, true), .Outside => return .Outside }
+    let incoming = Incoming { at, is_new, size: cell_size(p.rest.len(), .Value(value)) + SLOT }
+    let items = n.h.count + (if is_new { 1 } else { 0 })
+    if items < 2 { return .Missing }
+    let new_key = Key { prefix: n.prefix(), rest: p.rest }
+
+    let cut = middle(n, incoming, items)?
+    if is_new && at == n.h.count {
+        // Keys arriving in order would otherwise leave every page half empty.
+        let separator = between(n.key(at - 1)?, new_key)
+        let fences = n.lower().len() + separator.len() - shared_len(whole(n.lower()), separator)
+        if n.live() + fences <= page.len() - NODE_HEAD { cut = items - 1 }
+    }
+    let before = if incoming.is(cut - 1) { new_key } else { n.key(incoming.cell(cut - 1))? }
+    let after = if incoming.is(cut) { new_key } else { n.key(incoming.cell(cut))? }
+    let separator = between(before, after)
+    let kept = if is_new && cut > at { cut - 1 } else { cut }
+
+    let h = begin(mut scratch[..page.len()], true, whole(n.lower()), .Some(separator), 0)?
+    copy_cells(n, 0, kept, mut scratch[..page.len()], mut h)?
+    let r = begin(mut right, true, separator, n.upper(), 0)?
+    copy_cells(n, kept, n.h.count, mut right, mut r)?
+    adopt(mut page, scratch)
+    .Done
+}
+
+/// Splits a branch so that a new separator `key` fits on the side that holds it. The middle separator
+/// moves up: it's the lower fence of `right`, and its child is `right`'s first. If this fails, `right`
+/// is garbage but `page` is untouched.
+pub fn split_branch(mut page: [u8], mut right: [u8], mut scratch: [u8], key: [u8]) -> Change
+    fails { Fault } requires right.len() == page.len() && scratch.len() >= page.len() {
+    let n = Node.open(page)?
+    if n.h.leaf { fail .WrongKind }
+    if key.len() > max_key(page.len()) { return .TooBig }
+    let .Some(p) = n.probe(key) else { return .Outside }
+    if n.starts_at(p) { return .Exists }
+    let .Before(at) = n.seek(p)? else { return .Exists }
+    let count = n.h.count
+    if count == 0 { return .Missing }
+    let size = cell_size(p.rest.len(), .Child(0)) + SLOT
+    let up = if at == count { count - 1 } else { middle_separator(n, at, size)? }
+    let separator = n.key(up)?
+
+    let first = std.bytes.load_u64_le(page, FIRST_CHILD_AT)
+    let h = begin(mut scratch[..page.len()], false, whole(n.lower()), .Some(separator), first)?
+    copy_cells(n, 0, up, mut scratch[..page.len()], mut h)?
+    let r = begin(mut right, false, separator, n.upper(), n.child(up + 1)?)?
+    copy_cells(n, up + 1, count, mut right, mut r)?
+    adopt(mut page, scratch)
+    .Done
+}
+
+/// A leaf's cells in key order as they'd be with the incoming one among them.
+@derive(Copy)
+priv struct Incoming { at: u64, is_new: bool, size: u64 }
+
+priv fn Incoming.is(x: Incoming, item: u64) -> bool { item == x.at }
+
+priv fn Incoming.cell(x: Incoming, item: u64) -> u64 { if x.is_new && item > x.at { item - 1 } else { item } }
+
+priv fn Incoming.size_of(x: Incoming, n: Node, item: u64) -> u64 fails { Fault } {
+    if x.is(item) && x.is_new { return x.size }
+    let there = read_cell(n.b, n.h, x.cell(item))?.size() + SLOT
+    if x.is(item) { std.num.max(x.size, there) } else { there }
+}
+
+/// Bytes taken by cells and slots.
+priv fn Node.live(n: Node) -> u64 { n.h.cells_end - n.h.cells_from - n.h.dead + n.h.count * SLOT }
+
+/// How many items go left so that the bigger side is as small as it can be.
+priv fn middle(n: Node, x: Incoming, items: u64) -> u64 fails { Fault } {
+    let total: u64 = 0
+    for i in 0..items { total += x.size_of(n, i)? }
+    let left = x.size_of(n, 0)?
+    let cut: u64 = 1
+    while cut < items - 1 {
+        let more = left + x.size_of(n, cut)?
+        if std.num.max(more, total - more) >= std.num.max(left, total - left) { break }
+        left = more
+        cut += 1
+    }
+    cut
+}
+
+priv fn middle_separator(n: Node, at: u64, size: u64) -> u64 fails { Fault } {
+    let total = size
+    for i in 0..n.h.count { total += read_cell(n.b, n.h, i)?.size() + SLOT }
+    let best: u64 = 0
+    let best_side = std.u64.MAX
+    let below: u64 = 0
+    for i in 0..n.h.count {
+        let this = read_cell(n.b, n.h, i)?.size() + SLOT
+        let left = below + (if at <= i { size } else { 0 })
+        let side = std.num.max(left, total - left - this)
+        if side < best_side {
+            best = i
+            best_side = side
+        }
+        below += this
+    }
+    best
+}
+
+/// The shortest key above `a` and not above `b`.
+priv fn between(a: Key, b: Key) -> Key { b.first(std.num.min(shared_len(a, b) + 1, b.len())) }
+
+/// Takes in everything from the page to the right, or changes nothing and says false if it doesn't fit.
+/// The parent must then drop the separator between them.
+pub fn merge(mut page: [u8], right: [u8], mut scratch: [u8]) -> bool fails { Fault }
+    requires right.len() == page.len() && scratch.len() >= page.len() {
+    let l = Node.open(page)?
+    let r = Node.open(right)?
+    if l.h.leaf != r.h.leaf { fail .WrongKind }
+    let .Some(separator) = l.upper() else { fail .NotNeighbours }
+    if !(cmp_keys(separator, whole(r.lower())) is .Equal) { fail .NotNeighbours }
+
+    let lower = whole(l.lower())
+    let prefix: u64 = 0
+    let upper_len: u64 = 0
+    if r.upper() is .Some(upper) {
+        prefix = shared_len(lower, upper)
+        upper_len = upper.len()
+    }
+    if prefix > l.h.prefix || prefix > r.h.prefix { fail .BadFences }
+    let need = l.live() + l.h.count * (l.h.prefix - prefix) + r.live() + r.h.count * (r.h.prefix - prefix)
+        + lower.len() + (if r.h.open_above { 0 } else { upper_len - prefix })
+        + (if l.h.leaf { 0 } else { SLOT + 8 + separator.len() - prefix })
+    if need > page.len() - NODE_HEAD { return false }
+
+    let first = std.bytes.load_u64_le(page, FIRST_CHILD_AT)
+    let h = begin(mut scratch[..page.len()], l.h.leaf, lower, r.upper(), first)?
+    copy_cells(l, 0, l.h.count, mut scratch[..page.len()], mut h)?
+    if !l.h.leaf { append(mut scratch[..page.len()], mut h, separator, .Child(r.child(0)?), l.h.count)? }
+    copy_cells(r, 0, r.h.count, mut scratch[..page.len()], mut h)?
+    adopt(mut page, scratch)
+    true
+}
+
+/// Checks everything there is to check about one page.
+pub fn check_node(page: [u8]) fails { Fault } {
+    let n = Node.open(page)?
+    check_fences(n)?
+    let h = n.h
+    let extents: Vec<u64> = Vec.with_capacity(h.count)
+    let used: u64 = 0
+    for i in 0..h.count {
+        let c = read_cell(page, h, i)?
+        let rest = page[c.rest_from..c.rest_to]
+        let tag = slot_at(page, i) >> 16
+        if tag_of(rest) != tag { fail .BadTag { at: i } }
+        if h.prefix + rest.len() > max_key(page.len()) { fail .CellTooBig { at: i } }
+        if h.leaf && SLOT + h.prefix + c.size() > max_cell(page.len()) { fail .CellTooBig { at: i } }
+        match cmp_rest(h.lower, n.lower_rest(), tag, rest) {
+            .Less => {}
+            .Equal => if !h.leaf { fail .OutsideFences { at: i } }
+            .Greater => fail .OutsideFences { at: i }
+        }
+        if !h.open_above && !(cmp_rest(h.upper, n.upper_rest(), tag, rest) is .Greater) { fail .OutsideFences { at: i } }
+        if i > 0 {
+            let last = n.key(i - 1)?.rest
+            if !(cmp_rest(tag_of(last), last, tag, rest) is .Less) { fail .Unsorted { at: i } }
+        }
+        extents.push((c.from << 32) | i)
+        used += c.size()
+    }
+    extents.sort()
+    let end = h.cells_from
+    for x in extents {
+        let i = x & 0xffff_ffff
+        let c = read_cell(page, h, i)?
+        if c.from < end { fail .Overlap { at: i } }
+        end = c.to
+    }
+    if used + h.dead != h.cells_end - h.cells_from { fail .BadSizes }
+}
+
+priv fn check_fences(n: Node) fails { Fault } {
+    let h = n.h
+    let most = max_key(n.b.len())
+    let lower = n.lower()
+    if lower.len() > most || tag_of(n.lower_rest()) != h.lower || tag_of(n.upper_rest()) != h.upper { fail .BadFences }
+    match n.upper() {
+        .None => if h.prefix != 0 || h.upper != 0 { fail .BadFences }
+        .Some(upper) => {
+            if upper.len() > most || !(cmp_keys(whole(lower), upper) is .Less) { fail .BadFences }
+            if shared_len(whole(lower), upper) != h.prefix { fail .BadFences }
+        }
+    }
+    if h.leaf && std.bytes.load_u64_le(n.b, FIRST_CHILD_AT) != 0 { fail .BadHeader }
+}
