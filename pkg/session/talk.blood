@@ -1,0 +1,189 @@
+namespace session
+
+/// One conversation with a database: a transaction, and the statement it's running.
+pub struct Talk {
+    pub client: run.Client
+    priv errand: desk.Errand
+    /// The query that's running, or ran last.
+    priv query: run.Kept
+    priv is_busy: bool
+    priv ending: Option<Ending>
+    /// It waits for another transaction to be done with a row.
+    priv for_row: bool
+    priv is_leaving: bool
+}
+
+/// A transaction, or a part of one, that's being ended.
+priv struct Ending {
+    how: run.Ending
+    /// The commit is in the log up to here, and is only over once that's safe.
+    end: Option<u64>
+    /// Why it's rolled back instead.
+    failed: Option<expr.Error>
+}
+
+pub enum Step {
+    /// The batch has rows. Take them out before the next step.
+    Rows
+    /// The bell will ring for it. Then step again.
+    Wait
+    /// The statement is over, and says this: "SELECT 2". The batch may still have its last rows.
+    Done { tag: str }
+    Failed { error: expr.Error }
+}
+
+pub fn Talk.new(who: desk.Who, move session: catalog.Session, most_memory: u64) -> Talk fails { expr.Error } {
+    let nothing = (try sql.parse("")).ok() ?? fail refused("XX000", "can't read nothing")
+    let query = run.Kept.new("", [], session, move nothing)
+    Talk { client: run.Client.new(session, most_memory), errand: desk.Errand.new(who), query, is_busy: false, ending: .None, for_row: false, is_leaving: false }
+}
+
+/// Whether there's more to do for the last statement.
+pub fn Talk.is_busy(t: Talk) -> bool { t.is_busy }
+
+/// Whether it waits for someone else's transaction, which may take any time.
+pub fn Talk.waits_for_row(t: Talk) -> bool { t.for_row }
+
+/// Reads a query, and returns how many statements it has. If it can't be read, the next steps tell why. `known` are the
+/// types of its parameters, as far as the client gave them. The plan of the last query is put away for when it comes
+/// again.
+pub fn Talk.ask(mut t: Talk, mut plans: run.Plans, text: str, known: [Option<types.Type>]) -> u64 requires !t.is_busy {
+    if t.query.ast.statements.len() == 1 { t.query.planned = t.client.take_plan() }
+    if t.query.is_for(text, known, t.client.session) { return t.query.ast.statements.len() }
+    if plans.take(text, known, t.client.session) is .Some(kept) {
+        plans.keep(std.mem.replace(mut t.query, kept))
+        return t.query.ast.statements.len()
+    }
+    match try sql.parse(text) {
+        .Ok(ast) => {
+            plans.keep(std.mem.replace(mut t.query, run.Kept.new(text, known, t.client.session, move ast)))
+            t.query.ast.statements.len()
+        }
+        .Err(e) => {
+            t.refuse(expr.Error { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), position: e.position })
+            0
+        }
+    }
+}
+
+/// Lets the next steps fail with this, as if a statement had. A transaction block fails with it.
+pub fn Talk.refuse(mut t: Talk, move e: expr.Error) requires !t.is_busy {
+    t.client.refuse(e)
+    t.is_busy = true
+}
+
+/// Starts statement `i` of the query. `now` is the time as a timestamptz, and `until` when its snapshot is too old, by
+/// the clock that the snapshots are cut off by.
+pub fn Talk.begin(mut t: Talk, i: u64, now: i64, until: u64) requires !t.is_busy && i < t.query.ast.statements.len() {
+    let all = t.query.ast.statements.len()
+    t.client.start(t.query.ast.statements[i].stmt, now, until, i + 1 < all)
+    if all == 1 { t.client.reuse(std.mem.take(mut t.query.planned)) }
+    t.is_busy = true
+}
+
+/// Goes on with the statement until it has something to tell or must wait. `w` may be shared with others who take turns.
+pub fn Talk.step<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut w: store.Worker, mut out: run.Batch) -> Step requires t.is_busy {
+    loop {
+        match t.errand.resume(h.desk, h.store, mut w, t.client.snapshot()) {
+            .Wait => return .Wait
+            .Not { why } => {
+                t.went_wrong(h, trouble(why))
+                continue
+            }
+            .Go => t.for_row = false
+        }
+        if t.ending is .Some(_) {
+            t.end(h, b, mut w)
+            if t.is_leaving && t.ending is .None {
+                t.is_busy = false
+                return .Done { tag: "" }
+            }
+            continue
+        }
+        match t.client.step(h.store, mut w, t.query.ast, h.numbers, mut out) {
+            .Rows => if out.rows > 0 { return .Rows }
+            .Stopped { stop } => t.stopped(h, mut w, stop)
+            .End { how } => t.ending = .Some(Ending { how, end: .None, failed: .None })
+            .Done { tag } => {
+                t.is_busy = false
+                return .Done { tag: tag.clone() }
+            }
+            .Refused { error } => {
+                t.is_busy = false
+                return .Failed { error: error.clone() }
+            }
+        }
+    }
+}
+
+priv fn Talk.stopped(mut t: Talk, h: House, mut w: store.Worker, stop: store.Stop) {
+    t.for_row = stop is .Wait { .. }
+    if t.errand.stopped(h.desk, h.store, mut w, mut t.client.txn, stop) is .Not { why } { t.went_wrong(h, trouble(why)) }
+}
+
+/// What it waited for, or needs, can't be had.
+priv fn Talk.went_wrong(mut t: Talk, h: House, move e: expr.Error) {
+    if t.for_row { h.store.stop_waiting(mut t.client.txn) }
+    t.for_row = false
+    let .Some(x) = std.mem.take(mut t.ending) else {
+        t.client.refuse(e)
+        return
+    }
+    // What can't even be rolled back is undone when the database is opened again. Nobody knows about a commit that
+    // couldn't be flushed.
+    if x.failed is .Some(_) || x.end is .Some(_) || !(x.how is .Commit) { t.client.end_failed(e) } else {
+        t.ending = .Some(Ending { how: .RollBack, end: .None, failed: .Some(e) })
+    }
+}
+
+/// Ends the transaction, or undoes a part. A commit isn't over before it's safe.
+priv fn Talk.end<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut w: store.Worker) {
+    let .Some(x) = std.mem.take(mut t.ending) else { return }
+    if x.end is .Some(end) {
+        if desk.is_safe(h.store, end) { return }
+        t.ending = .Some(x)
+        if t.errand.flush(h.desk, h.store, end) is .Not { why } { t.went_wrong(h, trouble(why)) }
+        return
+    }
+    let got: Result<Option<u64>, store.Stop> = try {
+        match x.how {
+            .Commit => h.desk.commit(h.store, b, mut w, mut t.client.txn)?
+            .RollBack => {
+                h.desk.roll_back(h.store, b, mut w, mut t.client.txn)?
+                Option<u64>.None
+            }
+            .UndoTo { last } => {
+                h.desk.undo_to(h.store, b, mut w, mut t.client.txn, last)?
+                Option<u64>.None
+            }
+        }
+    }
+    match got {
+        .Ok(.Some(end)) => t.ending = .Some(Ending { how: .Commit, end: .Some(end), failed: .None })
+        .Ok(.None) => if x.failed is .Some(e) { t.client.end_failed(e.clone()) }
+        .Err(stop) => {
+            t.ending = .Some(x)
+            t.stopped(h, mut w, stop)
+        }
+    }
+}
+
+/// Fails the running statement with `e`. False if there's none, or if it's too late because its transaction is ending
+/// already.
+pub fn Talk.cancel(mut t: Talk, h: House, move e: expr.Error) -> bool {
+    if !t.is_busy || t.ending is .Some(_) { return false }
+    t.errand.cancel(h.desk)
+    t.went_wrong(h, e)
+    true
+}
+
+/// Rolls back what isn't committed, whatever it was doing. Step until it's done, or others may wait for it for ever.
+pub fn Talk.leave(mut t: Talk, h: House) {
+    t.errand.cancel(h.desk)
+    if t.for_row { h.store.stop_waiting(mut t.client.txn) }
+    t.for_row = false
+    t.client.leave(h.store)
+    t.ending = .Some(Ending { how: .RollBack, end: .None, failed: .None })
+    t.is_busy = true
+    t.is_leaving = true
+}
