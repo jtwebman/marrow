@@ -233,7 +233,7 @@ None right now.
 - done when: the library loads and writes the same data as the server, with the same errors, and never holds all of it in memory.
 
 ### S4-1c `SET`, `SHOW` and `RESET`
-- status: todo
+- status: doing
 - deps: S4-1
 - do: one table of settings for the server, the library and the login, which now has its own short list (`pkg/front/login.blood`). `SET LOCAL`, rolling back, `options` at login, and telling clients of changes (`ParameterStatus`). Settings that drivers and tools send and that change nothing here are taken; others get `0A000`, never silence.
 - done when: random scripts with settings give the same as stock, and the settings that psycopg, node-postgres, JDBC and `pg_dump` send are taken or refused on purpose.
