@@ -69,7 +69,11 @@ pub struct Client {
     own: Option<store.Snapshot>
     reader: catalog.Reader
     target: Option<catalog.Table>
-    plan: Option<Plan>
+    /// The target was only just held, so it may have changed since the snapshot.
+    must_check: bool
+    planned: Option<Planned>
+    /// Whether the last statement ran without looking anything up in the catalog.
+    pub reused: bool
     run: Option<Run>
     change: Option<catalog.Change>
     answer: Option<Answer>
@@ -84,7 +88,7 @@ pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     let modes = Modes { keeps_snapshot: false, read_only: false }
     Client {
         session, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: modes, kept: .None, savepoints: [], cache: catalog.Cache.new(), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
-        in_batch: false, more: false, known: .None, most_memory, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, plan: .None, run: .None, change: .None, answer: .None
+        in_batch: false, more: false, known: .None, most_memory, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, must_check: false, planned: .None, reused: false, run: .None, change: .None, answer: .None
     }
 }
 
@@ -92,9 +96,9 @@ pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
 pub fn Client.state(c: Client) -> State { c.state }
 
 /// The columns of the rows, once there are some or the statement is done.
-pub fn Client.outputs(c: Client) -> Vec<Output> { if c.plan is .Some(p) { p.outputs() } else { [] } }
+pub fn Client.outputs(c: Client) -> Vec<Output> { if c.planned is .Some(p) { p.plan.outputs() } else { [] } }
 
-pub fn Client.gives_rows(c: Client) -> bool { if c.plan is .Some(p) { p.gives_rows() } else { false } }
+pub fn Client.gives_rows(c: Client) -> bool { if c.planned is .Some(p) { p.plan.gives_rows() } else { false } }
 
 /// Gets ready for a statement. `now` is the time as a timestamptz, and `until` when its snapshot is too old by the
 /// caller's clock. `more` says that others follow in the same query, which then are one transaction.
@@ -110,7 +114,8 @@ pub fn Client.start(mut c: Client, stmt: sql.Id<sql.Stmt>, now: i64, until: u64,
     c.params.clear()
     c.until = until
     c.notices.clear()
-    c.plan = .None
+    c.planned = .None
+    c.reused = false
     c.doing = .Start
 }
 
@@ -118,6 +123,15 @@ pub fn Client.start(mut c: Client, stmt: sql.Id<sql.Stmt>, now: i64, until: u64,
 pub fn Client.give(mut c: Client, move known: Vec<Option<types.Type>>, move params: Vec<types.Value>) {
     c.known = .Some(known)
     c.params = params
+}
+
+/// Offers a plan from when the same statement ran before. It's used if the tables are still the same.
+pub fn Client.reuse(mut c: Client, move planned: Option<Planned>) { c.planned = planned }
+
+/// Gives the plan back once the statement is over and its columns aren't needed any more, if it's good for another time.
+pub fn Client.take_plan(mut c: Client) -> Option<Planned> {
+    if c.planned is .Some(p) && !p.lasts { return .None }
+    std.mem.take(mut c.planned)
 }
 
 /// Fails the running statement, or the query that couldn't even be read. Then call `step`.
@@ -145,6 +159,7 @@ priv fn Client.close_work(mut c: Client, s: store.Store) {
     if std.mem.take(mut c.own) is .Some(at) { s.let_go(at) }
     c.reader = catalog.Reader.new()
     c.target = .None
+    c.must_check = false
 }
 
 /// The transaction is over.
@@ -368,25 +383,48 @@ priv fn Client.attempt(mut c: Client, s: store.Store, mut w: store.Worker, ast: 
 priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast) fails { store.Stop, expr.Error } {
     let names = names_in(ast, c.stmt)?
     c.keep_snapshot(s)
+    if c.planned is .Some(p) && p.target is .Some(t) && c.own.is_none() && s.same_tables(p.checked_at, p.checked_at) {
+        // Held before the snapshot is taken, so nothing has to be done twice.
+        if !catalog.hold(s, mut c.txn, t.id)? && c.kept is .Some(_) { c.must_check = true }
+    }
     if c.kept.is_none() && c.own.is_none() { c.own = .Some(s.snapshot(c.until)) }
     let .Some(at) = if c.kept is .Some(x) { c.kept } else { c.own } else { return }
+    if c.planned is .Some(p) && s.same_tables(p.checked_at, at.at) {
+        c.reused = true
+        return c.run_plan(ast)?
+    }
     if names.target is .Some(id) && c.target.is_none() {
         let t = c.reader.find(s, mut w, store.View { at, txn: c.txn.id }, c.session, ast, id, mut c.cache)?
         check_target(ast, c.stmt, t)?
-        if !catalog.hold(s, mut c.txn, t)? {
-            if c.kept is .Some(_) { c.check_kept(s, mut w, t)? } else {
-                c.look_again(s)
-                return
-            }
+        if !catalog.hold(s, mut c.txn, t.id)? { c.must_check = true }
+        if c.must_check {
+            // This can stop, so only what comes after it may say that it's done.
+            if c.kept is .Some(_) { c.check_kept(s, mut w, t)? } else { c.look_again(s) }
+            c.must_check = false
+            if c.kept is .None { return }
         }
         c.target = .Some(t)
     }
     let source: Option<catalog.Table> = if names.source is .Some(id) { .Some(c.reader.find(s, mut w, store.View { at, txn: c.txn.id }, c.session, ast, id, mut c.cache)?) } else { .None }
+    let (target, read) = (stamped(c.target), stamped(source))
+    let still_good = if c.planned is .Some(p) { p.target == target && p.source == read } else { false }
+    if still_good && std.mem.take(mut c.planned) is .Some(p) {
+        c.planned = .Some(Planned { checked_at: std.num.max(p.checked_at, at.at), lasts: !c.txn.has_changed_tables(), ..p })
+        return c.run_plan(ast)?
+    }
     let p = plan(ast, c.stmt, c.target, source, if c.known is .Some(known) { expr.Params.of(known) } else { expr.Params.none() }, c.session.env)?
+    c.planned = .Some(Planned { plan: p, target, source: read, checked_at: at.at, lasts: !c.txn.has_changed_tables() && !goes_by_clock(ast) })
+    c.run_plan(ast)?
+}
+
+priv fn Client.run_plan(mut c: Client, ast: sql.Ast) fails { expr.Error } {
+    c.must_check = false
+    let .Some(planned) = std.mem.take(mut c.planned) else { return }
+    let p = planned.plan
     if c.modes.read_only && !(p is .Query(_)) { fail refused("25006", "cannot execute ${word_for(ast.stmt(c.stmt))} in a read-only transaction") }
     for message in p.warnings() { c.warn("22023", message) }
     c.run = .Some(Run.new(p, With { params: c.params.clone(), env: c.session.env.clone(), most_memory: c.most_memory })?)
-    c.plan = .Some(p)
+    c.planned = .Some(planned)
     c.doing = .Run
 }
 
@@ -403,7 +441,8 @@ priv fn Client.check_kept(c: Client, s: store.Store, mut w: store.Worker, t: cat
 }
 
 priv fn Client.go_on(mut c: Client, s: store.Store, mut w: store.Worker, numbers: RowNumbers, mut out: Batch) -> Option<Reply> {
-    let .Some(p) = c.plan else { return .None }
+    let .Some(planned) = c.planned else { return .None }
+    let p = planned.plan
     let .Some(run) = std.mem.take(mut c.run) else { return .None }
     let .Some(at) = if c.kept is .Some(_) { c.kept } else { c.own } else { return .None }
     let sight = Sight { at, is_kept: c.kept.is_some(), until: c.until }

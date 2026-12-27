@@ -24,7 +24,9 @@ priv struct Talk {
     hands: Hands
     /// It did some of others' work, and there may be more to it.
     owes: bool
-    ast: sql.Ast
+    /// The query that's running, or ran last.
+    query: run.Kept
+    plans: run.Plans
     doing: Doing
     batch: run.Batch
     tag: str
@@ -49,8 +51,9 @@ pub fn Db.connect(db: Db) -> Connection from { db } fails { expr.Error } {
     let .Some(slot) = db.taken.with({ mut t => take_slot(mut t) }) else { fail refused("53300", "too many connections: the limit is ${db.options.most_connections}") }
     let session = catalog.Session.new("marrow", "marrow", types.Env.new(0, types.Zone.utc()))
     let talk = Talk {
-        slot, client: run.Client.new(session, (db.options.memory_mb << 20) / 4), worker: store.Worker.new(db.store.page_size(), 16)
-        errand: desk.Errand.new(desk.Who { at: 0, id: slot }), hands: Hands.new(), owes: false, ast: sql.parse("") ?? fail refused("XX000", "can't read nothing")
+        slot, client: run.Client.new(session.clone(), (db.options.memory_mb << 20) / 4), worker: store.Worker.new(db.store.page_size(), 16)
+        errand: desk.Errand.new(desk.Who { at: 0, id: slot }), hands: Hands.new(), owes: false, plans: run.Plans.new(2, db.seed)
+        query: run.Kept.new("", [], session, sql.parse("") ?? fail refused("XX000", "can't read nothing"))
         doing: .Nothing, batch: run.Batch.new(), tag: ""
     }
     Connection { db, talk }
@@ -114,9 +117,9 @@ pub fn Connection.cancel(mut c: Connection) needs { std.sys.Fs, std.sys.Clock } 
 
 priv fn Talk.run(mut c: Talk, db: Db, script: str) -> Vec<Rows> needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
     c.cancel(db)
-    c.read(db, script)?
+    c.read(db, script, [])?
     let out: Vec<Rows> = []
-    for i in 0..c.ast.statements.len() {
+    for i in 0..c.query.ast.statements.len() {
         c.begin(i)
         out.push(c.collect(db)?)
     }
@@ -131,17 +134,18 @@ priv fn Talk.collect(mut c: Talk, db: Db) -> Rows needs { std.sys.Fs, std.sys.Cl
 
 priv fn Talk.start(mut c: Talk, db: Db, query: str, params: [types.Value]) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
     c.cancel(db)
-    c.read(db, query)?
-    if c.ast.statements.len() > 1 { fail c.fail_query(db, refused("42601", "cannot insert multiple commands into a prepared statement")) }
-    if c.ast.statements.is_empty() {
+    let known: Vec<Option<types.Type>> = []
+    for p in params { known.push(p.type_of()) }
+    c.read(db, query, known)?
+    if c.query.ast.statements.len() > 1 { fail c.fail_query(db, refused("42601", "cannot insert multiple commands into a prepared statement")) }
+    if c.query.ast.statements.is_empty() {
         c.doing = .Over
         c.tag = ""
         return
     }
     c.begin(0)
-    let known: Vec<Option<types.Type>> = []
-    for p in params { known.push(p.type_of()) }
     c.client.give(known, params.to_vec())
+    c.client.reuse(std.mem.take(mut c.query.planned))
 }
 
 priv fn Talk.fetch(mut c: Talk, db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
@@ -159,10 +163,16 @@ priv fn Talk.cancel(mut c: Talk, db: Db) needs { std.sys.Fs, std.sys.Clock } {
     c.settle(db)
 }
 
-priv fn Talk.read(mut c: Talk, db: Db, query: str) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
-    let got = try sql.parse(query)
-    match got {
-        .Ok(ast) => c.ast = ast.clone()
+/// Gets a query ready, and puts the last one away for when it comes again.
+priv fn Talk.read(mut c: Talk, db: Db, query: str, known: [Option<types.Type>]) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    if c.query.ast.statements.len() == 1 { c.query.planned = c.client.take_plan() }
+    if c.query.is_for(query, known, c.client.session) { return }
+    if c.plans.take(query, known, c.client.session) is .Some(kept) {
+        c.plans.keep(std.mem.replace(mut c.query, kept))
+        return
+    }
+    match try sql.parse(query) {
+        .Ok(ast) => c.plans.keep(std.mem.replace(mut c.query, run.Kept.new(query, known, c.client.session, move ast)))
         .Err(e) => fail c.fail_query(db, expr.Error { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), position: e.position })
     }
 }
@@ -179,13 +189,13 @@ priv fn Talk.fail_query(mut c: Talk, db: Db, e: expr.Error) -> expr.Error needs 
 priv fn Talk.begin(mut c: Talk, i: u64) needs { std.sys.Clock } {
     c.doing = .Begun { statement: i }
     c.tag = ""
-    c.client.start(c.ast.statements[i].stmt, now_micros(), std.u64.MAX, i + 1 < c.ast.statements.len())
+    c.client.start(c.query.ast.statements[i].stmt, now_micros(), std.u64.MAX, i + 1 < c.query.ast.statements.len())
 }
 
 /// True if `batch` has rows.
 priv fn Talk.step(mut c: Talk, db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
     loop {
-        match c.client.step(db.store, mut c.worker, c.ast, db.numbers, mut c.batch) {
+        match c.client.step(db.store, mut c.worker, c.query.ast, db.numbers, mut c.batch) {
             .Rows => if c.batch.rows > 0 { return true }
             .Stopped { stop } => if c.clear(db, stop) is .Some(e) { c.client.refuse(e.clone()) }
             .End { how } => if c.end(db, how) is .Some(e) { c.client.end_failed(e.clone()) }

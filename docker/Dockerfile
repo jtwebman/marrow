@@ -11,3 +11,5 @@ RUN cd /tmp && base=https://github.com/anomalyco/blood/releases/download/v$BLOOD
 ENV PATH="/opt/blood:${PATH}"
 # For `blood test --tsan` and `--asan`.
 RUN apt-get update && apt-get install -y --no-install-recommends libclang-rt-19-dev && rm -rf /var/lib/apt/lists/*
+# For `blood profile --sample`, and to count instructions.
+RUN apt-get update && apt-get install -y --no-install-recommends linux-perf valgrind && rm -rf /var/lib/apt/lists/*
