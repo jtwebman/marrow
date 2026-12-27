@@ -214,11 +214,13 @@ priv fn fill_after_failure(t: Tree, at: u64) -> bool needs { std.sys.Fs, faultdi
     let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 2)?
     defer s.close()
     put_rows(s, mut pw, t, 0, 40)?
+    let w = Worker.new(4096, 4)
+    // More than a region, so there's one to let go of.
+    for i in 0u64..2000 { assert do_replace(s, mut w, mut pw, t, crash_key(i % 40), .Here(value_bytes(i, 600)))? }
     s.flush()?
     faultdisk.Control.arm(.Error, at, at)
     let failed = (try s.checkpoint(mut pw)).is_err()
     faultdisk.Control.disarm()
-    let w = Worker.new(4096, 4)
     // About 3 MB of log, all on pages that stay in memory.
     for i in 0u64..3500 {
         let stopped = try s.replace(mut w, t, crash_key(i % 40), .Here(value_bytes(i, 600)))
@@ -227,6 +229,37 @@ priv fn fill_after_failure(t: Tree, at: u64) -> bool needs { std.sys.Fs, faultdi
     }
     let _ = try s.flush()
     failed
+}
+
+/// Each page in memory, and its last change.
+priv fn lsns(s: Store) -> Map<u64, u64> {
+    let out = Map.new<u64, u64>()
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    for at in 0..frames.len() {
+        let (page, lsn) = frames[at].body.with { mut b => (b.page, b.lsn) }
+        if page != NO_PAGE && !is_map_page(page) { out.insert(page, lsn) }
+    }
+    out
+}
+
+test "replay leaves every page with the LSN it had" {
+    provide { std.sys.MemFs } {
+        let was = pages_before_closing()?
+        let OpenStore { store: s, writer: _ } = open_store(TREE_PATH, MIN_FRAMES, 2)?
+        defer s.close()
+        let now = lsns(s)
+        assert was.len() > 5 && now.len() == was.len()
+        for page in was.keys_view() { assert was.lookup(page) == now.lookup(page) }
+    }
+}
+
+priv fn pages_before_closing() -> Map<u64, u64> needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+    defer s.close()
+    let t = s.create_tree(7)?
+    put_rows(s, mut pw, t, 0, 150)?
+    s.flush()?
+    lsns(s)
 }
 
 // ---- threads and a power cut ----
@@ -370,15 +403,10 @@ test "the power goes out while threads change a tree and checkpoints run, and ev
 
 /// Cuts the log again and again while others change pages, and checks what a checkpoint starting there would find.
 priv fn cutter(s: Store, mut pw: PageWriter, working: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } fails { Error } {
-    let frames: [Frame] = s.pager.cache.frames.view_linear()
     let fine = true
     while working.load(.Acquire) > 0 {
-        let from = s.wal.log.cut()
-        for at in 0..frames.len() {
-            // Changed before the cut, so the checkpoint must write it.
-            let missed = frames[at].body.with { mut b => b.lsn < from && b.changed_from is .Some(first) && first >= from }
-            if missed { fine = false }
-        }
+        let _ = s.wal.log.cut()
+        if !marks_hold(s) { fine = false }
         match try s.write_some(mut pw, std.u64.MAX) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
     }
     fine
@@ -416,5 +444,48 @@ priv fn churn(s: Store, t: Tree, seed: u64, me: u64) needs { std.sys.Fs, std.tas
             loop { match try s.remove(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } }
             loop { match try s.tidy(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } }
         } else { loop { match try s.insert(mut w, t, key, .Here(shared_value(i, i))) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } } }
+    }
+}
+
+/// Every list of used pages holds only pages whose record is already safe.
+priv fn list_checker(s: Store, mut pw: PageWriter, working: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } fails { Error } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let fine = true
+    while working.load(.Acquire) > 0 {
+        let (from, pages) = s.begin_checkpoint()?
+        let safe = s.wal.log.flushed()
+        for at in 0..frames.len() {
+            // Nothing changes these pages after the record that adds them.
+            let lost = frames[at].body.with { mut b => b.state is .Ready && !is_map_page(b.page) && (if pages.has(b.page) { b.lsn >= safe } else { b.lsn < from }) }
+            if lost { fine = false }
+        }
+        match try s.write_some(mut pw, std.u64.MAX) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+    }
+    fine
+}
+
+priv fn add_trees(s: Store, count: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let waits: u64 = 0
+    for i in 0..count { loop { match try s.create_tree(i.to_u32()) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } } }
+}
+
+test "a page counts as used from the very moment its record enters the log" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, 4 * MIN_FRAMES, 1)?
+        defer s.close()
+        let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+        let working = std.sync.Atomic.new<u64>(2)
+        let done = std.tasks.par_map_dynamic([2u64, 0, 1], 1, { job =>
+            if job == 2 {
+                let .Some(given) = hand_over.with({ mut o => std.mem.take(mut o) }) else { return false }
+                let mine = given
+                return (try list_checker(s, mut mine, working)) is .Ok(true)
+            }
+            let got: Option<()> = try add_trees(s, 20_000)
+            let _ = working.fetch_sub(1, .AcqRel)
+            got.is_some()
+        })
+        let _ = std.sync.Mutex.into_inner(move hand_over)
+        for ok in done { assert ok }
     }
 }
