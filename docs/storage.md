@@ -61,7 +61,7 @@ One writer thread does every write to `app.db`: checkpoints, and pages that must
 
 **Why both copies first:** if only A said N+1 and A were later damaged, we'd fall back to B and checkpoint N, whose slots had been reused. With both written before any reuse, whichever copy survives is safe to use. If neither is valid, we say so and stop.
 
-**R8. When a page is replaced, its old slot is freed at once only if no checkpoint can point to it:** it was written after the latest freeze, and no freeze is running. Otherwise it waits for the checkpoint that no longer has it (and any backup) to finish.
+**R8. When a page is replaced, its old slot is freed at once only if no checkpoint can point to it:** it was written after the latest freeze, and no freeze is running. Otherwise it waits for the checkpoint that no longer has it (and any backup, R26) to finish.
 
 SQLite's 2010 to 2026 corruption bug was a checkpoint and a writer disagreeing about whether the log could be reused. R5, R7 and R8 are our versions of that spot, and S2-2 must break each one on purpose and see it caught.
 
@@ -216,9 +216,25 @@ The caller sets the query aside and tries the same step again when told to. Help
 
 ## Backups
 
-- Take a checkpoint, hold its slots and the log from its `B` to a chosen end `E`, then copy them while writers carry on. `E` comes after the checkpoint finishes, so no copied page is newer than it. The backup is the database at exactly `E`.
-- Each page's checksum is checked as it's copied. A damaged page stops the backup and names the table.
-- It can go down a pipe, so the file is written front to back: pages in order, then the map, the log up to `E`, the history of transactions still open, and the real header last, with a note at the front saying so. Opening it runs the normal recovery.
+A backup is what a power cut would leave behind: the last finished checkpoint, the log from its `B` up to `E`, and the history on disk that undoing needs. **`E` is how far the log was flushed when the backup started.** So it shows that moment: every commit that was confirmed before it, and nothing that couldn't have been. Opening one is ordinary recovery, which is tested far more than anything written only for backups could be.
+
+This differs from the first plan, which took a new checkpoint and chose `E` at the end. Now everything a backup needs is fixed when it starts. Nothing piles up in the log while a slow reader takes hours, starting takes no disk work, and it also works after a failed flush has stopped all writing. Make a checkpoint first to keep the log part short.
+
+- **R26. Nothing a running backup needs is reused or deleted.** The slots of its checkpoint, the log regions from `B` to `E`, and the history files with rows of transactions that weren't finished and flushed at `E`. Other checkpoints go on meanwhile, and everything else is reused as usual. A slot that only a backup needs is left out of the saved list of used slots, or a crash would lose it for good.
+- **R27. `E` is read while the list of history blocks is locked.** Otherwise a commit could be flushed in between and its old rows dropped, and the backup would have nothing to undo it with.
+- **The caller pulls.** `backup_some` hands over about a megabyte, and the store never waits for whoever reads it. A pipe that's stuck holds disk space, never a thread. Any thread can call `end_backup`; a step that was busy then fails, because what it just read may already have been reused.
+- **Every page is checked against the page map,** not only against its own checksum, so a lost or misplaced write shows too. The map is read first, and boiled down to 8 bytes for each megabyte. Then the pages are read in the order they lie in the file. If a stretch doesn't match, its pages are checked one by one, and the backup fails with the number of the damaged page. Log and history are checked as well.
+- **Memory** is counted against the budget: 4 MB, and 3 bytes for every slot. If there's too little, the backup is refused before it holds anything.
+
+### The file
+
+Front to back, so it can go down a pipe: a note where a database has its header, the pages without the gaps between them, the page map rewritten to match, the lists, the log, the history, a list of those last two with their checksums, and two sectors that say it's whole. The very last sector is the real header.
+
+- **R28. Nothing takes an unfinished backup for a database.** The note isn't a header, and the end has the total length, so one that's cut off anywhere is refused with a clear error. `create_backup_file` also gives the file its name only once all of it is flushed.
+- **It's one file, and `open_store` opens it.** The first time, it takes out the log and the history, flushes them, and only then puts the header in place. A crash before that leaves the backup as it was. From then on it's an ordinary database, so keep a copy if you need the backup again. We didn't want a separate restore program: a backup you can only open with another tool is one more thing to get wrong on a bad day.
+- **It isn't opened next to a log with other changes in it.** That log may be all that's left of a newer database.
+- **A damaged page in a backup** shows when it's read, as in any database. Damage to the lists, the log or the history shows when it's opened.
+- It has the same database ID as the original.
 
 ## Where each ACID promise is kept
 
@@ -261,7 +277,7 @@ Five models in `pkg/model` try every order of steps at small sizes: checkpoints,
 
 They also showed that flushing before every page write, as R4 used to say, isn't needed: once before the header is enough. It has to reach `B`, though, and not just the newest change on a written page. Otherwise a commit after that change is listed as committed and then lost in a crash, and nobody undoes it.
 
-They're small: two pages, up to three changes or commits and two crashes, or two big values of two pages, or one of three, plus random runs with up to five changes. They don't cover splits, backups, the memory budget, a full disk, or history files being deleted halfway. The real code still has to pass the crash harness in `pkg/faultdisk`.
+They're small: two pages, up to three changes or commits and two crashes, one backup of a checkpoint while others come and go, or two big values of two pages, or one of three, plus random runs with up to five changes. They don't cover splits, the memory budget, a full disk, or history files being deleted halfway. The real code still has to pass the crash harness in `pkg/faultdisk`.
 
 ## Still open
 

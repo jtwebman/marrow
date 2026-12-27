@@ -19,6 +19,9 @@ priv enum Break {
     HeaderBeforeLog,
     CountPagesSinceStart,
     ForgetPagesBeforeStart,
+    ReuseHeldSlots,
+    ReleaseHeldLog,
+    EndBackupAtStart,
 }
 
 @derive(Copy, Eq, Hash)
@@ -29,10 +32,14 @@ priv enum Cell { Empty, Page { page: u8, lsn: u8 } }
 priv struct Slot { disk: Cell, seen: Cell, queued: bool }
 
 @derive(Copy, Eq, Hash)
-priv enum Use { Free, Live { fresh: bool }, Waiting { frozen: bool } }
+priv enum Use { Free, Live { fresh: bool }, Waiting { frozen: bool }, Held }
 
 @derive(Copy, Eq, Hash)
 priv struct Checkpoint { number: u8, from: u8, map: [u8; 2] }
+
+/// A backup of the checkpoint `at`, with the log up to `end`. `copied` counts its pages.
+@derive(Copy, Eq, Hash)
+priv enum Backup { NotYet, Copying { at: Checkpoint, end: u8, copied: u8 }, Over, Wrong }
 
 @derive(Copy, Eq, Hash)
 priv enum Head { Torn, Whole { at: Checkpoint, write: u8 } }
@@ -73,6 +80,7 @@ priv struct Db {
     /// The newest LSN written since the checkpoint started. Only kept for the breaks that count it.
     since_start: u8,
     crashes: u8,
+    backup: Backup,
 }
 
 @derive(Copy, Eq)
@@ -92,11 +100,14 @@ priv enum Act {
     FlushFails { a: After, b: After },
     PowerCut { log_end: u8, a: After, b: After },
     Kill,
+    StartBackup,
+    CopyPage,
+    GiveUpBackup,
 }
 
 /// `log_first` flushes the log before each page is written, instead of once before the header.
 @derive(Copy)
-priv struct Model { broken: Break, changes: u8, checkpoints: u8, crashes: u8, log_first: bool = false }
+priv struct Model { broken: Break, changes: u8, checkpoints: u8, crashes: u8, log_first: bool = false, backups: bool = false }
 
 priv fn head_after(h: HeadCopy, how: After) -> Option<Head> {
     if !h.queued { return if how is .Old { .Some(h.disk) } else { .None } }
@@ -140,16 +151,29 @@ priv fn freeze_uses(mut s: Db) {
     for i in 0..SLOTS {
         s.uses[i] = match s.uses[i] {
             .Free => .Free,
+            .Held => .Held,
             .Live { .. } => .Live { fresh: false },
             .Waiting { .. } => .Waiting { frozen: true },
         }
     }
 }
 
-priv fn release(mut s: Db) {
+priv fn release(m: Model, mut s: Db) {
     for i in 0..SLOTS {
-        if s.uses[i] is .Waiting { frozen: true } { s.uses[i] = .Free }
+        let held = s.backup is .Copying { at, .. } && (at.map[0] == i || at.map[1] == i) && !(m.broken is .ReuseHeldSlots)
+        if s.uses[i] is .Waiting { frozen: true } { s.uses[i] = if held { .Held } else { .Free } }
     }
+}
+
+priv fn let_go(mut s: Db) { for i in 0..SLOTS { if s.uses[i] is .Held { s.uses[i] = .Free } } }
+
+/// Whether replaying the log from `at` to `end` over this copy of `page` gives the page as it was at `end`.
+priv fn is_good_copy(m: Model, s: Db, at: Checkpoint, end: u8, page: u8) -> bool {
+    if m.broken is .ReleaseHeldLog && s.log_from > at.from && at.from < end { return false }
+    let .Page { page: found, lsn } = s.slots[at.map[page]].seen else { return false }
+    if found != page || lsn > end { return false }
+    for i in lsn..end { if s.log[i] == page && i < at.from { return false } }
+    true
 }
 
 priv fn flush_all(mut s: Db) {
@@ -216,10 +240,11 @@ priv fn reopen(m: Model, mut s: Db, log_end: u8) -> bool {
     for i in 0..SLOTS { if s.uses[i] is .Free { s.slots[i] = Slot { disk: .Empty, seen: .Empty, queued: false } } }
     s.phase = .Opened
     if m.broken is .TrustHeaderOnOpen {
-        release(mut s)
+        release(m, mut s)
         s.phase = .Idle
     }
     s.crashes += 1
+    if s.backup is .Copying { .. } { s.backup = .Over }
     true
 }
 
@@ -313,7 +338,7 @@ priv fn step(m: Model, was: Db, a: Act) -> Option<Db> {
             match s.phase {
                 .OpenedOneWritten => s.phase = .OpenedOneFlushed,
                 .OpenedBothWritten => {
-                    release(mut s)
+                    release(m, mut s)
                     s.phase = .Idle
                 },
                 .Frozen { from, map, saved } => {
@@ -323,13 +348,13 @@ priv fn step(m: Model, was: Db, a: Act) -> Option<Db> {
                 },
                 .OneWritten { next } => {
                     if m.broken is .ReuseAfterOneHeader {
-                        release(mut s)
+                        release(m, mut s)
                         s.log_from = next.from
                     }
                     s.phase = .OneFlushed { next }
                 },
                 .BothWritten { next } => {
-                    release(mut s)
+                    release(m, mut s)
                     s.log_from = next.from
                     s.phase = .Idle
                 },
@@ -361,6 +386,21 @@ priv fn step(m: Model, was: Db, a: Act) -> Option<Db> {
             let end = s.end
             if !reopen(m, mut s, end) { return .None }
         },
+        .StartBackup => {
+            if !m.backups || !(s.backup is .NotYet) || !(s.phase is .Idle) { return .None }
+            let .Some((_, at)) = newest(s.heads[0].seen, s.heads[1].seen) else { return .None }
+            s.backup = .Copying { at, end: if m.broken is .EndBackupAtStart { at.from } else { s.flushed }, copied: 0 }
+        },
+        .CopyPage => {
+            let .Copying { at, end, copied } = s.backup else { return .None }
+            s.backup = if !is_good_copy(m, s, at, end, copied) { .Wrong } else if copied + 1 == PAGES { .Over } else { .Copying { at, end, copied: copied + 1 } }
+            if !(s.backup is .Copying { .. }) { let_go(mut s) }
+        },
+        .GiveUpBackup => {
+            if !(s.backup is .Copying { .. }) { return .None }
+            s.backup = .Over
+            let_go(mut s)
+        },
     }
     .Some(s)
 }
@@ -368,6 +408,7 @@ priv fn step(m: Model, was: Db, a: Act) -> Option<Db> {
 priv const AFTERS: [After; 3] = [.Old, .New, .Torn]
 
 priv fn check(s: Db, mut broken: Vec<verify.FailureId>) {
+    if s.backup is .Wrong { broken.push(verify.FailureId.invariant("backup", .Custom("one-moment"))) }
     if !opens_from(s, s.heads[0].seen, s.heads[1].seen, false, s.end) {
         broken.push(verify.FailureId.invariant("open", .Custom("after-kill")))
     }
@@ -402,7 +443,7 @@ impl verify.Model<Db, Act> for Model {
             lsn: [0, 0], changed_at: [0, 0], map: [0, 1],
             slots: [empty, empty, empty, empty, empty, empty],
             uses: [.Free, .Free, .Free, .Free, .Free, .Free],
-            heads: [head, head], first_head: 0, phase: .Idle, since_start: 0, crashes: 0,
+            heads: [head, head], first_head: 0, phase: .Idle, since_start: 0, crashes: 0, backup: .NotYet,
         }
         for p in 0..PAGES {
             let cell: Cell = .Page { page: p, lsn: 0 }
@@ -413,7 +454,7 @@ impl verify.Model<Db, Act> for Model {
     }
 
     fn actions(m: Self, s: Db, mut out: Vec<Act>) {
-        let all: Vec<Act> = [.FlushLog, .Start, .Freeze, .SaveMap, .WriteHead, .Flush, .Kill]
+        let all: Vec<Act> = [.FlushLog, .Start, .Freeze, .SaveMap, .WriteHead, .Flush, .Kill, .StartBackup, .CopyPage, .GiveUpBackup]
         for page in 0..PAGES {
             all.push(.Change { page })
             all.push(.MarkChanged { page })
@@ -448,6 +489,9 @@ impl verify.Named<Act> for Model {
             .FlushFails { .. } => "flush fails",
             .PowerCut { log_end, .. } => "power cut, log kept to $log_end",
             .Kill => "kill",
+            .StartBackup => "start backup",
+            .CopyPage => "copy page to backup",
+            .GiveUpBackup => "give up backup",
         }
     }
 }
@@ -468,6 +512,11 @@ test "pages written before a checkpoint started need no counting" {
     explore(Model { broken: .CountPagesSinceStart, changes: 3, checkpoints: 2, crashes: 2 }, 5_000_000).assert_proved()
 }
 
+test "a backup shows one moment, whatever checkpoints come and go while it's made" {
+    explore(Model { broken: .Nothing, changes: 4, checkpoints: 3, crashes: 0, backups: true }, 8_000_000).assert_proved()
+    explore(Model { broken: .Nothing, changes: 3, checkpoints: 2, crashes: 1, backups: true }, 8_000_000).assert_proved()
+}
+
 test "breaking any checkpoint rule is caught" {
     let rules: Vec<(str, Break)> = [
         ("R4 write the header before the log", .HeaderBeforeLog),
@@ -486,6 +535,12 @@ test "breaking any checkpoint rule is caught" {
     }
     let mixed = Model { broken: .MixedMap, changes: 4, checkpoints: 1, crashes: 0 }
     let early = Model { broken: .WriteBeforeLog, changes: 3, checkpoints: 2, crashes: 2, log_first: true }
+    let backups: Vec<(str, Break)> = [
+        ("R26 reuse a backup's slots", .ReuseHeldSlots)
+        ("R26 let a backup's log go", .ReleaseHeldLog)
+        ("end a backup before its checkpoint did", .EndBackupAtStart)
+    ]
+    for rule in backups { verdicts.push(verify.breaks(rule.0, explore(Model { broken: rule.1, changes: 3, checkpoints: 3, crashes: 0, backups: true }, 5_000_000), .{})) }
     verdicts.push(verify.breaks("write a page before its log, and check nothing later", explore(early, 5_000_000), .{}))
     verdicts.push(verify.breaks("R5 save a mixed map", explore(mixed, 5_000_000), .{}))
     verify.assert_all_break(verdicts)
