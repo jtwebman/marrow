@@ -423,7 +423,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, Leaver, Portals, Promises, Copies }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, Leaver, Portals, Promises, Copies, Limits }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -563,6 +563,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Random { odds } => story(f, mut t, seed, odds)?
         .Refusals => refusals(f, mut t)?
         .Cancels => cancels(f, mut t)?
+        .Limits => limits(f, mut t)?
         .Unsupported => unsupported(f, mut t)?
         .Garbage { seed } => garbage(f, mut t, seed)?
         .SlowClient => slow_client(f, mut t)?
@@ -676,6 +677,62 @@ priv fn cancels(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.
     let c = visitor(mut t, f, 0, ME)?
     std.test.assert_eq("undone", t.answer(f, mut c, "update t set b = b + 1 where a in (1, 2) returning b")?.rows == ["101", "101"], true)
     hang_up(c.fd)
+}
+
+/// What `c` hears by itself until `ms` milliseconds after `from`, if it says nothing.
+priv fn Town.wait(mut t: Town, f: Front, mut c: Client, from: u64, ms: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    while std.sys.Clock.now() < from + ms * 1_000_000 { t.pass(f, mut c, 20)? }
+    c.now.codes.clone()
+}
+
+priv fn limits(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let holder = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut holder, "begin; update t set b = 0 where a = 1")?.status == 'T'
+    // Those that only stop the statement.
+    for (setting, code) in [("statement_timeout", "57014"), ("lock_timeout", "55P03")] {
+        for text in ["update t set b = 1 where a = 1", "begin; update t set b = 1 where a = 2; update t set b = 1 where a = 1"] {
+            let c = visitor(mut t, f, 0, ME)?
+            assert t.answer(f, mut c, "set $setting to 300")?.tags == ["SET"]
+            let start = std.sys.Clock.now()
+            c.ask(text)
+            std.test.assert_eq("$setting: too soon", t.wait(f, mut c, start, 280)?.len(), 0)
+            std.test.assert_eq("$setting: stopped", t.answer(f, mut c, "")?.codes == [code.clone()], true)
+            std.test.assert_eq("$setting: in time", std.sys.Clock.now() < start + 330_000_000, true)
+            assert t.answer(f, mut c, "rollback")?.status == 'I'
+            // Nothing is left of it, and nobody is stopped who does nothing.
+            t.wait(f, mut c, std.sys.Clock.now(), 700)?
+            assert t.answer(f, mut c, "select 1")?.rows == ["1"]
+            hang_up(c.fd)
+        }
+    }
+    // Those that end the connection, which leaves nothing behind.
+    let cases = [
+        ("transaction_timeout", "begin; update t set b = 5 where a = 2", "25P04")
+        ("transaction_timeout", "begin; savepoint a; update t set b = 5 where a = 2; select nope", "25P04")
+        ("idle_in_transaction_session_timeout", "begin; update t set b = 5 where a = 2", "25P03")
+        ("idle_in_transaction_session_timeout", "begin; select nope", "25P03")
+        ("idle_session_timeout", "select 1", "57P05")
+    ]
+    for (setting, text, code) in cases {
+        let c = visitor(mut t, f, 0, ME)?
+        assert t.answer(f, mut c, "set $setting to 300")?.tags == ["SET"]
+        let start = std.sys.Clock.now()
+        let _ = t.answer(f, mut c, text)?
+        std.test.assert_eq("$setting: too soon", t.wait(f, mut c, start, 280)?.len(), 0)
+        std.test.assert_eq("$setting: ended", t.wait(f, mut c, start, 350)? == [code.clone()] && c.is_over, true)
+        hang_up(c.fd)
+        std.test.assert_eq("$setting: nothing left", t.answer(f, mut holder, "update t set b = b where a = 2 returning b")?.rows == ["$EACH"], true)
+        assert t.answer(f, mut holder, "commit; begin; update t set b = 0 where a = 1")?.status == 'T'
+    }
+    // Whoever takes the place of someone with a limit has none.
+    let c = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut c, "begin")?.status == 'T'
+    assert t.wait(f, mut c, std.sys.Clock.now(), 1000)?.is_empty()
+    assert t.answer(f, mut c, "set local transaction_timeout to 100")?.status == 'T'
+    assert t.wait(f, mut c, std.sys.Clock.now(), 150)? == ["25P04"]
+    hang_up(c.fd)
+    hang_up(holder.fd)
 }
 
 priv fn unsupported(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
@@ -1210,8 +1267,7 @@ priv fn stock_answers(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, st
         ("savepoint a; set transaction read only; commit and chain; insert into h values (3)", "SAVEPOINT SET COMMIT INSERT 0 1")
         ("rollback", "ROLLBACK")
         ("set timezone to '<+02>-02'; select 1/0", "SET 22012")
-        ("set statement_timeout to 5", "0A000")
-        ("set transaction_timeout to 5", "0A000")
+        ("set statement_timeout to -1", "22023")
         ("set nope to 5", "42704")
         ("set client_encoding to latin1", "0A000")
         ("begin; set local work_mem to 1", "BEGIN 22023")
@@ -1419,6 +1475,10 @@ test "queries that are half read stay right, and let go of what they hold" {
 
 test "what was said of a prepared query holds whatever happens around it" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Promises)? }
+}
+
+test "time limits stop a statement or end the connection, in time and without a trace" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Limits)? }
 }
 
 test "a COPY waits for its data without being in the way, and undoes what it can't finish" {

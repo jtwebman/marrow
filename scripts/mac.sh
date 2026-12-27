@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 host=${MARROW_MAC:-mac}
 to=.cache/marrow-${MARROW_MAC_COPY:-check}
 run="rm -rf ~/$to && mkdir -p ~/$to && cd ~/$to && tar xf - && export PATH=\"\$HOME/.local/blood:\$PATH\" && $(printf '%q ' "$@")"
-over=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host")
+over=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=20 "$host")
 [ "${OS:-}" = Windows_NT ] && over=(wsl.exe -e "${over[@]}")
 tar c --exclude=./.git --exclude=./.blood --exclude=./build --exclude=./.claude/worktrees . |
   MSYS_NO_PATHCONV=1 "${over[@]}" "$run"

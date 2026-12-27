@@ -70,6 +70,14 @@ STORIES = {
 }
 
 
+# After any error, stock forgets the limit until the transaction is over, though it still holds a snapshot. We don't.
+KEPT = {
+    "failed after a savepoint": ["set transaction_timeout to 300", "begin", "savepoint a", "select nope", silent],
+    "back to a savepoint": ["set transaction_timeout to 600", "begin", "savepoint a", 0.4, "select nope", "rollback to a", silent],
+}
+OVER = ["E SFATAL | C25P04 | Mterminating connection due to transaction timeout", "(closed)"]
+
+
 class Client(Side):
     def until(self, end, wait=5.0):
         self.sock.settimeout(wait)
@@ -115,6 +123,30 @@ def tell(port, steps):
     return out
 
 
+def deaf(port):
+    """What a client holds is let go when its time is up, though it doesn't read. Only on our side: stock waits for it."""
+    c, other = Client(port), Client(port)
+    c.say("drop table if exists big")
+    c.say("create table big (a int primary key, b text)")
+    for i in range(20):
+        c.say("insert into big values " + ", ".join("(%d, '%s')" % (i * 100 + k, "x" * 7000) for k in range(100)))
+    c.say("set transaction_timeout to 400")
+    c.say("begin; update big set b = '' where a = 1")
+    c.sock.sendall(message("Q", z("select * from big")) * 5)
+    time.sleep(0.2)
+    other.say("set lock_timeout to 100")
+    early = other.say("update big set b = '' where a = 1")
+    time.sleep(0.5)
+    late = other.say("update big set b = '' where a = 1")
+    # The rows that were on their way, and no word about why there are no more.
+    rest = c.until("nothing")
+    fine = "55P03" in early[0] and late[0] == "C b'UPDATE 1\\x00'" and rest[-1] in ("(closed)", "(gone)") and not any(x[0] == "E" for x in rest)
+    if not fine:
+        print("a client that doesn't read:", early, late, rest[-3:])
+    other.say("drop table big")
+    return fine
+
+
 def main():
     wrong = 0
     ports = [int(p) for p in sys.argv[1:3]]
@@ -133,10 +165,16 @@ def main():
             if not same or late > 0.35:
                 wrong += 1
                 print(name, "\n  stock:", *a, "\n  ours: ", *b, "\n", sep="\n         ")
+        for name, steps in KEPT.items():
+            a, b = (x.result() for x in [pool.submit(tell, p, steps) for p in ports])
+            if a[-1][1] != ["(silence)"] or b[-1][1] != OVER:
+                wrong += 1
+                print(name, a, b, sep="\n   ")
+    wrong += not deaf(ports[1])
     for h in holders:
         # Whoever ran out of time left nothing behind.
         print(h.say("rollback"), h.say("update held set b = 7 where a = 1"), h.say("select * from held order by a"), h.say("drop table held"))
-    print("%d stories, %d differ" % (len(STORIES), wrong))
+    print("%d stories, %d differ" % (len(STORIES) + len(KEPT) + 1, wrong))
     sys.exit(1 if wrong else 0)
 
 
