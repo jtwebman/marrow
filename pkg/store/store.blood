@@ -36,7 +36,7 @@ pub enum Stop {
 /// A database's trees and their pages. Every thread shares it.
 ///
 /// Lock order: tree pages from the top down and left to right, then a frame being filled, then a shard of the cache's
-/// table, then history, a shard of the transactions or `numbers`, and the log's tail last.
+/// table, then history, `numbers` or `ids`, a shard of the transactions, and the log's tail last.
 pub linear struct Store {
     pub pager: Pager
     pub wal: Wal
@@ -44,24 +44,28 @@ pub linear struct Store {
     pub txns: Txns
     pub snapshots: Snapshots
     pub waits: Waits
+    pub locks: Locks
     priv numbers: std.sync.Mutex<Numbers>
+    priv ids: std.sync.Mutex<Ids>
 }
 
 /// A new page's number, and the frame kept for it. Pass it to `use_page` or `give_back`.
 @derive(Copy)
 pub struct NewPage { page: u64, frame: u64 }
 
-pub fn Store.new(move pager: Pager, move wal: Wal, move history: History, move txns: Txns, move pages: Bits) -> Store {
-    Store { pager: move pager, wal: move wal, history: move history, txns: move txns, snapshots: Snapshots.new(), waits: Waits.new(), numbers: std.sync.Mutex.new<Numbers>(Numbers.new(pages)) }
+pub fn Store.new(move pager: Pager, move wal: Wal, move history: History, move txns: Txns, move pages: Bits, next_id: u32) -> Store {
+    Store { pager: move pager, wal: move wal, history: move history, txns: move txns, snapshots: Snapshots.new(), waits: Waits.new(), locks: Locks.new(), numbers: std.sync.Mutex.new<Numbers>(Numbers.new(pages)), ids: std.sync.Mutex.new<Ids>(Ids.new(next_id)) }
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { pager, wal, history, txns, snapshots, waits, numbers } = move s
+    let Store { pager, wal, history, txns, snapshots, waits, locks, numbers, ids } = move s
     let _ = std.sync.Mutex.into_inner(move numbers)
+    let _ = std.sync.Mutex.into_inner(move ids)
     history.free()
     txns.free()
     snapshots.free()
     waits.free()
+    locks.free()
     wal.close()
     pager.close()
 }
@@ -85,6 +89,24 @@ pub fn Store.ready(s: Store) fails { Stop } {
 
 /// How many page numbers are in use.
 pub fn Store.pages(s: Store) -> u64 { s.numbers.with { mut n => n.count() } }
+
+/// An object number that was never used before, or nothing once all four billion are.
+pub fn Store.new_id(s: Store) -> Option<u32> fails { Stop } {
+    s.ready()?
+    s.ids.with { mut n =>
+        if n.next > std.u32.MAX - IDS_AT_ONCE { return .None }
+        if n.next == n.logged {
+            n.logged += IDS_AT_ONCE
+            let scratch: Vec<u8> = []
+            let _ = s.record(.Ids { below: n.logged }, mut scratch)
+        }
+        n.next += 1
+        .Some(n.next - 1)
+    }
+}
+
+/// Replay found that numbers below `below` may be in use.
+pub fn Store.claim_ids(s: Store, below: u32) { s.ids.with { mut n => if n.next < below { n = Ids.new(below) } } }
 
 /// Logs a change to pages whose locks the caller holds, and returns its LSN. `scratch` is any buffer; it's overwritten.
 pub fn Store.record(s: Store, r: Redo, mut scratch: Vec<u8>) -> u64 {
@@ -131,7 +153,7 @@ pub fn Store.record_new(s: Store, new: NewPage, bytes: [u8], end: u64, r: Redo) 
     let frames: [Frame] = s.pager.cache.frames.view_linear()
     let lsn = frames[new.frame].body.with { mut b =>
         s.pager.cache.fill_body(mut b, new.page, bytes, 0, .Some(end))
-        b.lsn = s.record_number(new.page, scratch)
+        b.lsn = s.record_number(new.page, r, scratch)
         b.lsn
     }
     s.pager.cache.touch(new.frame)
@@ -140,14 +162,16 @@ pub fn Store.record_new(s: Store, new: NewPage, bytes: [u8], end: u64, r: Redo) 
 
 /// The number starts to count as used at the moment the record enters the log. A checkpoint's list with the one but
 /// not the other would lose the page, or lose track of its number.
-priv fn Store.record_number(s: Store, page: u64, record: [u8]) -> u64 {
+priv fn Store.record_number(s: Store, page: u64, r: Redo, record: [u8]) -> u64 {
     s.numbers.with { mut n =>
         n.keep(page)
-        s.wal.log.append(record)
+        if r.txn() is .Some(txn) { s.txns.append(s.wal.log, r, txn, record) } else { s.wal.log.append(record) }
     }
 }
 
 /// Reads a page a step stopped for. Call it from a helper thread. Returns what it must wait for itself, if anything.
+/// If the step read with a snapshot, ask `still_holds` before believing that something is damaged: once it's cut off,
+/// whole trees may go.
 pub fn Store.fetch(s: Store, page: u64, from: u64) -> Option<Stop> needs { std.sys.Fs } fails { Error } {
     for _ in 0..4 {
         match s.pager.load(page)? {
@@ -210,7 +234,7 @@ pub fn Store.begin_checkpoint(s: Store, last: Header) -> Saved needs { std.sys.F
     let from = s.wal.log.cut()
     let txns = s.txns.to_bytes()
     let pages = s.numbers.with { mut n => n.in_use() }
-    let header = Header { replay_from: from, epoch: s.wal.log.epoch, next_txn: s.txns.next(), next_history: s.history.top_file() + 1, ..last }
+    let header = Header { replay_from: from, epoch: s.wal.log.epoch, next_txn: s.txns.next(), next_history: s.history.top_file() + 1, next_id: s.ids.with { mut n => n.logged }, ..last }
     s.wal.flush()?
     Saved { header, pages, txns }
 }

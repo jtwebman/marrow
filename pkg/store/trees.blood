@@ -1,0 +1,208 @@
+/// Making and dropping whole trees as part of a transaction.
+///
+/// A tree is freed from its last page back: the last leaf's big values, then the leaf itself, which its parent lets go
+/// of in the same step. So after a crash what's left is still a tree, and its last leaf is where to go on (R26).
+namespace store
+
+/// A new, empty tree. `id` must come from `new_id`. Undoing the transaction frees its pages.
+pub fn Store.make_tree(s: Store, mut w: Worker, mut t: Txn, id: u32) -> Tree fails { Stop } {
+    s.ready()?
+    if t.id == 0 { t.id = s.txns.begin() }
+    s.stop_waiting(mut t)
+    let new = s.reserve()?
+    let tree = Tree { id, root: new.page }
+    let .Some(at) = s.note_tree(mut w, mut t, tree, false) else {
+        s.give_back(new)
+        fail .HistoryFull
+    }
+    let _ = s.record_new(new, empty_leaf(s.page_size(), id), s.log_end(), .Make { txn: t.id, at, prev: t.last, tree })
+    t.last = .Some(at)
+    tree
+}
+
+/// Drops a tree with everything in it. Whoever has an older snapshot can still read it. Every transaction that changed
+/// it must have ended, and none may change it any more.
+pub fn Store.drop_tree(s: Store, mut w: Worker, mut t: Txn, tree: Tree) fails { Stop } {
+    s.ready()?
+    if t.id == 0 { t.id = s.txns.begin() }
+    s.stop_waiting(mut t)
+    let .Some(at) = s.note_tree(mut w, mut t, tree, true) else { fail .HistoryFull }
+    let _ = s.record(.Drop { txn: t.id, at, prev: t.last, tree }, mut w.draft.record)
+    t.last = .Some(at)
+    t.cleans = true
+    t.drops_trees = true
+}
+
+priv fn Store.note_tree(s: Store, mut w: Worker, mut t: Txn, tree: Tree, dropped: bool) -> Option<row.Past> {
+    let o = Old { txn: t.id, prev: t.last, what: .Tree { tree, dropped } }
+    w.draft.old_at = .None
+    w.draft.old.clear()
+    o.push_to(mut w.draft.old)
+    s.history.add(mut w.draft.history, mut w.draft.old, mut t.blocks)
+}
+
+// ---- freeing ----
+
+/// The end of a tree that's going away. The leaf is the root itself if there's no `parent`.
+priv struct LastLeaf { parent: Option<u64>, page: u64, values: Vec<Outside> }
+
+@derive(Copy)
+priv enum AtEnd { Gone, NotOurs, Branch { last: u64, level: u8 }, Leaf, Broken }
+
+/// Whether a tree has been freed. Its number is never used again, so its root's page tells.
+pub fn Store.is_gone(s: Store, tree: Tree) -> bool fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let at = s.pager.cache.seek(tree.root, NO_PAGE)
+    if at == NO_PAGE {
+        let .Ok(there) = try s.pager.is_on_disk(tree.root) else { fail .Damaged { tree: tree.id, page: tree.root } }
+        // Reading a page for itself is no error if it isn't there.
+        if there != .Some(false) { fail .Read { page: tree.root, from: tree.root } }
+        return true
+    }
+    let gone = frames[at].body.with { mut b => gone_from(b, tree) }
+    gone ?? fail .Again
+}
+
+/// Nothing if the page isn't settled yet.
+priv fn gone_from(b: Body, tree: Tree) -> Option<bool> {
+    if b.page != tree.root { return .None }
+    match b.state { .Ready => .Some(!b.is_of(tree)), .Freed => .Some(true), _ => .None }
+}
+
+/// Whether it's a branch or a leaf of the tree, and not one of its big values.
+priv fn Body.is_of(b: Body, tree: Tree) -> bool { is_tree_page(b.bytes) && std.bytes.load_u32_le(b.bytes, 32) == tree.id }
+
+/// Finds the last leaf and the big values in it, or nothing once the tree is gone.
+priv fn Store.last_leaf(s: Store, tree: Tree) -> Option<LastLeaf> fails { Stop } {
+    if s.is_gone(tree)? { return .None }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let out = LastLeaf { parent: .None, page: tree.root, values: [] }
+    let above: Option<u8> = .None
+    loop {
+        let at = s.pager.cache.seek(out.page, NO_PAGE)
+        if at == NO_PAGE { fail .Read { page: out.page, from: out.parent ?? out.page } }
+        match (frames[at].body.with { mut b => try look_at_end(b, out.page, tree, mut out.values) }) {
+            .Ok(.Leaf) => return .Some(out)
+            .Ok(.Branch { last, level }) => {
+                if above is .Some(a) && level >= a { fail .Damaged { tree: tree.id, page: out.page } }
+                above = .Some(level)
+                out.parent = .Some(out.page)
+                out.page = last
+            }
+            .Ok(.Gone) => fail .Again
+            .Ok(.NotOurs | .Broken) | .Err(_) => fail .Damaged { tree: tree.id, page: out.page }
+        }
+    }
+}
+
+priv fn look_at_end(b: Body, page: u64, tree: Tree, mut values: Vec<Outside>) -> AtEnd fails { node.Fault } {
+    if !b.has_page(page) { return .Gone }
+    if !b.is_of(tree) { return .NotOurs }
+    let n = node.Node.open(b.bytes)?
+    if !n.is_leaf() { return .Branch { last: n.child(n.count())?, level: level_in(b.bytes) } }
+    for i in 0..n.count() {
+        match n.value(i)? {
+            .Elsewhere { len, page: first } => values.push(Outside { len, page: first })
+            .Here(body) => {
+                let .Ok(all) = try row.outside_of(body) else { return .Broken }
+                for (_, o) in all { values.push(Outside { len: o.len, page: o.page }) }
+            }
+        }
+    }
+    .Leaf
+}
+
+/// Frees a tree that nobody can see any more, big values included. The change at `at` dropped it.
+pub fn Store.free_tree(s: Store, mut c: Cleaning, at: row.Past, tree: Tree) fails { Stop } {
+    while s.last_leaf(tree)? is .Some(end) {
+        // Nobody changes the leaf, so the count says which ones are left, also after a crash.
+        while c.done.drops.to_u64() < end.values.len() { s.free_drop(mut c, end.values[c.done.drops])? }
+        let done = Cleaned { at: .Some(at), drops: 0, pages: 0 }
+        if end.parent is .Some(parent) { s.prune(c.txn, at, tree, parent, end.page)? }
+        else { s.free_root(tree, .Clean { txn: c.txn, to: done, page: tree.root })? }
+        c.done = done
+    }
+}
+
+/// Frees a tree whose rows are all undone.
+pub fn Store.free_empty_tree(s: Store, txn: u64, at: row.Past, tree: Tree) fails { Stop } {
+    while s.last_leaf(tree)? is .Some(end) {
+        if end.values.len() > 0 { fail .Damaged { tree: tree.id, page: end.page } }
+        if end.parent is .Some(parent) { s.prune(txn, at, tree, parent, end.page)? } else { s.free_root(tree, .Free { page: tree.root })? }
+    }
+}
+
+/// Frees the last child of `parent`.
+priv fn Store.prune(s: Store, txn: u64, at: row.Past, tree: Tree, parent: u64, page: u64) fails { Stop } {
+    s.ready()?
+    if s.pager.cache.is_crowded() { fail .Memory }
+    let frame = s.pager.cache.seek(parent, NO_PAGE)
+    if frame == NO_PAGE { fail .Read { page: parent, from: parent } }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    match (frames[frame].body.with { mut a => try s.prune_in(mut a, txn, at, tree, parent, page) }) {
+        .Ok(.Done) => ()
+        .Ok(.NeedChild { page: child }) => fail .Read { page: child, from: parent }
+        .Ok(_) => fail .Again
+        .Err(_) => fail .Damaged { tree: tree.id, page: parent }
+    }
+}
+
+/// Runs with the parent `a` locked.
+priv fn Store.prune_in(s: Store, mut a: Body, txn: u64, at: row.Past, tree: Tree, parent: u64, page: u64) -> Merge fails { node.Fault } {
+    if !a.has_page(parent) { return .Changed }
+    let frame = s.pager.cache.seek(page, NO_PAGE)
+    if frame == NO_PAGE { return .NeedChild { page } }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let how = frames[frame].body.with { mut b => try s.prune_both(mut a, mut b, txn, at, tree, page) }
+    how?
+}
+
+/// Runs with the parent `a` and its last child `b` locked.
+priv fn Store.prune_both(s: Store, mut a: Body, mut b: Body, txn: u64, at: row.Past, tree: Tree, page: u64) -> Merge fails { node.Fault } {
+    if !b.has_page(page) { return .NeedChild { page } }
+    if !a.is_of(tree) || !b.is_of(tree) { fail .WrongKind }
+    if !drop_last_child(mut a.bytes, page)? { fail .BadFences }
+    let end = s.log_end()
+    s.pager.cache.will_change(mut a, end)
+    let scratch: Vec<u8> = []
+    a.lsn = s.record(.Prune { txn, at, parent: a.page, page }, mut scratch)
+    s.pager.cache.free_page(mut b, a.lsn, end)
+    .Done
+}
+
+/// A branch without any children left is an empty leaf. False if `page` isn't the last child.
+priv fn drop_last_child(mut b: Vec<u8>, page: u64) -> bool fails { node.Fault } {
+    let n = node.Node.open(b)?
+    if n.is_leaf() || !is_tree_page(b) { return false }
+    let last = n.count()
+    if n.child(last)? != page { return false }
+    if last > 0 {
+        let separator = n.key(last - 1)?.to_vec()
+        return node.remove(mut b, separator)? is .Done
+    }
+    let lower = n.lower().to_vec()
+    let has_upper = n.upper().is_some()
+    let upper: Vec<u8> = if n.upper() is .Some(k) { k.to_vec() } else { [] }
+    let tree = std.bytes.load_u32_le(b, 32)
+    if has_upper { node.init_leaf(mut b, lower, .Some(upper))? } else { node.init_leaf(mut b, lower, .None)? }
+    label_page(mut b, .Leaf, tree, 0)
+    true
+}
+
+/// Frees the only page left of a tree, and logs `why`.
+priv fn Store.free_root(s: Store, tree: Tree, why: Redo) fails { Stop } {
+    s.ready()?
+    if s.pager.cache.is_crowded() { fail .Memory }
+    let at = s.pager.cache.seek(tree.root, NO_PAGE)
+    if at == NO_PAGE { fail .Read { page: tree.root, from: tree.root } }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let scratch: Vec<u8> = []
+    let done = frames[at].body.with { mut b =>
+        if !b.has_page(tree.root) || !b.is_of(tree) { return false }
+        let end = s.log_end()
+        s.pager.cache.will_change(mut b, end)
+        s.pager.cache.free_page(mut b, s.record(why, mut scratch), end)
+        true
+    }
+    if !done { fail .Again }
+}

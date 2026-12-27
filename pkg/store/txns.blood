@@ -20,6 +20,8 @@ priv struct EndedLists {
     unseen: std.VecDeque<(u64, u64)>
     /// The same, and it left something to clean.
     to_clean: std.VecDeque<Ended>
+    /// How many are being cleaned up after right now.
+    cleaning: u64
     /// How many were forgotten since `all_seen` was worked out.
     forgotten: u64
 }
@@ -42,14 +44,14 @@ pub enum TxnState {
 }
 
 /// `end` is where the log says it ended.
-pub struct Ended { txn: u64, end: u64, committed: bool, last: Option<row.Past>, cleans: bool, blocks: Vec<u64> }
+pub struct Ended { txn: u64, end: u64, committed: bool, last: Option<row.Past>, cleans: bool, drops_trees: bool, blocks: Vec<u64> }
 
 priv const TXN_SHARDS: u64 = 16
 
 pub fn Txns.new(next: u64) -> Txns requires next > 0 {
     let shards = Vec.new_linear<std.sync.Mutex<Map<u64, TxnInfo>>>()
     for _ in 0..TXN_SHARDS { shards.push_linear(std.sync.Mutex.new<Map<u64, TxnInfo>>(Map.new<u64, TxnInfo>())) }
-    let ended = EndedLists { fresh: std.VecDeque.new<Ended>(), unseen: std.VecDeque.new<(u64, u64)>(), to_clean: std.VecDeque.new<Ended>(), forgotten: 0 }
+    let ended = EndedLists { fresh: std.VecDeque.new<Ended>(), unseen: std.VecDeque.new<(u64, u64)>(), to_clean: std.VecDeque.new<Ended>(), cleaning: 0, forgotten: 0 }
     Txns {
         next: std.sync.Atomic.new<u64>(next), starting: std.sync.Mutex.new<()>(()), all_seen: std.sync.Atomic.new<u64>(0)
         shards: move shards, ended: std.sync.Mutex.new<EndedLists>(ended)
@@ -111,10 +113,12 @@ priv fn open_at(at: Option<row.Past>) -> TxnInfo { TxnInfo { state: .Open, done:
 /// `at` and forgets commits that leave nothing to clean.
 pub fn Redo.info_after(r: Redo, was: Option<TxnInfo>, at: Option<u64>) -> Option<TxnInfo> {
     match r {
-        .Change { at: place, .. } | .Pages { at: place, .. } => .Some(open_at(.Some(place)))
+        .Change { at: place, .. } | .Pages { at: place, .. } | .Make { at: place, .. } | .Drop { at: place, .. } => .Some(open_at(.Some(place)))
         .Undo { next, .. } | .Unmade { next, .. } => .Some(open_at(next))
         .Commit { cleans, .. } => if (cleans || at.is_some()) && was is .Some(w) { .Some(TxnInfo { state: .Committed { at: at ?? 0, cleans }, ..w }) } else { .None }
         .Clean { to, .. } => .Some(TxnInfo { state: .Cleaning, done: to })
+        // The next leaf's big values are counted from the start again.
+        .Prune { at: place, .. } => was.map { move w => TxnInfo { done: Cleaned { at: .Some(place), drops: 0, pages: 0 }, ..w } }
         .End { .. } => .None
         _ => was
     }
@@ -122,7 +126,7 @@ pub fn Redo.info_after(r: Redo, was: Option<TxnInfo>, at: Option<u64>) -> Option
 
 pub fn Redo.txn(r: Redo) -> Option<u64> {
     match r {
-        .Change { txn, .. } | .Undo { txn, .. } | .Pages { txn, .. } | .Unmade { txn, .. } | .Commit { txn, .. } | .Clean { txn, .. } | .End { txn } => .Some(txn)
+        .Change { txn, .. } | .Undo { txn, .. } | .Pages { txn, .. } | .Unmade { txn, .. } | .Commit { txn, .. } | .Clean { txn, .. } | .Make { txn, .. } | .Drop { txn, .. } | .Prune { txn, .. } | .End { txn } => .Some(txn)
         _ => .None
     }
 }
@@ -180,18 +184,18 @@ pub fn Txns.load(t: Txns, b: [u8]) -> bool {
 
 pub fn Txns.add_ended(t: Txns, move e: Ended) { t.ended.with { mut l => l.fresh.push_back(e) } }
 
-/// Takes those whose end is safely on disk, which is everything before `flushed`.
+/// Goes through those whose end is safely on disk, which is everything before `flushed`. Commits are kept until everyone
+/// sees them, in the order they were added. Returns those that leave nothing to clean.
 pub fn Txns.take_ended(t: Txns, flushed: u64) -> Vec<Ended> {
     t.ended.with { mut l =>
-        let ready: Vec<Ended> = []
-        while l.fresh.front() is .Some(e) && e.end < flushed { if l.fresh.pop_front() is .Some(x) { ready.push(x) } }
-        ready
+        let done: Vec<Ended> = []
+        while l.fresh.front() is .Some(e) && e.end < flushed {
+            let .Some(x) = l.fresh.pop_front() else { break }
+            if x.committed && !x.cleans { l.unseen.push_back((x.txn, x.end)) }
+            if x.cleans { l.to_clean.push_back(x) } else { done.push(x) }
+        }
+        done
     }
-}
-
-/// Keeps a commit until everyone sees it.
-pub fn Txns.keep_unseen(t: Txns, move e: Ended) {
-    t.ended.with { mut l => if e.cleans { l.to_clean.push_back(e) } else { l.unseen.push_back((e.txn, e.end)) } }
 }
 
 /// Forgets commits that every snapshot sees, because `oldest` is at most the oldest, and that left nothing to clean.
@@ -212,10 +216,18 @@ pub fn Txns.forget_seen(t: Txns, oldest: u64) {
     if gone.len() > 0 && many { t.raise_all_seen() }
 }
 
-/// Takes the next commit to clean up after, if every snapshot sees one.
+/// Takes the next commit to clean up after, if every snapshot sees one. Follow with `cleaned`. One that dropped a tree
+/// waits until those before it are done, because they may still have something to do in that tree (R26).
 pub fn Txns.take_seen(t: Txns, oldest: u64) -> Option<Ended> {
-    t.ended.with { mut l => if l.to_clean.front() is .Some(e) && e.end < oldest { l.to_clean.pop_front() } else { .None } }
+    t.ended.with { mut l =>
+        let ready = l.to_clean.front() is .Some(e) && e.end < oldest && (!e.drops_trees || l.cleaning == 0)
+        if !ready { return .None }
+        l.cleaning += 1
+        l.to_clean.pop_front()
+    }
 }
+
+pub fn Txns.cleaned(t: Txns) { t.ended.with { mut l => l.cleaning -= 1 } }
 
 priv fn Txns.raise_all_seen(t: Txns) {
     // Every transaction before this one is in a shard by now, or was and is gone.

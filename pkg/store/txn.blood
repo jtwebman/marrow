@@ -10,11 +10,15 @@ pub struct Txn {
     /// Whether it's in the list of those that wait.
     priv waits: bool
     priv cleans: bool
+    priv drops_trees: bool
     /// The blocks of history it has something in.
     priv blocks: Vec<u64>
+    priv locks: Vec<u32>
+    /// The lock it waits to have for itself.
+    priv wants: Option<u32>
 }
 
-pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, waits: false, cleans: false, blocks: [] } }
+pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, waits: false, cleans: false, drops_trees: false, blocks: [], locks: [], wants: .None } }
 
 /// What to do to a row. The rows are settled ones, as `row` makes them.
 @derive(Copy)
@@ -282,10 +286,13 @@ pub fn Store.commit(s: Store, mut w: Worker, mut t: Txn) -> Option<u64> fails { 
     let was = std.mem.replace(mut t, Txn.new())
     if was.last.is_none() && was.blocks.is_empty() {
         if was.id != 0 { s.txns.set(was.id, .None) }
+        s.locks.let_go(was.locks, was.id, 0)
         return .None
     }
     let end = s.record(.Commit { txn: was.id, cleans: was.cleans }, mut w.draft.record)
-    s.txns.add_ended(Ended { txn: was.id, end, committed: true, last: was.last, cleans: was.cleans, blocks: was.blocks })
+    s.txns.add_ended(Ended { txn: was.id, end, committed: true, last: was.last, cleans: was.cleans, drops_trees: was.drops_trees, blocks: was.blocks })
+    // Only now, so that whoever drops a tree next is cleaned up after later than this.
+    s.locks.let_go(was.locks, was.id, end + 1)
     .Some(end)
 }
 
@@ -305,8 +312,9 @@ pub fn Store.roll_back(s: Store, mut w: Worker, mut t: Txn) fails { Stop } {
     if was.id == 0 { return }
     if was.blocks.is_empty() { s.txns.set(was.id, .None) } else {
         let end = s.record(.End { txn: was.id }, mut w.draft.record)
-        s.txns.add_ended(Ended { txn: was.id, end, committed: false, last: .None, cleans: false, blocks: was.blocks })
+        s.txns.add_ended(Ended { txn: was.id, end, committed: false, last: .None, cleans: false, drops_trees: false, blocks: was.blocks })
     }
+    s.locks.let_go(was.locks, was.id, 0)
 }
 
 priv fn Store.undo_one(s: Store, mut w: Worker, mut t: Txn, at: row.Past) fails { Stop } {
@@ -327,6 +335,10 @@ priv fn Store.undo_old(s: Store, mut w: Worker, txn: u64, at: row.Past, bytes: [
         .Row { tree, key, body, .. } => s.restore(mut w, tree, key, txn, o.prev, .Some(body))?
         .Pages { first, pages } => {
             for i in 0..pages.len() { s.free_made(pages.at(i), first, txn)? }
+            let _ = s.record(.Unmade { txn, next: o.prev }, mut w.draft.record)
+        }
+        .Tree { tree, dropped } => {
+            if !dropped { s.free_empty_tree(txn, at, tree)? }
             let _ = s.record(.Unmade { txn, next: o.prev }, mut w.draft.record)
         }
     }
@@ -388,6 +400,26 @@ priv fn Store.restore_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8]
 
 // ---- waiting ----
 
+/// Keeps others from changing the object `id`, or with `.Alone` also from holding on to it, until the transaction ends.
+/// A snapshot taken before this may show the object as it no longer is, so look again with a new one.
+pub fn Store.lock(s: Store, mut t: Txn, id: u32, how: Hold) fails { Stop } {
+    s.ready()?
+    if t.id == 0 { t.id = s.txns.begin() }
+    if t.wants != .Some(id) { s.stop_waiting(mut t) }
+    match s.locks.take(id, t.id, how, s.wal.log.flushed()) {
+        .Took => t.locks.push(id)
+        .HadIt => ()
+        .Unflushed => fail .Unflushed
+        .Held { by } => {
+            if how is .Alone { t.wants = .Some(id) }
+            fail .Wait { txn: by }
+        }
+    }
+    // Others may have lined up behind it, and now they wait for it as a holder.
+    t.wants = .None
+    s.stop_waiting(mut t)
+}
+
 /// Notes that `t` waits for `holder`, which a step stopped for, or fails if that would be a deadlock. Do the step again
 /// once `may_go` says so.
 pub fn Store.wait_for(s: Store, mut t: Txn, holder: u64) fails { Stop } {
@@ -402,10 +434,15 @@ pub fn Store.may_go(s: Store, t: Txn) -> bool {
     !(s.stands(holder) is .Open)
 }
 
-priv fn Store.stop_waiting(s: Store, mut t: Txn) {
+pub fn Store.stop_waiting(s: Store, mut t: Txn) {
     if t.waits {
         s.waits.remove(t.id)
         t.waits = false
+    }
+    if t.wants is .Some(id) {
+        s.locks.stop_wanting(id, t.id)
+        t.wants = .None
+        s.waits.look_again(t.id)
     }
 }
 
@@ -436,13 +473,22 @@ pub fn Worker.expect_old(mut w: Worker, at: row.Past, move bytes: Vec<u8>) {
 /// Cleans up after commits, one at a time. A database needs one, but may have more.
 pub struct Cleaner { priv now: Option<Cleaning> }
 
-priv struct Cleaning { priv txn: u64, priv done: Cleaned, priv blocks: Vec<u64>, priv freeing: Option<Freeing> }
+pub struct Cleaning {
+    pub txn: u64
+    pub done: Cleaned
+    priv blocks: Vec<u64>
+    priv freeing: Option<Freeing>
+    /// Whether some of its trees may be gone.
+    priv drops_trees: bool
+    /// Whether `Txns.cleaned` must hear of its end.
+    priv counted: bool
+}
 
 pub fn Cleaner.new() -> Cleaner { Cleaner { now: .None } }
 
 /// Starts where a checkpoint or the log says the cleaning was.
 pub fn Cleaner.resume(txn: u64, done: Cleaned) -> Cleaner {
-    Cleaner { now: .Some(Cleaning { txn, done, blocks: [], freeing: .None }) }
+    Cleaner { now: .Some(Cleaning { txn, done, blocks: [], freeing: .None, drops_trees: true, counted: false }) }
 }
 
 /// Lets go of the history of finished transactions, and removes what they deleted. If it stops, call it again to go on.
@@ -453,7 +499,7 @@ pub fn Store.clean(s: Store, mut w: Worker, mut c: Cleaner) fails { Stop } {
             let .Some(e) = s.txns.take_seen(s.oldest_seen()) else { return }
             let done = Cleaned { at: e.last, drops: 0, pages: 0 }
             s.txns.set(e.txn, .Some(TxnInfo { state: .Cleaning, done }))
-            c.now = .Some(Cleaning { txn: e.txn, done, blocks: e.blocks, freeing: .None })
+            c.now = .Some(Cleaning { txn: e.txn, done, blocks: e.blocks, freeing: .None, drops_trees: e.drops_trees, counted: true })
         }
         let .Some(taken) = std.mem.take(mut c.now) else { return }
         let now = taken
@@ -463,7 +509,8 @@ pub fn Store.clean(s: Store, mut w: Worker, mut c: Cleaner) fails { Stop } {
             fail stop
         }
         let end = s.record(.End { txn: now.txn }, mut w.draft.record)
-        s.txns.add_ended(Ended { txn: now.txn, end, committed: false, last: .None, cleans: false, blocks: now.blocks })
+        s.txns.add_ended(Ended { txn: now.txn, end, committed: false, last: .None, cleans: false, drops_trees: false, blocks: now.blocks })
+        if now.counted { s.txns.cleaned() }
     }
 }
 
@@ -475,12 +522,10 @@ pub fn Store.oldest_seen(s: Store) -> u64 {
 }
 
 /// Goes through the transactions that have ended.
-priv fn Store.settle_ended(s: Store) {
-    let ended = s.txns.take_ended(s.wal.log.flushed())
-    for e in ended {
-        if !e.cleans { s.history.leave(e.blocks, e.end) }
-        if e.committed { s.txns.keep_unseen(e.clone()) }
-    }
+pub fn Store.settle_ended(s: Store) {
+    let done = s.txns.take_ended(s.wal.log.flushed())
+    for e in done { s.history.leave(e.blocks, e.end) }
+    s.locks.tidy(s.wal.log.flushed())
     s.txns.forget_seen(s.oldest_seen())
 }
 
@@ -500,16 +545,20 @@ priv fn Store.clean_all(s: Store, mut w: Worker, mut c: Cleaning) fails { Stop }
 priv fn Store.clean_old(s: Store, mut w: Worker, mut c: Cleaning, at: row.Past, bytes: [u8]) -> Option<row.Past> fails { Stop } {
     let .Some(o) = Old.read(bytes, at, s.pager.file.database) else { fail .HistoryLost { at } }
     if o.txn != c.txn { fail .HistoryLost { at } }
-    if o.what is .Row { tree, key, deletes, drops, .. } {
-        // Doing this twice does no harm, but freeing a page twice would.
-        if deletes { s.remove_marker(mut w, tree, key, c.txn, at)? }
-        while c.done.drops.to_u64() < drops.len() { s.free_drop(mut w, mut c, drops.at(c.done.drops.to_u64()))? }
+    match o.what {
+        .Row { tree, key, deletes, drops, .. } => {
+            // Doing this twice does no harm, but freeing a page twice would.
+            if deletes && !(c.drops_trees && s.is_gone(tree)?) { s.remove_marker(mut w, tree, key, c.txn, at)? }
+            while c.done.drops.to_u64() < drops.len() { s.free_drop(mut c, drops.at(c.done.drops.to_u64()))? }
+        }
+        .Tree { tree, dropped } => if dropped { s.free_tree(mut c, at, tree)? }
+        .Nothing { .. } | .Pages { .. } => ()
     }
     o.prev
 }
 
 /// Frees one big value. Each page's record says how far it got (R24).
-priv fn Store.free_drop(s: Store, mut w: Worker, mut c: Cleaning, value: Outside) fails { Stop } {
+pub fn Store.free_drop(s: Store, mut c: Cleaning, value: Outside) fails { Stop } {
     let taken = std.mem.take(mut c.freeing) ?? value.freeing_from(c.done.pages)
     let f = taken
     let got = try s.free_logged(mut f, mut c)

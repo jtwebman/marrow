@@ -24,7 +24,7 @@ pub fn create_store(path: str, options: NewFile, frames: u64, random: u32) -> Op
     let made = create_file(path, NewFile { log: LogStart { from: FIRST_LSN, epoch: log.epoch }, ..options })?
     let OpenPager { pager, writer, header: _, pages, txns: _ } = open_pager(move made, frames)?
     let history = History.new(path, options.database, history_blocks(frames, options.page_size), 1)
-    OpenStore { store: Store.new(move pager, Wal.new(move log, log_writer), move history, Txns.new(1), pages), writer }
+    OpenStore { store: Store.new(move pager, Wal.new(move log, log_writer), move history, Txns.new(1), pages, FIRST_ID), writer }
 }
 
 /// How many megabytes of history to keep in memory, and so also the most workers that can change rows.
@@ -83,7 +83,7 @@ priv fn join(path: str, frames: u64, random: u32) -> Joined needs { std.sys.Fs }
     let txns = Txns.new(header.next_txn)
     let is_list = txns.load(list)
     let history = History.new(path, header.database, history_blocks(frames, header.page_size), header.next_history)
-    let s = Store.new(move pager, Wal.new(move log, log_writer), move history, move txns, pages)
+    let s = Store.new(move pager, Wal.new(move log, log_writer), move history, move txns, pages, header.next_id)
     Joined { store: move s, writer, replay, is_list }
 }
 
@@ -110,7 +110,13 @@ priv fn Store.replay_all(s: Store, mut w: PageWriter, mut replay: Replay, mut ol
                 if m.old.len() > 0 { old.push(txn, at, m.old)? }
             }
             .Undo { page, .. } => s.redo(mut w, r, lsn, page, .Change, mut m)?
-            .Pages { .. } | .Unmade { .. } | .Commit { .. } | .End { .. } => ()
+            .Pages { .. } | .Unmade { .. } | .Commit { .. } | .Drop { .. } | .End { .. } => ()
+            .Ids { below } => s.claim_ids(below)
+            .Make { tree, .. } => s.redo(mut w, r, lsn, tree.root, .Add, mut m)?
+            .Prune { parent, page, .. } => {
+                s.redo(mut w, r, lsn, parent, .Change, mut m)?
+                s.redo(mut w, r, lsn, page, .Free, mut m)?
+            }
             .Add { page, .. } => s.redo(mut w, r, lsn, page, .Add, mut m)?
             .Clean { page, .. } | .Free { page } => s.redo(mut w, r, lsn, page, .Free, mut m)?
             .Split { parent, left, right, .. } => {
@@ -144,25 +150,32 @@ priv fn Store.replay_txn(s: Store, r: Redo, txn: u64, mut old: Redone, mut top_f
     s.txns.set(txn, r.info_after(was, .None))
     match r {
         .Change { at, .. } => top_file = std.num.max(top_file, at.file)
-        .Pages { at, prev, first, pages, .. } => {
-            top_file = std.num.max(top_file, at.file)
-            let bytes: Vec<u8> = []
-            let o = Old { txn, prev, what: .Pages { first, pages } }
-            o.push_to(mut bytes)
-            seal_old(mut bytes, at, s.pager.file.database)
-            old.push(txn, at, bytes)?
-        }
+        .Pages { at, prev, first, pages, .. } => s.keep_old(Old { txn, prev, what: .Pages { first, pages } }, at, mut old, mut top_file)?
+        .Make { at, prev, tree, .. } => s.keep_old(Old { txn, prev, what: .Tree { tree, dropped: false } }, at, mut old, mut top_file)?
+        .Drop { at, prev, tree, .. } => s.keep_old(Old { txn, prev, what: .Tree { tree, dropped: true } }, at, mut old, mut top_file)?
         .Undo { .. } | .Unmade { .. } => if last is .Some(at) { let _ = old.pop(txn, at)? }
         .Commit { cleans, .. } => if !cleans { old.drop(txn) }
-        .Clean { to, .. } => {
-            // Not every step is logged, so go through the ones between. With none kept here, `last` may be further on.
-            let at = last
-            while !old.is_empty(txn) && at != to.at {
-                let .Some(here) = at else { fail .HistoryLost { file: 0, offset: 0 } }
-                at = s.previous(txn, here, s.old_version(mut old, txn, here)?)?
-            }
-        }
+        .Clean { to, .. } => s.pass_old(txn, last, to.at, mut old)?
+        .Prune { at, .. } => s.pass_old(txn, last, .Some(at), mut old)?
         _ => old.drop(txn)
+    }
+}
+
+priv fn Store.keep_old(s: Store, o: Old, at: row.Past, mut old: Redone, mut top_file: u64) needs { std.sys.Fs } fails { Error } {
+    top_file = std.num.max(top_file, at.file)
+    let bytes: Vec<u8> = []
+    o.push_to(mut bytes)
+    seal_old(mut bytes, at, s.pager.file.database)
+    old.push(o.txn, at, bytes)?
+}
+
+/// Lets go of the old versions that cleaning has passed. Not every step is logged, so this goes through the ones
+/// between. With none kept here, `from` may be further on.
+priv fn Store.pass_old(s: Store, txn: u64, from: Option<row.Past>, to: Option<row.Past>, mut old: Redone) needs { std.sys.Fs } fails { Error } {
+    let at = from
+    while !old.is_empty(txn) && at != to {
+        let .Some(here) = at else { fail .HistoryLost { file: 0, offset: 0 } }
+        at = s.previous(txn, here, s.old_version(mut old, txn, here)?)?
     }
 }
 
@@ -189,7 +202,7 @@ priv fn Store.finish_all(s: Store, mut pw: PageWriter, left: Vec<(u64, TxnInfo)>
     for (txn, info) in left {
         let tries: u64 = 0
         if info.state is .Open {
-            let t = Txn { id: txn, last: info.done.at, waits: false, cleans: false, blocks: [] }
+            let t = Txn { id: txn, last: info.done.at, ..Txn.new() }
             while (try s.roll_back(mut w, mut t)) is .Err(stop) { s.help(mut w, mut pw, stop, txn, mut old, mut tries)? }
         } else {
             let c = Cleaner.resume(txn, info.done)
@@ -243,8 +256,8 @@ priv fn Store.redo(s: Store, mut w: PageWriter, r: Redo, lsn: u64, page: u64, pa
             .NoSuchPage => {
                 if s.freed_at(page)? is .Some(freed) && freed >= lsn { return }
                 let .Add = part else { fail .ReplayFailed { at: lsn, page } }
-                let .Some(image) = r.image() else { fail .ReplayFailed { at: lsn, page } }
-                if s.pager.add_page(page, image.to_page(), lsn, lsn) is .Loaded {
+                let .Some(bytes) = r.new_page(s.page_size()) else { fail .ReplayFailed { at: lsn, page } }
+                if s.pager.add_page(page, bytes, lsn, lsn) is .Loaded {
                     s.numbers.with { mut n => n.claim(page) }
                     return
                 }
@@ -307,6 +320,12 @@ pub fn Redo.image(r: Redo) -> Option<Image> {
     }
 }
 
+/// The page that a record adds.
+priv fn Redo.new_page(r: Redo, page_size: u64) -> Option<Vec<u8>> {
+    if r is .Make { tree, .. } { return .Some(empty_leaf(page_size, tree.id)) }
+    r.image().map { move i => i.to_page() }
+}
+
 /// Changes a page that was there before the record. False if it can't be the page the record was made for.
 pub fn Redo.change(r: Redo, mut b: Vec<u8>, page: u64, mut scratch: Vec<u8>) -> bool fails { node.Fault } {
     match r {
@@ -349,6 +368,7 @@ pub fn Redo.change(r: Redo, mut b: Vec<u8>, page: u64, mut scratch: Vec<u8>) -> 
             label_page(mut b, .Branch, tree, level)
             true
         }
+        .Prune { page: child, .. } => drop_last_child(mut b, child)?
         .Shrink { image, .. } => {
             let there = image.to_page()
             if !are_related(b, there, 1) { return false }

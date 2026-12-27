@@ -1,0 +1,738 @@
+namespace store
+
+// ---- a made-up story about tables ----
+
+priv const NAMES: u64 = 5
+priv const TABLE_KEYS: u64 = 150
+
+/// What one of the open transactions did, so the story can take it back.
+priv enum Did2 {
+    Row { name: u64, key: u64, was: Option<Cell>, first: bool }
+    Table { name: u64, was: Option<Map<u64, Cell>>, first: bool }
+}
+
+/// Whoever changed a table itself. If it wasn't there before, only its name in the directory is taken.
+@derive(Copy)
+priv struct Owner { slot: u64, existed: bool }
+
+priv enum TreeEvent {
+    Make { slot: u64, name: u64 }
+    Drop { slot: u64, name: u64 }
+    Truncate { slot: u64, name: u64 }
+    Fill { slot: u64, name: u64, cells: Vec<(u64, Option<Cell>, bool)> }
+    /// Another transaction has the table, or a name that isn't there yet.
+    Taken { slot: u64, name: u64, existed: bool, alone: bool, by: Vec<u64> }
+    Mark { slot: u64 }
+    Back { slot: u64 }
+    RollBack { slot: u64 }
+    Commit { slot: u64 }
+    Flush, Checkpoint, WriteSome, Clean, Spill
+}
+
+priv struct TreeStory {
+    r: std.rand.Rng
+    tables: Map<u64, Map<u64, Cell>>
+    owners: Map<u64, Owner>
+    /// By table, which slots changed rows in it.
+    users: Map<u64, Vec<u64>>
+    rows_held: Map<(u64, u64), u64>
+    did: Vec<Vec<Did2>>
+    marks: Vec<Option<u64>>
+    commits: u64
+    most: u64
+    /// Last first.
+    plan: Vec<TreeEvent>
+}
+
+priv fn TreeStory.new(script: u64, most: u64) -> TreeStory {
+    let s = TreeStory {
+        r: std.rand.seeded(script), tables: Map.new<u64, Map<u64, Cell>>(), owners: Map.new<u64, Owner>(), users: Map.new<u64, Vec<u64>>()
+        rows_held: Map.new<(u64, u64), u64>(), did: [], marks: [], commits: 0, most, plan: []
+    }
+    s.forget_open()
+    s
+}
+
+/// What a crash or a restart does to open transactions.
+priv fn TreeStory.forget_open(mut s: TreeStory) {
+    s.tables = s.committed()
+    s.owners = Map.new<u64, Owner>()
+    s.users = Map.new<u64, Vec<u64>>()
+    s.rows_held = Map.new<(u64, u64), u64>()
+    s.did = []
+    s.marks = []
+    for _ in 0..SLOTS {
+        s.did.push([])
+        s.marks.push(.None)
+    }
+}
+
+priv fn TreeStory.turn(mut s: TreeStory) -> TreeEvent {
+    let e = if s.plan.len() > 0 { s.plan.pop() ?? .Flush } else { s.choose() }
+    s.apply(e)
+    e
+}
+
+priv fn TreeStory.choose(mut s: TreeStory) -> TreeEvent {
+    let slot = s.r.below(SLOTS)
+    let name = s.r.below(NAMES)
+    let pick = s.r.below(100)
+    if pick < 52 {
+        let is_ddl = pick >= 32
+        if s.owners.lookup(name) is .Some(o) && o.slot != slot { return .Taken { slot, name, existed: o.existed, alone: is_ddl, by: [o.slot] } }
+        let .Some(rows) = s.tables.get_cloned(name) else { return .Make { slot, name } }
+        if is_ddl {
+            let others = (s.users.get_cloned(name) ?? []).filter { x => x != slot }
+            if others.len() > 0 { return .Taken { slot, name, existed: true, alone: true, by: others } }
+            return if s.r.below(2) == 0 { .Drop { slot, name } } else { .Truncate { slot, name } }
+        }
+        return s.make_fill(slot, name, rows)
+    }
+    if pick < 56 { return .Mark { slot } }
+    if pick < 60 { return if s.marks[slot].is_some() { .Back { slot } } else { .Flush } }
+    if pick < 66 { return .RollBack { slot } }
+    if pick < 80 { return .Commit { slot } }
+    if pick < 84 { return .Checkpoint }
+    if pick < 87 { return .WriteSome }
+    if pick < 94 { return .Clean }
+    if pick < 97 { .Spill } else { .Flush }
+}
+
+priv fn TreeStory.make_fill(mut s: TreeStory, slot: u64, name: u64, rows: Map<u64, Cell>) -> TreeEvent {
+    let cells: Vec<(u64, Option<Cell>, bool)> = []
+    let used: Set<u64> = Set.new<u64>()
+    let many = if s.r.below(5) == 0 { 60 } else { 1 + s.r.below(4) }
+    let removes = s.r.below(3) == 0
+    for _ in 0..many {
+        let key = s.r.below(TABLE_KEYS)
+        if (s.rows_held.lookup((name, key)) is .Some(other) && other != slot) || !used.insert(key) { continue }
+        let was = rows.get_cloned(key)
+        let there = was.is_some()
+        if removes && !there { continue }
+        cells.push((key, if removes { .None } else { .Some(s.make_table_cell(was)) }, there))
+    }
+    .Fill { slot, name, cells }
+}
+
+priv fn TreeStory.make_table_cell(mut s: TreeStory, was: Option<Cell>) -> Cell {
+    let big: Vec<Big> = []
+    if was is .Some(w) { for b in w.big { if s.r.below(2) == 0 { big.push(b) } } }
+    if big.len() < 3 && s.r.below(8) == 0 { big.push(Big { seed: s.r.next(), len: s.r.below(s.most) }) }
+    Cell { seed: s.r.next(), len: s.r.below(700), big }
+}
+
+priv fn TreeStory.apply(mut s: TreeStory, e: TreeEvent) {
+    match e {
+        .Make { slot, name } | .Truncate { slot, name } => s.set_table(slot, name, .Some(Map.new<u64, Cell>()))
+        .Drop { slot, name } => s.set_table(slot, name, .None)
+        .Fill { slot, name, cells } => {
+            let users = s.users.get_cloned(name) ?? []
+            if !users.contains(slot) { users.push(slot) }
+            s.users.insert(name, users)
+            let rows = s.tables.get_cloned(name) ?? Map.new<u64, Cell>()
+            for (key, cell, _) in cells {
+                s.did[slot].push(.Row { name, key, was: rows.get_cloned(key), first: !s.rows_held.contains((name, key)) })
+                s.rows_held.insert((name, key), slot)
+                if cell is .Some(c) { rows.insert(key, c.clone()) } else { let _ = rows.remove(key) }
+            }
+            s.tables.insert(name, rows)
+        }
+        .Mark { slot } => s.marks[slot] = .Some(s.did[slot].len())
+        .Back { slot } => s.take_back(slot, s.marks[slot] ?? 0)
+        .RollBack { slot } => {
+            s.take_back(slot, 0)
+            s.end(slot)
+        }
+        .Commit { slot } => {
+            s.commits += 1
+            s.did[slot] = []
+            s.end(slot)
+        }
+        .Taken { .. } | .Flush | .Checkpoint | .WriteSome | .Clean | .Spill => ()
+    }
+}
+
+priv fn TreeStory.set_table(mut s: TreeStory, slot: u64, name: u64, rows: Option<Map<u64, Cell>>) {
+    let was = s.tables.get_cloned(name)
+    let first = !s.owners.contains(name)
+    if first { s.owners.insert(name, Owner { slot, existed: was.is_some() }) }
+    s.did[slot].push(.Table { name, was, first })
+    if rows is .Some(r) { s.tables.insert(name, r.clone()) } else { let _ = s.tables.remove(name) }
+}
+
+priv fn undo_in(mut tables: Map<u64, Map<u64, Cell>>, d: Did2) {
+    match d {
+        .Row { name, key, was, .. } => {
+            let rows = tables.get_cloned(name) ?? Map.new<u64, Cell>()
+            if was is .Some(c) { rows.insert(key, c.clone()) } else { let _ = rows.remove(key) }
+            tables.insert(name, rows)
+        }
+        .Table { name, was, .. } => if was is .Some(rows) { tables.insert(name, rows.clone()) } else { let _ = tables.remove(name) }
+    }
+}
+
+priv fn TreeStory.take_back(mut s: TreeStory, slot: u64, to: u64) {
+    while s.did[slot].len() > to {
+        let .Ok(d) = try s.did[slot].pop() else { return }
+        undo_in(mut s.tables, d)
+        match d {
+            .Row { name, key, first, .. } => if first { let _ = s.rows_held.remove((name, key)) }
+            // A lock lasts until the end of the transaction, but a name nobody saw is free again.
+            .Table { name, first, .. } => if first && s.owners.lookup(name) is .Some(o) && !o.existed { let _ = s.owners.remove(name) }
+        }
+    }
+}
+
+priv fn TreeStory.end(mut s: TreeStory, slot: u64) {
+    s.marks[slot] = .None
+    for name in 0..NAMES {
+        if s.owners.lookup(name) is .Some(o) && o.slot == slot { let _ = s.owners.remove(name) }
+        if s.users.get_cloned(name) is .Some(users) { s.users.insert(name, users.filter { x => x != slot }) }
+        for key in 0..TABLE_KEYS { if s.rows_held.lookup((name, key)) == .Some(slot) { let _ = s.rows_held.remove((name, key)) } }
+    }
+}
+
+/// The tables once everything open is undone.
+priv fn TreeStory.committed(s: TreeStory) -> Map<u64, Map<u64, Cell>> {
+    let tables = s.tables.clone()
+    for did in s.did { for i in 0..did.len() { undo_in(mut tables, did[did.len() - 1 - i]) } }
+    tables
+}
+
+// ---- the store that lives through it ----
+
+priv const DIRECTORY: Tree = Tree { id: 7, root: 0 }
+
+priv struct Tables {
+    l: Live
+    /// Where each table is now, open changes included, and by slot where they were before it changed them.
+    trees: Map<u64, Tree>
+    before: Vec<Vec<(u64, Option<Tree>)>>
+    mark_at: Vec<u64>
+}
+
+priv fn Tables.new() -> Tables {
+    let before: Vec<Vec<(u64, Option<Tree>)>> = []
+    let mark_at: Vec<u64> = []
+    for _ in 0..SLOTS {
+        before.push([])
+        mark_at.push(0)
+    }
+    Tables { l: Live.new(DIRECTORY), trees: Map.new<u64, Tree>(), before, mark_at }
+}
+
+priv fn directory_row(t: Tree) -> Vec<u8> {
+    let out: Vec<u8> = [0, 1]
+    out.push_u32_le(t.id)
+    out.push_u64_le(t.root)
+    out
+}
+
+priv fn read_directory(body: [u8]) -> Option<Tree> {
+    let settled: Vec<u8> = []
+    if (try row.push_with_change(body, .None, mut settled)).is_err() || settled.len() != 14 { return .None }
+    .Some(Tree { id: std.bytes.load_u32_le(settled, 2), root: std.bytes.load_u64_le(settled, 6) })
+}
+
+priv fn do_lock(s: Store, mut pw: PageWriter, mut x: Txn, id: u32, how: Hold) needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.lock(mut x, id, how) { .Ok(_) => return, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+priv fn do_make(s: Store, mut pw: PageWriter, mut w: Worker, mut x: Txn) -> Tree needs { std.sys.Fs } fails { Error, Stop } {
+    let id = loop { match try s.new_id() { .Ok(id) => break id ?? 0, .Err(stop) => settle(s, mut pw, stop)? } }
+    assert id >= FIRST_ID
+    loop { match try s.make_tree(mut w, mut x, id) { .Ok(t) => return t, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+priv fn do_drop(s: Store, mut pw: PageWriter, mut w: Worker, mut x: Txn, t: Tree) needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.drop_tree(mut w, mut x, t) { .Ok(_) => return, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+priv fn Tables.set(mut a: Tables, slot: u64, name: u64, t: Option<Tree>) {
+    a.before[slot].push((name, a.trees.lookup(name)))
+    if t is .Some(x) { a.trees.insert(name, x) } else { let _ = a.trees.remove(name) }
+}
+
+priv fn Tables.unset(mut a: Tables, slot: u64, to: u64) {
+    while a.before[slot].len() > to {
+        let .Ok((name, was)) = try a.before[slot].pop() else { return }
+        if was is .Some(t) { a.trees.insert(name, t) } else { let _ = a.trees.remove(name) }
+    }
+}
+
+priv fn Tables.tree(a: Tables, name: u64) -> Tree { a.trees.lookup(name) ?? Tree { id: 0, root: 0 } }
+
+/// Returns where a commit ends in the log.
+priv fn Tables.live(mut a: Tables, s: Store, mut pw: PageWriter, e: TreeEvent, commits: u64) -> Option<u64> needs { std.sys.Fs } fails { Error, Stop } {
+    match e {
+        .Make { slot, name } => {
+            let t = do_make(s, mut pw, mut a.l.workers[slot % WORKERS], mut a.l.txns[slot])?
+            assert do_write(s, mut pw, mut a.l.workers[slot % WORKERS], mut a.l.txns[slot], DIRECTORY, name, .Insert { body: directory_row(t) })? is .Done
+            a.set(slot, name, .Some(t))
+        }
+        .Drop { slot, name } => {
+            let t = a.tree(name)
+            do_lock(s, mut pw, mut a.l.txns[slot], t.id, .Alone)?
+            assert do_write(s, mut pw, mut a.l.workers[slot % WORKERS], mut a.l.txns[slot], DIRECTORY, name, .Delete)? is .Done
+            do_drop(s, mut pw, mut a.l.workers[slot % WORKERS], mut a.l.txns[slot], t)?
+            a.set(slot, name, .None)
+        }
+        .Truncate { slot, name } => {
+            let old = a.tree(name)
+            do_lock(s, mut pw, mut a.l.txns[slot], old.id, .Alone)?
+            let t = do_make(s, mut pw, mut a.l.workers[slot % WORKERS], mut a.l.txns[slot])?
+            assert do_write(s, mut pw, mut a.l.workers[slot % WORKERS], mut a.l.txns[slot], DIRECTORY, name, .Update { body: directory_row(t) })? is .Done
+            do_drop(s, mut pw, mut a.l.workers[slot % WORKERS], mut a.l.txns[slot], old)?
+            a.set(slot, name, .Some(t))
+        }
+        .Fill { slot, name, cells } => {
+            a.l.t = a.tree(name)
+            do_lock(s, mut pw, mut a.l.txns[slot], a.l.t.id, .Together)?
+            for (key, cell, was_there) in cells { let _ = a.l.live(s, mut pw, .Write { slot, key, cell: cell.clone(), was_there }, 0)? }
+            a.l.t = DIRECTORY
+        }
+        .Taken { slot, name, existed, alone, by } => {
+            let holders: Vec<u64> = []
+            for other in by { holders.push(a.l.txns[other].id) }
+            let txn = if existed {
+                // What the others know the table as.
+                let t = a.tree(name)
+                for (n, was) in a.before[by[0]] { if n == name && was is .Some(x) { t = x; break } }
+                loop {
+                    match try s.lock(mut a.l.txns[slot], t.id, if alone { .Alone } else { .Together }) {
+                        .Err(.Wait { txn }) => break txn
+                        .Err(stop) => settle(s, mut pw, stop)?
+                        .Ok(_) => assert false
+                    }
+                }
+            } else { blocked_by(s, mut pw, mut a.l.workers[slot % WORKERS], mut a.l.txns[slot], DIRECTORY, name)? }
+            assert holders.contains(txn)
+            s.stop_waiting(mut a.l.txns[slot])
+        }
+        .Mark { slot } => {
+            a.mark_at[slot] = a.before[slot].len()
+            let _ = a.l.live(s, mut pw, .Mark { slot }, 0)?
+        }
+        .Back { slot } => {
+            a.unset(slot, a.mark_at[slot])
+            let _ = a.l.live(s, mut pw, .Back { slot }, 0)?
+        }
+        .RollBack { slot } => {
+            a.unset(slot, 0)
+            let _ = a.l.live(s, mut pw, .RollBack { slot }, 0)?
+        }
+        .Commit { slot } => {
+            a.before[slot] = []
+            return a.l.live(s, mut pw, .Commit { slot }, commits)?
+        }
+        .Flush => { let _ = a.l.live(s, mut pw, .Flush, 0)? }
+        .Checkpoint => { let _ = a.l.live(s, mut pw, .Checkpoint, 0)? }
+        .WriteSome => { let _ = a.l.live(s, mut pw, .WriteSome { most: 5 }, 0)? }
+        .Clean => { let _ = a.l.live(s, mut pw, .Clean, 0)? }
+        .Spill => { let _ = a.l.live(s, mut pw, .Spill, 0)? }
+    }
+    .None
+}
+
+/// Every table, against the story. Also finds out how many pages all of it takes.
+priv fn look_at_tables(s: Store, mut pw: PageWriter, tables: Map<u64, Map<u64, Cell>>, commits: u64) -> Seeing needs { std.sys.Fs } fails { Error, Stop } {
+    let pairs = all_pairs(s, mut Worker.new(4096, 4), mut pw, DIRECTORY, .Up)?
+    let all = Seeing { wrong: .None, markers: 0, pages: audit_rows(s, mut pw, DIRECTORY, pairs)?.pages.len(), places: Map.new<u64, Outside>() }
+    let seen: u64 = 0
+    for p in pairs {
+        let name = std.bytes.load_u64_be(p.key, 0)
+        if (row.change_of(p.value) ?? .None) is .Some(c) && c.deleted {
+            all.markers += 1
+            continue
+        }
+        if name == COUNTER { continue }
+        seen += 1
+        let (.Some(rows), .Some(t)) = (tables.get_cloned(name), read_directory(p.value)) else {
+            all.wrong = .Some("table $name shouldn't be there")
+            return all
+        }
+        let one = look_at(s, mut pw, t, rows)?
+        all.markers += one.markers
+        all.pages += one.pages
+        for seed in one.places.keys_view() { if one.places.lookup(seed) is .Some(o) { all.places.insert(seed, o) } }
+        if one.wrong is .Some(why) { all.wrong = .Some("table $name after $commits commits: $why") }
+    }
+    if seen != tables.len() { all.wrong = .Some("$seen tables, not ${tables.len()}") }
+    all
+}
+
+/// Whether a snapshot shows exactly these tables.
+priv fn sees_tables(s: Store, mut pw: PageWriter, mut w: Worker, v: View, tables: Map<u64, Map<u64, Cell>>, order: Order) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    for name in 0..NAMES {
+        let body: Vec<u8> = []
+        let there = loop { match try s.read(mut w, v, DIRECTORY, story_key(name), mut body) { .Ok(x) => break x, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+        if there != tables.contains(name) { return false }
+        if !there { continue }
+        let (.Some(t), .Some(rows)) = (read_directory(body), tables.get_cloned(name)) else { return false }
+        if !sees_all(s, mut pw, mut w, v, t, rows, order)? { return false }
+    }
+    true
+}
+
+// ---- without crashes ----
+
+priv fn first_directory() needs { std.sys.Fs } fails { Error, Stop } {
+    let t = first_tree(4096)?
+    assert t == DIRECTORY
+}
+
+test "making, dropping and emptying tables in overlapping transactions leaves what it should, also after reopening" (seed: u64) {
+    provide { std.sys.MemFs } {
+        first_directory()?
+        let story = TreeStory.new(seed, 20_000)
+        for _ in 0u64..3 { live_with_tables(mut story, 130)? }
+    }
+}
+
+/// Opens the store, carries on with the story, and closes it with transactions still open.
+priv fn live_with_tables(mut story: TreeStory, steps: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    story.forget_open()
+    let first = look_at_tables(s, mut pw, story.tables, story.commits)?
+    assert first.wrong == .None && first.markers == 0 && first.pages == s.pages() && s.txns.all().is_empty()
+    let a = Tables.new()
+    a.l.places = first.places.clone()
+    for name in 0..NAMES {
+        if do_get(s, mut Worker.new(4096, 4), mut pw, DIRECTORY, story_key(name))? is .Some(body) && read_directory(body) is .Some(t) { a.trees.insert(name, t) }
+    }
+    for step in 0..steps {
+        let _ = a.live(s, mut pw, story.turn(), story.commits)?
+        if step % 20 == 0 { assert look_at_tables(s, mut pw, story.tables, story.commits)?.wrong == .None }
+    }
+    s.flush()?
+}
+
+test "once every transaction is over and cleaned up after, only the pages of the tables there are left" (seed: u64) {
+    provide { std.sys.MemFs } {
+        first_directory()?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let story = TreeStory.new(seed, 20_000)
+        let a = Tables.new()
+        for _ in 0u64..250 { let _ = a.live(s, mut pw, story.turn(), story.commits)? }
+        for slot in 0..SLOTS {
+            story.apply(.RollBack { slot })
+            let _ = a.live(s, mut pw, .RollBack { slot }, story.commits)?
+        }
+        for i in 0..WORKERS { s.retire(mut a.l.workers[i]) }
+        for _ in 0u64..3 {
+            s.flush()?
+            let _ = a.live(s, mut pw, .Clean, 0)?
+        }
+        let _ = s.write_some(mut pw, std.u64.MAX)?
+        let end = look_at_tables(s, mut pw, story.tables, story.commits)?
+        assert end.wrong == .None && end.markers == 0 && end.pages == s.pages()
+        assert s.txns.all().is_empty() && history_files_of(TREE_PATH)?.is_empty() && s.history.list.with { mut b => b.there.len() } == 0
+        // Tidying is only done after enough locks were let go.
+        for i in 0u32..300 {
+            let _ = s.locks.take(i % 3, 1, .Together, std.u64.MAX)
+            s.locks.let_go([i % 3], 1, 0)
+        }
+        s.locks.tidy(s.wal.log.flushed())
+        assert s.locks.len() == 0
+    }
+}
+
+priv struct TableWatcher { priv snap: Snapshot, priv tables: Map<u64, Map<u64, Cell>> }
+
+test "a snapshot shows dropped and emptied tables as they were until it's let go" (seed: u64) {
+    provide { std.sys.MemFs } {
+        first_directory()?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let r = std.rand.seeded(seed ^ 77)
+        let story = TreeStory.new(seed, 9000)
+        let a = Tables.new()
+        let w = Worker.new(4096, 4)
+        let states: Vec<Map<u64, Map<u64, Cell>>> = [Map.new<u64, Map<u64, Cell>>()]
+        let ends: Vec<u64> = []
+        let all: Vec<TableWatcher> = []
+        for step in 0u64..250 {
+            if a.live(s, mut pw, story.turn(), story.commits)? is .Some(end) {
+                ends.push(end)
+                states.push(story.committed())
+            }
+            if r.below(8) == 0 && all.len() < 5 {
+                let snap = s.snapshot(std.u64.MAX)
+                let commits: u64 = 0
+                while commits < ends.len() && ends[commits] < snap.at { commits += 1 }
+                all.push(TableWatcher { snap, tables: states[commits].clone() })
+            }
+            if step % 5 == 0 && all.len() > 0 {
+                let i = r.below(all.len())
+                assert sees_tables(s, mut pw, mut w, View { at: all[i].snap, txn: 0 }, all[i].tables, if step % 2 == 0 { .Up } else { .Down })?
+                if r.below(3) == 0 {
+                    s.let_go(all[i].snap)
+                    all[i] = all[all.len() - 1].clone()
+                    let _ = all.pop()?
+                }
+            }
+        }
+    }
+}
+
+test "a reader that's cut off while its table goes is told so, not that something is damaged" {
+    provide { std.sys.MemFs } {
+        first_directory()?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let story = big_table_story(false)
+        let a = Tables.new()
+        for _ in 0u64..4 { let _ = a.live(s, mut pw, story.turn(), story.commits)? }
+        let t = a.tree(1)
+        let v = View { at: s.snapshot(5), txn: 0 }
+        while story.plan.len() > 0 { let _ = a.live(s, mut pw, story.turn(), story.commits)? }
+        let w = Worker.new(4096, 4)
+        assert sees_all(s, mut pw, mut w, v, t, big_table(), .Up)?
+        assert s.snapshots.cut_off(6) == 1
+        let _ = a.live(s, mut pw, .Clean, 0)?
+        let into: Vec<u8> = []
+        assert (try s.read(mut w, v, t, story_key(3), mut into)) is .Err(.TimedOut)
+        save(s, mut pw)?
+        assert (try s.read(mut w, v, t, story_key(3), mut into)) is .Err(.TimedOut)
+        assert s.is_gone(t)?
+    }
+}
+
+test "a dropped tree is freed only after every earlier commit is cleaned up after, also with several cleaners" {
+    provide { std.sys.MemFs } {
+        first_directory()?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let story = big_table_story(false)
+        let a = Tables.new()
+        for _ in 0u64..5 { let _ = a.live(s, mut pw, story.turn(), story.commits)? }
+        let cells: Vec<(u64, Option<Cell>, bool)> = []
+        for key in 0u64..60 { cells.push((key, .None, true)) }
+        for e in [TreeEvent.Fill { slot: 0, name: 1, cells }, .Commit { slot: 0 }, .Drop { slot: 1, name: 1 }, .Commit { slot: 1 }, .Flush] {
+            story.apply(e)
+            let _ = a.live(s, mut pw, e, story.commits)?
+        }
+        s.settle_ended()
+        let .Some(first) = s.txns.take_seen(s.oldest_seen()) else { assert false; return }
+        assert !first.drops_trees
+        assert s.txns.take_seen(s.oldest_seen()).is_none()
+        let other = Cleaner.new()
+        let w = Worker.new(4096, 4)
+        s.clean(mut w, mut other)?
+        // Another cleaner found nothing it may do, so this one still can.
+        let mine = Cleaner { now: .Some(Cleaning { txn: first.txn, done: Cleaned { at: first.last, drops: 0, pages: 0 }, blocks: first.blocks, freeing: .None, drops_trees: false, counted: true }) }
+        while (try s.clean(mut w, mut mine)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+        assert s.txns.take_seen(std.u64.MAX).is_none()
+        let end = look_at_tables(s, mut pw, story.tables, story.commits)?
+        assert end.wrong == .None && end.markers == 0 && end.pages == s.pages()
+    }
+}
+
+test "object numbers are never handed out twice, whenever the store is closed" (seed: u64) {
+    provide { std.sys.MemFs } {
+        first_directory()?
+        let r = std.rand.seeded(seed)
+        let highest = FIRST_ID - 1
+        for _ in 0u64..12 {
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+            defer s.close()
+            for _ in 0..r.below(150) {
+                let id = s.new_id()? ?? 0
+                assert id > highest
+                highest = id
+                if r.below(20) == 0 { save(s, mut pw)? }
+            }
+            s.flush()?
+        }
+    }
+}
+
+test "a table's locks let in who they should, and whoever waits to have it alone gets its turn" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let l = Locks.new()
+    defer l.free()
+    let holders: Vec<u64> = []
+    let alone = false
+    let wants: Option<u64> = .None
+    let (end, end_alone, flushed) = (0u64, 0u64, 10u64)
+    for _ in 0..3000 {
+        let txn = 1 + r.below(6)
+        let pick = r.below(10)
+        if pick < 6 {
+            let how: Hold = if r.below(3) == 0 { .Alone } else { .Together }
+            let has = holders.contains(txn)
+            let others = holders.filter { x => x != txn }
+            let got = l.take(3, txn, how, flushed)
+            if has && (alone || how is .Together) { assert got is .HadIt }
+            else if others.len() > 0 && (alone || how is .Alone) {
+                assert got is .Held { by } && others.contains(by)
+                if how is .Alone && wants.is_none() { wants = .Some(txn) }
+            } else if wants is .Some(x) && x != txn && !has { assert got == .Held { by: x } }
+            else if (if how is .Alone { end } else { end_alone }) > flushed { assert got is .Unflushed }
+            else {
+                assert got == (if has { .HadIt } else { .Took })
+                if !has { holders.push(txn) }
+                if how is .Alone {
+                    alone = true
+                    wants = .None
+                }
+            }
+        } else if pick < 8 {
+            if holders.contains(txn) {
+                let at = if r.below(2) == 0 { 0 } else { flushed + r.below(5) }
+                l.let_go([3u32], txn, at)
+                end = std.num.max(end, at)
+                if alone { end_alone = std.num.max(end_alone, at) }
+                alone = false
+                holders = holders.filter { x => x != txn }
+            }
+            l.stop_wanting(3, txn)
+            if wants == .Some(txn) { wants = .None }
+        } else if pick == 8 { flushed += r.below(6) }
+        else { l.tidy(flushed) }
+        assert l.len() <= 1
+    }
+}
+
+test "a writer and whoever drops its table wait for each other, and a circle is found" {
+    provide { std.sys.MemFs } {
+        first_directory()?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let w = Worker.new(4096, 4)
+        let (a, b, c) = (Txn.new(), Txn.new(), Txn.new())
+        s.lock(mut a, 1, .Together)?
+        s.lock(mut b, 2, .Together)?
+        assert (try s.lock(mut b, 1, .Alone)) == .Err(.Wait { txn: a.id })
+        s.wait_for(mut b, a.id)?
+        assert !s.may_go(b)
+        assert (try s.lock(mut c, 1, .Together)) == .Err(.Wait { txn: b.id })
+        s.wait_for(mut c, b.id)?
+        assert (try s.lock(mut a, 2, .Alone)) == .Err(.Wait { txn: b.id })
+        assert (try s.wait_for(mut a, b.id)) is .Err(.Deadlock)
+        s.roll_back(mut w, mut a)?
+        assert s.may_go(b) && !s.may_go(c)
+        s.lock(mut b, 1, .Alone)?
+        let tree = do_make(s, mut pw, mut w, mut b)?
+        assert s.commit(mut w, mut b)?.is_some()
+        assert s.may_go(c)
+        assert (try s.lock(mut c, 1, .Together)) is .Err(.Unflushed)
+        s.flush()?
+        s.lock(mut c, 1, .Together)?
+        assert do_write(s, mut pw, mut w, mut c, tree, 1, .Insert { body: [0, 0] })? is .Done
+    }
+}
+
+// ---- crashes ----
+
+priv const TREE_EVENTS: u64 = 45
+/// The scripts that are `big_table_story`.
+priv const BIG_DROP: u64 = 1 << 63
+priv const BIG_UNDO: u64 = (1 << 63) + 1
+
+priv fn big_table() -> Map<u64, Cell> {
+    let rows: Map<u64, Cell> = Map.new<u64, Cell>()
+    for key in 0u64..60 {
+        let big: Vec<Big> = if key % 20 == 7 { [Big { seed: 100 + key, len: 9000 }, Big { seed: 200 + key, len: 30 * key }] } else { [] }
+        rows.insert(key, Cell { seed: key, len: 300 + key, big })
+    }
+    rows
+}
+
+/// Fills a table and drops it, or takes back having made it, so that a crash can come while its pages are being freed.
+/// Then uses their numbers again.
+priv fn big_table_story(undo: bool) -> TreeStory {
+    let s = TreeStory.new(1, 0)
+    let cells: Vec<(u64, Option<Cell>, bool)> = []
+    let rows = big_table()
+    for key in 0u64..60 { cells.push((key, rows.get_cloned(key), false)) }
+    let again = cells.clone()
+    for i in 0..again.len() { if again[i].1 is .Some(c) { again[i] = (again[i].0, .Some(Cell { seed: c.seed + 1000, len: c.len, big: [] }), false) } }
+    let first: Vec<TreeEvent> = if undo {
+        [.Make { slot: 0, name: 1 }, .Fill { slot: 0, name: 1, cells }, .Flush, .RollBack { slot: 0 }]
+    } else {
+        [.Make { slot: 0, name: 1 }, .Fill { slot: 0, name: 1, cells }, .Commit { slot: 0 }, .Flush, .Checkpoint, .Truncate { slot: 0, name: 1 }, .Commit { slot: 0 }]
+    }
+    let rest: Vec<TreeEvent> = [
+        .Flush, .Clean, .Flush, .Make { slot: 1, name: 2 }, .Fill { slot: 1, name: 2, cells: again }, .Commit { slot: 1 }, .Flush, .Clean, .Flush
+    ]
+    for e in rest { first.push(e.clone()) }
+    for i in 0..first.len() { s.plan.push(first[first.len() - 1 - i].clone()) }
+    s
+}
+
+priv fn tree_story_of(script: u64) -> TreeStory {
+    if script == BIG_DROP || script == BIG_UNDO { big_table_story(script == BIG_UNDO) } else { TreeStory.new(script, 9000) }
+}
+
+priv layer Treed: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        let done: Option<()> = try treed_run(script)
+        if done.is_none() { fail faultdisk.Stopped { why: "the store gave up" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        let found: Option<faultdisk.Found> = try treed_read(script)
+        found ?? .Refused { why: "the store wouldn't open" }
+    }
+}
+
+priv fn treed_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, MIN_FRAMES, 7)?
+    defer s.close()
+    let _ = s.create_tree(7)?
+    let a = Tables.new()
+    let story = tree_story_of(script)
+    let ends: Vec<u64> = []
+    let safe: u64 = 0
+    for _ in 0..if story.plan.len() > 0 { story.plan.len() } else { TREE_EVENTS } {
+        let e = story.turn()
+        if e is .Commit { .. } { faultdisk.Ledger.started(story.commits) }
+        if a.live(s, mut pw, e, story.commits)? is .Some(end) { ends.push(end) }
+        while safe < ends.len() && ends[safe] < s.wal.log.flushed() {
+            safe += 1
+            faultdisk.Ledger.confirmed(safe)
+        }
+    }
+}
+
+priv fn treed_read(script: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Error, Stop } {
+    let .Ok(there) = try std.sys.Fs.exists(TREE_PATH) else { return .Refused { why: "can't look" } }
+    if !there { return .Shows { commits: [] } }
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    if s.pages() == 0 { return .Shows { commits: [] } }
+    let commits: u64 = 0
+    if do_get(s, mut Worker.new(4096, 4), mut pw, DIRECTORY, story_key(COUNTER))? is .Some(body) {
+        let settled: Vec<u8> = []
+        if (try row.push_with_change(body, .None, mut settled)).is_err() { return .Broken { why: "the counter makes no sense" } }
+        commits = std.bytes.load_u64_le(settled, 2)
+    }
+    let story = tree_story_of(script)
+    while story.commits < commits { let _ = story.turn() }
+    let look = look_at_tables(s, mut pw, story.committed(), commits)?
+    if look.wrong is .Some(why) { return .Broken { why } }
+    if look.markers > 0 { return .Broken { why: "${look.markers} markers of deleted rows are left" } }
+    if look.pages != s.pages() { return .Broken { why: "${s.pages()} pages count as used, not ${look.pages}" } }
+    let shown: Vec<u64> = []
+    for n in 1..=commits { shown.push(n) }
+    .Shows { commits: shown }
+}
+
+test "a crash while a dropped table is being freed loses no page and frees none twice" {
+    provide { faultdisk.Disk, std.sys.SimFs, Treed } { faultdisk.sweep(faultdisk.Plan { script: BIG_DROP, seeds: 1, faults: [.CutBefore, .CutAfter, .Kill] }).expect_passed() }
+}
+
+test "a crash while a new table is being taken back leaves nothing of it" {
+    provide { faultdisk.Disk, std.sys.SimFs, Treed } { faultdisk.sweep(faultdisk.Plan { script: BIG_UNDO, seeds: 1, faults: [.CutBefore, .CutAfter, .Kill] }).expect_passed() }
+}
+
+test "every crash and disk fault while tables come and go keeps what was confirmed, and leaves nothing else" {
+    provide { faultdisk.Disk, std.sys.SimFs, Treed } { faultdisk.sweep(faultdisk.Plan { script: 1, seeds: 1 }).expect_passed() }
+}
+
+test "random crashes and faults while tables come and go keep what was confirmed, and leave nothing else" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, Treed } { faultdisk.random(seed, 5, 20).expect_passed() }
+}
