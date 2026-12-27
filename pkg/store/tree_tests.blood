@@ -392,3 +392,208 @@ test "every crash and disk fault leaves the tree as its last checkpoint had it, 
 test "random crashes and faults leave the tree as its last checkpoint had it" (seed: u64) {
     provide { faultdisk.Disk, std.sys.SimFs, Planted } { faultdisk.random(seed, 5, 30).expect_passed() }
 }
+
+// ---- threads ----
+
+/// Keys of all clients lie side by side, but only client `me` changes keys `i` with `i % clients == me`.
+priv fn shared_key(i: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    key.push_u64_be(i)
+    if i % 5 == 0 { for _ in 0..i % 150 { key.push(7) } }
+    key
+}
+
+/// Starts with a mark that belongs to the key, so a row that got another row's value shows.
+priv fn shared_value(i: u64, version: u64) -> Vec<u8> {
+    let value: Vec<u8> = []
+    value.push_u64_le(std.hash.mix64(i))
+    value.push_u64_le(version)
+    for _ in 0..version % 120 { value.push(3) }
+    value
+}
+
+@derive(Copy)
+priv struct Crowd { clients: u64, keys: u64, steps: u64, frames: u64, seed: u64 }
+
+/// Waits as a client's connection would. The writer thread is what frees memory.
+priv fn wait_out(s: Store, stop: Stop, mut waits: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    waits += 1
+    if waits > 50_000_000 { fail stop }
+    let next = stop
+    loop {
+        match next {
+            .Read { page, from } => match s.fetch(page, from)? { .Some(.Read { .. }) | .None => return, .Some(again) => next = again }
+            .Memory | .Again => return
+            .TooBig | .Damaged { .. } => fail next
+        }
+    }
+}
+
+/// Changes and reads its own keys, checking each answer. Returns the version of each key, 0 for keys that aren't there.
+priv fn tree_client(s: Store, t: Tree, load: Crowd, me: u64) -> Vec<u64> needs { std.sys.Fs } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(load.seed ^ (me << 40)))
+    let w = Worker.new(s.page_size(), 1 + me * 5)
+    let mine: Vec<u64> = Vec.filled<u64>(load.keys / load.clients, 0)
+    let waits: u64 = 0
+    for step in 1..=load.steps {
+        // Busy times and quiet times, so the tree both grows and shrinks.
+        let grow = if step / 1000 % 2 == 0 { 60u64 } else { 15 }
+        let n = r.below(mine.len())
+        let i = n * load.clients + me
+        let key = shared_key(i)
+        let pick = r.below(100)
+        if pick < grow {
+            let value = shared_value(i, step)
+            if mine[n] == 0 {
+                let ok = loop { match try s.insert(mut w, t, key, .Here(value)) { .Ok(x) => break x, .Err(stop) => wait_out(s, stop, mut waits)? } }
+                assert ok
+            } else {
+                let ok = loop { match try s.replace(mut w, t, key, .Here(value)) { .Ok(x) => break x, .Err(stop) => wait_out(s, stop, mut waits)? } }
+                assert ok
+            }
+            mine[n] = step
+        } else if pick < 75 {
+            let how = loop { match try s.remove(mut w, t, key) { .Ok(x) => break x, .Err(stop) => wait_out(s, stop, mut waits)? } }
+            assert (how is .Missing) == (mine[n] == 0)
+            mine[n] = 0
+            if how is .Sparse { loop { match try s.tidy(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } } }
+        } else if pick < 98 {
+            let into: Vec<u8> = []
+            let got = loop { match try s.get(mut w, t, key, mut into) { .Ok(x) => break x, .Err(stop) => wait_out(s, stop, mut waits)? } }
+            assert (got is .Here) == (mine[n] != 0)
+            if mine[n] != 0 { assert into == shared_value(i, mine[n]) }
+        } else { client_scan(s, mut w, t, load, me, mine, mut r, mut waits)? }
+    }
+    mine
+}
+
+/// Other clients' rows come and go during the scan, but this client's must all be there, once and in order.
+priv fn client_scan(s: Store, mut w: Worker, t: Tree, load: Crowd, me: u64, mine: [u64], mut r: std.rand.Rng, mut waits: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let from = r.below(load.keys)
+    let to = std.num.min(load.keys, from + r.below(600))
+    let order = [Order.Up, .Down][r.below(2)]
+    let end = shared_key(to)
+    let range = Range.new(shared_key(from), .Some(end.view_of()), order)
+    let rows = Rows.new()
+    let seen: Vec<u64> = []
+    let last: Option<u64> = .None
+    loop {
+        match try s.scan(mut w, t, mut range, mut rows, 50) {
+            .Ok(false) => break
+            .Ok(true) => for at in 0..rows.len() {
+                let i = std.bytes.load_u64_be(rows.key(at), 0)
+                let .Here(value) = rows.value(at) else { assert false; continue }
+                assert rows.key(at).to_vec() == shared_key(i) && i >= from && i < to
+                assert std.bytes.load_u64_le(value, 0) == std.hash.mix64(i)
+                if last is .Some(before) { assert if order is .Up { i > before } else { i < before } }
+                last = .Some(i)
+                if i % load.clients == me {
+                    assert value.to_vec() == shared_value(i, mine[i / load.clients])
+                    seen.push(i)
+                }
+            }
+            .Err(stop) => wait_out(s, stop, mut waits)?
+        }
+    }
+    let there: u64 = 0
+    for i in from..to { if i % load.clients == me && i / load.clients < mine.len() && mine[i / load.clients] != 0 { there += 1 } }
+    assert seen.len() == there
+}
+
+/// Stores, reads and frees big values, so page numbers move between them and the tree.
+priv fn value_client(s: Store, t: Tree, load: Crowd, me: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(load.seed ^ (me << 40)))
+    let waits: u64 = 0
+    for step in 0..load.steps / 40 {
+        let len = r.below(30_000)
+        let bytes = value_bytes(step, len)
+        let v = loop { match try s.begin_value(len) { .Ok(v) => break v, .Err(stop) => wait_out(s, stop, mut waits)? } }
+        let o = loop { match try s.save(t, mut v, bytes) { .Ok(o) => break o, .Err(stop) => wait_out(s, stop, mut waits)? } }
+        let out: Vec<u8> = []
+        let reading = o.read_from(0)
+        loop { match try s.read_some(mut reading, mut out) { .Ok(true) => (), .Ok(false) => break, .Err(stop) => wait_out(s, stop, mut waits)? } }
+        assert out == bytes
+        let f = o.freeing()
+        loop { match try s.free(mut f) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } }
+    }
+}
+
+priv fn tree_writer(s: Store, mut pw: PageWriter, working: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { Error } {
+    let round: u64 = 0
+    while working.load(.Acquire) > 0 {
+        round += 1
+        match try s.write_some(mut pw, std.u64.MAX) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        if round % 10 == 0 {
+            match try s.checkpoint(mut pw, Header { replay_from: s.log_end() + 1, ..pw.header() }) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+priv struct Finished { job: u64, ok: bool, versions: Vec<u64> }
+
+/// Client 0 to `clients - 1`, one that keeps big values, and the writer, all at once on one tree.
+priv fn crowd(load: Crowd) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Error, Stop, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("marrow-tree")?
+    defer dir.close_quiet()
+    let path = dir.join("app.db")?
+    let m = crowd_at_work(path, load)?
+    let OpenPager { pager, writer: pw, header: _, pages } = open_pager(open_file(path)?, load.frames)?
+    let s = Store.new(move pager, pages, m.end)
+    defer s.close()
+    let _ = audit_tree(s, mut pw, m.tree, m.pairs)?
+}
+
+priv fn crowd_at_work(path: str, load: Crowd) -> Session needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let OpenPager { pager, writer: pw, header: _, pages } = open_pager(create_file(path, NewFile { page_size: 4096, database: 99 })?, load.frames)?
+    let s = Store.new(move pager, pages, 0)
+    defer s.close()
+    let t = s.create_tree(7)?
+    save(s, mut pw)?
+    let working = std.sync.Atomic.new<u64>(load.clients + 1)
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let jobs: Vec<u64> = []
+    for job in 0..load.clients + 2 { jobs.push(job) }
+    let done = std.tasks.par_map_dynamic(jobs, 1, { job =>
+        if job == load.clients + 1 {
+            match hand_over.with({ mut o => std.mem.take(mut o) }) {
+                .Some(given) => {
+                    let mine = given
+                    let ok = (try tree_writer(s, mut mine, working)).is_ok()
+                    hand_over.with { mut o => o = .Some(mine) }
+                    Finished { job, ok, versions: [] }
+                }
+                .None => Finished { job, ok: false, versions: [] }
+            }
+        } else if job == load.clients {
+            let got: Option<()> = try value_client(s, t, load, job)
+            let _ = working.fetch_sub(1, .AcqRel)
+            Finished { job, ok: got.is_some(), versions: [] }
+        } else {
+            let got: Option<Vec<u64>> = try tree_client(s, t, load, job)
+            let _ = working.fetch_sub(1, .AcqRel)
+            Finished { job, ok: got.is_some(), versions: got ?? [] }
+        }
+    })
+    let pairs: Vec<Pair> = []
+    for f in done { assert f.ok }
+    for i in 0..load.keys / load.clients * load.clients {
+        for f in done {
+            if f.job == i % load.clients && f.versions[i / load.clients] != 0 {
+                pairs.push(Pair { key: shared_key(i), value: shared_value(i, f.versions[i / load.clients]) })
+            }
+        }
+    }
+    let .Some(back) = std.sync.Mutex.into_inner(move hand_over) else { fail .Again }
+    let finisher = back
+    let _ = audit_tree(s, mut finisher, t, pairs)?
+    save(s, mut finisher)?
+    Session { tree: t, pairs, end: s.log_end() }
+}
+
+test "threads change and scan one tree much bigger than memory, and every answer is right" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } { crowd(Crowd { clients: 3, keys: 12_000, steps: 4_000, frames: 2 * MIN_FRAMES, seed })? }
+}
+
+test "threads fight over a few leaves, and every answer is right" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } { crowd(Crowd { clients: 6, keys: 600, steps: 4_000, frames: 4 * MIN_FRAMES, seed })? }
+}
