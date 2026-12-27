@@ -62,8 +62,8 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Even then, a thread beyond the number of CPUs doesn't **start** until one that runs waits, so busy ones can keep it out for ever. Call `crew.Crew.gather` first in each. After that the operating system shares the CPUs out fairly.
 - `priv fn T.f` is visible only in its own file, but a plain `priv fn` is visible in the whole namespace.
 - A view returned from a function counts as borrowing every argument. Take the slice again before changing the page.
-- An interpolated string passed straight into a call inside `fail ..` is refused with a misleading `BorrowedReturn`. Bind it with `let` first.
-- Indexing a big `const` array copies all of it onto the stack in unoptimised builds (`KEYWORDS`: 32 KB for each level of nesting). Bind it to a slice first: `let all: [T] = TABLE`.
+- An interpolated string passed straight into a call inside `fail ..` is refused with a misleading `BorrowedReturn` (anomalyco/blood#518). Bind it with `let` first.
+- Indexing a big `const` array copies all of it onto the stack in the tests' native code, which the Mac uses (anomalyco/blood#9609; `KEYWORDS`: 32 KB for each level of nesting). Bind it to a slice first: `let all: [T] = TABLE`.
 - A method named `next` is taken for `std.Iter`, and one named `copy` can't be declared.
 - Helpers share one scratch folder. Give each its own uniquely named folder there, keep scripts in it too, and delete only that one. One helper ran another's script of the same name and changed its files.
 - Don't run two `blood build`s in one workspace at the same time.
@@ -117,7 +117,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - A match arm on `try c.f(mut x)` that uses `x` or breaks is refused (`live_view`). Bind the result first.
 - A list of tuples needs a typed `let` before the `for`, and an enum that derives `Copy` can't hold a `Vec`.
 - `for_n_bounded` closures can't capture `std.sys.Signals`, but they can its `poll_fd(..).raw_fd()`.
-- `std.text.push_f32_shortest` writes a whole number of 2^24 or more with all of its digits.
+- A `const` list of tuples whose arrays differ in length doesn't type-check: give it `Vec<(.., Vec<T>)>`.
 - `std.sys.MemFs` copies the whole file on every write, so keep files in tests small.
 - `faultdisk`'s `.DiskFull` lasts until the file is reopened, even after `disarm`.
 - A random test that also checks it tried enough should run until it has. A fixed number of rounds fails on rare seeds.

@@ -305,12 +305,13 @@ None right now.
 - note: the user would rather fix Blood than work around it (2026-12-27).
 - do: a branch of the user's fork that is the release we're pinned to plus our fixes, one commit each, and a script that builds and installs it beside the release on Windows, in the Docker image and on the Mac. Moving to a new release puts the fixes on top of it and drops the ones it has.
 - done when: the full set passes on all three with a Blood we built, and `README.md` says how others get it.
+- note: our branch `marrow` of the fork is 0.0.25 with one fix (anomalyco/blood#9609, a `const` array copied whole by the tests' native code). To build: in the fork `blood load --stage-only .`, `blood build blood.drive.main -o DIR/blood`, then `DIR/blood build --std-store DIR/std-store`, about 80 s on the Mac. Left: `scripts/blood.sh`, and using it in the check scripts.
 
 ### S0-B Fix what we worked around in Blood
 - status: todo
 - deps: S0-C
 - note: how is in `AGENTS.md` under "Bugs in Blood". Do it beside other work: nothing here waits for it.
-- do: go through "Things that already bit us" and pick out what is a bug and not a design. First candidates: whole `f32`s from 2^24 up print more digits than needed, `blood check` accepts code that `blood test` refuses with `BorrowedDef`, an interpolated string inside `fail ..` is refused as `BorrowedReturn`, and indexing a big `const` array copies all of it. Known already: `s.clone()` of a `str` parameter counts as borrowed when the caller passes a view (anomalyco/blood#1610 and #9347, said to be fixed on their `dev`); when a release has it, `calls.owned` can go.
+- do: go through "Things that already bit us" and pick out what is a bug and not a design. First candidates: whole `f32`s from 2^24 up print more digits than needed, `blood check` accepts code that `blood test` refuses with `BorrowedDef`, an interpolated string inside `fail ..` is refused as `BorrowedReturn`, and indexing a big `const` array copies all of it. Known already: `s.clone()` of a `str` parameter counts as borrowed when the caller passes a view (anomalyco/blood#1610 and #9347, said to be fixed on their `dev`); when a release has it, `calls.owned` can go. `BorrowedReturn` in `fail ..` is their #518, with a fix waiting in #724; for `BorrowedDef` see #1342, #787 and #3566. The digits of `f32` are fixed.
 - done when: each one has a small program that shows it on the newest release, and is either fixed and reported with the diff, with our workaround taken out, or struck off with the reason.
 
 ### S4-3h Ordinary functions
@@ -341,11 +342,12 @@ None right now.
 - done when: random times in every zone, around every change of its offset, are the same as in stock with the same version of the tables.
 
 ### S4-3g Arrays
-- status: todo
+- status: doing
 - deps: S4-3h
 - note: planned layout: a value holds its stored bytes (dimensions, which are null, then the elements), so reading one from a row is a copy, and an element is found without reading the others. Stock's answers to 240 questions were collected first; the rules that surprise most are in the comparisons.
 - do: arrays of every type we have, several dimensions, subscripts and slices, `ANY` and `ALL`, `array_agg`, `unnest` and the usual functions; also `int2vector` and `oidvector`.
 - done when: the same comparisons cover them, and their readers have fuzz tests.
+- note: done but for the full set. `scripts/expr-diff.sh SEED COUNT arrays` asks random questions, `sql-diff.sh` has tables with arrays. `array_agg` is left to S6-2, `unnest` and `VARIADIC` to S6-3b, looking up `= ANY` in an index to S3-6c.
 
 ### S3-6c Several keys at once
 - status: todo
@@ -354,7 +356,7 @@ None right now.
 - done when: `sql-diff.sh` finds the same rows and errors as before, and a test counts the pages read.
 
 ### S6-8c Text in the order of a language
-- status: todo
+- status: doing
 - deps: S4-3h
 - note: the user's call (2026-12-27): sorting by bytes is a bad default, because it puts `Äpfel` after `Zebra`, and an app can't sort for itself without fetching all the rows. The next helper that's free does this. Columns already keep the name of their collation, and names of other orders are refused. Blood has no tables for this.
 - do: Unicode's root order as the default of every new database, built in, with the version of its tables kept in the file, so that no update of a system or of Marrow changes an index without anyone knowing. Databases made before keep sorting by bytes. Then the languages that differ from it (`de-x-icu`, `sv-x-icu` and so on), a default for a whole database that's chosen when it's made, and `COLLATE` in queries, columns and indexes, `"C"` among them. `name` columns stay with `"C"`. Two texts are equal only if their bytes are.
@@ -425,6 +427,7 @@ Before step 5, because everything should work before we test connections and spe
 - status: todo
 - deps: S6-1, S4-3g
 - do: `generate_series` for numbers and times, `unnest`, `generate_subscripts` and `regexp_matches` in `FROM`, with `WITH ORDINALITY`, and among the outputs. Apps fill the gaps in a report with the first, and insert many rows at once with `INSERT .. SELECT unnest($1), unnest($2)`.
+- do: `VARIADIC` in calls too, such as `concat(VARIADIC names)`.
 - done when: a series of a billion takes no more memory than one of ten, and random calls give the same rows as stock.
 
 ### S6-4 Indexes that aren't unique
