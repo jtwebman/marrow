@@ -1,0 +1,245 @@
+/// `SET`, `SHOW` and `RESET`.
+namespace run
+
+/// A setting's value as it's kept, whoever asks for it: a statement or a client that logs in.
+pub fn checked_setting(k: settings.Known, given: str) -> str fails { expr.Error } {
+    let value = k.read(given)?
+    match k.name {
+        "TimeZone" => {
+            let zone = types.Zone.parse(value) catch { e => fail expr.Error { code: e.code(), message: e.message(), detail: e.detail(), hint: e.hint() } }
+            zone.name
+        }
+        "DateStyle" => match date_order(value)? { .Mdy => "ISO, MDY", .Dmy => "ISO, DMY", .Ymd => "ISO, YMD" }
+        "client_encoding" => {
+            let said = std.text.ascii_lower_str(value).replace("-", "").replace("_", "")
+            if said != "utf8" && said != "unicode" { fail only(k.name, given, "UTF8") }
+            "UTF8"
+        }
+        "application_name" => plain(value)
+        "extra_float_digits" => {
+            // Above 0, all digits that matter are shown, as we always do.
+            if value == "0" || value.starts_with("-") { fail only(k.name, given, "1 to 3") }
+            value
+        }
+        "default_transaction_isolation" => {
+            if value == "serializable" { fail unsupported("serializable transactions", 0) }
+            value
+        }
+        _ => value
+    }
+}
+
+priv fn only(name: str, given: str, ours: str) -> expr.Error {
+    expr.Error { code: "0A000", message: "\"$name\" can't be \"$given\" yet", hint: "It can only be $ours." }
+}
+
+/// Postgres shows anything else as `\x` and its code.
+priv fn plain(value: str) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    for b in std.bytes.of_str(value) {
+        if b >= 32 && b < 127 { out.push_byte(b) } else {
+            out.push("\\x")
+            out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+            out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+        }
+    }
+    out
+}
+
+priv fn date_order(value: str) -> types.DateOrder fails { expr.Error } {
+    let order: types.DateOrder = .Mdy
+    for part in value.split(",") {
+        let word: str = std.text.ascii_lower_str(part.trim())
+        match word {
+            "iso" => ()
+            "mdy" | "us" | "noneuro" | "noneuropean" => order = .Mdy
+            "dmy" | "euro" | "european" => order = .Dmy
+            "ymd" => order = .Ymd
+            "sql" | "postgres" | "german" => fail expr.Error { code: "0A000", message: "\"DateStyle\" can't be \"$value\" yet", hint: "Dates are always shown the ISO way." }
+            _ => fail expr.Error { code: "22023", message: "invalid value for parameter \"DateStyle\": \"$value\"", detail: "Unrecognized key word: \"$word\"." }
+        }
+    }
+    order
+}
+
+/// The names in a `search_path`, where quotes keep commas, blanks and capitals.
+fn names_of(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (word, quoted, was_quoted) = (std.bytes.Bytes.new(), false, false)
+    let bytes = std.bytes.of_str(list)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if b == '"' {
+            if quoted && i < bytes.len() && bytes[i] == '"' {
+                word.push_byte('"')
+                i += 1
+            } else { quoted = !quoted }
+            was_quoted = true
+        } else if quoted { word.push_byte(b) } else if b == ',' {
+            if was_quoted || !word.is_empty() { out.push(std.text.from_utf8_lossy(word.view_of())) }
+            word.clear()
+            was_quoted = false
+        } else if b != ' ' && b != '\t' && b != '\n' { word.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    }
+    if was_quoted || !word.is_empty() { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    out
+}
+
+/// Makes the settings count, and gives the modes that transactions begin with.
+fn put_to_use(mut x: catalog.Session, all: settings.Settings) -> Modes {
+    x.env.order = match all.get("DateStyle") { "ISO, DMY" => .Dmy, "ISO, YMD" => .Ymd, _ => .Mdy }
+    let zone = all.get("TimeZone")
+    if x.env.zone.name != zone { x.env.zone = types.Zone.parse(zone) catch { _ => types.Zone.utc() } }
+    x.path = names_of(all.get("search_path"))
+    Modes { keeps_snapshot: all.get("default_transaction_isolation") == "repeatable read", read_only: all.get("default_transaction_read_only") == "on" }
+}
+
+priv fn unknown(name: str) -> expr.Error { refused("42704", "unrecognized configuration parameter \"$name\"") }
+
+/// One value of `SET .. TO`, as text.
+priv fn word_of(ast: sql.Ast, id: sql.Id<sql.Expr>) -> str fails { expr.Error } {
+    let .Const { value, negated, .. } = ast.expr(id) else { fail unsupported("this value of a setting", 0) }
+    let sign = if negated { "-" } else { "" }
+    match value {
+        .String(t) => ast.text(t).to_owned()
+        .Int(n) => "$sign$n"
+        .Number(t) => "$sign${ast.text(t)}"
+        _ => fail unsupported("this value of a setting", 0)
+    }
+}
+
+/// All values together, or an error if there may only be one.
+priv fn whole_of(ast: sql.Ast, name: str, list: sql.List<sql.Expr>) -> str fails { expr.Error } {
+    let is_path = name == "search_path"
+    if list.len > 1 && !is_path && name != "datestyle" { fail refused("22023", "SET $name takes only one argument") }
+    let words: Vec<str> = []
+    for i in 0..list.len {
+        let word = word_of(ast, ast.item(list, i))?
+        words.push(if is_path { sql.quoted(word) } else { word })
+    }
+    std.text.join(words, ", ")
+}
+
+/// Letters, digits and underscores with dots between them.
+priv fn is_custom(name: str) -> bool {
+    let parts: Vec<str> = name.split(".")
+    if parts.len() < 2 { return false }
+    for part in parts {
+        if part.is_empty() || part.byte(0) >= '0' && part.byte(0) <= '9' { return false }
+        for b in std.bytes.of_str(part) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '$' || b >= 128) { return false } }
+    }
+    true
+}
+
+priv fn Client.is_outside(c: Client) -> bool { c.state is .Idle && !c.in_batch }
+
+fn Client.change_setting(mut c: Client, ast: sql.Ast, given: str, to: sql.SetTo, local: bool) fails { expr.Error } {
+    let name: str = std.text.ascii_lower_str(given)
+    if local && c.is_outside() { c.warn("25P01", "SET LOCAL can only be used in transaction blocks") }
+    match name {
+        "transaction_isolation" | "transaction_read_only" => {
+            let .Values(list) = to else { fail unsupported("this value of a setting", 0) }
+            let value = whole_of(ast, name, list)?
+            let usual = settings.find("default_$name")
+            let .Some(k) = usual else { fail unknown(name) }
+            let kept = checked_setting(settings.Known { name: name.clone(), ..k }, value)?
+            if kept == "serializable" { fail unsupported("serializable transactions", 0) }
+            let modes = if name == "transaction_read_only" { Modes { read_only: kept == "on", ..c.modes } } else { Modes { keeps_snapshot: kept == "repeatable read", ..c.modes } }
+            if c.enter_modes(modes) is .Some(error) { fail error.clone() }
+            return
+        }
+        "role" | "session_authorization" => {
+            if to is .Values(list) {
+                let who = whole_of(ast, name, list)?
+                if who != c.session.user && !(name == "role" && who == "none") { fail unsupported("other users", 0) }
+            }
+            return
+        }
+        _ => ()
+    }
+    let known = settings.find(name)
+    if known is .None && !is_custom(name) {
+        if name.contains(".") { fail expr.Error { code: "42602", message: "invalid configuration parameter name \"$given\"", detail: "Custom parameter names must be two or more simple identifiers separated by dots." } }
+        fail unknown(name)
+    }
+    let shown = if known is .Some(k) { k.name.clone() } else { name.clone() }
+    let value = match to {
+        .Current => c.settings.get(shown)
+        .Default => c.usual_of(shown, known)?
+        .Values(list) => {
+            let text = whole_of(ast, name, list)?
+            if known is .Some(k) { checked_setting(k, text)? } else { text }
+        }
+    }
+    c.settings.set(shown, value, local)
+    c.usual = put_to_use(mut c.session, c.settings)
+}
+
+/// What `RESET` gives, if it may be reset.
+priv fn Client.usual_of(c: Client, name: str, known: Option<settings.Known>) -> str fails { expr.Error } {
+    let usual = c.settings.usual(name)
+    if known is .Some(k) && k.stand is .Fixed | .Restart | .Later { let _ = k.read(usual)? }
+    usual
+}
+
+fn Client.reset_setting(mut c: Client, given: Option<str>) fails { expr.Error } {
+    let .Some(asked) = given else {
+        c.settings.reset_all()
+        c.usual = put_to_use(mut c.session, c.settings)
+        return
+    }
+    let name: str = std.text.ascii_lower_str(asked)
+    if name.starts_with("transaction_") && (name == "transaction_isolation" || name == "transaction_read_only" || name == "transaction_deferrable") {
+        fail refused("0A000", "parameter \"$name\" cannot be reset")
+    }
+    if name == "role" || name == "session_authorization" { return }
+    let known = settings.find(name)
+    if known is .None && !c.settings.knows(name) { fail unknown(name) }
+    let shown = if known is .Some(k) { k.name.clone() } else { name.clone() }
+    let usual = c.usual_of(shown, known)?
+    c.settings.set(shown, usual, false)
+    c.usual = put_to_use(mut c.session, c.settings)
+}
+
+/// The setting's name and its value, as `SHOW` gives them.
+fn Client.shown_setting(c: Client, given: str) -> (str, str) fails { expr.Error } {
+    let name: str = std.text.ascii_lower_str(given)
+    match name {
+        "all" => fail unsupported("SHOW ALL", 0)
+        "transaction_isolation" => return (name, if c.modes.keeps_snapshot { "repeatable read" } else { "read committed" })
+        "transaction_read_only" => return (name, if c.modes.read_only { "on" } else { "off" })
+        "transaction_deferrable" => return (name, "off")
+        "session_authorization" => return (name, c.session.user.clone())
+        "role" => return (name, "none")
+        _ => ()
+    }
+    if settings.find(name) is .Some(k) { return (k.name.clone(), k.show(c.settings.get(k.name))) }
+    if !c.settings.knows(name) { fail unknown(name) }
+    let value = c.settings.get(name)
+    (name, value)
+}
+
+/// Keeps or undoes what was set, once it's known how the transaction ended.
+fn Client.settle(mut c: Client) {
+    let .Some(how) = std.mem.take(mut c.settles) else { return }
+    let failed = c.answer is .Some(.Error { .. })
+    match how {
+        .Keep => if failed { c.settings.undo_to(0) } else { c.settings.commit() }
+        .Undo { to } => c.settings.undo_to(to)
+    }
+    c.usual = put_to_use(mut c.session, c.settings)
+}
+
+/// Whether the client wants to hear of a warning or a notice.
+fn Client.hears(c: Client, warning: bool) -> bool {
+    match c.settings.get("client_min_messages") { "error" => false, "warning" => warning, _ => true }
+}
+
+/// What there is to tell. Those that the client doesn't want are gone.
+pub fn Client.take_notices(mut c: Client) -> Vec<catalog.Notice> {
+    let all: Vec<catalog.Notice> = std.mem.take(mut c.notices)
+    all.filter { x => c.hears(x.warning) }
+}

@@ -16,7 +16,11 @@ pub enum State {
 @derive(Copy, Eq)
 struct Modes { keeps_snapshot: bool, read_only: bool }
 
-struct Savepoint { name: str, last: Option<row.Past> }
+struct Savepoint { name: str, last: Option<row.Past>, mark: u64 }
+
+/// What becomes of the settings when the transaction, or a part of it, has ended.
+@derive(Copy)
+enum Settling { Keep, Undo { to: u64 } }
 
 /// What's to be done with the transaction, by whoever can tell those that wait for it.
 @derive(Copy)
@@ -47,6 +51,10 @@ pub enum Reply {
 /// What every statement needs.
 pub struct Client {
     pub session: catalog.Session
+    pub settings: settings.Settings
+    settles: Option<Settling>
+    /// What SHOW shows.
+    shown: Option<(str, str)>
     pub txn: store.Txn
     pub notices: Vec<catalog.Notice>
     state: State
@@ -114,12 +122,12 @@ priv enum Copied { No, Begun, Going }
 priv enum Answer { Tag { tag: str }, Error { error: expr.Error } }
 
 @derive(Copy)
-priv enum Phase { Start, Look, Tidy, Run, Change, Finish, Say }
+priv enum Phase { Start, Show, Look, Tidy, Run, Change, Finish, Say }
 
 pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     let modes = Modes { keeps_snapshot: false, read_only: false }
     Client {
-        session, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: modes, kept: .None, savepoints: [], cache: catalog.Cache.new(), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
+        session, settings: settings.Settings.new(), settles: .None, shown: .None, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: modes, kept: .None, savepoints: [], cache: catalog.Cache.new(), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
         in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], found: [], change: .None, answer: .None
     }
 }
@@ -137,16 +145,19 @@ pub struct Promise {
 pub struct Aside { own: Option<store.Snapshot>, planned: Option<Planned>, run: Option<Run>, until: u64 }
 
 /// All that a session keeps between transactions.
-pub struct Habits { pub session: catalog.Session, usual: Modes }
+pub struct Habits { pub session: catalog.Session, settings: settings.Settings, usual: Modes }
 
-pub fn Habits.new(move session: catalog.Session) -> Habits { Habits { session, usual: Modes { keeps_snapshot: false, read_only: false } } }
+pub fn Habits.new(move session: catalog.Session, move all: settings.Settings) -> Habits {
+    let usual = put_to_use(mut session, all)
+    Habits { session, settings: all, usual }
+}
 
 /// Whether no transaction is open and no statement runs.
 pub fn Client.is_idle(c: Client) -> bool { c.state is .Idle && !c.in_batch && !c.is_open && c.run.is_none() && c.change.is_none() && c.answer.is_none() }
 
 /// Goes on as another session, and gives back what's to be kept of this one.
 pub fn Client.become(mut c: Client, move other: Habits) -> Habits requires c.is_idle() {
-    let was = Habits { session: std.mem.replace(mut c.session, other.session), usual: c.usual }
+    let was = Habits { session: std.mem.replace(mut c.session, other.session), settings: std.mem.replace(mut c.settings, other.settings), usual: c.usual }
     c.usual = other.usual
     was
 }
@@ -155,9 +166,9 @@ pub fn Client.become(mut c: Client, move other: Habits) -> Habits requires c.is_
 pub fn Client.state(c: Client) -> State { c.state }
 
 /// The columns of the rows, once there are some or the statement is done.
-pub fn Client.outputs(c: Client) -> Vec<Output> { if c.planned is .Some(p) { p.plan.outputs() } else { [] } }
+pub fn Client.outputs(c: Client) -> Vec<Output> { if c.shown is .Some(x) { [Output { name: x.0.clone(), of: .Text, typmod: -1 }] } else if c.planned is .Some(p) { p.plan.outputs() } else { [] } }
 
-pub fn Client.gives_rows(c: Client) -> bool { if c.copying is .Some(_) { false } else if c.planned is .Some(p) { p.plan.gives_rows() } else { false } }
+pub fn Client.gives_rows(c: Client) -> bool { if c.shown is .Some(_) { true } else if c.copying is .Some(_) { false } else if c.planned is .Some(p) { p.plan.gives_rows() } else { false } }
 
 /// How the rows of the running COPY look on the way.
 pub fn Client.copying(c: Client) -> Option<Copying> { c.copying.clone() }
@@ -205,6 +216,7 @@ pub fn Client.start(mut c: Client, stmt: sql.Id<sql.Stmt>, now: i64, until: u64,
     c.planned = .None
     c.may_reuse = false
     c.reused = false
+    c.shown = .None
     c.copying = .None
     c.copied = .No
     c.doing = .Start
@@ -333,6 +345,8 @@ pub fn Client.end_failed(mut c: Client, move error: expr.Error) {
 pub fn Client.leave(mut c: Client, s: store.Store) {
     c.close_work(s)
     c.forget_block(s)
+    c.settings.undo_to(0)
+    c.settles = .None
     c.state = .Idle
     c.has_read = false
     c.in_batch = false
@@ -371,6 +385,15 @@ pub fn Client.step(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.
 priv fn Client.advance(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast, numbers: RowNumbers, mut out: Batch) -> Option<Reply> fails { store.Stop } {
     match c.doing {
         .Start => c.begin_statement(s, ast)
+        .Show => {
+            if c.shown is .Some(x) {
+                let row: Vec<types.Value> = [.Text(x.1.clone())]
+                out.add(mut row)
+            }
+            c.answer = .Some(.Tag { tag: "SHOW" })
+            c.doing = .Finish
+            .Some(.Rows)
+        }
         .Look => {
             let failed = c.attempt(s, mut w, ast)?
             if failed is .Some(error) { c.refuse(error.clone()) }
@@ -386,6 +409,7 @@ priv fn Client.advance(mut c: Client, s: store.Store, mut w: store.Worker, ast: 
         .Finish => c.finish(s)
         .Say => {
             c.doing = .Say
+            c.settle()
             match std.mem.take(mut c.answer) {
                 .Some(.Error { error }) => .Some(.Refused { error })
                 .Some(.Tag { tag }) => {
@@ -406,7 +430,13 @@ priv fn Client.say(mut c: Client, tag: str) -> Option<Reply> {
     .None
 }
 
-priv fn Client.warn(mut c: Client, code: str, message: str) { c.notices.push(catalog.Notice { code: code.clone(), message: message.clone(), warning: true }) }
+/// The tag to give once the statement has ended.
+priv fn Client.finish_with(mut c: Client, tag: str) {
+    c.answer = .Some(.Tag { tag: tag.clone() })
+    c.doing = .Finish
+}
+
+fn Client.warn(mut c: Client, code: str, message: str) { c.notices.push(catalog.Notice { code: code.clone(), message: message.clone(), warning: true }) }
 
 priv fn Client.fail_with(mut c: Client, code: str, message: str) -> Option<Reply> {
     c.refuse(refused(code, message))
@@ -435,14 +465,34 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
     if c.describes {
         match stmt {
             .Select { .. } | .Insert(_) | .Update(_) | .Delete(_) => c.doing = .Look
-            .Set { .. } | .Reset { .. } | .Show { .. } | .Checkpoint { .. } | .Explain { .. } => c.refuse(unsupported("this statement", 0))
+            .Show { .. } => ()
+            .Checkpoint { .. } | .Explain { .. } => c.refuse(unsupported("this statement", 0))
             _ => return c.say("")
         }
-        return .None
+        if !(stmt is .Show { .. }) { return .None }
     }
     match stmt {
         .Select { .. } | .Insert(_) | .Update(_) | .Delete(_) | .Copy(_) => c.doing = .Look
         .Vacuum { .. } | .Analyze { .. } => c.doing = .Tidy
+        .Set { name, to, local } => {
+            let done: Result<(), expr.Error> = try c.change_setting(ast, ast.text(name).to_owned(), to, local)
+            if done is .Err(e) { c.refuse(e.clone()) } else { c.finish_with("SET") }
+        }
+        .Reset { name } => {
+            let done: Result<(), expr.Error> = try c.reset_setting(if name is .Some(x) { .Some(ast.text(x).to_owned()) } else { .None })
+            if done is .Err(e) { c.refuse(e.clone()) } else { c.finish_with("RESET") }
+        }
+        .Show { name } => {
+            let got: Result<(str, str), expr.Error> = try c.shown_setting(ast.text(name).to_owned())
+            match got {
+                .Ok(x) => {
+                    c.shown = .Some(x.clone())
+                    if c.describes { return c.say("") }
+                    c.doing = .Show
+                }
+                .Err(e) => c.refuse(e.clone())
+            }
+        }
         .CreateTable(_) | .CreateSchema { .. } | .Drop { .. } | .Truncate { .. } => {
             if c.modes.read_only { return c.fail_with("25006", "cannot execute ${word_for(stmt)} in a read-only transaction") }
             c.keep_snapshot(s)
@@ -462,7 +512,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
         .Rollback { chain } => return c.end_block(s, false, chain)
         .Savepoint { name } => {
             if !(c.state is .Open) { return c.fail_with("25P01", "SAVEPOINT can only be used in transaction blocks") }
-            c.savepoints.push(Savepoint { name: ast.text(name).to_owned(), last: c.txn.last })
+            c.savepoints.push(Savepoint { name: ast.text(name).to_owned(), last: c.txn.last, mark: c.settings.mark() })
             return c.say("SAVEPOINT")
         }
         .Release { name } => {
@@ -480,6 +530,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
             c.undone = .Some(i + 1)
             c.state = .Open
             let last = c.savepoints[i].last
+            c.settles = .Some(.Undo { to: c.savepoints[i].mark })
             let _ = c.say("ROLLBACK")
             return .Some(.End { how: .UndoTo { last } })
         }
@@ -496,7 +547,12 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
         .SetTransaction { modes, session } => {
             if session {
                 if modes.isolation is .Some(.Serializable) { return c.fail_with("0A000", "not supported yet: serializable transactions") }
-                c.usual = changed_modes(c.usual, modes)
+                let new = changed_modes(c.usual, modes)
+                if modes.isolation is .Some(_) { c.settings.set("default_transaction_isolation", if new.keeps_snapshot { "repeatable read" } else { "read committed" }, false) }
+                if modes.read_only is .Some(on) { c.settings.set("default_transaction_read_only", if on { "on" } else { "off" }, false) }
+                c.usual = new
+                c.finish_with("SET")
+                return .None
             } else {
                 let is_outside = c.state is .Idle && !c.in_batch
                 if is_outside { c.warn("25P01", "SET TRANSACTION can only be used in transaction blocks") }
@@ -532,7 +588,10 @@ priv fn changed_modes(old: Modes, m: sql.Modes) -> Modes {
 /// Changes how the current transaction reads, or says why not.
 priv fn Client.set_modes(mut c: Client, m: sql.Modes) -> Option<expr.Error> {
     if m.isolation is .Some(.Serializable) { return .Some(unsupported("serializable transactions", 0)) }
-    let new = changed_modes(c.modes, m)
+    c.enter_modes(changed_modes(c.modes, m))
+}
+
+fn Client.enter_modes(mut c: Client, new: Modes) -> Option<expr.Error> {
     let begun = c.has_read
     if new.keeps_snapshot != c.modes.keeps_snapshot {
         if begun { return .Some(refused("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query")) }
@@ -560,6 +619,7 @@ priv fn Client.end_block(mut c: Client, s: store.Store, commits: bool, chain: bo
     c.is_open = false
     c.state = if chain { .Open } else { .Idle }
     if !chain { c.modes = c.usual }
+    c.settles = .Some(if good { .Keep } else { .Undo { to: 0 } })
     let _ = c.say(if good { "COMMIT" } else { "ROLLBACK" })
     .Some(.End { how: if good { .Commit } else { .RollBack } })
 }
@@ -576,11 +636,14 @@ priv fn Client.finish(mut c: Client, s: store.Store) -> Option<Reply> {
         c.has_read = false
         c.in_batch = false
         c.is_open = false
+        c.settles = .Some(if failed { .Undo { to: 0 } } else { .Keep })
         return .Some(.End { how: if failed { .RollBack } else { .Commit } })
     }
     if !failed || c.state is .Failed { return .None }
     c.state = .Failed
-    if c.savepoints.len() > 0 { return .Some(.End { how: .UndoTo { last: c.savepoints[c.savepoints.len() - 1].last } }) }
+    let deepest = c.savepoints.len()
+    c.settles = .Some(.Undo { to: if deepest > 0 { c.savepoints[deepest - 1].mark } else { 0 } })
+    if deepest > 0 { return .Some(.End { how: .UndoTo { last: c.savepoints[deepest - 1].last } }) }
     c.forget_block(s)
     .Some(.End { how: .RollBack })
 }
