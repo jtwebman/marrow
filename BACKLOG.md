@@ -8,6 +8,15 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
 - In progress: S4-3g (arrays), S6-1 (joins), S6-4 (indexes), S4-1f (memory of computed values), S4-3i (regular expressions) and S0-C (our own Blood). S2-8b (disk reserve), S3-4d (rows that don't fit in memory), S4-3f (types of system tables) and S4-3h (functions) wait for the full set.
 
+## What comes first
+The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
+1. **Text people read:** S6-8c, sorting in the order of a language, straight from an index.
+2. **Questions over several tables:** S6-1 joins, S6-4 indexes, S6-2 grouping, S6-3 subqueries, S4-3g arrays with S3-6c (`id = ANY ($1)`, how ORMs load related rows).
+3. **The values apps store:** S6-10 dates, `bytea` and enums, S6-10a time zones, S6-10b JSON, S6-8 numbers that count up, S6-8b UUIDs.
+4. **Data that stays right:** S6-6 `ON CONFLICT`, S2-10 row locks and waiting jobs, S6-7 foreign keys.
+5. **Living with an app for years:** S4-3d and S6-5 `ALTER TABLE`, S4-3c and S6-14 what ORMs and migration tools read, S6-13 passwords and TLS, S2-8c small files.
+6. **Then:** S6-3b, S6-6b, S6-11 window functions, S4-3j formatting, S6-9 views, and search (S6-15 to S6-17).
+
 ## Questions for the user
 None right now.
 
@@ -338,12 +347,20 @@ None right now.
 - do: arrays of every type we have, several dimensions, subscripts and slices, `ANY` and `ALL`, `array_agg`, `unnest` and the usual functions; also `int2vector` and `oidvector`.
 - done when: the same comparisons cover them, and their readers have fuzz tests.
 
+### S3-6c Several keys at once
+- status: todo
+- deps: S4-3g, S6-4
+- do: `id IN (1, 2, 3)`, `id = ANY ($1)` and `id = 1 OR id = 2` look each key up instead of reading the table, in the order of the key and each once, also for the first columns of a longer key and in `UPDATE` and `DELETE`. ORMs load related rows this way.
+- done when: `sql-diff.sh` finds the same rows and errors as before, and a test counts the pages read.
+
 ### S6-8c Text in the order of a language
 - status: todo
 - deps: S4-3h
-- note: the user's call (2026-12-27): sorting by bytes is a bad default, because it puts `Äpfel` after `Zebra`. The next helper that's free does this, before S2-8c. Columns already keep the name of their collation, and names of other orders are refused. Blood has no tables for this.
-- do: Unicode's root order as the default of every new database, built in, with the version of its tables kept in the file, so that no update of a system or of Marrow changes an index without anyone knowing. Databases made before keep sorting by bytes. Then the languages that differ from it (`de-x-icu`, `sv-x-icu` and so on), a default for a whole database that's chosen when it's made, and `COLLATE` in queries, columns and indexes, `"C"` among them, with Postgres's rules for which one counts and its errors. `name` columns stay with `"C"`. Two texts are equal only if their bytes are. Say in the docs how much bigger and slower such an index is.
-- done when: Unicode's own conformance tests pass, random texts in many scripts sort as in stock with ICU, keys sort as comparing does, equal but different texts stay different, and the scripts that compare with stock start it with the same order.
+- note: the user's call (2026-12-27): sorting by bytes is a bad default, because it puts `Äpfel` after `Zebra`, and an app can't sort for itself without fetching all the rows. The next helper that's free does this. Columns already keep the name of their collation, and names of other orders are refused. Blood has no tables for this.
+- do: Unicode's root order as the default of every new database, built in, with the version of its tables kept in the file, so that no update of a system or of Marrow changes an index without anyone knowing. Databases made before keep sorting by bytes. Then the languages that differ from it (`de-x-icu`, `sv-x-icu` and so on), a default for a whole database that's chosen when it's made, and `COLLATE` in queries, columns and indexes, `"C"` among them. `name` columns stay with `"C"`. Two texts are equal only if their bytes are.
+- also: orders that ignore case, or case and accents, with `CREATE COLLATION .. (provider = icu, deterministic = false)`, so that a unique e-mail address or a search for `jose` works as people expect. Numbers inside text by their value (`kn`), so that `file2` comes before `file10`.
+- fast: `ORDER BY name LIMIT 20` reads 20 entries of an index and sorts nothing. Text that's only ASCII takes a short way. Text that's only looked up by equality needn't be read back from a key.
+- done when: Unicode's own conformance tests pass, random texts in many scripts sort as in stock with ICU apart from differences between Unicode versions, keys sort as comparing does, and a test counts the pages that a sorted page of rows reads. The docs say how much bigger and slower such an index is.
 
 ### S4-3c The first system tables
 - status: todo
@@ -404,6 +421,12 @@ Before step 5, because everything should work before we test connections and spe
 - do: Subqueries in expressions and in `FROM`, correlated ones too, `EXISTS`, `IN`, `ANY`, `ALL`, `LATERAL`, `WITH` (recursive and with changes), `UNION`, `INTERSECT`, `EXCEPT` and `VALUES` anywhere.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), with several levels of nesting.
 
+### S6-3b Functions that give rows
+- status: todo
+- deps: S6-1, S4-3g
+- do: `generate_series` for numbers and times, `unnest`, `generate_subscripts` and `regexp_matches` in `FROM`, with `WITH ORDINALITY`, and among the outputs. Apps fill the gaps in a report with the first, and insert many rows at once with `INSERT .. SELECT unnest($1), unnest($2)`.
+- done when: a series of a billion takes no more memory than one of ten, and random calls give the same rows as stock.
+
 ### S6-4 Indexes that aren't unique
 - status: doing
 - deps: S3-4d
@@ -422,10 +445,16 @@ Before step 5, because everything should work before we test connections and spe
 - do: `DO NOTHING`, `DO UPDATE` with a target or constraint, and `MERGE`.
 - done when: many threads that insert the same keys lose nothing and never get `23505` from it.
 
+### S6-6b `LISTEN` and `NOTIFY`
+- status: todo
+- deps: S4-2
+- do: `LISTEN`, `UNLISTEN`, `NOTIFY` and `pg_notify`, sent once the transaction is flushed, in that order, and never for one that was undone. Apps use it to wake up workers and to tell browsers. What waits for a slow client counts in the memory budget, and an idle listener costs what any idle connection does.
+- done when: psycopg's and node-postgres's own examples work, and with random transactions and crashes every listener hears of exactly the commits it should.
+
 ### S2-10 Row locks without a change
 - status: todo
-- deps: S4-3c
-- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
+- deps: S3-4d
+- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), and `pg_advisory_lock` and its kind (how migration tools keep each other out), kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ### S6-7 Foreign keys
@@ -436,7 +465,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-8 Sequences, `serial`, identity and generated columns
 - status: todo
-- deps: S4-3c
+- deps: S4-3h
 - do: Sequences with all their options and functions. Numbers aren't taken back, and never come twice, also after a crash.
 - done when: a crash at every write never lets a number that was handed out come again.
 

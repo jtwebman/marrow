@@ -14,6 +14,7 @@
 - **Time limit:** a transaction can stay open for 10 minutes by default, idle or busy, then it's rolled back with a clear error. Set it per database, user or session with Postgres's own `transaction_timeout`; `0` means no limit. A limit that a client sets inside a transaction replaces the default from then on, because Postgres has no default that could stand in its way; one the client chose earlier isn't replaced, as in Postgres (decided 2026-12-27). Backups, `COPY` loads and index builds are exempt: a load or a build gets 10 more minutes whenever it gets further, so only one that's stuck is ended. A limit that a client chose counts for them too, as in Postgres (2026-12-27).
 - **Time travel (later):** keep history for a chosen time, so you can query a table as it was an hour ago or undo a bad `DELETE`.
 - **Fast by design:** cache plans by query shape, skip the planner for key lookups, and save many commits with one disk flush.
+- **Like Postgres, not a copy of it** (the user's call, 2026-12-27). Drivers, ORMs and the usual tools must work without changes, answers must be right, and an error needs the right code. Beyond that, differ wherever it's simpler or faster: the words of an error, which of two mistakes comes first, odd corners nobody relies on. Never make common queries slower just to match. Differences that a user could notice go in the docs.
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
 - **One file is one database,** named like the file. A client that names no database asks for one named after its user, and is let in too, so that `psql` works without options. Any other name is refused, so nobody ends up in the wrong database.
 - **Safe defaults:** listens only on this computer until password login works. TLS goes in front, because Blood's own is unaudited.
@@ -22,7 +23,7 @@
 - **Big sorts may use 10 GB of temporary files** (`temp_mb`, decided 2026-12-27). Postgres has no limit, but one bad query that fills the disk would stop everyone's commits.
 
 ## Decided without asking
-The user wants to hear of each of these when it's made, and can change any of them.
+The user wants to hear of each of these when it's made, and can change any of them. They've seen those up to 2026-12-27 and are fine with them.
 - **A running backup is cancelled** when the disk is full and a change needs the room it holds.
 - **Sorts may take 10 GB of temporary files,** then the query fails.
 - **Defaults:** 8 KB pages, 256 MB of memory, 10,000 connections, 4 event loops.
