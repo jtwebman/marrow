@@ -76,7 +76,7 @@ pub fn Parser.select_after(mut p: Parser, first: Id<Select>) -> Id<Select> fails
     if !p.select_goes_on() { return id }
     let sorts: List<Sort> = if p.tok() is .Order { p.order_by()? } else { List {} }
     let limits = Limits {}
-    let locks: List<Lock> = List {}
+    let locks = Locks {}
     if p.tok() is .For {
         locks = p.locks()?
         limits = p.limits()?
@@ -90,10 +90,7 @@ pub fn Parser.select_after(mut p: Parser, first: Id<Select>) -> Id<Select> fails
         s.order_by = sorts
     }
     if locks.len > 0 {
-        let mark = p.mark()
-        for i in 0..s.locks.len { p.push(p.ast.item(s.locks, i)) }
-        for i in 0..locks.len { p.push(p.ast.item(locks, i)) }
-        s.locks = p.list_since(mark)
+        s.locks = p.both_locks(s.locks, locks)
     }
     if limits.offset is .Some(_) {
         if s.offset is .Some(_) { fail p.wrong("multiple OFFSET clauses not allowed", limits.offset_at) }
@@ -106,14 +103,14 @@ pub fn Parser.select_after(mut p: Parser, first: Id<Select>) -> Id<Select> fails
     if limits.ties_at != NOWHERE {
         if s.order_by.len == 0 { fail p.wrong("WITH TIES cannot be specified without ORDER BY clause", limits.ties_at) }
         for i in 0..s.locks.len {
-            if p.ast.lock(p.ast.item(s.locks, i)).wait is .SkipLocked {
+            if p.ast.lock(s.locks, i).wait is .SkipLocked {
                 fail p.wrong("SKIP LOCKED and WITH TIES options cannot be used together", limits.ties_at)
             }
         }
         s.with_ties = true
     }
+    s.height = p.taller(s.height, sorts, limits.limit, limits.offset)?
     p.ast.selects[id.at] = s
-    p.measure_select(id)?
     id
 }
 
@@ -395,15 +392,26 @@ priv fn Parser.offset(mut p: Parser, mut l: Limits) fails { Error } {
 
 priv fn Parser.eat_rows(mut p: Parser) -> bool { p.eat(.Row) || p.eat(.Rows) }
 
+/// All the locks of a query that got more in parentheses around it. They only have to be copied when
+/// a subquery in its ORDER BY, LIMIT or OFFSET had locks too, so not for every pair of parentheses.
+priv fn Parser.both_locks(mut p: Parser, a: Locks, b: Locks) -> Locks {
+    if a.len == 0 { return b }
+    let start = p.ast.locks.len().to_u32()
+    if a.start + a.len == b.start { return Locks { start: a.start, len: a.len + b.len } }
+    for i in 0..a.len { p.ast.locks.push(p.ast.lock(a, i)) }
+    for i in 0..b.len { p.ast.locks.push(p.ast.lock(b, i)) }
+    Locks { start, len: a.len + b.len }
+}
+
 /// One FOR UPDATE or more, or FOR READ ONLY.
-priv fn Parser.locks(mut p: Parser) -> List<Lock> fails { Error } {
+priv fn Parser.locks(mut p: Parser) -> Locks fails { Error } {
     if p.peek() is .Read {
         let _ = p.skip()
         let _ = p.skip()
         let _ = p.expect(.Only)?
-        return List {}
+        return Locks {}
     }
-    let mark = p.mark()
+    let start = p.ast.locks.len()
     while p.tok() is .For {
         let strength = p.lock_strength()?
         let tables: List<From> = if p.eat(.Of) { p.qualified_names()? } else { List {} }
@@ -413,9 +421,9 @@ priv fn Parser.locks(mut p: Parser) -> List<Lock> fails { Error } {
         } else {
             .Wait
         }
-        p.push(append(mut p.ast.locks, Lock { strength, tables, wait }))
+        p.ast.locks.push(Lock { strength, tables, wait })
     }
-    p.list_since(mark)
+    Locks { start: start.to_u32(), len: (p.ast.locks.len() - start).to_u32() }
 }
 
 pub fn Parser.lock_strength(mut p: Parser) -> Lock.Strength fails { Error } {
@@ -466,9 +474,7 @@ priv fn Parser.from_simple(mut p: Parser) -> Id<From> fails { Error } {
             p.with_alias(item)?
             return item
         }
-        let item = p.table_or_function()?
-        if p.ast.from(item).source is .Table { .. } { fail p.unexpected() }
-        return item
+        return p.from_function()?
     }
     p.table_or_function()?
 }
@@ -550,9 +556,9 @@ priv fn Parser.join_kind(mut p: Parser) -> JoinKind fails { Error } {
         .Full => .Full
         _ => .Inner
     }
-    if !(p.tok() is .Join) {
-        let outer = !(p.take().tok is .Inner)
-        if outer { let _ = p.eat(.Outer) }
+    if !p.eat(.Inner) && p.tok() is .Left | .Right | .Full {
+        let _ = p.skip()
+        let _ = p.eat(.Outer)
     }
     let _ = p.expect(.Join)?
     kind
@@ -566,30 +572,34 @@ priv fn Parser.table_or_function(mut p: Parser) -> Id<From> fails { Error } {
         p.table_sample()?
         return table
     }
+    let special = p.starts_special_call() || t.tok is .Rows && p.peek() is .From || t.tok is .Xmltable | .JsonTable && p.peek() is .LParen
+    if special || !t.is_column_name() { return p.from_function()? }
+    let name = p.take_name()
+    let path = p.path(.Some(name), true)?
+    if p.tok() is .LParen {
+        if path.names.len == 1 && !t.is_function_name() || path.star || path.steps.len > 0 { fail p.unexpected() }
+        let (call, _) = p.call_args(path.names)?
+        return p.function_source(p.add_call(call, t.from)?, t.from)?
+    }
+    let table = p.table_of(path, t.from, false)?
+    let _ = p.eat(.Star)
+    p.with_alias(table)?
+    p.table_sample()?
+    table
+}
+
+priv fn Parser.from_function(mut p: Parser) -> Id<From> fails { Error } {
+    let t = p.cur
     if t.tok is .Rows && p.peek() is .From { return p.rows_from()? }
     if t.tok is .Xmltable | .JsonTable && p.peek() is .LParen {
         fail p.cannot_parse(if t.tok is .Xmltable { "XMLTABLE()" } else { "JSON_TABLE()" }, t.from)
     }
-    let call = if p.starts_special() {
-        p.special()?
-    } else {
-        if !t.is_column_name() && !t.is_function_name() { fail p.unexpected() }
-        let name = p.take_name()
-        let path = if t.is_column_name() { p.path(.Some(name), true)? } else { Path { names: p.one_name(name), star: false, steps: List {}, broken: false } }
-        if p.tok() is .LParen {
-            if path.names.len == 1 && !t.is_function_name() || path.star || path.steps.len > 0 { fail p.unexpected() }
-            let (call, _) = p.call_args(path.names)?
-            p.add_call(call, t.from)?
-        } else {
-            if !t.is_column_name() { fail p.unexpected() }
-            let table = p.table_of(path, t.from, false)?
-            let _ = p.eat(.Star)
-            p.with_alias(table)?
-            p.table_sample()?
-            return table
-        }
-    }
-    let item = p.add_from(.Function { call }, t.from)?
+    let call = p.bare_call()?
+    p.function_source(call, t.from)?
+}
+
+priv fn Parser.function_source(mut p: Parser, call: Id<Expr>, at: u32) -> Id<From> fails { Error } {
+    let item = p.add_from(.Function { call }, at)?
     p.ordinality()
     p.function_alias(item)?
     item
@@ -626,7 +636,7 @@ const NO_EXPR: Id<Expr> = Id<Expr> { at: 0 }
 
 /// A function call that can't have OVER or FILTER.
 pub fn Parser.bare_call(mut p: Parser) -> Id<Expr> fails { Error } {
-    if p.starts_special() { return p.special()? }
+    if p.starts_special_call() { return p.special()? }
     let at = p.at()
     let function = p.function_name()?
     let (call, _) = p.call_args(function)?
@@ -810,8 +820,11 @@ pub fn Parser.window(mut p: Parser) fails { Error } {
 }
 
 priv fn Parser.frame(mut p: Parser) fails { Error } {
-    let between = p.tok() is .Between && !(p.peek() is .ColonColon | .Dot | .LBracket)
-    if between { let _ = p.skip() }
+    let between = p.tok() is .Between && !p.names_frame_start()
+    if between {
+        let _ = p.skip()
+        if p.tok() is .Between | .Like | .Ilike | .Similar | .NotLa { fail p.unexpected() }
+    }
     let start_at = p.at()
     let start = p.frame_end()?
     let end = CURRENT
@@ -821,11 +834,11 @@ priv fn Parser.frame(mut p: Parser) fails { Error } {
         end_at = p.at()
         end = p.frame_end()?
     }
-    if start == TO_END { fail p.refusal(.Windowing, "frame start cannot be UNBOUNDED FOLLOWING", start_at) }
-    if end == FROM_START { fail p.refusal(.Windowing, "frame end cannot be UNBOUNDED PRECEDING", end_at) }
-    if start == CURRENT && end == BEFORE { fail p.refusal(.Windowing, "frame starting from current row cannot have preceding rows", end_at) }
+    if start == TO_END { fail p.early_refusal(.Windowing, "frame start cannot be UNBOUNDED FOLLOWING", start_at) }
+    if end == FROM_START { fail p.early_refusal(.Windowing, "frame end cannot be UNBOUNDED PRECEDING", end_at) }
+    if start == CURRENT && end == BEFORE { fail p.early_refusal(.Windowing, "frame starting from current row cannot have preceding rows", end_at) }
     if start == AFTER && end <= CURRENT {
-        fail p.refusal(.Windowing, if between { "frame starting from following row cannot have preceding rows" } else { "frame starting from following row cannot end with current row" }, end_at)
+        fail p.early_refusal(.Windowing, if between { "frame starting from following row cannot have preceding rows" } else { "frame starting from following row cannot end with current row" }, end_at)
     }
     if p.eat(.Exclude) {
         if p.eat(.Current) { let _ = p.expect(.Row)? } else if !p.eat(.Group) && !p.eat(.Ties) {
@@ -833,6 +846,11 @@ priv fn Parser.frame(mut p: Parser) fails { Error } {
             let _ = p.expect(.Others)?
         }
     }
+}
+
+/// Whether the BETWEEN here is a column: what follows can only go on with an expression.
+priv fn Parser.names_frame_start(mut p: Parser) -> bool {
+    p.peek() is .Dot | .LBracket | .ColonColon | .Star | .Slash | .Percent | .Caret | .Less | .Greater | .Equal | .LessEq | .GreaterEq | .NotEq | .And | .Or | .Is | .Isnull | .Notnull | .In | .Collate
 }
 
 priv fn Parser.frame_end(mut p: Parser) -> u8 fails { Error } {

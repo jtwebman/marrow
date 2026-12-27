@@ -1,9 +1,13 @@
 """Checks Marrow's SQL parser against stock Postgres 19. Run it through scripts/sql_stock.sh."""
+import os
+import random
 import re
 import subprocess
 import sys
+import time
 
 import psycopg
+from psycopg.pq import DiagnosticField
 
 DSN = "host=127.0.0.1 user=postgres dbname=postgres"
 
@@ -52,8 +56,741 @@ def keywords():
     print("\n".join(out))
 
 
+def escape(s):
+    return s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
+
+
+def unescape(s):
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "r": "\r"}.get(m[1], m[1]), s)
+
+
+# Stock Postgres's own parse trees, rewritten in the words of `Ast.dump`
+
+KINDS = ["", "any", "all", "distinct", "not-distinct", "nullif", "in", "like", "ilike", "similar",
+         "between", "not-between", "between-symmetric", "not-between-symmetric"]
+TAGS = ["ANY", "ALL", "DISTINCT", "NOT_DISTINCT", "NULLIF", "IN", "LIKE", "ILIKE", "SIMILAR",
+        "BETWEEN", "NOT_BETWEEN", "BETWEEN_SYM", "NOT_BETWEEN_SYM"]
+DROPPED = {"42": "drop-table", "37": "drop-schema"}
+SESSION = ["current_date", "current_time", "current_time", "current_timestamp", "current_timestamp",
+           "localtime", "localtime", "localtimestamp", "localtimestamp", "current_role", "current_user",
+           "user", "session_user", "current_catalog", "current_schema"]
+
+
+class Unknown(Exception):
+    """A node only an unsupported feature has."""
+
+
+class Quoted(str):
+    pass
+
+
+def tokens(s):
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if c.isspace():
+            i += 1
+        elif c in "{}()":
+            yield c
+            i += 1
+        elif s.startswith("<>", i) and (i + 2 == n or s[i + 2] in " )}"):
+            yield None
+            i += 2
+        elif c == '"':
+            j, buf = i + 1, []
+            # A quote inside a string isn't escaped: only one before a delimiter ends it.
+            while not (s[j] == '"' and (j + 1 == n or s[j + 1] in " )}\n")):
+                if s[j] == "\\":
+                    j += 1
+                buf.append(s[j])
+                j += 1
+            yield Quoted("".join(buf))
+            i = j + 1
+        else:
+            j, buf = i, []
+            while j < n and not s[j].isspace() and s[j] not in "{}()":
+                if s[j] == "\\":
+                    j += 1
+                buf.append(s[j])
+                j += 1
+            yield "".join(buf)
+            i = j
+
+
+def read_tree(text):
+    toks = list(tokens(text))
+    pos = 0
+
+    def value():
+        nonlocal pos
+        t = toks[pos]
+        pos += 1
+        if isinstance(t, Quoted):
+            return t
+        if t == "{":
+            node = {"node": toks[pos]}
+            pos += 1
+            while toks[pos] != "}" or isinstance(toks[pos], Quoted):
+                name = toks[pos]
+                pos += 1
+                if name == "NULL":
+                    node["null"] = True
+                elif not name.startswith(":"):
+                    node["kind"] = TAGS.index(name) + 1
+                else:
+                    node[name[1:]] = value()
+            pos += 1
+            return node
+        if t == "(":
+            items = []
+            while toks[pos] != ")" or isinstance(toks[pos], Quoted):
+                items.append(value())
+            pos += 1
+            return items
+        return t
+
+    return value()
+
+
+def unwrap(detail):
+    """Undoes the server's wrapping of trees at 78 characters, except for spaces inside strings."""
+    lines = re.split(r"(?<!\\)\n", detail)
+    if lines and lines[-1] == "":
+        lines.pop()
+    out = []
+    for i, line in enumerate(lines):
+        out.append(line)
+        if i + 1 < len(lines) and (len(line) < 78 or " " in line[1:]):
+            out.append(" ")
+    return "".join(out)
+
+
+def quote(s):
+    for a, b in (("\\", "\\\\"), ('"', '\\"'), ("\n", "\\n"), ("\r", "\\r"), ("\t", "\\t")):
+        s = s.replace(a, b)
+    return f'"{s}"'
+
+
+def word(s):
+    return s if re.fullmatch(r"[a-z0-9_]+", s) else quote(s)
+
+
+def names(items):
+    return ".".join(word(n) for n in items)
+
+
+def operator(items):
+    return ".".join([word(n) for n in items[:-1]] + [items[-1]])
+
+
+def name_list(items):
+    return "(" + " ".join(word(n) for n in items) + ")"
+
+
+def at(node, field="location"):
+    loc = node.get(field)
+    return "" if loc in (None, "-1") else f"@{loc}"
+
+
+def group(head, *parts):
+    return "(" + " ".join([head] + [p for p in parts if p]) + ")"
+
+
+def flag(value, name):
+    return f":{name}" if value == "true" else ""
+
+
+def labelled(label, text):
+    return f":{label} {text}" if text else ""
+
+
+def exprs(items):
+    return [expr(e) for e in items or []]
+
+
+def constant(node):
+    if node.get("null"):
+        return "null"
+    v = node["val"]
+    if isinstance(v, Quoted):
+        return quote(v)
+    if v is None:
+        return quote("")
+    if v[0] in "bx":
+        return v[0] + quote(v[1:])
+    return v
+
+
+def steps(items):
+    out = []
+    for s in items or []:
+        if isinstance(s, str):
+            out.append("." + word(s))
+        elif s["node"] == "A_STAR":
+            out.append(".*")
+        else:
+            low = expr(s["lidx"]) if s["lidx"] else ""
+            high = expr(s["uidx"]) if s["uidx"] else ""
+            out.append(f"[{low}:{high}]" if s["is_slice"] == "true" else f"[{high}]")
+    return out
+
+
+def type_name(t):
+    if t["pct_type"] == "true":
+        raise Unknown("%TYPE")
+    name = names(t["names"])
+    mods = t["typmods"] or []
+    if name == "pg_catalog.interval" and mods:
+        shown = "(" + " ".join(constant(m) for m in mods) + ")"
+    elif mods:
+        shown = "(" + " ".join(exprs(mods)) + ")"
+    else:
+        shown = ""
+    setof = "setof " if t["setof"] == "true" else ""
+    return setof + name + shown + "[]" * len(t["arrayBounds"] or []) + at(t)
+
+
+def operation(n):
+    kind = KINDS[int(n.get("kind", 0))]
+    op = n["name"]
+    left = expr(n["lexpr"]) if n["lexpr"] else ""
+    right = n["rexpr"]
+    if kind == "":
+        return group(operator(op), left, expr(right))
+    if kind in ("any", "all"):
+        return group(kind, operator(op), left, expr(right))
+    if kind == "in":
+        return group("in" if op == ["="] else "not-in", left, *exprs(right))
+    if "between" in kind:
+        return group(kind, left, *exprs(right))
+    if kind in ("like", "ilike", "similar"):
+        negated = "not-" if op[0].startswith("!") else ""
+        args = [right]
+        if kind == "similar" or (right["node"] == "FUNCCALL" and right["funcname"] == ["pg_catalog", "like_escape"]
+                                 and right["location"] == n["location"]):
+            args = right["args"]
+        return group(negated + kind, left, *exprs(args))
+    return group(kind, left, expr(right))
+
+
+def expr(n):
+    kind = n["node"]
+    if kind == "A_CONST":
+        out = constant(n)
+    elif kind == "PARAMREF":
+        out = "$" + n["number"]
+    elif kind == "COLUMNREF":
+        fields = [f if isinstance(f, str) else None for f in n["fields"]]
+        out = ".".join("*" if f is None else word(f) for f in fields)
+    elif kind == "A_INDIRECTION":
+        return group("access", expr(n["arg"]), *steps(n["indirection"]))
+    elif kind == "A_EXPR":
+        out = operation(n)
+    elif kind == "BOOLEXPR":
+        out = group(n["boolop"], *exprs(n["args"]))
+    elif kind == "NULLTEST":
+        out = group(["null", "not-null"][int(n["nulltesttype"])], expr(n["arg"]))
+    elif kind == "BOOLEANTEST":
+        test = ["is-true", "is-not-true", "is-false", "is-not-false", "is-unknown", "is-not-unknown"]
+        out = group(test[int(n["booltesttype"])], expr(n["arg"]))
+    elif kind == "SUBLINK":
+        inner = select(n["subselect"])
+        how = int(n["subLinkType"])
+        if how in (1, 2):
+            left = expr(n["testexpr"])
+            if n["operName"] is None:
+                out = group("in-select", left, inner)
+            else:
+                out = group(["", "all-select", "any-select"][how], operator(n["operName"]), left, inner)
+        else:
+            out = group({0: "exists", 4: "scalar", 6: "array-select"}[how], inner)
+    elif kind == "CASEEXPR":
+        whens = [group("when", expr(w["expr"]), expr(w["result"])) + at(w) for w in n["args"]]
+        otherwise = labelled("else", expr(n["defresult"])) if n["defresult"] else ""
+        out = group("case", expr(n["arg"]) if n["arg"] else "", *whens, otherwise)
+    elif kind == "COALESCEEXPR":
+        out = group("coalesce", *exprs(n["args"]))
+    elif kind == "MINMAXEXPR":
+        out = group(["greatest", "least"][int(n["op"])], *exprs(n["args"]))
+    elif kind == "TYPECAST":
+        out = group("cast", expr(n["arg"]), type_name(n["typeName"]))
+    elif kind == "COLLATECLAUSE":
+        out = group("collate", expr(n["arg"]), names(n["collname"]))
+    elif kind == "A_ARRAYEXPR":
+        out = group("array", *exprs(n["elements"]))
+    elif kind == "ROWEXPR":
+        out = group("implicit-row" if n["row_format"] == "2" else "row", *exprs(n["args"]))
+    elif kind == "NAMEDARGEXPR":
+        out = group("named", word(n["name"]), expr(n["arg"]))
+    elif kind == "SQLVALUEFUNCTION":
+        out = SESSION[int(n["op"])] + (f"({n['typmod']})" if n["typmod"] != "-1" else "")
+    elif kind == "SETTODEFAULT":
+        out = "default"
+    elif kind == "FUNCCALL":
+        out = call(n)
+    else:
+        raise Unknown(kind)
+    return out + at(n)
+
+
+def call(n):
+    if n["over"] or n["ignore_nulls"] != "0" or n["agg_within_group"] == "true":
+        raise Unknown("window")
+    name = n["funcname"]
+    args = exprs(n["args"])
+    if n["funcformat"] == "3" and name[0] == "pg_catalog":
+        return group("sql", name[1], *args)
+    return group("call", names(name), *args, flag(n["agg_star"], "star"), flag(n["agg_distinct"], "distinct"),
+                 flag(n["func_variadic"], "variadic"), sorts(n["agg_order"]),
+                 labelled("filter", expr(n["agg_filter"])) if n["agg_filter"] else "")
+
+
+def sorts(items):
+    if not items:
+        return ""
+    out = []
+    for s in items:
+        order = ["", ":asc", ":desc", ":using"][int(s["sortby_dir"])]
+        if order == ":using":
+            order += " " + operator(s["useOp"])
+        out.append(group("sort", expr(s["node"]), order, ["", ":nulls-first", ":nulls-last"][int(s["sortby_nulls"])]))
+    return ":order (" + " ".join(out) + ")"
+
+
+def targets(label, items):
+    out = [group("target", expr(t["val"]), word(t["name"]) if t["name"] is not None else "") + at(t) for t in items or []]
+    return labelled(label, "(" + " ".join(out) + ")" if out else "")
+
+
+def alias(a):
+    if not a:
+        return ""
+    return ":as " + word(a["aliasname"]) + (" " + name_list(a["colnames"]) if a["colnames"] else "")
+
+
+def table(r):
+    if r["relpersistence"] != "p":
+        raise Unknown("persistence")
+    parts = [r["catalogname"], r["schemaname"], r["relname"]]
+    name = names([p for p in parts if p is not None])
+    return group("table" if r["inh"] == "true" else "only", name, alias(r["alias"])) + at(r)
+
+
+def source(n):
+    kind = n["node"]
+    if kind == "RANGEVAR":
+        return table(n)
+    if kind == "RANGESUBSELECT" and n["lateral"] == "false":
+        return group("from-select", select(n["subquery"]), alias(n["alias"]))
+    if kind == "RANGEFUNCTION" and n["lateral"] == n["ordinality"] == n["is_rowsfrom"] == "false" and not n["coldeflist"]:
+        return group("from-function", expr(n["functions"][0][0]), alias(n["alias"]))
+    if kind == "JOINEXPR":
+        how = ["join", "left-join", "full-join", "right-join"][int(n["jointype"])]
+        using = ""
+        if n["usingClause"]:
+            using = ":using " + name_list(n["usingClause"])
+            if n["join_using_alias"]:
+                using += " :using-alias " + word(n["join_using_alias"]["aliasname"])
+        return group(how, source(n["larg"]), source(n["rarg"]), flag(n["isNatural"], "natural"), using,
+                     labelled("on", expr(n["quals"])) if n["quals"] else "", alias(n["alias"]))
+    raise Unknown(kind)
+
+
+def sources(label, items):
+    return labelled(label, "(" + " ".join(source(s) for s in items) + ")" if items else "")
+
+
+def optional(label, e):
+    return labelled(label, expr(e)) if e else ""
+
+
+def select(n):
+    if n["node"] != "SELECTSTMT" or n["withClause"] or n["intoClause"] or n["windowClause"] or n["groupDistinct"] == "true":
+        raise Unknown("select")
+    locks = []
+    for lock in n["lockingClause"] or []:
+        strength = ["", "key-share", "share", "no-key-update", "update"][int(lock["strength"])]
+        locks.append(":lock " + group(strength, sources("of", lock["lockedRels"]), ["", ":skip", ":nowait"][int(lock["waitPolicy"])]))
+    op = int(n["op"])
+    if op:
+        name = ["", "union", "intersect", "except"][op] + ("-all" if n["all"] == "true" else "")
+        body = [f":{name}", select(n["larg"]), select(n["rarg"])]
+    elif n["valuesLists"]:
+        body = [":values (" + " ".join("(" + " ".join(exprs(row)) + ")" for row in n["valuesLists"]) + ")"]
+    else:
+        distinct = n["distinctClause"]
+        if distinct is not None:
+            distinct = ":distinct" if distinct == [None] else ":distinct-on (" + " ".join(exprs(distinct)) + ")"
+        body = [distinct, targets("targets", n["targetList"]), sources("from", n["fromClause"]), optional("where", n["whereClause"]),
+                labelled("group", "(" + " ".join(exprs(n["groupClause"])) + ")" if n["groupClause"] else ""),
+                optional("having", n["havingClause"])]
+    return group("select", *body, sorts(n["sortClause"]), optional("offset", n["limitOffset"]), optional("limit", n["limitCount"]),
+                 ":with-ties" if n["limitOption"] == "1" else "", *locks)
+
+
+def column_places(items):
+    return "(" + " ".join(group("column", word(c["name"]), *steps(c["indirection"])) + at(c) for c in items) + ")"
+
+
+def returning(clause):
+    if not clause:
+        return ""
+    options = [[":old", ":new"][int(o["option"])] + " " + word(o["value"]) for o in clause["options"] or []]
+    return " ".join(sorted(options, reverse=True) + [targets("returning", clause["exprs"])])
+
+
+def settings(label, items):
+    out = []
+    for d in items or []:
+        arg = d["arg"]
+        name = (word(d["defnamespace"]) + "." if d["defnamespace"] else "") + word(d["defname"])
+        if isinstance(arg, dict) and arg["node"] == "A_STAR":
+            arg = "*"
+        elif isinstance(arg, dict) and arg["node"] == "TYPENAME":
+            if len(arg["names"]) != 1 or arg["typmods"] or arg["arrayBounds"] or arg["setof"] == "true":
+                raise Unknown("type as option")
+            arg = quote(arg["names"][0])
+        elif isinstance(arg, list):
+            arg = name_list(arg)
+        elif isinstance(arg, Quoted):
+            arg = quote(arg)
+        elif arg == "true" and name in ("freeze", "header"):
+            arg = ""
+        elif arg is not None and not re.fullmatch(r"-?[0-9].*|-?\..*", arg):
+            raise Unknown("option " + str(arg))
+        out.append(group(name, arg) + at(d))
+    return labelled(label, "(" + " ".join(out) + ")" if out else "")
+
+
+def constraint(c):
+    kind = int(c["contype"])
+    keys = name_list(c["keys"]) if c["keys"] else ""
+    plain = {"deferrable": "false", "initdeferred": "false", "skip_validation": "false", "is_no_inherit": "false",
+             "without_overlaps": "false", "including": None, "indexname": None, "indexspace": None}
+    if any(c[k] != v for k, v in plain.items()) or (kind == 5 and c["is_enforced"] == "false"):
+        raise Unknown("constraint")
+    if kind == 0:
+        rule = "null"
+    elif kind == 1:
+        rule = "not-null" + keys
+    elif kind == 2:
+        rule = "default " + expr(c["raw_expr"])
+    elif kind == 5:
+        rule = "check " + expr(c["raw_expr"])
+    elif kind == 6:
+        rule = "primary-key" + keys
+    elif kind == 7:
+        rule = "unique" + keys + (" :nulls-not-distinct" if c["nulls_not_distinct"] == "true" else "")
+    else:
+        raise Unknown("constraint")
+    return group("constraint", ":name " + word(c["conname"]) if c["conname"] is not None else "", rule,
+                 settings("options", c["options"])) + at(c)
+
+
+def create_table(n):
+    for k in ("inhRelations", "partbound", "partspec", "ofTypename", "tablespacename", "accessMethod"):
+        if n[k]:
+            raise Unknown(k)
+    if n["oncommit"] != "0":
+        raise Unknown("on commit")
+    columns, constraints = [], []
+    for e in n["tableElts"] or []:
+        if e["node"] == "CONSTRAINT":
+            constraints.append(constraint(e))
+        elif e["node"] == "COLUMNDEF" and not e["compression"] and not e["storage_name"] and not e["fdwoptions"]:
+            collation = ":collate " + names(e["collClause"]["collname"]) if e["collClause"] else ""
+            columns.append(group("column", word(e["colname"]), type_name(e["typeName"]), collation,
+                                 *[constraint(c) for c in e["constraints"] or []]) + at(e))
+        else:
+            raise Unknown(e["node"])
+    return group("create-table", table(n["relation"]), flag(n["if_not_exists"], "if-not-exists"), *columns, *constraints,
+                 settings("options", n["options"]))
+
+
+def modes(options):
+    seen = {}
+    for d in options or []:
+        v = constant(d["arg"])
+        if d["defname"] == "transaction_isolation":
+            seen[0] = ":" + v.strip('"').replace(" ", "-")
+        elif d["defname"] == "transaction_read_only":
+            seen[1] = ":read-only" if v == "1" else ":read-write"
+        else:
+            seen[2] = ":deferrable" if v == "1" else ":not-deferrable"
+    return [seen[k] for k in sorted(seen)]
+
+
+def set_or_reset(n):
+    kind, name = int(n["kind"]), n["name"]
+    if kind == 3:
+        if name == "TRANSACTION":
+            return group("set-transaction", *modes(n["args"]))
+        if name == "SESSION CHARACTERISTICS" and n["is_local"] == "false":
+            return group("set-session-characteristics", *modes(n["args"]))
+        raise Unknown("snapshot")
+    if kind == 4:
+        return group("reset", word(name))
+    if kind == 5:
+        return "(reset-all)"
+    to = {0: exprs(n["args"]), 1: [":default"], 2: [":current"]}[kind]
+    return group("set-local" if n["is_local"] == "true" else "set", word(name), *to)
+
+
+def statement(n):
+    kind = n["node"]
+    if n.get("withClause") and kind != "SELECTSTMT":
+        raise Unknown("with")
+    if kind == "SELECTSTMT":
+        return select(n)
+    if kind == "INSERTSTMT":
+        if n["onConflictClause"] or n["override"] != "0":
+            raise Unknown("on conflict")
+        return group("insert", table(n["relation"]), column_places(n["cols"]) if n["cols"] else "",
+                     select(n["selectStmt"]) if n["selectStmt"] else "", returning(n["returningClause"]))
+    if kind == "UPDATESTMT":
+        sets, i, items = [], 0, n["targetList"]
+        while i < len(items):
+            value, many = items[i]["val"], 1
+            if value["node"] == "MULTIASSIGNREF":
+                many = int(value["ncolumns"])
+                value = value["source"]
+            sets.append(group("set", column_places(items[i:i + many]), expr(value)))
+            i += many
+        return group("update", table(n["relation"]), *sets, sources("from", n["fromClause"]),
+                     optional("where", n["whereClause"]), returning(n["returningClause"]))
+    if kind == "DELETESTMT":
+        return group("delete", table(n["relation"]), sources("from", n["usingClause"]),
+                     optional("where", n["whereClause"]), returning(n["returningClause"]))
+    if kind == "CREATESTMT":
+        return create_table(n)
+    if kind == "CREATESCHEMASTMT" and not n["schemaElts"]:
+        role = n["authrole"]
+        if role:
+            how = int(role["roletype"])
+            role = ":owner " + (word(role["rolename"]) if how == 0 else ["", "CURRENT_ROLE", "CURRENT_USER", "SESSION_USER", "PUBLIC"][how])
+        return group("create-schema", word(n["schemaname"]) if n["schemaname"] is not None else "", role, flag(n["if_not_exists"], "if-not-exists"))
+    if kind == "DROPSTMT":
+        what = DROPPED.get(n["removeType"])
+        if not what:
+            raise Unknown("drop")
+        shown = [names(o) if isinstance(o, list) else word(o) for o in n["objects"]]
+        return group(what, *shown, flag(n["missing_ok"], "if-exists"), ":cascade" if n["behavior"] == "1" else "")
+    if kind == "TRUNCATESTMT":
+        return group("truncate", sources("tables", n["relations"]), flag(n["restart_seqs"], "restart-identity"),
+                     ":cascade" if n["behavior"] == "1" else "")
+    if kind == "TRANSACTIONSTMT":
+        chain = flag(n["chain"], "chain")
+        how = int(n["kind"])
+        if how in (0, 1):
+            return group("begin", *modes(n["options"]))
+        if how in (2, 3):
+            return group(["commit", "rollback"][how - 2], chain)
+        if how in (4, 5, 6):
+            return group(["savepoint", "release", "rollback-to"][how - 4], word(n["savepoint_name"]))
+        raise Unknown("two-phase")
+    if kind == "VARIABLESETSTMT":
+        return set_or_reset(n)
+    if kind == "VARIABLESHOWSTMT":
+        return group("show", word(n["name"]))
+    if kind == "VACUUMSTMT":
+        rels = [table(r["relation"]) + (name_list(r["va_cols"]) if r["va_cols"] else "") for r in n["rels"] or []]
+        return group("vacuum" if n["is_vacuumcmd"] == "true" else "analyze", "(" + " ".join(rels) + ")", settings("options", n["options"]))
+    if kind == "CHECKPOINTSTMT":
+        return group("checkpoint", settings("options", n["options"]))
+    if kind == "EXPLAINSTMT":
+        return group("explain", statement(n["query"]), settings("options", n["options"]))
+    if kind == "COPYSTMT":
+        what = table(n["relation"]) if n["relation"] else statement(n["query"])
+        file = ""
+        if n["filename"] is not None:
+            file = (":program " if n["is_program"] == "true" else ":file ") + quote(n["filename"])
+        return group("copy-from" if n["is_from"] == "true" else "copy-to", what, name_list(n["attlist"]) if n["attlist"] else "", file,
+                     settings("options", n["options"]), optional("where", n["whereClause"]))
+    raise Unknown(kind)
+
+
+# Comparing
+
+class Stock:
+    """Asks stock Postgres to parse but never to run anything."""
+
+    def __init__(self):
+        self.conn = psycopg.connect(DSN, autocommit=True)
+        self.tree = None
+        self.conn.add_notice_handler(self.notice)
+        for q in ("client_min_messages = log", "debug_print_raw_parse = on", "debug_pretty_print = off"):
+            self.conn.execute("set " + q)
+
+    def notice(self, d):
+        if d.message_primary == "raw parse tree:":
+            self.tree = d.message_detail
+
+    def ask(self, query):
+        self.tree = None
+        result = self.conn.pgconn.prepare(b"", query.encode())
+        field = lambda f: (result.error_field(f) or b"").decode()
+        where = field(DiagnosticField.SOURCE_FILE)
+        if where in ("gram.y", "scan.l", "parser.c", "scansup.c") and not field(DiagnosticField.CONTEXT):
+            return "\t".join([field(DiagnosticField.SQLSTATE), field(DiagnosticField.STATEMENT_POSITION) or "0",
+                              field(DiagnosticField.MESSAGE_PRIMARY), field(DiagnosticField.MESSAGE_HINT)])
+        if self.tree is None:
+            if query.strip(" \t\r\n;") and "syntax" in where:
+                raise RuntimeError(f"no tree for {query!r}")
+            return "OK"
+        try:
+            return " ".join(["OK"] + [statement(s["stmt"]) for s in read_tree(unwrap(self.tree)) or []])
+        except Unknown as e:
+            return f"OK ?{e}"
+
+
+def ours(program, queries):
+    done = subprocess.run([program], input="".join(q + "\0" for q in queries).encode(), capture_output=True)
+    if done.returncode:
+        raise SystemExit(f"{program} ended with {done.returncode}: {done.stderr.decode()[-2000:]}")
+    return done.stdout.decode().split("\0")[:len(queries)]
+
+
+def same(a, b):
+    """The server's line wrapping adds and loses space inside strings."""
+    return a == b or re.sub(r"\s|\\n", "", a) == re.sub(r"\s|\\n", "", b)
+
+
+def read_queries(path):
+    """One query a line, or several lines each after a line that starts with `-- next`."""
+    text = open(path, encoding="utf-8", newline="").read().replace("\r\n", "\n")
+    if text.startswith("-- next") or "\n-- next" in text:
+        return [q.strip() for q in re.split(r"(?m)^-- next.*\n", text)[1:]]
+    return [unescape(line.split("\t")[0]) for line in text.split("\n") if line and not line.startswith("# ")]
+
+
+# Mistakes that stock Postgres finds after parsing, and we already while parsing.
+LATER = ("OLD cannot be specified multiple times", "NEW cannot be specified multiple times", "improper relation name (too many dotted names): ")
+
+
+def judge(answer, mine):
+    if mine.startswith("0A000") and mine != answer:
+        if not answer.startswith("OK"):
+            return "refused, but stock finds a mistake"
+        return "not supported yet" if "not supported yet: " in mine else "ONLY WE REJECT"
+    if answer.startswith("OK") and not mine.startswith("OK") and mine.split("\t")[2].startswith(LATER):
+        return "found while parsing, not after"
+    if answer.startswith("OK ?"):
+        return "NO TREE TO COMPARE"
+    if same(answer, mine):
+        return "same tree" if answer.startswith("OK") else "same error"
+    if answer.startswith("OK"):
+        return "DIFFERENT TREE" if mine.startswith("OK") else "ONLY WE REJECT"
+    return "ONLY STOCK REJECTS" if mine.startswith("OK") else "DIFFERENT ERROR"
+
+
+def show(kinds):
+    for kind, found in sorted(kinds.items()):
+        print(f"{len(found):6} {kind}")
+    features = lambda kind: ", ".join(sorted({m.split("\t")[2].removeprefix("not supported yet: ") for _, _, m in kinds.get(kind, [])}))
+    for kind in ("not supported yet", "refused, but stock finds a mistake"):
+        if kind in kinds:
+            print(f"{kind.capitalize()}: {features(kind)}")
+    for kind, found in sorted(kinds.items()):
+        if kind.isupper():
+            for q, answer, mine in found[:int(os.environ.get("SHOW", 15))]:
+                print(f"\n{kind}: {q[:600]}\n  stock: {answer[:1500]}\n  ours:  {mine[:1500]}")
+    return any(kind.isupper() for kind in kinds)
+
+
+def all_queries(paths):
+    return list(dict.fromkeys(q for p in paths for q in read_queries(p) if "\0" not in q))
+
+
+def compare(program, *paths):
+    queries = all_queries(paths)
+    stock = Stock()
+    kinds = {}
+    for q, mine in zip(queries, ours(program, queries)):
+        answer = stock.ask(q)
+        kinds.setdefault(judge(answer, mine), []).append((q, answer, mine))
+    return show(kinds)
+
+
+DATA_NOTICE = """# Queries and what stock Postgres 19 makes of each: "OK" and its tree, or SQLSTATE, position, message and hint.
+# "not supported yet" is our own answer to what Postgres accepts. Written by `scripts/sql_stock.sh write`; don't edit by hand.
+# Many queries come from Postgres's regression tests:
+# Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+# Portions Copyright (c) 1994, The Regents of the University of California
+# See licenses/postgresql.txt."""
+
+
+def write(program, *paths):
+    """Prints test data. Left out are mistakes inside what we don't parse at all, and more than three queries for
+    one thing we don't support."""
+    queries = all_queries(paths)
+    stock = Stock()
+    print(DATA_NOTICE)
+    refused = {}
+    for q, mine in zip(queries, ours(program, queries)):
+        answer = stock.ask(q)
+        kind = judge(answer, mine)
+        if kind == "refused, but stock finds a mistake":
+            continue
+        if kind == "not supported yet":
+            feature = mine.split("\t")[2]
+            refused[feature] = refused.get(feature, 0) + 1
+            if refused[feature] > 3:
+                continue
+        if kind in ("not supported yet", "found while parsing, not after"):
+            answer = mine
+        elif kind == "same tree":
+            # Ours has the space in long strings that the server's log loses.
+            answer = mine
+        print(escape(q) + "\t" + answer.replace("\n", "\\n"))
+
+
+PIECE = re.compile(r"""\s+|[A-Za-z_][A-Za-z0-9_$]*|[0-9][0-9a-zA-Z_.]*|'(?:[^']|'')*'|"[^"]*"|\$[0-9]+|::|:=|=>|[<>!]=|<>|--[^\n]*|/\*.*?\*/|.""", re.S)
+
+
+def mutate(rng, pieces, pool):
+    """One to three tokens lost, doubled, swapped, or taken from another query."""
+    out = list(pieces)
+    for _ in range(rng.choice((1, 1, 1, 2, 3))):
+        i = rng.randrange(len(out) + 1)
+        how = rng.randrange(6)
+        if how == 0 and i < len(out):
+            del out[i]
+        elif how == 1 and i < len(out):
+            out.insert(i, " " + out[i] + " ")
+        elif how == 2 and i + 2 < len(out):
+            out[i], out[i + 2] = out[i + 2], out[i]
+        elif how == 3 and i < len(out):
+            out[i] = " " + rng.choice(pool) + " "
+        elif how == 4:
+            out = out[:i]
+        else:
+            out.insert(i, " " + rng.choice(pool) + " ")
+    return "".join(out)
+
+
+def fuzz(program, seconds, seed, *paths):
+    """Compares on broken versions of the queries, which find mistakes in more places than anyone would think of."""
+    rng = random.Random(int(seed))
+    stock = Stock()
+    queries = all_queries(paths)
+    queries = [q for q, mine in zip(queries, ours(program, queries)) if len(q) < 400 and not mine.startswith("0A000")]
+    split = [PIECE.findall(q) for q in queries]
+    words = [r[0] for r in stock.conn.execute("select word from pg_get_keywords()").fetchall()]
+    pool = [p for pieces in split for p in pieces if not p.isspace() and not p.startswith(("--", "/*"))]
+    pool = words + rng.sample(sorted(pool), min(len(pool), 2 * len(words)))
+    kinds, end, count = {}, time.monotonic() + float(seconds), 0
+    while time.monotonic() < end:
+        batch = [mutate(rng, rng.choice(split), pool) for _ in range(500)]
+        for q, mine in zip(batch, ours(program, batch)):
+            answer = stock.ask(q)
+            kinds.setdefault(judge(answer, mine), []).append((q, answer, mine))
+        count += len(batch)
+    print(f"{count} broken queries from {len(queries)}, seed {seed}")
+    return show(kinds)
+
+
 def main():
-    {"keywords": keywords}[sys.argv[1]](*sys.argv[2:])
+    sys.exit({"keywords": keywords, "compare": compare, "fuzz": fuzz, "write": write}[sys.argv[1]](*sys.argv[2:]))
 
 
 main()
