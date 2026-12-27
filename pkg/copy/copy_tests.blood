@@ -1,0 +1,282 @@
+/// What stock Postgres 19 answered, then random rows and damaged data in pieces of any size.
+namespace copy
+
+/// The options of `copy t {end}`, or what's wrong with them.
+fn options(end: str) -> Result<Options, str> {
+    let ast = sql.parse("copy t $end") catch { sql.Error { message, .. } => return .Err("parse: $message") }
+    let .Copy(c) = ast.stmt(ast.statements[0].stmt) else { return .Err("not a copy") }
+    .Ok(Options.read(ast, c) catch { expr.Error { code, message, .. } => return .Err("$code $message") })
+}
+
+priv fn column(name: str, of: types.Type) -> InColumn { InColumn { name: name.clone(), of, typmod: types.NO_TYPMOD, has_default: name == "c" } }
+
+priv fn utc() -> types.Env { types.Env.new(0, types.Zone.utc()) }
+
+priv fn shown_row(r: Intake) -> str {
+    let out: Vec<str> = []
+    for i in 0..r.row.len() { out.push(if r.defaulted[i] { "<default>" } else if r.row[i] is .Null { "<null>" } else { r.row[i].to_text(utc()) }) }
+    std.text.join(out, "|")
+}
+
+/// Everything that comes out of `data`, handed over in pieces that end at `cuts`.
+fn taken(mut r: Intake, data: [u8], cuts: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let next: u64 = 0
+    loop {
+        let got = r.next(utc()) catch { expr.Error { code, message, detail, hint, context, .. } => {
+            out.push("$code $message / $detail / $hint / $context")
+            break
+        } }
+        match got {
+            .Row => out.push(shown_row(r))
+            .Skipped => out.push("skipped")
+            .End => break
+            .More => {
+                if from == data.len() && next >= cuts.len() {
+                    r.finish()
+                    continue
+                }
+                let to = if next < cuts.len() { cuts[next] } else { data.len() }
+                r.feed(data[from..to])
+                from = to
+                next += 1
+            }
+        }
+    }
+    for x in r.remarks { out.push(x.clone()) }
+    if r.summary() is .Some(x) { out.push(x) }
+    out
+}
+
+priv fn intake(o: Options, move all: Vec<InColumn>) -> Intake {
+    let names: Vec<str> = []
+    for c in all { names.push(c.name.clone()) }
+    let forced = o.forced(names, names, "t") catch { _ => Forced { quote: [], not_null: [], null: [] } }
+    Intake.new(o.clone(), forced, "t", all, 1 << 20)
+}
+
+/// Reads `data` into `t (a int, b text, c numeric default ..)`.
+priv fn into_t(end: str, data: [u8]) -> str {
+    match options("from stdin $end") {
+        .Err(e) => e
+        .Ok(o) => std.text.join(taken(mut intake(o, [column("a", .Int4), column("b", .Text), column("c", .Numeric)]), data, []), "\n")
+    }
+}
+
+test "text as stock reads it" {
+    assert into_t("", b"1\tx\t2\n2\t\\N\t\\N\n3\ta\\tb\\nc\\\\d\\x41\\101\\q\t1.005\n") == "1|x|2\n2|<null>|<null>\n3|a\tb\nc\\dAAq|1.005"
+    assert into_t("", b"1\ty\\\nz\t1\r\n") == "1|y\nz|1"
+    assert into_t("", b"1\ty\t1\r2\tz\t2\r") == "1|y|1\n2|z|2"
+    assert into_t("", b"1\ty\t1\n\\.\nrubbish") == "1|y|1"
+    assert into_t("", b"1\ty\t1\n\\.").ends_with("22P04 end-of-copy marker is not alone on its line /  /  / COPY t, line 2")
+    assert into_t("", b"1\ty\t1\n\\.\r\n").ends_with("22P04 end-of-copy marker does not match previous newline style /  /  / COPY t, line 2")
+    assert into_t("", b"1\ty\\") == "22P04 missing data for column \"c\" /  /  / COPY t, line 1: \"1\ty\\\""
+    assert into_t("", b"x\ty\t1\n") == "22P02 invalid input syntax for type integer: \"x\" /  /  / COPY t, line 1, column a: \"x\""
+    assert into_t("", b"1\ty\t1\n1\t\xff\r\t1\n").ends_with("22021 invalid byte sequence for encoding \"UTF8\": 0xff /  /  / COPY t, line 2")
+    assert into_t("", b"4\t\\xc3\t\\xa9\n") == "22021 invalid byte sequence for encoding \"UTF8\": 0xc3 /  /  / COPY t, line 1: \"4\t\\xc3\t\\xa9\""
+    assert into_t("(default '\\D')", b"1\ty\t\\D\n") == "1|y|<default>"
+    assert into_t("(default '\\D')", b"1\t\\D\t\\D\t\\D\n").contains("Column \"b\" has no default value.")
+}
+
+test "CSV as stock reads it" {
+    assert into_t("csv", b"1,x,2\n2,,\n3,\"\",3\n4,\"a,b\"\"c\nd\",4\n5, x y ,5\n6,a\"b,c\"d,6\n") == "1|x|2\n2|<null>|<null>\n3||3\n4|a,b\"c\nd|4\n5| x y |5\n6|ab,cd|6"
+    assert into_t("csv", b"1,\"x,2\n") == "22P04 unterminated CSV quoted field /  /  / COPY t, line 1: \"1,\"x,2\n\""
+    assert into_t("csv", b"1,\"a\r\nb\",2\n2,x\n").ends_with("COPY t, line 3: \"2,x\"")
+    assert into_t("csv", b"1,\"a\nb\"\"c\nd\",2\n2,x\n").ends_with("COPY t, line 2: \"2,x\"")
+    assert into_t("(format csv, quote '''', escape '\\')", b"1,'a\\'b\\\\c\\d',1\n") == "1|a'b\\c\\d|1"
+    assert into_t("(format csv, force_not_null (b), force_null (c))", b"1,,\"\"\n") == "1||<null>"
+    assert into_t("csv", b"\\.\n1,x,2\n") == "22P02 invalid input syntax for type integer: \"\\.\" /  /  / COPY t, line 1, column a: \"\\.\""
+}
+
+test "header lines" {
+    assert into_t("(header 2)", b"a\tb\tc\n1\ty\t1\n2\ty\t1\n") == "2|y|1"
+    assert into_t("(header match)", b"a\t\\142\tc\n1\ty\t1\n") == "1|y|1"
+    assert into_t("(header match)", b"") == "22P04 wrong number of fields in header line: got 1, expected 3 /  /  / COPY t, line 1: \"\""
+    assert into_t("(header match, format csv)", b"a,,c\n") == "22P04 column name mismatch in header line field 2: got null value (\"\"), expected \"b\" /  /  / COPY t, line 1: \"a,,c\""
+    assert into_t("(header)", b"\\.\n1\ty\t1\n") == ""
+}
+
+test "values that don't fit are left out when asked" {
+    assert into_t("(on_error ignore)", b"1\ty\t1\nx\ty\t1\n") == "1|y|1\nskipped\n1 row was skipped due to data type incompatibility"
+    assert into_t("(on_error ignore)", b"x\ty\n1\ty\n").contains("missing data for column \"c\"")
+    assert into_t("(on_error set_null, log_verbosity verbose)", b"x\ty\tz\n") == "<null>|y|<null>\nsetting to null due to data type incompatibility at line 1 for column \"a\": \"x\"\nsetting to null due to data type incompatibility at line 1 for column \"c\": \"z\"\nin 1 row, columns were set to null due to data type incompatibility"
+    assert into_t("(on_error ignore, reject_limit 1)", b"x\ty\t1\n2\ty\tz\n") == "skipped\n22P02 skipped more than REJECT_LIMIT (1) rows due to data type incompatibility /  /  / COPY t, line 2: \"2\ty\tz\"\n2 rows were skipped due to data type incompatibility"
+}
+
+test "options as stock checks them" {
+    for (end, want) in [
+        ("from stdin (format 'CSV')", "22023 COPY format \"CSV\" not recognized")
+        ("from stdin (nope)", "42601 option \"nope\" not recognized")
+        ("from stdin (format json, freeze)", "22023 COPY FORMAT JSON is not supported for COPY FROM")
+        ("to stdout (format json, freeze)", "22023 COPY FREEZE cannot be used with COPY TO")
+        ("to stdout (header 2)", "0A000 cannot use multi-line header in COPY TO")
+        ("from stdin (header 99999999999)", "42601 header requires a Boolean value, an integer value greater than or equal to zero, or the string \"match\"")
+        ("from stdin (null '', default '', format csv)", "0A000 NULL specification and DEFAULT specification cannot be the same")
+        ("to stdout (format csv, delimiter ',', quote ',', escape 'ab')", "22023 COPY delimiter and quote must be different")
+        ("to stdout (encoding 'latin1')", "0A000 not supported yet: COPY in the encoding \"latin1\"")
+        ("from stdin (on_error ignore, reject_limit 5.5)", "22P02 invalid input syntax for type bigint: \"5.5\"")
+        ("from stdin (format binary, on_error ignore)", "42601 only ON_ERROR STOP is allowed in BINARY mode")
+    ] {
+        let said = match options(end) { .Ok(_) => "fine", .Err(e) => e }
+        assert "$end: $said" == "$end: $want"
+    }
+}
+
+// ---- random rows ----
+
+priv fn some_value(mut t: std.Tape, of: types.Type) -> types.Value {
+    if t.pick(6) == 0 { return .Null }
+    match of {
+        .Bool => .Bool(t.bool())
+        .Int4 => .Int4(t.draw<i32>())
+        .Float8 => .Float8(t.int_span(-1000, 1000).to_f64() / 8.0)
+        .Timestamptz => .Timestamptz(t.int_span(-1_000_000_000_000_000, 1_000_000_000_000_000))
+        .Numeric => .Numeric(types.Numeric.parse("${t.int_span(-9999, 9999)}.${t.pick(100)}", types.NO_TYPMOD) ?? types.Numeric.zero())
+        _ => {
+            let s: str = ""
+            for _ in 0..t.pick(7) { s.push(["a", "\\", "\"", ",", "\t", "\n", "\r", "N", "\\N", "\\.", "é", "\u{1}", "|", " ", "x", "\u{b}"][t.pick(16)]) }
+            .Text(s)
+        }
+    }
+}
+
+priv struct Sample { way: str, names: Vec<str>, of: Vec<types.Type>, rows: Vec<Vec<types.Value>> }
+
+priv fn some_way(mut t: std.Tape) -> str {
+    if t.pick(4) == 0 { return "format binary" }
+    let is_csv = t.bool()
+    let out = if is_csv { "format csv" } else { "format text" }
+    if t.pick(3) == 0 { out.push(", delimiter E'${["|", "\\x01", ";", ","][t.pick(4)]}'") }
+    if t.pick(3) == 0 { out.push(", null '${["", "x", "NULL", "\\N"][t.pick(4)]}'") }
+    if is_csv && t.pick(3) == 0 { out.push(", quote '${["\"", "a", "''"][t.pick(3)]}'") }
+    if is_csv && t.pick(3) == 0 { out.push(", escape '${["\"", "\\", "a"][t.pick(3)]}'") }
+    if t.pick(3) == 0 { out.push(", header") }
+    out
+}
+
+priv fn some_sample(mut t: std.Tape) -> Sample {
+    let s = Sample { way: some_way(mut t), names: [], of: [], rows: [] }
+    for i in 0..t.pick(4) + 1 {
+        let names: Vec<str> = ["a", "b,\"", "c\n", "\\."]
+        s.names.push(names[i].clone())
+        s.of.push([types.Type.Text, .Text, .Int4, .Bool, .Float8, .Numeric, .Timestamptz][t.pick(7)])
+    }
+    for _ in 0..t.pick(5) {
+        let row: Vec<types.Value> = []
+        for of in s.of { row.push(some_value(mut t, of)) }
+        s.rows.push(row)
+    }
+    s
+}
+
+priv fn written(s: Sample, o: Options) -> Vec<u8> {
+    let forced = Forced { quote: Vec.filled<bool>(s.names.len(), false), not_null: [], null: [] }
+    let w = Writer.new(o.clone(), forced, s.names.clone())
+    let out = std.bytes.Bytes.new()
+    let _ = w.push_start(mut out)
+    for row in s.rows { w.push_row(mut out, row, utc()) }
+    let _ = w.push_end(mut out)
+    out.into_vec()
+}
+
+priv fn some_cuts(mut t: std.Tape, len: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    let step = [1u64, 3, 20, 200][t.pick(4)]
+    while at < len {
+        at = std.num.min(len, at + 1 + t.pick(step))
+        out.push(at)
+    }
+    out
+}
+
+/// In the text format, a value that's written like the null string is read as null.
+priv fn read_back(s: Sample, o: Options, v: types.Value) -> types.Value {
+    if v is .Null || !(o.format is .Text) { return v.clone() }
+    let w = Writer.new(o.clone(), Forced { quote: [], not_null: [], null: [] }, [])
+    let out = std.bytes.Bytes.new()
+    w.push_escaped(mut out, std.bytes.of_str(v.to_text(utc())))
+    if out.view_of() == std.bytes.of_str(o.null) { .Null } else { v.clone() }
+}
+
+priv fn sample_columns(s: Sample) -> Vec<InColumn> {
+    let out: Vec<InColumn> = []
+    for i in 0..s.of.len() { out.push(InColumn { has_default: false, ..column(s.names[i], s.of[i]) }) }
+    out
+}
+
+fn try_rows(mut t: std.Tape) {
+    let s = some_sample(mut t)
+    let (out_way, in_way) = (options("to stdout (${s.way})"), options("from stdin (${s.way})"))
+    let (.Ok(o), .Ok(i)) = (out_way, in_way) else { return }
+    // Then nobody can tell where a quoted value ends.
+    if i.format is .Csv && i.escape == i.delimiter { return }
+    let data = written(s, o)
+    let r = intake(i, sample_columns(s))
+    let cuts = some_cuts(mut t, data.len())
+    let got = taken(mut r, data, cuts)
+    let want: Vec<str> = []
+    for row in s.rows {
+        let parts: Vec<str> = []
+        for v in row {
+            let back = read_back(s, i, v)
+            parts.push(if back is .Null { "<null>" } else { back.to_text(utc()) })
+        }
+        want.push(std.text.join(parts, "|"))
+    }
+    let what = "${s.way}\n${std.text.from_utf8_lossy(data)}\n"
+    assert "$what${std.text.join(got, "\n")}" == "$what${std.text.join(want, "\n")}"
+}
+
+/// Damaged data must be told apart the same way whatever pieces it comes in, and never trap.
+fn try_damaged(mut t: std.Tape) {
+    let s = some_sample(mut t)
+    let extra = ["", ", on_error ignore", ", on_error set_null, log_verbosity verbose", ", header match", ", default 'a'"][t.pick(5)]
+    let (.Ok(o), .Ok(i)) = (options("to stdout (${s.way})"), options("from stdin (${s.way}$extra)")) else { return }
+    let data = written(s, o)
+    for _ in 0..1 + t.pick(4) {
+        let at = t.pick(data.len() + 1)
+        let pieces: Vec<[u8]> = [b"\n", b"\r", b"\r\n", b"\\.", b"\\", b"\"", b"\xff", b"\0", b"\xc3", b",", b"\t", b"a", b"\\.\n", b"\xff\xff", b"\0\0\0\x01"]
+        let piece = pieces[t.pick(15)]
+        let next: Vec<u8> = []
+        next.push_bytes(data[..at])
+        next.push_bytes(piece)
+        next.push_bytes(data[std.num.min(data.len(), at + t.pick(3))..])
+        data = next
+    }
+    let whole = taken(mut intake(i, sample_columns(s)), data, [])
+    let cuts = some_cuts(mut t, data.len())
+    let pieces = taken(mut intake(i, sample_columns(s)), data, cuts)
+    let what = "${s.way}$extra\n${std.text.from_utf8_lossy(data)}\n"
+    assert "$what${std.text.join(whole, "\n")}" == "$what${std.text.join(pieces, "\n")}"
+}
+
+test "rows come back as they were" (seed: u64) {
+    verify.property(seed: seed * 1_000_000, trials: 3_000) { mut t =>
+        try_rows(mut t)
+        true
+    }
+}
+
+test "damaged data in pieces" (seed: u64) {
+    verify.property(seed: seed * 1_000_000, trials: 3_000) { mut t =>
+        try_damaged(mut t)
+        true
+    }
+}
+
+test "a row that's too long is refused before it's all there" {
+    let .Ok(o) = options("from stdin") else { assert false; return }
+    let r = Intake.new(o, Forced { quote: [], not_null: [false], null: [false] }, "t", [column("a", .Text)], 1000)
+    let piece = Vec.filled<u8>(400, 'a')
+    let refusal = ""
+    for _ in 0..4 {
+        r.feed(piece)
+        let _ = r.next(utc()) catch { expr.Error { code, context, .. } => {
+            refusal = "$code $context"
+            break
+        } }
+    }
+    assert refusal == "53200 COPY t, line 1"
+}

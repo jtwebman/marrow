@@ -5,7 +5,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, basic SQL on one table at a time, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux and a Mac.
-- In progress: S4-2 (prepared queries), with S3-4d (rows that don't fit in memory) and S2-8b (disk reserve) side by side.
+- In progress: S4-3b (`COPY`), with S3-4d (rows that don't fit in memory), S2-8b (disk reserve) and S4-3a (`char(n)`) side by side.
 
 ## Questions for the user
 None right now.
@@ -252,8 +252,8 @@ None right now.
 - done when: 100,000 idle connections stay open in a machine or VM limited to 1 GB with no swap (stock Postgres: 383), and still answer queries; memory per connection, kernel included, is in `docs/speed.md`; 10,000 active clients work without errors; the next connection past the limit gets `53300`; and one stuck client or lock never delays the others. A container's own memory count leaves out most socket memory, so measure the whole machine.
 
 ### S4-2 Prepared queries and binary values
-- status: doing
-- note: `pkg/front/prepared.blood` and `host.blood`, explained in `docs/server.md`. A seat keeps the text, types and columns of its statements, a chair its portals; plans are shared by all of a loop's connections. `scripts/drivers.sh` runs programs with psycopg 3.2.6 and node-postgres 8.23.1, `scripts/serve-diff.sh SEED COUNT pipelines` compares every message with stock. `Client.set_aside` and `take_up` let a half-read query wait while others run. Waits for the full set.
+- status: done
+- note: `pkg/front/prepared.blood` and `host.blood`, explained in `docs/server.md`. A seat keeps the text, types and columns of its statements, a chair its portals; plans are shared by all of a loop's connections. `scripts/drivers.sh` runs programs with psycopg 3.2.6 and node-postgres 8.23.1, `scripts/serve-diff.sh SEED COUNT pipelines` compares every message with stock. `Client.set_aside` and `take_up` let a half-read query wait while others run.
 - deps: S4-1
 - done when: psycopg and node-postgres pass a test program using parameters, transactions and every step 3 type.
 

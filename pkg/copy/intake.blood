@@ -1,0 +1,357 @@
+/// Rows out of what a client sends.
+namespace copy
+
+/// A column that rows are copied into.
+pub struct InColumn {
+    pub name: str
+    pub of: types.Type
+    pub typmod: i32
+    pub has_default: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Got {
+    /// More bytes are needed first, or `finish`.
+    More
+    /// There's a row in `Intake.row`.
+    Row
+    /// The row wasn't usable, and ON_ERROR says to leave it out.
+    Skipped
+    End
+}
+
+/// How far binary data has come.
+@derive(Copy, Eq, Show)
+priv enum Part { Header, Rows, Over }
+
+@derive(Copy, Eq, Show)
+priv enum Place { Nowhere, Line, Column(u64) }
+
+pub struct Intake {
+    o: Options
+    forced: Forced
+    table: str
+    columns: Vec<InColumn>
+    /// How many bytes a row may take.
+    most: u64
+    lines: Lines
+    fields: Fields
+    to_skip: u64
+    part: Part
+    pub row: Vec<types.Value>
+    /// Which columns of the row are to get their default.
+    pub defaulted: Vec<bool>
+    at: u64
+    end: u64
+    /// Whether `at..end` is the whole line.
+    has_line: bool
+    /// Rows that were left out or have values set to null.
+    pub spoiled: u64
+    /// What to tell the client, if it asked to hear of each value.
+    pub remarks: Vec<str>
+}
+
+pub fn Intake.new(move o: Options, move forced: Forced, table: str, move columns: Vec<InColumn>, most: u64) -> Intake {
+    let lines = Lines.new(o)
+    let to_skip = if o.header is .Skip { lines: n } { n } else { 0 }
+    let defaulted = Vec.filled<bool>(columns.len(), false)
+    Intake { o, forced, table: table.clone(), columns, most, lines, fields: Fields.new(), to_skip, part: .Header, row: [], defaulted, at: 0, end: 0, has_line: false, spoiled: 0, remarks: [] }
+}
+
+pub fn Intake.feed(mut r: Intake, bytes: [u8]) { r.lines.feed(bytes) }
+
+/// Nothing more will come.
+pub fn Intake.finish(mut r: Intake) { r.lines.has_all = true }
+
+/// How much it holds on to.
+pub fn Intake.held(r: Intake) -> u64 { r.lines.held.len() }
+
+priv const SHOWN: u64 = 100
+
+/// A piece of data, cut off where it gets too long to show.
+priv fn shown(bytes: [u8]) -> str {
+    if bytes.len() <= SHOWN { return std.text.from_utf8_lossy(bytes) }
+    let cut = std.bytes.utf8_rewind_incomplete(bytes[..SHOWN], SHOWN)
+    "${std.text.from_utf8_lossy(bytes[..cut])}..."
+}
+
+priv fn Intake.line(r: Intake) -> [u8] {
+    let held: [u8] = r.lines.held
+    held[r.at..r.end]
+}
+
+/// Where it is, for whoever has to look for a mistake.
+priv fn Intake.context(r: Intake, place: Place) -> str {
+    let line = "COPY ${r.table}, line ${r.lines.number}"
+    match place {
+        .Nowhere => line
+        .Line => if r.has_line { "$line: \"${shown(r.line())}\"" } else { line }
+        .Column(i) => {
+            let name = r.columns[i].name
+            if r.o.format is .Binary { "$line, column $name" } else { "$line, column $name: \"${shown(r.fields.bytes(i, r.line()))}\"" }
+        }
+    }
+}
+
+/// What's wrong with the row that was read last, as a whole.
+pub fn Intake.blame_row(r: Intake, move e: expr.Error) -> expr.Error { expr.Error { context: r.context(.Line), ..e } }
+
+/// A mistake that stock Postgres would only meet later, when it no longer has the line.
+pub fn Intake.blame_line(r: Intake, move e: expr.Error) -> expr.Error { expr.Error { context: r.context(.Nowhere), ..e } }
+
+/// What's wrong with the default of a column that the data asked for.
+pub fn Intake.blame_column(r: Intake, column: u64, move e: expr.Error) -> expr.Error { expr.Error { context: r.context(.Column(column)), ..e } }
+
+pub fn Intake.table_context(r: Intake) -> str { "COPY ${r.table}" }
+
+priv fn too_long(most: u64) -> expr.Error { refused("53200", "a row of the data needs more than ${most >> 20} MB of memory") }
+
+pub fn Intake.next(mut r: Intake, env: types.Env) -> Got fails { expr.Error } {
+    if r.o.format is .Binary { r.next_binary()? } else { r.next_line(env)? }
+}
+
+/// Finds the next line. `.None` if it isn't all there yet.
+priv fn Intake.take_line(mut r: Intake) -> Option<bool> fails { expr.Error } {
+    r.has_line = false
+    let found = r.lines.next() catch { e => fail r.blame_line(e) }
+    match found {
+        .More => {
+            if r.lines.held.len() - r.lines.start > r.most { fail r.blame_line(too_long(r.most)) }
+            .None
+        }
+        .End => .Some(false)
+        .Line { from, to } => {
+            r.at = from
+            r.end = to
+            r.has_line = true
+            .Some(true)
+        }
+    }
+}
+
+priv fn Intake.next_line(mut r: Intake, env: types.Env) -> Got fails { expr.Error } {
+    while r.to_skip > 0 {
+        let .Some(is_there) = r.take_line()? else { return .More }
+        if !is_there { return .End }
+        r.to_skip -= 1
+    }
+    if r.part is .Header {
+        if r.o.header is .Match {
+            let .Some(is_there) = r.take_line()? else { return .More }
+            r.match_header(is_there)?
+            if !is_there { return .End }
+        }
+        r.part = .Rows
+    }
+    let .Some(is_there) = r.take_line()? else { return .More }
+    if !is_there { return .End }
+    r.split()?
+    r.take_row(env)?
+}
+
+priv fn Intake.split(mut r: Intake) fails { expr.Error } {
+    let held: [u8] = r.lines.held
+    let line = held[r.at..r.end]
+    if r.columns.is_empty() {
+        r.fields.all.clear()
+        if !line.is_empty() { fail r.blame_row(extra_data()) }
+        return
+    }
+    r.fields.split(line, r.o) catch { e => fail r.blame_row(e) }
+    for i in 0..r.fields.all.len() {
+        if !(r.fields.all[i].kind is .Default) { continue }
+        // A field too many is told later, unless it's one that can't be.
+        if i >= r.columns.len() { break }
+        if !r.columns[i].has_default { fail r.blame_row(expr.Error { code: "22P04", message: "unexpected default marker in COPY data", detail: "Column \"${r.columns[i].name}\" has no default value." }) }
+    }
+}
+
+priv fn extra_data() -> expr.Error { refused("22P04", "extra data after last expected column") }
+
+priv fn Intake.match_header(mut r: Intake, is_there: bool) fails { expr.Error } {
+    if !is_there {
+        r.at = r.lines.held.len()
+        r.end = r.at
+        r.has_line = true
+    }
+    r.split()?
+    let (got, want) = (r.fields.all.len(), r.columns.len())
+    if got != want { fail r.blame_row(refused("22P04", "wrong number of fields in header line: got $got, expected $want")) }
+    for i in 0..want {
+        let name = r.columns[i].name
+        if r.fields.all[i].kind is .Null { fail r.blame_row(refused("22P04", "column name mismatch in header line field ${i + 1}: got null value (\"${r.o.null}\"), expected \"$name\"")) }
+        let said = std.text.from_utf8_lossy(r.fields.bytes(i, r.line()))
+        if said != name { fail r.blame_row(refused("22P04", "column name mismatch in header line field ${i + 1}: got \"$said\", expected \"$name\"")) }
+    }
+}
+
+/// Turns the fields into values.
+priv fn Intake.take_row(mut r: Intake, env: types.Env) -> Got fails { expr.Error } {
+    r.row.clear()
+    let count = r.fields.all.len()
+    if count > r.columns.len() && !r.columns.is_empty() { fail r.blame_row(extra_data()) }
+    let is_spoiled = false
+    for i in 0..r.columns.len() {
+        if i >= count { fail r.blame_row(refused("22P04", "missing data for column \"${r.columns[i].name}\"")) }
+        r.defaulted[i] = false
+        let kind = r.fields.all[i].kind
+        if kind is .Default {
+            r.defaulted[i] = true
+            r.row.push(.Null)
+            continue
+        }
+        let text = if kind is .Null {
+            if !r.forced.not_null[i] {
+                r.row.push(.Null)
+                continue
+            }
+            r.o.null.clone()
+        } else { std.text.from_utf8_lossy(r.fields.bytes(i, r.line())) }
+        if !(kind is .Null) && r.forced.null[i] && text == r.o.null {
+            r.row.push(.Null)
+            continue
+        }
+        let value = types.Value.parse(r.columns[i].of, text, r.columns[i].typmod, env) catch { e => {
+            let stops = r.o.on_error is .Stop || e.code() == "0A000"
+            if stops { fail r.blame_value(i, text, error_of(e)) }
+            r.spoil(i, text, is_spoiled)?
+            if r.o.on_error is .SkipRow { return .Skipped }
+            is_spoiled = true
+            types.Value.Null
+        } }
+        r.row.push(value)
+    }
+    .Row
+}
+
+priv fn Intake.blame_value(r: Intake, column: u64, text: str, move e: expr.Error) -> expr.Error {
+    expr.Error { context: "${r.context(.Nowhere)}, column ${r.columns[column].name}: \"${shown(std.bytes.of_str(text))}\"", ..e }
+}
+
+priv fn Intake.spoil(mut r: Intake, column: u64, text: str, was_spoiled: bool) fails { expr.Error } {
+    if !was_spoiled { r.spoiled += 1 }
+    if r.o.verbosity is .Verbose {
+        let what = if r.o.on_error is .SkipRow { "skipping row" } else { "setting to null" }
+        r.remarks.push("$what due to data type incompatibility at line ${r.lines.number} for column \"${r.columns[column].name}\": \"${shown(std.bytes.of_str(text))}\"")
+    }
+    if r.o.reject_limit is .Some(n) && r.spoiled > n.to_u64() {
+        fail r.blame_row(refused("22P02", "skipped more than REJECT_LIMIT ($n) rows due to data type incompatibility"))
+    }
+}
+
+/// What to tell the client at the end about rows that ON_ERROR let through.
+pub fn Intake.summary(r: Intake) -> Option<str> {
+    if r.spoiled == 0 || r.o.verbosity is .Silent { return .None }
+    let n = r.spoiled
+    let rows = if n == 1 { "1 row" } else { "$n rows" }
+    .Some(if r.o.on_error is .SkipRow {
+        "$rows ${if n == 1 { "was" } else { "were" }} skipped due to data type incompatibility"
+    } else {
+        "in $rows, columns were set to null due to data type incompatibility"
+    })
+}
+
+// ---- binary ----
+
+/// The number at `at`, if it's there.
+priv fn number_at(bytes: [u8], at: u64, size: u64) -> Option<u64> {
+    if bytes.len() - at < size { return .None }
+    let x: u64 = 0
+    for b in bytes[at..at + size] { x = x << 8 | b.to_u64() }
+    .Some(x)
+}
+
+/// Whether all of the header is there. `.None` if more must come first.
+priv fn Intake.read_header(mut r: Intake) -> Option<bool> fails { expr.Error } {
+    let held: [u8] = r.lines.held
+    let from = r.lines.start
+    let has_all = r.lines.has_all
+    let have = held.len() - from
+    let signature: [u8] = b"PGCOPY\n\xff\r\n\0"
+    if have < signature.len() && !has_all { return .None }
+    if have < signature.len() || held[from..from + signature.len()] != signature { fail refused("22P04", "COPY file signature not recognized") }
+    let at = from + signature.len()
+    let .Some(flags) = number_at(held, at, 4) else { return if has_all { fail refused("22P04", "invalid COPY file header (missing flags)") } else { .None } }
+    if flags & 0x1_0000 != 0 { fail refused("22P04", "invalid COPY file header (WITH OIDS)") }
+    if flags & 0xFFFE_0000 != 0 { fail refused("22P04", "unrecognized critical flags in COPY file header") }
+    let .Some(more) = number_at(held, at + 4, 4) else { return if has_all { fail refused("22P04", "invalid COPY file header (missing length)") } else { .None } }
+    if more > 0x7FFF_FFFF { fail refused("22P04", "invalid COPY file header (missing length)") }
+    // What's in here is for nobody, so it needn't be kept.
+    r.to_skip = more
+    r.lines.start = at + 8
+    r.part = .Rows
+    .Some(true)
+}
+
+/// Whether the row that starts here may well be fine, but isn't all there yet.
+priv fn Intake.must_wait(r: Intake, from: u64) -> bool {
+    let held: [u8] = r.lines.held
+    let at = from
+    for _ in 0..r.columns.len() {
+        let .Some(size) = number_at(held, at, 4) else { return true }
+        at += 4
+        if size == 0xFFFF_FFFF { continue }
+        if size > 0x7FFF_FFFF || at - r.lines.start + size > r.most { return false }
+        if held.len() - at < size { return true }
+        at += size
+    }
+    false
+}
+
+priv fn Intake.next_binary(mut r: Intake) -> Got fails { expr.Error } {
+    if r.part is .Header { if r.read_header()? is .None { return .More } }
+    if r.to_skip > 0 {
+        let n = std.num.min(r.to_skip, r.lines.held.len() - r.lines.start)
+        r.lines.start += n
+        r.to_skip -= n
+        if r.to_skip > 0 {
+            if r.lines.has_all { fail refused("22P04", "invalid COPY file header (wrong length)") }
+            return .More
+        }
+    }
+    let held: [u8] = r.lines.held
+    let has_all = r.lines.has_all
+    let at = r.lines.start
+    if r.part is .Over {
+        if at < held.len() { fail r.blame_line(refused("22P04", "received copy data after EOF marker")) }
+        return if has_all { .End } else { .More }
+    }
+    if !r.lines.is_looking {
+        r.lines.is_looking = true
+        r.lines.number += 1
+    }
+    let .Some(count) = number_at(held, at, 2) else { return if has_all { .End } else { .More } }
+    if count == 0xFFFF {
+        r.lines.start = at + 2
+        r.part = .Over
+        return r.next_binary()?
+    }
+    let want = r.columns.len()
+    if count != want {
+        let said = if count > 0x7FFF { count.to_i64() - 0x1_0000 } else { count.to_i64() }
+        fail r.blame_line(refused("22P04", "row field count is $said, expected $want"))
+    }
+    if !has_all && r.must_wait(at + 2) { return .More }
+    at += 2
+    r.row.clear()
+    for i in 0..want {
+        r.defaulted[i] = false
+        let .Some(size) = number_at(held, at, 4) else { fail r.blame_column(i, cut_off()) }
+        at += 4
+        if size == 0xFFFF_FFFF {
+            r.row.push(.Null)
+            continue
+        }
+        if size > 0x7FFF_FFFF { fail r.blame_column(i, refused("22P04", "invalid field size")) }
+        if at - r.lines.start + size > r.most { fail r.blame_column(i, too_long(r.most)) }
+        if held.len() - at < size { fail r.blame_column(i, cut_off()) }
+        let value = types.Value.from_binary(r.columns[i].of, held[at..at + size], r.columns[i].typmod) catch { e => fail r.blame_column(i, error_of(e)) }
+        r.row.push(value)
+        at += size
+    }
+    r.lines.start = at
+    r.lines.is_looking = false
+    .Row
+}
+
+priv fn cut_off() -> expr.Error { refused("22P04", "unexpected EOF in COPY data") }

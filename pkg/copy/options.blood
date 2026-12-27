@@ -1,0 +1,341 @@
+/// What COPY's options ask for, checked in the order that stock Postgres does.
+namespace copy
+
+@derive(Copy, Eq, Show)
+pub enum Format { Text, Csv, Binary, Json }
+
+@derive(Copy, Eq, Show)
+pub enum Header {
+    Skip { lines: u64 }
+    /// The first line must name the columns.
+    Match
+}
+
+/// What to do with a value that its type doesn't take.
+@derive(Copy, Eq, Show)
+pub enum OnError { Stop, SkipRow, SetNull }
+
+@derive(Copy, Eq, Show)
+pub enum Verbosity { Silent, Default, Verbose }
+
+/// Columns that an option names.
+pub enum Chosen { None, All, Some(Vec<str>) }
+
+pub struct Options {
+    pub is_in: bool
+    pub format: Format = .Text
+    pub freeze: bool = false
+    pub verbosity: Verbosity = .Default
+    delimiter: u8 = '\t'
+    null: str = "\\N"
+    default: Option<str> = .None
+    header: Header = .Skip { lines: 0 }
+    quote: u8 = '"'
+    escape: u8 = '"'
+    force_quote: Chosen = .None
+    force_not_null: Chosen = .None
+    force_null: Chosen = .None
+    force_array: bool = false
+    on_error: OnError = .Stop
+    reject_limit: Option<i64> = .None
+}
+
+fn refused(code: str, message: str) -> expr.Error { expr.Error { code: code.clone(), message: message.clone() } }
+priv fn refused_at(code: str, message: str, position: u32) -> expr.Error { expr.Error { code: code.clone(), message: message.clone(), position } }
+
+/// The options as they were written, before any of them is looked at beside the others.
+priv struct Given {
+    format: Option<Format> = .None
+    delimiter: Option<str> = .None
+    null: Option<str> = .None
+    default: Option<str> = .None
+    quote: Option<str> = .None
+    escape: Option<str> = .None
+    has_header: bool = false
+}
+
+pub fn Options.read(ast: sql.Ast, c: sql.Copy) -> Options fails { expr.Error } {
+    let o = Options { is_in: c.into }
+    let g = Given {}
+    let seen: Vec<str> = []
+    for i in 0..c.options.len {
+        let x = ast.setting(ast.item(c.options, i))
+        let name = ast.text(x.name).to_owned()
+        let at = ast.position(x.at)
+        if !is_known(name) { fail refused_at("42601", "option \"$name\" not recognized", at) }
+        if seen.contains(name) { fail refused_at("42601", "conflicting or redundant options", at) }
+        o.take(mut g, name, ast, x.value, at)?
+        seen.push(name)
+    }
+    o.weigh(g)?
+    o
+}
+
+priv fn is_known(name: str) -> bool {
+    match name {
+        "format" | "freeze" | "delimiter" | "null" | "default" | "header" | "quote" | "escape" => true
+        "force_quote" | "force_not_null" | "force_null" | "force_array" | "convert_selectively" => true
+        "encoding" | "on_error" | "log_verbosity" | "reject_limit" => true
+        _ => false
+    }
+}
+
+priv fn Options.take(mut o: Options, mut g: Given, name: str, ast: sql.Ast, v: sql.SettingValue, at: u32) fails { expr.Error } {
+    match name {
+        "format" => {
+            let word = word_of(ast, name, v)?
+            g.format = .Some(match word {
+                "text" => .Text
+                "csv" => .Csv
+                "binary" => .Binary
+                "json" => .Json
+                _ => fail refused_at("22023", "COPY format \"$word\" not recognized", at)
+            })
+        }
+        "freeze" => o.freeze = truth_of(ast, name, v)?
+        "force_array" => o.force_array = truth_of(ast, name, v)?
+        "delimiter" => g.delimiter = .Some(word_of(ast, name, v)?)
+        "null" => g.null = .Some(word_of(ast, name, v)?)
+        "default" => g.default = .Some(word_of(ast, name, v)?)
+        "quote" => g.quote = .Some(word_of(ast, name, v)?)
+        "escape" => g.escape = .Some(word_of(ast, name, v)?)
+        "header" => {
+            o.header = header_of(ast, v, o.is_in)?
+            g.has_header = !(o.header is .Skip { lines: 0 })
+        }
+        "force_quote" => o.force_quote = chosen_of(ast, name, v, at)?
+        "force_not_null" => o.force_not_null = chosen_of(ast, name, v, at)?
+        "force_null" => o.force_null = chosen_of(ast, name, v, at)?
+        "convert_selectively" => { let _ = chosen_of(ast, name, v, at)? }
+        "encoding" => check_encoding(word_of(ast, name, v)?, at)?
+        "on_error" => {
+            if !o.is_in { fail refused_at("22023", "COPY ON_ERROR cannot be used with COPY TO", at) }
+            let word = word_of(ast, name, v)?
+            o.on_error = match lower(word) {
+                "stop" => .Stop
+                "ignore" => .SkipRow
+                "set_null" => .SetNull
+                _ => fail refused_at("22023", "COPY ON_ERROR \"$word\" not recognized", at)
+            }
+        }
+        "log_verbosity" => {
+            let word = word_of(ast, name, v)?
+            o.verbosity = match lower(word) {
+                "silent" => .Silent
+                "default" => .Default
+                "verbose" => .Verbose
+                _ => fail refused_at("22023", "COPY LOG_VERBOSITY \"$word\" not recognized", at)
+            }
+        }
+        _ => {
+            if v is .None { fail refused("42601", "reject_limit requires a numeric value") }
+            let n = big_int(word_of(ast, name, v)?)?
+            if n <= 0 { fail refused("22023", "REJECT_LIMIT ($n) must be greater than zero") }
+            o.reject_limit = .Some(n)
+        }
+    }
+}
+
+/// What can't go together.
+priv fn Options.weigh(mut o: Options, move g: Given) fails { expr.Error } {
+    let format = g.format ?? .Text
+    o.format = format
+    let is_csv = format is .Csv
+    if format is .Binary | .Json {
+        let mode = if format is .Binary { "BINARY" } else { "JSON" }
+        for (what, given) in [("DELIMITER", g.delimiter.is_some()), ("NULL", g.null.is_some()), ("DEFAULT", g.default.is_some())] {
+            if given { fail refused("42601", "cannot specify $what in $mode mode") }
+        }
+    }
+    let default = g.default
+    let (has_quote, has_escape) = (g.quote.is_some(), g.escape.is_some())
+    let delimiter = g.delimiter ?? (if is_csv { "," } else { "\t" })
+    let null = g.null ?? (if is_csv { "" } else { "\\N" })
+    let quote = g.quote ?? "\""
+    let escape = g.escape ?? quote.clone()
+
+    if delimiter.len() != 1 { fail refused("0A000", "COPY delimiter must be a single one-byte character") }
+    if has_line_end(delimiter) { fail refused("22023", "COPY delimiter cannot be newline or carriage return") }
+    if has_line_end(null) { fail refused("22023", "COPY null representation cannot use newline or carriage return") }
+    if default is .Some(x) && has_line_end(x) { fail refused("22023", "COPY default representation cannot use newline or carriage return") }
+    if !is_csv && "\\.abcdefghijklmnopqrstuvwxyz0123456789".contains(delimiter) { fail refused("22023", "COPY delimiter cannot be \"$delimiter\"") }
+    if g.has_header && format is .Binary { fail refused("0A000", "cannot specify HEADER in BINARY mode") }
+    if g.has_header && format is .Json { fail refused("0A000", "cannot specify HEADER in JSON mode") }
+    if !is_csv && has_quote { fail refused("0A000", "COPY QUOTE requires CSV mode") }
+    if is_csv && quote.len() != 1 { fail refused("0A000", "COPY quote must be a single one-byte character") }
+    if is_csv && quote == delimiter { fail refused("22023", "COPY delimiter and quote must be different") }
+    if !is_csv && has_escape { fail refused("0A000", "COPY ESCAPE requires CSV mode") }
+    if is_csv && escape.len() != 1 { fail refused("0A000", "COPY escape must be a single one-byte character") }
+
+    if !(o.force_quote is .None) {
+        if !is_csv { fail refused("0A000", "COPY FORCE_QUOTE requires CSV mode") }
+        if o.is_in { fail refused("0A000", "COPY FORCE_QUOTE cannot be used with COPY FROM") }
+    }
+    for (what, x) in [("FORCE_NOT_NULL", o.force_not_null is .None), ("FORCE_NULL", o.force_null is .None)] {
+        if x { continue }
+        if !is_csv { fail refused("0A000", "COPY $what requires CSV mode") }
+        if !o.is_in { fail refused("22023", "COPY $what cannot be used with COPY TO") }
+    }
+    if null.contains(delimiter) { fail refused("22023", "COPY delimiter character must not appear in the NULL specification") }
+    if is_csv && null.contains(quote) { fail refused("22023", "CSV quote character must not appear in the NULL specification") }
+    if o.freeze && !o.is_in { fail refused("22023", "COPY FREEZE cannot be used with COPY TO") }
+    if format is .Json && o.is_in { fail refused("22023", "COPY FORMAT JSON is not supported for COPY FROM") }
+    if !(format is .Json) && o.force_array { fail refused("22023", "COPY FORCE_ARRAY can only be used with JSON mode") }
+    if default is .Some(x) {
+        if !o.is_in { fail refused("0A000", "COPY DEFAULT cannot be used with COPY TO") }
+        if x.contains(delimiter) { fail refused("0A000", "COPY delimiter character must not appear in the DEFAULT specification") }
+        if is_csv && x.contains(quote) { fail refused("0A000", "CSV quote character must not appear in the DEFAULT specification") }
+        if x == null { fail refused("0A000", "NULL specification and DEFAULT specification cannot be the same") }
+    }
+    if format is .Binary && !(o.on_error is .Stop) { fail refused("42601", "only ON_ERROR STOP is allowed in BINARY mode") }
+    if o.reject_limit.is_some() && !(o.on_error is .SkipRow) { fail refused("22023", "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE") }
+
+    o.delimiter = delimiter.byte(0)
+    o.null = null
+    o.default = default
+    if is_csv {
+        o.quote = quote.byte(0)
+        o.escape = escape.byte(0)
+    }
+}
+
+priv fn has_line_end(s: str) -> bool { s.contains("\n") || s.contains("\r") }
+
+/// An option's value as the word that Postgres makes of it.
+priv fn word_of(ast: sql.Ast, name: str, v: sql.SettingValue) -> str fails { expr.Error } {
+    match v {
+        .None => fail refused("42601", "$name requires a parameter")
+        .Star => "*"
+        .Word(t) => ast.text(t).to_owned()
+        .Number { value, negated } => {
+            let sign = if negated { "-" } else { "" }
+            match value {
+                .Int(n) => "$sign$n"
+                .Number(t) => "$sign${ast.text(t)}"
+                _ => fail refused("42601", "$name requires a parameter")
+            }
+        }
+        .Words(names) => {
+            let all: Vec<str> = []
+            for i in 0..names.len { all.push(ast.name(names, i).to_owned()) }
+            std.text.join(all, ".")
+        }
+    }
+}
+
+priv fn has(all: [str], name: str) -> bool {
+    for x in all { if x == name { return true } }
+    false
+}
+
+priv fn lower(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(word) { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    out.into_str_lossy()
+}
+
+priv fn truth_in(word: str) -> Option<bool> {
+    match lower(word) {
+        "true" | "on" => .Some(true)
+        "false" | "off" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn truth_of(ast: sql.Ast, name: str, v: sql.SettingValue) -> bool fails { expr.Error } {
+    if v is .None { return true }
+    let word = word_of(ast, name, v)?
+    if v is .Number { .. } {
+        if word == "0" { return false }
+        if word == "1" { return true }
+    } else if truth_in(word) is .Some(x) {
+        return x
+    }
+    fail refused("42601", "$name requires a Boolean value")
+}
+
+priv fn header_of(ast: sql.Ast, v: sql.SettingValue, is_in: bool) -> Header fails { expr.Error } {
+    if v is .None { return .Skip { lines: 1 } }
+    let word = word_of(ast, "header", v)?
+    if truth_in(word) is .Some(x) { return .Skip { lines: if x { 1 } else { 0 } } }
+    if lower(word) == "match" {
+        if !is_in { fail refused("0A000", "cannot use \"match\" with HEADER in COPY TO") }
+        return .Match
+    }
+    let number: Option<i64> = try std.num.parse_i64(word)
+    if number is .Some(n) && n >= -0x8000_0000 && n <= 0x7FFF_FFFF {
+        if n < 0 { fail refused("22023", "a negative integer value cannot be specified for header") }
+        if n > 1 && !is_in { fail refused("0A000", "cannot use multi-line header in COPY TO") }
+        return .Skip { lines: n.to_u64() }
+    }
+    fail refused("42601", "header requires a Boolean value, an integer value greater than or equal to zero, or the string \"match\"")
+}
+
+priv fn chosen_of(ast: sql.Ast, name: str, v: sql.SettingValue, at: u32) -> Chosen fails { expr.Error } {
+    match v {
+        .Star => if name == "convert_selectively" { fail refused_at("22023", "argument to option \"$name\" must be a list of column names", at) } else { .All }
+        .Words(names) => {
+            let all: Vec<str> = []
+            for i in 0..names.len { all.push(ast.name(names, i).to_owned()) }
+            .Some(all)
+        }
+        _ => fail refused_at("22023", "argument to option \"$name\" must be a list of column names", at)
+    }
+}
+
+priv fn big_int(word: str) -> i64 fails { expr.Error } {
+    let v = types.Value.parse(.Int8, word, types.NO_TYPMOD, types.Env.new(0, types.Zone.utc())) catch { e => fail error_of(e) }
+    if v is .Int8(n) { n } else { 0 }
+}
+
+fn error_of(e: types.Error) -> expr.Error { expr.Error { code: e.code(), message: e.message(), detail: e.detail(), hint: e.hint() } }
+
+/// The names that Postgres knows, without what it skips when it compares them.
+priv const ENCODINGS: str = " abc alt big5 euccn eucjis2004 eucjp euckr euctw gb18030 gbk iso88591 iso885910 iso885913 iso885914 iso885915 iso885916 iso88592 iso88593 iso88594 iso88595 iso88596 iso88597 iso88598 iso88599 johab koi8 koi8r koi8u latin1 latin10 latin2 latin3 latin4 latin5 latin6 latin7 latin8 latin9 mskanji muleinternal shiftjis shiftjis2004 sjis sqlascii tcvn tcvn5712 uhc unicode utf8 vscii win win1250 win1251 win1252 win1253 win1254 win1255 win1256 win1257 win1258 win866 win874 win932 win936 win949 win950 windows1250 windows1251 windows1252 windows1253 windows1254 windows1255 windows1256 windows1257 windows1258 windows866 windows874 windows932 windows936 windows949 windows950 "
+
+priv fn check_encoding(word: str, at: u32) fails { expr.Error } {
+    let plain = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(lower(word)) { if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' { plain.push_byte(b) } }
+    let name = plain.into_str_lossy()
+    if name == "utf8" || name == "unicode" { return }
+    if name.is_empty() || !ENCODINGS.contains(" $name ") { fail refused_at("22023", "argument to option \"encoding\" must be a valid encoding name", at) }
+    fail refused_at("0A000", "not supported yet: COPY in the encoding \"$word\"", at)
+}
+
+/// Which columns of `all` an option is about. `known` are those the table has too, though this COPY leaves them out.
+priv fn Chosen.places(c: Chosen, what: str, all: [str], known: [str], table: str) -> Vec<bool> fails { expr.Error } {
+    let names = match c {
+        .None => return Vec.filled<bool>(all.len(), false)
+        .All => return Vec.filled<bool>(all.len(), true)
+        .Some(names) => names
+    }
+    let out = Vec.filled<bool>(all.len(), false)
+    let of_table = if table.is_empty() { "" } else { " of relation \"$table\"" }
+    for i in 0..names.len() {
+        if !has(known, names[i]) { fail refused("42703", "column \"${names[i]}\"$of_table does not exist") }
+        if has(names[..i], names[i]) { fail refused("42701", "column \"${names[i]}\" specified more than once") }
+    }
+    for name in names {
+        let found = false
+        for k in 0..all.len() {
+            if all[k] == name {
+                out[k] = true
+                found = true
+            }
+        }
+        if !found { fail refused("42P10", "$what column \"$name\" not referenced by COPY") }
+    }
+    out
+}
+
+/// The options for the columns that are copied, in their order.
+pub struct Forced { quote: Vec<bool>, not_null: Vec<bool>, null: Vec<bool> }
+
+/// `known` are all columns of the table, whose name is empty for a query.
+pub fn Options.forced(o: Options, all: [str], known: [str], table: str) -> Forced fails { expr.Error } {
+    Forced {
+        quote: o.force_quote.places("FORCE_QUOTE", all, known, table)?
+        not_null: o.force_not_null.places("FORCE_NOT_NULL", all, known, table)?
+        null: o.force_null.places("FORCE_NULL", all, known, table)?
+    }
+}
