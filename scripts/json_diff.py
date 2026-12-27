@@ -204,7 +204,10 @@ def make(seed, count):
     out = []
 
     def ask(*a):
-        out.append("\t".join([a[0]] + [esc(None if x is None else str(x)) for x in a[1:]]))
+        q = "\t".join([a[0]] + [esc(None if x is None else str(x)) for x in a[1:]])
+        # Python lets half a surrogate pair through where it takes documents apart.
+        if not any("\ud800" <= c < "\ue000" for c in q):
+            out.append(q)
 
     def about(d, clean):
         for f in FUNCTIONS:
