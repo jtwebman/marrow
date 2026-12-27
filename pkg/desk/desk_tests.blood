@@ -584,7 +584,9 @@ test "with every helper in a thread of its own, nobody waits for ever, and all t
         defer b.free()
         let pages = std.sync.Mutex.new<Option<store.PageWriter>>(std.mem.take(mut writer))
         let (clock, here) = (std.sync.Atomic.new<u64>(1), std.sync.Atomic.new<u64>(PLACES))
+        let all_of_them = crew.Crew.new(PLACES + 5)
         let tales = std.tasks.for_n_bounded(PLACES + 5, PLACES + 5, { job =>
+            all_of_them.gather()
             if job < PLACES {
                 let tale = host(d, s, b, t, job, seed, clock)
                 if here.fetch_sub(1, .AcqRel) == 1 { d.close() }
@@ -620,4 +622,239 @@ test "with every helper in a thread of its own, nobody waits for ever, and all t
         assert diary.what_is_wrong(ROWS, diaries) == .None
         assert broken == 0 && told > 0 && d.open() == 0 && d.take_troubles().len() == 0
     }
+}
+
+priv fn put(s: store.Store, mut pw: store.PageWriter, mut w: store.Worker, mut x: store.Txn, t: store.Tree, key: u64, what: store.Write) needs { std.sys.Fs } fails { store.Error } {
+    while (try s.write(mut w, mut x, t, key_bytes(key), what, .None)) is .Err(stop) { help_out(s, mut pw, stop)? }
+}
+
+priv fn has_none_waiting(d: Desk) -> bool { d.rows.with { mut m => m.len() } == 0 }
+
+test "who waits for a row is told when it's given back, and when nobody can change anything any more" {
+    provide { std.sys.MemFs } {
+        let t = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+        defer s.close()
+        let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+        let pw = taken
+        let d = Desk.new(1, 1 << 30)
+        defer d.free()
+        let b = Rung.new()
+        defer b.free()
+        let (who, w) = (Who { at: 0, id: 5 }, store.Worker.new(4096, 4))
+        let (one, two) = (store.Txn.new(), store.Txn.new())
+        put(s, mut pw, mut w, mut one, t, ROWS, .Delete)?
+        let mark = one.last
+        put(s, mut pw, mut w, mut one, t, ROWS + 1, .Delete)?
+        put(s, mut pw, mut w, mut two, t, ROWS + 2, .Delete)?
+        let held = store.Stop.Wait { txn: one.id }
+
+        // It got tired of waiting.
+        assert d.ask(s, who, mut two, held) is .Wait
+        d.forget(who)
+        assert has_none_waiting(d) && d.open() == 0
+
+        // Only some rows are given back. The other transaction goes on.
+        assert d.ask(s, who, mut two, held) is .Wait
+        d.undo_to(s, b, mut w, mut one, mark)?
+        assert d.look(who) is .Go && has_none_waiting(d)
+
+        // The log stops before it asks. Nobody will come to tell it later.
+        s.wal.stop()
+        assert d.ask(s, who, mut two, held) is .Not { why: .Stopped { stop: .WritesStopped } }
+        assert has_none_waiting(d) && d.open() == 0
+    }
+}
+
+/// Adds rows until no more pages may be changed before some are written.
+priv fn crowd(s: store.Store, mut pw: store.PageWriter, mut w: store.Worker, mut x: store.Txn, t: store.Tree) needs { std.sys.Fs } fails { store.Error } {
+    let n: u64 = 0
+    loop {
+        match try s.write(mut w, mut x, t, key_bytes(1_000_000 + n), .Insert { body: body_of(n) }, .None) {
+            .Ok(_) => n += 1
+            .Err(.Memory) => return
+            .Err(stop) => help_out(s, mut pw, stop)?
+        }
+    }
+}
+
+/// Every frame that isn't changed is being read into. Nobody ever finishes these reads.
+priv fn keep_reading(s: store.Store) {
+    let (page, full) = (1u64 << 40, 0u64)
+    while full < 3 {
+        full = if s.pager.cache.claim(page) is .Full { full + 1 } else { 0 }
+        page += 1
+    }
+}
+
+test "a page that finds no room is read once there is some, and history is written out as often as it's asked for" {
+    provide { std.sys.MemFs } {
+        let t = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+        defer s.close()
+        let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+        let pw = taken
+        let d = Desk.new(1, 1 << 30)
+        defer d.free()
+        let b = Rung.new()
+        defer b.free()
+        let (who, x, w) = (Who { at: 0, id: 5 }, store.Txn.new(), store.Worker.new(4096, 4))
+        let r = Reader.new()
+        for _ in 0u64..3 {
+            assert d.ask(s, who, mut x, .HistoryFull) is .Wait
+            assert d.read_turn(s, b, mut r, false) is .Did
+            assert d.look(who) is .Go
+        }
+        crowd(s, mut pw, mut w, mut x, t)?
+        let (at, into) = (s.snapshot(std.u64.MAX), Vec.new<u8>())
+        let cold: Option<(u64, u64)> = .None
+        for key in ROWS..ROWS + FILLER {
+            if (try s.read(mut w, store.View { at, txn: 0 }, t, key_bytes(key), mut into)) is .Err(.Read { page, from }) { cold = .Some((page, from)) }
+        }
+        s.let_go(at)
+        let .Some((page, from)) = cold else { assert false; return }
+        keep_reading(s)
+        assert d.ask(s, who, mut x, .Read { page, from }) is .Wait
+        assert d.read_turn(s, b, mut r, false) is .Did
+        assert d.look(who) is .Wait
+        // The log goes first, or no page may be written.
+        s.flush()?
+        let h = Writer.new(d, pw)
+        assert d.write_turn(s, b, mut h, false) is .Did
+        assert d.look(who) is .Go
+        assert s.fetch(page, from)? is .None
+    }
+}
+
+test "the sweeper goes on by itself after it had to wait for room" {
+    provide { std.sys.MemFs } {
+        let t = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+        defer s.close()
+        let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+        let pw = taken
+        let d = Desk.new(1, 1 << 30)
+        defer d.free()
+        let b = Rung.new()
+        defer b.free()
+        let (x, w) = (store.Txn.new(), store.Worker.new(4096, 4))
+        let c = Sweeper.new(s, store.Cleaner.new())
+        for key in ROWS..ROWS + FILLER { put(s, mut pw, mut w, mut x, t, key, .Delete)? }
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        let other = store.Txn.new()
+        crowd(s, mut pw, mut w, mut other, t)?
+        let h = Writer.new(d, pw)
+        d.budget.nudge()
+        let (waited, turns) = (0u64, 0u64)
+        // Once nudged, nobody nudges it again but the desk itself.
+        while d.sweep_turn(s, b, mut c, false) is .Did {
+            turns += 1
+            assert turns < 10_000
+            if d.write_turn(s, b, mut h, false) is .Did { waited += 1 }
+        }
+        assert waited > 0 && d.open() == 0
+        // Only the flush that `tick` asks for is missing.
+        s.flush()?
+        d.budget.nudge()
+        assert d.sweep_turn(s, b, mut c, false) is .Did
+        assert s.txns.count() == 1
+    }
+}
+
+test "checkpoints are made when enough log has piled up" {
+    provide { std.sys.MemFs } {
+        let t = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+        defer s.close()
+        let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+        let pw = taken
+        let d = Desk.new(1, 10_000)
+        defer d.free()
+        let b = Rung.new()
+        defer b.free()
+        let (x, w, f) = (store.Txn.new(), store.Worker.new(4096, 4), Flusher.new())
+        let began = pw.header().replay_from
+        for key in 0u64..20 { put(s, mut pw, mut w, mut x, t, key, .Insert { body: body_of(key) })? }
+        let h = Writer.new(d, pw)
+        assert d.write_turn(s, b, mut h, false) is .Idle
+        d.flushes.nudge()
+        assert d.flush_turn(s, b, mut f, false) is .Did
+        // Finished in as many turns as it takes.
+        let turns: u64 = 0
+        while d.write_turn(s, b, mut h, false) is .Did {
+            turns += 1
+            assert turns < 100
+        }
+        assert turns > 0 && h.pages.header().replay_from > began
+    }
+}
+
+test "only a lost old version is taken for a snapshot that was cut off" {
+    provide { std.sys.MemFs } {
+        let _ = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+        defer s.close()
+        let d = Desk.new(1, 1 << 30)
+        defer d.free()
+        let b = Rung.new()
+        defer b.free()
+        let (e, w, x) = (Errand.new(Who { at: 0, id: 5 }), store.Worker.new(4096, 4), store.Txn.new())
+        let seen = s.snapshot(1)
+        assert s.snapshots.cut_off(2) == 1
+        let lost = Answer.Not { why: .Failed { error: .Busy } }
+
+        assert e.flush(d, s, std.u64.MAX - 1) is .Wait
+        d.stop_waiting_for(b, e.who, lost.clone())
+        assert e.resume(d, s, mut w, .Some(seen)) is .Not { why: .Failed { .. } }
+
+        assert e.stopped(d, s, mut w, mut x, .Old { at: row.Past { file: 0, offset: 0 } }) is .Wait
+        d.stop_waiting_for(b, e.who, lost)
+        assert e.resume(d, s, mut w, .Some(seen)) is .Not { why: .Stopped { stop: .TimedOut } }
+        s.let_go(seen)
+    }
+}
+
+/// Answers the request that `who` has open.
+priv fn Desk.stop_waiting_for<B: ?Discard + Bell>(d: Desk, b: B, who: Who, move answer: Answer) {
+    let places: [std.sync.Mutex<Map<Who, Asked>>] = d.asked.view_linear()
+    let number = places[who.at].with { mut m => if m.get_view(who) is .Some(a) { a.number } else { 0 } }
+    d.answer(b, Ticket { who, number }, move answer)
+}
+
+test "whichever file can't be flushed, nothing may be changed after that" {
+    let (data, old) = (0u64, 0u64)
+    for at in 1u64..200 {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let t = furnish()?
+            let writer: Option<store.PageWriter> = .None
+            let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+            defer s.close()
+            let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+            let pw = taken
+            let d = Desk.new(1, 10_000)
+            defer d.free()
+            let b = Rung.new()
+            defer b.free()
+            let (x, w) = (store.Txn.new(), store.Worker.new(4096, 4))
+            for key in 0u64..20 { put(s, mut pw, mut w, mut x, t, key, .Insert { body: body_of(key) })? }
+            for key in 0u64..20 { put(s, mut pw, mut w, mut x, t, key, .Update { body: body_of(key + 1) })? }
+            s.retire(mut w)
+            let h = Staff { reader: Reader.new(), flusher: Flusher.new(), writer: Writer.new(d, pw), sweeper: Sweeper.new(s, store.Cleaner.new()) }
+            faultdisk.Control.arm(.Error, at, at)
+            d.jobs.put(.Spill)
+            d.flushes.nudge()
+            for _ in 0u64..6 { for which in 0u64..4 { let _ = h.turn(d, s, b, which) } }
+            faultdisk.Control.disarm()
+            if h.writer.pages.is_stopped() { data += 1 }
+            if s.history.is_stopped() { old += 1 }
+            assert s.wal.is_stopped() || !(h.writer.pages.is_stopped() || s.history.is_stopped())
+        }
+    }
+    assert data > 0 && old > 0
 }
