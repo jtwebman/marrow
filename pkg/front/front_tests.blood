@@ -89,6 +89,8 @@ priv struct Client {
     /// It asked something, and the answer isn't complete.
     waits: bool
     welcomed: bool
+    /// It knows the columns of the rows that come.
+    has_columns: bool
 }
 
 priv fn dial() -> Option<i32> needs { std.sys.Net } {
@@ -125,7 +127,7 @@ priv fn push_message(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
 priv fn Client.new(fd: i32, minor: u32, settings: [str]) -> Client {
     let says = std.bytes.Bytes.new()
     push_startup(mut says, minor, settings)
-    Client { fd, says, said: 0, heard: std.bytes.Bytes.new(), is_over: false, at: 0, process: 0, key: [], now: Answer.new(), answers: [], queue: [], waits: false, welcomed: false }
+    Client { fd, says, said: 0, heard: std.bytes.Bytes.new(), is_over: false, at: 0, process: 0, key: [], now: Answer.new(), answers: [], queue: [], waits: false, welcomed: false, has_columns: false }
 }
 
 priv fn Client.ask(mut c: Client, text: str) {
@@ -208,13 +210,26 @@ priv fn Client.read(mut c: Client) {
                 c.process = std.bytes.load_u32_be(body, 0)
                 c.key = body.slice(4, body.len())
             }
-            'T' | 'N' | 'I' => { assert c.waits }
-            'D' => c.now.rows.push(row_of(body))
-            'C' => c.now.tags.push(std.text.from_utf8_lossy(body[..body.len() - 1]))
+            'T' => {
+                assert c.waits && !c.has_columns
+                c.has_columns = true
+            }
+            'N' | 'I' => { assert c.waits }
+            'D' => {
+                assert c.has_columns
+                c.now.rows.push(row_of(body))
+            }
+            'C' => {
+                let tag = std.text.from_utf8_lossy(body[..body.len() - 1])
+                assert c.has_columns || !tag.starts_with("SELECT")
+                c.has_columns = false
+                c.now.tags.push(tag)
+            }
             'E' => c.now.codes.push(field(body, 'C'))
             'Z' => {
                 assert !c.welcomed || c.waits
                 c.now.status = body[0]
+                c.has_columns = false
                 c.answers.push(std.mem.replace(mut c.now, Answer.new()))
                 c.welcomed = true
                 c.waits = false
@@ -278,7 +293,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, Leaver }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -421,6 +436,8 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Garbage { seed } => garbage(f, mut t, seed)?
         .SlowClient => slow_client(f, mut t)?
         .Turns => turns(f, mut t)?
+        .Crowd => crowd(f, mut t)?
+        .Leaver => leaver(f, mut t)?
     }
     t.settle(f)?
     for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind(), 0) }
@@ -479,6 +496,19 @@ priv fn cancels(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.
     fill(f, mut t)?
     let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 2, ME)?)
     assert t.answer(f, mut a, "begin; update t set b = 0 where a = 1")?.status == 'T'
+    // One in the other loop.
+    let other = visitor(mut t, f, 0, ME)?
+    if other.process >> 25 == b.process >> 25 {
+        let next = visitor(mut t, f, 0, ME)?
+        hang_up(other.fd)
+        other = next
+    }
+    assert other.process >> 25 != b.process >> 25
+    other.ask("update t set b = 1 where a = 1")
+    t.pass(f, mut other, 500)?
+    ask_to_cancel(other, true)
+    std.test.assert_eq("in the other loop", t.answer(f, mut other, "")?.codes == ["57014"], true)
+    hang_up(other.fd)
     // While it waits for a row.
     b.ask("update t set b = 1 where a = 1")
     t.pass(f, mut b, 500)?
@@ -523,6 +553,9 @@ priv fn unsupported(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.
         std.test.assert_eq("one error up to the Sync", x.codes == ["0A000"] && x.status == (if block { 'E' } else { 'I' }), true)
     }
     assert t.answer(f, mut c, "rollback")?.status == 'I'
+    let y = t.answer(f, mut c, "select 1; select 1/0; select 2")?
+    assert y.rows == ["1"] && y.codes == ["22012"]
+    assert t.answer(f, mut c, "select 1 where false")?.tags == ["SELECT 0"]
     push_message(mut c.says, 'Q', b"select \xff")
     c.waits = true
     assert t.answer(f, mut c, "")?.codes == ["22021"]
@@ -590,6 +623,44 @@ priv fn slow_client(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.
     hang_up(quick.fd)
 }
 
+/// What sessions take is given back, but for a few chairs.
+priv fn crowd(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    let all: Vec<Client> = []
+    for _ in 0u64..40 { all.push(visitor(mut t, f, 0, ME)?) }
+    std.test.assert_eq("40 seats", f.house.store.memory_used() == used + 40 * SEAT_COST, true)
+    for i in 0..all.len() { assert t.answer(f, mut all[i], "begin")?.status == 'T' }
+    std.test.assert_eq("40 chairs", t.hosts[0].seated() + t.hosts[1].seated() == 40 && f.house.store.memory_used() >= used + 40 * (SEAT_COST + CHAIR_COST), true)
+    for i in 0..all.len() { assert t.answer(f, mut all[i], "commit")?.status == 'I' }
+    std.test.assert_eq("no chairs", t.hosts[0].seated() + t.hosts[1].seated(), 0)
+    for c in all { hang_up(c.fd) }
+    t.settle(f)?
+    let kept = (t.hosts[0].chairs.len() + t.hosts[1].chairs.len()) * CHAIR_COST
+    std.test.assert_eq("$kept kept, and memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used() == used + kept && kept <= 2 * SPARE * CHAIR_COST, true)
+}
+
+/// Undoing much takes the disk, and goes on though the client is gone.
+priv fn leaver(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    for i in 1u64..8 { assert t.answer(f, mut a, "insert into t select a + ${ROWS << (i - 1)}, b, c from t")?.codes.is_empty() }
+    assert t.answer(f, mut a, "begin; update t set b = 0 where a >= 0")?.tags.len() == 2
+    // So that the pages it changed aren't in memory any more.
+    assert t.answer(f, mut b, "select max(c) from t")?.codes.is_empty()
+    hang_up(a.fd)
+    let r = std.rand.seeded(9)
+    let (seen, steps) = (0u64, 0u64)
+    while steps < 100_000 && (steps < 100 || t.hosts[0].left_behind() + t.hosts[1].left_behind() > 0) {
+        t.turn(f, mut r)?
+        seen = std.num.max(seen, t.hosts[0].left_behind() + t.hosts[1].left_behind())
+        steps += 1
+    }
+    std.test.assert_eq("it had to wait, and got done in $steps", seen == 1 && steps < 100_000, true)
+    assert t.answer(f, mut b, "select sum(b), count(*) from t")?.rows == ["${(ROWS << 7) * EACH}|${ROWS << 7}"]
+    hang_up(b.fd)
+}
+
 /// A long statement doesn't keep others of the same loop waiting.
 priv fn turns(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     let all: Vec<Client> = []
@@ -605,6 +676,14 @@ priv fn turns(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Po
         for i in 0u64..4 { all[i].act(mut r) }
     }
     std.test.assert_eq("$quick quick ones meanwhile", quick > 60, true)
+    t.settle(f)?
+    // Everything it asks for is in memory, and it doesn't listen.
+    let used = f.house.store.memory_used()
+    all[0].ask("select a, a, a, a, a, a, a, a from n")
+    assert all[0].say(1000)
+    for _ in 0u64..500 { t.turn(f, mut r)? }
+    std.test.assert_eq("memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used() < used + 4 * server.CHUNK, true)
+    assert t.answer(f, mut all[0], "")?.tags == ["SELECT 16384"]
     for c in all { hang_up(c.fd) }
 }
 
@@ -638,6 +717,14 @@ test "a client that asks for much and listens slowly takes little memory and hol
 
 test "long statements and short ones take turns" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Turns)? }
+}
+
+test "memory and places are given back" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Crowd)? }
+}
+
+test "much that a client left behind is undone, though that takes the disk" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Leaver)? }
 }
 
 test "garbage harms only whoever sends it" (seed: u64) {
