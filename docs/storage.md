@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R31** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R33** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -110,6 +110,15 @@ Its changed pages and its history are written out as memory fills, and all of it
 - **The commit list is short:** a snapshot also remembers the next transaction number. Whatever has that number or a higher one began later and is hidden without looking. So the list only needs unfinished transactions, those that some snapshot saw running and that committed since, and those with cleaning left. A reader that stays for 10 minutes doesn't make it grow. A transaction that's in neither can be seen by everyone. A number below which that's true for all is kept beside it, so most rows need no lookup.
 - **The oldest snapshot:** each loop keeps a list of its own snapshots, and takes the flushed position while holding that list's lock. The cleaner reads the flushed position first and the lists after, so it can't miss one.
 - **Time limit:** a snapshot can be cut off when its time is up, and what only it needed then goes. A reader checks after every step whether its snapshot still counts, and throws away what it read if not. A write checks too, with the row locked: a conflict it should find may be forgotten by then.
+
+### Indexes and old snapshots
+
+Rows change in place, so an index can't point at one version of a row. It doesn't have to: **an index is a tree with versions of its own, read with the same snapshot as its table.**
+
+- **An entry is a row** in the index's tree. It has the indexed values, and the key of the table's row. Changing an indexed value deletes one entry and inserts another, in the transaction that changes the row. The old entry stays as a deleted row's marker for as long as some snapshot can see it, like any other deleted row, and goes the same way.
+- **R32. Whoever finds an entry must read its row with the same snapshot and transaction.** Every change brings the index in step before the statement ends, so at each commit the index equals its table. What a snapshot shows is the state after some commits, so an entry it shows leads to a row it shows, with the values the entry has. An old snapshot sees the old entry, and through history the old row. If there's no row, the file is damaged (`XX001`).
+- **R33. A new index is used only by snapshots that are newer than it.** The table is held from before the first row is read until the commit, so at that commit the index equals the table. An older snapshot doesn't find the index in the catalog. The one exception is a repeatable read transaction that makes an index itself: its snapshot is older than the entries, so it keeps the index up to date but doesn't read by it.
+- **The condition still runs for each row.** The index only says where to look, so it may leave too much to read, never too little.
 
 ### What a change does
 

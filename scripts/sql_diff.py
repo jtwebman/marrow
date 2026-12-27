@@ -64,6 +64,12 @@ INDEXES = [
     # what one transaction does and takes back
     ["create table t (a int, b int)", "insert into t values (1, 1), (2, 2), (3, 3)", "begin", "create index i on t (b)", "select * from t where b = 2", "update t set b = 9 where b = 2", "savepoint x", "drop index i", "select * from t where b = 9", "insert into t values (4, 9)", "rollback to x", "select * from t where b = 9", "create unique index i on t (a)", "rollback to x", "insert into t values (5, 9)", "commit", "select * from t where b = 9 order by a", "begin", "drop index i", "create index j on t (a)", "rollback", "drop index j", "drop index i", "begin", "delete from t", "create unique index i on t (a)", "insert into t values (1, 1), (1, 2)", "commit", "select * from t order by a", "begin", "truncate t", "create index k on t (b)", "insert into t values (6, 6)", "truncate t", "insert into t values (7, 7)", "commit", "select * from t where b = 7", "select * from t where b = 6"],
     ["create table t (a int, b int)", "insert into t values (1, 1), (2, 2)", "begin isolation level repeatable read", "select * from t", "create index i on t (b)", "select * from t where b = 1", "update t set b = 3 where b = 1", "select * from t where b = 3", "commit", "select * from t where b = 3", "begin read only", "create index on t (a)", "rollback", "create index on t (a) include (b)", "update t set b = 4", "select a, b from t where a = 1", "insert into t values (%s, 1)" % LONG],
+    # old snapshots find what the index had for them
+    ["create table t (a int primary key, b int, c int)", "insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 2, 4)", "create index on t (b)", "create index on t (c) where b < 3", "@2 begin isolation level repeatable read", "@2 select * from t where b = 2 order by a", "update t set b = b + 10", "@2 select * from t where b = 2 order by a", "@2 select * from t where b > 5", "@2 select * from t where b < 3 and c = 2", "update t set b = 2, c = 2", "delete from t where a = 2", "insert into t values (2, 7, 7)", "@2 select * from t where b = 2 order by a", "@2 select * from t where b = 7", "@2 select * from t where b < 3 and c > 0 order by c desc", "select * from t where b = 2 order by a", "@3 begin", "@3 select a from t where b = 2 order by a", "update t set b = 3 where b = 2", "@3 select a from t where b = 2", "@3 select a from t where b = 3 order by a", "@3 commit", "@2 select * from t where b > 0 order by b, a limit 3", "@2 commit", "@2 select * from t where b > 0 order by b, a limit 3"],
+    # an index that's newer than its own transaction's snapshot
+    ["create table t (a int primary key, b int)", "insert into t values (1, 1), (2, 2), (3, 3)", "begin isolation level repeatable read", "select * from t order by a", "@2 update t set b = 9 where a = 1", "@2 delete from t where a = 2", "@2 insert into t values (4, 1)", "create index i on t (b)", "select * from t where b = 1", "select * from t where b = 2", "select * from t where b = 9", "select * from t where b > 0 order by b limit 5", "update t set b = 8 where a = 3", "select * from t where b = 8", "@2 select * from t where b = 1", "update t set b = 8 where b = 1", "rollback", "begin isolation level repeatable read", "select * from t order by a", "@2 delete from t where a = 3", "create unique index i on t (b)", "insert into t values (5, 5)", "select * from t where b = 5", "select * from t where b = 3", "select count(*) from t where b >= 0", "commit", "select * from t where b >= 0 order by b"],
+    # waiting for a table that gets an index, and for one that others change
+    ["create table t (a int primary key, b int)", "insert into t values (1, 1), (2, 2)", "begin", "create index i on t (b)", "@2 select * from t where b = 1", "@2 insert into t values (3, 1)", "@3 update t set b = 5 where b = 2", "commit", "@2 select * from t where b = 1 order by a", "select * from t where b = 5", "begin", "insert into t values (4, 1)", "@2 create unique index u on t (b)", "rollback", "begin", "delete from t where a = 3", "@2 create unique index u on t (b)", "@3 insert into t values (7, 7)", "commit", "select * from t where b > 0 order by b, a"],
     # long values
     ["create table t (a int, b text, c text)", "insert into t values (1, %s, 'x'), (2, 'short', %s)" % (LONG, LONG), "create index on t ((b::varchar(5)))", "create index on t ((b > 'long'))", "select a from t where b::varchar(5) = 'short'", "select a, c > 'long', c = %s from t where b::varchar(5) > 'long'" % LONG, "select a from t where b::varchar(5) < 'short'", "update t set b = 'x', c = b where a = 1", "select a, c > 'long' from t where b::varchar(5) = 'x'", "update t set b = b || c", "select a, b > 'long' from t where b::varchar(5) >= 'long ' order by a", "select a from t where b > 'long' order by a", "delete from t where b::varchar(5) = 'xlong'", "select a, b > 'long' from t"],
     ["create table t (a int, b text)", "create index on t (b)", "insert into t values (1, 'x')", "insert into t values (2, %s)" % LONG, "select a from t where b = 'x'"],
@@ -644,11 +650,14 @@ def allowed(statement, a, b, before):
             return "either of the rows that are alike"
         if x[3].split(")=(")[-1] == y[3].split(")=(")[-1]:
             return "an index's expression as it was written"
-    # A table that was held since a savepoint is held until the transaction ends.
-    if (b == "waits" and re.match(r"(create|drop) .*index", statement) or "ok\tCREATE INDEX" in before and "\t@" in a and "\t@" not in b) and "ok\tSAVEPOINT" in before:
-        return "a table is held for longer"
-    if b.startswith("err\t40001") and "ok\tCREATE INDEX" in before:
-        return "a table that others changed"
+    if "ok\tCREATE INDEX" in before or "ok\tDROP INDEX" in before or re.match(r"(create|drop) .*index", statement):
+        # What a savepoint took is held until the transaction ends.
+        if "ok\tSAVEPOINT" in before and (b == "waits" or "\t@" in a and "\t@" not in b):
+            return "a table is held for longer"
+        if "err\t40001" in b:
+            return "a table that others changed"
+        if a == "waits" and b.startswith("ok") and re.match(r"drop index|select", statement):
+            return "whoever reads holds nothing"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
