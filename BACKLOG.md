@@ -464,6 +464,26 @@ Before step 5, because everything should work before we test connections and spe
 - do: `tsvector`, `tsquery`, `to_tsvector`, `ts_rank`, `@@`, configurations and `GIN` indexes for them, on S6-15's parts.
 - done when: random texts and queries give the same as stock.
 
+### S6-18b Databases in memory
+- status: todo
+- deps: S4-1f
+- note: the user's idea (2026-12-27), see `plan.md`. `std.sys.MemFs` won't do: it copies the whole file on every write.
+- do: a layer for `std.sys.Fs` that keeps files as blocks in memory and counts them in the budget. `:memory:` for the library, the shell and `marrow serve`; each `open` gets its own. The docs explain how a Blood program puts in storage of its own.
+- done when: the library's and server's tests also run on it, a full one gives `53100` or `53200` and goes on, and closing it gives all of its memory back.
+
+### S6-19 `marrow lint`
+- status: todo
+- deps: S6-14, S6-18b
+- note: the user's wish (2026-12-27); what these tools are is in `plan.md`.
+- do: errors from the parser and, with `--db FILE` or migrations that are run on an empty database in memory, from the types. Then rules, each with a name, an example and a way to switch it off in a comment (the lexer skips comments today, so let it hand them over), such as `update` or `delete` without `where`, `= null`, `not in` with a query that can give nulls, `limit` without `order by`, joins without a condition, conditions that can't use an index because of a cast, foreign keys without an index, `timestamp` where `timestamptz` is meant, and changes to big tables that lock out others. `--fix` only where the meaning stays the same. `--json`.
+- done when: each rule has tests for what it finds and what it must leave alone, `--fix` never changes an answer in random tests, and it exits 1 only for what's surely wrong unless asked to be strict.
+
+### S6-20 `marrow docs` and `marrow guide`
+- status: todo
+- deps: S6-14
+- do: `COMMENT ON`, kept in the catalog and shown to `\d+`. `marrow docs FILE` writes tables, columns, types, keys, references and comments as Markdown or JSON. `marrow guide [TOPIC]` has the statements, types and functions we support, what's refused and what differs from Postgres, made from the same tables the binder uses so that it can't fall behind.
+- done when: every example in the guide is run as a test, and every function and type the binder knows is in it.
+
 Not planned until someone needs it: functions and triggers in PL/pgSQL (`plan.md`).
 
 ## Step 5: connections, speed and go/no-go
@@ -502,4 +522,5 @@ After step 6. No benchmarks and no connection tests before it.
 - **Linux on ARM:** build and test in an ARM container (the Mac has Docker), before any claim that it works there. Then a 64-bit Raspberry Pi: a Pi 5 should run the normal build, a Pi 3 or 4 needs `BLOOD_CPU=generic`, and SD cards are a hard test of flushing. 32-bit boards are out, because Blood doesn't support them.
 - **Connection race:** before claiming more than "far more than stock Postgres", hold idle connections in 1 GB on other SQL databases and on Postgres behind PgBouncer, measured the same way.
 - **S8 Testers:** downloads, a "what works" page, a one-command bug report and long comparison runs.
+- **In a browser** (the user's idea, `plan.md`): first try a WebAssembly build of the library with files in memory (S6-18b), to see what doesn't build and how big it is. Then storage in OPFS and IndexedDB, in a package of its own because it needs JavaScript calls.
 - **Ideas:** time travel, backups of only what changed, page compression and grouped writes, automatic restart, and one crash per query once [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113) lands.

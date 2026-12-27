@@ -16,6 +16,9 @@ struct Inserter {
     batch: Batch
     next: u64
     more: bool
+    /// The rows of an INSERT that reads its own table, which are all there before the first is added.
+    spool: Spool
+    is_gathered: bool
     defaults: Vec<expr.Machine>
     checks: Vec<expr.Machine>
     returning: Vec<expr.Machine>
@@ -27,12 +30,13 @@ struct Inserter {
 }
 
 fn Inserter.idle() -> Inserter {
-    Inserter { reader: Reader.new(), intake: [], is_hungry: false, filter: expr.Machine.idle(), batch: Batch.new(), next: 0, more: true, defaults: [], checks: [], returning: [], stage: .Work, values: [], key: [], stowed: Stowed.new(), done: 0 }
+    Inserter { reader: Reader.new(), intake: [], is_hungry: false, filter: expr.Machine.idle(), batch: Batch.new(), next: 0, more: true, spool: Spool.new(), is_gathered: false, defaults: [], checks: [], returning: [], stage: .Work, values: [], key: [], stowed: Stowed.new(), done: 0 }
 }
 
 fn Inserter.new(i: Insert, x: With) -> Inserter {
     let r = Inserter.idle()
-    if i.reads_itself { r.batch.most = (std.u64.MAX, x.most_memory) }
+    // A query that sorts or counts has read everything before it gives its first row.
+    r.is_gathered = !i.reads_itself || i.source.sort.len() > 0 || i.source.totals.is_some()
     for (_, p) in i.defaults { r.defaults.push(expr.Machine.new(p, x.params)) }
     for c in i.target.checks { r.checks.push(expr.Machine.new(c.program, x.params)) }
     r.returning = machines_for(i.returned, x)
@@ -40,43 +44,76 @@ fn Inserter.new(i: Insert, x: With) -> Inserter {
     r
 }
 
-fn Inserter.close(mut r: Inserter, s: store.Store) { r.stowed.close(s) }
+fn Inserter.close(mut r: Inserter, s: store.Store, mut p: Purse) {
+    r.stowed.close(s)
+    r.spool.close(s, mut p)
+    r.reader.close(s, mut p)
+}
+
+/// Reads all rows of the query. If it stops, do it again. Few rows stay in the batch.
+priv fn Inserter.gather(mut r: Inserter, s: store.Store, mut w: store.Worker, v: store.View, i: Insert, x: With, mut p: Purse) fails { store.Stop, expr.Error } {
+    while r.more {
+        if r.batch.is_full() { r.put_away(s, mut p)? }
+        r.more = r.reader.step(s, mut w, v, i.source, x, mut p, mut r.batch)?
+    }
+    if r.spool.count > 0 {
+        r.put_away(s, mut p)?
+        r.spool.finish(s, mut p)?
+        r.more = true
+    }
+    r.is_gathered = true
+}
+
+priv fn Inserter.put_away(mut r: Inserter, s: store.Store, mut p: Purse) fails { store.Stop, expr.Error } {
+    while r.next < r.batch.rows {
+        r.spool.add(s, mut p, [], r.batch.row(r.next))?
+        r.next += 1
+    }
+    r.empty_batch()
+}
+
+priv fn Inserter.empty_batch(mut r: Inserter) {
+    r.batch.clear()
+    r.next = 0
+}
+
+/// Gets the next rows. False if there are none after these.
+priv fn Inserter.refill(mut r: Inserter, s: store.Store, mut w: store.Worker, v: store.View, i: Insert, x: With, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
+    if r.spool.count == 0 { return r.reader.step(s, mut w, v, i.source, x, mut p, mut r.batch)? }
+    while !r.batch.is_full() {
+        if !r.spool.next(s, mut p)? { return false }
+        if !r.batch.add_packed(r.spool.record()) { fail damaged_file() }
+    }
+    true
+}
 
 /// Adds rows until there are none left, or `out` is full: then it returns true. If it stops, do it again: it goes on
 /// from there.
-fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, i: Insert, x: With, numbers: RowNumbers, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, i: Insert, x: With, numbers: RowNumbers, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
     let at = sight.at
     let turns: u64 = 0
     loop {
         if out.is_full() { return true }
         if turns == A_TURN { fail .Again }
-        if i.reads_itself {
-            while r.more {
-                if r.reader.step(s, mut w, store.View { at, txn: t.id }, i.source, x, mut r.batch)? { fail too_big(x) }
-                r.more = false
-            }
-        } else if !r.intake.is_empty() {
-            if r.next == r.batch.rows {
-                match r.take_in(x)? {
-                    .More => {
-                        r.is_hungry = true
-                        return true
-                    }
-                    .End => return false
-                    .Skipped => {
-                        turns += 1
-                        continue
-                    }
-                    .Row => ()
+        let v = store.View { at, txn: t.id }
+        if !r.is_gathered { r.gather(s, mut w, v, i, x, mut p)? }
+        if r.next == r.batch.rows && !r.intake.is_empty() {
+            match r.take_in(x)? {
+                .More => {
+                    r.is_hungry = true
+                    return true
                 }
+                .End => return false
+                .Skipped => {
+                    turns += 1
+                    continue
+                }
+                .Row => ()
             }
         } else if r.next == r.batch.rows {
             if !r.more { return false }
-            if r.next > 0 {
-                r.batch.clear()
-                r.next = 0
-            }
-            if !r.reader.step(s, mut w, store.View { at, txn: t.id }, i.source, x, mut r.batch)? { r.more = false }
+            if r.next > 0 { r.empty_batch() }
+            r.more = r.refill(s, mut w, v, i, x, mut p)?
         }
         if r.next == r.batch.rows {
             if r.more { continue }
@@ -104,8 +141,7 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
 
 /// Reads the next row of a COPY into the batch.
 priv fn Inserter.take_in(mut r: Inserter, x: With) -> copy.Got fails { expr.Error } {
-    r.batch.clear()
-    r.next = 0
+    r.empty_batch()
     let got = r.intake[0].next(x.env)?
     if got is .Row { r.batch.add(mut r.intake[0].row) }
     got

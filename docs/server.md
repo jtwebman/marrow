@@ -1,11 +1,11 @@
 # The server
 
 ```
-marrow serve app.db [--port 5432] [--memory MB] [--connections N] [--loops N]
+marrow serve app.db [--port 5432] [--memory MB] [--temp MB] [--connections N] [--loops N]
 psql -h 127.0.0.1 app
 ```
 
-It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 connections and 4 event loops. Only programs on the same computer can connect, because nobody has to give a password yet, and the user name is taken as it's said.
+It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 connections and 4 event loops. Sorts that don't fit in memory may take 10 GB of disk (`--temp`), then they fail with `53400`. Only programs on the same computer can connect, because nobody has to give a password yet, and the user name is taken as it's said.
 
 ## What works
 

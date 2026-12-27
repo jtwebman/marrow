@@ -1,0 +1,384 @@
+namespace store
+
+priv const SMALL_BLOCK: u64 = 256
+
+priv fn with_temp() -> Store needs { std.sys.Fs } fails { Error } {
+    let OpenStore { store: s, writer: _ } = create_store(TREE_PATH, NEW_FILE, 64, 1)?
+    s.set_temp_block(SMALL_BLOCK)
+    move s
+}
+
+priv fn temp_bytes(seed: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(SMALL_BLOCK)
+    out.resize(TEMP_HEAD, 0)
+    out.push_bytes(value_bytes(seed, len))
+    out
+}
+
+priv fn holds(b: std.bytes.Bytes, seed: u64, len: u64) -> bool { b.view_of()[TEMP_HEAD..] == value_bytes(seed, len).view_of() }
+
+priv fn temp_size() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(temp_path(TREE_PATH))? { return 0 }
+    let fd = std.sys.Fs.open(temp_path(TREE_PATH), .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.size(fd)?
+}
+
+priv fn spoil(at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(temp_path(TREE_PATH), .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, at, bytes)?
+}
+
+/// Writes a block at once, and returns where it is.
+priv fn put_block(s: Store, tape: u64, nth: u64, seed: u64, len: u64) -> u32 needs { std.sys.Fs } fails { Error, TempFull } {
+    let (block, call) = s.write_temp(tape, nth, temp_bytes(seed, len))?
+    s.do_temp(call)?
+    assert s.take_temp(call).is_some()
+    block
+}
+
+priv fn get_block(s: Store, tape: u64, nth: u64, block: u32) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let call = s.read_temp(tape, nth, block, std.bytes.Bytes.new())
+    if (try s.do_temp(call)) is .Err(e) {
+        assert !s.leave_temp(call, 0)
+        fail e.clone()
+    }
+    s.take_temp(call) ?? std.bytes.Bytes.new()
+}
+
+// ---- against a model ----
+
+priv struct Written { block: u32, seed: u64, len: u64 }
+
+priv struct TapeOwner {
+    tape: u64
+    all: Vec<Written>
+    /// The call it waits for, and which block that reads, if it reads.
+    call: Option<u64>
+    reads: Option<u64>
+}
+
+/// Work that a helper is in the middle of.
+priv struct Midway { call: u64, what: TempWhat, bytes: std.bytes.Bytes, is_done: bool }
+
+priv struct TapeOwners { all: Vec<TapeOwner>, busy: Vec<Midway>, r: std.rand.Rng, left: u64, reads: u64, trims: u64 }
+
+priv fn TapeOwners.act(mut m: TapeOwners, s: Store) needs { std.sys.Fs } fails { Error, TempFull } {
+    let i = m.r.below(m.all.len())
+    match m.r.below(12) {
+        0 | 1 | 2 => {
+            if m.all[i].call.is_some() { return }
+            let len = m.r.below(SMALL_BLOCK - TEMP_HEAD + 1)
+            let seed = m.r.below(1 << 40)
+            let (block, call) = s.write_temp(m.all[i].tape, m.all[i].all.len(), temp_bytes(seed, len))?
+            for o in m.all { for w in o.all { assert w.block != block } }
+            m.all[i].all.push(Written { block, seed, len })
+            m.all[i].call = .Some(call)
+            m.all[i].reads = .None
+        }
+        3 | 4 => {
+            if m.all[i].call.is_some() || m.all[i].all.is_empty() { return }
+            let nth = m.r.below(m.all[i].all.len())
+            m.all[i].call = .Some(s.read_temp(m.all[i].tape, nth, m.all[i].all[nth].block, std.bytes.Bytes.new()))
+            m.all[i].reads = .Some(nth)
+        }
+        5 | 6 => {
+            let .Some(call) = m.all[i].call else { return }
+            if !m.is_busy(call) { s.do_temp(call)? }
+        }
+        7 => {
+            // A helper starts, and others go on meanwhile.
+            let .Some(call) = m.all[i].call else { return }
+            let bytes = std.bytes.Bytes.new()
+            if s.temp.list.with({ mut l => begin_call(mut l, call, mut bytes) }) is .Now(what) { m.busy.push(Midway { call, what, bytes, is_done: false }) }
+        }
+        8 | 9 => m.finish_one(s)?
+        10 => {
+            if m.r.below(3) > 0 { return }
+            m.leave(s, i)
+        }
+        _ => {
+            let owned: u64 = 0
+            for o in m.all { for w in o.all { owned = std.num.max(owned, w.block.to_u64() + 1) } }
+            s.trim_temp()
+            assert temp_size_at_most(std.num.max(owned, m.highest_busy()) * SMALL_BLOCK)
+            m.trims += 1
+        }
+    }
+    m.collect(s, i)
+}
+
+priv fn temp_size_at_most(most: u64) -> bool needs { std.sys.Fs } { ((try temp_size()).ok() ?? std.u64.MAX) <= most }
+
+priv fn TapeOwners.is_busy(m: TapeOwners, call: u64) -> bool {
+    for b in m.busy { if b.call == call { return true } }
+    false
+}
+
+priv fn TapeOwners.highest_busy(m: TapeOwners) -> u64 {
+    let out: u64 = 0
+    for b in m.busy { out = std.num.max(out, b.what.block + 1) }
+    out
+}
+
+priv fn TapeOwners.finish_one(mut m: TapeOwners, s: Store) needs { std.sys.Fs } fails { Error } {
+    if m.busy.is_empty() { return }
+    let i = m.r.below(m.busy.len())
+    let last = m.busy.len() - 1
+    m.busy.swap(i, last)
+    let .Ok(b) = try m.busy.pop() else { return }
+    let bytes = b.bytes
+    s.temp.carry_out(SMALL_BLOCK, b.what, mut bytes)?
+    let owed = s.temp.list.with { mut l => end_call(mut l, b.call, move bytes, true) }
+    if owed > 0 { s.give_memory(owed) }
+}
+
+/// Takes the result if it's there, and checks it.
+priv fn TapeOwners.collect(mut m: TapeOwners, s: Store, i: u64) {
+    let .Some(call) = m.all[i].call else { return }
+    let .Some(got) = s.take_temp(call) else { return }
+    if m.all[i].reads is .Some(nth) {
+        let w = m.all[i].all[nth]
+        assert holds(got, w.seed, w.len)
+        m.reads += 1
+    }
+    m.all[i].call = .None
+}
+
+/// The owner goes, whatever it waits for, and another takes its place.
+priv fn TapeOwners.leave(mut m: TapeOwners, s: Store, i: u64) {
+    if m.all[i].call is .Some(call) {
+        assert s.take_memory(100, .Ordinary)
+        let is_busy = m.is_busy(call)
+        assert s.leave_temp(call, 100) == is_busy
+        if is_busy { m.left += 1 } else { s.give_memory(100) }
+    }
+    let blocks: Vec<u32> = []
+    for w in m.all[i].all { blocks.push(w.block) }
+    s.free_temp(blocks)
+    m.all[i] = TapeOwner { tape: s.new_tape(), all: [], call: .None, reads: .None }
+}
+
+test "blocks are read back as written while owners come and go, helpers are slow and the file is cut" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let s = with_temp()?
+        defer s.close()
+        let was = s.memory_used()
+        let m = TapeOwners { all: [], busy: [], r: std.rand.seeded(seed), left: 0, reads: 0, trims: 0 }
+        for _ in 0u64..6 { m.all.push(TapeOwner { tape: s.new_tape(), all: [], call: .None, reads: .None }) }
+        for turn in 0u64..40_000 {
+            if turn >= 4000 && m.left > 0 && m.reads > 50 && m.trims > 50 { break }
+            m.act(s)?
+        }
+        assert m.left > 0 && m.reads > 50 && m.trims > 50
+        for i in 0..m.all.len() { m.leave(s, i) }
+        while m.busy.len() > 0 { m.finish_one(s)? }
+        std.test.assert_eq("nothing is left", s.temp_used(), (0u64, 0u64))
+        assert s.temp.list.with({ mut l => l.left.is_empty() })
+        s.trim_temp()
+        assert !s.has_temp_slack()
+        std.test.assert_eq("size", temp_size()?, 0)
+        std.test.assert_eq("memory", s.memory_used(), was)
+    }
+}
+
+// ---- damage ----
+
+test "a block that isn't what was written there is refused, whatever is wrong with it" {
+    provide { std.sys.MemFs } {
+        let s = with_temp()?
+        defer s.close()
+        let tape = s.new_tape()
+        let a = put_block(s, tape, 0, 1, 100)?
+        let b = put_block(s, tape, 1, 2, 100)?
+        assert a == 0 && b == 1
+        let whole = get_block(s, tape, 0, a)?
+        for i in 0..whole.len() {
+            // Four bytes have no use, but the checksum covers them.
+            spoil(i, [whole.view_of()[i] ^ 0x10])?
+            assert (try get_block(s, tape, 0, a)) is .Err(.TempDamaged { block: 0 })
+            spoil(i, [whole.view_of()[i]])?
+        }
+        assert holds(get_block(s, tape, 0, a)?, 1, 100)
+        // As if each write had landed in the other's place, or somebody else's older one is still there.
+        let other = get_block(s, tape, 1, b)?
+        spoil(0, other)?
+        assert (try get_block(s, tape, 0, a)) is .Err(.TempDamaged { .. })
+        assert (try get_block(s, tape, 1, a)) is .Err(.TempDamaged { .. })
+        spoil(0, whole)?
+        assert holds(get_block(s, tape, 0, a)?, 1, 100)
+        assert (try get_block(s, tape + 1, 0, a)) is .Err(.TempDamaged { .. })
+        // Lengths that lead nowhere.
+        for len in [0u32, 15, 116 + 1, 5000, std.u32.MAX] {
+            let bytes: [u8; 4] = [(len & 255).to_u8(), ((len >> 8) & 255).to_u8(), ((len >> 16) & 255).to_u8(), (len >> 24).to_u8()]
+            spoil(8, bytes)?
+            assert (try get_block(s, tape, 0, a)) is .Err(.TempDamaged { .. })
+        }
+        assert (try get_block(s, tape, 2, 50)) is .Err(.TempDamaged { block: 50 })
+        s.free_temp([a, b])
+        std.test.assert_eq("nothing is left", s.temp_used(), (0u64, 0u64))
+    }
+}
+
+test "what an earlier run left is gone, and wouldn't be believed" {
+    provide { std.sys.MemFs } {
+        let old: std.bytes.Bytes = std.bytes.Bytes.new()
+        {
+            let s = with_temp()?
+            defer s.close()
+            let _ = put_block(s, 1, 0, 1, 100)?
+            old = get_block(s, 1, 0, 0)?
+            assert temp_size()? > 0
+        }
+        assert !std.sys.Fs.exists(temp_path(TREE_PATH))?
+        // As after a crash.
+        std.sys.close_quiet(move std.sys.Fs.open(temp_path(TREE_PATH), .ReadWriteCreate)?)
+        spoil(0, old)?
+        let OpenStore { store: s, writer: _ } = open_store(TREE_PATH, 64, 2)?
+        defer s.close()
+        s.set_temp_block(SMALL_BLOCK)
+        assert !std.sys.Fs.exists(temp_path(TREE_PATH))?
+        let _ = put_block(s, 9, 0, 1, 1)?
+        spoil(0, old)?
+        assert (try get_block(s, 1, 0, 0)) is .Err(.TempDamaged { .. })
+    }
+}
+
+// ---- limits and faults ----
+
+test "the file stops at its limit, and goes on once there's room" {
+    provide { std.sys.MemFs } {
+        let s = with_temp()?
+        defer s.close()
+        s.limit_temp(3 * SMALL_BLOCK + 10)
+        for i in 0u32..3 { assert put_block(s, 1, i.to_u64(), 1, 10)? == i }
+        assert (try s.write_temp(1, 3, temp_bytes(1, 10))) is .Err(TempFull { most }) && most == 3 * SMALL_BLOCK + 10
+        std.test.assert_eq("no call is left", s.temp_used(), (3u64, 0u64))
+        s.free_temp([1])
+        assert put_block(s, 2, 0, 1, 10)? == 1
+        s.limit_temp(0)
+        s.free_temp([0])
+        assert put_block(s, 2, 1, 1, 10)? == 0
+        s.limit_temp(std.u64.MAX)
+        assert put_block(s, 2, 2, 1, 10)? == 3
+    }
+}
+
+test "a write or read that fails says so and can be done again" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let s = with_temp()?
+        defer s.close()
+        // The first change makes the file, and the second writes to it.
+        for fault in [faultdisk.Fault.Error, .ShortWrite] {
+            for at in [1u64, 2] {
+                if at == 1 && fault is .ShortWrite { continue }
+                let _ = try std.sys.Fs.remove(temp_path(TREE_PATH))
+                let (block, call) = s.write_temp(1, 0, temp_bytes(5, 200))?
+                faultdisk.Control.arm(fault, at, 3)
+                assert (try s.do_temp(call)) is .Err(.Io { .. })
+                assert s.take_temp(call).is_none()
+                faultdisk.Control.disarm()
+                s.do_temp(call)?
+                assert s.take_temp(call).is_some() && holds(get_block(s, 1, 0, block)?, 5, 200)
+                s.free_temp([block])
+            }
+        }
+        let block = put_block(s, 1, 0, 5, 200)?
+        faultdisk.Control.arm(.ReadError, 1, 3)
+        assert (try get_block(s, 1, 0, block)) is .Err(.Io { .. })
+        faultdisk.Control.disarm()
+        assert holds(get_block(s, 1, 0, block)?, 5, 200)
+        // The file may stay long, but its end is used again.
+        s.free_temp([block])
+        faultdisk.Control.arm(.Error, 1, 3)
+        s.trim_temp()
+        faultdisk.Control.disarm()
+        assert !s.has_temp_slack()
+        assert put_block(s, 1, 0, 6, 200)? == block && holds(get_block(s, 1, 0, block)?, 6, 200)
+        // A full disk stays full here. What's in the file is still there, and its blocks can be written again.
+        faultdisk.Control.arm(.DiskFull, 1, 3)
+        let (next, call) = s.write_temp(1, 1, temp_bytes(7, 200))?
+        assert (try s.do_temp(call)) is .Err(.Io { error, .. }) && error.kind is .Other { code: 28 }
+        assert !s.leave_temp(call, 0)
+        s.free_temp([next])
+        assert holds(get_block(s, 1, 0, block)?, 6, 200)
+        s.free_temp([block])
+        assert put_block(s, 2, 0, 8, 200)? == block
+    }
+}
+
+// ---- threads ----
+
+/// Fills tapes, reads them back, and gives up on some halfway. Returns how many blocks were right.
+priv fn use_tapes(s: Store, seed: u64) -> u64 needs { std.sys.Fs } fails { Error, TempFull } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let right: u64 = 0
+    for _ in 0u64..60 {
+        let tape = s.new_tape()
+        let all: Vec<Written> = []
+        for nth in 0..1 + r.below(30) {
+            let (what, len) = (r.below(1 << 40), r.below(SMALL_BLOCK - TEMP_HEAD + 1))
+            all.push(Written { block: put_block(s, tape, nth, what, len)?, seed: what, len })
+        }
+        let stop = r.below(2 * all.len())
+        for nth in 0..all.len() {
+            if nth == stop {
+                let blocks: Vec<u32> = []
+                for w in all[nth..] { blocks.push(w.block) }
+                s.free_temp(blocks)
+                break
+            }
+            if holds(get_block(s, tape, nth, all[nth].block)?, all[nth].seed, all[nth].len) { right += 1 } else { return 0 }
+            s.free_temp([all[nth].block])
+        }
+        if r.below(4) == 0 { s.trim_temp() }
+    }
+    right
+}
+
+test "threads that share the file never get each other's blocks, also while it's cut" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = with_temp()?
+        defer s.close()
+        let all = crew.Crew.new(4)
+        let done = std.tasks.for_n_bounded(4, 4, { job =>
+            all.gather()
+            (try use_tapes(s, seed * 4 + job)).ok() ?? 0
+        })
+        for n in done { assert n > 100 }
+        std.test.assert_eq("nothing is left", s.temp_used(), (0u64, 0u64))
+        s.trim_temp()
+        std.test.assert_eq("size", temp_size()?, 0)
+    }
+}
+
+// ---- its parts ----
+
+test "the end of a set is one past its highest number, and shrinking keeps what's below" {
+    verify.property(seed: 5, trials: 3000) { mut t =>
+        let len = t.pick(300)
+        let b = Bits.new(len)
+        let end: u64 = 0
+        for _ in 0..t.pick(5) {
+            if len == 0 { break }
+            let n = t.pick(len)
+            if !b.has(n) { b.add(n) }
+            end = std.num.max(end, n + 1)
+        }
+        if b.end() != end { return false }
+        let used = b.used()
+        b.shrink(end)
+        if b.len() != end || b.used() != used || b.end() != end { return false }
+        // The lowest number that isn't there comes first, also after it grows again.
+        b.grow(end + 70)
+        let lowest: u64 = 0
+        while b.has(lowest) { lowest += 1 }
+        b.take() == .Some(lowest)
+    }
+}
+
+test "blocks are smaller where memory is short" {
+    for (mb, kb) in [(13u64, 8u64), (15, 8), (16, 16), (31, 16), (32, 32), (64, 64), (4096, 64)] { assert temp_block_for(mb << 20) == kb << 10 }
+    assert temp_block_for(std.u64.MAX) == 64 << 10
+}

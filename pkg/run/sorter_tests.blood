@@ -1,0 +1,599 @@
+namespace run
+
+priv const SORT_PATH: str = "sort.db"
+
+priv fn sort_store(block: u64) -> store.Store needs { std.sys.Fs } fails { store.Error } {
+    let writer: Option<store.PageWriter> = .None
+    let s = store.create_store(SORT_PATH, store.NewFile { page_size: 4096, database: 7 }, 64, 1)?.take(mut writer)
+    s.set_temp_block(block)
+    move s
+}
+
+priv fn some_value(mut r: std.rand.Rng, longest: u64) -> types.Value fails { types.Error } {
+    match r.below(18) {
+        0 => .Null
+        1 => .Bool(r.below(2) == 0)
+        2 => .Int2(r.below(5).to_i16())
+        3 => .Int8(r.below(1 << 50).to_i64())
+        4 => .Float8(r.below(1000).to_f64() / 7.0)
+        5 => .Numeric(types.Numeric.parse("${r.below(100_000)}.${r.below(100)}", types.NO_TYPMOD)?)
+        6 => .Uuid(types.Uuid { hi: r.below(4), lo: r.below(1 << 40) })
+        7 => .Timestamp(r.below(1 << 40).to_i64())
+        8 => .Timestamptz(r.below(1 << 40).to_i64())
+        9 => .Bpchar("${r.below(100)}${std.text.repeat(" ", r.below(4))}")
+        10 | 11 => .Text(std.text.join(Vec.filled<str>(r.below(longest / 4 + 1), "a${r.below(3)}"), "é"))
+        12 => .Float4(r.below(1000).to_f32() / 7.0)
+        13 => .Oid(r.below(1 << 32).to_u32())
+        14 => .Name(types.clip_name(std.text.repeat("né", r.below(30))))
+        15 => .Char(r.below(256).to_u8())
+        16 => .Xid(r.below(1 << 32).to_u32())
+        _ => .Int4(r.below(100).to_i32())
+    }
+}
+
+/// How a sort goes: how many rows and of what kind, with how much memory, and how many are wanted.
+priv struct Trial { rows: u64, longest: u64, share: u64, kinds: u64, most: Option<u64> }
+
+priv fn Trial.new(mut r: std.rand.Rng, block: u64) -> Trial {
+    let share = [0u64, 1, 5 * block, 9 * block, 20 * block, 100 * block, 1 << 30][r.below(7)]
+    let rows = [0u64, 1, 2, 10, 50, 200, 600][r.below(7)]
+    let most: Option<u64> = if r.below(2) == 0 { .None } else { .Some(1 + r.below([1u64, 5, 100, 2000][r.below(4)])) }
+    let longest = [0u64, 4, 40, 3 * block][r.below(4)]
+    Trial { rows: if longest > 1000 { std.num.min(rows, 200) } else { rows }, longest, share, kinds: [1u64, 3, 50, 1 << 40][r.below(4)], most }
+}
+
+priv struct Known { key: Vec<u8>, record: Vec<u8> }
+
+/// A row whose key says little, so that many sort alike, and whose number says when it came.
+priv fn some_row(mut r: std.rand.Rng, t: Trial, turn: u64, mut key: Vec<u8>, mut row: Vec<types.Value>) fails { types.Error } {
+    key.clear()
+    row.clear()
+    let order = types.SortOrder { descending: r.below(2) == 0 && t.kinds > 3, nulls_first: true }
+    let first: types.Value = .Int8(r.below(t.kinds).to_i64())
+    first.push_key(mut key, order)
+    if r.below(3) == 0 && t.kinds > 3 { some_value(mut r, t.longest)?.push_key(mut key, order) }
+    row.push(.Int8(turn.to_i64()))
+    for _ in 0..r.below(3) { row.push(some_value(mut r, t.longest)?) }
+}
+
+/// Does what a step stopped for.
+priv fn help(s: store.Store, stop: store.Stop) needs { std.sys.Fs } fails { store.Error } {
+    match stop {
+        .Temp { call } => s.do_temp(call)?
+        .Again => ()
+        _ => assert false
+    }
+}
+
+/// How a step went.
+priv enum Met { Done, More, Stop { stop: store.Stop }, Error { error: expr.Error } }
+
+priv fn try_add(mut x: Sorter, s: store.Store, mut p: Purse, mut key: Vec<u8>, mut row: Vec<types.Value>) -> Met {
+    try {
+        x.add(s, mut p, mut key, mut row)?
+        .Done
+    } catch {
+        expr.Error { code, message, detail, hint, position } => .Error { error: expr.Error { code, message, detail, hint, position } }
+        stop => .Stop { stop }
+    }
+}
+
+priv fn try_next(mut x: Sorter, s: store.Store, mut p: Purse) -> Met {
+    try {
+        if !x.is_ready { x.finish(s, mut p)? }
+        if x.next(s)? { .More } else { .Done }
+    } catch {
+        expr.Error { code, message, detail, hint, position } => .Error { error: expr.Error { code, message, detail, hint, position } }
+        stop => .Stop { stop }
+    }
+}
+
+/// The reason if a step stopped. Nothing may go wrong.
+priv fn stop_of(m: Met) -> Option<store.Stop> {
+    match m {
+        .Stop { stop } => .Some(stop)
+        .Error { error } => {
+            let _ = dbg((error.code.clone(), error.message.clone()))
+            assert false
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Nothing is left of a statement once it's closed.
+priv fn assert_clean(s: store.Store, mut p: Purse, before: u64) needs { std.sys.Fs, std.test.Asserts } {
+    std.test.assert_eq("what it still uses", p.used, 0)
+    p.settle(s)
+    std.test.assert_eq("blocks and calls", s.temp_used(), (0u64, 0u64))
+    s.trim_temp()
+    std.test.assert_eq("memory", s.memory_used(), before)
+}
+
+/// Sorts random rows and compares with a plain sort. `leaves` gives up somewhere.
+priv fn sort_some(s: store.Store, mut r: std.rand.Rng, t: Trial, leaves: bool) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { store.Error, types.Error } {
+    let before = s.memory_used()
+    let p = Purse.new(t.share)
+    let x = Sorter.new(t.most)
+    let all: Vec<Known> = []
+    let (key, row): (Vec<u8>, Vec<types.Value>) = ([], [])
+    let (stops, highest, longest) = (0u64, 0u64, 0u64)
+    let left = if leaves { r.below(3 * t.rows + 10) } else { std.u64.MAX }
+    for turn in 0..t.rows {
+        some_row(mut r, t, turn, mut key, mut row)?
+        let record: Vec<u8> = []
+        let size = (try size_of(key, row)).ok() ?? { assert false; return 0 }
+        pack(mut record, size, key, row)
+        assert record.len() == size.all()
+        longest = std.num.max(longest, record.len())
+        all.push(Known { key: key.clone(), record })
+        while stop_of(try_add(mut x, s, mut p, mut key, mut row)) is .Some(stop) {
+            stops += 1
+            highest = std.num.max(highest, p.held)
+            if stops > left {
+                x.close(s, mut p)
+                assert_clean(s, mut p, before)
+                return stops
+            }
+            help(s, stop)?
+        }
+        highest = std.num.max(highest, p.held)
+    }
+    // Those that sort alike keep their order.
+    all.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
+    let wanted = std.num.min(all.len(), t.most ?? std.u64.MAX)
+    let i: u64 = 0
+    let back = Batch.new()
+    while i < wanted {
+        match try_next(mut x, s, mut p) {
+            .Done => break
+            .More => {
+                back.clear()
+                assert x.hand_out(mut back)
+                let again: Vec<u8> = []
+                let size = (try size_of(all[i].key, back.row(0))).ok() ?? { assert false; return 0 }
+                pack(mut again, size, all[i].key, back.row(0))
+                assert again == all[i].record
+                i += 1
+            }
+            .Stop { stop } => {
+                stops += 1
+                if stops > left { break }
+                help(s, stop)?
+            }
+            .Error { .. } => { assert false; return 0 }
+        }
+        highest = std.num.max(highest, p.held)
+    }
+    if stops <= left {
+        std.test.assert_eq("rows", i, wanted)
+        if t.most.is_none() { assert try_next(mut x, s, mut p) is .Done }
+    }
+    // One block to write, the list of blocks, and what it can't do without if rows are very long.
+    let block = s.temp_block()
+    let lists = 300 * (all.len() + 1)
+    assert highest <= std.num.max(t.share, 4 * block) + 3 * (block + longest) + lists
+    x.close(s, mut p)
+    assert_clean(s, mut p, before)
+    stops
+}
+
+test "rows come out as a plain sort has them, however little memory there is" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let r = std.rand.seeded(std.hash.mix64(seed))
+        let block = [40u64, 64, 200, 1024, 4096][r.below(5)]
+        let s = sort_store(block)?
+        defer s.close()
+        let stops: u64 = 0
+        // Some seeds pick many that fit in memory.
+        for turn in 0u64..400 {
+            if turn >= 40 && stops > 100 { break }
+            let t = Trial.new(mut r, block)
+            let leaves = r.below(4) == 0
+            stops += sort_some(s, mut r, t, leaves)?
+        }
+        assert stops > 100
+    }
+}
+
+test "many tapes are merged in several rounds, and rows that sort alike keep their order" {
+    provide { std.sys.MemFs } {
+        let s = sort_store(64)?
+        defer s.close()
+        let r = std.rand.seeded(3)
+        for kinds in [1u64, 2, 1 << 30] {
+            for most in [Option<u64>.None, .Some(1), .Some(500)] {
+                let t = Trial { rows: 1000, longest: 0, share: 0, kinds, most }
+                // If all sort alike, the first ones are found at once.
+                let stops = sort_some(s, mut r, t, false)?
+                assert stops > 500 || most.is_some()
+            }
+        }
+    }
+}
+
+test "only a sort that doesn't fit touches the disk, and only the first rows are kept if no more are wanted" {
+    provide { std.sys.MemFs } {
+        let s = sort_store(8192)?
+        defer s.close()
+        let p = Purse.new(1 << 20)
+        for (rows, most, fits) in [(5000u64, Option<u64>.None, true), (50_000, .None, false), (200_000, .Some(10), true), (200_000, .Some(3000), true)] {
+            let x = Sorter.new(most)
+            let highest: u64 = 0
+            let stops: u64 = 0
+            for i in 0..rows {
+                let key: Vec<u8> = []
+                // Every row comes before all that were there.
+                let v: types.Value = .Int8((rows - i).to_i64())
+                v.push_key(mut key, types.ASC)
+                let row: Vec<types.Value> = [v]
+                while stop_of(try_add(mut x, s, mut p, mut key, mut row)) is .Some(stop) {
+                    if stop is .Temp { .. } { stops += 1 }
+                    help(s, stop)?
+                }
+                highest = std.num.max(highest, s.temp_used().0)
+            }
+            std.test.assert_eq("$rows rows fit", highest == 0 && stops == 0, fits)
+            x.close(s, mut p)
+        }
+        std.test.assert_eq("used", p.used, 0)
+        p.settle(s)
+    }
+}
+
+// ---- in the order they came ----
+
+priv fn try_spool(mut x: Spool, s: store.Store, mut p: Purse, key: [u8], row: [types.Value]) -> Met {
+    try {
+        x.add(s, mut p, key, row)?
+        .Done
+    } catch {
+        expr.Error { code, message, detail, hint, position } => .Error { error: expr.Error { code, message, detail, hint, position } }
+        stop => .Stop { stop }
+    }
+}
+
+priv fn try_unspool(mut x: Spool, s: store.Store, mut p: Purse, mut is_done: bool) -> Met {
+    try {
+        if !is_done {
+            x.finish(s, mut p)?
+            is_done = true
+        }
+        if x.next(s, mut p)? { .More } else { .Done }
+    } catch {
+        expr.Error { code, message, detail, hint, position } => .Error { error: expr.Error { code, message, detail, hint, position } }
+        stop => .Stop { stop }
+    }
+}
+
+priv fn spool_some(s: store.Store, mut r: std.rand.Rng, t: Trial, leaves: bool) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { store.Error, types.Error } {
+    let before = s.memory_used()
+    let p = Purse.new(t.share)
+    let x = Spool.new()
+    let all: Vec<Vec<u8>> = []
+    let (key, row): (Vec<u8>, Vec<types.Value>) = ([], [])
+    let stops: u64 = 0
+    let left = if leaves { r.below(2 * t.rows + 10) } else { std.u64.MAX }
+    for turn in 0..t.rows {
+        some_row(mut r, t, turn, mut key, mut row)?
+        let record: Vec<u8> = []
+        let size = (try size_of(key, row)).ok() ?? { assert false; return 0 }
+        pack(mut record, size, key, row)
+        all.push(record)
+        while stops <= left && stop_of(try_spool(mut x, s, mut p, key, row)) is .Some(stop) {
+            stops += 1
+            if stops <= left { help(s, stop)? }
+        }
+    }
+    let i: u64 = 0
+    let is_done = false
+    while stops <= left {
+        match try_unspool(mut x, s, mut p, mut is_done) {
+            .Done => {
+                std.test.assert_eq("rows", i, all.len())
+                break
+            }
+            .More => {
+                assert x.record() == all[i].view_of()
+                i += 1
+            }
+            .Stop { stop } => {
+                stops += 1
+                if stops <= left { help(s, stop)? }
+            }
+            .Error { .. } => { assert false; return 0 }
+        }
+    }
+    x.close(s, mut p)
+    assert_clean(s, mut p, before)
+    stops
+}
+
+test "a spool gives back what it got, in that order" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let r = std.rand.seeded(std.hash.mix64(seed + 77))
+        let block = [40u64, 64, 200, 1024, 4096][r.below(5)]
+        let s = sort_store(block)?
+        defer s.close()
+        let stops: u64 = 0
+        for turn in 0u64..800 {
+            if turn >= 80 && stops > 100 { break }
+            let t = Trial.new(mut r, block)
+            let leaves = r.below(4) == 0
+            stops += spool_some(s, mut r, t, leaves)?
+        }
+        assert stops > 100
+    }
+}
+
+// ---- trouble ----
+
+/// Sorts numbers, and returns the code it failed with, if it did.
+priv fn sort_code(s: store.Store, mut p: Purse, rows: u64) -> Option<str> needs { std.sys.Fs } {
+    let x = Sorter.new(.None)
+    let out: Option<str> = .None
+    for i in 0..rows {
+        let v: types.Value = .Int8(std.hash.mix64(i).to_i64())
+        let key: Vec<u8> = []
+        v.push_key(mut key, types.ASC)
+        let row: Vec<types.Value> = [v]
+        while out.is_none() {
+            match try_add(mut x, s, mut p, mut key, mut row) {
+                .Done | .More => break
+                .Stop { stop } => if (try help(s, stop)).is_err() { out = .Some("disk") }
+                .Error { error } => out = .Some(error.code.clone())
+            }
+        }
+        if out.is_some() { break }
+    }
+    while out.is_none() {
+        match try_next(mut x, s, mut p) {
+            .More => ()
+            .Done => break
+            .Stop { stop } => if (try help(s, stop)).is_err() { out = .Some("disk") }
+            .Error { error } => out = .Some(error.code.clone())
+        }
+    }
+    x.close(s, mut p)
+    out
+}
+
+test "rows that are kept as they are count for all they take" {
+    provide { std.sys.MemFs } {
+        let s = sort_store(8192)?
+        defer s.close()
+        let p = Purse.new(1 << 20)
+        for width in [1u64, 40, 1000] {
+            let x = Sorter.new(.None)
+            let sum: u64 = 0
+            for i in 0..300u64 {
+                let row: Vec<types.Value> = []
+                for _ in 0..width { row.push(.Null) }
+                let key: Vec<u8> = []
+                key.push((i % 256).to_u8())
+                assert stop_of(try_add(mut x, s, mut p, mut key, mut row)).is_none()
+                sum = 0
+                for h in x.few.view_of() { sum += h.key.len() + 32 * h.row.len() }
+                assert sum <= p.used
+            }
+            assert !x.is_small
+            x.close(s, mut p)
+            std.test.assert_eq("used", p.used, 0)
+        }
+        p.settle(s)
+    }
+}
+
+test "a sort without the memory to keep only the first rows goes on with all of them" {
+    provide { std.sys.MemFs } {
+        let s = sort_store(1024)?
+        defer s.close()
+        let tight: u64 = 0
+        for blocks in 4u64..16 {
+            for most in [20u64, 50, 100, 200] {
+                let before = s.memory_used()
+                let p = Purse.new(blocks * 1024)
+                let x = Sorter.new(.Some(most))
+                for i in 0u64..800 {
+                    let v: types.Value = .Int8((800 - i).to_i64())
+                    let key: Vec<u8> = []
+                    v.push_key(mut key, types.ASC)
+                    let row: Vec<types.Value> = [v]
+                    while stop_of(try_add(mut x, s, mut p, mut key, mut row)) is .Some(stop) { help(s, stop)? }
+                    if x.is_tight { tight += 1 }
+                }
+                let out = Batch.new()
+                for i in 1u64..most + 1 {
+                    let more = loop { match try_next(mut x, s, mut p) { .More => break true, .Done => break false, .Stop { stop } => help(s, stop)?, .Error { .. } => { assert false; return } } }
+                    out.clear()
+                    assert more && x.hand_out(mut out) && out.row(0)[0] == .Int8(i.to_i64())
+                }
+                x.close(s, mut p)
+                assert_clean(s, mut p, before)
+            }
+        }
+        assert tight > 0
+    }
+}
+
+test "keeping only the first rows lets others have a turn" {
+    provide { std.sys.MemFs } {
+        let s = sort_store(65536)?
+        defer s.close()
+        let p = Purse.new(1 << 26)
+        let x = Sorter.new(.Some(9000))
+        let turns: u64 = 0
+        for i in 0u64..60_000 {
+            let v: types.Value = .Int8((std.hash.mix64(i) >> 1).to_i64())
+            let key: Vec<u8> = []
+            v.push_key(mut key, types.ASC)
+            let row: Vec<types.Value> = [v]
+            while stop_of(try_add(mut x, s, mut p, mut key, mut row)) is .Some(stop) {
+                assert stop is .Again
+                turns += 1
+            }
+        }
+        assert turns >= 2
+        x.close(s, mut p)
+        std.test.assert_eq("used", p.used, 0)
+        p.settle(s)
+    }
+}
+
+test "a sort stops at the file's limit, and gives everything back" {
+    provide { std.sys.MemFs } {
+        let s = sort_store(256)?
+        defer s.close()
+        let before = s.memory_used()
+        for blocks in [0u64, 1, 5, 40] {
+            s.limit_temp(blocks * 256)
+            let p = Purse.new(4096)
+            assert sort_code(s, mut p, 2000) == .Some("53400")
+            assert_clean(s, mut p, before)
+        }
+        s.limit_temp(1 << 30)
+        let p = Purse.new(4096)
+        assert sort_code(s, mut p, 2000).is_none()
+        assert_clean(s, mut p, before)
+    }
+}
+
+test "a sort takes what memory others leave, and is refused only if there's next to none" {
+    provide { std.sys.MemFs } {
+        let writer: Option<store.PageWriter> = .None
+        let s = store.create_store_in(SORT_PATH, store.NewFile { page_size: 4096, database: 7 }, .Bytes { bytes: 13 << 20 }, 1)?.take(mut writer)
+        defer s.close()
+        let start = s.memory_used()
+        let refused: u64 = 0
+        let spilled: u64 = 0
+        for left in [0u64, 10_000, 50_000, 100_000, 200_000, 1 << 20, 4 << 20] {
+            // Someone else has all but that.
+            let others: u64 = 0
+            while s.take_memory(1000, .Ordinary) { others += 1000 }
+            s.give_memory(std.num.min(left, others))
+            others -= std.num.min(left, others)
+            let before = s.memory_used()
+            let p = Purse.new(64 << 20)
+            match sort_code(s, mut p, 40_000) {
+                .Some(code) => {
+                    std.test.assert_eq("code", code, "53200")
+                    assert left < 100_000
+                    refused += 1
+                }
+                .None => spilled += 1
+            }
+            assert_clean(s, mut p, before)
+            s.give_memory(others)
+        }
+        assert refused >= 1 && spilled >= 4
+        std.test.assert_eq("memory", s.memory_used(), start)
+    }
+}
+
+// ---- damaged bytes ----
+
+test "no bytes can make unpacking a record trap, and what it read is packed as it is" (seed: u64) {
+    verify.property(seed: seed * 1_000_000, trials: 4000) { mut t =>
+        let r = std.rand.seeded(t.pick(1 << 40))
+        let row: Vec<types.Value> = []
+        for _ in 0..r.below(6) { row.push((try some_value(mut r, 30)).ok() ?? .Null) }
+        let key: Vec<u8> = Vec.filled<u8>(r.below(9), 1)
+        let bytes: Vec<u8> = []
+        let .Ok(size) = try size_of(key, row) else { return false }
+        pack(mut bytes, size, key, row)
+        for _ in 0..t.pick(4) {
+            let i = t.pick(bytes.len())
+            bytes[i] = [0u8, 1, 7, 255, t.pick(256).to_u8()][t.pick(5)]
+        }
+        if t.pick(4) == 0 { bytes.truncate(t.pick(bytes.len() + 1)) }
+        let back: Vec<types.Value> = []
+        if !unpack(bytes, mut back) { return true }
+        let again: Vec<u8> = []
+        let .Ok(other) = try size_of(key_in(bytes), back) else { return false }
+        pack(mut again, other, key_in(bytes), back)
+        let (twice, last): (Vec<types.Value>, Vec<u8>) = ([], [])
+        if again.len() != other.all() || !unpack(again, mut twice) || !(twice == back) { return false }
+        pack(mut last, other, key_in(again), twice)
+        // A damaged number may have had a longer head than it needs.
+        last == again && again.len() <= bytes.len()
+    }
+}
+
+priv fn try_play(mut r: Player, s: store.Store) -> Met {
+    try {
+        if r.next(s)? { .More } else { .Done }
+    } catch {
+        expr.Error { code, message, detail, hint, position } => .Error { error: expr.Error { code, message, detail, hint, position } }
+        stop => .Stop { stop }
+    }
+}
+
+/// Reads a tape whose blocks hold `bytes`. The checksums are right, but what's in there needn't be.
+priv fn play(s: store.Store, bytes: [u8], room: u64) -> Option<u64> needs { std.sys.Fs, std.test.Asserts } fails { store.Error } {
+    let p = Purse.new(0)
+    let tape = Tape { id: s.new_tape(), blocks: [], done: 0, count: 0, longest: room }
+    let each = s.temp_block() - store.TEMP_HEAD
+    let at: u64 = 0
+    while at < bytes.len {
+        let b = std.bytes.Bytes.new()
+        b.resize(store.TEMP_HEAD, 0)
+        b.push_bytes(bytes[at..std.num.min(at + each, bytes.len)])
+        at += each
+        let .Ok(sent) = try s.write_temp(tape.id, tape.blocks.len(), b) else { return .None }
+        s.do_temp(sent.1)?
+        let _ = s.take_temp(sent.1)
+        tape.blocks.push(sent.0)
+    }
+    p.used = s.temp_block() + room + TAPE_COST + tape.blocks.len() * BLOCK_COST
+    let r = Player.new(move tape, room)
+    let count: u64 = 0
+    let out: Option<u64> = loop {
+        match try_play(mut r, s) {
+            .More => {
+                assert record_len(r.record()) == r.record().len && r.record().len <= room
+                count += 1
+            }
+            .Done => break .Some(count)
+            .Stop { stop } => help(s, stop)?
+            .Error { error } => {
+                assert error.code == "XX001"
+                break .None
+            }
+        }
+    }
+    r.close(s, mut p)
+    std.test.assert_eq("used", p.used, 0)
+    out
+}
+
+test "a tape that makes no sense is refused, and never read past its end" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let s = sort_store(48)?
+        defer s.close()
+        let r = std.rand.seeded(std.hash.mix64(seed))
+        let (good, bad) = (0u64, 0u64)
+        for _ in 0u64..1500 {
+            let bytes: Vec<u8> = []
+            let count = r.below(8)
+            for _ in 0..count {
+                let key = Vec.filled<u8>(r.below(60), 3)
+                let .Ok(size) = try size_of(key, []) else { assert false; return }
+                pack(mut bytes, size, key, [])
+            }
+            let is_damaged = r.below(2) == 0 && bytes.len() > 0
+            if is_damaged { if r.below(2) == 0 { bytes.truncate(r.below(bytes.len())) } else { bytes[r.below(bytes.len())] = r.below(256).to_u8() } }
+            match play(s, bytes, 68)? {
+                .Some(n) => {
+                    good += 1
+                    if !is_damaged { std.test.assert_eq("records", n, count) }
+                }
+                .None => {
+                    assert is_damaged
+                    bad += 1
+                }
+            }
+        }
+        assert good > 100 && bad > 100
+        std.test.assert_eq("blocks and calls", s.temp_used(), (0u64, 0u64))
+    }
+}

@@ -1,0 +1,280 @@
+/// `app.db-temp`: where statements keep rows that they must hold but that don't fit in memory. It's made when it's first
+/// needed. Nothing in it is wanted after a crash, so it's never flushed, and whatever is there when a database opens goes.
+///
+/// A statement never waits here. It asks for a block to be written or read, stops with `Stop.Temp`, and takes the result
+/// once a helper thread has done it.
+namespace store
+
+/// Every block starts with a u64 checksum of the rest, a u32 of how many bytes count, and four zeros.
+pub const TEMP_HEAD: u64 = 16
+
+/// Unless someone says otherwise, the file may take this much. Without a limit, one careless query could fill the disk,
+/// and then nobody could commit.
+pub const TEMP_BYTES: u64 = 10 << 30
+
+priv const TEMP_BLOCK: u64 = 64 << 10
+priv const LEAST_TEMP_BLOCK: u64 = 8 << 10
+
+/// Every thread shares it.
+pub linear struct Temp {
+    priv path: str
+    /// Different each time the database opens, so nothing from before can pass for new.
+    priv salt: u64
+    priv block: std.sync.Atomic<u64>
+    /// How big the file may get.
+    priv most: std.sync.Atomic<u64>
+    priv tapes: std.sync.Atomic<u64>
+    /// How many blocks the file has room for, for those who only want to know whether there's a file at all.
+    priv blocks: std.sync.Atomic<u64>
+    priv list: std.sync.Mutex<TempList>
+    /// Held while the file is made shorter.
+    priv gate: std.sync.Semaphore
+}
+
+priv struct TempList {
+    /// Which blocks belong to someone, out of those that the file has room for.
+    priv used: Bits
+    priv calls: Map<u64, TempCall>
+    priv next: u64
+    /// Blocks that a helper is still busy with, though nobody wants them any more.
+    priv left: Vec<u64>
+    /// The file is being cut off here.
+    priv cut: Option<u64>
+    priv is_made: bool
+}
+
+@derive(Copy, Eq)
+priv enum CallState { Asked, Busy, Done }
+
+@derive(Copy)
+priv struct TempWhat {
+    priv writes: bool
+    priv block: u64
+    /// What the block's checksum is made with, so that one block can't pass for another.
+    priv seed: u64
+}
+
+priv struct TempCall {
+    priv what: TempWhat
+    priv state: CallState
+    priv bytes: std.bytes.Bytes
+    /// Memory to give back once it's done, because its owner is gone.
+    priv owed: u64
+}
+
+/// The file may not get bigger than this.
+@derive(Copy)
+pub struct TempFull { pub most: u64 }
+
+pub fn temp_path(path: str) -> str { "$path-temp" }
+
+/// Smaller blocks where memory is short, or a few statements that merge would need all of it.
+priv fn temp_block_for(limit: u64) -> u64 {
+    let size = TEMP_BLOCK
+    while size > LEAST_TEMP_BLOCK && size > limit / 1024 { size /= 2 }
+    size
+}
+
+pub fn Temp.new(path: str, salt: u64, shares: Shares) -> Temp {
+    Temp {
+        path: temp_path(path), salt, block: std.sync.Atomic.new<u64>(temp_block_for(shares.limit)), most: std.sync.Atomic.new<u64>(TEMP_BYTES), tapes: std.sync.Atomic.new<u64>(1), blocks: std.sync.Atomic.new<u64>(0)
+        list: std.sync.Mutex.new<TempList>(TempList { used: Bits.new(0), calls: Map.new<u64, TempCall>(), next: 1, left: [], cut: .None, is_made: false }), gate: std.sync.Semaphore.new(1)
+    }
+}
+
+/// Removes what a crash left. It does no harm if that fails, because none of it would be believed.
+pub fn clear_temp(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.exists(temp_path(path))).ok() ?? false { let _ = try std.sys.Fs.remove(temp_path(path)) } }
+
+pub fn Temp.close(move t: Temp) needs { std.sys.Fs } {
+    let Temp { path, salt: _, block: _, most: _, tapes: _, blocks: _, list, gate: _ } = move t
+    let l = std.sync.Mutex.into_inner(move list)
+    if l.is_made { let _ = try std.sys.Fs.remove(path) }
+}
+
+pub fn Store.temp_block(s: Store) -> u64 { s.temp.block.load(.Relaxed) }
+
+/// How big the file may get. What's in it already stays.
+pub fn Store.limit_temp(s: Store, most: u64) { s.temp.most.store(most, .Relaxed) }
+
+/// For tests. Nothing may be in the file yet.
+pub fn Store.set_temp_block(s: Store, bytes: u64) requires bytes > TEMP_HEAD { s.temp.block.store(bytes, .Relaxed) }
+
+/// A number for a tape, which is a list of blocks. No other gets it while the database is open.
+pub fn Store.new_tape(s: Store) -> u64 { s.temp.tapes.fetch_add(1, .Relaxed) }
+
+/// How many blocks belong to someone, and how many calls nobody has taken the result of.
+pub fn Store.temp_used(s: Store) -> (u64, u64) { s.temp.list.with { mut l => (l.used.used(), l.calls.len()) } }
+
+// ---- asking ----
+
+/// Asks for `bytes`, whose first `TEMP_HEAD` are free for the checksum, to become block `nth` of a tape. Returns where it
+/// goes and the call's number.
+pub fn Store.write_temp(s: Store, tape: u64, nth: u64, move bytes: std.bytes.Bytes) -> (u32, u64) fails { TempFull }
+    requires bytes.len() >= TEMP_HEAD {
+    let (size, most) = (s.temp_block(), s.temp.most.load(.Relaxed))
+    assert bytes.len() <= size
+    let .Some(block) = s.temp.list.with({ mut l => s.take_block(mut l, most / size) }) else { fail TempFull { most } }
+    (block.to_u32(), s.temp.ask(TempWhat { writes: true, block, seed: s.temp.seed_of(tape, nth) }, bytes))
+}
+
+priv fn Store.take_block(s: Store, mut l: TempList, most: u64) -> Option<u64> {
+    if l.used.take() is .Some(block) { return .Some(block) }
+    let len = l.used.len()
+    if len >= most || len >= std.u32.MAX.to_u64() { return .None }
+    // A bit for every block.
+    if len % 64 == 0 { let _ = s.taken.bytes.fetch_add(8, .AcqRel) }
+    l.used.grow(len + 1)
+    s.temp.blocks.store(len + 1, .Relaxed)
+    l.used.take()
+}
+
+/// Asks for block `nth` of a tape, which was written to `block`. `into` is any buffer.
+pub fn Store.read_temp(s: Store, tape: u64, nth: u64, block: u32, move into: std.bytes.Bytes) -> u64 {
+    s.temp.ask(TempWhat { writes: false, block: block.to_u64(), seed: s.temp.seed_of(tape, nth) }, into)
+}
+
+priv fn Temp.seed_of(t: Temp, tape: u64, nth: u64) -> u64 { std.hash.mix64(std.hash.mix64(t.salt ^ tape) ^ nth) }
+
+priv fn Temp.ask(t: Temp, what: TempWhat, move bytes: std.bytes.Bytes) -> u64 {
+    t.list.with { mut l =>
+        let call = l.next
+        l.next += 1
+        l.calls.insert(call, TempCall { what, state: .Asked, bytes, owed: 0 })
+        call
+    }
+}
+
+/// The buffer of a call that's done, with what was read: that starts at `TEMP_HEAD`. If it isn't done yet, stop with
+/// `Stop.Temp`.
+pub fn Store.take_temp(s: Store, call: u64) -> Option<std.bytes.Bytes> {
+    s.temp.list.with { mut l =>
+        let is_done = l.calls.get_view(call) is .Some(c) && c.state is .Done
+        if !is_done { return .None }
+        let .Some(c) = l.calls.remove(call) else { return .None }
+        .Some(c.bytes)
+    }
+}
+
+/// Nobody wants the result of a call any more. Do this before its block is freed. True if a helper is still busy with
+/// it: then the `owed` bytes of memory that its buffer took are given back once it's done, and not by the caller.
+pub fn Store.leave_temp(s: Store, call: u64, owed: u64) -> bool {
+    s.temp.list.with { mut l =>
+        let .Some(c) = l.calls.remove(call) else { return false }
+        if !(c.state is .Busy) { return false }
+        l.left.push(c.what.block)
+        l.calls.insert(call, TempCall { owed, ..c })
+        true
+    }
+}
+
+/// Lets go of blocks. One that a helper is busy with stays until it's done, or its write could land in someone else's.
+pub fn Store.free_temp(s: Store, blocks: [u32]) {
+    if blocks.len() == 0 { return }
+    s.temp.list.with { mut l => for block in blocks { if !l.left.contains(block.to_u64()) { l.used.remove(block.to_u64()) } } }
+}
+
+// ---- doing ----
+
+@derive(Copy)
+priv enum Begun { Now(TempWhat), Later, Never }
+
+/// Does what a step stopped with `Stop.Temp` for. Call it from a helper thread. If it fails, the call can be tried again.
+pub fn Store.do_temp(s: Store, call: u64) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let what = loop {
+        match s.temp.list.with({ mut l => begin_call(mut l, call, mut bytes) }) {
+            .Now(what) => break what
+            .Never => return
+            .Later => {
+                s.temp.gate.acquire(1)
+                s.temp.gate.release(1)
+            }
+        }
+    }
+    let got = try s.temp.carry_out(s.temp_block(), what, mut bytes)
+    let owed = s.temp.list.with { mut l => end_call(mut l, call, move bytes, got.is_ok()) }
+    if owed > 0 { s.give_memory(owed) }
+    got?
+}
+
+priv fn begin_call(mut l: TempList, call: u64, mut bytes: std.bytes.Bytes) -> Begun {
+    let found: Option<TempWhat> = if l.calls.get_view(call) is .Some(c) && c.state is .Asked { .Some(c.what) } else { .None }
+    let .Some(what) = found else { return .Never }
+    if what.writes {
+        if l.cut is .Some(end) && what.block >= end { return .Later }
+        l.is_made = true
+    }
+    let .Some(c) = l.calls.remove(call) else { return .Never }
+    bytes = c.bytes
+    l.calls.insert(call, TempCall { what, state: .Busy, bytes: std.bytes.Bytes.new(), owed: 0 })
+    .Now(what)
+}
+
+/// Returns how much memory to give back for an owner that's gone.
+priv fn end_call(mut l: TempList, call: u64, move bytes: std.bytes.Bytes, is_done: bool) -> u64 {
+    let .Some(c) = l.calls.remove(call) else { return 0 }
+    if l.left.find_index({ x => x == c.what.block }) is .Some(i) {
+        let _ = l.left.try_remove(i)
+        l.used.remove(c.what.block)
+        return c.owed
+    }
+    l.calls.insert(call, TempCall { what: c.what, state: if is_done { .Done } else { .Asked }, bytes, owed: 0 })
+    0
+}
+
+priv fn block_sum(b: [u8], what: TempWhat) -> u64 { std.hash.xxh64(b[8..], what.seed ^ what.block) }
+
+fn Temp.carry_out(t: Temp, size: u64, what: TempWhat, mut bytes: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let at = what.block * size
+    if what.writes {
+        bytes.put_u32_le(8, bytes.len().to_u32())
+        bytes.put_u32_le(12, 0)
+        bytes.put_u64_le(0, block_sum(bytes, what))
+        let fd = io("open the temporary file", try std.sys.Fs.open(t.path, .ReadWriteCreate))?
+        defer std.sys.close_quiet(move fd)
+        let _ = io("write to the temporary file", try std.sys.Fs.write_at(fd, at, bytes))?
+        return
+    }
+    bytes.clear()
+    let fd = io("open the temporary file", try std.sys.Fs.open(t.path, .Read))?
+    defer std.sys.close_quiet(move fd)
+    let _ = io("read the temporary file", try std.sys.Fs.read_at(fd, at, size, mut bytes))?
+    let len = if bytes.len() < TEMP_HEAD { 0 } else { std.bytes.load_u32_le(bytes, 8).to_u64() }
+    if len < TEMP_HEAD || len > bytes.len() { fail .TempDamaged { block: what.block } }
+    // The rest is what a longer block left there.
+    bytes.truncate(len)
+    if std.bytes.load_u64_le(bytes, 0) != block_sum(bytes, what) { fail .TempDamaged { block: what.block } }
+}
+
+// ---- giving back ----
+
+/// Whether the file could be shorter.
+pub fn Store.has_temp_slack(s: Store) -> bool { s.temp.blocks.load(.Relaxed) > 0 && s.temp.list.with { mut l => l.used.len() > l.used.end() } }
+
+/// Cuts off the end of the file if nobody uses it. Call it from a helper thread.
+pub fn Store.trim_temp(s: Store) needs { std.sys.Fs } {
+    s.temp.gate.acquire(1)
+    defer s.temp.gate.release(1)
+    let was = s.temp.list.with { mut l =>
+        let (len, end) = (l.used.len(), l.used.end())
+        if len > end {
+            // Blocks that are handed out from here on lie past the end, and are written once this is over.
+            l.cut = .Some(end)
+            l.used.shrink(end)
+            s.temp.blocks.store(end, .Relaxed)
+        }
+        (len, end)
+    }
+    let (len, end) = was
+    if len <= end { return }
+    s.give_memory(8 * (words_for(len) - words_for(end)))
+    // If this fails, the file is only longer than it has to be.
+    let _ = try s.temp.cut_file(end * s.temp_block())
+    s.temp.list.with { mut l => l.cut = .None }
+}
+
+priv fn Temp.cut_file(t: Temp, len: u64) needs { std.sys.Fs } fails { Error } {
+    let fd = io("open the temporary file", try std.sys.Fs.open(t.path, .ReadWrite))?
+    defer std.sys.close_quiet(move fd)
+    io("cut the temporary file", try std.sys.Fs.truncate(fd, len))?
+}

@@ -1,0 +1,196 @@
+/// Records in the temporary file, one after another. They're written once and read once, and each block is free again as
+/// soon as it was read.
+namespace run
+
+struct Tape {
+    /// 0 if there's no tape.
+    id: u64
+    blocks: Vec<u32>
+    /// How many of them were read.
+    done: u64
+    /// How many records it has, and the length of the longest.
+    count: u64
+    longest: u64
+}
+
+/// What a tape costs to remember, and each of its blocks, in a list that doubles.
+priv const TAPE_COST: u64 = 256
+priv const BLOCK_COST: u64 = 8
+
+fn Tape.none() -> Tape { Tape { id: 0, blocks: [], done: 0, count: 0, longest: 0 } }
+
+fn damaged_file() -> expr.Error { refused("XX001", "the temporary file is damaged") }
+
+fn Tape.close(mut t: Tape, s: store.Store, mut p: Purse) {
+    if t.id == 0 { return }
+    s.free_temp(t.blocks[t.done..])
+    p.give(TAPE_COST + t.blocks.len() * BLOCK_COST)
+    t = Tape.none()
+}
+
+/// The buffer of a call once it's done. Stops until then.
+priv fn result_of(s: store.Store, mut call: Option<u64>) -> Option<std.bytes.Bytes> fails { store.Stop } {
+    let .Some(number) = call else { return .None }
+    let .Some(bytes) = s.take_temp(number) else { fail .Temp { call: number } }
+    call = .None
+    .Some(bytes)
+}
+
+/// Gives back the memory of a buffer. If a helper still uses it, the store does that later.
+priv fn let_go_of_buffer(s: store.Store, mut p: Purse, mut call: Option<u64>) {
+    let block = s.temp_block()
+    if std.mem.take(mut call) is .Some(number) && s.leave_temp(number, block) { p.held -= block }
+    p.give(block)
+}
+
+// ---- writing ----
+
+struct Recorder {
+    tape: Tape
+    /// The next block, or nothing while that's being written.
+    out: std.bytes.Bytes
+    call: Option<u64>
+    /// How much of the record that's being added is in already.
+    part: u64
+}
+
+fn Recorder.idle() -> Recorder { Recorder { tape: Tape.none(), out: std.bytes.Bytes.new(), call: .None, part: 0 } }
+
+fn Recorder.open(mut r: Recorder, s: store.Store, mut p: Purse) fails { expr.Error } {
+    p.must(s, s.temp_block() + TAPE_COST)?
+    r.tape = Tape { id: s.new_tape(), ..Tape.none() }
+    r.out = std.bytes.Bytes.with_capacity(s.temp_block())
+    r.out.resize(store.TEMP_HEAD, 0)
+    r.part = 0
+}
+
+/// Adds a record. If it stops, do it again with the same one.
+fn Recorder.add(mut r: Recorder, s: store.Store, mut p: Purse, record: [u8]) fails { store.Stop, expr.Error } {
+    loop {
+        if result_of(s, mut r.call)? is .Some(b) {
+            r.out = b
+            r.out.truncate(store.TEMP_HEAD)
+        }
+        let some = std.num.min(s.temp_block() - r.out.len(), record.len - r.part)
+        r.out.push_bytes(record[r.part..r.part + some])
+        r.part += some
+        if r.part == record.len { break }
+        r.send(s, mut p)?
+    }
+    r.part = 0
+    r.tape.count += 1
+    r.tape.longest = std.num.max(r.tape.longest, record.len)
+}
+
+priv fn Recorder.send(mut r: Recorder, s: store.Store, mut p: Purse) fails { expr.Error } {
+    p.must(s, BLOCK_COST)?
+    let sent = try s.write_temp(r.tape.id, r.tape.blocks.len(), std.mem.replace(mut r.out, std.bytes.Bytes.new()))
+    match sent {
+        .Ok(x) => {
+            r.tape.blocks.push(x.0)
+            r.call = .Some(x.1)
+        }
+        .Err(full) => {
+            p.give(BLOCK_COST)
+            fail refused("53400", "temporary file size exceeds the limit of ${full.most >> 10} kB")
+        }
+    }
+}
+
+/// Writes the last block. If it stops, do it again. Then take the tape with `let_go`.
+fn Recorder.finish(mut r: Recorder, s: store.Store, mut p: Purse) fails { store.Stop, expr.Error } {
+    if r.out.len() > store.TEMP_HEAD { r.send(s, mut p)? }
+    let _ = result_of(s, mut r.call)?
+}
+
+/// Lets go of everything but the tape.
+fn Recorder.let_go(mut r: Recorder, s: store.Store, mut p: Purse) -> Tape {
+    let_go_of_buffer(s, mut p, mut r.call)
+    r.out = std.bytes.Bytes.new()
+    std.mem.replace(mut r.tape, Tape.none())
+}
+
+fn Recorder.is_open(r: Recorder) -> bool { r.tape.id != 0 }
+
+fn Recorder.close(mut r: Recorder, s: store.Store, mut p: Purse) {
+    if !r.is_open() { return }
+    let t = r.let_go(s, mut p)
+    t.close(s, mut p)
+}
+
+// ---- reading ----
+
+struct Player {
+    tape: Tape
+    buf: std.bytes.Bytes
+    /// Where the current record starts in `buf`, or where the next one does.
+    at: u64
+    /// How long the current record is, if all of it is in `buf`.
+    len: u64
+    call: Option<u64>
+    /// The current record if it goes on from one block to the next.
+    whole: Vec<u8>
+    /// What the longest record takes.
+    room: u64
+}
+
+fn Player.idle() -> Player { Player.new(Tape.none(), 0) }
+
+/// Whoever makes it has taken the memory for a block and `room` bytes, which is at least the longest record.
+fn Player.new(move tape: Tape, room: u64) -> Player { Player { tape, buf: std.bytes.Bytes.new(), at: 0, len: 0, call: .None, whole: [], room } }
+
+/// Moves on to the next record. False if there is none. If it stops, do it again.
+fn Player.next(mut r: Player, s: store.Store) -> bool fails { store.Stop, expr.Error } {
+    if r.len > 0 || is_whole(r.whole) {
+        r.at += r.len
+        r.len = 0
+        r.whole.clear()
+    }
+    loop {
+        if result_of(s, mut r.call)? is .Some(b) {
+            r.buf = b
+            r.at = store.TEMP_HEAD
+            s.free_temp(r.tape.blocks[r.tape.done..r.tape.done + 1])
+            r.tape.done += 1
+        }
+        let rest = r.buf.len() - r.at
+        if rest == 0 {
+            if r.tape.done == r.tape.blocks.len() {
+                if r.whole.len() > 0 { fail damaged_file() }
+                return false
+            }
+            let b = std.mem.replace(mut r.buf, std.bytes.Bytes.new())
+            r.at = 0
+            b.reserve(s.temp_block())
+            r.call = .Some(s.read_temp(r.tape.id, r.tape.done, r.tape.blocks[r.tape.done], b))
+            continue
+        }
+        if r.whole.is_empty() && rest >= RECORD_HEAD {
+            let len = record_len(r.buf.view_of()[r.at..])
+            if len <= rest {
+                r.len = len
+                return true
+            }
+        }
+        let want = if r.whole.len() < RECORD_HEAD { RECORD_HEAD } else { record_len(r.whole) }
+        if want > r.room { fail damaged_file() }
+        if r.whole.cap() < r.room { r.whole.reserve(r.room - r.whole.len()) }
+        let some = std.num.min(want - r.whole.len(), rest)
+        r.whole.push_bytes(r.buf.view_of()[r.at..r.at + some])
+        r.at += some
+        if is_whole(r.whole) { return true }
+    }
+}
+
+priv fn is_whole(record: [u8]) -> bool { record.len >= RECORD_HEAD && record.len == record_len(record) }
+
+/// The current record.
+@inline fn Player.record(r: Player) -> [u8] from { r } { if r.len > 0 { r.buf.view_of()[r.at..r.at + r.len] } else { r.whole.view_of() } }
+
+fn Player.close(mut r: Player, s: store.Store, mut p: Purse) {
+    if r.tape.id == 0 { return }
+    let_go_of_buffer(s, mut p, mut r.call)
+    p.give(r.room)
+    r.tape.close(s, mut p)
+    r = Player.idle()
+}

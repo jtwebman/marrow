@@ -12,7 +12,7 @@ NOTICE = """// Postgres's operators, implicit casts, a few of its functions, and
 """
 
 # In the order of `types.ALL`, so that a type's place is its code. `unknown` follows them.
-OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid unknown".split()
+OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid unknown".split()
 FUNCTIONS = "avg count like_escape max min now sum transaction_timestamp".split()
 
 

@@ -1,0 +1,194 @@
+/// Records in memory, sorted a chunk at a time and then merged.
+namespace run
+
+priv struct Entry {
+    /// The first bytes of the key, so that most comparisons needn't look any further.
+    prefix: u64
+    at: u32
+}
+
+struct Chunk {
+    bytes: Vec<u8>
+    entries: Vec<Entry>
+    /// How many bytes it has room for.
+    size: u64
+    is_sorted: bool
+}
+
+/// A chunk has room for one entry for each of these many bytes.
+priv const BYTES_FOR_ENTRY: u64 = 32
+priv const ENTRY_SIZE: u64 = 16
+
+priv fn entries_for(size: u64) -> u64 { size / BYTES_FOR_ENTRY + 1 }
+
+fn chunk_cost(size: u64) -> u64 { size + entries_for(size) * ENTRY_SIZE }
+
+fn Chunk.new(size: u64) -> Chunk { Chunk { bytes: Vec.with_capacity(size), entries: Vec.with_capacity(entries_for(size)), size, is_sorted: true } }
+
+fn prefix_of(key: [u8]) -> u64 {
+    if key.len >= 8 { return std.bytes.load_u64_be(key, 0) }
+    let out: u64 = 0
+    for i in 0..key.len { out |= key[i].to_u64() << (56 - 8 * i) }
+    out
+}
+
+fn Chunk.has_room(c: Chunk, len: u64) -> bool { c.bytes.len() + len <= c.size && c.entries.len() < entries_for(c.size) }
+
+fn Chunk.add(mut c: Chunk, size: Size, key: [u8], row: [types.Value]) {
+    c.entries.push(Entry { prefix: prefix_of(key), at: c.bytes.len().to_u32() })
+    pack(mut c.bytes, size, key, row)
+    c.is_sorted = false
+}
+
+/// Adds a record that sorts after all the others.
+fn Chunk.add_last(mut c: Chunk, record: [u8]) {
+    c.entries.push(Entry { prefix: prefix_of(key_in(record)), at: c.bytes.len().to_u32() })
+    c.bytes.push_bytes(record)
+}
+
+/// Records that sort alike stay in the order they came in.
+fn Chunk.sort(mut c: Chunk) {
+    if c.is_sorted { return }
+    let bytes: [u8] = c.bytes
+    c.entries.sort_unstable_by { a, b =>
+        if a.prefix != b.prefix { a.prefix.cmp(b.prefix) } else {
+            let by_key = std.bytes.cmp(key_in(bytes[a.at.to_u64()..]), key_in(bytes[b.at.to_u64()..]))
+            if by_key is .Equal { a.at.cmp(b.at) } else { by_key }
+        }
+    }
+    c.is_sorted = true
+}
+
+fn Chunk.record(c: Chunk, i: u64) -> [u8] from { c } {
+    let from = c.entries[i].at.to_u64()
+    let bytes: [u8] = c.bytes
+    bytes[from..from + record_len(bytes[from..])]
+}
+
+/// Adds a chunk with room for `len` bytes, or returns false if there's no memory. They double until they're `big`.
+fn grow_chunks(mut all: Vec<Chunk>, s: store.Store, mut p: Purse, len: u64, is_big: bool) -> bool {
+    let block = s.temp_block()
+    let least = block / 4
+    let size = 4 * block
+    if !is_big {
+        let sum: u64 = 0
+        for c in all { sum += c.size }
+        size = std.num.clamp(sum, least, size)
+    }
+    // Once there's a second one, it must be possible to write them out.
+    let spare = if all.is_empty() { 0 } else { 2 * block }
+    loop {
+        let fits = std.num.max(size, len)
+        if p.take(s, chunk_cost(fits), spare) {
+            all.push(Chunk.new(fits))
+            return true
+        }
+        if size <= least || size <= len { return false }
+        size /= 2
+    }
+}
+
+fn free_chunks(mut all: Vec<Chunk>, mut p: Purse) {
+    for c in all { p.give(chunk_cost(c.size)) }
+    all = []
+}
+
+// ---- merging ----
+
+priv const NOBODY: u64 = std.u64.MAX
+
+/// Finds which of many sorted inputs has the lowest record, as in a knockout tournament: when the winner moves on to its
+/// next record, only the matches on its way up are played again. Of inputs that are alike the first one wins.
+struct Ladder {
+    /// Who won in the end, and who lost each match.
+    seats: Vec<u64>
+    prefix: Vec<u64>
+    over: Vec<bool>
+}
+
+fn Ladder.new(inputs: u64) -> Ladder {
+    let l = Ladder { seats: [], prefix: [], over: [] }
+    for _ in 0..inputs {
+        l.seats.push(NOBODY)
+        l.prefix.push(0)
+        l.over.push(false)
+    }
+    l
+}
+
+/// Input `i` has a new record with this prefix, or none any more. There's a winner once every input was here.
+fn Ladder.play(mut l: Ladder, i: u64, prefix: Option<u64>, compare: |u64, u64| -> std.Ordering) {
+    l.over[i] = prefix.is_none()
+    l.prefix[i] = prefix ?? 0
+    let winner = i
+    let seat = (i + l.seats.len()) / 2
+    while seat > 0 {
+        let other = l.seats[seat]
+        if other == NOBODY {
+            l.seats[seat] = winner
+            return
+        }
+        let loses = if l.over[other] { false } else if l.over[winner] { true } else if l.prefix[other] != l.prefix[winner] { l.prefix[other] < l.prefix[winner] } else {
+            match compare(other, winner) {
+                .Less => true
+                .Greater => false
+                .Equal => other < winner
+            }
+        }
+        if loses {
+            l.seats[seat] = winner
+            winner = other
+        }
+        seat /= 2
+    }
+    l.seats[0] = winner
+}
+
+/// The input with the lowest record.
+fn Ladder.first(l: Ladder) -> Option<u64> { if l.seats.is_empty() || l.over[l.seats[0]] { .None } else { .Some(l.seats[0]) } }
+
+/// Goes through sorted chunks in order.
+struct Pile {
+    ladder: Ladder
+    at: Vec<u64>
+    /// Where it is if there's only one chunk. Most sorts are that small.
+    only: u64
+    begun: bool
+}
+
+fn Pile.new(chunks: u64) -> Pile {
+    let at: Vec<u64> = []
+    if chunks > 1 { for _ in 0..chunks { at.push(0) } }
+    Pile { ladder: Ladder.new(at.len()), at, only: 0, begun: false }
+}
+
+/// Moves on to the next record. False if there is none.
+fn Pile.next(mut m: Pile, chunks: [Chunk]) -> bool {
+    if chunks.len == 1 {
+        let count = chunks[0].entries.len()
+        if m.begun && m.only < count { m.only += 1 }
+        m.begun = true
+        return m.only < count
+    }
+    if !m.begun {
+        m.begun = true
+        for i in 0..chunks.len { m.enter(chunks, i) }
+    } else if m.ladder.first() is .Some(i) {
+        m.at[i] += 1
+        m.enter(chunks, i)
+    }
+    m.ladder.first().is_some()
+}
+
+priv fn Pile.enter(mut m: Pile, chunks: [Chunk], i: u64) {
+    let prefix: Option<u64> = if m.at[i] < chunks[i].entries.len() { .Some(chunks[i].entries[m.at[i]].prefix) } else { .None }
+    let at: [u64] = m.at
+    m.ladder.play(i, prefix) { a, b => std.bytes.cmp(key_in(chunks[a].record(at[a])), key_in(chunks[b].record(at[b]))) }
+}
+
+/// The current record.
+fn Pile.record(m: Pile, chunks: [Chunk]) -> [u8] from { chunks } {
+    if chunks.len == 1 { return chunks[0].record(m.only) }
+    let i = m.ladder.seats[0]
+    chunks[i].record(m.at[i])
+}

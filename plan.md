@@ -90,6 +90,14 @@ Each step starts before the next is needed, and ends by itself once there's room
    - **Both at once:** one query that merges the two rankings, with ordinary `WHERE` conditions.
    - Indexes change in the same transaction as the rows, so a search never misses a committed row or shows one that was rolled back.
    - The program makes the vectors. Marrow doesn't run models or call outside services itself: that would put a slow, failing network call inside a transaction. Cutting long texts into pieces that fit a model is ours to offer.
+   **Tools for SQL are built in** (the user's wish, 2026-12-27), as Blood has for its own code. They use the parser and the types that run the queries, so they never disagree with the database, and need no server:
+   - **`marrow lint`** finds mistakes before they run: in the SQL alone, or against the tables in a database or in migration files. Each finding says how to fix it, and `--fix` does the safe ones.
+   - **`marrow docs`** writes down a database's tables from its `COMMENT ON` texts and structure, and **`marrow guide`** explains the SQL we support, offline.
+   - No formatter (the user's call).
+   - Both are also in the library, with JSON output for editors and for coding agents.
+   **Other places to keep the data** (the user's idea, 2026-12-27): storage only ever goes through Blood's file service, `std.sys.Fs`, so a program can put something else there. That stays a rule: no file access past it, and nothing that assumes a real disk. On top of it:
+   - **In memory:** `:memory:` as in SQLite, for tests and for `marrow lint`. It runs the same code on files that live in memory, so it can't behave differently, and it counts in the memory budget.
+   - **In a browser, later:** WebAssembly on one thread, with the browser's private files (OPFS) or IndexedDB as storage. "Committed" is only said after the browser says it's stored, and the docs must say what a browser really promises.
 7. **Moving in:** `marrow import postgres://...` copies tables and data from a running Postgres.
 8. **Open it to testers:** downloads, a "what works" page, a one-command bug report, and long random runs compared with stock Postgres.
 

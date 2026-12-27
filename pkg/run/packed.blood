@@ -1,0 +1,133 @@
+/// Rows as bytes, for those that a statement must hold: in memory and in the temporary file alike.
+///
+/// A record is a u32 with the length of its sort key, a u32 with the length of its row, the key and the row. Each value
+/// is a tag and its stored form, after a u32 with its length if that varies.
+namespace run
+
+const RECORD_HEAD: u64 = 8
+
+priv fn tag_of(v: types.Value) -> u8 {
+    match v {
+        .Null => 0
+        .Bool(_) => 1
+        .Int2(_) => 2
+        .Int4(_) => 3
+        .Int8(_) => 4
+        .Float8(_) => 5
+        .Numeric(_) => 6
+        .Text(_) => 7
+        .Timestamp(_) => 8
+        .Timestamptz(_) => 9
+        .Uuid(_) => 10
+        .Bpchar(_) => 11
+        .Float4(_) => 12
+        .Oid(_) => 13
+        .Name(_) => 14
+        .Char(_) => 15
+        .Xid(_) => 16
+    }
+}
+
+/// Whether its length is written before it.
+priv fn varies(v: types.Value) -> bool {
+    let .Some(of) = v.type_of() else { return false }
+    of.fixed_size() is .None
+}
+
+priv fn type_with(tag: u8) -> Option<types.Type> {
+    .Some(match tag {
+        1 => .Bool
+        2 => .Int2
+        3 => .Int4
+        4 => .Int8
+        5 => .Float8
+        6 => .Numeric
+        7 => .Text
+        8 => .Timestamp
+        9 => .Timestamptz
+        10 => .Uuid
+        11 => .Bpchar
+        12 => .Float4
+        13 => .Oid
+        14 => .Name
+        15 => .Char
+        16 => .Xid
+        _ => return .None
+    })
+}
+
+/// How long a record is, in its two parts.
+@derive(Copy)
+struct Size { key: u32, body: u32 }
+
+fn Size.all(x: Size) -> u64 { RECORD_HEAD + x.key.to_u64() + x.body.to_u64() }
+
+fn size_of(key: [u8], row: [types.Value]) -> Size fails { expr.Error } {
+    let body: u64 = 0
+    for v in row { body += 1 + v.stored_len() + (if varies(v) { 4 } else { 0 }) }
+    if key.len() > std.u32.MAX.to_u64() || body > std.u32.MAX.to_u64() { fail refused("54000", "a row is too big to be kept") }
+    Size { key: key.len().to_u32(), body: body.to_u32() }
+}
+
+/// Appends a record.
+fn pack(mut out: Vec<u8>, size: Size, key: [u8], row: [types.Value]) {
+    out.push_u64_le(size.body.to_u64() << 32 | size.key.to_u64())
+    out.push_bytes(key)
+    for v in row {
+        out.push_byte(tag_of(v))
+        if v is .Text(s) {
+            out.push_u32_le(s.len().to_u32())
+            out.push_str(s)
+            continue
+        }
+        if varies(v) { out.push_u32_le(v.stored_len().to_u32()) }
+        v.push_stored(mut out)
+    }
+}
+
+/// How long a record that starts like this is.
+@inline fn record_len(head: [u8]) -> u64 requires head.len >= RECORD_HEAD {
+    RECORD_HEAD + std.bytes.load_u32_le(head, 0).to_u64() + std.bytes.load_u32_le(head, 4).to_u64()
+}
+
+/// The sort key of the whole record that `bytes` starts with.
+@inline fn key_in(bytes: [u8]) -> [u8] from { bytes } requires bytes.len >= RECORD_HEAD {
+    bytes[RECORD_HEAD..RECORD_HEAD + std.bytes.load_u32_le(bytes, 0).to_u64()]
+}
+
+/// Appends the values of a record's row. False if it makes no sense.
+fn unpack(record: [u8], mut into: Vec<types.Value>) -> bool {
+    if record.len < RECORD_HEAD || record_len(record) != record.len { return false }
+    let at = RECORD_HEAD + std.bytes.load_u32_le(record, 0).to_u64()
+    while at < record.len {
+        let tag = record[at]
+        at += 1
+        if tag == 0 {
+            into.push(.Null)
+            continue
+        }
+        // By far the most common ones.
+        if tag == 3 && record.len - at >= 4 {
+            into.push(.Int4(std.bytes.load_i32_le(record, at)))
+            at += 4
+            continue
+        }
+        if tag == 4 && record.len - at >= 8 {
+            into.push(.Int8(std.bytes.load_i64_le(record, at)))
+            at += 8
+            continue
+        }
+        let .Some(of) = type_with(tag) else { return false }
+        let len: u64 = 0
+        if of.fixed_size() is .Some(fixed) { len = fixed } else {
+            if record.len - at < 4 { return false }
+            len = std.bytes.load_u32_le(record, at).to_u64()
+            at += 4
+        }
+        if record.len - at < len { return false }
+        let .Ok(v) = try types.Value.from_stored(of, record[at..at + len]) else { return false }
+        into.push(v)
+        at += len
+    }
+    true
+}

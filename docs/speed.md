@@ -123,3 +123,21 @@ Not yet measured: a whole virtual machine with 1 GB, which also counts what the 
 A lookup by key takes 21,195 instructions, and took 85,749 when its text was parsed and planned each time (Callgrind, 10,000 lookups).
 
 Rerun: `querybench FOLDER [SECONDS [PART [COUNT]]]`.
+
+## Sorting (2026-12-27)
+
+`apps/sortbench`: rows of about 110 bytes, one thread, through the library, which also reads the pages and temporary blocks itself. "Before" kept every row in memory as it was. Before and after took turns, 2 seconds each: 8 rounds for the first two rows and 5 for the others. Millions of rows a second, the median with the lowest and highest. **Other work was running,** and the disk is a Docker container's own.
+
+| Query | Before | Now |
+|---|---|---|
+| 5 rows | 1.26 (1.05 to 1.28) | 1.29 (1.00 to 1.34) |
+| 100 rows | 2.67 (2.52 to 2.73) | 2.63 (2.11 to 2.67) |
+| First 10 of 100,000 | 4.91 (4.42 to 5.00) | 5.19 (4.93 to 5.33) |
+| All 100,000, by a number | 1.10 (0.87 to 1.26) | 2.28 (2.20 to 2.36) |
+| All 100,000, by a text that's always the same, then the number | 0.53 (0.51 to 0.58) | 1.60 (1.56 to 1.63) |
+| 400,000 rows with a tenth of the memory they need | `53200` | 1.73 (1.62 to 1.83) |
+
+- **The last row uses the temporary file:** about 44 MB of rows with a share of 4.5 MB. The database has 18 MB in all.
+- **The file is never flushed,** so its blocks mostly came from the system's file cache. A slow disk without memory to spare would show more.
+
+Rerun: `sortbench FOLDER [SECONDS [PART [COUNT]]]`.

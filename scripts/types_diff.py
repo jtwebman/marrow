@@ -11,13 +11,17 @@ import struct
 import sys
 from collections import Counter
 
-TYPES = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid".split()
-NUMBERS = "int2 int4 int8 numeric float8".split()
+TYPES = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid".split()
+NUMBERS = "int2 int4 int8 numeric float8 float4".split()
 TEXTS = ("text", "varchar", "bpchar")
 OID = dict(bool=16, int2=21, int4=23, int8=20, float8=701, numeric=1700, text=25, varchar=1043, bpchar=1042,
-           timestamp=1114, timestamptz=1184, uuid=2950)
+           timestamp=1114, timestamptz=1184, uuid=2950, float4=700, oid=26, name=19, char=18, xid=28)
 ZONES = ["UTC", "EST5EDT4,M3.2.0,M11.1.0", "<+0530>-5:30", "-3", "AAA-10BBB,M10.1.0,M4.1.0/3", "XXX3YYY2,J60/0,300",
          "QQQ-1RRR", "7.25"]
+
+
+def named(t):
+    return '"char"' if t == "char" else t
 
 
 def esc(s):
@@ -58,6 +62,16 @@ EDGES = {
              "a0eebc9-99c0b-4ef8-bb6d-6bb9bd380a11", "", "{}"],
     "text": ["", " ", "a", "abc", "abc   ", "héllo", "日本語", "😀😀", "a'b\\c", "tab\there", "\x01\x02", "Zz", "a\nb", "true", "42", "1.5"],
 }
+EDGES["float4"] = EDGES["float8"] + (
+    "1e38 3.4028235e38 3.4028235677973366e38 3.4028235677973365e38 3.4028236e38 1e39 1e-45 1.4e-45 7.006492321624085e-46 7.0064923216240854e-46 7.1e-46 "
+    "1.17549435e-38 1.1754943e-38 1e5 1e6 999999 9999999 1234567 16777216 16777217 16777219 33554433 0.1 1e-4 1e-5 0x1p-149 0x1p-150 0x1.8p-150 0x1p128 "
+    "0x1.fffffep127 0x1.ffffffp127 0x1.000001p0 0x1.0000011p0 0x1.000003p0 8388608.5 8388609.5 1.00000005960464477539 1.00000005960464477540").split()
+EDGES["oid"] = ("0 1 42 010 08 0x1F 0X1f 0x 0xg 0b11 0b2 0b 0o17 -1 -0 +7 -2147483648 -2147483649 -4294967295 4294967295 4294967296 1_000 7x 7.0 "
+                "18446744073709551615 18446744073709551616 -18446744073709551615 99999999999999999999999 - + --1 x 0xffffffff 0x100000000 037777777777 040000000000 "
+                "00 0x0x1 0b0b1 -010 -0x1 ").split() + ["", " ", " 7 ", "7 8", "- 1", "\v7\f"]
+EDGES["xid"] = EDGES["oid"]
+EDGES["name"] = EDGES["text"] + ["x" * n for n in (62, 63, 64, 100)] + ["x" * 62 + "é", "x" * 61 + "é", "日" * 21, "日" * 22, "x" + "😀" * 16, "a ", " a"]
+EDGES["char"] = EDGES["text"] + ["ab", "\\", "\\1", "\\10", "\\101", "\\303", "\\377", "\\400", "\\777", "\\000", "\\008", "\\1012", "\\\\", "é", "\x7f", "0", "~"]
 EDGES["varchar"] = EDGES["text"]
 EDGES["bpchar"] = EDGES["text"] + ["a ", "a  ", "   ", "a \t", "a\t ", "a\u00a0", "日本 ", "1 ", " 1.5  ", "true ", "2020-01-31  ", "a" + " " * 300]
 EDGES["timestamp"] = [
@@ -95,6 +109,19 @@ def number_text(r, t):
         if r.random() < 0.1:
             return r.choice(["", "-", "+"]) + r.choice(["0x%x", "0X%X", "0o%o"]) % abs(v)
         return str(v)
+    if t in ("oid", "xid"):
+        v = r.choice([r.randint(0, 9), r.randint(0, 20000), r.randint(0, 2 ** 32), r.randint(0, 2 ** 33), r.randint(-(2 ** 32), 0)])
+        return r.choice(["%d", "%d", "%d", "%#x", "0%o"]) % v
+    if t == "float4" and r.random() < 0.5:
+        bits = r.randint(0, 0x7F7FFFFE)
+        low, high = (struct.unpack(">f", struct.pack(">I", bits + i))[0] for i in (0, 1))
+        if r.random() < 0.4:
+            # Exactly between two floats, or so near that a double can't tell.
+            s = "%.60e" % ((low + high) / 2)
+            head, tail = s.split("e")
+            return r.choice(["", "-"]) + head + r.choice(["", "1", "0" * 30 + "1"]) + "e" + tail
+        v = r.choice([low, low, r.randint(0, 2 ** 30) * 0.5 ** r.randint(0, 30), 2.0 ** r.randint(-150, 128), 10.0 ** r.randint(-46, 39), r.randint(0, 10 ** 8) / 10 ** r.randint(0, 10)])
+        return r.choice([repr, repr, lambda x: "%.*e" % (r.randint(0, 12), x), float.hex])(v)
     if t == "float8" and r.random() < 0.5:
         v = struct.unpack(">d", r.randbytes(8))[0]
         if r.random() < 0.3:
@@ -111,7 +138,7 @@ def number_text(r, t):
     if r.random() < 0.6:
         s += "." + digits(r, r.randint(0, size))
     if r.random() < 0.2:
-        s += r.choice("eE") + r.choice(["", "-", "+"]) + str(r.randint(0, r.choice([5, 30, 330] if t == "float8" else [5, 30, 300])))
+        s += r.choice("eE") + r.choice(["", "-", "+"]) + str(r.randint(0, r.choice([5, 30, 330] if t == "float8" else [5, 30, 50] if t == "float4" else [5, 30, 300])))
     return s
 
 
@@ -145,7 +172,7 @@ def value_text(r, t, clean=False):
     """A text for the type; `clean` ones are mostly valid."""
     if r.random() < (0.05 if clean else 0.2):
         s = r.choice(EDGES[t]) if t in EDGES else ""
-    elif t in NUMBERS:
+    elif t in NUMBERS or t in ("oid", "xid"):
         s = number_text(r, t)
         if t == "numeric" and r.random() < 0.01:
             s = digits(r, r.randint(1, 3000)) + "." + digits(r, r.randint(0, 3000))
@@ -156,6 +183,10 @@ def value_text(r, t, clean=False):
         s = "-".join([s[:8], s[8:12], s[12:16], s[16:20], s[20:]])
     elif t == "bool":
         s = r.choice(["true", "false"])
+    elif t == "char" and r.random() < 0.6:
+        s = r.choice(["\\%03o" % r.randint(0, 511), chr(r.randint(1, 127)), ""])
+    elif t == "name" and r.random() < 0.3:
+        s = "".join(r.choice("aé日😀") for _ in range(r.randint(15, 70)))
     elif t == "bpchar" and r.random() < 0.6:
         # Few letters, so that many differ only in their spaces.
         s = "".join(r.choice("ab \t") for _ in range(r.randint(0, 2))) + " " * r.choice([0, 0, 1, 2, 5])
@@ -185,7 +216,7 @@ def typmod(r, t):
 
 
 def binary(r, t):
-    size = dict(bool=1, int2=2, int4=4, int8=8, float8=8, timestamp=8, timestamptz=8, uuid=16).get(t)
+    size = dict(bool=1, int2=2, int4=4, int8=8, float8=8, timestamp=8, timestamptz=8, uuid=16, float4=4, oid=4, xid=4, char=1).get(t)
     if size:
         if t.startswith("time") and r.random() < 0.7:
             b = struct.pack(">q", r.choice([r.randint(-211813488000000000 - 5, -211813488000000000 + 5), r.randint(9223371331200000000 - 5, 9223371331200000000 + 5),
@@ -200,14 +231,16 @@ def binary(r, t):
         b += b"".join(struct.pack(">H", r.choice([0, 0, 1, 9999, 1200, r.randint(0, 9999), r.randint(0, 9999)] + ([10000] if r.random() < 0.1 else []))) for _ in range(n))
         return b if r.random() < 0.9 else b[:r.randint(0, len(b))] + r.randbytes(r.randint(0, 3))
     if r.random() < 0.5:
-        return value_text(r, "text", True).encode()
+        return value_text(r, "name" if t == "name" else "text", True).encode()
     return bytes(r.choice(b"a\x00\x7f\x80\xbf\xc0\xc3\xa9\xe2\x82\xac\xed\xa0\xf0\x9f\x98\x80\xf4\x90\xff") for _ in range(r.randint(0, 6)))
 
 
 def make(seed, count):
     r = random.Random(seed)
     out = []
-    ask = lambda *a: out.append("\t".join([a[0]] + [esc(str(x)) for x in a[1:]]))
+    # Stock makes text of half a character, or of a zero byte, when it casts "char" to bpchar. We never do.
+    broken = lambda a: a[:3] == ("cast", "char", "bpchar") and (not a[5] or a[5][0] == "\\" or not "\x01" <= a[5][0] < "\x80")
+    ask = lambda *a: broken(a) or out.append("\t".join([a[0]] + [esc(str(x)) for x in a[1:]]))
     for z in ZONES + ["LMT0:53:28", "GMT", "utc", "zulu-1", "foo", "", " UTC", "foo5", "FOO200", "168", "-168", "167.9", "1e1", "0x10", " 7", "nan", "inf", "-13:30", "<+03>-3", "<abc", "<a>3<b>",
                       "a3b,M13.1.1,M1.1.1", "a3b,M3.1.1", "a3b,J366,1", "a3b;1,2", "a3b2,1/3:30,2/-5", "a3b,0,0", "A" * 256, "Etc/GMT+12", "etc/gmt-14", "Etc/GMT+13", "Etc/UTC", "é5", "UTC0", "x-3:20:10"]:
         ask("zone", z)
@@ -249,7 +282,8 @@ def make(seed, count):
             ask("bin", t, -1, binary(r, t).hex())
         elif kind < 0.68:
             to = r.choice(TYPES)
-            stores = to in TEXTS or t in NUMBERS and to in NUMBERS or t[:4] == to[:4] == "time"
+            stores = (to in TEXTS + ("name",) or t in NUMBERS and to in NUMBERS or t[:4] == to[:4] == "time" or t[:3] == "int" and to == "oid"
+                      or t == "oid" and to in ("int4", "int8") or t in TEXTS and to == "char")
             ask("cast", t, to, typmod(r, to), 0 if stores and r.random() < 0.5 else 1, value_text(r, t if r.random() < 0.7 or t not in TEXTS else to, True))
         elif kind < 0.85:
             a, b = (r.choice(NUMBERS), r.choice(NUMBERS)) if r.random() < 0.95 else (r.choice(TYPES), r.choice(TYPES))
@@ -258,21 +292,28 @@ def make(seed, count):
             ask("neg", t, value_text(r, t, True))
         elif kind < 0.95:
             a = t
-            b = r.choice(NUMBERS) if a in NUMBERS else a
+            if a == "xid":
+                a = "oid"
+            b = r.choice(NUMBERS) if a in NUMBERS else r.choice(["name", "text"]) if a in ("name", "text") else a
             x = value_text(r, a, True)
             ask("cmp", a, b, x, x if r.random() < 0.2 else value_text(r, b, True))
         else:
+            how = r.choice(["count", "sum", "avg", "min", "max"])
+            if t in ("name", "char") and how in ("min", "max"):
+                t = "text"  # as the binder casts it
             values = [value_text(r, t, True) if r.random() < 0.9 else "<null>" for _ in range(r.randint(0, 6))]
-            ask("agg", r.choice(["count", "sum", "avg", "min", "max"]), t, *values)
+            ask("agg", how, t, *values)
     return out
 
 
 # ---- stock's answers ----
 
 INPUT = dict(bool="boolin(%s)", int2="int2in(%s)", int4="int4in(%s)", int8="int8in(%s)", float8="float8in(%s)", numeric="numeric_in(%s,0,%d)",
-             text="textin(%s)", varchar="varcharin(%s,0,%d)", bpchar="bpcharin(%s,0,%d)", timestamp="timestamp_in(%s,0,%d)", timestamptz="timestamptz_in(%s,0,%d)", uuid="uuid_in(%s)")
+             text="textin(%s)", varchar="varcharin(%s,0,%d)", bpchar="bpcharin(%s,0,%d)", timestamp="timestamp_in(%s,0,%d)", timestamptz="timestamptz_in(%s,0,%d)", uuid="uuid_in(%s)",
+             float4="float4in(%s)", oid="oidin(%s)", name="namein(%s)", char="charin(%s)", xid="xidin(%s)")
 SEND = dict(bool="boolsend", int2="int2send", int4="int4send", int8="int8send", float8="float8send", numeric="numeric_send", text="textsend",
-            varchar="varcharsend", bpchar="bpcharsend", timestamp="timestamp_send", timestamptz="timestamptz_send", uuid="uuid_send")
+            varchar="varcharsend", bpchar="bpcharsend", timestamp="timestamp_send", timestamptz="timestamptz_send", uuid="uuid_send", float4="float4send", oid="oidsend", name="namesend",
+            char="charsend", xid="xidsend")
 
 
 def lit(s):
@@ -281,7 +322,7 @@ def lit(s):
 
 def with_mod(t, mod):
     if mod < 0:
-        return t
+        return named(t)
     if t == "numeric":
         s = ((mod - 4 & 0x7FF) ^ 1024) - 1024
         return "numeric(%d,%d)" % (mod - 4 >> 16, s)
@@ -335,33 +376,33 @@ class Stock:
             e = INPUT[f[1]]
             return self.shown(e % ((lit(f[3]), int(f[2])) if "%d" in e else lit(f[3])))
         if k == "bin":
-            return self.shown("$1::" + f[1], [bytes.fromhex(f[3])], [OID[f[1]]])
+            return self.shown("$1::" + named(f[1]), [bytes.fromhex(f[3])], [OID[f[1]]])
         if k == "context":
-            r = self.run("""select case when a = b or a in ('text','varchar','bpchar') and b in ('text','varchar','bpchar') then 'i' when b in ('text','varchar','bpchar') then 'a'
-                when a in ('text','varchar','bpchar') then 'e' else (select castcontext::text from pg_cast where castsource = a::regtype and casttarget = b::regtype) end
-                from (select '%s'::text, '%s'::text) s(a,b)""" % (f[1], f[2]))
+            r = self.run("""select case when a.oid = b.oid then 'i' else coalesce((select castcontext::text from pg_cast where castsource = a.oid and casttarget = b.oid),
+                case when b.typcategory = 'S' then 'a' when a.typcategory = 'S' then 'e' end) end
+                from pg_type a, pg_type b where a.oid = '%s'::regtype and b.oid = '%s'::regtype""" % (named(f[1]), named(f[2])))
             return "ok\t" + (r[0] or b"none").decode()
         if k == "cast" and f[4] == "0":
             self.run("begin")
             self.run("create temp table t (v %s)" % with_mod(f[2], int(f[3])))
-            r = self.run("insert into t select %s::%s returning v, encode(%s(v),'hex')" % (lit(f[5]), f[1], SEND[f[2]]))
+            r = self.run("insert into t select %s::%s returning v, encode(%s(v),'hex')" % (lit(f[5]), named(f[1]), SEND[f[2]]))
             self.run("rollback")
             return r if isinstance(r, str) else "ok\t%s\t%s\t%s" % ("text" if f[2] == "varchar" else f[2], esc(r[0].decode()), r[1].decode())
         if k == "cast":
-            return self.shown("(%s::%s)::%s" % (lit(f[5]), f[1], with_mod(f[2], int(f[3]))))
+            return self.shown("(%s::%s)::%s" % (lit(f[5]), named(f[1]), with_mod(f[2], int(f[3]))))
         if k == "op":
-            return self.shown("(%s::%s) %s (%s::%s)" % (lit(f[4]), f[2], f[1], lit(f[5]), f[3]))
+            return self.shown("(%s::%s) %s (%s::%s)" % (lit(f[4]), named(f[2]), f[1], lit(f[5]), named(f[3])))
         if k == "neg":
-            return self.shown("- (%s::%s)" % (lit(f[2]), f[1]))
+            return self.shown("- (%s::%s)" % (lit(f[2]), named(f[1])))
         if k == "cmp":
             r = self.run("select case when a < b then -1 when a = b then 0 when a > b then 1 end from (select %s::%s, %s::%s) s(a,b)"
-                         % (lit(f[3]), f[1] + (' collate "C"' if f[1] == "text" else ""), lit(f[4]), f[2]))
+                         % (lit(f[3]), named(f[1]) + (' collate "C"' if f[1] == "text" else ""), lit(f[4]), named(f[2])))
             return r if isinstance(r, str) else "ok\t" + r[0].decode()
         if k == "agg":
             rows = ",".join("(%s)" % ("null" if v == "<null>" else lit(v)) for v in f[3:])
             rows = "values " + rows if rows else "select null::text where false"
             collate = ' collate "C"' if f[2] in TEXTS else ""
-            return self.shown("(select %s(v::%s%s) from (%s) t(v))" % (f[1], f[2], collate, rows))
+            return self.shown("(select %s(v::%s%s) from (%s) t(v))" % (f[1], named(f[2]), collate, rows))
         if k == "mod":
             t = f[1]
             if t in ("numeric", "varchar", "bpchar", "timestamp", "timestamptz"):
@@ -369,7 +410,7 @@ class Stock:
                 if isinstance(r, str):
                     return r
                 return "ok\t%s\t%s" % (r[0].decode(), self.run("select format_type(%d, %s)" % (OID[t], r[0].decode()))[0].decode())
-            return self.run("select null::%s(%s)" % (t, ",".join(f[2:]).replace("-", "")))
+            return self.run("select null::%s(%s)" % (named(t), ",".join(f[2:]).replace("-", "")))
         raise SystemExit("bad question " + q)
 
 
@@ -398,7 +439,7 @@ def compare(cases, stock, ours):
         if o.startswith("err\t0A000\t") and "not supported yet" in o:
             refused[name] += 1
             reasons.add(o.split("\t")[2][:80])
-        elif s != o and not (s.startswith("ok\tfloat8\tNaN\t") and o.startswith("ok\tfloat8\tNaN\t")):
+        elif s != o and not any(s.startswith(x) and o.startswith(x) for x in ("ok\tfloat8\tNaN\t", "ok\tfloat4\tNaN\t")):
             bad.append("%s\n  zone  %s %s\n  stock %s\n  ours  %s" % (q[:300], zone, order, s[:400], o[:400]))
     for b in bad[:60]:
         print(b)
