@@ -1,0 +1,111 @@
+namespace run
+
+/// The row that a statement is working on. It's never copied: `Row` opens the bytes again in every step.
+struct Current {
+    /// The values of the key's columns, if anyone needs them.
+    keys: Vec<types.Value>
+    /// Values from other pages that were read already, by column.
+    fetched: Vec<(u32, types.Value)>
+    /// The value that's being read.
+    reading: Option<store.Reading>
+    bytes: Vec<u8>
+    /// What the program that's running asked for.
+    asked: Option<expr.Input>
+}
+
+fn Current.new() -> Current { Current { keys: [], fetched: [], reading: .None, bytes: [], asked: .None } }
+
+/// Turns to the next row.
+fn Current.turn_to(mut c: Current, shape: Shape, key: [u8], needs_key: bool) fails { expr.Error } {
+    c.keys.clear()
+    c.fetched.clear()
+    c.reading = .None
+    c.asked = .None
+    if !needs_key { return }
+    let r = types.KeyReader.new(key.to_vec())
+    for column in shape.key {
+        let v = (try r.next(shape.table.columns[column].of, types.ASC)).ok() ?? fail damaged(shape.table)
+        c.keys.push(move v)
+    }
+}
+
+/// Gives a column's value if it takes no reading. Damage counts as something to read, so `fetch` tells about it.
+fn Current.load(c: Current, shape: Shape, r: row.Row, column: u32, mut into: types.Value) -> bool {
+    let .Ok(field) = try r.field(column.to_u64()) else { return false }
+    match field {
+        .Null => into = .Null
+        .Here(bytes) => {
+            let .Ok(v) = try types.Value.from_stored(shape.table.columns[column].of, bytes) else { return false }
+            into = move v
+        }
+        .InKey(rest) => {
+            let .Some(i) = shape.place_in_key(column) else { return false }
+            if i >= c.keys.len() { return false }
+            let .Ok(v) = try c.keys[i].clone().with_key_rest(rest) else { return false }
+            into = move v
+        }
+        .Elsewhere(_) => {
+            for i in 0..c.fetched.len() {
+                if c.fetched[i].0 != column { continue }
+                into = c.fetched[i].1.clone()
+                return true
+            }
+            return false
+        }
+        .Missing => return false
+    }
+    true
+}
+
+/// Gives a column's value wherever it is.
+fn Current.fetch(mut c: Current, s: store.Store, v: store.View, shape: Shape, r: row.Row, column: u32) -> types.Value fails { store.Stop, expr.Error } {
+    let out: types.Value = .Null
+    if c.load(shape, r, column, mut out) { return out }
+    let .Ok(.Elsewhere(at)) = try r.field(column.to_u64()) else { fail damaged(shape.table) }
+    if c.reading.is_none() {
+        c.bytes.clear()
+        c.reading = .Some(store.Outside { len: at.len, page: at.page }.read_from(0))
+    }
+    let .Some(reading) = std.mem.take(mut c.reading) else { fail damaged(shape.table) }
+    loop {
+        match try s.read_some_seen(v, mut reading, mut c.bytes) {
+            .Ok(true) => ()
+            .Ok(false) => break
+            .Err(stop) => {
+                c.reading = .Some(move reading)
+                fail stop
+            }
+        }
+    }
+    let value = (try types.Value.from_stored(shape.table.columns[column].of, c.bytes)).ok() ?? fail damaged(shape.table)
+    c.fetched.push((column, value.clone()))
+    value
+}
+
+/// Works out a program for the row. If it stops, do it again: it goes on from there.
+fn Current.work_out(mut c: Current, s: store.Store, v: store.View, shape: Shape, body: [u8], p: expr.Program, mut m: expr.Machine, env: types.Env) fails { store.Stop, expr.Error } {
+    let r = (try row.Row.open(shape.layout, body)).ok() ?? fail damaged(shape.table)
+    loop {
+        if c.asked is .Some(.Column(place)) {
+            let value = c.fetch(s, v, shape, r, place.column)?
+            m.give(p, move value)
+            c.asked = .None
+        }
+        c.asked = m.run(p, env) { input, mut into => if input is .Column(place) { c.load(shape, r, place.column, mut into) } else { false } }?
+        if c.asked.is_none() { return }
+    }
+}
+
+/// Adds the row to a query's aggregates.
+fn Current.count(mut c: Current, s: store.Store, v: store.View, shape: Shape, body: [u8], t: expr.Totals, mut counter: expr.Counter, mut group: Vec<types.Aggregate>, env: types.Env) fails { store.Stop, expr.Error } {
+    let r = (try row.Row.open(shape.layout, body)).ok() ?? fail damaged(shape.table)
+    loop {
+        if c.asked is .Some(.Column(place)) {
+            let value = c.fetch(s, v, shape, r, place.column)?
+            counter.give(t, move value)
+            c.asked = .None
+        }
+        c.asked = counter.add(t, mut group, env) { input, mut into => if input is .Column(place) { c.load(shape, r, place.column, mut into) } else { false } }?
+        if c.asked.is_none() { return }
+    }
+}

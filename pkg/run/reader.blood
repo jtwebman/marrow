@@ -1,0 +1,312 @@
+/// Running a query.
+namespace run
+
+/// Rows on their way to whoever asked, one value after another.
+pub struct Batch {
+    pub width: u64
+    pub values: Vec<types.Value>
+    /// How many there are, also when they have no columns.
+    pub rows: u64
+    bytes: u64
+}
+
+pub fn Batch.new(width: u64) -> Batch { Batch { width, values: [], rows: 0, bytes: 0 } }
+
+pub fn Batch.clear(mut b: Batch) {
+    b.values.clear()
+    b.rows = 0
+    b.bytes = 0
+}
+
+pub fn Batch.row(b: Batch, i: u64) -> [types.Value] {
+    let all: [types.Value] = b.values
+    all[i * b.width..(i + 1) * b.width]
+}
+
+/// Enough for one batch.
+priv const ENOUGH_ROWS: u64 = 256
+priv const ENOUGH_BYTES: u64 = 65_536
+
+fn Batch.is_full(b: Batch) -> bool { b.rows >= ENOUGH_ROWS || b.bytes >= ENOUGH_BYTES }
+
+fn Batch.add(mut b: Batch, mut row: Vec<types.Value>) {
+    b.bytes += weigh(row)
+    b.rows += 1
+    for i in 0..row.len() { b.values.push(std.mem.replace(mut row[i], .Null)) }
+    row.clear()
+}
+
+/// What a statement runs with.
+pub struct With {
+    pub params: Vec<types.Value>
+    pub env: types.Env
+    /// How much memory rows may take that it must have all together.
+    pub most_memory: u64
+}
+
+fn too_big(x: With) -> expr.Error { refused("53200", "the statement needs more than ${x.most_memory >> 20} MB of memory for its rows") }
+
+/// A query that's running. It changes nothing.
+struct Reader {
+    begun: bool
+    scan: Scan
+    /// The next list of VALUES.
+    next: u64
+    ended: bool
+    job: Job
+    /// The next sorted row to hand out, once all were read.
+    sorted: Option<u64>
+    skip: u64
+    left: Option<u64>
+}
+
+/// How far a row has come.
+@derive(Copy)
+priv enum At { Start, Filter, Values { next: u64 }, Sort { next: u64 } }
+
+/// What's done to each row.
+priv struct Job {
+    at: At
+    needs_key: bool
+    c: Current
+    row: Vec<types.Value>
+    key: Vec<u8>
+    filter: expr.Machine
+    values: Vec<expr.Machine>
+    sort: Vec<expr.Machine>
+    counter: expr.Counter
+    group: Vec<types.Aggregate>
+    sorts: bool
+    sorter: Sorter
+}
+
+fn Reader.new() -> Reader {
+    let job = Job {
+        at: .Start, needs_key: false, c: Current.new(), row: [], key: [], filter: expr.Machine.idle(), values: [], sort: []
+        counter: expr.Counter.idle(), group: [], sorts: false, sorter: Sorter.new(.None)
+    }
+    Reader { begun: false, scan: Scan.nothing(), next: 0, ended: false, job, sorted: .None, skip: 0, left: .None }
+}
+
+/// Whether a program with these inputs needs a column of the key.
+fn uses_key(shape: Shape, inputs: [expr.Input]) -> bool {
+    for i in inputs { if i is .Column(place) && shape.place_in_key(place.column).is_some() { return true } }
+    false
+}
+
+priv fn Query.uses_key(q: Query, shape: Shape) -> bool {
+    if q.filter is .Some(p) && uses_key(shape, p.inputs()) { return true }
+    for p in q.values { if uses_key(shape, p.inputs()) { return true } }
+    for k in q.sort { if k.by is .Value { program } && uses_key(shape, program.inputs()) { return true } }
+    q.totals is .Some(t) && uses_key(shape, t.inputs())
+}
+
+priv fn row_count(p: Option<expr.Program>, x: With, code: str, what: str) -> Option<u64> fails { expr.Error } {
+    let .Some(program) = p else { return .None }
+    let .Int8(n) = program.once(x.params, x.env)? else { return .None }
+    if n < 0 { fail refused(code, "$what must not be negative") }
+    .Some(n.to_u64())
+}
+
+priv fn Reader.begin(mut r: Reader, q: Query, x: With) fails { expr.Error } {
+    r.skip = row_count(q.offset, x, "2201X", "OFFSET")? ?? 0
+    r.left = row_count(q.limit, x, "2201W", "LIMIT")?
+    if q.filter is .Some(p) { r.job.filter = expr.Machine.new(p, x.params) }
+    for p in q.values { r.job.values.push(expr.Machine.new(p, x.params)) }
+    for k in q.sort { r.job.sort.push(if k.by is .Value { program } { expr.Machine.new(program, x.params) } else { expr.Machine.idle() }) }
+    if q.totals is .Some(t) {
+        r.job.group = t.group()?
+        r.job.counter = expr.Counter.new(t, x.params)
+    } else if q.sort.len() > 0 {
+        r.job.sorts = true
+        r.job.sorter = Sorter.new(if r.left is .Some(n) { (try n.checked_add(r.skip)).ok() } else { .None })
+    }
+    if q.source is .Table { shape } {
+        r.scan = Scan.new(shape.table.tree, span_of(shape, q.pins, x.params, x.env), q.order)
+        r.job.needs_key = q.uses_key(shape)
+    }
+    r.begun = true
+}
+
+/// Adds rows to `out` until it's full, or none are left: then it returns false. If it stops, do it again; the rows that
+/// are in `out` by then are good.
+fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if !r.begun { r.begin(q, x)? }
+    while r.sorted.is_none() {
+        if r.left == .Some(0) { return false }
+        if out.is_full() { return true }
+        if r.read_one(s, mut w, v, q, x)? {
+            if q.totals.is_none() && !r.job.sorts { r.hand_out(mut out) }
+        } else if r.job.sorts {
+            r.job.sorter.sort()
+            r.sorted = .Some(0)
+        } else {
+            if q.totals is .Some(t) && r.job.sum_up(q, t, x)? { r.hand_out(mut out) }
+            r.left = .Some(0)
+        }
+    }
+    r.hand_out_sorted(mut out)
+}
+
+/// Reads one row and works it out: into `row`, the aggregates or the sorter. False at the end.
+priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With) -> bool fails { store.Stop, expr.Error } {
+    match q.source {
+        .Nothing => {
+            if r.ended { return false }
+            r.ended = true
+            r.job.work_alone(q, x)?
+        }
+        .Lists { rows } => {
+            if r.next == rows.len() { return false }
+            r.job.row.clear()
+            for p in rows[r.next] { r.job.row.push(p.once(x.params, x.env)?) }
+            r.next += 1
+            if r.job.sorts { r.job.sort_listed(q, x)? }
+            true
+        }
+        .Table { shape } => {
+            while r.scan.ready(s, mut w, v)? {
+                let .Some(body) = r.scan.body() else { fail damaged(shape.table) }
+                let wanted = r.job.work(s, v, q, shape, x, r.scan.key(), body)?
+                r.scan.next += 1
+                r.job.at = .Start
+                if wanted { return true }
+            }
+            false
+        }
+    }
+}
+
+/// The one row of a query without a table. False if the filter drops it.
+priv fn Job.work_alone(mut j: Job, q: Query, x: With) -> bool fails { expr.Error } {
+    j.sorts = false
+    if q.filter is .Some(p) && !(p.once(x.params, x.env)? is .Bool(true)) { return false }
+    if q.totals is .Some(t) {
+        let _ = j.counter.add(t, mut j.group, x.env) { _, _ => false }?
+        return true
+    }
+    j.row.clear()
+    for p in q.values { j.row.push(p.once(x.params, x.env)?) }
+    // One row needs no sorting, but a mistake in ORDER BY still counts.
+    for k in q.sort { if k.by is .Value { program } { let _ = program.once(x.params, x.env)? } }
+    true
+}
+
+/// Sorts a row of VALUES by its own columns.
+priv fn Job.sort_listed(mut j: Job, q: Query, x: With) fails { expr.Error } {
+    j.key.clear()
+    let row = std.mem.take(mut j.row)
+    for i in 0..q.sort.len() {
+        match q.sort[i].by {
+            .Output { at } => row[at].push_key(mut j.key, q.sort[i].order)
+            .Value { program } => with_columns(program, row, x)?.push_key(mut j.key, q.sort[i].order)
+        }
+    }
+    j.row = row
+    j.add_sorted(x)?
+}
+
+priv fn with_columns(p: expr.Program, row: [types.Value], x: With) -> types.Value fails { expr.Error } {
+    let m = expr.Machine.new(p, x.params)
+    let _ = m.run(p, x.env) { input, mut into => {
+        if input is .Column(place) { into = row[place.column].clone() }
+        true
+    } }?
+    m.value(p)
+}
+
+priv fn Job.add_sorted(mut j: Job, x: With) fails { expr.Error } {
+    j.sorter.add(std.mem.take(mut j.key), std.mem.take(mut j.row))
+    if j.sorter.bytes > x.most_memory { fail too_big(x) }
+}
+
+/// Works out a table's row. False if the filter drops it. If it stops, do it again.
+priv fn Job.work(mut j: Job, s: store.Store, v: store.View, q: Query, shape: Shape, x: With, key: [u8], body: [u8]) -> bool fails { store.Stop, expr.Error } {
+    if j.at is .Start {
+        j.c.turn_to(shape, key, j.needs_key)?
+        j.at = .Filter
+    }
+    if j.at is .Filter {
+        if q.filter is .Some(p) {
+            j.c.work_out(s, v, shape, body, p, mut j.filter, x.env)?
+            if !j.filter.is_true(p) { return false }
+        }
+        j.at = .Values { next: 0 }
+        j.row.clear()
+        j.key.clear()
+    }
+    if q.totals is .Some(t) {
+        j.c.count(s, v, shape, body, t, mut j.counter, mut j.group, x.env)?
+        return true
+    }
+    if j.at is .Values { next } {
+        for i in next..q.values.len() {
+            j.at = .Values { next: i }
+            j.c.work_out(s, v, shape, body, q.values[i], mut j.values[i], x.env)?
+            j.row.push(j.values[i].value(q.values[i]))
+        }
+        j.at = .Sort { next: 0 }
+    }
+    if !j.sorts { return true }
+    if j.at is .Sort { next } {
+        for i in next..q.sort.len() {
+            j.at = .Sort { next: i }
+            match q.sort[i].by {
+                .Output { at } => j.row[at].push_key(mut j.key, q.sort[i].order)
+                .Value { program } => {
+                    j.c.work_out(s, v, shape, body, program, mut j.sort[i], x.env)?
+                    j.sort[i].value(program).push_key(mut j.key, q.sort[i].order)
+                }
+            }
+        }
+    }
+    j.add_sorted(x)?
+    true
+}
+
+/// Makes the one row of a query with aggregates. False if HAVING drops it.
+priv fn Job.sum_up(mut j: Job, q: Query, t: expr.Totals, x: With) -> bool fails { expr.Error } {
+    let sums = t.results(j.group)?
+    if q.having is .Some(p) && !(with_sums(p, sums, x)? is .Bool(true)) { return false }
+    j.row.clear()
+    for p in q.values { j.row.push(with_sums(p, sums, x)?) }
+    for k in q.sort { if k.by is .Value { program } { let _ = with_sums(program, sums, x)? } }
+    true
+}
+
+priv fn with_sums(p: expr.Program, sums: [types.Value], x: With) -> types.Value fails { expr.Error } {
+    let m = expr.Machine.new(p, x.params)
+    let _ = m.run(p, x.env) { input, mut into => {
+        if input is .Aggregate(i) { into = sums[i].clone() }
+        true
+    } }?
+    m.value(p)
+}
+
+/// Passes the row on unless OFFSET skips it.
+priv fn Reader.hand_out(mut r: Reader, mut out: Batch) {
+    if r.skip > 0 {
+        r.skip -= 1
+        return
+    }
+    if r.left is .Some(n) {
+        if n == 0 { return }
+        r.left = .Some(n - 1)
+    }
+    out.add(mut r.job.row)
+}
+
+priv fn Reader.hand_out_sorted(mut r: Reader, mut out: Batch) -> bool {
+    let next = r.sorted ?? 0
+    while next < r.job.sorter.all.len() && r.left != .Some(0) {
+        if out.is_full() {
+            r.sorted = .Some(next)
+            return true
+        }
+        r.job.row = std.mem.take(mut r.job.sorter.all[next].row)
+        next += 1
+        r.hand_out(mut out)
+    }
+    r.sorted = .Some(next)
+    false
+}
