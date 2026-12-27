@@ -103,11 +103,18 @@ None right now.
 - do: many open write transactions, read committed and repeatable read, row locks with deadlock detection, savepoints, old versions in the history area with cleanup at each commit, and the 10-minute limit. Refuse serializable for now.
 - done when: random concurrent histories pass an isolation check, a read held open to its limit always sees its start point, a transaction bigger than memory works, and history shrinks back afterwards.
 
-### S2-8 Memory budget and disk reserve
-- status: todo
+### S2-8 Memory budget
+- status: doing
 - deps: S2-7
-- do: count memory before allocating, spill when over budget (a long reader no longer keeps every later commit listed, but does keep every later delete: about 200 bytes each until it lets go), reserve WAL and emergency space, and watch free space.
-- done when: tests with tiny memory and a full disk give clean errors, and commit, rollback and delete still work.
+- do: count memory before allocating, and refuse or spill when over budget.
+- done when: tests with tiny memory give clean errors, commit, rollback and delete still work, and a program's real memory on Linux stays within its budget.
+- note: `budget.blood`. `open_store_in(path, .Bytes { .. })` divides the budget: half for pages, an eighth for old versions, the rest for transactions and whoever asks with `Store.take_memory` (queries, connections). On `Stop.OverBudget`: `clean`, then `cut_oldest`, or else `53200`. A worker's own buffers and a session's snapshot aren't counted here, so S4 must count them for each connection.
+
+### S2-8b Disk reserve
+- status: todo
+- deps: S2-8, S2-9
+- do: room for the log and data file is made ahead with real zeros, so a flush never runs out. Every change first makes sure that the next checkpoint can still finish (R16). Ordinary changes stop earlier than deletes, rollbacks and commits. Old versions that don't fit on disk fail the checkpoint without stopping the database. Give up a held backup if that's what takes the room. Turn `Slots.waiting`, `leaving` and `fresh` into `Bits`, so that they don't grow with every page written.
+- done when: with the disk full at any write, nothing traps or is lost, reads, commits, rollbacks and deletes still work, a restart works, and changes go on once there's room.
 
 ### S2-9 Backup
 - status: todo

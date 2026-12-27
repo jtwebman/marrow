@@ -1,0 +1,123 @@
+namespace membench
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let a = std.os.args()
+    let mb: Option<u64> = if a.len() == 2 { try std.num.parse_u64(a[1]) } else { .None }
+    let .Some(budget) = mb else {
+        std.sys.Stdio.write_out("usage: membench FOLDER MEMORY_MB\n")?
+        return 1
+    }
+    let path = "${a[0]}/membench.db"
+    std.sys.Stdio.write_out("budget $budget MB; before opening ${peak()} KB\n")?
+    let done: Option<bool> = try run(path, budget << 20)
+    if done.is_none() { std.sys.Stdio.write_out("FAILED: the database stopped\n")? }
+    let kept = peak() <= budget * 1024
+    if !kept { std.sys.Stdio.write_out("FAILED: used more than the budget\n")? }
+    if done.is_some() && kept { 0 } else { 1 }
+}
+
+/// The most memory this process ever had, in KB. Only Linux says.
+priv fn peak() -> u64 needs { std.sys.Fs } {
+    let got: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    let .Some(text) = got else { return 0 }
+    for line in text.lines() {
+        if !line.starts_with("VmHWM:") { continue }
+        let n: Option<u64> = try std.num.parse_u64(line[6..].trim().replace(" kB", ""))
+        return n ?? 0
+    }
+    0
+}
+
+priv fn report(what: str, s: store.Store) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$what: peak ${peak()} KB, counted ${s.memory_used() / 1024} KB\n")
+}
+
+/// One thread that does everything a store's helper threads would.
+priv struct Desk { pw: store.PageWriter, w: store.Worker, c: store.Cleaner, since: u64 }
+
+priv fn Desk.settle(mut d: Desk, s: store.Store, stop: store.Stop) needs { std.sys.Fs } fails { store.Error, store.Stop } {
+    match stop {
+        .Read { page, from } => if s.fetch(page, from)? is .Some(.Memory) { let _ = s.write_some(mut d.pw, 64)? }
+        .Memory => { let _ = s.write_some(mut d.pw, 64)? }
+        .LogFull | .Unflushed => s.flush()?
+        .HistoryFull => { let _ = s.history.spill()? }
+        .Old { at } => s.fetch_old(mut d.w, at)?
+        .Again => ()
+        _ => fail stop
+    }
+}
+
+/// False if there's no memory for it.
+priv fn Desk.write(mut d: Desk, s: store.Store, mut x: store.Txn, t: store.Tree, key: u64, what: store.Write) -> bool needs { std.sys.Fs } fails { store.Error, store.Stop } {
+    let name: Vec<u8> = []
+    name.push_u64_be(std.hash.mix64(key))
+    loop {
+        match try s.write(mut d.w, mut x, t, name, what, .None) {
+            .Ok(_) => return true
+            .Err(.OverBudget) => return false
+            .Err(stop) => d.settle(s, stop)?
+        }
+    }
+}
+
+priv fn Desk.clean(mut d: Desk, s: store.Store) needs { std.sys.Fs } fails { store.Error, store.Stop } {
+    for _ in 0u64..2 {
+        s.flush()?
+        loop { match try s.clean(mut d.w, mut d.c) { .Ok(_) => break, .Err(stop) => d.settle(s, stop)? } }
+    }
+    s.drop_history()
+}
+
+priv fn Desk.tend(mut d: Desk, s: store.Store) needs { std.sys.Fs } fails { store.Error, store.Stop } {
+    d.since += 1
+    if d.since % 256 == 0 { d.clean(s)? }
+    if d.since % 4096 == 0 { s.checkpoint(mut d.pw)? }
+}
+
+priv fn run(path: str, budget: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { store.Error, store.Stop } {
+    let made: Option<store.PageWriter> = .None
+    let s = store.create_store_in(path, store.NewFile { database: 1 }, .Bytes { bytes: budget }, 1)?.take(mut made)
+    defer s.close()
+    let .Some(pw) = made else { fail .Again }
+    let d = Desk { pw, w: store.Worker.new(s.page_size(), 4), c: store.Cleaner.new(), since: 0 }
+    let t = s.create_tree(1)?
+    // A row of one text column.
+    let body: Vec<u8> = [0, 1]
+    body.resize_u8(400, 7)
+    report("open", s)
+    let x = store.Txn.new()
+    let rows = budget / 200
+    for key in 0..rows {
+        let _ = d.write(s, mut x, t, key, .Insert { body })?
+        if key % 100 == 99 {
+            let _ = s.commit(mut d.w, mut x)?
+            d.tend(s)?
+        }
+    }
+    let _ = s.commit(mut d.w, mut x)?
+    d.clean(s)?
+    report("$rows rows, twice the budget", s)
+    let old = s.snapshot(std.u64.MAX)
+    let gone: u64 = 0
+    while gone < rows && d.write(s, mut x, t, gone, .Delete)? {
+        let _ = s.commit(mut d.w, mut x)?
+        d.tend(s)?
+        gone += 1
+    }
+    report("$gone deletes under a reader", s)
+    let _ = s.cut_oldest()
+    s.let_go(old)
+    d.clean(s)?
+    report("the reader is gone", s)
+    let open: Vec<store.Txn> = []
+    loop {
+        let y = store.Txn.new()
+        if !d.write(s, mut y, t, rows + open.len(), .Insert { body })? { break }
+        open.push(y)
+    }
+    report("${open.len()} open transactions", s)
+    for i in 0..open.len() { while (try s.roll_back(mut d.w, mut open[i])) is .Err(stop) { d.settle(s, stop)? } }
+    d.clean(s)?
+    report("all rolled back", s)
+    true
+}

@@ -1,0 +1,122 @@
+/// How memory is divided, and how much of it is left.
+namespace store
+
+@derive(Copy)
+pub enum Memory {
+    /// So many pages, and no limit on the rest.
+    Frames { frames: u64 }
+    /// This many bytes for everything.
+    Bytes { bytes: u64 }
+}
+
+/// What's set aside when a database opens.
+@derive(Copy, Eq, Show)
+pub struct Shares {
+    pub frames: u64
+    /// Megabytes of old versions, which is also one more than the most workers that may change rows.
+    pub history: u64
+    /// How much of the log may wait to be flushed.
+    pub log: u64
+    pub limit: u64
+    pub fixed: u64
+}
+
+priv const MOST_WAITING: u64 = 8 << 20
+priv const LEAST_WAITING: u64 = 256 << 10
+/// The program itself, and what the allocator can't use. `apps/membench` measures it.
+priv const OWN: u64 = 3 << 20
+
+/// What a transaction costs until nobody needs to look it up: its details, its end, and their places in lists that
+/// double when they're full.
+priv const TXN_COST: u64 = 512
+
+/// Nothing if there's too little to work with.
+pub fn Memory.shares(m: Memory, page_size: u64) -> Option<Shares> {
+    match m {
+        .Frames { frames } => {
+            if frames < MIN_FRAMES { return .None }
+            .Some(Shares { frames, history: std.num.clamp(frames * page_size / (16 << 20), 8, 1024), log: MOST_WAITING, limit: std.u64.MAX, fixed: 0 })
+        }
+        .Bytes { bytes } => {
+            if bytes <= OWN { return .None }
+            let frames = frames_for((bytes - OWN) / 2, page_size)
+            let history = std.num.clamp(bytes / 8 / HISTORY_BLOCK, 2, 1024)
+            let log = std.num.clamp(bytes / 32, LEAST_WAITING, MOST_WAITING)
+            // A batch being written is there twice, and the list that holds it doubles.
+            let fixed = OWN + frames * (page_size + FRAME_EXTRA) + history * HISTORY_BLOCK + 3 * log
+            if frames < MIN_FRAMES || fixed > bytes / 8 * 7 { return .None }
+            .Some(Shares { frames, history, log, limit: bytes, fixed })
+        }
+    }
+}
+
+/// The smallest budget that works, in megabytes.
+pub fn least_memory(page_size: u64) -> u64 {
+    let mb: u64 = 1
+    loop {
+        let m: Memory = .Bytes { bytes: mb << 20 }
+        if m.shares(page_size).is_some() { return mb }
+        mb += 1
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Need {
+    Ordinary
+    /// It frees something or lets an administrator in, so it may use the last sixteenth too.
+    Urgent
+}
+
+/// Bytes that others took: queries, connections and so on. Every thread shares it.
+pub struct Taken {
+    priv shares: Shares
+    priv bytes: std.sync.Atomic<u64>
+    /// What the lists of pages and slots take. They grow with the database.
+    priv lists: std.sync.Atomic<u64>
+}
+
+pub fn Taken.new(shares: Shares) -> Taken { Taken { shares, bytes: std.sync.Atomic.new<u64>(0), lists: std.sync.Atomic.new<u64>(0) } }
+
+pub fn Store.shares(s: Store) -> Shares { s.taken.shares }
+
+/// How many bytes are spoken for.
+pub fn Store.memory_used(s: Store) -> u64 {
+    s.taken.shares.fixed + s.taken.lists.load(.Relaxed) + s.txns.count() * TXN_COST + s.taken.bytes.load(.Acquire)
+}
+
+priv fn Store.fits(s: Store, bytes: u64, need: Need) -> bool {
+    let limit = s.taken.shares.limit
+    let most = if need is .Urgent { limit } else { limit - limit / 16 }
+    let used = s.memory_used()
+    used <= most && bytes <= most - used
+}
+
+/// Asks for memory before it's allocated. If the answer is yes, `give_memory` the same number back later. If it's no,
+/// spill something or fail with `53200`.
+pub fn Store.take_memory(s: Store, bytes: u64, need: Need) -> bool {
+    if bytes > s.taken.shares.limit { return false }
+    // Counted first, so that two who ask at once can't both get the last of it.
+    let _ = s.taken.bytes.fetch_add(bytes, .AcqRel)
+    if s.fits(0, need) { return true }
+    s.give_memory(bytes)
+    false
+}
+
+pub fn Store.give_memory(s: Store, bytes: u64) { let _ = s.taken.bytes.fetch_sub(bytes, .AcqRel) }
+
+/// Two lists have a bit for every slot, and a checkpoint copies both twice. That's a little under a byte for each.
+pub fn Taken.count_lists(t: Taken, slots: u64) { t.lists.store(slots, .Relaxed) }
+
+/// Gives a transaction its number, before its first change.
+pub fn Store.begin(s: Store, mut t: Txn, need: Need) fails { Stop } {
+    if t.id != 0 { return }
+    if !s.fits(TXN_COST, need) { fail .OverBudget }
+    t.id = s.txns.begin()
+}
+
+/// Cuts off the oldest snapshots if they're why ended transactions still take memory. Returns whether that may help:
+/// if so, `clean` again. Otherwise the memory went elsewhere.
+pub fn Store.cut_oldest(s: Store) -> bool {
+    let oldest = s.oldest_seen()
+    s.txns.is_kept_by(oldest) && s.snapshots.cut_before(oldest + 1) > 0
+}
