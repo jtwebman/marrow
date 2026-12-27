@@ -55,7 +55,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Another file, even a test beside it, can't call a `priv` method or a method of a `priv` type. The error only says there's no such method.
 - `str.push_byte` traps on bytes of 128 or more. Build a `Vec<u8>` and convert it.
 - `blood test` runs a `(seed, mut t: std.Tape)` test only 8 times, in the slow VM. Add a `verify.property` with many trials, which runs natively.
-- `std.tasks.par_map` hands each thread a fixed chunk of the jobs, so jobs that wait for each other can hang on a machine with fewer cores. Use `par_map_dynamic(jobs, 1, ..)`.
+- `std.tasks.par_map` and `par_map_dynamic` never run more jobs at once than there are CPUs, even if all of them wait. Jobs that wait for each other, and threads that stay, need `for_n_bounded(n, n) { i => .. }`, which goes up to 64 (`spikes/threads`). To check: `scripts/linux.sh taskset -c 0 ..`.
 - `priv fn T.f` is visible only in its own file, but a plain `priv fn` is visible in the whole namespace.
 - A view returned from a function counts as borrowing every argument. Take the slice again before changing the page.
 - An interpolated string passed straight into a call inside `fail ..` is refused with a misleading `BorrowedReturn`. Bind it with `let` first.

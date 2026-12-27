@@ -180,7 +180,7 @@ None right now.
 
 ### S4-0 Event loops
 - status: done
-- note: `pkg/server`: `Loop`, `Posts`, and the trait `Engine` that a session layer implements. A step never blocks: it returns `Read`, `More`, `Park` or `Close`, and any thread can `Posts.wake` a parked one. Tested over Blood's simulated network with cut-up, delayed and broken connections, and with real threads. 100,000 idle connections took about 330 MB, without sessions (`docs/speed.md`).
+- note: `pkg/server`: `Loop`, `Posts`, and the trait `Engine` that a session layer implements. A step never blocks: it returns `Read`, `More`, `Park` or `Close`, and any thread can `Posts.wake` a parked one. Tested over Blood's simulated network with cut-up, delayed and broken connections, and with real threads. 100,000 idle connections took about 270 MB, without sessions (`docs/speed.md`).
 - deps: S1-2
 - do: sockets, buffers, limits and fairness on one loop per core, without knowing SQL.
 - done when: random clients on a bad network get exactly their answers, and the memory per connection is measured.

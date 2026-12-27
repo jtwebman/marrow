@@ -69,11 +69,11 @@ Rerun: see the top of `spikes/idle/postgres.sh`.
 
 | Idle connections | Server, each | Kernel, each | All of them |
 |---|---|---|---|
-| 10,000 | 105 bytes | 2.9 KB | 29 MB |
-| 100,000 | 73 bytes | 3.4 KB, then 3.0 KB | 329 MB, then 294 MB |
+| 10,000 | 105 bytes | 3.2 KB | 31 MB |
+| 100,000, three runs | 73 to 75 bytes | 2.7 to 2.8 KB | 261, 266 and 276 MB |
 
-With 100,000 open, a client that sends 100 bytes at a time gets its answer in 35 us, or 107 us at the 99th percentile. That leaves about 7 KB of a 1 GB machine for each connection's session, Marrow's cache and the system together. Opening the last ones got slow, about 1 ms each. We haven't looked into whether that's the client, the kernel or us.
+With 100,000 open, a client that sends 100 bytes at a time gets its answer in 37 us, or about 100 us at the 99th percentile. All 100,000 connected in 2.2 seconds. That leaves about 7.5 KB of a 1 GB machine for each connection's session, Marrow's cache and the system together.
 
-Memory is what the whole machine lost, not what one process or container reports.
+"Kernel" is what the whole machine lost, less the two programs. What Linux counts for the container alone is 4 to 15% lower.
 
 Rerun: `DOCKER_ARGS="--ulimit nofile=300000:300000" scripts/linux.sh bash -c 'blood pkg fetch; blood build idlebench.main -o /tmp/ib; /tmp/ib 7001 3 200000 & sleep 1; python3 scripts/idle.py 7001 100000 $!'`
