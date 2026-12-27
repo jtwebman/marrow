@@ -5,7 +5,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, basic SQL on one table at a time, the library, the shell, and a server that `psql`, psycopg and node-postgres can use, with `COPY` and settings. Tested on Windows, Linux and a Mac.
-- In progress: S4-1d (time limits), with S3-4d (rows that don't fit in memory) and S2-8b (disk reserve) side by side.
+- In progress: S4-1d (time limits, waits for the full set) and S4-1e (gaps), with S3-4d (rows that don't fit in memory) and S2-8b (disk reserve) side by side.
 
 ## Questions for the user
 None right now.
@@ -253,9 +253,10 @@ None right now.
 - done when: each limit ends exactly what it should, in the simulated network's tests with a test clock.
 
 ### S4-1e Gaps in tables and the server
-- status: todo
+- status: doing
+- note: `SIGTERM` and Ctrl-C stop the server in good order (`Loop.stop_on`, `Loop.wind_up`), except on Windows, where Blood's watcher has no file to wait for.
 - deps: S4-2
-- do: stop cleanly on SIGTERM without FFI, or write down why Blood can't yet. Table and column numbers in `RowDescription`, which some drivers use. `54011` past 1,664 result columns. `23505` instead of `42710` when two transactions make a constraint of the same name. `fillfactor` is taken but does nothing: honour or refuse it. A failing constant such as `select 1/0` is told at `Parse`, where stock tells it at `Bind`. In a failed transaction, running a portal gives `55000` where stock gives `25P02`. `update t set a = default where a = 1 or a > a + 1 and a = 58` gave `22003` where stock updated nothing (seen once). A budget for the catalog's caches, and `LOCK_COST` measured. Threads that change tables under the race detector. Answers of a pipeline sent together at `Sync` or `Flush`, if that measures faster.
+- do: Table and column numbers in `RowDescription`, which some drivers use. `54011` past 1,664 result columns. `23505` instead of `42710` when two transactions make a constraint of the same name. `fillfactor` is taken but does nothing: honour or refuse it. A failing constant such as `select 1/0` is told at `Parse`, where stock tells it at `Bind`. In a failed transaction, running a portal gives `55000` where stock gives `25P02`. `update t set a = default where a = 1 or a > a + 1 and a = 58` gave `22003` where stock updated nothing (seen once). A budget for the catalog's caches, and `LOCK_COST` measured. Threads that change tables under the race detector. Answers of a pipeline sent together at `Sync` or `Flush`, if that measures faster.
 - done when: each is done with a test, or refused with a clear error and listed in `docs/server.md`.
 
 ### S4-1b Many connections

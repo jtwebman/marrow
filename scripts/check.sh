@@ -27,6 +27,16 @@ if command -v psql >/dev/null && [ "${OS:-}" != Windows_NT ]; then
   kill -9 $server; wait $server 2>/dev/null || true
   "./$exe" "$folder/served.db" "select b from t" | grep -q '(2 rows)'
 fi
+# Asked to stop, the server does so in good order, though someone is connected.
+if [ "${OS:-}" != Windows_NT ]; then
+  "./$exe" serve "$folder/stopped.db" --port 54328 2> "$folder/stopped.log" & server=$!
+  trap 'kill -9 $server 2>/dev/null || true; rm -rf "$folder"' EXIT
+  for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/54328) 2>/dev/null && break; sleep 0.1; done
+  exec 3<>/dev/tcp/127.0.0.1/54328
+  kill -TERM $server; wait $server
+  exec 3>&-
+  grep -q 'marrow: stopped' "$folder/stopped.log"
+fi
 notes=$PWD/${exe/marrow/notes}
 blood build notes.main -o "$notes"
 (cd "$folder" && "$notes" add "buy milk" && "$notes" add "sleep" && "$notes" remove 1 && [ "$("$notes" | tr -d '\r')" = "2: sleep" ])

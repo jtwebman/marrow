@@ -28,7 +28,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 ## Good to know
 
 - **A file is one database,** named like the file: `app` for `/data/app.db`. A client that names none asks for one named after its user, and gets it too. Any other name is `3D000`.
-- **To stop it, end the process** (Ctrl-C, `kill`). There's no tidying up at the end, and nothing committed is lost: the next start picks up the log. In Docker, use `--init`, or a stop takes 10 seconds.
+- **To stop it,** press Ctrl-C or send it `SIGTERM`, as `kill` and Docker do. Clients get `57P01`, and commits that are under way are finished and confirmed first. Statements that still run are undone. That takes a few seconds at most. If it's killed outright, or stopped on Windows, where Blood can't hand us the signal in a usable way yet, nothing committed is lost either: the next start picks up the log.
 - **A query that's half read** keeps showing what was there when it began, also after the same transaction changes it. Before such a change, the rest of it is read into memory, so a huge one can fail with `53200`. Stock refuses to drop a table while a query on it is half read; here the query is read to its end, and the table goes.
 - **`VACUUM` and `ANALYZE`** check their options and tables as Postgres does and then have nothing to do, because old rows are cleaned all the time and there are no statistics yet. `VACUUM FULL` and `VERBOSE` are `0A000`.
 - **Taking only part of the rows** of an `UPDATE .. RETURNING` and changing the same rows again in one pipeline works. Stock leaves them alone the second time.
