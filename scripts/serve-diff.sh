@@ -14,11 +14,12 @@ exec scripts/linux.sh bash -c '
   build/marrow serve /tmp/db/app.db --port 5433 2> /tmp/serve.log &
   server=$!
   for _ in $(seq 100); do (echo > /dev/tcp/127.0.0.1/5433) 2>/dev/null && break; sleep 0.1; done
+  failed=0
   if [ "$3" != pipelines ]; then
-    python3 scripts/serve_diff.py "$1" "$2" "host=127.0.0.1 port=5432 user=postgres" "host=127.0.0.1 port=5433 user=postgres" || { cat /tmp/serve.log; exit 1; }
+    python3 scripts/serve_diff.py "$1" "$2" "host=127.0.0.1 port=5432 user=postgres" "host=127.0.0.1 port=5433 user=postgres" || failed=1
   fi
   if [ "$3" != scripts ]; then
-    python3 scripts/pipeline_diff.py "$1" "$2" 5432 5433 || { cat /tmp/serve.log; exit 1; }
+    python3 scripts/pipeline_diff.py "$1" "$2" 5432 5433 || failed=1
   fi
-  kill -0 $server
+  kill -0 $server && [ $failed = 0 ] || { cat /tmp/serve.log; exit 1; }
 ' _ "${1:-1}" "${2:-1000}" "${3:-both}"

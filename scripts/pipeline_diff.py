@@ -67,6 +67,7 @@ POOL = [
     ("delete from t where a = $1 returning *", [INT4]),
     ("delete from t where a > $1", [INT4]),
     ("begin", []), ("begin", []), ("begin", []), ("commit", []), ("rollback", []), ("savepoint x", []), ("savepoint y", []), ("rollback to x", []), ("rollback to y", []), ("release x", []),
+    ("deallocate s1", []), ("deallocate prepare s2", []), ("deallocate all", []),
     ("begin isolation level repeatable read", []), ("begin read only", []), ("set transaction read only", []),
     ("", []), ("-- nothing", []), ("select 1; select 2", []), ("selec", []), ("select nope from t", []), ("select * from nope", []), ("select $2::int4", []), ("select $1", [TEXT]),
     ("truncate t", []), ("drop table t", []), (CREATE, []), ("create table u (a int primary key, b text)", []), ("insert into u values (1, 'one') on conflict do nothing", []), ("drop table if exists u", []), ("select * from u", []), ("create table if not exists t (a int)", []),

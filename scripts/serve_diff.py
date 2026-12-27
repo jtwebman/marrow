@@ -12,7 +12,7 @@ import psycopg
 from psycopg.pq import DiagnosticField as F, ExecStatus
 
 import sql_diff
-from sql_diff import alike, allowed, esc
+from sql_diff import alike, allowed, esc, rows_sorted
 
 # What stock says about where in its own code it was, and what only a later step brings.
 FIELDS = [F.SEVERITY_NONLOCALIZED, F.SQLSTATE, F.MESSAGE_PRIMARY, F.MESSAGE_DETAIL, F.MESSAGE_HINT]
@@ -98,7 +98,8 @@ def main():
             if len(a) == len(b):
                 for k, (x, y) in enumerate(zip(a, b)):
                     s = statements[min(k, len(statements) - 1)]
-                    if not alike(s, x, y):
+                    # In binary, 1.50 and 1.5 can't be told to be equal here, so which came first is left to the text runs.
+                    if not alike(s, x, y) and not (how and rows_sorted(x) == rows_sorted(y)):
                         why[allowed(s, x, y)] += 1
             else:
                 last = [z for z in b if z.startswith("err")]

@@ -488,7 +488,9 @@ def goes_by_order(statement, a, b):
     if not (statement.startswith("update") or statement.startswith("insert") and " select " in statement):
         return False
     codes = {x.split("\t")[1] for x in (a, b) if x.startswith("err")}
-    return "23505" in codes or len(codes) == 2 and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"}
+    # Of several bad rows, each may meet another one first, which the message tells.
+    both = a.startswith("err") and b.startswith("err")
+    return "23505" in codes or (len(codes) == 2 or both) and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"}
 
 
 def allowed(statement, a, b):
