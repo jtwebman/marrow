@@ -40,7 +40,7 @@ def ask(c, r):
     if pick == 5: return "like", lambda: c.execute(f"select count(*) from t where {x} like %s", (many("_", 2000, "%"),)).fetchall()
     if pick == 6: return "insert", lambda: c.execute(f"insert into kept select a, {x} from t where a < 5 returning c").fetchall()
     if pick == 7: return "insert a parameter", lambda: c.execute("insert into kept values (1, %s)", ("q" * size,))
-    if pick == 8: return "copy out", lambda: collections.deque(c.cursor().copy(f"copy (select {x}, {x} from t) to stdout").__enter__(), 0)
+    if pick == 8: return "copy out", lambda: copy_out(c, f"copy (select {x}, {x} from t) to stdout")
     if pick == 9: return "a long query", lambda: c.execute(f"select '{'z' * size}' || c from t where a < 3").fetchall()
     if pick == 10: return "a big tree", lambda: c.execute("select " + many("1", r.choice([1000, 1600, 300_000]))).fetchall()
     if pick == 11: return "a setting", lambda: c.execute(f"set my.name{r.randrange(100)} = '{'s' * min(size, MB)}'")
@@ -48,6 +48,10 @@ def ask(c, r):
     if pick == 13: return "read it back", lambda: c.execute("select * from kept").fetchall()
     if pick == 14: return "clear", lambda: c.execute("delete from kept")
     return "an update", lambda: c.execute(f"update t set c = {x} where a = {r.randrange(400)}; rollback" if r.randrange(2) else f"update kept set c = {x.replace('b >', 'a >')}")
+
+def copy_out(c, query):
+    with c.cursor().copy(query) as rows:
+        for _ in rows: pass
 
 def heavy(k):
     r, c = random.Random(seed * 1000 + k), None

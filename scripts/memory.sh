@@ -13,5 +13,5 @@ sleep 1
 failed=0
 MSYS_NO_PATHCONV=1 docker run --rm --name "$name-clients" --network "container:$name-server" --pid "container:$name-server" -v "$name:/out" --entrypoint python3 marrow-dev -u /out/memory.py 5433 "$seed" "$seconds" "$memory" || failed=1
 docker inspect -f 'the server runs: {{.State.Running}}, was killed for memory: {{.State.OOMKilled}}, of '"$most"' MB' "$name-server"
-docker logs "$name-server" 2>&1 | tail -5
+docker logs "$name-server" 2>&1 | tail -60
 [ "$(docker inspect -f '{{.State.Running}}' "$name-server")" = true ] && [ $failed = 0 ]
