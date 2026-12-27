@@ -1,0 +1,118 @@
+namespace sql_diff
+
+/// Scripts, and what we said when stock Postgres agreed (scripts/sql-diff.sh).
+priv struct Saved { scripts: Vec<Vec<str>>, answers: Vec<Vec<str>> }
+
+priv fn Saved.of(file: str) -> Saved {
+    let s = Saved { scripts: [], answers: [] }
+    for both in scripts_in(file) {
+        let (lines, answers) = (Vec.new<str>(), Vec.new<str>())
+        for i in 0..both.len() { if i % 2 == 0 { lines.push(both[i].clone()) } else { answers.push(both[i].clone()) } }
+        s.scripts.push(lines)
+        s.answers.push(answers)
+    }
+    s
+}
+
+priv fn saved() -> Saved needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { Saved.of(std.sys.Fs.read_text("apps/sql_diff/answers.txt")?) }
+
+priv fn assert_answers(s: Saved, i: u64, how: Setup) needs { std.test.Asserts } fails { Bug } {
+    let got = answer_script(s.scripts[i], how)?
+    for j in 0..got.len() { if got[j] != s.answers[i][j] { std.test.assert_eq("script $i: ${s.scripts[i][j]}", got[j], s.answers[i][j]) } }
+}
+
+test "scripts get the answers that stock Postgres agreed with" {
+    let s = Saved { scripts: [], answers: [] }
+    provide { std.sys.SystemFs } { s = saved()? }
+    assert s.scripts.len() > 80
+    for i in 0..s.scripts.len() { assert_answers(s, i, Setup {})? }
+}
+
+test "answers don't depend on how little memory there is, or on what helper threads do meanwhile" (seed: u64) {
+    let s = Saved { scripts: [], answers: [] }
+    provide { std.sys.SystemFs } { s = saved()? }
+    for n in 0u64..12 {
+        let i = std.hash.mix64(seed * 100 + n) % s.scripts.len()
+        assert_answers(s, i, Setup { frames: 48, shake: .Some(seed + n) })?
+    }
+}
+
+// ---- crashes ----
+
+priv layer Counted: Listener needs { faultdisk.Ledger } {
+    fn committing(n: u64) { faultdisk.Ledger.started(n) }
+    fn committed(n: u64) { faultdisk.Ledger.confirmed(n) }
+}
+
+priv layer Crashed(scripts: Vec<Vec<str>>): faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger, Listener } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } { if (try crash_run(scripts[script % scripts.len()], script)) is .Err(e) { fail faultdisk.Stopped { why: e.what.clone() } } }
+    fn reopen(script: u64) -> faultdisk.Found { match try crash_read(scripts[script % scripts.len()], script) { .Ok(found) => found, .Err(e) => .Broken { why: e.what.clone() } } }
+}
+
+priv fn crash_run(script: Vec<str>, seed: u64) needs { std.sys.Fs, Listener } fails { Bug } {
+    let open: Option<store.PageWriter> = .None
+    let s = created(64, mut open)?
+    defer s.close()
+    let .Some(pw) = open else { return }
+    let _ = tell(s, mut pw, script, seed, std.u64.MAX)?
+}
+
+/// Runs a script up to its commit `last`, and returns what the database holds then.
+priv fn tell(s: store.Store, mut pw: store.PageWriter, script: Vec<str>, seed: u64, last: u64) -> str needs { std.sys.Fs, Listener } fails { Bug } {
+    prepare(s, mut pw)?
+    let numbers = run.RowNumbers.new()
+    defer numbers.free()
+    let c = Crowd.new(.Some(seed))?
+    c.last = last
+    if last > 0 { c.count_commits(s, mut pw, numbers)? }
+    for line in script { if c.commits < last { let _ = c.answer(s, mut pw, numbers, line)? } }
+    if last < std.u64.MAX { return c.look(s, mut pw, numbers)? }
+    ""
+}
+
+priv fn crash_read(script: Vec<str>, seed: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Bug } {
+    let .Ok(there) = try std.sys.Fs.exists("sql.db") else { return .Refused { why: "can't look" } }
+    if !there { return .Shows { commits: [] } }
+    let open: Option<store.PageWriter> = .None
+    let s = match try store.open_store("sql.db", 64, 8) { .Ok(o) => (move o).take(mut open), .Err(_) => return .Refused { why: "the database wouldn't open" } }
+    defer s.close()
+    let .Some(pw) = open else { return .Refused { why: "no writer" } }
+    if (try prepare(s, mut pw)).is_err() { return .Refused { why: "no catalog" } }
+    let w = store.Worker.new(PAGE, 4)
+    let commits = count_in(s, mut w, mut pw)?
+    let (shown, want): (str, str) = ("", "")
+    let numbers = run.RowNumbers.new()
+    defer numbers.free()
+    provide { NoOne } {
+        let c = Crowd.new(.None)?
+        shown = c.look(s, mut pw, numbers)?
+    }
+    provide { std.sys.MemFs, NoOne } {
+        let other: Option<store.PageWriter> = .None
+        let healthy = created(64, mut other)?
+        defer healthy.close()
+        if other is .Some(second) { want = tell(healthy, mut second, script, seed, commits)? }
+    }
+    if shown != want { return .Broken { why: "after $commits commits it holds\n$shown\ninstead of\n$want" } }
+    let all: Vec<u64> = []
+    for n in 1..=commits { all.push(n) }
+    .Shows { commits: all }
+}
+
+priv const SHORT: [str; 14] = [
+    "create table t (a int primary key, b text unique)", "insert into t values (1, 'x'), (2, 'y')", "begin", "update t set a = a + 10", "@2 insert into t values (3, 'x')", "insert into t values (4, '\\L')", "commit"
+    "begin", "update t set b = b || '!' where a > 4", "savepoint x", "delete from t", "rollback to x", "commit", "delete from t where a = 11"
+]
+
+test "every crash and disk fault while rows change leaves all of a commit or nothing, with indexes that agree" {
+    let names: [str] = SHORT
+    let script: Vec<str> = names.to_vec()
+    provide { faultdisk.Disk, std.sys.SimFs, Counted, Crashed([script]) } { faultdisk.sweep(faultdisk.Plan { script: 1, seeds: 1 }).expect_passed() }
+}
+
+test "random crashes and faults in random scripts leave all of a commit or nothing" (seed: u64) {
+    let s = Saved { scripts: [], answers: [] }
+    provide { std.sys.SystemFs } { s = saved()? }
+    provide { faultdisk.Disk, std.sys.SimFs, Counted, Crashed(s.scripts.clone()) } { faultdisk.random(seed, 3, 12).expect_passed() }
+}

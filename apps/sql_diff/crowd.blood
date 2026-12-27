@@ -1,0 +1,247 @@
+/// Several clients of one database that take turns.
+namespace sql_diff
+
+/// A line that starts with "@2 " is for the second of them.
+const CLIENTS: u64 = 3
+const PAGE: u64 = 4096
+
+struct Bug { what: str }
+
+/// Is told of every commit, which are numbered from 1.
+pub service Listener {
+    fn committing(n: u64)
+    fn committed(n: u64)
+}
+
+pub layer NoOne: Listener {
+    fn committing(n: u64) {}
+    fn committed(n: u64) {}
+}
+
+fn created(frames: u64, mut open: Option<store.PageWriter>) -> store.Store needs { std.sys.Fs } fails { Bug } {
+    let s = match try store.create_store("sql.db", store.NewFile { page_size: PAGE, database: 7 }, frames, 1) {
+        .Ok(o) => (move o).take(mut open)
+        .Err(_) => fail Bug { what: "no database" }
+    }
+    errdefer s.close()
+    let is_ready = if open is .Some(_) { true } else { false }
+    if !is_ready { fail Bug { what: "no writer" } }
+    s
+}
+
+fn prepare(s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Bug } { if (try catalog.prepare(s, mut pw)).is_err() { fail Bug { what: "no catalog" } } }
+
+fn env() -> types.Env { types.Env.new(1_600_000_000_000_000 - 946_684_800_000_000, types.Zone.utc()) }
+
+fn clear(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, stop: store.Stop) needs { std.sys.Fs } fails { Bug } {
+    if (try catalog.clear(s, mut w, mut pw, stop)).is_err() { fail Bug { what: "stopped for good: ${std.text.show(stop)}" } }
+}
+
+/// A client and what it's doing.
+struct Talk { c: run.Client, ast: sql.Ast, rows: str, out: run.Batch, busy: bool, waits: bool, turn: u64 }
+
+fn Talk.new(move env: types.Env, hurried: bool) -> Talk fails { Bug } {
+    let ast = sql.parse("") ?? fail Bug { what: "can't read nothing" }
+    let c = run.Client.new(catalog.Session.new("postgres", "postgres", env), 64 << 20)
+    Talk { c, ast, rows: "", out: if hurried { run.Batch.of(2, 100) } else { run.Batch.new() }, busy: false, waits: false, turn: 0 }
+}
+
+/// One step, with its rows noted.
+fn Talk.step(mut t: Talk, s: store.Store, mut w: store.Worker, numbers: run.RowNumbers) -> run.Reply {
+    let reply = t.c.step(s, mut w, t.ast, numbers, mut t.out)
+    show_rows(t.c, t.out, mut t.rows)
+    t.out.clear()
+    reply
+}
+
+fn error_line(e: expr.Error) -> str { "err\t${e.code}\t${escaped(e.message)}\t${escaped(e.detail)}\t${escaped(e.hint)}\t${e.position}" }
+
+fn Talk.start(mut t: Talk, line: str) {
+    t.rows = ""
+    t.busy = true
+    match try sql.parse(line) {
+        .Ok(a) => {
+            t.ast = a.clone()
+            if a.statements.is_empty() { t.busy = false } else { t.c.start(a.statements[0].stmt, t.c.session.env.now, std.u64.MAX, false) }
+        }
+        .Err(e) => t.c.refuse(expr.Error { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), position: e.position })
+    }
+}
+
+fn Talk.notices(t: Talk) -> str {
+    let out: str = ""
+    for n in t.c.notices { out.push("\t${if n.warning { "warning" } else { "notice" }}\t${n.code}\t${escaped(n.message)}\t${escaped(n.detail)}") }
+    out
+}
+
+fn show_columns(c: run.Client) -> str {
+    let out: str = ""
+    for o in c.outputs() { out.push("\t${escaped(o.name)}:${o.of.full_name(o.typmod)}") }
+    out
+}
+
+fn show_rows(c: run.Client, b: run.Batch, mut out: str) {
+    for i in 0..b.rows {
+        out.push("\t|")
+        for v in b.row(i) {
+            out.push("\t")
+            out.push(if v.is_null() { "\\N" } else { escaped(v.to_text(c.session.env)) })
+        }
+    }
+}
+
+struct Crowd {
+    all: Vec<Talk>
+    w: store.Worker
+    commits: u64
+    /// Where the number of commits is kept, if it is.
+    counter: Option<store.Tree>
+    /// Nobody does anything after that many.
+    last: u64
+    r: Option<std.rand.Rng>
+    cleaner: store.Cleaner
+}
+
+fn Crowd.new(shake: Option<u64>) -> Crowd fails { Bug } {
+    let all: Vec<Talk> = []
+    // The one too many is for looking at everything in the end.
+    for _ in 0..=CLIENTS { all.push(Talk.new(env(), shake.is_some())?) }
+    let r: Option<std.rand.Rng> = if shake is .Some(seed) { .Some(std.rand.seeded(seed)) } else { .None }
+    Crowd { all, w: store.Worker.new(PAGE, 4), commits: 0, counter: .None, last: std.u64.MAX, r, cleaner: store.Cleaner.new() }
+}
+
+/// Counts commits in a table from now on. That it's there is the first.
+fn Crowd.count_commits(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, numbers: run.RowNumbers) needs { std.sys.Fs, Listener } fails { Bug } {
+    let _ = c.answer(s, mut pw, numbers, "create table $COUNTER (n text)")?
+    c.counter = find_counter(s, mut c.w, mut pw)?
+    if c.counter is .None { fail Bug { what: "no counter" } }
+}
+
+/// Everyone goes, whatever they were doing.
+fn Crowd.leave(mut c: Crowd, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs, Listener } fails { Bug } {
+    for i in 0..CLIENTS {
+        c.all[i].c.leave(s)
+        s.stop_waiting(mut c.all[i].c.txn)
+        c.end(s, mut pw, i, .RollBack)?
+    }
+}
+
+fn Crowd.clear(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, stop: store.Stop) needs { std.sys.Fs } fails { Bug } {
+    c.shake(s, mut pw)?
+    clear(s, mut c.w, mut pw, stop)?
+}
+
+fn Crowd.end(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, i: u64, how: run.Ending) needs { std.sys.Fs, Listener } fails { Bug } {
+    let commits = how is .Commit && i < CLIENTS
+    if commits {
+        Listener.committing(c.commits + 1)
+        if c.counter is .Some(t) { c.count(s, mut pw, i, t)? }
+    }
+    loop {
+        let stop = match how {
+            .Commit => (try s.commit(mut c.w, mut c.all[i].c.txn)).err()
+            .RollBack => (try s.roll_back(mut c.w, mut c.all[i].c.txn)).err()
+            .UndoTo { last } => (try s.undo_to(mut c.w, mut c.all[i].c.txn, last)).err()
+        }
+        let .Some(why) = stop else { break }
+        c.clear(s, mut pw, why)?
+    }
+    if !commits { return }
+    if (try s.flush()).is_err() { fail Bug { what: "not flushed" } }
+    c.commits += 1
+    Listener.committed(c.commits)
+}
+
+/// Writes down how many commits there are, as part of the one that comes.
+fn Crowd.count(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, i: u64, t: store.Tree) needs { std.sys.Fs } fails { Bug } {
+    let body = count_row(c.commits + 1)?
+    let key: Vec<u8> = [0]
+    let write: store.Write = if c.commits == 1 { .Insert { body } } else { .Update { body } }
+    loop {
+        match try s.write(mut c.w, mut c.all[i].c.txn, t, key, write, .None) {
+            .Ok(how) => if how is .Done { return } else { fail Bug { what: "the count isn't there" } }
+            .Err(stop) => c.clear(s, mut pw, stop)?
+        }
+    }
+}
+
+/// Goes on until there's an answer, or until the client waits for another.
+fn Crowd.go_on(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, numbers: run.RowNumbers, i: u64) -> Option<str> needs { std.sys.Fs, Listener } fails { Bug } {
+    if !c.all[i].busy { return .Some("ok\t") }
+    c.all[i].waits = false
+    loop {
+        if c.commits >= c.last && i < CLIENTS { return .None }
+        let reply = c.all[i].step(s, mut c.w, numbers)
+        match reply {
+            .Rows => c.shake(s, mut pw)?
+            .Stopped { stop: .Wait { txn } } => {
+                if (try s.wait_for(mut c.all[i].c.txn, txn)).is_ok() {
+                    c.all[i].waits = true
+                    return .None
+                }
+                c.all[i].c.refuse(run.error_for(.Deadlock))
+            }
+            .Stopped { stop } => c.clear(s, mut pw, stop)?
+            .End { how } => c.end(s, mut pw, i, how)?
+            .Done { tag } => {
+                let t = c.all[i].clone()
+                c.all[i].busy = false
+                return .Some("ok\t$tag${show_columns(t.c)}${t.rows}${t.notices()}")
+            }
+            .Refused { error } => {
+                c.all[i].busy = false
+                return .Some("${error_line(error)}${c.all[i].notices()}")
+            }
+        }
+    }
+}
+
+/// What the client says that a line is for, and then the others that waited for it.
+fn Crowd.answer(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, numbers: run.RowNumbers, line: str) -> str needs { std.sys.Fs, Listener } fails { Bug } {
+    let is_named = line.starts_with("@")
+    let who: u64 = if is_named { (line.byte(1) - '1').to_u64() } else { 0 }
+    let whole = unescaped(line)
+    let text: str = if is_named { whole[3..].clone() } else { whole }
+    if c.all[who].busy { return "busy" }
+    c.shake(s, mut pw)?
+    c.all[who].start(text)
+    let said = c.go_on(s, mut pw, numbers, who)? ?? "waits"
+    let later: Vec<Option<str>> = Vec.filled<Option<str>>(CLIENTS, .None)
+    let turn: u64 = 0
+    for t in c.all { turn = std.num.max(turn, t.turn) }
+    if c.all[who].waits { c.all[who].turn = turn + 1 }
+    loop {
+        let moved = false
+        // Whoever waits longest goes first.
+        let order: Vec<(u64, u64)> = []
+        for i in 0..CLIENTS { if c.all[i].waits { order.push((c.all[i].turn, i)) } }
+        order.sort_by { a, b => a.0.cmp(b.0) }
+        for (_, i) in order {
+            // A savepoint may have given the row back, though the transaction goes on.
+            later[i] = c.go_on(s, mut pw, numbers, i)?
+            if later[i].is_some() { moved = true }
+        }
+        if !moved { break }
+    }
+    for i in 0..CLIENTS { if later[i] is .Some(x) { said.push("\t@${i + 1}\t$x") } }
+    said
+}
+
+/// Now and then does some of what helper threads do.
+fn Crowd.shake(mut c: Crowd, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Bug } {
+    let .Some(r) = std.mem.take(mut c.r) else { return }
+    let pick = r.below(12)
+    c.r = .Some(r)
+    match pick {
+        0 => if (try s.history.spill()).is_err() { fail Bug { what: "no spilling" } }
+        1 => if (try s.write_some(mut pw, 3)).is_err() { fail Bug { what: "no writing" } }
+        2 => if (try s.checkpoint(mut pw)) is .Err(e) && !(e is .Busy) { fail Bug { what: "no checkpoint" } }
+        3 => {
+            while (try s.clean(mut c.w, mut c.cleaner)) is .Err(stop) { clear(s, mut c.w, mut pw, stop)? }
+            s.drop_history()
+        }
+        4 => s.retire(mut c.w)
+        5 => if (try s.flush()).is_err() { fail Bug { what: "not flushed" } }
+        _ => ()
+    }
+}

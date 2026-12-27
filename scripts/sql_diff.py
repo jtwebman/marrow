@@ -1,0 +1,530 @@
+"""Compares whole SQL scripts on pkg/run and stock Postgres. Run it through scripts/sql-diff.sh.
+
+sql_diff.py make SEED COUNT CASES     write the chosen scripts and COUNT random ones, one statement a line
+sql_diff.py ask CASES ANSWERS         answer them with stock
+sql_diff.py compare CASES STOCK OURS  report every difference
+"""
+import random
+import re
+import sys
+import time
+from collections import Counter
+
+import types_diff
+from types_diff import read, write
+
+TEXT = "long " * 1200
+LONG = "'" + TEXT + "'"
+
+
+def esc(s):
+    """Like the others, but with a short sign for the long text."""
+    return types_diff.esc(s).replace(TEXT, "\\L")
+
+
+def unesc(s):
+    return TEXT.join(types_diff.unesc(x) for x in s.split("\\L"))
+
+
+# Each script starts in a database with nothing but the schema public.
+CHOSEN = [
+    # INSERT's columns and values
+    ["create table t (a int, b text default 'd', c int not null default 7)", "insert into t values (1), (2, 'x')", "insert into t values (1), (2)", "insert into t (c, a) values (1, 2), (3, default)", "insert into t values (1, 2, 3, 4)", "insert into t (a, b) values (1)",
+     "insert into t (a, a) values (1, 2)", "insert into t (a, nope) values (1, 2)", "insert into t (a, nope) select * from missing", "insert into t (b) select a from t order by a limit 1", "insert into t default values", "insert into t values (default, default, default)",
+     "insert into t (a) values (b)", "insert into t (a) select b", "insert into t values ('x')", "insert into t values (true)", "insert into t values (1.5, 5, '3')", "insert into t (c) values (null)", "insert into t (a, b) select 1, 2, 3", "insert into t (a, b) select 1",
+     "insert into t (a) values (1) returning a", "insert into missing values (1)", "insert into t values (1, 'a', 2), (2, default, default), (1 + 1, null, 3)", "select * from t order by 1, 2, 3"],
+    ["create table t (a int, b int)", "insert into t values (1, 1/0)", "insert into t values (1/0, 'x'::text::int)", "insert into t (b, a) values (1/0, 'x'::text::int)", "insert into t (b, a) values (1, 2), (1/0, 'x'::text::int)", "insert into t select 1, 2 where false", "insert into t values (1, 2) limit 0", "insert into t values (3, 4), (1, 2) order by 2 limit 1",
+     "insert into t values ('3', '4'), ('1', '2') order by 1", "insert into t select '1', '2' order by 1", "insert into t select 1.6, 2.4", "select * from t order by 1, 2"],
+    # keys
+    ["create table t (a int primary key, b int unique, c int, unique nulls not distinct (c))", "insert into t values (1, 1, 1)", "insert into t values (1, 1, 1)", "insert into t values (2, 1, 1)", "insert into t values (2, 2, 1)", "insert into t values (2, null, null)", "insert into t values (3, null, null)", "insert into t values (3, null, 3)",
+     "insert into t values (null, 4, 4)", "update t set c = null where a = 1", "update t set c = 2 where a = 1", "update t set a = 2 where a = 1", "update t set a = 9, b = 9 where a = 1", "update t set b = b", "select * from t order by a", "select * from t where a = 9", "select * from t where a > 2 and a < 9", "select * from t where a >= 2 and a <= 9 order by a desc",
+     "delete from t where a = 2", "insert into t values (2, null, null)", "delete from t", "insert into t values (2, 1, 1)", "select * from t"],
+    ['create table "T x" ("a B" int, "select" text, primary key ("a B", "select"))', "insert into \"T x\" values (1, 'a'), (1, 'a')", "insert into \"T x\" values (1, 'a'), (1, 'b')", "insert into \"T x\" values (1, 'a')", 'select * from "T x" order by 1, 2', 'select "a B" from "T x" x where x."select" = \'b\'', 'update "T x" set "select" = \'c\' where "select" = \'b\'', 'select * from "T x" order by 2 desc'],
+    ["create table t (a numeric primary key, b float8 unique, c text unique)", "insert into t values (1.0, 0, 'x')", "insert into t values (1.00, 1, 'y')", "insert into t values (2.50, -0.0, 'y')", "insert into t values (2.50, 'nan', 'y')", "insert into t values (3, 'nan', 'z')", "update t set a = 1.000 where a = 1", "select * from t order by a", "select * from t where a = 1", "select * from t where a > 1"],
+    # constraints and which comes first
+    ["create table t (a int check (a > 0), b int not null, c int unique, constraint z check (c > 0), constraint a1 check (c < 100))", "insert into t values (-1, null, 1)", "insert into t values (-1, 1, -1)", "insert into t values (1, 1, 1000)", "insert into t values (1, 1, -1000)", "insert into t values (null, 1, null)", "insert into t values (1, 1, 5)", "insert into t values (1, 1, 5)", "insert into t values (-1, 1, 5)",
+     "update t set a = 0", "update t set b = null, a = 0", "update t set c = 200 where c = 5", "select * from t order by c"],
+    ["create table t (a int default 1/0, b int check (1/0 > b))", "insert into t (b) values (1)", "insert into t (a) values (1)", "insert into t select 1, 1 where false"],
+    ["create table t (a varchar(3), b numeric(4,1), c text)", "insert into t values ('abcd', 1, '')", "insert into t values ('abc  ', 1234.56, '')", "insert into t values ('abc', 123.45, 'x')", "update t set a = 'abcd'", "update t set a = 'abcd'::varchar(3), b = 99.95", "select *, a || '!' from t"],
+    ["create table t (a int not null, b text)", "insert into t values (null, '%s')" % ("é" * 40), "insert into t values (null, '%s')" % ("x" * 64), "insert into t values (null, '%s')" % ("x" * 65), "insert into t values (null, E'a\\nb')"],
+    # UPDATE
+    ["create table t (a int primary key, b int, c text)", "insert into t values (1, 10, 'x'), (2, 20, 'y'), (3, 30, null)", "update t set b = b + a, a = a * 100 where c is not null", "update t set (b, c) = (a, 'z') where a = 3", "update t set (b, c) = row(b, default) where a = 3", "update t set (b, c) = (1, 2, 3)", "update t set (b) = (1)", "update t set (b) = row(1)", "update t set b = 1, b = 2", "update t set nope = 1",
+     "update t set t.b = 1", "update t set b = 'x'", "update t set b = true", "update t set b = default", "update t x set b = x.a + 1 where x.a = 3", "update t x set b = t.a", "update t set b = count(*)", "update t set b = 1 where count(*) > 1", "update t set b = 1 where b", "update t set nope = missing", "update t set nope = 1 where missing", "update missing set a = 1", "select * from t order by a"],
+    ["create table t (a int primary key, b text)", "insert into t values (1, %s), (2, 'short')" % LONG, "update t set a = 3 where a = 1", "update t set b = b || 'y' where a = 3", "select a, b = %s, b from t order by a" % LONG, "update t set b = 'small' where a = 3", "select * from t order by a", "insert into t select a + 10, %s from t" % LONG, "delete from t where b = %s" % LONG, "select a, b = %s, b from t order by a" % LONG],
+    ["create table t (a int, b text, c text, d text)", "insert into t values (1, %s, %s, %s)" % (LONG, LONG, LONG), "insert into t select * from t", "insert into t select * from t", "update t set a = 2, c = null", "select * from t", "select count(*), min(b), max(d) from t", "select count(*) from t where b = d and c is null"],
+    # DELETE
+    ["create table t (a int primary key, b int)", "insert into t values (1, 1), (2, 2), (3, 3)", "delete from t x where t.a = 1", "delete from t as x where x.a = 1", "delete from t where nope = 1", "delete from t where a = 2 returning a", "delete from t where a", "delete from t", "select * from t"],
+    # SELECT
+    ["create table t (a int primary key, b int, c text)", "insert into t values (1, 3, 'x'), (2, 2, 'y'), (3, 1, null)", "select * from t order by b", "select *, * from t order by a", "select t.*, a from t order by a", "select x.* from t", "select x.* from t x order by 1", "select x.a, t.a from t x", "select * from t x (p, q) order by q", "select * from t x (p, q, r, s)", "select a as b, b as a from t order by a",
+     "select a as x, b as x from t order by x", "select a as x, a as x from t order by x", "select a, b from t order by 3", "select a, b from t order by 0", "select a from t order by -1", "select a from t order by 'x'", "select a from t order by 1.5", "select a from t order by null", "select a from t order by a + 0 desc", "select c from t order by c", "select c from t order by c desc", "select c from t order by c nulls first", "select c from t order by c desc nulls last",
+     "select a from t order by a limit 1", "select a from t order by a offset 1", "select a from t order by a limit 1 offset 1", "select a from t limit 0", "select a from t limit -1", "select a from t offset -1", "select a from t limit null offset null", "select a from t order by a limit '2'", "select a from t limit 'x'", "select a from t limit a", "select a from t limit 1.5", "select a from t order by a desc limit 2.4", "select a from t order by a desc", "select a from t order by a fetch first row only",
+     "select a, 1/0 from t limit 0", "select a, 1/(a - 3) from t order by b limit 1", "select 1/(a - 3) from t where a < 3 order by a", "select * from t where a = 1 and b = 1/0", "select a from t where a = 2.0", "select a from t where a = 2.5", "select a from t where a < 2.5 order by a", "select a from t where a = 99999999999", "select a from t where a < 99999999999 order by a", "select a from t where a = null", "select a from t where a = '2'", "select a from t where 2 = a", "select a from t where a = 1 and a = 2", "select a from t where a > 1 and a < 3"],
+    ["create table t (a int, b text)", "select count(*), sum(a), min(a), max(b), avg(a), count(a) from t", "select count(*) from t having count(*) > 0", "select 1 from t having true", "select a from t having true", "select a, count(*) from t", "insert into t values (1, 'x'), (null, null), (5, 'a')", "select count(*), sum(a), min(a), max(b), avg(a), count(a) from t", "select count(*) filter (where a > 1), sum(a + 1) from t where b is not null", "select count(*) from t order by a", "select count(*) from t order by count(*)",
+     "select count(*) c from t order by c", "select count(*) from t limit 0", "select count(*) from t offset 1", "select sum(a) from t having sum(a) > 100", "select sum(a) + 1, 'x' from t having sum(a) > 1", "select count(*) from t where count(*) > 1", "select sum(sum(a)) from t", "select count(distinct a) from t"],
+    ["select 1", "select", "select 1, 2 where false", "select *", "select 1 as a, 2 as b order by b", "select 1 where 1", "select 1 having true", "select count(*)", "select sum(5) having false", "select 1/0", "select 1 order by 1/0", "select 1 limit 1/0", "select 'a', null, 'a' || null, true, 1.50, coalesce(null, 1), case when true then 1 end, 1::int8, '1'::text, nullif(1, 2), current_date is null, greatest(1, 2), least(1, 2)"],
+    ["values (1, 'a'), (2, 'b')", "values (1, 'a'), (2.5, null)", "values (1), (2, 3)", "values (1), ('x')", "values (null), (null)", "values (1), (2) order by 1 desc", "values (1), (2) order by column1 desc limit 1", "values (3), (2) order by column1 + 0", "values (3), (2) order by column2", "values (default)", "values (1/0)", "values (3), (1), (2) offset 1", "values ('b'), ('a') order by 1", "values (count(*))"],
+    ["create table t ()", "insert into t default values", "insert into t default values", "select * from t", "select count(*) from t", "select 1 from t", "insert into t values (1)", "delete from t", "select count(*) from t"],
+    # transactions
+    ["begin", "create table t (a int primary key)", "insert into t values (1), (2)", "savepoint x", "insert into t values (3)", "savepoint y", "insert into t values (1)", "select 1", "rollback to y", "select * from t order by a", "rollback to x", "select * from t order by a", "release x", "rollback to x", "commit", "select * from t"],
+    ["create table t (a int primary key)", "begin", "insert into t values (1)", "commit", "commit", "rollback", "begin", "begin", "insert into t values (2)", "rollback", "select * from t", "savepoint x", "release x", "rollback to x", "begin", "savepoint x", "savepoint x", "insert into t values (5)", "release x", "rollback to x", "select * from t", "savepoint nope", "release missing", "commit", "select * from t"],
+    ["create table t (a int primary key)", "begin", "nope", "select 1", "savepoint x", "commit", "begin", "savepoint a", "select 1/0", "release a", "rollback to nope", "rollback to a", "insert into t values (1)", "commit and chain", "insert into t values (2)", "rollback and chain", "select * from t", "commit", "commit and chain", "rollback and chain"],
+    ["create table t (a int primary key)", "begin read only", "insert into t values (1)", "rollback", "begin read only", "select * from t", "create table u (a int)", "rollback", "begin isolation level repeatable read", "select * from t", "set transaction isolation level read committed", "rollback", "begin", "set transaction isolation level repeatable read", "insert into t values (1)", "set transaction read only", "insert into t values (2)", "rollback",
+     "begin read only", "set transaction read write", "insert into t values (4)", "set transaction read write", "commit", "set transaction read only", "set session characteristics as transaction read only", "insert into t values (3)", "begin read write", "insert into t values (3)", "commit", "set session characteristics as transaction read write", "select * from t order by a", "begin", "savepoint x", "set transaction isolation level repeatable read", "rollback", "begin read only", "select 1", "set transaction read write", "rollback"],
+    ["create table t (a int primary key, b int unique)", "insert into t values (1, 1), (2, 2)", "begin", "drop table t", "select * from t", "rollback", "select * from t order by a", "begin", "truncate t", "insert into t values (1, 1)", "select * from t", "rollback", "select * from t order by a", "begin", "delete from t", "truncate t", "commit", "select * from t", "insert into t values (1, 1)", "select * from t"],
+]
+
+TYPES = {
+    "int": ["0", "1", "2", "3", "4", "5", "7", "-1", "10", "null", "2147483647"],
+    "smallint": ["0", "1", "2", "3", "-5", "null", "100"],
+    "bigint": ["0", "1", "2", "3", "9999999999", "null", "-7"],
+    "numeric(6,2)": ["0", "1", "1.5", "2.255", "-3.1", "null", "1234.5"],
+    "numeric": ["0", "1", "1.0", "1.00", "2.50", "-3.1", "null", "'nan'", "1e20"],
+    "float8": ["0", "1", "1.5", "-0.0", "'nan'", "'infinity'", "null", "1e300"],
+    "text": ["''", "'a'", "'b'", "'ab'", "'abc'", "'B'", "'é'", "null", "'z'", LONG],
+    "varchar(4)": ["''", "'a'", "'b'", "'abcd'", "'ab  '", "null", "'z'"],
+    "bool": ["true", "false", "null"],
+    "timestamp": ["'2020-01-01'", "'2020-01-02 03:04:05'", "'infinity'", "null", "'1999-12-31 23:59:59.5'"],
+    "uuid": ["'00000000-0000-0000-0000-000000000001'", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "null"],
+}
+NUMBERS = ("int", "smallint", "bigint", "numeric(6,2)", "numeric", "float8")
+WORDS = ("text", "varchar(4)")
+
+
+class Table:
+    def __init__(self, r, name):
+        self.name = name
+        self.columns = [(n, r.choice(["int", "int", "int"] + list(TYPES))) for n in "abcde"[: r.choice([1, 2, 3, 3, 4, 5])]]
+        self.key = []
+        self.unique = []
+        if r.random() < 0.7:
+            self.key = r.sample([n for n, _ in self.columns], r.choice([1, 1, 1, min(2, len(self.columns))]))
+        parts = []
+        for n, t in self.columns:
+            part = "%s %s" % (n, t)
+            if r.random() < 0.15:
+                part += " not null"
+            if r.random() < 0.2:
+                part += " default " + r.choice([v for v in TYPES[t] if v != LONG])
+            if r.random() < 0.12 and t in NUMBERS:
+                part += " check (%s %s %s)" % (n, r.choice(["<", ">", "<>", ">="]), r.choice(["-2", "0", "4", "50"]))
+            if r.random() < 0.2:
+                part += " unique" + r.choice(["", "", " nulls not distinct"])
+                self.unique.append(n)
+            parts.append(part)
+        if self.key:
+            parts.append("primary key (%s)" % ", ".join(self.key))
+        if len(self.columns) > 1 and r.random() < 0.15:
+            pair = r.sample([n for n, _ in self.columns], 2)
+            self.unique += pair
+            parts.append("unique%s (%s)" % (r.choice(["", " nulls not distinct"]), ", ".join(pair)))
+        if len(self.columns) > 1 and r.random() < 0.1:
+            parts.append("check (%s is not null or %s is not null)" % tuple(r.sample([n for n, _ in self.columns], 2)))
+        self.create = "create table %s (%s)" % (name, ", ".join(parts))
+
+    def of(self, r, kinds):
+        some = [n for n, t in self.columns if t in kinds]
+        return r.choice(some) if some else None
+
+
+def literal(r, t):
+    if t == "int" and r.random() < 0.6:
+        return str(r.randint(0, 60))
+    v = r.choice(TYPES[t])
+    return r.choice(TYPES[t]) if v == LONG and r.random() < 0.6 else v
+
+
+def value(r, t, table):
+    """An expression of about type `t` with the table's columns, or none."""
+    k = r.random()
+    if table is None or k < 0.35:
+        return literal(r, t)
+    if t in NUMBERS:
+        n = table.of(r, NUMBERS)
+        if n:
+            return r.choice(["%s", "%s + 1", "%s * 2", "-%s", "%s + 100", "coalesce(%s, 0)", "greatest(%s, 3)", "%s / 2", "case when %s > 2 then 1 else 0 end"]) % n
+    if t in WORDS:
+        n = table.of(r, WORDS)
+        if n:
+            return r.choice(["%s", "%s || 'x'", "coalesce(%s, 'none')", "'<' || %s"]) % n
+    n = table.of(r, (t,))
+    return n or literal(r, t)
+
+
+def condition(r, table):
+    n, t = r.choice(table.columns)
+    if table.key and r.random() < 0.4:
+        n = r.choice(table.key)
+        t = dict(table.columns)[n]
+    k = r.random()
+    if k < 0.55:
+        out = "%s %s %s" % (n, r.choice(["=", "=", "=", "<", ">", "<=", ">=", "<>"]), literal(r, t))
+    elif k < 0.65:
+        out = "%s is %snull" % (n, r.choice(["", "not "]))
+    elif k < 0.75:
+        out = "%s in (%s)" % (n, ", ".join(literal(r, t) for _ in range(r.randint(1, 3))))
+    elif k < 0.85:
+        out = "%s between %s and %s" % (n, literal(r, t), literal(r, t))
+    else:
+        out = "%s %s %s" % (n, r.choice(["=", "<", ">"]), value(r, t, table))
+    if r.random() < 0.3:
+        out = "%s %s %s" % (out, r.choice(["and", "and", "or"]), condition(r, table))
+    return "not (%s)" % out if r.random() < 0.05 else out
+
+
+def where(r, table, chance=0.7):
+    return " where " + condition(r, table) if r.random() < chance else ""
+
+
+def insert(r, tables):
+    table = r.choice(tables)
+    names = [n for n, _ in table.columns]
+    if r.random() < 0.3:
+        names = r.sample(names, r.randint(1, len(names)))
+    types = dict(table.columns)
+    into = "insert into %s%s " % (table.name, "" if names == [n for n, _ in table.columns] and r.random() < 0.7 else " (%s)" % ", ".join(names))
+    k = r.random()
+    if k < 0.02:
+        return "insert into %s default values" % table.name
+    if k < 0.75:
+        rows = [", ".join("default" if r.random() < 0.05 else literal(r, types[n]) for n in names) for _ in range(r.choice([1, 1, 2, 3, 8]))]
+        return into + "values " + ", ".join("(%s)" % x for x in rows)
+    source = r.choice(tables)
+    return into + "select %s from %s%s" % (", ".join(value(r, types[n], source) for n in names), source.name, where(r, source))
+
+
+def update(r, tables):
+    table = r.choice(tables)
+    some = r.sample(table.columns, r.randint(1, min(2, len(table.columns))))
+    return "update %s set %s%s" % (table.name, ", ".join("%s = %s" % (n, "default" if r.random() < 0.05 else value(r, t, table)) for n, t in some), where(r, table, 0.85))
+
+
+def select(r, tables):
+    table = r.choice(tables)
+    k = r.random()
+    if k < 0.2:
+        n = table.of(r, NUMBERS)
+        parts = ["count(*)"] + (["sum(%s)" % n, "avg(%s)" % n] if n and dict(table.columns)[n] != "float8" else []) + ["%s(%s)" % (r.choice(["min", "max", "count"]), r.choice([c for c, t in table.columns if t not in ("bool", "uuid")] or ["1"]))]
+        return "select %s from %s%s%s" % (", ".join(parts), table.name, where(r, table), r.choice(["", "", " having count(*) > 1"]))
+    if k < 0.45:
+        outputs, count = "*", len(table.columns)
+    else:
+        outputs = [value(r, t, table) for _, t in table.columns] + r.choice([[], ["1"], ["'x' as b"]])
+        count, outputs = len(outputs), ", ".join(outputs)
+    # Every output in the end, so that only equal rows can change places.
+    order = [r.choice(["%d", "%d desc", "%d nulls first", "%d desc nulls last"]) % (i + 1) for i in r.sample(range(count), count)]
+    if r.random() < 0.3:
+        order.insert(0, value(r, r.choice(["int", "text"]), table) + " + 0" if r.random() < 0.1 else r.choice(table.columns)[0] + r.choice(["", " desc"]))
+    if table.key and outputs == "*" and r.random() < 0.6:
+        order = [n + (" desc" if r.random() < 0.5 else "") for n in table.key]
+    limit = r.choice(["", "", "", " limit %d" % r.randint(0, 4), " offset %d" % r.randint(0, 4), " limit %d offset %d" % (r.randint(0, 4), r.randint(0, 4))])
+    return "select %s from %s%s order by %s%s" % (outputs, table.name, where(r, table), ", ".join(order), limit)
+
+
+def random_script(r):
+    tables = [Table(r, n) for n in ["t", "u"][: r.choice([1, 2])]]
+    out = [t.create for t in tables]
+    out += [insert(r, tables) for _ in range(3)]
+    for _ in range(r.randint(6, 25)):
+        k = r.random()
+        if k < 0.3:
+            out.append(insert(r, tables))
+        elif k < 0.5:
+            out.append(update(r, tables))
+        elif k < 0.6:
+            t = r.choice(tables)
+            out.append("delete from %s%s" % (t.name, where(r, t, 0.93)))
+        elif k < 0.85:
+            out.append(select(r, tables))
+        else:
+            out.append(r.choice(["begin", "begin", "commit", "commit", "rollback", "savepoint x", "savepoint y", "rollback to x", "rollback to y", "release x", "begin isolation level repeatable read", "truncate " + r.choice(tables).name]))
+    out.append("commit")
+    return out + ["select * from %s order by %s" % (t.name, ", ".join(str(i + 1) for i in range(len(t.columns)))) for t in tables]
+
+
+def crowd_statement(r, table):
+    """One that changes at most one row, mostly: in which order several are changed is nobody's promise."""
+    key = r.randint(1, 5)
+    k = r.random()
+    if k < 0.3:
+        change = r.choice(["b = b + 1", "b = b * 2", "b = %d" % r.randint(0, 9), "c = c + 1", "c = %d" % r.randint(1, 9), "a = a + 1", "a = %d" % r.randint(1, 7), "b = b + 1, d = d || 'x'", "d = " + LONG])
+        also = r.choice(["", "", "", " and b > %d" % r.randint(0, 9), " and c <> %d" % r.randint(0, 9), " and b < 5 and d is not null"])
+        return "update %s set %s where a = %d%s" % (table, change, key, also)
+    if k < 0.36:
+        # Of several rows, another client may have changed one, and then it matters which comes first.
+        return "update %s set b = b + 100 where c = %d and a >= %d" % (table, r.randint(0, 9), r.randint(1, 4))
+    if k < 0.46:
+        return "delete from %s where a = %d" % (table, key)
+    if k < 0.66:
+        return "insert into %s values (%d, %d, %d, 'n')" % (table, r.randint(1, 7), r.randint(0, 9), r.randint(1, 9))
+    if k < 0.7:
+        return "insert into %s select a + %d, b, c + %d, d from %s where a = %d" % (table, r.randint(1, 5), r.randint(1, 5), table, key)
+    if k < 0.74:
+        return "insert into %s (b) values (1)" % table
+    return r.choice(["select * from %s order by a", "select * from %s order by a", "select count(*), sum(b), max(c) from %s", "select a, b from %s where c > 3 order by a"]) % table
+
+
+def crowd_script(r):
+    """Several clients that get in each other's way."""
+    tables = ["t", "u"][: r.choice([1, 1, 2])]
+    out = []
+    for t in tables:
+        out += ["create table %s (a int primary key, b int check (b < 5000), c int unique, d text)" % t, "insert into %s values (1, 1, 1, 'a'), (2, 2, 2, 'b'), (3, 3, 3, null), (4, 4, 4, 'd')" % t]
+    for _ in range(r.randint(15, 50)):
+        k = r.random()
+        if k < 0.16:
+            s = "begin" + r.choice(["", "", " isolation level repeatable read"])
+        elif k < 0.28:
+            s = "commit"
+        elif k < 0.33:
+            s = "rollback"
+        elif k < 0.4:
+            s = r.choice(["savepoint x", "savepoint x", "rollback to x", "rollback to x", "release x"])
+        else:
+            s = crowd_statement(r, r.choice(tables))
+        out.append("@%d %s" % (r.randint(1, 3), s))
+    # Whoever still waits is let go one by one.
+    out += ["@%d commit" % i for i in (1, 2, 3, 1, 2, 3)]
+    return out + ["select * from %s order by a" % t for t in tables]
+
+
+CROWDS = [
+    ["create table t (a int primary key, b int, c int unique)", "insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3)", "begin", "@2 begin", "update t set b = 10 where a = 1", "@2 update t set b = b + 1 where a = 1", "@2 select 1", "@3 select * from t order by a", "commit", "@2 update t set b = 5 where a = 2", "begin", "update t set b = 7 where a = 3", "update t set b = b * 2 where a = 2", "@2 update t set b = 6 where a = 3", "@2 select 1", "@2 rollback", "commit", "select * from t order by a"],
+    # keys that others are about to use, or to give up
+    ["create table t (a int primary key, c int unique)", "begin", "insert into t values (4, 4)", "@2 insert into t values (5, 4)", "@3 insert into t values (4, 5)", "rollback", "select * from t order by a", "begin", "insert into t values (6, 6)", "@2 insert into t values (7, 6)", "@3 insert into t values (6, 7)", "commit", "begin", "delete from t where a = 6", "@2 insert into t values (6, 8)", "@3 insert into t values (8, 6)", "commit", "select * from t order by a", "begin", "delete from t where a = 6", "@2 insert into t values (6, 9)", "rollback", "begin", "update t set a = 20 where a = 6", "@2 insert into t values (6, 30)", "@3 insert into t values (20, 31)", "commit", "select * from t order by a"],
+    ["create table t (a int primary key, b int)", "insert into t values (1, 1)", "begin", "savepoint x", "delete from t where a = 1", "@2 update t set b = 99 where a = 1", "rollback to x", "commit", "begin", "savepoint x", "insert into t values (2, 2)", "@2 insert into t values (2, 3)", "rollback to x", "commit", "begin", "savepoint x", "update t set b = 5 where a = 1", "@2 update t set b = 6 where a = 1", "update t set b = 'x' where a = 1", "rollback to x", "commit", "select * from t order by a"],
+    # a row that's gone, moved, or no longer meant
+    ["create table t (a int primary key, b int)", "insert into t values (1, 1), (2, 2), (3, 3)", "begin", "delete from t where a = 1", "@2 update t set b = 9 where a = 1", "@3 delete from t where a = 1", "commit", "begin", "update t set a = 9 where a = 2", "@2 update t set b = 9 where a = 2", "commit", "begin", "update t set b = 8 where a = 3", "@2 update t set b = 10 where b = 3", "@3 delete from t where b < 8 and a = 3", "commit", "select * from t order by a"],
+    # one snapshot for all of it
+    ["create table t (a int primary key, b int)", "insert into t values (1, 1), (2, 2), (3, 3)", "begin isolation level repeatable read", "@2 update t set b = 5 where a = 1", "select * from t order by a", "@2 insert into t values (4, 4)", "@2 delete from t where a = 2", "select * from t order by a", "insert into t values (4, 5)", "rollback", "begin isolation level repeatable read", "select count(*) from t", "@2 update t set b = 6 where a = 1", "update t set b = 7 where a = 1", "rollback", "begin isolation level repeatable read", "select count(*) from t", "@2 delete from t where a = 1", "delete from t where a = 1", "rollback", "begin isolation level repeatable read", "select count(*) from t", "@2 begin", "@2 update t set b = 7 where a = 3", "update t set b = 8 where a = 3", "@2 rollback", "commit", "begin isolation level repeatable read", "select count(*) from t", "@2 insert into t values (5, 5)", "insert into t values (5, 6)", "rollback", "select * from t order by a"],
+]
+
+
+def make(seed, count):
+    r = random.Random(seed)
+    return CHOSEN + CROWDS + [crowd_script(r) if r.random() < 0.4 else random_script(r) for _ in range(count)]
+
+
+class Client:
+    def __init__(self, psycopg, name):
+        self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True)
+        # Only to be told of deadlocks sooner. Marrow sees them at once.
+        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
+        self.pid = self.conn.info.backend_pid
+        self.said = []
+        self.busy = False
+        self.conn.add_notice_handler(lambda d: self.said.append("\t".join([d.severity_nonlocalized.lower(), d.sqlstate, esc(d.message_primary or ""), esc(d.message_detail or "")])))
+
+    def start(self, statement):
+        self.said.clear()
+        self.busy = True
+        self.conn.pgconn.send_query(statement.encode())
+
+    def poll(self, answer):
+        """The answer, once it's there."""
+        pg = self.conn.pgconn
+        pg.consume_input()
+        if pg.is_busy():
+            return None
+        out = answer(pg.get_result())
+        while pg.get_result() is not None:
+            pass
+        self.busy = False
+        return "\t".join([out] + self.said)
+
+
+def ask(scripts):
+    import psycopg
+    from psycopg.pq import DiagnosticField as F, ExecStatus
+
+    clients = [Client(psycopg, i) for i in range(3)]
+    other = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True)
+    names = {}
+
+    def type_name(oid, mod):
+        if (oid, mod) not in names:
+            names[oid, mod] = other.execute("select format_type(%s, %s)", (oid, mod)).fetchone()[0]
+        return names[oid, mod]
+
+    def answer(res):
+        if res.status in (ExecStatus.TUPLES_OK, ExecStatus.COMMAND_OK):
+            out = "ok\t" + res.command_status.decode()
+            for c in range(res.nfields):
+                out += "\t%s:%s" % (esc(res.fname(c).decode()), type_name(res.ftype(c), res.fmod(c)))
+            for i in range(res.ntuples):
+                out += "\t|"
+                for c in range(res.nfields):
+                    v = res.get_value(i, c)
+                    out += "\t" + ("\\N" if v is None else esc(v.decode()))
+            return out
+        field = lambda f: (res.error_field(f) or b"").decode()
+        code = field(F.SQLSTATE)
+        # Which processes and locks they were is nobody else's business.
+        detail = "" if code == "40P01" else field(F.MESSAGE_DETAIL)
+        return "\t".join(["err", code, esc(field(F.MESSAGE_PRIMARY)), esc(detail), esc(field(F.MESSAGE_HINT)), field(F.STATEMENT_POSITION) or "0"])
+
+    waited = set()
+
+    def settle(done):
+        """Waits until every client has its answer or waits for another one that won't move by itself."""
+        while True:
+            for i, c in enumerate(clients):
+                if c.busy:
+                    got = c.poll(answer)
+                    if got is not None:
+                        done[i] = got
+            left = {c.pid for c in clients if c.busy}
+            if not left:
+                waited.clear()
+                return
+            waits = {pid: set(other.execute("select pg_blocking_pids(%s)", (pid,)).fetchone()[0]) for pid in left}
+            # Someone's still running, or they wait in a circle and Postgres is about to break it.
+            free = {c.pid for c in clients} - left
+            stuck = set(free)
+            while True:
+                more = {p for p in left - stuck if waits[p] & stuck}
+                if not more:
+                    break
+                stuck |= more
+            if left <= stuck:
+                # Each looks for a deadlock once, soon after it began to wait. Then only the last one in a circle finds it.
+                if left - waited:
+                    time.sleep(0.02)
+                waited.clear()
+                waited.update(left)
+                return
+            time.sleep(0.001)
+
+    out = []
+    for script in scripts:
+        first = clients[0].conn
+        for c in clients:
+            c.conn.execute("set session characteristics as transaction isolation level read committed, read write")
+        for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
+            first.execute('drop schema "%s" cascade' % schema)
+        first.execute("create schema public")
+        for s in script:
+            who = 0
+            if s.startswith("@"):
+                who, s = int(s[1]) - 1, s[3:]
+            if clients[who].busy:
+                out.append("busy")
+                continue
+            clients[who].start(s)
+            done = {}
+            settle(done)
+            out.append("\t".join([done.pop(who, "waits")] + ["@%d\t%s" % (i + 1, done[i]) for i in sorted(done)]))
+        while any(c.busy for c in clients):
+            for c in clients:
+                if not c.busy:
+                    c.conn.pgconn.exec_(b"rollback")
+            settle({})
+        for c in clients:
+            c.conn.pgconn.exec_(b"rollback")
+    return out
+
+
+def rows_sorted(answer):
+    parts = answer.split("\t|")
+    return [parts[0]] + sorted(parts[1:])
+
+
+def plain(answer):
+    """1.50 sorts like 1.5, and -0 like 0, so which of them comes first is open."""
+    return re.sub(r"(?<=\t)-0(?=\t|$)", "0", re.sub(r"(\.\d*?)0+(?=\t|$)", lambda m: m.group(1) if m.group(1) != "." else "", answer))
+
+
+def alike(statement, a, b):
+    """Whether two answers say the same, as far as a statement settles it."""
+    if "\t@" in a or "\t@" in b:
+        return a == b
+    if a == b:
+        return True
+    if "order by" not in statement and rows_sorted(a) == rows_sorted(b) or plain(a) == plain(b):
+        return True
+    # Of several rows that can't be stored, each may meet another one first.
+    x, y = a.split("\t"), b.split("\t")
+    several = statement.startswith("update") or statement.startswith("insert") and " select " in statement
+    return several and x[0] == y[0] == "err" and x[1:3] == y[1:3]
+
+
+def goes_by_order(statement, a, b):
+    """Changing keys row by row works out or not depending on which row comes first, and so does which mistake is met."""
+    if not (statement.startswith("update") or statement.startswith("insert") and " select " in statement):
+        return False
+    codes = {x.split("\t")[1] for x in (a, b) if x.startswith("err")}
+    return "23505" in codes or len(codes) == 2 and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"}
+
+
+def allowed(statement, a, b):
+    """Why a difference is all right, if it is (docs/queries.md)."""
+    if b.startswith("err\t0A000\tnot supported yet"):
+        return b.split("\t")[2]
+    if b.startswith("err\t54000\tindex row size"):
+        return "a key that's too long"
+    if a == "waits" and b.startswith("err\t23505"):
+        return "a taken key is told at once"
+    if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
+        return "another word for the same conflict"
+    if "concurrent delete" in b and a.startswith("ok"):
+        return "a key that was given up after the snapshot"
+    if b == "waits" and a.startswith("err\t40001"):
+        return "waits before it's refused"
+    if re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", a) == re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", b):
+        return "a row that was put back is still the same row"
+    return "goes by the order of rows" if goes_by_order(statement, a, b) else ""
+
+
+def main():
+    what, args = sys.argv[1], sys.argv[2:]
+    if what == "make":
+        lines = []
+        for script in make(int(args[0]), int(args[1])):
+            lines += ["---"] + [esc(s) for s in script]
+        write(args[2], lines)
+        return
+    lines = read(args[0])
+    statements = [x for x in lines if x != "---"]
+    if what == "ask":
+        scripts = []
+        for x in lines:
+            if x == "---":
+                scripts.append([])
+            else:
+                scripts[-1].append(unesc(x))
+        write(args[1], ask(scripts))
+        return
+    stock, ours = read(args[1]), read(args[2])
+    assert len(stock) == len(ours) == len(statements), (len(stock), len(ours), len(statements))
+    wrong, i, skipped, counts = 0, 0, Counter(), Counter()
+    script, skip = [], False
+    for x in lines:
+        if x == "---":
+            script, skip = [], False
+            continue
+        script.append(x)
+        a, b = stock[i], ours[i]
+        i += 1
+        if skip:
+            counts["after a difference that's allowed"] += 1
+            continue
+        counts["same error" if a.startswith("err") else "same answer"] += 1
+        statement = unesc(x)
+        if statement.startswith("@"):
+            statement = statement[3:]
+        if alike(statement, a, b):
+            continue
+        # What we can't do yet may differ, and so may everything after it.
+        reason = allowed(statement, a, b)
+        if reason:
+            skipped[reason] += 1
+            skip = not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script)
+            continue
+        skip = True
+        wrong += 1
+        if wrong <= 25:
+            print("\n".join(s[:600] for s in script[:2] + script[2:][-5:]), "\n  stock:", a[:700], "\n  ours: ", b[:700], "\n")
+    print("%d statements in %d scripts, %d scripts differ" % (len(statements), lines.count("---"), wrong), dict(counts), dict(skipped))
+    sys.exit(1 if wrong else 0)
+
+
+main()
