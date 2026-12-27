@@ -1,0 +1,183 @@
+/// Many threads, and crashes.
+namespace marrow
+
+const PEOPLE: u64 = 16384
+const THREADS: u64 = 6
+
+/// Accounts with some text in them, 16 MB in all, so that they don't fit in memory, and a count of each thread's payments.
+fn furnish(path: str) -> Db needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.Error } {
+    let db = open(path, Options { memory_mb: 13, most_connections: THREADS, lock_wait_ms: 2000 })?
+    errdefer db.close()
+    fill(db)?
+    move db
+}
+
+fn fill(db: Db) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let c = db.connect()?
+    defer c.close()
+    let _ = c.run("create table people (id int primary key, n int not null check (n >= 0), pad text); create table paid (who int primary key, times int); create table ids (id int primary key); insert into ids values (0)")?
+    let have: u64 = 1
+    while have < PEOPLE {
+        let _ = c.query("insert into ids select id + $1 from ids", [.Int4(have.to_i32())])?
+        have *= 2
+    }
+    let _ = c.query("insert into people select id, 100, $1 from ids", [.Text(std.text.join(Vec.filled<str>(100, "some text"), " "))])?
+    for i in 0..THREADS { let _ = c.query("insert into paid values ($1, 0)", [.Int4(i.to_i32())])? }
+}
+
+fn number(r: Rows, row: u64, column: u64) -> i64 {
+    match r.rows[row][column] {
+        .Int4(n) => n.to_i64()
+        .Int8(n) => n
+        _ => -1
+    }
+}
+
+/// Pays someone, and says whether it worked out.
+fn pay(mut c: Connection, who: u64, mut r: std.rand.Rng) -> bool needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    // Everyone wants the first few.
+    let from: types.Value = .Int4(r.below(if r.below(2) == 0 { 4 } else { PEOPLE }).to_i32())
+    let to: types.Value = .Int4(r.below(if r.below(2) == 0 { 4 } else { PEOPLE }).to_i32())
+    let much: types.Value = .Int4(1 + r.below(30).to_i32())
+    let _ = c.run(if r.below(2) == 0 { "begin" } else { "begin isolation level repeatable read" })?
+    let _ = c.query("update people set n = n - $2 where id = $1", [from, much.clone()])?
+    let _ = c.query("update people set n = n + $2 where id = $1", [to, much])?
+    let _ = c.query("update paid set times = times + 1 where who = $1", [.Int4(who.to_i32())])?
+    if r.below(8) == 0 {
+        let _ = c.run("rollback")?
+        return false
+    }
+    let _ = c.run("commit")?
+    true
+}
+
+/// How often it paid, or -1 if it saw something that can't be.
+fn live(db: Db, who: u64, seed: u64) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed * 100 + who))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(_) => return -1 }
+    defer c.close()
+    let paid: i64 = 0
+    for _ in 0u64..30 {
+        if r.below(4) == 0 {
+            match try c.query("select sum(n), count(*) from people", []) {
+                .Ok(all) => if number(all, 0, 0) != 100 * PEOPLE.to_i64() || number(all, 0, 1) != PEOPLE.to_i64() { return -1 }
+                .Err(_) => return -1
+            }
+            continue
+        }
+        match try pay(mut c, who, mut r) {
+            .Ok(did) => if did { paid += 1 }
+            .Err(e) => {
+                // Too poor, or someone else was in the way.
+                let codes: Vec<str> = ["23514", "40001", "40P01", "55P03"]
+                if !codes.contains(e.code) { return -1 }
+                if (try c.run("rollback")).is_err() { return -1 }
+            }
+        }
+    }
+    paid
+}
+
+test "threads that share a database lose nothing, and nobody waits for ever" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let paid: Vec<i64> = []
+        {
+            let db = match try furnish("app.db") {
+                .Ok(x) => move x
+                .Err(e) => {
+                    std.test.assert_eq("furnish: ${e.code} ${e.message}", "x", "")
+                    return
+                }
+            }
+            defer db.close()
+            let all = crew.Crew.new(THREADS)
+            paid = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+                all.gather()
+                live(db, who, seed)
+            })
+        }
+        let db = open("app.db", Options { create: false, memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let r = c.query("select times from paid order by who", [])?
+        for i in 0..THREADS { std.test.assert_eq("thread $i", number(r, i, 0), paid[i]) }
+        std.test.assert_eq("nothing lost", asked(mut c, "select sum(n), count(*), min(n) >= 0 from people"), "${100 * PEOPLE}|$PEOPLE|t")
+    }
+}
+
+// ---- crashes ----
+
+/// Changes rows in many ways, one commit after another. The table `steps` says how many there were.
+priv layer Embedded: faultdisk.Scenario needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } { if (try work(script)) is .Err(e) { fail faultdisk.Stopped { why: "${e.code} ${e.message}" } } }
+    fn reopen(script: u64) -> faultdisk.Found { match try check(script) { .Ok(found) => found, .Err(e) => .Refused { why: "${e.code} ${e.message}" } } }
+}
+
+const STEPS: u64 = 12
+
+fn change(script: u64, step: u64) -> str {
+    let r = std.rand.seeded(std.hash.mix64(script ^ step << 40))
+    let id = r.below(8)
+    match r.below(5) {
+        0 => "insert into t select a + ${8 + 8 * step}, b || a from t where a < 4"
+        1 => "delete from t where a % 7 = ${id % 7}"
+        2 => "update t set a = a + 1000 where a = $id"
+        3 => "update t set b = b || '-' || a"
+        _ => "insert into t values (${2000 + step}, '${std.text.join(Vec.filled<str>(500 * id, "long text"), " ")}')"
+    }
+}
+
+fn act(mut c: Connection, script: u64, step: u64) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    if step == 0 {
+        let _ = c.run("create table t (a int primary key, b text); create table steps (n int); insert into steps values (0); insert into t values (0, 'x'), (1, 'y'), (2, 'z'), (3, 'w')")?
+    } else {
+        let _ = c.run("${change(script, step)}; update steps set n = $step")?
+    }
+}
+
+fn work(script: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } fails { expr.Error } {
+    let db = open("app.db", Options { memory_mb: 13 })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    for step in 0..STEPS {
+        faultdisk.Ledger.started(step + 1)
+        act(mut c, script, step)?
+        faultdisk.Ledger.confirmed(step + 1)
+    }
+}
+
+fn check(script: u64) -> faultdisk.Found needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.Error } {
+    let is_there = (try std.sys.Fs.exists("app.db")).ok() ?? false
+    if !is_there { return .Shows { commits: [] } }
+    let db = open("app.db", Options { create: false, memory_mb: 13 })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let steps = match try c.query("select n from steps", []) {
+        .Ok(r) => shown(r)
+        .Err(e) => {
+            if e.code == "42P01" { return .Shows { commits: [] } }
+            fail e.clone()
+        }
+    }
+    let last = std.num.parse_u64(steps) ?? { return .Broken { why: "the count is $steps" } }
+    let has = shown(c.query("select * from t order by a", [])?)
+    provide { std.sys.MemFs } {
+        let other = open("app.db", Options { memory_mb: 13 })?
+        defer other.close()
+        let d = other.connect()?
+        defer d.close()
+        for step in 0..=last { act(mut d, script, step)? }
+        if shown(d.query("select * from t order by a", [])?) != has { return .Broken { why: "after ${last + 1} commits the table is wrong" } }
+    }
+    let commits: Vec<u64> = []
+    for n in 1..=last + 1 { commits.push(n) }
+    .Shows { commits }
+}
+
+test "a crash or disk fault leaves an embedded database with exactly its commits" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live, Embedded } { faultdisk.random(seed, 1, 12).expect_passed() }
+}
