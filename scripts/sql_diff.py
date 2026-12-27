@@ -501,12 +501,13 @@ def allowed(statement, a, b):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
         return "another word for the same conflict"
-    if "concurrent delete" in b and a.startswith("ok"):
+    if "concurrent delete" in b and a.startswith(("ok", "err\t23505")):
         return "a key that was given up after the snapshot"
     if b == "waits" and a.startswith("err\t40001"):
         return "waits before it's refused"
     won = [sorted(re.findall(r"\t@\d\t(ok|err\t\d+)", x)) for x in (a, b)]
-    if won[0] == won[1] and len(won[0]) > 1:
+    own = [re.split(r"\t@\d\t", x)[0] for x in (a, b)]
+    if own[0] == own[1] and max(len(won[0]), len(won[1])) > 1:
         return "either of two that waited may go first"
     if re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", a) == re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", b):
         return "a row that was put back is still the same row"

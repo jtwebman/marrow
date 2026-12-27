@@ -1,0 +1,271 @@
+/// Running statements.
+namespace marrow
+
+/// What a query gave.
+pub struct Rows {
+    pub columns: Vec<run.Output>
+    pub rows: Vec<Vec<types.Value>>
+    /// As Postgres says it: "SELECT 2", "INSERT 0 1".
+    pub tag: str
+    pub notices: Vec<catalog.Notice>
+}
+
+@derive(Copy)
+priv enum Doing { Nothing, Begun { statement: u64 }, Over }
+
+/// One conversation with a database: a transaction, and the statement it's running. It must be closed.
+pub linear struct Connection { db: view Db, talk: Talk }
+
+priv struct Talk {
+    slot: u64
+    client: run.Client
+    worker: store.Worker
+    errand: desk.Errand
+    hands: Hands
+    /// It did some of others' work, and there may be more to it.
+    owes: bool
+    ast: sql.Ast
+    doing: Doing
+    batch: run.Batch
+    tag: str
+}
+
+/// The micros of 2000-01-01, which Postgres counts from.
+priv const EPOCH: i64 = 946_684_800_000_000
+
+priv fn now_micros() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 - EPOCH }
+
+priv fn take_slot(mut taken: Vec<bool>) -> Option<u64> {
+    for i in 0..taken.len() {
+        if !taken[i] {
+            taken[i] = true
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Db.connect(db: Db) -> Connection from { db } fails { expr.Error } {
+    let .Some(slot) = db.taken.with({ mut t => take_slot(mut t) }) else { fail refused("53300", "too many connections: the limit is ${db.options.most_connections}") }
+    let session = catalog.Session.new("marrow", "marrow", types.Env.new(0, types.Zone.utc()))
+    let talk = Talk {
+        slot, client: run.Client.new(session, (db.options.memory_mb << 20) / 4), worker: store.Worker.new(db.store.page_size(), 16)
+        errand: desk.Errand.new(desk.Who { at: 0, id: slot }), hands: Hands.new(), owes: false, ast: sql.parse("") ?? fail refused("XX000", "can't read nothing")
+        doing: .Nothing, batch: run.Batch.new(), tag: ""
+    }
+    Connection { db, talk }
+}
+
+/// Rolls back what isn't committed.
+pub fn Connection.close(move c: Connection) needs { std.sys.Fs, std.sys.Clock } {
+    let Connection { db, talk } = move c
+    let t = talk
+    t.client.leave(db.store)
+    let _ = t.end(db, .RollBack)
+    t.settle(db)
+    let slot = t.slot
+    db.taken.with { mut all => all[slot] = false }
+}
+
+pub fn Connection.state(c: Connection) -> run.State { c.talk.client.state() }
+
+/// Runs one statement, and gives all its rows. `$1` is the first of `params`.
+pub fn Connection.query(mut c: Connection, query: str, params: [types.Value]) -> Rows needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    c.talk.start(c.db, query, params)?
+    c.talk.collect(c.db)?
+}
+
+/// Runs any number of statements without parameters. Those outside a transaction block are one transaction, as when
+/// Postgres gets them in one query.
+pub fn Connection.run(mut c: Connection, script: str) -> Vec<Rows> needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } { c.talk.run(c.db, script)? }
+
+/// Starts a statement whose rows are fetched in batches, so they never have to fit in memory together.
+pub fn Connection.start(mut c: Connection, query: str, params: [types.Value]) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    c.talk.start(c.db, query, params)?
+}
+
+/// Gets the next rows, for `row`. False once there are none left.
+pub fn Connection.fetch(mut c: Connection) -> bool needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } { c.talk.fetch(c.db)? }
+
+/// How many rows the last `fetch` got.
+pub fn Connection.rows(c: Connection) -> u64 { c.talk.batch.rows }
+
+pub fn Connection.row(c: Connection, i: u64) -> [types.Value] { c.talk.batch.row(i) }
+
+pub fn Connection.columns(c: Connection) -> Vec<run.Output> { c.talk.client.outputs() }
+
+/// What the statement says when it's over: "SELECT 2".
+pub fn Connection.tag(c: Connection) -> str { c.talk.tag.clone() }
+
+/// Gives up the statement that's running, if there is one. It has changed nothing then, but a transaction block it was in
+/// can only be rolled back.
+pub fn Connection.cancel(mut c: Connection) needs { std.sys.Fs, std.sys.Clock } { c.talk.cancel(c.db) }
+
+// ---- steps ----
+
+priv fn Talk.run(mut c: Talk, db: Db, script: str) -> Vec<Rows> needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    c.cancel(db)
+    c.read(db, script)?
+    let out: Vec<Rows> = []
+    for i in 0..c.ast.statements.len() {
+        c.begin(i)
+        out.push(c.collect(db)?)
+    }
+    out
+}
+
+priv fn Talk.collect(mut c: Talk, db: Db) -> Rows needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let rows: Vec<Vec<types.Value>> = []
+    while c.fetch(db)? { for i in 0..c.batch.rows { rows.push(c.batch.row(i).to_vec()) } }
+    Rows { columns: c.client.outputs(), rows, tag: c.tag.clone(), notices: std.mem.take(mut c.client.notices) }
+}
+
+priv fn Talk.start(mut c: Talk, db: Db, query: str, params: [types.Value]) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    c.cancel(db)
+    c.read(db, query)?
+    if c.ast.statements.len() > 1 { fail c.fail_query(db, refused("42601", "cannot insert multiple commands into a prepared statement")) }
+    if c.ast.statements.is_empty() {
+        c.doing = .Over
+        c.tag = ""
+        return
+    }
+    c.begin(0)
+    let known: Vec<Option<types.Type>> = []
+    for p in params { known.push(p.type_of()) }
+    c.client.give(known, params.to_vec())
+}
+
+priv fn Talk.fetch(mut c: Talk, db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    c.batch.clear()
+    let .Begun { .. } = c.doing else { return false }
+    let got = try c.step(db)
+    if got is .Err(_) || c.doing is .Over { c.settle(db) }
+    got?
+}
+
+priv fn Talk.cancel(mut c: Talk, db: Db) needs { std.sys.Fs, std.sys.Clock } {
+    let .Begun { .. } = c.doing else { return }
+    c.client.refuse(refused("57014", "canceling statement due to user request"))
+    while (try c.step(db)) is .Ok(true) { c.batch.clear() }
+    c.settle(db)
+}
+
+priv fn Talk.read(mut c: Talk, db: Db, query: str) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let got = try sql.parse(query)
+    match got {
+        .Ok(ast) => c.ast = ast.clone()
+        .Err(e) => fail c.fail_query(db, expr.Error { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), position: e.position })
+    }
+}
+
+/// A query that never began still ends the transaction block it's in.
+priv fn Talk.fail_query(mut c: Talk, db: Db, e: expr.Error) -> expr.Error needs { std.sys.Fs, std.sys.Clock } {
+    c.client.refuse(e.clone())
+    c.doing = .Begun { statement: 0 }
+    let got = try c.step(db)
+    c.settle(db)
+    if got is .Err(said) { said.clone() } else { e.clone() }
+}
+
+priv fn Talk.begin(mut c: Talk, i: u64) needs { std.sys.Clock } {
+    c.doing = .Begun { statement: i }
+    c.tag = ""
+    c.client.start(c.ast.statements[i].stmt, now_micros(), std.u64.MAX, i + 1 < c.ast.statements.len())
+}
+
+/// True if `batch` has rows.
+priv fn Talk.step(mut c: Talk, db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    loop {
+        match c.client.step(db.store, mut c.worker, c.ast, db.numbers, mut c.batch) {
+            .Rows => if c.batch.rows > 0 { return true }
+            .Stopped { stop } => if c.clear(db, stop) is .Some(e) { c.client.refuse(e.clone()) }
+            .End { how } => if c.end(db, how) is .Some(e) { c.client.end_failed(e.clone()) }
+            .Done { tag } => {
+                c.tag = tag.clone()
+                c.doing = .Over
+                return c.batch.rows > 0
+            }
+            .Refused { error } => {
+                c.doing = .Over
+                fail error.clone()
+            }
+        }
+    }
+}
+
+/// Sees to what a step stopped for. Returns what's wrong if it can't.
+priv fn Talk.clear(mut c: Talk, db: Db, stop: store.Stop) -> Option<expr.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let after = c.errand.stopped(db.desk, db.store, mut c.worker, mut c.client.txn, stop)
+    c.wait(db, after, stop is .Wait { .. })
+}
+
+/// Until the errand is done.
+priv fn Talk.wait(mut c: Talk, db: Db, move first: desk.After, for_row: bool) -> Option<expr.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let after = first
+    let until = std.sys.Clock.now() + db.options.lock_wait_ms * 1_000_000
+    loop {
+        match after {
+            .Go => ()
+            .Not { why } => {
+                if for_row { db.store.stop_waiting(mut c.client.txn) }
+                return .Some(trouble(why))
+            }
+            .Wait => if !c.help(db) {
+                let now = std.sys.Clock.now()
+                if for_row && now >= until {
+                    c.errand.cancel(db.desk)
+                    db.store.stop_waiting(mut c.client.txn)
+                    return .Some(refused("55P03", "canceling statement due to lock timeout"))
+                }
+                let left = if for_row { until - now } else { SECOND }
+                let _ = db.bells.all[c.slot].acquire_timeout(1, std.time.Duration { ns: left.to_i64() })
+            }
+        }
+        after = c.errand.resume(db.desk, db.store, mut c.worker, .None)
+        if after is .Go { return .None }
+    }
+}
+
+/// Does some of the helpers' work, what's most likely wanted first. False if there was nothing to do.
+priv fn Talk.help(mut c: Talk, db: Db) -> bool needs { std.sys.Fs } {
+    let did = db.read(mut c.hands) || db.flush(mut c.hands) || db.write() || db.sweep()
+    if did { c.owes = true }
+    did
+}
+
+/// Ends the transaction, or undoes a part. A commit isn't over before it's safe.
+priv fn Talk.end(mut c: Talk, db: Db, how: run.Ending) -> Option<expr.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let failed: Option<expr.Error> = .None
+    loop {
+        let safe_at: Option<u64> = .None
+        let got: Result<(), store.Stop> = try {
+            match if failed is .Some(_) { run.Ending.RollBack } else { how } {
+                .Commit => safe_at = db.desk.commit(db.store, db.bells, mut c.worker, mut c.client.txn)?
+                .RollBack => db.desk.roll_back(db.store, db.bells, mut c.worker, mut c.client.txn)?
+                .UndoTo { last } => db.desk.undo_to(db.store, db.bells, mut c.worker, mut c.client.txn, last)?
+            }
+        }
+        match got {
+            .Ok(_) => {
+                if safe_at is .Some(end) {
+                    let after = c.errand.flush(db.desk, db.store, end)
+                    if c.wait(db, after, false) is .Some(e) { return .Some(e.clone()) }
+                    if !desk.is_safe(db.store, end) { return .Some(run.error_for(.WritesStopped)) }
+                }
+                return failed
+            }
+            .Err(stop) => if c.clear(db, stop) is .Some(e) {
+                // What can't even be rolled back is undone when the database is opened again.
+                if failed is .Some(_) || !(how is .Commit) { return .Some(e.clone()) }
+                failed = .Some(e.clone())
+            }
+        }
+    }
+}
+
+/// Leaves nothing undone that others may wait for.
+priv fn Talk.settle(mut c: Talk, db: Db) needs { std.sys.Fs, std.sys.Clock } {
+    if db.tick(std.sys.Clock.now()) { c.owes = true }
+    if c.owes { db.work_through(mut c.hands) }
+    c.owes = false
+}

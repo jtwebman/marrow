@@ -1,0 +1,158 @@
+/// A database inside the program that uses it.
+///
+/// It has no threads of its own. When a statement needs the disk, the thread that called does the work that helper
+/// threads do in a server, for whoever asked.
+namespace marrow
+
+@derive(Copy)
+pub struct Options {
+    /// Makes the database if it isn't there.
+    pub create: bool = true
+    /// For everything: pages, old versions, the log and what queries need.
+    pub memory_mb: u64 = 64
+    pub most_connections: u64 = 64
+    /// How long a statement waits for a row that another connection is changing, before it fails with `55P03`.
+    pub lock_wait_ms: u64 = 5000
+}
+
+/// How much log to collect between two checkpoints.
+priv const LOG_BYTES: u64 = 16 << 20
+priv const SECOND: u64 = 1_000_000_000
+
+/// Threads can share it. Each needs a connection of its own.
+pub linear struct Db {
+    store: store.Store
+    desk: desk.Desk
+    numbers: run.RowNumbers
+    options: Options
+    bells: Bells
+    /// Which connections are taken.
+    taken: std.sync.Mutex<Vec<bool>>
+    /// Only one thread at a time may write pages, and only one may clean up. Whoever has the gate takes the helper out.
+    write_gate: std.sync.Semaphore
+    writer: std.sync.Mutex<Option<desk.Writer>>
+    sweep_gate: std.sync.Semaphore
+    sweeper: std.sync.Mutex<Option<desk.Sweeper>>
+    last_tick: std.sync.Atomic<u64>
+}
+
+/// One for each connection.
+struct Bells { all: Vec<std.sync.Semaphore> }
+
+impl desk.Bell for Bells { fn ring(b: Self, who: desk.Who) { b.all[who.id].release(1) } }
+
+priv fn random_u64() -> u64 needs { std.sys.Random } fails { expr.Error } {
+    let bytes = (try std.sys.Random.bytes(8)).ok() ?? fail refused("58030", "the system gave no random numbers")
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+priv fn open_or_make(path: str, options: Options) -> store.OpenStore needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    let memory: store.Memory = .Bytes { bytes: options.memory_mb << 20 }
+    let random = random_u64()?
+    let is_there = (try std.sys.Fs.exists(path)).ok() ?? true
+    if options.create && !is_there {
+        match try store.create_store_in(path, store.NewFile { database: random_u64()? }, memory, (random >> 32).to_u32()) {
+            .Ok(o) => return move o
+            // Someone else made it meanwhile.
+            .Err(.AlreadyExists) => ()
+            .Err(e) => fail error_of(e)
+        }
+    }
+    match try store.open_store_in(path, memory, (random >> 32).to_u32()) {
+        .Ok(o) => move o
+        .Err(e) => fail error_of(e)
+    }
+}
+
+/// Opens a database, and brings it back to its last commit if it wasn't closed. Nobody else can have it open.
+pub fn open(path: str, options: Options) -> Db needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    if options.most_connections == 0 || options.memory_mb == 0 || options.memory_mb > std.u64.MAX >> 20 { fail refused("22023", "a database needs memory and at least one connection") }
+    let found: Option<store.PageWriter> = .None
+    let s = open_or_make(path, options)?.take(mut found)
+    errdefer s.close()
+    let .Some(pages) = found else { fail refused("XX000", "the database has no writer") }
+    let w = pages
+    if (try catalog.prepare(s, mut w)) is .Err(e) { fail unready(e) }
+    let d = desk.Desk.new(1, LOG_BYTES)
+    let writer = desk.Writer.new(d, w)
+    let sweeper = desk.Sweeper.new(s, store.Cleaner.new())
+    let bells = Bells { all: [] }
+    for _ in 0..options.most_connections { bells.all.push(std.sync.Semaphore.new(0)) }
+    Db {
+        store: move s, desk: move d, numbers: run.RowNumbers.new(), options, bells
+        taken: std.sync.Mutex.new<Vec<bool>>(Vec.filled<bool>(options.most_connections, false))
+        write_gate: std.sync.Semaphore.new(1), writer: std.sync.Mutex.new<Option<desk.Writer>>(.Some(writer))
+        sweep_gate: std.sync.Semaphore.new(1), sweeper: std.sync.Mutex.new<Option<desk.Sweeper>>(.Some(sweeper))
+        last_tick: std.sync.Atomic.new<u64>(0)
+    }
+}
+
+/// Close its connections first. This can't lose anything: commits are safe already, and if the last checkpoint fails, the
+/// next opening does that work.
+pub fn Db.close(move db: Db) needs { std.sys.Fs } {
+    let hands = Hands.new()
+    let _ = db.desk.tick(db.store)
+    db.work_through(mut hands)
+    let Db { store: s, desk: d, numbers, options: _, bells: _, taken, write_gate: _, writer, sweep_gate: _, sweeper, last_tick: _ } = move db
+    let _ = std.sync.Mutex.into_inner(move taken)
+    let _ = std.sync.Mutex.into_inner(move sweeper)
+    let last = std.sync.Mutex.into_inner(move writer)
+    if last is .Some(w) { finish(move w, s) }
+    numbers.free()
+    d.free()
+    s.close()
+}
+
+priv fn finish(move w: desk.Writer, s: store.Store) needs { std.sys.Fs } {
+    let mine = w
+    let _ = try mine.finish(s)
+}
+
+// ---- the work of helpers ----
+
+/// What a connection needs to do the helpers' work.
+struct Hands { reader: desk.Reader, flusher: desk.Flusher }
+
+fn Hands.new() -> Hands { Hands { reader: desk.Reader.new(), flusher: desk.Flusher.new() } }
+
+fn Db.read(db: Db, mut h: Hands) -> bool needs { std.sys.Fs } { db.desk.read_turn(db.store, db.bells, mut h.reader, false) is .Did }
+
+fn Db.flush(db: Db, mut h: Hands) -> bool needs { std.sys.Fs } { db.desk.flush_turn(db.store, db.bells, mut h.flusher, false) is .Did }
+
+fn Db.write(db: Db) -> bool needs { std.sys.Fs } {
+    db.write_gate.acquire(1)
+    defer db.write_gate.release(1)
+    let .Some(w) = db.writer.with({ mut x => std.mem.take(mut x) }) else { return false }
+    let turn = db.desk.write_turn(db.store, db.bells, mut w, false)
+    db.writer.with { mut x => x = .Some(w) }
+    turn is .Did
+}
+
+fn Db.sweep(db: Db) -> bool needs { std.sys.Fs } {
+    db.sweep_gate.acquire(1)
+    defer db.sweep_gate.release(1)
+    let .Some(w) = db.sweeper.with({ mut x => std.mem.take(mut x) }) else { return false }
+    let turn = db.desk.sweep_turn(db.store, db.bells, mut w, false)
+    db.sweeper.with { mut x => x = .Some(w) }
+    turn is .Did
+}
+
+/// Does all there is to do. Whoever did some work for others must call this before it does anything else: that work
+/// may have led to more, and those who wait for it are asleep.
+fn Db.work_through(db: Db, mut h: Hands) needs { std.sys.Fs } {
+    loop {
+        let did = db.read(mut h)
+        if db.flush(mut h) { did = true }
+        if db.write() { did = true }
+        if db.sweep() { did = true }
+        if !did { return }
+    }
+}
+
+/// Now and then lets go of what rollbacks and cleaning are done with.
+fn Db.tick(db: Db, now: u64) -> bool {
+    let last = db.last_tick.load(.Relaxed)
+    if now < last + SECOND { return false }
+    db.last_tick.store(now, .Relaxed)
+    db.desk.tick(db.store)
+}

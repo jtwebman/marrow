@@ -1,0 +1,169 @@
+namespace marrow
+
+const FEW: Options = Options { memory_mb: 13, most_connections: 4, lock_wait_ms: 20 }
+
+/// Rows as text, with columns divided by "|" and rows by "/".
+fn shown(r: Rows) -> str {
+    let env = types.Env.new(0, types.Zone.utc())
+    let rows: Vec<str> = []
+    for row in r.rows {
+        let cells: Vec<str> = []
+        for v in row { cells.push(if v.is_null() { "-" } else { v.to_text(env) }) }
+        rows.push(std.text.join(cells, "|"))
+    }
+    std.text.join(rows, "/")
+}
+
+/// What a query gives, or the SQLSTATE it fails with.
+fn asked(mut c: Connection, query: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match try c.query(query, []) {
+        .Ok(r) => if r.columns.is_empty() { r.tag.clone() } else { shown(r) }
+        .Err(e) => e.code.clone()
+    }
+}
+
+test "what's committed is there after closing and opening again" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        {
+            let db = open("app.db", FEW)?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            std.test.assert_eq("table", asked(mut c, "create table t (a int primary key, b text)"), "CREATE TABLE")
+            let r = c.query("insert into t values ($1, $2), ($3, $4)", [.Int4(1), .Text("one"), .Int4(2), .Null])?
+            std.test.assert_eq("tag", r.tag, "INSERT 0 2")
+            std.test.assert_eq("begin", asked(mut c, "begin"), "BEGIN")
+            std.test.assert_eq("lost", asked(mut c, "delete from t"), "DELETE 2")
+        }
+        let db = open("app.db", Options { create: false, ..FEW })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let r = c.query("select b, a from t where a >= $1 order by a", [.Int4(1)])?
+        std.test.assert_eq("rows", shown(r), "one|1/-|2")
+        std.test.assert_eq("name", r.columns[0].name, "b")
+        std.test.assert_eq("nothing", asked(mut c, ""), "")
+        std.test.assert_eq("two at once", asked(mut c, "select 1; select 2"), "42601")
+    }
+}
+
+test "a script is one transaction, unless it says otherwise" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let all = c.run("create table t (a int primary key); insert into t values (1); select a from t")?
+        std.test.assert_eq("last", shown(all[2]), "1")
+        assert (try c.run("insert into t values (2); insert into t values (1)")).is_err()
+        std.test.assert_eq("undone", asked(mut c, "select count(*) from t"), "1")
+        assert (try c.run("begin; insert into t values (3); commit; insert into t values (1)")).is_err()
+        std.test.assert_eq("done", asked(mut c, "select count(*) from t"), "2")
+        // A mistake ends the block it's in, even one that can't be read.
+        std.test.assert_eq("begin", asked(mut c, "begin"), "BEGIN")
+        std.test.assert_eq("nonsense", asked(mut c, "selec 1"), "42601")
+        std.test.assert_eq("failed", asked(mut c, "select 1"), "25P02")
+        assert c.state() is .Failed
+        std.test.assert_eq("end", asked(mut c, "commit"), "ROLLBACK")
+        assert c.state() is .Idle
+    }
+}
+
+test "files that can't be used are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let gone = try open("app.db", Options { create: false, ..FEW })
+        match gone {
+            .Ok(db) => {
+                db.close()
+                assert false
+            }
+            .Err(e) => std.test.assert_eq("not there", e.code, "58P01")
+        }
+        match try open("app.db", Options { memory_mb: 1, ..FEW }) {
+            .Ok(db) => {
+                db.close()
+                assert false
+            }
+            .Err(e) => std.test.assert_eq("too little memory", e.code, "53200")
+        }
+        std.sys.Fs.write("notes.txt", std.bytes.of_str(std.text.join(Vec.filled<str>(1000, "just some notes"), "\n")))?
+        match try open("notes.txt", FEW) {
+            .Ok(db) => {
+                db.close()
+                assert false
+            }
+            .Err(e) => std.test.assert_eq("something else", e.code, "XX001")
+        }
+    }
+}
+
+test "rows come in batches, and a statement can be given up" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        std.test.assert_eq("table", asked(mut c, "create table t (a int primary key, b text)"), "CREATE TABLE")
+        std.test.assert_eq("first", asked(mut c, "insert into t values (1, 'some text that takes a bit of room')"), "INSERT 0 1")
+        for i in 0..14u64 { let _ = c.query("insert into t select a + $1, b from t", [.Int4((1u32 << i.to_u32()).to_i32())])? }
+        c.start("select a from t order by a", [])?
+        let (n, batches) = (0u64, 0u64)
+        while c.fetch()? {
+            batches += 1
+            for i in 0..c.rows() {
+                n += 1
+                assert c.row(i)[0].to_text(types.Env.new(0, types.Zone.utc())) == "$n"
+            }
+        }
+        assert n == 1 << 14 && batches > 10
+        std.test.assert_eq("tag", c.tag(), "SELECT 16384")
+        assert !c.fetch()?
+        // Halfway through a change, too.
+        c.start("update t set b = 'new' returning a", [])?
+        assert c.fetch()?
+        std.test.assert_eq("undone", asked(mut c, "select count(*) from t where b = 'new'"), "0")
+        let _ = c.run("begin; delete from t where a = 1")?
+        c.start("select a from t", [])?
+        assert c.fetch()?
+        c.cancel()
+        assert c.state() is .Failed
+        std.test.assert_eq("block", asked(mut c, "select 1"), "25P02")
+        std.test.assert_eq("end", asked(mut c, "rollback"), "ROLLBACK")
+        std.test.assert_eq("all there", asked(mut c, "select count(*) from t"), "16384")
+    }
+}
+
+test "connections see each other's commits, and don't wait for ever" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let a = db.connect()?
+        defer a.close()
+        let b = db.connect()?
+        defer b.close()
+        let _ = a.run("create table t (a int primary key, b int); insert into t values (1, 0), (2, 0)")?
+        std.test.assert_eq("begin", asked(mut a, "begin"), "BEGIN")
+        std.test.assert_eq("change", asked(mut a, "update t set b = 1 where a = 1"), "UPDATE 1")
+        std.test.assert_eq("not yet", asked(mut b, "select b from t order by a"), "0/0")
+        std.test.assert_eq("held", asked(mut b, "update t set b = 2 where a = 1"), "55P03")
+        std.test.assert_eq("another row", asked(mut b, "update t set b = 2 where a = 2"), "UPDATE 1")
+        std.test.assert_eq("commit", asked(mut a, "commit"), "COMMIT")
+        std.test.assert_eq("now", asked(mut b, "update t set b = b + 10 where a = 1 returning b"), "11")
+        let c = db.connect()?
+        defer c.close()
+        for _ in 0u64..3 {
+            // Its place is free again each time.
+            let d = db.connect()?
+            defer d.close()
+            std.test.assert_eq("four", asked(mut d, "select 1"), "1")
+            let more = try db.connect()
+            match more {
+                .Ok(e) => {
+                    e.close()
+                    assert false
+                }
+                .Err(e) => std.test.assert_eq("too many", e.code, "53300")
+            }
+        }
+    }
+}
