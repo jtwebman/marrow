@@ -59,6 +59,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - `priv fn T.f` is visible only in its own file, but a plain `priv fn` is visible in the whole namespace.
 - A view returned from a function counts as borrowing every argument. Take the slice again before changing the page.
 - An interpolated string passed straight into a call inside `fail ..` is refused with a misleading `BorrowedReturn`. Bind it with `let` first.
+- Indexing a big `const` array copies all of it onto the stack in unoptimised builds (`KEYWORDS`: 32 KB for each level of nesting). Bind it to a slice first: `let all: [T] = TABLE`.
 - A method named `next` is taken for `std.Iter`, and one named `copy` can't be declared.
 - Helpers share one scratch folder. Give each its own uniquely named folder there, and delete only that one.
 - Don't run two `blood build`s in one workspace at the same time.
