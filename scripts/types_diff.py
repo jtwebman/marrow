@@ -3,7 +3,8 @@
 types_diff.py ask CASES ANSWERS        answer the questions in CASES with stock
 types_diff.py make SEED COUNT CASES    write random and edge-case questions
 types_diff.py compare CASES STOCK OURS report every difference
-types_diff.py sample COUNT CASES STOCK write a spread of questions with stock's answers, for the repo
+types_diff.py sample COUNT CASES STOCK OURS
+                                       print at most COUNT questions of each sort with stock's answers, for the repo
 """
 import random
 import struct
@@ -227,6 +228,8 @@ def make(seed, count):
                     ask("op", op, a, b, x, y)
                 ask("cmp", a, b, x, y)
     for t in TYPES:
+        for to in TYPES:
+            ask("context", t, to)
         for args in [(3,), (0,), (-1,), (5, 2), (5, -2), (1001,), (1000, 1001), (6,), (7,), (1, 2, 3), (10485760,), (10485761,), (5, 5000)]:
             ask("mod", t, *args)
     for _ in range(count):
@@ -241,7 +244,8 @@ def make(seed, count):
             ask("bin", t, -1, binary(r, t).hex())
         elif kind < 0.68:
             to = r.choice(TYPES)
-            ask("cast", t, to, typmod(r, to), 1, value_text(r, t if r.random() < 0.7 or t not in ("text", "varchar") else to, True))
+            stores = to in ("text", "varchar") or t in NUMBERS and to in NUMBERS or t[:4] == to[:4] == "time"
+            ask("cast", t, to, typmod(r, to), 0 if stores and r.random() < 0.5 else 1, value_text(r, t if r.random() < 0.7 or t not in ("text", "varchar") else to, True))
         elif kind < 0.85:
             a, b = (r.choice(NUMBERS), r.choice(NUMBERS)) if r.random() < 0.95 else (r.choice(TYPES), r.choice(TYPES))
             ask("op", r.choice("+-*/%"), a, b, value_text(r, a, True), value_text(r, b, True))
@@ -306,6 +310,8 @@ class Stock:
         if r[2] == b"t":
             return "ok\tnull"
         t = r[0].decode()
+        if t not in SEND:
+            return "ok\t%s\t%s" % (t, esc(r[1].decode()))
         hexed = self.run("select encode(%s(x),'hex') from (select %s) s(x)" % (SEND[t], expr), params, oids)
         return "ok\t%s\t%s\t%s" % ("text" if t == "varchar" else t, esc(r[1].decode()), hexed[0].decode())
 
@@ -325,6 +331,17 @@ class Stock:
             return self.shown(e % ((lit(f[3]), int(f[2])) if "%d" in e else lit(f[3])))
         if k == "bin":
             return self.shown("$1::" + f[1], [bytes.fromhex(f[3])], [OID[f[1]]])
+        if k == "context":
+            r = self.run("""select case when a = b or a in ('text','varchar') and b in ('text','varchar') then 'i' when b in ('text','varchar') then 'a'
+                when a in ('text','varchar') then 'e' else (select castcontext::text from pg_cast where castsource = a::regtype and casttarget = b::regtype) end
+                from (select '%s'::text, '%s'::text) s(a,b)""" % (f[1], f[2]))
+            return "ok\t" + (r[0] or b"none").decode()
+        if k == "cast" and f[4] == "0":
+            self.run("begin")
+            self.run("create temp table t (v %s)" % with_mod(f[2], int(f[3])))
+            r = self.run("insert into t select %s::%s returning v, encode(%s(v),'hex')" % (lit(f[5]), f[1], SEND[f[2]]))
+            self.run("rollback")
+            return r if isinstance(r, str) else "ok\t%s\t%s\t%s" % ("text" if f[2] == "varchar" else f[2], esc(r[0].decode()), r[1].decode())
         if k == "cast":
             return self.shown("(%s::%s)::%s" % (lit(f[5]), f[1], with_mod(f[2], int(f[3]))))
         if k == "op":
@@ -363,7 +380,7 @@ def write(path, lines):
 
 def compare(cases, stock, ours):
     assert len(cases) == len(stock) == len(ours), (len(cases), len(stock), len(ours))
-    asked, refused, bad = Counter(), Counter(), []
+    asked, refused, bad, reasons = Counter(), Counter(), [], set()
     zone = order = ""
     for q, s, o in zip(cases, stock, ours):
         f = q.split("\t")
@@ -375,14 +392,41 @@ def compare(cases, stock, ours):
         asked[name] += 1
         if o.startswith("err\t0A000\t") and "not supported yet" in o:
             refused[name] += 1
+            reasons.add(o.split("\t")[2][:80])
         elif s != o and not (s.startswith("ok\tfloat8\tNaN\t") and o.startswith("ok\tfloat8\tNaN\t")):
             bad.append("%s\n  zone  %s %s\n  stock %s\n  ours  %s" % (q[:300], zone, order, s[:400], o[:400]))
     for b in bad[:60]:
         print(b)
     print("compared %d: %s" % (len(cases), ", ".join("%s %d" % x for x in sorted(asked.items()))))
     print("refused as unsupported: %s" % (dict(refused) or "none"))
+    print("  such as: %s" % "; ".join(sorted(reasons)[:20]))
     print("differences: %d" % len(bad))
     return len(bad)
+
+
+def sample(count, cases, stock, ours):
+    taken, session, told = Counter(), {}, {}
+    out = []
+    for q, s, o in zip(cases, stock, ours):
+        f = q.split("\t")
+        if f[0] in ("now", "zone", "order") and s.startswith("ok"):
+            session[f[0]] = (q, s)
+        a = s.split("\t")
+        types = f[1:3] if f[0] in ("cast", "cmp", "agg", "context") else f[1:4] if f[0] == "op" else f[1:2] if f[0] not in ("zone", "order") else []
+        sort = (f[0], *types, a[1] if a[0] == "err" else "")
+        # Leaves out what Marrow refuses on purpose, and NaNs, whose spare bits differ.
+        if f[0] == "now" or s != o or len(q) + len(s) > 400 or taken[sort] >= count:
+            continue
+        taken[sort] += 1
+        for k in session:
+            if told.get(k) != session[k] and f[0] != k:
+                out += session[k]
+                told[k] = session[k]
+        if f[0] in session:
+            told[f[0]] = session[f[0]]
+        out += (q, s)
+    sys.stdout.reconfigure(encoding="utf8", newline="\n")
+    sys.stdout.writelines(line + "\n" for line in out)
 
 
 def main():
@@ -398,7 +442,7 @@ def main():
     elif cmd == "compare":
         sys.exit(1 if compare(*map(read, args)) else 0)
     elif cmd == "sample":
-        pass
+        sample(int(args[0]), *map(read, args[1:]))
 
 
 main()
