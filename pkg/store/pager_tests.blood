@@ -1,0 +1,335 @@
+namespace store
+
+priv fn stamp(mut bytes: Vec<u8>, page: u64, version: u64) {
+    label_page(mut bytes, .Leaf, 1, 0)
+    bytes.put_u64_le(64, page)
+    bytes.put_u64_le(bytes.len() - 8, version)
+}
+
+priv fn write_all(p: Pager, mut w: PageWriter) needs { std.sys.Fs } fails { Error } {
+    for frame in 0..p.cache.frames() { if !is_map_page(p.cache.page_in(frame)) { let _ = w.write_out(p, frame, std.u64.MAX)? } }
+}
+
+/// Loads a page as a client would: when memory is full of changes, the writer writes them out.
+priv fn fetch(p: Pager, mut w: PageWriter, page: u64) -> Load needs { std.sys.Fs } fails { Error } {
+    let got = p.load(page)?
+    if !(got is .Full) { return got }
+    write_all(p, mut w)?
+    p.load(page)?
+}
+
+priv fn put_new(p: Pager, mut w: PageWriter, page: u64, version: u64, lsn: u64) needs { std.sys.Fs } fails { Error } {
+    let bytes: Vec<u8> = Vec.zeroed_u8(p.file.page_size)
+    stamp(mut bytes, page, version)
+    if p.add_page(page, bytes, lsn, lsn) is .Loaded { return }
+    write_all(p, mut w)?
+    assert p.add_page(page, bytes, lsn, lsn) is .Loaded
+}
+
+priv fn change(p: Pager, page: u64, version: u64, lsn: u64) -> bool {
+    let at = p.cache.seek(page, NO_PAGE)
+    if at == NO_PAGE { return false }
+    let frames: [Frame] = p.cache.frames.view_linear()
+    frames[at].body.with { mut b =>
+        if b.has_page(page) {
+            b.will_change(lsn)
+            b.lsn = lsn + 1
+            stamp(mut b.bytes, page, version)
+            true
+        } else { false }
+    }
+}
+
+/// The page number and version stored in a page that's in memory.
+priv fn stamped(p: Pager, page: u64) -> Option<(u64, u64)> {
+    let at = p.cache.seek(page, NO_PAGE)
+    if at == NO_PAGE { return .None }
+    let frames: [Frame] = p.cache.frames.view_linear()
+    frames[at].body.with { mut b =>
+        if b.has_page(page) {
+            Option<(u64, u64)>.Some((std.bytes.load_u64_le(b.bytes, 64), std.bytes.load_u64_le(b.bytes, b.bytes.len() - 8)))
+        } else { Option<(u64, u64)>.None }
+    }
+}
+
+/// Right after opening: every page has its own slot, and no other slot is taken.
+priv fn audit(p: Pager, w: PageWriter, pages: [u64]) -> bool needs { std.sys.Fs } fails { Error } {
+    let size = p.file.page_size
+    let levels = p.top().levels
+    let all: Set<u64> = Set.new<u64>()
+    for level in 0u8..levels { let _ = all.insert(map_page_number(level, 0)) }
+    for page in pages { for level in 0u8..levels { let _ = all.insert(map_place(page, level, size).map_page) } }
+    let slots: Set<u64> = Set.new<u64>()
+    for slot in w.bits_slots { let _ = slots.insert(slot) }
+    let count = w.bits_slots.len()
+    for page in pages {
+        if !(p.load_map_page(0, page / entries_per_page(size))? is .Loaded) { return false }
+        let .Some(.Live { spot }) = p.entry_in_memory(map_place(page, 0, size))? else { return false }
+        let _ = slots.insert(spot.slot)
+        count += 1
+    }
+    for map in all.items_view() {
+        let index = map & (1 << LEVEL_SHIFT) - 1
+        if level_of(map) + 1 < levels && !(p.load_map_page(level_of(map) + 1, index / entries_per_page(size))? is .Loaded) { return false }
+        let .Some(.Live { spot }) = p.map_page_entry(level_of(map), index)? else { return false }
+        let _ = slots.insert(spot.slot)
+        count += 1
+    }
+    slots.len() == count && w.slots.taken.used() == count
+}
+
+priv struct Model { live: Map<u64, u64>, saved: Map<u64, u64>, saved_bits: Bits, step: u64, shift: u64 }
+
+priv fn one_step(p: Pager, mut w: PageWriter, mut m: Model, mut r: std.rand.Rng) needs { std.sys.Fs } fails { Error } {
+    m.step += 1
+    let step = m.step
+    let pick = r.below(1000)
+    let count = m.live.len()
+    if pick < 300 || count == 0 {
+        let page = r.next() & MAX_PAGE >> r.below(m.shift + 1)
+        if m.live.contains(page) { return }
+        assert fetch(p, mut w, page)? is .NoSuchPage
+        put_new(p, mut w, page, step, step)?
+        m.live.insert(page, step)
+    } else if pick < 990 {
+        let page = m.live.keys_view()[r.below(count)]
+        assert fetch(p, mut w, page)? is .Loaded
+        assert stamped(p, page) == .Some((page, m.live.lookup(page) ?? 0))
+        if pick < 600 {
+            assert change(p, page, step, step)
+            m.live.insert(page, step)
+        }
+        if pick < 400 { let _ = w.write_out(p, r.below(p.cache.frames()), step)? }
+    } else {
+        m.saved_bits = Bits.new(r.below(100_000))
+        for _ in 0..r.below(50) { let _ = m.saved_bits.take() }
+        w.checkpoint(p, Header { replay_from: step + 1, ..w.writer.header() }, m.saved_bits)?
+        m.saved = m.live.clone()
+    }
+}
+
+/// Opens the database, checks that it's the last checkpoint and nothing else, then works on it for a while.
+priv fn one_session(mut m: Model, mut r: std.rand.Rng, steps: u64) needs { std.sys.Fs } fails { Error } {
+    let OpenPager { pager: p, writer: w, header, pages } = open_pager(open_file(PATH)?, MIN_FRAMES)?
+    defer p.close()
+    m.live = m.saved.clone()
+    assert pages.len() == m.saved_bits.len() && pages.used() == m.saved_bits.used() && header.pages == pages.len()
+    assert audit(p, w, m.live.keys_view())?
+    for page in m.live.keys_view() {
+        assert fetch(p, mut w, page)? is .Loaded
+        assert stamped(p, page) == .Some((page, m.live.lookup(page) ?? 0))
+    }
+    for _ in 0..steps { one_step(p, mut w, mut m, mut r)? }
+}
+
+test "a database many times bigger than memory matches a simple model through checkpoints and restarts" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        create_file(PATH, NewFile { page_size: 4096, database: 99 })?.close()
+        let m = Model { live: Map.new<u64, u64>(), saved: Map.new<u64, u64>(), saved_bits: Bits.new(0), step: 0, shift: r.below(48) }
+        for _ in 0..6 {
+            let steps = r.below(800)
+            one_session(mut m, mut r, steps)?
+        }
+        one_session(mut m, mut r, 0)?
+    }
+}
+
+/// Each commit changes a few pages, writes some of them out early, then checkpoints. The pages are worked out
+/// from the script and commit, so `reopen` knows what must be there.
+priv layer Paged: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        try { paged_run(script)? } catch { _ => fail faultdisk.Stopped { why: "the store gave up" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        match try paged_read(script) {
+            .Ok(found) => found
+            .Err(_) => .Refused { why: "the store wouldn't open" }
+        }
+    }
+}
+
+priv fn paged_target(script: u64, commit: u64, i: u64) -> u64 {
+    std.hash.mix64(std.hash.mix64(script) ^ (commit * 101 + i)) & MAX_PAGE >> 44 - script % 5 * 11
+}
+
+priv fn paged_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error } {
+    let made = create_file(PATH, NewFile { page_size: 4096, database: 99 })?
+    let OpenPager { pager: p, writer: w, header: _, pages: _ } = open_pager(move made, MIN_FRAMES)?
+    defer p.close()
+    for commit in 1u64..=3 + script % 4 {
+        faultdisk.Ledger.started(commit)
+        for i in 0u64..4 {
+            let page = paged_target(script, commit, i)
+            if fetch(p, mut w, page)? is .NoSuchPage { put_new(p, mut w, page, commit, commit)? } else { let _ = change(p, page, commit, commit) }
+            if i % 2 == script % 2 { let _ = w.write_out(p, p.cache.seek(page, NO_PAGE), std.u64.MAX)? }
+        }
+        w.checkpoint(p, Header { replay_from: commit + 1, ..w.writer.header() }, Bits.new(commit * 10))?
+        faultdisk.Ledger.confirmed(commit)
+    }
+}
+
+priv fn paged_read(script: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Error } {
+    if !io("look", try std.sys.Fs.exists(PATH))? { return .Shows { commits: [] } }
+    let OpenPager { pager: p, writer: w, header, pages } = open_pager(open_file(PATH)?, MIN_FRAMES)?
+    defer p.close()
+    let want: Map<u64, u64> = Map.new<u64, u64>()
+    let shown: Vec<u64> = []
+    for commit in 1..=header.checkpoint {
+        shown.push(commit)
+        for i in 0u64..4 { want.insert(paged_target(script, commit, i), commit) }
+    }
+    if pages.len() != header.checkpoint * 10 { return .Broken { why: "the page numbers don't match the checkpoint" } }
+    if !audit(p, w, want.keys_view())? { return .Broken { why: "a slot is lost or used twice" } }
+    for page in want.keys_view() {
+        if !(fetch(p, mut w, page)? is .Loaded) { return .Broken { why: "a page is missing" } }
+        if stamped(p, page) != .Some((page, want.lookup(page) ?? 0)) { return .Broken { why: "a page has the wrong contents" } }
+    }
+    .Shows { commits: shown }
+}
+
+test "every crash and disk fault with a one-level map leaves the last checkpoint or an honest refusal" {
+    provide { faultdisk.Disk, std.sys.SimFs, Paged } { faultdisk.sweep(faultdisk.Plan { script: 0, seeds: 2 }).expect_passed() }
+}
+
+test "every crash and disk fault with a deeper map leaves the last checkpoint or an honest refusal" {
+    provide { faultdisk.Disk, std.sys.SimFs, Paged } { faultdisk.sweep(faultdisk.Plan { script: 1, seeds: 2 }).expect_passed() }
+}
+
+test "a power cut during a checkpoint never loses pages it points to" {
+    provide { faultdisk.Disk, std.sys.SimFs, Paged } {
+        faultdisk.sweep(faultdisk.Plan { script: 2, seeds: 12, faults: [.CutBefore, .CutAfter] }).expect_passed()
+    }
+}
+
+test "random crashes and faults, for longer histories and deeper maps" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, Paged } { faultdisk.random(seed, 10, 40).expect_passed() }
+}
+
+/// Adds one to a page's version. `.None` if it isn't in memory, or the page number found there if it's wrong.
+priv fn bump_page(p: Pager, page: u64, log: std.sync.Atomic<u64>) -> Option<u64> {
+    let at = p.cache.seek(page, NO_PAGE)
+    if at == NO_PAGE { return .None }
+    let frames: [Frame] = p.cache.frames.view_linear()
+    frames[at].body.with { mut b =>
+        if b.has_page(page) {
+            b.will_change(log.load(.Acquire))
+            b.lsn = log.fetch_add(1, .AcqRel) + 1
+            b.bytes.put_u64_le(4088, std.bytes.load_u64_le(b.bytes, 4088) + 1)
+            Option<u64>.Some(std.bytes.load_u64_le(b.bytes, 64))
+        } else { Option<u64>.None }
+    }
+}
+
+priv fn client(p: Pager, pages: [u64], log: std.sync.Atomic<u64>, seed: u64, changes: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let r = std.rand.seeded(seed)
+    let done: u64 = 0
+    for _ in 0..changes * 50 {
+        if done == changes { break }
+        let page = pages[r.below(pages.len())]
+        match p.load(page)? {
+            .Loaded => match bump_page(p, page, log) {
+                .Some(found) => if found == page { done += 1 } else { return std.u64.MAX }
+                .None => ()
+            }
+            .NoSuchPage => return std.u64.MAX
+            .Again | .Full => ()
+        }
+    }
+    done
+}
+
+/// Writes pages out until every client is done, with a checkpoint now and then.
+priv fn writer_thread(p: Pager, mut w: PageWriter, log: std.sync.Atomic<u64>, working: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { Error } {
+    let round: u64 = 0
+    while working.load(.Acquire) > 0 {
+        round += 1
+        for frame in 0..p.cache.frames() {
+            if is_map_page(p.cache.page_in(frame)) { continue }
+            match try w.write_out(p, frame, std.u64.MAX) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        }
+        if round % 10 == 0 { let _ = try_checkpoint(p, mut w, log.load(.Acquire))? }
+    }
+}
+
+priv fn try_checkpoint(p: Pager, mut w: PageWriter, replay_from: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    match try w.checkpoint(p, Header { replay_from, ..w.writer.header() }, Bits.new(10)) {
+        .Ok(_) => true
+        .Err(.Busy) => false
+        .Err(e) => fail e
+    }
+}
+
+/// Returns how many changes the threads made.
+priv fn threads_at_work(path: str, pages: [u64], clients: u64, changes: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let OpenPager { pager: p, writer: w, header: _, pages: _ } = open_pager(create_file(path, NewFile { page_size: 4096, database: 99 })?, MIN_FRAMES)?
+    defer p.close()
+    for page in pages { put_new(p, mut w, page, 0, 1)? }
+    write_all(p, mut w)?
+    let log = std.sync.Atomic.new<u64>(1)
+    let working = std.sync.Atomic.new<u64>(clients)
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(w))
+    let wanted: u64 = 0
+    let jobs: Vec<u64> = []
+    for job in 0..=clients { jobs.push(job) }
+    // One job at a time: in bigger chunks, a client could wait behind the writer, which waits for the clients.
+    for n in std.tasks.par_map_dynamic(jobs, 1, { job =>
+        if job == 0 {
+            match hand_over.with({ mut o => std.mem.take(mut o) }) {
+                .Some(mine) => {
+                    let w = mine
+                    let ok = (try writer_thread(p, mut w, log, working)).is_ok()
+                    hand_over.with { mut o => o = .Some(w) }
+                    if ok { 0u64 } else { std.u64.MAX }
+                }
+                .None => std.u64.MAX
+            }
+        } else {
+            let got = match try client(p, pages, log, job, changes) { .Ok(n) => n, .Err(_) => std.u64.MAX }
+            let _ = working.fetch_sub(1, .AcqRel)
+            got
+        }
+    }) {
+        assert n != std.u64.MAX
+        wanted += n
+    }
+    let .Some(back) = std.sync.Mutex.into_inner(move hand_over) else { return 0 }
+    let finisher = back
+    assert try_checkpoint(p, mut finisher, log.load(.Acquire) + 1)?
+    wanted
+}
+
+priv fn versions_on_disk(path: str, pages: [u64]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let OpenPager { pager: p, writer: w, header: _, pages: _ } = open_pager(open_file(path)?, MIN_FRAMES)?
+    defer p.close()
+    assert audit(p, w, pages)?
+    let total: u64 = 0
+    for page in pages {
+        assert fetch(p, mut w, page)? is .Loaded
+        let (found, version) = stamped(p, page) ?? (NO_PAGE, 0)
+        assert found == page
+        total += version
+    }
+    total
+}
+
+/// `count` pages with numbers up to `mask`, changed by threads, must hold every change after a restart.
+priv fn nothing_lost(count: u64, mask: u64, clients: u64, changes: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let r = std.rand.seeded(5)
+    let picked: Set<u64> = Set.new<u64>()
+    while picked.len() < count { let _ = picked.insert(r.next() & mask) }
+    let dir = std.r#test.TempDir.with_prefix("marrow-pager")?
+    defer dir.close_quiet()
+    let path = dir.join("app.db")?
+    let made = threads_at_work(path, picked.items_view(), clients, changes)?
+    made > changes && versions_on_disk(path, picked.items_view())? == made
+}
+
+test "threads change pages all over a deep map while the writer moves them, and nothing is lost" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } { assert nothing_lost(300, 0xff_ffff, 3, 3000)? }
+}
+
+test "threads fight over barely more pages than fit in memory, and nothing is lost" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } { assert nothing_lost(36, 0xff, 7, 200_000)? }
+}

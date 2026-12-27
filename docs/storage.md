@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R20** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R21** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -26,13 +26,14 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 ### Slots and free space
 
 - Two bitmaps, stored as pages with each checkpoint: slots in use and page numbers in use. They're small (16 MB for 1 TB) and stay in memory.
+- The first 64 KB hold the two header copies, 32 KB apart so one bad spot is unlikely to hit both. Slots start after that.
 - A slot is in one of these states: free, used, or **waiting** (replaced, but a checkpoint on disk or a backup still points to it).
 
 ## Log (`app.db-wal`)
 
 - **LSN:** a byte position in the log that only ever grows.
-- **Regions:** the file is made of 1 MB regions, reused in any order. A region starts with the database ID, a sequence number and an **epoch** (how many times the database has been opened for writing). If a checkpoint is slow, the log adds regions.
-- **Batches:** records are written in batches. A batch has its length, start LSN, epoch, the previous batch's checksum, the LSN known to be flushed when it was written, and its own checksum.
+- **Regions:** the file is made of 1 MB regions, reused in any order. Region `n` holds the LSNs from `n` x 1 MB. Its header has the database ID, `n`, and an **epoch**: how many times the database has been opened for writing, with random bits below that count. The header is stored at both ends of the region, because losing the one that starts an epoch would hide everything after it. If a checkpoint is slow, the log adds regions.
+- **Batches:** records are written in batches. A batch has its length, start LSN, epoch, where the previous batch ended and its checksum, the LSN known to be flushed when it was written, and its own checksum.
 - **R1. Flushed sectors are never written again** until their region is reused. Batches start on a 4 KB boundary, so a torn write can only hurt data nobody was promised.
 - **R2. A commit is confirmed only after a flush that covers its commit record.** One flush covers every batch written before it started, so many commits share it.
 - **R3. A change shows to others only after its commit is flushed.** Otherwise someone could read, and pass on, data that a crash then takes away. Snapshots move forward once per flush, for all its commits at once, in log order.
@@ -45,16 +46,15 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 
 ## Checkpoint
 
-Only one runs at a time, beside normal work. Checkpoint N+1 does this:
+One writer thread does every write to `app.db`: checkpoints, and pages that must leave memory. It alone changes the page map and hands out slots; everyone else only reads the map. Only one checkpoint runs at a time, beside normal work. Checkpoint N+1 does this:
 
 1. Note the log's end as `B`. This is where replay would start.
 2. Collect the list of open write transactions and their newest history record. One whose commit record is already in the log is listed as committed, even if it isn't flushed yet; otherwise recovery would undo it.
 3. Write every page that was first changed before `B` to a free slot. The page map changes only once the write has finished. **R4. Before a page is written, the log is flushed up to the page's last change, and so is the history of every change on it whose transaction isn't finished and flushed.** History that only readers want never has to be flushed, because no reader survives a crash. **R17. A page is marked as changed before its record enters the log,** so the checkpoint can't miss one that's changing right now.
-4. Freeze the page map: from here on, a change to a map page the checkpoint hasn't saved yet first saves the old copy for it. **R5. The saved map is exactly the map at that moment,** never a mix.
-5. Write the changed map pages, the bitmaps and the transaction list to free slots.
-6. Flush the data file. **R6. Everything the new header can reach is flushed before the header is written.**
-7. Write header copy A and flush. Then write header copy B and flush. Each header write carries a number one higher than the last.
-8. **R7. Only now** may the slots that only checkpoint N used, and the log before `B`, be reused.
+4. Write the changed map pages to free slots, lowest level first, then the bitmaps and the transaction list. The writer thread writes no other pages until this is done. **R5. So the saved map is exactly the map at one moment,** never a mix. **R21. The log is flushed up to when the list of used page numbers was copied.** Otherwise the list could call a page free because of a change that a crash then loses, and the page would be handed out while still in use.
+5. Flush the data file. **R6. Everything the new header can reach is flushed before the header is written.**
+6. Write header copy A and flush. Then write header copy B and flush. Each header write carries a number one higher than the last.
+7. **R7. Only now** may the slots that only checkpoint N used, and the log before `B`, be reused.
 
 **Why both copies first:** if only A said N+1 and A were later damaged, we'd fall back to B and checkpoint N, whose slots had been reused. With both written before any reuse, whichever copy survives is safe to use. If neither is valid, we say so and stop.
 
@@ -64,6 +64,8 @@ SQLite's 2010 to 2026 corruption bug was a checkpoint and a writer disagreeing a
 
 ## Opening and recovery
 
+A new database is built as `app.db-new`, flushed, then renamed, so a crash leaves a whole database or none.
+
 Every start is the same, crash or not:
 
 1. Lock `app.db`. If someone has it, fail with "in use".
@@ -71,7 +73,7 @@ Every start is the same, crash or not:
 3. Follow the log from `B`. Stop at the first batch that isn't valid or doesn't chain to the one before.
 4. **R9. Tell a torn end from damage.** Batches and epoch starts say how much was already flushed. If any of them proves more than we can read, confirmed data is damaged: refuse to open and say so, and never quietly cut the log short. The limit: if the very last batch is damaged and nothing later vouches for it, it looks the same as a torn write.
 5. **R10. Don't trust the log's end until it's really on disk.** After a killed process, or a failed flush, we may be reading the system's memory, not the disk. Only ordinary batches prove what was flushed, because they're written only once an opening has fully finished. An epoch start doesn't: it may itself be only in memory. Every batch past the proven point is copied, never rewritten where it is.
-6. **R11. Start a new epoch, in two flushes.** Write the copies in a new region and flush. Then write the epoch start, which says which LSN it continues from and where the copies end, and flush again before accepting work. With one flush for both, a power cut could keep the start and lose the copies. Leftover batches from before have an old epoch, so they can never join the log later. The checkpoint header names its epoch, so an old epoch start can be reused with the rest of the log before `B`.
+6. **R11. Start a new epoch, in two flushes.** Write the copies in a new region and flush. Then write the epoch start, which says which LSN it continues from and where the copies end, and flush again before accepting work. With one flush for both, a power cut could keep the start and lose the copies. Leftover batches from before have an old epoch, so they can never join the log later. That includes leftovers of an opening that was itself cut short: the next one may not see it and pick the same count, but its random bits differ. The checkpoint header names its epoch, so an old epoch start can be reused with the rest of the log before `B`.
 7. Replay. Old versions that replay makes again go into **new** history files; files from earlier openings are only read, so a torn write can't hurt them. Then undo every transaction with no commit or finished rollback, using its history. Undoing is logged too, so another crash partway carries on where it stopped. **R20. An undo record holds the restored row itself,** because its history may be gone by the time it's replayed.
 
 **R12. A missing or foreign log is an error,** and so is a missing history file that undo needs. Copying `app.db` without its log would silently lose commits, so opening fails with a clear message. A separate salvage command can open what's there.
@@ -178,7 +180,7 @@ The caller sets the query aside and tries the same step again when told to. Help
 
 ## What the models checked
 
-Three models in `pkg/store/*_model_tests.blood` try every order of steps at small sizes: checkpoints, the log, and undo with readers. Each rule they cover is also broken on purpose, and every break is caught. Designing them found these holes, all fixed above:
+Three models in `pkg/model` try every order of steps at small sizes: checkpoints, the log, and undo with readers. Each rule they cover is also broken on purpose, and every break is caught. Designing them found these holes, all fixed above:
 
 - Reopening rewrote the only good header first, so a second power cut could lose both (R19).
 - One flush for the epoch start and its copies could lose a confirmed commit (R11).

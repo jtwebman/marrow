@@ -1,0 +1,704 @@
+/// Exact decimal numbers, as Postgres's `numeric`: up to 131072 digits before the point and 16383 after.
+namespace types
+
+priv const BASE: u64 = 10000
+priv const LIMB: u64 = 100_000_000
+priv const DIGIT_LEN: i64 = 4
+priv const MAX_WEIGHT: i64 = 32767
+priv const MAX_SCALE: i64 = 16383
+priv const MAX_DIV_SCALE: i64 = 1000
+priv const MIN_SIG_DIGITS: i64 = 16
+priv const MAX_EXPONENT: i64 = 1_073_741_823
+
+/// Declared in sort order.
+@derive(Copy, Eq, Ord)
+priv enum Kind { NegInf, Finite, PosInf, NaN }
+
+pub struct Numeric {
+    priv kind: Kind
+    priv neg: bool
+    /// The first digit stands for `digits[0] * 10000^weight`.
+    priv weight: i64
+    /// Decimal digits shown after the point.
+    priv scale: i64
+    /// Base 10000, highest first, with no zero at either end. Zero has none.
+    priv digits: Vec<u16>
+}
+
+priv fn special(kind: Kind) -> Numeric {
+    Numeric { kind, neg: false, weight: 0, scale: 0, digits: Vec.new() }
+}
+
+pub fn Numeric.zero() -> Numeric { special(.Finite) }
+pub fn Numeric.nan() -> Numeric { special(.NaN) }
+pub fn Numeric.infinity() -> Numeric { special(.PosInf) }
+pub fn Numeric.neg_infinity() -> Numeric { special(.NegInf) }
+
+pub fn Numeric.is_nan(n: Numeric) -> bool { n.kind is .NaN }
+pub fn Numeric.is_finite(n: Numeric) -> bool { n.kind is .Finite }
+
+/// Digits shown after the point.
+pub fn Numeric.display_scale(n: Numeric) -> i64 { n.scale }
+
+pub fn Numeric.from_i64(x: i64) -> Numeric {
+    let n = Numeric.from_u64(x.unsigned_abs())
+    n.neg = x < 0
+    n
+}
+
+priv fn Numeric.from_u64(x: u64) -> Numeric {
+    let digits: Vec<u16> = Vec.new()
+    let rest = x
+    while rest != 0 {
+        digits.push((rest % BASE).to_u16())
+        rest /= BASE
+    }
+    digits.reverse()
+    normal(false, digits.len().to_i64() - 1, 0, move digits)
+}
+
+/// Drops zero digits at both ends.
+priv fn normal(neg: bool, weight: i64, scale: i64, move digits: Vec<u16>) -> Numeric {
+    let lead: u64 = 0
+    while lead < digits.len() && digits[lead] == 0 { lead += 1 }
+    let end = digits.len()
+    while end > lead && digits[end - 1] == 0 { end -= 1 }
+    if end == lead { return Numeric { kind: .Finite, neg: false, weight: 0, scale, digits: Vec.new() } }
+    digits.truncate(end)
+    let kept = if lead == 0 { move digits } else { digits.slice(lead, end) }
+    Numeric { kind: .Finite, neg, weight: weight - lead.to_i64(), scale, digits: move kept }
+}
+
+/// Fails when the value is past Postgres's storage limits.
+priv fn within_limits(move n: Numeric) -> Numeric fails { Error } {
+    if n.weight > MAX_WEIGHT || n.weight < -MAX_WEIGHT - 1 || n.scale > MAX_SCALE {
+        fail .Range { of: .Numeric }
+    }
+    n
+}
+
+priv fn Numeric.is_zero(n: Numeric) -> bool { n.kind is .Finite && n.digits.is_empty() }
+
+/// -1, 0 or 1. Infinities count, NaN is 1.
+priv fn Numeric.sign(n: Numeric) -> i64 {
+    match n.kind {
+        .NegInf => -1
+        .PosInf | .NaN => 1
+        .Finite => if n.digits.is_empty() { 0 } else if n.neg { -1 } else { 1 }
+    }
+}
+
+/// The digit that counts `10000^power`.
+@inline
+priv fn Numeric.digit(n: Numeric, power: i64) -> u64 {
+    let i = n.weight - power
+    if i < 0 { return 0 }
+    (n.digits.get(i.to_u64()) ?? 0).to_u64()
+}
+
+/// The power of the last digit.
+priv fn low_power(n: Numeric) -> i64 { n.weight + 1 - n.digits.len().to_i64() }
+
+// ---- text ----
+
+/// Reads a number as Postgres does: `12.50`, `1e-3`, `1_000`, `0x1F`, `NaN`, `-Infinity`, with blanks around it.
+/// `typmod` is the column's `numeric(p,s)`, or `NO_TYPMOD`.
+pub fn Numeric.parse(text: str, typmod: i32) -> Numeric fails { Error } {
+    let s = std.bytes.of_str(text)
+    let start = skip_blanks(s, 0)
+    let c = at(s, start)
+    let neg = c == '-'
+    let i = if neg || c == '+' { start + 1 } else { start }
+    if !is_digit(at(s, i)) && at(s, i) != '.' {
+        let (n, end) = if has_word(s, start, "nan") {
+            (Numeric.nan(), start + 3)
+        } else if has_word(s, i, "infinity") {
+            (special(if neg { .NegInf } else { .PosInf }), i + 8)
+        } else if has_word(s, i, "inf") {
+            (special(if neg { .NegInf } else { .PosInf }), i + 3)
+        } else {
+            fail bad_numeric(text)
+        }
+        if skip_blanks(s, end) != s.len() { fail bad_numeric(text) }
+        return n.with_typmod(typmod)?
+    }
+    let base: u64 = if at(s, i) != '0' { 10 } else {
+        match lower(at(s, i + 1)) { 'x' => 16, 'o' => 8, 'b' => 2, _ => 10 }
+    }
+    let (n, end) = if base == 10 { parse_decimal(text, i)? } else { parse_whole(text, i + 2, base)? }
+    if skip_blanks(s, end) != s.len() { fail bad_numeric(text) }
+    n.neg = neg && !n.is_zero()
+    within_limits(n.with_typmod(typmod)?)?
+}
+
+priv fn bad_numeric(text: str) -> Error { Error.BadText { of: .Numeric, text: text.clone() } }
+
+/// Digits with an optional point and exponent, from `start`. Also returns where they end.
+priv fn parse_decimal(text: str, start: u64) -> (Numeric, u64) fails { Error } {
+    let s = std.bytes.of_str(text)
+    let point = false
+    let before: i64 = 0
+    let after: i64 = 0
+    let i = start
+    if at(s, i) == '.' {
+        point = true
+        i += 1
+    }
+    if !is_digit(at(s, i)) { fail bad_numeric(text) }
+    loop {
+        let c = at(s, i)
+        if is_digit(c) {
+            if point { after += 1 } else { before += 1 }
+        } else if c == '.' {
+            if point || at(s, i + 1) == '_' { fail bad_numeric(text) }
+            point = true
+        } else if c == '_' {
+            if !is_digit(at(s, i + 1)) { fail bad_numeric(text) }
+        } else {
+            break
+        }
+        i += 1
+    }
+    let end = i
+    let exponent: i64 = 0
+    if lower(at(s, i)) == 'e' {
+        i += 1
+        let down = at(s, i) == '-'
+        if down || at(s, i) == '+' { i += 1 }
+        if !is_digit(at(s, i)) { fail bad_numeric(text) }
+        loop {
+            let c = at(s, i)
+            if is_digit(c) {
+                exponent = exponent * 10 + (c - '0').to_i64()
+                if exponent > MAX_EXPONENT { fail .Range { of: .Numeric } }
+            } else if c == '_' {
+                if !is_digit(at(s, i + 1)) { fail bad_numeric(text) }
+            } else {
+                break
+            }
+            i += 1
+        }
+        if down { exponent = -exponent }
+    }
+
+    // The first decimal digit counts 10^high. Pad so groups of four line up with the point.
+    let high = before - 1 + exponent
+    let weight = high.div_floor(DIGIT_LEN)
+    let pad = DIGIT_LEN - 1 - high.rem_floor(DIGIT_LEN)
+    let digits: Vec<u16> = Vec.with_capacity(((before + after + pad) / DIGIT_LEN + 1).to_u64())
+    let group: u16 = 0
+    let filled = pad
+    for k in start..end {
+        let c = at(s, k)
+        if !is_digit(c) { continue }
+        group = group * 10 + (c - '0').to_u16()
+        filled += 1
+        if filled == DIGIT_LEN {
+            digits.push(group)
+            group = 0
+            filled = 0
+        }
+    }
+    if filled != 0 {
+        while filled < DIGIT_LEN {
+            group *= 10
+            filled += 1
+        }
+        digits.push(group)
+    }
+    let scale = std.num.max(after - exponent, 0)
+    (normal(false, weight, scale, move digits), i)
+}
+
+/// A whole number in base 2, 8 or 16. Stops as soon as it's too big, so long input stays cheap.
+priv fn parse_whole(text: str, start: u64, base: u64) -> (Numeric, u64) fails { Error } {
+    let s = std.bytes.of_str(text)
+    let limbs: Vec<u64> = Vec.new()
+    let i = start
+    let chunk: u64 = 0
+    let scale: u64 = 1
+    let any = false
+    loop {
+        let c = at(s, i)
+        if digit_value(c) < base {
+            any = true
+            if scale > LIMB / base {
+                add_chunk(mut limbs, chunk, scale)?
+                chunk = 0
+                scale = 1
+            }
+            chunk = chunk * base + digit_value(c)
+            scale *= base
+        } else if c == '_' {
+            if digit_value(at(s, i + 1)) >= base { fail bad_numeric(text) }
+        } else {
+            break
+        }
+        i += 1
+    }
+    if !any { fail bad_numeric(text) }
+    add_chunk(mut limbs, chunk, scale)?
+    (from_limbs(limbs, 0, 0), i)
+}
+
+/// `limbs = limbs * scale + chunk`.
+priv fn add_chunk(mut limbs: Vec<u64>, chunk: u64, scale: u64) fails { Error } {
+    let carry = chunk
+    for i in 0..limbs.len() {
+        let t = limbs[i] * scale + carry
+        limbs[i] = t % LIMB
+        carry = t / LIMB
+    }
+    if carry != 0 {
+        limbs.push(carry)
+        if limbs.len() > 16385 { fail .Range { of: .Numeric } }
+    }
+}
+
+/// Appends the text form.
+pub fn Numeric.push_text(n: Numeric, mut out: str) {
+    match n.kind {
+        .NaN => { out.push("NaN"); return }
+        .PosInf => { out.push("Infinity"); return }
+        .NegInf => { out.push("-Infinity"); return }
+        .Finite => {}
+    }
+    if n.neg { out.push("-") }
+    if n.weight < 0 || n.digits.is_empty() {
+        out.push("0")
+    } else {
+        std.text.push_u64(mut out, n.digit(n.weight))
+        let power = n.weight - 1
+        while power >= 0 {
+            push_padded(mut out, n.digit(power), DIGIT_LEN)
+            power -= 1
+        }
+    }
+    if n.scale <= 0 { return }
+    out.push(".")
+    let left = n.scale
+    let power: i64 = -1
+    while left > 0 {
+        let len = std.num.min(left, DIGIT_LEN)
+        push_padded(mut out, n.digit(power) / pow10(DIGIT_LEN - len), len)
+        left -= len
+        power -= 1
+    }
+}
+
+pub fn Numeric.to_text(n: Numeric) -> str {
+    let out: str = ""
+    n.push_text(mut out)
+    out
+}
+
+priv fn push_padded(mut out: str, value: u64, len: i64) {
+    let place = pow10(len - 1)
+    while place != 0 {
+        out.push_byte('0' + (value / place % 10).to_u8())
+        place /= 10
+    }
+}
+
+/// `10^n` for `n` in 0..=19.
+priv fn pow10(n: i64) -> u64 {
+    let p: u64 = 1
+    for _ in 0..n { p *= 10 }
+    p
+}
+
+priv fn decimal_len(x: u64) -> i64 {
+    let len: i64 = 1
+    let rest = x / 10
+    while rest != 0 {
+        len += 1
+        rest /= 10
+    }
+    len
+}
+
+// ---- rounding ----
+
+/// Half away from zero at `scale` digits after the point, which may be negative.
+priv fn Numeric.round_at(move n: Numeric, scale: i64) -> Numeric { cut(move n, scale, true) }
+
+
+priv fn cut(move n: Numeric, scale: i64, round: bool) -> Numeric {
+    let shown = std.num.max(scale, 0)
+    // Decimal digits kept, counted from the start of the first group.
+    let keep = (n.weight + 1) * DIGIT_LEN + scale
+    if keep < 0 || (keep == 0 && !round) {
+        return Numeric { kind: .Finite, neg: false, weight: 0, scale: shown, digits: Vec.new() }
+    }
+    let whole = (keep / DIGIT_LEN).to_u64()
+    let part = keep % DIGIT_LEN
+    if whole >= n.digits.len() {
+        n.scale = shown
+        return n
+    }
+    let unit = pow10(DIGIT_LEN - part)
+    let last = n.digits[whole].to_u64()
+    let up = round && (last % unit) * 2 >= unit
+    n.digits.truncate(whole)
+    let carry = up
+    if part != 0 {
+        let kept = last - last % unit + if up { unit } else { 0 }
+        carry = kept >= BASE
+        n.digits.push((if carry { kept - BASE } else { kept }).to_u16())
+    }
+    let i = whole
+    while carry && i > 0 {
+        i -= 1
+        if n.digits[i] == 9999 {
+            n.digits[i] = 0
+        } else {
+            n.digits[i] += 1
+            carry = false
+        }
+    }
+    let weight = n.weight
+    if carry {
+        // Every kept digit was 9999 and is now 0.
+        n.digits = Vec.filled(1, 1)
+        weight += 1
+    }
+    normal(n.neg, weight, shown, move n.digits)
+}
+
+/// The value as `numeric(p,s)` holds it: rounded to the scale, and refused if it has too many digits.
+pub fn Numeric.with_typmod(move n: Numeric, typmod: i32) -> Numeric fails { Error } {
+    let .Some((precision, scale)) = numeric_limits(typmod) else { return n }
+    if n.kind is .NaN { return n }
+    if !n.is_finite() { fail .FieldInfinite { precision, scale } }
+    let r = cut(move n, scale, true)
+    if !r.is_zero() && r.weight * DIGIT_LEN + decimal_len(r.digit(r.weight)) > precision - scale {
+        fail .FieldOverflow { precision, scale }
+    }
+    r
+}
+
+// ---- comparison ----
+
+priv fn cmp_abs(a: Numeric, b: Numeric) -> std.Ordering {
+    if a.digits.is_empty() || b.digits.is_empty() { return a.digits.len().cmp(b.digits.len()) }
+    if a.weight != b.weight { return a.weight.cmp(b.weight) }
+    let shared = std.num.min(a.digits.len(), b.digits.len())
+    for i in 0..shared {
+        if a.digits[i] != b.digits[i] { return a.digits[i].cmp(b.digits[i]) }
+    }
+    a.digits.len().cmp(b.digits.len())
+}
+
+/// Postgres's order: NaN is highest and equals itself, and 1.0 equals 1.00.
+impl std.Ord for Numeric {
+    fn cmp(a: Numeric, b: Numeric) -> std.Ordering {
+        if a.kind != b.kind || !a.is_finite() { return a.kind.cmp(b.kind) }
+        if a.neg != b.neg { return if a.neg { .Less } else { .Greater } }
+        if a.neg { cmp_abs(b, a) } else { cmp_abs(a, b) }
+    }
+    fn unordered(_n: Numeric) -> bool { false }
+}
+
+impl std.Eq for Numeric {
+    fn eq(a: Numeric, b: Numeric) -> bool { a.cmp(b) is .Equal }
+}
+
+// ---- arithmetic ----
+
+priv fn signed(neg: bool, move n: Numeric) -> Numeric {
+    n.neg = neg && !n.is_zero()
+    n
+}
+
+pub fn Numeric.neg(move n: Numeric) -> Numeric {
+    match n.kind {
+        .NaN => n
+        .PosInf => Numeric.neg_infinity()
+        .NegInf => Numeric.infinity()
+        .Finite => {
+            let neg = !n.neg
+            signed(neg, move n)
+        }
+    }
+}
+
+priv fn add_abs(a: Numeric, b: Numeric) -> Numeric {
+    let low = std.num.min(low_power(a), low_power(b))
+    let high = std.num.max(a.weight, b.weight)
+    let digits: Vec<u16> = Vec.with_capacity((high - low + 2).to_u64())
+    let carry: u64 = 0
+    for power in low..high + 1 {
+        let t = a.digit(power) + b.digit(power) + carry
+        carry = if t >= BASE { 1 } else { 0 }
+        digits.push((t - carry * BASE).to_u16())
+    }
+    digits.push(carry.to_u16())
+    digits.reverse()
+    normal(false, high + 1, std.num.max(a.scale, b.scale), move digits)
+}
+
+/// `a - b` where `a >= b`, both taken as positive.
+priv fn sub_abs(a: Numeric, b: Numeric) -> Numeric {
+    let low = std.num.min(low_power(a), low_power(b))
+    let digits: Vec<u16> = Vec.with_capacity((a.weight - low + 1).to_u64())
+    let borrow: u64 = 0
+    for power in low..a.weight + 1 {
+        let take = b.digit(power) + borrow
+        let have = a.digit(power)
+        borrow = if have < take { 1 } else { 0 }
+        digits.push((have + borrow * BASE - take).to_u16())
+    }
+    digits.reverse()
+    normal(false, a.weight, std.num.max(a.scale, b.scale), move digits)
+}
+
+/// `a + b`, or `a - b` when `flip`. Both are finite.
+priv fn sum(a: Numeric, b: Numeric, flip: bool) -> Numeric {
+    let scale = std.num.max(a.scale, b.scale)
+    if b.is_zero() || a.is_zero() {
+        let r = if b.is_zero() { a.clone() } else { signed(b.neg != flip, b.clone()) }
+        r.scale = scale
+        return r
+    }
+    let b_neg = b.neg != flip
+    if a.neg == b_neg { return signed(a.neg, add_abs(a, b)) }
+    if cmp_abs(a, b) is .Less { signed(b_neg, sub_abs(b, a)) } else { signed(a.neg, sub_abs(a, b)) }
+}
+
+pub fn Numeric.add(a: Numeric, b: Numeric) -> Numeric fails { Error } {
+    if a.is_finite() && b.is_finite() { return within_limits(sum(a, b, false))? }
+    if a.is_nan() || b.is_nan() { return Numeric.nan() }
+    if a.is_finite() { return b.clone() }
+    if b.is_finite() || a.kind == b.kind { a.clone() } else { Numeric.nan() }
+}
+
+pub fn Numeric.sub(a: Numeric, b: Numeric) -> Numeric fails { Error } {
+    if a.is_finite() && b.is_finite() { return within_limits(sum(a, b, true))? }
+    a.add(b.clone().neg())?
+}
+
+priv fn infinity_of(sign: i64) -> Numeric {
+    if sign == 0 { Numeric.nan() } else if sign > 0 { Numeric.infinity() } else { Numeric.neg_infinity() }
+}
+
+pub fn Numeric.mul(a: Numeric, b: Numeric) -> Numeric fails { Error } {
+    if a.is_nan() || b.is_nan() { return Numeric.nan() }
+    if !a.is_finite() || !b.is_finite() { return infinity_of(a.sign() * b.sign()) }
+    let r = product(a, b)
+    if r.scale > MAX_SCALE { r = r.round_at(MAX_SCALE) }
+    within_limits(r)?
+}
+
+priv fn product(a: Numeric, b: Numeric) -> Numeric {
+    let scale = a.scale + b.scale
+    if a.is_zero() || b.is_zero() { return normal(false, 0, scale, Vec.new()) }
+    let limbs = mul_limbs(to_limbs(a.digits, 0), to_limbs(b.digits, 0))
+    signed(a.neg != b.neg, from_limbs(limbs, low_power(a) + low_power(b), scale))
+}
+
+/// The digits as base 10^8, lowest first, after adding `zeros` digits at the end (or dropping `-zeros`).
+priv fn to_limbs(digits: Vec<u16>, zeros: i64) -> Vec<u64> {
+    let len = digits.len().to_i64()
+    let total = len + zeros
+    let limbs: Vec<u64> = Vec.new()
+    if total <= 0 { return limbs }
+    limbs.reserve(((total + 1) / 2).to_u64())
+    let i = total - 1
+    while i >= 0 {
+        let low = if i < len { digits[i.to_u64()].to_u64() } else { 0 }
+        let high = if i > 0 && i <= len { digits[(i - 1).to_u64()].to_u64() } else { 0 }
+        limbs.push(low + high * BASE)
+        i -= 2
+    }
+    limbs
+}
+
+/// The number `limbs * 10000^low`.
+priv fn from_limbs(limbs: Vec<u64>, low: i64, scale: i64) -> Numeric {
+    let digits: Vec<u16> = Vec.with_capacity(limbs.len() * 2)
+    let k = limbs.len()
+    while k > 0 {
+        k -= 1
+        digits.push((limbs[k] / BASE).to_u16())
+        digits.push((limbs[k] % BASE).to_u16())
+    }
+    normal(false, low + digits.len().to_i64() - 1, scale, move digits)
+}
+
+priv fn mul_limbs(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out = Vec.filled(a.len() + b.len(), 0)
+    let rows: u64 = 0
+    for i in 0..a.len() {
+        let x = a[i]
+        if x == 0 { continue }
+        for j in 0..b.len() { out[i + j] += x * b[j] }
+        // Each row adds less than 10^16 to a limb, so 1800 rows fit before carrying.
+        rows += 1
+        if rows == 1800 {
+            carry_limbs(mut out)
+            rows = 0
+        }
+    }
+    carry_limbs(mut out)
+    out
+}
+
+priv fn carry_limbs(mut limbs: Vec<u64>) {
+    let carry: u64 = 0
+    for i in 0..limbs.len() {
+        let t = limbs[i] + carry
+        carry = t / LIMB
+        limbs[i] = t - carry * LIMB
+    }
+}
+
+/// How many digits after the point a quotient gets: at least 16 that count, and no fewer than either input.
+priv fn div_scale(a: Numeric, b: Numeric) -> i64 {
+    let weight = a.weight - b.weight
+    if a.digit(a.weight) <= b.digit(b.weight) { weight -= 1 }
+    let scale = std.num.max(MIN_SIG_DIGITS - weight * DIGIT_LEN, std.num.max(a.scale, b.scale))
+    std.num.min(std.num.max(scale, 0), MAX_DIV_SCALE)
+}
+
+/// `a / b` to `scale` digits. Both are finite and `b` isn't zero.
+priv fn quotient(a: Numeric, b: Numeric, scale: i64, round: bool) -> Numeric {
+    if a.is_zero() { return normal(false, 0, scale, Vec.new()) }
+    let after = (scale + DIGIT_LEN - 1) / DIGIT_LEN + if round { 1 } else { 0 }
+    let limbs = div_limbs(to_limbs(a.digits, low_power(a) - low_power(b) + after), to_limbs(b.digits, 0))
+    signed(a.neg != b.neg, cut(from_limbs(limbs, -after, scale), scale, round))
+}
+
+priv fn drop_high_zeros(mut limbs: Vec<u64>) {
+    while limbs.len() > 0 && limbs[limbs.len() - 1] == 0 { limbs.truncate(limbs.len() - 1) }
+}
+
+/// Whole-number division (Knuth's algorithm D). `b` isn't zero.
+priv fn div_limbs(move a: Vec<u64>, move b: Vec<u64>) -> Vec<u64> {
+    drop_high_zeros(mut b)
+    let n = b.len()
+    if n == 1 {
+        let rem: u64 = 0
+        let i = a.len()
+        while i > 0 {
+            i -= 1
+            let t = rem * LIMB + a[i]
+            a[i] = t / b[0]
+            rem = t % b[0]
+        }
+        return a
+    }
+    if a.len() < n { return Vec.new() }
+    let shift = LIMB / (b[n - 1] + 1)
+    scale_limbs(mut a, shift)
+    scale_limbs(mut b, shift)
+    let steps = a.len() - n
+    let out = Vec.filled(steps, 0)
+    let j = steps
+    while j > 0 {
+        j -= 1
+        let top = a[j + n] * LIMB + a[j + n - 1]
+        let q = top / b[n - 1]
+        let r = top % b[n - 1]
+        while q >= LIMB || q * b[n - 2] > r * LIMB + a[j + n - 2] {
+            q -= 1
+            r += b[n - 1]
+            if r >= LIMB { break }
+        }
+        let borrow: u64 = 0
+        for i in 0..n {
+            let take = q * b[i] + borrow
+            borrow = take / LIMB
+            let low = take % LIMB
+            if a[i + j] < low {
+                a[i + j] += LIMB - low
+                borrow += 1
+            } else {
+                a[i + j] -= low
+            }
+        }
+        if a[j + n] < borrow {
+            q -= 1
+            let carry: u64 = 0
+            for i in 0..n {
+                let t = a[i + j] + b[i] + carry
+                carry = t / LIMB
+                a[i + j] = t % LIMB
+            }
+        }
+        a[j + n] = 0
+        out[j] = q
+    }
+    out
+}
+
+/// Multiplies by `by`. The dividend gets a spare limb on top; the divisor's stays zero and is dropped.
+priv fn scale_limbs(mut limbs: Vec<u64>, by: u64) {
+    let carry: u64 = 0
+    for i in 0..limbs.len() {
+        let t = limbs[i] * by + carry
+        carry = t / LIMB
+        limbs[i] = t % LIMB
+    }
+    limbs.push(carry)
+}
+
+pub fn Numeric.div(a: Numeric, b: Numeric) -> Numeric fails { Error } {
+    if a.is_nan() || b.is_nan() { return Numeric.nan() }
+    if !a.is_finite() {
+        if !b.is_finite() { return Numeric.nan() }
+        if b.is_zero() { fail .DivideByZero }
+        return infinity_of(a.sign() * b.sign())
+    }
+    if !b.is_finite() { return Numeric.zero() }
+    if b.is_zero() { fail .DivideByZero }
+    within_limits(quotient(a, b, div_scale(a, b), true))?
+}
+
+/// The remainder, with the sign of `a`.
+pub fn Numeric.rem(a: Numeric, b: Numeric) -> Numeric fails { Error } {
+    if a.is_nan() || b.is_nan() { return Numeric.nan() }
+    if b.is_zero() { fail .DivideByZero }
+    if !a.is_finite() { return Numeric.nan() }
+    if !b.is_finite() { return a.clone() }
+    let whole = quotient(a, b, 0, false)
+    within_limits(sum(a, product(b, whole), true))?
+}
+
+// ---- other number types ----
+
+/// Rounded half away from zero to a whole number, or `.None` when `i64` can't hold it.
+priv fn numeric_to_i64(n: Numeric) -> Option<i64> {
+    let r = n.clone().round_at(0)
+    if r.weight > 4 { return .None }
+    // Built below zero, where `i64` reaches one further.
+    let value: i64 = 0
+    let power = r.weight
+    while power >= 0 {
+        let next = try { value.checked_mul(BASE.to_i64())?.checked_sub(r.digit(power).to_i64())? } catch {
+            std.Overflow { .. } => return .None
+        }
+        value = next
+        power -= 1
+    }
+    if r.neg { return .Some(value) }
+    if value == std.i64.MIN { .None } else { .Some(-value) }
+}
+
+/// `±coefficient * 10^exponent`, showing just the digits it needs.
+priv fn from_decimal(neg: bool, coefficient: u64, exponent: i64) -> Numeric {
+    if coefficient == 0 { return Numeric.zero() }
+    let part = exponent.rem_floor(DIGIT_LEN)
+    let c = coefficient
+    let digits: Vec<u16> = Vec.new()
+    // The lowest group takes the digits that don't fill four.
+    let room = pow10(DIGIT_LEN - part)
+    digits.push((c % room * pow10(part)).to_u16())
+    c /= room
+    while c != 0 {
+        digits.push((c % BASE).to_u16())
+        c /= BASE
+    }
+    digits.reverse()
+    let weight = exponent.div_floor(DIGIT_LEN) + digits.len().to_i64() - 1
+    normal(neg, weight, std.num.max(-exponent, 0), move digits)
+}

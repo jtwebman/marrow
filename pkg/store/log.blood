@@ -1,0 +1,425 @@
+namespace store
+
+pub const MAX_RECORD: u64 = 65536
+
+/// The log, shared by every thread. Adding a record only copies it to memory; the `LogWriter` writes and flushes.
+pub linear struct Log {
+    priv fd: std.os.Fd
+    pub database: u64
+    pub epoch: u64
+    priv tail: std.sync.Mutex<Tail>
+    /// Everything before this is on disk for good.
+    priv flushed: std.sync.Atomic<u64>
+}
+
+/// Records that aren't on disk yet. `batch` is the one being filled: empty, or room for its header, then records.
+priv struct Tail {
+    priv end: u64
+    priv start: u64
+    priv batch: Vec<u8>
+    priv sealed: Vec<Sealed>
+    priv waiting: u64
+}
+
+priv struct Sealed { priv lsn: u64, priv prev_end: u64, priv bytes: Vec<u8> }
+
+/// The log thread's side: the only thing that writes to the log file.
+pub struct LogWriter {
+    priv held: Vec<Held>
+    priv free: Vec<u64>
+    /// How many regions the file has.
+    priv places: u64
+    /// The region being filled and where it is.
+    priv number: u64
+    priv place: u64
+    priv last_sum: u64
+    priv stopped: bool
+}
+
+/// A region something may still need: replay does, until it starts at or after `until`.
+@derive(Copy)
+priv struct Held { priv place: u64, priv until: u64 }
+
+/// Where replay starts, as the checkpoint says.
+@derive(Copy, Eq, Show)
+pub struct LogStart { pub from: u64, pub epoch: u64 }
+
+pub linear struct OpenLog { pub log: Log, pub writer: LogWriter, pub replay: Replay }
+
+// ---- adding records ----
+
+/// Adds a record and returns its LSN. It's safe once `flushed()` is past that.
+pub fn Log.append(l: Log, record: [u8]) -> u64 requires record.len() > 0 && record.len() <= MAX_RECORD {
+    l.tail.with { mut t => add_record(mut t, record) }
+}
+
+/// No record added from now on gets an LSN below this.
+pub fn Log.end(l: Log) -> u64 { l.tail.with { mut t => if t.batch.is_empty() { t.end } else { t.start + t.batch.len() } } }
+
+/// Ends the batch being filled, so replay can start at the LSN returned. Everything added so far is before it.
+pub fn Log.cut(l: Log) -> u64 {
+    l.tail.with { mut t =>
+        seal(mut t)
+        t.end
+    }
+}
+
+pub fn Log.flushed(l: Log) -> u64 { l.flushed.load(.Acquire) }
+
+/// How many bytes wait to be written. Callers hold back new work when this grows too big.
+pub fn Log.waiting(l: Log) -> u64 { l.tail.with { mut t => t.waiting + t.batch.len() } }
+
+priv fn add_record(mut t: Tail, record: [u8]) -> u64 {
+    let need = 4 + record.len()
+    if !t.batch.is_empty() {
+        let len = t.batch.len() + need
+        if len > MAX_BATCH || next_sector(t.start + len) > data_end(region_of(t.start)) { seal(mut t) }
+    }
+    if t.batch.is_empty() {
+        let number = region_of(t.end)
+        t.start = if next_sector(t.end + BATCH_HEAD + need) > data_end(number) { data_start(number + 1) } else { t.end }
+        t.batch = Vec.zeroed_u8(BATCH_HEAD)
+    }
+    let lsn = t.start + t.batch.len()
+    t.batch.push_u32_le(record.len().to_u32())
+    t.batch.push_bytes(record)
+    lsn
+}
+
+priv fn seal(mut t: Tail) {
+    if t.batch.is_empty() { return }
+    let bytes = std.mem.take(mut t.batch)
+    let prev_end = t.end
+    t.waiting += bytes.len()
+    t.end = next_sector(t.start + bytes.len())
+    t.sealed.push(Sealed { lsn: t.start, prev_end, bytes })
+}
+
+// ---- writing ----
+
+/// Writes and flushes everything added so far, and returns the new `flushed()`. If it fails, the database must stop
+/// taking writes: what's on disk is unknown until it's reopened.
+pub fn LogWriter.flush(mut w: LogWriter, l: Log) -> u64 needs { std.sys.Fs } fails { Error } {
+    if w.stopped { fail .WritesStopped }
+    let batches: Vec<Sealed> = []
+    let end = l.tail.with { mut t =>
+        seal(mut t)
+        t.waiting = 0
+        batches = std.mem.take(mut t.sealed)
+        t.end
+    }
+    if batches.is_empty() { return end }
+    w.stopped = true
+    let flushed = l.flushed()
+    for b in batches {
+        let number = region_of(b.lsn)
+        if number != w.number {
+            w.next_region(number)
+            write_region_heads(l.fd, w.place, RegionHead { number, epoch: l.epoch, start: .None }, l.database)?
+        }
+        w.write_batch(l.fd, l.database, b.bytes, BatchHead {
+            lsn: b.lsn, epoch: l.epoch, prev_end: b.prev_end, prev_sum: w.last_sum, flushed, len: b.bytes.len(), is_copy: false
+        })?
+    }
+    io("flush the log", try std.sys.Fs.sync(l.fd, .Stable))?
+    l.flushed.store(end, .Release)
+    w.stopped = false
+    end
+}
+
+/// Lets go of regions before `from`. Call it only once a checkpoint that starts there is safely on disk (R7).
+pub fn LogWriter.release(mut w: LogWriter, from: u64) {
+    let kept: Vec<Held> = []
+    for h in w.held { if h.until > from { kept.push(h) } else { w.free.push(h.place) } }
+    w.held = kept
+}
+
+priv fn LogWriter.next_region(mut w: LogWriter, number: u64) {
+    w.number = number
+    if w.free.is_empty() {
+        w.free.push(w.places)
+        w.places += 1
+    }
+    w.place = w.free.pop() ?? 0
+    w.held.push(Held { place: w.place, until: data_end(number) + 1 })
+}
+
+priv fn write_region_heads(fd: std.os.Fd, place: u64, head: RegionHead, database: u64) needs { std.sys.Fs } fails { Error } {
+    let bytes = head.encode(database)
+    let _ = io("write the log", try std.sys.Fs.write_at(fd, place * REGION, bytes))?
+    let _ = io("write the log", try std.sys.Fs.write_at(fd, place * REGION + REGION - SECTOR, bytes))?
+}
+
+priv fn LogWriter.write_batch(mut w: LogWriter, fd: std.os.Fd, database: u64, records: Vec<u8>, head: BatchHead) needs { std.sys.Fs } fails { Error } {
+    let bytes: Vec<u8> = Vec.zeroed_u8(next_sector(records.len()))
+    bytes.copy_from_slice(0, records, 0, records.len())
+    let whole = bytes.slice_mut(0, bytes.len())
+    w.last_sum = seal_batch(mut whole, head, database)
+    let _ = io("write the log", try std.sys.Fs.write_at(fd, w.place * REGION + head.lsn % REGION, bytes))?
+}
+
+pub fn Log.close(move l: Log) needs { std.sys.Fs } {
+    let Log { fd, database: _, epoch: _, tail, flushed: _ } = move l
+    let _ = std.sync.Mutex.into_inner(move tail)
+    std.sys.close_quiet(move fd)
+}
+
+// ---- reading ----
+
+@derive(Copy)
+priv struct Region { priv place: u64, priv head: RegionHead }
+
+/// LSNs from `from` to `to` are read from the regions of `epoch`.
+@derive(Copy)
+priv struct Segment { priv from: u64, priv to: u64, priv epoch: u64 }
+
+/// Reads the log's batches in order. Stops at the first one that isn't whole or doesn't follow the one before.
+pub struct Replay {
+    priv regions: Vec<Region>
+    priv segments: Vec<Segment>
+    priv segment: u64
+    priv at: u64
+    /// The last batch's checksum. Not known before the first batch.
+    priv sum: Option<u64>
+    priv stop: u64
+    priv batch: std.bytes.Bytes
+    /// Where in `batch` the next record starts, and the batch's LSN.
+    priv record: u64
+    priv lsn: u64
+}
+
+priv fn Replay.place_of(r: Replay, number: u64, epoch: u64) -> Option<u64> {
+    for x in r.regions { if x.head.number == number && x.head.epoch == epoch { return .Some(x.place) } }
+    .None
+}
+
+priv fn Replay.next_batch(mut r: Replay, fd: std.os.Fd, database: u64) -> Option<BatchHead> needs { std.sys.Fs } fails { Error } {
+    while r.segment + 1 < r.segments.len() && r.at == r.segments[r.segment].to { r.segment += 1 }
+    if r.at >= r.stop { return .None }
+    let s = r.segments[r.segment]
+    // A batch that doesn't fit in what's left of a region starts the next one.
+    for lsn in [r.at, data_start(region_of(r.at) + 1)] {
+        let end = data_end(region_of(lsn))
+        if lsn + BATCH_HEAD > end { continue }
+        let .Some(place) = r.place_of(region_of(lsn), s.epoch) else { continue }
+        let at = place * REGION + lsn % REGION
+        r.batch.clear()
+        let _ = io("read the log", try std.sys.Fs.read_at(fd, at, SECTOR, mut r.batch))?
+        if r.batch.len() < SECTOR { continue }
+        let len = std.num.min(std.bytes.load_u64_le(r.batch, 56), end - lsn)
+        if len > SECTOR { let _ = io("read the log", try std.sys.Fs.read_at(fd, at + SECTOR, len - SECTOR, mut r.batch))? }
+        let .Some(h) = read_batch(r.batch, database) else { continue }
+        let follows = h.lsn == lsn && h.epoch == s.epoch && h.prev_end == r.at && (r.sum ?? h.prev_sum) == h.prev_sum
+        if !follows || h.end() > end || h.end() > s.to { continue }
+        r.at = h.end()
+        r.sum = .Some(batch_sum(r.batch))
+        r.record = BATCH_HEAD
+        r.batch.truncate(h.len)
+        return .Some(h)
+    }
+    .None
+}
+
+/// Reads the next record into `into` and returns its LSN, or `.None` at the end of the log.
+pub fn Replay.next(mut r: Replay, l: Log, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    loop {
+        if next_record(r.batch, r.record) is .Some((from, to)) {
+            into.clear()
+            into.push_bytes(r.batch.view_of()[from..to])
+            r.record = to
+            return .Some(r.lsn + from - 4)
+        }
+        match r.next_batch(l.fd, l.database)? {
+            .Some(h) => r.lsn = h.lsn
+            .None => return .None
+        }
+    }
+}
+
+// ---- opening ----
+
+/// Makes a new, empty log.
+pub fn create_log(path: str, database: u64, random: u32) -> OpenLog needs { std.sys.Fs } fails { Error } {
+    let fd = io("create the log", try std.sys.Fs.open(path, .ReadWriteCreate))?
+    errdefer std.sys.close_quiet(move fd)
+    io("empty the log", try std.sys.Fs.truncate(fd, 0))?
+    let epoch = (1u64 << 32) | random.to_u64()
+    let head = RegionHead { number: 0, epoch, start: .Some(EpochStart { from: FIRST_LSN, copied_to: FIRST_LSN }) }
+    write_region_heads(fd, 0, head, database)?
+    io("flush the log", try std.sys.Fs.sync(fd, .Stable))?
+    sync_folder_of(path)?
+    let writer = LogWriter {
+        held: [Held { place: 0, until: data_end(0) + 1 }], free: [], places: 1, number: 0, place: 0, last_sum: 0, stopped: false
+    }
+    let replay = new_replay([Region { place: 0, head }], [Segment { from: FIRST_LSN, to: std.u64.MAX, epoch }], FIRST_LSN)
+    OpenLog { log: new_log(move fd, database, epoch, FIRST_LSN), writer, replay }
+}
+
+priv fn new_log(move fd: std.os.Fd, database: u64, epoch: u64, end: u64) -> Log {
+    let tail = Tail { end, start: end, batch: [], sealed: [], waiting: 0 }
+    Log { fd: move fd, database, epoch, tail: std.sync.Mutex.new<Tail>(move tail), flushed: std.sync.Atomic.new<u64>(end) }
+}
+
+priv fn new_replay(move regions: Vec<Region>, move segments: Vec<Segment>, stop: u64) -> Replay {
+    Replay { at: segments[0].from, regions, segments, segment: 0, sum: .None, stop, batch: std.bytes.Bytes.new(), record: 0, lsn: 0 }
+}
+
+/// What the log on disk holds. `proven` is as far as it proves was flushed, and `from` is the reader's place there.
+priv struct Survey {
+    priv replay: Replay
+    priv places: u64
+    priv end: u64
+    priv last_sum: u64
+    priv proven: u64
+    priv top_epoch: u64
+    /// The reader's segment, position and checksum at every batch from `proven` on.
+    priv marks: Vec<(u64, u64, Option<u64>)>
+}
+
+/// Opens the log, checks it, and starts a new epoch, so that nothing left over can ever join it (R9 to R11).
+pub fn open_log(path: str, database: u64, start: LogStart, random: u32) -> OpenLog needs { std.sys.Fs } fails { Error } {
+    if !io("look for the log", try std.sys.Fs.exists(path))? { fail .LogMissing }
+    let fd = io("open the log", try std.sys.Fs.open(path, .ReadWrite))?
+    errdefer std.sys.close_quiet(move fd)
+    let s = survey(fd, database, start)?
+    let epoch = (((s.top_epoch >> 32) + 1) << 32) | random.to_u64()
+    let old = s.replay.segments
+    let w = LogWriter { held: [], free: [], places: s.places, number: std.u64.MAX, place: 0, last_sum: 0, stopped: false }
+    let replaced: Vec<u64> = []
+    for place in 0..s.places {
+        let until: u64 = 0
+        let needed = false
+        for x in s.replay.regions {
+            for g in old {
+                if x.place != place || x.head.epoch != g.epoch { continue }
+                let number = x.head.number
+                if number < region_of(g.from) || data_start(number) >= g.to { continue }
+                needed = true
+                until = std.num.max(until, std.num.min(data_end(number) + 1, std.num.min(g.to, s.proven)))
+            }
+        }
+        if !needed { w.free.push(place) } else if until > start.from { w.held.push(Held { place, until }) } else { replaced.push(place) }
+    }
+    let opened = copy_unproven(fd, database, mut s, mut w, epoch)?
+    // Only now does nothing need the batches that were copied.
+    for place in replaced { w.free.push(place) }
+    let segments: Vec<Segment> = []
+    for g in old { if g.from < s.proven { segments.push(Segment { from: g.from, to: std.num.min(g.to, s.proven), epoch: g.epoch }) } }
+    segments.push(Segment { from: s.proven, to: std.u64.MAX, epoch })
+    for r in s.replay.regions { opened.push(r) }
+    OpenLog { log: new_log(move fd, database, epoch, s.end), writer: w, replay: new_replay(opened, segments, s.end) }
+}
+
+/// Copies every batch that might not really be on disk to the new epoch, flushes, and only then starts the epoch
+/// and flushes again (R11). Returns the new regions.
+priv fn copy_unproven(fd: std.os.Fd, database: u64, mut s: Survey, mut w: LogWriter, epoch: u64) -> Vec<Region> needs { std.sys.Fs } fails { Error } {
+    let first = region_of(s.proven)
+    let regions: Vec<Region> = []
+    w.next_region(first)
+    let head = RegionHead { number: first, epoch, start: .Some(EpochStart { from: s.proven, copied_to: s.end }) }
+    regions.push(Region { place: w.place, head })
+    let first_place = w.place
+    let (segment, at, sum) = s.marks[0]
+    s.replay.segment = segment
+    s.replay.at = at
+    s.replay.sum = sum
+    w.last_sum = sum ?? 0
+    while s.replay.at < s.end {
+        let .Some(h) = s.replay.next_batch(fd, database)? else { fail .LogDamaged { at: s.replay.at } }
+        let number = region_of(h.lsn)
+        if number != w.number {
+            w.next_region(number)
+            let next = RegionHead { number, epoch, start: .None }
+            write_region_heads(fd, w.place, next, database)?
+            regions.push(Region { place: w.place, head: next })
+        }
+        let records = s.replay.batch.view_of().to_vec()
+        w.write_batch(fd, database, records, BatchHead { epoch, prev_sum: w.last_sum, flushed: s.proven, is_copy: true, ..h })?
+    }
+    if s.end > s.proven { io("flush the log", try std.sys.Fs.sync(fd, .Stable))? }
+    write_region_heads(fd, first_place, head, database)?
+    io("flush the log", try std.sys.Fs.sync(fd, .Stable))?
+    regions
+}
+
+/// Reads the whole log. Fails if it proves that more was flushed than can be read (R9).
+priv fn survey(fd: std.os.Fd, database: u64, start: LogStart) -> Survey needs { std.sys.Fs } fails { Error } {
+    let size = io("measure the log", try std.sys.Fs.size(fd))?
+    let places = (size + REGION - 1) / REGION
+    let regions: Vec<Region> = []
+    let top_epoch = start.epoch
+    for place in 0..places {
+        let best: Option<RegionHead> = .None
+        for at in [place * REGION, place * REGION + REGION - SECTOR] {
+            let b = std.bytes.Bytes.new()
+            let _ = io("read the log", try std.sys.Fs.read_at(fd, at, SECTOR, mut b))?
+            let .Some(h) = RegionHead.decode(b, database) else { continue }
+            // They differ if a crash cut short the region's reuse. Nothing needed the old one any more.
+            if best is .Some(o) && (o.epoch, o.number) >= (h.epoch, h.number) { continue }
+            best = .Some(h)
+        }
+        if best is .Some(head) {
+            regions.push(Region { place, head })
+            top_epoch = std.num.max(top_epoch, head.epoch)
+        }
+    }
+    let segments = segments_of(regions, start)
+    let newest = segments[segments.len() - 1]
+    let replay = new_replay(regions.clone(), segments.clone(), std.u64.MAX)
+    if replay.place_of(region_of(start.from), segments[0].epoch).is_none() { fail .LogMissing }
+
+    let proven = start.from
+    let marks: Vec<(u64, u64, Option<u64>)> = [(0, start.from, .None)]
+    let claimed = start.from
+    while replay.next_batch(fd, database)? is .Some(h) {
+        marks.push((replay.segment, replay.at, replay.sum))
+        if !h.is_copy && h.flushed > proven {
+            claimed = h.flushed
+            proven = h.flushed
+            let kept: Vec<(u64, u64, Option<u64>)> = []
+            for m in marks { if m.1 >= proven { kept.push(m) } }
+            marks = kept
+        }
+    }
+    let end = replay.at
+    for r in regions {
+        if r.head.epoch == newest.epoch && r.head.start is .Some(s) { claimed = std.num.max(claimed, s.copied_to) }
+    }
+    if claimed > end || replay.segment + 1 < segments.len() && end < newest.from { fail .LogDamaged { at: end } }
+    if marks.is_empty() || marks[0].1 != proven { fail .LogDamaged { at: proven } }
+
+    // Batches past a damaged spot can't be reached any more, but they still say what was flushed.
+    for place in 0..places {
+        let b = std.bytes.Bytes.new()
+        let _ = io("read the log", try std.sys.Fs.read_at(fd, place * REGION, REGION, mut b))?
+        for i in 0..b.len() / SECTOR {
+            let .Some(h) = read_batch(b.view_of()[i * SECTOR..], database) else { continue }
+            top_epoch = std.num.max(top_epoch, h.epoch)
+            if h.is_copy { continue }
+            if h.epoch > newest.epoch || h.epoch == newest.epoch && h.flushed > end { fail .LogDamaged { at: end } }
+        }
+    }
+    Survey { last_sum: replay.sum ?? 0, replay, places, end, proven, top_epoch, marks }
+}
+
+/// Which epoch each part of the log is read from: a newer epoch replaces older ones from where it starts.
+priv fn segments_of(regions: [Region], start: LogStart) -> Vec<Segment> {
+    let starts: Vec<Segment> = [Segment { from: start.from, to: std.u64.MAX, epoch: start.epoch }]
+    for r in regions {
+        if r.head.epoch > start.epoch && r.head.start is .Some(s) && s.from >= start.from {
+            starts.push(Segment { from: s.from, to: std.u64.MAX, epoch: r.head.epoch })
+        }
+    }
+    starts.sort_by({ a, b => a.epoch.cmp(b.epoch) })
+    let kept: Vec<Segment> = []
+    let limit: u64 = std.u64.MAX
+    for back in 0..starts.len() {
+        let s = starts[starts.len() - 1 - back]
+        if s.from < limit {
+            kept.push(Segment { from: s.from, to: limit, epoch: s.epoch })
+            limit = s.from
+        }
+    }
+    kept.reverse()
+    kept
+}

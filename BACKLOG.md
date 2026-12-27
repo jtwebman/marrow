@@ -7,7 +7,8 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 - The workspace builds and tests on Windows and Linux. The speed ceiling is measured and the threading design is chosen (`docs/speed.md`, `plan.md`).
 - The storage design is written (`docs/storage.md`).
 - The design is proved at small sizes by three models, and the crash harness is ready.
-- In progress: S2-4, with S3-1a and S3-2 side by side.
+- The database file, free space and page cache work.
+- In progress: S2-5a, with S3-1a and S3-2 side by side.
 
 ## Questions for the user
 None right now.
@@ -48,7 +49,7 @@ None right now.
 
 ### S2-2 Model-check the design
 - status: done
-- note: three models in `pkg/store/*_model_tests.blood` (checkpoint, log, undo and readers). They found three real holes in the design, now fixed in `docs/storage.md`. Splits, backups and a full disk aren't modelled.
+- note: three models in `pkg/model` (checkpoint, log, undo and readers). They found three real holes in the design, now fixed in `docs/storage.md`. Splits, backups and a full disk aren't modelled.
 - deps: S2-1
 - do: model writes, commits, checkpoints, WAL reuse, crashes and recovery with `verify.spec`. SQLite's 2010 to 2026 corruption bug was a checkpoint racing a write, so cover that exactly. Rules to break one at a time: R2 to R11 and R17 to R19 in `docs/storage.md`.
 - done when: the model is `.Proved` at a useful size, and deliberately broken versions are caught.
@@ -61,20 +62,28 @@ None right now.
 - done when: everything it adds has tests, flushed data always survives a crash, the harness catches a deliberately broken toy store for each kind of fault, and any failure can be replayed from its seed.
 
 ### S2-4 File and pages
-- status: doing
+- status: done
+- note: `page.blood` and `header.blood` (formats), `file.blood` (create, open, lock, checkpoint headers), `slots.blood` (free space), `cache.blood` (shared page cache). Lock frames through a slice, as the comment on `Cache.seek` shows. The page map itself isn't written yet: it's part of S2-5b.
 - deps: S2-2, S2-3
 - do: create, open and lock the file; headers, page read and write, checksums, free pages, and a page cache inside the memory budget.
 - done when: damaged pages and headers are always reported and never trusted, and opening random bytes never traps (fuzzed).
 
-### S2-5 B+tree
-- status: todo
-- deps: S2-4
-- do: insert, replace, delete, look up and scan both ways; large values in overflow pages; new page copies after each checkpoint.
+### S2-5a Inside a tree page
+- status: doing
+- deps: S2-2
+- do: `pkg/store/node.blood`, on plain bytes with no files: sorted cells with fences, search, insert, replace, delete, split, merge and a full check of a page's structure.
+- done when: long random runs match a simple in-memory model, and no page bytes can make it trap (fuzzed).
+
+### S2-5b B+tree
+- status: doing
+- deps: S2-4, S2-5a
+- do: the page map (a radix tree of map pages kept in the cache); insert, replace, delete, look up and scan both ways; large values in overflow pages; new page copies after each checkpoint.
 - done when: long random runs match a simple in-memory model, including reopening the file.
 
 ### S2-6 WAL, group commit and recovery
 - status: todo
-- deps: S2-5
+- note: the log file itself is written (`log_format.blood`, `log.blood`): adding records from any thread, one flush for many, reading back, new epochs, and letting regions go. Left: record contents, replay onto pages, tying it to checkpoints, undo.
+- deps: S2-5b
 - do: checksummed records, one flush for many commits, checkpoints, and recovery on every open. After a failed flush, stop accepting writes.
 - done when: crashing at every single write in long random runs keeps every confirmed commit and shows no half-finished one.
 
@@ -99,7 +108,8 @@ None right now.
 ## Step 3: first SQL
 
 ### S3-1a Values
-- status: doing
+- status: done
+- note: `pkg/types`. About 926,000 random and edge-case questions matched stock (`scripts/types-diff.sh SEED COUNT`), and 5,391 saved answers run with the normal tests. Call `op_type` before running a query, because `arith` gives null as soon as one side is null. Refused with `0A000` for now: `interval`, and zones whose rules change, such as `America/New_York`.
 - deps: S0-1
 - do: `pkg/types` (no caps): bool, int2, int4, int8, float8, numeric, text, varchar, timestamp, timestamptz and uuid. Postgres text and binary input and output, comparison, a sortable key form, and the arithmetic and casts step 3 needs.
 - done when: values, messages and error codes match stock Postgres on random and edge-case input, key order matches SQL order, and fuzzed input never traps.
@@ -193,7 +203,7 @@ None right now.
 ## Later
 - **S6 Wider SQL:** serializable, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, `RETURNING`, JSONB, arrays, dates, the system tables ORMs and `\d` read, and password login.
 - **S7 Moving in:** `marrow import postgres://...`.
-- **Linux on ARM:** build and test in an ARM container (the Mac has Docker), before any claim that it works there.
+- **Linux on ARM:** build and test in an ARM container (the Mac has Docker), before any claim that it works there. Then a 64-bit Raspberry Pi: a Pi 5 should run the normal build, a Pi 3 or 4 needs `BLOOD_CPU=generic`, and SD cards are a hard test of flushing. 32-bit boards are out, because Blood doesn't support them.
 - **Connection race:** before claiming more than "far more than stock Postgres", hold idle connections in 1 GB on other SQL databases and on Postgres behind PgBouncer, measured the same way.
 - **S8 Testers:** downloads, a "what works" page, a one-command bug report and long comparison runs.
 - **Ideas:** time travel, backups of only what changed, page compression and grouped writes, automatic restart, and one crash per query once [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113) lands.

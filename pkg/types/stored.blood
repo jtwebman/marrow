@@ -1,0 +1,100 @@
+/// The bytes of a value inside a row, lowest byte first. The row keeps the length, and which columns are null.
+namespace types
+
+priv const SHORT: u64 = 0x8000
+priv const SHORT_NEGATIVE: u64 = 0x2000
+
+/// Appends the stored form: `Type.fixed_size` bytes, or a varying number for text and numeric.
+pub fn Value.push_stored(v: Value, mut out: Vec<u8>) {
+    match v {
+        .Null => {}
+        .Bool(b) => out.push_byte(if b { 1 } else { 0 })
+        .Int2(x) => out.push_u16_le(x.to_u16())
+        .Int4(x) => out.push_u32_le(x.to_u32())
+        .Int8(x) | .Timestamp(x) | .Timestamptz(x) => out.push_u64_le(x.to_u64())
+        .Float8(x) => out.push_u64_le(x.to_bits())
+        .Numeric(n) => push_numeric_stored(mut out, n)
+        .Text(s) => out.push_str(s)
+        .Uuid(u) => {
+            out.push_u64_be(u.hi)
+            out.push_u64_be(u.lo)
+        }
+    }
+}
+
+/// Reads a value back from exactly its own bytes. Damaged bytes fail with `Error.Damaged`.
+pub fn Value.from_stored(t: Type, bytes: [u8]) -> Value fails { Error } {
+    if t.fixed_size() is .Some(size) && bytes.len() != size { fail .Damaged { of: t } }
+    match t {
+        .Bool => if bytes[0] > 1 { fail .Damaged { of: t } } else { .Bool(bytes[0] == 1) }
+        .Int2 => .Int2(std.bytes.load_i16_le(bytes, 0))
+        .Int4 => .Int4(std.bytes.load_i32_le(bytes, 0))
+        .Int8 => .Int8(std.bytes.load_i64_le(bytes, 0))
+        .Float8 => .Float8(std.f64.from_bits(std.bytes.load_u64_le(bytes, 0)))
+        .Timestamp => .Timestamp(stored_time(std.bytes.load_i64_le(bytes, 0), t)?)
+        .Timestamptz => .Timestamptz(stored_time(std.bytes.load_i64_le(bytes, 0), t)?)
+        .Numeric => .Numeric(numeric_from_stored(bytes)?)
+        .Text | .Varchar => .Text(stored_text(bytes, t)?)
+        .Uuid => .Uuid(Uuid { hi: std.bytes.load_u64_be(bytes, 0), lo: std.bytes.load_u64_be(bytes, 8) })
+    }
+}
+
+priv fn stored_time(t: i64, of: Type) -> i64 fails { Error } {
+    // Rounding to a column's precision can reach the end itself.
+    if is_infinite(t) || (t >= MIN_TIMESTAMP && t <= END_TIMESTAMP) { t } else { fail .Damaged { of } }
+}
+
+priv fn stored_text(bytes: [u8], of: Type) -> str fails { Error } {
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail .Damaged { of } }
+}
+
+/// Two bytes of sign, scale and weight when they're small, else four; then two per digit. `12.34` takes 6 bytes.
+/// The short header is 1 0 sign, scale (6 bits), weight + 64 (7 bits).
+priv fn push_numeric_stored(mut out: Vec<u8>, n: Numeric) {
+    if !n.is_finite() {
+        out.push_u16_le(sign_word(n))
+        return
+    }
+    if n.scale < 64 && n.weight >= -64 && n.weight < 64 {
+        let sign = if n.neg { SHORT_NEGATIVE } else { 0 }
+        out.push_u16_le((SHORT | sign | (n.scale.to_u64() << 7) | (n.weight + 64).to_u64()).to_u16())
+    } else {
+        out.push_u16_le((sign_word(n).to_u64() | n.scale.to_u64()).to_u16())
+        out.push_u16_le(n.weight.to_u16())
+    }
+    for i in 0..n.digits.len() { out.push_u16_le(n.digits[i]) }
+}
+
+priv fn numeric_from_stored(bytes: [u8]) -> Numeric fails { Error } {
+    let len = bytes.len()
+    if len < 2 || len % 2 != 0 { fail .Damaged { of: .Numeric } }
+    let head = std.bytes.load_u16_le(bytes, 0).to_u64()
+    if head >= NAN_SIGN {
+        if len != 2 { fail .Damaged { of: .Numeric } }
+        return match head {
+            0xc000 => Numeric.nan()
+            0xd000 => Numeric.infinity()
+            0xf000 => Numeric.neg_infinity()
+            _ => fail .Damaged { of: .Numeric }
+        }
+    }
+    let short = head & SHORT != 0
+    if !short && len < 4 { fail .Damaged { of: .Numeric } }
+    let digits: Vec<u16> = Vec.with_capacity(len / 2)
+    let i: u64 = if short { 2 } else { 4 }
+    while i < len {
+        let d = std.bytes.load_u16_le(bytes, i)
+        if d.to_u64() >= BASE { fail .Damaged { of: .Numeric } }
+        digits.push(d)
+        i += 2
+    }
+    let n = if short {
+        let scale = (head >> 7) & 63
+        Numeric { kind: .Finite, neg: head & SHORT_NEGATIVE != 0, weight: (head & 127).to_i64() - 64, scale: scale.to_i64(), digits }
+    } else {
+        let weight = std.bytes.load_i16_le(bytes, 2).to_i64()
+        Numeric { kind: .Finite, neg: head & NEGATIVE != 0, weight, scale: (head & 0x3fff).to_i64(), digits }
+    }
+    if !is_sound(n) || (n.digits.is_empty() && (n.neg || n.weight != 0)) { fail .Damaged { of: .Numeric } }
+    n
+}

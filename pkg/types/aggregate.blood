@@ -1,0 +1,236 @@
+namespace types
+
+@derive(Copy, Eq)
+pub enum AggregateKind {
+    /// `count(x)`: values that aren't null.
+    Count
+    /// `count(*)`: every row.
+    CountRows
+    Sum
+    Avg
+    Min
+    Max
+}
+
+pub fn AggregateKind.name(k: AggregateKind) -> str {
+    match k { .Count | .CountRows => "count", .Sum => "sum", .Avg => "avg", .Min => "min", .Max => "max" }
+}
+
+/// The type an aggregate over a column gives, or the error Postgres gives when there's no such function.
+pub fn aggregate_type(kind: AggregateKind, of: Type) -> Type fails { Error } {
+    match kind {
+        .Count | .CountRows => return .Int8
+        .Min | .Max => match of {
+            .Bool | .Uuid => {}
+            .Varchar => return .Text
+            _ => return of
+        }
+        .Sum => match of {
+            .Int2 | .Int4 => return .Int8
+            .Int8 | .Numeric => return .Numeric
+            .Float8 => return .Float8
+            _ => {}
+        }
+        .Avg => match of {
+            .Int2 | .Int4 | .Int8 | .Numeric => return .Numeric
+            .Float8 => return .Float8
+            _ => {}
+        }
+    }
+    fail .NoFunction { name: kind.name(), of }
+}
+
+/// Which of an aggregate's fields it works with.
+@derive(Copy, Eq)
+priv enum How { Count, Best, Whole, Float, Exact }
+
+/// A running aggregate over one column.
+pub struct Aggregate {
+    priv kind: AggregateKind
+    priv how: How
+    priv result: Type
+    priv count: i64
+    priv best: Value
+    /// A 128-bit sum in two halves.
+    priv low: u64
+    priv high: u64
+    priv sum: f64
+    /// The sum of squared distances from the average, which stock watches for overflow.
+    priv squares: f64
+    priv exact: NumericSum
+}
+
+pub fn Aggregate.new(kind: AggregateKind, of: Type) -> Aggregate fails { Error } {
+    let result = aggregate_type(kind, of)?
+    let how: How = match kind {
+        .Count | .CountRows => .Count
+        .Min | .Max => .Best
+        _ => match of { .Float8 => .Float, .Numeric => .Exact, _ => .Whole }
+    }
+    Aggregate { kind, how, result, count: 0, best: .Null, low: 0, high: 0, sum: 0.0, squares: 0.0, exact: NumericSum.new() }
+}
+
+/// Takes in one row's value. Nulls are skipped, except by `count(*)`.
+pub fn Aggregate.add(mut a: Aggregate, v: Value) fails { Error } {
+    if v.is_null() && a.kind != .CountRows { return }
+    a.count += 1
+    match a.how {
+        .Count => {}
+        .Best => {
+            let better = match v.compare(a.best)? {
+                .None => true
+                // Equal values take the newer one, as in Postgres: it shows for 1.0 and 1.00.
+                .Some(c) => if a.kind is .Min { !(c is .Greater) } else { !(c is .Less) }
+            }
+            if better { a.best = v.clone() }
+        }
+        .Whole => {
+            let x = as_i64(v)
+            let (low, carry) = std.u64.carrying_add(a.low, x.to_u64(), false)
+            a.low = low
+            a.high = a.high.wrapping_add(if x < 0 { std.u64.MAX } else { 0 }).wrapping_add(if carry { 1 } else { 0 })
+        }
+        .Float => a.add_float(as_float8(v)?)?
+        .Exact => a.exact.add(as_numeric(v))
+    }
+}
+
+priv fn Aggregate.add_float(mut a: Aggregate, x: f64) fails { Error } {
+    if a.kind is .Sum {
+        a.sum = if a.count == 1 { x } else { float8_op(.Add, a.sum, x)? }
+        return
+    }
+    let old = a.sum
+    a.sum += x
+    if a.count == 1 {
+        if !x.is_finite() { a.squares = std.f64.NAN }
+        return
+    }
+    let n = a.count.to_f64()
+    let gap = x * n - a.sum
+    a.squares += gap * gap / (n * (n - 1.0))
+    if a.sum.is_infinite() || a.squares.is_infinite() {
+        if !old.is_infinite() && !x.is_infinite() { fail .FloatOverflow }
+        a.squares = std.f64.NAN
+    }
+}
+
+/// The answer so far. Every aggregate but `count` gives null when it saw no values.
+pub fn Aggregate.result(a: Aggregate) -> Value fails { Error } {
+    if a.how is .Count { return .Int8(a.count) }
+    if a.count == 0 { return .Null }
+    match a.how {
+        .Count | .Best => a.best.clone()
+        .Float => .Float8(if a.kind is .Avg { a.sum / a.count.to_f64() } else { a.sum })
+        .Exact => .Numeric(averaged(a, a.exact.total()?)?)
+        .Whole => {
+            let total = averaged(a, wide_to_numeric(a.low, a.high))?
+            if a.result is .Numeric { return .Numeric(total) }
+            .Int8(numeric_to_i64(total) ?? fail .Range { of: .Int8 })
+        }
+    }
+}
+
+priv fn averaged(a: Aggregate, move total: Numeric) -> Numeric fails { Error } {
+    if a.kind is .Avg { total.div(Numeric.from_i64(a.count))? } else { total }
+}
+
+/// A signed 128-bit number.
+priv fn wide_to_numeric(low: u64, high: u64) -> Numeric {
+    let neg = high >> 63 != 0
+    let hi = high
+    let lo = low
+    if neg {
+        lo = low.wrapping_neg()
+        hi = (~high).wrapping_add(if lo == 0 { 1 } else { 0 })
+    }
+    // Four digits at a time, dividing 32 bits at a time so nothing overflows.
+    let digits: Vec<u16> = Vec.new()
+    while hi != 0 || lo != 0 {
+        let rem = hi % BASE
+        hi /= BASE
+        let upper = (rem << 32) | (lo >> 32)
+        let lower = ((upper % BASE) << 32) | (lo & 0xffff_ffff)
+        lo = (upper / BASE << 32) | (lower / BASE)
+        digits.push((lower % BASE).to_u16())
+    }
+    digits.reverse()
+    normal(neg, digits.len().to_i64() - 1, 0, move digits)
+}
+
+/// An exact sum of numerics. Digits pile up in 64-bit places and are only carried at the end.
+priv struct NumericSum {
+    places: Vec<i64>
+    /// The power of 10000 the first place counts; the rest go down from it.
+    high: i64
+    scale: i64
+    nan: bool
+    infinity: bool
+    neg_infinity: bool
+}
+
+priv fn NumericSum.new() -> NumericSum {
+    NumericSum { places: Vec.new(), high: 0, scale: 0, nan: false, infinity: false, neg_infinity: false }
+}
+
+priv fn NumericSum.add(mut s: NumericSum, n: Numeric) {
+    match n.kind {
+        .NaN => { s.nan = true; return }
+        .PosInf => { s.infinity = true; return }
+        .NegInf => { s.neg_infinity = true; return }
+        .Finite => {}
+    }
+    s.scale = std.num.max(s.scale, n.scale)
+    if n.digits.is_empty() { return }
+    if s.places.is_empty() { s.high = n.weight }
+    if n.weight > s.high {
+        let wider: Vec<i64> = Vec.filled((n.weight - s.high).to_u64(), 0)
+        for i in 0..s.places.len() { wider.push(s.places[i]) }
+        s.places = move wider
+        s.high = n.weight
+    }
+    let start = (s.high - n.weight).to_u64()
+    while s.places.len() < start + n.digits.len() { s.places.push(0) }
+    for i in 0..n.digits.len() {
+        let d = n.digits[i].to_i64()
+        s.places[start + i] += if n.neg { -d } else { d }
+    }
+}
+
+priv fn NumericSum.total(s: NumericSum) -> Numeric fails { Error } {
+    if s.nan || (s.infinity && s.neg_infinity) { return Numeric.nan() }
+    if s.infinity { return Numeric.infinity() }
+    if s.neg_infinity { return Numeric.neg_infinity() }
+    // The sign is that of the first place left after carrying.
+    let places = s.places.clone()
+    let carry = carry_places(mut places)
+    let neg = carry < 0
+    if neg {
+        places = s.places.clone()
+        for i in 0..places.len() { places[i] = -places[i] }
+        carry = carry_places(mut places)
+    }
+    let digits: Vec<u16> = Vec.new()
+    let above: i64 = 0
+    while carry != 0 {
+        digits.push((carry % BASE.to_i64()).to_u16())
+        carry /= BASE.to_i64()
+        above += 1
+    }
+    digits.reverse()
+    for i in 0..places.len() { digits.push(places[i].to_u16()) }
+    within_limits(normal(neg, s.high + above, s.scale, move digits))?
+}
+
+/// Brings every place into 0..10000 and returns what's left over at the top.
+priv fn carry_places(mut places: Vec<i64>) -> i64 {
+    let carry: i64 = 0
+    let i = places.len()
+    while i > 0 {
+        i -= 1
+        let t = places[i] + carry
+        carry = t.div_floor(BASE.to_i64())
+        places[i] = t.rem_floor(BASE.to_i64())
+    }
+    carry
+}
