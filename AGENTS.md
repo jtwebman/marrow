@@ -85,7 +85,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Methods of a trait can't have `needs`. Pass in what they would ask for, such as the time.
 - `blood check` passes some code that `blood test` refuses (`BorrowedDef`), such as `c.a.step(c.db, mut c.b)` where `db` is a `view`. Keep what changes in a struct of its own and pass the rest as arguments.
 - The simulated network takes any amount at once, so it can't show that a slow client holds memory.
-- Hashing a key that others choose isn't needed for `std.BTreeMap`.
+- `std.BTreeMap` is another way out for keys that clients choose: it doesn't hash them.
 - To handle one failure type of several: `try { .. } catch { expr.Error { .. } => .., e => fail e }`.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
 - **Never start over after a stop** (`docs/queries.md`). Work that needs two pages or old versions, and begins again after fetching each, can go on for ever. Keep your place.
