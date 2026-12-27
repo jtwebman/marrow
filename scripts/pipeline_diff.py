@@ -247,10 +247,12 @@ def reason(a, b, show):
         return y[13:80]
     if x.startswith("E C55006"):
         return "a table that's dropped while a query on it is half read"
-    if y.startswith("E C34000") and (x[:2] in ("n ", "I ") or x.startswith("E C25P02")):
+    if y.startswith("E C34000") and (x[:2] in ("n ", "I ") or x[:8] in ("E C25P02", "E C55000")):
         return "a portal that a failure left behind"
     if x.startswith("E C22") and (y.startswith("E C22023 | Munsupported format code") or y.startswith("E C08P01 | Mbind message has")):
         return "which of two mistakes is told"
+    if x.startswith("E C23505") and y.startswith("E C23505"):
+        return "which of several rows meets another first"
     # Then stock's next statement doesn't see what this one changed, and leaves those rows alone.
     if any(m.startswith("s ") for m in a[:at]) and any("returning" in s for s in show):
         return "a change whose rows were only taken in part"

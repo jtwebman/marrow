@@ -261,7 +261,7 @@ priv fn Client.read(mut c: Client) {
                 let tag = std.text.from_utf8_lossy(body[..body.len() - 1])
                 assert c.has_columns || c.is_prepared || !tag.starts_with("SELECT")
                 c.has_columns = false
-                if c.before > 0 {
+                if c.before > 0 && (tag.starts_with("SELECT") || c.now.rows.len() > c.before) {
                     // It only counts the rows since then.
                     let rest = " ${c.now.rows.len() - c.before}"
                     assert tag.ends_with(rest)
@@ -339,7 +339,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, Leaver, Portals }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, Leaver, Portals, Promises }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -485,6 +485,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Crowd => crowd(f, mut t)?
         .Leaver => leaver(f, mut t)?
         .Portals => portals(f, mut t)?
+        .Promises => promises(f, mut t)?
     }
     t.settle(f)?
     for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind(), 0) }
@@ -765,6 +766,144 @@ priv fn Client.sync(mut c: Client) {
     c.is_prepared = true
 }
 
+/// Binds with one parameter, as text, and asks for all columns in one format.
+priv fn Client.bind_one(mut c: Client, portal: str, name: str, value: str, wanted: u16) {
+    let body = std.bytes.Bytes.new()
+    body.push_str("$portal\0$name\0\0\0\0\x01")
+    body.push_u32_be(value.len().to_u32())
+    body.push_str(value)
+    body.push_u16_be(1)
+    body.push_u16_be(wanted)
+    push_whole(mut c.says, 'B', body)
+}
+
+priv fn Town.gives(mut t: Town, f: Front, mut c: Client, rows: [str], codes: [str], what: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    c.sync()
+    let x = t.answer(f, mut c, "")?
+    std.test.assert_eq("$what gave ${x.rows.len()} rows and ${std.text.join(x.codes, " ")}", x.rows.view_of() == rows && x.codes.view_of() == codes, true)
+}
+
+/// What was said of a prepared query holds, whatever happens to its tables, its transaction or the queries beside it.
+priv fn promises(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let c = visitor(mut t, f, 0, ME)?
+    let other = visitor(mut t, f, 0, ME)?
+    let make = "create table v (a int, b text); insert into v values (1, 'one')"
+    assert t.answer(f, mut other, make)?.codes.is_empty()
+    c.prepare("takes", "select b from v where a = $1")
+    c.prepare("gives", "select a from v")
+    t.gives(f, mut c, [], [], "preparing")?
+    let bigger = "drop table v; create table v (a bigint, b text); insert into v values (1, 'one')"
+    assert t.answer(f, mut other, bigger)?.codes.is_empty()
+    for _ in 0u64..2 {
+        c.bind_one("", "takes", "1", 0)
+        push_execute(mut c.says, "", 0)
+        t.gives(f, mut c, ["one"], [], "a parameter of the old type")?
+    }
+    c.bind("", "gives")
+    push_execute(mut c.says, "", 0)
+    t.gives(f, mut c, [], ["0A000"], "a column of another type")?
+    // A format that doesn't exist is told before any row.
+    c.bind_one("", "takes", "1", 7)
+    push_execute(mut c.says, "", 0)
+    t.gives(f, mut c, [], ["22023"], "a wrong format")?
+
+    // Two queries by turns, and then both texts again.
+    c.prepare("x", "select a from t where a < 3 order by a")
+    c.prepare("y", "select b + a from t where a < 3 order by a")
+    c.bind("px", "x")
+    c.bind("py", "y")
+    push_execute(mut c.says, "px", 1)
+    push_execute(mut c.says, "py", 0)
+    push_execute(mut c.says, "px", 0)
+    c.bind("", "y")
+    push_execute(mut c.says, "", 0)
+    c.bind("", "x")
+    push_execute(mut c.says, "", 0)
+    t.gives(f, mut c, ["0", "100", "101", "102", "1", "2", "100", "101", "102", "0", "1", "2"], [], "taking turns")?
+
+    // Portals end with their transaction, though the pipeline goes on, and with the savepoint they were made after.
+    c.prepare("begin", "begin")
+    c.prepare("commit", "commit")
+    c.prepare("save", "savepoint s")
+    c.prepare("back", "rollback to s")
+    for (first, last, codes) in [("begin", "commit", "34000"), ("save", "back", "34000"), ("save", "save", "")] {
+        if first == "save" { assert t.answer(f, mut c, "begin")?.status == 'T' }
+        c.bind("", first)
+        push_execute(mut c.says, "", 0)
+        c.bind("p", "x")
+        push_execute(mut c.says, "p", 1)
+        c.bind("", last)
+        push_execute(mut c.says, "", 0)
+        push_execute(mut c.says, "p", 1)
+        let rows: Vec<str> = if codes.is_empty() { ["0", "1"] } else { ["0"] }
+        let wanted: Vec<str> = if codes.is_empty() { [] } else { [codes.clone()] }
+        t.gives(f, mut c, rows, wanted, "$first and $last")?
+        assert t.answer(f, mut c, "rollback")?.status == 'I'
+    }
+
+    // A prepared change is told apart too, and a query that must be read ahead of it may not take all memory.
+    let most = t.hosts[0].most_memory
+    let wide = std.num.max(most / (ROWS / 9 * 6000), 1) + 1
+    let columns = Vec.filled<str>(wide, "c")
+    c.prepare("wide", "select ${std.text.join(columns, ", ")} from t order by a")
+    c.prepare("change", "update t set b = 5 where a = 1")
+    t.gives(f, mut c, [], [], "preparing more")?
+    assert t.answer(f, mut c, "begin")?.status == 'T'
+    let calm = f.house.store.memory_used()
+    c.bind("w", "wide")
+    c.bind("p", "y")
+    push_execute(mut c.says, "p", 1)
+    push_execute(mut c.says, "w", 1)
+    c.sync()
+    assert t.answer(f, mut c, "")?.rows.len() == 2
+    std.test.assert_eq("only what's asked for is kept", f.house.store.memory_used() < calm + most / 2, true)
+    c.bind("", "change")
+    push_execute(mut c.says, "", 0)
+    c.sync()
+    assert t.answer(f, mut c, "")?.tags == ["UPDATE 1"]
+    push_execute(mut c.says, "p", 0)
+    t.gives(f, mut c, ["101", "102"], [], "what was there before the change")?
+    push_execute(mut c.says, "w", 0)
+    c.sync()
+    let x = t.answer(f, mut c, "")?
+    std.test.assert_eq("too much to keep gave ${std.text.join(x.codes, " ")}", x.codes == ["53200"] && x.status == 'E', true)
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+
+    // Statements that are closed or deallocated are gone, with all they took.
+    assert t.answer(f, mut c, "deallocate all")?.tags == ["DEALLOCATE ALL"]
+    assert t.answer(f, mut c, "begin isolation level repeatable read")?.status == 'T'
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+    c.bind("", "x")
+    t.gives(f, mut c, [], ["26000"], "after DEALLOCATE ALL")?
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    for i in 0u64..60 {
+        c.prepare("one", "select a, b, c from t where a = $i")
+        match i % 3 {
+            0 => push_message(mut c.says, 'C', "Sone")
+            1 => {
+                c.prepare("", "deallocate one")
+                c.bind("", "")
+                push_execute(mut c.says, "", 0)
+                push_message(mut c.says, 'C', "S")
+            }
+            _ => {
+                c.prepare("", "deallocate all")
+                c.bind("", "")
+                push_execute(mut c.says, "", 0)
+                push_message(mut c.says, 'C', "S")
+            }
+        }
+        t.gives(f, mut c, [], [], "round $i")?
+    }
+    t.settle(f)?
+    std.test.assert_eq("memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used(), used)
+    assert f.house.store.snapshots.cut_off(std.u64.MAX) == 0
+    hang_up(c.fd)
+    hang_up(other.fd)
+}
+
 /// Reading a text and DEALLOCATE count as queries of a transaction, and describing what was read before doesn't.
 priv fn what_counts(f: Front, mut t: Town, mut c: Client) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     let change = "set transaction isolation level repeatable read"
@@ -967,6 +1106,10 @@ test "much that a client left behind is undone, though that takes the disk" {
 
 test "queries that are half read stay right, and let go of what they hold" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Portals)? }
+}
+
+test "what was said of a prepared query holds whatever happens around it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Promises)? }
 }
 
 test "garbage harms only whoever sends it" (seed: u64) {
