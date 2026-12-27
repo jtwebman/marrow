@@ -288,6 +288,20 @@ None right now.
 - do: `oid`, `name`, `"char"`, `real` and `xid`: text, binary and stored forms, keys, casts, operators and totals, as in stock.
 - done when: `types-diff.sh`, `expr-diff.sh` and `sql-diff.sh` find no difference with them among the types.
 
+### S0-C Build with our own fixes to Blood
+- status: todo
+- deps: none
+- note: the user would rather fix Blood than work around it (2026-12-27).
+- do: a branch of the user's fork that is the release we're pinned to plus our fixes, one commit each, and a script that builds and installs it beside the release on Windows, in the Docker image and on the Mac. Moving to a new release puts the fixes on top of it and drops the ones it has.
+- done when: the full set passes on all three with a Blood we built, and `README.md` says how others get it.
+
+### S0-B Fix what we worked around in Blood
+- status: todo
+- deps: S0-C
+- note: how is in `AGENTS.md` under "Bugs in Blood". Do it beside other work: nothing here waits for it.
+- do: go through "Things that already bit us" and pick out what is a bug and not a design. First candidates: whole `f32`s from 2^24 up print more digits than needed, `blood check` accepts code that `blood test` refuses with `BorrowedDef`, an interpolated string inside `fail ..` is refused as `BorrowedReturn`, and indexing a big `const` array copies all of it.
+- done when: each one has a small program that shows it on the newest release, and is either fixed and reported with the diff, with our workaround taken out, or struck off with the reason.
+
 ### S4-3h Ordinary functions
 - status: todo
 - deps: S4-3f
