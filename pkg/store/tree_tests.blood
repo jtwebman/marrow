@@ -316,6 +316,109 @@ test "a tree filled in any order grows tall, and emptying it gives every page ba
     }
 }
 
+test "a page is only taken for what it is" {
+    provide { std.sys.MemFs } {
+        let OpenPager { pager, writer: pw, header: _, pages } = open_pager(create_file(TREE_PATH, NewFile { page_size: 4096, database: 99 })?, 2000)?
+        let s = Store.new(move pager, pages, 0)
+        defer s.close()
+        let t = s.create_tree(7)?
+        let w = Worker.new(4096, 4)
+        let count: u64 = 30_000
+        for i in 0..count { assert do_insert(s, mut w, mut pw, t, nth_key(i, count, .Scattered), .Here([1, 2, 3]))? }
+        let ours = walk(s, mut pw, t)?
+        assert ours.height == 3
+        let value = do_save(s, mut pw, t, value_bytes(1, 9000))?
+        let seen = [0u64, 0, 0]
+        let others: u64 = 0
+        let frames: [Frame] = s.pager.cache.frames.view_linear()
+        for at in 0..frames.len() {
+            let page = s.pager.cache.page_in(at)
+            if page == NO_PAGE || is_map_page(page) { continue }
+            for level in 0u8..4 {
+                let is = frames[at].body.with { mut b =>
+                    assert !b.is_in(page + 1, t, level) && !b.is_in(page, Tree { id: 8, root: t.root }, level)
+                    b.is_in(page, t, level)
+                }
+                if is { seen[level.to_u64()] += 1 }
+                if is { assert ours.pages.contains(page) }
+            }
+            if !ours.pages.contains(page) { others += 1 }
+        }
+        assert seen[2] == 1 && seen[1] > 1 && seen[0] + seen[1] + seen[2] == ours.pages.len()
+        assert others == 3 && value.len == 9000
+    }
+}
+
+/// Who gets a freed leaf's number.
+@derive(Copy, Eq, Show)
+priv enum Heir { BigValue, OtherTree }
+
+@derive(Copy, Eq, Show)
+priv enum Visit { Get, Insert, Replace, Remove, ScanUp, ScanDown }
+
+test "a worker that remembers a leaf notices when its number has gone to something else" {
+    provide { std.sys.MemFs } {
+        for heir in [Heir.BigValue, .OtherTree] {
+            for visit in [Visit.Get, .Insert, .Replace, .Remove, .ScanUp, .ScanDown] {
+                // The first surprise brings the worker up to date, so each run starts at another leaf.
+                for start in [100u64, 140, 180, 220, 260, 299] { come_back(heir, visit, start)? }
+            }
+        }
+    }
+}
+
+priv fn come_back(heir: Heir, visit: Visit, start: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let made = create_file("$heir-$visit-$start.db", NewFile { page_size: 4096, database: 99 })?
+    let OpenPager { pager, writer: pw, header: _, pages } = open_pager(move made, MIN_FRAMES)?
+    let s = Store.new(move pager, pages, 0)
+    defer s.close()
+    let t = s.create_tree(7)?
+    let away = Worker.new(4096, 4)
+    let busy = Worker.new(4096, 4)
+    let count: u64 = 400
+    let value = value_bytes(1, 60)
+    for i in 0..count { assert do_insert(s, mut busy, mut pw, t, shared_key(i), .Here(value))? }
+    for i in 0..count { assert do_get(s, mut away, mut pw, t, shared_key(i))? == .Some(value.clone()) }
+    let before = walk(s, mut pw, t)?.pages
+    let gone = 100u64..300
+    for i in gone { if do_remove(s, mut busy, mut pw, t, shared_key(i))? is .Sparse { do_tidy(s, mut busy, mut pw, t, shared_key(i))? } }
+    let _ = s.write_some(mut pw, std.u64.MAX)?
+    let left = walk(s, mut pw, t)?.pages
+    let heirs = before.len() - left.len()
+    assert heirs >= 3
+    for n in 0..(if heir is .BigValue { heirs / 2 } else { heirs }) {
+        let page = match heir {
+            // Two pages long, because it's the second that looks like a leaf.
+            .BigValue => {
+                let o = do_save(s, mut pw, t, value_bytes(n, 5000))?
+                s.read_list(o.page, o.page, shape(o.len, 4096), 0)?.pages[0]
+            }
+            .OtherTree => {
+                let other = s.create_tree(20 + n.to_u32())?
+                assert do_insert(s, mut busy, mut pw, other, shared_key(150 + n), .Here([]))?
+                other.root
+            }
+        }
+        assert before.contains(page) && !left.contains(page)
+    }
+    for n in 0..count {
+        let i = (start + n) % count
+        let there = !(i >= 100 && i < 300)
+        let key = shared_key(i)
+        match visit {
+            .Get => assert (do_get(s, mut away, mut pw, t, key)? == .Some(value.clone())) == there
+            .Insert => assert do_insert(s, mut away, mut pw, t, key, .Here(value))? != there
+            .Replace => assert do_replace(s, mut away, mut pw, t, key, .Here(value))? == there
+            .Remove => assert !(do_remove(s, mut away, mut pw, t, key)? is .Missing) == there
+            .ScanUp | .ScanDown => {
+                let end = shared_key(i + 1)
+                let range = Range.new(key, .Some(end.view_of()), if visit is .ScanUp { .Up } else { .Down })
+                assert do_scan(s, mut away, mut pw, t, mut range, 10, 10)?.len() == (if there { 1 } else { 0 })
+            }
+        }
+    }
+}
+
 // ---- crashes ----
 
 priv const CRASH_ROWS: u64 = 40
@@ -509,8 +612,8 @@ priv fn client_scan(s: Store, mut w: Worker, t: Tree, load: Crowd, me: u64, mine
 priv fn value_client(s: Store, t: Tree, load: Crowd, me: u64) needs { std.sys.Fs } fails { Error, Stop } {
     let r = std.rand.seeded(std.hash.mix64(load.seed ^ (me << 40)))
     let waits: u64 = 0
-    for step in 0..load.steps / 40 {
-        let len = r.below(30_000)
+    for step in 0..load.steps / 8 {
+        let len = if step % 10 == 0 { r.below(30_000) } else { r.below(6000) }
         let bytes = value_bytes(step, len)
         let v = loop { match try s.begin_value(len) { .Ok(v) => break v, .Err(stop) => wait_out(s, stop, mut waits)? } }
         let o = loop { match try s.save(t, mut v, bytes) { .Ok(o) => break o, .Err(stop) => wait_out(s, stop, mut waits)? } }

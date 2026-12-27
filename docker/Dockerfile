@@ -9,3 +9,5 @@ RUN cd /tmp && base=https://github.com/anomalyco/blood/releases/download/v$BLOOD
  && mkdir -p /opt/blood && tar xzf blood-$BLOOD-linux-x86_64.tar.gz -C /opt/blood \
  && rm blood-* SHA256SUMS.txt
 ENV PATH="/opt/blood:${PATH}"
+# For `blood test --tsan` and `--asan`.
+RUN apt-get update && apt-get install -y --no-install-recommends libclang-rt-19-dev && rm -rf /var/lib/apt/lists/*
