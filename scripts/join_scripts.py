@@ -360,6 +360,8 @@ CROWDS = [
     KEPT + ["@1 begin", "@1 update t set b = 20 where a = 1", "@2 update t set c = c + n from u where u.t = t.a and (t.b = 1 or t.b = u.n) returning *", "@1 commit", "@1 select * from t order by a"],
     KEPT + ["@1 begin", "@1 update t set b = 10 where a = 1", "@2 update t set c = c + n from u where u.t = t.a and (t.b = 1 or t.b = u.n) returning *", "@1 commit", "@1 select * from t order by a"],
     KEPT + ["@1 begin", "@1 update t set b = 20 where a = 1", "@2 delete from t using u where u.t = t.a and (t.b = 1 or t.b = u.n) returning *", "@1 commit", "@1 select * from t order by a"],
+    # none of several matches does
+    KEPT + ["@1 begin", "@1 update t set b = 5 where a = 1", "@2 update t set c = c + n from u where u.t = t.a and (t.b = 1 or t.b = u.n) returning *", "@3 delete from t using u where u.t = t.a and (t.b = 1 or t.b = u.n) returning *", "@1 commit", "@1 select * from t order by a"],
     # the other table's rows stay as they were
     KEPT + ["@1 begin", "@1 update t set b = 5 where a = 1", "@1 update u set n = 99", "@2 update t set c = n from u where u.t = t.a and u.a = 1 returning *", "@1 commit", "@1 select * from t order by a"],
     KEPT + ["@1 begin", "@1 delete from t where a = 1", "@2 update t set c = n from u where u.t = t.a and u.a < 2 returning *", "@1 commit"],
