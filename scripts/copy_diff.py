@@ -79,11 +79,21 @@ def plain(line):
     return re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?(\+00)?", "<time>", line)
 
 
-def allowed(a, b):
+def sorted_rows(said):
+    """With the rows in one order: nobody asked for any, and ours come by primary key."""
+    starts = [x for x in said if x.startswith("d ")]
+    header = "d b'PGCOPY\\n\\xff\\r\\n" + "\\x00" * 9
+    rows = sorted("d b'" + x[len(header):] if x.startswith(header) else x.replace("d b' {", "d b'{").replace("d b',{", "d b'{") for x in starts)
+    return [x for x in said if not x.startswith("d ")] + rows
+
+
+def allowed(sql, a, b):
     """Why it's all right that they differ, or None."""
     a, b = [plain(x) for x in a], [plain(x) for x in b]
     if a == b:
         return "equal"
+    if sorted_rows(a) == sorted_rows(b):
+        return "equal but for the order of rows"
     for x in b:
         if x.startswith("E") and "not supported yet" in x:
             return x.split("not supported yet: ")[1].split(" | ")[0]
@@ -98,6 +108,12 @@ def allowed(a, b):
     # Stock often reads on before it looks at a line, and then tells of what's wrong there first.
     if "C57014" in ea[0] or "C22021" in ea[0] and "C22021" not in eb[0] and "C57014" not in eb[0]:
         return "the first of two mistakes is told"
+    # We look at a row once it's all there. In binary a damaged length can claim that there's more.
+    if "C57014" in eb[0] and "format binary" in sql:
+        return "a damaged row isn't complete when the client gives up"
+    # Its FREEZE is checked once a binary header is read.
+    if "C55000" in eb[0] and "C22P04" in ea[0] and "COPY file" in ea[0]:
+        return "the first of two mistakes is told"
     if "Mdivision by zero" in ea[0] and "Mdivision by zero" in eb[0]:
         return "a default that can't be worked out"
     return None
@@ -105,7 +121,7 @@ def allowed(a, b):
 
 def compare(sides, sql, pieces, end=DONE, extended=False, eager=False, counts=None):
     got = [s.ask(sql, pieces, end, extended, eager) for s in sides]
-    why = allowed(*got)
+    why = allowed(sql, *got)
     counts[why if why else "DIFFERENT"] += 1
     if not why:
         how = "extended" if extended else "simple"
