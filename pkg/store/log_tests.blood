@@ -1,0 +1,317 @@
+namespace store
+
+priv const LOG_PATH: str = "app.db-wal"
+
+/// Part `part` of `parts` of commit `commit`: its numbers, then bytes worked out from them.
+priv fn log_record(commit: u64, part: u64, parts: u64, len: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.zeroed_u8(24 + len)
+    b.put_u64_le(0, commit)
+    b.put_u64_le(8, part)
+    b.put_u64_le(16, parts)
+    let fill = std.hash.mix64(commit * 64 + part)
+    for i in 0..len / 8 { b.put_u64_le(24 + i * 8, fill + i) }
+    b
+}
+
+/// Reads everything after commit `before`. Returns the last whole commit, or `.None` if anything is out of order.
+priv fn read_commits(l: Log, mut replay: Replay, before: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let record = std.bytes.Bytes.new()
+    let last = before
+    let part: u64 = 0
+    let last_lsn: u64 = 0
+    while replay.next(l, mut record)? is .Some(lsn) {
+        if lsn <= last_lsn || record.len() < 24 { return .None }
+        last_lsn = lsn
+        let parts = std.bytes.load_u64_le(record, 16)
+        if record.view_of() != log_record(last + 1, part, parts, record.len() - 24).view_of() { return .None }
+        part += 1
+        if part == parts {
+            last += 1
+            part = 0
+        }
+    }
+    .Some(last)
+}
+
+priv fn first_commits(last: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for c in 1..=last { all.push(c) }
+    all
+}
+
+/// A commit's records: how many, and how long.
+priv fn log_shape(script: u64, commit: u64) -> (u64, u64) {
+    let r = std.rand.seeded(std.hash.mix64(script) ^ commit)
+    match script % 4 {
+        0 => (1 + r.below(3), r.below(200))
+        1 => (1 + r.below(4), r.below(30_000))
+        2 => (6 + r.below(8), 40_000 + r.below(25_000))
+        _ => if r.below(2) == 0 { (1, r.below(3000)) } else { (1 + r.below(20), r.below(65_000)) }
+    }
+}
+
+priv fn append_commit(l: Log, script: u64, commit: u64) {
+    let (parts, len) = log_shape(script, commit)
+    for part in 0..parts { let _ = l.append(log_record(commit, part, parts, len)) }
+}
+
+priv linear struct Both { file: DbFile, writer: Writer, log: Log, log_writer: LogWriter, replay: Replay }
+
+priv fn open_both(random: u32) -> Both needs { std.sys.Fs } fails { Error } {
+    let Opened { file, writer } = open_file(PATH)?
+    errdefer file.close()
+    let h = writer.header()
+    let OpenLog { log, writer: log_writer, replay } = open_log(LOG_PATH, h.database, LogStart { from: h.replay_from, epoch: h.epoch }, random)?
+    Both { file: move file, writer, log: move log, log_writer, replay }
+}
+
+priv fn create_both(random: u32) needs { std.sys.Fs } fails { Error } {
+    let OpenLog { log, writer: _, replay: _ } = create_log(LOG_PATH, 99, random)?
+    let epoch = log.epoch
+    log.close()
+    create_file(PATH, NewFile { page_size: 4096, database: 99, log: LogStart { from: FIRST_LSN, epoch } })?.close()
+}
+
+/// Commits, with one flush for one to three of them, and checkpoints that let the log be reused. Returns the last commit.
+priv fn log_session(script: u64, session: u64, commits: u64) -> u64 needs { std.sys.Fs, faultdisk.Ledger } fails { Error } {
+    let r = std.rand.seeded(std.hash.mix64(script + 1) ^ session)
+    let Both { file, writer, log, log_writer, replay } = open_both(r.next().to_u32())?
+    defer file.close()
+    defer log.close()
+    let .Some(last) = read_commits(log, mut replay, writer.header().next_txn - 1)? else {
+        let _ = faultdisk.Ledger.reopened(.Broken { why: "the log is out of order" })
+        return 0
+    }
+    if !faultdisk.Ledger.reopened(.Shows { commits: first_commits(last) }) { return 0 }
+    let sent = last
+    while last < commits {
+        for _ in 0..1 + r.below(3) {
+            sent += 1
+            faultdisk.Ledger.started(sent)
+            append_commit(log, script, sent)
+        }
+        let _ = log_writer.flush(log)?
+        while last < sent {
+            last += 1
+            faultdisk.Ledger.confirmed(last)
+        }
+        if r.below(4) == 0 { checkpoint_log(file, mut writer, log, mut log_writer, last)? }
+    }
+    last
+}
+
+priv fn checkpoint_log(file: DbFile, mut writer: Writer, log: Log, mut log_writer: LogWriter, last: u64) needs { std.sys.Fs } fails { Error } {
+    let from = log.cut()
+    writer.finish_checkpoint(file, Header { checkpoint: writer.header().checkpoint + 1, replay_from: from, epoch: log.epoch, next_txn: last + 1, ..writer.header() })?
+    log_writer.release(from)
+}
+
+priv layer Logged: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        try { logged_run(script)? } catch { _ => fail faultdisk.Stopped { why: "the store gave up" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        match try logged_read(script) {
+            .Ok(found) => found
+            .Err(_) => .Refused { why: "the store wouldn't open" }
+        }
+    }
+}
+
+priv fn logged_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error } {
+    create_both(5)?
+    let per = 3 + script / 4 % 4
+    for session in 1u64..=2 { let _ = log_session(script, session, session * per)? }
+}
+
+priv fn logged_read(script: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Error } {
+    if !io("look", try std.sys.Fs.exists(PATH))? { return .Shows { commits: [] } }
+    let Both { file, writer, log, log_writer: _, replay } = open_both(77)?
+    defer file.close()
+    defer log.close()
+    let .Some(last) = read_commits(log, mut replay, writer.header().next_txn - 1)? else { return .Broken { why: "the log is out of order" } }
+    .Shows { commits: first_commits(last) }
+}
+
+test "every crash and disk fault keeps confirmed records, with small records" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 0, seeds: 2 }).expect_passed() }
+}
+
+test "every crash and disk fault keeps confirmed records, with records that cross regions" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2, seeds: 1 }).expect_passed() }
+}
+
+test "random crashes and faults keep confirmed records" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.random(seed, 4, 16).expect_passed() }
+}
+
+// ---- damage ----
+
+/// Nine commits, each with its own flush, in two epochs. Returns where the log starts.
+priv fn nine_commits(script: u64) -> LogStart needs { std.sys.Fs } fails { Error } {
+    let made = create_log(LOG_PATH, 99, 5)?
+    let start = LogStart { from: FIRST_LSN, epoch: made.log.epoch }
+    flush_commits(move made, script, 1, 4)?
+    flush_commits(open_log(LOG_PATH, 99, start, 6)?, script, 5, 9)?
+    start
+}
+
+priv fn flush_commits(move o: OpenLog, script: u64, from: u64, to: u64) needs { std.sys.Fs } fails { Error } {
+    let OpenLog { log, writer, replay: _ } = move o
+    defer log.close()
+    for c in from..=to {
+        append_commit(log, script, c)
+        let _ = writer.flush(log)?
+    }
+}
+
+priv fn is_missing(start: LogStart) -> bool needs { std.sys.Fs } {
+    match try open_log(LOG_PATH, 99, start, 7) {
+        .Ok(o) => {
+            let OpenLog { log, writer: _, replay: _ } = move o
+            log.close()
+            false
+        }
+        .Err(e) => e is .LogMissing
+    }
+}
+
+/// The last commit the log still has, or `.None` if it wouldn't open.
+priv fn last_after(start: LogStart, bytes: Vec<u8>) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    io("write", try std.sys.Fs.write(LOG_PATH, bytes))?
+    match try open_log(LOG_PATH, 99, start, 7) {
+        .Ok(o) => {
+            let OpenLog { log, writer: _, replay } = move o
+            defer log.close()
+            read_commits(log, mut replay, 0)?
+        }
+        .Err(.LogDamaged { .. }) | .Err(.LogMissing) => .None
+        .Err(e) => fail e
+    }
+}
+
+test "damage anywhere before the last flush is reported, and never shortens the log quietly" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        let start = nine_commits(seed % 2)?
+        let good = std.sys.Fs.read(LOG_PATH)?
+        assert last_after(start, good)? == .Some(9)
+        let short: u64 = 0
+        let refused: u64 = 0
+        let blank: Vec<u8> = Vec.zeroed_u8(64)
+        for i in 0..good.len() / SECTOR {
+            let sector = i * SECTOR
+            if good.view_of()[sector..sector + 64] == blank.view_of() { continue }
+            let bytes = good.clone()
+            match r.below(3) {
+                0 => bytes[sector + r.below(64)] ^= 1u8 << r.below(8).to_u8()
+                1 => for j in 0..SECTOR { bytes[sector + j] = 0 }
+                _ => for j in 0..SECTOR { bytes[sector + j] = r.below(256).to_u8() }
+            }
+            match last_after(start, bytes)? {
+                // The last batch looks the same as a torn write, so losing just that one can't be told apart.
+                .Some(n) => {
+                    assert n >= 8
+                    if n == 8 { short += 1 }
+                }
+                .None => refused += 1
+            }
+        }
+        assert refused >= 7 && short > 0
+    }
+}
+
+test "losing one copy of a region's header changes nothing, and losing both is reported" {
+    provide { std.sys.MemFs } {
+        let start = nine_commits(0)?
+        let good = std.sys.Fs.read(LOG_PATH)?
+        assert good.len() == 2 * REGION
+        let blank: Vec<u8> = Vec.zeroed_u8(SECTOR)
+        for place in 0u64..2 {
+            let ends: [u64; 2] = [place * REGION, place * REGION + REGION - SECTOR]
+            let both = good.clone()
+            for at in ends {
+                let one = good.clone()
+                one.copy_from_slice(at, blank, 0, SECTOR)
+                assert last_after(start, one)? == .Some(9)
+                both.copy_from_slice(at, blank, 0, SECTOR)
+            }
+            assert last_after(start, both)?.is_none()
+        }
+        assert last_after(start, [])?.is_none()
+        std.sys.Fs.remove(LOG_PATH)?
+        assert is_missing(start)
+        let OpenLog { log, writer: _, replay: _ } = create_log(LOG_PATH, 98, 5)?
+        log.close()
+        assert is_missing(start)
+    }
+}
+
+// ---- reuse and threads ----
+
+test "the file stops growing once checkpoints let regions go, and reads back after every restart" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        create_both(5)?
+        let last: u64 = 0
+        for _ in 0..6 {
+            let Both { file, writer, log, log_writer, replay } = open_both(r.next().to_u32())?
+            defer file.close()
+            defer log.close()
+            assert read_commits(log, mut replay, writer.header().next_txn - 1)? == .Some(last)
+            for _ in 0..r.below(25) {
+                last += 1
+                append_commit(log, seed, last)
+                if r.below(3) == 0 { let _ = log_writer.flush(log)? }
+                if r.below(3) == 0 {
+                    let _ = log_writer.flush(log)?
+                    checkpoint_log(file, mut writer, log, mut log_writer, last)?
+                }
+            }
+            let _ = log_writer.flush(log)?
+            assert log.waiting() == 0 && log.flushed() == log.end()
+        }
+        assert std.sys.Fs.read(LOG_PATH)?.len() <= 24 * REGION
+    }
+}
+
+/// Adds records that name their writer and count up, and returns whether every LSN was above the last.
+priv fn add_many(l: Log, writer: u64, count: u64) -> bool {
+    let r = std.rand.seeded(writer)
+    let last: u64 = 0
+    for n in 0..count {
+        let end = l.end()
+        let lsn = l.append(log_record(writer, n, count, r.below(400)))
+        if lsn < end || lsn <= last { return false }
+        last = lsn
+    }
+    true
+}
+
+test "records added by many threads all arrive, each thread's in order" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let OpenLog { log, writer, replay: _ } = create_log(LOG_PATH, 99, 5)?
+        defer log.close()
+        for round in 0u64..5 {
+            let writers: Vec<u64> = []
+            for w in 0u64..4 { writers.push(round * 4 + w) }
+            for ok in std.tasks.par_map(writers, { w => add_many(log, w, 3000) }) { assert ok }
+            let _ = writer.flush(log)?
+        }
+        let start = LogStart { from: FIRST_LSN, epoch: log.epoch }
+        let next: Vec<u64> = Vec.filled<u64>(20, 0)
+        let record = std.bytes.Bytes.new()
+        let replay = survey(log.fd, 99, start)?.replay
+        replay.segment = 0
+        replay.at = FIRST_LSN
+        replay.sum = .None
+        replay.batch.clear()
+        while replay.next(log, mut record)? is .Some(_) {
+            let w = std.bytes.load_u64_le(record, 0)
+            assert record.view_of() == log_record(w, next[w], 3000, record.len() - 24).view_of()
+            next[w] += 1
+        }
+        for n in next { assert n == 3000 }
+    }
+}

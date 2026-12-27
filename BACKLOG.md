@@ -82,6 +82,7 @@ None right now.
 
 ### S2-6 WAL, group commit and recovery
 - status: todo
+- note: the log file itself is written (`log_format.blood`, `log.blood`): adding records from any thread, one flush for many, reading back, new epochs, and letting regions go. Left: record contents, replay onto pages, tying it to checkpoints, undo.
 - deps: S2-5b
 - do: checksummed records, one flush for many commits, checkpoints, and recovery on every open. After a failed flush, stop accepting writes.
 - done when: crashing at every single write in long random runs keeps every confirmed commit and shows no half-finished one.
