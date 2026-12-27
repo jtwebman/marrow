@@ -1,0 +1,130 @@
+namespace sql_diff
+
+// What scripts can't ask for: parameters, several statements in one query, limits on memory and time.
+
+/// A database with one client.
+priv linear struct Alone { s: store.Store, numbers: run.RowNumbers }
+
+priv fn Alone.new(mut open: Option<store.PageWriter>) -> Alone needs { std.sys.Fs } fails { Bug } {
+    let s = created(64, mut open)?
+    Alone { s: move s, numbers: run.RowNumbers.new() }
+}
+
+priv fn Alone.close(move a: Alone) needs { std.sys.Fs } {
+    let Alone { s, numbers } = move a
+    numbers.free()
+    s.close()
+}
+
+priv fn Crowd.all_of(mut c: Crowd, a: Alone, mut pw: store.PageWriter, query: str) -> Vec<str> needs { std.sys.Fs, Listener } fails { Bug } {
+    let ast = sql.parse(query) ?? fail Bug { what: "can't read $query" }
+    let out: Vec<str> = []
+    for i in 0..ast.statements.len() {
+        c.all[0].begin(ast, i, i + 1 < ast.statements.len())
+        out.push(c.go_on(a.s, mut pw, a.numbers, 0)? ?? "waits")
+        if out[i].starts_with("err") { break }
+    }
+    out
+}
+
+/// Asks with parameters.
+priv fn Crowd.with(mut c: Crowd, a: Alone, mut pw: store.PageWriter, query: str, known: Vec<Option<types.Type>>, params: Vec<types.Value>) -> str needs { std.sys.Fs, Listener } fails { Bug } {
+    let ast = sql.parse(query) ?? fail Bug { what: "can't read $query" }
+    c.all[0].begin(ast, 0, false)
+    c.all[0].c.give(known.clone(), params.clone())
+    c.go_on(a.s, mut pw, a.numbers, 0)? ?? "waits"
+}
+
+test "parameters stand for values, also in keys" {
+    provide { std.sys.MemFs, NoOne } {
+        let open: Option<store.PageWriter> = .None
+        let a = Alone.new(mut open)?
+        defer a.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(a.s, mut pw)?
+        let c = Crowd.new(.None)?
+        for line in ["create table t (a int primary key, b text)", "insert into t values (1, 'x'), (2, 'y'), (3, null)"] { assert c.answer(a.s, mut pw, a.numbers, line)?.starts_with("ok") }
+        std.test.assert_eq("a key", c.with(a, mut pw, "select b from t where a = $1", [.Some(.Int4)], [.Int4(2)])?, "ok\tSELECT 1\tb:text\t|\ty")
+        std.test.assert_eq("a type that's worked out", c.with(a, mut pw, "select b from t where a = $1", [.None], [.Int4(1)])?, "ok\tSELECT 1\tb:text\t|\tx")
+        std.test.assert_eq("null finds nothing", c.with(a, mut pw, "select b from t where a = $1", [.Some(.Int4)], [.Null])?, "ok\tSELECT 0\tb:text")
+        std.test.assert_eq("insert", c.with(a, mut pw, "insert into t values ($1, $2 || '!')", [.Some(.Int4), .Some(.Text)], [.Int4(4), .Text("z")])?, "ok\tINSERT 0 1")
+        std.test.assert_eq("update", c.with(a, mut pw, "update t set b = $2 where a = $1", [.Some(.Int4), .Some(.Text)], [.Int4(4), .Text("w")])?, "ok\tUPDATE 1")
+        std.test.assert_eq("delete", c.with(a, mut pw, "delete from t where a < $1", [.Some(.Int4)], [.Int4(4)])?, "ok\tDELETE 3")
+        std.test.assert_eq("limit", c.with(a, mut pw, "select * from t limit $1", [.Some(.Int8)], [.Int8(5)])?, "ok\tSELECT 1\ta:integer\tb:text\t|\t4\tw")
+        std.test.assert_eq("without any", c.answer(a.s, mut pw, a.numbers, "select $1")?, "err\t42P02\tthere is no parameter $1\t\t\t8")
+        c.leave(a.s, mut pw)?
+        c.weigh_all(a.s, mut pw)?
+    }
+}
+
+test "the statements of one query are one transaction, unless they begin their own" {
+    provide { std.sys.MemFs, NoOne } {
+        let open: Option<store.PageWriter> = .None
+        let a = Alone.new(mut open)?
+        defer a.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(a.s, mut pw)?
+        let c = Crowd.new(.None)?
+        let _ = c.all_of(a, mut pw, "create table t (a int primary key); insert into t values (1)")?
+        let failed = c.all_of(a, mut pw, "insert into t values (2); insert into t values (3); insert into t values (1); insert into t values (4)")?
+        assert failed.len() == 3 && failed[2].starts_with("err\t23505")
+        std.test.assert_eq("nothing of it stays", c.answer(a.s, mut pw, a.numbers, "select * from t")?, "ok\tSELECT 1\ta:integer\t|\t1")
+        assert c.all_of(a, mut pw, "insert into t values (2); commit; insert into t values (3); insert into t values (1)")?.len() == 4
+        std.test.assert_eq("a commit in between stays", c.answer(a.s, mut pw, a.numbers, "select * from t")?, "ok\tSELECT 2\ta:integer\t|\t1\t|\t2")
+        assert c.all_of(a, mut pw, "insert into t values (5); begin; insert into t values (6)")?.len() == 3
+        assert c.all[0].c.state() is .Open
+        assert c.answer(a.s, mut pw, a.numbers, "@2 select count(*) from t")?.ends_with("|\t2")
+        std.test.assert_eq("the block has it all", c.answer(a.s, mut pw, a.numbers, "rollback")?, "ok\tROLLBACK")
+        std.test.assert_eq("gone", c.answer(a.s, mut pw, a.numbers, "select count(*) from t")?, "ok\tSELECT 1\tcount:bigint\t|\t2")
+        c.leave(a.s, mut pw)?
+        c.weigh_all(a.s, mut pw)?
+    }
+}
+
+test "a statement that needs too much memory is refused, and a small LIMIT doesn't need it" {
+    provide { std.sys.MemFs, NoOne } {
+        let open: Option<store.PageWriter> = .None
+        let a = Alone.new(mut open)?
+        defer a.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(a.s, mut pw)?
+        let c = Crowd.new(.None)?
+        c.all[0].c = run.Client.new(catalog.Session.new("postgres", "postgres", env()), 1 << 20)
+        assert c.answer(a.s, mut pw, a.numbers, "create table t (a int primary key, b text)")?.starts_with("ok")
+        assert c.answer(a.s, mut pw, a.numbers, "insert into t values (1, '\\L')")?.starts_with("ok")
+        for n in [1u64, 2, 4, 8, 16, 32, 64, 128] { assert c.answer(a.s, mut pw, a.numbers, "@2 insert into t select a + $n, b from t")?.starts_with("ok") }
+        let refused = "err\t53200\tthe statement needs more than 1 MB of memory for its rows\t\t\t0"
+        std.test.assert_eq("a sort", c.answer(a.s, mut pw, a.numbers, "select * from t order by b, a")?, refused)
+        std.test.assert_eq("rows from the table itself", c.answer(a.s, mut pw, a.numbers, "insert into t select a + 1000, b from t")?, refused)
+        std.test.assert_eq("the first few", c.answer(a.s, mut pw, a.numbers, "select a from t order by b, a desc limit 2")?, "ok\tSELECT 2\ta:integer\t|\t256\t|\t255")
+        std.test.assert_eq("nothing was added", c.answer(a.s, mut pw, a.numbers, "select count(*) from t")?, "ok\tSELECT 1\tcount:bigint\t|\t256")
+        c.leave(a.s, mut pw)?
+        c.weigh_all(a.s, mut pw)?
+    }
+}
+
+test "a transaction whose snapshot was cut off is told so, and starts again" {
+    provide { std.sys.MemFs, NoOne } {
+        let open: Option<store.PageWriter> = .None
+        let a = Alone.new(mut open)?
+        defer a.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(a.s, mut pw)?
+        let c = Crowd.new(.None)?
+        for line in ["create table t (a int primary key)", "insert into t values (1)"] { assert c.answer(a.s, mut pw, a.numbers, line)?.starts_with("ok") }
+        let begin = sql.parse("begin isolation level repeatable read") ?? fail Bug { what: "begin" }
+        let read = sql.parse("select count(*) from t") ?? fail Bug { what: "read" }
+        c.all[0].begin(begin, 0, false)
+        let _ = c.go_on(a.s, mut pw, a.numbers, 0)?
+        c.all[0].begin_until(read, 0, 1000)
+        assert (c.go_on(a.s, mut pw, a.numbers, 0)? ?? "").ends_with("|\t1")
+        assert c.answer(a.s, mut pw, a.numbers, "@2 update t set a = 2")?.starts_with("ok")
+        let _ = a.s.snapshots.cut_off(1001)
+        std.test.assert_eq("too old", c.answer(a.s, mut pw, a.numbers, "select count(*) from t")?, "err\t72000\tsnapshot too old\t\t\t0")
+        assert c.all[0].c.state() is .Failed
+        assert c.answer(a.s, mut pw, a.numbers, "rollback")?.starts_with("ok")
+        assert c.answer(a.s, mut pw, a.numbers, "select * from t")?.ends_with("|\t2")
+        c.leave(a.s, mut pw)?
+        c.weigh_all(a.s, mut pw)?
+    }
+}

@@ -36,7 +36,7 @@
 ## ACID, always on
 - **Atomic:** a transaction happens completely or not at all, including creating or changing tables, even if the power goes out halfway.
 - **Consistent:** a commit that breaks a rule (type, not null, primary key, unique, check, foreign key) fails and changes nothing. A rule we can't enforce yet is refused, never ignored.
-- **Isolated:** same levels as Postgres. Read committed by default with row locks and deadlock detection, then repeatable read, then true serializable. A level we don't have yet is refused, never quietly weakened.
+- **Isolated:** same levels as Postgres. Read committed by default with row locks and deadlock detection, then repeatable read, then true serializable. A level we don't have yet is refused, never quietly weakened. Where Postgres's own repeatable read shows two rows with one primary key, we fail with `40001` instead (`docs/queries.md`).
 - **Durable:** "committed" is only sent after the data is flushed to disk. If a flush fails, Marrow stops accepting writes instead of guessing. No setting turns this off in the first version.
 
 ## Let it crash
@@ -63,7 +63,7 @@ Each step starts before the next is needed, and ends by itself once there's room
 
 ## Backups as fast as the disk
 - **One command, while running:** `marrow backup app.db backup.db`, or send it to a pipe and on to another machine or cloud storage.
-- **An exact moment in time:** live pages are never overwritten, so a backup just holds one checkpoint in place and copies it. Writers don't wait. Freed space is reused only after the backup ends.
+- **An exact moment in time:** live pages are never overwritten, so a backup just holds one checkpoint in place and copies it. Writers don't wait. Freed space is reused only after the backup ends. The moment is when the backup started, so a slow reader never makes the log grow (decided 2026-12-27).
 - **Speed goal:** at least 90% of what the disk can do for a plain copy, using large parallel reads. An optional speed limit protects live queries.
 - **Checked as it copies:** every page's checksum is verified, and the result is a normal database file you can open straight away.
 - **Only what changed (later):** unchanged branches of the tree can be skipped whole, so repeat backups take seconds.

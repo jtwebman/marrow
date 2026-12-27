@@ -90,14 +90,14 @@ None right now.
 - done when: after a crash at any write, the trees equal the state after some change at or past the last flushed one, also when threads split pages while a checkpoint runs.
 
 ### S2-6b Undo what didn't commit
-- status: doing
+- status: done
 - note: `txn.blood`, `txns.blood`, `undo.blood`, `old.blood`, `history.blood`. `Store.write`, `commit`, `undo_to`, `roll_back`, and `Store.clean` for a helper thread. Every worker needs `Store.retire` at its end.
 - deps: S2-6a
 - do: transactions in the log, old versions in history files, rollback, and recovery that undoes what didn't commit, big values that nothing points to included.
 - done when: crashing at every single write in long random runs keeps every confirmed commit and shows no half-finished one.
 
 ### S2-7 Transactions and history
-- status: doing
+- status: done
 - note: `snapshots.blood`, `view.blood`, `waits.blood`. Read with `Store.read` and `scan_seen` through a `View`; write with a snapshot to be told about conflicts. `isolation_tests.blood` checks every read against the log's order of commits. Someone must call `cut_off` with the clock, `clean` and `drop_history`. Refusing serializable is up to S3-4.
 - deps: S2-6b
 - do: many open write transactions, read committed and repeatable read, row locks with deadlock detection, savepoints, old versions in the history area with cleanup at each commit, and the 10-minute limit. Refuse serializable for now.
@@ -110,10 +110,17 @@ None right now.
 - done when: tests with tiny memory and a full disk give clean errors, and commit, rollback and delete still work.
 
 ### S2-9 Backup
-- status: todo
+- status: doing
+- note: `backup.blood`, `restore.blood`. `begin_backup` on the writer thread, `backup_some` on a helper until it returns false, `end_backup` from anywhere; `open_store` opens the file. Per megabyte it's 88 to 92% of `cp` from the cache and 120% from disk, on a noisy PC. `BackupNeedsMemory` should become `53200`. R27 has no test that catches it being broken, because the race is too narrow.
 - deps: S2-7
 - do: hold one checkpoint in place and stream it to a file or pipe while writes carry on, checking each page.
 - done when: backups taken during heavy writes open and match one exact moment, and `docs/speed.md` compares the speed with a plain file copy (goal: 90%).
+
+### S2-9b Backups that get along
+- status: todo
+- deps: S2-9, S4-1
+- do: a speed limit for backups, because changes fell to 32 to 81% of their speed during one; measure what a plain `cp` does to them. A `marrow verify` command that reads every page of a database or backup and names the table a damaged page belongs to. A test of R27 with threads that are stopped at chosen places.
+- done when: the slowdown with and without the limit is in `docs/speed.md`, and R27's test fails without R27.
 
 ### S2-10 Row locks without a change
 - status: todo
@@ -158,10 +165,23 @@ None right now.
 - done when: random expressions give the same values, types, errors and positions as stock Postgres.
 
 ### S3-4 Run queries
-- status: todo
+- status: doing
+- note: `pkg/run`, explained in `docs/queries.md`. Make a `Client` for each session, `start` a statement and call `step` until it's done; each reply says what must happen first. 96,000 statements in over 3,000 random scripts, many with three clients at once, gave stock's answers, apart from the differences listed there (`scripts/sql-diff.sh SEED COUNT`). `error_for` turns a stop that can't be helped into an error. Parameters need their types before `step`: working them out first and converting the client's text is up to S3-5 and S4-2.
 - deps: S3-3, S3-4a
-- do: a statement that reads what it changes works out all its new rows first, spilled if needed (`docs/storage.md`, Reading). `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, `count`/`sum`/`min`/`max`/`avg`, and transaction commands. Enforce types, not null, primary key, unique and check.
+- do: a statement that reads what it changes works out all its new rows first (`docs/storage.md`, Reading). `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, `count`/`sum`/`min`/`max`/`avg`, and transaction commands. Enforce types, not null, primary key, unique and check.
 - done when: a file of SQL gives the same output on Marrow and stock Postgres.
+
+### S3-4d Rows that don't fit in memory
+- status: todo
+- deps: S3-4
+- do: sort, and collect rows for `INSERT .. SELECT` and key changes, in temporary files once a statement has used its share of memory. Helper threads write and read them, and they go away with the statement and after a crash. Count statement memory in the total budget too. Until then such a statement gets `53200`.
+- done when: a sort ten times bigger than its memory gives the right order at a speed that's in `docs/speed.md`, and a full disk or a crash in the middle leaves no file behind.
+
+### S3-4e `RETURNING`
+- status: todo
+- deps: S3-4
+- do: `RETURNING` on `INSERT`, `UPDATE` and `DELETE`. It's in step 6 of the plan, but most ORMs use it for every insert, so do it before testers arrive.
+- done when: `scripts/sql-diff.sh` has it in its random scripts and finds no difference.
 
 ### S3-5 Library and shell
 - status: todo

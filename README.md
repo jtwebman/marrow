@@ -3,7 +3,7 @@
 An experimental database written in [Blood](https://github.com/anomalyco/blood). It aims to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
 
 > [!WARNING]
-> **Nothing works yet.** Marrow is at the planning stage, and Blood itself is pre-alpha. Everything below is a goal, not a feature. Don't trust it with data you care about.
+> **There's nothing to use yet.** Storage and basic SQL run in our tests, but there's no shell, library or server so far, and Blood itself is pre-alpha. Everything below is a goal, not a feature. Don't trust it with data you care about.
 
 ## The plan in short
 
@@ -32,6 +32,7 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 - **[The full plan](plan.md):** the design, the guarantees, the research behind it and the risks
 - **[The backlog](BACKLOG.md):** every task, what's done and what's next
 - **[Storage design](docs/storage.md):** how data stays safe through crashes
+- **[Running queries](docs/queries.md):** how SQL runs on it, and where it differs from Postgres on purpose
 - **[Measurements](docs/speed.md):** what we've timed so far, against stock Postgres
 - **[Agent guide](AGENTS.md):** Marrow is built with AI coding agents, and this is how they work on it
 
