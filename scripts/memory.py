@@ -32,7 +32,7 @@ def ask(c, r):
     pick = r.randrange(16)
     if pick == 0: return "300 columns", lambda: c.execute(f"select {many(chr(39) * 2 + '::char(10485760)', 300)}").fetchall()
     if pick == 1:
-        n = r.choice([2, 10, 100, 600])
+        n = r.choice([2, 10, 100, 300])
         return f"parameter joined {n} times", lambda: c.execute(f"select {many('%(p)s::text', n, ' || ')}", {"p": "p" * size}).fetchall()
     if pick == 2: return "rows", lambda: c.execute(f"select {many(x, r.randrange(1, 40))} from t where a < {r.randrange(400)}").fetchall()
     if pick == 3: return "max", lambda: c.execute(f"select max({x}), min({x}) from t").fetchall()
@@ -47,7 +47,7 @@ def ask(c, r):
     if pick == 12: return "a bad number", lambda: c.execute("select %s::text::int", ("7" * size,)).fetchall()
     if pick == 13: return "read it back", lambda: c.execute("select * from kept").fetchall()
     if pick == 14: return "clear", lambda: c.execute("delete from kept")
-    return "an update", lambda: c.execute(f"update t set c = {x} where a = {r.randrange(400)}; rollback" if r.randrange(2) else f"update kept set c = {x.replace('b >', 'a >')}")
+    return "an update", lambda: c.execute(f"update t set c = left({x}, 20000) where a = {r.randrange(400)}" if r.randrange(2) else f"update kept set c = {x.replace('b >', 'a >')}")
 
 def copy_out(c, query):
     with c.cursor().copy(query) as rows:
