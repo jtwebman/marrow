@@ -1,8 +1,14 @@
 /// Reading the catalog as a snapshot shows it, one step at a time.
 namespace catalog
 
-/// Finds tables. Use a new one for each statement: it remembers how far it got when a step stopped.
-pub struct Reader { priv going: Option<Going> }
+/// Finds tables. Use a new one for each statement. It remembers what it has read, not only to save work: a worker keeps
+/// one old version at a time, so a step that needed two and always started over would never end.
+pub struct Reader {
+    priv view: Option<store.View>
+    priv found: std.BTreeMap<Vec<u8>, Option<Item>>
+    priv ranges: std.BTreeMap<Vec<u8>, Vec<Item>>
+    priv going: Option<Going>
+}
 
 /// A range that's being read.
 priv struct Going {
@@ -10,6 +16,8 @@ priv struct Going {
     prefix: Vec<u8>
     range: store.Range
     rows: store.Rows
+    /// Whether `rows` are all there. After a stop some still lack what the snapshot shows.
+    ready: bool
     /// The next of `rows`, and its values so far.
     next: u64
     values: Vec<types.Value>
@@ -20,14 +28,43 @@ priv struct Going {
 
 pub struct Item { key: Vec<u8>, part: Part, values: Vec<types.Value> }
 
-pub fn Reader.new() -> Reader { Reader { going: .None } }
+pub fn Reader.new() -> Reader { Reader { view: .None, found: std.BTreeMap.new<Vec<u8>, Option<Item>>(), ranges: std.BTreeMap.new<Vec<u8>, Vec<Item>>(), going: .None } }
+
+priv fn Reader.look_through(mut r: Reader, v: store.View) {
+    if r.view is .Some(old) && old.at == v.at && old.txn == v.txn { return }
+    r.view = .Some(v)
+    r.found.clear()
+    r.ranges.clear()
+    r.going = .None
+}
+
+/// The row with exactly this key, if there is one. Only for rows that never have long values.
+pub fn Reader.item(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, key: [u8]) -> Option<Item> fails { store.Stop, expr.Error } {
+    r.look_through(v)
+    let k = key.to_vec()
+    if r.found.get_cloned(k) is .Some(known) { return known }
+    let x = item_at(s, mut w, v, key)?
+    r.found.insert(k, x.clone())
+    x
+}
+
+/// Like `items`, but remembers them.
+pub fn Reader.kept_items(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, prefix: [u8]) -> Vec<Item> fails { store.Stop, expr.Error } {
+    r.look_through(v)
+    let k = prefix.to_vec()
+    if r.ranges.get_cloned(k) is .Some(known) { return known }
+    let all = r.items(s, mut w, v, prefix)?
+    r.ranges.insert(k, all.clone())
+    all
+}
 
 /// Every row whose key starts with `prefix`.
 pub fn Reader.items(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, prefix: [u8]) -> Vec<Item> fails { store.Stop, expr.Error } {
-    let same = r.going is .Some(g) && g.view.at == v.at && g.view.txn == v.txn && g.prefix.view_of() == prefix
+    r.look_through(v)
+    let same = r.going is .Some(g) && g.prefix.view_of() == prefix
     let taken = std.mem.take(mut r.going)
     let g = if same && taken is .Some(old) { old } else {
-        Going { view: v, prefix: prefix.to_vec(), range: store.Range.new(prefix, .Some(end_of(prefix)), .Up), rows: store.Rows.new(), next: 0, values: [], long: .None, items: [] }
+        Going { view: v, prefix: prefix.to_vec(), range: store.Range.new(prefix, .Some(end_of(prefix)), .Up), rows: store.Rows.new(), ready: false, next: 0, values: [], long: .None, items: [] }
     }
     let got: Result<Option<expr.Error>, store.Stop> = try g.read(s, mut w)
     match got {
@@ -43,12 +80,14 @@ pub fn Reader.items(mut r: Reader, s: store.Store, mut w: store.Worker, v: store
 /// Reads to the end, or returns what's wrong with the catalog.
 priv fn Going.read(mut g: Going, s: store.Store, mut w: store.Worker) -> Option<expr.Error> fails { store.Stop } {
     loop {
-        while g.next < g.rows.len() {
+        while g.ready && g.next < g.rows.len() {
             if g.read_row(s)? is .Some(e) { return .Some(e) }
             g.next += 1
         }
+        g.ready = false
         if !s.scan_seen(mut w, g.view, TREE, mut g.range, mut g.rows, 100)? { return .None }
         g.next = 0
+        g.ready = true
     }
 }
 
@@ -109,7 +148,6 @@ priv fn fields_of(part: Part, body: [u8]) -> Vec<Got> fails { row.Fault } {
     out
 }
 
-/// The row with exactly this key, if there is one. Only for rows that never have long values.
 priv fn item_at(s: store.Store, mut w: store.Worker, v: store.View, key: [u8]) -> Option<Item> fails { store.Stop, expr.Error } {
     let body: Vec<u8> = []
     if !s.read(mut w, v, TREE, key, mut body)? { return .None }
@@ -171,6 +209,11 @@ pub fn Item.name(i: Item, from: u64) -> str fails { expr.Error } {
 pub fn Reader.load(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32, schema: str) -> Option<Table> fails { store.Stop, expr.Error } {
     let items = r.items(s, mut w, v, table_prefix(id))?
     if items.is_empty() { return .None }
+    .Some(table_from(items, id, schema)?)
+}
+
+/// Puts a table's definition together from its rows, in order.
+priv fn table_from(items: Vec<Item>, id: u32, schema: str) -> Table fails { expr.Error } requires items.len() > 0 {
     let first = items[0]
     if !(first.part is .Table) { fail damaged("table $id has no row of its own") }
     let t = Table {
@@ -186,7 +229,7 @@ pub fn Reader.load(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.
         } else if x.part is .Rule { t.rules.push(rule_from(x, t.columns.len())?) }
         else { fail damaged("table $id has two rows of its own") }
     }
-    .Some(t)
+    t
 }
 
 priv const RULE_KINDS: [RuleKind; 4] = [.NotNull, .Check, .PrimaryKey, .Unique]
@@ -216,13 +259,13 @@ priv fn rule_from(x: Item, columns: u64) -> Rule fails { expr.Error } {
 /// The schemas' numbers and names, by name.
 pub fn Reader.schemas(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View) -> Vec<(u32, str)> fails { store.Stop, expr.Error } {
     let out: Vec<(u32, str)> = []
-    for x in r.items(s, mut w, v, [1u8])? { out.push((x.number(0)?, x.name(1)?)) }
+    for x in r.kept_items(s, mut w, v, [1u8])? { out.push((x.number(0)?, x.name(1)?)) }
     out
 }
 
 /// The numbers and names of a schema's tables, by name.
 pub fn Reader.tables(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, schema: u32) -> Vec<(u32, str)> fails { store.Stop, expr.Error } {
     let out: Vec<(u32, str)> = []
-    for x in r.items(s, mut w, v, relations_of(schema))? { if !x.flag(1) { out.push((x.number(0)?, x.name(5)?)) } }
+    for x in r.kept_items(s, mut w, v, relations_of(schema))? { if !x.flag(1) { out.push((x.number(0)?, x.name(5)?)) } }
     out
 }

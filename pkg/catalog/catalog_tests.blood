@@ -1,0 +1,282 @@
+namespace catalog
+
+// ---- helpers ----
+
+/// Runs one statement, and returns "ok" or the SQLSTATE and message.
+priv fn told(s: store.Store, mut c: Client, mut pw: store.PageWriter, x: Session, query: str) -> str needs { std.sys.Fs } fails { Unready } {
+    let ast = asked(query)?
+    let change = Change.new(ast, ast.statements[0].stmt, c.t)
+    loop {
+        match change.step(s, mut c.w, mut c.t, ast, x, std.u64.MAX) {
+            .Done => return "ok"
+            .Refused { error } => return "${error.code} ${error.message}"
+            .Stopped { stop: .Wait { .. } } => {
+                change.close(s)
+                s.stop_waiting(mut c.t)
+                return "waits"
+            }
+            .Stopped { stop } => clear(s, mut c.w, mut pw, stop)?
+        }
+    }
+}
+
+priv fn client() -> Client { Client { t: store.Txn.new(), w: store.Worker.new(4096, 3), deeds: [], mark: .None, job: .None } }
+
+priv fn finish(s: store.Store, mut c: Client, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    loop { match try s.commit(mut c.w, mut c.t) { .Ok(_) => break, .Err(stop) => clear(s, mut c.w, mut pw, stop)? } }
+    if (try s.flush()) is .Err(error) { fail .Store { error: error.clone() } }
+}
+
+priv fn view_now(s: store.Store, c: Client) -> store.View { store.View { at: s.snapshot(std.u64.MAX), txn: c.t.id } }
+
+priv fn table_now(s: store.Store, mut c: Client, mut pw: store.PageWriter, name: str) -> Table needs { std.sys.Fs } fails { Unready } {
+    let v = view_now(s, c)
+    defer s.let_go(v.at)
+    let query = asked("select * from $name")?
+    match found(s, mut c.w, mut pw, v, mut Reader.new(), mut Cache.new(), someone(), query)? { .Ok(t) => t, .Err(code) => fail .Damaged { why: "$name: $code" } }
+}
+
+priv fn holds(s: store.Store, mut c: Client, mut pw: store.PageWriter, t: Table) -> str needs { std.sys.Fs } fails { Unready } {
+    loop {
+        match try hold(s, mut c.t, t) {
+            .Ok(had) => return if had { "had it" } else { "new" }
+            .Err(.Wait { .. }) => {
+                s.stop_waiting(mut c.t)
+                return "waits"
+            }
+            .Err(stop) => clear(s, mut c.w, mut pw, stop)?
+        }
+    }
+}
+
+priv fn still(s: store.Store, mut c: Client, mut pw: store.PageWriter, t: Table) -> str needs { std.sys.Fs } fails { Unready } {
+    let v = view_now(s, c)
+    defer s.let_go(v.at)
+    loop { match try still_once(s, mut c.w, v, t) { .Ok(said) => return said, .Err(stop) => clear(s, mut c.w, mut pw, stop)? } }
+}
+
+priv fn still_once(s: store.Store, mut w: store.Worker, v: store.View, t: Table) -> str fails { store.Stop } {
+    try {
+        check_still(s, mut w, v, t)?
+        "ok"
+    } catch { expr.Error { code, .. } => code, e => fail e }
+}
+
+// ---- tests ----
+
+test "a table changed after an older snapshot can't be written to with it, and one that's held can't be changed" {
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(s, mut pw)?
+        let (a, b) = (client(), client())
+        for name in ["t", "u", "x"] { assert told(s, mut a, mut pw, someone(), "create table $name (a int primary key, b text unique)")? == "ok" }
+        finish(s, mut a, mut pw)?
+        let (t, u, x) = (table_now(s, mut a, mut pw, "t")?, table_now(s, mut a, mut pw, "u")?, table_now(s, mut a, mut pw, "x")?)
+        assert holds(s, mut a, mut pw, t)? == "new" && holds(s, mut a, mut pw, t)? == "had it" && holds(s, mut b, mut pw, t)? == "new"
+        assert still(s, mut a, mut pw, t)? == "ok"
+        assert told(s, mut b, mut pw, someone(), "drop table t")? == "waits"
+        assert told(s, mut b, mut pw, someone(), "truncate u")? == "ok"
+        assert told(s, mut b, mut pw, someone(), "drop table x")? == "ok"
+        assert holds(s, mut a, mut pw, u)? == "waits"
+        finish(s, mut b, mut pw)?
+        assert holds(s, mut a, mut pw, u)? == "new" && still(s, mut a, mut pw, u)? == "40001"
+        assert holds(s, mut a, mut pw, x)? == "new" && still(s, mut a, mut pw, x)? == "42P01"
+        finish(s, mut a, mut pw)?
+        assert told(s, mut b, mut pw, someone(), "drop table t, u")? == "ok"
+        finish(s, mut b, mut pw)?
+    }
+}
+
+test "the search path says where a table goes and where it's found" {
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(s, mut pw)?
+        let c = client()
+        let x = someone()
+        x.path = ["nope", "s", "public"]
+        for q in ["create table t (a int)", "create schema s", "create table t (b int)", "create table public.u (a int)"] { assert told(s, mut c, mut pw, x, q)? == "ok" }
+        assert table_now(s, mut c, mut pw, "public.t")?.columns[0].name == "a"
+        assert table_now(s, mut c, mut pw, "s.t")?.columns[0].name == "b"
+        assert told(s, mut c, mut pw, x, "truncate u")? == "ok"
+        x.path = ["pg_catalog", "public"]
+        assert told(s, mut c, mut pw, x, "create table v (a int)")? == "42501 permission denied to create \"pg_catalog.v\""
+        x.path = []
+        assert told(s, mut c, mut pw, x, "create table v (a int)")? == "3F000 no schema has been selected to create in"
+        assert told(s, mut c, mut pw, x, "drop table u")? == "42P01 table \"u\" does not exist"
+        x.path = ["pg_temp"]
+        assert told(s, mut c, mut pw, x, "create table v (a int)")? == "0A000 not supported yet: tables in pg_temp"
+    }
+}
+
+test "defaults and checks mean what they did when the table was made" {
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(s, mut pw)?
+        let c = client()
+        let x = someone()
+        x.env = types.Env.new(1000, types.Zone.parse("1")?)
+        x.env.order = .Dmy
+        assert told(s, mut c, mut pw, x, "create table t (a timestamptz default '02/01/2020 10:00', b timestamp default 'now', c timestamptz default now(), d int default 1 + 1 /* two */, e varchar(3) default null, check (a < '02/01/2020 10:00') -- one\n, check (d > 1))")? == "ok"
+        finish(s, mut c, mut pw)?
+        let t = table_now(s, mut c, mut pw, "t")?
+        let later = types.Env.new(5_000_000, types.Zone.utc())
+        let got: Vec<str> = []
+        for column in t.columns { got.push(if column.default_program()? is .Some(p) { p.once([], later)?.to_text(later) } else { "none" }) }
+        // The dates are the 2nd of January, 10:00 an hour east of UTC; `now()` is when a row is added, and 'now' isn't.
+        assert got == ["2020-01-02 09:00:00+00", "2000-01-01 01:00:00.001", "2000-01-01 00:00:05+00", "2", ""]
+        let answers: Vec<str> = []
+        for r in t.rules {
+            let .Some(p) = t.check_program(r)? else { continue }
+            for text in ["2020-01-02 08:59:00+00", "2020-01-02 09:00:00+00"] {
+                let row: Vec<types.Value> = [types.Value.parse(.Timestamptz, text, types.NO_TYPMOD, later)?, .Null, .Null, .Int4(1), .Null]
+                let m = expr.Machine.new(p, [])
+                let missing = m.run(p, later) { input, mut into => put_column(input, row, mut into) }?
+                assert missing.is_none()
+                answers.push(m.value(p).to_text(later))
+            }
+        }
+        assert answers == ["t", "f", "f", "f"]
+    }
+}
+
+priv fn put_column(input: expr.Input, row: Vec<types.Value>, mut into: types.Value) -> bool {
+    if input is .Column(p) { into = row[p.column].clone() }
+    true
+}
+
+test "a database made by a later version isn't touched" {
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(s, mut pw)?
+        prepare(s, mut pw)?
+        let c = client()
+        let row = Put { key: format_key(), part: .Format, values: [.Int4(FORMAT + 1), .Text("later")], is_new: false }
+        let change = blank(sql.Id<sql.Stmt> { at: 0 })
+        assert (try change.put(s, mut c.w, mut c.t, row)) == .Ok(.Some(true))
+        finish(s, mut c, mut pw)?
+        let how = try prepare(s, mut pw)
+        assert how is .Err(.TooNew { format: 2 })
+    }
+}
+
+test "older rows without the newest columns can be read" {
+    let columns = columns_of(.Schema)
+    let less: Vec<row.Column> = []
+    for of in columns { less.push(row.Column { of }) }
+    let more = less.clone()
+    more.push(row.Column { of: .Text })
+    let id: types.Value = .Int8(2200)
+    let sources: [row.Source; 1] = [.Set(id)]
+    let body: Vec<u8> = []
+    row.write(row.Layout.new(less)?, sources, .None, mut body)?
+    assert row.Row.open(row.Layout.new(more)?, body)?.field(1)? is .Missing
+}
+
+/// The rows of one table, as the catalog keeps them.
+priv fn rows_of_table() -> Vec<Put> {
+    let when = Written { text: "now()", now: 5, zone: "UTC", order: .Mdy }
+    let t = Table {
+        id: 20_000, stamp: 20_001, schema_id: PUBLIC, schema: "public", name: "t", tree: store.Tree { id: 20_002, root: 7 }, options: "fillfactor=70"
+        columns: [
+            Column { name: "a", of: .Int4, typmod: -1, not_null: true, collation: "", default: .None }
+            Column { name: "b", of: .Varchar, typmod: 14, not_null: false, collation: "C", default: .Some(when.clone()) }
+        ]
+        rules: [
+            Rule { name: "t_check", kind: .Check, columns: [0, 1], condition: .Some(when) }
+            Rule { name: "t_a_not_null", kind: .NotNull, columns: [0] }
+            Rule { name: "t_pkey", kind: .PrimaryKey, columns: [0], index: 20_003 }
+            Rule { name: "t_b_a_key", kind: .Unique, columns: [1, 0], nulls_distinct: false, index: 20_004, tree: .Some(store.Tree { id: 20_005, root: 9 }) }
+        ]
+    }
+    let out: Vec<Put> = [t.own_row(true)]
+    for i in 0..t.columns.len() { out.push(t.column_row(i)) }
+    for i in 0..t.rules.len() { out.push(t.rule_row(i, true)) }
+    out
+}
+
+/// Reads rows as `Reader` does, except for values that are elsewhere.
+priv fn read_back(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Table fails { expr.Error } {
+    let items: Vec<Item> = []
+    for (key, body) in rows {
+        let .Some(part) = part_of(key) else { fail damaged("no such part") }
+        let .Ok(fields) = try fields_of(part, body) else { fail damaged("no such row") }
+        let of = columns_of(part)
+        let values: Vec<types.Value> = []
+        for i in 0..of.len() {
+            values.push(match fields[i] {
+                .Missing | .Null => .Null
+                .Here(b) => (try types.Value.from_stored(of[i], b)).ok() ?? fail damaged("no such value")
+                _ => fail damaged("not here")
+            })
+        }
+        items.push(Item { key: key.clone(), part, values })
+    }
+    if items.is_empty() { fail damaged("nothing") }
+    table_from(items, 20_000, "public")?
+}
+
+priv fn stored(rows: Vec<Put>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for p in rows {
+        let body: Vec<u8> = []
+        let sources: Vec<row.Source> = []
+        for x in p.values { sources.push(.Set(x)) }
+        assert (try row.write(layout_of(p.part), sources, .None, mut body)).is_ok()
+        out.push((p.key.clone(), body))
+    }
+    out
+}
+
+/// Uses everything in a definition, as whoever runs queries would.
+priv fn use_it(t: Table) {
+    let _ = try t.layout()
+    let _ = t.named(.None)
+    let _ = t.trees()
+    let _ = all_of(t)
+    for c in t.columns { let _ = try c.default_program() }
+    for r in t.rules { let _ = try t.check_program(r) }
+}
+
+test "a definition reads back as it was" {
+    let t = read_back(stored(rows_of_table()))?
+    let again: Vec<Put> = [t.own_row(true)]
+    for i in 0..t.columns.len() { again.push(t.column_row(i)) }
+    for i in 0..t.rules.len() { again.push(t.rule_row(i, true)) }
+    assert stored(again) == stored(rows_of_table())
+    assert t.key() == .Some([0]) && t.column("b") == .Some(1) && t.column("c") == .None && t.trees().len() == 2
+}
+
+test "damaged definitions are refused or read, but never stop the process" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let sound = stored(rows_of_table())
+    let refused: u64 = 0
+    for _ in 0..3000 {
+        let rows = sound.clone()
+        for _ in 0..1 + r.below(3) {
+            let i = r.below(rows.len())
+            let (key, body) = rows[i].clone()
+            match r.below(6) {
+                0 => if body.len() > 0 { body.truncate(r.below(body.len())) }
+                1 => body.push(r.below(256).to_u8())
+                2 => if key.len() > 0 { key[r.below(key.len())] = r.below(8).to_u8() }
+                3 => rows[r.below(rows.len())] = (key.clone(), body.clone())
+                _ => if body.len() > 0 { body[r.below(body.len())] = r.below(256).to_u8() }
+            }
+            rows[i] = (key, body)
+        }
+        match try read_back(rows) { .Ok(t) => use_it(t), .Err(e) => { assert e.code == "XX001"; refused += 1 } }
+    }
+    assert refused > 300
+}

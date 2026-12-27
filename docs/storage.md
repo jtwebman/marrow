@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R25** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R28** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -129,6 +129,15 @@ Some old versions leave work behind when nobody can see them any more: a deleted
 - **A deletion marker is put back by undo only if its own transaction isn't settled yet.** Once everyone sees that commit, its cleaning may already have passed, and the marker would stay for good. So undoing a row that was put over a settled marker removes the key instead.
 - **R25. The pages of a big value are listed in history before they're made,** a group at a time. The list goes in the log too, because replay can't find it in any page. If the transaction doesn't commit, undo frees the ones that exist. Each value page names the transaction that made it, because an unused number may have gone to someone else.
 
+### Making and dropping trees
+
+`CREATE TABLE`, `DROP TABLE` and `TRUNCATE` make and drop whole trees as part of a transaction. Each leaves a history record with the tree's number and root, so undoing frees a tree that was made, and cleaning after the commit frees one that was dropped. Until then its pages stay as they are, and older snapshots read on in it. `TRUNCATE` is a new, empty tree put in the place of the old one.
+
+- **R26. A tree is freed from its last page back, and only after every earlier commit has been cleaned up after.** The last leaf's big values go first, counted as in R24. Then the leaf goes in one log record with its parent's link to it, so after a crash what's left is still a tree, and its last leaf is where to go on. The root goes last, which tells everyone the tree is gone. Earlier commits come first because they may still have markers and values to remove in it.
+- **R27. An object number is never used again,** and the log says a batch of 64 is taken before the first is handed out. A tree's pages carry its number, so a page that has moved on to another tree can't be taken for one of the old tree's.
+- **R28. Whoever changes rows of a table holds it together with others until the transaction ends; whoever drops, empties or alters it holds it alone.** So nobody writes to a tree that was dropped, and nobody drops one with unfinished changes in it. Readers hold nothing, because their snapshot keeps what they read; Postgres makes them wait. The locks are in memory only, by object number. A lock isn't given before the last commit it had to wait for is flushed (R3), and new holders queue behind whoever waits to have it alone, so a busy table can still be dropped. Waiting goes through the same list as for rows, so deadlocks are found.
+- **Locks last until the transaction ends,** also when it goes back to a savepoint. Postgres then gives them back. Keeping them only makes others wait longer.
+
 ### History (`app.db-history-1`, `-2`, ..)
 
 - **Append-only files of 64 MB,** numbered in order. Each event loop fills its own 1 MB block of the newest file, so writers don't queue for one. Flushed 4 KB sectors are never written again, as in the log.
@@ -171,6 +180,19 @@ One event loop serves thousands of connections, so storage never blocks it. A ca
 
 The caller sets the query aside and tries the same step again when told to. Helper threads do the disk reads, flushes and checkpoints. A program using Marrow as a library gets a plain call that waits.
 
+## The catalog
+
+`pkg/catalog` keeps schemas and tables as rows in a tree of their own, so making and changing them is transactional like everything else.
+
+- **It's the first tree of every database:** tree 1, whose root is page 0. The first opening makes it in one transaction, with the schema `public`. A crash in the middle leaves an empty database, and the next opening does it again.
+- **One tree holds everything,** and the start of a key says what kind of row it is: the format, schemas by name, tables and indexes by schema and name, everything about one table together, and the names of constraints. `pkg/catalog/layout.blood` lists them.
+- **Versions:** later versions can add columns to the end of a row and new kinds of rows without changing the format. Anything else raises the format number, and a database with a newer one isn't opened.
+- **Defaults and checks are kept as their author wrote them,** together with the time, time zone and date order their literals were read with, so `'now'` or `'01/02/2026'` keep meaning what they did.
+- **A table's stamp** is a new object number each time anything about it changes, kept beside its name. A cached definition counts only if its stamp is what the snapshot shows, so nobody ever uses a wrong one.
+- **Statements that change tables look at what there is now,** not at what the transaction's snapshot shows, as in Postgres. They lock what they find, and look again with a new snapshot if a lock was new. Creating a table holds its schema together with others; dropping a schema holds it and its tables alone.
+- **Whoever writes to a table** holds it first, and finds it again with a new snapshot if that was new. With a snapshot that's kept, a table that has changed since gives `40001`, and one that's gone `42P01`.
+- **Names are taken before anything else is made.** If two transactions make the same table, the second waits for the first, and then looks again.
+
 ## Memory
 
 - One budget covers the page cache, changed pages, the commit list, open transactions and query work. Page frames are allocated when the database opens. Everything else asks the budget first and gets `53200` if it's spent.
@@ -195,7 +217,7 @@ The caller sets the query aside and tries the same step again when told to. Help
 | Promise in `plan.md` | Kept by |
 |---|---|
 | All or nothing, even across a power cut | R4, R17, R20, recovery's undo, one commit record |
-| Creating and changing tables too | The catalogue is ordinary rows, and new pages are undone like any change |
+| Creating and changing tables too | The catalog is ordinary rows, and whole trees are made and dropped with the transaction (R26 to R28) |
 | A commit that breaks a rule changes nothing | Checked before the commit record; rollback uses history |
 | Read committed and repeatable read | Snapshots, history, R3, R13, R14 |
 | Refuse levels we don't have | Not storage's job: S2-7 and S3-4 |

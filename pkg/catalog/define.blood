@@ -4,23 +4,23 @@ namespace catalog
 
 /// Which names a schema has already.
 pub struct Facts {
-    relations: Map<str, bool>
-    rules: Map<str, bool>
+    relations: std.BTreeMap<str, bool>
+    rules: std.BTreeMap<str, bool>
     /// Names that were asked for and aren't known yet. Until they are, nothing that came out can be trusted.
     more_relations: Vec<str>
     more_rules: Vec<str>
 }
 
-pub fn Facts.new() -> Facts { Facts { relations: Map.new<str, bool>(), rules: Map.new<str, bool>(), more_relations: [], more_rules: [] } }
+pub fn Facts.new() -> Facts { Facts { relations: std.BTreeMap.new<str, bool>(), rules: std.BTreeMap.new<str, bool>(), more_relations: [], more_rules: [] } }
 
 pub fn Facts.has_relation(mut f: Facts, name: str) -> bool {
-    if f.relations.lookup(name) is .Some(there) { return there }
+    if f.relations.get_cloned(name) is .Some(there) { return there }
     f.more_relations.push(name.clone())
     false
 }
 
 pub fn Facts.has_rule(mut f: Facts, name: str) -> bool {
-    if f.rules.lookup(name) is .Some(there) { return there }
+    if f.rules.get_cloned(name) is .Some(there) { return there }
     f.more_rules.push(name.clone())
     false
 }
@@ -51,6 +51,11 @@ priv struct Defining {
     checks: Vec<sql.Constraint>
     not_nulls: Vec<NotNull>
     warnings: Vec<str>
+    /// The columns by name, and the names of the constraints so far.
+    places: std.BTreeMap<str, u64>
+    names: std.BTreeSet<str>
+    /// For a made-up name, the first number that may not be taken yet.
+    passes: std.BTreeMap<str, u64>
 }
 
 priv const NAME_ROOM: u64 = 63
@@ -62,7 +67,7 @@ priv fn is_system_column(name: str) -> bool {
 }
 
 priv fn define(ast: sql.Ast, c: sql.CreateTable, session: Session, schema: str, table: str, mut facts: Facts) -> Definition fails { expr.Error } {
-    let d = Defining { ast, session, schema: schema.clone(), table: table.clone(), columns: [], defaults: [], keys: [], checks: [], not_nulls: [], warnings: [] }
+    let d = Defining { ast, session, schema: schema.clone(), table: table.clone(), columns: [], defaults: [], keys: [], checks: [], not_nulls: [], warnings: [], places: std.BTreeMap.new<str, u64>(), names: std.BTreeSet.new<str>(), passes: std.BTreeMap.new<str, u64>() }
     // Columns and constraints in the order they were written.
     let (i, k) = (0u32, 0u32)
     while i < c.columns.len || k < c.constraints.len {
@@ -143,6 +148,7 @@ priv fn Defining.add_column(mut d: Defining, c: sql.Column) fails { expr.Error }
         not_null = .Some(true)
         d.not_nulls.push(NotNull { name: .None, column: name.clone() })
     }
+    if !d.places.contains(name) { d.places.insert(name.clone(), d.columns.len()) }
     d.columns.push(Column { name, of: t.of, typmod: t.typmod, not_null: not_null == .Some(true), collation, default: .None })
     d.defaults.push(default)
 }
@@ -191,10 +197,7 @@ priv fn Defining.names(d: Defining, names: sql.Names) -> Vec<str> {
     out
 }
 
-priv fn Defining.place(d: Defining, name: str) -> Option<u64> {
-    for i in 0..d.columns.len() { if d.columns[i].name == name { return .Some(i) } }
-    .None
-}
+priv fn Defining.place(d: Defining, name: str) -> Option<u64> { d.places.get_cloned(name) }
 
 /// Checks what the keys are on, and leaves out those that say what another does. The primary key goes first.
 priv fn Defining.check_keys(mut d: Defining) fails { expr.Error } {
@@ -219,19 +222,23 @@ priv fn Defining.check_keys(mut d: Defining) fails { expr.Error } {
     }
     let kept: Vec<Key> = []
     if primary is .Some(k) { kept.push(k.clone()) }
+    let first = std.BTreeMap.new<(bool, Vec<str>), u64>()
+    if primary is .Some(k) { first.insert((true, k.columns.clone()), 0) }
     for k in others {
-        let same: Option<u64> = .None
-        for i in 0..kept.len() { if same.is_none() && kept[i].columns == k.columns && kept[i].nulls_distinct == k.nulls_distinct { same = .Some(i) } }
-        if same is .Some(i) { if kept[i].name.is_none() { kept[i].name = k.name.clone() } } else { kept.push(k.clone()) }
+        let what = (k.nulls_distinct, k.columns.clone())
+        if first.get_cloned(what) is .Some(i) { if kept[i].name.is_none() { kept[i].name = k.name.clone() } } else {
+            first.insert(what, kept.len())
+            kept.push(k.clone())
+        }
     }
     d.keys = kept
 }
 
 priv fn Defining.check_columns(d: Defining) fails { expr.Error } {
     if d.columns.len() > row.MAX_COLUMNS { fail refused("54011", "tables can have at most ${row.MAX_COLUMNS} columns") }
-    let seen: Map<str, u64> = Map.new<str, u64>()
-    for c in d.columns { seen.insert(c.name.clone(), (seen.lookup(c.name) ?? 0) + 1) }
-    for c in d.columns { if (seen.lookup(c.name) ?? 0) > 1 { fail refused("42701", "column \"${c.name}\" specified more than once") } }
+    let twice = std.BTreeSet.new<str>()
+    for i in 0..d.columns.len() { if d.place(d.columns[i].name) != .Some(i) { let _ = twice.insert(d.columns[i].name.clone()) } }
+    for c in d.columns { if twice.contains(c.name) { fail refused("42701", "column \"${c.name}\" specified more than once") } }
     for c in d.columns { if is_system_column(c.name) { fail refused("42701", "column name \"${c.name}\" conflicts with a system column name") } }
 }
 
@@ -260,7 +267,6 @@ priv fn Defining.add_defaults(mut d: Defining) fails { expr.Error } {
 priv fn Defining.add_checks(mut d: Defining, mut rules: Vec<Rule>, mut facts: Facts) fails { expr.Error } {
     if d.checks.is_empty() { return }
     let scope = expr.Scope { tables: [expr.Table { schema: d.schema.clone(), name: d.table.clone(), columns: named_columns(d.columns) }] }
-    let taken: Vec<str> = []
     let checks = d.checks.clone()
     for r in checks {
         let .Check { condition } = r.rule else { continue }
@@ -272,10 +278,10 @@ priv fn Defining.add_checks(mut d: Defining, mut rules: Vec<Rule>, mut facts: Fa
         d.warnings.append_move(move warned)
         let name = if r.name is .Some(n) {
             let given = d.ast.text(n).to_owned()
-            if taken.contains(given) { fail refused("42710", "check constraint \"$given\" already exists") }
+            if d.names.contains(given) { fail refused("42710", "check constraint \"$given\" already exists") }
             given
-        } else { pick_rule_name(d.table, if columns.len() == 1 { d.columns[columns[0]].name.clone() } else { "" }, "check", taken, mut facts) }
-        taken.push(name.clone())
+        } else { d.pick_rule_name(if columns.len() == 1 { d.columns[columns[0]].name.clone() } else { "" }, "check", mut facts) }
+        let _ = d.names.insert(name.clone())
         rules.push(Rule { name, kind: .Check, columns, condition: d.written(r) })
     }
 }
@@ -283,60 +289,57 @@ priv fn Defining.add_checks(mut d: Defining, mut rules: Vec<Rule>, mut facts: Fa
 // ---- not null ----
 
 priv fn Defining.add_not_nulls(mut d: Defining, mut rules: Vec<Rule>, mut facts: Facts) fails { expr.Error } {
-    let checks = rules.len()
-    let taken: Vec<str> = []
-    let done: Vec<bool> = Vec.filled(d.not_nulls.len(), false)
-    for i in 0..d.not_nulls.len() {
-        if done[i] { continue }
-        let column = d.not_nulls[i].column.clone()
+    let all = d.not_nulls.clone()
+    let same = std.BTreeMap.new<str, Vec<u64>>()
+    for i in 0..all.len() {
+        let list = same.get_cloned(all[i].column) ?? []
+        list.push(i)
+        same.insert(all[i].column.clone(), list)
+    }
+    for i in 0..all.len() {
+        let column = all[i].column.clone()
+        let list = same.get_cloned(column) ?? []
+        if list[0] != i { continue }
         let .Some(place) = d.place(column) else {
             if is_system_column(column) { fail refused("0A000", "cannot add not-null constraint on system column \"$column\"") }
             fail refused("42703", "column \"$column\" of relation \"${d.table}\" does not exist")
         }
-        let given = d.not_nulls[i].name.clone()
-        for k in i + 1..d.not_nulls.len() {
-            if d.not_nulls[k].column != column { continue }
-            done[k] = true
-            if d.not_nulls[k].name is .Some(other) {
-                if given is .Some(x) && x != other { fail refused("42601", "conflicting not-null constraint names \"$x\" and \"$other\"") }
-                given = .Some(other.clone())
-            }
+        let given: Option<str> = .None
+        for k in list {
+            let .Some(other) = all[k].name else { continue }
+            if given is .Some(x) && x != other { fail refused("42601", "conflicting not-null constraint names \"$x\" and \"$other\"") }
+            given = .Some(other.clone())
         }
         let name = if given is .Some(x) {
-            let twice = taken.contains(x)
-            for r in rules[..checks] { twice = twice || r.name == x }
-            if twice { fail refused("42710", "constraint \"$x\" for relation \"${d.table}\" already exists") }
+            if d.names.contains(x) { fail refused("42710", "constraint \"$x\" for relation \"${d.table}\" already exists") }
             x.clone()
-        } else { pick_rule_name(d.table, column, "not_null", names_of(rules), mut facts) }
-        taken.push(name.clone())
+        } else { d.pick_rule_name(column, "not_null", mut facts) }
+        let _ = d.names.insert(name.clone())
         d.columns[place].not_null = true
         rules.push(Rule { name, kind: .NotNull, columns: [place.to_u32()] })
     }
 }
 
-priv fn names_of(rules: Vec<Rule>) -> Vec<str> {
-    let out: Vec<str> = []
-    for r in rules { out.push(r.name.clone()) }
-    out
-}
-
 // ---- keys ----
 
-priv fn Defining.add_keys(d: Defining, mut rules: Vec<Rule>, mut facts: Facts) fails { expr.Error } {
+priv fn Defining.add_keys(mut d: Defining, mut rules: Vec<Rule>, mut facts: Facts) fails { expr.Error } {
     // The names of relations this statement makes.
-    let made: Vec<str> = [d.table.clone()]
-    for k in d.keys {
+    let made = std.BTreeSet.new<str>()
+    let _ = made.insert(d.table.clone())
+    let keys = d.keys.clone()
+    for k in keys {
         if k.columns.len() > row.MAX_KEY_COLUMNS { fail refused("54011", "cannot use more than ${row.MAX_KEY_COLUMNS} columns in an index") }
         let columns: Vec<u32> = []
         for name in k.columns { columns.push((d.place(name) ?? fail refused("0A000", "index creation on system columns is not supported")).to_u32()) }
         let name = if k.name is .Some(given) { given.clone() } else {
             let on = if k.primary { "" } else { joined(k.columns) }
-            pick_relation_name(d.table, on, if k.primary { "pkey" } else { "key" }, made, names_of(rules), mut facts)
+            d.pick_index_name(on, if k.primary { "pkey" } else { "key" }, made, mut facts)
         }
         let options = read_options(d.ast, k.options, true)?
         if made.contains(name) || facts.has_relation(name) { fail refused("42P07", "relation \"$name\" already exists") }
-        for r in rules { if r.name == name { fail refused("42710", "constraint \"$name\" for relation \"${d.table}\" already exists") } }
-        made.push(name.clone())
+        if d.names.contains(name) { fail refused("42710", "constraint \"$name\" for relation \"${d.table}\" already exists") }
+        let _ = d.names.insert(name.clone())
+        let _ = made.insert(name.clone())
         rules.push(Rule { name, kind: if k.primary { .PrimaryKey } else { .Unique }, columns, nulls_distinct: k.nulls_distinct, options })
     }
 }
@@ -379,21 +382,30 @@ priv fn cut(s: str, len: u64) -> str {
 }
 
 /// No two constraints in a schema get the same name, unless someone asks for it.
-priv fn pick_rule_name(table: str, column: str, label: str, taken: Vec<str>, mut facts: Facts) -> str {
-    let pass: u64 = 0
+priv fn Defining.pick_rule_name(mut d: Defining, column: str, label: str, mut facts: Facts) -> str {
+    let plain = made_name(d.table, column, label)
+    let pass = d.passes.get_cloned(plain) ?? 0
     loop {
-        let name = made_name(table, column, if pass == 0 { label.clone() } else { "$label$pass" })
-        if !taken.contains(name) && !facts.has_rule(name) { return name }
+        let name = if pass == 0 { plain.clone() } else { made_name(d.table, column, "$label$pass") }
         pass += 1
+        if !d.names.contains(name) && !facts.has_rule(name) {
+            d.passes.insert(plain, pass)
+            return name
+        }
     }
 }
 
-priv fn pick_relation_name(table: str, on: str, label: str, made: Vec<str>, rules: Vec<str>, mut facts: Facts) -> str {
-    let pass: u64 = 0
+/// `made` has the names of the relations this statement makes.
+priv fn Defining.pick_index_name(mut d: Defining, on: str, label: str, made: std.BTreeSet<str>, mut facts: Facts) -> str {
+    let plain = made_name(d.table, on, label)
+    let pass = d.passes.get_cloned(plain) ?? 0
     loop {
-        let name = made_name(table, on, if pass == 0 { label.clone() } else { "$label$pass" })
-        if !made.contains(name) && !rules.contains(name) && !facts.has_relation(name) && !facts.has_rule(name) { return name }
+        let name = if pass == 0 { plain.clone() } else { made_name(d.table, on, "$label$pass") }
         pass += 1
+        if !made.contains(name) && !d.names.contains(name) && !facts.has_relation(name) && !facts.has_rule(name) {
+            d.passes.insert(plain, pass)
+            return name
+        }
     }
 }
 

@@ -1,0 +1,771 @@
+namespace catalog
+
+// ---- what there should be ----
+
+priv const PATH: str = "cat.db"
+priv const SESSIONS: u64 = 3
+priv const HOMES: [str; 3] = ["public", "s", "r"]
+priv const TITLES: [str; 2] = ["t", "u"]
+priv const ROW_KEYS: u64 = 40
+/// Long enough that these texts don't fit in their rows.
+priv const LONG: u64 = 1500
+
+priv struct RowText { seed: u64, len: u64 }
+
+/// A table: which of the definitions it was made from, and its rows.
+priv struct Kept { shape: u64, rows: Map<u64, RowText> }
+
+priv struct World { schemas: Vec<str>, tables: Map<str, Kept> }
+
+priv enum Ddl {
+    NewSchema { name: str, maybe: bool }
+    DropSchema { name: str, cascade: bool }
+    NewTable { schema: str, name: str, shape: u64, maybe: bool }
+    DropTable { schema: str, name: str, maybe: bool }
+    Empty { schema: str, name: str }
+}
+
+priv enum Deed {
+    Ddl(Ddl)
+    Row { table: str, key: u64, text: Option<RowText> }
+}
+
+priv fn long_text(shape: u64) -> str { std.text.repeat("xy$shape", LONG / 3) }
+
+priv fn shape_text(shape: u64) -> str {
+    match shape {
+        0 => "(a int primary key, b text)"
+        1 => "(a int primary key, b text unique, c int default 7 check (c > 0))"
+        2 => "(a int not null, b text, unique (a, b), check (b <> '${long_text(2)}'))"
+        _ => "(a int primary key, b text default '${long_text(3)}', unique (b), unique (b, a))"
+    }
+}
+
+priv fn Ddl.text(d: Ddl) -> str {
+    match d {
+        .NewSchema { name, maybe } => "create schema ${if maybe { "if not exists " } else { "" }}$name"
+        .DropSchema { name, cascade } => "drop schema $name${if cascade { " cascade" } else { "" }}"
+        .NewTable { schema, name, shape, maybe } => "create table ${if maybe { "if not exists " } else { "" }}$schema.$name ${shape_text(shape)}"
+        .DropTable { schema, name, maybe } => "drop table ${if maybe { "if exists " } else { "" }}$schema.$name"
+        .Empty { schema, name } => "truncate $schema.$name"
+    }
+}
+
+/// Does what a statement should, and returns "ok" or the SQLSTATE.
+priv fn World.run(mut w: World, d: Ddl) -> str {
+    match d {
+        .NewSchema { name, maybe } => {
+            if w.schemas.contains(name) { return if maybe { "ok" } else { "42P06" } }
+            w.schemas.push(name.clone())
+        }
+        .DropSchema { name, cascade } => {
+            if !w.schemas.contains(name) { return "3F000" }
+            for title in TITLES {
+                let full = "$name.$title"
+                if !w.tables.contains(full) { continue }
+                if !cascade { return "2BP01" }
+                let _ = w.tables.remove(full)
+            }
+            w.schemas = w.schemas.filter { x => x != name }
+        }
+        .NewTable { schema, name, shape, maybe } => {
+            if !w.schemas.contains(schema) { return "3F000" }
+            if w.tables.contains("$schema.$name") { return if maybe { "ok" } else { "42P07" } }
+            w.tables.insert("$schema.$name", Kept { shape, rows: Map.new<u64, RowText>() })
+        }
+        .DropTable { schema, name, maybe } => {
+            if !w.schemas.contains(schema) { return if maybe { "ok" } else { "3F000" } }
+            if w.tables.remove("$schema.$name").is_none() && !maybe { return "42P01" }
+        }
+        .Empty { schema, name } => {
+            if !w.schemas.contains(schema) { return "3F000" }
+            let .Some(t) = w.tables.get_cloned("$schema.$name") else { return "42P01" }
+            w.tables.insert("$schema.$name", Kept { shape: t.shape, rows: Map.new<u64, RowText>() })
+        }
+    }
+    "ok"
+}
+
+priv fn World.with_deeds(w: World, deeds: Vec<Deed>) -> World {
+    let out = w.clone()
+    for d in deeds {
+        match d {
+            .Ddl(x) => { let _ = out.run(x) }
+            .Row { table, key, text } => {
+                let .Some(t) = out.tables.get_cloned(table) else { continue }
+                if text is .Some(x) { t.rows.insert(key, x.clone()) } else { let _ = t.rows.remove(key) }
+                out.tables.insert(table.clone(), t)
+            }
+        }
+    }
+    out
+}
+
+// ---- helpers ----
+
+priv fn env() -> types.Env { types.Env.new(0, types.Zone.utc()) }
+
+priv fn someone() -> Session { Session.new("me", "db", env()) }
+
+priv fn asked(query: str) -> sql.Ast fails { Unready } { sql.parse(query) catch { sql.Error { message, .. } => fail .Damaged { why: "$query: $message" } } }
+
+/// Like `assert_eq`, but also for where a test's own checks can't be used.
+priv fn expect(what: str, got: str, want: str) fails { Unready } { if got != want { fail .Damaged { why: "$what: $got, not $want" } } }
+
+priv fn big_key(key: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(key)
+    out
+}
+
+priv fn RowText.text(r: RowText) -> str {
+    let out: str = ""
+    let x = r.seed
+    while out.len() < r.len {
+        x = std.hash.mix64(x + 1)
+        out.push("$x")
+    }
+    out[..r.len].clone()
+}
+
+/// Rows in these tests have one text, wherever it is.
+priv fn text_layout() -> row.Layout {
+    let columns: [row.Column; 1] = [row.Column { of: .Text }]
+    match try row.Layout.new(columns) { .Ok(l) => l, .Err(_) => { assert false; layout_of(.RuleName) } }
+}
+
+/// A reader's step, until it works or is refused.
+priv fn found(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, v: store.View, mut r: Reader, mut cache: Cache, x: Session, ast: sql.Ast) -> Result<Table, str> needs { std.sys.Fs } fails { Unready } {
+    let sql.Stmt.Select { select } = ast.stmt(ast.statements[0].stmt) else { return .Err("not a query") }
+    let .Query { sources, .. } = ast.select(select).body else { return .Err("not a query") }
+    loop {
+        match try find_once(s, mut w, v, mut r, mut cache, x, ast, ast.item(sources, 0)) {
+            .Ok(got) => return got
+            .Err(stop) => clear(s, mut w, mut pw, stop)?
+        }
+    }
+}
+
+priv fn find_once(s: store.Store, mut w: store.Worker, v: store.View, mut r: Reader, mut cache: Cache, x: Session, ast: sql.Ast, id: sql.Id<sql.From>) -> Result<Table, str> fails { store.Stop } {
+    try { .Ok(r.find(s, mut w, v, x, ast, id, mut cache)?) } catch { expr.Error { code, message, .. } => .Err(if code == "42P01" { code } else { "$code $message" }), e => fail e }
+}
+
+// ---- the story ----
+
+priv struct Job { ddl: Ddl, ast: sql.Ast, change: Change, before: Option<row.Past> }
+
+priv struct Client { t: store.Txn, w: store.Worker, deeds: Vec<Deed>, mark: Option<(Option<row.Past>, u64)>, job: Option<Job> }
+
+priv struct Watcher { v: store.View, world: World }
+
+pub struct Story {
+    r: std.rand.Rng
+    world: World
+    clients: Vec<Client>
+    watchers: Vec<Watcher>
+    cache: Cache
+    cleaner: store.Cleaner
+    commits: u64
+    counter: store.Tree
+    /// How often each thing happened, to see that the story isn't dull.
+    done: Map<str, u64>
+}
+
+pub fn Story.new(seed: u64) -> Story {
+    let s = Story {
+        r: std.rand.seeded(seed), world: World { schemas: ["public"], tables: Map.new<str, Kept>() }, clients: [], watchers: [], cache: Cache.new()
+        cleaner: store.Cleaner.new(), commits: 0, counter: TREE, done: Map.new<str, u64>()
+    }
+    s.start_over()
+    s
+}
+
+/// What closing the store does to whatever was open.
+pub fn Story.start_over(mut st: Story) {
+    st.clients = []
+    st.watchers = []
+    st.cache = Cache.new()
+    st.cleaner = store.Cleaner.new()
+    for _ in 0..SESSIONS { st.clients.push(Client { t: store.Txn.new(), w: store.Worker.new(4096, 3), deeds: [], mark: .None, job: .None }) }
+}
+
+pub fn Story.count(mut st: Story, what: str) {
+    st.done.insert(what.clone(), (st.done.lookup(what) ?? 0) + 1)
+}
+
+/// Makes the table that counts commits.
+pub fn Story.begin(mut st: Story, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    let ast = asked("create table counter (n int primary key)")?
+    let c = st.clients[0].clone()
+    let change = Change.new(ast, ast.statements[0].stmt, c.t)
+    loop {
+        match change.step(s, mut c.w, mut c.t, ast, someone(), std.u64.MAX) {
+            .Done => break
+            .Stopped { stop } => clear(s, mut c.w, mut pw, stop)?
+            .Refused { error } => fail .Damaged { why: error.message }
+        }
+    }
+    let v = store.View { at: s.snapshot(std.u64.MAX), txn: c.t.id }
+    let query = asked("select * from counter")?
+    let got = found(s, mut c.w, mut pw, v, mut Reader.new(), mut st.cache, someone(), query)?
+    s.let_go(v.at)
+    if got is .Ok(t) { st.counter = t.tree } else { assert false }
+    loop { match try s.write(mut c.w, mut c.t, st.counter, big_key(0), .Insert { body: counted(0) }, .None) { .Ok(how) => { assert how is .Done; break }, .Err(stop) => clear(s, mut c.w, mut pw, stop)? } }
+    st.clients[0] = c
+    st.commit(0, s, mut pw)?
+}
+
+priv fn counted(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let of = text_layout()
+    let text: types.Value = .Text("$n")
+    let sources: [row.Source; 1] = [.Set(text)]
+    assert (try row.write(of, sources, .None, mut out)).is_ok()
+    out
+}
+
+/// Does something. Returns the client that should commit next, if that's what comes.
+pub fn Story.turn(mut st: Story, s: store.Store, mut pw: store.PageWriter) -> Option<u64> needs { std.sys.Fs } fails { Unready } {
+    let k = st.r.below(SESSIONS)
+    let pick = st.r.below(100)
+    if pick < 62 && st.clients[k].job.is_some() {
+        if s.may_go(st.clients[k].t) { st.go_on(k, s, mut pw)? } else if st.r.below(6) == 0 {
+            st.count("gave up waiting")
+            st.drop_job(k, s, mut pw)?
+        }
+    } else if pick < 40 {
+        let ddl = st.choose()
+        let ast = asked(ddl.text())?
+        let change = Change.new(ast, ast.statements[0].stmt, st.clients[k].t)
+        st.clients[k].job = .Some(Job { ddl, change, ast, before: st.clients[k].t.last })
+        st.go_on(k, s, mut pw)?
+    } else if pick < 62 { st.change_rows(k, s, mut pw)? }
+    else if pick < 78 { if st.clients[k].job.is_none() { return .Some(k) } }
+    else if pick < 82 { st.roll_back(k, s, mut pw)? }
+    else if pick < 85 { if st.clients[k].job.is_none() { st.clients[k].mark = .Some((st.clients[k].t.last, st.clients[k].deeds.len())) } }
+    else if pick < 88 {
+        if st.clients[k].job.is_none() && st.clients[k].mark is .Some((to, deeds)) {
+            st.count("back to a savepoint")
+            st.undo_to(k, s, mut pw, to)?
+            st.clients[k].deeds.truncate(deeds)
+        }
+    } else if pick < 91 { st.look(k, s, mut pw)? }
+    else if pick < 93 { if st.watchers.len() < 4 { st.watchers.push(Watcher { v: store.View { at: s.snapshot(std.u64.MAX), txn: 0 }, world: st.world.clone() }) } }
+    else if pick < 95 {
+        if st.watchers.len() > 0 {
+            let i = st.r.below(st.watchers.len())
+            let seen = st.watchers[i].clone()
+            assert_shows(s, mut store.Worker.new(4096, 3), mut pw, seen.v, seen.world, mut st.cache)?
+            s.let_go(seen.v.at)
+            st.watchers[i] = st.watchers[st.watchers.len() - 1].clone()
+            let _ = try st.watchers.pop()
+        }
+    } else if pick < 98 { st.clean(s, mut pw)? }
+    else if pick == 98 { save_all(s, mut pw)? }
+    else {
+        s.retire(mut st.clients[k].w)
+        if (try s.history.spill()) is .Err(error) { fail .Store { error: error.clone() } }
+    }
+    .None
+}
+
+priv fn save_all(s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    loop { match try s.checkpoint(mut pw) { .Ok(_) => return, .Err(.Busy) => (), .Err(error) => fail .Store { error: error.clone() } } }
+}
+
+pub fn Story.clean(mut st: Story, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    let w = store.Worker.new(4096, 3)
+    while (try s.clean(mut w, mut st.cleaner)) is .Err(stop) { clear(s, mut w, mut pw, stop)? }
+    s.drop_history()
+}
+
+pub fn Story.choose(mut st: Story) -> Ddl {
+    let homes: [str] = HOMES
+    let titles: [str] = TITLES
+    let schema = homes[st.r.below(3)].clone()
+    let name = titles[st.r.below(2)].clone()
+    let maybe = st.r.below(4) == 0
+    let own = homes[1 + st.r.below(2)].clone()
+    match st.r.below(12) {
+        0 | 1 | 2 => .NewSchema { name: own, maybe }
+        3 => .DropSchema { name: own, cascade: st.r.below(2) == 0 }
+        4 | 5 | 6 | 7 => .NewTable { schema, name, shape: st.r.below(4), maybe }
+        8 | 9 => .DropTable { schema, name, maybe }
+        _ => .Empty { schema, name }
+    }
+}
+
+/// Goes on with a client's statement until it's over or has to wait for someone.
+pub fn Story.go_on(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    let .Some(job) = std.mem.take(mut st.clients[k].job) else { return }
+    let hurried = st.r.below(8) == 0
+    loop {
+        let how = job.change.step(s, mut st.clients[k].w, mut st.clients[k].t, job.ast, someone(), if hurried { 1 } else { std.u64.MAX })
+        match how {
+            .Done => {
+                let see = st.world.with_deeds(st.clients[k].deeds)
+                let was = see.schemas.len() + see.tables.len()
+                expect("${job.ddl.text()} worked", see.run(job.ddl), "ok")?
+                // With nothing to do, nothing is held either, so another client may change what was there.
+                if job.ddl is .Empty { .. } || see.schemas.len() + see.tables.len() != was { st.clients[k].deeds.push(.Ddl(job.ddl.clone())) }
+                st.count("ok")
+                return
+            }
+            .Refused { error } => {
+                let see = st.world.with_deeds(st.clients[k].deeds)
+                expect("${job.ddl.text()} gave ${error.message}", error.code, see.run(job.ddl))?
+                assert st.clients[k].t.last == job.before
+                st.count("refused")
+                return
+            }
+            .Stopped { stop: .Wait { txn } } => {
+                st.count("waited")
+                if (try s.wait_for(mut st.clients[k].t, txn)) is .Err(_) {
+                    st.count("deadlock")
+                    st.clients[k].job = .Some(job)
+                    st.roll_back(k, s, mut pw)?
+                } else { st.clients[k].job = .Some(job) }
+                return
+            }
+            .Stopped { stop } => {
+                clear(s, mut st.clients[k].w, mut pw, stop)?
+                if hurried && st.r.below(20) == 0 { let _ = s.snapshots.cut_off(2) }
+            }
+        }
+    }
+}
+
+pub fn Story.drop_job(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    let .Some(job) = std.mem.take(mut st.clients[k].job) else { return }
+    job.change.close(s)
+    st.undo_to(k, s, mut pw, job.before)?
+    s.stop_waiting(mut st.clients[k].t)
+}
+
+pub fn Story.undo_to(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWriter, to: Option<row.Past>) needs { std.sys.Fs } fails { Unready } {
+    while (try s.undo_to(mut st.clients[k].w, mut st.clients[k].t, to)) is .Err(stop) { clear(s, mut st.clients[k].w, mut pw, stop)? }
+}
+
+pub fn Story.roll_back(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    if std.mem.take(mut st.clients[k].job) is .Some(job) { job.change.close(s) }
+    while (try s.roll_back(mut st.clients[k].w, mut st.clients[k].t)) is .Err(stop) { clear(s, mut st.clients[k].w, mut pw, stop)? }
+    st.clients[k].deeds = []
+    st.clients[k].mark = .None
+}
+
+/// Commits, and is sure of it. Whatever happens to the disk, the counter says how many commits there are.
+pub fn Story.commit(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    let body = counted(st.commits + 1)
+    loop { match try s.write(mut st.clients[k].w, mut st.clients[k].t, st.counter, big_key(0), .Update { body }, .None) { .Ok(how) => { assert how is .Done; break }, .Err(stop) => clear(s, mut st.clients[k].w, mut pw, stop)? } }
+    loop { match try s.commit(mut st.clients[k].w, mut st.clients[k].t) { .Ok(_) => break, .Err(stop) => clear(s, mut st.clients[k].w, mut pw, stop)? } }
+    st.commits += 1
+    st.world = st.world.with_deeds(st.clients[k].deeds)
+    st.clients[k].deeds = []
+    st.clients[k].mark = .None
+    if (try s.flush()) is .Err(error) { fail .Store { error: error.clone() } }
+}
+
+/// Changes some rows of a table that the client sees, as a statement would.
+pub fn Story.change_rows(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    let see = st.world.with_deeds(st.clients[k].deeds)
+    let names: Vec<str> = []
+    for home in HOMES { for title in TITLES { if see.tables.contains("$home.$title") { names.push("$home.$title") } } }
+    if names.is_empty() { return }
+    let full = names[st.r.below(names.len())].clone()
+    let c = st.clients[k].clone()
+    st.clients[k].w = store.Worker.new(4096, 3)
+    let before = c.t.last
+    let query = asked("select * from $full")?
+    let table: Option<Table> = .None
+    loop {
+        let v = store.View { at: s.snapshot(std.u64.MAX), txn: c.t.id }
+        let got = found(s, mut c.w, mut pw, v, mut Reader.new(), mut st.cache, someone(), query)?
+        s.let_go(v.at)
+        let .Ok(t) = got else { break }
+        match try hold(s, mut c.t, t) {
+            .Ok(true) => {
+                table = .Some(t)
+                break
+            }
+            .Ok(false) => ()
+            .Err(.Wait { .. }) => break
+            .Err(stop) => clear(s, mut c.w, mut pw, stop)?
+        }
+    }
+    s.stop_waiting(mut c.t)
+    let deeds: Vec<Deed> = []
+    let blocked = false
+    if table is .Some(t) {
+        let rows = (see.tables.get_cloned(full) ?? Kept { shape: 0, rows: Map.new<u64, RowText>() }).rows
+        for _ in 0..1 + st.r.below(6) {
+            let key = st.r.below(ROW_KEYS)
+            let text: Option<RowText> = if st.r.below(3) == 0 { .None } else { .Some(RowText { seed: st.r.next(), len: if st.r.below(6) == 0 { st.r.below(9000) } else { st.r.below(200) } }) }
+            if text.is_none() && !rows.contains(key) { continue }
+            if !change_row(s, mut c, mut pw, t, key, text, rows.contains(key))? {
+                blocked = true
+                break
+            }
+            if text is .Some(x) { rows.insert(key, x.clone()) } else { let _ = rows.remove(key) }
+            deeds.push(.Row { table: full.clone(), key, text })
+        }
+    }
+    st.clients[k] = c
+    if blocked {
+        st.count("row held")
+        st.undo_to(k, s, mut pw, before)?
+        s.stop_waiting(mut st.clients[k].t)
+    } else {
+        st.count(if table.is_some() { "rows" } else { "table held" })
+        st.clients[k].deeds.append_move(move deeds)
+    }
+}
+
+/// False if another client has the row.
+priv fn change_row(s: store.Store, mut c: Client, mut pw: store.PageWriter, t: Table, key: u64, text: Option<RowText>, there: bool) -> bool needs { std.sys.Fs } fails { Unready } {
+    let body: Vec<u8> = []
+    if text is .Some(x) {
+        let value: types.Value = .Text(x.text())
+        let sources: Vec<row.Source> = [.Set(value)]
+        if x.len > 700 {
+            let bytes = std.bytes.of_str(x.text()).clone()
+            let saving = loop { match try s.begin_value(bytes.len()) { .Ok(v) => break v, .Err(stop) => clear(s, mut c.w, mut pw, stop)? } }
+            let at = loop { match try s.save(mut c.w, mut c.t, t.tree, mut saving, bytes) { .Ok(o) => break o, .Err(stop) => clear(s, mut c.w, mut pw, stop)? } }
+            sources[0] = .Keep(.Elsewhere(row.Outside { len: at.len, page: at.page }))
+        }
+        assert (try row.write(text_layout(), sources, .None, mut body)).is_ok()
+    }
+    let marker = counted(key)
+    let trees = t.trees()
+    for i in 0..trees.len() {
+        let one: [u8] = if i == 0 { body } else { marker }
+        let what: store.Write = if text.is_none() { .Delete } else if there { .Update { body: one } } else { .Insert { body: one } }
+        loop {
+            match try s.write(mut c.w, mut c.t, trees[i], big_key(key), what, .None) {
+                .Ok(how) => {
+                    assert how is .Done
+                    break
+                }
+                .Err(.Wait { .. }) => return false
+                .Err(stop) => clear(s, mut c.w, mut pw, stop)?
+            }
+        }
+    }
+    true
+}
+
+pub fn Story.look(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    if st.clients[k].job.is_some() { return }
+    let v = store.View { at: s.snapshot(std.u64.MAX), txn: st.clients[k].t.id }
+    defer s.let_go(v.at)
+    assert_shows(s, mut store.Worker.new(4096, 3), mut pw, v, st.world.with_deeds(st.clients[k].deeds), mut st.cache)?
+}
+
+// ---- looking ----
+
+/// All of a table's definition, places included.
+priv fn all_of(t: Table) -> str {
+    let out: str = "${t.id} ${t.stamp} ${t.schema}.${t.name} ${t.tree} ${t.options}"
+    for c in t.columns { out.push(" | ${c.name} ${c.of.full_name(c.typmod)} ${c.not_null} ${c.collation} ${if c.default is .Some(w) { w.text } else { "-" }}") }
+    for r in t.rules { out.push(" | ${r.name} ${r.kind} ${r.columns} ${r.index} ${r.tree} ${if r.condition is .Some(w) { w.text } else { "-" }}") }
+    out
+}
+
+/// Whether it's what `shape_text` says.
+priv fn is_shape(t: Table, shape: u64) -> bool {
+    let names: Vec<str> = []
+    for r in t.rules { names.push(r.name.clone()) }
+    let n = t.name
+    let want: Vec<str> = match shape {
+        0 => ["${n}_a_not_null", "${n}_pkey"]
+        1 => ["${n}_c_check", "${n}_a_not_null", "${n}_pkey", "${n}_b_key"]
+        2 => ["${n}_b_check", "${n}_a_not_null", "${n}_a_b_key"]
+        _ => ["${n}_a_not_null", "${n}_pkey", "${n}_b_key", "${n}_b_a_key"]
+    }
+    let text = if shape == 2 { if t.rules[0].condition is .Some(w) { w.text.clone() } else { "" } } else if t.columns[t.columns.len() - 1].default is .Some(w) { w.text.clone() } else { "" }
+    let wanted: str = match shape { 0 => "", 1 => "7", 2 => "(b <> '${long_text(2)}')", _ => "'${long_text(3)}'" }
+    names == want && text == wanted && t.columns.len() == (if shape == 1 { 3 } else { 2 }) && t.columns[0].not_null && t.key().is_some() == (shape != 2) && t.trees().len() == [1u64, 2, 2, 3][shape]
+}
+
+/// That `v` sees exactly this world, however its tables are found.
+priv fn assert_shows(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, v: store.View, world: World, mut cache: Cache) needs { std.sys.Fs } fails { Unready } {
+    for home in HOMES {
+        for title in TITLES {
+            let full = "$home.$title"
+            let query = asked("select * from $full")?
+            let got = found(s, mut w, mut pw, v, mut Reader.new(), mut cache, someone(), query)?
+            let again = found(s, mut w, mut pw, v, mut Reader.new(), mut Cache.new(), someone(), query)?
+            let .Some(kept) = world.tables.get_cloned(full) else {
+                assert got is .Err("42P01") && again is .Err("42P01")
+                continue
+            }
+            let codes = "${if got is .Err(code) { code } else { "fine" }}, ${if again is .Err(code) { code } else { "fine" }}"
+            let (.Ok(t), .Ok(fresh)) = (got, again) else {
+                fail .Damaged { why: "$full isn't found: $codes" }
+            }
+            expect("the cached one", all_of(t), all_of(fresh))?
+            assert is_shape(t, kept.shape)
+            assert rows_seen(s, mut w, mut pw, v, t, kept.rows)?
+        }
+    }
+    let schemas: Vec<str> = []
+    let r = Reader.new()
+    for (_, name) in listed(s, mut w, mut pw, v, mut r)? { schemas.push(name.clone()) }
+    let want = world.schemas.clone()
+    want.sort()
+    assert schemas == want
+}
+
+priv fn listed(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, v: store.View, mut r: Reader) -> Vec<(u32, str)> needs { std.sys.Fs } fails { Unready } {
+    loop { match try list_once(s, mut w, v, mut r) { .Ok(x) => return x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+}
+
+priv fn list_once(s: store.Store, mut w: store.Worker, v: store.View, mut r: Reader) -> Vec<(u32, str)> fails { store.Stop } {
+    try { r.schemas(s, mut w, v)? } catch { expr.Error { .. } => [], e => fail e }
+}
+
+priv fn rows_seen(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, v: store.View, t: Table, want: Map<u64, RowText>) -> bool needs { std.sys.Fs } fails { Unready } {
+    let trees = t.trees()
+    for i in 0..trees.len() {
+        let seen: u64 = 0
+        for key in 0..ROW_KEYS {
+            let body: Vec<u8> = []
+            let there = loop { match try s.read(mut w, v, trees[i], big_key(key), mut body) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+            let text = want.get_cloned(key)
+            if there != text.is_some() { return false }
+            let .Some(x) = text else { continue }
+            seen += 1
+            if i == 0 && text_in(s, mut w, mut pw, v, body)? != .Some(x.text()) { return false }
+        }
+        if seen != want.len() { return false }
+    }
+    true
+}
+
+priv fn text_in(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, v: store.View, body: Vec<u8>) -> Option<str> needs { std.sys.Fs } fails { Unready } {
+    let l = text_layout()
+    let .Ok(r) = try row.Row.open(l, body) else { return .None }
+    let .Ok(f) = try r.field(0) else { return .None }
+    match f {
+        .Here(b) => .Some(std.text.from_utf8_lossy(b))
+        .Elsewhere(o) => {
+            let reading = store.Outside { len: o.len, page: o.page }.read_from(0)
+            let out: Vec<u8> = []
+            loop { match try s.read_some_seen(v, mut reading, mut out) { .Ok(true) => (), .Ok(false) => break, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+            .Some(std.text.from_utf8_lossy(out))
+        }
+        _ => .None
+    }
+}
+
+// ---- counting pages ----
+
+priv fn page_of(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { Unready } {
+    let out: Vec<u8> = []
+    loop { match try s.copy_page(page, mut out) { .Ok(_) => return out, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+}
+
+/// How many pages a tree and its big values take, and how many markers of deleted rows are in it.
+priv struct Weight { pages: u64, markers: u64 }
+
+priv fn weigh(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, page: u64, mut into: Weight) needs { std.sys.Fs } fails { Unready } {
+    let bytes = page_of(s, mut w, mut pw, page)?
+    into.pages += 1
+    let children: Vec<u64> = []
+    let whole = try weigh_page(bytes, mut children, mut into)
+    assert whole.is_ok()
+    for child in children { weigh(s, mut w, mut pw, child, mut into)? }
+}
+
+priv fn weigh_page(bytes: [u8], mut children: Vec<u64>, mut into: Weight) fails { store.node.Fault } {
+    let n = store.node.Node.open(bytes)?
+    if !n.is_leaf() {
+        for i in 0..=n.count() { children.push(n.child(i)?) }
+        return
+    }
+    for i in 0..n.count() {
+        let .Here(body) = n.value(i)? else { continue }
+        if (row.change_of(body) ?? .None) is .Some(c) && c.deleted { into.markers += 1 }
+        for (_, o) in row.outside_of(body) ?? [] { into.pages += store.Outside { len: o.len, page: o.page }.pages(4096) }
+    }
+}
+
+/// What's wrong with a database in which no transaction is open and everything is cleaned up, if anything is.
+priv fn audit(s: store.Store, mut pw: store.PageWriter, world: World, counter: Option<store.Tree>) -> Option<str> needs { std.sys.Fs } fails { Unready } {
+    // A freed page counts until the disk knows.
+    if (try s.write_some(mut pw, std.u64.MAX)) is .Err(error) { fail .Store { error: error.clone() } }
+    let w = store.Worker.new(4096, 3)
+    let v = store.View { at: s.snapshot(std.u64.MAX), txn: 0 }
+    defer s.let_go(v.at)
+    assert_shows(s, mut w, mut pw, v, world, mut Cache.new())?
+    let sum = Weight { pages: 0, markers: 0 }
+    weigh(s, mut w, mut pw, TREE.root, mut sum)?
+    if counter is .Some(t) { weigh(s, mut w, mut pw, t.root, mut sum)? }
+    for full in world.tables.keys_view() {
+        let query = asked("select * from $full")?
+        let .Ok(t) = found(s, mut w, mut pw, v, mut Reader.new(), mut Cache.new(), someone(), query)? else { return .Some("$full is gone") }
+        for tree in t.trees() { weigh(s, mut w, mut pw, tree.root, mut sum)? }
+    }
+    if sum.markers > 0 { return .Some("${sum.markers} markers of deleted rows are left") }
+    if sum.pages != s.pages() { return .Some("${s.pages()} pages count as used, not ${sum.pages}") }
+    .None
+}
+
+priv fn opened(mut open: Option<store.PageWriter>) -> store.Store needs { std.sys.Fs } fails { Unready } {
+    match try store.open_store(PATH, 64, 8) { .Ok(o) => (move o).take(mut open), .Err(error) => fail .Store { error: error.clone() } }
+}
+
+priv fn created(mut open: Option<store.PageWriter>) -> store.Store needs { std.sys.Fs } fails { Unready } {
+    match try store.create_store(PATH, store.NewFile { page_size: 4096, database: 99 }, 64, 7) { .Ok(o) => (move o).take(mut open), .Err(error) => fail .Store { error: error.clone() } }
+}
+
+// ---- without crashes ----
+
+priv fn first_life(mut st: Story) needs { std.sys.Fs } fails { Unready } {
+    let open: Option<store.PageWriter> = .None
+    let s = created(mut open)?
+    defer s.close()
+    let .Some(pw) = open else { return }
+    prepare(s, mut pw)?
+    st.begin(s, mut pw)?
+}
+
+priv fn another_life(mut st: Story, turns: u64) needs { std.sys.Fs } fails { Unready } {
+    let open: Option<store.PageWriter> = .None
+    let s = opened(mut open)?
+    defer s.close()
+    let .Some(pw) = open else { return }
+    prepare(s, mut pw)?
+    st.start_over()
+    expect("after opening", audit(s, mut pw, st.world, .Some(st.counter))? ?? "fine", "fine")?
+    for _ in 0..turns { if st.turn(s, mut pw)? is .Some(k) { st.commit(k, s, mut pw)? } }
+    // Half of the time, whatever is open is left to the next opening.
+    if st.r.below(2) == 0 { return }
+    for k in 0..SESSIONS {
+        st.roll_back(k, s, mut pw)?
+        s.retire(mut st.clients[k].w)
+    }
+    for x in st.watchers {
+        assert_shows(s, mut store.Worker.new(4096, 3), mut pw, x.v, x.world, mut st.cache)?
+        s.let_go(x.v.at)
+    }
+    for _ in 0u64..3 {
+        if (try s.flush()).is_err() { assert false }
+        st.clean(s, mut pw)?
+    }
+    expect("after cleaning", audit(s, mut pw, st.world, .Some(st.counter))? ?? "fine", "fine")?
+    assert s.txns.all().is_empty()
+}
+
+priv fn tell_all(mut st: Story, lives: u64, turns: u64) -> str {
+    let end = "fine"
+    provide { std.sys.MemFs } {
+        let how: Result<(), Unready> = try live_on(mut st, lives, turns)
+        end = match how {
+            .Ok(_) => "fine"
+            .Err(.Damaged { why }) => why.clone()
+            .Err(.Store { error: .PageDamaged { page, .. } }) => "page $page is damaged"
+            .Err(.Store { error: .Busy }) => "busy"
+            .Err(.Store { .. }) => "the store failed"
+            .Err(.TooNew { .. }) => "too new"
+        }
+    }
+    end
+}
+
+priv fn live_on(mut st: Story, lives: u64, turns: u64) needs { std.sys.Fs } fails { Unready } {
+    first_life(mut st)?
+    for _ in 0..lives { another_life(mut st, turns)? }
+}
+
+test "statements that change tables, and rows in them, do what they should in overlapping transactions" (seed: u64) {
+    let st = Story.new(seed)
+    let end = tell_all(mut st, 4, 150)
+    std.test.assert_eq("story $seed: $end", end, "fine")
+    assert (st.done.lookup("ok") ?? 0) > 20 && (st.done.lookup("rows") ?? 0) > 10
+}
+
+// ---- crashes ----
+
+priv const TURNS: u64 = 45
+
+priv layer Crashed: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } { if (try crash_run(script)).is_err() { fail faultdisk.Stopped { why: "the catalog gave up" } } }
+    fn reopen(script: u64) -> faultdisk.Found {
+        match try crash_read(script) { .Ok(found) => found, .Err(.Damaged { why }) => .Broken { why: why.clone() }, .Err(_) => .Refused { why: "the database wouldn't open" } }
+    }
+}
+
+priv fn crash_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Unready } {
+    let open: Option<store.PageWriter> = .None
+    let s = created(mut open)?
+    defer s.close()
+    let .Some(pw) = open else { return }
+    prepare(s, mut pw)?
+    let st = Story.new(script)
+    faultdisk.Ledger.started(1)
+    st.begin(s, mut pw)?
+    faultdisk.Ledger.confirmed(1)
+    for _ in 0..TURNS {
+        if st.turn(s, mut pw)? is .Some(k) {
+            faultdisk.Ledger.started(st.commits + 1)
+            st.commit(k, s, mut pw)?
+            faultdisk.Ledger.confirmed(st.commits)
+        }
+    }
+}
+
+/// The story as it was after `commits`, told again where nothing goes wrong.
+priv fn retold(script: u64, commits: u64) -> World fails { Unready } {
+    let out = World { schemas: ["public"], tables: Map.new<str, Kept>() }
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        defer s.close()
+        if open is .Some(pw) {
+            prepare(s, mut pw)?
+            let st = Story.new(script)
+            st.begin(s, mut pw)?
+            while st.commits < commits { if st.turn(s, mut pw)? is .Some(k) { st.commit(k, s, mut pw)? } }
+            out = st.world.clone()
+        }
+    }
+    out
+}
+
+priv fn crash_read(script: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Unready } {
+    let .Ok(there) = try std.sys.Fs.exists(PATH) else { return .Refused { why: "can't look" } }
+    if !there { return .Shows { commits: [] } }
+    let open: Option<store.PageWriter> = .None
+    let s = opened(mut open)?
+    defer s.close()
+    let .Some(pw) = open else { return .Refused { why: "no writer" } }
+    prepare(s, mut pw)?
+    let w = store.Worker.new(4096, 3)
+    let v = store.View { at: s.snapshot(std.u64.MAX), txn: 0 }
+    let query = asked("select * from counter")?
+    let got = found(s, mut w, mut pw, v, mut Reader.new(), mut Cache.new(), someone(), query)?
+    let commits: u64 = 0
+    let counter: Option<store.Tree> = .None
+    if got is .Ok(t) {
+        let body: Vec<u8> = []
+        counter = .Some(t.tree)
+        let there = loop { match try s.read(mut w, v, t.tree, big_key(0), mut body) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+        let text = text_in(s, mut w, mut pw, v, body)? ?? ""
+        commits = std.num.parse_u64(text) ?? 0
+        if !there || commits == 0 { return .Broken { why: "the counter makes no sense" } }
+    }
+    s.let_go(v.at)
+    if audit(s, mut pw, retold(script, commits)?, counter)? is .Some(why) { return .Broken { why } }
+    let shown: Vec<u64> = []
+    for n in 1..=commits { shown.push(n) }
+    .Shows { commits: shown }
+}
+
+test "every crash and disk fault while tables are made, emptied and dropped leaves all of a commit or nothing" {
+    provide { faultdisk.Disk, std.sys.SimFs, Crashed } { faultdisk.sweep(faultdisk.Plan { script: 1, seeds: 1 }).expect_passed() }
+}
+
+test "random crashes and faults while tables come and go leave all of a commit or nothing" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, Crashed } { faultdisk.random(seed, 4, 15).expect_passed() }
+}

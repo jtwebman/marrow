@@ -59,6 +59,8 @@ CHOSEN = [
     # drop table
     ["create table t (a int primary key)", "create table u (a int)", "drop table t, u, v", "\\d", "drop table if exists t, v, nope.x, u", "\\d", "drop table t", "drop table if exists t", "drop table public.t", "drop table nope.t", "drop table if exists a.b.c", "drop table a.b.c", "drop table postgres.public.t"],
     ["create table t (a int primary key)", "drop table t_pkey", "drop table if exists t_pkey", "truncate t_pkey", "truncate t, t_pkey", "drop table t, t", "\\d", "truncate t_pkey", "create table t_pkey (a int)", "\\d", "create table u (a int) ", "drop table u cascade", "drop table u restrict"],
+    # finding a table
+    ["create table t (a int primary key)", "create schema s", "create table s.u (a int)", "select * from t", "select * from public.t", "select * from postgres.public.t", "select * from u", "select * from s.u", "select * from s.t", "select * from nope.t", "select * from t_pkey", "select * from a.b.c", "select * from pg_catalog.t", "select * from pg_toast.t", "drop table t", "select * from t", "select * from é, t", "create schema postgres", "create table u (a int)", "select * from u", "drop table u", "select * from u"],
     # truncate
     ["create table t (a int)", "create table u (a int)", "truncate t", "truncate table t, u", "truncate t, t", "truncate only t", "truncate t restart identity cascade", "truncate nope", "truncate t, nope", "truncate nope.t", "truncate public.t", "truncate a.b.c", "truncate t continue identity restrict", "\\d"],
     # schemas
@@ -130,6 +132,8 @@ def statement(r):
     tail = r.choice(["", "", " cascade", " restrict"])
     if kind < 0.7:
         return "drop table %s%s%s" % (maybe, ", ".join(table(r) for _ in range(r.choice([1, 1, 2]))), tail)
+    if kind < 0.72:
+        return "select * from " + table(r)
     if kind < 0.75:
         return "truncate %s%s" % (", ".join(table(r) for _ in range(r.choice([1, 1, 2]))), tail)
     if kind < 0.85:
