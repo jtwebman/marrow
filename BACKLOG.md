@@ -263,11 +263,35 @@ None right now.
 - do: `PREPARE` and `EXECUTE` as SQL on what `Parse` made, `DECLARE`, `FETCH`, `MOVE` and `CLOSE` on portals (psycopg's named cursors, `pg_dump`), and `DISCARD ALL`, which pools send. Rows that a half-read query must hold go to the temporary file.
 - done when: psycopg's named cursors and random scripts with these statements give the same as stock.
 
-### S4-3 `COPY` and `pgbench`
+### S4-3a `char(n)`
+- status: doing
+- deps: S3-4
+- do: the type `bpchar`, which `pgbench` uses for its fillers: padding, comparing and measuring without the spaces at the end, casts, text and binary, `char` without a length as `char(1)`.
+- done when: `scripts/types-diff.sh`, `scripts/expr-diff.sh` and `scripts/sql-diff.sh` have it in their random values and find no difference.
+
+### S4-3b `COPY`
+- status: doing
+- deps: S4-2
+- do: `COPY` of a table, some columns or a query, from and to the client, as text, CSV and binary, with Postgres's options. Files and programs on the server are refused. A long one takes turns with others and holds little memory.
+- done when: random tables and options give the same bytes, rows, errors and `CONTEXT` as stock, and damaged input never traps.
+
+### S4-3c The first system tables
 - status: todo
 - deps: S4-2
-- do: `COPY` both ways, and `ALTER TABLE .. ADD PRIMARY KEY`, which `pgbench -i` sends and the parser refuses for now.
-- done when: `pgbench -i` and its built-in tests run unchanged.
+- do: a way to read tables that are made up as they're read, with `pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_index` and `pg_constraint` on it, and `regclass`. `pgbench -i` asks `pg_class` for the `relkind` of each table it fills and stops if it gets no answer. Joins come with S6.
+- done when: queries of one of them give the same as stock for the same tables, apart from numbers that differ by nature.
+
+### S4-3d `ALTER TABLE .. ADD PRIMARY KEY`
+- status: todo
+- deps: S3-4d, S4-2
+- do: rows are kept in the order of the key, so this makes the table again with an external sort, checks for `null` and doubles, and switches over in the transaction.
+- done when: it's in the catalog's random stories with crashes and faults, and in `scripts/ddl-diff.sh`.
+
+### S4-3 `pgbench`
+- status: todo
+- deps: S4-3a, S4-3b, S4-3c, S4-3d
+- do: `VACUUM` and `ANALYZE` of tables, checked like Postgres does but with nothing to do, because old rows are cleaned all the time and there are no statistics; `VACUUM FULL` is refused.
+- done when: `pgbench -i` and its built-in tests run unchanged, in all three query modes.
 
 ### S4-4 Behave when things run low
 - status: todo
