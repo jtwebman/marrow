@@ -42,6 +42,22 @@ A sort, an `INSERT` that reads its own table and an `UPDATE` or `DELETE` that ma
 - **One block at a time:** a statement asks for one read or write and stops until it's done. In between it also stops after every 4,096 rows it moves in memory, so others on its thread get their turn.
 - **Errors hurt only that statement:** a full disk is `53100`, the file's limit `53400` as with Postgres's `temp_file_limit`, a failed read or write `58030`, and a damaged block `XX001`. Its blocks and memory are given back on every way out.
 
+## Big values
+
+Blood can't recover from running out of memory: the whole process would end. So whatever a client can make big is asked for from the database's budget **before** it's made. If there isn't that much, that statement fails with `53200` and nothing else happens.
+
+- **Small values cost nothing.** Only text and numbers of 512 bytes or more are counted. The rest is covered by what every session sets aside.
+- **A step says what it needs.** Before `||`, a cast, `repeat` and so on, the machine that runs an expression compares an upper estimate with what the row has left (`expr.Meter`). If it's too little, it stops with `Input.Room`, the statement's purse borrows more, and the step is done then. Estimates are simple and may be too high.
+- **A row borrows 64 KB or more at a time,** and gives it back when it's over. A row that's handed on, to a sort, a portal or the client, takes the memory for its values along.
+- **Constants while planning** count the same way. A statement starts with 32 KB for its tree and as much for its plan. If that's too little, it asks for four times as much and plans again.
+- **Also counted:** parameters, the parser's tree (before it's built, by the number of tokens), kept plans, definitions of tables, settings, savepoints and messages.
+- **Whoever has more than 1 MB** (or a 256th of a bigger budget) must leave a quarter of what's free for others.
+- **Big values are work, too:** after 8 MB of them a statement lets others have a turn. It can't stop in the middle of one expression.
+
+A new function whose answer can be long needs a line in `calls.room`. A new kind of step needs one in `need_of`. Whoever holds rows or values between two steps must have them in a `Batch`, or pay with `run.pay`, and give that back on every way out.
+
+`scripts/memory.sh` lets clients ask a real server for far too much, in a container with little more memory than the server was given.
+
 ## Plans that are kept
 
 A statement that comes again with the same text isn't parsed or planned again.
