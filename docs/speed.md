@@ -97,6 +97,16 @@ With 100,000 open, a client that sends 100 bytes at a time gets its answer in 37
 
 Rerun: `DOCKER_ARGS="--ulimit nofile=300000:300000" scripts/linux.sh bash -c 'blood pkg fetch; blood build idlebench.main -o /tmp/ib; /tmp/ib 7001 3 200000 & sleep 1; python3 scripts/idle.py 7001 100000 $!'`
 
+### Clients that logged in (2026-12-27, one run, other work on the machine)
+
+The real server. Each client logs in, looks up one row and then sits there. `scripts/idle-1gb.sh 100000 640` gives the server a container with 1 GB and no swap, and the clients containers of their own.
+
+- **100,000 clients: 581 MB of the 1,024 used**, with `--memory 640`. The next client gets `53300`. All 100,000 then asked again and got the right row.
+- The server itself takes about 1.15 KB for each, the kernel about 2.9 KB for the server's end (`scripts/idle.py`, which looks at the whole machine).
+- With `--memory 256`, 100,000 don't fit in the budget, and clients past it get `53300`.
+
+Not yet measured: a whole virtual machine with 1 GB, which also counts what the kernel leaves out of a container's sum, and a second run on a quiet machine.
+
 ## Queries through the library (2026-12-27)
 
 `apps/querybench`: 100,000 rows of about 100 bytes, all in memory, parsing and planning included, no network. Thousands a second. **Other work was running,** so these are rough and will be measured again.
