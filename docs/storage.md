@@ -118,10 +118,20 @@ Its changed pages and its history are written out as memory fills, and all of it
 
 - Tables are stored in primary key order; without a key, by a hidden row number. Secondary indexes store the primary key.
 - **Finding a leaf:** each loop keeps its own copies of upper pages, with the cache position of each child as a hint. It locks only the leaf. Measured: 16 million lookups a second on 4 threads, against 3.7 million with a lock on every page (`docs/speed.md`).
-- **R14. After locking a page, check its number, tree, level and fences.** A stale copy can then only send us to the wrong page, never give a wrong answer; if the check fails, refresh and start again from the top. The version number only saves work, and correctness never depends on it.
+- **R14. After locking a page, check its number, kind, tree, level and fences.** The kind matters because a freed leaf's number can go to a big value of the same tree. A stale copy can then only send us to the wrong page, never give a wrong answer; if the check fails, refresh and start again from the top. The version number only saves work, and correctness never depends on it.
 - **Scans** copy matching rows out of one leaf, unlock it, and find the next by its fence. There are no links between neighbours to keep right.
-- **Splits and merges** are the only thing that locks several tree pages: parent, then children left to right. The log comes after tree pages. History needs no lock, because each loop has its own block. That one order means no deadlocks.
+- **The root's page number never changes.** A full root moves its contents into a new page below it; a root with one child takes that child's contents back.
+- **Splits and merges** are the only thing that locks several tree pages: parent, then children left to right. A split is worked out in copies first, and dropped if the page's LSN has moved on since it was found full. If the parent is full too, it's split first and the step starts again. A leaf less than a quarter full merges with a neighbour if the two fill at most three quarters of a page. The log comes after tree pages. History needs no lock, because each loop has its own block. That one order means no deadlocks.
+- **Every page of a change stays locked while its record enters the log,** new pages included, and a new page's number counts as used before that (R17).
+- **A freed page's number is used again only after the page map says it's free** and its slot has been let go.
+- **Tries are counted.** Other threads can send a search back to the root a few times. After 12 tries it walks down holding each parent while it looks at the child, which proves whether the tree is damaged; after 40 it lets other work go first. 
 - **R15. No lock is held while waiting** for the disk, a flush or another transaction.
+
+### Big values
+
+- A value that doesn't fit beside its key goes to pages of its own, in groups: one **list page** and the data pages it names. The list page starts with data too, so a value a little too big for its row takes just one page. A byte's place follows from its offset, so reading from the middle only walks the list pages.
+- Every value page names the value's first page and its own place in the value, so a reader sent to a page that has moved on notices.
+- Values are written back to front in steps that can stop, and nothing points to one until it's finished. Freeing one reads only its list pages. A crash in the middle leaves pages that recovery must free (S2-6).
 
 ### Waiting without blocking
 
@@ -137,6 +147,7 @@ The caller sets the query aside and tries the same step again when told to. Help
 ## Memory
 
 - One budget covers the page cache, changed pages, the commit list, open transactions and query work. Page frames are allocated when the database opens. Everything else asks the budget first and gets `53200` if it's spent.
+- **At most three quarters of the cache, and never the last 16 frames, may hold changes that aren't on disk.** Without that limit, a step that needs several pages at once could keep pushing out the one it had just read.
 - Unused pages leave the cache first; changed ones are written to a free slot, and then leave.
 
 ## Disk space

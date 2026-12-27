@@ -116,7 +116,8 @@ None right now.
 - done when: values, messages and error codes match stock Postgres on random and edge-case input, key order matches SQL order, and fuzzed input never traps.
 
 ### S3-1b Row format
-- status: todo
+- status: done
+- note: `pkg/row`. Reading one column takes about 10 ns however many there are. `plan` says which values must leave the row, `write` builds it, and `outside_of` finds what to free. When a whole row goes to value pages, keep its change header in the leaf, or every visibility check reads another page. A column's default must be kept for good once rows can lack it.
 - deps: S2-1, S3-1a
 - do: how a row of values is stored in a page, with nulls and large values.
 - done when: random rows survive a round trip, and damaged rows are reported and never trap.
@@ -134,9 +135,15 @@ None right now.
 - do: tables, columns and schemas stored in the database itself; `CREATE TABLE`, `DROP TABLE` and `TRUNCATE` inside transactions.
 - done when: rolling back or crashing during any of them leaves no trace.
 
+### S3-4a Expressions
+- status: doing
+- deps: S3-1a, S3-2
+- do: names, types, casts, operators and aggregates checked as Postgres does, then evaluated without allocating for each row. No storage.
+- done when: random expressions give the same values, types, errors and positions as stock Postgres.
+
 ### S3-4 Run queries
 - status: todo
-- deps: S3-3
+- deps: S3-3, S3-4a
 - do: `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, `count`/`sum`/`min`/`max`/`avg`, and transaction commands. Enforce types, not null, primary key, unique and check.
 - done when: a file of SQL gives the same output on Marrow and stock Postgres.
 

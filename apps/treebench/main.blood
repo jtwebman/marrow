@@ -1,0 +1,158 @@
+namespace treebench
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let a = std.os.args()
+    let nums: Vec<u64> = []
+    for i in 1..a.len() {
+        let n: Option<u64> = try std.num.parse_u64(a[i])
+        if n is .Some(x) { nums.push(x) }
+    }
+    if a.len() != 4 || nums.len() != 3 || !store.is_page_size(nums[0]) {
+        std.sys.Stdio.write_out("usage: treebench FOLDER PAGE_SIZE MEMORY_MB ROWS\n")?
+        return 1
+    }
+    let load = Load { page_size: nums[0], frames: std.num.max(store.MIN_FRAMES, (nums[1] << 20) / nums[0]), rows: nums[2] }
+    for order in [Keys.Counting, .Scattered] {
+        let path = "${a[0]}/treebench-${nums[0]}-${order.name()}.db"
+        let report: Option<str> = .None
+        provide { std.tasks.PoolTasks } { report = try run(path, load, order) }
+        std.sys.Fs.remove(path)?
+        std.sys.Stdio.write_out(report ?? "failed\n")?
+    }
+    0
+}
+
+@derive(Copy)
+priv struct Load { page_size: u64, frames: u64, rows: u64 }
+
+@derive(Copy)
+priv enum Keys { Counting, Scattered }
+
+priv fn Keys.name(k: Keys) -> str { match k { .Counting => "counting", .Scattered => "scattered" } }
+
+@inline
+priv fn Keys.write(k: Keys, i: u64, mut out: [u8]) {
+    std.bytes.store_u64_be_slice(mut out, 0, match k { .Counting => i, .Scattered => std.hash.mix64(i) })
+}
+
+/// Bytes this process read and wrote through system calls. Only Linux says.
+priv fn traffic() -> (u64, u64) needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text("/proc/self/io") catch { _ => return (0, 0) }
+    let read: u64 = 0
+    let wrote: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("rchar: ") { read = std.num.parse_u64(line[7..]) catch { _ => 0 } }
+        if line.starts_with("wchar: ") { wrote = std.num.parse_u64(line[7..]) catch { _ => 0 } }
+    }
+    (read, wrote)
+}
+
+priv fn seconds(from: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - from).to_f64() / 1e9
+}
+
+priv fn settle(s: store.Store, mut pw: store.PageWriter, stop: store.Stop) needs { std.sys.Fs } fails { store.Error, store.Stop } {
+    match stop {
+        .Read { page, from } => if s.fetch(page, from)? is .Some(.Memory) { let _ = s.write_some(mut pw, std.u64.MAX)? }
+        .Memory => { let _ = s.write_some(mut pw, std.u64.MAX)? }
+        .Again => ()
+        _ => fail stop
+    }
+}
+
+priv fn save(s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { store.Error } {
+    s.checkpoint(mut pw, store.Header { replay_from: s.log_end() + 1, ..pw.header() })?
+}
+
+priv fn run(path: str, load: Load, keys: Keys) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { store.Error, store.Stop } {
+    let made = store.create_file(path, store.NewFile { page_size: load.page_size, database: 1 })?
+    let writer: Option<store.PageWriter> = .None
+    let s = store.open_pager(move made, load.frames)?.into_store(0, mut writer)
+    defer s.close()
+    let .Some(given) = writer else { fail .Again }
+    let pw = given
+    let t = s.create_tree(1)?
+    let w = store.Worker.new(load.page_size, 256)
+    let out = "${load.page_size} ${keys.name()}: "
+    let key: [u8; 8] = [0; 8]
+    let value = Vec.filled<u8>(100, 7)
+
+    let start = std.sys.Clock.now()
+    for i in 0..load.rows {
+        keys.write(i, mut key)
+        loop { match try s.insert(mut w, t, key, .Here(value)) { .Ok(_) => break, .Err(stop) => settle(s, mut pw, stop)? } }
+    }
+    out.push("fill ${(load.rows.to_f64() / seconds(start) / 1000.0).to_u64()} k/s, ")
+    save(s, mut pw)?
+    out.push("${s.pages() * load.page_size >> 20} MB; ")
+
+    let count = load.rows / 2
+    for threads in [1u64, 4] {
+        let hits = lookups(s, mut w, mut pw, t, load, keys, count, threads)?
+        out.push("get x$threads ${hits.rate} k/s ${hits.read} B read each; ")
+    }
+
+    let r = std.rand.seeded(3)
+    let before = traffic()
+    let updating = std.sys.Clock.now()
+    for i in 0..count {
+        keys.write(r.below(load.rows), mut key)
+        value[0] = (i % 256).to_u8()
+        loop { match try s.replace(mut w, t, key, .Here(value)) { .Ok(_) => break, .Err(stop) => settle(s, mut pw, stop)? } }
+        if i % 50_000 == 49_999 { save(s, mut pw)? }
+    }
+    let took = seconds(updating)
+    let after = traffic()
+    out.push("update ${(count.to_f64() / took / 1000.0).to_u64()} k/s ${(after.1 - before.1) / count} B written each; ")
+
+    let scanning = std.sys.Clock.now()
+    let range = store.Range.new([], .None, .Up)
+    let rows = store.Rows.new()
+    let seen: u64 = 0
+    loop {
+        match try s.scan(mut w, t, mut range, mut rows, 1000) {
+            .Ok(false) => break
+            .Ok(true) => seen += rows.len()
+            .Err(stop) => settle(s, mut pw, stop)?
+        }
+    }
+    assert seen == load.rows
+    out.push("scan ${(seen.to_f64() / seconds(scanning) / 1e6).to_u64()} M/s\n")
+    out
+}
+
+priv struct Hits { rate: u64, read: u64 }
+
+/// With more than one thread, everything must be in memory already.
+priv fn lookups(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, t: store.Tree, load: Load, keys: Keys, count: u64, threads: u64) -> Hits
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { store.Error, store.Stop } {
+    let before = traffic()
+    let start = std.sys.Clock.now()
+    if threads == 1 {
+        let r = std.rand.seeded(9)
+        let key: [u8; 8] = [0; 8]
+        let into: Vec<u8> = []
+        for _ in 0..count {
+            keys.write(r.below(load.rows), mut key)
+            loop { match try s.get(mut w, t, key, mut into) { .Ok(_) => break, .Err(stop) => settle(s, mut pw, stop)? } }
+        }
+    } else {
+        let jobs: Vec<u64> = []
+        for job in 0..threads { jobs.push(job) }
+        let found = std.tasks.par_map_dynamic(jobs, 1, { job =>
+            let r = std.rand.seeded(job)
+            let w = store.Worker.new(load.page_size, 256)
+            let key: [u8; 8] = [0; 8]
+            let into: Vec<u8> = []
+            let hits: u64 = 0
+            for _ in 0..count {
+                keys.write(r.below(load.rows), mut key)
+                if (try s.get(mut w, t, key, mut into)) is .Ok(.Here) { hits += 1 }
+            }
+            hits
+        })
+        for n in found { if n != count { return Hits { rate: 0, read: 0 } } }
+    }
+    let took = seconds(start)
+    Hits { rate: ((count * threads).to_f64() / took / 1000.0).to_u64(), read: (traffic().0 - before.0) / (count * threads) }
+}
