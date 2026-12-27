@@ -66,15 +66,21 @@ None right now.
 - do: create, open and lock the file; headers, page read and write, checksums, free pages, and a page cache inside the memory budget.
 - done when: damaged pages and headers are always reported and never trusted, and opening random bytes never traps (fuzzed).
 
-### S2-5 B+tree
+### S2-5a Inside a tree page
+- status: doing
+- deps: S2-2
+- do: `pkg/store/node.blood`, on plain bytes with no files: sorted cells with fences, search, insert, replace, delete, split, merge and a full check of a page's structure.
+- done when: long random runs match a simple in-memory model, and no page bytes can make it trap (fuzzed).
+
+### S2-5b B+tree
 - status: todo
-- deps: S2-4
+- deps: S2-4, S2-5a
 - do: insert, replace, delete, look up and scan both ways; large values in overflow pages; new page copies after each checkpoint.
 - done when: long random runs match a simple in-memory model, including reopening the file.
 
 ### S2-6 WAL, group commit and recovery
 - status: todo
-- deps: S2-5
+- deps: S2-5b
 - do: checksummed records, one flush for many commits, checkpoints, and recovery on every open. After a failed flush, stop accepting writes.
 - done when: crashing at every single write in long random runs keeps every confirmed commit and shows no half-finished one.
 
@@ -193,7 +199,7 @@ None right now.
 ## Later
 - **S6 Wider SQL:** serializable, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, `RETURNING`, JSONB, arrays, dates, the system tables ORMs and `\d` read, and password login.
 - **S7 Moving in:** `marrow import postgres://...`.
-- **Linux on ARM:** build and test in an ARM container (the Mac has Docker), before any claim that it works there.
+- **Linux on ARM:** build and test in an ARM container (the Mac has Docker), before any claim that it works there. Then a 64-bit Raspberry Pi: a Pi 5 should run the normal build, a Pi 3 or 4 needs `BLOOD_CPU=generic`, and SD cards are a hard test of flushing. 32-bit boards are out, because Blood doesn't support them.
 - **Connection race:** before claiming more than "far more than stock Postgres", hold idle connections in 1 GB on other SQL databases and on Postgres behind PgBouncer, measured the same way.
 - **S8 Testers:** downloads, a "what works" page, a one-command bug report and long comparison runs.
 - **Ideas:** time travel, backups of only what changed, page compression and grouped writes, automatic restart, and one crash per query once [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113) lands.

@@ -29,6 +29,7 @@ Report to the user in plain words: what works now, what you measured, what's nex
 Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of it is probably wrong. Load the `blood` skill in `.claude/skills/blood/SKILL.md` before writing any Blood, and use `blood guide [topic]` (language, ownership, effects, testing, concurrency, traps, perf, packages) and `blood map --sig std/bytes.blood` for exact signatures.
 
 - **Loop:** `blood check`, `blood test`, then `blood lint` at the end. Fuzz with `blood test --fuzz 30s TARGET`. Profile with `blood profile`.
+- **Testing rhythm** (the user's call, 2026-12-27): don't run everything for every small change. While working, run only the tests that reach what you changed. After about 30 minutes of work, merge the finished branches and run the full set once: all three machines, fuzzing, long random crash runs. Fix what it finds, then commit and push. Run long fuzzing in the background while you write the next piece. Nothing is `done` until it has been through the full set.
 - **Upgrading:** check daily with `gh release list -R anomalyco/blood -L 5`, because it often releases several times a day. If there's a newer release, move to the latest and fix whatever breaks, in its own commit. Read every skipped release's `UPGRADE.md`, change the pin everywhere (`git grep` the old number, including `docker/Dockerfile`), replace `.claude/skills/blood/` with the copy from the new install, and rerun every test on Windows and Linux. Recheck "Things that already bit us" below. If a release has a bug we can't work around, stay put and add a backlog task saying why.
 - **Compiler source and docs:** `../blood`. That checkout is newer than our pin, so read files with `git show v0.0.25:path`.
 
@@ -65,7 +66,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Windows 11, 4 CPUs in Docker. Blood on Windows is experimental: use it for quick checks and tests, but **judge speed and durability on Linux**.
 - Git Bash may not find Blood: `export PATH="$PATH:$(cygpath "$LOCALAPPDATA")/Programs/Blood/bin"`.
 - Linux box: `docker build -t marrow-dev docker`. It has Blood, Clang, stock Postgres 19, `psql`, `pgbench` and psycopg.
-- Mac (ARM): `scripts/mac.sh [command..]` runs the checks there over SSH. Before each push, run `scripts/check.sh`, `scripts/linux.sh` and `scripts/mac.sh`, all at once. If the Mac is asleep or away, say so and carry on.
+- Mac (ARM): `scripts/mac.sh [command..]` runs the checks there over SSH. The full set is `scripts/check.sh`, `scripts/linux.sh` and `scripts/mac.sh`, all at once. If the Mac is asleep or away, say so and carry on.
 - Mounting a folder from Git Bash: `MSYS_NO_PATHCONV=1 docker run --rm -v "C:/Users/jtweb/projects/marrow:/src:ro" marrow-dev ..`. Copy sources off the mount before building, because it's slow.
 - One benchmark at a time, with nothing else running. Give scripts a way to run one part, so each piece takes about a minute. Stop only containers and processes you started.
 

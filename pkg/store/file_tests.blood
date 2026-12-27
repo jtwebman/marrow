@@ -1,0 +1,165 @@
+namespace store
+
+priv const PATH: str = "/app.db"
+
+priv fn new_file() -> NewFile { NewFile { page_size: 4096, database: 99 } }
+
+priv fn filled(page: u64, fill: u64) -> (Vec<u8>, u64) {
+    let b: Vec<u8> = Vec.zeroed_u8(4096)
+    for i in 0..500 { b.put_u64_le(PAGE_HEAD + i * 8, fill) }
+    let info = PageInfo { page, lsn: fill, database: 99, tree: 1, kind: .Leaf, level: 0 }
+    let whole = b.slice_mut(0, 4096)
+    let sum = seal_page(mut whole, info)
+    (b, sum)
+}
+
+test "a new database opens again with the same header" {
+    provide { std.sys.MemFs } {
+        let made = create_file(PATH, new_file())?
+        assert made.header().page_size == 4096 && made.header().database == 99
+        made.close()
+        let again = open_file(PATH)?
+        assert again.header().database == 99 && again.header().checkpoint == 0
+        again.close()
+        assert !std.sys.Fs.exists("/app.db-new")?
+    }
+}
+
+test "creating never touches a database that's already there" {
+    provide { std.sys.MemFs } {
+        create_file(PATH, new_file())?.close()
+        let before = std.sys.Fs.read(PATH)?
+        match try create_file(PATH, new_file()) {
+            .Ok(f) => { f.close(); assert false }
+            .Err(e) => assert e is .AlreadyExists
+        }
+        assert std.sys.Fs.read(PATH)? == before
+    }
+}
+
+test "files that aren't ours are refused and left alone" {
+    provide { std.sys.MemFs } {
+        for text in ["", "x", "SQLite format 3 and more"] {
+            std.sys.write_text("/other", text)?
+            match try open_file("/other") {
+                .Ok(f) => { f.close(); assert false }
+                .Err(e) => assert e is .NotMarrow
+            }
+            assert std.sys.Fs.read_text("/other")? == text
+        }
+    }
+}
+
+test "pages come back only from the right spot" {
+    provide { std.sys.MemFs } {
+        let f = create_file(PATH, new_file())?
+        defer f.close()
+        f.grow(4)?
+        let (one, sum) = filled(5, 111)
+        f.write_page(2, one)?
+        let got = std.bytes.Bytes.new()
+        assert f.read_page(5, Spot { slot: 2, checksum: sum }, mut got)?.lsn == 111
+        assert got.view_of() == one.view_of()
+        assert (try f.read_page(6, Spot { slot: 2, checksum: sum }, mut got)) is .Err(.PageDamaged { page: 6, slot: 2, .. })
+        assert (try f.read_page(5, Spot { slot: 1, checksum: sum }, mut got)) is .Err(.PageDamaged { slot: 1, .. })
+        assert (try f.read_page(5, Spot { slot: 4, checksum: sum }, mut got)) is .Err(.PageDamaged { slot: 4, .. })
+        assert (try f.read_page(5, Spot { slot: std.u64.MAX, checksum: sum }, mut got)) is .Err(.PageDamaged { .. })
+    }
+}
+
+/// Three pages and a map page, rewritten to free slots by each commit. Script 100 skips the flush before
+/// the header, which breaks R6.
+priv layer Tiny: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        try { tiny_run(script)? } catch { _ => fail faultdisk.Stopped { why: "the store gave up" } }
+    }
+    fn reopen(_script: u64) -> faultdisk.Found {
+        match try tiny_read() {
+            .Ok(found) => found
+            .Err(_) => .Refused { why: "the store wouldn't open" }
+        }
+    }
+}
+
+priv fn tiny_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { StoreError } {
+    let f = create_file(PATH, new_file())?
+    defer f.close()
+    f.grow(8)?
+    let spots: [Spot; 3] = [Spot { slot: std.u64.MAX, checksum: 0 }; 3]
+    let map_slot = std.u64.MAX
+    for commit in 1u64..=5 + script % 4 {
+        faultdisk.Ledger.started(commit)
+        let page = commit % 3
+        let (bytes, sum) = filled(page, commit)
+        let slot = free_slot(spots, map_slot, std.u64.MAX)
+        let next = spots
+        next[page] = Spot { slot, checksum: sum }
+        f.write_page(slot, bytes)?
+        let map: Vec<u8> = Vec.zeroed_u8(4096)
+        for i in 0u64..3 {
+            map.put_u64_le(PAGE_HEAD + i * 16, next[i].slot)
+            map.put_u64_le(PAGE_HEAD + i * 16 + 8, next[i].checksum)
+        }
+        let whole = map.slice_mut(0, 4096)
+        let map_sum = seal_page(mut whole, PageInfo { page: 3, lsn: commit, database: 99, tree: 0, kind: .Map, level: 0 })
+        let to = free_slot(spots, map_slot, slot)
+        f.write_page(to, map)?
+        if script != 100 { f.flush()? }
+        let header = f.header()
+        header.checkpoint = commit
+        header.slots = 8
+        header.map = .Some(Spot { slot: to, checksum: map_sum })
+        f.finish_checkpoint(header)?
+        spots = next
+        map_slot = to
+        faultdisk.Ledger.confirmed(commit)
+    }
+}
+
+priv fn free_slot(spots: [Spot; 3], map_slot: u64, taken: u64) -> u64 {
+    for slot in 0u64..8 {
+        let used = slot == map_slot || slot == taken
+        for s in spots { if s.slot == slot { used = true } }
+        if !used { return slot }
+    }
+    std.u64.MAX
+}
+
+priv fn tiny_read() -> faultdisk.Found needs { std.sys.Fs } fails { StoreError } {
+    if !io("look", try std.sys.Fs.exists(PATH))? { return .Shows { commits: [] } }
+    let f = open_file(PATH)?
+    defer f.close()
+    let last = f.header().checkpoint
+    let shown: Vec<u64> = []
+    for c in 1..=last { shown.push(c) }
+    if last == 0 { return .Shows { commits: shown } }
+    let .Some(map_spot) = f.header().map else { return .Broken { why: "a checkpoint with no map" } }
+    let map = std.bytes.Bytes.new()
+    let _ = f.read_page(3, map_spot, mut map)?
+    let body = std.bytes.Bytes.new()
+    for page in 0u64..3 {
+        let want: u64 = 0
+        for c in 1..=last { if c % 3 == page { want = c } }
+        if want == 0 { continue }
+        let at = PAGE_HEAD + page * 16
+        let spot = Spot { slot: std.bytes.load_u64_le(map, at), checksum: std.bytes.load_u64_le(map, at + 8) }
+        let _ = f.read_page(page, spot, mut body)?
+        if std.bytes.load_u64_le(body, PAGE_HEAD + 800) != want { return .Broken { why: "page $page isn't from commit $want" } }
+    }
+    .Shows { commits: shown }
+}
+
+test "every crash and disk fault leaves the last checkpoint or an honest refusal" {
+    provide { faultdisk.Disk, std.sys.SimFs, Tiny } { faultdisk.sweep(faultdisk.Plan { seeds: 8 }).expect_passed() }
+}
+
+test "a header written before its pages is caught" {
+    provide { faultdisk.Disk, std.sys.SimFs, Tiny } {
+        assert faultdisk.sweep(faultdisk.Plan { script: 100, seeds: 8, faults: [.CutBefore, .CutAfter] }).caught(.CutBefore)
+    }
+}
+
+test "random crashes and faults, for longer histories too" {
+    provide { faultdisk.Disk, std.sys.SimFs, Tiny } { faultdisk.random(7, 20, 100).expect_passed() }
+}
