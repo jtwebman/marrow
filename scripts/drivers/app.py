@@ -44,6 +44,10 @@ VALUES = {
     "timestamp": [dt.datetime(2000, 1, 1), dt.datetime(1969, 12, 31, 23, 59, 59, 999999), dt.datetime(9999, 12, 31)],
     "timestamptz": [dt.datetime(2026, 12, 27, 9, 30, tzinfo=UTC), dt.datetime(1, 1, 2, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))],
     "uuid": [uuid.UUID(int=0), uuid.UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")],
+    "real": [0.0, 1.5, 0.1, -3.4e38, float("inf")],
+    "oid": [0, 4294967295, 16777217],
+    "name": ["pg_class", "", "n" * 80],
+    '"char"': ["r", "\\303", ""],
 }
 
 with psycopg.connect(where, autocommit=True) as conn:
@@ -65,6 +69,15 @@ with psycopg.connect(where, autocommit=True) as conn:
     for kind, name in zip(VALUES, names):
         for v in VALUES[kind]:
             print(kind, conn.execute(sql.SQL("select count(*), min(id) from every where {} = %s").format(sql.Identifier(name)), [v]).fetchone())
+
+    step("xid only takes its own")
+    conn.execute("create table marks (x xid)")
+    failing(conn.execute, "insert into marks values (%s)", [7])
+    failing(conn.execute, "insert into marks values (%s)", ["7"], binary=True)
+    conn.execute("insert into marks values (%s), (%s::xid)", ["7", "4294967295"])
+    for binary in (False, True):
+        print(conn.execute("select x, x = %s from marks where x <> %s", [7, 0], binary=binary).fetchall())
+    conn.execute("drop table marks")
 
     step("rows as objects")
     conn.execute("create table people (id int primary key, name text not null unique, born timestamp, score numeric(6,2) default 0 check (score >= 0))")

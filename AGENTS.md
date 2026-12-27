@@ -108,6 +108,14 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Lossy text from bytes is `std.text.from_utf8_lossy(bytes)`, lower case for ASCII is `std.text.ascii_lower_str`.
 - `if c { .Some(x) } else { .None }` needs its type on the `let`. A `verify.property` closure must return `true`.
 - In the simulated network, `NetFaults { eagain_one_in: 1 }` is the way to a client that doesn't read. The clock stands still while a socket is ready.
+- A match arm on `try c.f(mut x)` that uses `x` or breaks is refused (`live_view`). Bind the result first.
+- A list of tuples needs a typed `let` before the `for`, and an enum that derives `Copy` can't hold a `Vec`.
+- `for_n_bounded` closures can't capture `std.sys.Signals`, but they can its `poll_fd(..).raw_fd()`.
+- `std.text.push_f32_shortest` writes a whole number of 2^24 or more with all of its digits.
+- `std.sys.MemFs` copies the whole file on every write, so keep files in tests small.
+- `faultdisk`'s `.DiskFull` lasts until the file is reopened, even after `disarm`.
+- A random test that also checks it tried enough should run until it has. A fixed number of rounds fails on rare seeds.
+- To compare small costs on a busy machine, build with `--release --symbols` and count instructions with Callgrind, minus a run of one statement.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
 ### Useful facts, checked on 0.0.25

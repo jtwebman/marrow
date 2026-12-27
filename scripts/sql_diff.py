@@ -548,6 +548,8 @@ def allowed(statement, a, b):
         return "a key that was given up after the snapshot"
     if b == "waits" and a.startswith("err\t40001"):
         return "waits before it's refused"
+    if statement.startswith("select") and " order by " in statement and " limit " in statement and (a[:3], b[:3]) in (("ok\t", "err"), ("err", "ok\t")) and "\t22" in (a if a[:3] == "err" else b)[:6]:
+        return "a mistake in a row past the limit"
     won = [sorted(re.findall(r"\t@\d\t(ok|err\t\d+)", x)) for x in (a, b)]
     own = [re.split(r"\t@\d\t", x)[0] for x in (a, b)]
     if own[0] == own[1] and max(len(won[0]), len(won[1])) > 1:

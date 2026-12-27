@@ -6,7 +6,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, basic SQL on one table at a time, the library, the shell, and a server that `psql`, psycopg and node-postgres can use, with `COPY`, settings and time limits. Tested on Windows, Linux and a Mac.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- In progress: S4-1e (gaps) and S4-3e (`COPY` in the library) wait for the full set, with S3-4d (rows that don't fit in memory) and S2-8b (disk reserve) under way.
+- In progress: S4-3f (types of system tables), S6-1 (joins), S6-4 (indexes), S4-1f (memory of computed values), S6-10b (`jsonb`) and S2-8b (disk reserve). S3-4d (rows that don't fit in memory) waits for the full set.
 
 ## Questions for the user
 None right now.
@@ -166,7 +166,8 @@ None right now.
 - done when: a file of SQL gives the same output on Marrow and stock Postgres.
 
 ### S3-4d Rows that don't fit in memory
-- status: todo
+- status: doing
+- note: `app.db-temp`, `Stop.Temp`, `pkg/run/sorter.blood` and `spool.blood`. To hold rows, use `Spool` or `Sorter` with the statement's `Purse`, and close them on every path. `DISTINCT`, `GROUP BY` and joins can build on both. Waits for the full set.
 - deps: S3-4
 - do: sort, and collect rows for `INSERT .. SELECT` and key changes, in temporary files once a statement has used its share of memory. Helper threads write and read them, and they go away with the statement and after a crash. Count statement memory in the total budget too. Until then such a statement gets `53200`.
 - done when: a sort ten times bigger than its memory gives the right order at a speed that's in `docs/speed.md`, and a full disk or a crash in the middle leaves no file behind.
@@ -216,14 +217,14 @@ None right now.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
 
 ### S4-1f Memory of computed values
-- status: todo
+- status: doing
 - deps: S4-3a, S3-4d
 - do: count what expressions make against the memory limit before it's made. Today they aren't counted, so one query with 300 columns of `''::char(10485760)`, or of a 10 MB parameter joined with `||`, takes gigabytes and ends the whole server. Kept plans aren't counted either: 128 for each loop (`PLAN_SETS`), each with a text of up to 16 KB, its tree, and a plan that grows with the table's columns. Nor is what `catalog.Reader` holds while a statement runs, such as every table of a schema that's dropped. Also: a row of about 200 MB closes the connection without an error (40 MB is fine).
 - done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
 
 ### S4-3e `COPY` in the library
-- status: doing
-- note: `pkg/marrow/moving.blood`: `copy_in`, `send`, `send_row`, `end_copy`, `copy_out`, `take_data`. The shell uses them, and prints what `psql` does. Waits for the full set.
+- status: done
+- note: `pkg/marrow/moving.blood`: `copy_in`, `send`, `send_row`, `end_copy`, `copy_out`, `take_data`. The shell uses them, and prints what `psql` does.
 - deps: S4-3b
 - do: `COPY` for programs that embed Marrow (`marrow.Connection`), which now get `0A000`: give it rows or bytes in pieces, and take them in pieces.
 - done when: the library loads and writes the same data as the server, with the same errors, and never holds all of it in memory.
@@ -243,7 +244,7 @@ None right now.
 - done when: each limit ends exactly what it should, in the simulated network's tests with a test clock.
 
 ### S4-1e Gaps in tables and the server
-- status: doing
+- status: done
 - note: `SIGTERM` and Ctrl-C stop the server in good order (`Loop.stop_on`, `Loop.wind_up`), except on Windows, where Blood's watcher has no file to wait for. Also done: table and column numbers in `RowDescription`, `54011` before anything is changed, `25P02` for portals of a failed transaction, and `VACUUM` beside a query that waits. Decided and written down: `fillfactor` does nothing, a constant that fails is told at `Parse`, and whoever loses a race for a name gets the same error as if they had come later.
 - deps: S4-2
 - do: what is left of `S3-3` and `S4-2` that is too small for a task of its own.
@@ -254,6 +255,12 @@ None right now.
 - note: `pkg/front/prepared.blood` and `host.blood`, explained in `docs/server.md`. A seat keeps the text, types and columns of its statements, a chair its portals; plans are shared by all of a loop's connections. `scripts/drivers.sh` runs programs with psycopg 3.2.6 and node-postgres 8.23.1, `scripts/serve-diff.sh SEED COUNT pipelines` compares every message with stock. `Client.set_aside` and `take_up` let a half-read query wait while others run.
 - deps: S4-1
 - done when: psycopg and node-postgres pass a test program using parameters, transactions and every step 3 type.
+
+### S3-4f Half-read queries that must be held
+- status: todo
+- deps: S3-4d
+- do: when other work of the same connection has to wait for a query that's half read, its rows are kept in memory and fail with `53200` when there are many (`Host.keep_rows`, `docs/server.md`). Keep them in a `Spool`.
+- done when: a huge query that's read in pieces between other statements arrives whole, within the memory limit.
 
 ### S4-2b `PREPARE`, `DECLARE` and `DISCARD`
 - status: todo
@@ -281,9 +288,17 @@ None right now.
 - do: `oid`, `name`, `"char"`, `real` and `xid`: text, binary and stored forms, keys, casts, operators and totals, as in stock.
 - done when: `types-diff.sh`, `expr-diff.sh` and `sql-diff.sh` find no difference with them among the types.
 
-### S4-3g Arrays
+### S4-3h Ordinary functions
 - status: todo
 - deps: S4-3f
+- note: there was no task for these. Arrays, JSON, dates and system tables all need the way to call them.
+- do: one way to call a built-in function: any number of arguments, `VARIADIC`, defaults, strict ones, and whether an answer may be worked out while planning. Its signatures come from stock's `pg_proc`, like the operators. Then the functions on text (`length`, `lower`, `substring`, `position`, `replace`, `split_part`, `lpad`, `trim`, `format`, ..), numbers (`abs`, `round`, `trunc`, `power`, `sqrt`, `mod`, `random`, ..), regular expressions with Postgres's own rules (`~`, `regexp_replace`, ..), `md5` and `sha256`, `pg_typeof`, `version`, `current_schema` and such, and the operators that are still missing (`^`, `@`, `&`, `|`, `<<`, ..).
+- done when: `scripts/expr-diff.sh` makes random calls of every function we have and finds no difference, and each function we lack still says so with `0A000`.
+
+### S4-3g Arrays
+- status: todo
+- deps: S4-3h
+- note: planned layout: a value holds its stored bytes (dimensions, which are null, then the elements), so reading one from a row is a copy, and an element is found without reading the others. Stock's answers to 240 questions were collected first; the rules that surprise most are in the comparisons.
 - do: arrays of every type we have, several dimensions, subscripts and slices, `ANY` and `ALL`, `array_agg`, `unnest` and the usual functions; also `int2vector` and `oidvector`.
 - done when: the same comparisons cover them, and their readers have fuzz tests.
 
@@ -329,7 +344,7 @@ None right now.
 Before step 5, because everything should work before we test connections and speed (the user's call, 2026-12-27). Each task updates `docs/queries.md` and the README's list.
 
 ### S6-1 Joins
-- status: todo
+- status: doing
 - deps: S3-4d
 - do: Several tables in `FROM`, `JOIN` of every kind with `ON`, `USING` and `NATURAL`, `UPDATE .. FROM` and `DELETE .. USING`. Lookups by key where there is one, otherwise a hash or merge join that goes to disk past its memory. `Rows` keep their place when a statement stops, as `docs/queries.md` demands.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), joins of up to 5 tables run within the memory budget with inputs that don't fit in it, and nobody starts over after a stop.
@@ -347,7 +362,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), with several levels of nesting.
 
 ### S6-4 Indexes that aren't unique
-- status: todo
+- status: doing
 - deps: S3-4d
 - do: `CREATE INDEX`, `DROP INDEX`, several columns, `DESC`, expressions, `WHERE`, `INCLUDE`. The planner uses them for equality, ranges and order.
 - done when: the storage tests with crashes and random changes run with such indexes, every index has exactly its table's rows, and each query gives the same rows with and without them.
@@ -523,4 +538,5 @@ After step 6. No benchmarks and no connection tests before it.
 - **Connection race:** before claiming more than "far more than stock Postgres", hold idle connections in 1 GB on other SQL databases and on Postgres behind PgBouncer, measured the same way.
 - **S8 Testers:** downloads, a "what works" page, a one-command bug report and long comparison runs.
 - **In a browser** (the user's idea, `plan.md`): first try a WebAssembly build of the library with files in memory (S6-18b), to see what doesn't build and how big it is. Then storage in OPFS and IndexedDB, in a package of its own because it needs JavaScript calls.
+- **Temporary files on a slow disk:** measure reading ahead and block sizes (S3-4d reads and writes one block at a time).
 - **Ideas:** time travel, backups of only what changed, page compression and grouped writes, automatic restart, and one crash per query once [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113) lands.

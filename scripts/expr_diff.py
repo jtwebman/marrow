@@ -19,7 +19,7 @@ T = [("id", "int4"), ("i2", "int2"), ("i4", "int4"), ("i8", "int8"), ("f8", "flo
 O = [("id", "int4"), ("k", "text"), ("flag", "bool")]
 NULL = "<null>"
 ROWS = [
-    ["1", "0", "0", "0", "0", "0", "", "", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "00000000-0000-0000-0000-000000000000", "    ", "", "0", "0", "", "", "0", "0"],
+    ["1", "0", "0", "0", "0", "0", "", "", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "00000000-0000-0000-0000-000000000000", "    ", "", "0", "0", "", "z", "0", "0"],
     ["2", "1", "1", "1", "1", "1.0", "a", "a", "t", "2020-02-29 12:34:56.789", "2020-02-29 12:34:56.789+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a   ", "a", "1", "1", "a", "a", "1", "1"],
     ["3"] + [NULL] * 18 + ["2"],
     ["4", "-1", "-1", "-1", "-1.5", "-1.50", "abc", "abc", "t", "1999-12-31 23:59:59.999999", "2000-01-01 00:00:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "abc ", "abc", "-1.5", "4294967295", "abc", "-", "3", "-1"],
@@ -36,9 +36,10 @@ SAMPLES = {
     "int8": ["0", "1", "9223372036854775807", "2147483648", NULL], "float8": ["0", "1.5", "NaN", "1e308", NULL], "numeric": ["0", "1.0", "2.50", "NaN", NULL],
     "text": ["", "a", "abc", "a%", "42", NULL], "varchar": ["a", "abc", NULL], "bpchar": ["a", "a  ", "abc ", "42 ", "", NULL], "timestamp": ["2020-01-01 00:00:00", "infinity", NULL],
     "timestamptz": ["2020-01-01 00:00:00+00", "-infinity", NULL], "uuid": ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", NULL],
-    "float4": ["0", "1.5", "0.1", "NaN", "3e38", NULL], "oid": ["0", "1", "2147483648", "4294967295", NULL], "name": ["", "a", "abc", "42", NULL], "char": ["", "a", "4", NULL],
+    "float4": ["0", "1.5", "0.1", "NaN", "3e38", NULL], "oid": ["0", "1", "2147483648", "4294967295", NULL], "name": ["", "a", "abc", "42", NULL], "char": ["a", "4", NULL],
     "xid": ["0", "1", "4294967295", NULL],
 }
+# No empty "char": stock makes a zero byte of it when it's cast to bpchar, and types_diff.py covers it.
 LITERALS = {
     "bool": "t f true no on 1 x".split() + ["", " yes "], "int2": "0 1 -1 32767 32768 x".split(), "int4": "0 1 2 -1 7 2147483647 2147483648 1.5 x 0x10 1_000".split(),
     "int8": "0 1 9223372036854775807 9223372036854775808 x".split(), "float8": "0 1.5 -1 1e308 1e309 NaN inf x".split(),
@@ -47,7 +48,7 @@ LITERALS = {
     "timestamptz": ["2020-01-01", "2020-01-01 10:00+00", "-infinity", "2020-13-01", "epoch", "x", "4714-11-24 00:00:00+00 BC"],
     "uuid": ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "x"],
     "float4": "0 1.5 -1 0.1 16777217 1e38 NaN inf 1e39 x".split(), "oid": "0 1 7 010 0x1F -1 2147483648 4294967295 4294967296 x".split(), "xid": "0 1 7 4294967295 4294967296 x".split(),
-    "name": ["", "a", "abc", "a%", "42", "true", "a" * 70, "x" * 62 + "é"], "char": ["", "a", "abc", "4", "\\101", "%", " "],
+    "name": ["", "a", "abc", "a%", "42", "true", "a" * 70, "x" * 62 + "é"], "char": ["a", "abc", "4", "\\101", "%", " "],
 }
 NAMES = dict(bool=["bool", "boolean"], int2=["int2", "smallint"], int4=["int", "int4", "integer"], int8=["bigint", "int8"], float8=["float8", "double precision", "float"],
              numeric=["numeric", "numeric(5,2)", "numeric(3)", "decimal(38,10)", "numeric(4,-2)"], text=["text"], varchar=["varchar", "varchar(3)", "varchar(5)", "character varying"],
