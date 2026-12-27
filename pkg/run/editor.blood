@@ -20,10 +20,13 @@ priv enum Doing {
     Row
     /// The row is gone from its old key and must be stored under the new one.
     Move
-    /// `removed` if the index's old entry is gone, but the new one isn't there yet.
-    Entries { next: u64, removed: bool }
+    Entries { next: u64, step: Upkeep }
     Return { next: u64 }
 }
+
+/// What's done to a row's entry in an index: first both are worked out, then the old one goes and the new one comes.
+@derive(Copy)
+priv enum Upkeep { Old, New, Cut, Put }
 
 struct Editor {
     begun: bool
@@ -47,6 +50,9 @@ struct Editor {
     set: Vec<expr.Machine>
     checks: Vec<expr.Machine>
     returning: Vec<expr.Machine>
+    /// One for each index: its entry for the row as it was, and as it will be.
+    old: Vec<Filing>
+    new: Vec<Filing>
     row: Vec<types.Value>
     done: u64
 }
@@ -64,7 +70,7 @@ fn lost_to(what: str) -> expr.Error { refused("40001", "could not serialize acce
 fn Editor.idle() -> Editor {
     Editor {
         begun: false, scan: Scan.nothing(), by_key: false, finding: false, found: Spool.new(), has_key: false, doing: .Find, key: [], body: [], c: Current.new()
-        new_key: [], fresh: .None, stowed: Stowed.new(), filter: expr.Machine.idle(), set: [], checks: [], returning: [], row: [], done: 0
+        new_key: [], fresh: .None, stowed: Stowed.new(), filter: expr.Machine.idle(), set: [], checks: [], returning: [], old: [], new: [], row: [], done: 0
     }
 }
 
@@ -156,25 +162,25 @@ fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.
                     let body = g.stowed.make_row(s, mut w, mut t, e.target, g.key, g.c.sources(shape, g.body)?)?
                     s.write(mut w, mut t, shape.table.tree, g.key, .Update { body }, .Some(v.at))?
                 }
-                if g.is_mine(s, wrote, sight, shape)? { g.doing = if moves { .Move } else { .Entries { next: 0, removed: false } } }
+                if g.is_mine(s, wrote, sight, shape)? { g.doing = if moves { .Move } else { .Entries { next: 0, step: .Old } } }
             }
             .Move => {
                 let body = g.stowed.make_row(s, mut w, mut t, e.target, g.new_key, g.c.sources(shape, g.body)?)?
                 match s.write(mut w, mut t, shape.table.tree, g.new_key, .Insert { body }, sight.kept())? {
                     .Done => ()
                     .Changed => fail lost_to("delete")
-                    _ => fail duplicate(shape.table, e.target.uniques[0], g.c.values(s, v, shape, g.body, shape.key)?, x.env)
+                    _ => fail duplicate(e.target.indexes[0], g.c.values(s, v, shape, g.body, shape.key)?, x.env)
                 }
-                g.doing = .Entries { next: 0, removed: false }
+                g.doing = .Entries { next: 0, step: .Old }
             }
-            .Entries { next, removed } => {
-                if next == e.target.uniques.len() {
+            .Entries { next, step } => {
+                if next == e.target.indexes.len() {
                     g.row.clear()
                     if e.deletes { for i in 0..g.c.changed.len() { g.c.changed[i] = .Some(.Null) } }
                     g.c.shows_changed = !e.deletes
                     g.doing = .Return { next: 0 }
                 } else {
-                    g.change_entry(s, mut w, mut t, v, sight.kept(), next, removed, e, x)?
+                    g.change_entry(s, mut w, mut t, v, sight.kept(), next, step, e, x)?
                 }
             }
             .Return { next } => {
@@ -280,51 +286,61 @@ priv fn Editor.make_new_key(mut g: Editor, s: store.Store, v: store.View, e: Edi
     }
     let key: Vec<u8> = []
     for x in g.c.values(s, v, shape, g.body, shape.key)? { x.push_key(mut key, types.ASC) }
-    check_key(s, e.target.uniques[0].name, key)?
+    check_key(s, e.target.indexes[0].name, key)?
     g.new_key = key
     if g.new_key == g.key { return }
     let all = g.whole_row(s, v, shape)?
     for i in 0..all.len() { g.c.changed[i] = .Some(all[i].clone()) }
 }
 
-/// Brings one index in step with the row.
-priv fn Editor.change_entry(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, kept: Option<store.Snapshot>, at: u64, removed: bool, e: Edit, x: With) fails { store.Stop, expr.Error } {
-    let u = e.target.uniques[at]
+/// Brings one index in step with the row, one step at a time.
+priv fn Editor.change_entry(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, kept: Option<store.Snapshot>, at: u64, step: Upkeep, e: Edit, x: With) fails { store.Stop, expr.Error } {
+    let ix = e.target.indexes[at]
     let shape = e.target.shape
-    let moved = !e.deletes && g.new_key != g.key
-    let is_set = false
-    for (column, _) in e.set { if u.columns.contains(column) { is_set = true } }
-    let next: Doing = .Entries { next: at + 1, removed: false }
-    if u.tree.is_none() || !(e.deletes || moved || is_set) {
-        g.doing = next
+    let after: Doing = .Entries { next: at + 1, step: .Old }
+    let .Some(index) = ix.tree else {
+        g.doing = after
         return
     }
-    let index = u.tree ?? shape.table.tree
-    g.c.shows_changed = false
-    let old = entry_key(u, g.c.values(s, v, shape, g.body, u.columns)?, g.key)
-    g.c.shows_changed = true
-    if e.deletes {
-        if !(s.write(mut w, mut t, index, old, .Delete, .None)? is .Done) { fail damaged(shape.table) }
-        g.doing = next
-        return
+    match step {
+        .Old => {
+            let moved = !e.deletes && g.new_key != g.key
+            if !e.deletes && !moved && !e.sets_any(ix.uses) {
+                g.doing = after
+                return
+            }
+            if g.old.is_empty() { g.old = filings(e.target) }
+            g.c.shows_changed = false
+            g.old[at].work(s, v, shape, ix, g.body, mut g.c, g.key, x.env)?
+            g.doing = .Entries { next: at, step: if e.deletes { .Cut } else { .New } }
+        }
+        .New => {
+            if g.new.is_empty() { g.new = filings(e.target) }
+            g.c.shows_changed = true
+            g.new[at].work(s, v, shape, ix, g.body, mut g.c, g.new_key, x.env)?
+            if g.old[at].e.is_in && g.new[at].e.is_in && g.old[at].e.key == g.new[at].e.key {
+                if g.old[at].e.body != g.new[at].e.body && !(s.write(mut w, mut t, index, g.new[at].e.key, .Update { body: g.new[at].e.body }, .None)? is .Done) { fail damaged(shape.table) }
+                g.doing = after
+                return
+            }
+            g.doing = .Entries { next: at, step: .Cut }
+        }
+        .Cut => {
+            if g.old[at].e.is_in && !(s.write(mut w, mut t, index, g.old[at].e.key, .Delete, .None)? is .Done) { fail damaged(shape.table) }
+            g.doing = if !e.deletes && g.new[at].e.is_in { .Entries { next: at, step: .Put } } else { after }
+        }
+        .Put => {
+            match s.write(mut w, mut t, index, g.new[at].e.key, .Insert { body: g.new[at].e.body }, if ix.is_unique { kept } else { .None })? {
+                .Done => ()
+                .Changed => fail lost_to("delete")
+                _ => fail duplicate(ix, g.new[at].e.values, x.env)
+            }
+            g.doing = after
+        }
     }
-    let values = g.c.values(s, v, shape, g.body, u.columns)?
-    let new = entry_key(u, values, g.new_key)
-    let body = entry_row(e.target, g.new_key)?
-    if new == old {
-        if moved && !(s.write(mut w, mut t, index, old, .Update { body }, .None)? is .Done) { fail damaged(shape.table) }
-        g.doing = next
-        return
-    }
-    check_key(s, u.name, new)?
-    if !removed {
-        if !(s.write(mut w, mut t, index, old, .Delete, .None)? is .Done) { fail damaged(shape.table) }
-        g.doing = .Entries { next: at, removed: true }
-    }
-    match s.write(mut w, mut t, index, new, .Insert { body }, kept)? {
-        .Done => ()
-        .Changed => fail lost_to("delete")
-        _ => fail duplicate(shape.table, u, values, x.env)
-    }
-    g.doing = next
+}
+
+priv fn Edit.sets_any(e: Edit, columns: Vec<u32>) -> bool {
+    for (column, _) in e.set { if columns.contains(column) { return true } }
+    false
 }

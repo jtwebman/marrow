@@ -11,8 +11,10 @@ pub struct Audit {
     /// Whether `c` has turned to the scan's row, and how many of `checks` that row passed.
     turned: bool
     passed: u64
-    rows: u64
-    /// For each index, what it should hold: an entry's key and then the row's.
+    /// How many indexes know of that row.
+    filed: u64
+    filings: Vec<Filing>
+    /// For each index, what it should hold: an entry's key, its bytes and the key of its row, with their lengths.
     want: Vec<Vec<Vec<u8>>>
     /// The index that's being read once all rows were, and what it holds.
     index: Option<u64>
@@ -22,8 +24,9 @@ pub struct Audit {
 priv fn everything(tree: store.Tree) -> Scan { Scan.new(tree, Span { from: [], to: .None, single: false }, .Up) }
 
 pub fn Audit.new(table: catalog.Table) -> Audit fails { expr.Error } {
-    let a = Audit { target: Target.new(table)?, c: Current.new(), checks: [], scan: everything(table.tree), turned: false, passed: 0, rows: 0, want: [], index: .None, found: [] }
-    for _ in a.target.uniques { a.want.push([]) }
+    let a = Audit { target: Target.new(table)?, c: Current.new(), checks: [], scan: everything(table.tree), turned: false, passed: 0, filed: 0, filings: [], want: [], index: .None, found: [] }
+    for _ in a.target.indexes { a.want.push([]) }
+    a.filings = filings(a.target)
     for check in a.target.checks { a.checks.push(expr.Machine.new(check.program, [])) }
     a
 }
@@ -43,9 +46,9 @@ pub fn Audit.step(mut a: Audit, s: store.Store, mut w: store.Worker, v: store.Vi
     loop {
         let .Some(i) = a.index else { return "" }
         if i == a.want.len() { return "" }
-        if a.target.uniques[i].tree.is_some() {
+        if a.target.indexes[i].tree.is_some() {
             while a.scan.ready(s, mut w, v)? {
-                a.read_entry()?
+                a.read_entry(i)?
                 a.scan.next += 1
             }
             let wrong = a.compare(i)
@@ -58,7 +61,7 @@ pub fn Audit.step(mut a: Audit, s: store.Store, mut w: store.Worker, v: store.Vi
 priv fn Audit.turn_to_index(mut a: Audit, i: u64) {
     a.index = .Some(i)
     a.found.clear()
-    if i < a.target.uniques.len() && a.target.uniques[i].tree is .Some(tree) { a.scan = everything(tree) }
+    if i < a.target.indexes.len() && a.target.indexes[i].tree is .Some(tree) { a.scan = everything(tree) }
 }
 
 priv fn Audit.read_row(mut a: Audit, s: store.Store, v: store.View, env: types.Env) -> str fails { store.Stop, expr.Error } {
@@ -68,6 +71,7 @@ priv fn Audit.read_row(mut a: Audit, s: store.Store, v: store.View, env: types.E
         a.c.turn_to(a.target.shape, a.scan.key(), true)?
         a.turned = true
         a.passed = 0
+        a.filed = 0
     }
     for k in a.passed..a.checks.len() {
         a.passed = k
@@ -80,35 +84,37 @@ priv fn Audit.read_row(mut a: Audit, s: store.Store, v: store.View, env: types.E
     for i in 0..table.columns.len() { all.push(i.to_u32()) }
     let values = a.c.values(s, v, a.target.shape, body, all)?
     for i in 0..values.len() { if table.columns[i].not_null && values[i].is_null() { return "${table.name}.${table.columns[i].name} is null" } }
-    for i in 0..a.want.len() {
-        let u = a.target.uniques[i]
-        let key: Vec<types.Value> = []
-        for column in u.columns { key.push(values[column].clone()) }
-        let whole = entry_key(u, key, a.scan.key())
-        if u.tree.is_none() {
-            if whole != a.scan.key().to_vec() { return "a row of ${table.name} is under the wrong key" }
-            continue
-        }
-        whole.push_bytes(a.scan.key())
-        a.want[i].push(whole)
+    for i in a.filed..a.want.len() {
+        let ix = a.target.indexes[i]
+        a.filings[i].work(s, v, a.target.shape, ix, body, mut a.c, a.scan.key(), env)?
+        a.filed = i + 1
+        let e = a.filings[i].e
+        if ix.tree.is_none() {
+            if e.key != a.scan.key().to_vec() { return "a row of ${table.name} is under the wrong key" }
+        } else if e.is_in { a.want[i].push(whole_entry(e.key, e.body, a.scan.key())) }
     }
-    a.rows += 1
     ""
 }
 
-priv fn Audit.read_entry(mut a: Audit) fails { expr.Error } {
+priv fn whole_entry(key: [u8], body: [u8], row_key: [u8]) -> Vec<u8> {
+    let out = key.to_vec()
+    out.push_bytes(body)
+    out.push_bytes(row_key)
+    for part in [key.len(), body.len(), row_key.len()] { out.push_u32_be(part.to_u32()) }
+    out
+}
+
+priv fn Audit.read_entry(mut a: Audit, i: u64) fails { expr.Error } {
     let table = a.target.shape.table
-    let whole = a.scan.key().to_vec()
     let .Some(body) = a.scan.body() else { fail damaged(table) }
-    let r = (try row.Row.open(a.target.entry, body)).ok() ?? fail damaged(table)
-    let .Ok(.Here(row_key)) = try r.field(0) else { fail damaged(table) }
-    whole.push_bytes(row_key)
-    a.found.push(whole)
+    let row_key: Vec<u8> = []
+    if !push_row_key(a.target.indexes[i].entry, a.scan.key(), body, mut row_key) { fail damaged(table) }
+    a.found.push(whole_entry(a.scan.key(), body, row_key))
 }
 
 priv fn Audit.compare(mut a: Audit, i: u64) -> str {
-    let name = a.target.uniques[i].name.clone()
-    if a.found.len() != a.rows { return "$name has ${a.found.len()} entries for ${a.rows} rows" }
+    let name = a.target.indexes[i].name.clone()
+    if a.found.len() != a.want[i].len() { return "$name has ${a.found.len()} entries for ${a.want[i].len()} rows" }
     a.found.sort_by { x, y => std.bytes.cmp(x, y) }
     a.want[i].sort_by { x, y => std.bytes.cmp(x, y) }
     for k in 0..a.found.len() { if a.found[k] != a.want[i][k] { return "$name has an entry that's no row's" } }
