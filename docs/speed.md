@@ -71,7 +71,7 @@ Rerun: `treebench FOLDER PAGE_SIZE MEMORY_MB ROWS`.
 - **It's done sooner,** because it leaves out the file's free space: 3.3 GB instead of 4.1, in 4.0 s instead of 4.3 cached, and 6.1 s instead of 9.0 not cached.
 - **What we add is small.** Reading 1.3 GB and checking every page took about 0.24 s of the 1.6, or 5.5 GB/s on one thread. The rest is writing and flushing.
 - **Changes slow down while it runs.** With one thread changing random rows and flushing every hundred, ten backups ran at 542 to 1,210 MB/s, and nine of the ten cut the changes to between 32 and 81% of what they were just before. In the other they went up. Both flush to the same disk. We didn't measure how much a plain `cp` would do, nor a backup that's slowed down on purpose.
-- **Memory:** at most 5.6 MB more than before, and the backup had asked the budget for 5.6 MB.
+- **Memory:** at most 5.5 MB more than before, and the backup had asked the budget for 5.5 MB.
 - Opening the 3.3 GB backup took 0.7 s, and all 2,000,000 rows were there.
 
 Rerun: `DOCKER_ARGS="-v /bench" scripts/linux.sh scripts/backup-bench.sh 2000000 64 6`, or `800000 64 20 warm` for the second row.
