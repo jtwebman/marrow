@@ -104,7 +104,7 @@ None right now.
 - done when: random concurrent histories pass an isolation check, a read held open to its limit always sees its start point, a transaction bigger than memory works, and history shrinks back afterwards.
 
 ### S2-8 Memory budget
-- status: doing
+- status: done
 - deps: S2-7
 - do: count memory before allocating, and refuse or spill when over budget.
 - done when: tests with tiny memory give clean errors, commit, rollback and delete still work, and a program's real memory on Linux stays within its budget.
@@ -121,12 +121,6 @@ None right now.
 - deps: S2-7
 - do: hold one checkpoint in place and stream it to a file or pipe while writes carry on, checking each page.
 - done when: backups taken during heavy writes open and match one exact moment, and `docs/speed.md` compares the speed with a plain file copy (goal: 90%).
-
-### S2-10 Row locks without a change
-- status: todo
-- deps: S2-7
-- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
-- done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ## Step 3: first SQL
 
@@ -184,9 +178,22 @@ None right now.
 
 ## Step 4: server
 
+### S4-0 Event loops
+- status: done
+- note: `pkg/server`: `Loop`, `Posts`, and the trait `Engine` that a session layer implements. A step never blocks: it returns `Read`, `More`, `Park` or `Close`, and any thread can `Posts.wake` a parked one. Tested over Blood's simulated network with cut-up, delayed and broken connections, and with real threads. 100,000 idle connections took about 330 MB, without sessions (`docs/speed.md`).
+- deps: S1-2
+- do: sockets, buffers, limits and fairness on one loop per core, without knowing SQL.
+- done when: random clients on a bad network get exactly their answers, and the memory per connection is measured.
+
+### S4-0b Helper threads
+- status: doing
+- deps: S4-0, S2-8
+- do: `pkg/desk`: threads that do what a `Stop` asks for (read pages and old versions, flush for many commits at once, write pages, clean, checkpoint, cut off snapshots) and wake whoever waits.
+- done when: sessions on event loops run random transactions with memory for few pages, none ever blocks a loop, and none waits for ever.
+
 ### S4-1 Simple queries
 - status: todo
-- deps: S3-4, S1-2
+- deps: S3-4, S4-0b
 - do: `marrow serve app.db` on 127.0.0.1 only: startup, simple queries, errors, notices and cancel.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
 
@@ -224,6 +231,12 @@ None right now.
 - deps: S4-3
 - do: run Ferrogres's `qfuzz` with stock Postgres as A and Marrow as B, limited to SQL we support.
 - done when: a long run shows no wrong answers. Every mismatch found becomes a test.
+
+### S2-10 Row locks without a change
+- status: todo
+- deps: S4-6
+- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
+- done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ## Step 5: go/no-go
 
