@@ -203,7 +203,7 @@ The caller sets the query aside and tries the same step again when told to. Help
 
 ## Memory
 
-- One budget covers the page cache, changed pages, the commit list, open transactions and query work. Page frames are allocated when the database opens. Everything else asks the budget first and gets `53200` if it's spent.
+- One budget covers the page cache, changed pages, the commit list, open transactions, table locks and query work. Page frames are allocated when the database opens. Everything else asks the budget first and gets `53200` if it's spent.
 - **At most three quarters of the cache, and never the last 16 frames, may hold changes that aren't on disk.** Without that limit, a step that needs several pages at once could keep pushing out the one it had just read.
 - Unused pages leave the cache first; changed ones are written to a free slot, and then leave.
 
