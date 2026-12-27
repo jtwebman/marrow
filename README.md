@@ -11,7 +11,7 @@ An experimental database written in [Blood](https://github.com/anomalyco/blood).
 - **Speaks Postgres:** the same protocol, SQL and types. Anything unsupported gets a clear error, never a wrong answer.
 - **ACID, always on:** "committed" means it's on disk, and no setting turns that off.
 - **Many writers at once:** only transactions changing the same row wait for each other, and a transaction can read from its own start point.
-- **No vacuum:** rows change in place. Old versions go to a history area in the same file that's cleaned up as you go. Transactions have a 10-minute limit by default to keep it small.
+- **No vacuum:** rows change in place. Old versions go to append-only history files that are deleted once nobody needs them. Transactions have a 10-minute limit by default to keep it small.
 - **Lots of connections:** no process or thread per connection. The goal is 100,000 idle ones in 1 GB, where stock Postgres held 383 on our test machine.
 - **Fast backups:** stream an exact snapshot while the database is in use, aiming for the speed of the disk.
 - **Spots trouble early:** checksums on every page, and warnings and refusals before disk or memory runs out.

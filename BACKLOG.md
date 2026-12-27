@@ -48,7 +48,7 @@ None right now.
 ### S2-2 Model-check the design
 - status: doing
 - deps: S2-1
-- do: model writes, commits, checkpoints, WAL reuse, crashes and recovery with `verify.spec`. SQLite's 2010 to 2026 corruption bug was a checkpoint racing a write, so cover that exactly. Rules to break one at a time: R2 to R11 and R17 in `docs/storage.md`.
+- do: model writes, commits, checkpoints, WAL reuse, crashes and recovery with `verify.spec`. SQLite's 2010 to 2026 corruption bug was a checkpoint racing a write, so cover that exactly. Rules to break one at a time: R2 to R11 and R17 to R19 in `docs/storage.md`. The checkpoint half is `pkg/store/checkpoint_model_tests.blood`; the log, history and undo half is next.
 - done when: the model is `.Proved` at a useful size, and deliberately broken versions are caught.
 
 ### S2-3 A file system that fails on purpose

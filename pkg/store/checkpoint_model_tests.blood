@@ -1,0 +1,455 @@
+/// Every order of page writes, checkpoints, flushes, failed flushes, crashes and damaged headers for
+/// two pages, against the rules in docs/storage.md. Page contents are just the LSN of the last change.
+namespace store
+
+priv const PAGES: u8 = 2
+priv const SLOTS: u8 = 6
+
+@derive(Copy, Eq)
+priv enum Break {
+    Nothing,
+    WriteBeforeLog,
+    MixedMap,
+    HeaderBeforeData,
+    ReuseAfterOneHeader,
+    FreeAtOnce,
+    MarkChangedLate,
+    TrustHeaderOnOpen,
+    RewriteGoodHeaderFirst,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Cell { Empty, Page { page: u8, lsn: u8 } }
+
+/// `disk` survives a power cut; `seen` is what a read returns. `queued` means a flush will write it.
+@derive(Copy, Eq, Hash)
+priv struct Slot { disk: Cell, seen: Cell, queued: bool }
+
+@derive(Copy, Eq, Hash)
+priv enum Use { Free, Live { fresh: bool }, Waiting { frozen: bool } }
+
+@derive(Copy, Eq, Hash)
+priv struct Checkpoint { number: u8, from: u8, map: [u8; 2] }
+
+@derive(Copy, Eq, Hash)
+priv enum Head { Torn, Whole { at: Checkpoint, write: u8 } }
+
+@derive(Copy, Eq, Hash)
+priv struct HeadCopy { disk: Head, seen: Head, queued: bool }
+
+@derive(Copy, Eq, Hash)
+priv enum Phase {
+    Opened,
+    OpenedOneWritten,
+    OpenedOneFlushed,
+    OpenedBothWritten,
+    Idle,
+    Started { from: u8 },
+    Frozen { from: u8, map: [u8; 2], saved: u8 },
+    DataFlushed { next: Checkpoint },
+    OneWritten { next: Checkpoint },
+    OneFlushed { next: Checkpoint },
+    BothWritten { next: Checkpoint },
+    Stopped,
+}
+
+@derive(Eq, Hash)
+priv struct Db {
+    log: [u8; 4],
+    end: u8,
+    flushed: u8,
+    log_from: u8,
+    lsn: [u8; 2],
+    changed_at: [u8; 2],
+    map: [u8; 2],
+    slots: [Slot; 6],
+    uses: [Use; 6],
+    heads: [HeadCopy; 2],
+    first_head: u8,
+    phase: Phase,
+    crashes: u8,
+}
+
+@derive(Copy, Eq)
+priv enum After { Old, New, Torn }
+
+@derive(Copy)
+priv enum Act {
+    Change { page: u8 },
+    MarkChanged { page: u8 },
+    FlushLog,
+    WritePage { page: u8, to: u8 },
+    Start,
+    Freeze,
+    SaveMap,
+    WriteHead,
+    Flush,
+    FlushFails { a: After, b: After },
+    PowerCut { log_end: u8, a: After, b: After },
+    Kill,
+}
+
+@derive(Copy)
+priv struct Model { broken: Break, changes: u8, checkpoints: u8, crashes: u8 }
+
+priv fn head_after(h: HeadCopy, how: After) -> Option<Head> {
+    if !h.queued { return if how is .Old { .Some(h.disk) } else { .None } }
+    match how { .Old => .Some(h.disk), .New => .Some(h.seen), .Torn => .Some(.Torn) }
+}
+
+/// The valid copy written last.
+priv fn newest(a: Head, b: Head) -> Option<(u8, Checkpoint)> {
+    match a {
+        .Torn => match b { .Torn => .None, .Whole { at, .. } => .Some((1, at)) },
+        .Whole { at: x, write: i } => match b {
+            .Whole { at: y, write: j } => if j > i { .Some((1, y)) } else { .Some((0, x)) },
+            .Torn => .Some((0, x)),
+        },
+    }
+}
+
+priv fn last_write(h: Head) -> u8 { match h { .Torn => 0, .Whole { write, .. } => write } }
+
+/// Whether opening from `at` gives exactly the changes up to `log_end`.
+priv fn opens(s: Db, at: Checkpoint, power_cut: bool, log_end: u8) -> bool {
+    if at.from < s.log_from { return false }
+    for p in 0..PAGES {
+        let slot = s.slots[at.map[p]]
+        if power_cut && slot.queued { return false }
+        let .Page { page, lsn } = (if power_cut { slot.disk } else { slot.seen }) else { return false }
+        if page != p || lsn > log_end { return false }
+        for i in lsn..log_end {
+            if s.log[i] == p && i < at.from { return false }
+        }
+    }
+    true
+}
+
+priv fn opens_from(s: Db, a: Head, b: Head, power_cut: bool, log_end: u8) -> bool {
+    if newest(a, b) is .Some(found) { opens(s, found.1, power_cut, log_end) } else { false }
+}
+
+/// Freezing the map: from here on, no slot in use is fresh, and what waited can go once this one is done.
+priv fn freeze_uses(mut s: Db) {
+    for i in 0..SLOTS {
+        s.uses[i] = match s.uses[i] {
+            .Free => .Free,
+            .Live { .. } => .Live { fresh: false },
+            .Waiting { .. } => .Waiting { frozen: true },
+        }
+    }
+}
+
+priv fn release(mut s: Db) {
+    for i in 0..SLOTS {
+        if s.uses[i] is .Waiting { frozen: true } { s.uses[i] = .Free }
+    }
+}
+
+priv fn flush_all(mut s: Db) {
+    for i in 0..SLOTS {
+        if s.slots[i].queued { s.slots[i] = Slot { disk: s.slots[i].seen, seen: s.slots[i].seen, queued: false } }
+    }
+    for i in 0u8..2 {
+        if s.heads[i].queued { s.heads[i] = HeadCopy { disk: s.heads[i].seen, seen: s.heads[i].seen, queued: false } }
+    }
+}
+
+priv fn put_head(mut s: Db, i: u8, at: Checkpoint) {
+    let x = last_write(s.heads[0].seen)
+    let y = last_write(s.heads[1].seen)
+    s.heads[i].seen = .Whole { at, write: (if x > y { x } else { y }) + 1 }
+    s.heads[i].queued = true
+}
+
+/// What recovery makes of the disk: `s.heads` and `s.slots` already show what the crash left.
+priv fn reopen(m: Model, mut s: Db, log_end: u8) -> bool {
+    let .Some(found) = newest(s.heads[0].seen, s.heads[1].seen) else { return false }
+    let (which, at) = found
+    s.end = log_end
+    s.flushed = log_end
+    for i in 0u8..4 { if i >= log_end { s.log[i] = 0 } }
+    s.map = at.map
+    // Only the copy written last can be in doubt, so rewrite it first, unless it's the only good one.
+    let only_one = s.heads[1 - which].seen is .Torn
+    s.first_head = if only_one && !(m.broken is .RewriteGoodHeaderFirst) { 1 - which } else { which }
+    for i in 0..SLOTS { s.uses[i] = .Free }
+    let other = s.heads[1 - which]
+    for h in [other.seen, other.disk, s.heads[which].disk] {
+        if h is .Whole { at: old, .. } {
+            for p in 0..PAGES { s.uses[old.map[p]] = .Waiting { frozen: true } }
+        }
+    }
+    for p in 0..PAGES {
+        s.uses[at.map[p]] = .Live { fresh: false }
+        let .Page { lsn, .. } = s.slots[at.map[p]].seen else { return false }
+        s.lsn[p] = lsn
+        s.changed_at[p] = 0
+        for i in lsn..log_end {
+            if s.log[i] == p {
+                s.lsn[p] = i + 1
+                if s.changed_at[p] == 0 { s.changed_at[p] = i + 1 }
+            }
+        }
+    }
+    s.phase = .Opened
+    if m.broken is .TrustHeaderOnOpen {
+        release(mut s)
+        s.phase = .Idle
+    }
+    s.crashes += 1
+    true
+}
+
+priv fn step(m: Model, was: Db, a: Act) -> Option<Db> {
+    let s = was.clone()
+    let stopped = s.phase is .Stopped
+    match a {
+        .Change { page } => {
+            if stopped || s.end >= m.changes { return .None }
+            s.log[s.end] = page
+            s.end += 1
+            s.lsn[page] = s.end
+            if s.changed_at[page] == 0 && !(m.broken is .MarkChangedLate) { s.changed_at[page] = s.end }
+        },
+        .MarkChanged { page } => {
+            if !(m.broken is .MarkChangedLate) || stopped || s.changed_at[page] != 0 { return .None }
+            if s.slots[s.map[page]].seen == (.Page { page, lsn: s.lsn[page] }) { return .None }
+            s.changed_at[page] = s.lsn[page]
+        },
+        .FlushLog => {
+            if stopped || s.flushed == s.end { return .None }
+            s.flushed = s.end
+        },
+        .WritePage { page, to } => {
+            if stopped || s.changed_at[page] == 0 || !(s.uses[to] is .Free) { return .None }
+            if s.flushed < s.lsn[page] && !(m.broken is .WriteBeforeLog) { return .None }
+            for lower in 0..to { if s.uses[lower] is .Free { return .None } }
+            let old = s.map[page]
+            let free_now = (s.uses[old] is .Live { fresh: true }) || m.broken is .FreeAtOnce
+            s.uses[old] = if free_now { .Free } else { .Waiting { frozen: false } }
+            s.uses[to] = .Live { fresh: true }
+            s.slots[to].seen = .Page { page, lsn: s.lsn[page] }
+            s.slots[to].queued = true
+            s.map[page] = to
+            s.changed_at[page] = 0
+        },
+        .Start => {
+            if !(s.phase is .Idle) { return .None }
+            let .Some(found) = newest(s.heads[0].seen, s.heads[1].seen) else { return .None }
+            if found.1.number >= m.checkpoints || s.end == found.1.from { return .None }
+            s.phase = .Started { from: s.end }
+        },
+        .Freeze => {
+            let .Started { from } = s.phase else { return .None }
+            for p in 0..PAGES { if s.changed_at[p] != 0 && s.changed_at[p] <= from { return .None } }
+            freeze_uses(mut s)
+            s.phase = .Frozen { from, map: s.map, saved: 0 }
+        },
+        .SaveMap => {
+            let .Frozen { from, map, saved } = s.phase else { return .None }
+            if saved == PAGES { return .None }
+            if m.broken is .MixedMap { map[saved] = s.map[saved] }
+            s.phase = .Frozen { from, map, saved: saved + 1 }
+        },
+        .WriteHead => {
+            let first = s.first_head
+            match s.phase {
+                .Opened => {
+                    let .Some((_, at)) = newest(s.heads[0].seen, s.heads[1].seen) else { return .None }
+                    put_head(mut s, first, at)
+                    s.phase = .OpenedOneWritten
+                },
+                .OpenedOneFlushed => {
+                    let .Some((_, at)) = newest(s.heads[0].seen, s.heads[1].seen) else { return .None }
+                    put_head(mut s, 1 - first, at)
+                    s.phase = .OpenedBothWritten
+                },
+                .Frozen { from, map, saved } => {
+                    if saved < PAGES || !(m.broken is .HeaderBeforeData) { return .None }
+                    let .Some(found) = newest(s.heads[0].seen, s.heads[1].seen) else { return .None }
+                    let next = Checkpoint { number: found.1.number + 1, from, map }
+                    put_head(mut s, first, next)
+                    s.phase = .OneWritten { next }
+                },
+                .DataFlushed { next } => {
+                    put_head(mut s, first, next)
+                    s.phase = .OneWritten { next }
+                },
+                .OneFlushed { next } => {
+                    put_head(mut s, 1 - first, next)
+                    s.phase = .BothWritten { next }
+                },
+                _ => return .None,
+            }
+        },
+        .Flush => {
+            match s.phase {
+                .OpenedOneWritten => s.phase = .OpenedOneFlushed,
+                .OpenedBothWritten => {
+                    release(mut s)
+                    s.phase = .Idle
+                },
+                .Frozen { from, map, saved } => {
+                    if saved < PAGES || s.flushed < from { return .None }
+                    let .Some(found) = newest(s.heads[0].seen, s.heads[1].seen) else { return .None }
+                    s.phase = .DataFlushed { next: Checkpoint { number: found.1.number + 1, from, map } }
+                },
+                .OneWritten { next } => {
+                    if m.broken is .ReuseAfterOneHeader {
+                        release(mut s)
+                        s.log_from = next.from
+                    }
+                    s.phase = .OneFlushed { next }
+                },
+                .BothWritten { next } => {
+                    release(mut s)
+                    s.log_from = next.from
+                    s.phase = .Idle
+                },
+                _ => return .None,
+            }
+            flush_all(mut s)
+        },
+        .FlushFails { a: first, b: second } => {
+            if !(s.phase is .OpenedOneWritten | .OpenedBothWritten | .OneWritten { .. } | .BothWritten { .. }) { return .None }
+            let .Some(x) = head_after(s.heads[0], first) else { return .None }
+            let .Some(y) = head_after(s.heads[1], second) else { return .None }
+            s.heads[0].disk = x
+            s.heads[0].queued = false
+            s.heads[1].disk = y
+            s.heads[1].queued = false
+            s.phase = .Stopped
+        },
+        .PowerCut { log_end, a: first, b: second } => {
+            if s.crashes >= m.crashes || log_end < s.flushed || log_end > s.end { return .None }
+            let .Some(x) = head_after(s.heads[0], first) else { return .None }
+            let .Some(y) = head_after(s.heads[1], second) else { return .None }
+            s.heads[0] = HeadCopy { disk: x, seen: x, queued: false }
+            s.heads[1] = HeadCopy { disk: y, seen: y, queued: false }
+            for i in 0..SLOTS { s.slots[i] = Slot { disk: s.slots[i].disk, seen: s.slots[i].disk, queued: false } }
+            if !reopen(m, mut s, log_end) { return .None }
+        },
+        .Kill => {
+            if s.crashes >= m.crashes { return .None }
+            let end = s.end
+            if !reopen(m, mut s, end) { return .None }
+        },
+    }
+    .Some(s)
+}
+
+priv const AFTERS: [After; 3] = [.Old, .New, .Torn]
+
+priv fn check(s: Db, mut broken: Vec<verify.FailureId>) {
+    if !opens_from(s, s.heads[0].seen, s.heads[1].seen, false, s.end) {
+        broken.push(verify.FailureId.invariant("open", .Custom("after-kill")))
+    }
+    for a in AFTERS {
+        for b in AFTERS {
+            if head_after(s.heads[0], a) is .Some(x) && head_after(s.heads[1], b) is .Some(y) {
+                for end in s.flushed..=s.end {
+                    if !opens_from(s, x, y, true, end) {
+                        broken.push(verify.FailureId.invariant("open", .Custom("after-power-cut")))
+                    }
+                }
+            }
+        }
+    }
+    let settled = !s.heads[0].queued && !s.heads[1].queued
+    if settled && s.heads[0].disk is .Whole { .. } && s.heads[1].disk is .Whole { .. } {
+        for end in s.flushed..=s.end {
+            if !opens_from(s, s.heads[0].disk, .Torn, true, end) || !opens_from(s, .Torn, s.heads[1].disk, true, end) {
+                broken.push(verify.FailureId.invariant("open", .Custom("after-damaged-header")))
+            }
+        }
+    }
+}
+
+impl verify.Model<Db, Act> for Model {
+    fn init(_m: Self, mut out: Vec<Db>) {
+        let at = Checkpoint { number: 0, from: 0, map: [0, 1] }
+        let head = HeadCopy { disk: .Whole { at, write: 1 }, seen: .Whole { at, write: 1 }, queued: false }
+        let empty = Slot { disk: .Empty, seen: .Empty, queued: false }
+        let s = Db {
+            log: [0, 0, 0, 0], end: 0, flushed: 0, log_from: 0,
+            lsn: [0, 0], changed_at: [0, 0], map: [0, 1],
+            slots: [empty, empty, empty, empty, empty, empty],
+            uses: [.Free, .Free, .Free, .Free, .Free, .Free],
+            heads: [head, head], first_head: 0, phase: .Idle, crashes: 0,
+        }
+        for p in 0..PAGES {
+            let cell: Cell = .Page { page: p, lsn: 0 }
+            s.slots[p] = Slot { disk: cell, seen: cell, queued: false }
+            s.uses[p] = .Live { fresh: false }
+        }
+        out.push(s)
+    }
+
+    fn actions(m: Self, s: Db, mut out: Vec<Act>) {
+        let all: Vec<Act> = [.FlushLog, .Start, .Freeze, .SaveMap, .WriteHead, .Flush, .Kill]
+        for page in 0..PAGES {
+            all.push(.Change { page })
+            all.push(.MarkChanged { page })
+            for to in 0..SLOTS { all.push(.WritePage { page, to }) }
+        }
+        for a in AFTERS {
+            for b in AFTERS {
+                all.push(.FlushFails { a, b })
+                for log_end in s.flushed..=s.end { all.push(.PowerCut { log_end, a, b }) }
+            }
+        }
+        for a in all { if step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+
+    fn step(m: Self, s: Db, a: Act) -> Option<Db> { step(m, s, a) }
+
+    fn check(_m: Self, s: Db, mut broken: Vec<verify.FailureId>) { check(s, mut broken) }
+}
+
+impl verify.Named<Act> for Model {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Change { page } => "change page $page",
+            .MarkChanged { page } => "mark page $page changed",
+            .FlushLog => "flush log",
+            .WritePage { page, to } => "write page $page to slot $to",
+            .Start => "start checkpoint",
+            .Freeze => "freeze map",
+            .SaveMap => "save map entry",
+            .WriteHead => "write header",
+            .Flush => "flush data file",
+            .FlushFails { .. } => "flush fails",
+            .PowerCut { log_end, .. } => "power cut, log kept to $log_end",
+            .Kill => "kill",
+        }
+    }
+}
+
+priv fn explore(m: Model, limit: u64) -> verify.Proof<Act> {
+    verify.spec<Model, Db, Act>(m).try_explore(.{ name: "checkpoint", max_states: .Some(limit) }).verdict
+}
+
+test "checkpoints always leave a database that opens" {
+    explore(Model { broken: .Nothing, changes: 3, checkpoints: 3, crashes: 2 }, 5_000_000).assert_proved()
+}
+
+test "breaking any checkpoint rule is caught" {
+    let rules: Vec<(str, Break)> = [
+        ("R4 write a page before its log", .WriteBeforeLog),
+        ("R6 write the header before the data", .HeaderBeforeData),
+        ("R7 reuse slots after one header", .ReuseAfterOneHeader),
+        ("R8 free a replaced slot at once", .FreeAtOnce),
+        ("R17 mark a page changed late", .MarkChangedLate),
+        ("trust the header on open", .TrustHeaderOnOpen),
+        ("R19 rewrite the only good header first", .RewriteGoodHeaderFirst),
+    ]
+    let verdicts: Vec<verify.BreakVerdict> = []
+    for rule in rules {
+        let m = Model { broken: rule.1, changes: 3, checkpoints: 2, crashes: 2 }
+        verdicts.push(verify.breaks(rule.0, explore(m, 5_000_000), .{}))
+    }
+    let mixed = Model { broken: .MixedMap, changes: 4, checkpoints: 1, crashes: 0 }
+    verdicts.push(verify.breaks("R5 save a mixed map", explore(mixed, 5_000_000), .{}))
+    verify.assert_all_break(verdicts)
+}

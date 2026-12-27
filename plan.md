@@ -5,11 +5,11 @@
 **Who it's for:** people who want to test it hard. Not for data you can't lose while Blood is pre-alpha.
 
 ## How it works
-- **Runs like SQLite:** one `app.db` file plus `app.db-wal`, with nothing to configure. Use it as a Blood library, or run `marrow app.db` (shell) or `marrow serve app.db` (Postgres server).
+- **Runs like SQLite:** one `app.db` file, plus `app.db-wal` and, when needed, `app.db-history-N` files while it's in use, with nothing to configure. Use it as a Blood library, or run `marrow app.db` (shell) or `marrow serve app.db` (Postgres server).
 - **Own file format:** a B+tree of checksummed pages. Checkpoints write new pages and never overwrite live ones, so a crash can't leave a half-written tree. Pages can be compressed and written in large batches, which is faster and wears SSDs less.
 - **Many writers at once:** any number of transactions can be open and writing. Only two that change the same row wait for each other, never the whole file or table. Readers never block writers, and writers never block readers.
 - **Read from your start point:** a repeatable read transaction sees the database exactly as it was at its first query, plus its own changes.
-- **Old row versions go in a history area, not the tables:** updates change the row in place and copy the old version to history, inside the same file. Hot history stays in memory and the rest spills to disk, so memory doesn't limit transaction size.
+- **Old row versions go in a history area, not the tables:** updates change the row in place and copy the old version to append-only history files. A long reader never bloats the database, and cleaning up is deleting a file once nobody needs it. Hot history stays in memory and the rest spills to disk, so memory doesn't limit transaction size.
 - **Cleanup happens as you go:** each commit frees a little history that nobody needs any more. There's no vacuum job. After a crash, history is used to undo half-finished transactions, then cleared.
 - **Time limit:** a transaction can stay open for 10 minutes by default, idle or busy, then it's rolled back with a clear error. Set it per database, user or session with Postgres's own `transaction_timeout`; `0` means no limit. Backups, `COPY` loads and index builds are exempt.
 - **Time travel (later):** keep history for a chosen time, so you can query a table as it was an hour ago or undo a bad `DELETE`.
