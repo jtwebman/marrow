@@ -1,0 +1,292 @@
+namespace store
+
+test "a snapshot holds until it's let go or its time is up, and the oldest one counts" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let OpenStore { store: s, writer: _ } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+        defer s.close()
+        let r = std.rand.seeded(seed)
+        let held: Vec<(Snapshot, u64)> = []
+        let over: Vec<Snapshot> = []
+        for now in 1u64..2000 {
+            let pick = r.below(if now < 1200 { 10 } else { 16 })
+            if pick < 6 {
+                let until = if r.below(4) == 0 { std.u64.MAX } else { now + r.below(300) }
+                held.push((s.snapshot(until), until))
+            } else if pick < 8 {
+                let _ = s.record(.End { txn: 1 }, mut [])
+                s.flush()?
+            } else if pick == 8 {
+                let late = held.filter { h => h.1 <= now }
+                assert s.snapshots.cut_off(now) == late.len()
+                for h in late { over.push(h.0) }
+                held = held.filter { h => h.1 > now }
+            } else if held.len() > 0 {
+                let i = r.below(held.len())
+                s.let_go(held[i].0)
+                over.push(held[i].0)
+                held[i] = held[held.len() - 1]
+                let _ = held.pop()?
+            }
+            let oldest = s.wal.log.flushed()
+            for h in held { oldest = std.num.min(oldest, h.0.at) }
+            assert s.oldest_seen() == oldest
+            for h in held { assert s.snapshots.holds(h.0) }
+            if s.snapshots.cuts.load(.Acquire) > 0 { for x in over { assert !s.snapshots.holds(x) || x.cuts == s.snapshots.cuts.load(.Acquire) } }
+        }
+    }
+}
+
+test "of those that wait in a circle, exactly the last one is told" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let w = Waits.new()
+    defer w.free()
+    let on: Map<u64, u64> = Map.new<u64, u64>()
+    for _ in 0..500 {
+        let who = 1 + r.below(12)
+        if on.contains(who) {
+            if r.below(2) == 0 {
+                w.remove(who)
+                let _ = on.remove(who)
+            } else {
+                w.look_again(who)
+                for other in 1u64..=12 { if on.lookup(other) == .Some(who) { let _ = on.remove(other) } }
+            }
+        } else {
+            let holder = 1 + (who + r.below(11)) % 12
+            let next = holder
+            while next != who && on.lookup(next) is .Some(after) { next = after }
+            assert w.add(who, holder) == (next != who)
+            if next != who { on.insert(who, holder) }
+        }
+        for who_else in 1u64..=12 { assert w.look(who_else) == on.lookup(who_else) }
+    }
+}
+
+// ---- a story with readers ----
+
+/// A snapshot, and what it has to show.
+priv struct Watcher { priv snap: Snapshot, priv rows: Map<u64, Cell>, priv commits: u64 }
+
+/// Every row as `v` sees it, one by one and by scanning, against `rows`. Big values too.
+priv fn sees_all(s: Store, mut pw: PageWriter, mut w: Worker, v: View, t: Tree, rows: Map<u64, Cell>, order: Order) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    let found: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
+    let range = Range.new([], .None, order)
+    let part = Rows.new()
+    loop {
+        match try s.scan_seen(mut w, v, t, mut range, mut part, 3) {
+            .Ok(true) => for i in 0..part.len() {
+                let .Here(body) = part.value(i) else { return false }
+                found.insert(std.bytes.load_u64_be(part.key(i), 0), body.to_vec())
+            }
+            .Ok(false) => break
+            .Err(stop) => settle_with(s, mut pw, mut w, stop)?
+        }
+    }
+    if found.len() != rows.len() { return false }
+    for key in rows.keys_view() {
+        let (.Some(cell), .Some(body)) = (rows.get_cloned(key), found.get_cloned(key)) else { return false }
+        let alone: Vec<u8> = []
+        let there = loop { match try s.read(mut w, v, t, story_key(key), mut alone) { .Ok(x) => break x, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+        if !there || alone != body { return false }
+        let places: Vec<Outside> = []
+        for (_, o) in row.outside_of(body) ?? [] { places.push(Outside { len: o.len, page: o.page }) }
+        let settled: Vec<u8> = []
+        if (try row.push_with_change(body, .None, mut settled)).is_err() || places.len() != cell.big.len() || settled != row_bytes(cell, places) { return false }
+        for i in 0..places.len() {
+            let r = places[i].read_from(0)
+            let bytes: Vec<u8> = []
+            loop { match try s.read_some_seen(v, mut r, mut bytes) { .Ok(true) => (), .Ok(false) => break, .Err(stop) => settle(s, mut pw, stop)? } }
+            if bytes != value_bytes(cell.big[i].seed, cell.big[i].len) { return false }
+        }
+    }
+    true
+}
+
+test "a snapshot shows its moment for as long as it's held, whatever is changed, undone, cleaned or spilled" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let r = std.rand.seeded(seed ^ 77)
+        let story = Story.new(seed, 9000)
+        let l = Live.new(t)
+        let w = Worker.new(4096, 4)
+        // What each commit left, and where the log says it was.
+        let states: Vec<Map<u64, Cell>> = [Map.new<u64, Cell>()]
+        let ends: Vec<u64> = []
+        let all: Vec<Watcher> = []
+        let changed: Map<u64, u64> = Map.new<u64, u64>()
+        for step in 0u64..400 {
+            let e = story.next()
+            if l.live(s, mut pw, e, story.commits)? is .Some(end) {
+                ends.push(end)
+                states.push(story.committed())
+                for k in story.just_changed { changed.insert(k, story.commits) }
+            }
+            if r.below(8) == 0 && all.len() < 6 {
+                let snap = s.snapshot(std.u64.MAX)
+                let commits: u64 = 0
+                while commits < ends.len() && ends[commits] < snap.at { commits += 1 }
+                all.push(Watcher { snap, rows: states[commits].clone(), commits })
+            }
+            if all.len() == 0 { continue }
+            // The first one stays until the end.
+            let i = r.below(all.len())
+            if step % 5 == 0 {
+                assert sees_all(s, mut pw, mut w, View { at: all[i].snap, txn: 0 }, t, all[i].rows, if step % 2 == 0 { .Up } else { .Down })?
+                let slot = r.below(SLOTS)
+                let mine = all[i].rows.clone()
+                for key in story.held.keys_view() { if story.held.lookup(key) == .Some(slot) { if story.rows.get_cloned(key) is .Some(c) { mine.insert(key, c) } else { let _ = mine.remove(key) } } }
+                assert sees_all(s, mut pw, mut w, View { at: all[i].snap, txn: l.txns[slot].id }, t, mine, .Up)?
+            }
+            let slot = r.below(SLOTS)
+            let key = r.below(STORY_KEYS)
+            if !story.slots[slot].stuck && !story.held.contains(key) {
+                let late = (changed.lookup(key) ?? 0) > all[i].commits
+                let how = do_write_seen(s, mut pw, mut w, mut l.txns[slot], t, key, .Lock, all[i].snap)?
+                if late { assert how is .Changed } else {
+                    assert how == (if story.rows.contains(key) { .Done } else { .Missing })
+                    if how is .Done { story.put(slot, key, story.rows.get_cloned(key)) }
+                }
+            }
+            if i > 0 && r.below(4) == 0 {
+                s.let_go(all[i].snap)
+                all[i] = all[all.len() - 1].clone()
+                let _ = all.pop()?
+            }
+        }
+        // A cut off reader is told, and never sees something wrong.
+        let kept = all[0].snap
+        assert s.snapshots.cut_off(std.u64.MAX) == all.len()
+        let _ = l.live(s, mut pw, .Clean, 0)?
+        let into: Vec<u8> = []
+        let part = Rows.new()
+        assert (try s.read(mut w, View { at: kept, txn: 0 }, t, story_key(1), mut into)) is .Err(.TimedOut)
+        assert (try s.scan_seen(mut w, View { at: kept, txn: 0 }, t, mut Range.new([], .None, .Up), mut part, 3)) is .Err(.TimedOut)
+        assert do_write_seen_late(s, mut pw, mut w, t, kept)?
+    }
+}
+
+priv fn do_write_seen(s: Store, mut pw: PageWriter, mut w: Worker, mut x: Txn, t: Tree, key: u64, what: Write, seen: Snapshot) -> Wrote needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.write(mut w, mut x, t, story_key(key), what, .Some(seen)) { .Ok(how) => return how, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+}
+
+/// Whether a write with a snapshot that was cut off is refused.
+priv fn do_write_seen_late(s: Store, mut pw: PageWriter, mut w: Worker, t: Tree, seen: Snapshot) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    let x = Txn.new()
+    let got: Option<Stop> = .None
+    loop {
+        match try s.write(mut w, mut x, t, story_key(5000), .Delete, .Some(seen)) {
+            .Ok(_) => break
+            .Err(.TimedOut) => { got = .Some(.TimedOut); break }
+            .Err(stop) => settle_with(s, mut pw, mut w, stop)?
+        }
+    }
+    s.roll_back(mut w, mut x)?
+    got.is_some()
+}
+
+// ---- more than fits in memory ----
+
+priv const MANY_ROWS: u64 = 24_000
+
+priv fn many_body(key: u64, version: u64) -> Vec<u8> { row_bytes(Cell { seed: key * 10 + version, len: 400, big: [] }, []) }
+
+priv fn change_many(s: Store, mut pw: PageWriter, mut w: Worker, mut x: Txn, t: Tree, version: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    for i in 0..MANY_ROWS {
+        let body = many_body(i, version)
+        assert do_write(s, mut pw, mut w, mut x, t, i, if version == 1 { .Insert { body } } else { .Update { body } })? is .Done
+    }
+}
+
+/// Whether `v` sees every row in this version.
+priv fn all_are(s: Store, mut pw: PageWriter, mut w: Worker, v: View, t: Tree, version: u64) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    let range = Range.new([], .None, .Up)
+    let part = Rows.new()
+    let next: u64 = 0
+    loop {
+        match try s.scan_seen(mut w, v, t, mut range, mut part, 100) {
+            .Ok(true) => for i in 0..part.len() {
+                let .Here(body) = part.value(i) else { return false }
+                let settled: Vec<u8> = []
+                if (try row.push_with_change(body, .None, mut settled)).is_err() || settled != many_body(next, version) { return false }
+                next += 1
+            }
+            .Ok(false) => return next == MANY_ROWS
+            .Err(stop) => settle_with(s, mut pw, mut w, stop)?
+        }
+    }
+}
+
+test "a transaction much bigger than memory commits, rolls back and is undone after a crash, while a reader sees none of it" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        {
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+            defer s.close()
+            let w = Worker.new(4096, 4)
+            let x = Txn.new()
+            change_many(s, mut pw, mut w, mut x, t, 1)?
+            let _ = s.commit(mut w, mut x)?
+            s.flush()?
+            let before = s.snapshot(std.u64.MAX)
+            change_many(s, mut pw, mut w, mut x, t, 2)?
+            // Memory for history holds 8 MB, and this is more.
+            assert history_files_of(TREE_PATH)?.len() > 0
+            assert all_are(s, mut pw, mut w, View { at: before, txn: 0 }, t, 1)? && all_are(s, mut pw, mut w, View { at: before, txn: x.id }, t, 2)?
+            while (try s.roll_back(mut w, mut x)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+            s.flush()?
+            let now = s.snapshot(std.u64.MAX)
+            assert all_are(s, mut pw, mut w, View { at: now, txn: 0 }, t, 1)?
+            s.let_go(now)
+            change_many(s, mut pw, mut w, mut x, t, 3)?
+            let _ = s.commit(mut w, mut x)?
+            s.flush()?
+            let after = s.snapshot(std.u64.MAX)
+            assert all_are(s, mut pw, mut w, View { at: before, txn: 0 }, t, 1)? && all_are(s, mut pw, mut w, View { at: after, txn: 0 }, t, 3)?
+            s.let_go(before)
+            s.let_go(after)
+            // History shrinks back once nobody needs it.
+            s.retire(mut w)
+            let c = Cleaner.new()
+            while (try s.clean(mut w, mut c)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+            s.drop_history()
+            assert history_files_of(TREE_PATH)?.is_empty() && s.history.list.with { mut b => b.there.len() } == 0 && s.txns.all().is_empty()
+            change_many(s, mut pw, mut w, mut x, t, 4)?
+            s.flush()?
+        }
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let now = s.snapshot(std.u64.MAX)
+        assert all_are(s, mut pw, mut Worker.new(4096, 4), View { at: now, txn: 0 }, t, 3)?
+        s.let_go(now)
+        assert history_files_of(TREE_PATH)?.is_empty()
+    }
+}
+
+test "going back to a savepoint lets those go who waited for a row it gives back" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, a, b) = (Worker.new(4096, 4), Txn.new(), Txn.new())
+        assert do_write(s, mut pw, mut w, mut a, t, 1, .Insert { body: number_body(1) })? is .Done
+        let mark = a.last
+        assert do_write(s, mut pw, mut w, mut a, t, 2, .Insert { body: number_body(1) })? is .Done
+        assert do_write(s, mut pw, mut w, mut b, t, 3, .Insert { body: number_body(1) })? is .Done
+        assert (try s.write(mut w, mut b, t, story_key(2), .Insert { body: number_body(2) }, .None)) is .Err(.Wait { .. })
+        s.wait_for(mut b, a.id)?
+        assert !s.may_go(b)
+        assert (try s.wait_for(mut a, b.id)) is .Err(.Deadlock)
+        s.undo_to(mut w, mut a, mark)?
+        assert s.may_go(b)
+        s.wait_for(mut a, b.id)?
+        assert !s.may_go(a)
+        assert do_write(s, mut pw, mut w, mut b, t, 2, .Insert { body: number_body(2) })? is .Done
+        assert (try s.write(mut w, mut b, t, story_key(1), .Lock, .None)) is .Err(.Wait { .. })
+        assert (try s.wait_for(mut b, a.id)) is .Err(.Deadlock)
+        s.roll_back(mut w, mut b)?
+        assert s.may_go(a)
+        s.roll_back(mut w, mut a)?
+    }
+}

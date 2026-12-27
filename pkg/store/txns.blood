@@ -1,12 +1,27 @@
-/// The transactions that aren't finished.
+/// The transactions that aren't finished, and those that someone may not see yet.
 namespace store
 
 /// Shared by every thread. Lock order: a leaf may be locked before a shard, and the log's tail after one.
 pub struct Txns {
     priv next: std.sync.Atomic<u64>
+    /// Held while a number is given out and listed.
+    priv starting: std.sync.Mutex<()>
+    /// Every transaction before this is seen by everyone.
+    priv all_seen: std.sync.Atomic<u64>
     priv shards: Vec<std.sync.Mutex<Map<u64, TxnInfo>>>
-    /// Finished, but the record that says so may not be on disk yet.
-    priv ended: std.sync.Mutex<Vec<Ended>>
+    priv ended: std.sync.Mutex<EndedLists>
+}
+
+/// All in about the order of the log. One that's a little out of place just stays a little longer.
+priv struct EndedLists {
+    /// The record that says so may not be on disk yet.
+    fresh: std.VecDeque<Ended>
+    /// Safe on disk, but someone may not see it yet: transaction and LSN.
+    unseen: std.VecDeque<(u64, u64)>
+    /// The same, and it left something to clean.
+    to_clean: std.VecDeque<Ended>
+    /// How many were forgotten since `all_seen` was worked out.
+    forgotten: u64
 }
 
 /// What the log says about a transaction so far.
@@ -20,34 +35,44 @@ pub struct TxnInfo {
 @derive(Copy, Eq, Show)
 pub enum TxnState {
     Open
-    /// It left something to clean, but someone may still see what was there before.
-    Committed
+    /// Its record is at `at`, and someone may still see what was there before.
+    Committed { at: u64, cleans: bool }
     /// Everyone sees it, and it's being cleaned up after.
     Cleaning
 }
 
-pub struct Ended { txn: u64, end: u64, last: Option<row.Past>, cleans: bool, blocks: Vec<u64> }
+/// `end` is where the log says it ended.
+pub struct Ended { txn: u64, end: u64, committed: bool, last: Option<row.Past>, cleans: bool, blocks: Vec<u64> }
 
 priv const TXN_SHARDS: u64 = 16
 
 pub fn Txns.new(next: u64) -> Txns requires next > 0 {
     let shards = Vec.new_linear<std.sync.Mutex<Map<u64, TxnInfo>>>()
     for _ in 0..TXN_SHARDS { shards.push_linear(std.sync.Mutex.new<Map<u64, TxnInfo>>(Map.new<u64, TxnInfo>())) }
-    Txns { next: std.sync.Atomic.new<u64>(next), shards: move shards, ended: std.sync.Mutex.new<Vec<Ended>>([]) }
+    let ended = EndedLists { fresh: std.VecDeque.new<Ended>(), unseen: std.VecDeque.new<(u64, u64)>(), to_clean: std.VecDeque.new<Ended>(), forgotten: 0 }
+    Txns {
+        next: std.sync.Atomic.new<u64>(next), starting: std.sync.Mutex.new<()>(()), all_seen: std.sync.Atomic.new<u64>(0)
+        shards: move shards, ended: std.sync.Mutex.new<EndedLists>(ended)
+    }
 }
 
 pub fn Txns.free(move t: Txns) {
-    let Txns { next: _, shards, ended } = move t
+    let Txns { next: _, starting, all_seen: _, shards, ended } = move t
+    let _ = std.sync.Mutex.into_inner(move starting)
     std.Vec.drain_with(move shards) { move x => let _ = std.sync.Mutex.into_inner(move x) }
     let _ = std.sync.Mutex.into_inner(move ended)
 }
 
 /// Gives out a number that's never used again.
 pub fn Txns.begin(t: Txns) -> u64 {
-    let txn = t.next.fetch_add(1, .AcqRel)
-    t.set(txn, .Some(open_at(.None)))
-    txn
+    t.starting.with { mut _ =>
+        let txn = t.next.fetch_add(1, .AcqRel)
+        t.set(txn, .Some(open_at(.None)))
+        txn
+    }
 }
+
+pub fn Txns.all_seen(t: Txns) -> u64 { t.all_seen.load(.Acquire) }
 
 /// Replay found `txn`, so its number is taken.
 pub fn Txns.claim(t: Txns, txn: u64) { if t.next.load(.Acquire) <= txn { t.next.store(txn + 1, .Release) } }
@@ -73,19 +98,22 @@ priv fn put_info(mut m: Map<u64, TxnInfo>, txn: u64, info: Option<TxnInfo>) {
 pub fn Txns.append(t: Txns, l: Log, r: Redo, txn: u64, record: [u8]) -> u64 {
     let shards: [std.sync.Mutex<Map<u64, TxnInfo>>] = t.shards.view_linear()
     shards[txn % TXN_SHARDS].with { mut m =>
-        put_info(mut m, txn, r.info_after(m.lookup(txn)))
-        l.append(record)
+        // Its place in the log and here change as one, or a reader could look in between and see a commit both ways.
+        let at = l.append(record)
+        put_info(mut m, txn, r.info_after(m.lookup(txn), .Some(at)))
+        at
     }
 }
 
 priv fn open_at(at: Option<row.Past>) -> TxnInfo { TxnInfo { state: .Open, done: Cleaned { at, drops: 0, pages: 0 } } }
 
-/// What's known about the transaction of `r` after that record. Replay uses this too.
-pub fn Redo.info_after(r: Redo, was: Option<TxnInfo>) -> Option<TxnInfo> {
+/// What's known about the transaction of `r` after that record, which is at `at`. Replay has no readers, so it gives no
+/// `at` and forgets commits that leave nothing to clean.
+pub fn Redo.info_after(r: Redo, was: Option<TxnInfo>, at: Option<u64>) -> Option<TxnInfo> {
     match r {
-        .Change { at, .. } | .Pages { at, .. } => .Some(open_at(.Some(at)))
+        .Change { at: place, .. } | .Pages { at: place, .. } => .Some(open_at(.Some(place)))
         .Undo { next, .. } | .Unmade { next, .. } => .Some(open_at(next))
-        .Commit { cleans, .. } => if cleans && was is .Some(w) { .Some(TxnInfo { state: .Committed, ..w }) } else { .None }
+        .Commit { cleans, .. } => if (cleans || at.is_some()) && was is .Some(w) { .Some(TxnInfo { state: .Committed { at: at ?? 0, cleans }, ..w }) } else { .None }
         .Clean { to, .. } => .Some(TxnInfo { state: .Cleaning, done: to })
         .End { .. } => .None
         _ => was
@@ -118,9 +146,9 @@ pub fn Txns.all(t: Txns) -> Vec<(u64, TxnInfo)> {
 /// u64 how many, then for each: u64 transaction, u64 file and u32 offset of its place, u32 drops, u64 pages, u8 state.
 priv const TXN_LEN: u64 = 33
 
-/// The list to store with a checkpoint.
+/// The list to store with a checkpoint: those that recovery must do something about.
 pub fn Txns.to_bytes(t: Txns) -> Vec<u8> {
-    let all = t.all()
+    let all = t.all().filter { x => !(x.1.state is .Committed { cleans: false, .. }) }
     let out: Vec<u8> = []
     if all.is_empty() { return out }
     out.push_u64_le(all.len())
@@ -150,15 +178,58 @@ pub fn Txns.load(t: Txns, b: [u8]) -> bool {
     true
 }
 
-pub fn Txns.add_ended(t: Txns, move e: Ended) { t.ended.with { mut all => all.push(e) } }
+pub fn Txns.add_ended(t: Txns, move e: Ended) { t.ended.with { mut l => l.fresh.push_back(e) } }
 
 /// Takes those whose end is safely on disk, which is everything before `flushed`.
 pub fn Txns.take_ended(t: Txns, flushed: u64) -> Vec<Ended> {
-    t.ended.with { mut all =>
+    t.ended.with { mut l =>
         let ready: Vec<Ended> = []
-        let rest: Vec<Ended> = []
-        while (try all.pop()) is .Ok(e) { if e.end < flushed { ready.push(e) } else { rest.push(e) } }
-        all = rest
+        while l.fresh.front() is .Some(e) && e.end < flushed { if l.fresh.pop_front() is .Some(x) { ready.push(x) } }
         ready
     }
+}
+
+/// Keeps a commit until everyone sees it.
+pub fn Txns.keep_unseen(t: Txns, move e: Ended) {
+    t.ended.with { mut l => if e.cleans { l.to_clean.push_back(e) } else { l.unseen.push_back((e.txn, e.end)) } }
+}
+
+/// Forgets commits that every snapshot sees, because `oldest` is at most the oldest, and that left nothing to clean.
+pub fn Txns.forget_seen(t: Txns, oldest: u64) {
+    let (gone, many) = t.ended.with { mut l =>
+        let out: Vec<u64> = []
+        while l.unseen.front() is .Some(x) && x.1 < oldest {
+            out.push(x.0)
+            let _ = l.unseen.pop_front()
+        }
+        l.forgotten += out.len()
+        // Going through them all is only worth it now and then.
+        let many = l.forgotten > l.unseen.len() / 4
+        if many { l.forgotten = 0 }
+        (out, many)
+    }
+    for txn in gone { t.set(txn, .None) }
+    if gone.len() > 0 && many { t.raise_all_seen() }
+}
+
+/// Takes the next commit to clean up after, if every snapshot sees one.
+pub fn Txns.take_seen(t: Txns, oldest: u64) -> Option<Ended> {
+    t.ended.with { mut l => if l.to_clean.front() is .Some(e) && e.end < oldest { l.to_clean.pop_front() } else { .None } }
+}
+
+priv fn Txns.raise_all_seen(t: Txns) {
+    // Every transaction before this one is in a shard by now, or was and is gone.
+    let least = t.starting.with { mut _ => t.next.load(.Acquire) }
+    let shards: [std.sync.Mutex<Map<u64, TxnInfo>>] = t.shards.view_linear()
+    for i in 0..shards.len() {
+        let low = shards[i].with { mut m => least_of(m.keys_view()) }
+        least = std.num.min(least, low)
+    }
+    t.starting.with { mut _ => if least > t.all_seen() { t.all_seen.store(least, .Release) } }
+}
+
+priv fn least_of(keys: [u64]) -> u64 {
+    let out = std.u64.MAX
+    for key in keys { out = std.num.min(out, key) }
+    out
 }
