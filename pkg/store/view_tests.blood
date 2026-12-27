@@ -350,3 +350,86 @@ priv fn do_read_seen(s: Store, mut pw: PageWriter, mut w: Worker, v: View, t: Tr
     let into: Vec<u8> = []
     loop { match try s.read(mut w, v, t, story_key(key), mut into) { .Ok(there) => return if there { .Some(number_in(into)) } else { .None }, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
 }
+
+test "a snapshot held for long doesn't keep a list of all that's committed after it" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x, other, c) = (Worker.new(4096, 4), Txn.new(), Txn.new(), Cleaner.new())
+        // This one began before the snapshot and commits after it, so it must stay listed.
+        assert do_write(s, mut pw, mut w, mut other, t, 9999, .Insert { body: number_body(1) })? is .Done
+        s.flush()?
+        let held = s.snapshot(std.u64.MAX)
+        let first = other.id
+        let _ = s.commit(mut w, mut other)?
+        for n in 0u64..1000 {
+            let what: Write = if n < 20 { .Insert { body: number_body(n) } } else { .Update { body: number_body(n) } }
+            assert do_write(s, mut pw, mut w, mut x, t, n % 20, what)? is .Done
+            let _ = s.commit(mut w, mut x)?
+            if n % 50 == 49 {
+                s.flush()?
+                s.clean(mut w, mut c)?
+            }
+        }
+        let left = s.txns.all()
+        assert left.len() == 1 && left[0].0 == first
+        assert do_read_seen(s, mut pw, mut w, View { at: held, txn: 0 }, t, 9999)? == .None && do_read_seen(s, mut pw, mut w, View { at: held, txn: 0 }, t, 3)? == .None
+        assert do_write_seen(s, mut pw, mut w, mut x, t, 3, .Lock, held)? is .Changed && do_write_seen(s, mut pw, mut w, mut x, t, 9999, .Lock, held)? is .Changed
+        let now = s.snapshot(std.u64.MAX)
+        assert do_read_seen(s, mut pw, mut w, View { at: now, txn: 0 }, t, 9999)? == .Some(1) && do_read_seen(s, mut pw, mut w, View { at: now, txn: 0 }, t, 3)? == .Some(983)
+        s.roll_back(mut w, mut x)?
+        s.let_go(held)
+        s.clean(mut w, mut c)?
+        assert s.txns.all().is_empty()
+    }
+}
+
+test "nobody can build on a commit before it's safe" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x, y) = (Worker.new(4096, 4), Txn.new(), Txn.new())
+        for key in 1u64..4 { assert do_write(s, mut pw, mut w, mut x, t, key, .Insert { body: number_body(1) })? is .Done }
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Delete)? is .Done
+        let _ = s.commit(mut w, mut x)?
+        let body = number_body(2)
+        for (key, what) in [(1u64, Write.Insert { body }), (2, .Insert { body }), (2, .Update { body }), (3, .Lock), (3, .Delete), (1, .Delete)] {
+            assert (try s.write(mut w, mut y, t, story_key(key), what, .None)) is .Err(.Unflushed)
+        }
+        s.flush()?
+        assert s.write(mut w, mut y, t, story_key(1), .Insert { body }, .None)? is .Done && s.write(mut w, mut y, t, story_key(2), .Insert { body }, .None)? is .Exists
+        s.roll_back(mut w, mut y)?
+    }
+}
+
+test "what the oldest snapshot allows to go is never more than any snapshot held needs" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let OpenStore { store: s, writer: _ } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+        defer s.close()
+        // Everything before this may be gone already.
+        let gone = std.sync.Atomic.new<u64>(0)
+        let working = std.sync.Atomic.new<u64>(2)
+        let done = std.tasks.par_map_dynamic([0u64, 1, 2, 3], 1, { job =>
+            let r = std.rand.seeded(std.hash.mix64(seed ^ (job << 40)))
+            if job == 0 { while working.load(.Acquire) > 0 { gone.store(s.oldest_seen(), .Release) } }
+            else if job == 1 {
+                let record: Vec<u8> = []
+                while working.load(.Acquire) > 0 {
+                    let _ = s.record(.End { txn: 1 }, mut record)
+                    if (try s.flush()).is_err() { return false }
+                }
+            } else {
+                for _ in 0u64..20_000 {
+                    let x = s.snapshot(std.u64.MAX)
+                    for _ in 0..r.below(30) { if gone.load(.Acquire) > x.at { let _ = working.fetch_sub(1, .AcqRel); return false } }
+                    s.let_go(x)
+                }
+                let _ = working.fetch_sub(1, .AcqRel)
+            }
+            true
+        })
+        for ok in done { assert ok }
+    }
+}

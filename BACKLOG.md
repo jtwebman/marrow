@@ -90,7 +90,7 @@ None right now.
 - done when: after a crash at any write, the trees equal the state after some change at or past the last flushed one, also when threads split pages while a checkpoint runs.
 
 ### S2-6b Undo what didn't commit
-- status: doing
+- status: done
 - note: `txn.blood`, `txns.blood`, `undo.blood`, `old.blood`, `history.blood`. `Store.write`, `commit`, `undo_to`, `roll_back`, and `Store.clean` for a helper thread. Every worker needs `Store.retire` at its end.
 - deps: S2-6a
 - do: transactions in the log, old versions in history files, rollback, and recovery that undoes what didn't commit, big values that nothing points to included.
@@ -106,7 +106,7 @@ None right now.
 ### S2-8 Memory budget and disk reserve
 - status: todo
 - deps: S2-7
-- do: count memory before allocating, spill when over budget (also the list of commits while a snapshot is held for long: about 100 bytes a transaction now, or 600 MB after 10 minutes at 10,000 a second), reserve WAL and emergency space, and watch free space.
+- do: count memory before allocating, spill when over budget (a long reader no longer keeps every later commit listed, but does keep every later delete: about 200 bytes each until it lets go), reserve WAL and emergency space, and watch free space.
 - done when: tests with tiny memory and a full disk give clean errors, and commit, rollback and delete still work.
 
 ### S2-9 Backup
