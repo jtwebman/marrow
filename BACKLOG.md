@@ -240,12 +240,14 @@ None right now.
 
 ### S4-1c `SET`, `SHOW` and `RESET`
 - status: doing
+- note: `pkg/settings` has the table and what a session changed; `scripts/serve-diff.sh SEED COUNT settings` compares random scripts with stock. Waits for the full set. Not there: `SHOW ALL`, `options` at login.
 - deps: S4-1
 - do: one table of settings for the server, the library and the login, which now has its own short list (`pkg/front/login.blood`). `SET LOCAL`, rolling back, `options` at login, and telling clients of changes (`ParameterStatus`). Settings that drivers and tools send and that change nothing here are taken; others get `0A000`, never silence.
 - done when: random scripts with settings give the same as stock, and the settings that psycopg, node-postgres, JDBC and `pg_dump` send are taken or refused on purpose.
 
 ### S4-1d Time limits
-- status: todo
+- status: doing
+- note: as in stock, the statement and lock limits fail the statement (`57014`, `55P03`), and the transaction and idle limits close the connection (`25P04`, `25P03`, `57P05`). A failed transaction holds nothing, so only the idle limit counts there. None counts while a COPY waits for its client. The engine keeps one deadline per connection in order, and the loop sleeps until the first. A longer `transaction_timeout` set inside a transaction doesn't prolong it, `0` ends the limit.
 - deps: S4-1c
 - do: `transaction_timeout` (10 minutes unless set, idle or busy, as `plan.md` promises), `statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout`, with Postgres's errors. Until then only a read with one snapshot ends after 10 minutes, and an idle transaction with changes can hold rows and history for ever.
 - done when: each limit ends exactly what it should, in the simulated network's tests with a test clock.
