@@ -91,7 +91,7 @@ CHOSEN = [(rows, q, []) for rows in ("all",) for q in [
     "select greatest(nn, i4) is null and 1/0 = 1 from t", "select case when b then 1 else 2 end is null and 1/0 = 1 from t", "select case when b then 1 else i4 end is null and 1/0 = 1 from t",
     "select '2020-01-01'::timestamp < '2020-01-01'::timestamptz from t", "select '2020-01-01'::timestamp in ('2020-01-01'::timestamptz, '2021-01-01') from t", "select '2020-01-01'::timestamp = '2020-01-01'::timestamptz from t",
     "select '2020-01-01 12:00'::timestamp::timestamptz, '2020-01-01 12:00'::timestamptz::timestamp, '2020-01-01 12:00'::timestamptz::text from t",
-    "select 1 @ 2 from t", "select || 'a' from t", "select ~~ 'a' from t", "select nn is distinct from id, nn is not distinct from id, nn is distinct from null, null is distinct from nn, null is not distinct from i4 from t",
+    "select 1.0-- 5 from t", "select 1 @ 2 from t", "select || 'a' from t", "select ~~ 'a' from t", "select nn is distinct from id, nn is not distinct from id, nn is distinct from null, null is distinct from nn, null is not distinct from i4 from t",
 ]] + [(1, "select %s from t" % e, []) for e in [
     "coalesce(null::varchar(5))", "coalesce(null::varchar(5), null)", "coalesce(null::varchar(5), null::varchar(5))", "greatest(null::varchar(5))", "greatest(null::varchar(5), null::varchar(5))", "nullif(null::varchar(5), 'x')",
     "case when b then null::varchar(5) else null::varchar(5) end", "case when true then null::varchar(5) end", "case when false then 'a'::varchar(5) else null::varchar(5) end", "null::varchar(5)", "null::varchar(5) || null", "- (null::numeric(5,2))",
