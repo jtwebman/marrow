@@ -59,7 +59,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 
 These get `0A000`, or `53200` for memory:
 - Joins, `GROUP BY`, `DISTINCT`, subqueries and serializable transactions.
-- `SET`, `SHOW`, `EXPLAIN`, `COPY` and the like. Settings belong to the server.
+- `SET`, `SHOW`, `EXPLAIN` and the like. Settings belong to the server.
 - Sorting more rows than the statement's memory holds (`ORDER BY` with a small `LIMIT` keeps only what it needs). S3-4d will use files for that.
 
 ## How it's tested

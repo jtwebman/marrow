@@ -68,9 +68,10 @@ priv fn Town.settle(mut t: Town, f: Front) needs { std.sys.Fs, std.sys.Net, std.
 
 // ---- clients ----
 
-priv struct Answer { rows: Vec<str>, tags: Vec<str>, codes: Vec<str>, status: u8 }
+/// `places` has the context of errors.
+priv struct Answer { rows: Vec<str>, tags: Vec<str>, codes: Vec<str>, places: Vec<str>, status: u8 }
 
-priv fn Answer.new() -> Answer { Answer { rows: [], tags: [], codes: [], status: 0 } }
+priv fn Answer.new() -> Answer { Answer { rows: [], tags: [], codes: [], places: [], status: 0 } }
 
 priv struct Client {
     fd: i32
@@ -99,6 +100,8 @@ priv struct Client {
     data: Vec<str>
     /// Its Sync comes after the data, or once it hears that it went wrong.
     owes_sync: bool
+    /// Copied data comes.
+    is_copying: bool
 }
 
 priv fn dial() -> Option<i32> needs { std.sys.Net } {
@@ -135,7 +138,7 @@ priv fn push_message(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
 priv fn Client.new(fd: i32, minor: u32, settings: [str]) -> Client {
     let says = std.bytes.Bytes.new()
     push_startup(mut says, minor, settings)
-    Client { fd, says, said: 0, heard: std.bytes.Bytes.new(), is_over: false, at: 0, process: 0, key: [], now: Answer.new(), answers: [], queue: [], waits: false, welcomed: false, has_columns: false, is_prepared: false, before: 0, data: [], owes_sync: false }
+    Client { fd, says, said: 0, heard: std.bytes.Bytes.new(), is_over: false, at: 0, process: 0, key: [], now: Answer.new(), answers: [], queue: [], waits: false, welcomed: false, has_columns: false, is_prepared: false, before: 0, data: [], owes_sync: false, is_copying: false }
 }
 
 priv fn Client.ask(mut c: Client, text: str) {
@@ -295,9 +298,16 @@ priv fn Client.read(mut c: Client) {
                 assert c.waits
                 if !c.data.is_empty() { c.send_data() }
             }
-            'H' | 'c' => { assert c.waits }
-            'd' => c.now.rows.push(std.text.from_utf8_lossy(body))
+            'H' | 'c' => {
+                assert c.waits && c.is_copying == (kind == 'c')
+                c.is_copying = kind == 'H'
+            }
+            'd' => {
+                assert c.is_copying
+                c.now.rows.push(std.text.from_utf8_lossy(body))
+            }
             'C' => {
+                assert !c.is_copying
                 let tag = std.text.from_utf8_lossy(body[..body.len() - 1])
                 assert c.has_columns || c.is_prepared || !tag.starts_with("SELECT")
                 c.has_columns = false
@@ -311,7 +321,9 @@ priv fn Client.read(mut c: Client) {
                 c.now.tags.push(tag)
             }
             'E' => {
+                c.is_copying = false
                 c.now.codes.push(field(body, 'C'))
+                c.now.places.push(field(body, 'W'))
                 c.sync_if_owed()
             }
             'Z' => {
@@ -393,7 +405,10 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
         for row in x.rows { sum += try { std.num.parse_i64(row.split("\t")[0])? } catch { _ => 0 } }
         std.test.assert_eq("seed $seed: a copy of everything", sum == (ROWS * EACH).to_i64() && x.rows.len() == ROWS && x.tags == ["COPY $ROWS"], true)
     }
-    if asked.starts_with("copy notes from") && is_fine { std.test.assert_eq("seed $seed: ${x.tags}", x.tags == ["COPY 10"], true) }
+    if asked.starts_with("copy notes from") && is_fine {
+        assert !asked.ends_with("!")
+        std.test.assert_eq("seed $seed: ${x.tags}", x.tags == ["COPY 10"], true)
+    }
     if asked.starts_with("copy (") && is_fine { assert x.rows == ["${ROWS * EACH}\t$ROWS\n"] }
     if asked.contains("from notes") && is_fine {
         let n = x.rows.len() - 1
@@ -556,7 +571,10 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Leaver => leaver(f, mut t)?
         .Portals => portals(f, mut t)?
         .Promises => promises(f, mut t)?
-        .Copies => copies(f, mut t)?
+        .Copies => {
+            stock_copies(f, mut t)?
+            copies(f, mut t)?
+        }
     }
     t.settle(f)?
     for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind(), 0) }
@@ -1137,6 +1155,70 @@ priv fn Client.copy_more(mut c: Client, data: str, end: str) {
 }
 
 priv const COPY_DONE: str = "c\0\0\0\x04"
+
+/// As stock Postgres 19 answers, which scripts/copy_diff.py asks too.
+priv fn stock_copies(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let cases: Vec<(str, str)> = [
+        ("drop table if exists h; create table h (a int not null default 7, b text, c int default 3 check (c < 100))", "DROP TABLE CREATE TABLE")
+        ("copy h (c, a) from stdin<<<1\t2\n", "COPY 1")
+        ("select a, b, c from h", "2||1 SELECT 1")
+        ("copy h (b) from stdin<<<x\n\\N\n", "COPY 2")
+        ("copy h from stdin (default 'D')<<<D\tD\tD\n", "22P04 COPY h, line 1: \"D\tD\tD\"")
+        ("copy h from stdin (default 'D')<<<D\ty\tD\n5\tz\t6\n", "COPY 2")
+        ("copy h from stdin (default 'D') where c = 3 and b = 'q'<<<1\tq\tD\n1\tq\t4\n1\t\\N\t3\n", "COPY 1")
+        ("copy h from stdin where a is null<<<\\N\tq\t3\n", "23502 COPY h, line 1: \"\\N\tq\t3\"")
+        ("copy h from stdin where a is not null<<<\\N\tq\t3\n8\tr\t3\n", "COPY 1")
+        ("copy h from stdin<<<1\tq\t3\n1\tq\t100\n", "23514 COPY h, line 2: \"1\tq\t100\"")
+        ("copy h from stdin where 1 / c > 0<<<1\tq\t1\n1\tq\t0\n", "22012 COPY h, line 2: \"1\tq\t0\"")
+        ("copy h (a) from stdin (on_error ignore)<<<1\nx\n", "COPY 1")
+        ("select a, b, c from h where a <> 7", "2||1;5|z|6;1|q|3;8|r|3;1||3 SELECT 5")
+        ("copy (select count(*), sum(a), sum(c) from h) to stdout (format csv, header)", "count,sum,sum\n;8,38,25\n COPY 1")
+        ("copy h from stdin (freeze)<<<1\tq\t3\n", "55000")
+        ("begin; truncate h", "BEGIN TRUNCATE TABLE")
+        ("copy h (a) from stdin (freeze)<<<1\n", "COPY 1")
+        ("savepoint s", "SAVEPOINT")
+        ("copy h (a) from stdin (freeze)<<<1\n", "55000")
+        ("rollback to s; release s", "ROLLBACK RELEASE")
+        ("copy h (a) from stdin (freeze)<<<1\n", "COPY 1")
+        ("savepoint s; truncate h; release s", "SAVEPOINT TRUNCATE TABLE RELEASE")
+        ("copy h (a) from stdin (freeze)<<<1\n", "COPY 1")
+        ("savepoint s; create table j (a int unique); rollback to s; create table j (a int unique)", "SAVEPOINT CREATE TABLE ROLLBACK CREATE TABLE")
+        ("copy j from stdin (freeze)<<<1\n1\n", "23505 COPY j, line 2")
+        ("rollback", "ROLLBACK")
+        ("copy (update h set c = c returning a, c) to stdout", "2\t1\n;7\t3\n;7\t3\n;7\t3\n;5\t6\n;1\t3\n;8\t3\n;1\t3\n COPY 8")
+        ("copy (update h set c = c) to stdout", "0A000")
+        ("copy h to '/tmp/x'", "42501")
+        ("begin read only", "BEGIN")
+        ("copy h from stdin", "25006")
+        ("rollback; drop table h", "ROLLBACK DROP TABLE")
+    ]
+    let a = visitor(mut t, f, 0, ME)?
+    let wrong = ""
+    for prepared in [false, true] {
+        for (text, wanted) in cases {
+            let is_one = prepared && !text.contains(";")
+            if is_one { a.ask_prepared(text, 0, 0) }
+            let x = said_in_short(t.answer(f, mut a, if is_one { "" } else { text })?)
+            if x != wanted { wrong.push("\nprepared $prepared, $text:\n  $x\n  $wanted") }
+        }
+    }
+    std.test.assert_eq(wrong, wrong.is_empty(), true)
+    hang_up(a.fd)
+}
+
+priv fn said_in_short(x: Answer) -> str {
+    let out = std.text.join(x.rows, ";")
+    for tag in x.tags {
+        if !out.is_empty() { out.push(" ") }
+        out.push(tag)
+    }
+    for i in 0..x.codes.len() {
+        if !out.is_empty() { out.push(" ") }
+        out.push(x.codes[i])
+        if !x.places[i].is_empty() { out.push(" ${x.places[i]}") }
+    }
+    out
+}
 
 priv fn copies(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)

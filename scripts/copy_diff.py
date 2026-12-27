@@ -95,7 +95,11 @@ def allowed(sql, a, b):
         if x.startswith("E") and "not supported yet" in x:
             return x.split("not supported yet: ")[1].split(" | ")[0]
     ea, eb = ([x for x in side if x[0] == "E"] for side in (a, b))
-    if not ea or not eb:
+    if not eb:
+        return None
+    if "C42501" in eb[0]:
+        return "files and programs on the server"
+    if not ea:
         return None
     # Stock adds up to 1000 rows at once, so it may read on to a mistake behind a key that's taken.
     if "C23505" in eb[0] and "C23505" not in ea[0]:
