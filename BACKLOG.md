@@ -222,14 +222,22 @@ None right now.
 - done when: sessions on event loops run random transactions with memory for few pages, none ever blocks a loop, and none waits for ever.
 
 ### S4-1 Simple queries
-- status: todo
+- status: doing
+- note: `pkg/front`, explained in `docs/server.md`, on `pkg/session`, which the library uses too. Over 30,000 messages with random SQL gave the same as stock (`scripts/serve-diff.sh SEED COUNT`). The whole server is also tested on a simulated network, with clients that cancel, leave and send garbage. For S4-2: `Host.hear` refuses the extended messages, and `Host.go_wrong` fails an open transaction for a mistake outside a statement. Waits for the full set.
 - deps: S3-4, S4-0b
 - do: `marrow serve app.db` on 127.0.0.1 only: startup, simple queries, errors, notices and cancel.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
 
+### S4-1c `SET`, `SHOW` and `RESET`
+- status: todo
+- deps: S4-1
+- do: one table of settings for the server, the library and the login, which now has its own short list (`pkg/front/login.blood`). `SET LOCAL`, rolling back, `options` at login, and telling clients of changes (`ParameterStatus`). Settings that drivers and tools send and that change nothing here are taken; others get `0A000`, never silence.
+- done when: random scripts with settings give the same as stock, and the settings that psycopg, node-postgres, JDBC and `pg_dump` send are taken or refused on purpose.
+
 ### S4-1b Many connections
 - status: todo
 - deps: S4-1
+- note: a rollback of many changes, a big sort in memory and a checkpoint still hold up their loop or thread until they're done. Blood tells the number of CPUs only through FFI, so `--loops` is an option. What a seat and a chair cost (`SEAT_COST`, `CHAIR_COST` in `pkg/front`) is a guess to be measured.
 - do: one event loop per core, and queries that wait (row lock, commit flush, slow client) set aside without blocking their loop.
 - done when: 100,000 idle connections stay open in a machine or VM limited to 1 GB with no swap (stock Postgres: 383), and still answer queries; memory per connection, kernel included, is in `docs/speed.md`; 10,000 active clients work without errors; the next connection past the limit gets `53300`; and one stuck client or lock never delays the others. A container's own memory count leaves out most socket memory, so measure the whole machine.
 

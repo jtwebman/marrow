@@ -16,6 +16,17 @@ blood build marrow_app.main -o "$exe"
 folder=$(mktemp -d); trap 'rm -rf "$folder"' EXIT
 "./$exe" "$folder/app.db" "create table t (a int primary key, b text); insert into t values (1, 'here'), (2, 'too')" > /dev/null
 "./$exe" "$folder/app.db" "delete from t where a = 2; select b from t" | grep -q '(1 row)'
+# A real client, where there is one. The server is killed, and what it said was committed must be there.
+if command -v psql >/dev/null && [ "${OS:-}" != Windows_NT ]; then
+  "./$exe" serve "$folder/served.db" --port 54329 & server=$!
+  trap 'kill -9 $server 2>/dev/null; rm -rf "$folder"' EXIT
+  for _ in $(seq 100); do (echo > /dev/tcp/127.0.0.1/54329) 2>/dev/null && break; sleep 0.1; done
+  ask() { psql -X -qAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 54329 -U me served "$@"; }
+  ask -c "create table t (a int primary key, b text)" -c "insert into t values (1, 'one'), (2, 'two')"
+  [ "$(ask -c "select b from t order by a desc")" = $'two\none' ]
+  kill -9 $server; wait $server 2>/dev/null || true
+  "./$exe" "$folder/served.db" "select b from t" | grep -q '(2 rows)'
+fi
 notes=$PWD/${exe/marrow/notes}
 blood build notes.main -o "$notes"
 (cd "$folder" && "$notes" add "buy milk" && "$notes" add "sleep" && "$notes" remove 1 && [ "$("$notes" | tr -d '\r')" = "2: sleep" ])
