@@ -1,0 +1,201 @@
+namespace store
+
+test "a budget is divided so that some is always left, or refused with the least that works" {
+    for page_size in [4096u64, 8192, 16384, 32768] {
+        let least = least_memory(page_size)
+        let last: u64 = 0
+        for mb in 0u64..3000 {
+            let got = Memory.shares(.Bytes { bytes: mb << 20 }, page_size)
+            assert got.is_some() == (mb >= least)
+            let .Some(x) = got else { continue }
+            assert x.frames >= MIN_FRAMES && x.history >= 2 && x.fixed <= x.limit / 8 * 7 && x.frames >= last
+            assert x.frames * (page_size + FRAME_EXTRA) >= x.limit / 3
+            last = x.frames
+        }
+    }
+    assert Memory.shares(.Frames { frames: MIN_FRAMES - 1 }, 4096).is_none()
+}
+
+/// How opening fails, if it does.
+priv fn opening_fails(is_new: bool, memory: Memory) -> Option<Error> needs { std.sys.Fs } {
+    let got = if is_new { try create_store_in(TREE_PATH, NEW_FILE, memory, 1) } else { try open_store_in(TREE_PATH, memory, 1) }
+    match move got {
+        .Ok(o) => {
+            let OpenStore { store: s, writer: _ } = move o
+            s.close()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+/// Nothing if there's no memory for it.
+priv fn try_write(s: Store, mut pw: PageWriter, mut w: Worker, mut x: Txn, t: Tree, key: u64, what: Write) -> Option<Wrote> needs { std.sys.Fs } fails { Error, Stop } {
+    loop {
+        match try s.write(mut w, mut x, t, story_key(key), what, .None) {
+            .Ok(how) => return .Some(how)
+            .Err(.OverBudget) => return .None
+            .Err(stop) => settle_with(s, mut pw, mut w, stop)?
+        }
+    }
+}
+
+priv fn clean_up(s: Store, mut pw: PageWriter, mut w: Worker, mut c: Cleaner) needs { std.sys.Fs } fails { Error, Stop } {
+    // Cleaning ends with a record that must be safe before the last of it can go.
+    for _ in 0u64..3 {
+        s.flush()?
+        loop { match try s.clean(mut w, mut c) { .Ok(_) => break, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+    }
+}
+
+test "opening with too little memory says how much it takes, and lets go of the file" {
+    provide { std.sys.MemFs } {
+        let small: Memory = .Bytes { bytes: 1 << 20 }
+        let least = least_memory(NEW_FILE.page_size)
+        assert opening_fails(true, small) is .Some(.TooLittleMemory { megabytes }) && megabytes == least
+        assert !std.sys.Fs.exists(TREE_PATH)?
+        assert opening_fails(true, .Bytes { bytes: least << 20 }).is_none()
+        assert opening_fails(false, small) is .Some(.TooLittleMemory { megabytes }) && megabytes == least
+        assert opening_fails(false, .Bytes { bytes: least << 20 }).is_none()
+    }
+}
+
+test "threads that ask for memory at once never get more than there is, and it all comes back" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let OpenStore { store: s, writer: _ } = create_store_in(TREE_PATH, NewFile { page_size: 4096, database: 1 }, .Bytes { bytes: 16 << 20 }, 1)?
+        defer s.close()
+        let before = s.memory_used()
+        let limit = s.shares().limit
+        let held = std.sync.Atomic.new<u64>(before)
+        let done = std.tasks.par_map_dynamic([0u64, 1, 2, 3], 1, { job =>
+            let r = std.rand.seeded(std.hash.mix64(seed ^ (job << 40)))
+            let mine: Vec<u64> = []
+            let got: u64 = 0
+            for _ in 0u64..5000 {
+                if mine.len() > 0 && r.below(2) == 0 {
+                    let n = mine[mine.len() - 1]
+                    mine.truncate(mine.len() - 1)
+                    let _ = held.fetch_sub(n, .AcqRel)
+                    s.give_memory(n)
+                } else {
+                    let n = 1 + r.below(limit / 8)
+                    let need: Need = if r.below(4) == 0 { .Urgent } else { .Ordinary }
+                    if !s.take_memory(n, need) { continue }
+                    if held.fetch_add(n, .AcqRel) + n > limit { return false }
+                    got += 1
+                    mine.push(n)
+                }
+            }
+            for n in mine {
+                let _ = held.fetch_sub(n, .AcqRel)
+                s.give_memory(n)
+            }
+            got > 0
+        })
+        for ok in done { assert ok }
+        assert s.memory_used() == before
+        assert !s.take_memory(limit, .Urgent) && !s.take_memory(std.u64.MAX, .Urgent)
+        // The last sixteenth is only for what's urgent.
+        let left = limit - before
+        assert !s.take_memory(left, .Ordinary) && s.take_memory(left, .Urgent) && !s.take_memory(1, .Urgent)
+        s.give_memory(left)
+        assert s.take_memory(left - limit / 16, .Ordinary) && !s.take_memory(1, .Ordinary) && s.take_memory(limit / 16, .Urgent)
+        s.give_memory(left)
+        assert s.memory_used() == before
+    }
+}
+
+test "when memory runs out, new changes are refused, but deletes, commits and rollbacks go on" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store_in(TREE_PATH, .Bytes { bytes: 16 << 20 }, 8)?
+        defer s.close()
+        let (w, c) = (Worker.new(4096, 4), Cleaner.new())
+        let before = s.memory_used()
+        let open: Vec<Txn> = []
+        let refused = false
+        for key in 0u64..10_000 {
+            let x = Txn.new()
+            if try_write(s, mut pw, mut w, mut x, t, key, .Insert { body: number_body(key) })?.is_none() {
+                assert x.id == 0
+                refused = true
+                break
+            }
+            open.push(x)
+        }
+        assert refused && open.len() > 100
+        // Nobody reads, so nothing can be cut off to help.
+        assert !s.cut_oldest()
+        // The ones that are open can still change things, and end either way.
+        assert do_write(s, mut pw, mut w, mut open[0], t, 50_000, .Insert { body: number_body(1) })? is .Done
+        assert s.commit(mut w, mut open[0])?.is_some()
+        s.roll_back(mut w, mut open[1])?
+        s.flush()?
+        let last = Txn.new()
+        assert do_write(s, mut pw, mut w, mut last, t, 0, .Delete)? is .Done
+        assert s.commit(mut w, mut last)?.is_some()
+        for i in 2..open.len() { while (try s.roll_back(mut w, mut open[i])) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? } }
+        clean_up(s, mut pw, mut w, mut c)?
+        assert s.memory_used() == before && s.txns.all().is_empty()
+        assert do_write(s, mut pw, mut w, mut last, t, 7, .Insert { body: number_body(7) })? is .Done
+        s.roll_back(mut w, mut last)?
+    }
+}
+
+test "a reader that makes ended transactions pile up is cut off, and finds out" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store_in(TREE_PATH, .Bytes { bytes: 16 << 20 }, 8)?
+        defer s.close()
+        let (w, c, x) = (Worker.new(4096, 4), Cleaner.new(), Txn.new())
+        for key in 0u64..10_000 { assert do_write(s, mut pw, mut w, mut x, t, key, .Insert { body: number_body(key) })? is .Done }
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        let old = View { at: s.snapshot(std.u64.MAX), txn: 0 }
+        assert do_read_seen(s, mut pw, mut w, old, t, 0)? == .Some(0)
+        let gone: u64 = 0
+        let cut = false
+        // Every one of these leaves a deleted row that `old` still shows.
+        while gone < 10_000 && !cut {
+            match try_write(s, mut pw, mut w, mut x, t, gone, .Delete)? {
+                .Some(how) => {
+                    assert how is .Done
+                    let _ = s.commit(mut w, mut x)?
+                    gone += 1
+                    if gone % 50 == 0 { s.flush()? }
+                }
+                .None => {
+                    s.still_holds(old.at)?
+                    s.flush()?
+                    s.clean(mut w, mut c)?
+                    let now = View { at: s.snapshot(std.u64.MAX), txn: 0 }
+                    assert s.cut_oldest() && s.snapshots.holds(now.at) && !s.snapshots.holds(old.at)
+                    s.let_go(now.at)
+                    cut = true
+                }
+            }
+        }
+        assert cut
+        let into: Vec<u8> = []
+        assert (try s.read(mut w, old, t, story_key(0), mut into)) is .Err(.TimedOut)
+        clean_up(s, mut pw, mut w, mut c)?
+        assert s.txns.all().is_empty()
+        assert do_write(s, mut pw, mut w, mut x, t, 20_000, .Insert { body: number_body(1) })? is .Done
+        s.roll_back(mut w, mut x)?
+    }
+}
+
+test "the list of transactions gives back room without losing any" {
+    let t = Txns.new(1)
+    let many: u64 = 100_000
+    for _ in 0..many { let _ = t.begin() }
+    assert t.count() == many
+    for txn in 1..=many { if txn % 101 != 0 { t.set(txn, .None) } }
+    assert t.count() == many / 101 && t.all().len() == many / 101
+    for txn in 1..=many { assert t.look(txn).is_some() == (txn % 101 == 0) }
+    let shards: [std.sync.Mutex<Map<u64, TxnInfo>>] = t.shards.view_linear()
+    for i in 0..shards.len() { assert shards[i].with({ mut m => m.capacity() }) <= 2048 }
+    for txn in 1..=many { t.set(txn, .None) }
+    assert t.count() == 0 && t.all().is_empty()
+    Txns.free(move t)
+}

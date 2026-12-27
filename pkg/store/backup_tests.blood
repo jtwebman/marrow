@@ -36,7 +36,7 @@ priv fn holds_its_slots(s: Store, pw: PageWriter, mut b: Backup, mut all: Vec<u8
 /// Whether nothing of any backup is left behind.
 priv fn holds_nothing(s: Store, pw: PageWriter) -> bool {
     let (regions, files) = (s.wal.writer.with { mut w => if w is .Some(x) { x.holds.len() } else { 9 } }, s.history.list.with { mut l => l.holds.len() })
-    pw.held().is_empty() && pw.slots.kept.is_empty() && regions == 0 && files == 0
+    pw.held().is_empty() && pw.slots.kept.used() == 0 && regions == 0 && files == 0
 }
 
 priv fn write_backup(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
@@ -502,7 +502,7 @@ test "random crashes and faults around a backup harm neither the database nor th
 
 priv const COPY_TELLERS: u64 = 2
 
-priv struct Taken { priv at: u64, priv bytes: Vec<u8> }
+priv struct Made { priv at: u64, priv bytes: Vec<u8> }
 
 /// The writer thread: checkpoints without a pause, and now and then a backup for someone else to make.
 priv fn backing_writer(s: Store, mut pw: PageWriter, seed: u64, working: std.sync.Atomic<u64>, waiting: std.sync.Mutex<Vec<Backup>>) needs { std.sys.Fs } fails { Error } {
@@ -524,9 +524,9 @@ priv fn backing_writer(s: Store, mut pw: PageWriter, seed: u64, working: std.syn
 }
 
 /// Makes the backups it's given, several at once.
-priv fn copier(s: Store, seed: u64, working: std.sync.Atomic<u64>, waiting: std.sync.Mutex<Vec<Backup>>) -> Vec<Taken> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+priv fn copier(s: Store, seed: u64, working: std.sync.Atomic<u64>, waiting: std.sync.Mutex<Vec<Backup>>) -> Vec<Made> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let r = std.rand.seeded(seed ^ 6)
-    let done: Vec<Taken> = []
+    let done: Vec<Made> = []
     let going: Vec<InHand> = []
     let out = std.bytes.Bytes.new()
     while working.load(.Acquire) > 0 || going.len() > 0 {
@@ -536,7 +536,7 @@ priv fn copier(s: Store, seed: u64, working: std.sync.Atomic<u64>, waiting: std.
         if r.below(20) == 0 { let _ = try std.tasks.sleep(std.time.nanos(50_000)) }
         match try s.backup_some(mut going[i].b, mut out) {
             .Ok(true) => going[i].bytes.push_bytes(out)
-            .Ok(false) => if going.try_remove(i) is .Some(x) { done.push(Taken { at: x.b.at, bytes: x.bytes.clone() }) }
+            .Ok(false) => if going.try_remove(i) is .Some(x) { done.push(Made { at: x.b.at, bytes: x.bytes.clone() }) }
             .Err(.BackupStopped) => { let _ = going.try_remove(i) }
             .Err(e) => fail e
         }
@@ -545,7 +545,7 @@ priv fn copier(s: Store, seed: u64, working: std.sync.Atomic<u64>, waiting: std.
 }
 
 /// What one thread brings home.
-priv struct Haul { priv book: Book, priv taken: Vec<Taken> }
+priv struct Haul { priv book: Book, priv taken: Vec<Made> }
 
 priv fn back_up_together(t: Tree, seed: u64) -> Vec<Haul> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
@@ -563,7 +563,7 @@ priv fn back_up_together(t: Tree, seed: u64) -> Vec<Haul> needs { std.sys.Fs, st
                 writing.store(0, .Release)
             }
         } else if job > COPY_TELLERS {
-            let got: Option<Vec<Taken>> = try copier(s, seed, working, waiting)
+            let got: Option<Vec<Made>> = try copier(s, seed, working, waiting)
             assert got.is_some()
             haul.taken = got ?? []
         } else {
@@ -689,5 +689,78 @@ test "a note, a list of parts and an end read back as they were, and bytes that 
             list[r.below(list.len())] = r.below(256).to_u8()
             let _ = decode_pieces(list, r.next() >> r.below(64), r.next() >> r.below(64))
         }
+    }
+}
+
+test "a backup counts against the memory budget until it ends, and is refused when too little is left" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store_in(TREE_PATH, .Bytes { bytes: 32 << 20 }, 8)?
+        defer s.close()
+        put_rows(s, mut pw, t, 0, 500)?
+        save(s, mut pw)?
+        let before = s.memory_used()
+        let b = s.begin_backup(mut pw)?
+        let cost = s.memory_used() - before
+        assert cost > 4 << 20
+        let hog: u64 = 0
+        while s.take_memory(1 << 16, .Ordinary) { hog += 1 << 16 }
+        assert (try s.begin_backup(mut pw)) is .Err(.BackupNeedsMemory { bytes }) && bytes == cost
+        assert pw.held().len() == 1
+        // The one that has its share goes on.
+        let copy = rest_of(s, mut b)?
+        assert s.memory_used() == before + hog
+        let other = s.begin_backup(mut pw)?
+        s.end_backup(other.id)
+        s.end_backup(other.id)
+        s.give_memory(hog)
+        assert s.memory_used() == before && copy.len() > 0
+    }
+}
+
+priv const MANY: u64 = 4000
+
+/// Writes every row, in one transaction that's still open.
+priv fn write_many(s: Store, mut pw: PageWriter, mut w: Worker, mut x: Txn, t: Tree, seed: u64, is_new: bool) -> Map<u64, Cell> needs { std.sys.Fs } fails { Error, Stop } {
+    let rows: Map<u64, Cell> = Map.new<u64, Cell>()
+    for key in 0..MANY {
+        let c = Cell { seed: seed + key, len: 600, big: [] }
+        let body = row_bytes(c, [])
+        assert do_write(s, mut pw, mut w, mut x, t, key, if is_new { .Insert { body } } else { .Update { body } })? is .Done
+        rows.insert(key, c)
+    }
+    rows
+}
+
+test "old rows that a backup needs stay on disk after the transaction that made them is undone" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES * 8, 8)?
+        defer s.close()
+        let w = Worker.new(4096, 6)
+        let x = Txn.new()
+        let rows = write_many(s, mut pw, mut w, mut x, t, 1, true)?
+        assert s.commit(mut w, mut x)?.is_some()
+        let y = Txn.new()
+        let _ = write_many(s, mut pw, mut w, mut y, t, 100_000, false)?
+        save(s, mut pw)?
+        let b = s.begin_backup(mut pw)?
+        assert b.old.len() > 1
+        let files = history_files_of(TREE_PATH)?
+        assert files.len() > 0
+        while (try s.roll_back(mut w, mut y)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+        let last = Txn.new()
+        assert do_write(s, mut pw, mut w, mut last, t, 0, .Update { body: number_body(1) })? is .Done
+        assert s.commit(mut w, mut last)?.is_some()
+        s.retire(mut w)
+        clean_up(s, mut pw, mut w, mut Cleaner.new())?
+        save(s, mut pw)?
+        s.drop_history()
+        // Nobody else needs the first file.
+        assert s.history.list.with { mut l => l.there.len() == 0 && l.leftover.contains(files[0]) } && history_files_of(TREE_PATH)?.contains(files[0])
+        write_backup(COPY_PATH, rest_of(s, mut b)?)?
+        s.drop_history()
+        assert history_files_of(TREE_PATH)?.is_empty()
+        assert opened_shows(COPY_PATH, t, rows)? == .None
     }
 }

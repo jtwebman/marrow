@@ -75,6 +75,8 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Passing a list literal as a `[X]` moves elements that can't be copied. Bind it to a name first.
 - `sql.Ast.position` walks the whole query, so call it only for errors.
 - `blood test --seeds START:COUNT` runs only seeded tests and skips the others. With it, the time limit must name the test: `--timeout "store.the test's name=300"`; a bare number is refused, so read the output, not just the exit code of a pipe.
+- A second `blood test` in the same checkout cancels the first (`superseded`), and the first can still exit 0. Run long ones in a clone of their own.
+- A `Waker` mustn't be used while holding a lock. Take a `share()` of it inside, and wake outside.
 - Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.

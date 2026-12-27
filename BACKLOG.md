@@ -90,7 +90,7 @@ None right now.
 - done when: after a crash at any write, the trees equal the state after some change at or past the last flushed one, also when threads split pages while a checkpoint runs.
 
 ### S2-6b Undo what didn't commit
-- status: doing
+- status: done
 - note: `txn.blood`, `txns.blood`, `undo.blood`, `old.blood`, `history.blood`. `Store.write`, `commit`, `undo_to`, `roll_back`, and `Store.clean` for a helper thread. Every worker needs `Store.retire` at its end.
 - deps: S2-6a
 - do: transactions in the log, old versions in history files, rollback, and recovery that undoes what didn't commit, big values that nothing points to included.
@@ -103,11 +103,18 @@ None right now.
 - do: many open write transactions, read committed and repeatable read, row locks with deadlock detection, savepoints, old versions in the history area with cleanup at each commit, and the 10-minute limit. Refuse serializable for now.
 - done when: random concurrent histories pass an isolation check, a read held open to its limit always sees its start point, a transaction bigger than memory works, and history shrinks back afterwards.
 
-### S2-8 Memory budget and disk reserve
-- status: todo
+### S2-8 Memory budget
+- status: doing
 - deps: S2-7
-- do: count memory before allocating, spill when over budget (also the list of commits while a snapshot is held for long: about 100 bytes a transaction now, or 600 MB after 10 minutes at 10,000 a second), reserve WAL and emergency space, and watch free space.
-- done when: tests with tiny memory and a full disk give clean errors, and commit, rollback and delete still work.
+- do: count memory before allocating, and refuse or spill when over budget.
+- done when: tests with tiny memory give clean errors, commit, rollback and delete still work, and a program's real memory on Linux stays within its budget.
+- note: `budget.blood`. `open_store_in(path, .Bytes { .. })` divides the budget: half for pages, an eighth for old versions, the rest for transactions and whoever asks with `Store.take_memory` (queries, connections). On `Stop.OverBudget`: `clean`, then `cut_oldest`, or else `53200`. A worker's own buffers and a session's snapshot aren't counted here, so S4 must count them for each connection.
+
+### S2-8b Disk reserve
+- status: todo
+- deps: S2-8, S2-9
+- do: room for the log and data file is made ahead with real zeros, so a flush never runs out. Every change first makes sure that the next checkpoint can still finish (R16). Ordinary changes stop earlier than deletes, rollbacks and commits. Old versions that don't fit on disk fail the checkpoint without stopping the database. Give up a held backup if that's what takes the room. Turn `Slots.waiting`, `leaving` and `fresh` into `Bits`, so that they don't grow with every page written.
+- done when: with the disk full at any write, nothing traps or is lost, reads, commits, rollbacks and deletes still work, a restart works, and changes go on once there's room.
 
 ### S2-9 Backup
 - status: todo
@@ -202,7 +209,7 @@ None right now.
 
 ### S4-4 Behave when things run low
 - status: todo
-- deps: S4-1, S2-8
+- deps: S4-1, S2-8b
 - do: the 80/85/90/95% steps in `plan.md`, spare admin connections and the `marrow_health` table.
 - done when: floods of connections, tiny memory and a full disk give the right errors, and it recovers by itself.
 

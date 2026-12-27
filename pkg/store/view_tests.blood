@@ -290,3 +290,234 @@ test "going back to a savepoint lets those go who waited for a row it gives back
         s.roll_back(mut w, mut a)?
     }
 }
+
+test "a commit right after a snapshot doesn't show in it, and one right before does" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x) = (Worker.new(4096, 4), Txn.new())
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: number_body(5) })? is .Done
+        s.flush()?
+        let before = s.snapshot(std.u64.MAX)
+        let .Some(at) = s.commit(mut w, mut x)? else { assert false; return }
+        // Its record is the very next thing in the log.
+        assert at >= before.at && at < before.at + 128
+        s.flush()?
+        let after = s.snapshot(std.u64.MAX)
+        let into: Vec<u8> = []
+        assert !s.read(mut w, View { at: before, txn: 0 }, t, story_key(1), mut into)?
+        assert s.read(mut w, View { at: after, txn: 0 }, t, story_key(1), mut into)? && number_in(into) == 5
+        assert do_write_seen(s, mut pw, mut w, mut x, t, 1, .Delete, before)? is .Changed
+        assert do_write_seen(s, mut pw, mut w, mut x, t, 1, .Delete, after)? is .Done
+    }
+}
+
+test "a reader on its way back through a row's versions isn't fooled by a rollback that ends meanwhile" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x, reader) = (Worker.new(4096, 4), Txn.new(), Worker.new(4096, 4))
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: number_body(5) })? is .Done
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        let now = s.snapshot(std.u64.MAX)
+        for n in 6u64..9 { assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body: number_body(n) })? is .Done }
+        s.retire(mut w)
+        let _ = s.history.spill()?
+        let into: Vec<u8> = []
+        let part = Rows.new()
+        let range = Range.new([], .None, .Up)
+        let (v, key) = (View { at: now, txn: 0 }, story_key(1))
+        let scanner = Worker.new(4096, 4)
+        let .Err(.Old { at }) = try s.read(mut reader, v, t, key, mut into) else { assert false; return }
+        let .Err(.Old { at: same }) = try s.scan_seen(mut scanner, v, t, mut range, mut part, 5) else { assert false; return }
+        assert at == same
+        while (try s.roll_back(mut w, mut x)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+        s.flush()?
+        let c = Cleaner.new()
+        s.clean(mut w, mut c)?
+        s.drop_history()
+        assert do_read_seen(s, mut pw, mut reader, v, t, 1)? == .Some(5)
+        loop { match try s.scan_seen(mut scanner, v, t, mut range, mut part, 5) { .Ok(more) => { assert more; break }, .Err(stop) => settle_with(s, mut pw, mut scanner, stop)? } }
+        let .Here(body) = part.value(0) else { assert false; return }
+        assert part.len() == 1 && number_in(body) == 5
+    }
+}
+
+priv fn do_read_seen(s: Store, mut pw: PageWriter, mut w: Worker, v: View, t: Tree, key: u64) -> Option<u64> needs { std.sys.Fs } fails { Error, Stop } {
+    let into: Vec<u8> = []
+    loop { match try s.read(mut w, v, t, story_key(key), mut into) { .Ok(there) => return if there { .Some(number_in(into)) } else { .None }, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+}
+
+test "a snapshot held for long doesn't keep a list of all that's committed after it" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x, other, c) = (Worker.new(4096, 4), Txn.new(), Txn.new(), Cleaner.new())
+        // This one began before the snapshot and commits after it, so it must stay listed.
+        assert do_write(s, mut pw, mut w, mut other, t, 9999, .Insert { body: number_body(1) })? is .Done
+        s.flush()?
+        let held = s.snapshot(std.u64.MAX)
+        let first = other.id
+        let _ = s.commit(mut w, mut other)?
+        for n in 0u64..1000 {
+            let what: Write = if n < 20 { .Insert { body: number_body(n) } } else { .Update { body: number_body(n) } }
+            assert do_write(s, mut pw, mut w, mut x, t, n % 20, what)? is .Done
+            let _ = s.commit(mut w, mut x)?
+            if n % 50 == 49 {
+                s.flush()?
+                s.clean(mut w, mut c)?
+            }
+        }
+        let left = s.txns.all()
+        assert left.len() == 1 && left[0].0 == first
+        assert do_read_seen(s, mut pw, mut w, View { at: held, txn: 0 }, t, 9999)? == .None && do_read_seen(s, mut pw, mut w, View { at: held, txn: 0 }, t, 3)? == .None
+        assert do_write_seen(s, mut pw, mut w, mut x, t, 3, .Lock, held)? is .Changed && do_write_seen(s, mut pw, mut w, mut x, t, 9999, .Lock, held)? is .Changed
+        let now = s.snapshot(std.u64.MAX)
+        assert do_read_seen(s, mut pw, mut w, View { at: now, txn: 0 }, t, 9999)? == .Some(1) && do_read_seen(s, mut pw, mut w, View { at: now, txn: 0 }, t, 3)? == .Some(983)
+        s.roll_back(mut w, mut x)?
+        s.let_go(held)
+        s.clean(mut w, mut c)?
+        assert s.txns.all().is_empty()
+    }
+}
+
+test "nobody can build on a commit before it's safe" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x, y) = (Worker.new(4096, 4), Txn.new(), Txn.new())
+        for key in 1u64..4 { assert do_write(s, mut pw, mut w, mut x, t, key, .Insert { body: number_body(1) })? is .Done }
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Delete)? is .Done
+        let _ = s.commit(mut w, mut x)?
+        let body = number_body(2)
+        for (key, what) in [(1u64, Write.Insert { body }), (2, .Insert { body }), (2, .Update { body }), (3, .Lock), (3, .Delete), (1, .Delete)] {
+            assert (try s.write(mut w, mut y, t, story_key(key), what, .None)) is .Err(.Unflushed)
+        }
+        s.flush()?
+        assert s.write(mut w, mut y, t, story_key(1), .Insert { body }, .None)? is .Done && s.write(mut w, mut y, t, story_key(2), .Insert { body }, .None)? is .Exists
+        s.roll_back(mut w, mut y)?
+    }
+}
+
+test "what the oldest snapshot allows to go is never more than any snapshot held needs" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let OpenStore { store: s, writer: _ } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+        defer s.close()
+        // Everything before this may be gone already.
+        let gone = std.sync.Atomic.new<u64>(0)
+        let working = std.sync.Atomic.new<u64>(2)
+        let done = std.tasks.par_map_dynamic([0u64, 1, 2, 3], 1, { job =>
+            let r = std.rand.seeded(std.hash.mix64(seed ^ (job << 40)))
+            if job == 0 { while working.load(.Acquire) > 0 { gone.store(s.oldest_seen(), .Release) } }
+            else if job == 1 {
+                let record: Vec<u8> = []
+                while working.load(.Acquire) > 0 {
+                    let _ = s.record(.End { txn: 1 }, mut record)
+                    if (try s.flush()).is_err() { return false }
+                }
+            } else {
+                for _ in 0u64..20_000 {
+                    let x = s.snapshot(std.u64.MAX)
+                    for _ in 0..r.below(30) { if gone.load(.Acquire) > x.at { let _ = working.fetch_sub(1, .AcqRel); return false } }
+                    s.let_go(x)
+                }
+                let _ = working.fetch_sub(1, .AcqRel)
+            }
+            true
+        })
+        for ok in done { assert ok }
+    }
+}
+
+test "a write with a snapshot that was cut off can't miss a change that's been forgotten since" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x, y, c) = (Worker.new(4096, 4), Txn.new(), Txn.new(), Cleaner.new())
+        for key in 1u64..3 { assert do_write(s, mut pw, mut w, mut x, t, key, .Insert { body: number_body(1) })? is .Done }
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        // It begins before the snapshot and commits after, so only the list shows that it's too new.
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body: number_body(2) })? is .Done
+        let old = s.snapshot(5)
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        assert do_write_seen(s, mut pw, mut w, mut y, t, 1, .Update { body: number_body(3) }, old)? is .Changed
+        assert s.snapshots.cut_off(5) == 1
+        s.clean(mut w, mut c)?
+        assert s.txns.count() == 1
+        for what in [Write.Update { body: number_body(3) }, .Delete, .Lock] {
+            assert (try s.write(mut w, mut y, t, story_key(1), what, .Some(old))) is .Err(.TimedOut)
+        }
+        s.roll_back(mut w, mut y)?
+    }
+}
+
+test "the very first old version is found, and none is dropped while a snapshot needs it" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let into: Vec<u8> = []
+        {
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+            defer s.close()
+            let (w, x) = (Worker.new(4096, 4), Txn.new())
+            assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: number_body(1) })? is .Done
+            let _ = s.commit(mut w, mut x)?
+            s.flush()?
+        }
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 9)?
+        defer s.close()
+        let (w, x, reader, c) = (Worker.new(4096, 4), Txn.new(), Worker.new(4096, 4), Cleaner.new())
+        let old = View { at: s.snapshot(std.u64.MAX), txn: 0 }
+        // Each uses a block of its own, so there's one to drop after each commit.
+        for n in 2u64..6 {
+            assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body: number_body(n) })? is .Done
+            assert x.last is .Some(at) && at.offset == 0 || n > 2
+            assert do_read_seen(s, mut pw, mut reader, old, t, 1)? == .Some(1)
+            let _ = s.commit(mut w, mut x)?
+            s.retire(mut w)
+            s.flush()?
+            if n % 2 == 0 { let _ = s.history.spill()? }
+            s.clean(mut w, mut c)?
+            s.drop_history()
+            assert do_read_seen(s, mut pw, mut reader, old, t, 1)? == .Some(1)
+        }
+        s.let_go(old.at)
+        s.clean(mut w, mut c)?
+        s.drop_history()
+        assert (try s.read(mut reader, old, t, story_key(1), mut into)) is .Err(_)
+    }
+}
+
+test "the old versions of a transaction that isn't done are never dropped" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x, y) = (Worker.new(4096, 4), Txn.new(), Txn.new())
+        for key in 1u64..4 { assert do_write(s, mut pw, mut w, mut x, t, key, .Insert { body: number_body(key) })? is .Done }
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body: number_body(10) })? is .Done
+        // Another one ends in the same block, and then the block is full.
+        assert do_write(s, mut pw, mut w, mut y, t, 2, .Update { body: number_body(20) })? is .Done
+        let _ = s.commit(mut w, mut y)?
+        s.retire(mut w)
+        s.flush()?
+        let c = Cleaner.new()
+        s.clean(mut w, mut c)?
+        s.drop_history()
+        let _ = s.history.spill()?
+        s.drop_history()
+        while (try s.roll_back(mut w, mut x)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+        s.flush()?
+        let now = View { at: s.snapshot(std.u64.MAX), txn: 0 }
+        assert do_read_seen(s, mut pw, mut w, now, t, 1)? == .Some(1) && do_read_seen(s, mut pw, mut w, now, t, 2)? == .Some(20)
+    }
+}
