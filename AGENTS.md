@@ -101,6 +101,13 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Clock and randomness layers can only be provided in a `test` or `main`. Helpers take `needs`.
 - `text.lines()` drops `\r` too.
 - `std.test.assert_eq` prints only its label, so put what you want to see in there.
+- A list literal of numbers needs a typed `let` or a suffix before it's indexed, and byte strings of different lengths in one list need `Vec<[u8]>`. `const X: [u8] = b".."` is refused.
+- `x.slice_mut(..)[0] = b` is refused. Bind the slice first.
+- What holds a `str` can't derive `Copy`. A borrowed `str` parameter needs `.clone()` to go into a struct, also inside `==` with a list.
+- `Vec.remove(i)` fails with `NotFound`, so it needs `try`. `[str]` has no `.contains`, but `Vec<str>` has.
+- Lossy text from bytes is `std.text.from_utf8_lossy(bytes)`, lower case for ASCII is `std.text.ascii_lower_str`.
+- `if c { .Some(x) } else { .None }` needs its type on the `let`. A `verify.property` closure must return `true`.
+- In the simulated network, `NetFaults { eagain_one_in: 1 }` is the way to a client that doesn't read. The clock stands still while a socket is ready.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
 ### Useful facts, checked on 0.0.25
