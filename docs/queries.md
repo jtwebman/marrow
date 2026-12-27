@@ -30,6 +30,31 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 - **`RETURNING`** tells about each row as soon as it's changed. It can name the row before and after the change as `old` and `new`, as in Postgres 18 and later. When the client's batch is full the statement pauses, and changes the rest once there's room.
 - **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`.
 
+## Plans of several steps
+
+A query on one table goes straight from the table to its answer. Everything else is a list of **steps** (`pkg/run/steps.blood`), each a place in the list, and the last one gives the rows that the query's outputs, totals and sorting work on.
+
+- **Every step does one thing: put rows in a batch until it's full, or say that there are no more.** It asks the steps it reads from for batches in the same way, so a new kind of step (grouping, `UNION`, a subquery) needs nothing from the others.
+- **The plan and what's going on in it are apart.** Plans are kept and shared. Each run has its own state for every step.
+- **A stop goes through all steps up to the caller.** Each keeps its place, and rows that are in a batch by then count. The next call finds its way down again, and only the step that stopped goes on.
+- **Rows between steps have only the columns that a later step needs.** Expressions are compiled for the places these have in their step's input.
+- **Each step that holds rows has a share of the statement's memory,** and goes to the temporary file past it, as sorting does.
+
+### Joins
+
+- **Names:** `pkg/expr/names.blood` works out what a `FROM` lets be named, in Postgres's order, so the first mistake is the same one.
+- **Conditions run as early as they can.** `WHERE` and `ON` are split at each `AND`. A part goes to the first step that has all its tables, but never into the side of an outer join that may be filled with nulls. An outer join becomes an inner one if a later condition can't hold for the nulls it adds.
+- **Order:** within a list of inner joins, first the table with the most said about its key, then whichever table can be reached by key, then one that shares an equality, and anything else last. Outer joins stay where they're written.
+- **By key:** if the rows so far say what the other table's key is, or how it begins, each looks up its matches.
+- **By hash:** otherwise both sides are read in turns, and the first that ends while everything still fits is held and the other one goes past it. So the small side is held without anyone knowing sizes.
+- **By merging:** if neither side fits, both are sorted by the join's columns through the temporary file, and rows with the same key meet. If even one key has more rows than fit, they come in several lots, and the other side's rows with that key are read again for each. A join without an equality is this with one key for all.
+- **Looking up many rows one by one can cost more than reading the whole table.** So a join by key guesses how big the table is, and changes to a hash join once the lookups have cost as much as reading it all would. At worst that takes twice as long as the better way.
+- **Keys** are the bytes that sorting uses, after both sides became one type, so `1.0` meets `1.00` and `'a'` meets `'a '` as a `char(n)`. The hash has a secret seed.
+
+### Changes that read other tables
+
+`UPDATE .. FROM` and `DELETE .. USING` first run the whole join, with the changed table's key as one more column, and sort what comes out by that key. Then each row is changed once, for the first of its matches that works. If someone changed the row since, the conditions are checked again with the row as it is now and the same rows of the other tables, as Postgres does.
+
 ## Rows that must be held
 
 A sort, an `INSERT` that reads its own table and an `UPDATE` or `DELETE` that may move rows have to hold rows before they can go on. Each statement has a share of memory for them. What's over goes to `app.db-temp` (see `docs/storage.md`).
