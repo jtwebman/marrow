@@ -29,6 +29,18 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 - **`RETURNING`** tells about each row as soon as it's changed. It can name the row before and after the change as `old` and `new`, as in Postgres 18 and later. When the client's batch is full the statement pauses, and changes the rest once there's room.
 - **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`.
 
+## Rows that must be held
+
+A sort, an `INSERT` that reads its own table and an `UPDATE` or `DELETE` that may move rows have to hold rows before they can go on. Each statement has a share of memory for them. What's over goes to `app.db-temp` (see `docs/storage.md`).
+
+- **Sorting:** rows are packed into chunks with their sort key in front, and each full chunk is sorted. If all of them fit, they're merged as rows are asked for. If not, whatever is in memory becomes a sorted run in the file each time memory is full, and in the end the runs are merged. If there isn't memory to read all runs at once, some are merged into longer ones first.
+- **Only neighbouring runs are merged,** so rows that sort alike keep the order they came in.
+- **`LIMIT`** (with `OFFSET`) keeps only the rows that can still be among the first. Later rows that can't be are dropped as soon as their key is known, and runs end at the limit.
+- **Up to 32 short rows stay as they are.** Packing pays off only for more, and most sorts are small.
+- **Memory:** everything held counts in the database's budget. Once three quarters of it are taken, big sorts use the file, so small statements still get memory. However small a share is, a statement may have four blocks, because merging takes two to read and one to write. If the database can't even spare that, it's `53200`.
+- **One block at a time:** a statement asks for one read or write and stops until it's done. In between it also stops after every 4,096 rows it moves in memory, so others on its thread get their turn.
+- **Errors hurt only that statement:** a full disk is `53100`, the file's limit `53400` as with Postgres's `temp_file_limit`, a failed read or write `58030`, and a damaged block `XX001`. Its blocks and memory are given back on every way out.
+
 ## Plans that are kept
 
 A statement that comes again with the same text isn't parsed or planned again.
@@ -57,14 +69,14 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 
 ## Not yet
 
-These get `0A000`, or `53200` for memory:
+These get `0A000`:
 - Joins, `GROUP BY`, `DISTINCT`, subqueries and serializable transactions.
 - `SET`, `SHOW`, `EXPLAIN`, `COPY` and the like. Settings belong to the server.
-- Sorting more rows than the statement's memory holds (`ORDER BY` with a small `LIMIT` keeps only what it needs). S3-4d will use files for that.
 
 ## How it's tested
 
 - **Against stock Postgres:** columns, types, rows, tags, notices and errors with their positions. The random scripts insert, change, delete and read through all the types, with transactions and savepoints.
-- **With little memory:** the same scripts must give the same answers with 64 pages of memory, two rows at a time, and with spills, checkpoints and cleaning thrown in at random.
+- **With little memory:** the same scripts must give the same answers with 64 pages of memory, two rows at a time, with no share for held rows and blocks of 100 bytes in the temporary file, and with spills, checkpoints and cleaning thrown in at random. Afterwards no block and no memory may be left.
+- **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.
 - **After every script** each index matches its table, each row keeps the table's rules, and every page belongs to something.

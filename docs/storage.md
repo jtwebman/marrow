@@ -4,7 +4,7 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 
 ## The short version
 
-- A database is `app.db` (pages) and `app.db-wal` (the log). While it's open there may also be `app.db-history-1`, `-2` and so on (old row versions).
+- A database is `app.db` (pages) and `app.db-wal` (the log). While it's open there may also be `app.db-history-1`, `-2` and so on (old row versions), and `app.db-temp` (rows that a statement holds but that don't fit in memory).
 - Pages have a **number** that never changes and a **slot** in the file that does. Writing a page always uses a free slot, and a **page map** says which slot holds which page.
 - A **checkpoint** is a page map that's safely on disk. Nothing it points to is overwritten until the next checkpoint has fully replaced it, so a crash always finds a whole tree.
 - A commit is safe once its log records are flushed. After a crash we load the last checkpoint, replay the log, then undo whatever didn't commit.
@@ -174,6 +174,7 @@ Some old versions leave work behind when nobody can see them any more: a deleted
 One event loop serves thousands of connections, so storage never blocks it. A call either finishes or returns **what it's waiting for**, having changed nothing:
 
 - a page that has to be read
+- a block of the temporary file that has to be read or written
 - another transaction
 - a flush
 - memory or disk space
@@ -206,6 +207,17 @@ The caller sets the query aside and tries the same step again when told to. Help
 - One budget covers the page cache, changed pages, the commit list, open transactions, table locks and query work. Page frames are allocated when the database opens. Everything else asks the budget first and gets `53200` if it's spent.
 - **At most three quarters of the cache, and never the last 16 frames, may hold changes that aren't on disk.** Without that limit, a step that needs several pages at once could keep pushing out the one it had just read.
 - Unused pages leave the cache first; changed ones are written to a free slot, and then leave.
+
+- **Work that can use the disk instead** asks as `Need.Elastic`, and is refused once three quarters of what isn't set aside are taken, so big sorts don't take the last memory from small transactions.
+
+## The temporary file (`app.db-temp`)
+
+- **It's made when it's first needed,** and removed when the database closes. Whatever a crash left is removed when it opens. Nothing in it is needed after a crash, so it's never flushed and isn't part of a backup.
+- **Blocks** are 64 KB, or down to 8 KB where memory is short. The lowest free one is always taken, so the end of the file comes free and is cut off while the database runs.
+- **A step asks for a block and stops** with `Stop.Temp`. A helper thread does it with `do_temp`, and the step then takes the result. If the owner goes away meanwhile, the block and its buffer's memory stay taken until the helper is done. Otherwise its write could land in a block that's someone else's by then.
+- **A checksum in every block** also covers which opening of the database, which tape and which place it was written for. So a block from before a crash, a lost write or a write to the wrong place is found, not only damage.
+- **Failures hurt one statement.** Unlike a failed write to the log or the database, they say nothing about committed data.
+- **It may take 10 GB,** or `temp_mb`. Postgres has no limit by default, but then one careless query can fill the disk, and nobody can commit.
 
 ## Disk space
 
