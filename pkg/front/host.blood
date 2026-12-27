@@ -14,6 +14,13 @@ priv struct Seat {
     shelf: Vec<std.BTreeMap<str, Prepared>>
     /// The memory they take.
     held: u64
+    /// When its time is up, or 0.
+    due: u64
+    /// Since when it has nothing to do, once `is_ready` was said and it was silent since.
+    idle_from: u64
+    is_ready: bool
+    /// Its time was up, and it hears that next.
+    late: Option<Limit>
 }
 
 /// What a chair's statement is for.
@@ -52,6 +59,28 @@ priv struct Chair {
     is_hungry: bool
     /// What it was granted for data that it holds.
     copy_cost: u64
+    /// By the clock, or 0: when its statement began, when it began to wait for a lock, and when its transaction must be over.
+    asked: u64
+    waits: u64
+    ends: u64
+    /// The limit that `ends` came from.
+    limit: u64
+    /// Which block `ends` is for.
+    block: u64
+}
+
+/// Whose patience is at an end.
+@derive(Copy, Eq)
+priv enum Limit { Transaction, Statement, Lock, IdleIn, Idle }
+
+fn Limit.error(x: Limit) -> wire.Error {
+    match x {
+        .Transaction => fatal("25P04", "terminating connection due to transaction timeout")
+        .IdleIn => fatal("25P03", "terminating connection due to idle-in-transaction timeout")
+        .Idle => fatal("57P05", "terminating connection due to idle-session timeout")
+        .Statement => fatal("57014", "canceling statement due to statement timeout")
+        .Lock => fatal("55P03", "canceling statement due to lock timeout")
+    }
 }
 
 pub struct Host {
@@ -68,6 +97,8 @@ pub struct Host {
     free: Vec<u64>
     /// Whose client left in the middle of something: the connection, and its chair.
     leaving: Map<u64, u64>
+    /// Whose time is up when, for those with a limit.
+    dues: std.BTreeMap<(u64, u64), ()>
     most_memory: u64
 }
 
@@ -81,14 +112,14 @@ pub fn Host.new(f: Front, at: u64) -> Host {
     let limit = f.house.store.shares().limit
     Host {
         at, w: store.Worker.new(f.house.store.page_size(), 16), plans: run.Plans.new(PLAN_SETS, f.house.seed), batch: run.Batch.new(), scratch: "", context: ""
-        seats: [], chairs: [], free: [], leaving: Map.new<u64, u64>(), most_memory: std.num.max(limit / 4, 1 << 20)
+        seats: [], chairs: [], free: [], leaving: Map.new<u64, u64>(), dues: std.BTreeMap.new<(u64, u64), ()>(), most_memory: std.num.max(limit / 4, 1 << 20)
     }
 }
 
 /// Each holds a few plans.
 priv const PLAN_SETS: u64 = 16
 
-priv fn Seat.empty() -> Seat { Seat { is_taken: false, is_extra: false, turn: 0, flow: wire.Flow.new(), habits: .None, chair: .None, shelf: [], held: 0 } }
+priv fn Seat.empty() -> Seat { Seat { is_taken: false, is_extra: false, turn: 0, flow: wire.Flow.new(), habits: .None, chair: .None, shelf: [], held: 0, due: 0, idle_from: 0, is_ready: false, late: .None } }
 
 impl server.Engine<Front> for Host {
     fn opened(mut e: Self, w: Front, id: server.ConnId, is_extra: bool) {
@@ -99,15 +130,36 @@ impl server.Engine<Front> for Host {
     }
 
     fn take(mut e: Self, w: Front, id: server.ConnId, at: server.Moment, input: [u8], mut out: std.bytes.Bytes) -> server.Took {
-        if e.chair_of(id) is .Some(c) && !(e.chairs[c].doing is .Nothing) {
-            if e.chairs[c].is_hungry { return e.take_data(w, id, c, at, input, mut out) }
-            return server.Took { used: 0, next: e.go_on(w, id, c, at, mut out) }
+        if e.seats[id.at.to_u64()].late is .Some(limit) { return server.Took { used: 0, next: e.break_off(w, id, limit.error(), mut out) } }
+        let took = e.serve(w, id, at, input, mut out)
+        e.keep_time(w, id, at.clock)
+        took
+    }
+
+    fn next_due(e: Self) -> Option<u64> { if e.dues.is_empty() { .None } else if e.dues.first_key_value_cloned() is .Some(x) { .Some(x.0.0) } else { .None } }
+
+    fn overdue(mut e: Self, w: Front, now: u64) -> Option<server.Due> {
+        while e.next_due() is .Some(at) && at <= now {
+            let .Some(first) = e.dues.pop_first() else { break }
+            let id = server.ConnId.of(first.0.1)
+            let i = id.at.to_u64()
+            e.seats[i].due = 0
+            let .Some(x) = e.limit_of(id) else { continue }
+            let ends = !(x.1 is .Statement | .Lock)
+            if ends { e.seats[i].late = .Some(x.1) } else {
+                let .Some(c) = e.seats[i].chair else { continue }
+                let why = x.1.error()
+                if !e.chairs[c].talk.cancel(w.house, session.refused(why.sqlstate, why.message)) { continue }
+                e.chairs[c].is_hungry = false
+            }
+            return .Some(server.Due { id, ends })
         }
-        e.listen(w, id, at, input, mut out)
+        .None
     }
 
     fn closed(mut e: Self, w: Front, id: server.ConnId) {
         let was = std.mem.replace(mut e.seats[id.at.to_u64()], Seat.empty())
+        if was.due > 0 { let _ = e.dues.remove((was.due, id.raw())) }
         if was.is_taken { w.house.store.give_memory(SEAT_COST + was.held) }
         if was.chair is .Some(c) {
             e.drop_portals(w, c, 0)
@@ -137,11 +189,79 @@ impl server.Engine<Front> for Host {
         .Some(id)
     }
 
-    fn next_due(_e: Self) -> Option<u64> { .None }
-    fn overdue(mut _e: Self, _w: Front, _now: u64) -> Option<server.Due> { .None }
-
     fn may_hold(mut _e: Self, w: Front, bytes: u64) -> bool { w.house.store.take_memory(bytes, .Ordinary) }
     fn let_go(mut _e: Self, w: Front, bytes: u64) { w.house.store.give_memory(bytes) }
+}
+
+priv fn Host.serve(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, input: [u8], mut out: std.bytes.Bytes) -> server.Took {
+    if e.chair_of(id) is .Some(c) && !(e.chairs[c].doing is .Nothing) {
+        if e.chairs[c].is_hungry { return e.take_data(w, id, c, at, input, mut out) }
+        return server.Took { used: 0, next: e.go_on(w, id, c, at, mut out) }
+    }
+    e.listen(w, id, at, input, mut out)
+}
+
+// ---- time limits ----
+
+/// Notes since when a connection does what it does, and when its time is up.
+priv fn Host.keep_time(mut e: Host, w: Front, id: server.ConnId, now: u64) {
+    let i = id.at.to_u64()
+    if !e.seats[i].is_taken { return }
+    if e.seats[i].is_ready && e.seats[i].idle_from == 0 { e.seats[i].idle_from = now }
+    if e.seats[i].chair is .Some(c) {
+        let limit = e.chairs[c].talk.client.limits().transaction
+        // As in Postgres, a limit that's changed within the transaction counts only if there was none, or if the client
+        // didn't choose the one there was.
+        let is_new = e.chairs[c].block != e.chairs[c].talk.client.ended || limit != e.chairs[c].limit && e.chairs[c].limit == w.longest_read
+        if is_new { e.chairs[c].block = e.chairs[c].talk.client.ended }
+        // A failed one holds nothing any more.
+        let counts = limit > 0 && !e.chairs[c].talk.client.is_idle() && !(e.chairs[c].talk.client.state() is .Failed)
+        if is_new || !counts { e.chairs[c].ends = 0 }
+        if counts && e.chairs[c].ends == 0 {
+            e.chairs[c].ends = later(now, limit)
+            e.chairs[c].limit = limit
+        }
+        if !e.chairs[c].talk.waits_for_row() { e.chairs[c].waits = 0 } else if e.chairs[c].waits == 0 { e.chairs[c].waits = now }
+    }
+    let due: u64 = if e.limit_of(id) is .Some(x) { x.0 } else { 0 }
+    let was = e.seats[i].due
+    if due == was { return }
+    if was > 0 { let _ = e.dues.remove((was, id.raw())) }
+    if due > 0 { e.dues.insert((due, id.raw()), ()) }
+    e.seats[i].due = due
+}
+
+priv fn later(from: u64, limit: u64) -> u64 { (try from.checked_add(limit)).ok() ?? std.u64.MAX }
+
+/// The first limit that a connection meets if nothing changes, and when. None counts while a COPY waits for its client.
+priv fn Host.limit_of(e: Host, id: server.ConnId) -> Option<(u64, Limit)> {
+    let i = id.at.to_u64()
+    let Seat { chair, is_ready, idle_from, .. } = e.seats[i]
+    let .Some(c) = chair else {
+        if !is_ready { return .None }
+        let limit = if e.seats[i].habits is .Some(h) { h.limits().idle } else { 0 }
+        return if limit > 0 { .Some((later(idle_from, limit), .Idle)) } else { .None }
+    }
+    if e.chairs[c].is_hungry { return .None }
+    let limits = e.chairs[c].talk.client.limits()
+    let first: Option<(u64, Limit)> = if e.chairs[c].ends > 0 { .Some((e.chairs[c].ends, .Transaction)) } else { .None }
+    if e.chairs[c].doing is .Nothing {
+        return if is_ready && limits.idle_in > 0 { sooner(first, later(idle_from, limits.idle_in), .IdleIn) } else { first }
+    }
+    if limits.statement > 0 { first = sooner(first, later(e.chairs[c].asked, limits.statement), .Statement) }
+    if limits.lock > 0 && e.chairs[c].waits > 0 { first = sooner(first, later(e.chairs[c].waits, limits.lock), .Lock) }
+    first
+}
+
+priv fn sooner(first: Option<(u64, Limit)>, at: u64, limit: Limit) -> Option<(u64, Limit)> {
+    if first is .Some(x) && x.0 <= at { first } else { .Some((at, limit)) }
+}
+
+/// When a snapshot that's taken now is too old.
+priv fn Host.until(e: Host, c: u64, at: server.Moment) -> u64 {
+    if e.chairs[c].ends > 0 { return e.chairs[c].ends }
+    let limit = e.chairs[c].talk.client.limits().transaction
+    if limit == 0 { std.u64.MAX } else { later(at.clock, limit) }
 }
 
 // ---- chairs ----
@@ -156,6 +276,9 @@ priv fn Host.sit(mut e: Host, w: Front, id: server.ConnId) -> u64 fails { expr.E
     let who = desk.Who { at: e.at, id: id.raw() }
     if std.mem.take(mut e.seats[i].habits) is .Some(mine) { let _ = e.chairs[c].talk.become(who, mine) }
     e.chairs[c].is_free = false
+    // Whoever had it before had other limits.
+    e.chairs[c].ends = 0
+    e.chairs[c].waits = 0
     e.seats[i].chair = .Some(c)
     c
 }
@@ -170,7 +293,8 @@ priv fn Host.free_chair(mut e: Host, w: Front) -> u64 fails { expr.Error } {
             fail x
         }
     }
-    e.chairs.push(Chair { talk, is_free: true, doing: .Nothing, ahead: .None, portals: [], parsing: .None, text: "", must_ask: false, at: 0, all: 0, is_described: false, writer: [], is_hungry: false, copy_cost: 0 })
+    talk.client.keeps_time = true
+    e.chairs.push(Chair { talk, is_free: true, doing: .Nothing, ahead: .None, portals: [], parsing: .None, text: "", must_ask: false, at: 0, all: 0, is_described: false, writer: [], is_hungry: false, copy_cost: 0, asked: 0, waits: 0, ends: 0, limit: 0, block: 0 })
     e.chairs.len() - 1
 }
 
@@ -255,6 +379,7 @@ priv fn Host.note_error(e: Host, w: Front, x: wire.Error) {
 }
 
 priv fn Host.hear(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, m: wire.Message, mut out: std.bytes.Bytes) -> server.Next {
+    e.seats[id.at.to_u64()].is_ready = false
     match m {
         .SslRequest | .GssRequest => {
             wire.push_refusal(mut out)
@@ -339,6 +464,8 @@ priv fn Host.ready(mut e: Host, w: Front, id: server.ConnId, mut out: std.bytes.
         e.stand(w, id, c)
     }
     e.seats[i].flow.ready(mut out, status)
+    e.seats[i].is_ready = true
+    e.seats[i].idle_from = 0
 }
 
 // ---- statements ----
@@ -364,11 +491,11 @@ priv const EPOCH: i64 = 946_684_800_000_000
 
 priv fn Host.begin(mut e: Host, w: Front, c: u64, at: server.Moment) {
     e.chairs[c].is_described = false
-    e.chairs[c].talk.begin(e.chairs[c].at, now_of(at), w.until(at))
+    e.chairs[c].asked = at.clock
+    e.chairs[c].talk.begin(e.chairs[c].at, now_of(at), e.until(c, at))
 }
 
 priv fn now_of(at: server.Moment) -> i64 { at.wall / 1000 - EPOCH }
-priv fn Front.until(w: Front, at: server.Moment) -> u64 { (try at.clock.checked_add(w.longest_read)).ok() ?? std.u64.MAX }
 
 /// A mistake outside of any statement. It fails an open transaction all the same.
 priv fn Host.go_wrong(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, move x: expr.Error, mut out: std.bytes.Bytes) -> server.Next {
@@ -723,7 +850,8 @@ priv fn Host.parse(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, 
         let given: Vec<types.Type> = []
         for t in known { if t is .Some(x) { given.push(x) } }
         e.chairs[c].parsing = .Some((name.clone(), Prepared { text: text.clone(), known: known.clone(), said: run.Promise { params: given, outputs: [], gives_rows: false, now: 0 }, kind }))
-        if all == 1 { e.chairs[c].talk.describe(known, false, now_of(at), w.until(at)) } else { e.keep_prepared(w, id, c, mut out) }
+        e.chairs[c].asked = at.clock
+        if all == 1 { e.chairs[c].talk.describe(known, false, now_of(at), e.until(c, at)) } else { e.keep_prepared(w, id, c, mut out) }
     }
     e.go_on(w, id, c, at, mut out)
 }
@@ -786,7 +914,8 @@ priv fn Host.describe_one(mut e: Host, w: Front, id: server.ConnId, at: server.M
     let _ = e.chairs[c].talk.ask(mut e.plans, found.text, found.known)
     e.chairs[c].doing = .Describe
     if !e.chairs[c].talk.is_busy() {
-        e.chairs[c].talk.describe(found.known, true, now_of(at), w.until(at))
+        e.chairs[c].asked = at.clock
+        e.chairs[c].talk.describe(found.known, true, now_of(at), e.until(c, at))
         e.chairs[c].talk.client.keep_to(found.said)
     }
     e.go_on(w, id, c, at, mut out)
@@ -901,6 +1030,7 @@ priv fn Host.execute(mut e: Host, w: Front, id: server.ConnId, at: server.Moment
         return e.go_wrong(w, id, at, session.refused("55000", "portal \"$name\" cannot be run"), mut out)
     }
     e.chairs[c].doing = .Portal { p, most, given: 0 }
+    e.chairs[c].asked = at.clock
     e.go_on(w, id, c, at, mut out)
 }
 
@@ -947,7 +1077,7 @@ priv fn Host.start_portal(mut e: Host, w: Front, c: u64, p: u64, at: server.Mome
     let from = e.chairs[c].portals[p].from.clone()
     let params = std.mem.take(mut e.chairs[c].portals[p].params)
     let _ = e.chairs[c].talk.ask(mut e.plans, from.text, from.known)
-    if !e.chairs[c].talk.is_busy() { e.chairs[c].talk.execute(from.known, from.said, params, now_of(at), w.until(at)) }
+    if !e.chairs[c].talk.is_busy() { e.chairs[c].talk.execute(from.known, from.said, params, now_of(at), e.until(c, at)) }
 }
 
 /// Starts to read a portal to its end, if there's one that hasn't seen everything yet. What comes next in the same
