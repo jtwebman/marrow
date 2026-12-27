@@ -1,0 +1,243 @@
+/// INSERT, UPDATE and DELETE, checked and ready to run any number of times.
+namespace run
+
+pub struct Insert {
+    pub params: Vec<types.Type>
+    pub warnings: Vec<str>
+    target: Target
+    source: Query
+    /// Which column of the table each output of `source` is for.
+    columns: Vec<u32>
+    /// For columns that get nothing from `source`.
+    defaults: Vec<(u32, expr.Program)>
+    /// It adds to the table that it reads, so it has to read everything first.
+    reads_itself: bool
+}
+
+/// An UPDATE or DELETE.
+pub struct Edit {
+    pub params: Vec<types.Type>
+    pub warnings: Vec<str>
+    pub deletes: bool
+    target: Target
+    pins: Vec<expr.Pin>
+    filter: Option<expr.Program>
+    /// In the table's order of columns.
+    set: Vec<(u32, expr.Program)>
+    /// Rows can get another key, and must not be met again under it.
+    moves: bool
+}
+
+/// A column that a statement names, and where.
+struct Named { column: u32, at: u32 }
+
+fn no_such_column(t: catalog.Table, name: str, position: u32) -> expr.Error {
+    refused_at("42703", "column \"$name\" of relation \"${t.name}\" does not exist", position)
+}
+
+/// The columns an INSERT is for.
+fn insert_columns(ast: sql.Ast, i: sql.Insert, t: catalog.Table) -> Vec<Named> fails { expr.Error } {
+    let out: Vec<Named> = []
+    if i.columns.len == 0 {
+        for c in 0..t.columns.len() { out.push(Named { column: c.to_u32(), at: sql.NOWHERE }) }
+        return out
+    }
+    for k in 0..i.columns.len {
+        let sql.Place.Column { name: text, steps, at } = ast.place(ast.item(i.columns, k)) else { fail unsupported("this INSERT", 0) }
+        let name: str = ast.text(text).to_owned()
+        let .Some(column) = t.column(name) else { fail no_such_column(t, name, ast.position(at)) }
+        if steps.len > 0 { fail unsupported("assigning to a part of a value", ast.position(at)) }
+        for n in out { if n.column == column { fail refused_at("42701", "column \"$name\" specified more than once", ast.position(at)) } }
+        out.push(Named { column, at })
+    }
+    out
+}
+
+/// Where the rows of an INSERT go.
+struct Into {
+    /// Hidden: it's only there for errors that hint at it.
+    table: expr.Table
+    columns: Vec<Named>
+    /// Whether the statement listed them.
+    is_named: bool
+}
+
+/// Refuses a row of values that isn't as long as the list of columns.
+fn check_count(b: expr.Binder, ast: sql.Ast, xs: [expr.Bound], into: Into) fails { expr.Error } {
+    let want = into.columns.len()
+    if xs.len() > want { fail refused_at("42601", "INSERT has more expressions than target columns", b.position(xs[want])) }
+    if into.is_named && xs.len() < want { fail refused_at("42601", "INSERT has more target columns than expressions", ast.position(into.columns[xs.len()].at)) }
+}
+
+fn plan_insert(ast: sql.Ast, i: sql.Insert, target: Shape, source: Option<Shape>, set: Setting) -> Insert fails { expr.Error } {
+    if i.returning.is_some() { fail unsupported("RETURNING", 0) }
+    let into = Into { table: expr.Table { hidden: true, ..target.table.named(.None) }, columns: insert_columns(ast, i, target.table)?, is_named: i.columns.len > 0 }
+    let out = Insert { params: [], warnings: [], target: Target.new(target.table)?, source: Query.empty(), columns: [], defaults: [], reads_itself: false }
+    let .Some(from) = i.source else {
+        out.add_defaults()?
+        out.source.source = .Lists { rows: [[]] }
+        return out.in_one_row()
+    }
+    let s = ast.select(from)
+    if s.body is .Values { rows } && s.order_by.len == 0 && s.limit.is_none() && s.offset.is_none() && s.locks.len == 0 {
+        return plan_insert_values(ast, rows, move out, into, set)?
+    }
+    for c in into.columns { out.columns.push(c.column) }
+    out.source = plan_query(ast, from, source, set, .Some(into))?
+    out.columns.truncate(out.source.values.len())
+    out.add_defaults()?
+    out.params = out.source.params.clone()
+    out.warnings = out.source.warnings.clone()
+    out.reads_itself = source is .Some(t) && t.table.id == target.table.id
+    out
+}
+
+/// Adds the defaults of the columns that get nothing else.
+priv fn Insert.add_defaults(mut i: Insert) fails { expr.Error } {
+    let t = i.target.shape.table
+    for c in 0..t.columns.len() {
+        if i.columns.contains(c.to_u32()) { continue }
+        if t.columns[c].default_program()? is .Some(p) { i.defaults.push((c.to_u32(), p)) }
+    }
+}
+
+/// Postgres works out a single row together with its defaults, in the table's order of columns.
+priv fn Insert.in_one_row(move i: Insert) -> Insert {
+    let .Lists { rows } = i.source.source else { return i }
+    if rows.len() != 1 { return i }
+    let all: Vec<(u32, expr.Program)> = i.defaults.clone()
+    for k in 0..i.columns.len() { all.push((i.columns[k], rows[0][k].clone())) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let list: Vec<expr.Program> = []
+    i.columns.clear()
+    for (column, p) in all {
+        i.columns.push(column)
+        list.push(p.clone())
+    }
+    i.defaults.clear()
+    i.source.source = .Lists { rows: [list] }
+    i
+}
+
+priv fn plan_insert_values(ast: sql.Ast, rows: sql.List<sql.Row>, move out: Insert, into: Into, set: Setting) -> Insert fails { expr.Error } {
+    let t = out.target.shape.table
+    let scope = expr.Scope { tables: [into.table.clone()] }
+    let b = expr.Binder.new(ast, scope, set.params, set.env)
+    // `.None` is DEFAULT.
+    let lists: Vec<Vec<Option<expr.Bound>>> = []
+    for i in 0..rows.len {
+        let items = ast.row(ast.item(rows, i)).items
+        let list: Vec<Option<expr.Bound>> = []
+        let bound: Vec<expr.Bound> = []
+        for j in 0..items.len {
+            let id = ast.item(items, j)
+            let is_default = ast.expr(id) is .Default
+            let x = if is_default { b.null(ast.node(id).at) } else { b.value(id, .Values)? }
+            bound.push(x)
+            list.push(if is_default { .None } else { .Some(x) })
+        }
+        if i > 0 && list.len() != lists[0].len() { fail refused_at("42601", "VALUES lists must all be the same length", ast.position(ast.start(ast.item(items, 0)))) }
+        check_count(b, ast, bound, into)?
+        for j in 0..list.len() { if list[j] is .Some(x) { list[j] = .Some(b.fit(x, t.columns[into.columns[j].column].named(), .Values)?) } }
+        lists.push(list)
+    }
+    let warnings = b.warnings.clone()
+    let tree = (move b).finish()?
+    for j in 0..lists[0].len() { out.columns.push(into.columns[j].column) }
+    let programs: Vec<Vec<expr.Program>> = []
+    for l in lists {
+        let row: Vec<expr.Program> = []
+        for j in 0..l.len() {
+            if l[j] is .Some(x) { row.push(tree.compile(x, .Value)?) } else { row.push(t.columns[out.columns[j]].default_program()? ?? expr.Program.null()) }
+        }
+        programs.push(row)
+    }
+    out.add_defaults()?
+    out.source.source = .Lists { rows: programs }
+    out.params = tree.params.clone()
+    out.warnings = warnings
+    out.in_one_row()
+}
+
+/// The filter of an UPDATE or DELETE.
+priv fn check_filter(mut b: expr.Binder, filter: Option<sql.Id<sql.Expr>>) -> Option<expr.Bound> fails { expr.Error } {
+    if filter is .Some(f) { .Some(b.condition(f, .Where)?) } else { .None }
+}
+
+fn plan_delete(ast: sql.Ast, d: sql.Delete, target: Shape, set: Setting) -> Edit fails { expr.Error } {
+    if d.sources.len > 0 { fail unsupported("USING", ast.position(ast.from(ast.item(d.sources, 0)).at)) }
+    if d.returning.is_some() { fail unsupported("RETURNING", 0) }
+    let scope = expr.Scope { tables: [named(ast, d.table, target)?] }
+    let b = expr.Binder.new(ast, scope, set.params, set.env)
+    let filter = check_filter(mut b, d.filter)?
+    let warnings = b.warnings.clone()
+    let t = (move b).finish()?
+    let out = Edit { params: t.params.clone(), warnings, deletes: true, target: Target.new(target.table)?, pins: [], filter: .None, set: [], moves: false }
+    if filter is .Some(f) {
+        out.filter = .Some(t.compile(f, .Filter)?)
+        out.pins = t.pins(f)?
+    }
+    out
+}
+
+/// `a = 1`, or one column of `(a, b) = (1, 2)`. Without a value it's DEFAULT.
+priv struct Set { name: str, at: u32, steps: bool, value: Option<expr.Bound> }
+
+priv fn check_sets(mut b: expr.Binder, ast: sql.Ast, assigns: sql.List<sql.Assign>) -> Vec<Set> fails { expr.Error } {
+    let out: Vec<Set> = []
+    for i in 0..assigns.len {
+        let a = ast.assign(ast.item(assigns, i))
+        let items: Vec<sql.Id<sql.Expr>> = [a.value]
+        if ast.expr(a.value) is .Row { items: list, .. } && a.is_list {
+            items.clear()
+            for k in 0..list.len { items.push(ast.item(list, k)) }
+        } else if a.is_list {
+            if ast.expr(a.value) is .Scalar { .. } { fail unsupported("subqueries", ast.position(ast.start(a.value))) }
+            fail refused_at("0A000", "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression", ast.position(ast.start(a.value)))
+        }
+        let values: Vec<Option<expr.Bound>> = []
+        for id in items { values.push(if ast.expr(id) is .Default { .None } else { .Some(b.value(id, .Set)?) }) }
+        if values.len() != a.places.len.to_u64() { fail refused_at("42601", "number of columns does not match number of values", ast.position(ast.node(a.value).at)) }
+        for k in 0..a.places.len {
+            let sql.Place.Column { name, steps, at } = ast.place(ast.item(a.places, k)) else { fail unsupported("this UPDATE", 0) }
+            out.push(Set { name: ast.text(name).to_owned(), at, steps: steps.len > 0, value: values[k] })
+        }
+    }
+    out
+}
+
+fn plan_update(ast: sql.Ast, u: sql.Update, target: Shape, set: Setting) -> Edit fails { expr.Error } {
+    if u.sources.len > 0 { fail unsupported("UPDATE .. FROM", ast.position(ast.from(ast.item(u.sources, 0)).at)) }
+    if u.returning.is_some() { fail unsupported("RETURNING", 0) }
+    let table = named(ast, u.table, target)?
+    let alias = if table.alias is .Some(a) { a.clone() } else { table.name.clone() }
+    let scope = expr.Scope { tables: [table] }
+    let b = expr.Binder.new(ast, scope, set.params, set.env)
+    let filter = check_filter(mut b, u.filter)?
+    let sets = check_sets(mut b, ast, u.assigns)?
+    let all: Vec<(u32, Option<expr.Bound>)> = []
+    for x in sets {
+        let .Some(column) = target.table.column(x.name) else {
+            let e = no_such_column(target.table, x.name, ast.position(x.at))
+            if x.steps && x.name == alias { e.hint = "SET target columns cannot be qualified with the relation name." }
+            fail e
+        }
+        if x.steps { fail unsupported("assigning to a part of a value", ast.position(x.at)) }
+        all.push((column, if x.value is .Some(v) { .Some(b.fit(v, target.table.columns[column].named(), .Set)?) } else { .None }))
+    }
+    let warnings = b.warnings.clone()
+    let t = (move b).finish()?
+    let out = Edit { params: t.params.clone(), warnings, deletes: false, target: Target.new(target.table)?, pins: [], filter: .None, set: [], moves: false }
+    all.sort_by { x, y => x.0.cmp(y.0) }
+    for i in 0..all.len() {
+        let (column, value) = all[i]
+        if i > 0 && all[i - 1].0 == column { fail refused("42601", "multiple assignments to same column \"${target.table.columns[column].name}\"") }
+        out.set.push((column, if value is .Some(v) { t.compile(v, .Value)? } else { target.table.columns[column].default_program()? ?? expr.Program.null() }))
+        if target.place_in_key(column).is_some() { out.moves = true }
+    }
+    if filter is .Some(f) {
+        out.filter = .Some(t.compile(f, .Filter)?)
+        out.pins = t.pins(f)?
+    }
+    out
+}

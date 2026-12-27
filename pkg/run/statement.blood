@@ -1,0 +1,134 @@
+/// One statement from its text to its last row.
+namespace run
+
+/// A statement that's checked against the tables as some snapshot shows them.
+pub enum Plan { Query(Query), Insert(Insert), Edit(Edit) }
+
+/// The tables that a statement names, for whoever looks them up.
+pub struct Names {
+    /// The one that's changed.
+    pub target: Option<sql.Id<sql.From>>
+    /// The one that's read.
+    pub source: Option<sql.Id<sql.From>>
+}
+
+/// Refuses what we can't do yet with the statement's tables.
+pub fn names_in(ast: sql.Ast, stmt: sql.Id<sql.Stmt>) -> Names fails { expr.Error } {
+    match ast.stmt(stmt) {
+        .Select { select } => Names { target: .None, source: table_of(ast, select)? }
+        .Insert(i) => Names { target: .Some(i.into), source: if i.source is .Some(select) { table_of(ast, select)? } else { .None } }
+        .Update(u) => Names { target: .Some(u.table), source: .None }
+        .Delete(d) => Names { target: .Some(d.table), source: .None }
+        _ => fail unsupported("this statement", 0)
+    }
+}
+
+/// Call this once the target is known, before the source is looked up: Postgres finds these mistakes first.
+pub fn check_target(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: catalog.Table) fails { expr.Error } {
+    if ast.stmt(stmt) is .Insert(i) { let _ = insert_columns(ast, i, target)? }
+}
+
+/// Checks a statement. `target` and `source` are the tables that `names_in` told about.
+pub fn plan(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: Option<catalog.Table>, source: Option<catalog.Table>, params: expr.Params, env: types.Env) -> Plan fails { expr.Error } {
+    let set = Setting { params: params.clone(), env: env.clone() }
+    let read: Option<Shape> = if source is .Some(t) { .Some(Shape.new(t)?) } else { .None }
+    if ast.stmt(stmt) is .Select { select } { return .Query(plan_query(ast, select, read, set, .None)?) }
+    let .Some(t) = target else { fail unsupported("this statement", 0) }
+    let shape = Shape.new(t)?
+    match ast.stmt(stmt) {
+        .Insert(i) => .Insert(plan_insert(ast, i, shape, read, set)?)
+        .Update(u) => .Edit(plan_update(ast, u, shape, set)?)
+        .Delete(d) => .Edit(plan_delete(ast, d, shape, set)?)
+        _ => fail unsupported("this statement", 0)
+    }
+}
+
+pub fn Plan.params(p: Plan) -> [types.Type] {
+    match p {
+        .Query(q) => q.params
+        .Insert(i) => i.params
+        .Edit(e) => e.params
+    }
+}
+
+pub fn Plan.warnings(p: Plan) -> [str] {
+    match p {
+        .Query(q) => q.warnings
+        .Insert(i) => i.warnings
+        .Edit(e) => e.warnings
+    }
+}
+
+/// The columns of its result, which only a query has.
+pub fn Plan.outputs(p: Plan) -> Vec<Output> { if p is .Query(q) { q.outputs.clone() } else { [] } }
+
+/// A plan at work. Only the one of the three that suits the plan is used.
+pub struct Run { reader: Reader, inserter: Inserter, editor: Editor, x: With, count: u64 }
+
+pub enum Outcome {
+    /// `out` has rows. There may be more.
+    Rows
+    /// `out` may still have the last rows. `count` is how many were read or changed.
+    Done { count: u64 }
+    /// Call `step` again once the reason is gone. Rows that are in `out` are good.
+    Stopped { stop: store.Stop }
+    /// Undo the transaction, at least to before this statement.
+    Refused { error: expr.Error }
+}
+
+pub fn Run.new(p: Plan, move x: With) -> Run fails { expr.Error } {
+    let want = p.params().len()
+    if x.params.len() != want { fail refused("08P01", "the statement needs $want parameters, but got ${x.params.len()}") }
+    let r = Run { reader: Reader.new(), inserter: Inserter.idle(), editor: Editor.idle(), x, count: 0 }
+    match p {
+        .Query(_) => ()
+        .Insert(i) => r.inserter = Inserter.new(i, r.x)
+        .Edit(e) => r.editor = Editor.new(e, r.x)
+    }
+    r
+}
+
+/// Goes on until `out` is full, it's done or it can't. The same plan must be given every time. Only a statement that
+/// changes rows uses the transaction.
+pub fn Run.step(mut r: Run, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, p: Plan, numbers: RowNumbers, mut out: Batch) -> Outcome {
+    let got = try r.attempt(s, mut w, mut t, sight, p, numbers, mut out)
+    if got is .Err(stop) { return if stop is .TooBig { .Refused { error: refused("54000", "a key is too long for an index") } } else { .Stopped { stop } } }
+    (move got).ok() ?? .Stopped { stop: .Again }
+}
+
+priv fn Run.attempt(mut r: Run, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, p: Plan, numbers: RowNumbers, mut out: Batch) -> Outcome fails { store.Stop } {
+    try {
+        if r.go_on(s, mut w, mut t, sight, p, numbers, mut out)? { .Rows } else { .Done { count: r.count } }
+    } catch {
+        expr.Error { code, message, detail, hint, position } => .Refused { error: expr.Error { code, message, detail, hint, position } }
+        e => fail e
+    }
+}
+
+/// True if there may be more rows.
+priv fn Run.go_on(mut r: Run, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, p: Plan, numbers: RowNumbers, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    match p {
+        .Query(q) => {
+            let before = out.rows
+            let more = r.reader.step(s, mut w, store.View { at: sight.at, txn: t.id }, q, r.x, mut out)?
+            r.count += out.rows - before
+            more
+        }
+        .Insert(i) => {
+            r.inserter.step(s, mut w, mut t, sight.at, i, r.x, numbers)?
+            r.count = r.inserter.done
+            false
+        }
+        .Edit(e) => {
+            r.editor.step(s, mut w, mut t, sight, e, r.x)?
+            r.count = r.editor.done
+            false
+        }
+    }
+}
+
+/// Call this in the end, whatever happened, before the transaction is undone.
+pub fn Run.close(mut r: Run, s: store.Store) {
+    r.inserter.close(s)
+    r.editor.close(s)
+}
