@@ -117,8 +117,8 @@ None right now.
 - done when: with the disk full at any write, nothing traps or is lost, reads, commits, rollbacks and deletes still work, a restart works, and changes go on once there's room.
 
 ### S2-9 Backup
-- status: doing
-- note: `backup.blood`, `restore.blood`. `begin_backup` on the writer thread, `backup_some` on a helper until it returns false, `end_backup` from anywhere; `open_store` opens the file. Per megabyte it's 88 to 92% of `cp` from the cache and 120% from disk, on a noisy PC. `BackupNeedsMemory` should become `53200`. R27 has no test that catches it being broken, because the race is too narrow.
+- status: done
+- note: `backup.blood`, `restore.blood`. `begin_backup` on the writer thread, `backup_some` on a helper until it returns false, `end_backup` from anywhere; `open_store` opens the file. Per megabyte it's 88 to 92% of `cp` from the cache and 120% from disk, on a noisy PC. R27 has no test that catches it being broken, because the race is too narrow.
 - deps: S2-7
 - do: hold one checkpoint in place and stream it to a file or pipe while writes carry on, checking each page.
 - done when: backups taken during heavy writes open and match one exact moment, and `docs/speed.md` compares the speed with a plain file copy (goal: 90%).
@@ -153,7 +153,8 @@ None right now.
 - done when: Postgres's syntax errors and positions match for the supported statements, and fuzzing finds no trap.
 
 ### S3-3 Catalog and table changes
-- status: todo
+- status: done
+- note: `pkg/catalog`, on ordinary rows, so table changes roll back and survive crashes like any other. Overlapping transactions agree with a model, and every crash and disk fault while tables are made, emptied and dropped leaves all or nothing. What is still open is S4-1e.
 - deps: S2-7, S3-1b, S3-2
 - do: tables, columns and schemas stored in the database itself; `CREATE TABLE`, `DROP TABLE` and `TRUNCATE` inside transactions.
 - done when: rolling back or crashing during any of them leaves no trace.
@@ -166,7 +167,7 @@ None right now.
 - done when: random expressions give the same values, types, errors and positions as stock Postgres.
 
 ### S3-4 Run queries
-- status: doing
+- status: done
 - note: `pkg/run`, explained in `docs/queries.md`. Make a `Client` for each session, `start` a statement and call `step` until it's done; each reply says what must happen first. 96,000 statements in over 3,000 random scripts, many with three clients at once, gave stock's answers, apart from the differences listed there (`scripts/sql-diff.sh SEED COUNT`). `error_for` turns a stop that can't be helped into an error. Parameters need their types before `step`: working them out first and converting the client's text is up to S3-5 and S4-2.
 - deps: S3-3, S3-4a
 - do: a statement that reads what it changes works out all its new rows first (`docs/storage.md`, Reading). `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, `count`/`sum`/`min`/`max`/`avg`, and transaction commands. Enforce types, not null, primary key, unique and check.
@@ -179,22 +180,22 @@ None right now.
 - done when: a sort ten times bigger than its memory gives the right order at a speed that's in `docs/speed.md`, and a full disk or a crash in the middle leaves no file behind.
 
 ### S3-4e `RETURNING`
-- status: doing
-- note: works, also with `old` and `new`, and with values too long for memory. Seeds 6 and 7 (154,526 statements in 5,073 scripts) found nothing but the two allowed differences added to `scripts/sql_diff.py`. Waits for the full set.
+- status: done
+- note: works, also with `old` and `new`, and with values too long for memory. Seeds 6 and 7 (154,526 statements in 5,073 scripts) found nothing but the two allowed differences added to `scripts/sql_diff.py`.
 - deps: S3-4
 - do: `RETURNING` on `INSERT`, `UPDATE` and `DELETE`. It's in step 6 of the plan, but most ORMs use it for every insert, so do it before testers arrive.
 - done when: `scripts/sql-diff.sh` has it in its random scripts and finds no difference.
 
 ### S3-5 Library and shell
-- status: doing
-- note: `pkg/marrow` (`database.blood`, `connection.blood`), `apps/marrow` and `examples/notes`, explained in `docs/library.md`. The library starts no threads: a caller that must wait does the helpers' turns itself. The shell prints what `psql` prints (`scripts/shell-diff.sh`). Its thread test found that idle workers could hold every block of history and leave the others waiting for ever, so workers share blocks now (`History` lanes). Waits for the full set.
+- status: done
+- note: `pkg/marrow` (`database.blood`, `connection.blood`), `apps/marrow` and `examples/notes`, explained in `docs/library.md`. The library starts no threads: a caller that must wait does the helpers' turns itself. The shell prints what `psql` prints (`scripts/shell-diff.sh`). Its thread test found that idle workers could hold every block of history and leave the others waiting for ever, so workers share blocks now (`History` lanes).
 - deps: S3-4
 - do: the embedded API (`marrow.open`, query, transaction) and the `marrow app.db` shell.
 - done when: a short example program works on Windows and Linux.
 
 ### S3-6 Fast lookups
-- status: doing
-- note: `run.Plans` keeps statements with their plans, and `Client.reuse` uses one if `Store.same_tables` says that no table changed since (`docs/queries.md`). The library keeps 16 for each connection. A lookup by key costs a quarter of the instructions it did. For S4-1: give each loop one `Plans`, and set its size by the memory budget. Waits for the full set.
+- status: done
+- note: `run.Plans` keeps statements with their plans, and `Client.reuse` uses one if `Store.same_tables` says that no table changed since (`docs/queries.md`). The library keeps 16 for each connection. A lookup by key costs a quarter of the instructions it did. For S4-1: give each loop one `Plans`, and set its size by the memory budget.
 - deps: S3-4
 - do: keep plans, and go straight to the row for key lookups.
 - done when: a repeated lookup skips parsing and planning, with instruction counts in `docs/speed.md`.
@@ -222,8 +223,8 @@ None right now.
 - done when: sessions on event loops run random transactions with memory for few pages, none ever blocks a loop, and none waits for ever.
 
 ### S4-1 Simple queries
-- status: doing
-- note: `pkg/front`, explained in `docs/server.md`, on `pkg/session`, which the library uses too. Over 30,000 messages with random SQL gave the same as stock (`scripts/serve-diff.sh SEED COUNT`). The whole server is also tested on a simulated network, with clients that cancel, leave and send garbage. `Host.go_wrong` fails an open transaction for a mistake outside a statement. Waits for the full set.
+- status: done
+- note: `pkg/front`, explained in `docs/server.md`, on `pkg/session`, which the library uses too. Over 30,000 messages with random SQL gave the same as stock (`scripts/serve-diff.sh SEED COUNT`). The whole server is also tested on a simulated network, with clients that cancel, leave and send garbage. `Host.go_wrong` fails an open transaction for a mistake outside a statement.
 - deps: S3-4, S4-0b
 - do: `marrow serve app.db` on 127.0.0.1 only: startup, simple queries, errors, notices and cancel.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
@@ -239,6 +240,12 @@ None right now.
 - deps: S4-1c
 - do: `transaction_timeout` (10 minutes unless set, idle or busy, as `plan.md` promises), `statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout`, with Postgres's errors. Until then only a read with one snapshot ends after 10 minutes, and an idle transaction with changes can hold rows and history for ever.
 - done when: each limit ends exactly what it should, in the simulated network's tests with a test clock.
+
+### S4-1e Gaps in tables and the server
+- status: todo
+- deps: S4-2
+- do: stop cleanly on SIGTERM without FFI, or write down why Blood can't yet. Table and column numbers in `RowDescription`, which some drivers use. `54011` past 1,664 result columns. `23505` instead of `42710` when two transactions make a constraint of the same name. `fillfactor` is taken but does nothing: honour or refuse it. A budget for the catalog's caches, and `LOCK_COST` measured. Threads that change tables under the race detector. Answers of a pipeline sent together at `Sync` or `Flush`, if that measures faster.
+- done when: each is done with a test, or refused with a clear error and listed in `docs/server.md`.
 
 ### S4-1b Many connections
 - status: todo
