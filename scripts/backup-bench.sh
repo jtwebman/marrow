@@ -1,9 +1,9 @@
 #!/bin/bash
 # Compares a backup with `cp` and `sync` of the same database file. Runs inside the Linux box, on a real disk:
-#   DOCKER_ARGS="-v /bench" scripts/linux.sh scripts/backup-bench.sh [ROWS] [MEMORY_MB] [ROUNDS]
+#   DOCKER_ARGS="-v /bench" scripts/linux.sh scripts/backup-bench.sh [ROWS] [MEMORY_MB] [ROUNDS] [warm|forget|busy ..]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-rows=${1:-2000000} memory=${2:-64} rounds=${3:-3}
+rows=${1:-2000000} memory=${2:-64} rounds=${3:-3} parts=${4:-warm forget busy}
 dir=/bench db=/bench/app.db
 blood pkg fetch
 blood build apps/backupbench --release -o /tmp/backupbench
@@ -24,13 +24,17 @@ copy() {
 
 $bench make $db "$memory" "$rows"
 ls -l --block-size=M $dir
-for cache in warm forget; do
+for cache in $parts; do
+  [ "$cache" != busy ] || continue
   echo "== the database file: $cache =="
-  for _ in $(seq "$rounds"); do
-    $cache $db; copy; clean
+  # Take turns at going first.
+  for round in $(seq "$rounds"); do
+    [ $((round % 2)) = 0 ] || { $cache $db; copy; clean; }
     $cache $db; $bench copy $db "$memory" "$rows"; clean
+    [ $((round % 2)) = 1 ] || { $cache $db; copy; clean; }
   done
 done
+[[ " $parts " == *" busy "* ]] || exit 0
 echo "== while another thread changes rows =="
 for _ in $(seq "$rounds"); do clean; warm $db; $bench busy $db "$memory" "$rows"; done
 $bench open $db.backup "$memory" "$rows"
