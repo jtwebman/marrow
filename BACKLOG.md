@@ -174,12 +174,13 @@ None right now.
 ### S4-3 `COPY` and `pgbench`
 - status: todo
 - deps: S4-2
+- do: `COPY` both ways, and `ALTER TABLE .. ADD PRIMARY KEY`, which `pgbench -i` sends and the parser refuses for now.
 - done when: `pgbench -i` and its built-in tests run unchanged.
 
 ### S4-4 Behave when things run low
 - status: todo
 - deps: S4-1, S2-8
-- do: `ALTER TABLE .. ADD PRIMARY KEY`, which `pgbench -i` sends; the 80/85/90/95% steps in `plan.md`, spare admin connections and the `marrow_health` table.
+- do: the 80/85/90/95% steps in `plan.md`, spare admin connections and the `marrow_health` table.
 - done when: floods of connections, tiny memory and a full disk give the right errors, and it recovers by itself.
 
 ### S4-5 Prove ACID on the real server
