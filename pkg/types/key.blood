@@ -1,0 +1,211 @@
+/// Sort keys: bytes whose order is the SQL order, for B+tree keys.
+///
+/// The keys of a multi-column index are its columns' keys one after another. `1.0` and `1.00` have the same key,
+/// and so do `0` and `-0`, because SQL takes them as equal. `push_key_rest` gives the few bytes that tell them
+/// apart, for an index that must return the exact value; a NaN's unused bits aren't kept.
+namespace types
+
+priv const KEY_NULL_FIRST: u8 = 0
+priv const KEY_VALUE: u8 = 1
+priv const KEY_NULL_LAST: u8 = 2
+
+priv const KEY_NEG_INFINITY: u8 = 1
+priv const KEY_NEGATIVE: u8 = 2
+priv const KEY_ZERO: u8 = 3
+priv const KEY_POSITIVE: u8 = 4
+priv const KEY_INFINITY: u8 = 5
+priv const KEY_NAN: u8 = 6
+
+priv const TOP_BIT: u64 = 0x8000_0000_0000_0000
+
+/// Appends a value's sort key.
+pub fn Value.push_key(v: Value, mut out: Vec<u8>, order: SortOrder) {
+    if v is .Null {
+        out.push_byte(if order.nulls_first { KEY_NULL_FIRST } else { KEY_NULL_LAST })
+        return
+    }
+    out.push_byte(KEY_VALUE)
+    let start = out.len()
+    match v {
+        .Null => {}
+        .Bool(b) => out.push_byte(if b { 1 } else { 0 })
+        .Int2(x) => out.push_u16_be(x.to_u16() ^ 0x8000)
+        .Int4(x) => out.push_u32_be(x.to_u32() ^ 0x8000_0000)
+        .Int8(x) | .Timestamp(x) | .Timestamptz(x) => out.push_u64_be(x.to_u64() ^ TOP_BIT)
+        .Float8(x) => out.push_u64_be(float8_key(x))
+        .Numeric(n) => push_numeric_key(mut out, n)
+        .Text(s) => push_text_key(mut out, s)
+        .Uuid(u) => {
+            out.push_u64_be(u.hi)
+            out.push_u64_be(u.lo)
+        }
+    }
+    if order.descending {
+        for i in start..out.len() { out[i] = ~out[i] }
+    }
+}
+
+/// Orders like the number once the sign is turned around. All NaNs become the highest key.
+priv fn float8_key(x: f64) -> u64 {
+    if x.is_nan() { return std.u64.MAX }
+    let bits = if x == 0.0 { 0 } else { x.to_bits() }
+    if bits & TOP_BIT != 0 { ~bits } else { bits | TOP_BIT }
+}
+
+/// The bytes, then 0. Bytes 0 and 1 inside become 1 1 and 1 2, so no key is the start of another.
+priv fn push_text_key(mut out: Vec<u8>, s: [u8]) {
+    for i in 0..s.len() {
+        if s[i] < 2 {
+            out.push_byte(1)
+            out.push_byte(s[i] + 1)
+        } else {
+            out.push_byte(s[i])
+        }
+    }
+    out.push_byte(0)
+}
+
+/// A class, then for ordinary numbers the weight, each digit plus one, and 0, all turned around below zero.
+priv fn push_numeric_key(mut out: Vec<u8>, n: Numeric) {
+    out.push_byte(match n.kind {
+        .NegInf => KEY_NEG_INFINITY
+        .PosInf => KEY_INFINITY
+        .NaN => KEY_NAN
+        .Finite => if n.digits.is_empty() { KEY_ZERO } else if n.neg { KEY_NEGATIVE } else { KEY_POSITIVE }
+    })
+    if n.digits.is_empty() { return }
+    let flip: u16 = if n.neg { 0xffff } else { 0 }
+    out.push_u16_be((n.weight + 32768).to_u16() ^ flip)
+    for i in 0..n.digits.len() { out.push_u16_be((n.digits[i] + 1) ^ flip) }
+    out.push_u16_be(flip)
+}
+
+/// Reads keys back one column at a time.
+pub struct KeyReader {
+    priv bytes: Vec<u8>
+    priv at: u64
+}
+
+pub fn KeyReader.new(move bytes: Vec<u8>) -> KeyReader { KeyReader { bytes, at: 0 } }
+
+pub fn KeyReader.at_end(r: KeyReader) -> bool { r.at >= r.bytes.len() }
+
+priv fn KeyReader.take(mut r: KeyReader, of: Type, count: u64, flip: u64) -> u64 fails { Error } {
+    if r.bytes.len() - r.at < count { fail .Damaged { of } }
+    let x: u64 = 0
+    for _ in 0..count {
+        x = (x << 8) | (r.bytes[r.at].to_u64() ^ flip)
+        r.at += 1
+    }
+    x
+}
+
+/// Reads the next column. Fails on damaged bytes.
+pub fn KeyReader.next(mut r: KeyReader, t: Type, order: SortOrder) -> Value fails { Error } {
+    let marker = r.take(t, 1, 0)?.to_u8()
+    if marker == if order.nulls_first { KEY_NULL_FIRST } else { KEY_NULL_LAST } { return .Null }
+    if marker != KEY_VALUE { fail .Damaged { of: t } }
+    let flip: u64 = if order.descending { 0xff } else { 0 }
+    match t {
+        .Bool => match r.take(t, 1, flip)? {
+            0 => .Bool(false)
+            1 => .Bool(true)
+            _ => fail .Damaged { of: t }
+        }
+        .Int2 => .Int2((r.take(t, 2, flip)? ^ 0x8000).to_i16())
+        .Int4 => .Int4((r.take(t, 4, flip)? ^ 0x8000_0000).to_i32())
+        .Int8 => .Int8((r.take(t, 8, flip)? ^ TOP_BIT).to_i64())
+        .Timestamp => .Timestamp(stored_time((r.take(t, 8, flip)? ^ TOP_BIT).to_i64(), t)?)
+        .Timestamptz => .Timestamptz(stored_time((r.take(t, 8, flip)? ^ TOP_BIT).to_i64(), t)?)
+        .Float8 => {
+            let key = r.take(t, 8, flip)?
+            let x = std.f64.from_bits(if key & TOP_BIT != 0 { key ^ TOP_BIT } else { ~key })
+            if float8_key(x) != key { fail .Damaged { of: t } }
+            .Float8(if x.is_nan() { std.f64.NAN } else { x })
+        }
+        .Uuid => {
+            let hi = r.take(t, 8, flip)?
+            .Uuid(Uuid { hi, lo: r.take(t, 8, flip)? })
+        }
+        .Numeric => .Numeric(r.numeric(flip)?)
+        .Text | .Varchar => {
+            let bytes: Vec<u8> = Vec.new()
+            loop {
+                let b = r.take(t, 1, flip)?.to_u8()
+                if b == 0 { break }
+                if b == 1 {
+                    let escaped = r.take(t, 1, flip)?.to_u8()
+                    if escaped != 1 && escaped != 2 { fail .Damaged { of: t } }
+                    b = escaped - 1
+                }
+                bytes.push_byte(b)
+            }
+            .Text(stored_text(bytes, t)?)
+        }
+    }
+}
+
+priv fn KeyReader.numeric(mut r: KeyReader, flip: u64) -> Numeric fails { Error } {
+    let class = r.take(.Numeric, 1, flip)?.to_u8()
+    match class {
+        KEY_NEG_INFINITY => return Numeric.neg_infinity()
+        KEY_INFINITY => return Numeric.infinity()
+        KEY_NAN => return Numeric.nan()
+        KEY_ZERO => return Numeric.zero()
+        KEY_NEGATIVE | KEY_POSITIVE => {}
+        _ => fail .Damaged { of: .Numeric }
+    }
+    let neg = class == KEY_NEGATIVE
+    let turn = if neg { flip ^ 0xff } else { flip }
+    let weight = r.take(.Numeric, 2, turn)?.to_i64() - 32768
+    let digits: Vec<u16> = Vec.new()
+    loop {
+        let d = r.take(.Numeric, 2, turn)?
+        if d == 0 { break }
+        if d > BASE { fail .Damaged { of: .Numeric } }
+        digits.push((d - 1).to_u16())
+    }
+    let n = Numeric { kind: .Finite, neg, weight, scale: 0, digits }
+    if n.digits.is_empty() { fail .Damaged { of: .Numeric } }
+    n.scale = least_scale(n)
+    if !is_sound(n) { fail .Damaged { of: .Numeric } }
+    n
+}
+
+/// The fewest digits after the point that still show the whole value.
+priv fn least_scale(n: Numeric) -> i64 {
+    if n.digits.is_empty() { return 0 }
+    let (_, zeros) = trim_zeros(n.digits[n.digits.len() - 1].to_u64(), 0)
+    std.num.max(-low_power(n) * DIGIT_LEN - zeros, 0)
+}
+
+/// Whether a decoded number is one this package could have made.
+priv fn is_sound(n: Numeric) -> bool {
+    let len = n.digits.len()
+    if n.scale > MAX_SCALE || n.scale < least_scale(n) { return false }
+    len == 0 || (n.digits[0] != 0 && n.digits[len - 1] != 0)
+}
+
+/// Appends what the key left out: nothing for most values.
+pub fn Value.push_key_rest(v: Value, mut out: Vec<u8>) {
+    match v {
+        .Numeric(n) => if n.scale != least_scale(n) { out.push_u16_le(n.scale.to_u16()) }
+        .Float8(x) => if x == 0.0 && x.to_bits() != 0 { out.push_byte(1) }
+        _ => {}
+    }
+}
+
+/// Puts back what `push_key_rest` saved into a value read from its key.
+pub fn Value.with_key_rest(move v: Value, rest: [u8]) -> Value fails { Error } {
+    if rest.len() == 0 { return v }
+    match v {
+        .Numeric(n) if rest.len() == 2 && n.is_finite() => {
+            let r = n.clone()
+            r.scale = std.bytes.load_u16_le(rest, 0).to_i64()
+            if !is_sound(r) { fail .Damaged { of: .Numeric } }
+            .Numeric(r)
+        }
+        .Float8(x) if rest.len() == 1 && rest[0] == 1 && x == 0.0 => .Float8(-0.0)
+        _ => fail .Damaged { of: v.type_of() ?? .Text }
+    }
+}

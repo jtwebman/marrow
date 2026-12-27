@@ -1,0 +1,107 @@
+/// Postgres's binary wire forms, highest byte first.
+namespace types
+
+
+priv fn read_be(bytes: [u8], from: u64, count: u64) -> u64 fails { Error } {
+    if from > bytes.len() || bytes.len() - from < count { fail .ShortBinary }
+    let x: u64 = 0
+    for i in from..from + count { x = (x << 8) | bytes[i].to_u64() }
+    x
+}
+
+/// Reads one value that takes up all of `bytes`.
+pub fn Value.from_binary(t: Type, bytes: [u8], typmod: i32) -> Value fails { Error } {
+    match t.fixed_size() {
+        .Some(size) => {
+            let first = read_be(bytes, 0, std.num.min(size, 8))?
+            if size == 16 { read_be(bytes, 8, 8)? }
+            if bytes.len() > size { fail .LongBinary }
+            match t {
+                .Bool => .Bool(first != 0)
+                .Int2 => .Int2(first.to_i16())
+                .Int4 => .Int4(first.to_i32())
+                .Int8 => .Int8(first.to_i64())
+                .Float8 => .Float8(std.f64.from_bits(first))
+                .Timestamp => .Timestamp(checked_time(first.to_i64(), typmod)?)
+                .Timestamptz => .Timestamptz(checked_time(first.to_i64(), typmod)?)
+                _ => .Uuid(Uuid { hi: first, lo: read_be(bytes, 8, 8)? })
+            }
+        }
+        .None => match t {
+            .Numeric => .Numeric(numeric_from_binary(bytes, typmod)?)
+            .Varchar => .Text(fit_varchar(text_from_bytes(bytes)?, typmod, false)?)
+            _ => .Text(text_from_bytes(bytes)?)
+        }
+    }
+}
+
+priv fn checked_time(t: i64, typmod: i32) -> i64 fails { Error } {
+    if !is_infinite(t) { check_timestamp(t)? }
+    fit_timestamp(t, typmod)?
+}
+
+/// Appends the binary form. Null adds nothing: the message around it says it's null.
+pub fn Value.push_binary(v: Value, mut out: Vec<u8>) {
+    match v {
+        .Null => {}
+        .Bool(b) => out.push_byte(if b { 1 } else { 0 })
+        .Int2(x) => out.push_u16_be(x.to_u16())
+        .Int4(x) => out.push_u32_be(x.to_u32())
+        .Int8(x) | .Timestamp(x) | .Timestamptz(x) => out.push_u64_be(x.to_u64())
+        .Float8(x) => out.push_u64_be(x.to_bits())
+        .Numeric(n) => push_numeric_binary(mut out, n)
+        .Text(s) => out.push_str(s)
+        .Uuid(u) => {
+            out.push_u64_be(u.hi)
+            out.push_u64_be(u.lo)
+        }
+    }
+}
+
+priv const NEGATIVE: u64 = 0x4000
+priv const NAN_SIGN: u64 = 0xc000
+priv const INFINITY_SIGN: u64 = 0xd000
+priv const NEG_INFINITY_SIGN: u64 = 0xf000
+
+priv fn sign_word(n: Numeric) -> u16 {
+    (match n.kind {
+        .NaN => NAN_SIGN
+        .PosInf => INFINITY_SIGN
+        .NegInf => NEG_INFINITY_SIGN
+        .Finite => if n.neg { NEGATIVE } else { 0 }
+    }).to_u16()
+}
+
+/// Digit count, weight, sign and scale, then the digits, two bytes each.
+priv fn push_numeric_binary(mut out: Vec<u8>, n: Numeric) {
+    out.push_u16_be(n.digits.len().to_u16())
+    out.push_u16_be(n.weight.to_u16())
+    out.push_u16_be(sign_word(n))
+    out.push_u16_be(n.scale.to_u16())
+    for i in 0..n.digits.len() { out.push_u16_be(n.digits[i]) }
+}
+
+priv fn numeric_from_binary(bytes: [u8], typmod: i32) -> Numeric fails { Error } {
+    let count = read_be(bytes, 0, 2)?
+    let weight = read_be(bytes, 2, 2)?.to_i16().to_i64()
+    let sign = read_be(bytes, 4, 2)?
+    let kind: Kind = match sign {
+        0 | 0x4000 => .Finite
+        0xc000 => .NaN
+        0xd000 => .PosInf
+        0xf000 => .NegInf
+        _ => fail .NumericPart { part: "sign" }
+    }
+    let scale = read_be(bytes, 6, 2)?.to_i64()
+    if scale > MAX_SCALE { fail .NumericPart { part: "scale" } }
+    let digits: Vec<u16> = Vec.with_capacity(std.num.min(count, bytes.len() / 2))
+    for i in 0..count {
+        let d = read_be(bytes, 8 + i * 2, 2)?
+        if d >= BASE { fail .NumericPart { part: "digit" } }
+        digits.push(d.to_u16())
+    }
+    if bytes.len() > 8 + count * 2 { fail .LongBinary }
+    if !(kind is .Finite) { return special(kind).with_typmod(typmod)? }
+    // Digits past the scale are dropped, not rounded.
+    within_limits(cut(normal(sign == NEGATIVE, weight, scale, move digits), scale, false).with_typmod(typmod)?)?
+}
