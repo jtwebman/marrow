@@ -382,6 +382,13 @@ Before step 5, because everything should work before we test connections and spe
 - do: Sequences with all their options and functions. Numbers aren't taken back, and never come twice, also after a crash.
 - done when: a crash at every write never lets a number that was handed out come again.
 
+### S6-8b UUIDs
+- status: todo
+- deps: S4-3f
+- note: the user's call (2026-12-27), see `plan.md`.
+- do: stock's functions: `uuidv7()` with its shift, `uuidv4()`, `gen_random_uuid()`, `uuid_extract_version` and `uuid_extract_timestamp`. Those of version 7 made by one server never go backwards, also when the clock does.
+- done when: many threads never get the same one twice, each thread's go up, and the functions match stock.
+
 ### S6-9 Views
 - status: todo
 - deps: S6-3
@@ -424,6 +431,13 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S4-3c, S6-3, S6-9
 - do: What `psql`'s `\d` family, `pg_dump`, Prisma, SQLAlchemy, Django and Drizzle ask for. `EXPLAIN` shows our own plans.
 - done when: each of those runs its own checks or migrations against Marrow.
+
+### S6-14b `ltree`: paths in a tree
+- status: todo
+- deps: S6-4, S4-3g
+- note: the user's wish (2026-12-27); they wrote "ptree", read as `ltree`.
+- do: `ltree`, `lquery` and `ltxtquery` as in Postgres's own extension, with their operators and functions, and `create extension ltree` accepted. A plain index finds all below a path by its start; decide whether `lquery` needs one of its own.
+- done when: random paths and queries give the same as stock with the extension.
 
 ### S6-15 Search by words, with BM25
 - status: todo

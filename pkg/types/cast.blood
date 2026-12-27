@@ -14,10 +14,14 @@ pub enum CastContext {
 /// The cast from one type to another, or `.None` when there isn't one.
 pub fn cast_context(from: Type, to: Type) -> Option<CastContext> {
     if from == to { return .Some(.Implicit) }
-    let from_text = from.is_text()
-    if to.is_text() { return .Some(if from_text { .Implicit } else { .Assignment }) }
-    if from_text { return .Some(.Explicit) }
+    if to is .Name && from.is_text() || to is .Text && from is .Name | .Char { return .Some(.Implicit) }
+    if to is .Char && from.is_text() { return .Some(.Assignment) }
+    if is_string(to) { return .Some(if from.is_text() { .Implicit } else { .Assignment }) }
+    if is_string(from) { return .Some(.Explicit) }
     match (from, to) {
+        (.Char, .Int4) | (.Int4, .Char) => .Some(.Explicit)
+        (.Int2 | .Int4 | .Int8, .Oid) => .Some(.Implicit)
+        (.Oid, .Int4 | .Int8) => .Some(.Assignment)
         (.Bool, .Int4) | (.Int4, .Bool) => .Some(.Explicit)
         (.Timestamp, .Timestamptz) => .Some(.Implicit)
         (.Timestamptz, .Timestamp) => .Some(.Assignment)
@@ -26,6 +30,13 @@ pub fn cast_context(from: Type, to: Type) -> Option<CastContext> {
             _ => .None
         }
     }
+}
+
+/// Whether the cast goes by the text, because Postgres has no function for it.
+pub fn goes_by_text(from: Type, to: Type) -> bool {
+    if from == to || !(is_string(from) || is_string(to)) { return false }
+    let (other, is_from) = if from.is_text() { (to, false) } else if to.is_text() { (from, true) } else { return true }
+    !(other.is_text() || other is .Name | .Char || (is_from && other is .Bool))
 }
 
 /// Casts a value. `explicit` is a cast written in SQL, which cuts text to a `varchar(n)` instead of refusing it.
@@ -38,18 +49,30 @@ pub fn Value.cast(move v: Value, to: Type, typmod: i32, explicit: bool, env: Env
         (.Text(s) | .Bpchar(s), .Bpchar) => .Bpchar(fit_char(s.clone(), typmod, explicit)?)
         (.Bpchar(s), .Text) => .Text(s[..trimmed_len(s)].clone())
         (.Bpchar(s), .Varchar) => .Text(fit_varchar(s[..trimmed_len(s)].clone(), typmod, explicit)?)
-        (.Text(s) | .Bpchar(s), _) => Value.parse(to, s, typmod, env)?
+        (.Bpchar(s), .Name) => .Name(clip_name(s[..trimmed_len(s)].clone()))
+        (.Name(s), .Name) => .Name(s.clone())
+        (.Name(s), .Text) => .Text(s.clone())
+        (.Name(s), .Varchar) => .Text(fit_varchar(s.clone(), typmod, explicit)?)
+        (.Name(s), .Bpchar) => .Bpchar(fit_char(s.clone(), typmod, explicit)?)
+        (.Text(s) | .Bpchar(s) | .Name(s), _) => Value.parse(to, s, typmod, env)?
         (.Bool(b), .Text | .Varchar | .Bpchar) => Value.Text(if b { "true" } else { "false" }).cast(to, typmod, explicit, env)?
         (_, .Text) => .Text(v.to_text(env))
+        (_, .Name) => .Name(clip_name(v.to_text(env)))
         (_, .Varchar) => .Text(fit_varchar(v.to_text(env), typmod, explicit)?)
         (_, .Bpchar) => .Bpchar(fit_char(v.to_text(env), typmod, explicit)?)
         (.Bool(b), .Int4) => .Int4(if b { 1 } else { 0 })
         (.Int4(x), .Bool) => .Bool(x != 0)
+        (.Char(c), .Int4) => .Int4(c.to_i8().to_i32())
+        (.Int4(x), .Char) => if x < -128 || x > 127 { fail .Range { of: to } } else { .Char(x.to_u8()) }
+        (.Int8(x), .Oid) => if x < 0 || x > std.u32.MAX.to_i64() { fail .Range { of: to } } else { .Oid(x.to_u32()) }
+        (.Int2(_) | .Int4(_), .Oid) => .Oid(as_i64(v).to_u32())
+        (.Oid(x), .Int4) => .Int4(x.to_i32())
+        (.Oid(x), .Int8) => .Int8(x.to_i64())
         (.Timestamp(t), .Timestamptz) => .Timestamptz(fit_timestamp(add_zone(t, env.zone)?, typmod)?)
         (.Timestamptz(t), .Timestamp) => .Timestamp(fit_timestamp(drop_zone(t, env.zone)?, typmod)?)
         (.Timestamp(t), .Timestamp) => .Timestamp(fit_timestamp(t, typmod)?)
         (.Timestamptz(t), .Timestamptz) => .Timestamptz(fit_timestamp(t, typmod)?)
-        (.Float8(x), .Int2 | .Int4 | .Int8) => float8_to_int(x, to)?
+        (.Float8(_) | .Float4(_), .Int2 | .Int4 | .Int8) => float8_to_int(as_float8(v)?, to)?
         (.Numeric(n), .Int2 | .Int4 | .Int8) => {
             if !n.is_finite() { fail .NotFinite { nan: n.is_nan(), to } }
             let .Some(x) = numeric_to_i64(n) else { fail .Range { of: to } }
@@ -57,6 +80,9 @@ pub fn Value.cast(move v: Value, to: Type, typmod: i32, explicit: bool, env: Env
         }
         (_, .Int2 | .Int4 | .Int8) => int_value(to, as_i64(v))?
         (_, .Float8) => .Float8(as_float8(v)?)
+        (.Float8(x), .Float4) => .Float4(float8_to_float4(x)?)
+        (.Numeric(n), .Float4) => .Float4(parse_float4(n.to_text())?)
+        (.Int2(_) | .Int4(_) | .Int8(_), .Float4) => .Float4(as_i64(v).to_f32())
         (_, .Numeric) => .Numeric(as_numeric(v).with_typmod(typmod)?)
         _ => v.clone()
     }
@@ -75,7 +101,8 @@ priv fn as_i64(v: Value) -> i64 {
 priv fn as_numeric(v: Value) -> Numeric {
     match v {
         .Numeric(n) => n.clone()
-        .Float8(x) => float8_to_numeric(x)
+        .Float8(x) => float8_to_numeric(x, 15)
+        .Float4(x) => float8_to_numeric(x.to_f64(), 6)
         _ => Numeric.from_i64(as_i64(v))
     }
 }
@@ -83,6 +110,7 @@ priv fn as_numeric(v: Value) -> Numeric {
 priv fn as_float8(v: Value) -> f64 fails { Error } {
     match v {
         .Float8(x) => x
+        .Float4(x) => x.to_f64()
         .Numeric(n) => numeric_to_float8(n)?
         _ => as_i64(v).to_f64()
     }
