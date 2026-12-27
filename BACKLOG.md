@@ -69,7 +69,8 @@ None right now.
 - done when: damaged pages and headers are always reported and never trusted, and opening random bytes never traps (fuzzed).
 
 ### S2-5a Inside a tree page
-- status: doing
+- status: done
+- note: `node.blood`, in namespace `store.node`. After `Full`, split with the same key and value, then repeat on whichever page `holds` the key: it always fits. Lookups on an 8 KB page take 38 to 51 ns on Linux in memory, 19 to 44% faster than a plain layout. At 8 KB the longest key is 1,014 bytes, where Postgres allows about 2,700: count that when choosing the page size. Leaves filled in key order are left full, so measure rows that grow later.
 - deps: S2-2
 - do: `pkg/store/node.blood`, on plain bytes with no files: sorted cells with fences, search, insert, replace, delete, split, merge and a full check of a page's structure.
 - done when: long random runs match a simple in-memory model, and no page bytes can make it trap (fuzzed).
@@ -121,7 +122,8 @@ None right now.
 - done when: random rows survive a round trip, and damaged rows are reported and never trap.
 
 ### S3-2 SQL parser
-- status: doing
+- status: done
+- note: `pkg/sql`: `parse`, `shape`, `Ast`. 6,120 queries and 6.7 million altered ones showed no difference from stock in what we support; the rest gets `0A000` naming the feature (`scripts/sql_stock.sh`). For S3-6: two queries with the same shape key can still differ in tree, so read the comment on `Shape`.
 - deps: S0-1
 - do: lexer and parser for the step 3 statements, using Ferrogres's as the reference. Literals keep their position so S3-6 can swap them out.
 - done when: Postgres's syntax errors and positions match for the supported statements, and fuzzing finds no trap.
@@ -177,7 +179,7 @@ None right now.
 ### S4-4 Behave when things run low
 - status: todo
 - deps: S4-1, S2-8
-- do: the 80/85/90/95% steps in `plan.md`, spare admin connections and the `marrow_health` table.
+- do: `ALTER TABLE .. ADD PRIMARY KEY`, which `pgbench -i` sends; the 80/85/90/95% steps in `plan.md`, spare admin connections and the `marrow_health` table.
 - done when: floods of connections, tiny memory and a full disk give the right errors, and it recovers by itself.
 
 ### S4-5 Prove ACID on the real server
