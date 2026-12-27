@@ -4,8 +4,8 @@ What's done and what's next. How to work through it: `AGENTS.md`. Why we're doin
 Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
 
 ## Current state (2026-12-27)
-- Nothing is built yet beyond a throwaway speed test that compiles but has never produced a result.
-- Next: S0-1.
+- The workspace builds and tests on Windows and Linux, but every package is a stub.
+- Next: S1-1.
 
 ## Questions for the user
 None right now.
@@ -13,7 +13,8 @@ None right now.
 ## Step 0: set up
 
 ### S0-1 Project skeleton
-- status: todo
+- status: done
+- note: `scripts/check.sh` (Windows or Linux) and `scripts/linux.sh [command..]` (same inside `marrow-dev`, on a copy) both pass. The program's namespace is `marrow_app`, because `marrow` is the library.
 - deps: none
 - do: Git, the MIT license and the GitHub repo are already set up. Add `workspace.blood` pinned to 0.0.25 with packages `pkg/store` (caps `.Fs`), `pkg/sql` (no caps), `pkg/wire` (no caps), `pkg/marrow` (the engine and public library) and `apps/marrow` (command line and server). Add `scripts/check.sh` (check, lint, test) and `scripts/linux.sh` (the same inside `marrow-dev`).
 - done when: both scripts pass with one small test in each package.
