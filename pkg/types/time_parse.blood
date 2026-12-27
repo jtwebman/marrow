@@ -1,0 +1,658 @@
+/// Reads dates and times in the many forms Postgres takes. Follows PostgreSQL's input rules; see NOTICE.
+namespace types
+
+/// Which of `1/2/2020`'s numbers is the month.
+@derive(Copy, Eq)
+pub enum DateOrder { Mdy, Dmy, Ymd }
+
+/// What timestamps need from the session.
+pub struct Env {
+    /// The transaction's start, as a timestamptz: what 'now' and 'today' mean.
+    pub now: i64
+    pub zone: Zone
+    pub order: DateOrder
+}
+
+pub fn Env.new(now: i64, move zone: Zone) -> Env { Env { now, zone, order: .Mdy } }
+
+priv enum TimeError { Format, Field, MonthDay, Offset, UnknownZone(str), UnsupportedZone(str) }
+
+@derive(Copy, Eq)
+priv enum FieldKind { Number, Word, Date, Time, Zone, Signed }
+
+priv struct Field { kind: FieldKind, text: str }
+
+@derive(Copy)
+priv enum Word {
+    Skip, Month(i32), Weekday, Am, Pm, Ad, Bc
+    Epoch, Infinity, MinusInfinity, Now, Today, Tomorrow, Yesterday, Midnight
+    Julian, Unit, TimeMark, Summer
+}
+
+/// What the input has given so far. Giving anything twice is an error.
+priv const YEAR: u32 = 1
+priv const MONTH: u32 = 2
+priv const DAY: u32 = 4
+priv const DATE: u32 = 7
+priv const TIME: u32 = 8
+priv const ZONE: u32 = 16
+priv const SUMMER: u32 = 32
+priv const SUMMER_MARK: u32 = 64
+priv const DAY_OF_YEAR: u32 = 128
+priv const HALF_DAY: u32 = 256
+priv const ERA: u32 = 512
+priv const WEEKDAY: u32 = 1024
+priv const MOVING_ZONE: u32 = 2048
+
+priv const MAX_FIELDS: u64 = 25
+priv const MAX_LETTERS: u64 = 153
+
+priv const MONTHS: [str; 12] = [
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november",
+    "december",
+]
+
+priv fn find_word(w: str) -> Option<Word> {
+    for i in 0..MONTHS.len() {
+        if w == MONTHS[i] || (w.len() == 3 && has_word(MONTHS[i], 0, w)) || (w == "sept" && i == 8) {
+            return .Some(.Month((i + 1).to_i32()))
+        }
+    }
+    .Some(match w {
+        "at" | "on" => .Skip
+        "sun" | "sunday" | "mon" | "monday" | "tue" | "tues" | "tuesday" | "wed" | "weds" | "wednesday" => .Weekday
+        "thu" | "thur" | "thurs" | "thursday" | "fri" | "friday" | "sat" | "saturday" => .Weekday
+        "am" => .Am
+        "pm" => .Pm
+        "ad" => .Ad
+        "bc" => .Bc
+        "epoch" => .Epoch
+        "infinity" | "+infinity" => .Infinity
+        "-infinity" => .MinusInfinity
+        "now" => .Now
+        "today" => .Today
+        "tomorrow" => .Tomorrow
+        "yesterday" => .Yesterday
+        "allballs" => .Midnight
+        "j" | "jd" | "julian" => .Julian
+        "d" | "dow" | "doy" | "h" | "isodow" | "isoyear" | "m" | "mm" | "s" | "y" => .Unit
+        "t" => .TimeMark
+        "dst" => .Summer
+        _ => return .None
+    })
+}
+
+// ---- splitting into fields ----
+
+priv struct Splitter { s: str, i: u64, used: u64, text: str }
+
+@inline
+priv fn Splitter.next(p: Splitter) -> u8 { at(p.s, p.i) }
+
+/// Moves one byte, lower-cased, into the field.
+priv fn Splitter.take(mut p: Splitter) fails { TimeError } {
+    if p.used + p.text.len() + 1 >= MAX_LETTERS { fail .Format }
+    // Fields only ever take ASCII.
+    p.text.push_byte(lower(p.next()) & 127)
+    p.i += 1
+}
+
+priv fn Splitter.take_digits(mut p: Splitter) fails { TimeError } { while is_digit(p.next()) { p.take()? } }
+priv fn Splitter.take_letters(mut p: Splitter) fails { TimeError } { while is_letter(p.next()) { p.take()? } }
+
+priv fn is_date_mark(c: u8) -> bool { c == '-' || c == '/' || c == '.' }
+
+priv fn is_word_mark(c: u8) -> bool { is_date_mark(c) || c == '+' || c == '_' || c == ':' }
+
+priv fn split_fields(s: str) -> Vec<Field> fails { TimeError } {
+    let p = Splitter { s: s.clone(), i: 0, used: 0, text: "" }
+    let fields: Vec<Field> = Vec.new()
+    while p.i < s.len() {
+        let c = p.next()
+        if is_blank(c) {
+            p.i += 1
+            continue
+        }
+        if fields.len() >= MAX_FIELDS { fail .Format }
+        let kind = if is_digit(c) {
+            split_number(mut p)?
+        } else if c == '.' {
+            p.take()?
+            p.take_digits()?
+            FieldKind.Number
+        } else if is_letter(c) {
+            split_word(mut p)?
+        } else if c == '+' || c == '-' {
+            p.take()?
+            p.i = skip_blanks(s, p.i)
+            if is_digit(p.next()) {
+                while is_digit(p.next()) || p.next() == ':' || p.next() == '.' || p.next() == '-' { p.take()? }
+                FieldKind.Zone
+            } else if is_letter(p.next()) {
+                p.take_letters()?
+                FieldKind.Signed
+            } else {
+                fail .Format
+            }
+        } else if c > ' ' && c < 127 {
+            // Other punctuation is ignored.
+            p.i += 1
+            continue
+        } else {
+            fail .Format
+        }
+        p.used += p.text.len() + 1
+        fields.push(Field { kind, text: p.text.clone() })
+        p.text = ""
+    }
+    fields
+}
+
+priv fn split_number(mut p: Splitter) -> FieldKind fails { TimeError } {
+    p.take_digits()?
+    let mark = p.next()
+    if mark == ':' {
+        while is_digit(p.next()) || p.next() == ':' || p.next() == '.' { p.take()? }
+        return .Time
+    }
+    if !is_date_mark(mark) { return .Number }
+    p.take()?
+    if !is_digit(p.next()) {
+        while is_digit(p.next()) || is_letter(p.next()) || p.next() == mark { p.take()? }
+        return .Date
+    }
+    p.take_digits()?
+    if p.next() != mark { return if mark == '.' { .Number } else { .Date } }
+    while is_digit(p.next()) || p.next() == mark { p.take()? }
+    .Date
+}
+
+priv fn split_word(mut p: Splitter) -> FieldKind fails { TimeError } {
+    p.take_letters()?
+    let c = p.next()
+    if !is_date_mark(c) && !((c == '+' || is_digit(c)) && find_word(p.text) is .None) { return .Word }
+    p.take()?
+    while is_word_mark(p.next()) || is_digit(p.next()) || is_letter(p.next()) { p.take()? }
+    .Date
+}
+
+// ---- numbers inside fields ----
+
+/// A signed whole number at `from` and where it ends, or `from` when there is none. `fits` is false when it's
+/// too big for 32 bits; the value then wraps as in C.
+@derive(Copy)
+priv struct Int { value: i32, end: u64, fits: bool }
+
+priv fn read_int(s: str, from: u64) -> Int {
+    let neg = at(s, from) == '-'
+    let i = if neg || at(s, from) == '+' { from + 1 } else { from }
+    if !is_digit(at(s, i)) { return Int { value: 0, end: from, fits: true } }
+    let value: i64 = 0
+    while is_digit(at(s, i)) {
+        let d = (at(s, i) - '0').to_i64()
+        value = value.saturating_mul(10).saturating_add(if neg { -d } else { d })
+        i += 1
+    }
+    Int { value: value.to_i32(), end: i, fits: value == value.to_i32().to_i64() }
+}
+
+/// The digits in `from..to` as C's `atoi` reads them.
+priv fn plain_int(s: str, from: u64, to: u64) -> i32 { read_int(s[from..to].clone(), 0).value }
+
+/// `.123` as a fraction of one, from `from` to the end.
+priv fn read_fraction(s: str, from: u64) -> f64 fails { TimeError } {
+    if from + 1 == s.len() { return 0.0 }
+    for i in from + 1..s.len() {
+        if !is_digit(at(s, i)) { fail .Format }
+    }
+    try { std.num.parse_f64_bytes(std.bytes.of_str(s)[from..s.len()])? } catch { std.Malformed { .. } => fail .Format }
+}
+
+priv fn read_micros(s: str, from: u64) -> i32 fails { TimeError } {
+    (read_fraction(s, from)? * 1_000_000.0).round_ties_even().to_i32()
+}
+
+// ---- meaning ----
+
+priv enum ZoneSource {
+    Session
+    /// Seconds ahead of UTC.
+    Fixed(i64)
+    Named(Zone)
+    /// Known to Postgres, but we don't have its rules.
+    Missing(str)
+}
+
+priv struct Reader {
+    order: DateOrder
+    m: Moment
+    day_of_year: i32
+    given: u32
+    short_year: bool
+    /// The month came as a word.
+    named_month: bool
+    /// The unit word waiting for its number.
+    label: Option<Word>
+    julian: bool
+    before_christ: bool
+    afternoon: Option<bool>
+    zone: ZoneSource
+    east: i64
+    /// Set by 'epoch' and the infinities.
+    fixed: Option<i64>
+}
+
+/// Reads a timestamp. `zoned` is false for the type without a time zone, which checks a zone and ignores it.
+priv fn parse_timestamp(text: str, env: Env, zoned: bool) -> i64 fails { Error } {
+    let of = if zoned { Type.Timestamptz } else { Type.Timestamp }
+    try { read_timestamp(split_fields(text)?, env, zoned)? } catch {
+        TimeError.Format => fail .BadText { of, text: text.clone() }
+        TimeError.Field => fail .TimeField { text: text.clone(), order_hint: false }
+        TimeError.MonthDay => fail .TimeField { text: text.clone(), order_hint: true }
+        TimeError.Offset => fail .ZoneOffset { text: text.clone() }
+        TimeError.UnknownZone(name) => fail .UnknownZone { name }
+        TimeError.UnsupportedZone(name) => fail .UnsupportedZone { name }
+        Error.Range { .. } => fail .TextRange { of, text: text.clone() }
+        _ => ?
+    }
+}
+
+priv fn read_timestamp(fields: Vec<Field>, env: Env, zoned: bool) -> i64 fails { TimeError, Error } {
+    let r = Reader {
+        order: env.order, m: with_clock(0, 0, 0, 0), day_of_year: 0, given: 0, short_year: false, named_month: false
+        label: .None, julian: false, before_christ: false, afternoon: .None, zone: .Session, east: 0, fixed: .None
+    }
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let given = match f.kind {
+            .Date => r.date_field(f.text)?
+            .Time => r.time_field(f.text)?
+            .Zone => {
+                r.east = read_offset(f.text, 0)?
+                r.zone = .Fixed(r.east)
+                ZONE
+            }
+            .Number => r.number_field(f.text)?
+            .Word | .Signed => match r.word_field(f.text, env)? {
+                .Some(g) => g
+                .None => continue
+            }
+        }
+        if given & r.given != 0 { fail .Format }
+        r.given = r.given | given
+    }
+    if r.label is .Some(_) { fail .Format }
+    if r.fixed is .Some(t) { return t }
+    r.check_date()?
+    if r.afternoon is .Some(pm) {
+        if r.m.hour > 12 { fail .Field }
+        if r.m.hour == 12 { r.m.hour = 0 }
+        if pm { r.m.hour += 12 }
+    }
+    if r.given & DATE != DATE { fail .Format }
+    let summer_mark = r.given & SUMMER_MARK != 0
+    let east = match r.zone {
+        .Fixed(_) => r.east
+        .Session => if summer_mark { fail .Format } else { offset_for(env.zone, r.m) }
+        .Named(z) => if summer_mark { fail .Format } else { offset_for(z, r.m) }
+        .Missing(name) => {
+            if summer_mark { fail .Format }
+            if zoned { fail TimeError.UnsupportedZone(name.clone()) }
+            0
+        }
+    }
+    to_timestamp(r.m, if zoned { east } else { 0 })?
+}
+
+/// A field with `-`, `/` or `.` in it: a date, or a time with a zone, or a zone's name.
+priv fn Reader.date_field(mut r: Reader, s: str) -> u32 fails { TimeError } {
+    if r.label is .Some(.Julian) {
+        let day = read_int(s, 0)
+        if !day.fits || day.value < 0 { fail .Field }
+        r.set_julian(day.value)
+        r.east = read_offset(s, day.end)?
+        r.zone = .Fixed(r.east)
+        r.label = .None
+        return DATE | TIME | ZONE
+    }
+    if r.label is .None && r.given & (MONTH | DAY) != MONTH | DAY { return r.date_parts(s)? }
+    if !is_digit(at(s, 0)) && r.label is .None {
+        r.zone = named_zone(s, true)?
+        return ZONE
+    }
+    r.expect_time()?
+    if r.given & TIME != 0 { fail .Format }
+    let i: u64 = 0
+    while i < s.len() && at(s, i) != '-' { i += 1 }
+    if i == s.len() { fail .Format }
+    r.east = read_offset(s, i)?
+    r.zone = .Fixed(r.east)
+    r.run_together(s[0..i].clone(), r.given)? | ZONE
+}
+
+/// Uses up a waiting `t`; any other label is an error.
+priv fn Reader.expect_time(mut r: Reader) fails { TimeError } {
+    match r.label {
+        .None => {}
+        .Some(.TimeMark) => r.label = .None
+        _ => fail .Format
+    }
+}
+
+priv fn Reader.set_julian(mut r: Reader, day: i32) {
+    let (year, month, day_of_month) = date_of(day)
+    r.m = Moment { year, month, day: day_of_month, ..r.m }
+    r.julian = true
+}
+
+priv fn Reader.time_field(mut r: Reader, s: str) -> u32 fails { TimeError } {
+    r.expect_time()?
+    let first = read_int(s, 0)
+    if !first.fits && at(s, first.end) != ':' { fail .Format }
+    let second = read_int(s, first.end + 1)
+    if !second.fits { fail .Field }
+    let (hour, minute, seconds, micros): (i32, i32, i32, i32) = if second.end == s.len() {
+        (first.value, second.value, 0, 0)
+    } else if at(s, second.end) == '.' {
+        // Two numbers with a fraction are minutes and seconds.
+        (0, first.value, second.value, read_micros(s, second.end)?)
+    } else {
+        let third = read_int(s, second.end + 1)
+        if !third.fits { fail .Field }
+        if third.end != s.len() && at(s, third.end) != '.' { fail .Format }
+        (first.value, second.value, third.value, if third.end == s.len() { 0 } else { read_micros(s, third.end)? })
+    }
+    if !first.fits || hour < 0 || minute < 0 || minute > 59 || seconds < 0 || seconds > 60 { fail .Field }
+    if ((hour.to_i64() * 60 + minute.to_i64()) * 60 + seconds.to_i64()) * USECS_PER_SEC + micros.to_i64() > USECS_PER_DAY {
+        fail .Field
+    }
+    r.m = Moment { hour, minute, second: seconds, micros, ..r.m }
+    TIME
+}
+
+priv fn Reader.number_field(mut r: Reader, s: str) -> u32 fails { TimeError } {
+    if r.label is .Some(label) {
+        let n = read_int(s, 0)
+        if !n.fits { fail .Field }
+        if n.end != s.len() && at(s, n.end) != '.' { fail .Format }
+        r.label = .None
+        match label {
+            .Julian => {
+                if n.value < 0 { fail .Field }
+                r.set_julian(n.value)
+                if n.end == s.len() { return DATE }
+                let micros = (read_fraction(s, n.end)? * USECS_PER_DAY.to_f64()).to_i64()
+                r.m = with_clock(r.m.year, r.m.month, r.m.day, micros)
+                return DATE | TIME
+            }
+            .TimeMark => {
+                let given = r.run_together(s, r.given | DATE)?
+                return if given == TIME { TIME } else { fail .Format }
+            }
+            _ => fail .Format
+        }
+    }
+    let dot: Option<u64> = .None
+    for i in 0..s.len() {
+        if at(s, i) == '.' { dot = .Some(i); break }
+    }
+    if dot is .Some(_) && r.given & DATE == 0 { return r.date_parts(s)? }
+    if (dot ?? 0) > 2 || (s.len() >= 6 && (r.given & DATE == 0 || r.given & TIME == 0)) {
+        return r.run_together(s, r.given)?
+    }
+    r.date_number(s, r.given)?
+}
+
+/// Splits `15/jan/2020` and gives each part its meaning.
+priv fn Reader.date_parts(mut r: Reader, s: str) -> u32 fails { TimeError } {
+    let parts: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < s.len() && parts.len() < MAX_FIELDS {
+        while i < s.len() && !is_digit(at(s, i)) && !is_letter(at(s, i)) { i += 1 }
+        if i >= s.len() { fail .Format }
+        let start = i
+        if is_digit(at(s, i)) {
+            while is_digit(at(s, i)) { i += 1 }
+        } else {
+            while is_letter(at(s, i)) { i += 1 }
+        }
+        parts.push(s[start..i].clone())
+        i += 1
+    }
+    let before = r.given
+    let seen = r.given
+    // Months in words come first, so they settle what the numbers mean.
+    let named = r.named_month
+    r.named_month = false
+    for k in 0..parts.len() {
+        if !is_letter(at(parts[k], 0)) { continue }
+        match find_word(parts[k]) {
+            .Some(.Skip) => {}
+            .Some(.Month(month)) => {
+                if seen & MONTH != 0 { fail .Format }
+                r.m.month = month
+                r.named_month = true
+                seen = seen | MONTH
+            }
+            _ => fail .Format
+        }
+    }
+    for k in 0..parts.len() {
+        if is_letter(at(parts[k], 0)) {
+            // Postgres then trips over a skipped "at" or "on" it meets as a number.
+            if find_word(parts[k]) is .Some(.Skip) { fail .Format }
+            continue
+        }
+        let given = r.date_number(parts[k], seen)?
+        if seen & given != 0 { fail .Format }
+        seen = seen | given
+    }
+    r.named_month = named
+    if seen & ~(DAY_OF_YEAR | ZONE) != DATE { fail .Format }
+    seen & ~before
+}
+
+/// Gives a number the next meaning still open in the date.
+priv fn Reader.date_number(mut r: Reader, s: str, seen: u32) -> u32 fails { TimeError } {
+    let n = read_int(s, 0)
+    if !n.fits { fail .Field }
+    if n.end == 0 { fail .Format }
+    if at(s, n.end) == '.' {
+        if n.end > 2 { return r.run_together(s, seen | DATE)? }
+        r.m.micros = read_micros(s, n.end)?
+    } else if n.end != s.len() {
+        fail .Format
+    }
+    if s.len() == 3 && seen & DATE == YEAR && n.value >= 1 && n.value <= 366 {
+        r.day_of_year = n.value
+        return DAY_OF_YEAR | MONTH | DAY
+    }
+    let meaning = match seen & DATE {
+        0 => if s.len() >= 3 || r.order is .Ymd { YEAR } else if r.order is .Dmy { DAY } else { MONTH }
+        1 | 4 => MONTH
+        2 => if r.named_month && (s.len() >= 3 || r.order is .Ymd) { YEAR } else { DAY }
+        3 => {
+            if r.named_month && s.len() >= 3 && r.short_year {
+                // `01-jan-1999`: what looked like a year was the day.
+                r.m.day = r.m.year
+                r.m.year = n.value
+                r.short_year = false
+                return DAY
+            }
+            DAY
+        }
+        6 => YEAR
+        7 => return r.run_together(s, seen)?
+        _ => fail .Format
+    }
+    match meaning {
+        1 => {
+            r.m.year = n.value
+            r.short_year = s.len() <= 2
+        }
+        2 => r.m.month = n.value
+        _ => r.m.day = n.value
+    }
+    meaning
+}
+
+/// Digits without separators: `20200131`, `200131`, `040506` or `040506.789`.
+priv fn Reader.run_together(mut r: Reader, s: str, seen: u32) -> u32 fails { TimeError } {
+    let end: u64 = 0
+    while is_digit(at(s, end)) { end += 1 }
+    for i in end..s.len() {
+        if !is_digit(at(s, i)) && at(s, i) != '.' { fail .Format }
+    }
+    if end < s.len() {
+        r.m.micros = read_micros(s, end)?
+    } else if seen & DATE != DATE && end >= 6 {
+        r.m.day = plain_int(s, end - 2, end)
+        r.m.month = plain_int(s, end - 4, end - 2)
+        r.m.year = plain_int(s, 0, end - 4)
+        if end == 6 { r.short_year = true }
+        return DATE
+    }
+    if seen & TIME != 0 || (end != 6 && end != 4) { fail .Format }
+    r.m.hour = plain_int(s, 0, 2)
+    r.m.minute = plain_int(s, 2, 4)
+    r.m.second = if end == 6 { plain_int(s, 4, 6) } else { 0 }
+    TIME
+}
+
+/// `+05`, `-0830` or `+5:30:15` in seconds ahead of UTC.
+priv fn read_offset(s: str, from: u64) -> i64 fails { TimeError } {
+    let sign = at(s, from)
+    if sign != '+' && sign != '-' { fail .Format }
+    let hours = read_int(s, from + 1)
+    if !hours.fits { fail .Offset }
+    let (hour, minute, second, end): (i32, i32, i32, u64) = if at(s, hours.end) == ':' {
+        let minutes = read_int(s, hours.end + 1)
+        if !minutes.fits { fail .Offset }
+        if at(s, minutes.end) == ':' {
+            let seconds = read_int(s, minutes.end + 1)
+            if !seconds.fits { fail .Offset }
+            (hours.value, minutes.value, seconds.value, seconds.end)
+        } else {
+            (hours.value, minutes.value, 0, minutes.end)
+        }
+    } else if hours.end == s.len() && s.len() - from > 3 {
+        (hours.value / 100, hours.value % 100, 0, hours.end)
+    } else {
+        (hours.value, 0, 0, hours.end)
+    }
+    if hour < 0 || hour > 15 || minute < 0 || minute > 59 || second < 0 || second > 59 { fail .Offset }
+    if end != s.len() { fail .Format }
+    let east = ((hour * 60 + minute) * 60 + second).to_i64()
+    if sign == '-' { -east } else { east }
+}
+
+/// The zone a word names. `alone` is false when another reading is still possible, which changes the error.
+priv fn named_zone(s: str, sure: bool) -> ZoneSource fails { TimeError } {
+    try { .Named(find_zone(s)?) } catch {
+        Error.UnsupportedZone { name } => .Missing(name)
+        _ => if sure { fail .UnknownZone(s.clone()) } else { fail .Format }
+    }
+}
+
+/// Takes a word's meaning. `.None` for one that means nothing.
+priv fn Reader.word_field(mut r: Reader, s: str, env: Env) -> Option<u32> fails { TimeError } {
+    if abbreviation(s, env.zone) is .Some((east, summer)) {
+        r.east = east
+        r.zone = .Fixed(east)
+        return .Some(if summer { SUMMER | ZONE } else { ZONE })
+    }
+    if listed(DYNAMIC_ABBREVIATIONS, s) {
+        r.zone = .Missing(s.clone())
+        return .Some(MOVING_ZONE | ZONE)
+    }
+    let word = match find_word(s) {
+        .Some(w) => w
+        .None => {
+            r.zone = named_zone(s, false)?
+            return .Some(ZONE)
+        }
+    }
+    .Some(match word {
+        .Skip => return .None
+        .Now => {
+            r.east = offset_at(env.zone, env.now)
+            r.zone = .Fixed(r.east)
+            r.m = to_moment(env.now, r.east)
+            DATE | TIME | ZONE
+        }
+        .Today | .Tomorrow | .Yesterday => {
+            let now = to_moment(env.now, offset_at(env.zone, env.now))
+            let step = match word { .Today => 0, .Tomorrow => 1, _ => -1 }
+            let (year, month, day) = date_of(day_number(now.year, now.month, now.day) + step)
+            r.m = Moment { year, month, day, ..r.m }
+            DATE
+        }
+        .Midnight => {
+            r.m = Moment { hour: 0, minute: 0, second: 0, ..r.m }
+            r.east = 0
+            r.zone = .Fixed(0)
+            TIME | ZONE
+        }
+        .Epoch => { r.fixed = .Some(-EPOCH_GAP * USECS_PER_SEC); DATE | TIME | ZONE }
+        .Infinity => { r.fixed = .Some(PLUS_INFINITY); DATE | TIME | ZONE }
+        .MinusInfinity => { r.fixed = .Some(MINUS_INFINITY); DATE | TIME | ZONE }
+        .Month(month) => {
+            // `15 jan`: the number before it was the day.
+            let swap = r.given & (MONTH | DAY) == MONTH && !r.named_month && r.m.month >= 1 && r.m.month <= 31
+            if swap { r.m.day = r.m.month }
+            r.named_month = true
+            r.m.month = month
+            if swap { DAY } else { MONTH }
+        }
+        .Summer => {
+            r.east += HOUR
+            SUMMER_MARK | SUMMER
+        }
+        .Am => { r.afternoon = .Some(false); HALF_DAY }
+        .Pm => { r.afternoon = .Some(true); HALF_DAY }
+        .Ad => { r.before_christ = false; ERA }
+        .Bc => { r.before_christ = true; ERA }
+        .Weekday => WEEKDAY
+        .Julian | .Unit => {
+            if r.label is .Some(_) { fail .Format }
+            r.label = .Some(word)
+            0
+        }
+        .TimeMark => {
+            if r.given & DATE != DATE || r.label is .Some(_) { fail .Format }
+            r.label = .Some(word)
+            0
+        }
+    })
+}
+
+/// A fixed abbreviation: the session zone's own first, then Postgres's default set.
+priv fn abbreviation(s: str, zone: Zone) -> Option<(i64, bool)> {
+    if own_abbreviation(zone, s) is .Some(found) { return .Some(found) }
+    for (name, east, summer) in ABBREVIATIONS {
+        if name == s { return .Some((east.to_i64(), summer)) }
+    }
+    .None
+}
+
+priv fn Reader.check_date(mut r: Reader) fails { TimeError } {
+    if r.given & YEAR != 0 && !r.julian {
+        if r.before_christ {
+            if r.m.year <= 0 { fail .Field }
+            r.m.year = 1 - r.m.year
+        } else if r.short_year {
+            if r.m.year < 0 { fail .Field }
+            if r.m.year < 70 { r.m.year += 2000 } else if r.m.year < 100 { r.m.year += 1900 }
+        } else if r.m.year <= 0 {
+            fail .Field
+        }
+    }
+    if r.given & DAY_OF_YEAR != 0 {
+        let first = day_number(r.m.year, 1, 1)
+        let (year, month, day) = date_of(first.wrapping_add(r.day_of_year - 1))
+        r.m = Moment { year, month, day, ..r.m }
+    }
+    if r.given & MONTH != 0 && (r.m.month < 1 || r.m.month > 12) { fail .MonthDay }
+    if r.given & DAY != 0 && (r.m.day < 1 || r.m.day > 31) { fail .MonthDay }
+    if r.given & DATE == DATE && r.m.day > month_days(r.m.year, r.m.month) { fail .Field }
+}
