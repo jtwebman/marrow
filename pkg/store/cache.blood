@@ -38,6 +38,8 @@ pub linear struct Cache {
     priv hand: std.sync.Atomic<u64>
     /// The first frames take only map pages, so writing out changed pages always has room to work.
     priv for_map: u64
+    /// How many ordinary pages have changes that aren't on disk.
+    priv changed: std.sync.Atomic<u64>
     priv page_size: u64
 }
 
@@ -58,6 +60,9 @@ pub enum Claim {
 @derive(Copy)
 pub struct Copied { pub frame: u64, pub page: u64, pub lsn: u64, pub freed: bool }
 
+/// Frames that changed pages never fill, whatever the size of the cache.
+priv const CLEAN_FRAMES: u64 = 16
+
 /// What a frame costs besides its page: its lock, its details and its place in the table.
 priv const FRAME_EXTRA: u64 = 256
 
@@ -75,11 +80,11 @@ pub fn Cache.new(frames: u64, for_map: u64, page_size: u64) -> Cache requires fr
     }
     let table = Vec.new_linear<std.sync.Mutex<Map<u64, u64>>>()
     for _ in 0..SHARDS { table.push_linear(std.sync.Mutex.new<Map<u64, u64>>(Map.with_capacity<u64, u64>(frames / SHARDS + 1))) }
-    Cache { frames: move all, table: move table, hand: std.sync.Atomic.new<u64>(0), for_map, page_size }
+    Cache { frames: move all, table: move table, hand: std.sync.Atomic.new<u64>(0), for_map, changed: std.sync.Atomic.new<u64>(0), page_size }
 }
 
 pub fn Cache.free(move c: Cache) {
-    let Cache { frames, table, hand: _, for_map: _, page_size: _ } = move c
+    let Cache { frames, table, hand: _, for_map: _, changed: _, page_size: _ } = move c
     std.Vec.drain_with(move frames) { move f =>
         let Frame { used: _, body } = move f
         let _ = std.sync.Mutex.into_inner(move body)
@@ -118,15 +123,27 @@ pub fn Cache.touch(c: Cache, at: u64) {
 
 /// Marks the page as changed. Call it under the page's lock, before the change's log record enters the log (R17),
 /// with the end of the log as it was then.
-pub fn Body.will_change(mut b: Body, log_end: u64) {
-    if b.changed_from.is_none() { b.changed_from = .Some(log_end) }
+pub fn Cache.will_change(c: Cache, mut b: Body, log_end: u64) {
+    if b.changed_from.is_none() {
+        b.changed_from = .Some(log_end)
+        if !is_map_page(b.page) { let _ = c.changed.fetch_add(1, .Relaxed) }
+    }
     if b.writing && b.changed_again.is_none() { b.changed_again = .Some(log_end) }
 }
 
+/// Whether so much of memory holds changes that no clean page may be changed until some are written out. Without this
+/// limit, a step that needs a few pages at once could find room for only one, and push it out again to read the next.
+pub fn Cache.is_crowded(c: Cache) -> bool {
+    let frames = c.frames.len() - c.for_map
+    c.changed.load(.Relaxed) >= frames - std.num.max(CLEAN_FRAMES, frames / 4)
+}
+
+pub fn Body.is_changed(b: Body) -> bool { b.changed_from.is_some() }
+
 /// Frees the page, under its lock. Its number may be used again only once the writer has cleared its place in the
 /// page map. `lsn` is the change that freed it.
-pub fn Body.free(mut b: Body, lsn: u64, log_end: u64) requires b.state is .Ready {
-    b.will_change(log_end)
+pub fn Cache.free_page(c: Cache, mut b: Body, lsn: u64, log_end: u64) requires b.state is .Ready {
+    c.will_change(mut b, log_end)
     b.lsn = lsn
     b.state = .Freed
 }
@@ -188,8 +205,9 @@ pub fn Cache.fill_freed(c: Cache, frame: u64, page: u64, lsn: u64, log_end: u64)
     frames[frame].body.with { mut b =>
         assert b.page == page && b.state is .Reading
         b.lsn = lsn
-        b.changed_from = .Some(log_end)
+        b.changed_from = .None
         b.changed_again = .None
+        c.will_change(mut b, log_end)
         b.state = .Freed
     }
 }
@@ -198,14 +216,18 @@ pub fn Cache.fill_freed(c: Cache, frame: u64, page: u64, lsn: u64, log_end: u64)
 pub fn Cache.fill(c: Cache, frame: u64, page: u64, bytes: [u8], lsn: u64, changed: Option<u64>) requires bytes.len() == c.page_size {
     let frames: [Frame] = c.frames.view_linear()
     frames[frame].used.store(1, .Relaxed)
-    frames[frame].body.with { mut b =>
-        assert b.page == page && b.state is .Reading
-        b.bytes.copy_from_slice(0, bytes, 0, bytes.len())
-        b.lsn = lsn
-        b.changed_from = changed
-        b.changed_again = .None
-        b.state = .Ready
-    }
+    frames[frame].body.with { mut b => c.fill_body(mut b, page, bytes, lsn, changed) }
+}
+
+/// `Cache.fill` for a caller that holds the frame's lock.
+pub fn Cache.fill_body(c: Cache, mut b: Body, page: u64, bytes: [u8], lsn: u64, changed: Option<u64>) {
+    assert b.page == page && b.state is .Reading
+    b.bytes.copy_from_slice(0, bytes, 0, bytes.len())
+    b.lsn = lsn
+    b.changed_from = .None
+    b.changed_again = .None
+    if changed is .Some(log_end) { c.will_change(mut b, log_end) }
+    b.state = .Ready
 }
 
 /// Reading failed after `.Read`, so the next one to need the page may try again.
@@ -244,6 +266,7 @@ pub fn Cache.wrote(c: Cache, copy: Copied) {
         b.writing = false
         b.changed_from = b.changed_again
         b.changed_again = .None
+        if b.changed_from.is_none() && !is_map_page(b.page) { let _ = c.changed.fetch_sub(1, .Relaxed) }
         if copy.freed {
             table[shard_of(b.page)].with { mut t => let _ = t.remove(b.page) }
             b.page = NO_PAGE

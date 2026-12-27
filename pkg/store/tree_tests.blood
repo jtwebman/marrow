@@ -1,0 +1,274 @@
+namespace store
+
+priv const TREE_PATH: str = "app.db"
+
+/// Does what a stopped step waits for, as the helper threads would.
+priv fn settle(s: Store, mut pw: PageWriter, stop: Stop) needs { std.sys.Fs } fails { Error, Stop } {
+    let next = stop
+    loop {
+        match next {
+            .Read { page, from } => match s.fetch(page, from)? { .Some(again) => next = again, .None => return }
+            .Memory => {
+                let _ = s.write_some(mut pw, std.u64.MAX)?
+                return
+            }
+            .Again => return
+            .TooBig | .Damaged { .. } => fail next
+        }
+    }
+}
+
+priv fn do_insert(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, key: [u8], value: node.Value) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.insert(mut w, t, key, value) { .Ok(x) => return x, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+priv fn do_replace(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, key: [u8], value: node.Value) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.replace(mut w, t, key, value) { .Ok(x) => return x, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+priv fn do_remove(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, key: [u8]) -> Removed needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.remove(mut w, t, key) { .Ok(x) => return x, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+priv fn do_tidy(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, key: [u8]) needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.tidy(mut w, t, key) { .Ok(_) => return, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+/// The value, or `.None` if the key isn't there.
+priv fn do_get(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error, Stop } {
+    let into: Vec<u8> = [1, 2, 3]
+    loop {
+        match try s.get(mut w, t, key, mut into) {
+            .Ok(.Here) => return .Some(into)
+            .Ok(_) => return .None
+            .Err(stop) => settle(s, mut pw, stop)?
+        }
+    }
+}
+
+/// Everything in a range, `most` rows at a time.
+priv fn do_scan(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, mut range: Range, most: u64, limit: u64) -> Vec<Pair> needs { std.sys.Fs } fails { Error, Stop } {
+    let out: Vec<Pair> = []
+    let rows = Rows.new()
+    while out.len() < limit {
+        match try s.scan(mut w, t, mut range, mut rows, most) {
+            .Ok(false) => break
+            .Ok(true) => {
+                assert rows.len() > 0 && rows.len() <= most
+                for i in 0..rows.len() {
+                    let .Here(bytes) = rows.value(i) else { assert false; continue }
+                    out.push(Pair { key: rows.key(i).to_vec(), value: bytes.to_vec() })
+                }
+            }
+            .Err(stop) => settle(s, mut pw, stop)?
+        }
+    }
+    out
+}
+
+priv fn page_copy(s: Store, mut pw: PageWriter, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let out: Vec<u8> = []
+    loop {
+        let at = s.pager.cache.seek(page, NO_PAGE)
+        if at == NO_PAGE { settle(s, mut pw, .Read { page, from: NO_PAGE })? } else {
+            frames[at].body.with { mut b => if b.has_page(page) { out = b.bytes.clone() } }
+            if out.len() > 0 { return out }
+        }
+    }
+}
+
+priv struct Walked { pages: Set<u64>, rows: u64, height: u8 }
+
+/// Checks every page of a tree, and that each one's fences are exactly what its parent says.
+priv fn walk(s: Store, mut pw: PageWriter, t: Tree) -> Walked needs { std.sys.Fs } fails { Error, Stop } {
+    let root = page_copy(s, mut pw, t.root)?
+    let out = Walked { pages: Set.new<u64>(), rows: 0, height: level_in(root) + 1 }
+    walk_page(s, mut pw, t, t.root, level_in(root), [], .None, mut out)?
+    out
+}
+
+priv fn walk_page(s: Store, mut pw: PageWriter, t: Tree, page: u64, level: u8, lower: [u8], upper: Option<Vec<u8>>, mut out: Walked)
+    needs { std.sys.Fs } fails { Error, Stop } {
+    let bytes = page_copy(s, mut pw, page)?
+    assert out.pages.insert(page)
+    assert (try node.check_node(bytes)).is_ok()
+    assert level_in(bytes) == level && std.bytes.load_u32_le(bytes, 32) == t.id
+    let n = node.Node.open(bytes) catch { _ => fail .Damaged { tree: t.id, page } }
+    assert n.is_leaf() == (level == 0)
+    assert std.bytes.eq(n.lower(), lower)
+    assert (n.upper().map { move k => k.to_vec() }) == upper
+    if level == 0 {
+        out.rows += n.count()
+        return
+    }
+    let from = lower.to_vec()
+    for i in 0..=n.count() {
+        let to: Option<Vec<u8>> = upper.clone()
+        if i < n.count() { to = .Some((n.key(i) catch { _ => fail .Damaged { tree: t.id, page } }).to_vec()) }
+        let child = n.child(i) catch { _ => fail .Damaged { tree: t.id, page } }
+        walk_page(s, mut pw, t, child, level - 1, from, to, mut out)?
+        from = to ?? []
+    }
+}
+
+@derive(Eq, Show)
+priv struct Pair { key: Vec<u8>, value: Vec<u8> }
+
+/// The first pair whose key isn't below `key`.
+priv fn place_of(pairs: Vec<Pair>, key: [u8]) -> u64 { pairs.view_of().partition_point { p => std.bytes.cmp(p.key, key) is .Less } }
+
+priv fn is_there(pairs: Vec<Pair>, key: [u8]) -> bool {
+    let i = place_of(pairs, key)
+    i < pairs.len() && std.bytes.eq(pairs[i].key, key)
+}
+
+@derive(Copy, Eq, Show)
+priv enum KeyKind { Counting, Scattered, Text, Longest, Mixed }
+
+priv fn random_key(mut r: std.rand.Rng, kind: KeyKind, page_size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match kind {
+        .Counting => out.push_u64_be(r.below(6000))
+        .Scattered => out.push_u64_be(std.hash.mix64(r.below(6000)))
+        .Text => {
+            out.push_str("tenant/")
+            for _ in 0..r.below(12) { out.push([0u8, 48, 49, 255][r.below(4)]) }
+        }
+        .Longest => {
+            let differs = r.below(node.max_key(page_size))
+            for i in 0..node.max_key(page_size) { out.push(if i == differs { r.below(256).to_u8() } else { 120 }) }
+            if r.below(3) == 0 { out.truncate(r.below(node.max_key(page_size) + 1)) }
+        }
+        .Mixed => return random_key(mut r, [KeyKind.Counting, .Scattered, .Text, .Longest][r.below(4)], page_size)
+    }
+    out
+}
+
+priv fn random_value(mut r: std.rand.Rng, key: [u8], page_size: u64) -> Vec<u8> {
+    let most = node.max_cell(page_size) - 10 - key.len()
+    let len = match r.below(8) { 0 => 0, 1 => most, 2 => r.below(most + 1), _ => r.below(60) }
+    Vec.filled<u8>(len, r.below(256).to_u8())
+}
+
+/// What a random run is doing: grow, stay, or shrink.
+priv fn some_steps(s: Store, mut ws: Vec<Worker>, mut pw: PageWriter, t: Tree, mut pairs: Vec<Pair>, mut r: std.rand.Rng, steps: u64)
+    needs { std.sys.Fs } fails { Error, Stop } {
+    let size = s.page_size()
+    let kind = [KeyKind.Counting, .Scattered, .Text, .Longest, .Mixed][r.below(5)]
+    let grow = [70u64, 45, 10][r.below(3)]
+    for _ in 0..steps {
+        let at = r.below(ws.len())
+        let w = std.mem.replace(mut ws[at], Worker.new(size, 1))
+        let key = random_key(mut r, kind, size)
+        if pairs.len() > 0 && r.below(100) >= grow { key = pairs[r.below(pairs.len())].key.clone() }
+        let there = is_there(pairs, key)
+        let i = place_of(pairs, key)
+        let pick = r.below(100)
+        if pick < grow {
+            let value = random_value(mut r, key, size)
+            assert do_insert(s, mut w, mut pw, t, key, .Here(value))? != there
+            if !there { assert (try pairs.insert(i, Pair { key, value })).is_ok() }
+        } else if pick < 80 {
+            let how = do_remove(s, mut w, mut pw, t, key)?
+            assert (how is .Missing) != there
+            if there { assert (try pairs.remove(i)).is_ok() }
+            if how is .Sparse { do_tidy(s, mut w, mut pw, t, key)? }
+        } else if pick < 90 {
+            let value = random_value(mut r, key, size)
+            assert do_replace(s, mut w, mut pw, t, key, .Here(value))? == there
+            if there { pairs[i].value = value }
+        } else if pick < 98 {
+            let want: Option<Vec<u8>> = .None
+            if there { want = .Some(pairs[i].value.clone()) }
+            assert do_get(s, mut w, mut pw, t, key)? == want
+        } else { scan_matches(s, mut w, mut pw, t, pairs, mut r, kind)? }
+        ws[at] = w
+    }
+}
+
+priv fn scan_matches(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, pairs: Vec<Pair>, mut r: std.rand.Rng, kind: KeyKind) needs { std.sys.Fs } fails { Error, Stop } {
+    let from = if r.below(4) == 0 { [] } else { random_key(mut r, kind, s.page_size()) }
+    let to: Option<Vec<u8>> = .None
+    let first = place_of(pairs, from)
+    let end = pairs.len()
+    if r.below(4) > 0 {
+        let key = random_key(mut r, kind, s.page_size())
+        end = place_of(pairs, key)
+        to = .Some(key)
+    }
+    let order = [Order.Up, .Down][r.below(2)]
+    let range = Range { from, to: to.clone(), order, done: false }
+    if to is .Some(key) { range = Range.new(range.from, .Some(key.view_of()), order) }
+    let limit = 1 + r.below(300)
+    let most = 1 + r.below(40)
+    let got = do_scan(s, mut w, mut pw, t, mut range, most, limit)?
+    let count = if end > first { end - first } else { 0 }
+    assert got.len() >= std.num.min(count, limit) && got.len() <= count
+    for i in 0..got.len() { assert got[i] == pairs[if order is .Up { first + i } else { end - 1 - i }] }
+}
+
+priv fn all_pairs(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, order: Order) -> Vec<Pair> needs { std.sys.Fs } fails { Error, Stop } {
+    let range = Range.new([], .None, order)
+    do_scan(s, mut w, mut pw, t, mut range, 1000, std.u64.MAX)?
+}
+
+/// Everything in the tree is right, and no page is lost: each number in use is in the tree.
+priv fn audit_tree(s: Store, mut pw: PageWriter, t: Tree, pairs: Vec<Pair>) -> Walked needs { std.sys.Fs } fails { Error, Stop } {
+    let w = Worker.new(s.page_size(), 3)
+    assert all_pairs(s, mut w, mut pw, t, .Up)? == pairs
+    let back = all_pairs(s, mut w, mut pw, t, .Down)?
+    back.reverse()
+    assert back == pairs
+    let _ = s.write_some(mut pw, std.u64.MAX)?
+    let walked = walk(s, mut pw, t)?
+    assert walked.rows == pairs.len()
+    assert walked.pages.len() == s.pages()
+    walked
+}
+
+priv fn save(s: Store, mut pw: PageWriter) needs { std.sys.Fs } fails { Error } {
+    loop {
+        match try s.checkpoint(mut pw, Header { replay_from: s.log_end() + 1, ..pw.header() }) {
+            .Ok(_) => return
+            .Err(.Busy) => ()
+            .Err(e) => fail e
+        }
+    }
+}
+
+priv struct Session { tree: Tree, pairs: Vec<Pair>, end: u64 }
+
+priv fn tree_session(mut m: Session, mut r: std.rand.Rng, rounds: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenPager { pager, writer: pw, header: _, pages } = open_pager(open_file(TREE_PATH)?, MIN_FRAMES)?
+    let s = Store.new(move pager, pages, m.end)
+    defer s.close()
+    let ws: Vec<Worker> = []
+    for _ in 0..3 { ws.push(Worker.new(s.page_size(), 1 + r.below(20))) }
+    let _ = audit_tree(s, mut pw, m.tree, m.pairs)?
+    for _ in 0..rounds {
+        let steps = r.below(1500)
+        some_steps(s, mut ws, mut pw, m.tree, mut m.pairs, mut r, steps)?
+        let _ = audit_tree(s, mut pw, m.tree, m.pairs)?
+    }
+    save(s, mut pw)?
+    m.end = s.log_end()
+}
+
+priv fn first_tree(page_size: u64) -> Tree needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenPager { pager, writer: pw, header: _, pages } = open_pager(create_file(TREE_PATH, NewFile { page_size, database: 99 })?, MIN_FRAMES)?
+    let s = Store.new(move pager, pages, 0)
+    defer s.close()
+    let t = s.create_tree(7)?
+    save(s, mut pw)?
+    t
+}
+
+test "a tree bigger than memory matches a sorted list through changes, scans and restarts" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        let m = Session { tree: first_tree([4096u64, 4096, 8192][r.below(3)])?, pairs: [], end: 100 }
+        for rounds in 1u64..=4 { tree_session(mut m, mut r, rounds)? }
+        tree_session(mut m, mut r, 0)?
+    }
+}

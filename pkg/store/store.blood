@@ -1,0 +1,146 @@
+namespace store
+
+/// Why a step wasn't done. It changed nothing, so once the reason is gone, do it again.
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    /// `page` must be read from disk first, by `Store.fetch` on a helper thread. `from` is the page that led to it.
+    Read { page: u64, from: u64 }
+    /// No memory is free until changed pages are written.
+    Memory
+    /// Other threads kept getting in the way.
+    Again
+    /// The key, or a row with this key, is longer than a page may take.
+    TooBig
+    /// The page's contents can't be right, though its checksum was.
+    Damaged { tree: u32, page: u64 }
+}
+
+/// A database's trees and their pages. Every thread shares it.
+///
+/// Lock order: tree pages from the top down and left to right, then a frame being filled, then a shard of the cache's
+/// table. `numbers` is never held while asking for anything else.
+pub linear struct Store {
+    pub pager: Pager
+    priv numbers: std.sync.Mutex<Numbers>
+    /// Counts changes, as the log's end will.
+    priv end: std.sync.Atomic<u64>
+}
+
+/// A new page's number, and the frame kept for it. Pass it to `use_page` or `give_back`.
+@derive(Copy)
+pub struct NewPage { page: u64, frame: u64 }
+
+pub fn Store.new(move pager: Pager, move pages: Bits, end: u64) -> Store {
+    Store { pager: move pager, numbers: std.sync.Mutex.new<Numbers>(Numbers.new(pages)), end: std.sync.Atomic.new<u64>(end) }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { pager, numbers, end: _ } = move s
+    let _ = std.sync.Mutex.into_inner(move numbers)
+    pager.close()
+}
+
+pub fn Store.page_size(s: Store) -> u64 { s.pager.file.page_size }
+
+/// Where the log ends now.
+pub fn Store.log_end(s: Store) -> u64 { s.end.load(.Acquire) }
+
+/// How many page numbers are in use.
+pub fn Store.pages(s: Store) -> u64 { s.numbers.with { mut n => n.count() } }
+
+/// Logs a change to pages whose locks the caller holds, and returns its LSN.
+pub fn Store.record(s: Store) -> u64 { s.end.fetch_add(1, .AcqRel) + 1 }
+
+/// A number and a frame for a page that a change is about to add.
+pub fn Store.reserve(s: Store) -> NewPage fails { Stop } {
+    if s.pager.cache.is_crowded() { fail .Memory }
+    let page = s.numbers.with { mut n => n.reserve() }
+    match s.pager.cache.claim(page) {
+        .Read { frame } => NewPage { page, frame }
+        .Full => {
+            s.numbers.with { mut n => n.give_back(page) }
+            fail .Memory
+        }
+        // Someone with an old copy of a branch is looking for the page that last had this number.
+        .BeingRead | .Here | .Freed => {
+            s.numbers.with { mut n => n.give_back(page) }
+            fail .Again
+        }
+    }
+}
+
+pub fn Store.give_back(s: Store, new: NewPage) {
+    s.pager.cache.give_up(new.frame, new.page)
+    s.numbers.with { mut n => n.give_back(new.page) }
+}
+
+/// Logs a change that adds a page, fills the page's frame and returns the LSN. `end` is where the log ended just before.
+///
+/// Every page of a change stays locked while its record enters the log, the new one too: a checkpoint that starts right
+/// after the record must find all of them changed (R17). For the same reason the number counts as used before that.
+pub fn Store.record_new(s: Store, new: NewPage, bytes: [u8], end: u64) -> u64 {
+    s.numbers.with { mut n => n.keep(new.page) }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let lsn = frames[new.frame].body.with { mut b =>
+        s.pager.cache.fill_body(mut b, new.page, bytes, 0, .Some(end))
+        b.lsn = s.record()
+        b.lsn
+    }
+    s.pager.cache.touch(new.frame)
+    lsn
+}
+
+/// Reads a page a step stopped for. Call it from a helper thread. Returns what it must wait for itself, if anything.
+pub fn Store.fetch(s: Store, page: u64, from: u64) -> Option<Stop> needs { std.sys.Fs } fails { Error } {
+    for _ in 0..4 {
+        match s.pager.load(page)? {
+            .Loaded => return .None
+            .Again => return .Some(.Again)
+            .Full => return .Some(.Memory)
+            // It may have been freed since the step stopped, but then `from` no longer leads to it.
+            .NoSuchPage => if from != NO_PAGE && !s.leads_to(from, page) { return .None }
+        }
+    }
+    .Some(.Damaged { tree: 0, page })
+}
+
+/// Whether a branch in memory has `page` as a child.
+priv fn Store.leads_to(s: Store, from: u64, page: u64) -> bool {
+    let at = s.pager.cache.seek(from, NO_PAGE)
+    if at == NO_PAGE { return false }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    frames[at].body.with { mut b => b.has_page(from) && has_child(b.bytes, page) }
+}
+
+priv fn has_child(bytes: [u8], page: u64) -> bool {
+    try {
+        let n = node.Node.open(bytes)?
+        if n.is_leaf() { return false }
+        for i in 0..=n.count() { if n.child(i)? == page { return true } }
+        false
+    } catch { _ => false }
+}
+
+/// Writes out changed pages, so their frames can be used for others. Returns how many it wrote.
+pub fn Store.write_some(s: Store, mut w: PageWriter, most: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let written: u64 = 0
+    for frame in 0..s.pager.cache.frames() {
+        if written == most { break }
+        if is_map_page(s.pager.cache.page_in(frame)) { continue }
+        if w.write_out(s.pager, frame, std.u64.MAX)? { written += 1 }
+    }
+    s.reuse_freed(mut w)
+    written
+}
+
+/// Makes everything changed before `next.replay_from` safe in the data file. After `.Busy`, call it again.
+pub fn Store.checkpoint(s: Store, mut w: PageWriter, next: Header) needs { std.sys.Fs } fails { Error } {
+    s.reuse_freed(mut w)
+    let pages = s.numbers.with { mut n => n.in_use() }
+    w.checkpoint(s.pager, next, mut pages)?
+    s.reuse_freed(mut w)
+}
+
+priv fn Store.reuse_freed(s: Store, mut w: PageWriter) {
+    for page in w.take_freed() { s.numbers.with { mut n => n.free(page) } }
+}
