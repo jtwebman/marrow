@@ -419,7 +419,10 @@ def compare(cases, stock, ours):
 def sample(count, cases, stock, ours):
     taken, seen = Counter(), set()
     sys.stdout.reconfigure(encoding="utf8", newline="\n")
-    for q, s, o in zip(cases, stock, ours):
+    # In random order: the edge cases of one sort all begin with the same document.
+    order = list(zip(cases, stock, ours))
+    random.Random(1).shuffle(order)
+    for q, s, o in order:
         a = s.split("\t")
         sort = (q.split("\t")[0], a[1] if a[0] == "err" else "")
         if s != o or len(q) + len(s) > 300 or taken[sort] >= count or q in seen:
