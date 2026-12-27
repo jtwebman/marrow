@@ -71,7 +71,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 
 These get `0A000`:
 - Joins, `GROUP BY`, `DISTINCT`, subqueries and serializable transactions.
-- `SET`, `SHOW`, `EXPLAIN`, `COPY` and the like. Settings belong to the server.
+- `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
 

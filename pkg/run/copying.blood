@@ -1,0 +1,104 @@
+/// COPY, as the query or INSERT that it comes down to.
+namespace run
+
+/// How a COPY's rows look on the way, for whoever reads or writes them.
+pub struct Copying {
+    options: copy.Options
+    forced: copy.Forced
+    /// "" for a query.
+    table: str
+    names: Vec<str>
+    columns: Vec<copy.InColumn>
+}
+
+pub fn Copying.is_in(c: Copying) -> bool { c.options.is_in }
+pub fn Copying.is_binary(c: Copying) -> bool { c.options.is_binary() }
+
+fn Copying.freezes(c: Copying) -> bool { c.options.freeze }
+
+/// How many columns to tell the client of. To it, JSON is one.
+pub fn Copying.width(c: Copying) -> u64 { if c.options.is_json() { 1 } else { c.names.len() } }
+
+pub fn Copying.writer(c: Copying) -> copy.Writer { copy.Writer.new(c.options.clone(), c.forced.clone(), c.names.clone()) }
+
+fn Copying.intake(c: Copying, most: u64) -> copy.Intake { copy.Intake.new(c.options.clone(), c.forced.clone(), c.table, c.columns.clone(), most) }
+
+/// What Postgres checks before it looks for the tables.
+fn check_copy(ast: sql.Ast, c: sql.Copy) fails { expr.Error } {
+    let (what, role) = match (c.file, c.into) {
+        (.Client, _) => ("", "")
+        (.Program(_), _) => ("to or from an external program", "pg_execute_server_program\" role may COPY to or from an external program")
+        (.File(_), true) => ("from a file", "pg_read_server_files\" role may COPY from a file")
+        (.File(_), false) => ("to a file", "pg_write_server_files\" role may COPY to a file")
+    }
+    if !what.is_empty() {
+        fail expr.Error {
+            code: "42501", message: "permission denied to COPY $what", detail: "Only roles with privileges of the \"$role."
+            hint: "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone."
+        }
+    }
+    if c.query is .Some(_) { let _ = copy.Options.read(ast, c)? }
+}
+
+/// The columns that a COPY names, or all.
+priv fn copied_columns(ast: sql.Ast, c: sql.Copy, t: catalog.Table) -> Vec<u32> fails { expr.Error } {
+    let out: Vec<u32> = []
+    if c.columns.len == 0 { for i in 0..t.columns.len() { out.push(i.to_u32()) } }
+    for i in 0..c.columns.len {
+        let name: str = ast.name(c.columns, i).to_owned()
+        let .Some(column) = t.column(name) else { fail no_such_column(t, name, 0) }
+        if out.contains(column) { fail refused("42701", "column \"$name\" specified more than once") }
+        out.push(column)
+    }
+    out
+}
+
+/// Checks a COPY. The plan is that of its query, or what reads or fills the table.
+fn plan_copy(ast: sql.Ast, c: sql.Copy, target: Option<catalog.Table>, source: Option<catalog.Table>, env: types.Env, read_only: bool) -> (Plan, Copying) fails { expr.Error } {
+    let set = Setting { params: expr.Params.none(), env: env.clone() }
+    if c.query is .Some(stmt) {
+        let options = copy.Options.read(ast, c)?
+        let p = plan(ast, stmt, target, source, set.params, env)?
+        if !p.gives_rows() { fail refused("0A000", "COPY query must have a RETURNING clause") }
+        let names: Vec<str> = []
+        for x in p.outputs() { names.push(x.name.clone()) }
+        return (p, Copying { forced: options.forced(names, names, "")?, options, table: "", names, columns: [] })
+    }
+    let .Some(t) = if c.into { target } else { source } else { fail unsupported("this statement", 0) }
+    let shape = Shape.new(t)?
+    let filter: Option<expr.Program> = if c.filter is .Some(f) { .Some(copy_filter(ast, f, shape, set)?) } else { .None }
+    let columns = copied_columns(ast, c, t)?
+    if c.into && read_only { fail refused("25006", "cannot execute COPY FROM in a read-only transaction") }
+    let options = copy.Options.read(ast, c)?
+    let names: Vec<str> = []
+    for i in columns { names.push(t.columns[i].name.clone()) }
+    let known: Vec<str> = []
+    for x in t.columns { known.push(x.name.clone()) }
+    let how = Copying { forced: options.forced(names, known, t.name)?, options: options.clone(), table: t.name.clone(), names, columns: [] }
+    if !c.into { return (.Query(plan_table(ast, shape, columns, set)?), how) }
+    let i = plan_fill(shape, columns, filter, options.has_default())?
+    for k in columns {
+        let x = t.columns[k]
+        how.columns.push(copy.InColumn { name: x.name.clone(), of: x.of, typmod: x.typmod, has_default: x.default.is_some() })
+    }
+    (.Insert(i), how)
+}
+
+priv fn copy_filter(ast: sql.Ast, f: sql.Id<sql.Expr>, shape: Shape, set: Setting) -> expr.Program fails { expr.Error } {
+    // It's asked before NOT NULL is checked.
+    let table = shape.table.named(.None)
+    for i in 0..table.columns.len() { table.columns[i].not_null = false }
+    let scope = expr.Scope { tables: [table] }
+    let b = expr.Binder.new(ast, scope, set.params, set.env)
+    let x = b.condition(f, .CopyWhere)?
+    let t = (move b).finish()?
+    t.compile(x, .Filter)?
+}
+
+/// An INSERT whose rows come from outside.
+priv fn plan_fill(shape: Shape, columns: Vec<u32>, filter: Option<expr.Program>, on_demand: bool) -> Insert fails { expr.Error } {
+    let out = Insert { params: [], warnings: [], target: Target.new(shape.table)?, source: Query.empty(), columns: columns.clone(), defaults: [], on_demand: [], filter: filter.clone(), reads_itself: false, returned: .None }
+    out.add_defaults()?
+    for c in columns { out.on_demand.push(if on_demand { shape.table.columns[c].default_program()? } else { .None }) }
+    out
+}

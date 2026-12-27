@@ -6,7 +6,8 @@ priv fn any_type(mut t: std.Tape) -> Type { ALL[t.pick(ALL.len())] }
 priv fn any_typmod(mut t: std.Tape, of: Type) -> i32 {
     match t.pick(3) {
         0 => NO_TYPMOD
-        1 => t.draw<i32>()
+        // Any length would be filled up with spaces.
+        1 => if of is .Bpchar { t.int_span(-9, 300).to_i32() } else { t.draw<i32>() }
         _ => {
             let args: Vec<i32> = [t.int_span(1, 6).to_i32()]
             if of is .Numeric { args.push(t.int_span(-5, 8).to_i32()) }
@@ -75,6 +76,12 @@ priv fn any_value(mut t: std.Tape, of: Type) -> Value {
             for _ in 0..t.pick(6) { s.push(["a", "b", "\u{1}", "\u{2}", "é", "😀", "\u{0}", "\u{7f}"][t.pick(8)]) }
             .Text(s)
         }
+        .Bpchar => {
+            let s: str = ""
+            for _ in 0..t.pick(5) { s.push(["a", "b", " ", "  ", "\u{1}", "\t", "é", "\u{0}"][t.pick(8)]) }
+            if t.pick(20) == 0 { push_spaces(mut s, [255u64, 256, 257, 65_535, 65_536][t.pick(5)]) }
+            .Bpchar(s)
+        }
         .Timestamp => .Timestamp(any_time(mut t))
         .Timestamptz => .Timestamptz(any_time(mut t))
         .Uuid => .Uuid(Uuid { hi: t.draw<u64>(), lo: t.pick(3) })
@@ -82,6 +89,20 @@ priv fn any_value(mut t: std.Tape, of: Type) -> Value {
 }
 
 priv fn any_or_null(mut t: std.Tape, of: Type) -> Value { if t.pick(8) == 0 { .Null } else { any_value(mut t, of) } }
+
+/// Often the same value, or one that's equal and looks different.
+priv fn any_beside(mut t: std.Tape, v: Value, of: Type) -> Value {
+    match t.pick(4) {
+        0 => v.clone()
+        1 => match v {
+            .Bpchar(s) => .Bpchar("$s${[" ", "  ", "\t", " b"][t.pick(4)]}")
+            .Numeric(n) if n.is_finite() => .Numeric(n.add(Numeric.parse("0.000", NO_TYPMOD) ?? n) ?? n.clone())
+            .Float8(x) if x == 0.0 => .Float8(-x)
+            _ => v.clone()
+        }
+        _ => any_or_null(mut t, of)
+    }
+}
 
 priv fn stored(v: Value) -> Vec<u8> {
     let out: Vec<u8> = Vec.new()
@@ -107,7 +128,7 @@ priv fn check_forms(v: Value, of: Type, env: Env) fails { Error } {
     if !at_end {
         let binary: Vec<u8> = Vec.new()
         v.push_binary(mut binary)
-        let zero_byte = v is .Text(s) && s.contains("\u{0}")
+        let zero_byte = v is .Text(s) | .Bpchar(s) && s.contains("\u{0}")
         if !zero_byte { assert stored(Value.from_binary(of, binary, NO_TYPMOD)?) == want }
         // A zone's own offset can carry the first or last hours out of the range that can be read.
         let near_end = v is .Timestamptz(t) && !is_infinite(t) && (t < MIN_TIMESTAMP + 1_000_000_000_000 || t > END_TIMESTAMP - 1_000_000_000_000)
@@ -136,7 +157,7 @@ priv fn try_keys(mut t: std.Tape) fails { Error } {
         let of = any_type(mut t)
         let order = SortOrder { descending: t.bool(), nulls_first: t.bool() }
         let x = any_or_null(mut t, of)
-        let y = if t.pick(4) == 0 { x.clone() } else { any_or_null(mut t, of) }
+        let y = any_beside(mut t, x, of)
         x.push_key(mut a, order)
         y.push_key(mut b, order)
         if want is .Equal { want = x.compare_sorted(y, order)? }
@@ -144,13 +165,16 @@ priv fn try_keys(mut t: std.Tape) fails { Error } {
     assert a[0..a.len()].cmp(b[0..b.len()]) == want
 }
 
-test "equal values hash the same" (seed: u64, mut t: std.Tape) {
+priv fn try_hashes(mut t: std.Tape) fails { Error, std.sys.IoError } {
     let of = any_type(mut t)
     let x = any_or_null(mut t, of)
-    let y = any_or_null(mut t, of)
+    let y = any_beside(mut t, x, of)
     let same = x == y
     assert same == (x.compare_sorted(y, ASC)? is .Equal)
     assert same == (keyed(x, ASC) == keyed(y, ASC))
+    // A small `SecureMap` compares without hashing.
+    let key = std.crypto.SipKey.from_bytes([7u8; 16])
+    assert !same || x.sip_hash(key) == y.sip_hash(key)
     provide { std.sys.Random.Fixed } {
         let seen: std.SecureMap<Value, bool> = std.SecureMap.new()?
         seen.insert(x.clone(), true)
@@ -248,7 +272,9 @@ priv fn try_damaged_key(mut t: std.Tape) fails { Error } {
         bytes = keyed(any_or_null(mut t, of), order)
         spoil(mut t, mut bytes)
     }
-    let rest = if t.bool() { t.bytes(3) } else { Vec.new() }
+    let rest: Vec<u8> = if t.bool() { t.bytes(3) } else { Vec.new() }
+    // Few of the many megabytes of spaces that three bytes can ask for.
+    if of is .Bpchar && rest.len() == 3 && t.pick(50) != 0 { rest[2] &= 1 }
     let reader = KeyReader.new(move bytes)
     let v = try { reader.next(of, order)?.with_key_rest(rest)? } catch { Error.Damaged { .. } => return, _ => ? }
     if !v.is_null() { check_forms(v, of, Env.new(0, Zone.utc()))? }
@@ -320,6 +346,9 @@ test "fuzz: every form of a value reads back as the same value" (seed: u64, mut 
 
 test "keys of several columns sort as SQL does" { verify.property(seed: 1, trials: 20000) { mut t => try { try_keys(mut t)?; true } catch { e => stopped(e) } } }
 test "fuzz: keys of several columns sort as SQL does" (seed: u64, mut t: std.Tape) { try_keys(mut t)? }
+
+test "equal values hash the same" { verify.property(seed: 1, trials: 20000) { mut t => try { try_hashes(mut t)?; true } catch { std.sys.IoError { .. } => false, e => stopped(e) } } }
+test "fuzz: equal values hash the same" (seed: u64, mut t: std.Tape) { try_hashes(mut t)? }
 
 test "comparison is a total order" { verify.property(seed: 1, trials: 20000) { mut t => try { try_order(mut t)?; true } catch { e => stopped(e) } } }
 test "fuzz: comparison is a total order" (seed: u64, mut t: std.Tape) { try_order(mut t)? }

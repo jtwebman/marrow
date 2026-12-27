@@ -25,12 +25,12 @@ async function main() {
   await c.query('drop table if exists people, every');
 
   step('every type, there and back');
-  await c.query('create table every (id int primary key, a bool, b smallint, c bigint, d float8, e numeric(10,3), f text, g varchar(5), h timestamp, i timestamptz, j uuid)');
+  await c.query('create table every (id int primary key, a bool, b smallint, c bigint, d float8, e numeric(10,3), f text, g varchar(5), h timestamp, i timestamptz, j uuid, k char(4))');
   const rows = [
-    [1, true, -32768, '9007199254740993', 1.5, '12.5', "it's", 'abcde', '2026-12-27 09:30:00.123456', new Date(Date.UTC(2026, 11, 27)), 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'],
-    [2, false, 32767, -5, -1e300, '0', 'caf\u00e9 \u{1f600}', '', '1969-12-31', '2000-01-01T00:00:00+05:30', '00000000000000000000000000000000'],
-    [3, null, null, null, null, null, null, null, null, null, null],
-    [4, 't', '7', 7n, 'Infinity', 'NaN', 'x'.repeat(70000), 'z', 'infinity', '-infinity', '{A0EEBC99-9C0B4EF8-BB6D6BB9-BD380A11}'],
+    [1, true, -32768, '9007199254740993', 1.5, '12.5', "it's", 'abcde', '2026-12-27 09:30:00.123456', new Date(Date.UTC(2026, 11, 27)), 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'ab'],
+    [2, false, 32767, -5, -1e300, '0', 'caf\u00e9 \u{1f600}', '', '1969-12-31', '2000-01-01T00:00:00+05:30', '00000000000000000000000000000000', ''],
+    [3, null, null, null, null, null, null, null, null, null, null, null],
+    [4, 't', '7', 7n, 'Infinity', 'NaN', 'x'.repeat(70000), 'z', 'infinity', '-infinity', '{A0EEBC99-9C0B4EF8-BB6D6BB9-BD380A11}', 'abcd  '],
   ];
   const marks = rows[0].map((_, i) => '$' + (i + 1)).join(', ');
   for (const row of rows) {

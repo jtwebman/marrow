@@ -7,10 +7,13 @@ priv enum Ending { Unknown, Newline, Return, Both }
 
 struct Lines {
     is_csv: bool
+    is_binary: bool
     quote: u8
     /// 0 if it's the quote.
     escape: u8
     held: Vec<u8>
+    /// How much of it is known to be text. Nothing after it is looked at.
+    good: u64
     /// Where the next line starts, and how far it's been looked through.
     start: u64
     at: u64
@@ -36,7 +39,7 @@ enum Found {
 }
 
 fn Lines.new(o: Options) -> Lines {
-    Lines { is_csv: o.format is .Csv, quote: o.quote, escape: if o.escape == o.quote { 0 } else { o.escape }, held: [], start: 0, at: 0, ending: .Unknown, in_quote: false, after_escape: false, has_all: false, is_over: false, number: 0, is_looking: false }
+    Lines { is_csv: o.format is .Csv, is_binary: o.format is .Binary, quote: o.quote, escape: if o.escape == o.quote { 0 } else { o.escape }, held: [], good: 0, start: 0, at: 0, ending: .Unknown, in_quote: false, after_escape: false, has_all: false, is_over: false, number: 0, is_looking: false }
 }
 
 fn Lines.feed(mut l: Lines, bytes: [u8]) {
@@ -46,9 +49,34 @@ fn Lines.feed(mut l: Lines, bytes: [u8]) {
         l.held.copy_within(0, l.start, left)
         l.held.truncate(left)
         l.at = std.num.max(l.at, l.start) - l.start
+        l.good -= l.start
         l.start = 0
     }
     l.held.push_bytes(bytes)
+    let new: [u8] = l.held
+    l.good = if l.is_binary { new.len() } else { l.good + text_start(new[l.good..]) }
+}
+
+/// How many bytes from the start are whole characters.
+priv fn text_start(bytes: [u8]) -> u64 {
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), 0)
+    end = std.bytes.utf8_rewind_incomplete(bytes[..end], end)
+    if std.bytes.is_valid_utf8(bytes[..end]) { return end }
+    let good: u64 = 0
+    while good < end { good += std.bytes.utf8_step(bytes[..end], good) catch { std.Malformed { .. } => return good } }
+    good
+}
+
+/// Whether there can be more to look at.
+priv fn Lines.may_grow(l: Lines) -> bool { !l.has_all || l.good < l.held.len() }
+
+/// Needs more, unless what's there already can't be text. Postgres looks once it has the longest character's length.
+priv fn Lines.more(l: Lines) -> Found fails { expr.Error } {
+    let left = l.held.len() - l.good
+    if left < 4 && (!l.has_all || left == 0) { return .More }
+    let held: [u8] = l.held
+    let _ = types.text_from_bytes(held[l.good..]) catch { e => fail error_of(e) }
+    .More
 }
 
 priv fn broken(message: str, hint: str) -> expr.Error { expr.Error { code: "22P04", message: message.clone(), hint: hint.clone() } }
@@ -58,7 +86,8 @@ priv const OTHER_STYLE: str = "end-of-copy marker does not match previous newlin
 
 /// The next line. After a failure the rest is of no use.
 fn Lines.next(mut l: Lines) -> Found fails { expr.Error } {
-    if l.is_over { return .End }
+    // As stock does, it waits for the client to say that it has sent everything.
+    if l.is_over { return if l.has_all { .End } else { .More } }
     if !l.is_looking {
         l.number += 1
         l.is_looking = true
@@ -66,36 +95,22 @@ fn Lines.next(mut l: Lines) -> Found fails { expr.Error } {
         l.in_quote = false
         l.after_escape = false
     }
-    let got = l.look() catch { e => {
-        // Whichever comes first: bytes that aren't text, or this.
-        l.check_text(l.start, std.num.min(l.at, l.held.len()))?
-        fail e
-    } }
-    if got is .Line { from, to } {
-        l.is_looking = false
-        l.check_text(from, to)?
-    }
+    let got = l.look()?
+    if got is .Line { .. } { l.is_looking = false }
     got
 }
 
-priv fn Lines.check_text(l: Lines, from: u64, to: u64) fails { expr.Error } {
-    let held: [u8] = l.held
-    let line = held[from..to]
-    if std.bytes.is_valid_utf8(line) && !has_zero(line) { return }
-    let _ = types.text_from_bytes(line) catch { e => fail error_of(e) }
-}
-
-fn has_zero(bytes: [u8]) -> bool { std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() }
-
 priv fn Lines.look(mut l: Lines) -> Found fails { expr.Error } {
     let (is_csv, quote, escape) = (l.is_csv, l.quote, l.escape)
-    let end = l.held.len()
+    let end = l.good
     let held: [u8] = l.held
     let (at, in_quote, after_escape, number) = (l.at, l.in_quote, l.after_escape, l.number)
     let stop: Option<(u8, u64)> = .None
     while at < end {
         let c = held[at]
         if is_csv {
+            // Postgres looks past a return first, wherever it is, which shows in errors.
+            if c == '\r' && at + 1 == end && l.may_grow() { break }
             if in_quote && c == escape { after_escape = !after_escape }
             if c == quote && !after_escape { in_quote = !in_quote }
             if c != escape { after_escape = false }
@@ -105,7 +120,7 @@ priv fn Lines.look(mut l: Lines) -> Found fails { expr.Error } {
                 continue
             }
         } else if c == '\\' {
-            if at + 1 == end && !l.has_all { break }
+            if at + 1 == end && l.may_grow() { break }
             if at + 1 < end && held[at + 1] == '.' {
                 stop = .Some((c, at))
                 break
@@ -128,7 +143,7 @@ priv fn Lines.look(mut l: Lines) -> Found fails { expr.Error } {
         .Some(('\\', mark)) => l.end_mark(mark)?
         .Some((c, _)) => l.end_line(c)?
         .None => {
-            if !l.has_all || at < end { return .More }
+            if l.may_grow() || at < end { return l.more()? }
             if l.start == end {
                 l.is_over = true
                 return .End
@@ -151,8 +166,8 @@ priv fn Lines.end_line(mut l: Lines, c: u8) -> Found fails { expr.Error } {
     }
     let size: u64 = 1
     if l.ending is .Unknown | .Both {
-        if to + 1 == l.held.len() && !l.has_all { return .More }
-        if to + 1 < l.held.len() && l.held[to + 1] == '\n' {
+        if to + 1 == l.good && l.may_grow() { return l.more()? }
+        if to + 1 < l.good && l.held[to + 1] == '\n' {
             l.ending = .Both
             size = 2
         } else {
@@ -172,18 +187,19 @@ priv fn Lines.stray_return(l: Lines) -> expr.Error {
 priv fn Lines.end_mark(mut l: Lines, mark: u64) -> Found fails { expr.Error } {
     let next = mark + 2
     if l.ending is .Both {
-        if next >= l.held.len() { return if l.has_all { fail broken(NOT_ALONE, "") } else { .More } }
+        if next >= l.good { return if l.may_grow() { l.more()? } else { fail broken(NOT_ALONE, "") } }
         if l.held[next] == '\n' { fail broken(OTHER_STYLE, "") }
         if l.held[next] != '\r' { fail broken(NOT_ALONE, "") }
         next += 1
     }
-    if next >= l.held.len() { return if l.has_all { fail broken(NOT_ALONE, "") } else { .More } }
+    if next >= l.good { return if l.may_grow() { l.more()? } else { fail broken(NOT_ALONE, "") } }
     let c = l.held[next]
     if c != '\r' && c != '\n' { fail broken(NOT_ALONE, "") }
     if l.ending is .Newline | .Both && c != '\n' || l.ending is .Return && c != '\r' { fail broken(OTHER_STYLE, "") }
     if mark > l.start { fail broken(NOT_ALONE, "") }
     l.is_over = true
     l.held.clear()
+    l.good = 0
     l.start = 0
-    .End
+    l.next()?
 }

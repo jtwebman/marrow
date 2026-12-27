@@ -26,7 +26,7 @@ def failing(f, *args, **more):
         print("no error")
     except psycopg.Error as e:
         d = e.diag
-        print(type(e).__name__, d.sqlstate, d.message_primary, d.message_detail, d.message_hint, d.statement_position)
+        print(type(e).__name__, d.sqlstate, d.message_primary, d.message_detail, d.message_hint, d.statement_position, d.context if "COPY" in (d.context or "") else None)
 
 
 VALUES = {
@@ -39,6 +39,8 @@ VALUES = {
     "numeric(8,2)": [Decimal("1.005"), Decimal("-999999.99")],
     "text": ["", "it's", "caf\u00e9 \U0001f600", "a\tb\n\\", "x" * 70000],
     "varchar(5)": ["abcde", ""],
+    "char(5)": ["abcde", "", "a ", "\u00e9"],
+    "bpchar": ["b  ", "b", ""],
     "timestamp": [dt.datetime(2000, 1, 1), dt.datetime(1969, 12, 31, 23, 59, 59, 999999), dt.datetime(9999, 12, 31)],
     "timestamptz": [dt.datetime(2026, 12, 27, 9, 30, tzinfo=UTC), dt.datetime(1, 1, 2, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))],
     "uuid": [uuid.UUID(int=0), uuid.UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")],
@@ -142,6 +144,40 @@ with psycopg.connect(where) as conn:
     conn.rollback()
 
 with psycopg.connect(where, autocommit=True) as conn:
+    step("COPY")
+    conn.execute("drop table if exists loads")
+    conn.execute("create table loads (id int primary key, name text, at timestamptz, score numeric, ok bool default true)")
+    some = [(i, None if i % 7 == 0 else "name\t%d\\\n" % i, dt.datetime(2026, 1, 1, tzinfo=UTC) + dt.timedelta(hours=i), Decimal(i) / 8) for i in range(1, 2001)]
+    for binary in ("", " (format binary)"):
+        with conn.cursor() as cur:
+            with cur.copy("copy loads (id, name, at, score) from stdin" + binary) as copy:
+                copy.set_types(["int4", "text", "timestamptz", "numeric"])
+                for row in some:
+                    copy.write_row(row)
+            print(cur.rowcount, cur.statusmessage)
+            print(cur.execute("select count(*), count(name), sum(score), min(at), max(at) from loads").fetchone())
+            with cur.copy("copy (select id, name, at, score, ok from loads order by id desc limit 5) to stdout" + binary) as copy:
+                copy.set_types(["int4", "text", "timestamptz", "numeric", "bool"])
+                for row in copy.rows():
+                    print(row)
+            with cur.copy("copy loads to stdout" + binary) as copy:
+                print(sum(len(x) for x in copy))
+        conn.execute("truncate loads")
+
+    def load(text, data):
+        with conn.cursor() as cur, cur.copy(text) as copy:
+            copy.write(data)
+
+    failing(load, "copy loads (id) from stdin", "1\n2\nx\n")
+    failing(load, "copy loads (id) from stdin", "1\n2\n1\n")
+    failing(load, "copy loads (id, nope) from stdin", "1\n")
+    try:
+        with conn.cursor() as cur, cur.copy("copy loads (id) from stdin") as copy:
+            copy.write("5\n")
+            raise ValueError("changed my mind")
+    except ValueError as e:
+        print(e, conn.info.transaction_status.name, conn.execute("select count(*) from loads").fetchone())
+
     step("pipelines")
     with conn.pipeline() as p:
         all = [conn.execute("select %s::int + id from people where id = %s", [i, i]) for i in range(1, 6)]

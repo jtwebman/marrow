@@ -226,14 +226,28 @@ None right now.
 - do: `marrow serve app.db` on 127.0.0.1 only: startup, simple queries, errors, notices and cancel.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
 
-### S4-1c `SET`, `SHOW` and `RESET`
+### S4-1f Memory of computed values
 - status: todo
+- deps: S4-3a, S3-4d
+- do: count what expressions make against the memory limit before it's made. Today they aren't counted, so one query with 300 columns of `''::char(10485760)`, or of a 10 MB parameter joined with `||`, takes gigabytes and ends the whole server. Also: a row of about 200 MB closes the connection without an error (40 MB is fine).
+- done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
+
+### S4-3e `COPY` in the library
+- status: todo
+- deps: S4-3b
+- do: `COPY` for programs that embed Marrow (`marrow.Connection`), which now get `0A000`: give it rows or bytes in pieces, and take them in pieces.
+- done when: the library loads and writes the same data as the server, with the same errors, and never holds all of it in memory.
+
+### S4-1c `SET`, `SHOW` and `RESET`
+- status: doing
+- note: `pkg/settings` has the table and what a session changed; `scripts/serve-diff.sh SEED COUNT settings` compares random scripts with stock. Waits for the full set. Not there: `SHOW ALL`, `options` at login.
 - deps: S4-1
 - do: one table of settings for the server, the library and the login, which now has its own short list (`pkg/front/login.blood`). `SET LOCAL`, rolling back, `options` at login, and telling clients of changes (`ParameterStatus`). Settings that drivers and tools send and that change nothing here are taken; others get `0A000`, never silence.
 - done when: random scripts with settings give the same as stock, and the settings that psycopg, node-postgres, JDBC and `pg_dump` send are taken or refused on purpose.
 
 ### S4-1d Time limits
-- status: todo
+- status: doing
+- note: as in stock, the statement and lock limits fail the statement (`57014`, `55P03`), and the transaction and idle limits close the connection (`25P04`, `25P03`, `57P05`). A failed transaction holds nothing, so only the idle limit counts there. None counts while a COPY waits for its client. The engine keeps one deadline per connection in order, and the loop sleeps until the first. A longer `transaction_timeout` set inside a transaction doesn't prolong it, `0` ends the limit.
 - deps: S4-1c
 - do: `transaction_timeout` (10 minutes unless set, idle or busy, as `plan.md` promises), `statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout`, with Postgres's errors. Until then only a read with one snapshot ends after 10 minutes, and an idle transaction with changes can hold rows and history for ever.
 - done when: each limit ends exactly what it should, in the simulated network's tests with a test clock.
@@ -241,7 +255,7 @@ None right now.
 ### S4-1e Gaps in tables and the server
 - status: todo
 - deps: S4-2
-- do: stop cleanly on SIGTERM without FFI, or write down why Blood can't yet. Table and column numbers in `RowDescription`, which some drivers use. `54011` past 1,664 result columns. `23505` instead of `42710` when two transactions make a constraint of the same name. `fillfactor` is taken but does nothing: honour or refuse it. A budget for the catalog's caches, and `LOCK_COST` measured. Threads that change tables under the race detector. Answers of a pipeline sent together at `Sync` or `Flush`, if that measures faster.
+- do: stop cleanly on SIGTERM without FFI, or write down why Blood can't yet. Table and column numbers in `RowDescription`, which some drivers use. `54011` past 1,664 result columns. `23505` instead of `42710` when two transactions make a constraint of the same name. `fillfactor` is taken but does nothing: honour or refuse it. A failing constant such as `select 1/0` is told at `Parse`, where stock tells it at `Bind`. In a failed transaction, running a portal gives `55000` where stock gives `25P02`. `update t set a = default where a = 1 or a > a + 1 and a = 58` gave `22003` where stock updated nothing (seen once). A budget for the catalog's caches, and `LOCK_COST` measured. Threads that change tables under the race detector. Answers of a pipeline sent together at `Sync` or `Flush`, if that measures faster.
 - done when: each is done with a test, or refused with a clear error and listed in `docs/server.md`.
 
 ### S4-1b Many connections

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Asks `marrow serve` and stock Postgres 19 the same things over the network, and reports every difference.
-# First whole scripts through libpq, then pipelines of prepared queries, message by message.
-# Usage: scripts/serve-diff.sh [SEED [COUNT [scripts|pipelines]]]
+# First whole scripts through libpq, then pipelines of prepared queries, message by message, then COPY, then settings.
+# Usage: scripts/serve-diff.sh [SEED [COUNT [scripts|pipelines|copies|settings]]]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 exec scripts/linux.sh bash -c '
@@ -15,11 +15,18 @@ exec scripts/linux.sh bash -c '
   server=$!
   for _ in $(seq 100); do (echo > /dev/tcp/127.0.0.1/5433) 2>/dev/null && break; sleep 0.1; done
   failed=0
-  if [ "$3" != pipelines ]; then
+  if [ "$3" = all ] || [ "$3" = scripts ]; then
     python3 scripts/serve_diff.py "$1" "$2" "host=127.0.0.1 port=5432 user=postgres" "host=127.0.0.1 port=5433 user=postgres" || failed=1
   fi
-  if [ "$3" != scripts ]; then
+  if [ "$3" = all ] || [ "$3" = pipelines ]; then
     python3 scripts/pipeline_diff.py "$1" "$2" 5432 5433 || failed=1
   fi
+  if [ "$3" = all ] || [ "$3" = copies ]; then
+    python3 scripts/copy_diff.py cases scripts/wire_cases.txt 5432 5433 || failed=1
+    python3 scripts/copy_diff.py random "$1" "$2" 5432 5433 || failed=1
+  fi
+  if [ "$3" = all ] || [ "$3" = settings ]; then
+    python3 scripts/setting_diff.py "$1" "$2" 5432 5433 || failed=1
+  fi
   kill -0 $server && [ $failed = 0 ] || { cat /tmp/serve.log; exit 1; }
-' _ "${1:-1}" "${2:-1000}" "${3:-both}"
+' _ "${1:-1}" "${2:-1000}" "${3:-all}"

@@ -1,0 +1,133 @@
+/// VACUUM and ANALYZE. Old rows are cleaned all the time and there are no statistics, so they check what Postgres checks
+/// and have nothing to do.
+namespace run
+
+struct Tidy { vacuums: bool, analyzes: bool, tables: sql.List<sql.Place>, refused: str }
+
+fn tidy_of(ast: sql.Ast, stmt: sql.Stmt) -> Tidy fails { expr.Error } {
+    match stmt {
+        .Vacuum { options, tables } => vacuum_options(ast, options, tables)?
+        .Analyze { options, tables } => {
+            let is_told = false
+            for i in 0..options.len {
+                let x = ast.setting(ast.item(options, i))
+                let name: str = ast.text(x.name).to_owned()
+                match name {
+                    "verbose" => is_told = copy.truth_of(ast, name, x.value)?
+                    "skip_locked" => { let _ = copy.truth_of(ast, name, x.value)? }
+                    "buffer_usage_limit" => check_buffers(ast, x)?
+                    _ => fail refused_at("42601", "unrecognized ANALYZE option \"$name\"", ast.position(x.at))
+                }
+            }
+            Tidy { vacuums: false, analyzes: true, tables, refused: if is_told { "ANALYZE with VERBOSE" } else { "" } }
+        }
+        _ => fail unsupported("this statement", 0)
+    }
+}
+
+/// In Postgres's order of checks.
+priv fn vacuum_options(ast: sql.Ast, options: sql.List<sql.Setting>, tables: sql.List<sql.Place>) -> Tidy fails { expr.Error } {
+    let (is_told, analyzes, full, keeps_toast, checks_all, only_stats, others) = (false, false, false, true, false, false, false)
+    let (workers, has_limit) = (0i64, false)
+    for i in 0..options.len {
+        let x = ast.setting(ast.item(options, i))
+        let name: str = ast.text(x.name).to_owned()
+        match name {
+            "verbose" => is_told = copy.truth_of(ast, name, x.value)?
+            "analyze" => analyzes = copy.truth_of(ast, name, x.value)?
+            "full" => full = copy.truth_of(ast, name, x.value)?
+            "process_toast" => keeps_toast = copy.truth_of(ast, name, x.value)?
+            "disable_page_skipping" => checks_all = copy.truth_of(ast, name, x.value)?
+            "only_database_stats" => only_stats = copy.truth_of(ast, name, x.value)?
+            "freeze" | "skip_locked" | "skip_database_stats" => if copy.truth_of(ast, name, x.value)? { others = true }
+            "process_main" | "truncate" => { let _ = copy.truth_of(ast, name, x.value)? }
+            "index_cleanup" => if !(x.value is .Word(t) && copy.lower(ast.text(t)) == "auto") { let _ = copy.truth_of(ast, name, x.value)? }
+            "buffer_usage_limit" => {
+                check_buffers(ast, x)?
+                has_limit = true
+            }
+            "parallel" => {
+                let .Number { value: .Int(n), negated } = x.value else { fail refused("42601", "parallel requires an integer value") }
+                if negated && n > 0 || n > 1024 { fail refused_at("42601", "PARALLEL option must be between 0 and 1024", ast.position(x.at)) }
+                workers = n.to_i64()
+            }
+            _ => fail refused_at("42601", "unrecognized VACUUM option \"$name\"", ast.position(x.at))
+        }
+    }
+    if full && workers > 0 { fail refused("0A000", "VACUUM FULL cannot be performed in parallel") }
+    if full && has_limit && !analyzes { fail refused("0A000", "BUFFER_USAGE_LIMIT cannot be specified for VACUUM FULL") }
+    for i in 0..tables.len {
+        if !analyzes && listed(ast, tables, i)?.1.len > 0 { fail refused("0A000", "ANALYZE option must be specified when a column list is provided") }
+    }
+    if full && checks_all { fail refused("0A000", "VACUUM option DISABLE_PAGE_SKIPPING cannot be used with FULL") }
+    if full && !keeps_toast { fail refused("0A000", "PROCESS_TOAST required with VACUUM FULL") }
+    if only_stats {
+        if tables.len > 0 { fail refused("0A000", "ONLY_DATABASE_STATS cannot be specified with a list of tables") }
+        if analyzes || full || checks_all || others { fail refused("0A000", "ONLY_DATABASE_STATS cannot be specified with other VACUUM options") }
+    }
+    Tidy { vacuums: true, analyzes, tables, refused: if full { "VACUUM FULL" } else if is_told { "VACUUM with VERBOSE" } else { "" } }
+}
+
+/// A table in the list, and the columns that are named with it.
+priv fn listed(ast: sql.Ast, all: sql.List<sql.Place>, i: u32) -> (sql.Id<sql.From>, sql.Names) fails { expr.Error } {
+    let .Table { table, columns } = ast.place(ast.item(all, i)) else { fail unsupported("this statement", 0) }
+    (table, columns)
+}
+
+fn Tidy.table(x: Tidy, ast: sql.Ast, i: u32) -> (sql.Id<sql.From>, sql.Names) fails { expr.Error } { listed(ast, x.tables, i)? }
+
+/// An amount of memory as Postgres's settings take it, in kB. Nothing here uses it.
+priv fn check_buffers(ast: sql.Ast, x: sql.Setting) fails { expr.Error } {
+    let (size, hint) = kilobytes(copy.word_of(ast, "buffer_usage_limit", x.value)?)
+    // Postgres rounds first.
+    if size is .Some(n) && (n >= -0.5 && n <= 0.5 || n >= 127.5 && n <= 16777216.5) { return }
+    fail expr.Error { code: "22023", message: "BUFFER_USAGE_LIMIT option must be 0 or between 128 kB and 16777216 kB", hint }
+}
+
+/// The amount, or perhaps a hint why it isn't one.
+priv fn kilobytes(text: str) -> (Option<f64>, str) {
+    let word: str = text.trim()
+    let end: u64 = 0
+    while end < word.len() {
+        let c = word.byte(end)
+        if !(c >= '0' && c <= '9' || c == '.' || end == 0 && (c == '-' || c == '+')) { break }
+        end += 1
+    }
+    let number: Option<f64> = try std.num.parse_f64(word[..end])
+    let .Some(n) = number else { return (.None, "") }
+    let unit: str = word[end..].trim()
+    let size = match unit {
+        "" | "kB" => n
+        "B" => n / 1024.0
+        "MB" => n * 1024.0
+        "GB" => n * 1048576.0
+        "TB" => n * 1073741824.0
+        _ => return (.None, "Valid units for this parameter are \"B\", \"kB\", \"MB\", \"GB\", and \"TB\".")
+    }
+    if size > 2147483647.0 || size < -2147483648.0 { return (.None, "Value exceeds integer range.") }
+    (.Some(size), "")
+}
+
+/// What to say of the tables that were found: a warning for each that isn't one.
+fn Tidy.check(x: Tidy, ast: sql.Ast, found: [catalog.Named], mut notices: Vec<catalog.Notice>) fails { expr.Error } {
+    let what = if x.vacuums { "vacuum" } else { "analyze" }
+    for i in 0..found.len() {
+        let (_, names) = x.table(ast, i.to_u32())?
+        match found[i] {
+            .Index { name } => {
+                if !x.vacuums && names.len > 0 { fail unsupported("columns of an index", 0) }
+                notices.push(catalog.Notice { code: "01000", message: "skipping \"$name\" --- cannot $what non-tables or special system tables", warning: true })
+            }
+            .System { name } => if names.len > 0 { fail unsupported("columns of system table \"$name\"", 0) }
+            .Table { table } => {
+                let seen: Vec<u32> = []
+                for k in 0..names.len {
+                    let name = ast.name(names, k)
+                    let .Some(column) = table.column(name) else { fail refused("42703", "column \"$name\" of relation \"${table.name}\" does not exist") }
+                    if seen.contains(column) { fail refused("42701", "column \"$name\" of relation \"${table.name}\" appears more than once") }
+                    seen.push(column)
+                }
+            }
+        }
+    }
+}

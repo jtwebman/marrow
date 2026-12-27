@@ -57,6 +57,16 @@ CHOSEN = [
      "update t set a = 0", "update t set b = null, a = 0", "update t set c = 200 where c = 5", "select * from t order by c"],
     ["create table t (a int default 1/0, b int check (1/0 > b))", "insert into t (b) values (1)", "insert into t (a) values (1)", "insert into t select 1, 1 where false"],
     ["create table t (a varchar(3), b numeric(4,1), c text)", "insert into t values ('abcd', 1, '')", "insert into t values ('abc  ', 1234.56, '')", "insert into t values ('abc', 123.45, 'x')", "update t set a = 'abcd'", "update t set a = 'abcd'::varchar(3), b = 99.95", "select *, a || '!' from t"],
+    # char(n): spaces at the end count for nothing, but come back
+    ["create table t (a char(4) primary key, b char unique, c bpchar)", "insert into t values ('ab', 'x', 'c  '), ('b', 'y', 'c')", "insert into t values ('ab  ', 'z', '')", "insert into t values ('ac', 'x ', '')", "insert into t values ('abcde', 'z', '')", "insert into t values ('ac', 'zz', '')", "insert into t values ('abcd   ', 'z   ', 'd ')", "insert into t values (12, true, 1.50)", "insert into t values (12, 1, 1.50), ('', '', '')", "insert into t values (12345, 'w', '')",
+     "select * from t order by a", "select a, a || '|', b || '|', c || '|' from t order by a desc", "select a from t where a = 'ab'", "select a from t where a = 'ab '", "select a from t where a = 'ab '::text", "select a from t where a = 'ab'::text", "select a from t where a = 'ab '::varchar", "select a from t where a > 'ab' order by a", "select a from t where a <= 'ab  ' order by a", "select a from t where a = 'ab    '", "select a from t where a between 'a' and 'ac '", "select a from t where a in ('ab', 'b ', 'x') order by a", "select a from t where a like 'ab'", "select a from t where a like 'ab  '", "select a from t where b = 'x'", "select a from t where c = 'c' order by a", "select a::int + 1 from t where a = '12'", "select a::int from t where a = 'ab'", "select count(*), min(a), max(a), min(b), max(c) from t",
+     "update t set a = 'ab ' where a = 'ab'", "update t set a = a || 'x' where a = 'ab'", "update t set a = 'b' where a = 'abx'", "update t set c = c || 'd', b = 'q' where a = 'abx' returning *, old.c, new.a || '|'", "update t set a = 'abcde'", "update t set a = 'abcde'::char(4) where a = 'b' returning a", "delete from t where a = 'abx ' returning a", "select * from t order by a", "insert into t select a, '9', b from t where a = 'nope'"],
+    ["create table t (a bpchar primary key, b int)", "insert into t values ('a  ', 1)", "insert into t values ('a', 2)", "insert into t values (E'a\t', 3), ('a!', 4), ('', 5), ('   ', 6)", "insert into t values (E'a\t', 3), ('a!  ', 4), ('  ', 5)", "select a, b from t order by a", "update t set a = 'a' where b = 1", "select a, b from t where a = 'a    '", "update t set a = a || '    ' where b = 1", "select a, b from t order by a desc", "update t set a = 'a          ' where b = 1", "select a, b from t where a >= 'a' and a < 'a!'", "delete from t where a = ''", "select * from t order by a"],
+    ["create table t (a bpchar primary key, b char(300), c char(6000), d bpchar)", "insert into t values ('a%s', 'b', 'c', %s)" % (" " * 300, LONG), "insert into t values ('a%s', null, null, null)" % (" " * 600), "select a, b, d from t", "select a || '|', b || '|', c || '|', d || '|', d = %s, c = 'c ', c like '%%   ', c like 'c ' from t" % LONG, "update t set d = 'x', c = 'y' where a = 'a'", "select a, c || '|', c like '%   ', d from t"],
+    ["create table t (a bpchar primary key, b int)", "insert into t values ('b'::char(70000), 1)", "select a || '|', a = 'b', a like 'b', a like 'b %', a like '%  ' from t", "update t set a = a::char(65537)", "select a || '|', a = 'b ', a like 'b', a like '%  ' from t where a = 'b'", "update t set a = a::char(65536), b = 2", "select a || '|', a like '%  ', b from t", "update t set a = 'b '", "select * from t"],
+    ["create table t (a char(4), b char(4), primary key (a, b), unique nulls not distinct (b))", "insert into t values ('a', 'b'), ('a ', 'c'), ('a!', 'd')", "insert into t values ('a   ', 'b ')", "insert into t values ('c', 'b ')", "select * from t where a = 'a' order by b desc", "select * from t where a = 'a' and b = 'c'", "select * from t order by a, b", "update t set b = 'd' where b = 'c'", "update t set a = 'zz' where a < 'a!'", "select * from t order by a, b"],
+    ["create table t (a char(4) default 'x', b char default 'y ', c bpchar default 'z ', d char(2) check (d <> 'no'))", "insert into t default values", "insert into t (d) values ('no ')", "insert into t (d) values ('n')", "select *, c || '|' from t order by d", "create table u (a char(2) default 'xyz')", "insert into u default values", "select * from u"],
+    ["values ('a'::char(3)), ('b'::char(3))", "values ('a'::char(3)), ('b'::char(4))", "values ('a'::char(3)), ('b'::text)", "values ('a'::text), ('b'::char(3))", "values ('a'::char(3)), ('b')", "select 'a'::bpchar x, 'a '::bpchar x order by x", "select 'a'::bpchar x, 'a'::bpchar x order by x", "select 1.0 x, 1.00 x order by x", "select 'a'::char(3), 'a'::char, 'a'::bpchar, 'abc'::char, char 'abc', bpchar 'a ', 'a'::char(3) as z", "select 'a'::char(0)", "select 'a'::bpchar(3), 'a'::character(2)"],
     ["create table t (a int not null, b text)", "insert into t values (null, '%s')" % ("é" * 40), "insert into t values (null, '%s')" % ("x" * 64), "insert into t values (null, '%s')" % ("x" * 65), "insert into t values (null, E'a\\nb')"],
     # UPDATE
     ["create table t (a int primary key, b int, c text)", "insert into t values (1, 10, 'x'), (2, 20, 'y'), (3, 30, null)", "update t set b = b + a, a = a * 100 where c is not null", "update t set (b, c) = (a, 'z') where a = 3", "update t set (b, c) = row(b, default) where a = 3", "update t set (b, c) = (1, 2, 3)", "update t set (b) = (1)", "update t set (b) = row(1)", "update t set b = 1, b = 2", "update t set nope = 1",
@@ -93,12 +103,15 @@ TYPES = {
     "float8": ["0", "1", "1.5", "-0.0", "'nan'", "'infinity'", "null", "1e300"],
     "text": ["''", "'a'", "'b'", "'ab'", "'abc'", "'B'", "'é'", "null", "'z'", LONG],
     "varchar(4)": ["''", "'a'", "'b'", "'abcd'", "'ab  '", "null", "'z'"],
+    "char(4)": ["''", "'a'", "'a  '", "'b'", "'abcd'", "'ab  '", "'é'", "null", "'z'", "'abcd  '"],
+    "char": ["''", "'a'", "'a '", "'b'", "' '", "null", "'z'"],
+    "bpchar": ["''", "'a'", "'a '", "'a    '", "'b'", "'ab  '", "null", "'z'", LONG],
     "bool": ["true", "false", "null"],
     "timestamp": ["'2020-01-01'", "'2020-01-02 03:04:05'", "'infinity'", "null", "'1999-12-31 23:59:59.5'"],
     "uuid": ["'00000000-0000-0000-0000-000000000001'", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "null"],
 }
 NUMBERS = ("int", "smallint", "bigint", "numeric(6,2)", "numeric", "float8")
-WORDS = ("text", "varchar(4)")
+WORDS = ("text", "varchar(4)", "char(4)", "char", "bpchar")
 
 
 class Table:
@@ -118,6 +131,8 @@ class Table:
                 part += " default " + r.choice([v for v in TYPES[t] if v != LONG])
             if r.random() < 0.12 and t in NUMBERS:
                 part += " check (%s %s %s)" % (n, r.choice(["<", ">", "<>", ">="]), r.choice(["-2", "0", "4", "50"]))
+            if r.random() < 0.12 and t in WORDS:
+                part += " check (%s %s %s)" % (n, r.choice(["<", ">", "<>", ">="]), r.choice(["'a '", "'b'", "''", "'a '::text"]))
             if r.random() < 0.2:
                 part += " unique" + r.choice(["", "", " nulls not distinct"])
                 self.unique.append(n)
@@ -469,6 +484,13 @@ def plain(answer):
     return re.sub(r"(?<=\t)-0(?=\t|$)", "0", re.sub(r"(\.\d*?)0+(?=\t|$)", lambda m: m.group(1) if m.group(1) != "." else "", answer))
 
 
+def loose(answer):
+    """Without the spaces at the end of a `bpchar`, which don't count when rows are put in order."""
+    head, *rows = plain(answer).split("\t|\t")
+    spaced = [bool(re.search(r":bpchar$|:1042:-1:", x)) for x in head.split("\t")[2 + ("\trows\t" in head):]]
+    return [head] + ["\t".join(v.rstrip(" ") if i < len(spaced) and spaced[i] else v for i, v in enumerate(x.split("\t"))) for x in rows]
+
+
 def alike(statement, a, b):
     """Whether two answers say the same, as far as a statement settles it."""
     if "\t@" in a or "\t@" in b:
@@ -476,6 +498,9 @@ def alike(statement, a, b):
     if a == b:
         return True
     if "order by" not in statement and rows_sorted(a) == rows_sorted(b) or plain(a) == plain(b):
+        return True
+    # 'a' and 'a ' are equal, so either may come first, be cut off by a limit, or be the lowest.
+    if a.startswith("ok") and b.startswith("ok") and loose(a) == loose(b) and (rows_sorted(a) == rows_sorted(b) or re.search(r"\b(limit|offset|min|max)\b", statement)):
         return True
     # Of several rows that can't be stored, each may meet another one first.
     x, y = a.split("\t"), b.split("\t")

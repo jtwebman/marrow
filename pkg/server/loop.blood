@@ -15,10 +15,18 @@ pub trait Engine<W: ?Discard> {
     fn woken_late(mut e: Self, w: W, id: ConnId)
     /// Someone called `Posts.tell`. If that's about a connection that waits, return it, and it gets a turn.
     fn told(mut e: Self, w: W, about: u32, word: u64) -> Option<ConnId>
+    /// When the next connection's time is up, by the clock that never goes back.
+    fn next_due(e: Self) -> Option<u64>
+    /// One whose time is up at `now`, once for each. It gets a turn.
+    fn overdue(mut e: Self, w: W, now: u64) -> Option<Due>
     /// Buffers grow by this much. False if there's no memory for it, and then the connection is closed.
     fn may_hold(mut e: Self, w: W, bytes: u64) -> bool
     fn let_go(mut e: Self, w: W, bytes: u64)
 }
+
+/// If it `ends`, its next turn closes the connection, and nobody waits for a client that doesn't read.
+@derive(Copy, Eq, Show)
+pub struct Due { pub id: ConnId, pub ends: bool }
 
 /// Nanoseconds: since 1970, and by a clock that never goes back.
 @derive(Copy, Eq, Show)
@@ -118,7 +126,7 @@ pub fn Loop.run<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut 
 /// Waits for events, for at most `wait` nanoseconds, and handles them. False once the server stops; then all of its
 /// connections are closed.
 pub fn Loop.turn<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut e: E, wait: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let most: Option<u64> = if l.again.len() > 0 || l.is_new { .Some(0) } else if l.is_full { .Some(FULL_WAIT) } else { wait }
+    let most: Option<u64> = if l.again.len() > 0 || l.is_new { .Some(0) } else { sooner(if l.is_full { .Some(FULL_WAIT) } else { wait }, e.next_due(), std.sys.Clock.now()) }
     l.is_new = false
     let ready = std.mem.take(mut l.ready)
     let _ = std.sys.Poll.wait(mut l.poll, mut ready, most)?
@@ -131,6 +139,7 @@ pub fn Loop.turn<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut
     // Looked at every time: a wake is only a hint that there may be some.
     let mail = posts.collect(l.me)
     for m in mail.items { l.on_mail(w, mut e, m) }
+    l.on_time(w, mut e)
     let again = std.mem.take(mut l.again)
     for id in again {
         if l.has(id) {
@@ -144,6 +153,23 @@ pub fn Loop.turn<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut
     !mail.stop
 }
 
+/// How long to wait: until `due`, but no longer than `wait`.
+priv fn sooner(wait: Option<u64>, due: Option<u64>, now: u64) -> Option<u64> {
+    let .Some(at) = due else { return wait }
+    let left = if at > now { at - now } else { 0 }
+    .Some(if wait is .Some(x) { std.num.min(x, left) } else { left })
+}
+
+/// Gives those a turn whose time is up. Only for those that were when it began, so that nobody is kept waiting.
+priv fn Loop.on_time<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if e.next_due() is .None { return }
+    let now = std.sys.Clock.now()
+    while e.overdue(w, now) is .Some(due) {
+        if !l.has(due.id) { continue }
+        if due.ends && l.conns[due.id.at.to_u64()].is_blocked { l.drop_conn(w, mut e, due.id) } else { l.rouse(w, mut e, due.id) }
+    }
+}
+
 priv fn Loop.has(l: Loop, id: ConnId) -> bool {
     let at = id.at.to_u64()
     at < l.conns.len() && l.conns[at].is_open && l.conns[at].turn == id.turn
@@ -152,9 +178,18 @@ priv fn Loop.has(l: Loop, id: ConnId) -> bool {
 priv fn Loop.on_mail<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, m: Mail) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match m {
         .Wake { id } => if l.has(id) { l.wake(w, mut e, id) } else { e.woken_late(w, id) }
-        .Tell { about, word } => if e.told(w, about, word) is .Some(id) && l.has(id) { l.wake(w, mut e, id) }
+        .Tell { about, word } => if e.told(w, about, word) is .Some(id) && l.has(id) { l.rouse(w, mut e, id) }
         .Adopt { fd, is_extra } => l.adopt(w, mut e, fd, is_extra)
     }
+}
+
+/// Like `wake`, but also if it waits for its client.
+priv fn Loop.rouse<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at = id.at.to_u64()
+    if l.conns[at].is_parked { return l.wake(w, mut e, id) }
+    if l.conns[at].is_queued { return }
+    l.conns[at].need = 0
+    if !l.conns[at].is_blocked { l.serve(w, mut e, id) }
 }
 
 priv fn Loop.wake<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
