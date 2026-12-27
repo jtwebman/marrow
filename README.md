@@ -31,6 +31,7 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 
 - **[The full plan](plan.md):** the design, the guarantees, the research behind it and the risks
 - **[The backlog](BACKLOG.md):** every task, what's done and what's next
+- **[Storage design](docs/storage.md):** how data stays safe through crashes
 - **[Measurements](docs/speed.md):** what we've timed so far, against stock Postgres
 - **[Agent guide](AGENTS.md):** Marrow is built with AI coding agents, and this is how they work on it
 
