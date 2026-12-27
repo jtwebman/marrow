@@ -4,7 +4,7 @@ import textwrap
 
 import psycopg
 
-NOTICE = """// Postgres's operators, implicit casts, a few of its functions, and names: read from its system tables.
+NOTICE = """// Postgres's operators, implicit casts, functions, and names: read from its system tables.
 // Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 // Portions Copyright (c) 1994, The Regents of the University of California
 // See licenses/postgresql.txt.
@@ -13,7 +13,6 @@ NOTICE = """// Postgres's operators, implicit casts, a few of its functions, and
 
 # In the order of `types.ALL`, so that a type's place is its code. `unknown` follows them.
 OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid unknown".split()
-FUNCTIONS = "avg count like_escape max min now sum transaction_timestamp".split()
 
 
 def names(title, const, words):
@@ -21,20 +20,30 @@ def names(title, const, words):
     return [f"/// {title}", f'priv const {const}: str = """'] + ["     " + x + " " for x in lines] + ['    """', ""]
 
 
+def source(name, count, src, is_cast):
+    """What does the work: functions with the same source do the same. One written in SQL is known by its name."""
+    if is_cast:
+        return "cast"
+    if not src or " " in src.strip():
+        return f"{name}/{count}"
+    return src.strip()
+
+
 def main():
     sys.stdout.reconfigure(newline="\n")
     with psycopg.connect("host=127.0.0.1 user=postgres dbname=postgres") as conn:
         ask = lambda sql: conn.execute(sql).fetchall()
         types = {oid: row for oid, *row in ask("select oid::int4, typname::text, format_type(oid, null), typcategory::text, typispreferred from pg_type")}
-        operators = ask("""select oprname::text, oprleft::int4, oprright::int4, oprresult::int4 from pg_operator
-            where oprcode <> 0 order by oprname collate "C", oid""")
-        functions = ask(f"""select proname::text, pronargs, coalesce(proargtypes[0], 0)::int4, coalesce(proargtypes[1], 0)::int4, prorettype::int4
-            from pg_proc where proname = any('{{{",".join(FUNCTIONS)}}}') and pronamespace = 'pg_catalog'::regnamespace order by proname collate "C", oid""")
+        operators = ask("""select oprname::text, oprleft::int4, oprright::int4, oprresult::int4, proname::text, prosrc from pg_operator o join pg_proc p
+            on p.oid = oprcode order by oprname collate "C", o.oid""")
+        functions = ask("""select proname::text, prokind::text || provolatile::text || case when proisstrict then 's' else '-' end || case when proretset then 'r' else '-' end,
+                prorettype::int4, string_to_array(proargtypes::text, ' ')::int4[], provariadic::int4, pronargdefaults, pg_get_expr(proargdefaults, 0), prosrc,
+                exists (select from pg_cast where castfunc = p.oid and pronargs = 1)
+            from pg_proc p where pronamespace = 'pg_catalog'::regnamespace order by proname collate "C", oid""")
         casts = ask("select castsource::int4, casttarget::int4 from pg_cast where castcontext = 'i' and castsource <> casttarget order by oid")
-        other = [n for n, in ask("select distinct proname::text from pg_proc where pronamespace = 'pg_catalog'::regnamespace order by 1") if n not in FUNCTIONS]
         type_names = [n for n, in ask("select typname::text from pg_type where typnamespace = 'pg_catalog'::regnamespace and typname !~ '^_' order by 1")]
 
-    used = {t for row in operators for t in row[1:]} | {t for row in functions for t in row[2:]}
+    used = {t for row in operators for t in row[1:4]} | {t for row in functions for t in [row[2], row[4], *(row[3] or [])]}
     code = {}
     for oid, (name, *_) in types.items():
         if name in OURS:
@@ -61,17 +70,28 @@ def main():
         first.setdefault(row[0], i)
     out += [f"priv const OPERATOR_NAMES: [Named; {len(first)}] = ["]
     out += [f'    Named {{ name: "{n}", first: {i} }},' for n, i in first.items()] + ["]", ""]
-    sig = lambda left, right, result: f"Signature {{ args: [{code[left]}, {code[right]}], result: {code[result]} }},"
+    assert max(c for oid, c in code.items() if oid) < 255
+    sources = []
+    for *_, name, src in operators:
+        if source(name, 2, src, False) not in sources:
+            sources.append(source(name, 2, src, False))
+    sig = lambda left, right, result, name, src: f"Signature {{ args: [{code[left]}, {code[right]}], result: {code[result]}, source: {sources.index(source(name, 2, src, False))} }},"
     out += ["/// A prefix operator's first argument is 255.", f"priv const OPERATORS: [Signature; {len(operators)}] = ["]
     out += ["    " + " ".join(sig(*row[1:]) for row in operators[i:i + 3]) for i in range(0, len(operators), 3)] + ["]", ""]
-    first = {}
-    for i, row in enumerate(functions):
-        first.setdefault(row[0], i)
-    out += [f"priv const FUNCTION_NAMES: [Named; {len(first)}] = ["]
-    out += [f'    Named {{ name: "{n}", first: {i} }},' for n, i in first.items()] + ["]", ""]
-    out += ["/// Arguments that aren't there are 255.", f"priv const FUNCTIONS: [Signature; {len(functions)}] = ["]
-    out += ["    " + " ".join(sig(*row[2:]) for row in functions[i:i + 3]) for i in range(0, len(functions), 3)] + ["]", ""]
-    out += names("Functions Postgres has and we don't.", "OTHER_FUNCTIONS", other)
+    out += ["/// What does an operator's work, in Postgres's source."] + [f"priv const SOURCES: [str; {len(sources)}] = ["]
+    out += textwrap.wrap(" ".join(f'"{x}",' for x in sources), 150, initial_indent="    ", subsequent_indent="    ") + ["]", ""]
+    out += ["/// One function a line, sorted by name: its name; a letter each for its kind, its volatility, `s` if it's null for a null, and `r` if it",
+            "/// returns a set; its result; its arguments; what the last one repeats, if it's variadic; how many have defaults; and what does its work.",
+            'priv const FUNCTIONS: str = """']
+    for name, flags, result, args, variadic, defaults, _, src, is_cast in functions:
+        shown = ",".join(str(code[a]) for a in args or []) or "-"
+        out.append(f"    {name} {flags} {code[result]} {shown} {code[variadic] if variadic else '-'} {defaults} {source(name, len(args or []), src, is_cast)}")
+    out += ['    """', ""]
+    out += ["/// The defaults of the last arguments, for functions that have them.", 'priv const DEFAULTS: str = """']
+    for name, _, _, args, _, defaults, text, *_ in functions:
+        if defaults:
+            out.append(f"    {name}/{len(args)} {text}")
+    out += ['    """', ""]
     out += names("Every type Postgres has.", "TYPE_NAMES", type_names)
     print("\n".join(out[:-1]))
 

@@ -1,11 +1,13 @@
 """Compares pkg/expr with stock Postgres. Run it through scripts/expr-diff.sh.
 
 expr_diff.py make SEED COUNT CASES     write random queries over a few rows
+expr_diff.py functions SEED COUNT CASES  write random calls of every function and operator we have
 expr_diff.py ask CASES ANSWERS         answer them with stock
 expr_diff.py compare CASES STOCK OURS  report every difference
 expr_diff.py sample COUNT CASES STOCK OURS
                                        print at most COUNT queries of each sort with stock's answers, for the repo
 """
+import math
 import random
 import re
 import sys
@@ -136,10 +138,16 @@ CHOSEN = [(rows, q, []) for rows in ("all",) for q in [
         "xd between 1 and 2", "xd || 'x'", "xd = ob", "-xd"]),
 ]] + [("all", q, []) for q in [
     "select sum(r4), avg(r4) from t where id < 5", "select min(r4), max(r4) from t", "select max(ob), min(ob) from t", "select sum(ob) from t", "select avg(ob) from t", "select max(nm), min(nm) from t", "select sum(nm) from t",
+    "select abs(sum(i4)) from t", "select abs(sum(i4)), i4 from t", "select sum(abs(sum(i4))) from t", "select lower(max(txt)), abs(1) from t", "select int4(sum(i4)) from t", "select abs(i4) from t having abs(1) = 1", "select abs(max(i4)) + i4 from t",
+    "select id from t where 1/i4 = 1 and bit_length(txt) = 8", "select id from t where 1/i4 = 1 and quote_literal(i4) = '1'", "select id from t where 1/i4 = 1 and lpad(txt, 3) = 'x'", "select id from t where 1/i4 = 1 and round(num) = 1", "select id from t where 1/i4 = 1 and log(num) = 1",
+    "select id from t where 1/i4 = 1 and lower(upper(txt)) = 'x'", "select lower(nm), upper(nm), initcap(nm) from t where id = 7", "select lower('É'::name), lower('É'::text::name), lower('É' || nm), upper(coalesce(txt, nm)), upper(coalesce(nm, txt)) from t where id = 7",
+    "select nm ilike 'HÉLLO', txt ilike 'HÉLLO', txt ilike nm, txt ilike 'H_LLO', nm::text ilike 'HÉLLO', txt not ilike 'hÉ%' from t where id = 7", "select abs(distinct i4) from t", "select abs(*) from t", "select abs(i4 order by i4) from t", "select abs(i4) filter (where b) from t",
+    "select now() is null, transaction_timestamp() is null from t", "select row_number() from t", "select int4('1'), text(null), uuid(null), text(5), name(5) from t where id = 1", "select int4('x') from t", "select uuid(5) from t", "select date(5) from t", "select nope('x') from t", "select abs() from t", "select abs(1, 2) from t",
     "select max(qc), min(qc) from t", "select max(xd) from t", "select count(xd), count(qc), count(nm) from t", "select sum(1e38::real) from t", "select avg(0.1::real), sum(0.1::real) from t",
     *("select id from t where 1/i4 = 5 and %s" % c for c in ["ob = 77", "ob = 77::int8", "i4::oid = 77", "ob::int4 = 77", "nm = 'zz'", "nm::text = 'zz'", "nm = 'zz'::text", "qc = 'z'", "qc::text = 'z'", "xd = 77", "r4 = 77", "r4 = 77.0::float8", "r4::float8 > 1e300", "txt::name = 'zz'", "nm like 'zz%'"]),
     *("select id from t where 1/i4 + 1 = 5 and %s" % c for c in ["i4::oid > 4294967294", "ob::int4 > 2147483646", "i8::oid = 77", "nm::text > 'zz'", "txt::name > 'zz'", "qc::text > 'zz'", "i4::name = 'zz'", "nm::varchar > 'zz'", "nm::bpchar > 'zz'", "r4::float8 = 77", "ob::int8 = 77"]),
 ]] + [(rows, q, params) for rows, q, params in [
+    *(("1", "select %s from t" % c, ["- 1"]) for c in ["int4($1)", "text($1)", "bool($1)", "uuid($1)", "oid($1)", '"char"($1)', "name($1)", "float4($1)", "abs($1)", "lower($1)", "length($1)", "concat($1)", "quote_literal($1)", "num_nulls($1)", "sqrt($1)", "round($1)", "abs($1::int)"]),
     ("1", "select ob = $1, nm = $2, qc = $3, xd = $4, r4 = $5 from t", ["- 1", "- 1", "- 1", "- 1", "- 1"]), ("1", "select $1 + r4, $2::oid, $3::real from t", ["- 1", "- 1", "- 1"]), ("1", "select $1 = 1, $2 = 1, $3 || 'x', $4 || 'x' from t", ["oid 1", "xid 1", "name 1", "char 1"]),
     ("all", "select id from t where ((txt || txt) = ('-1' || $2)) and (($2 || '42')::boolean) and (not ($1::boolean))", ["- 5", "timestamp 54"]),
     ("0", "select id from t where b and 1/$1 = 1", ["- 0"]), ("0", "select id from t where b and 1/i4 = $1", ["- 1"]), ("all", "select id from t where 1/i4 = 1 and $1 + 1 between symmetric 5 and 6", ["- 1"]),
@@ -227,6 +235,14 @@ class Maker:
             if self.chance(self.wrong / 4):
                 name = r.choice(["foo", "public.int4", "int4(3)", "nowhere.foo", "numeric(0)", "numeric(1,2000)", "varchar(0)", "date", "pg_catalog.int4", "timestamp(9)", "numeric(a)", "text[]", "oid(3)", "float(0)", "float(54)", "float(25)", "name(3)", "real[]", "cid", "foo[]"])
             return "cast(%s as %s)" % (self.make(of, depth - 1), name) if self.chance(0.5) else "%s::%s" % (sub(of), name)
+        if self.chance(0.12):
+            fits = EXACT.get(t)
+            if fits:
+                name, takes, _, variadic = r.choice(fits)
+                if variadic:
+                    takes = takes[:-1] + [r.choice(TYPES) for _ in range(r.randint(0, 3))]
+                small = name in ("repeat", "lpad", "rpad", "factorial")
+                return "%s(%s)" % (name, ", ".join(argument(r, self, of, name, j) if small or self.chance(0.4) else self.make(of if of in TYPES else r.choice(TYPES), depth - 1) for j, of in enumerate(takes)))
         if self.chance(self.wrong / 4):
             return r.choice(["foo(%s)", "count(%s)", "lower(%s)", "max(%s)", "abs(%s)", "now(%s)", "int4(%s)", "%s between 1 and 2", "row(%s)", "array[%s]", "@ %s", "sum(distinct %s)", "nowhere.f(%s)",
                              "%s collate \"C\"", "%s operator(pg_catalog.+) 1", "%s operator(public.+) 1", "%s operator(nowhere.+) 1", "%s ^ 2", "%s ~ 'a'", "~ %s", "%s similar to 'a'", "(%s).x", "%s[1]",
@@ -287,6 +303,130 @@ class Maker:
         return s + tail
 
 
+# What isn't exact: stock takes these from the C library, and ours may differ in the last digits.
+ROUGH = ("sin cos tan cot asin acos atan sinh cosh tanh asinh acosh atanh atan2 sind cosd tand cotd asind acosd atand atan2d exp ln log log10 pow power dexp dpow dlog1 dlog10 "
+         "cbrt dcbrt erf erfc degrees radians ^ ||/").split()
+SPECIAL = {
+    "format": ["%s", "%s %s", "%I", "%L", "%-5s|", "%5s|", "%2$s %1$s", "%*s|", "%1$*2$s", "%%", "%", "%x", "%5", "%0$s", "%-*s|", "%3$s", "%é", "%*1s", "%99999999999s", "a%sb%Ic"],
+    "unistr": ["\\0061b", "\\+000061", "\\u0061", "\\U00000061", "\\\\", "\\", "\\zz", "\\d83d\\de00", "\\d83d", "\\0000", "\\u12", "é\\00e9"],
+}
+SHAPES = ["", "a", "abc", "ABC abc", "héllo wörld", "日本語", "  a b  ", "abcabcabc", "a,b,,c", "ǅ ß ŉ İ", "O'Neil", "a\\b", "%s", "MiXed_Case-3rd o'clock", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "😀a", "\t x \n", "bc", ",", "b", "xyz", "select", "é", "ΑΣ ας Σ", "ǆ ﬁ", "ÀÉÎ x"]
+COUNTS = [0, 1, 2, 3, 4, 5, 7, 10, 31, 32, 63, 64, 65, 100, 1000, -1, -2, -3, -5, -100, 97, 233, 26085, 55296, 57344, 1114111, 1114112, 2147483647, -2147483648]
+WIDE = [2147483648, 4294967296, 9223372036854775807, -9223372036854775808, 9223372036854775806, 1000000007, -6700417, 48, 18]
+NUMERICS = ["0", "1", "-1", "2", "0.5", "-0.5", "1.5", "2.5", "-2.5", "10", "100", "0.1", "0.001", "123.456", "-123.456", "1.2500", "9999.9999", "1e10", "1e-10", "1e100", "1e-100", "12345678901234567890.123456789", "3.00", "0.00",
+            "99999999999999999999", "2.718281828459045", "0.9999999999", "1.0000000001", "-7", "7.5", "1e200", "6e3", "-6000", "5e2", "NaN", "Infinity", "-Infinity", "0.000000000000000123", "144", "1e-20", "15241578750190521"]
+FLOATS = ["0", "-0", "1", "-1", "0.5", "-0.5", "0.25", "1.5", "2.5", "-2.5", "3.5", "30", "45", "60", "90", "120", "135", "180", "270", "360", "-30", "-90", "-405", "1000", "1e10", "1e-10", "1e300", "-1e300", "1e-300", "5e-324", "1.7976931348623157e308",
+          "NaN", "Infinity", "-Infinity", "0.1", "0.7071067811865476", "0.8660254037844386", "2.718281828459045", "3.141592653589793", "709.7", "710", "-745", "-746", "20", "1e22", "123456.789", "0.49999999999999994", "2", "8", "27", "-27", "100"]
+
+
+def ours():
+    """The functions and operators we have: a name, what it takes, and what it gives."""
+    text = open("pkg/expr/catalog.blood", encoding="utf-8").read()
+    have = set(re.findall(r'\("([^"]+)", \.', open("pkg/calls/calls.blood", encoding="utf-8").read()))
+    codes = re.search(r'OURS = "(.*?)"', open("scripts/expr_catalog.py", encoding="utf-8").read())[1].split()[:-1]
+    kinds = [m for m in re.findall(r'TypeInfo \{ name: "((?:[^"\\]|\\.)*)"', text)]
+    named_code = lambda c: codes[int(c)] if int(c) < len(codes) else kinds[int(c)] if int(c) < len(kinds) else ""
+    functions = []
+    for line in re.search(r'const FUNCTIONS: str = """\n(.*?)\n    """', text, re.S)[1].splitlines():
+        name, flags, result, args, variadic, _, source = line.split()
+        if source in have and flags[0] == "f":
+            takes = [] if args == "-" else [named_code(a) for a in args.split(",")]
+            functions.append((name, takes, named_code(result), variadic != "-"))
+    names = [(m[0], int(m[1])) for m in re.findall(r'Named \{ name: "((?:[^"\\]|\\.)*)", first: (\d+) \}', text)]
+    operators = [(name, None, None, None) for name, _ in names if name not in ("||", "~~", "~~*", "!~~", "!~~*")]
+    return functions, operators
+
+
+def argument(r, m, t, name, place):
+    if t in ("any", "anyelement") or t not in TYPES:
+        t = r.choice(TYPES)
+    k = r.random()
+    if k < 0.03:
+        return "null"
+    if k < 0.06:
+        return "null::" + named(t)
+    if k < 0.12:
+        return m.wrap(m.make(r.choice(TYPES) if r.random() < 0.3 else t, 1))
+    if k < 0.25:
+        return m.column(t)
+    bare = r.random() < 0.3
+    if t in TEXTS:
+        s = lit(r.choice(SPECIAL[name]) if name in SPECIAL and place == 0 else r.choice(SHAPES))
+    elif t in ("int2", "int4", "int8"):
+        n = r.choice(COUNTS + (WIDE * 3 if t == "int8" else []))
+        return "(%d)::%s" % (n, t) if not bare and t != "int4" else "(%d)" % n if n < 0 else str(n)
+    elif t == "numeric":
+        s = lit(r.choice(NUMERICS) if r.random() < 0.7 else "%s%d.%d" % (r.choice(["", "-"]), r.randrange(10 ** r.randint(1, 25)), r.randrange(10 ** r.randint(1, 25))))
+    elif t in ("float8", "float4"):
+        s = lit(r.choice(FLOATS) if r.random() < 0.7 else repr(r.choice([r.uniform(-1, 1), r.uniform(-720, 720), math.exp(r.uniform(-700, 700))])))
+        if t == "float4" and abs(float(s.strip("'"))) > 3e38 or t == "float4" and 0 < abs(float(s.strip("'"))) < 1e-37:
+            s = "'1.5'"
+    else:
+        s = lit(r.choice(LITERALS[t]))
+    return s if bare else "%s::%s" % (s, named(t))
+
+
+EXACT = {}
+
+
+def find_exact():
+    for f in ours()[0]:
+        if f[0] not in ROUGH:
+            EXACT.setdefault(f[2], []).append(f)
+
+
+def make_calls(seed, count):
+    r = random.Random(seed)
+    functions, operators = ours()
+    names = sorted({f[0] for f in functions})
+    out = [q for q in make(0, 0) if not q.startswith("q\t")]
+    for i in range(count):
+        m = Maker(r, T)
+        m.wrong = 0
+        row = r.randrange(len(ROWS))
+        if r.random() < 0.2:
+            op = r.choice(operators)[0]
+            t = r.choice(NUMBERS + ["text", r.choice(TYPES)])
+            left = argument(r, m, t, op, 1) + " " if r.random() < 0.75 else ""
+            call = "%s%s %s" % (left, op, argument(r, m, m.near(t) if r.random() < 0.7 else r.choice(["int4", t]), op, 1))
+        else:
+            name = r.choice(names)
+            _, takes, _, variadic = r.choice([f for f in functions if f[0] == name])
+            if variadic:
+                takes = takes[:-1] + [r.choice(TYPES) for _ in range(r.randint(0, 5))]
+            if r.random() < 0.05:
+                takes = [r.choice(TYPES) for _ in range(r.randint(0, 4))]
+            shown = "pg_catalog." + name if r.random() < 0.03 else name
+            call = "%s(%s)" % (shown, ", ".join(argument(r, m, t, name, j) for j, t in enumerate(takes)))
+        k = r.random()
+        if k < 0.9:
+            query = "select %s from t" % call
+        elif k < 0.95:
+            query = "select id from t where %s is not null" % call
+        else:
+            query = "select id from t where %s = %s" % (call, call)
+        out.append("\t".join(["q", str(row), esc(query)]))
+    return out
+
+
+def same_but_rounding(query, stock, ours):
+    """Is the only difference in the last digits, in a query with something that isn't exact?"""
+    if not any(re.search(r"(?<!\w)%s\(" % w if w[0].isalpha() else re.escape(w), query) for w in ROUGH):
+        return False
+    a, b = stock.split("\t"), ours.split("\t")
+    if len(a) != len(b) or a[:1] != ["ok"] or b[:1] != ["ok"]:
+        return False
+    for x, y in zip(a, b):
+        if x != y:
+            try:
+                x, y = float(x), float(y)
+            except ValueError:
+                return False
+            if not math.isclose(x, y, rel_tol=1e-14, abs_tol=1e-300):
+                return False
+    return True
+
+
 def mangled(r, query):
     """The query with a word of its expression taken out, doubled, or swapped for another."""
     m = re.match(r"(select id from t where |select |values )(.*?)( from t.*)?$", query, re.S)
@@ -301,6 +441,7 @@ def mangled(r, query):
 
 
 def make(seed, count):
+    find_exact()
     r = random.Random(seed)
     out = []
     ask = lambda *a: out.append("\t".join([a[0]] + [esc(str(x)) for x in a[1:]]))
@@ -494,7 +635,9 @@ def compare(cases, stock, ours):
             reasons[re.sub(r"\S* (.) \S*$", r"\1", o.split("\t")[2])[:60]] += 1
         else:
             seen[kind] += 1
-            if s != o and "\ufffd" not in s:
+            if s != o and same_but_rounding(f[2], s, o):
+                seen["last digits differ"] += 1
+            elif s != o and "\ufffd" not in s:
                 bad.append("%s\n  zone  %s\n  stock %s\n  ours  %s" % (q[:900], zone, s[:500], o[:500]))
     for b in sorted(bad, key=len)[:40]:
         print(b)
@@ -542,6 +685,8 @@ if __name__ == "__main__":
     command, *args = sys.argv[1:]
     if command == "make":
         write(args[2], make(int(args[0]), int(args[1])))
+    elif command == "functions":
+        write(args[2], make_calls(int(args[0]), int(args[1])))
     elif command == "ask":
         s = Stock()
         write(args[1], [s.answer(q) for q in read(args[0])])
