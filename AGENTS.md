@@ -52,6 +52,9 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - `Clone` is automatic, so deriving it is an error. Structs over 64 bytes shouldn't be `Copy`.
 - `Mutex.with` can't run a callback your function was given (`block_expand`). Lock where the work is done instead of wrapping the lock.
 - A `view T` returned by a function loses its methods, and `.clone()` on it gives another view. Go through a slice, or return an owned copy.
+- Another file, even a test beside it, can't call a `priv` method or a method of a `priv` type. The error only says there's no such method.
+- `str.push_byte` traps on bytes of 128 or more. Build a `Vec<u8>` and convert it.
+- `blood test` runs a `(seed, mut t: std.Tape)` test only 8 times, in the slow VM. Add a `verify.property` with many trials, which runs natively.
 - Don't run two `blood build`s in one workspace at the same time.
 - `Map` and `Set` can be slowed down by hostile keys. Use `std.SecureMap` for anything a client controls.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
