@@ -682,10 +682,14 @@ def allowed(statement, a, b, before, script):
         if "err\t40001" in b:
             return "a table that others changed"
         # Stock takes a second kind of lock on the table, behind others who queue for it.
-        if a.startswith("err\t40P01") and b.startswith("ok"):
+        if a.startswith("err\t40P01") and b.startswith(("ok", "err\t23505")):
             return "whoever holds a table needs nothing more"
         if a.startswith("err\t40P01") and b == "waits":
             return "a deadlock that shows once others are gone"
+        if "pg_class_relname_nsp_index" in a and "err\t42P07" in b:
+            return "a name that was taken meanwhile"
+        if a.startswith("err\t22003") and b.startswith("ok") and re.match("insert|update", statement) and re.search(r"create .*index .* where .* and ", script):
+            return "a mistake in an index's condition, after a part that isn't true"
         if a == "waits" and b.startswith("ok") and re.match(r"drop index|select", statement):
             return "whoever reads holds nothing"
     if a == "waits" and b.startswith("err\t23505"):
