@@ -209,7 +209,7 @@ None right now.
 
 ### S4-4 Behave when things run low
 - status: todo
-- deps: S4-1, S2-8
+- deps: S4-1, S2-8b
 - do: the 80/85/90/95% steps in `plan.md`, spare admin connections and the `marrow_health` table.
 - done when: floods of connections, tiny memory and a full disk give the right errors, and it recovers by itself.
 
