@@ -20,7 +20,7 @@ CHOSEN = [
     ["", ";", " ; ; ", "-- nothing", "select 1; ", "select 1;;select 2", "; select 3"],
     ["create table t (a int primary key); insert into t values (1); insert into t values (1); insert into t values (2)", "select * from t", "create table t (a int primary key)", "insert into t values (1); select 1/0; insert into t values (2)", "select * from t", "insert into t values (1); selec; insert into t values (2)", "select * from t", "begin; insert into t values (5); commit; insert into t values (6); select 1/0", "select * from t order by a", "insert into t values (7); rollback; insert into t values (8)", "select * from t order by a", "insert into t values (9); begin; insert into t values (10)", "rollback", "select * from t order by a", "begin; select 1/0; commit; select 2", "commit; select 3", "select 4"],
     ["create table if not exists t (a int); create table if not exists t (a int); drop table if exists nope; select 1", "drop table if exists nope, nope2", "commit", "rollback", "begin; begin; select 1", "commit; commit"],
-    ["select 1 as \"a b\", 'x'::varchar(5) as v, 'y'::text, 1.5::numeric(5,2) as n, 1::int2, 2::int8, 1.5::float8, true, null, now() is null, '2026-01-02'::timestamp(3), '2026-01-02 03:04+00'::timestamptz, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid", "select '\u00e9\u4e2d\U0001f600' as \"\u00e9\", nope", "select '\u00e9' || nope", "select from (values (1)) x(a)", "select"],
+    ["select 1 as \"a b\", 'x'::varchar(5) as v, 'x'::char(5) as w, 'x '::bpchar, 'x'::char, 'y'::text, 1.5::numeric(5,2) as n, 1::int2, 2::int8, 1.5::float8, true, null, now() is null, '2026-01-02'::timestamp(3), '2026-01-02 03:04+00'::timestamptz, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid", "select '\u00e9\u4e2d\U0001f600' as \"\u00e9\", nope", "select '\u00e9' || nope", "select from (values (1)) x(a)", "select"],
 ]
 
 
@@ -69,7 +69,7 @@ class Side:
             for c in range(res.nfields):
                 out += "\t%s:%d:%d:%d:%d" % (esc(res.fname(c).decode()), res.ftype(c), res.fmod(c), res.fsize(c), res.fformat(c))
             for i in range(res.ntuples):
-                out += "\t|" + "".join("\t" + ("\\N" if (v := res.get_value(i, c)) is None else esc(v.decode()) if res.fformat(c) == 0 or res.ftype(c) in (25, 1043) else v.hex()) for c in range(res.nfields))
+                out += "\t|" + "".join("\t" + ("\\N" if (v := res.get_value(i, c)) is None else esc(v.decode()) if res.fformat(c) == 0 or res.ftype(c) in (25, 1042, 1043) else v.hex()) for c in range(res.nfields))
             return out
         fields = [(res.error_field(f) or b"").decode() for f in FIELDS]
         return "\t".join(["err"] + [esc(x) for x in fields[1:]] + [(res.error_field(F.STATEMENT_POSITION) or b"0").decode(), fields[0]])

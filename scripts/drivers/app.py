@@ -39,6 +39,8 @@ VALUES = {
     "numeric(8,2)": [Decimal("1.005"), Decimal("-999999.99")],
     "text": ["", "it's", "caf\u00e9 \U0001f600", "a\tb\n\\", "x" * 70000],
     "varchar(5)": ["abcde", ""],
+    "char(5)": ["abcde", "", "a ", "\u00e9"],
+    "bpchar": ["b  ", "b", ""],
     "timestamp": [dt.datetime(2000, 1, 1), dt.datetime(1969, 12, 31, 23, 59, 59, 999999), dt.datetime(9999, 12, 31)],
     "timestamptz": [dt.datetime(2026, 12, 27, 9, 30, tzinfo=UTC), dt.datetime(1, 1, 2, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))],
     "uuid": [uuid.UUID(int=0), uuid.UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")],

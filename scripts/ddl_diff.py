@@ -23,10 +23,10 @@ CHOSEN = [
     ["create table t ()", "\\d"],
     ["create table t (a int, b int, a text)", "create table t (ctid int)", "create table t (a int, tableoid int)", "create table t (xmin int, xmin int)", "create table t (a nope)", "create table t (a int, a nope)", "create table t (a nope, ctid int)", "create table t (oid int)", "\\d"],
     ["create table t (a bool, b boolean, c int2, d smallint, e int, f integer, g int4, h bigint, i int8, j float8, k double precision, l float, m numeric, n numeric(10,2), o decimal(5), p text, q varchar, r varchar(20), "
-     "s character varying(3), t timestamp, u timestamp(3), v timestamp with time zone, w timestamptz(0), x uuid, y pg_catalog.int4, z numeric(3,-2))", "\\d"],
-    ["create table t (a varchar(0))", "create table t (a varchar(10485761))", "create table t (a numeric(0))", "create table t (a numeric(1001))", "create table t (a numeric(5,2000))", "create table t (a int(3))", "create table t (a timestamp(9))", "create table t (a varchar(1,2))",
+     "s character varying(3), t timestamp, u timestamp(3), v timestamp with time zone, w timestamptz(0), x uuid, y pg_catalog.int4, z numeric(3,-2), aa char, ab char(1), ac character(20), ad bpchar, ae bpchar(7), af pg_catalog.bpchar, ag nchar(3), ah national character)", "\\d"],
+    ["create table t (a varchar(0))", "create table t (a varchar(10485761))", "create table t (a numeric(0))", "create table t (a numeric(1001))", "create table t (a numeric(5,2000))", "create table t (a int(3))", "create table t (a timestamp(9))", "create table t (a varchar(1,2))", "create table t (a char(0))", "create table t (a char(10485761))", "create table t (a bpchar(1,2))", "create table t (a \"char\")", "create table t (a char(10485760))", "\\d", "drop table t",
      "create table t (a text(3))", "create table t (a public.int4)", "create table t (a nope.int4)", "create table t (a pg_catalog.nope)", "\\d"],
-    ["create table t (a int, b text collate \"C\", c varchar collate \"POSIX\", d text collate \"default\")", "create table u (a int collate \"C\")", "create table u (a text collate \"nope\")", "create table u (a text collate pg_catalog.\"C\")", "create table v (a text collate nope.\"C\")", "create table v (a text collate public.\"C\")", "\\d"],
+    ["create table t (a int, b text collate \"C\", c varchar collate \"POSIX\", d text collate \"default\", e char(3) collate \"C\")", "create table u (a int collate \"C\")", "create table u (a text collate \"nope\")", "create table u (a text collate pg_catalog.\"C\")", "create table v (a text collate nope.\"C\")", "create table v (a text collate public.\"C\")", "\\d"],
     # null and not null
     ["create table t (a int not null, b int null, c int not null not null, d int null null)", "\\d", "create table u (a int null not null)", "create table u (a int not null null)", "create table u (a int null primary key)", "create table u (a int primary key null)", "create table u (a int null, primary key (a))", "\\d"],
     ["create table t (a int constraint x not null, b int constraint y not null not null, c int not null constraint z not null)", "create table u (a int constraint x not null constraint y not null)", "create table v (a int constraint x not null, b int constraint x not null)", "\\d"],
@@ -48,7 +48,7 @@ CHOSEN = [
     ["create table t (a int check (b > 0))", "create table t (a int check (a))", "create table t (a int check (sum(a) > 0))", "create table t (a int check ((select 1) > 0))", "create table t (a int check (t.a > 0), check (public.t.a > 0))", "create table u (a int check (v.a > 0))", "create table u (a int check (a > 'x'))", "create table u (a int check (nope(a)))", "create table u (a int check ($1))", "create table u (a int check (ctid is null))", "\\d"],
     ["create table t (a int check (a > 0) check (a < 9) check (a <> 5))", "create table u (a int, b int check (a > 0))", "\\d"],
     # defaults
-    ["create table t (a int default 1, b text default 'x' || 'y', c timestamptz default now(), d timestamp default current_timestamp, e int default null, f numeric(3,1) default 1.25, g int default '7', h varchar(3) default 'abcdef', i bool default true, j text default 5)", "\\d"],
+    ["create table t (a int default 1, b text default 'x' || 'y', c timestamptz default now(), d timestamp default current_timestamp, e int default null, f numeric(3,1) default 1.25, g int default '7', h varchar(3) default 'abcdef', k char(3) default 'abcdef', l char default null, m bpchar default null, n bpchar default 5, i bool default true, j text default 5)", "\\d"],
     ["create table t (a int default 'x')", "create table t (a int default b)", "create table t (a int, b int default a)", "create table t (a int default true)", "create table t (a int default 1 default 2)", "create table t (a int default 1.5)", "drop table t", "create table t (a int default (select 1))", "create table t (a int default sum(1))", "create table t (a int default nope())", "create table t (a int default $1)", "create table t (a bool default 1)", "create table t (a timestamp default 'nope')", "\\d"],
     # which mistake comes first
     ["create table t (a int default 'x', b nope)", "create table t (a int check (a), a int)", "create table t (a int check (a), primary key (b))", "create table t (a int default 'x', primary key (b))", "create table t (a int default 'x' check (a))", "create table t (a int check (a) default 'x')", "create table t (a int primary key, b int default 'x', primary key (a))", "create table t (a int null not null, b nope)",
@@ -80,7 +80,7 @@ CHOSEN = [
 ]
 
 COLUMNS = ["a", "b", "c", "d"]
-TYPES = ["int", "int", "int", "text", "bigint", "numeric(5,2)", "varchar(5)", "bool", "timestamp", "uuid", "nope", "timestamptz(3)"]
+TYPES = ["int", "int", "int", "text", "bigint", "numeric(5,2)", "varchar(5)", "bool", "timestamp", "uuid", "char(5)", "bpchar", "nope", "timestamptz(3)"]
 VALUES = ["1", "'1'", "null", "true", "'x'", "1.5", "now()", "a", "'2020-01-01'", "1 + 1", "'t'"]
 
 
@@ -100,7 +100,7 @@ def label(r):
 def column(r, used):
     c = r.choice(COLUMNS) if r.random() < 0.05 or len(used) == len(COLUMNS) else r.choice([x for x in COLUMNS if x not in used])
     used.append(c)
-    parts = [c, r.choice(TYPES[:9] if r.random() < 0.95 else TYPES)]
+    parts = [c, r.choice(TYPES[:12] if r.random() < 0.95 else TYPES)]
     for _ in range(r.choice([0, 0, 0, 1, 1, 2, 3])):
         parts.append(label(r) + r.choice(["not null", "not null", "null", "unique", "primary key", "check (%s)" % condition(r), "default " + r.choice(VALUES), "unique nulls not distinct"]))
     return " ".join(p.replace("constraint x default", "default") if "default" not in p else p[p.index("default"):] for p in parts)

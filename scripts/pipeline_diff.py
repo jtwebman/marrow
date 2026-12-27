@@ -9,7 +9,7 @@ import struct
 import sys
 from collections import Counter
 
-INT2, INT4, INT8, FLOAT8, NUMERIC, TEXT, VARCHAR, BOOL, TS, TSTZ, UUID = 21, 23, 20, 701, 1700, 25, 1043, 16, 1114, 1184, 2950
+INT2, INT4, INT8, FLOAT8, NUMERIC, TEXT, VARCHAR, BPCHAR, BOOL, TS, TSTZ, UUID = 21, 23, 20, 701, 1700, 25, 1043, 1042, 16, 1114, 1184, 2950
 
 
 def message(kind, body=b""):
@@ -40,10 +40,10 @@ def query(text):
 
 
 SYNC = message("S")
-CREATE = "create table t (a int primary key, b int8, c text, d numeric(8,2), e timestamptz, f bool, g uuid, h varchar(5), i float8, j int2, k timestamp)"
+CREATE = "create table t (a int primary key, b int8, c text, d numeric(8,2), e timestamptz, f bool, g uuid, h varchar(5), i float8, j int2, k timestamp, l char(6))"
 FILL = "insert into t values " + ", ".join(
-    "(%d, %s, %s, %s, '2026-01-0%d 03:04:05.6+00', %s, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a%02d', 'v%d', %s, %d, '2025-12-0%d 01:02:03')"
-    % (i, "null" if i == 3 else i * 10, "null" if i == 4 else "'text %d'" % i, i * 1.25, i, "true" if i % 2 else "false", i, i, i / 3, -i, i)
+    "(%d, %s, %s, %s, '2026-01-0%d 03:04:05.6+00', %s, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a%02d', 'v%d', %s, %d, '2025-12-0%d 01:02:03', 'l%d')"
+    % (i, "null" if i == 3 else i * 10, "null" if i == 4 else "'text %d'" % i, i * 1.25, i, "true" if i % 2 else "false", i, i, i / 3, -i, i, i)
     for i in range(1, 8))
 
 # A text, the types that its parameters turn out to have, and whether they can be given as others.
@@ -53,13 +53,16 @@ POOL = [
     ("select a, b from t where a > $1 order by a limit $2", [INT4, INT8]),
     ("select a from t where a > $1 and b < $2 or c = $3 order by a desc", [INT4, INT8, TEXT]),
     ("select $1::int4 + $2::int4 as x, $3::text", [INT4, INT4, TEXT]),
-    ("select $1::numeric, $2::timestamptz, $3::uuid, $4::bool, $5::float8, $6::int2, $7::timestamp, $8::varchar, $9::int8", [NUMERIC, TSTZ, UUID, BOOL, FLOAT8, INT2, TS, VARCHAR, INT8]),
+    ("select $1::numeric, $2::timestamptz, $3::uuid, $4::bool, $5::float8, $6::int2, $7::timestamp, $8::varchar, $9::int8, $10::bpchar", [NUMERIC, TSTZ, UUID, BOOL, FLOAT8, INT2, TS, VARCHAR, INT8, BPCHAR]),
     ("select count(*), sum(b), max(c) from t", []),
     ("select 100 / a from t where a >= $1 order by a", [INT4]),
     ("select 1 / (a - 5) from t order by a", []),
     ("select a, h || $1 from t where f = $2 order by a", [TEXT, BOOL]),
     ("insert into t (a, c) values ($1, $2)", [INT4, TEXT]),
     ("insert into t (a, b, d) values ($1, $2, $3) returning a, b, d, c", [INT4, INT8, NUMERIC]),
+    ("select a, l, l || '|' from t where l = $1", [BPCHAR]),
+    ("select a from t where l > $1 and l like $2 order by l", [BPCHAR, TEXT]),
+    ("insert into t (a, l) values ($1, $2) returning l", [INT4, BPCHAR]),
     ("insert into t (a, h, e) values ($1, $2, $3)", [INT4, VARCHAR, TSTZ]),
     ("insert into t (a, b) select a + $1, b from t where a < $2 returning a", [INT4, INT4]),
     ("update t set b = b + $1 where a = $2", [INT8, INT4]),
@@ -94,6 +97,8 @@ def value(r, of, binary):
         return bytes([n % 2]) if binary else r.choice([b"t", b"false", b"on", b"0"])
     if of in (TEXT, VARCHAR):
         return r.choice(["", "x", "text 2", "v%d" % n, "caf\u00e9"]).encode()
+    if of == BPCHAR:
+        return r.choice(["", "x ", "l%d" % n, "l%d    " % n, "l2", "caf\u00e9    ", "l1234567", "123456  "]).encode()
     if of in (TS, TSTZ):
         return struct.pack("!q", n * 1000003) if binary else ("2026-02-%02d 10:00:00" % (abs(n) % 28 + 1)).encode()
     if of == UUID:

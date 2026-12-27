@@ -11,9 +11,10 @@ import struct
 import sys
 from collections import Counter
 
-TYPES = "bool int2 int4 int8 float8 numeric text varchar timestamp timestamptz uuid".split()
+TYPES = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid".split()
 NUMBERS = "int2 int4 int8 numeric float8".split()
-OID = dict(bool=16, int2=21, int4=23, int8=20, float8=701, numeric=1700, text=25, varchar=1043,
+TEXTS = ("text", "varchar", "bpchar")
+OID = dict(bool=16, int2=21, int4=23, int8=20, float8=701, numeric=1700, text=25, varchar=1043, bpchar=1042,
            timestamp=1114, timestamptz=1184, uuid=2950)
 ZONES = ["UTC", "EST5EDT4,M3.2.0,M11.1.0", "<+0530>-5:30", "-3", "AAA-10BBB,M10.1.0,M4.1.0/3", "XXX3YYY2,J60/0,300",
          "QQQ-1RRR", "7.25"]
@@ -58,6 +59,7 @@ EDGES = {
     "text": ["", " ", "a", "abc", "abc   ", "héllo", "日本語", "😀😀", "a'b\\c", "tab\there", "\x01\x02", "Zz", "a\nb", "true", "42", "1.5"],
 }
 EDGES["varchar"] = EDGES["text"]
+EDGES["bpchar"] = EDGES["text"] + ["a ", "a  ", "   ", "a \t", "a\t ", "a\u00a0", "日本 ", "1 ", " 1.5  ", "true ", "2020-01-31  ", "a" + " " * 300]
 EDGES["timestamp"] = [
     "epoch", "infinity", "-infinity", "+infinity", "today", "tomorrow", "yesterday", "today 10:00", "yesterday allballs",
     "2020-01-31", "2020-02-30", "2020-13-01", "13/13/2020", "2020-01-31 24:00", "2020-01-31 24:00:01", "2020-01-31 23:59:60",
@@ -78,7 +80,7 @@ EDGES["timestamp"] = [
     "2020-01-31 at 04:05", "on 2020-01-31", "2020-01-31 t 040506", "2020-01-31 t04:05", "2020-at-31", "sept 5 2020", "5 sep 20", "5 sept 1920 BC",
     "2020-01-31 now", "now epoch", "2020-01-31 04:05 99999999999:00", "2020-03-08 02:30", "2020-11-01 01:30", "2020-03-08 02:30 EDT", "2020-11-01 01:30 EST"]
 EDGES["timestamptz"] = EDGES["timestamp"]
-LETTERS = {"bool": "truefalsyno10 ", "uuid": "0123456789abcdefABCDEF-{} g", "text": "ab é'\\\t", "varchar": "ab é日",
+LETTERS = {"bool": "truefalsyno10 ", "uuid": "0123456789abcdefABCDEF-{} g", "text": "ab é'\\\t", "varchar": "ab é日", "bpchar": "ab é日 ",
            "timestamp": "0123456789-/.: +TZapmbcjJdBC", "timestamptz": "0123456789-/.: +TZapmbcjJdBC"}
 
 
@@ -154,6 +156,9 @@ def value_text(r, t, clean=False):
         s = "-".join([s[:8], s[8:12], s[12:16], s[16:20], s[20:]])
     elif t == "bool":
         s = r.choice(["true", "false"])
+    elif t == "bpchar" and r.random() < 0.6:
+        # Few letters, so that many differ only in their spaces.
+        s = "".join(r.choice("ab \t") for _ in range(r.randint(0, 2))) + " " * r.choice([0, 0, 1, 2, 5])
     else:
         s = "".join(r.choice("aAbB z0é日😀\x01~") for _ in range(r.randint(0, 12)))
     if not clean and r.random() < 0.25:
@@ -172,7 +177,7 @@ def typmod(r, t):
     if t == "numeric":
         p = r.choice([1, 2, 5, 10, 38, 1000])
         return ((p << 16) | (r.choice([0, 1, 2, p, -2, min(p + 3, 1000), -5]) & 0x7FF)) + 4
-    if t == "varchar":
+    if t in ("varchar", "bpchar"):
         return r.choice([1, 2, 5, 10]) + 4
     if t in ("timestamp", "timestamptz"):
         return r.randint(0, 6)
@@ -244,8 +249,8 @@ def make(seed, count):
             ask("bin", t, -1, binary(r, t).hex())
         elif kind < 0.68:
             to = r.choice(TYPES)
-            stores = to in ("text", "varchar") or t in NUMBERS and to in NUMBERS or t[:4] == to[:4] == "time"
-            ask("cast", t, to, typmod(r, to), 0 if stores and r.random() < 0.5 else 1, value_text(r, t if r.random() < 0.7 or t not in ("text", "varchar") else to, True))
+            stores = to in TEXTS or t in NUMBERS and to in NUMBERS or t[:4] == to[:4] == "time"
+            ask("cast", t, to, typmod(r, to), 0 if stores and r.random() < 0.5 else 1, value_text(r, t if r.random() < 0.7 or t not in TEXTS else to, True))
         elif kind < 0.85:
             a, b = (r.choice(NUMBERS), r.choice(NUMBERS)) if r.random() < 0.95 else (r.choice(TYPES), r.choice(TYPES))
             ask("op", r.choice("+-*/%"), a, b, value_text(r, a, True), value_text(r, b, True))
@@ -265,9 +270,9 @@ def make(seed, count):
 # ---- stock's answers ----
 
 INPUT = dict(bool="boolin(%s)", int2="int2in(%s)", int4="int4in(%s)", int8="int8in(%s)", float8="float8in(%s)", numeric="numeric_in(%s,0,%d)",
-             text="textin(%s)", varchar="varcharin(%s,0,%d)", timestamp="timestamp_in(%s,0,%d)", timestamptz="timestamptz_in(%s,0,%d)", uuid="uuid_in(%s)")
+             text="textin(%s)", varchar="varcharin(%s,0,%d)", bpchar="bpcharin(%s,0,%d)", timestamp="timestamp_in(%s,0,%d)", timestamptz="timestamptz_in(%s,0,%d)", uuid="uuid_in(%s)")
 SEND = dict(bool="boolsend", int2="int2send", int4="int4send", int8="int8send", float8="float8send", numeric="numeric_send", text="textsend",
-            varchar="varcharsend", timestamp="timestamp_send", timestamptz="timestamptz_send", uuid="uuid_send")
+            varchar="varcharsend", bpchar="bpcharsend", timestamp="timestamp_send", timestamptz="timestamptz_send", uuid="uuid_send")
 
 
 def lit(s):
@@ -280,7 +285,7 @@ def with_mod(t, mod):
     if t == "numeric":
         s = ((mod - 4 & 0x7FF) ^ 1024) - 1024
         return "numeric(%d,%d)" % (mod - 4 >> 16, s)
-    return "%s(%d)" % (t, mod - 4 if t == "varchar" else mod)
+    return "%s(%d)" % (t, mod - 4 if t in TEXTS else mod)
 
 
 class Stock:
@@ -332,8 +337,8 @@ class Stock:
         if k == "bin":
             return self.shown("$1::" + f[1], [bytes.fromhex(f[3])], [OID[f[1]]])
         if k == "context":
-            r = self.run("""select case when a = b or a in ('text','varchar') and b in ('text','varchar') then 'i' when b in ('text','varchar') then 'a'
-                when a in ('text','varchar') then 'e' else (select castcontext::text from pg_cast where castsource = a::regtype and casttarget = b::regtype) end
+            r = self.run("""select case when a = b or a in ('text','varchar','bpchar') and b in ('text','varchar','bpchar') then 'i' when b in ('text','varchar','bpchar') then 'a'
+                when a in ('text','varchar','bpchar') then 'e' else (select castcontext::text from pg_cast where castsource = a::regtype and casttarget = b::regtype) end
                 from (select '%s'::text, '%s'::text) s(a,b)""" % (f[1], f[2]))
             return "ok\t" + (r[0] or b"none").decode()
         if k == "cast" and f[4] == "0":
@@ -355,11 +360,11 @@ class Stock:
         if k == "agg":
             rows = ",".join("(%s)" % ("null" if v == "<null>" else lit(v)) for v in f[3:])
             rows = "values " + rows if rows else "select null::text where false"
-            collate = ' collate "C"' if f[2] in ("text", "varchar") else ""
+            collate = ' collate "C"' if f[2] in TEXTS else ""
             return self.shown("(select %s(v::%s%s) from (%s) t(v))" % (f[1], f[2], collate, rows))
         if k == "mod":
             t = f[1]
-            if t in ("numeric", "varchar", "timestamp", "timestamptz"):
+            if t in ("numeric", "varchar", "bpchar", "timestamp", "timestamptz"):
                 r = self.run("select %stypmodin('{%s}'::cstring[])" % (t, ",".join(f[2:])))
                 if isinstance(r, str):
                     return r
