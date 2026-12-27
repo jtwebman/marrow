@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 exec scripts/linux.sh bash -c '
   set -euo pipefail
   bin=/usr/lib/postgresql/19/bin; dir=/tmp/pg; mkdir $dir; chown postgres $dir
-  su postgres -c "$bin/initdb -D $dir -A trust -E UTF8 --locale=C >/dev/null && $bin/pg_ctl -D $dir -w -l $dir/log start >/dev/null"
+  su postgres -c "$bin/initdb -D $dir -A trust -E UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 --locale=C >/dev/null && $bin/pg_ctl -D $dir -w -l $dir/log start >/dev/null"
   mkdir -p build /tmp/db
   blood pkg fetch
   blood build marrow_app.main -o build/marrow

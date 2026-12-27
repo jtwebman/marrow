@@ -8,6 +8,7 @@ pub struct MapTop { pub levels: u8, pub spot: Option<Spot> }
 pub linear struct Pager {
     pub file: DbFile
     pub cache: Cache
+    pub room: Room
     priv top: std.sync.Mutex<MapTop>
 }
 
@@ -23,6 +24,9 @@ pub struct PageWriter {
     priv freed: Vec<u64>
     /// The highest LSN of any page written so far.
     priv top_lsn: u64
+    /// Map pages that have a slot, and those whose slot no checkpoint points to. Either may be lower than it really is.
+    priv map_live: u64
+    priv map_fresh: u64
 }
 
 pub linear struct OpenPager { pub pager: Pager, pub writer: PageWriter, pub header: Header, pub pages: Bits, pub txns: std.bytes.Bytes }
@@ -43,6 +47,8 @@ priv const PAGE_BITS_TAG: u64 = 0x6000_0000_0000_0000
 priv const TXNS_TAG: u64 = 0x7000_0000_0000_0000
 priv const BITS_HEAD: u64 = PAGE_HEAD + 16
 priv const GROW_SLOTS: u64 = 128
+/// Nobody waits for more than this many bytes at once.
+priv const GROW_MOST: u64 = 32 << 20
 pub const MIN_FRAMES: u64 = 64
 
 pub fn open_pager(move opened: Opened, frames: u64) -> OpenPager needs { std.sys.Fs } fails { Error } requires frames >= MIN_FRAMES {
@@ -54,19 +60,20 @@ pub fn open_pager(move opened: Opened, frames: u64) -> OpenPager needs { std.sys
     let pages = read_bits(file, header.page_bits, PAGE_BITS_TAG, header.pages, mut bits_slots)?
     let txns = read_chain(file, header.txns, TXNS_TAG, std.u64.MAX, mut bits_slots)?
     let buffer: Vec<u8> = Vec.zeroed_u8(file.page_size)
+    let map_live = live.used().saturating_sub(pages.used() + bits_slots.len())
     let page_size = file.page_size
     OpenPager {
         pager: Pager {
             file: move file, cache: Cache.new(frames, std.num.clamp(frames / 8, 32, 1024), page_size)
-            top: std.sync.Mutex.new<MapTop>(MapTop { levels: header.map_levels, spot: header.map })
+            room: Room.new(), top: std.sync.Mutex.new<MapTop>(MapTop { levels: header.map_levels, spot: header.map })
         }
-        writer: PageWriter { writer, slots: Slots.new(live), bits_slots, buffer, map_changes: Map.new<u64, u64>(), freed: [], top_lsn: 0 }
+        writer: PageWriter { writer, slots: Slots.new(live), bits_slots, buffer, map_changes: Map.new<u64, u64>(), freed: [], top_lsn: 0, map_live, map_fresh: 0 }
         header, pages, txns
     }
 }
 
 pub fn Pager.close(move p: Pager) needs { std.sys.Fs } {
-    let Pager { file, cache, top } = move p
+    let Pager { file, cache, room: _, top } = move p
     let _ = std.sync.Mutex.into_inner(move top)
     cache.free()
     file.close()
@@ -235,13 +242,19 @@ pub fn Pager.add_page(p: Pager, page: u64, bytes: [u8], lsn: u64, log_end: u64) 
     }
 }
 
-/// A free slot, making the file bigger if there's none.
+/// A free slot. There always is one for what changes set room aside for, but replay makes changes without.
 priv fn PageWriter.take_slot(mut w: PageWriter, p: Pager) -> u64 needs { std.sys.Fs } fails { Error } {
     if w.slots.take() is .Some(slot) { return slot }
-    let len = w.slots.len() + std.num.max(GROW_SLOTS, w.slots.len() / 8)
-    w.writer.grow(p.file, len)?
-    w.slots.grow(len)
+    w.add_slots(p, 1)?
     w.slots.take() ?? std.u64.MAX
+}
+
+/// Makes the file bigger by at least `more` slots, or by as many as the disk has room for before it fails.
+fn PageWriter.add_slots(mut w: PageWriter, p: Pager, more: u64) needs { std.sys.Fs } fails { Error } {
+    let len = w.slots.len()
+    let got = try w.writer.grow(p.file, len + std.num.max(more, std.num.clamp(len / 8, GROW_SLOTS, std.num.max(GROW_MOST / p.file.page_size, GROW_SLOTS))))
+    if w.writer.room() > len { w.slots.grow(w.writer.room()) }
+    got?
 }
 
 pub fn level_of(map_page: u64) -> u8 { (map_page >> LEVEL_SHIFT & 127).to_u8() }
@@ -343,7 +356,10 @@ priv fn PageWriter.write_frame(mut w: PageWriter, p: Pager, frame: u64, before: 
     }
     let sum = seal_labelled(mut w.buffer, copy.page, copy.lsn, p.file.database)
     match try w.place(p, copy.page, sum) {
-        .Ok(_) => p.cache.wrote(copy)
+        .Ok(_) => {
+            if !is_map_page(copy.page) { p.room.use_one() }
+            p.cache.wrote(copy)
+        }
         .Err(e) => {
             p.cache.not_written(copy)
             fail e
@@ -357,6 +373,7 @@ priv fn PageWriter.clear_place(mut w: PageWriter, p: Pager, copy: Copied) needs 
     match try w.set_entry(p, copy.page, .Freed { lsn: copy.lsn }) {
         .Ok(old) => {
             if old is .Live { spot } { w.slots.release(spot.slot) }
+            p.room.use_one()
             p.cache.wrote(copy)
             w.freed.push(copy.page)
         }
@@ -380,12 +397,20 @@ pub fn PageWriter.take_freed(mut w: PageWriter) -> Vec<u64> { std.mem.take(mut w
 priv fn PageWriter.place(mut w: PageWriter, p: Pager, page: u64, checksum: u64) needs { std.sys.Fs } fails { Error } {
     let slot = w.take_slot(p)?
     match try w.write_and_map(p, page, Spot { slot, checksum }) {
-        .Ok(old) => if old is .Live { spot } { w.slots.release(spot.slot) }
+        .Ok(old) => {
+            if is_map_page(page) { w.count_map_page(old) }
+            if old is .Live { spot } { w.slots.release(spot.slot) }
+        }
         .Err(e) => {
             w.slots.release(slot)
             fail e
         }
     }
+}
+
+priv fn PageWriter.count_map_page(mut w: PageWriter, old: Entry) {
+    if !(old is .Live { .. }) { w.map_live += 1 }
+    if !(old is .Live { spot } && w.slots.is_fresh(spot.slot)) { w.map_fresh += 1 }
 }
 
 priv fn PageWriter.write_and_map(mut w: PageWriter, p: Pager, page: u64, spot: Spot) -> Entry needs { std.sys.Fs } fails { Error } {
@@ -414,14 +439,15 @@ pub fn PageWriter.prepare_checkpoint(mut w: PageWriter, p: Pager, mut next: Save
     for page in w.freed { if next.pages.has(page) { next.pages.remove(page) } }
     for slot in std.mem.take(mut w.bits_slots) { w.slots.release(slot) }
     // Taking slots for the bits can make the file, and so the bits, a little longer.
-    let slot_pages = w.bits_pages(p, w.slots.len() + 2 * GROW_SLOTS + w.slots.len() / 4)
-    let page_pages = w.bits_pages(p, next.pages.len())
-    let txn_pages = if next.txns.is_empty() { 0 } else { w.bits_pages(p, 8 * next.txns.len()) }
+    let slot_pages = slot_list_pages(w.slots.len(), p.file.page_size)
+    let page_pages = bits_pages(next.pages.len(), p.file.page_size)
+    let txn_pages = if next.txns.is_empty() { 0 } else { bits_pages(8 * next.txns.len(), p.file.page_size) }
     for _ in 0..slot_pages + page_pages + txn_pages {
         let slot = w.take_slot(p)?
         w.bits_slots.push(slot)
     }
     w.slots.freeze()
+    w.map_fresh = 0
     let live = w.slots.frozen()
     let slots = w.bits_slots.clone()
     let bytes = std.bytes.Bytes.new()
@@ -447,12 +473,13 @@ pub fn PageWriter.finish_checkpoint(mut w: PageWriter, p: Pager, header: Header)
     w.slots.finish()
 }
 
+/// After a checkpoint that failed, unless writes have stopped: then one of the headers may point to it.
+pub fn PageWriter.abandon(mut w: PageWriter) { if !w.writer.is_stopped() { w.slots.abandon() } }
+
 /// Keeps the slots of the checkpoint on disk until `unhold` (R26).
 pub fn PageWriter.hold(mut w: PageWriter, id: u64) { w.slots.hold(id) }
 pub fn PageWriter.unhold(mut w: PageWriter, id: u64) { w.slots.unhold(id) }
 pub fn PageWriter.held(w: PageWriter) -> Vec<u64> { w.slots.held() }
-
-priv fn PageWriter.bits_pages(w: PageWriter, p: Pager, bits: u64) -> u64 { bits / 8 / (p.file.page_size - BITS_HEAD) + 1 }
 
 /// Writes the chain back to front, because each page holds the checksum of the next.
 priv fn PageWriter.write_chain(mut w: PageWriter, p: Pager, all: [u8], tag: u64, slots: [u64]) -> Option<Spot> needs { std.sys.Fs } fails { Error } {

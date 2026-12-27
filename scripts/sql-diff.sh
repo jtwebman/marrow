@@ -9,7 +9,7 @@ exec scripts/linux.sh bash -c '
   set -euo pipefail
   exec 3>&1 1>&2
   bin=/usr/lib/postgresql/19/bin; dir=/tmp/pg; mkdir $dir; chown postgres $dir
-  su postgres -c "$bin/initdb -D $dir -A trust -E UTF8 --locale=C >/dev/null && $bin/pg_ctl -D $dir -w -l $dir/log start >/dev/null"
+  su postgres -c "$bin/initdb -D $dir -A trust -E UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 --locale=C >/dev/null && $bin/pg_ctl -D $dir -w -l $dir/log start >/dev/null"
   python3 scripts/sql_diff.py make "$1" "$2" /tmp/cases
   python3 scripts/sql_diff.py ask /tmp/cases /tmp/stock
   mkdir -p build

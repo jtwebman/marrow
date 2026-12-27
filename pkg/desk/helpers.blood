@@ -37,8 +37,10 @@ pub fn Desk.read_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut r: 
             .Spill => {
                 // Those who ask from now on may have filled what this frees.
                 let all = d.spills.with { mut a => std.mem.take(mut a) }
-                let got = try s.history.spill()
-                d.done(s, b, all, got.err())
+                for rank in [store.Rank.Delete, .Ordinary] {
+                    let due = who_wants(all, .Some(rank))
+                    if due.len() > 0 { d.done(s, b, due, (try s.spill(rank)).err()) }
+                }
             }
         }
     }
@@ -50,7 +52,7 @@ priv fn Desk.read_page<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, page: 
     let all = d.pages.with({ mut m => m.remove(page) }) ?? []
     match got {
         .Ok(.None) | .Ok(.Some(.Again)) => d.go(b, all)
-        .Ok(.Some(.Memory)) => for t in all { d.room.put(t) }
+        .Ok(.Some(.Memory)) => for t in all { d.room.put(Wanted { ticket: t, rank: .None }) }
         .Ok(.Some(stop)) => {
             // What's wrong may have to do with where the first one came from. The others find out for themselves.
             for t in all { if t == first { d.answer(b, t, .Not { why: .Stopped { stop } }) } else { d.answer(b, t, .Go) } }
@@ -94,14 +96,14 @@ pub fn Desk.flush_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut f:
     d.done(s, b, f.due, got.err())
     // Commits are safe now, so there may be something to clean up, and the log is longer.
     d.budget.nudge()
-    if d.is_checkpoint_due(s) { d.room.nudge() }
+    if d.is_checkpoint_due(s) || s.is_short() { d.room.nudge() }
     .Did
 }
 
 priv fn Desk.is_checkpoint_due(d: Desk, s: store.Store) -> bool { s.log_end() > d.next_checkpoint.load(.Acquire) }
 
 /// Writes changed pages, and makes checkpoints. Only one thread may do this.
-pub struct Writer { priv pages: store.PageWriter, priv due: Vec<Ticket> }
+pub struct Writer { priv pages: store.PageWriter, priv due: Vec<Wanted> }
 
 pub fn Writer.new(d: Desk, move pages: store.PageWriter) -> Writer {
     d.next_checkpoint.store(pages.header().replay_from + d.most_log, .Release)
@@ -111,14 +113,32 @@ pub fn Writer.new(d: Desk, move pages: store.PageWriter) -> Writer {
 pub fn Desk.write_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Writer, waits: bool) -> Turn needs { std.sys.Fs } {
     let turn = d.room.take(std.u64.MAX, waits, mut w.due).turn()
     if !(turn is .Did) { return turn }
-    if w.due.len() > 0 {
+    let due = who_wants(w.due, .None)
+    if due.len() > 0 {
         // An eighth is enough to go on with, and nobody has to wait for more.
         let got = try s.write_some(mut w.pages, std.num.max(s.pager.cache.frames() / 8, 16))
+        d.written(s, b, w, due, got.err())
+    }
+    for rank in [store.Rank.Finish, store.Rank.Delete, store.Rank.Ordinary] {
+        let due = who_wants(w.due, .Some(rank))
+        if due.len() > 0 {
+            let got = try s.make_room(mut w.pages, rank)
+            d.written(s, b, w, due, got.err())
+        }
+    }
+    if s.is_short() && !s.wal.is_stopped() && (try s.grow_ahead(mut w.pages)) is .Err(error) {
         if w.pages.is_stopped() { s.wal.stop() }
-        if got is .Err(.Busy) { d.go(b, w.due) } else { d.done(s, b, w.due, got.err()) }
+        d.trouble(s, b, .Failed { error })
     }
     if d.is_checkpoint_due(s) && !s.wal.is_stopped() { d.checkpoint(s, b, mut w) }
     .Did
+}
+
+priv fn who_wants(all: Vec<Wanted>, rank: Option<store.Rank>) -> Vec<Ticket> { all.filter({ x => x.rank == rank }).map { x => x.ticket } }
+
+priv fn Desk.written<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, w: Writer, all: [Ticket], error: Option<store.Error>) {
+    if w.pages.is_stopped() { s.wal.stop() }
+    if error is .Some(.Busy) { d.go(b, all) } else { d.done(s, b, all, error) }
 }
 
 priv fn Desk.checkpoint<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Writer) needs { std.sys.Fs } {
@@ -185,10 +205,13 @@ pub fn Desk.sweep_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w:
 /// False if it waits for something.
 priv fn Desk.sweep<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper) -> bool needs { std.sys.Fs } {
     loop {
-        let oldest = s.oldest_seen()
+        let oldest = s.unread()
         match try s.clean(mut w.worker, mut w.cleaner) {
             .Ok(_) => {
                 s.drop_history()
+                // It's no trouble if the disk is full. Whoever needs a block hears of it.
+                let _ = try s.history.make_ready()
+                d.stop_if_broken(s, b)
                 if d.is_swept(s, b, mut w, oldest) { return true }
             }
             .Err(stop) => match d.help_sweeper(s, b, mut w, stop) {
@@ -201,11 +224,13 @@ priv fn Desk.sweep<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Swe
 }
 
 /// Whether there's nothing more to do for now.
-priv fn Desk.is_swept<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper, oldest: u64) -> bool {
+priv fn Desk.is_swept<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper, oldest: store.Unread) -> bool {
     let keeps = s.keeps_old(oldest)
-    d.kept_by.store(if keeps { oldest } else { 0 }, .SeqCst)
+    // Whichever snapshot it is, it started before `taken`.
+    d.kept_by.store(if keeps { oldest.taken } else { 0 }, .SeqCst)
     // Whoever let go of a snapshot before that was noted didn't nudge.
-    if keeps && s.oldest_seen() > oldest { return false }
+    let now = s.unread()
+    if keeps && (now.at > oldest.at || now.taken > oldest.taken) { return false }
     if w.due.is_empty() { return true }
     let due = std.mem.take(mut w.due)
     if s.has_room() { d.go(b, due); return true }
@@ -221,14 +246,15 @@ priv fn Desk.help_sweeper<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut
     let got: Result<(), store.Error> = match stop {
         .Read { page, from } => match try s.fetch(page, from) {
             .Ok(.None) | .Ok(.Some(.Again)) | .Err(.Busy) => .Ok(())
-            .Ok(.Some(.Memory)) => return d.wait_for_room(mut w)
+            .Ok(.Some(.Memory)) => return d.wait_for_room(mut w, .None)
             .Ok(.Some(other)) => return d.give_up(s, b, mut w, .Stopped { stop: other })
             .Err(e) => .Err(e)
         }
-        .Memory => return d.wait_for_room(mut w)
+        .Memory => return d.wait_for_room(mut w, .None)
+        .NoRoom { rank } => return d.wait_for_room(mut w, .Some(rank))
         .LogFull | .Unflushed => try s.flush()
         .Old { at } => try s.fetch_old(mut w.worker, at)
-        .HistoryFull => (try s.history.spill()).map { move _ => () }
+        .HistoryFull { rank } => try s.spill(rank)
         .Again => .Ok(())
         _ => return d.give_up(s, b, mut w, .Stopped { stop })
     }
@@ -236,9 +262,9 @@ priv fn Desk.help_sweeper<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut
     .Go
 }
 
-priv fn Desk.wait_for_room(d: Desk, mut w: Sweeper) -> After {
+priv fn Desk.wait_for_room(d: Desk, mut w: Sweeper, rank: Option<store.Rank>) -> After {
     w.progress = .Some(w.worker.set_aside())
-    d.room.put(d.ticket(CLEANER, .None))
+    d.room.put(Wanted { ticket: d.ticket(CLEANER, .None), rank })
     .Wait
 }
 

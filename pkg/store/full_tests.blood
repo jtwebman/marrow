@@ -1,0 +1,977 @@
+/// The disk gets full at some write and stays full, through crashes too, until someone makes room.
+namespace store
+
+/// Whether it was done. Only a full disk is an answer; anything else fails.
+priv fn Live.attempt(mut l: Live, s: Store, mut pw: PageWriter, e: Event, commits: u64) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    try {
+        let _ = l.live(s, mut pw, e, commits)?
+        true
+    } catch {
+        Error.Io { doing, error } => if is_full(error) { false } else { fail Error.Io { doing, error } }
+        e => fail e
+    }
+}
+
+/// The transaction of an event that a full disk may refuse: those that add something.
+priv fn Event.may_be_refused(e: Event) -> Option<u64> {
+    match e {
+        .Write { slot, cell, .. } => if cell.is_some() { .Some(slot) } else { .None }
+        // It changes a row first.
+        .Commit { slot } | .GiveUp { slot } => .Some(slot)
+        _ => .None
+    }
+}
+
+/// Carries on with the story. Whatever is refused changes nothing, and its transaction can be rolled back.
+priv fn Live.carry_on(mut l: Live, s: Store, mut pw: PageWriter, mut story: Story, steps: u64) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let refused: u64 = 0
+    for _ in 0..steps {
+        let before = story.clone()
+        let e = story.next()
+        if l.attempt(s, mut pw, e, story.commits)? { continue }
+        assert faultdisk.Control.is_full()
+        let .Some(slot) = e.may_be_refused() else {
+            assert false
+            return refused
+        }
+        before.r = story.r.clone()
+        before.slots[slot].stuck = true
+        story = before
+        refused += 1
+    }
+    refused
+}
+
+priv fn Story.restarted(mut s: Story) {
+    s.rows = s.committed()
+    s.held = Map.new<u64, u64>()
+    for i in 0..SLOTS { s.slots[i] = Slot { done: [], mark: .None, stuck: false } }
+}
+
+/// The store has just been opened, so whatever was open is undone.
+priv fn starts_right(s: Store, mut pw: PageWriter, t: Tree, mut story: Story) -> Live needs { std.sys.Fs } fails { Error, Stop } {
+    story.restarted()
+    let first = look_at(s, mut pw, t, story.rows)?
+    if first.wrong.is_some() { let _ = dbg(first.wrong.clone()) }
+    assert first.wrong == .None && first.markers == 0 && first.pages == s.pages()
+    let l = Live.new(t)
+    l.places = first.places.clone()
+    l
+}
+
+/// With the disk full: deletes a few rows and commits, deletes more and takes it back.
+priv fn Live.still_deletes(mut l: Live, s: Store, mut pw: PageWriter, mut story: Story) needs { std.sys.Fs } fails { Error, Stop } {
+    for slot in 0..SLOTS {
+        story.back(slot, 0)
+        story.slots[slot] = Slot { done: [], mark: .None, stuck: false }
+        assert l.attempt(s, mut pw, .RollBack { slot }, 0)?
+    }
+    for turn in 0u64..2 {
+        for key in 0..STORY_KEYS {
+            if key % 3 != turn || !story.rows.contains(key) { continue }
+            story.put(0, key, .None)
+            assert l.attempt(s, mut pw, .Write { slot: 0, key, cell: .None, was_there: true }, 0)?
+        }
+        if turn == 0 {
+            // Without the row that counts commits, because an update may be refused.
+            loop { match try s.commit(mut l.workers[0], mut l.txns[0]) { .Ok(_) => break, .Err(stop) => settle_with(s, mut pw, mut l.workers[0], stop)? } }
+            story.slots[0].done.clear()
+            story.held = Map.new<u64, u64>()
+        } else {
+            story.back(0, 0)
+            assert l.attempt(s, mut pw, .RollBack { slot: 0 }, 0)?
+        }
+    }
+    s.flush()?
+    assert l.attempt(s, mut pw, .Clean, 0)?
+    assert look_at(s, mut pw, l.t, story.rows)?.wrong == .None
+}
+
+/// The disk gets full at change `fills_at`. `cut` is where the power goes out while the store is opened again.
+@derive(Copy, Show)
+priv struct FullRun { priv script: u64, priv fills_at: u64, priv cut: u64 }
+
+/// How many changes the first part made, and how often the full disk refused something.
+@derive(Copy)
+priv struct Tally { priv changes: u64, priv refused: u64 }
+
+priv const TREE: Tree = Tree { id: 7, root: 0 }
+
+priv fn new_store() -> OpenStore needs { std.sys.Fs } fails { Error } { create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, MIN_FRAMES, 7)? }
+
+priv fn full_run(f: FullRun) -> Tally needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    faultdisk.Control.reset()
+    faultdisk.Control.fill(f.fills_at)
+    let story = Story.new(f.script, 9000)
+    let tally = Tally { changes: 0, refused: 0 }
+    if !first_life(mut story, mut tally)? {
+        // It couldn't even be made, but nothing's left that keeps it from being made later.
+        assert faultdisk.Control.is_full()
+        faultdisk.Control.make_space()
+        if io("look", try std.sys.Fs.exists(TREE_PATH))? { close_all(open_store(TREE_PATH, MIN_FRAMES, 8)?) } else { close_all(new_store()?) }
+        return tally
+    }
+    end_with(f)
+    if f.cut > 0 { cut_opening(f)? }
+    tally.refused += next_life(mut story, 30)?
+    end_with(f)
+    tally.refused += next_life(mut story, 10)?
+    end_with(f)
+    faultdisk.Control.make_space()
+    assert next_life(mut story, 40)? == 0
+    end_with(f)
+    assert next_life(mut story, 0)? == 0
+    assert faultdisk.Control.holes().is_empty()
+    tally
+}
+
+priv fn close_all(move o: OpenStore) needs { std.sys.Fs } {
+    let OpenStore { store: s, writer: _ } = move o
+    s.close()
+}
+
+priv fn end_with(f: FullRun) needs { faultdisk.Control } {
+    match f.fills_at % 3 { 0 => (), 1 => faultdisk.Control.kill(), _ => faultdisk.Control.power_off(f.script ^ f.fills_at) }
+}
+
+/// False if there was no room to make it.
+priv fn first_life(mut story: Story, mut tally: Tally) -> bool needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    match try new_store() {
+        .Err(e) => if e.is_disk_full() { return false } else { fail e }
+        .Ok(made) => {
+            let OpenStore { store: s, writer: pw } = move made
+            defer s.close()
+            match try s.create_tree(7) { .Ok(_) => (), .Err(.NoRoom { .. }) => return false, .Err(stop) => fail stop }
+            let l = Live.new(TREE)
+            tally.refused = l.carry_on(s, mut pw, mut story, 45)?
+            tally.changes = faultdisk.Control.counts().changes
+            if !faultdisk.Control.is_full() { faultdisk.Control.fill(0) }
+            tally.refused += l.carry_on(s, mut pw, mut story, 40)?
+            assert look_at(s, mut pw, TREE, story.rows)?.wrong == .None
+            s.flush()?
+        }
+    }
+    true
+}
+
+priv fn next_life(mut story: Story, steps: u64) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    let l = starts_right(s, mut pw, TREE, mut story)?
+    let refused = l.carry_on(s, mut pw, mut story, steps)?
+    if steps % 20 != 0 { l.still_deletes(s, mut pw, mut story)? }
+    refused += l.carry_on(s, mut pw, mut story, steps)?
+    assert look_at(s, mut pw, TREE, story.rows)?.wrong == .None
+    s.flush()?
+    refused
+}
+
+/// Opening the store on the full disk is cut short, so the next opening finds even less room.
+priv fn cut_opening(f: FullRun) needs { std.sys.Fs, faultdisk.Control } fails { Error } {
+    faultdisk.Control.arm(.CutBefore, f.cut, f.script)
+    if (try open_store(TREE_PATH, MIN_FRAMES, 9)) is .Ok(o) { close_all(move o) }
+    faultdisk.Control.power_off(f.cut)
+}
+
+test "with the disk full from any write on, nothing is lost, what frees room goes on, and so does the rest once there's room" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let last = full_run(FullRun { script: 3, fills_at: std.u64.MAX, cut: 0 })?.changes
+        let refused: u64 = 0
+        for at in 1..=last { refused += full_run(FullRun { script: 3, fills_at: at, cut: at % 60 })?.refused }
+        assert refused > last
+    }
+}
+
+test "whatever happens before and after the disk gets full, nothing is lost" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        for _ in 0u64..6 { let _ = full_run(FullRun { script: r.next(), fills_at: 1 + r.below(300), cut: r.below(90) })? }
+    }
+}
+
+// ---- what runs out ----
+
+/// Runs until it's done, or the disk has no room for it.
+priv struct Hands { priv pw: PageWriter, priv w: Worker, priv c: Cleaner }
+
+priv fn Hands.new(move pw: PageWriter) -> Hands { Hands { pw, w: Worker.new(4096, 4), c: Cleaner.new() } }
+
+priv fn Hands.put(mut h: Hands, s: Store, mut x: Txn, key: u64, what: Write) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    try {
+        assert do_write(s, mut h.pw, mut h.w, mut x, TREE, key, what)? is .Done
+        true
+    } catch {
+        Error.Io { doing, error } => if is_full(error) { false } else { fail Error.Io { doing, error } }
+        e => fail e
+    }
+}
+
+priv fn Hands.commit(mut h: Hands, s: Store, mut x: Txn) needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.commit(mut h.w, mut x) { .Ok(_) => break, .Err(stop) => settle_with(s, mut h.pw, mut h.w, stop)? } }
+    s.flush()?
+}
+
+priv fn Hands.roll_back(mut h: Hands, s: Store, mut x: Txn) needs { std.sys.Fs } fails { Error, Stop } {
+    while (try s.roll_back(mut h.w, mut x)) is .Err(stop) { settle_with(s, mut h.pw, mut h.w, stop)? }
+}
+
+priv fn Hands.clean(mut h: Hands, s: Store) needs { std.sys.Fs } fails { Error, Stop } {
+    while (try s.clean(mut h.w, mut h.c)) is .Err(stop) { settle_with(s, mut h.pw, mut h.w, stop)? }
+    s.drop_history()
+}
+
+priv fn row_of(seed: u64, len: u64) -> Vec<u8> { row_bytes(Cell { seed, len, big: [] }, []) }
+
+/// Rows that aren't deleted, in a tree that's sound.
+priv fn look_at_count(s: Store, mut pw: PageWriter) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    let pairs = all_pairs(s, mut Worker.new(4096, 4), mut pw, TREE, .Up)?
+    let _ = audit_rows(s, mut pw, TREE, pairs)?
+    pairs.filter({ p => !((row.change_of(p.value) ?? .None) is .Some(c) && c.deleted) }).len()
+}
+
+/// A new store with one tree, in the state that a test starts from.
+priv fn with_tree(frames: u64) -> OpenStore needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, frames, 7)?
+    errdefer s.close()
+    let _ = s.create_tree(7)?
+    save(s, mut pw)?
+    OpenStore { store: move s, writer: pw }
+}
+
+/// Adds rows with one transaction each until there's no room. Returns the first key that isn't there.
+priv fn Hands.fill_up(mut h: Hands, s: Store, from: u64) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    let key = from
+    loop {
+        let x = Txn.new()
+        if !h.put(s, mut x, key, .Insert { body: row_of(key, 600) })? {
+            h.roll_back(s, mut x)?
+            return key
+        }
+        h.commit(s, mut x)?
+        if key % 50 == 0 { h.clean(s)? }
+        key += 1
+    }
+}
+
+test "on a full disk all rows can be deleted one by one, with restarts, and that makes room for others" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let keys: u64 = 0
+        {
+            let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+            defer s.close()
+            faultdisk.Control.fill(2000)
+            let h = Hands.new(move pw)
+            keys = h.fill_up(s, 0)?
+            assert keys > 500 && look_at_count(s, mut h.pw)? == keys
+        }
+        for part in 0u64..4 {
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8 + part.to_u32())?
+            defer s.close()
+            let h = Hands.new(move pw)
+            assert look_at_count(s, mut h.pw)? == keys - keys / 4 * part
+            for key in keys / 4 * part..(if part == 3 { keys } else { keys / 4 * (part + 1) }) {
+                let x = Txn.new()
+                assert h.put(s, mut x, key, .Delete)?
+                h.commit(s, mut x)?
+                if key % 50 == 0 { h.clean(s)? }
+            }
+        }
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 20)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        assert look_at_count(s, mut h.pw)? == 0 && faultdisk.Control.is_full()
+        let again = h.fill_up(s, 0)?
+        assert again > keys / 2
+        faultdisk.Control.make_space()
+        for key in again..again + 500 {
+            let x = Txn.new()
+            assert h.put(s, mut x, key, .Insert { body: row_of(key, 600) })?
+            h.commit(s, mut x)?
+        }
+        assert look_at_count(s, mut h.pw)? == again + 500 && faultdisk.Control.holes().is_empty()
+    }
+}
+
+test "a transaction that filled the disk with old versions can be rolled back, and others can delete meanwhile" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        let x = Txn.new()
+        let left: Map<u64, Cell> = Map.new<u64, Cell>()
+        for key in 0u64..60 {
+            assert h.put(s, mut x, key, .Insert { body: row_of(key, 500) })?
+            if key < 30 || key % 3 == 0 { left.insert(key, Cell { seed: key, len: 500, big: [] }) }
+        }
+        h.commit(s, mut x)?
+        faultdisk.Control.fill(r.below(400))
+        let long = Txn.new()
+        let changes: u64 = 0
+        while h.put(s, mut long, r.below(30), .Update { body: row_of(changes, 500) })? { changes += 1 }
+        assert faultdisk.Control.is_full() && changes > 1000
+        for key in 30u64..60 {
+            let x = Txn.new()
+            assert h.put(s, mut x, key, .Delete)?
+            if key % 3 == 0 { h.roll_back(s, mut x)? } else { h.commit(s, mut x)? }
+        }
+        save(s, mut h.pw)?
+        if r.below(2) == 0 { h.roll_back(s, mut long)? } else {
+            // Opening undoes it instead.
+            s.flush()?
+            faultdisk.Control.save(0)
+            faultdisk.Control.power_off(r.next())
+            // Opening is cut short too, a few times, and finds the disk as full each time.
+            for _ in 0..r.below(4) { cut_opening(FullRun { script: r.next(), fills_at: 0, cut: 1 + r.below(200) })? }
+            {
+                let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 9)?
+                defer s.close()
+                assert look_at(s, mut pw, TREE, left)?.wrong == .None
+            }
+            assert faultdisk.Control.restore(0)
+            h.roll_back(s, mut long)?
+        }
+        assert look_at(s, mut h.pw, TREE, left)?.wrong == .None
+    }
+}
+
+/// Changes rows until the log has no room, without the checkpoint that would make some.
+priv fn Hands.fill_log(mut h: Hands, s: Store, mut x: Txn, mut r: std.rand.Rng) needs { std.sys.Fs } fails { Error, Stop } {
+    loop {
+        match try s.write(mut h.w, mut x, TREE, story_key(r.below(60)), .Update { body: row_of(r.next(), 500) }, .None) {
+            .Ok(how) => { assert how is .Done }
+            .Err(.NoRoom { .. }) => return
+            .Err(stop) => settle_with(s, mut h.pw, mut h.w, stop)?
+        }
+    }
+}
+
+test "opening a database on a full disk undoes as much as the log holds, however often it's cut short" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let left: Map<u64, Cell> = Map.new<u64, Cell>()
+        {
+            let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+            defer s.close()
+            let h = Hands.new(move pw)
+            let x = Txn.new()
+            for key in 0u64..60 {
+                assert h.put(s, mut x, key, .Insert { body: row_of(key, 500) })?
+                left.insert(key, Cell { seed: key, len: 500, big: [] })
+            }
+            h.commit(s, mut x)?
+            // Leaves history files with room for what comes next.
+            let y = Txn.new()
+            for n in 0u64..9000 {
+                assert h.put(s, mut y, n % 60, .Update { body: row_of(n, 500) })?
+                // So the log stays shorter than that.
+                if n % 1000 == 0 { save(s, mut h.pw)? }
+            }
+            h.roll_back(s, mut y)?
+            s.flush()?
+            s.settle_ended()
+            s.history.close_idle()
+            h.clean(s)?
+            s.spill(.Ordinary)?
+            save(s, mut h.pw)?
+            faultdisk.Control.fill(0)
+            let from = s.log_end()
+            h.fill_log(s, mut Txn.new(), mut r)?
+            assert s.log_end() - from > 2 * REGION
+            s.flush()?
+            faultdisk.Control.power_off(r.next())
+        }
+        faultdisk.Control.save(0)
+        // How many changes a whole opening makes.
+        faultdisk.Control.disarm()
+        let before = faultdisk.Control.counts().changes
+        opens_as(left)?
+        let count = faultdisk.Control.counts().changes - before
+        for n in 0u64..6 {
+            assert faultdisk.Control.restore(0)
+            // Mostly near the end, where the undoing and the checkpoints are.
+            let cut = if n < 2 { 1 + r.below(count) } else { count.saturating_sub(r.below(60)) + 1 }
+            cut_opening(FullRun { script: r.next(), fills_at: 0, cut })?
+            opens_as(left)?
+        }
+    }
+}
+
+priv fn opens_as(left: Map<u64, Cell>) needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 9)?
+    defer s.close()
+    assert look_at(s, mut pw, TREE, left)?.wrong == .None && faultdisk.Control.is_full()
+}
+
+test "on a full disk the room of old versions that nobody needs any more is used again" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        let x = Txn.new()
+        for key in 0u64..60 { assert h.put(s, mut x, key, .Insert { body: row_of(key, 500) })? }
+        h.commit(s, mut x)?
+        let y = Txn.new()
+        let count = 6000 + r.below(4000)
+        for n in 0..count { assert h.put(s, mut y, n % 60, .Update { body: row_of(n, 500) })? }
+        h.roll_back(s, mut y)?
+        s.flush()?
+        // Half the time there's an unused block after the used ones.
+        if r.below(2) == 0 { s.history.make_ready()? }
+        h.clean(s)?
+        faultdisk.Control.fill(0)
+        let (z, changes) = (Txn.new(), 0u64)
+        while changes < count && h.put(s, mut z, changes % 60, .Update { body: row_of(changes, 500) })? { changes += 1 }
+        assert changes == count
+        h.roll_back(s, mut z)?
+    }
+}
+
+test "on a full disk a block that another worker had only begun is used again once its transaction is over" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        let x = Txn.new()
+        for key in 0u64..60 { assert h.put(s, mut x, key, .Insert { body: row_of(key, 500) })? }
+        h.commit(s, mut x)?
+        faultdisk.Control.fill(0)
+        for n in 0u64..500 { assert h.put(s, mut x, n % 60, .Update { body: row_of(n, 500) })? }
+        h.roll_back(s, mut x)?
+        // The other keeps its place in the block, and nobody has cleaned up yet.
+        let other = std.mem.replace(mut h.w, Worker.new(4096, 8))
+        let changes: u64 = 0
+        while h.put(s, mut x, changes % 60, .Update { body: row_of(changes, 500) })? { changes += 1 }
+        assert changes > 1000
+        h.roll_back(s, mut x)?
+        s.retire(mut other)
+    }
+}
+
+test "rolling back deletes on a full disk takes no more pages than there were, however often" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+        defer s.close()
+        faultdisk.Control.fill(200 + r.below(400))
+        let h = Hands.new(move pw)
+        let keys = h.fill_up(s, 0)?
+        save(s, mut h.pw)?
+        h.clean(s)?
+        save(s, mut h.pw)?
+        let (pages, room) = (s.pages(), s.pager.room.limit(.Delete))
+        assert room > 0
+        for _ in 0u64..4 {
+            let x = Txn.new()
+            for n in 0..keys { assert h.put(s, mut x, n, .Delete)? }
+            h.roll_back(s, mut x)?
+            save(s, mut h.pw)?
+            h.clean(s)?
+            save(s, mut h.pw)?
+            assert s.pages() == pages
+            assert s.pager.room.limit(.Delete) == room
+        }
+    }
+}
+
+test "on a full disk a smaller delete works right after one that was too big" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: pw } = with_tree(4 * MIN_FRAMES)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        let x = Txn.new()
+        let count = 8000 + r.below(2000)
+        for key in 0..count { assert h.put(s, mut x, key, .Insert { body: row_of(key, 500) })? }
+        h.commit(s, mut x)?
+        save(s, mut h.pw)?
+        h.clean(s)?
+        faultdisk.Control.fill(0)
+        for _ in 0u64..3 {
+            let (y, gone) = (Txn.new(), 0u64)
+            while gone < count && h.put(s, mut y, gone, .Delete)? { gone += 1 }
+            assert gone < count
+            h.roll_back(s, mut y)?
+            // As a statement does, before anything else flushes the log.
+            let snap = s.snapshot(std.u64.MAX)
+            let z = Txn.new()
+            for key in 0u64..1000 { assert h.put(s, mut z, key, .Delete)? }
+            s.let_go(snap)
+            h.roll_back(s, mut z)?
+        }
+    }
+}
+
+/// Fills a full disk's last room with rows, perhaps while a backup holds on to what it needs. Returns how many fit.
+priv fn rows_that_fit(seed: u64, backed_up: bool) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let r = std.rand.seeded(seed)
+    faultdisk.Control.reset()
+    let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+    defer s.close()
+    let h = Hands.new(move pw)
+    let x = Txn.new()
+    for key in 0..200 + r.below(400) { assert h.put(s, mut x, 10_000 + key, .Insert { body: row_of(key, 500) })? }
+    h.commit(s, mut x)?
+    // What's open keeps old versions for the backup too.
+    let open = Txn.new()
+    if r.below(2) == 0 { for key in 0u64..10 { assert h.put(s, mut open, 20_000 + key, .Insert { body: row_of(key, 500) })? } }
+    save(s, mut h.pw)?
+    faultdisk.Control.fill(0)
+    if !backed_up { return h.fill_up(s, 0)? }
+    let b = s.begin_backup(mut h.pw)?
+    let part = std.bytes.Bytes.new()
+    assert s.backup_some(mut b, mut part)?
+    for key in 0u64..10 {
+        let x = Txn.new()
+        assert h.put(s, mut x, 10_000 + key, .Update { body: row_of(key, 400) })?
+        h.commit(s, mut x)?
+    }
+    save(s, mut h.pw)?
+    assert s.backups.is_running(b.id)
+    let count = h.fill_up(s, 0)?
+    assert !s.backups.is_running(b.id) && (try s.backup_some(mut b, mut part)) is .Err(.BackupStopped)
+    assert holds_nothing(s, h.pw)
+    h.roll_back(s, mut open)?
+    count
+}
+
+test "a backup is given up when it's what keeps changes from having room, and not before" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let (alone, with_backup) = (rows_that_fit(seed, false)?, rows_that_fit(seed, true)?)
+        assert alone > 100 && with_backup >= alone * 9 / 10
+    }
+}
+
+// ---- where even writing over something takes room ----
+
+priv fn Event.slot_changed(e: Event) -> Option<u64> { match e { .Write { slot, .. } | .Commit { slot } | .GiveUp { slot } => .Some(slot), _ => .None } }
+
+/// The rows after each commit, and where the log has it.
+priv struct Moment { priv rows: Map<u64, Cell>, priv end: u64 }
+
+/// Carries on with the story after the disk was full for a moment. Returns once nothing may be written any more.
+priv fn Live.stumble_on(mut l: Live, s: Store, mut pw: PageWriter, mut story: Story, mut all: Vec<Moment>, steps: u64) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let stumbles: u64 = 0
+    for _ in 0..steps {
+        let before = story.clone()
+        let e = story.next()
+        while !l.attempt_or_stop(s, mut pw, e, story.commits)? {
+            if s.wal.is_stopped() || s.history.is_stopped() || pw.writer.is_stopped() { return stumbles }
+            assert faultdisk.Control.is_full()
+            faultdisk.Control.make_space()
+            stumbles += 1
+            if e.slot_changed() is .Some(slot) {
+                before.r = story.r.clone()
+                before.slots[slot].stuck = true
+                story = before.clone()
+                break
+            }
+        }
+        if story.commits == all.len() { all.push(Moment { rows: story.committed(), end: s.log_end() }) }
+    }
+    stumbles
+}
+
+/// As `attempt`, for a store that may have to stop.
+priv fn Live.attempt_or_stop(mut l: Live, s: Store, mut pw: PageWriter, e: Event, commits: u64) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    try { l.attempt(s, mut pw, e, commits)? } catch {
+        Error.WritesStopped => false
+        Stop.WritesStopped => false
+        e => fail e
+    }
+}
+
+/// How often it went on after running into the full disk, and whether it had to stop.
+priv fn copying_run(script: u64, at: u64) -> (u64, bool) needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    faultdisk.Control.reset()
+    faultdisk.Control.copy_on_write()
+    let all: Vec<Moment> = [Moment { rows: Map.new<u64, Cell>(), end: 0 }]
+    let story = Story.new(script, 9000)
+    let (stumbles, safe, stopped) = (0u64, 0u64, false)
+    {
+        let OpenStore { store: s, writer: pw } = with_tree(MIN_FRAMES)?
+        defer s.close()
+        let l = Live.new(TREE)
+        faultdisk.Control.fill(at)
+        stumbles = l.stumble_on(s, mut pw, mut story, mut all, 90)?
+        stopped = s.wal.is_stopped() || s.history.is_stopped() || pw.writer.is_stopped()
+        safe = s.wal.log.flushed()
+    }
+    faultdisk.Control.power_off(at)
+    // Opening may fail while the disk is full, but it does no harm.
+    if faultdisk.Control.is_full() {
+        match try open_store(TREE_PATH, MIN_FRAMES, 9) {
+            .Ok(o) => close_all(move o)
+            .Err(e) => assert e.is_disk_full() || e is .WritesStopped
+        }
+    }
+    faultdisk.Control.make_space()
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 10)?
+    defer s.close()
+    let commits = if do_get(s, mut Worker.new(4096, 4), mut pw, TREE, story_key(COUNTER))? is .Some(body) { number_in(body) } else { 0 }
+    let kept = all.filter({ m => m.end <= safe }).len()
+    assert commits + 1 >= kept && commits < all.len()
+    let first = look_at(s, mut pw, TREE, all[commits].rows)?
+    assert first.wrong == .None && first.markers == 0 && first.pages == s.pages()
+    // Nothing got lost to the checkpoints that failed.
+    for _ in 0u64..3 { save(s, mut pw)? }
+    assert s.pages() == first.pages
+    (stumbles, stopped)
+}
+
+test "a disk that has no room for a moment, not even to write over something, loses nothing" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let (went_on, stopped) = (0u64, 0u64)
+        for at in 1u64..200 {
+            let (stumbles, stop) = copying_run(4 + at % 3, at)?
+            went_on += stumbles
+            if stop { stopped += 1 }
+        }
+        assert went_on > 20 && stopped > 20
+    }
+}
+
+// ---- room that isn't there ----
+
+/// The power goes out at change `at`, perhaps while a file is made longer, and then someone else fills the disk.
+priv fn cut_and_filled(at: u64, seed: u64) -> bool needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    faultdisk.Control.reset()
+    let keys: u64 = 0
+    let r = std.rand.seeded(seed)
+    {
+        let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        faultdisk.Control.arm(.CutAfter, at, seed)
+        let went: Option<()> = try add_many_rows(s, mut h, mut keys)
+        if went.is_some() { return false }
+    }
+    faultdisk.Control.power_off(seed)
+    faultdisk.Control.fill(0)
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 9)?
+    defer s.close()
+    let h = Hands.new(move pw)
+    let there = look_at_count(s, mut h.pw)?
+    assert there >= keys && there <= keys + 1
+    // A checkpoint has to write out what someone who isn't done has put in every block that counts as ready.
+    let long = Txn.new()
+    let n: u64 = 0
+    while there > 0 && h.put(s, mut long, n % there, .Update { body: row_of(n, 600) })? { n += 1 }
+    save(s, mut h.pw)?
+    h.roll_back(s, mut long)?
+    let end = h.fill_up(s, there)?
+    save(s, mut h.pw)?
+    for key in 0..end {
+        let x = Txn.new()
+        assert h.put(s, mut x, key, .Delete)?
+        if r.below(3) == 0 {
+            h.roll_back(s, mut x)?
+            x = Txn.new()
+            assert h.put(s, mut x, key, .Delete)?
+        }
+        h.commit(s, mut x)?
+        if key % 50 == 0 { h.clean(s)? }
+    }
+    assert look_at_count(s, mut h.pw)? == 0
+    true
+}
+
+/// `keys` is how many are surely there.
+priv fn add_many_rows(s: Store, mut h: Hands, mut keys: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    while keys < 1500 {
+        let x = Txn.new()
+        assert h.put(s, mut x, keys, .Insert { body: row_of(keys, 600) })?
+        h.commit(s, mut x)?
+        keys += 1
+        // Old versions that stay for a while, so that history grows as well.
+        let y = Txn.new()
+        for n in 0..std.num.min(keys, 8) { assert h.put(s, mut y, n, .Update { body: row_of(n + keys, 600) })? }
+        h.roll_back(s, mut y)?
+        if keys % 400 == 0 {
+            save(s, mut h.pw)?
+            h.clean(s)?
+        }
+    }
+}
+
+/// The changes that make a file longer, counted from when `cut_and_filled` begins to.
+priv fn growing_changes() -> Vec<u64> needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    faultdisk.Control.reset()
+    let keys: u64 = 0
+    let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+    defer s.close()
+    faultdisk.Control.trace(true)
+    add_many_rows(s, mut Hands.new(move pw), mut keys)?
+    let ops = faultdisk.Control.ops()
+    let all: Vec<u64> = []
+    for i in 0..ops.len() { if ops[i].what is .Write && ops[i].len >= 1 << 18 { all.push(i + 1) } }
+    all
+}
+
+test "what a power cut left of a longer file isn't taken for room" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let all = growing_changes()?
+        assert all.len() > 5
+        for _ in 0u64..5 { assert cut_and_filled(all[r.below(all.len())] + r.below(2), r.next())? }
+    }
+}
+
+// ---- threads ----
+
+priv const RUSH_CLIENTS: u64 = 3
+priv const RUSH_KEYS: u64 = 400
+
+/// What clients ask the writer thread for, and how often it has served them.
+priv struct Counter { priv wants: std.sync.Atomic<u64>, priv served: std.sync.Atomic<u64>, priv working: std.sync.Atomic<u64> }
+
+/// Waits as a session would. False if there's no room for something new.
+priv fn Counter.wait(q: Counter, s: Store, mut w: Worker, stop: Stop) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    match stop {
+        .Read { page, from } => {
+            if s.fetch(page, from)? is .Some(.Memory) { let _ = q.ask(1)? }
+            true
+        }
+        .Memory => {
+            let _ = q.ask(1)?
+            true
+        }
+        .NoRoom { rank } => {
+            let _ = q.ask(match rank { .Ordinary => 2, .Delete => 4, .Finish => 8 })?
+            // The writer has tried by now, but others may have been faster.
+            !(rank is .Ordinary) || s.is_roomy(.Ordinary)
+        }
+        .LogFull | .Unflushed => {
+            s.flush()?
+            true
+        }
+        .HistoryFull { rank } => match try s.spill(rank) {
+            .Ok(_) => true
+            .Err(e) => if e.is_disk_full() { false } else { fail e }
+        }
+        .Old { at } => {
+            s.fetch_old(mut w, at)?
+            true
+        }
+        .Again => true
+        _ => fail stop
+    }
+}
+
+/// Returns once the writer has seen this and served it.
+priv fn Counter.ask(q: Counter, what: u64) -> u64 needs { std.tasks.Tasks } fails { Stop } {
+    let _ = q.wants.fetch_or(what, .AcqRel)
+    let from = q.served.load(.Acquire)
+    let waits: u64 = 0
+    while q.served.load(.Acquire) < from + 2 {
+        if q.working.load(.Acquire) > 1000 || waits > 400_000 { fail .WritesStopped }
+        waits += 1
+        let _ = try std.tasks.sleep(std.time.nanos(20_000))
+    }
+    waits
+}
+
+/// The writer thread. With the disk full, only making room for something new may fail.
+priv fn Counter.serve(q: Counter, s: Store, mut pw: PageWriter) needs { std.sys.Fs } fails { Error } {
+    let round: u64 = 0
+    while q.working.load(.Acquire) > 0 {
+        round += 1
+        let wants = q.wants.swap(0, .AcqRel)
+        match try s.write_some(mut pw, 4) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        if round % 2 == 0 { match try s.checkpoint(mut pw) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e } }
+        for (bit, rank) in [(8u64, Rank.Finish), (4, .Delete)] { if wants & bit != 0 { match try s.make_room(mut pw, rank) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e } } }
+        if wants & 2 != 0 { match try s.make_room(mut pw, .Ordinary) { .Ok(_) | .Err(.Busy) => (), .Err(e) => if !e.is_disk_full() { fail e } } }
+        let _ = q.served.fetch_add(1, .AcqRel)
+    }
+}
+
+/// What a client's rows are, by key, 0 for none, and how often it was refused.
+priv struct Rushed { priv ok: bool, priv rows: Vec<u64>, priv refused: u64 }
+
+priv fn Counter.rush(q: Counter, s: Store, seed: u64, me: u64, steps: u64, mut out: Rushed) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(seed ^ (me << 40)))
+    let w = Worker.new(4096, 4)
+    defer s.retire(mut w)
+    let c = Cleaner.new()
+    for step in 1..=steps {
+        let x = Txn.new()
+        let changed: Vec<(u64, u64)> = []
+        let fits = true
+        for _ in 0..1 + r.below(4) {
+            let i = r.below(RUSH_KEYS)
+            let was = out.rows[i]
+            let version = if was != 0 && r.below(100) < 30 { 0 } else { step }
+            let body = row_of(version, 100 + version % 7 * 90)
+            let what: Write = if version == 0 { .Delete } else if was == 0 { .Insert { body } } else { .Update { body } }
+            loop {
+                match try s.write(mut w, mut x, TREE, story_key(i * RUSH_CLIENTS + me), what, .None) {
+                    .Ok(how) => {
+                        assert how is .Done
+                        changed.push((i, was))
+                        out.rows[i] = version
+                        break
+                    }
+                    .Err(stop) => if !q.wait(s, mut w, stop)? {
+                        assert version != 0
+                        fits = false
+                        break
+                    }
+                }
+            }
+            if !fits { break }
+        }
+        if !fits || r.below(8) == 0 {
+            if !fits { out.refused += 1 }
+            while (try s.roll_back(mut w, mut x)) is .Err(stop) { assert q.wait(s, mut w, stop)? }
+            for back in 0..changed.len() {
+                let (i, was) = changed[changed.len() - 1 - back]
+                out.rows[i] = was
+            }
+        } else {
+            loop { match try s.commit(mut w, mut x) { .Ok(_) => break, .Err(stop) => assert q.wait(s, mut w, stop)? } }
+        }
+        if step % 5 == 0 { s.flush()? }
+        if me == 0 && step % 8 == 0 {
+            while (try s.clean(mut w, mut c)) is .Err(stop) { assert q.wait(s, mut w, stop)? }
+            s.drop_history()
+        }
+    }
+    s.flush()?
+}
+
+priv fn rush(s: Store, move pw: PageWriter, seed: u64) -> Vec<Rushed> needs { std.sys.Fs, std.tasks.Tasks } {
+    let q = Counter { wants: std.sync.Atomic.new<u64>(0), served: std.sync.Atomic.new<u64>(0), working: std.sync.Atomic.new<u64>(RUSH_CLIENTS) }
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let all_of_them = crew.Crew.new(RUSH_CLIENTS + 1)
+    let done = std.tasks.for_n_bounded(RUSH_CLIENTS + 1, RUSH_CLIENTS + 1, { turn =>
+        all_of_them.gather()
+        let out = Rushed { ok: false, rows: [], refused: 0 }
+        if turn == 0 {
+            if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                let mine = given
+                out.ok = (try q.serve(s, mut mine)).is_ok()
+                // Nobody would get an answer any more.
+                if !out.ok { q.working.store(2000, .Release) }
+            }
+            return out
+        }
+        out.rows = Vec.filled<u64>(RUSH_KEYS, 0)
+        let went: Option<()> = try q.rush(s, seed, turn - 1, 250, mut out)
+        out.ok = went.is_some()
+        let _ = q.working.fetch_sub(1, .AcqRel)
+        out
+    })
+    let _ = std.sync.Mutex.into_inner(move hand_over)
+    done
+}
+
+test "threads that change rows on a full disk never keep a checkpoint, a delete, a commit or a rollback from having room" (seed: u64) {
+    let refused: u64 = 0
+    provide { faultdisk.Disk, std.sys.SimFs, std.tasks.PoolTasks } {
+        for round in 0u64..1 {
+            faultdisk.Control.reset()
+            let rows: Map<u64, Cell> = Map.new<u64, Cell>()
+            {
+                let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+                defer s.close()
+                faultdisk.Control.fill(0)
+                let done = rush(s, move pw, seed ^ round << 32)
+                for d in done { assert d.ok }
+                for me in 0..RUSH_CLIENTS {
+                    refused += done[me + 1].refused
+                    for i in 0..RUSH_KEYS {
+                        let version = done[me + 1].rows[i]
+                        if version != 0 { rows.insert(i * RUSH_CLIENTS + me, Cell { seed: version, len: 100 + version % 7 * 90, big: [] }) }
+                    }
+                }
+            }
+            faultdisk.Control.power_off(seed)
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 9)?
+            defer s.close()
+            let first = look_at(s, mut pw, TREE, rows)?
+            assert first.wrong == .None && first.markers == 0 && first.pages == s.pages()
+        }
+    }
+    assert refused > 0
+}
+
+// ---- counting ----
+
+/// Pages with numbers below `next`, some of them freed. Changes get LSNs that count up.
+priv struct Pile { priv next: u64, priv live: Vec<u64>, priv lsn: u64 }
+
+/// Changes one page: adds, changes or frees it.
+priv fn Pile.change_one(mut m: Pile, p: Pager, mut r: std.rand.Rng) -> bool needs { std.sys.Fs } fails { Error } {
+    m.lsn += 10
+    if m.live.is_empty() || r.below(3) == 0 {
+        let bytes: Vec<u8> = Vec.zeroed_u8(p.file.page_size)
+        stamp(mut bytes, m.next, m.lsn)
+        if !(p.add_page(m.next, bytes, m.lsn, m.lsn) is .Loaded) { return false }
+        m.live.push(m.next)
+        m.next += 1
+        return true
+    }
+    let i = r.below(m.live.len())
+    if !(p.load(m.live[i])? is .Loaded) { return false }
+    if r.below(10) == 0 {
+        assert free_page(p, m.live[i], m.lsn)
+        let _ = try m.live.swap_remove(i)
+    } else { assert change(p, m.live[i], m.lsn, m.lsn) }
+    true
+}
+
+/// How many pages may wait to be written, those that do now included. They're no reason for even higher numbers.
+priv fn Pile.limit(m: Pile, p: Pager, w: PageWriter) -> u64 { w.count(p, m.next.saturating_sub(p.cache.changed.load(.Relaxed))).limit(0) }
+
+test "as many pages as may be changed can always be written, with every checkpoint after that, without a single new slot" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        create_file(PATH, NewFile { page_size: 4096, database: 9 })?.close()
+        let OpenPager { pager: p, writer: w, header: _, pages: _, txns: _ } = open_pager(open_file(PATH)?, 6 * MIN_FRAMES)?
+        defer p.close()
+        let per = entries_per_page(4096)
+        // Near where the map gets another level, so that it does so while there's little room.
+        let first = [1u64, per - 30, per * per - 30][r.below(3)]
+        // There's a page with the first number and one with the last before that, as if all were there.
+        for page in [0u64, first] { put_new(p, mut w, page, 1, 10)? }
+        do_checkpoint(mut w, p, move Header { replay_from: 90, ..w.writer.header() }, mut Bits.new(first + 1))?
+        let m = Pile { next: first + 1, live: [first], lsn: 1000 }
+        let (tight, checkpoints) = (0u64, 0u64)
+        for _ in 0u64..600 {
+            let limit = m.limit(p, w)
+            let changed = p.cache.changed.load(.Relaxed)
+            assert limit >= changed
+            if limit < 1 + r.below(60) {
+                w.writer.grow(p.file, w.slots.len() + 1 + r.below(4))?
+                w.slots.grow(w.writer.room())
+                continue
+            }
+            // Usually as many as there may be.
+            let most = if r.below(4) == 0 { changed + r.below(limit - changed + 1) } else { limit }
+            while p.cache.changed.load(.Relaxed) < most { if !m.change_one(p, mut r)? { break } }
+            if p.cache.changed.load(.Relaxed) == limit { tight += 1 }
+            let slots = w.slots.len()
+            let now = w.count(p, m.next).limit(0)
+            p.room.set(now, now, now)
+            for _ in 0..r.below(3) * r.below(40) {
+                let frame = r.below(p.cache.frames())
+                if !is_map_page(p.cache.page_in(frame)) { let _ = w.write_out(p, frame, std.u64.MAX)? }
+                // Others go by this until the writer counts again.
+                assert p.room.limit(.Finish) <= w.count(p, m.next).limit(0)
+            }
+            assert m.limit(p, w) >= p.cache.changed.load(.Relaxed)
+            if r.below(3) > 0 {
+                // Some of the changes may come after its start.
+                let from = m.lsn + 1 - r.below(2) * r.below(300)
+                let pages = Bits.new(m.next)
+                do_checkpoint(mut w, p, move Header { replay_from: from - from % 3, ..w.writer.header() }, mut pages)?
+                checkpoints += 1
+            }
+            assert m.limit(p, w) >= p.cache.changed.load(.Relaxed)
+            let _ = w.take_freed()
+            assert w.slots.len() == slots
+        }
+        assert tight > 50 && checkpoints > 50
+    }
+}

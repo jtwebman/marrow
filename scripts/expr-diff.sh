@@ -2,6 +2,7 @@
 # Runs the same random queries over a few rows with pkg/expr and stock Postgres 19, and reports every difference.
 # Usage: scripts/expr-diff.sh [SEED [COUNT]]
 #        scripts/expr-diff.sh SEED COUNT save    prints answers for the normal tests: apps/expr_diff/stock.txt (9 60000)
+#        scripts/expr-diff.sh SEED COUNT functions    calls every function and operator we have instead
 #        scripts/expr-diff.sh catalog            prints pkg/expr/catalog.blood, from stock's own tables
 # One known difference, about one query in 200,000: stock fails on a constant it only works out to guess how many rows
 # match, such as 'a'::text::timestamp, though no row gets that far. pkg/expr fails only when a row does.
@@ -12,12 +13,13 @@ exec scripts/linux.sh bash -c '
   set -euo pipefail
   exec 3>&1 1>&2
   bin=/usr/lib/postgresql/19/bin; dir=/tmp/pg; mkdir $dir; chown postgres $dir
-  su postgres -c "$bin/initdb -D $dir -A trust -E UTF8 --locale=C >/dev/null && $bin/pg_ctl -D $dir -w -l $dir/log start >/dev/null"
+  su postgres -c "$bin/initdb -D $dir -A trust -E UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 --locale=C >/dev/null && $bin/pg_ctl -D $dir -w -l $dir/log start >/dev/null"
   if [ "$1" = catalog ]; then exec python3 scripts/expr_catalog.py >&3; fi
   mkdir -p build
   blood pkg fetch
   blood build expr_diff.main -o build/expr_diff
-  python3 scripts/expr_diff.py make "$1" "$2" /tmp/cases
+  what=make; if [ "$3" = functions ]; then what=functions; fi
+  python3 scripts/expr_diff.py $what "$1" "$2" /tmp/cases
   python3 scripts/expr_diff.py ask /tmp/cases /tmp/stock
   build/expr_diff < /tmp/cases > /tmp/ours
   if [ "$3" = save ]; then
