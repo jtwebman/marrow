@@ -82,29 +82,45 @@ priv fn failed_flush(at: u64) -> Tree needs { std.sys.Fs, faultdisk.Control } fa
     for stop in stops { assert stop is .WritesStopped }
     assert (try s.flush()) is .Err(.WritesStopped)
     assert (try s.checkpoint(mut pw)) is .Err(.WritesStopped)
-    assert (try s.write_some(mut pw, 100)) is .Err(.WritesStopped)
+    // Changed pages may still make room for others. No checkpoint will ever point to them.
+    let _ = s.write_some(mut pw, 100)?
     assert count_rows(s, mut pw, t)? == 40
     t
 }
 
-test "a page goes to disk only after the log of its last change is safe there" {
+/// The file keeps the name it was opened with.
+priv fn data_file() -> Vec<str> { ["app.db", "app.db-new"] }
+
+/// Where in the trace the first header write is.
+priv fn first_header(ops: [faultdisk.Op]) -> u64 {
+    for i in 0..ops.len() { if data_file().contains(ops[i].path) && ops[i].what is .Write && (ops[i].at == HEADER_AT[0] || ops[i].at == HEADER_AT[1]) { return i } }
+    ops.len()
+}
+
+test "a checkpoint points to pages only after the log, history and the pages themselves are safe" {
     provide { faultdisk.Disk, std.sys.SimFs } {
         let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
         defer s.close()
         let t = s.create_tree(7)?
         put_rows(s, mut pw, t, 0, 100)?
+        let w = Worker.new(4096, 4)
+        let x = Txn.new()
+        assert s.write(mut w, mut x, t, b"open", .Insert { body: NO_ROW })? is .Done
         faultdisk.Control.trace(true)
+        // Written long before the checkpoint, and nothing has to be flushed for that.
         assert s.write_some(mut pw, 1)? == 1
-        assert s.wal.log.flushed() == s.wal.log.end()
-        let log_is_safe = false
-        for op in faultdisk.Control.ops() {
-            if op.path.ends_with("-wal") { log_is_safe = op.what is .Flush } else if op.what is .Write { assert log_is_safe }
+        for op in faultdisk.Control.ops() { assert data_file().contains(op.path) }
+        s.checkpoint(mut pw)?
+        let ops = faultdisk.Control.ops()
+        let header = first_header(ops)
+        assert header < ops.len()
+        let files: Vec<Vec<str>> = [["app.db-wal"], ["app.db-history-1"], data_file()]
+        for names in files {
+            let last: Option<bool> = .None
+            for op in ops[..header] { if names.contains(op.path) && (op.what is .Write || op.what is .Flush) { last = .Some(op.what is .Flush) } }
+            assert last == .Some(true)
         }
-        assert log_is_safe
-        // Nothing new, so nothing to flush.
-        faultdisk.Control.trace(true)
-        assert s.write_some(mut pw, 1)? == 1
-        for op in faultdisk.Control.ops() { assert !op.path.ends_with("-wal") }
+        assert s.wal.log.flushed() > pw.top_lsn() && s.history.safe.load(.Acquire) > pw.top_lsn()
     }
 }
 
@@ -180,11 +196,12 @@ priv fn OpenStore.store_only(move o: OpenStore) -> Store {
 
 test "the list of used pages is saved only once the log is safe up to when it was copied" {
     provide { std.sys.MemFs } {
-        let OpenStore { store: s, writer: _ } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
         defer s.close()
         for i in 0u32..3 {
             let _ = s.create_tree(i)?
-            let (from, pages) = s.begin_checkpoint()?
+            let Saved { header, pages, txns: _ } = s.begin_checkpoint(pw.header())?
+            let from = header.replay_from
             assert from == s.wal.log.end() && s.wal.log.flushed() == from && pages.used() == i.to_u64() + 1
         }
     }
@@ -305,7 +322,9 @@ priv fn cut_client(s: Store, t: Tree, seed: u64, me: u64, writing: std.sync.Atom
         if fast && step % 3 == 0 {
             let bytes = value_bytes(step, 20_000)
             let v = loop { match try s.begin_value(bytes.len()) { .Ok(v) => break v, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
-            let o = loop { match try s.save(t, mut v, bytes) { .Ok(o) => break o, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+            let x = Txn.new()
+            let o = loop { match try s.save(mut w, mut x, t, mut v, bytes) { .Ok(o) => break o, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+            let _ = s.commit(mut w, mut x)?
             let f = o.freeing()
             loop { match try s.free(mut f) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
         }
@@ -451,7 +470,8 @@ priv fn list_checker(s: Store, mut pw: PageWriter, working: std.sync.Atomic<u64>
     let frames: [Frame] = s.pager.cache.frames.view_linear()
     let fine = true
     while working.load(.Acquire) > 0 {
-        let (from, pages) = s.begin_checkpoint()?
+        let Saved { header, pages, txns: _ } = s.begin_checkpoint(pw.header())?
+        let from = header.replay_from
         let safe = s.wal.log.flushed()
         for at in 0..frames.len() {
             // Nothing changes these pages after the record that adds them.

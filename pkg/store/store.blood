@@ -11,21 +11,31 @@ pub enum Stop {
     LogFull
     /// The log couldn't be flushed, so nothing may be changed until the database is opened again.
     WritesStopped
+    /// Every block of history is full. `History.spill` first, on a helper thread.
+    HistoryFull
+    /// An old version must be read from disk first, by `Store.fetch_old` on a helper thread.
+    Old { at: row.Past }
+    /// That transaction isn't done with the row.
+    Wait { txn: u64 }
     /// Other threads kept getting in the way.
     Again
     /// The key, or a row with this key, is longer than a page may take.
     TooBig
     /// The page's contents can't be right, though its checksum was.
     Damaged { tree: u32, page: u64 }
+    /// An old version is gone or damaged.
+    HistoryLost { at: row.Past }
 }
 
 /// A database's trees and their pages. Every thread shares it.
 ///
 /// Lock order: tree pages from the top down and left to right, then a frame being filled, then a shard of the cache's
-/// table, then `numbers`, and the log's tail last.
+/// table, then history, a shard of the transactions or `numbers`, and the log's tail last.
 pub linear struct Store {
     pub pager: Pager
     pub wal: Wal
+    pub history: History
+    pub txns: Txns
     priv numbers: std.sync.Mutex<Numbers>
 }
 
@@ -33,13 +43,15 @@ pub linear struct Store {
 @derive(Copy)
 pub struct NewPage { page: u64, frame: u64 }
 
-pub fn Store.new(move pager: Pager, move wal: Wal, move pages: Bits) -> Store {
-    Store { pager: move pager, wal: move wal, numbers: std.sync.Mutex.new<Numbers>(Numbers.new(pages)) }
+pub fn Store.new(move pager: Pager, move wal: Wal, move history: History, move txns: Txns, move pages: Bits) -> Store {
+    Store { pager: move pager, wal: move wal, history: move history, txns: move txns, numbers: std.sync.Mutex.new<Numbers>(Numbers.new(pages)) }
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { pager, wal, numbers } = move s
+    let Store { pager, wal, history, txns, numbers } = move s
     let _ = std.sync.Mutex.into_inner(move numbers)
+    history.free()
+    txns.free()
     wal.close()
     pager.close()
 }
@@ -68,7 +80,7 @@ pub fn Store.pages(s: Store) -> u64 { s.numbers.with { mut n => n.count() } }
 pub fn Store.record(s: Store, r: Redo, mut scratch: Vec<u8>) -> u64 {
     scratch.clear()
     r.push_to(mut scratch)
-    s.wal.log.append(scratch)
+    if r.txn() is .Some(txn) { s.txns.append(s.wal.log, r, txn, scratch) } else { s.wal.log.append(scratch) }
 }
 
 /// A number and a frame for a page that a change is about to add.
@@ -160,7 +172,7 @@ pub fn Store.write_some(s: Store, mut w: PageWriter, most: u64) -> u64 needs { s
     for frame in 0..s.pager.cache.frames() {
         if written == most { break }
         if is_map_page(s.pager.cache.page_in(frame)) { continue }
-        if w.write_out(s.pager, .Some(s.wal), frame, std.u64.MAX)? { written += 1 }
+        if w.write_out(s.pager, frame, std.u64.MAX)? { written += 1 }
     }
     s.reuse_freed(mut w)
     written
@@ -170,20 +182,27 @@ pub fn Store.write_some(s: Store, mut w: PageWriter, most: u64) -> u64 needs { s
 /// again.
 pub fn Store.checkpoint(s: Store, mut w: PageWriter) needs { std.sys.Fs } fails { Error } {
     s.reuse_freed(mut w)
-    let (from, list) = s.begin_checkpoint()?
-    let pages = list
-    w.checkpoint(s.pager, .Some(s.wal), Header { replay_from: from, epoch: s.wal.log.epoch, ..w.header() }, mut pages)?
+    let saved = s.begin_checkpoint(w.header())?
+    let from = saved.header.replay_from
+    let header = w.prepare_checkpoint(s.pager, mut saved)?
+    // Before the header may point to the pages, whatever could undo or repeat what's in them must be safe (R4).
+    let past = std.num.max(from, w.top_lsn())
+    s.wal.flush_past(past)?
+    s.history.flush_past(past, s.wal.log)?
+    w.finish_checkpoint(s.pager, header)?
     s.wal.release(from)
     s.reuse_freed(mut w)
 }
 
-/// Where replay will start, and the page numbers in use. The log is flushed up to when they were copied, or they could
+/// Picks where replay will start, and copies the lists. The log is flushed up to when they were copied, or they could
 /// show changes that a crash then loses (R21).
-pub fn Store.begin_checkpoint(s: Store) -> (u64, Bits) needs { std.sys.Fs } fails { Error } {
+pub fn Store.begin_checkpoint(s: Store, last: Header) -> Saved needs { std.sys.Fs } fails { Error } {
     let from = s.wal.log.cut()
+    let txns = s.txns.to_bytes()
     let pages = s.numbers.with { mut n => n.in_use() }
+    let header = Header { replay_from: from, epoch: s.wal.log.epoch, next_txn: s.txns.next(), next_history: s.history.top_file() + 1, ..last }
     s.wal.flush()?
-    (from, pages)
+    Saved { header, pages, txns }
 }
 
 priv fn Store.reuse_freed(s: Store, mut w: PageWriter) {
