@@ -16,7 +16,7 @@ exec scripts/linux.sh bash -c '
   python3 scripts/json_diff.py ask /tmp/cases /tmp/stock
   build/json_diff < /tmp/cases > /tmp/ours
   if [ "$3" = save ]; then
-    python3 scripts/json_diff.py sample 40 /tmp/cases /tmp/stock /tmp/ours >&3
+    python3 scripts/json_diff.py sample 100 /tmp/cases /tmp/stock /tmp/ours >&3
   else
     python3 scripts/json_diff.py compare /tmp/cases /tmp/stock /tmp/ours >&3
   fi
