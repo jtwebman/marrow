@@ -11,7 +11,7 @@ MSYS_NO_PATHCONV=1 DOCKER_ARGS="-v $name:/out" scripts/linux.sh bash -c 'blood p
 MSYS_NO_PATHCONV=1 docker run -d --name "$name-server" --memory="${most}m" --memory-swap="${most}m" -v "$name:/out" --entrypoint /out/marrow marrow-dev serve /out/app.db --port 5433 --memory "$memory" >/dev/null
 sleep 1
 failed=0
-MSYS_NO_PATHCONV=1 docker run --rm --name "$name-clients" --network "container:$name-server" --pid "container:$name-server" -v "$name:/out" --entrypoint python3 marrow-dev /out/memory.py 5433 "$seed" "$seconds" "$memory" || failed=1
+MSYS_NO_PATHCONV=1 docker run --rm --name "$name-clients" --network "container:$name-server" --pid "container:$name-server" -v "$name:/out" --entrypoint python3 marrow-dev -u /out/memory.py 5433 "$seed" "$seconds" "$memory" || failed=1
 docker inspect -f 'the server runs: {{.State.Running}}, was killed for memory: {{.State.OOMKilled}}, of '"$most"' MB' "$name-server"
 docker logs "$name-server" 2>&1 | tail -5
 [ "$(docker inspect -f '{{.State.Running}}' "$name-server")" = true ] && [ $failed = 0 ]

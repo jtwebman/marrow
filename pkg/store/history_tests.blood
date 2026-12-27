@@ -79,18 +79,24 @@ priv fn is_record(h: History, at: row.Past, n: u64, txn: u64, most: u64) -> bool
 
 priv struct Busy { id: u64, writer: u64, blocks: Vec<u64>, places: Vec<(row.Past, u64)> }
 
-priv struct Finished2 { end: u64, places: Vec<(row.Past, u64)>, id: u64 }
+priv struct Finished2 { committed: bool, end: u64, places: Vec<(row.Past, u64)>, id: u64 }
 
-priv fn history_files() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let found: u64 = 0
-    for file in 1u64..200 { if std.sys.Fs.exists(history_path("app.db", file))? { found += 1 } }
-    found
+/// How many files something still needs.
+priv fn history_files(h: History) -> u64 needs { std.sys.Fs } fails { Error } {
+    let spare = h.spare_files()
+    history_files_of("app.db")?.filter({ file => !spare.contains(file) }).len()
+}
+
+/// Makes room for one more record, wherever that's missing.
+priv fn make_way(h: History) needs { std.sys.Fs } fails { Error } {
+    if !h.has_free_memory() { assert h.spill()? > 0 }
+    h.make_ready()?
 }
 
 test "old versions stay readable for as long as anyone needs them, and then every file goes" (seed: u64) {
     let r = std.rand.seeded(seed)
     provide { std.sys.MemFs } {
-        let OpenLog { log, writer: _, replay: _ } = create_log(LOG_PATH, 99, 5)?
+        let OpenLog { log, writer: _, replay: _ } = create_log_of(1, LOG_PATH, 99, 5)?
         defer log.close()
         // Often far fewer blocks than workers, and most of those only sit there.
         let slots = 1 + seed % 7
@@ -99,7 +105,7 @@ test "old versions stay readable for as long as anyone needs them, and then ever
         let ws = Vec.filled<HistoryWriter>(12, HistoryWriter.new())
         let open: Vec<Busy> = []
         let done: Vec<Finished2> = []
-        let oldest: u64 = 0
+        let (oldest, taken) = (0u64, 0u64)
         let n: u64 = 0
         let most_files: u64 = 0
         for step in 0u64..6000 {
@@ -108,16 +114,18 @@ test "old versions stay readable for as long as anyone needs them, and then ever
                 1 => if open.len() > 0 && r.below(3) == 0 {
                     let t = open.swap_remove(r.below(open.len()))?
                     let end = log.append(b"end")
-                    h.leave(t.blocks, end)
-                    done.push(Finished2 { end, places: t.places, id: t.id })
+                    let committed = r.below(2) == 0
+                    h.leave(t.blocks, end, committed)
+                    done.push(Finished2 { committed, end, places: t.places, id: t.id })
                 }
                 2 => if r.below(20) == 0 { h.flush_past(log.end(), log)? }
                 3 => if r.below(20) == 0 { let _ = h.spill()? }
                 4 => if r.below(20) == 0 {
                     oldest = std.num.max(oldest, log.end() - r.below(log.end() - oldest + 1))
-                    h.drop_before(oldest)
-                    done.retain { d => d.end >= oldest }
-                    most_files = std.num.max(most_files, history_files()?)
+                    taken = std.num.max(std.num.max(oldest, taken), log.end() - r.below(log.end() - oldest + 1))
+                    h.drop_unread(Unread { at: oldest, taken })
+                    done.retain { d => d.end >= if d.committed { oldest } else { taken } }
+                    most_files = std.num.max(most_files, history_files(h)?)
                 }
                 5 => if r.below(10) == 0 { h.retire(mut ws[r.below(ws.len())]) }
                 _ => if open.len() > 0 {
@@ -134,7 +142,8 @@ test "old versions stay readable for as long as anyone needs them, and then ever
                         }
                         // Making room once must be enough.
                         tries += 1
-                        assert tries == 1 && h.spill()? > 0
+                        assert tries == 1
+                        make_way(h)?
                     }
                 }
             }
@@ -150,21 +159,24 @@ test "old versions stay readable for as long as anyone needs them, and then ever
             }
         }
         assert most_files > 0
-        for t in open { h.leave(t.blocks, log.append(b"end")) }
+        for t in open { h.leave(t.blocks, log.append(b"end"), true) }
         // The blocks still being filled stay, and with them at most their file.
-        h.drop_before(log.end())
+        h.drop_unread(Unread { at: log.end(), taken: log.end() })
         assert h.list.with { mut l => l.there.len() } <= 3
-        assert history_files()? <= 2
+        assert history_files(h)? <= 2
+        assert history_files_of("app.db")?.len() <= 80
         // Once every worker is gone, so is the rest.
         for i in 0..ws.len() { h.retire(mut ws[i]) }
-        h.drop_before(log.end())
-        assert h.list.with { mut l => l.there.len() } == 0 && history_files()? == 0
+        h.drop_unread(Unread { at: log.end(), taken: log.end() })
+        assert h.list.with { mut l => l.there.len() } == 0 && history_files(h)? == 0
     }
 }
 
 test "a worker that leaves doesn't close the block that others still fill" {
+    provide { std.sys.MemFs } {
     let h = History.new("app.db", 99, 3, 1)
     defer h.free()
+    h.make_ready()?
     let (one, two, blocks) = (HistoryWriter.new(), HistoryWriter.new(), Vec.new<u64>())
     for i in 0u64..20 {
         let bytes = old_record(i, 5, 100)
@@ -174,6 +186,7 @@ test "a worker that leaves doesn't close the block that others still fill" {
         h.retire(mut one)
     }
     assert h.list.with { mut l => l.there.len() } == 1
+    }
 }
 
 // ---- crashes ----
@@ -183,7 +196,7 @@ priv const HISTORY_STEPS: u64 = 36
 /// Each old version is a commit here. The log says where it is, and later that it's safe, as a page that points to it
 /// would: only then may anything rely on it.
 priv fn history_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error } {
-    let OpenLog { log, writer: log_writer, replay: _ } = create_log(LOG_PATH, 99, 5)?
+    let OpenLog { log, writer: log_writer, replay: _ } = create_log_of(1, LOG_PATH, 99, 5)?
     defer log.close()
     let h = History.new("app.db", 99, 4, 1)
     defer h.free()
@@ -196,7 +209,7 @@ priv fn history_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { 
         faultdisk.Ledger.started(n)
         let at = loop {
             if h.add(mut ws[n % 2], mut bytes, mut blocks[n % 2]) is .Some(at) { break at }
-            let _ = h.spill()?
+            make_way(h)?
         }
         let change: Vec<u8> = []
         change.push_u64_le(at.file)
@@ -283,14 +296,14 @@ priv fn history_client(h: History, log: Log, seed: u64, me: u64) -> bool needs {
             let (at, old) = places[r.below(places.len())]
             if !is_record(h, at, old, txn, 9000)? { return false }
         }
-        h.leave(blocks, log.append(b"end"))
+        h.leave(blocks, log.append(b"end"), true)
     }
     true
 }
 
 test "threads add, read, flush, spill and drop old versions at once, and each finds its own" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let OpenLog { log, writer: _, replay: _ } = create_log(LOG_PATH, 99, 5)?
+        let OpenLog { log, writer: _, replay: _ } = create_log_of(1, LOG_PATH, 99, 5)?
         defer log.close()
         let h = History.new("app.db", 99, [8u64, 2, 1, 4][seed % 4], 1)
         defer h.free()
@@ -305,13 +318,13 @@ test "threads add, read, flush, spill and drop old versions at once, and each fi
                 return fine
             }
             while working.load(.Acquire) > 0 {
-                if (try h.spill()).is_err() { return false }
-                h.drop_before(log.end())
+                if (try h.spill()).is_err() || (try h.make_ready()).is_err() { return false }
+                h.drop_unread(Unread { at: log.end(), taken: log.end() })
             }
             true
         })
         for ok in done { assert ok }
-        h.drop_before(log.end())
+        h.drop_unread(Unread { at: log.end(), taken: log.end() })
         assert h.list.with { mut l => l.there.len() } <= 3
     }
 }

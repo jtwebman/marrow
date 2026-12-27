@@ -20,7 +20,9 @@ pub fn create_store(path: str, options: NewFile, frames: u64, random: u32) -> Op
 
 /// As `create_store`, and keeps to a memory budget.
 pub fn create_store_in(path: str, options: NewFile, memory: Memory, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error }
-    requires is_page_size(options.page_size) {
+    requires is_page_size(options.page_size) { ready_to_go(make_files(path, options, memory, random)?)? }
+
+priv fn make_files(path: str, options: NewFile, memory: Memory, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } {
     let .Some(shares) = memory.shares(options.page_size) else { fail too_little(options.page_size) }
     if io("look for the database", try std.sys.Fs.exists(path))? { fail .AlreadyExists }
     let log_at = log_path(path)
@@ -33,6 +35,13 @@ pub fn create_store_in(path: str, options: NewFile, memory: Memory, random: u32)
     clear_temp(path)
     let temp = Temp.new(path, options.database ^ log.epoch, shares)
     OpenStore { store: Store.new(move pager, Wal.new(move log, log_writer), move history, move temp, Txns.new(1), pages, FIRST_ID, shares), writer }
+}
+
+priv fn ready_to_go(move o: OpenStore) -> OpenStore needs { std.sys.Fs } fails { Error } {
+    let OpenStore { store: s, writer } = move o
+    errdefer s.close()
+    s.prepare_disk(mut writer)?
+    OpenStore { store: move s, writer }
 }
 
 priv fn too_little(page_size: u64) -> Error { .TooLittleMemory { megabytes: least_memory(page_size) } }
@@ -67,19 +76,34 @@ pub fn open_store_in(path: str, memory: Memory, random: u32) -> OpenStore needs 
     let Joined { store: s, writer, replay, is_list } = join_any(path, memory, random)?
     errdefer s.close()
     if !is_list { fail .HeaderDamaged }
-    let r = Redone.new(path)
+    remove_redo_files(path)?
+    let r = Redone.new(path, s.pager.file.database, s.pager.cache.frames() * s.page_size())
+    defer r.close()
     let top_file = writer.header().next_history - 1
     let found = s.replay_all(mut writer, mut replay, mut r, mut top_file)?
     let files = history_files_of(path)?
     for file in files { top_file = std.num.max(top_file, file) }
     s.history.start_at(top_file + 1)
+    s.set_limits(mut writer)
+    if found || s.txns.count() > 0 {
+        s.finish_new(mut writer, mut r)?
+        s.checkpoint(mut writer)?
+    }
     let left = s.txns.all()
-    if left.len() > 0 { s.finish_all(mut writer, left, mut r)? }
-    // Nobody can want an old version any more, but until this is safe on disk, the next opening may.
-    if found || left.len() > 0 || files.len() > 0 { s.checkpoint(mut writer)? }
-    for file in files { io("delete old rows", try std.sys.Fs.remove(history_path(path, file)))? }
-    if io("look for a file", try std.sys.Fs.exists(r.path))? { io("delete the file for undoing", try std.sys.Fs.remove(r.path))? }
+    if left.len() > 0 {
+        s.finish_all(mut writer, left, mut r)?
+        s.checkpoint(mut writer)?
+    }
+    // Only now can't the next opening want an old version any more, if this one is cut short.
+    for file in files { s.history.take_over(file)? }
+    s.prepare_disk(mut writer)?
     OpenStore { store: move s, writer }
+}
+
+/// Makes room for the first changes. A full disk is no reason not to open: rows can still be read, and deleted.
+priv fn Store.prepare_disk(s: Store, mut w: PageWriter) needs { std.sys.Fs } fails { Error } {
+    s.grow_ahead(mut w)?
+    if (try s.history.make_ready()) is .Err(e) && !e.is_disk_full() { fail e }
 }
 
 /// `is_list` is false if the checkpoint's list of transactions makes no sense.
@@ -217,7 +241,7 @@ priv fn Store.pass_old(s: Store, txn: u64, from: Option<row.Past>, to: Option<ro
 priv fn Store.old_version(s: Store, mut old: Redone, txn: u64, at: row.Past) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     if old.pop(txn, at)? is .Some(bytes) { return bytes }
     let bytes: Vec<u8> = []
-    s.history.fetch(at, mut bytes)?
+    old.fetch(at, mut bytes)?
     bytes
 }
 
@@ -228,11 +252,39 @@ priv fn Store.previous(s: Store, txn: u64, at: row.Past, bytes: [u8]) -> Option<
     }
 }
 
+/// Undoes and cleans up as far back as replay went, without logging it: if this is cut short, the next opening replays the
+/// same and does it again (R36). So it needs no room in the log, and only pages that replay changed too. The caller makes a
+/// checkpoint next, because what's logged from then on builds on this.
+priv fn Store.finish_new(s: Store, mut pw: PageWriter, mut old: Redone) needs { std.sys.Fs } fails { Error } {
+    let w = Worker.new(s.page_size(), 16)
+    s.wal.log.hush(true)
+    for (txn, info) in s.show_all() {
+        let tries: u64 = 0
+        let t = Txn { id: txn, last: info.done.at, ..Txn.new() }
+        let c = Cleaner.resume(txn, info.done).now ?? Cleaning { txn, done: info.done, blocks: [], freeing: .None, drops_trees: true, counted: false }
+        while !old.is_empty(txn) {
+            let .Some(at) = (if info.state is .Open { t.last } else { c.done.at }) else { break }
+            loop {
+                let got = if info.state is .Open { try s.undo_one(mut w, mut t, at) } else { try s.clean_one(mut w, mut c, at) }
+                if got is .Err(stop) { s.help(mut w, mut pw, stop, txn, mut old, mut tries)? } else { break }
+            }
+        }
+    }
+    s.wal.log.hush(false)
+    // The checkpoint starts after this, so it finds every page changed before.
+    let scratch: Vec<u8> = []
+    let _ = s.record(.Ids { below: s.ids.with { mut n => n.logged } }, mut scratch)
+}
+
+/// Everyone sees all that's committed. This must be known before anything is undone, or markers could stay behind.
+priv fn Store.show_all(s: Store) -> Vec<(u64, TxnInfo)> {
+    for (txn, info) in s.txns.all() { if !(info.state is .Open) { s.txns.set(txn, .Some(TxnInfo { state: .Cleaning, ..info })) } }
+    s.txns.all()
+}
+
 /// Undoes what didn't commit, and finishes cleaning up after what did.
 priv fn Store.finish_all(s: Store, mut pw: PageWriter, left: Vec<(u64, TxnInfo)>, mut old: Redone) needs { std.sys.Fs } fails { Error } {
     let w = Worker.new(s.page_size(), 16)
-    // Everyone sees all that's committed. This must be known before anything is undone, or markers could stay behind.
-    for (txn, info) in left { if !(info.state is .Open) { s.txns.set(txn, .Some(TxnInfo { state: .Cleaning, ..info })) } }
     for (txn, info) in left {
         let tries: u64 = 0
         if info.state is .Open {
@@ -251,9 +303,10 @@ priv fn Store.help(s: Store, mut w: Worker, mut pw: PageWriter, stop: Stop, txn:
         .Read { page, from } => match s.fetch(page, from)? {
             .None => tries = 0
             .Some(.Damaged { page, .. }) => fail .PageDamaged { page, slot: 0, fault: .BadHeader }
-            .Some(_) => s.make_room(mut pw, mut tries)?
+            .Some(_) => s.write_and_retry(mut pw, mut tries)?
         }
-        .Memory | .Again | .HistoryFull | .Wait { .. } => s.make_room(mut pw, mut tries)?
+        .Memory | .Again | .HistoryFull { .. } | .Wait { .. } => s.write_and_retry(mut pw, mut tries)?
+        .NoRoom { rank } => s.make_room(mut pw, rank)?
         .LogFull | .Unflushed => s.flush()?
         .Old { at } => w.expect_old(at, s.old_version(mut old, txn, at)?)
         .WritesStopped => fail .WritesStopped
@@ -264,7 +317,7 @@ priv fn Store.help(s: Store, mut w: Worker, mut pw: PageWriter, stop: Stop, txn:
     }
 }
 
-priv fn Store.make_room(s: Store, mut pw: PageWriter, mut tries: u64) needs { std.sys.Fs } fails { Error } {
+priv fn Store.write_and_retry(s: Store, mut pw: PageWriter, mut tries: u64) needs { std.sys.Fs } fails { Error } {
     tries += 1
     if tries > REDO_TRIES { fail .Busy }
     let _ = s.write_some(mut pw, std.u64.MAX)?

@@ -55,13 +55,15 @@ priv struct Guest {
     priv diary: diary.Diary
     priv told: u64
     priv lost: u64
+    /// How often the disk was too full.
+    priv refused: u64
     priv is_broken: bool
 }
 
 priv fn Guest.new(who: Who, t: store.Tree, seed: u64, turns: u64) -> Guest {
     Guest {
         errand: Errand.new(who), r: std.rand.seeded(std.hash.mix64(seed ^ (who.id + 1) << 40)), t, act: .Begin, left: turns, steps: 0, number: 0
-        x: store.Txn.new(), repeatable: false, snap: .None, now: .None, mark: .None, changes: [], diary: diary.Diary.new(), told: 0, lost: 0, is_broken: false
+        x: store.Txn.new(), repeatable: false, snap: .None, now: .None, mark: .None, changes: [], diary: diary.Diary.new(), told: 0, lost: 0, refused: 0, is_broken: false
     }
 }
 
@@ -238,6 +240,10 @@ priv fn Guest.lose(mut g: Guest, d: Desk, s: store.Store, why: Trouble) {
             g.act = .Leave
         }
         .Failed { .. } | .Stopped { stop: .WritesStopped } => {
+            // Only something new can be too much for a full disk.
+            assert s.wal.is_stopped() || !(g.act is .Commit | .Flush { .. } | .Leave)
+            g.lost += 1
+            if why is .Failed { error } && error.is_disk_full() { g.refused += 1 }
             g.act = .Leave
             if s.wal.is_stopped() {
                 // It can't even roll back.
@@ -284,7 +290,8 @@ priv fn help_out(s: store.Store, mut pw: store.PageWriter, stop: store.Stop) nee
     match stop {
         .Read { page, from } => { let _ = s.fetch(page, from)? }
         .Memory => { let _ = s.write_some(mut pw, std.u64.MAX)? }
-        .HistoryFull => { let _ = s.history.spill()? }
+        .NoRoom { rank } => s.make_room(mut pw, rank)?
+        .HistoryFull { rank } => s.spill(rank)?
         _ => s.flush()?
     }
 }
@@ -313,11 +320,19 @@ priv fn take_rung(b: Rung, mut ready: Vec<u64>) {
 
 /// What a life of all guests together was like.
 @derive(Show)
-priv struct Outcome { priv told: u64, priv lost: u64, priv broken: u64, priv stuck: u64, priv wrong: Option<str>, priv cancelled: u64, priv troubles: u64 }
+priv struct Outcome { priv told: u64, priv lost: u64, priv refused: u64, priv broken: u64, priv stuck: u64, priv wrong: Option<str>, priv cancelled: u64, priv troubles: u64 }
 
 /// Everyone takes turns in one thread, in random order. A guest that waits gets a turn only once it's rung, so if every
 /// helper is idle and nobody is ready, whoever isn't gone would have waited for ever.
 priv fn live(s: store.Store, move pw: store.PageWriter, t: store.Tree, seed: u64, turns: u64) -> Outcome needs { std.sys.Fs } {
+    let hand: Option<store.PageWriter> = .Some(pw)
+    let diaries: Vec<diary.Diary> = []
+    live_with(s, mut hand, t, seed, turns, mut diaries)
+}
+
+/// As `live`, and gives the one who writes pages back. `diaries` are from the lives before this one.
+priv fn live_with(s: store.Store, mut hand: Option<store.PageWriter>, t: store.Tree, seed: u64, turns: u64, mut diaries: Vec<diary.Diary>) -> Outcome needs { std.sys.Fs } {
+    let .Some(pw) = std.mem.take(mut hand) else { assert false; return Outcome { told: 0, lost: 0, refused: 0, broken: 0, stuck: 0, wrong: .None, cancelled: 0, troubles: 0 } }
     let r = std.rand.seeded(seed)
     let d = Desk.new(PLACES, 200_000)
     defer d.free()
@@ -327,9 +342,11 @@ priv fn live(s: store.Store, move pw: store.PageWriter, t: store.Tree, seed: u64
     let workers: Vec<store.Worker> = []
     for _ in 0..PLACES { workers.push(store.Worker.new(4096, 6)) }
     let guests: Vec<Guest> = []
+    // There may be something to clean up from before.
+    d.budget.nudge()
     let ready: Vec<u64> = []
     for id in 0..GUESTS {
-        guests.push(Guest.new(Who { at: id % PLACES, id }, t, seed, turns))
+        guests.push(Guest { number: diaries.len() * 1000, ..Guest.new(Who { at: id % PLACES, id }, t, seed, turns) })
         ready.push(id)
     }
     let (clock, cancelled) = (0u64, 0u64)
@@ -347,7 +364,7 @@ priv fn live(s: store.Store, move pw: store.PageWriter, t: store.Tree, seed: u64
             0 => { let _ = s.snapshots.cut_off(clock) }
             1 => {
                 s.retire(mut workers[r.below(PLACES)])
-                d.jobs.put(.Spill)
+                let _ = try s.history.spill()
             }
             2 => {
                 // One that has waited long enough.
@@ -364,11 +381,11 @@ priv fn live(s: store.Store, move pw: store.PageWriter, t: store.Tree, seed: u64
             }
         }
     }
-    let out = Outcome { told: 0, lost: 0, broken: 0, stuck: 0, wrong: .None, cancelled, troubles: 0 }
-    let diaries: Vec<diary.Diary> = []
+    let out = Outcome { told: 0, lost: 0, refused: 0, broken: 0, stuck: 0, wrong: .None, cancelled, troubles: 0 }
     for g in guests {
         out.told += g.told
         out.lost += g.lost
+        out.refused += g.refused
         if g.is_broken { out.broken += 1 }
         if !(g.act is .Gone) { out.stuck += 1 }
         diaries.push(g.diary.clone())
@@ -377,9 +394,10 @@ priv fn live(s: store.Store, move pw: store.PageWriter, t: store.Tree, seed: u64
     out.troubles = d.take_troubles().len()
     if out.troubles == 0 && !s.wal.is_stopped() {
         // Nobody needs anything any more, so everything must have been cleaned up without being asked for.
-        if out.wrong.is_none() && (s.txns.count() > 0 || s.keeps_old(s.oldest_seen())) { out.wrong = .Some("${s.txns.count()} transactions weren't cleaned up") }
+        if out.wrong.is_none() && (s.txns.count() > 0 || s.keeps_old(s.unread())) { out.wrong = .Some("${s.txns.count()} transactions weren't cleaned up") }
     }
     if out.wrong.is_none() && d.open() > 0 { out.wrong = .Some("${d.open()} requests are left") }
+    hand = .Some(h.writer.pages)
     out
 }
 
@@ -426,6 +444,65 @@ test "when the disk fails, everyone is told, and nobody waits for ever" (seed: u
 /// Runs with a database that's open and in use by nobody.
 priv fn open_it(memory: store.Memory, mut writer: Option<store.PageWriter>) -> store.Store needs { std.sys.Fs } fails { store.Error } {
     store.open_store_in(PATH, memory, 8)?.take(mut writer)
+}
+
+/// Adds rows until the disk has no room for more.
+priv fn cram(s: store.Store, mut pw: store.PageWriter, t: store.Tree) -> u64 needs { std.sys.Fs } fails { store.Error, store.Stop } {
+    let w = store.Worker.new(4096, 8)
+    defer s.retire(mut w)
+    let key: u64 = 10_000
+    loop {
+        let x = store.Txn.new()
+        let got: Result<(), store.Error> = loop {
+            match try s.write(mut w, mut x, t, key_bytes(key), .Insert { body: body_of(key) }, .None) {
+                .Ok(_) => break .Ok(())
+                .Err(stop) => if (try help_out(s, mut pw, stop)) is .Err(e) { break .Err(e.clone()) }
+            }
+        }
+        loop { match if got.is_ok() { (try s.commit(mut w, mut x)).err() } else { (try s.roll_back(mut w, mut x)).err() } { .None => break, .Some(stop) => help_out(s, mut pw, stop)? } }
+        s.flush()?
+        if got is .Err(e) {
+            if e.is_disk_full() { return key - 10_000 }
+            fail e.clone()
+        }
+        key += 1
+    }
+}
+
+test "on a full disk whoever adds something is told, everyone else goes on, and so do all once there's room" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let t = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let s = store.open_store(PATH, store.MIN_FRAMES, 8)?.take(mut writer)
+        defer s.close()
+        let .Some(given) = std.mem.take(mut writer) else { assert false; return }
+        // There are rows to delete.
+        let diaries: Vec<diary.Diary> = []
+        writer = .Some(given)
+        let before = live_with(s, mut writer, t, seed ^ 2, 10, mut diaries)
+        let .Some(pw) = std.mem.take(mut writer) else { assert false; return }
+        faultdisk.Control.fill(0)
+        assert cram(s, mut pw, t)? > 0
+        writer = .Some(pw)
+        let lives: Vec<Outcome> = [before]
+        // The room of what's undone is used again, so it can take a while until someone needs more than there is.
+        let refused: u64 = 0
+        while refused == 0 && lives.len() < 10 {
+            let full = live_with(s, mut writer, t, seed + lives.len() * 1000, 25, mut diaries)
+            refused = full.refused
+            lives.push(full)
+        }
+        faultdisk.Control.make_space()
+        let after = live_with(s, mut writer, t, seed ^ 1, 25, mut diaries)
+        let wrongly = lives[0].refused + after.refused
+        lives.push(after)
+        for got in lives {
+            let fine = got.wrong.is_none() && got.stuck == 0 && got.broken == 0 && got.troubles == 0 && got.told > 0
+            let said = if fine { "" } else { "$got" }
+            assert said == ""
+        }
+        assert refused > 0 && wrongly == 0
+    }
 }
 
 test "an answer that comes too late isn't taken for the answer to something else" {
@@ -534,7 +611,7 @@ priv fn Halls.free(move h: Halls) {
 priv struct Tale { priv diaries: Vec<diary.Diary>, priv told: u64, priv lost: u64, priv broken: u64 }
 
 /// Like an event loop: it only sleeps when none of its guests can go on.
-priv fn host(d: Desk, s: store.Store, b: Halls, t: store.Tree, place: u64, seed: u64, clock: std.sync.Atomic<u64>) -> Tale {
+priv fn host(d: Desk, s: store.Store, b: Halls, t: store.Tree, place: u64, seed: u64, clock: std.sync.Atomic<u64>) -> Tale needs { std.sys.Fs } {
     let w = store.Worker.new(4096, 6)
     let guests: Vec<Guest> = []
     let ready: Vec<u64> = []
@@ -558,7 +635,7 @@ priv fn host(d: Desk, s: store.Store, b: Halls, t: store.Tree, place: u64, seed:
         if !goes_on || guests[id].act is .Gone { let _ = ready.try_remove(at) }
         if r.below(400) == 0 {
             s.retire(mut w)
-            d.jobs.put(.Spill)
+            let _ = try s.history.spill()
         }
     }
     s.retire(mut w)
@@ -703,7 +780,7 @@ test "a page that finds no room is read once there is some, and history is writt
         let (who, x, w) = (Who { at: 0, id: 5 }, store.Txn.new(), store.Worker.new(4096, 4))
         let r = Reader.new()
         for _ in 0u64..3 {
-            assert d.ask(s, who, mut x, .HistoryFull) is .Wait
+            assert d.ask(s, who, mut x, .HistoryFull { rank: .Ordinary }) is .Wait
             assert d.read_turn(s, b, mut r, false) is .Did
             assert d.look(who) is .Go
         }
@@ -847,7 +924,7 @@ test "whichever file can't be flushed, nothing may be changed after that" {
             s.retire(mut w)
             let h = Staff { reader: Reader.new(), flusher: Flusher.new(), writer: Writer.new(d, pw), sweeper: Sweeper.new(s, store.Cleaner.new()) }
             faultdisk.Control.arm(.Error, at, at)
-            d.jobs.put(.Spill)
+            let _ = try s.history.spill()
             d.flushes.nudge()
             // Half the time pages are only written because someone needs room, and no checkpoint is due.
             if at % 2 == 0 { assert d.ask(s, Who { at: 0, id: 5 }, mut x, .Memory) is .Wait }

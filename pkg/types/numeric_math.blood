@@ -1,0 +1,365 @@
+/// Roots, logarithms and powers of `numeric`, with as many digits as Postgres gives.
+namespace types
+
+priv const MAX_SHOWN: i64 = 1000
+/// Digits worked out beyond those shown, so that rounding comes out right.
+priv const GUARD: i64 = 12
+priv const LOG10_E: f64 = 0.434294481903252
+priv const LOG10_2: f64 = 0.301029995663981
+
+priv fn shown_scale(wanted: i64, least: i64) -> i64 { std.num.clamp(std.num.max(wanted, least), 0, MAX_SHOWN) }
+
+priv fn one() -> Numeric { Numeric.from_u64(1) }
+
+/// The value as `lead * 10^power`, with `lead` holding its first digits.
+priv fn Numeric.lead(n: Numeric) -> (f64, i64) {
+    let lead: f64 = 0.0
+    for i in 0..std.num.min(n.digits.len(), 4) { lead = lead * 10000.0 + n.digits[i].to_f64() }
+    (lead, (n.weight + 1 - std.num.min(n.digits.len(), 4).to_i64()) * DIGIT_LEN)
+}
+
+/// Near the value, or 0 or infinity where a double can't hold it.
+priv fn Numeric.near(n: Numeric) -> f64 {
+    let (lead, power) = n.lead()
+    let x = if power < -300 { lead * std.f64.pow(10.0, -300.0) * std.f64.pow(10.0, (power + 300).to_f64()) } else { lead * std.f64.pow(10.0, power.to_f64()) }
+    if n.neg { -x } else { x }
+}
+
+/// Cuts what's beyond `scale` digits after the point, to keep long sums cheap.
+priv fn Numeric.short(move n: Numeric, scale: i64) -> Numeric { cut(move n, scale, false) }
+
+pub fn Numeric.abs(move n: Numeric) -> Numeric { if n.kind is .NegInf || n.neg { n.neg() } else { n } }
+
+pub fn Numeric.signum(n: Numeric) -> Numeric { if n.is_nan() { Numeric.nan() } else { Numeric.from_i64(n.sign()) } }
+
+/// Half away from zero at `scale` digits, which may be before the point.
+pub fn Numeric.round(move n: Numeric, scale: i64) -> Numeric fails { Error } { n.shortened(scale, true)? }
+
+pub fn Numeric.trunc(move n: Numeric, scale: i64) -> Numeric fails { Error } { n.shortened(scale, false)? }
+
+priv fn Numeric.shortened(move n: Numeric, scale: i64, round: bool) -> Numeric fails { Error } {
+    if !n.is_finite() { return n }
+    let at = std.num.clamp(scale, -(MAX_WEIGHT + 1) * DIGIT_LEN - 1, MAX_SCALE)
+    within_limits(cut(move n, at, round))?
+}
+
+pub fn Numeric.floor(n: Numeric) -> Numeric fails { Error } { n.next_whole(true)? }
+pub fn Numeric.ceil(n: Numeric) -> Numeric fails { Error } { n.next_whole(false)? }
+
+priv fn Numeric.next_whole(n: Numeric, down: bool) -> Numeric fails { Error } {
+    if !n.is_finite() { return n.clone() }
+    let whole = cut(n.clone(), 0, false)
+    if n.neg != down || n.is_whole() { return whole }
+    within_limits(sum(whole, one(), down))?
+}
+
+/// Infinities count as whole, NaN doesn't.
+priv fn Numeric.is_whole(n: Numeric) -> bool { !n.is_nan() && (!n.is_finite() || n.is_zero() || low_power(n) >= 0) }
+
+priv fn Numeric.is_odd(n: Numeric) -> bool { n.digit(0) % 2 == 1 }
+
+/// How many digits after the point the value needs. `.None` for NaN and infinities.
+pub fn Numeric.min_scale(n: Numeric) -> Option<i64> {
+    if !n.is_finite() { return .None }
+    if n.is_zero() || low_power(n) >= 0 { return .Some(0) }
+    let need = -low_power(n) * DIGIT_LEN
+    let last = n.digits[n.digits.len() - 1]
+    while last % 10 == 0 {
+        last /= 10
+        need -= 1
+    }
+    .Some(need)
+}
+
+pub fn Numeric.trim_scale(move n: Numeric) -> Numeric {
+    if n.min_scale() is .Some(s) { n.scale = s }
+    n
+}
+
+/// `a / b`, cut to a whole number.
+pub fn Numeric.div_trunc(a: Numeric, b: Numeric) -> Numeric fails { Error } {
+    if !a.is_finite() || !b.is_finite() { return a.div(b)? }
+    if b.is_zero() { fail .DivideByZero }
+    within_limits(quotient(a, b, 0, false))?
+}
+
+pub fn Numeric.gcd(a: Numeric, b: Numeric) -> Numeric fails { Error } {
+    if !a.is_finite() || !b.is_finite() { return Numeric.nan() }
+    let scale = std.num.max(a.scale, b.scale)
+    let (x, y) = (a.clone().abs(), b.clone().abs())
+    while !y.is_zero() {
+        let r = x.rem(y)?
+        x = std.mem.replace(mut y, move r)
+    }
+    x.scale = scale
+    x
+}
+
+pub fn Numeric.lcm(a: Numeric, b: Numeric) -> Numeric fails { Error } {
+    if !a.is_finite() || !b.is_finite() { return Numeric.nan() }
+    let scale = std.num.max(a.scale, b.scale)
+    if a.is_zero() || b.is_zero() { return normal(false, 0, scale, Vec.new()) }
+    let r = product(quotient(a, a.gcd(b)?, 0, false), b).abs()
+    r.scale = scale
+    within_limits(r)?
+}
+
+pub fn factorial(n: i64) -> Numeric fails { Error } {
+    if n < 0 { fail .Undefined { code: "22003", message: "factorial of a negative number is undefined" } }
+    if n > 32177 { fail .Range { of: .Numeric } }
+    let r = one()
+    // As many factors at a time as fit in a `u64`.
+    let step: u64 = 1
+    for i in 2..n.to_u64() + 1 {
+        if step > std.u64.MAX / i {
+            r = product(r, Numeric.from_u64(step))
+            step = 1
+        }
+        step *= i
+    }
+    within_limits(product(r, Numeric.from_u64(step)))?
+}
+
+// ---- roots ----
+
+priv fn no_root() -> Error { Error.Undefined { code: "2201F", message: "cannot take square root of a negative number" } }
+
+pub fn Numeric.sqrt(n: Numeric) -> Numeric fails { Error } {
+    if n.sign() < 0 { fail no_root() }
+    if !n.is_finite() { return n.clone() }
+    let scale = shown_scale(MIN_SIG_DIGITS - (n.weight * DIGIT_LEN / 2 + 1), n.scale)
+    within_limits(root(n, scale))?
+}
+
+/// The square root of what isn't below zero, rounded to `scale` digits.
+priv fn root(n: Numeric, scale: i64) -> Numeric {
+    if n.is_zero() { return normal(false, 0, std.num.max(scale, 0), Vec.new()) }
+    let kept = scale + 1
+    let x = root_guess(n)
+    // Each step doubles the digits that are right, but for what cutting it off costs. The guess has 12 at least.
+    let right: i64 = 12
+    let wanted = std.num.max((x.weight + 1) * DIGIT_LEN + kept, 0)
+    while right < wanted + 2 {
+        right = 2 * right - 2
+        x = better_root(n, x, std.num.min(right - x.weight * DIGIT_LEN, kept + 4))
+    }
+    // Now it's off by a unit or two of the last digit that decides how it's rounded.
+    x = x.short(kept)
+    let unit = from_decimal(false, 1, -kept)
+    while cmp_abs(product(x, x), n) is .Greater { x = sum(x, unit, true) }
+    loop {
+        let up = sum(x, unit, false)
+        if cmp_abs(product(up, up), n) is .Greater { break }
+        x = move up
+    }
+    cut(move x, scale, true)
+}
+
+priv fn root_guess(n: Numeric) -> Numeric {
+    let (lead, power) = n.lead()
+    let even = if power % 2 == 0 { power } else { power - 1 }
+    let guess = std.f64.sqrt(if power % 2 == 0 { lead } else { lead * 10.0 })
+    // As a whole number of 17 or 18 digits.
+    let shift: i64 = 0
+    while guess < 1.0e16 {
+        guess *= 10.0
+        shift += 1
+    }
+    from_decimal(false, guess.to_u64(), even / 2 - shift)
+}
+
+priv fn better_root(n: Numeric, x: Numeric, scale: i64) -> Numeric {
+    let both = sum(x, quotient(n, x, scale, false), false)
+    product(both, from_decimal(false, 5, -1)).short(scale)
+}
+
+// ---- logarithms ----
+
+priv fn no_log(zero: bool) -> Error { Error.Undefined { code: "2201E", message: if zero { "cannot take logarithm of zero" } else { "cannot take logarithm of a negative number" } } }
+
+/// The power of ten of `ln(n)`, about, for `n` above zero. Postgres picks its scales by it.
+priv fn log_size(n: Numeric) -> i64 {
+    let low = from_decimal(false, 9, -1)
+    let high = from_decimal(false, 11, -1)
+    if !(cmp_abs(n, low) is .Less) && !(cmp_abs(n, high) is .Greater) {
+        let x = sum(n, one(), true)
+        return if x.is_zero() { 0 } else { x.weight * DIGIT_LEN + std.f64.log10(x.digits[0].to_f64()).to_i64() }
+    }
+    let digits = n.digits[0].to_f64()
+    let power = n.weight * DIGIT_LEN
+    if n.digits.len() > 1 {
+        digits = digits * 10000.0 + n.digits[1].to_f64()
+        power -= DIGIT_LEN
+    }
+    let ln = std.f64.ln(digits) + power.to_f64() * 2.302585092994046
+    std.f64.log10(ln.abs()).to_i64()
+}
+
+pub fn Numeric.ln(n: Numeric) -> Numeric fails { Error } {
+    if n.is_nan() { return Numeric.nan() }
+    if n.sign() <= 0 { fail no_log(n.is_zero()) }
+    if !n.is_finite() { return n.clone() }
+    within_limits(natural_log(n, shown_scale(MIN_SIG_DIGITS - log_size(n), n.scale)))?
+}
+
+/// The logarithm of what's above zero, rounded to `scale` digits.
+priv fn natural_log(n: Numeric, scale: i64) -> Numeric {
+    // Roots bring it near one, where the series is short: ln(n) = 2^k * ln(n^(1/2^k)).
+    let (low, high) = (from_decimal(false, 9, -1), from_decimal(false, 11, -1))
+    let work = scale + GUARD + 8
+    let x = n.clone()
+    let doublings: i64 = 0
+    while cmp_abs(x, low) is .Less || cmp_abs(x, high) is .Greater {
+        x = root(x, work - x.weight * DIGIT_LEN / 2)
+        doublings += 1
+    }
+    // ln(x) = 2 * (z + z^3/3 + z^5/5 + ..) with z = (x - 1) / (x + 1)
+    let z = quotient(sum(x, one(), true), sum(x, one(), false), work, true)
+    let squared = product(z, z).short(work)
+    let total = z.clone()
+    let term = move z
+    let i: u64 = 3
+    while !term.is_zero() {
+        term = product(term, squared).short(work)
+        total = sum(total, quotient(term, Numeric.from_u64(i), work, false), false)
+        i += 2
+    }
+    cut(product(total, power_of_two(doublings + 1)), scale, true)
+}
+
+priv fn power_of_two(k: i64) -> Numeric {
+    let r = one()
+    let two = Numeric.from_u64(2)
+    for _ in 0..k { r = product(r, two) }
+    r
+}
+
+/// The logarithm of `n` to the base `b`.
+pub fn Numeric.log(b: Numeric, n: Numeric) -> Numeric fails { Error } {
+    if b.is_nan() || n.is_nan() { return Numeric.nan() }
+    if b.is_finite() && n.is_finite() {
+        if b.sign() <= 0 { fail no_log(b.is_zero()) }
+        if n.sign() <= 0 { fail no_log(n.is_zero()) }
+        let (base_size, size) = (log_size(b), log_size(n))
+        let result = size - base_size
+        let scale = shown_scale(MIN_SIG_DIGITS - result, std.num.max(b.scale, n.scale))
+        let below = natural_log(b, std.num.max(scale + result - base_size + GUARD, 0))
+        if below.is_zero() { fail .DivideByZero }
+        return within_limits(quotient(natural_log(n, std.num.max(scale + result - size + GUARD, 0)), below, scale, true))?
+    }
+    if b.sign() < 0 || n.sign() < 0 { fail no_log(false) }
+    if b.sign() == 0 || n.sign() == 0 { fail no_log(true) }
+    if b.is_finite() { Numeric.infinity() } else if n.is_finite() { Numeric.zero() } else { Numeric.nan() }
+}
+
+// ---- powers ----
+
+pub fn Numeric.exp(n: Numeric) -> Numeric fails { Error } {
+    if !n.is_finite() { return if n.kind is .NegInf { Numeric.zero() } else { n.clone() } }
+    let size = std.num.clamp(n.near() * LOG10_E, -2000.0, 2000.0).to_i64()
+    within_limits(raise(n, shown_scale(MIN_SIG_DIGITS - size, n.scale))?)?
+}
+
+/// `e^n`, rounded to `scale` digits.
+priv fn raise(n: Numeric, scale: i64) -> Numeric fails { Error } {
+    let near = n.near()
+    if near.abs() >= 6000.0 {
+        if near > 0.0 { fail .Range { of: .Numeric } }
+        return normal(false, 0, scale, Vec.new())
+    }
+    // Halved until the series is short, then squared as often: e^n = (e^(n/2^k))^(2^k).
+    let halvings: i64 = 0
+    while near.abs() > 0.01 {
+        near /= 2.0
+        halvings += 1
+    }
+    let whole = std.num.max((n.near() * LOG10_E).to_i64(), 0)
+    let work = scale + whole + (halvings.to_f64() * LOG10_2).to_i64() + GUARD
+    let x = quotient(n, power_of_two(halvings), work + 4, true)
+    let total = sum(one(), x, false)
+    let term = x.clone()
+    let i: u64 = 2
+    while !term.is_zero() {
+        term = quotient(product(term, x), Numeric.from_u64(i), work + 4, false)
+        total = sum(total, term, false)
+        i += 1
+    }
+    for _ in 0..halvings { total = product(total, total).short(std.num.max(work - total.weight * DIGIT_LEN * 2, scale + 2)) }
+    cut(move total, scale, true)
+}
+
+pub fn Numeric.power(a: Numeric, b: Numeric) -> Numeric fails { Error } {
+    if !a.is_finite() || !b.is_finite() { return infinite_power(a, b)? }
+    if a.is_zero() && b.sign() < 0 { fail .Undefined { code: "2201F", message: "zero raised to a negative power is undefined" } }
+    if b.is_whole() && numeric_to_i64(b) is .Some(e) && e >= std.i32.MIN.to_i64() && e <= std.i32.MAX.to_i64() {
+        return within_limits(whole_power(a, e, b.scale)?)?
+    }
+    if a.is_zero() { return normal(false, 0, MIN_SIG_DIGITS, Vec.new()) }
+    if a.neg && !b.is_whole() { fail complex_power() }
+    let base = a.clone().abs()
+    let size = log_size(base)
+    // Rounded as Postgres does, because how many digits are shown depends on it.
+    let shown = std.num.max(8 - size, 0)
+    let rough = product(natural_log(base, shown), b).round_at(shown).near()
+    if rough.abs() > 6020.0 {
+        if rough > 0.0 { fail .Range { of: .Numeric } }
+        return normal(false, 0, MAX_SHOWN, Vec.new())
+    }
+    let whole = (rough * LOG10_E).to_i64()
+    let scale = shown_scale(MIN_SIG_DIGITS - whole, std.num.max(a.scale, b.scale))
+    let log = natural_log(base, std.num.max(scale + whole - size, 0) + std.num.max(b.weight + 1, 0) * DIGIT_LEN + GUARD)
+    within_limits(signed(a.neg && b.is_odd(), raise(product(log, b), scale)?))?
+}
+
+priv fn complex_power() -> Error { Error.Undefined { code: "2201F", message: "a negative number raised to a non-integer power yields a complex result" } }
+
+priv fn whole_power(a: Numeric, e: i64, shown: i64) -> Numeric fails { Error } {
+    // The power of ten of the result.
+    let size: f64 = 0.0
+    if !a.is_zero() {
+        let (lead, power) = a.lead()
+        size = e.to_f64() * (std.f64.log10(lead) + power.to_f64())
+    }
+    if size > ((MAX_WEIGHT + 1) * DIGIT_LEN).to_f64() { fail .Range { of: .Numeric } }
+    if size + 1.0 < -MAX_SHOWN.to_f64() { return normal(false, 0, MAX_SHOWN, Vec.new()) }
+    let scale = shown_scale(MIN_SIG_DIGITS - size.to_i64(), std.num.max(a.scale, shown))
+    if e == 0 {
+        let r = one()
+        r.scale = scale
+        return r
+    }
+    if a.is_zero() { return normal(false, 0, scale, Vec.new()) }
+    if e == -1 { return quotient(one(), a, scale, true) }
+    // How many digits must be right while squaring.
+    let digits = 1 + scale + size.to_i64() + std.f64.ln(e.to_f64().abs()).to_i64() + GUARD
+    let left = e.unsigned_abs()
+    let square = a.clone()
+    let result = if left % 2 == 1 { a.clone() } else { one() }
+    left /= 2
+    while left > 0 {
+        square = product(square, square).short(std.num.max(digits - 2 * square.weight * DIGIT_LEN, 0))
+        if left % 2 == 1 { result = product(square, result).short(std.num.max(digits - (square.weight + result.weight) * DIGIT_LEN, 0)) }
+        left /= 2
+        if square.weight > MAX_WEIGHT || result.weight > MAX_WEIGHT {
+            if e > 0 { fail .Range { of: .Numeric } }
+            return normal(false, 0, scale, Vec.new())
+        }
+    }
+    if e < 0 { quotient(one(), result, scale, true) } else { cut(move result, scale, true) }
+}
+
+priv fn infinite_power(a: Numeric, b: Numeric) -> Numeric fails { Error } {
+    if a.is_nan() { return if b.is_zero() { one() } else { Numeric.nan() } }
+    if b.is_nan() { return if a == one() { one() } else { Numeric.nan() } }
+    if a.sign() == 0 && b.sign() < 0 { fail .Undefined { code: "2201F", message: "zero raised to a negative power is undefined" } }
+    if a.sign() < 0 && !b.is_whole() { fail complex_power() }
+    if a == one() || b.sign() == 0 { return one() }
+    if a.sign() == 0 { return Numeric.zero() }
+    if !b.is_finite() {
+        let size = if a.is_finite() { cmp_abs(a, one()) } else { std.Ordering.Greater }
+        if size is .Equal { return one() }
+        return if (size is .Greater) == (b.sign() > 0) { Numeric.infinity() } else { Numeric.zero() }
+    }
+    if b.sign() < 0 { return Numeric.zero() }
+    if a.sign() < 0 && b.is_odd() { Numeric.neg_infinity() } else { Numeric.infinity() }
+}

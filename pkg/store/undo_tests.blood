@@ -1,0 +1,108 @@
+namespace store
+
+/// What a history file holds from before the checkpoint.
+priv fn before_at(file: u64, i: u64) -> u8 { ((file * 31 + i * 7 + i / 251) % 251).to_u8() }
+
+priv fn make_history(file: u64, len: u64) needs { std.sys.Fs } fails { Error } {
+    let bytes: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { bytes.push(before_at(file, i)) }
+    let path = history_path(TREE_PATH, file)
+    let fd = io("make a file", try std.sys.Fs.open(path, .ReadWriteCreate))?
+    defer std.sys.close_quiet(move fd)
+    let _ = io("write a file", try std.sys.Fs.write_at(fd, 0, bytes))?
+    io("flush a file", try std.sys.Fs.sync(fd, .Stable))?
+    sync_folder_of(path)?
+}
+
+priv struct Again { priv at: row.Past, priv bytes: Vec<u8> }
+
+/// Checks that nothing but the old versions made again changed in a file, and that it has the length it had. After a power
+/// cut their places may hold anything, because the next replay makes them once more.
+priv fn is_unharmed(file: u64, len: u64, all: [Again], is_cut: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    let want: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { want.push(before_at(file, i)) }
+    let got = io("read a file", try std.sys.Fs.read(history_path(TREE_PATH, file)))?
+    if got.len() != len { return false }
+    for a in all {
+        if a.at.file != file { continue }
+        let from = a.at.offset.to_u64()
+        if from + a.bytes.len() > len { continue }
+        // Its place holds either what was there or what was made again.
+        let now = got[from..from + a.bytes.len()]
+        if !is_cut && now != want[from..from + a.bytes.len()] && now != a.bytes.view_of() { return false }
+        for i in 0..a.bytes.len() { got[from + i] = want[from + i] }
+    }
+    got == want
+}
+
+priv fn old_of(txn: u64, prev: Option<row.Past>, key: [u8], body: [u8], at: row.Past) -> Vec<u8> {
+    let tree = Tree { id: 1, root: 0 }
+    let out: Vec<u8> = []
+    Old { txn, prev, what: .Row { tree, key, body, deletes: false, drops: Drops.over([]) } }.push_to(mut out)
+    seal_old(mut out, at, 9)
+    out
+}
+
+/// Makes old versions again in random places near each other, takes some back, and compares with a list of them.
+priv fn remake(mut r: std.rand.Rng, is_full: bool) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error } {
+    // One file has all its room, one is cut off in the middle of a block, as in a backup, and one is gone.
+    let lens: Vec<u64> = [2 * HISTORY_BLOCK, HISTORY_BLOCK + 300_000]
+    for i in 0..lens.len() { make_history(i + 1, lens[i])? }
+    if is_full { faultdisk.Control.fill(0) }
+    let redone = Redone.new(TREE_PATH, 9, 16 * (5_000 + r.below(60_000)))
+    let ends: Vec<u64> = []
+    for _ in 0u64..6 { ends.push(r.below(20_000)) }
+    let (all, most): (Vec<Again>, u64) = ([], 0)
+    let stacks: Vec<Vec<u64>> = [[], [], [], []]
+    let body: Vec<u8> = []
+    for i in 0u64..3000 { body.push((i % 256).to_u8()) }
+    for _ in 0..r.below(900) {
+        let txn = r.below(4)
+        let pick = r.below(100)
+        if pick < 80 {
+            let block = r.below(6)
+            // Something else was here, which replay doesn't make again.
+            if r.below(12) == 0 { ends[block] += r.below(9000) }
+            let at = row.Past { file: block / 2 + 1, offset: (block % 2 * HISTORY_BLOCK + ends[block]).to_u32() }
+            let prev: Option<row.Past> = if stacks[txn].len() > 0 { .Some(all[stacks[txn][stacks[txn].len() - 1]].at) } else { .None }
+            let bytes = old_of(txn + 10, prev, std.bytes.of_str("key ${all.len()}"), body[..r.below(3000)], at)
+            if ends[block] + bytes.len() > HISTORY_BLOCK { continue }
+            ends[block] += bytes.len()
+            redone.push(txn + 10, at, bytes)?
+            stacks[txn].push(all.len())
+            all.push(Again { at, bytes })
+        } else if pick < 98 {
+            let n = try stacks[txn].pop()
+            if n is .Ok(i) { assert redone.pop(txn + 10, all[i].at)? == .Some(all[i].bytes.clone()) } else { assert redone.is_empty(txn + 10) }
+        } else {
+            redone.drop(txn + 10)
+            stacks[txn].clear()
+        }
+        most = std.num.max(most, redone.own_files.len())
+    }
+    if !is_full && r.below(2) == 0 {
+        faultdisk.Control.power_off(r.next())
+        for i in 0..lens.len() { assert is_unharmed(i + 1, lens[i], all, true)? }
+        remove_redo_files(TREE_PATH)?
+        assert numbered_files(TREE_PATH, REDO)?.is_empty()
+        return most
+    }
+    for txn in 0u64..4 {
+        while (try stacks[txn].pop()) is .Ok(i) { assert redone.pop(txn + 10, all[i].at)? == .Some(all[i].bytes.clone()) }
+        assert redone.is_empty(txn + 10)
+    }
+    assert redone.held == 0
+    redone.close()
+    for i in 0..lens.len() { assert is_unharmed(i + 1, lens[i], all, false)? }
+    assert history_files_of(TREE_PATH)?.len() == lens.len() && numbered_files(TREE_PATH, REDO)?.is_empty()
+    most
+}
+
+test "old versions that replay makes again come back as they were, and harm nothing in the files they go to" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let away: u64 = 0
+    for n in 0u64..12 {
+        provide { faultdisk.Disk, std.sys.SimFs } { away += remake(mut r, n % 3 == 0)? }
+    }
+    assert away > 0
+}
