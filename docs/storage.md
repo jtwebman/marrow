@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R19** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R20** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -49,7 +49,7 @@ Only one runs at a time, beside normal work. Checkpoint N+1 does this:
 
 1. Note the log's end as `B`. This is where replay would start.
 2. Collect the list of open write transactions and their newest history record. One whose commit record is already in the log is listed as committed, even if it isn't flushed yet; otherwise recovery would undo it.
-3. Write every page that was first changed before `B` to a free slot. The page map changes only once the write has finished. **R4. The log and history are flushed up to a page's last change before that page is written.** **R17. A page is marked as changed before its record enters the log,** so the checkpoint can't miss one that's changing right now.
+3. Write every page that was first changed before `B` to a free slot. The page map changes only once the write has finished. **R4. Before a page is written, the log is flushed up to the page's last change, and so is the history of every change on it whose transaction isn't finished and flushed.** History that only readers want never has to be flushed, because no reader survives a crash. **R17. A page is marked as changed before its record enters the log,** so the checkpoint can't miss one that's changing right now.
 4. Freeze the page map: from here on, a change to a map page the checkpoint hasn't saved yet first saves the old copy for it. **R5. The saved map is exactly the map at that moment,** never a mix.
 5. Write the changed map pages, the bitmaps and the transaction list to free slots.
 6. Flush the data file. **R6. Everything the new header can reach is flushed before the header is written.**
@@ -69,16 +69,16 @@ Every start is the same, crash or not:
 1. Lock `app.db`. If someone has it, fail with "in use".
 2. Read both header copies and take the valid one written last. Then write both again, flushing after each, before anything may be reused, because after a failed flush what we just read may exist only in the system's memory. **R19. If only one copy is valid, rewrite the damaged one first;** otherwise start with the one written last, since the other is surely on disk. The model found this: rewriting the only good copy first lets a second power cut destroy both.
 3. Follow the log from `B`. Stop at the first batch that isn't valid or doesn't chain to the one before.
-4. **R9. Tell a torn end from damage.** If any later valid batch says that point had already been flushed, confirmed data is damaged. Refuse to open and say so; never quietly cut the log short.
-5. **R10. Don't trust the log's end until it's really on disk.** After a killed process, or a failed flush, we may be reading the system's memory, not the disk. So the batches past the last known flush are copied, never rewritten where they are.
-6. **R11. Start a new epoch.** Put those copies in a new region that says which LSN it continues from, and flush it before accepting work. Leftover batches from before the crash have an old epoch, so they can never join the log later.
-7. Replay. Then undo every transaction with no commit or finished rollback, using its history. Undoing is logged too, so another crash partway carries on where it stopped.
+4. **R9. Tell a torn end from damage.** Batches and epoch starts say how much was already flushed. If any of them proves more than we can read, confirmed data is damaged: refuse to open and say so, and never quietly cut the log short. The limit: if the very last batch is damaged and nothing later vouches for it, it looks the same as a torn write.
+5. **R10. Don't trust the log's end until it's really on disk.** After a killed process, or a failed flush, we may be reading the system's memory, not the disk. Only ordinary batches prove what was flushed, because they're written only once an opening has fully finished. An epoch start doesn't: it may itself be only in memory. Every batch past the proven point is copied, never rewritten where it is.
+6. **R11. Start a new epoch, in two flushes.** Write the copies in a new region and flush. Then write the epoch start, which says which LSN it continues from and where the copies end, and flush again before accepting work. With one flush for both, a power cut could keep the start and lose the copies. Leftover batches from before have an old epoch, so they can never join the log later. The checkpoint header names its epoch, so an old epoch start can be reused with the rest of the log before `B`.
+7. Replay. Old versions that replay makes again go into **new** history files; files from earlier openings are only read, so a torn write can't hurt them. Then undo every transaction with no commit or finished rollback, using its history. Undoing is logged too, so another crash partway carries on where it stopped. **R20. An undo record holds the restored row itself,** because its history may be gone by the time it's replayed.
 
 **R12. A missing or foreign log is an error,** and so is a missing history file that undo needs. Copying `app.db` without its log would silently lose commits, so opening fails with a clear message. A separate salvage command can open what's there.
 
 ### How recovery undoes changes a checkpoint already wrote
 
-Pages holding uncommitted changes may be written at any time. That's safe because R4 puts the log record and the old version on disk first. So wherever a half-finished change survives, its old version does too. If only the log record survived, replaying it puts the old version back. The checkpoint's transaction list plus the log tell us which transactions to undo and where their history starts.
+Pages holding uncommitted changes may be written at any time. That's safe because R4 puts the log record and the old version on disk first. So wherever a half-finished change survives, its old version does too. If only the log record survived, replaying it makes the old version again. The checkpoint's transaction list plus the log tell us which transactions to undo and where their history starts.
 
 ### How a transaction bigger than memory commits as one
 
@@ -106,10 +106,10 @@ Its changed pages and its history are written out as memory fills, and all of it
 - **Append-only files of 64 MB,** numbered in order. Each event loop fills its own 1 MB block of the newest file, so writers don't queue for one. Flushed 4 KB sectors are never written again, as in the log.
 - **Cleaning up is deleting a file.** A reader needs everything since it started, so files mostly become free oldest first.
 - **Split by size, not by time:** a busy minute could be gigabytes and a quiet one nothing.
-- **Not copied into the log.** Replaying a change finds the row exactly as it was, so it can write the same old version to the same place again. That keeps the log small.
-- **Usually never written to disk:** a block nobody needs any more is dropped from memory, and a file is only created when something must be written to it: a page that depends on it is written (R4), or memory runs short. A commit never waits for it. A new file's directory entry is flushed along with it.
+- **Not copied into the log.** Replaying a change finds the row exactly as it was, so it can save the old version again. That keeps the log small.
+- **Usually never written to disk:** a block nobody needs any more is dropped from memory, and a file is only created when something must be written to it: a page with an unfinished change is written (R4), or memory runs short. A commit never waits for it. A new file's directory entry is flushed along with it.
 - **R13. A block or file is dropped only when no snapshot and no unfinished rollback can need anything in it,** and the end of every transaction in it is flushed to the log. This is checked as transactions end. It doesn't wait for the time limit on transactions, which only bounds how long history can be held. Deleted rows and dropped tables are removed for good at the same moment.
-- **R18. A file number is never used again.** A row points to a file number and an offset, so an old pointer can never reach newer data. The checkpoint and the log keep the highest number used, and opening starts above that and above any file it finds. Replaying an old change whose file is gone makes that file again.
+- **R18. A file number is never used again.** A row points to a file number and an offset, so an old pointer can never reach newer data. The checkpoint and the log keep the highest number used, and opening starts above that and above any file it finds. The model found no wrong answer without this rule; we keep it because it's free and simpler to reason about.
 - **Every open ends by deleting them all,** because no reader survives a restart.
 
 ## Trees and threads
@@ -154,7 +154,7 @@ The caller sets the query aside and tries the same step again when told to. Help
 
 | Promise in `plan.md` | Kept by |
 |---|---|
-| All or nothing, even across a power cut | R4, R17, recovery's undo, one commit record |
+| All or nothing, even across a power cut | R4, R17, R20, recovery's undo, one commit record |
 | Creating and changing tables too | The catalogue is ordinary rows, and new pages are undone like any change |
 | A commit that breaks a rule changes nothing | Checked before the commit record; rollback uses history |
 | Read committed and repeatable read | Snapshots, history, R3, R13, R14 |
@@ -175,6 +175,17 @@ The caller sets the query aside and tries the same step again when told to. Help
 - **Old versions in the table,** as Postgres does: it needs vacuum.
 - **An LSM tree,** as RocksDB does: fast writes, but slower lookups and background merging, and lookups are what we're judged on.
 - **Showing commits before they're flushed:** shorter waits on busy rows, but readers would have to track what they depend on. It could come later as a measured change.
+
+## What the models checked
+
+Three models in `pkg/store/*_model_tests.blood` try every order of steps at small sizes: checkpoints, the log, and undo with readers. Each rule they cover is also broken on purpose, and every break is caught. Designing them found these holes, all fixed above:
+
+- Reopening rewrote the only good header first, so a second power cut could lose both (R19).
+- One flush for the epoch start and its copies could lose a confirmed commit (R11).
+- Trusting an epoch start that never reached the disk made a good log look damaged (R10).
+- Replay needs the restored row in the undo record (R20).
+
+They're small: two pages, up to three changes or commits and two crashes, plus random runs with up to five changes. They don't cover splits, backups, the memory budget or a full disk. The real code still has to pass the crash harness in `pkg/faultdisk`.
 
 ## Still open
 

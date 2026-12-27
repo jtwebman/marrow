@@ -44,6 +44,11 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - `std.os.Fd` is `linear`: it must be closed or handed over on every path, including when `?` fails.
 - Closures: `{ x => .. }` straight into a call. Stored closures can't capture. Callback types can't have `needs`. Parenthesised parameters need `-> R`.
 - Index a `Vec` of linear values (locks, `Fd`) through a slice bound first: `let slots: [Slot] = v.view_linear()`, then `slots[i].page.with { .. }`. Indexing the `Vec` in place is refused with a confusing `not_copyable`.
+- `test_caps` only covers `provide` written directly in a `test` block, not in a helper. A service named in a layer or `needs` can't reach a callback.
+- `std.sys.Fs.write_atomic` doesn't flush, so a crash can lose or tear the file.
+- `[a, b]` is a fixed array. Write `let xs: Vec<u64> = [..]` to push to it.
+- Tests that take a `std.Tape` run only in the slow VM. Use `faultdisk.random` for volume.
+- `Clone` is automatic, so deriving it is an error. Structs over 64 bytes shouldn't be `Copy`.
 - Don't run two `blood build`s in one workspace at the same time.
 - `Map` and `Set` can be slowed down by hostile keys. Use `std.SecureMap` for anything a client controls.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.

@@ -6,7 +6,8 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-27)
 - The workspace builds and tests on Windows and Linux. The speed ceiling is measured and the threading design is chosen (`docs/speed.md`, `plan.md`).
 - The storage design is written (`docs/storage.md`).
-- In progress: S2-2, with S2-3, S3-1a and S3-2 side by side.
+- The design is proved at small sizes by three models, and the crash harness is ready.
+- In progress: S2-4, with S3-1a and S3-2 side by side.
 
 ## Questions for the user
 None right now.
@@ -46,13 +47,15 @@ None right now.
 - done when: every ACID promise in `plan.md` points to the part of the design that keeps it. Show the user a short summary.
 
 ### S2-2 Model-check the design
-- status: doing
+- status: done
+- note: three models in `pkg/store/*_model_tests.blood` (checkpoint, log, undo and readers). They found three real holes in the design, now fixed in `docs/storage.md`. Splits, backups and a full disk aren't modelled.
 - deps: S2-1
-- do: model writes, commits, checkpoints, WAL reuse, crashes and recovery with `verify.spec`. SQLite's 2010 to 2026 corruption bug was a checkpoint racing a write, so cover that exactly. Rules to break one at a time: R2 to R11 and R17 to R19 in `docs/storage.md`. The checkpoint half is `pkg/store/checkpoint_model_tests.blood`; the log, history and undo half is next.
+- do: model writes, commits, checkpoints, WAL reuse, crashes and recovery with `verify.spec`. SQLite's 2010 to 2026 corruption bug was a checkpoint racing a write, so cover that exactly. Rules to break one at a time: R2 to R11 and R17 to R19 in `docs/storage.md`.
 - done when: the model is `.Proved` at a useful size, and deliberately broken versions are caught.
 
 ### S2-3 A file system that fails on purpose
-- status: doing
+- status: done
+- note: `pkg/faultdisk`: write a `Scenario` layer for a store, then `faultdisk.sweep(..)` or `random(..)`. 13 faults, and every failure prints a token for `replay`. It assumes commits are confirmed in log order, so S2-7 may need to loosen that.
 - deps: S0-1
 - do: Blood's `std.sim.SimDisk` and `std.sys.SimFs` already crash at any write, keep random mixes of unflushed 512-byte sectors, tear one sector, fail reads, writes and flushes, and run out of space. Build on them. Add what they lack: damaged bytes, writes the disk confirmed but lost or put in the wrong place, and older versions of a sector written twice between flushes. Add a harness that runs a storage scenario, crashes it at every write with many seeds, and checks it after reopening.
 - done when: everything it adds has tests, flushed data always survives a crash, the harness catches a deliberately broken toy store for each kind of fault, and any failure can be replayed from its seed.

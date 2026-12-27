@@ -1,0 +1,387 @@
+/// Every order of commits, flushes, failed flushes, log reuse, damage, kills and power cuts, against
+/// the log rules in docs/storage.md. An LSN is a batch's position, and each batch is one commit.
+namespace store
+
+priv const CELLS: u8 = 14
+
+@derive(Copy, Eq)
+priv enum LogBreak {
+    Nothing,
+    ConfirmUncovered,
+    RewriteInPlace,
+    IgnoreDamage,
+    TrustTail,
+    StartWithCopies,
+    IgnoreEpoch,
+    IgnoreChain,
+    IgnoreEpochAndChain,
+    StartWithoutEnd,
+    TrustUnfinishedOpen,
+}
+
+/// `Empty` is anything a checksum rejects. `known` is the LSN known to be flushed when it was written.
+@derive(Copy, Eq, Hash)
+priv enum Rec {
+    Empty,
+    Batch { lsn: u8, id: u8, epoch: u8, prev: u8, known: u8 },
+    Start { epoch: u8, from: u8, known: u8 },
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LogCell { disk: Rec, seen: Rec, queued: bool, covered: bool }
+
+@derive(Copy, Eq, Hash)
+priv enum LogPhase { Running, Opened, CopiesWritten, CopiesFlushed, StartWritten, Stopped }
+
+/// `safe` is the last LSN anyone was promised. `known` is what the log itself can prove was flushed.
+@derive(Eq, Hash)
+priv struct Log {
+    cells: [LogCell; 14],
+    ids: [u8; 6],
+    end: u8,
+    safe: u8,
+    known: u8,
+    flushing: u8,
+    base: u8,
+    base_epoch: u8,
+    epoch: u8,
+    next_id: u8,
+    phase: LogPhase,
+    crashes: u8,
+    damaged: bool,
+    lost_start: bool,
+    opened: bool,
+    opened_at: u8,
+}
+
+@derive(Copy)
+priv enum LogAct {
+    Commit,
+    FlushStarts,
+    FlushEnds,
+    FlushFails { outcome: u32 },
+    Trim,
+    Copy,
+    WriteStart,
+    Damage { cell: u8 },
+    PowerCut { outcome: u32 },
+    KillLog,
+}
+
+@derive(Copy)
+priv struct LogModel { broken: LogBreak, commits: u8, crashes: u8, damage: bool }
+
+@derive(Copy)
+priv struct Found { refused: bool, end: u8, known: u8, settled: u8, ids: [u8; 6] }
+
+/// What opening makes of the log.
+priv fn read_log(m: LogModel, recs: [Rec; 14], base: u8, base_epoch: u8) -> Found {
+    let ids: [u8; 6] = [0u8; 6]
+    let end = base
+    let known: u8 = 0
+    let settled: u8 = 0
+    for r in recs {
+        let k: u8 = match r { .Empty => 0, .Batch { known: k, .. } => k, .Start { known: k, .. } => k }
+        if k > known { known = k }
+        if r is .Batch { .. } && k > settled { settled = k }
+    }
+    for lsn in (base + 1)..6 {
+        let owner = base_epoch
+        for r in recs { if r is .Start { epoch, from, .. } && epoch > owner && from < lsn { owner = epoch } }
+        let hit: u8 = 0
+        for r in recs {
+            if r is .Batch { lsn: at, id, epoch, prev, .. } && at == lsn && hit == 0 {
+                let current = epoch == owner || m.broken is .IgnoreEpoch | .IgnoreEpochAndChain
+                let chained = lsn == base + 1 || prev == ids[lsn - 1] || m.broken is .IgnoreChain | .IgnoreEpochAndChain
+                if current && chained { hit = id }
+            }
+        }
+        if hit == 0 { break }
+        ids[lsn] = hit
+        end = lsn
+    }
+    Found { refused: known > end && !(m.broken is .IgnoreDamage), end, known, settled, ids }
+}
+
+priv fn queued_count(s: Log) -> u8 {
+    let n: u8 = 0
+    for c in s.cells { if c.queued { n += 1 } }
+    n
+}
+
+priv fn outcomes(s: Log) -> u32 {
+    let n: u32 = 1
+    for c in s.cells { if c.queued { n *= 3 } }
+    n
+}
+
+/// Each unflushed write either never arrived, arrived, or was torn: one base-3 digit apiece.
+priv fn after(s: Log, outcome: u32) -> [Rec; 14] {
+    let out: [Rec; 14] = [Rec.Empty; 14]
+    let rest = outcome
+    for i in 0..CELLS {
+        let c = s.cells[i]
+        out[i] = c.disk
+        if c.queued {
+            out[i] = if rest % 3 == 0 { c.disk } else if rest % 3 == 1 { c.seen } else { .Empty }
+            rest = rest / 3
+        }
+    }
+    out
+}
+
+priv fn seen(s: Log) -> [Rec; 14] {
+    let out: [Rec; 14] = [Rec.Empty; 14]
+    for i in 0..CELLS { out[i] = s.cells[i].seen }
+    out
+}
+
+/// Writes to the first cell nothing needs any more.
+priv fn append(mut s: Log, r: Rec) -> bool {
+    for i in 0..CELLS {
+        let c = s.cells[i]
+        let free = match c.seen {
+            .Empty => !c.queued && c.disk is .Empty,
+            .Batch { lsn, .. } => lsn <= s.base,
+            .Start { epoch, from, .. } => epoch <= s.base_epoch && from <= s.base,
+        }
+        if free && !c.queued {
+            s.cells[i] = LogCell { disk: c.disk, seen: r, queued: true, covered: false }
+            return true
+        }
+    }
+    false
+}
+
+priv fn settle(mut s: Log, only_covered: bool) {
+    for i in 0..CELLS {
+        let c = s.cells[i]
+        if c.queued && (c.covered || !only_covered) {
+            s.cells[i] = LogCell { disk: c.seen, seen: c.seen, queued: false, covered: false }
+        }
+    }
+}
+
+priv fn reopen_log(m: LogModel, mut s: Log) -> bool {
+    let found = read_log(m, seen(s), s.base, s.base_epoch)
+    if found.refused { return false }
+    let top = s.base_epoch
+    for r in seen(s) {
+        if r is .Batch { epoch, .. } && epoch > top { top = epoch }
+        if r is .Start { epoch, .. } && epoch > top { top = epoch }
+    }
+    for i in 0..CELLS { s.cells[i].covered = false }
+    s.ids = found.ids
+    s.end = found.end
+    // A start can be seen without being on disk. An ordinary batch can't exist until its start is.
+    let proven = if m.broken is .TrustUnfinishedOpen { found.known } else { found.settled }
+    s.known = if proven > s.base { proven } else { s.base }
+    s.flushing = 0
+    s.epoch = top + 1
+    s.phase = .Opened
+    s.opened = false
+    s.crashes += 1
+    true
+}
+
+priv fn log_step(m: LogModel, was: Log, a: LogAct) -> Option<Log> {
+    let s = was.clone()
+    let running = s.phase is .Running
+    match a {
+        .Commit => {
+            if !running || s.end >= m.commits || s.next_id > m.commits + 1 { return .None }
+            let lsn = s.end + 1
+            let r: Rec = .Batch { lsn, id: s.next_id, epoch: s.epoch, prev: s.ids[s.end], known: s.known }
+            if !append(mut s, r) { return .None }
+            s.end = lsn
+            s.ids[lsn] = s.next_id
+            s.next_id += 1
+        },
+        .FlushStarts => {
+            if !running || s.flushing != 0 || queued_count(s) == 0 { return .None }
+            for i in 0..CELLS { s.cells[i].covered = s.cells[i].queued }
+            s.flushing = s.end
+        },
+        .FlushEnds => {
+            match s.phase {
+                .Running => {
+                    if s.flushing == 0 { return .None }
+                    settle(mut s, true)
+                    s.safe = if m.broken is .ConfirmUncovered { s.end } else { s.flushing }
+                    s.known = s.safe
+                    s.flushing = 0
+                },
+                .CopiesWritten => {
+                    settle(mut s, false)
+                    s.phase = .CopiesFlushed
+                },
+                .StartWritten => {
+                    settle(mut s, false)
+                    s.safe = s.end
+                    s.known = s.end
+                    s.opened = true
+                    s.opened_at = s.end
+                    s.phase = .Running
+                },
+                _ => return .None,
+            }
+        },
+        .FlushFails { outcome } => {
+            let waiting = (running && s.flushing != 0) || s.phase is .CopiesWritten | .StartWritten
+            if !waiting || outcome >= outcomes(s) { return .None }
+            let left = after(s, outcome)
+            for i in 0..CELLS { s.cells[i] = LogCell { disk: left[i], seen: s.cells[i].seen, queued: false, covered: false } }
+            s.flushing = 0
+            s.phase = .Stopped
+        },
+        .Trim => {
+            if !running || s.safe == s.base { return .None }
+            s.base = s.safe
+            s.base_epoch = s.epoch
+        },
+        .Copy => {
+            if !(s.phase is .Opened) { return .None }
+            if m.broken is .RewriteInPlace {
+                for i in 0..CELLS {
+                    if s.cells[i].seen is .Batch { lsn, .. } && lsn > s.known { s.cells[i].queued = true }
+                }
+                s.phase = .CopiesWritten
+                return .Some(s)
+            }
+            if !(m.broken is .TrustTail) {
+                for lsn in (s.known + 1)..=s.end {
+                    let r: Rec = .Batch { lsn, id: s.ids[lsn], epoch: s.epoch, prev: s.ids[lsn - 1], known: s.known }
+                    if !append(mut s, r) { return .None }
+                }
+            }
+            s.phase = .CopiesWritten
+            if m.broken is .StartWithCopies {
+                if !append(mut s, .Start { epoch: s.epoch, from: s.known, known: s.known }) { return .None }
+                s.phase = .StartWritten
+            }
+        },
+        .WriteStart => {
+            if !(s.phase is .CopiesFlushed) { return .None }
+            let from = if m.broken is .TrustTail | .RewriteInPlace { s.end } else { s.known }
+            let known = if m.broken is .StartWithoutEnd { s.known } else { s.end }
+            if !append(mut s, .Start { epoch: s.epoch, from, known }) { return .None }
+            s.phase = .StartWritten
+        },
+        .Damage { cell } => {
+            let c = s.cells[cell]
+            if !m.damage || s.damaged || c.queued || c.disk is .Empty { return .None }
+            s.cells[cell] = LogCell { disk: .Empty, seen: .Empty, queued: false, covered: false }
+            s.damaged = true
+            s.lost_start = c.seen is .Start { .. }
+        },
+        .PowerCut { outcome } => {
+            if s.crashes >= m.crashes || outcome >= outcomes(s) { return .None }
+            let left = after(s, outcome)
+            for i in 0..CELLS { s.cells[i] = LogCell { disk: left[i], seen: left[i], queued: false, covered: false } }
+            if !reopen_log(m, mut s) { return .None }
+        },
+        .KillLog => {
+            if s.crashes >= m.crashes || !reopen_log(m, mut s) { return .None }
+        },
+    }
+    .Some(s)
+}
+
+priv fn judge(m: LogModel, s: Log, recs: [Rec; 14], mut broken: Vec<verify.FailureId>) {
+    let found = read_log(m, recs, s.base, s.base_epoch)
+    if found.refused {
+        if !s.damaged { broken.push(verify.FailureId.invariant("log", .Custom("refused-good-log"))) }
+        return
+    }
+    if found.end < s.safe && (!s.damaged || found.known > found.end) {
+        broken.push(verify.FailureId.invariant("log", .Custom("lost-commit")))
+    }
+    if found.end < s.opened_at && !s.lost_start {
+        broken.push(verify.FailureId.invariant("log", .Custom("damage-missed")))
+    }
+    // Until it's open again nobody has seen the log, so an unconfirmed commit may still go either way.
+    if !s.opened { return }
+    if found.end > s.end { broken.push(verify.FailureId.invariant("log", .Custom("old-commit-came-back"))) }
+    for lsn in (s.base + 1)..6 {
+        if lsn <= found.end && lsn <= s.end && found.ids[lsn] != s.ids[lsn] {
+            broken.push(verify.FailureId.invariant("log", .Custom("wrong-commit")))
+        }
+    }
+}
+
+impl verify.Model<Log, LogAct> for LogModel {
+    fn init(_m: Self, mut out: Vec<Log>) {
+        let cell = LogCell { disk: .Empty, seen: .Empty, queued: false, covered: false }
+        out.push(Log {
+            cells: [cell; 14], ids: [0u8; 6], end: 0, safe: 0, known: 0, flushing: 0,
+            base: 0, base_epoch: 1, epoch: 1, next_id: 1, phase: .Running, crashes: 0, damaged: false,
+            lost_start: false, opened: true, opened_at: 0,
+        })
+    }
+
+    fn actions(m: Self, s: Log, mut out: Vec<LogAct>) {
+        let all: Vec<LogAct> = [.Commit, .FlushStarts, .FlushEnds, .Trim, .Copy, .WriteStart, .KillLog]
+        for cell in 0..CELLS { all.push(.Damage { cell }) }
+        for outcome in 0..outcomes(s) {
+            all.push(.PowerCut { outcome })
+            all.push(.FlushFails { outcome })
+        }
+        for a in all { if log_step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+
+    fn step(m: Self, s: Log, a: LogAct) -> Option<Log> { log_step(m, s, a) }
+
+    fn check(m: Self, s: Log, mut broken: Vec<verify.FailureId>) {
+        judge(m, s, seen(s), mut broken)
+        for outcome in 0..outcomes(s) { judge(m, s, after(s, outcome), mut broken) }
+    }
+}
+
+impl verify.Named<LogAct> for LogModel {
+    fn action_name(_m: Self, a: LogAct) -> str {
+        match a {
+            .Commit => "commit",
+            .FlushStarts => "flush starts",
+            .FlushEnds => "flush ends",
+            .FlushFails { outcome } => "flush fails ($outcome)",
+            .Trim => "reuse old log",
+            .Copy => "copy the tail",
+            .WriteStart => "write the epoch start",
+            .Damage { cell } => "damage cell $cell",
+            .PowerCut { outcome } => "power cut ($outcome)",
+            .KillLog => "kill",
+        }
+    }
+}
+
+priv fn explore_log(m: LogModel, limit: u64) -> verify.Proof<LogAct> {
+    verify.spec<LogModel, Log, LogAct>(m).try_explore(.{ name: "log", max_states: .Some(limit) }).verdict
+}
+
+test "a crash never loses or invents a commit" {
+    explore_log(LogModel { broken: .Nothing, commits: 3, crashes: 2, damage: true }, 5_000_000).assert_proved()
+}
+
+test "epochs alone keep old batches out, so the chain is a second lock" {
+    explore_log(LogModel { broken: .IgnoreChain, commits: 2, crashes: 2, damage: true }, 5_000_000).assert_proved()
+}
+
+test "breaking any log rule is caught" {
+    let rules: Vec<(str, LogBreak)> = [
+        ("R1 rewrite a flushed batch in place", .RewriteInPlace),
+        ("R2 confirm what the flush didn't cover", .ConfirmUncovered),
+        ("R9 cut a damaged log short", .IgnoreDamage),
+        ("R9 leave the end out of the start", .StartWithoutEnd),
+        ("R10 trust the end of the log", .TrustTail),
+        ("R10 trust an opening that didn't finish", .TrustUnfinishedOpen),
+        ("R11 write the start with its copies", .StartWithCopies),
+        ("R11 ignore epochs", .IgnoreEpoch),
+        ("R11 ignore epochs and the chain", .IgnoreEpochAndChain),
+    ]
+    let verdicts: Vec<verify.BreakVerdict> = []
+    for rule in rules {
+        let m = LogModel { broken: rule.1, commits: 2, crashes: 2, damage: rule.1 is .IgnoreDamage | .StartWithoutEnd }
+        verdicts.push(verify.breaks(rule.0, explore_log(m, 5_000_000), .{}))
+    }
+    verify.assert_all_break(verdicts)
+}
