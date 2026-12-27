@@ -83,14 +83,14 @@ None right now.
 - done when: long random runs match a simple in-memory model, including reopening the file.
 
 ### S2-6a Log every change and replay it
-- status: doing
+- status: done
 - note: `redo.blood`, `wal.blood`, `recover.blood`. `create_store` and `open_store` are the way in, and `Store.checkpoint(mut writer)` the way to let go of the log. 25 deliberate breaks: all caught but one, which turned out harmless. A crash halfway through storing a big value leaves its pages until S2-6b.
 - deps: S2-5b
 - do: a record for each change to a tree or big value, replay on every open, and checkpoints that let go of the log. After a failed flush, accept no more changes.
 - done when: after a crash at any write, the trees equal the state after some change at or past the last flushed one, also when threads split pages while a checkpoint runs.
 
 ### S2-6b Undo what didn't commit
-- status: todo
+- status: doing
 - deps: S2-6a
 - do: transactions in the log, old versions in history files, rollback, and recovery that undoes what didn't commit, big values that nothing points to included.
 - done when: crashing at every single write in long random runs keeps every confirmed commit and shows no half-finished one.
