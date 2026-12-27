@@ -25,6 +25,8 @@ pub struct Edit {
     pub warnings: Vec<str>
     pub deletes: bool
     target: Target
+    /// How to find the rows, if other tables have a say in it. Then `pins` has nothing.
+    joined: Option<Joined>
     pins: Vec<expr.Pin>
     filter: Option<expr.Program>
     /// In the table's order of columns.
@@ -184,21 +186,33 @@ priv fn plan_insert_values(ast: sql.Ast, rows: sql.List<sql.Row>, move out: Inse
     out.in_one_row()
 }
 
-/// The filter of an UPDATE or DELETE.
-priv fn check_filter(mut b: expr.Binder, filter: Option<sql.Id<sql.Expr>>) -> Option<expr.Bound> fails { expr.Error } {
-    if filter is .Some(f) { .Some(b.condition(f, .Where)?) } else { .None }
+/// Knows the names of an UPDATE or DELETE already, unless it reads other tables: then they're added one by one.
+priv fn edit_binder(ast: sql.Ast, id: sql.Id<sql.From>, target: Shape, list: sql.List<sql.From>, returning: Option<sql.Returning>, set: Setting) -> expr.Binder fails { expr.Error } {
+    let scope = expr.Scope {}
+    if list.len == 0 { scope = expr.Scope { tables: [named(ast, id, target)?], returning: returning_tables(ast, id, target, returning)? } }
+    expr.Binder.new(ast, scope, set.params, set.env)
+}
+
+/// Checks the other tables, the filter and RETURNING.
+priv fn check_rest(mut b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.From>, target: Shape, list: sql.List<sql.From>, sources: Sources, filter: Option<sql.Id<sql.Expr>>, returning: Option<sql.Returning>) -> (Option<Froms>, Option<expr.Bound>, Option<Targets>) fails { expr.Error } {
+    if list.len > 0 {
+        let (f, condition, returned) = check_edit(mut b, ast, id, list, target, sources, filter, returning)?
+        return (.Some(f), condition, returned)
+    }
+    let condition: Option<expr.Bound> = if filter is .Some(f) { .Some(b.condition(f, .Where)?) } else { .None }
+    (.None, condition, check_returning(mut b, ast, returning)?)
 }
 
 fn plan_delete(ast: sql.Ast, d: sql.Delete, target: Shape, sources: Sources, set: Setting) -> Edit fails { expr.Error } {
-    if d.sources.len > 0 { fail unsupported("USING", ast.position(ast.from(ast.item(d.sources, 0)).at)) }
-    let scope = expr.Scope { tables: [named(ast, d.table, target)?], returning: returning_tables(ast, d.table, target, d.returning)? }
-    let b = expr.Binder.new(ast, scope, set.params, set.env)
-    let filter = check_filter(mut b, d.filter)?
-    let returned = check_returning(mut b, ast, d.returning)?
+    let b = edit_binder(ast, d.table, target, d.sources, d.returning, set)?
+    let (froms, filter, returned) = check_rest(mut b, ast, d.table, target, d.sources, sources, d.filter, d.returning)?
+    let base = b.scope.tables.len()
     let warnings = b.warnings.clone()
     let t = (move b).finish()?
-    let out = Edit { params: t.params.clone(), warnings, deletes: true, target: Target.new(target.table)?, pins: [], filter: .None, set: [], moves: false, returned: compile_returning(t, scope.tables.len(), returned)? }
-    if filter is .Some(f) {
+    let out = Edit { params: t.params.clone(), warnings, deletes: true, target: Target.new(target.table)?, joined: .None, pins: [], filter: .None, set: [], moves: false, returned: compile_returning(t, base, returned)? }
+    if froms is .Some(x) {
+        out.join(t, x.clone(), filter, base)?
+    } else if filter is .Some(f) {
         out.filter = .Some(t.compile(f, .Filter)?)
         out.pins = t.pins(f)?
     }
@@ -232,13 +246,10 @@ priv fn check_sets(mut b: expr.Binder, ast: sql.Ast, assigns: sql.List<sql.Assig
 }
 
 fn plan_update(ast: sql.Ast, u: sql.Update, target: Shape, sources: Sources, set: Setting) -> Edit fails { expr.Error } {
-    if u.sources.len > 0 { fail unsupported("UPDATE .. FROM", ast.position(ast.from(ast.item(u.sources, 0)).at)) }
     let table = named(ast, u.table, target)?
     let alias = if table.alias is .Some(a) { a.clone() } else { table.name.clone() }
-    let scope = expr.Scope { tables: [table], returning: returning_tables(ast, u.table, target, u.returning)? }
-    let b = expr.Binder.new(ast, scope, set.params, set.env)
-    let filter = check_filter(mut b, u.filter)?
-    let returned = check_returning(mut b, ast, u.returning)?
+    let b = edit_binder(ast, u.table, target, u.sources, u.returning, set)?
+    let (froms, filter, returned) = check_rest(mut b, ast, u.table, target, u.sources, sources, u.filter, u.returning)?
     let sets = check_sets(mut b, ast, u.assigns)?
     let all: Vec<(u32, Option<expr.Bound>)> = []
     for x in sets {
@@ -251,8 +262,9 @@ fn plan_update(ast: sql.Ast, u: sql.Update, target: Shape, sources: Sources, set
         all.push((column, if x.value is .Some(v) { .Some(b.fit(v, target.table.columns[column].named(), .Set)?) } else { .None }))
     }
     let warnings = b.warnings.clone()
+    let base = b.scope.tables.len()
     let t = (move b).finish()?
-    let out = Edit { params: t.params.clone(), warnings, deletes: false, target: Target.new(target.table)?, pins: [], filter: .None, set: [], moves: false, returned: compile_returning(t, scope.tables.len(), returned)? }
+    let out = Edit { params: t.params.clone(), warnings, deletes: false, target: Target.new(target.table)?, joined: .None, pins: [], filter: .None, set: [], moves: false, returned: compile_returning(t, base, returned)? }
     all.sort_by { x, y => x.0.cmp(y.0) }
     for i in 0..all.len() {
         let (column, value) = all[i]
@@ -260,7 +272,9 @@ fn plan_update(ast: sql.Ast, u: sql.Update, target: Shape, sources: Sources, set
         out.set.push((column, if value is .Some(v) { t.compile(v, .Value)? } else { target.table.columns[column].default_program()? ?? expr.Program.null() }))
         if target.place_in_key(column).is_some() { out.moves = true }
     }
-    if filter is .Some(f) {
+    if froms is .Some(x) {
+        out.join(t, x.clone(), filter, base)?
+    } else if filter is .Some(f) {
         out.filter = .Some(t.compile(f, .Filter)?)
         out.pins = t.pins(f)?
     }
