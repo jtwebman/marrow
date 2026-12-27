@@ -5,6 +5,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, basic SQL on one table at a time, the library, the shell, and a server that `psql`, psycopg and node-postgres can use, with `COPY`, settings and time limits. Tested on Windows, Linux and a Mac.
+- Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
 - In progress: S4-1e (gaps) and S4-3e (`COPY` in the library) wait for the full set, with S3-4d (rows that don't fit in memory) and S2-8b (disk reserve) under way.
 
 ## Questions for the user
@@ -120,12 +121,6 @@ None right now.
 - do: hold one checkpoint in place and stream it to a file or pipe while writes carry on, checking each page.
 - done when: backups taken during heavy writes open and match one exact moment, and `docs/speed.md` compares the speed with a plain file copy (goal: 90%).
 
-### S2-9b Backups that get along
-- status: todo
-- deps: S2-9, S4-1
-- do: a speed limit for backups, because changes fell to 32 to 81% of their speed during one; measure what a plain `cp` does to them. A `marrow verify` command that reads every page of a database or backup and names the table a damaged page belongs to. A test of R27 with threads that are stopped at chosen places.
-- done when: the slowdown with and without the limit is in `docs/speed.md`, and R27's test fails without R27.
-
 ## Step 3: first SQL
 
 ### S3-1a Values
@@ -197,12 +192,6 @@ None right now.
 - do: keep plans, and go straight to the row for key lookups.
 - done when: a repeated lookup skips parsing and planning, with instruction counts in `docs/speed.md`.
 
-### S3-6b Plans for queries with other literals
-- status: todo
-- deps: S3-6, S4-1
-- do: `where a = 5` and `where a = 6` have different texts, so each is planned anew. Drivers that send parameters don't need this, `pgbench` in simple mode does. Look a query up by its shape, with its literals as parameters, where that can't change the answer or an error (`LIMIT`, `'now'`, types that follow from a literal's size, positions in errors). Measure with the server first whether it's worth it.
-- done when: the comparison with stock runs through it, and its gain is in `docs/speed.md`, or a note there says why it isn't worth it.
-
 ## Step 4: server
 
 ### S4-0 Event loops
@@ -259,15 +248,6 @@ None right now.
 - deps: S4-2
 - do: what is left of `S3-3` and `S4-2` that is too small for a task of its own.
 - done when: each is done with a test, or refused with a clear error and listed in `docs/server.md`.
-
-### S4-1b Many connections
-- status: todo
-- deps: S4-1
-- note: a rollback of many changes, a big sort in memory and a checkpoint still hold up their loop or thread until they're done. Blood tells the number of CPUs only through FFI, so `--loops` is an option. What a seat and a chair cost (`SEAT_COST`, `CHAIR_COST` in `pkg/front`) is a guess to be measured.
-- found: 100,000 clients that logged in fit in a 1 GB container (`docs/speed.md`; a VM and a quiet machine are missing). 10,000 clients of `pgbench` that read work without errors. When each changes a row in a transaction, with `--memory 512`, thousands get `53200` and a few `72000` (`snapshot too old`), so measure what a chair really takes and let work wait for memory instead of failing.
-- also: when a statement has to wait (`Next.Park`), what its pipeline answered so far goes out in a send of its own, so a prepared commit costs two sends and wakes the client twice. Keeping it in `Conn` until the next answer, as stock does, should save that. Measure it.
-- do: one event loop per core, and queries that wait (row lock, commit flush, slow client) set aside without blocking their loop.
-- done when: 100,000 idle connections stay open in a machine or VM limited to 1 GB with no swap (stock Postgres: 383), and still answer queries; memory per connection, kernel included, is in `docs/speed.md`; 10,000 active clients work without errors; the next connection past the limit gets `53300`; and one stuck client or lock never delays the others. A container's own memory count leaves out most socket memory, so measure the whole machine.
 
 ### S4-2 Prepared queries and binary values
 - status: done
@@ -332,22 +312,141 @@ None right now.
 - do: run Ferrogres's `qfuzz` with stock Postgres as A and Marrow as B, limited to SQL we support.
 - done when: a long run shows no wrong answers. Every mismatch found becomes a test.
 
+## Step 6: wider SQL
+
+Before step 5, because everything should work before we test connections and speed (the user's call, 2026-12-27). Each task updates `docs/queries.md` and the README's list.
+
+### S6-1 Joins
+- status: todo
+- deps: S3-4d
+- do: Several tables in `FROM`, `JOIN` of every kind with `ON`, `USING` and `NATURAL`, `UPDATE .. FROM` and `DELETE .. USING`. Lookups by key where there is one, otherwise a hash or merge join that goes to disk past its memory. `Rows` keep their place when a statement stops, as `docs/queries.md` demands.
+- done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), joins of up to 5 tables run within the memory budget with inputs that don't fit in it, and nobody starts over after a stop.
+
+### S6-2 Grouping
+- status: todo
+- deps: S6-1
+- do: `GROUP BY`, `HAVING`, `DISTINCT`, aggregates with `DISTINCT`, `FILTER` and `ORDER BY`, `ROLLUP`, `CUBE` and `GROUPING SETS`.
+- done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with more groups than fit in memory.
+
+### S6-3 Subqueries, `WITH` and set operations
+- status: todo
+- deps: S6-1
+- do: Subqueries in expressions and in `FROM`, correlated ones too, `EXISTS`, `IN`, `ANY`, `ALL`, `LATERAL`, `WITH` (recursive and with changes), `UNION`, `INTERSECT`, `EXCEPT` and `VALUES` anywhere.
+- done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), with several levels of nesting.
+
+### S6-4 Indexes that aren't unique
+- status: todo
+- deps: S3-4d
+- do: `CREATE INDEX`, `DROP INDEX`, several columns, `DESC`, expressions, `WHERE`, `INCLUDE`. The planner uses them for equality, ranges and order.
+- done when: the storage tests with crashes and random changes run with such indexes, every index has exactly its table's rows, and each query gives the same rows with and without them.
+
+### S6-5 `ALTER TABLE` and `COMMENT`
+- status: todo
+- deps: S4-3d
+- do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
+- done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
+
+### S6-6 `ON CONFLICT` and `MERGE`
+- status: todo
+- deps: S6-1
+- do: `DO NOTHING`, `DO UPDATE` with a target or constraint, and `MERGE`.
+- done when: many threads that insert the same keys lose nothing and never get `23505` from it.
+
 ### S2-10 Row locks without a change
 - status: todo
-- deps: S4-6
+- deps: S4-3c
 - do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
-## Step 5: go/no-go
+### S6-7 Foreign keys
+- status: todo
+- deps: S6-4, S2-10
+- do: Every action, `DEFERRABLE`, self-references and `NOT VALID`.
+- done when: random changes on several threads never leave a row without its parent, and errors match stock.
+
+### S6-8 Sequences, `serial`, identity and generated columns
+- status: todo
+- deps: S4-3c
+- do: Sequences with all their options and functions. Numbers aren't taken back, and never come twice, also after a crash.
+- done when: a crash at every write never lets a number that was handed out come again.
+
+### S6-9 Views
+- status: todo
+- deps: S6-3
+- do: `CREATE VIEW`, simple ones that can be changed through, and what depends on what for `DROP .. CASCADE`.
+- done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), through views too.
+
+### S6-10 More types
+- status: todo
+- deps: S4-2
+- do: Arrays, `date`, `time`, `interval`, `bytea`, `char`, enums and domains. Check first which of them are there.
+- done when: text and binary values match stock in both directions, and each parser has a fuzz test.
+
+### S6-10b `json` and `jsonb`
+- status: todo
+- deps: S6-10
+- note: the user's idea (2026-12-27): Blood has a very good JSON parser, so these could be much faster than in Postgres. `std.json.Cursor` and `Pull` (0.0.25) read strictly by RFC 8259, 32 bytes at a time, without building a tree. Postgres differs where it matters, so test each: numbers keep every digit, `jsonb` sorts its keys by length and then bytes and keeps the last of two equal ones, `json` keeps its text, `\u0000` is refused in `jsonb`, and error messages and depth.
+- do: `json` as text, checked in one pass. `jsonb` in a layout of our own: sorted keys and places to jump to, so that a field is found without reading the rest, also in a value of many pages (`docs/storage.md`, reading a value in part). Every operator and function, `jsonpath`, the SQL/JSON functions, and an index for `@>` and `?`.
+- done when: random documents and paths give the same as stock, the parsers and the reader of stored bytes have fuzz tests, damaged bytes never trap, and reading one field of a 10 MB document reads only the pages it needs.
+
+### S6-11 Window functions
+- status: todo
+- deps: S6-2
+- do: `OVER`, `WINDOW`, every frame, and the built-in functions.
+- done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with partitions that don't fit in memory.
+
+### S6-12 Serializable
+- status: todo
+- deps: S6-4
+- do: Real serializable transactions. Refused until then.
+- done when: the known anomalies and random histories on several threads are checked for an order that explains them.
+
+### S6-13 Roles, passwords and TLS
+- status: todo
+- deps: S4-3c
+- do: `CREATE ROLE`, `GRANT`, SCRAM login and TLS, so that the server may listen beyond this computer. Blood's crypto and TLS aren't audited: look at the choices first, and write down the decision.
+- done when: `psql` and drivers log in with a password, and nobody reads or changes what they may not.
+
+### S6-14 System tables for ORMs and `\d`, `EXPLAIN`
+- status: todo
+- deps: S4-3c, S6-3, S6-9
+- do: What `psql`'s `\d` family, `pg_dump`, Prisma, SQLAlchemy, Django and Drizzle ask for. `EXPLAIN` shows our own plans.
+- done when: each of those runs its own checks or migrations against Marrow.
+
+Not planned until someone needs it: functions and triggers in PL/pgSQL (`plan.md`).
+
+## Step 5: connections, speed and go/no-go
+
+After step 6. No benchmarks and no connection tests before it.
+
+### S2-9b Backups that get along
+- status: todo
+- deps: S2-9, S4-1, step 6
+- do: a speed limit for backups, because changes fell to 32 to 81% of their speed during one; measure what a plain `cp` does to them. A `marrow verify` command that reads every page of a database or backup and names the table a damaged page belongs to. A test of R27 with threads that are stopped at chosen places.
+- done when: the slowdown with and without the limit is in `docs/speed.md`, and R27's test fails without R27.
+
+### S3-6b Plans for queries with other literals
+- status: todo
+- deps: S3-6, S4-1, step 6
+- do: `where a = 5` and `where a = 6` have different texts, so each is planned anew. Drivers that send parameters don't need this, `pgbench` in simple mode does. Look a query up by its shape, with its literals as parameters, where that can't change the answer or an error (`LIMIT`, `'now'`, types that follow from a literal's size, positions in errors). Measure with the server first whether it's worth it.
+- done when: the comparison with stock runs through it, and its gain is in `docs/speed.md`, or a note there says why it isn't worth it.
+
+### S4-1b Many connections
+- status: todo
+- deps: S4-1, step 6
+- note: a rollback of many changes, a big sort in memory and a checkpoint still hold up their loop or thread until they're done. Blood tells the number of CPUs only through FFI, so `--loops` is an option. What a seat and a chair cost (`SEAT_COST`, `CHAIR_COST` in `pkg/front`) is a guess to be measured.
+- found: 100,000 clients that logged in fit in a 1 GB container (`docs/speed.md`; a VM and a quiet machine are missing). 10,000 clients of `pgbench` that read work without errors. When each changes a row in a transaction, with `--memory 512`, thousands get `53200` and a few `72000` (`snapshot too old`), so measure what a chair really takes and let work wait for memory instead of failing.
+- also: when a statement has to wait (`Next.Park`), what its pipeline answered so far goes out in a send of its own, so a prepared commit costs two sends and wakes the client twice. Keeping it in `Conn` until the next answer, as stock does, should save that. Measure it.
+- do: one event loop per core, and queries that wait (row lock, commit flush, slow client) set aside without blocking their loop.
+- done when: 100,000 idle connections stay open in a machine or VM limited to 1 GB with no swap (stock Postgres: 383), and still answer queries; memory per connection, kernel included, is in `docs/speed.md`; 10,000 active clients work without errors; the next connection past the limit gets `53300`; and one stuck client or lock never delays the others. A container's own memory count leaves out most socket memory, so measure the whole machine.
 
 ### S5-1 Race stock Postgres **DECISION**
 - status: todo
-- deps: S3-6, S4-4, S4-5, S4-6, S2-9
+- deps: S3-6, S4-4, S4-5, S4-6, S2-9, step 6
 - do: run every ACID and low-resource test, then `pgbench` lookups and writes at 1, 8 and 32 clients with full durability on, against stock Postgres 19.
 - done when: the results are in `docs/speed.md`, and the choice to carry on or tune more is in `plan.md`.
 
 ## Later
-- **S6 Wider SQL:** serializable, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, `RETURNING`, JSONB, arrays, dates, the system tables ORMs and `\d` read, and password login.
 - **S7 Moving in:** `marrow import postgres://...`.
 - **Linux on ARM:** build and test in an ARM container (the Mac has Docker), before any claim that it works there. Then a 64-bit Raspberry Pi: a Pi 5 should run the normal build, a Pi 3 or 4 needs `BLOOD_CPU=generic`, and SD cards are a hard test of flushing. 32-bit boards are out, because Blood doesn't support them.
 - **Connection race:** before claiming more than "far more than stock Postgres", hold idle connections in 1 GB on other SQL databases and on Postgres behind PgBouncer, measured the same way.
