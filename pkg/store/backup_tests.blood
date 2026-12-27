@@ -1,0 +1,859 @@
+namespace store
+
+priv const COPY_PATH: str = "copy.db"
+
+// ---- helpers ----
+
+/// The rest of a backup, all at once.
+priv fn rest_of(s: Store, mut b: Backup) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let all: Vec<u8> = []
+    let out = std.bytes.Bytes.new()
+    while s.backup_some(mut b, mut out)? { all.push_bytes(out) }
+    all
+}
+
+/// Whether a backup holds exactly the slots that its checkpoint's map and lists use, once it has gone through the map.
+priv fn holds_its_slots(s: Store, pw: PageWriter, mut b: Backup, mut all: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
+    let own: Vec<u64> = []
+    let h = b.header.clone()
+    let _ = read_chain(s.pager.file, h.slot_bits, BITS_TAG, std.u64.MAX, mut own)?
+    let _ = read_chain(s.pager.file, h.page_bits, PAGE_BITS_TAG, std.u64.MAX, mut own)?
+    let _ = read_chain(s.pager.file, h.txns, TXNS_TAG, std.u64.MAX, mut own)?
+    let out = std.bytes.Bytes.new()
+    while b.stage is .Front | .FindPages { .. } {
+        assert s.backup_some(mut b, mut out)?
+        all.push_bytes(out)
+    }
+    for level in b.map { for m in level { own.push(m.spot.slot) } }
+    let used = b.data.clone()
+    for slot in own { used.add(slot) }
+    let at = 0
+    for i in 0..pw.slots.holds.len() { if pw.slots.holds[i].id == b.id { at = i } }
+    for slot in 0..pw.slots.len() { if used.has(slot) != pw.slots.holds[at].slots.has(slot) { return false } }
+    true
+}
+
+/// Whether nothing of any backup is left behind.
+priv fn holds_nothing(s: Store, pw: PageWriter) -> bool {
+    let (regions, files) = (s.wal.writer.with { mut w => if w is .Some(x) { x.holds.len() } else { 9 } }, s.history.list.with { mut l => l.holds.len() })
+    pw.held().is_empty() && pw.slots.kept.used() == 0 && regions == 0 && files == 0
+}
+
+priv fn write_backup(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let f = create_backup_file(path)?
+    match try f.add(bytes) {
+        .Ok(_) => f.finish()?
+        .Err(e) => {
+            f.give_up()
+            fail e
+        }
+    }
+}
+
+priv fn remove_database(path: str) needs { std.sys.Fs } fails { Error } {
+    for file in history_files_of(path)? { io("delete", try std.sys.Fs.remove(history_path(path, file)))? }
+    for name in [path.clone(), log_path(path)] { if io("look", try std.sys.Fs.exists(name))? { io("delete", try std.sys.Fs.remove(name))? } }
+}
+
+/// Opens a backup and says what's wrong with it, if anything: other rows than these, or pages that are lost.
+priv fn opened_shows(path: str, t: Tree, rows: Map<u64, Cell>) -> Option<str> needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(path, MIN_FRAMES, 11)?
+    defer s.close()
+    let look = look_at(s, mut pw, t, rows)?
+    if look.wrong.is_some() { return look.wrong }
+    if look.markers > 0 { return .Some("${look.markers} markers are left") }
+    if look.pages != s.pages() { return .Some("${s.pages()} pages count as used, not ${look.pages}") }
+    if !s.txns.all().is_empty() || !history_files_of(path)?.is_empty() { return .Some("something wasn't cleaned up") }
+    // It's an ordinary database now, and no slot got lost.
+    save(s, mut pw)?
+    let b = s.begin_backup(mut pw)?
+    let all: Vec<u8> = []
+    if !holds_its_slots(s, pw, mut b, mut all)? { return .Some("a slot is lost") }
+    s.end_backup(b.id)
+    .None
+}
+
+// ---- backups of a made-up story ----
+
+priv struct InHand { priv b: Backup, priv bytes: Vec<u8>, priv rows: Map<u64, Cell> }
+
+/// Lives the story with backups that start, go on and end at any time, and checks each one that finishes.
+priv fn live_with_backups(t: Tree, seed: u64, steps: u64) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    let r = std.rand.seeded(seed ^ 991)
+    let story = Story.new(seed, 9000)
+    let l = Live.new(t)
+    let states: Vec<Map<u64, Cell>> = [Map.new<u64, Cell>()]
+    let ends: Vec<u64> = []
+    let going: Vec<InHand> = []
+    let checked: u64 = 0
+    let out = std.bytes.Bytes.new()
+    for _ in 0..steps {
+        let e = story.next()
+        if l.live(s, mut pw, e, story.commits)? is .Some(end) {
+            ends.push(end)
+            states.push(story.committed())
+        }
+        if r.below(12) == 0 && going.len() < 3 {
+            let safe = s.wal.log.flushed()
+            let b = s.begin_backup_by(mut pw, 1 + r.below(9))?
+            assert b.at == safe
+            let commits: u64 = 0
+            while commits < ends.len() && ends[commits] < b.at { commits += 1 }
+            let bytes: Vec<u8> = []
+            if r.below(3) == 0 { assert holds_its_slots(s, pw, mut b, mut bytes)? }
+            going.push(InHand { b, bytes, rows: states[commits].clone() })
+        }
+        for i in 0..going.len() {
+            for _ in 0..r.below(4) {
+                let more = s.backup_some(mut going[i].b, mut out)?
+                going[i].bytes.push_bytes(out)
+                if !more { break }
+            }
+        }
+        if going.len() == 0 { continue }
+        let i = r.below(going.len())
+        if going[i].b.stage is .Over { .. } {
+            write_backup(COPY_PATH, going[i].bytes)?
+            assert opened_shows(COPY_PATH, t, going[i].rows)? == .None
+            remove_database(COPY_PATH)?
+            let _ = going.try_remove(i)
+            checked += 1
+        } else if r.below(60) == 0 {
+            s.end_backup(going[i].b.id)
+            assert (try s.backup_some(mut going[i].b, mut out)) is .Err(.BackupStopped) && out.is_empty()
+            let _ = going.try_remove(i)
+        }
+    }
+    for c in going { s.end_backup(c.b.id) }
+    let _ = s.write_some(mut pw, 1)?
+    assert holds_nothing(s, pw)
+    s.flush()?
+    s.drop_history()
+    checked
+}
+
+test "a backup made while transactions come and go shows exactly the moment it was started" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        assert live_with_backups(t, seed, 400)? > 0
+    }
+}
+
+// ---- more log, more pages, other sizes ----
+
+/// Rows as `count_rows` expects them, and one that says how many of its changes are in.
+priv fn put_step(s: Store, mut pw: PageWriter, mut w: Worker, t: Tree, step: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    assert do_replace(s, mut w, mut pw, t, crash_key(step % 1500), .Here(value_bytes(step, 600)))?
+}
+
+/// What row `i` holds after changes up to `steps`.
+priv fn row_after(i: u64, steps: u64) -> Vec<u8> {
+    let last = if steps > i { (steps - 1 - i) / 1500 * 1500 + i } else { i }
+    value_bytes(last, 600)
+}
+
+test "a slow backup keeps neither the log nor the file from being used again, whatever the page size" {
+    for page_size in [4096u64, 8192, 65536] {
+        provide { std.sys.MemFs } {
+            let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size, database: 5 }, MIN_FRAMES * 4, 1)?
+            defer s.close()
+            let t = s.create_tree(7)?
+            let w = Worker.new(page_size, 6)
+            for i in 0u64..1500 { assert do_insert(s, mut w, mut pw, t, crash_key(i), .Here(row_after(i, 0)))? }
+            // Holes in the file, and then several regions of log after the checkpoint.
+            for i in 0u64..700 { put_step(s, mut pw, mut w, t, i)? }
+            save(s, mut pw)?
+            for i in 700u64..6000 { put_step(s, mut pw, mut w, t, i)? }
+            s.flush()?
+            let b = s.begin_backup(mut pw)?
+            assert b.log.regions() >= 3
+            let out = std.bytes.Bytes.new()
+            let bytes: Vec<u8> = []
+            let steps: u64 = 6000
+            let slots: u64 = 0
+            let round: u64 = 0
+            while s.backup_some(mut b, mut out)? {
+                bytes.push_bytes(out)
+                round += 1
+                for _ in 0u64..1500 {
+                    put_step(s, mut pw, mut w, t, steps)?
+                    steps += 1
+                }
+                save(s, mut pw)?
+                if round == 3 { slots = pw.slots.len() }
+            }
+            assert round > 6 && steps > 16_000
+            // The first checkpoints after it started need new slots, but later ones use each other's.
+            assert pw.slots.len() == slots && std.sys.Fs.read(log_path(TREE_PATH))?.len() <= 12 * REGION
+            let _ = s.write_some(mut pw, 1)?
+            assert holds_nothing(s, pw)
+            write_backup(COPY_PATH, bytes)?
+            // No room is lost to the holes.
+            assert bytes.len() < s.pages() * page_size * 5 / 4 + SLOTS_AT + (b.log.regions() + 1) * REGION
+            let OpenStore { store: copy, writer: cw } = open_store(COPY_PATH, MIN_FRAMES, 3)?
+            defer copy.close()
+            let pairs = all_pairs(copy, mut Worker.new(page_size, 6), mut cw, t, .Up)?
+            assert pairs.len() == 1500
+            for i in 0u64..1500 { assert do_get(copy, mut Worker.new(page_size, 6), mut cw, t, crash_key(i))? == .Some(row_after(i, 6000)) }
+            assert walk(copy, mut cw, t)?.pages.len() == copy.pages()
+        }
+    }
+}
+
+test "a backup of an empty database opens as one" {
+    provide { std.sys.MemFs } {
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+        defer s.close()
+        let b = s.begin_backup(mut pw)?
+        write_backup(COPY_PATH, rest_of(s, mut b)?)?
+        let OpenStore { store: copy, writer: cw } = open_store(COPY_PATH, MIN_FRAMES, 3)?
+        defer copy.close()
+        assert copy.pages() == 0
+        let t = copy.create_tree(7)?
+        put_rows(copy, mut cw, t, 0, 100)?
+        save(copy, mut cw)?
+        assert count_rows(copy, mut cw, t)? == 100 && copy.pages() == walk(copy, mut cw, t)?.pages.len()
+    }
+}
+
+// ---- damage ----
+
+priv const SAMPLE: u64 = 4
+
+priv struct Sample { priv bytes: Vec<u8>, priv rows: Map<u64, Cell>, priv t: Tree, priv commits: u64 }
+
+/// A small backup with transactions open at the checkpoint, more after it, and history that undoing needs.
+priv fn sample_backup() -> Sample needs { std.sys.Fs } fails { Error, Stop } {
+    let t = first_tree(4096)?
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    let story = Story.new(SAMPLE, 9000)
+    let l = Live.new(t)
+    for step in 0u64..160 {
+        let _ = l.live(s, mut pw, story.next(), story.commits)?
+        if step == 120 { save(s, mut pw)? }
+    }
+    s.flush()?
+    // The last of the log is a commit, so nobody can lose that part quietly.
+    let commits = story.commits
+    while story.commits == commits { let _ = l.live(s, mut pw, story.next(), story.commits)? }
+    s.flush()?
+    let b = s.begin_backup(mut pw)?
+    let bytes = rest_of(s, mut b)?
+    let opens = s.txns.all().filter { x => x.1.state is .Open }
+    assert opens.len() > 1 && b.old.len() > 0 && b.header.txns.is_some() && b.at > b.header.replay_from + 4 * SECTOR
+    Sample { bytes, rows: story.committed(), t, commits: story.commits }
+}
+
+priv enum Opening { Right, Refused, Wrong { why: str } }
+
+/// A damaged page shows only once it's read, and then as an error too.
+priv fn open_changed(bytes: [u8], x: Sample) -> Opening needs { std.sys.Fs } fails { Error } {
+    write_backup(COPY_PATH, bytes)?
+    let got: Option<Option<str>> = try opened_shows(COPY_PATH, x.t, x.rows)
+    remove_database(COPY_PATH)?
+    match got { .Some(.None) => .Right, .Some(.Some(why)) => .Wrong { why }, .None => .Refused }
+}
+
+test "a backup cut short anywhere is refused, and left alone" {
+    provide { std.sys.MemFs } {
+        let x = sample_backup()?
+        assert open_changed(x.bytes, x)? is .Right
+        for sector in 0..x.bytes.len() / 512 {
+            let bytes = x.bytes[..sector * 512]
+            write_backup(COPY_PATH, bytes)?
+            match try open_store(COPY_PATH, MIN_FRAMES, 1) {
+                .Ok(o) => {
+                    let OpenStore { store, writer: _ } = move o
+                    store.close()
+                    assert false
+                }
+                .Err(e) => assert if sector < 8 { e is .NotMarrow } else { e is .BackupCutOff }
+            }
+            assert std.bytes.eq(std.sys.Fs.read(COPY_PATH)?, bytes) && !std.sys.Fs.exists(log_path(COPY_PATH))?
+            std.sys.Fs.remove(COPY_PATH)?
+        }
+    }
+}
+
+test "a backup damaged anywhere gives an error or the right rows" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let x = sample_backup()?
+        let r = std.rand.seeded(seed)
+        let refused: u64 = 0
+        let pages_end = x.bytes.len() - END_LEN
+        for sector in 0..x.bytes.len() / 512 {
+            // Most of the log is empty.
+            if all_zero(x.bytes[sector * 512..(sector + 1) * 512]) && r.below(16) > 0 { continue }
+            let bytes = x.bytes.clone()
+            match r.below(3) {
+                0 => {
+                    let at = sector * 512 + r.below(512)
+                    bytes[at] = bytes[at] ^ (1 + r.below(255)).to_u8()
+                }
+                1 => for i in 0u64..512 { bytes[sector * 512 + i] = 0 }
+                _ => for i in 0u64..512 { bytes[sector * 512 + i] = r.below(256).to_u8() }
+            }
+            match open_changed(bytes, x)? {
+                .Right => ()
+                .Refused => refused += 1
+                .Wrong { why } => {
+                    let _ = dbg("sector $sector: $why")
+                    assert false
+                }
+            }
+            if sector * 512 >= pages_end { assert open_changed(bytes, x)? is .Refused || std.bytes.eq(bytes, x.bytes) }
+        }
+        assert refused > 100
+    }
+}
+
+/// Every page in a slot of a fresh backup's checkpoint: its number and where it is.
+priv fn spots_of(s: Store, mut b: Backup) -> Vec<(u64, Spot)> needs { std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let spots: Vec<(u64, Spot)> = []
+    while b.stage is .Front | .FindPages { .. } { assert s.backup_some(mut b, mut out)? }
+    for level in 0..b.map.len() {
+        for m in b.map[level].clone() {
+            spots.push((map_page_number(level.to_u8(), m.index), m.spot))
+            if level > 0 { continue }
+            let _ = b.read_map(s, 0, m)?
+            for i in 0..entries_per_page(s.page_size()) { if b.entry(0, m, i)? is .Some(spot) { spots.push((m.index * entries_per_page(s.page_size()) + i, spot)) } }
+        }
+    }
+    spots
+}
+
+/// What a whole backup fails with, if it does.
+priv fn backup_error(s: Store, mut pw: PageWriter) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    let b = s.begin_backup_by(mut pw, 3)?
+    let got = (try rest_of(s, mut b)).err()
+    assert !s.backups.is_running(b.id)
+    let out = std.bytes.Bytes.new()
+    if got.is_some() { assert (try s.backup_some(mut b, mut out)) is .Err(.BackupStopped) && out.is_empty() }
+    got
+}
+
+test "a page, log or old row that went bad stops the backup, and the page is named" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let story = Story.new(seed, 9000)
+        let l = Live.new(t)
+        for _ in 0u64..150 { let _ = l.live(s, mut pw, story.next(), story.commits)? }
+        put_rows(s, mut pw, t, 5000, 5600)?
+        save(s, mut pw)?
+        put_rows(s, mut pw, t, 6000, 6100)?
+        s.flush()?
+        let first = s.begin_backup_by(mut pw, 3)?
+        let (from, to) = (first.header.replay_from, first.at)
+        let old = first.old.blocks.clone()
+        let spots = spots_of(s, mut first)?
+        s.end_backup(first.id)
+        assert spots.len() > 30 && old.len() > 0
+
+        let r = std.rand.seeded(seed)
+        for i in 0..spots.len() {
+            let (page, spot) = spots[i]
+            let was = std.bytes.Bytes.new()
+            let now = std.bytes.Bytes.new()
+            s.pager.file.read_slots(spot.slot, 1, mut was)?
+            // Either a flipped bit, or a sound page that isn't the one that should be here.
+            let other = spots[(i + 1 + r.below(spots.len() - 1)) % spots.len()].1
+            let flips = r.below(2) == 0
+            s.pager.file.read_slots(if flips { spot.slot } else { other.slot }, 1, mut now)?
+            let at = r.below(4096)
+            if flips { now.set(at, now.byte(at) ^ 4) }
+            faultdisk.Control.overwrite(TREE_PATH, SLOTS_AT + spot.slot * 4096, now.view_of())
+            assert backup_error(s, mut pw)? is .Some(.PageDamaged { page: named, slot, .. }) && named == page && slot == spot.slot
+            faultdisk.Control.overwrite(TREE_PATH, SLOTS_AT + spot.slot * 4096, was.view_of())
+        }
+        for lsn in [from, to - SECTOR] {
+            let place = s.wal.writer.with { mut w => if w is .Some(x) { x.held[x.held.len() - 1].place } else { 0 } }
+            let was = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(s.wal.log.fd, place * REGION + lsn % REGION, 512, mut was)?
+            faultdisk.Control.overwrite(log_path(TREE_PATH), place * REGION + lsn % REGION, [1u8, 2, 3])
+            assert backup_error(s, mut pw)? is .Some(.LogDamaged { .. })
+            faultdisk.Control.overwrite(log_path(TREE_PATH), place * REGION + lsn % REGION, was.view_of())
+        }
+        let at = place_in(old[0].block, r.below(old_len_at(s, old[0].block)?))
+        faultdisk.Control.overwrite(history_path(TREE_PATH, at.file), at.offset.to_u64(), [0x5au8, 0xa5, 0x5a, 0xa5, 9])
+        assert backup_error(s, mut pw)? is .Some(.HistoryLost { file, .. }) && file == at.file
+    }
+}
+
+/// How long the first record of a block is.
+priv fn old_len_at(s: Store, block: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let bytes: Vec<u8> = []
+    s.history.fetch(place_in(block, 0), mut bytes)?
+    bytes.len()
+}
+
+// ---- crashes and full disks ----
+
+/// The story of the transaction tests, with a backup made to a file on the same disk while it goes on.
+priv layer BackedUp: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        let done: Option<()> = try backed_up_run(script)
+        if done.is_none() { fail faultdisk.Stopped { why: "the store gave up" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        let found: Option<faultdisk.Found> = try backed_up_read(script)
+        found ?? .Refused { why: "the store or its backup wouldn't open" }
+    }
+}
+
+/// Hands some of the backup to its file. True once it's finished, and nothing once the file is given up.
+priv fn feed(s: Store, mut b: Backup, mut f: BackupFile, parts: u64) -> Option<bool> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..parts {
+        let more: Option<bool> = try s.backup_some(mut b, mut out)
+        if more == .Some(false) { return .Some(true) }
+        if more.is_none() || (try f.add(out)).is_err() { return .None }
+    }
+    .Some(false)
+}
+
+priv fn backed_up_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 7)?
+    defer s.close()
+    let l = Live.new(s.create_tree(7)?)
+    let story = Story.new(script, 9000)
+    let safe: u64 = 0
+    let ends: Vec<u64> = []
+    let start = 5 + script % 20
+    live_on(s, mut pw, mut l, mut story, start, mut ends, mut safe)?
+    let b = s.begin_backup_by(mut pw, 5)?
+    match try create_backup_file(COPY_PATH) {
+        .Err(_) => s.end_backup(b.id)
+        .Ok(file) => {
+            let f = file
+            let state: Option<bool> = .Some(false)
+            // The database goes on, whatever happens to the backup.
+            while state == .Some(false) {
+                let lived: Result<(), Error> = live_or_fail(s, mut pw, mut l, mut story, mut ends, mut safe)
+                if lived is .Err(e) {
+                    f.give_up()
+                    fail e
+                }
+                state = feed(s, mut b, mut f, 1 + script % 3)
+            }
+            if state == .Some(true) { let _ = try f.finish() } else {
+                f.give_up()
+                s.end_backup(b.id)
+            }
+        }
+    }
+    live_on(s, mut pw, mut l, mut story, 15, mut ends, mut safe)?
+}
+
+priv fn live_or_fail(s: Store, mut pw: PageWriter, mut l: Live, mut story: Story, mut ends: Vec<u64>, mut safe: u64) -> Result<(), Error> needs { std.sys.Fs, faultdisk.Ledger } {
+    let done: Option<()> = try live_on(s, mut pw, mut l, mut story, 3, mut ends, mut safe)
+    if done.is_some() { .Ok(()) } else { .Err(.WritesStopped) }
+}
+
+priv fn live_on(s: Store, mut pw: PageWriter, mut l: Live, mut story: Story, steps: u64, mut ends: Vec<u64>, mut safe: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error, Stop } {
+    for _ in 0..steps {
+        let e = story.next()
+        if e is .Commit { .. } { faultdisk.Ledger.started(story.commits) }
+        if l.live(s, mut pw, e, story.commits)? is .Some(end) { ends.push(end) }
+        while safe < ends.len() && ends[safe] < s.wal.log.flushed() {
+            safe += 1
+            faultdisk.Ledger.confirmed(safe)
+        }
+    }
+}
+
+priv fn backed_up_read(script: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Error, Stop } {
+    let found = transacted_read(script)?
+    let .Shows { commits } = found else { return found }
+    if !io("look", try std.sys.Fs.exists(COPY_PATH))? { return found }
+    match story_shown(COPY_PATH, script)? {
+        .Ok(copied) => if copied > commits.len() { .Broken { why: "the backup has $copied commits, but the database ${commits.len()}" } } else { found }
+        .Err(why) => .Broken { why: "in the backup, $why" }
+    }
+}
+
+/// How many of the story's commits a database shows, if it shows them right.
+priv fn story_shown(path: str, script: u64) -> Result<u64, str> needs { std.sys.Fs } fails { Error, Stop } {
+    let t = Tree { id: 7, root: 0 }
+    // It may be from before the tree was made.
+    let .Some(commits) = commits_in(path, t)? else { return .Ok(0) }
+    let story = Story.new(script, 9000)
+    while story.commits < commits { let _ = story.next() }
+    if opened_shows(path, t, story.committed())? is .Some(why) { return .Err("after commit $commits: $why") }
+    .Ok(commits)
+}
+
+priv fn commits_in(path: str, t: Tree) -> Option<u64> needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(path, MIN_FRAMES, 8)?
+    defer s.close()
+    if s.pages() == 0 { return .None }
+    match do_get(s, mut Worker.new(4096, 4), mut pw, t, story_key(COUNTER))? { .Some(body) => .Some(number_in(body)), .None => .Some(0) }
+}
+
+test "crashes and disk faults during a backup, or while one is opened, harm neither the database nor the backup" {
+    provide { faultdisk.Disk, std.sys.SimFs, BackedUp } { faultdisk.sweep(faultdisk.Plan { script: 1, seeds: 1 }).expect_passed() }
+}
+
+test "random crashes and faults around a backup harm neither the database nor the backup" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, BackedUp } { faultdisk.random(seed, 3, 15).expect_passed() }
+}
+
+// ---- threads ----
+
+priv const COPY_TELLERS: u64 = 2
+
+priv struct Made { priv at: u64, priv bytes: Vec<u8> }
+
+/// The writer thread: checkpoints without a pause, and now and then a backup for someone else to make.
+priv fn backing_writer(s: Store, mut pw: PageWriter, seed: u64, working: std.sync.Atomic<u64>, waiting: std.sync.Mutex<Vec<Backup>>) needs { std.sys.Fs } fails { Error } {
+    let r = std.rand.seeded(seed ^ 5)
+    let last: u64 = 0
+    while working.load(.Acquire) > 0 {
+        match try s.checkpoint(mut pw) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        match try s.write_some(mut pw, 20) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        // Some are given up while the other thread is busy with them.
+        if last != 0 && r.below(80) == 0 { s.end_backup(last) }
+        if pw.held().len() < 3 && r.below(3) == 0 {
+            let safe = s.wal.log.flushed()
+            let b = s.begin_backup_by(mut pw, 1 + r.below(6))?
+            assert b.at >= safe
+            last = b.id
+            waiting.with { mut all => all.push(b) }
+        }
+    }
+}
+
+/// Makes the backups it's given, several at once.
+priv fn copier(s: Store, seed: u64, working: std.sync.Atomic<u64>, waiting: std.sync.Mutex<Vec<Backup>>) -> Vec<Made> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let r = std.rand.seeded(seed ^ 6)
+    let done: Vec<Made> = []
+    let going: Vec<InHand> = []
+    let out = std.bytes.Bytes.new()
+    while working.load(.Acquire) > 0 || going.len() > 0 {
+        for b in waiting.with({ mut all => std.mem.take(mut all) }) { going.push(InHand { b: b.clone(), bytes: [], rows: Map.new<u64, Cell>() }) }
+        if going.len() == 0 { continue }
+        let i = r.below(going.len())
+        if r.below(20) == 0 { let _ = try std.tasks.sleep(std.time.nanos(50_000)) }
+        match try s.backup_some(mut going[i].b, mut out) {
+            .Ok(true) => going[i].bytes.push_bytes(out)
+            .Ok(false) => if going.try_remove(i) is .Some(x) { done.push(Made { at: x.b.at, bytes: x.bytes.clone() }) }
+            .Err(.BackupStopped) => { let _ = going.try_remove(i) }
+            .Err(e) => fail e
+        }
+    }
+    done
+}
+
+/// What one thread brings home.
+priv struct Haul { priv book: Book, priv taken: Vec<Made> }
+
+priv fn back_up_together(t: Tree, seed: u64) -> Vec<Haul> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+    defer s.close()
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let working = std.sync.Atomic.new<u64>(COPY_TELLERS)
+    let writing = std.sync.Atomic.new<u64>(1)
+    let waiting = std.sync.Mutex.new<Vec<Backup>>([])
+    let jobs = [COPY_TELLERS, COPY_TELLERS + 1, 0, 1]
+    let all_of_them = crew.Crew.new(jobs.len())
+    let done = std.tasks.for_n_bounded(jobs.len(), jobs.len(), { turn =>
+        all_of_them.gather()
+        let job = jobs[turn]
+        let haul = Haul { book: Book { commits: [], ends: [], safe: 0 }, taken: [] }
+        if job == COPY_TELLERS {
+            if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                let mine = given
+                assert (try backing_writer(s, mut mine, seed, working, waiting)).is_ok()
+                writing.store(0, .Release)
+            }
+        } else if job > COPY_TELLERS {
+            let got: Option<Vec<Made>> = try copier(s, seed, working, waiting)
+            assert got.is_some()
+            haul.taken = got ?? []
+        } else {
+            assert teller_works(s, t, seed, job, 150, writing, mut haul.book)
+            let _ = working.fetch_sub(1, .AcqRel)
+        }
+        haul
+    })
+    let _ = std.sync.Mutex.into_inner(move hand_over)
+    let _ = std.sync.Mutex.into_inner(move waiting)
+    s.flush()?
+    done
+}
+
+test "backups made while threads work each show exactly the commits up to their moment" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        open_accounts(t)?
+        let hauls = back_up_together(t, seed)?
+        let taken: u64 = 0
+        for x in hauls[1].taken {
+            let books: Vec<Book> = []
+            for me in 0..COPY_TELLERS {
+                let b = hauls[2 + me].book.clone()
+                let n: u64 = 0
+                while n < b.ends.len() && b.ends[n] < x.at { n += 1 }
+                b.commits.truncate(n)
+                b.safe = n
+                books.push(b)
+            }
+            write_backup(COPY_PATH, x.bytes)?
+            check_books_at(COPY_PATH, t, books, true)?
+            remove_database(COPY_PATH)?
+            taken += 1
+        }
+        assert taken > 0
+        check_books(t, [hauls[2].book.clone(), hauls[3].book.clone()], true)?
+    }
+}
+
+// ---- what's in the way ----
+
+test "a backup is never opened next to another database's log, nor written over anything" {
+    provide { std.sys.MemFs } {
+        let x = sample_backup()?
+        assert (try write_backup(TREE_PATH, x.bytes)) is .Err(.AlreadyExists)
+        write_backup(COPY_PATH, x.bytes)?
+        // Someone put a backup where its own database was, and left the log of what came later.
+        assert opened_shows(TREE_PATH, x.t, x.rows)? == .None
+        let log = std.sys.Fs.read(log_path(TREE_PATH))?
+        std.sys.Fs.write(log_path(COPY_PATH), log)?
+        for _ in 0u64..2 {
+            let got: Result<Option<str>, Error> = shows_or_fails(x)
+            assert got is .Err(.LogWithoutDatabase)
+            assert std.bytes.eq(std.sys.Fs.read(log_path(COPY_PATH))?, log) && std.bytes.eq(std.sys.Fs.read(COPY_PATH)?, x.bytes)
+        }
+        std.sys.Fs.remove(COPY_PATH)?
+        assert (try write_backup(COPY_PATH, x.bytes)) is .Err(.LogWithoutDatabase)
+        std.sys.Fs.remove(log_path(COPY_PATH))?
+        // Old rows without a log are nobody's.
+        let gone = sample_history(x)?
+        write_backup(COPY_PATH, x.bytes)?
+        std.sys.Fs.write(history_path(COPY_PATH, gone), Vec.filled<u8>(3 << 20, 7))?
+        assert opened_shows(COPY_PATH, x.t, x.rows)? == .None
+        // It's a database like any other from now on.
+        assert opened_shows(COPY_PATH, x.t, x.rows)? == .None
+    }
+}
+
+/// The number of the first history file in a backup.
+priv fn sample_history(x: Sample) -> u64 fails { std.NotFound } {
+    let end = BackupEnd.decode(x.bytes[x.bytes.len() - END_LEN..], Note.either(x.bytes, []) ?? fail std.NotFound {}, x.bytes.len()) ?? fail std.NotFound {}
+    let at = x.bytes.len() - END_LEN - list_len(end.pieces)
+    let from = SLOTS_AT + end.header.slots * end.header.page_size
+    for p in decode_pieces(x.bytes[at..], end.pieces, at - from) ?? [] { if p.block is .Some(block) { return block / FILE_BLOCKS } }
+    fail std.NotFound {}
+}
+
+priv fn shows_or_fails(x: Sample) -> Result<Option<str>, Error> needs { std.sys.Fs } {
+    match try open_store(COPY_PATH, MIN_FRAMES, 1) {
+        .Ok(o) => {
+            let OpenStore { store, writer: _ } = move o
+            store.close()
+            .Ok(.None)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+test "a note, a list of parts and an end read back as they were, and bytes that make no sense never trap" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let note = Note { page_size: 8192, database: r.next(), id: r.next() }
+    assert Note.decode(note.encode()) == .Some(note) && Note.either([], note.front()) == .Some(note)
+    let pieces: Vec<Piece> = []
+    let room: u64 = 0
+    for i in 0..r.below(400) {
+        let block: Option<u64> = if i < 3 { .None } else { .Some(FILE_BLOCKS + r.below(1000)) }
+        let len = if i < 3 { REGION } else { r.below(HISTORY_BLOCK + 1) }
+        pieces.push(Piece { block, len, checksum: r.next() })
+        room += len
+    }
+    let list = encode_pieces(pieces)
+    assert list.len() == list_len(pieces.len()) && decode_pieces(list, pieces.len(), room) == .Some(pieces.clone())
+    assert decode_pieces(list, pieces.len(), room + 1) is .None && decode_pieces(list, list.len(), room) is .None
+    let header = Header { page_size: note.page_size, database: note.database, ..sample_header(0) }
+    let total = SLOTS_AT + header.slots * header.page_size + r.below(9000)
+    let end = BackupEnd { id: note.id, pieces: pieces.len(), list_sum: 5, total, header }
+    let bytes = end.encode()
+    assert bytes.len() == END_LEN && BackupEnd.decode(bytes, note, total) == .Some(end.clone())
+    assert BackupEnd.decode(bytes, note, total + 1) is .None && BackupEnd.decode(bytes, Note { id: note.id ^ 1, ..note }, total) is .None
+    // Sound checksums don't make a number true.
+    for slots in [total / 8192 + 1, std.u64.MAX] {
+        let lie = BackupEnd { header: Header { slots, ..end.header.clone() }, ..end.clone() }
+        assert BackupEnd.decode(lie.encode(), note, total) is .None
+    }
+    for _ in 0u64..300 {
+        let at = r.below(bytes.len())
+        let was = bytes[at]
+        bytes[at] = was ^ (1 + r.below(255)).to_u8()
+        assert BackupEnd.decode(bytes, note, total) is .None
+        bytes[at] = was
+        if list.len() > 0 {
+            list[r.below(list.len())] = r.below(256).to_u8()
+            let _ = decode_pieces(list, r.next() >> r.below(64), r.next() >> r.below(64))
+        }
+    }
+}
+
+test "a backup counts against the memory budget until it ends, and is refused when too little is left" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store_in(TREE_PATH, .Bytes { bytes: 32 << 20 }, 8)?
+        defer s.close()
+        put_rows(s, mut pw, t, 0, 500)?
+        save(s, mut pw)?
+        let before = s.memory_used()
+        let b = s.begin_backup(mut pw)?
+        let cost = s.memory_used() - before
+        assert cost > 4 << 20
+        let hog: u64 = 0
+        while s.take_memory(1 << 16, .Ordinary) { hog += 1 << 16 }
+        assert (try s.begin_backup(mut pw)) is .Err(.BackupNeedsMemory { bytes }) && bytes == cost
+        assert pw.held().len() == 1
+        // The one that has its share goes on.
+        let copy = rest_of(s, mut b)?
+        assert s.memory_used() == before + hog
+        let other = s.begin_backup(mut pw)?
+        s.end_backup(other.id)
+        s.end_backup(other.id)
+        s.give_memory(hog)
+        assert s.memory_used() == before && copy.len() > 0
+    }
+}
+
+priv const MANY: u64 = 4000
+
+/// Writes every row, in one transaction that's still open.
+priv fn write_many(s: Store, mut pw: PageWriter, mut w: Worker, mut x: Txn, t: Tree, seed: u64, is_new: bool) -> Map<u64, Cell> needs { std.sys.Fs } fails { Error, Stop } {
+    let rows: Map<u64, Cell> = Map.new<u64, Cell>()
+    for key in 0..MANY {
+        let c = Cell { seed: seed + key, len: 600, big: [] }
+        let body = row_bytes(c, [])
+        assert do_write(s, mut pw, mut w, mut x, t, key, if is_new { .Insert { body } } else { .Update { body } })? is .Done
+        rows.insert(key, c)
+    }
+    rows
+}
+
+test "old rows that a backup needs stay on disk after the transaction that made them has ended" {
+    for undone in [true, false] { provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES * 8, 8)?
+        defer s.close()
+        let w = Worker.new(4096, 6)
+        let x = Txn.new()
+        let rows = write_many(s, mut pw, mut w, mut x, t, 1, true)?
+        assert s.commit(mut w, mut x)?.is_some()
+        let y = Txn.new()
+        let _ = write_many(s, mut pw, mut w, mut y, t, 100_000, false)?
+        save(s, mut pw)?
+        // This commit isn't safe yet, so the backup must do without it.
+        let safe = s.wal.log.flushed()
+        if !undone { assert s.commit(mut w, mut y)?.is_some() && s.wal.log.flushed() == safe }
+        let b = s.begin_backup(mut pw)?
+        assert b.old.len() > 1
+        let files = history_files_of(TREE_PATH)?
+        assert files.len() > 0
+        // One that ends lets go of nothing that another needs.
+        let other = s.begin_backup(mut pw)?
+        s.end_backup(other.id)
+        while undone && (try s.roll_back(mut w, mut y)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+        let last = Txn.new()
+        assert do_write(s, mut pw, mut w, mut last, t, 0, .Update { body: number_body(1) })? is .Done
+        assert s.commit(mut w, mut last)?.is_some()
+        s.retire(mut w)
+        clean_up(s, mut pw, mut w, mut Cleaner.new())?
+        save(s, mut pw)?
+        s.drop_history()
+        // Nobody else needs the first file.
+        assert s.history.list.with { mut l => l.there.len() == 0 && l.leftover.contains(files[0]) } && history_files_of(TREE_PATH)?.contains(files[0])
+        write_backup(COPY_PATH, rest_of(s, mut b)?)?
+        s.drop_history()
+        assert history_files_of(TREE_PATH)?.is_empty()
+        assert opened_shows(COPY_PATH, t, rows)? == .None
+    } }
+}
+
+/// Opens a finished backup for the first time. Everything in it was safe before, and has to stay so.
+priv layer FirstOpening: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {
+        let made: Option<()> = try place_sample()
+        if made.is_none() { fail faultdisk.Stopped { why: "no backup" } }
+    }
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        for id in 1..=script {
+            faultdisk.Ledger.started(id)
+            faultdisk.Ledger.confirmed(id)
+        }
+        if (try open_store(COPY_PATH, MIN_FRAMES, 5)) is .Ok(o) {
+            let OpenStore { store, writer: _ } = move o
+            store.close()
+        } else { fail faultdisk.Stopped { why: "the backup wouldn't open" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        let shown: Option<Result<u64, str>> = try story_shown(COPY_PATH, SAMPLE)
+        match shown {
+            .Some(.Ok(commits)) => {
+                let all: Vec<u64> = []
+                for id in 1..=commits { all.push(id) }
+                .Shows { commits: all }
+            }
+            .Some(.Err(why)) => .Broken { why }
+            .None => .Refused { why: "the backup wouldn't open" }
+        }
+    }
+}
+
+priv fn place_sample() needs { std.sys.Fs } fails { Error, Stop } {
+    let x = sample_backup()?
+    remove_database(TREE_PATH)?
+    write_backup(COPY_PATH, x.bytes)?
+}
+
+test "a backup survives anything that happens while it's opened for the first time" {
+    let commits: u64 = 0
+    provide { std.sys.MemFs } { commits = sample_backup()?.commits }
+    provide { faultdisk.Disk, std.sys.SimFs, FirstOpening } { faultdisk.sweep(faultdisk.Plan { script: commits, seeds: 1 }).expect_passed() }
+}
+
+test "the list of used slots has room for its own pages" {
+    for body in [4096 - BITS_HEAD, 65536 - BITS_HEAD] {
+        for full in 0u64..6 {
+            for near in 0u64..200 {
+                let others = (full * body * 8 + near).saturating_sub(100)
+                let own = pages_for_bits(others, body)
+                assert own * body * 8 >= others + own && (own == 0 || (own - 1) * body * 8 < others + own - 1)
+            }
+        }
+    }
+}
+
+test "once a failed flush has stopped all writing, a backup still has every safe row" {
+    // The write that failed, or its flush.
+    for at in 1u64..3 { provide { faultdisk.Disk, std.sys.SimFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        put_rows(s, mut pw, t, 0, 300)?
+        save(s, mut pw)?
+        put_rows(s, mut pw, t, 300, 400)?
+        s.flush()?
+        put_rows(s, mut pw, t, 400, 450)?
+        faultdisk.Control.arm(.Error, at, 1)
+        assert (try s.flush()) is .Err(.Io { .. })
+        faultdisk.Control.disarm()
+        assert (try s.checkpoint(mut pw)) is .Err(.WritesStopped)
+        let b = s.begin_backup(mut pw)?
+        write_backup(COPY_PATH, rest_of(s, mut b)?)?
+        let OpenStore { store: copy, writer: cw } = open_store(COPY_PATH, MIN_FRAMES, 3)?
+        defer copy.close()
+        assert count_rows(copy, mut cw, t)? == 400
+    } }
+}

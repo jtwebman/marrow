@@ -1,5 +1,5 @@
 /// Who may change which tables, and whatever else has an object number. Readers need no lock: their snapshot keeps what
-/// they read (R28).
+/// they read (R31).
 namespace store
 
 @derive(Copy, Eq, Show)
@@ -22,9 +22,14 @@ pub enum Took {
 }
 
 /// Shared by every thread. Nothing in it needs to survive a crash: recovery ends every transaction.
-pub struct Locks { priv all: std.sync.Mutex<LockList> }
+pub struct Locks {
+    priv all: std.sync.Mutex<LockList>
+    /// Locks and holders together, for the memory budget.
+    priv places: std.sync.Atomic<u64>
+}
 
-priv struct LockList { by_id: Map<u32, Lock>, let_go: u64 }
+/// `let_go` counts the holders that left since it was last tidied, `held` those there are.
+priv struct LockList { by_id: Map<u32, Lock>, let_go: u64, held: u64 }
 
 priv struct Lock {
     holders: Vec<u64>
@@ -36,19 +41,31 @@ priv struct Lock {
     end_alone: u64 = 0
 }
 
-pub fn Locks.new() -> Locks { Locks { all: std.sync.Mutex.new<LockList>(LockList { by_id: Map.new<u32, Lock>(), let_go: 0 }) } }
+pub fn Locks.new() -> Locks { Locks { all: std.sync.Mutex.new<LockList>(LockList { by_id: Map.new<u32, Lock>(), let_go: 0, held: 0 }), places: std.sync.Atomic.new<u64>(0) } }
 
 pub fn Locks.free(move l: Locks) {
-    let Locks { all } = move l
+    let Locks { all, places: _ } = move l
     let _ = std.sync.Mutex.into_inner(move all)
 }
 
-pub fn Locks.take(l: Locks, id: u32, txn: u64, how: Hold, flushed: u64) -> Took { l.all.with { mut a => a.take(id, txn, how, flushed) } }
+pub fn Locks.take(l: Locks, id: u32, txn: u64, how: Hold, flushed: u64) -> Took {
+    l.all.with { mut a =>
+        let got = a.take(id, txn, how, flushed)
+        l.count(a)
+        got
+    }
+}
+
+/// How many locks and holders there are.
+pub fn Locks.places(l: Locks) -> u64 { l.places.load(.Relaxed) }
+
+priv fn Locks.count(l: Locks, a: LockList) { l.places.store(a.by_id.len() + a.held, .Relaxed) }
 
 priv fn LockList.take(mut a: LockList, id: u32, txn: u64, how: Hold, flushed: u64) -> Took {
     let lock = a.by_id.remove(id) ?? Lock { holders: [] }
     let got = lock.take(txn, how, flushed)
     a.by_id.insert(id, lock)
+    if got is .Took { a.held += 1 }
     got
 }
 
@@ -79,19 +96,25 @@ pub fn Locks.stop_wanting(l: Locks, id: u32, txn: u64) {
         let lock = taken
         if lock.wants == .Some(txn) { lock.wants = .None }
         if !lock.is_idle(0) { a.by_id.insert(id, lock) }
+        l.count(a)
     }
 }
 
 /// A transaction has ended, with a commit that ends at `end` in the log, or 0.
 pub fn Locks.let_go(l: Locks, ids: [u32], txn: u64, end: u64) {
     if ids.is_empty() { return }
-    l.all.with { mut a => for id in ids { a.let_go_of(id, txn, end) } }
+    l.all.with { mut a =>
+        for id in ids { a.let_go_of(id, txn, end) }
+        l.count(a)
+    }
 }
 
 priv fn LockList.let_go_of(mut a: LockList, id: u32, txn: u64, end: u64) {
     let .Some(taken) = a.by_id.remove(id) else { return }
     let lock = taken
+    let before = lock.holders.len()
     lock.holders = lock.holders.filter { x => x != txn }
+    a.held -= before - lock.holders.len()
     lock.end = std.num.max(lock.end, end)
     if lock.alone { lock.end_alone = std.num.max(lock.end_alone, end) }
     lock.alone = false
@@ -105,11 +128,13 @@ priv fn Lock.is_idle(l: Lock, flushed: u64) -> bool { l.holders.is_empty() && l.
 /// Forgets the locks nobody holds, now and then.
 pub fn Locks.tidy(l: Locks, flushed: u64) {
     l.all.with { mut a =>
-        if a.let_go <= a.by_id.len() { return }
-        a.let_go = 0
+        if a.let_go == 0 || a.let_go < a.by_id.len() / 2 { return }
         let idle: Vec<u32> = []
-        a.by_id.for_each { id, lock => if lock.is_idle(flushed) { idle.push(id) } }
+        let later: u64 = 0
+        a.by_id.for_each { id, lock => if lock.is_idle(flushed) { idle.push(id) } else if lock.holders.is_empty() { later += 1 } }
         for id in idle { let _ = a.by_id.remove(id) }
+        a.let_go = later
+        l.count(a)
     }
 }
 

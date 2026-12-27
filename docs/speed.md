@@ -57,6 +57,25 @@ This is read-only. Writes that split pages will make threads refetch copies, whi
 
 Rerun: `treebench FOLDER PAGE_SIZE MEMORY_MB ROWS`.
 
+## Backups (2026-12-27)
+
+`scripts/backup-bench.sh`: a backup to a file on the same disk, with its flush, against `cp` and `sync` of the same database file. Rows of 1,000 bytes put in at random, 64 MB of memory for the store, on a Docker volume (ext4). "Cached" means the whole file was in Linux's file cache. "Not cached" means it was dropped from there first; Windows may still have had some of it. They took turns, and from the second run on also at going first. MB/s is the median, with the lowest and highest.
+
+| Database | Rounds | `cp` | Backup | Backup against `cp`, median (mean) |
+|---|---|---|---|---|
+| 4.1 GB, cached | 4 + 6 | 950 (392 to 1,124) | 833 (478 to 1,351) | 88% (101%) |
+| 2.0 GB, cached | 20 | 876 (489 to 1,552) | 804 (653 to 1,671) | 92% (98%) |
+| 4.1 GB, not cached | 4 + 6 | 455 (335 to 730) | 546 (431 to 888) | 120% (121%) |
+
+- **Per megabyte it's about as fast as `cp`.** From disk it beats the goal of 90%. From the cache it's right at the goal, and the runs vary too much to say which side of it. Other work started on the PC during the 20 rounds.
+- **It's done sooner,** because it leaves out the file's free space: 3.3 GB instead of 4.1, in 4.0 s instead of 4.3 cached, and 6.1 s instead of 9.0 not cached.
+- **What we add is small.** Reading 1.3 GB and checking every page took about 0.24 s of the 1.6, or 5.5 GB/s on one thread. The rest is writing and flushing.
+- **Changes slow down while it runs.** With one thread changing random rows and flushing every hundred, ten backups ran at 542 to 1,210 MB/s, and nine of the ten cut the changes to between 32 and 81% of what they were just before. In the other they went up. Both flush to the same disk. We didn't measure how much a plain `cp` would do, nor a backup that's slowed down on purpose.
+- **Memory:** at most 5.5 MB more than before, and the backup had asked the budget for 5.5 MB.
+- Opening the 3.3 GB backup took 0.7 s, and all 2,000,000 rows were there.
+
+Rerun: `DOCKER_ARGS="-v /bench" scripts/linux.sh scripts/backup-bench.sh 2000000 64 6`, or `800000 64 20 warm` for the second row.
+
 ## Idle connections in 1 GB (2026-12-27)
 
 Stock Postgres 19 with default settings, in a container with 1 GB and no swap, each connection having run one lookup: **383 connections**, about 1.7 MB each, then it ran out of memory and the whole server went down. Hosting providers usually allow far fewer. Our goal is 100,000.
