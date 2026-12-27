@@ -244,6 +244,10 @@ def reason(a, b):
     x, y = a[at] if at < len(a) else "", b[at] if at < len(b) else ""
     if y.startswith("E C0A000 | Mnot supported yet"):
         return y[13:80]
+    if x.startswith("E C55006"):
+        return "a table that's dropped while a query on it is half read"
+    if y.startswith("E C34000") and x[:2] in ("n ", "I "):
+        return "a portal that a failed Bind left behind"
     # Stock works out what it can while it binds, and all rows before it sorts them. We do when they're read.
     if x.startswith("E ") and y[:2] in ("2 ", "D "):
         return "a mistake found sooner"

@@ -91,6 +91,10 @@ priv struct Client {
     welcomed: bool
     /// It knows the columns of the rows that come.
     has_columns: bool
+    /// It asked with a prepared query, which tells of columns only if asked to.
+    is_prepared: bool
+    /// How many rows of the running query came before it was suspended last.
+    before: u64
 }
 
 priv fn dial() -> Option<i32> needs { std.sys.Net } {
@@ -127,12 +131,41 @@ priv fn push_message(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
 priv fn Client.new(fd: i32, minor: u32, settings: [str]) -> Client {
     let says = std.bytes.Bytes.new()
     push_startup(mut says, minor, settings)
-    Client { fd, says, said: 0, heard: std.bytes.Bytes.new(), is_over: false, at: 0, process: 0, key: [], now: Answer.new(), answers: [], queue: [], waits: false, welcomed: false, has_columns: false }
+    Client { fd, says, said: 0, heard: std.bytes.Bytes.new(), is_over: false, at: 0, process: 0, key: [], now: Answer.new(), answers: [], queue: [], waits: false, welcomed: false, has_columns: false, is_prepared: false, before: 0 }
 }
 
 priv fn Client.ask(mut c: Client, text: str) {
     push_message(mut c.says, 'Q', text)
     c.waits = true
+    c.is_prepared = false
+}
+
+priv const SYNC: str = "S\0\0\0\x04"
+
+priv fn push_execute(mut out: std.bytes.Bytes, portal: str, most: u32) {
+    out.push_byte('E')
+    out.push_u32_be(9 + portal.len().to_u32())
+    out.push_str(portal)
+    out.push_byte(0)
+    out.push_u32_be(most)
+}
+
+/// Asks for the rows in parts, the last of which has all that's left.
+priv fn Client.ask_prepared(mut c: Client, text: str, parts: u64, most: u32) {
+    push_message(mut c.says, 'P', "\0$text\0\0")
+    push_message(mut c.says, 'B', b"\0\0\0\0\0\0\0")
+    for _ in 0..parts { push_execute(mut c.says, "", most) }
+    push_execute(mut c.says, "", 0)
+    c.says.push_str(SYNC)
+    c.waits = true
+    c.is_prepared = true
+}
+
+/// As a simple query or a prepared one, all at once or in parts.
+priv fn Client.ask_somehow(mut c: Client, mut r: std.rand.Rng, text: str) {
+    if text.contains(";") || r.below(2) == 0 { return c.ask(text) }
+    let has_rows = text.starts_with("select") || text.contains("returning")
+    c.ask_prepared(text, if has_rows { r.below(4) } else { 0 }, 1 + r.below(30).to_u32())
 }
 
 /// Whether it has said everything and had every answer.
@@ -215,14 +248,26 @@ priv fn Client.read(mut c: Client) {
                 c.has_columns = true
             }
             'N' | 'I' => { assert c.waits }
+            '1' | '2' | '3' | 'n' | 't' => { assert c.waits && c.is_prepared }
+            's' => {
+                assert c.waits && c.is_prepared && c.now.rows.len() > c.before
+                c.before = c.now.rows.len()
+            }
             'D' => {
-                assert c.has_columns
+                assert c.has_columns || c.is_prepared
                 c.now.rows.push(row_of(body))
             }
             'C' => {
                 let tag = std.text.from_utf8_lossy(body[..body.len() - 1])
-                assert c.has_columns || !tag.starts_with("SELECT")
+                assert c.has_columns || c.is_prepared || !tag.starts_with("SELECT")
                 c.has_columns = false
+                if c.before > 0 {
+                    // It only counts the rows since then.
+                    let rest = " ${c.now.rows.len() - c.before}"
+                    assert tag.ends_with(rest)
+                    tag = "${tag[..tag.len() - rest.len()]} ${c.now.rows.len()}"
+                    c.before = 0
+                }
                 c.now.tags.push(tag)
             }
             'E' => c.now.codes.push(field(body, 'C'))
@@ -230,6 +275,7 @@ priv fn Client.read(mut c: Client) {
                 assert !c.welcomed || c.waits
                 c.now.status = body[0]
                 c.has_columns = false
+                c.before = 0
                 c.answers.push(std.mem.replace(mut c.now, Answer.new()))
                 c.welcomed = true
                 c.waits = false
@@ -293,7 +339,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, Leaver }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, Leaver, Portals }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -363,7 +409,7 @@ priv fn story(f: Front, mut t: Town, seed: u64, odds: Odds) needs { std.sys.Fs, 
             if x.codes.len() > 0 && x.status == 'E' { all[i].queue = ["rollback"] }
             if all[i].queue.len() > 0 {
                 let next = all[i].queue[all[i].queue.len() - 1].clone()
-                all[i].ask(next)
+                all[i].ask_somehow(mut r, next)
             }
         }
         if all[i].is_over { continue }
@@ -378,7 +424,7 @@ priv fn story(f: Front, mut t: Town, seed: u64, odds: Odds) needs { std.sys.Fs, 
             visit.reverse()
             let first = visit[visit.len() - 1].clone()
             all[i].queue = visit
-            all[i].ask(first)
+            all[i].ask_somehow(mut r, first)
         }
         if all[i].key.len() > 0 && r.below(20) == 0 { ask_to_cancel(all[i], odds.cancels && r.below(2) == 0) }
         if odds.leaves && r.below(300) == 0 {
@@ -438,6 +484,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Turns => turns(f, mut t)?
         .Crowd => crowd(f, mut t)?
         .Leaver => leaver(f, mut t)?
+        .Portals => portals(f, mut t)?
     }
     t.settle(f)?
     for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind(), 0) }
@@ -545,9 +592,11 @@ priv fn unsupported(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.
     let c = visitor(mut t, f, 0, ME)?
     for block in [false, true] {
         if block { assert t.answer(f, mut c, "begin")?.status == 'T' }
-        push_message(mut c.says, 'P', b"\0select 1\0\0")
-        push_message(mut c.says, 'E', b"\0\0\0\0")
-        c.says.push_bytes(b"S\0\0\0\x04")
+        push_message(mut c.says, 'P', b"\0select $1\0\0\x01\0\0\x02X")
+        c.says.truncate(c.says.len() - 1)
+        c.says.put_u32_be(c.said + 1, (c.says.len() - c.said - 1).to_u32())
+        push_execute(mut c.says, "", 0)
+        c.says.push_str(SYNC)
         c.waits = true
         let x = t.answer(f, mut c, "")?
         std.test.assert_eq("one error up to the Sync", x.codes == ["0A000"] && x.status == (if block { 'E' } else { 'I' }), true)
@@ -638,6 +687,80 @@ priv fn crowd(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Po
     t.settle(f)?
     let kept = (t.hosts[0].chairs.len() + t.hosts[1].chairs.len()) * CHAIR_COST
     std.test.assert_eq("$kept kept, and memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used() == used + kept && kept <= 2 * SPARE * CHAIR_COST, true)
+}
+
+priv fn Client.prepare(mut c: Client, name: str, text: str) { push_message(mut c.says, 'P', "$name\0$text\0\0") }
+priv fn Client.bind(mut c: Client, portal: str, name: str) { push_message(mut c.says, 'B', "$portal\0$name\0\0\0\0\0\0") }
+priv fn Client.sync(mut c: Client) {
+    c.says.push_str(SYNC)
+    c.waits = true
+    c.is_prepared = true
+}
+
+/// Queries that are half read stay right when others change what they read, and what they hold is given back.
+priv fn portals(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let c = visitor(mut t, f, 0, ME)?
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    assert t.answer(f, mut c, "begin")?.status == 'T'
+    c.prepare("s", "select a, b from t order by a")
+    c.bind("p", "s")
+    push_execute(mut c.says, "p", 2)
+    c.sync()
+    let first = t.answer(f, mut c, "")?
+    assert first.rows == ["0|$EACH", "1|$EACH"] && first.tags.is_empty() && first.status == 'T'
+    // A second one that hasn't begun, and then a change to what both read.
+    c.bind("q", "s")
+    c.sync()
+    assert t.answer(f, mut c, "")?.codes.is_empty()
+    assert t.answer(f, mut c, "update t set b = 0; delete from t where a > 2")?.tags == ["UPDATE $ROWS", "DELETE ${ROWS - 3}"]
+    for (name, seen) in [("p", 2u64), ("q", 0u64)] {
+        push_execute(mut c.says, name, 3)
+        push_execute(mut c.says, name, 0)
+        c.sync()
+        let x = t.answer(f, mut c, "")?
+        std.test.assert_eq("$name gave ${x.rows.len()}", x.rows.len(), ROWS - seen)
+        for i in 0..x.rows.len() { assert x.rows[i] == "${i + seen}|$EACH" }
+    }
+    assert t.answer(f, mut c, "select sum(b), count(*) from t")?.rows == ["0|3"]
+    // One that fails on its way only does so when that's asked for.
+    c.prepare("bad", "select 1 / (a - 2) from t")
+    c.bind("r", "bad")
+    c.sync()
+    assert t.answer(f, mut c, "")?.codes.is_empty()
+    assert t.answer(f, mut c, "insert into t values (9, 9, 'x')")?.codes.is_empty()
+    push_execute(mut c.says, "r", 1)
+    c.sync()
+    assert t.answer(f, mut c, "")?.rows == ["0"]
+    push_execute(mut c.says, "r", 0)
+    c.sync()
+    let failed = t.answer(f, mut c, "")?
+    assert failed.codes == ["22012"] && failed.status == 'E'
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+    assert t.answer(f, mut c, "select sum(b), count(*) from t")?.rows == ["${ROWS * EACH}|$ROWS"]
+    push_execute(mut c.says, "p", 0)
+    c.sync()
+    assert t.answer(f, mut c, "")?.codes == ["34000"]
+    // Someone who leaves with a query half read.
+    let d = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut d, "begin")?.status == 'T'
+    d.prepare("", "select * from t")
+    d.bind("", "")
+    push_execute(mut d.says, "", 1)
+    d.sync()
+    assert t.answer(f, mut d, "")?.rows.len() == 1
+    hang_up(d.fd)
+    push_message(mut c.says, 'C', "Ss")
+    push_message(mut c.says, 'C', "Sbad")
+    c.sync()
+    assert t.answer(f, mut c, "")?.codes.is_empty()
+    t.settle(f)?
+    let kept = (t.hosts[0].chairs.len() + t.hosts[1].chairs.len()) * CHAIR_COST
+    std.test.assert_eq("memory went from $used to ${f.house.store.memory_used()}, $kept for chairs", f.house.store.memory_used() <= used + kept, true)
+    // Nobody keeps old rows from being cleaned.
+    assert f.house.store.snapshots.cut_off(std.u64.MAX) == 0
+    hang_up(c.fd)
 }
 
 /// Undoing much takes the disk, and goes on though the client is gone.
@@ -744,6 +867,10 @@ test "memory and places are given back" {
 
 test "much that a client left behind is undone, though that takes the disk" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Leaver)? }
+}
+
+test "queries that are half read stay right, and let go of what they hold" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Portals)? }
 }
 
 test "garbage harms only whoever sends it" (seed: u64) {
