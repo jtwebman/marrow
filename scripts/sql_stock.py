@@ -70,7 +70,7 @@ KINDS = ["", "any", "all", "distinct", "not-distinct", "nullif", "in", "like", "
          "between", "not-between", "between-symmetric", "not-between-symmetric"]
 TAGS = ["ANY", "ALL", "DISTINCT", "NOT_DISTINCT", "NULLIF", "IN", "LIKE", "ILIKE", "SIMILAR",
         "BETWEEN", "NOT_BETWEEN", "BETWEEN_SYM", "NOT_BETWEEN_SYM"]
-DROPPED = {"42": "drop-table", "37": "drop-schema"}
+DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema"}
 SESSION = ["current_date", "current_time", "current_time", "current_timestamp", "current_timestamp",
            "localtime", "localtime", "localtimestamp", "localtimestamp", "current_role", "current_user",
            "user", "session_user", "current_catalog", "current_schema"]
@@ -487,6 +487,14 @@ def constraint(c):
                  settings("options", c["options"])) + at(c)
 
 
+def keys(label, items):
+    out = [group("key", word(k["name"]) if k["name"] is not None else expr(k["expr"]),
+                 ":collate " + names(k["collation"]) if k["collation"] else "", ":class " + names(k["opclass"]) if k["opclass"] else "",
+                 settings("class-options", k["opclassopts"]), ["", ":asc", ":desc"][int(k["ordering"])],
+                 ["", ":nulls-first", ":nulls-last"][int(k["nulls_ordering"])]) + at(k) for k in items or []]
+    return labelled(label, "(" + " ".join(out) + ")" if out else "")
+
+
 def create_table(n):
     for k in ("inhRelations", "partbound", "partspec", "ofTypename", "tablespacename", "accessMethod"):
         if n[k]:
@@ -563,6 +571,13 @@ def statement(n):
                      optional("where", n["whereClause"]), returning(n["returningClause"]))
     if kind == "CREATESTMT":
         return create_table(n)
+    if kind == "INDEXSTMT":
+        if n["concurrent"] == "true" or n["tableSpace"]:
+            raise Unknown("index")
+        return group("create-index", word(n["idxname"]) if n["idxname"] is not None else "", table(n["relation"]),
+                     ":using " + word(n["accessMethod"]) if n["accessMethod"] != "btree" else "", keys("keys", n["indexParams"]),
+                     keys("include", n["indexIncludingParams"]), flag(n["unique"], "unique"), flag(n["nulls_not_distinct"], "nulls-not-distinct"),
+                     flag(n["if_not_exists"], "if-not-exists"), settings("options", n["options"]), optional("where", n["whereClause"]))
     if kind == "CREATESCHEMASTMT" and not n["schemaElts"]:
         role = n["authrole"]
         if role:
@@ -571,7 +586,7 @@ def statement(n):
         return group("create-schema", word(n["schemaname"]) if n["schemaname"] is not None else "", role, flag(n["if_not_exists"], "if-not-exists"))
     if kind == "DROPSTMT":
         what = DROPPED.get(n["removeType"])
-        if not what:
+        if not what or n["concurrent"] == "true":
             raise Unknown("drop")
         shown = [names(o) if isinstance(o, list) else word(o) for o in n["objects"]]
         return group(what, *shown, flag(n["missing_ok"], "if-exists"), ":cascade" if n["behavior"] == "1" else "")
