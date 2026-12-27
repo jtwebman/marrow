@@ -561,6 +561,10 @@ def allowed(statement, a, b):
         return b.split("\t")[2]
     if b.startswith("err\t54000\tindex row size"):
         return "a key that's too long"
+    if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith("ok"):
+        return "arrays of two kinds of text"
+    if statement.startswith("update") and a.startswith("ok") and b.startswith("err\t2202E\tupper bound"):
+        return "a slice that ends before it starts"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):

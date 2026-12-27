@@ -41,6 +41,18 @@ async function main() {
   show(await c.query({ text: 'select a, b, c, d, f from every where id < $1 order by id', values: [4], rowMode: 'array' }));
   show(await c.query({ text: 'select id, a, b, d, f from every where id < $1 order by id', values: [4], binary: true }));
 
+  step('lists');
+  await c.query("create table posts (id int primary key, tags text[] not null default '{}', scores int[], at timestamptz[])");
+  for (const row of [[1, ['a', 'say "hi"', null, 'x,y'], [1, 2], [new Date(0)]], [2, [], null, []], [3, ['b', 'NULL'], [[1, 2], [3, 4]], null]]) {
+    show(await c.query('insert into posts values ($1, $2, $3, $4) returning *', row));
+  }
+  show(await c.query('select id from posts where id = any ($1) order by id', [[1, 3, 9]]));
+  show(await c.query('select id from posts where id = any ($1::int[]) order by id', [[]]));
+  show(await c.query('select id from posts where $1 = any (tags)', ['b']));
+  show(await c.query('select tags[1], scores, cardinality(tags) from posts where tags @> $1', [['a']]));
+  await failing(() => c.query('select id from posts where id = any ($1)', [['x']]));
+  await c.query('drop table posts');
+
   step('prepared by name');
   for (let i = 0; i < 6; i++) show(await c.query({ name: 'by id', text: 'select id, f from every where id = $1', values: [i % 3] }));
   await failing(() => c.query({ name: 'bad', text: 'select nope from every', values: [] }));
