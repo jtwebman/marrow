@@ -1,0 +1,179 @@
+namespace store
+
+priv const NEW_FILE: NewFile = NewFile { page_size: 4096, database: 99 }
+
+priv fn put_rows(s: Store, mut pw: PageWriter, t: Tree, from: u64, to: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let w = Worker.new(4096, 4)
+    for i in from..to { assert do_insert(s, mut w, mut pw, t, crash_key(i), .Here(value_bytes(i, 100)))? }
+}
+
+priv fn count_rows(s: Store, mut pw: PageWriter, t: Tree) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    let rows = all_pairs(s, mut Worker.new(4096, 4), mut pw, t, .Up)?
+    for i in 0..rows.len() { assert is_there(rows, crash_key(i)) }
+    rows.len()
+}
+
+test "a new database never takes over a log with changes in it, but a crash halfway can be repeated" {
+    provide { std.sys.MemFs } {
+        let OpenLog { log, writer: _, replay: _ } = create_log(log_path(TREE_PATH), 5, 5)?
+        log.close()
+        create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?.store_only().close()
+        assert (try { create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?.store_only().close() }) is .Err(.AlreadyExists)
+
+        add_tree()?
+        std.sys.Fs.remove(TREE_PATH)?
+        assert (try { create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?.store_only().close() }) is .Err(.LogWithoutDatabase)
+    }
+}
+
+priv fn add_tree() needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: _ } = open_store(TREE_PATH, MIN_FRAMES, 2)?
+    defer s.close()
+    let _ = s.create_tree(7)?
+    s.flush()?
+}
+
+test "a database without its log, or with another's, won't open" {
+    provide { std.sys.MemFs } {
+        create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?.store_only().close()
+        create_store("b.db", NewFile { database: 98, ..NEW_FILE }, MIN_FRAMES, 1)?.store_only().close()
+        std.sys.Fs.write(log_path(TREE_PATH), std.sys.Fs.read(log_path("b.db"))?)?
+        assert (try { open_store(TREE_PATH, MIN_FRAMES, 1)?.store_only().close() }) is .Err(.LogMissing)
+        std.sys.Fs.remove(log_path(TREE_PATH))?
+        assert (try { open_store(TREE_PATH, MIN_FRAMES, 1)?.store_only().close() }) is .Err(.LogMissing)
+    }
+}
+
+test "after a failed flush every change is refused, reading goes on, and reopening shows what was safe" {
+    // The first operation is the log's write, the second its flush.
+    for at in [1u64, 2] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let t = failed_flush(at)?
+            faultdisk.Control.power_off(3)
+
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 2)?
+            defer s.close()
+            assert count_rows(s, mut pw, t)? >= 30
+            put_rows(s, mut pw, t, 100, 110)?
+            s.flush()?
+        }
+    }
+}
+
+priv fn failed_flush(at: u64) -> Tree needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+    defer s.close()
+    let t = s.create_tree(7)?
+    put_rows(s, mut pw, t, 0, 30)?
+    s.flush()?
+    put_rows(s, mut pw, t, 30, 40)?
+    faultdisk.Control.arm(.Error, at, 1)
+    assert (try s.flush()) is .Err(.Io { .. })
+    faultdisk.Control.disarm()
+
+    let w = Worker.new(4096, 4)
+    let stops: Vec<Stop> = []
+    stops.push((try s.insert(mut w, t, crash_key(50), .Here([]))).err() ?? .Again)
+    stops.push((try s.replace(mut w, t, crash_key(1), .Here([]))).err() ?? .Again)
+    stops.push((try s.remove(mut w, t, crash_key(1))).err() ?? .Again)
+    stops.push((try s.tidy(mut w, t, crash_key(1))).err() ?? .Again)
+    stops.push((try s.create_tree(8)).err() ?? .Again)
+    stops.push((try s.begin_value(9000)).err() ?? .Again)
+    for stop in stops { assert stop is .WritesStopped }
+    assert (try s.flush()) is .Err(.WritesStopped)
+    assert (try s.checkpoint(mut pw)) is .Err(.WritesStopped)
+    assert (try s.write_some(mut pw, 100)) is .Err(.WritesStopped)
+    assert count_rows(s, mut pw, t)? == 40
+    t
+}
+
+test "a page goes to disk only after the log of its last change is safe there" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+        defer s.close()
+        let t = s.create_tree(7)?
+        put_rows(s, mut pw, t, 0, 100)?
+        faultdisk.Control.trace(true)
+        assert s.write_some(mut pw, 1)? == 1
+        assert s.wal.log.flushed() == s.wal.log.end()
+        let log_is_safe = false
+        for op in faultdisk.Control.ops() {
+            if op.path.ends_with("-wal") { log_is_safe = op.what is .Flush } else if op.what is .Write { assert log_is_safe }
+        }
+        assert log_is_safe
+        // Nothing new, so nothing to flush.
+        faultdisk.Control.trace(true)
+        assert s.write_some(mut pw, 1)? == 1
+        for op in faultdisk.Control.ops() { assert !op.path.ends_with("-wal") }
+    }
+}
+
+test "a record that doesn't fit the page it names is reported, and so is one that makes no sense" {
+    let wrong: [Redo; 7] = [
+        .Put { tree: 8, page: 0, is_new: true, key: b"k", value: .Here(b"v") }
+        .Put { tree: 7, page: 0, is_new: false, key: b"k", value: .Here(b"v") }
+        .Put { tree: 7, page: 0, is_new: true, key: crash_key(3), value: .Here(b"v") }
+        .Remove { tree: 7, page: 0, key: b"k" }
+        .Remove { tree: 7, page: 900, key: b"k" }
+        .Free { page: 900 }
+        .Free { page: 1 << 40 }
+    ]
+    for x in wrong {
+        let bytes: Vec<u8> = []
+        x.push_to(mut bytes)
+        assert reopened_with(bytes)? is .ReplayFailed { .. }
+    }
+    let nonsense: Vec<Vec<u8>> = [[0], b"nonsense that is long enough to be a record".to_vec(), [9, 1, 0, 0, 0, 0, 0, 0, 0]]
+    for bytes in nonsense { assert reopened_with(bytes)? is .LogDamaged { .. } }
+}
+
+priv fn small_store_with(record: [u8]) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+    defer s.close()
+    let t = s.create_tree(7)?
+    put_rows(s, mut pw, t, 0, 5)?
+    let _ = s.wal.log.append(record)
+    s.flush()?
+}
+
+/// What opening says after a small tree's log ends with this record.
+priv fn reopened_with(record: [u8]) -> Error fails { Error, Stop } {
+    provide { std.sys.MemFs } {
+        small_store_with(record)?
+        match try { open_store(TREE_PATH, MIN_FRAMES, 2)?.store_only().close() } { .Err(e) => e, .Ok(_) => .AlreadyExists }
+    }
+}
+
+test "opening again and again, without a checkpoint, always gives the same tree" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        for round in 0u64..6 {
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, round.to_u32())?
+            defer s.close()
+            assert count_rows(s, mut pw, t)? == round * 700
+            assert walk(s, mut pw, t)?.pages.len() == s.pages()
+            put_rows(s, mut pw, t, round * 700, round * 700 + 700)?
+            s.flush()?
+        }
+    }
+}
+
+test "the log stays small as long as checkpoints happen" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 5)?
+        defer s.close()
+        let w = Worker.new(4096, 4)
+        put_rows(s, mut pw, t, 0, 200)?
+        for i in 0u64..60_000 {
+            assert do_replace(s, mut w, mut pw, t, crash_key(i % 200), .Here(value_bytes(i, 500)))?
+            if i % 2000 == 0 { save(s, mut pw)? }
+        }
+        assert std.sys.Fs.read(log_path(TREE_PATH))?.len() <= 8 * REGION
+    }
+}
+
+priv fn OpenStore.store_only(move o: OpenStore) -> Store {
+    let writer: Option<PageWriter> = .None
+    o.take(mut writer)
+}
