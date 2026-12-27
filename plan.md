@@ -77,6 +77,3 @@ Replication, extensions, PL/pgSQL, several programs opening one file at once, an
 - History can still grow large within the time limit on a very busy database, or if someone turns the limit off. We'll show which session is holding it.
 - Blood changes almost daily and its safety checker has known gaps. Pin the version and upgrade on purpose.
 - A bug can drop every connection until Marrow is started again, or take down an app that embeds it.
-
-## Questions for you
-- The GitHub repo is private for now. When should it go public?

@@ -8,7 +8,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 - Next: S0-1.
 
 ## Questions for the user
-- The GitHub repo is private for now. When should it go public?
+None right now.
 
 ## Step 0: set up
 

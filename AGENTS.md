@@ -22,7 +22,7 @@ Report to the user in plain words: what works now, what you measured, what's nex
 - **Every storage change is tested with simulated crashes and failed flushes.** Every parser of outside bytes has a fuzz test.
 - **Measure before claiming speed.** Same machine, same script, at least two runs, stock Postgres 19 beside it.
 - **Outside sources:** Ferrogres and Postgres are references to read, not to translate line by line.
-- **Git:** commit to `main` and push after each finished task. The repo (`jtwebman/marrow`) is private: never make it public, publish a release or force-push unless the user asks. License is MIT; only take code from sources that allow that, and keep their notices.
+- **Git:** commit to `main` and push after each finished task. The repo (`jtwebman/marrow`) is **public**, so never commit secrets, personal details or anything from another private project. Don't publish a release or force-push unless the user asks. Keep `README.md` honest about what works. License is MIT; only take code from sources that allow that, and keep their notices.
 
 ## Blood
 Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of it is probably wrong. Load the `blood` skill in `.claude/skills/blood/SKILL.md` before writing any Blood, and use `blood guide [topic]` (language, ownership, effects, testing, concurrency, traps, perf, packages) and `blood map --sig std/bytes.blood` for exact signatures.

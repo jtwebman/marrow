@@ -1,13 +1,37 @@
 # Marrow
 
-An experimental database written in [Blood](https://github.com/anomalyco/blood). The goal is to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
+An experimental database written in [Blood](https://github.com/anomalyco/blood). It aims to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
 
-> **Nothing works yet.** Marrow is at the planning stage, and Blood itself is pre-alpha. Don't put data you care about in it.
+> [!WARNING]
+> **Nothing works yet.** Marrow is at the planning stage, and Blood itself is pre-alpha. Everything below is a goal, not a feature. Don't trust it with data you care about.
 
-- [plan.md](plan.md): what we're building and why
-- [BACKLOG.md](BACKLOG.md): what's done and what's next
-- [AGENTS.md](AGENTS.md): how coding agents work on it
+## The plan in short
+
+- **Runs like SQLite:** one `app.db` file plus a write-ahead log. Use it as a library, a shell or a server.
+- **Speaks Postgres:** the same protocol, SQL and types. Anything unsupported gets a clear error, never a wrong answer.
+- **ACID, always on:** "committed" means it's on disk, and no setting turns that off.
+- **Many writers at once:** only transactions changing the same row wait for each other, and a transaction can read from its own start point.
+- **No vacuum:** rows change in place. Old versions go to a history area in the same file that's cleaned up as you go. Transactions have a 10-minute limit by default to keep it small.
+- **Fast backups:** stream an exact snapshot while the database is in use, aiming for the speed of the disk.
+- **Spots trouble early:** checksums on every page, and warnings and refusals before disk or memory runs out.
+
+It isn't a port of Postgres or SQLite, and it uses its own file format. Tables and data will move over with an import command.
+
+## Where it's going
+
+1. **Speed ceiling:** time a bare Blood server against stock Postgres
+2. **Storage:** pages, B+tree, write-ahead log, recovery, transactions and backups
+3. **First SQL:** tables, keys, reads, writes and transactions
+4. **Server:** `psql`, `pgbench` and common Postgres drivers
+5. **Go/no-go:** pass every ACID test and beat stock Postgres on simple lookups, or stop and rethink
+6. **Wider SQL**, then importing from Postgres, then opening it up to testers
+
+## Read more
+
+- **[The full plan](plan.md):** the design, the guarantees, the research behind it and the risks
+- **[The backlog](BACKLOG.md):** every task, what's done and what's next
+- **[Agent guide](AGENTS.md):** Marrow is built with AI coding agents, and this is how they work on it
 
 ## License
 
-[MIT](LICENSE). The Blood agent skill in `.claude/skills/blood` is from the Blood project, also [MIT](.claude/skills/blood/LICENSE).
+[MIT](LICENSE). The Blood agent skill in `.claude/skills/blood` comes from the Blood project, also [MIT](.claude/skills/blood/LICENSE).
