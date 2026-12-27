@@ -1,0 +1,444 @@
+"""Compares pkg/expr with stock Postgres. Run it through scripts/expr-diff.sh.
+
+expr_diff.py make SEED COUNT CASES     write random queries over a few rows
+expr_diff.py ask CASES ANSWERS         answer them with stock
+expr_diff.py compare CASES STOCK OURS  report every difference
+expr_diff.py sample COUNT CASES STOCK OURS
+                                       print at most COUNT queries of each sort with stock's answers, for the repo
+"""
+import random
+import re
+import sys
+from collections import Counter
+
+from types_diff import OID, esc, lit, read, unesc, write
+
+T = [("id", "int4"), ("i2", "int2"), ("i4", "int4"), ("i8", "int8"), ("f8", "float8"), ("num", "numeric"), ("txt", "text"), ("vc", "varchar"),
+     ("b", "bool"), ("ts", "timestamp"), ("tz", "timestamptz"), ("u", "uuid"), ("nn", "int4")]
+O = [("id", "int4"), ("k", "text"), ("flag", "bool")]
+NULL = "<null>"
+ROWS = [
+    ["1", "0", "0", "0", "0", "0", "", "", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "00000000-0000-0000-0000-000000000000", "0"],
+    ["2", "1", "1", "1", "1", "1.0", "a", "a", "t", "2020-02-29 12:34:56.789", "2020-02-29 12:34:56.789+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "1"],
+    ["3"] + [NULL] * 11 + ["2"],
+    ["4", "-1", "-1", "-1", "-1.5", "-1.50", "abc", "abc", "t", "1999-12-31 23:59:59.999999", "2000-01-01 00:00:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "-1"],
+    ["5", "32767", "2147483647", "9223372036854775807", "Infinity", "NaN", "a%b_c\\d", "A%_\\", "f", "infinity", "-infinity", "ffffffff-ffff-ffff-ffff-ffffffffffff", "2147483647"],
+    ["6", "-32768", "-2147483648", "-9223372036854775808", "-Infinity", "-Infinity", "42", "42", NULL, "-infinity", "infinity", NULL, "-2147483648"],
+    ["7", "2", NULL, "2147483648", "1e308", "12345678901234567890.123456789", "héllo", "日本", "t", "294276-12-31 23:59:59", "294276-12-31 23:59:59+00", NULL, "3"],
+    ["8", NULL, "2", "32768", "0.1", "0.00", "ABC", " a ", "f", "2020-03-08 02:30:00", "2020-03-08 07:30:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12", "2"],
+    ["9", "3", "32768", NULL, "NaN", "2.5", "true", "t", NULL, NULL, "2020-01-01 10:00:00+00", NULL, "0"],
+    ["10", "7", "7", "7", "2.5", NULL, NULL, "x", "t", "2020-01-01 00:00:00", NULL, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "7"],
+]
+OTHERS = [["7", "abc", "t"]]
+SAMPLES = {
+    "bool": ["t", "f", NULL], "int2": ["0", "1", "-1", "32767", NULL], "int4": ["0", "1", "2", "-1", "2147483647", "-2147483648", NULL],
+    "int8": ["0", "1", "9223372036854775807", "2147483648", NULL], "float8": ["0", "1.5", "NaN", "1e308", NULL], "numeric": ["0", "1.0", "2.50", "NaN", NULL],
+    "text": ["", "a", "abc", "a%", "42", NULL], "varchar": ["a", "abc", NULL], "timestamp": ["2020-01-01 00:00:00", "infinity", NULL],
+    "timestamptz": ["2020-01-01 00:00:00+00", "-infinity", NULL], "uuid": ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", NULL],
+}
+LITERALS = {
+    "bool": "t f true no on 1 x".split() + ["", " yes "], "int2": "0 1 -1 32767 32768 x".split(), "int4": "0 1 2 -1 7 2147483647 2147483648 1.5 x 0x10 1_000".split(),
+    "int8": "0 1 9223372036854775807 9223372036854775808 x".split(), "float8": "0 1.5 -1 1e308 1e309 NaN inf x".split(),
+    "numeric": "0 1 1.0 -1.50 1e5 0.001 NaN Infinity x 1..2".split(), "text": ["", "a", "abc", "A%", "%b%", "a_c", "\\", "a\\", "%\\", "héllo", "h_llo", "42", "true", "1.5"],
+    "varchar": ["", "a", "abc", "abcdef", "abc   ", "abcde   "], "timestamp": ["2020-01-01", "2020-02-30", "infinity", "2020-02-29 12:34:56.789", "epoch", "x", "294276-12-31 23:59:59"],
+    "timestamptz": ["2020-01-01", "2020-01-01 10:00+00", "-infinity", "2020-13-01", "epoch", "x", "4714-11-24 00:00:00+00 BC"],
+    "uuid": ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "x"],
+}
+NAMES = dict(bool=["bool", "boolean"], int2=["int2", "smallint"], int4=["int", "int4", "integer"], int8=["bigint", "int8"], float8=["float8", "double precision", "float"],
+             numeric=["numeric", "numeric(5,2)", "numeric(3)", "decimal(38,10)", "numeric(4,-2)"], text=["text"], varchar=["varchar", "varchar(3)", "varchar(5)", "character varying"],
+             timestamp=["timestamp", "timestamp(0)", "timestamp(3)", "timestamp without time zone"], timestamptz=["timestamptz", "timestamptz(0)", "timestamp with time zone"], uuid=["uuid"])
+TYPES = list(NAMES)
+WHOLE = ["int2", "int4", "int8"]
+NUMBERS = WHOLE + ["numeric", "float8"]
+TIMES = ["timestamp", "timestamptz"]
+TEXTS = ["text", "varchar"]
+KINDS = ["double precision", "timestamp with(?:out)? time zone", "character varying", "integer", "bigint", "smallint", "numeric", "text", "boolean", "uuid", "unknown"]
+COMPARE = ["=", "<>", "!=", "<", "<=", ">", ">="]
+
+
+class Maker:
+    def __init__(self, r, columns, params=0, aggregates=False):
+        self.r, self.columns, self.params, self.aggregates = r, columns, params, aggregates
+        self.wrong = r.choice([0, 0, 0.02, 0.1])
+
+    def chance(self, p):
+        return self.r.random() < p
+
+    def near(self, t):
+        """A type that often goes with t."""
+        group = NUMBERS if t in NUMBERS else TIMES if t in TIMES else TEXTS if t in TEXTS else [t]
+        return self.r.choice(TYPES) if self.chance(self.wrong) else self.r.choice(group)
+
+    def column(self, t):
+        r = self.r
+        fits = [n for n, of in self.columns if of == t]
+        if self.chance(self.wrong / 4):
+            return r.choice(["nope", "t.nope", "x.id", "public.t.id", "r3.t.id", "nowhere.t.id", "txtt", "I4", '"I4"', "nmu", "o.id", "ctid", "t", "t.t", "a.b.c.d", "pg_catalog.t.id"])
+        return r.choice(fits) if fits else self.literal(t)
+
+    def literal(self, t):
+        r = self.r
+        k = r.random()
+        if k < 0.12:
+            return "null"
+        if t == "bool" and k < 0.6:
+            return r.choice(["true", "false"])
+        if t == "int4" and k < 0.75:
+            return r.choice(["0", "1", "2", "-1", "7", "1000", "2147483647", "-2147483648", "32768"])
+        if t == "int8" and k < 0.6:
+            return r.choice(["2147483648", "9223372036854775807", "-9223372036854775808", "3000000000"])
+        if t in ("numeric", "float8") and k < 0.6:
+            return r.choice(["1.0", "0.5", "2.50", "1e10", "9223372036854775808", "0.0", "-1.5", ".1", "1e-20", "123456789.987654321"])
+        word = lit(r.choice(LITERALS[t]) if self.chance(0.15 + self.wrong) else r.choice(LITERALS[t][:-2] if t != "text" else LITERALS[t]))
+        if k < 0.85:
+            return word
+        if k < 0.9 and t in ("int4", "bool", "text", "numeric"):
+            return "%s %s" % (r.choice([n for n in NAMES[t] if "(" not in n]), word)
+        return "%s::%s" % (word, r.choice(NAMES[t]))
+
+    def leaf(self, t):
+        if self.params and self.chance(0.5):
+            return "$%d" % self.r.randint(1, self.params) + (("::" + self.r.choice(NAMES[t])) if self.chance(0.1) else "")
+        return self.column(t) if self.chance(0.65) else self.literal(t)
+
+    def wrap(self, s):
+        return s if re.fullmatch(r"[\w.$]+|'[^']*'|\([^()]*\)", s) else "(%s)" % s
+
+    def make(self, t, depth):
+        r = self.r
+        if self.chance(self.wrong):
+            t = r.choice(TYPES)
+        if depth <= 0 or self.chance(0.15):
+            return self.leaf(t)
+        if self.aggregates and self.chance(0.2):
+            return self.aggregate(t, depth - 1)
+        sub = lambda of=t: self.wrap(self.make(of, depth - 1))
+        k = r.random()
+        if k < 0.07:
+            return "case %s%s end" % (" ".join("when %s then %s" % (self.make("bool", depth - 1), self.make(self.near(t), depth - 1)) for _ in range(r.randint(1, 3))),
+                                      " else " + self.make(self.near(t), depth - 1) if self.chance(0.7) else "")
+        if k < 0.12:
+            of = r.choice(TYPES)
+            return "case %s %s%s end" % (self.make(of, depth - 1), " ".join("when %s then %s" % (self.make(self.near(of), depth - 1), self.make(self.near(t), depth - 1)) for _ in range(r.randint(1, 3))),
+                                         " else " + self.make(self.near(t), depth - 1) if self.chance(0.7) else "")
+        if k < 0.17:
+            return "coalesce(%s)" % ", ".join(self.make(self.near(t), depth - 1) for _ in range(r.randint(1, 3)))
+        if k < 0.2:
+            return "%s(%s)" % (r.choice(["greatest", "least"]), ", ".join(self.make(self.near(t), depth - 1) for _ in range(r.randint(1, 3))))
+        if k < 0.23:
+            return "nullif(%s, %s)" % (self.make(t, depth - 1), self.make(self.near(t), depth - 1))
+        if k < 0.3:
+            of = r.choice(NUMBERS if t in NUMBERS else TYPES if t in TEXTS else TIMES + TEXTS if t in TIMES else TEXTS + ["int4"] if t == "bool" else TEXTS) if self.chance(0.9) else r.choice(TYPES)
+            name = r.choice(NAMES[t])
+            if self.chance(self.wrong / 4):
+                name = r.choice(["foo", "public.int4", "int4(3)", "nowhere.foo", "numeric(0)", "numeric(1,2000)", "varchar(0)", "date", "pg_catalog.int4", "timestamp(9)", "numeric(a)", "text[]", "oid", "foo[]"])
+            return "cast(%s as %s)" % (self.make(of, depth - 1), name) if self.chance(0.5) else "%s::%s" % (sub(of), name)
+        if self.chance(self.wrong / 4):
+            return r.choice(["foo(%s)", "count(%s)", "lower(%s)", "max(%s)", "abs(%s)", "now(%s)", "int4(%s)", "%s between 1 and 2", "row(%s)", "array[%s]", "@ %s", "sum(distinct %s)", "nowhere.f(%s)",
+                             "%s collate \"C\"", "%s operator(pg_catalog.+) 1", "%s operator(public.+) 1", "%s operator(nowhere.+) 1", "%s ^ 2", "%s ~ 'a'", "~ %s", "%s similar to 'a'", "(%s).x", "%s[1]",
+                             "%s = any (array[1])", "%s in (select 1)", "%s && 1", "now(*)", "count()", "count(*)", "coalesce(default, %s)"]).replace("%s", sub())
+        if t == "bool":
+            return self.condition(depth, sub)
+        if t in NUMBERS:
+            if self.chance(0.12):
+                return r.choice("+-") + " " + sub()
+            return "%s %s %s" % (sub(self.near(t)), r.choice("++--**//%"), sub(self.near(t)))
+        if t in TEXTS:
+            a, b = (t, r.choice(TYPES)) if self.chance(0.4) else ("text", "text")
+            if self.chance(0.5):
+                a, b = b, a
+            return "%s || %s" % (sub(a), sub(b))
+        if t == "timestamptz" and self.chance(0.1):
+            return r.choice(["least(now(), '2001-01-01')", "nullif(now(), current_timestamp)", "least(current_timestamp(0), '2001-01-01')", "least(transaction_timestamp(), localtimestamp, '1999-01-01 00:00')"])
+        return self.leaf(t)
+
+    def condition(self, depth, sub):
+        r = self.r
+        maybe = lambda: "not " if self.chance(0.35) else ""
+        k = r.random()
+        if k < 0.22:
+            op = r.choice([" and ", " or "])
+            return op.join(sub() for _ in range(r.randint(2, 4)))
+        if k < 0.3:
+            return "not " + sub()
+        if k < 0.36:
+            return "%s is %s%s" % (sub(), maybe(), r.choice(["true", "false", "unknown"]))
+        of = r.choice(TYPES)
+        if k < 0.44:
+            return "%s is %snull" % (sub(of), maybe())
+        if k < 0.5:
+            return "%s is %sdistinct from %s" % (sub(of), maybe(), sub(self.near(of)))
+        if k < 0.6:
+            n = r.choice([1, 2, 3, 4, 8, 9, 12]) if self.chance(0.5) else r.randint(1, 3)
+            return "%s %sin (%s)" % (sub(of), maybe(), ", ".join(self.leaf(self.near(of)) if n > 3 or self.chance(0.6) else sub(self.near(of)) for _ in range(n)))
+        if k < 0.7:
+            return "%s %sbetween %s%s and %s" % (sub(of), maybe(), r.choice(["", "", "symmetric "]), sub(self.near(of)), sub(self.near(of)))
+        if k < 0.78:
+            tail = " escape " + r.choice(["'\\'", "''", "'x'", "'%'", "'ab'", "'é'", "null", sub("text")]) if self.chance(0.3) else ""
+            return "%s %s%s %s%s" % (sub(self.near("text")), maybe(), r.choice(["like", "ilike"]), sub("text"), tail)
+        return "%s %s %s" % (sub(of), r.choice(COMPARE), sub(self.near(of)))
+
+    def aggregate(self, t, depth):
+        r = self.r
+        self.aggregates = self.chance(self.wrong / 2)
+        k = r.random()
+        tail = " filter (where %s)" % self.make("bool", depth) if self.chance(0.2) else ""
+        if t in ("int4", "int8") and k < 0.4:
+            s = r.choice(["count(*)", "count(%s)" % self.make(r.choice(TYPES), depth)])
+        elif t in NUMBERS and k < 0.8:
+            s = "%s(%s)" % (r.choice(["sum", "avg"]), self.make(r.choice(NUMBERS), depth))
+        else:
+            s = "%s(%s)" % (r.choice(["min", "max"]), self.make(t, depth))
+        self.aggregates = True
+        return s + tail
+
+
+def mangled(r, query):
+    """The query with a word of its expression taken out, doubled, or swapped for another."""
+    m = re.match(r"(select id from t where |select |values )(.*?)( from t.*)?$", query, re.S)
+    if not m:
+        return query
+    before, query, after = m[1], m[2], m[3] or ""
+    words = re.findall(r"'[^']*'|[\w.$]+|::|[^\w\s]+|\s+", query)
+    for _ in range(r.randint(1, 2)):
+        i, j = r.randrange(len(words)), r.randrange(len(words))
+        words[i] = r.choice(["", words[i] + " " + words[i], words[j]])
+    return before + "".join(words) + after
+
+
+def make(seed, count):
+    r = random.Random(seed)
+    out = []
+    ask = lambda *a: out.append("\t".join([a[0]] + [esc(str(x)) for x in a[1:]]))
+    for row in ROWS:
+        ask("row", "t", *row)
+    for row in OTHERS:
+        ask("row", "o", *row)
+    for t, values in SAMPLES.items():
+        ask("sample", t, *values)
+    for i in range(count):
+        if i % 400 == 0:
+            ask("zone", r.choice(["UTC", "UTC", "EST5EDT4,M3.2.0,M11.1.0", "<+0530>-5:30"]))
+        row = r.randrange(len(ROWS))
+        depth = r.choice([1, 1, 2, 2, 3, 4])
+        k = r.random()
+        t = r.choice(TYPES + ["bool"] * 6)
+        if k < 0.35:
+            ask("q", row, "select %s from t" % Maker(r, T).make(t, depth))
+        elif k < 0.52:
+            m = Maker(r, T)
+            conditions = r.choice([" and ", " and ", " or "]).join(m.wrap(m.make("bool", depth - 1)) for _ in range(r.choice([1, 2, 3])))
+            ask("q", "all", "select id from t where %s" % conditions)
+        elif k < 0.7:
+            n = r.randint(1, 3)
+            m = Maker(r, T, n)
+            types = ["%s %d" % (r.choice(["-", "-", "-", r.choice(TYPES)]), r.randrange(60)) for _ in range(n)]
+            if r.random() < 0.6:
+                ask("q", row, "select %s from t" % ", ".join(m.make(r.choice(TYPES), depth) for _ in range(r.randint(1, 2))), *types)
+            else:
+                ask("q", "all", "select id from t where %s" % m.make("bool", depth), *types)
+        elif k < 0.82:
+            m = Maker(r, T, 0, True)
+            having = " having " + m.make("bool", depth) if r.random() < 0.15 else ""
+            ask("q", r.choice(["all", "none", row, row]), "select %s from t%s" % (", ".join(m.make(r.choice(NUMBERS + TYPES), depth) for _ in range(r.randint(1, 2))), having))
+        elif k < 0.9:
+            c, of = r.choice(T[1:-1])
+            m = Maker(r, T)
+            ask("q", row, "update t set %s = %s returning %s" % (c, m.make(of if r.random() < 0.6 else r.choice(TYPES), depth), c))
+        elif k < 0.92:
+            m = Maker(r, [])
+            tail = " limit %s" % m.make(r.choice(["int8", "int4", "int2", "text"]), depth - 1)
+            if r.random() < 0.4:
+                tail = " offset %s%s" % (m.make("int8", depth - 1), tail)
+            ask("q", "all", "select id from t" + tail)
+        elif k < 0.94:
+            m = Maker(r, [("x." + n, of) for n, of in T] + [("o." + n, of) for n, of in O] + T[1:-1] + O[1:] + [("t.id", "int4"), ("id", "int4")])
+            ask("q", row, "select %s from t%s, o" % (m.make(t, depth), r.choice([" x", " x", "", " as txt"])))
+        elif k < 0.96:
+            m = Maker(r, [])
+            of = r.choice(TYPES)
+            ask("q", "none", "values %s" % ", ".join("(%s)" % m.make(m.near(of), depth - 1) for _ in range(r.randint(1, 4))))
+        elif k < 0.98:
+            of = r.choice(TYPES)
+            name = r.choice(NAMES[of])
+            ask("q", "none", "create table x (a int, d %s default %s)" % (name, "(%s)" % Maker(r, [("a", "int4")] if r.random() < 0.1 else []).make(of, depth)))
+        else:
+            columns = r.sample(T, 5)
+            m = Maker(r, columns)
+            ask("q", "none", "create table x (%s, check (%s))" % (", ".join("%s %s" % c for c in columns), m.make("bool", depth)))
+    for i, q in enumerate(out):
+        if q.startswith("q\t") and "$" not in q and r.random() < 0.04:
+            f = q.split("\t")
+            out[i] = "\t".join([f[0], f[1], esc(mangled(r, unesc(f[2])))])
+    # Every row's table is in a schema of its own.
+    return [re.sub(r"\br3\.t\b", "r%s.t" % q.split("\t")[1], q) for q in out]
+
+
+class Stock:
+    def __init__(self):
+        import psycopg
+        self.pq = psycopg.pq
+        self.conn = self.pq.PGconn.connect(b"host=127.0.0.1 user=postgres dbname=postgres client_encoding=UTF8")
+        assert self.conn.status == self.pq.ConnStatus.OK, self.conn.error_message
+        self.conn.notice_handler = None
+        self.tables = {"all": [], "none": []}
+        self.names = {str(v): k for k, v in OID.items()}
+        self.must("set plan_cache_mode = force_generic_plan")
+        self.must("set timezone = 'UTC'")
+        self.samples = {}
+        self.schema = None
+
+    def must(self, sql):
+        r = self.conn.exec_(sql.encode())
+        if r.status not in (self.pq.ExecStatus.TUPLES_OK, self.pq.ExecStatus.COMMAND_OK):
+            raise SystemExit("%s: %s" % (sql, r.error_message))
+        return r
+
+    def failed(self, r):
+        if r.status in (self.pq.ExecStatus.TUPLES_OK, self.pq.ExecStatus.COMMAND_OK):
+            return None
+        D = self.pq.DiagnosticField
+        get = lambda f: (r.error_field(f) or b"").decode("utf8", "replace")
+        return "err\t" + "\t".join(esc(get(x)) for x in (D.SQLSTATE, D.MESSAGE_PRIMARY, D.MESSAGE_DETAIL, D.MESSAGE_HINT)) + "\t" + (get(D.STATEMENT_POSITION) or "0")
+
+    def fill(self):
+        """Every row in a schema of its own, and all of them together."""
+        rows, self.rows = self.rows, None
+        columns = lambda cs: ", ".join("%s %s%s" % (n, "varchar(5)" if n == "vc" else of, " not null" if n == "nn" or n == "id" and cs is T else "") for n, of in cs)
+        values = lambda row: "(%s)" % ", ".join("null" if v == NULL else lit(v) for v in row)
+        for name, some in [("all", rows["t"]), ("none", [])] + [(str(i), [row]) for i, row in enumerate(rows["t"])]:
+            self.must('drop schema if exists "r%s" cascade' % name)
+            self.must('create schema "r%s"' % name)
+            for table, cs, given in (("t", T, some), ("o", O, rows["o"])):
+                self.must('create table "r%s".%s (%s)' % (name, table, columns(cs)))
+                if given:
+                    self.must('insert into "r%s".%s values %s' % (name, table, ", ".join(map(values, given))))
+        self.must("analyze")
+
+    rows = {"t": [], "o": []}
+
+    def answer(self, q):
+        f = [unesc(x) for x in q.split("\t")]
+        if f[0] == "row":
+            self.rows[f[1]].append(f[2:])
+            return "ok"
+        if f[0] == "sample":
+            self.samples[f[1]] = f[2:]
+            return "ok"
+        if f[0] == "zone":
+            self.must("set timezone = " + lit(f[1]))
+            return "ok"
+        if self.rows:
+            zone = self.must("show timezone").get_value(0, 0).decode()
+            self.must("set timezone = 'UTC'")
+            self.fill()
+            self.must("set timezone = " + lit(zone))
+        if self.schema != f[1]:
+            self.schema = f[1]
+            self.must('set search_path = "r%s"' % f[1])
+        writes = not f[2].startswith(("select", "values"))
+        if writes:
+            self.must("begin")
+        try:
+            return self.query(f[2], f[3:])
+        finally:
+            if writes:
+                self.must("rollback")
+
+    def query(self, sql, params):
+        given, params = params, ""
+        if given:
+            oids = [0 if p.startswith("-") else OID[p.split(" ")[0]] for p in given]
+            r = self.conn.prepare(b"", sql.encode(), oids)
+            if self.failed(r):
+                return self.failed(r)
+            r = self.conn.describe_prepared(b"")
+            types = [self.names.get(str(r.param_type(i)), "?") for i in range(r.nparams)]
+            some = lambda t, i: self.samples[t][i % len(self.samples[t])] if t != "?" else NULL
+            values = [some(t, int(p.split(" ")[1])) for t, p in zip(types, given)]
+            r = self.conn.exec_prepared(b"", [None if v == NULL else v.encode() for v in values])
+            params = ",".join(types)
+        else:
+            r = self.conn.exec_(sql.encode())
+        if self.failed(r):
+            return self.failed(r)
+        if sql.startswith("create"):
+            if " default " not in sql:
+                return "ok"
+            r = self.conn.exec_(b"insert into x default values returning d")
+            if self.failed(r):
+                return self.failed(r)
+            return "ok\t" + self.value(r, 0, 0)
+        out = ["ok", params] + ["%s/%d" % (self.names.get(str(r.ftype(i)), "?"), r.fmod(i)) for i in range(r.nfields)]
+        out += [self.value(r, i, j) for i in range(r.ntuples) for j in range(r.nfields)]
+        return "\t".join(out)
+
+    def value(self, r, i, j):
+        v = r.get_value(i, j)
+        return NULL if v is None else esc(v.decode())
+
+
+def compare(cases, stock, ours):
+    assert len(cases) == len(stock) == len(ours), (len(cases), len(stock), len(ours))
+    seen, bad, reasons = Counter(), [], Counter()
+    zone = ""
+    for q, s, o in zip(cases, stock, ours):
+        f = q.split("\t")
+        if f[0] == "zone":
+            zone = f[1]
+        if f[0] != "q":
+            continue
+        kind = s.split("\t")[1] if s.startswith("err") else "ok"
+        if o.startswith("err\t0A000\t") and "not supported yet" in o:
+            seen["refused"] += 1
+            reasons[re.sub(r"\S* (.) \S*$", r"\1", o.split("\t")[2])[:60]] += 1
+        else:
+            seen[kind] += 1
+            if s != o:
+                bad.append("%s\n  zone  %s\n  stock %s\n  ours  %s" % (q[:900], zone, s[:500], o[:500]))
+    for b in sorted(bad, key=len)[:40]:
+        print(b)
+    print("compared: %s" % ", ".join("%s %d" % x for x in seen.most_common()))
+    print("refused as unsupported: %s" % "; ".join("%s (%d)" % x for x in reasons.most_common(40)))
+    print("differences: %d" % len(bad))
+    return len(bad)
+
+
+def sample(count, cases, stock, ours):
+    taken, out, zone = Counter(), [], None
+    kinds = {n: {"int2": "int4", "int8": "int4", "varchar": "text"}.get(t, t) for n, t in T + O}
+    for q, s, o in zip(cases, stock, ours):
+        f = q.split("\t")
+        if f[0] == "zone":
+            zone = (q, s)
+            continue
+        if f[0] != "q":
+            out += [q, s]
+            continue
+        a = s.split("\t")
+        words = [kinds.get(w, w) for w in re.findall(r"[a-z]\w*|[^\w\s'().,]+", f[2])]
+        # Keeps what shows something new: a kind of mistake, or two words next to each other.
+        mistake = re.sub("|".join(KINDS), "T", re.sub(r'"[^"]*"', "X", " ".join(a[1:4])))
+        new = list(zip(words, words[1:])) if a[0] == "ok" else [(mistake, n) for n in range(5)]
+        if s != o or len(q) + len(s) > 400 or all(taken[n] >= count for n in new):
+            continue
+        for n in new if a[0] == "ok" else [n for n in new if taken[n] < count][:1]:
+            taken[n] += 1
+        if zone:
+            out += zone
+            zone = None
+        out += [q, s]
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    command, *args = sys.argv[1:]
+    if command == "make":
+        write(args[2], make(int(args[0]), int(args[1])))
+    elif command == "ask":
+        s = Stock()
+        write(args[1], [s.answer(q) for q in read(args[0])])
+    elif command == "compare":
+        sys.exit(1 if compare(*map(read, args)) else 0)
+    elif command == "sample":
+        sample(int(args[0]), *map(read, args[1:]))

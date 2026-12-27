@@ -1,0 +1,177 @@
+namespace expr
+
+/// A column as far as an expression cares. `typmod` is what its type has in parentheses, or `types.NO_TYPMOD`.
+pub struct Column {
+    pub name: str
+    pub of: types.Type
+    pub typmod: i32 = -1
+    pub not_null: bool = false
+}
+
+/// A table whose columns can be named.
+pub struct Table {
+    pub schema: str = "public"
+    pub name: str
+    /// Hides the table's own name.
+    pub alias: Option<str> = .None
+    pub columns: Vec<Column>
+    /// Its columns can't be used here, but errors tell about them: the table of an INSERT, in its VALUES.
+    pub hidden: bool = false
+}
+
+pub struct Scope { pub tables: Vec<Table> = [] }
+
+/// A column: its table's place in the scope, and its own in the table.
+@derive(Copy, Eq, Show)
+pub struct Place { pub table: u32, pub column: u32 }
+
+priv fn table_name(t: Table) -> str { if t.alias is .Some(a) { a.clone() } else { t.name.clone() } }
+
+priv fn column_at(s: Scope, p: Place) -> view Column {
+    let tables: [Table] = s.tables
+    let columns: [Column] = tables[p.table].columns
+    columns[p.column]
+}
+
+/// Finds an unqualified name among every table's columns.
+priv fn find_column(s: Scope, name: str) -> Option<Place> fails { Error } {
+    let found: Option<Place> = .None
+    for i in 0..s.tables.len() {
+        if s.tables[i].hidden { continue }
+        if column_named(s.tables[i], name)? is .Some(column) {
+            if found is .Some(_) { fail ambiguous(name) }
+            found = .Some(Place { table: i.to_u32(), column })
+        }
+    }
+    found
+}
+
+/// The table a name before a dot means. `schema` is "" when there's none, and an alias has no schema.
+priv fn find_table(s: Scope, schema: str, name: str) -> Option<u64> {
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        if t.hidden { continue }
+        let same = if schema.is_empty() { table_name(t) == name } else { t.alias.is_none() && t.name == name && t.schema == schema }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+priv fn column_named(t: Table, name: str) -> Option<u32> fails { Error } {
+    let found: Option<u32> = .None
+    for i in 0..t.columns.len() {
+        if t.columns[i].name != name { continue }
+        if found is .Some(_) { fail ambiguous(name) }
+        found = .Some(i.to_u32())
+    }
+    found
+}
+
+priv fn ambiguous(name: str) -> Error { broken("42702", "column reference \"$name\" is ambiguous", 0) }
+
+/// Postgres names what its row has besides the columns, and we don't keep any of it.
+priv fn is_system_column(name: str) -> bool {
+    for n in ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"] { if n == name { return true } }
+    false
+}
+
+// ---- hints ----
+
+priv const MOST_EDITS: u64 = 3
+
+priv fn wrong_table(name: str) -> Error { broken("42P01", "invalid reference to FROM-clause entry for table \"$name\"", 0) }
+
+/// The error for a table that isn't there, with the alias it goes by if that's the reason.
+priv fn no_table(s: Scope, schema: str, name: str) -> Error {
+    for t in s.tables {
+        let same_name = table_name(t) == name
+        if !same_name && !(t.name == name && (schema.is_empty() || t.schema == schema)) { continue }
+        if !same_name && !t.hidden {
+            return hinted(wrong_table(name), "Perhaps you meant to reference the table alias \"${table_name(t)}\".")
+        }
+        return detailed(wrong_table(name), "There is an entry for table \"$name\", but it cannot be referenced from this part of the query.")
+    }
+    broken("42P01", "missing FROM-clause entry for table \"$name\"", 0)
+}
+
+/// The error for a column that isn't there, with Postgres's guess at what was meant.
+priv fn no_column(s: Scope, table: Option<str>, name: str) -> Error {
+    let shown = if table is .Some(t) { "$t.$name" } else { "\"$name\"" }
+    let e = broken("42703", "column $shown does not exist", 0)
+    let near = Near { distance: MOST_EDITS + 1 }
+    let exact: Vec<u64> = []
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        let far = if table is .Some(want) { edits(want, table_name(t), MOST_EDITS + 1) } else { 0 }
+        for c in 0..t.columns.len() {
+            if far == 0 && t.columns[c].name == name { exact.push(i) }
+            near.consider(t.columns[c].name, name, far, Place { table: i.to_u32(), column: c.to_u32() })
+        }
+    }
+    if exact.len() > 1 {
+        let told = detailed(move e, "There are columns named \"$name\", but they are in tables that cannot be referenced from this part of the query.")
+        return if table is .None { hinted(move told, "Try using a table-qualified name.") } else { told }
+    }
+    if exact.len() == 1 {
+        return detailed(move e, "There is a column named \"$name\" in table \"${table_name(s.tables[exact[0]])}\", but it cannot be referenced from this part of the query.")
+    }
+    let .Some(first) = near.first else { return e }
+    let hint = "Perhaps you meant to reference the column \"${qualified_name(s, first)}\""
+    if near.second is .Some(second) { hint.push(" or the column \"${qualified_name(s, second)}\"") }
+    hint.push(".")
+    hinted(move e, hint)
+}
+
+priv fn qualified_name(s: Scope, p: Place) -> str { "${table_name(s.tables[p.table])}.${column_at(s, p).name}" }
+
+/// The nearest names so far: one, or two as near as each other. Three or more are no help.
+priv struct Near { distance: u64, first: Option<Place> = .None, second: Option<Place> = .None }
+
+/// `far` is how far off the table's name already is.
+priv fn Near.consider(mut n: Near, actual: str, wanted: str, far: u64, place: Place) {
+    if far > n.distance { return }
+    let d = edits(actual, wanted, n.distance + 1 - far)
+    if d > wanted.len() / 2 { return }
+    d += far
+    if d < n.distance {
+        n.distance = d
+        n.first = .Some(place)
+        n.second = .None
+    } else if d == n.distance {
+        if n.second is .Some(_) {
+            n.first = .None
+            n.second = .None
+            n.distance = d - 1
+        } else if n.first is .Some(_) {
+            n.second = .Some(place)
+        } else if d <= MOST_EDITS {
+            n.first = .Some(place)
+        }
+    }
+}
+
+/// How many characters to add, drop or change to get from one name to the other, or `most + 1` when it's more.
+priv fn edits(a: str, b: str, most: u64) -> u64 {
+    let x = characters(a)
+    let y = characters(b)
+    let gap = if x.len() > y.len() { x.len() - y.len() } else { y.len() - x.len() }
+    if gap > most { return most + 1 }
+    let row: Vec<u64> = []
+    for j in 0..=y.len() { row.push(j) }
+    for i in 0..x.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let changed = corner + if x[i] == y[j] { 0 } else { 1 }
+            corner = row[j + 1]
+            row[j + 1] = std.num.min(changed, std.num.min(corner, row[j]) + 1)
+        }
+    }
+    std.num.min(row[y.len()], most + 1)
+}
+
+priv fn characters(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in s.chars() { out.push(c) }
+    out
+}

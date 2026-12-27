@@ -1,0 +1,460 @@
+/// Small checks that don't need stock's answers. `apps/expr_diff` has those.
+namespace expr
+
+fn test_env() -> types.Env { types.Env.new(0, types.Zone.utc()) }
+
+fn test_scope() -> Scope {
+    Scope { tables: [Table { name: "t", columns: [
+        Column { name: "id", of: .Int4, not_null: true }, Column { name: "a", of: .Int4 }, Column { name: "b", of: .Int4 }, Column { name: "big", of: .Int8 }
+        Column { name: "small", of: .Int2 }, Column { name: "s", of: .Text }, Column { name: "v", of: .Varchar, typmod: 9 }, Column { name: "ok", of: .Bool }
+        Column { name: "n", of: .Numeric }, Column { name: "at", of: .Timestamp }, Column { name: "seen", of: .Timestamptz }
+    ] }] }
+}
+
+fn test_row() -> Vec<types.Value> {
+    [.Int4(1), .Int4(2), .Null, .Int8(4), .Int2(5), .Text("abc"), .Text("xyz"), .Bool(true), types.Value.parse(.Numeric, "1.50", -1, test_env()) ?? .Null, .Timestamp(0), .Timestamptz(0)]
+}
+
+/// Something bound, with what it takes to run it.
+struct Ready { tree: Tree, bound: Bound }
+
+fn first_target(ast: sql.Ast) -> sql.Id<sql.Expr> {
+    if ast.stmt(ast.statements[0].stmt) is .Select { select } && ast.select(select).body is .Query { targets, .. } { return ast.target(ast.item(targets, 0)).expr }
+    sql.Id { at: 0 }
+}
+
+fn parsed(expr: str) -> sql.Ast fails { Error } {
+    try { sql.parse("select $expr")? } catch { sql.Error { message, position, .. } => fail broken("42601", message, position) }
+}
+
+fn ready(expr: str, part: Part, params: Params) -> Ready fails { Error } {
+    let ast = parsed(expr)?
+    let scope = test_scope()
+    let env = test_env()
+    let b = Binder.new(ast, scope, params, env)
+    let bound = if part is .Where { b.condition(first_target(ast), part)? } else { b.settle(b.value(first_target(ast), part)?)? }
+    Ready { bound, tree: b.finish()? }
+}
+
+fn loaded(row: Vec<types.Value>, input: Input, mut into: types.Value) -> bool {
+    into = match input { .Column(p) => row[p.column].clone(), .Aggregate(_) => .Null }
+    true
+}
+
+fn worked_out(expr: str, params: [types.Value]) -> types.Value fails { Error } {
+    let r = ready(expr, .Target, Params.of([]))?
+    let p = r.tree.compile(r.bound, .Value)?
+    let m = Machine.new(p, params)
+    let row = test_row()
+    let missing = m.run(p, test_env()) { input, mut into => loaded(row, input, mut into) }?
+    assert missing is .None
+    m.value(p)
+}
+
+/// The value's text, or the error's SQLSTATE and message.
+fn answer(expr: str, params: [types.Value] = []) -> str {
+    let v = try { worked_out(expr, params)? } catch { Error { code, message, .. } => { return "$code $message" } }
+    if v.is_null() { "null" } else { v.to_text(test_env()) }
+}
+
+fn same(expr: str, want: str) needs { std.test.Asserts } { std.test.assert_eq(expr, answer(expr), want) }
+
+test "numbers take the type both sides have in common" {
+    same("a + 1", "3")
+    same("a + big", "6")
+    same("big / a", "2")
+    same("n * 2", "3.00")
+    same("small + 1.5", "6.5")
+    same("a + b", "null")
+    same("2147483647 + 1", "22003 integer out of range")
+    same("a / 0", "22012 division by zero")
+    same("- - a", "2")
+    same("a % 0", "22012 division by zero")
+    same("5 % -1", "0")
+    same("(-2147483648) / (-1)", "22003 integer out of range")
+    same("small * small", "25")
+    same("small * 32767::int2", "22003 smallint out of range")
+}
+
+test "null takes part in AND and OR as an unknown" {
+    same("null and false", "f")
+    same("null and true", "null")
+    same("null or true", "t")
+    same("b = 1 or ok", "t")
+    same("b = 1 and ok", "null")
+    same("b = 1 and not ok", "f")
+    same("ok and b = 1", "null")
+    same("not ok or b = 1", "null")
+    same("not (b = 1)", "null")
+}
+
+test "what isn't needed isn't worked out" {
+    same("ok or 1/(a - 2) = 1", "t")
+    same("not ok and 1/(a - 2) = 1", "f")
+    same("case when ok then 1 else 1/(a - 2) end", "1")
+    same("coalesce(a, 1/(a - 2))", "2")
+    same("a between 5 and 1/(a - 2)", "f")
+    same("a not between 5 and 1/(a - 2)", "t")
+    same("case a when 2 then 'two' when 1/(a - 2) then 'never' end", "two")
+}
+
+test "constants are worked out before any row is read" {
+    same("ok or 1/0 = 1", "22012 division by zero")
+    same("true or 1/0 = 1", "t")
+    same("coalesce(id, 1/0)", "1")
+    same("coalesce(a, 1/0)", "22012 division by zero")
+    same("case when false then 1/0 else a end", "2")
+    same("id is null and 1/0 = 1", "f")
+}
+
+test "a value used twice is worked out once" {
+    let r = ready("(a + big) between symmetric 1 and 9", .Target, Params.none())?
+    let p = r.tree.compile(r.bound, .Value)?
+    let sums: u64 = 0
+    for s in p.steps { if s is .ArithWhole { .. } { sums += 1 } }
+    assert sums == 1
+    same("(a + big) between symmetric 9 and 1", "t")
+    same("(a + big) not between symmetric 9 and 1", "f")
+    same("(a + big) between symmetric null and 1", "null")
+    same("(a + big) between symmetric null and 7", "null")
+    same("case a + big when 5 then 'five' when 6 then 'six' else 'more' end", "six")
+}
+
+test "a column is asked for once, and only when it's needed" {
+    let r = ready("ok or a = 1 or a = 2 or b = 3", .Target, Params.none())?
+    let p = r.tree.compile(r.bound, .Value)?
+    let row = test_row()
+    let loads: u64 = 0
+    let m = Machine.new(p, [])
+    let _ = m.run(p, test_env()) { input, mut into => {
+        loads += 1
+        loaded(row, input, mut into)
+    } }?
+    assert loads == 1
+    row[7] = .Bool(false)
+    row[1] = .Int4(3)
+    loads = 0
+    let _ = m.run(p, test_env()) { input, mut into => {
+        loads += 1
+        loaded(row, input, mut into)
+    } }?
+    assert loads == 3 && m.value(p).is_null()
+    assert p.inputs().len() == 3
+}
+
+test "a caller can hand values over later" {
+    let r = ready("s || v || s", .Target, Params.none())?
+    let p = r.tree.compile(r.bound, .Value)?
+    let m = Machine.new(p, [])
+    for word in ["a", "b"] {
+        let asked: u64 = 0
+        loop {
+            let missing = m.run(p, test_env()) { _, _ => false }?
+            let .Some(input) = missing else { break }
+            assert input is .Column(Place { column, .. }) && column == 5 + asked.to_u32()
+            asked += 1
+            m.give(p, .Text(word.clone()))
+        }
+        assert asked == 2
+        std.test.assert_eq("joined", m.value(p).to_text(test_env()), "$word$word$word")
+    }
+}
+
+test "an error leaves the machine ready for the next row" {
+    let r = ready("a + 2147483645", .Target, Params.none())?
+    let p = r.tree.compile(r.bound, .Value)?
+    let m = Machine.new(p, [])
+    let row = test_row()
+    let tries: Vec<(i32, bool)> = [(3, false), (2, true)]
+    for (a, want) in tries {
+        row[1] = .Int4(a)
+        let fine = true
+        let _ = m.run(p, test_env()) { input, mut into => loaded(row, input, mut into) } catch { Error { .. } => {
+            fine = false
+            .None
+        } }
+        assert fine == want
+    }
+    assert m.value(p) is .Int4(2147483647)
+}
+
+test "patterns" {
+    let yes: [(str, str)] = [("", ""), ("a", "a"), ("a", "_"), ("é", "_"), ("日本", "__"), ("abc", "a%"), ("abc", "%c"), ("abc", "%b%"), ("abc", "%%%"), ("abc", "a_c"), ("a%c", "a\\%c"),
+        ("aXbXc", "a%X_"), ("aab", "%ab"), ("abab", "%ab"), ("ababc", "%ab_"), ("a\\", "a\\\\"), ("", "%"), ("", "%%"), ("xay", "_%_"), ("é", "é"), ("aé", "%é"), ("mississippi", "%iss%ip%i")]
+    for (text, pattern) in yes { assert is_like(text, pattern, false)? || "$text $pattern" == "" }
+    let no: [(str, str)] = [("", "a"), ("a", ""), ("a", "b"), ("ab", "a"), ("a", "ab"), ("é", "__"), ("abc", "%d"), ("abc", "a%d"), ("abc", "_b"), ("abc", "a\\%c"), ("", "_"), ("", "%_"), ("x", "_%_"), ("A", "a"), ("ab", "%a")]
+    for (text, pattern) in no { assert !is_like(text, pattern, false)? || "$text $pattern" == "" }
+    assert is_like("ABCz", "abcZ", true)?
+    assert !is_like("É", "é", true)?
+    same("s like 'x\\'", "f")
+    same("s like 'a\\'", "22025 LIKE pattern must not end with escape character")
+    same("s like '%\\'", "22025 LIKE pattern must not end with escape character")
+    same("'' like '%\\'", "f")
+    same("'%a' like '%%a' escape '%'", "t")
+    same("'_a' like 'é_a' escape 'é'", "t")
+    same("'\\a' like '\\a' escape ''", "t")
+    same("s like 'abc' escape 'xy'", "22025 invalid escape string")
+}
+
+/// `%` means any text at all: the slow way, trying each length.
+fn is_like_slowly(text: [u8], pattern: [u8]) -> bool {
+    if pattern.is_empty() { return text.is_empty() }
+    if pattern[0] == '%' {
+        for i in 0..=text.len() { if is_like_slowly(text[i..], pattern[1..]) { return true } }
+        return false
+    }
+    !text.is_empty() && (pattern[0] == '_' || pattern[0] == text[0]) && is_like_slowly(text[1..], pattern[1..])
+}
+
+test "patterns match what trying every length matches" {
+    verify.property(seed: 7, trials: 20_000) { mut t =>
+        let text: Vec<u8> = []
+        for _ in 0..t.pick(9) { text.push("ab"[t.pick(2)..].byte(0)) }
+        let pattern: Vec<u8> = []
+        for _ in 0..t.pick(7) { pattern.push("ab%_%"[t.pick(5)..].byte(0)) }
+        (is_like(text, pattern, false) ?? !is_like_slowly(text, pattern)) == is_like_slowly(text, pattern)
+    }
+}
+
+test "a pattern full of % takes no longer than it should" {
+    let text: Vec<u8> = Vec.filled(20_000, 'a')
+    let pattern: Vec<u8> = []
+    for _ in 0..200 { for c in std.bytes.of_str("%a") { pattern.push(c) } }
+    pattern.push('b')
+    assert !is_like(text, pattern, false)?
+}
+
+test "lists" {
+    same("a in (1, 2, 3)", "t")
+    same("a in (1, 3)", "f")
+    same("a in (1, null)", "null")
+    same("a not in (1, 2, null)", "f")
+    same("a in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)", "t")
+    same("big in (1, 2, 3, 5, 6, 7, 8, 9, 10, null)", "null")
+    same("a in (small, big, 2)", "t")
+    same("a in (id, b)", "null")
+    same("a in (id + 1, 1/(a - 2))", "t")
+    same("s in ('abc')", "t")
+    same("seen in (at, '2020-01-01')", "t")
+}
+
+test "parameters get their types from how they're used" {
+    let r = ready("a = $1 and s like $2 and $3 is null", .Where, Params.of([.None, .None, .Some(.Uuid)]))?
+    assert r.tree.params.len() == 3
+    assert r.tree.params[0] is .Int4 && r.tree.params[1] is .Text && r.tree.params[2] is .Uuid
+    std.test.assert_eq("a sum", answer("$1 + a", [.Int4(5)]), "7")
+    std.test.assert_eq("a sum of null", answer("$1 + a", [.Null]), "null")
+    assert ready("$1", .Target, Params.of([]))?.tree.params[0] is .Text
+    same("$2 = 1", "42P18 could not determine data type of parameter $$1")
+    same("$1 = 1 and $1 = 'x'::text", "42883 operator does not exist: integer = text")
+    let given = ready("a = $1", .Where, Params.of([.Some(.Int8)]))?
+    assert given.tree.params[0] is .Int8
+}
+
+test "what postgres has and we don't is refused by name" {
+    let queries: Vec<str> = [
+        "array[1]"
+        "row(1, 2) = row(1, 2)"
+        "(select 1)"
+        "a in (select 1)"
+        "exists (select 1)"
+        "a = any (array[1])"
+        "lower(s)"
+        "abs(a)"
+        "s similar to 'a'"
+        "s ~ 'a'"
+        "s collate \"C\""
+        "extract(year from at)"
+        "current_date"
+        "current_user"
+        "a::oid"
+        "a::int4[]"
+        "t"
+        "ctid"
+        "t.xmin"
+        "at - at"
+        "b'101'"
+        "f(x => 1)"
+        "int4(s)"
+        "count(distinct a)"
+        "string_agg(s, ',')"
+        "s[1]"
+    ]
+    for q in queries { std.test.assert_eq(q, answer(q)[..5], "0A000") }
+    same("count(b) + 1", "null")
+}
+
+/// The type, or everything about the error.
+fn type_in(expr: str, scope: Scope) -> str fails { Error } {
+    let ast = parsed(expr)?
+    let env = test_env()
+    let b = Binder.new(ast, scope, Params.none(), env)
+    let x = b.value(first_target(ast), .Target) catch { Error { code, message, hint, detail, position } => { return "$code $message|$detail|$hint|$position" } }
+    shown_type(x.of)
+}
+
+test "names" {
+    same("t.a", "2")
+    same("public.t.a", "2")
+    same("nope", "42703 column \"nope\" does not exist")
+    same("t.nope", "42703 column t.nope does not exist")
+    same("x.a", "42P01 missing FROM-clause entry for table \"x\"")
+    same("other.t.a", "42P01 invalid reference to FROM-clause entry for table \"t\"")
+    let two = Scope { tables: [Table { name: "t", alias: .Some("x"), columns: [Column { name: "a", of: .Int4 }] }, Table { name: "u", columns: [Column { name: "a", of: .Text }, Column { name: "c", of: .Text }] }] }
+    assert type_in("c", two)? == "text"
+    assert type_in("x.a", two)? == "integer"
+    std.test.assert_eq("two of them", type_in("a", two)?, "42702 column reference \"a\" is ambiguous|||8")
+    std.test.assert_eq("behind an alias", type_in("1 + t.a", two)?, "42P01 invalid reference to FROM-clause entry for table \"t\"||Perhaps you meant to reference the table alias \"x\".|12")
+    std.test.assert_eq("a near one", type_in("cc", two)?, "42703 column \"cc\" does not exist||Perhaps you meant to reference the column \"u.c\".|8")
+    two.tables[1].hidden = true
+    std.test.assert_eq("a hidden one", type_in("c", two)?, "42703 column \"c\" does not exist|There is a column named \"c\" in table \"u\", but it cannot be referenced from this part of the query.||8")
+}
+
+test "warnings come with what was bound" {
+    let ast = parsed("current_timestamp(9), a::timestamp(8)")?
+    let scope = test_scope()
+    let env = test_env()
+    let b = Binder.new(ast, scope, Params.none(), env)
+    let _ = b.value(first_target(ast), .Target)?
+    assert b.warnings.len() == 1
+    std.test.assert_eq("precision", b.warnings[0], "TIMESTAMP(9) WITH TIME ZONE precision reduced to maximum allowed, 6")
+}
+
+fn type_as(expr: str, part: Part) -> str {
+    let r = ready(expr, part, Params.none()) catch { Error { code, message, .. } => { return "$code $message" } }
+    shown_type(r.bound.of)
+}
+
+test "each place has its own rules" {
+    let places: Vec<(Part, str)> = [(.Where, "WHERE"), (.JoinOn, "JOIN conditions"), (.GroupBy, "GROUP BY"), (.Limit, "LIMIT"), (.Offset, "OFFSET"), (.Values, "VALUES"), (.Set, "UPDATE"), (.Returning, "RETURNING")
+        (.Check, "check constraints"), (.Default, "DEFAULT expressions"), (.CopyWhere, "COPY FROM WHERE conditions"), (.Filter, "FILTER")]
+    for (part, place) in places {
+        std.test.assert_eq(place, type_as("count(*) = 1", part), "42803 aggregate functions are not allowed in $place")
+    }
+    for part in [Part.Target, .Having, .OrderBy] { assert type_as("count(*)", part) == "bigint" }
+    assert type_as("a", .Default) == "0A000 cannot use column reference in DEFAULT expression"
+    assert type_as("count(count(*))", .Target) == "42803 aggregate function calls cannot be nested"
+    assert type_as("count(*) filter (where count(*) = 1)", .Target) == "42803 aggregate functions are not allowed in FILTER"
+    assert type_as("default", .Target) == "42601 DEFAULT is not allowed in this context"
+}
+
+fn grouping(expr: str) -> str fails { Error } {
+    let ast = parsed(expr)?
+    let (scope, env) = (test_scope(), test_env())
+    let b = Binder.new(ast, scope, Params.none(), env)
+    let x = b.value(first_target(ast), .Target)?
+    b.check_grouping([x]) catch { Error { code, message, position, .. } => { return "$code $message $position" } }
+    if x.has_aggregates { "grouped" } else { "fine" }
+}
+
+test "columns outside of an aggregate are found" {
+    std.test.assert_eq("a column", grouping("count(a) + b")?, "42803 column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function 19")
+    assert grouping("count(a) + 1")? == "grouped"
+    assert grouping("sum(a + b) filter (where ok)")? == "grouped"
+    assert grouping("1")? == "fine"
+}
+
+test "values of a list get one type" {
+    let ast = parsed("1, 2.5, null, 'x'")?
+    let (scope, env) = (Scope {}, test_env())
+    let b = Binder.new(ast, scope, Params.none(), env)
+    let xs: Vec<Bound> = []
+    if ast.stmt(ast.statements[0].stmt) is .Select { select } && ast.select(select).body is .Query { targets, .. } {
+        for i in 0..3 { xs.push(b.value(ast.target(ast.item(targets, i.to_u32())).expr, .Values)?) }
+        for x in b.common(xs, "VALUES")? { assert x.of is .Some(.Numeric) }
+        xs.push(b.value(ast.target(ast.item(targets, 3)).expr, .Values)?)
+        let said = try { b.common(xs, "VALUES")?.len().to_u32() } catch { Error { position, .. } => position }
+        assert said == 22
+    }
+}
+
+fn with_results(p: Program, results: Vec<types.Value>) -> str fails { Error } {
+    let m = Machine.new(p, [])
+    let missing = m.run(p, test_env()) { input, mut into => {
+        into = if input is .Aggregate(i) { results[i].clone() } else { .Null }
+        true
+    } }?
+    assert missing is .None
+    if m.value(p).is_null() { "null" } else { m.value(p).to_text(test_env()) }
+}
+
+test "rows are added up" {
+    let (scope, env) = (test_scope(), test_env())
+    let ast = parsed("sum(a) filter (where s like '%c') || '/' || count(*) || '/' || count(b) || '/' || max(big + a) || '/' || avg(small)")?
+    let b = Binder.new(ast, scope, Params.none(), env)
+    let x = b.value(first_target(ast), .Target)?
+    let tree = b.finish()?
+    let programs = [tree.compile(x, .Value)?]
+    let totals = tree.totals(programs)?
+    let counter = Counter.new(totals, [])
+    let first = totals.group()?
+    let second = totals.group()?
+    let row = test_row()
+    for i in 0..6 {
+        row[1] = .Int4(i.to_i32())
+        row[5] = .Text(if i % 2 == 0 { "abc" } else { "abd" })
+        loop {
+            // Hands over every other value itself.
+            let missing = if i < 5 {
+                counter.add(totals, mut first, env) { input, mut into => input is .Column(Place { column, .. }) && column % 2 == 0 && loaded(row, input, mut into) }?
+            } else {
+                counter.add(totals, mut second, env) { input, mut into => loaded(row, input, mut into) }?
+            }
+            let .Some(input) = missing else { break }
+            let v: types.Value = .Null
+            let _ = loaded(row, input, mut v)
+            counter.give(totals, move v)
+        }
+    }
+    std.test.assert_eq("five rows", with_results(programs[0], totals.results(first)?)?, "6/5/0/8/5.0000000000000000")
+    // The sixth row's text doesn't pass the filter.
+    std.test.assert_eq("one row", with_results(programs[0], totals.results(second)?)?, "null")
+}
+
+test "an aggregate nothing asks for isn't worked out" {
+    let (scope, env) = (test_scope(), test_env())
+    let ast = parsed("sum(1/(a - 2)) + null")?
+    let b = Binder.new(ast, scope, Params.none(), env)
+    let x = b.value(first_target(ast), .Target)?
+    let tree = b.finish()?
+    let totals = tree.totals([tree.compile(x, .Value)?])?
+    let group = totals.group()?
+    let row = test_row()
+    let counter = Counter.new(totals, [])
+    let missing = counter.add(totals, mut group, env) { input, mut into => loaded(row, input, mut into) }?
+    assert missing is .None
+    assert totals.results(group)?[0].is_null()
+}
+
+test "a text can't outgrow a gigabyte" {
+    check_length(0x3FFF_FFFB)?
+    let said = try {
+        check_length(0x3FFF_FFFC)?
+        ""
+    } catch { Error { message, .. } => message.clone() }
+    std.test.assert_eq("a gigabyte", said, "invalid memory alloc request size 1073741824")
+}
+
+@budget(max_heap_allocs: 0)
+fn run_quietly(mut m: Machine, p: Program, env: types.Env, a: i32, b: i64) -> u64 fails { Error } {
+    let hits: u64 = 0
+    for i in 0..1000 {
+        let missing = m.run(p, env) { input, mut into => {
+            if input is .Column(place) { into = if place.column == 3 { .Int8(b + i.to_i64()) } else { .Int4(a + i.to_i32()) } }
+            true
+        } }?
+        if missing is .None && m.is_true(p) { hits += 1 }
+    }
+    hits
+}
+
+test "a row's filter allocates nothing" {
+    let env = test_env()
+    let filters: Vec<(str, u64)> = [("id = $$1", 1), ("a + 1 > big", 1000), ("a between 10 and 19 or a is null", 10), ("id in (1, 2, 3, 700) and not a = 2", 3)]
+    for (expr, want) in filters {
+        let r = ready(expr, .Where, Params.of([]))?
+        let p = r.tree.compile(r.bound, .Filter)?
+        let m = Machine.new(p, [.Int4(7)])
+        std.test.assert_eq(expr, run_quietly(mut m, p, env, 0, 0)?, want)
+    }
+}

@@ -1,0 +1,208 @@
+/// Runs programs.
+namespace expr
+
+/// The registers of a program that's running. One is enough for any number of rows.
+pub struct Machine {
+    priv registers: Vec<types.Value>
+    /// Where to go on once the caller has given the input it was asked for.
+    priv at: u64
+}
+
+/// `params` are all of the query's, and each must be null or of the type the tree says.
+pub fn Machine.new(p: Program, params: [types.Value]) -> Machine {
+    let registers: Vec<types.Value> = Vec.with_capacity(p.registers.to_u64())
+    for v in p.consts { registers.push(v.clone()) }
+    while registers.len() < p.registers { registers.push(.Null) }
+    for (number, r) in p.params { registers[r] = params[number].clone() }
+    Machine { registers, at: 0 }
+}
+
+/// Works the program out for one row. `load` puts an input's value in the place it's given; when it can't do that
+/// at once it answers false, and `run` answers what it needs: `give` it, and call `run` again.
+/// After `.None` the answer is there.
+pub fn Machine.run(mut m: Machine, p: Program, env: types.Env, load: (Input, mut types.Value) -> bool) -> Option<Input> fails { Error } {
+    let steps: [Step] = p.steps
+    let at = m.at
+    m.at = 0
+    while at < steps.len() {
+        let s = steps[at]
+        at += 1
+        match s {
+            .Load { input, out } => {
+                if !load(p.inputs[input], mut m.registers[out]) {
+                    m.at = at
+                    return .Some(p.inputs[input])
+                }
+            }
+            .CompareWhole { op, a, b, out } => {
+                let v: types.Value = match (whole(m.registers[a]), whole(m.registers[b])) {
+                    (.Some(x), .Some(y)) => .Bool(holds(op, x.cmp(y)))
+                    _ => .Null
+                }
+                m.registers[out] = move v
+            }
+            .ArithWhole { op, of, a, b, out } => {
+                let v: types.Value = match (whole(m.registers[a]), whole(m.registers[b])) {
+                    (.Some(x), .Some(y)) => arith_whole(op, of, x, y)?
+                    _ => .Null
+                }
+                m.registers[out] = move v
+            }
+            .Only { a, out, to } => {
+                let yes = m.registers[a] is .Bool(true)
+                m.registers[out] = .Bool(yes)
+                if !yes { at = to.to_u64() }
+            }
+            .And { a, out, to, first } => if m.joined(a, out, false, first) { at = to.to_u64() }
+            .Or { a, out, to, first } => if m.joined(a, out, true, first) { at = to.to_u64() }
+            .Skip { to } => at = to.to_u64()
+            .SkipUnless { a, to } => if !(m.registers[a] is .Bool(true)) { at = to.to_u64() }
+            .SkipIfSet { a, to } => if !m.registers[a].is_null() { at = to.to_u64() }
+            _ => m.slow(p, s, env)?
+        }
+    }
+    .None
+}
+
+/// Takes in one more part of an AND or OR, and answers whether `settles` was it.
+@inline
+fn Machine.joined(mut m: Machine, a: u32, out: u32, settles: bool, first: bool) -> bool {
+    match m.registers[a] {
+        .Bool(x) => {
+            if first || x == settles { m.registers[out] = .Bool(x) }
+            x == settles
+        }
+        _ => {
+            m.registers[out] = .Null
+            false
+        }
+    }
+}
+
+@inline(never)
+fn Machine.slow(mut m: Machine, p: Program, s: Step, env: types.Env) fails { Error } {
+    match s {
+        .Apply { node, a, b, out } => {
+            let n = p.nodes[node]
+            let v = if n.kind is .Now { now(n, env)? } else { apply(n, m.registers[a], m.registers[b], env)? }
+            m.registers[out] = move v
+        }
+        .Copy { a, out } => {
+            let v = m.registers[a].clone()
+            m.registers[out] = move v
+        }
+        .Best { a, out, greatest } => {
+            let x = m.registers[a].clone()
+            keep_better(mut m.registers[out], move x, greatest)?
+        }
+        .InList { a, list, out, negated } => {
+            let l = p.lists[list]
+            let found: Option<bool> = if m.registers[a].is_null() { .None } else { is_among(m.registers[a], l, env)? }
+            m.registers[out] = if found is .Some(x) { .Bool(x != negated) } else { .Null }
+        }
+        .InRegisters { a, first, len, out, negated } => {
+            let found: Option<bool> = .Some(false)
+            for i in first..first + len {
+                match compare(m.registers[a], m.registers[i], env)? {
+                    .Some(.Equal) => {
+                        found = .Some(true)
+                        break
+                    }
+                    .None => found = .None
+                    _ => {}
+                }
+            }
+            m.registers[out] = if found is .Some(x) { .Bool(x != negated) } else { .Null }
+        }
+        _ => {}
+    }
+}
+
+fn is_among(v: types.Value, l: Items, env: types.Env) -> Option<bool> fails { Error } {
+    let missing: Option<bool> = if l.has_null { .None } else { .Some(false) }
+    if !l.sorted {
+        for x in l.values { if compare(v, x, env)? is .Some(.Equal) { return .Some(true) } }
+        return missing
+    }
+    let lo: u64 = 0
+    let hi = l.values.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match compare(v, l.values[mid], env)? {
+            .Some(.Less) => hi = mid
+            .Some(.Greater) => lo = mid + 1
+            _ => return .Some(true)
+        }
+    }
+    missing
+}
+
+fn now(n: Node, env: types.Env) -> types.Value fails { Error } {
+    let of = n.of ?? .Timestamptz
+    try { types.Value.Timestamptz(env.now).cast(of, n.typmod, false, env)? } catch { e => fail value_error(e) }
+}
+
+/// A whole number, or `.None` for null.
+@inline(always)
+fn whole(v: types.Value) -> Option<i64> {
+    match v {
+        .Int4(x) => .Some(x.to_i64())
+        .Int8(x) => .Some(x)
+        .Int2(x) => .Some(x.to_i64())
+        .Null => .None
+        _ => {
+            let _ = wrong_value()
+            .None
+        }
+    }
+}
+
+@inline
+fn arith_whole(op: types.Op, of: types.Type, x: i64, y: i64) -> types.Value fails { Error } {
+    let r = try {
+        match op {
+            .Add => x.checked_add(y)?
+            .Sub => x.checked_sub(y)?
+            .Mul => x.checked_mul(y)?
+            .Div => x.checked_div(y)?
+            .Rem => if y == -1 { 0 } else { x.checked_rem(y)? }
+        }
+    } catch {
+        std.Overflow { .. } => fail value_error(.Range { of })
+        std.DivByZero { .. } => fail value_error(.DivideByZero)
+    }
+    let small = r.to_i32()
+    if of is .Int4 && small.to_i64() == r { return .Int4(small) }
+    if of is .Int8 { return .Int8(r) }
+    let short = r.to_i16()
+    if of is .Int2 && short.to_i64() == r { return .Int2(short) }
+    fail value_error(.Range { of })
+}
+
+/// Hands over the input `run` asked for.
+pub fn Machine.give(mut m: Machine, p: Program, move v: types.Value) {
+    if p.steps[m.at - 1] is .Load { out, .. } { m.registers[out] = move v }
+}
+
+/// Is the answer true? That's all a filter needs.
+@inline
+pub fn Machine.is_true(m: Machine, p: Program) -> bool { m.registers[p.result] is .Bool(true) }
+
+/// The answer.
+pub fn Machine.value(m: Machine, p: Program) -> types.Value { m.registers[p.result].clone() }
+
+/// The answer of a program that needs no inputs, such as a LIMIT.
+pub fn Program.once(p: Program, params: [types.Value], env: types.Env) -> types.Value fails { Error } {
+    let m = Machine.new(p, params)
+    let missing = m.run(p, env) { _, _ => false }?
+    assert missing is .None
+    m.value(p)
+}
+
+/// The answer if it's the same for every row and every parameter.
+pub fn Program.constant(p: Program) -> Option<types.Value> {
+    if p.steps.is_empty() && p.result < p.consts.len() { .Some(p.consts[p.result].clone()) } else { .None }
+}
+
+/// Everything the program may ask for.
+pub fn Program.inputs(p: Program) -> [Input] { p.inputs }
