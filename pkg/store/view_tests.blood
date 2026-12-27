@@ -411,7 +411,9 @@ test "what the oldest snapshot allows to go is never more than any snapshot held
         // Everything before this may be gone already.
         let gone = std.sync.Atomic.new<u64>(0)
         let working = std.sync.Atomic.new<u64>(2)
-        let done = std.tasks.par_map_dynamic([0u64, 1, 2, 3], 1, { job =>
+        let all_of_them = crew.Crew.new(4)
+        let done = std.tasks.for_n_bounded(4, 4, { job =>
+            all_of_them.gather()
             let r = std.rand.seeded(std.hash.mix64(seed ^ (job << 40)))
             if job == 0 { while working.load(.Acquire) > 0 { gone.store(s.oldest_seen(), .Release) } }
             else if job == 1 {
@@ -519,5 +521,57 @@ test "the old versions of a transaction that isn't done are never dropped" {
         s.flush()?
         let now = View { at: s.snapshot(std.u64.MAX), txn: 0 }
         assert do_read_seen(s, mut pw, mut w, now, t, 1)? == .Some(1) && do_read_seen(s, mut pw, mut w, now, t, 2)? == .Some(20)
+    }
+}
+
+/// A reader that shares its worker with others.
+priv struct Sharer { priv key: u64, priv kept: Option<(Progress, row.Past, Vec<u8>)>, priv got: Option<u64> }
+
+/// One try, after which another reader has its turn.
+priv fn Sharer.step(mut l: Sharer, s: Store, mut pw: PageWriter, mut w: Worker, v: View, t: Tree) needs { std.sys.Fs } fails { Error, Stop } {
+    if std.mem.take(mut l.kept) is .Some(kept) {
+        let (progress, at, bytes) = kept
+        w.go_on(progress)
+        w.expect_old(at, bytes)
+    }
+    let into: Vec<u8> = []
+    match try s.read(mut w, v, t, story_key(l.key), mut into) {
+        .Ok(_) => l.got = .Some(number_in(into))
+        .Err(.Old { at }) => {
+            let progress = w.set_aside()
+            let bytes: Vec<u8> = []
+            s.history.fetch(at, mut bytes)?
+            l.kept = .Some((progress, at, bytes))
+        }
+        .Err(stop) => settle(s, mut pw, stop)?
+    }
+}
+
+test "two readers that share a worker don't make each other start over" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x) = (Worker.new(4096, 4), Txn.new())
+        for key in 1u64..3 { assert do_write(s, mut pw, mut w, mut x, t, key, .Insert { body: number_body(key) })? is .Done }
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        let v = View { at: s.snapshot(std.u64.MAX), txn: 0 }
+        for n in 1u64..=5 {
+            for key in 1u64..3 { assert do_write(s, mut pw, mut w, mut x, t, key, .Update { body: number_body(100 * n) })? is .Done }
+            let _ = s.commit(mut w, mut x)?
+            s.retire(mut w)
+            s.flush()?
+            let _ = s.history.spill()?
+        }
+        let (a, b) = (Sharer { key: 1, kept: .None, got: .None }, Sharer { key: 2, kept: .None, got: .None })
+        let turns: u64 = 0
+        while a.got.is_none() || b.got.is_none() {
+            assert turns < 20
+            if a.got.is_none() { a.step(s, mut pw, mut w, v, t)? }
+            if b.got.is_none() { b.step(s, mut pw, mut w, v, t)? }
+            turns += 1
+        }
+        assert a.got == .Some(1) && b.got == .Some(2) && turns >= 5
     }
 }

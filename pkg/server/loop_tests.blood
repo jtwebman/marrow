@@ -25,12 +25,16 @@ priv fn is_in(all: Vec<(u64, ConnId)>, at: u64, id: ConnId) -> bool {
 }
 
 /// Where those that wait go, for another thread to wake.
-priv struct Desk { priv waits: std.sync.Mutex<Vec<(u64, ConnId)>> }
+priv struct Desk {
+    priv waits: std.sync.Mutex<Vec<(u64, ConnId)>>
+    /// Rung for each one that waits, and for each client that's done.
+    priv bell: std.sync.Semaphore
+}
 
-priv fn Desk.new() -> Desk { Desk { waits: std.sync.Mutex.new<Vec<(u64, ConnId)>>([]) } }
+priv fn Desk.new() -> Desk { Desk { waits: std.sync.Mutex.new<Vec<(u64, ConnId)>>([]), bell: std.sync.Semaphore.new(0) } }
 
 priv fn Desk.free(move d: Desk) {
-    let Desk { waits } = move d
+    let Desk { waits, bell: _ } = move d
     let _ = std.sync.Mutex.into_inner(move waits)
 }
 
@@ -74,7 +78,10 @@ impl Engine<Desk> for Toy {
             'E' => out.push_bytes(input[5..5 + n])
             'W' => {
                 e.doing[id.at.to_u64()].is_waiting = true
-                if e.is_real { w.waits.with { mut all => all.push((e.at, id)) } } else { e.waiting.push(id) }
+                if e.is_real {
+                    w.waits.with { mut all => all.push((e.at, id)) }
+                    w.bell.release(1)
+                } else { e.waiting.push(id) }
                 return Took { used: 5 + n, next: .Park }
             }
             _ => {
@@ -386,25 +393,34 @@ test "without memory for its message a connection is closed, and one that waits 
     }
 }
 
-/// A pattern of traffic that needs wakes from another thread, over real sockets.
-priv fn real_client(port: u16, seed: u64) -> bool needs { std.sys.Net } {
+/// Talks on two connections in turn, so that every loop gets one even if the clients run one after another. Returns what
+/// went wrong.
+priv fn real_client(port: u16, seed: u64) -> str needs { std.sys.Net } {
+    let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port)
+    let first = try std.sys.Net.connect(to, .None)
+    let .Ok(a) = move first else { return "client $seed couldn't connect" }
+    defer std.sys.Net.close_quiet(move a)
+    let second = try std.sys.Net.connect(to, .None)
+    let .Ok(b) = move second else { return "client $seed couldn't connect again" }
+    defer std.sys.Net.close_quiet(move b)
     let r = std.rand.seeded(seed)
-    let got = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port), .None)
-    let .Ok(fd) = move got else { return false }
-    defer std.sys.Net.close_quiet(move fd)
     for i in 0u64..40 {
-        let (say, answer) = if r.below(3) == 0 { (message('W', 0, []), 1u64) } else {
-            let n = 1 + r.below(if i % 10 == 0 { 300_000 } else { 500 })
-            (message('B', n, []), n)
-        }
-        if (try std.sys.Net.send(fd, say)).is_err() { return false }
-        let b = std.bytes.Bytes.new()
-        while b.len() < answer { match try std.sys.Net.recv_upto(fd, mut b, answer - b.len()) { .Ok(0) | .Err(_) => return false, .Ok(_) => () } }
-        for k in 0..answer { if b.byte(k) != (if say[0] == 'W' { 'w' } else { ((answer - k) % 251).to_u8() }) { return false } }
+        let wrong = if i % 2 == 0 { talk(a, i, mut r) } else { talk(b, i, mut r) }
+        if wrong != "" { return "client $seed, message $i: $wrong" }
     }
-    true
+    ""
 }
 
+/// One message and its answer, and some of them need a wake from another thread.
+priv fn talk(fd: std.os.Fd, i: u64, mut r: std.rand.Rng) -> str needs { std.sys.Net } {
+    let waits = r.below(3) == 0
+    let n = if waits { 1 } else { 1 + r.below(if i % 10 == 0 { 300_000 } else { 500 }) }
+    if (try std.sys.Net.send(fd, if waits { message('W', 0, []) } else { message('B', n, []) })).is_err() { return "not sent" }
+    let b = std.bytes.Bytes.new()
+    while b.len() < n { match try std.sys.Net.recv_upto(fd, mut b, n - b.len()) { .Ok(0) | .Err(_) => return "only ${b.len()} of $n bytes", .Ok(_) => () } }
+    for k in 0..n { if b.byte(k) != (if waits { 'w' } else { ((n - k) % 251).to_u8() }) { return "byte $k is wrong" } }
+    ""
+}
 
 test "loops on their own threads serve real clients, and a wake from another thread always arrives" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
@@ -417,28 +433,32 @@ test "loops on their own threads serve real clients, and a wake from another thr
         let port = std.sys.Net.local_port(fd) ?? 0
         let _ = std.os.into_raw(move fd)
         let left = std.sync.Atomic.new<u64>(4)
-        let done = std.tasks.par_map_dynamic([0u64, 1, 2, 3, 4, 5, 6], 1, { job =>
+        let all_of_them = crew.Crew.new(7)
+        let done = std.tasks.for_n_bounded(7, 7, { job =>
+            all_of_them.gather()
             if job < 2 {
                 let toy = Toy.new(job)
                 toy.is_real = true
                 let how: Option<bool> = try run_real(posts, d, job, if job == 0 { .Some(listener) } else { .None }, mut toy)
-                return how is .Some(true) && toy.held == 0 && toy.opened == toy.closed && toy.opened > 0
+                if how is .Some(true) && toy.held == 0 && toy.opened == toy.closed && toy.opened > 0 { return "" }
+                return "loop $job: ended well ${how is .Some(true)}, holds ${toy.held}, opened ${toy.opened}, closed ${toy.closed}"
             }
             if job == 2 {
                 while left.load(.Acquire) > 0 {
+                    d.bell.acquire(1)
                     let some = d.waits.with { mut all => std.mem.take(mut all) }
                     for (at, id) in some { posts.wake(at, id) }
-                    let _ = try std.tasks.sleep(std.time.nanos(20_000))
                 }
                 posts.stop()
-                return true
+                return ""
             }
-            let ok = real_client(port, job)
+            let wrong = real_client(port, job)
             let _ = left.fetch_sub(1, .AcqRel)
-            ok
+            d.bell.release(1)
+            wrong
         })
         close_raw(listener)
-        for ok in done { assert ok }
+        for wrong in done { assert wrong == "" }
     }
 }
 
