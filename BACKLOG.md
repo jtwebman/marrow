@@ -193,10 +193,17 @@ None right now.
 - done when: a short example program works on Windows and Linux.
 
 ### S3-6 Fast lookups
-- status: todo
+- status: doing
+- note: `run.Plans` keeps statements with their plans, and `Client.reuse` uses one if `Store.same_tables` says that no table changed since (`docs/queries.md`). The library keeps 16 for each connection. A lookup by key costs a quarter of the instructions it did. For S4-1: give each loop one `Plans`, and set its size by the memory budget. Waits for the full set.
 - deps: S3-4
-- do: cache plans by query shape, and go straight to the row for key lookups.
+- do: keep plans, and go straight to the row for key lookups.
 - done when: a repeated lookup skips parsing and planning, with instruction counts in `docs/speed.md`.
+
+### S3-6b Plans for queries with other literals
+- status: todo
+- deps: S3-6, S4-1
+- do: `where a = 5` and `where a = 6` have different texts, so each is planned anew. Drivers that send parameters don't need this, `pgbench` in simple mode does. Look a query up by its shape, with its literals as parameters, where that can't change the answer or an error (`LIMIT`, `'now'`, types that follow from a literal's size, positions in errors). Measure with the server first whether it's worth it.
+- done when: the comparison with stock runs through it, and its gain is in `docs/speed.md`, or a note there says why it isn't worth it.
 
 ## Step 4: server
 

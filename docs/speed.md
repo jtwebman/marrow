@@ -77,3 +77,20 @@ With 100,000 open, a client that sends 100 bytes at a time gets its answer in 37
 "Kernel" is what the whole machine lost, less the two programs. What Linux counts for the container alone is 4 to 15% lower.
 
 Rerun: `DOCKER_ARGS="--ulimit nofile=300000:300000" scripts/linux.sh bash -c 'blood pkg fetch; blood build idlebench.main -o /tmp/ib; /tmp/ib 7001 3 200000 & sleep 1; python3 scripts/idle.py 7001 100000 $!'`
+
+## Queries through the library (2026-12-27)
+
+`apps/querybench`: 100,000 rows of about 100 bytes, all in memory, parsing and planning included, no network. Thousands a second. **Other work was running,** so these are rough and will be measured again.
+
+| Query | 1 thread | 4 threads |
+|---|---|---|
+| Look up by key, plans not kept | 157 | 514 |
+| Look up by key | 511, 450 | 1,844, 1,855 |
+| 100 rows in key order | 26.6, 25.0 | 96.7, 95.0 |
+| Sum over all rows | 0.114 | 0.452 |
+| Update one row, flushed to disk each time | 0.284 | 0.682 |
+| Insert one row, flushed to disk each time | 0.397 | 0.601 |
+
+A lookup by key takes 21,195 instructions, and took 85,749 when its text was parsed and planned each time (Callgrind, 10,000 lookups).
+
+Rerun: `querybench FOLDER [SECONDS [PART [COUNT]]]`.

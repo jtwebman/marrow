@@ -29,6 +29,15 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 - **`RETURNING`** tells about each row as soon as it's changed. It can name the row before and after the change as `old` and `new`, as in Postgres 18 and later. When the client's batch is full the statement pauses, and changes the rest once there's room.
 - **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`.
 
+## Plans that are kept
+
+A statement that comes again with the same text isn't parsed or planned again.
+
+- **`Plans` keeps the last few statements** for a connection or a thread. A statement is found by its text, the types of its parameters, and the user, schema path, time zone and date order.
+- **Whether its tables are still the same costs two reads of memory.** The store counts the transactions that are changing tables, and remembers where the last of them ended. If none is open and none ended after the plan was checked and after the snapshot, all the tables are as they were. Otherwise the tables are looked up as for a new statement, and the plan is used again if they turn out to be the same.
+- **A statement that changes rows holds its table before that check.** Otherwise the table could be dropped in between.
+- **Some plans are good only once:** those made in a transaction that changed tables itself, because it may be undone, and those with `now`, `today`, `tomorrow` or `yesterday` in a string, because planning turns them into a time.
+
 ## Where the answers differ from Postgres
 
 `scripts/sql-diff.sh` runs the same scripts on both, random ones with three clients that get in each other's way too. These differences are on purpose:
