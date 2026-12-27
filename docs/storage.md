@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R28** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R31** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -133,9 +133,9 @@ Some old versions leave work behind when nobody can see them any more: a deleted
 
 `CREATE TABLE`, `DROP TABLE` and `TRUNCATE` make and drop whole trees as part of a transaction. Each leaves a history record with the tree's number and root, so undoing frees a tree that was made, and cleaning after the commit frees one that was dropped. Until then its pages stay as they are, and older snapshots read on in it. `TRUNCATE` is a new, empty tree put in the place of the old one.
 
-- **R26. A tree is freed from its last page back, and only after every earlier commit has been cleaned up after.** The last leaf's big values go first, counted as in R24. Then the leaf goes in one log record with its parent's link to it, so after a crash what's left is still a tree, and its last leaf is where to go on. The root goes last, which tells everyone the tree is gone. Earlier commits come first because they may still have markers and values to remove in it.
-- **R27. An object number is never used again,** and the log says a batch of 64 is taken before the first is handed out. The header keeps the count at each checkpoint, when that part of the log goes. A tree's pages carry its number, so a page that has moved on to another tree can't be taken for one of the old tree's.
-- **R28. Whoever changes rows of a table holds it together with others until the transaction ends; whoever drops, empties or alters it holds it alone.** So nobody writes to a tree that was dropped, and nobody drops one with unfinished changes in it. Readers hold nothing, because their snapshot keeps what they read; Postgres makes them wait. The locks are in memory only, by object number. A lock isn't given before the last commit it had to wait for is flushed (R3), and new holders queue behind whoever waits to have it alone, so a busy table can still be dropped. Waiting goes through the same list as for rows, so deadlocks are found.
+- **R29. A tree is freed from its last page back, and only after every earlier commit has been cleaned up after.** The last leaf's big values go first, counted as in R24. Then the leaf goes in one log record with its parent's link to it, so after a crash what's left is still a tree, and its last leaf is where to go on. The root goes last, which tells everyone the tree is gone. Earlier commits come first because they may still have markers and values to remove in it.
+- **R30. An object number is never used again,** and the log says a batch of 64 is taken before the first is handed out. The header keeps the count at each checkpoint, when that part of the log goes. A tree's pages carry its number, so a page that has moved on to another tree can't be taken for one of the old tree's.
+- **R31. Whoever changes rows of a table holds it together with others until the transaction ends; whoever drops, empties or alters it holds it alone.** So nobody writes to a tree that was dropped, and nobody drops one with unfinished changes in it. Readers hold nothing, because their snapshot keeps what they read; Postgres makes them wait. The locks are in memory only, by object number. A lock isn't given before the last commit it had to wait for is flushed (R3), and new holders queue behind whoever waits to have it alone, so a busy table can still be dropped. Waiting goes through the same list as for rows, so deadlocks are found.
 - **Locks last until the transaction ends,** also when it goes back to a savepoint. Postgres then gives them back. Keeping them only makes others wait longer.
 
 ### History (`app.db-history-1`, `-2`, ..)
@@ -225,7 +225,7 @@ The caller sets the query aside and tries the same step again when told to. Help
 | Promise in `plan.md` | Kept by |
 |---|---|
 | All or nothing, even across a power cut | R4, R17, R20, recovery's undo, one commit record |
-| Creating and changing tables too | The catalog is ordinary rows, and whole trees are made and dropped with the transaction (R26 to R28) |
+| Creating and changing tables too | The catalog is ordinary rows, and whole trees are made and dropped with the transaction (R29 to R31) |
 | A commit that breaks a rule changes nothing | Checked before the commit record; rollback uses history |
 | Read committed and repeatable read | Snapshots, history, R3, R13, R14 |
 | Refuse levels we don't have | Not storage's job: S2-7 and S3-4 |
