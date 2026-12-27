@@ -17,6 +17,8 @@
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
 - **One file is one database,** named like the file. A client that names no database asks for one named after its user, and is let in too, so that `psql` works without options. Any other name is refused, so nobody ends up in the wrong database.
 - **Safe defaults:** listens only on this computer until password login works. TLS goes in front, because Blood's own is unaudited.
+- **Text sorts by its bytes and knows every letter** (decided 2026-12-27): the same as Postgres's built-in `C.UTF-8` locale, so `lower('É')` is `é` and `ILIKE` finds it, and an order never changes with the operating system. Blood's Unicode is 18 and Postgres 19's is 17, which only differ in letters that are new.
+- **Big sorts may use 10 GB of temporary files** (`temp_mb`, decided 2026-12-27). Postgres has no limit, but one bad query that fills the disk would stop everyone's commits.
 
 ## Where it runs
 - **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.
