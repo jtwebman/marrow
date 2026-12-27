@@ -14,8 +14,8 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 2. **Questions over several tables:** S6-1 joins, S6-4 indexes, S6-2 grouping, S6-3 subqueries, S4-3g arrays with S3-6c (`id = ANY ($1)`, how ORMs load related rows).
 3. **The values apps store:** S6-10 dates, `bytea` and enums, S6-10a time zones, S6-10b JSON, S6-8 numbers that count up, S6-8b UUIDs.
 4. **Data that stays right:** S6-6 `ON CONFLICT`, S2-10 row locks and waiting jobs, S6-7 foreign keys.
-5. **Living with an app for years:** S4-3d and S6-5 `ALTER TABLE`, S4-3c and S6-14 what ORMs and migration tools read, S6-13 passwords and TLS, S2-8c small files.
-6. **Then:** S6-3b, S6-6b, S6-11 window functions, S4-3j formatting, S6-9 views, and search (S6-15 to S6-17).
+5. **Living with an app for years:** S4-3d and S6-5 `ALTER TABLE`, S4-3c and S6-14 what ORMs and migration tools read, S6-13 passwords and TLS, S6-13b who sees which rows and columns, S6-13c which user and trace a query is for, S2-8c small files.
+6. **Then:** S6-3b, S6-6b, S6-11 window functions, S4-3j formatting, S6-9 views, search (S6-15 to S6-17), and tables made for a job (S6-21, S6-22).
 
 ## Questions for the user
 None right now.
@@ -514,6 +514,21 @@ Before step 5, because everything should work before we test connections and spe
 - do: `CREATE ROLE`, `GRANT`, SCRAM login and TLS, so that the server may listen beyond this computer. Blood's crypto and TLS aren't audited: look at the choices first, and write down the decision.
 - done when: `psql` and drivers log in with a password, and nobody reads or changes what they may not.
 
+### S6-13b Who sees which rows and columns
+- status: todo
+- deps: S6-13, S6-3
+- note: the user's idea (2026-12-27), off unless a table asks for it. Apps with many customers in one table rely on it, and so does what's built for Supabase, so the syntax is Postgres's.
+- do: `CREATE`, `ALTER` and `DROP POLICY`, `ENABLE` and `FORCE ROW LEVEL SECURITY`, permissive and restrictive rules, `USING` and `WITH CHECK`, `current_setting` and `set_config` for who's asking, and `GRANT` and `REVOKE` for single columns. A rule such as `tenant_id = current_setting('app.tenant')` uses an index. An error, a constraint, a plan that's kept, `COPY`, `RETURNING`, a rollup or a function that fails must not tell of rows that a client may not see, apart from what Postgres's manual says can't be helped, which our docs repeat. Say so when a rule doesn't hold for the table's owner, which surprises people in Postgres.
+- done when: with random rules, roles and queries, each client gets exactly what a query with the rule written out by hand gives, and changes only what it may.
+
+### S6-13c Request context: which user and which trace a query is for
+- status: todo
+- deps: S4-2
+- note: the user's wish (2026-12-27): programs connect as one database user for all their own users, so a database can't say who a query is for. It's for logs, tracing and security (S6-13b).
+- do: a user id, a trace id and any labels, which belong to one transaction and are gone after it, so that a connection from a pool never carries one user's over to the next. Set by `SET LOCAL app.user_id`, by connection parameters, and by comments as OpenTelemetry's libraries write them (sqlcommenter, W3C `traceparent`), without another trip to the server. Comments aren't part of the key of a kept plan. Shown in the slow query log, in errors in the log, in `pg_stat_activity` and with who waits for whom. Rules read it with `current_setting`. A comment counts only for logs, never for security: who can add to the SQL can add a comment. Look at a signed token that the database checks itself and that holds until the transaction ends, so that even an SQL injection can't become someone else. Limits for its size, and what's in it is cleaned before it's logged.
+- then: spans for OpenTelemetry (waiting, reading, committing), if they cost nothing when nobody asks; and an audit trail of who changed which row, without triggers.
+- done when: psycopg, node-postgres and an ORM with OpenTelemetry show up in the log with their users and traces, with no change to the program but its settings; a random mix of users over few connections never sees another's context; and it's measured that queries without one are as fast as before.
+
 ### S6-14 System tables for ORMs and `\d`, `EXPLAIN`
 - status: todo
 - deps: S4-3c, S6-3, S6-9
@@ -551,6 +566,20 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-15
 - do: `tsvector`, `tsquery`, `to_tsvector`, `ts_rank`, `@@`, configurations and `GIN` indexes for them, on S6-15's parts.
 - done when: random texts and queries give the same as stock.
+
+### S6-21 Tables made for time series
+- status: todo
+- deps: S6-2, S6-4, S6-10
+- note: the user's idea (2026-12-27): choices at `CREATE TABLE` that make a table better at one job than Postgres is.
+- do: first look at how others do it (TimescaleDB, ClickHouse, DuckDB, InfluxDB, SQLite's own tricks) and write the design down: the options in `WITH (..)`, blocks of rows by time, when a block is turned into columns and compressed, late and changed rows, isolation, recovery, backups, and what it costs. Then build it: appending in blocks, a smallest and largest value for each block so that a query skips most of them, compression made for times, numbers and repeated text, and `time_bucket`. Split it once the design is there.
+- done when: the storage tests with crashes, random changes and model checks run on such tables too, every query gives the same rows as on an ordinary table, and both are measured side by side: rows written each second, size on disk, and a day's average over a year of data.
+
+### S6-22 Rollups that keep themselves up to date
+- status: todo
+- deps: S6-21, S6-9
+- note: also useful for ordinary tables: counts and sums are slow in Postgres because it reads every row.
+- do: a summary by hour or day that's changed in the same transaction as the rows, so it's never stale or wrong after a rollback. Choose how it's written, starting from `CREATE MATERIALIZED VIEW .. WITH (..)`. Many writers that change one group mustn't wait for each other until commit. Late rows, changed and deleted rows, and keeping rows for 90 days but their summary for ever.
+- done when: with random changes, rollbacks, crashes and many writers, the summary always equals the query it stands for.
 
 ### S6-18b Databases in memory
 - status: todo
