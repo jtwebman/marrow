@@ -1,0 +1,358 @@
+/// Runs many states of a pattern at once, and remembers the sets of them it has seen and where each character leads,
+/// so most characters cost one lookup.
+namespace are
+
+/// What a step to the next character says, in the low bits of an entry. The number of the next set is above them.
+priv const KNOWN: u32 = 1
+/// The part is complete right before this character.
+priv const ACCEPT: u32 = 2
+/// Nothing that began earlier is still going on.
+priv const IDLE: u32 = 4
+/// Nothing at all is.
+priv const DEAD: u32 = 8
+priv const ENTRY_BITS: u32 = 4
+
+/// Patterns with more colors than this remember steps in `few`, where a new one may push out an old one.
+priv const MAX_WIDTH: u64 = 256
+priv const FEW: u64 = 4096
+/// No symbol: the text's start or end. Colors follow.
+priv const EDGE: u32 = 0
+
+/// A part of a pattern, read in one direction.
+@derive(Copy, Eq)
+priv struct Machine {
+    /// Tells it from the others of the same pattern.
+    id: u32
+    states: Fragment
+    forward: bool
+    /// Whether it may begin anywhere, not only where it's told to.
+    anywhere: bool
+}
+
+/// A set of states. Backward, it has the states from which the part can be completed.
+@derive(Copy)
+priv struct Known {
+    from: u32
+    to: u32
+    /// The symbol before this place, or 0 if nothing here asks about it.
+    last: u32
+    /// Whether there are conditions that wait for the next symbol.
+    waiting: bool
+    /// This set with the machine's first state added, plus one.
+    joined: u32
+}
+
+struct Cache {
+    /// How many bytes it may take before it's emptied.
+    limit: u64
+    /// Entries for one set: one for each color and one for the edge. 0 if there are too many colors.
+    width: u64
+    known: Vec<Known> = []
+    states: Vec<u32> = []
+    steps: Vec<u32> = []
+    /// Places in `known` plus one, by hash.
+    table: Vec<u32> = []
+    few: Vec<Few> = []
+    /// `seen[s]` is `round` if state `s` is already in the set that's being made.
+    seen: Vec<u32>
+    round: u32 = 0
+    /// Sets being made.
+    list: Vec<u32> = []
+    todo: Vec<u32> = []
+    accept: bool = false
+    /// Whether the last step depended on a lookaround, so it's true for one place only.
+    placed: bool = false
+    /// How much work has been done.
+    pub work: u64 = 0
+    pub emptied: u64 = 0
+}
+
+@derive(Copy)
+priv struct Few { set: u32 = 0, symbol: u32 = 0, entry: u32 = 0 }
+
+fn Cache.new(r: Regex, limit: u64) -> Cache {
+    let width = r.colors.count.to_u64() + 1
+    let c = Cache { limit, width: if width > MAX_WIDTH { 0 } else { width }, seen: Vec.filled<u32>(r.states.len(), 0) }
+    c.table = Vec.filled<u32>(64, 0)
+    if c.width == 0 { c.few = Vec.filled<Few>(FEW, Few {}) }
+    c
+}
+
+fn Cache.size(c: Cache) -> u64 {
+    c.known.len() * 20 + (c.states.len() + c.steps.len() + c.table.len() + c.seen.len() + c.list.len() + c.todo.len()) * 4 + c.few.len() * 12
+}
+
+priv fn Cache.clear(mut c: Cache) {
+    c.known.clear()
+    c.states.clear()
+    c.steps.clear()
+    c.table = Vec.filled<u32>(64, 0)
+    for i in 0..c.few.len() { c.few[i] = Few {} }
+    c.emptied += 1
+}
+
+/// What's known of a step, or 0.
+@inline
+fn Cache.entry(c: Cache, set: u32, symbol: u32) -> u32 {
+    if c.width > 0 { return c.steps[set.to_u64() * c.width + symbol.to_u64()] }
+    let f = c.few[few_place(set, symbol)]
+    if f.set == set && f.symbol == symbol { f.entry } else { 0 }
+}
+
+@inline
+priv fn few_place(set: u32, symbol: u32) -> u64 { (set.to_u64() * 0x9E37_79B1 + symbol.to_u64() * 0x85EB_CA77) >> 7 & (FEW - 1) }
+
+/// The set a machine starts with, at a place after `last`.
+fn Cache.start(mut c: Cache, r: Regex, m: Machine, last: u32) -> u32 {
+    c.begin_set()
+    c.add_first(r, m)
+    c.keep(r, m, last)
+}
+
+/// The set with nothing in it.
+fn Cache.empty(mut c: Cache, r: Regex, m: Machine, last: u32) -> u32 {
+    c.begin_set()
+    c.keep(r, m, last)
+}
+
+/// The set `set` with the machine's first state in it, too.
+fn Cache.join(mut c: Cache, r: Regex, m: Machine, set: u32, last: u32) -> u32 {
+    let old = c.known[set.to_u64()]
+    if old.joined > 0 {
+        let k = c.known[old.joined.to_u64() - 1]
+        if !k.waiting || k.last == last { return old.joined - 1 }
+    }
+    c.begin_set()
+    for i in old.from..old.to {
+        let s = c.states[i.to_u64()]
+        c.seen[s.to_u64()] = c.round
+        c.list.push(s)
+    }
+    c.add_first(r, m)
+    let emptied = c.emptied
+    let new = c.keep(r, m, last)
+    if c.emptied == emptied { c.known[set.to_u64()].joined = new + 1 }
+    new
+}
+
+/// Works out a step and remembers it if it's true everywhere. `at` is the place before the symbol, in the machine's direction.
+fn Cache.follow(mut c: Cache, r: Regex, m: Machine, arounds: [Vec<u64>], set: u32, symbol: u32, at: u64) -> u32 {
+    let old = c.known[set.to_u64()]
+    c.begin_set()
+    c.placed = false
+    for i in old.from..old.to {
+        let s = c.states[i.to_u64()]
+        if s == (if m.forward { m.states.stop } else { m.states.begin }) { c.accept = true }
+        c.seen[s.to_u64()] = c.round
+        c.list.push(s)
+    }
+    if old.waiting { c.pass_conditions(r, m, arounds, old.last, symbol, at) }
+    let result = KNOWN | (if c.accept { ACCEPT } else { 0 })
+    if symbol == EDGE {
+        result = result | DEAD
+    } else {
+        let now = std.mem.take(mut c.list)
+        c.begin_set()
+        c.take(r, m, now, symbol - 1)
+        if c.list.len() == 0 { result = result | (if m.anywhere { IDLE } else { DEAD }) }
+        if m.anywhere { c.add_first(r, m) }
+    }
+    let placed = c.placed
+    let emptied = c.emptied
+    let new = if result & DEAD != 0 { 0u32 } else { c.keep(r, m, symbol) }
+    result = result | new << ENTRY_BITS
+    if !placed && c.emptied == emptied {
+        if c.width > 0 {
+            c.steps[set.to_u64() * c.width + symbol.to_u64()] = result
+        } else {
+            c.few[few_place(set, symbol)] = Few { set, symbol, entry: result }
+        }
+    }
+    result
+}
+
+priv fn Cache.begin_set(mut c: Cache) {
+    c.list.clear()
+    c.accept = false
+    if c.round == 0xFFFF_FFFF {
+        for i in 0..c.seen.len() { c.seen[i] = 0 }
+        c.round = 0
+    }
+    c.round += 1
+}
+
+priv fn Cache.add_first(mut c: Cache, r: Regex, m: Machine) { c.add(r, m, if m.forward { m.states.begin } else { m.states.stop }) }
+
+/// Adds `state` and everything that's reached from it without a character or a condition.
+priv fn Cache.add(mut c: Cache, r: Regex, m: Machine, state: u32) {
+    c.todo.push(state)
+    while c.todo.try_pop() is .Some(s) {
+        c.work += 1
+        let i = s.to_u64()
+        if c.seen[i] == c.round { continue }
+        c.seen[i] = c.round
+        if m.forward { c.expand(r, m, s) } else { c.expand_back(r, m, s) }
+    }
+}
+
+priv fn Cache.expand(mut c: Cache, r: Regex, m: Machine, s: u32) {
+    if s == m.states.stop {
+        c.accept = true
+        c.list.push(s)
+        return
+    }
+    match r.states[s.to_u64()] {
+        .Split { a, b } => {
+            c.todo.push(a)
+            c.todo.push(b)
+        }
+        .Take { .. } | .If { .. } => { c.list.push(s) }
+        .Final => {}
+    }
+}
+
+/// Only states that something can come from matter, and the one it all begins with.
+priv fn Cache.expand_back(mut c: Cache, r: Regex, m: Machine, s: u32) {
+    let useful = s == m.states.begin
+    if useful { c.accept = true }
+    for k in r.came_from[s.to_u64()]..r.came_from[s.to_u64() + 1] {
+        c.work += 1
+        let from = r.sources[k.to_u64()]
+        if from < m.states.from || from >= m.states.to { continue }
+        if r.states[from.to_u64()] is .Split { .. } { c.todo.push(from) } else { useful = true }
+    }
+    if useful { c.list.push(s) }
+}
+
+/// Adds what's behind the conditions that hold here.
+priv fn Cache.pass_conditions(mut c: Cache, r: Regex, m: Machine, arounds: [Vec<u64>], last: u32, symbol: u32, at: u64) {
+    let (left, right) = if m.forward { (last, symbol) } else { (symbol, last) }
+    let i: u64 = 0
+    while i < c.list.len() {
+        let s = c.list[i]
+        i += 1
+        if m.forward {
+            if s != m.states.stop && r.states[s.to_u64()] is .If { cond, to } && c.holds(r, arounds, cond, left, right, at) { c.add(r, m, to) }
+            continue
+        }
+        for k in r.came_from[s.to_u64()]..r.came_from[s.to_u64() + 1] {
+            let from = r.sources[k.to_u64()]
+            c.work += 1
+            if from < m.states.from || from >= m.states.to || c.seen[from.to_u64()] == c.round { continue }
+            if r.states[from.to_u64()] is .If { cond, .. } && c.holds(r, arounds, cond, left, right, at) { c.add(r, m, from) }
+        }
+    }
+}
+
+priv fn Cache.holds(mut c: Cache, r: Regex, arounds: [Vec<u64>], cond: If, left: u32, right: u32, at: u64) -> bool {
+    match cond {
+        .Look(i) => {
+            c.placed = true
+            has_bit(arounds[i.to_u64()], at) == r.arounds[i.to_u64()].wanted
+        }
+        .TextStart => left == EDGE
+        .TextEnd => right == EDGE
+        .LineStart => left == EDGE || (r.flags.anchor_at_newline && is_in(r, r.newline, left))
+        .LineEnd => right == EDGE || (r.flags.anchor_at_newline && is_in(r, r.newline, right))
+        .WordStart => !is_in(r, r.word, left) && is_in(r, r.word, right)
+        .WordEnd => is_in(r, r.word, left) && !is_in(r, r.word, right)
+        .WordEdge => is_in(r, r.word, left) != is_in(r, r.word, right)
+        .NoWordEdge => is_in(r, r.word, left) == is_in(r, r.word, right)
+        .Next { set, wanted } => is_in(r, .Some(set), right) == wanted
+        .Last { set, wanted } => is_in(r, .Some(set), left) == wanted
+    }
+}
+
+priv fn is_in(r: Regex, set: Option<u32>, symbol: u32) -> bool {
+    if set is .Some(s) { symbol != EDGE && r.colors.in_set(s, symbol - 1) } else { false }
+}
+
+/// Goes over one character, from the states in `now`.
+priv fn Cache.take(mut c: Cache, r: Regex, m: Machine, now: [u32], color: u32) {
+    for s in now {
+        c.work += 1
+        if m.forward {
+            if s == m.states.stop { continue }
+            if r.states[s.to_u64()] is .Take { set, to } && r.colors.in_set(set, color) { c.add(r, m, to) }
+            continue
+        }
+        for k in r.came_from[s.to_u64()]..r.came_from[s.to_u64() + 1] {
+            c.work += 1
+            let from = r.sources[k.to_u64()]
+            if from < m.states.from || from >= m.states.to { continue }
+            if r.states[from.to_u64()] is .Take { set, .. } && r.colors.in_set(set, color) { c.add(r, m, from) }
+        }
+    }
+}
+
+/// The number of the set in `list`, which is added if it's new.
+priv fn Cache.keep(mut c: Cache, r: Regex, m: Machine, last: u32) -> u32 {
+    c.list.sort_unstable()
+    let waiting = c.has_conditions(r, m)
+    let last = if waiting { last } else { 0 }
+    let hash = (m.id.to_u64() << 32 | last.to_u64()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    for s in c.list { hash = (hash ^ hash >> 29 ^ s.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9) }
+    // The machine is part of the set, since sets of two machines go on in different ways.
+    c.list.push(m.id)
+    let bytes = (c.list.len() + c.width) * 4 + 28
+    if c.known.len() > 0 && c.size() + bytes > c.limit { c.clear() }
+    if (c.known.len() + 1) * 2 > c.table.len() { c.grow_table() }
+    let mask = c.table.len() - 1
+    let i = hash ^ hash >> 32
+    while c.table[i & mask] != 0 {
+        let k = c.table[i & mask] - 1
+        if c.is_same(k, last) { return k }
+        c.work += 1
+        i = i.wrapping_add(1)
+    }
+    let number = c.known.len().to_u32()
+    c.table[i & mask] = number + 1
+    let from = c.states.len().to_u32()
+    c.states.append_copy(c.list)
+    c.known.push(Known { from, to: c.states.len().to_u32() - 1, last, waiting, joined: 0 })
+    for _ in 0..c.width { c.steps.push(0) }
+    number
+}
+
+priv fn Cache.is_same(c: Cache, k: u32, last: u32) -> bool {
+    let old = c.known[k.to_u64()]
+    if old.last != last || (old.to - old.from).to_u64() + 1 != c.list.len() { return false }
+    for i in 0..c.list.len() { if c.states[old.from.to_u64() + i] != c.list[i] { return false } }
+    true
+}
+
+priv fn Cache.grow_table(mut c: Cache) {
+    let old = std.mem.take(mut c.table)
+    c.table = Vec.filled<u32>(old.len() * 2, 0)
+    let mask = c.table.len() - 1
+    for n in 0..c.known.len() {
+        let k = c.known[n]
+        let machine = c.states[k.to.to_u64()]
+        let hash = (machine.to_u64() << 32 | k.last.to_u64()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        for i in k.from..k.to { hash = (hash ^ hash >> 29 ^ c.states[i.to_u64()].to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9) }
+        let i = hash ^ hash >> 32
+        while c.table[i & mask] != 0 { i = i.wrapping_add(1) }
+        c.table[i & mask] = n.to_u32() + 1
+        c.work += 1
+    }
+}
+
+priv fn Cache.has_conditions(c: Cache, r: Regex, m: Machine) -> bool {
+    for s in c.list {
+        if m.forward {
+            if s != m.states.stop && r.states[s.to_u64()] is .If { .. } { return true }
+            continue
+        }
+        for k in r.came_from[s.to_u64()]..r.came_from[s.to_u64() + 1] {
+            let from = r.sources[k.to_u64()]
+            if from >= m.states.from && from < m.states.to && r.states[from.to_u64()] is .If { .. } { return true }
+        }
+    }
+    false
+}
+
+@inline
+priv fn has_bit(bits: [u64], i: u64) -> bool { bits[i / 64] >> (i % 64) & 1 != 0 }
+
+@inline
+priv fn set_bit(mut bits: Vec<u64>, i: u64) { bits[i / 64] = bits[i / 64] | 1u64 << (i % 64) }

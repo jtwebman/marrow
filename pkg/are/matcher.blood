@@ -1,0 +1,350 @@
+/// Finds matches. First one pass over the text says where the first match ends at the earliest, then the place where it
+/// begins is found, then its real end. If something wants to know, the match is then taken apart to find what the
+/// parentheses matched. Nothing recurses, and all of it can stop anywhere and go on.
+namespace are
+
+/// A part of a text, in bytes. `to` is the byte after it.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    /// The work allowed is done, but the match isn't. Call `step` again.
+    Unfinished
+    NoMatch
+    /// `span` has the answers.
+    Match
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Around(u32), Search, NextStart, TryStart, End, Starts, TakeApart, Found, Missing }
+
+/// Work space for matching one pattern, which can be used for many texts. The pattern and the text are passed to each
+/// call, and have to be the same until a search is over.
+pub struct Matcher {
+    priv pattern: Id
+    priv limit: u64
+    priv cache: Cache
+    priv marks: Marks = Marks {}
+    /// Where each lookaround of the pattern holds in this text.
+    priv arounds: Vec<Vec<u64>> = []
+    /// Where a match can begin, once it has paid off to find out.
+    priv starts: Vec<u64> = []
+    priv phase: Phase = .Missing
+    priv scan: Option<Scan> = .None
+    /// What the last scan found.
+    priv hit: Option<u64> = .None
+    /// Where the search began, and whether only a yes or no is wanted.
+    priv from: u64 = 0
+    priv ask: bool = false
+    /// The match being tried begins here, and can't begin after `close`.
+    priv begin: u64 = 0
+    priv close: u64 = 0
+    /// Its end can't be after this place, or before it if the shortest match is wanted.
+    priv end_limit: u64 = 0
+    /// Work spent on places where no match begins.
+    priv wasted: u64 = 0
+    priv frames: Vec<Frame> = []
+    /// Whether the last frame that's done matched.
+    priv matched: bool = false
+    /// Where rounds of repeats end, for frames that may have to go back.
+    priv ends: Vec<u64> = []
+    /// The match and its captures. A `from` after `to` stands for none.
+    priv spans: Vec<Span> = []
+    /// All the work ever done, for tests.
+    priv work: u64 = 0
+    priv budget: i64 = 0
+}
+
+/// What makes two patterns the same.
+@derive(Eq)
+priv struct Id { text: str, flags: Flags }
+
+priv const NOWHERE: Span = Span { from: 1, to: 0 }
+
+/// A part of the match that's being taken apart.
+@derive(Copy)
+struct Frame {
+    plan: u32
+    from: u64
+    to: u64
+    stage: Stage = .New
+    mid: u64 = 0
+    /// Which round or branch it's at.
+    k: u32 = 0
+    /// How many rounds are known to be fine, and which one is being looked at.
+    verified: u32 = 0
+    checking: u32 = 0
+    least: u32 = 0
+    most: u32 = 0
+    /// Where its part of `Matcher.ends` begins.
+    ends_from: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Stage { New, Marked, Middle, Right, Left, Both, Branch, Empty, Rounds, Pick, Endpoint, Verify }
+
+/// The least memory a matcher makes do with, in bytes, besides the pattern's own size.
+pub const MIN_MEMORY: u64 = 1 << 16
+
+/// `memory` is about how many bytes it may take. A match that needs more fails.
+pub fn Matcher.new(r: Regex, memory: u64) -> Matcher {
+    let limit = std.num.max(memory, MIN_MEMORY)
+    Matcher { pattern: r.id(), limit, cache: Cache.new(r, limit / 2) }
+}
+
+fn Regex.id(r: Regex) -> Id { Id { text: r.pattern.clone(), flags: r.flags } }
+
+/// Makes it ready for a text, which must be valid UTF-8. A matcher that belonged to another pattern forgets that one.
+pub fn Matcher.open(mut m: Matcher, r: Regex, text: [u8]) {
+    if m.pattern.text != r.pattern || m.pattern.flags != r.flags {
+        m.pattern = r.id()
+        m.cache = Cache.new(r, m.limit / 2)
+    }
+    m.arounds.clear()
+    m.starts.clear()
+    m.wasted = 0
+    m.seek(text, 0)
+}
+
+/// Looks for the first match at or after byte `from`, which must be the start of a character. `^` and lookbehind still see
+/// what's before it. There's none if it's after the end.
+pub fn Matcher.seek(mut m: Matcher, text: [u8], from: u64) {
+    m.from = from
+    m.ask = false
+    m.close = from
+    m.scan = .None
+    m.frames.clear()
+    m.ends.clear()
+    m.phase = if from > text.len() { .Missing } else { .Around(0) }
+}
+
+/// Only says whether there's a match, which is quicker.
+pub fn Matcher.only_ask(mut m: Matcher) { m.ask = true }
+
+/// The place of a group in the match, or of the whole match for 0. None if it took no part in it.
+pub fn Matcher.span(m: Matcher, group: u32) -> Option<Span> {
+    if !(m.phase is .Found) || m.ask || group.to_u64() >= m.spans.len() { return .None }
+    let s = m.spans[group.to_u64()]
+    if s.from > s.to { .None } else { .Some(s) }
+}
+
+/// How much work it has done since it was made, in the units of `step`.
+pub fn Matcher.work(m: Matcher) -> u64 { m.work }
+
+/// About how many bytes it takes now.
+pub fn Matcher.size(m: Matcher) -> u64 {
+    let around: u64 = 0
+    for a in m.arounds { around += a.len() * 8 }
+    m.cache.size() + around + (m.marks.bits.len() + m.starts.len() + m.ends.len()) * 8 + m.marks.rounds.len() + m.frames.len() * 80 + m.spans.len() * 16
+}
+
+/// Whether the text has a match at or after byte `from`, with no limit on the work.
+pub fn Matcher.find(mut m: Matcher, r: Regex, text: [u8], from: u64) -> bool fails { Error } {
+    m.seek(text, from)
+    loop {
+        match m.step(r, text, 1_000_000)? {
+            .Unfinished => {}
+            .NoMatch => { return false }
+            .Match => { return true }
+        }
+    }
+}
+
+/// Goes on with the search for about `work` characters. A step may do somewhat more.
+pub fn Matcher.step(mut m: Matcher, r: Regex, text: [u8], work: u64) -> Progress fails { Error } {
+    m.budget = std.num.clamp(work, 1, 1 << 40).to_i64()
+    let given = m.budget
+    let result = m.steps(r, text)
+    m.work += (given - m.budget).to_u64()
+    if result is .None { fail gave_up() }
+    result ?? .NoMatch
+}
+
+/// `.None` if it needs more memory than it may take.
+priv fn Matcher.steps(mut m: Matcher, r: Regex, text: [u8]) -> Option<Progress> {
+    loop {
+        if m.scan is .Some(scan) {
+            let s = scan
+            let before = m.budget
+            let done = s.run(r, text, mut m.cache, mut m.marks, m.arounds, mut m.budget)
+            if m.phase is .End { m.wasted += (before - m.budget).to_u64() }
+            m.scan = .Some(s)
+            if !done { return .Some(.Unfinished) }
+            m.hit = s.found
+            m.scan = .None
+            if m.phase is .Search { m.begin = s.cold }
+        }
+        if m.phase is .Found { return .Some(.Match) }
+        if m.phase is .Missing { return .Some(.NoMatch) }
+        if m.budget <= 0 { return .Some(.Unfinished) }
+        m.budget -= 1
+        if !m.advance(r, text) { return .None }
+    }
+}
+
+priv fn ask_machine(states: Fragment, id: u64, forward: bool, anywhere: bool) -> Machine {
+    Machine { id: id.to_u32() * 4 + (if forward { 1 } else { 0 }) + (if anywhere { 2 } else { 0 }), states, forward, anywhere }
+}
+
+fn Regex.machine(r: Regex, plan: u32, forward: bool) -> Machine { ask_machine(r.plans.all[plan.to_u64()].states, plan.to_u64(), forward, false) }
+
+/// Whether another `bytes` fit.
+fn Matcher.has_room(m: Matcher, bytes: u64) -> bool { m.size() - m.cache.size() + bytes <= m.limit / 2 }
+
+/// Marks for the places from `from` to `to`. False if there's no room.
+fn Matcher.make_marks(mut m: Matcher, from: u64, to: u64) -> bool {
+    let words = (to - from) / 64 + 1
+    m.marks.base = from
+    m.marks.rounds.clear()
+    m.marks.bits.clear()
+    if words > m.marks.bits.cap() && !m.has_room(words * 8) { return false }
+    m.budget -= (words / 8).to_i64()
+    m.marks.bits.reserve(words)
+    for _ in 0..words { m.marks.bits.push(0) }
+    true
+}
+
+fn Matcher.make_rounds(mut m: Matcher, from: u64, to: u64) -> bool {
+    let places = to - from + 1
+    m.marks.base = from
+    m.marks.bits.clear()
+    m.marks.rounds.clear()
+    if places > m.marks.rounds.cap() && !m.has_room(places) { return false }
+    m.budget -= (places / 16).to_i64()
+    m.marks.rounds.reserve(places)
+    for _ in 0..places { m.marks.rounds.push(NEVER) }
+    m.marks.rounds[places - 1] = 0
+    true
+}
+
+/// Decides what to do next, after a scan or a part is done. False if there's no room.
+priv fn Matcher.advance(mut m: Matcher, r: Regex, text: [u8]) -> bool {
+    let root = r.plans.root
+    match m.phase {
+        .Around(i) => {
+            let k = i.to_u64()
+            if k > m.arounds.len() { m.arounds.push(std.mem.take(mut m.marks.bits)) }
+            if m.arounds.len() >= r.arounds.len() {
+                m.phase = .Search
+                m.search(r, text)
+                return true
+            }
+            if !m.make_marks(0, text.len()) { return false }
+            let a = r.arounds[m.arounds.len()]
+            let machine = ask_machine(a.states, r.plans.all.len() + m.arounds.len(), !a.ahead, true)
+            let (at, limit) = if a.ahead { (text.len(), 0u64) } else { (0u64, text.len()) }
+            m.scan = .Some(Scan { machine, aim: .Mark, at, limit })
+            m.phase = .Around(m.arounds.len().to_u32() + 1)
+        }
+        .Search => {
+            if m.hit is .Some(close) {
+                m.close = close
+                m.phase = if m.ask && !r.has_refs { .Found } else { .TryStart }
+            } else {
+                m.phase = .Missing
+            }
+        }
+        .TryStart => {
+            if m.starts.len() == 0 && m.wasted > text.len() * 4 + 1000 {
+                if !m.make_marks(0, text.len()) { return false }
+                m.phase = .Starts
+                m.scan = .Some(Scan { machine: ask_machine(r.plans.all[root.to_u64()].states, root.to_u64(), false, true), aim: .Mark, at: text.len(), limit: 0 })
+                return true
+            }
+            if m.starts.len() > 0 && !has_bit(m.starts, m.begin) {
+                m.phase = .NextStart
+                return true
+            }
+            m.end_limit = if r.prefers_less(root) { m.begin } else { text.len() }
+            m.try_end(r, text)
+        }
+        .Starts => {
+            m.starts = std.mem.take(mut m.marks.bits)
+            m.phase = .TryStart
+        }
+        .End => {
+            if m.hit is .Some(end) {
+                m.reset_spans(r)
+                m.spans[0] = Span { from: m.begin, to: end }
+                if r.plans.all[root.to_u64()].flags & (CAPTURES | REFERS) == 0 {
+                    m.phase = .Found
+                } else {
+                    m.frames.push(Frame { plan: root, from: m.begin, to: end })
+                    m.phase = .TakeApart
+                }
+            } else {
+                m.phase = .NextStart
+            }
+        }
+        .NextStart => {
+            if m.begin < m.close {
+                m.begin = char_after(text, m.begin)
+                m.phase = .TryStart
+            } else if m.close < text.len() && char_after(text, m.close) < text.len() {
+                m.close = char_after(text, m.close)
+                m.phase = .Search
+                m.search(r, text)
+            } else {
+                // Stock doesn't look for an empty match at the very end once others have failed.
+                m.phase = .Missing
+            }
+        }
+        .TakeApart => {
+            if m.frames.len() > 0 { return m.take_apart(r, text) }
+            if m.matched {
+                m.phase = .Found
+                return true
+            }
+            let end = m.spans[0].to
+            if r.prefers_less(root) {
+                if end == text.len() {
+                    m.phase = .NextStart
+                    return true
+                }
+                m.end_limit = char_after(text, end)
+            } else {
+                if end == m.begin {
+                    m.phase = .NextStart
+                    return true
+                }
+                m.end_limit = char_before(text, end)
+            }
+            m.try_end(r, text)
+        }
+        .Found | .Missing => {}
+    }
+    true
+}
+
+priv fn char_after(text: [u8], i: u64) -> u64 { i + char_size(text, i) }
+
+fn Regex.prefers_less(r: Regex, plan: u32) -> bool { r.plans.all[plan.to_u64()].flags & SHORTER != 0 }
+
+priv fn Matcher.reset_spans(mut m: Matcher, r: Regex) {
+    m.spans.clear()
+    for _ in 0..r.groups + 1 { m.spans.push(NOWHERE) }
+}
+
+/// Looks for the earliest end of any match from `close` on.
+priv fn Matcher.search(mut m: Matcher, r: Regex, text: [u8]) {
+    let root = r.plans.root.to_u64()
+    m.scan = .Some(Scan { machine: ask_machine(r.plans.all[root].states, root, true, true), aim: .First, at: m.close, limit: text.len(), least: m.close })
+}
+
+/// Looks for the end of a match that begins at `begin`.
+priv fn Matcher.try_end(mut m: Matcher, r: Regex, text: [u8]) {
+    m.phase = .End
+    let less = r.prefers_less(r.plans.root)
+    m.look(r, r.plans.root, m.begin, if less { m.end_limit } else { m.begin }, if less { text.len() } else { m.end_limit })
+}
+
+/// Looks for where a part that begins at `at` ends, between `least` and `limit`: the place it prefers.
+fn Matcher.look(mut m: Matcher, r: Regex, plan: u32, at: u64, least: u64, limit: u64) {
+    m.scan = .Some(Scan { machine: r.machine(plan, true), aim: if r.prefers_less(plan) { .First } else { .Last }, at, least, limit })
+}
+
+/// Looks whether a part can go from `at` to exactly `end`.
+fn Matcher.look_exactly(mut m: Matcher, r: Regex, plan: u32, at: u64, end: u64) {
+    m.scan = .Some(Scan { machine: r.machine(plan, true), aim: .First, at, least: end, limit: end })
+}

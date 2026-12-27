@@ -172,7 +172,14 @@ TYPES = {
     "name": ["''", "'a'", "'b'", "'ab'", "'é'", "null", "'z'", "'%s'" % ("a" * 70), "'%s'" % ("a" * 63), "'b'::text"],
     '"char"': ["''", "'a'", "'b'", "'abc'", "'z'", "null", "'\\101'"],
     "xid": ["'0'", "'1'", "'7'", "'4294967295'", "null"],
+    "int[]": ["'{}'", "'{1}'", "'{1,2}'", "array[1,2,3]", "'{1,NULL}'", "'{NULL}'", "'{{1,2},{3,4}}'", "'[0:1]={1,2}'", "null", "array[2]", "'{3,1}'"],
+    "text[]": ["'{}'", "'{a}'", "'{a,b}'", "array['b','a']", "'{NULL,a}'", "'{\"a,b\",\"\"}'", "array['é','null']", "null", "'{{a},{b}}'", "'{ab}'"],
+    "varchar(4)[]": ["'{}'", "'{a,abcd}'", "'{abcde}'", "array['b ']", "'{\"ab   \"}'", "null"],
+    "numeric(6,2)[]": ["'{}'", "'{1,1.5}'", "array[1.0]", "'{2.255,NULL}'", "'{nan}'", "null", "'{12345}'"],
+    "timestamptz[]": ["'{}'", "'{2020-01-01 00:00:00+00}'", "'{infinity,NULL}'", "null"],
+    "bool[]": ["'{}'", "'{t,f}'", "array[true]", "'{t,NULL}'", "null"],
 }
+LISTS = {"int[]": "1", "text[]": "'a'::text", "varchar(4)[]": "'b'::varchar", "numeric(6,2)[]": "1.5", "bool[]": "true", "timestamptz[]": "'2020-01-01'::timestamptz"}
 NUMBERS = ("int", "smallint", "bigint", "numeric(6,2)", "numeric", "float8", "real")
 WORDS = ("text", "varchar(4)", "char(4)", "char", "bpchar", "name")
 
@@ -241,6 +248,9 @@ def value(r, t, table):
         if n:
             return r.choice(["%s", "%s || 'x'", "coalesce(%s, 'none')", "'<' || %s"]) % n
     n = table.of(r, (t,))
+    if n and t in LISTS:
+        one = LISTS[t]
+        return r.choice(["%s", "%s || " + one, one + " || %s", "%s || %s", "array_remove(%s, " + one + ")", "(%s)[2:]", "coalesce(%s, '{}')", "array_append(%s, null)"]).replace("%s", n)
     return n or literal(r, t)
 
 
@@ -293,7 +303,11 @@ def condition(r, table):
         n = r.choice(table.key)
         t = dict(table.columns)[n]
     k = r.random()
-    if k < 0.55:
+    if t in LISTS and r.random() < 0.5:
+        out = r.choice(["%s = any (%s)" % (LISTS[t], n), "%s <> all (%s)" % (LISTS[t], n), "%s @> %s" % (n, literal(r, t)), "%s && %s" % (n, literal(r, t)), "%s[1] = %s" % (n, LISTS[t]), "cardinality(%s) > 1" % n])
+    elif t + "[]" in LISTS and r.random() < 0.25:
+        out = "%s = any (%s)" % (n, literal(r, t + "[]"))
+    elif k < 0.55:
         out = "%s %s %s" % (n, r.choice(["=", "=", "=", "<", ">", "<=", ">=", "<>"]), literal(r, t))
     elif k < 0.65:
         out = "%s is %snull" % (n, r.choice(["", "not "]))
@@ -342,6 +356,13 @@ def insert(r, tables):
 def update(r, tables):
     table = r.choice(tables)
     some = r.sample(table.columns, r.randint(1, min(2, len(table.columns))))
+    lists = [(n, t) for n, t in table.columns if t in LISTS]
+    if lists and r.random() < 0.35:
+        n, t = r.choice(lists)
+        one = r.choice([LISTS[t], LISTS[t], "null", "%s[1]" % n])
+        part = lambda: r.choice(["%s[%d] = %s" % (n, r.randint(-1, 5), one), "%s[%d] = %s" % (n, r.randint(1, 3), one), "%s[%s:%s] = %s" % (n, r.choice(["", 1, 2, 0]), r.choice(["", 1, 2, 4]), literal(r, t)),
+                                 "%s[%d][%d] = %s" % (n, r.randint(1, 3), r.randint(1, 2), one), "%s[%d:%d][%d:%d] = %s" % (n, r.randint(1, 2), r.randint(1, 2), r.randint(1, 2), r.randint(1, 2), literal(r, t))])
+        return "update %s set %s%s" % (table.name, ", ".join(part() for _ in range(r.choice([1, 1, 2]))), where(r, table, 0.85)) + returning(r, table)
     return "update %s set %s%s" % (table.name, ", ".join("%s = %s" % (n, "default" if r.random() < 0.05 else value(r, t, table)) for n, t in some), where(r, table, 0.85)) + returning(r, table)
 
 
@@ -692,6 +713,10 @@ def allowed(statement, a, b, before, script):
             return "a mistake in an index's condition, after a part that isn't true"
         if a == "waits" and b.startswith("ok") and re.match(r"drop index|select", statement):
             return "whoever reads holds nothing"
+    if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith("ok"):
+        return "arrays of two kinds of text"
+    if statement.startswith("update") and a.startswith("ok") and b.startswith("err\t2202E\tupper bound"):
+        return "a slice that ends before it starts"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):

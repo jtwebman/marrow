@@ -1,0 +1,187 @@
+/// Reading the tables that scripts/collation_tables.py makes.
+///
+/// Every character has an entry of 32 bits. Under 0xC0 in its low byte it's a whole collation element: 16 bits of primary
+/// weight, 8 of secondary, 8 of tertiary. Otherwise the low byte says where the rest is. A language has entries of its own
+/// for some characters and leaves the others to the root.
+namespace collate
+
+const NOTHING: u32 = 0xC0
+const LONG_PRIMARY: u32 = 0xC1
+const FEW: u32 = 0xC4
+const FULL: u32 = 0xC5
+const RUNS: u32 = 0xC6
+const LINEAR: u32 = 0xC7
+
+const COMMON: u64 = 0x0500
+const COMMON_LOWER: u64 = 0x0500_0500
+
+/// Weights in one primary lead byte: 251 second bytes with 254 third ones.
+const THIRD: u64 = 254
+const LEAD: u64 = 251 * 254
+
+const TAIL: u64 = 0x8000
+const LAST: u32 = 0x8000_0000
+
+const HANGUL: u64 = 1
+const BACKWARDS: u64 = 2
+const SHIFTED: u64 = 4
+const CASE_LEVEL: u64 = 8
+const CASE_LOWER: u64 = 16
+const CASE_UPPER: u64 = 32
+
+fn root_byte(at: u64) -> u64 {
+    let t: [u8] = ROOT
+    t[at].to_u64()
+}
+
+fn root_half(at: u64) -> u64 {
+    let t: [u8] = ROOT
+    std.bytes.load_u16_le(t, at).to_u64()
+}
+
+fn root_word(at: u64) -> u32 {
+    let t: [u8] = ROOT
+    std.bytes.load_u32_le(t, at)
+}
+
+fn own_half(at: u64) -> u64 {
+    let t: [u8] = LANGUAGES
+    std.bytes.load_u16_le(t, at).to_u64()
+}
+
+fn own_word(at: u64) -> u32 {
+    let t: [u8] = LANGUAGES
+    std.bytes.load_u32_le(t, at)
+}
+
+/// Where a language's own entries are.
+struct Language {
+    flags: u64
+    listed: u64
+    list: u64
+    dense: u64
+    base: u64
+    tails: u64
+    tail_list: u64
+    /// Which of the entries' characters / 64 % 64 there are, to turn most characters away at once.
+    mask: u64
+    tail_mask: u64
+    orders: u64
+    order_list: u64
+}
+
+fn Language.of(number: u64) -> Language requires number < LANGUAGE_COUNT {
+    let at = LANGUAGE_RECORDS + number * 52
+    let field = [0u64; 13]
+    for i in 0..13 { field[i] = own_word(at + i * 4).to_u64() }
+    Language {
+        flags: field[0], listed: field[1], list: field[2], dense: field[3], base: field[4], tails: field[5], tail_list: field[6]
+        mask: field[7] | field[8] << 32, tail_mask: field[9] | field[10] << 32, orders: field[11], order_list: field[12]
+    }
+}
+
+/// `own` says whose pools the rest is in.
+@derive(Copy, Eq)
+struct Entry { word: u32, own: bool }
+
+@inline
+fn in_mask(mask: u64, c: u32) -> bool { mask >> (c.to_u64() >> 6 & 63) & 1 == 1 }
+
+@inline
+fn Language.entry(l: Language, c: u32) -> Entry {
+    if in_mask(l.mask, c) && l.find(c) is .Some(word) { return Entry { word, own: true } }
+    if l.dense != 0 && c >= 0x4E00 && c < 0xA000 {
+        let place = own_half(l.dense + (c - 0x4E00).to_u64() * 2)
+        if place != 0xFFFF { return Entry { word: dense_entry(l.base, place), own: true } }
+    }
+    Entry { word: root_entry(c), own: false }
+}
+
+priv fn dense_entry(base: u64, place: u64) -> u32 {
+    let n = (base & 0xFF_FFFF) - 4 * THIRD + place
+    ((base >> 24) + n / LEAD << 24 | n % LEAD / THIRD + 4 << 16 | n % THIRD + 2 << 8).to_u32() | LONG_PRIMARY
+}
+
+priv fn Language.find(l: Language, c: u32) -> Option<u32> {
+    let low: u64 = 0
+    let high = l.listed
+    while low < high {
+        let middle = (low + high) / 2
+        let at = l.list + middle * 8
+        let there = own_word(at)
+        if there == c { return .Some(own_word(at + 4)) }
+        if there < c { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+fn root_entry(c: u32) -> u32 {
+    let c = c.to_u64()
+    let middle = root_half(ROOT_TOP + (c >> 11) * 2)
+    let block = root_half(ROOT_MIDDLE + (middle * 32 + (c >> 6 & 31)) * 2)
+    root_word(ROOT_BLOCKS + (block * 64 + (c & 63)) * 4)
+}
+
+/// 0, a combining class, or 256 + the place in PARTS of what the character is made of. The top bit is TAIL.
+fn form_of(c: u32) -> u64 {
+    let c = c.to_u64()
+    let middle = root_half(ROOT_FORM_TOP + (c >> 11) * 2)
+    let block = root_half(ROOT_FORM_MIDDLE + (middle * 32 + (c >> 6 & 31)) * 2)
+    root_half(ROOT_FORM_BLOCKS + (block * 64 + (c & 63)) * 2)
+}
+
+/// Whether the character may count together with what's before it: a mark, or a later part of a run.
+/// Text can be cut in two before any other character without changing its weights.
+@inline
+fn Language.is_tail(l: Language, c: u32) -> bool {
+    form_of(c) & TAIL != 0 || in_mask(l.tail_mask, c) && l.own_tail(c)
+}
+
+priv fn Language.own_tail(l: Language, c: u32) -> bool {
+    let low: u64 = 0
+    let high = l.tails
+    while low < high {
+        let middle = (low + high) / 2
+        let there = own_word(l.tail_list + middle * 4)
+        if there == c { return true }
+        if there < c { low = middle + 1 } else { high = middle }
+    }
+    false
+}
+
+fn is_hangul_syllable(c: u32) -> bool { c >= 0xAC00 && c < 0xD7A4 }
+
+/// The first weight of a character that the tables say nothing about: Han by radical and strokes, then what isn't assigned.
+fn implicit_primary(c: u32) -> u64 {
+    let c = c.to_u64()
+    for i in 0..COUNT_HAN {
+        let at = ROOT_HAN + i * 12
+        let first = root_word(at).to_u64()
+        if c >= first && c <= root_word(at + 4).to_u64() {
+            let place = root_word(at + 8).to_u64() + c - first
+            let rank = root_half(ROOT_RANKS + place * 2) | (root_byte(ROOT_RANKS_HIGH + place / 8) >> (place % 8) & 1) << 16
+            return 0x84 + rank / LEAD << 24 | rank % LEAD / THIRD + 4 << 16 | rank % THIRD + 2 << 8
+        }
+    }
+    0xE400_0000 | c / 62500 + 4 << 16 | c / 250 % 250 + 4 << 8 | c % 250 + 4
+}
+
+fn linear_primary(word: u32, c: u32) -> u64 {
+    let at = ROOT_LINEARS + (word >> 8).to_u64() * 12
+    let first = root_word(at + 4).to_u64()
+    let n = (first & 0xFF_FFFF) + (c - root_word(at)).to_u64() * root_word(at + 8).to_u64()
+    (first >> 24) << 24 | n / THIRD << 16 | n % THIRD + 2 << 8
+}
+
+/// The value of a decimal digit of any script.
+fn digit_value(c: u32) -> Option<u64> {
+    if c < 0x80 { return if c >= '0' && c <= '9' { .Some((c - '0').to_u64()) } else { .None } }
+    let low: u64 = 0
+    let high = COUNT_DIGITS
+    while low < high {
+        let middle = (low + high) / 2
+        let zero = root_word(ROOT_DIGITS + middle * 4)
+        if c < zero { high = middle } else if c > zero + 9 { low = middle + 1 } else { return .Some((c - zero).to_u64()) }
+    }
+    .None
+}

@@ -48,6 +48,13 @@ VALUES = {
     "oid": [0, 4294967295, 16777217],
     "name": ["pg_class", "", "n" * 80],
     '"char"': ["r", "\\101", ""],
+    "int[]": [[], [1, None, 3], [[1, 2], [3, 4]]],
+    "text[]": [["a", 'say "hi"', None, "NULL", "", "x,y", "{}"], ["caf\u00e9"]],
+    "uuid[]": [[uuid.UUID(int=0)], []],
+    "numeric(8,2)[]": [[Decimal("1.005"), Decimal("7")]],
+    "timestamptz[]": [[dt.datetime(2026, 12, 27, 9, 30, tzinfo=UTC), None]],
+    "bool[]": [[True, None, False]],
+    "float8[]": [[0.5, -1e300]],
 }
 
 with psycopg.connect(where, autocommit=True) as conn:
@@ -69,6 +76,24 @@ with psycopg.connect(where, autocommit=True) as conn:
     for kind, name in zip(VALUES, names):
         for v in VALUES[kind]:
             print(kind, conn.execute(sql.SQL("select count(*), min(id) from every where {} = %s").format(sql.Identifier(name)), [v]).fetchone())
+
+    step("lists")
+    conn.execute("create table posts (id int primary key, tags text[] not null default '{}', scores int[])")
+    conn.cursor().executemany("insert into posts values (%s, %s, %s)", [(1, ["a", "b"], [1, 2]), (2, [], None), (3, ["b"], [5])])
+    for binary in (False, True):
+        ask = lambda q, *a: print(q, conn.execute(q, a, binary=binary).fetchall())
+        ask("select id from posts where id = any (%s) order by id", [1, 3, 9])
+        ask("select id from posts where id <> all (%s) order by id", [1, 3, 9])
+        ask("select id from posts where id = any (%s)", [])
+        ask("select id from posts where %s = any (tags) order by id", "b")
+        ask("select id, tags from posts where tags @> %s order by id", ["b"])
+        ask("select id from posts where tags && %s::text[] order by id", ["a", "z"])
+        ask("select tags || %s::text, cardinality(tags), tags[1], scores[1:1] from posts order by id", "new")
+        ask("update posts set tags = array_append(tags, %s) where id = %s returning old.tags, new.tags", "c", 2)
+        ask("update posts set scores[2] = %s where id = 3 returning scores", 6)
+    failing(conn.execute, "select id from posts where id = any (%s)", ["x"])
+    failing(conn.execute, "insert into posts values (4, null)")
+    conn.execute("drop table posts")
 
     step("xid only takes its own")
     conn.execute("create table marks (x xid)")

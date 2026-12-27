@@ -14,7 +14,7 @@ CREATE TABLE
 app=> insert into t values (1, 'one'), (2, 'two') returning a;
 ```
 
-Tables with primary keys, unique and check rules, indexes (also partial, on expressions and with `INCLUDE`), `SELECT` from one table with `WHERE`, `ORDER BY`, `LIMIT` and simple totals, `INSERT`, `UPDATE`, `DELETE`, `RETURNING`, and transactions with savepoints at both isolation levels. Also `COPY`, `SET` and, in the server, time limits. Joins, `GROUP BY`, and foreign keys aren't there yet. `marrow serve app.db` lets programs on the same computer use the database with `psql` or an ordinary Postgres driver. psycopg and node-postgres are tested. You build it from source: `blood build marrow_app.main -o marrow`.
+Tables with primary keys, unique and check rules, indexes (also partial, on expressions and with `INCLUDE`), `SELECT` from one table with `WHERE`, `ORDER BY`, `LIMIT` and simple totals, `INSERT`, `UPDATE`, `DELETE`, `RETURNING`, and transactions with savepoints at both isolation levels. Columns can be arrays. Also `COPY`, `SET` and, in the server, time limits. Joins, `GROUP BY`, and foreign keys aren't there yet. `marrow serve app.db` lets programs on the same computer use the database with `psql` or an ordinary Postgres driver. psycopg and node-postgres are tested. You build it from source: `blood build marrow_app.main -o marrow`.
 
 ## The plan in short
 
