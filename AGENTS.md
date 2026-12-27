@@ -64,6 +64,18 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Helpers share one scratch folder. Give each its own uniquely named folder there, and delete only that one.
 - Don't run two `blood build`s in one workspace at the same time.
 - `Map` and `Set` can be slowed down by hostile keys. Use `std.SecureMap` for anything a client controls.
+- Keep `.with { .. }` blocks one line long and do the work in a function: `x.with { mut b => try s.work(mut b, ..) }`. Nesting two while changing an outer variable fails with `block_expand`.
+- `try` wraps one failure type. For several, give the result a type: `let x: Option<T> = try f()`.
+- `region`, `move` and `test` are keywords, also in patterns. A pattern can't bind `mut`.
+- `x is .A | .B` doesn't look inside an `Option`. Write `.Some(.A | .B)`.
+- Type and function names are unique in the whole namespace, test files included, even when `priv`.
+- `errdefer x.close()` conflicts with moving `x` later and then using `?`. Split the function.
+- `dbg(x)` returns its argument, so write `let _ = dbg(x)`.
+- Closures with typed parameters and a return type can't be stored. Use a named function.
+- Passing a list literal as a `[X]` moves elements that can't be copied. Bind it to a name first.
+- `sql.Ast.position` walks the whole query, so call it only for errors.
+- `blood test --seeds START:COUNT` runs only seeded tests and skips the others. With it, the time limit must name the test: `--timeout "store.the test's name=300"`; a bare number is refused, so read the output, not just the exit code of a pipe.
+- Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 

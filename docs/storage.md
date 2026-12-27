@@ -99,15 +99,17 @@ Its changed pages and its history are written out as memory fills, and all of it
 
 - **Transaction number:** 64 bits, given at the first write, never reused.
 - **Row:** its values, the number of the transaction that last changed it, and a pointer to its previous version. Both can be dropped once everyone can see the row, but only together with a log record, because replay must find the row exactly as it was (R22).
-- **Commit list:** transaction number to commit order, in cache pages that aren't logged. After a restart, everything still in the tables is committed, so the list starts empty.
-- **Reading:** take the row if its transaction is ours or committed before our snapshot. Otherwise follow history back until one is.
-- **Writing:** if the row's last change isn't finished and isn't ours, wait for that transaction. If it committed after our snapshot, read committed looks at the new version again, and repeatable read fails with `40001`.
+- **Commit list:** which transactions are unfinished, and where in the log the others committed. Kept in memory only. After a restart, everything still in the tables is committed, so the list starts empty.
+- **Reading:** take the row if its transaction is ours or committed before our snapshot. Otherwise follow history back until one is. The transaction is looked up while the row's page is locked: if it's rolling back, it could otherwise undo the row and end in between, and look committed.
+- **Our own changes always show,** also those the same statement just made. So a statement that reads what it changes must work out all its new rows first, and an open cursor must be read to its end before its table is changed.
+- **Writing:** if the row's last change isn't finished and isn't ours, wait for that transaction, and for its flush once it commits (R3). If it committed after our snapshot, read committed takes hold of the row (`Write.Lock`) and looks at the new version again, and repeatable read fails with `40001`.
 - **Row locks** are the unfinished change itself. Locks without a change (`FOR UPDATE`) are kept in memory only, since a crash ends every transaction anyway.
-- **Deadlocks:** a transaction waits for one other at a time, so before waiting we follow the chain. If it leads back to us, fail with `40P01`.
+- **Deadlocks:** a transaction waits for one other at a time, so before waiting we follow the chain. If it leads back to us, fail with `40P01`. Going back to a savepoint gives rows back, so everyone who waits for that transaction then looks again; otherwise they'd wait for nothing, and could look like part of a deadlock.
 - **Rollback and savepoints:** walk the transaction's history backwards, undoing each change and logging the undo.
 - **A snapshot is one number:** how far the log was flushed when it was taken. A commit is visible if its record is before that, which is R3 without any extra bookkeeping. The commit record enters the log, and its place enters the commit list, under one lock; otherwise a reader could look in between and see the same commit both ways.
 - **The commit list is short:** it holds unfinished transactions, and those that finished after the oldest snapshot. A transaction that isn't in it can be seen by everyone. A number below which that's true for all is kept beside it, so most rows need no lookup.
 - **The oldest snapshot:** each loop keeps a list of its own snapshots, and takes the flushed position while holding that list's lock. The cleaner reads the flushed position first and the lists after, so it can't miss one.
+- **Time limit:** a snapshot can be cut off when its time is up, and what only it needed then goes. A reader checks after every step whether its snapshot still counts, and throws away what it read if not. A write checks too, with the row locked: a conflict it should find may be forgotten by then.
 
 ### What a change does
 

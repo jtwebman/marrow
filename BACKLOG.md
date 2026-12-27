@@ -91,12 +91,14 @@ None right now.
 
 ### S2-6b Undo what didn't commit
 - status: doing
+- note: `txn.blood`, `txns.blood`, `undo.blood`, `old.blood`, `history.blood`. `Store.write`, `commit`, `undo_to`, `roll_back`, and `Store.clean` for a helper thread. Every worker needs `Store.retire` at its end.
 - deps: S2-6a
 - do: transactions in the log, old versions in history files, rollback, and recovery that undoes what didn't commit, big values that nothing points to included.
 - done when: crashing at every single write in long random runs keeps every confirmed commit and shows no half-finished one.
 
 ### S2-7 Transactions and history
-- status: todo
+- status: doing
+- note: `snapshots.blood`, `view.blood`, `waits.blood`. Read with `Store.read` and `scan_seen` through a `View`; write with a snapshot to be told about conflicts. `isolation_tests.blood` checks every read against the log's order of commits. Someone must call `cut_off` with the clock, `clean` and `drop_history`. Refusing serializable is up to S3-4.
 - deps: S2-6b
 - do: many open write transactions, read committed and repeatable read, row locks with deadlock detection, savepoints, old versions in the history area with cleanup at each commit, and the 10-minute limit. Refuse serializable for now.
 - done when: random concurrent histories pass an isolation check, a read held open to its limit always sees its start point, a transaction bigger than memory works, and history shrinks back afterwards.
@@ -104,7 +106,7 @@ None right now.
 ### S2-8 Memory budget and disk reserve
 - status: todo
 - deps: S2-7
-- do: count memory before allocating, spill when over budget, reserve WAL and emergency space, and watch free space.
+- do: count memory before allocating, spill when over budget (also the list of commits while a snapshot is held for long: about 100 bytes a transaction now, or 600 MB after 10 minutes at 10,000 a second), reserve WAL and emergency space, and watch free space.
 - done when: tests with tiny memory and a full disk give clean errors, and commit, rollback and delete still work.
 
 ### S2-9 Backup
@@ -112,6 +114,12 @@ None right now.
 - deps: S2-7
 - do: hold one checkpoint in place and stream it to a file or pipe while writes carry on, checking each page.
 - done when: backups taken during heavy writes open and match one exact moment, and `docs/speed.md` compares the speed with a plain file copy (goal: 90%).
+
+### S2-10 Row locks without a change
+- status: todo
+- deps: S2-7
+- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
+- done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ## Step 3: first SQL
 
@@ -143,7 +151,8 @@ None right now.
 - done when: rolling back or crashing during any of them leaves no trace.
 
 ### S3-4a Expressions
-- status: doing
+- status: done
+- note: `pkg/expr`: `Binder`, `Tree.compile`, `Machine`, `Totals`. Over 2 million random queries compared with stock (`scripts/expr-diff.sh`). The one known difference: about one in 200,000 fails in stock while planning, and gives an answer or another error here. For S3-4: compile outputs, WHERE, HAVING, OFFSET, LIMIT in that order; after `run` asks for a column, `give` it or make a new `Machine`; negative LIMIT, ORDER BY by place or name, `SELECT *` and DEFAULT are the executor's; a cached plan depends on the session's time zone; check the number of parameters before `Machine.new`. For S3-6: `Tree.pins`.
 - deps: S3-1a, S3-2
 - do: names, types, casts, operators and aggregates checked as Postgres does, then evaluated without allocating for each row. No storage.
 - done when: random expressions give the same values, types, errors and positions as stock Postgres.
@@ -151,7 +160,7 @@ None right now.
 ### S3-4 Run queries
 - status: todo
 - deps: S3-3, S3-4a
-- do: `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, `count`/`sum`/`min`/`max`/`avg`, and transaction commands. Enforce types, not null, primary key, unique and check.
+- do: a statement that reads what it changes works out all its new rows first, spilled if needed (`docs/storage.md`, Reading). `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, `count`/`sum`/`min`/`max`/`avg`, and transaction commands. Enforce types, not null, primary key, unique and check.
 - done when: a file of SQL gives the same output on Marrow and stock Postgres.
 
 ### S3-5 Library and shell
