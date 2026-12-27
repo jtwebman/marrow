@@ -1,0 +1,469 @@
+namespace server
+
+/// Messages are a kind, a little-endian u32 and that many bytes, except that `B`'s number is how much to answer.
+@derive(Copy)
+priv struct Doing { priv is_open: bool, priv turn: u32, priv left: u64, priv is_waiting: bool, priv is_extra: bool }
+
+priv struct Toy {
+    priv at: u64
+    priv doing: Vec<Doing>
+    priv held: u64
+    priv most_held: u64
+    priv opened: u64
+    priv closed: u64
+    /// Those that wait for a wake.
+    priv waiting: Vec<ConnId>
+    /// Another thread wakes them.
+    priv is_real: bool
+}
+
+priv fn Toy.new(at: u64) -> Toy { Toy { at, doing: [], held: 0, most_held: std.u64.MAX, opened: 0, closed: 0, waiting: [], is_real: false } }
+
+priv fn is_in(all: Vec<(u64, ConnId)>, at: u64, id: ConnId) -> bool {
+    for x in all { if x.0 == at && x.1 == id { return true } }
+    false
+}
+
+/// Where those that wait go, for another thread to wake.
+priv struct Desk {
+    priv waits: std.sync.Mutex<Vec<(u64, ConnId)>>
+    /// Rung for each one that waits, and for each client that's done.
+    priv bell: std.sync.Semaphore
+}
+
+priv fn Desk.new() -> Desk { Desk { waits: std.sync.Mutex.new<Vec<(u64, ConnId)>>([]), bell: std.sync.Semaphore.new(0) } }
+
+priv fn Desk.free(move d: Desk) {
+    let Desk { waits, bell: _ } = move d
+    let _ = std.sync.Mutex.into_inner(move waits)
+}
+
+impl Engine<Desk> for Toy {
+    fn opened(mut e: Self, _w: Desk, id: ConnId, is_extra: bool) {
+        while e.doing.len() <= id.at.to_u64() { e.doing.push(Doing { is_open: false, turn: 0, left: 0, is_waiting: false, is_extra: false }) }
+        assert !e.doing[id.at.to_u64()].is_open
+        e.doing[id.at.to_u64()] = Doing { is_open: true, turn: id.turn, left: 0, is_waiting: false, is_extra }
+        e.opened += 1
+    }
+
+    fn take(mut e: Self, w: Desk, id: ConnId, input: [u8], mut out: std.bytes.Bytes) -> Took {
+        let d = e.doing[id.at.to_u64()]
+        assert d.is_open && d.turn == id.turn
+        if d.is_extra {
+            out.push_str("full")
+            return Took { used: 0, next: .Close }
+        }
+        if d.is_waiting {
+            // A wake may be about something else.
+            for x in e.waiting { if x == id { return Took { used: 0, next: .Park } } }
+            if e.is_real && w.waits.with({ mut all => is_in(all, e.at, id) }) { return Took { used: 0, next: .Park } }
+            e.doing[id.at.to_u64()].is_waiting = false
+            out.push_byte('w')
+            return Took { used: 0, next: .More }
+        }
+        if d.left > 0 {
+            let n = std.num.min(d.left, 20_000)
+            for i in 0..n { out.push_byte(((d.left - i) % 251).to_u8()) }
+            e.doing[id.at.to_u64()].left = d.left - n
+            return Took { used: 0, next: .More }
+        }
+        if input.len() < 5 { return Took { used: 0, next: .Read { need: 5 } } }
+        let n = std.bytes.load_u32_le(input, 1).to_u64()
+        if input[0] == 'B' {
+            e.doing[id.at.to_u64()].left = n
+            return Took { used: 5, next: .More }
+        }
+        if input.len() < 5 + n { return Took { used: 0, next: .Read { need: 5 + n } } }
+        match input[0] {
+            'E' => out.push_bytes(input[5..5 + n])
+            'W' => {
+                e.doing[id.at.to_u64()].is_waiting = true
+                if e.is_real {
+                    w.waits.with { mut all => all.push((e.at, id)) }
+                    w.bell.release(1)
+                } else { e.waiting.push(id) }
+                return Took { used: 5 + n, next: .Park }
+            }
+            _ => {
+                out.push_str("bye")
+                return Took { used: 5 + n, next: .Close }
+            }
+        }
+        Took { used: 5 + n, next: if input.len() > 5 + n { .More } else { .Read { need: 5 } } }
+    }
+
+    fn closed(mut e: Self, w: Desk, id: ConnId) {
+        assert e.doing[id.at.to_u64()].is_open && e.doing[id.at.to_u64()].turn == id.turn
+        e.doing[id.at.to_u64()].is_open = false
+        e.waiting = e.waiting.filter { x => x != id }
+        w.waits.with { mut all => all = all.filter { x => x.1 != id || x.0 != e.at } }
+        e.closed += 1
+    }
+
+    fn may_hold(mut e: Self, _w: Desk, bytes: u64) -> bool {
+        if e.held + bytes > e.most_held { return false }
+        e.held += bytes
+        true
+    }
+
+    fn let_go(mut e: Self, _w: Desk, bytes: u64) { e.held -= bytes }
+}
+
+priv fn message(kind: u8, n: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    out.push_u32_le(n.to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// A client with all it's going to say, and all it should hear.
+priv struct Client { priv fd: i32, priv says: std.bytes.Bytes, priv said: u64, priv hears: Vec<u8>, priv heard: std.bytes.Bytes, priv is_over: bool }
+
+priv fn Client.new(fd: i32, mut r: std.rand.Rng, hangs_up: bool) -> Client {
+    let (says, hears) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for _ in 0..r.below(12) {
+        match r.below(6) {
+            0 => {
+                let n = if r.below(4) == 0 { r.below(400_000) } else { r.below(3000) }
+                says.push_bytes(message('B', n, []))
+                for i in 0..n { hears.push_byte(((n - i) % 251).to_u8()) }
+            }
+            1 => {
+                says.push_bytes(message('W', 0, []))
+                hears.push_byte('w')
+            }
+            k => {
+                let body: Vec<u8> = []
+                for _ in 0..(if k == 2 && r.below(3) == 0 { r.below(200_000) } else { r.below(300) }) { body.push(r.below(256).to_u8()) }
+                says.push_bytes(message('E', body.len(), body))
+                hears.push_bytes(body)
+            }
+        }
+    }
+    if !hangs_up {
+        says.push_bytes(message('X', 0, []))
+        hears.push_str("bye")
+    }
+    Client { fd, says, said: 0, hears: std.bytes.Bytes.into_vec(move hears), heard: std.bytes.Bytes.new(), is_over: false }
+}
+
+/// Says a little or listens a little.
+priv fn Client.act(mut c: Client, mut r: std.rand.Rng) needs { std.sys.Net } {
+    if c.is_over { return }
+    let fd = std.os.from_raw(c.fd)
+    if r.below(2) == 0 && c.said < c.says.len() {
+        let some = std.bytes.Bytes.new()
+        some.push_bytes(c.says.view_of()[c.said..std.num.min(c.said + 1 + r.below(if r.below(2) == 0 { 20 } else { 90_000 }), c.says.len())])
+        match try std.sys.Net.send_from(fd, some, 0) {
+            .Ok(n) => c.said += n
+            // What was sent before is still there to be read.
+            .Err(error) => if !is_nothing(error) { c.said = c.says.len() }
+        }
+    } else {
+        match try std.sys.Net.recv_upto(fd, mut c.heard, 1 + r.below(100_000)) {
+            .Ok(n) => c.is_over = n == 0
+            .Err(error) => c.is_over = !is_nothing(error)
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv const PORT: u16 = 5432
+
+priv fn listen_here(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port), std.sys.ListenOptions {})?
+    let _ = std.sys.Net.set_nonblocking(l, true) ?? ()
+    std.os.into_raw(move l)
+}
+
+priv fn dial(port: u16) -> Option<i32> needs { std.sys.Net } {
+    let got = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port), .None)
+    match move got {
+        .Ok(fd) => {
+            let _ = std.sys.Net.set_nonblocking(fd, true) ?? ()
+            .Some(std.os.into_raw(move fd))
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Wakes a few that wait, and now and then someone who doesn't.
+priv fn wake_some(posts: Posts, mut toys: Vec<Toy>, mut r: std.rand.Rng) {
+    for i in 0..toys.len() {
+        if toys[i].waiting.len() == 0 || r.below(3) > 0 { continue }
+        let at = r.below(toys[i].waiting.len())
+        let id = toys[i].waiting[at]
+        if r.below(4) > 0 { let _ = try toys[i].waiting.swap_remove(at) }
+        posts.wake(i, id)
+        if r.below(4) == 0 { posts.wake(r.below(posts.loops()), ConnId { at: r.below(9).to_u32(), turn: r.below(3).to_u32() }) }
+    }
+}
+
+priv fn story(seed: u64, faults: std.sim.NetFaults) needs { std.sys.Net, std.sys.Poll, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    std.sim.Env.seed(seed)
+    let r = std.rand.seeded(seed)
+    let posts = Posts.new(3, 1000)
+    defer posts.free()
+    let d = Desk.new()
+    defer d.free()
+    let listener = listen_here(PORT)?
+    let loops: Vec<Loop> = []
+    let toys: Vec<Toy> = []
+    for i in 0u64..3 {
+        loops.push(Loop.new(posts, i, if i == 0 { .Some(listener) } else { .None })?)
+        toys.push(Toy.new(i))
+    }
+    std.sim.NetCtrl.set_faults(faults)
+    let clients: Vec<Client> = []
+    let coming = 1 + r.below(12)
+    let steps: u64 = 0
+    while coming > 0 || !all_over(clients) {
+        steps += 1
+        assert steps < 400_000
+        if coming > 0 && r.below(20) == 0 {
+            let hangs_up = r.below(3) == 0
+            if dial(PORT) is .Some(fd) { clients.push(Client.new(fd, mut r, hangs_up)) }
+            coming -= 1
+        }
+        let i = r.below(3)
+        assert loops[i].turn(d, posts, mut toys[i], .Some(1000 + r.below(100_000)))?
+        wake_some(posts, mut toys, mut r)
+        if clients.len() == 0 { continue }
+        let at = r.below(clients.len())
+        for _ in 0..r.below(4) { clients[at].act(mut r) }
+        // Without a goodbye, it leaves once it has heard everything, or sooner.
+        let c = clients[at].heard.len()
+        if clients[at].hears.len() == c && !clients[at].is_over && clients[at].said == clients[at].says.len() && !ends_with_bye(clients[at].hears) {
+            close_raw(clients[at].fd)
+            clients[at].is_over = true
+            clients[at].fd = -1
+        }
+    }
+    for c in clients {
+        let is_whole = c.heard.len() == c.hears.len()
+        assert is_whole || faults.reset_one_in > 0 && c.heard.len() < c.hears.len()
+        assert c.heard.view_of() == c.hears.view_of()[..c.heard.len()]
+        if c.fd >= 0 { close_raw(c.fd) }
+    }
+    std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+    for _ in 0u64..50 { for i in 0u64..3 { assert loops[i].turn(d, posts, mut toys[i], .Some(100_000))? } }
+    for i in 0u64..3 { assert loops[i].open() == 0 && toys[i].held == 0 && toys[i].opened == toys[i].closed }
+    assert posts.open() == 0
+    posts.stop()
+    for i in 0u64..3 { assert !loops[i].turn(d, posts, mut toys[i], .None)? }
+    close_raw(listener)
+}
+
+priv fn ends_with_bye(b: Vec<u8>) -> bool { b.len() >= 3 && b[b.len() - 3] == 'b' && b[b.len() - 2] == 'y' && b[b.len() - 1] == 'e' }
+
+priv fn all_over(clients: [Client]) -> bool {
+    for c in clients { if !c.is_over { return false } }
+    true
+}
+
+test "every client hears exactly its answers, in order, however the network cuts them up" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet } {
+        story(seed, std.sim.NetFaults { short_io: true, eagain_one_in: 4, max_jitter_ns: 50_000 })?
+        story(seed ^ 77, std.sim.NetFaults.none())?
+    }
+}
+
+test "when connections break, nothing is left behind and the others go on" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet } {
+        story(seed, std.sim.NetFaults { short_io: true, eagain_one_in: 5, reset_one_in: 60, max_jitter_ns: 20_000 })?
+    }
+}
+
+test "past the limit, some are told and the rest are turned away, and then there's room again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet } {
+        let posts = Posts.new(2, 10)
+        defer posts.free()
+        let d = Desk.new()
+        defer d.free()
+        let listener = listen_here(PORT)?
+        let (a, b) = (Loop.new(posts, 0, .Some(listener))?, Loop.new(posts, 1, .None)?)
+        let (x, y) = (Toy.new(0), Toy.new(1))
+        let fds: Vec<i32> = []
+        for _ in 0..10 + EXTRA + 5 { if dial(PORT) is .Some(fd) { fds.push(fd) } }
+        assert fds.len() == 15 + EXTRA
+        for _ in 0u64..9 {
+            assert a.turn(d, posts, mut x, .Some(1000))?
+            assert b.turn(d, posts, mut y, .Some(1000))?
+        }
+        assert posts.open() == 10 + EXTRA && a.open() == b.open()
+        // Anything it says makes an extra one hear that the server is full.
+        for fd in fds { say(fd, message('E', 2, "hi")) }
+        for _ in 0u64..9 {
+            assert a.turn(d, posts, mut x, .Some(1000))?
+            assert b.turn(d, posts, mut y, .Some(1000))?
+        }
+        assert posts.open() == 10
+        for i in 0..fds.len() {
+            let got = hear(fds[i])
+            assert got == (if i < 10 { "hi" } else if i < 10 + EXTRA { "full" } else { "" })
+        }
+        for i in 0u64..3 { close_raw(fds[i]) }
+        for _ in 0u64..3 {
+            assert a.turn(d, posts, mut x, .Some(1000))?
+            assert b.turn(d, posts, mut y, .Some(1000))?
+        }
+        assert posts.open() == 7
+        let .Some(late) = dial(PORT) else { assert false; return }
+        say(late, message('E', 2, "ok"))
+        for _ in 0u64..5 {
+            assert a.turn(d, posts, mut x, .Some(1000))?
+            assert b.turn(d, posts, mut y, .Some(1000))?
+        }
+        assert hear(late) == "ok" && posts.open() == 8
+        // Stopping closes them all.
+        posts.stop()
+        assert !a.turn(d, posts, mut x, .None)? && !b.turn(d, posts, mut y, .None)?
+        assert posts.open() == 0 && x.opened == x.closed && y.opened == y.closed && x.opened + y.opened == 11 + EXTRA
+    }
+}
+
+priv fn say(raw: i32, b: Vec<u8>) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = std.sys.Net.send(fd, b) ?? ()
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn hear(raw: i32) -> str needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let b = std.bytes.Bytes.new()
+    loop { match try std.sys.Net.recv_upto(fd, mut b, CHUNK) { .Ok(0) | .Err(_) => break, .Ok(_) => () } }
+    let _ = std.os.into_raw(move fd)
+    b.to_str() ?? "?"
+}
+
+test "without memory for its message a connection is closed, and one that waits is only read so far ahead" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet } {
+        let posts = Posts.new(1, 10)
+        defer posts.free()
+        let d = Desk.new()
+        defer d.free()
+        let listener = listen_here(PORT)?
+        let l = Loop.new(posts, 0, .Some(listener))?
+        let toy = Toy.new(0)
+        toy.most_held = 300_000
+        let (.Some(greedy), .Some(patient)) = (dial(PORT), dial(PORT)) else { assert false; return }
+        say(greedy, message('E', 1_000_000, []))
+        say(patient, message('W', 0, []))
+        for _ in 0u64..4 { assert l.turn(d, posts, mut toy, .Some(1000))? }
+        assert l.open() == 2 && toy.waiting.len() == 1
+        let some: Vec<u8> = Vec.filled<u8>(50_000, 0)
+        for _ in 0u64..8 {
+            say(greedy, some)
+            for _ in 0u64..4 { assert l.turn(d, posts, mut toy, .Some(1000))? }
+        }
+        assert l.open() == 1 && toy.held == 0
+        // Sixty echoes, all sent while the first one still waits.
+        let echo = message('E', 10_000, Vec.filled<u8>(10_000, 7))
+        for _ in 0u64..60 {
+            say(patient, echo)
+            assert l.turn(d, posts, mut toy, .Some(1000))?
+        }
+        assert toy.held >= CHUNK && toy.held < 3 * CHUNK
+        let id = toy.waiting[0]
+        toy.waiting = []
+        posts.wake(0, id)
+        let heard: u64 = 0
+        for _ in 0u64..200 {
+            assert l.turn(d, posts, mut toy, .Some(1000))?
+            heard += hear(patient).len()
+        }
+        assert heard == 1 + 60 * 10_000 && toy.held == 0
+        // A wake for a connection that's gone, whose place another one has now.
+        close_raw(patient)
+        for _ in 0u64..3 { assert l.turn(d, posts, mut toy, .Some(1000))? }
+        let .Some(next) = dial(PORT) else { assert false; return }
+        say(next, message('W', 0, []))
+        for _ in 0u64..3 { assert l.turn(d, posts, mut toy, .Some(1000))? }
+        let waits = toy.waiting[0]
+        assert waits.at == id.at && waits.turn != id.turn
+        toy.waiting = []
+        posts.wake(0, id)
+        for _ in 0u64..3 { assert l.turn(d, posts, mut toy, .Some(1000))? }
+        assert hear(next) == ""
+        posts.wake(0, waits)
+        for _ in 0u64..3 { assert l.turn(d, posts, mut toy, .Some(1000))? }
+        assert hear(next) == "w"
+        posts.stop()
+        assert !l.turn(d, posts, mut toy, .None)?
+    }
+}
+
+/// Talks on two connections in turn, so that every loop gets one even if the clients run one after another. Returns what
+/// went wrong.
+priv fn real_client(port: u16, seed: u64) -> str needs { std.sys.Net } {
+    let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port)
+    let first = try std.sys.Net.connect(to, .None)
+    let .Ok(a) = move first else { return "client $seed couldn't connect" }
+    defer std.sys.Net.close_quiet(move a)
+    let second = try std.sys.Net.connect(to, .None)
+    let .Ok(b) = move second else { return "client $seed couldn't connect again" }
+    defer std.sys.Net.close_quiet(move b)
+    let r = std.rand.seeded(seed)
+    for i in 0u64..40 {
+        let wrong = if i % 2 == 0 { talk(a, i, mut r) } else { talk(b, i, mut r) }
+        if wrong != "" { return "client $seed, message $i: $wrong" }
+    }
+    ""
+}
+
+/// One message and its answer, and some of them need a wake from another thread.
+priv fn talk(fd: std.os.Fd, i: u64, mut r: std.rand.Rng) -> str needs { std.sys.Net } {
+    let waits = r.below(3) == 0
+    let n = if waits { 1 } else { 1 + r.below(if i % 10 == 0 { 300_000 } else { 500 }) }
+    if (try std.sys.Net.send(fd, if waits { message('W', 0, []) } else { message('B', n, []) })).is_err() { return "not sent" }
+    let b = std.bytes.Bytes.new()
+    while b.len() < n { match try std.sys.Net.recv_upto(fd, mut b, n - b.len()) { .Ok(0) | .Err(_) => return "only ${b.len()} of $n bytes", .Ok(_) => () } }
+    for k in 0..n { if b.byte(k) != (if waits { 'w' } else { ((n - k) % 251).to_u8() }) { return "byte $k is wrong" } }
+    ""
+}
+
+test "loops on their own threads serve real clients, and a wake from another thread always arrives" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let posts = Posts.new(2, 100)
+        defer posts.free()
+        let d = Desk.new()
+        defer d.free()
+        let listener = listen_here(0)?
+        let fd = std.os.from_raw(listener)
+        let port = std.sys.Net.local_port(fd) ?? 0
+        let _ = std.os.into_raw(move fd)
+        let left = std.sync.Atomic.new<u64>(4)
+        let all_of_them = crew.Crew.new(7)
+        let done = std.tasks.for_n_bounded(7, 7, { job =>
+            all_of_them.gather()
+            if job < 2 {
+                let toy = Toy.new(job)
+                toy.is_real = true
+                let how: Option<bool> = try run_real(posts, d, job, if job == 0 { .Some(listener) } else { .None }, mut toy)
+                if how is .Some(true) && toy.held == 0 && toy.opened == toy.closed && toy.opened > 0 { return "" }
+                return "loop $job: ended well ${how is .Some(true)}, holds ${toy.held}, opened ${toy.opened}, closed ${toy.closed}"
+            }
+            if job == 2 {
+                while left.load(.Acquire) > 0 {
+                    d.bell.acquire(1)
+                    let some = d.waits.with { mut all => std.mem.take(mut all) }
+                    for (at, id) in some { posts.wake(at, id) }
+                }
+                posts.stop()
+                return ""
+            }
+            let wrong = real_client(port, job)
+            let _ = left.fetch_sub(1, .AcqRel)
+            d.bell.release(1)
+            wrong
+        })
+        close_raw(listener)
+        for wrong in done { assert wrong == "" }
+    }
+}
+
+priv fn run_real(posts: Posts, d: Desk, at: u64, listener: Option<i32>, mut toy: Toy) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let l = Loop.new(posts, at, listener)?
+    l.run(d, posts, mut toy)?
+    true
+}

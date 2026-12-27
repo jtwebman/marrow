@@ -107,7 +107,7 @@ Its changed pages and its history are written out as memory fills, and all of it
 - **Deadlocks:** a transaction waits for one other at a time, so before waiting we follow the chain. If it leads back to us, fail with `40P01`. Going back to a savepoint gives rows back, so everyone who waits for that transaction then looks again; otherwise they'd wait for nothing, and could look like part of a deadlock.
 - **Rollback and savepoints:** walk the transaction's history backwards, undoing each change and logging the undo.
 - **A snapshot is one number:** how far the log was flushed when it was taken. A commit is visible if its record is before that, which is R3 without any extra bookkeeping. The commit record enters the log, and its place enters the commit list, under one lock; otherwise a reader could look in between and see the same commit both ways.
-- **The commit list is short:** it holds unfinished transactions, and those that finished after the oldest snapshot. A transaction that isn't in it can be seen by everyone. A number below which that's true for all is kept beside it, so most rows need no lookup.
+- **The commit list is short:** a snapshot also remembers the next transaction number. Whatever has that number or a higher one began later and is hidden without looking. So the list only needs unfinished transactions, those that some snapshot saw running and that committed since, and those with cleaning left. A reader that stays for 10 minutes doesn't make it grow. A transaction that's in neither can be seen by everyone. A number below which that's true for all is kept beside it, so most rows need no lookup.
 - **The oldest snapshot:** each loop keeps a list of its own snapshots, and takes the flushed position while holding that list's lock. The cleaner reads the flushed position first and the lists after, so it can't miss one.
 - **Time limit:** a snapshot can be cut off when its time is up, and what only it needed then goes. A reader checks after every step whether its snapshot still counts, and throws away what it read if not. A write checks too, with the row locked: a conflict it should find may be forgotten by then.
 
@@ -179,6 +179,13 @@ One event loop serves thousands of connections, so storage never blocks it. A ca
 - memory or disk space
 
 The caller sets the query aside and tries the same step again when told to. Helper threads do the disk reads, flushes and checkpoints. A program using Marrow as a library gets a plain call that waits.
+
+`pkg/desk` is where sessions ask and helpers answer:
+
+- Every request has a number that's never used again, so an answer that comes too late isn't taken for the answer to something else.
+- Whoever waits for a row looks once more after joining the queue, because the holder may have ended just before.
+- **Once any file couldn't be flushed, nothing may be changed,** and everyone who waits for a row is told. The holder can't finish any more, so they'd wait for ever.
+- One flush answers everyone who asked before it. "Committed" is only sent after checking that the flush got that far.
 
 ## The catalog
 
