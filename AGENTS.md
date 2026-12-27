@@ -55,6 +55,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Another file, even a test beside it, can't call a `priv` method or a method of a `priv` type. The error only says there's no such method.
 - `str.push_byte` traps on bytes of 128 or more. Build a `Vec<u8>` and convert it.
 - `blood test` runs a `(seed, mut t: std.Tape)` test only 8 times, in the slow VM. Add a `verify.property` with many trials, which runs natively.
+- `std.tasks.par_map` hands each thread a fixed chunk of the jobs, so jobs that wait for each other can hang on a machine with fewer cores. Use `par_map_dynamic(jobs, 1, ..)`.
 - Don't run two `blood build`s in one workspace at the same time.
 - `Map` and `Set` can be slowed down by hostile keys. Use `std.SecureMap` for anything a client controls.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.

@@ -1,0 +1,112 @@
+namespace store
+
+/// The log is a stream of bytes cut into regions, and an LSN is a position in that stream. Region `n` holds the
+/// LSNs from `n * REGION`. It may be anywhere in the file: its header, stored at both ends, says which one it is.
+pub const REGION: u64 = 1048576
+pub const SECTOR: u64 = 4096
+pub const BATCH_HEAD: u64 = 80
+pub const FIRST_LSN: u64 = SECTOR
+/// The longest a batch may be, header included.
+pub const MAX_BATCH: u64 = 262144
+
+priv const REGION_MAGIC: u64 = 0x6e6f_6967_6572_4c4d
+priv const BATCH_MAGIC: u32 = 0x6248_4c4d
+
+pub fn region_of(lsn: u64) -> u64 { lsn / REGION }
+pub fn data_start(number: u64) -> u64 { number * REGION + SECTOR }
+pub fn data_end(number: u64) -> u64 { number * REGION + REGION - SECTOR }
+pub fn next_sector(at: u64) -> u64 { (at + SECTOR - 1) / SECTOR * SECTOR }
+
+/// The start of an epoch: from `from` on, this epoch's regions replace older ones. Everything before `from` was
+/// already flushed, and the batches copied from the old epoch reach up to `copied_to`.
+@derive(Copy, Eq, Show)
+pub struct EpochStart { pub from: u64, pub copied_to: u64 }
+
+/// An epoch is a count in the top half and random bits below. The count puts epochs in order. The random bits keep
+/// leftovers from an opening that was cut short out of the next one, which may not see them and pick the same count.
+@derive(Copy, Eq, Show)
+pub struct RegionHead { pub number: u64, pub epoch: u64, pub start: Option<EpochStart> }
+
+pub fn RegionHead.encode(h: RegionHead, database: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.zeroed_u8(SECTOR)
+    let s = h.start ?? EpochStart { from: std.u64.MAX, copied_to: 0 }
+    b.put_u64_le(0, REGION_MAGIC)
+    b.put_u64_le(8, database)
+    b.put_u64_le(16, h.number)
+    b.put_u64_le(24, h.epoch)
+    b.put_u64_le(32, s.from)
+    b.put_u64_le(40, s.copied_to)
+    let sum = std.hash.xxh64(b[..48], database)
+    b.put_u64_le(48, sum)
+    b
+}
+
+pub fn RegionHead.decode(b: [u8], database: u64) -> Option<RegionHead> {
+    if b.len() < 56 || std.bytes.load_u64_le(b, 0) != REGION_MAGIC || std.bytes.load_u64_le(b, 8) != database { return .None }
+    if std.hash.xxh64(b[..48], database) != std.bytes.load_u64_le(b, 48) { return .None }
+    let number = std.bytes.load_u64_le(b, 16)
+    if number > std.u64.MAX / REGION - 2 { return .None }
+    let from = std.bytes.load_u64_le(b, 32)
+    let start: Option<EpochStart> = if from == std.u64.MAX { .None } else { .Some(EpochStart { from, copied_to: std.bytes.load_u64_le(b, 40) }) }
+    .Some(RegionHead { number, epoch: std.bytes.load_u64_le(b, 24), start })
+}
+
+@derive(Copy, Eq, Show)
+pub struct BatchHead {
+    pub lsn: u64
+    pub epoch: u64
+    /// Where the batch before this one ended, and its checksum. Nothing can be skipped without it showing.
+    pub prev_end: u64
+    pub prev_sum: u64
+    /// Everything before this was flushed when the batch was written.
+    pub flushed: u64
+    /// Header and records, without the padding.
+    pub len: u64
+    /// Copied by an opening that may not have finished, so it proves nothing (R10).
+    pub is_copy: bool
+}
+
+pub fn BatchHead.end(h: BatchHead) -> u64 { next_sector(h.lsn + h.len) }
+
+/// Fills in the header of a batch whose records are already in place, and returns its checksum.
+pub fn seal_batch(mut b: [u8], h: BatchHead, database: u64) -> u64 requires h.len >= BATCH_HEAD && h.len <= b.len() {
+    std.bytes.store_u32_le_slice(mut b, 8, BATCH_MAGIC)
+    std.bytes.store_u32_le_slice(mut b, 12, if h.is_copy { 1 } else { 0 })
+    std.bytes.store_u64_le_slice(mut b, 16, h.lsn)
+    std.bytes.store_u64_le_slice(mut b, 24, h.epoch)
+    std.bytes.store_u64_le_slice(mut b, 32, h.prev_end)
+    std.bytes.store_u64_le_slice(mut b, 40, h.prev_sum)
+    std.bytes.store_u64_le_slice(mut b, 48, h.flushed)
+    std.bytes.store_u64_le_slice(mut b, 56, h.len)
+    std.bytes.store_u64_le_slice(mut b, 64, 0)
+    std.bytes.store_u64_le_slice(mut b, 72, 0)
+    let sum = std.hash.xxh64(b[8..h.len], database)
+    std.bytes.store_u64_le_slice(mut b, 0, sum)
+    sum
+}
+
+/// The batch at the start of `b`, if there's a whole, undamaged one. `b` may be longer than the batch.
+pub fn read_batch(b: [u8], database: u64) -> Option<BatchHead> {
+    if b.len() < BATCH_HEAD || std.bytes.load_u32_le(b, 8) != BATCH_MAGIC { return .None }
+    let len = std.bytes.load_u64_le(b, 56)
+    if len < BATCH_HEAD || len > MAX_BATCH || len > b.len() { return .None }
+    if std.hash.xxh64(b[8..len], database) != std.bytes.load_u64_le(b, 0) { return .None }
+    let lsn = std.bytes.load_u64_le(b, 16)
+    if lsn > std.u64.MAX - 2 * REGION { return .None }
+    .Some(BatchHead {
+        lsn, epoch: std.bytes.load_u64_le(b, 24), prev_end: std.bytes.load_u64_le(b, 32)
+        prev_sum: std.bytes.load_u64_le(b, 40), flushed: std.bytes.load_u64_le(b, 48), len
+        is_copy: std.bytes.load_u32_le(b, 12) != 0
+    })
+}
+
+pub fn batch_sum(b: [u8]) -> u64 { std.bytes.load_u64_le(b, 0) }
+
+/// The next record in a batch at or after `at`, and where the one after it starts. `.None` at the end, or if the
+/// lengths make no sense.
+pub fn next_record(batch: [u8], at: u64) -> Option<(u64, u64)> {
+    if at > batch.len() || batch.len() - at < 4 { return .None }
+    let len = std.bytes.load_u32_le(batch, at).to_u64()
+    if len == 0 || len > batch.len() - at - 4 { return .None }
+    .Some((at + 4, at + 4 + len))
+}

@@ -107,7 +107,8 @@ None right now.
 ## Step 3: first SQL
 
 ### S3-1a Values
-- status: doing
+- status: done
+- note: `pkg/types`. About 926,000 random and edge-case questions matched stock (`scripts/types-diff.sh SEED COUNT`), and 5,391 saved answers run with the normal tests. Call `op_type` before running a query, because `arith` gives null as soon as one side is null. Refused with `0A000` for now: `interval`, and zones whose rules change, such as `America/New_York`.
 - deps: S0-1
 - do: `pkg/types` (no caps): bool, int2, int4, int8, float8, numeric, text, varchar, timestamp, timestamptz and uuid. Postgres text and binary input and output, comparison, a sortable key form, and the arithmetic and casts step 3 needs.
 - done when: values, messages and error codes match stock Postgres on random and edge-case input, key order matches SQL order, and fuzzed input never traps.
