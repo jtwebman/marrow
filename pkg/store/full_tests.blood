@@ -121,7 +121,6 @@ priv fn full_run(f: FullRun) -> Tally needs { std.sys.Fs, faultdisk.Control } fa
     assert next_life(mut story, 40)? == 0
     end_with(f)
     assert next_life(mut story, 0)? == 0
-    for h in faultdisk.Control.holes() { let _ = dbg(h.describe()) }
     assert faultdisk.Control.holes().is_empty()
     tally
 }
@@ -179,7 +178,6 @@ test "with the disk full from any write on, nothing is lost, what frees room goe
         let last = full_run(FullRun { script: 3, fills_at: std.u64.MAX, cut: 0 })?.changes
         let refused: u64 = 0
         for at in 1..=last { refused += full_run(FullRun { script: 3, fills_at: at, cut: at % 60 })?.refused }
-        let _ = dbg((last, refused))
         assert refused > last
     }
 }
@@ -188,5 +186,189 @@ test "whatever happens before and after the disk gets full, nothing is lost" (se
     let r = std.rand.seeded(seed)
     provide { faultdisk.Disk, std.sys.SimFs } {
         for _ in 0u64..6 { let _ = full_run(FullRun { script: r.next(), fills_at: 1 + r.below(300), cut: r.below(90) })? }
+    }
+}
+
+// ---- what runs out ----
+
+/// Runs until it's done, or the disk has no room for it.
+priv struct Hands { priv pw: PageWriter, priv w: Worker, priv c: Cleaner }
+
+priv fn Hands.new(move pw: PageWriter) -> Hands { Hands { pw, w: Worker.new(4096, 4), c: Cleaner.new() } }
+
+priv fn Hands.put(mut h: Hands, s: Store, mut x: Txn, key: u64, what: Write) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    try {
+        assert do_write(s, mut h.pw, mut h.w, mut x, TREE, key, what)? is .Done
+        true
+    } catch {
+        Error.Io { doing, error } => if is_full(error) { false } else { fail Error.Io { doing, error } }
+        e => fail e
+    }
+}
+
+priv fn Hands.commit(mut h: Hands, s: Store, mut x: Txn) needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.commit(mut h.w, mut x) { .Ok(_) => break, .Err(stop) => settle_with(s, mut h.pw, mut h.w, stop)? } }
+    s.flush()?
+}
+
+priv fn Hands.roll_back(mut h: Hands, s: Store, mut x: Txn) needs { std.sys.Fs } fails { Error, Stop } {
+    while (try s.roll_back(mut h.w, mut x)) is .Err(stop) { settle_with(s, mut h.pw, mut h.w, stop)? }
+}
+
+priv fn Hands.clean(mut h: Hands, s: Store) needs { std.sys.Fs } fails { Error, Stop } {
+    while (try s.clean(mut h.w, mut h.c)) is .Err(stop) { settle_with(s, mut h.pw, mut h.w, stop)? }
+    s.drop_history()
+}
+
+priv fn row_of(seed: u64, len: u64) -> Vec<u8> { row_bytes(Cell { seed, len, big: [] }, []) }
+
+/// Rows that aren't deleted, in a tree that's sound.
+priv fn look_at_count(s: Store, mut pw: PageWriter) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    let pairs = all_pairs(s, mut Worker.new(4096, 4), mut pw, TREE, .Up)?
+    let _ = audit_rows(s, mut pw, TREE, pairs)?
+    pairs.filter({ p => !((row.change_of(p.value) ?? .None) is .Some(c) && c.deleted) }).len()
+}
+
+/// A new store with one tree, in the state that a test starts from.
+priv fn with_tree() -> OpenStore needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, 2 * MIN_FRAMES, 7)?
+    errdefer s.close()
+    let _ = s.create_tree(7)?
+    save(s, mut pw)?
+    OpenStore { store: move s, writer: pw }
+}
+
+/// Adds rows with one transaction each until there's no room. Returns the first key that isn't there.
+priv fn Hands.fill_up(mut h: Hands, s: Store, from: u64) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    let key = from
+    loop {
+        let x = Txn.new()
+        if !h.put(s, mut x, key, .Insert { body: row_of(key, 600) })? {
+            h.roll_back(s, mut x)?
+            return key
+        }
+        h.commit(s, mut x)?
+        if key % 50 == 0 { h.clean(s)? }
+        key += 1
+    }
+}
+
+test "on a full disk all rows can be deleted one by one, with restarts, and that makes room for others" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let keys: u64 = 0
+        {
+            let OpenStore { store: s, writer: pw } = with_tree()?
+            defer s.close()
+            faultdisk.Control.fill(2000)
+            let h = Hands.new(move pw)
+            keys = h.fill_up(s, 0)?
+            assert keys > 500 && look_at_count(s, mut h.pw)? == keys
+        }
+        for part in 0u64..4 {
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8 + part.to_u32())?
+            defer s.close()
+            let h = Hands.new(move pw)
+            assert look_at_count(s, mut h.pw)? == keys - keys / 4 * part
+            for key in keys / 4 * part..(if part == 3 { keys } else { keys / 4 * (part + 1) }) {
+                let x = Txn.new()
+                assert h.put(s, mut x, key, .Delete)?
+                h.commit(s, mut x)?
+                if key % 50 == 0 { h.clean(s)? }
+            }
+        }
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 20)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        assert look_at_count(s, mut h.pw)? == 0 && faultdisk.Control.is_full()
+        let again = h.fill_up(s, 0)?
+        assert again > keys / 2
+        faultdisk.Control.make_space()
+        for key in again..again + 500 {
+            let x = Txn.new()
+            assert h.put(s, mut x, key, .Insert { body: row_of(key, 600) })?
+            h.commit(s, mut x)?
+        }
+        assert look_at_count(s, mut h.pw)? == again + 500 && faultdisk.Control.holes().is_empty()
+    }
+}
+
+test "a transaction that filled the disk with old versions can be rolled back, and others can delete meanwhile" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: pw } = with_tree()?
+        defer s.close()
+        let h = Hands.new(move pw)
+        let x = Txn.new()
+        let left: Map<u64, Cell> = Map.new<u64, Cell>()
+        for key in 0u64..60 {
+            assert h.put(s, mut x, key, .Insert { body: row_of(key, 500) })?
+            if key < 30 || key % 3 == 0 { left.insert(key, Cell { seed: key, len: 500, big: [] }) }
+        }
+        h.commit(s, mut x)?
+        faultdisk.Control.fill(r.below(400))
+        let long = Txn.new()
+        let changes: u64 = 0
+        while h.put(s, mut long, r.below(30), .Update { body: row_of(changes, 500) })? { changes += 1 }
+        assert faultdisk.Control.is_full() && changes > 1000
+        for key in 30u64..60 {
+            let x = Txn.new()
+            assert h.put(s, mut x, key, .Delete)?
+            if key % 3 == 0 { h.roll_back(s, mut x)? } else { h.commit(s, mut x)? }
+        }
+        save(s, mut h.pw)?
+        if r.below(2) == 0 { h.roll_back(s, mut long)? } else {
+            // Opening undoes it instead.
+            s.flush()?
+            faultdisk.Control.save(0)
+            faultdisk.Control.power_off(r.next())
+            {
+                let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 9)?
+                defer s.close()
+                assert look_at(s, mut pw, TREE, left)?.wrong == .None
+            }
+            assert faultdisk.Control.restore(0)
+            h.roll_back(s, mut long)?
+        }
+        assert look_at(s, mut h.pw, TREE, left)?.wrong == .None
+    }
+}
+
+/// Fills a full disk's last room with rows, perhaps while a backup holds on to what it needs. Returns how many fit.
+priv fn rows_that_fit(seed: u64, backed_up: bool) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let r = std.rand.seeded(seed)
+    faultdisk.Control.reset()
+    let OpenStore { store: s, writer: pw } = with_tree()?
+    defer s.close()
+    let h = Hands.new(move pw)
+    let x = Txn.new()
+    for key in 0..200 + r.below(400) { assert h.put(s, mut x, 10_000 + key, .Insert { body: row_of(key, 500) })? }
+    h.commit(s, mut x)?
+    // What's open keeps old versions for the backup too.
+    let open = Txn.new()
+    if r.below(2) == 0 { for key in 0u64..10 { assert h.put(s, mut open, 20_000 + key, .Insert { body: row_of(key, 500) })? } }
+    save(s, mut h.pw)?
+    faultdisk.Control.fill(0)
+    if !backed_up { return h.fill_up(s, 0)? }
+    let b = s.begin_backup(mut h.pw)?
+    let part = std.bytes.Bytes.new()
+    assert s.backup_some(mut b, mut part)?
+    for key in 0u64..10 {
+        let x = Txn.new()
+        assert h.put(s, mut x, 10_000 + key, .Update { body: row_of(key, 400) })?
+        h.commit(s, mut x)?
+    }
+    save(s, mut h.pw)?
+    assert s.backups.is_running(b.id)
+    let count = h.fill_up(s, 0)?
+    assert !s.backups.is_running(b.id) && (try s.backup_some(mut b, mut part)) is .Err(.BackupStopped)
+    assert holds_nothing(s, h.pw)
+    h.roll_back(s, mut open)?
+    count
+}
+
+test "a backup is given up when it's what keeps changes from having room, and not before" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let (alone, with_backup) = (rows_that_fit(seed, false)?, rows_that_fit(seed, true)?)
+        assert alone > 100 && with_backup >= alone * 9 / 10
     }
 }
