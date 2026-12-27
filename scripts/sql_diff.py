@@ -37,6 +37,39 @@ RETURNING = [
     ["/* big */ create table t (a int primary key check (a > 0), b text check (b <> 'z'), c text check (c <> 'z'))", "insert into t values (1, %s, %s)" % (LONG, LONG)] + ["insert into t select a + %d, b || a, c || a from t returning a, b > 'long'" % (1 << i) for i in range(6)] + ["update t set c = 'x' where a > 50 returning a, old.b = new.b, old.c > 'long', c, b > 'long'", "delete from t where a < 40 returning a, b > 'long', c > 'long', old.b = old.c, new.c", "delete from t where a < 50 returning a, b < c, b > 'long', c > 'x'"],
 ]
 
+INDEXES = [
+    # a new index has the rows that are there, and keeps up with them
+    ["create table t (a int primary key, b int, c text)", "insert into t values (1, 5, 'x'), (2, 5, 'y'), (3, null, 'x'), (4, 7, null), (5, null, null)", "create index on t (b)", "create index i on t (c desc, b)", "create index if not exists i on t (a)", "create index i on t (a)", "select * from t where b = 5 order by a", "select * from t where b is null order by a", "select * from t where b > 5", "select * from t where c = 'x' and b < 6",
+     "select * from t where c = 'x' and b is null", "update t set b = b + 1", "select * from t where b = 6 order by a", "select * from t where b = 5", "update t set b = 6 where b is null", "select a from t where b = 6 order by a desc", "delete from t where b = 6 and c = 'x'", "select * from t where b = 6 order by a", "update t set a = a + 10 where b = 6", "select * from t where b = 6 order by a", "update t set b = b + 1 where b >= 6 returning *", "select * from t where b >= 0 order by a",
+     "drop index i", "drop index i", "drop index if exists i", "drop index t_b_idx", "select * from t where b = 7 order by a", "drop index t_pkey"],
+    # unique ones
+    ["create table t (a int, b int)", "insert into t values (1, 1), (1, 2), (2, null), (2, null)", "create unique index u on t (a)", "create unique index u on t (a, b)", "create unique index v on t (a, b) nulls not distinct", "select * from t order by 1, 2", "insert into t values (1, 1)", "insert into t values (2, null)", "create unique index w on t (b desc) include (a)", "insert into t values (9, 2)", "insert into t values (9, null) returning *", "update t set b = 3 where a = 1", "update t set b = 5 where a = 1 and b = 1",
+     "select * from t where b = 5", "select a from t where b is null order by a", "delete from t where b is null", "create unique index x on t ((b + 1)) nulls not distinct", "insert into t values (7, null)", "insert into t values (8, null)", "insert into t values (8, 4)", "insert into t values (8, 5)", "update t set b = 5 where a = 8", "select * from t order by a, b", "select * from t where b + 1 = 5", "select * from t where b + 1 is null"],
+    ["create table t (a numeric, b float8, c char(4), d real)", "insert into t values (1.0, 0, 'a', 0.1), (1.00, -0.0, 'a ', 0.5)", "create unique index on t (a)", "create unique index on t (b)", "create unique index on t (c)", "create index on t (a desc nulls last)", "create index on t (b)", "create index on t (c desc)", "create index on t (d)", "select a from t where a = 1 order by a::text", "select b from t where b = 0 order by b::text", "select a from t where c = 'a' order by a::text", "select d from t where d = 0.1", "select d from t where d = 0.1::real", "select d from t where d > 0.1::float8", "select d from t where d <= 0.1::float8", "select d from t where d < 1e300::float8 order by d",
+     "insert into t values ('nan', 'nan', '', 'nan'), (-5, '-infinity', null, null), (null, null, 'b', 'infinity')", "select * from t where a > 1", "select * from t where a < 1", "select b from t where b >= 0::real order by b desc, a::text", "select b from t where b > 1.5::real", "select c, a from t where c < 'b' order by c desc, a::text", "select a, d from t where d > 0.2 order by d", "select a, d from t order by d desc nulls last, a::text limit 3", "select d from t where d between 0.05 and 0.6 order by d desc"],
+    # partial ones
+    ["create table t (id int primary key, state text, n int)", "insert into t values (1, 'open', 1), (2, 'done', 2), (3, 'open', 3), (4, null, 4), (5, 'done', 1)", "create index busy on t (n) where state = 'open'", "create unique index one on t (n) where state = 'done'", "create index big on t (state, n desc) where n > 2", "select * from t where state = 'open' and n = 3", "select * from t where state = 'open' order by n", "select * from t where state = 'open' order by n desc limit 1", "select * from t where n > 2 order by id", "select * from t where n > 3 and state is null", "select * from t where n = 1 order by id",
+     "insert into t values (6, 'done', 1)", "insert into t values (6, 'open', 1)", "update t set state = 'done' where id = 6", "update t set state = 'done' where id = 3", "update t set state = 'open' where state = 'done' returning *", "select * from t where state = 'open' order by n, id", "update t set state = null", "select count(*) from t where state = 'open'", "insert into t select id + 10, 'open', n from t", "select id from t where state = 'open' and n >= 2 order by n desc, id", "delete from t where state = 'open' and n < 4", "select * from t order by id", "create index never on t (id) where false", "insert into t values (30, 'x', 9)", "select * from t where false", "select * from t where id = 30"],
+    # expressions
+    ["create table t (a int, b text, c bool)", "insert into t values (1, 'One', true), (2, 'TWO', false), (-1, 'one', null), (null, null, true)", "create index on t ((b || '!'))", "create index on t ((a * a), c)", "create index on t ((a % 2)) where c", "create index on t ((a is null))", "create index on t (c)", "select * from t where b || '!' = 'one!' order by a", "select * from t where b || '!' > 'one!'", "select * from t where a * a = 1 order by a", "select * from t where a * a = 1 and c", "select * from t where a * a < 4 order by a", "select * from t where a % 2 = 1 and c", "select * from t where a is null", "select * from t where c order by a", "select * from t where not c", "select * from t where c is not true order by a", "select * from t where c = true order by a", "select * from t where c is null",
+     "insert into t values (2147483647, 'x', true)", "update t set a = 100000", "update t set b = 'one' where a = 1", "select b from t where b || '!' = 'one!' order by b", "create index on t ((1 / (a - 1)))", "create index boom on t ((10 / (a + 5)))", "insert into t values (-5, 'z', null)", "update t set a = -5 where a = 2", "drop index boom", "insert into t values (-5, 'z', null)", "select a from t where b || '!' >= 'one!' order by b || '!', a desc"],
+    # orders
+    ["create table t (a int, b int, c int not null, primary key (c))", "insert into t values (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, null, 4), (null, 1, 5), (null, null, 6), (3, 3, 7), (1, 1, 8)", "create index on t (a, b)", "create index on t (a desc, b)", "create index on t (a nulls first, b desc)", "create index on t (b desc nulls last)"]
+    + ["select * from t order by a%s, b%s, c%s" % (x, y, z) for x in ("", " desc", " nulls first", " desc nulls last") for y in ("", " desc", " nulls first", " desc nulls last") for z in ("", " desc")]
+    + ["select * from t order by a%s, b%s, c limit 3" % (x, y) for x in ("", " desc", " nulls first", " desc nulls last") for y in ("", " desc", " nulls first", " desc nulls last")]
+    + ["select * from t where a = 1 order by b, c limit 2", "select * from t where a = 1 order by b desc, c desc limit 2", "select * from t where a = 1 order by a, b desc, c desc limit 2", "select * from t where a is null order by b nulls first, c limit 1", "select * from t where b is not null order by b desc, c limit 3", "select * from t where b > 0 order by b desc nulls first, c limit 3", "select * from t where a > 1 order by a, b, c limit 2", "select * from t where a >= 1 and a < 3 order by a desc, b desc, c desc limit 3 offset 1", "select * from t where a = 1 and b = 1 order by c desc limit 1", "select * from t order by a, a, b, 1, c limit 4", "select * from t order by 1 + 1, c limit 2", "select * from t where a in (1, 2) and b = 1 order by c"],
+    # changing what the index is read by
+    ["create table t (a int, b int)", "insert into t select 1, 1"] + ["insert into t select a + %d, b + %d from t" % (n, n) for n in (1, 2, 4, 8, 16, 32, 64, 128)]
+    + ["create index on t (b)", "update t set b = b + 1000 where b > 100", "select count(*), min(b), max(b) from t where b > 100", "update t set b = b - 1 where b > 0 and b < 5000", "select count(*), sum(a - b) from t where b >= 0", "delete from t where b < 50", "select count(*) from t where b < 100", "update t set b = 7", "select count(*) from t where b = 7", "update t set b = 8 where b = 7 and a % 2 = 0", "select count(*), sum(a) from t where b = 7", "delete from t where b = 7", "select count(*) from t", "create index on t (b desc)", "drop index t_b_idx", "select count(*) from t where b = 8", "select a from t where b = 8 order by a limit 3"],
+    # what one transaction does and takes back
+    ["create table t (a int, b int)", "insert into t values (1, 1), (2, 2), (3, 3)", "begin", "create index i on t (b)", "select * from t where b = 2", "update t set b = 9 where b = 2", "savepoint x", "drop index i", "select * from t where b = 9", "insert into t values (4, 9)", "rollback to x", "select * from t where b = 9", "create unique index i on t (a)", "rollback to x", "insert into t values (5, 9)", "commit", "select * from t where b = 9 order by a", "begin", "drop index i", "create index j on t (a)", "rollback", "drop index j", "drop index i", "begin", "delete from t", "create unique index i on t (a)", "insert into t values (1, 1), (1, 2)", "commit", "select * from t order by a", "begin", "truncate t", "create index k on t (b)", "insert into t values (6, 6)", "truncate t", "insert into t values (7, 7)", "commit", "select * from t where b = 7", "select * from t where b = 6"],
+    ["create table t (a int, b int)", "insert into t values (1, 1), (2, 2)", "begin isolation level repeatable read", "select * from t", "create index i on t (b)", "select * from t where b = 1", "update t set b = 3 where b = 1", "select * from t where b = 3", "commit", "select * from t where b = 3", "begin read only", "create index on t (a)", "rollback", "create index on t (a) include (b)", "update t set b = 4", "select a, b from t where a = 1", "insert into t values (%s, 1)" % LONG],
+    # long values
+    ["create table t (a int, b text, c text)", "insert into t values (1, %s, 'x'), (2, 'short', %s)" % (LONG, LONG), "create index on t ((b::varchar(5)))", "create index on t ((b > 'long'))", "select a from t where b::varchar(5) = 'short'", "select a, c > 'long', c = %s from t where b::varchar(5) > 'long'" % LONG, "select a from t where b::varchar(5) < 'short'", "update t set b = 'x', c = b where a = 1", "select a, c > 'long' from t where b::varchar(5) = 'x'", "update t set b = b || c", "select a, b > 'long' from t where b::varchar(5) >= 'long ' order by a", "select a from t where b > 'long' order by a", "delete from t where b::varchar(5) = 'xlong'", "select a, b > 'long' from t"],
+    ["create table t (a int, b text)", "create index on t (b)", "insert into t values (1, 'x')", "insert into t values (2, %s)" % LONG, "select a from t where b = 'x'"],
+    ["create table t (a int primary key, b int)", "create index concurrently on t (b)", "create index on t using hash (b)", "create index on t using btree (b)", "create index on t (b) with (fillfactor = 50)", "insert into t values (1, 1)", "select * from t where b = 1", "create index on missing (b)", "create index on t (nope)", "create index on t (count(*))", "create index on t (b) where a", "create index on t (b, b)", "insert into t values (2, 1), (3, 2)", "select a from t where b = 1 order by a", "drop index t_b_idx, t_b_idx1", "select a from t where b = 1 order by a"],
+]
+
 # Each script starts in a database with nothing but the schema public.
 CHOSEN = [
     # INSERT's columns and values
@@ -162,6 +195,10 @@ class Table:
         if len(self.columns) > 1 and r.random() < 0.1:
             parts.append("check (%s is not null or %s is not null)" % tuple(r.sample([n for n, _ in self.columns], 2)))
         self.create = "create table %s (%s)" % (name, ", ".join(parts))
+        # The names, expressions and conditions of its indexes.
+        self.indexes = []
+        self.expressions = []
+        self.wheres = []
 
     def of(self, r, kinds):
         some = [n for n, t in self.columns if t in kinds]
@@ -192,7 +229,50 @@ def value(r, t, table):
     return n or literal(r, t)
 
 
+def index_expression(r, table):
+    """One that can fail only for few rows, and its type."""
+    n, t = r.choice(table.columns)
+    if t in NUMBERS:
+        return r.choice([("(%s + 1)", t), ("(%s * 2)", t), ("(-%s)", t), ("(%s is null)", "bool"), ("coalesce(%s, 3)", t), ("(%s > 2)", "bool")][: 6 if t in ("int", "smallint", "bigint") else 4]), n
+    if t in WORDS:
+        return r.choice([("(%s::varchar(2))", "varchar(4)"), ("(%s || 'x')", "text"), ("(%s is not null)", "bool"), ("coalesce(%s, 'b')", "text")]), n
+    return ("(%s is null)", "bool"), n
+
+
+def create_index(r, tables):
+    table = r.choice(tables)
+    parts = []
+    for _ in range(r.choice([1, 1, 1, 2, 2, 3])):
+        if r.random() < 0.25:
+            (form, t), n = index_expression(r, table)
+            part = form % n
+            table.expressions.append((part, t))
+        else:
+            part, t = r.choice(table.columns)
+            if t == "xid" and r.random() < 0.95:
+                part = "(%s is null)" % part
+        parts.append(part + r.choice(["", "", "", " desc", " desc", " asc", " nulls first", " desc nulls last"]))
+    name = r.choice(["", "", "i", "j", "k"])
+    table.indexes.append(name or "%s_%s_idx" % (table.name, "_".join(re.match(r"\W*(\w+)", p).group(1) for p in parts)))
+    out = "create %sindex %s%son %s (%s)" % (r.choice(["", "", "", "", "unique "]), "if not exists " if name and r.random() < 0.2 else "", name + " " if name else "", table.name, ", ".join(parts))
+    if r.random() < 0.2:
+        out += " include (%s)" % r.choice(table.columns)[0]
+    if r.random() < 0.1:
+        out += " nulls not distinct"
+    if r.random() < 0.25:
+        table.wheres.append(condition(r, table))
+        out += " where " + table.wheres[-1]
+    return out
+
+
 def condition(r, table):
+    if table.expressions and r.random() < 0.15:
+        part, t = r.choice(table.expressions)
+        out = r.choice([part, "not " + part]) if t == "bool" else "%s %s %s" % (part, r.choice(["=", "=", "<", ">="]), literal(r, t))
+        return "%s and %s" % (out, condition(r, table)) if r.random() < 0.2 else out
+    if table.wheres and r.random() < 0.15:
+        out = r.choice(table.wheres)
+        return "(%s) and %s" % (out, condition(r, table)) if r.random() < 0.5 and len(out) < 500 else out
     n, t = r.choice(table.columns)
     if table.key and r.random() < 0.4:
         n = r.choice(table.key)
@@ -268,6 +348,10 @@ def select(r, tables):
         order.insert(0, value(r, r.choice(["int", "text"]), table) + " + 0" if r.random() < 0.1 else r.choice(table.columns)[0] + r.choice(["", " desc"]))
     if table.key and outputs == "*" and r.random() < 0.6:
         order = [n + (" desc" if r.random() < 0.5 else "") for n in table.key]
+        if r.random() < 0.5:
+            way = r.choice(["", " desc"])
+            first = [r.choice(table.columns + table.expressions[:3])[0] for _ in range(r.choice([1, 1, 2]))]
+            order = [n + r.choice([way, way, " nulls first", " desc nulls last"]) for n in first] + [n + way for n in table.key]
     limit = r.choice(["", "", "", " limit %d" % r.randint(0, 4), " offset %d" % r.randint(0, 4), " limit %d offset %d" % (r.randint(0, 4), r.randint(0, 4))])
     return "select %s from %s%s order by %s%s" % (outputs, table.name, where(r, table), ", ".join(order), limit)
 
@@ -276,9 +360,18 @@ def random_script(r):
     tables = [Table(r, n) for n in ["t", "u"][: r.choice([1, 2])]]
     out = [t.create for t in tables]
     out += [insert(r, tables) for _ in range(3)]
+    likes_indexes = r.random() < 0.6
+    if likes_indexes:
+        out += [create_index(r, tables) for _ in range(r.randint(1, 3))]
+        rest = out[len(tables):]
+        r.shuffle(rest)
+        out[len(tables):] = rest
     for _ in range(r.randint(6, 25)):
         k = r.random()
-        if k < 0.3:
+        if likes_indexes and r.random() < 0.08:
+            t = r.choice(tables)
+            out.append(create_index(r, tables) if r.random() < 0.7 or not t.indexes else "drop index %s%s" % (r.choice(["", "if exists "]), r.choice(t.indexes)))
+        elif k < 0.3:
             out.append(insert(r, tables))
         elif k < 0.5:
             out.append(update(r, tables))
@@ -312,7 +405,7 @@ def crowd_statement(r, table):
         return "insert into %s select a + %d, b, c + %d, d from %s where a = %d" % (table, r.randint(1, 5), r.randint(1, 5), table, key)
     if k < 0.74:
         return "insert into %s (b) values (1)" % table
-    return r.choice(["select * from %s order by a", "select * from %s order by a", "select count(*), sum(b), max(c) from %s", "select a, b from %s where c > 3 order by a"]) % table
+    return r.choice(["select * from %s order by a", "select * from %s order by a", "select count(*), sum(b), max(c) from %s", "select a, b from %s where c > 3 order by a", "select * from %s where b = 1 order by a", "select a, b from %s where b between 2 and 6 order by a", "select a from %s where d::char = 'n' order by a", "select a, c from %s where c > 2 and b > 1 order by b desc, a"]) % table
 
 
 def crowd_script(r):
@@ -321,6 +414,8 @@ def crowd_script(r):
     out = []
     for t in tables:
         out += ["create table %s (a int primary key, b int check (b < 5000), c int unique, d text)" % t, "insert into %s values (1, 1, 1, 'a'), (2, 2, 2, 'b'), (3, 3, 3, null), (4, 4, 4, 'd')" % t]
+        if r.random() < 0.5:
+            out += r.sample(["create index on %s (b)" % t, "create index on %s (b desc, a) where c > 2" % t, "create index on %s ((d::char))" % t, "create unique index on %s ((c + 1))" % t, "create index on %s (c, b)" % t], 2)
     for _ in range(r.randint(15, 50)):
         k = r.random()
         if k < 0.16:
@@ -331,6 +426,9 @@ def crowd_script(r):
             s = "rollback"
         elif k < 0.4:
             s = r.choice(["savepoint x", "savepoint x", "rollback to x", "rollback to x", "release x"])
+        elif k < 0.43:
+            t = r.choice(tables)
+            s = r.choice(["create index %s_i on %s (b)", "create unique index %s_i on %s (c)", "create index %s_i on %s (a) where b < 5", "drop index %s_i /* %s */"]) % (t, t)
         else:
             s = crowd_statement(r, r.choice(tables))
             if not s.startswith("select") and r.random() < 0.3:
@@ -368,7 +466,7 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    return CHOSEN + RETURNING + CROWDS + [crowd_script(r) if r.random() < 0.4 else random_script(r) for _ in range(count)]
+    return CHOSEN + RETURNING + INDEXES + CROWDS + [crowd_script(r) if r.random() < 0.4 else random_script(r) for _ in range(count)]
 
 
 class Client:
@@ -534,12 +632,23 @@ def goes_by_order(statement, a, b):
     return "23505" in codes or (len(codes) == 2 or both) and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"}
 
 
-def allowed(statement, a, b):
-    """Why a difference is all right, if it is (docs/queries.md)."""
+def allowed(statement, a, b, before):
+    """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then."""
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
     if b.startswith("err\t54000\tindex row size"):
         return "a key that's too long"
+    x, y = a.split("\t"), b.split("\t")
+    if x[:2] == y[:2] == ["err", "23505"] and x[2] == y[2]:
+        if "could not create unique index" in x[2]:
+            return "either of the rows that are alike"
+        if x[3].split(")=(")[-1] == y[3].split(")=(")[-1]:
+            return "an index's expression as it was written"
+    # A table that was held since a savepoint is held until the transaction ends.
+    if (b == "waits" and re.match(r"(create|drop) .*index", statement) or "ok\tCREATE INDEX" in before and "\t@" in a and "\t@" not in b) and "ok\tSAVEPOINT" in before:
+        return "a table is held for longer"
+    if b.startswith("err\t40001") and "ok\tCREATE INDEX" in before:
+        return "a table that others changed"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
@@ -581,13 +690,14 @@ def main():
     stock, ours = read(args[1]), read(args[2])
     assert len(stock) == len(ours) == len(statements), (len(stock), len(ours), len(statements))
     wrong, i, skipped, counts = 0, 0, Counter(), Counter()
-    script, skip = [], False
+    script, skip, said = [], False, ""
     for x in lines:
         if x == "---":
-            script, skip = [], False
+            script, skip, said = [], False, ""
             continue
         script.append(x)
         a, b = stock[i], ours[i]
+        said += a + "\n"
         i += 1
         if skip:
             counts["after a difference that's allowed"] += 1
@@ -599,7 +709,7 @@ def main():
         if alike(statement, a, b):
             continue
         # What we can't do yet may differ, and so may everything after it.
-        reason = allowed(statement, a, b)
+        reason = allowed(statement, a, b, said)
         if reason:
             skipped[reason] += 1
             skip = not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script)
