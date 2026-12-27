@@ -35,6 +35,28 @@ Rerun: `docker run --rm -v .../spikes/ceiling:/src:ro --entrypoint bash marrow-d
 
 This is read-only. Writes that split pages will make threads refetch copies, which isn't measured yet.
 
+## Page size (2026-12-27)
+
+`apps/treebench`: the real B+tree without a log, 1,000,000 rows of 108 bytes, one thread unless it says four. Thousands a second; two rounds, taken in turns. Other work was running on the PC, so compare the rows with each other, not with other tables. Bytes are exact.
+
+| Page | Keys | Memory | Look up | On 4 threads | Read each | Update | Written each | File |
+|---|---|---|---|---|---|---|---|---|
+| 4 KB | in order | 512 MB | 1543, 1573 | 6244, 6361 | 0 | 291, 300 | 2,222 B | 119 MB |
+| 8 KB | in order | 512 MB | 1851, 1779 | 7979, 7573 | 0 | 443, 341 | 2,591 B | 115 MB |
+| 16 KB | in order | 512 MB | 1769, 1766 | 8363, 7704 | 0 | 504, 493 | 2,630 B | 113 MB |
+| 4 KB | random | 512 MB | 1355, 1355 | 5832, 5544 | 0 | 225, 221 | 2,674 B | 169 MB |
+| 8 KB | random | 512 MB | 2041, 1729 | 8394, 7972 | 0 | 341, 305 | 3,445 B | 164 MB |
+| 16 KB | random | 512 MB | 2013, 2080 | 9064, 9199 | 0 | 392, 398 | 3,721 B | 163 MB |
+| 4 KB | random | 32 MB | 314, 318 | | 3,551 B | 122, 122 | 4,131 B | |
+| 8 KB | random | 32 MB | 272, 271 | | 6,905 B | 120, 116 | 8,006 B | |
+| 16 KB | random | 32 MB | 176, 192 | | 13,626 B | 89, 84 | 15,622 B | |
+
+- **8 KB stays the default.** In memory it's as fast as 16 KB and 20 to 40% faster than 4 KB. Past memory it's within 15% of 4 KB, where 16 KB is 30% slower and moves twice the bytes.
+- **With 32 MB, reads came from the system's file cache,** so a real disk's delay isn't in these numbers. The bytes are.
+- **Updates write a checkpoint every 50,000 changes,** and nothing is flushed for each one: this isn't a commit rate.
+
+Rerun: `treebench FOLDER PAGE_SIZE MEMORY_MB ROWS`.
+
 ## Idle connections in 1 GB (2026-12-27)
 
 Stock Postgres 19 with default settings, in a container with 1 GB and no swap, each connection having run one lookup: **383 connections**, about 1.7 MB each, then it ran out of memory and the whole server went down. Hosting providers usually allow far fewer. Our goal is 100,000.

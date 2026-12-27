@@ -76,21 +76,27 @@ None right now.
 - done when: long random runs match a simple in-memory model, and no page bytes can make it trap (fuzzed).
 
 ### S2-5b B+tree
-- status: doing
+- status: done
+- note: `store.blood`, `tree.blood`, `scan.blood`, `values.blood`. Every step either finishes or says what it waits for (`Stop`) and changed nothing. 29 deliberate breaks are all caught, and the thread tests are clean under the thread sanitizer. Page size stays 8 KB (`docs/speed.md`).
 - deps: S2-4, S2-5a
 - do: the page map (a radix tree of map pages kept in the cache); insert, replace, delete, look up and scan both ways; large values in overflow pages; new page copies after each checkpoint.
 - done when: long random runs match a simple in-memory model, including reopening the file.
 
-### S2-6 WAL, group commit and recovery
-- status: todo
-- note: the log file itself is written (`log_format.blood`, `log.blood`): adding records from any thread, one flush for many, reading back, new epochs, and letting regions go. Left: record contents, replay onto pages, tying it to checkpoints, undo.
+### S2-6a Log every change and replay it
+- status: doing
 - deps: S2-5b
-- do: checksummed records, one flush for many commits, checkpoints, and recovery on every open. After a failed flush, stop accepting writes.
+- do: a record for each change to a tree or big value, replay on every open, and checkpoints that let go of the log. After a failed flush, accept no more changes.
+- done when: after a crash at any write, the trees equal the state after some change at or past the last flushed one, also when threads split pages while a checkpoint runs.
+
+### S2-6b Undo what didn't commit
+- status: todo
+- deps: S2-6a
+- do: transactions in the log, old versions in history files, rollback, and recovery that undoes what didn't commit, big values that nothing points to included.
 - done when: crashing at every single write in long random runs keeps every confirmed commit and shows no half-finished one.
 
 ### S2-7 Transactions and history
 - status: todo
-- deps: S2-6
+- deps: S2-6b
 - do: many open write transactions, read committed and repeatable read, row locks with deadlock detection, savepoints, old versions in the history area with cleanup at each commit, and the 10-minute limit. Refuse serializable for now.
 - done when: random concurrent histories pass an isolation check, a read held open to its limit always sees its start point, a transaction bigger than memory works, and history shrinks back afterwards.
 

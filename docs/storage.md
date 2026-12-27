@@ -12,7 +12,7 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 
 ## Pages
 
-- **Size:** a power of two from 4 to 64 KB, fixed when the file is made and stored in its header. The default is 8 KB until S2-5 measures it.
+- **Size:** a power of two from 4 to 64 KB, fixed when the file is made and stored in its header. The default is 8 KB: as fast as 16 KB in memory, and half the bytes to read and write past it (`docs/speed.md`). Keys can be up to an eighth of a page, 1,014 bytes at 8 KB; Postgres allows about 2,700.
 - **Header of every page:** checksum (XXH64 of the rest), page number, LSN of the last change, kind, tree number, level, and the database's random ID.
 - **Tree pages** also carry **fences**: the lowest key the page may hold and the first key it may not.
 
@@ -202,7 +202,6 @@ They're small: two pages, up to three changes or commits and two crashes, plus r
 
 ## Still open
 
-- **Page size:** measure 4, 8 and 16 KB in S2-5.
 - **History file size:** 64 MB is a guess until it's measured.
 - **A very big unfinished transaction makes opening slow,** because it's undone before we accept work. Its rows could stay locked and be undone in the background instead.
 - **Refetching upper pages after splits** isn't measured under heavy writes.
