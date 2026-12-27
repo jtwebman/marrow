@@ -160,7 +160,8 @@ def run_cases(path, sides, counts):
 TYPES = {
     "int": ["1", "-5", "2147483647", "x", " 7 ", "", "99999999999"], "bigint": ["0", "-9223372036854775808", "1e3"], "smallint": ["3", "40000"],
     "text": ["a", "", "b c", "\\N", "\\.", "x,y", "say \"hi\"", "tab\there", "line\nbreak", "cr\rhere", "é😀", "back\\slash", "|", "NULL", "'"],
-    "varchar(4)": ["ab", "abcd", "abcde", "ab     ", "é,é"], "numeric(6,2)": ["1.5", "1234.567", "99999", "NaN", "-0.005", "x"],
+    "varchar(4)": ["ab", "abcd", "abcde", "ab     ", "é,é"], "char(4)": ["ab", "abcd", "abcde", "ab     ", "é,é", "", " x"], "bpchar": ["a", "a  ", "", " "], "char": ["x", "", "xy", "x  "],
+    "numeric(6,2)": ["1.5", "1234.567", "99999", "NaN", "-0.005", "x"],
     "numeric": ["1e10", "Infinity", "0.000100"], "float8": ["1.5", "1e300", "-0", "NaN", "Infinity", "1e999"],
     "boolean": ["t", "f", "true", "no", "1", "maybe"], "timestamp": ["2026-01-02 03:04:05.678", "infinity", "0044-03-15 BC", "2026-13-01"],
     "timestamptz": ["2026-01-02 03:04:05+05", "epoch", "now-ish"], "uuid": ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "nope"],
@@ -289,7 +290,7 @@ def some_binary(r, columns):
     for _, kind, _ in columns:
         value = {
             "int": struct.pack("!i", r.randint(1, 50)), "bigint": struct.pack("!q", r.randint(-9, 9)), "smallint": struct.pack("!h", 3), "text": "aé\n".encode(),
-            "varchar(4)": b"abcd" if r.random() < 0.8 else b"abcde", "numeric": struct.pack("!hhhhh", 1, 0, 0, 1, 5), "numeric(6,2)": struct.pack("!hhhhhh", 2, 0, 0x4000, 3, 5, 1239),
+            "varchar(4)": b"abcd" if r.random() < 0.8 else b"abcde", "char(4)": r.choice([b"ab", b"abcd", b"ab     ", b"abcde"]), "bpchar": b"a  ", "char": r.choice([b"x", b"", b"xy"]), "numeric": struct.pack("!hhhhh", 1, 0, 0, 1, 5), "numeric(6,2)": struct.pack("!hhhhhh", 2, 0, 0x4000, 3, 5, 1239),
             "float8": struct.pack("!d", 1.25), "boolean": b"\x01", "timestamp": struct.pack("!q", 5), "timestamptz": struct.pack("!q", -5), "uuid": bytes(range(16)),
         }[kind]
         out += b"\xff\xff\xff\xff" if r.random() < 0.1 else struct.pack("!i", len(value)) + value
