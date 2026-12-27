@@ -1,0 +1,161 @@
+/// The server's threads.
+namespace front
+
+pub struct How {
+    pub path: str
+    pub port: u16
+    pub create: bool = true
+    /// How many event loops, usually one for each CPU.
+    pub loops: u64
+    pub readers: u64 = 4
+    pub most_connections: u64
+    pub memory_mb: u64
+    /// How long a statement may read with one snapshot.
+    pub longest_read_s: u64 = 3600
+}
+
+priv const SECOND: u64 = 1_000_000_000
+/// The threads that write logs, pages and time.
+priv const OTHERS: u64 = 4
+
+/// The file's name without its folder and ending: `app` for `/data/app.db`.
+pub fn database_name(path: str) -> str {
+    let name = std.path.file_name(path) ?? path
+    let dot = name.find(".") ?? return name.clone()
+    if dot == 0 { name.clone() } else { name[..dot].clone() }
+}
+
+/// Serves the database in a file until the process is asked to end. Only this computer can reach it, because nobody has
+/// to say who they are yet.
+pub fn serve(how: How) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { expr.Error } {
+    if how.loops == 0 || how.readers == 0 || how.loops + how.readers + OTHERS > MOST_LOOPS { fail session.refused("22023", "a server needs 1 to ${MOST_LOOPS - OTHERS - 1} loops, and has at most $MOST_LOOPS threads") }
+    // First, so that a second server on the same port doesn't touch the database.
+    let listener = listen(how.port)?
+    let done = try serve_on(how, listener)
+    std.sys.Net.close_quiet(std.os.from_raw(listener))
+    done?
+}
+
+priv fn listen(port: u16) -> i32 needs { std.sys.Net } fails { expr.Error } {
+    let here = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F000001), port)
+    match move (try std.sys.Net.listen(here, std.sys.ListenOptions { backlog: 4096 })) {
+        .Ok(fd) => {
+            let is_ready = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+            let raw = std.os.into_raw(move fd)
+            if is_ready { return raw }
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail session.refused("58030", "can't listen on port $port")
+        }
+        .Err(e) => fail expr.Error { hint: "Is another server running there?", ..session.refused(if e.kind is .Other(code) && code == std.os.EADDRINUSE { "55006" } else { "58030" }, "can't listen on port $port: ${e.kind.message()}") }
+    }
+}
+
+priv fn serve_on(how: How, listener: i32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { expr.Error } {
+    let secret = (try std.sys.Random.bytes(32)).ok() ?? fail session.refused("58030", "the system gave no random numbers")
+    let key: [u8; 32] = [0; 32]
+    for i in 0..secret.len() { if i < 32 { key[i] = secret[i] } }
+    let helpers: Option<session.Helpers> = .None
+    let house = session.open(how.path, session.OpenHow { create: how.create, memory_mb: how.memory_mb, places: how.loops }, mut helpers)?
+    let f = Front.new(move house, database_name(how.path), how.loops, how.most_connections, how.longest_read_s * SECOND, key)
+    let (writer, sweeper): (Option<desk.Writer>, Option<desk.Sweeper>) = (.None, .None)
+    if helpers is .Some(x) {
+        writer = .Some(x.writer)
+        sweeper = .Some(x.sweeper)
+    }
+    std.sys.Stdio.eprintln("marrow: serving \"${f.name}\" on 127.0.0.1:${how.port}")
+    writer = run_threads(f, how, listener, writer, sweeper)
+    for line in f.take_lines() { std.sys.Stdio.eprintln("marrow: $line") }
+    f.close(writer)
+    std.sys.Stdio.eprintln("marrow: stopped")
+}
+
+/// Returns the writer once all have ended.
+priv fn run_threads(f: Front, how: How, listener: i32, move writer: Option<desk.Writer>, move sweeper: Option<desk.Sweeper>) -> Option<desk.Writer> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let writers = std.sync.Mutex.new<Option<desk.Writer>>(writer)
+    let sweepers = std.sync.Mutex.new<Option<desk.Sweeper>>(sweeper)
+    let all = how.loops + how.readers + OTHERS
+    let crew = crew.Crew.new(all)
+    let _ = std.tasks.for_n_bounded(all, all, { i =>
+        crew.gather()
+        if i < how.loops {
+            f.run_loop(i, if i == 0 { .Some(listener) } else { .None })
+        } else if i < how.loops + how.readers {
+            f.read()
+        } else {
+            match i - how.loops - how.readers {
+                0 => f.flush()
+                1 => if writers.with({ mut x => std.mem.take(mut x) }) is .Some(w) {
+                    let mine = w
+                    f.write(mut mine)
+                    writers.with { mut x => x = .Some(mine) }
+                }
+                2 => if sweepers.with({ mut x => std.mem.take(mut x) }) is .Some(w) {
+                    let mine = w
+                    f.sweep(mut mine)
+                }
+                _ => f.keep_time()
+            }
+        }
+    })
+    let _ = std.sync.Mutex.into_inner(move sweepers)
+    std.sync.Mutex.into_inner(move writers)
+}
+
+// ---- one thread each ----
+
+priv fn Front.run_loop(f: Front, at: u64, listener: Option<i32>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let host = Host.new(f, at)
+    if (try f.serve_loop(at, listener, mut host)) is .Err(e) {
+        f.note("event loop $at failed: ${e.kind.message()}")
+        f.posts.stop()
+    }
+    host.finish(f)
+    // The helpers must outlive every loop, or what a loop still waits for never comes.
+    if f.loops.fetch_sub(1, .AcqRel) == 1 {
+        f.house.desk.close()
+        f.over.release(1)
+    }
+}
+
+priv fn Front.serve_loop(f: Front, at: u64, listener: Option<i32>, mut host: Host) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let l = server.Loop.new(f.posts, at, listener)?
+    l.run(f, f.posts, mut host)?
+}
+
+/// How long the last loop waits for rollbacks. Whatever isn't undone by then is undone when the database is opened again.
+priv const LAST_WAIT: u64 = 5 * SECOND
+
+/// Undoes what the last clients left behind.
+priv fn Host.finish(mut e: Host, f: Front) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + LAST_WAIT
+    while e.left_behind() > 0 && std.sys.Clock.now() < until {
+        for m in f.posts.collect(e.at).items { if m is .Wake { id } { e.woken_late(f, id) } }
+        if e.left_behind() > 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+priv fn Front.read(f: Front) needs { std.sys.Fs } {
+    let r = desk.Reader.new()
+    while !(f.house.desk.read_turn(f.house.store, f, mut r, true) is .Over) {}
+}
+
+priv fn Front.flush(f: Front) needs { std.sys.Fs } {
+    let x = desk.Flusher.new()
+    while !(f.house.desk.flush_turn(f.house.store, f, mut x, true) is .Over) {}
+}
+
+priv fn Front.write(f: Front, mut w: desk.Writer) needs { std.sys.Fs } { while !(f.house.desk.write_turn(f.house.store, f, mut w, true) is .Over) {} }
+
+priv fn Front.sweep(f: Front, mut w: desk.Sweeper) needs { std.sys.Fs } { while !(f.house.desk.sweep_turn(f.house.store, f, mut w, true) is .Over) {} }
+
+/// Once a second: ends reads that took too long, lets go of what nobody needs, and writes the log.
+priv fn Front.keep_time(f: Front) needs { std.sys.Clock, std.sys.Stdio } {
+    while !f.over.acquire_timeout(1, std.time.Duration { ns: SECOND.to_i64() }) { f.tick() }
+}
+
+fn Front.tick(f: Front) needs { std.sys.Clock, std.sys.Stdio } {
+    let _ = f.house.store.snapshots.cut_off(std.sys.Clock.now())
+    let _ = f.house.desk.tick(f.house.store)
+    for t in f.house.desk.take_troubles() { f.note(session.trouble(t).message) }
+    for line in f.take_lines() { std.sys.Stdio.eprintln("marrow: $line") }
+}
