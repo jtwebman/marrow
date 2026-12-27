@@ -48,6 +48,7 @@ pub fn Value.push_key(v: Value, mut out: Vec<u8>, order: SortOrder) {
         .Float4(x) => out.push_u32_be(float4_key(x))
         .Oid(x) | .Xid(x) => out.push_u32_be(x)
         .Char(c) => out.push_byte(c)
+        .Array(a) => push_array_key(mut out, a)
     }
     if order.descending {
         for i in start..out.len() { out[i] = ~out[i] }
@@ -120,7 +121,21 @@ pub fn KeyReader.next(mut r: KeyReader, t: Type, order: SortOrder) -> Value fail
     let marker = r.take(t, 1, 0)?.to_u8()
     if marker == if order.nulls_first { KEY_NULL_FIRST } else { KEY_NULL_LAST } { return .Null }
     if marker != KEY_VALUE { fail .Damaged { of: t } }
-    let flip: u64 = if order.descending { 0xff } else { 0 }
+    r.value(t, if order.descending { 0xff } else { 0 })?
+}
+
+priv fn KeyReader.peek(r: KeyReader, of: Type) -> u8 fails { Error } { if r.at_end() { fail .Damaged { of } } else { r.bytes[r.at] } }
+
+/// The next element of an array, in ascending order before the whole key was turned around by `flip`.
+priv fn KeyReader.turned(mut r: KeyReader, t: Type, flip: u64) -> Value fails { Error } {
+    match r.take(t, 1, flip)?.to_u8() {
+        KEY_NULL_LAST => .Null
+        KEY_VALUE => r.value(t, flip)?
+        _ => fail .Damaged { of: t }
+    }
+}
+
+priv fn KeyReader.value(mut r: KeyReader, t: Type, flip: u64) -> Value fails { Error } {
     match t {
         .Bool => match r.take(t, 1, flip)? {
             0 => .Bool(false)
@@ -159,6 +174,7 @@ pub fn KeyReader.next(mut r: KeyReader, t: Type, order: SortOrder) -> Value fail
         .Xid => .Xid(r.take(t, 4, flip)?.to_u32())
         .Name => .Name(whole_name(r.text(t, flip)?)?)
         .Char => .Char(r.take(t, 1, flip)?.to_u8())
+        .Int2vector | .Oidvector | .Array(_) => .Array(r.array(t, flip)?)
     }
 }
 
@@ -235,6 +251,7 @@ pub fn Value.push_key_rest(v: Value, mut out: Vec<u8>) {
                 spaces = spaces >> 8
             }
         }
+        .Array(a) => push_array_rest(mut out, a)
         _ => {}
     }
 }
@@ -258,6 +275,77 @@ pub fn Value.with_key_rest(move v: Value, rest: [u8]) -> Value fails { Error } {
             push_spaces(mut padded, spaces)
             .Bpchar(padded)
         }
+        .Array(a) => .Array(array_with_rest(a, rest)?)
         _ => fail .Damaged { of: v.type_of() ?? .Text }
     }
+}
+
+// ---- arrays ----
+
+/// The elements' keys, 0, then the dimensions. Every element's key starts with 1 or 2.
+priv fn push_array_key(mut out: Vec<u8>, a: Array) {
+    if a.of is .Oidvector { out.push_u32_be(a.count.to_u32()) }
+    for i in 0..a.count { a.get(i).push_key(mut out, ASC) }
+    out.push_byte(0)
+    let n = a.dim_count()
+    out.push_byte(n.to_u8())
+    for k in 0..n { out.push_u32_be(a.dim(k).len) }
+    for k in 0..n { out.push_u32_be(a.dim(k).low.to_u32() ^ TOP_BIT_32) }
+}
+
+/// Reads what `push_array_key` wrote.
+priv fn KeyReader.array(mut r: KeyReader, of: Type, flip: u64) -> Array fails { Error } {
+    let .Some(item) = of.element() else { fail .Damaged { of } }
+    let said: Option<u64> = if of is .Oidvector { .Some(r.take(of, 4, flip)?) } else { .None }
+    let items = Items.new(of)
+    while r.peek(of)?.to_u64() ^ flip != 0 {
+        let v = r.turned(item, flip)?
+        items.push(v) catch { _ => fail .Damaged { of } }
+    }
+    r.take(of, 1, flip)?
+    let n = r.take(of, 1, flip)?
+    if n > MAX_DIMS { fail .Damaged { of } }
+    let dims: Vec<Dim> = []
+    for _ in 0..n { dims.push(Dim { len: r.take(of, 4, flip)?.to_u32(), low: 0 }) }
+    for k in 0..n { dims[k].low = (r.take(of, 4, flip)?.to_u32() ^ TOP_BIT_32).to_i32() }
+    let count = count_of(dims) catch { _ => fail .Damaged { of } }
+    if count != items.len() || said is .Some(x) && x != count { fail .Damaged { of } }
+    if !has_shape(of, count, dims, items.any_null) { fail .Damaged { of } }
+    items.finish(dims)
+}
+
+/// What the keys of the elements left out: for each that left something, how many were passed over since the last one,
+/// how long it is, and its bytes.
+priv fn push_array_rest(mut out: Vec<u8>, a: Array) {
+    let since: u64 = 0
+    let rest: Vec<u8> = []
+    for i in 0..a.count {
+        rest.clear()
+        a.get(i).push_key_rest(mut rest)
+        if rest.is_empty() {
+            since += 1
+        } else {
+            out.push_u32_le(since.to_u32())
+            out.push_byte(rest.len().to_u8())
+            out.push_bytes(rest)
+            since = 0
+        }
+    }
+}
+
+priv fn array_with_rest(a: Array, rest: [u8]) -> Array fails { Error } {
+    let items = Items.new(a.of)
+    let at: u64 = 0
+    while at < rest.len() {
+        if rest.len() - at < 5 { fail .Damaged { of: a.of } }
+        let since = std.bytes.load_u32_le(rest, at).to_u64()
+        let len = rest[at + 4].to_u64()
+        at += 5
+        if len == 0 || len > rest.len() - at || since >= a.count - items.len() { fail .Damaged { of: a.of } }
+        for _ in 0..since { items.push_from(a, items.len())? }
+        items.push(a.get(items.len()).with_key_rest(rest[at..at + len])?)?
+        at += len
+    }
+    while items.len() < a.count { items.push_from(a, items.len())? }
+    items.finish(a.dims())
 }

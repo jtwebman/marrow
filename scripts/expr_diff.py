@@ -2,6 +2,7 @@
 
 expr_diff.py make SEED COUNT CASES     write random queries over a few rows
 expr_diff.py functions SEED COUNT CASES  write random calls of every function and operator we have
+expr_diff.py arrays SEED COUNT CASES   write random queries with arrays
 expr_diff.py ask CASES ANSWERS         answer them with stock
 expr_diff.py compare CASES STOCK OURS  report every difference
 expr_diff.py sample COUNT CASES STOCK OURS
@@ -13,7 +14,8 @@ import re
 import sys
 from collections import Counter
 
-from types_diff import OID, esc, lit, named, read, unesc, write
+from array_questions import questions
+from types_diff import ARRAY_OID, OID, esc, lit, named, read, unesc, write
 
 T = [("id", "int4"), ("i2", "int2"), ("i4", "int4"), ("i8", "int8"), ("f8", "float8"), ("num", "numeric"), ("txt", "text"), ("vc", "varchar"),
      ("b", "bool"), ("ts", "timestamp"), ("tz", "timestamptz"), ("u", "uuid"), ("ch", "bpchar"), ("bp", "bpchar"), ("r4", "float4"), ("ob", "oid"),
@@ -522,7 +524,7 @@ class Stock:
         assert self.conn.status == self.pq.ConnStatus.OK, self.conn.error_message
         self.conn.notice_handler = None
         self.tables = {"all": [], "none": []}
-        self.names = {str(v): k for k, v in OID.items()}
+        self.names = {str(v): k for k, v in {**OID, **ARRAY_OID}.items()}
         self.must("set plan_cache_mode = force_generic_plan")
         self.must("set timezone = 'UTC'")
         self.samples = {}
@@ -635,7 +637,9 @@ def compare(cases, stock, ours):
             reasons[re.sub(r"\S* (.) \S*$", r"\1", o.split("\t")[2])[:60]] += 1
         else:
             seen[kind] += 1
-            if s != o and same_but_rounding(f[2], s, o):
+            if s != o and s.startswith("err") and o.startswith("err") and s.split("\t")[1] == o.split("\t")[1]:
+                seen["the same SQLSTATE in other words"] += 1
+            elif s != o and same_but_rounding(f[2], s, o):
                 seen["last digits differ"] += 1
             elif s != o and "\ufffd" not in s:
                 bad.append("%s\n  zone  %s\n  stock %s\n  ours  %s" % (q[:900], zone, s[:500], o[:500]))
@@ -687,6 +691,8 @@ if __name__ == "__main__":
         write(args[2], make(int(args[0]), int(args[1])))
     elif command == "functions":
         write(args[2], make_calls(int(args[0]), int(args[1])))
+    elif command == "arrays":
+        write(args[2], [q for q in make(0, 0) if not q.startswith("q\t")] + questions(int(args[0]), int(args[1]), len(ROWS)))
     elif command == "ask":
         s = Stock()
         write(args[1], [s.answer(q) for q in read(args[0])])

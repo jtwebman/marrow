@@ -1,7 +1,10 @@
 /// Random values and random bytes: what comes back must be the same, sort the same, and never trap.
 namespace types
 
-priv fn any_type(mut t: std.Tape) -> Type { ALL[t.pick(ALL.len())] }
+priv fn any_type(mut t: std.Tape) -> Type {
+    let of = ALL[t.pick(ALL.len())]
+    if t.pick(4) == 0 { of.array() ?? of } else { of }
+}
 
 priv fn any_typmod(mut t: std.Tape, of: Type) -> i32 {
     match t.pick(3) {
@@ -98,10 +101,48 @@ priv fn any_value(mut t: std.Tape, of: Type) -> Value {
         .Xid => .Xid(if t.bool() { t.draw<u32>() } else { t.pick(3).to_u32() })
         .Name => .Name(clip_name(any_text(mut t, 40)))
         .Char => .Char(if t.bool() { t.draw<u8>() } else { t.pick(3).to_u8() })
+        .Int2vector | .Oidvector | .Array(_) => .Array(any_array(mut t, of))
     }
 }
 
+priv fn any_array(mut t: std.Tape, of: Type) -> Array {
+    let items = Items.new(of)
+    let is_vector = of is .Int2vector | .Oidvector
+    let dims: Vec<Dim> = []
+    let count: u64 = 1
+    for _ in 0..if is_vector { 1 } else { t.pick(4) } {
+        let len = if is_vector || t.pick(3) == 0 { t.pick(4) } else { 1 + t.pick(2) }
+        count = count * len
+        dims.push(Dim { len: len.to_u32(), low: if is_vector { 0 } else if t.pick(3) > 0 { 1 } else { t.int_span(-3, 3).to_i32() } })
+    }
+    if dims.is_empty() || count == 0 && !is_vector { return Array.empty(of) }
+    let item = item_of(of)
+    let v = any_value(mut t, item)
+    for _ in 0..count {
+        if t.pick(3) == 0 { v = any_value(mut t, item) }
+        let one: Value = if !is_vector && t.pick(6) == 0 { .Null } else { v.clone() }
+        items.push(one) catch { _ => fail_now() }
+    }
+    items.finish(dims)
+}
+
+priv fn fail_now() { assert false }
+
 priv fn any_or_null(mut t: std.Tape, of: Type) -> Value { if t.pick(8) == 0 { .Null } else { any_value(mut t, of) } }
+
+/// The same elements with one changed, or in other dimensions.
+priv fn beside_array(mut t: std.Tape, a: Array) -> Array {
+    let items = Items.new(a.of)
+    let at = t.pick(a.count)
+    for i in 0..a.count {
+        let one = if i == at { any_beside(mut t, a.get(i), a.item) } else { a.get(i) }
+        items.push(one) catch { _ => fail_now() }
+    }
+    let dims = a.dims()
+    if t.pick(4) == 0 { dims[0].low += 1 }
+    if t.pick(4) == 0 && dims.len() < MAX_DIMS { dims.push(Dim { len: 1, low: 1 }) }
+    items.finish(dims)
+}
 
 /// Often the same value, or one that's equal and looks different.
 priv fn any_beside(mut t: std.Tape, v: Value, of: Type) -> Value {
@@ -112,6 +153,7 @@ priv fn any_beside(mut t: std.Tape, v: Value, of: Type) -> Value {
             .Numeric(n) if n.is_finite() => .Numeric(n.add(Numeric.parse("0.000", NO_TYPMOD) ?? n) ?? n.clone())
             .Float8(x) if x == 0.0 => .Float8(-x)
             .Float4(x) if x == 0.0 => .Float4(-x)
+            .Array(a) if !a.is_empty() && !(of is .Int2vector | .Oidvector) => .Array(beside_array(mut t, a))
             _ => v.clone()
         }
         _ => any_or_null(mut t, of)
@@ -131,22 +173,45 @@ priv fn keyed(v: Value, order: SortOrder) -> Vec<u8> {
     out
 }
 
-priv fn is_nan(v: Value) -> bool { match v { .Float8(x) => x.is_nan(), .Float4(x) => x.is_nan(), _ => false } }
+/// A value, or all of an array's.
+priv fn leaves(v: Value) -> Vec<Value> {
+    let .Array(a) = v else { return [v.clone()] }
+    let all: Vec<Value> = []
+    for i in 0..a.len() { for x in leaves(a.get(i)) { all.push(x.clone()) } }
+    all
+}
+
+priv fn is_nan(v: Value) -> bool {
+    for x in leaves(v) { if x is .Float8(y) && y.is_nan() || x is .Float4(z) && z.is_nan() { return true } }
+    false
+}
+
+priv fn has_zero_byte(v: Value) -> bool {
+    for x in leaves(v) { if x is .Text(s) | .Bpchar(s) | .Name(s) && s.contains("\u{0}") { return true } }
+    false
+}
+
+/// Rounding to a precision can reach the year 294277, which Postgres prints and doesn't read.
+priv fn is_at_end(v: Value) -> bool {
+    for x in leaves(v) { if x is .Timestamp(END_TIMESTAMP) | .Timestamptz(END_TIMESTAMP) { return true } }
+    false
+}
+
+/// A zone's own offset can carry the first or last hours out of the range that can be read.
+priv fn is_near_end(v: Value) -> bool {
+    for x in leaves(v) { if x is .Timestamptz(t) && !is_infinite(t) && (t < MIN_TIMESTAMP + 1_000_000_000_000 || t > END_TIMESTAMP - 1_000_000_000_000) { return true } }
+    false
+}
 
 /// Checks that a value survives every form it can take.
 priv fn check_forms(v: Value, of: Type, env: Env) fails { Error } {
     let want = stored(v)
     assert stored(Value.from_stored(of, want)?) == want
-    // Rounding to a precision can reach the year 294277, which Postgres prints and doesn't read.
-    let at_end = v is .Timestamp(END_TIMESTAMP) | .Timestamptz(END_TIMESTAMP)
-    if !at_end {
+    if !is_at_end(v) {
         let binary: Vec<u8> = Vec.new()
         v.push_binary(mut binary)
-        let zero_byte = v is .Text(s) | .Bpchar(s) | .Name(s) && s.contains("\u{0}")
-        if !zero_byte { assert stored(Value.from_binary(of, binary, NO_TYPMOD)?) == want }
-        // A zone's own offset can carry the first or last hours out of the range that can be read.
-        let near_end = v is .Timestamptz(t) && !is_infinite(t) && (t < MIN_TIMESTAMP + 1_000_000_000_000 || t > END_TIMESTAMP - 1_000_000_000_000)
-        if !is_nan(v) && !near_end { assert stored(Value.parse(of, v.to_text(env), NO_TYPMOD, env)?) == want }
+        if !has_zero_byte(v) { assert stored(Value.from_binary(of, binary, NO_TYPMOD)?) == want }
+        if !is_nan(v) && !is_near_end(v) { assert stored(Value.parse(of, v.to_text(env), NO_TYPMOD, env)?) == want }
     }
     let rest: Vec<u8> = Vec.new()
     v.push_key_rest(mut rest)
@@ -225,7 +290,7 @@ priv fn try_text(mut t: std.Tape) fails { Error } {
     if t.pick(6) == 0 { text = t.utf8(40) } else {
         let parts = [
             "0", "1", "9", "12", "99999", "2020", "2020-01-31", "04:05", ":", "-", "+", ".", "/", ",", " ", "\t", "e", "E", "x", "0x", "_", "nan", "inf", "infinity",
-            "J", "T", "Z", "BC", "AD", "am", "pm", "jan", "feb", "mon", "utc", "EST", "PST", "dst", "epoch", "now", "today", "abc", "(", ")", "<", ">", "{", "}",
+            "J", "T", "Z", "BC", "AD", "am", "pm", "jan", "feb", "mon", "utc", "EST", "PST", "dst", "epoch", "now", "today", "abc", "(", ")", "<", ">", "{", "}", "{", "}", "{", "[", "]", "[1:2]=", "[2]=", "\\", "\"", "null", "{1,2}", "{{1},{2}}",
             "America/New_York", "M3.2.0", "true", "off", "294276-12-31", "4714-11-24", "é", "\u{0}", "999999999999999999999999", "p", "-32768",
         ]
         for _ in 0..t.pick(9) { text.push(parts[t.pick(parts.len())]) }
@@ -348,8 +413,8 @@ priv fn try_client_text(mut t: std.Tape) {
     assert !s.contains("\u{0}") && std.bytes.of_str(s) == bytes[0..bytes.len()]
 }
 
-priv fn stopped(e: Error) -> bool {
-    assert e.message() == ""
+priv fn stopped(e: Error) -> bool needs { std.test.Asserts } {
+    std.test.assert_eq(e.message(), "", e.message())
     false
 }
 

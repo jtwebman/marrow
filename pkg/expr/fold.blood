@@ -53,6 +53,7 @@ priv fn arguments(t: Nodes, k: Kind) -> Vec<u32> {
         .Cast { arg, .. } | .Same { arg } | .Negate { arg } | .Not { arg } | .IsNull { arg, .. } | .IsTruth { arg, .. } => [arg]
         .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } | .Distinct { left, right, .. } | .NullIf { left, right } => [left, right]
         .Like { text, pattern, .. } => [text, pattern]
+        .Each { array, body, .. } => [array, body]
         .Escape { pattern, escape } => [pattern, escape]
         .And { args } | .Or { args } | .Coalesce { args } | .Best { args, .. } | .Call { args, .. } => listed(t, args)
         .Case { whens, otherwise } => {
@@ -96,9 +97,11 @@ priv fn Folder.find_never_null(f: Folder, n: Node) -> bool {
         .Const { value } => !f.out.consts[value].is_null()
         .Column { place } => f.from.not_null[place.table][place.column]
         .IsNull { .. } | .IsTruth { .. } => true
+        .Call { function, .. } => calls.never_null(function)
         .Let { body, .. } => f.never_null[body]
         .Cast { arg, .. } => f.never_null[arg] && f.relabels(arg, n)
-        .Slot { slot, .. } => f.never_null[f.slots[slot] ?? 0]
+        // The slot of an `Each` has no value here: it's another one for each element.
+        .Slot { slot, .. } => if f.slots[slot] is .Some(value) { f.never_null[value] } else { false }
         .Coalesce { args } | .Best { args, .. } => {
             for i in 0..args.len { if f.never_null[item(f.out, args, i)] { return true } }
             false
@@ -134,6 +137,7 @@ fn Folder.fold(mut f: Folder, id: u32) -> u32 fails { Error } {
         .Best { args, .. } => f.best(n, args)?
         .Case { whens, otherwise } => f.case_of(n, whens, otherwise)?
         .In { arg, items, .. } => f.in_list(n, arg, items)?
+        .Each { slot, array, body, every } => f.each(n, slot, array, body, every)?
         .Call { args, .. } => f.call(n, args)?
     }
 }
@@ -142,8 +146,7 @@ priv fn Folder.leaf(mut f: Folder, n: Node) -> u32 {
     match n.kind {
         .Const { value } => f.put_const(f.from.all.consts[value].clone(), n)
         .Slot { slot, .. } => {
-            let value = f.slots[slot] ?? 0
-            if is_leaf(f.node(value).kind) { value } else { f.put(n) }
+            if f.slots[slot] is .Some(value) && is_leaf(f.node(value).kind) { value } else { f.put(n) }
         }
         _ => f.put(n)
     }
@@ -239,11 +242,28 @@ priv fn Folder.call(mut f: Folder, n: Node, raw: Ids) -> u32 fails { Error } {
     if known && fixed {
         let values: Vec<types.Value> = []
         for id in ids { values.push(f.const_value(id)) }
-        let v = try { calls.call(function, values, f.env)? } catch { e => fail call_error(e) }
+        let v = try { calls.call(function, n.of ?? .Text, values, f.env)? } catch { e => fail call_error(e) }
         return f.put_const(move v, n)
     }
     let args = put_ids(mut f.out, ids)
     f.put(Node { kind: .Call { function, args, strict, fixed }, ..n })
+}
+
+/// `x = ANY` of a constant array is an ordinary IN list, and so is `x <> ALL`.
+priv fn Folder.each(mut f: Folder, n: Node, slot: u32, raw_array: u32, raw_body: u32, every: bool) -> u32 fails { Error } {
+    let array = f.fold(raw_array)?
+    let body = f.fold(raw_body)?
+    if f.is_null(array) { return f.put_const(.Null, n) }
+    if f.const_value(array) is .Array(a) {
+        if a.is_empty() { return f.put_bool(every, n.start) }
+        if f.node(body).kind is .Compare { op, left, right } && f.node(right).kind is .Slot { slot: s, .. } && s == slot && op is .Eq | .Ne && every == (op is .Ne) {
+            let element = f.node(right)
+            let items: Vec<u32> = []
+            for i in 0..a.len() { items.push(f.put_const(a.get(i), element)) }
+            return f.finish_in(n, left, move items, every)?
+        }
+    }
+    f.put(Node { kind: .Each { slot, array, body, every }, ..n })
 }
 
 /// A timestamp and a timestamptz only compare in a session's time zone.
@@ -268,6 +288,7 @@ priv fn Folder.new_opposite(mut f: Folder, id: u32) -> u32 {
     let kind: Kind = match n.kind {
         .Const { .. } => return if f.truth(id) is .Some(x) { f.put_bool(!x, n.start) } else { id }
         .Not { arg } => return arg
+        .Each { slot, array, body, every } => .Each { slot, array, body: f.opposite(body), every: !every }
         .Compare { op, left, right } => .Compare { op: opposite(op), left, right }
         .Like { fold, negated, text, pattern } => .Like { fold, negated: !negated, text, pattern }
         .Distinct { left, right, negated } => .Distinct { left, right, negated: !negated }
@@ -381,12 +402,13 @@ priv fn Folder.in_list(mut f: Folder, n: Node, raw_arg: u32, raw: Ids) -> u32 fa
     let .In { negated, .. } = n.kind else { return 0 }
     let arg = f.fold(raw_arg)?
     let kept: Vec<u32> = []
+    for i in 0..raw.len { kept.push(f.fold(item(f.from.all, raw, i))?) }
+    f.finish_in(n, arg, move kept, negated)?
+}
+
+priv fn Folder.finish_in(mut f: Folder, n: Node, arg: u32, move kept: Vec<u32>, negated: bool) -> u32 fails { Error } {
     let fixed = f.is_const(arg)
-    for i in 0..raw.len {
-        let x = f.fold(item(f.from.all, raw, i))?
-        fixed = fixed && f.is_const(x)
-        kept.push(x)
-    }
+    for id in kept { fixed = fixed && f.is_const(id) }
     fixed = fixed && !is_zoned_pair(f.node(arg).of, f.node(kept[0]).of)
     if !fixed { return f.put(Node { kind: .In { arg, items: put_ids(mut f.out, kept), negated }, ..n }) }
     let v = f.const_value(arg)
@@ -456,6 +478,8 @@ priv fn Folder.add_cost(mut f: Folder, id: u32, mut total: f64) {
         .Now | .Same { .. } | .Negate { .. } | .Arith { .. } | .Compare { .. } | .Concat { .. } | .Like { .. } => total += OPERATOR_COST
         .Escape { .. } | .Distinct { .. } | .NullIf { .. } | .Best { .. } => total += OPERATOR_COST
         .Call { function, .. } => for _ in 0..calls.steps(function) { total += OPERATOR_COST }
+        // An array has ten elements, as far as Postgres can tell, and the answer comes half way.
+        .Each { .. } => total += 4.0 * OPERATOR_COST
         .Slot { slot, counted } if counted => {
             if f.slot_costs[slot] is .None {
                 let own: f64 = 0.0
@@ -649,6 +673,7 @@ priv fn outline(k: Kind) -> (u32, u32, u32) {
         .Case { .. } => (24, 0, 0)
         .In { negated, .. } => (25, flag(negated), 0)
         .Call { function, .. } => (26, function, 0)
+        .Each { slot, every, .. } => (27, slot, flag(every))
     }
 }
 
@@ -670,7 +695,7 @@ priv fn Folder.take_apart(mut f: Folder, id: u32, mut parts: Vec<u32>) {
     }
 }
 
-priv fn Folder.uses(f: Folder, id: u32, slot: u32) -> bool {
+fn Folder.uses(f: Folder, id: u32, slot: u32) -> bool {
     let left: Vec<u32> = [id]
     while (try left.pop()).ok() is .Some(next) {
         let k = f.node(next).kind
