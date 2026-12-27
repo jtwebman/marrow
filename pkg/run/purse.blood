@@ -1,4 +1,7 @@
 /// The memory that a statement's rows take, out of what the whole database may use.
+///
+/// Part of it is lent to the row that's being worked on, for its big values: `meter` counts them. When the row is over,
+/// they're all dropped and `end_row` makes the meter forget them. A row that's handed over takes its memory along.
 namespace run
 
 struct Purse {
@@ -7,13 +10,22 @@ struct Purse {
     /// What the database has given it.
     held: u64
     used: u64
+    /// What `used` has for the current row.
+    meter: expr.Meter
+    /// How much of it stays after the row, because aggregates keep it.
+    kept: u64
 }
+
+/// The least to lend at once, so that small additions don't ask each time.
+priv const A_LOAN: u64 = 64 << 10
+/// Whoever wants more than this at once must leave something for others.
+priv const A_LOT_AT_ONCE: u64 = 1 << 20
 
 /// How many blocks of the temporary file every statement may have in memory, however small its share is. It takes two to
 /// merge into a third.
 priv const LEAST_BLOCKS: u64 = 4
 
-fn Purse.new(most: u64) -> Purse { Purse { most, held: 0, used: 0 } }
+fn Purse.new(most: u64) -> Purse { Purse { most, held: 0, used: 0, meter: expr.Meter.new(0), kept: 0 } }
 
 /// False if there's no more to be had: then put something on disk. `spare` is what that will take, kept for `must`.
 fn Purse.take(mut p: Purse, s: store.Store, bytes: u64, spare: u64) -> bool {
@@ -41,8 +53,144 @@ priv fn Purse.hold(mut p: Purse, s: store.Store, want: u64, need: store.Need) ->
 /// Keeps the memory for whatever comes next.
 fn Purse.give(mut p: Purse, bytes: u64) { p.used -= bytes }
 
-/// Gives back what isn't used.
+// ---- the current row's big values ----
+
+/// More room for the current row, however small the statement's share is: there's no other place for it.
+fn Purse.lend(mut p: Purse, s: store.Store, missing: u64) fails { expr.Error } {
+    let more = std.num.max(missing, A_LOAN)
+    if !p.hold(s, p.used.saturating_add(more), .Ordinary) {
+        more = missing
+        if !p.hold(s, p.used.saturating_add(more), .Ordinary) { fail expr.out_of_memory() }
+    }
+    p.used += more
+    p.meter.held += more
+}
+
+/// Makes sure that the current row can use so many bytes more for a moment.
+@inline
+fn Purse.brace(mut p: Purse, s: store.Store, bytes: u64) fails { expr.Error } {
+    let missing = p.meter.lacks(bytes)
+    if missing > 0 { p.lend(s, missing)? }
+}
+
+/// The current row has so many bytes more until it's over.
+@inline
+fn Purse.charge(mut p: Purse, s: store.Store, bytes: u64) fails { expr.Error } {
+    if bytes == 0 { return }
+    p.brace(s, bytes)?
+    p.meter.used += bytes
+}
+
+/// Whether the current row has big values that must go.
+@inline
+fn Purse.is_loaded(p: Purse) -> bool { p.meter.used != p.kept }
+
+/// The current row's big values are gone.
+fn Purse.end_row(mut p: Purse) {
+    p.meter.used = p.kept
+    if p.meter.held - p.kept <= A_LOAN { return }
+    let spare = p.meter.held - p.kept - A_LOAN
+    p.meter.held -= spare
+    p.used -= spare
+}
+
+/// Adds a row to `out`, which from then on has the memory for it.
+fn Purse.hand_over(mut p: Purse, mut out: Batch, mut row: Vec<types.Value>) {
+    let before = out.bytes
+    let at = out.values.len()
+    out.add(mut row)
+    if out.bytes - before >= expr.BIG { p.pass_on(mut out, at) }
+}
+
+/// Adds the row of a record.
+fn Purse.unpack(mut p: Purse, s: store.Store, mut out: Batch, record: [u8]) fails { expr.Error } {
+    let is_big = record.len >= expr.BIG
+    // A big number takes a little more than its record.
+    if is_big { p.brace(s, record.len + record.len / 4)? }
+    let at = out.values.len()
+    if !out.add_packed(record) { fail damaged_file() }
+    if !is_big { return }
+    p.meter.used += expr.heft_of(out.values[at..])
+    p.pass_on(mut out, at)
+}
+
+priv fn Purse.pass_on(mut p: Purse, mut out: Batch, at: u64) {
+    let bytes = expr.heft_of(out.values[at..])
+    out.paid += bytes
+    p.meter.used -= bytes
+    p.meter.held -= bytes
+    p.used -= bytes
+    p.held -= bytes
+}
+
+/// Works out a program whose inputs are all in `row`: columns, unless their table is `missing`, or sums.
+fn Purse.work(mut p: Purse, s: store.Store, mut m: expr.Machine, q: expr.Program, x: With, row: [types.Value], missing: Option<u32>) fails { expr.Error } {
+    loop {
+        let wants = m.run(q, x.params, x.env, mut p.meter) { input, mut into => {
+            let i = place_in(input, missing)
+            if i < row.len {
+                if expr.heft(row[i]) > 0 { false } else {
+                    into = row[i].clone()
+                    true
+                }
+            } else {
+                into = .Null
+                true
+            }
+        } }?
+        match wants {
+            .None => return
+            .Some(.Room(n)) => p.lend(s, n)?
+            .Some(input) => {
+                let i = place_in(input, missing)
+                p.charge(s, expr.heft(row[i]))?
+                m.give(q, row[i].clone())
+            }
+        }
+    }
+}
+
+priv fn place_in(input: expr.Input, missing: Option<u32>) -> u64 {
+    match input {
+        .Column(place) => if missing == .Some(place.table) { std.u64.MAX } else { place.column.to_u64() }
+        .Aggregate(i) => i.to_u64()
+        .Room(_) => std.u64.MAX
+    }
+}
+
+/// The answer of a program that's run just this once.
+fn Purse.once(mut p: Purse, s: store.Store, q: expr.Program, x: With, row: [types.Value]) -> types.Value fails { expr.Error } {
+    let before = p.meter.used
+    let m = expr.Machine.new(q, x.params)
+    p.work(s, mut m, q, x, row, .None)?
+    let v = m.value(q)
+    p.meter.used = before + expr.heft(v)
+    v
+}
+
+/// Adds a value to a sort key.
+fn Purse.push_key(mut p: Purse, s: store.Store, mut key: Vec<u8>, v: types.Value, order: types.SortOrder) fails { expr.Error } {
+    let bytes = expr.heft(v)
+    if bytes > 0 {
+        // It moves if it has to grow, and bytes 0 and 1 take two.
+        p.brace(s, 2 * key.len() + 3 * bytes)?
+        key.reserve(bytes + 16)
+    }
+    let had = key.len()
+    v.push_key(mut key, order)
+    if bytes > 0 { p.meter.used += key.len() - had }
+}
+
+/// Gives everything back that isn't used, in the end or while the statement waits for its client.
 fn Purse.settle(mut p: Purse, s: store.Store) {
     if p.held > p.used { s.give_memory(p.held - p.used) }
     p.held = p.used
+}
+
+/// The statement is over, and so is its last row.
+fn Purse.close(mut p: Purse, s: store.Store) {
+    p.used -= p.meter.held
+    p.meter = expr.Meter.new(0)
+    p.kept = 0
+    p.settle(s)
 }
