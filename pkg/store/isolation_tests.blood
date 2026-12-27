@@ -1,0 +1,252 @@
+namespace store
+
+// Threads change a few shared rows, and every value that anyone read is checked afterwards. A snapshot and a commit are
+// both places in the log, so what each read had to find is known exactly.
+
+priv const ACTORS: u64 = 4
+priv const SHARED_ROWS: u64 = 14
+
+/// What one actor did and saw.
+priv struct Account { priv diary: diary.Diary, priv waits: u64, priv deadlocks: u64, priv conflicts: u64, priv late: u64 }
+
+priv fn Account.new() -> Account { Account { diary: diary.Diary.new(), waits: 0, deadlocks: 0, conflicts: 0, late: 0 } }
+
+/// Why a transaction gives up.
+priv enum Quit { Deadlock, Conflict, Late, Broken { stop: Stop }, Failed { e: Error } }
+
+priv struct Actor {
+    priv t: Tree
+    priv w: Worker
+    priv x: Txn
+    priv r: std.rand.Rng
+    priv changes: Vec<diary.Turned>
+    priv cleaner: Cleaner
+    priv waits: u64
+    priv slept: u64
+}
+
+priv fn Actor.wait(mut l: Actor, s: Store, stop: Stop, mut d: Account) needs { std.sys.Fs, std.tasks.Tasks } fails { Quit } {
+    match stop {
+        .Wait { txn } => {
+            d.waits += 1
+            if (try s.wait_for(mut l.x, txn)).is_err() { fail .Deadlock }
+            while !s.may_go(l.x) {
+                l.slept += 1
+                assert l.slept < 400_000
+                let _ = try std.tasks.sleep(std.time.nanos(50_000))
+            }
+        }
+        .Deadlock => fail .Deadlock
+        .TimedOut => fail .Late
+        .Old { at } => if (try s.fetch_old(mut l.w, at)) is .Err(e) { fail .Failed { e } }
+        _ => {
+            let got: Result<(), Quit> = l.wait_plain(s, stop)
+            got?
+        }
+    }
+}
+
+priv fn Actor.wait_plain(mut l: Actor, s: Store, stop: Stop) -> Result<(), Quit> needs { std.sys.Fs, std.tasks.Tasks } {
+    let done: Option<()> = try wait_out(s, stop, mut l.waits)
+    if done.is_some() { .Ok(()) } else { .Err(.Broken { stop }) }
+}
+
+priv fn Actor.write(mut l: Actor, s: Store, key: u64, what: Write, seen: Option<Snapshot>, mut d: Account) -> Wrote needs { std.sys.Fs, std.tasks.Tasks } fails { Quit } {
+    let bytes = story_key(key)
+    loop { match try s.write(mut l.w, mut l.x, l.t, bytes, what, seen) { .Ok(how) => return how, .Err(stop) => l.wait(s, stop, mut d)? } }
+}
+
+priv fn Actor.read(mut l: Actor, s: Store, v: View, key: u64, mut d: Account) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Quit } {
+    let into: Vec<u8> = []
+    let bytes = story_key(key)
+    loop {
+        match try s.read(mut l.w, v, l.t, bytes, mut into) {
+            .Ok(there) => return if there { number_in(into) } else { 0 }
+            .Err(stop) => l.wait(s, stop, mut d)?
+        }
+    }
+}
+
+/// What this transaction made of the row, if it changed it.
+priv fn Actor.own(l: Actor, key: u64) -> Option<u64> {
+    for i in 0..l.changes.len() {
+        let c = l.changes[l.changes.len() - 1 - i]
+        if c.key == key { return .Some(c.after) }
+    }
+    .None
+}
+
+/// Notes a value for later, or checks it now if it's the actor's own.
+priv fn Actor.note(l: Actor, v: View, key: u64, value: u64, mut d: Account) {
+    if v.txn != 0 && l.own(key) is .Some(mine) { assert value == mine } else { d.diary.saw.push(diary.Saw { at: v.at.at, key, value }) }
+}
+
+priv fn Actor.look(mut l: Actor, s: Store, v: View, mut d: Account) needs { std.sys.Fs, std.tasks.Tasks } fails { Quit } {
+    if l.r.below(3) > 0 {
+        let key = l.r.below(SHARED_ROWS)
+        let value = l.read(s, v, key, mut d)?
+        l.note(v, key, value, mut d)
+        return
+    }
+    let order: Order = if l.r.below(2) == 0 { .Up } else { .Down }
+    let range = Range.new([], .None, order)
+    let rows = Rows.new()
+    let found: Map<u64, u64> = Map.new<u64, u64>()
+    let before: Option<u64> = .None
+    let most = 1 + l.r.below(5)
+    loop {
+        match try s.scan_seen(mut l.w, v, l.t, mut range, mut rows, most) {
+            .Ok(more) => {
+                if !more { break }
+                for i in 0..rows.len() {
+                    let key = std.bytes.load_u64_be(rows.key(i), 0)
+                    if before is .Some(b) { assert if order is .Up { b < key } else { b > key } }
+                    before = .Some(key)
+                    let .Here(body) = rows.value(i) else { assert false; return }
+                    found.insert(key, number_in(body))
+                }
+            }
+            .Err(stop) => l.wait(s, stop, mut d)?
+        }
+    }
+    for key in 0..SHARED_ROWS { l.note(v, key, found.lookup(key) ?? 0, mut d) }
+}
+
+/// Changes a row the way read committed does: take hold of the newest version, then change that.
+priv fn Actor.change_newest(mut l: Actor, s: Store, key: u64, after: u64, mut d: Account) needs { std.sys.Fs, std.tasks.Tasks } fails { Quit } {
+    for _ in 0u64..100 {
+        if l.write(s, key, .Lock, .None, mut d)? is .Missing {
+            if after == 0 { return }
+            // Someone else may have been faster.
+            if !(l.write(s, key, .Insert { body: number_body(after) }, .None, mut d)? is .Done) { continue }
+            l.changes.push(diary.Turned { key, before: l.own(key) ?? 0, after })
+            return
+        }
+        // Nobody else can change it now, so any snapshot that has this transaction's own changes will do.
+        let snap = s.snapshot(std.u64.MAX)
+        let got: Result<u64, Quit> = try l.read(s, View { at: snap, txn: l.x.id }, key, mut d)
+        s.let_go(snap)
+        l.turn(s, key, got?, after, .None, mut d)?
+        return
+    }
+}
+
+priv fn Actor.turn(mut l: Actor, s: Store, key: u64, before: u64, after: u64, seen: Option<Snapshot>, mut d: Account) needs { std.sys.Fs, std.tasks.Tasks } fails { Quit } {
+    let how = if before == 0 {
+        if after == 0 { return }
+        l.write(s, key, .Insert { body: number_body(after) }, seen, mut d)?
+    } else if after == 0 { l.write(s, key, .Delete, seen, mut d)? } else { l.write(s, key, .Update { body: number_body(after) }, seen, mut d)? }
+    if !(how is .Done) {
+        // Only a snapshot can be behind.
+        assert seen.is_some() && (how is .Changed || (before == 0 && how is .Exists))
+        fail .Conflict
+    }
+    l.changes.push(diary.Turned { key, before, after })
+}
+
+/// One transaction: a few reads and changes, with now and then a savepoint to go back to.
+priv fn Actor.run(mut l: Actor, s: Store, me: u64, n: u64, repeatable: bool, snap: Snapshot, mut d: Account) needs { std.sys.Fs, std.tasks.Tasks } fails { Quit } {
+    let mark: Option<(Option<row.Past>, u64)> = .None
+    for i in 0..1 + l.r.below(6) {
+        let key = l.r.below(SHARED_ROWS)
+        let after = if l.r.below(4) == 0 { 0 } else { (me + 1) << 40 | n << 8 | (i + 1) }
+        match l.r.below(8) {
+            0 | 1 | 2 => {
+                if repeatable { l.look(s, View { at: snap, txn: l.x.id }, mut d)? } else {
+                    let now = s.snapshot(std.u64.MAX)
+                    let got: Result<(), Quit> = try l.look(s, View { at: now, txn: l.x.id }, mut d)
+                    s.let_go(now)
+                    got?
+                }
+            }
+            3 => mark = .Some((l.x.last, l.changes.len()))
+            4 => if mark is .Some(m) {
+                while (try s.undo_to(mut l.w, mut l.x, m.0)) is .Err(stop) { l.wait(s, stop, mut d)? }
+                l.changes.truncate(m.1)
+            }
+            _ => if repeatable {
+                let v = View { at: snap, txn: l.x.id }
+                let before = l.read(s, v, key, mut d)?
+                l.note(v, key, before, mut d)
+                l.turn(s, key, before, after, .Some(snap), mut d)?
+            } else { l.change_newest(s, key, after, mut d)? }
+        }
+    }
+}
+
+priv fn Actor.act(mut l: Actor, s: Store, me: u64, clock: std.sync.Atomic<u64>, mut d: Account) needs { std.sys.Fs, std.tasks.Tasks } fails { Quit, Error } {
+    for n in 0u64..120 {
+        let now = clock.fetch_add(1, .AcqRel)
+        let repeatable = l.r.below(2) == 0
+        // Some are given so little time that they're cut off halfway.
+        let snap = s.snapshot(if l.r.below(3) == 0 { now + 3 } else { std.u64.MAX })
+        let got: Result<(), Quit> = try l.run(s, me, n, repeatable, snap, mut d)
+        let commits = got.is_ok() && l.r.below(8) > 0
+        match got {
+            .Ok(_) => ()
+            .Err(.Deadlock) => d.deadlocks += 1
+            .Err(.Conflict) => d.conflicts += 1
+            .Err(.Late) => d.late += 1
+            .Err(other) => fail other
+        }
+        if commits {
+            let end = loop { match try s.commit(mut l.w, mut l.x) { .Ok(end) => break end, .Err(stop) => l.wait(s, stop, mut d)? } }
+            if end is .Some(at) { d.diary.commits.push(diary.Commit { end: at, changes: std.mem.take(mut l.changes) }) }
+        } else { while (try s.roll_back(mut l.w, mut l.x)) is .Err(stop) { l.wait(s, stop, mut d)? } }
+        l.changes.clear()
+        s.let_go(snap)
+        if l.r.below(3) == 0 { s.flush()? }
+        if n % ACTORS == me {
+            let _ = s.snapshots.cut_off(now)
+            while (try s.clean(mut l.w, mut l.cleaner)) is .Err(stop) { l.wait(s, stop, mut d)? }
+            s.drop_history()
+        }
+        if l.r.below(20) == 0 {
+            s.retire(mut l.w)
+            let _ = s.history.spill()?
+        }
+    }
+}
+
+priv fn act_together(t: Tree, seed: u64) -> Vec<Account> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+    defer s.close()
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let working = std.sync.Atomic.new<u64>(ACTORS)
+    let clock = std.sync.Atomic.new<u64>(1)
+    let jobs: Vec<u64> = [ACTORS]
+    for job in 0..ACTORS { jobs.push(job) }
+    let all_of_them = crew.Crew.new(jobs.len())
+    let done = std.tasks.for_n_bounded(jobs.len(), jobs.len(), { turn =>
+        all_of_them.gather()
+        let job = jobs[turn]
+        let d = Account.new()
+        if job == ACTORS {
+            if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                let mine = given
+                let _ = try busy_writer(s, mut mine, working)
+            }
+        } else {
+            let l = Actor { t, w: Worker.new(4096, 6), x: Txn.new(), r: std.rand.seeded(std.hash.mix64(seed ^ (job << 40))), changes: [], cleaner: Cleaner.new(), waits: 0, slept: 0 }
+            let finished: Option<()> = try l.act(s, job, clock, mut d)
+            assert finished.is_some()
+            let _ = working.fetch_sub(1, .AcqRel)
+        }
+        d
+    })
+    let _ = std.sync.Mutex.into_inner(move hand_over)
+    s.flush()?
+    let out: Vec<Account> = []
+    for n in 1..done.len() { out.push(done[n].clone()) }
+    out
+}
+
+test "on several threads, every read finds exactly what was committed before its snapshot, and no change is lost" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        let diaries = act_together(t, seed)?
+        let all: Vec<diary.Diary> = []
+        for d in diaries { all.push(d.diary.clone()) }
+        assert diary.what_is_wrong(SHARED_ROWS, all) == .None
+    }
+}

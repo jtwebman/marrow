@@ -1,0 +1,176 @@
+namespace store
+
+@derive(Copy, Eq, Show)
+pub enum Order { Up, Down }
+
+/// The keys from `from` up to but not including `to` that are still to be read.
+pub struct Range {
+    priv from: Vec<u8>
+    /// `.None` if there's no end.
+    priv to: Option<Vec<u8>>
+    priv order: Order
+    priv done: bool
+}
+
+/// Rows copied out of a leaf.
+pub struct Rows {
+    priv bytes: Vec<u8>
+    priv rows: Vec<Row>
+    /// Rows whose old version must still be found.
+    priv behind: Vec<(u64, Behind)>
+}
+
+@derive(Copy)
+priv struct Row { key: u64, value: u64, end: u64, elsewhere: Option<Outside>, gone: bool }
+
+/// A value in pages of its own: its length and first page.
+@derive(Copy, Eq, Show)
+pub struct Outside { pub len: u64, pub page: u64 }
+
+pub fn Range.new(from: [u8], to: Option<[u8]>, order: Order) -> Range {
+    let done = to is .Some(end) && !(std.bytes.cmp(from, end) is .Less)
+    Range { from: from.to_vec(), to: to.map { move x => x.to_vec() }, order, done }
+}
+
+pub fn Rows.new() -> Rows { Rows { bytes: [], rows: [], behind: [] } }
+
+pub fn Rows.len(r: Rows) -> u64 { r.rows.len() }
+
+pub fn Rows.key(r: Rows, i: u64) -> [u8] {
+    let row = r.rows[i]
+    r.bytes[row.key..row.value]
+}
+
+pub fn Rows.value(r: Rows, i: u64) -> node.Value from { r } {
+    let row = r.rows[i]
+    if row.elsewhere is .Some(o) { return .Elsewhere { len: o.len, page: o.page } }
+    .Here(r.bytes[row.value..row.end])
+}
+
+priv fn Rows.take(mut r: Rows, n: node.Node, i: u64) fails { node.Fault } {
+    let key = r.bytes.len()
+    n.key(i)?.push_to(mut r.bytes)
+    let value = r.bytes.len()
+    let elsewhere: Option<Outside> = .None
+    match n.value(i)? {
+        .Here(bytes) => r.bytes.push_bytes(bytes)
+        .Elsewhere { len, page } => elsewhere = .Some(Outside { len, page })
+    }
+    r.rows.push(Row { key, value, end: r.bytes.len(), elsewhere, gone: false })
+}
+
+/// Takes the row as `v` sees it, or only its key if that needs an old version.
+priv fn Store.take_seen(s: Store, v: View, mut r: Rows, n: node.Node, i: u64) fails { node.Fault } {
+    let .Here(body) = n.value(i)? else { fail .BadCell { at: i } }
+    let .Some(shown) = s.shown(v, body, 0) else { fail .BadCell { at: i } }
+    match shown {
+        .Row => r.take(n, i)?
+        .Gone => ()
+        .Behind { behind } => {
+            let key = r.bytes.len()
+            n.key(i)?.push_to(mut r.bytes)
+            r.behind.push((r.rows.len(), behind))
+            r.rows.push(Row { key, value: r.bytes.len(), end: r.bytes.len(), elsewhere: .None, gone: false })
+        }
+    }
+}
+
+/// Gives row `i` its old version, or none.
+pub fn Rows.settle(mut r: Rows, i: u64, body: Option<Vec<u8>>) {
+    let row = r.rows[i]
+    let .Some(bytes) = body else {
+        r.rows[i] = Row { gone: true, ..row }
+        return
+    }
+    // Values follow their keys, so the key goes along.
+    let key = r.bytes.len()
+    let old_key = r.bytes[row.key..row.value].to_vec()
+    r.bytes.push_bytes(old_key)
+    let value = r.bytes.len()
+    r.bytes.push_bytes(bytes)
+    r.rows[i] = Row { key, value, end: r.bytes.len(), elsewhere: .None, gone: false }
+}
+
+/// Drops the rows that aren't there after all, and returns how many are left.
+pub fn Rows.keep_seen(mut r: Rows) -> u64 {
+    let to: u64 = 0
+    for i in 0..r.rows.len() {
+        let row = r.rows[i]
+        if row.gone { continue }
+        r.rows[to] = row
+        to += 1
+    }
+    r.rows.truncate(to)
+    to
+}
+
+/// Reads the next rows of a range, at most `most` and never from more than one leaf. False once there are none left.
+/// Whatever other threads change between two calls, each key comes at most once and in order.
+pub fn Store.scan(s: Store, mut w: Worker, tree: Tree, mut range: Range, mut rows: Rows, most: u64) -> bool fails { Stop } requires most > 0 {
+    s.scan_rows(mut w, tree, mut range, mut rows, most, .None)?
+}
+
+/// All rows as they are, or only what `view` sees. Then some may still lack their old version.
+pub fn Store.scan_rows(s: Store, mut w: Worker, tree: Tree, mut range: Range, mut rows: Rows, most: u64, view: Option<View>) -> bool fails { Stop } requires most > 0 {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    rows.bytes.clear()
+    rows.rows.clear()
+    rows.behind.clear()
+    let tries: u64 = 0
+    while !range.done {
+        let edge = if range.order is .Up { range.from.clone() } else { range.to.clone() ?? [] }
+        let target: node.Target = match range.order {
+            .Up => .At(edge)
+            .Down => if range.to.is_none() { .Last } else { .Below(edge) }
+        }
+        let .There(at) = s.find(mut w, tree, target, 0, mut tries)? else { fail .Again }
+        match (frames[at.frame].body.with { mut b => try s.read_rows(b, at.page, tree, target, mut range, mut rows, most, view) }) {
+            .Ok(true) => {
+                s.pager.cache.touch(at.frame)
+                if rows.len() > 0 { return true }
+                tries = 0
+            }
+            .Ok(false) => s.lost(tree, target, mut tries)?
+            .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
+        }
+    }
+    false
+}
+
+/// False if this isn't the page for `target`. Moves the range past what it read.
+priv fn Store.read_rows(s: Store, b: Body, page: u64, tree: Tree, target: node.Target, mut range: Range, mut rows: Rows, most: u64, view: Option<View>) -> bool fails { node.Fault } {
+    if !b.is_in(page, tree, 0) { return false }
+    let n = node.Node.open(b.bytes)?
+    if !n.covers(target) { return false }
+    let first = n.first_from(range.from)?
+    let end = n.count()
+    if range.to is .Some(to) { end = n.first_from(to)? }
+    if range.order is .Up {
+        let stop = std.num.min(end, first + most)
+        for i in first..stop { if view is .Some(v) { s.take_seen(v, mut rows, n, i)? } else { rows.take(n, i)? } }
+        if stop < end { range.from = n.key(stop)?.to_vec() } else { range.go_up(n) }
+    } else {
+        let stop = if end - first > most { end - most } else { first }
+        for back in 0..end - stop {
+            let i = end - 1 - back
+            if view is .Some(v) { s.take_seen(v, mut rows, n, i)? } else { rows.take(n, i)? }
+        }
+        if stop > first { range.to = .Some(n.key(stop)?.to_vec()) } else { range.go_down(n) }
+    }
+    true
+}
+
+/// On to the next leaf, if the range goes that far.
+priv fn Range.go_up(mut r: Range, n: node.Node) {
+    match n.upper() {
+        .None => r.done = true
+        .Some(upper) => {
+            r.from = upper.to_vec()
+            if r.to is .Some(to) && !(std.bytes.cmp(r.from, to) is .Less) { r.done = true }
+        }
+    }
+}
+
+priv fn Range.go_down(mut r: Range, n: node.Node) {
+    if !(std.bytes.cmp(r.from, n.lower()) is .Less) { r.done = true } else { r.to = .Some(n.lower().to_vec()) }
+}

@@ -1,0 +1,349 @@
+/// Values too big to sit beside their key, in pages of their own.
+///
+/// A value is a row of groups. A group is one list page and the data pages it names. The list page also starts with
+/// data, so a value that nearly fits in a page takes just one. Every group but the last is as big as groups get, so
+/// where a byte is follows from its offset and the value's length.
+///
+/// After the 40 bytes that belong to `page.blood`:
+///   40 u64 the value's first page    48 u64 this page's place in the value, from 0
+///   56 u64 the transaction that made it
+/// and in a list page (level 1; data pages are level 0):
+///   64 u64 the next list page, or all ones    72 u64 how many data pages follow, then their numbers
+/// The rest is data. A page belongs to one value for good: it's written once, and freed with the value.
+namespace store
+
+/// The longest value. Damage could make a length anything, and the arithmetic here must not overflow.
+pub const MAX_VALUE: u64 = 1 << 40
+
+priv const FIRST_AT: u64 = 40
+priv const INDEX_AT: u64 = 48
+priv const MAKER_AT: u64 = 56
+priv const DATA_AT: u64 = 64
+priv const NEXT_AT: u64 = 64
+priv const COUNT_AT: u64 = 72
+priv const NUMBERS_AT: u64 = 80
+
+@derive(Copy)
+pub struct Shape { len: u64, data: u64, list: u64, most: u64 }
+
+priv fn shape(len: u64, page_size: u64) -> Shape requires len <= MAX_VALUE && is_page_size(page_size) {
+    let list = page_size - NUMBERS_AT
+    Shape { len, data: page_size - DATA_AT, list, most: list / 16 }
+}
+
+/// Bytes in a group of the biggest size.
+pub fn Shape.group(s: Shape) -> u64 { s.list - 8 * s.most + s.most * s.data }
+
+pub fn Shape.groups(s: Shape) -> u64 { if s.len == 0 { 1 } else { (s.len - 1) / s.group() + 1 } }
+
+/// How many data pages group `g` has.
+pub fn Shape.members(s: Shape, g: u64) -> u64 {
+    let rest = s.len - g * s.group()
+    if rest <= s.list { return 0 }
+    std.num.min(s.most, (rest - s.list - 1) / (s.data - 8) + 1)
+}
+
+/// Where the bytes of a page start and end in the value. Member 0 is the list page.
+pub fn Shape.span(s: Shape, g: u64, member: u64) -> (u64, u64) {
+    let start = g * s.group()
+    let own = s.list - 8 * s.members(g)
+    let from = if member == 0 { start } else { start + own + (member - 1) * s.data }
+    let size = if member == 0 { own } else { s.data }
+    (std.num.min(from, s.len), std.num.min(from + size, s.len))
+}
+
+pub fn Shape.index(s: Shape, g: u64, member: u64) -> u64 { g * (s.most + 1) + member }
+
+// Writing
+
+/// A value on its way into pages. It's written back to front, so each page can name the ones after it.
+pub struct Saving {
+    priv len: u64
+    priv first: u64
+    priv group: u64
+    /// The numbers for the group's data pages, then the one for its list page. Empty until they're listed in history.
+    priv pages: Vec<u64>
+    priv made: u64
+    priv next: u64
+    priv done: bool
+}
+
+/// Prepares to store `len` bytes. Follow with `save` until it's done, or give up with `abandon`.
+pub fn Store.begin_value(s: Store, len: u64) -> Saving fails { Stop } {
+    s.ready()?
+    if len > MAX_VALUE { fail .TooBig }
+    let first = s.numbers.with { mut n => n.reserve() }
+    Saving { len, first, group: shape(len, s.page_size()).groups() - 1, pages: [], made: 0, next: NO_PAGE, done: false }
+}
+
+/// Writes the rest of the value. When it stops, what it had written stays, and calling it again goes on from there.
+/// Undoing the transaction frees the pages.
+pub fn Store.save(s: Store, mut w: Worker, mut t: Txn, tree: Tree, mut v: Saving, bytes: [u8]) -> Outside fails { Stop } requires bytes.len() == v.len {
+    s.ready()?
+    let shape = shape(v.len, s.page_size())
+    while !v.done {
+        let members = shape.members(v.group)
+        if v.pages.is_empty() { s.list_group(mut w, mut t, mut v, members)? }
+        while v.made <= members {
+            s.save_page(tree, t.id, v, shape, (v.made + 1) % (members + 1), bytes)?
+            v.made += 1
+        }
+        v.next = v.pages[members]
+        v.pages.clear()
+        v.made = 0
+        if v.group == 0 { v.done = true } else { v.group -= 1 }
+    }
+    Outside { len: v.len, page: v.first }
+}
+
+/// Picks the numbers of a group's pages and lists them in history, so that undo can find the pages (R25).
+priv fn Store.list_group(s: Store, mut w: Worker, mut t: Txn, mut v: Saving, members: u64) fails { Stop } {
+    let pages: Vec<u64> = []
+    let extra = if v.group == 0 { 0 } else { 1 }
+    s.numbers.with { mut n => for _ in 0..members + extra { pages.push(n.reserve()) } }
+    if v.group == 0 { pages.push(v.first) }
+    if (try s.note_pages(mut w, mut t, v.first, pages)) is .Err(stop) {
+        s.numbers.with { mut n => for i in 0..members + extra { n.give_back(pages[i]) } }
+        fail stop
+    }
+    v.pages = pages
+}
+
+priv fn Store.save_page(s: Store, tree: Tree, maker: u64, v: Saving, shape: Shape, member: u64, bytes: [u8]) fails { Stop } {
+    let page: Vec<u8> = Vec.zeroed_u8(s.page_size())
+    label_page(mut page, .Overflow, tree.id, if member == 0 { 1 } else { 0 })
+    page.put_u64_le(FIRST_AT, v.first)
+    page.put_u64_le(INDEX_AT, shape.index(v.group, member))
+    page.put_u64_le(MAKER_AT, maker)
+    let at = DATA_AT
+    if member == 0 {
+        let count = v.pages.len() - 1
+        page.put_u64_le(NEXT_AT, v.next)
+        page.put_u64_le(COUNT_AT, count)
+        for i in 0..count { page.put_u64_le(NUMBERS_AT + 8 * i, v.pages[i]) }
+        at = NUMBERS_AT + 8 * count
+    }
+    let (from, to) = shape.span(v.group, member)
+    page.copy_from_slice(at, bytes, from, to - from)
+    let new = s.claim_new(v.pages[v.made])?
+    let _ = s.record_new(new, page, s.log_end(), .Add { page: new.page, image: Image.of(page) })
+}
+
+/// Gives up on a value. Its transaction must then be undone, at least to before the value.
+pub fn Store.abandon(s: Store, move v: Saving) {
+    if v.done { return }
+    s.numbers.with { mut n =>
+        for i in v.made..v.pages.len() { n.give_back(v.pages[i]) }
+        if v.pages.is_empty() || v.group > 0 { n.give_back(v.first) }
+    }
+}
+
+// Reading
+
+/// Goes through a value from some offset.
+pub struct Reading {
+    priv value: Outside
+    priv at: u64
+    /// The list page in use, or the next one to read.
+    priv group: u64
+    priv list: u64
+    priv pages: Option<Vec<u64>>
+    priv next: u64
+}
+
+pub fn Outside.read_from(o: Outside, at: u64) -> Reading {
+    Reading { value: o, at, group: 0, list: o.page, pages: .None, next: NO_PAGE }
+}
+
+/// Appends the next part of the value to `into`, at most a page of it. False at the end. The caller must keep the value
+/// from being freed meanwhile.
+pub fn Store.read_some(s: Store, mut r: Reading, mut into: Vec<u8>) -> bool fails { Stop } {
+    let o = r.value
+    if o.len > MAX_VALUE { fail .Damaged { tree: 0, page: o.page } }
+    if r.at >= o.len { return false }
+    let shape = shape(o.len, s.page_size())
+    let want = r.at / shape.group()
+    loop {
+        if r.pages.is_none() {
+            let list = s.read_list(o.page, r.list, shape, r.group)?
+            r.next = list.next
+            r.pages = .Some(list.pages)
+        }
+        if r.group == want { break }
+        r.group += 1
+        r.list = r.next
+        r.pages = .None
+    }
+    let member: u64 = 0
+    let (_, own_end) = shape.span(want, 0)
+    if r.at >= own_end { member = (r.at - own_end) / shape.data + 1 }
+    let page = r.list
+    let start = DATA_AT
+    if r.pages is .Some(pages) { if member > 0 { page = pages[member - 1] } else { start = NUMBERS_AT + 8 * pages.len() } }
+    let (from, to) = shape.span(want, member)
+    let take = Part { page, first: o.page, index: shape.index(want, member), list: member == 0, at: start + r.at - from, len: to - r.at }
+    s.copy_part(take, mut into)?
+    r.at = to
+    true
+}
+
+pub struct List { priv next: u64, priv pages: Vec<u64> }
+
+/// Reads and checks the list page of group `g`.
+pub fn Store.read_list(s: Store, first: u64, page: u64, shape: Shape, g: u64) -> List fails { Stop } {
+    let head: Vec<u8> = []
+    s.copy_part(Part { page, first, index: shape.index(g, 0), list: true, at: NEXT_AT, len: s.page_size() - NEXT_AT }, mut head)?
+    let next = std.bytes.load_u64_le(head, 0)
+    let count = std.bytes.load_u64_le(head, 8)
+    let last = g + 1 == shape.groups()
+    if count != shape.members(g) || (next == NO_PAGE) != last || (!last && next > MAX_PAGE) { fail .Damaged { tree: 0, page } }
+    let pages: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let number = std.bytes.load_u64_le(head, 16 + 8 * i)
+        if number > MAX_PAGE { fail .Damaged { tree: 0, page } }
+        pages.push(number)
+    }
+    List { next, pages }
+}
+
+/// Some bytes of a page that must be this one of this value.
+@derive(Copy)
+pub struct Part { page: u64, first: u64, index: u64, list: bool, at: u64, len: u64 }
+
+pub fn Store.copy_part(s: Store, part: Part, mut into: Vec<u8>) fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let at = s.pager.cache.seek(part.page, NO_PAGE)
+    if at == NO_PAGE { fail .Read { page: part.page, from: NO_PAGE } }
+    match (frames[at].body.with { mut b => part.push_from(b, mut into) }) {
+        .Copied => s.pager.cache.touch(at)
+        .Gone => fail .Read { page: part.page, from: NO_PAGE }
+        .Wrong => fail .Damaged { tree: 0, page: part.page }
+    }
+}
+
+@derive(Copy)
+priv enum Copying { Copied, Gone, Wrong }
+
+priv fn Part.push_from(p: Part, b: Body, mut into: Vec<u8>) -> Copying {
+    if !b.has_page(p.page) { return .Gone }
+    if !p.is_in(b) { return .Wrong }
+    into.push_bytes(b.bytes[p.at..p.at + p.len])
+    .Copied
+}
+
+priv fn Part.is_in(p: Part, b: Body) -> bool {
+    kind_in(b.bytes) is .Some(.Overflow) && level_in(b.bytes) == (if p.list { 1 } else { 0 })
+        && std.bytes.load_u64_le(b.bytes, FIRST_AT) == p.first && std.bytes.load_u64_le(b.bytes, INDEX_AT) == p.index
+}
+
+// Freeing
+
+/// A value whose pages are being freed: the last group first, and in each the list page last. So the value's length and
+/// how many pages are gone tell which page is next, also after a crash, and what's left can still be found.
+pub struct Freeing {
+    priv value: Outside
+    priv freed: u64
+    /// The list pages of the first groups.
+    priv lists: Vec<u64>
+    /// The data pages of one group.
+    priv group: u64
+    priv pages: Option<Vec<u64>>
+}
+
+pub fn Outside.freeing(o: Outside) -> Freeing { o.freeing_from(0) }
+
+/// Goes on after `freed` pages.
+pub fn Outside.freeing_from(o: Outside, freed: u64) -> Freeing { Freeing { value: o, freed, lists: [o.page], group: 0, pages: .None } }
+
+/// Frees the rest of a value's pages. It reads only the list pages. When it stops, call it again to go on.
+pub fn Store.free(s: Store, mut f: Freeing) fails { Stop } {
+    while s.next_to_free(mut f)? is .Some(page) {
+        s.free_number(page, f.value.page, .Free { page })?
+        f.freed += 1
+    }
+}
+
+/// Which page `f` must free next, if any is left.
+pub fn Store.next_to_free(s: Store, mut f: Freeing) -> Option<u64> fails { Stop } {
+    s.ready()?
+    if f.value.len > MAX_VALUE { fail .Damaged { tree: 0, page: f.value.page } }
+    let shape = shape(f.value.len, s.page_size())
+    let .Some((group, k)) = shape.freed_place(f.freed) else { return .None }
+    while f.lists.len() <= group {
+        let i = f.lists.len() - 1
+        f.lists.push(s.read_list(f.value.page, f.lists[i], shape, i)?.next)
+    }
+    if k == shape.members(group) { return .Some(f.lists[group]) }
+    if f.pages.is_none() || f.group != group {
+        f.pages = .Some(s.read_list(f.value.page, f.lists[group], shape, group)?.pages)
+        f.group = group
+    }
+    if f.pages is .Some(pages) { .Some(pages[k]) } else { .None }
+}
+
+/// The group a value is at once `freed` pages are gone, and how many of that group.
+priv fn Shape.freed_place(s: Shape, freed: u64) -> Option<(u64, u64)> {
+    let last = s.groups() - 1
+    let size = s.members(last) + 1
+    if freed < size { return .Some((last, freed)) }
+    let rest = freed - size
+    let back = rest / (s.most + 1)
+    if back >= last { return .None }
+    .Some((last - 1 - back, rest % (s.most + 1)))
+}
+
+/// Frees one page of the value that starts at `first`, and logs `why`.
+pub fn Store.free_number(s: Store, page: u64, first: u64, why: Redo) fails { Stop } {
+    if page > MAX_PAGE { fail .Damaged { tree: 0, page: first } }
+    if s.pager.cache.is_crowded() { fail .Memory }
+    let scratch: Vec<u8> = []
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    match s.pager.cache.claim(page) {
+        .Read { frame } => {
+            frames[frame].body.with { mut b =>
+                let end = s.log_end()
+                s.pager.cache.free_unread(mut b, page, end)
+                b.lsn = s.record(why, mut scratch)
+            }
+        }
+        .Here => {
+            let at = s.pager.cache.seek(page, NO_PAGE)
+            if at == NO_PAGE { fail .Again }
+            match (frames[at].body.with { mut b => s.free_body(mut b, page, first, .None, why, mut scratch) }) {
+                .Copied => ()
+                .Gone => fail .Again
+                .Wrong => fail .Damaged { tree: 0, page }
+            }
+        }
+        .BeingRead => fail .Again
+        .Full => fail .Memory
+        .Freed => fail .Damaged { tree: 0, page }
+    }
+}
+
+/// Frees a page of an unfinished value if the page was ever made. Its number may belong to someone else by now.
+pub fn Store.free_made(s: Store, page: u64, first: u64, maker: u64) fails { Stop } {
+    if page > MAX_PAGE { fail .Damaged { tree: 0, page: first } }
+    if s.pager.cache.is_crowded() { fail .Memory }
+    let at = s.pager.cache.seek(page, NO_PAGE)
+    if at == NO_PAGE {
+        let .Ok(there) = try s.pager.is_on_disk(page) else { fail .Damaged { tree: 0, page } }
+        // Reading `page` for itself is no error if it isn't there.
+        if there != .Some(false) { fail .Read { page, from: page } }
+        return
+    }
+    let scratch: Vec<u8> = []
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let how = frames[at].body.with { mut b => s.free_body(mut b, page, first, .Some(maker), .Free { page }, mut scratch) }
+    if how is .Gone && s.pager.cache.state_of(at, page) is .Reading { fail .Again }
+}
+
+priv fn Store.free_body(s: Store, mut b: Body, page: u64, first: u64, maker: Option<u64>, why: Redo, mut scratch: Vec<u8>) -> Copying {
+    if !b.has_page(page) { return .Gone }
+    if !(kind_in(b.bytes) is .Some(.Overflow)) || std.bytes.load_u64_le(b.bytes, FIRST_AT) != first { return .Wrong }
+    if maker is .Some(m) && std.bytes.load_u64_le(b.bytes, MAKER_AT) != m { return .Wrong }
+    let end = s.log_end()
+    s.pager.cache.will_change(mut b, end)
+    s.pager.cache.free_page(mut b, s.record(why, mut scratch), end)
+    .Copied
+}

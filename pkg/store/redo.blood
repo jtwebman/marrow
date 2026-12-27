@@ -1,0 +1,321 @@
+namespace store
+
+/// One change, as the log keeps it. Replay does it again page by page, for each page that's older than the record.
+@derive(Copy)
+pub enum Redo {
+    Put { tree: u32, page: u64, is_new: bool, key: [u8], value: node.Value }
+    Remove { tree: u32, page: u64, key: [u8] }
+    /// A whole new page: a tree's first leaf, or part of a big value.
+    Add { page: u64, image: Image }
+    /// `left` keeps what's below the lower fence of `right`. The contents of `right` are here because `left` may be
+    /// newer than this on disk, and then nothing else has them. The same goes for the other images.
+    Split { parent: u64, left: u64, right: u64, image: Image }
+    /// `left` takes in `right`.
+    Merge { parent: u64, left: u64, right: u64, image: Image }
+    /// The root's contents move to a new page below it.
+    Grow { root: u64, below: u64, image: Image }
+    /// The root takes in its only child.
+    Shrink { root: u64, below: u64, image: Image }
+    Free { page: u64 }
+    /// A transaction puts a row, or a deleted row's marker, in a leaf. The old version goes to `at`.
+    Change { txn: u64, at: row.Past, prev: Option<row.Past>, tree: Tree, page: u64, is_new: bool, key: [u8], body: [u8] }
+    /// Takes back the transaction's last change. `next` is the one before it. The row itself is here, because its
+    /// history may be gone by the time this is replayed (R20).
+    Undo { txn: u64, next: Option<row.Past>, tree: u32, page: u64, key: [u8], body: Option<[u8]> }
+    /// Pages that a big value is about to use. The list goes to `at`.
+    Pages { txn: u64, at: row.Past, prev: Option<row.Past>, first: u64, pages: PageNumbers }
+    /// Those pages are freed again. `next` is the change before them.
+    Unmade { txn: u64, next: Option<row.Past> }
+    /// `cleans` if deleted rows or big values must go once nobody can see them.
+    Commit { txn: u64, cleans: bool }
+    /// Frees a page of a big value that a committed transaction dropped.
+    Clean { txn: u64, to: Cleaned, page: u64 }
+    /// The transaction is undone, or cleaned up after.
+    End { txn: u64 }
+}
+
+/// How far the cleaning after a commit got: at the old version `at`, `drops` of its values are gone, and `pages` pages
+/// of the next one.
+@derive(Copy, Eq, Show)
+pub struct Cleaned { pub at: Option<row.Past>, pub drops: u32, pub pages: u64 }
+
+/// A page's contents without its blank part, and without the start of its header, which is filled in when it's written.
+@derive(Copy)
+pub struct Image {
+    pub size: u64
+    priv blank_from: u64
+    priv blank_to: u64
+    priv head: [u8]
+    priv tail: [u8]
+}
+
+priv const IMAGE_FROM: u64 = 32
+
+/// The image of a sound page.
+pub fn Image.of(page: [u8]) -> Image {
+    let (from, to) = match kind_in(page) {
+        .Some(.Leaf | .Branch) => node.blank_part(page)
+        _ => (last_byte(page), page.len())
+    }
+    Image { size: page.len(), blank_from: from, blank_to: to, head: page[IMAGE_FROM..from], tail: page[to..] }
+}
+
+priv fn last_byte(page: [u8]) -> u64 {
+    let at = page.len()
+    while at > PAGE_HEAD && page[at - 1] == 0 { at -= 1 }
+    at
+}
+
+pub fn Image.to_page(i: Image) -> Vec<u8> {
+    let page: Vec<u8> = Vec.zeroed_u8(i.size)
+    page.copy_from_slice(IMAGE_FROM, i.head, 0, i.head.len())
+    page.copy_from_slice(i.blank_to, i.tail, 0, i.tail.len())
+    page
+}
+
+priv fn Image.push_to(i: Image, mut out: Vec<u8>) {
+    out.push_u32_le(i.size.to_u32())
+    out.push_u32_le(i.blank_from.to_u32())
+    out.push_u32_le(i.blank_to.to_u32())
+    out.push_bytes(i.head)
+    out.push_bytes(i.tail)
+}
+
+/// Every record starts with its kind. Three page numbers follow, 0 where there are fewer, and then the rest.
+priv const PAGES_AT: u64 = 1
+priv const REST_AT: u64 = 25
+
+priv const LEN_ELSEWHERE: u32 = 0xffff_ffff
+
+priv const CHANGE: u8 = 10
+priv const CHANGE_NEW: u8 = 11
+priv const UNDO: u8 = 12
+priv const UNDO_NEW: u8 = 13
+priv const PAGES: u8 = 14
+priv const UNMADE: u8 = 15
+priv const COMMIT: u8 = 16
+priv const COMMIT_CLEANS: u8 = 17
+priv const CLEAN: u8 = 18
+priv const END: u8 = 19
+
+/// A transaction's records start with their kind, the transaction and a place in history, with file 0 for none.
+priv const TXN_REST_AT: u64 = 21
+
+/// Whether these bytes are a place, or none, written the one way it can be.
+priv fn is_place(b: [u8], at: u64) -> bool {
+    let file = std.bytes.load_u64_le(b, at)
+    let offset = std.bytes.load_u32_le(b, at + 8).to_u64()
+    if file == 0 { offset == 0 } else { file <= MAX_HISTORY && offset < HISTORY_FILE }
+}
+
+priv fn start_txn(mut out: Vec<u8>, kind: u8, txn: u64, place: Option<row.Past>) {
+    out.push(kind)
+    out.push_u64_le(txn)
+    push_place(mut out, place)
+}
+
+priv fn push_place(mut out: Vec<u8>, place: Option<row.Past>) {
+    let p = place ?? row.Past { file: 0, offset: 0 }
+    out.push_u64_le(p.file)
+    out.push_u32_le(p.offset)
+}
+
+priv fn read_place(b: [u8], at: u64) -> Option<row.Past> {
+    let file = std.bytes.load_u64_le(b, at)
+    // `is_place` has checked the offset.
+    if file == 0 { .None } else { .Some(row.Past { file, offset: std.bytes.load_u32_le(b, at + 8) }) }
+}
+
+pub fn Redo.push_to(r: Redo, mut out: Vec<u8>) {
+    match r {
+        .Change { txn, at, prev, tree, page, is_new, key, body } => {
+            start_txn(mut out, if is_new { CHANGE_NEW } else { CHANGE }, txn, .Some(at))
+            out.push_u64_le(page)
+            push_place(mut out, prev)
+            out.push_u64_le(tree.root)
+            push_row(mut out, tree.id, key, body)
+        }
+        .Undo { txn, next, tree, page, key, body } => {
+            start_txn(mut out, if body.is_none() { UNDO_NEW } else { UNDO }, txn, next)
+            out.push_u64_le(page)
+            push_row(mut out, tree, key, body ?? [])
+        }
+        .Pages { txn, at, prev, first, pages } => {
+            start_txn(mut out, PAGES, txn, .Some(at))
+            push_place(mut out, prev)
+            out.push_u64_le(first)
+            out.push_bytes(pages.bytes)
+        }
+        .Unmade { txn, next } => start_txn(mut out, UNMADE, txn, next)
+        .Commit { txn, cleans } => start_txn(mut out, if cleans { COMMIT_CLEANS } else { COMMIT }, txn, .None)
+        .Clean { txn, to, page } => {
+            start_txn(mut out, CLEAN, txn, to.at)
+            out.push_u64_le(page)
+            out.push_u32_le(to.drops)
+            out.push_u64_le(to.pages)
+        }
+        .End { txn } => start_txn(mut out, END, txn, .None)
+        _ => r.push_plain(mut out)
+    }
+}
+
+priv fn push_row(mut out: Vec<u8>, tree: u32, key: [u8], body: [u8]) {
+    out.push_u32_le(tree)
+    out.push_u16_le(key.len().to_u16())
+    out.push_bytes(key)
+    out.push_bytes(body)
+}
+
+/// Reads a tree, a key and a row.
+priv fn read_row(b: [u8]) -> Option<(u32, [u8], [u8])> {
+    if b.len() < 6 { return .None }
+    let len = std.bytes.load_u16_le(b, 4).to_u64()
+    if len > b.len() - 6 { return .None }
+    .Some((std.bytes.load_u32_le(b, 0), b[6..6 + len], b[6 + len..]))
+}
+
+priv fn read_txn(all: [u8]) -> Option<Redo> {
+    if all.len() < TXN_REST_AT { return .None }
+    let kind = all[0]
+    let txn = std.bytes.load_u64_le(all, 1)
+    let place = read_place(all, 9)
+    let b = all[TXN_REST_AT..]
+    if txn == 0 || txn > MAX_TXN || !is_place(all, 9) { return .None }
+    match kind {
+        10 | 11 => {
+            if b.len() < 28 || !is_place(b, 8) { return .None }
+            let page = std.bytes.load_u64_le(b, 0)
+            let root = std.bytes.load_u64_le(b, 20)
+            let .Some(at) = place else { return .None }
+            let .Some((id, key, body)) = read_row(b[28..]) else { return .None }
+            if page > MAX_PAGE || root > MAX_PAGE { return .None }
+            .Some(.Change { txn, at, prev: read_place(b, 8), tree: Tree { id, root }, page, is_new: kind == CHANGE_NEW, key, body })
+        }
+        12 | 13 => {
+            if b.len() < 8 { return .None }
+            let page = std.bytes.load_u64_le(b, 0)
+            let .Some((tree, key, rest)) = read_row(b[8..]) else { return .None }
+            if page > MAX_PAGE || (kind == UNDO_NEW && rest.len() > 0) { return .None }
+            let body: Option<[u8]> = if kind == UNDO_NEW { .None } else { .Some(rest) }
+            .Some(.Undo { txn, next: place, tree, page, key, body })
+        }
+        14 => {
+            if b.len() < 20 || (b.len() - 20) % 8 != 0 || !is_place(b, 0) { return .None }
+            let .Some(at) = place else { return .None }
+            let first = std.bytes.load_u64_le(b, 12)
+            let pages = PageNumbers.over(b[20..])
+            if first > MAX_PAGE { return .None }
+            .Some(.Pages { txn, at, prev: read_place(b, 0), first, pages })
+        }
+        15 => if b.len() > 0 { .None } else { .Some(.Unmade { txn, next: place }) }
+        16 | 17 => if b.len() > 0 || place.is_some() { .None } else { .Some(.Commit { txn, cleans: kind == COMMIT_CLEANS }) }
+        18 => {
+            if b.len() != 20 || place.is_none() { return .None }
+            let page = std.bytes.load_u64_le(b, 0)
+            if page > MAX_PAGE { return .None }
+            .Some(.Clean { txn, to: Cleaned { at: place, drops: std.bytes.load_u32_le(b, 8), pages: std.bytes.load_u64_le(b, 12) }, page })
+        }
+        19 => if b.len() > 0 || place.is_some() { .None } else { .Some(.End { txn }) }
+        _ => .None
+    }
+}
+
+priv fn Redo.push_plain(r: Redo, mut out: Vec<u8>) {
+    let (kind, a, b, c) = match r {
+        .Put { page, is_new, .. } => (if is_new { 1u8 } else { 2 }, page, 0u64, 0u64)
+        .Remove { page, .. } => (3u8, page, 0u64, 0u64)
+        .Add { page, .. } => (4u8, page, 0u64, 0u64)
+        .Split { parent, left, right, .. } => (5u8, parent, left, right)
+        .Merge { parent, left, right, .. } => (6u8, parent, left, right)
+        .Grow { root, below, .. } => (7u8, root, below, 0u64)
+        .Shrink { root, below, .. } => (8u8, root, below, 0u64)
+        .Free { page } => (9u8, page, 0u64, 0u64)
+        _ => return
+    }
+    out.push(kind)
+    out.push_u64_le(a)
+    out.push_u64_le(b)
+    out.push_u64_le(c)
+    match r {
+        .Put { tree, key, value, .. } => {
+            out.push_u32_le(tree)
+            out.push_u32_le(key.len().to_u32())
+            match value {
+                .Here(bytes) => {
+                    out.push_u32_le(bytes.len().to_u32())
+                    out.push_bytes(key)
+                    out.push_bytes(bytes)
+                }
+                .Elsewhere { len, page } => {
+                    out.push_u32_le(LEN_ELSEWHERE)
+                    out.push_bytes(key)
+                    out.push_u64_le(len)
+                    out.push_u64_le(page)
+                }
+            }
+        }
+        .Remove { tree, key, .. } => {
+            out.push_u32_le(tree)
+            out.push_bytes(key)
+        }
+        .Add { image, .. } | .Split { image, .. } | .Merge { image, .. } | .Grow { image, .. } | .Shrink { image, .. } => image.push_to(mut out)
+        _ => ()
+    }
+}
+
+/// `.None` if the bytes aren't a record for pages of this size.
+pub fn Redo.read(b: [u8], page_size: u64) -> Option<Redo> requires is_page_size(page_size) {
+    if b.len() > 0 && b[0] >= CHANGE { return read_txn(b) }
+    if b.len() < REST_AT { return .None }
+    let pages: [u64; 3] = [0, 0, 0]
+    for i in 0u64..3 {
+        pages[i] = std.bytes.load_u64_le(b, PAGES_AT + 8 * i)
+        if pages[i] > MAX_PAGE { return .None }
+    }
+    let used: u64 = match b[0] { 5 | 6 => 3, 7 | 8 => 2, _ => 1 }
+    for i in used..3 { if pages[i] != 0 { return .None } }
+    let rest = b[REST_AT..]
+    match b[0] {
+        1 | 2 => read_put(rest, pages[0], b[0] == 1)
+        3 => if rest.len() < 4 { .None } else { .Some(.Remove { tree: std.bytes.load_u32_le(rest, 0), page: pages[0], key: rest[4..] }) }
+        9 => if rest.len() > 0 { .None } else { .Some(.Free { page: pages[0] }) }
+        _ => {
+            let .Some(image) = read_image(rest, page_size) else { return .None }
+            match b[0] {
+                4 => .Some(.Add { page: pages[0], image })
+                5 => .Some(.Split { parent: pages[0], left: pages[1], right: pages[2], image })
+                6 => .Some(.Merge { parent: pages[0], left: pages[1], right: pages[2], image })
+                7 => .Some(.Grow { root: pages[0], below: pages[1], image })
+                8 => .Some(.Shrink { root: pages[0], below: pages[1], image })
+                _ => .None
+            }
+        }
+    }
+}
+
+priv fn read_put(b: [u8], page: u64, is_new: bool) -> Option<Redo> {
+    if b.len() < 12 { return .None }
+    let tree = std.bytes.load_u32_le(b, 0)
+    let key_len = std.bytes.load_u32_le(b, 4).to_u64()
+    let len = std.bytes.load_u32_le(b, 8)
+    if key_len > b.len() - 12 { return .None }
+    let key = b[12..12 + key_len]
+    let rest = b[12 + key_len..]
+    if len == LEN_ELSEWHERE {
+        if rest.len() != 16 { return .None }
+        let value: node.Value = .Elsewhere { len: std.bytes.load_u64_le(rest, 0), page: std.bytes.load_u64_le(rest, 8) }
+        return .Some(.Put { tree, page, is_new, key, value })
+    }
+    if rest.len() != len.to_u64() { return .None }
+    .Some(.Put { tree, page, is_new, key, value: .Here(rest) })
+}
+
+priv fn read_image(b: [u8], page_size: u64) -> Option<Image> {
+    if b.len() < 12 || std.bytes.load_u32_le(b, 0).to_u64() != page_size { return .None }
+    let from = std.bytes.load_u32_le(b, 4).to_u64()
+    let to = std.bytes.load_u32_le(b, 8).to_u64()
+    if from < PAGE_HEAD || from > to || to > page_size { return .None }
+    let head = from - IMAGE_FROM
+    if b.len() - 12 != head + page_size - to { return .None }
+    .Some(Image { size: page_size, blank_from: from, blank_to: to, head: b[12..12 + head], tail: b[12 + head..] })
+}

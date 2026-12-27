@@ -1,0 +1,172 @@
+/// Reading as of a moment.
+namespace store
+
+/// What a reader sees: its snapshot, and what its own transaction changed (0 if it has none).
+@derive(Copy)
+pub struct View { pub at: Snapshot, pub txn: u64 }
+
+/// An old version that must be looked at, because `txn` made a newer one that can't be seen.
+@derive(Copy)
+pub struct Behind { at: row.Past, txn: u64 }
+
+/// Where a read stopped on its way back through a row's versions.
+pub struct Chase { view: View, tree: u32, key: Vec<u8>, behind: Behind }
+
+@derive(Copy)
+pub enum Shown { Row, Gone, Behind { behind: Behind } }
+
+@derive(Copy)
+priv enum SeenRow { Lost, Broken, At { shown: Shown } }
+
+/// Holds on to this moment until `let_go`, or until `until` by the caller's clock.
+pub fn Store.snapshot(s: Store, until: u64) -> Snapshot { s.snapshots.take(s.wal.log, s.txns, until) }
+
+pub fn Store.let_go(s: Store, x: Snapshot) { s.snapshots.let_go(x) }
+
+/// Fails if `x` was cut off, and then nothing read with it since the last time counts.
+pub fn Store.still_holds(s: Store, x: Snapshot) fails { Stop } { if !s.snapshots.holds(x) { fail .TimedOut } }
+
+/// What's gone wrong may only be that the snapshot was cut off.
+priv fn Store.or_late(s: Store, x: Snapshot, stop: Stop) -> Stop { if s.snapshots.holds(x) { stop } else { .TimedOut } }
+
+/// Ask this with the row's page locked, or its transaction could undo the row and end in between.
+priv fn Store.sees(s: Store, v: View, txn: u64) -> bool {
+    if txn == v.txn || txn < s.txns.all_seen() { return true }
+    if txn >= v.at.next { return false }
+    let .Some(i) = s.txns.look(txn) else { return true }
+    match i.state { .Open => false, .Committed { at, .. } => at < v.at.at, .Cleaning => true }
+}
+
+/// What `v` sees of a row with this version, or nothing if the version makes no sense. `hidden` made the version after
+/// it: all its changes to the row come one after another, and it may have ended since it was looked up.
+pub fn Store.shown(s: Store, v: View, body: [u8], hidden: u64) -> Option<Shown> {
+    let .Ok(change) = try row.change_of(body) else { return .None }
+    let .Some(c) = change else { return .Some(.Row) }
+    if c.txn != hidden && s.sees(v, c.txn) { return .Some(if c.deleted { .Gone } else { .Row }) }
+    let .Some(at) = c.past else { return .Some(.Gone) }
+    .Some(.Behind { behind: Behind { at, txn: c.txn } })
+}
+
+/// Copies the row that `v` sees into `into`. False if there's none.
+pub fn Store.read(s: Store, mut w: Worker, v: View, tree: Tree, key: [u8], mut into: Vec<u8>) -> bool fails { Stop } {
+    let got = try s.read_back(mut w, v, tree, key, mut into)
+    if got is .Err(stop) { fail s.or_late(v.at, stop) }
+    s.still_holds(v.at)?
+    got?
+}
+
+priv fn Store.read_back(s: Store, mut w: Worker, v: View, tree: Tree, key: [u8], mut into: Vec<u8>) -> bool fails { Stop } {
+    let taken = std.mem.take(mut w.draft.chase)
+    let from: Option<Behind> = if taken is .Some(c) && c.view.at == v.at && c.view.txn == v.txn && c.tree == tree.id && c.key.view_of() == key { .Some(c.behind) } else { .None }
+    let behind = if from is .Some(b) { b } else {
+        match s.read_leaf(mut w, v, tree, key, mut into)? {
+            .Row => return true
+            .Gone => return false
+            .Behind { behind } => behind
+        }
+    }
+    let got = try s.follow(mut w, v, tree.id, key, mut behind, mut into)
+    if got is .Err(.Old { .. }) { w.draft.chase = .Some(Chase { view: v, tree: tree.id, key: key.to_vec(), behind }) }
+    got?
+}
+
+priv fn Store.read_leaf(s: Store, mut w: Worker, v: View, tree: Tree, key: [u8], mut into: Vec<u8>) -> Shown fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let tries: u64 = 0
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        match (frames[at.frame].body.with { mut b => try s.read_leaf_in(b, at.page, v, tree, key, mut into) }) {
+            .Ok(.Lost) => s.lost(tree, .At(key), mut tries)?
+            .Ok(.At { shown }) => {
+                s.pager.cache.touch(at.frame)
+                return shown
+            }
+            .Ok(.Broken) | .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
+        }
+    }
+}
+
+priv fn Store.read_leaf_in(s: Store, b: Body, page: u64, v: View, tree: Tree, key: [u8], mut into: Vec<u8>) -> SeenRow fails { node.Fault } {
+    if !b.is_in(page, tree, 0) { return .Lost }
+    match row_in(b.bytes, key)? {
+        .Outside => .Lost
+        .None => .At { shown: .Gone }
+        .Row { body, .. } => {
+            let .Some(shown) = s.shown(v, body, 0) else { return .Broken }
+            if shown is .Row {
+                into.clear()
+                into.push_bytes(body)
+            }
+            .At { shown }
+        }
+        .Elsewhere | .Broken => .Broken
+    }
+}
+
+/// Goes back from version to version until there's one that `v` sees. If it stops, `behind` is where to go on.
+priv fn Store.follow(s: Store, mut w: Worker, v: View, tree: u32, key: [u8], mut behind: Behind, mut into: Vec<u8>) -> bool fails { Stop } {
+    loop {
+        let bytes = s.read_old(mut w, behind.at)?
+        let next = s.step_back(v, tree, key, behind, bytes, mut into)
+        w.draft.old = bytes
+        w.draft.old_at = .Some(behind.at)
+        let .Some(shown) = next else { fail .HistoryLost { at: behind.at } }
+        match shown {
+            .Row => return true
+            .Gone => return false
+            .Behind { behind: b } => behind = b
+        }
+    }
+}
+
+priv fn Store.step_back(s: Store, v: View, tree: u32, key: [u8], behind: Behind, bytes: [u8], mut into: Vec<u8>) -> Option<Shown> {
+    let .Some(o) = Old.read(bytes, behind.at, s.pager.file.database) else { return .None }
+    if o.txn != behind.txn { return .None }
+    match o.what {
+        .Nothing { tree: t, key: k } => if t.id == tree && k == key { .Some(.Gone) } else { .None }
+        .Row { tree: t, key: k, body, .. } => {
+            if t.id != tree || k != key { return .None }
+            let shown = s.shown(v, body, behind.txn)
+            if shown is .Some(.Row) {
+                into.clear()
+                into.push_bytes(body)
+            }
+            shown
+        }
+        .Pages { .. } => .None
+    }
+}
+
+/// `scan` for the rows that `v` sees. Use a new `Rows` for each range.
+pub fn Store.scan_seen(s: Store, mut w: Worker, v: View, tree: Tree, mut range: Range, mut rows: Rows, most: u64) -> bool fails { Stop } requires most > 0 {
+    let got = try s.scan_back(mut w, v, tree, mut range, mut rows, most)
+    if got is .Err(stop) { fail s.or_late(v.at, stop) }
+    s.still_holds(v.at)?
+    got?
+}
+
+priv fn Store.scan_back(s: Store, mut w: Worker, v: View, tree: Tree, mut range: Range, mut rows: Rows, most: u64) -> bool fails { Stop } requires most > 0 {
+    loop {
+        // Those left from last time come first: the range is past them already.
+        if rows.behind.is_empty() && !s.scan_rows(mut w, tree, mut range, mut rows, most, .Some(v))? { return false }
+        let body: Vec<u8> = []
+        while rows.behind.len() > 0 {
+            let last = rows.behind.len() - 1
+            let (i, behind) = rows.behind[last]
+            let key = rows.key(i).to_vec()
+            let got = try s.follow(mut w, v, tree.id, key, mut behind, mut body)
+            rows.behind[last] = (i, behind)
+            rows.settle(i, if got? { .Some(std.mem.take(mut body)) } else { .None })
+            rows.behind.truncate(last)
+        }
+        if rows.keep_seen() > 0 { return true }
+    }
+}
+
+/// `read_some` for a value of a row that `v` sees.
+pub fn Store.read_some_seen(s: Store, v: View, mut r: Reading, mut into: Vec<u8>) -> bool fails { Stop } {
+    let got = try s.read_some(mut r, mut into)
+    if got is .Err(stop) { fail s.or_late(v.at, stop) }
+    s.still_holds(v.at)?
+    got?
+}

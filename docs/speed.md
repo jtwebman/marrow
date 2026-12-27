@@ -35,8 +35,64 @@ Rerun: `docker run --rm -v .../spikes/ceiling:/src:ro --entrypoint bash marrow-d
 
 This is read-only. Writes that split pages will make threads refetch copies, which isn't measured yet.
 
+## Page size (2026-12-27)
+
+`apps/treebench`: the real B+tree without a log, 1,000,000 rows of 108 bytes, one thread unless it says four. Thousands a second; two rounds, taken in turns. Other work was running on the PC, so compare the rows with each other, not with other tables. Bytes are exact.
+
+| Page | Keys | Memory | Look up | On 4 threads | Read each | Update | Written each | File |
+|---|---|---|---|---|---|---|---|---|
+| 4 KB | in order | 512 MB | 1543, 1573 | 6244, 6361 | 0 | 291, 300 | 2,222 B | 119 MB |
+| 8 KB | in order | 512 MB | 1851, 1779 | 7979, 7573 | 0 | 443, 341 | 2,591 B | 115 MB |
+| 16 KB | in order | 512 MB | 1769, 1766 | 8363, 7704 | 0 | 504, 493 | 2,630 B | 113 MB |
+| 4 KB | random | 512 MB | 1355, 1355 | 5832, 5544 | 0 | 225, 221 | 2,674 B | 169 MB |
+| 8 KB | random | 512 MB | 2041, 1729 | 8394, 7972 | 0 | 341, 305 | 3,445 B | 164 MB |
+| 16 KB | random | 512 MB | 2013, 2080 | 9064, 9199 | 0 | 392, 398 | 3,721 B | 163 MB |
+| 4 KB | random | 32 MB | 314, 318 | | 3,551 B | 122, 122 | 4,131 B | |
+| 8 KB | random | 32 MB | 272, 271 | | 6,905 B | 120, 116 | 8,006 B | |
+| 16 KB | random | 32 MB | 176, 192 | | 13,626 B | 89, 84 | 15,622 B | |
+
+- **8 KB stays the default.** In memory it's as fast as 16 KB and 20 to 40% faster than 4 KB. Past memory it's within 15% of 4 KB, where 16 KB is 30% slower and moves twice the bytes.
+- **With 32 MB, reads came from the system's file cache,** so a real disk's delay isn't in these numbers. The bytes are.
+- **Updates write a checkpoint every 50,000 changes,** and nothing is flushed for each one: this isn't a commit rate.
+
+Rerun: `treebench FOLDER PAGE_SIZE MEMORY_MB ROWS`.
+
+## Backups (2026-12-27)
+
+`scripts/backup-bench.sh`: a backup to a file on the same disk, with its flush, against `cp` and `sync` of the same database file. Rows of 1,000 bytes put in at random, 64 MB of memory for the store, on a Docker volume (ext4). "Cached" means the whole file was in Linux's file cache. "Not cached" means it was dropped from there first; Windows may still have had some of it. They took turns, and from the second run on also at going first. MB/s is the median, with the lowest and highest.
+
+| Database | Rounds | `cp` | Backup | Backup against `cp`, median (mean) |
+|---|---|---|---|---|
+| 4.1 GB, cached | 4 + 6 | 950 (392 to 1,124) | 833 (478 to 1,351) | 88% (101%) |
+| 2.0 GB, cached | 20 | 876 (489 to 1,552) | 804 (653 to 1,671) | 92% (98%) |
+| 4.1 GB, not cached | 4 + 6 | 455 (335 to 730) | 546 (431 to 888) | 120% (121%) |
+
+- **Per megabyte it's about as fast as `cp`.** From disk it beats the goal of 90%. From the cache it's right at the goal, and the runs vary too much to say which side of it. Other work started on the PC during the 20 rounds.
+- **It's done sooner,** because it leaves out the file's free space: 3.3 GB instead of 4.1, in 4.0 s instead of 4.3 cached, and 6.1 s instead of 9.0 not cached.
+- **What we add is small.** Reading 1.3 GB and checking every page took about 0.24 s of the 1.6, or 5.5 GB/s on one thread. The rest is writing and flushing.
+- **Changes slow down while it runs.** With one thread changing random rows and flushing every hundred, ten backups ran at 542 to 1,210 MB/s, and nine of the ten cut the changes to between 32 and 81% of what they were just before. In the other they went up. Both flush to the same disk. We didn't measure how much a plain `cp` would do, nor a backup that's slowed down on purpose.
+- **Memory:** at most 5.5 MB more than before, and the backup had asked the budget for 5.5 MB.
+- Opening the 3.3 GB backup took 0.7 s, and all 2,000,000 rows were there.
+
+Rerun: `DOCKER_ARGS="-v /bench" scripts/linux.sh scripts/backup-bench.sh 2000000 64 6`, or `800000 64 20 warm` for the second row.
+
 ## Idle connections in 1 GB (2026-12-27)
 
 Stock Postgres 19 with default settings, in a container with 1 GB and no swap, each connection having run one lookup: **383 connections**, about 1.7 MB each, then it ran out of memory and the whole server went down. Hosting providers usually allow far fewer. Our goal is 100,000.
 
 Rerun: see the top of `spikes/idle/postgres.sh`.
+
+### What our event loops need (2026-12-27)
+
+`apps/idlebench`: the real event loops of `pkg/server` on 3 threads, with an engine that only echoes. **There's no login, SQL or session state yet**, so this is the floor, not a result for Marrow. Client and server share a machine, so the kernel's part is halved.
+
+| Idle connections | Server, each | Kernel, each | All of them |
+|---|---|---|---|
+| 10,000 | 105 bytes | 3.2 KB | 31 MB |
+| 100,000, three runs | 73 to 75 bytes | 2.7 to 2.8 KB | 261, 266 and 276 MB |
+
+With 100,000 open, a client that sends 100 bytes at a time gets its answer in 37 us, or about 100 us at the 99th percentile. All 100,000 connected in 2.2 seconds. That leaves about 7.5 KB of a 1 GB machine for each connection's session, Marrow's cache and the system together.
+
+"Kernel" is what the whole machine lost, less the two programs. What Linux counts for the container alone is 4 to 15% lower.
+
+Rerun: `DOCKER_ARGS="--ulimit nofile=300000:300000" scripts/linux.sh bash -c 'blood pkg fetch; blood build idlebench.main -o /tmp/ib; /tmp/ib 7001 3 200000 & sleep 1; python3 scripts/idle.py 7001 100000 $!'`

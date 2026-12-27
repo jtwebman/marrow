@@ -1,0 +1,210 @@
+namespace row
+
+/// What a new row gets for one column.
+@derive(Copy)
+pub enum Source {
+    /// As read from an older version of the row, or a reference to a value just stored elsewhere.
+    Keep(Field)
+    Set(view types.Value)
+}
+
+/// Sources that don't make a row of the table: a bug in the caller, or more than the format can hold.
+@derive(Copy, Eq, Show)
+pub enum Unfit {
+    WrongCount { count: u64 }
+    /// The wrong type or size, a key value where there's no key, or a missing column before one that isn't.
+    WrongField { column: u64 }
+    /// More than 4 GB of varying values inside the row, or 255 bytes of key rests.
+    TooLong
+}
+
+/// Which values must leave a row.
+pub struct Plan {
+    /// Whether the row then fits. If not, the whole row has to be stored in value pages.
+    pub fits: bool
+    /// The columns whose values to store elsewhere, largest first. Even a row that doesn't fit gives up
+    /// the values that wouldn't fit by themselves, so reading a small one never needs them.
+    pub move_out: Vec<u64>
+    /// The most the row can take with those values out, which is when it has a change with a past.
+    pub size: u64
+}
+
+/// The sizes of a row's parts.
+@derive(Copy)
+priv struct Sizes { count: u64, refs: u64, nulls: bool, rests: u64, fixed: u64, varying: u64, total: u64 }
+
+@inline
+priv fn width(total: u64) -> u64 { 1u64 << width_of(total) }
+
+/// Everything but the change.
+priv fn Sizes.sum(s: Sizes) -> u64 {
+    1 + (if s.count < LONG_COUNT { 1 } else { 2 }) + (if s.refs == 0 { 0 } else { 2 + s.refs * REF })
+        + (if s.nulls { (s.count + 7) / 8 } else { 0 }) + (if s.rests == 0 { 0 } else { 1 + s.rests })
+        + s.fixed + s.varying * width(s.total) + s.total
+}
+
+/// The stored bytes of a value that can leave its row. Text isn't copied; other values are written to `scratch`.
+pub fn Source.bytes(s: Source, mut scratch: Vec<u8>) -> [u8] from { s, scratch } {
+    match s {
+        .Set(v) => {
+            if v is .Text(text) { return text }
+            scratch.clear()
+            v.push_stored(mut scratch)
+            scratch
+        }
+        .Keep(.Here(bytes)) => bytes
+        .Keep(_) => scratch[..0]
+    }
+}
+
+priv fn Source.is_null(s: Source) -> bool {
+    match s {
+        .Set(v) => v is .Null
+        .Keep(f) => f is .Null
+    }
+}
+
+priv fn Source.is_missing(s: Source) -> bool { s is .Keep(.Missing) }
+
+/// What's left out of the key, or nothing.
+priv fn Source.rest(s: Source, mut scratch: Vec<u8>) -> [u8] from { s, scratch } {
+    if s is .Keep(.InKey(rest)) { return rest }
+    scratch.clear()
+    if s is .Set(v) { v.push_key_rest(mut scratch) }
+    scratch
+}
+
+priv fn suits(c: Slot, s: Source) -> bool {
+    match s {
+        .Set(v) => match v.type_of() {
+            .None => true
+            .Some(.Text) => c.of is .Text | .Varchar
+            .Some(t) => t == c.of
+        }
+        .Keep(f) => match f {
+            .InKey(_) => c.kind is .Key
+            .Null => !(c.kind is .Key)
+            .Here(bytes) => c.kind is .Varying || (c.kind is .Fixed && bytes.len() == c.size)
+            .Elsewhere(_) => c.kind is .Varying
+            .Missing => false
+        }
+    }
+}
+
+priv fn measure(l: Layout, sources: [Source], mut scratch: Vec<u8>) -> Sizes fails { Unfit } {
+    if sources.len() != l.slots.len() { fail .WrongCount { count: sources.len() } }
+    let s = Sizes { count: sources.len(), refs: 0, nulls: false, rests: 0, fixed: 0, varying: 0, total: 0 }
+    while s.count > 0 && sources[s.count - 1].is_missing() { s.count -= 1 }
+    if s.count < l.least { fail .WrongField { column: l.least - 1 } }
+    for i in 0..s.count {
+        let c = l.slots[i]
+        if !suits(c, sources[i]) { fail .WrongField { column: i } }
+        if c.kind is .Key {
+            let rest = sources[i].rest(mut scratch).len()
+            if rest > 0 { s.rests += 2 + rest }
+        } else if sources[i].is_null() {
+            s.nulls = true
+        } else if c.kind is .Fixed {
+            s.fixed += c.size
+        } else {
+            s.varying += 1
+            if sources[i] is .Keep(.Elsewhere(_)) { s.refs += 1 } else { s.total += sources[i].bytes(mut scratch).len() }
+        }
+    }
+    if s.rests > 0xff { fail .TooLong }
+    s
+}
+
+priv const MAX_VARYING: u64 = 0xffff_ffff
+
+priv fn Sizes.most(s: Sizes) -> u64 { MAX_CHANGE + s.sum() }
+
+priv fn Sizes.fits(s: Sizes, most: u64) -> bool { s.total <= MAX_VARYING && s.most() <= most }
+
+/// Decides which values must leave a new row so that it takes at most `most` bytes, change included.
+/// Once they're stored, put `.Keep(.Elsewhere(..))` in their place and call `write`.
+/// A value that takes no more room than a reference to it never leaves.
+pub fn plan(l: Layout, sources: [Source], most: u64) -> Plan fails { Unfit } {
+    let scratch: Vec<u8> = Vec.new()
+    let whole = measure(l, sources, mut scratch)?
+    if whole.fits(most) { return Plan { fits: true, move_out: Vec.new(), size: whole.most() } }
+    let big: Vec<(u64, u64)> = Vec.new()
+    for i in 0..whole.count {
+        if !(l.slots[i].kind is .Varying) { continue }
+        let len = sources[i].bytes(mut scratch).len()
+        if len > REF { big.push((len, i)) }
+    }
+    big.sort_by { a, b => b.0.cmp(a.0).then(a.1.cmp(b.1)) }
+    let out: Vec<u64> = Vec.new()
+    let s = whole
+    for v in big {
+        s.refs += 1
+        s.total -= v.0
+        out.push(v.1)
+        if s.fits(most) { return Plan { fits: true, move_out: out, size: s.most() } }
+    }
+    out.clear()
+    s = whole
+    for v in big {
+        if v.0 <= most { break }
+        s.refs += 1
+        s.total -= v.0
+        out.push(v.1)
+    }
+    Plan { fits: false, move_out: out, size: s.most() }
+}
+
+/// Appends a row. Trailing missing columns stay missing. After a failure nothing has been appended.
+pub fn write(l: Layout, sources: [Source], change: Option<Change>, mut out: Vec<u8>) fails { Unfit } {
+    let scratch: Vec<u8> = Vec.new()
+    let s = measure(l, sources, mut scratch)?
+    if s.total > MAX_VARYING { fail .TooLong }
+    out.reserve_u8(s.most())
+    let flags = (if s.refs > 0 { HAS_OUTSIDE } else { 0 }) | (if s.nulls { HAS_NULLS } else { 0 }) | (if s.rests > 0 { HAS_RESTS } else { 0 })
+    push_change(mut out, flags | (width_of(s.total) << WIDTH_SHIFT), change)
+    if s.count < LONG_COUNT { out.push_byte(s.count.to_u8()) } else { out.push_u16_be((s.count | 0x8000).to_u16()) }
+    let row = sources[..s.count]
+    if s.refs > 0 {
+        out.push_u16_le(s.refs.to_u16())
+        for i in 0..s.count {
+            let .Keep(.Elsewhere(o)) = row[i] else { continue }
+            out.push_u16_le(i.to_u16())
+            out.push_u64_le(o.len)
+            out.push_u64_le(o.page)
+        }
+    }
+    if s.nulls {
+        let at = out.len()
+        for _ in 0..(s.count + 7) / 8 { out.push_byte(0) }
+        for i in 0..s.count {
+            if row[i].is_null() && !(l.slots[i].kind is .Key) { out[at + i / 8] = out[at + i / 8] | (1u8 << (i % 8).to_u8()) }
+        }
+    }
+    if s.rests > 0 {
+        out.push_byte(s.rests.to_u8())
+        for i in 0..s.count {
+            if !(l.slots[i].kind is .Key) { continue }
+            let rest = row[i].rest(mut scratch)
+            if rest.len() == 0 { continue }
+            out.push_byte(l.slots[i].keys.to_u8())
+            out.push_byte(rest.len().to_u8())
+            out.push_bytes(rest)
+        }
+    }
+    for i in 0..s.count {
+        if l.slots[i].kind is .Fixed { out.push_bytes(row[i].bytes(mut scratch)) }
+    }
+    let end: u64 = 0
+    for i in 0..s.count {
+        if !(l.slots[i].kind is .Varying) || row[i].is_null() { continue }
+        end += row[i].bytes(mut scratch).len()
+        match width_of(s.total) {
+            0 => out.push_byte(end.to_u8())
+            1 => out.push_u16_le(end.to_u16())
+            _ => out.push_u32_le(end.to_u32())
+        }
+    }
+    for i in 0..s.count {
+        if l.slots[i].kind is .Varying { out.push_bytes(row[i].bytes(mut scratch)) }
+    }
+}

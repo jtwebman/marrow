@@ -1,0 +1,850 @@
+namespace store
+
+priv const TREE_PATH: str = "app.db"
+
+/// Does what a stopped step waits for, as the helper threads would.
+priv fn settle(s: Store, mut pw: PageWriter, stop: Stop) needs { std.sys.Fs } fails { Error, Stop } {
+    let next = stop
+    loop {
+        match next {
+            .Read { page, from } => match s.fetch(page, from)? { .Some(again) => next = again, .None => return }
+            .Memory => {
+                let _ = s.write_some(mut pw, std.u64.MAX)?
+                return
+            }
+            .Again => return
+            .LogFull | .Unflushed => {
+                s.flush()?
+                return
+            }
+            .HistoryFull => {
+                if s.history.spill()? == 0 { fail next }
+                return
+            }
+            .TooBig | .OverBudget | .Damaged { .. } | .WritesStopped | .Old { .. } | .Wait { .. } | .Deadlock | .TimedOut | .HistoryLost { .. } => fail next
+        }
+    }
+}
+
+priv fn do_insert(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, key: [u8], value: node.Value) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.insert(mut w, t, key, value) { .Ok(x) => return x, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+priv fn do_replace(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, key: [u8], value: node.Value) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.replace(mut w, t, key, value) { .Ok(x) => return x, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+priv fn do_remove(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, key: [u8]) -> Removed needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.remove(mut w, t, key) { .Ok(x) => return x, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+priv fn do_tidy(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, key: [u8]) needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.tidy(mut w, t, key) { .Ok(_) => return, .Err(stop) => settle(s, mut pw, stop)? } }
+}
+
+/// The value, or `.None` if the key isn't there.
+priv fn do_get(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error, Stop } {
+    let into: Vec<u8> = [1, 2, 3]
+    loop {
+        match try s.get(mut w, t, key, mut into) {
+            .Ok(.Here) => return .Some(into)
+            .Ok(_) => return .None
+            .Err(stop) => settle(s, mut pw, stop)?
+        }
+    }
+}
+
+/// Everything in a range, `most` rows at a time.
+priv fn do_scan(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, mut range: Range, most: u64, limit: u64) -> Vec<Pair> needs { std.sys.Fs } fails { Error, Stop } {
+    let out: Vec<Pair> = []
+    let rows = Rows.new()
+    while out.len() < limit {
+        match try s.scan(mut w, t, mut range, mut rows, most) {
+            .Ok(false) => break
+            .Ok(true) => {
+                assert rows.len() > 0 && rows.len() <= most
+                for i in 0..rows.len() {
+                    let .Here(bytes) = rows.value(i) else { assert false; continue }
+                    out.push(Pair { key: rows.key(i).to_vec(), value: bytes.to_vec() })
+                }
+            }
+            .Err(stop) => settle(s, mut pw, stop)?
+        }
+    }
+    out
+}
+
+priv fn page_copy(s: Store, mut pw: PageWriter, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let out: Vec<u8> = []
+    loop {
+        let at = s.pager.cache.seek(page, NO_PAGE)
+        if at == NO_PAGE { settle(s, mut pw, .Read { page, from: NO_PAGE })? } else {
+            frames[at].body.with { mut b => if b.has_page(page) { out = b.bytes.clone() } }
+            if out.len() > 0 { return out }
+        }
+    }
+}
+
+priv struct Walked { pages: Set<u64>, rows: u64, height: u8 }
+
+/// Checks every page of a tree, and that each one's fences are exactly what its parent says.
+priv fn walk(s: Store, mut pw: PageWriter, t: Tree) -> Walked needs { std.sys.Fs } fails { Error, Stop } {
+    let root = page_copy(s, mut pw, t.root)?
+    let out = Walked { pages: Set.new<u64>(), rows: 0, height: level_in(root) + 1 }
+    walk_page(s, mut pw, t, t.root, level_in(root), [], .None, mut out)?
+    out
+}
+
+priv fn walk_page(s: Store, mut pw: PageWriter, t: Tree, page: u64, level: u8, lower: [u8], upper: Option<Vec<u8>>, mut out: Walked)
+    needs { std.sys.Fs } fails { Error, Stop } {
+    let bytes = page_copy(s, mut pw, page)?
+    assert out.pages.insert(page)
+    assert (try node.check_node(bytes)).is_ok()
+    assert level_in(bytes) == level && std.bytes.load_u32_le(bytes, 32) == t.id
+    let n = node.Node.open(bytes) catch { _ => fail .Damaged { tree: t.id, page } }
+    assert n.is_leaf() == (level == 0)
+    assert std.bytes.eq(n.lower(), lower)
+    assert (n.upper().map { move k => k.to_vec() }) == upper
+    if level == 0 {
+        out.rows += n.count()
+        return
+    }
+    let from = lower.to_vec()
+    for i in 0..=n.count() {
+        let to: Option<Vec<u8>> = upper.clone()
+        if i < n.count() { to = .Some((n.key(i) catch { _ => fail .Damaged { tree: t.id, page } }).to_vec()) }
+        let child = n.child(i) catch { _ => fail .Damaged { tree: t.id, page } }
+        walk_page(s, mut pw, t, child, level - 1, from, to, mut out)?
+        from = to ?? []
+    }
+}
+
+@derive(Eq, Show)
+priv struct Pair { key: Vec<u8>, value: Vec<u8> }
+
+/// The first pair whose key isn't below `key`.
+priv fn place_of(pairs: Vec<Pair>, key: [u8]) -> u64 { pairs.view_of().partition_point { p => std.bytes.cmp(p.key, key) is .Less } }
+
+priv fn is_there(pairs: Vec<Pair>, key: [u8]) -> bool {
+    let i = place_of(pairs, key)
+    i < pairs.len() && std.bytes.eq(pairs[i].key, key)
+}
+
+@derive(Copy, Eq, Show)
+priv enum KeyKind { Counting, Scattered, Text, Longest, Mixed }
+
+priv fn random_key(mut r: std.rand.Rng, kind: KeyKind, page_size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match kind {
+        .Counting => out.push_u64_be(r.below(6000))
+        .Scattered => out.push_u64_be(std.hash.mix64(r.below(6000)))
+        .Text => {
+            out.push_str("tenant/")
+            for _ in 0..r.below(12) { out.push([0u8, 48, 49, 255][r.below(4)]) }
+        }
+        .Longest => {
+            let differs = r.below(node.max_key(page_size))
+            for i in 0..node.max_key(page_size) { out.push(if i == differs { r.below(256).to_u8() } else { 120 }) }
+            if r.below(3) == 0 { out.truncate(r.below(node.max_key(page_size) + 1)) }
+        }
+        .Mixed => return random_key(mut r, [KeyKind.Counting, .Scattered, .Text, .Longest][r.below(4)], page_size)
+    }
+    out
+}
+
+priv fn random_value(mut r: std.rand.Rng, key: [u8], page_size: u64) -> Vec<u8> {
+    let most = node.max_cell(page_size) - 10 - key.len()
+    let len = match r.below(8) { 0 => 0, 1 => most, 2 => r.below(most + 1), _ => r.below(60) }
+    Vec.filled<u8>(len, r.below(256).to_u8())
+}
+
+/// What a random run is doing: grow, stay, or shrink.
+priv fn some_steps(s: Store, mut ws: Vec<Worker>, mut pw: PageWriter, t: Tree, mut pairs: Vec<Pair>, mut r: std.rand.Rng, steps: u64)
+    needs { std.sys.Fs } fails { Error, Stop } {
+    let size = s.page_size()
+    let kind = [KeyKind.Counting, .Scattered, .Text, .Longest, .Mixed][r.below(5)]
+    let grow = [70u64, 45, 10][r.below(3)]
+    for _ in 0..steps {
+        let at = r.below(ws.len())
+        let w = std.mem.replace(mut ws[at], Worker.new(size, 1))
+        let key = random_key(mut r, kind, size)
+        if pairs.len() > 0 && r.below(100) >= grow { key = pairs[r.below(pairs.len())].key.clone() }
+        let there = is_there(pairs, key)
+        let i = place_of(pairs, key)
+        let pick = r.below(100)
+        if pick < grow {
+            let value = random_value(mut r, key, size)
+            assert do_insert(s, mut w, mut pw, t, key, .Here(value))? != there
+            if !there { assert (try pairs.insert(i, Pair { key, value })).is_ok() }
+        } else if pick < 80 {
+            let how = do_remove(s, mut w, mut pw, t, key)?
+            assert (how is .Missing) != there
+            if there { assert (try pairs.remove(i)).is_ok() }
+            if how is .Sparse { do_tidy(s, mut w, mut pw, t, key)? }
+        } else if pick < 90 {
+            let value = random_value(mut r, key, size)
+            assert do_replace(s, mut w, mut pw, t, key, .Here(value))? == there
+            if there { pairs[i].value = value }
+        } else if pick < 98 {
+            let want: Option<Vec<u8>> = .None
+            if there { want = .Some(pairs[i].value.clone()) }
+            assert do_get(s, mut w, mut pw, t, key)? == want
+        } else { scan_matches(s, mut w, mut pw, t, pairs, mut r, kind)? }
+        ws[at] = w
+    }
+}
+
+priv fn scan_matches(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, pairs: Vec<Pair>, mut r: std.rand.Rng, kind: KeyKind) needs { std.sys.Fs } fails { Error, Stop } {
+    let from = if r.below(4) == 0 { [] } else { random_key(mut r, kind, s.page_size()) }
+    let to: Option<Vec<u8>> = .None
+    let first = place_of(pairs, from)
+    let end = pairs.len()
+    if r.below(4) > 0 {
+        let key = random_key(mut r, kind, s.page_size())
+        end = place_of(pairs, key)
+        to = .Some(key)
+    }
+    let order = [Order.Up, .Down][r.below(2)]
+    let range = Range { from, to: to.clone(), order, done: false }
+    if to is .Some(key) { range = Range.new(range.from, .Some(key.view_of()), order) }
+    let limit = 1 + r.below(300)
+    let most = 1 + r.below(40)
+    let got = do_scan(s, mut w, mut pw, t, mut range, most, limit)?
+    let count = if end > first { end - first } else { 0 }
+    assert got.len() >= std.num.min(count, limit) && got.len() <= count
+    for i in 0..got.len() { assert got[i] == pairs[if order is .Up { first + i } else { end - 1 - i }] }
+}
+
+priv fn all_pairs(s: Store, mut w: Worker, mut pw: PageWriter, t: Tree, order: Order) -> Vec<Pair> needs { std.sys.Fs } fails { Error, Stop } {
+    let range = Range.new([], .None, order)
+    do_scan(s, mut w, mut pw, t, mut range, 1000, std.u64.MAX)?
+}
+
+/// Everything in the only tree is right, and no page is lost: each number in use is in the tree.
+priv fn audit_tree(s: Store, mut pw: PageWriter, t: Tree, pairs: Vec<Pair>) -> Walked needs { std.sys.Fs } fails { Error, Stop } {
+    let walked = audit_rows(s, mut pw, t, pairs)?
+    assert walked.pages.len() == s.pages()
+    walked
+}
+
+/// Whether every changed page was marked before its record entered the log (R17).
+priv fn marks_hold(s: Store) -> bool {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    for at in 0..frames.len() {
+        let late = frames[at].body.with { mut b => !is_map_page(b.page) && b.changed_from is .Some(first) && first > b.lsn }
+        if late { return false }
+    }
+    true
+}
+
+priv fn audit_rows(s: Store, mut pw: PageWriter, t: Tree, pairs: Vec<Pair>) -> Walked needs { std.sys.Fs } fails { Error, Stop } {
+    let w = Worker.new(s.page_size(), 3)
+    assert all_pairs(s, mut w, mut pw, t, .Up)? == pairs
+    let back = all_pairs(s, mut w, mut pw, t, .Down)?
+    back.reverse()
+    assert back == pairs
+    assert marks_hold(s)
+    let _ = s.write_some(mut pw, std.u64.MAX)?
+    let walked = walk(s, mut pw, t)?
+    assert walked.rows == pairs.len()
+    assert s.numbers.with { mut n => n.reserved.len() } == 0
+    walked
+}
+
+priv fn save(s: Store, mut pw: PageWriter) needs { std.sys.Fs } fails { Error } {
+    loop {
+        match try s.checkpoint(mut pw) {
+            .Ok(_) => return
+            .Err(.Busy) => ()
+            .Err(e) => fail e
+        }
+    }
+}
+
+priv struct Session { tree: Tree, pairs: Vec<Pair> }
+
+priv fn tree_session(mut m: Session, mut r: std.rand.Rng, rounds: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    let ws: Vec<Worker> = []
+    for _ in 0..3 { ws.push(Worker.new(s.page_size(), 1 + r.below(20))) }
+    let _ = audit_tree(s, mut pw, m.tree, m.pairs)?
+    for _ in 0..rounds {
+        let steps = r.below(1500)
+        some_steps(s, mut ws, mut pw, m.tree, mut m.pairs, mut r, steps)?
+        let _ = audit_tree(s, mut pw, m.tree, m.pairs)?
+    }
+    if r.below(2) == 0 { save(s, mut pw)? } else { s.flush()? }
+}
+
+priv fn first_tree(page_size: u64) -> Tree needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size, database: 99 }, MIN_FRAMES, 7)?
+    defer s.close()
+    let t = s.create_tree(7)?
+    save(s, mut pw)?
+    t
+}
+
+test "a tree bigger than memory matches a sorted list through changes, scans and restarts" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        let m = Session { tree: first_tree([4096u64, 4096, 8192][r.below(3)])?, pairs: [] }
+        for rounds in 1u64..=4 { tree_session(mut m, mut r, rounds)? }
+        tree_session(mut m, mut r, 0)?
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Fill { Up, Down, Scattered }
+
+priv fn nth_key(i: u64, count: u64, fill: Fill) -> Vec<u8> {
+    let key: Vec<u8> = []
+    key.push_u64_be(match fill { .Up => i, .Down => count - i, .Scattered => std.hash.mix64(i) })
+    key
+}
+
+test "a tree filled in any order grows tall, and emptying it gives every page back" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        for fill in [Fill.Up, .Down, .Scattered] {
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+            defer s.close()
+            let w = Worker.new(4096, 8)
+            let count: u64 = 40_000
+            for i in 0..count { assert do_insert(s, mut w, mut pw, t, nth_key(i, count, fill), .Here(nth_key(i, count, .Scattered)))? }
+            let _ = s.write_some(mut pw, std.u64.MAX)?
+            let full = walk(s, mut pw, t)?
+            assert full.rows == count && full.height == 3 && full.pages.len() == s.pages()
+            // 34 bytes a row and slot: keys in order fill pages, others leave them about two thirds full.
+            let least = count * 26 / 4016
+            assert full.pages.len() <= (if fill is .Up { least + least / 10 } else { least * 2 + 10 })
+            for i in 0..count {
+                if do_remove(s, mut w, mut pw, t, nth_key((i * 7) % count, count, fill))? is .Sparse { do_tidy(s, mut w, mut pw, t, nth_key((i * 7) % count, count, fill))? }
+            }
+            let _ = s.write_some(mut pw, std.u64.MAX)?
+            let empty = walk(s, mut pw, t)?
+            assert empty.rows == 0 && empty.height == 1 && s.pages() == 1
+            s.flush()?
+        }
+    }
+}
+
+test "a page is only taken for what it is" {
+    provide { std.sys.MemFs } {
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, 2000, 7)?
+        defer s.close()
+        let t = s.create_tree(7)?
+        let w = Worker.new(4096, 4)
+        let count: u64 = 30_000
+        for i in 0..count { assert do_insert(s, mut w, mut pw, t, nth_key(i, count, .Scattered), .Here([1, 2, 3]))? }
+        let ours = walk(s, mut pw, t)?
+        assert ours.height == 3
+        let value = do_save(s, mut pw, t, value_bytes(1, 9000))?
+        let seen = [0u64, 0, 0]
+        let others: u64 = 0
+        let frames: [Frame] = s.pager.cache.frames.view_linear()
+        for at in 0..frames.len() {
+            let page = s.pager.cache.page_in(at)
+            if page == NO_PAGE || is_map_page(page) { continue }
+            for level in 0u8..4 {
+                let is = frames[at].body.with { mut b =>
+                    assert !b.is_in(page + 1, t, level) && !b.is_in(page, Tree { id: 8, root: t.root }, level)
+                    b.is_in(page, t, level)
+                }
+                if is { seen[level.to_u64()] += 1 }
+                if is { assert ours.pages.contains(page) }
+            }
+            if !ours.pages.contains(page) { others += 1 }
+        }
+        assert seen[2] == 1 && seen[1] > 1 && seen[0] + seen[1] + seen[2] == ours.pages.len()
+        assert others == 3 && value.len == 9000
+    }
+}
+
+test "a page that changed since it was found full isn't split" {
+    provide { std.sys.MemFs } {
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, MIN_FRAMES, 7)?
+        defer s.close()
+        let t = s.create_tree(7)?
+        let w = Worker.new(4096, 4)
+        for i in 0u64..400 { assert do_insert(s, mut w, mut pw, t, shared_key(i), .Here([1]))? }
+        let before = s.pages()
+        let key = shared_key(200)
+        let .There(at) = s.find(mut w, t, .At(key), 0, mut 0u64)? else { assert false; return }
+        let frames: [Frame] = s.pager.cache.frames.view_linear()
+        let lsn = frames[at.frame].body.with { mut b => b.lsn }
+        s.split(mut w, t, key, 0, .Some(.Here([2])), lsn - 1)?
+        assert s.pages() == before
+        assert do_remove(s, mut w, mut pw, t, key)? is .Done
+        let changed = frames[at.frame].body.with { mut b => b.lsn }
+        s.split(mut w, t, key, 0, .Some(.Here([2])), lsn)?
+        assert s.pages() == before
+        s.split(mut w, t, key, 0, .Some(.Here([2])), changed)?
+        assert s.pages() == before + 1
+    }
+}
+
+test "growing and shrinking keep every row through restarts, and do nothing at the wrong height" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let rows: Vec<Pair> = []
+        for i in 0u64..50 { rows.push(Pair { key: nth_key(i, 50, .Up), value: [5] }) }
+        grow_or_shrink(t, rows, 0)?
+        for height in [1u8, 2, 1, 2] { grow_or_shrink(t, rows, height)? }
+    }
+}
+
+/// Puts the rows in if the tree has none yet (`height` 0). Else goes from that height to the other of 1 and 2.
+priv fn grow_or_shrink(t: Tree, rows: Vec<Pair>, height: u8) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    let w = Worker.new(4096, 4)
+    if height == 0 { for row in rows { assert do_insert(s, mut w, mut pw, t, row.key, .Here(row.value))? } } else {
+        settle(s, mut pw, .Read { page: t.root, from: NO_PAGE })?
+        assert walk(s, mut pw, t)?.height == height
+        let before = s.pages()
+        if height == 1 {
+            s.grow(mut w, t, 1)?
+            assert s.pages() == before
+            s.grow(mut w, t, 0)?
+            assert s.pages() == before + 1
+        } else {
+            s.shrink(mut w, t)?
+            s.shrink(mut w, t)?
+        }
+        assert walk(s, mut pw, t)?.height == 3 - height
+    }
+    let _ = audit_tree(s, mut pw, t, rows)?
+    save(s, mut pw)?
+}
+
+/// Who gets a freed leaf's number.
+@derive(Copy, Eq, Show)
+priv enum Heir { BigValue, OtherTree }
+
+@derive(Copy, Eq, Show)
+priv enum Visit { Get, Insert, Replace, Remove, ScanUp, ScanDown }
+
+test "a worker that remembers a leaf notices when its number has gone to something else" {
+    provide { std.sys.MemFs } {
+        for heir in [Heir.BigValue, .OtherTree] {
+            for visit in [Visit.Get, .Insert, .Replace, .Remove, .ScanUp, .ScanDown] {
+                // The first surprise brings the worker up to date, so each run starts at another leaf.
+                for start in [100u64, 140, 180, 220, 260, 299] { come_back(heir, visit, start)? }
+            }
+        }
+    }
+}
+
+priv fn come_back(heir: Heir, visit: Visit, start: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store("$heir-$visit-$start.db", NewFile { page_size: 4096, database: 99 }, MIN_FRAMES, 7)?
+    defer s.close()
+    let t = s.create_tree(7)?
+    let away = Worker.new(4096, 4)
+    let busy = Worker.new(4096, 4)
+    let count: u64 = 400
+    let value = value_bytes(1, 60)
+    for i in 0..count { assert do_insert(s, mut busy, mut pw, t, shared_key(i), .Here(value))? }
+    for i in 0..count { assert do_get(s, mut away, mut pw, t, shared_key(i))? == .Some(value.clone()) }
+    let before = walk(s, mut pw, t)?.pages
+    let gone = 100u64..300
+    for i in gone { if do_remove(s, mut busy, mut pw, t, shared_key(i))? is .Sparse { do_tidy(s, mut busy, mut pw, t, shared_key(i))? } }
+    let _ = s.write_some(mut pw, std.u64.MAX)?
+    let left = walk(s, mut pw, t)?.pages
+    let heirs = before.len() - left.len()
+    assert heirs >= 3
+    for n in 0..(if heir is .BigValue { heirs / 2 } else { heirs }) {
+        let page = match heir {
+            // Two pages long, because it's the second that looks like a leaf.
+            .BigValue => {
+                let o = do_save(s, mut pw, t, value_bytes(n, 5000))?
+                s.read_list(o.page, o.page, shape(o.len, 4096), 0)?.pages[0]
+            }
+            .OtherTree => {
+                let other = s.create_tree(20 + n.to_u32())?
+                assert do_insert(s, mut busy, mut pw, other, shared_key(150 + n), .Here([]))?
+                other.root
+            }
+        }
+        assert before.contains(page) && !left.contains(page)
+    }
+    for n in 0..count {
+        let i = (start + n) % count
+        let there = !(i >= 100 && i < 300)
+        let key = shared_key(i)
+        match visit {
+            .Get => assert (do_get(s, mut away, mut pw, t, key)? == .Some(value.clone())) == there
+            .Insert => assert do_insert(s, mut away, mut pw, t, key, .Here(value))? != there
+            .Replace => assert do_replace(s, mut away, mut pw, t, key, .Here(value))? == there
+            .Remove => assert !(do_remove(s, mut away, mut pw, t, key)? is .Missing) == there
+            .ScanUp | .ScanDown => {
+                let end = shared_key(i + 1)
+                let range = Range.new(key, .Some(end.view_of()), if visit is .ScanUp { .Up } else { .Down })
+                assert do_scan(s, mut away, mut pw, t, mut range, 10, 10)?.len() == (if there { 1 } else { 0 })
+            }
+        }
+    }
+}
+
+// ---- crashes ----
+
+
+/// How many changes a script makes. Each is one row put in, replaced or taken out.
+priv fn crash_steps(script: u64) -> u64 { 60 + script % 4 * 40 }
+
+priv fn crash_key(n: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    key.push_u64_be(n)
+    if n % 3 == 0 { for _ in 0..300 { key.push(9) } }
+    key
+}
+
+@derive(Copy, Eq)
+priv enum Doing { Insert, Replace, Remove }
+
+priv struct CrashStep { key: Vec<u8>, doing: Doing, value: Vec<u8> }
+
+/// The tree fills in the first half and empties in the second. An even step always leaves its own value behind, and
+/// the odd step after it never takes that out, so no two moments look the same.
+priv fn crash_step(pairs: Vec<Pair>, script: u64, step: u64) -> CrashStep {
+    let dice = std.hash.mix64(script % 1_000_000 * 1000 + step)
+    let filling = step <= crash_steps(script) / 2
+    let before = crash_key(if step - 1 <= crash_steps(script) / 2 { std.hash.mix64(script % 1_000_000 * 1000 + step - 1) % 60 } else { 0 })
+    let key = crash_key(if filling { dice % 60 } else { 0 })
+    if !filling && step % 2 == 1 && pairs.len() > 0 { key = pairs[dice % pairs.len()].key.clone() }
+    let doing: Doing = if !is_there(pairs, key) { .Insert } else if step % 2 == 0 || key == before || key == crash_key(0) { .Replace } else { .Remove }
+    CrashStep { key, doing, value: value_bytes(step, 60 + step * 37 % 500) }
+}
+
+priv fn take_step(mut pairs: Vec<Pair>, c: CrashStep) {
+    let at = place_of(pairs, c.key)
+    match c.doing {
+        .Insert => assert (try pairs.insert(at, Pair { key: c.key.clone(), value: c.value.clone() })).is_ok()
+        .Replace => pairs[at].value = c.value.clone()
+        .Remove => assert (try pairs.remove(at)).is_ok()
+    }
+}
+
+priv layer Planted: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        let done: Option<()> = try planted_run(script)
+        if done.is_none() { fail faultdisk.Stopped { why: "the store gave up" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        let found: Option<faultdisk.Found> = try planted_read(script)
+        found ?? .Refused { why: "the store wouldn't open" }
+    }
+}
+
+/// Every change is a commit of its own here. Some scripts also keep a big value for a moment, so pages are freed too.
+priv fn planted_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, MIN_FRAMES, 7)?
+    defer s.close()
+    let w = Worker.new(4096, 4)
+    let t = s.create_tree(7)?
+    let r = std.rand.seeded(script)
+    let pairs: Vec<Pair> = []
+    let safe: u64 = 0
+    for step in 1..=crash_steps(script) {
+        faultdisk.Ledger.started(step)
+        let c = crash_step(pairs, script, step)
+        match c.doing {
+            .Insert => assert do_insert(s, mut w, mut pw, t, c.key, .Here(c.value))?
+            .Replace => assert do_replace(s, mut w, mut pw, t, c.key, .Here(c.value))?
+            .Remove => if do_remove(s, mut w, mut pw, t, c.key)? is .Sparse { do_tidy(s, mut w, mut pw, t, c.key)? }
+        }
+        take_step(mut pairs, c)
+        if script % 2 == 1 && step % 20 == 10 {
+            let o = do_save(s, mut pw, t, value_bytes(step, 9000))?
+            if r.below(2) == 0 { s.flush()? }
+            do_free(s, mut pw, mut o.freeing())?
+        }
+        let next = r.below(20)
+        if next == 0 { let _ = s.write_some(mut pw, 1 + r.below(5))? }
+        if next > 3 { continue }
+        if next == 1 { save(s, mut pw)? } else { s.flush()? }
+        while safe < step {
+            safe += 1
+            faultdisk.Ledger.confirmed(safe)
+        }
+    }
+}
+
+/// The most pages the big value takes. A crash halfway leaves them behind until recovery can undo.
+priv const LEFT_BEHIND: u64 = 4
+
+priv fn planted_read(script: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Error, Stop } {
+    let .Ok(there) = try std.sys.Fs.exists(TREE_PATH) else { return .Refused { why: "can't look" } }
+    if !there { return .Shows { commits: [] } }
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    if s.pages() == 0 { return .Shows { commits: [] } }
+    let t = Tree { id: 7, root: 0 }
+    let found = all_pairs(s, mut Worker.new(4096, 4), mut pw, t, .Up)?
+    let pairs: Vec<Pair> = []
+    let shown: Vec<u64> = []
+    let last: Option<u64> = if found.is_empty() { .Some(0) } else { .None }
+    for step in 1..=crash_steps(script) {
+        take_step(mut pairs, crash_step(pairs, script, step))
+        if pairs == found { last = .Some(step) }
+    }
+    let .Some(steps) = last else { return .Broken { why: "the rows are from no moment at all" } }
+    for step in 1..=steps { shown.push(step) }
+    let pages = audit_rows(s, mut pw, t, found)?.pages.len()
+    let most = pages + (if script % 2 == 1 { LEFT_BEHIND } else { 0 })
+    if s.pages() < pages || s.pages() > most { return .Broken { why: "${s.pages()} pages count as used, but the tree has $pages" } }
+    .Shows { commits: shown }
+}
+
+test "every crash and disk fault leaves the tree as it was after some change, and no confirmed one is lost" {
+    provide { faultdisk.Disk, std.sys.SimFs, Planted } { faultdisk.sweep(faultdisk.Plan { script: 4, seeds: 1 }).expect_passed() }
+}
+
+test "every crash and disk fault while big values come and go leaves the tree as it was, too" {
+    provide { faultdisk.Disk, std.sys.SimFs, Planted } { faultdisk.sweep(faultdisk.Plan { script: 1, seeds: 1 }).expect_passed() }
+}
+
+test "random crashes and faults leave the tree as it was after some change" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, Planted } { faultdisk.random(seed, 5, 30).expect_passed() }
+}
+
+// ---- threads ----
+
+/// Keys of all clients lie side by side, but only client `me` changes keys `i` with `i % clients == me`.
+priv fn shared_key(i: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    key.push_u64_be(i)
+    if i % 5 == 0 { for _ in 0..i % 150 { key.push(7) } }
+    key
+}
+
+/// Starts with a mark that belongs to the key, so a row that got another row's value shows.
+priv fn shared_value(i: u64, version: u64) -> Vec<u8> {
+    let value: Vec<u8> = []
+    value.push_u64_le(std.hash.mix64(i))
+    value.push_u64_le(version)
+    for _ in 0..version % 120 { value.push(3) }
+    value
+}
+
+@derive(Copy)
+priv struct Crowd { clients: u64, keys: u64, steps: u64, frames: u64, seed: u64 }
+
+/// Waits as a client's connection would. The writer thread is what frees memory.
+priv fn wait_out(s: Store, stop: Stop, mut waits: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    waits += 1
+    if waits > 50_000_000 {
+        let _ = dbg(("gave up after waiting too often", stop))
+        fail stop
+    }
+    // Don't keep the writer from the locks it needs to free memory.
+    if waits % 64 == 0 { let _ = try std.tasks.sleep(std.time.nanos(50_000)) }
+    let next = stop
+    loop {
+        match next {
+            .Read { page, from } => match s.fetch(page, from)? { .Some(.Read { .. }) | .None => return, .Some(again) => next = again }
+            .LogFull | .Unflushed => {
+                s.flush()?
+                return
+            }
+            .Memory | .Again => return
+            .WritesStopped => fail next
+            .HistoryFull => {
+                let _ = s.history.spill()?
+                return
+            }
+            .TooBig | .OverBudget | .Damaged { .. } | .Old { .. } | .Wait { .. } | .Deadlock | .TimedOut | .HistoryLost { .. } => {
+                let _ = dbg(("can't go on", next))
+                fail next
+            }
+        }
+    }
+}
+
+/// Changes and reads its own keys, checking each answer. Returns the version of each key, 0 for keys that aren't there.
+priv fn tree_client(s: Store, t: Tree, load: Crowd, me: u64) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(load.seed ^ (me << 40)))
+    let w = Worker.new(s.page_size(), 1 + me * 5)
+    let mine: Vec<u64> = Vec.filled<u64>(load.keys / load.clients, 0)
+    let waits: u64 = 0
+    for step in 1..=load.steps {
+        // Busy times and quiet times, so the tree both grows and shrinks.
+        let grow = if step / 1000 % 2 == 0 { 60u64 } else { 15 }
+        let n = r.below(mine.len())
+        let i = n * load.clients + me
+        let key = shared_key(i)
+        let pick = r.below(100)
+        if pick < grow {
+            let value = shared_value(i, step)
+            if mine[n] == 0 {
+                let ok = loop { match try s.insert(mut w, t, key, .Here(value)) { .Ok(x) => break x, .Err(stop) => wait_out(s, stop, mut waits)? } }
+                assert ok
+            } else {
+                let ok = loop { match try s.replace(mut w, t, key, .Here(value)) { .Ok(x) => break x, .Err(stop) => wait_out(s, stop, mut waits)? } }
+                assert ok
+            }
+            mine[n] = step
+        } else if pick < 75 {
+            let how = loop { match try s.remove(mut w, t, key) { .Ok(x) => break x, .Err(stop) => wait_out(s, stop, mut waits)? } }
+            assert (how is .Missing) == (mine[n] == 0)
+            mine[n] = 0
+            if how is .Sparse { loop { match try s.tidy(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } } }
+        } else if pick < 98 {
+            let into: Vec<u8> = []
+            let got = loop { match try s.get(mut w, t, key, mut into) { .Ok(x) => break x, .Err(stop) => wait_out(s, stop, mut waits)? } }
+            assert (got is .Here) == (mine[n] != 0)
+            if mine[n] != 0 { assert into == shared_value(i, mine[n]) }
+        } else { client_scan(s, mut w, t, load, me, mine, mut r, mut waits)? }
+    }
+    mine
+}
+
+/// Other clients' rows come and go during the scan, but this client's must all be there, once and in order.
+priv fn client_scan(s: Store, mut w: Worker, t: Tree, load: Crowd, me: u64, mine: [u64], mut r: std.rand.Rng, mut waits: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let from = r.below(load.keys)
+    let to = std.num.min(load.keys, from + r.below(600))
+    let order = [Order.Up, .Down][r.below(2)]
+    let end = shared_key(to)
+    let range = Range.new(shared_key(from), .Some(end.view_of()), order)
+    let rows = Rows.new()
+    let seen: Vec<u64> = []
+    let last: Option<u64> = .None
+    loop {
+        match try s.scan(mut w, t, mut range, mut rows, 50) {
+            .Ok(false) => break
+            .Ok(true) => for at in 0..rows.len() {
+                let i = std.bytes.load_u64_be(rows.key(at), 0)
+                let .Here(value) = rows.value(at) else { assert false; continue }
+                assert rows.key(at).to_vec() == shared_key(i) && i >= from && i < to
+                assert std.bytes.load_u64_le(value, 0) == std.hash.mix64(i)
+                if last is .Some(before) { assert if order is .Up { i > before } else { i < before } }
+                last = .Some(i)
+                if i % load.clients == me {
+                    assert value.to_vec() == shared_value(i, mine[i / load.clients])
+                    seen.push(i)
+                }
+            }
+            .Err(stop) => wait_out(s, stop, mut waits)?
+        }
+    }
+    let there: u64 = 0
+    for i in from..to { if i % load.clients == me && i / load.clients < mine.len() && mine[i / load.clients] != 0 { there += 1 } }
+    assert seen.len() == there
+}
+
+/// Stores, reads and frees big values, so page numbers move between them and the tree.
+priv fn value_client(s: Store, t: Tree, load: Crowd, me: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let w = Worker.new(s.page_size(), 4)
+    let r = std.rand.seeded(std.hash.mix64(load.seed ^ (me << 40)))
+    let waits: u64 = 0
+    for step in 0..load.steps / 8 {
+        let len = if step % 10 == 0 { r.below(30_000) } else { r.below(6000) }
+        let bytes = value_bytes(step, len)
+        let v = loop { match try s.begin_value(len) { .Ok(v) => break v, .Err(stop) => wait_out(s, stop, mut waits)? } }
+        let x = Txn.new()
+        let o = loop { match try s.save(mut w, mut x, t, mut v, bytes) { .Ok(o) => break o, .Err(stop) => wait_out(s, stop, mut waits)? } }
+        let _ = s.commit(mut w, mut x)?
+        let out: Vec<u8> = []
+        let reading = o.read_from(0)
+        loop { match try s.read_some(mut reading, mut out) { .Ok(true) => (), .Ok(false) => break, .Err(stop) => wait_out(s, stop, mut waits)? } }
+        assert out == bytes
+        let f = o.freeing()
+        loop { match try s.free(mut f) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } }
+    }
+}
+
+priv fn tree_writer(s: Store, mut pw: PageWriter, working: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { Error } {
+    let round: u64 = 0
+    while working.load(.Acquire) > 0 {
+        round += 1
+        match try s.write_some(mut pw, std.u64.MAX) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        if round % 10 == 0 {
+            match try s.checkpoint(mut pw) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+priv struct Finished { job: u64, ok: bool, versions: Vec<u64> }
+
+/// Client 0 to `clients - 1`, one that keeps big values, and the writer, all at once on one tree.
+priv fn crowd(load: Crowd) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Error, Stop, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("marrow-tree")?
+    defer dir.close_quiet()
+    let path = dir.join("app.db")?
+    let ms = crowd_at_work(path, load)?
+    let OpenStore { store: s, writer: pw } = open_store(path, load.frames, 8)?
+    defer s.close()
+    audit_trees(s, mut pw, ms)?
+}
+
+priv fn audit_trees(s: Store, mut pw: PageWriter, ms: Vec<Session>) needs { std.sys.Fs } fails { Error, Stop } {
+    let pages: u64 = 0
+    for m in ms { pages += audit_rows(s, mut pw, m.tree, m.pairs)?.pages.len() }
+    assert pages == s.pages()
+}
+
+/// Two trees, which take over each other's freed pages. Odd clients work on the second.
+priv fn crowd_at_work(path: str, load: Crowd) -> Vec<Session> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(path, NewFile { page_size: 4096, database: 99 }, load.frames, 7)?
+    defer s.close()
+    let trees: [Tree; 2] = [s.create_tree(7)?, s.create_tree(8)?]
+    save(s, mut pw)?
+    let working = std.sync.Atomic.new<u64>(load.clients + 1)
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let jobs: Vec<u64> = []
+    // The writer first: with fewer cores than jobs, the clients would wait for it while it waits for a core.
+    jobs.push(load.clients + 1)
+    for job in 0..load.clients + 1 { jobs.push(job) }
+    let all_of_them = crew.Crew.new(jobs.len())
+    let done = std.tasks.for_n_bounded(jobs.len(), jobs.len(), { turn =>
+        all_of_them.gather()
+        let job = jobs[turn]
+        if job == load.clients + 1 {
+            match hand_over.with({ mut o => std.mem.take(mut o) }) {
+                .Some(given) => {
+                    let mine = given
+                    let ok = (try tree_writer(s, mut mine, working)).is_ok()
+                    hand_over.with { mut o => o = .Some(mine) }
+                    Finished { job, ok, versions: [] }
+                }
+                .None => Finished { job, ok: false, versions: [] }
+            }
+        } else if job == load.clients {
+            let got: Option<()> = try value_client(s, trees[0], load, job)
+            let _ = working.fetch_sub(1, .AcqRel)
+            Finished { job, ok: got.is_some(), versions: [] }
+        } else {
+            let got: Option<Vec<u64>> = try tree_client(s, trees[job % 2], load, job)
+            let _ = working.fetch_sub(1, .AcqRel)
+            Finished { job, ok: got.is_some(), versions: got ?? [] }
+        }
+    })
+    for f in done { assert f.ok }
+    let ms: Vec<Session> = []
+    for n in 0u64..2 {
+        let pairs: Vec<Pair> = []
+        for i in 0..load.keys / load.clients * load.clients {
+            for f in done {
+                if f.job != i % load.clients || f.job % 2 != n || f.versions[i / load.clients] == 0 { continue }
+                pairs.push(Pair { key: shared_key(i), value: shared_value(i, f.versions[i / load.clients]) })
+            }
+        }
+        ms.push(Session { tree: trees[n], pairs })
+    }
+    let .Some(back) = std.sync.Mutex.into_inner(move hand_over) else { fail .Again }
+    let finisher = back
+    audit_trees(s, mut finisher, ms)?
+    // Without a checkpoint, everything since the last one is done again from the log (R17).
+    if load.seed % 3 == 0 { save(s, mut finisher)? } else { s.flush()? }
+    ms
+}
+
+test "threads change and scan one tree much bigger than memory, and every answer is right" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } { crowd(Crowd { clients: 3, keys: 12_000, steps: 4_000, frames: 2 * MIN_FRAMES, seed })? }
+}
+
+test "threads fight over a few leaves, and every answer is right" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } { crowd(Crowd { clients: 6, keys: 600, steps: 4_000, frames: 4 * MIN_FRAMES, seed })? }
+}

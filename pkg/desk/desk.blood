@@ -1,0 +1,283 @@
+namespace desk
+
+/// Who waits: a place that can be rung, and a number that means something there.
+@derive(Copy, Eq, Show, Hash)
+pub struct Who { pub at: u64, pub id: u64 }
+
+/// Tells someone to look at the desk again. It may also ring for nothing. No lock is held meanwhile.
+pub trait Bell { fn ring(b: Self, who: Who) }
+
+/// One request. Its number is never used again, so a late answer can't be taken for the answer to something else.
+@derive(Copy, Eq, Show)
+pub struct Ticket { pub who: Who, priv number: u64 }
+
+pub enum Answer {
+    /// Not yet.
+    Wait
+    Go
+    Old { at: row.Past, bytes: Vec<u8> }
+    /// It won't work.
+    Not { why: Trouble }
+}
+
+pub enum Trouble {
+    Stopped { stop: store.Stop }
+    Failed { error: store.Error }
+    /// Every transaction, cache and buffer that could go is gone, and it's still too much: `53200`.
+    NoMemory
+}
+
+/// The cleaner asks for things too.
+priv const CLEANER: Who = Who { at: std.u64.MAX, id: 0 }
+
+priv struct Asked { priv number: u64, priv answer: Answer, priv row_of: Option<u64> }
+
+@derive(Copy)
+priv enum Job {
+    Page { page: u64, from: u64, ticket: Ticket }
+    Old { at: row.Past, ticket: Ticket }
+    Spill
+}
+
+/// Every thread shares it.
+pub struct Desk {
+    /// Open requests, by the place that asked, so that event loops don't get in each other's way.
+    priv asked: Vec<std.sync.Mutex<Map<Who, Asked>>>
+    priv numbers: std.sync.Atomic<u64>
+    /// Who waits for which transaction.
+    priv rows: std.sync.Mutex<Map<u64, Vec<Ticket>>>
+    /// Who waits for which page. The first one's request reads it for all.
+    priv pages: std.sync.Mutex<Map<u64, Vec<Ticket>>>
+    priv spills: std.sync.Mutex<Vec<Ticket>>
+    priv jobs: Tray<Job>
+    priv flushes: Tray<Ticket>
+    priv room: Tray<Ticket>
+    priv budget: Tray<Ticket>
+    /// The next checkpoint is due once the log gets here.
+    priv next_checkpoint: std.sync.Atomic<u64>
+    /// How much log to collect between two.
+    priv most_log: u64
+    /// The oldest snapshot at the last cleaning, if that left something for it, or else 0.
+    priv kept_by: std.sync.Atomic<u64>
+    priv closing: std.sync.Atomic<u64>
+    /// What went wrong while no session waited for it.
+    priv troubles: std.sync.Mutex<Vec<Trouble>>
+}
+
+/// For sessions in `places` places. Those are numbered from 0.
+pub fn Desk.new(places: u64, most_log: u64) -> Desk requires places > 0 {
+    let asked = Vec.new_linear<std.sync.Mutex<Map<Who, Asked>>>()
+    for _ in 0..=places { asked.push_linear(std.sync.Mutex.new<Map<Who, Asked>>(Map.new<Who, Asked>())) }
+    Desk {
+        asked: move asked, numbers: std.sync.Atomic.new<u64>(1)
+        rows: std.sync.Mutex.new<Map<u64, Vec<Ticket>>>(Map.new<u64, Vec<Ticket>>())
+        pages: std.sync.Mutex.new<Map<u64, Vec<Ticket>>>(Map.new<u64, Vec<Ticket>>())
+        spills: std.sync.Mutex.new<Vec<Ticket>>([])
+        jobs: Tray.new<Job>(), flushes: Tray.new<Ticket>(), room: Tray.new<Ticket>(), budget: Tray.new<Ticket>()
+        next_checkpoint: std.sync.Atomic.new<u64>(std.u64.MAX), most_log, kept_by: std.sync.Atomic.new<u64>(0)
+        closing: std.sync.Atomic.new<u64>(0), troubles: std.sync.Mutex.new<Vec<Trouble>>([])
+    }
+}
+
+/// Call it once every helper has ended.
+pub fn Desk.free(move d: Desk) {
+    let Desk { asked, numbers: _, rows, pages, spills, jobs, flushes, room, budget, next_checkpoint: _, most_log: _, kept_by: _, closing: _, troubles } = move d
+    std.Vec.drain_with(move asked) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+    let _ = std.sync.Mutex.into_inner(move rows)
+    let _ = std.sync.Mutex.into_inner(move pages)
+    let _ = std.sync.Mutex.into_inner(move spills)
+    let _ = std.sync.Mutex.into_inner(move troubles)
+    jobs.free()
+    flushes.free()
+    room.free()
+    budget.free()
+}
+
+/// Ends the helpers once they've done what was asked. Call it when no session is left. The sweeper goes first, because
+/// it may need the others.
+pub fn Desk.close(d: Desk) {
+    d.closing.store(1, .Release)
+    d.budget.nudge()
+}
+
+/// The sweeper is done for good.
+fn Desk.close_all(d: Desk) {
+    d.jobs.close()
+    d.flushes.close()
+    d.room.close()
+    d.budget.close()
+}
+
+pub fn Desk.take_troubles(d: Desk) -> Vec<Trouble> { d.troubles.with { mut t => std.mem.take(mut t) } }
+
+/// Call this about once a second. Rollbacks and cleaning also write to the log, but nobody waits for that to be safe, so
+/// while nothing commits, history and memory they're done with would stay. A flush at once would hold up the next commit.
+/// Returns whether there was anything.
+pub fn Desk.tick(d: Desk, s: store.Store) -> bool {
+    if s.wal.is_stopped() || s.wal.log.flushed() >= s.log_end() { return false }
+    d.flushes.nudge()
+    true
+}
+
+/// How many requests aren't answered, or not collected.
+pub fn Desk.open(d: Desk) -> u64 {
+    let places: [std.sync.Mutex<Map<Who, Asked>>] = d.asked.view_linear()
+    let n: u64 = 0
+    for i in 0..places.len() { n += places[i].with { mut m => m.len() } }
+    n
+}
+
+priv fn Desk.place_of(d: Desk, who: Who) -> u64 { std.num.min(who.at, d.asked.len() - 1) }
+
+fn Desk.ticket(d: Desk, who: Who, row_of: Option<u64>) -> Ticket {
+    let number = d.numbers.fetch_add(1, .Relaxed)
+    let places: [std.sync.Mutex<Map<Who, Asked>>] = d.asked.view_linear()
+    places[d.place_of(who)].with { mut m => m.insert(who, Asked { number, answer: .Wait, row_of }) }
+    Ticket { who, number }
+}
+
+/// Collects the answer. Once it isn't `.Wait`, the request is over.
+pub fn Desk.look(d: Desk, who: Who) -> Answer {
+    let places: [std.sync.Mutex<Map<Who, Asked>>] = d.asked.view_linear()
+    places[d.place_of(who)].with { mut m => collect(mut m, who) }
+}
+
+priv fn collect(mut m: Map<Who, Asked>, who: Who) -> Answer {
+    let waits = m.get_view(who) is .Some(a) && a.answer is .Wait
+    if waits { return .Wait }
+    let .Some(a) = m.remove(who) else { return .Go }
+    a.answer
+}
+
+/// Call it when `who` is gone, or doesn't want to wait any longer.
+pub fn Desk.forget(d: Desk, who: Who) {
+    let places: [std.sync.Mutex<Map<Who, Asked>>] = d.asked.view_linear()
+    let was = places[d.place_of(who)].with { mut m => m.remove(who) }
+    if was is .Some(a) && a.row_of is .Some(holder) { d.rows.with { mut m => stop_waiting(mut m, holder, who) } }
+}
+
+priv fn stop_waiting(mut m: Map<u64, Vec<Ticket>>, holder: u64, who: Who) {
+    let .Some(all) = m.remove(holder) else { return }
+    let rest = all.filter { t => t.who != who }
+    if rest.len() > 0 { m.insert(holder, rest) }
+}
+
+fn Desk.answer<B: ?Discard + Bell>(d: Desk, b: B, t: Ticket, move answer: Answer) {
+    let places: [std.sync.Mutex<Map<Who, Asked>>] = d.asked.view_linear()
+    let is_there = places[d.place_of(t.who)].with { mut m => settle(mut m, t, move answer) }
+    if !is_there { return }
+    if t.who == CLEANER { d.budget.nudge() } else { b.ring(t.who) }
+}
+
+priv fn settle(mut m: Map<Who, Asked>, t: Ticket, move answer: Answer) -> bool {
+    let row_of: Option<Option<u64>> = if m.get_view(t.who) is .Some(a) && a.number == t.number { .Some(a.row_of) } else { .None }
+    let .Some(on) = row_of else { return false }
+    m.insert(t.who, Asked { number: t.number, answer, row_of: on })
+    true
+}
+
+fn Desk.go<B: ?Discard + Bell>(d: Desk, b: B, all: [Ticket]) { for t in all { d.answer(b, t, .Go) } }
+
+// ---- asking ----
+
+/// What a session does next.
+pub enum After {
+    /// Try the step again now.
+    Go
+    /// Wait to be rung, then `look`.
+    Wait
+    Not { why: Trouble }
+}
+
+/// Asks for whatever `stop` needs. `t` is the session's own transaction.
+pub fn Desk.ask(d: Desk, s: store.Store, who: Who, mut t: store.Txn, stop: store.Stop) -> After {
+    match stop {
+        .Read { page, from } => {
+            let ticket = d.ticket(who, .None)
+            let is_first = d.pages.with { mut m => join(mut m, page, ticket) }
+            if is_first { d.jobs.put(.Page { page, from, ticket }) }
+        }
+        .Old { at } => d.jobs.put(.Old { at, ticket: d.ticket(who, .None) })
+        .Memory => d.room.put(d.ticket(who, .None))
+        .OverBudget => d.budget.put(d.ticket(who, .None))
+        .LogFull | .Unflushed => d.flushes.put(d.ticket(who, .None))
+        .HistoryFull => {
+            let ticket = d.ticket(who, .None)
+            let is_first = d.spills.with { mut all =>
+                all.push(ticket)
+                all.len() == 1
+            }
+            if is_first { d.jobs.put(.Spill) }
+        }
+        .Wait { txn } => return d.wait_for_row(s, who, mut t, txn)
+        .Again => return .Go
+        .WritesStopped | .Deadlock | .TimedOut | .TooBig | .Damaged { .. } | .HistoryLost { .. } => return .Not { why: .Stopped { stop } }
+    }
+    .Wait
+}
+
+/// Whether `ticket` is the only one that waits for this.
+priv fn join(mut m: Map<u64, Vec<Ticket>>, key: u64, ticket: Ticket) -> bool {
+    let all = m.remove(key) ?? []
+    all.push(ticket)
+    let is_first = all.len() == 1
+    m.insert(key, all)
+    is_first
+}
+
+priv fn Desk.wait_for_row(d: Desk, s: store.Store, who: Who, mut t: store.Txn, holder: u64) -> After {
+    if (try s.wait_for(mut t, holder)) is .Err(stop) { return .Not { why: .Stopped { stop } } }
+    let ticket = d.ticket(who, .Some(holder))
+    let _ = d.rows.with { mut m => join(mut m, holder, ticket) }
+    // It may have ended before it could see that someone waits, and then nobody would ring.
+    if s.wal.is_stopped() {
+        d.forget(who)
+        return .Not { why: .Stopped { stop: .WritesStopped } }
+    }
+    if s.may_go(t) {
+        d.forget(who)
+        return .Go
+    }
+    .Wait
+}
+
+/// Waits until the commit whose record is at `end` is safe. Only then may anyone be told of it, and only if
+/// `is_safe` says so.
+pub fn Desk.ask_flush(d: Desk, s: store.Store, who: Who, end: u64) -> After {
+    if is_safe(s, end) { return .Go }
+    d.flushes.put(d.ticket(who, .None))
+    .Wait
+}
+
+pub fn is_safe(s: store.Store, end: u64) -> bool { s.wal.log.flushed() > end }
+
+/// `store.commit`, and lets those go who waited for one of its rows.
+pub fn Desk.commit<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: store.Worker, mut t: store.Txn) -> Option<u64> fails { store.Stop } {
+    let id = t.id
+    let end = s.commit(mut w, mut t)?
+    d.ended(b, id)
+    end
+}
+
+pub fn Desk.roll_back<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: store.Worker, mut t: store.Txn) fails { store.Stop } {
+    let id = t.id
+    s.roll_back(mut w, mut t)?
+    d.ended(b, id)
+}
+
+pub fn Desk.undo_to<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: store.Worker, mut t: store.Txn, to: Option<row.Past>) fails { store.Stop } {
+    s.undo_to(mut w, mut t, to)?
+    d.ended(b, t.id)
+}
+
+/// Transaction `id` is over, or let go of some rows. Those who still can't go on will ask again.
+priv fn Desk.ended<B: ?Discard + Bell>(d: Desk, b: B, id: u64) {
+    if id == 0 { return }
+    d.go(b, d.rows.with({ mut m => m.remove(id) }) ?? [])
+}
+
+/// Lets go of a snapshot, and of the old versions that were kept only for it.
+pub fn Desk.let_go(d: Desk, s: store.Store, x: store.Snapshot) {
+    s.let_go(x)
+    if x.at <= d.kept_by.load(.SeqCst) { d.budget.nudge() }
+}

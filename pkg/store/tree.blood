@@ -1,0 +1,676 @@
+namespace store
+
+/// A sorted set of keys with their values. The root never changes its number: when it's full, its contents move down.
+@derive(Copy, Eq, Show)
+pub struct Tree { pub id: u32, pub root: u64 }
+
+/// One thread's working space. It keeps its own copies of branches, so finding a leaf takes one lock, on the leaf (R14).
+pub struct Worker {
+    priv uppers: Vec<Upper>
+    priv places: Map<u64, u64>
+    priv most: u64
+    priv hand: u64
+    priv scratch: Vec<u8>
+    priv record: Vec<u8>
+    draft: Draft
+}
+
+/// A copy of a branch. It may be out of date, so what it leads to must be checked.
+priv struct Upper {
+    page: u64
+    bytes: Vec<u8>
+    /// The frame each child was last seen in.
+    hints: Vec<u64>
+    used: bool
+}
+
+/// `uppers` is how many branches it may keep copies of.
+pub fn Worker.new(page_size: u64, uppers: u64) -> Worker requires uppers > 0 {
+    Worker { uppers: [], places: Map.new<u64, u64>(), most: uppers, hand: 0, scratch: Vec.zeroed_u8(page_size), record: [], draft: Draft.new(page_size) }
+}
+
+priv fn Worker.keep(mut w: Worker, page: u64, bytes: [u8], children: u64) -> u64 {
+    let i = w.places.lookup(page) ?? w.room()
+    let upper = Upper { page, bytes: bytes.to_vec(), hints: Vec.filled<u64>(children, NO_PAGE), used: true }
+    if i == w.uppers.len() { w.uppers.push(upper) } else { w.uppers[i] = upper }
+    w.places.insert(page, i)
+    i
+}
+
+/// A place for one more copy.
+priv fn Worker.room(mut w: Worker) -> u64 {
+    if w.uppers.len() < w.most { return w.uppers.len() }
+    loop {
+        let i = w.hand
+        w.hand = (i + 1) % w.uppers.len()
+        if !w.uppers[i].used {
+            let _ = w.places.remove(w.uppers[i].page)
+            return i
+        }
+        w.uppers[i].used = false
+    }
+}
+
+/// Drops a copy known to be out of date.
+priv fn Worker.forget(mut w: Worker, page: u64) {
+    if w.places.remove(page) is .Some(i) {
+        w.uppers[i].page = NO_PAGE
+        w.uppers[i].used = false
+    }
+}
+
+/// Where a page was found, and what led there. `parent` is `NO_PAGE` for the root.
+@derive(Copy)
+pub struct Found { page: u64, frame: u64, parent: u64 }
+
+@derive(Copy)
+pub enum Way {
+    There { found: Found }
+    /// Something didn't match. A copy may be out of date, or the tree changed on the way.
+    Lost
+    /// The tree isn't that tall.
+    TooLow
+}
+
+@derive(Copy)
+priv enum Look {
+    /// Not in this frame.
+    Gone
+    Lost
+    TooLow
+    /// This is the page.
+    Bottom
+    /// A branch above it, copied to this place.
+    Above { upper: u64 }
+}
+
+pub fn level_in(bytes: [u8]) -> u8 { bytes[37] }
+
+/// Whether the frame holds this page of the tree at this level (R14). The fences are left to check. The kind matters too:
+/// the number may since have gone to one of the tree's big values, whose pages have the same id and levels.
+pub fn Body.is_in(b: Body, page: u64, tree: Tree, level: u8) -> bool {
+    let kind = kind_in(b.bytes)
+    b.has_page(page) && std.bytes.load_u32_le(b.bytes, 32) == tree.id && level_in(b.bytes) == level
+        && (if level == 0 { kind is .Some(.Leaf) } else { kind is .Some(.Branch) })
+}
+
+/// `level` is what the page's own level must be, unless this is the root.
+priv fn Worker.look(mut w: Worker, b: Body, page: u64, tree: Tree, target: node.Target, want: u8, level: Option<u8>) -> Look fails { node.Fault } {
+    if !b.has_page(page) { return .Gone }
+    let found = level_in(b.bytes)
+    if !b.is_in(page, tree, level ?? found) { return .Lost }
+    let n = node.Node.open(b.bytes)?
+    if n.is_leaf() != (found == 0) { fail .WrongKind }
+    if !n.covers(target) { return .Lost }
+    if found < want { return .TooLow }
+    if found == want { return .Bottom }
+    .Above { upper: w.keep(page, b.bytes, n.count() + 1) }
+}
+
+@derive(Copy)
+priv enum Step { Down { child: u64, index: u64 }, Lost }
+
+priv fn step_down(copy: [u8], tree: Tree, target: node.Target, level: u8) -> Step fails { node.Fault } {
+    if std.bytes.load_u32_le(copy, 32) != tree.id || level_in(copy) != level { return .Lost }
+    let n = node.Node.open(copy)?
+    if !n.covers(target) { return .Lost }
+    let index = n.toward(target)?
+    .Down { child: n.child(index)?, index }
+}
+
+/// One way down to the page at level `want` that covers `target`. The first try trusts the copies and hints, the second
+/// only the copies, and later ones neither.
+priv fn Store.descend(s: Store, mut w: Worker, tree: Tree, target: node.Target, want: u8, tries: u64) -> Way fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let page = tree.root
+    let parent = NO_PAGE
+    let level: Option<u8> = .None
+    loop {
+        let upper: Option<u64> = .None
+        if tries < 2 { upper = w.places.lookup(page) }
+        if upper is .Some(i) && level_in(w.uppers[i].bytes) <= want { upper = .None }
+        if upper.is_none() {
+            let frame = s.pager.cache.seek(page, NO_PAGE)
+            if frame == NO_PAGE {
+                if tries < 2 { return .Lost }
+                fail .Read { page, from: parent }
+            }
+            let look = frames[frame].body.with { mut b => try w.look(b, page, tree, target, want, level) }
+            match look {
+                .Ok(.Above { upper: i }) => upper = .Some(i)
+                .Ok(.Bottom) => return .There(Found { page, frame, parent })
+                .Ok(.TooLow) => return .TooLow
+                .Ok(.Gone | .Lost) => return .Lost
+                .Err(_) => fail .Damaged { tree: tree.id, page }
+            }
+        }
+        let i = upper ?? 0
+        w.uppers[i].used = true
+        let above = level_in(w.uppers[i].bytes)
+        let at: u64 = 0
+        match try step_down(w.uppers[i].bytes, tree, target, level ?? above) {
+            .Ok(.Down { child, index }) => {
+                parent = page
+                page = child
+                at = index
+            }
+            .Ok(.Lost) => return .Lost
+            .Err(_) => if tries < 2 { return .Lost } else { fail .Damaged { tree: tree.id, page } }
+        }
+        level = .Some(above - 1)
+        if above == want + 1 {
+            let hint = if tries == 0 { w.uppers[i].hints[at] } else { NO_PAGE }
+            let frame = s.pager.cache.seek(page, hint)
+            if frame == NO_PAGE {
+                if tries < 2 { return .Lost }
+                fail .Read { page, from: parent }
+            }
+            w.uppers[i].hints[at] = frame
+            return .There(Found { page, frame, parent })
+        }
+    }
+}
+
+/// How often to try before looking for damage, and before letting other work go first.
+priv const TRIES_BEFORE_CHECK: u64 = 12
+priv const MOST_TRIES: u64 = 40
+
+/// Finds the page at level `want` that covers `target`. The caller locks it, checks it, and calls `lost` if it has
+/// changed since. `.TooLow` comes only for levels above the leaves.
+pub fn Store.find(s: Store, mut w: Worker, tree: Tree, target: node.Target, want: u8, mut tries: u64) -> Way fails { Stop } {
+    loop {
+        let way = s.descend(mut w, tree, target, want, tries)?
+        if !(way is .Lost) { return way }
+        s.lost(tree, target, mut tries)?
+    }
+}
+
+/// Counts a try that led nowhere. Other threads can cause a few, but a damaged tree would cause them forever.
+pub fn Store.lost(s: Store, tree: Tree, target: node.Target, mut tries: u64) fails { Stop } {
+    tries += 1
+    if tries == TRIES_BEFORE_CHECK { s.check_way(tree, target)? }
+    if tries == MOST_TRIES { fail .Again }
+}
+
+/// Follows the way to `target` holding each branch while looking at its child, so nothing can change in between: what
+/// doesn't match then is damage. Stops at the first page that isn't in memory.
+priv fn Store.check_way(s: Store, tree: Tree, target: node.Target) fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let page = tree.root
+    loop {
+        let at = s.pager.cache.seek(page, NO_PAGE)
+        if at == NO_PAGE { return }
+        match (frames[at].body.with { mut b => s.check_link(b, page, tree, target) }) {
+            .Sound { child } => page = child
+            .Unknown => return
+            .Broken => fail .Damaged { tree: tree.id, page }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Link { Sound { child: u64 }, Unknown, Broken }
+
+priv fn Store.check_link(s: Store, a: Body, page: u64, tree: Tree, target: node.Target) -> Link {
+    if !a.has_page(page) { return .Unknown }
+    let level = level_in(a.bytes)
+    if page != tree.root && !a.is_in(page, tree, level) { return .Unknown }
+    if level == 0 { return .Unknown }
+    let child = match try step_down(a.bytes, tree, target, level) {
+        .Ok(.Down { child, .. }) => child
+        .Ok(.Lost) => return if page == tree.root { .Broken } else { .Unknown }
+        .Err(_) => return .Broken
+    }
+    let at = s.pager.cache.seek(child, NO_PAGE)
+    if at == NO_PAGE { return .Unknown }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    frames[at].body.with { mut b =>
+        if !b.has_page(child) { Link.Unknown }
+        else if b.is_in(child, tree, level - 1) && covers(b.bytes, target) { Link.Sound { child } }
+        else { Link.Broken }
+    }
+}
+
+priv fn covers(bytes: [u8], target: node.Target) -> bool {
+    match try node.Node.open(bytes) { .Ok(n) => n.covers(target), .Err(_) => false }
+}
+
+// Making a tree
+
+/// A new, empty tree.
+pub fn Store.create_tree(s: Store, id: u32) -> Tree fails { Stop } {
+    s.ready()?
+    let new = s.reserve()?
+    let bytes: Vec<u8> = Vec.zeroed_u8(s.page_size())
+    label_page(mut bytes, .Leaf, id, 0)
+    match try node.init_leaf(mut bytes, [], .None) { .Ok(_) => (), .Err(_) => assert false }
+    let _ = s.record_new(new, bytes, s.log_end(), .Add { page: new.page, image: Image.of(bytes) })
+    Tree { id, root: new.page }
+}
+
+// One row
+
+@derive(Copy)
+pub enum Got {
+    Missing
+    /// The value is in the caller's buffer.
+    Here
+    Elsewhere { len: u64, page: u64 }
+}
+
+@derive(Copy)
+priv enum Read { Lost, Missing, Here, Elsewhere { len: u64, page: u64 } }
+
+/// Looks a key up. `into` gets the value if it's stored with the key.
+pub fn Store.get(s: Store, mut w: Worker, tree: Tree, key: [u8], mut into: Vec<u8>) -> Got fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let tries: u64 = 0
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        match (frames[at.frame].body.with { mut b => try read_value(b, at.page, tree, key, mut into) }) {
+            .Ok(.Lost) => s.lost(tree, .At(key), mut tries)?
+            .Ok(read) => {
+                s.pager.cache.touch(at.frame)
+                return match read { .Here => .Here, .Elsewhere { len, page } => .Elsewhere { len, page }, .Missing | .Lost => .Missing }
+            }
+            .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
+        }
+    }
+}
+
+priv fn read_value(b: Body, page: u64, tree: Tree, key: [u8], mut into: Vec<u8>) -> Read fails { node.Fault } {
+    if !b.is_in(page, tree, 0) { return .Lost }
+    let n = node.Node.open(b.bytes)?
+    match n.find(key)? {
+        .Outside => .Lost
+        .Before(_) => .Missing
+        .At(i) => match n.value(i)? {
+            .Elsewhere { len, page: first } => .Elsewhere { len, page: first }
+            .Here(bytes) => {
+                into.clear()
+                into.push_bytes(bytes)
+                .Here
+            }
+        }
+    }
+}
+
+/// Adds a key. False if it's there already.
+pub fn Store.insert(s: Store, mut w: Worker, tree: Tree, key: [u8], value: node.Value) -> bool fails { Stop } {
+    s.put(mut w, tree, key, value, true)?
+}
+
+/// Gives a key a new value. False if it isn't there.
+pub fn Store.replace(s: Store, mut w: Worker, tree: Tree, key: [u8], value: node.Value) -> bool fails { Stop } {
+    s.put(mut w, tree, key, value, false)?
+}
+
+@derive(Copy)
+priv enum Put {
+    Done
+    Lost
+    /// The key is there and shouldn't be, or the other way round.
+    No
+    TooBig
+    /// No clean page may be changed now.
+    Crowded
+    /// The page had no room when its last change was at `lsn`.
+    Full { lsn: u64 }
+}
+
+priv fn Store.put(s: Store, mut w: Worker, tree: Tree, key: [u8], value: node.Value, new: bool) -> bool fails { Stop } {
+    s.ready()?
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let tries: u64 = 0
+    let splits: u64 = 0
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        match (frames[at.frame].body.with { mut b => try s.put_in(mut b, at.page, tree, key, value, new, mut w.scratch, mut w.record) }) {
+            .Ok(.Done) => {
+                s.pager.cache.touch(at.frame)
+                return true
+            }
+            .Ok(.No) => return false
+            .Ok(.TooBig) => fail .TooBig
+            .Ok(.Crowded) => fail .Memory
+            .Ok(.Lost) => s.lost(tree, .At(key), mut tries)?
+            .Ok(.Full { lsn }) => {
+                s.split(mut w, tree, key, 0, .Some(value), lsn)?
+                tries = 0
+                splits += 1
+                if splits == MOST_TRIES { fail .Again }
+            }
+            .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
+        }
+    }
+}
+
+priv fn Store.put_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], value: node.Value, new: bool, mut scratch: Vec<u8>, mut record: Vec<u8>) -> Put
+    fails { node.Fault } {
+    if !b.is_in(page, tree, 0) { return .Lost }
+    if !b.is_changed() && s.pager.cache.is_crowded() { return .Crowded }
+    let how = if new { node.insert(mut b.bytes, mut scratch, key, value)? } else { node.replace(mut b.bytes, mut scratch, key, value)? }
+    match how {
+        .Done => {
+            let end = s.log_end()
+            s.pager.cache.will_change(mut b, end)
+            b.lsn = s.record(.Put { tree: tree.id, page, is_new: new, key, value }, mut record)
+            .Done
+        }
+        .Full => .Full { lsn: b.lsn }
+        .TooBig => .TooBig
+        .Exists | .Missing => .No
+        .Outside => .Lost
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Removed {
+    Missing
+    Done
+    /// Done, and it left the page so empty that `Store.tidy` should be called for this key some time.
+    Sparse
+}
+
+@derive(Copy)
+priv enum Take { Lost, Crowded, Took { how: Removed } }
+
+pub fn Store.remove(s: Store, mut w: Worker, tree: Tree, key: [u8]) -> Removed fails { Stop } {
+    s.ready()?
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let tries: u64 = 0
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        match (frames[at.frame].body.with { mut b => try s.remove_in(mut b, at.page, tree, key, mut w.record) }) {
+            .Ok(.Took { how }) => {
+                s.pager.cache.touch(at.frame)
+                return how
+            }
+            .Ok(.Lost) => s.lost(tree, .At(key), mut tries)?
+            .Ok(.Crowded) => fail .Memory
+            .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
+        }
+    }
+}
+
+priv fn Store.remove_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], mut record: Vec<u8>) -> Take fails { node.Fault } {
+    if !b.is_in(page, tree, 0) { return .Lost }
+    if !b.is_changed() && s.pager.cache.is_crowded() { return .Crowded }
+    match node.remove(mut b.bytes, key)? {
+        .Done => {
+            let end = s.log_end()
+            s.pager.cache.will_change(mut b, end)
+            b.lsn = s.record(.Remove { tree: tree.id, page, key }, mut record)
+            .Took(if page != tree.root && is_sparse(node.Node.open(b.bytes)?, b.bytes.len()) { .Sparse } else { .Done })
+        }
+        .Outside => .Lost
+        _ => .Took(.Missing)
+    }
+}
+
+/// Bytes in use, fences included.
+priv fn in_use(n: node.Node, page_size: u64) -> u64 { page_size - node.NODE_HEAD - n.room() }
+
+priv fn is_sparse(n: node.Node, page_size: u64) -> bool { n.count() == 0 || in_use(n, page_size) < (page_size - node.NODE_HEAD) / 4 }
+
+// Splitting
+
+@derive(Copy)
+priv enum Split {
+    Done
+    /// This isn't the parent.
+    Lost
+    /// The page isn't what it was when it had no room.
+    Changed
+    NeedChild { page: u64 }
+    /// The parent has no room for one more child.
+    ParentFull { lsn: u64 }
+}
+
+/// Splits the page at `level` that covers `key`, so that `key` fits. Does nothing if the page has changed since `lsn`.
+/// A leaf gets `value`; a branch gets none.
+pub fn Store.split(s: Store, mut w: Worker, tree: Tree, key: [u8], level: u8, value: Option<node.Value>, lsn: u64) fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let tries: u64 = 0
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(key), level + 1, mut tries)? else {
+            s.grow(mut w, tree, level)?
+            return
+        }
+        let new = s.reserve()?
+        let separator: Vec<u8> = []
+        let how = frames[at.frame].body.with { mut a => try s.split_child(mut a, at.page, tree, key, level, value, lsn, new, mut separator) }
+        if !(how is .Ok(.Done)) { s.give_back(new) }
+        match how {
+            .Ok(.Lost) => s.lost(tree, .At(key), mut tries)?
+            .Ok(.Done | .Changed) => {
+                w.forget(at.page)
+                return
+            }
+            .Ok(.NeedChild { page }) => fail .Read { page, from: at.page }
+            .Ok(.ParentFull { lsn: above }) => {
+                s.split(mut w, tree, separator, level + 1, .None, above)?
+                return
+            }
+            .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
+        }
+    }
+}
+
+/// Runs with the parent `a` locked.
+priv fn Store.split_child(
+    s: Store, mut a: Body, page: u64, tree: Tree, key: [u8], level: u8, value: Option<node.Value>, lsn: u64, new: NewPage, mut separator: Vec<u8>
+) -> Split fails { node.Fault } {
+    if !a.is_in(page, tree, level + 1) { return .Lost }
+    let child = match step_down(a.bytes, tree, .At(key), level + 1)? { .Down { child, .. } => child, .Lost => return .Lost }
+    let at = s.pager.cache.seek(child, NO_PAGE)
+    if at == NO_PAGE { return .NeedChild { page: child } }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let how = frames[at].body.with { mut b => try s.split_both(mut a, page, mut b, child, tree, key, level, value, lsn, new, mut separator) }
+    how?
+}
+
+/// Runs with the parent `a` and the child `b` locked.
+priv fn Store.split_both(
+    s: Store, mut a: Body, page: u64, mut b: Body, child: u64, tree: Tree, key: [u8], level: u8, value: Option<node.Value>, lsn: u64, new: NewPage, mut separator: Vec<u8>
+) -> Split fails { node.Fault } {
+    if !b.has_page(child) { return .NeedChild { page: child } }
+    if !b.is_in(child, tree, level) { fail .WrongKind }
+    if b.lsn != lsn { return .Changed }
+    let left = b.bytes.clone()
+    let right: Vec<u8> = Vec.zeroed_u8(left.len())
+    let scratch: Vec<u8> = Vec.zeroed_u8(left.len())
+    let how = match value {
+        .Some(v) => node.split_leaf(mut left, mut right, mut scratch, key, v)?
+        .None => node.split_branch(mut left, mut right, mut scratch, key)?
+    }
+    match how { .Done => (), .Exists => return .Changed, _ => fail .BadSizes }
+    label_page(mut right, if level == 0 { .Leaf } else { .Branch }, tree.id, level)
+    separator = node.Node.open(right)?.lower().to_vec()
+    match node.insert_child(mut a.bytes, mut scratch, separator, new.page)? {
+        .Done => ()
+        .Full => return .ParentFull { lsn: a.lsn }
+        _ => fail .BadFences
+    }
+    let end = s.log_end()
+    s.pager.cache.will_change(mut a, end)
+    s.pager.cache.will_change(mut b, end)
+    b.bytes = left
+    let at = s.record_new(new, right, end, .Split { parent: page, left: child, right: new.page, image: Image.of(right) })
+    a.lsn = at
+    b.lsn = at
+    .Done
+}
+
+/// Moves the root's contents into a new page below it, if the root is still at `level`.
+pub fn Store.grow(s: Store, mut w: Worker, tree: Tree, level: u8) fails { Stop } {
+    let new = s.reserve()?
+    let at = s.pager.cache.seek(tree.root, NO_PAGE)
+    if at == NO_PAGE {
+        s.give_back(new)
+        fail .Read { page: tree.root, from: NO_PAGE }
+    }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let grew = frames[at].body.with { mut b => try s.grow_root(mut b, tree, level, new) }
+    if !(grew is .Ok(true)) { s.give_back(new) }
+    if grew is .Err(_) { fail .Damaged { tree: tree.id, page: tree.root } }
+    w.forget(tree.root)
+}
+
+priv fn Store.grow_root(s: Store, mut b: Body, tree: Tree, level: u8, new: NewPage) -> bool fails { node.Fault } {
+    if !b.is_in(tree.root, tree, level) { return false }
+    let moved = b.bytes.clone()
+    node.init_branch(mut b.bytes, [], .None, new.page)?
+    label_page(mut b.bytes, .Branch, tree.id, level + 1)
+    let end = s.log_end()
+    s.pager.cache.will_change(mut b, end)
+    b.lsn = s.record_new(new, moved, end, .Grow { root: tree.root, below: new.page, image: Image.of(moved) })
+    true
+}
+
+// Merging
+
+@derive(Copy)
+priv enum Merge {
+    Done
+    /// It isn't sparse any more, or it fits with neither neighbour.
+    Nothing
+    Changed
+    NeedChild { page: u64 }
+}
+
+/// Merges the page that covers `key` with a neighbour if it's nearly empty, then the branches above it in the same way.
+/// It may stop to read a neighbour; what it had done by then stays.
+pub fn Store.tidy(s: Store, mut w: Worker, tree: Tree, key: [u8]) fails { Stop } {
+    s.ready()?
+    if s.pager.cache.is_crowded() { fail .Memory }
+    let level: u8 = 0
+    while s.merge_at(mut w, tree, key, level)? { level += 1 }
+    s.shrink(mut w, tree)?
+}
+
+/// Returns false once `level` is the root's.
+priv fn Store.merge_at(s: Store, mut w: Worker, tree: Tree, key: [u8], level: u8) -> bool fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let tries: u64 = 0
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(key), level + 1, mut tries)? else { return false }
+        match (frames[at.frame].body.with { mut a => try s.merge_child(mut a, at.page, tree, key, level) }) {
+            .Ok(.Done) => {
+                w.forget(at.page)
+                return true
+            }
+            .Ok(.Nothing) => return true
+            .Ok(.Changed) => s.lost(tree, .At(key), mut tries)?
+            .Ok(.NeedChild { page }) => fail .Read { page, from: at.page }
+            .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
+        }
+    }
+}
+
+/// Runs with the parent `a` locked.
+priv fn Store.merge_child(s: Store, mut a: Body, page: u64, tree: Tree, key: [u8], level: u8) -> Merge fails { node.Fault } {
+    if !a.is_in(page, tree, level + 1) { return .Changed }
+    let i = match step_down(a.bytes, tree, .At(key), level + 1)? { .Down { index, .. } => index, .Lost => return .Changed }
+    let last = node.Node.open(a.bytes)?.count()
+    if i < last {
+        let how = s.merge_pair(mut a, tree, level, i, true)?
+        if !(how is .Nothing) { return how }
+    }
+    if i > 0 { s.merge_pair(mut a, tree, level, i - 1, false)? } else { .Nothing }
+}
+
+/// Merges children `i` and `i + 1` if the one we came for is sparse.
+priv fn Store.merge_pair(s: Store, mut a: Body, tree: Tree, level: u8, i: u64, for_left: bool) -> Merge fails { node.Fault } {
+    let n = node.Node.open(a.bytes)?
+    let left = n.child(i)?
+    let right = n.child(i + 1)?
+    let left_at = s.pager.cache.seek(left, NO_PAGE)
+    if left_at == NO_PAGE { return .NeedChild { page: left } }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let how = frames[left_at].body.with { mut l => try s.merge_left(mut a, mut l, left, right, tree, level, for_left) }
+    how?
+}
+
+/// Runs with the parent `a` and the left child locked.
+priv fn Store.merge_left(s: Store, mut a: Body, mut l: Body, left: u64, right: u64, tree: Tree, level: u8, for_left: bool) -> Merge
+    fails { node.Fault } {
+    if !l.has_page(left) { return .NeedChild { page: left } }
+    let at = s.pager.cache.seek(right, NO_PAGE)
+    if at == NO_PAGE { return .NeedChild { page: right } }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let how = frames[at].body.with { mut r => try s.merge_all(mut a, mut l, mut r, left, right, tree, level, for_left) }
+    how?
+}
+
+/// Runs with the parent `a` and both children locked.
+priv fn Store.merge_all(s: Store, mut a: Body, mut l: Body, mut r: Body, left: u64, right: u64, tree: Tree, level: u8, for_left: bool) -> Merge
+    fails { node.Fault } {
+    if !r.has_page(right) { return .NeedChild { page: right } }
+    if !l.is_in(left, tree, level) || !r.is_in(right, tree, level) { fail .WrongKind }
+    let size = l.bytes.len()
+    let ln = node.Node.open(l.bytes)?
+    let rn = node.Node.open(r.bytes)?
+    let count = if for_left { ln.count() } else { rn.count() }
+    if !is_sparse(if for_left { ln } else { rn }, size) { return .Nothing }
+    // Leave some room, or the next insert would split it again. An empty page is worth it anyway.
+    if count > 0 && in_use(ln, size) + in_use(rn, size) > (size - node.NODE_HEAD) / 4 * 3 { return .Nothing }
+    let separator = rn.lower().to_vec()
+    let both = l.bytes.clone()
+    let scratch: Vec<u8> = Vec.zeroed_u8(size)
+    if !node.merge(mut both, r.bytes, mut scratch)? { return .Nothing }
+    if !(node.remove(mut a.bytes, separator)? is .Done) { fail .BadFences }
+    let end = s.log_end()
+    s.pager.cache.will_change(mut a, end)
+    s.pager.cache.will_change(mut l, end)
+    let lsn = s.record(.Merge { parent: a.page, left, right, image: Image.of(r.bytes) }, mut scratch)
+    a.lsn = lsn
+    l.lsn = lsn
+    l.bytes = both
+    s.pager.cache.free_page(mut r, lsn, end)
+    .Done
+}
+
+/// While the root has only one child, takes that child's contents into the root.
+pub fn Store.shrink(s: Store, mut w: Worker, tree: Tree) fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    loop {
+        let at = s.pager.cache.seek(tree.root, NO_PAGE)
+        if at == NO_PAGE { fail .Read { page: tree.root, from: NO_PAGE } }
+        match (frames[at].body.with { mut a => try s.shrink_root(mut a, tree) }) {
+            .Ok(.Done) => w.forget(tree.root)
+            .Ok(.Nothing) => return
+            .Ok(.Changed) => fail .Again
+            .Ok(.NeedChild { page }) => fail .Read { page, from: tree.root }
+            .Err(_) => fail .Damaged { tree: tree.id, page: tree.root }
+        }
+    }
+}
+
+priv fn Store.shrink_root(s: Store, mut a: Body, tree: Tree) -> Merge fails { node.Fault } {
+    if !a.has_page(tree.root) { return .Changed }
+    let n = node.Node.open(a.bytes)?
+    if n.is_leaf() || n.count() > 0 { return .Nothing }
+    let child = n.child(0)?
+    let at = s.pager.cache.seek(child, NO_PAGE)
+    if at == NO_PAGE { return .NeedChild { page: child } }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let how = frames[at].body.with { mut b => try s.take_in(mut a, mut b, child, tree) }
+    how?
+}
+
+/// Runs with the root `a` and its only child `b` locked.
+priv fn Store.take_in(s: Store, mut a: Body, mut b: Body, child: u64, tree: Tree) -> Merge fails { node.Fault } {
+    if !b.has_page(child) { return .NeedChild { page: child } }
+    if !b.is_in(child, tree, level_in(a.bytes) - 1) { fail .WrongKind }
+    let n = node.Node.open(b.bytes)?
+    if n.lower().len() > 0 || !n.upper().is_none() { fail .BadFences }
+    let end = s.log_end()
+    s.pager.cache.will_change(mut a, end)
+    let scratch: Vec<u8> = []
+    let lsn = s.record(.Shrink { root: tree.root, below: child, image: Image.of(b.bytes) }, mut scratch)
+    a.bytes.copy_from_slice(0, b.bytes, 0, b.bytes.len())
+    a.lsn = lsn
+    s.pager.cache.free_page(mut b, lsn, end)
+    .Done
+}

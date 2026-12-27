@@ -1,0 +1,208 @@
+namespace backupbench
+
+priv const PAGE: u64 = 8192
+priv const TREE: u32 = 1
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let a = std.os.args()
+    let memory: Option<u64> = if a.len() == 4 { try std.num.parse_u64(a[2]) } else { .None }
+    let rows: Option<u64> = if a.len() == 4 { try std.num.parse_u64(a[3]) } else { .None }
+    if memory is .Some(mb) && rows is .Some(n) && n > 0 {
+        let job = Job { path: a[1].clone(), frames: std.num.max(store.MIN_FRAMES, (mb << 20) / PAGE), rows: n }
+        let report: Option<str> = .None
+        provide { std.tasks.PoolTasks } {
+            report = match a[0] {
+                "make" => try job.make()
+                "copy" => try job.back_up(false)
+                "busy" => try job.back_up(true)
+                "open" => try job.open()
+                _ => .None
+            }
+        }
+        std.sys.Stdio.write_out("${report ?? "failed"}\n")?
+        return if report.is_some() { 0 } else { 1 }
+    }
+    std.sys.Stdio.write_out("usage: backupbench make|copy|busy|open PATH MEMORY_MB ROWS\n")?
+    1
+}
+
+priv struct Job { priv path: str, priv frames: u64, priv rows: u64 }
+
+priv fn key_of(i: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    key.push_u64_be(std.hash.mix64(i))
+    key
+}
+
+priv fn seconds(from: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - from).to_f64() / 1e9 }
+
+/// The most memory this process has used so far, in KB. Only Linux says.
+priv fn most_memory() -> u64 needs { std.sys.Fs } {
+    let got: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    for line in (got ?? "").lines() {
+        if !line.starts_with("VmHWM:") { continue }
+        let n: Option<u64> = try std.num.parse_u64(line[6..line.len() - 3].trim())
+        return n ?? 0
+    }
+    0
+}
+
+priv fn settle(s: store.Store, mut pw: store.PageWriter, stop: store.Stop) needs { std.sys.Fs } fails { store.Error, store.Stop } {
+    match stop {
+        .Read { page, from } => if s.fetch(page, from)? is .Some(.Memory) { let _ = s.write_some(mut pw, std.u64.MAX)? }
+        .Memory => { let _ = s.write_some(mut pw, std.u64.MAX)? }
+        .LogFull => s.flush()?
+        .Again => ()
+        _ => fail stop
+    }
+}
+
+/// Rows of 1,000 bytes in random order.
+priv fn Job.make(j: Job) -> str needs { std.sys.Fs } fails { store.Error, store.Stop } {
+    let writer: Option<store.PageWriter> = .None
+    let s = store.create_store(j.path, store.NewFile { page_size: PAGE, database: 1 }, j.frames, 1)?.take(mut writer)
+    defer s.close()
+    let .Some(given) = writer else { fail .Again }
+    let pw = given
+    let t = s.create_tree(TREE)?
+    let w = store.Worker.new(PAGE, 256)
+    let r = std.rand.seeded(1)
+    for i in 0..j.rows {
+        let value: Vec<u8> = []
+        for _ in 0..125 { value.push_u64_le(r.next()) }
+        let key = key_of(i)
+        loop { match try s.insert(mut w, t, key, .Here(value)) { .Ok(_) => break, .Err(stop) => settle(s, mut pw, stop)? } }
+        if i % 100_000 == 99_999 { s.checkpoint(mut pw)? }
+    }
+    s.checkpoint(mut pw)?
+    "made ${s.pages() * PAGE >> 20} MB of pages"
+}
+
+/// Backs up to a file beside it. When `busy`, another thread changes random rows all the while.
+priv fn Job.back_up(j: Job, busy: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { store.Error, store.Stop } {
+    let writer: Option<store.PageWriter> = .None
+    let s = store.open_store(j.path, j.frames, 2)?.take(mut writer)
+    defer s.close()
+    let .Some(given) = writer else { fail .Again }
+    let pw = given
+    s.checkpoint(mut pw)?
+    let quiet = if busy { change_for(s, mut pw, j.rows, 5_000_000_000)? } else { 0 }
+    let before = most_memory()
+    let taken = s.memory_used()
+    let b = s.begin_backup(mut pw)?
+    let asked = s.memory_used() - taken
+    let hand_over = std.sync.Mutex.new<Option<store.PageWriter>>(.Some(pw))
+    let copying = std.sync.Atomic.new<u64>(1)
+    let to = "${j.path}.backup"
+    let jobs: Vec<u64> = if busy { [0, 1] } else { [0] }
+    let done = std.tasks.par_map_dynamic(jobs, 1, { job =>
+        if job == 0 {
+            let got: Option<Copied> = try copy_all(s, b.clone(), to)
+            copying.store(0, .Release)
+            got ?? Copied { bytes: 0, took: 0.0, reading: 0.0, flushing: 0.0, rate: 0 }
+        } else {
+            let rate: Option<u64> = .None
+            if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(x) {
+                let mine = x
+                rate = try change_while(s, mut mine, j.rows, copying)
+            }
+            Copied { bytes: 0, took: 0.0, reading: 0.0, flushing: 0.0, rate: rate ?? 0 }
+        }
+    })
+    let _ = std.sync.Mutex.into_inner(move hand_over)
+    if done[0].bytes == 0 { fail .Again }
+    let out = "backup ${done[0].bytes >> 20} MB in ${done[0].took} s, ${(done[0].bytes.to_f64() / 1048576.0 / done[0].took).to_u64()} MB/s, ${done[0].reading} s to read and check, ${done[0].flushing} s to flush"
+    out.push(", ${most_memory() - before} KB more memory, ${asked >> 10} KB asked for")
+    if busy { out.push("; changes a second ${done[1].rate} during it, $quiet before it") }
+    out
+}
+
+@derive(Copy)
+priv struct Copied { bytes: u64, took: f64, reading: f64, flushing: f64, rate: u64 }
+
+priv fn copy_all(s: store.Store, move b: store.Backup, to: str) -> Copied needs { std.sys.Fs, std.sys.Clock } fails { store.Error } {
+    let mine = b
+    let start = std.sys.Clock.now()
+    let f = store.create_backup_file(to)?
+    let reading: u64 = 0
+    let copied: Option<u64> = try copy_parts(s, mut mine, mut f, mut reading)
+    let .Some(bytes) = copied else {
+        f.give_up()
+        s.end_backup(mine.id)
+        fail .BackupStopped
+    }
+    let flush = std.sys.Clock.now()
+    f.finish()?
+    Copied { bytes, took: seconds(start), reading: reading.to_f64() / 1e9, flushing: seconds(flush), rate: 0 }
+}
+
+priv fn copy_parts(s: store.Store, mut b: store.Backup, mut f: store.BackupFile, mut reading: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { store.Error } {
+    let out = std.bytes.Bytes.new()
+    let bytes: u64 = 0
+    loop {
+        let start = std.sys.Clock.now()
+        let more = s.backup_some(mut b, mut out)?
+        reading += std.sys.Clock.now() - start
+        if !more { break }
+        f.add(out)?
+        bytes += out.len()
+    }
+    bytes
+}
+
+priv fn change_one(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, i: u64, n: u64) needs { std.sys.Fs } fails { store.Error, store.Stop } {
+    let key = key_of(i)
+    let value = Vec.filled<u8>(1000, (n % 251).to_u8())
+    loop { match try s.replace(mut w, store.Tree { id: TREE, root: 0 }, key, .Here(value)) { .Ok(_) => break, .Err(stop) => settle(s, mut pw, stop)? } }
+    if n % 100 == 99 { s.flush()? }
+    if n % 20_000 == 19_999 { s.checkpoint(mut pw)? }
+}
+
+/// How many changes a second go in, flushed for every hundred, for so many nanoseconds.
+priv fn change_for(s: store.Store, mut pw: store.PageWriter, rows: u64, nanos: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { store.Error, store.Stop } {
+    let w = store.Worker.new(PAGE, 256)
+    let r = std.rand.seeded(4)
+    let start = std.sys.Clock.now()
+    let n: u64 = 0
+    while std.sys.Clock.now() - start < nanos {
+        change_one(s, mut w, mut pw, r.below(rows), n)?
+        n += 1
+    }
+    (n.to_f64() / seconds(start)).to_u64()
+}
+
+priv fn change_while(s: store.Store, mut pw: store.PageWriter, rows: u64, copying: std.sync.Atomic<u64>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { store.Error, store.Stop } {
+    let w = store.Worker.new(PAGE, 256)
+    let r = std.rand.seeded(5)
+    let start = std.sys.Clock.now()
+    let n: u64 = 0
+    while copying.load(.Acquire) > 0 {
+        change_one(s, mut w, mut pw, r.below(rows), n)?
+        n += 1
+    }
+    (n.to_f64() / seconds(start)).to_u64()
+}
+
+/// Opens a backup and reads every row.
+priv fn Job.open(j: Job) -> str needs { std.sys.Fs, std.sys.Clock } fails { store.Error, store.Stop } {
+    let start = std.sys.Clock.now()
+    let writer: Option<store.PageWriter> = .None
+    let s = store.open_store(j.path, j.frames, 3)?.take(mut writer)
+    defer s.close()
+    let .Some(given) = writer else { fail .Again }
+    let pw = given
+    let opened = seconds(start)
+    let w = store.Worker.new(PAGE, 256)
+    let range = store.Range.new([], .None, .Up)
+    let rows = store.Rows.new()
+    let seen: u64 = 0
+    loop {
+        match try s.scan(mut w, store.Tree { id: TREE, root: 0 }, mut range, mut rows, 1000) {
+            .Ok(false) => break
+            .Ok(true) => seen += rows.len()
+            .Err(stop) => settle(s, mut pw, stop)?
+        }
+    }
+    if seen != j.rows { return "WRONG: $seen rows" }
+    "opened in $opened s, all $seen rows there"
+}

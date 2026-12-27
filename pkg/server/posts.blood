@@ -1,0 +1,127 @@
+/// How threads reach an event loop, and which loop gets a new connection.
+namespace server
+
+@derive(Copy)
+pub enum Mail {
+    /// What a parked connection waits for may have happened.
+    Wake { id: ConnId }
+    Adopt { fd: i32, is_extra: bool }
+}
+
+/// Every thread shares it.
+pub struct Posts {
+    priv boxes: Vec<std.sync.Mutex<Box>>
+    /// How many connections each loop has, those on their way included.
+    priv counts: Vec<std.sync.Atomic<u64>>
+    priv most: u64
+}
+
+priv linear struct Box { priv mail: Vec<Mail>, priv stop: bool, priv waker: Option<std.sys.Waker> }
+
+pub struct Collected { pub items: Vec<Mail>, pub stop: bool }
+
+/// Beyond the limit, this many are still let in, to be told that there are too many.
+pub const EXTRA: u64 = 64
+
+/// For `loops` loops that together serve at most `most` connections.
+pub fn Posts.new(loops: u64, most: u64) -> Posts requires loops > 0 {
+    let boxes = Vec.new_linear<std.sync.Mutex<Box>>()
+    let counts: Vec<std.sync.Atomic<u64>> = Vec.new_linear<std.sync.Atomic<u64>>()
+    for _ in 0..loops {
+        boxes.push_linear(std.sync.Mutex.new<Box>(Box { mail: [], stop: false, waker: .None }))
+        counts.push_linear(std.sync.Atomic.new<u64>(0))
+    }
+    Posts { boxes: move boxes, counts: move counts, most }
+}
+
+/// Call it once every loop has ended.
+pub fn Posts.free(move p: Posts) {
+    let Posts { boxes, counts, most: _ } = move p
+    std.Vec.drain_with(move counts) { move _ => () }
+    std.Vec.drain_with(move boxes) { move m =>
+        let Box { mail: _, stop: _, waker } = std.sync.Mutex.into_inner(move m)
+        if move waker is .Some(w) { std.sys.Waker.release(move w) }
+    }
+}
+
+pub fn Posts.loops(p: Posts) -> u64 { p.boxes.len() }
+
+/// How many connections there are.
+pub fn Posts.open(p: Posts) -> u64 {
+    let counts: [std.sync.Atomic<u64>] = p.counts.view_linear()
+    let all: u64 = 0
+    for i in 0..counts.len() { all += counts[i].load(.Acquire) }
+    all
+}
+
+/// Tells a parked connection's loop to go on with it. Any thread may call it, but not while holding a lock. `at` is the
+/// loop.
+pub fn Posts.wake(p: Posts, at: u64, id: ConnId) { p.send(at, .Wake { id }) }
+
+pub fn Posts.send(p: Posts, at: u64, m: Mail) {
+    let boxes: [std.sync.Mutex<Box>] = p.boxes.view_linear()
+    // Whoever put in the first one has woken the loop already.
+    let waker = boxes[at].with { mut b =>
+        b.mail.push(m)
+        if b.mail.len() == 1 { b.shared_waker() } else { Option<std.sys.Waker>.None }
+    }
+    ring(move waker)
+}
+
+/// Ends every loop after its next turn.
+pub fn Posts.stop(p: Posts) {
+    let boxes: [std.sync.Mutex<Box>] = p.boxes.view_linear()
+    for i in 0..boxes.len() {
+        let waker = boxes[i].with { mut b =>
+            b.stop = true
+            b.shared_waker()
+        }
+        ring(move waker)
+    }
+}
+
+priv fn Box.shared_waker(b: Box) -> Option<std.sys.Waker> { if b.waker is .Some(w) { .Some(w.share()) } else { .None } }
+
+/// The waker mustn't be used while a lock is held.
+priv fn ring(move waker: Option<std.sys.Waker>) {
+    if move waker is .Some(w) {
+        w.wake()
+        std.sys.Waker.release(move w)
+    }
+}
+
+/// Loop `at` is ready for its mail, and `waker` wakes it.
+pub fn Posts.listen(p: Posts, at: u64, move waker: std.sys.Waker) {
+    let boxes: [std.sync.Mutex<Box>] = p.boxes.view_linear()
+    // Mail from before is found without being woken: a loop looks before it first waits.
+    let old = boxes[at].with { mut b => std.mem.replace(mut b.waker, .Some(move waker)) }
+    if move old is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+pub fn Posts.collect(p: Posts, at: u64) -> Collected {
+    let boxes: [std.sync.Mutex<Box>] = p.boxes.view_linear()
+    boxes[at].with { mut b => Collected { items: std.mem.take(mut b.mail), stop: b.stop } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Where { Loop { at: u64, is_extra: bool }, Nowhere }
+
+/// Picks the loop with the fewest connections for a new one. Only the loop that accepts them calls this.
+pub fn Posts.place(p: Posts) -> Where {
+    let counts: [std.sync.Atomic<u64>] = p.counts.view_linear()
+    let (all, at, least) = (0u64, 0u64, std.u64.MAX)
+    for i in 0..counts.len() {
+        let n = counts[i].load(.Acquire)
+        all += n
+        if n < least { least = n; at = i }
+    }
+    if all >= p.most + EXTRA { return .Nowhere }
+    let _ = counts[at].fetch_add(1, .AcqRel)
+    .Loop { at, is_extra: all >= p.most }
+}
+
+pub fn Posts.left(p: Posts, at: u64, gone: u64) {
+    if gone == 0 { return }
+    let counts: [std.sync.Atomic<u64>] = p.counts.view_linear()
+    let _ = counts[at].fetch_sub(gone, .AcqRel)
+}

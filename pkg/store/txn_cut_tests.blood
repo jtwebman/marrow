@@ -1,0 +1,278 @@
+namespace store
+
+// Threads run transactions beside each other until the power goes. Each has rows of its own, and they
+// share accounts that money moves between, so the total must never change.
+
+priv const TELLERS: u64 = 3
+priv const TELLER_KEYS: u64 = 50
+priv const ACCOUNTS: u64 = 6
+priv const MONEY: u64 = 1000
+
+/// Counts a teller's commits.
+priv fn count_key(me: u64) -> u64 { 1000 + me }
+priv fn account_key(a: u64) -> u64 { 2000 + a }
+/// Whoever holds this may read the account and change it.
+priv fn guard_key(a: u64) -> u64 { 3000 + a }
+
+priv struct Changed { priv key: u64, priv cell: Option<Cell> }
+
+/// What one teller asked to commit, in order, where the log has it, and how many of those it was told are safe.
+priv struct Book { priv commits: Vec<Vec<Changed>>, priv ends: Vec<u64>, priv safe: u64 }
+
+priv struct Own { priv cell: Cell, priv places: Vec<Outside> }
+
+priv struct Teller {
+    priv t: Tree
+    priv w: Worker
+    priv x: Txn
+    priv r: std.rand.Rng
+    priv rows: Map<u64, Own>
+    priv cleaner: Cleaner
+    priv waits: u64
+}
+
+/// One teller's whole job. Returns whether it got to the end.
+priv fn teller_works(s: Store, t: Tree, seed: u64, me: u64, most: u64, writing: std.sync.Atomic<u64>, mut book: Book) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let l = Teller {
+        t, w: Worker.new(4096, 6), x: Txn.new(), r: std.rand.seeded(std.hash.mix64(seed ^ (me << 40)))
+        rows: Map.new<u64, Own>(), cleaner: Cleaner.new(), waits: 0
+    }
+    let finished: Option<()> = try l.work(s, me, most, writing, mut book)
+    finished.is_some()
+}
+
+/// Without the writer thread, memory would never get free again.
+priv fn Teller.wait(mut l: Teller, s: Store, stop: Stop, writing: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    if writing.load(.Acquire) == 0 { fail stop }
+    if stop is .Old { at } { s.fetch_old(mut l.w, at)? } else { wait_out(s, stop, mut l.waits)? }
+}
+
+/// Changes a row, or says that someone else holds it.
+priv fn Teller.set(mut l: Teller, s: Store, key: u64, what: Write, writing: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let bytes = story_key(key)
+    loop {
+        match try s.write(mut l.w, mut l.x, l.t, bytes, what, .None) {
+            .Ok(how) => {
+                assert how is .Done
+                return true
+            }
+            .Err(.Wait { txn }) => {
+                assert txn != l.x.id
+                return false
+            }
+            .Err(stop) => l.wait(s, stop, writing)?
+        }
+    }
+}
+
+priv fn Teller.undo(mut l: Teller, s: Store, to: Option<row.Past>, writing: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    while (try s.undo_to(mut l.w, mut l.x, to)) is .Err(stop) { l.wait(s, stop, writing)? }
+}
+
+priv fn Teller.undo_all(mut l: Teller, s: Store, writing: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    while (try s.roll_back(mut l.w, mut l.x)) is .Err(stop) { l.wait(s, stop, writing)? }
+}
+
+priv fn Teller.store_value(mut l: Teller, s: Store, b: Big, writing: std.sync.Atomic<u64>) -> Outside needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let bytes = value_bytes(b.seed, b.len)
+    let v = loop { match try s.begin_value(b.len) { .Ok(v) => break v, .Err(stop) => l.wait(s, stop, writing)? } }
+    loop { match try s.save(mut l.w, mut l.x, l.t, mut v, bytes) { .Ok(o) => return o, .Err(stop) => l.wait(s, stop, writing)? } }
+}
+
+/// Changes one of its own rows, which nobody else ever holds.
+priv fn Teller.change_own(mut l: Teller, s: Store, me: u64, mut now: Map<u64, Own>, mut noted: Vec<Changed>, writing: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let key = l.r.below(TELLER_KEYS) * TELLERS + me
+    let was = now.get_cloned(key)
+    if was.is_some() && l.r.below(3) == 0 {
+        assert l.set(s, key, .Delete, writing)?
+        let _ = now.remove(key)
+        noted.push(Changed { key, cell: .None })
+        return
+    }
+    let big: Vec<Big> = []
+    let places: Vec<Outside> = []
+    if was is .Some(o) && o.places.len() > 0 && l.r.below(2) == 0 {
+        big.push(o.cell.big[0])
+        places.push(o.places[0])
+    }
+    if l.r.below(4) == 0 {
+        let b = Big { seed: l.r.next(), len: l.r.below(9000) }
+        places.push(l.store_value(s, b, writing)?)
+        big.push(b)
+    }
+    let cell = Cell { seed: l.r.next(), len: l.r.below(500), big }
+    let body = row_bytes(cell, places)
+    assert l.set(s, key, if was.is_some() { .Update { body } } else { .Insert { body } }, writing)?
+    noted.push(Changed { key, cell: .Some(cell.clone()) })
+    now.insert(key, Own { cell, places })
+}
+
+priv fn Teller.balance(mut l: Teller, s: Store, a: u64, writing: std.sync.Atomic<u64>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let into: Vec<u8> = []
+    let key = story_key(account_key(a))
+    loop { match try s.get(mut l.w, l.t, key, mut into) { .Ok(there) => { assert there is .Here; break }, .Err(stop) => l.wait(s, stop, writing)? } }
+    number_in(into)
+}
+
+priv fn number_body(n: u64) -> Vec<u8> { row_bytes(Cell { seed: n, len: 16, big: [] }, []) }
+
+/// The number a row of `number_body` holds.
+priv fn number_in(body: [u8]) -> u64 {
+    let settled: Vec<u8> = []
+    assert (try row.push_with_change(body, .None, mut settled)).is_ok()
+    std.bytes.load_u64_le(settled, 2)
+}
+
+/// Moves money between two accounts, or says that someone else holds one of them.
+priv fn Teller.move_money(mut l: Teller, s: Store, writing: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let from = l.r.below(ACCOUNTS)
+    let to = (from + 1 + l.r.below(ACCOUNTS - 1)) % ACCOUNTS
+    for a in [from, to] { if !l.set(s, guard_key(a), .Update { body: number_body(l.r.next()) }, writing)? { return false } }
+    let had = l.balance(s, from, writing)?
+    let more = l.r.below(had + 1)
+    let other = l.balance(s, to, writing)?
+    assert l.set(s, account_key(from), .Update { body: number_body(had - more) }, writing)?
+    if l.r.below(8) == 0 { let _ = try std.tasks.sleep(std.time.nanos(50_000)) }
+    assert l.set(s, account_key(to), .Update { body: number_body(other + more) }, writing)?
+    true
+}
+
+/// Runs `most` transactions, or as many as it can until the power goes.
+priv fn Teller.work(mut l: Teller, s: Store, me: u64, most: u64, writing: std.sync.Atomic<u64>, mut book: Book) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    for n in 0..most {
+        let now = l.rows.clone()
+        let noted: Vec<Changed> = []
+        for _ in 0..l.r.below(5) { l.change_own(s, me, mut now, mut noted, writing)? }
+        if l.r.below(4) == 0 {
+            let mark = l.x.last
+            let extra = now.clone()
+            let dropped: Vec<Changed> = []
+            for _ in 0..1 + l.r.below(3) { l.change_own(s, me, mut extra, mut dropped, writing)? }
+            l.undo(s, mark, writing)?
+        }
+        let free = l.r.below(2) == 0 || l.move_money(s, writing)?
+        if !free || l.r.below(6) == 0 { l.undo_all(s, writing)? } else {
+            assert l.set(s, count_key(me), .Update { body: number_body(book.commits.len() + 1) }, writing)?
+            // Noted first: the commit may reach the disk even if we never hear that it did.
+            book.commits.push(noted)
+            let end = loop { match try s.commit(mut l.w, mut l.x) { .Ok(end) => break end, .Err(stop) => l.wait(s, stop, writing)? } }
+            book.ends.push(end ?? 0)
+            l.rows = now
+        }
+        if l.r.below(12) == 0 { s.flush()? }
+        while book.safe < book.ends.len() && book.ends[book.safe] < s.wal.log.flushed() { book.safe += 1 }
+        if n % 8 == me {
+            while (try s.clean(mut l.w, mut l.cleaner)) is .Err(stop) { l.wait(s, stop, writing)? }
+            s.drop_history()
+        }
+        if l.r.below(60) == 0 { let _ = s.history.spill()? }
+    }
+    s.retire(mut l.w)
+}
+
+priv fn open_accounts(t: Tree) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    let w = Worker.new(4096, 4)
+    let x = Txn.new()
+    for a in 0..ACCOUNTS {
+        let _ = do_write(s, mut pw, mut w, mut x, t, account_key(a), .Insert { body: number_body(MONEY) })?
+        let _ = do_write(s, mut pw, mut w, mut x, t, guard_key(a), .Insert { body: number_body(0) })?
+    }
+    for me in 0..TELLERS { let _ = do_write(s, mut pw, mut w, mut x, t, count_key(me), .Insert { body: number_body(0) })? }
+    let _ = s.commit(mut w, mut x)?
+    s.flush()?
+}
+
+priv fn work_together(t: Tree, seed: u64, most: u64) -> Vec<Book> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+    defer s.close()
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let working = std.sync.Atomic.new<u64>(TELLERS)
+    let writing = std.sync.Atomic.new<u64>(1)
+    let jobs: Vec<u64> = [TELLERS]
+    for job in 0..TELLERS { jobs.push(job) }
+    let all_of_them = crew.Crew.new(jobs.len())
+    let done = std.tasks.for_n_bounded(jobs.len(), jobs.len(), { turn =>
+        all_of_them.gather()
+        let job = jobs[turn]
+        let book = Book { commits: [], ends: [], safe: 0 }
+        if job == TELLERS {
+            if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                let mine = given
+                let _ = try busy_writer(s, mut mine, working)
+                writing.store(0, .Release)
+            }
+        } else {
+            let finished = teller_works(s, t, seed, job, most, writing, mut book)
+            assert finished || most == std.u64.MAX
+            let _ = working.fetch_sub(1, .AcqRel)
+        }
+        book
+    })
+    let _ = std.sync.Mutex.into_inner(move hand_over)
+    if most < std.u64.MAX { s.flush()? }
+    let out: Vec<Book> = []
+    for n in 1..done.len() { out.push(done[n].clone()) }
+    out
+}
+
+/// Opens what's left and checks it. `all` says that every commit must be there.
+priv fn check_books(t: Tree, books: Vec<Book>, all: bool) needs { std.sys.Fs } fails { Error, Stop } { check_books_at(TREE_PATH, t, books, all)? }
+
+priv fn check_books_at(path: str, t: Tree, books: Vec<Book>, all: bool) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(path, MIN_FRAMES, 9)?
+    defer s.close()
+    let w = Worker.new(4096, 4)
+    let rows = Map.new<u64, Cell>()
+    let money: u64 = 0
+    for a in 0..ACCOUNTS {
+        for key in [account_key(a), guard_key(a)] {
+            let n = number_in(do_get(s, mut w, mut pw, t, story_key(key))? ?? [])
+            if key == account_key(a) { money += n }
+            rows.insert(key, Cell { seed: n, len: 16, big: [] })
+        }
+    }
+    assert money == ACCOUNTS * MONEY
+    for me in 0..TELLERS {
+        let count = number_in(do_get(s, mut w, mut pw, t, story_key(count_key(me)))? ?? [])
+        rows.insert(count_key(me), Cell { seed: count, len: 16, big: [] })
+        let commits = if me < books.len() { books[me].commits.len() } else { 0 }
+        assert count <= commits && (me >= books.len() || count >= books[me].safe) && (!all || count == commits)
+        for n in 0..count {
+            for c in books[me].commits[n] {
+                if c.cell is .Some(cell) { rows.insert(c.key, cell.clone()) } else { let _ = rows.remove(c.key) }
+            }
+        }
+    }
+    let look = look_at(s, mut pw, t, rows)?
+    assert look.wrong == .None
+    assert look.markers == 0 && look.pages == s.pages() && s.txns.all().is_empty()
+}
+
+test "transactions on several threads each keep all their changes or none" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        open_accounts(t)?
+        check_books(t, work_together(t, seed, 150)?, true)?
+    }
+}
+
+priv fn transact_until_cut(seed: u64, at: u64) needs { std.sys.Fs, std.tasks.Tasks, faultdisk.Control } fails { Error, Stop } {
+    let t = first_tree(4096)?
+    open_accounts(t)?
+    faultdisk.Control.arm(if seed % 4 == 3 { .Kill } else { .CutBefore }, at, seed)
+    // Without any, the power went while it was still opening.
+    let books = (try work_together(t, seed, std.u64.MAX)).ok() ?? []
+    if seed % 4 == 3 { faultdisk.Control.kill() } else { faultdisk.Control.power_off(seed) }
+    faultdisk.Control.disarm()
+    check_books(t, books, false)?
+}
+
+test "the power goes out while threads run transactions, and each is there whole or not at all" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..6 {
+        let kind = r.next()
+        provide { faultdisk.Disk, std.sys.SimFs, std.tasks.PoolTasks } { transact_until_cut(kind, 1 + r.below(4000))? }
+    }
+}

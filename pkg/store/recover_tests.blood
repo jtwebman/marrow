@@ -1,0 +1,519 @@
+namespace store
+
+priv const NEW_FILE: NewFile = NewFile { page_size: 4096, database: 99 }
+
+priv fn put_rows(s: Store, mut pw: PageWriter, t: Tree, from: u64, to: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let w = Worker.new(4096, 4)
+    for i in from..to { assert do_insert(s, mut w, mut pw, t, crash_key(i), .Here(value_bytes(i, 100)))? }
+}
+
+priv fn count_rows(s: Store, mut pw: PageWriter, t: Tree) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    let rows = all_pairs(s, mut Worker.new(4096, 4), mut pw, t, .Up)?
+    for i in 0..rows.len() { assert is_there(rows, crash_key(i)) }
+    rows.len()
+}
+
+test "a new database never takes over a log with changes in it, but a crash halfway can be repeated" {
+    provide { std.sys.MemFs } {
+        let OpenLog { log, writer: _, replay: _ } = create_log(log_path(TREE_PATH), 5, 5)?
+        log.close()
+        create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?.store_only().close()
+        assert (try { create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?.store_only().close() }) is .Err(.AlreadyExists)
+
+        add_tree()?
+        std.sys.Fs.remove(TREE_PATH)?
+        assert (try { create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?.store_only().close() }) is .Err(.LogWithoutDatabase)
+    }
+}
+
+priv fn add_tree() needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: _ } = open_store(TREE_PATH, MIN_FRAMES, 2)?
+    defer s.close()
+    let _ = s.create_tree(7)?
+    s.flush()?
+}
+
+test "a database without its log, or with another's, won't open" {
+    provide { std.sys.MemFs } {
+        create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?.store_only().close()
+        create_store("b.db", NewFile { database: 98, ..NEW_FILE }, MIN_FRAMES, 1)?.store_only().close()
+        std.sys.Fs.write(log_path(TREE_PATH), std.sys.Fs.read(log_path("b.db"))?)?
+        assert (try { open_store(TREE_PATH, MIN_FRAMES, 1)?.store_only().close() }) is .Err(.LogMissing)
+        std.sys.Fs.remove(log_path(TREE_PATH))?
+        assert (try { open_store(TREE_PATH, MIN_FRAMES, 1)?.store_only().close() }) is .Err(.LogMissing)
+    }
+}
+
+test "after a failed flush every change is refused, reading goes on, and reopening shows what was safe" {
+    // The first operation is the log's write, the second its flush.
+    for at in [1u64, 2] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let t = failed_flush(at)?
+            faultdisk.Control.power_off(3)
+
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 2)?
+            defer s.close()
+            assert count_rows(s, mut pw, t)? >= 30
+            put_rows(s, mut pw, t, 100, 110)?
+            s.flush()?
+        }
+    }
+}
+
+priv fn failed_flush(at: u64) -> Tree needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+    defer s.close()
+    let t = s.create_tree(7)?
+    put_rows(s, mut pw, t, 0, 30)?
+    s.flush()?
+    put_rows(s, mut pw, t, 30, 40)?
+    faultdisk.Control.arm(.Error, at, 1)
+    assert (try s.flush()) is .Err(.Io { .. })
+    faultdisk.Control.disarm()
+
+    let w = Worker.new(4096, 4)
+    let stops: Vec<Stop> = []
+    stops.push((try s.insert(mut w, t, crash_key(50), .Here([]))).err() ?? .Again)
+    stops.push((try s.replace(mut w, t, crash_key(1), .Here([]))).err() ?? .Again)
+    stops.push((try s.remove(mut w, t, crash_key(1))).err() ?? .Again)
+    stops.push((try s.tidy(mut w, t, crash_key(1))).err() ?? .Again)
+    stops.push((try s.create_tree(8)).err() ?? .Again)
+    stops.push((try s.begin_value(9000)).err() ?? .Again)
+    for stop in stops { assert stop is .WritesStopped }
+    assert (try s.flush()) is .Err(.WritesStopped)
+    assert (try s.checkpoint(mut pw)) is .Err(.WritesStopped)
+    // Changed pages may still make room for others. No checkpoint will ever point to them.
+    let _ = s.write_some(mut pw, 100)?
+    assert count_rows(s, mut pw, t)? == 40
+    t
+}
+
+/// The file keeps the name it was opened with.
+priv fn data_file() -> Vec<str> { ["app.db", "app.db-new"] }
+
+/// Where in the trace the first header write is.
+priv fn first_header(ops: [faultdisk.Op]) -> u64 {
+    for i in 0..ops.len() { if data_file().contains(ops[i].path) && ops[i].what is .Write && (ops[i].at == HEADER_AT[0] || ops[i].at == HEADER_AT[1]) { return i } }
+    ops.len()
+}
+
+test "a checkpoint points to pages only after the log, history and the pages themselves are safe" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+        defer s.close()
+        let t = s.create_tree(7)?
+        put_rows(s, mut pw, t, 0, 100)?
+        let w = Worker.new(4096, 4)
+        let x = Txn.new()
+        assert s.write(mut w, mut x, t, b"open", .Insert { body: NO_ROW }, .None)? is .Done
+        faultdisk.Control.trace(true)
+        // Written long before the checkpoint, and nothing has to be flushed for that.
+        assert s.write_some(mut pw, 1)? == 1
+        for op in faultdisk.Control.ops() { assert data_file().contains(op.path) }
+        s.checkpoint(mut pw)?
+        let ops = faultdisk.Control.ops()
+        let header = first_header(ops)
+        assert header < ops.len()
+        let files: Vec<Vec<str>> = [["app.db-wal"], ["app.db-history-1"], data_file()]
+        for names in files {
+            let last: Option<bool> = .None
+            for op in ops[..header] { if names.contains(op.path) && (op.what is .Write || op.what is .Flush) { last = .Some(op.what is .Flush) } }
+            assert last == .Some(true)
+        }
+        assert s.wal.log.flushed() > pw.top_lsn() && s.history.safe.load(.Acquire) > pw.top_lsn()
+    }
+}
+
+test "a record that doesn't fit the page it names is reported, and so is one that makes no sense" {
+    let wrong: [Redo; 7] = [
+        .Put { tree: 8, page: 0, is_new: true, key: b"k", value: .Here(b"v") }
+        .Put { tree: 7, page: 0, is_new: false, key: b"k", value: .Here(b"v") }
+        .Put { tree: 7, page: 0, is_new: true, key: crash_key(3), value: .Here(b"v") }
+        .Remove { tree: 7, page: 0, key: b"k" }
+        .Remove { tree: 7, page: 900, key: b"k" }
+        .Free { page: 900 }
+        .Free { page: 1 << 40 }
+    ]
+    for x in wrong {
+        let bytes: Vec<u8> = []
+        x.push_to(mut bytes)
+        assert reopened_with(bytes)? is .ReplayFailed { .. }
+    }
+    let nonsense: Vec<Vec<u8>> = [[0], b"nonsense that is long enough to be a record".to_vec(), [9, 1, 0, 0, 0, 0, 0, 0, 0]]
+    for bytes in nonsense { assert reopened_with(bytes)? is .LogDamaged { .. } }
+}
+
+priv fn small_store_with(record: [u8]) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+    defer s.close()
+    let t = s.create_tree(7)?
+    put_rows(s, mut pw, t, 0, 5)?
+    let _ = s.wal.log.append(record)
+    s.flush()?
+}
+
+/// What opening says after a small tree's log ends with this record.
+priv fn reopened_with(record: [u8]) -> Error fails { Error, Stop } {
+    provide { std.sys.MemFs } {
+        small_store_with(record)?
+        match try { open_store(TREE_PATH, MIN_FRAMES, 2)?.store_only().close() } { .Err(e) => e, .Ok(_) => .AlreadyExists }
+    }
+}
+
+test "opening again and again, without a checkpoint, always gives the same tree" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        for round in 0u64..6 {
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, round.to_u32())?
+            defer s.close()
+            assert count_rows(s, mut pw, t)? == round * 700
+            assert walk(s, mut pw, t)?.pages.len() == s.pages()
+            put_rows(s, mut pw, t, round * 700, round * 700 + 700)?
+            s.flush()?
+        }
+    }
+}
+
+test "the log stays small as long as checkpoints happen" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 5)?
+        defer s.close()
+        let w = Worker.new(4096, 4)
+        put_rows(s, mut pw, t, 0, 200)?
+        for i in 0u64..60_000 {
+            assert do_replace(s, mut w, mut pw, t, crash_key(i % 200), .Here(value_bytes(i, 500)))?
+            if i % 2000 == 0 { save(s, mut pw)? }
+        }
+        assert std.sys.Fs.read(log_path(TREE_PATH))?.len() <= 8 * REGION
+    }
+}
+
+priv fn OpenStore.store_only(move o: OpenStore) -> Store {
+    let writer: Option<PageWriter> = .None
+    o.take(mut writer)
+}
+
+test "the list of used pages is saved only once the log is safe up to when it was copied" {
+    provide { std.sys.MemFs } {
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+        defer s.close()
+        for i in 0u32..3 {
+            let _ = s.create_tree(i)?
+            let Saved { header, pages, txns: _ } = s.begin_checkpoint(pw.header())?
+            let from = header.replay_from
+            assert from == s.wal.log.end() && s.wal.log.flushed() == from && pages.used() == i.to_u64() + 1
+        }
+    }
+}
+
+test "a checkpoint that fails lets go of no log, however much is written after it" {
+    let at: u64 = 1
+    // The last header write and its flush come after the point where the new checkpoint already counts.
+    while failed_checkpoint(at)? { at += 1 }
+    assert at > 10
+}
+
+/// Returns false if the checkpoint has fewer than `at` operations.
+priv fn failed_checkpoint(at: u64) -> bool fails { Error, Stop } {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let t = first_tree(4096)?
+        let failed = fill_after_failure(t, at)?
+        faultdisk.Control.power_off(at)
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 2)?
+        defer s.close()
+        assert count_rows(s, mut pw, t)? == 40
+        failed
+    }
+}
+
+priv fn fill_after_failure(t: Tree, at: u64) -> bool needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 2)?
+    defer s.close()
+    put_rows(s, mut pw, t, 0, 40)?
+    let w = Worker.new(4096, 4)
+    // More than a region, so there's one to let go of.
+    for i in 0u64..2000 { assert do_replace(s, mut w, mut pw, t, crash_key(i % 40), .Here(value_bytes(i, 600)))? }
+    s.flush()?
+    faultdisk.Control.arm(.Error, at, at)
+    let failed = (try s.checkpoint(mut pw)).is_err()
+    faultdisk.Control.disarm()
+    // About 3 MB of log, all on pages that stay in memory.
+    for i in 0u64..3500 {
+        let stopped = try s.replace(mut w, t, crash_key(i % 40), .Here(value_bytes(i, 600)))
+        if stopped is .Err(.WritesStopped) { break }
+        if i % 500 == 0 && (try s.flush()).is_err() { break }
+    }
+    let _ = try s.flush()
+    failed
+}
+
+/// Each page in memory, and its last change.
+priv fn lsns(s: Store) -> Map<u64, u64> {
+    let out = Map.new<u64, u64>()
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    for at in 0..frames.len() {
+        let (page, lsn) = frames[at].body.with { mut b => (b.page, b.lsn) }
+        if page != NO_PAGE && !is_map_page(page) { out.insert(page, lsn) }
+    }
+    out
+}
+
+test "replay leaves every page with the LSN it had" {
+    provide { std.sys.MemFs } {
+        let was = pages_before_closing()?
+        let OpenStore { store: s, writer: _ } = open_store(TREE_PATH, MIN_FRAMES, 2)?
+        defer s.close()
+        let now = lsns(s)
+        assert was.len() > 5 && now.len() == was.len()
+        for page in was.keys_view() { assert was.lookup(page) == now.lookup(page) }
+    }
+}
+
+priv fn pages_before_closing() -> Map<u64, u64> needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+    defer s.close()
+    let t = s.create_tree(7)?
+    put_rows(s, mut pw, t, 0, 150)?
+    s.flush()?
+    lsns(s)
+}
+
+// ---- threads and a power cut ----
+
+/// What one client did: change `n` set key `keys[n]` to `versions[n]`, or took it out if that's 0.
+priv struct Deeds { keys: Vec<u64>, versions: Vec<u64>, safe: u64 }
+
+priv const CUT_KEYS: u64 = 300
+priv const CUT_CLIENTS: u64 = 3
+
+priv fn cut_key(client: u64, i: u64) -> Vec<u8> { shared_key(i * CUT_CLIENTS + client) }
+
+/// Without the writer thread, memory would never get free again.
+priv fn wait_for_writer(s: Store, stop: Stop, writing: std.sync.Atomic<u64>, mut waits: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    if writing.load(.Acquire) == 0 { fail stop }
+    wait_out(s, stop, mut waits)?
+}
+
+/// Works until the power goes. Every client has its own keys, side by side with the others'.
+priv fn cut_client(s: Store, t: Tree, seed: u64, me: u64, writing: std.sync.Atomic<u64>, mut d: Deeds) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(seed ^ (me << 40)))
+    let w = Worker.new(s.page_size(), 6)
+    let there: Vec<u64> = Vec.filled<u64>(CUT_KEYS, 0)
+    let waits: u64 = 0
+    let fast = seed % 2 == 1
+    for step in 1u64..=100_000 {
+        let i = r.below(CUT_KEYS)
+        let key = cut_key(me, i)
+        let version = if there[i] > 0 && r.below(100) < (if step / 400 % 2 == 0 { 30 } else { 80 }) { 0 } else { step }
+        // Noted first: the change may reach the disk even if we never hear that it did.
+        d.keys.push(i)
+        d.versions.push(version)
+        if version == 0 {
+            loop { match try s.remove(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+            if step % 4 == 0 { loop { match try s.tidy(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } } }
+        } else if there[i] == 0 {
+            loop { match try s.insert(mut w, t, key, .Here(shared_value(i, version))) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+        } else {
+            loop { match try s.replace(mut w, t, key, .Here(shared_value(i, version))) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+        }
+        there[i] = version
+        // Fills the log fast, so its regions are let go and used again.
+        if fast && step % 3 == 0 {
+            let bytes = value_bytes(step, 20_000)
+            let v = loop { match try s.begin_value(bytes.len()) { .Ok(v) => break v, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+            let x = Txn.new()
+            let o = loop { match try s.save(mut w, mut x, t, mut v, bytes) { .Ok(o) => break o, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+            let _ = s.commit(mut w, mut x)?
+            let f = o.freeing()
+            loop { match try s.free(mut f) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+        }
+        if r.below(25) == 0 {
+            s.flush()?
+            d.safe = step
+        }
+    }
+}
+
+/// Whether what's there is this client's rows after some change at or past the last one it was told is safe.
+priv fn deeds_hold(d: Deeds, found: Map<Vec<u8>, Vec<u8>>, me: u64) -> bool {
+    let now: Vec<u64> = Vec.filled<u64>(CUT_KEYS, 0)
+    let seen: Vec<u64> = []
+    for i in 0..CUT_KEYS { seen.push(if found.lookup(cut_key(me, i)) is .Some(v) { std.bytes.load_u64_le(v, 8) } else { 0 }) }
+    let differ: u64 = 0
+    for v in seen { if v != 0 { differ += 1 } }
+    if d.safe == 0 && differ == 0 { return true }
+    for n in 0..d.keys.len() {
+        let i = d.keys[n]
+        let was = now[i] == seen[i]
+        now[i] = d.versions[n]
+        let is = now[i] == seen[i]
+        if was && !is { differ += 1 } else if !was && is { differ -= 1 }
+        if differ == 0 && n + 1 >= d.safe { return true }
+    }
+    false
+}
+
+priv fn cut_while_working(seed: u64, at: u64) needs { std.sys.Fs, std.tasks.Tasks, faultdisk.Control } fails { Error, Stop } {
+    let t = first_tree(4096)?
+    faultdisk.Control.arm(if seed % 4 == 3 { .Kill } else { .CutBefore }, at, seed)
+    // Without any, the power went while it was still opening.
+    let deeds = (try work_until_cut(t, seed)).ok() ?? []
+    while deeds.len() < CUT_CLIENTS { deeds.push(Deeds { keys: [], versions: [], safe: 0 }) }
+    if seed % 4 == 3 { faultdisk.Control.kill() } else { faultdisk.Control.power_off(seed) }
+    faultdisk.Control.disarm()
+
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 9)?
+    defer s.close()
+    let rows = all_pairs(s, mut Worker.new(4096, 4), mut pw, t, .Up)?
+    let found = Map.new<Vec<u8>, Vec<u8>>()
+    for row in rows { found.insert(row.key.clone(), row.value.clone()) }
+    for me in 0..CUT_CLIENTS { assert deeds_hold(deeds[me], found, me) }
+    let pages = audit_rows(s, mut pw, t, rows)?.pages.len()
+    // Each client may have been halfway through a big value.
+    assert s.pages() >= pages && s.pages() <= pages + (if seed % 2 == 1 { CUT_CLIENTS * 6 } else { 0 })
+}
+
+priv fn work_until_cut(t: Tree, seed: u64) -> Vec<Deeds> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+    defer s.close()
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let working = std.sync.Atomic.new<u64>(CUT_CLIENTS)
+    let writing = std.sync.Atomic.new<u64>(1)
+    let jobs: Vec<u64> = [CUT_CLIENTS]
+    for job in 0..CUT_CLIENTS { jobs.push(job) }
+    let all_of_them = crew.Crew.new(jobs.len())
+    let done = std.tasks.for_n_bounded(jobs.len(), jobs.len(), { turn =>
+        all_of_them.gather()
+        let job = jobs[turn]
+        let d = Deeds { keys: [], versions: [], safe: 0 }
+        if job == CUT_CLIENTS {
+            if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                let mine = given
+                let _ = try busy_writer(s, mut mine, working)
+                writing.store(0, .Release)
+            }
+        } else {
+            let stopped: Option<()> = try cut_client(s, t, seed, job, writing, mut d)
+            assert stopped.is_none()
+            let _ = working.fetch_sub(1, .AcqRel)
+        }
+        d
+    })
+    let _ = std.sync.Mutex.into_inner(move hand_over)
+    let out: Vec<Deeds> = []
+    for n in 1..done.len() { out.push(done[n].clone()) }
+    out
+}
+
+/// One checkpoint after another, so that most changes happen during one.
+priv fn busy_writer(s: Store, mut pw: PageWriter, working: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { Error } {
+    while working.load(.Acquire) > 0 {
+        match try s.checkpoint(mut pw) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        match try s.write_some(mut pw, 20) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+    }
+}
+
+test "the power goes out while threads change a tree and checkpoints run, and every safe change is there" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..6 {
+        let kind = r.next()
+        provide { faultdisk.Disk, std.sys.SimFs, std.tasks.PoolTasks } { cut_while_working(kind, 1 + r.below(if kind % 2 == 1 { 9000 } else { 3000 }))? }
+    }
+}
+
+/// Cuts the log again and again while others change pages, and checks what a checkpoint starting there would find.
+priv fn cutter(s: Store, mut pw: PageWriter, working: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } fails { Error } {
+    let fine = true
+    while working.load(.Acquire) > 0 {
+        let _ = s.wal.log.cut()
+        if !marks_hold(s) { fine = false }
+        match try s.write_some(mut pw, std.u64.MAX) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+    }
+    fine
+}
+
+test "a checkpoint that starts at any moment finds every page changed before it marked as changed" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, 4 * MIN_FRAMES, 1)?
+        defer s.close()
+        let t = s.create_tree(7)?
+        let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+        let working = std.sync.Atomic.new<u64>(2)
+        let all_of_them = crew.Crew.new(3)
+        let done = std.tasks.for_n_bounded(3, 3, { turn =>
+            all_of_them.gather()
+            let job = (turn + 2) % 3
+            if job == 2 {
+                let .Some(given) = hand_over.with({ mut o => std.mem.take(mut o) }) else { return false }
+                let mine = given
+                return (try cutter(s, mut mine, working)) is .Ok(true)
+            }
+            let got: Option<()> = try churn(s, t, seed, job)
+            let _ = working.fetch_sub(1, .AcqRel)
+            got.is_some()
+        })
+        let _ = std.sync.Mutex.into_inner(move hand_over)
+        for ok in done { assert ok }
+    }
+}
+
+priv fn churn(s: Store, t: Tree, seed: u64, me: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(seed ^ (me << 40)))
+    let w = Worker.new(s.page_size(), 8)
+    let waits: u64 = 0
+    for i in 0u64..30_000 {
+        let key = cut_key(me, r.below(1500))
+        if r.below(3) == 0 {
+            loop { match try s.remove(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } }
+            loop { match try s.tidy(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } }
+        } else { loop { match try s.insert(mut w, t, key, .Here(shared_value(i, i))) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } } }
+    }
+}
+
+/// Every list of used pages holds only pages whose record is already safe.
+priv fn list_checker(s: Store, mut pw: PageWriter, working: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } fails { Error } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let fine = true
+    while working.load(.Acquire) > 0 {
+        let Saved { header, pages, txns: _ } = s.begin_checkpoint(pw.header())?
+        let from = header.replay_from
+        let safe = s.wal.log.flushed()
+        for at in 0..frames.len() {
+            // Nothing changes these pages after the record that adds them.
+            let lost = frames[at].body.with { mut b => b.state is .Ready && !is_map_page(b.page) && (if pages.has(b.page) { b.lsn >= safe } else { b.lsn < from }) }
+            if lost { fine = false }
+        }
+        match try s.write_some(mut pw, std.u64.MAX) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+    }
+    fine
+}
+
+priv fn add_trees(s: Store, count: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let waits: u64 = 0
+    for i in 0..count { loop { match try s.create_tree(i.to_u32()) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } } }
+}
+
+test "a page counts as used from the very moment its record enters the log" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, 4 * MIN_FRAMES, 1)?
+        defer s.close()
+        let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+        let working = std.sync.Atomic.new<u64>(2)
+        let all_of_them = crew.Crew.new(3)
+        let done = std.tasks.for_n_bounded(3, 3, { turn =>
+            all_of_them.gather()
+            let job = (turn + 2) % 3
+            if job == 2 {
+                let .Some(given) = hand_over.with({ mut o => std.mem.take(mut o) }) else { return false }
+                let mine = given
+                return (try list_checker(s, mut mine, working)) is .Ok(true)
+            }
+            let got: Option<()> = try add_trees(s, 20_000)
+            let _ = working.fetch_sub(1, .AcqRel)
+            got.is_some()
+        })
+        let _ = std.sync.Mutex.into_inner(move hand_over)
+        for ok in done { assert ok }
+    }
+}

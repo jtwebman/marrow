@@ -55,7 +55,8 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Another file, even a test beside it, can't call a `priv` method or a method of a `priv` type. The error only says there's no such method.
 - `str.push_byte` traps on bytes of 128 or more. Build a `Vec<u8>` and convert it.
 - `blood test` runs a `(seed, mut t: std.Tape)` test only 8 times, in the slow VM. Add a `verify.property` with many trials, which runs natively.
-- `std.tasks.par_map` hands each thread a fixed chunk of the jobs, so jobs that wait for each other can hang on a machine with fewer cores. Use `par_map_dynamic(jobs, 1, ..)`.
+- `std.tasks.par_map` and `par_map_dynamic` never run more jobs at once than there are CPUs, even if all of them wait. Jobs that wait for each other, and threads that stay, need `for_n_bounded(n, n) { i => .. }`, which goes up to 64 (`spikes/threads`). To check: `scripts/linux.sh taskset -c 0 ..`.
+- Even then, a thread beyond the number of CPUs doesn't **start** until one that runs waits, so busy ones can keep it out for ever. Call `crew.Crew.gather` first in each. After that the operating system shares the CPUs out fairly.
 - `priv fn T.f` is visible only in its own file, but a plain `priv fn` is visible in the whole namespace.
 - A view returned from a function counts as borrowing every argument. Take the slice again before changing the page.
 - An interpolated string passed straight into a call inside `fail ..` is refused with a misleading `BorrowedReturn`. Bind it with `let` first.
@@ -64,6 +65,23 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Helpers share one scratch folder. Give each its own uniquely named folder there, and delete only that one.
 - Don't run two `blood build`s in one workspace at the same time.
 - `Map` and `Set` can be slowed down by hostile keys. Use `std.SecureMap` for anything a client controls.
+- Keep `.with { .. }` blocks one line long and do the work in a function: `x.with { mut b => try s.work(mut b, ..) }`. Nesting two while changing an outer variable fails with `block_expand`.
+- `try` wraps one failure type. For several, give the result a type: `let x: Option<T> = try f()`.
+- `region`, `move` and `test` are keywords, also in patterns. A pattern can't bind `mut`.
+- `x is .A | .B` doesn't look inside an `Option`. Write `.Some(.A | .B)`.
+- Type and function names are unique in the whole namespace, test files included, even when `priv`.
+- `errdefer x.close()` conflicts with moving `x` later and then using `?`. Split the function.
+- `dbg(x)` returns its argument, so write `let _ = dbg(x)`.
+- Closures with typed parameters and a return type can't be stored. Use a named function.
+- Passing a list literal as a `[X]` moves elements that can't be copied. Bind it to a name first.
+- `sql.Ast.position` walks the whole query, so call it only for errors.
+- `blood test --seeds START:COUNT` runs only seeded tests and skips the others. With it, the time limit must name the test: `--timeout "store.the test's name=300"`; a bare number is refused, so read the output, not just the exit code of a pipe.
+- A second `blood test` in the same checkout cancels the first (`superseded`), and the first can still exit 0. Run long ones in a clone of their own.
+- A `Waker` mustn't be used while holding a lock. Take a `share()` of it inside, and wake outside.
+- Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
+- `blood test` remembers what passed. `BLOOD_NO_VERDICT_CACHE=1` runs it again anyway.
+- `blood lint` exits 1 for a warning, which fails the full set. Advice doesn't.
+- A struct literal in the header of `if`, `while` or `match` doesn't parse. Bind it first.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 

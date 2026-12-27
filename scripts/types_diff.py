@@ -445,4 +445,5 @@ def main():
         sample(int(args[0]), *map(read, args[1:]))
 
 
-main()
+if __name__ == "__main__":
+    main()

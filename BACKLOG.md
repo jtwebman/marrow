@@ -76,29 +76,45 @@ None right now.
 - done when: long random runs match a simple in-memory model, and no page bytes can make it trap (fuzzed).
 
 ### S2-5b B+tree
-- status: doing
+- status: done
+- note: `store.blood`, `tree.blood`, `scan.blood`, `values.blood`. Every step either finishes or says what it waits for (`Stop`) and changed nothing. 29 deliberate breaks are all caught, and the thread tests are clean under the thread sanitizer. Page size stays 8 KB (`docs/speed.md`).
 - deps: S2-4, S2-5a
 - do: the page map (a radix tree of map pages kept in the cache); insert, replace, delete, look up and scan both ways; large values in overflow pages; new page copies after each checkpoint.
 - done when: long random runs match a simple in-memory model, including reopening the file.
 
-### S2-6 WAL, group commit and recovery
-- status: todo
-- note: the log file itself is written (`log_format.blood`, `log.blood`): adding records from any thread, one flush for many, reading back, new epochs, and letting regions go. Left: record contents, replay onto pages, tying it to checkpoints, undo.
+### S2-6a Log every change and replay it
+- status: done
+- note: `redo.blood`, `wal.blood`, `recover.blood`. `create_store` and `open_store` are the way in, and `Store.checkpoint(mut writer)` the way to let go of the log. 25 deliberate breaks: all caught but one, which turned out harmless. A crash halfway through storing a big value leaves its pages until S2-6b.
 - deps: S2-5b
-- do: checksummed records, one flush for many commits, checkpoints, and recovery on every open. After a failed flush, stop accepting writes.
+- do: a record for each change to a tree or big value, replay on every open, and checkpoints that let go of the log. After a failed flush, accept no more changes.
+- done when: after a crash at any write, the trees equal the state after some change at or past the last flushed one, also when threads split pages while a checkpoint runs.
+
+### S2-6b Undo what didn't commit
+- status: done
+- note: `txn.blood`, `txns.blood`, `undo.blood`, `old.blood`, `history.blood`. `Store.write`, `commit`, `undo_to`, `roll_back`, and `Store.clean` for a helper thread. Every worker needs `Store.retire` at its end.
+- deps: S2-6a
+- do: transactions in the log, old versions in history files, rollback, and recovery that undoes what didn't commit, big values that nothing points to included.
 - done when: crashing at every single write in long random runs keeps every confirmed commit and shows no half-finished one.
 
 ### S2-7 Transactions and history
-- status: todo
-- deps: S2-6
+- status: doing
+- note: `snapshots.blood`, `view.blood`, `waits.blood`. Read with `Store.read` and `scan_seen` through a `View`; write with a snapshot to be told about conflicts. `isolation_tests.blood` checks every read against the log's order of commits. Someone must call `cut_off` with the clock, `clean` and `drop_history`. Refusing serializable is up to S3-4.
+- deps: S2-6b
 - do: many open write transactions, read committed and repeatable read, row locks with deadlock detection, savepoints, old versions in the history area with cleanup at each commit, and the 10-minute limit. Refuse serializable for now.
 - done when: random concurrent histories pass an isolation check, a read held open to its limit always sees its start point, a transaction bigger than memory works, and history shrinks back afterwards.
 
-### S2-8 Memory budget and disk reserve
-- status: todo
+### S2-8 Memory budget
+- status: done
 - deps: S2-7
-- do: count memory before allocating, spill when over budget, reserve WAL and emergency space, and watch free space.
-- done when: tests with tiny memory and a full disk give clean errors, and commit, rollback and delete still work.
+- do: count memory before allocating, and refuse or spill when over budget.
+- done when: tests with tiny memory give clean errors, commit, rollback and delete still work, and a program's real memory on Linux stays within its budget.
+- note: `budget.blood`. `open_store_in(path, .Bytes { .. })` divides the budget: half for pages, an eighth for old versions, the rest for transactions and whoever asks with `Store.take_memory` (queries, connections). On `Stop.OverBudget`: `clean`, then `cut_oldest`, or else `53200`. A worker's own buffers and a session's snapshot aren't counted here, so S4 must count them for each connection.
+
+### S2-8b Disk reserve
+- status: todo
+- deps: S2-8, S2-9
+- do: room for the log and data file is made ahead with real zeros, so a flush never runs out. Every change first makes sure that the next checkpoint can still finish (R16). Ordinary changes stop earlier than deletes, rollbacks and commits. Old versions that don't fit on disk fail the checkpoint without stopping the database. Give up a held backup if that's what takes the room. Turn `Slots.waiting`, `leaving` and `fresh` into `Bits`, so that they don't grow with every page written.
+- done when: with the disk full at any write, nothing traps or is lost, reads, commits, rollbacks and deletes still work, a restart works, and changes go on once there's room.
 
 ### S2-9 Backup
 - status: todo
@@ -116,7 +132,8 @@ None right now.
 - done when: values, messages and error codes match stock Postgres on random and edge-case input, key order matches SQL order, and fuzzed input never traps.
 
 ### S3-1b Row format
-- status: todo
+- status: done
+- note: `pkg/row`. Reading one column takes about 10 ns however many there are. `plan` says which values must leave the row, `write` builds it, and `outside_of` finds what to free. When a whole row goes to value pages, keep its change header in the leaf, or every visibility check reads another page. A column's default must be kept for good once rows can lack it.
 - deps: S2-1, S3-1a
 - do: how a row of values is stored in a page, with nulls and large values.
 - done when: random rows survive a round trip, and damaged rows are reported and never trap.
@@ -134,10 +151,17 @@ None right now.
 - do: tables, columns and schemas stored in the database itself; `CREATE TABLE`, `DROP TABLE` and `TRUNCATE` inside transactions.
 - done when: rolling back or crashing during any of them leaves no trace.
 
+### S3-4a Expressions
+- status: done
+- note: `pkg/expr`: `Binder`, `Tree.compile`, `Machine`, `Totals`. Over 2 million random queries compared with stock (`scripts/expr-diff.sh`). The one known difference: about one in 200,000 fails in stock while planning, and gives an answer or another error here. For S3-4: compile outputs, WHERE, HAVING, OFFSET, LIMIT in that order; after `run` asks for a column, `give` it or make a new `Machine`; negative LIMIT, ORDER BY by place or name, `SELECT *` and DEFAULT are the executor's; a cached plan depends on the session's time zone; check the number of parameters before `Machine.new`. For S3-6: `Tree.pins`.
+- deps: S3-1a, S3-2
+- do: names, types, casts, operators and aggregates checked as Postgres does, then evaluated without allocating for each row. No storage.
+- done when: random expressions give the same values, types, errors and positions as stock Postgres.
+
 ### S3-4 Run queries
 - status: todo
-- deps: S3-3
-- do: `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, `count`/`sum`/`min`/`max`/`avg`, and transaction commands. Enforce types, not null, primary key, unique and check.
+- deps: S3-3, S3-4a
+- do: a statement that reads what it changes works out all its new rows first, spilled if needed (`docs/storage.md`, Reading). `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, `count`/`sum`/`min`/`max`/`avg`, and transaction commands. Enforce types, not null, primary key, unique and check.
 - done when: a file of SQL gives the same output on Marrow and stock Postgres.
 
 ### S3-5 Library and shell
@@ -154,9 +178,23 @@ None right now.
 
 ## Step 4: server
 
+### S4-0 Event loops
+- status: done
+- note: `pkg/server`: `Loop`, `Posts`, and the trait `Engine` that a session layer implements. A step never blocks: it returns `Read`, `More`, `Park` or `Close`, and any thread can `Posts.wake` a parked one. Tested over Blood's simulated network with cut-up, delayed and broken connections, and with real threads. 100,000 idle connections took about 270 MB, without sessions (`docs/speed.md`).
+- deps: S1-2
+- do: sockets, buffers, limits and fairness on one loop per core, without knowing SQL.
+- done when: random clients on a bad network get exactly their answers, and the memory per connection is measured.
+
+### S4-0b Helper threads
+- status: done
+- note: `pkg/desk`. A session keeps an `Errand`: `resume`, then its step, and `stopped` if that stops. `is_safe` must say yes before anyone hears "committed". Commit, roll back and let go of snapshots through the desk, or whoever waits isn't told. Whoever runs it must call `Desk.tick` and `Snapshots.cut_off` about once a second, start all threads with `for_n_bounded`, and let each call `crew.Crew.gather` first. Tested with real threads, but not yet with `pkg/server`'s loops and sockets: that's S4-1, which must make `Posts` a `Bell`. Checkpoints still hold up requests for memory while they run, and everyone who waits for a row is told at once, though only one can have it.
+- deps: S4-0, S2-8
+- do: `pkg/desk`: threads that do what a `Stop` asks for (read pages and old versions, flush for many commits at once, write pages, clean, checkpoint, cut off snapshots) and wake whoever waits.
+- done when: sessions on event loops run random transactions with memory for few pages, none ever blocks a loop, and none waits for ever.
+
 ### S4-1 Simple queries
 - status: todo
-- deps: S3-4, S1-2
+- deps: S3-4, S4-0b
 - do: `marrow serve app.db` on 127.0.0.1 only: startup, simple queries, errors, notices and cancel.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
 
@@ -179,7 +217,7 @@ None right now.
 
 ### S4-4 Behave when things run low
 - status: todo
-- deps: S4-1, S2-8
+- deps: S4-1, S2-8b
 - do: the 80/85/90/95% steps in `plan.md`, spare admin connections and the `marrow_health` table.
 - done when: floods of connections, tiny memory and a full disk give the right errors, and it recovers by itself.
 
@@ -194,6 +232,12 @@ None right now.
 - deps: S4-3
 - do: run Ferrogres's `qfuzz` with stock Postgres as A and Marrow as B, limited to SQL we support.
 - done when: a long run shows no wrong answers. Every mismatch found becomes a test.
+
+### S2-10 Row locks without a change
+- status: todo
+- deps: S4-6
+- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
+- done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ## Step 5: go/no-go
 

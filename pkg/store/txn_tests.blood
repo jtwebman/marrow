@@ -1,0 +1,492 @@
+namespace store
+
+// ---- a made-up story ----
+
+priv const STORY_KEYS: u64 = 40
+priv const SLOTS: u64 = 4
+/// Fewer than there are transactions, so that several share a block of history.
+priv const WORKERS: u64 = 2
+
+/// A row that can be worked out again: its own bytes, and big values.
+pub struct Cell { priv seed: u64, priv len: u64, priv big: Vec<Big> }
+
+@derive(Copy, Eq)
+pub struct Big { priv seed: u64, priv len: u64 }
+
+/// What one of the open transactions did, so the story can take it back.
+pub struct Before { priv key: u64, priv cell: Option<Cell>, priv first: bool }
+
+pub struct Slot {
+    priv done: Vec<Before>
+    priv mark: Option<u64>
+    /// It gave up on a big value, so it can only roll back.
+    priv stuck: bool
+}
+
+pub struct Story {
+    priv r: std.rand.Rng
+    /// The rows as they are now, changes of open transactions included.
+    priv rows: Map<u64, Cell>
+    /// Which slot has changed a key and isn't finished.
+    priv held: Map<u64, u64>
+    priv slots: Vec<Slot>
+    priv commits: u64
+    priv most: u64
+    /// Events of a story that isn't made up, last first.
+    priv plan: Vec<Event>
+    /// The rows that the last commit changed.
+    priv just_changed: Vec<u64>
+}
+
+pub enum Event {
+    Write { slot: u64, key: u64, cell: Option<Cell>, was_there: bool }
+    /// Another transaction has this key.
+    Blocked { slot: u64, key: u64 }
+    /// Stores part of a big value and gives up.
+    GiveUp { slot: u64 }
+    Mark { slot: u64 }
+    Back { slot: u64 }
+    RollBack { slot: u64 }
+    Commit { slot: u64 }
+    Flush
+    Checkpoint
+    WriteSome { most: u64 }
+    Clean
+    Spill
+}
+
+/// Every commit puts its number in this row last, so no two moments look the same.
+priv const COUNTER: u64 = 1000
+
+pub fn Story.new(script: u64, most: u64) -> Story {
+    let slots: Vec<Slot> = []
+    for _ in 0..SLOTS { slots.push(Slot { done: [], mark: .None, stuck: false }) }
+    Story { r: std.rand.seeded(script), rows: Map.new<u64, Cell>(), held: Map.new<u64, u64>(), slots, commits: 0, most, plan: [], just_changed: [] }
+}
+
+pub fn Story.next(mut s: Story) -> Event {
+    if (try s.plan.pop()) is .Ok(e) { return s.planned(e) }
+    let slot = s.r.below(SLOTS)
+    if s.slots[slot].stuck {
+        s.back(slot, 0)
+        s.slots[slot].mark = .None
+        s.slots[slot].stuck = false
+        return .RollBack { slot }
+    }
+    let pick = s.r.below(100)
+    if pick < 62 {
+        let key = s.r.below(STORY_KEYS)
+        if s.held.lookup(key) is .Some(other) && other != slot { return .Blocked { slot, key } }
+        let was = s.rows.get_cloned(key)
+        let cell: Option<Cell> = if was.is_some() && s.r.below(3) == 0 { .None } else { .Some(s.make_cell(was)) }
+        if was.is_none() && cell.is_none() { return .Flush }
+        s.put(slot, key, cell)
+        return .Write { slot, key, cell, was_there: was.is_some() }
+    }
+    if pick < 66 {
+        s.slots[slot].mark = .Some(s.slots[slot].done.len())
+        return .Mark { slot }
+    }
+    if pick < 70 && s.slots[slot].mark is .Some(to) {
+        s.back(slot, to)
+        return .Back { slot }
+    }
+    if pick < 74 {
+        s.back(slot, 0)
+        s.slots[slot].mark = .None
+        return .RollBack { slot }
+    }
+    if pick < 84 {
+        s.commit(slot)
+        return .Commit { slot }
+    }
+    if pick < 88 { return .Checkpoint }
+    if pick < 91 { return .WriteSome { most: 1 + s.r.below(9) } }
+    if pick < 95 { return .Clean }
+    if pick < 96 {
+        s.slots[slot].stuck = true
+        return .GiveUp { slot }
+    }
+    if pick < 98 { .Spill } else { .Flush }
+}
+
+/// Drops a value of many pages, so that a crash can come while those are being freed, and then uses their numbers again.
+priv fn dropping_story() -> Story {
+    let s = Story.new(1, 0)
+    let long = Big { seed: 5, len: 400_000 }
+    let also = Big { seed: 7, len: 30_000 }
+    let next = Big { seed: 6, len: 60_000 }
+    let first: Vec<Event> = [
+        .Write { slot: 0, key: 1, cell: .Some(Cell { seed: 1, len: 100, big: [long] }), was_there: false }
+        .Write { slot: 0, key: 4, cell: .Some(Cell { seed: 4, len: 100, big: [also] }), was_there: false }
+        .Commit { slot: 0 }, .Checkpoint
+        .Write { slot: 0, key: 1, cell: .Some(Cell { seed: 2, len: 100, big: [] }), was_there: true }
+        .Write { slot: 0, key: 4, cell: .None, was_there: true }
+        .Commit { slot: 0 }, .Flush, .Clean, .Flush
+        .Write { slot: 1, key: 2, cell: .Some(Cell { seed: 3, len: 100, big: [next] }), was_there: false }
+        .Commit { slot: 1 }, .Flush, .Clean, .Flush
+    ]
+    for i in 0..first.len() { s.plan.push(first[first.len() - 1 - i].clone()) }
+    s
+}
+
+priv fn Story.planned(mut s: Story, e: Event) -> Event {
+    match e {
+        .Write { slot, key, cell, .. } => s.put(slot, key, cell)
+        .Commit { slot } => s.commit(slot)
+        _ => ()
+    }
+    e.clone()
+}
+
+pub fn Story.commit(mut s: Story, slot: u64) {
+    s.commits += 1
+    s.rows.insert(COUNTER, Cell { seed: s.commits, len: 16, big: [] })
+    s.just_changed = [COUNTER]
+    for b in s.slots[slot].done {
+        s.just_changed.push(b.key)
+        let _ = s.held.remove(b.key)
+    }
+    s.slots[slot].done.clear()
+    s.slots[slot].mark = .None
+}
+
+priv fn Story.make_cell(mut s: Story, was: Option<Cell>) -> Cell {
+    let big: Vec<Big> = []
+    if was is .Some(w) { for b in w.big { if s.r.below(2) == 0 { big.push(b) } } }
+    if big.len() < 3 && s.r.below(4) == 0 { big.push(Big { seed: s.r.next(), len: s.r.below(s.most) }) }
+    Cell { seed: s.r.next(), len: s.r.below(700), big }
+}
+
+pub fn Story.put(mut s: Story, slot: u64, key: u64, cell: Option<Cell>) {
+    let first = !s.held.contains(key)
+    s.slots[slot].done.push(Before { key, cell: s.rows.get_cloned(key), first })
+    s.held.insert(key, slot)
+    s.set(key, cell)
+}
+
+priv fn Story.set(mut s: Story, key: u64, cell: Option<Cell>) {
+    if cell is .Some(c) { s.rows.insert(key, c.clone()) } else { let _ = s.rows.remove(key) }
+}
+
+pub fn Story.back(mut s: Story, slot: u64, to: u64) {
+    while s.slots[slot].done.len() > to {
+        let .Ok(b) = try s.slots[slot].done.pop() else { return }
+        s.set(b.key, b.cell)
+        if b.first { let _ = s.held.remove(b.key) }
+    }
+}
+
+/// The rows once everything open is undone.
+pub fn Story.committed(s: Story) -> Map<u64, Cell> {
+    let rows = s.rows.clone()
+    // Only one slot holds a key, so the order between slots doesn't matter.
+    for slot in s.slots {
+        for back in 0..slot.done.len() {
+            let b = slot.done[slot.done.len() - 1 - back]
+            if b.cell is .Some(c) { rows.insert(b.key, c.clone()) } else { let _ = rows.remove(b.key) }
+        }
+    }
+    rows
+}
+
+// ---- the store that lives through it ----
+
+priv fn story_key(key: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(key)
+    if key % 3 == 0 { for _ in 0..200 { out.push(9) } }
+    out
+}
+
+/// A row with these big values at these places: flags, how many columns, the places, and a last column.
+priv fn row_bytes(c: Cell, places: [Outside]) -> Vec<u8> {
+    let out: Vec<u8> = [if places.len() > 0 { 8 } else { 0 }, places.len().to_u8() + 1]
+    if places.len() > 0 {
+        out.push_u16_le(places.len().to_u16())
+        for i in 0..places.len() {
+            out.push_u16_le(i.to_u16())
+            out.push_u64_le(places[i].len)
+            out.push_u64_le(places[i].page)
+        }
+    }
+    out.push_u64_le(c.seed)
+    out.push_bytes(value_bytes(c.seed, c.len))
+    out
+}
+
+pub struct Live {
+    priv t: Tree
+    priv workers: Vec<Worker>
+    priv txns: Vec<Txn>
+    priv marks: Vec<Option<row.Past>>
+    /// Where each big value is, by its seed.
+    priv places: Map<u64, Outside>
+    priv cleaner: Cleaner
+}
+
+pub fn Live.new(t: Tree) -> Live {
+    let workers: Vec<Worker> = []
+    let txns: Vec<Txn> = []
+    let marks: Vec<Option<row.Past>> = []
+    for _ in 0..WORKERS { workers.push(Worker.new(4096, 4)) }
+    for _ in 0..SLOTS {
+        txns.push(Txn.new())
+        marks.push(.None)
+    }
+    Live { t, workers, txns, marks, places: Map.new<u64, Outside>(), cleaner: Cleaner.new() }
+}
+
+priv fn do_write(s: Store, mut pw: PageWriter, mut w: Worker, mut x: Txn, t: Tree, key: u64, what: Write) -> Wrote needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.write(mut w, mut x, t, story_key(key), what, .None) { .Ok(how) => return how, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+}
+
+pub fn Live.live(mut l: Live, s: Store, mut pw: PageWriter, e: Event, commits: u64) -> Option<u64> needs { std.sys.Fs } fails { Error, Stop } {
+    match e {
+        .Write { slot, key, cell, was_there } => {
+            let how = if cell is .Some(c) {
+                let places: Vec<Outside> = []
+                for b in c.big { places.push(l.place_of(s, mut pw, slot, b)?) }
+                let body = row_bytes(c, places)
+                let wrong: Write = if was_there { .Insert { body } } else { .Update { body } }
+                assert do_write(s, mut pw, mut l.workers[slot % WORKERS], mut l.txns[slot], l.t, key, wrong)? == (if was_there { .Exists } else { .Missing })
+                do_write(s, mut pw, mut l.workers[slot % WORKERS], mut l.txns[slot], l.t, key, if was_there { .Update { body } } else { .Insert { body } })?
+            } else { do_write(s, mut pw, mut l.workers[slot % WORKERS], mut l.txns[slot], l.t, key, .Delete)? }
+            assert how is .Done
+        }
+        .Blocked { slot, key } => {
+            let txn = blocked_by(s, mut pw, mut l.workers[slot % WORKERS], mut l.txns[slot], l.t, key)?
+            assert s.txns.is_open(txn) && txn != l.txns[slot].id
+        }
+        .GiveUp { slot } => {
+            let bytes = value_bytes(1, 4096 * MIN_FRAMES)
+            let v = loop { match try s.begin_value(bytes.len()) { .Ok(v) => break v, .Err(stop) => settle(s, mut pw, stop)? } }
+            let half = (try s.save(mut l.workers[slot % WORKERS], mut l.txns[slot], l.t, mut v, bytes)).is_err()
+            assert half
+            s.abandon(move v)
+        }
+        .Mark { slot } => l.marks[slot] = l.txns[slot].last
+        .Back { slot } => while (try s.undo_to(mut l.workers[slot % WORKERS], mut l.txns[slot], l.marks[slot])) is .Err(stop) { settle_with(s, mut pw, mut l.workers[slot % WORKERS], stop)? }
+        .RollBack { slot } => {
+            while (try s.roll_back(mut l.workers[slot % WORKERS], mut l.txns[slot])) is .Err(stop) { settle_with(s, mut pw, mut l.workers[slot % WORKERS], stop)? }
+            l.marks[slot] = .None
+        }
+        .Commit { slot } => {
+            let body = row_bytes(Cell { seed: commits, len: 16, big: [] }, [])
+            let what: Write = if commits == 1 { .Insert { body } } else { .Update { body } }
+            assert do_write(s, mut pw, mut l.workers[slot % WORKERS], mut l.txns[slot], l.t, COUNTER, what)? is .Done
+            l.marks[slot] = .None
+            return loop { match try s.commit(mut l.workers[slot % WORKERS], mut l.txns[slot]) { .Ok(at) => break at, .Err(stop) => settle_with(s, mut pw, mut l.workers[slot % WORKERS], stop)? } }
+        }
+        .Flush => s.flush()?
+        .Checkpoint => save(s, mut pw)?
+        .WriteSome { most } => { let _ = s.write_some(mut pw, most)? }
+        .Clean => {
+            while (try s.clean(mut l.workers[0], mut l.cleaner)) is .Err(stop) {
+                // A crash may then find it half done.
+                s.flush()?
+                settle_with(s, mut pw, mut l.workers[0], stop)?
+            }
+            s.drop_history()
+        }
+        .Spill => {
+            // Its block is full now, whoever still has something in it.
+            s.retire(mut l.workers[1])
+            let _ = s.history.spill()?
+        }
+    }
+    .None
+}
+
+/// Which transaction keeps `x` from deleting the row.
+priv fn blocked_by(s: Store, mut pw: PageWriter, mut w: Worker, mut x: Txn, t: Tree, key: u64) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    loop {
+        match try s.write(mut w, mut x, t, story_key(key), .Delete, .None) {
+            .Ok(_) => assert false
+            .Err(.Wait { txn }) => return txn
+            .Err(stop) => settle_with(s, mut pw, mut w, stop)?
+        }
+    }
+}
+
+priv fn Live.place_of(mut l: Live, s: Store, mut pw: PageWriter, slot: u64, b: Big) -> Outside needs { std.sys.Fs } fails { Error, Stop } {
+    if l.places.lookup(b.seed) is .Some(o) { return o }
+    let bytes = value_bytes(b.seed, b.len)
+    let v = loop { match try s.begin_value(b.len) { .Ok(v) => break v, .Err(stop) => settle(s, mut pw, stop)? } }
+    let o = loop {
+        match try s.save(mut l.workers[slot % WORKERS], mut l.txns[slot], l.t, mut v, bytes) { .Ok(o) => break o, .Err(stop) => settle(s, mut pw, stop)? }
+    }
+    l.places.insert(b.seed, o)
+    o
+}
+
+/// What's in the store, against what the story says.
+priv struct Seeing {
+    /// The first thing that's wrong.
+    priv wrong: Option<str>
+    priv markers: u64
+    /// How many pages the tree and the values take.
+    priv pages: u64
+    priv places: Map<u64, Outside>
+}
+
+priv fn look_at(s: Store, mut pw: PageWriter, t: Tree, rows: Map<u64, Cell>) -> Seeing needs { std.sys.Fs } fails { Error, Stop } {
+    let pairs = all_pairs(s, mut Worker.new(4096, 4), mut pw, t, .Up)?
+    let pages = audit_rows(s, mut pw, t, pairs)?.pages.len()
+    let markers: u64 = 0
+    let seen: u64 = 0
+    let all: Map<u64, Outside> = Map.new<u64, Outside>()
+    for p in pairs {
+        let key = std.bytes.load_u64_be(p.key, 0)
+        if (row.change_of(p.value) ?? .None) is .Some(c) && c.deleted {
+            markers += 1
+            continue
+        }
+        seen += 1
+        let .Some(cell) = rows.get_cloned(key) else { return Seeing { wrong: .Some("row $key shouldn't be there"), markers, pages, places: all } }
+        let settled: Vec<u8> = []
+        let places: Vec<Outside> = []
+        if (try row.push_with_change(p.value, .None, mut settled)).is_err() { return Seeing { wrong: .Some("row $key makes no sense"), markers, pages, places: all } }
+        for (_, o) in row.outside_of(p.value) ?? [] { places.push(Outside { len: o.len, page: o.page }) }
+        if settled != row_bytes(cell, places) || places.len() != cell.big.len() { return Seeing { wrong: .Some("row $key is another version"), markers, pages, places: all } }
+        for i in 0..places.len() {
+            all.insert(cell.big[i].seed, places[i])
+            let sh = shape(cell.big[i].len, 4096)
+            for g in 0..sh.groups() { pages += 1 + sh.members(g) }
+            let is_it = places[i].len == cell.big[i].len && do_read(s, mut pw, places[i], 0, std.u64.MAX)? == value_bytes(cell.big[i].seed, cell.big[i].len)
+            if !is_it { return Seeing { wrong: .Some("big value $i of row $key is another one"), markers, pages, places: all } }
+        }
+    }
+    Seeing { wrong: if seen == rows.len() { .None } else { .Some("$seen rows, not ${rows.len()}") }, markers, pages, places: all }
+}
+
+// ---- without crashes ----
+
+test "overlapping transactions keep to themselves, and committing, undoing and reopening leave what they should" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let story = Story.new(seed, 30_000)
+        for _ in 0u64..3 { live_a_while(t, mut story, 200)? }
+    }
+}
+
+/// Opens the store, carries on with the story, and closes it with transactions still open.
+priv fn live_a_while(t: Tree, mut story: Story, steps: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    // Whatever was open is undone now.
+    story.rows = story.committed()
+    story.held = Map.new<u64, u64>()
+    for i in 0..SLOTS { story.slots[i] = Slot { done: [], mark: .None, stuck: false } }
+    let first = look_at(s, mut pw, t, story.rows)?
+    assert first.wrong == .None && first.markers == 0 && first.pages == s.pages() && s.txns.all().is_empty() && history_files_of(TREE_PATH)?.is_empty()
+    let l = Live.new(t)
+    l.places = first.places.clone()
+    for step in 0..steps {
+        let e = story.next()
+        let _ = l.live(s, mut pw, e, story.commits)?
+        if step % 20 == 0 { assert look_at(s, mut pw, t, story.rows)?.wrong == .None }
+    }
+    s.flush()?
+}
+
+test "once every transaction is over and cleaned up after, no marker, page or history is left" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let story = Story.new(seed, 30_000)
+        let l = Live.new(t)
+        for _ in 0u64..300 { let _ = l.live(s, mut pw, story.next(), story.commits)? }
+        for slot in 0..SLOTS {
+            story.back(slot, 0)
+            let _ = l.live(s, mut pw, .RollBack { slot }, story.commits)?
+        }
+        for i in 0..WORKERS { s.retire(mut l.workers[i]) }
+        for _ in 0u64..2 {
+            s.flush()?
+            let _ = l.live(s, mut pw, .Clean, 0)?
+        }
+        s.flush()?
+        let _ = l.live(s, mut pw, .Clean, 0)?
+        let _ = s.write_some(mut pw, std.u64.MAX)?
+        let end = look_at(s, mut pw, t, story.rows)?
+        assert end.wrong == .None && end.markers == 0 && end.pages == s.pages()
+        assert s.txns.all().is_empty() && history_files_of(TREE_PATH)?.is_empty() && s.history.list.with { mut b => b.there.len() } == 0
+        assert s.numbers.with { mut n => n.reserved.len() } == 0
+    }
+}
+
+// ---- crashes ----
+
+priv const CRASH_EVENTS: u64 = 70
+/// The script that is `dropping_story`.
+priv const DROPPING: u64 = 1 << 63
+
+priv layer Transacted: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        let done: Option<()> = try transacted_run(script)
+        if done.is_none() { fail faultdisk.Stopped { why: "the store gave up" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        let found: Option<faultdisk.Found> = try transacted_read(script)
+        found ?? .Refused { why: "the store wouldn't open" }
+    }
+}
+
+priv fn story_of(script: u64) -> Story { if script == DROPPING { dropping_story() } else { Story.new(script, 9000) } }
+
+priv fn transacted_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, MIN_FRAMES, 7)?
+    defer s.close()
+    let l = Live.new(s.create_tree(7)?)
+    let story = story_of(script)
+    let ends: Vec<u64> = []
+    let safe: u64 = 0
+    for _ in 0..if script == DROPPING { story.plan.len() } else { CRASH_EVENTS } {
+        let e = story.next()
+        if e is .Commit { .. } { faultdisk.Ledger.started(story.commits) }
+        if l.live(s, mut pw, e, story.commits)? is .Some(end) { ends.push(end) }
+        while safe < ends.len() && ends[safe] < s.wal.log.flushed() {
+            safe += 1
+            faultdisk.Ledger.confirmed(safe)
+        }
+    }
+}
+
+priv fn transacted_read(script: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Error, Stop } {
+    let .Ok(there) = try std.sys.Fs.exists(TREE_PATH) else { return .Refused { why: "can't look" } }
+    if !there { return .Shows { commits: [] } }
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    if s.pages() == 0 { return .Shows { commits: [] } }
+    let t = Tree { id: 7, root: 0 }
+    let commits: u64 = 0
+    if do_get(s, mut Worker.new(4096, 4), mut pw, t, story_key(COUNTER))? is .Some(body) {
+        let settled: Vec<u8> = []
+        if (try row.push_with_change(body, .None, mut settled)).is_err() { return .Broken { why: "the counter makes no sense" } }
+        commits = std.bytes.load_u64_le(settled, 2)
+    }
+    let story = story_of(script)
+    while story.commits < commits { let _ = story.next() }
+    let look = look_at(s, mut pw, t, story.committed())?
+    if look.wrong is .Some(why) { return .Broken { why: "after commit $commits: $why" } }
+    if look.markers > 0 { return .Broken { why: "${look.markers} markers of deleted rows are left" } }
+    if look.pages != s.pages() { return .Broken { why: "${s.pages()} pages count as used, not ${look.pages}" } }
+    let shown: Vec<u64> = []
+    for n in 1..=commits { shown.push(n) }
+    .Shows { commits: shown }
+}
+
+test "every crash and disk fault keeps each confirmed transaction whole, and leaves nothing of the others" {
+    provide { faultdisk.Disk, std.sys.SimFs, Transacted } { faultdisk.sweep(faultdisk.Plan { script: 1, seeds: 1 }).expect_passed() }
+}
+
+test "a crash while a long value's pages are being freed frees each of them once" {
+    provide { faultdisk.Disk, std.sys.SimFs, Transacted } { faultdisk.sweep(faultdisk.Plan { script: DROPPING, seeds: 2, faults: [.CutBefore, .CutAfter, .Kill] }).expect_passed() }
+}
+
+test "random crashes and faults keep each confirmed transaction whole, and leave nothing of the others" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, Transacted } { faultdisk.random(seed, 5, 20).expect_passed() }
+}
