@@ -1,0 +1,197 @@
+/// `marrow app.db`: statements in, tables out.
+namespace marrow_app
+
+const HELP: str = """
+    End each statement with a semicolon. It can take several lines.
+      \\?   this help
+      \\q   leave (so does the end of the input)
+
+    """
+
+/// What a run of the shell is about.
+struct Shell { name: str, is_tty: bool, failed: bool, table: Option<Table>, out: str }
+
+/// Reads statements from the input until it ends. When nobody is there to see an error, it stops at the first one.
+/// Returns whether everything worked.
+fn converse(mut c: marrow.Connection, name: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let sh = Shell { name: name.clone(), is_tty: std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1), failed: false, table: .None, out: "" }
+    if sh.is_tty { std.sys.Stdio.write_out("Marrow ${marrow.VERSION}. Type \\? for help.\n")? }
+    let (input, s) = (std.bytes.Bytes.new(), Splitter.new())
+    loop {
+        if sh.is_tty { std.sys.Stdio.write_out(sh.prompt(c, s))? }
+        let is_over = !read_lines(mut input)?
+        let .Ok(lines) = try take_lines(mut input, is_over) else {
+            sh.failed = true
+            std.sys.Stdio.eprintln("ERROR:  the input isn't valid UTF-8")
+            if sh.is_tty && !is_over { continue }
+            return false
+        }
+        let from = 0u64
+        while from < lines.len() {
+            let end = std.bytes.find_byte(lines, from, lines.len(), '\n') + 1
+            let line = lines[from..end].clone()
+            from = end
+            if !s.is_waiting() && line.trim_start().starts_with("\\") {
+                if line.trim() == "\\q" { return sh.is_tty || !sh.failed }
+                sh.command(line.trim())?
+            } else {
+                s.feed(line)
+                while s.next_one() is .Some(statement) {
+                    sh.execute(mut c, statement)?
+                    if sh.failed && !sh.is_tty { return false }
+                }
+            }
+            if sh.failed && !sh.is_tty { return false }
+        }
+        if is_over { break }
+    }
+    if s.rest() is .Some(statement) {
+        if sh.is_tty { std.sys.Stdio.write_out("\n")? } else { sh.execute(mut c, statement)? }
+    }
+    sh.is_tty || !sh.failed
+}
+
+/// Runs the statements in `script`, up to the first that fails.
+fn execute_all(mut c: marrow.Connection, script: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let sh = Shell { name: "", is_tty: false, failed: false, table: .None, out: "" }
+    let s = Splitter.new()
+    s.feed("$script\n")
+    while s.next_one() is .Some(statement) {
+        sh.execute(mut c, statement)?
+        if sh.failed { return false }
+    }
+    if s.rest() is .Some(statement) { sh.execute(mut c, statement)? }
+    !sh.failed
+}
+
+/// As `psql` does: `*` in a transaction, `!` in one that failed, and `-` when a statement goes on.
+priv fn Shell.prompt(sh: Shell, c: marrow.Connection, s: Splitter) -> str {
+    let state = match c.state() { .Idle => "", .Open => "*", .Failed => "!" }
+    "${sh.name}${if s.is_waiting() { "-" } else { "=" }}$state> "
+}
+
+priv fn Shell.command(mut sh: Shell, what: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if what == "\\?" {
+        std.sys.Stdio.write_out(HELP)?
+        return
+    }
+    sh.failed = true
+    std.sys.Stdio.eprintln("unknown command $what. Try \\? for help.")
+}
+
+priv fn Shell.execute(mut sh: Shell, mut c: marrow.Connection, statement: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    match try c.start(statement, []) {
+        .Ok(_) => sh.show(mut c, statement)?
+        .Err(e) => sh.complain(statement, e)
+    }
+}
+
+priv fn Shell.show(mut sh: Shell, mut c: marrow.Connection, statement: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let table: Option<Table> = .None
+    loop {
+        match try c.fetch() {
+            .Err(e) => {
+                sh.notices(mut c)
+                sh.complain(statement, e)
+                return
+            }
+            .Ok(false) => break
+            .Ok(true) => ()
+        }
+        if table is .None { table = table_for(c) }
+        if std.mem.take(mut table) is .Some(taken) {
+            let (t, out) = (taken, "")
+            for i in 0..c.rows() {
+                let cells: Vec<str> = []
+                for v in c.row(i) { cells.push(c.show(v)) }
+                t.add(cells, mut out)
+            }
+            table = .Some(t)
+            std.sys.Stdio.write_out(out)?
+        }
+    }
+    sh.notices(mut c)
+    if table is .None { table = table_for(c) }
+    let (tag, out) = (c.tag(), "")
+    if std.mem.take(mut table) is .Some(taken) {
+        let t = taken
+        t.finish(mut out)
+    }
+    if !tag.is_empty() && !tag.starts_with("SELECT ") { out.push("$tag\n") }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Nothing if the statement gives no rows.
+priv fn table_for(c: marrow.Connection) -> Option<Table> {
+    if !c.gives_rows() { return .None }
+    let (names, to_right) = (Vec.new<str>(), Vec.new<bool>())
+    for o in c.columns() {
+        names.push(o.name.clone())
+        to_right.push(o.of is .Int2 | .Int4 | .Int8 | .Numeric | .Float8)
+    }
+    .Some(Table.new(names, to_right))
+}
+
+priv fn Shell.notices(sh: Shell, mut c: marrow.Connection) needs { std.sys.Stdio } {
+    for n in c.take_notices() {
+        std.sys.Stdio.eprintln("${if n.warning { "WARNING" } else { "NOTICE" }}:  ${n.message}")
+        if !n.detail.is_empty() { std.sys.Stdio.eprintln("DETAIL:  ${n.detail}") }
+    }
+}
+
+priv fn Shell.complain(mut sh: Shell, statement: str, e: expr.Error) needs { std.sys.Stdio } {
+    sh.failed = true
+    std.sys.Stdio.eprintln("ERROR:  ${e.message}")
+    if e.position > 0 { std.sys.Stdio.eprintln(point_at(statement, e.position.to_u64())) }
+    if !e.detail.is_empty() { std.sys.Stdio.eprintln("DETAIL:  ${e.detail}") }
+    if !e.hint.is_empty() { std.sys.Stdio.eprintln("HINT:  ${e.hint}") }
+}
+
+/// The line an error is in, and a mark under the place. `position` counts characters from 1.
+fn point_at(statement: str, position: u64) -> str {
+    let (line, number, column, n) = ("", 1u64, 0u64, 0u64)
+    let is_there = false
+    for c in statement.chars() {
+        n += 1
+        if n == position {
+            is_there = true
+            column = std.text.char_count(line)
+        }
+        if c == '\n' {
+            if is_there { break }
+            line = ""
+            number += 1
+            continue
+        }
+        // A tab would move the mark.
+        line.push(if c == '\t' { " " } else { std.text.from_scalar(c) })
+    }
+    if !is_there { column = std.text.char_count(line) }
+    let start = "LINE $number: "
+    let mark = ""
+    for _ in 0..start.len() + column { mark.push(" ") }
+    "$start$line\n$mark^"
+}
+
+// ---- lines ----
+
+/// Reads until there's at least one whole line. False at the end of the input.
+priv fn read_lines(mut input: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let from = input.len()
+        if std.sys.Stdio.read_in(mut input)? == 0 { return false }
+        if std.bytes.find_byte(input, from, input.len(), '\n') < input.len() { return true }
+    }
+}
+
+/// Takes the whole lines out of `input`, and at the end all of it.
+priv fn take_lines(mut input: std.bytes.Bytes, all: bool) -> str fails { std.Malformed } {
+    let end = input.len()
+    if !all { while end > 0 && input.byte(end - 1) != '\n' { end -= 1 } }
+    let bytes = input.view_of()[..end].to_vec()
+    let rest = input.view_of()[end..].to_vec()
+    input.clear()
+    input.push_bytes(rest)
+    if all && end > 0 { bytes.push('\n') }
+    std.text.from_utf8(bytes)?
+}
