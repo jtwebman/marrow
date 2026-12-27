@@ -1,0 +1,200 @@
+/// Measures the most a Blood server could answer before any SQL or storage work: one event loop per
+/// thread, every query answered with one fixed row. `THREADS` (default 1), `PORT` (default 5433).
+namespace ceiling
+
+priv const LISTENER: u64 = 9223372036854775808
+priv const SSL_REQUEST: u32 = 80877103
+priv const GSS_REQUEST: u32 = 80877104
+priv const PROTOCOL_3_0: u32 = 196608
+
+struct Conn { open: bool, started: bool, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes }
+
+fn Conn.closed() -> Conn {
+    Conn { open: false, started: false, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }
+}
+
+/// The reply pieces, encoded once.
+struct Canned { hello: std.bytes.Bytes, simple: std.bytes.Bytes, describe: std.bytes.Bytes, execute: std.bytes.Bytes, params: std.bytes.Bytes }
+
+fn frame(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    out.push_byte(kind)
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+}
+
+fn status(mut out: std.bytes.Bytes, name: str, value: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str(name)
+    b.push_byte(0)
+    b.push_str(value)
+    b.push_byte(0)
+    frame(mut out, 'S', b)
+}
+
+fn Canned.new() -> Canned {
+    let hello = std.bytes.Bytes.new()
+    frame(mut hello, 'R', b"\0\0\0\0")
+    status(mut hello, "server_version", "19.0")
+    status(mut hello, "client_encoding", "UTF8")
+    status(mut hello, "standard_conforming_strings", "on")
+    frame(mut hello, 'Z', b"I")
+
+    let row_desc = std.bytes.Bytes.new()
+    row_desc.push_u16_be(1)
+    row_desc.push_str("abalance")
+    row_desc.push_byte(0)
+    row_desc.push_u32_be(0)
+    row_desc.push_u16_be(0)
+    row_desc.push_u32_be(23)
+    row_desc.push_u16_be(4)
+    row_desc.push_u32_be(4294967295)
+    row_desc.push_u16_be(0)
+    let describe = std.bytes.Bytes.new()
+    frame(mut describe, 'T', row_desc)
+
+    let row = std.bytes.Bytes.new()
+    row.push_u16_be(1)
+    row.push_u32_be(1)
+    row.push_byte('0')
+    let execute = std.bytes.Bytes.new()
+    frame(mut execute, 'D', row)
+    frame(mut execute, 'C', b"SELECT 1\0")
+
+    let simple = std.bytes.Bytes.new()
+    simple.push_bytes(describe)
+    simple.push_bytes(execute)
+    frame(mut simple, 'Z', b"I")
+
+    let one_int = std.bytes.Bytes.new()
+    one_int.push_u16_be(1)
+    one_int.push_u32_be(23)
+    let params = std.bytes.Bytes.new()
+    frame(mut params, 't', one_int)
+    Canned { hello, simple, describe, execute, params }
+}
+
+/// Answers every whole message in `c.inbox`. Returns `false` when the client said goodbye.
+fn answer(canned: Canned, mut c: Conn) -> bool {
+    let have = c.inbox.len()
+    let at: u64 = 0
+    let alive = true
+    while alive {
+        if !c.started {
+            if have - at < 8 { break }
+            let len = std.bytes.load_u32_be(c.inbox, at).to_u64()
+            if have - at < len { break }
+            let code = std.bytes.load_u32_be(c.inbox, at + 4)
+            at = at + len
+            if code == SSL_REQUEST || code == GSS_REQUEST {
+                c.outbox.push_byte('N')
+            } else if code == PROTOCOL_3_0 {
+                c.started = true
+                c.outbox.push_bytes(canned.hello)
+            } else {
+                alive = false
+            }
+        } else {
+            if have - at < 5 { break }
+            let kind = c.inbox.byte(at)
+            let len = std.bytes.load_u32_be(c.inbox, at + 1).to_u64()
+            if have - at < len + 1 { break }
+            if kind == 'Q' {
+                c.outbox.push_bytes(canned.simple)
+            } else if kind == 'P' {
+                c.outbox.push_bytes(b"1\0\0\0\x04")
+            } else if kind == 'B' {
+                c.outbox.push_bytes(b"2\0\0\0\x04")
+            } else if kind == 'D' {
+                if c.inbox.byte(at + 5) == 'S' { c.outbox.push_bytes(canned.params) }
+                c.outbox.push_bytes(canned.describe)
+            } else if kind == 'E' {
+                c.outbox.push_bytes(canned.execute)
+            } else if kind == 'S' {
+                c.outbox.push_bytes(b"Z\0\0\0\x05I")
+            } else if kind == 'X' {
+                alive = false
+            }
+            at = at + len + 1
+        }
+    }
+    c.inbox.consume(at)
+    alive
+}
+
+/// Runs one event loop on the shared listener until polling fails.
+fn serve(listener: i32) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let canned = Canned.new()
+    let conns: Vec<Conn> = []
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    while true {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == LISTENER {
+                accept_one(mut conns, mut poll, listener)?
+            } else {
+                on_client(canned, mut conns[ev.token.raw], mut poll, ev.token.raw.to_i32())?
+            }
+        }
+    }
+}
+
+fn accept_one(mut conns: Vec<Conn>, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let l = std.os.from_raw(listener)
+    let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move l)
+    if move next is .Some(client) {
+        let fd = std.os.into_raw(move client)
+        while conns.len() <= fd.to_u64() { conns.push(Conn.closed()) }
+        conns[fd.to_u64()].open = true
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?
+    }
+}
+
+fn on_client(canned: Canned, mut c: Conn, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if !c.open { return }
+    let f = std.os.from_raw(fd)
+    let alive: bool = try {
+        let n = std.sys.Net.recv_upto(f, mut c.inbox, 8192)?
+        let ok = n > 0 && answer(canned, mut c)
+        if c.outbox.len() > 0 {
+            std.sys.Net.send(f, c.outbox)?
+            c.outbox.clear()
+        }
+        ok
+    } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
+    if alive {
+        let _ = std.os.into_raw(move f)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        std.sys.Net.close_quiet(move f)
+        let _ = std.mem.replace(mut c, Conn.closed())
+    }
+}
+
+fn env_num(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(text) { std.num.parse_u64(text) ?? fallback } else { fallback }
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let threads = env_num("THREADS", 1)
+    let port = env_num("PORT", 5433).to_u16()
+    let l = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port), std.sys.ListenOptions {})?
+    let blocked: Option<std.sys.IoError> = try { std.sys.Net.set_nonblocking(l, true)?; .None } catch { e => .Some(e) }
+    if blocked is .Some(e) {
+        std.sys.Net.close_quiet(move l)
+        fail e
+    }
+    let raw = std.os.into_raw(move l)
+    std.sys.Stdio.eprintln("ceiling: $threads thread(s) on 127.0.0.1:$port")
+    if threads == 1 {
+        serve(raw)?
+    } else {
+        provide { std.tasks.PoolTasks } {
+            let slots: Vec<u64> = Vec.filled<u64>(threads, 0)
+            let _ = std.tasks.par_map(slots, { _i => serve(raw) ?? () })
+        }
+    }
+}

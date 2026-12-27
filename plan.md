@@ -1,0 +1,82 @@
+# Marrow plan
+
+**Goal:** a new database in Blood that runs like SQLite but speaks Postgres: same protocol, SQL and types, so existing Postgres drivers work.
+**License:** MIT, like Blood.
+**Who it's for:** people who want to test it hard. Not for data you can't lose while Blood is pre-alpha.
+
+## How it works
+- **Runs like SQLite:** one `app.db` file plus `app.db-wal`, with nothing to configure. Use it as a Blood library, or run `marrow app.db` (shell) or `marrow serve app.db` (Postgres server).
+- **Own file format:** a B+tree of checksummed pages. Checkpoints write new pages and never overwrite live ones, so a crash can't leave a half-written tree. Pages can be compressed and written in large batches, which is faster and wears SSDs less.
+- **Many writers at once:** any number of transactions can be open and writing. Only two that change the same row wait for each other, never the whole file or table. Readers never block writers, and writers never block readers.
+- **Read from your start point:** a repeatable read transaction sees the database exactly as it was at its first query, plus its own changes.
+- **Old row versions go in a history area, not the tables:** updates change the row in place and copy the old version to history, inside the same file. Hot history stays in memory and the rest spills to disk, so memory doesn't limit transaction size.
+- **Cleanup happens as you go:** each commit frees a little history that nobody needs any more. There's no vacuum job. After a crash, history is used to undo half-finished transactions, then cleared.
+- **Time limit:** a transaction can stay open for 10 minutes by default, idle or busy, then it's rolled back with a clear error. Set it per database, user or session with Postgres's own `transaction_timeout`; `0` means no limit. Backups, `COPY` loads and index builds are exempt.
+- **Time travel (later):** keep history for a chosen time, so you can query a table as it was an hour ago or undo a bad `DELETE`.
+- **Fast by design:** cache plans by query shape, skip the planner for key lookups, and save many commits with one disk flush.
+- **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
+- **Safe defaults:** listens only on this computer until password login works. TLS goes in front, because Blood's own is unaudited.
+
+## ACID, always on
+- **Atomic:** a transaction happens completely or not at all, including creating or changing tables, even if the power goes out halfway.
+- **Consistent:** a commit that breaks a rule (type, not null, primary key, unique, check, foreign key) fails and changes nothing. A rule we can't enforce yet is refused, never ignored.
+- **Isolated:** same levels as Postgres. Read committed by default with row locks and deadlock detection, then repeatable read, then true serializable. A level we don't have yet is refused, never quietly weakened.
+- **Durable:** "committed" is only sent after the data is flushed to disk. If a flush fails, Marrow stops accepting writes instead of guessing. No setting turns this off in the first version.
+
+## Let it crash
+For now, a real bug may take the whole server down. Blood can't contain a crash yet, and we expect it will.
+- **Crash on purpose if something impossible happens:** if an internal rule is broken, stop at once instead of risking bad data on disk.
+- **Restart is the normal path:** there's no separate clean shutdown. Stopping Marrow is the same as killing it, and every start recovers from the WAL, so confirmed commits always come back.
+- **Expected problems are ordinary errors:** bad input, a full disk or a damaged file fails one query, using Blood's `fails`.
+- **Test it:** fuzz network messages, SQL and damaged files with `blood test --fuzz`, and compare random SQL with Postgres using Ferrogres's query fuzzer.
+
+## Spot trouble before it crashes
+- **Damaged files:** every page has a checksum, checked on each read from disk. Its parent page stores it too, which also catches writes the disk silently lost. A slow background check covers pages nobody reads. Only queries that need a damaged page fail; we name the table, and never overwrite the evidence.
+- **Full disk:** reserve space for the WAL and a safety margin up front, and watch free space. Then follow the steps below.
+- **Out of memory:** Blood stops the whole program if it can't get memory, so Marrow counts what it uses and refuses first. There's one total budget, sized to the machine or container, plus a limit per query. Big sorts and joins spill to disk.
+- **See it coming:** a `marrow_health` table shows space, memory, damage and the oldest open transaction.
+
+## When disk or memory runs low
+Each step starts before the next is needed, and ends by itself once there's room again. The percentages are starting points to tune.
+- **Warn (80% used):** log it, show it in `marrow_health`, and send clients a Postgres warning, at most once a minute each.
+- **Save (85%):** shrink caches, clean up history faster, and make big queries wait their turn.
+- **Refuse new work (90%):** turn away new connections, and new transactions that would use more of what's short. If only disk is low, reads still work.
+- **Protect (95%):** cancel the query using the most memory, or refuse every write that needs more disk. Commits, rollbacks and deletes use the reserve, so they still work.
+- **Always let an admin in:** a few connections and some memory are kept back, so someone can log in and fix it.
+- **Clear errors:** use Postgres's own codes (`53100` disk full, `53200` out of memory, `53300` too many connections), so apps know to wait and retry.
+
+## Backups as fast as the disk
+- **One command, while running:** `marrow backup app.db backup.db`, or send it to a pipe and on to another machine or cloud storage.
+- **An exact moment in time:** live pages are never overwritten, so a backup just holds one checkpoint in place and copies it. Writers don't wait. Freed space is reused only after the backup ends.
+- **Speed goal:** at least 90% of what the disk can do for a plain copy, using large parallel reads. An optional speed limit protects live queries.
+- **Checked as it copies:** every page's checksum is verified, and the result is a normal database file you can open straight away.
+- **Only what changed (later):** unchanged branches of the tree can be skipped whole, so repeat backups take seconds.
+
+## Research we're using
+- **Old versions:** Alhomssi and Leis, [Scalable and Robust Snapshot Isolation](https://www.vldb.org/pvldb/vol16/p1426-alhomssi.pdf) (VLDB 2023), and Freitag and others, [Memory-Optimized MVCC](https://www.vldb.org/pvldb/vol15/p2797-freitag.pdf) (VLDB 2022).
+- **Disk writes:** Lee and others, [How to Write to SSDs](https://www.vldb.org/pvldb/vol19/p1469-lee.pdf) (VLDB 2026).
+- **Page layout:** Müller and others, [B-Trees Are Back](https://www.cs.cit.tum.de/fileadmin/w00cfj/dis/papers/btrees-are-back.pdf) (SIGMOD 2025).
+- **Joins:** Qiao and others, [Robust Predicate Transfer](https://www.vldb.org/pvldb/vol19/p1278-qiao.pdf) (VLDB 2026).
+
+## Steps
+1. **Speed ceiling:** time a bare Blood server on Linux against stock Postgres 19 with `pgbench`. This decides between one thread and many.
+2. **Storage:** pages, B+tree, WAL, recovery, history and cleanup, tested against a simple in-memory model. Include a read left open until its time limit and a transaction bigger than memory. Start fuzzing here, not at the end. Checksums, the disk reserve, the memory budget and full backups belong here too, because they're hard to add later. Simulate a crash or failed flush at every write: every confirmed commit must survive, and no half-finished one may appear. Model-check the checkpoint and WAL rules with Blood's `verify`.
+3. **First SQL:** create and drop table, primary keys, insert, select, update, delete; many open write transactions, with read committed and repeatable read; int, bool, text, float, numeric, timestamp and uuid.
+4. **Server:** simple and prepared queries, `COPY`, error codes, and text and binary values. Test with `psql`, `pgbench`, psycopg and node-postgres, and kill the server mid-write over and over to check ACID for real. Run many writers at once and check the results against the isolation rules.
+5. **Go/no-go:** pass every ACID test, stay up when flooded with connections, starved of memory or out of disk, lose no confirmed commit when killed at random over and over, and beat stock Postgres on simple `pgbench` lookups at 1, 8 and 32 clients with full durability on. If it can't after tuning, stop and rethink before adding SQL.
+6. **Wider SQL:** serializable transactions, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, `RETURNING`, JSONB, arrays, dates, and the system tables that ORMs and `\d` read.
+7. **Moving in:** `marrow import postgres://...` copies tables and data from a running Postgres.
+8. **Open it to testers:** downloads, a "what works" page, a one-command bug report, and long random runs compared with stock Postgres.
+
+## Not in the first version
+Automatic restart, crash reports, blocking queries that crash it, and keeping one crash to one query (waiting on [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113)).
+
+Replication, extensions, PL/pgSQL, several programs opening one file at once, and matching Postgres's query plans.
+
+## Main risks
+- History can still grow large within the time limit on a very busy database, or if someone turns the limit off. We'll show which session is holding it.
+- Blood changes almost daily and its safety checker has known gaps. Pin the version and upgrade on purpose.
+- A bug can drop every connection until Marrow is started again, or take down an app that embeds it.
+
+## Questions for you
+- The GitHub repo is private for now. When should it go public?

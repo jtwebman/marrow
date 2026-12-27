@@ -1,0 +1,177 @@
+# Backlog
+
+What's done and what's next. How to work through it: `AGENTS.md`. Why we're doing it: `plan.md`.
+Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
+
+## Current state (2026-12-27)
+- Nothing is built yet beyond a throwaway speed test that compiles but has never produced a result.
+- Next: S0-1.
+
+## Questions for the user
+- The GitHub repo is private for now. When should it go public?
+
+## Step 0: set up
+
+### S0-1 Project skeleton
+- status: todo
+- deps: none
+- do: Git, the MIT license and the GitHub repo are already set up. Add `workspace.blood` pinned to 0.0.25 with packages `pkg/store` (caps `.Fs`), `pkg/sql` (no caps), `pkg/wire` (no caps), `pkg/marrow` (the engine and public library) and `apps/marrow` (command line and server). Add `scripts/check.sh` (check, lint, test) and `scripts/linux.sh` (the same inside `marrow-dev`).
+- done when: both scripts pass with one small test in each package.
+
+## Step 1: speed ceiling
+
+### S1-1 Time a bare Blood server against stock Postgres
+- status: todo
+- deps: S0-1
+- do: `spikes/ceiling` answers every query with one fixed row, using 1, 2 or 4 threads. Fix `bench.sh` first: `psql -c 'vacuum analyze; checkpoint'` fails because VACUUM can't run in a transaction, so use two `-c` options. Then run it.
+- done when: `docs/speed.md` has simple and prepared lookups at 1, 8 and 32 clients for stock and for 1, 2 and 4 threads, from two full runs that agree within about 10%.
+
+### S1-2 One thread or many? **STOP: user decides**
+- status: todo
+- deps: S1-1
+- do: recommend a threading design from the numbers. The bare server does no SQL or storage work, so its lead over stock is the whole budget for both.
+- done when: the user has agreed and the decision is in `plan.md`. If the bare server doesn't clearly beat stock, say so plainly and rethink before step 2.
+
+## Step 2: storage
+
+### S2-1 Storage design
+- status: todo
+- deps: S1-2
+- do: write `docs/storage.md`: page layout, checksums (in the page and its parent), two alternating file headers, free pages, WAL records, history area, checkpoints, recovery, disk reserve, memory budget and backups. It must answer: how recovery undoes changes from an unfinished transaction that a checkpoint already wrote; how a transaction bigger than memory commits as one; and what a failed flush does.
+- done when: every ACID promise in `plan.md` points to the part of the design that keeps it. Show the user a short summary.
+
+### S2-2 Model-check the design
+- status: todo
+- deps: S2-1
+- do: model writes, commits, checkpoints, WAL reuse, crashes and recovery with `verify.spec`. SQLite's 2010 to 2026 corruption bug was a checkpoint racing a write, so cover that exactly.
+- done when: the model is `.Proved` at a useful size, and deliberately broken versions are caught.
+
+### S2-3 A file system that fails on purpose
+- status: todo
+- deps: S0-1
+- do: a `std.sys.Fs` layer for tests that can crash at any write, lose or tear unflushed writes, fail a flush, run out of space and damage bytes, all repeatable from a seed.
+- done when: it has its own tests, including that flushed data always survives.
+
+### S2-4 File and pages
+- status: todo
+- deps: S2-2, S2-3
+- do: create, open and lock the file; headers, page read and write, checksums, free pages, and a page cache inside the memory budget.
+- done when: damaged pages and headers are always reported and never trusted, and opening random bytes never traps (fuzzed).
+
+### S2-5 B+tree
+- status: todo
+- deps: S2-4
+- do: insert, replace, delete, look up and scan both ways; large values in overflow pages; new page copies after each checkpoint.
+- done when: long random runs match a simple in-memory model, including reopening the file.
+
+### S2-6 WAL, group commit and recovery
+- status: todo
+- deps: S2-5
+- do: checksummed records, one flush for many commits, checkpoints, and recovery on every open. After a failed flush, stop accepting writes.
+- done when: crashing at every single write in long random runs keeps every confirmed commit and shows no half-finished one.
+
+### S2-7 Transactions and history
+- status: todo
+- deps: S2-6
+- do: many open write transactions, read committed and repeatable read, row locks with deadlock detection, savepoints, old versions in the history area with cleanup at each commit, and the 10-minute limit. Refuse serializable for now.
+- done when: random concurrent histories pass an isolation check, a read held open to its limit always sees its start point, a transaction bigger than memory works, and history shrinks back afterwards.
+
+### S2-8 Memory budget and disk reserve
+- status: todo
+- deps: S2-7
+- do: count memory before allocating, spill when over budget, reserve WAL and emergency space, and watch free space.
+- done when: tests with tiny memory and a full disk give clean errors, and commit, rollback and delete still work.
+
+### S2-9 Backup
+- status: todo
+- deps: S2-7
+- do: hold one checkpoint in place and stream it to a file or pipe while writes carry on, checking each page.
+- done when: backups taken during heavy writes open and match one exact moment, and `docs/speed.md` compares the speed with a plain file copy (goal: 90%).
+
+## Step 3: first SQL
+
+### S3-1 Types and row format
+- status: todo
+- deps: S2-5
+- do: bool, int2, int4, int8, float8, numeric, text, varchar, timestamp, timestamptz and uuid: stored form, sortable key form, and Postgres text input and output.
+- done when: values and error codes match stock Postgres on random and edge-case input, and key order matches SQL order.
+
+### S3-2 SQL parser
+- status: todo
+- deps: S0-1
+- do: lexer and parser for the step 3 statements, using Ferrogres's as the reference. Literals keep their position so S3-6 can swap them out.
+- done when: Postgres's syntax errors and positions match for the supported statements, and fuzzing finds no trap.
+
+### S3-3 Catalog and table changes
+- status: todo
+- deps: S2-7, S3-1, S3-2
+- do: tables, columns and schemas stored in the database itself; `CREATE TABLE`, `DROP TABLE` and `TRUNCATE` inside transactions.
+- done when: rolling back or crashing during any of them leaves no trace.
+
+### S3-4 Run queries
+- status: todo
+- deps: S3-3
+- do: `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, `count`/`sum`/`min`/`max`/`avg`, and transaction commands. Enforce types, not null, primary key, unique and check.
+- done when: a file of SQL gives the same output on Marrow and stock Postgres.
+
+### S3-5 Library and shell
+- status: todo
+- deps: S3-4
+- do: the embedded API (`marrow.open`, query, transaction) and the `marrow app.db` shell.
+- done when: a short example program works on Windows and Linux.
+
+### S3-6 Fast lookups
+- status: todo
+- deps: S3-4
+- do: cache plans by query shape, and go straight to the row for key lookups.
+- done when: a repeated lookup skips parsing and planning, with instruction counts in `docs/speed.md`.
+
+## Step 4: server
+
+### S4-1 Simple queries
+- status: todo
+- deps: S3-4, S1-2
+- do: `marrow serve app.db` on 127.0.0.1 only: startup, simple queries, errors, notices and cancel.
+- done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
+
+### S4-2 Prepared queries and binary values
+- status: todo
+- deps: S4-1
+- done when: psycopg and node-postgres pass a test program using parameters, transactions and every step 3 type.
+
+### S4-3 `COPY` and `pgbench`
+- status: todo
+- deps: S4-2
+- done when: `pgbench -i` and its built-in tests run unchanged.
+
+### S4-4 Behave when things run low
+- status: todo
+- deps: S4-1, S2-8
+- do: the 80/85/90/95% steps in `plan.md`, spare admin connections and the `marrow_health` table.
+- done when: floods of connections, tiny memory and a full disk give the right errors, and it recovers by itself.
+
+### S4-5 Prove ACID on the real server
+- status: todo
+- deps: S4-3
+- do: kill the server at random during heavy concurrent writes, over and over, and check every confirmed commit and the isolation rules.
+- done when: a one-hour run on Linux finds nothing.
+
+### S4-6 Compare answers with Postgres
+- status: todo
+- deps: S4-3
+- do: run Ferrogres's `qfuzz` with stock Postgres as A and Marrow as B, limited to SQL we support.
+- done when: a long run shows no wrong answers. Every mismatch found becomes a test.
+
+## Step 5: go/no-go
+
+### S5-1 Race stock Postgres **STOP: user decides**
+- status: todo
+- deps: S3-6, S4-4, S4-5, S4-6, S2-9
+- do: run every ACID and low-resource test, then `pgbench` lookups and writes at 1, 8 and 32 clients with full durability on, against stock Postgres 19.
+- done when: the user has seen the results and chosen: carry on, tune more, or stop.
+
+## Later
+- **S6 Wider SQL:** serializable, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, `RETURNING`, JSONB, arrays, dates, the system tables ORMs and `\d` read, and password login.
+- **S7 Moving in:** `marrow import postgres://...`.
+- **S8 Testers:** downloads, a "what works" page, a one-command bug report and long comparison runs.
+- **Ideas:** time travel, backups of only what changed, page compression and grouped writes, automatic restart, and one crash per query once [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113) lands.
