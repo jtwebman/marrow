@@ -1,0 +1,119 @@
+/// Threads that make, empty and drop tables while others use them.
+namespace marrow
+
+priv const TABLES: u64 = 3
+priv const ROWS: u64 = 40
+priv const WORKERS: u64 = 6
+
+/// Table `t`, made for the time number `n`: its rows count up from `n * ROWS`.
+priv fn made(t: u64, n: i64, r: u64) -> str {
+    let columns = match r % 4 {
+        0 => "v int primary key, pad text"
+        1 => "pad text, v int"
+        2 => "pad text default 'x', more int unique, v int check (v >= 0)"
+        _ => "more int, pad text, w int, v int unique"
+    }
+    "create table t$t ($columns); insert into t$t (v) select a + ${n * ROWS.to_i64()} from ids"
+}
+
+/// In one transaction, puts new rows in place of all of table `t`, and counts that.
+priv fn remake(mut c: Connection, t: u64, mut r: std.rand.Rng) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let _ = c.run("begin")?
+    let n = number(c.query("update made set n = n + 1 where t = $1 returning n", [.Int4(t.to_i32())])?, 0, 0)
+    match r.below(4) {
+        0 => { let _ = c.run("truncate t$t; insert into t$t (v) select a + ${n * ROWS.to_i64()} from ids")? }
+        1 => { let _ = c.run("savepoint s; drop table t$t; create table t$t (nothing int); rollback to s; drop table t$t; ${made(t, n, r.below(4))}")? }
+        _ => { let _ = c.run("drop table t$t; ${made(t, n, r.below(4))}")? }
+    }
+    let _ = c.run(if r.below(5) == 0 { "rollback" } else { "commit" })?
+}
+
+/// Says what's wrong with table `t`, if anything.
+priv fn look(mut c: Connection, t: u64, mut r: std.rand.Rng) -> str needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let one_view = r.below(2) == 0
+    if one_view { let _ = c.run("begin isolation level repeatable read")? }
+    let n = number(c.query("select n from made where t = $1", [.Int4(t.to_i32())])?, 0, 0)
+    let x = c.query("select count(*), min(v), max(v) from t$t", [])?
+    let first = number(x, 0, 1)
+    if one_view { let _ = c.run("commit")? }
+    if number(x, 0, 0) == ROWS.to_i64() && number(x, 0, 2) == first + ROWS.to_i64() - 1 && first % ROWS.to_i64() == 0 && (first == n * ROWS.to_i64() || !one_view && first > n * ROWS.to_i64()) { return "" }
+    "t$t made $n times has ${number(x, 0, 0)} rows from $first to ${number(x, 0, 2)}, in one view: $one_view"
+}
+
+/// What it saw that can't be, or nothing.
+priv fn bustle(db: Db, who: u64, seed: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed * 100 + who))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return "connecting: ${e.message}" }
+    defer c.close()
+    for i in 0u64..60 {
+        let t = r.below(TABLES)
+        let kind = r.below(8)
+        let got: Result<str, expr.Error> = try {
+            match kind {
+                0 | 1 => {
+                    remake(mut c, t, mut r)?
+                    ""
+                }
+                2 => {
+                    let _ = c.query("update t$t set pad = $1 where v >= 0", [.Text("$who $i")])?
+                    ""
+                }
+                3 => {
+                    let _ = c.run("begin; delete from t$t; insert into t$t (v) values (-1)")?
+                    let _ = c.run("rollback")?
+                    ""
+                }
+                4 => {
+                    let _ = c.run("create table if not exists shared (a int); create schema if not exists s${r.below(2)}; create table if not exists s0.x (a int primary key)")?
+                    let _ = c.run("drop table if exists shared; drop schema if exists s${r.below(2)} cascade")?
+                    ""
+                }
+                _ => look(mut c, t, mut r)?
+            }
+        }
+        match got {
+            .Ok(wrong) => if !wrong.is_empty() { return wrong.clone() }
+            .Err(e) => {
+                // Someone else was in the way. A row that must not be less than 0 can meet a table that checks this.
+                let codes: Vec<str> = ["40001", "40P01", "55P03"]
+                let is_known = codes.contains(e.code) || kind == 3 && e.code == "23514" || kind == 4 && e.code == "3F000"
+                if !is_known { return "kind $kind on t$t: ${e.code} ${e.message}" }
+                if (try c.run("rollback")).is_err() { return "can't roll back" }
+            }
+        }
+    }
+    ""
+}
+
+test "threads that change tables never show others a half-made one" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        {
+            let db = open("app.db", Options { memory_mb: 16, most_connections: WORKERS, lock_wait_ms: 1000 })?
+            defer db.close()
+            {
+                let c = db.connect()?
+                defer c.close()
+                let _ = c.run("create table ids (a int primary key); create table made (t int primary key, n int)")?
+                for i in 0..ROWS { let _ = c.query("insert into ids values ($1)", [.Int4(i.to_i32())])? }
+                for t in 0..TABLES { let _ = c.run("insert into made values ($t, 0); ${made(t, 0, t)}")? }
+            }
+            let all = crew.Crew.new(WORKERS)
+            let said = std.tasks.for_n_bounded(WORKERS, WORKERS, { who =>
+                all.gather()
+                bustle(db, who, seed)
+            })
+            for i in 0..WORKERS { std.test.assert_eq("thread $i: ${said[i]}", said[i].is_empty(), true) }
+        }
+        let db = open("app.db", Options { create: false, memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let r = std.rand.seeded(seed)
+        for t in 0..TABLES {
+            let wrong = look(mut c, t, mut r)?
+            std.test.assert_eq("opened again: $wrong", wrong.is_empty(), true)
+        }
+        let times = number(c.query("select sum(n) from made", [])?, 0, 0)
+        std.test.assert_eq("made only $times times", times >= 10, true)
+    }
+}

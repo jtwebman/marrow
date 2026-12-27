@@ -229,7 +229,7 @@ None right now.
 ### S4-1f Memory of computed values
 - status: todo
 - deps: S4-3a, S3-4d
-- do: count what expressions make against the memory limit before it's made. Today they aren't counted, so one query with 300 columns of `''::char(10485760)`, or of a 10 MB parameter joined with `||`, takes gigabytes and ends the whole server. Also: a row of about 200 MB closes the connection without an error (40 MB is fine).
+- do: count what expressions make against the memory limit before it's made. Today they aren't counted, so one query with 300 columns of `''::char(10485760)`, or of a 10 MB parameter joined with `||`, takes gigabytes and ends the whole server. Kept plans aren't counted either: 128 for each loop (`PLAN_SETS`), each with a text of up to 16 KB, its tree, and a plan that grows with the table's columns. Nor is what `catalog.Reader` holds while a statement runs, such as every table of a schema that's dropped. Also: a row of about 200 MB closes the connection without an error (40 MB is fine).
 - done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
 
 ### S4-3e `COPY` in the library
@@ -256,7 +256,7 @@ None right now.
 - status: doing
 - note: `SIGTERM` and Ctrl-C stop the server in good order (`Loop.stop_on`, `Loop.wind_up`), except on Windows, where Blood's watcher has no file to wait for. Also done: table and column numbers in `RowDescription`, `54011` before anything is changed, `25P02` for portals of a failed transaction, and `VACUUM` beside a query that waits. Decided and written down: `fillfactor` does nothing, a constant that fails is told at `Parse`, and whoever loses a race for a name gets the same error as if they had come later.
 - deps: S4-2
-- do: `update t set a = default where a = 1 or a > a + 1 and a = 58` gave `22003` where stock updated nothing (seen once). A budget for the catalog's caches, and `LOCK_COST` measured. Threads that change tables under the race detector. Answers of a pipeline sent together at `Sync` or `Flush`, if that measures faster.
+- do: `update t set a = default where a = 1 or a > a + 1 and a = 58` gave `22003` where stock updated nothing (seen once). Threads that change tables under the race detector. Answers of a pipeline sent together at `Sync` or `Flush`, if that measures faster.
 - done when: each is done with a test, or refused with a clear error and listed in `docs/server.md`.
 
 ### S4-1b Many connections
