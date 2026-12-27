@@ -205,8 +205,8 @@ def make(seed, count):
 
     def ask(*a):
         q = "\t".join([a[0]] + [esc(None if x is None else str(x)) for x in a[1:]])
-        # Python lets half a surrogate pair through where it takes documents apart.
-        if not any("\ud800" <= c < "\ue000" for c in q):
+        # Python lets zero characters and half a surrogate pair through where it takes documents apart.
+        if not any(c == "\0" or "\ud800" <= c < "\ue000" for c in q):
             out.append(q)
 
     def about(d, clean):
