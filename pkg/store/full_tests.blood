@@ -321,6 +321,8 @@ test "a transaction that filled the disk with old versions can be rolled back, a
             s.flush()?
             faultdisk.Control.save(0)
             faultdisk.Control.power_off(r.next())
+            // Opening is cut short too, a few times, and finds the disk as full each time.
+            for _ in 0..r.below(4) { cut_opening(FullRun { script: r.next(), fills_at: 0, cut: 1 + r.below(200) })? }
             {
                 let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 9)?
                 defer s.close()
@@ -459,5 +461,337 @@ test "a disk that has no room for a moment, not even to write over something, lo
             if stop { stopped += 1 }
         }
         assert went_on > 20 && stopped > 20
+    }
+}
+
+// ---- room that isn't there ----
+
+/// The power goes out at change `at`, perhaps while a file is made longer, and then someone else fills the disk.
+priv fn cut_and_filled(at: u64, seed: u64) -> bool needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    faultdisk.Control.reset()
+    let keys: u64 = 0
+    let r = std.rand.seeded(seed)
+    {
+        let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        faultdisk.Control.arm(.CutAfter, at, seed)
+        let went: Option<()> = try add_many_rows(s, mut h, mut keys)
+        if went.is_some() { return false }
+    }
+    faultdisk.Control.power_off(seed)
+    faultdisk.Control.fill(0)
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 9)?
+    defer s.close()
+    let h = Hands.new(move pw)
+    let there = look_at_count(s, mut h.pw)?
+    assert there >= keys && there <= keys + 1
+    let end = h.fill_up(s, there)?
+    save(s, mut h.pw)?
+    for key in 0..end {
+        let x = Txn.new()
+        assert h.put(s, mut x, key, .Delete)?
+        if r.below(3) == 0 {
+            h.roll_back(s, mut x)?
+            x = Txn.new()
+            assert h.put(s, mut x, key, .Delete)?
+        }
+        h.commit(s, mut x)?
+        if key % 50 == 0 { h.clean(s)? }
+    }
+    assert look_at_count(s, mut h.pw)? == 0
+    true
+}
+
+/// `keys` is how many are surely there.
+priv fn add_many_rows(s: Store, mut h: Hands, mut keys: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    while keys < 1500 {
+        let x = Txn.new()
+        assert h.put(s, mut x, keys, .Insert { body: row_of(keys, 600) })?
+        h.commit(s, mut x)?
+        keys += 1
+        if keys % 100 == 0 { h.clean(s)? }
+        if keys % 400 == 0 { save(s, mut h.pw)? }
+        // Old versions of a row that's never there, so that history grows as well.
+        let y = Txn.new()
+        for n in 0u64..8 { assert h.put(s, mut y, 9_000_000 + n, .Insert { body: row_of(n, 600) })? }
+        h.roll_back(s, mut y)?
+    }
+}
+
+/// The changes that make a file longer, counted from when `cut_and_filled` begins to.
+priv fn growing_changes() -> Vec<u64> needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    faultdisk.Control.reset()
+    let keys: u64 = 0
+    let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+    defer s.close()
+    faultdisk.Control.trace(true)
+    add_many_rows(s, mut Hands.new(move pw), mut keys)?
+    let ops = faultdisk.Control.ops()
+    let all: Vec<u64> = []
+    for i in 0..ops.len() { if ops[i].what is .Write && ops[i].len >= 1 << 18 { all.push(i + 1) } }
+    all
+}
+
+test "what a power cut left of a longer file isn't taken for room" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let all = growing_changes()?
+        assert all.len() > 5
+        for _ in 0u64..5 { assert cut_and_filled(all[r.below(all.len())] + r.below(2), r.next())? }
+    }
+}
+
+// ---- threads ----
+
+priv const RUSH_CLIENTS: u64 = 3
+priv const RUSH_KEYS: u64 = 400
+
+/// What clients ask the writer thread for, and how often it has served them.
+priv struct Counter { priv wants: std.sync.Atomic<u64>, priv served: std.sync.Atomic<u64>, priv working: std.sync.Atomic<u64> }
+
+/// Waits as a session would. False if there's no room for something new.
+priv fn Counter.wait(q: Counter, s: Store, mut w: Worker, stop: Stop) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    match stop {
+        .Read { page, from } => {
+            if s.fetch(page, from)? is .Some(.Memory) { let _ = q.ask(1)? }
+            true
+        }
+        .Memory => {
+            let _ = q.ask(1)?
+            true
+        }
+        .NoRoom { rank } => {
+            let _ = q.ask(match rank { .Ordinary => 2, .Delete => 4, .Finish => 8 })?
+            // The writer has tried by now, but others may have been faster.
+            !(rank is .Ordinary) || s.is_roomy(.Ordinary)
+        }
+        .LogFull | .Unflushed => {
+            s.flush()?
+            true
+        }
+        .HistoryFull { rank } => match try s.spill(rank) {
+            .Ok(_) => true
+            .Err(e) => if e.is_disk_full() { false } else { fail e }
+        }
+        .Old { at } => {
+            s.fetch_old(mut w, at)?
+            true
+        }
+        .Again => true
+        _ => fail stop
+    }
+}
+
+/// Returns once the writer has seen this and served it.
+priv fn Counter.ask(q: Counter, what: u64) -> u64 needs { std.tasks.Tasks } fails { Stop } {
+    let _ = q.wants.fetch_or(what, .AcqRel)
+    let from = q.served.load(.Acquire)
+    let waits: u64 = 0
+    while q.served.load(.Acquire) < from + 2 {
+        if q.working.load(.Acquire) > 1000 || waits > 400_000 { fail .WritesStopped }
+        waits += 1
+        let _ = try std.tasks.sleep(std.time.nanos(20_000))
+    }
+    waits
+}
+
+/// The writer thread. With the disk full, only making room for something new may fail.
+priv fn Counter.serve(q: Counter, s: Store, mut pw: PageWriter) needs { std.sys.Fs } fails { Error } {
+    let round: u64 = 0
+    while q.working.load(.Acquire) > 0 {
+        round += 1
+        let wants = q.wants.swap(0, .AcqRel)
+        match try s.write_some(mut pw, 4) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        if round % 2 == 0 { match try s.checkpoint(mut pw) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e } }
+        for (bit, rank) in [(8u64, Rank.Finish), (4, .Delete)] { if wants & bit != 0 { match try s.make_room(mut pw, rank) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e } } }
+        if wants & 2 != 0 { match try s.make_room(mut pw, .Ordinary) { .Ok(_) | .Err(.Busy) => (), .Err(e) => if !e.is_disk_full() { fail e } } }
+        let _ = q.served.fetch_add(1, .AcqRel)
+    }
+}
+
+/// What a client's rows are, by key, 0 for none, and how often it was refused.
+priv struct Rushed { priv ok: bool, priv rows: Vec<u64>, priv refused: u64 }
+
+priv fn Counter.rush(q: Counter, s: Store, seed: u64, me: u64, steps: u64, mut out: Rushed) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(seed ^ (me << 40)))
+    let w = Worker.new(4096, 4)
+    defer s.retire(mut w)
+    let c = Cleaner.new()
+    for step in 1..=steps {
+        let x = Txn.new()
+        let changed: Vec<(u64, u64)> = []
+        let fits = true
+        for _ in 0..1 + r.below(4) {
+            let i = r.below(RUSH_KEYS)
+            let was = out.rows[i]
+            let version = if was != 0 && r.below(100) < 30 { 0 } else { step }
+            let body = row_of(version, 100 + version % 7 * 90)
+            let what: Write = if version == 0 { .Delete } else if was == 0 { .Insert { body } } else { .Update { body } }
+            loop {
+                match try s.write(mut w, mut x, TREE, story_key(i * RUSH_CLIENTS + me), what, .None) {
+                    .Ok(how) => {
+                        assert how is .Done
+                        changed.push((i, was))
+                        out.rows[i] = version
+                        break
+                    }
+                    .Err(stop) => if !q.wait(s, mut w, stop)? {
+                        assert version != 0
+                        fits = false
+                        break
+                    }
+                }
+            }
+            if !fits { break }
+        }
+        if !fits || r.below(8) == 0 {
+            if !fits { out.refused += 1 }
+            while (try s.roll_back(mut w, mut x)) is .Err(stop) { assert q.wait(s, mut w, stop)? }
+            for back in 0..changed.len() {
+                let (i, was) = changed[changed.len() - 1 - back]
+                out.rows[i] = was
+            }
+        } else {
+            loop { match try s.commit(mut w, mut x) { .Ok(_) => break, .Err(stop) => assert q.wait(s, mut w, stop)? } }
+        }
+        if step % 5 == 0 { s.flush()? }
+        if me == 0 && step % 8 == 0 {
+            while (try s.clean(mut w, mut c)) is .Err(stop) { assert q.wait(s, mut w, stop)? }
+            s.drop_history()
+        }
+    }
+    s.flush()?
+}
+
+priv fn rush(s: Store, move pw: PageWriter, seed: u64) -> Vec<Rushed> needs { std.sys.Fs, std.tasks.Tasks } {
+    let q = Counter { wants: std.sync.Atomic.new<u64>(0), served: std.sync.Atomic.new<u64>(0), working: std.sync.Atomic.new<u64>(RUSH_CLIENTS) }
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let all_of_them = crew.Crew.new(RUSH_CLIENTS + 1)
+    let done = std.tasks.for_n_bounded(RUSH_CLIENTS + 1, RUSH_CLIENTS + 1, { turn =>
+        all_of_them.gather()
+        let out = Rushed { ok: false, rows: [], refused: 0 }
+        if turn == 0 {
+            if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                let mine = given
+                out.ok = (try q.serve(s, mut mine)).is_ok()
+                // Nobody would get an answer any more.
+                if !out.ok { q.working.store(2000, .Release) }
+            }
+            return out
+        }
+        out.rows = Vec.filled<u64>(RUSH_KEYS, 0)
+        let went: Option<()> = try q.rush(s, seed, turn - 1, 250, mut out)
+        out.ok = went.is_some()
+        let _ = q.working.fetch_sub(1, .AcqRel)
+        out
+    })
+    let _ = std.sync.Mutex.into_inner(move hand_over)
+    done
+}
+
+test "threads that change rows on a full disk never keep a checkpoint, a delete, a commit or a rollback from having room" (seed: u64) {
+    let refused: u64 = 0
+    provide { faultdisk.Disk, std.sys.SimFs, std.tasks.PoolTasks } {
+        for round in 0u64..1 {
+            faultdisk.Control.reset()
+            let rows: Map<u64, Cell> = Map.new<u64, Cell>()
+            {
+                let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+                defer s.close()
+                faultdisk.Control.fill(0)
+                let done = rush(s, move pw, seed ^ round << 32)
+                for d in done { assert d.ok }
+                for me in 0..RUSH_CLIENTS {
+                    refused += done[me + 1].refused
+                    for i in 0..RUSH_KEYS {
+                        let version = done[me + 1].rows[i]
+                        if version != 0 { rows.insert(i * RUSH_CLIENTS + me, Cell { seed: version, len: 100 + version % 7 * 90, big: [] }) }
+                    }
+                }
+            }
+            faultdisk.Control.power_off(seed)
+            let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 9)?
+            defer s.close()
+            let first = look_at(s, mut pw, TREE, rows)?
+            assert first.wrong == .None && first.markers == 0 && first.pages == s.pages()
+        }
+    }
+    assert refused > 0
+}
+
+// ---- counting ----
+
+/// Pages with numbers below `next`, some of them freed. Changes get LSNs that count up.
+priv struct Pile { priv next: u64, priv live: Vec<u64>, priv lsn: u64 }
+
+/// Changes one page: adds, changes or frees it.
+priv fn Pile.change_one(mut m: Pile, p: Pager, mut r: std.rand.Rng) -> bool needs { std.sys.Fs } fails { Error } {
+    m.lsn += 10
+    if m.live.is_empty() || r.below(3) == 0 {
+        let bytes: Vec<u8> = Vec.zeroed_u8(p.file.page_size)
+        stamp(mut bytes, m.next, m.lsn)
+        if !(p.add_page(m.next, bytes, m.lsn, m.lsn) is .Loaded) { return false }
+        m.live.push(m.next)
+        m.next += 1
+        return true
+    }
+    let i = r.below(m.live.len())
+    if !(p.load(m.live[i])? is .Loaded) { return false }
+    if r.below(10) == 0 {
+        assert free_page(p, m.live[i], m.lsn)
+        let _ = try m.live.swap_remove(i)
+    } else { assert change(p, m.live[i], m.lsn, m.lsn) }
+    true
+}
+
+/// How many pages may wait to be written, those that do now included. They're no reason for even higher numbers.
+priv fn Pile.limit(m: Pile, p: Pager, w: PageWriter) -> u64 { w.count(p, m.next.saturating_sub(p.cache.changed.load(.Relaxed))).limit(0) }
+
+test "as many pages as may be changed can always be written, with every checkpoint after that, without a single new slot" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        create_file(PATH, NewFile { page_size: 4096, database: 9 })?.close()
+        let OpenPager { pager: p, writer: w, header: _, pages: _, txns: _ } = open_pager(open_file(PATH)?, 6 * MIN_FRAMES)?
+        defer p.close()
+        let per = entries_per_page(4096)
+        // Near where the map gets another level, so that it does so while there's little room.
+        let first = [1u64, per - 30, per * per - 30][r.below(3)]
+        // There's a page with the first number and one with the last before that, as if all were there.
+        for page in [0u64, first] { put_new(p, mut w, page, 1, 10)? }
+        do_checkpoint(mut w, p, move Header { replay_from: 90, ..w.writer.header() }, mut Bits.new(first + 1))?
+        let m = Pile { next: first + 1, live: [first], lsn: 1000 }
+        let (tight, checkpoints) = (0u64, 0u64)
+        for _ in 0u64..600 {
+            let limit = m.limit(p, w)
+            let changed = p.cache.changed.load(.Relaxed)
+            assert limit >= changed
+            if limit < 1 + r.below(60) {
+                w.writer.grow(p.file, w.slots.len() + 1 + r.below(4))?
+                w.slots.grow(w.writer.room())
+                continue
+            }
+            // Usually as many as there may be.
+            let most = if r.below(4) == 0 { changed + r.below(limit - changed + 1) } else { limit }
+            while p.cache.changed.load(.Relaxed) < most { if !m.change_one(p, mut r)? { break } }
+            if p.cache.changed.load(.Relaxed) == limit { tight += 1 }
+            let slots = w.slots.len()
+            for _ in 0..r.below(3) * r.below(40) {
+                let frame = r.below(p.cache.frames())
+                if !is_map_page(p.cache.page_in(frame)) { let _ = w.write_out(p, frame, std.u64.MAX)? }
+            }
+            assert m.limit(p, w) >= p.cache.changed.load(.Relaxed)
+            if r.below(3) > 0 {
+                // Some of the changes may come after its start.
+                let from = m.lsn + 1 - r.below(2) * r.below(300)
+                let pages = Bits.new(m.next)
+                do_checkpoint(mut w, p, move Header { replay_from: from - from % 3, ..w.writer.header() }, mut pages)?
+                checkpoints += 1
+            }
+            assert m.limit(p, w) >= p.cache.changed.load(.Relaxed)
+            let _ = w.take_freed()
+            assert w.slots.len() == slots
+        }
+        assert tight > 50 && checkpoints > 50
     }
 }
