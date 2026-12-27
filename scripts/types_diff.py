@@ -16,6 +16,8 @@ NUMBERS = "int2 int4 int8 numeric float8 float4".split()
 TEXTS = ("text", "varchar", "bpchar")
 OID = dict(bool=16, int2=21, int4=23, int8=20, float8=701, numeric=1700, text=25, varchar=1043, bpchar=1042,
            timestamp=1114, timestamptz=1184, uuid=2950, float4=700, oid=26, name=19, char=18, xid=28)
+ARRAY_OID = dict(_bool=1000, _int2=1005, _int4=1007, _int8=1016, _float8=1022, _numeric=1231, _text=1009, _varchar=1015, _bpchar=1014,
+                 _timestamp=1115, _timestamptz=1185, _uuid=2951, _float4=1021, _oid=1028, _name=1003, _char=1002, _xid=1011)
 ZONES = ["UTC", "EST5EDT4,M3.2.0,M11.1.0", "<+0530>-5:30", "-3", "AAA-10BBB,M10.1.0,M4.1.0/3", "XXX3YYY2,J60/0,300",
          "QQQ-1RRR", "7.25"]
 

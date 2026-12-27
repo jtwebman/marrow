@@ -25,6 +25,7 @@ pub enum Value {
     Name(str)
     Char(u8)
     Xid(u32)
+    Array(Array)
 }
 
 pub fn Value.is_null(v: Value) -> bool { v is .Null }
@@ -32,17 +33,19 @@ pub fn Value.is_null(v: Value) -> bool { v is .Null }
 /// Roughly how many bytes of memory it takes.
 pub fn Value.weight(v: Value) -> u64 {
     match v {
-        .Text(s) | .Bpchar(s) | .Name(s) => 32 + s.len()
+        .Text(s) | .Bpchar(s) | .Name(s) => 56 + s.len()
         .Numeric(n) => 64 + 2 * n.digits.len()
-        _ => 32
+        .Array(a) => 96 + a.bytes.len()
+        _ => 56
     }
 }
 
-/// At least how many bytes its text takes. A few digits can stand for a long number: `1e100000`.
+/// Its text never takes more bytes than this. A few digits can stand for a long number: `1e100000`.
 pub fn Value.text_room(v: Value) -> u64 {
     match v {
         .Text(s) | .Bpchar(s) | .Name(s) => s.len()
         .Numeric(n) => ((std.num.max(n.weight + 1, 1)) * DIGIT_LEN + n.scale + 2).to_u64()
+        .Array(a) => array_room(a)
         _ => 64
     }
 }
@@ -67,7 +70,19 @@ pub fn Value.type_of(v: Value) -> Option<Type> {
         .Name(_) => .Name
         .Char(_) => .Char
         .Xid(_) => .Xid
+        .Array(a) => a.of
     })
+}
+
+/// Every element may need quotes, with a backslash before each byte, a comma, and a brace for each dimension.
+priv fn array_room(a: Array) -> u64 {
+    let around = 3 + 2 * a.dim_count()
+    // A number or a time takes 45 bytes at most, and needs no backslashes.
+    if a.item.fixed_size() is .Some(_) { return 200 + a.count * (45 + around) }
+    if !(a.item is .Numeric) { return 200 + 2 * a.size() + a.count * around }
+    let room: u64 = 200
+    for i in 0..a.count { room += a.get(i).text_room() + around }
+    room
 }
 
 // ---- text ----
@@ -90,6 +105,8 @@ pub fn Value.parse(t: Type, text: str, typmod: i32, env: Env) -> Value fails { E
         .Name => .Name(clip_name(text))
         .Char => .Char(parse_char(text))
         .Xid => .Xid(parse_oid(text, t)?)
+        .Int2vector | .Oidvector => .Array(parse_vector(t, text)?)
+        .Array(_) => .Array(parse_array(t, text, typmod, env)?)
     }
 }
 
@@ -110,6 +127,7 @@ pub fn Value.push_text(v: Value, mut out: str, env: Env) {
         .Float4(x) => push_float4(mut out, x)
         .Oid(x) | .Xid(x) => std.text.push_u64(mut out, x.to_u64())
         .Char(c) => push_char(mut out, c)
+        .Array(a) => push_array_text(mut out, a, env)
     }
 }
 
@@ -128,14 +146,15 @@ pub fn Value.compare(a: Value, b: Value) -> Option<std.Ordering> fails { Error }
     let .Some(y) = b.type_of() else { return .None }
     .Some(match (a, b) {
         (.Bool(p), .Bool(q)) => p.cmp(q)
-        (.Text(p) | .Name(p), .Text(q) | .Name(q)) => std.bytes.of_str(p).cmp(std.bytes.of_str(q))
-        (.Bpchar(p), .Bpchar(q)) => std.bytes.of_str(p)[..trimmed_len(p)].cmp(std.bytes.of_str(q)[..trimmed_len(q)])
+        (.Text(p) | .Name(p), .Text(q) | .Name(q)) => compare_bytes(p, q)
+        (.Bpchar(p), .Bpchar(q)) => compare_trimmed(p, q)
         (.Timestamp(p), .Timestamp(q)) | (.Timestamptz(p), .Timestamptz(q)) => p.cmp(q)
         (.Uuid(p), .Uuid(q)) => p.cmp(q)
         (.Oid(p), .Oid(q)) | (.Xid(p), .Xid(q)) => p.cmp(q)
         (.Xid(p), .Int4(q)) => p.cmp(q.to_u32())
         (.Char(p), .Char(q)) => p.cmp(q)
         (.Numeric(p), .Numeric(q)) => p.cmp(q)
+        (.Array(p), .Array(q)) if p.item == q.item => p.compare(q)?
         _ => match wider(x, y) {
             .Some(.Float8 | .Float4) => cmp_float8(as_float8(a)?, as_float8(b)?)
             .Some(.Numeric) => as_numeric(a).cmp(as_numeric(b))
@@ -175,13 +194,14 @@ impl std.Eq for Value {
             (.Float8(x), .Float8(y)) => cmp_float8(x, y) is .Equal
             (.Numeric(x), .Numeric(y)) => x == y
             (.Text(x), .Text(y)) => x == y
-            (.Bpchar(x), .Bpchar(y)) => std.bytes.of_str(x)[..trimmed_len(x)] == std.bytes.of_str(y)[..trimmed_len(y)]
+            (.Bpchar(x), .Bpchar(y)) => compare_trimmed(x, y) is .Equal
             (.Timestamp(x), .Timestamp(y)) | (.Timestamptz(x), .Timestamptz(y)) => x == y
             (.Uuid(x), .Uuid(y)) => x == y
             (.Float4(x), .Float4(y)) => cmp_float8(x.to_f64(), y.to_f64()) is .Equal
             (.Oid(x), .Oid(y)) | (.Xid(x), .Xid(y)) => x == y
             (.Name(x), .Name(y)) => x == y
             (.Char(x), .Char(y)) => x == y
+            (.Array(x), .Array(y)) => x == y
             _ => false
         }
     }
@@ -191,8 +211,8 @@ impl std.Eq for Value {
 impl std.SipHash for Value {
     fn sip_hash(v: Value, key: std.crypto.SipKey) -> u64 {
         match v {
-            .Text(s) | .Name(s) => key.hash13(std.bytes.of_str(s))
-            .Bpchar(s) => key.hash13(std.bytes.of_str(s)[..trimmed_len(s)])
+            .Text(s) | .Name(s) => key.hash13(s)
+            .Bpchar(s) => hash_trimmed(key, s)
             _ => {
                 let bytes: Vec<u8> = Vec.new()
                 v.push_key(mut bytes, ASC)

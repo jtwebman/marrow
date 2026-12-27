@@ -1,0 +1,124 @@
+/// `ARRAY[..]`, subscripts, and `= ANY (array)`.
+namespace expr
+
+priv fn number_of(source: str) -> u32 {
+    let known = calls.named(source)
+    assert known.is_some()
+    known ?? 0
+}
+
+/// `want` is the array type of a cast around it, which its elements are cast to one by one.
+fn Binder.array(mut b: Binder, raw: sql.List<sql.Expr>, want: Option<types.Type>, typmod: i32, at: u32) -> u32 fails { Error } {
+    let items: Vec<u32> = []
+    let nested = false
+    for i in 0..raw.len {
+        let id = b.ast.item(raw, i)
+        let inner = b.ast.node(id)
+        let x = if inner.expr is .Array { items: under } { b.array(under, want, typmod, inner.at)? } else { b.expr(id)? }
+        nested = nested || b.node(x).of is .Some(.Array(_))
+        items.push(x)
+    }
+    let of = want ?? b.array_type(items, at)?
+    let each = if nested { of } else { of.element() ?? of }
+    for i in 0..items.len() {
+        items[i] = if want.is_none() { b.to_common(items[i], each, "ARRAY")? } else {
+            b.coerce(items[i], each, typmod, .Explicit, sql.NOWHERE)? ?? {
+                fail b.error("42846", "cannot cast type ${shown_type(b.node(items[i]).of)} to ${each.name()}", b.at(items[i]))
+            }
+        }
+    }
+    let args = put_ids(mut b.all, items)
+    let kind = Kind.Call { function: number_of(if nested { "[[..]]" } else { "[..]" }), args, strict: false, fixed: true }
+    put(mut b.all, Node { kind, of: .Some(of), typmod, start: at })
+}
+
+priv fn Binder.array_type(b: Binder, items: [u32], at: u32) -> types.Type fails { Error } {
+    if items.is_empty() {
+        fail hinted(b.error("42P18", "cannot determine type of empty array", at), "Explicitly cast to the desired type, for example ARRAY[]::integer[].")
+    }
+    let item = b.common_type(items, "ARRAY")? ?? .Text
+    if item is .Array(_) { item } else { item.array() ?? item }
+}
+
+/// `a[1][2]`, or a part of an array when one of them is `[1:2]`.
+fn Binder.access(mut b: Binder, base: sql.Id<sql.Expr>, steps: sql.List<sql.Step>, at: u32) -> u32 fails { Error } {
+    let array = b.expr(base)?
+    let sliced = false
+    for i in 0..steps.len {
+        match b.ast.step(b.ast.item(steps, i)) {
+            .Field(_) | .Star => fail b.cannot("fields of a value", at)
+            .Slice { .. } => sliced = true
+            .Index(_) => {}
+        }
+    }
+    let given = b.node(array).of
+    let item: Option<types.Type> = if given is .Some(t) { t.element() } else { .None }
+    let .Some(item) = item else {
+        fail b.error("42804", "cannot subscript type ${shown_type(given)} because it does not support subscripting", b.at(array))
+    }
+    if steps.len.to_u64() > types.MAX_DIMS { fail placed(types.too_many_dims(), b.ast.position(at)) }
+    let of = item.array() ?? item
+    let whole = b.coerce(array, of, b.node(array).typmod, .Implicit, sql.NOWHERE)? ?? array
+    let args: Vec<u32> = [whole]
+    let written: i32 = 0
+    if sliced { args.push(0) }
+    for i in 0..steps.len {
+        match b.ast.step(b.ast.item(steps, i)) {
+            .Index(raw) => {
+                if sliced {
+                    // Next to a slice, `[3]` means `[1:3]`.
+                    written |= 1i32 << (2 * i).to_i32()
+                    args.push(put_const(mut b.all, .Int4(1), .Some(.Int4), at))
+                }
+                written |= 1i32 << (2 * i + 1).to_i32()
+                args.push(b.subscript(.Some(raw), at)?)
+            }
+            .Slice { low, high } => {
+                if low.is_some() { written |= 1i32 << (2 * i).to_i32() }
+                if high.is_some() { written |= 1i32 << (2 * i + 1).to_i32() }
+                args.push(b.subscript(low, at)?)
+                args.push(b.subscript(high, at)?)
+            }
+            _ => {}
+        }
+    }
+    if sliced { args[1] = put_const(mut b.all, .Int4(written), .Some(.Int4), at) }
+    let list = put_ids(mut b.all, args)
+    let kind = Kind.Call { function: number_of(if sliced { "[:]" } else { "[]" }), args: list, strict: !sliced, fixed: true }
+    put(mut b.all, Node { kind, of: .Some(if sliced { of } else { item }), typmod: b.node(whole).typmod, start: leftmost(at, b.at(whole)) })
+}
+
+priv fn Binder.subscript(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, at: u32) -> u32 fails { Error } {
+    let .Some(id) = raw else { return put_const(mut b.all, .Null, .Some(.Int4), at) }
+    let x = b.expr(id)?
+    b.coerce(x, .Int4, types.NO_TYPMOD, .Assignment, sql.NOWHERE)? ?? {
+        fail b.error("42804", "array subscript must have type integer", b.at(x))
+    }
+}
+
+/// `arg op ANY (array)`: true when it's true of one element, or with `every`, of all.
+fn Binder.any_array(mut b: Binder, arg: sql.Id<sql.Expr>, op: sql.Names, every: bool, raw: sql.Id<sql.Expr>, at: u32) -> u32 fails { Error } {
+    let left = b.expr(arg)?
+    let array = b.expr(raw)?
+    let shown = b.dotted(op)
+    let k = b.keep(left)
+    if b.node(array).of is .None {
+        // What the operator would take next to a literal without a type is what the elements are.
+        let name = b.operator_name(op, shown, .Some(k.node), array, at)?
+        let tried = b.operator(name, shown, .Some(b.reuse(k)), put_const(mut b.all, .Null, .None, b.at(array)), at)?
+        let of: types.Type = .Text
+        for id in arguments(b.all, b.node(tried).kind) { of = b.node(id).of ?? .Text }
+        array = b.coerce(array, of.array() ?? of, types.NO_TYPMOD, .Implicit, sql.NOWHERE)? ?? array
+    }
+    let given = b.node(array).of
+    let item: Option<types.Type> = if given is .Some(t) { t.element() } else { .None }
+    if item is .None { fail b.error("42809", "op ANY/ALL (array) requires array on right side", at) }
+    b.slots += 1
+    let slot = b.slots - 1
+    let element = put(mut b.all, Node { kind: .Slot { slot, counted: false }, of: item, typmod: b.node(array).typmod, start: b.at(array) })
+    let name = b.operator_name(op, shown, .Some(k.node), element, at)?
+    let body = b.operator(name, shown, .Some(b.reuse(k)), element, at)?
+    if !(b.node(body).of is .Some(.Bool)) { fail b.error("42809", "op ANY/ALL (array) requires operator to yield boolean", at) }
+    let id = b.add(.Each { slot, array, body, every }, .Bool, leftmost(at, b.at(left)))
+    b.release(k, id)
+}

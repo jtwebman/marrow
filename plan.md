@@ -14,11 +14,25 @@
 - **Time limit:** a transaction can stay open for 10 minutes by default, idle or busy, then it's rolled back with a clear error. Set it per database, user or session with Postgres's own `transaction_timeout`; `0` means no limit. A limit that a client sets inside a transaction replaces the default from then on, because Postgres has no default that could stand in its way; one the client chose earlier isn't replaced, as in Postgres (decided 2026-12-27). Backups, `COPY` loads and index builds are exempt: a load or a build gets 10 more minutes whenever it gets further, so only one that's stuck is ended. A limit that a client chose counts for them too, as in Postgres (2026-12-27).
 - **Time travel (later):** keep history for a chosen time, so you can query a table as it was an hour ago or undo a bad `DELETE`.
 - **Fast by design:** cache plans by query shape, skip the planner for key lookups, and save many commits with one disk flush.
+- **Like Postgres, not a copy of it** (the user's call, 2026-12-27). Drivers, ORMs and the usual tools must work without changes, answers must be right, and an error needs the right code. Beyond that, differ wherever it's simpler or faster: the words of an error, which of two mistakes comes first, odd corners nobody relies on. Never make common queries slower just to match. Differences that a user could notice go in the docs.
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
 - **One file is one database,** named like the file. A client that names no database asks for one named after its user, and is let in too, so that `psql` works without options. Any other name is refused, so nobody ends up in the wrong database.
 - **Safe defaults:** listens only on this computer until password login works. TLS goes in front, because Blood's own is unaudited.
-- **Text sorts by its bytes and knows every letter** (decided 2026-12-27): the same as Postgres's built-in `C.UTF-8` locale, so `lower('É')` is `é` and `ILIKE` finds it, and an order never changes with the operating system. Blood's Unicode is 18 and Postgres 19's is 17, which only differ in letters that are new.
+- **Text sorts as people expect** (the user's call, 2026-12-27): Unicode's own order by default, languages that differ from it on top, and `COLLATE "C"` for whoever wants bytes. It's built in, so an order never changes with the operating system. Until S6-8c is done, text sorts by its bytes.
+- **Changing case knows every letter** (decided 2026-12-27), as Postgres's built-in `C.UTF-8` does: `lower('É')` is `é` and `ILIKE` finds it. Blood's Unicode is 18 and Postgres 19's is 17, which only differ in letters that are new.
 - **Big sorts may use 10 GB of temporary files** (`temp_mb`, decided 2026-12-27). Postgres has no limit, but one bad query that fills the disk would stop everyone's commits.
+
+## Decided without asking
+The user wants to hear of each of these when it's made, and can change any of them. They've seen those up to 2026-12-27 and are fine with them.
+- **A running backup is cancelled** when the disk is full and a change needs the room it holds.
+- **Sorts may take 10 GB of temporary files,** then the query fails.
+- **Defaults:** 8 KB pages, 256 MB of memory, 10,000 connections, 4 event loops.
+- **A backup shows the moment it started.**
+- **`VACUUM` does nothing and `VACUUM FULL` is refused.**
+- **One file is one database,** and other names are refused.
+- **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.
+- **The library starts no threads.**
+- **How much disk is set aside** grows with the database, and belongs to the kind of storage. The user asked for a small start.
 
 ## Where it runs
 - **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.
@@ -100,6 +114,9 @@ Each step starts before the next is needed, and ends by itself once there's room
    **Other places to keep the data** (the user's idea, 2026-12-27): storage only ever goes through Blood's file service, `std.sys.Fs`, so a program can put something else there. That stays a rule: no file access past it, and nothing that assumes a real disk. On top of it:
    - **In memory:** `:memory:` as in SQLite, for tests and for `marrow lint`. It runs the same code on files that live in memory, so it can't behave differently, and it counts in the memory budget.
    - **In a browser, later:** WebAssembly on one thread, with the browser's private files (OPFS) or IndexedDB as storage. "Committed" is only said after the browser says it's stored, and the docs must say what a browser really promises.
+   **Tables made for a job** (the user's idea, 2026-12-27): options in `CREATE TABLE .. WITH (..)`, which Postgres's syntax already has, make a table better at one thing than Postgres is. An ordinary table stays the default, every option says what it costs, and answers, isolation and crash safety are the same for all of them. Time series come first: appended in blocks, old blocks stored by column and compressed, rollups that change in the same transaction, and old blocks dropped whole. Rows already lie in the order of their primary key, so `(sensor, time)` keeps a sensor's rows together.
+   **Rules for rows and columns** (the user's idea, 2026-12-27): who sees and changes which rows and columns, checked by the database itself, in Postgres's own syntax and off unless a table asks for it.
+   **Request context** (the user's wish, 2026-12-27): programs share a few connections and one database user between all their own users. So a transaction can say which user and which trace it's for, in ways that today's drivers and OpenTelemetry already have. It shows in logs and lists of running queries, and rules for rows can use it.
 7. **Moving in:** `marrow import postgres://...` copies tables and data from a running Postgres.
 8. **Open it to testers:** downloads, a "what works" page, a one-command bug report, and long random runs compared with stock Postgres.
 

@@ -36,7 +36,15 @@ priv enum Step {
     Best { a: u32, out: u32, greatest: bool }
     InList { a: u32, list: u32, out: u32, negated: bool }
     InRegisters { a: u32, first: u32, len: u32, out: u32, negated: bool }
-    Call { function: u32, first: u32, len: u32, out: u32, strict: bool }
+    Call { function: u32, of: types.Type, first: u32, len: u32, out: u32, strict: bool }
+    /// `a op ANY (list)`, without steps for each element. `known` is a place for the elements in order, or `UNUSED`.
+    AnyCompare { op: Comparison, a: u32, list: u32, out: u32, every: bool, known: u32 }
+    /// Starts going through the array in `list`, or goes to `to` when it's null.
+    EachStart { list: u32, at: u32, out: u32, to: u32, every: bool }
+    /// Puts the next element in `element`, or goes to `to` when there's none.
+    EachNext { list: u32, at: u32, element: u32, to: u32 }
+    /// Takes in the answer for one element, and goes to `to` when that settles it.
+    EachJoin { a: u32, out: u32, to: u32, every: bool }
 }
 
 /// A constant IN list, sorted, without its nulls.
@@ -55,6 +63,8 @@ pub struct Program {
     /// Which parameter goes in which register.
     priv params: Vec<(u32, u32)>
     priv inputs: Vec<Input>
+    /// How many arrays a machine may keep in order, because they're the same for every row.
+    priv known: u32
     priv registers: u32
     priv result: u32
 }
@@ -132,7 +142,7 @@ pub fn Program.weight(p: Program) -> u64 {
 
 /// A program that says null.
 pub fn Program.null() -> Program {
-    Program { of: .None, typmod: types.NO_TYPMOD, steps: [], nodes: [], consts: [.Null], lists: [], params: [], inputs: [], registers: 1, result: 0 }
+    Program { of: .None, typmod: types.NO_TYPMOD, steps: [], nodes: [], consts: [.Null], lists: [], params: [], inputs: [], known: 0, registers: 1, result: 0 }
 }
 
 priv struct Builder {
@@ -150,7 +160,7 @@ priv struct Builder {
 }
 
 priv fn build(f: Folder, roots: [u32], filter: bool, x: Bound) -> Program fails { Error } {
-    let p = Program { of: x.of, typmod: if filter { types.NO_TYPMOD } else { f.node(roots[0]).typmod }, steps: [], nodes: [], consts: [], lists: [], params: [], inputs: [], registers: 0, result: 0 }
+    let p = Program { of: x.of, typmod: if filter { types.NO_TYPMOD } else { f.node(roots[0]).typmod }, steps: [], nodes: [], consts: [], lists: [], params: [], inputs: [], known: 0, registers: 0, result: 0 }
     let b = Builder { f, p, places: Vec.filled(f.out.nodes.len(), UNUSED), slots: Vec.filled(f.slots.len(), UNUSED), loaded: [], recent: [], next: 0, heft: 0 }
     b.assign_registers(roots)?
     if roots.len() == 1 {
@@ -169,7 +179,7 @@ priv fn build(f: Folder, roots: [u32], filter: bool, x: Bound) -> Program fails 
         b.p.result = out
     }
     assert filter || roots.len() == 1
-    let done = std.mem.replace(mut b.p, Program { of: .None, typmod: 0, steps: [], nodes: [], consts: [], lists: [], params: [], inputs: [], registers: 0, result: 0 })
+    let done = std.mem.replace(mut b.p, Program { of: .None, typmod: 0, steps: [], nodes: [], consts: [], lists: [], params: [], inputs: [], known: 0, registers: 0, result: 0 })
     done
 }
 
@@ -199,7 +209,7 @@ priv fn Builder.assign_registers(mut b: Builder, roots: [u32]) fails { Error } {
                     b.slots[slot] = slots.len().to_u32()
                     slots.push(slot)
                 }
-                used[b.f.slots[slot] ?? 0] = true
+                if b.f.slots[slot] is .Some(value) { used[value] = true }
             }
             .In { arg, items, .. } if b.f.all_const(items) => used[arg] = true
             _ => for a in arguments(b.f.out, k) { used[a] = true }
@@ -271,6 +281,9 @@ priv fn Builder.land(mut b: Builder, at: u64) {
         .Skip { .. } => .Skip(here)
         .SkipUnless { a, .. } => .SkipUnless { a, to: here }
         .SkipIfSet { a, .. } => .SkipIfSet { a, to: here }
+        .EachStart { list, at: place, out, every, .. } => .EachStart { list, at: place, out, to: here, every }
+        .EachNext { list, at: place, element, .. } => .EachNext { list, at: place, element, to: here }
+        .EachJoin { a, out, every, .. } => .EachJoin { a, out, to: here, every }
         s => s
     }
 }
@@ -322,7 +335,8 @@ priv fn Builder.emit(mut b: Builder, id: u32, want: Option<u32>) -> u32 fails { 
         }
         .Case { whens, otherwise } => b.case_of(whens, otherwise, want)?
         .In { arg, items, negated } => b.in_list(arg, items, negated, want)?
-        .Call { function, args, strict, .. } => b.call(function, args, strict, want)?
+        .Each { slot, array, body, every } => b.each(slot, array, body, every, want)?
+        .Call { function, args, strict, .. } => b.call(function, n.of ?? .Text, args, strict, want)?
     }
 }
 
@@ -451,22 +465,58 @@ priv fn Builder.in_a_row(mut b: Builder, items: Ids) -> u32 fails { Error } {
     first
 }
 
-priv fn Builder.call(mut b: Builder, function: u32, args: Ids, strict: bool, want: Option<u32>) -> u32 fails { Error } {
+priv fn Builder.call(mut b: Builder, function: u32, of: types.Type, args: Ids, strict: bool, want: Option<u32>) -> u32 fails { Error } {
     let before = b.next
     let first = b.in_a_row(args)?
     b.next = before
     let out = want ?? b.temporary()
-    b.step(.Call { function, first, len: args.len, out, strict })
+    b.step(.Call { function, of, first, len: args.len, out, strict })
     out
+}
+
+/// An operator with every element of an array.
+priv fn Builder.each(mut b: Builder, slot: u32, array: u32, body: u32, every: bool, want: Option<u32>) -> u32 fails { Error } {
+    let before = b.next
+    let list = b.emit(array, .None)?
+    if b.f.node(body).kind is .Compare { op, left, right } && b.f.node(right).kind is .Slot { slot: s, .. } && s == slot && !b.f.uses(left, slot) {
+        let a = b.emit(left, .None)?
+        b.next = before
+        let out = want ?? b.temporary()
+        let same = op is .Eq | .Ne && every == (op is .Ne) && b.f.node(array).kind is .Param { .. } && !is_zoned_pair(b.f.node(left).of, b.f.node(right).of)
+        b.step(.AnyCompare { op, a, list, out, every, known: if same { b.p.known } else { UNUSED } })
+        if same { b.p.known += 1 }
+        return out
+    }
+    let out = want ?? b.temporary()
+    let at = b.temporary()
+    let element = if b.slots[slot] == UNUSED { b.temporary() } else { b.slots[slot] }
+    // Columns are asked for once, not for each element.
+    b.load_all(body)?
+    let start = b.jump(.EachStart { list, at, out, to: 0, every })
+    let again = b.p.steps.len()
+    let done = b.jump(.EachNext { list, at, element, to: 0 })
+    let a = b.emit(body, .None)?
+    let settled = b.jump(.EachJoin { a, out, to: 0, every })
+    b.step(.Skip(again.to_u32()))
+    for x in [start, done, settled] { b.land(x) }
+    b.next = if want is .Some(_) { before } else { std.num.max(before, out + 1) }
+    out
+}
+
+priv fn Builder.load_all(mut b: Builder, id: u32) fails { Error } {
+    let k = b.f.node(id).kind
+    if k is .Column { .. } | .Aggregate { .. } { let _ = b.emit(id, .None)? } else { for a in arguments(b.f.out, k) { b.load_all(a)? } }
 }
 
 priv fn constant_items(f: Folder, items: Ids) -> Items {
     let values: Vec<types.Value> = []
-    let has_null = false
-    for i in 0..items.len {
-        let v = f.out.consts[f.const_place(item(f.out, items, i))].clone()
-        if v.is_null() { has_null = true } else { values.push(move v) }
-    }
-    values.sort_by { x, y => x.compare_sorted(y, types.ASC) ?? .Equal }
-    Items { values, has_null }
+    for i in 0..items.len { values.push(f.out.consts[f.const_place(item(f.out, items, i))].clone()) }
+    in_order(move values)
+}
+
+priv fn in_order(move all: Vec<types.Value>) -> Items {
+    let count = all.len()
+    all.retain { v => !v.is_null() }
+    all.sort_by { x, y => x.compare_sorted(y, types.ASC) ?? .Equal }
+    Items { has_null: all.len() < count, values: all }
 }
