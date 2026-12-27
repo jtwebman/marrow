@@ -1,0 +1,157 @@
+/// Finding one value inside another without reading the rest.
+namespace jsonb
+
+/// One step into a value.
+pub enum Place {
+    /// `-> 'name'`: a field of an object.
+    Field(str)
+    /// `-> 2`: an element of an array, counted from the end when it's below zero.
+    Element(i64)
+    /// A step of `#>`: a field of an object, or an element of an array if it's a number.
+    Either(str)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+@derive(Copy)
+priv enum Stage { Shape, Search, Values, Entry }
+
+/// Follows a path into a value whose bytes come in parts. When a part doesn't have what's needed, `step` fails with
+/// `Need`; call it again with a part that does, and it goes on from there.
+pub struct Finder {
+    priv level: u64
+    priv at: Span
+    priv stage: Stage
+    priv shape: Shape
+    priv low: u64
+    priv high: u64
+    priv values: u64
+}
+
+/// `size` is the whole value's.
+pub fn Finder.new(size: u64) -> Finder {
+    let shape = Shape { object: false, count: 0, width: 1 }
+    Finder { level: 0, at: Span { from: 0, to: size }, stage: .Shape, shape, low: 0, high: 0, values: 0 }
+}
+
+/// Where the value is that `path` leads to, or `.None` if there isn't one. Give the same `path` every time.
+pub fn Finder.step(mut f: Finder, path: [Place], part: Part) -> Option<Span> fails { Need, Error } {
+    while f.level < path.len() {
+        let size = f.at.to - f.at.from
+        let table = f.at.from + 1 + f.shape.width
+        match f.stage {
+            .Shape => {
+                let head = range(part, f.at.from, f.at.from + std.num.min(size, HEAD))?
+                let kind = kind(head)?
+                if !kind.is_container() {
+                    // To `->`, a lone value is an array of one, and in stock too.
+                    if !(path[f.level] is .Element(0 | -1)) { return .None }
+                    f.level += 1
+                    continue
+                }
+                f.shape = read_shape(head, size)?
+                let count = f.shape.count
+                if f.shape.object {
+                    if path[f.level] is .Element(_) || count == 0 { return .None }
+                    f.low = 0
+                    f.high = count
+                    f.stage = .Search
+                } else {
+                    let .Some(i) = element_at(path[f.level], count) else { return .None }
+                    f.low = i
+                    f.values = f.at.from + table_size(false, count, f.shape.width)
+                    f.stage = .Entry
+                }
+            }
+            .Search => {
+                if f.low == f.high { return .None }
+                let mid = (f.low + f.high) / 2
+                let name = field_name(path[f.level])
+                let key = load_span(part, table, f.shape.width, mid)?
+                let keys = f.at.from + table_size(true, f.shape.count, f.shape.width)
+                if keys + key.to >= f.at.to { fail .Damaged }
+                let order = if key.to - key.from != name.len() { name.len().cmp(key.to - key.from) } else {
+                    std.bytes.cmp(name, range(part, keys + key.from, keys + key.to)?)
+                }
+                match order {
+                    .Less => f.high = mid
+                    .Greater => f.low = mid + 1
+                    .Equal => {
+                        f.low = mid
+                        f.stage = .Values
+                    }
+                }
+            }
+            .Values => {
+                let keys = f.at.from + table_size(true, f.shape.count, f.shape.width)
+                f.values = keys + load_span(part, table, f.shape.width, f.shape.count - 1)?.to
+                f.stage = .Entry
+            }
+            .Entry => {
+                let ends = if f.shape.object { table + f.shape.count * f.shape.width } else { table }
+                let value = load_span(part, ends, f.shape.width, f.low)?
+                if value.from == value.to || f.values + value.to > f.at.to { fail .Damaged }
+                f.at = Span { from: f.values + value.from, to: f.values + value.to }
+                f.level += 1
+                f.stage = .Shape
+            }
+        }
+    }
+    .Some(f.at)
+}
+
+/// Where entry `i` starts and ends, going by the ends in the table.
+priv fn load_span(part: Part, table: u64, width: u64, i: u64) -> Span fails { Need, Error } {
+    let at = table + i * width
+    if i == 0 { return Span { from: 0, to: load_end(range(part, at, at + width)?) } }
+    let both = range(part, at - width, at + width)?
+    let from = load_end(both[..width])
+    let to = load_end(both[width..])
+    if from > to { fail .Damaged }
+    Span { from, to }
+}
+
+priv fn field_name(p: Place) -> [u8] {
+    match p {
+        .Field(s) | .Either(s) => s
+        .Element(_) => b""
+    }
+}
+
+priv fn element_at(p: Place, count: u64) -> Option<u64> {
+    let i = match p {
+        .Field(_) => return .None
+        .Element(i) => i
+        .Either(s) => path_number(s)?
+    }
+    if i >= 0 { return if i.to_u64() < count { .Some(i.to_u64()) } else { .None } }
+    if i.unsigned_abs() > count { .None } else { .Some(count - i.unsigned_abs()) }
+}
+
+/// Reads an element's number as C's `strtol` does, for an `int`.
+priv fn path_number(text: str) -> Option<i64> {
+    let s = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    let negative = i < s.len() && s[i] == '-'
+    if negative || (i < s.len() && s[i] == '+') { i += 1 }
+    if i == s.len() { return .None }
+    let x: i64 = 0
+    while i < s.len() {
+        if s[i] < '0' || s[i] > '9' { return .None }
+        x = x * 10 + (s[i] - '0').to_i64()
+        if x > 2_147_483_648 { return .None }
+        i += 1
+    }
+    if negative { x = -x }
+    if x > 2_147_483_647 { .None } else { .Some(x) }
+}
+
+/// The value that `path` leads to in a value that's all there. It is a stored value of its own.
+pub fn find(value: [u8], path: [Place]) -> Option<[u8]> from { value } fails { Error } {
+    let f = Finder.new(value.len())
+    let found = try { f.step(path, Part.whole(value))? } catch { Need { .. } => fail .Damaged, e => fail e }
+    let .Some(at) = found else { return .None }
+    .Some(value[at.from..at.to])
+}

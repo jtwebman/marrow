@@ -1,0 +1,172 @@
+/// Going through a value from front to back.
+namespace jsonb
+
+/// An array or object that's being read.
+priv struct Reading {
+    object: bool
+    width: u64
+    count: u64
+    /// Entries whose value has been given.
+    done: u64
+    /// Whether the key before the next value has been given.
+    keyed: bool
+    /// Where the table starts, and the keys and values after it.
+    table: u64
+    keys: u64
+    values: u64
+    to: u64
+    /// Where the next key and value start.
+    key_at: u64
+    value_at: u64
+}
+
+/// Some bytes kept from an earlier part, so that a reader going through a table and what it describes doesn't ask for
+/// the two in turn.
+priv struct Kept { from: u64, bytes: Vec<u8> }
+
+priv const KEEP: u64 = 1024
+
+priv struct Memory { size: u64, ends: Kept, value_ends: Kept, keys: Kept }
+
+priv fn nothing_kept() -> Kept { Kept { from: 0, bytes: Vec.new() } }
+
+priv fn new_memory(size: u64) -> Memory {
+    Memory { size, ends: nothing_kept(), value_ends: nothing_kept(), keys: nothing_kept() }
+}
+
+priv fn is_kept(k: Kept, from: u64, to: u64) -> bool {
+    from >= k.from && to >= from && to - k.from <= k.bytes.len()
+}
+
+/// Makes sure that `kept` or a part of the whole value has the bytes, so that `kept_range` gives them.
+priv fn keep(mut kept: Kept, size: u64, part: Part, from: u64, to: u64) fails { Need } {
+    if part.bytes.len() == size { return }
+    if is_kept(kept, from, to) { return }
+    range(part, from, to)?
+    let end = std.num.min(part.from + part.bytes.len(), std.num.max(to, from + KEEP))
+    kept.from = from
+    kept.bytes.clear()
+    kept.bytes.push_bytes(range(part, from, end)?)
+}
+
+@inline
+priv fn kept_range(kept: Kept, part: Part, from: u64, to: u64) -> [u8] from { kept, part } fails { Need } {
+    if has(part, from, to) { return range(part, from, to)? }
+    if !is_kept(kept, from, to) { fail Need { from, to } }
+    kept.bytes.view_range(from - kept.from, to - kept.from)
+}
+
+/// Starts on the array or object at `at`.
+priv fn start_reading(part: Part, at: Span) -> Reading fails { Need, Error } {
+    let size = at.to - at.from
+    let shape = read_shape(range(part, at.from, at.from + std.num.min(size, HEAD))?, size)?
+    let table = at.from + 1 + shape.width
+    let keys = at.from + table_size(shape.object, shape.count, shape.width)
+    let values = keys
+    if shape.object && shape.count > 0 {
+        values = keys + load_span(part, table, shape.width, shape.count - 1)?.to
+        if values >= at.to { fail .Damaged }
+    }
+    Reading {
+        object: shape.object, width: shape.width, count: shape.count, done: 0, keyed: false,
+        table, keys, values, to: at.to, key_at: keys, value_at: values,
+    }
+}
+
+/// The next key. Its bytes are in `part` or in `m.keys`.
+priv fn next_key(mut r: Reading, mut m: Memory, part: Part) -> Span fails { Need, Error } {
+    let at = r.table + r.done * r.width
+    keep(mut m.ends, m.size, part, at, at + r.width)?
+    let to = r.keys + load_end(kept_range(m.ends, part, at, at + r.width)?)
+    if to < r.key_at || to > r.values { fail .Damaged }
+    let key = Span { from: r.key_at, to }
+    keep(mut m.keys, m.size, part, key.from, key.to)?
+    r.key_at = to
+    r.keyed = true
+    key
+}
+
+/// Where the next value is.
+priv fn next_value(mut r: Reading, mut m: Memory, part: Part) -> Span fails { Need, Error } {
+    let at = r.table + (r.done + if r.object { r.count } else { 0 }) * r.width
+    keep(mut m.value_ends, m.size, part, at, at + r.width)?
+    let to = r.values + load_end(kept_range(m.value_ends, part, at, at + r.width)?)
+    if to <= r.value_at || to > r.to || (r.done + 1 == r.count && to != r.to) { fail .Damaged }
+    let value = Span { from: r.value_at, to }
+    r.value_at = to
+    r.keyed = false
+    r.done += 1
+    value
+}
+
+/// What a walk comes to next.
+@derive(Copy, Eq, Show)
+pub enum Item {
+    /// The start of an array or object. What's in it follows, and then `Close`.
+    Open { object: bool, count: u64 }
+    /// A key's text.
+    Key(Span)
+    /// A whole value: null, a boolean, a number or a string, or anything if the walk doesn't go into them.
+    Value(Span)
+    Close { object: bool }
+    End
+}
+
+/// Goes through a value, or only through the array or object at its top. Its bytes come in parts: when a part doesn't
+/// have what's needed, `next` fails with `Need`; call it again with a part that does, and it goes on from there.
+pub struct Walk {
+    priv deep: bool
+    priv memory: Memory
+    priv open: Vec<Reading>
+    /// A value that has been found and not looked at.
+    priv found: Option<Span>
+}
+
+/// `size` is the whole value's.
+pub fn Walk.new(size: u64) -> Walk {
+    Walk { deep: true, memory: new_memory(size), open: Vec.new(), found: .Some(Span { from: 0, to: size }) }
+}
+
+/// Doesn't go into arrays and objects inside the one at the top.
+pub fn Walk.shallow(size: u64) -> Walk {
+    let w = Walk.new(size)
+    w.deep = false
+    w
+}
+
+pub fn Walk.next(mut w: Walk, part: Part) -> Item fails { Need, Error } {
+    if w.found is .Some(at) { return w.enter(part, at)? }
+    let depth = w.open.len()
+    if depth == 0 { return .End }
+    let r = w.open.slice_mut(depth - 1, depth)
+    if r[0].done == r[0].count {
+        let object = r[0].object
+        w.open.truncate(depth - 1)
+        return .Close { object }
+    }
+    if r[0].object && !r[0].keyed { return .Key(next_key(mut r[0], mut w.memory, part)?) }
+    let at = next_value(mut r[0], mut w.memory, part)?
+    if !w.deep { return .Value(at) }
+    w.found = .Some(at)
+    w.enter(part, at)?
+}
+
+priv fn Walk.enter(mut w: Walk, part: Part, at: Span) -> Item fails { Need, Error } {
+    if at.from == at.to { fail .Damaged }
+    let kind = kind(range(part, at.from, at.from + 1)?)?
+    if kind.is_container() {
+        if w.open.len() == MAX_STORED_DEPTH { fail .TooDeep }
+        let r = start_reading(part, at)?
+        let item = Item.Open { object: r.object, count: r.count }
+        w.open.push(move r)
+        w.found = .None
+        return item
+    }
+    w.found = .None
+    .Value(at)
+}
+
+/// The bytes of an item that `next` gave. For a value they may need another part.
+pub fn Walk.bytes(w: Walk, part: Part, at: Span) -> [u8] from { w, part } fails { Need } {
+    kept_range(w.memory.keys, part, at.from, at.to)?
+}

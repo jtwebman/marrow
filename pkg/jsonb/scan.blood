@@ -1,0 +1,378 @@
+/// Reading JSON text piece by piece, with stock's grammar, errors and order of checks. `std.json` can't be used: it
+/// stops at 128 levels, takes halves of surrogate pairs, and its errors aren't Postgres's.
+namespace jsonb
+
+@derive(Copy, Eq)
+priv enum Token { Start, End, ObjectStart, ObjectEnd, ArrayStart, ArrayEnd, Comma, Colon, String, Number, True, False, Null }
+
+/// A string or other single value that was read: where it is in the text, and its content without quotes and escapes.
+@derive(Copy)
+priv struct Held {
+    token: Token
+    from: u64
+    to: u64
+    /// Whether the content is in the text itself or, because it had escapes, in the caller's buffer.
+    own: bool
+    at: u64
+    len: u64
+}
+
+@derive(Copy, Eq)
+priv enum Event {
+    /// An object or array begins, at `token_from`.
+    Object
+    Array
+    /// `held` is a field's name. The token now is the first of its value.
+    Key
+    /// `held` is a single value.
+    Scalar
+    /// An object or array ended, at `before`.
+    Close
+    End
+}
+
+@derive(Copy)
+priv enum State { Start, Value, First, Name, After, Done }
+
+/// The scanner is always one token ahead of what it gives, as stock's is: that decides which error comes first.
+priv struct Scanner {
+    text: [u8]
+    /// Whether escapes are undone, and refused when they can't be.
+    decode: bool
+    token: Token
+    from: u64
+    to: u64
+    /// Where the token before this one ended.
+    before: u64
+    line: u64
+    line_from: u64
+    string: Held
+    held: Held
+    state: State
+    /// Whether each open level is an object.
+    open: Vec<bool>
+}
+
+priv const NO_HELD: Held = Held { token: .Start, from: 0, to: 0, own: false, at: 0, len: 0 }
+
+priv fn scan(text: [u8], decode: bool) -> Scanner from { text } {
+    Scanner {
+        text, decode, token: .Start, from: 0, to: 0, before: 0, line: 1, line_from: 0,
+        string: NO_HELD, held: NO_HELD, state: .Start, open: Vec.new(),
+    }
+}
+
+/// Moves on to the next event. Strings with escapes are added to `own` as they mean.
+priv fn next_event(mut s: Scanner, mut own: Vec<u8>) -> Event fails { Error } {
+    loop {
+        match s.state {
+            .Start => {
+                next_token(mut s, mut own)?
+                s.state = .Value
+            }
+            .Value => return begin_value(mut s, mut own)?
+            .First => {
+                next_token(mut s, mut own)?
+                if s.open[s.open.len() - 1] {
+                    if s.token is .ObjectEnd { return close(mut s, mut own)? }
+                    if !(s.token is .String) { fail expected(s, "string or \"}\"") }
+                    s.state = .Name
+                } else {
+                    if s.token is .ArrayEnd { return close(mut s, mut own)? }
+                    s.state = .Value
+                }
+            }
+            .Name => {
+                if !(s.token is .String) { fail expected(s, "string") }
+                hold(mut s)
+                next_token(mut s, mut own)?
+                if !(s.token is .Colon) { fail expected(s, "\":\"") }
+                next_token(mut s, mut own)?
+                s.state = .Value
+                return .Key
+            }
+            .After => {
+                let depth = s.open.len()
+                if depth == 0 {
+                    if !(s.token is .End) { fail expected(s, "end of input") }
+                    s.state = .Done
+                    return .End
+                }
+                let object = s.open[depth - 1]
+                if s.token is .Comma {
+                    next_token(mut s, mut own)?
+                    s.state = if object { .Name } else { .Value }
+                } else if s.token == (if object { Token.ObjectEnd } else { Token.ArrayEnd }) {
+                    return close(mut s, mut own)?
+                } else {
+                    fail expected(s, if object { "\",\" or \"}\"" } else { "\",\" or \"]\"" })
+                }
+            }
+            .Done => return .End
+        }
+    }
+}
+
+priv fn begin_value(mut s: Scanner, mut own: Vec<u8>) -> Event fails { Error } {
+    match s.token {
+        .ObjectStart | .ArrayStart => {
+            if s.open.len() == MAX_DEPTH { fail .TooDeep }
+            let object = s.token is .ObjectStart
+            s.open.push(object)
+            s.state = .First
+            if object { .Object } else { .Array }
+        }
+        .String | .Number | .True | .False | .Null => {
+            hold(mut s)
+            next_token(mut s, mut own)?
+            s.state = .After
+            .Scalar
+        }
+        _ => fail expected(s, "JSON value")
+    }
+}
+
+priv fn close(mut s: Scanner, mut own: Vec<u8>) -> Event fails { Error } {
+    next_token(mut s, mut own)?
+    s.open.truncate(s.open.len() - 1)
+    s.state = .After
+    .Close
+}
+
+priv fn hold(mut s: Scanner) {
+    s.held = s.string
+    s.held.token = s.token
+    s.held.from = s.from
+    s.held.to = s.to
+}
+
+/// The content of the string that's held.
+priv fn held_text(s: Scanner, own: [u8]) -> [u8] from { s, own } {
+    let h = s.held
+    if h.own { own[h.at..h.at + h.len] } else { s.text[h.at..h.at + h.len] }
+}
+
+// ---- tokens ----
+
+/// Letters, digits, `_` and everything beyond ASCII: what a wrong word is made of in an error.
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128
+}
+
+priv fn next_token(mut s: Scanner, mut own: Vec<u8>) fails { Error } {
+    let text = s.text
+    let i = s.to
+    while i < text.len() {
+        let c = text[i]
+        if c == '\n' {
+            s.line += 1
+            s.line_from = i + 1
+        } else if c != ' ' && c != '\t' && c != '\r' {
+            break
+        }
+        i += 1
+    }
+    s.before = s.to
+    s.from = i
+    if i == text.len() {
+        s.to = i
+        s.token = .End
+        return
+    }
+    s.to = i + 1
+    match text[i] {
+        '"' => {
+            next_string(mut s, mut own)?
+            s.token = .String
+        }
+        '{' => s.token = .ObjectStart
+        '}' => s.token = .ObjectEnd
+        '[' => s.token = .ArrayStart
+        ']' => s.token = .ArrayEnd
+        ',' => s.token = .Comma
+        ':' => s.token = .Colon
+        c => if c == '-' || (c >= '0' && c <= '9') { next_number(mut s)? } else { next_word(mut s)? }
+    }
+}
+
+priv fn next_word(mut s: Scanner) fails { Error } {
+    let i = s.from
+    while i < s.text.len() && is_word(s.text[i]) { i += 1 }
+    // Anything else is wrong all by itself.
+    if i == s.from { fail bad_token(s) }
+    s.to = i
+    let word = s.text[s.from..i]
+    if word == b"true" { s.token = .True }
+    else if word == b"false" { s.token = .False }
+    else if word == b"null" { s.token = .Null }
+    else { fail bad_token(s) }
+}
+
+priv fn digits_from(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' { i += 1 }
+    i
+}
+
+priv fn next_number(mut s: Scanner) fails { Error } {
+    let text = s.text
+    let i = if text[s.from] == '-' { s.from + 1 } else { s.from }
+    let good = true
+    if i < text.len() && text[i] == '0' {
+        i += 1
+    } else {
+        let end = digits_from(text, i)
+        good = end > i
+        i = end
+    }
+    if i < text.len() && text[i] == '.' {
+        let end = digits_from(text, i + 1)
+        good = good && end > i + 1
+        i = end
+    }
+    if i < text.len() && (text[i] == 'e' || text[i] == 'E') {
+        i += 1
+        if i < text.len() && (text[i] == '+' || text[i] == '-') { i += 1 }
+        let end = digits_from(text, i)
+        good = good && end > i
+        i = end
+    }
+    while i < text.len() && is_word(text[i]) {
+        good = false
+        i += 1
+    }
+    s.to = i
+    if !good { fail bad_token(s) }
+    s.token = .Number
+}
+
+priv fn next_string(mut s: Scanner, mut own: Vec<u8>) fails { Error } {
+    let from = s.from + 1
+    let i = std.json.find_escape(s.text, from)
+    if i < s.text.len() && s.text[i] == '"' {
+        s.to = i + 1
+        s.string = Held { token: .String, from: s.from, to: i + 1, own: false, at: from, len: i - from }
+        return
+    }
+    escaped_string(mut s, mut own)?
+}
+
+/// A string with escapes, or a mistake.
+priv fn escaped_string(mut s: Scanner, mut own: Vec<u8>) fails { Error } {
+    let text = s.text
+    let size = text.len()
+    let start = s.from
+    let own_from = own.len()
+    let from = start + 1
+    // The first half of a surrogate pair whose second half must follow.
+    let half: u64 = 0
+    loop {
+        let i = std.json.find_escape(text, from)
+        if half != 0 && (i > from || (i < size && text[i] < 32)) { fail bad_escape(mut s, from, LOW_HALF) }
+        if s.decode { own.push_bytes(text[from..i]) }
+        if i == size { fail unfinished(mut s) }
+        let c = text[i]
+        if c == '"' {
+            s.to = i + 1
+            if half != 0 { fail wrong(s, LOW_HALF) }
+            break
+        }
+        if c < 32 {
+            s.to = i
+            fail wrong(s, "Character with value 0x${std.enc.hex_str([c])} must be escaped.")
+        }
+        let at = i + 1
+        if at == size { fail unfinished(mut s) }
+        if text[at] == 'u' {
+            let code: u64 = 0
+            for k in at + 1..at + 5 {
+                if k >= size { fail unfinished(mut s) }
+                let .Some(digit) = std.enc.hex_nibble(text[k]) else {
+                    fail bad_escape(mut s, k, "\"\\u\" must be followed by four hexadecimal digits.")
+                }
+                code = code * 16 + digit.to_u64()
+            }
+            from = at + 5
+            if !s.decode { continue }
+            if code >= 0xd800 && code < 0xdc00 {
+                if half != 0 { fail bad_escape(mut s, at + 4, "Unicode high surrogate must not follow a high surrogate.") }
+                half = code
+                continue
+            }
+            let low = code >= 0xdc00 && code < 0xe000
+            if low != (half != 0) { fail bad_escape(mut s, at + 4, LOW_HALF) }
+            if low {
+                code = 0x1_0000 + ((half - 0xd800) << 10) + (code - 0xdc00)
+                half = 0
+            }
+            if code == 0 {
+                s.to = at + 5
+                fail .Escape { detail: "\\u0000 cannot be converted to text.", context: context_of(s) }
+            }
+            let _ = own.push_scalar(code.to_u32())
+        } else {
+            if half != 0 { fail bad_escape(mut s, at, LOW_HALF) }
+            let meant: u8 = match text[at] {
+                '"' | '\\' | '/' => text[at]
+                'b' => 8
+                'f' => 12
+                'n' => '\n'
+                'r' => '\r'
+                't' => '\t'
+                _ => {
+                    s.from = at
+                    s.to = std.num.min(at + scalar_len(text[at]), size)
+                    fail wrong(s, "Escape sequence \"\\${token_text(s)}\" is invalid.")
+                }
+            }
+            if s.decode { own.push_byte(meant) }
+            from = at + 1
+        }
+    }
+    s.string = Held { token: .String, from: start, to: s.to, own: true, at: own_from, len: own.len() - own_from }
+}
+
+priv const LOW_HALF: str = "Unicode low surrogate must follow a high surrogate."
+
+/// How many bytes a character takes, by its first.
+priv fn scalar_len(c: u8) -> u64 { if c < 0x80 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
+
+// ---- errors ----
+
+priv fn token_text(s: Scanner) -> str { std.text.from_utf8_lossy(s.text[s.from..s.to]) }
+
+@cold
+priv fn wrong(s: Scanner, detail: str) -> Error { Error.Syntax { detail: detail.clone(), context: context_of(s) } }
+
+/// A mistake in an escape, which the context shows up to the character at `at`.
+@cold
+priv fn bad_escape(mut s: Scanner, at: u64, detail: str) -> Error {
+    s.to = std.num.min(at + scalar_len(s.text[at]), s.text.len())
+    wrong(s, detail)
+}
+
+@cold
+priv fn unfinished(mut s: Scanner) -> Error {
+    s.to = s.text.len()
+    bad_token(s)
+}
+
+@cold
+priv fn bad_token(s: Scanner) -> Error { wrong(s, "Token \"${token_text(s)}\" is invalid.") }
+
+@cold
+priv fn expected(s: Scanner, what: str) -> Error {
+    if s.token is .End { return wrong(s, "The input string ended unexpectedly.") }
+    wrong(s, "Expected $what, but found \"${token_text(s)}\".")
+}
+
+/// The line with the mistake, up to it, and at most its last 50 bytes.
+priv fn context_of(s: Scanner) -> str {
+    let from = s.line_from
+    while s.to - from >= 50 { from += scalar_len(s.text[from]) }
+    if from - s.line_from <= 3 { from = s.line_from }
+    let before = if from > s.line_from { "..." } else { "" }
+    let more = !(s.token is .End) && s.to < s.text.len() && s.text[s.to] != '\n' && s.text[s.to] != '\r'
+    let after = if more { "..." } else { "" }
+    "JSON data, line ${s.line}: $before${std.text.from_utf8_lossy(s.text[from..s.to])}$after"
+}

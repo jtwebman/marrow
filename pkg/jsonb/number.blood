@@ -1,0 +1,238 @@
+/// Numbers keep every digit: in a few bytes when their digits fit an `i64`, else as `types.Numeric` stores them.
+namespace jsonb
+
+priv const WHOLE: u64 = 0
+priv const DECIMAL: u64 = 1
+priv const WIDE: u64 = 2
+priv const MAX_SMALL_SCALE: u64 = 255
+
+/// `Small` is `digits / 10^scale`. A number has only one form, so `Wide` ones really don't fit.
+priv enum Num {
+    Small { digits: i64, scale: u64 }
+    Wide(types.Numeric)
+}
+
+/// Reads a number the scanner has checked.
+priv fn read_number(token: [u8]) -> Num fails { Error } {
+    let negative = token[0] == '-'
+    let digits: u64 = 0
+    let after: i64 = 0
+    let exponent: i64 = 0
+    let point = false
+    let i: u64 = if negative { 1 } else { 0 }
+    let long = false
+    while i < token.len() {
+        let c = token[i]
+        i += 1
+        if c == '.' {
+            point = true
+            continue
+        }
+        if c == 'e' || c == 'E' {
+            let down = token[i] == '-'
+            if down || token[i] == '+' { i += 1 }
+            while i < token.len() && exponent < 1000 {
+                exponent = exponent * 10 + (token[i] - '0').to_i64()
+                i += 1
+            }
+            long = long || exponent >= 1000
+            if down { exponent = -exponent }
+            break
+        }
+        let d = (c - '0').to_u64()
+        if digits > (std.i64.MAX.to_u64() - d) / 10 {
+            long = true
+            break
+        }
+        digits = digits * 10 + d
+        if point { after += 1 }
+    }
+    let scale = after - exponent
+    while !long && scale < 0 {
+        if digits > std.i64.MAX.to_u64() / 10 { long = true } else { digits *= 10 }
+        scale += 1
+    }
+    if long || scale > MAX_SMALL_SCALE.to_i64() {
+        let text = std.bytes.to_str(token) ?? fail .Damaged
+        let n = try { types.Numeric.parse(text, types.NO_TYPMOD)? } catch { e => fail .Value(e) }
+        return fitted(n)?
+    }
+    .Small { digits: if negative { -digits.to_i64() } else { digits.to_i64() }, scale: scale.to_u64() }
+}
+
+/// The one form of a finite number.
+priv fn fitted(n: types.Numeric) -> Num fails { Error } {
+    let most = types.Numeric.from_i64(std.i64.MAX)
+    if n.display_scale() > MAX_SMALL_SCALE.to_i64() || n > most || n < types.Numeric.from_i64(-std.i64.MAX) {
+        return .Wide(n.clone())
+    }
+    let digits: u64 = 0
+    let negative = false
+    for c in std.bytes.of_str(n.to_text()) {
+        if c == '-' { negative = true }
+        if c == '-' || c == '.' { continue }
+        let d = (c - '0').to_u64()
+        if digits > (std.i64.MAX.to_u64() - d) / 10 { return .Wide(n.clone()) }
+        digits = digits * 10 + d
+    }
+    .Small { digits: if negative { -digits.to_i64() } else { digits.to_i64() }, scale: n.display_scale().to_u64() }
+}
+
+/// How many bytes a whole number takes: none for zero.
+priv fn whole_size(x: i64) -> u64 {
+    if x == 0 { return 0 }
+    let bits = 65 - (if x < 0 { ~x } else { x }).to_u64().leading_zeros()
+    (bits + 7) / 8
+}
+
+priv fn push_whole(mut out: Vec<u8>, x: i64) {
+    let rest = x.to_u64()
+    for _ in 0..whole_size(x) {
+        out.push_byte((rest & 255).to_u8())
+        rest >>= 8
+    }
+}
+
+priv fn load_whole(bytes: [u8]) -> i64 fails { Error } {
+    if bytes.len() > 8 { fail .Damaged }
+    if bytes.len() == 0 { return 0 }
+    let x: u64 = if bytes[bytes.len() - 1] >= 128 { std.u64.MAX } else { 0 }
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        x = (x << 8) | bytes[i].to_u64()
+    }
+    x.to_i64()
+}
+
+priv fn push_number(mut out: Vec<u8>, n: Num) {
+    match n {
+        .Small { digits, scale } => {
+            out.push_byte(tag(NUMBER, if scale == 0 { WHOLE } else { DECIMAL }))
+            if scale != 0 { out.push_byte(scale.to_u8()) }
+            push_whole(mut out, digits)
+        }
+        .Wide(n) => {
+            out.push_byte(tag(NUMBER, WIDE))
+            types.Value.Numeric(n.clone()).push_stored(mut out)
+        }
+    }
+}
+
+/// `value` starts with a number's tag.
+priv fn load_number(value: [u8]) -> Num fails { Error } {
+    match tag_extra(value[0]) {
+        0 => .Small { digits: load_whole(value[1..])?, scale: 0 }
+        1 => {
+            if value.len() < 2 || value[1] == 0 { fail .Damaged }
+            .Small { digits: load_whole(value[2..])?, scale: value[1].to_u64() }
+        }
+        _ => {
+            let v = try { types.Value.from_stored(.Numeric, value[1..])? } catch { _ => fail .Damaged }
+            match v {
+                .Numeric(n) if n.is_finite() => .Wide(n.clone())
+                _ => fail .Damaged
+            }
+        }
+    }
+}
+
+priv fn Num.numeric(n: Num) -> types.Numeric fails { Error } {
+    match n {
+        .Wide(n) => n.clone()
+        .Small { scale: 0, digits } => types.Numeric.from_i64(digits)
+        .Small { .. } => {
+            let text: Vec<u8> = Vec.new()
+            push_number_text(mut text, n)
+            types.Numeric.parse(text.into_str() ?? "", types.NO_TYPMOD) ?? fail .Damaged
+        }
+    }
+}
+
+priv fn push_number_text(mut out: Vec<u8>, n: Num) {
+    match n {
+        .Small { digits, scale } => {
+            if digits < 0 { out.push_byte('-') }
+            let text: str = ""
+            std.text.push_u64(mut text, digits.unsigned_abs())
+            if scale == 0 {
+                out.push_str(text)
+                return
+            }
+            let len = text.len()
+            if len > scale {
+                out.push_str_range(text, 0, len - scale)
+                out.push_byte('.')
+                out.push_str_range(text, len - scale, scale)
+            } else {
+                out.push_str("0.")
+                for _ in 0..scale - len { out.push_byte('0') }
+                out.push_str(text)
+            }
+        }
+        .Wide(n) => out.push_str(n.to_text())
+    }
+}
+
+priv fn compare_numbers(a: Num, b: Num) -> std.Ordering fails { Error } {
+    match (a, b) {
+        (.Small { digits: x, scale: p }, .Small { digits: y, scale: q }) => {
+            if p == q { return x.cmp(y) }
+            if p > q { return compare_scaled(y, x, p - q).reverse() }
+            compare_scaled(x, y, q - p)
+        }
+        _ => a.numeric()?.cmp(b.numeric()?)
+    }
+}
+
+/// `x * 10^places` against `y`.
+priv fn compare_scaled(x: i64, y: i64, places: u64) -> std.Ordering {
+    let big = x
+    if x == 0 { return x.cmp(y) }
+    for _ in 0..places {
+        big = big.checked_mul(10) ?? return if x < 0 { .Less } else { .Greater }
+    }
+    big.cmp(y)
+}
+
+/// Bytes that are the same for equal numbers, such as 1 and 1.0: the sign, the place of the first group of four
+/// digits, and the groups without zeros at either end.
+priv fn push_number_key(mut out: Vec<u8>, n: Num) fails { Error } {
+    match n {
+        .Small { digits, scale } => {
+            let groups: Vec<u16> = Vec.new()
+            let rest = digits.unsigned_abs()
+            // Digits after the point fill whole groups.
+            let part = scale % 4
+            if part != 0 {
+                let room: u64 = [1u64, 10, 100, 1000][part]
+                groups.push((rest % room * (10_000 / room)).to_u16())
+                rest /= room
+            }
+            while rest != 0 {
+                groups.push((rest % 10_000).to_u16())
+                rest /= 10_000
+            }
+            groups.reverse()
+            push_groups(mut out, digits < 0, groups.len().to_i64() - 1 - ((scale + 3) / 4).to_i64(), groups)
+        }
+        .Wide(n) => {
+            let wire: Vec<u8> = Vec.new()
+            types.Value.Numeric(n.clone()).push_binary(mut wire)
+            let groups: Vec<u16> = Vec.new()
+            for i in 0..std.bytes.load_u16_be(wire, 0).to_u64() { groups.push(std.bytes.load_u16_be(wire, 8 + 2 * i)) }
+            push_groups(mut out, std.bytes.load_u16_be(wire, 4) != 0, std.bytes.load_i16_be(wire, 2).to_i64(), groups)
+        }
+    }
+}
+
+priv fn push_groups(mut out: Vec<u8>, negative: bool, weight: i64, groups: Vec<u16>) {
+    let from: u64 = 0
+    let to = groups.len()
+    while from < to && groups[from] == 0 { from += 1 }
+    while to > from && groups[to - 1] == 0 { to -= 1 }
+    if from == to { return }
+    out.push_byte(if negative { 1 } else { 0 })
+    out.push_u32_le((weight - from.to_i64()).to_u32())
+    for i in from..to { out.push_u16_le(groups[i]) }
+}
