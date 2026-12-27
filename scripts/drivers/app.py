@@ -47,7 +47,7 @@ VALUES = {
     "real": [0.0, 1.5, 0.1, -3.4e38, float("inf")],
     "oid": [0, 4294967295, 16777217],
     "name": ["pg_class", "", "n" * 80],
-    '"char"': ["r", "\\303", ""],
+    '"char"': ["r", "\\101", ""],
 }
 
 with psycopg.connect(where, autocommit=True) as conn:
