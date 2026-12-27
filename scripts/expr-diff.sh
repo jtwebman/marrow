@@ -3,6 +3,8 @@
 # Usage: scripts/expr-diff.sh [SEED [COUNT]]
 #        scripts/expr-diff.sh SEED COUNT save    prints answers for the normal tests: apps/expr_diff/stock.txt (9 60000)
 #        scripts/expr-diff.sh catalog            prints pkg/expr/catalog.blood, from stock's own tables
+# One known difference, about one query in 200,000: stock fails on a constant it only works out to guess how many rows
+# match, such as 'a'::text::timestamp, though no row gets that far. pkg/expr fails only when a row does.
 # Move saved output into place afterwards: redirecting it straight over a file empties that file first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
