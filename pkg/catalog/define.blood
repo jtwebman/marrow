@@ -1,0 +1,460 @@
+/// What a CREATE TABLE asks for, checked in the order stock Postgres 19 does, so that the first mistake is the same one.
+/// Touches nothing: what must be known about other tables is in `Facts`.
+namespace catalog
+
+/// Which names a schema has already.
+pub struct Facts {
+    relations: Map<str, bool>
+    rules: Map<str, bool>
+    /// Names that were asked for and aren't known yet. Until they are, nothing that came out can be trusted.
+    more_relations: Vec<str>
+    more_rules: Vec<str>
+}
+
+pub fn Facts.new() -> Facts { Facts { relations: Map.new<str, bool>(), rules: Map.new<str, bool>(), more_relations: [], more_rules: [] } }
+
+pub fn Facts.has_relation(mut f: Facts, name: str) -> bool {
+    if f.relations.lookup(name) is .Some(there) { return there }
+    f.more_relations.push(name.clone())
+    false
+}
+
+pub fn Facts.has_rule(mut f: Facts, name: str) -> bool {
+    if f.rules.lookup(name) is .Some(there) { return there }
+    f.more_rules.push(name.clone())
+    false
+}
+
+/// A message that doesn't stop the statement.
+pub struct Notice {
+    pub warning: bool = false
+    pub code: str
+    pub message: str
+    pub detail: str = ""
+}
+
+priv struct Definition { options: str, columns: Vec<Column>, rules: Vec<Rule>, notices: Vec<Notice> }
+
+/// A primary key or unique constraint as asked for.
+priv struct Key { name: Option<str>, primary: bool, columns: Vec<str>, nulls_distinct: bool, options: sql.List<sql.Setting>, at: u32 }
+
+priv struct NotNull { name: Option<str>, column: str }
+
+priv struct Defining {
+    ast: view sql.Ast
+    session: view Session
+    schema: str
+    table: str
+    columns: Vec<Column>
+    defaults: Vec<Option<sql.Constraint>>
+    keys: Vec<Key>
+    checks: Vec<sql.Constraint>
+    not_nulls: Vec<NotNull>
+    warnings: Vec<str>
+}
+
+priv const NAME_ROOM: u64 = 63
+priv const SYSTEM_COLUMNS: [str; 6] = ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"]
+
+priv fn is_system_column(name: str) -> bool {
+    for x in SYSTEM_COLUMNS { if x == name { return true } }
+    false
+}
+
+priv fn define(ast: sql.Ast, c: sql.CreateTable, session: Session, schema: str, table: str, mut facts: Facts) -> Definition fails { expr.Error } {
+    let d = Defining { ast, session, schema: schema.clone(), table: table.clone(), columns: [], defaults: [], keys: [], checks: [], not_nulls: [], warnings: [] }
+    // Columns and constraints in the order they were written.
+    let (i, k) = (0u32, 0u32)
+    while i < c.columns.len || k < c.constraints.len {
+        let column_first = k == c.constraints.len || (i < c.columns.len && ast.column(ast.item(c.columns, i)).at < ast.constraint(ast.item(c.constraints, k)).at)
+        if column_first {
+            d.add_column(ast.column(ast.item(c.columns, i)))?
+            i += 1
+        } else {
+            d.add_rule(ast.constraint(ast.item(c.constraints, k)))
+            k += 1
+        }
+    }
+    d.check_keys()?
+    let options = read_options(ast, c.options, false)?
+    d.check_columns()?
+    if facts.has_relation(table) { fail refused("42P07", "relation \"$table\" already exists") }
+    if is_system_schema(schema) {
+        fail detailed(refused("42501", "permission denied to create \"$schema.$table\""), "System catalog modifications are currently disallowed.")
+    }
+    d.add_defaults()?
+    let rules: Vec<Rule> = []
+    d.add_checks(mut rules, mut facts)?
+    d.add_not_nulls(mut rules, mut facts)?
+    d.add_keys(mut rules, mut facts)?
+    let notices: Vec<Notice> = []
+    // Postgres looks each type up twice, and so warns twice.
+    for _ in 0..2 { for w in d.warnings { notices.push(Notice { warning: true, code: "22023", message: w.clone() }) } }
+    Definition { options, columns: d.columns, rules, notices }
+}
+
+// ---- columns ----
+
+priv fn Defining.add_column(mut d: Defining, c: sql.Column) fails { expr.Error } {
+    let name = d.ast.text(c.name).to_owned()
+    let t = expr.type_named(d.ast, c.type_name, d.session.env)?
+    if t.warning is .Some(w) { d.warnings.push(w.clone()) }
+    let collation = if c.collation is .Some(names) { d.collation(names, t.of, d.ast.position(c.collation_at))? } else { "" }
+    let conflict = "conflicting NULL/NOT NULL declarations for column \"$name\" of table \"${d.table}\""
+    let not_null: Option<bool> = .None
+    let named: Option<u64> = .None
+    let is_key = false
+    let default: Option<sql.Constraint> = .None
+    for i in 0..c.constraints.len {
+        let r = d.ast.constraint(d.ast.item(c.constraints, i))
+        let at = d.ast.position(r.at)
+        let given: Option<str> = given_name(d.ast, r)
+        match r.rule {
+            .Null => {
+                if not_null == .Some(true) || is_key { fail refused_at("42601", conflict, at) }
+                not_null = .Some(false)
+            }
+            .NotNull { .. } => {
+                if not_null == .Some(false) { fail refused_at("42601", conflict, at) }
+                not_null = .Some(true)
+                if named is .Some(first) {
+                    let was = d.not_nulls[first].name.clone()
+                    if was is .Some(x) && given is .Some(y) && x != y { fail refused("XX000", "conflicting not-null constraint names \"$x\" and \"$y\"") }
+                    if was.is_none() { d.not_nulls[first].name = given }
+                } else {
+                    named = .Some(d.not_nulls.len())
+                    d.not_nulls.push(NotNull { name: given, column: name.clone() })
+                }
+            }
+            .Default { .. } => {
+                if default.is_some() { fail refused_at("42601", "multiple default values specified for column \"$name\" of table \"${d.table}\"", at) }
+                default = .Some(r)
+            }
+            .Check { .. } => d.checks.push(r)
+            .Unique { nulls_distinct, options, .. } => d.keys.push(Key { name: given, primary: false, columns: [name.clone()], nulls_distinct, options, at })
+            .PrimaryKey { options, .. } => {
+                if not_null == .Some(false) { fail refused_at("42601", conflict, at) }
+                is_key = true
+                d.keys.push(Key { name: given, primary: true, columns: [name.clone()], nulls_distinct: true, options, at })
+            }
+        }
+    }
+    if is_key && not_null.is_none() {
+        not_null = .Some(true)
+        d.not_nulls.push(NotNull { name: .None, column: name.clone() })
+    }
+    d.columns.push(Column { name, of: t.of, typmod: t.typmod, not_null: not_null == .Some(true), collation, default: .None })
+    d.defaults.push(default)
+}
+
+priv const SAME_AS_BYTES: [str; 4] = ["C", "POSIX", "default", "ucs_basic"]
+priv const OTHER_COLLATIONS: [str; 3] = ["unicode", "pg_c_utf8", "pg_unicode_fast"]
+
+/// Text compares by bytes, so only collations that do the same are any good.
+priv fn Defining.collation(d: Defining, names: sql.Names, of: types.Type, at: u32) -> str fails { expr.Error } {
+    let name = d.ast.name(names, names.len - 1).to_owned()
+    let shown = name.clone()
+    if names.len > 2 { fail unsupported("names with more than two parts", at) }
+    if names.len == 2 {
+        let schema = d.ast.name(names, 0).to_owned()
+        shown = "$schema.$name"
+        if !is_system_schema(schema) && schema != "public" { fail refused_at("3F000", "schema \"$schema\" does not exist", at) }
+        if schema != "pg_catalog" { fail refused_at("42704", "collation \"$shown\" for encoding \"UTF8\" does not exist", at) }
+    }
+    for x in OTHER_COLLATIONS { if x == name { fail unsupported("collation \"$name\"", at) } }
+    if name.ends_with("-x-icu") { fail unsupported("collation \"$name\"", at) }
+    for x in SAME_AS_BYTES {
+        if x != name { continue }
+        if !(of is .Text | .Varchar) { fail refused_at("42804", "collations are not supported by type ${of.name()}", at) }
+        return name
+    }
+    fail refused_at("42704", "collation \"$shown\" for encoding \"UTF8\" does not exist", at)
+}
+
+priv fn Defining.add_rule(mut d: Defining, r: sql.Constraint) {
+    let given: Option<str> = given_name(d.ast, r)
+    let at = d.ast.position(r.at)
+    match r.rule {
+        .Check { .. } => d.checks.push(r)
+        .NotNull { columns } => d.not_nulls.push(NotNull { name: given, column: d.ast.name(columns, 0).to_owned() })
+        .Unique { columns, nulls_distinct, options } => d.keys.push(Key { name: given, primary: false, columns: d.names(columns), nulls_distinct, options, at })
+        .PrimaryKey { columns, options } => d.keys.push(Key { name: given, primary: true, columns: d.names(columns), nulls_distinct: true, options, at })
+        .Null | .Default { .. } => ()
+    }
+}
+
+priv fn given_name(ast: sql.Ast, r: sql.Constraint) -> Option<str> { if r.name is .Some(n) { .Some(ast.text(n).to_owned()) } else { .None } }
+
+priv fn Defining.names(d: Defining, names: sql.Names) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..names.len { out.push(d.ast.name(names, i).to_owned()) }
+    out
+}
+
+priv fn Defining.place(d: Defining, name: str) -> Option<u64> {
+    for i in 0..d.columns.len() { if d.columns[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Checks what the keys are on, and leaves out those that say what another does. The primary key goes first.
+priv fn Defining.check_keys(mut d: Defining) fails { expr.Error } {
+    let primary: Option<Key> = .None
+    let others: Vec<Key> = []
+    for i in 0..d.keys.len() {
+        let k = d.keys[i].clone()
+        if k.primary && primary.is_some() { fail refused_at("42P16", "multiple primary keys for table \"${d.table}\" are not allowed", k.at) }
+        for j in 0..k.columns.len() {
+            let name = k.columns[j]
+            if d.place(name) is .Some(p) {
+                if k.primary && !d.columns[p].not_null {
+                    d.columns[p].not_null = true
+                    d.not_nulls.push(NotNull { name: .None, column: name.clone() })
+                }
+            } else if !is_system_column(name) { fail refused_at("42703", "column \"$name\" named in key does not exist", k.at) }
+            for earlier in 0..j {
+                if k.columns[earlier] == name { fail refused_at("42701", "column \"$name\" appears twice in ${if k.primary { "primary key" } else { "unique" }} constraint", k.at) }
+            }
+        }
+        if k.primary { primary = .Some(k) } else { others.push(k) }
+    }
+    let kept: Vec<Key> = []
+    if primary is .Some(k) { kept.push(k.clone()) }
+    for k in others {
+        let same: Option<u64> = .None
+        for i in 0..kept.len() { if same.is_none() && kept[i].columns == k.columns && kept[i].nulls_distinct == k.nulls_distinct { same = .Some(i) } }
+        if same is .Some(i) { if kept[i].name.is_none() { kept[i].name = k.name.clone() } } else { kept.push(k.clone()) }
+    }
+    d.keys = kept
+}
+
+priv fn Defining.check_columns(d: Defining) fails { expr.Error } {
+    if d.columns.len() > row.MAX_COLUMNS { fail refused("54011", "tables can have at most ${row.MAX_COLUMNS} columns") }
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for c in d.columns { seen.insert(c.name.clone(), (seen.lookup(c.name) ?? 0) + 1) }
+    for c in d.columns { if (seen.lookup(c.name) ?? 0) > 1 { fail refused("42701", "column \"${c.name}\" specified more than once") } }
+    for c in d.columns { if is_system_column(c.name) { fail refused("42701", "column name \"${c.name}\" conflicts with a system column name") } }
+}
+
+// ---- expressions ----
+
+priv fn Defining.written(d: Defining, r: sql.Constraint) -> Option<Written> {
+    let env = d.session.env
+    .Some(Written { text: d.ast.text(r.source).trim(), now: env.now, zone: env.zone.name.clone(), order: env.order })
+}
+
+priv fn Defining.add_defaults(mut d: Defining) fails { expr.Error } {
+    let scope = expr.Scope {}
+    for i in 0..d.columns.len() {
+        let .Some(r) = d.defaults[i] else { continue }
+        let .Default { value } = r.rule else { continue }
+        let b = expr.Binder.new(d.ast, scope, expr.Params.none(), d.session.env)
+        let _ = b.assign(value, d.columns[i].named(), .Default)?
+        let warned = b.warnings.clone()
+        let _ = (move b).finish()?
+        d.warnings.append_move(move warned)
+        let is_null = d.ast.expr(value) is .Const { value: .Null, .. } && d.columns[i].typmod == types.NO_TYPMOD
+        if !is_null { d.columns[i].default = d.written(r) }
+    }
+}
+
+priv fn Defining.add_checks(mut d: Defining, mut rules: Vec<Rule>, mut facts: Facts) fails { expr.Error } {
+    if d.checks.is_empty() { return }
+    let scope = expr.Scope { tables: [expr.Table { schema: d.schema.clone(), name: d.table.clone(), columns: named_columns(d.columns) }] }
+    let taken: Vec<str> = []
+    let checks = d.checks.clone()
+    for r in checks {
+        let .Check { condition } = r.rule else { continue }
+        let b = expr.Binder.new(d.ast, scope, expr.Params.none(), d.session.env)
+        let _ = b.condition(condition, .Check)?
+        let warned = b.warnings.clone()
+        let columns: Vec<u32> = []
+        for p in (move b).finish()?.columns() { columns.push(p.column) }
+        d.warnings.append_move(move warned)
+        let name = if r.name is .Some(n) {
+            let given = d.ast.text(n).to_owned()
+            if taken.contains(given) { fail refused("42710", "check constraint \"$given\" already exists") }
+            given
+        } else { pick_rule_name(d.table, if columns.len() == 1 { d.columns[columns[0]].name.clone() } else { "" }, "check", taken, mut facts) }
+        taken.push(name.clone())
+        rules.push(Rule { name, kind: .Check, columns, condition: d.written(r) })
+    }
+}
+
+// ---- not null ----
+
+priv fn Defining.add_not_nulls(mut d: Defining, mut rules: Vec<Rule>, mut facts: Facts) fails { expr.Error } {
+    let checks = rules.len()
+    let taken: Vec<str> = []
+    let done: Vec<bool> = Vec.filled(d.not_nulls.len(), false)
+    for i in 0..d.not_nulls.len() {
+        if done[i] { continue }
+        let column = d.not_nulls[i].column.clone()
+        let .Some(place) = d.place(column) else {
+            if is_system_column(column) { fail refused("0A000", "cannot add not-null constraint on system column \"$column\"") }
+            fail refused("42703", "column \"$column\" of relation \"${d.table}\" does not exist")
+        }
+        let given = d.not_nulls[i].name.clone()
+        for k in i + 1..d.not_nulls.len() {
+            if d.not_nulls[k].column != column { continue }
+            done[k] = true
+            if d.not_nulls[k].name is .Some(other) {
+                if given is .Some(x) && x != other { fail refused("42601", "conflicting not-null constraint names \"$x\" and \"$other\"") }
+                given = .Some(other.clone())
+            }
+        }
+        let name = if given is .Some(x) {
+            let twice = taken.contains(x)
+            for r in rules[..checks] { twice = twice || r.name == x }
+            if twice { fail refused("42710", "constraint \"$x\" for relation \"${d.table}\" already exists") }
+            x.clone()
+        } else { pick_rule_name(d.table, column, "not_null", names_of(rules), mut facts) }
+        taken.push(name.clone())
+        d.columns[place].not_null = true
+        rules.push(Rule { name, kind: .NotNull, columns: [place.to_u32()] })
+    }
+}
+
+priv fn names_of(rules: Vec<Rule>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rules { out.push(r.name.clone()) }
+    out
+}
+
+// ---- keys ----
+
+priv fn Defining.add_keys(d: Defining, mut rules: Vec<Rule>, mut facts: Facts) fails { expr.Error } {
+    // The names of relations this statement makes.
+    let made: Vec<str> = [d.table.clone()]
+    for k in d.keys {
+        if k.columns.len() > row.MAX_KEY_COLUMNS { fail refused("54011", "cannot use more than ${row.MAX_KEY_COLUMNS} columns in an index") }
+        let columns: Vec<u32> = []
+        for name in k.columns { columns.push((d.place(name) ?? fail refused("0A000", "index creation on system columns is not supported")).to_u32()) }
+        let name = if k.name is .Some(given) { given.clone() } else {
+            let on = if k.primary { "" } else { joined(k.columns) }
+            pick_relation_name(d.table, on, if k.primary { "pkey" } else { "key" }, made, names_of(rules), mut facts)
+        }
+        let options = read_options(d.ast, k.options, true)?
+        if made.contains(name) || facts.has_relation(name) { fail refused("42P07", "relation \"$name\" already exists") }
+        for r in rules { if r.name == name { fail refused("42710", "constraint \"$name\" for relation \"${d.table}\" already exists") } }
+        made.push(name.clone())
+        rules.push(Rule { name, kind: if k.primary { .PrimaryKey } else { .Unique }, columns, nulls_distinct: k.nulls_distinct, options })
+    }
+}
+
+/// `a_b`, up to where Postgres stops adding.
+priv fn joined(columns: Vec<str>) -> str {
+    let out: str = ""
+    for c in columns {
+        if !out.is_empty() { out.push("_") }
+        out.push(c)
+        if out.len() > NAME_ROOM { break }
+    }
+    out
+}
+
+// ---- names nobody gave ----
+
+/// `table_column_label`, with the longer of the first two cut until it fits.
+priv fn made_name(first: str, second: str, label: str) -> str {
+    let room = NAME_ROOM - label.len() - 1 - (if second.is_empty() { 0 } else { 1 })
+    let (a, b) = (first.len(), second.len())
+    while a + b > room { if a > b { a -= 1 } else { b -= 1 } }
+    let out: str = ""
+    out.push(cut(first, a))
+    if !second.is_empty() {
+        out.push("_")
+        out.push(cut(second, b))
+    }
+    out.push("_")
+    out.push(label)
+    out
+}
+
+/// At most `len` bytes of `s`, in whole characters.
+priv fn cut(s: str, len: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let end = std.num.min(len, b.len())
+    while end > 0 && end < b.len() && (b[end] & 0xC0) == 0x80 { end -= 1 }
+    s[..end]
+}
+
+/// No two constraints in a schema get the same name, unless someone asks for it.
+priv fn pick_rule_name(table: str, column: str, label: str, taken: Vec<str>, mut facts: Facts) -> str {
+    let pass: u64 = 0
+    loop {
+        let name = made_name(table, column, if pass == 0 { label.clone() } else { "$label$pass" })
+        if !taken.contains(name) && !facts.has_rule(name) { return name }
+        pass += 1
+    }
+}
+
+priv fn pick_relation_name(table: str, on: str, label: str, made: Vec<str>, rules: Vec<str>, mut facts: Facts) -> str {
+    let pass: u64 = 0
+    loop {
+        let name = made_name(table, on, if pass == 0 { label.clone() } else { "$label$pass" })
+        if !made.contains(name) && !rules.contains(name) && !facts.has_relation(name) && !facts.has_rule(name) { return name }
+        pass += 1
+    }
+}
+
+// ---- WITH (..) ----
+
+priv const TABLE_OPTIONS: [str; 7] = ["toast_tuple_target", "parallel_workers", "user_catalog_table", "log_autovacuum_min_duration", "log_autoanalyze_min_duration", "vacuum_index_cleanup", "vacuum_truncate"]
+
+priv fn is_known_option(name: str, index: bool) -> bool {
+    if index { return name == "deduplicate_items" }
+    for x in TABLE_OPTIONS { if x == name { return true } }
+    name.starts_with("autovacuum_") || name.starts_with("vacuum_")
+}
+
+/// Only `fillfactor` is allowed. It's a hint about speed that we have no use for, but tools such as `pgbench` give it.
+priv fn read_options(ast: sql.Ast, options: sql.List<sql.Setting>, index: bool) -> str fails { expr.Error } {
+    for i in 0..options.len {
+        let o = ast.setting(ast.item(options, i))
+        if o.prefix is .Some(p) && (index || ast.text(p) != "toast") { fail refused("22023", "unrecognized parameter namespace \"${ast.text(p)}\"") }
+        if !index && o.prefix.is_none() && ast.text(o.name) == "oids" {
+            if (try types.Value.parse(.Bool, setting_text(ast, o.value), types.NO_TYPMOD, types.Env.new(0, types.Zone.utc()))) is .Ok(.Bool(false)) { continue }
+            fail refused("0A000", "tables declared WITH OIDS are not supported")
+        }
+    }
+    let out: str = ""
+    for toast in [false, true] {
+        for i in 0..options.len {
+            let o = ast.setting(ast.item(options, i))
+            let name = ast.text(o.name).to_owned()
+            if o.prefix.is_some() != toast || (name == "oids" && !index && !toast) { continue }
+            if is_known_option(name, index) { fail unsupported("storage parameter \"$name\"", ast.position(o.at)) }
+            if name != "fillfactor" || toast { fail refused("22023", "unrecognized parameter \"$name\"") }
+            if !out.is_empty() { fail refused("22023", "parameter \"fillfactor\" specified more than once") }
+            let text = setting_text(ast, o.value)
+            check_fillfactor(text)?
+            out = "fillfactor=$text"
+        }
+    }
+    out
+}
+
+priv fn setting_text(ast: sql.Ast, v: sql.SettingValue) -> str {
+    match v {
+        .None => "true"
+        .Word(t) => ast.text(t).to_owned()
+        .Number { value, negated } => {
+            let text = match value { .Int(x) => "$x", .Number(t) => ast.text(t).to_owned(), _ => "" }
+            if negated { "-$text" } else { text }
+        }
+        .Words(names) => ast.name(names, 0).to_owned()
+        .Star => "*"
+    }
+}
+
+priv fn check_fillfactor(text: str) fails { expr.Error } {
+    let b = std.bytes.of_str(text.trim())
+    // Postgres reads these as octal or hexadecimal.
+    if b.len() > 1 && b[0] == '0' && b[1] != '.' { fail unsupported("fillfactor $text", 0) }
+    let .Ok(.Float8(x)) = try types.Value.parse(.Float8, text, types.NO_TYPMOD, types.Env.new(0, types.Zone.utc())) else {
+        fail refused("22023", "invalid value for integer option \"fillfactor\": $text")
+    }
+    let whole = x.round_ties_even()
+    if !(whole >= -2147483648.0 && whole <= 2147483647.0) { fail refused("22023", "invalid value for integer option \"fillfactor\": $text") }
+    if whole < 10.0 || whole > 100.0 { fail detailed(refused("22023", "value $text out of bounds for option \"fillfactor\""), "Valid values are between \"10\" and \"100\".") }
+}

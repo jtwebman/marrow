@@ -1,0 +1,114 @@
+/// Finding what a name means.
+namespace catalog
+
+/// What names and literals mean to whoever sent a statement.
+pub struct Session {
+    pub user: str
+    pub database: str
+    /// `search_path`. `$user` is the user's name, and schemas that aren't there are passed over.
+    pub path: Vec<str>
+    pub env: types.Env
+}
+
+pub fn Session.new(user: str, database: str, move env: types.Env) -> Session {
+    Session { user: user.clone(), database: database.clone(), path: ["$$user", "public"], env }
+}
+
+/// The schemas to look in, in order. `pg_catalog` comes first unless the path has it elsewhere.
+priv fn Session.schemas(x: Session) -> Vec<str> {
+    let out: Vec<str> = []
+    if !x.path.contains("pg_catalog") { out.push("pg_catalog") }
+    for name in x.path { out.push(if name == "$$user" { x.user.clone() } else { name.clone() }) }
+    out
+}
+
+/// A name as written.
+priv struct Name { schema: Option<str>, name: str, at: u32 }
+
+priv fn is_system_schema(name: str) -> bool { name == "pg_catalog" || name == "information_schema" || name == "pg_toast" }
+
+priv fn name_of(ast: sql.Ast, id: sql.Id<sql.From>, x: Session, placed: bool) -> Name fails { expr.Error } {
+    let from = ast.from(id)
+    let .Table { name: parts, .. } = from.source else { fail damaged("a table without a name") }
+    let at = if placed { ast.position(from.at) } else { 0 }
+    let last = ast.name(parts, parts.len - 1).to_owned()
+    if parts.len == 3 && ast.name(parts, 0) != x.database {
+        fail refused_at("0A000", "cross-database references are not implemented: \"${ast.name(parts, 0)}.${ast.name(parts, 1)}.$last\"", at)
+    }
+    Name { schema: if parts.len > 1 { .Some(ast.name(parts, parts.len - 2).to_owned()) } else { .None }, name: last, at }
+}
+
+priv enum Found {
+    Table { id: u32, stamp: u32, schema_id: u32, schema: str }
+    Index
+    /// Something of Postgres's own, which we don't have yet.
+    System { schema: str }
+    NoSchema
+    Nothing
+}
+
+priv fn schema_id(s: store.Store, mut w: store.Worker, v: store.View, name: str) -> Option<u32> fails { store.Stop, expr.Error } {
+    let .Some(x) = item_at(s, mut w, v, schema_key(name))? else { return .None }
+    .Some(x.number(0)?)
+}
+
+priv fn look_up(s: store.Store, mut w: store.Worker, v: store.View, x: Session, n: Name) -> Found fails { store.Stop, expr.Error } {
+    let places: Vec<str> = if n.schema is .Some(one) { [one.clone()] } else { x.schemas() }
+    for schema in places {
+        if is_system_schema(schema) {
+            if schema == "pg_catalog" && expr.is_system_table(n.name) { return .System { schema: schema.clone() } }
+            if n.schema is .Some(_) { return if schema == "pg_catalog" { .Nothing } else { .System { schema: schema.clone() } } }
+            continue
+        }
+        let .Some(id) = schema_id(s, mut w, v, schema)? else {
+            if n.schema is .Some(_) { return .NoSchema }
+            continue
+        }
+        let .Some(r) = item_at(s, mut w, v, relation_key(id, n.name))? else { continue }
+        return if r.flag(1) { .Index } else { .Table { id: r.number(0)?, stamp: r.number(3)?, schema_id: id, schema: schema.clone() } }
+    }
+    .Nothing
+}
+
+/// The table a query names. A session may keep the last ones in `cache`.
+pub fn Reader.find(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, ast: sql.Ast, id: sql.Id<sql.From>, mut cache: Cache) -> Table fails { store.Stop, expr.Error } {
+    let n = name_of(ast, id, x, true)?
+    let shown = if n.schema is .Some(schema) { "$schema.${n.name}" } else { n.name.clone() }
+    match look_up(s, mut w, v, x, n)? {
+        .Table { id, stamp, schema, .. } => {
+            if cache.tables.get_cloned(id) is .Some(t) && t.stamp == stamp { return t }
+            let .Some(t) = r.load(s, mut w, v, id, schema)? else { fail damaged("table $id has a name and nothing else") }
+            if t.stamp != stamp { fail damaged("table $id has two stamps") }
+            cache.keep(t)
+            t
+        }
+        .Index => fail detailed(refused_at("42809", "cannot open relation \"${n.name}\"", n.at), "This operation is not supported for indexes.")
+        .System { .. } => fail unsupported("system table \"${n.name}\"", n.at)
+        .NoSchema | .Nothing => fail refused_at("42P01", "relation \"$shown\" does not exist", n.at)
+    }
+}
+
+/// Tables read before. Asking for one still looks up its name and stamp as the snapshot shows them, so a cached table
+/// is never the wrong one.
+pub struct Cache { priv tables: Map<u32, Table> }
+
+priv const MOST_CACHED: u64 = 256
+
+pub fn Cache.new() -> Cache { Cache { tables: Map.new<u32, Table>() } }
+
+priv fn Cache.keep(mut c: Cache, t: Table) {
+    if c.tables.len() >= MOST_CACHED { c.tables = Map.new<u32, Table>() }
+    c.tables.insert(t.id, t.clone())
+}
+
+/// Holds a table that a transaction is about to change rows of, so that nobody drops, empties or alters it before the
+/// transaction ends. False if that's new: someone may have done so just before, so under read committed take a new
+/// snapshot and find the table again. A snapshot that's kept needs `check_still` too.
+pub fn hold(s: store.Store, mut t: store.Txn, table: Table) -> bool fails { store.Stop } { !s.lock(mut t, table.id, .Together)? }
+
+/// Fails if a table that's held isn't the same any more as when an older snapshot was taken. `now` is a new one.
+pub fn check_still(s: store.Store, mut w: store.Worker, now: store.View, table: Table) fails { store.Stop, expr.Error } {
+    let .Some(x) = item_at(s, mut w, now, relation_key(table.schema_id, table.name))? else { fail refused("42P01", "relation \"${table.name}\" does not exist") }
+    if x.number(0)? != table.id { fail refused("42P01", "relation \"${table.name}\" does not exist") }
+    if x.number(3)? != table.stamp { fail refused("40001", "could not serialize access due to concurrent update") }
+}

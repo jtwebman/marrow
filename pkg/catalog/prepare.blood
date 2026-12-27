@@ -1,0 +1,78 @@
+/// Giving a new database its catalog, and refusing one we can't read.
+namespace catalog
+
+pub enum Unready {
+    Store { error: store.Error }
+    /// Made by a later version, whose catalog this one can't read.
+    TooNew { format: i32 }
+    Damaged { why: str }
+}
+
+/// Call this after opening a database, before anything else uses it. One without a catalog gets one, in one transaction,
+/// so a crash leaves either nothing or all of it.
+pub fn prepare(s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    let w = store.Worker.new(s.page_size(), 4)
+    if s.pages() == 0 { make_catalog(s, mut w, mut pw)? }
+    let body: Vec<u8> = []
+    let at = s.snapshot(std.u64.MAX)
+    defer s.let_go(at)
+    let there = loop { match try s.read(mut w, store.View { at, txn: 0 }, TREE, format_key(), mut body) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+    if !there { fail .Damaged { why: "it has no catalog" } }
+    let .Ok(fields) = try fields_of(.Format, body) else { fail .Damaged { why: "its catalog's format can't be read" } }
+    if fields.is_empty() || !(fields[0] is .Here(_)) { fail .Damaged { why: "its catalog's format is missing" } }
+    let .Here(bytes) = fields[0] else { return }
+    let .Ok(.Int4(format)) = try types.Value.from_stored(.Int4, bytes) else { fail .Damaged { why: "its catalog's format can't be read" } }
+    if format > FORMAT { fail .TooNew { format } }
+    if format < 1 { fail .Damaged { why: "its catalog's format makes no sense" } }
+}
+
+/// The version that made a database, for whoever has to find out what went wrong with it.
+priv const MADE_BY: str = "marrow 0.0"
+
+priv fn make_catalog(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    let t = store.Txn.new()
+    let tree = loop { match try s.make_tree(mut w, mut t, TREE.id) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+    if tree != TREE { fail .Damaged { why: "its first page is taken" } }
+    let c = blank(sql.Id<sql.Stmt> { at: 0 })
+    let rows: Vec<Put> = [Put { key: format_key(), part: .Format, values: [.Int4(FORMAT), text(MADE_BY)], is_new: true }, schema_row("public", PUBLIC)]
+    for p in rows {
+        loop {
+            match try c.put(s, mut w, mut t, p) {
+                .Ok(.Some(true)) => break
+                .Ok(_) => fail .Damaged { why: "its catalog can't be made" }
+                .Err(stop) => clear(s, mut w, mut pw, stop)?
+            }
+        }
+    }
+    loop { match try s.commit(mut w, mut t) { .Ok(_) => break, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+    s.retire(mut w)
+    if (try s.flush()) is .Err(error) { fail .Store { error } }
+}
+
+/// Removes what a step stopped for, when nobody else uses the database.
+pub fn clear(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, stop: store.Stop) needs { std.sys.Fs } fails { Unready } {
+    let next = stop
+    loop {
+        match try clear_one(s, mut w, mut pw, next) {
+            .Ok(.None) => return
+            .Ok(.Some(again)) => next = again
+            .Err(error) => fail .Store { error: error.clone() }
+        }
+    }
+}
+
+priv fn clear_one(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, stop: store.Stop) -> Option<store.Stop> needs { std.sys.Fs } fails { store.Error } {
+    match stop {
+        .Read { page, from } => return s.fetch(page, from)?
+        .Old { at } => s.fetch_old(mut w, at)?
+        .Memory => { let _ = s.write_some(mut pw, std.u64.MAX)? }
+        .LogFull | .Unflushed => s.flush()?
+        .HistoryFull => if s.history.spill()? == 0 { fail .Busy }
+        .Again => ()
+        .WritesStopped => fail .WritesStopped
+        .Damaged { page, .. } => fail .PageDamaged { page, slot: 0, fault: .BadHeader }
+        .HistoryLost { at } => fail .HistoryLost { file: at.file, offset: at.offset }
+        .Wait { .. } | .Deadlock | .TimedOut | .TooBig => fail .Busy
+    }
+    .None
+}

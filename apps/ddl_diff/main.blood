@@ -1,0 +1,174 @@
+namespace ddl_diff
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Bug } {
+    let input = std.sys.Stdio.read_all_bytes(1 << 30)?.into_str()?
+    std.sys.Stdio.write_out(answer_all(input)?)?
+}
+
+struct Bug { what: str }
+
+/// One client, alone with a database in memory.
+struct Client {
+    x: catalog.Session
+    t: store.Txn
+    in_block: bool
+    failed: bool
+}
+
+fn answer_all(input: str) -> str fails { Bug } {
+    let out: str = ""
+    let script: Vec<str> = []
+    let any = false
+    for line in input.lines() {
+        if line != "---" {
+            script.push(line.replace("\\\\", "\\"))
+            continue
+        }
+        if any { out.push(answer_script(script)?) }
+        script.clear()
+        any = true
+    }
+    out.push(answer_script(script)?)
+    out
+}
+
+/// Answers a script in a database of its own.
+fn answer_script(script: Vec<str>) -> str fails { Bug } {
+    let out: str = ""
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = match try store.create_store("ddl.db", store.NewFile { page_size: 4096, database: 7 }, 1024, 1) {
+            .Ok(o) => (move o).take(mut open)
+            .Err(_) => fail Bug { what: "no database" }
+        }
+        defer s.close()
+        let .Some(pw) = open else { fail Bug { what: "no writer" } }
+        if (try catalog.prepare(s, mut pw)).is_err() { fail Bug { what: "no catalog" } }
+        let w = store.Worker.new(4096, 4)
+        let env = types.Env.new(1_600_000_000_000_000 - 946_684_800_000_000, types.Zone.utc())
+        let c = Client { x: catalog.Session.new("postgres", "postgres", env), t: store.Txn.new(), in_block: false, failed: false }
+        for line in script {
+            out.push(c.answer(s, mut w, mut pw, line)?)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn escaped(s: str) -> str { s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") }
+
+fn clear(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, stop: store.Stop) needs { std.sys.Fs } fails { Bug } {
+    if (try catalog.clear(s, mut w, mut pw, stop)).is_err() { fail Bug { what: "stopped for good" } }
+}
+
+fn Client.end(mut c: Client, s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, commits: bool) needs { std.sys.Fs } fails { Bug } {
+    loop {
+        let stop = if commits { (try s.commit(mut w, mut c.t)).err() } else { (try s.roll_back(mut w, mut c.t)).err() }
+        let .Some(why) = stop else { break }
+        clear(s, mut w, mut pw, why)?
+    }
+    if (try s.flush()).is_err() { fail Bug { what: "not flushed" } }
+    c.in_block = false
+    c.failed = false
+}
+
+fn error_line(code: str, message: str, detail: str, hint: str, position: u32) -> str { "err\t$code\t${escaped(message)}\t${escaped(detail)}\t${escaped(hint)}\t$position" }
+
+fn aborted() -> str { error_line("25P02", "current transaction is aborted, commands ignored until end of transaction block", "", "", 0) }
+
+fn Client.answer(mut c: Client, s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, line: str) -> str needs { std.sys.Fs } fails { Bug } {
+    if line == "\\d" { return if c.failed { aborted() } else { describe(s, mut w, mut pw, c.t.id)? } }
+    let ast = match try sql.parse(line) {
+        .Ok(a) => a
+        .Err(e) => {
+            if c.in_block { c.failed = true }
+            return error_line(e.code.sqlstate(), e.message, "", e.hint, e.position)
+        }
+    }
+    let stmt = ast.statements[0].stmt
+    match ast.stmt(stmt) {
+        .Begin { .. } => {
+            if c.failed { return aborted() }
+            if c.in_block { return "ok\twarning\t25001\tthere is already a transaction in progress\t" }
+            c.in_block = true
+            return "ok"
+        }
+        .Commit { .. } | .Rollback { .. } => {
+            if !c.in_block { return "ok\twarning\t25P01\tthere is no transaction in progress\t" }
+            c.end(s, mut w, mut pw, !c.failed && ast.stmt(stmt) is .Commit { .. })?
+            return "ok"
+        }
+        _ => ()
+    }
+    if c.failed { return aborted() }
+    let job = catalog.Change.new(ast, stmt, c.t)
+    let out = loop {
+        match job.step(s, mut w, mut c.t, ast, c.x, std.u64.MAX) {
+            .Done => {
+                if !c.in_block { c.end(s, mut w, mut pw, true)? }
+                break "ok"
+            }
+            .Stopped { stop } => clear(s, mut w, mut pw, stop)?
+            .Refused { error } => {
+                if c.in_block { c.failed = true } else { c.end(s, mut w, mut pw, false)? }
+                break error_line(error.code, error.message, error.detail, error.hint, error.position)
+            }
+        }
+    }
+    for n in job.notices { out.push("\t${if n.warning { "warning" } else { "notice" }}\t${n.code}\t${escaped(n.message)}\t${escaped(n.detail)}") }
+    out
+}
+
+/// Everything there is, as `ddl_diff.py` shows it for stock.
+fn describe(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, txn: u64) -> str needs { std.sys.Fs } fails { Bug } {
+    let v = store.View { at: s.snapshot(std.u64.MAX), txn }
+    defer s.let_go(v.at)
+    loop { match try describe_seen(s, mut w, v) { .Ok(x) => return x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+}
+
+fn describe_seen(s: store.Store, mut w: store.Worker, v: store.View) -> str fails { store.Stop } {
+    try {
+        let r = catalog.Reader.new()
+        let out: str = "state"
+        let tables: str = ""
+        let rules: str = ""
+        for (id, schema) in r.schemas(s, mut w, v)? {
+            out.push("\tschema ${escaped(schema)}")
+            for (table, _) in r.tables(s, mut w, v, id)? {
+                let .Some(t) = r.load(s, mut w, v, table, schema)? else { return "a table without rows" }
+                tables.push(show_table(t))
+                rules.push(show_rules(t))
+            }
+        }
+        out.push(tables)
+        out.push(rules)
+        out
+    } catch {
+        expr.Error { message, .. } => message
+        e => fail e
+    }
+}
+
+fn show_table(t: catalog.Table) -> str {
+    let columns: Vec<str> = []
+    for i in 0..t.columns.len() {
+        let c = t.columns[i]
+        columns.push("${i + 1}:${c.name}:${c.of.full_name(c.typmod)}${if c.not_null { ":not null" } else { "" }}${if c.default.is_some() { ":default" } else { "" }}")
+    }
+    let line = "table ${t.schema}.${t.name} | ${t.options} | ${std.text.join(columns, " ")}"
+    "\t${escaped(line)}"
+}
+
+fn show_rules(t: catalog.Table) -> str {
+    let rules = t.rules.clone()
+    rules.sort_by { a, b => a.name.cmp(b.name) }
+    let out: str = ""
+    for r in rules {
+        let columns: Vec<str> = []
+        for c in r.columns { columns.push("${c + 1}") }
+        let kind = match r.kind { .NotNull => "n", .Check => "c", .PrimaryKey => "p", .Unique => "u" }
+        let line = "constraint ${t.schema}.${t.name} | ${r.name} | $kind | ${std.text.join(columns, ",")} | ${!r.nulls_distinct} | ${r.options}"
+        out.push("\t${escaped(line)}")
+    }
+    out
+}

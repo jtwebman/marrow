@@ -1,0 +1,228 @@
+/// Reading the catalog as a snapshot shows it, one step at a time.
+namespace catalog
+
+/// Finds tables. Use a new one for each statement: it remembers how far it got when a step stopped.
+pub struct Reader { priv going: Option<Going> }
+
+/// A range that's being read.
+priv struct Going {
+    view: store.View
+    prefix: Vec<u8>
+    range: store.Range
+    rows: store.Rows
+    /// The next of `rows`, and its values so far.
+    next: u64
+    values: Vec<types.Value>
+    /// A value from pages of its own.
+    long: Option<(store.Reading, Vec<u8>)>
+    items: Vec<Item>
+}
+
+pub struct Item { key: Vec<u8>, part: Part, values: Vec<types.Value> }
+
+pub fn Reader.new() -> Reader { Reader { going: .None } }
+
+/// Every row whose key starts with `prefix`.
+pub fn Reader.items(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, prefix: [u8]) -> Vec<Item> fails { store.Stop, expr.Error } {
+    let same = r.going is .Some(g) && g.view.at == v.at && g.view.txn == v.txn && g.prefix.view_of() == prefix
+    let taken = std.mem.take(mut r.going)
+    let g = if same && taken is .Some(old) { old } else {
+        Going { view: v, prefix: prefix.to_vec(), range: store.Range.new(prefix, .Some(end_of(prefix)), .Up), rows: store.Rows.new(), next: 0, values: [], long: .None, items: [] }
+    }
+    let got: Result<Option<expr.Error>, store.Stop> = try g.read(s, mut w)
+    match got {
+        .Ok(.None) => g.items
+        .Ok(.Some(e)) => fail e
+        .Err(stop) => {
+            r.going = .Some(g)
+            fail stop
+        }
+    }
+}
+
+/// Reads to the end, or returns what's wrong with the catalog.
+priv fn Going.read(mut g: Going, s: store.Store, mut w: store.Worker) -> Option<expr.Error> fails { store.Stop } {
+    loop {
+        while g.next < g.rows.len() {
+            if g.read_row(s)? is .Some(e) { return .Some(e) }
+            g.next += 1
+        }
+        if !s.scan_seen(mut w, g.view, TREE, mut g.range, mut g.rows, 100)? { return .None }
+        g.next = 0
+    }
+}
+
+priv fn Going.read_row(mut g: Going, s: store.Store) -> Option<expr.Error> fails { store.Stop } {
+    let key = g.rows.key(g.next).to_vec()
+    let .Some(part) = part_of(key) else { return .Some(damaged("a row of an unknown kind")) }
+    let of = columns_of(part)
+    let body: Vec<u8> = match g.rows.value(g.next) { .Here(b) => b.to_vec(), .Elsewhere { .. } => return .Some(damaged("a row that's too long")) }
+    let .Ok(fields) = try fields_of(part, body) else { return .Some(damaged("a row that can't be read")) }
+    while g.values.len() < of.len() {
+        let i = g.values.len()
+        let bytes: Vec<u8> = match fields[i] {
+            .Missing | .Null => {
+                g.values.push(.Null)
+                continue
+            }
+            .Here(b) => b
+            .Elsewhere(o) => g.read_long(s, store.Outside { len: o.len, page: o.page })?
+            .InKey(_) => return .Some(damaged("a row that can't be read"))
+        }
+        let .Ok(value) = try types.Value.from_stored(of[i], bytes) else { return .Some(damaged("a value that can't be read")) }
+        g.values.push(value)
+    }
+    g.items.push(Item { key, part, values: std.mem.take(mut g.values) })
+    .None
+}
+
+priv fn Going.read_long(mut g: Going, s: store.Store, at: store.Outside) -> Vec<u8> fails { store.Stop } {
+    let taken = std.mem.take(mut g.long)
+    let (reading, bytes) = taken ?? (at.read_from(0), Vec.new<u8>())
+    loop {
+        match try s.read_some_seen(g.view, mut reading, mut bytes) {
+            .Ok(true) => ()
+            .Ok(false) => return bytes
+            .Err(stop) => {
+                g.long = .Some((reading, bytes))
+                fail stop
+            }
+        }
+    }
+}
+
+/// A row's field, with its own bytes.
+priv enum Got { Missing, Null, Here(Vec<u8>), Elsewhere(row.Outside), InKey(Vec<u8>) }
+
+priv fn fields_of(part: Part, body: [u8]) -> Vec<Got> fails { row.Fault } {
+    let l = layout_of(part)
+    let out: Vec<Got> = []
+    for f in row.Row.open(l, body)?.fields()? {
+        out.push(match f {
+            .Missing => .Missing
+            .Null => .Null
+            .Here(bytes) => .Here(bytes.to_vec())
+            .Elsewhere(o) => .Elsewhere(o)
+            .InKey(rest) => .InKey(rest.to_vec())
+        })
+    }
+    out
+}
+
+/// The row with exactly this key, if there is one. Only for rows that never have long values.
+priv fn item_at(s: store.Store, mut w: store.Worker, v: store.View, key: [u8]) -> Option<Item> fails { store.Stop, expr.Error } {
+    let body: Vec<u8> = []
+    if !s.read(mut w, v, TREE, key, mut body)? { return .None }
+    let .Some(part) = part_of(key) else { fail damaged("a row of an unknown kind") }
+    let .Ok(fields) = try fields_of(part, body) else { fail damaged("a row that can't be read") }
+    let of = columns_of(part)
+    let values: Vec<types.Value> = []
+    for i in 0..of.len() {
+        values.push(match fields[i] {
+            .Missing | .Null => .Null
+            .Here(b) => (try types.Value.from_stored(of[i], b)).ok() ?? fail damaged("a value that can't be read")
+            _ => fail damaged("a row that can't be read")
+        })
+    }
+    .Some(Item { key: key.to_vec(), part, values })
+}
+
+pub fn Item.number(i: Item, at: u64) -> u32 fails { expr.Error } {
+    if i.values[at] is .Int8(x) && x >= 0 && x <= std.u32.MAX.to_i64() { return x.to_u32() }
+    fail damaged("a number that isn't one")
+}
+
+pub fn Item.text(i: Item, at: u64) -> str { if i.values[at] is .Text(x) { x.clone() } else { "" } }
+
+pub fn Item.flag(i: Item, at: u64) -> bool { i.values[at] is .Bool(true) }
+
+pub fn Item.small(i: Item, at: u64) -> i64 {
+    match i.values[at] {
+        .Int2(x) => x.to_i64()
+        .Int4(x) => x.to_i64()
+        .Int8(x) => x
+        _ => 0
+    }
+}
+
+pub fn Item.tree(i: Item, at: u64) -> store.Tree fails { expr.Error } {
+    let root = i.small(at + 1)
+    if root < 0 { fail damaged("a tree that isn't one") }
+    store.Tree { id: i.number(at)?, root: root.to_u64() }
+}
+
+/// The text at `at`, and after it what `Written` needs.
+pub fn Item.written(i: Item, at: u64) -> Option<Written> {
+    let .Text(text) = i.values[at] else { return .None }
+    let order: types.DateOrder = match i.small(at + 3) { 1 => .Dmy, 2 => .Ymd, _ => .Mdy }
+    .Some(Written { text: text.clone(), now: i.small(at + 1), zone: i.text(at + 2), order })
+}
+
+/// What's after the fixed part of a key.
+pub fn Item.name(i: Item, from: u64) -> str fails { expr.Error } {
+    let bytes = i.key[std.num.min(from, i.key.len())..]
+    if !std.bytes.is_valid_utf8(bytes) { fail damaged("a name that isn't text") }
+    std.text.from_utf8_lossy(bytes)
+}
+
+// ---- tables ----
+
+/// The table with this object number.
+pub fn Reader.load(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32, schema: str) -> Option<Table> fails { store.Stop, expr.Error } {
+    let items = r.items(s, mut w, v, table_prefix(id))?
+    if items.is_empty() { return .None }
+    let first = items[0]
+    if !(first.part is .Table) { fail damaged("table $id has no row of its own") }
+    let t = Table {
+        id, stamp: first.number(2)?, schema_id: first.number(0)?, schema: schema.clone(), name: first.text(1), tree: first.tree(3)?, options: first.text(5)
+        columns: [], rules: []
+    }
+    for i in 1..items.len() {
+        let x = items[i]
+        if x.part is .Column {
+            if x.key != column_key(id, t.columns.len()) { fail damaged("a column of table $id is missing") }
+            let .Some(of) = types.Type.from_oid(x.number(1)?) else { fail damaged("a type of table $id is unknown") }
+            t.columns.push(Column { name: x.text(0), of, typmod: x.small(2).to_i32(), not_null: x.flag(3), collation: x.text(4), default: x.written(5) })
+        } else if x.part is .Rule { t.rules.push(rule_from(x, t.columns.len())?) }
+        else { fail damaged("table $id has two rows of its own") }
+    }
+    .Some(t)
+}
+
+priv const RULE_KINDS: [RuleKind; 4] = [.NotNull, .Check, .PrimaryKey, .Unique]
+
+priv fn rule_from(x: Item, columns: u64) -> Rule fails { expr.Error } {
+    let kinds: [RuleKind] = RULE_KINDS
+    let at = x.small(1)
+    if at < 0 || at.to_u64() >= kinds.len() { fail damaged("a constraint of an unknown kind") }
+    let kind = kinds[at.to_u64()]
+    let used: Vec<u32> = []
+    let list = x.text(2)
+    if !list.is_empty() {
+        for part in list.split(",") {
+            let n = std.num.parse_u64(part) ?? fail damaged("a constraint on nothing")
+            if n >= columns { fail damaged("a constraint on a column that isn't there") }
+            used.push(n.to_u32())
+        }
+    }
+    let index = if x.values[4] is .Null { 0 } else { x.number(4)? }
+    Rule {
+        name: x.text(0), kind, columns: used, nulls_distinct: x.flag(3), index
+        tree: if x.values[5] is .Null { .None } else { .Some(x.tree(5)?) }
+        options: x.text(7), condition: x.written(8)
+    }
+}
+
+/// The schemas' numbers and names, by name.
+pub fn Reader.schemas(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View) -> Vec<(u32, str)> fails { store.Stop, expr.Error } {
+    let out: Vec<(u32, str)> = []
+    for x in r.items(s, mut w, v, [1u8])? { out.push((x.number(0)?, x.name(1)?)) }
+    out
+}
+
+/// The numbers and names of a schema's tables, by name.
+pub fn Reader.tables(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, schema: u32) -> Vec<(u32, str)> fails { store.Stop, expr.Error } {
+    let out: Vec<(u32, str)> = []
+    for x in r.items(s, mut w, v, relations_of(schema))? { if !x.flag(1) { out.push((x.number(0)?, x.name(5)?)) } }
+    out
+}
