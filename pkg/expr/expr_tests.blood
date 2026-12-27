@@ -71,6 +71,8 @@ test "numbers take the type both sides have in common" {
     same("- - a", "2")
     same("a % 0", "22012 division by zero")
     same("5 % -1", "0")
+    same("(big - 9223372036854775804 - 8) % (a - 3)", "0")
+    same("(big - 9223372036854775804 - 8) / (a - 3)", "22003 bigint out of range")
     same("(-2147483648) / (-1)", "22003 integer out of range")
     same("small * small", "25")
     same("small * 32767::int2", "22003 smallint out of range")
@@ -142,6 +144,27 @@ test "a column is asked for once, and only when it's needed" {
     assert p.inputs().len() == 3
 }
 
+fn loads_in(expr: str) -> u64 fails { Error } {
+    let r = ready(expr, .Target, Params.none())?
+    let p = r.tree.compile(r.bound, .Value)?
+    let n: u64 = 0
+    for s in p.steps { if s is .Load { .. } { n += 1 } }
+    n
+}
+
+test "what was asked for on every way here isn't asked for again" {
+    assert loads_in("coalesce(a, b) + a")? == 2
+    assert loads_in("coalesce(a, b) + b")? == 3
+    assert loads_in("case when ok then a when ok then b end is null or ok")? == 3
+    assert loads_in("(a = 1 and b = 2) or b = 3 or a = 4")? == 3
+}
+
+test "small numbers are compared the short way" {
+    let r = ready("small = $1", .Where, Params.of([.Some(.Int8)]))?
+    let p = r.tree.compile(r.bound, .Filter)?
+    assert p.steps[p.steps.len() - 2] is .CompareWhole { .. } || p.steps[p.steps.len() - 1] is .CompareWhole { .. }
+}
+
 test "a caller can hand values over later" {
     let r = ready("s || v || s", .Target, Params.none())?
     let p = r.tree.compile(r.bound, .Value)?
@@ -200,18 +223,19 @@ test "patterns" {
 fn is_like_slowly(text: [u8], pattern: [u8]) -> bool {
     if pattern.is_empty() { return text.is_empty() }
     if pattern[0] == '%' {
-        for i in 0..=text.len() { if is_like_slowly(text[i..], pattern[1..]) { return true } }
+        for i in 0..=text.len() { if (i == text.len() || (text[i] & 0xC0) != 0x80) && is_like_slowly(text[i..], pattern[1..]) { return true } }
         return false
     }
-    !text.is_empty() && (pattern[0] == '_' || pattern[0] == text[0]) && is_like_slowly(text[1..], pattern[1..])
+    if text.is_empty() { return false }
+    if pattern[0] == '_' { return is_like_slowly(text[after(text, 0)..], pattern[1..]) }
+    pattern[0] == text[0] && is_like_slowly(text[1..], pattern[1..])
 }
 
 test "patterns match what trying every length matches" {
     verify.property(seed: 7, trials: 20_000) { mut t =>
-        let text: Vec<u8> = []
-        for _ in 0..t.pick(9) { text.push("ab"[t.pick(2)..].byte(0)) }
-        let pattern: Vec<u8> = []
-        for _ in 0..t.pick(7) { pattern.push("ab%_%"[t.pick(5)..].byte(0)) }
+        let (text, pattern) = ("", "")
+        for _ in 0..t.pick(9) { text.push(["a", "b", "é", "è"][t.pick(4)]) }
+        for _ in 0..t.pick(7) { pattern.push(["a", "b", "é", "%", "_", "%"][t.pick(6)]) }
         (is_like(text, pattern, false) ?? !is_like_slowly(text, pattern)) == is_like_slowly(text, pattern)
     }
 }
@@ -245,6 +269,7 @@ test "parameters get their types from how they're used" {
     std.test.assert_eq("a sum", answer("$1 + a", [.Int4(5)]), "7")
     std.test.assert_eq("a sum of null", answer("$1 + a", [.Null]), "null")
     assert ready("$1", .Target, Params.of([]))?.tree.params[0] is .Text
+    same("$65536 = 1", "42P02 there is no parameter $$65536")
     same("$2 = 1", "42P18 could not determine data type of parameter $$1")
     same("$1 = 1 and $1 = 'x'::text", "42883 operator does not exist: integer = text")
     let given = ready("a = $1", .Where, Params.of([.Some(.Int8)]))?
@@ -306,18 +331,29 @@ test "names" {
     std.test.assert_eq("two of them", type_in("a", two)?, "42702 column reference \"a\" is ambiguous|||8")
     std.test.assert_eq("behind an alias", type_in("1 + t.a", two)?, "42P01 invalid reference to FROM-clause entry for table \"t\"||Perhaps you meant to reference the table alias \"x\".|12")
     std.test.assert_eq("a near one", type_in("cc", two)?, "42703 column \"cc\" does not exist||Perhaps you meant to reference the column \"u.c\".|8")
+    two.tables[1].columns.push(Column { name: "c", of: .Int4 })
+    std.test.assert_eq("twice in one", type_in("u.c", two)?, "42702 column reference \"c\" is ambiguous|||8")
+    two.tables[1].columns.truncate(2)
     two.tables[1].hidden = true
     std.test.assert_eq("a hidden one", type_in("c", two)?, "42703 column \"c\" does not exist|There is a column named \"c\" in table \"u\", but it cannot be referenced from this part of the query.||8")
+    std.test.assert_eq("a hidden table", type_in("u.c", two)?, "42P01 invalid reference to FROM-clause entry for table \"u\"|There is an entry for table \"u\", but it cannot be referenced from this part of the query.||8")
+    two.tables[0].hidden = true
+    std.test.assert_eq("behind a hidden alias", type_in("t.a", two)?, "42P01 invalid reference to FROM-clause entry for table \"t\"|There is an entry for table \"x\", but it cannot be referenced from this part of the query.||8")
+    std.test.assert_eq("two hidden ones", type_in("a", two)?, "42703 column \"a\" does not exist|There are columns named \"a\", but they are in tables that cannot be referenced from this part of the query.|Try using a table-qualified name.|8")
 }
 
 test "warnings come with what was bound" {
-    let ast = parsed("current_timestamp(9), a::timestamp(8)")?
+    let ast = parsed("current_timestamp(9), at::timestamp(8)")?
     let scope = test_scope()
     let env = test_env()
     let b = Binder.new(ast, scope, Params.none(), env)
     let _ = b.value(first_target(ast), .Target)?
-    assert b.warnings.len() == 1
+    if ast.stmt(ast.statements[0].stmt) is .Select { select } && ast.select(select).body is .Query { targets, .. } {
+        let _ = b.value(ast.target(ast.item(targets, 1)).expr, .Target)?
+    }
+    assert b.warnings.len() == 2
     std.test.assert_eq("precision", b.warnings[0], "TIMESTAMP(9) WITH TIME ZONE precision reduced to maximum allowed, 6")
+    std.test.assert_eq("precision", b.warnings[1], "TIMESTAMP(8) precision reduced to maximum allowed, 6")
 }
 
 fn type_as(expr: str, part: Part) -> str {

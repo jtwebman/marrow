@@ -56,6 +56,56 @@ KINDS = ["double precision", "timestamp with(?:out)? time zone", "character vary
 COMPARE = ["=", "<>", "!=", "<", "<=", ">", ">="]
 
 
+# Queries that random ones seldom make, mostly about what runs first: a row whose first condition is false
+# never gets to the mistake in the second.
+CHOSEN = [(rows, q, []) for rows in ("all",) for q in [
+    "select id from t where 1/i4 = 5 and id in (100, 101, 102)", "select id from t where 1/i4 + 1 = 5 and id in (100, 101, 102, 103, 104, 105, 106, 107, 108, 109)",
+    "select id from t where 1/i4 = 5 and id in (100, 101, 102, 103, 104)", "select id from t where 1/i4 + 1 = 5 and id in (100, 101, 102, 103, 104, 105, 106, 107)",
+    "select id from t where 1/i4 + 1 + 1 + 1 = 5 and case id + 1 when 100 then true when 101 then true when 102 then true else false end",
+    "select id from t where 1/i4 + 1 + 1 = 5 and case id + 1 when 100 then true when 101 then true when 102 then true else false end",
+    "select id from t where 1/i4 + 1 + 1 + 1 + 1 + 1 = 5 and (id + 1) between symmetric 100 and 101", "select id from t where 1/i4 + 1 = 5 and (id + 1) between symmetric 100 and 101",
+    "select id from t where id::numeric(5,2) = 500 and 1/i4 = 5", "select id from t where 1/i4 = 5 and id::numeric = 500", "select id from t where id::text = 'x' and 1/i4 = 5",
+    "select id from t where 1/i4 = 5 and id + 1 > 100", "select id from t where 1/i4 = 5 and id + 1 = 100", "select id from t where id + 1 = 100 and 1/i4 = 5", "select id from t where 1/i4 > 5 and id + 1 > 100",
+    "select id from t where (id < 100 and 1/i4 = 5) or id < 100", "select id from t where (id > 100 and 1/i4 = 5) or (id > 100 and i2 = 1)",
+    "select id from t where (id > 100 or 1/i4 = 5) and not (1/i4 = 5 or b)", "select id from t where b and (1/i4 + 1) between symmetric 0 and 5",
+    "select id from t where (cast((num || 'abc') || txt as boolean)) and ((u > u) or (((-2147483648) || '') in (null, txt, (i8 || vc))) or (null >= u) or b)",
+    "select id from t where not (1/i4 = 5 or id < 100)", "select id from t where not (id between 1 and 100 and 1/i4 = 5)", "select id from t where 1/i4 = 5 and null",
+    "select id from t where ts in ('2000-01-01 01:00'::timestamptz, '2000-01-01'::timestamptz, 'infinity'::timestamptz, null)", "select id from t where ts in ('2000-01-01'::timestamptz, '2020-01-01'::timestamptz)", "select id from t where ts not in ('2000-01-01'::timestamptz, null)",
+    "select id from t where ts < 'infinity'::timestamptz", "select id from t where ts > '-infinity'::timestamptz", "select id from t where tz in ('2020-03-08 02:30'::timestamp, '2020-03-08 03:00'::timestamp)", "select id from t where tz in (ts, '2020-01-01')",
+    "select id from t where '4714-11-24 BC'::timestamp > '-infinity'::timestamptz", "select id from t where '4714-11-24 BC'::timestamp = '-infinity'::timestamptz",
+    "select id from t where '294276-12-31 23:59:59'::timestamp < 'infinity'::timestamptz", "select id from t where '294276-12-31 23:59:59'::timestamp = 'infinity'::timestamptz",
+    "select id from t limit null offset 3", "select sum(count(i4) + count(i2)) from t", "select count(%s) from t" % ", ".join(["1"] * 101), "select count(%s) from t" % ", ".join(["1"] * 100),
+    "select sum(1/i4) + null from t", "select count(*) + null, sum(i2) from t", "select sum(i4) filter (where i4 > 0), count(i4) filter (where b), count(*) filter (where i2 > 0) from t",
+    "select sum(1/i4) filter (where i4 <> 0) from t", "select max(txt), min(vc), max(ts), min(tz), avg(num) from t where id < 5", "select sum(i8) from t", "select sum(i4) from t", "select avg(i8) from t",
+]] + [(5, q, []) for q in [
+    "select i8 % (-1), i4 % (-1), i2 % (-1) from t", "select i8 / (-1) from t", "select i2 / (-1)::int2 from t", "select - i8 from t", "select - i4 from t", "select - i2 from t"
+]] + [(1, q, []) for q in [
+    "select greatest(1.0, 1.00), least(1.00, 1.0), greatest(1.00, 1.0), greatest(num, 1), greatest(1, num), least(num, 1.000) from t", "select r3.t.id from t x", "select x.id from t x", "select '\\' like 'x\\' escape 'x' from t",
+    "select 'x' like 'xx' escape 'x', 'a%' like 'ax%' escape 'x', 'ab' like 'ax%' escape 'x', '%' like '%%' escape '%' from t",
+    *("select %s from t, o" % e for e in ["flak", "kk", "idd", "o.idd", "o.i9", "o.nux", "t.flag", "o.nn", "id", "flagxxx", "flagxxxx", "flagxx", "fla", "fl", "txtk", "nm", "o.num", "o.numm", "o.kkk", "t.kk", "i", "ii", "q.id", "o.txxt", "iddd", "u9", "i45"]),
+    *("select %s from t x, o" % e for e in ["t.id", "x.flax", "x.flag", "o.vcc", "xx.id", "flax", "idd", "t.nope", "o.ts", "o.tsz", "x.nun"]), "select t.id from o", "select r3.t.id from t, o", "select o.id from t", "select r3.o.idd from t, o",
+    "select '4714-11-24 BC'::timestamp < '2020-01-01'::timestamptz, '4714-11-24 BC'::timestamp > '2020-01-01'::timestamptz from t",
+    "select '294276-12-31 23:59:59'::timestamp > '2020-01-01'::timestamptz, '294276-12-31 23:59:59'::timestamp < '2020-01-01'::timestamptz from t",
+    "select nn is not distinct from null and 1/0 = 1 from t", "select nn is not distinct from null::int4 and 1/0 = 1 from t", "select null::int4 is distinct from nn or 1/0 = 1 from t", "select o.idd from o, t longname", "select null is not distinct from nn and 1/0 = 1 from t", "select nn is distinct from null or 1/0 = 1 from t",
+    "select nullif(nn, null) is null and 1/0 = 1 from t", "select nullif(nn, 1) is null and 1/0 = 1 from t", "select ((b is null) is not true) is null and 1/0 = 1 from t", "select coalesce(b is null, 1/0 = 1) from t",
+    "select greatest(nn, i4) is null and 1/0 = 1 from t", "select case when b then 1 else 2 end is null and 1/0 = 1 from t", "select case when b then 1 else i4 end is null and 1/0 = 1 from t",
+    "select '2020-01-01'::timestamp < '2020-01-01'::timestamptz from t", "select '2020-01-01'::timestamp in ('2020-01-01'::timestamptz, '2021-01-01') from t", "select '2020-01-01'::timestamp = '2020-01-01'::timestamptz from t",
+    "select '2020-01-01 12:00'::timestamp::timestamptz, '2020-01-01 12:00'::timestamptz::timestamp, '2020-01-01 12:00'::timestamptz::text from t",
+    "select 1 @ 2 from t", "select || 'a' from t", "select ~~ 'a' from t", "select nn is distinct from id, nn is not distinct from id, nn is distinct from null, null is distinct from nn, null is not distinct from i4 from t",
+]] + [(1, "select %s from t" % e, []) for e in [
+    "vc", "coalesce(vc, null)", "coalesce(vc, vc, null)", "coalesce(vc, vc)", "coalesce(vc, 'x'::varchar(5), null)", "coalesce(vc, 'x'::varchar(6), null)", "case when true then vc else null end",
+    "case when b then vc when false then null else vc end", "case when b then vc end", "greatest(vc, vc)", "greatest(vc, null)", "nullif(vc, 'x')", "vc::varchar", "vc::varchar(5)", "'abc'::varchar(3)::varchar",
+    "nullif(num::numeric(5,2), null)", "nullif(num::numeric(5,2), 1)", "greatest(1::numeric(5,2), 1.5::numeric(5,2))", "coalesce(coalesce(vc, null), vc)", "cast(cast(u as varchar(5)) as text) || '|'",
+]] + [(rows, q, params) for rows, q, params in [
+    ("all", "select id from t where ((txt || txt) = ('-1' || $2)) and (($2 || '42')::boolean) and (not ($1::boolean))", ["- 5", "timestamp 54"]),
+    ("0", "select id from t where b and 1/$1 = 1", ["- 0"]), ("0", "select id from t where b and 1/i4 = $1", ["- 1"]), ("all", "select id from t where 1/i4 = 1 and $1 + 1 between symmetric 5 and 6", ["- 1"]),
+    ("all", "select id from t where i4 in ($1, $2, 3)", ["- 1", "- 6"]), ("all", "select id from t where i4 not in ($1, $2, 3)", ["- 1", "- 6"]), ("all", "select id from t where i4 not in ($1, $2, 3)", ["- 1", "- 2"]),
+    ("1", "select null is distinct from $1 from t", ["- 0"]), ("1", "select $1 is distinct from null from t", ["- 0"]), ("1", "select $1 is not null from t", ["int4 0"]),
+    ("all", "select id from t where cast($1 as bigint)", ["- 1"]), ("1", "select $1 = 1 and $1 = 'x'::text from t", ["- 1"]), ("1", "select $1, $2 from t", ["- 1", "int8 1"]), ("1", "select $2 + 1 from t", ["- 1", "- 1"]),
+    ("1", "select $1 || 'a', $2 || i4 from t", ["- 1", "- 1"]), ("1", "select $1 in ($2, 1), $2 from t", ["- 1", "- 1"]), ("1", "select $1 in ($1, $2), $2 in (i8, $2) from t", ["- 1", "- 1"]),
+]]
+
+
 class Maker:
     def __init__(self, r, columns, params=0, aggregates=False):
         self.r, self.columns, self.params, self.aggregates = r, columns, params, aggregates
@@ -216,6 +266,11 @@ def make(seed, count):
         ask("row", "o", *row)
     for t, values in SAMPLES.items():
         ask("sample", t, *values)
+    for zone in ("EST5EDT4,M3.2.0,M11.1.0", "<+0530>-5:30"):
+        ask("zone", zone)
+        for rows, query, params in CHOSEN:
+            ask("q", rows, query, *params)
+    chosen = len(out)
     for i in range(count):
         if i % 400 == 0:
             ask("zone", r.choice(["UTC", "UTC", "EST5EDT4,M3.2.0,M11.1.0", "<+0530>-5:30"]))
@@ -267,7 +322,7 @@ def make(seed, count):
             m = Maker(r, columns)
             ask("q", "none", "create table x (%s, check (%s))" % (", ".join("%s %s" % c for c in columns), m.make("bool", depth)))
     for i, q in enumerate(out):
-        if q.startswith("q\t") and "$" not in q and r.random() < 0.04:
+        if i >= chosen and q.startswith("q\t") and "$" not in q and r.random() < 0.04:
             f = q.split("\t")
             out[i] = "\t".join([f[0], f[1], esc(mangled(r, unesc(f[2])))])
     # Every row's table is in a schema of its own.
@@ -405,12 +460,13 @@ def compare(cases, stock, ours):
 
 
 def sample(count, cases, stock, ours):
-    taken, out, zone = Counter(), [], None
+    taken, out, zone, place = Counter(), [], None, None
+    chosen = {re.sub(r"\br3\.t\b", "r%s.t" % c[0], c[1]) for c in CHOSEN}
     kinds = {n: {"int2": "int4", "int8": "int4", "varchar": "text"}.get(t, t) for n, t in T + O}
     for q, s, o in zip(cases, stock, ours):
         f = q.split("\t")
         if f[0] == "zone":
-            zone = (q, s)
+            zone, place = (q, s), q
             continue
         if f[0] != "q":
             out += [q, s]
@@ -420,7 +476,11 @@ def sample(count, cases, stock, ours):
         # Keeps what shows something new: a kind of mistake, or two words next to each other.
         mistake = re.sub("|".join(KINDS), "T", re.sub(r'"[^"]*"', "X", " ".join(a[1:4])))
         new = list(zip(words, words[1:])) if a[0] == "ok" else [(mistake, n) for n in range(5)]
-        if s != o or len(q) + len(s) > 400 or all(taken[n] >= count for n in new):
+        if f[2] in chosen:
+            new = [(q, place)]
+        elif s != o or len(q) + len(s) > 400:
+            continue
+        if all(taken[n] >= count for n in new):
             continue
         for n in new if a[0] == "ok" else [n for n in new if taken[n] < count][:1]:
             taken[n] += 1
