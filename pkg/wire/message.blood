@@ -1,0 +1,277 @@
+namespace wire
+
+/// One whole message from a client. Everything in it points into the bytes it was read from. Text has been checked
+/// to be UTF-8 without zero bytes, except where it says otherwise.
+pub enum Message {
+    /// Answer `N` with `push_refusal`: we have no encryption yet.
+    SslRequest
+    GssRequest
+    Startup(Startup)
+    /// Stop what another connection is doing. Close this one without a word.
+    Cancel { process: u32, key: [u8] }
+    /// Unchecked, because we may not know its encoding.
+    Password([u8])
+    /// Both unchecked.
+    SaslStart { mechanism: [u8], response: Option<[u8]> }
+    SaslReply([u8])
+    Query([u8])
+    Parse { name: [u8], query: [u8], types: TypeIds }
+    Bind(Bind)
+    Describe { target: Target, name: [u8] }
+    /// No `max_rows` means all of them.
+    Execute { portal: [u8], max_rows: Option<u32> }
+    Close { target: Target, name: [u8] }
+    Sync
+    Flush
+    Terminate
+    CopyData([u8])
+    CopyDone
+    /// Stop the COPY and hand `copy_failed` to `Flow.failed`.
+    CopyFail([u8])
+    /// The client got this message wrong. Hand it to `Flow.failed` like any other error.
+    Bad(Error)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Target { Statement, Portal }
+
+@derive(Copy, Eq, Show)
+pub enum Format { Text, Binary }
+
+pub fn Format.from_code(code: i16) -> Format fails { Error } {
+    match code {
+        0 => .Text
+        1 => .Binary
+        _ => fail Error { severity: .Error, sqlstate: "22023", message: "unsupported format code: $code" }
+    }
+}
+
+/// The parameter types a `Parse` names. 0 means the server should work it out.
+@derive(Copy)
+pub struct TypeIds { priv ids: [u8] }
+
+pub fn TypeIds.len(t: TypeIds) -> u64 { t.ids.len() / 4 }
+
+/// The type of parameter `i`, counted from 0, or 0 if it isn't named.
+pub fn TypeIds.at(t: TypeIds, i: u64) -> u32 { if i < t.len() { std.bytes.load_u32_be(t.ids, i * 4) } else { 0 } }
+
+/// A `Bind`, read in the order Postgres does: the names, then with the statement at hand `values`, then each
+/// `next`, and last `finish`. That way a message with several faults gets the same error.
+@derive(Copy)
+pub struct Bind {
+    pub portal: [u8]
+    pub statement: [u8]
+    priv rest: [u8]
+}
+
+pub struct Values {
+    priv portal: [u8]
+    priv fields: Fields
+    priv formats: [u8]
+    priv count: u64
+    priv taken: u64 = 0
+}
+
+/// A parameter. No `bytes` means null.
+@derive(Copy)
+pub struct Value { pub format: Format, pub bytes: Option<[u8]> }
+
+/// How the client wants its columns: no codes for all text, one for all columns, or one each.
+@derive(Copy)
+pub struct Formats { pub codes: [u8] }
+
+/// `wanted` is how many parameters the statement has.
+pub fn Bind.values(b: Bind, wanted: u64) -> Values fails { Error } {
+    let f = Fields { body: b.rest }
+    let formats = f.bytes(f.u16()?.to_u64() * 2)?
+    let count = f.u16()?.to_u64()
+    let given = formats.len() / 2
+    if given > 1 && given != count {
+        fail violation(.Error, "bind message has $given parameter formats but $count parameters")
+    }
+    if count != wanted {
+        let name = std.text.from_utf8_lossy(b.statement)
+        fail violation(.Error, "bind message supplies $count parameters, but prepared statement \"$name\" requires $wanted")
+    }
+    Values { portal: b.portal, fields: f, formats, count }
+}
+
+/// Where in the message we are, as Postgres says it in an error's context.
+pub fn Values.context(v: Values) -> str {
+    if v.portal.is_empty() { return "unnamed portal parameter $$${v.taken}" }
+    "portal \"${std.text.from_utf8_lossy(v.portal)}\" parameter $$${v.taken}"
+}
+
+pub fn Values.next(mut v: Values) -> Option<Value> from { v } fails { Error } {
+    if v.taken == v.count { return .None }
+    v.taken += 1
+    v.read() catch { Error { severity, sqlstate, message, .. } => fail Error { severity, sqlstate, message, context: v.context() } }
+}
+
+@inline
+priv fn Values.read(mut v: Values) -> Option<Value> from { v } fails { Error } {
+    let len = v.fields.u32()?
+    let bytes: Option<[u8]> = if len == std.u32.MAX { .None } else { .Some(v.fields.bytes(len.to_u64())?) }
+    let code: i16 = match v.formats.len() {
+        0 => 0
+        2 => std.bytes.load_i16_be(v.formats, 0)
+        _ => std.bytes.load_i16_be(v.formats, (v.taken - 1) * 2)
+    }
+    let format = Format.from_code(code)?
+    if format is .Text && bytes is .Some(text) { check_text(text)? }
+    .Some(Value { format, bytes })
+}
+
+/// Skips the values that weren't asked for.
+pub fn Values.finish(mut v: Values) -> Formats from { v } fails { Error } {
+    while v.next()? is .Some(_) {}
+    let codes = v.fields.bytes(v.fields.u16()?.to_u64() * 2)?
+    v.fields.end()?
+    Formats { codes }
+}
+
+/// `columns` is how many the query returns. One that returns none may be given any formats.
+pub fn Formats.check(f: Formats, columns: u64) fails { Error } {
+    let given = f.codes.len() / 2
+    if columns > 0 && given > 1 && given != columns {
+        fail violation(.Error, "bind message has $given result formats but query has $columns columns")
+    }
+}
+
+/// The code for column `i`, counted from 0. Postgres only objects to a strange one when it sends a row.
+pub fn Formats.code(f: Formats, i: u64) -> i16 {
+    let at = if f.codes.len() == 2 { 0 } else { i * 2 }
+    if at < f.codes.len() { std.bytes.load_i16_be(f.codes, at) } else { 0 }
+}
+
+/// Reads the body of a message that's allowed now.
+priv fn decode(kind: u8, body: [u8]) -> Message {
+    try { decode_fields(kind, body)? } catch { e => .Bad(e) }
+}
+
+@inline
+priv fn decode_fields(kind: u8, body: [u8]) -> Message fails { Error } {
+    let f = Fields { body }
+    match kind {
+        'B' => {
+            let portal = f.string()?
+            let statement = f.string()?
+            .Bind(Bind { portal, statement, rest: body[f.at..] })
+        }
+        'E' => {
+            let portal = f.string()?
+            let rows = f.u32()?.to_i32()
+            f.end()?
+            .Execute { portal, max_rows: if rows > 0 { .Some(rows.to_u32()) } else { .None } }
+        }
+        'S' => {
+            f.end()?
+            .Sync
+        }
+        'Q' => {
+            let query = f.string()?
+            f.end()?
+            .Query(query)
+        }
+        'P' => {
+            let name = f.string()?
+            let query = f.string()?
+            let ids = f.bytes(f.u16()?.to_u64() * 4)?
+            f.end()?
+            .Parse { name, query, types: TypeIds { ids } }
+        }
+        'D' => {
+            let (target, name) = f.target("DESCRIBE")?
+            .Describe { target, name }
+        }
+        'C' => {
+            let (target, name) = f.target("CLOSE")?
+            .Close { target, name }
+        }
+        'H' => {
+            f.end()?
+            .Flush
+        }
+        'X' => .Terminate
+        'd' => .CopyData(body)
+        'c' => .CopyDone
+        'f' => .CopyFail(f.string()?)
+        _ => fail Error { severity: .Error, sqlstate: "0A000", message: "function call messages are not supported" }
+    }
+}
+
+priv fn Fields.target(mut f: Fields, message: str) -> (Target, [u8]) from { f } fails { Error } {
+    let kind = f.byte()?
+    let name = f.string()?
+    f.end()?
+    match kind {
+        'S' => (Target.Statement, name)
+        'P' => (Target.Portal, name)
+        _ => fail violation(.Error, "invalid $message message subtype $kind")
+    }
+}
+
+priv fn decode_password(body: [u8]) -> Message {
+    let end = std.bytes.find_byte(body, 0, body.len(), 0)
+    if end + 1 != body.len() { return .Bad(violation(.Error, "invalid password packet size")) }
+    if end == 0 { return .Bad(Error { severity: .Error, sqlstate: "28P01", message: "empty password returned by client" }) }
+    .Password(body[..end])
+}
+
+priv fn decode_sasl_start(body: [u8]) -> Message {
+    try {
+        let f = Fields { body }
+        let mechanism = f.raw_string()?
+        let len = f.u32()?
+        let response: Option<[u8]> = if len == std.u32.MAX { .None } else { .Some(f.bytes(len.to_u64())?) }
+        f.end()?
+        Message.SaslStart { mechanism, response }
+    } catch { e => .Bad(e) }
+}
+
+/// Reads a message's fields in order.
+priv struct Fields { body: [u8], at: u64 = 0 }
+
+priv fn Fields.left(f: Fields) -> u64 { f.body.len() - f.at }
+
+priv fn Fields.byte(mut f: Fields) -> u8 fails { Error } {
+    if f.left() == 0 { fail violation(.Error, "no data left in message") }
+    f.at += 1
+    f.body[f.at - 1]
+}
+
+@inline
+priv fn Fields.bytes(mut f: Fields, count: u64) -> [u8] from { f } fails { Error } {
+    if count > f.left() { fail violation(.Error, "insufficient data left in message") }
+    let from = f.at
+    f.at += count
+    f.body[from..from + count]
+}
+
+@inline
+priv fn Fields.u16(mut f: Fields) -> u16 fails { Error } { std.bytes.load_u16_be(f.bytes(2)?, 0) }
+
+@inline
+priv fn Fields.u32(mut f: Fields) -> u32 fails { Error } { std.bytes.load_u32_be(f.bytes(4)?, 0) }
+
+/// Up to the next zero byte, whatever it holds.
+@inline
+priv fn Fields.raw_string(mut f: Fields) -> [u8] from { f } fails { Error } {
+    let from = f.at
+    let end = std.bytes.find_byte(f.body, from, f.body.len(), 0)
+    if end == f.body.len() { fail violation(.Error, "invalid string in message") }
+    f.at = end + 1
+    f.body[from..end]
+}
+
+@inline
+priv fn Fields.string(mut f: Fields) -> [u8] from { f } fails { Error } {
+    let s = f.raw_string()?
+    if !std.bytes.is_valid_utf8(s) { fail bad_text(s, "") }
+    s
+}
+
+@inline
+priv fn Fields.end(f: Fields) fails { Error } {
+    if f.at != f.body.len() { fail violation(.Error, "invalid message format") }
+}
