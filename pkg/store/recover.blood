@@ -81,10 +81,16 @@ pub fn open_store_in(path: str, memory: Memory, random: u32) -> OpenStore needs 
     for file in files { top_file = std.num.max(top_file, file) }
     s.history.start_at(top_file + 1)
     s.set_limits(mut writer)
+    if found || s.txns.count() > 0 {
+        s.finish_new(mut writer, mut r)?
+        s.checkpoint(mut writer)?
+    }
     let left = s.txns.all()
-    if left.len() > 0 { s.finish_all(mut writer, left, mut r)? }
-    // Nobody can want an old version any more, but until this is safe on disk, the next opening may.
-    if found || left.len() > 0 || files.len() > 0 { s.checkpoint(mut writer)? }
+    if left.len() > 0 {
+        s.finish_all(mut writer, left, mut r)?
+        s.checkpoint(mut writer)?
+    }
+    // Only now can't the next opening want an old version any more, if this one is cut short.
     for file in files { s.history.take_over(file)? }
     s.prepare_disk(mut writer)?
     OpenStore { store: move s, writer }
@@ -240,11 +246,39 @@ priv fn Store.previous(s: Store, txn: u64, at: row.Past, bytes: [u8]) -> Option<
     }
 }
 
+/// Undoes and cleans up as far back as replay went, without logging it: if this is cut short, the next opening replays the
+/// same and does it again (R36). So it needs no room in the log, and only pages that replay changed too. The caller makes a
+/// checkpoint next, because what's logged from then on builds on this.
+priv fn Store.finish_new(s: Store, mut pw: PageWriter, mut old: Redone) needs { std.sys.Fs } fails { Error } {
+    let w = Worker.new(s.page_size(), 16)
+    s.wal.log.hush(true)
+    for (txn, info) in s.show_all() {
+        let tries: u64 = 0
+        let t = Txn { id: txn, last: info.done.at, ..Txn.new() }
+        let c = Cleaner.resume(txn, info.done).now ?? Cleaning { txn, done: info.done, blocks: [], freeing: .None, drops_trees: true, counted: false }
+        while !old.is_empty(txn) {
+            let .Some(at) = (if info.state is .Open { t.last } else { c.done.at }) else { break }
+            loop {
+                let got = if info.state is .Open { try s.undo_one(mut w, mut t, at) } else { try s.clean_one(mut w, mut c, at) }
+                if got is .Err(stop) { s.help(mut w, mut pw, stop, txn, mut old, mut tries)? } else { break }
+            }
+        }
+    }
+    s.wal.log.hush(false)
+    // The checkpoint starts after this, so it finds every page changed before.
+    let scratch: Vec<u8> = []
+    let _ = s.record(.Ids { below: s.ids.with { mut n => n.logged } }, mut scratch)
+}
+
+/// Everyone sees all that's committed. This must be known before anything is undone, or markers could stay behind.
+priv fn Store.show_all(s: Store) -> Vec<(u64, TxnInfo)> {
+    for (txn, info) in s.txns.all() { if !(info.state is .Open) { s.txns.set(txn, .Some(TxnInfo { state: .Cleaning, ..info })) } }
+    s.txns.all()
+}
+
 /// Undoes what didn't commit, and finishes cleaning up after what did.
 priv fn Store.finish_all(s: Store, mut pw: PageWriter, left: Vec<(u64, TxnInfo)>, mut old: Redone) needs { std.sys.Fs } fails { Error } {
     let w = Worker.new(s.page_size(), 16)
-    // Everyone sees all that's committed. This must be known before anything is undone, or markers could stay behind.
-    for (txn, info) in left { if !(info.state is .Open) { s.txns.set(txn, .Some(TxnInfo { state: .Cleaning, ..info })) } }
     for (txn, info) in left {
         let tries: u64 = 0
         if info.state is .Open {
@@ -266,12 +300,7 @@ priv fn Store.help(s: Store, mut w: Worker, mut pw: PageWriter, stop: Stop, txn:
             .Some(_) => s.write_and_retry(mut pw, mut tries)?
         }
         .Memory | .Again | .HistoryFull | .Wait { .. } => s.write_and_retry(mut pw, mut tries)?
-        .NoRoom { rank } => {
-            old.save_all()?
-            // Nobody else is here, so each time gets it further, and the next may have to do the same.
-            s.make_room(mut pw, rank)?
-            tries = 0
-        }
+        .NoRoom { rank } => s.make_room(mut pw, rank)?
         .LogFull | .Unflushed => s.flush()?
         .Old { at } => w.expect_old(at, s.old_version(mut old, txn, at)?)
         .WritesStopped => fail .WritesStopped
