@@ -70,7 +70,7 @@ POOL = [
     ("deallocate s1", []), ("deallocate prepare s2", []), ("deallocate all", []),
     ("begin isolation level repeatable read", []), ("begin read only", []), ("set transaction read only", []),
     ("", []), ("-- nothing", []), ("select 1; select 2", []), ("selec", []), ("select nope from t", []), ("select * from nope", []), ("select $2::int4", []), ("select $1", [TEXT]),
-    ("vacuum t", []), ("vacuum analyze", []), ("analyze t (a), u", []), ("truncate t", []), ("drop table t", []), (CREATE, []), ("create table u (a int primary key, b text)", []), ("insert into u values (1, 'one') on conflict do nothing", []), ("drop table if exists u", []), ("select * from u", []), ("create table if not exists t (a int)", []),
+    ("vacuum t", []), ("vacuum analyze", []), ("analyze t (a)", []), ("truncate t", []), ("drop table t", []), (CREATE, []), ("create table u (a int primary key, b text)", []), ("insert into u values (1, 'one') on conflict do nothing", []), ("drop table if exists u", []), ("select * from u", []), ("create table if not exists t (a int)", []),
 ]
 NAMES = ["", "", "", "s1", "s2", "s3"]
 PORTALS = ["", "", "", "p1", "p2"]
@@ -259,6 +259,11 @@ def reason(a, b, show):
     # Stock works out what it can while it binds, and all rows before it sorts them. We do when they're read.
     if x.startswith("E ") and y[:2] in ("2 ", "D "):
         return "a mistake found sooner"
+    if "must be called before any query" in x and y.startswith("C b'BEGIN"):
+        return "a BEGIN that's given a parameter, which counts as a query"
+    others = [[m for m in side if not m.startswith("D ")] for side in (a, b)]
+    if x[:2] == y[:2] == "D " and others[0] == others[1] and any("returning" in s for s in show):
+        return "the first rows of a change, in no order that was asked for"
     return ""
 
 

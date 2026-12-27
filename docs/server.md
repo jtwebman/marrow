@@ -31,6 +31,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 - **To stop it, end the process** (Ctrl-C, `kill`). There's no tidying up at the end, and nothing committed is lost: the next start picks up the log. In Docker, use `--init`, or a stop takes 10 seconds.
 - **A statement can read for 10 minutes** with one snapshot, then it fails with `72000`.
 - **A query that's half read** keeps showing what was there when it began, also after the same transaction changes it. Before such a change, the rest of it is read into memory, so a huge one can fail with `53200`. Stock refuses to drop a table while a query on it is half read; here the query is read to its end, and the table goes.
+- **`VACUUM` and `ANALYZE`** check their options and tables as Postgres does and then have nothing to do, because old rows are cleaned all the time and there are no statistics yet. `VACUUM FULL` and `VERBOSE` are `0A000`.
 - **Taking only part of the rows** of an `UPDATE .. RETURNING` and changing the same rows again in one pipeline works. Stock leaves them alone the second time.
 - **Some mistakes are told a little later:** stock works out `1 / 0` when a query is bound, we do when it runs.
 - **Past the limit** a client gets `53300`, and if memory runs out, `53200`.
