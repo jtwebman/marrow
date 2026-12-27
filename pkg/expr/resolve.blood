@@ -1,0 +1,181 @@
+/// Picks an operator or function for the types it's given, by the rules in Postgres's manual, chapter 10.
+/// Postgres's own types that we lack take part too: only when one of theirs wins do we refuse.
+namespace expr
+
+priv struct TypeInfo { name: str, category: u8, preferred: bool }
+priv struct Named { name: str, first: u16 }
+@derive(Copy)
+priv struct Signature { args: [u8; 2], result: u8 }
+
+priv const NO_ARG: u8 = 255
+
+@derive(Copy)
+priv enum Choice {
+    /// No such name.
+    NoName
+    /// None takes this many arguments.
+    NoCount
+    /// None takes these types.
+    NoTypes
+    Ambiguous
+    Found(Signature)
+}
+
+priv fn code_of(t: Option<types.Type>) -> u8 {
+    let .Some(want) = t else { return UNKNOWN }
+    let all: [types.Type] = types.ALL
+    for i in 0..all.len() { if all[i] == want { return i.to_u8() } }
+    UNKNOWN
+}
+
+/// Our type for a code, or `.None` when it's only Postgres's.
+priv fn type_of(code: u8) -> Option<types.Type> { if code < UNKNOWN { .Some(types.ALL[code]) } else { .None } }
+
+priv fn shown_code(code: u8) -> str {
+    let kinds: [TypeInfo] = KINDS
+    kinds[code].name.clone()
+}
+
+priv fn shown_type(t: Option<types.Type>) -> str { if t is .Some(x) { x.name() } else { "unknown" } }
+
+/// The rows of a table that have a name.
+priv fn rows_named(names: [Named], rows: [Signature], name: str) -> [Signature] {
+    let lo: u64 = 0
+    let hi = names.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if names[mid].name < name { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == names.len() || names[lo].name != name { return rows[..0] }
+    rows[names[lo].first..if lo + 1 < names.len() { names[lo + 1].first.to_u64() } else { rows.len() }]
+}
+
+/// `left` is `NO_ARG` for a prefix operator.
+priv fn choose_operator(name: str, left: u8, right: u8) -> Choice {
+    let rows = rows_named(OPERATOR_NAMES, OPERATORS, name)
+    if rows.is_empty() { return .NoName }
+    // A literal next to a type is first tried as that type.
+    let l = if left == UNKNOWN { right } else { left }
+    let r = if right == UNKNOWN && left != NO_ARG { left } else { right }
+    for s in rows { if s.args[0] == l && s.args[1] == r && l != UNKNOWN && r != UNKNOWN { return .Found(s) } }
+    let same: Vec<Signature> = []
+    for s in rows { if (s.args[0] == NO_ARG) == (left == NO_ARG) { same.push(s) } }
+    if same.is_empty() { return .NoName }
+    if left == NO_ARG { choose(same, [right], 1) } else { choose(same, [left, right], 0) }
+}
+
+priv fn choose_function(name: str, args: [u8]) -> Choice {
+    let rows = rows_named(FUNCTION_NAMES, FUNCTIONS, name)
+    if rows.is_empty() { return .NoName }
+    let same: Vec<Signature> = []
+    for s in rows {
+        let count: u64 = if s.args[0] == NO_ARG { 0 } else if s.args[1] == NO_ARG { 1 } else { 2 }
+        if count == args.len() { same.push(s) }
+    }
+    if same.is_empty() { return .NoCount }
+    for s in same {
+        let exact = true
+        for i in 0..args.len() { exact = exact && s.args[i] == args[i] }
+        if exact { return .Found(s) }
+    }
+    choose(same, args, 0)
+}
+
+/// Can a value of the first type be used where the second is wanted, without a cast being written?
+priv fn fits(from: u8, to: u8) -> bool {
+    if from == to || to == ANY { return true }
+    if to == ANYELEMENT || to == ANYNONARRAY || to == ANYCOMPATIBLE { return true }
+    if from == UNKNOWN { return true }
+    let casts: [(u8, u8)] = IMPLICIT
+    for c in casts { if c.0 == from && c.1 == to { return true } }
+    false
+}
+
+/// `skip` is how many places of a signature come before the arguments.
+priv fn takes(s: Signature, args: [u8], skip: u64) -> bool {
+    for i in 0..args.len() { if !fits(args[i], s.args[skip + i]) { return false } }
+    true
+}
+
+priv fn choose(rows: [Signature], args: [u8], skip: u64) -> Choice {
+    let left: Vec<Signature> = []
+    for s in rows { if takes(s, args, skip) { left.push(s) } }
+    if left.is_empty() { return .NoTypes }
+    let kinds: [TypeInfo] = KINDS
+    keep_best(mut left) { s => count_where(args) { i => args[i] != UNKNOWN && s.args[skip + i] == args[i] } }
+    keep_best(mut left) { s =>
+        count_where(args) { i =>
+            let to = s.args[skip + i]
+            args[i] != UNKNOWN && (to == args[i] || (kinds[to].preferred && kinds[to].category == kinds[args[i]].category))
+        }
+    }
+    if left.len() == 1 { return .Found(left[0]) }
+    let unknowns = count_where(args) { i => args[i] == UNKNOWN }
+    if unknowns == 0 { return .Ambiguous }
+    keep_literal_kinds(mut left, args, skip)
+    if left.len() == 1 { return .Found(left[0]) }
+    // Last, take the literal for the type of the other argument. There are never more than two.
+    let known: Option<u8> = .None
+    for a in args { if a != UNKNOWN { known = .Some(a) } }
+    let .Some(k) = known else { return .Ambiguous }
+    let all: Vec<u8> = Vec.filled(args.len(), k)
+    let found: Option<Signature> = .None
+    for s in left {
+        if !takes(s, all, skip) { continue }
+        if found is .Some(_) { return .Ambiguous }
+        found = .Some(s)
+    }
+    if found is .Some(s) { .Found(s) } else { .Ambiguous }
+}
+
+priv fn count_where(args: [u8], holds: (u64) -> bool) -> u64 {
+    let n: u64 = 0
+    for i in 0..args.len() { if holds(i) { n += 1 } }
+    n
+}
+
+priv fn keep_best(mut rows: Vec<Signature>, score: (Signature) -> u64) {
+    let best: u64 = 0
+    for s in rows { best = std.num.max(best, score(s)) }
+    let kept: Vec<Signature> = []
+    for s in rows { if score(s) == best { kept.push(s) } }
+    rows = move kept
+}
+
+/// Settles what kind of type each untyped literal stands for: text if any candidate takes text there,
+/// else the one kind they all take.
+priv fn keep_literal_kinds(mut rows: Vec<Signature>, args: [u8], skip: u64) {
+    let kinds: [TypeInfo] = KINDS
+    let category: [u8; 2] = [0, 0]
+    let preferred: [bool; 2] = [false, false]
+    for i in 0..args.len() {
+        if args[i] != UNKNOWN { continue }
+        let conflict = false
+        for s in rows {
+            let k = kinds[s.args[skip + i]]
+            if category[i] == 0 || (k.category != category[i] && k.category == 'S') {
+                category[i] = k.category
+                preferred[i] = k.preferred
+            } else if k.category == category[i] {
+                preferred[i] = preferred[i] || k.preferred
+            } else {
+                conflict = true
+            }
+        }
+        if conflict && category[i] != 'S' { return }
+    }
+    let kept: Vec<Signature> = []
+    for s in rows {
+        let good = true
+        for i in 0..args.len() {
+            if args[i] != UNKNOWN { continue }
+            let k = kinds[s.args[skip + i]]
+            good = good && k.category == category[i] && (k.preferred || !preferred[i])
+        }
+        if good { kept.push(s) }
+    }
+    if !kept.is_empty() { rows = move kept }
+}
+
+/// Is `name` in one of the catalog's lists of names?
+priv fn is_listed(list: str, name: str) -> bool { !name.contains(" ") && !name.is_empty() && list.contains(" $name ") }

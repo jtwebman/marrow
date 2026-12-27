@@ -1,0 +1,392 @@
+/// Turns a checked expression into a flat list of steps over registers. Registers hold, in order: constants,
+/// parameters, inputs (columns and aggregates), values used more than once, and what's in between.
+///
+/// Measured against walking a tree, and against stopping the loop for every column: `a + 1 > b` took 10 ns with
+/// steps and a callback, 27 with stops, 76 with a tree. Keeping whole numbers apart from other values gained nothing.
+namespace expr
+
+/// Something a program asks its caller for, once per row at most and only when it's needed.
+@derive(Copy, Eq)
+pub enum Input {
+    Column(Place)
+    /// The result of an aggregate, by its place in the tree.
+    Aggregate(u32)
+}
+
+@derive(Copy)
+priv enum Step {
+    /// Puts input `input` in register `out`.
+    Load { input: u32, out: u32 }
+    CompareWhole { op: Comparison, a: u32, b: u32, out: u32 }
+    ArithWhole { op: types.Op, of: types.Type, a: u32, b: u32, out: u32 }
+    /// What `apply` does for a node.
+    Apply { node: u32, a: u32, b: u32, out: u32 }
+    /// One more part of an AND or OR in `out`. Goes to `to` when that settles it.
+    And { a: u32, out: u32, to: u32, first: bool }
+    Or { a: u32, out: u32, to: u32, first: bool }
+    /// One more condition of a WHERE: `out` is whether it's true, and if not, goes to `to`.
+    Only { a: u32, out: u32, to: u32 }
+    Skip { to: u32 }
+    SkipUnless { a: u32, to: u32 }
+    SkipIfSet { a: u32, to: u32 }
+    Copy { a: u32, out: u32 }
+    /// Keeps the better of `out` and `a`.
+    Best { a: u32, out: u32, greatest: bool }
+    InList { a: u32, list: u32, out: u32, negated: bool }
+    InRegisters { a: u32, first: u32, len: u32, out: u32, negated: bool }
+}
+
+/// A constant IN list, sorted, without its nulls.
+priv struct Items { values: Vec<types.Value>, has_null: bool }
+
+/// An expression ready to run, any number of times and by many machines at once.
+pub struct Program {
+    /// The answer's type, `.None` for a literal that nothing gave a type.
+    pub of: Option<types.Type>
+    /// Postgres describes a result by this one, which can say more than the `Bound`'s: `coalesce(null, a)` is just `a`.
+    pub typmod: i32
+    priv steps: Vec<Step>
+    priv nodes: Vec<Node>
+    priv consts: Vec<types.Value>
+    priv lists: Vec<Items>
+    /// Which parameter goes in which register.
+    priv params: Vec<(u32, u32)>
+    priv inputs: Vec<Input>
+    priv registers: u32
+    priv result: u32
+}
+
+/// What to compile an expression for.
+@derive(Copy, Eq)
+pub enum Purpose {
+    /// Its value.
+    Value
+    /// A WHERE or HAVING: whether it's true. Null is as good as false, and conditions run in Postgres's order.
+    Filter
+}
+
+priv const UNUSED: u32 = 0xFFFF_FFFF
+
+/// Fails when a constant part of the expression does, as Postgres does before it reads a row.
+pub fn Tree.compile(t: Tree, x: Bound, purpose: Purpose) -> Program fails { Error } {
+    let f = Folder.new(t)
+    if purpose is .Value {
+        let id = f.fold(x.node)?
+        return build(f, [id], false, x)?
+    }
+    let ids: Vec<u32> = []
+    if f.conditions(x.node)? is .Some(all) {
+        for c in all { ids.push(c.id) }
+        if ids.is_empty() { ids.push(f.put_bool(true, 0)) }
+    } else {
+        ids.push(f.put_bool(false, 0))
+    }
+    build(f, ids, true, x)?
+}
+
+priv struct Builder {
+    f: view Folder
+    p: Program
+    /// The register of every constant, parameter, input and slot, by node; of slots, by slot.
+    places: Vec<u32>
+    slots: Vec<u32>
+    /// Whether each input was loaded on every way to here, and which ones since a branch.
+    loaded: Vec<bool>
+    recent: Vec<u32>
+    next: u32
+}
+
+priv fn build(f: Folder, roots: [u32], filter: bool, x: Bound) -> Program fails { Error } {
+    let p = Program { of: x.of, typmod: if filter { types.NO_TYPMOD } else { f.node(roots[0]).typmod }, steps: [], nodes: [], consts: [], lists: [], params: [], inputs: [], registers: 0, result: 0 }
+    let b = Builder { f, p, places: Vec.filled(f.out.nodes.len(), UNUSED), slots: Vec.filled(f.slots.len(), UNUSED), loaded: [], recent: [], next: 0 }
+    b.assign_registers(roots)
+    if roots.len() == 1 {
+        b.p.result = b.emit(roots[0], .None)?
+    } else {
+        let out = b.temporary()
+        let ends: Vec<u64> = []
+        for id in roots {
+            let before = b.next
+            let a = b.emit(id, .None)?
+            b.next = before
+            ends.push(b.p.steps.len())
+            b.step(.Only { a, out, to: 0 })
+        }
+        for at in ends { b.land(at) }
+        b.p.result = out
+    }
+    assert filter || roots.len() == 1
+    let done = std.mem.replace(mut b.p, Program { of: .None, typmod: 0, steps: [], nodes: [], consts: [], lists: [], params: [], inputs: [], registers: 0, result: 0 })
+    done
+}
+
+/// Finds what the expression still uses and gives it registers. A node comes after the ones under it, so going
+/// back from the last one meets every use of a value before the value.
+priv fn Builder.assign_registers(mut b: Builder, roots: [u32]) {
+    let used: Vec<bool> = Vec.filled(b.f.out.nodes.len(), false)
+    for id in roots { used[id] = true }
+    let slots: Vec<u32> = []
+    let inputs: Vec<u32> = []
+    let params: Vec<u32> = []
+    let i = used.len()
+    while i > 0 {
+        i -= 1
+        if !used[i] { continue }
+        let k = b.f.node(i.to_u32()).kind
+        match k {
+            .Const { value } => {
+                b.places[i] = b.p.consts.len().to_u32()
+                b.p.consts.push(b.f.out.consts[value].clone())
+            }
+            .Param { .. } => params.push(i.to_u32())
+            .Column { .. } | .Aggregate { .. } => inputs.push(i.to_u32())
+            .Slot { slot, .. } => {
+                if b.slots[slot] == UNUSED {
+                    b.slots[slot] = slots.len().to_u32()
+                    slots.push(slot)
+                }
+                used[b.f.slots[slot] ?? 0] = true
+            }
+            .In { arg, items, .. } if b.f.all_const(items) => used[arg] = true
+            _ => for a in arguments(b.f.out, k) { used[a] = true }
+        }
+    }
+    b.next = b.p.consts.len().to_u32()
+    b.place_params(params)
+    b.place_inputs(inputs)
+    for slot in slots { b.slots[slot] = b.temporary() }
+}
+
+priv fn Builder.place_params(mut b: Builder, ids: [u32]) {
+    let seen: Map<u32, u32> = Map.new()
+    for id in ids {
+        let .Param { number } = b.f.node(id).kind else { continue }
+        let r = seen.lookup(number) ?? {
+            let new = b.temporary()
+            seen.insert(number, new)
+            b.p.params.push((number, new))
+            new
+        }
+        b.places[id] = r
+    }
+}
+
+/// `places` gets the input's number: its register follows from `first_input`.
+priv fn Builder.place_inputs(mut b: Builder, ids: [u32]) {
+    let seen: Map<u64, u32> = Map.new()
+    for id in ids {
+        let (key, input): (u64, Input) = match b.f.node(id).kind {
+            .Column { place } => ((place.table.to_u64() << 32) | place.column.to_u64(), .Column(place))
+            .Aggregate { index } => (std.u64.MAX - index.to_u64(), .Aggregate(index))
+            _ => continue
+        }
+        let r = seen.lookup(key) ?? {
+            let new = b.temporary()
+            seen.insert(key, new)
+            b.p.inputs.push(input)
+            b.loaded.push(false)
+            new
+        }
+        b.places[id] = r
+    }
+}
+
+priv fn Builder.first_input(b: Builder) -> u32 { (b.p.consts.len() + b.p.params.len()).to_u32() }
+
+priv fn Builder.temporary(mut b: Builder) -> u32 {
+    b.next += 1
+    b.p.registers = std.num.max(b.p.registers, b.next)
+    b.next - 1
+}
+
+priv fn Builder.step(mut b: Builder, s: Step) { b.p.steps.push(s) }
+
+/// Makes the jump at `at` come here.
+priv fn Builder.land(mut b: Builder, at: u64) {
+    let here = b.p.steps.len().to_u32()
+    b.p.steps[at] = match b.p.steps[at] {
+        .And { a, out, first, .. } => .And { a, out, to: here, first }
+        .Or { a, out, first, .. } => .Or { a, out, to: here, first }
+        .Only { a, out, .. } => .Only { a, out, to: here }
+        .Skip { .. } => .Skip(here)
+        .SkipUnless { a, .. } => .SkipUnless { a, to: here }
+        .SkipIfSet { a, .. } => .SkipIfSet { a, to: here }
+        s => s
+    }
+}
+
+/// Adds a jump that `land` will aim.
+priv fn Builder.jump(mut b: Builder, s: Step) -> u64 {
+    b.step(s)
+    b.p.steps.len() - 1
+}
+
+/// Forgets what was loaded since `recent` had `mark` entries: another way doesn't pass there.
+priv fn Builder.rejoin(mut b: Builder, mark: u64) {
+    for i in mark..b.recent.len() { b.loaded[b.recent[i]] = false }
+    b.recent.truncate(mark)
+}
+
+/// Adds the steps for a node, and answers which register gets its value: `want` if there is one.
+priv fn Builder.emit(mut b: Builder, id: u32, want: Option<u32>) -> u32 fails { Error } {
+    let n = b.f.node(id)
+    match n.kind {
+        .Const { .. } | .Param { .. } => b.leaf(b.places[id], want)
+        .Slot { slot, .. } => b.leaf(b.slots[slot], want)
+        .Column { .. } | .Aggregate { .. } => {
+            let r = b.places[id]
+            let input = r - b.first_input()
+            if !b.loaded[input] {
+                b.loaded[input] = true
+                b.recent.push(input)
+                b.step(.Load { input, out: r })
+            }
+            b.leaf(r, want)
+        }
+        .Now => b.applied(n, [], want)?
+        .Let { slot, body, .. } => {
+            let value = b.f.slots[slot] ?? 0
+            if b.slots[slot] != UNUSED { let _ = b.emit(value, .Some(b.slots[slot]))? }
+            b.emit(body, want)?
+        }
+        .Cast { arg, .. } | .Same { arg } | .Negate { arg } | .Not { arg } | .IsNull { arg, .. } | .IsTruth { arg, .. } => b.applied(n, [arg], want)?
+        .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } | .Distinct { left, right, .. } | .NullIf { left, right } => b.applied(n, [left, right], want)?
+        .Like { text, pattern, .. } => b.applied(n, [text, pattern], want)?
+        .Escape { pattern, escape } => b.applied(n, [pattern, escape], want)?
+        .And { args } => b.logic(args, true, want)?
+        .Or { args } => b.logic(args, false, want)?
+        .Coalesce { args } => b.coalesce(args, want)?
+        .Best { args, greatest } => b.best(args, greatest, want)?
+        .Case { whens, otherwise } => b.case_of(whens, otherwise, want)?
+        .In { arg, items, negated } => b.in_list(arg, items, negated, want)?
+    }
+}
+
+priv fn Builder.leaf(mut b: Builder, r: u32, want: Option<u32>) -> u32 {
+    let .Some(out) = want else { return r }
+    if out != r { b.step(.Copy { a: r, out }) }
+    out
+}
+
+priv fn Builder.applied(mut b: Builder, n: Node, args: [u32], want: Option<u32>) -> u32 fails { Error } {
+    let before = b.next
+    let whole = args.len() == 2
+    let at: [u32; 2] = [0, 0]
+    for i in 0..args.len() {
+        at[i] = b.emit(args[i], .None)?
+        whole = whole && b.f.node(args[i]).of is .Some(.Int2 | .Int4 | .Int8)
+    }
+    b.next = before
+    let out = want ?? b.temporary()
+    let (a, c) = (at[0], at[1])
+    match n.kind {
+        .Compare { op, .. } if whole => b.step(.CompareWhole { op, a, b: c, out })
+        .Arith { op, .. } if whole => b.step(.ArithWhole { op, of: n.of ?? .Int8, a, b: c, out })
+        _ => {
+            b.p.nodes.push(n)
+            b.step(.Apply { node: (b.p.nodes.len() - 1).to_u32(), a, b: c, out })
+        }
+    }
+    out
+}
+
+priv fn Builder.logic(mut b: Builder, args: Ids, every: bool, want: Option<u32>) -> u32 fails { Error } {
+    let out = want ?? b.temporary()
+    let ends: Vec<u64> = []
+    let mark = b.recent.len()
+    for i in 0..args.len {
+        let before = b.next
+        let a = b.emit(item(b.f.out, args, i), .None)?
+        b.next = before
+        ends.push(b.jump(if every { .And { a, out, to: 0, first: i == 0 } } else { .Or { a, out, to: 0, first: i == 0 } }))
+        // Only the first one always runs.
+        if i == 0 { mark = b.recent.len() }
+    }
+    for at in ends { b.land(at) }
+    b.rejoin(mark)
+    out
+}
+
+priv fn Builder.coalesce(mut b: Builder, args: Ids, want: Option<u32>) -> u32 fails { Error } {
+    let out = want ?? b.temporary()
+    let ends: Vec<u64> = []
+    let mark = b.recent.len()
+    for i in 0..args.len {
+        let _ = b.emit(item(b.f.out, args, i), .Some(out))?
+        if i == 0 { mark = b.recent.len() }
+        if i + 1 < args.len { ends.push(b.jump(.SkipIfSet { a: out, to: 0 })) }
+    }
+    for at in ends { b.land(at) }
+    b.rejoin(mark)
+    out
+}
+
+priv fn Builder.best(mut b: Builder, args: Ids, greatest: bool, want: Option<u32>) -> u32 fails { Error } {
+    let out = want ?? b.temporary()
+    let _ = b.emit(item(b.f.out, args, 0), .Some(out))?
+    for i in 1..args.len {
+        let before = b.next
+        let a = b.emit(item(b.f.out, args, i), .None)?
+        b.next = before
+        b.step(.Best { a, out, greatest })
+    }
+    out
+}
+
+priv fn Builder.case_of(mut b: Builder, whens: Ids, otherwise: u32, want: Option<u32>) -> u32 fails { Error } {
+    let out = want ?? b.temporary()
+    let ends: Vec<u64> = []
+    let mark = b.recent.len()
+    let i: u32 = 0
+    while i < whens.len {
+        let before = b.next
+        let a = b.emit(item(b.f.out, whens, i), .None)?
+        b.next = before
+        if i == 0 { mark = b.recent.len() }
+        let no = b.jump(.SkipUnless { a, to: 0 })
+        let branch = b.recent.len()
+        let _ = b.emit(item(b.f.out, whens, i + 1), .Some(out))?
+        b.rejoin(branch)
+        ends.push(b.jump(.Skip(0)))
+        b.land(no)
+        i += 2
+    }
+    let _ = b.emit(otherwise, .Some(out))?
+    for at in ends { b.land(at) }
+    b.rejoin(mark)
+    out
+}
+
+priv fn Builder.in_list(mut b: Builder, arg: u32, items: Ids, negated: bool, want: Option<u32>) -> u32 fails { Error } {
+    let before = b.next
+    let a = b.emit(arg, .None)?
+    if b.f.all_const(items) {
+        b.next = before
+        let out = want ?? b.temporary()
+        b.p.lists.push(constant_items(b.f, items))
+        b.step(.InList { a, list: (b.p.lists.len() - 1).to_u32(), out, negated })
+        return out
+    }
+    let first = b.next
+    for _ in 0..items.len { let _ = b.temporary() }
+    for i in 0..items.len {
+        let kept = b.next
+        let _ = b.emit(item(b.f.out, items, i), .Some(first + i))?
+        b.next = kept
+    }
+    b.next = before
+    let out = want ?? b.temporary()
+    b.step(.InRegisters { a, first, len: items.len, out, negated })
+    out
+}
+
+priv fn constant_items(f: Folder, items: Ids) -> Items {
+    let values: Vec<types.Value> = []
+    let has_null = false
+    for i in 0..items.len {
+        let v = f.const_value(item(f.out, items, i))
+        if v.is_null() { has_null = true } else { values.push(move v) }
+    }
+    values.sort_by { x, y => x.compare_sorted(y, types.ASC) ?? .Equal }
+    Items { values, has_null }
+}
