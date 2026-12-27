@@ -13,19 +13,36 @@ priv struct Toy {
     priv closed: u64
     /// Those that wait for a wake.
     priv waiting: Vec<ConnId>
+    /// Another thread wakes them.
+    priv is_real: bool
 }
 
-priv fn Toy.new(at: u64) -> Toy { Toy { at, doing: [], held: 0, most_held: std.u64.MAX, opened: 0, closed: 0, waiting: [] } }
+priv fn Toy.new(at: u64) -> Toy { Toy { at, doing: [], held: 0, most_held: std.u64.MAX, opened: 0, closed: 0, waiting: [], is_real: false } }
 
-impl Engine for Toy {
-    fn opened(mut e: Self, id: ConnId, is_extra: bool) {
+priv fn is_in(all: Vec<(u64, ConnId)>, at: u64, id: ConnId) -> bool {
+    for x in all { if x.0 == at && x.1 == id { return true } }
+    false
+}
+
+/// Where those that wait go, for another thread to wake.
+priv struct Desk { priv waits: std.sync.Mutex<Vec<(u64, ConnId)>> }
+
+priv fn Desk.new() -> Desk { Desk { waits: std.sync.Mutex.new<Vec<(u64, ConnId)>>([]) } }
+
+priv fn Desk.free(move d: Desk) {
+    let Desk { waits } = move d
+    let _ = std.sync.Mutex.into_inner(move waits)
+}
+
+impl Engine<Desk> for Toy {
+    fn opened(mut e: Self, _w: Desk, id: ConnId, is_extra: bool) {
         while e.doing.len() <= id.at.to_u64() { e.doing.push(Doing { is_open: false, turn: 0, left: 0, is_waiting: false, is_extra: false }) }
         assert !e.doing[id.at.to_u64()].is_open
         e.doing[id.at.to_u64()] = Doing { is_open: true, turn: id.turn, left: 0, is_waiting: false, is_extra }
         e.opened += 1
     }
 
-    fn take(mut e: Self, id: ConnId, input: [u8], mut out: std.bytes.Bytes) -> Took {
+    fn take(mut e: Self, w: Desk, id: ConnId, input: [u8], mut out: std.bytes.Bytes) -> Took {
         let d = e.doing[id.at.to_u64()]
         assert d.is_open && d.turn == id.turn
         if d.is_extra {
@@ -34,7 +51,8 @@ impl Engine for Toy {
         }
         if d.is_waiting {
             // A wake may be about something else.
-            for w in e.waiting { if w == id { return Took { used: 0, next: .Park } } }
+            for x in e.waiting { if x == id { return Took { used: 0, next: .Park } } }
+            if e.is_real && w.waits.with({ mut all => is_in(all, e.at, id) }) { return Took { used: 0, next: .Park } }
             e.doing[id.at.to_u64()].is_waiting = false
             out.push_byte('w')
             return Took { used: 0, next: .More }
@@ -56,7 +74,7 @@ impl Engine for Toy {
             'E' => out.push_bytes(input[5..5 + n])
             'W' => {
                 e.doing[id.at.to_u64()].is_waiting = true
-                e.waiting.push(id)
+                if e.is_real { w.waits.with { mut all => all.push((e.at, id)) } } else { e.waiting.push(id) }
                 return Took { used: 5 + n, next: .Park }
             }
             _ => {
@@ -67,20 +85,21 @@ impl Engine for Toy {
         Took { used: 5 + n, next: if input.len() > 5 + n { .More } else { .Read { need: 5 } } }
     }
 
-    fn closed(mut e: Self, id: ConnId) {
+    fn closed(mut e: Self, w: Desk, id: ConnId) {
         assert e.doing[id.at.to_u64()].is_open && e.doing[id.at.to_u64()].turn == id.turn
         e.doing[id.at.to_u64()].is_open = false
-        e.waiting = e.waiting.filter { w => w != id }
+        e.waiting = e.waiting.filter { x => x != id }
+        w.waits.with { mut all => all = all.filter { x => x.1 != id || x.0 != e.at } }
         e.closed += 1
     }
 
-    fn may_hold(mut e: Self, bytes: u64) -> bool {
+    fn may_hold(mut e: Self, _w: Desk, bytes: u64) -> bool {
         if e.held + bytes > e.most_held { return false }
         e.held += bytes
         true
     }
 
-    fn let_go(mut e: Self, bytes: u64) { e.held -= bytes }
+    fn let_go(mut e: Self, _w: Desk, bytes: u64) { e.held -= bytes }
 }
 
 priv fn message(kind: u8, n: u64, body: [u8]) -> Vec<u8> {
@@ -178,6 +197,8 @@ priv fn story(seed: u64, faults: std.sim.NetFaults) needs { std.sys.Net, std.sys
     let r = std.rand.seeded(seed)
     let posts = Posts.new(3, 1000)
     defer posts.free()
+    let d = Desk.new()
+    defer d.free()
     let listener = listen_here(PORT)?
     let loops: Vec<Loop> = []
     let toys: Vec<Toy> = []
@@ -198,7 +219,7 @@ priv fn story(seed: u64, faults: std.sim.NetFaults) needs { std.sys.Net, std.sys
             coming -= 1
         }
         let i = r.below(3)
-        assert loops[i].turn(posts, mut toys[i], .Some(1000 + r.below(100_000)))?
+        assert loops[i].turn(d, posts, mut toys[i], .Some(1000 + r.below(100_000)))?
         wake_some(posts, mut toys, mut r)
         if clients.len() == 0 { continue }
         let at = r.below(clients.len())
@@ -218,11 +239,11 @@ priv fn story(seed: u64, faults: std.sim.NetFaults) needs { std.sys.Net, std.sys
         if c.fd >= 0 { close_raw(c.fd) }
     }
     std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
-    for _ in 0u64..50 { for i in 0u64..3 { assert loops[i].turn(posts, mut toys[i], .Some(100_000))? } }
+    for _ in 0u64..50 { for i in 0u64..3 { assert loops[i].turn(d, posts, mut toys[i], .Some(100_000))? } }
     for i in 0u64..3 { assert loops[i].open() == 0 && toys[i].held == 0 && toys[i].opened == toys[i].closed }
     assert posts.open() == 0
     posts.stop()
-    for i in 0u64..3 { assert !loops[i].turn(posts, mut toys[i], .None)? }
+    for i in 0u64..3 { assert !loops[i].turn(d, posts, mut toys[i], .None)? }
     close_raw(listener)
 }
 
@@ -250,6 +271,8 @@ test "past the limit, some are told and the rest are turned away, and then there
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet } {
         let posts = Posts.new(2, 10)
         defer posts.free()
+        let d = Desk.new()
+        defer d.free()
         let listener = listen_here(PORT)?
         let (a, b) = (Loop.new(posts, 0, .Some(listener))?, Loop.new(posts, 1, .None)?)
         let (x, y) = (Toy.new(0), Toy.new(1))
@@ -257,15 +280,15 @@ test "past the limit, some are told and the rest are turned away, and then there
         for _ in 0..10 + EXTRA + 5 { if dial(PORT) is .Some(fd) { fds.push(fd) } }
         assert fds.len() == 15 + EXTRA
         for _ in 0u64..9 {
-            assert a.turn(posts, mut x, .Some(1000))?
-            assert b.turn(posts, mut y, .Some(1000))?
+            assert a.turn(d, posts, mut x, .Some(1000))?
+            assert b.turn(d, posts, mut y, .Some(1000))?
         }
         assert posts.open() == 10 + EXTRA && a.open() == b.open()
         // Anything it says makes an extra one hear that the server is full.
         for fd in fds { say(fd, message('E', 2, "hi")) }
         for _ in 0u64..9 {
-            assert a.turn(posts, mut x, .Some(1000))?
-            assert b.turn(posts, mut y, .Some(1000))?
+            assert a.turn(d, posts, mut x, .Some(1000))?
+            assert b.turn(d, posts, mut y, .Some(1000))?
         }
         assert posts.open() == 10
         for i in 0..fds.len() {
@@ -274,20 +297,20 @@ test "past the limit, some are told and the rest are turned away, and then there
         }
         for i in 0u64..3 { close_raw(fds[i]) }
         for _ in 0u64..3 {
-            assert a.turn(posts, mut x, .Some(1000))?
-            assert b.turn(posts, mut y, .Some(1000))?
+            assert a.turn(d, posts, mut x, .Some(1000))?
+            assert b.turn(d, posts, mut y, .Some(1000))?
         }
         assert posts.open() == 7
         let .Some(late) = dial(PORT) else { assert false; return }
         say(late, message('E', 2, "ok"))
         for _ in 0u64..5 {
-            assert a.turn(posts, mut x, .Some(1000))?
-            assert b.turn(posts, mut y, .Some(1000))?
+            assert a.turn(d, posts, mut x, .Some(1000))?
+            assert b.turn(d, posts, mut y, .Some(1000))?
         }
         assert hear(late) == "ok" && posts.open() == 8
         // Stopping closes them all.
         posts.stop()
-        assert !a.turn(posts, mut x, .None)? && !b.turn(posts, mut y, .None)?
+        assert !a.turn(d, posts, mut x, .None)? && !b.turn(d, posts, mut y, .None)?
         assert posts.open() == 0 && x.opened == x.closed && y.opened == y.closed && x.opened + y.opened == 11 + EXTRA
     }
 }
@@ -310,6 +333,8 @@ test "without memory for its message a connection is closed, and one that waits 
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet } {
         let posts = Posts.new(1, 10)
         defer posts.free()
+        let d = Desk.new()
+        defer d.free()
         let listener = listen_here(PORT)?
         let l = Loop.new(posts, 0, .Some(listener))?
         let toy = Toy.new(0)
@@ -317,19 +342,19 @@ test "without memory for its message a connection is closed, and one that waits 
         let (.Some(greedy), .Some(patient)) = (dial(PORT), dial(PORT)) else { assert false; return }
         say(greedy, message('E', 1_000_000, []))
         say(patient, message('W', 0, []))
-        for _ in 0u64..4 { assert l.turn(posts, mut toy, .Some(1000))? }
+        for _ in 0u64..4 { assert l.turn(d, posts, mut toy, .Some(1000))? }
         assert l.open() == 2 && toy.waiting.len() == 1
         let some: Vec<u8> = Vec.filled<u8>(50_000, 0)
         for _ in 0u64..8 {
             say(greedy, some)
-            for _ in 0u64..4 { assert l.turn(posts, mut toy, .Some(1000))? }
+            for _ in 0u64..4 { assert l.turn(d, posts, mut toy, .Some(1000))? }
         }
         assert l.open() == 1 && toy.held == 0
         // Sixty echoes, all sent while the first one still waits.
         let echo = message('E', 10_000, Vec.filled<u8>(10_000, 7))
         for _ in 0u64..60 {
             say(patient, echo)
-            assert l.turn(posts, mut toy, .Some(1000))?
+            assert l.turn(d, posts, mut toy, .Some(1000))?
         }
         assert toy.held >= CHUNK && toy.held < 3 * CHUNK
         let id = toy.waiting[0]
@@ -337,26 +362,88 @@ test "without memory for its message a connection is closed, and one that waits 
         posts.wake(0, id)
         let heard: u64 = 0
         for _ in 0u64..200 {
-            assert l.turn(posts, mut toy, .Some(1000))?
+            assert l.turn(d, posts, mut toy, .Some(1000))?
             heard += hear(patient).len()
         }
         assert heard == 1 + 60 * 10_000 && toy.held == 0
         // A wake for a connection that's gone, whose place another one has now.
         close_raw(patient)
-        for _ in 0u64..3 { assert l.turn(posts, mut toy, .Some(1000))? }
+        for _ in 0u64..3 { assert l.turn(d, posts, mut toy, .Some(1000))? }
         let .Some(next) = dial(PORT) else { assert false; return }
         say(next, message('W', 0, []))
-        for _ in 0u64..3 { assert l.turn(posts, mut toy, .Some(1000))? }
+        for _ in 0u64..3 { assert l.turn(d, posts, mut toy, .Some(1000))? }
         let waits = toy.waiting[0]
         assert waits.at == id.at && waits.turn != id.turn
         toy.waiting = []
         posts.wake(0, id)
-        for _ in 0u64..3 { assert l.turn(posts, mut toy, .Some(1000))? }
+        for _ in 0u64..3 { assert l.turn(d, posts, mut toy, .Some(1000))? }
         assert hear(next) == ""
         posts.wake(0, waits)
-        for _ in 0u64..3 { assert l.turn(posts, mut toy, .Some(1000))? }
+        for _ in 0u64..3 { assert l.turn(d, posts, mut toy, .Some(1000))? }
         assert hear(next) == "w"
         posts.stop()
-        assert !l.turn(posts, mut toy, .None)?
+        assert !l.turn(d, posts, mut toy, .None)?
     }
+}
+
+/// A pattern of traffic that needs wakes from another thread, over real sockets.
+priv fn real_client(port: u16, seed: u64) -> bool needs { std.sys.Net } {
+    let r = std.rand.seeded(seed)
+    let got = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port), .None)
+    let .Ok(fd) = move got else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    for i in 0u64..40 {
+        let (say, answer) = if r.below(3) == 0 { (message('W', 0, []), 1u64) } else {
+            let n = 1 + r.below(if i % 10 == 0 { 300_000 } else { 500 })
+            (message('B', n, []), n)
+        }
+        if (try std.sys.Net.send(fd, say)).is_err() { return false }
+        let b = std.bytes.Bytes.new()
+        while b.len() < answer { match try std.sys.Net.recv_upto(fd, mut b, answer - b.len()) { .Ok(0) | .Err(_) => return false, .Ok(_) => () } }
+        for k in 0..answer { if b.byte(k) != (if say[0] == 'W' { 'w' } else { ((answer - k) % 251).to_u8() }) { return false } }
+    }
+    true
+}
+
+
+test "loops on their own threads serve real clients, and a wake from another thread always arrives" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let posts = Posts.new(2, 100)
+        defer posts.free()
+        let d = Desk.new()
+        defer d.free()
+        let listener = listen_here(0)?
+        let fd = std.os.from_raw(listener)
+        let port = std.sys.Net.local_port(fd) ?? 0
+        let _ = std.os.into_raw(move fd)
+        let left = std.sync.Atomic.new<u64>(4)
+        let done = std.tasks.par_map_dynamic([0u64, 1, 2, 3, 4, 5, 6], 1, { job =>
+            if job < 2 {
+                let toy = Toy.new(job)
+                toy.is_real = true
+                let how: Option<bool> = try run_real(posts, d, job, if job == 0 { .Some(listener) } else { .None }, mut toy)
+                return how is .Some(true) && toy.held == 0 && toy.opened == toy.closed && toy.opened > 0
+            }
+            if job == 2 {
+                while left.load(.Acquire) > 0 {
+                    let some = d.waits.with { mut all => std.mem.take(mut all) }
+                    for (at, id) in some { posts.wake(at, id) }
+                    let _ = try std.tasks.sleep(std.time.nanos(20_000))
+                }
+                posts.stop()
+                return true
+            }
+            let ok = real_client(port, job)
+            let _ = left.fetch_sub(1, .AcqRel)
+            ok
+        })
+        close_raw(listener)
+        for ok in done { assert ok }
+    }
+}
+
+priv fn run_real(posts: Posts, d: Desk, at: u64, listener: Option<i32>, mut toy: Toy) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let l = Loop.new(posts, at, listener)?
+    l.run(d, posts, mut toy)?
+    true
 }
