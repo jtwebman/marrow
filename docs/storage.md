@@ -171,6 +171,13 @@ One event loop serves thousands of connections, so storage never blocks it. A ca
 
 The caller sets the query aside and tries the same step again when told to. Helper threads do the disk reads, flushes and checkpoints. A program using Marrow as a library gets a plain call that waits.
 
+`pkg/desk` is where sessions ask and helpers answer:
+
+- Every request has a number that's never used again, so an answer that comes too late isn't taken for the answer to something else.
+- Whoever waits for a row looks once more after joining the queue, because the holder may have ended just before.
+- **Once any file couldn't be flushed, nothing may be changed,** and everyone who waits for a row is told. The holder can't finish any more, so they'd wait for ever.
+- One flush answers everyone who asked before it. "Committed" is only sent after checking that the flush got that far.
+
 ## Memory
 
 - One budget covers the page cache, changed pages, the commit list, open transactions and query work. Page frames are allocated when the database opens. Everything else asks the budget first and gets `53200` if it's spent.

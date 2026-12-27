@@ -186,7 +186,8 @@ None right now.
 - done when: random clients on a bad network get exactly their answers, and the memory per connection is measured.
 
 ### S4-0b Helper threads
-- status: doing
+- status: done
+- note: `pkg/desk`. A session keeps an `Errand`: `resume`, then its step, and `stopped` if that stops. `is_safe` must say yes before anyone hears "committed". Commit, roll back and let go of snapshots through the desk, or whoever waits isn't told. Whoever runs it must call `Desk.tick` and `Snapshots.cut_off` about once a second, start all threads with `for_n_bounded`, and let each call `crew.Crew.gather` first. Tested with real threads, but not yet with `pkg/server`'s loops and sockets: that's S4-1, which must make `Posts` a `Bell`. Checkpoints still hold up requests for memory while they run, and everyone who waits for a row is told at once, though only one can have it.
 - deps: S4-0, S2-8
 - do: `pkg/desk`: threads that do what a `Stop` asks for (read pages and old versions, flush for many commits at once, write pages, clean, checkpoint, cut off snapshots) and wake whoever waits.
 - done when: sessions on event loops run random transactions with memory for few pages, none ever blocks a loop, and none waits for ever.

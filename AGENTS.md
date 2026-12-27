@@ -56,6 +56,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - `str.push_byte` traps on bytes of 128 or more. Build a `Vec<u8>` and convert it.
 - `blood test` runs a `(seed, mut t: std.Tape)` test only 8 times, in the slow VM. Add a `verify.property` with many trials, which runs natively.
 - `std.tasks.par_map` and `par_map_dynamic` never run more jobs at once than there are CPUs, even if all of them wait. Jobs that wait for each other, and threads that stay, need `for_n_bounded(n, n) { i => .. }`, which goes up to 64 (`spikes/threads`). To check: `scripts/linux.sh taskset -c 0 ..`.
+- Even then, a thread beyond the number of CPUs doesn't **start** until one that runs waits, so busy ones can keep it out for ever. Call `crew.Crew.gather` first in each. After that the operating system shares the CPUs out fairly.
 - `priv fn T.f` is visible only in its own file, but a plain `priv fn` is visible in the whole namespace.
 - A view returned from a function counts as borrowing every argument. Take the slice again before changing the page.
 - An interpolated string passed straight into a call inside `fail ..` is refused with a misleading `BorrowedReturn`. Bind it with `let` first.
@@ -78,6 +79,9 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - A second `blood test` in the same checkout cancels the first (`superseded`), and the first can still exit 0. Run long ones in a clone of their own.
 - A `Waker` mustn't be used while holding a lock. Take a `share()` of it inside, and wake outside.
 - Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
+- `blood test` remembers what passed. `BLOOD_NO_VERDICT_CACHE=1` runs it again anyway.
+- `blood lint` exits 1 for a warning, which fails the full set. Advice doesn't.
+- A struct literal in the header of `if`, `while` or `match` doesn't parse. Bind it first.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
