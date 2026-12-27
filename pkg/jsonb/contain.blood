@@ -1,0 +1,196 @@
+/// `@>`, `?`, `?|` and `?&`.
+namespace jsonb
+
+@derive(Copy)
+priv enum Seeking { Next, Field, Scan, Element, Check, Inside }
+
+/// An array or object of the wanted value, and the one it's looked for in.
+priv struct Match {
+    have: Span
+    want: Reading
+    stage: Seeking
+    /// What of the wanted value is looked for now, and the value that may be it.
+    goal: Span
+    found: Span
+    field: Place
+    finder: Finder
+    elements: Reading
+}
+
+/// Looks for one value in another whose bytes come in parts, as `@>` does.
+pub struct Containment {
+    priv size: u64
+    priv begun: bool
+    priv open: Vec<Match>
+    priv answer: Option<bool>
+    priv memory: Memory
+    priv wanted_memory: Memory
+}
+
+/// `size` is that of the value to look in.
+pub fn Containment.new(size: u64) -> Containment {
+    Containment { size, begun: false, open: Vec.new(), answer: .None, memory: new_memory(size), wanted_memory: new_memory(0) }
+}
+
+/// Whether the value contains `wanted`, or `.None` after `work` steps without an answer: then call it again. When a part
+/// doesn't have what's needed it fails with `Need`; call it again with a part that does, and it goes on from there.
+pub fn Containment.step(mut c: Containment, part: Part, wanted: [u8], work: u64) -> Option<bool> fails { Need, Error } {
+    if !c.begun {
+        c.begin(part, wanted)?
+        c.begun = true
+    }
+    for _ in 0..work {
+        let depth = c.open.len()
+        if depth == 0 { return c.answer }
+        if c.answer is .Some(inside) {
+            c.answer = .None
+            let top = c.open.slice_mut(depth - 1, depth)
+            if inside { top[0].stage = .Next }
+            else if top[0].want.object { c.leave(false) }
+            else { top[0].stage = .Element }
+            continue
+        }
+        c.look(part, wanted)?
+    }
+    if c.open.is_empty() { c.answer } else { .None }
+}
+
+priv fn Containment.leave(mut c: Containment, answer: bool) {
+    c.open.truncate(c.open.len() - 1)
+    c.answer = .Some(answer)
+}
+
+priv fn Containment.begin(mut c: Containment, part: Part, wanted: [u8]) fails { Need, Error } {
+    let have = kind(range(part, 0, std.num.min(1, c.size))?)?
+    let want = kind(wanted)?
+    let all = Span { from: 0, to: wanted.len() }
+    let here = Span { from: 0, to: c.size }
+    c.wanted_memory.size = wanted.len()
+    if want.is_container() {
+        if have != want {
+            c.answer = .Some(false)
+            return
+        }
+        c.open.push(new_match(here, start_reading(Part.whole(wanted), all)?))
+    } else if have is .Array {
+        // An array contains a lone value that is one of its elements.
+        let m = new_match(here, no_reading())
+        m.goal = all
+        m.stage = .Scan
+        c.open.push(move m)
+    } else {
+        c.answer = .Some(have == want && same_scalar(part, here, wanted)?)
+    }
+}
+
+priv fn no_reading() -> Reading {
+    Reading { object: false, width: 1, count: 0, done: 0, keyed: false, table: 0, keys: 0, values: 0, to: 0, key_at: 0, value_at: 0 }
+}
+
+priv fn new_match(have: Span, move want: Reading) -> Match {
+    let none = Span { from: 0, to: 0 }
+    Match { have, want, stage: .Next, goal: none, found: none, field: .Element(0), finder: Finder.new(0), elements: no_reading() }
+}
+
+/// One step of the innermost pair.
+priv fn Containment.look(mut c: Containment, part: Part, wanted: [u8]) fails { Need, Error } {
+    let depth = c.open.len()
+    let top = c.open.slice_mut(depth - 1, depth)
+    match top[0].stage {
+        .Next => {
+            if top[0].want.done == top[0].want.count {
+                c.leave(true)
+                return
+            }
+            let whole = Part.whole(wanted)
+            if top[0].want.object {
+                let key = next_key(mut top[0].want, mut c.wanted_memory, whole)?
+                top[0].field = .Field(std.bytes.to_str(wanted[key.from..key.to]) ?? fail .Damaged)
+                top[0].finder = Finder.new(0)
+                top[0].finder.at = top[0].have
+                top[0].stage = .Field
+            } else {
+                top[0].stage = .Scan
+            }
+            top[0].goal = next_value(mut top[0].want, mut c.wanted_memory, whole)?
+        }
+        .Field => {
+            let path = [top[0].field.clone()]
+            let found = top[0].finder.step(path, part)?
+            if found is .Some(at) {
+                top[0].found = at
+                top[0].stage = .Check
+            } else {
+                c.leave(false)
+            }
+        }
+        .Scan => {
+            top[0].elements = start_reading(part, top[0].have)?
+            top[0].stage = .Element
+        }
+        .Element => {
+            if top[0].elements.done == top[0].elements.count {
+                c.leave(false)
+                return
+            }
+            top[0].found = next_value(mut top[0].elements, mut c.memory, part)?
+            top[0].stage = .Check
+        }
+        .Check => {
+            let at = top[0].found
+            let goal = top[0].goal
+            let want = kind(wanted[goal.from..goal.to])?
+            let same = kind(range(part, at.from, at.from + 1)?)? == want
+            if same && want.is_container() {
+                if depth == MAX_STORED_DEPTH { fail .TooDeep }
+                top[0].stage = .Inside
+                c.open.push(new_match(at, start_reading(Part.whole(wanted), goal)?))
+                return
+            }
+            if same && same_scalar(part, at, wanted[goal.from..goal.to])? { top[0].stage = .Next }
+            else if top[0].want.object { c.leave(false) }
+            else { top[0].stage = .Element }
+        }
+        .Inside => fail .Damaged
+    }
+}
+
+/// Whether the value at `at` equals one of the same kind. Neither is an array or object.
+priv fn same_scalar(part: Part, at: Span, wanted: [u8]) -> bool fails { Need, Error } {
+    // Long strings of another length needn't be fetched.
+    if kind(wanted)? is .String && at.to - at.from != wanted.len() { return false }
+    compare_scalars(range(part, at.from, at.to)?, wanted)? is .Equal
+}
+
+/// `value @> wanted`.
+pub fn contains(value: [u8], wanted: [u8]) -> bool fails { Error } {
+    let c = Containment.new(value.len())
+    let answer = try { c.step(Part.whole(value), wanted, std.u64.MAX)? } catch { Need { .. } => fail .Damaged, e => fail e }
+    answer ?? false
+}
+
+/// `value ? name`: whether an object has the key, or an array the string.
+pub fn exists(value: [u8], name: str) -> bool fails { Error } {
+    if kind(value)? is .Object { return find(value, [.Field(name.clone())])?.is_some() }
+    contains(value, string_value(name))?
+}
+
+/// `value ?| names`. Nulls don't count.
+pub fn exists_any(value: [u8], names: [Option<str>]) -> bool fails { Error } {
+    for name in names { if name is .Some(s) && exists(value, s)? { return true } }
+    false
+}
+
+/// `value ?& names`. Nulls don't count.
+pub fn exists_all(value: [u8], names: [Option<str>]) -> bool fails { Error } {
+    for name in names { if name is .Some(s) && !exists(value, s)? { return false } }
+    true
+}
+
+/// A stored string.
+priv fn string_value(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 1)
+    out.push_byte(tag(STRING, 0))
+    out.push_str(s)
+    out
+}
