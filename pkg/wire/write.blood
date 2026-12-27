@@ -1,0 +1,287 @@
+/// What we send. Everything is added to the end of the caller's buffer. A message that would be too long is taken
+/// back out of it, so what's left there can always be sent.
+namespace wire
+
+/// Postgres can't return more columns than this either.
+pub const MAX_COLUMNS: u64 = 1664
+
+/// Starts a message whose length isn't known yet, and returns where its length goes.
+@inline
+priv fn begin(mut out: std.bytes.Bytes, kind: u8) -> u64 {
+    out.push_byte(kind)
+    let at = out.len()
+    out.push_u32_be(0)
+    at
+}
+
+@inline
+priv fn finish(mut out: std.bytes.Bytes, at: u64) fails { Error } { finish_within(mut out, at, MAX_MESSAGE.to_u64())? }
+
+@inline
+priv fn finish_within(mut out: std.bytes.Bytes, at: u64, most: u64) fails { Error } {
+    let len = out.len() - at
+    if len > most {
+        out.truncate(at - 1)
+        fail too_long(len, most)
+    }
+    out.put_u32_be(at, len.to_u32())
+}
+
+@cold
+priv fn too_long(len: u64, most: u64) -> Error {
+    Error {
+        severity: .Error, sqlstate: "54000", message: "message to the client is too long"
+        detail: "It is $len bytes, and the longest allowed is $most."
+    }
+}
+
+/// For messages we make up ourselves. One that's too long is our own bug.
+priv fn finish_short(mut out: std.bytes.Bytes, at: u64) requires out.len() - at <= 1073741822 {
+    let len = (out.len() - at).to_u32()
+    out.put_u32_be(at, len)
+}
+
+/// Text up to its first zero byte, which would end it early for the client.
+priv fn push_cstr(mut out: std.bytes.Bytes, text: [u8]) {
+    let end = std.bytes.find_byte(text, 0, text.len(), 0)
+    out.push_bytes(text[..end])
+    out.push_byte(0)
+}
+
+/// The answer to `SslRequest` and `GssRequest`: carry on without encryption.
+pub fn push_refusal(mut out: std.bytes.Bytes) { out.push_byte('N') }
+
+/// Reports a setting's value: after logging in, and whenever one of those clients follow changes.
+pub fn push_parameter(mut out: std.bytes.Bytes, name: [u8], value: [u8]) fails { Error } {
+    let at = begin(mut out, 'S')
+    push_cstr(mut out, name)
+    push_cstr(mut out, value)
+    finish(mut out, at)?
+}
+
+/// What the client needs to cancel a query from another connection. `Flow.key_len` says how long the key is.
+pub fn push_key(mut out: std.bytes.Bytes, process: u32, key: [u8]) requires key.len() >= 4 && key.len() <= 256 {
+    let at = begin(mut out, 'K')
+    out.push_u32_be(process)
+    out.push_bytes(key)
+    finish_short(mut out, at)
+}
+
+pub fn push_parse_complete(mut out: std.bytes.Bytes) { out.push_bytes(b"1\0\0\0\x04") }
+
+pub fn push_bind_complete(mut out: std.bytes.Bytes) { out.push_bytes(b"2\0\0\0\x04") }
+
+pub fn push_close_complete(mut out: std.bytes.Bytes) { out.push_bytes(b"3\0\0\0\x04") }
+
+/// Describes a statement or portal that returns no rows.
+pub fn push_no_data(mut out: std.bytes.Bytes) { out.push_bytes(b"n\0\0\0\x04") }
+
+/// `Execute` reached its `max_rows`. It takes the place of `push_command_complete`.
+pub fn push_portal_suspended(mut out: std.bytes.Bytes) { out.push_bytes(b"s\0\0\0\x04") }
+
+/// Takes the place of `push_command_complete` for a query with nothing in it.
+pub fn push_empty_query(mut out: std.bytes.Bytes) { out.push_bytes(b"I\0\0\0\x04") }
+
+/// `tag` is such as `INSERT 0 1` or `SELECT 5`.
+pub fn push_command_complete(mut out: std.bytes.Bytes, tag: [u8]) fails { Error } {
+    let at = begin(mut out, 'C')
+    push_cstr(mut out, tag)
+    finish(mut out, at)?
+}
+
+/// The types of a statement's parameters.
+pub fn push_parameter_types(mut out: std.bytes.Bytes, types: [u32]) requires types.len() <= 65535 {
+    let at = begin(mut out, 't')
+    out.push_u16_be(types.len().to_u16())
+    for t in types { out.push_u32_be(t) }
+    finish_short(mut out, at)
+}
+
+/// A column of a result.
+pub struct Column {
+    pub name: view str
+    /// The table and column it's read from, or 0.
+    pub table: u32 = 0
+    pub attribute: i16 = 0
+    pub type_id: u32
+    /// Bytes in the type, or -1 if that varies.
+    pub type_size: i16
+    pub modifier: i32 = -1
+    /// 0 for text, 1 for binary.
+    pub format: i16 = 0
+}
+
+/// Writes a row description column by column.
+@derive(Copy)
+pub struct Columns { priv at: u64, priv count: u64 }
+
+pub fn Columns.begin(mut out: std.bytes.Bytes) -> Columns {
+    let at = begin(mut out, 'T')
+    out.push_u16_be(0)
+    Columns { at, count: 0 }
+}
+
+pub fn Columns.add(mut c: Columns, mut out: std.bytes.Bytes, column: Column) {
+    push_cstr(mut out, column.name)
+    out.push_u32_be(column.table)
+    out.push_u16_be(column.attribute.to_u16())
+    out.push_u32_be(column.type_id)
+    out.push_u16_be(column.type_size.to_u16())
+    out.push_u32_be(column.modifier.to_u32())
+    out.push_u16_be(column.format.to_u16())
+    c.count += 1
+}
+
+pub fn Columns.finish(c: Columns, mut out: std.bytes.Bytes) fails { Error } { finish_columns(mut out, c.at, c.count)? }
+
+@inline
+priv fn finish_columns(mut out: std.bytes.Bytes, at: u64, count: u64) fails { Error } {
+    if count > MAX_COLUMNS {
+        out.truncate(at - 1)
+        fail Error { severity: .Error, sqlstate: "54011", message: "target lists can have at most 1664 entries" }
+    }
+    finish(mut out, at)?
+    out.put_u16_be(at + 4, count.to_u16())
+}
+
+/// Writes a row column by column. A value goes in at once with `value`, or in place between `begin_value` and
+/// `end_value`, which saves building it somewhere else first.
+@derive(Copy)
+pub struct Row { priv at: u64, priv count: u64, priv value_at: u64 }
+
+@inline
+pub fn Row.begin(mut out: std.bytes.Bytes) -> Row {
+    let at = begin(mut out, 'D')
+    out.push_u16_be(0)
+    Row { at, count: 0, value_at: 0 }
+}
+
+@inline
+pub fn Row.null(mut r: Row, mut out: std.bytes.Bytes) {
+    out.push_u32_be(std.u32.MAX)
+    r.count += 1
+}
+
+@inline
+pub fn Row.value(mut r: Row, mut out: std.bytes.Bytes, bytes: [u8]) {
+    r.begin_value(mut out)
+    out.push_bytes(bytes)
+    r.end_value(mut out)
+}
+
+@inline
+pub fn Row.begin_value(mut r: Row, mut out: std.bytes.Bytes) {
+    r.value_at = out.len()
+    out.push_u32_be(0)
+    r.count += 1
+}
+
+@inline
+pub fn Row.end_value(r: Row, mut out: std.bytes.Bytes) {
+    // A value too long for its length makes the row too long as well, and `finish` takes it back out.
+    let len = out.len() - r.value_at - 4
+    out.put_u32_be(r.value_at, len.to_u32())
+}
+
+@inline
+pub fn Row.finish(r: Row, mut out: std.bytes.Bytes) fails { Error } { finish_columns(mut out, r.at, r.count)? }
+
+/// Takes back a row that was begun, when making one of its values failed.
+pub fn Row.drop(r: Row, mut out: std.bytes.Bytes) { out.truncate(r.at - 1) }
+
+/// Starts a COPY to the client. Follow it with `push_copy_data`, `push_copy_done` and `push_command_complete`.
+pub fn push_copy_out(mut out: std.bytes.Bytes, format: Format, columns: u16) {
+    push_copy_start(mut out, 'H', format, columns)
+}
+
+priv fn push_copy_start(mut out: std.bytes.Bytes, kind: u8, format: Format, columns: u16) {
+    let code: u8 = if format is .Binary { 1 } else { 0 }
+    let at = begin(mut out, kind)
+    out.push_byte(code)
+    out.push_u16_be(columns)
+    for _ in 0..columns { out.push_u16_be(code.to_u16()) }
+    finish_short(mut out, at)
+}
+
+pub fn push_copy_data(mut out: std.bytes.Bytes, data: [u8]) fails { Error } {
+    let at = begin(mut out, 'd')
+    out.push_bytes(data)
+    finish(mut out, at)?
+}
+
+pub fn push_copy_done(mut out: std.bytes.Bytes) { out.push_bytes(b"c\0\0\0\x04") }
+
+/// Sends a notice or warning. Errors go through `Flow.failed`, which knows what they do to the connection.
+pub fn push_notice(mut out: std.bytes.Bytes, r: Report) requires !(r.severity is .Error | .Fatal | .Panic) {
+    push_report(mut out, r)
+}
+
+priv fn push_report(mut out: std.bytes.Bytes, r: Report) { push_report_within(mut out, r, MAX_MESSAGE.to_u64()) }
+
+/// If it's too long, only what every client needs is sent.
+priv fn push_report_within(mut out: std.bytes.Bytes, r: Report, most: u64) {
+    let at = begin(mut out, if r.severity is .Error | .Fatal | .Panic { 'E' } else { 'N' })
+    let severity = r.severity.name()
+    push_field(mut out, 'S', severity)
+    push_field(mut out, 'V', severity)
+    push_field(mut out, 'C', r.sqlstate)
+    let rest = out.len()
+    out.push_byte('M')
+    push_cstr(mut out, r.message)
+    push_field(mut out, 'D', r.detail)
+    push_field(mut out, 'H', r.hint)
+    push_field(mut out, 'W', r.context)
+    push_field(mut out, 's', r.schema)
+    push_field(mut out, 't', r.table)
+    push_field(mut out, 'c', r.column)
+    push_field(mut out, 'd', r.data_type)
+    push_field(mut out, 'n', r.constraint)
+    push_number(mut out, 'P', r.position)
+    push_number(mut out, 'p', r.internal_position)
+    push_field(mut out, 'q', r.internal_query)
+    push_field(mut out, 'F', r.file)
+    push_number(mut out, 'L', r.line)
+    push_field(mut out, 'R', r.routine)
+    out.push_byte(0)
+    if out.len() - at > most {
+        out.truncate(rest)
+        push_field(mut out, 'M', "the message about this problem is too long to send")
+        out.push_byte(0)
+    }
+    finish_short(mut out, at)
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, code: u8, text: [u8]) {
+    if text.is_empty() { return }
+    out.push_byte(code)
+    push_cstr(mut out, text)
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, code: u8, n: u32) {
+    if n == 0 { return }
+    out.push_byte(code)
+    out.push_u64(n.to_u64())
+    out.push_byte(0)
+}
+
+/// For clients older than protocol 3, which don't know the fields.
+priv fn push_ancient_error(mut out: std.bytes.Bytes, severity: Severity, message: [u8]) {
+    out.push_byte('E')
+    out.push_str(severity.name())
+    out.push_str(":  ")
+    out.push_bytes(message)
+    out.push_bytes(b"\n\0")
+}
+
+priv fn Severity.name(s: Severity) -> str {
+    match s {
+        .Debug => "DEBUG"
+        .Log => "LOG"
+        .Info => "INFO"
+        .Notice => "NOTICE"
+        .Warning => "WARNING"
+        .Error => "ERROR"
+        .Fatal => "FATAL"
+        .Panic => "PANIC"
+    }
+}
