@@ -493,6 +493,8 @@ def sample(count, cases, stock, ours):
         # Keeps what shows something new: a kind of mistake, or two words next to each other.
         mistake = re.sub("|".join(KINDS), "T", re.sub(r'"[^"]*"', "X", " ".join(a[1:4])))
         new = list(zip(words, words[1:])) if a[0] == "ok" else [(mistake, n) for n in range(5)]
+        if "not supported yet" in o:
+            continue
         if f[2] in chosen:
             new = [(q, place)]
         elif s != o or len(q) + len(s) > 400:
