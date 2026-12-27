@@ -335,6 +335,74 @@ test "a transaction that filled the disk with old versions can be rolled back, a
     }
 }
 
+/// Changes rows until the log has no room, without the checkpoint that would make some.
+priv fn Hands.fill_log(mut h: Hands, s: Store, mut x: Txn, mut r: std.rand.Rng) needs { std.sys.Fs } fails { Error, Stop } {
+    loop {
+        match try s.write(mut h.w, mut x, TREE, story_key(r.below(60)), .Update { body: row_of(r.next(), 500) }, .None) {
+            .Ok(how) => { assert how is .Done }
+            .Err(.NoRoom { .. }) => return
+            .Err(stop) => settle_with(s, mut h.pw, mut h.w, stop)?
+        }
+    }
+}
+
+test "opening a database on a full disk undoes as much as the log holds, however often it's cut short" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let left: Map<u64, Cell> = Map.new<u64, Cell>()
+        {
+            let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
+            defer s.close()
+            let h = Hands.new(move pw)
+            let x = Txn.new()
+            for key in 0u64..60 {
+                assert h.put(s, mut x, key, .Insert { body: row_of(key, 500) })?
+                left.insert(key, Cell { seed: key, len: 500, big: [] })
+            }
+            h.commit(s, mut x)?
+            // Leaves history files with room for what comes next.
+            let y = Txn.new()
+            for n in 0u64..9000 {
+                assert h.put(s, mut y, n % 60, .Update { body: row_of(n, 500) })?
+                // So the log stays shorter than that.
+                if n % 1000 == 0 { save(s, mut h.pw)? }
+            }
+            h.roll_back(s, mut y)?
+            s.flush()?
+            s.settle_ended()
+            s.history.close_idle()
+            h.clean(s)?
+            s.spill(.Ordinary)?
+            save(s, mut h.pw)?
+            faultdisk.Control.fill(0)
+            let from = s.log_end()
+            h.fill_log(s, mut Txn.new(), mut r)?
+            assert s.log_end() - from > 2 * REGION
+            s.flush()?
+            faultdisk.Control.power_off(r.next())
+        }
+        faultdisk.Control.save(0)
+        // How many changes a whole opening makes.
+        faultdisk.Control.disarm()
+        let before = faultdisk.Control.counts().changes
+        opens_as(left)?
+        let count = faultdisk.Control.counts().changes - before
+        for n in 0u64..6 {
+            assert faultdisk.Control.restore(0)
+            // Mostly near the end, where the undoing and the checkpoints are.
+            let cut = if n < 2 { 1 + r.below(count) } else { count.saturating_sub(r.below(60)) + 1 }
+            cut_opening(FullRun { script: r.next(), fills_at: 0, cut })?
+            opens_as(left)?
+        }
+    }
+}
+
+priv fn opens_as(left: Map<u64, Cell>) needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 9)?
+    defer s.close()
+    assert look_at(s, mut pw, TREE, left)?.wrong == .None && faultdisk.Control.is_full()
+}
+
 /// Fills a full disk's last room with rows, perhaps while a backup holds on to what it needs. Returns how many fit.
 priv fn rows_that_fit(seed: u64, backed_up: bool) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
     let r = std.rand.seeded(seed)
@@ -486,6 +554,12 @@ priv fn cut_and_filled(at: u64, seed: u64) -> bool needs { std.sys.Fs, faultdisk
     let h = Hands.new(move pw)
     let there = look_at_count(s, mut h.pw)?
     assert there >= keys && there <= keys + 1
+    // A checkpoint has to write out what someone who isn't done has put in every block that counts as ready.
+    let long = Txn.new()
+    let n: u64 = 0
+    while there > 0 && h.put(s, mut long, n % there, .Update { body: row_of(n, 600) })? { n += 1 }
+    save(s, mut h.pw)?
+    h.roll_back(s, mut long)?
     let end = h.fill_up(s, there)?
     save(s, mut h.pw)?
     for key in 0..end {
@@ -510,12 +584,14 @@ priv fn add_many_rows(s: Store, mut h: Hands, mut keys: u64) needs { std.sys.Fs 
         assert h.put(s, mut x, keys, .Insert { body: row_of(keys, 600) })?
         h.commit(s, mut x)?
         keys += 1
-        if keys % 100 == 0 { h.clean(s)? }
-        if keys % 400 == 0 { save(s, mut h.pw)? }
-        // Old versions of a row that's never there, so that history grows as well.
+        // Old versions that stay for a while, so that history grows as well.
         let y = Txn.new()
-        for n in 0u64..8 { assert h.put(s, mut y, 9_000_000 + n, .Insert { body: row_of(n, 600) })? }
+        for n in 0..std.num.min(keys, 8) { assert h.put(s, mut y, n, .Update { body: row_of(n + keys, 600) })? }
         h.roll_back(s, mut y)?
+        if keys % 400 == 0 {
+            save(s, mut h.pw)?
+            h.clean(s)?
+        }
     }
 }
 
