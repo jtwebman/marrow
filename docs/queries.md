@@ -18,6 +18,7 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 - **A unique constraint is a tree of its own.** Its key is the columns, and its body is the row's key. If a column is null and nulls may repeat, the row's key is added, so the entries can't clash.
 - **Long values** go into pages of their own before the row is written. `UPDATE` takes hold of the row first, so nobody else can change it while they're stored.
 - **Limit:** a key can take about an eighth of a page, or 1,014 bytes with the usual 8 KB pages. Longer ones get `54000`. Postgres allows about 2,700 bytes.
+- **`fillfactor` is taken and does nothing.** It's a hint about free space for new versions of a row, and rows here change in place. It's kept with the table, for tools that ask.
 
 ## Changing rows
 
@@ -51,6 +52,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Repeatable read: a row's key changed | "concurrent update" | "concurrent delete", with the same `40001` |
 | Several rows can't be stored | Complains about the first in its order | Complains about the first in ours |
 | Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
+| Two transactions make a table or schema of the same name | The second gets `23505` about an index of the catalog, even with `IF NOT EXISTS` | The second gets what it would get later: `42P07`, or the notice that it exists |
 | Rows without `ORDER BY` | In its order | In the order of the key |
 
 Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is still in use at that moment, so it too depends on the order.

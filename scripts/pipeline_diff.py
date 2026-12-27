@@ -55,6 +55,9 @@ POOL = [
     ("select $1::int4 + $2::int4 as x, $3::text", [INT4, INT4, TEXT]),
     ("select $1::numeric, $2::timestamptz, $3::uuid, $4::bool, $5::float8, $6::int2, $7::timestamp, $8::varchar, $9::int8, $10::bpchar", [NUMERIC, TSTZ, UUID, BOOL, FLOAT8, INT2, TS, VARCHAR, INT8, BPCHAR]),
     ("select count(*), sum(b), max(c) from t", []),
+    ("select (a), a::int4, a::int8, c::text as q, h::varchar(5), h::varchar(4), h::varchar, h::text, l::char(6), l::bpchar, d::numeric, x.b, coalesce(c), -a from t x where a < 3 order by a", []),
+    ("update t set b = b where a = $1 returning a, old.b, new.c, b + 1, t.*", [INT4]),
+    ("insert into t (a) values ($1) returning *, a as again, old.a", [INT4]),
     ("select 100 / a from t where a >= $1 order by a", [INT4]),
     ("select 1 / (a - 5) from t order by a", []),
     ("select a, h || $1 from t where f = $2 order by a", [TEXT, BOOL]),
@@ -208,7 +211,8 @@ class Side:
             out, at = [], 2
             while at < len(body):
                 end = body.index(b"\0", at)
-                out.append("%s:%s" % (body[at:end].decode(), struct.unpack("!IhIhih", body[end + 1 : end + 19])[2:]))
+                table, *rest = struct.unpack("!IhIhih", body[end + 1 : end + 19])
+                out.append("%s:%s%s" % (body[at:end].decode(), "t." if table else "", rest))
                 at = end + 19
             return "T " + " ".join(out)
         return kind + " " + repr(body)
@@ -250,6 +254,8 @@ def reason(a, b, show):
     x, y = a[at] if at < len(a) else "", b[at] if at < len(b) else ""
     if y.startswith("E C0A000 | Mnot supported yet"):
         return y[13:80]
+    if x.startswith("N C01000 | Mskipping cleanup for portal"):
+        return "a notice about stock's own cleaning up"
     if x.startswith("E C55006"):
         return "a table that's dropped while a query on it is half read"
     if y.startswith("E C34000") and (x[:2] in ("n ", "I ") or x[:8] in ("E C25P02", "E C55000")) or y.startswith("E C55000") and x.startswith("E C25P02"):
@@ -272,4 +278,5 @@ def reason(a, b, show):
     return ""
 
 
-main()
+if __name__ == "__main__":
+    main()

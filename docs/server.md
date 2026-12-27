@@ -32,7 +32,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 - **A query that's half read** keeps showing what was there when it began, also after the same transaction changes it. Before such a change, the rest of it is read into memory, so a huge one can fail with `53200`. Stock refuses to drop a table while a query on it is half read; here the query is read to its end, and the table goes.
 - **`VACUUM` and `ANALYZE`** check their options and tables as Postgres does and then have nothing to do, because old rows are cleaned all the time and there are no statistics yet. `VACUUM FULL` and `VERBOSE` are `0A000`.
 - **Taking only part of the rows** of an `UPDATE .. RETURNING` and changing the same rows again in one pipeline works. Stock leaves them alone the second time.
-- **Some mistakes are told a little later:** stock works out `1 / 0` when a query is bound, we do when it runs.
+- **Some mistakes are told a little later:** stock works out `1 / 0` when a query is bound, we do when it runs. If it needs no parameter for that, we tell when the query is parsed. That a prepared query now gives other columns is told when it's described or run.
 - **Past the limit** a client gets `53300`, and if memory runs out, `53200`.
 
 ### Time limits
