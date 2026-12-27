@@ -54,7 +54,7 @@ priv fn arguments(t: Nodes, k: Kind) -> Vec<u32> {
         .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } | .Distinct { left, right, .. } | .NullIf { left, right } => [left, right]
         .Like { text, pattern, .. } => [text, pattern]
         .Escape { pattern, escape } => [pattern, escape]
-        .And { args } | .Or { args } | .Coalesce { args } | .Best { args, .. } => listed(t, args)
+        .And { args } | .Or { args } | .Coalesce { args } | .Best { args, .. } | .Call { args, .. } => listed(t, args)
         .Case { whens, otherwise } => {
             let all = listed(t, whens)
             all.push(otherwise)
@@ -134,6 +134,7 @@ fn Folder.fold(mut f: Folder, id: u32) -> u32 fails { Error } {
         .Best { args, .. } => f.best(n, args)?
         .Case { whens, otherwise } => f.case_of(n, whens, otherwise)?
         .In { arg, items, .. } => f.in_list(n, arg, items)?
+        .Call { args, .. } => f.call(n, args)?
     }
 }
 
@@ -218,12 +219,31 @@ priv fn Folder.two(mut f: Folder, n: Node, raw_left: u32, raw_right: u32) -> u32
             .Concat { .. } => .Concat { left, right }
             .Distinct { negated, .. } => .Distinct { left, right, negated }
             .NullIf { .. } => .NullIf { left, right }
-            .Like { any_case, negated, .. } => .Like { any_case, negated, text: left, pattern: right }
+            .Like { fold, negated, .. } => .Like { fold, negated, text: left, pattern: right }
             .Escape { .. } => .Escape { pattern: left, escape: right }
             _ => n.kind
         }
         ..n
     })
+}
+
+priv fn Folder.call(mut f: Folder, n: Node, raw: Ids) -> u32 fails { Error } {
+    let .Call { function, strict, fixed, .. } = n.kind else { return f.put(n) }
+    let ids: Vec<u32> = []
+    for i in 0..raw.len { ids.push(f.fold(item(f.from.all, raw, i))?) }
+    let known = true
+    for id in ids {
+        if strict && f.is_null(id) { return f.put_const(.Null, n) }
+        known = known && f.is_const(id)
+    }
+    if known && fixed {
+        let values: Vec<types.Value> = []
+        for id in ids { values.push(f.const_value(id)) }
+        let v = try { calls.call(function, values, f.env)? } catch { e => fail call_error(e) }
+        return f.put_const(move v, n)
+    }
+    let args = put_ids(mut f.out, ids)
+    f.put(Node { kind: .Call { function, args, strict, fixed }, ..n })
 }
 
 /// A timestamp and a timestamptz only compare in a session's time zone.
@@ -249,7 +269,7 @@ priv fn Folder.new_opposite(mut f: Folder, id: u32) -> u32 {
         .Const { .. } => return if f.truth(id) is .Some(x) { f.put_bool(!x, n.start) } else { id }
         .Not { arg } => return arg
         .Compare { op, left, right } => .Compare { op: opposite(op), left, right }
-        .Like { any_case, negated, text, pattern } => .Like { any_case, negated: !negated, text, pattern }
+        .Like { fold, negated, text, pattern } => .Like { fold, negated: !negated, text, pattern }
         .Distinct { left, right, negated } => .Distinct { left, right, negated: !negated }
         .IsNull { arg, negated } => .IsNull { arg, negated: !negated }
         .IsTruth { arg, truth, negated } => .IsTruth { arg, truth, negated: !negated }
@@ -435,6 +455,7 @@ priv fn Folder.add_cost(mut f: Folder, id: u32, mut total: f64) {
         }
         .Now | .Same { .. } | .Negate { .. } | .Arith { .. } | .Compare { .. } | .Concat { .. } | .Like { .. } => total += OPERATOR_COST
         .Escape { .. } | .Distinct { .. } | .NullIf { .. } | .Best { .. } => total += OPERATOR_COST
+        .Call { function, .. } => for _ in 0..calls.steps(function) { total += OPERATOR_COST }
         .Slot { slot, counted } if counted => {
             if f.slot_costs[slot] is .None {
                 let own: f64 = 0.0
@@ -466,7 +487,7 @@ priv fn cast_steps(from: Option<types.Type>, to: types.Type, typmod: i32) -> u32
 priv struct Condition { id: u32, cost: f64, has_input: bool, is_equality: bool, written: u64 }
 
 /// WHERE's conditions in the order Postgres checks them in a plain scan: first those that need no row, then the
-/// cheapest, and at the same cost equalities last. `.None` when they can never all hold.
+/// cheapest, and at the same cost equalities of types that sort last. `.None` when they can never all hold.
 fn Folder.conditions(mut f: Folder, id: u32) -> Option<Vec<Condition>> fails { Error } {
     let folded = f.fold(id)?
     let whole = f.drop_nulls(folded)
@@ -478,7 +499,7 @@ fn Folder.conditions(mut f: Folder, id: u32) -> Option<Vec<Condition>> fails { E
         let has_input = f.varies[p]
         // Those without a column run once, so they cost nothing.
         let cost = if has_input { f.clause_cost(p) } else { 0.0 }
-        let is_equality = has_input && f.bare(p) is .Compare { op: .Eq, .. }
+        let is_equality = has_input && f.bare(p) is .Compare { op: .Eq, left, .. } && f.node(left).of is .Some(of) && of.has_order()
         all.push(Condition { id: p, cost, has_input, is_equality, written: all.len() })
     }
     all.sort_by { a, b => if goes_before(a, b) { .Less } else { .Greater } }
@@ -614,7 +635,7 @@ priv fn outline(k: Kind) -> (u32, u32, u32) {
         .Arith { op, .. } => (10, match op { .Add => 0, .Sub => 1, .Mul => 2, .Div => 3, .Rem => 4 }, 0)
         .Compare { op, .. } => (11, match op { .Eq => 0, .Ne => 1, .Lt => 2, .Le => 3, .Gt => 4, .Ge => 5 }, 0)
         .Concat { .. } => (12, 0, 0)
-        .Like { any_case, negated, .. } => (13, flag(any_case), flag(negated))
+        .Like { fold, negated, .. } => (13, match fold { .Exact => 0, .Ascii => 1, .Any => 2 }, flag(negated))
         .Escape { .. } => (14, 0, 0)
         .Not { .. } => (15, 0, 0)
         .And { .. } => (16, 0, 0)
@@ -627,6 +648,7 @@ priv fn outline(k: Kind) -> (u32, u32, u32) {
         .Best { greatest, .. } => (23, flag(greatest), 0)
         .Case { .. } => (24, 0, 0)
         .In { negated, .. } => (25, flag(negated), 0)
+        .Call { function, .. } => (26, function, 0)
     }
 }
 

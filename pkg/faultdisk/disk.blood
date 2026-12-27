@@ -30,6 +30,17 @@ priv struct Sim {
     /// Whether the last armed fault makes the disk lie.
     priv lies: bool
     priv dead: bool
+    /// The disk is full from this change on, or already with 0, until someone makes room.
+    priv fills_at: Option<u64>
+    /// Even writing over what's there takes new room.
+    priv copies: bool
+    /// A power cut never harms what's beside the bytes that were being written.
+    priv is_gentle: bool
+    /// Writes that left a gap before them. The disk may have no room for what's to go there.
+    priv holes: Vec<Op>
+    /// Blocks that a crash left inside a file though they were never flushed, by inode. They read as zeros and have no
+    /// room of their own yet, as on Linux.
+    priv thin: Map<u64, Set<u64>>
     /// The power has just come back, so reads come from the disk itself.
     priv cold: bool
     priv changes: u64
@@ -57,6 +68,10 @@ priv fn new_sim() -> Sim {
         armed: .None
         lies: false
         dead: false
+        fills_at: .None
+        copies: false, is_gentle: false
+        holes: []
+        thin: Map.new()
         cold: false
         changes: 0
         reads: 0
@@ -92,7 +107,10 @@ priv fn Sim.run(mut s: Sim, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys
         }
         .Change => {
             s.changes += 1
+            if s.fills_at is .Some(at) && at > 0 && s.changes >= at { s.fill() }
             if s.tracing { s.ops.push(s.describe(op)) }
+            if s.target(op) is .Some((id, at)) && at > s.cached_len(id) { s.holes.push(s.describe(op)) }
+            s.thicken(op)?
             match s.fault_now(s.changes, false) {
                 .None => s.land(op)?
                 .Some(a) => s.land_with(op, a)?
@@ -169,9 +187,7 @@ priv fn Sim.land_with(mut s: Sim, op: std.sim.SimOp, a: Armed) -> std.sim.SimOut
             s.land(op)?
         }
         .DiskFull => {
-            let used: u64 = 0
-            for b in s.fs.files_by_id.values_view() { used += b.len() }
-            s.fs.faults.space = std.num.max(used, 1)
+            s.leave_no_space()
             s.land(op)?
         }
         .Damage => {
@@ -191,9 +207,47 @@ priv fn Sim.land_with(mut s: Sim, op: std.sim.SimOp, a: Armed) -> std.sim.SimOut
     }
 }
 
+priv fn Sim.leave_no_space(mut s: Sim) {
+    let used: u64 = 0
+    for b in s.fs.files_by_id.values_view() { used += b.len() }
+    s.fs.faults.space = std.num.max(used, 1)
+}
+
+priv fn Sim.fill(mut s: Sim) {
+    s.fills_at = .Some(0)
+    s.leave_no_space()
+}
+
 /// A program often writes over bad data before anyone looks, so half the time the power goes out a few changes later.
 priv fn Sim.cut_soon(mut s: Sim, seed: u64, mut r: Rng) {
     if pick(mut r, 2) == 0 { s.armed = .Some(Armed { fault: .CutBefore, at: s.changes + 1 + pick(mut r, 8), seed }) }
+}
+
+priv const BLOCK: u64 = 4096
+
+/// A write to blocks that have no room yet, which it needs then.
+priv fn Sim.thicken(mut s: Sim, op: std.sim.SimOp) fails { std.sys.IoError } {
+    if s.thin.is_empty() && !s.copies { return }
+    let .Some((id, at)) = s.target(op) else { return }
+    if s.copies && s.fills_at is .Some(0) { fail std.sys.io(.Other { code: std.os.ENOSPC }, "") }
+    let .Some(all) = s.thin.get_view(id) else { return }
+    let end = at + written(op).len()
+    let touched: Vec<u64> = []
+    for block in at / BLOCK..(end + BLOCK - 1) / BLOCK { if all.contains(block) { touched.push(block) } }
+    if touched.is_empty() { return }
+    if s.fills_at is .Some(0) { fail std.sys.io(.Other { code: std.os.ENOSPC }, "") }
+    if s.thin.remove(id) is .Some(left) {
+        let rest = left
+        for block in touched { let _ = rest.remove(block) }
+        if !rest.is_empty() { s.thin.insert(id, rest) }
+    }
+}
+
+/// The power went out when the file was flushed only up to `len`, and what's after that made it longer all the same.
+priv fn Sim.thin_out(mut s: Sim, id: u64, len: u64) {
+    let blocks = s.thin.remove(id) ?? Set.new<u64>()
+    for block in (len + BLOCK - 1) / BLOCK..(s.cached_len(id) + BLOCK - 1) / BLOCK { let _ = blocks.insert(block) }
+    if !blocks.is_empty() { s.thin.insert(id, blocks) }
 }
 
 /// Where a write goes: the file's inode and the offset in it.
@@ -451,6 +505,8 @@ priv fn Sim.forget_process(mut s: Sim) {
     s.dead = false
     s.disarm()
     s.fs.faults = std.sim.SimFsFaults { ordered_volatile: s.fs.faults.ordered_volatile, ..no_faults() }
+    // What a crash took from the files, others may have taken since.
+    if s.fills_at is .Some(at) { if at == 0 { s.leave_no_space() } else { s.fills_at = .None } }
 }
 
 priv fn Sim.kill(mut s: Sim) {
@@ -472,17 +528,43 @@ priv fn Sim.power_off(mut s: Sim, seed: u64) {
             if in_between(base, s.unflushed.values_view()[i], mut r) is .Some(bytes) { older.push((id, bytes)) }
         }
     }
+    let lens: Vec<(u64, u64)> = []
+    for id in s.unflushed.keys_view() { lens.push((id, if s.fs.synced.get_view(id) is .Some(b) { b.len() } else { 0 })) }
+    let half_done = s.being_written(mut r)
     s.fs.faults.subsector_tear = true
     std.sim.sim_fs_crash(mut s.fs, next(mut r))
     for (id, bytes) in older { replace_file(mut s.fs, id, bytes) }
+    if half_done is .Some((id, at)) { s.spoil(id, at, mut r) }
     for h in s.hidden {
         put_durable(mut s.fs, h.id, h.at, h.bytes)
         put_live(mut s.fs, h.id, h.at, h.bytes)
     }
     s.hidden = []
     s.unflushed = Map.new()
+    for (id, len) in lens { s.thin_out(id, len) }
     s.forget_process()
     s.cold = true
+}
+
+/// Sometimes the disk was just writing a block when the power went out. Then nothing in it can be relied on, not even
+/// what was there before and wasn't meant to change.
+priv fn Sim.being_written(s: Sim, mut r: Rng) -> Option<(u64, u64)> {
+    if s.is_gentle || s.unflushed.is_empty() || !s.fs.barriers.is_empty() || pick(mut r, 4) > 0 { return .None }
+    let i = pick(mut r, s.unflushed.len())
+    let all = s.unflushed.values_view()[i]
+    let .Some(.Bytes { at, bytes }) = all.get_view(pick(mut r, std.num.max(all.len(), 1))) else { return .None }
+    if bytes.is_empty() { return .None }
+    let first = at / BLOCK
+    .Some((s.unflushed.keys_view()[i], (first + pick(mut r, (at + bytes.len() - 1) / BLOCK - first + 1)) * BLOCK))
+}
+
+priv fn Sim.spoil(mut s: Sim, id: u64, at: u64, mut r: Rng) {
+    let len = if s.fs.synced.get_view(id) is .Some(b) { b.len() } else { 0 }
+    if at >= len { return }
+    let bytes: Vec<u8> = Vec.zeroed_u8(std.num.min(BLOCK, len - at))
+    for b in mut bytes { b = next(mut r).to_u8() }
+    put_durable(mut s.fs, id, at, bytes)
+    put_live(mut s.fs, id, at, bytes)
 }
 
 priv fn replace_file(mut fs: std.sim.SimFs, id: u64, bytes: Vec<u8>) {
@@ -579,6 +661,22 @@ pub layer Disk: std.sim.Disk, Control, Ledger {
         }
     }
     fn ops() -> Vec<Op> { state.with_mutex<State, Vec<Op>> { mut s => s.now.ops.clone() } }
+    fn fill(at: u64) {
+        state.with_mutex<State, ()> { mut s =>
+            s.now.changes = 0
+            if at == 0 { s.now.fill() } else { s.now.fills_at = .Some(at) }
+        }
+    }
+    fn make_space() {
+        state.with_mutex<State, ()> { mut s =>
+            s.now.fills_at = .None
+            s.now.fs.faults.space = 0
+        }
+    }
+    fn be_gentle() { state.with_mutex<State, ()> { mut s => s.now.is_gentle = true } }
+    fn copy_on_write() { state.with_mutex<State, ()> { mut s => s.now.copies = true } }
+    fn is_full() -> bool { state.with_mutex<State, bool> { mut s => s.now.fills_at is .Some(0) } }
+    fn holes() -> Vec<Op> { state.with_mutex<State, Vec<Op>> { mut s => s.now.holes.clone() } }
     fn power_off(seed: u64) { state.with_mutex<State, ()> { mut s => s.now.power_off(seed) } }
     fn kill() { state.with_mutex<State, ()> { mut s => s.now.kill() } }
     fn damage(seed: u64) -> str {

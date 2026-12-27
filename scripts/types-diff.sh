@@ -8,7 +8,7 @@ exec scripts/linux.sh bash -c '
   set -euo pipefail
   exec 3>&1 1>&2
   bin=/usr/lib/postgresql/19/bin; dir=/tmp/pg; mkdir $dir; chown postgres $dir
-  su postgres -c "$bin/initdb -D $dir -A trust -E UTF8 --locale=C.UTF-8 >/dev/null && $bin/pg_ctl -D $dir -w -l $dir/log start >/dev/null"
+  su postgres -c "$bin/initdb -D $dir -A trust -E UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 --locale=C >/dev/null && $bin/pg_ctl -D $dir -w -l $dir/log start >/dev/null"
   mkdir -p build
   blood pkg fetch
   blood build types_diff.main -o build/types_diff

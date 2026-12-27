@@ -54,6 +54,8 @@ INDEXES = [
     # expressions
     ["create table t (a int, b text, c bool)", "insert into t values (1, 'One', true), (2, 'TWO', false), (-1, 'one', null), (null, null, true)", "create index on t ((b || '!'))", "create index on t ((a * a), c)", "create index on t ((a % 2)) where c", "create index on t ((a is null))", "create index on t (c)", "select * from t where b || '!' = 'one!' order by a", "select * from t where b || '!' > 'one!'", "select * from t where a * a = 1 order by a", "select * from t where a * a = 1 and c", "select * from t where a * a < 4 order by a", "select * from t where a % 2 = 1 and c", "select * from t where a is null", "select * from t where c order by a", "select * from t where not c", "select * from t where c is not true order by a", "select * from t where c = true order by a", "select * from t where c is null",
      "insert into t values (2147483647, 'x', true)", "update t set a = 100000", "update t set b = 'one' where a = 1", "select b from t where b || '!' = 'one!' order by b", "create index on t ((1 / (a - 1)))", "create index boom on t ((10 / (a + 5)))", "insert into t values (-5, 'z', null)", "update t set a = -5 where a = 2", "drop index boom", "insert into t values (-5, 'z', null)", "select a from t where b || '!' >= 'one!' order by b || '!', a desc"],
+    # functions
+    ["create table users (id int primary key, email text, at timestamp)", "insert into users values (1, 'Ann@x.io', '2024-01-31 10:00'), (2, 'BOB@x.io', '2024-02-01 09:00'), (3, null, null)", "create unique index on users (lower(email))", "create index on users (length(email), lower(email) desc)", "create index on users (concat(email, id))", "insert into users values (4, 'ANN@X.IO', null)", "insert into users values (4, 'cy@x.io', null)", "select id from users where lower(email) = 'bob@x.io'", "select id from users where lower(email) = lower('ANN@x.io')", "select id from users where upper(email) = 'BOB@X.IO'", "select id from users where length(email) = 8 order by lower(email) desc", "select id from users where lower(email) > 'b' order by lower(email) limit 1", "update users set email = upper(email)", "select id, email from users where lower(email) = 'cy@x.io'", "create index part on users (id) where lower(email) = 'cy@x.io'", "select id from users where id > 0 and lower(email) = 'cy@x.io'"],
     # orders
     ["create table t (a int, b int, c int not null, primary key (c))", "insert into t values (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, null, 4), (null, 1, 5), (null, null, 6), (3, 3, 7), (1, 1, 8)", "create index on t (a, b)", "create index on t (a desc, b)", "create index on t (a nulls first, b desc)", "create index on t (b desc nulls last)"]
     + ["select * from t order by a%s, b%s, c%s" % (x, y, z) for x in ("", " desc", " nulls first", " desc nulls last") for y in ("", " desc", " nulls first", " desc nulls last") for z in ("", " desc")]
@@ -240,9 +242,9 @@ def index_expression(r, table):
     """One that can fail only for few rows, and its type."""
     n, t = r.choice(table.columns)
     if t in NUMBERS:
-        return r.choice([("(%s + 1)", t), ("(%s * 2)", t), ("(-%s)", t), ("(%s is null)", "bool"), ("coalesce(%s, 3)", t), ("(%s > 2)", "bool")][: 6 if t in ("int", "smallint", "bigint") else 4]), n
+        return r.choice([("(%s + 1)", t), ("(%s * 2)", t), ("(-%s)", t), ("(%s is null)", "bool"), ("coalesce(%s, 3)", t), ("abs(%s)", t), ("(%s > 2)", "bool")][: 7 if t in ("int", "smallint", "bigint") else 4]), n
     if t in WORDS:
-        return r.choice([("(%s::varchar(2))", "varchar(4)"), ("(%s || 'x')", "text"), ("(%s is not null)", "bool"), ("coalesce(%s, 'b')", "text")]), n
+        return r.choice([("(%s::varchar(2))", "varchar(4)"), ("(%s || 'x')", "text"), ("(%s is not null)", "bool"), ("coalesce(%s, 'b')", "text"), ("lower(%s)", "text"), ("length(%s)", "int")]), n
     return ("(%s is null)", "bool"), n
 
 

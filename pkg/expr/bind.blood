@@ -120,6 +120,8 @@ pub struct Binder {
     /// The first column outside of any aggregate, and how many columns were read at all.
     column: Option<u32>
     columns: u64
+    /// What `is_plain_text` found.
+    plain: Map<u32, bool>
     /// Warnings for the client, SQLSTATE 22023.
     pub warnings: Vec<str>
 }
@@ -127,7 +129,7 @@ pub struct Binder {
 pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) -> Binder {
     Binder {
         ast, scope, env, all: Nodes {}, calls: [], slots: 0, params: params.clone(), uses: [], part: .Target, within: 0
-        aggregate_at: .None, column: .None, columns: 0, warnings: []
+        aggregate_at: .None, column: .None, columns: 0, plain: Map.new(), warnings: []
     }
 }
 
@@ -621,9 +623,7 @@ priv fn Binder.like(mut b: Binder, kind: sql.Like, arg: sql.Id<sql.Expr>, raw: s
 priv fn Binder.like_escape(mut b: Binder, pattern: u32, escape: u32, at: u32) -> u32 fails { Error } {
     let args = [pattern, escape]
     let s = b.function("like_escape", "pg_catalog.like_escape", args, at)?
-    let l = b.argument(pattern, s.args[0])?
-    let r = b.argument(escape, s.args[1])?
-    b.add(.Escape { pattern: l, escape: r }, .Text, leftmost(at, b.at(l)))
+    b.plain_call(s, args, "like_escape", at)?
 }
 
 /// CURRENT_TIMESTAMP and its like.
@@ -841,7 +841,7 @@ priv fn Binder.operator(mut b: Binder, name: str, shown: str, left: Option<u32>,
         }
         _ => fail detailed(b.error("42883", missing, at), "There is no operator of that name.")
     }
-    let kind = kind_of_operator(name, s, l) ?? fail b.cannot("operator ${signature_shown(name, s)}", at)
+    let kind = kind_of_operator(name, s, l) ?? { return b.other_operator(name, s, left, right, at)? }
     let of = type_of(s.result) ?? .Text
     let .Some(raw) = left else {
         let y = b.argument(right, s.args[1])?
@@ -853,7 +853,10 @@ priv fn Binder.operator(mut b: Binder, name: str, shown: str, left: Option<u32>,
     b.add(match kind {
         .Arith { op, .. } => .Arith { op, left: x, right: y }
         .Compare { op, .. } => .Compare { op, left: x, right: y }
-        .Like { any_case, negated, .. } => .Like { any_case, negated, text: x, pattern: y }
+        .Like { fold, negated, .. } => {
+            let plain = fold is .Any && (is_plain_text(b.all, x, mut b.plain) || is_plain_text(b.all, y, mut b.plain))
+            .Like { fold: if plain { .Ascii } else { fold }, negated, text: x, pattern: y }
+        }
         _ => {
             let l_text = b.to_text(x)
             .Concat { left: l_text, right: b.to_text(y) }
@@ -861,7 +864,20 @@ priv fn Binder.operator(mut b: Binder, name: str, shown: str, left: Option<u32>,
     }, of, start)
 }
 
-/// What an operator does, or `.None` when we don't have it.
+/// An operator that's a function.
+priv fn Binder.other_operator(mut b: Binder, name: str, s: Signature, left: Option<u32>, right: u32, at: u32) -> u32 fails { Error } {
+    let sources: [str] = SOURCES
+    let .Some(function) = calls.named(sources[s.source]) else { fail b.cannot("operator ${signature_shown(name, s)}", at) }
+    let .Some(of) = type_of(s.result) else { fail b.cannot("operator ${signature_shown(name, s)}", at) }
+    let args: Vec<u32> = []
+    if left is .Some(x) { args.push(b.argument(x, s.args[0])?) }
+    args.push(b.argument(right, s.args[1])?)
+    let start = leftmost(at, b.at(args[0]))
+    let list = put_ids(mut b.all, args)
+    b.add(.Call { function, args: list, strict: true, fixed: true }, of, start)
+}
+
+/// What an operator does as a node of its own, or `.None` when it has none.
 priv fn kind_of_operator(name: str, s: Signature, left: u8) -> Option<Kind> {
     if type_of(s.result) is .None || type_of(s.args[1]) is .None && s.args[1] != ANYNONARRAY { return .None }
     if left == NO_ARG { return match name { "-" => .Some(.Negate(0)), "+" => .Some(.Same(0)), _ => .None } }
@@ -872,10 +888,10 @@ priv fn kind_of_operator(name: str, s: Signature, left: u8) -> Option<Kind> {
     if arith is .Some(op) { return .Some(.Arith { op, left: 0, right: 0 }) }
     match name {
         "||" => .Some(.Concat { left: 0, right: 0 })
-        "~~" => .Some(.Like { any_case: false, negated: false, text: 0, pattern: 0 })
-        "!~~" => .Some(.Like { any_case: false, negated: true, text: 0, pattern: 0 })
-        "~~*" => .Some(.Like { any_case: true, negated: false, text: 0, pattern: 0 })
-        "!~~*" => .Some(.Like { any_case: true, negated: true, text: 0, pattern: 0 })
+        "~~" => .Some(.Like { fold: .Exact, negated: false, text: 0, pattern: 0 })
+        "!~~" => .Some(.Like { fold: .Exact, negated: true, text: 0, pattern: 0 })
+        "~~*" => .Some(.Like { fold: .Any, negated: false, text: 0, pattern: 0 })
+        "!~~*" => .Some(.Like { fold: .Any, negated: true, text: 0, pattern: 0 })
         _ => .None
     }
 }
@@ -991,7 +1007,7 @@ priv fn base_name(ast: sql.Ast, base: sql.BaseType) -> str {
 // ---- functions ----
 
 /// Picks the function to call, or says why there's none. `shown` is its name as written.
-priv fn Binder.function(b: Binder, name: str, shown: str, args: [u32], at: u32) -> Signature fails { Error } {
+priv fn Binder.function(b: Binder, name: str, shown: str, args: [u32], at: u32) -> Shape fails { Error } {
     let codes: Vec<u8> = []
     let list: str = ""
     for id in args {
@@ -1012,7 +1028,6 @@ priv fn Binder.function(b: Binder, name: str, shown: str, args: [u32], at: u32) 
             fail hinted(detailed(move e, "No function of that name accepts the given argument types."), "You might need to add explicit type casts.")
         }
         .NoName => {
-            if is_listed(OTHER_FUNCTIONS, name) { fail b.cannot("function $name", at) }
             if is_listed(TYPE_NAMES, name) { fail b.cannot("function $name as a cast", at) }
             fail detailed(b.error("42883", missing, at), "There is no function of that name.")
         }
@@ -1049,6 +1064,10 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
         name = ""
     }
     if c.variadic { fail b.cannot("VARIADIC", at) }
+    if kind.is_none() && args.len() == 1 && b.as_cast(name, args[0], at)? is .Some(id) {
+        if outer.is_some() { b.aggregate_at = outer }
+        return id
+    }
     let s = b.function(name, shown, args, at)?
     if kind is .Some(k) {
         b.within -= 1
@@ -1056,24 +1075,57 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
         b.aggregate_at = .Some(outer ?? at)
         return id
     }
-    b.aggregate_at = outer
+    if outer.is_some() { b.aggregate_at = outer }
     let not_one = "but $shown is not an aggregate function"
     if c.star { fail b.error("42809", "$shown(*) specified, $not_one", at) }
     if c.distinct { fail b.error("42809", "DISTINCT specified, $not_one", at) }
     if c.order_by.len > 0 { fail b.error("42809", "ORDER BY specified, $not_one", at) }
     if filter.is_some() { fail b.error("42809", "FILTER specified, $not_one", at) }
-    if name == "like_escape" {
-        let l = b.argument(args[0], s.args[0])?
-        let r = b.argument(args[1], s.args[1])?
-        return b.add(.Escape { pattern: l, escape: r }, .Text, leftmost(at, b.at(l)))
-    }
-    b.add(.Now, .Timestamptz, at)
+    b.plain_call(s, args, shown, at)?
 }
 
-priv fn Binder.aggregate(mut b: Binder, kind: types.AggregateKind, shown: str, c: sql.Call, args: [u32], s: Signature, filter: Option<u32>, at: u32) -> u32 fails { Error } {
+/// `int4(x)` is a cast when no function takes just that type.
+priv fn Binder.as_cast(mut b: Binder, name: str, arg: u32, at: u32) -> Option<u32> fails { Error } {
+    let to: Option<types.Type> = .None
+    for t in types.ALL { if t.short_name() == name { to = .Some(t) } }
+    let .Some(t) = to else { return .None }
+    let n = b.node(arg)
+    if n.of is .None && n.kind is .Param { .. } && !(t is .Text | .Varchar | .Bpchar | .Name) && has_function(name) { return .None }
+    if has_exact_function(name, code_of(n.of)) { return .None }
+    b.coerce(arg, t, types.NO_TYPMOD, .Explicit, at)?
+}
+
+priv fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], shown: str, at: u32) -> u32 fails { Error } {
+    if s.kind == 'a' { fail b.cannot("aggregate $shown", at) }
+    if s.kind == 'w' { fail b.error("42809", "window function $shown requires an OVER clause", at) }
+    if s.set { fail b.cannot("set-returning function $shown", at) }
+    let takes: str = ""
+    for i in 0..s.args.len() { takes.push("${if i == 0 { "" } else { ", " }}${shown_code(s.args[i])}") }
+    let missing = "function $shown($takes)"
+    let .Some(of) = type_of(s.result) else { fail b.cannot(missing, at) }
+    let ready: Vec<u32> = []
+    for i in 0..args.len() {
+        if type_of(s.args[i]) is .None && !(s.args[i] == ANY || s.args[i] == ANYELEMENT) { fail b.cannot(missing, at) }
+        if s.args[i] == ANYELEMENT && b.node(args[i]).of is .None { fail b.error("42P18", "could not determine polymorphic type because input has type unknown", sql.NOWHERE) }
+        ready.push(b.argument(args[i], s.args[i])?)
+    }
+    let start = if ready.is_empty() { at } else { leftmost(at, b.at(ready[0])) }
+    if s.source == "now" { return b.add(.Now, of, at) }
+    if s.source == "like_escape" { return b.add(.Escape { pattern: ready[0], escape: ready[1] }, of, start) }
+    if s.source == "cast" { return b.add_cast(ready[0], of, types.NO_TYPMOD, true, at) }
+    let plain = s.source is "lower" | "upper" | "initcap" && is_plain_text(b.all, ready[0], mut b.plain)
+    let .Some(function) = calls.named(if plain { "${s.source}/C" } else { s.source.clone() }) else { fail b.cannot(missing, at) }
+    if s.missing > 0 { fail b.cannot("$missing with its defaults", at) }
+    if s.source is "quote_literal/1" | "quote_nullable/1" { ready[0] = b.to_text(ready[0]) }
+    let list = put_ids(mut b.all, ready)
+    b.add(.Call { function, args: list, strict: s.strict, fixed: s.volatility == 'i' }, of, start)
+}
+
+priv fn Binder.aggregate(mut b: Binder, kind: types.AggregateKind, shown: str, c: sql.Call, args: [u32], s: Shape, filter: Option<u32>, at: u32) -> u32 fails { Error } {
+    let takes: u8 = if s.args.is_empty() { NO_ARG } else { s.args[0] }
     if args.is_empty() && !c.star { fail b.error("42809", "$shown(*) must be used to call a parameterless aggregate function", at) }
-    if type_of(s.args[0]) is .None && s.args[0] != ANY && s.args[0] != NO_ARG { fail b.cannot("$shown of ${shown_code(s.args[0])}", at) }
-    let arg: Option<u32> = if args.is_empty() { .None } else { .Some(b.argument(args[0], s.args[0])?) }
+    if type_of(takes) is .None && takes != ANY && takes != NO_ARG { fail b.cannot("$shown of ${shown_code(takes)}", at) }
+    let arg: Option<u32> = if args.is_empty() { .None } else { .Some(b.argument(args[0], takes)?) }
     if b.aggregate_at is .Some(inner) { fail b.error("42803", "aggregate function calls cannot be nested", inner) }
     let refusal = no_aggregates(b.part)
     if !refusal.is_empty() { fail b.error("42803", refusal, at) }

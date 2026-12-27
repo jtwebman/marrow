@@ -1,0 +1,290 @@
+/// Operators that make a new value out of others. What doesn't change is copied as it is.
+namespace jsonb
+
+/// The entries of an array or object that's all there.
+priv struct Entries { value: Part, reading: Reading, memory: Memory }
+
+priv fn entries(value: [u8], at: Span) -> Entries from { value } fails { Error } {
+    let part = Part.whole(value)
+    let reading = try { start_reading(part, at)? } catch { Need { .. } => fail .Damaged, x => fail x }
+    Entries { value: part, reading, memory: new_memory(value.len()) }
+}
+
+priv fn at_end(e: Entries) -> bool { e.reading.done == e.reading.count }
+
+priv fn entry_key(mut e: Entries) -> Span fails { Error } {
+    try { next_key(mut e.reading, mut e.memory, e.value)? } catch { Need { .. } => fail .Damaged, x => fail x }
+}
+
+priv fn entry_value(mut e: Entries) -> Span fails { Error } {
+    try { next_value(mut e.reading, mut e.memory, e.value)? } catch { Need { .. } => fail .Damaged, x => fail x }
+}
+
+priv fn whole_span(value: [u8]) -> Span { Span { from: 0, to: value.len() } }
+
+priv fn copy_key(mut b: Builder, source: [u8], key: Span) fails { Error } {
+    add_key(mut b, source, SOURCE_TEXT, key.from, key.to - key.from)?
+}
+
+/// Adds the entries that are left.
+priv fn copy_rest(mut b: Builder, source: [u8], mut e: Entries) fails { Error } {
+    while !at_end(e) {
+        if e.reading.object { copy_key(mut b, source, entry_key(mut e)?)? }
+        add_source(mut b, entry_value(mut e)?)
+    }
+}
+
+priv fn written(mut b: Builder, source: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    write_value(mut b, source, mut out)
+    out
+}
+
+/// `a || b`.
+pub fn concat(a: [u8], b: [u8]) -> Vec<u8> fails { Error } {
+    let x = kind(a)?
+    let y = kind(b)?
+    if (x is .Object) == (y is .Object) {
+        if y.is_container() && x.is_container() && a.len() == 1 { return std.slice.to_vec(b) }
+        if x.is_container() && y.is_container() && b.len() == 1 { return std.slice.to_vec(a) }
+    }
+    let made = Builder.new()
+    let merged = x is .Object && y is .Object
+    begin(mut made, merged)
+    if x is .Array || merged {
+        let all = entries(a, whole_span(a))?
+        copy_rest(mut made, a, mut all)?
+    } else {
+        add_source(mut made, whole_span(a))
+    }
+    if y is .Array || merged {
+        let more = entries(b, whole_span(b))?
+        while !at_end(more) {
+            if merged {
+                let key = entry_key(mut more)?
+                add_own_key(mut made, a, b[key.from..key.to])?
+            }
+            let at = entry_value(mut more)?
+            made.stored(b[at.from..at.to])?
+        }
+    } else {
+        made.stored(b)?
+    }
+    end_from(mut made, a)?
+    written(mut made, a)
+}
+
+/// `value - name`: an object without that key, or an array without those strings.
+pub fn without(value: [u8], name: str) -> Vec<u8> fails { Error } { without_all(value, [.Some(name.clone())])? }
+
+/// `value - names`. Nulls don't count.
+pub fn without_all(value: [u8], names: [Option<str>]) -> Vec<u8> fails { Error } {
+    let object = kind(value)? is .Object
+    if !object && !(kind(value)? is .Array) { fail refused("cannot delete from scalar") }
+    let gone: Vec<Vec<u8>> = Vec.new()
+    for name in names { if name is .Some(s) { gone.push(std.bytes.of_str(s)) } }
+    if value.len() == 1 || gone.is_empty() { return std.slice.to_vec(value) }
+    gone.sort_unstable()
+    let b = Builder.new()
+    begin(mut b, object)
+    let left = entries(value, whole_span(value))?
+    while !at_end(left) {
+        if object {
+            let key = entry_key(mut left)?
+            let at = entry_value(mut left)?
+            if is_among(gone, value[key.from..key.to]) { continue }
+            copy_key(mut b, value, key)?
+            add_source(mut b, at)
+        } else {
+            let at = entry_value(mut left)?
+            let v = value[at.from..at.to]
+            if kind(v)? is .String && is_among(gone, v[1..]) { continue }
+            add_source(mut b, at)
+        }
+    }
+    end_from(mut b, value)?
+    written(mut b, value)
+}
+
+priv fn is_among(sorted: [Vec<u8>], text: [u8]) -> bool {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let mid = (low + high) / 2
+        match text.cmp(sorted[mid]) {
+            .Less => high = mid
+            .Greater => low = mid + 1
+            .Equal => return true
+        }
+    }
+    false
+}
+
+/// `value - i`: an array without its element `i`, counted from the end when it's below zero.
+pub fn without_element(value: [u8], i: i64) -> Vec<u8> fails { Error } {
+    match kind(value)? {
+        .Array => {}
+        .Object => fail refused("cannot delete from object using integer index")
+        _ => fail refused("cannot delete from scalar")
+    }
+    let left = entries(value, whole_span(value))?
+    let count = left.reading.count
+    let .Some(gone) = element_at(.Element(i), count) else { return std.slice.to_vec(value) }
+    let b = Builder.new()
+    b.begin_array()
+    while !at_end(left) {
+        let skip = left.reading.done == gone
+        let at = entry_value(mut left)?
+        if !skip { add_source(mut b, at) }
+    }
+    end_from(mut b, value)?
+    written(mut b, value)
+}
+
+@derive(Copy, Eq)
+priv enum Edit { Replace, Set, Before, After, Delete }
+
+/// `value #- path`.
+pub fn without_path(value: [u8], path: [Option<str>]) -> Vec<u8> fails { Error } {
+    if !kind(value)?.is_container() { fail refused("cannot delete path in scalar") }
+    if value.len() == 1 || path.len() == 0 { return std.slice.to_vec(value) }
+    edit(value, path, b"", .Delete)?
+}
+
+/// `jsonb_set`. `create` adds the value when there's nothing there yet.
+pub fn set(value: [u8], path: [Option<str>], new: [u8], create: bool) -> Vec<u8> fails { Error } {
+    if !kind(value)?.is_container() { fail refused("cannot set path in scalar") }
+    if (value.len() == 1 && !create) || path.len() == 0 { return std.slice.to_vec(value) }
+    edit(value, path, new, if create { .Set } else { .Replace })?
+}
+
+/// `jsonb_insert`.
+pub fn insert(value: [u8], path: [Option<str>], new: [u8], after: bool) -> Vec<u8> fails { Error } {
+    if !kind(value)?.is_container() { fail refused("cannot set path in scalar") }
+    if path.len() == 0 { return std.slice.to_vec(value) }
+    edit(value, path, new, if after { .After } else { .Before })?
+}
+
+/// Follows the path, copying what's beside it, and changes what it leads to.
+priv fn edit(value: [u8], path: [Option<str>], new: [u8], how: Edit) -> Vec<u8> fails { Error } {
+    let b = Builder.new()
+    let open: Vec<Entries> = Vec.new()
+    let at = whole_span(value)
+    // One array or object for each step of the path, until the path ends or leads nowhere.
+    while open.len() < path.len() {
+        let level = open.len()
+        let .Some(step) = path[level].clone() else { fail .PathNull { position: level + 1 } }
+        if !kind(value[at.from..at.to])?.is_container() {
+            add_source(mut b, at)
+            break
+        }
+        let e = entries(value, at)?
+        begin(mut b, e.reading.object)
+        let last = level + 1 == path.len()
+        let next = if e.reading.object {
+            edit_object(mut b, value, mut e, step, if last { .Some(how) } else { .None }, new)?
+        } else {
+            edit_array(mut b, mut e, step, level, if last { .Some(how) } else { .None }, new)?
+        }
+        open.push(move e)
+        let .Some(inner) = next else { break }
+        at = inner
+    }
+    while open.len() > 0 {
+        let depth = open.len()
+        let last = open.slice_mut(depth - 1, depth)
+        copy_rest(mut b, value, mut last[0])?
+        open.truncate(depth - 1)
+        end_from(mut b, value)?
+    }
+    written(mut b, value)
+}
+
+/// Copies fields up to the one the path names. `how` is set at the end of the path, and the change is made; before
+/// that, the field's value is returned for the next step.
+priv fn edit_object(mut b: Builder, source: [u8], mut e: Entries, name: str, how: Option<Edit>, new: [u8]) -> Option<Span> fails { Error } {
+    let adds = how is .Some(.Set | .Before | .After)
+    while !at_end(e) {
+        let key = entry_key(mut e)?
+        let order = compare_keys(source[key.from..key.to], name)
+        if order is .Greater && adds {
+            add_own_key(mut b, source, name)?
+            b.stored(new)?
+            adds = false
+        }
+        if order is .Equal {
+            let .Some(change) = how else {
+                copy_key(mut b, source, key)?
+                return .Some(entry_value(mut e)?)
+            }
+            if change is .Before | .After { fail .KeyExists }
+            entry_value(mut e)?
+            if !(change is .Delete) {
+                copy_key(mut b, source, key)?
+                b.stored(new)?
+            }
+            return .None
+        }
+        copy_key(mut b, source, key)?
+        add_source(mut b, entry_value(mut e)?)
+    }
+    if adds {
+        add_own_key(mut b, source, name)?
+        b.stored(new)?
+    }
+    .None
+}
+
+/// The same for elements.
+priv fn edit_array(mut b: Builder, mut e: Entries, step: str, level: u64, how: Option<Edit>, new: [u8]) -> Option<Span> fails { Error } {
+    let .Some(i) = path_number(step) else { fail .PathNotInteger { position: level + 1, text: step.clone() } }
+    let count = e.reading.count.to_i64()
+    let adds = how is .Some(.Set | .Before | .After)
+    let before_all = i < -count
+    if adds && (before_all || count == 0) {
+        b.stored(new)?
+        return .None
+    }
+    let place = if i < 0 { count + i } else { i }
+    while !at_end(e) {
+        let here = !before_all && e.reading.done.to_i64() == place
+        let at = entry_value(mut e)?
+        if !here {
+            add_source(mut b, at)
+            continue
+        }
+        let .Some(change) = how else { return .Some(at) }
+        if change is .Before | .Set | .Replace { b.stored(new)? }
+        if change is .Before | .After { add_source(mut b, at) }
+        if change is .After { b.stored(new)? }
+        return .None
+    }
+    if adds { b.stored(new)? }
+    .None
+}
+
+/// `jsonb_strip_nulls`: without the fields that are null, and also without such elements if `in_arrays`.
+pub fn strip_nulls(value: [u8], in_arrays: bool) -> Vec<u8> fails { Error } {
+    if !kind(value)?.is_container() { return std.slice.to_vec(value) }
+    let b = Builder.new()
+    let w = Walk.new(value.len())
+    let key: Option<Span> = .None
+    loop {
+        let item = try { w.next(Part.whole(value))? } catch { Need { .. } => fail .Damaged, e => fail e }
+        if item is .Value(at) && value[at.from] == tag(NULL, 0) && (key.is_some() || in_arrays) {
+            key = .None
+            continue
+        }
+        if key is .Some(name) {
+            copy_key(mut b, value, name)?
+            key = .None
+        }
+        match item {
+            .Open { object, .. } => begin(mut b, object)
+            .Key(at) => key = .Some(at)
+            .Value(at) => add_source(mut b, at)
+            .Close { .. } => end_from(mut b, value)?
+            .End => return written(mut b, value)
+        }
+    }
+}

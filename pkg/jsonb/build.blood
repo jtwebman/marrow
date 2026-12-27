@@ -1,0 +1,359 @@
+/// Making stored values. What's in an array or object is listed first, and written once all sizes are known, because
+/// its table comes before what the table describes.
+namespace jsonb
+
+// Each value is a word: 4 bits that say what it is, and two numbers of 30 bits.
+priv const SIMPLE: u64 = 0
+/// A whole number of 60 bits.
+priv const SMALL: u64 = 1
+priv const SOURCE_TEXT: u64 = 2
+priv const OWN_TEXT: u64 = 3
+priv const SOURCE_VALUE: u64 = 4
+priv const OWN_VALUE: u64 = 5
+priv const LIST: u64 = 6
+/// A second word has the pair whose key sorts first, and the word after the object, 32 bits each.
+priv const PAIRS: u64 = 7
+
+priv const LOW_30: u64 = 0x3fff_ffff
+priv const LOW_32: u64 = 0xffff_ffff
+
+priv fn word(code: u64, a: u64, b: u64) -> u64 { (code << 60) | (a << 30) | b }
+
+/// An array or object that isn't finished.
+@derive(Copy)
+priv struct Unfinished {
+    at: u64
+    object: bool
+    /// Whether each key so far sorts after the one before it.
+    sorted: bool
+    count: u64
+    keys: u64
+    values: u64
+    last_key: u64
+}
+
+/// Makes one stored value. Each `begin_array` and `begin_object` needs its `end`, and inside an object each value needs
+/// a `key` before it. Keys may come in any order, and the last of equal ones counts.
+///
+/// Values can point into a source, the text or stored value that they come from, instead of being copied twice.
+pub struct Builder {
+    /// Values in the order they came. A key takes two words: its text, and the key that sorts after it.
+    priv words: Vec<u64>
+    priv own: Vec<u8>
+    priv open: Vec<Unfinished>
+}
+
+pub fn Builder.new() -> Builder { Builder { words: Vec.new(), own: Vec.new(), open: Vec.new() } }
+
+/// Forgets everything but keeps its memory, for the next value.
+pub fn Builder.clear(mut b: Builder) {
+    b.words.clear()
+    b.own.clear()
+    b.open.clear()
+}
+
+priv fn add_word(mut b: Builder, w: u64, size: u64) {
+    b.words.push(w)
+    add_size(mut b, size)
+}
+
+priv fn add_size(mut b: Builder, size: u64) {
+    let depth = b.open.len()
+    if depth == 0 { return }
+    let top = b.open.slice_mut(depth - 1, depth)
+    top[0].values += size
+    if !top[0].object { top[0].count += 1 }
+}
+
+pub fn Builder.null(mut b: Builder) { add_word(mut b, word(SIMPLE, 0, NULL.to_u64()), 1) }
+
+pub fn Builder.bool(mut b: Builder, x: bool) {
+    add_word(mut b, word(SIMPLE, 0, (if x { TRUE } else { FALSE }).to_u64()), 1)
+}
+
+/// NaN and infinity become strings, as in Postgres's `to_jsonb`.
+pub fn Builder.number(mut b: Builder, n: types.Numeric) fails { Error } {
+    if !n.is_finite() {
+        b.string(n.to_text())?
+        return
+    }
+    add_number(mut b, fitted(n))?
+}
+
+pub fn Builder.whole(mut b: Builder, x: i64) fails { Error } { b.number(types.Numeric.from_i64(x))? }
+
+priv fn add_number(mut b: Builder, n: Num) fails { Error } {
+    if n is .Small { digits, scale: 0 } && digits >= -(1 << 59) && digits < 1 << 59 {
+        add_word(mut b, (SMALL << 60) | (digits.to_u64() & ((1 << 60) - 1)), 1 + whole_size(digits))
+        return
+    }
+    let from = b.own.len()
+    push_number(mut b.own, n)
+    let size = b.own.len() - from
+    if b.own.len() > LOW_30 { fail .LargeArray }
+    add_word(mut b, word(OWN_VALUE, from, size), size)
+}
+
+pub fn Builder.string(mut b: Builder, s: str) fails { Error } {
+    let from = own_bytes(mut b, s)?
+    add_text(mut b, OWN_TEXT, from, s.len())?
+}
+
+priv fn own_bytes(mut b: Builder, bytes: [u8]) -> u64 fails { Error } {
+    let from = b.own.len()
+    if bytes.len() > MAX_SIZE { fail .LongString }
+    if from + bytes.len() > LOW_30 { fail .LargeArray }
+    b.own.push_bytes(bytes)
+    from
+}
+
+priv fn add_text(mut b: Builder, code: u64, from: u64, len: u64) fails { Error } {
+    if len > MAX_SIZE { fail .LongString }
+    add_word(mut b, word(code, from, len), 1 + len)
+}
+
+/// A whole stored value.
+pub fn Builder.stored(mut b: Builder, value: [u8]) fails { Error } {
+    let from = own_bytes(mut b, value)?
+    add_word(mut b, word(OWN_VALUE, from, value.len()), value.len())
+}
+
+/// A whole stored value at that place in the source.
+priv fn add_source(mut b: Builder, at: Span) {
+    add_word(mut b, word(SOURCE_VALUE, at.from, at.to - at.from), at.to - at.from)
+}
+
+pub fn Builder.begin_array(mut b: Builder) { begin(mut b, false) }
+
+pub fn Builder.begin_object(mut b: Builder) { begin(mut b, true) }
+
+priv fn begin(mut b: Builder, object: bool) {
+    b.open.push(Unfinished { at: b.words.len(), object, sorted: true, count: 0, keys: 0, values: 0, last_key: 0 })
+    b.words.push(0)
+    if object { b.words.push(0) }
+}
+
+pub fn Builder.key(mut b: Builder, name: str) fails { Error } { add_own_key(mut b, b"", name)? }
+
+/// A key that isn't in the source. The source is still needed, for the key before it.
+priv fn add_own_key(mut b: Builder, source: [u8], name: [u8]) fails { Error } {
+    let from = own_bytes(mut b, name)?
+    add_key(mut b, source, OWN_TEXT, from, name.len())?
+}
+
+priv fn add_key(mut b: Builder, source: [u8], code: u64, from: u64, len: u64) fails { Error } {
+    if len > MAX_SIZE { fail .LongString }
+    let at = b.words.len()
+    let key = word(code, from, len)
+    let depth = b.open.len()
+    let top = b.open[depth - 1]
+    if top.count > 0 {
+        top.sorted = top.sorted && compare_keys(text_at(b.own, source, b.words[top.last_key]), text_at(b.own, source, key)) is .Less
+        // For now each key leads to the one that came after it.
+        b.words[top.last_key + 1] = at
+    }
+    b.words.push(key)
+    b.words.push(0)
+    top.last_key = at
+    top.count += 1
+    top.keys += len
+    b.open[depth - 1] = top
+}
+
+@inline
+priv fn text_at(own: [u8], source: [u8], w: u64) -> [u8] from { own, source } {
+    let from = (w >> 30) & LOW_30
+    let len = w & LOW_30
+    if w >> 60 == SOURCE_TEXT { source[from..from + len] } else { own[from..from + len] }
+}
+
+/// Ends the array or object that was begun last.
+pub fn Builder.end(mut b: Builder) fails { Error } { end_from(mut b, b"")? }
+
+priv fn end_from(mut b: Builder, source: [u8]) fails { Error } {
+    let depth = b.open.len()
+    let top = b.open[depth - 1]
+    b.open.truncate(depth - 1)
+    let first = top.at + 2
+    if top.object && !top.sorted { first = sort_pairs(mut b, source, mut top) }
+    let size = table_size(top.object, top.count, width_for(top.keys + top.values)) + top.keys + top.values
+    if size > MAX_SIZE { fail if top.object { Error.LargeObject } else { Error.LargeArray } }
+    b.words[top.at] = word(if top.object { PAIRS } else { LIST }, top.count, size)
+    if top.object { b.words[top.at + 1] = (b.words.len() << 32) | first }
+    add_size(mut b, size)
+}
+
+/// A key, its first bytes as a number, and where its word is.
+@derive(Copy)
+priv struct Ranked { len: u64, start: u64, at: u64 }
+
+/// Makes each key lead to the one that sorts after it, and drops all but the last of equal ones. Returns the first.
+priv fn sort_pairs(mut b: Builder, source: [u8], mut top: Unfinished) -> u64 {
+    let ranked: Vec<Ranked> = Vec.with_capacity(top.count)
+    let at = top.at + 2
+    for _ in 0..top.count {
+        let key = text_at(b.own, source, b.words[at])
+        ranked.push(Ranked { len: key.len(), start: first_bytes(key), at })
+        at = b.words[at + 1]
+    }
+    let words: [u64] = b.words
+    let own: [u8] = b.own
+    ranked.sort_unstable_by { x, y =>
+        let order = compare_ranked(x, y, own, source, words)
+        if order is .Equal { x.at.cmp(y.at) } else { order }
+    }
+    let kept: u64 = 0
+    for i in 0..ranked.len() {
+        let equal = i + 1 < ranked.len() && compare_ranked(ranked[i], ranked[i + 1], own, source, words) is .Equal
+        if equal {
+            top.count -= 1
+            top.keys -= ranked[i].len
+            top.values -= size_of(words[ranked[i].at + 2])
+        } else {
+            ranked[kept] = ranked[i]
+            kept += 1
+        }
+    }
+    for i in 1..kept { b.words[ranked[i - 1].at + 1] = ranked[i].at }
+    ranked[0].at
+}
+
+priv fn first_bytes(key: [u8]) -> u64 {
+    let x: u64 = 0
+    for i in 0..std.num.min(key.len(), 8) { x |= key[i].to_u64() << (56 - 8 * i) }
+    x
+}
+
+@inline
+priv fn compare_ranked(x: Ranked, y: Ranked, own: [u8], source: [u8], words: [u64]) -> std.Ordering {
+    if x.len != y.len { return x.len.cmp(y.len) }
+    if x.start != y.start { return x.start.cmp(y.start) }
+    if x.len <= 8 { return .Equal }
+    text_at(own, source, words[x.at]).cmp(text_at(own, source, words[y.at]))
+}
+
+/// The size of the stored value that a word stands for.
+priv fn size_of(w: u64) -> u64 {
+    match w >> 60 {
+        0 => 1
+        1 => 1 + whole_size(small_of(w))
+        2 | 3 => 1 + (w & LOW_30)
+        _ => w & LOW_30
+    }
+}
+
+priv fn small_of(w: u64) -> i64 { (w << 4).to_i64() >> 4 }
+
+/// The finished value. The builder is empty again afterwards.
+pub fn Builder.finish(mut b: Builder) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    write_value(mut b, b"", mut out)
+    out
+}
+
+/// An array or object whose table and keys are written, and some of its values.
+@derive(Copy)
+priv struct Writing {
+    object: bool
+    width: u64
+    /// Where the end of the next value goes.
+    slot: u64
+    values: u64
+    left: u64
+    /// For an object, the pair being written and the word after them all.
+    pair: u64
+    after: u64
+}
+
+/// Adds the value to `out`, and empties the builder.
+priv fn write_value(mut b: Builder, source: [u8], mut out: Vec<u8>) {
+    out.reserve_u8(size_of(b.words[0]))
+    let open: Vec<Writing> = Vec.new()
+    let at: u64 = 0
+    loop {
+        let w = b.words[at]
+        let code = w >> 60
+        if code >= LIST && (w >> 30) & LOW_30 > 0 {
+            let x = write_start(b.words, b.own, source, at, mut out)
+            open.push(x)
+            at = if x.object { x.pair + 2 } else { at + 1 }
+            continue
+        }
+        write_plain(w, b.own, source, mut out)
+        at += if code == PAIRS { 2 } else { 1 }
+        // Ends every array and object that this was the last value of.
+        while open.len() > 0 {
+            let depth = open.len()
+            let x = open[depth - 1]
+            put_end(mut out, x.slot, x.width, out.len() - x.values)
+            if x.left > 1 {
+                x.left -= 1
+                x.slot += x.width
+                if x.object {
+                    x.pair = b.words[x.pair + 1]
+                    at = x.pair + 2
+                }
+                open[depth - 1] = x
+                break
+            }
+            if x.object { at = x.after }
+            open.truncate(depth - 1)
+        }
+        if open.is_empty() { break }
+    }
+    b.clear()
+}
+
+priv fn write_plain(w: u64, own: [u8], source: [u8], mut out: Vec<u8>) {
+    let from = (w >> 30) & LOW_30
+    let len = w & LOW_30
+    match w >> 60 {
+        0 => out.push_byte(tag(len.to_u8(), 0))
+        1 => {
+            out.push_byte(tag(NUMBER, WHOLE))
+            push_whole(mut out, small_of(w))
+        }
+        2 | 3 => {
+            out.push_byte(tag(STRING, 0))
+            out.push_bytes(text_at(own, source, w))
+        }
+        4 => out.push_bytes(source[from..from + len])
+        5 => out.push_bytes(own[from..from + len])
+        6 => out.push_byte(tag(ARRAY, 0))
+        _ => out.push_byte(tag(OBJECT, 0))
+    }
+}
+
+/// The only width that fits the size: a narrower table would leave too much for itself, a wider one too little.
+priv fn width_of(object: bool, count: u64, size: u64) -> u64 {
+    for width in 1..4 {
+        let table = table_size(object, count, width)
+        if width_for(size - table) == width { return width }
+    }
+    4
+}
+
+/// Writes all of an array or object that comes before its values. The ends of the values are filled in later.
+priv fn write_start(words: [u64], own: [u8], source: [u8], at: u64, mut out: Vec<u8>) -> Writing {
+    let w = words[at]
+    let object = w >> 60 == PAIRS
+    let count = (w >> 30) & LOW_30
+    let first = if object { words[at + 1] & LOW_32 } else { 0 }
+    let after = if object { words[at + 1] >> 32 } else { 0 }
+    let width = width_of(object, count, w & LOW_30)
+    let code = if object { OBJECT } else { ARRAY }
+    out.push_byte(tag(code, width - 1))
+    let table = out.len() + width
+    out.resize_u8(out.len() + table_size(object, count, width) - 1, 0)
+    put_end(mut out, table - width, width, count)
+    if object {
+        let keys = out.len()
+        let pair = first
+        for i in 0..count {
+            out.push_bytes(text_at(own, source, words[pair]))
+            put_end(mut out, table + i * width, width, out.len() - keys)
+            pair = words[pair + 1]
+        }
+    }
+    Writing { object, width, slot: table + if object { count * width } else { 0 }, values: out.len(), left: count, pair: first, after }
+}

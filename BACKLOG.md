@@ -6,7 +6,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, basic SQL on one table at a time, the library, the shell, and a server that `psql`, psycopg and node-postgres can use, with `COPY`, settings and time limits. Tested on Windows, Linux and a Mac.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- In progress: S4-3f (types of system tables), S6-1 (joins), S6-4 (indexes), S4-1f (memory of computed values), S6-10b (`jsonb`) and S2-8b (disk reserve). S3-4d (rows that don't fit in memory) waits for the full set.
+- In progress: S4-3g (arrays), S6-1 (joins), S6-4 (indexes), S4-1f (memory of computed values), S4-3i (regular expressions) and S0-C (our own Blood). S2-8b (disk reserve), S3-4d (rows that don't fit in memory), S4-3f (types of system tables) and S4-3h (functions) wait for the full set.
 
 ## Questions for the user
 None right now.
@@ -109,10 +109,12 @@ None right now.
 - note: `budget.blood`. `open_store_in(path, .Bytes { .. })` divides the budget: half for pages, an eighth for old versions, the rest for transactions and whoever asks with `Store.take_memory` (queries, connections). On `Stop.OverBudget`: `clean`, then `cut_oldest`, or else `53200`. A worker's own buffers and a session's snapshot aren't counted here, so S4 must count them for each connection.
 
 ### S2-8b Disk reserve
-- status: todo
+- status: doing
 - deps: S2-8, S2-9
 - do: room for the log and data file is made ahead with real zeros, so a flush never runs out. Every change first makes sure that the next checkpoint can still finish (R16). Ordinary changes stop earlier than deletes, rollbacks and commits. Old versions that don't fit on disk fail the checkpoint without stopping the database. Give up a held backup if that's what takes the room. Turn `Slots.waiting`, `leaving` and `fresh` into `Bits`, so that they don't grow with every page written.
 - done when: with the disk full at any write, nothing traps or is lost, reads, commits, rollbacks and deletes still work, a restart works, and changes go on once there's room.
+- note: works; `docs/storage.md`, "Disk space" (R16, R32 to R36), and `room.blood`. A change calls `Store.start(rank)` first and `done` after. `Stop.NoRoom { rank }` means `make_room` on the writer thread, `HistoryFull { rank }` means `spill(rank)` on a helper; if those fail with a full disk it's `53100`. A new database takes 9 MB, and 11 after its first change (it was 1). One transaction can't delete more than 2 MB of old rows on a full disk. The crash sweeps take two to three times as long, because every opening writes zeros. Passed on Windows and Linux; waits for the Mac.
+- note: merged; waits for the full set.
 
 ### S2-9 Backup
 - status: done
@@ -289,7 +291,7 @@ None right now.
 - done when: `types-diff.sh`, `expr-diff.sh` and `sql-diff.sh` find no difference with them among the types.
 
 ### S0-C Build with our own fixes to Blood
-- status: todo
+- status: doing
 - deps: none
 - note: the user would rather fix Blood than work around it (2026-12-27).
 - do: a branch of the user's fork that is the release we're pinned to plus our fixes, one commit each, and a script that builds and installs it beside the release on Windows, in the Docker image and on the Mac. Moving to a new release puts the fixes on top of it and drops the ones it has.
@@ -299,18 +301,19 @@ None right now.
 - status: todo
 - deps: S0-C
 - note: how is in `AGENTS.md` under "Bugs in Blood". Do it beside other work: nothing here waits for it.
-- do: go through "Things that already bit us" and pick out what is a bug and not a design. First candidates: whole `f32`s from 2^24 up print more digits than needed, `blood check` accepts code that `blood test` refuses with `BorrowedDef`, an interpolated string inside `fail ..` is refused as `BorrowedReturn`, and indexing a big `const` array copies all of it.
+- do: go through "Things that already bit us" and pick out what is a bug and not a design. First candidates: whole `f32`s from 2^24 up print more digits than needed, `blood check` accepts code that `blood test` refuses with `BorrowedDef`, an interpolated string inside `fail ..` is refused as `BorrowedReturn`, and indexing a big `const` array copies all of it. Known already: `s.clone()` of a `str` parameter counts as borrowed when the caller passes a view (anomalyco/blood#1610 and #9347, said to be fixed on their `dev`); when a release has it, `calls.owned` can go.
 - done when: each one has a small program that shows it on the newest release, and is either fixed and reported with the diff, with our workaround taken out, or struck off with the reason.
 
 ### S4-3h Ordinary functions
-- status: todo
+- status: doing
 - deps: S4-3f
 - note: there was no task for these. Arrays, JSON, dates and system tables all need the way to call them.
 - do: one way to call a built-in function: any number of arguments, `VARIADIC`, defaults, strict ones, and whether an answer may be worked out while planning. All of stock's `pg_proc` is in the catalog, with the name of each one's source, so that choosing one and its mistakes are as in stock also for those we lack, and aliases and operators share one implementation. Each function says how much memory it needs before it runs (S4-1f). Then the functions on text (`length`, `lower`, `substring`, `position`, `replace`, `split_part`, `lpad`, `trim`, `format`, ..), numbers (`abs`, `round`, `trunc`, `power`, `sqrt`, `mod`, `random`, ..), `md5`, `version`, `current_schema` and such, and the operators that are still missing (`^`, `@`, `&`, `|`, `<<`, ..). `pg_typeof` waits for `regtype` (S4-3c).
 - done when: `scripts/expr-diff.sh` makes random calls of every function we have and finds no difference, and each function we lack still says so with `0A000`.
+- note: about 215 sources work (`pkg/calls`: `named`, `call`, `room`). `scripts/expr-diff.sh SEED COUNT functions` calls them all; the last 200,000 calls showed no difference, but for last digits of what isn't exact. `VARIADIC` waits for S4-3g, `random` and the UUID functions for S6-8b, `version`, `current_schema` and such for S4-3c, functions on dates for S6-10. `calls.room` says how much memory an answer can take: S4-1f's `need_of` must use it, and `Value.text_room` for casts of numbers to text, because `1e131000` is short as a number and long as text.
 
 ### S4-3i Regular expressions
-- status: todo
+- status: doing
 - deps: S4-3h
 - do: an engine of our own in `pkg/are` with Postgres's rules (its manual, 9.7.3): advanced, extended and basic ones, longest and shortest matches as it decides them, back references, lookaround, classes, embedded options, and its error messages. Blood's `pkg/regex` chooses matches differently, so it can only be read for ideas. Time and memory are limited for hostile patterns, and a statement can be cancelled while one runs. Then `~`, `~*`, `!~`, `SIMILAR TO`, `substring .. from`, and the `regexp_` functions.
 - done when: random patterns and texts match stock, stock's own regression patterns pass, and the parser and the matcher have fuzz tests.
@@ -448,6 +451,7 @@ Before step 5, because everything should work before we test connections and spe
 - note: the user's idea (2026-12-27): Blood has a very good JSON parser, so these could be much faster than in Postgres. `std.json.Cursor` and `Pull` (0.0.25) read strictly by RFC 8259, 32 bytes at a time, without building a tree. Postgres differs where it matters, so test each: numbers keep every digit, `jsonb` sorts its keys by length and then bytes and keeps the last of two equal ones, `json` keeps its text, `\u0000` is refused in `jsonb`, and error messages and depth.
 - do: `json` as text, checked in one pass. `jsonb` in a layout of our own: sorted keys and places to jump to, so that a field is found without reading the rest, also in a value of many pages (`docs/storage.md`, reading a value in part). Every operator and function, `jsonpath`, the SQL/JSON functions, and an index for `@>` and `?`.
 - done when: random documents and paths give the same as stock, the parsers and the reader of stored bytes have fuzz tests, damaged bytes never trap, and reading one field of a 10 MB document reads only the pages it needs.
+- note: the core is done (`pkg/jsonb`, `docs/json.md`, `scripts/json-diff.sh`): text, binary, reading in parts, every operator and function but `jsonpath`. Left: `jsonpath`, the SQL/JSON functions, plugging it into SQL and storage, and the index. Use `Containment.step` where a query must be cancellable.
 
 ### S6-11 Window functions
 - status: todo
@@ -530,6 +534,13 @@ Not planned until someone needs it: functions and triggers in PL/pgSQL (`plan.md
 ## Step 5: connections, speed and go/no-go
 
 After step 6. No benchmarks and no connection tests before it.
+
+### S2-8c Small databases that start small
+- status: todo
+- deps: S2-8b
+- note: the disk reserve made a new, empty database 9 MB (11 after its first change); it was 1.
+- do: log regions, history blocks and slots that start small and grow with the database, so that the reserve is in proportion to what a change in a database of that size can need. The promises on a full disk (R16, R32 to R36) stay as they are.
+- done when: a new database with one small table takes about 1 MB, and all tests of a full disk pass from that size up.
 
 ### S2-9b Backups that get along
 - status: todo
