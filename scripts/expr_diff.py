@@ -93,6 +93,9 @@ CHOSEN = [(rows, q, []) for rows in ("all",) for q in [
     "select '2020-01-01 12:00'::timestamp::timestamptz, '2020-01-01 12:00'::timestamptz::timestamp, '2020-01-01 12:00'::timestamptz::text from t",
     "select 1 @ 2 from t", "select || 'a' from t", "select ~~ 'a' from t", "select nn is distinct from id, nn is not distinct from id, nn is distinct from null, null is distinct from nn, null is not distinct from i4 from t",
 ]] + [(1, "select %s from t" % e, []) for e in [
+    "coalesce(null::varchar(5))", "coalesce(null::varchar(5), null)", "coalesce(null::varchar(5), null::varchar(5))", "greatest(null::varchar(5))", "greatest(null::varchar(5), null::varchar(5))", "nullif(null::varchar(5), 'x')",
+    "case when b then null::varchar(5) else null::varchar(5) end", "case when true then null::varchar(5) end", "case when false then 'a'::varchar(5) else null::varchar(5) end", "null::varchar(5)", "null::varchar(5) || null", "- (null::numeric(5,2))",
+    "coalesce(coalesce(null::varchar(5)), 'abc'::varchar(5))", "coalesce(null::varchar(5), 'abc'::varchar(5))", "greatest(null::varchar(5), 'abc'::varchar(5))", "case when b then coalesce(null::varchar(5)) else 'abc'::varchar(5) end",
     "vc", "coalesce(vc, null)", "coalesce(vc, vc, null)", "coalesce(vc, vc)", "coalesce(vc, 'x'::varchar(5), null)", "coalesce(vc, 'x'::varchar(6), null)", "case when true then vc else null end",
     "case when b then vc when false then null else vc end", "case when b then vc end", "greatest(vc, vc)", "greatest(vc, null)", "nullif(vc, 'x')", "vc::varchar", "vc::varchar(5)", "'abc'::varchar(3)::varchar",
     "nullif(num::numeric(5,2), null)", "nullif(num::numeric(5,2), 1)", "greatest(1::numeric(5,2), 1.5::numeric(5,2))", "coalesce(coalesce(vc, null), vc)", "cast(cast(u as varchar(5)) as text) || '|'",
