@@ -12,9 +12,15 @@ blood test --timeout 180
 blood lint
 blood build marrow_app.main -o "$exe"
 "./$exe" --version
+# A real program on a real disk: the shell writes, and is read by another run of it.
+folder=$(mktemp -d); trap 'rm -rf "$folder"' EXIT
+"./$exe" "$folder/app.db" "create table t (a int primary key, b text); insert into t values (1, 'here'), (2, 'too')" > /dev/null
+"./$exe" "$folder/app.db" "delete from t where a = 2; select b from t" | grep -q '(1 row)'
+notes=$PWD/${exe/marrow/notes}
+blood build notes.main -o "$notes"
+(cd "$folder" && "$notes" add "buy milk" && "$notes" add "sleep" && "$notes" remove 1 && [ "$("$notes" | tr -d '\r')" = "2: sleep" ])
 # Only Linux says how much memory a program really used.
 if [ -r /proc/self/status ] && [ "${OS:-}" != Windows_NT ]; then
   blood build membench.main -o build/membench
-  folder=$(mktemp -d); trap 'rm -rf "$folder"' EXIT
   ./build/membench "$folder" 16
 fi
