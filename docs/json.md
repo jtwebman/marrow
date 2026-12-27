@@ -1,0 +1,84 @@
+# JSON
+
+`pkg/jsonb` has all of `json` and `jsonb` that doesn't need SQL: reading, printing, operators and functions. `json` is text that was checked and kept as it is. `jsonb` is stored in our own layout, described here. The tests in `layout_tests.blood` pin its bytes.
+
+## What it's for
+
+Finding one field must not need the rest of the document: a long value is spread over many pages, and only the pages that are needed should be read. Most documents are under 200 bytes, so the layout must also be small.
+
+## The layout
+
+Every value starts with one byte. **A value inside a document is a whole document by itself**, so `->` gives a range of the bytes and copies nothing.
+
+| Bits | Meaning |
+|---|---|
+| 0-2 | 0 null, 1 string, 2 number, 3 false, 4 true, 5 array, 6 object |
+| 3-4 | for a number: 0 whole, 1 decimal, 2 wide; for an array or object: the width of its table, less one |
+| 5-7 | the version of the layout, now 1 |
+
+What follows:
+
+- **null, true, false:** nothing.
+- **string:** its UTF-8 bytes. Their number follows from where the value ends.
+- **whole number:** the fewest bytes that hold it, lowest first, two's complement. Zero has none.
+- **decimal:** a byte with the digits after the point (1-255), then all digits as a whole number. 1.50 is 2 and 150, so trailing zeros stay.
+- **wide number:** what doesn't fit an `i64` or that byte, as `numeric` is stored.
+- **empty array or object:** nothing.
+- **array:** count, where each value ends, the values.
+- **object:** count, where each key ends, where each value ends, the keys, the values. Keys are sorted by length and then by bytes, as in Postgres.
+
+The count and the ends are 1, 2, 3 or 4 bytes wide each, the fewest that hold the size of all keys and values together. Ends count from the first key and from the first value. Nothing is aligned.
+
+`{"a": "x", "c": true, "bb": 1}` is
+
+```
+26          object, table 1 byte wide, version 1
+03          3 fields
+01 02 04    where the keys end
+02 03 05    where the values end
+61 63 62 62 a c bb
+21 78       "x"
+24          true
+22 01       1
+```
+
+To find a key: read the start, halve the list of key ends (a key of another length needn't be read at all), then read where the value starts and ends. In an object with 100,000 fields that takes under 40 reads and 400 bytes. An array's element takes two reads.
+
+A document has exactly one form in bytes, except that 1.0 and 1 are equal and look different, as in Postgres. So equal bytes mean equal documents. Hashing gives equal numbers the same hash.
+
+A typical small document of 84 bytes of text takes 57 bytes here and 114 in Postgres.
+
+### Why not otherwise
+
+- **Postgres's format:** 4 bytes for each key and value and alignment make small documents larger than their text. It stores lengths with an end only now and then, so finding a value adds up to 32 numbers.
+- **The table after the values:** it could be written in one go, but the reader would start at the end, and then go back.
+- **Keys in the order they came, with a sorted list beside them:** larger, and Postgres shows keys sorted anyway.
+- **Each value beside its key:** a search would pull in the values' pages.
+- **A dictionary of keys for each table:** much smaller, but a value would mean nothing by itself, and tables would need upkeep. It can still be added in front of this, or as version 2.
+- **A tree of objects in memory while parsing:** many small allocations. See below for what we do.
+- **`std.json`:** it stops at 128 levels, lets half of a surrogate pair through, and its errors aren't Postgres's. We only use its fast search for the next quote or backslash.
+
+## Reading in parts
+
+`Finder` (one path), `Walk` (every entry), `Printer` (text) and `Containment` (`@>`) get a `Part`, some bytes of the value. When it doesn't have what they need, they fail with `Need { from, to }`. Fetch that, or more, and call again: **they keep their place** and never start over. `Printer` also stops after a given amount of text and `Containment` after a given amount of work, so that a long one can be cancelled. `Walk` keeps up to 1 KB of each table, so it doesn't jump between a table and its values for every entry.
+
+For bytes that are all there, use `find`, `to_text`, `contains` and the others. Comparing, hashing and the operators that change a value need all of it.
+
+## Making a value
+
+The table comes before the values and its width depends on their size, so a value can't be written front to back in one go. The parser goes through the text once and makes a flat list of 8-byte words, one for each value and two for each key, that point into the text. Then all sizes are known, and the bytes are written once, in order. Operators like `||` do the same with words that point into the old value, so what doesn't change is copied as one piece.
+
+**Memory:** everything that is allocated to read a text adds up to at most 24 times its size, and 1.5 MB for the nesting. That's the worst we found, objects with two tiny fields; plain numbers take 18 and long strings under 3. What's in use at one time is less. The stored value takes at most 3 times the text (`0,` becomes 5 bytes in a very large array). Only printing can grow more, as in Postgres: `1e131071` has 131,072 digits, and `jsonb_pretty` indents. `Printer` gives such text in pieces.
+
+## Damaged bytes
+
+Readers check every place before they use it, and a value inside another is always smaller, so damaged bytes give an error (XX001) or a wrong document, never a trap or endless work. Page checksums are what finds damage. `check` proves that a value is exactly what we would have written.
+
+## Limits and differences from Postgres
+
+- Text may be nested 16,000 deep. Stock stops at about 14,490 with its default stack, and at 8,148 for `@>`. Stored values can be nested 100,000 deep.
+- A string, array or object takes at most 268,435,455 bytes, as in Postgres. We count the table too, and ours has other sizes, so the exact spot differs.
+- The errors for too much nesting and too long a text have other details, as those talk about Postgres's stack and buffers.
+- Strings compare by bytes, as in stock with the `C` collation.
+- `json` keeps stock's oddities: with equal keys the last one counts, but a path can still go through an earlier one, and a place counted from an array's end is worked out once, from the first array at that level that is long enough. `'{"x":[1,2,3],"a":[4,5]}'::json #> '{a,-1}'` is null there and here. `jsonb` has none of that.
+- `jsonpath` isn't there yet.
