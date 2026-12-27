@@ -512,7 +512,7 @@ def modes(options):
     for d in options or []:
         v = constant(d["arg"])
         if d["defname"] == "transaction_isolation":
-            seen[0] = ":" + v.strip('"').replace(" ", "-")
+            seen[0] = ":" + re.sub(r"(\s|\\n)+", "-", v.strip('"'))
         elif d["defname"] == "transaction_read_only":
             seen[1] = ":read-only" if v == "1" else ":read-write"
         else:
