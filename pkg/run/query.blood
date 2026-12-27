@@ -33,10 +33,12 @@ pub struct Query {
     order: store.Order
     limit: Option<expr.Program>
     offset: Option<expr.Program>
+    /// For the INSERT that it's the source of.
+    returned: Option<Returned>
 }
 
 fn Query.empty() -> Query {
-    Query { outputs: [], params: [], warnings: [], source: .Nothing, pins: [], filter: .None, totals: .None, having: .None, values: [], sort: [], order: .Up, limit: .None, offset: .None }
+    Query { outputs: [], params: [], warnings: [], source: .Nothing, pins: [], filter: .None, totals: .None, having: .None, values: [], sort: [], order: .Up, limit: .None, offset: .None, returned: .None }
 }
 
 /// What a statement is checked with.
@@ -91,11 +93,17 @@ fn plan_query(ast: sql.Ast, id: sql.Id<sql.Select>, shape: Option<Shape>, set: S
     let from = table_of(ast, id)?
     let scope = expr.Scope {}
     if from is .Some(f) && shape is .Some(t) { scope.tables.push(named(ast, f, t)?) }
-    if into is .Some(x) { scope.tables.push(x.table.clone()) }
+    if into is .Some(x) {
+        scope.tables.push(x.table.clone())
+        scope.returning = x.sees.clone()
+    }
     let b = expr.Binder.new(ast, scope, set.params, set.env)
     let c = check_query(mut b, ast, id, scope, into)?
+    let returned: Option<Targets> = if into is .Some(x) { check_returning(mut b, ast, scope, x.returning)? } else { .None }
     let warnings = b.warnings.clone()
-    let q = c.compile((move b).finish()?, shape)?
+    let t = (move b).finish()?
+    let q = c.compile(t, shape)?
+    q.returned = compile_returning(t, scope, returned)?
     q.warnings = warnings
     q
 }
@@ -111,19 +119,33 @@ priv struct Checked {
     offset: Option<expr.Bound>
 }
 
-priv fn check_query(mut b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.Select>, scope: expr.Scope, into: Option<Into>) -> Checked fails { expr.Error } {
-    let s = ast.select(id)
-    let .Query { targets, filter, having, .. } = s.body else { fail unsupported("this query", 0) }
-    let (names, values) = (Vec.new<str>(), Vec.new<expr.Bound>())
+/// The outputs of a SELECT or RETURNING.
+struct Targets { names: Vec<str>, values: Vec<expr.Bound> }
+
+fn Targets.outputs(t: Targets) -> Vec<Output> {
+    let out: Vec<Output> = []
+    for i in 0..t.values.len() { out.push(Output { name: t.names[i].clone(), of: t.values[i].of ?? .Text, typmod: t.values[i].typmod }) }
+    out
+}
+
+fn check_targets(mut b: expr.Binder, ast: sql.Ast, scope: expr.Scope, targets: sql.List<sql.Target>, part: expr.Part) -> Targets fails { expr.Error } {
+    let out = Targets { names: [], values: [] }
     for i in 0..targets.len {
         let t = ast.target(ast.item(targets, i))
         if ast.expr(t.expr) is .Column { names: path, star: true } {
-            add_star(mut b, ast, scope, path, ast.node(t.expr).at, mut names, mut values)?
+            add_star(mut b, ast, scope, part, path, ast.node(t.expr).at, mut out)?
             continue
         }
-        values.push(b.value(t.expr, .Target)?)
-        names.push(if t.name is .Some(n) { ast.text(n).to_owned() } else { output_name(ast, t.expr) })
+        out.values.push(b.value(t.expr, part)?)
+        out.names.push(if t.name is .Some(n) { ast.text(n).to_owned() } else { output_name(ast, t.expr) })
     }
+    out
+}
+
+priv fn check_query(mut b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.Select>, scope: expr.Scope, into: Option<Into>) -> Checked fails { expr.Error } {
+    let s = ast.select(id)
+    let .Query { targets, filter, having, .. } = s.body else { fail unsupported("this query", 0) }
+    let Targets { names, values } = check_targets(mut b, ast, scope, targets, .Target)?
     let c = Checked { outputs: [], values: [], filter: .None, having: .None, sort: [], limit: .None, offset: .None }
     if filter is .Some(f) { c.filter = .Some(b.condition(f, .Where)?) }
     if having is .Some(h) { c.having = .Some(b.condition(h, .Having)?) }
@@ -142,7 +164,7 @@ priv fn check_query(mut b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.Select>, sc
         b.check_grouping(all)?
     }
     if into is .Some(x) { c.fit_into(mut b, ast, x)? }
-    for i in 0..c.values.len() { c.outputs.push(Output { name: names[i].clone(), of: c.values[i].of ?? .Text, typmod: c.values[i].typmod }) }
+    c.outputs = Targets { names, values: c.values.clone() }.outputs()
     c
 }
 
@@ -154,17 +176,16 @@ priv fn Checked.fit_into(mut c: Checked, mut b: expr.Binder, ast: sql.Ast, into:
 }
 
 /// `*` and `t.*`
-priv fn add_star(mut b: expr.Binder, ast: sql.Ast, scope: expr.Scope, path: sql.Names, at: u32, mut names: Vec<str>, mut values: Vec<expr.Bound>) fails { expr.Error } {
-    let tables: [expr.Table] = scope.tables
-    let which: u64 = 0
+priv fn add_star(mut b: expr.Binder, ast: sql.Ast, scope: expr.Scope, part: expr.Part, path: sql.Names, at: u32, mut out: Targets) fails { expr.Error } {
+    let which: u64 = if part is .Returning { scope.tables.len() } else { 0 }
     if path.len == 0 {
-        if tables.is_empty() || tables[0].hidden { fail refused_at("42601", "SELECT * with no tables specified is not valid", ast.position(at)) }
+        if which == scope.tables.len() + scope.returning.len() || scope.table(which).hidden { fail refused_at("42601", "SELECT * with no tables specified is not valid", ast.position(at)) }
     } else {
-        which = expr.table_named(scope, if path.len > 1 { ast.name(path, path.len - 2).to_owned() } else { "" }, ast.name(path, path.len - 1).to_owned(), ast.position(at))?
+        which = expr.table_named(scope, part, if path.len > 1 { ast.name(path, path.len - 2).to_owned() } else { "" }, ast.name(path, path.len - 1).to_owned(), ast.position(at))?
     }
-    for i in 0..tables[which].columns.len() {
-        values.push(b.column(expr.Place { table: which.to_u32(), column: i.to_u32() }, at))
-        names.push(tables[which].columns[i].name.clone())
+    for i in 0..scope.table(which).columns.len() {
+        out.values.push(b.column(expr.Place { table: which.to_u32(), column: i.to_u32() }, at))
+        out.names.push(scope.table(which).columns[i].name.clone())
     }
 }
 
@@ -293,6 +314,7 @@ priv fn plan_values(ast: sql.Ast, id: sql.Id<sql.Select>, rows: sql.List<sql.Row
     let outside = expr.Scope { tables: [expr.Table { schema: "", name: "*VALUES*", columns: columns.clone() }] }
     let params: Vec<Option<types.Type>> = []
     for p in t.params { params.push(.Some(p)) }
+    if into is .Some(x) { outside.returning = x.sees.clone() }
     let after = expr.Binder.new(ast, outside, if params.is_empty() { set.params.clone() } else { expr.Params.of(params) }, set.env)
     let c = Checked { outputs: [], values: [], filter: .None, having: .None, sort: [], limit: .None, offset: .None }
     let names: Vec<str> = []
@@ -307,6 +329,7 @@ priv fn plan_values(ast: sql.Ast, id: sql.Id<sql.Select>, rows: sql.List<sql.Row
     if s.offset is .Some(o) { c.offset = .Some(after.row_count(o, .Offset)?) }
     if s.limit is .Some(l) { c.limit = .Some(after.row_count(l, .Limit)?) }
     if into is .Some(x) { c.fit_into(mut after, ast, x)? }
+    let returned: Option<Targets> = if into is .Some(x) { check_returning(mut after, ast, outside, x.returning)? } else { .None }
     let tree = (move after).finish()?
     for l in lists {
         let row: Vec<expr.Program> = []
@@ -314,6 +337,7 @@ priv fn plan_values(ast: sql.Ast, id: sql.Id<sql.Select>, rows: sql.List<sql.Row
         programs.push(row)
     }
     let q = c.compile(tree, .None)?
+    q.returned = compile_returning(tree, outside, returned)?
     q.source = .Lists { rows: programs }
     if into is .None { q.values = [] }
     q.warnings = warnings

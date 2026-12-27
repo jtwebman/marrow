@@ -17,9 +17,30 @@ pub struct Table {
     pub columns: Vec<Column>
     /// Its columns can't be used here, but errors tell about them: the table of an INSERT, in its VALUES.
     pub hidden: bool = false
+    /// Its columns must be named with it: `old` and `new` in RETURNING.
+    pub qualified: bool = false
 }
 
-pub struct Scope { pub tables: Vec<Table> = [] }
+pub struct Scope {
+    pub tables: Vec<Table> = []
+    /// What RETURNING sees instead. Their places come after those of `tables`.
+    pub returning: Vec<Table> = []
+}
+
+/// The tables that a part of a statement sees, and the place of the first.
+@derive(Copy)
+struct Seen { tables: [Table], first: u64 }
+
+fn Scope.seen(s: Scope, part: Part) -> Seen from { s } {
+    if part is .Returning { Seen { tables: s.returning, first: s.tables.len() } } else { Seen { tables: s.tables, first: 0 } }
+}
+
+/// The table at a place.
+pub fn Scope.table(s: Scope, at: u64) -> view Table {
+    let query: [Table] = s.tables
+    let returning: [Table] = s.returning
+    if at < query.len() { query[at] } else { returning[at - query.len()] }
+}
 
 /// A column: its table's place in the scope, and its own in the table.
 @derive(Copy, Eq, Show)
@@ -28,37 +49,37 @@ pub struct Place { pub table: u32, pub column: u32 }
 priv fn table_name(t: Table) -> str { if t.alias is .Some(a) { a.clone() } else { t.name.clone() } }
 
 priv fn column_at(s: Scope, p: Place) -> view Column {
-    let tables: [Table] = s.tables
-    let columns: [Column] = tables[p.table].columns
+    let columns: [Column] = s.table(p.table.to_u64()).columns
     columns[p.column]
 }
 
 /// Finds an unqualified name among every table's columns.
-priv fn find_column(s: Scope, name: str) -> Option<Place> fails { Error } {
+priv fn find_column(s: Seen, name: str) -> Option<Place> fails { Error } {
     let found: Option<Place> = .None
     for i in 0..s.tables.len() {
-        if s.tables[i].hidden { continue }
+        if s.tables[i].hidden || s.tables[i].qualified { continue }
         if column_named(s.tables[i], name)? is .Some(column) {
             if found is .Some(_) { fail ambiguous(name) }
-            found = .Some(Place { table: i.to_u32(), column })
+            found = .Some(Place { table: (s.first + i).to_u32(), column })
         }
     }
     found
 }
 
 /// The table a name before a dot means. `schema` is "" when there's none, and an alias has no schema.
-priv fn find_table(s: Scope, schema: str, name: str) -> Option<u64> {
+priv fn find_table(s: Seen, schema: str, name: str) -> Option<u64> {
     for i in 0..s.tables.len() {
         let t = s.tables[i]
         if t.hidden { continue }
         let same = if schema.is_empty() { table_name(t) == name } else { t.alias.is_none() && t.name == name && t.schema == schema }
-        if same { return .Some(i) }
+        if same { return .Some(s.first + i) }
     }
     .None
 }
 
 /// The table that `t.*` means. `position` goes into the error.
-pub fn table_named(s: Scope, schema: str, name: str, position: u32) -> u64 fails { Error } {
+pub fn table_named(scope: Scope, part: Part, schema: str, name: str, position: u32) -> u64 fails { Error } {
+    let s = scope.seen(part)
     find_table(s, schema, name) ?? fail Error { position, ..no_table(s, schema, name) }
 }
 
@@ -87,8 +108,9 @@ priv const MOST_EDITS: u64 = 3
 priv fn wrong_table(name: str) -> Error { broken("42P01", "invalid reference to FROM-clause entry for table \"$name\"", 0) }
 
 /// The error for a table that isn't there, with the alias it goes by if that's the reason.
-priv fn no_table(s: Scope, schema: str, name: str) -> Error {
+priv fn no_table(s: Seen, schema: str, name: str) -> Error {
     for t in s.tables {
+        if t.qualified { continue }
         let same_name = table_name(t) == name
         if !same_name && !(t.name == name && (schema.is_empty() || t.schema == schema)) { continue }
         if !same_name && !t.hidden {
@@ -100,13 +122,14 @@ priv fn no_table(s: Scope, schema: str, name: str) -> Error {
 }
 
 /// The error for a column that isn't there, with Postgres's guess at what was meant.
-priv fn no_column(s: Scope, table: Option<str>, name: str) -> Error {
+priv fn no_column(s: Seen, table: Option<str>, name: str) -> Error {
     let shown = if table is .Some(t) { "$t.$name" } else { "\"$name\"" }
     let e = broken("42703", "column $shown does not exist", 0)
     let near = Near { distance: MOST_EDITS + 1 }
     let exact: Vec<u64> = []
     for i in 0..s.tables.len() {
         let t = s.tables[i]
+        if t.qualified { continue }
         let far = if table is .Some(want) { edits(want, table_name(t), MOST_EDITS + 1) } else { 0 }
         for c in 0..t.columns.len() {
             if far == 0 && t.columns[c].name == name { exact.push(i) }
@@ -121,13 +144,15 @@ priv fn no_column(s: Scope, table: Option<str>, name: str) -> Error {
         return detailed(move e, "There is a column named \"$name\" in table \"${table_name(s.tables[exact[0]])}\", but it cannot be referenced from this part of the query.")
     }
     let .Some(first) = near.first else { return e }
-    let hint = "Perhaps you meant to reference the column \"${qualified_name(s, first)}\""
-    if near.second is .Some(second) { hint.push(" or the column \"${qualified_name(s, second)}\"") }
+    let hint = "Perhaps you meant to reference the column \"${near_name(s, first)}\""
+    if near.second is .Some(second) { hint.push(" or the column \"${near_name(s, second)}\"") }
     hint.push(".")
     hinted(move e, hint)
 }
 
-priv fn qualified_name(s: Scope, p: Place) -> str { "${table_name(s.tables[p.table])}.${column_at(s, p).name}" }
+priv fn near_name(s: Seen, p: Place) -> str { "${table_name(s.tables[p.table])}.${s.tables[p.table].columns[p.column].name}" }
+
+priv fn qualified_name(s: Scope, p: Place) -> str { "${table_name(s.table(p.table.to_u64()))}.${column_at(s, p).name}" }
 
 /// The nearest names so far: one, or two as near as each other. Three or more are no help.
 @derive(Copy)

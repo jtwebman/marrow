@@ -12,6 +12,7 @@ pub struct Insert {
     defaults: Vec<(u32, expr.Program)>
     /// It adds to the table that it reads, so it has to read everything first.
     reads_itself: bool
+    returned: Option<Returned>
 }
 
 /// An UPDATE or DELETE.
@@ -26,6 +27,7 @@ pub struct Edit {
     set: Vec<(u32, expr.Program)>
     /// Rows can get another key, and must not be met again under it.
     moves: bool
+    returned: Option<Returned>
 }
 
 /// A column that a statement names, and where.
@@ -60,6 +62,9 @@ struct Into {
     columns: Vec<Named>
     /// Whether the statement listed them.
     is_named: bool
+    returning: Option<sql.Returning>
+    /// The tables that RETURNING sees.
+    sees: Vec<expr.Table>
 }
 
 /// Refuses a row of values that isn't as long as the list of columns.
@@ -70,10 +75,16 @@ fn check_count(b: expr.Binder, ast: sql.Ast, xs: [expr.Bound], into: Into) fails
 }
 
 fn plan_insert(ast: sql.Ast, i: sql.Insert, target: Shape, source: Option<Shape>, set: Setting) -> Insert fails { expr.Error } {
-    if i.returning.is_some() { fail unsupported("RETURNING", 0) }
-    let into = Into { table: expr.Table { hidden: true, ..target.table.named(.None) }, columns: insert_columns(ast, i, target.table)?, is_named: i.columns.len > 0 }
-    let out = Insert { params: [], warnings: [], target: Target.new(target.table)?, source: Query.empty(), columns: [], defaults: [], reads_itself: false }
+    let into = Into { table: expr.Table { hidden: true, ..target.table.named(.None) }, columns: insert_columns(ast, i, target.table)?, is_named: i.columns.len > 0, returning: i.returning, sees: returning_tables(ast, i.into, target, i.returning)? }
+    let out = Insert { params: [], warnings: [], target: Target.new(target.table)?, source: Query.empty(), columns: [], defaults: [], reads_itself: false, returned: .None }
     let .Some(from) = i.source else {
+        let scope = expr.Scope { returning: into.sees.clone() }
+        let b = expr.Binder.new(ast, scope, set.params, set.env)
+        let returned = check_returning(mut b, ast, scope, i.returning)?
+        out.warnings = b.warnings.clone()
+        let t = (move b).finish()?
+        out.returned = compile_returning(t, scope, returned)?
+        out.params = t.params.clone()
         out.add_defaults()?
         out.source.source = .Lists { rows: [[]] }
         return out.in_one_row()
@@ -86,6 +97,7 @@ fn plan_insert(ast: sql.Ast, i: sql.Insert, target: Shape, source: Option<Shape>
     out.source = plan_query(ast, from, source, set, .Some(into))?
     out.columns.truncate(out.source.values.len())
     out.add_defaults()?
+    out.returned = std.mem.take(mut out.source.returned)
     out.params = out.source.params.clone()
     out.warnings = out.source.warnings.clone()
     out.reads_itself = source is .Some(t) && t.table.id == target.table.id
@@ -121,7 +133,7 @@ priv fn Insert.in_one_row(move i: Insert) -> Insert {
 
 priv fn plan_insert_values(ast: sql.Ast, rows: sql.List<sql.Row>, move out: Insert, into: Into, set: Setting) -> Insert fails { expr.Error } {
     let t = out.target.shape.table
-    let scope = expr.Scope { tables: [into.table.clone()] }
+    let scope = expr.Scope { tables: [into.table.clone()], returning: into.sees.clone() }
     let b = expr.Binder.new(ast, scope, set.params, set.env)
     // `.None` is DEFAULT.
     let lists: Vec<Vec<Option<expr.Bound>>> = []
@@ -141,8 +153,10 @@ priv fn plan_insert_values(ast: sql.Ast, rows: sql.List<sql.Row>, move out: Inse
         for j in 0..list.len() { if list[j] is .Some(x) { list[j] = .Some(b.fit(x, t.columns[into.columns[j].column].named(), .Values)?) } }
         lists.push(list)
     }
+    let returned = check_returning(mut b, ast, scope, into.returning)?
     let warnings = b.warnings.clone()
     let tree = (move b).finish()?
+    out.returned = compile_returning(tree, scope, returned)?
     for j in 0..lists[0].len() { out.columns.push(into.columns[j].column) }
     let programs: Vec<Vec<expr.Program>> = []
     // Postgres works out a single row in the table's order of columns, constants included.
@@ -173,13 +187,13 @@ priv fn check_filter(mut b: expr.Binder, filter: Option<sql.Id<sql.Expr>>) -> Op
 
 fn plan_delete(ast: sql.Ast, d: sql.Delete, target: Shape, set: Setting) -> Edit fails { expr.Error } {
     if d.sources.len > 0 { fail unsupported("USING", ast.position(ast.from(ast.item(d.sources, 0)).at)) }
-    if d.returning.is_some() { fail unsupported("RETURNING", 0) }
-    let scope = expr.Scope { tables: [named(ast, d.table, target)?] }
+    let scope = expr.Scope { tables: [named(ast, d.table, target)?], returning: returning_tables(ast, d.table, target, d.returning)? }
     let b = expr.Binder.new(ast, scope, set.params, set.env)
     let filter = check_filter(mut b, d.filter)?
+    let returned = check_returning(mut b, ast, scope, d.returning)?
     let warnings = b.warnings.clone()
     let t = (move b).finish()?
-    let out = Edit { params: t.params.clone(), warnings, deletes: true, target: Target.new(target.table)?, pins: [], filter: .None, set: [], moves: false }
+    let out = Edit { params: t.params.clone(), warnings, deletes: true, target: Target.new(target.table)?, pins: [], filter: .None, set: [], moves: false, returned: compile_returning(t, scope, returned)? }
     if filter is .Some(f) {
         out.filter = .Some(t.compile(f, .Filter)?)
         out.pins = t.pins(f)?
@@ -215,12 +229,12 @@ priv fn check_sets(mut b: expr.Binder, ast: sql.Ast, assigns: sql.List<sql.Assig
 
 fn plan_update(ast: sql.Ast, u: sql.Update, target: Shape, set: Setting) -> Edit fails { expr.Error } {
     if u.sources.len > 0 { fail unsupported("UPDATE .. FROM", ast.position(ast.from(ast.item(u.sources, 0)).at)) }
-    if u.returning.is_some() { fail unsupported("RETURNING", 0) }
     let table = named(ast, u.table, target)?
     let alias = if table.alias is .Some(a) { a.clone() } else { table.name.clone() }
-    let scope = expr.Scope { tables: [table] }
+    let scope = expr.Scope { tables: [table], returning: returning_tables(ast, u.table, target, u.returning)? }
     let b = expr.Binder.new(ast, scope, set.params, set.env)
     let filter = check_filter(mut b, u.filter)?
+    let returned = check_returning(mut b, ast, scope, u.returning)?
     let sets = check_sets(mut b, ast, u.assigns)?
     let all: Vec<(u32, Option<expr.Bound>)> = []
     for x in sets {
@@ -234,7 +248,7 @@ fn plan_update(ast: sql.Ast, u: sql.Update, target: Shape, set: Setting) -> Edit
     }
     let warnings = b.warnings.clone()
     let t = (move b).finish()?
-    let out = Edit { params: t.params.clone(), warnings, deletes: false, target: Target.new(target.table)?, pins: [], filter: .None, set: [], moves: false }
+    let out = Edit { params: t.params.clone(), warnings, deletes: false, target: Target.new(target.table)?, pins: [], filter: .None, set: [], moves: false, returned: compile_returning(t, scope, returned)? }
     all.sort_by { x, y => x.0.cmp(y.0) }
     for i in 0..all.len() {
         let (column, value) = all[i]

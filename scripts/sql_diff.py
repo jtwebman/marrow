@@ -26,13 +26,23 @@ def unesc(s):
     return TEXT.join(types_diff.unesc(x) for x in s.split("\\L"))
 
 
+RETURNING = [
+    ["create table t (a int primary key, b int default 7, c text not null default 'd')", "insert into t values (1) returning a", "insert into t values (2, 3), (3, null) returning *", "insert into t values (4) returning *, a + 1 as x, b x, 'y', null, old.a, new.a, old.*, t.*", "insert into t default values returning a", "insert into t (a) select a + 10 from t returning a, b, c || a", "insert into t default values returning nope", "insert into t values (1/0) returning nope",
+     "insert into t as x values (20) returning x.a", "insert into t as x values (21) returning t.a", "insert into t values (22) returning count(*)", "insert into t values (23) returning nope", "insert into t values (24) returning 1/(a - 24)", "insert into t values (25) returning with (old as o, new as n) o.a, n.a", "insert into t values (26) returning with (old as o) old.a", "insert into t values (27) returning with (old as t) t.a", "insert into t values (28) returning with (old as o, new as o) o.a",
+     "update t set b = b + 1 where a < 3 returning a, b, old.b, new.b, new.b - old.b as more", "update t set a = a + 100 where a = 1 returning old.*, new.*", "update t set a = a + 100 where a = 101 returning *", "update t set b = 0 where a = 999 returning *", "update t set nope = 1 returning nope2", "update t set nope = 1 where nope3 returning nope2", "update t old set b = 5 where a = 2 returning old.b, new.b", "update t old set b = 6 where a = 2 returning old.*",
+     "update t set b = 1 where a = 2 returning sum(b)", "update t x set b = 1 where a = 2 returning t.b", "update t set c = null where a = 2 returning c", "delete from t where a = 2 returning *, old.a, new.a, new.c is null, old.b is null", "delete from t x where x.a = 3 returning x.*, x.a * 2", "delete from t where a = 999 returning a", "delete from t where nope returning nope2", "delete from t returning 1/0", "delete from t where a > 200 returning a::text || 'x' as \"A b\"",
+     "select * from t order by a", "delete from t where a = 4 returning public.t.a", "insert into t values (50) returning pg_typeof(a)", "insert into t values (51) returning *, old", "select old.a from t", "update t set b = old.b returning b", "update t set b = 1 where old.b = 1", "insert into t values (60) returning (a)", "insert into t values (61) returning a a, a as \"b\""],
+    ["create table t ()", "insert into t default values returning *", "insert into t default values returning 1", "insert into t default values returning 1, *"],
+    ["create table t (a int primary key, b text, c text)", "insert into t values (1, %s, 'x') returning a, b, c" % LONG, "update t set c = b || 'y' where a = 1 returning old.c, b = new.b, c", "update t set b = 'short' where a = 1 returning old.b, new.b, c", "update t set a = 2 where a = 1 returning old.c, new.c, old.a, a", "delete from t returning b, old.c, new.c", "begin", "insert into t values (1, %s, %s) returning a" % (LONG, LONG), "@2 insert into t values (1, 'x', 'y') returning *", "rollback", "begin", "update t set b = b || '!' returning b", "@2 update t set b = b || '?' where a = 1 returning old.b, new.b", "@3 delete from t where a = 1 returning *", "commit"],
+]
+
 # Each script starts in a database with nothing but the schema public.
 CHOSEN = [
     # INSERT's columns and values
     ["create table t (a int, b text default 'd', c int not null default 7)", "insert into t values (1), (2, 'x')", "insert into t values (1), (2)", "insert into t (c, a) values (1, 2), (3, default)", "insert into t values (1, 2, 3, 4)", "insert into t (a, b) values (1)",
      "insert into t (a, a) values (1, 2)", "insert into t (a, nope) values (1, 2)", "insert into t (a, nope) select * from missing", "insert into t (b) select a from t order by a limit 1", "insert into t default values", "insert into t values (default, default, default)",
      "insert into t (a) values (b)", "insert into t (a) select b", "insert into t values ('x')", "insert into t values (true)", "insert into t values (1.5, 5, '3')", "insert into t (c) values (null)", "insert into t (a, b) select 1, 2, 3", "insert into t (a, b) select 1",
-     "insert into t (a) values (1) returning a", "insert into missing values (1)", "insert into t values (1, 'a', 2), (2, default, default), (1 + 1, null, 3)", "select * from t order by 1, 2, 3"],
+     "insert into missing values (1)", "insert into t values (1, 'a', 2), (2, default, default), (1 + 1, null, 3)", "select * from t order by 1, 2, 3"],
     ["create table t (a int, b int)", "insert into t values (1, 1/0)", "insert into t values (1/0, 'x'::text::int)", "insert into t (b, a) values (1/0, 'x'::text::int)", "insert into t (b, a) values (1, 2), (1/0, 'x'::text::int)", "insert into t select 1, 2 where false", "insert into t values (1, 2) limit 0", "insert into t values (3, 4), (1, 2) order by 2 limit 1",
      "insert into t values ('3', '4'), ('1', '2') order by 1", "insert into t select '1', '2' order by 1", "insert into t select 1.6, 2.4", "select * from t order by 1, 2"],
     # keys
@@ -53,7 +63,7 @@ CHOSEN = [
     ["create table t (a int primary key, b text)", "insert into t values (1, %s), (2, 'short')" % LONG, "update t set a = 3 where a = 1", "update t set b = b || 'y' where a = 3", "select a, b = %s, b from t order by a" % LONG, "update t set b = 'small' where a = 3", "select * from t order by a", "insert into t select a + 10, %s from t" % LONG, "delete from t where b = %s" % LONG, "select a, b = %s, b from t order by a" % LONG],
     ["create table t (a int, b text, c text, d text)", "insert into t values (1, %s, %s, %s)" % (LONG, LONG, LONG), "insert into t select * from t", "insert into t select * from t", "update t set a = 2, c = null", "select * from t", "select count(*), min(b), max(d) from t", "select count(*) from t where b = d and c is null"],
     # DELETE
-    ["create table t (a int primary key, b int)", "insert into t values (1, 1), (2, 2), (3, 3)", "delete from t x where t.a = 1", "delete from t as x where x.a = 1", "delete from t where nope = 1", "delete from t where a = 2 returning a", "delete from t where a", "delete from t", "select * from t"],
+    ["create table t (a int primary key, b int)", "insert into t values (1, 1), (2, 2), (3, 3)", "delete from t x where t.a = 1", "delete from t as x where x.a = 1", "delete from t where nope = 1", "delete from t where a", "delete from t", "select * from t"],
     # SELECT
     ["create table t (a int primary key, b int, c text)", "insert into t values (1, 3, 'x'), (2, 2, 'y'), (3, 1, null)", "select * from t order by b", "select *, * from t order by a", "select t.*, a from t order by a", "select x.* from t", "select x.* from t x order by 1", "select x.a, t.a from t x", "select * from t x (p, q) order by q", "select * from t x (p, q, r, s)", "select a as b, b as a from t order by a",
      "select a as x, b as x from t order by x", "select a as x, a as x from t order by x", "select a, b from t order by 3", "select a, b from t order by 0", "select a from t order by -1", "select a from t order by 'x'", "select a from t order by 1.5", "select a from t order by null", "select a from t order by a + 0 desc", "select c from t order by c", "select c from t order by c desc", "select c from t order by c nulls first", "select c from t order by c desc nulls last",
@@ -175,6 +185,16 @@ def where(r, table, chance=0.7):
     return " where " + condition(r, table) if r.random() < chance else ""
 
 
+def returning(r, table, chance=0.25):
+    if r.random() > chance:
+        return ""
+    parts = []
+    for _ in range(r.randint(1, 3)):
+        n, t = r.choice(table.columns)
+        parts.append(r.choice([n, "*", "old." + n, "new." + n, "old." + n, value(r, t, table), "%s.%s" % (table.name, n), "new.%s is null" % n, "old.%s is null" % n]))
+    return " returning " + ", ".join(parts)
+
+
 def insert(r, tables):
     table = r.choice(tables)
     names = [n for n, _ in table.columns]
@@ -187,15 +207,15 @@ def insert(r, tables):
         return "insert into %s default values" % table.name
     if k < 0.75:
         rows = [", ".join("default" if r.random() < 0.05 else literal(r, types[n]) for n in names) for _ in range(r.choice([1, 1, 2, 3, 8]))]
-        return into + "values " + ", ".join("(%s)" % x for x in rows)
+        return into + "values " + ", ".join("(%s)" % x for x in rows) + returning(r, table)
     source = r.choice(tables)
-    return into + "select %s from %s%s" % (", ".join(value(r, types[n], source) for n in names), source.name, where(r, source))
+    return into + "select %s from %s%s" % (", ".join(value(r, types[n], source) for n in names), source.name, where(r, source)) + returning(r, table)
 
 
 def update(r, tables):
     table = r.choice(tables)
     some = r.sample(table.columns, r.randint(1, min(2, len(table.columns))))
-    return "update %s set %s%s" % (table.name, ", ".join("%s = %s" % (n, "default" if r.random() < 0.05 else value(r, t, table)) for n, t in some), where(r, table, 0.85))
+    return "update %s set %s%s" % (table.name, ", ".join("%s = %s" % (n, "default" if r.random() < 0.05 else value(r, t, table)) for n, t in some), where(r, table, 0.85)) + returning(r, table)
 
 
 def select(r, tables):
@@ -232,7 +252,7 @@ def random_script(r):
             out.append(update(r, tables))
         elif k < 0.6:
             t = r.choice(tables)
-            out.append("delete from %s%s" % (t.name, where(r, t, 0.93)))
+            out.append("delete from %s%s" % (t.name, where(r, t, 0.93)) + returning(r, t))
         elif k < 0.85:
             out.append(select(r, tables))
         else:
@@ -281,6 +301,8 @@ def crowd_script(r):
             s = r.choice(["savepoint x", "savepoint x", "rollback to x", "rollback to x", "release x"])
         else:
             s = crowd_statement(r, r.choice(tables))
+            if not s.startswith("select") and r.random() < 0.3:
+                s += r.choice([" returning *", " returning a, old.b, new.b", " returning old.*, new.c"])
         out.append("@%d %s" % (r.randint(1, 3), s))
     # Whoever still waits is let go one by one.
     out += ["@%d commit" % i for i in (1, 2, 3, 1, 2, 3)]
@@ -295,7 +317,7 @@ CROWDS = [
     + ["update t set a = a + 1000", "select count(*), min(a), max(a), sum(b) from t", "update t set b = b - 1000, c = c || a where a > 1100", "select count(*), min(b), max(c) from t", "delete from t where b < -1200", "select count(*), min(b) from t", "insert into t select a - 1000, b + 5000 from t where a < 1101", "select * from t where a > 90 and a < 1010 order by a desc", "update t set a = a + 1", "delete from t", "select count(*) from t"],
     ["create table t /* big */ (a int)", "insert into t values (1), (2), (3)"] + ["insert into t select a + 3 from t"] * 7 + ["select count(*), sum(a) from t", "update t set a = a + 1", "select count(*), sum(a) from t"],
     # waiting halfway through a row's index entries
-    ["create table t (a int primary key, b int unique, c int unique)", "insert into t values (1, 1, 1), (2, 2, 2)", "begin", "insert into t values (3, 3, 3)", "@2 insert into t values (4, 4, 3)", "rollback", "begin", "insert into t values (5, 5, 5)", "@2 update t set b = 9, c = 5 where a = 1", "@3 update t set a = 7, b = 8, c = 5 where a = 2", "rollback", "begin", "insert into t values (6, 6, 6)", "@2 insert into t values (8, 7, 6)", "@3 update t set b = 30, c = 6 where a = 7", "commit", "select * from t order by a"],
+    ["create table t (a int primary key, b int unique, c int unique)", "insert into t values (1, 1, 1), (2, 2, 2)", "begin", "insert into t values (3, 3, 3)", "@2 insert into t values (4, 4, 3)", "rollback", "begin", "insert into t values (5, 5, 5)", "@2 update t set b = 9, c = 5 where a = 1", "rollback", "begin", "insert into t values (6, 6, 6)", "@3 update t set a = 7, b = 8, c = 6 where a = 2", "rollback", "begin", "insert into t values (6, 6, 6)", "@2 insert into t values (8, 7, 6)", "commit", "begin", "insert into t values (9, 90, 90)", "@3 update t set b = 30, c = 90 where a = 7", "commit", "select * from t order by a"],
     # values that take many pages, together more than the little memory of one of the tests
     ["create table t /* big */ (a int primary key, b text, c text)", "insert into t values (1, %s, 'x')" % LONG] + ["update t set b = b || b"] * 5
     + ["update t set c = b", "select a, b = c, b > c || 'x', b < c || 'x' from t", "insert into t select a + 1, c, b || 'x' from t", "select a, b = c, c > b, c = b || 'x' from t order by a", "select count(*), count(b || c) from t where b <> c", "update t set a = a + 5, b = 'short'", "select a, b, c > %s, c < 'm' from t order by a" % LONG, "delete from t where c = b", "delete from t where c <> b", "select * from t"],
@@ -314,7 +336,7 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    return CHOSEN + CROWDS + [crowd_script(r) if r.random() < 0.4 else random_script(r) for _ in range(count)]
+    return CHOSEN + RETURNING + CROWDS + [crowd_script(r) if r.random() < 0.4 else random_script(r) for _ in range(count)]
 
 
 class Client:
@@ -482,6 +504,9 @@ def allowed(statement, a, b):
         return "a key that was given up after the snapshot"
     if b == "waits" and a.startswith("err\t40001"):
         return "waits before it's refused"
+    won = [sorted(re.findall(r"\t@\d\t(ok|err\t\d+)", x)) for x in (a, b)]
+    if won[0] == won[1] and len(won[0]) > 1:
+        return "either of two that waited may go first"
     if re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", a) == re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", b):
         return "a row that was put back is still the same row"
     return "goes by the order of rows" if goes_by_order(statement, a, b) else ""
