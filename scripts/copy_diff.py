@@ -40,18 +40,15 @@ class Side:
             raise EOFError("the server hung up")
         return kind, self.file.read(struct.unpack("!i", self.file.read(4))[0] - 4)
 
-    def ask(self, sql, pieces, end, extended, eager):
+    def ask(self, sql, pieces, end, extended, eager, most=0):
         """Runs one query, and says all that was answered. `pieces` are sent once data is asked for, or at once."""
         if extended:
-            sent = message("P", b"\0" + z(sql) + b"\0\0") + message("B", b"\0\0\0\0\0\0\0\0") + message("D", b"P\0") + message("E", b"\0\0\0\0\0")
+            sent = message("P", b"\0" + z(sql) + b"\0\0") + message("B", b"\0\0\0\0\0\0\0\0") + message("D", b"P\0") + message("E", struct.pack("!bi", 0, most))
         else:
             sent = message("Q", z(sql))
         data = b"".join(message("d", p) for p in pieces) + end
         if extended:
             data += message("S")
-        elif eager:
-            # Were it no COPY after all, this would be ignored.
-            pass
         self.sock.sendall(sent + (data if eager else message("H") if extended else b""))
         said = []
         has_sent = eager
@@ -119,8 +116,8 @@ def allowed(sql, a, b):
     return None
 
 
-def compare(sides, sql, pieces, end=DONE, extended=False, eager=False, counts=None):
-    got = [s.ask(sql, pieces, end, extended, eager) for s in sides]
+def compare(sides, sql, pieces, end=DONE, extended=False, eager=False, counts=None, most=0):
+    got = [s.ask(sql, pieces, end, extended, eager, most) for s in sides]
     why = allowed(sql, *got)
     counts[why if why else "DIFFERENT"] += 1
     if not why:
@@ -332,13 +329,13 @@ def run_random(seed, count, sides, counts):
                     name, kind, _ = r.choice(t.columns)
                     filter_ = " where " + r.choice(['"%s" is not null', '"%s" is null', '"%s" = \'1\'', 'r."%s" > \'1\'', '"%s"']) % name
                 end = message("f", b"changed my mind\0") if r.random() < 0.05 else DONE
-                compare(sides, "copy r%s from stdin%s%s" % (listed, options, filter_), cut(r, data), end, extended, eager, counts)
+                compare(sides, "copy r%s from stdin%s%s" % (listed, options, filter_), cut(r, data), end, extended, eager, counts, r.choice([0, 0, 1]))
             else:
                 options, _ = some_options(r, t, False)
                 what = "r" + listed
                 if r.random() < 0.3:
                     what = r.choice(["(select * from r)", "(select 1 as x, null as y, 'q' as z)", "(values (1, 'a'), (2, null))", "(delete from r returning *)", "(select count(*) from r)", "(select 1 / 0)"])
-                compare(sides, "copy %s to stdout%s" % (what, options), [], b"", extended, False, counts)
+                compare(sides, "copy %s to stdout%s" % (what, options), [], b"", extended, False, counts, r.choice([0, 0, 1, 2]))
         if in_block:
             compare(sides, r.choice(["commit", "commit", "rollback"]), [], counts=counts)
         compare(sides, "copy r to stdout", [], counts=counts)
