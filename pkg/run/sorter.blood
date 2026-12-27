@@ -17,7 +17,16 @@ priv enum Chore {
     Join
 }
 
+priv struct Held { key: Vec<u8>, row: Vec<types.Value> }
+
 struct Sorter {
+    /// The first rows, as they are: a few aren't worth packing. They have the memory of a small chunk, which they move to
+    /// once there are more.
+    few: Vec<Held>
+    few_bytes: u64
+    is_small: bool
+    /// Which of them is the current row, counted from 1.
+    turn: u64
     /// How many rows are wanted, if that's known.
     most: Option<u64>
     /// Once that many are known that come before it, a row with a key like this or higher is of no use.
@@ -45,12 +54,14 @@ struct Sorter {
 
 /// Below this, dropping the rows that can't be among the first ones isn't worth it.
 priv const FEW: u64 = 64
+/// How many rows stay as they are.
+priv const VERY_FEW: u64 = 32
 /// How many records to move in memory before others have a turn.
 priv const A_LOT: u64 = 4096
 
 fn Sorter.new(most: Option<u64>) -> Sorter {
     Sorter {
-        most, cut: .None, chunks: [], rows: 0, chore: .None, pile: Pile.new(0), thin: [], thin_rows: 0, is_tight: false
+        few: [], few_bytes: 0, is_small: true, turn: 0, most, cut: .None, chunks: [], rows: 0, chore: .None, pile: Pile.new(0), thin: [], thin_rows: 0, is_tight: false
         recorder: Recorder.idle(), is_due: false, tapes: [], weave: Weave.idle(), place: 0, is_ready: false
     }
 }
@@ -58,16 +69,44 @@ fn Sorter.new(most: Option<u64>) -> Sorter {
 /// Whether a row with this key could still be wanted.
 fn Sorter.wants(x: Sorter, key: [u8]) -> bool { !(x.cut is .Some(cut) && !(std.bytes.cmp(key, cut) is .Less)) }
 
-fn Sorter.add(mut x: Sorter, s: store.Store, mut p: Purse, key: [u8], row: [types.Value]) fails { store.Stop, expr.Error } {
+/// Adds a row, and may take its contents.
+fn Sorter.add(mut x: Sorter, s: store.Store, mut p: Purse, mut key: Vec<u8>, mut row: Vec<types.Value>) fails { store.Stop, expr.Error } {
     x.go_on(s, mut p)?
     if !x.wants(key) { return }
     let size = size_of(key, row)?
+    if x.is_small {
+        if x.keeps(s, mut p, size) {
+            x.few.push(Held { key: std.mem.take(mut key), row: std.mem.take(mut row) })
+            return
+        }
+        x.pack_few(s)?
+    }
     x.make_room(s, mut p, size.all())?
     // Making room may have shown that it isn't.
     if !x.wants(key) { return }
     let last = x.chunks.len() - 1
     x.chunks[last].add(size, key, row)
     x.rows += 1
+}
+
+/// Whether a row can stay as it is.
+priv fn Sorter.keeps(mut x: Sorter, s: store.Store, mut p: Purse, size: Size) -> bool {
+    let least = s.temp_block() / 4
+    if x.few_bytes + size.all() > least || x.few.len() == VERY_FEW { return false }
+    if x.few.is_empty() && !p.take(s, chunk_cost(least), 0) { return false }
+    x.few_bytes += size.all()
+    true
+}
+
+/// Moves the first rows to a chunk. They fit, and have its memory already.
+priv fn Sorter.pack_few(mut x: Sorter, s: store.Store) fails { expr.Error } {
+    x.is_small = false
+    if x.few.is_empty() { return }
+    let c = Chunk.new(s.temp_block() / 4)
+    for h in x.few { c.add(size_of(h.key, h.row)?, h.key, h.row) }
+    x.rows = x.few.len()
+    x.few = []
+    x.chunks.push(c)
 }
 
 priv fn Sorter.go_on(mut x: Sorter, s: store.Store, mut p: Purse) fails { store.Stop, expr.Error } {
@@ -275,6 +314,11 @@ priv fn Sorter.go_on_joining(mut x: Sorter, s: store.Store, mut p: Purse) fails 
 fn Sorter.finish(mut x: Sorter, s: store.Store, mut p: Purse) fails { store.Stop, expr.Error } {
     x.go_on(s, mut p)?
     if x.is_ready { return }
+    if x.is_small {
+        x.few.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
+        x.is_ready = true
+        return
+    }
     if x.chunks.len() > 0 {
         let last = x.chunks.len() - 1
         x.chunks[last].sort()
@@ -293,12 +337,31 @@ fn Sorter.finish(mut x: Sorter, s: store.Store, mut p: Purse) fails { store.Stop
 }
 
 /// Moves on to the next row. False if there is none. If it stops, do it again.
-fn Sorter.next(mut x: Sorter, s: store.Store) -> bool fails { store.Stop, expr.Error } { if x.weave.players.is_empty() { x.pile.next(x.chunks) } else { x.weave.next(s)? } }
+fn Sorter.next(mut x: Sorter, s: store.Store) -> bool fails { store.Stop, expr.Error } {
+    if x.is_small {
+        x.turn += 1
+        return x.turn <= x.few.len()
+    }
+    if x.weave.players.is_empty() { x.pile.next(x.chunks) } else { x.weave.next(s)? }
+}
 
-/// The current row's record.
-fn Sorter.record(x: Sorter) -> [u8] from { x } { if x.weave.players.is_empty() { x.pile.record(x.chunks) } else { x.weave.record() } }
+/// Adds the current row to `out`. False if the file is damaged.
+fn Sorter.hand_out(mut x: Sorter, mut out: Batch) -> bool {
+    if x.is_small {
+        out.add(mut x.few[x.turn - 1].row)
+        return true
+    }
+    out.add_packed(x.record())
+}
+
+priv fn Sorter.record(x: Sorter) -> [u8] from { x } { if x.weave.players.is_empty() { x.pile.record(x.chunks) } else { x.weave.record() } }
 
 fn Sorter.close(mut x: Sorter, s: store.Store, mut p: Purse) {
+    if x.few.len() > 0 {
+        p.give(chunk_cost(s.temp_block() / 4))
+        x.few = []
+    }
+    if x.chunks.is_empty() && x.tapes.is_empty() && x.weave.players.is_empty() { return }
     x.recorder.close(s, mut p)
     x.weave.close(s, mut p)
     for i in 0..x.tapes.len() { x.tapes[i].close(s, mut p) }
