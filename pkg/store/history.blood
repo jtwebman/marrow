@@ -31,7 +31,11 @@ priv struct BlockList {
     priv files: Map<u64, OnDisk>
     /// Files nobody needs that couldn't be deleted yet, such as one that's being read on Windows.
     priv leftover: Vec<u64>
+    /// Files that backups still have to copy from.
+    priv holds: Vec<FileHold>
 }
+
+priv struct FileHold { priv id: u64, priv files: Set<u64> }
 
 @derive(Copy)
 priv struct OnDisk { priv blocks: u64, priv made: bool }
@@ -47,6 +51,8 @@ priv struct BlockInfo {
     priv last_end: u64
     /// Its loop has moved on to another.
     priv full: bool
+    /// How long it is on disk, once it's no longer in memory.
+    priv len: u64
 }
 
 /// A loop's own place to add old versions.
@@ -63,7 +69,7 @@ pub fn History.new(path: str, database: u64, slots: u64, first_file: u64) -> His
         all.push_linear(std.sync.Mutex.new<Block>(Block { id: NO_BLOCK, bytes: [], written: 0 }))
         free.push(slots - 1 - i)
     }
-    let list = BlockList { there: Map.new<u64, BlockInfo>(), free, next: first_file * FILE_BLOCKS, files: Map.new<u64, OnDisk>(), leftover: [] }
+    let list = BlockList { there: Map.new<u64, BlockInfo>(), free, next: first_file * FILE_BLOCKS, files: Map.new<u64, OnDisk>(), leftover: [], holds: [] }
     History {
         path: path.clone(), database, slots: move all, list: std.sync.Mutex.new<BlockList>(move list), gate: std.sync.Semaphore.new(1)
         safe: std.sync.Atomic.new<u64>(0), stopped: std.sync.Atomic.new<u64>(0)
@@ -151,7 +157,7 @@ priv fn hand_out(mut l: BlockList, last: u64) -> Option<(u64, u64)> {
     if l.there.lookup(last) is .Some(k) { l.there.insert(last, BlockInfo { full: true, ..k }) }
     let block = l.next
     l.next += 1
-    l.there.insert(block, BlockInfo { slot: .Some(slot), open: 0, last_end: 0, full: false })
+    l.there.insert(block, BlockInfo { slot: .Some(slot), open: 0, last_end: 0, full: false, len: 0 })
     let file = l.files.lookup(block / FILE_BLOCKS) ?? OnDisk { blocks: 0, made: false }
     l.files.insert(block / FILE_BLOCKS, OnDisk { blocks: file.blocks + 1, ..file })
     .Some((block, slot))
@@ -254,7 +260,7 @@ priv fn History.let_go(h: History, mut l: BlockList, slot: u64) -> bool {
     h.slots[slot].with { mut b =>
         let .Some(k) = l.there.lookup(b.id) else { return false }
         if !k.full || b.written < b.bytes.len() { return false }
-        l.there.insert(b.id, BlockInfo { slot: .None, ..k })
+        l.there.insert(b.id, BlockInfo { slot: .None, len: b.written, ..k })
         l.free.push(slot)
         b.id = NO_BLOCK
         b.bytes = []
@@ -354,5 +360,94 @@ priv fn History.drop_blocks(h: History, mut l: BlockList, oldest: u64) -> Vec<u6
         // Its number is never used again, so the next block starts a new one (R18).
         if l.next / FILE_BLOCKS == file { l.next = (file + 1) * FILE_BLOCKS }
     }
-    files
+    let free: Vec<u64> = []
+    for file in files { if l.is_held(file) { l.leftover.push(file) } else { free.push(file) } }
+    free
+}
+
+priv fn BlockList.is_held(l: BlockList, file: u64) -> bool { l.holds.any { h => h.files.contains(file) } }
+
+// ---- backups ----
+
+/// The start of a block that a backup needs. It's on disk for good.
+@derive(Copy)
+priv struct OldBlock { priv block: u64, priv len: u64 }
+
+/// What undoing needs if the log ends at `end`.
+pub struct OldBlocks { pub end: u64, priv blocks: Vec<OldBlock> }
+
+/// Picks a moment that's safely in the log, and keeps on disk what undoing back to it needs, until `unhold` (R26).
+pub fn History.hold(h: History, id: u64, l: Log) -> OldBlocks { h.list.with { mut b => h.hold_blocks(mut b, id, l) } }
+
+/// A crash right now could end the log here, so what's on disk already must do for that.
+priv fn History.hold_blocks(h: History, mut l: BlockList, id: u64, log: Log) -> OldBlocks {
+    // Only once the list is locked, or something that's needed at this end could just have been dropped.
+    let end = log.flushed()
+    let blocks: Vec<OldBlock> = []
+    for block in l.there.keys_view() {
+        let .Some(k) = l.there.lookup(block) else { continue }
+        // The rule of R13, with a snapshot at the end.
+        if k.open == 0 && k.last_end < end { continue }
+        let len = if k.slot is .Some(slot) { h.slots[slot].with { mut b => if b.id == block { b.written } else { 0 } } } else { k.len }
+        if len > 0 { blocks.push(OldBlock { block, len }) }
+    }
+    blocks.sort_by({ a, b => a.block.cmp(b.block) })
+    let files: Set<u64> = Set.new<u64>()
+    for b in blocks { let _ = files.insert(b.block / FILE_BLOCKS) }
+    l.holds.push(FileHold { id, files })
+    OldBlocks { end, blocks }
+}
+
+pub fn History.unhold(h: History, id: u64) {
+    h.list.with { mut l => l.holds.retain() { x => x.id != id } }
+}
+
+pub fn OldBlocks.len(o: OldBlocks) -> u64 { o.blocks.len() }
+
+/// Replaces `into` with block `i`, checked. Returns the block's number.
+pub fn History.read_block(h: History, o: OldBlocks, i: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let b = o.blocks[i]
+    let at = place_in(b.block, 0)
+    into.clear()
+    {
+        let fd = io("open old rows", try std.sys.Fs.open(history_path(h.path, at.file), .Read))?
+        defer std.sys.close_quiet(move fd)
+        let _ = io("read old rows", try std.sys.Fs.read_at(fd, at.offset.to_u64(), b.len, mut into))?
+    }
+    if check_block(into, b.block, h.database)? != b.len { fail .HistoryLost { file: at.file, offset: at.offset } }
+    b.block
+}
+
+/// How long the records at the start of a block are, up to a whole sector. Fails if anything else is in there.
+priv fn check_block(bytes: [u8], block: u64, database: u64) -> u64 fails { Error } {
+    let at: u64 = 0
+    let end: u64 = 0
+    while at < bytes.len() {
+        let place = place_in(block, at)
+        if Old.read(bytes[at..], place, database).is_some() {
+            at += old_len(bytes[at..]) ?? 0
+            end = std.num.min(next_sector(at), bytes.len())
+            continue
+        }
+        // Each flush fills up its last sector.
+        let next = std.num.min((at / SECTOR + 1) * SECTOR, bytes.len())
+        if !all_zero(bytes[at..next]) { fail .HistoryLost { file: place.file, offset: place.offset } }
+        at = next
+    }
+    end
+}
+
+priv fn all_zero(b: [u8]) -> bool {
+    for x in b { if x != 0 { return false } }
+    true
+}
+
+/// Writes a block from a backup to its history file at `path`, which was empty before the first of them.
+pub fn write_block(path: str, block: u64, is_first: bool, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let at = place_in(block, 0)
+    let fd = io("make old rows", try std.sys.Fs.open(history_path(path, at.file), .ReadWriteCreate))?
+    defer std.sys.close_quiet(move fd)
+    if is_first { io("empty old rows", try std.sys.Fs.truncate(fd, 0))? }
+    let _ = io("write old rows", try std.sys.Fs.write_at(fd, at.offset.to_u64(), bytes))?
+    io("flush old rows", try std.sys.Fs.sync(fd, .Stable))?
 }

@@ -1,0 +1,142 @@
+namespace store
+
+priv const COPY_PATH: str = "copy.db"
+
+// ---- helpers ----
+
+/// The rest of a backup, all at once.
+priv fn rest_of(s: Store, mut b: Backup) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let all: Vec<u8> = []
+    let out = std.bytes.Bytes.new()
+    while s.backup_some(mut b, mut out)? { all.push_bytes(out) }
+    all
+}
+
+/// Whether a backup holds exactly the slots that its checkpoint's map and lists use, once it has gone through the map.
+priv fn holds_its_slots(s: Store, pw: PageWriter, mut b: Backup, mut all: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
+    let own: Vec<u64> = []
+    let h = b.header.clone()
+    let _ = read_chain(s.pager.file, h.slot_bits, BITS_TAG, std.u64.MAX, mut own)?
+    let _ = read_chain(s.pager.file, h.page_bits, PAGE_BITS_TAG, std.u64.MAX, mut own)?
+    let _ = read_chain(s.pager.file, h.txns, TXNS_TAG, std.u64.MAX, mut own)?
+    let out = std.bytes.Bytes.new()
+    while b.stage is .Front | .FindPages { .. } {
+        assert s.backup_some(mut b, mut out)?
+        all.push_bytes(out)
+    }
+    for level in b.map { for m in level { own.push(m.spot.slot) } }
+    let used = b.data.clone()
+    for slot in own { used.add(slot) }
+    let at = 0
+    for i in 0..pw.slots.holds.len() { if pw.slots.holds[i].id == b.id { at = i } }
+    for slot in 0..pw.slots.len() { if used.has(slot) != pw.slots.holds[at].slots.has(slot) { return false } }
+    true
+}
+
+/// Whether nothing of any backup is left behind.
+priv fn holds_nothing(s: Store, pw: PageWriter) -> bool {
+    let (regions, files) = (s.wal.writer.with { mut w => if w is .Some(x) { x.holds.len() } else { 9 } }, s.history.list.with { mut l => l.holds.len() })
+    pw.held().is_empty() && pw.slots.kept.is_empty() && regions == 0 && files == 0
+}
+
+priv fn write_backup(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let f = create_backup_file(path)?
+    match try f.add(bytes) {
+        .Ok(_) => f.finish()?
+        .Err(e) => {
+            f.give_up()
+            fail e
+        }
+    }
+}
+
+priv fn remove_database(path: str) needs { std.sys.Fs } fails { Error } {
+    for file in history_files_of(path)? { io("delete", try std.sys.Fs.remove(history_path(path, file)))? }
+    for name in [path.clone(), log_path(path)] { if io("look", try std.sys.Fs.exists(name))? { io("delete", try std.sys.Fs.remove(name))? } }
+}
+
+/// Opens a backup and says what's wrong with it, if anything: other rows than these, or pages that are lost.
+priv fn opened_shows(path: str, t: Tree, rows: Map<u64, Cell>) -> Option<str> needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(path, MIN_FRAMES, 11)?
+    defer s.close()
+    let look = look_at(s, mut pw, t, rows)?
+    if look.wrong.is_some() { return look.wrong }
+    if look.markers > 0 { return .Some("${look.markers} markers are left") }
+    if look.pages != s.pages() { return .Some("${s.pages()} pages count as used, not ${look.pages}") }
+    if !s.txns.all().is_empty() || !history_files_of(path)?.is_empty() { return .Some("something wasn't cleaned up") }
+    // It's an ordinary database now, and no slot got lost.
+    save(s, mut pw)?
+    let b = s.begin_backup(mut pw)?
+    let all: Vec<u8> = []
+    if !holds_its_slots(s, pw, mut b, mut all)? { return .Some("a slot is lost") }
+    s.end_backup(b.id)
+    .None
+}
+
+// ---- backups of a made-up story ----
+
+priv struct InHand { priv b: Backup, priv bytes: Vec<u8>, priv rows: Map<u64, Cell> }
+
+/// Lives the story with backups that start, go on and end at any time, and checks each one that finishes.
+priv fn live_with_backups(t: Tree, seed: u64, steps: u64) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    let r = std.rand.seeded(seed ^ 991)
+    let story = Story.new(seed, 9000)
+    let l = Live.new(t)
+    let states: Vec<Map<u64, Cell>> = [Map.new<u64, Cell>()]
+    let ends: Vec<u64> = []
+    let going: Vec<InHand> = []
+    let checked: u64 = 0
+    let out = std.bytes.Bytes.new()
+    for _ in 0..steps {
+        let e = story.next()
+        if l.live(s, mut pw, e, story.commits)? is .Some(end) {
+            ends.push(end)
+            states.push(story.committed())
+        }
+        if r.below(12) == 0 && going.len() < 3 {
+            let safe = s.wal.log.flushed()
+            let b = s.begin_backup_by(mut pw, 1 + r.below(9))?
+            assert b.at == safe
+            let commits: u64 = 0
+            while commits < ends.len() && ends[commits] < b.at { commits += 1 }
+            let bytes: Vec<u8> = []
+            if r.below(3) == 0 { assert holds_its_slots(s, pw, mut b, mut bytes)? }
+            going.push(InHand { b, bytes, rows: states[commits].clone() })
+        }
+        for i in 0..going.len() {
+            for _ in 0..r.below(4) {
+                let more = s.backup_some(mut going[i].b, mut out)?
+                going[i].bytes.push_bytes(out)
+                if !more { break }
+            }
+        }
+        if going.len() == 0 { continue }
+        let i = r.below(going.len())
+        if going[i].b.stage is .Over { .. } {
+            write_backup(COPY_PATH, going[i].bytes)?
+            assert opened_shows(COPY_PATH, t, going[i].rows)? == .None
+            remove_database(COPY_PATH)?
+            let _ = going.try_remove(i)
+            checked += 1
+        } else if r.below(60) == 0 {
+            s.end_backup(going[i].b.id)
+            assert (try s.backup_some(mut going[i].b, mut out)) is .Err(.BackupStopped) && out.is_empty()
+            let _ = going.try_remove(i)
+        }
+    }
+    for c in going { s.end_backup(c.b.id) }
+    let _ = s.write_some(mut pw, 1)?
+    assert holds_nothing(s, pw)
+    s.flush()?
+    s.drop_history()
+    checked
+}
+
+test "a backup made while transactions come and go shows exactly the moment it was started" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        assert live_with_backups(t, seed, 400)? > 0
+    }
+}

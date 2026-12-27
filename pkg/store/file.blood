@@ -19,6 +19,14 @@ pub enum Error {
     /// An old row version that's needed to undo what didn't commit is gone or damaged (R12).
     HistoryLost { file: u64, offset: u32 }
     Io { doing: str, error: std.sys.IoError }
+    /// The file is a backup that hasn't been opened yet. `open_store` turns it into a database.
+    IsBackup
+    /// The backup ends before it should, or its last part is damaged.
+    BackupCutOff
+    /// The backup's bytes from `at` on aren't what was written there.
+    BackupDamaged { at: u64 }
+    /// The backup was given up or failed earlier, so what it held may be gone.
+    BackupStopped
     /// An earlier write or flush failed, so nothing more may be written until the database is reopened.
     WritesStopped
     /// No memory was free for a page this needed, or another thread was reading it. Nothing is lost: try again.
@@ -71,36 +79,54 @@ pub fn sync_folder_of(path: str) needs { std.sys.Fs } fails { Error } {
     io("flush the folder", try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)))?
 }
 
+/// What a file is called until it's whole.
+priv fn new_path(path: str) -> str { "$path-new" }
+
+/// Starts the file that `name_file` will call `path`: empty, locked and under another name.
+priv fn start_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    if io("look for the file", try std.sys.Fs.exists(path))? { fail .AlreadyExists }
+    let building = new_path(path)
+    let fd = io("create the file", try std.sys.Fs.open(building, .ReadWriteCreate))?
+    errdefer std.sys.close_quiet(move fd)
+    lock_file(fd)?
+    // Someone may have finished creating it between our first look and our lock.
+    if io("look for the file", try std.sys.Fs.exists(path))? { fail .AlreadyExists }
+    let ours = io("check the new file", try std.sys.Fs.stat_fd(fd))?
+    let there = io("check the new file", try std.sys.Fs.stat(building))?
+    if ours.file_id() != there.file_id() { fail .InUse }
+    io("clear the new file", try std.sys.Fs.truncate(fd, 0))?
+    fd
+}
+
+/// Gives a file its real name once it's safely on disk.
+priv fn name_file(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { Error } {
+    io("flush the new file", try std.sys.Fs.sync(fd, .Stable))?
+    io("name the new file", try std.sys.Fs.rename(new_path(path), path))?
+    sync_folder_of(path)?
+}
+
 /// Makes a new database. It's built beside `path` and renamed into place once it's safely on disk, so a crash
 /// leaves a whole database or none.
 pub fn create_file(path: str, options: NewFile) -> Opened needs { std.sys.Fs } fails { Error }
     requires is_page_size(options.page_size)
 {
-    if io("look for the database", try std.sys.Fs.exists(path))? { fail .AlreadyExists }
-    let building = "$path-new"
-    let fd = io("create the database", try std.sys.Fs.open(building, .ReadWriteCreate))?
+    let fd = start_file(path)?
     errdefer std.sys.close_quiet(move fd)
-    lock_file(fd)?
-    // Someone may have finished creating it between our first look and our lock.
-    if io("look for the database", try std.sys.Fs.exists(path))? { fail .AlreadyExists }
-    let ours = io("check the new file", try std.sys.Fs.stat_fd(fd))?
-    let there = io("check the new file", try std.sys.Fs.stat(building))?
-    if ours.file_id() != there.file_id() { fail .InUse }
-
     let header = Header {
         page_size: options.page_size, database: options.database, write: 2, checkpoint: 0, epoch: options.log.epoch, replay_from: options.log.from
         slots: 0, pages: 0, next_txn: 1, next_history: 1, map_levels: 0, map: .None, slot_bits: .None, page_bits: .None, txns: .None
     }
-    io("clear the new file", try std.sys.Fs.truncate(fd, 0))?
     let zeros: Vec<u8> = Vec.zeroed_u8(SLOTS_AT)
     let _ = io("write the new file", try std.sys.Fs.write_at(fd, 0, zeros))?
     let first = Header { write: 1, ..header.clone() }
     let _ = io("write the new file", try std.sys.Fs.write_at(fd, HEADER_AT[0], first.encode()))?
     let _ = io("write the new file", try std.sys.Fs.write_at(fd, HEADER_AT[1], header.encode()))?
-    io("flush the new file", try std.sys.Fs.sync(fd, .Stable))?
-    io("name the new file", try std.sys.Fs.rename(building, path))?
-    sync_folder_of(path)?
+    name_file(fd, path)?
     opened(move fd, header, 0, 0)
+}
+
+priv fn header_error(why: HeaderFault) -> Error {
+    match why { .NotMarrow => .NotMarrow, .TooNew { format } => .TooNew { format }, .Damaged => .HeaderDamaged }
 }
 
 /// Opens and locks a database, and makes sure both header copies are on disk before anything can be reused.
@@ -114,9 +140,7 @@ pub fn open_file(path: str) -> Opened needs { std.sys.Fs } fails { Error } {
     }
     let chosen = match try choose_header(copies[0], copies[1]) {
         .Ok(c) => c
-        .Err(.NotMarrow) => fail .NotMarrow
-        .Err(.TooNew { format }) => fail .TooNew { format }
-        .Err(.Damaged) => fail .HeaderDamaged
+        .Err(why) => fail if Note.either(copies[0], copies[1]).is_some() { Error.IsBackup } else { header_error(why) }
     }
     let size = io("measure the database", try std.sys.Fs.size(fd))?
     let header = chosen.header.clone()
@@ -178,6 +202,12 @@ pub fn Writer.write_page(mut w: Writer, f: DbFile, slot: u64, bytes: [u8]) needs
     if w.stopped { fail .WritesStopped }
     let got = try std.sys.Fs.write_at(f.fd, f.slot_at(slot), bytes)
     let _ = w.wrote("write a page", move got)?
+}
+
+/// Reads `count` slots into `into`, replacing what's there. Nothing is checked, and the file may end too soon.
+pub fn DbFile.read_slots(f: DbFile, first: u64, count: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    into.clear()
+    let _ = io("read pages", try std.sys.Fs.read_at(f.fd, f.slot_at(first), count * f.page_size, mut into))?
 }
 
 /// Reads a page into `into`, replacing what's there, and checks it against the page map's `spot`.

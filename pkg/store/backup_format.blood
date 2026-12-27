@@ -1,0 +1,118 @@
+/// What a backup is made of besides pages. Front to back: a note where a database has its header, the pages, the log,
+/// old row versions, a list of those last two, and two sectors that say it's whole. The very last one is the real header.
+namespace store
+
+priv const NOTE_MAGIC: [u8; 16] = b"Marrow backup\x00\x00\x00"
+priv const END_MAGIC: [u8; 16] = b"Marrow backupend"
+
+/// Stands where a database has its header, so that nothing takes an unfinished backup for one.
+@derive(Copy, Eq, Show)
+pub struct Note { pub page_size: u64, pub database: u64, pub id: u64 }
+
+pub fn Note.encode(n: Note) -> Vec<u8> {
+    let b: Vec<u8> = Vec.zeroed_u8(HEADER_LEN)
+    b.copy_from_slice(0, NOTE_MAGIC, 0, 16)
+    b.put_u32_le(16, FORMAT)
+    b.put_u32_le(20, n.page_size.to_u32())
+    b.put_u64_le(24, n.database)
+    b.put_u64_le(32, n.id)
+    seal_sector(mut b)
+    b
+}
+
+priv fn seal_sector(mut b: Vec<u8>) {
+    let sum = std.hash.xxh64(b[..SUM_AT], 0)
+    b.put_u64_le(SUM_AT, sum)
+}
+
+priv fn is_sealed(b: [u8], magic: [u8]) -> bool {
+    b.len() >= HEADER_LEN && std.bytes.eq(b[..16], magic) && std.hash.xxh64(b[..SUM_AT], 0) == std.bytes.load_u64_le(b, SUM_AT)
+}
+
+pub fn Note.decode(b: [u8]) -> Option<Note> {
+    let page_size = if is_sealed(b, NOTE_MAGIC) { std.bytes.load_u32_le(b, 20).to_u64() } else { 0 }
+    if !is_page_size(page_size) { return .None }
+    .Some(Note { page_size, database: std.bytes.load_u64_le(b, 24), id: std.bytes.load_u64_le(b, 32) })
+}
+
+/// The note, from whichever of its two copies is good.
+pub fn Note.either(a: [u8], b: [u8]) -> Option<Note> {
+    let first = Note.decode(a)
+    if first.is_some() { first } else { Note.decode(b) }
+}
+
+/// Everything before the pages.
+pub fn Note.front(n: Note) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(SLOTS_AT)
+    let bytes = n.encode()
+    for at in HEADER_AT { out.copy_from_slice(at, bytes, 0, HEADER_LEN) }
+    out
+}
+
+/// A region of the log or a block of history, in the order they're in the backup.
+@derive(Copy, Eq, Show)
+pub struct Piece { pub block: Option<u64>, pub len: u64, pub checksum: u64 }
+
+priv const PIECE_LEN: u64 = 24
+
+/// The last two sectors: what comes before them, and the header.
+@derive(Eq, Show)
+pub struct BackupEnd { pub id: u64, pub pieces: u64, pub list_sum: u64, pub total: u64, pub header: Header }
+
+pub const END_LEN: u64 = 2 * HEADER_LEN
+
+/// How long the list of so many pieces is in the backup.
+pub fn list_len(pieces: u64) -> u64 { next_sector(pieces * PIECE_LEN) }
+
+pub fn encode_pieces(pieces: [Piece]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in pieces {
+        out.push_u64_le(p.block ?? std.u64.MAX)
+        out.push_u64_le(p.len)
+        out.push_u64_le(p.checksum)
+    }
+    out.resize_u8(list_len(pieces.len()), 0)
+    out
+}
+
+/// Nothing if they can't lie one after the other in `room` bytes.
+pub fn decode_pieces(b: [u8], count: u64, room: u64) -> Option<Vec<Piece>> {
+    if count > b.len() / PIECE_LEN { return .None }
+    let out: Vec<Piece> = []
+    let left = room
+    for i in 0..count {
+        let block = std.bytes.load_u64_le(b, i * PIECE_LEN)
+        let len = std.bytes.load_u64_le(b, i * PIECE_LEN + 8)
+        let is_log = block == std.u64.MAX
+        if len > left || (if is_log { len != REGION } else { len > HISTORY_BLOCK || block / FILE_BLOCKS > MAX_HISTORY || block < FILE_BLOCKS }) { return .None }
+        left -= len
+        out.push(Piece { block: if is_log { .None } else { .Some(block) }, len, checksum: std.bytes.load_u64_le(b, i * PIECE_LEN + 16) })
+    }
+    if left == 0 { .Some(out) } else { .None }
+}
+
+pub fn BackupEnd.encode(e: BackupEnd) -> Vec<u8> {
+    let header = e.header.encode()
+    let b: Vec<u8> = Vec.zeroed_u8(HEADER_LEN)
+    b.copy_from_slice(0, END_MAGIC, 0, 16)
+    b.put_u64_le(16, e.id)
+    b.put_u64_le(24, e.pieces)
+    b.put_u64_le(32, e.list_sum)
+    b.put_u64_le(40, e.total)
+    b.put_u64_le(48, std.bytes.load_u64_le(header, SUM_AT))
+    seal_sector(mut b)
+    b.push_bytes(header)
+    b
+}
+
+/// The end of the backup that `note` starts, if it's all there.
+pub fn BackupEnd.decode(b: [u8], note: Note, total: u64) -> Option<BackupEnd> {
+    if b.len() != END_LEN || !is_sealed(b[..HEADER_LEN], END_MAGIC) { return .None }
+    let .Ok(header) = try Header.decode(b[HEADER_LEN..]) else { return .None }
+    let e = BackupEnd {
+        id: std.bytes.load_u64_le(b, 16), pieces: std.bytes.load_u64_le(b, 24), list_sum: std.bytes.load_u64_le(b, 32)
+        total: std.bytes.load_u64_le(b, 40), header
+    }
+    let fits = e.id == note.id && e.total == total && e.header.database == note.database && e.header.page_size == note.page_size
+    if fits && std.bytes.load_u64_le(b, 48) == std.bytes.load_u64_le(b, HEADER_LEN + SUM_AT) { .Some(e) } else { .None }
+}

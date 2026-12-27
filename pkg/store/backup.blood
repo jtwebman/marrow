@@ -1,0 +1,394 @@
+/// Backups: one checkpoint is held in place and copied front to back while everything else carries on.
+namespace store
+
+/// About how much one step reads and hands out.
+priv const STEP: u64 = 1 << 20
+
+/// The backups that are being made. Any thread may end one; the writer thread then lets go of what it held.
+pub linear struct Backups { priv turn: std.sync.Atomic<u64>, priv running: std.sync.Mutex<Set<u64>> }
+
+pub fn Backups.new() -> Backups { Backups { turn: std.sync.Atomic.new<u64>(1), running: std.sync.Mutex.new<Set<u64>>(Set.new<u64>()) } }
+
+pub fn Backups.free(move b: Backups) {
+    let Backups { turn: _, running } = move b
+    let _ = std.sync.Mutex.into_inner(move running)
+}
+
+pub fn Backups.is_running(b: Backups, id: u64) -> bool { b.running.with { mut all => all.contains(id) } }
+
+/// A backup being made. One thread at a time uses it.
+pub struct Backup {
+    pub id: u64
+    /// It has every commit whose record is in the log before this, and nothing of any other.
+    pub at: u64
+    priv header: Header
+    priv log: LogCopy
+    priv old: OldBlocks
+    priv stage: Stage
+    priv written: u64
+    priv buffer: std.bytes.Bytes
+    /// The map's own pages, by level.
+    priv map: Vec<Vec<MapSpot>>
+    /// Slots with ordinary pages. In the backup those come first, without the gaps.
+    priv data: Bits
+    /// How many slots are read at once.
+    priv stretch: u64
+    /// For each stretch of slots, what the map says is there, boiled down to one number.
+    priv marks: Vec<u64>
+    /// For each stretch, how many ordinary pages come before it.
+    priv before: Vec<u64>
+    priv doubts: u64
+    /// Where the map pages of the last level went, and those of this one so far.
+    priv moved: Map<u64, Spot>
+    priv moving: Map<u64, Spot>
+    priv next_slot: u64
+    priv lists: Vec<Chain>
+    priv pieces: Vec<Piece>
+}
+
+@derive(Copy)
+priv struct MapSpot { priv index: u64, priv spot: Spot }
+
+/// The used slots, the used page numbers or the open transactions, as a chain of pages.
+priv struct Chain { priv tag: u64, priv bytes: std.bytes.Bytes, priv pages: u64, priv done: u64, priv last: Option<Spot> }
+
+@derive(Copy)
+priv enum Stage {
+    Front
+    FindPages { level: u8, done: u64 }
+    Pages { stretch: u64 }
+    /// This stretch isn't what the map says. Look for the page that's wrong.
+    Doubt { stretch: u64, done: u64 }
+    Map { level: u8, done: u64 }
+    Lists { which: u64 }
+    Log
+    Old { done: u64 }
+    End
+    Over { whole: bool }
+}
+
+/// Starts a backup of this very moment, without reading or writing anything. The last checkpoint and the log since then
+/// stay in place for it, so make a checkpoint first if that was long ago. It lets go by itself once it's done or fails;
+/// otherwise call `end_backup`.
+pub fn Store.begin_backup(s: Store, mut w: PageWriter) -> Backup fails { Error } { s.begin_backup_by(mut w, STEP / s.page_size())? }
+
+/// `stretch` is how many slots are read at once.
+pub fn Store.begin_backup_by(s: Store, mut w: PageWriter, stretch: u64) -> Backup fails { Error } requires stretch > 0 {
+    s.let_go_backups(mut w)
+    let id = s.backups.turn.fetch_add(1, .AcqRel)
+    let header = w.header()
+    let old = s.history.hold(id, s.wal.log)
+    match try s.wal.hold(id, LogStart { from: header.replay_from, epoch: header.epoch }, old.end) {
+        .Err(e) => {
+            s.history.unhold(id)
+            fail e
+        }
+        .Ok(log) => {
+            w.hold(id)
+            s.backups.running.with { mut all => let _ = all.insert(id) }
+            Backup.new(id, header, log, old, stretch)
+        }
+    }
+}
+
+priv fn Backup.new(id: u64, move header: Header, move log: LogCopy, move old: OldBlocks, stretch: u64) -> Backup {
+    let map: Vec<Vec<MapSpot>> = []
+    for _ in 0..header.map_levels { map.push([]) }
+    if header.map is .Some(spot) { map[header.map_levels.to_u64() - 1].push(MapSpot { index: 0, spot }) }
+    Backup {
+        id, at: old.end, log, old, stage: .Front, written: 0, buffer: std.bytes.Bytes.new(), map
+        data: Bits.new(header.slots), stretch, marks: Vec.filled<u64>((header.slots + stretch - 1) / stretch, 0), before: [], doubts: 0
+        moved: Map.new<u64, Spot>(), moving: Map.new<u64, Spot>(), next_slot: 0, lists: [], pieces: [], header
+    }
+}
+
+/// Ends a backup, finished or not. Any thread may call this while another one is making it or waits for whoever reads it.
+pub fn Store.end_backup(s: Store, id: u64) {
+    s.backups.running.with { mut all => let _ = all.remove(id) }
+    s.history.unhold(id)
+}
+
+/// The writer thread's part of `end_backup`.
+pub fn Store.let_go_backups(s: Store, mut w: PageWriter) {
+    for id in w.held() {
+        if s.backups.is_running(id) { continue }
+        w.unhold(id)
+        s.wal.unhold(id)
+    }
+}
+
+/// Replaces `out` with the next part of the backup, about a megabyte or less, perhaps nothing. Returns false once the
+/// part before was the last. Call it from a helper thread; what's done with the bytes never holds up the database.
+pub fn Store.backup_some(s: Store, mut b: Backup, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    match b.stage {
+        .Over { whole: true } => return false
+        .Over { whole: false } => fail .BackupStopped
+        _ => ()
+    }
+    let got = try b.step(s, mut out)
+    // If it was ended meanwhile, what was read may have been something else already.
+    let is_held = s.backups.is_running(b.id)
+    if is_held && got.is_ok() {
+        b.written += out.len()
+        if b.stage is .Over { .. } { s.end_backup(b.id) }
+        return true
+    }
+    out.clear()
+    b.stage = .Over { whole: false }
+    s.end_backup(b.id)
+    if !is_held { fail .BackupStopped }
+    got?
+    false
+}
+
+priv fn Backup.step(mut b: Backup, s: Store, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    match b.stage {
+        .Front => {
+            out.push_bytes(b.note().front())
+            b.stage = if b.header.map_levels == 0 { .Lists { which: 0 } } else { .FindPages { level: b.header.map_levels - 1, done: 0 } }
+            if b.header.map_levels == 0 { b.make_lists(s)? }
+        }
+        .FindPages { level, done } => b.find_pages(s, level, done)?
+        .Pages { stretch } => b.copy_pages(s, stretch, mut out)?
+        .Doubt { stretch, done } => b.find_damage(s, stretch, done)?
+        .Map { level, done } => b.copy_map(s, level, done, mut out)?
+        .Lists { which } => b.copy_list(which, mut out)
+        .Log => if b.log.read(s.wal.log, mut out)? { b.add_piece(.None, out) } else { b.stage = .Old { done: 0 } }
+        .Old { done } => {
+            if done == b.old.len() { b.stage = .End } else {
+                let block = s.history.read_block(b.old, done, mut out)?
+                b.add_piece(.Some(block), out)
+                b.stage = .Old { done: done + 1 }
+            }
+        }
+        .End => {
+            b.finish(mut out)
+            b.stage = .Over { whole: true }
+        }
+        .Over { .. } => ()
+    }
+}
+
+/// The same moment of the same database gives the same number.
+priv fn Backup.note(b: Backup) -> Note {
+    let id = std.hash.mix64(std.hash.mix64(std.hash.mix64(b.header.epoch) ^ b.header.checkpoint) ^ b.at)
+    Note { page_size: b.header.page_size, database: b.header.database, id }
+}
+
+priv fn Backup.add_piece(mut b: Backup, block: Option<u64>, bytes: [u8]) {
+    b.pieces.push(Piece { block, len: bytes.len(), checksum: std.hash.xxh64(bytes, 0) })
+}
+
+// ---- the page map ----
+
+/// Reads one of the map's own pages into the buffer and returns its LSN.
+priv fn Backup.read_map(mut b: Backup, s: Store, level: u8, m: MapSpot) -> u64 needs { std.sys.Fs } fails { Error } {
+    let page = map_page_number(level, m.index)
+    let info = s.pager.file.read_page(page, m.spot, mut b.buffer)?
+    if !(info.kind is .Map) { fail .PageDamaged { page, slot: m.spot.slot, fault: .BadHeader } }
+    info.lsn
+}
+
+/// What the map page in the buffer says about entry `i`, if there's a page.
+priv fn Backup.entry(b: Backup, level: u8, m: MapSpot, i: u64) -> Option<Spot> fails { Error } {
+    match try read_entry(b.buffer, i) {
+        .Ok(.Live { spot }) if spot.slot < b.header.slots => .Some(spot)
+        .Ok(.Unused | .Freed { .. }) => .None
+        _ => fail .PageDamaged { page: map_page_number(level, m.index), slot: m.spot.slot, fault: .BadHeader }
+    }
+}
+
+/// One number for a page in its place. Those of a stretch are combined, so their order doesn't matter.
+@inline
+priv fn mark_of(page: u64, spot: Spot) -> u64 { std.hash.mix64(std.hash.mix64(std.hash.mix64(spot.slot) ^ page) ^ spot.checksum) }
+
+/// Goes through the map from the top down, and notes which slots hold pages and what must be in them.
+priv fn Backup.find_pages(mut b: Backup, s: Store, level: u8, done: u64) needs { std.sys.Fs } fails { Error } {
+    let per = entries_per_page(b.header.page_size)
+    let at = level.to_u64()
+    let to = std.num.min(done + b.stretch, b.map[at].len())
+    for n in done..to {
+        let m = b.map[at][n]
+        let _ = b.read_map(s, level, m)?
+        for i in 0..per {
+            let .Some(spot) = b.entry(level, m, i)? else { continue }
+            let index = m.index * per + i
+            if level > 0 {
+                b.map[at - 1].push(MapSpot { index, spot })
+                continue
+            }
+            if b.data.has(spot.slot) { fail .PageDamaged { page: map_page_number(level, m.index), slot: m.spot.slot, fault: .BadHeader } }
+            b.data.add(spot.slot)
+            b.marks[spot.slot / b.stretch] = b.marks[spot.slot / b.stretch] ^ mark_of(index, spot)
+        }
+    }
+    if to < b.map[at].len() { b.stage = .FindPages { level, done: to } } else if level > 0 {
+        b.map[at - 1].sort_by({ x, y => x.spot.slot.cmp(y.spot.slot) })
+        b.stage = .FindPages { level: level - 1, done: 0 }
+    } else {
+        let sum: u64 = 0
+        for n in 0..b.marks.len() {
+            b.before.push(sum)
+            sum += b.data.count(n * b.stretch, std.num.min((n + 1) * b.stretch, b.header.slots))
+        }
+        b.next_slot = sum
+        b.stage = .Pages { stretch: 0 }
+    }
+}
+
+// ---- the pages ----
+
+priv fn Backup.copy_pages(mut b: Backup, s: Store, from: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    for n in from..b.marks.len() {
+        let end = std.num.min((n + 1) * b.stretch, b.header.slots)
+        let first = n * b.stretch
+        while first < end && !b.data.has(first) { first += 1 }
+        if first == end { continue }
+        while !b.data.has(end - 1) { end -= 1 }
+        s.pager.file.read_slots(first, end - first, mut out)?
+        b.stage = if b.keep_pages(first, end, mut out) == .Some(b.marks[n]) { .Pages { stretch: n + 1 } } else {
+            out.clear()
+            .Doubt { stretch: n, done: 0 }
+        }
+        return
+    }
+    b.stage = .Map { level: 0, done: 0 }
+}
+
+/// Closes the gaps between the pages in `out`, and returns their marks together, or nothing if a page is damaged.
+priv fn Backup.keep_pages(b: Backup, first: u64, end: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let size = b.header.page_size
+    if out.len() != (end - first) * size { return .None }
+    let marks: u64 = 0
+    let to: u64 = 0
+    for slot in first..end {
+        if !b.data.has(slot) { continue }
+        let at = (slot - first) * size
+        let bytes = out.view_of()[at..at + size]
+        let checksum = std.bytes.load_u64_le(bytes, 0)
+        if std.hash.xxh64(bytes[8..], 0) != checksum { return .None }
+        marks = marks ^ mark_of(std.bytes.load_u64_le(bytes, 8), Spot { slot, checksum })
+        if to != at { out.copy_within(to, at, size) }
+        to += size
+    }
+    out.truncate(to)
+    .Some(marks)
+}
+
+/// Checks the pages of a stretch one by one against the map, to say which is damaged.
+priv fn Backup.find_damage(mut b: Backup, s: Store, stretch: u64, done: u64) needs { std.sys.Fs } fails { Error } {
+    let per = entries_per_page(b.header.page_size)
+    let to = std.num.min(done + b.stretch, b.map[0].len())
+    let page = std.bytes.Bytes.new()
+    for n in done..to {
+        let m = b.map[0][n]
+        let _ = b.read_map(s, 0, m)?
+        for i in 0..per {
+            if b.entry(0, m, i)? is .Some(spot) && spot.slot / b.stretch == stretch { let _ = s.pager.file.read_page(m.index * per + i, spot, mut page)? }
+        }
+    }
+    if to < b.map[0].len() {
+        b.stage = .Doubt { stretch, done: to }
+        return
+    }
+    // They're all fine now, so the disk must have read something wrong before.
+    b.doubts += 1
+    if b.doubts > 3 { fail .PageDamaged { page: NO_PAGE, slot: stretch * b.stretch, fault: .BadChecksum } }
+    b.stage = .Pages { stretch }
+}
+
+// ---- the map and the lists ----
+
+/// Writes map pages that say where the pages are in the backup. From the bottom up, because each has the checksums of
+/// those below.
+priv fn Backup.copy_map(mut b: Backup, s: Store, level: u8, done: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let per = entries_per_page(b.header.page_size)
+    let at = level.to_u64()
+    let to = std.num.min(done + b.stretch, b.map[at].len())
+    for n in done..to {
+        let m = b.map[at][n]
+        let lsn = b.read_map(s, level, m)?
+        let page = b.buffer.view_of().to_vec()
+        for i in 0..per {
+            let .Some(spot) = b.entry(level, m, i)? else { continue }
+            write_entry(mut page, i, .Live { spot: b.new_spot(level, m.index * per + i, spot) })
+        }
+        let checksum = seal_labelled(mut page, map_page_number(level, m.index), lsn, b.header.database)
+        b.moving.insert(m.index, Spot { slot: b.next_slot, checksum })
+        b.next_slot += 1
+        out.push_bytes(page)
+    }
+    if to < b.map[at].len() {
+        b.stage = .Map { level, done: to }
+        return
+    }
+    b.moved = std.mem.replace(mut b.moving, Map.new<u64, Spot>())
+    if level + 1 < b.header.map_levels { b.stage = .Map { level: level + 1, done: 0 } } else {
+        b.make_lists(s)?
+        b.stage = .Lists { which: 0 }
+    }
+}
+
+/// Where a page went that level `level` of the map points to.
+priv fn Backup.new_spot(b: Backup, level: u8, index: u64, was: Spot) -> Spot {
+    if level > 0 { return b.moved.lookup(index) ?? was }
+    let stretch = was.slot / b.stretch
+    Spot { slot: b.before[stretch] + b.data.count(stretch * b.stretch, was.slot), checksum: was.checksum }
+}
+
+priv fn Backup.make_lists(mut b: Backup, s: Store) needs { std.sys.Fs } fails { Error } {
+    let size = b.header.page_size
+    let body = size - BITS_HEAD
+    let slots: Vec<u64> = []
+    let numbers = read_chain(s.pager.file, b.header.page_bits, PAGE_BITS_TAG, b.header.pages / 4 + 2 * size, mut slots)?
+    let txns = read_chain(s.pager.file, b.header.txns, TXNS_TAG, std.u64.MAX, mut slots)?
+    // The last of its pages may be empty.
+    numbers.truncate(std.num.min(numbers.len(), (b.header.pages + 63) / 64 * 8))
+    let others = b.next_slot + pages_for(numbers.len(), body) + pages_for(txns.len(), body)
+    let own: u64 = 0
+    while others > 0 && own * body * 8 < others + own { own += 1 }
+    b.header.slots = others + own
+    let used = std.bytes.Bytes.new()
+    Bits.full(others + own).write_to(mut used)
+    b.lists = [
+        Chain { tag: BITS_TAG, pages: own, bytes: used, done: 0, last: .None }
+        Chain { tag: PAGE_BITS_TAG, pages: pages_for(numbers.len(), body), bytes: numbers, done: 0, last: .None }
+        Chain { tag: TXNS_TAG, pages: pages_for(txns.len(), body), bytes: txns, done: 0, last: .None }
+    ]
+}
+
+priv fn pages_for(len: u64, body: u64) -> u64 { (len + body - 1) / body }
+
+/// Writes a list back to front, because each page has the checksum of the next.
+priv fn Backup.copy_list(mut b: Backup, which: u64, mut out: std.bytes.Bytes) {
+    if which == b.lists.len() {
+        b.stage = .Log
+        return
+    }
+    let page: Vec<u8> = Vec.zeroed_u8(b.header.page_size)
+    let to = std.num.min(b.lists[which].done + b.stretch, b.lists[which].pages)
+    for done in b.lists[which].done..to {
+        let index = b.lists[which].pages - 1 - done
+        let checksum = chain_page(b.lists[which].bytes, b.lists[which].tag, index, b.lists[which].last, b.header.database, mut page)
+        b.lists[which].last = .Some(Spot { slot: b.next_slot, checksum })
+        b.next_slot += 1
+        out.push_bytes(page)
+    }
+    b.lists[which].done = to
+    if to == b.lists[which].pages { b.stage = .Lists { which: which + 1 } }
+}
+
+// ---- the end ----
+
+priv fn Backup.finish(mut b: Backup, mut out: std.bytes.Bytes) {
+    let list = encode_pieces(b.pieces)
+    let header = Header {
+        write: 0, map: b.moved.lookup(0), slot_bits: b.lists[0].last, page_bits: b.lists[1].last, txns: b.lists[2].last, ..b.header.clone()
+    }
+    let end = BackupEnd {
+        id: b.note().id, pieces: b.pieces.len(), list_sum: std.hash.xxh64(list, 0), total: b.written + list.len() + END_LEN, header
+    }
+    out.push_bytes(list)
+    out.push_bytes(end.encode())
+}
