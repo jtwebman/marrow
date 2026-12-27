@@ -306,8 +306,20 @@ None right now.
 - status: todo
 - deps: S4-3f
 - note: there was no task for these. Arrays, JSON, dates and system tables all need the way to call them.
-- do: one way to call a built-in function: any number of arguments, `VARIADIC`, defaults, strict ones, and whether an answer may be worked out while planning. Its signatures come from stock's `pg_proc`, like the operators. Then the functions on text (`length`, `lower`, `substring`, `position`, `replace`, `split_part`, `lpad`, `trim`, `format`, ..), numbers (`abs`, `round`, `trunc`, `power`, `sqrt`, `mod`, `random`, ..), regular expressions with Postgres's own rules (`~`, `regexp_replace`, ..), `md5` and `sha256`, `pg_typeof`, `version`, `current_schema` and such, and the operators that are still missing (`^`, `@`, `&`, `|`, `<<`, ..).
+- do: one way to call a built-in function: any number of arguments, `VARIADIC`, defaults, strict ones, and whether an answer may be worked out while planning. All of stock's `pg_proc` is in the catalog, with the name of each one's source, so that choosing one and its mistakes are as in stock also for those we lack, and aliases and operators share one implementation. Each function says how much memory it needs before it runs (S4-1f). Then the functions on text (`length`, `lower`, `substring`, `position`, `replace`, `split_part`, `lpad`, `trim`, `format`, ..), numbers (`abs`, `round`, `trunc`, `power`, `sqrt`, `mod`, `random`, ..), `md5`, `version`, `current_schema` and such, and the operators that are still missing (`^`, `@`, `&`, `|`, `<<`, ..). `pg_typeof` waits for `regtype` (S4-3c).
 - done when: `scripts/expr-diff.sh` makes random calls of every function we have and finds no difference, and each function we lack still says so with `0A000`.
+
+### S4-3i Regular expressions
+- status: todo
+- deps: S4-3h
+- do: an engine of our own in `pkg/are` with Postgres's rules (its manual, 9.7.3): advanced, extended and basic ones, longest and shortest matches as it decides them, back references, lookaround, classes, embedded options, and its error messages. Blood's `pkg/regex` chooses matches differently, so it can only be read for ideas. Time and memory are limited for hostile patterns, and a statement can be cancelled while one runs. Then `~`, `~*`, `!~`, `SIMILAR TO`, `substring .. from`, and the `regexp_` functions.
+- done when: random patterns and texts match stock, stock's own regression patterns pass, and the parser and the matcher have fuzz tests.
+
+### S4-3j Formatting numbers and dates
+- status: todo
+- deps: S4-3h
+- do: `to_char`, `to_number`, `to_timestamp` and `to_date` with every pattern in the manual (9.8). `extract`, `date_part` and `date_trunc` come here too.
+- done when: random patterns and values match stock, and the pattern reader has a fuzz test.
 
 ### S4-3g Arrays
 - status: todo
