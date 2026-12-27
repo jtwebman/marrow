@@ -59,7 +59,7 @@ class Side:
             if kind in "EN":
                 fields = [x.decode("utf8", "replace") for x in body.split(b"\0") if x and x[:1] not in SKIPPED]
                 said.append(kind + " " + " | ".join(fields))
-            elif kind in "12nSTt":
+            elif kind in "12nSTtI":
                 pass
             else:
                 said.append(kind + " %r" % body)

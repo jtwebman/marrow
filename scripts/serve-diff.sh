@@ -22,7 +22,7 @@ exec scripts/linux.sh bash -c '
     python3 scripts/pipeline_diff.py "$1" "$2" 5432 5433 || failed=1
   fi
   if [ "$3" = all ] || [ "$3" = copies ]; then
-    python3 scripts/copy_diff.py cases scripts/copy_cases.txt 5432 5433 || failed=1
+    python3 scripts/copy_diff.py cases scripts/wire_cases.txt 5432 5433 || failed=1
     python3 scripts/copy_diff.py random "$1" "$2" 5432 5433 || failed=1
   fi
   kill -0 $server && [ $failed = 0 ] || { cat /tmp/serve.log; exit 1; }
