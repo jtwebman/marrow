@@ -1,0 +1,363 @@
+namespace wire
+
+/// Longer startup packets are refused, as in Postgres. Neither counts the length itself.
+pub const MAX_STARTUP: u32 = 10000
+/// The longest any message may be, whatever limit the caller gives. Lengths count themselves but not the kind.
+pub const MAX_MESSAGE: u32 = 1073741822
+
+priv const MAX_SMALL_MESSAGE: u32 = 10000
+priv const MAX_PASSWORD: u32 = 65535
+priv const MAX_SASL: u32 = 1024
+priv const MAX_CANCEL_KEY: u64 = 256
+priv const MAJOR: u16 = 3
+priv const LATEST_MINOR: u16 = 2
+priv const CANCEL_REQUEST: u32 = 80877102
+priv const SSL_REQUEST: u32 = 80877103
+priv const GSS_REQUEST: u32 = 80877104
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Startup, Working, Password, SaslStart, SaslReply, Command, CopyIn, Closed }
+
+@derive(Copy, Eq, Show)
+priv enum Injected { No, AfterSsl, AfterGss }
+
+/// What one connection may send next, and what an error does to it. It's all we must keep of the protocol while a
+/// connection is idle.
+@derive(Copy, Eq, Show)
+pub struct Flow {
+    priv phase: Phase
+    priv minor: u8
+    priv ssl_asked: bool
+    priv gss_asked: bool
+    /// More bytes came along with a request for encryption, so someone may have slipped them in.
+    priv injected: Injected
+    priv is_ancient: bool
+    /// The last message was one of the extended query's, so an error skips everything up to the next Sync.
+    priv is_extended: bool
+    priv is_skipping: bool
+    priv is_lost: bool
+}
+
+/// What to do after an error.
+@derive(Copy, Eq, Show)
+pub enum After {
+    /// Send what's written, then close the connection.
+    Close
+    /// Undo the transaction as the error demands, then `Flow.ready`.
+    Ready
+    /// Undo the transaction as the error demands, then read on. `Flow.read` skips to the next Sync.
+    Read
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status { Idle, InTransaction, Failed }
+
+pub struct Step {
+    /// How many bytes are done with, also when there's no message.
+    pub used: u64
+    /// `.None` when the rest isn't a whole message yet, or when it's our turn to speak.
+    pub message: Option<Message>
+}
+
+pub fn Flow.new() -> Flow {
+    Flow {
+        phase: .Startup, minor: 0, ssl_asked: false, gss_asked: false, injected: .No
+        is_ancient: false, is_extended: false, is_skipping: false, is_lost: false
+    }
+}
+
+/// Reads one message from the start of `input`, all the bytes that have arrived and aren't done with. `limit` is
+/// the longest message to accept. A length over it fails as soon as it's seen, before the rest arrives.
+///
+/// After a failure nothing more can be read: give it to `failed`, send what that writes, and close.
+pub fn Flow.read(mut f: Flow, input: [u8], limit: u32) -> Step from { input } fails { Error } {
+    match f.phase {
+        .Command => f.read_command(input, limit)?
+        .Startup => f.read_startup(input)?
+        .Password | .SaslStart | .SaslReply => f.read_secret(input)?
+        .CopyIn => f.read_copy(input, limit)?
+        .Working | .Closed => Step { used: 0, message: .None }
+    }
+}
+
+/// The body of the message at the start of `input` once all of it is there. `most` is for the length word.
+@inline
+priv fn body_of(input: [u8], most: u32) -> Option<[u8]> from { input } fails { Error } {
+    if input.len() < 5 { return .None }
+    let len = std.bytes.load_u32_be(input, 1)
+    if len < 4 || len > most { fail violation(.Log, "invalid message length") }
+    let end = len.to_u64() + 1
+    if input.len() < end { return .None }
+    .Some(input[5..end])
+}
+
+@inline
+priv fn Flow.read_command(mut f: Flow, input: [u8], limit: u32) -> Step from { input } fails { Error } {
+    let at: u64 = 0
+    while at < input.len() {
+        let kind = input[at]
+        let most = match kind {
+            'Q' | 'P' | 'B' | 'F' | 'd' => std.num.min(limit, MAX_MESSAGE)
+            'E' | 'S' | 'D' | 'C' | 'H' | 'X' | 'c' | 'f' => std.num.min(limit, MAX_SMALL_MESSAGE)
+            _ => fail unknown_kind(kind)
+        }
+        let .Some(body) = body_of(input[at..], most)? else { break }
+        at += 5 + body.len()
+        if kind == 'S' || kind == 'X' { f.is_skipping = false }
+        // Left over from a COPY that failed, or meant for one: Postgres ignores them too.
+        if f.is_skipping || kind == 'd' || kind == 'c' || kind == 'f' { continue }
+        f.is_extended = kind != 'Q' && kind != 'S' && kind != 'F' && kind != 'X'
+        if kind == 'X' { f.phase = .Closed }
+        return Step { used: at, message: .Some(decode(kind, body)) }
+    }
+    Step { used: at, message: .None }
+}
+
+@cold
+priv fn unknown_kind(kind: u8) -> Error {
+    let message = "invalid frontend message type $kind"
+    violation(.Fatal, message)
+}
+
+priv fn Flow.read_copy(mut f: Flow, input: [u8], limit: u32) -> Step from { input } fails { Error } {
+    let at: u64 = 0
+    while at < input.len() {
+        let kind = input[at]
+        let most = match kind {
+            'd' => std.num.min(limit, MAX_MESSAGE)
+            'c' | 'f' | 'H' | 'S' => std.num.min(limit, MAX_SMALL_MESSAGE)
+            _ => {
+                f.is_lost = true
+                let message = "unexpected message type 0x${hex_byte(kind)} during COPY from stdin"
+                fail violation(.Error, message)
+            }
+        }
+        let found = body_of(input[at..], most) catch {
+            Error { .. } => {
+                f.is_lost = true
+                fail lost_client(.Error)
+            }
+        }
+        let .Some(body) = found else { break }
+        at += 5 + body.len()
+        if kind == 'H' || kind == 'S' { continue }
+        if kind != 'd' { f.phase = .Command }
+        return Step { used: at, message: .Some(decode(kind, body)) }
+    }
+    Step { used: at, message: .None }
+}
+
+priv fn hex_byte(b: u8) -> str {
+    let digits: [u8] = b"0123456789ABCDEF"
+    let out = ""
+    out.push_byte(digits[(b >> 4).to_u64()])
+    out.push_byte(digits[(b & 15).to_u64()])
+    out
+}
+
+priv fn lost_client(severity: Severity) -> Error {
+    Error { severity, sqlstate: "08006", message: "unexpected EOF on client connection with an open transaction" }
+}
+
+priv fn Flow.read_secret(mut f: Flow, input: [u8]) -> Step from { input } fails { Error } {
+    if input.is_empty() { return Step { used: 0, message: .None } }
+    let kind = input[0]
+    if kind != 'p' {
+        let wanted = if f.phase is .Password { "password" } else { "SASL" }
+        let message = "expected $wanted response, got message type $kind"
+        fail violation(.Fatal, message)
+    }
+    let .Some(body) = body_of(input, if f.phase is .Password { MAX_PASSWORD } else { MAX_SASL })? else {
+        return Step { used: 0, message: .None }
+    }
+    let message: Message = match f.phase {
+        .Password => decode_password(body)
+        .SaslStart => decode_sasl_start(body)
+        _ => .SaslReply(body)
+    }
+    f.phase = .Working
+    Step { used: 5 + body.len(), message: .Some(message) }
+}
+
+priv fn Flow.read_startup(mut f: Flow, input: [u8]) -> Step from { input } fails { Error } {
+    if !(f.injected is .No) {
+        fail Error {
+            severity: .Fatal, sqlstate: PROTOCOL_VIOLATION
+            message: if f.injected is .AfterGss { "received unencrypted data after GSSAPI encryption request" } else { "received unencrypted data after SSL request" }
+            detail: "This could be either a client-software bug or evidence of an attempted man-in-the-middle attack."
+        }
+    }
+    if input.len() < 4 { return Step { used: 0, message: .None } }
+    let len = std.bytes.load_u32_be(input, 0)
+    if len < 8 || len > MAX_STARTUP + 4 { fail violation(.Log, "invalid length of startup packet") }
+    let end = len.to_u64()
+    if input.len() < end { return Step { used: 0, message: .None } }
+    let code = std.bytes.load_u32_be(input, 4)
+    let body = input[8..end]
+    if code == CANCEL_REQUEST {
+        f.phase = .Closed
+        return Step { used: end, message: .Some(decode_cancel(body)?) }
+    }
+    if code == SSL_REQUEST && !f.ssl_asked {
+        f.ssl_asked = true
+        if input.len() > end { f.injected = .AfterSsl }
+        return Step { used: end, message: .Some(.SslRequest) }
+    }
+    if code == GSS_REQUEST && !f.gss_asked {
+        f.gss_asked = true
+        if input.len() > end { f.injected = .AfterGss }
+        return Step { used: end, message: .Some(.GssRequest) }
+    }
+    let major = (code >> 16).to_u16()
+    let minor = code.to_u16()
+    if major != MAJOR {
+        f.is_ancient = major < MAJOR
+        let message = "unsupported frontend protocol $major.$minor: server supports 3.0 to $MAJOR.$LATEST_MINOR"
+        fail Error { severity: .Fatal, sqlstate: "0A000", message }
+    }
+    let startup = decode_startup(minor, body)?
+    f.minor = std.num.min(minor, LATEST_MINOR).to_u8()
+    f.phase = .Working
+    Step { used: end, message: .Some(.Startup(startup)) }
+}
+
+priv fn decode_cancel(body: [u8]) -> Message fails { Error } {
+    if body.len() < 4 { fail violation(.Log, "invalid length of cancel request packet") }
+    if body.len() == 4 || body.len() - 4 > MAX_CANCEL_KEY {
+        fail violation(.Log, "invalid length of cancel key in cancel request packet")
+    }
+    .Cancel { process: std.bytes.load_u32_be(body, 0), key: body[4..] }
+}
+
+/// Which minor version of protocol 3 we speak with this client.
+pub fn Flow.minor(f: Flow) -> u16 { f.minor.to_u16() }
+
+/// How long this client's secret key for cancelling must be.
+pub fn Flow.key_len(f: Flow) -> u64 { if f.minor >= 2 { 32 } else { 4 } }
+
+/// Whether bytes that arrive now are kept for later: it's our turn to speak.
+pub fn Flow.is_waiting_for_us(f: Flow) -> bool { f.phase is .Working }
+
+/// Whether the client has closed or must be closed.
+pub fn Flow.is_closed(f: Flow) -> bool { f.phase is .Closed }
+
+/// Tells a client that asked for a newer protocol, or for options we don't know, what we have. Send it before
+/// anything else.
+pub fn Flow.negotiate(f: Flow, mut out: std.bytes.Bytes, s: Startup) {
+    if s.minor <= LATEST_MINOR && s.unknown_options == 0 { return }
+    let at = begin(mut out, 'v')
+    out.push_u32_be((MAJOR.to_u32() << 16) | f.minor.to_u32())
+    out.push_u32_be(s.unknown_options)
+    let place: u64 = 0
+    while s.next_unknown(mut place) is .Some(name) { push_cstr(mut out, name) }
+    finish_short(mut out, at)
+}
+
+/// Asks for a password in the clear. The client's answer is a `Password`.
+pub fn Flow.ask_password(mut f: Flow, mut out: std.bytes.Bytes) {
+    f.phase = .Password
+    out.push_bytes(b"R\0\0\0\x08\0\0\0\x03")
+}
+
+/// Asks for an MD5 password. The client's answer is a `Password`.
+pub fn Flow.ask_md5(mut f: Flow, mut out: std.bytes.Bytes, salt: [u8; 4]) {
+    f.phase = .Password
+    out.push_bytes(b"R\0\0\0\x0c\0\0\0\x05")
+    out.push_bytes(salt)
+}
+
+/// Offers ways to log in. The client's answer is a `SaslStart`.
+pub fn Flow.ask_sasl(mut f: Flow, mut out: std.bytes.Bytes, mechanisms: [str]) {
+    f.phase = .SaslStart
+    let at = begin(mut out, 'R')
+    out.push_u32_be(10)
+    for m in mechanisms { push_cstr(mut out, m) }
+    out.push_byte(0)
+    finish_short(mut out, at)
+}
+
+/// The client's answer is a `SaslReply`.
+pub fn Flow.continue_sasl(mut f: Flow, mut out: std.bytes.Bytes, data: [u8]) {
+    f.phase = .SaslReply
+    push_sasl(mut out, 11, data)
+}
+
+/// The last SASL message, just before `accept`. The client doesn't answer it.
+pub fn Flow.finish_sasl(mut f: Flow, mut out: std.bytes.Bytes, data: [u8]) {
+    f.phase = .Working
+    push_sasl(mut out, 12, data)
+}
+
+priv fn push_sasl(mut out: std.bytes.Bytes, code: u32, data: [u8]) {
+    let at = begin(mut out, 'R')
+    out.push_u32_be(code)
+    out.push_bytes(data)
+    finish_short(mut out, at)
+}
+
+/// Lets the client in. Follow it with `push_parameter`s, `push_key` and `ready`.
+pub fn Flow.accept(mut f: Flow, mut out: std.bytes.Bytes) {
+    f.phase = .Command
+    out.push_bytes(b"R\0\0\0\x08\0\0\0\0")
+}
+
+/// We're done with a Query or Sync, and the client may send the next.
+pub fn Flow.ready(f: Flow, mut out: std.bytes.Bytes, status: Status) {
+    out.push_bytes(b"Z\0\0\0\x05")
+    out.push_byte(match status {
+        .Idle => 'I'
+        .InTransaction => 'T'
+        .Failed => 'E'
+    })
+}
+
+/// Starts a COPY from the client. From now on `read` gives `CopyData`, until `CopyDone` or `CopyFail`.
+pub fn Flow.copy_in(mut f: Flow, mut out: std.bytes.Bytes, format: Format, columns: u16) {
+    f.phase = .CopyIn
+    push_copy_start(mut out, 'G', format, columns)
+}
+
+/// Writes any error, the client's or ours, and says what to do next. Before the client is let in, every error is
+/// fatal, as in Postgres.
+pub fn Flow.failed(mut f: Flow, mut out: std.bytes.Bytes, e: Report) -> After {
+    if e.severity is .Log {
+        f.phase = .Closed
+        return .Close
+    }
+    let is_in = f.phase is .Command | .CopyIn
+    let severity: Severity = if !is_in && e.severity is .Error { .Fatal } else { e.severity }
+    if f.is_ancient {
+        push_ancient_error(mut out, severity, e.message)
+    } else {
+        push_report(mut out, Report { severity, ..e })
+    }
+    if f.is_lost {
+        let lost = violation(.Fatal, "terminating connection because protocol synchronization was lost")
+        push_report(mut out, lost.report())
+    }
+    if f.is_lost || severity is .Fatal | .Panic {
+        f.phase = .Closed
+        return .Close
+    }
+    f.phase = .Command
+    if !f.is_extended { return .Ready }
+    f.is_skipping = true
+    .Read
+}
+
+/// What to log when the client is gone. `rest` is what it sent that isn't done with.
+pub fn Flow.hung_up(f: Flow, rest: [u8], in_transaction: bool) -> Option<Error> {
+    match f.phase {
+        .Closed => .None
+        .Startup => if rest.is_empty() || (rest.len() < 4 && (f.ssl_asked || f.gss_asked)) {
+            .None
+        } else {
+            .Some(violation(.Log, "incomplete startup packet"))
+        }
+        .CopyIn => .Some(lost_client(.Error))
+        _ => {
+            if rest.is_empty() { return if in_transaction { .Some(lost_client(.Log)) } else { .None } }
+            .Some(violation(.Log, if rest.len() < 5 { "unexpected EOF within message length word" } else { "incomplete message from client" }))
+        }
+    }
+}
