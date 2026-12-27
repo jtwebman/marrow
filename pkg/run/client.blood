@@ -1,0 +1,430 @@
+/// One client: its transaction, and the statement it's running.
+///
+/// Nothing here waits or ends a transaction by itself. `step` says what must happen first, and is called again after.
+namespace run
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Idle
+    /// In a transaction block.
+    Open
+    /// In a block that can only be rolled back.
+    Failed
+}
+
+/// How a transaction reads.
+@derive(Copy, Eq)
+struct Modes { keeps_snapshot: bool, read_only: bool }
+
+struct Savepoint { name: str, last: Option<row.Past> }
+
+/// What's to be done with the transaction, by whoever can tell those that wait for it.
+@derive(Copy)
+pub enum Ending {
+    /// With `Store.commit`. It isn't over before the log is flushed up to there.
+    Commit
+    RollBack
+    UndoTo { last: Option<row.Past> }
+}
+
+pub enum Reply {
+    /// `out` has rows, and there may be more.
+    Rows
+    /// The statement's tag. `out` may have the last rows.
+    Done { tag: str }
+    /// Call `step` again once the reason is gone, or `refuse` if it can't go.
+    Stopped { stop: store.Stop }
+    /// Call `step` again once that's done.
+    End { how: Ending }
+    /// The transaction is undone already as far as it has to be.
+    Refused { error: expr.Error }
+}
+
+/// What every statement needs.
+pub struct Client {
+    pub session: catalog.Session
+    pub txn: store.Txn
+    pub notices: Vec<catalog.Notice>
+    state: State
+    modes: Modes
+    /// The transaction has taken a snapshot, so how it reads is settled.
+    has_read: bool
+    /// For the transactions to come.
+    usual: Modes
+    /// The snapshot of a transaction that keeps to one.
+    kept: Option<store.Snapshot>
+    savepoints: Vec<Savepoint>
+    cache: catalog.Cache
+    doing: Phase
+    stmt: sql.Id<sql.Stmt>
+    /// Whether other statements ran before in the same implicit transaction, or follow this one.
+    in_batch: bool
+    more: bool
+    most_memory: u64
+    until: u64
+    /// The parameters, with the types that the client gave. Without any, `$1` is a mistake.
+    known: Option<Vec<Option<types.Type>>>
+    params: Vec<types.Value>
+    /// The running statement's own snapshot.
+    own: Option<store.Snapshot>
+    reader: catalog.Reader
+    target: Option<catalog.Table>
+    plan: Option<Plan>
+    run: Option<Run>
+    change: Option<catalog.Change>
+    answer: Option<Answer>
+}
+
+priv enum Answer { Tag { tag: str }, Error { error: expr.Error } }
+
+@derive(Copy)
+priv enum Phase { Start, Look, Run, Change, Finish, Say }
+
+pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
+    let modes = Modes { keeps_snapshot: false, read_only: false }
+    Client {
+        session, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: modes, kept: .None, savepoints: [], cache: catalog.Cache.new(), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
+        in_batch: false, more: false, known: .None, most_memory, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, plan: .None, run: .None, change: .None, answer: .None
+    }
+}
+
+/// As `ReadyForQuery` tells it.
+pub fn Client.state(c: Client) -> State { c.state }
+
+/// The columns of the rows, once there are some or the statement is done.
+pub fn Client.outputs(c: Client) -> Vec<Output> { if c.plan is .Some(p) { p.outputs() } else { [] } }
+
+/// Gets ready for a statement. `now` is the time as a timestamptz, and `until` when its snapshot is too old by the
+/// caller's clock. `more` says that others follow in the same query, which then are one transaction.
+pub fn Client.start(mut c: Client, stmt: sql.Id<sql.Stmt>, now: i64, until: u64, more: bool) {
+    if c.state is .Idle && !c.in_batch {
+        c.session.env.now = now
+        c.modes = c.usual
+    }
+    c.in_batch = c.in_batch || more
+    c.more = more
+    c.stmt = stmt
+    c.known = .None
+    c.params.clear()
+    c.until = until
+    c.notices.clear()
+    c.plan = .None
+    c.doing = .Start
+}
+
+/// Gives the statement that was started values for its parameters. A type that isn't known is worked out.
+pub fn Client.give(mut c: Client, move known: Vec<Option<types.Type>>, move params: Vec<types.Value>) {
+    c.known = .Some(known)
+    c.params = params
+}
+
+/// Fails the running statement, or the query that couldn't even be read. Then call `step`.
+pub fn Client.refuse(mut c: Client, move error: expr.Error) {
+    c.answer = .Some(.Error { error })
+    c.doing = .Finish
+}
+
+/// Nobody is there any more: gives up whatever runs. Then roll `txn` back.
+pub fn Client.leave(mut c: Client, s: store.Store) {
+    c.close_work(s)
+    c.forget_block(s)
+}
+
+priv fn Client.close_work(mut c: Client, s: store.Store) {
+    if std.mem.take(mut c.run) is .Some(run) { run.close(s) }
+    if std.mem.take(mut c.change) is .Some(change) { change.close(s) }
+    if std.mem.take(mut c.own) is .Some(at) { s.let_go(at) }
+    c.reader = catalog.Reader.new()
+    c.target = .None
+}
+
+/// The transaction is over.
+priv fn Client.forget_block(mut c: Client, s: store.Store) {
+    if std.mem.take(mut c.kept) is .Some(at) { s.let_go(at) }
+    c.savepoints.clear()
+}
+
+/// Goes on until there are rows, it's done or it can't. The same `ast` must be given every time.
+pub fn Client.step(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast, numbers: RowNumbers, mut out: Batch) -> Reply {
+    loop {
+        match try c.advance(s, mut w, ast, numbers, mut out) {
+            .Ok(.None) => ()
+            .Ok(.Some(reply)) => return reply.clone()
+            .Err(stop) => return .Stopped { stop }
+        }
+    }
+}
+
+priv fn Client.advance(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast, numbers: RowNumbers, mut out: Batch) -> Option<Reply> fails { store.Stop } {
+    match c.doing {
+        .Start => c.begin_statement(s, ast)
+        .Look => {
+            let failed = c.attempt(s, mut w, ast)?
+            if failed is .Some(error) { c.refuse(error.clone()) }
+            .None
+        }
+        .Run => c.go_on(s, mut w, numbers, mut out)
+        .Change => c.go_on_changing(s, mut w, ast)
+        .Finish => c.finish(s)
+        .Say => {
+            c.doing = .Say
+            match std.mem.take(mut c.answer) {
+                .Some(.Error { error }) => .Some(.Refused { error })
+                .Some(.Tag { tag }) => .Some(.Done { tag })
+                .None => .Some(.Done { tag: "" })
+            }
+        }
+    }
+}
+
+// ---- transactions ----
+
+priv fn Client.say(mut c: Client, tag: str) -> Option<Reply> {
+    c.answer = .Some(.Tag { tag: tag.clone() })
+    c.doing = .Say
+    .None
+}
+
+priv fn Client.warn(mut c: Client, code: str, message: str) { c.notices.push(catalog.Notice { code: code.clone(), message: message.clone(), warning: true }) }
+
+priv fn Client.fail_with(mut c: Client, code: str, message: str) -> Option<Reply> {
+    c.refuse(refused(code, message))
+    .None
+}
+
+/// The word for a statement in errors, and its tag when there's no count in it.
+priv fn word_for(stmt: sql.Stmt) -> str {
+    match stmt {
+        .Insert(_) => "INSERT"
+        .Update(_) => "UPDATE"
+        .Delete(_) => "DELETE"
+        .CreateTable(_) => "CREATE TABLE"
+        .CreateSchema { .. } => "CREATE SCHEMA"
+        .Drop { kind, .. } => if kind is .Table { "DROP TABLE" } else { "DROP SCHEMA" }
+        .Truncate { .. } => "TRUNCATE TABLE"
+        _ => "SELECT"
+    }
+}
+
+priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> Option<Reply> {
+    let stmt = ast.stmt(c.stmt)
+    if c.state is .Failed && !(stmt is .Commit { .. } | .Rollback { .. } | .RollbackTo { .. }) {
+        return c.fail_with("25P02", "current transaction is aborted, commands ignored until end of transaction block")
+    }
+    match stmt {
+        .Select { .. } | .Insert(_) | .Update(_) | .Delete(_) => c.doing = .Look
+        .CreateTable(_) | .CreateSchema { .. } | .Drop { .. } | .Truncate { .. } => {
+            if c.modes.read_only { return c.fail_with("25006", "cannot execute ${word_for(stmt)} in a read-only transaction") }
+            c.keep_snapshot(s)
+            c.change = .Some(catalog.Change.new(ast, c.stmt, c.txn))
+            c.doing = .Change
+        }
+        .Begin { modes } => {
+            if c.state is .Open { c.warn("25001", "there is already a transaction in progress") }
+            if c.set_modes(modes) is .Some(error) {
+                c.refuse(error.clone())
+                return .None
+            }
+            c.state = .Open
+            return c.say("BEGIN")
+        }
+        .Commit { chain } => return c.end_block(s, true, chain)
+        .Rollback { chain } => return c.end_block(s, false, chain)
+        .Savepoint { name } => {
+            if !(c.state is .Open) { return c.fail_with("25P01", "SAVEPOINT can only be used in transaction blocks") }
+            c.savepoints.push(Savepoint { name: ast.text(name).to_owned(), last: c.txn.last })
+            return c.say("SAVEPOINT")
+        }
+        .Release { name } => {
+            if !(c.state is .Open) { return c.fail_with("25P01", "RELEASE SAVEPOINT can only be used in transaction blocks") }
+            let .Some(i) = c.savepoint(ast.text(name).to_owned()) else { return c.fail_with("3B001", "savepoint \"${ast.text(name)}\" does not exist") }
+            c.savepoints.truncate(i)
+            return c.say("RELEASE")
+        }
+        .RollbackTo { name } => {
+            if c.state is .Idle { return c.fail_with("25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks") }
+            let .Some(i) = c.savepoint(ast.text(name).to_owned()) else { return c.fail_with("3B001", "savepoint \"${ast.text(name)}\" does not exist") }
+            c.savepoints.truncate(i + 1)
+            c.state = .Open
+            let last = c.savepoints[i].last
+            let _ = c.say("ROLLBACK")
+            return .Some(.End { how: .UndoTo { last } })
+        }
+        .SetTransaction { modes, session } => {
+            if session {
+                if modes.isolation is .Some(.Serializable) { return c.fail_with("0A000", "not supported yet: serializable transactions") }
+                c.usual = changed_modes(c.usual, modes)
+            } else if c.state is .Idle && !c.in_batch {
+                c.warn("25P01", "SET TRANSACTION can only be used in transaction blocks")
+            } else if c.set_modes(modes) is .Some(error) {
+                c.refuse(error.clone())
+                return .None
+            }
+            return c.say("SET")
+        }
+        _ => {
+            c.refuse(unsupported("this statement", 0))
+        }
+    }
+    .None
+}
+
+/// The last savepoint of that name.
+priv fn Client.savepoint(c: Client, name: str) -> Option<u64> {
+    let i = c.savepoints.len()
+    while i > 0 {
+        i -= 1
+        if c.savepoints[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn changed_modes(old: Modes, m: sql.Modes) -> Modes {
+    let keeps = if m.isolation is .Some(level) { level is .RepeatableRead } else { old.keeps_snapshot }
+    Modes { keeps_snapshot: keeps, read_only: m.read_only ?? old.read_only }
+}
+
+/// Changes how the current transaction reads, or says why not.
+priv fn Client.set_modes(mut c: Client, m: sql.Modes) -> Option<expr.Error> {
+    if m.isolation is .Some(.Serializable) { return .Some(unsupported("serializable transactions", 0)) }
+    let new = changed_modes(c.modes, m)
+    let begun = c.has_read
+    if new.keeps_snapshot != c.modes.keeps_snapshot {
+        if begun { return .Some(refused("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query")) }
+        if c.savepoints.len() > 0 { return .Some(refused("25001", "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction")) }
+    }
+    if c.modes.read_only && !new.read_only {
+        if c.savepoints.len() > 0 { return .Some(refused("25001", "cannot set transaction read-write mode inside a read-only transaction")) }
+        if begun { return .Some(refused("25001", "transaction read-write mode must be set before any query")) }
+    }
+    c.modes = new
+    .None
+}
+
+priv fn Client.end_block(mut c: Client, s: store.Store, commits: bool, chain: bool) -> Option<Reply> {
+    let word = if commits { "COMMIT" } else { "ROLLBACK" }
+    let was = c.state
+    if was is .Idle {
+        if chain { return c.fail_with("25P01", "$word AND CHAIN can only be used in transaction blocks") }
+        c.warn("25P01", "there is no transaction in progress")
+    }
+    let good = commits && !(was is .Failed)
+    c.forget_block(s)
+    c.has_read = false
+    c.in_batch = false
+    c.state = if chain { .Open } else { .Idle }
+    if !chain { c.modes = c.usual }
+    let _ = c.say(if good { "COMMIT" } else { "ROLLBACK" })
+    .Some(.End { how: if good { .Commit } else { .RollBack } })
+}
+
+/// Ends a statement: in a block of its own the transaction too, and after an error whatever it did.
+priv fn Client.finish(mut c: Client, s: store.Store) -> Option<Reply> {
+    c.close_work(s)
+    c.doing = .Say
+    let failed = c.answer is .Some(.Error { .. })
+    if c.state is .Idle {
+        if !failed && c.more { return .None }
+        c.forget_block(s)
+        c.has_read = false
+        c.in_batch = false
+        return .Some(.End { how: if failed { .RollBack } else { .Commit } })
+    }
+    if !failed || c.state is .Failed { return .None }
+    c.state = .Failed
+    if c.savepoints.len() > 0 { return .Some(.End { how: .UndoTo { last: c.savepoints[c.savepoints.len() - 1].last } }) }
+    c.forget_block(s)
+    .Some(.End { how: .RollBack })
+}
+
+// ---- queries ----
+
+/// In a transaction that keeps to one snapshot, takes it with the first statement that reads.
+priv fn Client.keep_snapshot(mut c: Client, s: store.Store) {
+    c.has_read = true
+    if c.modes.keeps_snapshot && c.kept.is_none() { c.kept = .Some(s.snapshot(c.until)) }
+}
+
+priv fn Client.attempt(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast) -> Option<expr.Error> fails { store.Stop } {
+    try {
+        c.look(s, mut w, ast)?
+        .None
+    } catch {
+        expr.Error { code, message, detail, hint, position } => .Some(expr.Error { code, message, detail, hint, position })
+        e => fail e
+    }
+}
+
+/// Finds the tables, holds the one that will change, and plans the statement.
+priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast) fails { store.Stop, expr.Error } {
+    let names = names_in(ast, c.stmt)?
+    c.keep_snapshot(s)
+    if c.kept.is_none() && c.own.is_none() { c.own = .Some(s.snapshot(c.until)) }
+    let .Some(at) = if c.kept is .Some(x) { c.kept } else { c.own } else { return }
+    if names.target is .Some(id) && c.target.is_none() {
+        let t = c.reader.find(s, mut w, store.View { at, txn: c.txn.id }, c.session, ast, id, mut c.cache)?
+        check_target(ast, c.stmt, t)?
+        if !catalog.hold(s, mut c.txn, t)? {
+            if c.kept is .Some(_) { c.check_kept(s, mut w, t)? } else {
+                c.look_again(s)
+                return
+            }
+        }
+        c.target = .Some(t)
+    }
+    let source: Option<catalog.Table> = if names.source is .Some(id) { .Some(c.reader.find(s, mut w, store.View { at, txn: c.txn.id }, c.session, ast, id, mut c.cache)?) } else { .None }
+    let p = plan(ast, c.stmt, c.target, source, if c.known is .Some(known) { expr.Params.of(known) } else { expr.Params.none() }, c.session.env)?
+    if c.modes.read_only && !(p is .Query(_)) { fail refused("25006", "cannot execute ${word_for(ast.stmt(c.stmt))} in a read-only transaction") }
+    for message in p.warnings() { c.warn("22023", message) }
+    c.run = .Some(Run.new(p, With { params: c.params.clone(), env: c.session.env.clone(), most_memory: c.most_memory })?)
+    c.plan = .Some(p)
+    c.doing = .Run
+}
+
+/// The table may have changed just before it was held, so it's looked up again with a new snapshot.
+priv fn Client.look_again(mut c: Client, s: store.Store) {
+    if std.mem.take(mut c.own) is .Some(at) { s.let_go(at) }
+    c.reader = catalog.Reader.new()
+}
+
+priv fn Client.check_kept(c: Client, s: store.Store, mut w: store.Worker, t: catalog.Table) fails { store.Stop, expr.Error } {
+    let now = s.snapshot(c.until)
+    defer s.let_go(now)
+    catalog.check_still(s, mut w, store.View { at: now, txn: c.txn.id }, t)?
+}
+
+priv fn Client.go_on(mut c: Client, s: store.Store, mut w: store.Worker, numbers: RowNumbers, mut out: Batch) -> Option<Reply> {
+    let .Some(p) = c.plan else { return .None }
+    let .Some(run) = std.mem.take(mut c.run) else { return .None }
+    let .Some(at) = if c.kept is .Some(_) { c.kept } else { c.own } else { return .None }
+    let sight = Sight { at, is_kept: c.kept.is_some(), until: c.until }
+    let got = run.step(s, mut w, mut c.txn, sight, p, numbers, mut out)
+    c.run = .Some(run)
+    match got {
+        .Rows => return .Some(.Rows)
+        .Stopped { stop } => return .Some(.Stopped { stop })
+        .Refused { error } => c.refuse(error.clone())
+        .Done { count } => {
+            c.answer = .Some(.Tag { tag: match p { .Query(_) => "SELECT $count", .Insert(_) => "INSERT 0 $count", .Edit(e) => "${if e.deletes { "DELETE" } else { "UPDATE" }} $count" } })
+            c.doing = .Finish
+        }
+    }
+    .None
+}
+
+priv fn Client.go_on_changing(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast) -> Option<Reply> {
+    let .Some(change) = std.mem.take(mut c.change) else { return .None }
+    match change.step(s, mut w, mut c.txn, ast, c.session, c.until) {
+        .Stopped { stop } => {
+            c.change = .Some(change)
+            return .Some(.Stopped { stop })
+        }
+        .Done => {
+            c.answer = .Some(.Tag { tag: word_for(ast.stmt(c.stmt)) })
+            c.doing = .Finish
+        }
+        .Refused { error } => c.refuse(error.clone())
+    }
+    for n in change.notices { c.notices.push(n.clone()) }
+    .None
+}

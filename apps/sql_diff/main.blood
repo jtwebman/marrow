@@ -1,0 +1,160 @@
+namespace sql_diff
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Bug } {
+    let input = std.sys.Stdio.read_all_bytes(1 << 30)?.into_str()?
+    std.sys.Stdio.write_out(answer_all(input)?)?
+}
+
+struct Bug { what: str }
+
+const PAGE: u64 = 4096
+/// Few enough that scripts with long values have to wait for pages.
+const FRAMES: u64 = 256
+
+fn answer_all(input: str) -> str fails { Bug } {
+    let out: str = ""
+    let script: Vec<str> = []
+    let any = false
+    for line in input.lines() {
+        if line != "---" {
+            script.push(unescaped(line))
+            continue
+        }
+        if any { out.push(answer_script(script)?) }
+        script.clear()
+        any = true
+    }
+    out.push(answer_script(script)?)
+    out
+}
+
+fn escaped(s: str) -> str { s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") }
+
+fn unescaped(s: str) -> str {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            i += 1
+            out.push(match b[i] { 't' => '\t', 'n' => '\n', 'r' => '\r', c => c })
+        } else { out.push(b[i]) }
+        i += 1
+    }
+    out.into_str() ?? s
+}
+
+/// Answers a script in a database of its own.
+fn answer_script(script: Vec<str>) -> str fails { Bug } {
+    let out: str = ""
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = match try store.create_store("sql.db", store.NewFile { page_size: PAGE, database: 7 }, FRAMES, 1) {
+            .Ok(o) => (move o).take(mut open)
+            .Err(_) => fail Bug { what: "no database" }
+        }
+        defer s.close()
+        let .Some(pw) = open else { fail Bug { what: "no writer" } }
+        if (try catalog.prepare(s, mut pw)).is_err() { fail Bug { what: "no catalog" } }
+        let w = store.Worker.new(PAGE, 4)
+        let env = types.Env.new(1_600_000_000_000_000 - 946_684_800_000_000, types.Zone.utc())
+        let c = run.Client.new(catalog.Session.new("postgres", "postgres", env), 64 << 20)
+        let numbers = run.RowNumbers.new()
+        defer numbers.free()
+        for line in script {
+            out.push(answer(mut c, s, mut w, mut pw, numbers, line)?)
+            out.push("\n")
+        }
+        c.leave(s)
+        end(mut c, s, mut w, mut pw, .RollBack)?
+        audit_all(s, mut w, mut pw, c.session.env)?
+    }
+    out
+}
+
+fn clear(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, stop: store.Stop) needs { std.sys.Fs } fails { Bug } {
+    if (try catalog.clear(s, mut w, mut pw, stop)).is_err() { fail Bug { what: "stopped for good: ${std.text.show(stop)}" } }
+}
+
+fn end(mut c: run.Client, s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, how: run.Ending) needs { std.sys.Fs } fails { Bug } {
+    loop {
+        let stop = match how {
+            .Commit => (try s.commit(mut w, mut c.txn)).err()
+            .RollBack => (try s.roll_back(mut w, mut c.txn)).err()
+            .UndoTo { last } => (try s.undo_to(mut w, mut c.txn, last)).err()
+        }
+        let .Some(why) = stop else { break }
+        clear(s, mut w, mut pw, why)?
+    }
+    if (try s.flush()).is_err() { fail Bug { what: "not flushed" } }
+}
+
+fn error_line(e: expr.Error) -> str { "err\t${e.code}\t${escaped(e.message)}\t${escaped(e.detail)}\t${escaped(e.hint)}\t${e.position}" }
+
+fn answer(mut c: run.Client, s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, numbers: run.RowNumbers, line: str) -> str needs { std.sys.Fs } fails { Bug } {
+    let ast = sql.parse("") ?? fail Bug { what: "can't read nothing" }
+    match try sql.parse(line) {
+        .Ok(a) => {
+            ast = a.clone()
+            if ast.statements.is_empty() { return "ok\t" }
+            c.start(ast.statements[0].stmt, c.session.env.now, std.u64.MAX, false)
+        }
+        .Err(e) => c.refuse(expr.Error { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), position: e.position })
+    }
+    let out = run.Batch.new()
+    let rows: str = ""
+    let said = loop {
+        let reply = c.step(s, mut w, ast, numbers, mut out)
+        show_rows(c, out, mut rows)
+        out.clear()
+        match reply {
+            .Rows => ()
+            .Stopped { stop } => clear(s, mut w, mut pw, stop)?
+            .End { how } => end(mut c, s, mut w, mut pw, how)?
+            .Done { tag } => break "ok\t$tag${show_columns(c)}$rows"
+            .Refused { error } => break error_line(error)
+        }
+    }
+    for n in c.notices { said.push("\t${if n.warning { "warning" } else { "notice" }}\t${n.code}\t${escaped(n.message)}\t${escaped(n.detail)}") }
+    said
+}
+
+fn show_columns(c: run.Client) -> str {
+    let out: str = ""
+    for o in c.outputs() { out.push("\t${escaped(o.name)}:${o.of.full_name(o.typmod)}") }
+    out
+}
+
+fn show_rows(c: run.Client, b: run.Batch, mut out: str) {
+    for i in 0..b.rows {
+        out.push("\t|")
+        for v in b.row(i) {
+            out.push("\t")
+            out.push(if v.is_null() { "\\N" } else { escaped(v.to_text(c.session.env)) })
+        }
+    }
+}
+
+fn audit_all(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, env: types.Env) needs { std.sys.Fs } fails { Bug } {
+    let v = store.View { at: s.snapshot(std.u64.MAX), txn: 0 }
+    defer s.let_go(v.at)
+    let wrong = loop { match try audit_seen(s, mut w, v, env) { .Ok(x) => break x.clone(), .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+    if wrong != "" { fail Bug { what: wrong } }
+}
+
+fn audit_seen(s: store.Store, mut w: store.Worker, v: store.View, env: types.Env) -> str fails { store.Stop } {
+    try {
+        let r = catalog.Reader.new()
+        for (id, schema) in r.schemas(s, mut w, v)? {
+            for (table, _) in r.tables(s, mut w, v, id)? {
+                let .Some(t) = r.load(s, mut w, v, table, schema)? else { return "a table without rows" }
+                let wrong = run.audit(s, mut w, v, t, env)?
+                if wrong != "" { return wrong }
+            }
+        }
+        ""
+    } catch {
+        expr.Error { message, .. } => message
+        e => fail e
+    }
+}
