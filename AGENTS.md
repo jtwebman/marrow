@@ -63,7 +63,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - An interpolated string passed straight into a call inside `fail ..` is refused with a misleading `BorrowedReturn`. Bind it with `let` first.
 - Indexing a big `const` array copies all of it onto the stack in unoptimised builds (`KEYWORDS`: 32 KB for each level of nesting). Bind it to a slice first: `let all: [T] = TABLE`.
 - A method named `next` is taken for `std.Iter`, and one named `copy` can't be declared.
-- Helpers share one scratch folder. Give each its own uniquely named folder there, and delete only that one.
+- Helpers share one scratch folder. Give each its own uniquely named folder there, keep scripts in it too, and delete only that one. One helper ran another's script of the same name and changed its files.
 - Don't run two `blood build`s in one workspace at the same time.
 - `Map` and `Set` can be slowed down by hostile keys. Use `std.SecureMap` for anything a client controls.
 - Keep `.with { .. }` blocks one line long and do the work in a function: `x.with { mut b => try s.work(mut b, ..) }`. Nesting two while changing an outer variable fails with `block_expand`.
@@ -82,6 +82,9 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
 - `blood test` remembers what passed. `BLOOD_NO_VERDICT_CACHE=1` runs it again anyway.
 - `blood lint` exits 1 for a warning, which fails the full set. Advice doesn't.
+- `"$CONST"` in a string isn't bound: write `"${CONST}"`. `??` binds looser than `==`, so write `(a ?? b) == c`.
+- A `str` parameter's `.clone()` counts as borrowed when the caller passes a view: copy it with `push` into a new `str` (`calls.owned`).
+- `dbg` shows nothing for a test that passes, or that runs out of time.
 - A struct literal in the header of `if`, `while` or `match` doesn't parse. Bind it first.
 - Methods of a trait can't have `needs`. Pass in what they would ask for, such as the time.
 - `blood check` passes some code that `blood test` refuses (`BorrowedDef`), such as `c.a.step(c.db, mut c.b)` where `db` is a `view`. Keep what changes in a struct of its own and pass the rest as arguments.
