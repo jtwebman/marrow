@@ -1,0 +1,194 @@
+namespace marrow
+
+/// All that a COPY gives, and in how many pieces, or the SQLSTATE it fails with.
+priv fn given(mut c: Connection, query: str) -> (str, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let (out, pieces) = (std.bytes.Bytes.new(), 0u64)
+    let got: Result<(), expr.Error> = try {
+        c.copy_out(query)?
+        while c.take_data(mut out)? { pieces += 1 }
+    }
+    match got {
+        .Ok(_) => (std.text.from_utf8_lossy(out), pieces)
+        .Err(e) => (e.code.clone(), 0)
+    }
+}
+
+/// What loading `data` cut up into pieces gives: the tag, or the SQLSTATE and where in the data.
+priv fn loaded(mut c: Connection, query: str, data: [u8], mut r: std.rand.Rng) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let got: Result<str, expr.Error> = try {
+        c.copy_in(query)?
+        let from: u64 = 0
+        while from < data.len() {
+            let to = std.num.min(from + r.below(1 + if r.below(3) == 0 { 4 } else { data.len() }), data.len())
+            c.send(data[from..to])?
+            from = to
+        }
+        c.end_copy()?
+    }
+    match got {
+        .Ok(tag) => tag.clone()
+        .Err(e) => if e.context.is_empty() { e.code.clone() } else { "${e.code} ${e.context}" }
+    }
+}
+
+priv const MAKE: str = "create table t (a int primary key, b text, c numeric(6,2), d bool, e varchar(5), f timestamptz, g float8)"
+
+priv fn random_row(mut r: std.rand.Rng, i: u64) -> Vec<types.Value> {
+    let texts: Vec<str> = ["", "x", "\\N", "a\tb\nc", "\"quoted\", or not", "\\.", "é ü", std.text.repeat("long ", 3000)]
+    let row: Vec<types.Value> = [.Int4(i.to_i32()), .Text(texts[r.below(texts.len())].clone()), .Null, .Bool(r.below(2) == 0), .Text("v${r.below(999)}"), .Timestamptz(r.below(1 << 50).to_i64()), .Float8(r.below(1000).to_f64() / 7.0)]
+    for k in 1..row.len() { if r.below(6) == 0 { row[k] = .Null } }
+    row
+}
+
+test "what a COPY gave can be loaded again, in every format and however it's cut up" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let r = std.rand.seeded(std.hash.mix64(seed))
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        std.test.assert_eq("table", asked(mut c, MAKE), "CREATE TABLE")
+        let rows = r.below(60)
+        c.copy_in("copy t from stdin (format binary)")?
+        for i in 0..rows { c.send_row(random_row(mut r, i))? }
+        std.test.assert_eq("rows", c.end_copy()? == "COPY $rows", true)
+        let whole = asked(mut c, "select * from t")
+        for how in ["", "(format csv, header)", "(format binary)", "(format csv, delimiter ';', null 'none', force_quote *)", "(header match)"] {
+            let out = std.bytes.Bytes.new()
+            c.copy_out("copy t to stdout ${how.replace("header match", "header")}")?
+            while c.take_data(mut out)? {}
+            std.test.assert_eq("tag", c.tag() == "COPY $rows" && !c.take_data(mut out)?, true)
+            std.test.assert_eq("emptied", asked(mut c, "truncate t"), "TRUNCATE TABLE")
+            let into = how.replace(", force_quote *", "")
+            let tag = loaded(mut c, "copy t from stdin $into", out, mut r)
+            std.test.assert_eq("$how: $tag", tag == "COPY $rows", true)
+            assert asked(mut c, "select * from t") == whole
+        }
+    }
+}
+
+test "a COPY that goes wrong, or is given up, leaves nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let r = std.rand.seeded(1)
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        std.test.assert_eq("table", asked(mut c, "create table t (a int primary key, b int8)"), "CREATE TABLE")
+        std.test.assert_eq("a row", asked(mut c, "insert into t values (5, 5)"), "INSERT 0 1")
+        let cases: Vec<(str, str, str)> = [
+            ("copy t from stdin", "1\t2\n2\tx\n", "22P02 COPY t, line 2, column b: \"x\"")
+            ("copy t from stdin", "1\t2\n5\t1\n", "23505 COPY t, line 2")
+            ("copy t from stdin", "1\n", "22P04 COPY t, line 1: \"1\"")
+            ("copy t from stdin (format binary)", "not binary at all", "22P04")
+            ("copy nope from stdin", "", "42P01")
+            ("copy t from '/tmp/x'", "", "42501")
+            ("copy t to stdout", "", "42601")
+            ("select 1", "", "42601")
+            ("copy t from stdin; select 1", "", "42601")
+            ("copy t frm stdin", "", "42601")
+        ]
+        for (query, data, wanted) in cases {
+            let got = loaded(mut c, query, std.bytes.of_str(data), mut r)
+            std.test.assert_eq("$query: $got", got == wanted, true)
+            std.test.assert_eq("after $query", asked(mut c, "select * from t"), "5|5")
+        }
+        // Whatever comes next gives it up.
+        for next in ["select * from t", "copy t from stdin", "leave"] {
+            c.copy_in("copy t from stdin")?
+            c.send(b"1\t1\n2\t")?
+            if next == "leave" { c.cancel() } else if next.starts_with("copy") { c.copy_in(next)? } else { std.test.assert_eq("given up", asked(mut c, next), "5|5") }
+        }
+        std.test.assert_eq("nothing", asked(mut c, "select * from t"), "5|5")
+        // In a block it goes with the block.
+        std.test.assert_eq("begin", asked(mut c, "begin"), "BEGIN")
+        std.test.assert_eq("loaded", loaded(mut c, "copy t from stdin", b"1\t1\n", mut r), "COPY 1")
+        std.test.assert_eq("bad", loaded(mut c, "copy t from stdin", b"1\t1\n", mut r), "23505 COPY t, line 1")
+        std.test.assert_eq("failed", asked(mut c, "select 1"), "25P02")
+        std.test.assert_eq("rollback", asked(mut c, "rollback"), "ROLLBACK")
+        std.test.assert_eq("undone", asked(mut c, "select * from t"), "5|5")
+        // Rows that were skipped are told of.
+        std.test.assert_eq("skipped", loaded(mut c, "copy t from stdin (on_error ignore)", b"1\tx\n2\t2\n", mut r), "COPY 1")
+        assert c.take_notices().len() == 1
+        std.test.assert_eq("given", given(mut c, "copy (select b, a from t order by a desc) to stdout (format csv, header)").0, "b,a\n5,5\n2,2\n")
+        std.test.assert_eq("nothing given", given(mut c, "copy (select a from t where a > 9) to stdout").0, "")
+        std.test.assert_eq("wrong way", given(mut c, "copy t from stdin").0, "42601")
+        std.test.assert_eq("a mistake in the middle", given(mut c, "copy (select 1 / (a - 5) from t order by a) to stdout").0, "22012")
+    }
+}
+
+/// The SQLSTATE of a call that doesn't fit what's going on.
+priv fn code_of<T>(r: Result<T, expr.Error>) -> str { if r is .Err(e) { e.code.clone() } else { "" } }
+
+test "calls that don't fit the running COPY are refused, and it goes on" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let none = std.bytes.Bytes.new()
+        std.test.assert_eq("table", asked(mut c, "create table t (a int primary key, b text)"), "CREATE TABLE")
+        assert code_of(try c.send(b"1")) == "55000" && code_of(try c.end_copy()) == "55000" && code_of(try c.take_data(mut none)) == "55000"
+        std.test.assert_eq("as a query", asked(mut c, "copy t to stdout"), "55000")
+        std.test.assert_eq("in a script", code_of(try c.run("copy t from stdin")), "55000")
+
+        c.copy_in("copy t from stdin")?
+        assert code_of(try c.fetch()) == "55000" && code_of(try c.take_data(mut none)) == "55000" && code_of(try c.send_row([.Int4(1), .Null])) == "55000"
+        c.send(b"1\tone\n")?
+        std.test.assert_eq("bytes", c.end_copy()?, "COPY 1")
+
+        c.copy_in("copy t from stdin (format binary)")?
+        std.test.assert_eq("too few", code_of(try c.send_row([.Int4(2)])), "22P04")
+        std.test.assert_eq("another type", code_of(try c.send_row([.Int8(2), .Null])), "42804")
+        c.send_row([.Int4(2), .Bpchar("two")])?
+        std.test.assert_eq("bytes among rows", code_of(try c.send(b"1")), "55000")
+        std.test.assert_eq("rows", c.end_copy()?, "COPY 1")
+
+        c.copy_out("copy t to stdout")?
+        assert code_of(try c.send(b"1")) == "55000" && code_of(try c.end_copy()) == "55000" && code_of(try c.fetch()) == "55000"
+        let out = std.bytes.Bytes.new()
+        while c.take_data(mut out)? {}
+        std.test.assert_eq("all of it", std.text.from_utf8_lossy(out), "1\tone\n2\ttwo\n")
+        // A header comes once, though there's no row.
+        std.test.assert_eq("only a header", given(mut c, "copy (select a from t where a > 5) to stdout (header)").0, "a\n")
+    }
+}
+
+test "a COPY holds only a little of what it moves" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        std.test.assert_eq("table", asked(mut c, "create table t (a int primary key, b text)"), "CREATE TABLE")
+        let before = db.house.store.memory_used()
+        let (most, filler) = (0u64, std.text.repeat("some text ", 100))
+        c.copy_in("copy t from stdin")?
+        for part in 0u64..40 {
+            let data = ""
+            for i in 0u64..500 { data.push("${part * 500 + i}\t$filler\n") }
+            c.send(std.bytes.of_str(data))?
+            most = std.num.max(most, db.house.store.memory_used())
+        }
+        std.test.assert_eq("loaded", c.end_copy()?, "COPY 20000")
+        std.test.assert_eq("memory went from $before to $most", most < before + 4_000_000, true)
+        let (piece, longest, whole) = (std.bytes.Bytes.new(), 0u64, 0u64)
+        c.copy_out("copy t to stdout")?
+        while c.take_data(mut piece)? {
+            longest = std.num.max(longest, piece.len())
+            whole += piece.len()
+            piece.clear()
+        }
+        std.test.assert_eq("$whole bytes in pieces of up to $longest", whole > 20_000_000 && longest < 1_000_000, true)
+        // A row that never ends is refused before it takes all memory.
+        c.copy_in("copy t from stdin")?
+        let code = ""
+        for _ in 0u64..100 {
+            code = code_of(try c.send(std.bytes.of_str(filler.repeat(100))))
+            if code != "" { break }
+        }
+        std.test.assert_eq("a row without an end gave $code", code == "54000" || code == "53200", true)
+        std.test.assert_eq("still there", asked(mut c, "select count(*) from t"), "20000")
+        assert db.house.store.memory_used() < before + 4_000_000
+    }
+}

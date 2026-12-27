@@ -5,7 +5,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, basic SQL on one table at a time, the library, the shell, and a server that `psql`, psycopg and node-postgres can use, with `COPY`, settings and time limits. Tested on Windows, Linux and a Mac.
-- In progress: S4-1e (gaps), with S3-4d (rows that don't fit in memory) and S2-8b (disk reserve) side by side.
+- In progress: S4-1e (gaps) and S4-3e (`COPY` in the library) wait for the full set, with S3-4d (rows that don't fit in memory) and S2-8b (disk reserve) under way.
 
 ## Questions for the user
 None right now.
@@ -233,7 +233,8 @@ None right now.
 - done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
 
 ### S4-3e `COPY` in the library
-- status: todo
+- status: doing
+- note: `pkg/marrow/moving.blood`: `copy_in`, `send`, `send_row`, `end_copy`, `copy_out`, `take_data`. The shell uses them, and prints what `psql` does. Waits for the full set.
 - deps: S4-3b
 - do: `COPY` for programs that embed Marrow (`marrow.Connection`), which now get `0A000`: give it rows or bytes in pieces, and take them in pieces.
 - done when: the library loads and writes the same data as the server, with the same errors, and never holds all of it in memory.
@@ -256,7 +257,7 @@ None right now.
 - status: doing
 - note: `SIGTERM` and Ctrl-C stop the server in good order (`Loop.stop_on`, `Loop.wind_up`), except on Windows, where Blood's watcher has no file to wait for. Also done: table and column numbers in `RowDescription`, `54011` before anything is changed, `25P02` for portals of a failed transaction, and `VACUUM` beside a query that waits. Decided and written down: `fillfactor` does nothing, a constant that fails is told at `Parse`, and whoever loses a race for a name gets the same error as if they had come later.
 - deps: S4-2
-- do: Threads that change tables under the race detector.
+- do: what is left of `S3-3` and `S4-2` that is too small for a task of its own.
 - done when: each is done with a test, or refused with a clear error and listed in `docs/server.md`.
 
 ### S4-1b Many connections

@@ -16,51 +16,47 @@ struct Shell { name: str, is_tty: bool, failed: bool, table: Option<Table>, out:
 fn converse(mut c: marrow.Connection, name: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let sh = Shell { name: name.clone(), is_tty: std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1), failed: false, table: .None, out: "" }
     if sh.is_tty { std.sys.Stdio.write_out("Marrow ${marrow.VERSION}. Type \\? for help.\n")? }
-    let (input, s) = (std.bytes.Bytes.new(), Splitter.new())
+    let (input, s) = (Input.new(), Splitter.new())
     loop {
-        if sh.is_tty { std.sys.Stdio.write_out(sh.prompt(c, s))? }
-        let is_over = !read_lines(mut input)?
-        let .Ok(lines) = try take_lines(mut input, is_over) else {
-            sh.failed = true
-            std.sys.Stdio.eprintln("ERROR:  the input isn't valid UTF-8")
-            if sh.is_tty && !is_over { continue }
-            return false
-        }
-        let from = 0u64
-        while from < lines.len() {
-            let end = std.bytes.find_byte(lines, from, lines.len(), '\n') + 1
-            let line = lines[from..end].clone()
-            from = end
+        if sh.is_tty && !input.has_line() { std.sys.Stdio.write_out(sh.prompt(c, s))? }
+        while input.next_line()? is .Some(bytes) {
+            let .Ok(line) = try std.text.from_utf8(bytes) else {
+                sh.failed = true
+                std.sys.Stdio.eprintln("ERROR:  the input isn't valid UTF-8")
+                if sh.is_tty { break }
+                return false
+            }
             if !s.is_waiting() && line.trim_start().starts_with("\\") {
                 if line.trim() == "\\q" { return sh.is_tty || !sh.failed }
                 sh.command(line.trim())?
             } else {
                 s.feed(line)
                 while s.next_one() is .Some(statement) {
-                    sh.execute(mut c, statement)?
+                    sh.execute(mut c, statement, mut input, true)?
                     if sh.failed && !sh.is_tty { return false }
                 }
             }
             if sh.failed && !sh.is_tty { return false }
+            if sh.is_tty && !input.has_line() { break }
         }
-        if is_over { break }
+        if input.is_over { break }
     }
     if s.rest() is .Some(statement) {
-        if sh.is_tty { std.sys.Stdio.write_out("\n")? } else { sh.execute(mut c, statement)? }
+        if sh.is_tty { std.sys.Stdio.write_out("\n")? } else { sh.execute(mut c, statement, mut input, true)? }
     }
     sh.is_tty || !sh.failed
 }
 
-/// Runs the statements in `script`, up to the first that fails.
+/// Runs the statements in `script`, up to the first that fails. A COPY takes all of the input.
 fn execute_all(mut c: marrow.Connection, script: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let sh = Shell { name: "", is_tty: false, failed: false, table: .None, out: "" }
-    let s = Splitter.new()
+    let (input, s) = (Input.new(), Splitter.new())
     s.feed("$script\n")
     while s.next_one() is .Some(statement) {
-        sh.execute(mut c, statement)?
+        sh.execute(mut c, statement, mut input, false)?
         if sh.failed { return false }
     }
-    if s.rest() is .Some(statement) { sh.execute(mut c, statement)? }
+    if s.rest() is .Some(statement) { sh.execute(mut c, statement, mut input, false)? }
     !sh.failed
 }
 
@@ -79,7 +75,16 @@ priv fn Shell.command(mut sh: Shell, what: str) needs { std.sys.Stdio } fails { 
     std.sys.Stdio.eprintln("unknown command $what. Try \\? for help.")
 }
 
-priv fn Shell.execute(mut sh: Shell, mut c: marrow.Connection, statement: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+/// How much of a COPY's data is handed over at a time.
+const PILE: u64 = 64 << 10
+
+/// `is_script`: the data of a COPY stands in lines of its own after the statement, up to one with `\.`.
+priv fn Shell.execute(mut sh: Shell, mut c: marrow.Connection, statement: str, mut input: Input, is_script: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    match marrow.copy_way(statement) {
+        .Some(.In) => return sh.load(mut c, statement, mut input, is_script)?
+        .Some(.Out) => return sh.write_out(mut c, statement)?
+        .None => ()
+    }
     match try c.start(statement, []) {
         .Ok(_) => sh.show(mut c, statement)?
         .Err(e) => sh.complain(statement, e)
@@ -121,6 +126,48 @@ priv fn Shell.show(mut sh: Shell, mut c: marrow.Connection, statement: str) need
     std.sys.Stdio.write_out(out)?
 }
 
+priv fn Shell.load(mut sh: Shell, mut c: marrow.Connection, statement: str, mut input: Input, is_script: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let wrong: Option<expr.Error> = (try c.copy_in(statement)).err()
+    // Without the COPY nobody knows whether these lines are data.
+    let may_take = wrong is .None
+    if may_take && sh.is_tty { std.sys.Stdio.write_out("Type the rows, and then \\. in a line of its own.\n")? }
+    let pile = std.bytes.Bytes.new()
+    while may_take {
+        if is_script && sh.is_tty && !input.has_line() { std.sys.Stdio.write_out(">> ")? }
+        let more = if is_script { input.next_line()? } else { input.next_piece()? }
+        let .Some(bytes) = more else { break }
+        if is_script && (bytes.view_of() == b"\\.\n" || bytes.view_of() == b"\\.\r\n") { break }
+        pile.push_bytes(bytes)
+        if pile.len() < PILE { continue }
+        if wrong is .None { wrong = (try c.send(pile)).err() }
+        pile.clear()
+    }
+    if wrong is .None { wrong = (try c.send(pile)).err() }
+    let tag: str = ""
+    if wrong is .None {
+        match try c.end_copy() {
+            .Ok(x) => tag = x.clone()
+            .Err(e) => wrong = .Some(e)
+        }
+    }
+    sh.notices(mut c)
+    if wrong is .Some(e) { sh.complain(statement, e) } else { std.sys.Stdio.write_out("$tag\n")? }
+}
+
+priv fn Shell.write_out(mut sh: Shell, mut c: marrow.Connection, statement: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let wrong: Option<expr.Error> = (try c.copy_out(statement)).err()
+    let piece = std.bytes.Bytes.new()
+    while wrong is .None {
+        piece.clear()
+        let got = try c.take_data(mut piece)
+        if got is .Ok(false) { break }
+        if got is .Err(e) { wrong = .Some(e.clone()) }
+        if sh.is_tty { std.sys.Stdio.write_out(visible(std.text.from_utf8_lossy(piece)))? } else { std.sys.Stdio.write_out(piece)? }
+    }
+    sh.notices(mut c)
+    if wrong is .Some(e) { sh.complain(statement, e) }
+}
+
 /// Nothing if the statement gives no rows.
 priv fn table_for(c: marrow.Connection) -> Option<Table> {
     if !c.gives_rows() { return .None }
@@ -145,6 +192,7 @@ priv fn Shell.complain(mut sh: Shell, statement: str, e: expr.Error) needs { std
     if e.position > 0 { std.sys.Stdio.eprintln(point_at(statement, e.position.to_u64())) }
     if !e.detail.is_empty() { std.sys.Stdio.eprintln("DETAIL:  ${visible(e.detail)}") }
     if !e.hint.is_empty() { std.sys.Stdio.eprintln("HINT:  ${e.hint}") }
+    if !e.context.is_empty() { std.sys.Stdio.eprintln("CONTEXT:  ${visible(e.context)}") }
 }
 
 /// The line an error is in, and a mark under the place. `position` counts characters from 1.
@@ -173,25 +221,49 @@ fn point_at(statement: str, position: u64) -> str {
     "$start$line\n$mark^"
 }
 
-// ---- lines ----
+// ---- input ----
 
-/// Reads until there's at least one whole line. False at the end of the input.
-priv fn read_lines(mut input: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
-    loop {
-        let from = input.len()
-        if std.sys.Stdio.read_in(mut input)? == 0 { return false }
-        if std.bytes.find_byte(input, from, input.len(), '\n') < input.len() { return true }
-    }
+/// What was read and isn't used yet starts at `at`.
+struct Input {
+    bytes: std.bytes.Bytes
+    at: u64
+    /// Up to here there's no line end.
+    seen: u64
+    is_over: bool
 }
 
-/// Takes the whole lines out of `input`, and at the end all of it.
-priv fn take_lines(mut input: std.bytes.Bytes, all: bool) -> str fails { std.Malformed } {
-    let end = input.len()
-    if !all { while end > 0 && input.byte(end - 1) != '\n' { end -= 1 } }
-    let bytes = input.view_of()[..end].to_vec()
-    let rest = input.view_of()[end..].to_vec()
-    input.clear()
-    input.push_bytes(rest)
-    if all && end > 0 { bytes.push('\n') }
-    std.text.from_utf8(bytes)?
+fn Input.new() -> Input { Input { bytes: std.bytes.Bytes.new(), at: 0, seen: 0, is_over: false } }
+
+/// Whether there's a whole line that nobody has to be asked for.
+fn Input.has_line(mut i: Input) -> bool {
+    i.seen = std.bytes.find_byte(i.bytes, i.seen, i.bytes.len(), '\n')
+    i.is_over || i.seen < i.bytes.len()
+}
+
+priv fn Input.read_more(mut i: Input) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    i.bytes.consume(i.at)
+    i.seen -= i.at
+    i.at = 0
+    if std.sys.Stdio.read_in(mut i.bytes)? == 0 { i.is_over = true }
+}
+
+/// The next line with its line end, which the last one gets if it had none.
+fn Input.next_line(mut i: Input) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while !i.has_line() { i.read_more()? }
+    if i.at == i.bytes.len() { return .None }
+    let line: Vec<u8> = i.bytes.view_of()[i.at..i.seen].to_vec()
+    line.push('\n')
+    i.at = std.num.min(i.seen + 1, i.bytes.len())
+    i.seen = i.at
+    .Some(line)
+}
+
+/// Whatever comes next.
+fn Input.next_piece(mut i: Input) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if i.at == i.bytes.len() && !i.is_over { i.read_more()? }
+    if i.at == i.bytes.len() { return .None }
+    let piece: Vec<u8> = i.bytes.view_of()[i.at..].to_vec()
+    i.at = i.bytes.len()
+    i.seen = i.at
+    .Some(piece)
 }

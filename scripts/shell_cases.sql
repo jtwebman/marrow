@@ -69,3 +69,57 @@ delete from e returning a;
 ====
 select E'a\tb' as tab, E'\x1b[31mred' as esc, E'a\rb' as cr, E'\x01\x7f' as low, U&'\0085\200B\0301' as odd, E'abcdefgh\ti' as t2, E'x\n\ty' as t3;
 select 1 as "a	b";
+====
+create table t (a int primary key, b text);
+copy t from stdin; select 'after the data';
+1	one; two
+2	\N
+3	a\tb\\
+
+\.
+select 1;
+====
+create table t (a int primary key, b text);
+copy t from stdin;
+1	one
+\.
+select * from t;
+copy t to stdout;
+copy (select b, a from t) to stdout (format csv, header);
+begin; copy t from stdin (format csv, header match);
+a,b
+2,"two
+lines"
+3,
+\.
+rollback; select count(*) from t;
+copy t from stdin (on_error ignore);
+x	1
+4	four
+\.
+copy t from stdin;
+====
+create table t (a int primary key, b text);
+copy t from stdin;
+1	one
+1	two
+\.
+====
+create table t (a int primary key, b text);
+copy t from stdin;
+1	one
+2
+\.
+====
+copy nope from stdin;
+====
+create table t (a int); copy t (b) from stdin;
+====
+create table t (a int);
+insert into t values (0), (1);
+copy (select 1 / (a - 1) from t order by a) to stdout;
+====
+create table t (a int, b text);
+copy t from stdin;
+1	the input ends here
+2	without an end
