@@ -497,3 +497,109 @@ test "crashes and disk faults during a backup, or while one is opened, harm neit
 test "random crashes and faults around a backup harm neither the database nor the backup" (seed: u64) {
     provide { faultdisk.Disk, std.sys.SimFs, BackedUp } { faultdisk.random(seed, 3, 15).expect_passed() }
 }
+
+// ---- threads ----
+
+priv const COPY_TELLERS: u64 = 2
+
+priv struct Taken { priv at: u64, priv bytes: Vec<u8> }
+
+/// The writer thread: checkpoints without a pause, and now and then a backup for someone else to make.
+priv fn backing_writer(s: Store, mut pw: PageWriter, seed: u64, working: std.sync.Atomic<u64>, waiting: std.sync.Mutex<Vec<Backup>>) needs { std.sys.Fs } fails { Error } {
+    let r = std.rand.seeded(seed ^ 5)
+    let last: u64 = 0
+    while working.load(.Acquire) > 0 {
+        match try s.checkpoint(mut pw) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        match try s.write_some(mut pw, 20) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        // Some are given up while the other thread is busy with them.
+        if last != 0 && r.below(12) == 0 { s.end_backup(last) }
+        if pw.held().len() < 3 && r.below(3) == 0 {
+            let safe = s.wal.log.flushed()
+            let b = s.begin_backup_by(mut pw, 1 + r.below(6))?
+            assert b.at >= safe
+            last = b.id
+            waiting.with { mut all => all.push(b) }
+        }
+    }
+}
+
+/// Makes the backups it's given, several at once.
+priv fn copier(s: Store, seed: u64, working: std.sync.Atomic<u64>, waiting: std.sync.Mutex<Vec<Backup>>) -> Vec<Taken> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let r = std.rand.seeded(seed ^ 6)
+    let done: Vec<Taken> = []
+    let going: Vec<InHand> = []
+    let out = std.bytes.Bytes.new()
+    while working.load(.Acquire) > 0 || going.len() > 0 {
+        for b in waiting.with({ mut all => std.mem.take(mut all) }) { going.push(InHand { b: b.clone(), bytes: [], rows: Map.new<u64, Cell>() }) }
+        if going.len() == 0 { continue }
+        let i = r.below(going.len())
+        if r.below(20) == 0 { let _ = try std.tasks.sleep(std.time.nanos(50_000)) }
+        match try s.backup_some(mut going[i].b, mut out) {
+            .Ok(true) => going[i].bytes.push_bytes(out)
+            .Ok(false) => if going.try_remove(i) is .Some(x) { done.push(Taken { at: x.b.at, bytes: x.bytes.clone() }) }
+            .Err(.BackupStopped) => { let _ = going.try_remove(i) }
+            .Err(e) => fail e
+        }
+    }
+    done
+}
+
+/// What one thread brings home.
+priv struct Haul { priv book: Book, priv taken: Vec<Taken> }
+
+priv fn back_up_together(t: Tree, seed: u64) -> Vec<Haul> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+    defer s.close()
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let working = std.sync.Atomic.new<u64>(COPY_TELLERS)
+    let writing = std.sync.Atomic.new<u64>(1)
+    let waiting = std.sync.Mutex.new<Vec<Backup>>([])
+    let done = std.tasks.par_map_dynamic([COPY_TELLERS, COPY_TELLERS + 1, 0, 1], 1, { job =>
+        let haul = Haul { book: Book { commits: [], ends: [], safe: 0 }, taken: [] }
+        if job == COPY_TELLERS {
+            if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                let mine = given
+                assert (try backing_writer(s, mut mine, seed, working, waiting)).is_ok()
+                writing.store(0, .Release)
+            }
+        } else if job > COPY_TELLERS {
+            let got: Option<Vec<Taken>> = try copier(s, seed, working, waiting)
+            assert got.is_some()
+            haul.taken = got ?? []
+        } else {
+            assert teller_works(s, t, seed, job, 150, writing, mut haul.book)
+            let _ = working.fetch_sub(1, .AcqRel)
+        }
+        haul
+    })
+    let _ = std.sync.Mutex.into_inner(move hand_over)
+    let _ = std.sync.Mutex.into_inner(move waiting)
+    s.flush()?
+    done
+}
+
+test "backups made while threads work each show exactly the commits up to their moment" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        open_accounts(t)?
+        let hauls = back_up_together(t, seed)?
+        let taken: u64 = 0
+        for x in hauls[1].taken {
+            let books: Vec<Book> = []
+            for me in 0..COPY_TELLERS {
+                let b = hauls[2 + me].book.clone()
+                let n: u64 = 0
+                while n < b.ends.len() && b.ends[n] < x.at { n += 1 }
+                b.commits.truncate(n)
+                b.safe = n
+                books.push(b)
+            }
+            write_backup(COPY_PATH, x.bytes)?
+            check_books_at(COPY_PATH, t, books, true)?
+            remove_database(COPY_PATH)?
+            taken += 1
+        }
+        assert taken > 0
+        check_books(t, [hauls[2].book.clone(), hauls[3].book.clone()], true)?
+    }
+}

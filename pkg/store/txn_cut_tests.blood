@@ -16,8 +16,8 @@ priv fn guard_key(a: u64) -> u64 { 3000 + a }
 
 priv struct Changed { priv key: u64, priv cell: Option<Cell> }
 
-/// What one teller asked to commit, in order, and how many of those it was told are safe.
-priv struct Book { priv commits: Vec<Vec<Changed>>, priv safe: u64 }
+/// What one teller asked to commit, in order, where the log has it, and how many of those it was told are safe.
+priv struct Book { priv commits: Vec<Vec<Changed>>, priv ends: Vec<u64>, priv safe: u64 }
 
 priv struct Own { priv cell: Cell, priv places: Vec<Outside> }
 
@@ -29,6 +29,16 @@ priv struct Teller {
     priv rows: Map<u64, Own>
     priv cleaner: Cleaner
     priv waits: u64
+}
+
+/// One teller's whole job. Returns whether it got to the end.
+priv fn teller_works(s: Store, t: Tree, seed: u64, me: u64, most: u64, writing: std.sync.Atomic<u64>, mut book: Book) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let l = Teller {
+        t, w: Worker.new(4096, 6), x: Txn.new(), r: std.rand.seeded(std.hash.mix64(seed ^ (me << 40)))
+        rows: Map.new<u64, Own>(), cleaner: Cleaner.new(), waits: 0
+    }
+    let finished: Option<()> = try l.work(s, me, most, writing, mut book)
+    finished.is_some()
 }
 
 /// Without the writer thread, memory would never get free again.
@@ -129,7 +139,6 @@ priv fn Teller.move_money(mut l: Teller, s: Store, writing: std.sync.Atomic<u64>
 
 /// Runs `most` transactions, or as many as it can until the power goes.
 priv fn Teller.work(mut l: Teller, s: Store, me: u64, most: u64, writing: std.sync.Atomic<u64>, mut book: Book) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
-    let ends: Vec<u64> = []
     for n in 0..most {
         let now = l.rows.clone()
         let noted: Vec<Changed> = []
@@ -147,11 +156,11 @@ priv fn Teller.work(mut l: Teller, s: Store, me: u64, most: u64, writing: std.sy
             // Noted first: the commit may reach the disk even if we never hear that it did.
             book.commits.push(noted)
             let end = loop { match try s.commit(mut l.w, mut l.x) { .Ok(end) => break end, .Err(stop) => l.wait(s, stop, writing)? } }
-            ends.push(end ?? 0)
+            book.ends.push(end ?? 0)
             l.rows = now
         }
         if l.r.below(12) == 0 { s.flush()? }
-        while book.safe < ends.len() && ends[book.safe] < s.wal.log.flushed() { book.safe += 1 }
+        while book.safe < book.ends.len() && book.ends[book.safe] < s.wal.log.flushed() { book.safe += 1 }
         if n % 8 == me {
             while (try s.clean(mut l.w, mut l.cleaner)) is .Err(stop) { l.wait(s, stop, writing)? }
             s.drop_history()
@@ -184,7 +193,7 @@ priv fn work_together(t: Tree, seed: u64, most: u64) -> Vec<Book> needs { std.sy
     let jobs: Vec<u64> = [TELLERS]
     for job in 0..TELLERS { jobs.push(job) }
     let done = std.tasks.par_map_dynamic(jobs, 1, { job =>
-        let book = Book { commits: [], safe: 0 }
+        let book = Book { commits: [], ends: [], safe: 0 }
         if job == TELLERS {
             if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
                 let mine = given
@@ -192,12 +201,8 @@ priv fn work_together(t: Tree, seed: u64, most: u64) -> Vec<Book> needs { std.sy
                 writing.store(0, .Release)
             }
         } else {
-            let l = Teller {
-                t, w: Worker.new(4096, 6), x: Txn.new(), r: std.rand.seeded(std.hash.mix64(seed ^ (job << 40)))
-                rows: Map.new<u64, Own>(), cleaner: Cleaner.new(), waits: 0
-            }
-            let finished: Option<()> = try l.work(s, job, most, writing, mut book)
-            assert finished.is_some() || most == std.u64.MAX
+            let finished = teller_works(s, t, seed, job, most, writing, mut book)
+            assert finished || most == std.u64.MAX
             let _ = working.fetch_sub(1, .AcqRel)
         }
         book
@@ -210,8 +215,10 @@ priv fn work_together(t: Tree, seed: u64, most: u64) -> Vec<Book> needs { std.sy
 }
 
 /// Opens what's left and checks it. `all` says that every commit must be there.
-priv fn check_books(t: Tree, books: Vec<Book>, all: bool) needs { std.sys.Fs } fails { Error, Stop } {
-    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 9)?
+priv fn check_books(t: Tree, books: Vec<Book>, all: bool) needs { std.sys.Fs } fails { Error, Stop } { check_books_at(TREE_PATH, t, books, all)? }
+
+priv fn check_books_at(path: str, t: Tree, books: Vec<Book>, all: bool) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(path, MIN_FRAMES, 9)?
     defer s.close()
     let w = Worker.new(4096, 4)
     let rows = Map.new<u64, Cell>()
