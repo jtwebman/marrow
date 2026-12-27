@@ -73,8 +73,10 @@ def leaf(r, tables, used):
 
 def column(r, item, bare=0.12):
     """A way to name a column, and its type."""
-    if item.columns and r.random() < bare or not item.named:
-        return r.choice(item.columns)
+    names = [n for n, _ in item.columns]
+    alone = [c for c in item.columns if names.count(c[0]) == 1 or r.random() < 0.05]
+    if alone and r.random() < bare or not item.named:
+        return r.choice(alone or item.columns)
     name = r.choice(list(item.named))
     n, t = r.choice(item.named[name])
     return name + "." + n, t
@@ -217,6 +219,50 @@ def select(r, tables):
     return text
 
 
+def fitting(r, columns, t):
+    """A column or value that can be stored in a column of type `t`."""
+    some = [n for n, u in columns if kin(t, u) and t not in ("name", "xid")]
+    return r.choice(some) if some and r.random() < 0.8 else r.choice(TYPES[t])
+
+
+def change(r, tables):
+    """An UPDATE .. FROM or DELETE .. USING. Which of several matches counts is anyone's guess, so what comes of it only
+    has values of another table if each row has at most one match."""
+    target = r.choice(tables)
+    name = r.choice([target.name, target.name, "y0"])
+    own = [(name + "." + n, t) for n, t in target.columns]
+    one = [t for t in tables if t.key and all(any(kin(u, v) for _, v in own) for n, u in t.columns if n in t.key)]
+    seen = own
+    if one and r.random() < 0.6:
+        other = r.choice(one)
+        item, parts = Item(other.name + " z0", {"z0": other.columns}, other.columns), 1
+        seen = own + [("z0." + n, t) for n, t in other.columns]
+        tests = ["z0.%s = %s" % (n, r.choice([c for c, v in own if kin(dict(other.columns)[n], v)])) for n in other.key]
+        if r.random() < 0.4:
+            tests.append(test(r, Item("", {name: target.columns, "z0": other.columns}, [])))
+    else:
+        item, parts = sources(r, tables, 3, [name])
+        whole = Item("", {name: target.columns, **item.named}, target.columns + item.columns)
+        tests = [test(r, whole) for _ in range(r.choice([0, 1, 1]))]
+        got = pair(r, Item("", {name: target.columns}, []), item)
+        if got and r.random() < 0.9:
+            tests.append("%s = %s" % got[:2])
+    r.shuffle(tests)
+    where = " where " + " and ".join(tests) if tests else ""
+    back = ""
+    if r.random() < 0.4:
+        back = " returning " + ", ".join(r.choice(seen)[0] if r.random() < 0.7 else r.choice(["old.", "new."]) + r.choice(target.columns)[0] for _ in range(r.randint(1, 3)))
+        if seen is not own and r.random() < 0.3:
+            back = " returning *"
+    label = target.name + ("" if name == target.name else " " + name)
+    if r.random() < 0.35:
+        return "delete from %s using %s%s%s" % (label, item.text, where, back)
+    some = r.sample(target.columns, r.randint(1, min(2, len(target.columns))))
+    if r.random() < 0.8:
+        some = [c for c in some if c[0] not in target.key] or some
+    return "update %s set %s from %s%s%s" % (label, ", ".join("%s = %s" % (n, fitting(r, seen, t)) for n, t in some), item.text, where, back)
+
+
 def script(r):
     tables = [Made(r, n) for n in "tuvw"[: r.randint(1, 4)]]
     out = [t.create for t in tables]
@@ -224,13 +270,101 @@ def script(r):
         out += t.rows(r)
     for _ in range(r.randint(6, 14)):
         k = r.random()
-        if k < 0.06:
+        if k < 0.2:
+            out.append(change(r, tables))
+        elif k < 0.25:
             t = r.choice(tables)
             item, parts = sources(r, tables, 3)
             out.append("insert into %s select %s from %s%s" % (t.name, ", ".join(column(r, item)[0] for _ in t.columns), item.text, conditions(r, item, parts)))
         else:
             out.append(select(r, tables))
-    return out
+    return out + ["select * from " + t.name for t in tables]
 
 
-CHOSEN = []
+TABLES = [
+    "create table t (a int primary key, b int, c text)",
+    "create table u (a int primary key, d int, e text)",
+    "create table v (b int, d bigint, f text)",
+    "insert into t values (1, 10, 'x'), (2, 20, 'y'), (3, null, 'z'), (5, 10, null)",
+    "insert into u values (2, 10, 'p'), (3, 20, 'q'), (4, null, 'r'), (5, 10, 'x')",
+    "insert into v values (10, 1, 'one'), (10, 2, 'two'), (null, 3, 'three'), (30, null, 'x')",
+]
+
+CHOSEN = [
+    TABLES + [
+        "select * from t, u where t.a = u.a", "select * from t cross join u", "select * from t inner join u on true", "select * from t left join u on t.a = u.a and u.d = 10",
+        "select * from t left join u on t.a = u.a where u.d = 10", "select * from t left join u on t.a = u.a where u.a is null", "select * from t right join u on t.b = u.d", "select * from t full join u on t.b = u.d and t.a = u.a",
+        "select * from t full join u on t.a = u.a where t.a is null or u.a is null", "select * from t full join u using (a)", "select a, t.a, u.a from t full join u using (a)", "select a from t left join u using (a) order by a desc",
+        "select * from t natural join u", "select * from t natural full join v", "select * from t natural join u natural join v", "select * from v natural join v w", "select * from (select 1) x natural join t", "select * from t natural left join (u join v using (d))",
+        "select b, t.b, v.b from t right join v using (b)", "select t.*, x.* from t join u as x using (a)", "select x.* from (t join u using (a)) as x", "select t.* from (t join u using (a)) as x", "select x.a, x.p, x.q from (t join u using (a)) as x (p, q)", "select x.q from (t join u using (a)) as x (p, q)",
+        "select * from (t join u using (a)) as x (a, b, c, d, e, f)", "select * from t join u using (a) as j where j.a > 2", "select j.* from t join u using (a) as j", "select j.b from t join u using (a) as j", "select * from t join u using (a) as t", "select j.a, t.b from (t join u using (a) as j)", "select j.a from (t join u using (a) as j) as k",
+        "select count(*) from t, u, v", "select count(*), sum(t.a), min(u.e) from t left join u on t.b = u.d left join v on v.b = t.b", "select t.a from t join (u join v on u.a = v.d) on t.a = u.a", "select * from t left join (u left join v on u.a = v.d) on t.b = v.b", "select * from (t left join u on t.a = u.a) left join v on u.a = v.d where v.f is null",
+        "select * from t left join u on false", "select * from t join u on null", "select * from t full join u on false", "select * from t right join u on t.a = 1", "select * from t left join u on t.a = 1 and u.a = 2", "select * from t left join u on t.a > 1 where t.b = 10", "select x.a, y.a from t x join t y on x.a < y.a and x.b = y.b",
+    ],
+    # names and their mistakes
+    TABLES + [
+        "select a from t, u", "select t.b, d from t, u, v", "select * from t, t", "select * from t join t on true", "select * from t, u t", "select * from t x, u x", "select * from t x join (u x join v on true) on true", "select * from t join u on a = 1", "select * from t join u on t.a = u.a and v.b = 1, v",
+        "select * from t, u join v on t.a = v.d", "select * from t, u join v on a = v.d", "select * from t left join u on x.a = 1", "select * from t join u using (b)", "select * from t join u using (nope)", "select * from u join t using (b)", "select * from t join u using (a, a)", "select * from (t join u on true) join v using (a)", "select * from (t join u on true) natural join t x",
+        "select * from t join v using (c)", "select * from t join u on t.a = u.e", "select * from t join u on t.b", "select * from t join u on count(*) = 1", "select * from t x join u on t.a = 1", "select t.a from t x, u", "select nope from t, u", "select t.nope from t, u", "select x.nope from (t join u using (a)) x", "select nope.a from t, u", "select u.a from t join (u join v on true) as j on true",
+        "select * from t join u on t.a = u.a where e = 1", "select * from t join nope on true", "select * from t join u on t.x = 1 join nope on true", "select * from nope join nada on true", "select t, u from t, u", "select nope.* from t, u", "select t.d from t, u", "select e.a from t, u", "select B from t, u", "select x.a from (t join u using (a)) as x (p)", "select tt.a from t join u using (a)",
+        "select * from (t join u on t.a = u.a) x where x.a = 1", "select t.a from (t join u on t.a = u.a) x", "select t.a from t join u using (a) group by t.a", "select a + 1, a from t join u using (a) order by a", "select t.a from t left join u using (a) order by u.a, a", "select * from t, lateral u", "select * from t join v on t.b = v.b and t.c = v.f and 1", "select * from t join u on (select true)",
+    ],
+    # what merged columns are
+    [
+        "create table a (x int, y varchar(4), z char(3))", "create table b (x bigint, y text, z char(5))", "create table c (x numeric, y char(4), z text)",
+        "insert into a values (1, 'ab', 'q'), (2, 'cd', 'r'), (null, 'n', 'n')", "insert into b values (1, 'ab', 'q'), (3, 'ef', 's')", "insert into c values (1.00, 'ab', 'q  '), (2.0, 'gh', 'r')",
+        "select * from a join b using (x)", "select * from a left join b using (x)", "select * from a right join b using (x)", "select * from a full join b using (x)", "select * from a full join b using (x, y, z)", "select * from a full join c using (x)", "select * from a full join b using (x) full join c using (x)", "select * from a full join b using (z)", "select * from a full join c using (z)", "select * from c full join b using (z)",
+        "select * from a full join c using (y)", "select * from b natural join c", "select x, a.x is null, b.x is null from a full join b using (x) where x is not null", "select x from a full join b using (x) where x = 3", "select x from a full join b using (x) where x > 1 and b.x is null", "select x + 1 from a full join b using (x)", "select count(x), max(x) from a full join c using (x)",
+    ],
+    # keys that are equal without looking so, and those that never are
+    [
+        "create table n (i int, b bigint, m numeric, f float8, r real, t text, c char(4), p bpchar, w timestamp, z timestamptz)",
+        "insert into n values (0, 0, 0.00, -0.0, 0, '', '', '  ', '2020-01-01', '2020-01-01'), (1, 1, 1.0, 1, 1, 'a', 'a', 'a   ', 'infinity', 'infinity'), (2, 2, 'nan', 'nan', 'nan', 'a ', 'a ', 'a ', '-infinity', '-infinity'), (3, 9999999999, 1.10, 1.1, 1.1, 'b', 'b', 'b', null, null), (null, null, null, null, null, null, null, null, null, null), (16777217, 16777217, 16777217, 16777217, 16777216, 'c', 'c', 'c ', '2020-01-01 00:00:01', '2020-01-01 00:00:01')",
+    ]
+    + ["select x.i, y.i from n x join n y on x.%s = y.%s" % (a, b) for k in ("ibmfr", "tcp", "wz") for a in k for b in k]
+    + ["select x.i, y.i from n x full join n y on x.%s = y.%s" % (a, b) for a, b in ("mf", "rf", "cp", "tc", "im")]
+    + ["select x.i, y.i from n x join n y on x.i = y.i::xid", "select x.i, y.i from n x join n y on x.f = -y.f", "select x.i, y.i from n x join n y on x.t || '' = y.c", "select x.i, y.i from n x join n y on x.i is not distinct from y.i", "select x.i, y.i from n x join n y on (x.i, x.t) = (y.i, y.t)"],
+    # keys with a column of another type
+    [
+        "create table k (a float8, b text, primary key (a, b))", "create table i (a int primary key)", "create table s (a smallint primary key)", "create table n (a numeric primary key)", "create table r (a real primary key)", "create table g (a bigint, f real, d float8, m numeric, x xid, y text, z name)",
+        "insert into k values (1.5, 'a'), (1.5, 'b'), (2, 'a'), (0.1, 'a'), ('nan', 'z')", "insert into i values (-1), (0), (1), (2), (3)", "insert into s values (-1), (0), (1), (2), (32767)", "insert into n values (1.50), (2.0), (0.1), ('nan')", "insert into r values (0.1), (1.5), (2), ('nan')",
+        "insert into g values (1, 1.5, 1.5, 1.5, '1', 'a', 'b'), (2, 2, 2, 2.00, '4294967295', 'b', 'a'), (100000, 0.1, 0.1, 0.1, '3', 'z', 'z'), (3000000000, 'nan', 'nan', 'nan', '0', '', '')",
+    ]
+    + ["select g.a, %s.* from g join %s on %s.a = g.%s" % (t, t, t, c) for t in "kisnr" for c in "afdm"]
+    + ["select g.a, i.a from g join i on i.a = g.x", "select g.a, k.* from g join k on k.a = g.f and k.b = g.y", "select g.a, k.* from g join k on k.a = g.d and k.b = g.z", "select g.a, k.* from g join k on k.a = g.f and k.b > g.y", "select g.a, k.* from g left join k on k.a < g.f and k.b = 'a'", "select g.a, k.* from g right join k on k.a = g.f and k.b = g.y"],
+    # which mistake is met, if any
+    TABLES + [
+        "select * from t join u on t.a = u.a where 1 / (t.a - 2) > 5", "select * from t join u on 1 / 0 = t.a", "select * from t join u on t.a = u.a and 1 / 0 = 1 where false", "select 1 / 0 from t join u on 2 / 0 = 1", "select * from t left join u on t.a = u.a where 1 / 0 = 1 and false", "select 1 / t.a from t join u on t.a = u.a limit 1 / 0", "select * from t, u where t.a = u.a and t.b / (t.a - 1) > 0", "select * from t, u where false and 1 / 0 = 1", "select * from t, u limit -1",
+    ],
+    # changes
+    TABLES + [
+        "update t set b = d, c = e from u where t.a = u.a returning *", "update t x set b = x.b + 1 from u where x.a = u.a returning x.*, u.e", "update t set b = u.d from u where t.a = u.a and u.d is null", "update t set b = 0 from u", "update t set b = 0 from u where false returning *", "update t set b = x.b from t x where x.a = t.a + 1 returning old.*, new.*", "update t set b = 1 from u t", "update t set b = 1 from t", "update t set b = 1 from t x returning old.b, x.b",
+        "update t x set b = 1 from t returning x.b, t.b", "update t set b = 1 from u where a = 2", "update t set b = a from u", "update t set b = 1 from u where a = 2 returning a", "update t set d = 1 from u", "update t set b = 1 from u join v on t.a = v.d", "update t set b = v.d from u join v on u.a = v.d where t.a = u.a returning t.a, v.*", "update t set b = 1 from nope", "update nope set b = 1 from nada", "update t set t.b = 1 from u",
+        "update t set a = a + 10 from v where t.b = v.b returning old.a, new.a", "update t set a = t.a + 10 from v where t.b = v.b returning old.a, new.a", "update t set a = t.a + 1 from u where t.a = u.a + 0", "select * from t", "update v set f = t.c from t where t.b = v.b and t.a < 10 returning f, old.f, c", "update v set b = 1 / (v.b - 30) from t", "update v set b = 1 from u where u.a = v.d returning *", "select * from v",
+        "update t set b = 1 from u old where t.a = old.a returning old.*", "update t set b = 1 from u where t.a = u.a returning with (old as u) u.a", "update t set b = 1 from u where t.a = u.a returning with (new as o, old as o) o.a", "update t set b = 1 from u where t.a = u.a returning with (old as o) o.b, u.*, new.b", "update t set b = 1 from u where t.a = u.a returning nope", "update t set b = nope from u", "update t set b = u.nope from u where nope = 1", "update t set b = 1 from (select 1) x",
+    ],
+    TABLES + [
+        "delete from t using u where t.a = u.a and u.d = 10 returning *", "delete from t using t", "delete from t using t x where x.a = t.a + 1 returning t.*, x.a", "delete from t x using t where x.a = t.a and x.b is null", "delete from v using t, u where t.b = v.b and u.d = t.b returning v.d, old.f, new.f", "delete from v using u left join t using (a) where v.d = u.a returning v.*", "delete from v using v x where v.d < x.d returning *", "delete from t using nope", "delete from t using u where a = 1", "delete from t using u where t.a = u.a returning a", "delete from t using u",
+        "select * from t", "select * from u", "select * from v",
+        "insert into t select u.a, v.b, u.e from u join v on u.a = v.d", "insert into t select t.a + 100, u.d, v.f from t full join u using (a) left join v on true where t.a is not null and v.d = 1", "insert into u select x.a + 10, y.d, 'new' from u x, u y where x.a = y.a returning *", "insert into u (a) select nope from u x, t", "insert into u (a) select e from t, t x", "insert into u (a) select t.c from t, u x", "insert into u (a) select x.a from u x join u y on x.a = y.a returning x.a", "select * from u",
+    ],
+]
+
+# Rows that others change while a change with a join waits for them.
+KEPT = ["create table t (a int primary key, b int, c int)", "create table u (a int primary key, t int, n int)", "insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3)", "insert into u values (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 9, 40)"]
+CROWDS = [
+    KEPT + ["@1 begin", "@1 update t set b = 5 where a = 1", "@2 update t set c = c + n from u where u.a = 1 and u.t = t.a returning *", "@1 commit", "@1 select * from t order by a"],
+    # nothing matches any more
+    KEPT + ["@1 begin", "@1 update t set b = 5 where a = 1", "@2 update t set c = c + n from u where u.t = t.a and u.a = 2 and t.b = 1 returning *", "@1 commit", "@1 select * from t order by a"],
+    # only one of the matches still does
+    KEPT + ["@1 begin", "@1 update t set b = 20 where a = 1", "@2 update t set c = c + n from u where u.t = t.a and (t.b = 1 or t.b = u.n) returning *", "@1 commit", "@1 select * from t order by a"],
+    KEPT + ["@1 begin", "@1 update t set b = 10 where a = 1", "@2 update t set c = c + n from u where u.t = t.a and (t.b = 1 or t.b = u.n) returning *", "@1 commit", "@1 select * from t order by a"],
+    KEPT + ["@1 begin", "@1 update t set b = 20 where a = 1", "@2 delete from t using u where u.t = t.a and (t.b = 1 or t.b = u.n) returning *", "@1 commit", "@1 select * from t order by a"],
+    # the other table's rows stay as they were
+    KEPT + ["@1 begin", "@1 update t set b = 5 where a = 1", "@1 update u set n = 99", "@2 update t set c = n from u where u.t = t.a and u.a = 1 returning *", "@1 commit", "@1 select * from t order by a"],
+    KEPT + ["@1 begin", "@1 delete from t where a = 1", "@2 update t set c = n from u where u.t = t.a and u.a < 2 returning *", "@1 commit"],
+    KEPT + ["@1 begin", "@1 update t set b = 5 where a = 1", "@2 begin isolation level repeatable read", "@2 update t set c = n from u where u.t = t.a and u.a = 1 returning *", "@1 commit", "@2 rollback"],
+    KEPT + ["@1 begin", "@1 update t set b = 5 where a = 1", "@2 begin isolation level repeatable read", "@2 delete from t using u where u.t = t.a and u.a = 1", "@1 rollback", "@2 commit", "@1 select * from t order by a"],
+    KEPT + ["@1 begin", "@1 update t set b = b + 1 where a = 1", "@2 begin", "@2 update t set b = b + 1 from u where u.t = t.a and u.n = 10", "@3 update t set b = b + 1 from u where u.t = t.a and u.n = 20", "@1 commit", "@2 commit", "@1 select * from t order by a"],
+    KEPT + ["@1 begin", "@1 update t set b = 5 where a = 1", "@2 update t set a = t.a + 10, b = n from u where u.t = t.a and u.a = 1 returning old.*, new.*", "@1 commit", "@1 select * from t order by a"],
+]

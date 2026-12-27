@@ -300,12 +300,19 @@ def crowd_statement(r, table):
     k = r.random()
     if k < 0.3:
         change = r.choice(["b = b + 1", "b = b * 2", "b = %d" % r.randint(0, 9), "c = c + 1", "c = %d" % r.randint(1, 9), "a = a + 1", "a = %d" % r.randint(1, 7), "b = b + 1, d = d || 'x'", "d = " + LONG])
+        if r.random() < 0.25:
+            # one match for each row
+            other, change = r.choice([table] * 3 + ["t"] * 4 + ["u"]), r.choice([change, "b = %s.b + x.b" % table, "d = x.d", "c = %s.c + x.a" % table])
+            change = re.sub(r"= ([abcd]) ", r"= %s.\1 " % table, change)
+            return "update %s set %s from %s x where %s.a = %d and x.a = %s%s" % (table, change, other, table, key, r.choice([table + ".b", table + ".c", str(r.randint(1, 5))]), r.choice(["", " and x.b >= %s.b" % table]))
         also = r.choice(["", "", "", " and b > %d" % r.randint(0, 9), " and c <> %d" % r.randint(0, 9), " and b < 5 and d is not null"])
         return "update %s set %s where a = %d%s" % (table, change, key, also)
     if k < 0.36:
         # Of several rows, another client may have changed one, and then it matters which comes first.
         return "update %s set b = b + 100 where c = %d and a >= %d" % (table, r.randint(0, 9), r.randint(1, 4))
     if k < 0.46:
+        if r.random() < 0.3:
+            return "delete from %s using %s x where %s.a = %d and x.%s = %s.%s" % (table, r.choice([table] * 3 + ["t"] * 4 + ["u"]), table, key, r.choice("abc"), table, r.choice("abc"))
         return "delete from %s where a = %d" % (table, key)
     if k < 0.66:
         return "insert into %s values (%d, %d, %d, 'n')" % (table, r.randint(1, 7), r.randint(0, 9), r.randint(1, 9))
@@ -370,7 +377,7 @@ CROWDS = [
 def make(seed, count):
     r = random.Random(seed)
     kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3
-    return CHOSEN + RETURNING + join_scripts.CHOSEN + CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    return CHOSEN + RETURNING + join_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
