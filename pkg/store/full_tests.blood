@@ -1,0 +1,192 @@
+/// The disk gets full at some write and stays full, through crashes too, until someone makes room.
+namespace store
+
+/// Whether it was done. Only a full disk is an answer; anything else fails.
+priv fn Live.attempt(mut l: Live, s: Store, mut pw: PageWriter, e: Event, commits: u64) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    try {
+        let _ = l.live(s, mut pw, e, commits)?
+        true
+    } catch {
+        Error.Io { doing, error } => if is_full(error) { false } else { fail Error.Io { doing, error } }
+        e => fail e
+    }
+}
+
+/// The transaction of an event that a full disk may refuse: those that add something.
+priv fn Event.may_be_refused(e: Event) -> Option<u64> {
+    match e {
+        .Write { slot, cell, .. } => if cell.is_some() { .Some(slot) } else { .None }
+        // It changes a row first.
+        .Commit { slot } | .GiveUp { slot } => .Some(slot)
+        _ => .None
+    }
+}
+
+/// Carries on with the story. Whatever is refused changes nothing, and its transaction can be rolled back.
+priv fn Live.carry_on(mut l: Live, s: Store, mut pw: PageWriter, mut story: Story, steps: u64) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let refused: u64 = 0
+    for _ in 0..steps {
+        let before = story.clone()
+        let e = story.next()
+        if l.attempt(s, mut pw, e, story.commits)? { continue }
+        assert faultdisk.Control.is_full()
+        let .Some(slot) = e.may_be_refused() else {
+            assert false
+            return refused
+        }
+        before.r = story.r.clone()
+        before.slots[slot].stuck = true
+        story = before
+        refused += 1
+    }
+    refused
+}
+
+priv fn Story.restarted(mut s: Story) {
+    s.rows = s.committed()
+    s.held = Map.new<u64, u64>()
+    for i in 0..SLOTS { s.slots[i] = Slot { done: [], mark: .None, stuck: false } }
+}
+
+/// The store has just been opened, so whatever was open is undone.
+priv fn starts_right(s: Store, mut pw: PageWriter, t: Tree, mut story: Story) -> Live needs { std.sys.Fs } fails { Error, Stop } {
+    story.restarted()
+    let first = look_at(s, mut pw, t, story.rows)?
+    if first.wrong.is_some() { let _ = dbg(first.wrong.clone()) }
+    assert first.wrong == .None && first.markers == 0 && first.pages == s.pages()
+    let l = Live.new(t)
+    l.places = first.places.clone()
+    l
+}
+
+/// With the disk full: deletes a few rows and commits, deletes more and takes it back.
+priv fn Live.still_deletes(mut l: Live, s: Store, mut pw: PageWriter, mut story: Story) needs { std.sys.Fs } fails { Error, Stop } {
+    for slot in 0..SLOTS {
+        story.back(slot, 0)
+        story.slots[slot] = Slot { done: [], mark: .None, stuck: false }
+        assert l.attempt(s, mut pw, .RollBack { slot }, 0)?
+    }
+    for turn in 0u64..2 {
+        for key in 0..STORY_KEYS {
+            if key % 3 != turn || !story.rows.contains(key) { continue }
+            story.put(0, key, .None)
+            assert l.attempt(s, mut pw, .Write { slot: 0, key, cell: .None, was_there: true }, 0)?
+        }
+        if turn == 0 {
+            // Without the row that counts commits, because an update may be refused.
+            loop { match try s.commit(mut l.workers[0], mut l.txns[0]) { .Ok(_) => break, .Err(stop) => settle_with(s, mut pw, mut l.workers[0], stop)? } }
+            story.slots[0].done.clear()
+            story.held = Map.new<u64, u64>()
+        } else {
+            story.back(0, 0)
+            assert l.attempt(s, mut pw, .RollBack { slot: 0 }, 0)?
+        }
+    }
+    s.flush()?
+    assert l.attempt(s, mut pw, .Clean, 0)?
+    assert look_at(s, mut pw, l.t, story.rows)?.wrong == .None
+}
+
+/// The disk gets full at change `fills_at`. `cut` is where the power goes out while the store is opened again.
+@derive(Copy, Show)
+priv struct FullRun { priv script: u64, priv fills_at: u64, priv cut: u64 }
+
+/// How many changes the first part made, and how often the full disk refused something.
+@derive(Copy)
+priv struct Tally { priv changes: u64, priv refused: u64 }
+
+priv const TREE: Tree = Tree { id: 7, root: 0 }
+
+priv fn new_store() -> OpenStore needs { std.sys.Fs } fails { Error } { create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, MIN_FRAMES, 7)? }
+
+priv fn full_run(f: FullRun) -> Tally needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    faultdisk.Control.reset()
+    faultdisk.Control.fill(f.fills_at)
+    let story = Story.new(f.script, 9000)
+    let tally = Tally { changes: 0, refused: 0 }
+    if !first_life(mut story, mut tally)? {
+        // It couldn't even be made, but nothing's left that keeps it from being made later.
+        assert faultdisk.Control.is_full()
+        faultdisk.Control.make_space()
+        if io("look", try std.sys.Fs.exists(TREE_PATH))? { close_all(open_store(TREE_PATH, MIN_FRAMES, 8)?) } else { close_all(new_store()?) }
+        return tally
+    }
+    end_with(f)
+    if f.cut > 0 { cut_opening(f)? }
+    tally.refused += next_life(mut story, 30)?
+    end_with(f)
+    tally.refused += next_life(mut story, 10)?
+    end_with(f)
+    faultdisk.Control.make_space()
+    assert next_life(mut story, 40)? == 0
+    end_with(f)
+    assert next_life(mut story, 0)? == 0
+    for h in faultdisk.Control.holes() { let _ = dbg(h.describe()) }
+    assert faultdisk.Control.holes().is_empty()
+    tally
+}
+
+priv fn close_all(move o: OpenStore) needs { std.sys.Fs } {
+    let OpenStore { store: s, writer: _ } = move o
+    s.close()
+}
+
+priv fn end_with(f: FullRun) needs { faultdisk.Control } {
+    match f.fills_at % 3 { 0 => (), 1 => faultdisk.Control.kill(), _ => faultdisk.Control.power_off(f.script ^ f.fills_at) }
+}
+
+/// False if there was no room to make it.
+priv fn first_life(mut story: Story, mut tally: Tally) -> bool needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    match try new_store() {
+        .Err(e) => if e.is_disk_full() { return false } else { fail e }
+        .Ok(made) => {
+            let OpenStore { store: s, writer: pw } = move made
+            defer s.close()
+            match try s.create_tree(7) { .Ok(_) => (), .Err(.NoRoom { .. }) => return false, .Err(stop) => fail stop }
+            let l = Live.new(TREE)
+            tally.refused = l.carry_on(s, mut pw, mut story, 45)?
+            tally.changes = faultdisk.Control.counts().changes
+            if !faultdisk.Control.is_full() { faultdisk.Control.fill(0) }
+            tally.refused += l.carry_on(s, mut pw, mut story, 40)?
+            assert look_at(s, mut pw, TREE, story.rows)?.wrong == .None
+            s.flush()?
+        }
+    }
+    true
+}
+
+priv fn next_life(mut story: Story, steps: u64) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    let l = starts_right(s, mut pw, TREE, mut story)?
+    let refused = l.carry_on(s, mut pw, mut story, steps)?
+    if steps % 20 != 0 { l.still_deletes(s, mut pw, mut story)? }
+    refused += l.carry_on(s, mut pw, mut story, steps)?
+    assert look_at(s, mut pw, TREE, story.rows)?.wrong == .None
+    s.flush()?
+    refused
+}
+
+/// Opening the store on the full disk is cut short, so the next opening finds even less room.
+priv fn cut_opening(f: FullRun) needs { std.sys.Fs, faultdisk.Control } fails { Error } {
+    faultdisk.Control.arm(.CutBefore, f.cut, f.script)
+    if (try open_store(TREE_PATH, MIN_FRAMES, 9)) is .Ok(o) { close_all(move o) }
+    faultdisk.Control.power_off(f.cut)
+}
+
+test "with the disk full from any write on, nothing is lost, what frees room goes on, and so does the rest once there's room" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let last = full_run(FullRun { script: 3, fills_at: std.u64.MAX, cut: 0 })?.changes
+        let refused: u64 = 0
+        for at in 1..=last { refused += full_run(FullRun { script: 3, fills_at: at, cut: at % 60 })?.refused }
+        let _ = dbg((last, refused))
+        assert refused > last
+    }
+}
+
+test "whatever happens before and after the disk gets full, nothing is lost" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        for _ in 0u64..6 { let _ = full_run(FullRun { script: r.next(), fills_at: 1 + r.below(300), cut: r.below(90) })? }
+    }
+}

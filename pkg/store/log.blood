@@ -232,6 +232,8 @@ priv fn LogWriter.next_region(mut w: LogWriter, fd: std.os.Fd, head: RegionHead)
         let (made, why) = make_regions(fd, claimed)
         w.settle(claimed, made)
         if why is .Some(e) { fail e }
+        // It mustn't have a header before it has its room.
+        io("flush the log", try std.sys.Fs.sync(fd, .Stable))?
     }
     let number = head.number
     w.number = number
@@ -242,6 +244,9 @@ priv fn LogWriter.next_region(mut w: LogWriter, fd: std.os.Fd, head: RegionHead)
 /// Places for so many more regions. Nothing else will use them.
 fn LogWriter.claim(mut w: LogWriter, count: u64) -> Vec<u64> {
     let all: Vec<u64> = []
+    // The first ones first, so that none lies beyond a part of the file that doesn't exist yet.
+    w.unmade.sort()
+    w.unmade.reverse()
     while all.len() < count {
         if (try w.unmade.pop()) is .Ok(place) { all.push(place) } else {
             all.push(w.places)
@@ -263,6 +268,12 @@ priv fn make_regions(fd: std.os.Fd, places: Vec<u64>) -> (u64, Option<Error>) ne
         if (try std.sys.Fs.write_at(fd, places[i] * REGION, zeros)) is .Err(error) { return (i, .Some(.Io { doing: "make the log longer", error })) }
     }
     (places.len(), .None)
+}
+
+/// Says that a region has all its room on disk, once that's flushed. Without this, it could be the end of a file that a
+/// power cut made longer without giving it any. If the mark itself is lost, the region is only made again.
+fn mark_made(fd: std.os.Fd, place: u64, database: u64) needs { std.sys.Fs } fails { Error } {
+    write_region_heads(fd, place, RegionHead { number: 0, epoch: 0, start: .None }, database)?
 }
 
 priv fn write_region_heads(fd: std.os.Fd, place: u64, head: RegionHead, database: u64) needs { std.sys.Fs } fails { Error } {
@@ -404,10 +415,11 @@ priv fn create_log_of(regions: u64, path: str, database: u64, random: u32) -> Op
     let epoch = (1u64 << 32) | random.to_u64()
     let head = RegionHead { number: 0, epoch, start: .Some(EpochStart { from: FIRST_LSN, copied_to: FIRST_LSN }) }
     let all: Vec<u64> = []
-    for place in 0..regions { all.push(regions - 1 - place) }
+    for place in 0..regions { all.push(place) }
     let (_, why) = make_regions(fd, all)
     if why is .Some(e) { fail e }
-    let free = all[..regions - 1].to_vec()
+    let free = all[1..].to_vec()
+    for place in free { mark_made(fd, place, database)? }
     write_region_heads(fd, 0, head, database)?
     io("flush the log", try std.sys.Fs.sync(fd, .Stable))?
     sync_folder_of(path)?
@@ -440,8 +452,8 @@ priv fn new_replay(move regions: Vec<Region>, move segments: Vec<Segment>, stop:
 priv struct Survey {
     priv replay: Replay
     priv places: u64
-    /// How many of them the file has all of. A crash can cut the last one short while it's being made.
-    priv whole: u64
+    /// Those that surely have room on disk, because they were used or marked.
+    priv made: Set<u64>
     priv end: u64
     priv last_sum: u64
     priv proven: u64
@@ -473,7 +485,7 @@ pub fn open_log(path: str, database: u64, start: LogStart, random: u32) -> OpenL
             }
         }
         let .Some(head) = needed else {
-            if place < s.whole { w.free.push(place) } else { w.unmade.push(place) }
+            if s.made.contains(place) { w.free.push(place) } else { w.unmade.push(place) }
             continue
         }
         if until > start.from { w.held.push(Held { place, until, head }) } else { replaced.push(place) }
@@ -525,6 +537,7 @@ priv fn survey(fd: std.os.Fd, database: u64, start: LogStart) -> Survey needs { 
     let size = io("measure the log", try std.sys.Fs.size(fd))?
     let places = (size + REGION - 1) / REGION
     let regions: Vec<Region> = []
+    let made: Set<u64> = Set.new<u64>()
     let top_epoch = start.epoch
     for place in 0..places {
         let best: Option<RegionHead> = .None
@@ -537,6 +550,7 @@ priv fn survey(fd: std.os.Fd, database: u64, start: LogStart) -> Survey needs { 
             best = .Some(h)
         }
         if best is .Some(head) {
+            if (place + 1) * REGION <= size { let _ = made.insert(place) }
             regions.push(Region { place, head })
             top_epoch = std.num.max(top_epoch, head.epoch)
         }
@@ -577,7 +591,7 @@ priv fn survey(fd: std.os.Fd, database: u64, start: LogStart) -> Survey needs { 
             if h.epoch > newest.epoch || h.epoch == newest.epoch && h.flushed > end { fail .LogDamaged { at: end } }
         }
     }
-    Survey { last_sum: replay.sum ?? 0, replay, places, whole: size / REGION, end, proven, top_epoch, marks }
+    Survey { last_sum: replay.sum ?? 0, replay, places, made, end, proven, top_epoch, marks }
 }
 
 /// Which epoch each part of the log is read from: a newer epoch replaces older ones from where it starts.
