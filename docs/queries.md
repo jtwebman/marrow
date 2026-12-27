@@ -51,7 +51,8 @@ Blood can't recover from running out of memory: the whole process would end. So 
 - **A row borrows 64 KB or more at a time,** and gives it back when it's over. A row that's handed on, to a sort, a portal or the client, takes the memory for its values along.
 - **Constants while planning** count the same way. A statement starts with 32 KB for its tree and as much for its plan. If that's too little, it asks for four times as much and plans again.
 - **Also counted:** parameters, the parser's tree (before it's built, by the number of tokens), kept plans, definitions of tables, settings, savepoints and messages.
-- **Whoever has more than 1 MB** (or a 256th of a bigger budget) must leave a quarter of what's free for others.
+- **Whoever has more than 1 MB** (or a 256th of a bigger budget) must leave a quarter of what's free for others, and whoever has more than 128 KB a tenth.
+- **Arrays ask for three times what they hold,** because they're built from a list of values. An array given to `= ANY ($1)` takes about 64 bytes for each element.
 - **Big values are work, too:** after 8 MB of them a statement lets others have a turn. It can't stop in the middle of one expression.
 
 A new function whose answer can be long needs a line in `calls.room`. A new kind of step needs one in `need_of`. Whoever holds rows or values between two steps must have them in a `Batch`, or pay with `run.pay`, and give that back on every way out.
