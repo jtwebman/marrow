@@ -80,7 +80,7 @@ Each step starts before the next is needed, and ends by itself once there's room
 3. **First SQL:** create and drop table, primary keys, insert, select, update, delete; many open write transactions, with read committed and repeatable read; int, bool, text, float, numeric, timestamp and uuid.
 4. **Server:** simple and prepared queries, `COPY`, error codes, and text and binary values. Test with `psql`, `pgbench`, psycopg and node-postgres, and kill the server mid-write over and over to check ACID for real. Run many writers at once and check the results against the isolation rules.
 5. **Go/no-go:** pass every ACID test, stay up when flooded with connections, starved of memory or out of disk, lose no confirmed commit when killed at random over and over, and beat stock Postgres on simple `pgbench` lookups at 1, 8 and 32 clients with full durability on. If it can't after tuning, stop and rethink before adding SQL.
-6. **Wider SQL:** serializable transactions, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, `RETURNING`, JSONB, arrays, dates, and the system tables that ORMs and `\d` read.
+6. **Wider SQL:** serializable transactions, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, JSONB, arrays, dates, and the system tables that ORMs and `\d` read.
 7. **Moving in:** `marrow import postgres://...` copies tables and data from a running Postgres.
 8. **Open it to testers:** downloads, a "what works" page, a one-command bug report, and long random runs compared with stock Postgres.
 

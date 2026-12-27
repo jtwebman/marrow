@@ -10,6 +10,8 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 
 **A step that stopped has changed nothing that isn't written down,** so doing it again goes on from the same place. Anything half done, such as a long value or an index entry that's gone while the new one isn't there yet, is kept in the running statement. Buffers that a stopped step may have filled don't count.
 
+**Never start over after a stop.** A worker holds one old version at a time. Work that needs two and begins again whenever it stops would fetch the first, then the second, then the first again, for ever.
+
 ## Tables and indexes
 
 - **A table is a tree under its primary key.** Without one, rows get a hidden number that only goes up, and come out in the order they went in.
@@ -24,6 +26,7 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 - **Repeatable read:** one snapshot for the whole transaction, taken by its first query. A row that changed since gives `40001`.
 - **A row is its key.** If a row is deleted and another is put under the same key, that's the same row, changed.
 - **Errors undo the statement.** Outside a transaction block that's everything. Inside one, the block can only be rolled back, or go back to a savepoint.
+- **`RETURNING`** tells about each row as soon as it's changed. It can name the row before and after the change as `old` and `new`, as in Postgres 18 and later. When the client's batch is full the statement pauses, and changes the rest once there's room.
 - **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`.
 
 ## Where the answers differ from Postgres
@@ -38,6 +41,7 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
 | Repeatable read: a row's key changed | "concurrent update" | "concurrent delete", with the same `40001` |
 | Several rows can't be stored | Complains about the first in its order | Complains about the first in ours |
+| Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
 | Rows without `ORDER BY` | In its order | In the order of the key |
 
 Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is still in use at that moment, so it too depends on the order.
@@ -45,7 +49,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`, or `53200` for memory:
-- `RETURNING`, joins, `GROUP BY`, `DISTINCT`, subqueries and serializable transactions.
+- Joins, `GROUP BY`, `DISTINCT`, subqueries and serializable transactions.
 - `SET`, `SHOW`, `EXPLAIN`, `COPY` and the like. Settings belong to the server.
 - Sorting more rows than the statement's memory holds (`ORDER BY` with a small `LIMIT` keeps only what it needs). S3-4d will use files for that.
 
