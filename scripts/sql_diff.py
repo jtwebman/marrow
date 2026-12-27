@@ -287,14 +287,18 @@ def crowd_script(r):
     return out + ["select * from %s order by a" % t for t in tables]
 
 
+# The crash tests leave out the big ones: they run a script hundreds of times.
 CROWDS = [
     # more rows than are read at once, which move ahead of the scan
-    ["create table t (a int primary key, b int unique, c text)", "insert into t values (1, -1, 'x')"]
+    ["create table t /* big */ (a int primary key, b int unique, c text)", "insert into t values (1, -1, 'x')"]
     + ["insert into t select a + %d, b - %d, c from t" % (n, n) for n in (1, 2, 4, 8, 16, 32, 64, 128)]
     + ["update t set a = a + 1000", "select count(*), min(a), max(a), sum(b) from t", "update t set b = b - 1000, c = c || a where a > 1100", "select count(*), min(b), max(c) from t", "delete from t where b < -1200", "select count(*), min(b) from t", "insert into t select a - 1000, b + 5000 from t where a < 1101", "select * from t where a > 90 and a < 1010 order by a desc", "update t set a = a + 1", "delete from t", "select count(*) from t"],
-    ["create table t (a int)", "insert into t values (1), (2), (3)"] + ["insert into t select a + 3 from t"] * 7 + ["select count(*), sum(a) from t", "update t set a = a + 1", "select count(*), sum(a) from t"],
+    ["create table t /* big */ (a int)", "insert into t values (1), (2), (3)"] + ["insert into t select a + 3 from t"] * 7 + ["select count(*), sum(a) from t", "update t set a = a + 1", "select count(*), sum(a) from t"],
     # waiting halfway through a row's index entries
     ["create table t (a int primary key, b int unique, c int unique)", "insert into t values (1, 1, 1), (2, 2, 2)", "begin", "insert into t values (3, 3, 3)", "@2 insert into t values (4, 4, 3)", "rollback", "begin", "insert into t values (5, 5, 5)", "@2 update t set b = 9, c = 5 where a = 1", "@3 update t set a = 7, b = 8, c = 5 where a = 2", "rollback", "begin", "insert into t values (6, 6, 6)", "@2 insert into t values (8, 7, 6)", "@3 update t set b = 30, c = 6 where a = 7", "commit", "select * from t order by a"],
+    # values that take many pages, together more than the little memory of one of the tests
+    ["create table t /* big */ (a int primary key, b text, c text)", "insert into t values (1, %s, 'x')" % LONG] + ["update t set b = b || b"] * 5
+    + ["update t set c = b", "select a, b = c, b > c || 'x', b < c || 'x' from t", "insert into t select a + 1, c, b || 'x' from t", "select a, b = c, c > b, c = b || 'x' from t order by a", "select count(*), count(b || c) from t where b <> c", "update t set a = a + 5, b = 'short'", "select a, b, c > %s, c < 'm' from t order by a" % LONG, "delete from t where c = b", "delete from t where c <> b", "select * from t"],
     # long values for a row that others are changing
     ["create table t (a int primary key, b int, c text)", "insert into t values (1, 1, 'x'), (2, 2, 'y')", "begin", "update t set b = 5 where a = 1", "@2 update t set c = %s where a = 1" % LONG, "@3 update t set c = c || %s, b = b + 1 where a = 1 and b < 9" % LONG, "commit", "select * from t order by a", "begin", "delete from t where a = 2", "@2 update t set c = %s where a = 2" % LONG, "commit", "begin", "insert into t values (3, 3, %s)" % LONG, "@2 insert into t values (3, 4, %s)" % LONG, "rollback", "begin", "savepoint x", "update t set c = c || 'y' where a = 3", "@2 update t set b = 6 where a = 3", "rollback to x", "commit", "update t set a = a + 10 where a = 3", "select * from t order by a"],
     ["create table t (a int primary key, b int, c int unique)", "insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3)", "begin", "@2 begin", "update t set b = 10 where a = 1", "@2 update t set b = b + 1 where a = 1", "@2 select 1", "@3 select * from t order by a", "commit", "@2 update t set b = 5 where a = 2", "begin", "update t set b = 7 where a = 3", "update t set b = b * 2 where a = 2", "@2 update t set b = 6 where a = 3", "@2 select 1", "@2 rollback", "commit", "select * from t order by a"],
