@@ -125,6 +125,12 @@ None right now.
 - note: works; `docs/storage.md`, "Disk space" (R16, R32 to R36), and `room.blood`. A change calls `Store.start(rank)` first and `done` after. `Stop.NoRoom { rank }` means `make_room` on the writer thread, `HistoryFull { rank }` means `spill(rank)` on a helper; if those fail with a full disk it's `53100`. A new database takes 9 MB, and 11 after its first change (it was 1). One transaction can't delete more than 2 MB of old rows on a full disk. The crash sweeps take two to three times as long, because every opening writes zeros. Passed on Windows and Linux; waits for the Mac.
 - note: merged; waits for the full set.
 
+### S2-8d Replay looked for old versions that were gone
+- status: doing
+- deps: S2-8b
+- do: after a crash or from a backup, under load, the database sometimes couldn't be opened (`HistoryLost`): 1 of 232 backups made while threads worked, 1 of 40 power cuts. Replay read old versions of transactions that had ended, which nothing keeps (R37). In `main` since the disk reserve (`96122bf`); the part about cleaning up is older.
+- done when: a test that changes rows between any two pages of a checkpoint fails without the fix and passes with it, and the threaded tests of backups and power cuts pass under load for as long as it took to see them fail ten times.
+
 ### S2-9 Backup
 - status: done
 - note: `backup.blood`, `restore.blood`. `begin_backup` on the writer thread, `backup_some` on a helper until it returns false, `end_backup` from anywhere; `open_store` opens the file. Per megabyte it's 88 to 92% of `cp` from the cache and 120% from disk, on a noisy PC. R27 has no test that catches it being broken, because the race is too narrow.
