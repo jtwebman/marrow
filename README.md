@@ -3,7 +3,18 @@
 An experimental database written in [Blood](https://github.com/anomalyco/blood). It aims to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
 
 > [!WARNING]
-> **There's nothing to use yet.** Storage and basic SQL run in our tests, but there's no shell, library or server so far, and Blood itself is pre-alpha. Everything below is a goal, not a feature. Don't trust it with data you care about.
+> **Not ready for real use.** There's a shell and a library that run basic SQL on one table at a time, but no server yet, and Blood itself is pre-alpha. The file format will still change. Don't trust it with data you care about.
+
+## What works today
+
+```
+$ marrow app.db
+app=> create table t (a int primary key, b text);
+CREATE TABLE
+app=> insert into t values (1, 'one'), (2, 'two') returning a;
+```
+
+Tables with primary keys, unique and check rules, `SELECT` from one table with `WHERE`, `ORDER BY`, `LIMIT` and simple totals, `INSERT`, `UPDATE`, `DELETE`, `RETURNING`, and transactions with savepoints at both isolation levels. Joins, `GROUP BY`, foreign keys, indexes that aren't unique and the Postgres server aren't there yet. You build it from source: `blood build marrow_app.main -o marrow`.
 
 ## The plan in short
 
@@ -33,6 +44,7 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 - **[The backlog](BACKLOG.md):** every task, what's done and what's next
 - **[Storage design](docs/storage.md):** how data stays safe through crashes
 - **[Running queries](docs/queries.md):** how SQL runs on it, and where it differs from Postgres on purpose
+- **[The library and the shell](docs/library.md):** how to use them
 - **[Measurements](docs/speed.md):** what we've timed so far, against stock Postgres
 - **[Agent guide](AGENTS.md):** Marrow is built with AI coding agents, and this is how they work on it
 

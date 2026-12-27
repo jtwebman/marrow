@@ -83,6 +83,15 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - `blood lint` exits 1 for a warning, which fails the full set. Advice doesn't.
 - A struct literal in the header of `if`, `while` or `match` doesn't parse. Bind it first.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
+- **Never start over after a stop** (`docs/queries.md`). Work that needs two pages or old versions, and begins again after fetching each, can go on for ever. Keep your place.
+- A pattern can't compare with a variable, and guards on `|` patterns or on `.Err(_)` can be refused. A pattern can't change what it binds either: `std.mem.take` the value, change it and put it back.
+- `match try f() { .Ok(x) => x }` gives a view. Write `.Ok(x) => move x` to keep a linear value, or clone.
+- To give back a linear value that something else borrowed, borrow it in a function of its own.
+- A method that changes one field while reading a `view` in another is refused (`LenderKilled`). Split the struct in two, as `marrow.Connection` does.
+- `s[a..b]` of a `str` is a view in some places and not in others. `.clone()` it to keep it.
+- Clock and randomness layers can only be provided in a `test` or `main`. Helpers take `needs`.
+- `text.lines()` drops `\r` too.
+- `std.test.assert_eq` prints only its label, so put what you want to see in there.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
 ### Useful facts, checked on 0.0.25

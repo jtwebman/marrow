@@ -31,6 +31,7 @@
   - Sessions share plans and settings. Each keeps only its names and what differs from the defaults.
   - Count the kernel's memory too. Watching only our own missed most of it in combd, so it swapped before it knew it was full.
   - When full, turn new connections away and keep serving the ones we have.
+- **The library starts no threads** (decided 2026-12-27). A program that embeds Marrow shouldn't get threads it didn't ask for. A call that must wait for the disk does the work itself, with the same code as the server's helper threads, so there's one set of rules to test.
 - **Spread connections evenly over the loops,** so a few busy clients can't all land on one.
 
 ## ACID, always on

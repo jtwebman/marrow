@@ -179,13 +179,15 @@ None right now.
 - done when: a sort ten times bigger than its memory gives the right order at a speed that's in `docs/speed.md`, and a full disk or a crash in the middle leaves no file behind.
 
 ### S3-4e `RETURNING`
-- status: todo
+- status: doing
+- note: works, also with `old` and `new`, and with values too long for memory. Seeds 6 and 7 (154,526 statements in 5,073 scripts) found nothing but the two allowed differences added to `scripts/sql_diff.py`. Waits for the full set.
 - deps: S3-4
 - do: `RETURNING` on `INSERT`, `UPDATE` and `DELETE`. It's in step 6 of the plan, but most ORMs use it for every insert, so do it before testers arrive.
 - done when: `scripts/sql-diff.sh` has it in its random scripts and finds no difference.
 
 ### S3-5 Library and shell
-- status: todo
+- status: doing
+- note: `pkg/marrow` (`database.blood`, `connection.blood`), `apps/marrow` and `examples/notes`, explained in `docs/library.md`. The library starts no threads: a caller that must wait does the helpers' turns itself. The shell prints what `psql` prints (`scripts/shell-diff.sh`). Its thread test found that idle workers could hold every block of history and leave the others waiting for ever, so workers share blocks now (`History` lanes). Waits for the full set.
 - deps: S3-4
 - do: the embedded API (`marrow.open`, query, transaction) and the `marrow app.db` shell.
 - done when: a short example program works on Windows and Linux.
