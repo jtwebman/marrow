@@ -99,6 +99,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Repeatable read: another transaction made or dropped an index of a table after the snapshot, and this one changes the table | Works | `40001` |
 | `DROP INDEX` while another transaction has read the table | Waits for it | Drops it. The other goes on with its snapshot |
 | A transaction that made or dropped an index changes the table, while others queue for it | Takes another lock behind them, and may get `40P01` | Has all it needs, and goes on |
+| Someone waits for a table that several others hold, and one of those waits for them | `40P01` at once | `40P01` as soon as the holders that aren't part of the circle are done, because it waits for one at a time |
 | Going back to a savepoint after making an index | Lets go of the table | Holds the table until the transaction ends |
 
 Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is still in use at that moment, so it too depends on the order.

@@ -61,9 +61,13 @@ INDEXES = [
     + ["select * from t order by a%s, b%s, c%s" % (x, y, z) for x in ("", " desc", " nulls first", " desc nulls last") for y in ("", " desc", " nulls first", " desc nulls last") for z in ("", " desc")]
     + ["select * from t order by a%s, b%s, c limit 3" % (x, y) for x in ("", " desc", " nulls first", " desc nulls last") for y in ("", " desc", " nulls first", " desc nulls last")]
     + ["select * from t where a = 1 order by b, c limit 2", "select * from t where a = 1 order by b desc, c desc limit 2", "select * from t where a = 1 order by a, b desc, c desc limit 2", "select * from t where a is null order by b nulls first, c limit 1", "select * from t where b is not null order by b desc, c limit 3", "select * from t where b > 0 order by b desc nulls first, c limit 3", "select * from t where a > 1 order by a, b, c limit 2", "select * from t where a >= 1 and a < 3 order by a desc, b desc, c desc limit 3 offset 1", "select * from t where a = 1 and b = 1 order by c desc limit 1", "select * from t order by a, a, b, 1, c limit 4", "select * from t order by 1 + 1, c limit 2", "select * from t where a in (1, 2) and b = 1 order by c"],
+    # one that's dropped while an old snapshot reads by it
+    ["create table t (a int primary key, b int)", "insert into t values (1, 1), (2, 2), (3, 2), (4, 3)", "create index i on t (b)", "@2 begin isolation level repeatable read", "@2 select * from t where b = 2 order by a", "update t set b = 5 where a = 2", "drop index i", "create index j on t (b desc)", "@2 select * from t where b = 2 order by a", "@2 select * from t where b > 0 order by b, a limit 3", "delete from t where a = 3", "@2 select * from t where b = 2 order by a", "@2 commit", "@2 select * from t where b = 2", "@2 select * from t where b = 5"],
     # changing what the index is read by
     ["create table t (a int, b int)", "insert into t select 1, 1"] + ["insert into t select a + %d, b + %d from t" % (n, n) for n in (1, 2, 4, 8, 16, 32, 64, 128)]
     + ["create index on t (b)", "update t set b = b + 1000 where b > 100", "select count(*), min(b), max(b) from t where b > 100", "update t set b = b - 1 where b > 0 and b < 5000", "select count(*), sum(a - b) from t where b >= 0", "delete from t where b < 50", "select count(*) from t where b < 100", "update t set b = 7", "select count(*) from t where b = 7", "update t set b = 8 where b = 7 and a % 2 = 0", "select count(*), sum(a) from t where b = 7", "delete from t where b = 7", "select count(*) from t", "create index on t (b desc)", "drop index t_b_idx", "select count(*) from t where b = 8", "select a from t where b = 8 order by a limit 3"],
+    ["create table t (a int primary key, b int unique)", "insert into t values (1, 1)"] + ["insert into t select a + %d, b + %d from t" % (n, n) for n in (1, 2, 4, 8, 16, 32, 64, 128)]
+    + ["update t set b = b + 1000 where b > 100", "select count(*), min(b), max(b), sum(b) from t", "update t set b = b - 5000 where b > 0", "select count(*), min(b), max(b), sum(b) from t", "select * from t where b < 0 order by b desc limit 3"],
     # what one transaction does and takes back
     ["create table t (a int, b int)", "insert into t values (1, 1), (2, 2), (3, 3)", "begin", "create index i on t (b)", "select * from t where b = 2", "update t set b = 9 where b = 2", "savepoint x", "drop index i", "select * from t where b = 9", "insert into t values (4, 9)", "rollback to x", "select * from t where b = 9", "create unique index i on t (a)", "rollback to x", "insert into t values (5, 9)", "commit", "select * from t where b = 9 order by a", "begin", "drop index i", "create index j on t (a)", "rollback", "drop index j", "drop index i", "begin", "delete from t", "create unique index i on t (a)", "insert into t values (1, 1), (1, 2)", "commit", "select * from t order by a", "begin", "truncate t", "create index k on t (b)", "insert into t values (6, 6)", "truncate t", "insert into t values (7, 7)", "commit", "select * from t where b = 7", "select * from t where b = 6"],
     ["create table t (a int, b int)", "insert into t values (1, 1), (2, 2)", "begin isolation level repeatable read", "select * from t", "create index i on t (b)", "select * from t where b = 1", "update t set b = 3 where b = 1", "select * from t where b = 3", "commit", "select * from t where b = 3", "begin read only", "create index on t (a)", "rollback", "create index on t (a) include (b)", "update t set b = 4", "select a, b from t where a = 1", "insert into t values (%s, 1)" % LONG],
@@ -562,7 +566,7 @@ def ask(scripts):
             if left <= stuck:
                 # Each looks for a deadlock once, soon after it began to wait. Then only the last one in a circle finds it.
                 if not left - waited:
-                    waited.intersection_update(left)
+                    waited.clear()
                     return
                 time.sleep(0.02)
                 waited.update(left)
@@ -678,6 +682,8 @@ def allowed(statement, a, b, before, script):
         # Stock takes a second kind of lock on the table, behind others who queue for it.
         if a.startswith("err\t40P01") and b.startswith("ok"):
             return "whoever holds a table needs nothing more"
+        if a.startswith("err\t40P01") and b == "waits":
+            return "a deadlock that shows once others are gone"
         if a == "waits" and b.startswith("ok") and re.match(r"drop index|select", statement):
             return "whoever reads holds nothing"
     if a == "waits" and b.startswith("err\t23505"):
@@ -696,6 +702,9 @@ def allowed(statement, a, b, before, script):
     own = [re.split(r"\t@\d\t", x)[0] for x in (a, b)]
     went = [re.findall(r"\t@(\d)\t", x) for x in (a, b)]
     if own[0] == own[1] and (max(len(won[0]), len(won[1])) > 1 or went[0] and went[1] and went[0] != went[1]):
+        return "either of two that waited may go first"
+    # Two that waited may have changed the same row by turns, and only now it shows.
+    if statement.startswith("select") and b.startswith("ok") and re.search(r"\t@\d\tok\tUPDATE [1-9].*\t@\d\tok\tUPDATE [1-9]", before) and a.count("|") == b.count("|"):
         return "either of two that waited may go first"
     moved = r"\t@\d\tok\t(UPDATE|DELETE) "
     if own[0] == own[1] and re.search(moved + "1", a) and re.search(moved + "0", b) and re.search(r"update \w+ set a = ", script):
