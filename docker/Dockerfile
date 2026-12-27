@@ -13,3 +13,7 @@ ENV PATH="/opt/blood:${PATH}"
 RUN apt-get update && apt-get install -y --no-install-recommends libclang-rt-19-dev && rm -rf /var/lib/apt/lists/*
 # For `blood profile --sample`, and to count instructions.
 RUN apt-get update && apt-get install -y --no-install-recommends linux-perf valgrind && rm -rf /var/lib/apt/lists/*
+# For scripts/drivers.sh.
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm && rm -rf /var/lib/apt/lists/* \
+ && npm install --prefix /opt/node --ignore-scripts --no-audit --no-fund pg@8.23.1 pg-cursor@2.22.1
+ENV NODE_PATH=/opt/node/node_modules
