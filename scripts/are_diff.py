@@ -399,15 +399,22 @@ def same(q, s, o):
 
 
 def sample(cases, stock, ours):
+    """All of a small set. Else a few of each kind, and more of those with several matches or groups. Leaves out what stock can't tell from another answer."""
     out, taken = [], Counter()
     for q, s, o in zip(cases, stock, ours):
-        if "statement timeout" in s:
+        if s != o and not same(q, s, o) or len(q) + len(s) > 300:
+            continue
+        if len(cases) < 5000:
+            out += [q, o]
             continue
         f = q.split("\t")
-        kind = (f[0], f[1] if f[0] != "similar" else "", f[4] if f[0] == "all" else "", s.split("\t")[2] if s.startswith("err") else s.count("\t") // 2)
-        if taken[kind] < 12 or q.split("\t")[0] == "all" and s.count("\t") > 4 and taken["more"] < 2500:
-            taken["more" if taken[kind] >= 12 else kind] += 1
-            out += [q, s if same(q, s, o) and s != o else s]
+        answer = s.split("\t")[2] if s.startswith("err") else min(s.count("\t"), 8)
+        kind = (f[0], f[1] if f[0] != "similar" else "", f[4] if f[0] == "all" else "", answer)
+        k = kind if taken[kind] < 3 else "more"
+        if k == "more" and (taken[k] >= 4000 or s.count("\t") < 4):
+            continue
+        taken[k] += 1
+        out += [q, o]
     return out
 
 

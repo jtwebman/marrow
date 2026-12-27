@@ -1,7 +1,7 @@
 #!/bin/bash
 # Asks pkg/are and stock Postgres 19 the same random questions about regular expressions and reports every difference.
 # Usage: scripts/are-diff.sh [SEED [COUNT]]
-#        scripts/are-diff.sh SEED COUNT save    prints answers for the normal tests: apps/are_diff/stock.txt (5 60000)
+#        scripts/are-diff.sh SEED COUNT save    prints answers for the normal tests: apps/are_diff/stock.txt (own FOLDER save, then 5 60000 save)
 #        scripts/are-diff.sh own FOLDER         the patterns of Postgres's own tests: FOLDER is its source tree
 #        scripts/are-diff.sh chars              every character there is, with every class and any case
 #        scripts/are-diff.sh tables             prints pkg/are/unicode.blood, from what stock says of each character
