@@ -15,6 +15,7 @@
 - **Time travel (later):** keep history for a chosen time, so you can query a table as it was an hour ago or undo a bad `DELETE`.
 - **Fast by design:** cache plans by query shape, skip the planner for key lookups, and save many commits with one disk flush.
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
+- **One file is one database,** named like the file. A client that names no database asks for one named after its user, and is let in too, so that `psql` works without options. Any other name is refused, so nobody ends up in the wrong database.
 - **Safe defaults:** listens only on this computer until password login works. TLS goes in front, because Blood's own is unaudited.
 
 ## Where it runs

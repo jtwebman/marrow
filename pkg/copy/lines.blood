@@ -1,0 +1,189 @@
+/// Lines out of bytes that come in pieces.
+namespace copy
+
+/// How the lines end. The first one decides, and the others must do the same.
+@derive(Copy, Eq, Show)
+priv enum Ending { Unknown, Newline, Return, Both }
+
+struct Lines {
+    is_csv: bool
+    quote: u8
+    /// 0 if it's the quote.
+    escape: u8
+    held: Vec<u8>
+    /// Where the next line starts, and how far it's been looked through.
+    start: u64
+    at: u64
+    ending: Ending
+    in_quote: bool
+    after_escape: bool
+    /// Nothing more will come.
+    has_all: bool
+    /// The mark for the end came, and what's after it doesn't count.
+    is_over: bool
+    /// The number of the line that was found last, or is being looked for.
+    number: u64
+    is_looking: bool
+}
+
+@derive(Copy, Eq, Show)
+enum Found {
+    /// More bytes are needed first.
+    More
+    End
+    /// It's at `held[from..to]`, until more bytes are fed.
+    Line { from: u64, to: u64 }
+}
+
+fn Lines.new(o: Options) -> Lines {
+    Lines { is_csv: o.format is .Csv, quote: o.quote, escape: if o.escape == o.quote { 0 } else { o.escape }, held: [], start: 0, at: 0, ending: .Unknown, in_quote: false, after_escape: false, has_all: false, is_over: false, number: 0, is_looking: false }
+}
+
+fn Lines.feed(mut l: Lines, bytes: [u8]) {
+    if l.is_over { return }
+    if l.start > 0 {
+        let left = l.held.len() - l.start
+        l.held.copy_within(0, l.start, left)
+        l.held.truncate(left)
+        l.at = std.num.max(l.at, l.start) - l.start
+        l.start = 0
+    }
+    l.held.push_bytes(bytes)
+}
+
+priv fn broken(message: str, hint: str) -> expr.Error { expr.Error { code: "22P04", message: message.clone(), hint: hint.clone() } }
+
+priv const NOT_ALONE: str = "end-of-copy marker is not alone on its line"
+priv const OTHER_STYLE: str = "end-of-copy marker does not match previous newline style"
+
+/// The next line. After a failure the rest is of no use.
+fn Lines.next(mut l: Lines) -> Found fails { expr.Error } {
+    if l.is_over { return .End }
+    if !l.is_looking {
+        l.number += 1
+        l.is_looking = true
+        l.at = l.start
+        l.in_quote = false
+        l.after_escape = false
+    }
+    let got = l.look() catch { e => {
+        // Whichever comes first: bytes that aren't text, or this.
+        l.check_text(l.start, std.num.min(l.at, l.held.len()))?
+        fail e
+    } }
+    if got is .Line { from, to } {
+        l.is_looking = false
+        l.check_text(from, to)?
+    }
+    got
+}
+
+priv fn Lines.check_text(l: Lines, from: u64, to: u64) fails { expr.Error } {
+    let held: [u8] = l.held
+    let line = held[from..to]
+    if std.bytes.is_valid_utf8(line) && !has_zero(line) { return }
+    let _ = types.text_from_bytes(line) catch { e => fail error_of(e) }
+}
+
+fn has_zero(bytes: [u8]) -> bool { std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() }
+
+priv fn Lines.look(mut l: Lines) -> Found fails { expr.Error } {
+    let (is_csv, quote, escape) = (l.is_csv, l.quote, l.escape)
+    let end = l.held.len()
+    let held: [u8] = l.held
+    let (at, in_quote, after_escape, number) = (l.at, l.in_quote, l.after_escape, l.number)
+    let stop: Option<(u8, u64)> = .None
+    while at < end {
+        let c = held[at]
+        if is_csv {
+            if in_quote && c == escape { after_escape = !after_escape }
+            if c == quote && !after_escape { in_quote = !in_quote }
+            if c != escape { after_escape = false }
+            if in_quote {
+                if c == (if l.ending is .Newline { '\n' } else { '\r' }) { number += 1 }
+                at += 1
+                continue
+            }
+        } else if c == '\\' {
+            if at + 1 == end && !l.has_all { break }
+            if at + 1 < end && held[at + 1] == '.' {
+                stop = .Some((c, at))
+                break
+            }
+            // Whatever comes after it isn't special.
+            at = std.num.min(at + 2, end)
+            continue
+        }
+        if c == '\n' || c == '\r' {
+            stop = .Some((c, at))
+            break
+        }
+        at += 1
+    }
+    l.at = at
+    l.in_quote = in_quote
+    l.after_escape = after_escape
+    l.number = number
+    match stop {
+        .Some(('\\', mark)) => l.end_mark(mark)?
+        .Some((c, _)) => l.end_line(c)?
+        .None => {
+            if !l.has_all || at < end { return .More }
+            if l.start == end {
+                l.is_over = true
+                return .End
+            }
+            let from = l.start
+            l.start = end
+            .Line { from, to: end }
+        }
+    }
+}
+
+/// At a newline or return that isn't in quotes.
+priv fn Lines.end_line(mut l: Lines, c: u8) -> Found fails { expr.Error } {
+    let (from, to) = (l.start, l.at)
+    if c == '\n' {
+        if l.ending is .Return | .Both { fail if l.is_csv { broken("unquoted newline found in data", "Use quoted CSV field to represent newline.") } else { broken("literal newline found in data", "Use \"\\n\" to represent newline.") } }
+        l.ending = .Newline
+        l.start = to + 1
+        return .Line { from, to }
+    }
+    let size: u64 = 1
+    if l.ending is .Unknown | .Both {
+        if to + 1 == l.held.len() && !l.has_all { return .More }
+        if to + 1 < l.held.len() && l.held[to + 1] == '\n' {
+            l.ending = .Both
+            size = 2
+        } else {
+            if l.ending is .Both { fail l.stray_return() }
+            l.ending = .Return
+        }
+    } else if l.ending is .Newline { fail l.stray_return() }
+    l.start = to + size
+    .Line { from, to }
+}
+
+priv fn Lines.stray_return(l: Lines) -> expr.Error {
+    if l.is_csv { broken("unquoted carriage return found in data", "Use quoted CSV field to represent carriage return.") } else { broken("literal carriage return found in data", "Use \"\\r\" to represent carriage return.") }
+}
+
+/// At `\.`, which ends the data if it's all there is in the line.
+priv fn Lines.end_mark(mut l: Lines, mark: u64) -> Found fails { expr.Error } {
+    let next = mark + 2
+    if l.ending is .Both {
+        if next >= l.held.len() { return if l.has_all { fail broken(NOT_ALONE, "") } else { .More } }
+        if l.held[next] == '\n' { fail broken(OTHER_STYLE, "") }
+        if l.held[next] != '\r' { fail broken(NOT_ALONE, "") }
+        next += 1
+    }
+    if next >= l.held.len() { return if l.has_all { fail broken(NOT_ALONE, "") } else { .More } }
+    let c = l.held[next]
+    if c != '\r' && c != '\n' { fail broken(NOT_ALONE, "") }
+    if l.ending is .Newline | .Both && c != '\n' || l.ending is .Return && c != '\r' { fail broken(OTHER_STYLE, "") }
+    if mark > l.start { fail broken(NOT_ALONE, "") }
+    l.is_over = true
+    l.held.clear()
+    l.start = 0
+    .End
+}

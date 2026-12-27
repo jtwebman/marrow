@@ -1,0 +1,1155 @@
+/// Clients on a simulated network, with everything in one thread and in random order.
+namespace front
+
+priv const PORT: u16 = 5432
+priv const ROWS: u64 = 40
+priv const EACH: u64 = 100
+
+/// A whole server.
+priv struct Town {
+    loops: Vec<server.Loop>
+    hosts: Vec<Host>
+    reader: desk.Reader
+    flusher: desk.Flusher
+    writer: desk.Writer
+    sweeper: desk.Sweeper
+    listener: i32
+}
+
+priv fn listen_here() -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F000001), PORT), std.sys.ListenOptions {})?
+    let _ = std.sys.Net.set_nonblocking(l, true) ?? ()
+    std.os.into_raw(move l)
+}
+
+priv fn found(loops: u64, most: u64, mut helpers: Option<session.Helpers>) -> Front needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    let house = session.open("app.db", session.OpenHow { create: true, memory_mb: session_memory(), places: loops }, mut helpers)?
+    Front.new(move house, "app", loops, most, 3600 * 1_000_000_000, [7; 32])
+}
+
+/// As little as the database works with.
+priv fn session_memory() -> u64 { store.least_memory(16384) + 1 }
+
+priv fn Town.new(f: Front, move x: session.Helpers) -> Town needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = listen_here()?
+    let t = Town { loops: [], hosts: [], reader: desk.Reader.new(), flusher: desk.Flusher.new(), writer: x.writer, sweeper: x.sweeper, listener }
+    for i in 0..f.posts.loops() {
+        t.loops.push(server.Loop.new(f.posts, i, if i == 0 { .Some(listener) } else { .None })?)
+        t.hosts.push(Host.new(f, i))
+    }
+    t
+}
+
+priv fn Town.help(mut t: Town, f: Front, which: u64) -> bool needs { std.sys.Fs } {
+    let turn = match which {
+        0 => f.house.desk.read_turn(f.house.store, f, mut t.reader, false)
+        1 => f.house.desk.flush_turn(f.house.store, f, mut t.flusher, false)
+        2 => f.house.desk.write_turn(f.house.store, f, mut t.writer, false)
+        _ => f.house.desk.sweep_turn(f.house.store, f, mut t.sweeper, false)
+    }
+    turn is .Did
+}
+
+/// One loop's turn, or some help for it.
+priv fn Town.turn(mut t: Town, f: Front, mut r: std.rand.Rng) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if r.below(2) == 0 { let _ = t.help(f, r.below(4)) }
+    if r.below(200) == 0 { let _ = f.house.desk.tick(f.house.store) }
+    let i = r.below(t.loops.len())
+    let _ = t.loops[i].turn(f, f.posts, mut t.hosts[i], .Some(1000 + r.below(100_000)))?
+}
+
+priv fn Town.settle(mut t: Town, f: Front) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    for round in 0u64..300 {
+        for i in 0u64..4 { let _ = t.help(f, i) }
+        if round % 50 == 0 { let _ = f.house.desk.tick(f.house.store) }
+        for i in 0..t.loops.len() { let _ = t.loops[i].turn(f, f.posts, mut t.hosts[i], .Some(100_000))? }
+    }
+}
+
+// ---- clients ----
+
+priv struct Answer { rows: Vec<str>, tags: Vec<str>, codes: Vec<str>, status: u8 }
+
+priv fn Answer.new() -> Answer { Answer { rows: [], tags: [], codes: [], status: 0 } }
+
+priv struct Client {
+    fd: i32
+    says: std.bytes.Bytes
+    said: u64
+    heard: std.bytes.Bytes
+    is_over: bool
+    /// How much of `heard` is read.
+    at: u64
+    process: u32
+    key: Vec<u8>
+    now: Answer
+    /// Whole answers, each up to its `ReadyForQuery`.
+    answers: Vec<Answer>
+    queue: Vec<str>
+    /// It asked something, and the answer isn't complete.
+    waits: bool
+    welcomed: bool
+    /// It knows the columns of the rows that come.
+    has_columns: bool
+    /// It asked with a prepared query, which tells of columns only if asked to.
+    is_prepared: bool
+    /// How many rows of the running query came before it was suspended last.
+    before: u64
+}
+
+priv fn dial() -> Option<i32> needs { std.sys.Net } {
+    match move (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F000001), PORT), .None)) {
+        .Ok(fd) => {
+            let _ = std.sys.Net.set_nonblocking(fd, true) ?? ()
+            .Some(std.os.into_raw(move fd))
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn hang_up(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+priv fn push_startup(mut out: std.bytes.Bytes, minor: u32, settings: [str]) {
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(3 << 16 | minor)
+    for s in settings {
+        out.push_str(s)
+        out.push_byte(0)
+    }
+    out.push_byte(0)
+    out.put_u32_be(at, (out.len() - at).to_u32())
+}
+
+priv fn push_message(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    out.push_byte(kind)
+    out.push_u32_be(body.len().to_u32() + 5)
+    out.push_bytes(body)
+    out.push_byte(0)
+}
+
+priv fn Client.new(fd: i32, minor: u32, settings: [str]) -> Client {
+    let says = std.bytes.Bytes.new()
+    push_startup(mut says, minor, settings)
+    Client { fd, says, said: 0, heard: std.bytes.Bytes.new(), is_over: false, at: 0, process: 0, key: [], now: Answer.new(), answers: [], queue: [], waits: false, welcomed: false, has_columns: false, is_prepared: false, before: 0 }
+}
+
+priv fn Client.ask(mut c: Client, text: str) {
+    push_message(mut c.says, 'Q', text)
+    c.waits = true
+    c.is_prepared = false
+}
+
+priv const SYNC: str = "S\0\0\0\x04"
+
+priv fn push_execute(mut out: std.bytes.Bytes, portal: str, most: u32) {
+    out.push_byte('E')
+    out.push_u32_be(9 + portal.len().to_u32())
+    out.push_str(portal)
+    out.push_byte(0)
+    out.push_u32_be(most)
+}
+
+/// Asks for the rows in parts, the last of which has all that's left.
+priv fn Client.ask_prepared(mut c: Client, text: str, parts: u64, most: u32) {
+    push_message(mut c.says, 'P', "\0$text\0\0")
+    push_message(mut c.says, 'B', b"\0\0\0\0\0\0\0")
+    for _ in 0..parts { push_execute(mut c.says, "", most) }
+    push_execute(mut c.says, "", 0)
+    c.says.push_str(SYNC)
+    c.waits = true
+    c.is_prepared = true
+}
+
+/// As a simple query or a prepared one, all at once or in parts.
+priv fn Client.ask_somehow(mut c: Client, mut r: std.rand.Rng, text: str) {
+    if text.contains(";") || r.below(2) == 0 { return c.ask(text) }
+    let has_rows = text.starts_with("select") || text.contains("returning")
+    c.ask_prepared(text, if has_rows { r.below(4) } else { 0 }, 1 + r.below(30).to_u32())
+}
+
+/// Whether it has said everything and had every answer.
+priv fn Client.is_idle(c: Client) -> bool { c.welcomed && !c.waits && c.said == c.says.len() }
+
+/// Says a little, or listens a little.
+priv fn Client.act(mut c: Client, mut r: std.rand.Rng) needs { std.sys.Net } {
+    if c.is_over { return }
+    let fd = std.os.from_raw(c.fd)
+    if r.below(2) == 0 && c.said < c.says.len() {
+        let some = std.bytes.Bytes.new()
+        some.push_bytes(c.says.view_of()[c.said..std.num.min(c.said + 1 + r.below(if r.below(2) == 0 { 20 } else { 9000 }), c.says.len())])
+        match try std.sys.Net.send_from(fd, some, 0) {
+            .Ok(n) => c.said += n
+            .Err(error) => if !(error.kind is .WouldBlock) { c.said = c.says.len() }
+        }
+    } else {
+        match try std.sys.Net.recv_upto(fd, mut c.heard, 1 + r.below(20_000)) {
+            .Ok(n) => c.is_over = n == 0
+            .Err(error) => c.is_over = !(error.kind is .WouldBlock)
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    c.read()
+}
+
+/// Says at most `most` bytes, and listens to nothing. False if nobody is there.
+priv fn Client.say(mut c: Client, most: u64) -> bool needs { std.sys.Net } {
+    let some = std.bytes.Bytes.new()
+    some.push_bytes(c.says.view_of()[c.said..std.num.min(c.said + most, c.says.len())])
+    let fd = std.os.from_raw(c.fd)
+    let got = try std.sys.Net.send_from(fd, some, 0)
+    let _ = std.os.into_raw(move fd)
+    c.said += (move got).ok() ?? return false
+    true
+}
+
+priv fn field(body: [u8], wanted: u8) -> str {
+    let at: u64 = 0
+    while at < body.len() && body[at] != 0 {
+        let end = std.bytes.find_byte(body, at + 1, body.len(), 0)
+        if body[at] == wanted { return std.text.from_utf8_lossy(body[at + 1..end]) }
+        at = end + 1
+    }
+    ""
+}
+
+priv fn row_of(body: [u8]) -> str {
+    let out = ""
+    let at: u64 = 2
+    for i in 0..std.bytes.load_u16_be(body, 0) {
+        if i > 0 { out.push("|") }
+        let len = std.bytes.load_u32_be(body, at)
+        at += 4
+        if len == std.u32.MAX { continue }
+        out.push(std.text.from_utf8_lossy(body[at..at + len.to_u64()]))
+        at += len.to_u64()
+    }
+    assert at == body.len()
+    out
+}
+
+/// Takes in every whole message, and makes sure that it may come there.
+priv fn Client.read(mut c: Client) {
+    while c.at + 5 <= c.heard.len() {
+        let kind = c.heard.view_of()[c.at]
+        let len = std.bytes.load_u32_be(c.heard, c.at + 1).to_u64()
+        assert len >= 4 && len < 1 << 24
+        if c.at + 1 + len > c.heard.len() { return }
+        let body: Vec<u8> = c.heard.view_of()[c.at + 5..c.at + 1 + len].to_vec()
+        c.at += 1 + len
+        match kind {
+            'R' | 'S' => { assert !c.welcomed }
+            'K' => {
+                c.process = std.bytes.load_u32_be(body, 0)
+                c.key = body.slice(4, body.len())
+            }
+            'T' => {
+                assert c.waits && !c.has_columns
+                c.has_columns = true
+            }
+            'N' | 'I' => { assert c.waits }
+            '1' | '2' | '3' | 'n' | 't' => { assert c.waits && c.is_prepared }
+            's' => {
+                assert c.waits && c.is_prepared && c.now.rows.len() > c.before
+                c.before = c.now.rows.len()
+            }
+            'D' => {
+                assert c.has_columns || c.is_prepared
+                c.now.rows.push(row_of(body))
+            }
+            'C' => {
+                let tag = std.text.from_utf8_lossy(body[..body.len() - 1])
+                assert c.has_columns || c.is_prepared || !tag.starts_with("SELECT")
+                c.has_columns = false
+                if c.before > 0 && (tag.starts_with("SELECT") || c.now.rows.len() > c.before) {
+                    // It only counts the rows since then.
+                    let rest = " ${c.now.rows.len() - c.before}"
+                    assert tag.ends_with(rest)
+                    tag = "${tag[..tag.len() - rest.len()]} ${c.now.rows.len()}"
+                    c.before = 0
+                }
+                c.now.tags.push(tag)
+            }
+            'E' => c.now.codes.push(field(body, 'C'))
+            'Z' => {
+                assert !c.welcomed || c.waits
+                c.now.status = body[0]
+                c.has_columns = false
+                c.before = 0
+                c.answers.push(std.mem.replace(mut c.now, Answer.new()))
+                c.welcomed = true
+                c.waits = false
+            }
+            _ => { assert false }
+        }
+    }
+}
+
+priv const ME: [str; 4] = ["user", "me", "database", "app"]
+
+/// Runs one after the other, for a client on a good network.
+priv fn Town.answer(mut t: Town, f: Front, mut c: Client, text: str) -> Answer needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let r = std.rand.seeded(1)
+    let before = c.answers.len()
+    if text.len() > 0 { c.ask(text) }
+    for _ in 0u64..200_000 {
+        if c.answers.len() > before || c.is_over { break }
+        t.turn(f, mut r)?
+        c.act(mut r)
+    }
+    if c.answers.len() > before { c.answers[c.answers.len() - 1].clone() } else { std.mem.replace(mut c.now, Answer.new()) }
+}
+
+// ---- stories ----
+
+/// Money moves from one row to another, or is counted, or something goes wrong.
+priv fn plan_visit(mut r: std.rand.Rng) -> Vec<str> {
+    let (from, to, sum) = (r.below(ROWS), r.below(ROWS), 1 + r.below(9))
+    let move_it = "update t set b = b - ${sum} where a = ${from}; update t set b = b + ${sum} where a = ${to}"
+    match r.below(9) {
+        0 => ["select sum(b), count(*) from t"]
+        1 => ["select a, c from t order by a"]
+        2 => [move_it]
+        3 => ["$move_it; select 1/0"]
+        4 => ["selec", "", " ; ", "select a from t where a = ${to}"]
+        5 => ["update t set c = c where a >= 0 returning a, c"]
+        6 => ["begin; $move_it; select sum(b), count(*) from t; commit"]
+        _ => {
+            let out: Vec<str> = []
+            out.push(if r.below(3) == 0 { "begin isolation level repeatable read" } else { "begin" })
+            if r.below(3) == 0 { out.push("select sum(b), count(*) from t") }
+            out.push("update t set b = b - ${sum} where a = ${from}")
+            out.push("update t set b = b + ${sum} where a = ${to}")
+            if r.below(3) == 0 { out.push("select sum(b), count(*) from t") }
+            out.push(if r.below(5) == 0 { "rollback" } else { "commit" })
+            out
+        }
+    }
+}
+
+priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts } {
+    let is_fine = x.codes.is_empty()
+    for code in x.codes { std.test.assert_eq("seed $seed, $code for $asked", code == "22012" || code == "42601" || code == "57014" || code == "40001" || code == "40P01" || code == "25P02" || code == "53200", true) }
+    if asked.contains("sum(b)") && is_fine { std.test.assert_eq("seed $seed: ${x.rows[0]}", x.rows[x.rows.len() - 1] == "${ROWS * EACH}|$ROWS", true) }
+    if asked.starts_with("select a, c") && is_fine { assert x.rows.len() == ROWS && x.tags[0] == "SELECT $ROWS" }
+    if asked.contains("returning") && is_fine { assert x.rows.len() == ROWS && x.tags[0] == "UPDATE $ROWS" }
+    if asked == "commit" || asked == "rollback" || asked.ends_with("commit") && is_fine { assert x.status == 'I' }
+    if asked.starts_with("begin") && !asked.ends_with("commit") && is_fine { assert x.status == 'T' }
+}
+
+/// Which story to play.
+@derive(Copy)
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, Leaver, Portals, Promises }
+
+@derive(Copy)
+priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
+
+priv fn fill(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(fd) = dial() else { assert false; return }
+    let c = Client.new(fd, 0, ME)
+    assert t.answer(f, mut c, "")?.status == 'I'
+    let text = "create table t (a int primary key, b int, c text); insert into t values "
+    for i in 0..ROWS { text.push("${if i > 0 { ", " } else { "" }}($i, $EACH, '${std.text.repeat("$i,", if i % 9 == 0 { 3000 } else { 20 })}')") }
+    let got = t.answer(f, mut c, text)?
+    assert got.codes.is_empty() && got.tags.len() == 2 && got.tags[1] == "INSERT 0 $ROWS"
+    push_message(mut c.says, 'X', b"")
+    for _ in 0u64..100 { if !c.is_over { let r = std.rand.seeded(2); t.turn(f, mut r)?; c.act(mut r) } }
+    hang_up(c.fd)
+}
+
+priv fn ask_to_cancel(c: Client, is_right: bool) needs { std.sys.Net } {
+    let .Some(fd) = dial() else { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(12 + c.key.len().to_u32())
+    b.push_u32_be(80877102)
+    b.push_u32_be(c.process)
+    b.push_bytes(c.key)
+    if !is_right {
+        let last = b.len() - 1
+        let old = b.view_of()[last]
+        b.truncate(last)
+        b.push_byte(old ^ 1)
+    }
+    let held = std.os.from_raw(fd)
+    let _ = try std.sys.Net.send_from(held, b, 0)
+    std.sys.Net.close_quiet(move held)
+}
+
+priv fn story(f: Front, mut t: Town, seed: u64, odds: Odds) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.test.Asserts } fails { std.sys.IoError } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    fill(f, mut t)?
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    std.sim.NetCtrl.set_faults(odds.faults)
+    let all: Vec<Client> = []
+    let (coming, visits, steps, cancelled) = (3 + r.below(8), 60u64, 0u64, 0u64)
+    while coming > 0 || visits > 0 || !all_done(all) {
+        steps += 1
+        if steps >= 400_000 {
+            let how = "seed $seed: someone waits for ever. $coming coming, $visits visits, ${f.house.desk.open()} requests"
+            for h in t.hosts { how.push(", ${h.seated()} seated, ${h.left_behind()} left") }
+            for c in all { how.push("\nover ${c.is_over} waits ${c.waits} welcomed ${c.welcomed} said ${c.said} of ${c.says.len()} heard ${c.heard.len()} queue ${c.queue.len()} answers ${c.answers.len()}") }
+            std.test.assert_eq(how, true, false)
+        }
+        t.turn(f, mut r)?
+        // Others come when the network has cut everyone off.
+        if (coming > 0 || visits > 0 && all_done(all)) && r.below(10) == 0 {
+            if dial() is .Some(fd) { all.push(Client.new(fd, r.below(2).to_u32() * 2, ME)) }
+            coming -= std.num.min(coming, 1)
+        }
+        if all.is_empty() { continue }
+        let i = r.below(all.len())
+        for _ in 0..r.below(5) { all[i].act(mut r) }
+        while all[i].answers.len() > 0 && !all[i].waits && all[i].queue.len() > 0 {
+            let x = all[i].answers[all[i].answers.len() - 1].clone()
+            let asked = all[i].queue.pop() ?? ""
+            check_answer(x, asked, seed)
+            if x.codes.contains("57014") { cancelled += 1 }
+            // Without its BEGIN, half of what it still wants to say would count.
+            if x.codes.len() > 0 && x.status == 'E' { all[i].queue = ["rollback"] }
+            if all[i].queue.len() > 0 {
+                let next = all[i].queue[all[i].queue.len() - 1].clone()
+                all[i].ask_somehow(mut r, next)
+            }
+        }
+        if all[i].is_over { continue }
+        if all[i].is_idle() && all[i].queue.is_empty() {
+            if visits == 0 || r.below(30) == 0 {
+                push_message(mut all[i].says, 'X', b"")
+                all[i].waits = true
+                continue
+            }
+            visits -= 1
+            let visit = plan_visit(mut r)
+            visit.reverse()
+            let first = visit[visit.len() - 1].clone()
+            all[i].queue = visit
+            all[i].ask_somehow(mut r, first)
+        }
+        if all[i].key.len() > 0 && r.below(20) == 0 { ask_to_cancel(all[i], odds.cancels && r.below(2) == 0) }
+        if odds.leaves && r.below(300) == 0 {
+            hang_up(all[i].fd)
+            all[i].is_over = true
+            all[i].fd = -1
+        }
+    }
+    if !odds.cancels { std.test.assert_eq("seed $seed: a wrong key cancelled something", cancelled, 0) }
+    for c in all { if c.fd >= 0 { hang_up(c.fd) } }
+    std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+    t.settle(f)?
+    assert f.posts.open() == 0
+    for h in t.hosts { std.test.assert_eq("seed $seed: chairs", h.seated() + h.left_behind(), 0) }
+    // Spare chairs stay, and so does what the catalog is remembered with.
+    std.test.assert_eq("seed $seed: memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used() <= used + 2 * SPARE * CHAIR_COST, true)
+    let .Some(fd) = dial() else { assert false; return }
+    let c = Client.new(fd, 0, ME)
+    assert t.answer(f, mut c, "")?.status == 'I'
+    assert t.answer(f, mut c, "select sum(b), count(*) from t")?.rows == ["${ROWS * EACH}|$ROWS"]
+    // Nobody holds the table any more.
+    assert t.answer(f, mut c, "drop table t")?.tags == ["DROP TABLE"]
+    hang_up(c.fd)
+}
+
+priv fn all_done(all: [Client]) -> bool {
+    for c in all { if !c.is_over { return false } }
+    true
+}
+
+priv fn Town.end(mut t: Town, f: Front) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    f.posts.stop()
+    for i in 0..t.loops.len() { while t.loops[i].turn(f, f.posts, mut t.hosts[i], .Some(1000))? {} }
+    hang_up(t.listener)
+}
+
+priv fn with_town(seed: u64, most: u64, play: Play) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, std.test.Asserts } fails { expr.Error, std.sys.IoError } {
+    std.sim.Env.seed(seed)
+    let helpers: Option<session.Helpers> = .None
+    let f = found(2, most, mut helpers)?
+    let writer: Option<desk.Writer> = .None
+    let done = try run_town(f, std.mem.take(mut helpers), seed, play, mut writer)
+    f.close(writer)
+    done?
+}
+
+priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, play: Play, mut writer: Option<desk.Writer>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.test.Asserts } fails { std.sys.IoError } {
+    let .Some(x) = helpers else { assert false; return }
+    let t = Town.new(f, x)?
+    match play {
+        .Random { odds } => story(f, mut t, seed, odds)?
+        .Refusals => refusals(f, mut t)?
+        .Cancels => cancels(f, mut t)?
+        .Unsupported => unsupported(f, mut t)?
+        .Garbage { seed } => garbage(f, mut t, seed)?
+        .SlowClient => slow_client(f, mut t)?
+        .Turns => turns(f, mut t)?
+        .Crowd => crowd(f, mut t)?
+        .Leaver => leaver(f, mut t)?
+        .Portals => portals(f, mut t)?
+        .Promises => promises(f, mut t)?
+    }
+    t.settle(f)?
+    for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind(), 0) }
+    t.end(f)?
+    writer = .Some(t.writer)
+}
+
+priv fn visitor(mut t: Town, f: Front, minor: u32, settings: [str]) -> Client needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let c = Client.new(dial() ?? -1, minor, settings)
+    let x = t.answer(f, mut c, "")?
+    if !c.welcomed { c.answers.push(x) }
+    c
+}
+
+/// Lets time pass until `c` has nothing more to say, and then a little.
+priv fn Town.pass(mut t: Town, f: Front, mut c: Client, turns: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let r = std.rand.seeded(3)
+    for _ in 0..turns {
+        t.turn(f, mut r)?
+        c.act(mut r)
+    }
+}
+
+priv fn refusals(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let wrong: [([str], str)] = [
+        (["user", "me", "database", "other"], "3D000"), (["database", "app"], "28000"), (["user", "me", "database", "app", "replication", "database"], "0A000")
+        (["user", "me", "database", "app", "client_encoding", "LATIN1"], "0A000"), (["user", "me", "database", "app", "DateStyle", "SQL"], "0A000")
+        (["user", "me", "database", "app", "DateStyle", "nonsense"], "22023"), (["user", "me", "database", "app", "work_mem", "4MB"], "0A000")
+        (["user", "me", "database", "app", "extra_float_digits", "0"], "0A000"), (["user", "me", "database", "app", "extra_float_digits", "9"], "22023")
+        (["user", "me", "database", "app", "TimeZone", "Nowhere/Land"], "22023"), (["user", "me", "database", "app", "TimeZone", "Europe/Paris"], "0A000"), (["user", "me", "database", "app", "options", "-c a=b"], "0A000")
+    ]
+    for (settings, code) in wrong {
+        let c = visitor(mut t, f, 0, settings)?
+        std.test.assert_eq("$code for ${settings[settings.len() - 1]}: ${c.answers[0].codes}", c.answers[0].codes == [code.clone()] && c.is_over, true)
+        hang_up(c.fd)
+    }
+    // Everything it allows, and a database named after the user, which is what clients ask for if nobody chose one.
+    let c = visitor(mut t, f, 2, ["user", "me", "application_name", "x\ty", "client_encoding", "utf-8", "datestyle", "iso, dmy", "extra_float_digits", "2", "timezone", "UTC"])?
+    assert c.welcomed && c.key.len() == 32
+    let text = std.text.from_utf8_lossy(c.heard.view_of())
+    for (name, value) in [("DateStyle", "ISO, DMY"), ("application_name", "x\\x09y"), ("client_encoding", "UTF8"), ("server_version", "19.0 (Marrow)")] { std.test.assert_eq(name, text.contains("$name\0$value\0"), true) }
+    std.test.assert_eq("day first", t.answer(f, mut c, "select timestamp '02/01/2026 00:00'")?.rows == ["2026-01-02 00:00:00"], true)
+    // One is in, the limit is three.
+    let (d, e) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    assert d.key.len() == 4 && e.welcomed
+    let g = visitor(mut t, f, 0, ME)?
+    std.test.assert_eq("one too many", g.answers[0].codes == ["53300"] && g.is_over, true)
+    hang_up(e.fd)
+    t.settle(f)?
+    let h = visitor(mut t, f, 0, ME)?
+    assert h.welcomed
+    for x in [c.fd, d.fd, g.fd, h.fd] { hang_up(x) }
+}
+
+priv fn cancels(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 2, ME)?)
+    assert t.answer(f, mut a, "begin; update t set b = 0 where a = 1")?.status == 'T'
+    // One in the other loop.
+    let other = visitor(mut t, f, 0, ME)?
+    if other.process >> 25 == b.process >> 25 {
+        let next = visitor(mut t, f, 0, ME)?
+        hang_up(other.fd)
+        other = next
+    }
+    assert other.process >> 25 != b.process >> 25
+    other.ask("update t set b = 1 where a = 1")
+    t.pass(f, mut other, 500)?
+    ask_to_cancel(other, true)
+    std.test.assert_eq("in the other loop", t.answer(f, mut other, "")?.codes == ["57014"], true)
+    hang_up(other.fd)
+    // While it waits for a row.
+    b.ask("update t set b = 1 where a = 1")
+    t.pass(f, mut b, 500)?
+    assert b.waits
+    ask_to_cancel(b, false)
+    t.pass(f, mut b, 500)?
+    assert b.waits
+    ask_to_cancel(b, true)
+    std.test.assert_eq("while waiting", t.answer(f, mut b, "")?.codes == ["57014"], true)
+    // When it's idle, nothing happens, not even to what comes next.
+    ask_to_cancel(b, true)
+    t.pass(f, mut b, 500)?
+    std.test.assert_eq("idle", t.answer(f, mut b, "select 1")?.rows == ["1"], true)
+    // In a block, the block fails.
+    assert t.answer(f, mut b, "begin")?.status == 'T'
+    b.ask("update t set b = 1 where a = 1")
+    t.pass(f, mut b, 500)?
+    ask_to_cancel(b, true)
+    let x = t.answer(f, mut b, "")?
+    assert x.codes == ["57014"] && x.status == 'E'
+    assert t.answer(f, mut b, "commit")?.tags == ["ROLLBACK"]
+    // Whoever leaves while waiting for a row doesn't hold anything up, and neither does whoever leaves with one.
+    b.ask("begin; update t set b = 1 where a = 2; update t set b = 1 where a = 1")
+    t.pass(f, mut b, 500)?
+    hang_up(b.fd)
+    assert t.answer(f, mut a, "update t set b = 0 where a = 2")?.tags == ["UPDATE 1"]
+    hang_up(a.fd)
+    let c = visitor(mut t, f, 0, ME)?
+    std.test.assert_eq("undone", t.answer(f, mut c, "update t set b = b + 1 where a in (1, 2) returning b")?.rows == ["101", "101"], true)
+    hang_up(c.fd)
+}
+
+priv fn unsupported(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let c = visitor(mut t, f, 0, ME)?
+    for block in [false, true] {
+        if block { assert t.answer(f, mut c, "begin")?.status == 'T' }
+        push_message(mut c.says, 'P', b"\0select $1\0\0\x01\0\0\x02X")
+        c.says.truncate(c.says.len() - 1)
+        c.says.put_u32_be(c.said + 1, (c.says.len() - c.said - 1).to_u32())
+        push_execute(mut c.says, "", 0)
+        c.says.push_str(SYNC)
+        c.waits = true
+        let x = t.answer(f, mut c, "")?
+        std.test.assert_eq("one error up to the Sync", x.codes == ["0A000"] && x.status == (if block { 'E' } else { 'I' }), true)
+    }
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+    let y = t.answer(f, mut c, "select 1; select 1/0; select 2")?
+    assert y.rows == ["1"] && y.codes == ["22012"]
+    assert t.answer(f, mut c, "select 1 where false")?.tags == ["SELECT 0"]
+    push_message(mut c.says, 'Q', b"select \xff")
+    c.waits = true
+    assert t.answer(f, mut c, "")?.codes == ["22021"]
+    assert t.answer(f, mut c, "select 2")?.rows == ["2"]
+    push_message(mut c.says, 'y', b"what")
+    c.waits = true
+    let x = t.answer(f, mut c, "")?
+    assert x.codes == ["08P01"] && c.is_over
+    hang_up(c.fd)
+}
+
+priv const ODD_TEXTS: [str; 12] = ["select * from t where a > $1", "update t set b = $1 where a = $2 returning *", "select $1, $2::int, $3::numeric", "begin", "commit", "rollback", "savepoint s", "rollback to s", "deallocate a", "deallocate all", "", "select 1 / (a - $1) from t"]
+
+/// A message about a prepared query that is nearly right, or all right.
+priv fn push_odd(mut out: std.bytes.Bytes, mut r: std.rand.Rng) {
+    let names: [str] = ["", "a", "b"]
+    let name = names[r.below(3)]
+    let other = names[r.below(3)]
+    let from = out.len()
+    let types: [u32] = [0, 23, 25, 1700, 1043, 99999]
+    let limits: [u32] = [0, 1, 7, std.u32.MAX]
+    let body = std.bytes.Bytes.new()
+    match r.below(12) {
+        0 | 1 | 2 => {
+            let texts: [str] = ODD_TEXTS
+            body.push_str("$name\0${texts[r.below(texts.len())]}\0")
+            let n = r.below(3)
+            body.push_u16_be(n.to_u16())
+            for _ in 0..n { body.push_u32_be(types[r.below(types.len())]) }
+            push_whole(mut out, 'P', body)
+        }
+        3 | 4 | 5 => {
+            body.push_str("$name\0$other\0")
+            let formats = r.below(3)
+            body.push_u16_be(formats.to_u16())
+            for _ in 0..formats { body.push_u16_be(r.below(3).to_u16()) }
+            let n = r.below(4)
+            body.push_u16_be(n.to_u16())
+            for _ in 0..n {
+                let values: [str] = ["1", "", "\0\0\0\x02", "x", "9999999999999999999999", "\0\x01\0\0\0\0\0\0\0\x05"]
+                let value = values[r.below(values.len())]
+                if r.below(5) == 0 { body.push_u32_be(std.u32.MAX) } else {
+                    body.push_u32_be(value.len().to_u32())
+                    body.push_str(value)
+                }
+            }
+            let outs = r.below(3)
+            body.push_u16_be(outs.to_u16())
+            for _ in 0..outs { body.push_u16_be(r.below(2).to_u16()) }
+            push_whole(mut out, 'B', body)
+        }
+        6 | 7 | 8 => push_execute(mut out, name, limits[r.below(limits.len())])
+        9 => {
+            body.push_str(if r.below(2) == 0 { "S$name\0" } else { "P$name\0" })
+            push_whole(mut out, if r.below(2) == 0 { 'D' } else { 'C' }, body)
+        }
+        10 => out.push_str(SYNC)
+        _ => out.push_str("H\0\0\0\x04")
+    }
+    if r.below(8) == 0 {
+        let at = from + r.below(out.len() - from)
+        let place = out.slice_mut(at, at + 1)
+        place[0] = r.below(256).to_u8()
+    }
+}
+
+priv fn push_whole(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    out.push_byte(kind)
+    out.push_u32_be(body.len().to_u32() + 4)
+    out.push_bytes(body)
+}
+
+/// Nothing that anyone sends stops the server or bothers others.
+priv fn garbage(f: Front, mut t: Town, seed: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let r = std.rand.seeded(seed)
+    let good = visitor(mut t, f, 0, ME)?
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    for _ in 0u64..12 {
+        let c = Client.new(dial() ?? -1, 0, ME)
+        if r.below(2) == 0 { c.says.clear() }
+        for _ in 0..r.below(6) {
+            let kinds: [u8] = b"QQQPBEDCSHXdcfpF?"
+            match r.below(5) {
+                3 | 4 => for _ in 0..1 + r.below(25) { push_odd(mut c.says, mut r) }
+                0 => push_message(mut c.says, 'Q', ["begin; update t set b = 1", "select * from t", "", "commit", "\0\0"][r.below(5)])
+                1 => {
+                    let junk = Vec.filled<u8>(r.below(40), 0)
+                    for i in 0..junk.len() { junk[i] = if r.below(3) == 0 { 0 } else { r.below(256).to_u8() } }
+                    push_message(mut c.says, kinds[r.below(kinds.len())], junk)
+                }
+                _ => for _ in 0..r.below(20) { c.says.push_byte(r.below(256).to_u8()) }
+            }
+        }
+        while c.said < c.says.len() {
+            if !c.say(1 + r.below(300)) { break }
+            for _ in 0u64..4 { t.turn(f, mut r)? }
+        }
+        for _ in 0u64..60 { t.turn(f, mut r)? }
+        hang_up(c.fd)
+        let x = t.answer(f, mut good, "select count(*) from t")?
+        std.test.assert_eq("seed $seed", x.rows == ["$ROWS"], true)
+    }
+    t.settle(f)?
+    let kept = (t.hosts[0].chairs.len() + t.hosts[1].chairs.len()) * CHAIR_COST
+    std.test.assert_eq("seed $seed: memory went from $used to ${f.house.store.memory_used()}, $kept for chairs", f.house.store.memory_used() <= used + kept, true)
+    assert f.house.store.snapshots.cut_off(std.u64.MAX) == 0
+    hang_up(good.fd)
+}
+
+priv fn slow_client(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let (slow, quick) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    for i in 1u64..8 {
+        let x = t.answer(f, mut quick, "insert into t select a + ${ROWS << (i - 1)}, b, c from t")?
+        std.test.assert_eq("doubling $i: ${x.codes} ${x.tags}", x.tags.len(), 1)
+    }
+    let rows = ROWS << 7
+    let used = f.house.store.memory_used()
+    slow.ask("select a, c from t")
+    // It says that, but doesn't listen.
+    let r = std.rand.seeded(5)
+    assert slow.say(1000) && slow.said == slow.says.len()
+    for i in 0u64..40 {
+        for _ in 0u64..20 { t.turn(f, mut r)? }
+        assert t.answer(f, mut quick, "select b from t where a = $i")?.rows == ["$EACH"]
+    }
+    std.test.assert_eq("memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used() < used + 8 * server.CHUNK, true)
+    let x = t.answer(f, mut slow, "")?
+    std.test.assert_eq("${x.rows.len()} of $rows rows", x.rows.len() == rows && x.tags == ["SELECT $rows"], true)
+    hang_up(slow.fd)
+    hang_up(quick.fd)
+}
+
+/// What sessions take is given back, but for a few chairs.
+priv fn crowd(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    let all: Vec<Client> = []
+    for _ in 0u64..40 { all.push(visitor(mut t, f, 0, ME)?) }
+    std.test.assert_eq("40 seats", f.house.store.memory_used() == used + 40 * SEAT_COST, true)
+    for i in 0..all.len() { assert t.answer(f, mut all[i], "begin")?.status == 'T' }
+    std.test.assert_eq("40 chairs", t.hosts[0].seated() + t.hosts[1].seated() == 40 && f.house.store.memory_used() >= used + 40 * (SEAT_COST + CHAIR_COST), true)
+    for i in 0..all.len() { assert t.answer(f, mut all[i], "commit")?.status == 'I' }
+    std.test.assert_eq("no chairs", t.hosts[0].seated() + t.hosts[1].seated(), 0)
+    for c in all { hang_up(c.fd) }
+    t.settle(f)?
+    let kept = (t.hosts[0].chairs.len() + t.hosts[1].chairs.len()) * CHAIR_COST
+    std.test.assert_eq("$kept kept, and memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used() == used + kept && kept <= 2 * SPARE * CHAIR_COST, true)
+}
+
+priv fn Client.prepare(mut c: Client, name: str, text: str) { push_message(mut c.says, 'P', "$name\0$text\0\0") }
+priv fn Client.bind(mut c: Client, portal: str, name: str) { push_message(mut c.says, 'B', "$portal\0$name\0\0\0\0\0\0") }
+priv fn Client.sync(mut c: Client) {
+    c.says.push_str(SYNC)
+    c.waits = true
+    c.is_prepared = true
+}
+
+/// Binds with one parameter, as text, and asks for all columns in one format.
+priv fn Client.bind_one(mut c: Client, portal: str, name: str, value: str, wanted: u16) {
+    let body = std.bytes.Bytes.new()
+    body.push_str("$portal\0$name\0\0\0\0\x01")
+    body.push_u32_be(value.len().to_u32())
+    body.push_str(value)
+    body.push_u16_be(1)
+    body.push_u16_be(wanted)
+    push_whole(mut c.says, 'B', body)
+}
+
+priv fn Town.gives(mut t: Town, f: Front, mut c: Client, rows: [str], codes: [str], what: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    c.sync()
+    let x = t.answer(f, mut c, "")?
+    std.test.assert_eq("$what gave ${x.rows.len()} rows and ${std.text.join(x.codes, " ")}", x.rows.view_of() == rows && x.codes.view_of() == codes, true)
+}
+
+/// What was said of a prepared query holds, whatever happens to its tables, its transaction or the queries beside it.
+priv fn promises(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let c = visitor(mut t, f, 0, ME)?
+    let other = visitor(mut t, f, 0, ME)?
+    let make = "create table v (a int, b text); insert into v values (1, 'one')"
+    assert t.answer(f, mut other, make)?.codes.is_empty()
+    c.prepare("takes", "select b from v where a = $1")
+    c.prepare("gives", "select a from v")
+    t.gives(f, mut c, [], [], "preparing")?
+    let bigger = "drop table v; create table v (a bigint, b text); insert into v values (1, 'one')"
+    assert t.answer(f, mut other, bigger)?.codes.is_empty()
+    for _ in 0u64..2 {
+        c.bind_one("", "takes", "1", 0)
+        push_execute(mut c.says, "", 0)
+        t.gives(f, mut c, ["one"], [], "a parameter of the old type")?
+    }
+    c.bind("", "gives")
+    push_execute(mut c.says, "", 0)
+    t.gives(f, mut c, [], ["0A000"], "a column of another type")?
+    // A format that doesn't exist is told before any row.
+    c.bind_one("", "takes", "1", 7)
+    push_execute(mut c.says, "", 0)
+    t.gives(f, mut c, [], ["22023"], "a wrong format")?
+
+    // Two queries by turns, and then both texts again.
+    c.prepare("x", "select a from t where a < 3 order by a")
+    c.prepare("y", "select b + a from t where a < 3 order by a")
+    c.bind("px", "x")
+    c.bind("py", "y")
+    push_execute(mut c.says, "px", 1)
+    push_execute(mut c.says, "py", 0)
+    push_execute(mut c.says, "px", 0)
+    c.bind("", "y")
+    push_execute(mut c.says, "", 0)
+    c.bind("", "x")
+    push_execute(mut c.says, "", 0)
+    t.gives(f, mut c, ["0", "100", "101", "102", "1", "2", "100", "101", "102", "0", "1", "2"], [], "taking turns")?
+
+    // Portals end with their transaction, though the pipeline goes on, and with the savepoint they were made after.
+    c.prepare("begin", "begin")
+    c.prepare("commit", "commit")
+    c.prepare("save", "savepoint s")
+    c.prepare("back", "rollback to s")
+    for (first, last, codes) in [("begin", "commit", "34000"), ("save", "back", "34000"), ("save", "save", "")] {
+        if first == "save" { assert t.answer(f, mut c, "begin")?.status == 'T' }
+        c.bind("", first)
+        push_execute(mut c.says, "", 0)
+        c.bind("p", "x")
+        push_execute(mut c.says, "p", 1)
+        c.bind("", last)
+        push_execute(mut c.says, "", 0)
+        push_execute(mut c.says, "p", 1)
+        let rows: Vec<str> = if codes.is_empty() { ["0", "1"] } else { ["0"] }
+        let wanted: Vec<str> = if codes.is_empty() { [] } else { [codes.clone()] }
+        t.gives(f, mut c, rows, wanted, "$first and $last")?
+        assert t.answer(f, mut c, "rollback")?.status == 'I'
+    }
+
+    // A prepared change is told apart too, and a query that must be read ahead of it may not take all memory.
+    let most = t.hosts[0].most_memory
+    // All of column c is about 41,000 bytes.
+    let wide = most / 38_000 + 1
+    let columns = Vec.filled<str>(wide, "c")
+    c.prepare("wide", "select ${std.text.join(columns, ", ")} from t order by a")
+    c.prepare("change", "update t set b = 5 where a = 1")
+    t.gives(f, mut c, [], [], "preparing more")?
+    assert t.answer(f, mut c, "begin")?.status == 'T'
+    let calm = f.house.store.memory_used()
+    c.bind("w", "wide")
+    c.bind("p", "y")
+    push_execute(mut c.says, "p", 1)
+    push_execute(mut c.says, "w", 1)
+    c.sync()
+    assert t.answer(f, mut c, "")?.rows.len() == 2
+    std.test.assert_eq("only what's asked for is kept", f.house.store.memory_used() < calm + most / 2, true)
+    c.bind("", "change")
+    push_execute(mut c.says, "", 0)
+    c.sync()
+    assert t.answer(f, mut c, "")?.tags == ["UPDATE 1"]
+    push_execute(mut c.says, "p", 0)
+    t.gives(f, mut c, ["101", "102"], [], "what was there before the change")?
+    push_execute(mut c.says, "w", 0)
+    c.sync()
+    let x = t.answer(f, mut c, "")?
+    std.test.assert_eq("too much to keep gave ${std.text.join(x.codes, " ")}", x.codes == ["53200"] && x.status == 'E', true)
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+
+    // One that's too big for a single go waits in the middle, while another runs. Then both texts again.
+    c.bind("w", "wide")
+    push_execute(mut c.says, "w", 1)
+    c.bind("p", "y")
+    push_execute(mut c.says, "p", 0)
+    push_execute(mut c.says, "w", 0)
+    c.bind("", "y")
+    push_execute(mut c.says, "", 0)
+    c.sync()
+    let turns = t.answer(f, mut c, "")?.rows
+    assert turns.len() == ROWS + 6 && turns[0].starts_with("0,") && turns[ROWS + 2].starts_with("39,")
+    for i in 0u64..3 { assert turns[1 + i] == "${100 + i}" && turns[ROWS + 3 + i] == "${100 + i}" }
+    // And one that nobody reads to its end.
+    assert t.answer(f, mut c, "begin")?.status == 'T'
+    c.bind("w", "wide")
+    push_execute(mut c.says, "w", 1)
+    c.sync()
+    assert t.answer(f, mut c, "")?.rows.len() == 1
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+    assert f.house.store.snapshots.cut_off(std.u64.MAX) == 0
+
+    // A failure while rows are sent, after the last was read, fails the transaction too.
+    assert t.answer(f, mut c, "begin")?.status == 'T'
+    c.bind_one("", "takes", "1", 7)
+    push_execute(mut c.says, "", 0)
+    c.sync()
+    assert t.answer(f, mut c, "")?.status == 'E'
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+
+    // A parameter keeps the type that was said, though its column has another now.
+    c.prepare("text", "select a from v where b = $1")
+    t.gives(f, mut c, [], [], "preparing for text")?
+    assert t.answer(f, mut other, "drop table v; create table v (a int, b int); insert into v values (1, 1)")?.codes.is_empty()
+    c.bind_one("", "text", "1", 0)
+    push_execute(mut c.says, "", 0)
+    t.gives(f, mut c, [], ["42883"], "a parameter that doesn't fit any more")?
+
+    // Statements that are closed or deallocated are gone, with all they took.
+    assert t.answer(f, mut c, "deallocate all")?.tags == ["DEALLOCATE ALL"]
+    assert t.answer(f, mut c, "begin isolation level repeatable read")?.status == 'T'
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+    c.bind("", "x")
+    t.gives(f, mut c, [], ["26000"], "after DEALLOCATE ALL")?
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    for i in 0u64..60 {
+        c.prepare("one", "select a, b, c from t where a = $i")
+        match i % 3 {
+            0 => push_message(mut c.says, 'C', "Sone")
+            1 => {
+                c.prepare("", "deallocate one")
+                c.bind("", "")
+                push_execute(mut c.says, "", 0)
+                push_message(mut c.says, 'C', "S")
+            }
+            _ => {
+                c.prepare("", "deallocate all")
+                c.bind("", "")
+                push_execute(mut c.says, "", 0)
+                push_message(mut c.says, 'C', "S")
+            }
+        }
+        t.gives(f, mut c, [], [], "round $i")?
+    }
+    t.settle(f)?
+    std.test.assert_eq("memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used(), used)
+    assert f.house.store.snapshots.cut_off(std.u64.MAX) == 0
+    hang_up(c.fd)
+    hang_up(other.fd)
+}
+
+/// Reading a text and DEALLOCATE count as queries of a transaction, and describing what was read before doesn't.
+priv fn what_counts(f: Front, mut t: Town, mut c: Client) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let change = "set transaction isolation level repeatable read"
+    c.prepare("old", "select a from t")
+    c.sync()
+    assert t.answer(f, mut c, "")?.codes.is_empty()
+    for (how, code) in [(0u64, ""), (1u64, "25001"), (2u64, "25001")] {
+        assert t.answer(f, mut c, "begin")?.status == 'T'
+        match how {
+            0 => push_message(mut c.says, 'D', "Sold")
+            1 => c.prepare("", "select a from t")
+            _ => c.prepare("", "deallocate old")
+        }
+        if how == 2 {
+            c.bind("", "")
+            push_execute(mut c.says, "", 0)
+        }
+        c.sync()
+        assert t.answer(f, mut c, "")?.codes.is_empty()
+        let codes = t.answer(f, mut c, change)?.codes
+        std.test.assert_eq("$how gave ${codes.len()}", if codes.is_empty() { "" } else { codes[0].clone() }, code)
+        assert t.answer(f, mut c, "rollback")?.status == 'I'
+    }
+    // DEALLOCATE isn't undone.
+    assert t.answer(f, mut c, "deallocate old")?.codes == ["26000"]
+}
+
+/// Queries that are half read stay right when others change what they read, and what they hold is given back.
+priv fn portals(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let c = visitor(mut t, f, 0, ME)?
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    assert t.answer(f, mut c, "begin")?.status == 'T'
+    c.prepare("s", "select a, b from t order by a")
+    c.bind("p", "s")
+    push_execute(mut c.says, "p", 2)
+    c.sync()
+    let first = t.answer(f, mut c, "")?
+    assert first.rows == ["0|$EACH", "1|$EACH"] && first.tags.is_empty() && first.status == 'T'
+    // A second one that hasn't begun, and then a change to what both read.
+    c.bind("q", "s")
+    c.sync()
+    assert t.answer(f, mut c, "")?.codes.is_empty()
+    assert t.answer(f, mut c, "update t set b = 0; delete from t where a > 2")?.tags == ["UPDATE $ROWS", "DELETE ${ROWS - 3}"]
+    for (name, seen) in [("p", 2u64), ("q", 0u64)] {
+        push_execute(mut c.says, name, 3)
+        push_execute(mut c.says, name, 0)
+        c.sync()
+        let x = t.answer(f, mut c, "")?
+        std.test.assert_eq("$name gave ${x.rows.len()}", x.rows.len(), ROWS - seen)
+        for i in 0..x.rows.len() { assert x.rows[i] == "${i + seen}|$EACH" }
+    }
+    assert t.answer(f, mut c, "select sum(b), count(*) from t")?.rows == ["0|3"]
+    // One that fails on its way only does so when that's asked for.
+    c.prepare("bad", "select 1 / (a - 2) from t")
+    c.bind("r", "bad")
+    c.sync()
+    assert t.answer(f, mut c, "")?.codes.is_empty()
+    assert t.answer(f, mut c, "insert into t values (9, 9, 'x')")?.codes.is_empty()
+    push_execute(mut c.says, "r", 1)
+    c.sync()
+    assert t.answer(f, mut c, "")?.rows == ["0"]
+    push_execute(mut c.says, "r", 0)
+    c.sync()
+    let failed = t.answer(f, mut c, "")?
+    assert failed.codes == ["22012"] && failed.status == 'E'
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+    assert t.answer(f, mut c, "select sum(b), count(*) from t")?.rows == ["${ROWS * EACH}|$ROWS"]
+    push_execute(mut c.says, "p", 0)
+    c.sync()
+    assert t.answer(f, mut c, "")?.codes == ["34000"]
+    // Someone who leaves with a query half read.
+    let d = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut d, "begin")?.status == 'T'
+    d.prepare("", "select * from t")
+    d.bind("", "")
+    push_execute(mut d.says, "", 1)
+    d.sync()
+    assert t.answer(f, mut d, "")?.rows.len() == 1
+    hang_up(d.fd)
+    what_counts(f, mut t, mut c)?
+    push_message(mut c.says, 'C', "Ss")
+    push_message(mut c.says, 'C', "Sbad")
+    c.sync()
+    assert t.answer(f, mut c, "")?.codes.is_empty()
+    t.settle(f)?
+    let kept = (t.hosts[0].chairs.len() + t.hosts[1].chairs.len()) * CHAIR_COST
+    std.test.assert_eq("memory went from $used to ${f.house.store.memory_used()}, $kept for chairs", f.house.store.memory_used() <= used + kept, true)
+    // Nobody keeps old rows from being cleaned.
+    assert f.house.store.snapshots.cut_off(std.u64.MAX) == 0
+    hang_up(c.fd)
+}
+
+/// Undoing much takes the disk, and goes on though the client is gone.
+priv fn leaver(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    for i in 1u64..8 { assert t.answer(f, mut a, "insert into t select a + ${ROWS << (i - 1)}, b, c from t")?.codes.is_empty() }
+    assert t.answer(f, mut a, "begin; update t set b = 0 where a >= 0")?.tags.len() == 2
+    // So that the pages it changed aren't in memory any more.
+    assert t.answer(f, mut b, "select max(c) from t")?.codes.is_empty()
+    hang_up(a.fd)
+    let r = std.rand.seeded(9)
+    let (seen, steps) = (0u64, 0u64)
+    while steps < 100_000 && (steps < 100 || t.hosts[0].left_behind() + t.hosts[1].left_behind() > 0) {
+        t.turn(f, mut r)?
+        seen = std.num.max(seen, t.hosts[0].left_behind() + t.hosts[1].left_behind())
+        steps += 1
+    }
+    std.test.assert_eq("it had to wait, and got done in $steps", seen == 1 && steps < 100_000, true)
+    assert t.answer(f, mut b, "select sum(b), count(*) from t")?.rows == ["${(ROWS << 7) * EACH}|${ROWS << 7}"]
+    hang_up(b.fd)
+}
+
+/// A long statement doesn't keep others of the same loop waiting.
+priv fn turns(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let all: Vec<Client> = []
+    for _ in 0u64..4 { all.push(visitor(mut t, f, 0, ME)?) }
+    assert t.answer(f, mut all[0], "create table n (a int primary key); insert into n values (0)")?.codes.is_empty()
+    for i in 0u64..14 { assert t.answer(f, mut all[0], "insert into n select a + ${1u64 << i} from n")?.codes.is_empty() }
+    all[0].ask("select count(*) from n; update n set a = a where a >= 0")
+    let quick: u64 = 0
+    let r = std.rand.seeded(5)
+    while all[0].waits {
+        for i in 1u64..4 { if !all[i].waits { all[i].ask("select a from n where a = 77") ; quick += 1 } }
+        t.turn(f, mut r)?
+        for i in 0u64..4 { all[i].act(mut r) }
+    }
+    std.test.assert_eq("$quick quick ones meanwhile", quick > 60, true)
+    t.settle(f)?
+    // Everything it asks for is in memory.
+    let much = "select a, '${std.text.repeat("much ", 200)}' from n where a < 3000"
+    if all[1].waits { let _ = t.answer(f, mut all[1], "")? }
+    for _ in 0u64..2 { assert t.answer(f, mut all[1], much)?.rows.len() == 3000 }
+    // Asked directly, since this network takes any amount at once.
+    let h = Host.new(f, 0)
+    let (id, now) = (server.ConnId { at: 0, turn: 0 }, server.Moment { wall: 0, clock: 0 })
+    h.opened(f, id, false)
+    let out = std.bytes.Bytes.new()
+    let says = Client.new(-1, 0, ME).says
+    assert h.take(f, id, now, says, mut out).next is .More
+    says.clear()
+    push_message(mut says, 'Q', much)
+    let (most, all_of_it, parts) = (0u64, 0u64, 0u64)
+    let next: server.Next = .More
+    while next is .More {
+        out.clear()
+        let took = h.take(f, id, now, says, mut out)
+        if took.used > 0 { says.clear() }
+        next = took.next
+        most = std.num.max(most, out.len())
+        all_of_it += out.len()
+        parts += 1
+    }
+    std.test.assert_eq("$all_of_it bytes in $parts parts of at most $most", most < 3 * server.CHUNK && all_of_it > 3_000_000, true)
+    h.closed(f, id)
+    for c in all { hang_up(c.fd) }
+}
+
+test "clients on a bad network get right answers in order, and nobody waits for ever" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } {
+        with_town(seed, 100, .Random { odds: Odds { faults: std.sim.NetFaults { short_io: true, eagain_one_in: 4, max_jitter_ns: 50_000 }, cancels: false, leaves: false } })?
+    }
+}
+
+test "cancelled statements and clients that leave undo their work and nobody else's" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } {
+        with_town(seed, 100, .Random { odds: Odds { faults: std.sim.NetFaults { short_io: true, eagain_one_in: 5, reset_one_in: 200, max_jitter_ns: 20_000 }, cancels: true, leaves: true } })?
+    }
+}
+
+test "odd logins are refused with the right code, and one too many too" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 3, .Refusals)? }
+}
+
+test "a statement can be cancelled while it waits, and only with the right key" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Cancels)? }
+}
+
+test "messages that are wrong or not supported yet fail only what they belong to" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Unsupported)? }
+}
+
+test "a client that asks for much and listens slowly takes little memory and holds up nobody" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .SlowClient)? }
+}
+
+test "long statements and short ones take turns" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Turns)? }
+}
+
+test "memory and places are given back" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Crowd)? }
+}
+
+test "much that a client left behind is undone, though that takes the disk" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Leaver)? }
+}
+
+test "queries that are half read stay right, and let go of what they hold" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Portals)? }
+}
+
+test "what was said of a prepared query holds whatever happens around it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Promises)? }
+}
+
+test "garbage harms only whoever sends it" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(seed, 100, .Garbage { seed })? }
+}

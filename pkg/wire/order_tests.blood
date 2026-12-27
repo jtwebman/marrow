@@ -1,0 +1,175 @@
+namespace wire
+
+fn said(f: Flow, e: Error) -> (After, str, Flow) {
+    let flow = f
+    let out = std.bytes.Bytes.new()
+    let after = flow.failed(mut out, e.report())
+    // The severity is the text after `S`.
+    let severity = if out.is_empty() { "nothing" } else { out.to_str_range(6, std.bytes.find_byte(out, 6, out.len(), 0)) ?? "" }
+    (after, severity, flow)
+}
+
+fn plain(severity: Severity) -> Error { Error { severity, sqlstate: "XX000", message: "made up" } }
+
+fn after_reading(f: Flow, input: [u8]) -> Flow fails { Error } {
+    let flow = f
+    let step = flow.read(input, MAX_MESSAGE)?
+    assert step.used == input.len()
+    flow
+}
+
+test "before the client is in, every error ends the connection" {
+    for stage in [Stage.Startup, .Password, .SaslStart, .SaslReply] {
+        let (after, severity, f) = said(flow_at(stage), plain(.Error))
+        assert after is .Close && severity == "FATAL" && f.is_closed()
+        assert f.read(b"Q\0\0\0\x05\0", MAX_MESSAGE)?.used == 0
+    }
+    let (after, severity, f) = said(flow_at(.Command), plain(.Error))
+    assert after is .Ready && severity == "ERROR" && !f.is_closed()
+}
+
+test "our log's errors aren't sent, and end the connection" {
+    for stage in [Stage.Startup, .Command, .CopyIn] {
+        let (after, severity, f) = said(flow_at(stage), plain(.Log))
+        assert after is .Close && severity == "nothing" && f.is_closed()
+    }
+}
+
+test "only fatal errors end the connection once the client is in" {
+    for (kind, text) in [(Severity.Fatal, "FATAL"), (.Panic, "PANIC")] {
+        let (after, severity, f) = said(flow_at(.Command), plain(kind))
+        assert after is .Close && severity == text && f.is_closed()
+    }
+}
+
+test "an error in the extended query skips to the next Sync, one outside it doesn't" {
+    for m in [b"P\0\0\0\x08a\0\0\0"[..], b"B\0\0\0\x04", b"D\0\0\0\x06S\0", b"E\0\0\0\x09\0\0\0\0\0", b"C\0\0\0\x06S\0", b"H\0\0\0\x04"] {
+        let (after, _, f) = said(after_reading(flow_at(.Command), m)?, plain(.Error))
+        assert after is .Read
+        let skipped = f.read(b"Q\0\0\0\x05\0H\0\0\0\x04P\0\0\0\x04d\0\0\0\x05xF\0\0\0\x04", MAX_MESSAGE)?
+        assert skipped.used == 27 && skipped.message is .None
+        let step = f.read(b"B\0\0\0\x04S\0\0\0\x04Q\0\0\0\x05\0", MAX_MESSAGE)?
+        assert step.used == 10 && step.message is .Some(.Sync)
+        assert f.read(b"Q\0\0\0\x05\0", MAX_MESSAGE)?.message is .Some(.Query(_))
+    }
+    for m in [b"Q\0\0\0\x05\0"[..], b"S\0\0\0\x04", b"F\0\0\0\x04"] {
+        let (after, _, f) = said(after_reading(flow_at(.Command), m)?, plain(.Error))
+        assert after is .Ready
+        assert f.read(b"Q\0\0\0\x05\0", MAX_MESSAGE)?.message is .Some(.Query(_))
+    }
+}
+
+test "a goodbye is heard while skipping" {
+    let (_, _, f) = said(after_reading(flow_at(.Command), b"H\0\0\0\x04")?, plain(.Error))
+    assert f.read(b"H\0\0\0\x04X\0\0\0\x04", MAX_MESSAGE)?.message is .Some(.Terminate)
+    assert f.is_closed()
+}
+
+test "a COPY from the client ends as it should" {
+    for (m, is_over) in [(b"d\0\0\0\x05x"[..], false), (b"c\0\0\0\x04", true), (b"f\0\0\0\x05\0", true), (b"f\0\0\0\x04", true)] {
+        let f = after_reading(flow_at(.CopyIn), m)?
+        let step = f.read(b"d\0\0\0\x05y", MAX_MESSAGE)?
+        assert step.message is .None == is_over
+    }
+    // Syncs and Flushes in the middle don't count.
+    let f = flow_at(.CopyIn)
+    let step = f.read(b"S\0\0\0\x04H\0\0\0\x05xd\0\0\0\x05y", MAX_MESSAGE)?
+    assert step.used == 17 && step.message is .Some(.CopyData(_))
+    // Our own error in the middle ends it too, and what's left of it is ignored.
+    let (after, _, failed) = said(f, plain(.Error))
+    assert after is .Ready
+    let next = failed.read(b"d\0\0\0\x05yc\0\0\0\x04Q\0\0\0\x05\0", MAX_MESSAGE)?
+    assert next.used == 17 && next.message is .Some(.Query(_))
+}
+
+test "a wrong message in a COPY ends the connection with a second error" {
+    let f = flow_at(.CopyIn)
+    let e = Error { severity: .Log, sqlstate: "", message: "" }
+    let _ = f.read(b"Q", MAX_MESSAGE) catch { x => {
+        e = x
+        return check_lost(f, e)
+    } }
+    assert false
+}
+
+fn check_lost(f: Flow, e: Error) {
+    let flow = f
+    let out = std.bytes.Bytes.new()
+    assert flow.failed(mut out, e.report()) is .Close
+    let first = 1 + std.bytes.load_u32_be(out, 1).to_u64()
+    assert std.bytes.eq(out.view_range(first, out.len()),
+        b"E\0\0\0\x5cSFATAL\0VFATAL\0C08P01\0Mterminating connection because protocol synchronization was lost\0\0")
+    assert flow.is_closed()
+}
+
+test "bytes that come along with a request for encryption are refused" {
+    for (code, says) in [
+        (80877103u32, "received unencrypted data after SSL request"), (80877104, "received unencrypted data after GSSAPI encryption request")
+    ] {
+        let input = packet(code, b"", "").bytes
+        input.push_byte(0)
+        let f = Flow.new()
+        let step = f.read(input, MAX_MESSAGE)?
+        assert step.used == 8 && step.message is .Some(.SslRequest | .GssRequest)
+        let message = try { "${f.read(b"", MAX_MESSAGE)?.used}" } catch { e => e.message.clone() }
+        assert message == says
+    }
+}
+
+test "encryption is asked for once" {
+    let f = after_reading(Flow.new(), packet(80877103, b"", "").bytes)?
+    f = after_reading(f, packet(80877104, b"", "").bytes)?
+    for code in [80877103u32, 80877104] {
+        let again = f
+        let message = try { "${again.read(packet(code, b"", "").bytes, MAX_MESSAGE)?.used}" } catch { e => e.message.clone() }
+        assert message == "unsupported frontend protocol 1234.${code & 0xffff}: server supports 3.0 to 3.2"
+    }
+}
+
+test "the version decides how long the key is, and what's negotiated" {
+    for (minor, ours, key_len) in [(0u32, 0u16, 4u64), (1, 1, 4), (2, 2, 32), (3, 2, 32), (9999, 2, 32)] {
+        let f = Flow.new()
+        let p = packet((3 << 16) | minor, b"user\0u\0\0", "")
+        let step = f.read(p.bytes, MAX_MESSAGE)?
+        assert f.minor() == ours && f.key_len() == key_len && f.is_waiting_for_us()
+        let .Some(.Startup(s)) = step.message else { return assert false }
+        let out = std.bytes.Bytes.new()
+        f.negotiate(mut out, s)
+        if minor > 2 { assert std.bytes.eq(out, b"v\0\0\0\x0c\0\x03\0\x02\0\0\0\0") } else { assert out.is_empty() }
+    }
+}
+
+test "old clients get an error they can read" {
+    for (version, is_old) in [(0u32, false), (1, true), (0x10000, true), (0x2ffff, true), (0x40000, false)] {
+        let f = Flow.new()
+        let out = std.bytes.Bytes.new()
+        let _ = f.read(packet(version, b"", "").bytes, MAX_MESSAGE) catch { e => {
+            assert f.failed(mut out, e.report()) is .Close
+            assert out.view_range(0, 9).eq(b"EFATAL:  ") == is_old
+            continue
+        } }
+        assert false
+    }
+}
+
+test "a client that hangs up" {
+    let asked = after_reading(Flow.new(), packet(80877103, b"", "").bytes)?
+    let gone = "Severity.Log 08P01 incomplete startup packet "
+    let word = "Severity.Log 08P01 unexpected EOF within message length word "
+    let cut = "Severity.Log 08P01 incomplete message from client "
+    let lost = "08006 unexpected EOF on client connection with an open transaction"
+    let checks: Vec<(Flow, str, bool, str)> = [
+        (Flow.new(), "", false, "nothing"), (Flow.new(), "a", false, "$gone"), (Flow.new(), "abcd", false, "$gone")
+        (asked, "", false, "nothing"), (asked, "abc", false, "nothing"), (asked, "abcd", false, "$gone")
+        (flow_at(.Password), "", false, "nothing"), (flow_at(.Password), "p", false, "$word")
+        (flow_at(.Command), "", false, "nothing"), (flow_at(.Command), "", true, "Severity.Log $lost ")
+        (flow_at(.Command), "Q", true, "$word"), (flow_at(.Command), "Qabc", false, "$word"), (flow_at(.Command), "Qabcd", false, "$cut")
+        (flow_at(.CopyIn), "", true, "Severity.Error $lost "), (flow_at(.CopyIn), "d", true, "Severity.Error $lost unexpected EOF within message length word")
+        (flow_at(.CopyIn), "dabcde", true, "Severity.Error $lost incomplete message from client")
+        (after_reading(flow_at(.Command), b"X\0\0\0\x04")?, "x", true, "nothing")
+    ]
+    for (f, rest, in_transaction, says) in checks {
+        let got = if f.hung_up(rest, in_transaction) is .Some(e) { "${e.severity} ${e.sqlstate} ${e.message} ${e.log}" } else { "nothing" }
+        assert got == says
+    }
+}

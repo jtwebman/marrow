@@ -1,0 +1,162 @@
+namespace wire
+
+/// What reading this says: a message, an error or `more`.
+fn outcome(stage: Stage, input: [u8], limit: u32) -> str {
+    let f = flow_at(stage)
+    let step = f.read(input, limit) catch { e => { return "${e.severity} ${e.sqlstate} ${e.message}" } }
+    let .Some(m) = step.message else { return "more" }
+    shown(m, 0)
+}
+
+fn head(kind: u8, len: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(kind)
+    out.push_u32_be(len)
+    out
+}
+
+const TOO_LONG: str = "Severity.Log 08P01 invalid message length"
+
+/// The longest length allowed, and the first one refused, are told apart by the length alone.
+fn check_most(stage: Stage, kind: u8, limit: u32, most: u32) {
+    assert outcome(stage, head(kind, most), limit) == "more"
+    assert outcome(stage, head(kind, most + 1), limit) == TOO_LONG
+    for len in [0u32, 3, 0x80000000, std.u32.MAX] { assert outcome(stage, head(kind, len), limit) == TOO_LONG }
+}
+
+test "each kind of message has its longest length" {
+    for kind in b"QPBF" {
+        check_most(.Command, kind, std.u32.MAX, 0x3FFFFFFE)
+        check_most(.Command, kind, MAX_MESSAGE, 0x3FFFFFFE)
+        check_most(.Command, kind, 20000, 20000)
+        check_most(.Command, kind, 100, 100)
+    }
+    // `CopyData` is handed out as it arrives.
+    for limit in [100u32, MAX_MESSAGE] { check_most(.Command, 'd', limit, 0x3FFFFFFE) }
+    for kind in b"EDCHSXcf" {
+        check_most(.Command, kind, MAX_MESSAGE, 10000)
+        check_most(.Command, kind, 100, 100)
+    }
+}
+
+test "in a copy a bad length is a lost client" {
+    let lost = "Severity.Error 08006 unexpected EOF on client connection with an open transaction"
+    assert outcome(.CopyIn, head('d', MAX_MESSAGE), MAX_MESSAGE) == "more"
+    assert outcome(.CopyIn, head('d', 100), 100) == "more"
+    let bad: Vec<(u8, u32, u32)> = [
+        ('d', MAX_MESSAGE + 1, std.u32.MAX), ('d', 3, 100), ('c', 10001, 20000), ('f', 101, 100), ('H', 10001, 20000), ('S', 0, 100)
+    ]
+    for (kind, len, limit) in bad {
+        assert outcome(.CopyIn, head(kind, len), limit) == lost
+    }
+    for kind in b"cfHS" { assert outcome(.CopyIn, head(kind, 10000), MAX_MESSAGE) == "more" }
+}
+
+test "logging in has limits of its own" {
+    for len in [0u32, 4, 7, 10005, 0x7FFFFFFF, 0x80000000, std.u32.MAX] {
+        let out = std.bytes.Bytes.new()
+        out.push_u32_be(len)
+        assert outcome(.Startup, out, MAX_MESSAGE) == "Severity.Log 08P01 invalid length of startup packet"
+    }
+    for len in [8u32, 10004] {
+        let out = std.bytes.Bytes.new()
+        out.push_u32_be(len)
+        assert outcome(.Startup, out, 1) == "more"
+    }
+    assert outcome(.Password, head('p', 65535), 1) == "more"
+    for len in [0u32, 3, 65536, std.u32.MAX] { assert outcome(.Password, head('p', len), MAX_MESSAGE) == TOO_LONG }
+    for stage in [Stage.SaslStart, .SaslReply] {
+        assert outcome(stage, head('p', 1024), 1) == "more"
+        for len in [0u32, 3, 1025, std.u32.MAX] { assert outcome(stage, head('p', len), MAX_MESSAGE) == "sasl broken invalid message length" }
+    }
+}
+
+test "a cancel key has 1 to 256 bytes" {
+    for (len, says) in [
+        (0u64, "Severity.Log 08P01 invalid length of cancel request packet"), (3, "Severity.Log 08P01 invalid length of cancel request packet")
+        (4, "Severity.Log 08P01 invalid length of cancel key in cancel request packet"), (5, "cancel 0 00")
+        (260, "cancel 0 ${"00".repeat(256)}"), (261, "Severity.Log 08P01 invalid length of cancel key in cancel request packet")
+    ] {
+        let zeros = std.bytes.Bytes.zeroed(len)
+        assert outcome(.Startup, packet(80877102, zeros, "").bytes, MAX_MESSAGE) == says
+    }
+}
+
+test "kinds nobody knows are refused at once" {
+    for b in 0..256 {
+        let kind = b.to_u8()
+        let known = std.bytes.find_byte(b"QPBFdEDCHSXcf", 0, 13, kind) < 13
+        assert outcome(.Command, [kind], MAX_MESSAGE) == if known { "more" } else { "Severity.Fatal 08P01 invalid frontend message type $b" }
+        let secret = if kind == 'p' { "more" } else { "Severity.Fatal 08P01 expected password response, got message type $b" }
+        assert outcome(.Password, [kind], MAX_MESSAGE) == secret
+        assert outcome(.SaslReply, [kind], MAX_MESSAGE) == secret.replace("password", "SASL")
+    }
+    assert outcome(.CopyIn, b"\xab", MAX_MESSAGE) == "Severity.Error 08P01 unexpected message type 0xAB during COPY from stdin"
+    assert outcome(.Command, b"F\0\0\0\x04", MAX_MESSAGE) == "bad 0A000 function call messages are not supported"
+}
+
+test "a message longer than all memory costs nothing until it comes" {
+    let inbox = Inbox.new()
+    inbox.keep(head('Q', MAX_MESSAGE))
+    let f = flow_at(.Command)
+    assert f.read(inbox.view(), MAX_MESSAGE)?.message is .None
+    assert inbox.held() < 100
+}
+
+fn too_long_message(e: Error) -> str { "${e.sqlstate} ${e.message} ${e.detail}" }
+
+test "an answer that's too long is taken back" {
+    let out = body(b"before")
+    let at = begin(mut out, 'd')
+    out.push_bytes(b"12345")
+    finish_within(mut out, at, 9)?
+    assert std.bytes.eq(out, b"befored\0\0\0\x0912345")
+    out.truncate(6)
+    at = begin(mut out, 'd')
+    out.push_bytes(b"123456")
+    let said = try {
+        finish_within(mut out, at, 9)?
+        "nothing"
+    } catch { e => too_long_message(e) }
+    assert said == "54000 message to the client is too long It is 10 bytes, and the longest allowed is 9."
+    assert std.bytes.eq(out, b"before")
+}
+
+test "an error that's too long keeps its code" {
+    let r = Report { severity: .Error, sqlstate: "22012", message: "division by zero", hint: "Don't." }
+    let whole = std.bytes.Bytes.new()
+    push_report(mut whole, r)
+    let out = std.bytes.Bytes.new()
+    push_report_within(mut out, r, whole.len() - 1)
+    assert std.bytes.eq(out, whole)
+    out.clear()
+    push_report_within(mut out, r, whole.len() - 2)
+    assert std.bytes.eq(out, b"E\0\0\0\x4eSERROR\0VERROR\0C22012\0Mthe message about this problem is too long to send\0\0")
+}
+
+test "a result has at most 1664 columns" {
+    for count in [0u64, 1, 1664, 1665] {
+        let out = body(b"before")
+        let columns = Columns.begin(mut out)
+        for _ in 0..count { columns.add(mut out, Column { name: "", type_id: 23, type_size: 4 }) }
+        let is_fine = try {
+            columns.finish(mut out)?
+            true
+        } catch { e => {
+            assert "${e.sqlstate} ${e.message}" == "54011 target lists can have at most 1664 entries"
+            false
+        } }
+        assert is_fine == (count <= 1664)
+        assert out.len() == if is_fine { 6 + 7 + 19 * count } else { 6 }
+        if is_fine { assert std.bytes.load_u16_be(out, 11).to_u64() == count }
+        out.truncate(6)
+        let row = Row.begin(mut out)
+        for _ in 0..count { row.null(mut out) }
+        let is_row_fine = try {
+            row.finish(mut out)?
+            true
+        } catch { e => e.sqlstate != "54011" }
+        assert is_row_fine == is_fine
+        assert out.len() == if is_fine { 6 + 7 + 4 * count } else { 6 }
+    }
+}

@@ -1,0 +1,112 @@
+// What an ordinary program does with node-postgres. Run by scripts/drivers.sh against stock and Marrow, which must print
+// the same.
+//
+// node app.js PORT
+const { Client, Pool } = require('pg');
+const Cursor = require('pg-cursor');
+
+const config = { host: '127.0.0.1', port: Number(process.argv[2]), user: 'postgres', database: 'postgres', application_name: 'app' };
+const step = (name) => console.log('==', name);
+const show = (r) => console.log(r.command, r.rowCount, JSON.stringify(r.rows), r.fields.map((f) => [f.name, f.dataTypeID, f.dataTypeSize, f.dataTypeModifier, f.format].join(':')).join(' '));
+
+async function failing(f) {
+  try {
+    await f();
+    console.log('no error');
+  } catch (e) {
+    console.log(e.constructor.name, e.code, e.message, e.detail, e.hint, e.position);
+  }
+}
+
+async function main() {
+  const c = new Client(config);
+  c.on('notice', (n) => console.log('notice', n.code, n.message));
+  await c.connect();
+  await c.query('drop table if exists people, every');
+
+  step('every type, there and back');
+  await c.query('create table every (id int primary key, a bool, b smallint, c bigint, d float8, e numeric(10,3), f text, g varchar(5), h timestamp, i timestamptz, j uuid)');
+  const rows = [
+    [1, true, -32768, '9007199254740993', 1.5, '12.5', "it's", 'abcde', '2026-12-27 09:30:00.123456', new Date(Date.UTC(2026, 11, 27)), 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'],
+    [2, false, 32767, -5, -1e300, '0', 'caf\u00e9 \u{1f600}', '', '1969-12-31', '2000-01-01T00:00:00+05:30', '00000000000000000000000000000000'],
+    [3, null, null, null, null, null, null, null, null, null, null],
+    [4, 't', '7', 7n, 'Infinity', 'NaN', 'x'.repeat(70000), 'z', 'infinity', '-infinity', '{A0EEBC99-9C0B4EF8-BB6D6BB9-BD380A11}'],
+  ];
+  const marks = rows[0].map((_, i) => '$' + (i + 1)).join(', ');
+  for (const row of rows) {
+    const r = await c.query(`insert into every values (${marks}) returning *`, row);
+    if (row[0] === 4) r.rows[0].f = r.rows[0].f.length;
+    show(r);
+  }
+  show(await c.query({ text: 'select a, b, c, d, f from every where id < $1 order by id', values: [4], rowMode: 'array' }));
+  show(await c.query({ text: 'select id, a, b, d, f from every where id < $1 order by id', values: [4], binary: true }));
+
+  step('prepared by name');
+  for (let i = 0; i < 6; i++) show(await c.query({ name: 'by id', text: 'select id, f from every where id = $1', values: [i % 3] }));
+  await failing(() => c.query({ name: 'bad', text: 'select nope from every', values: [] }));
+  show(await c.query({ name: 'bad', text: 'select 1 as x', values: [] }));
+
+  step('mistakes');
+  await failing(() => c.query('selec 1'));
+  await failing(() => c.query('select * from nope where a = $1', [1]));
+  await failing(() => c.query('insert into every (id) values ($1)', [1]));
+  await failing(() => c.query('insert into every (id) values ($1)', ['x']));
+  await failing(() => c.query('select $1::int / 0', [1]));
+  await failing(() => c.query('select $1', []));
+  await failing(() => c.query('select 1; select 2', [1]));
+  show(await c.query('select count(*) from every'));
+  const several = await c.query('select 1 as a; create table if not exists every (x int); select 2 as b');
+  several.forEach(show);
+
+  step('transactions');
+  await c.query('create table people (id int primary key, name text not null, score int default 0)');
+  await c.query('BEGIN');
+  for (let i = 1; i <= 100; i++) await c.query('insert into people values ($1, $2)', [i, 'p' + i]);
+  await c.query('SAVEPOINT s');
+  await failing(() => c.query('insert into people values ($1, $2)', [1, 'again']));
+  await failing(() => c.query('select 1'));
+  await c.query('ROLLBACK TO s');
+  show(await c.query('select count(*) from people'));
+  await c.query('COMMIT');
+  await c.query('BEGIN');
+  show(await c.query('delete from people where id > $1', [50]));
+  await c.query('ROLLBACK');
+
+  step('a cursor');
+  await c.query('BEGIN');
+  const cursor = c.query(new Cursor('select id, name from people where id > $1 order by id', [90]));
+  for (;;) {
+    const part = await cursor.read(4);
+    console.log(JSON.stringify(part));
+    if (part.length < 4) break;
+  }
+  await cursor.close();
+  const early = c.query(new Cursor('select id from people order by id'));
+  console.log(JSON.stringify(await early.read(2)));
+  await early.close();
+  await c.query('COMMIT');
+
+  step('a pool');
+  const pool = new Pool({ ...config, max: 5 });
+  await Promise.all(Array.from({ length: 60 }, async (_, i) => {
+    const one = await pool.connect();
+    try {
+      await one.query('begin');
+      await one.query('update people set score = score + 1 where id = $1', [1 + (i % 3)]);
+      await one.query('commit');
+    } finally {
+      one.release();
+    }
+  }));
+  show(await pool.query('select id, score from people where score > 0 order by id'));
+  await pool.end();
+
+  await c.query('drop table people, every');
+  await c.end();
+  console.log('done');
+}
+
+main().catch((e) => {
+  console.log('it failed:', e.code, e.message);
+  process.exit(1);
+});

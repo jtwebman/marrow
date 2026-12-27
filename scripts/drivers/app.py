@@ -1,0 +1,194 @@
+"""What an ordinary program does with psycopg. Run by scripts/drivers.sh against stock and Marrow, which must print the same.
+
+app.py CONNECTION_STRING
+"""
+import datetime as dt
+import sys
+import threading
+import uuid
+from decimal import Decimal
+
+import psycopg
+from psycopg import sql
+from psycopg.rows import class_row, dict_row, namedtuple_row
+
+UTC = dt.timezone.utc
+where = sys.argv[1]
+
+
+def step(name):
+    print("==", name)
+
+
+def failing(f, *args, **more):
+    try:
+        f(*args, **more)
+        print("no error")
+    except psycopg.Error as e:
+        d = e.diag
+        print(type(e).__name__, d.sqlstate, d.message_primary, d.message_detail, d.message_hint, d.statement_position)
+
+
+VALUES = {
+    "bool": [True, False],
+    "smallint": [0, -32768, 32767],
+    "int": [0, 7, -2147483648, 2147483647],
+    "bigint": [0, -(2**63), 2**63 - 1],
+    "float8": [0.0, 1.5, -1e300, 5e-324, float("inf"), 0.1 + 0.2],
+    "numeric": [Decimal("0"), Decimal("1.50"), Decimal("-12345678901234567890.123456789"), Decimal("1e-20"), Decimal("NaN")],
+    "numeric(8,2)": [Decimal("1.005"), Decimal("-999999.99")],
+    "text": ["", "it's", "caf\u00e9 \U0001f600", "a\tb\n\\", "x" * 70000],
+    "varchar(5)": ["abcde", ""],
+    "timestamp": [dt.datetime(2000, 1, 1), dt.datetime(1969, 12, 31, 23, 59, 59, 999999), dt.datetime(9999, 12, 31)],
+    "timestamptz": [dt.datetime(2026, 12, 27, 9, 30, tzinfo=UTC), dt.datetime(1, 1, 2, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))],
+    "uuid": [uuid.UUID(int=0), uuid.UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")],
+}
+
+with psycopg.connect(where, autocommit=True) as conn:
+    conn.execute("drop table if exists people, every, pairs")
+
+    step("every type, there and back")
+    names = ["c%d" % i for i in range(len(VALUES))]
+    conn.execute("create table every (id int primary key, %s)" % ", ".join("%s %s" % x for x in zip(names, VALUES)))
+    for binary in (False, True):
+        mark = "%b" if binary else "%s"
+        for i in range(max(map(len, VALUES.values())) + 1):
+            row = [v[i] if i < len(v) else None for v in VALUES.values()]
+            got = conn.execute("insert into every values (%s) returning *" % ", ".join([mark] * (len(row) + 1)), [i + 100 * binary] + row, binary=binary).fetchone()
+            print([x if not isinstance(x, str) or len(x) < 100 else len(x) for x in got])
+        cur = conn.execute("select * from every order by id", binary=binary)
+        print([(c.name, c.type_code, c.internal_size, c.precision, c.scale) for c in cur.description])
+        for row in cur:
+            print([type(x).__name__ if x != x or isinstance(x, str) and len(x) > 99 else x for x in row])
+    for kind, name in zip(VALUES, names):
+        for v in VALUES[kind]:
+            print(kind, conn.execute(sql.SQL("select count(*), min(id) from every where {} = %s").format(sql.Identifier(name)), [v]).fetchone())
+
+    step("rows as objects")
+    conn.execute("create table people (id int primary key, name text not null unique, born timestamp, score numeric(6,2) default 0 check (score >= 0))")
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.executemany("insert into people (id, name, score) values (%s, %s, %s)", [(i, "p%d" % i, Decimal(i) / 4) for i in range(1, 51)])
+        print(cur.rowcount)
+        cur.executemany("insert into people (id, name) values (%(id)s, %(name)s) returning id, name, score", [{"id": i, "name": "q%d" % i} for i in (60, 61)], returning=True)
+        while True:
+            print(cur.fetchall())
+            if not cur.nextset():
+                break
+        print(cur.execute("select id, name from people where name like %s" if False else "select id, name from people where id < %s order by id", [4]).fetchall())
+    with conn.cursor(row_factory=namedtuple_row) as cur:
+        print(cur.execute("select count(*) as n, sum(score) as total, max(name) as last from people").fetchone())
+
+    step("the same query often, which gets prepared")
+    for i in range(1, 30):
+        print(conn.execute("select name, score from people where id = %s", [i], binary=i % 2 == 0).fetchall(), end=" ")
+    print()
+    for i in range(8):
+        print(conn.execute("update people set score = score + %s where id = %s returning score", [Decimal("0.25"), i], prepare=True).fetchall(), end=" ")
+    print()
+
+    step("mistakes")
+    failing(conn.execute, "selec 1")
+    failing(conn.execute, "select nope from people")
+    failing(conn.execute, "select * from nope")
+    failing(conn.execute, "insert into people values (%s, %s)", [1, "again"])
+    failing(conn.execute, "insert into people values (%s, %s)", [900, "p1"])
+    failing(conn.execute, "insert into people (id) values (%s)", [901])
+    failing(conn.execute, "update people set score = %s where id = 1", [Decimal(-1)])
+    failing(conn.execute, "update people set score = %s where id = 1", [Decimal(100000)])
+    failing(conn.execute, "select 1 / %s::int", [0])
+    failing(conn.execute, "select * from people where id = %s", ["x"])
+    failing(conn.execute, "select %s::int2", [70000])
+    print(conn.execute("select count(*) from people").fetchone(), conn.info.transaction_status.name)
+
+    step("tables change under a prepared query")
+    for i in range(7):
+        conn.execute("select * from pairs" if i else "create table pairs (a int primary key)", prepare=bool(i))
+    conn.execute("drop table pairs")
+    conn.execute("create table pairs (a int primary key, b text)")
+    failing(conn.execute, "select * from pairs", prepare=True)
+
+with psycopg.connect(where) as conn:
+    step("transactions")
+    conn.execute("insert into people (id, name) values (200, 'gone')")
+    print(conn.info.transaction_status.name)
+    conn.rollback()
+    print(conn.info.transaction_status.name, conn.execute("select count(*) from people where id = 200").fetchone())
+    conn.commit()
+    with conn.transaction():
+        conn.execute("insert into people (id, name) values (201, 'stays')")
+        try:
+            with conn.transaction():
+                conn.execute("insert into people (id, name) values (202, 'inner')")
+                conn.execute("insert into people (id, name) values (203, 'inner')")
+        except psycopg.errors.UniqueViolation as e:
+            print("undone:", e.diag.message_detail)
+        with conn.transaction(force_rollback=True):
+            print(conn.execute("delete from people").rowcount)
+    print(conn.execute("select count(*), max(id) from people").fetchone())
+    conn.commit()
+    failing(conn.execute, "select 1/0")
+    failing(conn.execute, "select 1")
+    print(conn.info.transaction_status.name)
+    conn.rollback()
+    # After a rollback, psycopg may tell the server to forget what it prepared.
+    for i in range(12):
+        print(conn.execute("select id from people where id = %s", [i]).fetchone(), end=" ")
+    print()
+    conn.commit()
+    conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    conn.read_only = True
+    print(conn.execute("select count(*) from people").fetchone())
+    failing(conn.execute, "delete from people")
+    conn.rollback()
+
+with psycopg.connect(where, autocommit=True) as conn:
+    step("pipelines")
+    with conn.pipeline() as p:
+        all = [conn.execute("select %s::int + id from people where id = %s", [i, i]) for i in range(1, 6)]
+        p.sync()
+        late = conn.execute("insert into people (id, name) values (300, 'piped') returning name")
+        print([c.fetchall() for c in all], late.fetchall())
+    try:
+        with conn.pipeline():
+            conn.execute("insert into people (id, name) values (301, 'undone')")
+            conn.execute("select 1/0")
+            conn.execute("select 5")
+    except psycopg.Error as e:
+        print(type(e).__name__, e.diag.message_primary)
+    print(conn.execute("select count(*) from people where id >= 300").fetchone())
+
+    step("rows as they come")
+    with conn.cursor() as cur:
+        n = 0
+        for row in cur.stream("select a.id, a.name from people a where a.id > %s order by a.id", [10]):
+            n += row[0]
+        print(n)
+
+    step("several at once")
+    conn.execute("update people set score = 0")
+
+    def add(k):
+        with psycopg.connect(where) as c:
+            for i in range(25):
+                with c.transaction():
+                    old = c.execute("update people set score = score + 1 where id = %s returning score", [1 + (i + k) % 3]).fetchone()
+                    c.execute("update people set score = score + 1 where id = 10")
+
+    threads = [threading.Thread(target=add, args=[k]) for k in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print(conn.execute("select id, score from people where score > 0 order by id").fetchall())
+
+    step("waiting and cancelling")
+    with psycopg.connect(where) as other:
+        other.execute("update people set score = 5 where id = 1")
+        timer = threading.Timer(0.3, conn.cancel_safe)
+        timer.start()
+        failing(conn.execute, "update people set score = 6 where id = 1")
+        timer.join()
+        other.rollback()
+    print(conn.execute("select 'still fine'").fetchone())
+    conn.execute("drop table people, every, pairs")
+print("done")
