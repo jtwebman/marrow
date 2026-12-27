@@ -26,7 +26,7 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 `pkg/run/build.blood`, after `pkg/catalog` has written down what the index is.
 
 1. **Hold the table alone.** Writers wait until the transaction ends. Readers don't notice.
-2. **Read the rows as they are now** and work out their entries. Now and then it takes a new snapshot, because an old one would keep every old version made meanwhile. The table is held, so it shows the same rows.
+2. **Read the rows as they are now** and work out their entries. Now and then it takes a new snapshot, because an old one would keep every old version made meanwhile. The table is held, so it shows the same rows. If the store cuts a snapshot off because memory is short, what was read with it doesn't count, and it goes on after the last row that did.
 3. **Sort the entries** like any sort, on disk if there are many.
 4. **Store them in order,** as ordinary changes of the transaction. So it's all or nothing after a crash, an error or a rollback, and there's no half-made index to clean up.
 
@@ -117,4 +117,5 @@ These get `0A000`:
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.
 - **With and without indexes** (`apps/sql_diff/index_tests.blood`): the same random statements in two databases, one with indexes that come and go. Every query must give the same rows, in the same order if it asks for one.
+- **Building indexes** (`apps/sql_diff/build_tests.blood`): a table that doesn't fit in memory gets its indexes while others commit and snapshots are cut off, and must still get an entry for every row.
 - **After every script** each index has exactly its table's rows, each row keeps the table's rules, and every page belongs to something.
