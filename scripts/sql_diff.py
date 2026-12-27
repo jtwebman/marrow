@@ -4,6 +4,7 @@ sql_diff.py make SEED COUNT CASES     write the chosen scripts and COUNT random 
 sql_diff.py ask CASES ANSWERS         answer them with stock
 sql_diff.py compare CASES STOCK OURS  report every difference
 """
+import operator
 import random
 import re
 import sys
@@ -558,11 +559,12 @@ def ask(scripts):
                 stuck |= more
             if left <= stuck:
                 # Each looks for a deadlock once, soon after it began to wait. Then only the last one in a circle finds it.
-                if left - waited:
-                    time.sleep(0.02)
-                waited.clear()
+                if not left - waited:
+                    waited.intersection_update(left)
+                    return
+                time.sleep(0.02)
                 waited.update(left)
-                return
+                continue
             time.sleep(0.001)
 
     out = []
@@ -638,8 +640,23 @@ def goes_by_order(statement, a, b):
     return "23505" in codes or (len(codes) == 2 or both) and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"}
 
 
-def allowed(statement, a, b, before):
-    """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then."""
+COMPARED = re.compile(r"\(*([a-z][a-z0-9_ *+-]*?)\)* (=|<>|<=|>=|<|>) (-?\d+)\)*")
+HOLDS = {"=": operator.eq, "<>": operator.ne, "<": operator.lt, ">": operator.gt, "<=": operator.le, ">=": operator.ge}
+
+
+def contradicts_itself(statement):
+    """Whether no row can fit, since a value must equal one number and compare with another that rules it out."""
+    where = statement.partition(" where ")[2]
+    if " or " in where or " not " in where:
+        return False
+    found = [COMPARED.fullmatch(x.strip()) for x in re.split(r" and | order by | limit | returning ", where)]
+    parts = [(m[1], m[2], int(m[3])) for m in found if m]
+    return any(op == "=" and x == y and not HOLDS[p](n, m) for x, op, n in parts for y, p, m in parts)
+
+
+def allowed(statement, a, b, before, script):
+    """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
+    what it was asked."""
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
     if b.startswith("err\t54000\tindex row size"):
@@ -656,6 +673,9 @@ def allowed(statement, a, b, before):
             return "a table is held for longer"
         if "err\t40001" in b:
             return "a table that others changed"
+        # Stock takes a second kind of lock on the table, behind others who queue for it.
+        if a.startswith("err\t40P01") and b.startswith("ok"):
+            return "whoever holds a table needs nothing more"
         if a == "waits" and b.startswith("ok") and re.match(r"drop index|select", statement):
             return "whoever reads holds nothing"
     if a == "waits" and b.startswith("err\t23505"):
@@ -668,10 +688,16 @@ def allowed(statement, a, b, before):
         return "waits before it's refused"
     if statement.startswith("select") and " order by " in statement and " limit " in statement and (a[:3], b[:3]) in (("ok\t", "err"), ("err", "ok\t")) and "\t22" in (a if a[:3] == "err" else b)[:6]:
         return "a mistake in a row past the limit"
+    if a.startswith("ok") and b.startswith("err\t22003") and contradicts_itself(statement):
+        return "conditions that contradict each other"
     won = [sorted(re.findall(r"\t@\d\t(ok|err\t\d+)", x)) for x in (a, b)]
     own = [re.split(r"\t@\d\t", x)[0] for x in (a, b)]
-    if own[0] == own[1] and max(len(won[0]), len(won[1])) > 1:
+    went = [re.findall(r"\t@(\d)\t", x) for x in (a, b)]
+    if own[0] == own[1] and (max(len(won[0]), len(won[1])) > 1 or went[0] and went[1] and went[0] != went[1]):
         return "either of two that waited may go first"
+    moved = r"\t@\d\tok\t(UPDATE|DELETE) "
+    if own[0] == own[1] and re.search(moved + "1", a) and re.search(moved + "0", b) and re.search(r"update \w+ set a = ", script):
+        return "a row whose key changed is another row"
     if re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", a) == re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", b):
         return "a row that was put back is still the same row"
     return "goes by the order of rows" if goes_by_order(statement, a, b) else ""
@@ -718,7 +744,7 @@ def main():
         if alike(statement, a, b):
             continue
         # What we can't do yet may differ, and so may everything after it.
-        reason = allowed(statement, a, b, said)
+        reason = allowed(statement, a, b, said, "\n".join(script))
         if reason:
             skipped[reason] += 1
             skip = not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script)

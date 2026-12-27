@@ -84,10 +84,12 @@ A statement that comes again with the same text isn't parsed or planned again.
 |---|---|---|
 | Repeatable read: a key that was deleted after the snapshot is used again | Works, and the transaction may then see two rows with one primary key | `40001` |
 | Read committed: a row is deleted and put back under its key while an `UPDATE` waits for it | Changes nothing | Changes the row that's there now |
+| Read committed: the key of a row changes while an `UPDATE` or `DELETE` waits for it | Follows the row, and changes it if it still fits | It's another row now, so it's left alone |
 | A unique value is taken, and another transaction is changing other columns of that row | Waits, then `23505` | `23505` at once |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
 | Repeatable read: a row's key changed | "concurrent update" | "concurrent delete", with the same `40001` |
 | A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | Skips the row, if it uses the index | The same, but it may choose another index |
+| Conditions contradict each other, as in `a * 2 = 0 and a * 2 = 29`, and working them out fails for some row | May notice, and read no rows | Reads them, and fails with `22003` |
 | Several rows can't be stored | Complains about the first in its order | Complains about the first in ours |
 | Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
 | Two transactions make a table or schema of the same name | The second gets `23505` about an index of the catalog, even with `IF NOT EXISTS` | The second gets what it would get later: `42P07`, or the notice that it exists |
@@ -96,6 +98,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | An error shows the key of an index on an expression | In its own words: `(a IS NULL)` | As it was written: `(a is null)` |
 | Repeatable read: another transaction made or dropped an index of a table after the snapshot, and this one changes the table | Works | `40001` |
 | `DROP INDEX` while another transaction has read the table | Waits for it | Drops it. The other goes on with its snapshot |
+| A transaction that made or dropped an index changes the table, while others queue for it | Takes another lock behind them, and may get `40P01` | Has all it needs, and goes on |
 | Going back to a savepoint after making an index | Lets go of the table | Holds the table until the transaction ends |
 
 Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is still in use at that moment, so it too depends on the order.
