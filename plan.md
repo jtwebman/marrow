@@ -17,6 +17,10 @@
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
 - **Safe defaults:** listens only on this computer until password login works. TLS goes in front, because Blood's own is unaudited.
 
+## Where it runs
+- **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.
+- **Not Intel Macs or Windows on ARM** (the user's call, 2026-12-27): few people develop on them now.
+
 ## Threads and connections
 - **Never a process or thread per connection.** One event loop per CPU core serves every connection, so an idle connection costs a little memory and nothing else.
 - **Nothing may block a loop.** A query waiting for a row lock, a commit flush or a slow client is set aside and picked up again when it can go on. Long scans, sorts and joins work in short slices so other connections get their turn.
