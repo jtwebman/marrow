@@ -1,10 +1,10 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R31** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R36** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
-- A database is `app.db` (pages) and `app.db-wal` (the log). While it's open there may also be `app.db-history-1`, `-2` and so on (old row versions).
+- A database is `app.db` (pages) and `app.db-wal` (the log). Beside them are `app.db-history-1`, `-2` and so on (old row versions, and room for more).
 - Pages have a **number** that never changes and a **slot** in the file that does. Writing a page always uses a free slot, and a **page map** says which slot holds which page.
 - A **checkpoint** is a page map that's safely on disk. Nothing it points to is overwritten until the next checkpoint has fully replaced it, so a crash always finds a whole tree.
 - A commit is safe once its log records are flushed. After a crash we load the last checkpoint, replay the log, then undo whatever didn't commit.
@@ -32,7 +32,7 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 ## Log (`app.db-wal`)
 
 - **LSN:** a byte position in the log that only ever grows.
-- **Regions:** the file is made of 1 MB regions, reused in any order. Region `n` holds the LSNs from `n` x 1 MB. Its header has the database ID, `n`, and an **epoch**: how many times the database has been opened for writing, with random bits below that count. The header is stored at both ends of the region, because losing the one that starts an epoch would hide everything after it. If a checkpoint is slow, the log adds regions.
+- **Regions:** the file is made of 1 MB regions, reused in any order. Region `n` holds the LSNs from `n` x 1 MB. Its header has the database ID, `n`, and an **epoch**: how many times the database has been opened for writing, with random bits below that count. The header is stored at both ends of the region, because losing the one that starts an epoch would hide everything after it. If a checkpoint is slow, the log adds regions, which are filled with zeros and flushed first (R33).
 - **Batches:** records are written in batches. A batch has its length, start LSN, epoch, where the previous batch ended and its checksum, the LSN known to be flushed when it was written, and its own checksum.
 - **R1. Flushed sectors are never written again** until their region is reused. Batches start on a 4 KB boundary, so a torn write can only hurt data nobody was promised.
 - **R2. A commit is confirmed only after a flush that covers its commit record.** One flush covers every batch written before it started, so many commits share it.
@@ -77,7 +77,7 @@ Every start is the same, crash or not:
 4. **R9. Tell a torn end from damage.** Batches and epoch starts say how much was already flushed. If any of them proves more than we can read, confirmed data is damaged: refuse to open and say so, and never quietly cut the log short. The limit: if the very last batch is damaged and nothing later vouches for it, it looks the same as a torn write.
 5. **R10. Don't trust the log's end until it's really on disk.** After a killed process, or a failed flush, we may be reading the system's memory, not the disk. Only ordinary batches prove what was flushed, because they're written only once an opening has fully finished. An epoch start doesn't: it may itself be only in memory. Every batch past the proven point is copied, never rewritten where it is.
 6. **R11. Start a new epoch, in two flushes.** Write the copies in a new region and flush. Then write the epoch start, which says which LSN it continues from and where the copies end, and flush again before accepting work. With one flush for both, a power cut could keep the start and lose the copies. Leftover batches from before have an old epoch, so they can never join the log later. That includes leftovers of an opening that was itself cut short: the next one may not see it and pick the same count, but its random bits differ. The checkpoint header names its epoch, so an old epoch start can be reused with the rest of the log before `B`.
-7. Replay. Old versions that replay makes again keep the same place (R22). Then undo every transaction with no commit or finished rollback, using its history. Undoing is logged too, so another crash partway carries on where it stopped. **R20. An undo record holds the restored row itself,** because its history may be gone by the time it's replayed.
+7. Replay. Old versions that replay makes again keep the same place (R22). Then undo every transaction with no commit or finished rollback, using its history, and finish the cleaning of those that committed. **R36. This isn't logged as far back as replay went, and is safe with the checkpoint after it.** If it's cut short, the next opening replays the same log and does it again, so opening needs no room for more log on a full disk. What a transaction did before the checkpoint is undone after that new one, and logged, so another crash partway carries on where it stopped. **R20. An undo record holds the restored row itself,** because its history may be gone by the time it's replayed.
 
 **R12. A missing or foreign log is an error,** and so is a missing history file that undo needs. Copying `app.db` without its log would silently lose commits, so opening fails with a clear message. A separate salvage command can open what's there.
 
@@ -94,6 +94,8 @@ Its changed pages and its history are written out as memory fills, and all of it
 - **Log:** the database stops accepting writes at once and never tries that flush again, because Linux may report success the second time without having written the data. Everyone waiting to commit gets an error saying the outcome is unknown. Reading still works, and shows only confirmed data. Reopening runs recovery, which decides from what's really on disk (R10).
 - **History:** the same as the log. Pages that depend on it are never written (R4).
 - **Data file:** the checkpoint is abandoned and writes stop too. No header points at the new slots, so the old checkpoint and the log are untouched.
+
+A **write** to the data file or history that fails because the disk is full stops nothing: the checkpoint is given up and can be tried again, and nothing it wrote counts. In the log it does stop writes, because later batches would follow a gap. That can't happen as long as the disk lets us write over our own zeros (see Disk space).
 
 ## Transactions and history
 
@@ -140,15 +142,15 @@ Some old versions leave work behind when nobody can see them any more: a deleted
 
 ### History (`app.db-history-1`, `-2`, ..)
 
-- **Append-only files of 64 MB,** numbered in order. Workers share up to 16 blocks of 1 MB to add to, and never more than half of those that fit in memory, so there's always a full one to write out when room is needed. (Each worker used to have its own. Then a few idle ones could hold all the memory for history, and everyone else waited for ever.) Flushed 4 KB sectors are never written again, as in the log.
-- **Cleaning up is deleting a file.** A reader needs everything since it started, so files mostly become free oldest first.
+- **Append-only files of up to 64 MB,** numbered in order, which grow by a block at a time. Workers share up to 16 blocks of 1 MB to add to, and never more than half of those that fit in memory, so there's always a full one to write out when room is needed. (Each worker used to have its own. Then a few idle ones could hold all the memory for history, and everyone else waited for ever.) Flushed 4 KB sectors are never written again, as in the log.
+- **Cleaning up is letting go of a file.** A reader needs everything since it started, so files mostly become free oldest first. Up to 64 MB of them are kept and renamed to the next number when room is needed, and the rest are deleted.
 - **Split by size, not by time:** a busy minute could be gigabytes and a quiet one nothing.
 - **Not copied into the log.** Replaying a change finds the row exactly as it was, so it can save the old version again. That keeps the log small.
-- **Usually never written to disk:** a block nobody needs any more is dropped from memory, and a file is only created when something must be written to it: a checkpoint saves a page with an unfinished change (R4), or memory runs short. A commit never waits for it. A new file's directory entry is flushed along with it.
+- **Usually never written to disk:** a block nobody needs any more is dropped from memory. It's written only when a checkpoint saves a page with an unfinished change (R4), or memory runs short. A commit never waits for it. Its room on disk is made before it's handed out, though (R34).
 - **R13. A block or file is dropped only when no snapshot and no unfinished rollback can need anything in it,** and the end of every transaction in it is flushed to the log. This is checked as transactions end. It doesn't wait for the time limit on transactions, which only bounds how long history can be held. Deleted rows and dropped tables are removed for good at the same moment.
 - **R18. A file number is never used again.** A row points to a file number and an offset, so an old pointer can never reach newer data. The checkpoint and the log keep the highest number used, and opening starts above that and above any file it finds. Nothing goes wrong without this rule as long as every open deletes the old files before new work starts. We keep it because it's free and simpler to reason about.
-- **During recovery, old versions made again go to a file of their own** if memory runs short, never into the old history files: the next opening needs those as they were if this one is cut short.
-- **Every open that finds something to do ends with a checkpoint and then deletes them all,** because no reader survives a restart. Until that checkpoint is safe, history from before the crash is still needed.
+- **During recovery, old versions made again go back to their own place** if memory runs short, but only whole sectors of them. A sector that may also hold something from before the checkpoint is never written, because nothing can make that again if the next power cut spoils it. No file is made longer this way or made again; what belongs in one that's gone goes to `app.db-history-N-redo`, which opening deletes. If the disk is full, it stays in memory.
+- **Every open that finds something to do ends with a checkpoint, and only then takes over the old files for their room,** because no reader survives a restart. Until that checkpoint is safe, history from before the crash is still needed.
 
 ## Trees and threads
 
@@ -209,10 +211,37 @@ The caller sets the query aside and tries the same step again when told to. Help
 
 ## Disk space
 
-- The file grows in steps, by writing zeros and flushing, so a full disk shows up when we ask for room and not halfway through a page. File systems that compress or copy on write can still run out later; that's treated as a failed write.
-- **R16. A checkpoint can always finish.** Every changed page in memory has a free slot set aside, plus room for the map, bitmaps and transaction list. A write that would break this fails with `53100` before it changes anything.
-- A reserve on top is only for commits, rollbacks and deletes.
+On a full disk nothing is lost, and everything that doesn't add data goes on:
+
+| | On a full disk |
+|---|---|
+| Reading | always works |
+| Commits, rollbacks, cleaning up | go on, because room for them was set aside before the changes were made |
+| Deletes | go on after other changes have to stop, and make room for them |
+| Everything else | fails with `53100`, having changed nothing |
+| Opening the database again | works, and so does deleting from it |
+| Once there's room | the next change makes the files bigger and goes on |
+
+- **Room is real zeros,** written and flushed before anyone counts on it, so a full disk shows up when we ask for room and not halfway through a page. Files grow ahead of need, by half as much at a time if the disk refuses, down to what still fits.
+- **R16. A checkpoint can always finish.** It's what sets old slots and the log free, so without it nothing else could ever go on.
+- **R32. Before a change is made, there's room for it, for the checkpoint after it, and for the one after that.** Two, because the slots that a checkpoint replaces are free only once it's done, and because the lists it writes stay in use until the next.
+  - The writer thread works out how many pages may wait to be written, from the free slots and the most that map pages and lists could take. Everyone else only compares: changed pages, plus three for each change that's being made right now (a split changes three), must stay under that number. Counting changes one by one keeps this exact. The alternative was to guess ahead how many pages a whole operation needs.
+  - Writing a page uses up a slot, so it lowers the number before the page stops counting as changed.
+  - Ordinary changes leave twice 32 slots and a bit more for each 512, deletes half of that, and ending transactions and cleaning leave nothing. The log is shared out the same way.
+- **R33. The log has room to be opened once more.** After a crash, opening copies whatever isn't surely on disk to a new place (R11) and starts an epoch. So a change needs room for its own record, for a second copy of everything not yet proven, and for two regions. A new region gets a mark once its zeros are flushed. A region without one, left behind by a power cut, may have no room behind it and is made again.
+- **R34. A block of history is handed out only when its megabyte is on disk as zeros.** So a checkpoint can always write out the history it needs (R4). Two blocks are kept for deletes alone, in files of their own: deleting a row saves its old version too.
+- **R35. Backups give way.** When a change needs room, the writer first tries to make the files bigger, then makes a checkpoint, and as the last resort ends every running backup, which may be what holds the old slots, log and history. The backup then fails with a clear error. That's better than refusing changes for as long as someone reads a backup slowly.
+- **After a power cut,** a file may be longer than what we flushed, with nothing behind its end. So opening trusts only the slots the header counts, the log regions with a mark, and all but the last block of each history file. The rest is filled with zeros again.
 - Blood has no built-in way to ask how much disk is free, so our own reserve is the measure.
+
+What this costs: a new, empty database takes about 10 MB: 5 for the log, 3 for history and 2 for pages.
+
+**What it doesn't cover:**
+
+- **File systems that never write in place** (btrfs, ZFS, APFS) and some quotas can refuse to write over our own zeros. For pages and history that's an ordinary full disk: the checkpoint fails and is tried again. In the log it stops writes until the database is opened again. Nothing is lost.
+- **A rollback can need more pages than it gives back,** if others have filled the room its rows left. When even the last of the reserve is gone it fails with `53100` and can be tried again once there's room. Nothing is lost, and its rows stay locked until then.
+- **The deletes' own history is 2 MB.** If long transactions keep it all in use, deletes have to wait for one of them to end.
+- **Every crash while opening** on a full disk uses up a little of the log. There's surely room for one, and usually for several.
 
 ## Backups
 
@@ -220,7 +249,7 @@ A backup is what a power cut would leave behind: the last finished checkpoint, t
 
 This differs from the first plan, which took a new checkpoint and chose `E` at the end. Now everything a backup needs is fixed when it starts. Nothing piles up in the log while a slow reader takes hours, starting takes no disk work, and it also works after a failed flush has stopped all writing. Make a checkpoint first to keep the log part short.
 
-- **R26. Nothing a running backup needs is reused or deleted.** The slots of its checkpoint, the log regions from `B` to `E`, and the history files with rows of transactions that weren't finished and flushed at `E`. Other checkpoints go on meanwhile, and everything else is reused as usual. A slot that only a backup needs is left out of the saved list of used slots, or a crash would lose it for good.
+- **R26. Nothing a running backup needs is reused or deleted,** unless it's ended for its room (R35). The slots of its checkpoint, the log regions from `B` to `E`, and the history files with rows of transactions that weren't finished and flushed at `E`. Other checkpoints go on meanwhile, and everything else is reused as usual. A slot that only a backup needs is left out of the saved list of used slots, or a crash would lose it for good.
 - **R27. `E` is read while the list of history blocks is locked.** Otherwise a commit could be flushed in between and its old rows dropped, and the backup would have nothing to undo it with.
 - **The caller pulls.** `backup_some` hands over about a megabyte, and the store never waits for whoever reads it. A pipe that's stuck holds disk space, never a thread. Any thread can call `end_backup`; a step that was busy then fails, because what it just read may already have been reused.
 - **Every page is checked against the page map,** not only against its own checksum, so a lost or misplaced write shows too. The map is read first, and boiled down to 8 bytes for each megabyte. Then the pages are read in the order they lie in the file. If a stretch doesn't match, its pages are checked one by one, and the backup fails with the number of the damaged page. Log and history are checked as well.
@@ -248,6 +277,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 | Confirmed means on disk | R1, R2, R10 |
 | A failed flush stops writes | "What a failed flush does" |
 | A crash can't leave a half-written tree | R5 to R8 |
+| A full disk loses nothing | R16, R32 to R36 |
 | Damage is spotted and never overwritten | Checks in the page map, both header copies, R9, R12 |
 | Stopping is the same as being killed | There's one way to open: recovery |
 
@@ -270,14 +300,14 @@ Five models in `pkg/model` try every order of steps at small sizes: checkpoints,
 - One flush for the epoch start and its copies could lose a confirmed commit (R11).
 - Trusting an epoch start that never reached the disk made a good log look damaged (R10).
 - Replay needs the restored row in the undo record (R20).
-- **Replay could wipe out an old version** (R22). A transaction changes row A, a checkpoint starts, it changes row B, and both old versions share a sector on disk. The checkpoint has A's page but not B's change. After a crash, replay makes only B's old version again. Writing that sector out without reading it first loses A's, and a second crash can't undo A. So replay never writes to the old files at all.
+- **Replay could wipe out an old version** (R22). A transaction changes row A, a checkpoint starts, it changes row B, and both old versions share a sector on disk. The checkpoint has A's page but not B's change. After a crash, replay makes only B's old version again. Writing that sector out without reading it first loses A's, and a second crash can't undo A. So replay writes only sectors that it made again from end to end.
 - **A list of big value pages could be lost** (R25, R4). A transaction lists its pages, and a checkpoint starts and finishes before any is made. R4 used to flush only the history of pages that were written, and there were none. After a crash the list is before `B`, so replay doesn't make it again either.
 - **A deleted row's marker could stay for good** (R23). T1 deletes a row and commits, T2 inserts it again, T1's cleaning finds nothing to do, and T2 rolls back.
 - **The list of transactions could be newer than `B`,** and replay then linked old versions in a circle. That's why every record in the log names the change before it.
 
 They also showed that flushing before every page write, as R4 used to say, isn't needed: once before the header is enough. It has to reach `B`, though, and not just the newest change on a written page. Otherwise a commit after that change is listed as committed and then lost in a crash, and nobody undoes it.
 
-They're small: two pages, up to three changes or commits and two crashes, one backup of a checkpoint while others come and go, or two big values of two pages, or one of three, plus random runs with up to five changes. They don't cover splits, the memory budget, a full disk, or history files being deleted halfway. The real code still has to pass the crash harness in `pkg/faultdisk`.
+They're small: two pages, up to three changes or commits and two crashes, one backup of a checkpoint while others come and go, or two big values of two pages, or one of three, plus random runs with up to five changes. They don't cover splits, the memory budget, a full disk, or history files being deleted halfway. The real code still has to pass the crash harness in `pkg/faultdisk`, and `pkg/store/full_tests.blood` fills the disk at every write in turn.
 
 ## Still open
 
