@@ -26,6 +26,7 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 ### Slots and free space
 
 - Two bitmaps, stored as pages with each checkpoint: slots in use and page numbers in use. They're small (16 MB for 1 TB) and stay in memory.
+- The first 64 KB hold the two header copies, 32 KB apart so one bad spot is unlikely to hit both. Slots start after that.
 - A slot is in one of these states: free, used, or **waiting** (replaced, but a checkpoint on disk or a backup still points to it).
 
 ## Log (`app.db-wal`)
@@ -63,6 +64,8 @@ Only one runs at a time, beside normal work. Checkpoint N+1 does this:
 SQLite's 2010 to 2026 corruption bug was a checkpoint and a writer disagreeing about whether the log could be reused. R5, R7 and R8 are our versions of that spot, and S2-2 must break each one on purpose and see it caught.
 
 ## Opening and recovery
+
+A new database is built as `app.db-new`, flushed, then renamed, so a crash leaves a whole database or none.
 
 Every start is the same, crash or not:
 

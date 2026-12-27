@@ -7,7 +7,8 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 - The workspace builds and tests on Windows and Linux. The speed ceiling is measured and the threading design is chosen (`docs/speed.md`, `plan.md`).
 - The storage design is written (`docs/storage.md`).
 - The design is proved at small sizes by three models, and the crash harness is ready.
-- In progress: S2-4, with S3-1a and S3-2 side by side.
+- The database file, free space and page cache work.
+- In progress: S2-5a, with S3-1a and S3-2 side by side.
 
 ## Questions for the user
 None right now.
@@ -61,7 +62,8 @@ None right now.
 - done when: everything it adds has tests, flushed data always survives a crash, the harness catches a deliberately broken toy store for each kind of fault, and any failure can be replayed from its seed.
 
 ### S2-4 File and pages
-- status: doing
+- status: done
+- note: `page.blood` and `header.blood` (formats), `file.blood` (create, open, lock, checkpoint headers), `slots.blood` (free space), `cache.blood` (shared page cache). Lock frames through a slice, as the comment on `Cache.seek` shows. The page map itself isn't written yet: it's part of S2-5b.
 - deps: S2-2, S2-3
 - do: create, open and lock the file; headers, page read and write, checksums, free pages, and a page cache inside the memory budget.
 - done when: damaged pages and headers are always reported and never trusted, and opening random bytes never traps (fuzzed).
@@ -75,7 +77,7 @@ None right now.
 ### S2-5b B+tree
 - status: todo
 - deps: S2-4, S2-5a
-- do: insert, replace, delete, look up and scan both ways; large values in overflow pages; new page copies after each checkpoint.
+- do: the page map (a radix tree of map pages kept in the cache); insert, replace, delete, look up and scan both ways; large values in overflow pages; new page copies after each checkpoint.
 - done when: long random runs match a simple in-memory model, including reopening the file.
 
 ### S2-6 WAL, group commit and recovery

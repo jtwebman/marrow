@@ -1,0 +1,212 @@
+namespace store
+
+priv const NO_PAGE: u64 = std.u64.MAX
+priv const SHARDS: u64 = 64
+
+@derive(Copy, Eq)
+pub enum FrameState { Empty, Reading, Ready }
+
+/// `changed_from` is a log position at or before the first change that isn't on disk, or `.None` if there is
+/// none. `changed_again` is the same for changes made after `copy_out` took its copy.
+pub struct Body {
+    priv page: u64
+    priv state: FrameState
+    priv bytes: Vec<u8>
+    priv lsn: u64
+    priv changed_from: Option<u64>
+    priv changed_again: Option<u64>
+    priv writing: bool
+}
+
+pub struct Frame {
+    /// Looked at since the clock hand last passed.
+    priv used: std.sync.Atomic<u64>
+    priv body: std.sync.Mutex<Body>
+}
+
+/// A fixed number of pages in memory, shared by every thread. It never touches the disk and never waits for it.
+/// Lock order: a frame, then a shard of the table. Nobody holds a shard while asking for a frame.
+pub linear struct Cache {
+    priv frames: Vec<Frame>
+    priv table: Vec<std.sync.Mutex<Map<u64, u64>>>
+    priv hand: std.sync.Atomic<u64>
+    priv page_size: u64
+}
+
+@derive(Copy)
+pub enum Claim {
+    /// The caller must read the page and then call `fill`, or `give_up`.
+    Read { frame: u64 }
+    /// Someone else is already reading it.
+    BeingRead
+    Here
+    /// Every frame is busy or holds changes that aren't on disk yet.
+    Full
+}
+
+/// A changed page copied out for writing.
+@derive(Copy)
+pub struct Copied { pub frame: u64, pub page: u64, pub lsn: u64 }
+
+/// What a frame costs besides its page: its lock, its details and its place in the table.
+priv const FRAME_EXTRA: u64 = 256
+
+/// How many frames fit in `budget` bytes.
+pub fn frames_for(budget: u64, page_size: u64) -> u64 { budget / (page_size + FRAME_EXTRA) }
+
+pub fn Cache.new(frames: u64, page_size: u64) -> Cache requires frames > 0 && is_page_size(page_size) {
+    let all = Vec.new_linear<Frame>()
+    for _ in 0..frames {
+        let body = Body {
+            page: NO_PAGE, state: .Empty, bytes: Vec.zeroed_u8(page_size), lsn: 0
+            changed_from: .None, changed_again: .None, writing: false
+        }
+        all.push_linear(Frame { used: std.sync.Atomic.new<u64>(0), body: std.sync.Mutex.new<Body>(move body) })
+    }
+    let table = Vec.new_linear<std.sync.Mutex<Map<u64, u64>>>()
+    for _ in 0..SHARDS { table.push_linear(std.sync.Mutex.new<Map<u64, u64>>(Map.with_capacity<u64, u64>(frames / SHARDS + 1))) }
+    Cache { frames: move all, table: move table, hand: std.sync.Atomic.new<u64>(0), page_size }
+}
+
+pub fn Cache.free(move c: Cache) {
+    let Cache { frames, table, hand: _, page_size: _ } = move c
+    std.Vec.drain_with(move frames) { move f =>
+        let Frame { used: _, body } = move f
+        let _ = std.sync.Mutex.into_inner(move body)
+    }
+    std.Vec.drain_with(move table) { move t => let _ = std.sync.Mutex.into_inner(move t) }
+}
+
+pub fn Cache.frames(c: Cache) -> u64 { c.frames.len() }
+
+priv fn shard_of(page: u64) -> u64 { std.hash.mix64(page) % SHARDS }
+
+priv fn Cache.find(c: Cache, page: u64) -> u64 {
+    let table: [std.sync.Mutex<Map<u64, u64>>] = c.table.view_linear()
+    table[shard_of(page)].with { mut t => t.lookup(page) ?? NO_PAGE }
+}
+
+/// Where `page` probably is: `hint` if there is one, or else what the table says. `NO_PAGE` means it isn't in memory.
+/// Then lock it and check, because another page may have moved in:
+///
+/// ```blood
+/// let frames: [Frame] = c.frames.view_linear()
+/// frames[at].body.with { mut b => if b.has_page(page) { .. } }
+/// ```
+///
+/// If a hint turns out wrong, seek again with `NO_PAGE` as the hint.
+pub fn Cache.seek(c: Cache, page: u64, hint: u64) -> u64 { if hint < c.frames.len() { hint } else { c.find(page) } }
+
+/// Whether the frame holds `page`, ready to use.
+pub fn Body.has_page(b: Body, page: u64) -> bool { b.page == page && b.state is .Ready }
+
+/// Keeps the page in `at` in memory for longer. Call it after using a page.
+pub fn Cache.touch(c: Cache, at: u64) {
+    let frames: [Frame] = c.frames.view_linear()
+    if frames[at].used.load(.Relaxed) == 0 { frames[at].used.store(1, .Relaxed) }
+}
+
+/// Marks the page as changed. Call it under the page's lock, before the change's log record enters the log (R17),
+/// with the end of the log as it was then.
+pub fn Body.will_change(mut b: Body, log_end: u64) {
+    if b.changed_from.is_none() { b.changed_from = .Some(log_end) }
+    if b.writing && b.changed_again.is_none() { b.changed_again = .Some(log_end) }
+}
+
+/// Finds a frame nobody needs and empties it.
+priv fn Cache.evict(c: Cache) -> u64 {
+    let frames: [Frame] = c.frames.view_linear()
+    let table: [std.sync.Mutex<Map<u64, u64>>] = c.table.view_linear()
+    for _ in 0..frames.len() * 2 {
+        let i = c.hand.fetch_add(1, .Relaxed) % frames.len()
+        if frames[i].used.swap(0, .Relaxed) == 1 { continue }
+        let got = frames[i].body.try_with { mut b =>
+            if b.state is .Reading || b.changed_from.is_some() { false } else {
+                if b.page != NO_PAGE { table[shard_of(b.page)].with { mut t => let _ = t.remove(b.page) } }
+                // Held for the caller, so no other thread picks it too.
+                b.page = NO_PAGE
+                b.state = .Reading
+                true
+            }
+        }
+        if got is .Some(true) { return i }
+    }
+    NO_PAGE
+}
+
+/// Asks for a page to be brought in from disk.
+pub fn Cache.claim(c: Cache, page: u64) -> Claim requires page != NO_PAGE {
+    let frames: [Frame] = c.frames.view_linear()
+    let table: [std.sync.Mutex<Map<u64, u64>>] = c.table.view_linear()
+    let there = c.find(page)
+    if there != NO_PAGE { return if c.is_reading(there, page) { .BeingRead } else { .Here } }
+    let i = c.evict()
+    if i == NO_PAGE { return .Full }
+    let won = frames[i].body.with { mut b =>
+        let won = table[shard_of(page)].with { mut t =>
+            if t.contains(page) { false } else {
+                t.insert(page, i)
+                true
+            }
+        }
+        if won { b.page = page } else { b.state = .Empty }
+        won
+    }
+    if won { .Read { frame: i } } else { .BeingRead }
+}
+
+priv fn Cache.is_reading(c: Cache, at: u64, page: u64) -> bool {
+    let frames: [Frame] = c.frames.view_linear()
+    frames[at].body.with { mut b => b.page == page && b.state is .Reading }
+}
+
+/// Hands over a page read after `.Read`. `changed` marks a brand new page that isn't on disk at all.
+pub fn Cache.fill(c: Cache, frame: u64, page: u64, bytes: [u8], lsn: u64, changed: Option<u64>) requires bytes.len() == c.page_size {
+    let frames: [Frame] = c.frames.view_linear()
+    frames[frame].used.store(1, .Relaxed)
+    frames[frame].body.with { mut b =>
+        assert b.page == page && b.state is .Reading
+        b.bytes.copy_from_slice(0, bytes, 0, bytes.len())
+        b.lsn = lsn
+        b.changed_from = changed
+        b.changed_again = .None
+        b.state = .Ready
+    }
+}
+
+/// Reading failed after `.Read`, so the next one to need the page may try again.
+pub fn Cache.give_up(c: Cache, frame: u64, page: u64) {
+    let frames: [Frame] = c.frames.view_linear()
+    let table: [std.sync.Mutex<Map<u64, u64>>] = c.table.view_linear()
+    frames[frame].body.with { mut b =>
+        assert b.page == page && b.state is .Reading
+        table[shard_of(page)].with { mut t => let _ = t.remove(page) }
+        b.page = NO_PAGE
+        b.state = .Empty
+    }
+}
+
+/// Copies the page in `frame` into `into` if it was first changed before `before`, so it can be written without
+/// holding its lock. Follow with `wrote`.
+pub fn Cache.copy_out(c: Cache, frame: u64, before: u64, mut into: Vec<u8>) -> Option<Copied> requires into.len() == c.page_size {
+    let frames: [Frame] = c.frames.view_linear()
+    frames[frame].body.with { mut b =>
+        let due = b.changed_from is .Some(from) && from < before
+        if !due || b.writing { return .None }
+        into.copy_from_slice(0, b.bytes, 0, b.bytes.len())
+        b.writing = true
+        b.changed_again = .None
+        .Some(Copied { frame, page: b.page, lsn: b.lsn })
+    }
+}
+
+/// The copy is written and the page map points to it. Changes made since the copy still count.
+pub fn Cache.wrote(c: Cache, copy: Copied) {
+    let frames: [Frame] = c.frames.view_linear()
+    frames[copy.frame].body.with { mut b =>
+        assert b.page == copy.page && b.writing
+        b.writing = false
+        b.changed_from = b.changed_again
+        b.changed_again = .None
+    }
+}

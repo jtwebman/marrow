@@ -1,0 +1,177 @@
+namespace store
+
+priv const SMALL: u64 = 4096
+
+priv fn page_bytes(page: u64, count: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.zeroed_u8(SMALL)
+    b.put_u64_le(64, page)
+    b.put_u64_le(4000, count)
+    b
+}
+
+priv fn read_both(b: [u8]) -> (u64, u64) { (std.bytes.load_u64_le(b, 64), std.bytes.load_u64_le(b, 4000)) }
+
+/// The page number and count stored in a page, if it's in memory.
+priv fn peek(c: Cache, page: u64, mut hint: u64) -> Option<(u64, u64)> {
+    for guess in [hint, NO_PAGE] {
+        let at = c.seek(page, guess)
+        if at == NO_PAGE { return .None }
+        let frames: [Frame] = c.frames.view_linear()
+        let got: Option<(u64, u64)> = frames[at].body.with { mut b => if b.has_page(page) { Option<(u64, u64)>.Some(read_both(b.bytes)) } else { Option<(u64, u64)>.None } }
+        if got is .Some(_) {
+            c.touch(at)
+            hint = at
+            return got
+        }
+    }
+    .None
+}
+
+/// Adds one to a page's count, as a change with a log record would.
+priv fn bump(c: Cache, page: u64, log: std.sync.Atomic<u64>) -> bool {
+    let at = c.seek(page, NO_PAGE)
+    if at == NO_PAGE { return false }
+    let frames: [Frame] = c.frames.view_linear()
+    frames[at].body.with { mut b =>
+        if b.has_page(page) {
+            b.will_change(log.load(.Acquire))
+            b.lsn = log.fetch_add(1, .AcqRel) + 1
+            b.bytes.put_u64_le(4000, read_both(b.bytes).1 + 1)
+            true
+        } else { false }
+    }
+}
+
+test "one thread at a time matches a simple model" (seed: u64) {
+    let c = Cache.new(8, SMALL)
+    defer c.free()
+    let r = std.rand.seeded(seed)
+    let disk: Vec<u64> = Vec.filled<u64>(30, 0)
+    let truth: Vec<u64> = Vec.filled<u64>(30, 0)
+    let hints: Vec<u64> = Vec.filled<u64>(30, NO_PAGE)
+    let log = std.sync.Atomic.new<u64>(1)
+    let buffer: Vec<u8> = Vec.zeroed_u8(SMALL)
+    let full: u64 = 0
+    for _ in 0..5_000 {
+        let page = r.below(30)
+        let hint = hints[page]
+        match peek(c, page, mut hint) {
+            .Some(got) => {
+                assert got == (page, truth[page])
+                if r.below(2) == 0 {
+                    assert bump(c, page, log)
+                    truth[page] += 1
+                }
+            }
+            .None => match c.claim(page) {
+                .Read { frame } => {
+                    assert disk[page] == truth[page]
+                    if r.below(10) == 0 { c.give_up(frame, page) } else { c.fill(frame, page, page_bytes(page, disk[page]), 0, .None) }
+                }
+                .Full => full += 1
+                .BeingRead | .Here => assert false
+            }
+        }
+        hints[page] = hint
+        if r.below(12) == 0 {
+            if c.copy_out(r.below(8), std.u64.MAX, mut buffer) is .Some(copy) {
+                let (of, count) = read_both(buffer)
+                assert of == copy.page
+                disk[of] = count
+                c.wrote(copy)
+            }
+        }
+    }
+    assert full > 0
+}
+
+test "a page being read is claimed once, and is clean when it arrives" {
+    let c = Cache.new(2, SMALL)
+    defer c.free()
+    let .Read { frame } = c.claim(1) else { assert false; return }
+    assert c.claim(1) is .BeingRead
+    c.fill(frame, 1, page_bytes(1, 7), 3, .None)
+    assert c.claim(1) is .Here
+    let hint = NO_PAGE
+    assert peek(c, 1, mut hint) == .Some((1, 7))
+    let out: Vec<u8> = Vec.zeroed_u8(SMALL)
+    assert c.copy_out(frame, std.u64.MAX, mut out) is .None
+}
+
+test "a change made while the page is being written is written next time" {
+    let c = Cache.new(2, SMALL)
+    defer c.free()
+    let log = std.sync.Atomic.new<u64>(10)
+    let .Read { frame } = c.claim(1) else { assert false; return }
+    c.fill(frame, 1, page_bytes(1, 0), 0, .None)
+    assert bump(c, 1, log)
+    let out: Vec<u8> = Vec.zeroed_u8(SMALL)
+    assert c.copy_out(frame, 10, mut out) is .None
+    let .Some(first) = c.copy_out(frame, 11, mut out) else { assert false; return }
+    assert c.copy_out(frame, 11, mut out) is .None
+    log.store(20, .Release)
+    assert bump(c, 1, log)
+    c.wrote(first)
+    assert c.copy_out(frame, 20, mut out) is .None
+    assert c.copy_out(frame, 21, mut out) is .Some(second) && second.lsn == 21
+    assert read_both(out).1 == 2
+}
+
+/// A pretend disk that many threads read and write.
+priv fn hammer(c: Cache, disk: [std.sync.Mutex<u64>], log: std.sync.Atomic<u64>, seed: u64, rounds: u64) -> u64 {
+    let r = std.rand.seeded(seed)
+    let added: u64 = 0
+    let buffer: Vec<u8> = Vec.zeroed_u8(SMALL)
+    let hints: Vec<u64> = Vec.filled<u64>(disk.len(), NO_PAGE)
+    for _ in 0..rounds {
+        let page = r.below(disk.len())
+        let hint = hints[page]
+        match peek(c, page, mut hint) {
+            .Some(got) => {
+                if got.0 != page { return std.u64.MAX }
+                if bump(c, page, log) { added += 1 }
+            }
+            .None => if c.claim(page) is .Read { frame } {
+                let count = disk[page].with { mut n => n }
+                c.fill(frame, page, page_bytes(page, count), 0, .None)
+            }
+        }
+        hints[page] = hint
+        if c.copy_out(r.below(c.frames()), std.u64.MAX, mut buffer) is .Some(copy) {
+            let (of, count) = read_both(buffer)
+            if of != copy.page { return std.u64.MAX }
+            disk[of].with { mut n => n = count }
+            c.wrote(copy)
+        }
+    }
+    added
+}
+
+test "threads fighting over a tiny cache never lose a change or see the wrong page" {
+    let c = Cache.new(16, SMALL)
+    defer c.free()
+    let disk = Vec.new_linear<std.sync.Mutex<u64>>()
+    for _ in 0..50 { disk.push_linear(std.sync.Mutex.new<u64>(0)) }
+    defer std.Vec.drain_with(move disk) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+    let log = std.sync.Atomic.new<u64>(1)
+    let want: u64 = 0
+    provide { std.tasks.PoolTasks } {
+        let seeds: Vec<u64> = [1, 2, 3, 4]
+        for n in std.tasks.par_map(seeds, { s => hammer(c, disk.view_linear(), log, s, 50_000) }) {
+            assert n != std.u64.MAX
+            want += n
+        }
+    }
+    let on_disk: [std.sync.Mutex<u64>] = disk.view_linear()
+    let out: Vec<u8> = Vec.zeroed_u8(SMALL)
+    for f in 0..c.frames() {
+        if c.copy_out(f, std.u64.MAX, mut out) is .Some(copy) {
+            let count = read_both(out).1
+            on_disk[copy.page].with { mut n => n = count }
+            c.wrote(copy)
+        }
+    }
+    let total: u64 = 0
+    for page in 0..50 { total += on_disk[page].with { mut n => n } }
+    assert total == want && want > 10_000
+}
