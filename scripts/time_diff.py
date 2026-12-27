@@ -22,6 +22,14 @@ def copy(c):
     return c.until("Z", 1.2)
 
 
+def slow_copy(c):
+    """Sends its data when the time is up already."""
+    c.sock.sendall(message("Q", z("copy held from stdin")))
+    time.sleep(0.6)
+    c.sock.sendall(message("d", b"7\t7\n") + message("c"))
+    return c.until("Z", 1.2)
+
+
 def half(c):
     """A pipeline that isn't ended."""
     c.sock.sendall(message("P", b"\0select 1\0\0\0") + message("B", b"\0" * 8) + message("E", b"\0" * 5) + message("H"))
@@ -61,8 +69,8 @@ STORIES = {
     "lock and statement, lock first": ["set lock_timeout to 200", "set statement_timeout to 600", LOCKED],
     "lock and statement, statement first": ["set lock_timeout to 600", "set statement_timeout to 200", LOCKED],
     "transaction and statement at once": ["set transaction_timeout to 300", "set statement_timeout to 300", LOCKED],
-    "copy waits for its client, statement": ["set statement_timeout to 300", copy],
-    "copy waits for its client, transaction": ["set transaction_timeout to 300", copy],
+    "copy, data comes late": ["set transaction_timeout to 300", slow_copy],
+    "copy, data comes late, statement": ["set statement_timeout to 300", "begin", slow_copy, "rollback"],
     "copy waits for its client, idle": ["set idle_in_transaction_session_timeout to 300", "begin", copy],
     "open pipeline, transaction": ["set transaction_timeout to 300", half],
     "open pipeline, idle in transaction": ["set idle_in_transaction_session_timeout to 300", half],
@@ -70,12 +78,16 @@ STORIES = {
 }
 
 
-# After any error, stock forgets the limit until the transaction is over, though it still holds a snapshot. We don't.
-KEPT = {
-    "failed after a savepoint": ["set transaction_timeout to 300", "begin", "savepoint a", "select nope", silent],
-    "back to a savepoint": ["set transaction_timeout to 600", "begin", "savepoint a", 0.4, "select nope", "rollback to a", silent],
-}
 OVER = ["E SFATAL | C25P04 | Mterminating connection due to transaction timeout", "(closed)"]
+
+# After any error, stock forgets the limit until the transaction is over, though it still holds a snapshot, and while a
+# COPY waits for data, stock doesn't look. A client could hold on to old rows for ever that way, so we end it in time.
+KEPT = {
+    "failed after a savepoint": (["set transaction_timeout to 300", "begin", "savepoint a", "select nope", silent], OVER),
+    "back to a savepoint": (["set transaction_timeout to 600", "begin", "savepoint a", 0.4, "select nope", "rollback to a", silent], OVER),
+    "copy waits for its client": (["set transaction_timeout to 300", copy], OVER),
+    "copy waits for its client, statement": (["set statement_timeout to 300", copy], ["E SERROR | C57014 | Mcanceling statement due to statement timeout", "Z b'I'"]),
+}
 
 
 class Client(Side):
@@ -165,9 +177,9 @@ def main():
             if not same or late > 0.35:
                 wrong += 1
                 print(name, "\n  stock:", *a, "\n  ours: ", *b, "\n", sep="\n         ")
-        for name, steps in KEPT.items():
+        for name, (steps, end) in KEPT.items():
             a, b = (x.result() for x in [pool.submit(tell, p, steps) for p in ports])
-            if a[-1][1] != ["(silence)"] or b[-1][1] != OVER:
+            if a[-1][1][-1] != "(silence)" or b[-1][1][-2:] != end:
                 wrong += 1
                 print(name, a, b, sep="\n   ")
     wrong += not deaf(ports[1])

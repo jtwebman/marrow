@@ -4,8 +4,8 @@ What's done and what's next. How to work through it: `AGENTS.md`. Why we're doin
 Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
 
 ## Current state (2026-12-27)
-- Works: storage with crash safety, transactions with history, backups, basic SQL on one table at a time, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux and a Mac.
-- In progress: S4-3b (`COPY`), with S3-4d (rows that don't fit in memory), S2-8b (disk reserve) and S4-3a (`char(n)`) side by side.
+- Works: storage with crash safety, transactions with history, backups, basic SQL on one table at a time, the library, the shell, and a server that `psql`, psycopg and node-postgres can use, with `COPY` and settings. Tested on Windows, Linux and a Mac.
+- In progress: S4-1d (time limits), with S3-4d (rows that don't fit in memory) and S2-8b (disk reserve) side by side.
 
 ## Questions for the user
 None right now.
@@ -239,15 +239,15 @@ None right now.
 - done when: the library loads and writes the same data as the server, with the same errors, and never holds all of it in memory.
 
 ### S4-1c `SET`, `SHOW` and `RESET`
-- status: doing
-- note: `pkg/settings` has the table and what a session changed; `scripts/serve-diff.sh SEED COUNT settings` compares random scripts with stock. Waits for the full set. Not there: `SHOW ALL`, `options` at login.
+- status: done
+- note: `pkg/settings` has the table and what a session changed; `scripts/serve-diff.sh SEED COUNT settings` compares random scripts with stock. Passed the full set on all three machines. Not there: `SHOW ALL`, `options` at login.
 - deps: S4-1
 - do: one table of settings for the server, the library and the login, which now has its own short list (`pkg/front/login.blood`). `SET LOCAL`, rolling back, `options` at login, and telling clients of changes (`ParameterStatus`). Settings that drivers and tools send and that change nothing here are taken; others get `0A000`, never silence.
 - done when: random scripts with settings give the same as stock, and the settings that psycopg, node-postgres, JDBC and `pg_dump` send are taken or refused on purpose.
 
 ### S4-1d Time limits
 - status: doing
-- note: as in stock, the statement and lock limits fail the statement (`57014`, `55P03`), and the transaction and idle limits close the connection (`25P04`, `25P03`, `57P05`). A failed transaction holds nothing, so only the idle limit counts there. None counts while a COPY waits for its client. The engine keeps one deadline per connection in order, and the loop sleeps until the first. A longer `transaction_timeout` set inside a transaction doesn't prolong it, `0` ends the limit.
+- note: `Engine.next_due` and `overdue` in `pkg/server/loop.blood`, and one deadline per connection in `pkg/front/host.blood`. `scripts/serve-diff.sh 1 1 times` lets limits run out on stock and on Marrow. Where we differ on purpose is in `docs/server.md`. The library refuses to set limits, because nobody watches the clock there. Waits for the full set.
 - deps: S4-1c
 - do: `transaction_timeout` (10 minutes unless set, idle or busy, as `plan.md` promises), `statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout`, with Postgres's errors. Until then only a read with one snapshot ends after 10 minutes, and an idle transaction with changes can hold rows and history for ever.
 - done when: each limit ends exactly what it should, in the simulated network's tests with a test clock.
@@ -278,13 +278,15 @@ None right now.
 - done when: psycopg's named cursors and random scripts with these statements give the same as stock.
 
 ### S4-3a `char(n)`
-- status: doing
+- status: done
+- note: `Value.Bpchar` holds the padded text and compares without the spaces at the end. Memory that such values take isn't counted yet: S4-1f.
 - deps: S3-4
 - do: the type `bpchar`, which `pgbench` uses for its fillers: padding, comparing and measuring without the spaces at the end, casts, text and binary, `char` without a length as `char(1)`.
 - done when: `scripts/types-diff.sh`, `scripts/expr-diff.sh` and `scripts/sql-diff.sh` have it in their random values and find no difference.
 
 ### S4-3b `COPY`
-- status: doing
+- status: done
+- note: `pkg/copy` reads and writes the formats; a `COPY .. FROM` is an `INSERT` whose rows come from its `Intake`. `scripts/serve-diff.sh SEED COUNT copies` compares with stock. Not in the library yet: S4-3e.
 - deps: S4-2
 - do: `COPY` of a table, some columns or a query, from and to the client, as text, CSV and binary, with Postgres's options. Files and programs on the server are refused. A long one takes turns with others and holds little memory.
 - done when: random tables and options give the same bytes, rows, errors and `CONTEXT` as stock, and damaged input never traps.
@@ -303,6 +305,7 @@ None right now.
 
 ### S4-3 `pgbench`
 - status: todo
+- note: `VACUUM` and `ANALYZE` are there (`pkg/run/tidy.blood`).
 - deps: S4-3a, S4-3b, S4-3c, S4-3d
 - do: `VACUUM` and `ANALYZE` of tables, checked like Postgres does but with nothing to do, because old rows are cleaned all the time and there are no statistics; `VACUUM FULL` is refused.
 - done when: `pgbench -i` and its built-in tests run unchanged, in all three query modes.

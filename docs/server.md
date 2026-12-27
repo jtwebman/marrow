@@ -21,7 +21,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 - **`COPY` with files or programs on the server:** `42501`, as for a Postgres user without special rights. Encodings other than UTF-8 are `0A000`, and so is `COPY` in the library.
 - **Cursors** made with `DECLARE`: `0A000`.
 - **Parameters of types we don't have,** such as `date` or arrays: `0A000`.
-- **`SET`, `SHOW` and `RESET`** work as in Postgres, with `SET LOCAL`, savepoints and rollback, and clients are told of changes. `pkg/settings/known.blood` lists every setting. These do something: `application_name`, `client_min_messages`, `DateStyle` (ISO only), `TimeZone` (fixed offsets and rules, no names like `Europe/Paris`), `search_path`, `extra_float_digits` (1 to 3) and the `default_transaction_` ones. Hints for the planner, `work_mem` and `synchronous_commit` are taken and change nothing: commits are always flushed. Those that would change an answer or a promise, such as `client_encoding`, `bytea_output` and the timeouts, only take the value they have, and anything else is `0A000`. `SHOW ALL` and `options` at login aren't there yet.
+- **`SET`, `SHOW` and `RESET`** work as in Postgres, with `SET LOCAL`, savepoints and rollback, and clients are told of changes. `pkg/settings/known.blood` lists every setting. These do something: `application_name`, `client_min_messages`, `DateStyle` (ISO only), `TimeZone` (fixed offsets and rules, no names like `Europe/Paris`), `search_path`, `extra_float_digits` (1 to 3) and the `default_transaction_` ones. Hints for the planner, `work_mem` and `synchronous_commit` are taken and change nothing: commits are always flushed. The timeouts are below. Those that would change an answer or a promise, such as `client_encoding` and `bytea_output`, only take the value they have, and anything else is `0A000`. `SHOW ALL` and `options` at login aren't there yet.
 - **`\d` in `psql`**, which needs Postgres's catalog tables.
 - **Which table a column came from** isn't told: those fields are 0.
 
@@ -29,18 +29,26 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 
 - **A file is one database,** named like the file: `app` for `/data/app.db`. A client that names none asks for one named after its user, and gets it too. Any other name is `3D000`.
 - **To stop it, end the process** (Ctrl-C, `kill`). There's no tidying up at the end, and nothing committed is lost: the next start picks up the log. In Docker, use `--init`, or a stop takes 10 seconds.
-- **A statement can read for 10 minutes** with one snapshot, then it fails with `72000`.
 - **A query that's half read** keeps showing what was there when it began, also after the same transaction changes it. Before such a change, the rest of it is read into memory, so a huge one can fail with `53200`. Stock refuses to drop a table while a query on it is half read; here the query is read to its end, and the table goes.
 - **`VACUUM` and `ANALYZE`** check their options and tables as Postgres does and then have nothing to do, because old rows are cleaned all the time and there are no statistics yet. `VACUUM FULL` and `VERBOSE` are `0A000`.
 - **Taking only part of the rows** of an `UPDATE .. RETURNING` and changing the same rows again in one pipeline works. Stock leaves them alone the second time.
 - **Some mistakes are told a little later:** stock works out `1 / 0` when a query is bound, we do when it runs.
 - **Past the limit** a client gets `53300`, and if memory runs out, `53200`.
 
+### Time limits
+
+`transaction_timeout`, `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` and `idle_session_timeout` work as in Postgres, with the same errors: the ones for statements and locks fail the statement, and the others close the connection. What's different:
+
+- **A transaction has 10 minutes** unless the client says otherwise, busy or idle. `set transaction_timeout to 0` takes the limit away. Loads and changes to tables get 10 more minutes whenever they get further.
+- **No limit is forgotten.** Stock drops them all after an error, also when the transaction goes on from a savepoint, and doesn't look while a `COPY` waits for its client or a client doesn't read its answer. Here time is up when it's up. A client that doesn't read is cut off without a word.
+- **A limit set in a transaction** replaces the usual one from then on, but not one that the client chose earlier. As in Postgres, that one stays until the transaction ends, or until it's set to 0. A snapshot that was already taken keeps its own 10 minutes, and then reading with it fails with `72000`.
+- **The error doesn't say what it waited for,** where stock adds a `CONTEXT` for locks.
+
 ### COPY
 
 - **It takes little memory,** whatever its size. Only a row that isn't complete yet is held, and that's limited by the statement's memory (`53200`).
 - **It's all or nothing.** If the data has a mistake, or the client goes away, nothing of it stays. `ON_ERROR ignore` leaves out rows with values that can't be read.
-- **Loading has no time limit.** While it waits for its client, it holds no snapshot, so it keeps no old rows alive. Outside of `REPEATABLE READ`, that is. `COPY .. TO` is a query and has the 10 minutes of every other.
+- **A load can take as long as it likes,** as long as data comes at least every 10 minutes. While it waits for its client, it holds no snapshot, so it keeps no old rows alive. In `REPEATABLE READ` it does, and that lasts 10 minutes. `COPY .. TO` is a query like any other.
 - **`FREEZE`** is checked as in Postgres and changes nothing, because rows here have nothing to freeze.
 - **When data has two mistakes,** we tell of the first. Stock sometimes tells of a later one, because it reads ahead and adds up to 1,000 rows at once.
 
