@@ -68,6 +68,16 @@ CHOSEN = [
     ["create table t (a char(4) default 'x', b char default 'y ', c bpchar default 'z ', d char(2) check (d <> 'no'))", "insert into t default values", "insert into t (d) values ('no ')", "insert into t (d) values ('n')", "select *, c || '|' from t order by d", "create table u (a char(2) default 'xyz')", "insert into u default values", "select * from u"],
     ["values ('a'::char(3)), ('b'::char(3))", "values ('a'::char(3)), ('b'::char(4))", "values ('a'::char(3)), ('b'::text)", "values ('a'::text), ('b'::char(3))", "values ('a'::char(3)), ('b')", "select 'a'::bpchar x, 'a '::bpchar x order by x", "select 'a'::bpchar x, 'a'::bpchar x order by x", "select 1.0 x, 1.00 x order by x", "select 'a'::char(3), 'a'::char, 'a'::bpchar, 'abc'::char, char 'abc', bpchar 'a ', 'a'::char(3) as z", "select 'a'::char(0)", "select 'a'::bpchar(3), 'a'::character(2)"],
     ["create table t (a int not null, b text)", "insert into t values (null, '%s')" % ("é" * 40), "insert into t values (null, '%s')" % ("x" * 64), "insert into t values (null, '%s')" % ("x" * 65), "insert into t values (null, E'a\\nb')"],
+    # the types of system tables
+    ["create table t (a real primary key, b int)", "insert into t values (0.1, 1), (0.5, 2), ('nan', 3), ('infinity', 4), (-0.0, 5), (16777216, 6), (1e-45, 7)", "insert into t values (0, 8)", "insert into t values (16777217, 9)", "insert into t values (1e39, 1)",
+     *("select * from t where a %s %s order by a" % (op, x) for op in ("=", "<", "<=", ">", ">=", "<>") for x in ("0.1", "0.1::real", "0.1::float8", "0.5::float8", "1e300::float8", "'-1e300'::float8", "'nan'::float8", "1e-300::float8", "16777217::float8", "16777217", "0")),
+     "select * from t where a > 0.1::float8 and a < 1e300::float8 order by a desc", "update t set a = a + 0.1", "select * from t order by a", "select b from t where a between 0.1::float8 and 0.7::float8 order by b"],
+    ["create table t (a oid primary key, b name unique, c \"char\", d xid)", "insert into t values (1, 'one', 'r', '1'), (4294967295, '%s', 'index', '4294967295'), (3, null, '', null)" % ("n" * 70), "insert into t values (1, 'x', 'x', '1')", "insert into t values (9, '%s', 'x', '1')" % ("n" * 63), "insert into t values (-1, 'm', 'x', '1')",
+     "insert into t values (5000000000, 'x', 'x', '1')", "insert into t values (4, 'x', 'x', 1)", "select * from t order by a desc", "select * from t where a = 1", "select * from t where a = -1", "select * from t where a = 5000000000", "select * from t where a > 1::int8 order by a", "select * from t where a::int < 0", "select a from t where b = 'one'",
+     "select a from t where b = '%s'" % ("n" * 70), "select a from t where b = '%s'::text" % ("n" * 70), "select a from t where b = '%s'::text" % ("n" * 63), "select a from t where b > 'o' or b like 'n%'", "select a, c, c::text || '|', c = 'r' from t order by c, a", "select a from t where d = 1", "select a from t where d = '4294967295'", "select * from t order by d",
+     "select max(a), min(b), max(c), count(d) from t", "select max(d) from t", "update t set c = c || 'x', b = b || '!' where a = 1 returning *, old.b", "update t set b = b || '!' where a = 4294967295", "update t set d = a", "update t set d = '7' where d is null returning d", "update t set a = b", "update t set a = 7::int8 where a = 3", "select * from t order by a"],
+    ["create table t (a xid primary key)", "create table t (a xid unique)", "create table t (a int, b xid, primary key (a, b))", "create table t (a xid default 7)", "create table t (a xid default '7', b real default 1.5, c name default 'n', d \"char\" default 'dd', e oid default 3)", "insert into t default values", "select * from t",
+     "create table u (a name(3))", "create table u (a float(24), b float(25), c float)", "insert into u values (0.1, 0.1, 0.1)", "select * from u where a = b", "select * from u where b = 0.1 and a = 0.1::real", "create table v (a real check (a < 0.1))", "insert into v values (0.1)", "insert into v values (0.09)"],
     # UPDATE
     ["create table t (a int primary key, b int, c text)", "insert into t values (1, 10, 'x'), (2, 20, 'y'), (3, 30, null)", "update t set b = b + a, a = a * 100 where c is not null", "update t set (b, c) = (a, 'z') where a = 3", "update t set (b, c) = row(b, default) where a = 3", "update t set (b, c) = (1, 2, 3)", "update t set (b) = (1)", "update t set (b) = row(1)", "update t set b = 1, b = 2", "update t set nope = 1",
      "update t set t.b = 1", "update t set b = 'x'", "update t set b = true", "update t set b = default", "update t x set b = x.a + 1 where x.a = 3", "update t x set b = t.a", "update t set b = count(*)", "update t set b = 1 where count(*) > 1", "update t set b = 1 where b", "update t set nope = missing", "update t set nope = 1 where missing", "update missing set a = 1", "select * from t order by a"],
@@ -109,9 +119,14 @@ TYPES = {
     "bool": ["true", "false", "null"],
     "timestamp": ["'2020-01-01'", "'2020-01-02 03:04:05'", "'infinity'", "null", "'1999-12-31 23:59:59.5'"],
     "uuid": ["'00000000-0000-0000-0000-000000000001'", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "null"],
+    "real": ["0", "1", "1.5", "0.1", "0.1::float8", "-0.0", "'nan'", "'infinity'", "null", "1e30", "16777217", "1e300::float8"],
+    "oid": ["0", "1", "2", "3", "7", "'4294967295'", "3000000000", "null", "-1"],
+    "name": ["''", "'a'", "'b'", "'ab'", "'é'", "null", "'z'", "'%s'" % ("a" * 70), "'%s'" % ("a" * 63), "'b'::text"],
+    '"char"': ["''", "'a'", "'b'", "'abc'", "'z'", "null", "'\\101'"],
+    "xid": ["'0'", "'1'", "'7'", "'4294967295'", "null"],
 }
-NUMBERS = ("int", "smallint", "bigint", "numeric(6,2)", "numeric", "float8")
-WORDS = ("text", "varchar(4)", "char(4)", "char", "bpchar")
+NUMBERS = ("int", "smallint", "bigint", "numeric(6,2)", "numeric", "float8", "real")
+WORDS = ("text", "varchar(4)", "char(4)", "char", "bpchar", "name")
 
 
 class Table:
@@ -121,7 +136,8 @@ class Table:
         self.key = []
         self.unique = []
         if r.random() < 0.7:
-            self.key = r.sample([n for n, _ in self.columns], r.choice([1, 1, 1, min(2, len(self.columns))]))
+            fit = [n for n, t in self.columns if t != "xid" or r.random() < 0.05]
+            self.key = r.sample(fit, min(r.choice([1, 1, 1, 2]), len(fit)))
         parts = []
         for n, t in self.columns:
             part = "%s %s" % (n, t)
@@ -133,7 +149,7 @@ class Table:
                 part += " check (%s %s %s)" % (n, r.choice(["<", ">", "<>", ">="]), r.choice(["-2", "0", "4", "50"]))
             if r.random() < 0.12 and t in WORDS:
                 part += " check (%s %s %s)" % (n, r.choice(["<", ">", "<>", ">="]), r.choice(["'a '", "'b'", "''", "'a '::text"]))
-            if r.random() < 0.2:
+            if r.random() < (0.01 if t == "xid" else 0.2):
                 part += " unique" + r.choice(["", "", " nulls not distinct"])
                 self.unique.append(n)
             parts.append(part)
@@ -239,7 +255,7 @@ def select(r, tables):
     k = r.random()
     if k < 0.2:
         n = table.of(r, NUMBERS)
-        parts = ["count(*)"] + (["sum(%s)" % n, "avg(%s)" % n] if n and dict(table.columns)[n] != "float8" else []) + ["%s(%s)" % (r.choice(["min", "max", "count"]), r.choice([c for c, t in table.columns if t not in ("bool", "uuid")] or ["1"]))]
+        parts = ["count(*)"] + (["sum(%s)" % n, "avg(%s)" % n] if n and dict(table.columns)[n] not in ("float8", "real") else []) + ["%s(%s)" % (r.choice(["min", "max", "count"]), r.choice([c for c, t in table.columns if t not in ("bool", "uuid", "xid")] or ["1"]))]
         return "select %s from %s%s%s" % (", ".join(parts), table.name, where(r, table), r.choice(["", "", " having count(*) > 1"]))
     if k < 0.45:
         outputs, count = "*", len(table.columns)

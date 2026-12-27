@@ -11,23 +11,24 @@ import re
 import sys
 from collections import Counter
 
-from types_diff import OID, esc, lit, read, unesc, write
+from types_diff import OID, esc, lit, named, read, unesc, write
 
 T = [("id", "int4"), ("i2", "int2"), ("i4", "int4"), ("i8", "int8"), ("f8", "float8"), ("num", "numeric"), ("txt", "text"), ("vc", "varchar"),
-     ("b", "bool"), ("ts", "timestamp"), ("tz", "timestamptz"), ("u", "uuid"), ("ch", "bpchar"), ("bp", "bpchar"), ("nn", "int4")]
+     ("b", "bool"), ("ts", "timestamp"), ("tz", "timestamptz"), ("u", "uuid"), ("ch", "bpchar"), ("bp", "bpchar"), ("r4", "float4"), ("ob", "oid"),
+     ("nm", "name"), ("qc", "char"), ("xd", "xid"), ("nn", "int4")]
 O = [("id", "int4"), ("k", "text"), ("flag", "bool")]
 NULL = "<null>"
 ROWS = [
-    ["1", "0", "0", "0", "0", "0", "", "", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "00000000-0000-0000-0000-000000000000", "    ", "", "0"],
-    ["2", "1", "1", "1", "1", "1.0", "a", "a", "t", "2020-02-29 12:34:56.789", "2020-02-29 12:34:56.789+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a   ", "a", "1"],
-    ["3"] + [NULL] * 13 + ["2"],
-    ["4", "-1", "-1", "-1", "-1.5", "-1.50", "abc", "abc", "t", "1999-12-31 23:59:59.999999", "2000-01-01 00:00:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "abc ", "abc", "-1"],
-    ["5", "32767", "2147483647", "9223372036854775807", "Infinity", "NaN", "a%b_c\\d", "A%_\\", "f", "infinity", "-infinity", "ffffffff-ffff-ffff-ffff-ffffffffffff", "a%  ", "a%b_c\\d ", "2147483647"],
-    ["6", "-32768", "-2147483648", "-9223372036854775808", "-Infinity", "-Infinity", "42", "42", NULL, "-infinity", "infinity", NULL, "42  ", "42    ", "-2147483648"],
-    ["7", "2", NULL, "2147483648", "1e308", "12345678901234567890.123456789", "héllo", "日本", "t", "294276-12-31 23:59:59", "294276-12-31 23:59:59+00", NULL, "日本  ", "abc  ", "3"],
-    ["8", NULL, "2", "32768", "0.1", "0.00", "ABC", " a ", "f", "2020-03-08 02:30:00", "2020-03-08 07:30:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12", " a  ", " a ", "2"],
-    ["9", "3", "32768", NULL, "NaN", "2.5", "true", "t", NULL, NULL, "2020-01-01 10:00:00+00", NULL, "t   ", "true ", "0"],
-    ["10", "7", "7", "7", "2.5", NULL, NULL, "x", "t", "2020-01-01 00:00:00", NULL, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a\t  ", NULL, "7"],
+    ["1", "0", "0", "0", "0", "0", "", "", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "00000000-0000-0000-0000-000000000000", "    ", "", "0", "0", "", "", "0", "0"],
+    ["2", "1", "1", "1", "1", "1.0", "a", "a", "t", "2020-02-29 12:34:56.789", "2020-02-29 12:34:56.789+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a   ", "a", "1", "1", "a", "a", "1", "1"],
+    ["3"] + [NULL] * 18 + ["2"],
+    ["4", "-1", "-1", "-1", "-1.5", "-1.50", "abc", "abc", "t", "1999-12-31 23:59:59.999999", "2000-01-01 00:00:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "abc ", "abc", "-1.5", "4294967295", "abc", "-", "3", "-1"],
+    ["5", "32767", "2147483647", "9223372036854775807", "Infinity", "NaN", "a%b_c\\d", "A%_\\", "f", "infinity", "-infinity", "ffffffff-ffff-ffff-ffff-ffffffffffff", "a%  ", "a%b_c\\d ", "Infinity", "2147483648", "a%b_c\\d", "%", "4294967295", "2147483647"],
+    ["6", "-32768", "-2147483648", "-9223372036854775808", "-Infinity", "-Infinity", "42", "42", NULL, "-infinity", "infinity", NULL, "42  ", "42    ", "-Infinity", "42", "42", "4", NULL, "-2147483648"],
+    ["7", "2", NULL, "2147483648", "1e308", "12345678901234567890.123456789", "héllo", "日本", "t", "294276-12-31 23:59:59", "294276-12-31 23:59:59+00", NULL, "日本  ", "abc  ", "3.4028235e+38", "2147483647", "héllo", "\\101", "7", "3"],
+    ["8", NULL, "2", "32768", "0.1", "0.00", "ABC", " a ", "f", "2020-03-08 02:30:00", "2020-03-08 07:30:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12", " a  ", " a ", "0.1", "7", NULL, " ", "2", "2"],
+    ["9", "3", "32768", NULL, "NaN", "2.5", "true", "t", NULL, NULL, "2020-01-01 10:00:00+00", NULL, "t   ", "true ", "NaN", "3", "true", "t", "3", "0"],
+    ["10", "7", "7", "7", "2.5", NULL, NULL, "x", "t", "2020-01-01 00:00:00", NULL, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a\t  ", NULL, NULL, NULL, "x", NULL, "7", "7"],
 ]
 OTHERS = [["7", "abc", "t"]]
 SAMPLES = {
@@ -35,6 +36,8 @@ SAMPLES = {
     "int8": ["0", "1", "9223372036854775807", "2147483648", NULL], "float8": ["0", "1.5", "NaN", "1e308", NULL], "numeric": ["0", "1.0", "2.50", "NaN", NULL],
     "text": ["", "a", "abc", "a%", "42", NULL], "varchar": ["a", "abc", NULL], "bpchar": ["a", "a  ", "abc ", "42 ", "", NULL], "timestamp": ["2020-01-01 00:00:00", "infinity", NULL],
     "timestamptz": ["2020-01-01 00:00:00+00", "-infinity", NULL], "uuid": ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", NULL],
+    "float4": ["0", "1.5", "0.1", "NaN", "3e38", NULL], "oid": ["0", "1", "2147483648", "4294967295", NULL], "name": ["", "a", "abc", "42", NULL], "char": ["", "a", "4", NULL],
+    "xid": ["0", "1", "4294967295", NULL],
 }
 LITERALS = {
     "bool": "t f true no on 1 x".split() + ["", " yes "], "int2": "0 1 -1 32767 32768 x".split(), "int4": "0 1 2 -1 7 2147483647 2147483648 1.5 x 0x10 1_000".split(),
@@ -43,16 +46,20 @@ LITERALS = {
     "varchar": ["", "a", "abc", "abcdef", "abc   ", "abcde   "], "bpchar": ["", "a", "a ", "a   ", "abc ", "42 ", "a%", " a", "abcdef", "abc   "], "timestamp": ["2020-01-01", "2020-02-30", "infinity", "2020-02-29 12:34:56.789", "epoch", "x", "294276-12-31 23:59:59"],
     "timestamptz": ["2020-01-01", "2020-01-01 10:00+00", "-infinity", "2020-13-01", "epoch", "x", "4714-11-24 00:00:00+00 BC"],
     "uuid": ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "x"],
+    "float4": "0 1.5 -1 0.1 16777217 1e38 NaN inf 1e39 x".split(), "oid": "0 1 7 010 0x1F -1 2147483648 4294967295 4294967296 x".split(), "xid": "0 1 7 4294967295 4294967296 x".split(),
+    "name": ["", "a", "abc", "a%", "42", "true", "a" * 70, "x" * 62 + "é"], "char": ["", "a", "abc", "4", "\\101", "%", " "],
 }
 NAMES = dict(bool=["bool", "boolean"], int2=["int2", "smallint"], int4=["int", "int4", "integer"], int8=["bigint", "int8"], float8=["float8", "double precision", "float"],
              numeric=["numeric", "numeric(5,2)", "numeric(3)", "decimal(38,10)", "numeric(4,-2)"], text=["text"], varchar=["varchar", "varchar(3)", "varchar(5)", "character varying"],
-             bpchar=["bpchar", "char(4)", "char(2)", "char", "character(3)", "character", "pg_catalog.bpchar"], timestamp=["timestamp", "timestamp(0)", "timestamp(3)", "timestamp without time zone"], timestamptz=["timestamptz", "timestamptz(0)", "timestamp with time zone"], uuid=["uuid"])
+             bpchar=["bpchar", "char(4)", "char(2)", "char", "character(3)", "character", "pg_catalog.bpchar"], timestamp=["timestamp", "timestamp(0)", "timestamp(3)", "timestamp without time zone"], timestamptz=["timestamptz", "timestamptz(0)", "timestamp with time zone"], uuid=["uuid"],
+             float4=["float4", "real", "float(1)", "float(24)"], oid=["oid", "pg_catalog.oid"], name=["name"], char=['"char"', "pg_catalog.char"], xid=["xid"])
 TYPES = list(NAMES)
 WHOLE = ["int2", "int4", "int8"]
-NUMBERS = WHOLE + ["numeric", "float8"]
+NUMBERS = WHOLE + ["numeric", "float8", "float4"]
 TIMES = ["timestamp", "timestamptz"]
-TEXTS = ["text", "varchar", "bpchar"]
-KINDS = ["double precision", "timestamp with(?:out)? time zone", "character varying", "character", "integer", "bigint", "smallint", "numeric", "text", "boolean", "uuid", "unknown"]
+TEXTS = ["text", "varchar", "bpchar", "name"]
+OTHERWISE = {"oid": ["oid", "oid", "int4", "int8", "int2"], "char": ["char", "char", "text"], "xid": ["xid", "xid", "int4"]}
+KINDS = ["double precision", "timestamp with(?:out)? time zone", "character varying", "character", "integer", "bigint", "smallint", "numeric", "text", "boolean", "uuid", "unknown", r"\breal\b", r"\boid\b", r"\bname\b", r"\bxid\b"]
 COMPARE = ["=", "<>", "!=", "<", "<=", ">", ">="]
 
 
@@ -113,7 +120,26 @@ CHOSEN = [(rows, q, []) for rows in ("all",) for q in [
     *("select id from t where 1/i4 = 5 and %s" % c for c in ["ch = 'zz'", "ch > 'zz'", "txt::bpchar > 'zz'", "txt::bpchar = 'zz'", "ch::text = 'zz'", "ch::text > 'zz'", "ch::varchar > 'zz'", "ch > 'zz'::text", "ch::char(2) > 'zz'", "txt::char(2) > 'zz'", "b::bpchar > 'zz'", "id::bpchar = 'zz'", "ch || 'x' = 'zz'", "ch::bpchar > 'zz'", "ch like 'zz'"]),
     *("select id from t where 1/i4 + 1 = 5 and %s" % c for c in ["txt::bpchar > 'zz'", "ch::text > 'zz'", "ch::varchar > 'zz'", "ch::char(2) > 'zz'", "txt::char(2) > 'zz'", "b::bpchar > 'zz'", "ch::bool"]),
     "select id from t where txt::bpchar = 'a '", "select id from t where txt::bpchar >= 'a ' and txt::bpchar <= 'a '", "select id from t where vc::bpchar = ' a'", "select id from t where ch = 'a'", "select id from t where ch >= 'a' and ch <= 'a '", "select id from t where ch between 'a' and 'abc'", "select id from t where ch = 'a '::text", "select id from t where 'a ' = bp",
+]] + [("1", q, []) for q in [
+    *("select %s from t" % x for x in [
+        "r4 + 1", "r4 + r4", "r4 + f8", "r4 + 1.5", "r4 * i8", "r4 % r4", "-r4", "+r4", "r4 = 0.1", "0.1::real = 0.1", "0.1::real = 0.1::real", "0.1::real::float8", "0.1::real::numeric", "1.5::float(24)", "1.5::float(25)",
+        "16777217::real", "16777217::real::int", "1e10::real::int", "1e39::float8::real", "1e-50::float8::real", "3e38::real + 3e38::real", "1e-30::real * 1e-30::real", "1::real / 0", "1::real / 0::real", "real '1.5'", "'1e39'::real",
+        "coalesce(r4, 2.5)", "coalesce(r4, f8)", "coalesce(i4, r4)", "greatest(r4, 1)", "least(r4, num)", "nullif(r4, 1)", "case when b then r4 else 1 end", "case when b then r4 else f8 end", "r4 in (1, 2.5)", "r4 || 'x'",
+        "ob = 1", "ob = 1::int8", "ob = '1'", "ob < 5", "ob = -1", "ob = 5000000000", "ob + 1", "-ob", "ob || 'x'", "ob::int4", "ob::int8", "ob::int2", "ob::numeric", "ob::text", "4294967295::oid::int4", "(-1)::int4::oid", "(-1)::int8::oid", "'-1'::oid",
+        "70000::int2::oid", "coalesce(ob, 1)", "coalesce(1, ob)", "coalesce(ob, 1::int8)", "coalesce(ob, 1.5)", "greatest(ob, -1)", "ob in (1, 2, 3)", "ob in (1, -1::int8)", "nullif(ob, 1)", "ob between 0 and 5", "ob between symmetric 5 and 0", "ob = i2", "ob = r4",
+        "nm = 'a'", "nm = txt", "nm = vc", "nm = bp", "nm || 'x'", "nm || nm", "'x' || nm", "nm || 1", "nm like 'a%'", "nm ilike 'A%'", "nm like nm", "nm < 'b'", "nm::varchar(1)", "nm::char(3)", "nm::int", "7::name", "true::name", "ts::name", "coalesce(nm, 'x')",
+        "coalesce(nm, txt)", "coalesce(txt, nm)", "coalesce(nm, vc)", "greatest(nm, 'b')", "greatest(nm, txt)", "case when b then nm else 'x'::text end", "nm in ('a', 'b')", "nm in ('a', 'b'::text)", "name 'abc'", "'a'::name(3)", "'%s'::name" % ("x" * 80), "'%s'::name = '%s'" % ("x" * 80, "x" * 80),
+        "qc = 'a'", "qc = 'abc'", "qc = txt", "qc = nm", "qc || 'b'", "qc || 1", "qc || qc", "qc like 'a'", "qc::int", "97::\"char\"", "200::\"char\"", "97::int8::\"char\"", "qc::text", "qc::varchar", "qc::char", "qc::name", "'abc'::text::\"char\"", "qc < 'b'", "coalesce(qc, 'x')",
+        "coalesce(qc, txt)", "greatest(qc, 'b')", "qc in ('a', 'r')", "\"char\" 'x'", "'x'::pg_catalog.char", "'x'::\"char\"(1)", "true::\"char\"",
+        "xd = 1", "xd = '1'", "xd <> 2", "1 = xd", "xd = 1::int8", "xd < 5", "xd = xd", "xd::text", "xd::int", "1::xid", "'1'::text::xid", "greatest(xd, xd)", "coalesce(xd, '3')", "coalesce(xd, 3)", "nullif(xd, 1)", "nullif(xd, '1')", "xd in (1, 2)", "xd in ('1', '2')", "xd is distinct from 1",
+        "xd between 1 and 2", "xd || 'x'", "xd = ob", "-xd"]),
+]] + [("all", q, []) for q in [
+    "select sum(r4), avg(r4) from t where id < 5", "select min(r4), max(r4) from t", "select max(ob), min(ob) from t", "select sum(ob) from t", "select avg(ob) from t", "select max(nm), min(nm) from t", "select sum(nm) from t",
+    "select max(qc), min(qc) from t", "select max(xd) from t", "select count(xd), count(qc), count(nm) from t", "select sum(1e38::real) from t", "select avg(0.1::real), sum(0.1::real) from t",
+    *("select id from t where 1/i4 = 5 and %s" % c for c in ["ob = 77", "ob = 77::int8", "i4::oid = 77", "ob::int4 = 77", "nm = 'zz'", "nm::text = 'zz'", "nm = 'zz'::text", "qc = 'z'", "qc::text = 'z'", "xd = 77", "r4 = 77", "r4 = 77.0::float8", "r4::float8 > 1e300", "txt::name = 'zz'", "nm like 'zz%'"]),
+    *("select id from t where 1/i4 + 1 = 5 and %s" % c for c in ["i4::oid > 4294967294", "ob::int4 > 2147483646", "i8::oid = 77", "nm::text > 'zz'", "txt::name > 'zz'", "qc::text > 'zz'", "i4::name = 'zz'", "nm::varchar > 'zz'", "nm::bpchar > 'zz'", "r4::float8 = 77", "ob::int8 = 77"]),
 ]] + [(rows, q, params) for rows, q, params in [
+    ("1", "select ob = $1, nm = $2, qc = $3, xd = $4, r4 = $5 from t", ["- 1", "- 1", "- 1", "- 1", "- 1"]), ("1", "select $1 + r4, $2::oid, $3::real from t", ["- 1", "- 1", "- 1"]), ("1", "select $1 = 1, $2 = 1, $3 || 'x', $4 || 'x' from t", ["oid 1", "xid 1", "name 1", "char 1"]),
     ("all", "select id from t where ((txt || txt) = ('-1' || $2)) and (($2 || '42')::boolean) and (not ($1::boolean))", ["- 5", "timestamp 54"]),
     ("0", "select id from t where b and 1/$1 = 1", ["- 0"]), ("0", "select id from t where b and 1/i4 = $1", ["- 1"]), ("all", "select id from t where 1/i4 = 1 and $1 + 1 between symmetric 5 and 6", ["- 1"]),
     ("all", "select id from t where i4 in ($1, $2, 3)", ["- 1", "- 6"]), ("all", "select id from t where i4 not in ($1, $2, 3)", ["- 1", "- 6"]), ("all", "select id from t where i4 not in ($1, $2, 3)", ["- 1", "- 2"]),
@@ -133,7 +159,7 @@ class Maker:
 
     def near(self, t):
         """A type that often goes with t."""
-        group = NUMBERS if t in NUMBERS else TIMES if t in TIMES else TEXTS if t in TEXTS else [t]
+        group = NUMBERS if t in NUMBERS else TIMES if t in TIMES else TEXTS if t in TEXTS else OTHERWISE.get(t, [t])
         return self.r.choice(TYPES) if self.chance(self.wrong) else self.r.choice(group)
 
     def column(self, t):
@@ -154,9 +180,9 @@ class Maker:
             return r.choice(["0", "1", "2", "-1", "7", "1000", "2147483647", "-2147483648", "32768"])
         if t == "int8" and k < 0.6:
             return r.choice(["2147483648", "9223372036854775807", "-9223372036854775808", "3000000000"])
-        if t in ("numeric", "float8") and k < 0.6:
+        if t in ("numeric", "float8", "float4") and k < 0.6:
             return r.choice(["1.0", "0.5", "2.50", "1e10", "9223372036854775808", "0.0", "-1.5", ".1", "1e-20", "123456789.987654321"])
-        word = lit(r.choice(LITERALS[t]) if self.chance(0.15 + self.wrong) else r.choice(LITERALS[t][:-2] if t != "text" else LITERALS[t]))
+        word = lit(r.choice(LITERALS[t]) if self.chance(0.15 + self.wrong) else r.choice(LITERALS[t][:-2] if t not in ("text", "name", "char") else LITERALS[t]))
         if k < 0.85:
             return word
         if k < 0.9 and t in ("int4", "bool", "text", "numeric", "bpchar"):
@@ -195,10 +221,10 @@ class Maker:
         if k < 0.23:
             return "nullif(%s, %s)" % (self.make(t, depth - 1), self.make(self.near(t), depth - 1))
         if k < 0.3:
-            of = r.choice(NUMBERS if t in NUMBERS else TYPES if t in TEXTS else TIMES + TEXTS if t in TIMES else TEXTS + ["int4"] if t == "bool" else TEXTS) if self.chance(0.9) else r.choice(TYPES)
+            of = r.choice(NUMBERS if t in NUMBERS else TYPES if t in TEXTS else TIMES + TEXTS if t in TIMES else TEXTS + ["int4"] if t == "bool" else WHOLE + ["text"] if t == "oid" else TEXTS + ["int4"] if t == "char" else TEXTS) if self.chance(0.9) else r.choice(TYPES)
             name = r.choice(NAMES[t])
             if self.chance(self.wrong / 4):
-                name = r.choice(["foo", "public.int4", "int4(3)", "nowhere.foo", "numeric(0)", "numeric(1,2000)", "varchar(0)", "date", "pg_catalog.int4", "timestamp(9)", "numeric(a)", "text[]", "oid", "foo[]"])
+                name = r.choice(["foo", "public.int4", "int4(3)", "nowhere.foo", "numeric(0)", "numeric(1,2000)", "varchar(0)", "date", "pg_catalog.int4", "timestamp(9)", "numeric(a)", "text[]", "oid(3)", "float(0)", "float(54)", "float(25)", "name(3)", "real[]", "cid", "foo[]"])
             return "cast(%s as %s)" % (self.make(of, depth - 1), name) if self.chance(0.5) else "%s::%s" % (sub(of), name)
         if self.chance(self.wrong / 4):
             return r.choice(["foo(%s)", "count(%s)", "lower(%s)", "max(%s)", "abs(%s)", "now(%s)", "int4(%s)", "%s between 1 and 2", "row(%s)", "array[%s]", "@ %s", "sum(distinct %s)", "nowhere.f(%s)",
@@ -337,7 +363,7 @@ def make(seed, count):
         else:
             columns = r.sample(T, 5)
             m = Maker(r, columns)
-            ask("q", "none", "create table x (%s, check (%s))" % (", ".join("%s %s" % c for c in columns), m.make("bool", depth)))
+            ask("q", "none", "create table x (%s, check (%s))" % (", ".join("%s %s" % (n, named(of)) for n, of in columns), m.make("bool", depth)))
     for i, q in enumerate(out):
         if i >= chosen and q.startswith("q\t") and "$" not in q and r.random() < 0.04:
             f = q.split("\t")
@@ -376,7 +402,7 @@ class Stock:
     def fill(self):
         """Every row in a schema of its own, and all of them together."""
         rows, self.rows = self.rows, None
-        columns = lambda cs: ", ".join("%s %s%s" % (n, {"vc": "varchar(5)", "ch": "char(4)"}.get(n, of), " not null" if n == "nn" or n == "id" and cs is T else "") for n, of in cs)
+        columns = lambda cs: ", ".join("%s %s%s" % (n, {"vc": "varchar(5)", "ch": "char(4)"}.get(n, named(of)), " not null" if n == "nn" or n == "id" and cs is T else "") for n, of in cs)
         values = lambda row: "(%s)" % ", ".join("null" if v == NULL else lit(v) for v in row)
         for name, some in [("all", rows["t"]), ("none", [])] + [(str(i), [row]) for i, row in enumerate(rows["t"])]:
             self.must('drop schema if exists "r%s" cascade' % name)
@@ -447,7 +473,8 @@ class Stock:
 
     def value(self, r, i, j):
         v = r.get_value(i, j)
-        return NULL if v is None else esc(v.decode())
+        # Half a character, which stock makes of a "char" cast to bpchar.
+        return NULL if v is None else esc(v.decode("utf8", "replace"))
 
 
 def compare(cases, stock, ours):
@@ -466,7 +493,7 @@ def compare(cases, stock, ours):
             reasons[re.sub(r"\S* (.) \S*$", r"\1", o.split("\t")[2])[:60]] += 1
         else:
             seen[kind] += 1
-            if s != o:
+            if s != o and "\ufffd" not in s:
                 bad.append("%s\n  zone  %s\n  stock %s\n  ours  %s" % (q[:900], zone, s[:500], o[:500]))
     for b in sorted(bad, key=len)[:40]:
         print(b)
