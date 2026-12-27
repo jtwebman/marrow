@@ -157,6 +157,17 @@ priv fn Client.act(mut c: Client, mut r: std.rand.Rng) needs { std.sys.Net } {
     c.read()
 }
 
+/// Says at most `most` bytes, and listens to nothing. False if nobody is there.
+priv fn Client.say(mut c: Client, most: u64) -> bool needs { std.sys.Net } {
+    let some = std.bytes.Bytes.new()
+    some.push_bytes(c.says.view_of()[c.said..std.num.min(c.said + most, c.says.len())])
+    let fd = std.os.from_raw(c.fd)
+    let got = try std.sys.Net.send_from(fd, some, 0)
+    let _ = std.os.into_raw(move fd)
+    c.said += (move got).ok() ?? return false
+    true
+}
+
 priv fn field(body: [u8], wanted: u8) -> str {
     let at: u64 = 0
     while at < body.len() && body[at] != 0 {
@@ -265,6 +276,11 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
     if asked.starts_with("begin") && !asked.ends_with("commit") && is_fine { assert x.status == 'T' }
 }
 
+/// Which story to play.
+@derive(Copy)
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns }
+
+@derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
 
 priv fn fill(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
@@ -384,32 +400,246 @@ priv fn Town.end(mut t: Town, f: Front) needs { std.sys.Fs, std.sys.Net, std.sys
     hang_up(t.listener)
 }
 
-priv fn with_town(seed: u64, odds: Odds) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, std.test.Asserts } fails { expr.Error, std.sys.IoError } {
+priv fn with_town(seed: u64, most: u64, play: Play) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, std.test.Asserts } fails { expr.Error, std.sys.IoError } {
     std.sim.Env.seed(seed)
     let helpers: Option<session.Helpers> = .None
-    let f = found(2, 100, mut helpers)?
+    let f = found(2, most, mut helpers)?
     let writer: Option<desk.Writer> = .None
-    let done = try run_town(f, std.mem.take(mut helpers), seed, odds, mut writer)
+    let done = try run_town(f, std.mem.take(mut helpers), seed, play, mut writer)
     f.close(writer)
     done?
 }
 
-priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, odds: Odds, mut writer: Option<desk.Writer>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.test.Asserts } fails { std.sys.IoError } {
+priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, play: Play, mut writer: Option<desk.Writer>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.test.Asserts } fails { std.sys.IoError } {
     let .Some(x) = helpers else { assert false; return }
     let t = Town.new(f, x)?
-    story(f, mut t, seed, odds)?
+    match play {
+        .Random { odds } => story(f, mut t, seed, odds)?
+        .Refusals => refusals(f, mut t)?
+        .Cancels => cancels(f, mut t)?
+        .Unsupported => unsupported(f, mut t)?
+        .Garbage { seed } => garbage(f, mut t, seed)?
+        .SlowClient => slow_client(f, mut t)?
+        .Turns => turns(f, mut t)?
+    }
+    t.settle(f)?
+    for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind(), 0) }
     t.end(f)?
     writer = .Some(t.writer)
 }
 
+priv fn visitor(mut t: Town, f: Front, minor: u32, settings: [str]) -> Client needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let c = Client.new(dial() ?? -1, minor, settings)
+    let x = t.answer(f, mut c, "")?
+    if !c.welcomed { c.answers.push(x) }
+    c
+}
+
+/// Lets time pass until `c` has nothing more to say, and then a little.
+priv fn Town.pass(mut t: Town, f: Front, mut c: Client, turns: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let r = std.rand.seeded(3)
+    for _ in 0..turns {
+        t.turn(f, mut r)?
+        c.act(mut r)
+    }
+}
+
+priv fn refusals(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let wrong: [([str], str)] = [
+        (["user", "me", "database", "other"], "3D000"), (["database", "app"], "28000"), (["user", "me", "database", "app", "replication", "database"], "0A000")
+        (["user", "me", "database", "app", "client_encoding", "LATIN1"], "0A000"), (["user", "me", "database", "app", "DateStyle", "SQL"], "0A000")
+        (["user", "me", "database", "app", "DateStyle", "nonsense"], "22023"), (["user", "me", "database", "app", "work_mem", "4MB"], "0A000")
+        (["user", "me", "database", "app", "extra_float_digits", "0"], "0A000"), (["user", "me", "database", "app", "extra_float_digits", "9"], "22023")
+        (["user", "me", "database", "app", "TimeZone", "Nowhere/Land"], "22023"), (["user", "me", "database", "app", "TimeZone", "Europe/Paris"], "0A000"), (["user", "me", "database", "app", "options", "-c a=b"], "0A000")
+    ]
+    for (settings, code) in wrong {
+        let c = visitor(mut t, f, 0, settings)?
+        std.test.assert_eq("$code for ${settings[settings.len() - 1]}: ${c.answers[0].codes}", c.answers[0].codes == [code.clone()] && c.is_over, true)
+        hang_up(c.fd)
+    }
+    // Everything it allows, and a database named after the user, which is what clients ask for if nobody chose one.
+    let c = visitor(mut t, f, 2, ["user", "me", "application_name", "x\ty", "client_encoding", "utf-8", "datestyle", "iso, dmy", "extra_float_digits", "2", "timezone", "UTC"])?
+    assert c.welcomed && c.key.len() == 32
+    let text = std.text.from_utf8_lossy(c.heard.view_of())
+    for (name, value) in [("DateStyle", "ISO, DMY"), ("application_name", "x\\x09y"), ("client_encoding", "UTF8"), ("server_version", "19.0 (Marrow)")] { std.test.assert_eq(name, text.contains("$name\0$value\0"), true) }
+    std.test.assert_eq("day first", t.answer(f, mut c, "select timestamp '02/01/2026 00:00'")?.rows == ["2026-01-02 00:00:00"], true)
+    // One is in, the limit is three.
+    let (d, e) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    assert d.key.len() == 4 && e.welcomed
+    let g = visitor(mut t, f, 0, ME)?
+    std.test.assert_eq("one too many", g.answers[0].codes == ["53300"] && g.is_over, true)
+    hang_up(e.fd)
+    t.settle(f)?
+    let h = visitor(mut t, f, 0, ME)?
+    assert h.welcomed
+    for x in [c.fd, d.fd, g.fd, h.fd] { hang_up(x) }
+}
+
+priv fn cancels(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 2, ME)?)
+    assert t.answer(f, mut a, "begin; update t set b = 0 where a = 1")?.status == 'T'
+    // While it waits for a row.
+    b.ask("update t set b = 1 where a = 1")
+    t.pass(f, mut b, 500)?
+    assert b.waits
+    ask_to_cancel(b, false)
+    t.pass(f, mut b, 500)?
+    assert b.waits
+    ask_to_cancel(b, true)
+    std.test.assert_eq("while waiting", t.answer(f, mut b, "")?.codes == ["57014"], true)
+    // When it's idle, nothing happens, not even to what comes next.
+    ask_to_cancel(b, true)
+    t.pass(f, mut b, 500)?
+    std.test.assert_eq("idle", t.answer(f, mut b, "select 1")?.rows == ["1"], true)
+    // In a block, the block fails.
+    assert t.answer(f, mut b, "begin")?.status == 'T'
+    b.ask("update t set b = 1 where a = 1")
+    t.pass(f, mut b, 500)?
+    ask_to_cancel(b, true)
+    let x = t.answer(f, mut b, "")?
+    assert x.codes == ["57014"] && x.status == 'E'
+    assert t.answer(f, mut b, "commit")?.tags == ["ROLLBACK"]
+    // Whoever leaves while waiting for a row doesn't hold anything up, and neither does whoever leaves with one.
+    b.ask("begin; update t set b = 1 where a = 2; update t set b = 1 where a = 1")
+    t.pass(f, mut b, 500)?
+    hang_up(b.fd)
+    assert t.answer(f, mut a, "update t set b = 0 where a = 2")?.tags == ["UPDATE 1"]
+    hang_up(a.fd)
+    let c = visitor(mut t, f, 0, ME)?
+    std.test.assert_eq("undone", t.answer(f, mut c, "update t set b = b + 1 where a in (1, 2) returning b")?.rows == ["101", "101"], true)
+    hang_up(c.fd)
+}
+
+priv fn unsupported(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let c = visitor(mut t, f, 0, ME)?
+    for block in [false, true] {
+        if block { assert t.answer(f, mut c, "begin")?.status == 'T' }
+        push_message(mut c.says, 'P', b"\0select 1\0\0")
+        push_message(mut c.says, 'E', b"\0\0\0\0")
+        c.says.push_bytes(b"S\0\0\0\x04")
+        c.waits = true
+        let x = t.answer(f, mut c, "")?
+        std.test.assert_eq("one error up to the Sync", x.codes == ["0A000"] && x.status == (if block { 'E' } else { 'I' }), true)
+    }
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+    push_message(mut c.says, 'Q', b"select \xff")
+    c.waits = true
+    assert t.answer(f, mut c, "")?.codes == ["22021"]
+    assert t.answer(f, mut c, "select 2")?.rows == ["2"]
+    push_message(mut c.says, 'y', b"what")
+    c.waits = true
+    let x = t.answer(f, mut c, "")?
+    assert x.codes == ["08P01"] && c.is_over
+    hang_up(c.fd)
+}
+
+/// Nothing that anyone sends stops the server or bothers others.
+priv fn garbage(f: Front, mut t: Town, seed: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let r = std.rand.seeded(seed)
+    let good = visitor(mut t, f, 0, ME)?
+    for _ in 0u64..12 {
+        let c = Client.new(dial() ?? -1, 0, ME)
+        if r.below(2) == 0 { c.says.clear() }
+        for _ in 0..r.below(6) {
+            let kinds: [u8] = b"QQQPBEDCSHXdcfpF?"
+            match r.below(3) {
+                0 => push_message(mut c.says, 'Q', ["begin; update t set b = 1", "select * from t", "", "commit", "\0\0"][r.below(5)])
+                1 => {
+                    let junk = Vec.filled<u8>(r.below(40), 0)
+                    for i in 0..junk.len() { junk[i] = if r.below(3) == 0 { 0 } else { r.below(256).to_u8() } }
+                    push_message(mut c.says, kinds[r.below(kinds.len())], junk)
+                }
+                _ => for _ in 0..r.below(20) { c.says.push_byte(r.below(256).to_u8()) }
+            }
+        }
+        while c.said < c.says.len() {
+            if !c.say(1 + r.below(300)) { break }
+            for _ in 0u64..4 { t.turn(f, mut r)? }
+        }
+        for _ in 0u64..60 { t.turn(f, mut r)? }
+        hang_up(c.fd)
+        let x = t.answer(f, mut good, "select count(*) from t")?
+        std.test.assert_eq("seed $seed", x.rows == ["$ROWS"], true)
+    }
+    hang_up(good.fd)
+}
+
+priv fn slow_client(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let (slow, quick) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    for i in 1u64..8 {
+        let x = t.answer(f, mut quick, "insert into t select a + ${ROWS << (i - 1)}, b, c from t")?
+        std.test.assert_eq("doubling $i: ${x.codes} ${x.tags}", x.tags.len(), 1)
+    }
+    let rows = ROWS << 7
+    let used = f.house.store.memory_used()
+    slow.ask("select a, c from t")
+    // It says that, but doesn't listen.
+    let r = std.rand.seeded(5)
+    assert slow.say(1000) && slow.said == slow.says.len()
+    for i in 0u64..40 {
+        for _ in 0u64..20 { t.turn(f, mut r)? }
+        assert t.answer(f, mut quick, "select b from t where a = $i")?.rows == ["$EACH"]
+    }
+    std.test.assert_eq("memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used() < used + 8 * server.CHUNK, true)
+    let x = t.answer(f, mut slow, "")?
+    std.test.assert_eq("${x.rows.len()} of $rows rows", x.rows.len() == rows && x.tags == ["SELECT $rows"], true)
+    hang_up(slow.fd)
+    hang_up(quick.fd)
+}
+
+/// A long statement doesn't keep others of the same loop waiting.
+priv fn turns(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let all: Vec<Client> = []
+    for _ in 0u64..4 { all.push(visitor(mut t, f, 0, ME)?) }
+    assert t.answer(f, mut all[0], "create table n (a int primary key); insert into n values (0)")?.codes.is_empty()
+    for i in 0u64..14 { assert t.answer(f, mut all[0], "insert into n select a + ${1u64 << i} from n")?.codes.is_empty() }
+    all[0].ask("select count(*) from n; update n set a = a where a >= 0")
+    let quick: u64 = 0
+    let r = std.rand.seeded(5)
+    while all[0].waits {
+        for i in 1u64..4 { if !all[i].waits { all[i].ask("select a from n where a = 77") ; quick += 1 } }
+        t.turn(f, mut r)?
+        for i in 0u64..4 { all[i].act(mut r) }
+    }
+    std.test.assert_eq("$quick quick ones meanwhile", quick > 60, true)
+    for c in all { hang_up(c.fd) }
+}
+
 test "clients on a bad network get right answers in order, and nobody waits for ever" (seed: u64) {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } {
-        with_town(seed, Odds { faults: std.sim.NetFaults { short_io: true, eagain_one_in: 4, max_jitter_ns: 50_000 }, cancels: false, leaves: false })?
+        with_town(seed, 100, .Random { odds: Odds { faults: std.sim.NetFaults { short_io: true, eagain_one_in: 4, max_jitter_ns: 50_000 }, cancels: false, leaves: false } })?
     }
 }
 
 test "cancelled statements and clients that leave undo their work and nobody else's" (seed: u64) {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } {
-        with_town(seed, Odds { faults: std.sim.NetFaults { short_io: true, eagain_one_in: 5, reset_one_in: 200, max_jitter_ns: 20_000 }, cancels: true, leaves: true })?
+        with_town(seed, 100, .Random { odds: Odds { faults: std.sim.NetFaults { short_io: true, eagain_one_in: 5, reset_one_in: 200, max_jitter_ns: 20_000 }, cancels: true, leaves: true } })?
     }
+}
+
+test "odd logins are refused with the right code, and one too many too" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 3, .Refusals)? }
+}
+
+test "a statement can be cancelled while it waits, and only with the right key" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Cancels)? }
+}
+
+test "messages that are wrong or not supported yet fail only what they belong to" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Unsupported)? }
+}
+
+test "a client that asks for much and listens slowly takes little memory and holds up nobody" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .SlowClient)? }
+}
+
+test "long statements and short ones take turns" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Turns)? }
+}
+
+test "garbage harms only whoever sends it" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(seed, 100, .Garbage { seed })? }
 }
