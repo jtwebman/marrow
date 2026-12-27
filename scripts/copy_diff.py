@@ -59,7 +59,7 @@ class Side:
             if kind in "EN":
                 fields = [x.decode("utf8", "replace") for x in body.split(b"\0") if x and x[:1] not in SKIPPED]
                 said.append(kind + " " + " | ".join(fields))
-            elif kind in "12nSTtI":
+            elif kind in "12nTtI":
                 pass
             else:
                 said.append(kind + " %r" % body)
@@ -93,7 +93,9 @@ def allowed(sql, a, b):
         return "equal but for the order of rows"
     for x in b:
         if x.startswith("E") and "not supported yet" in x:
-            return x.split("not supported yet: ")[1].split(" | ")[0]
+            return x.partition("not supported yet: ")[2].split(" | ")[0] or x[2:90]
+        if x.startswith("E C0A000") and "can't be" in x and x.split(" yet")[0] != x and sql.lower().startswith(("set ", "begin")):
+            return "a setting's value that's refused"
     ea, eb = ([x for x in side if x[0] == "E"] for side in (a, b))
     if not eb:
         return None
@@ -357,4 +359,5 @@ def main():
     sys.exit(1 if counts["DIFFERENT"] else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

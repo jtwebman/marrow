@@ -226,6 +226,12 @@ None right now.
 - do: `marrow serve app.db` on 127.0.0.1 only: startup, simple queries, errors, notices and cancel.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
 
+### S4-1f Memory of computed values
+- status: todo
+- deps: S4-3a, S3-4d
+- do: count what expressions make against the memory limit before it's made. Today they aren't counted, so one query with 300 columns of `''::char(10485760)`, or of a 10 MB parameter joined with `||`, takes gigabytes and ends the whole server. Also: a row of about 200 MB closes the connection without an error (40 MB is fine).
+- done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
+
 ### S4-3e `COPY` in the library
 - status: todo
 - deps: S4-3b
@@ -247,7 +253,7 @@ None right now.
 ### S4-1e Gaps in tables and the server
 - status: todo
 - deps: S4-2
-- do: stop cleanly on SIGTERM without FFI, or write down why Blood can't yet. Table and column numbers in `RowDescription`, which some drivers use. `54011` past 1,664 result columns. `23505` instead of `42710` when two transactions make a constraint of the same name. `fillfactor` is taken but does nothing: honour or refuse it. A budget for the catalog's caches, and `LOCK_COST` measured. Threads that change tables under the race detector. Answers of a pipeline sent together at `Sync` or `Flush`, if that measures faster.
+- do: stop cleanly on SIGTERM without FFI, or write down why Blood can't yet. Table and column numbers in `RowDescription`, which some drivers use. `54011` past 1,664 result columns. `23505` instead of `42710` when two transactions make a constraint of the same name. `fillfactor` is taken but does nothing: honour or refuse it. A failing constant such as `select 1/0` is told at `Parse`, where stock tells it at `Bind`. In a failed transaction, running a portal gives `55000` where stock gives `25P02`. `update t set a = default where a = 1 or a > a + 1 and a = 58` gave `22003` where stock updated nothing (seen once). A budget for the catalog's caches, and `LOCK_COST` measured. Threads that change tables under the race detector. Answers of a pipeline sent together at `Sync` or `Flush`, if that measures faster.
 - done when: each is done with a test, or refused with a clear error and listed in `docs/server.md`.
 
 ### S4-1b Many connections
