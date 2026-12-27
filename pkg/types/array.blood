@@ -1,0 +1,280 @@
+/// Arrays, held as their stored bytes, so that reading one from a row is a copy and an element is found directly.
+///
+/// The layout, lowest byte first: a byte with the number of dimensions, `HAS_NULLS` and `HAS_LOWS`; the length of each
+/// dimension in 4 bytes; with `HAS_LOWS`, where each starts counting; with `HAS_NULLS`, a bit for each element that's
+/// null; then the elements. Those of a type with a fixed size stand side by side, and a null is zeros. Others come
+/// after the place where each one ends, in 4 bytes.
+namespace types
+
+pub const MAX_DIMS: u64 = 6
+/// Postgres's limit, which its errors mention.
+pub const MAX_ITEMS: u64 = 134_217_727
+priv const MAX_ARRAY_BYTES: u64 = 0x3fff_ffff
+
+priv const HAS_NULLS: u8 = 8
+priv const HAS_LOWS: u8 = 16
+
+/// One dimension: how many there are, and the subscript of the first.
+@derive(Copy, Eq)
+pub struct Dim {
+    pub len: u32
+    pub low: i32
+}
+
+/// Always sound: made by `Items.finish`, or checked by `Array.from_stored`.
+pub struct Array {
+    /// `.Array(_)`, `.Int2vector` or `.Oidvector`.
+    priv of: Type
+    priv item: Type
+    priv bytes: Vec<u8>
+    priv count: u64
+    /// Where the null bits start, or the elements if none is null.
+    priv body: u64
+}
+
+pub fn Array.of(a: Array) -> Type { a.of }
+pub fn Array.item_type(a: Array) -> Type { a.item }
+pub fn Array.len(a: Array) -> u64 { a.count }
+pub fn Array.is_empty(a: Array) -> bool { a.count == 0 }
+/// How many bytes it takes when stored.
+pub fn Array.size(a: Array) -> u64 { a.bytes.len() }
+pub fn Array.dim_count(a: Array) -> u64 { (a.bytes[0] & 7).to_u64() }
+pub fn Array.has_nulls(a: Array) -> bool { a.bytes[0] & HAS_NULLS != 0 }
+
+pub fn Array.dim(a: Array, k: u64) -> Dim {
+    let n = a.dim_count()
+    let low: i32 = if a.bytes[0] & HAS_LOWS != 0 { std.bytes.load_i32_le(a.bytes, 1 + 4 * (n + k)) } else { 1 }
+    Dim { len: std.bytes.load_u32_le(a.bytes, 1 + 4 * k), low }
+}
+
+pub fn Array.dims(a: Array) -> Vec<Dim> {
+    let all: Vec<Dim> = []
+    for k in 0..a.dim_count() { all.push(a.dim(k)) }
+    all
+}
+
+pub fn Array.is_null(a: Array, i: u64) -> bool { a.has_nulls() && a.bytes[a.body + i / 8] & (1u8 << (i % 8).to_u8()) != 0 }
+
+priv fn Array.data(a: Array) -> u64 { a.body + if a.has_nulls() { (a.count + 7) / 8 } else { 0 } }
+
+/// Where the stored bytes of an element are.
+priv fn Array.span(a: Array, i: u64) -> (u64, u64) {
+    let data = a.data()
+    if a.item.fixed_size() is .Some(size) { return (data + i * size, data + (i + 1) * size) }
+    let texts = data + 4 * a.count
+    let from: u64 = if i == 0 { 0 } else { std.bytes.load_u32_le(a.bytes, data + 4 * (i - 1)).to_u64() }
+    (texts + from, texts + std.bytes.load_u32_le(a.bytes, data + 4 * i).to_u64())
+}
+
+/// An element by its place, counted from 0 through all dimensions, the last one fastest.
+pub fn Array.get(a: Array, i: u64) -> Value {
+    if a.is_null(i) { return .Null }
+    let (from, to) = a.span(i)
+    let found = try Value.from_stored(a.item, a.bytes[from..to])
+    assert found.is_ok()
+    found.ok() ?? .Null
+}
+
+pub fn Array.push_stored(a: Array, mut out: Vec<u8>) { out.push_bytes(a.bytes) }
+
+pub fn Array.empty(of: Type) -> Array {
+    let dims: Vec<Dim> = if of is .Int2vector | .Oidvector { [Dim { len: 0, low: 0 }] } else { [] }
+    Items.new(of).finish(dims)
+}
+
+/// Checks everything, because the bytes come from a disk.
+pub fn Array.from_stored(of: Type, bytes: [u8]) -> Array fails { Error } {
+    let .Some(item) = of.element() else { fail .Damaged { of } }
+    if bytes.len() == 0 { fail .Damaged { of } }
+    let head = bytes[0]
+    let n = (head & 7).to_u64()
+    let body = 1 + 4 * n * if head & HAS_LOWS != 0 { 2 } else { 1 }
+    if head >= 2 * HAS_LOWS || n > MAX_DIMS || bytes.len() < body { fail .Damaged { of } }
+    let a = Array { of, item, bytes: bytes.to_vec(), count: 0, body }
+    let count: u64 = if n == 0 { 0 } else { 1 }
+    for k in 0..n {
+        let d = a.dim(k)
+        count = count * d.len.to_u64()
+        if count > MAX_ITEMS || d.low.to_i64() + d.len.to_i64() > std.i32.MAX.to_i64() { fail .Damaged { of } }
+    }
+    if count == 0 && n != 0 && !(of is .Int2vector | .Oidvector) { fail .Damaged { of } }
+    a.count = count
+    a.check_items() catch { _ => fail .Damaged { of } }
+    a
+}
+
+priv fn Array.check_items(a: Array) fails { Error } {
+    let bad: Error = .Damaged { of: a.of }
+    let len = a.bytes.len()
+    let data = a.data()
+    if data > len { fail bad }
+    if a.has_nulls() && a.count % 8 != 0 && a.bytes[data - 1] >> (a.count % 8).to_u8() != 0 { fail bad }
+    if a.item.fixed_size() is .Some(size) {
+        if len - data != a.count * size { fail bad }
+        // Any bytes will do for the others.
+        if !(a.item is .Bool | .Timestamp | .Timestamptz) && !a.has_nulls() { return }
+    } else {
+        if len - data < 4 * a.count { fail bad }
+        let texts = len - data - 4 * a.count
+        let from: u64 = 0
+        for i in 0..a.count {
+            let to = std.bytes.load_u32_le(a.bytes, data + 4 * i).to_u64()
+            if to < from || to > texts { fail bad }
+            from = to
+        }
+        if from != texts { fail bad }
+    }
+    for i in 0..a.count {
+        let (from, to) = a.span(i)
+        if a.is_null(i) {
+            for k in from..to { if a.bytes[k] != 0 || a.item.fixed_size() is .None { fail .Damaged { of: a.of } } }
+        } else {
+            Value.from_stored(a.item, a.bytes[from..to])?
+        }
+    }
+}
+
+// ---- making one ----
+
+/// The elements of an array that's being made.
+pub struct Items {
+    priv of: Type
+    priv item: Type
+    priv size: u64
+    priv count: u64
+    priv nulls: Vec<u8>
+    priv any_null: bool
+    priv ends: Vec<u8>
+    priv data: Vec<u8>
+}
+
+/// `of` is the array's own type. It must be one.
+pub fn Items.new(of: Type) -> Items {
+    let item = of.element() ?? .Text
+    Items { of, item, size: item.fixed_size() ?? 0, count: 0, nulls: [], any_null: false, ends: [], data: [] }
+}
+
+pub fn Items.len(m: Items) -> u64 { m.count }
+
+/// Roughly how many bytes of memory it takes.
+pub fn Items.weight(m: Items) -> u64 { 160 + m.nulls.len() + m.ends.len() + m.data.len() }
+
+/// Adds a value of the element type, or a null.
+pub fn Items.push(mut m: Items, v: Value) fails { Error } {
+    m.mark(v.is_null())?
+    if v.is_null() { for _ in 0..m.size { m.data.push_byte(0) } } else { v.push_stored(mut m.data) }
+    m.end()?
+}
+
+/// Adds an element of another array of the same element type.
+pub fn Items.push_from(mut m: Items, a: Array, i: u64) fails { Error } {
+    m.mark(a.is_null(i))?
+    let (from, to) = a.span(i)
+    m.data.push_bytes(a.bytes[from..to])
+    m.end()?
+}
+
+priv fn Items.mark(mut m: Items, null: bool) fails { Error } {
+    if m.count >= MAX_ITEMS { fail too_many() }
+    if m.count % 8 == 0 { m.nulls.push_byte(0) }
+    if null {
+        let last = m.nulls.len() - 1
+        m.nulls[last] = m.nulls[last] | (1u8 << (m.count % 8).to_u8())
+        m.any_null = true
+    }
+    m.count += 1
+}
+
+priv fn Items.end(mut m: Items) fails { Error } {
+    if m.size == 0 { m.ends.push_u32_le(m.data.len().to_u32()) }
+    if m.data.len() + m.ends.len() > MAX_ARRAY_BYTES {
+        fail .Array { code: "54000", message: "array size exceeds the maximum allowed ($MAX_ARRAY_BYTES)", detail: "" }
+    }
+}
+
+/// The array, in one dimension that counts from 1, or empty.
+pub fn Items.finish_plain(move m: Items) -> Array {
+    let len = m.count.to_u32()
+    let dims: Vec<Dim> = if len == 0 { [] } else { [Dim { len, low: 1 }] }
+    m.finish(dims)
+}
+
+/// The array. The dimensions must have passed `count_of`, and hold as many elements as were added.
+pub fn Items.finish(move m: Items, dims: [Dim]) -> Array {
+    let n = dims.len()
+    let lows = false
+    let count: u64 = if n == 0 { 0 } else { 1 }
+    for d in dims {
+        lows = lows || d.low != 1
+        count = count * d.len.to_u64()
+    }
+    assert count == m.count
+    let out: Vec<u8> = Vec.with_capacity(1 + 8 * n + m.nulls.len() + m.ends.len() + m.data.len())
+    out.push_byte(n.to_u8() | (if m.any_null { HAS_NULLS } else { 0 }) | if lows { HAS_LOWS } else { 0 })
+    for d in dims { out.push_u32_le(d.len) }
+    if lows { for d in dims { out.push_u32_le(d.low.to_u32()) } }
+    let body = out.len()
+    if m.any_null { out.push_bytes(m.nulls) }
+    out.push_bytes(m.ends)
+    out.push_bytes(m.data)
+    Array { of: m.of, item: m.item, bytes: out, count, body }
+}
+
+priv fn too_many() -> Error { .Array { code: "54000", message: "array size exceeds the maximum allowed ($MAX_ITEMS)", detail: "" } }
+
+pub fn too_many_dims() -> Error { .Array { code: "54000", message: "number of array dimensions exceeds the maximum allowed ($MAX_DIMS)", detail: "" } }
+
+/// How many elements the dimensions hold, if an array can have them.
+pub fn count_of(dims: [Dim]) -> u64 fails { Error } {
+    if dims.len() == 0 { return 0 }
+    let count: u64 = 1
+    for d in dims {
+        count = count * d.len.to_u64()
+        if count > MAX_ITEMS { fail too_many() }
+    }
+    for d in dims {
+        if d.low.to_i64() + d.len.to_i64() > std.i32.MAX.to_i64() {
+            fail .Array { code: "54000", message: "array lower bound is too large: ${d.low}", detail: "" }
+        }
+    }
+    count
+}
+
+// ---- comparing ----
+
+/// Element by element, a null after everything else, then the shorter first, then by the dimensions.
+pub fn Array.compare(a: Array, b: Array) -> std.Ordering fails { Error } {
+    if a.of is .Oidvector && a.count != b.count { return a.count.cmp(b.count) }
+    for i in 0..std.num.min(a.count, b.count) {
+        let c = a.get(i).compare_sorted(b.get(i), ASC)?
+        if !(c is .Equal) { return c }
+    }
+    if a.count != b.count { return a.count.cmp(b.count) }
+    let n = a.dim_count()
+    if n != b.dim_count() { return n.cmp(b.dim_count()) }
+    for k in 0..n { if a.dim(k).len != b.dim(k).len { return a.dim(k).len.cmp(b.dim(k).len) } }
+    for k in 0..n { if a.dim(k).low != b.dim(k).low { return a.dim(k).low.cmp(b.dim(k).low) } }
+    .Equal
+}
+
+impl std.Eq for Array {
+    fn eq(a: Array, b: Array) -> bool {
+        if a.count != b.count || a.dims() != b.dims() { return false }
+        for i in 0..a.count { if a.get(i) != b.get(i) { return false } }
+        true
+    }
+}
+
+// ---- casts ----
+
+/// Every element cast, in the same dimensions.
+priv fn cast_array(a: Array, to: Type, typmod: i32, explicit: bool, env: Env) -> Array fails { Error } {
+    let .Some(item) = to.element() else { fail .NoCast { from_type: a.of, to } }
+    let items = Items.new(to)
+    for i in 0..a.count {
+        if item == a.item && typmod == NO_TYPMOD { items.push_from(a, i)? } else { items.push(a.get(i).cast(item, typmod, explicit, env)?)? }
+    }
+    // An empty vector still has a dimension, and an empty array has none.
+    if a.count == 0 { return Array.empty(to) }
+    items.finish(a.dims())
+}

@@ -324,12 +324,26 @@ None right now.
 - do: `to_char`, `to_number`, `to_timestamp` and `to_date` with every pattern in the manual (9.8). `extract`, `date_part` and `date_trunc` come here too.
 - done when: random patterns and values match stock, and the pattern reader has a fuzz test.
 
+### S6-10a Time zones by name
+- status: todo
+- deps: S4-3h
+- note: found when looking for quiet simplifications (2026-12-27): `America/New_York` is refused with `0A000`, though it's what most programs set. Only UTC, fixed offsets and POSIX rules work.
+- do: the IANA time zone database (public domain) built in, small enough for a phone or a browser, with a script that renews it. `SET TimeZone`, `AT TIME ZONE`, zones and old abbreviations in literals, and years before and after the tables. No reading of the system's own files, so that the answer never depends on the computer. A column default or check that was written with a zone keeps meaning what it did when the tables are renewed, or says in the docs why it can't.
+- done when: random times in every zone, around every change of its offset, are the same as in stock with the same version of the tables.
+
 ### S4-3g Arrays
 - status: todo
 - deps: S4-3h
 - note: planned layout: a value holds its stored bytes (dimensions, which are null, then the elements), so reading one from a row is a copy, and an element is found without reading the others. Stock's answers to 240 questions were collected first; the rules that surprise most are in the comparisons.
 - do: arrays of every type we have, several dimensions, subscripts and slices, `ANY` and `ALL`, `array_agg`, `unnest` and the usual functions; also `int2vector` and `oidvector`.
 - done when: the same comparisons cover them, and their readers have fuzz tests.
+
+### S6-8c Text in the order of a language
+- status: todo
+- deps: S4-3h
+- note: the user's call (2026-12-27): sorting by bytes is a bad default, because it puts `Äpfel` after `Zebra`. The next helper that's free does this, before S2-8c. Columns already keep the name of their collation, and names of other orders are refused. Blood has no tables for this.
+- do: Unicode's root order as the default of every new database, built in, with the version of its tables kept in the file, so that no update of a system or of Marrow changes an index without anyone knowing. Databases made before keep sorting by bytes. Then the languages that differ from it (`de-x-icu`, `sv-x-icu` and so on), a default for a whole database that's chosen when it's made, and `COLLATE` in queries, columns and indexes, `"C"` among them, with Postgres's rules for which one counts and its errors. `name` columns stay with `"C"`. Two texts are equal only if their bytes are. Say in the docs how much bigger and slower such an index is.
+- done when: Unicode's own conformance tests pass, random texts in many scripts sort as in stock with ICU, keys sort as comparing does, equal but different texts stay different, and the scripts that compare with stock start it with the same order.
 
 ### S4-3c The first system tables
 - status: todo
@@ -535,12 +549,12 @@ Not planned until someone needs it: functions and triggers in PL/pgSQL (`plan.md
 
 After step 6. No benchmarks and no connection tests before it.
 
-### S2-8c Small databases that start small
+### S2-8c Small databases that start small, and a warning before the disk is full
 - status: todo
 - deps: S2-8b
-- note: the disk reserve made a new, empty database 9 MB (11 after its first change); it was 1.
-- do: log regions, history blocks and slots that start small and grow with the database, so that the reserve is in proportion to what a change in a database of that size can need. The promises on a full disk (R16, R32 to R36) stay as they are.
-- done when: a new database with one small table takes about 1 MB, and all tests of a full disk pass from that size up.
+- note: the disk reserve made a new, empty database 9 MB (11 after its first change); it was 1. The user asked for a much smaller start, a setting and a warning (2026-12-27): the next helper that's free does it.
+- do: log regions, history blocks and slots that start small and grow with the database, so that what's set aside is in proportion to what one change can need there. How much, and whether at all, belongs to the kind of storage and not to the engine (the user's point, 2026-12-27): nothing for a database in memory (S6-18b), little or nothing in a browser, where zeros would use up the site's quota. A setting for how much is set aside, down to nothing. With nothing, a full disk may stop all changes until there's room, but still loses nothing. At most once a minute, after a write, look at how much disk is free, and warn in the log while there's still time. Blood can't ask for free disk space, so add that in our fork first (S0-B).
+- done when: a new database with one small table takes about 1 MB, all tests of a full disk pass from that size up and with every setting, a database in memory writes no zeros ahead, and the warning comes before the first refused change.
 
 ### S2-9b Backups that get along
 - status: todo

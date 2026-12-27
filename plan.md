@@ -17,8 +17,21 @@
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
 - **One file is one database,** named like the file. A client that names no database asks for one named after its user, and is let in too, so that `psql` works without options. Any other name is refused, so nobody ends up in the wrong database.
 - **Safe defaults:** listens only on this computer until password login works. TLS goes in front, because Blood's own is unaudited.
-- **Text sorts by its bytes and knows every letter** (decided 2026-12-27): the same as Postgres's built-in `C.UTF-8` locale, so `lower('É')` is `é` and `ILIKE` finds it, and an order never changes with the operating system. Blood's Unicode is 18 and Postgres 19's is 17, which only differ in letters that are new.
+- **Text sorts as people expect** (the user's call, 2026-12-27): Unicode's own order by default, languages that differ from it on top, and `COLLATE "C"` for whoever wants bytes. It's built in, so an order never changes with the operating system. Until S6-8c is done, text sorts by its bytes.
+- **Changing case knows every letter** (decided 2026-12-27), as Postgres's built-in `C.UTF-8` does: `lower('É')` is `é` and `ILIKE` finds it. Blood's Unicode is 18 and Postgres 19's is 17, which only differ in letters that are new.
 - **Big sorts may use 10 GB of temporary files** (`temp_mb`, decided 2026-12-27). Postgres has no limit, but one bad query that fills the disk would stop everyone's commits.
+
+## Decided without asking
+The user wants to hear of each of these when it's made, and can change any of them.
+- **A running backup is cancelled** when the disk is full and a change needs the room it holds.
+- **Sorts may take 10 GB of temporary files,** then the query fails.
+- **Defaults:** 8 KB pages, 256 MB of memory, 10,000 connections, 4 event loops.
+- **A backup shows the moment it started.**
+- **`VACUUM` does nothing and `VACUUM FULL` is refused.**
+- **One file is one database,** and other names are refused.
+- **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.
+- **The library starts no threads.**
+- **How much disk is set aside** grows with the database, and belongs to the kind of storage. The user asked for a small start.
 
 ## Where it runs
 - **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.
