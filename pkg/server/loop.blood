@@ -19,6 +19,8 @@ pub trait Engine<W: ?Discard> {
     fn next_due(e: Self) -> Option<u64>
     /// One whose time is up at `now`, once for each. It gets a turn.
     fn overdue(mut e: Self, w: W, now: u64) -> Option<Due>
+    /// The server stops, so this one must close as soon as it can. It gets a turn.
+    fn stopping(mut e: Self, w: W, id: ConnId)
     /// Buffers grow by this much. False if there's no memory for it, and then the connection is closed.
     fn may_hold(mut e: Self, w: W, bytes: u64) -> bool
     fn let_go(mut e: Self, w: W, bytes: u64)
@@ -63,6 +65,8 @@ priv struct Conn {
     /// The answer isn't gone yet, so nothing new is started.
     priv is_blocked: bool
     priv is_closing: bool
+    /// The engine knows that the server stops.
+    priv knows: bool
     /// It's in the list of those that want another turn.
     priv is_queued: bool
     /// Its input is full, so the poller doesn't watch for more.
@@ -95,6 +99,8 @@ pub struct Loop {
     priv gone: u64
     /// Whether there may be mail from before anyone could wake it.
     priv is_new: bool
+    /// When it closes whoever is left, once the server stops.
+    priv ends: Option<u64>
     priv again: Vec<ConnId>
     priv ready: Vec<std.sys.PollEvent>
     priv input: std.bytes.Bytes
@@ -107,7 +113,7 @@ pub fn Loop.new(posts: Posts, me: u64, listener: Option<i32>) -> Loop needs { st
     if listener is .Some(fd) { std.sys.Poll.register(mut poll, fd, token(LISTENER), reading())? }
     posts.listen(me, std.sys.Poller.waker(mut poll, token(MAIL))?)
     Loop {
-        me, poll, listener, is_full: false, conns: [], free: [], open: 0, gone: 0, is_new: true, again: []
+        me, poll, listener, is_full: false, conns: [], free: [], open: 0, gone: 0, is_new: true, ends: .None, again: []
         ready: Vec.with_capacity<std.sys.PollEvent>(std.sys.Poll.batch_capacity())
         input: std.bytes.Bytes.with_capacity(CHUNK), out: std.bytes.Bytes.with_capacity(CHUNK)
     }
@@ -123,10 +129,13 @@ pub fn Loop.run<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut 
     while l.turn(w, posts, mut e, .None)? {}
 }
 
-/// Waits for events, for at most `wait` nanoseconds, and handles them. False once the server stops; then all of its
-/// connections are closed.
+/// How long connections have to finish what can't be interrupted when the server stops.
+priv const LAST_WAIT: u64 = 3_000_000_000
+
+/// Waits for events, for at most `wait` nanoseconds, and handles them. False once the server has stopped; then all of
+/// its connections are closed.
 pub fn Loop.turn<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut e: E, wait: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let most: Option<u64> = if l.again.len() > 0 || l.is_new { .Some(0) } else { sooner(if l.is_full { .Some(FULL_WAIT) } else { wait }, e.next_due(), std.sys.Clock.now()) }
+    let most: Option<u64> = if l.again.len() > 0 || l.is_new { .Some(0) } else { sooner(sooner(if l.is_full { .Some(FULL_WAIT) } else { wait }, e.next_due(), std.sys.Clock.now()), l.ends, std.sys.Clock.now()) }
     l.is_new = false
     let ready = std.mem.take(mut l.ready)
     let _ = std.sys.Poll.wait(mut l.poll, mut ready, most)?
@@ -140,6 +149,7 @@ pub fn Loop.turn<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut
     let mail = posts.collect(l.me)
     for m in mail.items { l.on_mail(w, mut e, m) }
     l.on_time(w, mut e)
+    if mail.stop { l.wind_up(w, mut e) }
     let again = std.mem.take(mut l.again)
     for id in again {
         if l.has(id) {
@@ -147,10 +157,29 @@ pub fn Loop.turn<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut
             l.serve(w, mut e, id)
         }
     }
-    if mail.stop { l.close_all(w, mut e) }
+    let is_over = l.ends is .Some(at) && (l.open == 0 || std.sys.Clock.now() >= at)
+    if is_over { l.close_all(w, mut e) }
     posts.left(l.me, l.gone)
     l.gone = 0
-    !mail.stop
+    !is_over
+}
+
+/// Takes nobody new and has the others close.
+priv fn Loop.wind_up<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if l.ends is .None { l.ends = .Some(std.sys.Clock.now() + LAST_WAIT) }
+    if std.mem.take(mut l.listener) is .Some(fd) { std.sys.Poll.deregister(mut l.poll, fd) ?? () }
+    for at in 0..l.conns.len() {
+        if !l.conns[at].is_open || l.conns[at].knows { continue }
+        let id = ConnId { at: at.to_u32(), turn: l.conns[at].turn }
+        // Whoever doesn't read isn't waited for.
+        if l.conns[at].is_blocked {
+            l.drop_conn(w, mut e, id)
+            continue
+        }
+        l.conns[at].knows = true
+        e.stopping(w, id)
+        l.rouse(w, mut e, id)
+    }
 }
 
 /// How long to wait: until `due`, but no longer than `wait`.
@@ -253,7 +282,7 @@ priv fn Loop.adopt<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, fd: i
 
 priv fn Conn.new() -> Conn {
     Conn {
-        fd: -1, turn: 0, is_open: false, is_parked: false, is_blocked: false, is_closing: false, is_queued: false, is_deaf: false
+        fd: -1, turn: 0, is_open: false, is_parked: false, is_blocked: false, is_closing: false, knows: false, is_queued: false, is_deaf: false
         need: 0, inbox: [], outbox: []
     }
 }
