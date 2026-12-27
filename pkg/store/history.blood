@@ -68,6 +68,8 @@ priv struct BlockInfo {
     priv open: u64
     /// Where the log records the end of the last one that finished.
     priv last_end: u64
+    /// The same, but only of those that committed.
+    priv last_commit: u64
     /// Its lane has moved on to another.
     priv full: bool
     /// How long it is on disk, once it's no longer in memory.
@@ -211,7 +213,7 @@ priv fn History.hand_out(h: History, mut l: BlockList, may_use_last: bool) -> Op
     if taken.is_none() && may_use_last { taken = (try l.last.pop()).ok() }
     let .Some(block) = taken else { return .None }
     let .Ok(slot) = try l.free.pop() else { return .None }
-    l.there.insert(block, BlockInfo { slot: .Some(slot), open: 0, last_end: 0, full: false, len: 0 })
+    l.there.insert(block, BlockInfo { slot: .Some(slot), open: 0, last_end: 0, last_commit: 0, full: false, len: 0 })
     if l.files.lookup(block / FILE_BLOCKS) is .Some(f) { l.files.insert(block / FILE_BLOCKS, OnDisk { used: f.used + 1, ready: f.ready - 1, ..f }) }
     h.slots[slot].with { mut b =>
         b.id = block
@@ -222,10 +224,13 @@ priv fn History.hand_out(h: History, mut l: BlockList, may_use_last: bool) -> Op
 }
 
 /// A transaction has finished with these blocks. `end` is the LSN of the record that says so, and it's already safe.
-pub fn History.leave(h: History, blocks: [u64], end: u64) {
+pub fn History.leave(h: History, blocks: [u64], end: u64, committed: bool) {
     h.list.with { mut l =>
         for block in blocks {
-            if l.there.lookup(block) is .Some(k) { l.there.insert(block, BlockInfo { open: k.open - 1, last_end: std.num.max(k.last_end, end), ..k }) }
+            if l.there.lookup(block) is .Some(k) {
+                let last_commit = if committed { std.num.max(k.last_commit, end) } else { k.last_commit }
+                l.there.insert(block, BlockInfo { open: k.open - 1, last_end: std.num.max(k.last_end, end), last_commit, ..k })
+            }
         }
     }
 }
@@ -525,9 +530,10 @@ pub fn History.close_idle(h: History) {
 
 // ---- cleaning up ----
 
-/// Drops every block that no transaction and no snapshot from `oldest` on needs, and lets go of files with none left
-/// (R13). `oldest` is at most how far the log is flushed.
-pub fn History.drop_before(h: History, oldest: u64) needs { std.sys.Fs } {
+priv fn BlockInfo.is_over(k: BlockInfo, u: Unread) -> bool { k.open == 0 && k.last_commit < u.at && k.last_end < u.taken }
+
+/// Drops every block that no transaction and no snapshot needs, and lets go of files with none left (R13).
+pub fn History.drop_unread(h: History, oldest: Unread) needs { std.sys.Fs } {
     // A block being written out must keep its file.
     h.gate.acquire(1)
     defer h.gate.release(1)
@@ -536,21 +542,21 @@ pub fn History.drop_before(h: History, oldest: u64) needs { std.sys.Fs } {
     for s in h.list.with({ mut l => h.drop_blocks(mut l, oldest) }) { h.recycle(s) }
 }
 
-/// Whether a block is only there for snapshots like the one at `oldest`.
-pub fn History.is_kept_by(h: History, oldest: u64) -> bool {
+/// Whether a block is only there for a snapshot.
+pub fn History.is_kept_by(h: History, oldest: Unread) -> bool {
     h.list.with { mut l =>
         let found = false
-        l.there.for_each { _, k => if k.full && k.open == 0 && k.last_end >= oldest { found = true } }
+        l.there.for_each { _, k => if k.full && k.open == 0 && !k.is_over(oldest) { found = true } }
         found
     }
 }
 
 /// If nothing in a file is needed any more but blocks that workers could still add to, and they're less than half of it,
 /// those are closed too. Otherwise the next change there would keep all of the file.
-priv fn close_ends(mut l: BlockList, oldest: u64) -> bool {
+priv fn close_ends(mut l: BlockList, oldest: Unread) -> bool {
     let idle: Map<u64, u64> = Map.new<u64, u64>()
     for lane in l.lanes {
-        if l.there.lookup(lane.block) is .Some(k) && k.open == 0 && k.last_end > 0 && k.last_end < oldest {
+        if l.there.lookup(lane.block) is .Some(k) && k.last_end > 0 && k.is_over(oldest) {
             let file = lane.block / FILE_BLOCKS
             idle.insert(file, (idle.lookup(file) ?? 0) + 1)
         }
@@ -571,15 +577,15 @@ priv fn close_ends(mut l: BlockList, oldest: u64) -> bool {
 }
 
 /// Returns the files that are no longer needed.
-priv fn History.drop_blocks(h: History, mut l: BlockList, oldest: u64) -> Vec<Spare> {
+priv fn History.drop_blocks(h: History, mut l: BlockList, oldest: Unread) -> Vec<Spare> {
     // Nobody leaves the last lane, so this is when its block can go.
     let last = l.lanes.len() - 1
-    if l.there.lookup(l.lanes[last].block) is .Some(k) && k.open == 0 && k.last_end > 0 && k.last_end < oldest {
+    if l.there.lookup(l.lanes[last].block) is .Some(k) && k.last_end > 0 && k.is_over(oldest) {
         close_block(mut l, l.lanes[last].block)
         l.lanes[last].block = NO_BLOCK
     }
     let gone: Vec<u64> = []
-    l.there.for_each { block, k => if k.full && k.open == 0 && k.last_end < oldest { gone.push(block) } }
+    l.there.for_each { block, k => if k.full && k.is_over(oldest) { gone.push(block) } }
     let files = std.mem.take(mut l.leftover)
     for block in gone {
         if l.there.remove(block) is .Some(k) && k.slot is .Some(slot) {
