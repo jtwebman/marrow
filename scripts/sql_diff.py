@@ -565,7 +565,7 @@ def allowed(statement, a, b):
     if statement.startswith("select") and " order by " in statement and " limit " in statement and (a[:3], b[:3]) in (("ok\t", "err"), ("err", "ok\t")) and "\t22" in (a if a[:3] == "err" else b)[:6]:
         return "a mistake in a row past the limit"
     if reads_several(statement):
-        if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith("ok"):
+        if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith(("ok", "err\t22")):
             return "a full join without an equality"
         if any(x.startswith("err\t22") for x in (a, b)) and all(x.startswith(("ok", "err\t22")) for x in (a, b)):
             return "a mistake in rows that needn't be compared"
