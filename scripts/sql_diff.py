@@ -10,6 +10,7 @@ import sys
 import time
 from collections import Counter
 
+import join_scripts
 import types_diff
 from types_diff import read, write
 
@@ -368,7 +369,8 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    return CHOSEN + RETURNING + CROWDS + [crowd_script(r) if r.random() < 0.4 else random_script(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3
+    return CHOSEN + RETURNING + join_scripts.CHOSEN + CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -534,6 +536,11 @@ def goes_by_order(statement, a, b):
     return "23505" in codes or (len(codes) == 2 or both) and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"}
 
 
+def reads_several(statement):
+    """Whether it joins tables, which each may do in another order."""
+    return bool(re.search(r"\bjoin\b|\b(from|using) [^()]*,", statement))
+
+
 def allowed(statement, a, b):
     """Why a difference is all right, if it is (docs/queries.md)."""
     if b.startswith("err\t0A000\tnot supported yet"):
@@ -550,6 +557,11 @@ def allowed(statement, a, b):
         return "waits before it's refused"
     if statement.startswith("select") and " order by " in statement and " limit " in statement and (a[:3], b[:3]) in (("ok\t", "err"), ("err", "ok\t")) and "\t22" in (a if a[:3] == "err" else b)[:6]:
         return "a mistake in a row past the limit"
+    if reads_several(statement):
+        if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith("ok"):
+            return "a full join without an equality"
+        if any(x.startswith("err\t22") for x in (a, b)) and all(x.startswith(("ok", "err\t22")) for x in (a, b)):
+            return "a mistake in rows that needn't be compared"
     won = [sorted(re.findall(r"\t@\d\t(ok|err\t\d+)", x)) for x in (a, b)]
     own = [re.split(r"\t@\d\t", x)[0] for x in (a, b)]
     if own[0] == own[1] and max(len(won[0]), len(won[1])) > 1:
@@ -602,7 +614,8 @@ def main():
         reason = allowed(statement, a, b)
         if reason:
             skipped[reason] += 1
-            skip = not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script)
+            reads = statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script)
+            skip = not reads and (not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script))
             continue
         skip = True
         wrong += 1
