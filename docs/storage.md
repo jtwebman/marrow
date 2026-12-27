@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R38** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R39** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -77,7 +77,7 @@ Every start is the same, crash or not:
 4. **R9. Tell a torn end from damage.** Batches and epoch starts say how much was already flushed. If any of them proves more than we can read, confirmed data is damaged: refuse to open and say so, and never quietly cut the log short. The limit: if the very last batch is damaged and nothing later vouches for it, it looks the same as a torn write.
 5. **R10. Don't trust the log's end until it's really on disk.** After a killed process, or a failed flush, we may be reading the system's memory, not the disk. Only ordinary batches prove what was flushed, because they're written only once an opening has fully finished. An epoch start doesn't: it may itself be only in memory. Every batch past the proven point is copied, never rewritten where it is.
 6. **R11. Start a new epoch, in two flushes.** Write the copies in a new region and flush. Then write the epoch start, which says which LSN it continues from and where the copies end, and flush again before accepting work. With one flush for both, a power cut could keep the start and lose the copies. Leftover batches from before have an old epoch, so they can never join the log later. That includes leftovers of an opening that was itself cut short: the next one may not see it and pick the same count, but its random bits differ. The checkpoint header names its epoch, so an old epoch start can be reused with the rest of the log before `B`.
-7. Replay. Old versions that replay makes again keep the same place (R22). Then undo every transaction with no commit or finished rollback, using its history, and finish the cleaning of those that committed. **R36. This isn't logged as far back as replay went, and is safe with the checkpoint after it.** If it's cut short, the next opening replays the same log and does it again, so opening needs no room for more log on a full disk. What a transaction did before the checkpoint is undone after that new one, and logged, so another crash partway carries on where it stopped. **R20. An undo record holds the restored row itself,** because its history may be gone by the time it's replayed.
+7. Replay. Old versions that replay makes again keep the same place (R22). Then undo every transaction with no commit or finished rollback, using its history, and finish the cleaning of those that committed. **R36. This isn't logged as far back as replay went, and is safe with the checkpoint after it.** If it's cut short, the next opening replays the same log and does it again, so opening needs no room for more log on a full disk. What a transaction did before the checkpoint is undone after that new one, and logged, so another crash partway carries on where it stopped. **R20. An undo record holds the restored row itself,** because its history may be gone by the time it's replayed. **R37. Replay never needs an old version that it didn't make again itself, unless the transaction is unfinished at the end of the log.** The checkpoint may have saved one page before a transaction's change and the next after it, so replay makes only some of its old versions again. Those it doesn't are on disk only if the transaction was unfinished when that checkpoint was written (R4). So replay notes where there's a gap between two it made, and doesn't look the missing ones up to find its way.
 
 **R12. A missing or foreign log is an error,** and so is a missing history file that undo needs. Copying `app.db` without its log would silently lose commits, so opening fails with a clear message. A separate salvage command can open what's there.
 
@@ -118,8 +118,8 @@ A **write** to the data file or history that fails because the disk is full stop
 Rows change in place, so an index can't point at one version of a row. It doesn't have to: **an index is a tree with versions of its own, read with the same snapshot as its table.**
 
 - **An entry is a row** in the index's tree. It has the indexed values, and the key of the table's row. Changing an indexed value deletes one entry and inserts another, in the transaction that changes the row. The old entry stays as a deleted row's marker for as long as some snapshot can see it, like any other deleted row, and goes the same way.
-- **R37. Whoever finds an entry must read its row with the same snapshot and transaction.** Every change brings the index in step before the statement ends, so at each commit the index equals its table. What a snapshot shows is the state after some commits, so an entry it shows leads to a row it shows, with the values the entry has. An old snapshot sees the old entry, and through history the old row. If there's no row, the file is damaged (`XX001`).
-- **R38. A new index is used only by snapshots that are newer than it.** The table is held from before the first row is read until the commit, so at that commit the index equals the table. An older snapshot doesn't find the index in the catalog. The one exception is a repeatable read transaction that makes an index itself: its snapshot is older than the entries, so it keeps the index up to date but doesn't read by it.
+- **R38. Whoever finds an entry must read its row with the same snapshot and transaction.** Every change brings the index in step before the statement ends, so at each commit the index equals its table. What a snapshot shows is the state after some commits, so an entry it shows leads to a row it shows, with the values the entry has. An old snapshot sees the old entry, and through history the old row. If there's no row, the file is damaged (`XX001`).
+- **R39. A new index is used only by snapshots that are newer than it.** The table is held from before the first row is read until the commit, so at that commit the index equals the table. An older snapshot doesn't find the index in the catalog. The one exception is a repeatable read transaction that makes an index itself: its snapshot is older than the entries, so it keeps the index up to date but doesn't read by it.
 - **The condition still runs for each row.** The index only says where to look, so it may leave too much to read, never too little.
 
 ### What a change does
@@ -293,7 +293,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 
 | Promise in `plan.md` | Kept by |
 |---|---|
-| All or nothing, even across a power cut | R4, R17, R20, recovery's undo, one commit record |
+| All or nothing, even across a power cut | R4, R17, R20, R37, recovery's undo, one commit record |
 | Creating and changing tables too | The catalog is ordinary rows, and whole trees are made and dropped with the transaction (R29 to R31) |
 | A commit that breaks a rule changes nothing | Checked before the commit record; rollback uses history |
 | Read committed and repeatable read | Snapshots, history, R3, R13, R14 |
