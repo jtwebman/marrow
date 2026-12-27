@@ -230,8 +230,8 @@ priv fn look_at_count(s: Store, mut pw: PageWriter) -> u64 needs { std.sys.Fs } 
 }
 
 /// A new store with one tree, in the state that a test starts from.
-priv fn with_tree() -> OpenStore needs { std.sys.Fs } fails { Error, Stop } {
-    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, 2 * MIN_FRAMES, 7)?
+priv fn with_tree(frames: u64) -> OpenStore needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, frames, 7)?
     errdefer s.close()
     let _ = s.create_tree(7)?
     save(s, mut pw)?
@@ -257,7 +257,7 @@ test "on a full disk all rows can be deleted one by one, with restarts, and that
     provide { faultdisk.Disk, std.sys.SimFs } {
         let keys: u64 = 0
         {
-            let OpenStore { store: s, writer: pw } = with_tree()?
+            let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
             defer s.close()
             faultdisk.Control.fill(2000)
             let h = Hands.new(move pw)
@@ -295,7 +295,7 @@ test "on a full disk all rows can be deleted one by one, with restarts, and that
 test "a transaction that filled the disk with old versions can be rolled back, and others can delete meanwhile" (seed: u64) {
     let r = std.rand.seeded(seed)
     provide { faultdisk.Disk, std.sys.SimFs } {
-        let OpenStore { store: s, writer: pw } = with_tree()?
+        let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
         defer s.close()
         let h = Hands.new(move pw)
         let x = Txn.new()
@@ -337,7 +337,7 @@ test "a transaction that filled the disk with old versions can be rolled back, a
 priv fn rows_that_fit(seed: u64, backed_up: bool) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
     let r = std.rand.seeded(seed)
     faultdisk.Control.reset()
-    let OpenStore { store: s, writer: pw } = with_tree()?
+    let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES)?
     defer s.close()
     let h = Hands.new(move pw)
     let x = Txn.new()
@@ -370,5 +370,94 @@ test "a backup is given up when it's what keeps changes from having room, and no
     provide { faultdisk.Disk, std.sys.SimFs } {
         let (alone, with_backup) = (rows_that_fit(seed, false)?, rows_that_fit(seed, true)?)
         assert alone > 100 && with_backup >= alone * 9 / 10
+    }
+}
+
+// ---- where even writing over something takes room ----
+
+priv fn Event.slot_changed(e: Event) -> Option<u64> { match e { .Write { slot, .. } | .Commit { slot } | .GiveUp { slot } => .Some(slot), _ => .None } }
+
+/// The rows after each commit, and where the log has it.
+priv struct Moment { priv rows: Map<u64, Cell>, priv end: u64 }
+
+/// Carries on with the story after the disk was full for a moment. Returns once nothing may be written any more.
+priv fn Live.stumble_on(mut l: Live, s: Store, mut pw: PageWriter, mut story: Story, mut all: Vec<Moment>, steps: u64) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let stumbles: u64 = 0
+    for _ in 0..steps {
+        let before = story.clone()
+        let e = story.next()
+        while !l.attempt_or_stop(s, mut pw, e, story.commits)? {
+            if s.wal.is_stopped() || s.history.is_stopped() || pw.writer.is_stopped() { return stumbles }
+            assert faultdisk.Control.is_full()
+            faultdisk.Control.make_space()
+            stumbles += 1
+            if e.slot_changed() is .Some(slot) {
+                before.r = story.r.clone()
+                before.slots[slot].stuck = true
+                story = before.clone()
+                break
+            }
+        }
+        if story.commits == all.len() { all.push(Moment { rows: story.committed(), end: s.log_end() }) }
+    }
+    stumbles
+}
+
+/// As `attempt`, for a store that may have to stop.
+priv fn Live.attempt_or_stop(mut l: Live, s: Store, mut pw: PageWriter, e: Event, commits: u64) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    try { l.attempt(s, mut pw, e, commits)? } catch {
+        Error.WritesStopped => false
+        Stop.WritesStopped => false
+        e => fail e
+    }
+}
+
+/// How often it went on after running into the full disk, and whether it had to stop.
+priv fn copying_run(script: u64, at: u64) -> (u64, bool) needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    faultdisk.Control.reset()
+    faultdisk.Control.copy_on_write()
+    let all: Vec<Moment> = [Moment { rows: Map.new<u64, Cell>(), end: 0 }]
+    let story = Story.new(script, 9000)
+    let (stumbles, safe, stopped) = (0u64, 0u64, false)
+    {
+        let OpenStore { store: s, writer: pw } = with_tree(MIN_FRAMES)?
+        defer s.close()
+        let l = Live.new(TREE)
+        faultdisk.Control.fill(at)
+        stumbles = l.stumble_on(s, mut pw, mut story, mut all, 90)?
+        stopped = s.wal.is_stopped() || s.history.is_stopped() || pw.writer.is_stopped()
+        safe = s.wal.log.flushed()
+    }
+    faultdisk.Control.power_off(at)
+    // Opening may fail while the disk is full, but it does no harm.
+    if faultdisk.Control.is_full() {
+        match try open_store(TREE_PATH, MIN_FRAMES, 9) {
+            .Ok(o) => close_all(move o)
+            .Err(e) => assert e.is_disk_full() || e is .WritesStopped
+        }
+    }
+    faultdisk.Control.make_space()
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 10)?
+    defer s.close()
+    let commits = if do_get(s, mut Worker.new(4096, 4), mut pw, TREE, story_key(COUNTER))? is .Some(body) { number_in(body) } else { 0 }
+    let kept = all.filter({ m => m.end <= safe }).len()
+    assert commits + 1 >= kept && commits < all.len()
+    let first = look_at(s, mut pw, TREE, all[commits].rows)?
+    assert first.wrong == .None && first.markers == 0 && first.pages == s.pages()
+    // Nothing got lost to the checkpoints that failed.
+    for _ in 0u64..3 { save(s, mut pw)? }
+    assert s.pages() == first.pages
+    (stumbles, stopped)
+}
+
+test "a disk that has no room for a moment, not even to write over something, loses nothing" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let (went_on, stopped) = (0u64, 0u64)
+        for at in 1u64..200 {
+            let (stumbles, stop) = copying_run(4 + at % 3, at)?
+            went_on += stumbles
+            if stop { stopped += 1 }
+        }
+        assert went_on > 20 && stopped > 20
     }
 }
