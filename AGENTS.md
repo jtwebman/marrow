@@ -87,6 +87,10 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - The simulated network takes any amount at once, so it can't show that a slow client holds memory.
 - `std.BTreeMap` is another way out for keys that clients choose: it doesn't hash them.
 - To handle one failure type of several: `try { .. } catch { expr.Error { .. } => .., e => fail e }`.
+- `std.bytes.utf8_step` returns how far to step, not the new place.
+- `m.clone()` on a `view str` gives another view: use `.to_owned()`. On a `str` or a slice of one it's `.clone()`.
+- A pattern binding is a copy, so changing it doesn't change what was matched. Take the value out with `std.mem.take` first.
+- An empty `std.BTreeMap` is about 170 bytes. Where there are many, keep a `Vec` of none or one.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
 - **Never start over after a stop** (`docs/queries.md`). Work that needs two pages or old versions, and begins again after fetching each, can go on for ever. Keep your place.
 - A pattern can't compare with a variable, and guards on `|` patterns or on `.Err(_)` can be refused. A pattern can't change what it binds either: `std.mem.take` the value, change it and put it back.

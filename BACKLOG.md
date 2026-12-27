@@ -223,7 +223,7 @@ None right now.
 
 ### S4-1 Simple queries
 - status: doing
-- note: `pkg/front`, explained in `docs/server.md`, on `pkg/session`, which the library uses too. Over 30,000 messages with random SQL gave the same as stock (`scripts/serve-diff.sh SEED COUNT`). The whole server is also tested on a simulated network, with clients that cancel, leave and send garbage. For S4-2: `Host.hear` refuses the extended messages, and `Host.go_wrong` fails an open transaction for a mistake outside a statement. Waits for the full set.
+- note: `pkg/front`, explained in `docs/server.md`, on `pkg/session`, which the library uses too. Over 30,000 messages with random SQL gave the same as stock (`scripts/serve-diff.sh SEED COUNT`). The whole server is also tested on a simulated network, with clients that cancel, leave and send garbage. `Host.go_wrong` fails an open transaction for a mistake outside a statement. Waits for the full set.
 - deps: S3-4, S4-0b
 - do: `marrow serve app.db` on 127.0.0.1 only: startup, simple queries, errors, notices and cancel.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
@@ -248,9 +248,16 @@ None right now.
 - done when: 100,000 idle connections stay open in a machine or VM limited to 1 GB with no swap (stock Postgres: 383), and still answer queries; memory per connection, kernel included, is in `docs/speed.md`; 10,000 active clients work without errors; the next connection past the limit gets `53300`; and one stuck client or lock never delays the others. A container's own memory count leaves out most socket memory, so measure the whole machine.
 
 ### S4-2 Prepared queries and binary values
-- status: todo
+- status: doing
+- note: `pkg/front/prepared.blood` and `host.blood`, explained in `docs/server.md`. A seat keeps the text, types and columns of its statements, a chair its portals; plans are shared by all of a loop's connections. `scripts/drivers.sh` runs programs with psycopg 3.2.6 and node-postgres 8.23.1, `scripts/serve-diff.sh SEED COUNT pipelines` compares every message with stock. `Client.set_aside` and `take_up` let a half-read query wait while others run. Waits for the full set.
 - deps: S4-1
 - done when: psycopg and node-postgres pass a test program using parameters, transactions and every step 3 type.
+
+### S4-2b `PREPARE`, `DECLARE` and `DISCARD`
+- status: todo
+- deps: S4-2, S3-4d
+- do: `PREPARE` and `EXECUTE` as SQL on what `Parse` made, `DECLARE`, `FETCH`, `MOVE` and `CLOSE` on portals (psycopg's named cursors, `pg_dump`), and `DISCARD ALL`, which pools send. Rows that a half-read query must hold go to the temporary file.
+- done when: psycopg's named cursors and random scripts with these statements give the same as stock.
 
 ### S4-3 `COPY` and `pgbench`
 - status: todo

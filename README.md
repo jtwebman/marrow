@@ -3,7 +3,7 @@
 An experimental database written in [Blood](https://github.com/anomalyco/blood). It aims to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
 
 > [!WARNING]
-> **Not ready for real use.** There's a shell, a library and a server that run basic SQL on one table at a time, but most Postgres drivers can't use the server yet, and Blood itself is pre-alpha. The file format will still change. Don't trust it with data you care about.
+> **Not ready for real use.** There's a shell, a library and a server that run basic SQL on one table at a time, and Blood itself is pre-alpha. The file format will still change. Don't trust it with data you care about.
 
 ## What works today
 
@@ -14,7 +14,7 @@ CREATE TABLE
 app=> insert into t values (1, 'one'), (2, 'two') returning a;
 ```
 
-Tables with primary keys, unique and check rules, `SELECT` from one table with `WHERE`, `ORDER BY`, `LIMIT` and simple totals, `INSERT`, `UPDATE`, `DELETE`, `RETURNING`, and transactions with savepoints at both isolation levels. Joins, `GROUP BY`, foreign keys and indexes that aren't unique aren't there yet. `marrow serve app.db` lets `psql` on the same computer use the database. Drivers that send prepared queries, which is most of them, come next. You build it from source: `blood build marrow_app.main -o marrow`.
+Tables with primary keys, unique and check rules, `SELECT` from one table with `WHERE`, `ORDER BY`, `LIMIT` and simple totals, `INSERT`, `UPDATE`, `DELETE`, `RETURNING`, and transactions with savepoints at both isolation levels. Joins, `GROUP BY`, foreign keys and indexes that aren't unique aren't there yet. `marrow serve app.db` lets programs on the same computer use the database with `psql` or an ordinary Postgres driver. psycopg and node-postgres are tested. You build it from source: `blood build marrow_app.main -o marrow`.
 
 ## The plan in short
 
