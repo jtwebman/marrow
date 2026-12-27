@@ -1,0 +1,272 @@
+/// The conditions of a query on several tables, taken apart so that each can run as soon as its tables are there.
+namespace expr
+
+/// Some of a query's tables, by their places.
+@derive(Eq)
+pub struct TableSet { priv bits: Vec<u64> = [] }
+
+pub fn TableSet.of(tables: [u32]) -> TableSet {
+    let s = TableSet {}
+    for t in tables { s.add(t) }
+    s
+}
+
+pub fn TableSet.add(mut s: TableSet, table: u32) {
+    while s.bits.len() <= (table / 64).to_u64() { s.bits.push(0) }
+    s.bits[table / 64] |= 1u64 << (table % 64).to_u64()
+}
+
+pub fn TableSet.add_all(mut s: TableSet, other: TableSet) {
+    while s.bits.len() < other.bits.len() { s.bits.push(0) }
+    for i in 0..other.bits.len() { s.bits[i] |= other.bits[i] }
+}
+
+pub fn TableSet.has(s: TableSet, table: u32) -> bool { (table / 64).to_u64() < s.bits.len() && (s.bits[table / 64] >> (table % 64).to_u64()) & 1 == 1 }
+
+pub fn TableSet.is_empty(s: TableSet) -> bool {
+    for b in s.bits { if b != 0 { return false } }
+    true
+}
+
+/// Does it have every table of `other`?
+pub fn TableSet.covers(s: TableSet, other: TableSet) -> bool {
+    for i in 0..other.bits.len() { if other.bits[i] & ~(if i < s.bits.len() { s.bits[i] } else { 0 }) != 0 { return false } }
+    true
+}
+
+pub fn TableSet.meets(s: TableSet, other: TableSet) -> bool {
+    for i in 0..std.num.min(s.bits.len(), other.bits.len()) { if s.bits[i] & other.bits[i] != 0 { return true } }
+    false
+}
+
+priv struct Clause { condition: Condition, tables: TableSet }
+
+pub struct Clauses { priv f: Folder, priv all: Vec<Clause> }
+
+pub fn Tree.clauses(t: Tree) -> Clauses { Clauses { f: Folder.new(t), all: [] } }
+
+/// Takes a condition apart, and answers with the numbers of its parts. `.None` when they can never all hold. Fails if a
+/// constant part does, so take them in Postgres's order.
+pub fn Clauses.take(mut c: Clauses, x: Bound) -> Option<Vec<u32>> fails { Error } {
+    let .Some(parts) = c.f.conditions(x.node)? else { return .None }
+    let out: Vec<u32> = []
+    for p in parts {
+        out.push(c.all.len().to_u32())
+        c.all.push(Clause { condition: Condition { written: c.all.len(), ..p }, tables: c.f.tables_in(p.id) })
+    }
+    .Some(out)
+}
+
+/// Can a part be checked with the rows of these tables alone?
+pub fn Clauses.needs_only(c: Clauses, i: u32, tables: TableSet) -> bool { tables.covers(c.all[i].tables) }
+
+/// One filter for some of the parts, in the order Postgres would check them.
+pub fn Clauses.filter(c: Clauses, parts: [u32]) -> Option<Program> fails { Error } {
+    if parts.is_empty() { return .None }
+    let all: Vec<Condition> = []
+    for i in parts { all.push(c.all[i].condition) }
+    all.sort_by { a, b => if goes_before(a, b) { .Less } else { .Greater } }
+    let ids: Vec<u32> = []
+    for p in all { ids.push(p.id) }
+    .Some(build(c.f, ids, true, Bound { node: ids[0], of: .Some(.Bool), typmod: types.NO_TYPMOD, column: .None, has_aggregates: false })?)
+}
+
+/// Adds the columns that a part reads, once each.
+pub fn Clauses.add_columns(c: Clauses, i: u32, mut to: Vec<Place>) { for n in c.f.under(c.all[i].condition.id) { if c.f.node(n).kind is .Column { place, .. } && !to.contains(place) { to.push(place) } } }
+
+/// `column op value`, where the value needs only the rows of known tables.
+@derive(Copy)
+priv struct Saying { column: u32, op: Comparison, value: Value }
+
+@derive(Copy)
+priv enum Value { Node { id: u32 }, Yes, No }
+
+/// What the parts say about single columns of `table`, given the rows of the tables in `known`.
+pub fn Clauses.pins(mut c: Clauses, parts: [u32], table: u32, known: TableSet) -> Vec<Pin> fails { Error } {
+    let pins: Vec<Pin> = []
+    for i in parts {
+        for x in c.sayings(i, table, known) {
+            let id = match x.value { .Node { id } => id, .Yes => c.f.put_bool(true, 0), .No => c.f.put_bool(false, 0) }
+            pins.push(Pin { column: Place { table, column: x.column }, op: x.op, value: build(c.f, [id], false, c.f.whole(id))? })
+        }
+    }
+    pins
+}
+
+/// The columns of `table` that `pins` would tell about, and whether it would tell their only value.
+pub fn Clauses.pinned(c: Clauses, parts: [u32], table: u32, known: TableSet) -> Vec<(u32, bool)> {
+    let out: Vec<(u32, bool)> = []
+    for i in parts { for x in c.sayings(i, table, known) { out.push((x.column, x.op is .Eq)) } }
+    out
+}
+
+priv fn Clauses.sayings(c: Clauses, i: u32, table: u32, known: TableSet) -> Vec<Saying> {
+    let out: Vec<Saying> = []
+    let id = c.all[i].condition.id
+    match c.f.node(id).kind {
+        .Compare { op, left, right } if !(op is .Ne) => {
+            for (x, how, y) in [(left, op, right), (right, mirrored(op), left)] {
+                let .Column { place, .. } = c.f.node(x).kind else { continue }
+                // In a zone that skips an hour, the two kinds of timestamp don't sort alike.
+                if place.table != table || is_zoned_pair(c.f.node(x).of, c.f.node(y).of) || !known.covers(c.f.tables_in(y)) { continue }
+                out.push(Saying { column: place.column, op: how, value: .Node { id: y } })
+            }
+        }
+        .Column { place, .. } if place.table == table => out.push(Saying { column: place.column, op: .Eq, value: .Yes })
+        .Not { arg } => if c.f.node(arg).kind is .Column { place, .. } && place.table == table { out.push(Saying { column: place.column, op: .Eq, value: .No }) }
+        _ => {}
+    }
+    out
+}
+
+priv fn Folder.whole(f: Folder, id: u32) -> Bound {
+    let n = f.node(id)
+    Bound { node: id, of: n.of, typmod: n.typmod, column: .None, has_aggregates: false }
+}
+
+/// A node and every one under it.
+priv fn Folder.under(f: Folder, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = [id]
+    let at: u64 = 0
+    while at < out.len() {
+        let k = f.node(out[at]).kind
+        if k is .Slot { slot, .. } && f.slots[slot] is .Some(value) { out.push(value) }
+        for a in arguments(f.out, k) { out.push(a) }
+        at += 1
+    }
+    out
+}
+
+priv fn Folder.tables_in(f: Folder, id: u32) -> TableSet {
+    let out = TableSet {}
+    for n in f.under(id) { if f.node(n).kind is .Column { place, .. } { out.add(place.table) } }
+    out
+}
+
+// ---- keys of joins ----
+
+/// `left = right`, where each side needs only the rows of its own side.
+pub struct Equality {
+    pub left: Program
+    pub right: Program
+    /// What both sides must become, so that equal ones have the same bytes as a key.
+    pub of: types.Type
+}
+
+/// Whether a part can match the rows of `left` with those of `right` by a key.
+pub fn Clauses.is_equality(c: Clauses, i: u32, left: TableSet, right: TableSet) -> bool { c.equal_sides(i, left, right) is .Some(_) }
+
+pub fn Clauses.equality(c: Clauses, i: u32, left: TableSet, right: TableSet) -> Option<Equality> fails { Error } {
+    let .Some((x, y, of)) = c.equal_sides(i, left, right) else { return .None }
+    .Some(Equality { left: build(c.f, [x], false, c.f.whole(x))?, right: build(c.f, [y], false, c.f.whole(y))?, of })
+}
+
+priv fn Clauses.equal_sides(c: Clauses, i: u32, left: TableSet, right: TableSet) -> Option<(u32, u32, types.Type)> {
+    let .Compare { op: .Eq, left: x, right: y } = c.f.node(c.all[i].condition.id).kind else { return .None }
+    let (in_x, in_y) = (c.f.tables_in(x), c.f.tables_in(y))
+    if in_x.is_empty() || in_y.is_empty() { return .None }
+    let .Some(of) = key_type(c.f.node(x).of ?? .Text, c.f.node(y).of ?? .Text) else { return .None }
+    if left.covers(in_x) && right.covers(in_y) { return .Some((x, y, of)) }
+    if left.covers(in_y) && right.covers(in_x) { return .Some((y, x, of)) }
+    .None
+}
+
+/// The type in which two that compare have the same key when they're equal.
+priv fn key_type(a: types.Type, b: types.Type) -> Option<types.Type> {
+    if a == b { return .Some(a) }
+    match (a, b) {
+        (.Int2 | .Int4 | .Int8, .Int2 | .Int4 | .Int8) => .Some(.Int8)
+        (.Float4 | .Float8, .Float4 | .Float8) => .Some(.Float8)
+        (.Text | .Varchar | .Name, .Text | .Varchar | .Name) => .Some(.Text)
+        (.Timestamp | .Timestamptz, .Timestamp | .Timestamptz) => .Some(.Timestamptz)
+        (.Xid, .Int4) | (.Int4, .Xid) => .Some(.Xid)
+        _ => .None
+    }
+}
+
+/// Appends a value to a join's key. False if it's null, which equals nothing.
+pub fn push_join_key(mut out: Vec<u8>, v: types.Value, of: types.Type, env: types.Env) -> bool fails { Error } {
+    match (v, of) {
+        (.Null, _) => return false
+        (.Int2(x), .Int8) => types.Value.Int8(x.to_i64()).push_key(mut out, types.ASC)
+        (.Int4(x), .Int8) => types.Value.Int8(x.to_i64()).push_key(mut out, types.ASC)
+        (.Float4(x), .Float8) => types.Value.Float8(x.to_f64()).push_key(mut out, types.ASC)
+        (.Timestamp(t), .Timestamptz) => types.Value.Timestamptz(in_zone(t, env)).push_key(mut out, types.ASC)
+        (.Int4(x), .Xid) => types.Value.Xid(x.to_u32()).push_key(mut out, types.ASC)
+        _ => v.push_key(mut out, types.ASC)
+    }
+    true
+}
+
+// ---- what nulls do ----
+
+/// Is it certain that a part doesn't hold for a row in which every column of these tables is null? Then the rows that
+/// an outer join adds with such nulls can't be in the answer.
+pub fn Clauses.drops_nulls(c: Clauses, i: u32, tables: TableSet) -> bool { c.f.is_never_true(c.all[i].condition.id, tables) }
+
+priv fn Folder.is_never_true(f: Folder, id: u32, tables: TableSet) -> bool {
+    match f.node(id).kind {
+        .Const { .. } => !(f.truth(id) is .Some(true))
+        .And { args } => {
+            for i in 0..args.len { if f.is_never_true(item(f.out, args, i), tables) { return true } }
+            false
+        }
+        .Or { args } => {
+            for i in 0..args.len { if !f.is_never_true(item(f.out, args, i), tables) { return false } }
+            true
+        }
+        .Let { body, .. } => f.is_never_true(body, tables)
+        .IsNull { arg, negated } => negated && f.becomes_null(arg, tables)
+        .IsTruth { arg, truth, negated } => !negated && !(truth is .Unknown) && f.becomes_null(arg, tables)
+        _ => f.becomes_null(id, tables)
+    }
+}
+
+/// Is it null when all columns of these tables are?
+priv fn Folder.becomes_null(f: Folder, id: u32, tables: TableSet) -> bool {
+    match f.node(id).kind {
+        .Const { .. } => f.is_null(id)
+        .Column { place, .. } => tables.has(place.table)
+        .Slot { slot, .. } => if f.slots[slot] is .Some(value) { f.becomes_null(value, tables) } else { false }
+        .Let { body, .. } => f.becomes_null(body, tables)
+        .Cast { arg, .. } | .Same { arg } | .Negate { arg } | .Not { arg } | .In { arg, .. } => f.becomes_null(arg, tables)
+        .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } => f.becomes_null(left, tables) || f.becomes_null(right, tables)
+        .Like { text, pattern, .. } => f.becomes_null(text, tables) || f.becomes_null(pattern, tables)
+        .Escape { pattern, escape } => f.becomes_null(pattern, tables) || f.becomes_null(escape, tables)
+        .And { args } | .Or { args } | .Coalesce { args } | .Best { args, .. } => {
+            for i in 0..args.len { if !f.becomes_null(item(f.out, args, i), tables) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+// ---- columns ----
+
+/// Adds the columns that the program reads, once each.
+pub fn Program.add_columns(p: Program, mut to: Vec<Place>) { for i in p.inputs { if i is .Column(place) && !to.contains(place) { to.push(place) } } }
+
+/// Makes the program read its columns from other places.
+pub fn Program.move_columns(mut p: Program, to: (Place) -> Place) {
+    for i in 0..p.inputs.len() { if p.inputs[i] is .Column(place) { p.inputs[i] = .Column(to(place)) } }
+}
+
+/// A filter that lets nothing through.
+pub fn Program.never() -> Program {
+    Program { of: .Some(.Bool), typmod: types.NO_TYPMOD, steps: [], nodes: [], consts: [.Bool(false)], lists: [], params: [], inputs: [], registers: 1, result: 0 }
+}
+
+pub fn Totals.add_columns(t: Totals, mut to: Vec<Place>) { for i in t.inputs() { if i is .Column(place) && !to.contains(place) { to.push(place) } } }
+
+pub fn Totals.move_columns(mut t: Totals, to: (Place) -> Place) {
+    for i in 0..t.all.len() {
+        if t.all[i].filter is .Some(p) { t.all[i].filter = .Some(p.moved { place => to(place) }) }
+        if t.all[i].arg is .Some(p) { t.all[i].arg = .Some(p.moved { place => to(place) }) }
+    }
+}
+
+priv fn Program.moved(p: Program, to: (Place) -> Place) -> Program {
+    let q = p.clone()
+    for i in 0..q.inputs.len() { if q.inputs[i] is .Column(place) { q.inputs[i] = .Column(to(place)) } }
+    q
+}

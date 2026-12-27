@@ -1,0 +1,383 @@
+/// What a FROM with joins lets be named, worked out in Postgres's order. A query on one table does without it.
+namespace expr
+
+/// A column of a join, and the node that says what it is.
+priv struct Merged { name: str, node: u32 }
+
+priv enum Columns { Table { at: u32 }, Join { all: Vec<Merged> } }
+
+/// A table or join that's been read so far.
+priv struct Entry {
+    name: str
+    columns: Columns
+    /// Errors about names that aren't there look for it.
+    is_told: bool = true
+}
+
+/// How an entry can be used in some part of the query: by its name, and its columns on their own.
+@derive(Copy)
+priv struct Visible { entry: u32, named: bool, bare: bool }
+
+/// An item of a FROM.
+pub struct Item {
+    priv entry: u32
+    priv sees: Vec<Visible>
+    /// The places of its tables in the scope.
+    pub tables: Vec<u32>
+}
+
+/// Adds a table to the scope.
+pub fn Binder.add_table(mut b: Binder, move t: Table) -> Item {
+    let at = b.scope.tables.len().to_u32()
+    b.entries.push(Entry { name: table_name(t), columns: .Table { at } })
+    b.scope.tables.push(move t)
+    b.nulled.push(false)
+    let entry = (b.entries.len() - 1).to_u32()
+    Item { entry, sees: [Visible { entry, named: true, bare: true }], tables: [at] }
+}
+
+/// Adds a table that can't be named here, but that errors tell about.
+pub fn Binder.add_hidden(mut b: Binder, move t: Table) { let _ = b.add_table(move t) }
+
+/// Lets the rest of the query name an item, beside those that it can name already.
+pub fn Binder.see(mut b: Binder, item: Item) fails { Error } {
+    b.check_conflicts(b.sees, item.sees)?
+    for v in item.sees { b.sees.push(v) }
+}
+
+/// Lets RETURNING name what the query can, and the changed row before and after. `target` was added first.
+pub fn Binder.see_returned(mut b: Binder, target: Item) {
+    b.returns.clear()
+    let first = b.scope.tables.len().to_u32()
+    for v in b.sees.clone() {
+        if v.entry != target.entry {
+            b.returns.push(v)
+            continue
+        }
+        for i in 0..b.scope.returning.len() {
+            let name = table_name(b.scope.returning[i])
+            let (hidden, qualified) = (b.scope.returning[i].hidden, b.scope.returning[i].qualified)
+            if hidden || (i > 0 && b.is_named(name)) { continue }
+            b.entries.push(Entry { name, columns: .Table { at: first + i.to_u32() }, is_told: false })
+            b.returns.push(Visible { entry: (b.entries.len() - 1).to_u32(), named: true, bare: !qualified })
+        }
+    }
+}
+
+priv fn Binder.is_named(b: Binder, name: str) -> bool {
+    for v in b.sees { if v.named && b.entries[v.entry].name == name { return true } }
+    false
+}
+
+/// Whether a table that the query reads goes by this name.
+pub fn Binder.has_named(b: Binder, name: str) -> bool { b.is_named(name) }
+
+priv fn Binder.check_conflicts(b: Binder, xs: [Visible], ys: [Visible]) fails { Error } {
+    for x in xs {
+        for y in ys {
+            if !x.named || !y.named || b.entries[x.entry].name != b.entries[y.entry].name { continue }
+            if b.plain_table(x) is .Some(i) && b.plain_table(y) is .Some(j) && i != j { continue }
+            fail broken("42712", "table name \"${b.entries[x.entry].name}\" specified more than once", 0)
+        }
+    }
+}
+
+/// The object number of a table without an alias. Two of those may share a name, if their schemas differ.
+priv fn Binder.plain_table(b: Binder, v: Visible) -> Option<u32> {
+    let .Table { at } = b.entries[v.entry].columns else { return .None }
+    let t = b.scope.table(at.to_u64())
+    if t.alias.is_none() { .Some(t.id) } else { .None }
+}
+
+// ---- joins ----
+
+/// Joins two items, and answers with the condition too, if there's one.
+pub fn Binder.join(mut b: Binder, left: Item, right: Item, kind: sql.JoinKind, on: sql.JoinOn, alias: Option<sql.Alias>) -> (Item, Option<Bound>) fails { Error } {
+    b.check_conflicts(left.sees, right.sees)?
+    let sees = left.sees.clone()
+    for v in right.sees { sees.push(v) }
+    let shared: Vec<Shared> = match on {
+        .Natural => b.natural(left, right)?
+        .Using { columns, .. } => {
+            let names: Vec<str> = []
+            for i in 0..columns.len { names.push(b.ast.name(columns, i).to_owned()) }
+            b.shared(left, right, names)?
+        }
+        _ => []
+    }
+    let condition: Option<Bound> = .None
+    if on is .On(expr) {
+        let outside = std.mem.replace(mut b.sees, sees.clone())
+        condition = .Some(b.condition(expr, .JoinOn)?)
+        b.sees = outside
+    } else if shared.len() > 0 {
+        condition = .Some(b.all_equal(shared)?)
+    }
+    if kind is .Left | .Full { b.add_nulls(right) }
+    if kind is .Right | .Full { b.add_nulls(left) }
+    let all: Vec<Merged> = []
+    for x in shared { all.push(Merged { name: x.name.clone(), node: b.merge(x, kind)? }) }
+    let common = all.clone()
+    b.add_rest(mut all, left, shared, true)
+    b.add_rest(mut all, right, shared, false)
+    if alias is .Some(a) && a.columns.len.to_u64() > all.len() {
+        fail broken("42P10", "join expression \"${b.ast.text(a.name)}\" has ${all.len()} columns available but ${a.columns.len} columns specified", 0)
+    }
+    if on is .Using { alias: .Some(name), .. } {
+        b.entries.push(Entry { name: b.ast.text(name).to_owned(), columns: .Join { all: common }, is_told: false })
+        let own: Vec<Visible> = [Visible { entry: (b.entries.len() - 1).to_u32(), named: true, bare: false }]
+        b.check_conflicts(own, sees)?
+        sees.push(own[0])
+    }
+    if alias is .Some(a) {
+        for i in 0..a.columns.len { all[i].name = b.ast.name(a.columns, i).to_owned() }
+        sees.clear()
+    }
+    for i in 0..sees.len() { sees[i].bare = false }
+    b.entries.push(Entry { name: if alias is .Some(a) { b.ast.text(a.name).to_owned() } else { "unnamed_join" }, columns: .Join { all } })
+    let entry = (b.entries.len() - 1).to_u32()
+    sees.push(Visible { entry, named: alias.is_some(), bare: true })
+    let tables = left.tables.clone()
+    for t in right.tables { tables.push(t) }
+    (Item { entry, sees, tables }, condition)
+}
+
+/// A column that a join has once for both sides, and its place among each side's columns.
+priv struct Shared { name: str, left: u64, right: u64, sides: (u32, u32), of: types.Type, typmod: i32 }
+
+priv fn Binder.natural(mut b: Binder, left: Item, right: Item) -> Vec<Shared> fails { Error } {
+    let names: Vec<str> = []
+    for i in 0..b.width(left.entry) {
+        let name = b.column_name(left.entry, i)
+        for j in 0..b.width(right.entry) { if b.column_name(right.entry, j) == name { names.push(name.clone()) } }
+    }
+    b.shared(left, right, names)?
+}
+
+priv fn Binder.shared(mut b: Binder, left: Item, right: Item, names: [str]) -> Vec<Shared> fails { Error } {
+    let out: Vec<Shared> = []
+    for name in names {
+        for x in out { if x.name == name { fail broken("42701", "column name \"$name\" appears more than once in USING clause", 0) } }
+        let l = b.side(left.entry, name, "left")?
+        let r = b.side(right.entry, name, "right")?
+        let sides = (b.column_of(left.entry, l, sql.NOWHERE), b.column_of(right.entry, r, sql.NOWHERE))
+        let of = b.common_type([sides.0, sides.1], "JOIN/USING")? ?? .Text
+        let (x, y) = (b.node(sides.0), b.node(sides.1))
+        let typmod = if x.of == y.of && x.typmod == y.typmod { x.typmod } else { types.NO_TYPMOD }
+        out.push(Shared { name: name.clone(), left: l, right: r, sides, of, typmod })
+    }
+    out
+}
+
+priv fn Binder.side(b: Binder, entry: u32, name: str, side: str) -> u64 fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0..b.width(entry) {
+        if b.column_name(entry, i) != name { continue }
+        if found is .Some(_) { fail broken("42702", "common column name \"$name\" appears more than once in $side table", 0) }
+        found = .Some(i)
+    }
+    found ?? fail broken("42703", "column \"$name\" specified in USING clause does not exist in $side table", 0)
+}
+
+priv fn Binder.all_equal(mut b: Binder, shared: [Shared]) -> Bound fails { Error } {
+    b.open(.JoinOn)
+    let parts: Vec<u32> = []
+    for x in shared {
+        let same = b.operator("=", "=", .Some(x.sides.0), x.sides.1, sql.NOWHERE)?
+        parts.push(b.to_bool(same, "JOIN/USING")?)
+    }
+    let whole = if parts.len() == 1 { parts[0] } else { b.joined(parts, true, sql.NOWHERE) }
+    b.close(whole)
+}
+
+/// From here on, all columns of these tables can be null.
+priv fn Binder.add_nulls(mut b: Binder, item: Item) { for t in item.tables { b.nulled[t] = true } }
+
+/// The one value that a join has for a column of both sides: that of the side that's always there.
+priv fn Binder.merge(mut b: Binder, x: Shared, kind: sql.JoinKind) -> u32 fails { Error } {
+    let left = b.again(x.sides.0, sql.NOWHERE)
+    let right = b.again(x.sides.1, sql.NOWHERE)
+    let (l, r) = (b.as_shared(left, x)?, b.as_shared(right, x)?)
+    match kind {
+        .Left => l
+        .Right => r
+        .Inner => if l != left && r == right { r } else { l }
+        .Full => {
+            let args = put_ids(mut b.all, [l, r])
+            put(mut b.all, Node { kind: .Coalesce { args }, of: .Some(x.of), typmod: x.typmod, start: sql.NOWHERE })
+        }
+    }
+}
+
+priv fn Binder.as_shared(mut b: Binder, id: u32, x: Shared) -> u32 fails { Error } {
+    let n = b.node(id)
+    if n.of == .Some(x.of) && n.typmod == x.typmod { id } else { b.add_cast(id, x.of, x.typmod, false, sql.NOWHERE) }
+}
+
+priv fn Binder.add_rest(mut b: Binder, mut all: Vec<Merged>, item: Item, shared: [Shared], is_left: bool) {
+    for i in 0..b.width(item.entry) {
+        let taken = false
+        for x in shared { taken = taken || (if is_left { x.left } else { x.right }) == i }
+        if !taken { all.push(Merged { name: b.column_name(item.entry, i), node: b.column_of(item.entry, i, sql.NOWHERE) }) }
+    }
+}
+
+// ---- columns of entries ----
+
+priv fn Binder.width(b: Binder, entry: u32) -> u64 {
+    match b.entries[entry].columns {
+        .Table { at } => b.scope.table(at.to_u64()).columns.len()
+        .Join { all } => all.len()
+    }
+}
+
+priv fn Binder.column_name(b: Binder, entry: u32, i: u64) -> str {
+    match b.entries[entry].columns {
+        .Table { at } => {
+            let columns: [Column] = b.scope.table(at.to_u64()).columns
+            columns[i].name.clone()
+        }
+        .Join { all } => all[i].name.clone()
+    }
+}
+
+/// A column of an entry as a new node.
+priv fn Binder.column_of(mut b: Binder, entry: u32, i: u64, at: u32) -> u32 {
+    let place: Option<Place> = .None
+    let node: u32 = 0
+    match b.entries[entry].columns {
+        .Table { at: table } => place = .Some(Place { table, column: i.to_u32() })
+        .Join { all } => node = all[i].node
+    }
+    if place is .Some(p) { b.column_node(p, at) } else { b.again(node, at) }
+}
+
+/// A copy of what a join's column is made of. Whether its columns can be null is looked up anew.
+priv fn Binder.again(mut b: Binder, id: u32, at: u32) -> u32 {
+    let n = b.node(id)
+    match n.kind {
+        .Column { place, .. } => b.column_node(place, at)
+        .Cast { arg, explicit } => {
+            let inner = b.again(arg, at)
+            put(mut b.all, Node { kind: .Cast { arg: inner, explicit }, start: at, ..n })
+        }
+        .Coalesce { args } => {
+            let all: Vec<u32> = []
+            for i in 0..args.len { all.push(b.again(item(b.all, args, i), at)) }
+            let list = put_ids(mut b.all, all)
+            put(mut b.all, Node { kind: .Coalesce { args: list }, start: at, ..n })
+        }
+        _ => id
+    }
+}
+
+// ---- names in expressions ----
+
+fn Binder.visible(b: Binder, part: Part) -> [Visible] { if part is .Returning { b.returns } else { b.sees } }
+
+/// The column a name means. Errors have no position yet.
+fn Binder.find_joined(mut b: Binder, names: sql.Names, at: u32) -> u32 fails { Error } {
+    let name: str = b.ast.name(names, names.len - 1).to_owned()
+    if names.len > 1 {
+        let table: str = b.ast.name(names, names.len - 2).to_owned()
+        let entry = b.entry_named(if names.len == 3 { b.ast.name(names, 0).to_owned() } else { "" }, table)?
+        if b.column_in(entry, name)? is .Some(i) { return b.column_of(entry, i, at) }
+        if is_system_column(name) { fail unsupported("system column $name", 0) }
+        fail no_column(Seen { tables: b.scope.tables, first: 0 }, .Some(table), name)
+    }
+    let found: Option<(u32, u64)> = .None
+    for v in b.visible(b.part) {
+        if !v.bare { continue }
+        if b.column_in(v.entry, name)? is .Some(i) {
+            if found is .Some(_) { fail ambiguous(name) }
+            found = .Some((v.entry, i))
+        }
+    }
+    if found is .Some((entry, i)) { return b.column_of(entry, i, at) }
+    if is_system_column(name) { fail unsupported("system column $name", 0) }
+    if b.look_for("", name)? is .Some(_) { fail unsupported("whole rows as a value", 0) }
+    fail no_column(Seen { tables: b.scope.tables, first: 0 }, .None, name)
+}
+
+priv fn Binder.column_in(b: Binder, entry: u32, name: str) -> Option<u64> fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0..b.width(entry) {
+        if b.column_name(entry, i) != name { continue }
+        if found is .Some(_) { fail ambiguous(name) }
+        found = .Some(i)
+    }
+    found
+}
+
+/// The entry that a name before a dot means. `schema` is "" when there's none.
+priv fn Binder.look_for(b: Binder, schema: str, name: str) -> Option<u32> fails { Error } {
+    let found: Option<u32> = .None
+    for v in b.visible(b.part) {
+        if !v.named { continue }
+        let same = if schema.is_empty() { b.entries[v.entry].name == name } else { b.is_table(v.entry, schema, name) && b.plain_table(v).is_some() }
+        if !same { continue }
+        if found is .Some(_) { fail broken("42P09", "table reference \"$name\" is ambiguous", 0) }
+        found = .Some(v.entry)
+    }
+    found
+}
+
+/// Is it this table, whatever its alias?
+priv fn Binder.is_table(b: Binder, entry: u32, schema: str, name: str) -> bool {
+    let .Table { at } = b.entries[entry].columns else { return false }
+    let t = b.scope.table(at.to_u64())
+    t.name == name && (schema.is_empty() || t.schema == schema)
+}
+
+priv fn Binder.entry_named(b: Binder, schema: str, name: str) -> u32 fails { Error } {
+    if b.look_for(schema, name)? is .Some(entry) { return entry }
+    for i in 0..b.entries.len() {
+        let e = b.entries[i]
+        if !e.is_told || !(e.name == name || b.is_table(i.to_u32(), schema, name)) { continue }
+        if e.name != name {
+            for v in b.visible(b.part) {
+                if v.named && v.entry == i.to_u32() { fail hinted(wrong_table(name), "Perhaps you meant to reference the table alias \"${e.name}\".") }
+            }
+        }
+        fail detailed(wrong_table(name), "There is an entry for table \"${e.name}\", but it cannot be referenced from this part of the query.")
+    }
+    fail broken("42P01", "missing FROM-clause entry for table \"$name\"", 0)
+}
+
+// ---- stars ----
+
+/// The columns that `*`, `t.*` or `s.t.*` stands for, with their names. `path` is what's before the star.
+pub fn Binder.star(mut b: Binder, path: sql.Names, part: Part, at: u32) -> Vec<(str, Bound)> fails { Error } {
+    b.open(part)
+    let out: Vec<(str, Bound)> = []
+    let schema: str = if path.len > 1 { b.ast.name(path, path.len - 2).to_owned() } else { "" }
+    let name: str = if path.len > 0 { b.ast.name(path, path.len - 1).to_owned() } else { "" }
+    if b.visible(part).is_empty() {
+        let s = b.scope.seen(part)
+        let which = s.first
+        if path.len > 0 {
+            which = find_table(s, schema, name) ?? fail Error { position: b.ast.position(at), ..no_table(s, schema, name) }
+        } else if s.tables.is_empty() || s.tables[0].hidden {
+            fail b.error("42601", "SELECT * with no tables specified is not valid", at)
+        }
+        for i in 0..b.scope.table(which).columns.len() {
+            let place = Place { table: which.to_u32(), column: i.to_u32() }
+            out.push((column_at(b.scope, place).name.clone(), b.column(place, at)))
+        }
+        return out
+    }
+    let entries: Vec<u32> = []
+    if path.len > 0 {
+        entries.push(try { b.entry_named(schema, name)? } catch { e => fail b.moved_to(e, at) })
+    } else {
+        for v in b.visible(part) { if v.bare { entries.push(v.entry) } }
+    }
+    for entry in entries {
+        for i in 0..b.width(entry) {
+            b.open(part)
+            let node = b.column_of(entry, i, at)
+            out.push((b.column_name(entry, i), b.close(node)))
+        }
+    }
+    out
+}

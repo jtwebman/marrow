@@ -1,0 +1,427 @@
+/// Turning a FROM into steps: names first, then which condition goes where, and in which order the tables are joined.
+namespace run
+
+/// The tables that a statement reads, in the order they're written.
+pub struct Sources {
+    pub tables: Vec<catalog.Table> = []
+    /// Why there are no more. It counts once everything before that table was checked.
+    pub missing: Option<expr.Error> = .None
+}
+
+/// More of them would take too much stack.
+priv const MOST_SOURCES: u64 = 256
+
+/// The tables named in a FROM. Refuses what we can't do yet.
+fn tables_in(ast: sql.Ast, list: sql.List<sql.From>) -> Vec<sql.Id<sql.From>> fails { expr.Error } {
+    let out: Vec<sql.Id<sql.From>> = []
+    for i in 0..list.len { add_tables(ast, ast.item(list, i), mut out)? }
+    if out.len() > MOST_SOURCES { fail refused("54001", "a statement can read at most $MOST_SOURCES tables") }
+    out
+}
+
+priv fn add_tables(ast: sql.Ast, id: sql.Id<sql.From>, mut out: Vec<sql.Id<sql.From>>) fails { expr.Error } {
+    let from = ast.from(id)
+    match from.source {
+        .Table { .. } => out.push(id)
+        .Join { left, right, .. } => {
+            add_tables(ast, left, mut out)?
+            add_tables(ast, right, mut out)?
+        }
+        .Subquery { .. } => fail unsupported("subqueries", ast.position(from.at))
+        .Function { .. } => fail unsupported("functions in FROM", ast.position(from.at))
+    }
+}
+
+/// Is there just one table, or none? Then none of this is needed.
+fn is_plain(ast: sql.Ast, list: sql.List<sql.From>) -> bool { list.len == 0 || (list.len == 1 && ast.from(ast.item(list, 0)).source is .Table { .. }) }
+
+// ---- names ----
+
+priv enum Part { Table { at: u32 }, Join { kind: sql.JoinKind, left: u32, right: u32, on: Option<expr.Bound> } }
+
+/// A FROM whose names are known.
+struct Froms {
+    /// Each after those it's made of.
+    parts: Vec<Part>
+    tables: Vec<expr.TableSet>
+    /// The parts that commas separate.
+    tops: Vec<u32>
+    /// By the table's place in the scope.
+    shapes: Vec<(u32, Shape)>
+}
+
+fn Froms.new() -> Froms { Froms { parts: [], tables: [], tops: [], shapes: [] } }
+
+priv fn Froms.add(mut f: Froms, move part: Part, tables: [u32]) -> u32 {
+    f.parts.push(move part)
+    f.tables.push(expr.TableSet.of(tables))
+    (f.parts.len() - 1).to_u32()
+}
+
+/// A table that's named before the FROM: the one that's changed.
+fn Froms.add_target(mut f: Froms, mut b: expr.Binder, shape: Shape, move t: expr.Table) -> expr.Item {
+    let item = b.add_table(move t)
+    f.shapes.push((item.tables[0], shape.clone()))
+    let part = f.add(.Table { at: item.tables[0] }, item.tables)
+    f.tops.push(part)
+    item
+}
+
+/// Checks a FROM, and lets the rest of the query use its names.
+fn Froms.read(mut f: Froms, mut b: expr.Binder, ast: sql.Ast, list: sql.List<sql.From>, sources: Sources) fails { expr.Error } {
+    let next: u64 = 0
+    for i in 0..list.len {
+        let (part, item) = f.read_item(mut b, ast, ast.item(list, i), sources, mut next)?
+        b.see(item)?
+        f.tops.push(part)
+    }
+}
+
+priv fn Froms.read_item(mut f: Froms, mut b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.From>, sources: Sources, mut next: u64) -> (u32, expr.Item) fails { expr.Error } {
+    let from = ast.from(id)
+    match from.source {
+        .Table { .. } => {
+            if next == sources.tables.len() { fail if sources.missing is .Some(e) { e.clone() } else { unsupported("this query", 0) } }
+            let shape = Shape.new(sources.tables[next])?
+            next += 1
+            let item = b.add_table(named(ast, id, shape)?)
+            f.shapes.push((item.tables[0], shape))
+            (f.add(.Table { at: item.tables[0] }, item.tables), item)
+        }
+        .Join { kind, left, right, on } => {
+            let (l, x) = f.read_item(mut b, ast, left, sources, mut next)?
+            let (r, y) = f.read_item(mut b, ast, right, sources, mut next)?
+            let (item, condition) = b.join(x, y, kind, on, from.alias)?
+            (f.add(.Join { kind, left: l, right: r, on: condition }, item.tables), item)
+        }
+        _ => fail unsupported("this query", ast.position(from.at))
+    }
+}
+
+// ---- steps ----
+
+/// The numbers of some conditions, all of which must hold. If one never does, `never` is set.
+priv struct Rules { all: Vec<u32>, never: bool }
+
+/// Makes the steps for a FROM with its conditions.
+struct Planner {
+    f: Froms
+    c: expr.Clauses
+    kinds: Vec<sql.JoinKind>
+    /// The ON of each part.
+    ons: Vec<Rules>
+    filter: Rules
+    steps: Vec<Step>
+    /// Which columns each step gives.
+    slots: Vec<Vec<expr.Place>>
+}
+
+/// Works out what's constant in every ON, which can fail.
+fn Planner.new(t: expr.Tree, move f: Froms) -> Planner fails { expr.Error } {
+    let p = Planner { f, c: t.clauses(), kinds: [], ons: [], filter: Rules { all: [], never: false }, steps: [], slots: [] }
+    for i in 0..p.f.parts.len() {
+        let (kind, on): (sql.JoinKind, Option<expr.Bound>) = if p.f.parts[i] is .Join { kind, on, .. } { (kind, on) } else { (.Inner, .None) }
+        p.kinds.push(kind)
+        p.ons.push(rules_of(mut p.c, on)?)
+    }
+    p
+}
+
+/// The same for the WHERE, which comes next.
+fn Planner.take_filter(mut p: Planner, filter: Option<expr.Bound>) fails { expr.Error } { p.filter = rules_of(mut p.c, filter)? }
+
+priv fn rules_of(mut c: expr.Clauses, x: Option<expr.Bound>) -> Rules fails { expr.Error } {
+    let .Some(condition) = x else { return Rules { all: [], never: false } }
+    if c.take(condition)? is .Some(all) { Rules { all, never: false } } else { Rules { all: [], never: true } }
+}
+
+/// The steps whose last one gives these columns, each of which must be there once.
+fn Planner.finish(move p: Planner, wanted: [expr.Place]) -> Vec<Step> fails { expr.Error } {
+    let k = p
+    let tops = k.f.tops.clone()
+    let (all, never) = (k.filter.all.clone(), k.filter.never)
+    for part in tops { k.simplify(part, all) }
+    let _ = k.plan_group(tops, Rules { all, never }, wanted)?
+    k.steps
+}
+
+priv fn Planner.any_drops(p: Planner, rules: [u32], tables: expr.TableSet) -> bool {
+    for i in rules { if p.c.drops_nulls(i, tables) { return true } }
+    false
+}
+
+/// Makes outer joins plain where a condition further up drops every row that they'd add. `above` are such conditions.
+priv fn Planner.simplify(mut p: Planner, part: u32, above: [u32]) {
+    let .Join { left, right, .. } = p.f.parts[part] else { return }
+    let needs_left = p.any_drops(above, p.f.tables[left])
+    let needs_right = p.any_drops(above, p.f.tables[right])
+    p.kinds[part] = match p.kinds[part] {
+        .Left if needs_right => .Inner
+        .Right if needs_left => .Inner
+        .Full if needs_left && needs_right => .Inner
+        .Full if needs_left => .Left
+        .Full if needs_right => .Right
+        k => k
+    }
+    let both = above.to_vec()
+    for i in p.ons[part].all { both.push(i) }
+    let own = p.ons[part].all.clone()
+    let nothing: Vec<u32> = []
+    match p.kinds[part] {
+        .Inner => {
+            p.simplify(left, both)
+            p.simplify(right, both)
+        }
+        .Left => {
+            p.simplify(left, above)
+            p.simplify(right, own)
+        }
+        .Right => {
+            p.simplify(left, own)
+            p.simplify(right, above)
+        }
+        .Full => {
+            p.simplify(left, nothing)
+            p.simplify(right, nothing)
+        }
+    }
+}
+
+priv fn Planner.add_step(mut p: Planner, move step: Step, move slots: Vec<expr.Place>) -> u64 {
+    p.steps.push(move step)
+    p.slots.push(move slots)
+    p.steps.len() - 1
+}
+
+/// The wanted columns of some tables.
+priv fn of_tables(wanted: [expr.Place], tables: expr.TableSet) -> Vec<expr.Place> {
+    let out: Vec<expr.Place> = []
+    for x in wanted { if tables.has(x.table) { out.push(x) } }
+    out
+}
+
+priv fn Planner.with_columns(p: Planner, wanted: [expr.Place], rules: [u32]) -> Vec<expr.Place> {
+    let out = wanted.to_vec()
+    for i in rules { p.c.add_columns(i, mut out) }
+    out
+}
+
+/// `rules` need no other tables than the part's own.
+priv fn Planner.plan_part(mut p: Planner, part: u32, move rules: Vec<u32>, wanted: [expr.Place]) -> u64 fails { expr.Error } {
+    let (left, right) = match p.f.parts[part] {
+        .Table { at } => return p.plan_table(at, rules, wanted)?
+        .Join { left, right, .. } => (left, right)
+    }
+    let kind = p.kinds[part]
+    let on = Rules { all: p.ons[part].all.clone(), never: p.ons[part].never }
+    match kind {
+        .Inner => p.plan_group([part], Rules { all: rules, never: false }, wanted)?
+        .Left => p.plan_outer(left, right, .Left, on, rules, wanted)?
+        .Right => p.plan_outer(right, left, .Left, on, rules, wanted)?
+        .Full => p.plan_outer(left, right, .Full, on, rules, wanted)?
+    }
+}
+
+priv fn Planner.plan_table(mut p: Planner, at: u32, rules: [u32], wanted: [expr.Place]) -> u64 fails { expr.Error } {
+    let shape = p.shape(at)
+    let filter = p.c.filter(rules)?
+    if filter is .Some(f) { filter = .Some(moved(f) { x => expr.Place { table: 0, column: x.column } }) }
+    let pins = p.c.pins(rules, at, expr.TableSet.of([]))?
+    for i in 0..pins.len() { pins[i].column.table = 0 }
+    let columns: Vec<u32> = []
+    for x in wanted { columns.push(x.column) }
+    p.add_step(.Table { pick: Pick.new(shape, pins, filter, columns) }, wanted.to_vec())
+}
+
+priv fn Planner.shape(p: Planner, at: u32) -> Shape {
+    for x in p.f.shapes { if x.0 == at { return x.1.clone() } }
+    assert false
+    p.f.shapes[0].1.clone()
+}
+
+priv fn moved(p: expr.Program, to: (expr.Place) -> expr.Place) -> expr.Program {
+    let q = p.clone()
+    q.move_columns { x => to(x) }
+    q
+}
+
+/// `rules` are for the rows that come out.
+priv fn Planner.plan_outer(mut p: Planner, left: u32, right: u32, kind: JoinKind, on: Rules, rules: [u32], wanted: [expr.Place]) -> u64 fails { expr.Error } {
+    let (in_left, in_right) = (p.f.tables[left].clone(), p.f.tables[right].clone())
+    let (to_left, to_right, between, after): (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [], [])
+    for i in rules { if kind is .Left && p.c.needs_only(i, in_left) { to_left.push(i) } else { after.push(i) } }
+    for i in on.all { if kind is .Left && p.c.needs_only(i, in_right) { to_right.push(i) } else { between.push(i) } }
+    let inside = p.with_columns(p.with_columns(wanted, between), after)
+    let l = p.plan_part(left, to_left, of_tables(inside, in_left))?
+    let want_right = of_tables(inside, in_right)
+    let r = if on.never && kind is .Left { p.add_step(.Nothing, want_right) } else { p.plan_part(right, to_right.clone(), want_right)? }
+    p.plan_join(kind, l, r, in_left, right, between, on.never, to_right, after, wanted)?
+}
+
+/// One step for two others, the right one of which is for `part` and applies the rules `own` already.
+priv fn Planner.plan_join(mut p: Planner, kind: JoinKind, l: u64, r: u64, in_left: expr.TableSet, part: u32, between: [u32], never: bool, own: [u32], after: [u32], wanted: [expr.Place]) -> u64 fails { expr.Error } {
+    let (left, right) = (p.slots[l].clone(), p.slots[r].clone())
+    let in_right = p.f.tables[part].clone()
+    let keys: Vec<expr.Equality> = []
+    let others: Vec<u32> = []
+    for i in between {
+        let .Some(e) = p.c.equality(i, in_left, in_right)? else {
+            others.push(i)
+            continue
+        }
+        keys.push(expr.Equality { left: moved(e.left) { x => place_in(left, right, x) }, right: moved(e.right) { x => place_in(left, right, x) }, of: e.of })
+    }
+    let filter: Option<expr.Program> = if never && !(kind is .Left) { .Some(expr.Program.never()) } else { p.joined_filter(others, left, right)? }
+    let reach: Option<Reach> = if kind is .Full { .None } else { p.reach(r, part, own, between, keys.len() > 0, in_left, left, right)? }
+    let out: Vec<expr.Place> = []
+    for x in wanted { out.push(place_in(left, right, x)) }
+    p.add_step(.Join { join: Join { kind, left: l, right: r, reach, keys, filter, after: p.joined_filter(after, left, right)?, out } }, wanted.to_vec())
+}
+
+priv fn place_in(left: [expr.Place], right: [expr.Place], x: expr.Place) -> expr.Place {
+    for i in 0..left.len { if left[i] == x { return expr.Place { table: 0, column: i.to_u32() } } }
+    for i in 0..right.len { if right[i] == x { return expr.Place { table: 1, column: i.to_u32() } } }
+    assert false
+    x
+}
+
+priv fn Planner.joined_filter(p: Planner, rules: [u32], left: [expr.Place], right: [expr.Place]) -> Option<expr.Program> fails { expr.Error } {
+    let .Some(f) = p.c.filter(rules)? else { return .None }
+    .Some(moved(f) { x => place_in(left, right, x) })
+}
+
+/// How many columns of a key are known.
+priv fn known_part(key: [u32], said: Vec<(u32, bool)>) -> u64 {
+    for i in 0..key.len() { if !said.contains((key[i], true)) { return i } }
+    key.len()
+}
+
+/// How to find the right step's rows by key, if the left ones say more about it than is known anyway.
+priv fn Planner.reach(mut p: Planner, r: u64, part: u32, own: [u32], between: [u32], has_keys: bool, in_left: expr.TableSet, left: [expr.Place], right: [expr.Place]) -> Option<Reach> fails { expr.Error } {
+    let .Table { pick } = p.steps[r] else { return .None }
+    let .Table { at } = p.f.parts[part] else { return .None }
+    let key = pick.shape.key.clone()
+    let said = p.c.pinned(own, at, expr.TableSet.of([]))
+    let before = known_part(key, said)
+    let new = p.c.pinned(between, at, in_left)
+    for x in new { said.push(x) }
+    let with = known_part(key, said)
+    // A range helps too, if there's no better way.
+    let has_range = !has_keys && with < key.len() && new.contains((key[with], false))
+    if with == before && !has_range { return .None }
+    let pins = p.c.pins(own, at, expr.TableSet.of([]))?
+    for x in p.c.pins(between, at, in_left)? { pins.push(expr.Pin { column: x.column, op: x.op, value: moved(x.value) { y => place_in(left, right, y) } }) }
+    for i in 0..pins.len() { pins[i].column.table = 0 }
+    .Some(Reach { pins, filter: p.joined_filter(between, left, right)? })
+}
+
+// ---- inner joins ----
+
+/// Takes plain joins apart, so that their tables can be joined in any order.
+priv fn Planner.flatten(p: Planner, part: u32, mut units: Vec<u32>, mut rules: Rules) {
+    if p.f.parts[part] is .Join { left, right, .. } && p.kinds[part] is .Inner {
+        p.flatten(left, mut units, mut rules)
+        p.flatten(right, mut units, mut rules)
+        for i in p.ons[part].all { rules.all.push(i) }
+        rules.never = rules.never || p.ons[part].never
+        return
+    }
+    units.push(part)
+}
+
+priv fn Planner.plan_group(mut p: Planner, parts: [u32], move rules: Rules, wanted: [expr.Place]) -> u64 fails { expr.Error } {
+    let units: Vec<u32> = []
+    let all = rules
+    for part in parts { p.flatten(part, mut units, mut all) }
+    if all.never { return p.add_step(.Nothing, wanted.to_vec()) }
+    // What each unit can check on its own, and what it takes several for.
+    let own: Vec<Vec<u32>> = []
+    for _ in units { own.push([]) }
+    let (loose, between): (Vec<u32>, Vec<u32>) = ([], [])
+    for i in all.all {
+        if p.c.needs_only(i, expr.TableSet.of([])) {
+            loose.push(i)
+            continue
+        }
+        let alone = false
+        for u in 0..units.len() {
+            if p.c.needs_only(i, p.f.tables[units[u]]) {
+                own[u].push(i)
+                alone = true
+                break
+            }
+        }
+        if !alone { between.push(i) }
+    }
+    let left: Vec<u64> = []
+    for u in 0..units.len() { left.push(u) }
+    let first = p.pick_first(units, own, between)
+    let _ = left.remove(first) catch { NotFound { .. } => 0 }
+    let start = own[first].clone()
+    for i in loose { start.push(i) }
+    let joined = p.f.tables[units[first]].clone()
+    let step = p.plan_part(units[first], start, of_tables(p.with_columns(wanted, between), joined))?
+    while left.len() > 0 {
+        let at = p.pick_next(units, own, between, left, joined)
+        let u = left[at]
+        let _ = left.remove(at) catch { NotFound { .. } => 0 }
+        let part = units[u]
+        let both = joined.clone()
+        both.add_all(p.f.tables[part])
+        let (now, later): (Vec<u32>, Vec<u32>) = ([], [])
+        for i in between { if p.c.needs_only(i, both) { now.push(i) } else { later.push(i) } }
+        let right = p.plan_part(part, own[u].clone(), of_tables(p.with_columns(wanted, between), p.f.tables[part]))?
+        step = p.plan_join(.Inner, step, right, joined, part, now, false, own[u], [], of_tables(p.with_columns(wanted, later), both))?
+        joined = both
+        between = later
+    }
+    step
+}
+
+/// How a unit is best found, given the rows of some others. Less is better.
+priv fn Planner.rank(p: Planner, part: u32, own: [u32], between: [u32], joined: expr.TableSet) -> u64 {
+    let both = joined.clone()
+    both.add_all(p.f.tables[part])
+    let now: Vec<u32> = []
+    for i in between { if p.c.needs_only(i, both) { now.push(i) } }
+    if p.f.parts[part] is .Table { at } {
+        let key = p.shape(at).key
+        let said = p.c.pinned(own, at, expr.TableSet.of([]))
+        for x in p.c.pinned(now, at, joined) { said.push(x) }
+        let known = known_part(key, said)
+        if known > 0 { return if known == key.len() { 0 } else { 1 } }
+    }
+    for i in now { if p.c.is_equality(i, joined, p.f.tables[part]) { return if own.is_empty() { 3 } else { 2 } } }
+    if joined.is_empty() { return if own.is_empty() { 3 } else { 2 } }
+    if now.is_empty() { 5 } else { 4 }
+}
+
+/// Starts with the unit that has the fewest rows, as far as anyone can tell. If that's no help, with one from which
+/// many others can be found by key.
+priv fn Planner.pick_first(p: Planner, units: [u32], own: [Vec<u32>], between: [u32]) -> u64 {
+    let (best, rank, reached) = (0u64, std.u64.MAX, 0u64)
+    for u in 0..units.len() {
+        let r = p.rank(units[u], own[u], [], expr.TableSet.of([]))
+        if r > rank { continue }
+        let n: u64 = 0
+        for o in 0..units.len() { if o != u && p.f.parts[units[o]] is .Table { .. } && p.rank(units[o], own[o], between, p.f.tables[units[u]]) == 0 { n += 1 } }
+        if r < rank || n > reached {
+            best = u
+            rank = r
+            reached = n
+        }
+    }
+    best
+}
+
+priv fn Planner.pick_next(p: Planner, units: [u32], own: [Vec<u32>], between: [u32], left: [u64], joined: expr.TableSet) -> u64 {
+    let (best, rank) = (0u64, std.u64.MAX)
+    for at in 0..left.len() {
+        let r = p.rank(units[left[at]], own[left[at]], between, joined)
+        if r < rank {
+            best = at
+            rank = r
+        }
+    }
+    best
+}

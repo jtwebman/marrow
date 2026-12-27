@@ -98,7 +98,13 @@ pub struct Tree {
 /// Checks the expressions of one query, in the order Postgres does: the first mistake is the one reported.
 pub struct Binder {
     ast: view sql.Ast
-    scope: view Scope
+    pub scope: Scope
+    /// The rest of this is for queries with joins: every table and join so far, those that expressions can name now and
+    /// in RETURNING, and which tables may be missing from a row.
+    entries: Vec<Entry>
+    sees: Vec<Visible>
+    returns: Vec<Visible>
+    nulled: Vec<bool>
     /// For literals such as 'now' and '2020-01-01 00:00' as a timestamptz.
     env: view types.Env
     all: Nodes
@@ -121,7 +127,7 @@ pub struct Binder {
 
 pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) -> Binder {
     Binder {
-        ast, scope, env, all: Nodes {}, calls: [], slots: 0, params: params.clone(), uses: [], part: .Target, within: 0
+        ast, scope: scope.clone(), entries: [], sees: [], returns: [], nulled: [], env, all: Nodes {}, calls: [], slots: 0, params: params.clone(), uses: [], part: .Target, within: 0
         aggregate_at: .None, column: .None, columns: 0, warnings: []
     }
 }
@@ -209,7 +215,7 @@ pub fn Binder.column(mut b: Binder, place: Place, at: u32) -> Bound {
 /// The table that a value is read from as it is, and the column's number in it from 1. Both are 0 for anything else.
 pub fn Binder.origin(b: Binder, v: Bound) -> (u32, u32) {
     match b.node(v.node).kind {
-        .Column(place) => {
+        .Column { place, .. } => {
             let id = b.scope.table(place.table.to_u64()).id
             if id == 0 { (0, 0) } else { (id, place.column + 1) }
         }
@@ -242,7 +248,7 @@ pub fn Binder.same(b: Binder, x: Bound, y: Bound) -> bool {
 /// In a query with aggregates and no GROUP BY, refuses columns outside of them. Give the outputs first, then HAVING.
 pub fn Binder.check_grouping(b: Binder, xs: [Bound]) fails { Error } {
     for x in xs {
-        if x.column is .Some(node) && b.node(node).kind is .Column { place } {
+        if x.column is .Some(node) && b.node(node).kind is .Column { place, .. } {
             let name = qualified_name(b.scope, place)
             fail b.error("42803", "column \"$name\" must appear in the GROUP BY clause or be used in an aggregate function", b.at(node))
         }
@@ -272,39 +278,39 @@ pub fn Binder.finish(move b: Binder) -> Tree fails { Error } {
 }
 
 /// The column that the whole expression is, if it's nothing more.
-pub fn Tree.place(t: Tree, x: Bound) -> Option<Place> { if t.all.nodes[x.node].kind is .Column { place } { .Some(place) } else { .None } }
+pub fn Tree.place(t: Tree, x: Bound) -> Option<Place> { if t.all.nodes[x.node].kind is .Column { place, .. } { .Some(place) } else { .None } }
 
 /// Every column that was named, once each.
 pub fn Tree.columns(t: Tree) -> Vec<Place> {
     let out: Vec<Place> = []
-    for n in t.all.nodes { if n.kind is .Column { place } && !out.contains(place) { out.push(place) } }
+    for n in t.all.nodes { if n.kind is .Column { place, .. } && !out.contains(place) { out.push(place) } }
     out
 }
 
-priv fn Binder.open(mut b: Binder, part: Part) {
+fn Binder.open(mut b: Binder, part: Part) {
     b.part = part
     b.column = .None
     b.aggregate_at = .None
 }
 
-priv fn Binder.close(b: Binder, node: u32) -> Bound {
+fn Binder.close(b: Binder, node: u32) -> Bound {
     let n = b.node(node)
     Bound { node, of: n.of, typmod: n.typmod, column: b.column, has_aggregates: b.aggregate_at.is_some() }
 }
 
 // ---- nodes ----
 
-priv fn Binder.node(b: Binder, id: u32) -> Node { b.all.nodes[id] }
+fn Binder.node(b: Binder, id: u32) -> Node { b.all.nodes[id] }
 
 priv fn Binder.at(b: Binder, id: u32) -> u32 { b.all.nodes[id].start }
 
 priv fn Binder.add(mut b: Binder, kind: Kind, of: types.Type, start: u32) -> u32 { put(mut b.all, Node { kind, of: .Some(of), start }) }
 
-priv fn Binder.error(b: Binder, code: str, message: str, at: u32) -> Error { broken(code, message, b.ast.position(at)) }
+fn Binder.error(b: Binder, code: str, message: str, at: u32) -> Error { broken(code, message, b.ast.position(at)) }
 
 priv fn Binder.cannot(b: Binder, feature: str, at: u32) -> Error { unsupported(feature, b.ast.position(at)) }
 
-priv fn Binder.moved_to(b: Binder, e: Error, at: u32) -> Error { Error { position: b.ast.position(at), ..e.clone() } }
+fn Binder.moved_to(b: Binder, e: Error, at: u32) -> Error { Error { position: b.ast.position(at), ..e.clone() } }
 
 priv fn Binder.value_error(b: Binder, e: types.Error, at: u32) -> Error { placed(e, b.ast.position(at)) }
 
@@ -391,13 +397,14 @@ priv fn Binder.column_ref(mut b: Binder, names: sql.Names, star: bool, at: u32) 
     if star { fail b.cannot("whole rows as a value", at) }
     if names.len > 3 { fail b.cannot("names with more than three parts", at) }
     // Finding the character takes a walk through the query, so only for an error.
+    if !b.visible(b.part).is_empty() { return try { b.find_joined(names, at)? } catch { e => fail b.moved_to(e, at) } }
     let place = try { b.find(names)? } catch { e => fail b.moved_to(e, at) }
     b.column_node(place, at)
 }
 
-priv fn Binder.column_node(mut b: Binder, place: Place, at: u32) -> u32 {
+fn Binder.column_node(mut b: Binder, place: Place, at: u32) -> u32 {
     let c = column_at(b.scope, place)
-    let id = put(mut b.all, Node { kind: .Column(place), of: .Some(c.of), typmod: c.typmod, start: at })
+    let id = put(mut b.all, Node { kind: .Column { place, nulled: b.nulled.get_cloned(place.table.to_u64()) ?? false }, of: .Some(c.of), typmod: c.typmod, start: at })
     if b.within == 0 && b.column is .None { b.column = .Some(id) }
     b.columns += 1
     id
@@ -437,7 +444,7 @@ priv fn Binder.logic(mut b: Binder, raw: sql.List<sql.Expr>, every: bool, at: u3
 }
 
 /// AND or OR of conditions that are already boolean.
-priv fn Binder.joined(mut b: Binder, args: [u32], every: bool, at: u32) -> u32 {
+fn Binder.joined(mut b: Binder, args: [u32], every: bool, at: u32) -> u32 {
     let list = put_ids(mut b.all, args)
     b.add(if every { .And(list) } else { .Or(list) }, .Bool, leftmost(at, b.at(args[0])))
 }
@@ -685,7 +692,7 @@ priv fn Binder.coerce(mut b: Binder, id: u32, to: types.Type, typmod: i32, conte
     .Some(b.add_cast(id, to, typmod, explicit, at))
 }
 
-priv fn Binder.add_cast(mut b: Binder, arg: u32, to: types.Type, typmod: i32, explicit: bool, at: u32) -> u32 {
+fn Binder.add_cast(mut b: Binder, arg: u32, to: types.Type, typmod: i32, explicit: bool, at: u32) -> u32 {
     put(mut b.all, Node { kind: .Cast { arg, explicit }, of: .Some(to), typmod, start: leftmost(at, b.at(arg)) })
 }
 
@@ -717,7 +724,7 @@ priv fn Binder.wrong_argument(b: Binder, what: str, want: types.Type, id: u32) -
     b.error("42804", "argument of $what must be type ${want.name()}, not type ${shown_type(b.node(id).of)}", b.at(id))
 }
 
-priv fn Binder.to_bool(mut b: Binder, id: u32, what: str) -> u32 fails { Error } {
+fn Binder.to_bool(mut b: Binder, id: u32, what: str) -> u32 fails { Error } {
     if b.node(id).of is .Some(.Bool) { return id }
     b.coerce(id, .Bool, types.NO_TYPMOD, .Assignment, sql.NOWHERE)? ?? fail b.wrong_argument(what, .Bool, id)
 }
@@ -725,7 +732,7 @@ priv fn Binder.to_bool(mut b: Binder, id: u32, what: str) -> u32 fails { Error }
 // ---- common types ----
 
 /// The one type that several values can take. `what` is what errors call the place: with "", it's `.None` when there is no such type.
-priv fn Binder.common_type(b: Binder, ids: [u32], what: str) -> Option<types.Type> fails { Error } {
+fn Binder.common_type(b: Binder, ids: [u32], what: str) -> Option<types.Type> fails { Error } {
     let best = b.node(ids[0]).of
     for id in ids {
         let .Some(t) = b.node(id).of else { continue }
@@ -812,7 +819,7 @@ priv fn Binder.shown_use(b: Binder, shown: str, left: Option<u32>, right: u32) -
 }
 
 /// `name` is the operator, and `shown` how it was written.
-priv fn Binder.operator(mut b: Binder, name: str, shown: str, left: Option<u32>, right: u32, at: u32) -> u32 fails { Error } {
+fn Binder.operator(mut b: Binder, name: str, shown: str, left: Option<u32>, right: u32, at: u32) -> u32 fails { Error } {
     let l = if left is .Some(x) { code_of(b.node(x).of) } else { NO_ARG }
     let how = b.shown_use(shown, left, right)
     let missing = "operator does not exist: $how"
