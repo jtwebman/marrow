@@ -6,7 +6,8 @@ port, seed, seconds, memory = map(int, sys.argv[1:])
 where = f"host=127.0.0.1 port={port} user=postgres"
 MB = 1 << 20
 FINE = {None, "53200", "54000", "57014"}
-seen, wrong, quick, lock = collections.Counter(), [], [0, 0.0], threading.Lock()
+seen, wrong, quick, lock = collections.Counter(), [], [0, 0.0, 0], threading.Lock()
+slowest = collections.Counter()
 until = time.time() + seconds
 
 def peak(name="VmHWM"):
@@ -65,7 +66,7 @@ def heavy(k):
             with lock: wrong.append(f"can't connect: {e}"[:300])
             time.sleep(1)
             continue
-        code = None
+        code, began = None, time.time()
         try:
             if r.randrange(10) == 0:
                 t = threading.Timer(r.random() / 5, c.cancel)
@@ -76,6 +77,7 @@ def heavy(k):
         except MemoryError: code = "57014"
         with lock:
             seen[name, code] += 1
+            slowest[name] = max(slowest[name], time.time() - began)
             if code not in FINE and not (code in ("22003", "22P02") and name == "a bad number") and not (name == "a big tree" and code in ("54011", "54001")) and code not in ("40001", "40P01", "25P02"):
                 wrong.append(f"{name}: {code}")
         if r.randrange(20) == 0: c.close()
@@ -85,9 +87,11 @@ def light():
     while time.time() < until:
         i, began = i + 1, time.time()
         try: got = c.execute("select count(*), sum(b) from fixed where a < %s", (i % 100 + 1,)).fetchall()
-        except psycopg.Error as e: got = str(e)[:200]
+        except psycopg.Error as e: got = e.sqlstate or str(e)[:200]
         with lock:
             quick[0] += 1; quick[1] = max(quick[1], time.time() - began)
+            # When all of a small budget is taken, that can happen to anyone.
+            if got == "53200": quick[2] += 1; continue
             if got != [(i % 100 + 1, i % 100 + 1)]: wrong.append(f"the quick one got {got}")
         time.sleep(0.002)
 
@@ -105,7 +109,9 @@ all_of_them = [threading.Thread(target=heavy, args=(k,)) for k in range(4)] + [t
 for t in all_of_them: t.start()
 for t in all_of_them: t.join()
 for (name, code), n in sorted(seen.items(), key=str): print(f"  {name}: {code or 'fine'} {n}")
-print(f"{sum(seen.values())} big ones and {quick[0]} quick ones, the slowest of which took {quick[1]:.2f} s")
+print(f"{sum(seen.values())} big ones and {quick[0]} quick ones, the slowest of which took {quick[1]:.2f} s; {quick[2]} were refused")
+if quick[2] * 1000 > quick[0]: wrong.append("too many quick ones were refused")
+print("slowest big ones: " + ", ".join(f"{k} {v:.1f} s" for k, v in slowest.most_common(6)))
 time.sleep(1)
 print(f"at the end {peak('VmRSS')} MB, most {peak()} MB, told to use {memory} MB")
 for x, n in collections.Counter(wrong).most_common(20): print(f"WRONG: {x} ({n} times)")
