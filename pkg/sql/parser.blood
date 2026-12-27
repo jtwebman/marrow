@@ -1,0 +1,405 @@
+namespace sql
+
+/// How deep a query's tree may be, so that code can walk it by recursion. Parentheses count too.
+pub const MAX_DEPTH: u32 = 1000
+
+/// Parses a string of statements with semicolons between them. Rejects exactly what Postgres 19
+/// does, with its message and position. What Marrow can't do yet fails with `.Unsupported`, but only
+/// where Postgres finds no mistake: a mistake after it wins.
+pub fn parse(sql: str) -> Ast fails { Error } {
+    let lex = Lexer.new(sql)?
+    let first = lex.read()
+    let p = Parser { lex, cur: first, ast: Ast {}, stack: [] }
+    p.statements()?
+    if p.unsupported is .Some(e) { fail e.clone() }
+    p.lex.finish(mut p.ast)
+    p.ast.sql = sql.clone()
+    p.ast
+}
+
+/// Recursive descent, with one function for each rule of Postgres's grammar that matters and
+/// precedence climbing for expressions. `cur` is the token Postgres's parser would look at next.
+struct Parser {
+    lex: Lexer
+    cur: Token
+    ahead: Option<Token> = .None
+    ahead2: Option<Token> = .None
+    ast: Ast
+    /// Items of the lists being read, innermost last.
+    stack: Vec<u32>
+    depth: u32 = 0
+    /// The first thing we understood but can't do.
+    unsupported: Option<Error> = .None
+}
+
+// Tokens
+
+pub fn Parser.tok(p: Parser) -> Tok { p.cur.tok }
+
+/// Where the current token starts.
+pub fn Parser.at(p: Parser) -> u32 { p.cur.from }
+
+/// The token after the current one.
+pub fn Parser.peek(mut p: Parser) -> Tok {
+    if p.ahead is .Some(t) { return t.tok }
+    let t = p.lex.read()
+    p.ahead = .Some(t)
+    t.tok
+}
+
+/// The token after that.
+pub fn Parser.peek2(mut p: Parser) -> Tok {
+    let _ = p.peek()
+    if p.ahead2 is .Some(t) { return t.tok }
+    let t = p.lex.read()
+    p.ahead2 = .Some(t)
+    t.tok
+}
+
+/// Takes the current token.
+pub fn Parser.take(mut p: Parser) -> Token {
+    let t = p.cur
+    if p.ahead is .Some(next) {
+        p.cur = next
+        p.ahead = p.ahead2
+        p.ahead2 = .None
+    } else {
+        p.cur = p.lex.read()
+    }
+    t
+}
+
+/// Takes the current token and says where it was.
+pub fn Parser.skip(mut p: Parser) -> u32 { p.take().from }
+
+pub fn Parser.eat(mut p: Parser, tok: Tok) -> bool {
+    if p.cur.tok != tok { return false }
+    let _ = p.take()
+    true
+}
+
+pub fn Parser.expect(mut p: Parser, tok: Tok) -> u32 fails { Error } {
+    if p.cur.tok != tok { fail p.unexpected() }
+    p.skip()
+}
+
+// Errors
+
+/// A mistake at the current token.
+pub fn Parser.unexpected(mut p: Parser) -> Error { p.mistake("syntax error") }
+
+/// `message at or near` the current token.
+pub fn Parser.mistake(mut p: Parser, message: str) -> Error {
+    if p.cur.tok is .Bad { return p.lex.take_error() }
+    p.lex.near(message, p.cur.from.to_u64(), p.cur.to.to_u64())
+}
+
+/// A mistake Postgres only sees once it has read up to the current token.
+pub fn Parser.refusal(mut p: Parser, code: Error.Code, message: str, at: u32) -> Error {
+    if p.cur.tok is .Bad { return p.lex.take_error() }
+    Error { code, message: message.clone(), position: p.lex.position(at) }
+}
+
+/// A mistake Postgres finds only after parsing, so any syntax error goes first.
+pub fn Parser.refuse_later(mut p: Parser, code: Error.Code, message: str, at: u32) {
+    if p.unsupported is .None { p.unsupported = .Some(Error { code, message: message.clone(), position: p.lex.position(at) }) }
+}
+
+pub fn Parser.wrong_with_hint(mut p: Parser, message: str, at: u32, hint: str) -> Error {
+    let e = p.wrong(message, at)
+    if !(p.cur.tok is .Bad) { e.hint = hint.clone() }
+    e
+}
+
+pub fn Parser.wrong(mut p: Parser, message: str, at: u32) -> Error { p.refusal(.SyntaxError, message, at) }
+
+/// Notes something Marrow can't do. Parsing goes on, in case the query is wrong anyway.
+pub fn Parser.cannot(mut p: Parser, feature: str, at: u32) {
+    if p.unsupported is .None { p.unsupported = .Some(p.unsupported_error(feature, at)) }
+}
+
+/// For what we don't even parse.
+pub fn Parser.cannot_parse(mut p: Parser, feature: str, at: u32) -> Error {
+    p.cannot(feature, at)
+    std.mem.replace(mut p.unsupported, .None) ?? p.unsupported_error(feature, at)
+}
+
+priv fn Parser.unsupported_error(p: Parser, feature: str, at: u32) -> Error {
+    Error { code: .Unsupported, message: "not supported yet: $feature", position: p.lex.position(at) }
+}
+
+priv fn Parser.too_deep(p: Parser) -> Error {
+    Error {
+        code: .TooDeep
+        message: "stack depth limit exceeded"
+        hint: "The query nests more than $MAX_DEPTH levels deep."
+        position: 0
+    }
+}
+
+/// Every function that can end up calling itself is between `enter` and `leave`.
+pub fn Parser.enter(mut p: Parser) fails { Error } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail p.too_deep() }
+}
+
+pub fn Parser.leave(mut p: Parser) { p.depth -= 1 }
+
+// Names
+
+priv fn Token.kind(t: Token) -> Option<Keyword.Kind> {
+    if t.word == 0 || t.tok is .FormatLa | .NotLa | .NullsLa | .WithLa | .WithoutLa { return .None }
+    .Some(KEYWORDS[t.word - 1].kind)
+}
+
+/// Can it name a column or table?
+pub fn Token.is_column_name(t: Token) -> bool { t.tok is .Ident || t.kind() is .Some(.Unreserved | .ColumnName) }
+
+/// Can it name a function or type?
+pub fn Token.is_function_name(t: Token) -> bool { t.tok is .Ident || t.kind() is .Some(.Unreserved | .TypeFunction) }
+
+pub fn Token.is_unreserved(t: Token) -> bool { t.tok is .Ident || t.kind() is .Some(.Unreserved | .ColumnName | .TypeFunction) }
+
+pub fn Token.is_reserved(t: Token) -> bool { t.kind() is .Some(.Reserved) }
+
+/// Can it come after a dot or AS?
+pub fn Token.is_label(t: Token) -> bool { t.tok is .Ident || t.kind() is .Some(_) }
+
+/// Can it name an output column without AS?
+pub fn Token.is_bare_label(t: Token) -> bool { t.tok is .Ident || (t.kind() is .Some(_) && KEYWORDS[t.word - 1].bare_label) }
+
+pub fn Parser.take_name(mut p: Parser) -> Text {
+    let t = p.take()
+    p.lex.name(t)
+}
+
+/// ColId in Postgres's grammar.
+pub fn Parser.name(mut p: Parser) -> Text fails { Error } {
+    if !p.cur.is_column_name() { fail p.unexpected() }
+    p.take_name()
+}
+
+/// ColLabel
+pub fn Parser.label(mut p: Parser) -> Text fails { Error } {
+    if !p.cur.is_label() { fail p.unexpected() }
+    p.take_name()
+}
+
+pub fn Parser.string(mut p: Parser) -> Text fails { Error } {
+    if !(p.tok() is .StringLit) { fail p.unexpected() }
+    p.take().text
+}
+
+pub fn Parser.names_mark(p: Parser) -> u32 { p.ast.names.len().to_u32() }
+
+pub fn Parser.push_name(mut p: Parser, name: Text) { p.ast.names.push(name) }
+
+/// The names pushed since the mark.
+pub fn Parser.names_since(p: Parser, mark: u32) -> Names { Names { start: mark, len: p.names_mark() - mark } }
+
+pub fn Parser.one_name(mut p: Parser, name: Text) -> Names {
+    let mark = p.names_mark()
+    p.push_name(name)
+    p.names_since(mark)
+}
+
+/// `a, b, c`
+pub fn Parser.name_list(mut p: Parser) -> Names fails { Error } {
+    let mark = p.names_mark()
+    loop {
+        let name = p.name()?
+        p.push_name(name)
+        if !p.eat(.Comma) { return p.names_since(mark) }
+    }
+}
+
+/// `(a, b, c)`
+pub fn Parser.names_in_parens(mut p: Parser) -> Names fails { Error } {
+    let _ = p.expect(.LParen)?
+    let names = p.name_list()?
+    let _ = p.expect(.RParen)?
+    names
+}
+
+/// `(a, b, c)` or nothing
+pub fn Parser.optional_names(mut p: Parser) -> Names fails { Error } {
+    if p.tok() is .LParen { p.names_in_parens()? } else { Names {} }
+}
+
+/// `a.b.c`
+pub fn Parser.dotted_name(mut p: Parser) -> Names fails { Error } {
+    let mark = p.names_mark()
+    let first = p.name()?
+    p.push_name(first)
+    while p.eat(.Dot) {
+        let next = p.label()?
+        p.push_name(next)
+    }
+    p.names_since(mark)
+}
+
+// Lists
+
+/// Starts a list: `push` its items, then `list_since` this mark.
+pub fn Parser.mark(p: Parser) -> u64 { p.stack.len() }
+
+pub fn Parser.push<T>(mut p: Parser, id: Id<T>) { p.stack.push(id.at) }
+
+/// Items kept apart from the stack, for two lists read at once.
+pub fn Parser.list_from<T>(mut p: Parser, items: [u32]) -> List<T> {
+    let list = List<T> { start: p.ast.ids.len().to_u32(), len: items.len().to_u32() }
+    for id in items { p.ast.ids.push(id) }
+    list
+}
+
+pub fn Parser.list_of<T>(mut p: Parser, id: Id<T>) -> List<T> {
+    let mark = p.mark()
+    p.push(id)
+    p.list_since(mark)
+}
+
+pub fn Parser.list_since<T>(mut p: Parser, mark: u64) -> List<T> {
+    let list = List<T> { start: p.ast.ids.len().to_u32(), len: (p.stack.len() - mark).to_u32() }
+    for i in mark..p.stack.len() { p.ast.ids.push(p.stack[i]) }
+    p.stack.truncate(mark)
+    list
+}
+
+// Nodes
+
+/// Adds a node of any kind but the three that have a height.
+priv fn append<T>(mut nodes: Vec<T>, move node: T) -> Id<T> {
+    nodes.push(node)
+    Id { at: (nodes.len() - 1).to_u32() }
+}
+
+pub fn Parser.add(mut p: Parser, expr: Expr, at: u32) -> Id<Expr> fails { Error } {
+    let height = p.checked_height(p.below(expr))?
+    p.ast.exprs.push(Node { expr, at, height })
+    Id { at: (p.ast.exprs.len() - 1).to_u32() }
+}
+
+pub fn Parser.add_select(mut p: Parser, select: Select) -> Id<Select> fails { Error } {
+    p.ast.selects.push(select)
+    let id = Id<Select> { at: (p.ast.selects.len() - 1).to_u32() }
+    p.measure_select(id)?
+    id
+}
+
+/// Works out a select's height again after it was changed.
+pub fn Parser.measure_select(mut p: Parser, id: Id<Select>) fails { Error } {
+    let height = p.checked_height(p.below_select(p.ast.select(id)))?
+    p.ast.selects[id.at].height = height
+}
+
+pub fn Parser.add_from(mut p: Parser, source: Source, at: u32) -> Id<From> fails { Error } {
+    let below: u32 = match source {
+        .Table { .. } => 0
+        .Subquery { select } => p.ast.select(select).height
+        .Function { call } => p.height(call)
+        .Join { left, right, on, .. } => {
+            let sides = std.num.max(p.ast.from(left).height, p.ast.from(right).height)
+            if on is .On(e) { std.num.max(sides, p.height(e)) } else { sides }
+        }
+    }
+    let height = p.checked_height(below)?
+    p.ast.froms.push(From { source, at, height })
+    Id { at: (p.ast.froms.len() - 1).to_u32() }
+}
+
+/// `a.b.c` as one text
+pub fn Parser.dotted(p: Parser, names: Names) -> str {
+    let shown = ""
+    for i in 0..names.len {
+        if i > 0 { shown.push(".") }
+        shown.push(p.lex.text(p.ast.names[names.start + i]))
+    }
+    shown
+}
+
+priv fn Parser.checked_height(p: Parser, below: u32) -> u32 fails { Error } {
+    if below >= MAX_DEPTH { fail p.too_deep() }
+    below + 1
+}
+
+priv fn Parser.height(p: Parser, id: Id<Expr>) -> u32 { p.ast.exprs[id.at].height }
+
+priv fn Parser.height_of(p: Parser, id: Option<Id<Expr>>) -> u32 { if id is .Some(e) { p.height(e) } else { 0 } }
+
+priv fn Parser.tallest(p: Parser, list: List<Expr>) -> u32 {
+    let most: u32 = 0
+    for i in 0..list.len { most = std.num.max(most, p.height(p.ast.item(list, i))) }
+    most
+}
+
+priv fn Parser.tallest_sort(p: Parser, list: List<Sort>) -> u32 {
+    let most: u32 = 0
+    for i in 0..list.len { most = std.num.max(most, p.height(p.ast.sort(p.ast.item(list, i)).expr)) }
+    most
+}
+
+/// The tallest thing under an expression.
+priv fn Parser.below(p: Parser, expr: Expr) -> u32 {
+    match expr {
+        .Const { .. } | .Param { .. } | .Column { .. } | .Session { .. } | .Default => 0
+        .Access { base, steps } => {
+            let most = p.height(base)
+            for i in 0..steps.len {
+                most = std.num.max(most, match p.ast.step(p.ast.item(steps, i)) {
+                    .Field(_) | .Star => 0
+                    .Index(e) => p.height(e)
+                    .Slice { low, high } => std.num.max(p.height_of(low), p.height_of(high))
+                })
+            }
+            most
+        }
+        .Unary { arg, .. } | .Not { arg } | .IsNull { arg, .. } | .IsTruth { arg, .. } | .Collate { arg, .. } | .Named { arg, .. } => p.height(arg)
+        .Binary { left, right, .. } | .IsDistinct { left, right, .. } | .NullIf { left, right } => std.num.max(p.height(left), p.height(right))
+        .And { args } | .Or { args } | .Coalesce { args } | .Greatest { args } | .Least { args } | .Builtin { args, .. } => p.tallest(args)
+        .Array { items } | .Row { items, .. } => p.tallest(items)
+        .In { arg, items, .. } => std.num.max(p.height(arg), p.tallest(items))
+        .InSelect { arg, select, .. } | .AnySelect { arg, select, .. } => std.num.max(p.height(arg), p.ast.select(select).height)
+        .Between { arg, low, high, .. } => std.num.max(p.height(arg), std.num.max(p.height(low), p.height(high)))
+        .Like { arg, pattern, escape, .. } => std.num.max(p.height(arg), std.num.max(p.height(pattern), p.height_of(escape)))
+        .AnyArray { arg, array, .. } => std.num.max(p.height(arg), p.height(array))
+        .Exists { select } | .Scalar { select } | .ArraySelect { select } => p.ast.select(select).height
+        .Case { arg, whens, otherwise } => {
+            let most = std.num.max(p.height_of(arg), p.height_of(otherwise))
+            for i in 0..whens.len {
+                let w = p.ast.when(p.ast.item(whens, i))
+                most = std.num.max(most, std.num.max(p.height(w.condition), p.height(w.result)))
+            }
+            most
+        }
+        .Cast { arg, to } => std.num.max(p.height(arg), p.tallest(p.ast.type_name(to).mods))
+        .Call { call } => {
+            let c = p.ast.call(call)
+            std.num.max(p.tallest(c.args), std.num.max(p.tallest_sort(c.order_by), p.height_of(c.filter)))
+        }
+    }
+}
+
+priv fn Parser.below_select(p: Parser, s: Select) -> u32 {
+    let body = match s.body {
+        .Query { distinct, targets, sources, filter, group_by, having } => {
+            let most = std.num.max(p.height_of(filter), std.num.max(p.tallest(group_by), p.height_of(having)))
+            if distinct is .On(items) { most = std.num.max(most, p.tallest(items)) }
+            for i in 0..targets.len { most = std.num.max(most, p.height(p.ast.target(p.ast.item(targets, i)).expr)) }
+            for i in 0..sources.len { most = std.num.max(most, p.ast.from(p.ast.item(sources, i)).height) }
+            most
+        }
+        .Values { rows } => {
+            let most: u32 = 0
+            for i in 0..rows.len { most = std.num.max(most, p.tallest(p.ast.row(p.ast.item(rows, i)).items)) }
+            most
+        }
+        .SetOp { left, right, .. } => std.num.max(p.ast.select(left).height, p.ast.select(right).height)
+    }
+    std.num.max(body, std.num.max(p.tallest_sort(s.order_by), std.num.max(p.height_of(s.limit), p.height_of(s.offset))))
+}
+
+pub fn Parser.add_call(mut p: Parser, call: Call, at: u32) -> Id<Expr> fails { Error } {
+    p.ast.calls.push(call)
+    p.add(.Call { call: Id { at: (p.ast.calls.len() - 1).to_u32() } }, at)?
+}
+

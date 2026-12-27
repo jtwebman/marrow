@@ -1,0 +1,1050 @@
+namespace sql
+
+// Precedence, loosest first. A right operand is read with the level above its operator's, so equal
+// operators group to the left. After an operator that doesn't group at all, another one of its
+// level is a mistake.
+const ANY_LEVEL: u8 = 1
+const OR: u8 = 2
+const AND: u8 = 3
+const NOT: u8 = 4
+const IS: u8 = 5
+const COMPARE: u8 = 6
+const LIKE: u8 = 7
+const OTHER_OPERATOR: u8 = 8
+const ADD: u8 = 9
+const MULTIPLY: u8 = 10
+const POWER: u8 = 11
+const AT: u8 = 12
+const COLLATE: u8 = 13
+const SIGN: u8 = 14
+const CAST: u8 = 15
+
+/// Postgres's a_expr is any expression. Its b_expr leaves out what would be ambiguous next to
+/// BETWEEN's AND, a column's constraints and POSITION's IN.
+@derive(Copy, Eq)
+enum Kind { Any, Plain }
+
+/// Where an outermost expression may end before a word that could also continue it.
+@derive(Copy, Eq)
+enum Stop {
+    Never
+    /// Before an output column's name: `SELECT 1 and` names it "and".
+    Label
+    /// SUBSTRING(a SIMILAR b ESCAPE c)
+    Similar
+}
+
+/// What was between parentheses.
+@derive(Copy)
+enum Group {
+    /// `at` is the outermost parenthesis.
+    Select { select: Id<Select>, at: u32 }
+    Exprs { items: List<Expr>, at: u32 }
+}
+
+/// What came after a name, or after a value that has no name.
+@derive(Copy)
+struct Path {
+    names: Names
+    /// The names end in `.*`.
+    star: bool
+    steps: List<Step>
+    /// There was something after a `*`.
+    broken: bool
+}
+
+/// The level of `t` as an operator between operands, or 0.
+priv fn level(tok: Tok, kind: Kind) -> u8 {
+    match tok {
+        .ColonColon => CAST
+        .Plus | .Minus => ADD
+        .Star | .Slash | .Percent => MULTIPLY
+        .Caret => POWER
+        .Less | .Greater | .Equal | .LessEq | .GreaterEq | .NotEq => COMPARE
+        .Op | .Operator => OTHER_OPERATOR
+        .Is => IS
+        _ => if kind is .Plain { 0 } else {
+            match tok {
+                .Collate => COLLATE
+                .At => AT
+                .And => AND
+                .Or => OR
+                .Isnull | .Notnull => IS
+                .Like | .Ilike | .Similar | .Between | .In | .NotLa => LIKE
+                _ => 0
+            }
+        }
+    }
+}
+
+priv fn starts_expr(t: Token, kind: Kind) -> bool {
+    match t.tok {
+        .Ident | .IntLit | .NumLit | .StringLit | .BitLit | .HexLit | .Op | .Param | .LParen | .Plus | .Minus => true
+        .NotLa | .Not | .Default | .Unique => kind is .Any
+        .Case | .Cast | .Array | .True | .False | .Null | .CurrentDate | .CurrentTime | .CurrentTimestamp | .Localtime | .Localtimestamp | .CurrentRole | .CurrentUser | .SessionUser | .User | .CurrentCatalog | .SystemUser => true
+        _ => t.is_unreserved()
+    }
+}
+
+pub fn Parser.expr(mut p: Parser) -> Id<Expr> fails { Error } { p.expr_from(ANY_LEVEL, .Any)? }
+
+pub fn Parser.plain_expr(mut p: Parser) -> Id<Expr> fails { Error } { p.expr_from(ANY_LEVEL, .Plain)? }
+
+pub fn Parser.expr_until(mut p: Parser, stop: Stop) -> Id<Expr> fails { Error } {
+    p.enter()?
+    let left = p.operand(.Any)?
+    let e = p.operators(left, ANY_LEVEL, .Any, stop)?
+    p.leave()
+    e
+}
+
+/// An expression whose operators are all of `least` or tighter.
+priv fn Parser.expr_from(mut p: Parser, least: u8, kind: Kind) -> Id<Expr> fails { Error } {
+    p.enter()?
+    let left = p.operand(kind)?
+    let e = p.operators(left, least, kind, .Never)?
+    p.leave()
+    e
+}
+
+/// Goes on with an expression whose first operand was read already.
+pub fn Parser.expr_after(mut p: Parser, left: Id<Expr>) -> Id<Expr> fails { Error } { p.operators(left, ANY_LEVEL, .Any, .Never)? }
+
+/// The same for an operand with a sign in front, so only what binds tighter than the sign.
+pub fn Parser.signed_after(mut p: Parser, left: Id<Expr>) -> Id<Expr> fails { Error } { p.operators(left, SIGN, .Any, .Never)? }
+
+pub fn Parser.expr_list(mut p: Parser) -> List<Expr> fails { Error } {
+    let mark = p.mark()
+    loop {
+        let e = p.expr()?
+        p.push(e)
+        if !p.eat(.Comma) { return p.list_since(mark) }
+    }
+}
+
+pub fn Parser.expr_in_parens(mut p: Parser) -> Id<Expr> fails { Error } {
+    let _ = p.expect(.LParen)?
+    let e = p.expr()?
+    let _ = p.expect(.RParen)?
+    e
+}
+
+/// `(a, b)`
+pub fn Parser.exprs_in_parens(mut p: Parser) -> List<Expr> fails { Error } {
+    let _ = p.expect(.LParen)?
+    let items = p.expr_list()?
+    let _ = p.expect(.RParen)?
+    items
+}
+
+priv fn Parser.pair(mut p: Parser, a: Id<Expr>, b: Id<Expr>) -> List<Expr> {
+    let mark = p.mark()
+    p.push(a)
+    p.push(b)
+    p.list_since(mark)
+}
+
+/// Something with only prefix operators.
+priv fn Parser.operand(mut p: Parser, kind: Kind) -> Id<Expr> fails { Error } {
+    match p.tok() {
+        .Plus | .Minus => {
+            let minus = p.tok() is .Minus
+            let sign = p.take()
+            let arg = p.expr_from(SIGN, kind)?
+            return p.signed(minus, sign, arg)?
+        }
+        .Op => { return p.prefix(kind)? }
+        .Operator => if p.peek() is .LParen { return p.prefix(kind)? }
+        .Not | .NotLa => if kind is .Any {
+            let at = p.skip()
+            let arg = p.expr_from(NOT, .Any)?
+            return p.add(.Not { arg }, at)?
+        }
+        .Unique => if kind is .Any {
+            let at = p.skip()
+            let _ = p.nulls_distinct()?
+            let _ = p.select_in_parens()?
+            fail p.refusal(.Unsupported, "UNIQUE predicate is not yet implemented", at)
+        }
+        .Default => if kind is .Any {
+            let at = p.skip()
+            return p.add(.Default, at)?
+        }
+        _ => {}
+    }
+    let start = p.at()
+    let e = p.simple()?
+    if kind is .Any && p.tok() is .Overlaps { p.overlaps(e, start)? } else { e }
+}
+
+priv fn Parser.prefix(mut p: Parser, kind: Kind) -> Id<Expr> fails { Error } {
+    let at = p.at()
+    let op = p.operator()?
+    let arg = p.expr_from(OTHER_OPERATOR + 1, kind)?
+    p.add(.Unary { op, arg }, at)?
+}
+
+/// A sign in front of `arg`. A minus is folded into a number.
+pub fn Parser.signed(mut p: Parser, minus: bool, sign: Token, arg: Id<Expr>) -> Id<Expr> fails { Error } {
+    let node = p.ast.node(arg)
+    if minus && node.expr is .Const { value, token, negated } && value is .Int(_) | .Number(_) {
+        p.ast.exprs[arg.at].expr = .Const { value, token, negated: !negated }
+        p.ast.exprs[arg.at].at = sign.from
+        return arg
+    }
+    let op = p.one_name(sign.text)
+    p.add(.Unary { op, arg }, sign.from)?
+}
+
+/// The operator's text if the current token is one.
+pub fn Parser.operator_text(mut p: Parser) -> Option<Text> {
+    match p.tok() {
+        .Op | .Plus | .Minus | .Star | .Slash | .Percent | .Caret | .Less | .Greater | .Equal | .LessEq | .GreaterEq => .Some(p.cur.text)
+        // `!=` is only another way to write it.
+        .NotEq => .Some(p.lex.add_text("<>"))
+        _ => .None
+    }
+}
+
+/// `+` or `OPERATOR(schema.+)`
+pub fn Parser.operator(mut p: Parser) -> Names fails { Error } {
+    if !(p.tok() is .Operator) {
+        let .Some(text) = p.operator_text() else { fail p.unexpected() }
+        let _ = p.skip()
+        return p.one_name(text)
+    }
+    let _ = p.skip()
+    let _ = p.expect(.LParen)?
+    let op = p.qualified_operator()?
+    let _ = p.expect(.RParen)?
+    op
+}
+
+/// `schema.+`
+pub fn Parser.qualified_operator(mut p: Parser) -> Names fails { Error } {
+    let mark = p.names_mark()
+    loop {
+        if p.operator_text() is .Some(text) {
+            let _ = p.skip()
+            p.push_name(text)
+            return p.names_since(mark)
+        }
+        let name = p.name()?
+        p.push_name(name)
+        let _ = p.expect(.Dot)?
+    }
+}
+
+/// Extends `left` with operators of `least` or tighter.
+priv fn Parser.operators(mut p: Parser, left: Id<Expr>, least: u8, kind: Kind, stop: Stop) -> Id<Expr> fails { Error } {
+    let e = left
+    loop {
+        let tok = p.tok()
+        let l = level(tok, kind)
+        if l < least || p.stops(stop) { return e }
+        e = if tok is .And | .Or { p.logic(e, l, stop)? } else { p.infix(e, l, kind)? }
+    }
+}
+
+priv fn Parser.stops(mut p: Parser, stop: Stop) -> bool {
+    match stop {
+        .Never => false
+        .Label => p.cur.is_bare_label() && !p.operator_follows()
+        .Similar => p.tok() is .Similar && !(p.peek() is .To)
+    }
+}
+
+/// Whether the current word, which could also be a column's name, is an operator here.
+priv fn Parser.operator_follows(mut p: Parser) -> bool {
+    let next = p.peek()
+    let .Some(after) = p.ahead else { return true }
+    match p.tok() {
+        .And | .Or => starts_expr(after, .Any)
+        .Like | .Ilike => starts_expr(after, .Any) || next is .Any | .Some | .All
+        .Is => next is .Not | .Null | .True | .False | .Unknown | .Distinct | .Document | .Normalized | .Nfc | .Nfd | .Nfkc | .Nfkd | .Json
+        .Between => next is .Symmetric | .Asymmetric || starts_expr(after, .Plain)
+        .In | .Operator => next is .LParen
+        .Similar => next is .To
+        .At => next is .Time | .Local
+        .Collate => after.is_column_name()
+        _ => true
+    }
+}
+
+/// `a AND b AND c` is one node however long it is.
+priv fn Parser.logic(mut p: Parser, left: Id<Expr>, l: u8, stop: Stop) -> Id<Expr> fails { Error } {
+    let tok = p.tok()
+    let at = p.at()
+    let mark = p.mark()
+    p.push(left)
+    while p.tok() == tok && !p.stops(stop) {
+        let _ = p.skip()
+        let next = p.expr_from(l + 1, .Any)?
+        p.push(next)
+    }
+    let args = p.list_since(mark)
+    p.add(if tok is .And { .And { args } } else { .Or { args } }, at)?
+}
+
+/// A mistake if the next operator is of level `l` too.
+priv fn Parser.no_chain(mut p: Parser, l: u8, kind: Kind) fails { Error } {
+    if level(p.tok(), kind) == l { fail p.unexpected() }
+}
+
+priv fn Parser.infix(mut p: Parser, left: Id<Expr>, l: u8, kind: Kind) -> Id<Expr> fails { Error } {
+    let at = p.at()
+    match p.tok() {
+        .ColonColon => {
+            let _ = p.skip()
+            let to = p.type_name()?
+            p.add(.Cast { arg: left, to }, at)?
+        }
+        .Collate => {
+            let _ = p.skip()
+            let collation = p.dotted_name()?
+            p.add(.Collate { arg: left, collation }, at)?
+        }
+        .At => {
+            let _ = p.skip()
+            if p.eat(.Local) {
+                let args = p.list_of(left)
+                return p.add(.Builtin { function: .Timezone, args }, NOWHERE)?
+            }
+            let _ = p.expect(.Time)?
+            let _ = p.expect(.Zone)?
+            let zone = p.expr_from(AT + 1, .Any)?
+            let args = p.pair(zone, left)
+            p.add(.Builtin { function: .Timezone, args }, at)?
+        }
+        .Is => p.is_test(left, kind)?
+        .Isnull | .Notnull => {
+            let negated = p.take().tok is .Notnull
+            p.add(.IsNull { arg: left, negated }, at)?
+        }
+        .NotLa => {
+            let _ = p.skip()
+            p.matching(left, true, at)?
+        }
+        .Like | .Ilike | .Similar | .Between | .In => p.matching(left, false, at)?
+        _ => {
+            let op = p.operator()?
+            if kind is .Any && p.tok() is .Any | .Some | .All { return p.any_or_all(left, op, at)? }
+            let right = p.expr_from(l + 1, kind)?
+            if l == COMPARE { p.no_chain(COMPARE, kind)? }
+            p.add(.Binary { op, left, right }, at)?
+        }
+    }
+}
+
+priv fn Parser.is_test(mut p: Parser, left: Id<Expr>, kind: Kind) -> Id<Expr> fails { Error } {
+    let at = p.skip()
+    let negated = p.eat(.Not)
+    let tok = p.tok()
+    if tok is .Distinct {
+        let _ = p.skip()
+        let _ = p.expect(.From)?
+        let right = p.expr_from(IS + 1, kind)?
+        p.no_chain(IS, kind)?
+        return p.add(.IsDistinct { left, right, negated }, at)?
+    }
+    if tok is .Document {
+        let _ = p.skip()
+        p.cannot("XML", at)
+        return left
+    }
+    if kind is .Plain { fail p.unexpected() }
+    match tok {
+        .Null => {
+            let _ = p.skip()
+            p.add(.IsNull { arg: left, negated }, at)?
+        }
+        .True | .False | .Unknown => {
+            let _ = p.skip()
+            let truth: Truth = if tok is .True { .True } else if tok is .False { .False } else { .Unknown }
+            p.add(.IsTruth { arg: left, truth, negated }, at)?
+        }
+        .Normalized | .Nfc | .Nfd | .Nfkc | .Nfkd => {
+            let args = if tok is .Normalized {
+                let _ = p.skip()
+                p.list_of(left)
+            } else {
+                let form = p.normal_form()?
+                let _ = p.expect(.Normalized)?
+                p.pair(left, form)
+            }
+            let e = p.add(.Builtin { function: .IsNormalized, args }, at)?
+            if negated { p.add(.Not { arg: e }, at)? } else { e }
+        }
+        .Json => {
+            let _ = p.skip()
+            if p.tok() is .Value | .Array | .Object | .Scalar { let _ = p.skip() }
+            if p.tok() is .With | .Without {
+                let _ = p.skip()
+                let _ = p.expect(.Unique)?
+                let _ = p.eat(.Keys)
+            }
+            p.cannot("IS JSON", at)
+            left
+        }
+        _ => fail p.unexpected()
+    }
+}
+
+/// NFC and so on, as the string Postgres's functions take.
+priv fn Parser.normal_form(mut p: Parser) -> Id<Expr> fails { Error } {
+    let form = match p.tok() {
+        .Nfc => "NFC"
+        .Nfd => "NFD"
+        .Nfkc => "NFKC"
+        .Nfkd => "NFKD"
+        _ => fail p.unexpected()
+    }
+    let text = p.lex.add_text(form)
+    let at = p.skip()
+    p.add(.Const { value: .String(text), token: NOWHERE, negated: false }, at)?
+}
+
+/// [NOT] LIKE, ILIKE, SIMILAR TO, BETWEEN and IN. `at` is where NOT is, if there is one.
+priv fn Parser.matching(mut p: Parser, left: Id<Expr>, negated: bool, at: u32) -> Id<Expr> fails { Error } {
+    let tok = p.take().tok
+    match tok {
+        .Like | .Ilike | .Similar => {
+            if tok is .Similar {
+                let _ = p.expect(.To)?
+            } else if p.tok() is .Any | .Some | .All {
+                let op = p.lex.add_text(match (tok is .Like, negated) {
+                    (true, false) => "~~"
+                    (true, true) => "!~~"
+                    (false, false) => "~~*"
+                    (false, true) => "!~~*"
+                })
+                let names = p.one_name(op)
+                return p.any_or_all(left, names, at)?
+            }
+            let pattern = p.expr_from(LIKE + 1, .Any)?
+            let escape: Option<Id<Expr>> = if p.eat(.Escape) { .Some(p.expr_from(LIKE + 1, .Any)?) } else { .None }
+            p.no_chain(LIKE, .Any)?
+            let kind: Like = if tok is .Like { .Like } else if tok is .Ilike { .Ilike } else { .Similar }
+            p.add(.Like { kind, arg: left, pattern, escape, negated }, at)?
+        }
+        .Between => {
+            let symmetric = p.eat(.Symmetric)
+            if !symmetric { let _ = p.eat(.Asymmetric) }
+            let low = p.plain_expr()?
+            let _ = p.expect(.And)?
+            let high = p.expr_from(LIKE + 1, .Any)?
+            p.no_chain(LIKE, .Any)?
+            p.add(.Between { arg: left, low, high, symmetric, negated }, at)?
+        }
+        _ => {
+            if !(p.tok() is .LParen) { fail p.unexpected() }
+            match p.group(true)? {
+                .Select { select, .. } => p.add(.InSelect { arg: left, select, negated }, at)?
+                .Exprs { items, .. } => p.add(.In { arg: left, items, negated }, at)?
+            }
+        }
+    }
+}
+
+/// `= ANY (..)`, after the operator.
+priv fn Parser.any_or_all(mut p: Parser, left: Id<Expr>, op: Names, at: u32) -> Id<Expr> fails { Error } {
+    let all = p.take().tok is .All
+    if !(p.tok() is .LParen) { fail p.unexpected() }
+    match p.group(false)? {
+        .Select { select, .. } => p.add(.AnySelect { arg: left, op, all, select }, at)?
+        .Exprs { items, .. } => {
+            let array = p.ast.item(items, 0)
+            p.add(.AnyArray { arg: left, op, all, array }, at)?
+        }
+    }
+}
+
+/// `(a, b) OVERLAPS (c, d)`, if what's before OVERLAPS is a row and not inside more parentheses.
+pub fn Parser.overlaps(mut p: Parser, left: Id<Expr>, start: u32) -> Id<Expr> fails { Error } {
+    let node = p.ast.node(left)
+    if node.at != start { return left }
+    let .Row { items, .. } = node.expr else { return left }
+    let at = p.skip()
+    let right_at = p.at()
+    let right = if p.eat(.Row) {
+        let _ = p.expect(.LParen)?
+        if p.tok() is .RParen { List<Expr> {} } else { p.expr_list()? }
+    } else {
+        let _ = p.expect(.LParen)?
+        let mark = p.mark()
+        let first = p.expr()?
+        p.push(first)
+        if !(p.tok() is .Comma) { fail p.unexpected() }
+        while p.eat(.Comma) {
+            let e = p.expr()?
+            p.push(e)
+        }
+        p.list_since(mark)
+    }
+    let _ = p.expect(.RParen)?
+    if items.len != 2 { fail p.wrong("wrong number of parameters on left side of OVERLAPS expression", start) }
+    if right.len != 2 { fail p.wrong("wrong number of parameters on right side of OVERLAPS expression", right_at) }
+    let mark = p.mark()
+    p.push(p.ast.item(items, 0))
+    p.push(p.ast.item(items, 1))
+    p.push(p.ast.item(right, 0))
+    p.push(p.ast.item(right, 1))
+    let args = p.list_since(mark)
+    p.add(.Builtin { function: .Overlaps, args }, at)?
+}
+
+/// Postgres's c_expr: anything that isn't made with an operator.
+pub fn Parser.simple(mut p: Parser) -> Id<Expr> fails { Error } {
+    match p.tok() {
+        .Ident => p.named()?
+        .IntLit | .NumLit | .StringLit | .BitLit | .HexLit => p.literal()?
+        .True | .False => {
+            let yes = p.tok() is .True
+            let at = p.skip()
+            p.add(.Const { value: .Bool(yes), token: at, negated: false }, at)?
+        }
+        .Null => {
+            let at = p.skip()
+            p.add(.Const { value: .Null, token: at, negated: false }, at)?
+        }
+        .Param => {
+            let t = p.take()
+            let e = p.add(.Param { number: t.value }, t.from)?
+            p.access(e)?
+        }
+        .LParen => {
+            let g = p.group(true)?
+            p.group_value(g)?
+        }
+        .Case => p.case_expr()?
+        .Array => {
+            let at = p.skip()
+            if p.tok() is .LParen {
+                let select = p.select_in_parens()?
+                p.add(.ArraySelect { select }, at)?
+            } else {
+                p.array_items(at)?
+            }
+        }
+        .Exists => if p.peek() is .LParen {
+            let at = p.skip()
+            let select = p.select_in_parens()?
+            p.add(.Exists { select }, at)?
+        } else {
+            p.named()?
+        }
+        .Row => if p.peek() is .LParen {
+            let at = p.skip()
+            let _ = p.skip()
+            let items = if p.tok() is .RParen { List<Expr> {} } else { p.expr_list()? }
+            let _ = p.expect(.RParen)?
+            p.add(.Row { items, explicit: true }, at)?
+        } else {
+            p.named()?
+        }
+        _ => {
+            if p.starts_special() { return p.special()? }
+            if p.starts_typed_literal() { return p.typed_literal()? }
+            p.named()?
+        }
+    }
+}
+
+pub fn Parser.literal(mut p: Parser) -> Id<Expr> fails { Error } {
+    let t = p.take()
+    let value: Value = match t.tok {
+        .IntLit => .Int(t.value)
+        .NumLit => .Number(t.text)
+        .StringLit => .String(t.text)
+        .BitLit => .Bits(t.text)
+        _ => .Hex(t.text)
+    }
+    p.add(.Const { value, token: t.from, negated: false }, t.from)?
+}
+
+/// Parentheses in an expression: a subquery, however many parentheses it's in, or expressions.
+/// Which of them it is can depend on what comes after an inner pair, as in `((SELECT 1) + 1)` and
+/// `((SELECT 1) UNION SELECT 2)`.
+priv fn Parser.group(mut p: Parser, several: bool) -> Group fails { Error } {
+    p.enter()?
+    let at = p.expect(.LParen)?
+    let mark = p.mark()
+    let first = if p.starts_select() {
+        let select = p.select()?
+        let _ = p.expect(.RParen)?
+        p.leave()
+        return .Select { select, at }
+    } else if p.tok() is .LParen {
+        let inner = p.group(true)?
+        if inner is .Select { select, .. } && (p.tok() is .RParen || p.select_goes_on()) {
+            let whole = if p.tok() is .RParen { select } else { p.select_after(select)? }
+            let _ = p.expect(.RParen)?
+            p.leave()
+            return .Select { select: whole, at }
+        }
+        let start = p.at_of(inner)
+        let value = p.group_value(inner)?
+        let left = if p.tok() is .Overlaps { p.overlaps(value, start)? } else { value }
+        p.expr_after(left)?
+    } else {
+        p.expr()?
+    }
+    p.push(first)
+    while p.tok() is .Comma {
+        if !several { fail p.unexpected() }
+        let _ = p.skip()
+        let e = p.expr()?
+        p.push(e)
+    }
+    let _ = p.expect(.RParen)?
+    p.leave()
+    .Exprs { items: p.list_since(mark), at }
+}
+
+priv fn Parser.at_of(p: Parser, g: Group) -> u32 { match g { .Select { at, .. } | .Exprs { at, .. } => at } }
+
+/// A group as a value: a subquery, a row, or just the expression inside.
+priv fn Parser.group_value(mut p: Parser, g: Group) -> Id<Expr> fails { Error } {
+    match g {
+        .Select { select, at } => {
+            let e = p.add(.Scalar { select }, at)?
+            p.access(e)?
+        }
+        .Exprs { items, at } => if items.len == 1 {
+            p.access(p.ast.item(items, 0))?
+        } else {
+            p.add(.Row { items, explicit: false }, at)?
+        }
+    }
+}
+
+priv fn Parser.case_expr(mut p: Parser) -> Id<Expr> fails { Error } {
+    let at = p.skip()
+    let arg: Option<Id<Expr>> = if p.tok() is .When { .None } else { .Some(p.expr()?) }
+    let mark = p.mark()
+    loop {
+        let when_at = p.expect(.When)?
+        let condition = p.expr()?
+        let _ = p.expect(.Then)?
+        let result = p.expr()?
+        p.push(append(mut p.ast.whens, When { condition, result, at: when_at }))
+        if !(p.tok() is .When) { break }
+    }
+    let whens = p.list_since(mark)
+    let otherwise: Option<Id<Expr>> = if p.eat(.Else) { .Some(p.expr()?) } else { .None }
+    let _ = p.expect(.End)?
+    p.add(.Case { arg, whens, otherwise }, at)?
+}
+
+/// `[1, 2]` after ARRAY, or inside one: `[[1, 2], [3, 4]]`.
+priv fn Parser.array_items(mut p: Parser, at: u32) -> Id<Expr> fails { Error } {
+    p.enter()?
+    let _ = p.expect(.LBracket)?
+    let mark = p.mark()
+    let nested = p.tok() is .LBracket
+    if !(p.tok() is .RBracket) {
+        loop {
+            let item = if nested { p.array_items(p.at())? } else { p.expr()? }
+            p.push(item)
+            if !p.eat(.Comma) { break }
+        }
+    }
+    let _ = p.expect(.RBracket)?
+    let items = p.list_since(mark)
+    p.leave()
+    p.add(.Array { items }, at)?
+}
+
+// Names, with what comes after them
+
+/// Reads `.a`, `.*` and `[1]`. While `join`, fields before the first subscript join `first` as names.
+pub fn Parser.path(mut p: Parser, first: Option<Text>, join: bool) -> Path fails { Error } {
+    let names = p.names_mark()
+    if first is .Some(name) { p.push_name(name) }
+    let mark = p.mark()
+    let path = Path { names: p.names_since(names), star: false, steps: List {}, broken: false }
+    let any_star = false
+    let joining = join
+    loop {
+        if !(p.tok() is .Dot | .LBracket) { break }
+        path.broken = path.broken || any_star
+        if p.tok() is .LBracket {
+            joining = false
+            let step = p.subscript()?
+            p.push(append(mut p.ast.steps, step))
+            continue
+        }
+        let _ = p.skip()
+        if p.eat(.Star) {
+            any_star = true
+            if joining { path.star = true } else { p.push(append(mut p.ast.steps, .Star)) }
+        } else {
+            let name = p.label()?
+            if joining {
+                p.push_name(name)
+                path.names.len += 1
+            } else {
+                p.push(append(mut p.ast.steps, .Field(name)))
+            }
+        }
+    }
+    path.steps = p.list_since(mark)
+    path
+}
+
+/// A path where `*` may only be last.
+pub fn Parser.sound_path(mut p: Parser, first: Option<Text>, join: bool) -> Path fails { Error } {
+    let path = p.path(first, join)?
+    if path.broken { fail p.mistake("improper use of \"*\"") }
+    path
+}
+
+priv fn Parser.subscript(mut p: Parser) -> Step fails { Error } {
+    let _ = p.expect(.LBracket)?
+    let low: Option<Id<Expr>> = if p.tok() is .Colon { .None } else { .Some(p.expr()?) }
+    let step: Step = if p.eat(.Colon) {
+        let high: Option<Id<Expr>> = if p.tok() is .RBracket { .None } else { .Some(p.expr()?) }
+        .Slice { low, high }
+    } else if low is .Some(e) {
+        .Index(e)
+    } else {
+        fail p.unexpected()
+    }
+    let _ = p.expect(.RBracket)?
+    step
+}
+
+/// `value` with any `.a` and `[1]` after it.
+priv fn Parser.access(mut p: Parser, value: Id<Expr>) -> Id<Expr> fails { Error } {
+    if !(p.tok() is .Dot | .LBracket) { return value }
+    let path = p.sound_path(.None, false)?
+    p.add(.Access { base: value, steps: path.steps }, p.ast.node(value).at)?
+}
+
+/// A column, a function call or a literal with a type in front.
+priv fn Parser.named(mut p: Parser) -> Id<Expr> fails { Error } {
+    let t = p.cur
+    if !t.is_column_name() && !t.is_function_name() { fail p.unexpected() }
+    let name = p.take_name()
+    let path = if t.is_column_name() { p.path(.Some(name), true)? } else { Path { names: p.one_name(name), star: false, steps: List {}, broken: false } }
+    if p.tok() is .LParen | .StringLit {
+        if path.names.len == 1 && !t.is_function_name() || path.star || path.steps.len > 0 { fail p.unexpected() }
+        if p.tok() is .StringLit { return p.literal_of(TypeName { base: .Named(path.names), at: t.from })? }
+        let (call, order_at) = p.call_args(path.names)?
+        // `f(1) 'x'`: a type with modifiers after all.
+        if p.tok() is .StringLit && order_at != ODD_CALL {
+            for i in 0..call.args.len {
+                let arg = p.ast.node(p.ast.item(call.args, i))
+                if arg.expr is .Named { .. } { fail p.wrong("type modifier cannot have parameter name", arg.at) }
+            }
+            if call.order_by.len > 0 { fail p.wrong("type modifier cannot have ORDER BY", order_at) }
+            return p.literal_of(TypeName { base: .Named(path.names), mods: call.args, at: t.from })?
+        }
+        return p.call_rest(call, t.from)?
+    }
+    if !t.is_column_name() { fail p.unexpected() }
+    if path.broken { fail p.mistake("improper use of \"*\"") }
+    let column = p.add(.Column { names: path.names, star: path.star }, t.from)?
+    if path.steps.len == 0 { column } else { p.add(.Access { base: column, steps: path.steps }, t.from)? }
+}
+
+/// `date '2020-01-01'`, at the string.
+priv fn Parser.literal_of(mut p: Parser, type_name: TypeName) -> Id<Expr> fails { Error } {
+    let to = append(mut p.ast.types, type_name)
+    if !(p.tok() is .StringLit) { fail p.unexpected() }
+    let arg = p.literal()?
+    p.add(.Cast { arg, to }, NOWHERE)?
+}
+
+// Function calls
+
+/// Stands for ORDER BY's place in a call that can't be a type's modifiers: `f()`, `f(*)`,
+/// `f(DISTINCT a)` and `f(VARIADIC a)`.
+const ODD_CALL: u32 = 0xFFFF_FFFE
+
+/// The arguments, and where their ORDER BY is.
+pub fn Parser.call_args(mut p: Parser, function: Names) -> (Call, u32) fails { Error } {
+    let _ = p.expect(.LParen)?
+    let call = Call { function }
+    let order_at = NOWHERE
+    if p.eat(.Star) {
+        call.star = true
+        order_at = ODD_CALL
+    } else if p.tok() is .RParen {
+        order_at = ODD_CALL
+    } else {
+        let mark = p.mark()
+        let plain = !(p.tok() is .All | .Distinct)
+        if !plain {
+            call.distinct = p.take().tok is .Distinct
+            order_at = ODD_CALL
+        }
+        loop {
+            if plain && p.tok() is .Variadic {
+                let _ = p.skip()
+                call.variadic = true
+                order_at = ODD_CALL
+            }
+            let arg = p.argument()?
+            p.push(arg)
+            if call.variadic || !p.eat(.Comma) { break }
+        }
+        call.args = p.list_since(mark)
+        if p.tok() is .Order {
+            let at = p.at()
+            call.order_by = p.order_by()?
+            if order_at != ODD_CALL { order_at = at }
+        }
+    }
+    let _ = p.expect(.RParen)?
+    (call, order_at)
+}
+
+/// `a` or `name => a`
+priv fn Parser.argument(mut p: Parser) -> Id<Expr> fails { Error } {
+    if !p.cur.is_function_name() || !(p.peek() is .ColonEq | .FatArrow) { return p.expr()? }
+    let at = p.at()
+    let name = p.take_name()
+    let _ = p.skip()
+    let arg = p.expr()?
+    p.add(.Named { name, arg }, at)?
+}
+
+/// WITHIN GROUP, FILTER, IGNORE NULLS and OVER.
+priv fn Parser.call_rest(mut p: Parser, c: Call, at: u32) -> Id<Expr> fails { Error } {
+    let call = c
+    let within = NOWHERE
+    if p.tok() is .Within {
+        within = p.skip()
+        let _ = p.expect(.Group)?
+        let _ = p.expect(.LParen)?
+        let _ = p.order_by()?
+        let _ = p.expect(.RParen)?
+        p.cannot("WITHIN GROUP", within)
+    }
+    if p.eat(.Filter) {
+        let _ = p.expect(.LParen)?
+        let _ = p.expect(.Where)?
+        call.filter = .Some(p.expr()?)
+        let _ = p.expect(.RParen)?
+    }
+    if p.tok() is .Ignore | .Respect {
+        p.cannot("IGNORE NULLS and RESPECT NULLS", p.at())
+        let _ = p.skip()
+        let _ = p.expect(.Nulls)?
+    }
+    if p.tok() is .Over {
+        p.cannot("window functions", p.at())
+        let _ = p.skip()
+        if p.tok() is .LParen { p.window()? } else { let _ = p.name()? }
+    }
+    if within != NOWHERE {
+        if call.order_by.len > 0 { fail p.wrong("cannot use multiple ORDER BY clauses with WITHIN GROUP", within) }
+        if call.distinct { fail p.wrong("cannot use DISTINCT with WITHIN GROUP", within) }
+        if call.variadic { fail p.wrong("cannot use VARIADIC with WITHIN GROUP", within) }
+    }
+    p.add_call(call, at)?
+}
+
+/// Whether the current word starts syntax of its own rather than being a name.
+pub fn Parser.starts_special(mut p: Parser) -> bool {
+    match p.tok() {
+        .CurrentDate | .CurrentTime | .CurrentTimestamp | .Localtime | .Localtimestamp | .CurrentRole | .CurrentUser | .SessionUser | .User | .CurrentCatalog | .SystemUser | .Cast => true
+        .CurrentSchema => !(p.peek() is .LParen)
+        .Collation => p.peek() is .For
+        .Coalesce | .Greatest | .Least | .Nullif | .Extract | .Position | .Substring | .Trim | .Overlay | .Treat | .Normalize | .Grouping | .MergeAction => p.peek() is .LParen
+        tok => is_xml_or_json(tok) && p.peek() is .LParen
+    }
+}
+
+priv fn is_xml_or_json(tok: Tok) -> bool {
+    match tok {
+        .Xmlconcat | .Xmlelement | .Xmlexists | .Xmlforest | .Xmlparse | .Xmlpi | .Xmlroot | .Xmlserialize => true
+        .Json | .JsonArray | .JsonArrayagg | .JsonExists | .JsonObject | .JsonObjectagg | .JsonQuery | .JsonScalar | .JsonSerialize | .JsonValue => true
+        _ => false
+    }
+}
+
+/// The functions with syntax of their own.
+pub fn Parser.special(mut p: Parser) -> Id<Expr> fails { Error } {
+    let t = p.cur
+    if is_xml_or_json(t.tok) {
+        let what = "${std.text.ascii_upper_str(KEYWORDS[t.word - 1].text)}()"
+        fail p.cannot_parse(what, t.from)
+    }
+    let at = p.skip()
+    let session: Option<SessionValue> = match t.tok {
+        .CurrentDate => .Some(.CurrentDate)
+        .CurrentTime => .Some(.CurrentTime)
+        .CurrentTimestamp => .Some(.CurrentTimestamp)
+        .Localtime => .Some(.LocalTime)
+        .Localtimestamp => .Some(.LocalTimestamp)
+        .CurrentRole => .Some(.CurrentRole)
+        .CurrentUser => .Some(.CurrentUser)
+        .SessionUser => .Some(.SessionUser)
+        .User => .Some(.User)
+        .CurrentCatalog => .Some(.CurrentCatalog)
+        .CurrentSchema => .Some(.CurrentSchema)
+        _ => .None
+    }
+    if session is .Some(value) {
+        let precision: i32 = - 1
+        if value is .CurrentTime | .CurrentTimestamp | .LocalTime | .LocalTimestamp && p.eat(.LParen) {
+            precision = p.integer()?.value
+            let _ = p.expect(.RParen)?
+        }
+        return p.add(.Session { value, precision }, at)?
+    }
+    if t.tok is .SystemUser { return p.add(.Builtin { function: .SystemUser, args: List {} }, at)? }
+    if t.tok is .Collation { let _ = p.expect(.For)? }
+    let _ = p.expect(.LParen)?
+    let expr: Expr = match t.tok {
+        .Cast | .Treat => {
+            let arg = p.expr()?
+            let _ = p.expect(.As)?
+            let to = p.type_name()?
+            if t.tok is .Treat { p.cannot("TREAT", at) }
+            .Cast { arg, to }
+        }
+        .Collation => {
+            let arg = p.expr()?
+            .Builtin { function: .PgCollationFor, args: p.list_of(arg) }
+        }
+        .Grouping => {
+            p.cannot("GROUPING", at)
+            .Coalesce { args: p.expr_list()? }
+        }
+        .MergeAction => {
+            p.cannot("MERGE", at)
+            .Default
+        }
+        .Coalesce => .Coalesce { args: p.expr_list()? }
+        .Greatest => .Greatest { args: p.expr_list()? }
+        .Least => .Least { args: p.expr_list()? }
+        .Nullif => {
+            let left = p.expr()?
+            let _ = p.expect(.Comma)?
+            .NullIf { left, right: p.expr()? }
+        }
+        .Extract => {
+            let field = p.extract_field()?
+            let _ = p.expect(.From)?
+            let from = p.expr()?
+            .Builtin { function: .Extract, args: p.pair(field, from) }
+        }
+        .Position => {
+            let part = p.plain_expr()?
+            let _ = p.expect(.In)?
+            let whole = p.plain_expr()?
+            .Builtin { function: .Position, args: p.pair(whole, part) }
+        }
+        .Trim => p.trim_args()?
+        .Normalize => {
+            let arg = p.expr()?
+            let args = if p.eat(.Comma) {
+                let form = p.normal_form()?
+                p.pair(arg, form)
+            } else {
+                p.list_of(arg)
+            }
+            .Builtin { function: .Normalize, args }
+        }
+        _ => { return p.substring_or_overlay(t, at)? }
+    }
+    let _ = p.expect(.RParen)?
+    p.add(expr, at)?
+}
+
+priv fn Parser.extract_field(mut p: Parser) -> Id<Expr> fails { Error } {
+    if p.tok() is .StringLit { return p.literal()? }
+    if !(p.tok() is .Ident | .Year | .Month | .Day | .Hour | .Minute | .Second) { fail p.unexpected() }
+    let at = p.at()
+    let name = p.take_name()
+    p.add(.Const { value: .String(name), token: NOWHERE, negated: false }, at)?
+}
+
+/// `TRIM(BOTH a FROM b)`, `TRIM(FROM b)` and `TRIM(b, a)`, after the parenthesis.
+priv fn Parser.trim_args(mut p: Parser) -> Expr fails { Error } {
+    let function: Builtin = match p.tok() {
+        .Leading => .Ltrim
+        .Trailing => .Rtrim
+        _ => .Btrim
+    }
+    if p.tok() is .Both | .Leading | .Trailing { let _ = p.skip() }
+    if p.eat(.From) { return .Builtin { function, args: p.expr_list()? } }
+    let args = p.expr_list()?
+    if args.len == 1 && p.eat(.From) {
+        let mark = p.mark()
+        loop {
+            let e = p.expr()?
+            p.push(e)
+            if !p.eat(.Comma) { break }
+        }
+        p.push(p.ast.item(args, 0))
+        args = p.list_since(mark)
+    }
+    .Builtin { function, args }
+}
+
+/// SUBSTRING and OVERLAY, after the parenthesis. They can also be called like any other function.
+priv fn Parser.substring_or_overlay(mut p: Parser, t: Token, at: u32) -> Id<Expr> fails { Error } {
+    let overlay = t.tok is .Overlay
+    let function: Builtin = if overlay { .Overlay } else { .Substring }
+    let mark = p.mark()
+    let special = false
+    if !(p.tok() is .RParen) {
+        let named = p.cur.is_function_name() && p.peek() is .ColonEq | .FatArrow
+        let first = if named { p.argument()? } else { p.expr_until(if overlay { .Never } else { .Similar })? }
+        p.push(first)
+        special = !named && (if overlay { p.tok() is .Placing } else { p.tok() is .From | .For | .Similar })
+        if special {
+            p.special_args(overlay)?
+        } else {
+            while p.eat(.Comma) {
+                let e = p.argument()?
+                p.push(e)
+            }
+        }
+    }
+    let args: List<Expr> = p.list_since(mark)
+    let _ = p.expect(.RParen)?
+    if special { return p.add(.Builtin { function, args }, at)? }
+    let name = p.lex.name(t)
+    p.add_call(Call { function: p.one_name(name), args }, at)?
+}
+
+/// `PLACING b FROM c FOR d`, `FROM b FOR c`, `FOR b FROM c` and `SIMILAR b ESCAPE c`: pushes the
+/// arguments in the function's order.
+priv fn Parser.special_args(mut p: Parser, overlay: bool) fails { Error } {
+    let tok = p.take().tok
+    let a = p.expr()?
+    if tok is .For {
+        let start = if p.eat(.From) {
+            p.expr()?
+        } else {
+            // From the start, and Postgres makes sure that no text is taken for a pattern.
+            let to = append(mut p.ast.types, TypeName { base: .Int4, at: NOWHERE })
+            a = p.add(.Cast { arg: a, to }, NOWHERE)?
+            p.add(.Const { value: .Int(1), token: NOWHERE, negated: false }, NOWHERE)?
+        }
+        p.push(start)
+        p.push(a)
+        return
+    }
+    p.push(a)
+    if tok is .Similar {
+        let _ = p.expect(.Escape)?
+        let escape = p.expr()?
+        p.push(escape)
+        return
+    }
+    if overlay {
+        let _ = p.expect(.From)?
+        let from = p.expr()?
+        p.push(from)
+    }
+    if p.eat(.For) {
+        let count = p.expr()?
+        p.push(count)
+    }
+}

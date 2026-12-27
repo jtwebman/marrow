@@ -1,0 +1,205 @@
+namespace sql
+
+// Postgres's bits for the fields of an interval.
+const YEAR: i32 = 4
+const MONTH: i32 = 2
+const DAY: i32 = 8
+const HOUR: i32 = 1024
+const MINUTE: i32 = 2048
+const SECOND: i32 = 4096
+const ALL_FIELDS: i32 = 0x7FFF
+
+/// Whether the current word starts a literal like `date '2020-01-01'` and isn't a column.
+pub fn Parser.starts_typed_literal(mut p: Parser) -> bool {
+    match p.tok() {
+        .Int | .Integer | .Smallint | .Bigint | .Real | .Boolean | .Json => p.peek() is .StringLit
+        .Float | .Decimal | .Dec | .Numeric | .Varchar | .Interval => p.peek() is .StringLit | .LParen
+        .Double => p.peek() is .Precision
+        .Bit | .Character | .Char | .Nchar => p.peek() is .StringLit | .LParen | .Varying
+        .National => p.peek() is .Character | .Char
+        .Timestamp | .Time => p.peek() is .StringLit | .LParen | .WithLa | .WithoutLa
+        _ => false
+    }
+}
+
+pub fn Parser.typed_literal(mut p: Parser) -> Id<Expr> fails { Error } {
+    let t = if p.tok() is .Interval { p.interval_literal_type()? } else { p.simple_type(true)? }
+    if !(p.tok() is .StringLit) { fail p.unexpected() }
+    let arg = p.literal()?
+    if t.base is .Interval { fields, precision } && precision < 0 && fields == 0 { t.base = p.interval_fields()? }
+    let to = append(mut p.ast.types, t)
+    p.add(.Cast { arg, to }, NOWHERE)?
+}
+
+/// `INTERVAL` or `INTERVAL(3)` before a string. Fields come after the string.
+pub fn Parser.interval_literal_type(mut p: Parser) -> TypeName fails { Error } {
+    let at = p.skip()
+    let precision = p.length()?
+    TypeName { base: .Interval { fields: if precision < 0 { 0 } else { ALL_FIELDS }, precision }, at }
+}
+
+/// Typename: with SETOF and array brackets.
+pub fn Parser.type_name(mut p: Parser) -> Id<TypeName> fails { Error } {
+    let set_of = p.eat(.Setof)
+    let t = p.simple_type(false)?
+    t.set_of = set_of
+    if p.eat(.Array) {
+        t.dimensions = 1
+        if p.eat(.LBracket) {
+            let _ = p.integer()?
+            let _ = p.expect(.RBracket)?
+        }
+    } else {
+        while p.eat(.LBracket) {
+            t.dimensions += 1
+            if !(p.tok() is .RBracket) { let _ = p.integer()? }
+            let _ = p.expect(.RBracket)?
+        }
+    }
+    append(mut p.ast.types, t)
+}
+
+pub fn Parser.integer(mut p: Parser) -> Token fails { Error } {
+    if !(p.tok() is .IntLit) { fail p.unexpected() }
+    p.take()
+}
+
+/// `(3)`, or -1 for nothing
+priv fn Parser.length(mut p: Parser) -> i32 fails { Error } {
+    if !p.eat(.LParen) { return - 1 }
+    let n = p.integer()?.value
+    let _ = p.expect(.RParen)?
+    n
+}
+
+/// `(3)` as a type's modifier, or none
+priv fn Parser.length_mod(mut p: Parser) -> List<Expr> fails { Error } {
+    if !p.eat(.LParen) { return List {} }
+    if !(p.tok() is .IntLit) { fail p.unexpected() }
+    let mark = p.mark()
+    let n = p.literal()?
+    p.push(n)
+    let _ = p.expect(.RParen)?
+    p.list_since(mark)
+}
+
+/// `(3, 'x')` as a type's modifiers, or none
+priv fn Parser.mods(mut p: Parser) -> List<Expr> fails { Error } {
+    if !p.eat(.LParen) { return List {} }
+    let mods = p.expr_list()?
+    let _ = p.expect(.RParen)?
+    mods
+}
+
+/// A type without array brackets. Before a literal, `char` and `bit` without a length are any length.
+pub fn Parser.simple_type(mut p: Parser, before_literal: bool) -> TypeName fails { Error } {
+    let t = p.cur
+    let type_name = TypeName { base: .Int4, at: t.from }
+    if t.tok is .Double && !(p.peek() is .Precision) || !(t.kind_is_type() || t.is_function_name()) {
+        if !t.is_function_name() { fail p.unexpected() }
+    } else if t.kind_is_type() {
+        let _ = p.skip()
+        match t.tok {
+            .Int | .Integer => {}
+            .Smallint => { type_name.base = .Int2 }
+            .Bigint => { type_name.base = .Int8 }
+            .Real => { type_name.base = .Float4 }
+            .Boolean => { type_name.base = .Bool }
+            .Json => { type_name.base = .Json }
+            .Double => {
+                let _ = p.skip()
+                type_name.base = .Float8
+            }
+            .Float => { type_name.base = p.float_type()? }
+            .Decimal | .Dec | .Numeric => {
+                type_name.base = .Numeric
+                type_name.mods = p.mods()?
+            }
+            .Bit => {
+                type_name.base = if p.eat(.Varying) { .Varbit } else if before_literal && !(p.tok() is .LParen) { .AnyBit } else { .Bit }
+                type_name.mods = p.mods()?
+            }
+            .Timestamp | .Time => {
+                type_name.mods = p.length_mod()?
+                let zoned = p.tok() is .WithLa
+                if p.tok() is .WithLa | .WithoutLa {
+                    let _ = p.skip()
+                    let _ = p.expect(.Time)?
+                    let _ = p.expect(.Zone)?
+                }
+                type_name.base = match (t.tok is .Time, zoned) {
+                    (true, true) => .TimeTz
+                    (true, false) => .Time
+                    (false, true) => .TimestampTz
+                    (false, false) => .Timestamp
+                }
+            }
+            .Interval => {
+                let precision = p.length()?
+                type_name.base = if precision < 0 { p.interval_fields()? } else { .Interval { fields: ALL_FIELDS, precision } }
+            }
+            _ => {
+                if t.tok is .National && !p.eat(.Character) { let _ = p.expect(.Char)? }
+                let varying = t.tok is .Varchar || p.eat(.Varying)
+                type_name.base = if varying { .Varchar } else if before_literal && !(p.tok() is .LParen) { .AnyChar } else { .Char }
+                type_name.mods = p.length_mod()?
+            }
+        }
+        return type_name
+    }
+    let mark = p.names_mark()
+    let first = p.take_name()
+    p.push_name(first)
+    while p.eat(.Dot) {
+        let next = p.label()?
+        p.push_name(next)
+    }
+    type_name.base = .Named(p.names_since(mark))
+    type_name.mods = p.mods()?
+    type_name
+}
+
+/// Whether it's a word with type syntax of its own.
+pub fn Token.kind_is_type(t: Token) -> bool {
+    t.tok is .Int | .Integer | .Smallint | .Bigint | .Real | .Boolean | .Json | .Double | .Float | .Decimal | .Dec | .Numeric | .Bit | .Timestamp | .Time | .Interval | .Character | .Char | .Varchar | .National | .Nchar
+}
+
+priv fn Parser.float_type(mut p: Parser) -> BaseType fails { Error } {
+    if !p.eat(.LParen) { return .Float8 }
+    let n = p.integer()?
+    let _ = p.expect(.RParen)?
+    if n.value < 1 { fail p.refusal(.InvalidParameterValue, "precision for type float must be at least 1 bit", n.from) }
+    if n.value > 53 { fail p.refusal(.InvalidParameterValue, "precision for type float must be less than 54 bits", n.from) }
+    if n.value <= 24 { .Float4 } else { .Float8 }
+}
+
+/// `YEAR TO MONTH`, `SECOND(3)` and so on, or nothing.
+pub fn Parser.interval_fields(mut p: Parser) -> BaseType fails { Error } {
+    let from: i32 = match p.tok() {
+        .Year => YEAR
+        .Month => MONTH
+        .Day => DAY
+        .Hour => HOUR
+        .Minute => MINUTE
+        .Second => SECOND
+        _ => 0
+    }
+    if from == 0 { return .Interval { fields: 0, precision: - 1 } }
+    let _ = p.skip()
+    let fields = from
+    if from != MONTH && from != SECOND && p.eat(.To) {
+        fields = match (from, p.tok()) {
+            (YEAR, .Month) => YEAR | MONTH
+            (DAY, .Hour) => DAY | HOUR
+            (DAY, .Minute) => DAY | HOUR | MINUTE
+            (DAY, .Second) => DAY | HOUR | MINUTE | SECOND
+            (HOUR, .Minute) => HOUR | MINUTE
+            (HOUR, .Second) => HOUR | MINUTE | SECOND
+            (MINUTE, .Second) => MINUTE | SECOND
+            _ => fail p.unexpected()
+        }
+        let _ = p.skip()
+    }
+    let precision = if (fields & SECOND) != 0 { p.length()? } else { - 1 }
+    .Interval { fields, precision }
+}

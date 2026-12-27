@@ -1,0 +1,855 @@
+namespace sql
+
+/// Whether a query starts here, inside parentheses.
+pub fn Parser.starts_select(mut p: Parser) -> bool {
+    match p.tok() {
+        .Select | .Table | .With | .WithLa => true
+        .Values => p.peek() is .LParen
+        _ => false
+    }
+}
+
+/// Whether what follows makes the query before it part of a bigger one.
+pub fn Parser.select_goes_on(p: Parser) -> bool { p.tok() is .Union | .Intersect | .Except | .Order | .Limit | .Offset | .Fetch | .For }
+
+pub fn Parser.select(mut p: Parser) -> Id<Select> fails { Error } {
+    let with_at = p.with_clause()?
+    p.select_rest(with_at)?
+}
+
+/// A query after its WITH, which was at `with_at`.
+pub fn Parser.select_rest(mut p: Parser, with_at: u32) -> Id<Select> fails { Error } {
+    p.enter()?
+    let first = p.select_part()?
+    let id = p.select_after(first)?
+    if with_at != NOWHERE {
+        if p.ast.select(id).has_with { fail p.wrong("multiple WITH clauses not allowed", with_at) }
+        p.ast.selects[id.at].has_with = true
+    }
+    p.leave()
+    id
+}
+
+pub fn Parser.select_in_parens(mut p: Parser) -> Id<Select> fails { Error } {
+    let _ = p.expect(.LParen)?
+    let select = p.select()?
+    let _ = p.expect(.RParen)?
+    select
+}
+
+/// One side of UNION: parentheses, SELECT, VALUES or TABLE.
+priv fn Parser.select_part(mut p: Parser) -> Id<Select> fails { Error } {
+    match p.tok() {
+        .LParen => p.select_in_parens()?
+        .Select => {
+            let _ = p.skip()
+            p.query()?
+        }
+        .Values => {
+            let _ = p.skip()
+            let mark = p.mark()
+            loop {
+                let _ = p.expect(.LParen)?
+                let items = p.expr_list()?
+                let _ = p.expect(.RParen)?
+                p.push(append(mut p.ast.rows, Row { items }))
+                if !p.eat(.Comma) { break }
+            }
+            let rows: List<Row> = p.list_since(mark)
+            p.add_select(Select { body: .Values { rows } })?
+        }
+        .Table => {
+            let _ = p.skip()
+            let table = p.table_name()?
+            let sources = p.list_of(table)
+            let star = p.add(.Column { names: Names {}, star: true }, NOWHERE)?
+            let targets = p.list_of(append(mut p.ast.targets, Target { expr: star, name: .None, at: NOWHERE }))
+            p.add_select(Select { body: .Query { distinct: .No, targets, sources, filter: .None, group_by: List {}, having: .None } })?
+        }
+        _ => fail p.unexpected()
+    }
+}
+
+/// UNION and the like, then ORDER BY, LIMIT, OFFSET and FOR UPDATE.
+pub fn Parser.select_after(mut p: Parser, first: Id<Select>) -> Id<Select> fails { Error } {
+    let id = p.set_ops(first, 1)?
+    if !p.select_goes_on() { return id }
+    let sorts: List<Sort> = if p.tok() is .Order { p.order_by()? } else { List {} }
+    let limits = Limits {}
+    let locks: List<Lock> = List {}
+    if p.tok() is .For {
+        locks = p.locks()?
+        limits = p.limits()?
+    } else {
+        limits = p.limits()?
+        if limits.any && p.tok() is .For { locks = p.locks()? }
+    }
+    let s = p.ast.select(id)
+    if sorts.len > 0 {
+        if s.order_by.len > 0 { fail p.wrong("multiple ORDER BY clauses not allowed", p.sorts_start(sorts)) }
+        s.order_by = sorts
+    }
+    if locks.len > 0 {
+        let mark = p.mark()
+        for i in 0..s.locks.len { p.push(p.ast.item(s.locks, i)) }
+        for i in 0..locks.len { p.push(p.ast.item(locks, i)) }
+        s.locks = p.list_since(mark)
+    }
+    if limits.offset is .Some(_) {
+        if s.offset is .Some(_) { fail p.wrong("multiple OFFSET clauses not allowed", limits.offset_at) }
+        s.offset = limits.offset
+    }
+    if limits.limit is .Some(_) {
+        if s.limit is .Some(_) { fail p.wrong("multiple LIMIT clauses not allowed", limits.limit_at) }
+        s.limit = limits.limit
+    }
+    if limits.ties_at != NOWHERE {
+        if s.order_by.len == 0 { fail p.wrong("WITH TIES cannot be specified without ORDER BY clause", limits.ties_at) }
+        for i in 0..s.locks.len {
+            if p.ast.lock(p.ast.item(s.locks, i)).wait is .SkipLocked {
+                fail p.wrong("SKIP LOCKED and WITH TIES options cannot be used together", limits.ties_at)
+            }
+        }
+        s.with_ties = true
+    }
+    p.ast.selects[id.at] = s
+    p.measure_select(id)?
+    id
+}
+
+priv fn Parser.sorts_start(p: Parser, sorts: List<Sort>) -> u32 {
+    for i in 0..sorts.len {
+        let at = p.ast.start(p.ast.sort(p.ast.item(sorts, i)).expr)
+        if at != NOWHERE { return at }
+    }
+    NOWHERE
+}
+
+/// INTERSECT binds tighter than UNION and EXCEPT. All of them group to the left.
+priv fn Parser.set_ops(mut p: Parser, first: Id<Select>, least: u8) -> Id<Select> fails { Error } {
+    let left = first
+    loop {
+        let op: SetOp = match p.tok() {
+            .Union => .Union
+            .Except => .Except
+            .Intersect => .Intersect
+            _ => { return left }
+        }
+        let l: u8 = if op is .Intersect { 2 } else { 1 }
+        if l < least { return left }
+        let _ = p.skip()
+        let all = p.eat(.All)
+        if !all { let _ = p.eat(.Distinct) }
+        let part = p.select_part()?
+        let right = p.set_ops(part, l + 1)?
+        left = p.add_select(Select { body: .SetOp { op, all, left, right } })?
+    }
+}
+
+/// What's after SELECT, up to where a UNION could be.
+priv fn Parser.query(mut p: Parser) -> Id<Select> fails { Error } {
+    let distinct: Distinct = .No
+    let targets: List<Target> = List {}
+    if p.eat(.Distinct) {
+        distinct = .All
+        if p.eat(.On) {
+            let _ = p.expect(.LParen)?
+            distinct = .On(p.expr_list()?)
+            let _ = p.expect(.RParen)?
+        }
+        targets = p.targets()?
+    } else {
+        let _ = p.eat(.All)
+        if p.tok() is .Star || starts_expr(p.cur, .Any) { targets = p.targets()? }
+    }
+    if p.tok() is .Into {
+        p.cannot("SELECT INTO", p.at())
+        let _ = p.skip()
+        p.into_table()?
+    }
+    let sources: List<From> = if p.eat(.From) { p.from_list()? } else { List {} }
+    let filter = p.where_clause()?
+    let group_by: List<Expr> = if p.eat(.Group) { p.group_by()? } else { List {} }
+    let having: Option<Id<Expr>> = if p.eat(.Having) { .Some(p.expr()?) } else { .None }
+    if p.tok() is .Window {
+        p.cannot("window functions", p.at())
+        let _ = p.skip()
+        loop {
+            let _ = p.name()?
+            let _ = p.expect(.As)?
+            p.window()?
+            if !p.eat(.Comma) { break }
+        }
+    }
+    p.add_select(Select { body: .Query { distinct, targets, sources, filter, group_by, having } })?
+}
+
+pub fn Parser.where_clause(mut p: Parser) -> Option<Id<Expr>> fails { Error } { if p.eat(.Where) { .Some(p.expr()?) } else { .None } }
+
+pub fn Parser.targets(mut p: Parser) -> List<Target> fails { Error } {
+    let mark = p.mark()
+    loop {
+        let at = p.at()
+        let target = if p.eat(.Star) {
+            let expr = p.add(.Column { names: Names {}, star: true }, at)?
+            Target { expr, name: .None, at }
+        } else {
+            let expr = p.expr_until(.Label)?
+            let name: Option<Text> = if p.eat(.As) { .Some(p.label()?) } else if p.cur.is_bare_label() { .Some(p.take_name()) } else { .None }
+            Target { expr, name, at }
+        }
+        p.push(append(mut p.ast.targets, target))
+        if !p.eat(.Comma) { return p.list_since(mark) }
+    }
+}
+
+/// SELECT INTO's table, which we can't make yet.
+priv fn Parser.into_table(mut p: Parser) fails { Error } {
+    match p.tok() {
+        .Temporary | .Temp | .Unlogged => {
+            let _ = p.skip()
+            let _ = p.eat(.Table)
+        }
+        .Local | .Global => {
+            let _ = p.skip()
+            if !p.eat(.Temporary) { let _ = p.expect(.Temp)? }
+            let _ = p.eat(.Table)
+        }
+        .Table => { let _ = p.skip() }
+        _ => {}
+    }
+    let _ = p.qualified_name()?
+}
+
+priv fn Parser.group_by(mut p: Parser) -> List<Expr> fails { Error } {
+    let _ = p.expect(.By)?
+    if p.tok() is .All | .Distinct {
+        if p.tok() is .Distinct { p.cannot("GROUP BY DISTINCT", p.at()) }
+        let _ = p.skip()
+    }
+    p.group_items()?
+}
+
+priv fn Parser.group_items(mut p: Parser) -> List<Expr> fails { Error } {
+    p.enter()?
+    let mark = p.mark()
+    loop {
+        let at = p.at()
+        let next = p.peek()
+        let tok = p.tok()
+        if tok is .LParen && next is .RParen {
+            p.cannot("grouping sets", at)
+            let _ = p.skip()
+            let _ = p.skip()
+        } else if tok is .Cube | .Rollup && next is .LParen {
+            p.cannot("grouping sets", at)
+            let _ = p.skip()
+            let _ = p.exprs_in_parens()?
+        } else if tok is .Grouping && next is .Sets {
+            p.cannot("grouping sets", at)
+            let _ = p.skip()
+            let _ = p.skip()
+            let _ = p.expect(.LParen)?
+            let _ = p.group_items()?
+            let _ = p.expect(.RParen)?
+        } else {
+            let e = p.expr()?
+            p.push(e)
+        }
+        if !p.eat(.Comma) { break }
+    }
+    p.leave()
+    p.list_since(mark)
+}
+
+/// ORDER BY and its list
+pub fn Parser.order_by(mut p: Parser) -> List<Sort> fails { Error } {
+    let _ = p.expect(.Order)?
+    let _ = p.expect(.By)?
+    let mark = p.mark()
+    loop {
+        let expr = p.expr()?
+        let order: Sort.Order = match p.tok() {
+            .Asc => {
+                let _ = p.skip()
+                .Asc
+            }
+            .Desc => {
+                let _ = p.skip()
+                .Desc
+            }
+            .Using => {
+                let _ = p.skip()
+                .Using(p.operator()?)
+            }
+            _ => .Default
+        }
+        let nulls = p.nulls_order()?
+        p.push(append(mut p.ast.sorts, Sort { expr, order, nulls }))
+        if !p.eat(.Comma) { return p.list_since(mark) }
+    }
+}
+
+pub fn Parser.nulls_order(mut p: Parser) -> Sort.Nulls fails { Error } {
+    if !p.eat(.NullsLa) { return .Default }
+    if p.eat(.First) { return .First }
+    let _ = p.expect(.Last)?
+    .Last
+}
+
+struct Limits {
+    any: bool = false
+    limit: Option<Id<Expr>> = .None
+    limit_at: u32 = NOWHERE
+    offset: Option<Id<Expr>> = .None
+    offset_at: u32 = NOWHERE
+    ties_at: u32 = NOWHERE
+}
+
+/// LIMIT or FETCH and OFFSET, in either order.
+priv fn Parser.limits(mut p: Parser) -> Limits fails { Error } {
+    let l = Limits {}
+    if p.tok() is .Offset {
+        p.offset(mut l)?
+        if p.tok() is .Limit | .Fetch { p.limit(mut l)? }
+    } else if p.tok() is .Limit | .Fetch {
+        p.limit(mut l)?
+        if p.tok() is .Offset { p.offset(mut l)? }
+    }
+    l
+}
+
+priv fn Parser.limit(mut p: Parser, mut l: Limits) fails { Error } {
+    l.any = true
+    let fetch = p.tok() is .Fetch
+    let at = p.skip()
+    l.limit_at = at
+    if !fetch {
+        l.limit = .Some(if p.tok() is .All {
+            let all_at = p.skip()
+            p.add(.Const { value: .Null, token: NOWHERE, negated: false }, all_at)?
+        } else {
+            p.expr()?
+        })
+        if p.eat(.Comma) {
+            let _ = p.expr()?
+            fail p.wrong_with_hint("LIMIT #,# syntax is not supported", at, "Use separate LIMIT and OFFSET clauses.")
+        }
+        return
+    }
+    if !p.eat(.First) { let _ = p.expect(.Next)? }
+    // ROW and ROWS are also names, but not with ONLY or WITH after them.
+    let no_count = p.tok() is .Row | .Rows && p.peek() is .Only | .With
+    l.limit = .Some(if no_count {
+        p.add(.Const { value: .Int(1), token: NOWHERE, negated: false }, NOWHERE)?
+    } else if p.tok() is .Plus | .Minus {
+        let minus = p.tok() is .Minus
+        let sign = p.take()
+        if !(p.tok() is .IntLit | .NumLit) { fail p.unexpected() }
+        let n = p.literal()?
+        p.signed(minus, sign, n)?
+    } else {
+        p.simple()?
+    })
+    if !p.eat(.Row) { let _ = p.expect(.Rows)? }
+    if p.eat(.Only) { return }
+    l.ties_at = p.expect(.With)?
+    let _ = p.expect(.Ties)?
+}
+
+/// `OFFSET expression`, or `OFFSET 5 ROWS`, where only a simple value may come before ROWS.
+priv fn Parser.offset(mut p: Parser, mut l: Limits) fails { Error } {
+    l.any = true
+    l.offset_at = p.skip()
+    let value = match p.tok() {
+        .Plus | .Minus => {
+            if p.peek() is .IntLit | .NumLit {
+                let minus = p.tok() is .Minus
+                let sign = p.take()
+                let n = p.literal()?
+                if p.eat_rows() {
+                    p.signed(minus, sign, n)?
+                } else {
+                    let arg = p.signed_after(n)?
+                    let e = p.signed(minus, sign, arg)?
+                    p.expr_after(e)?
+                }
+            } else {
+                p.expr()?
+            }
+        }
+        .Op | .Not | .NotLa | .Default | .Unique => p.expr()?
+        tok => if tok is .Operator && p.peek() is .LParen {
+            p.expr()?
+        } else {
+            let start = p.at()
+            let e = p.simple()?
+            if p.eat_rows() { e } else {
+                let left = if p.tok() is .Overlaps { p.overlaps(e, start)? } else { e }
+                p.expr_after(left)?
+            }
+        }
+    }
+    l.offset = .Some(value)
+}
+
+priv fn Parser.eat_rows(mut p: Parser) -> bool { p.eat(.Row) || p.eat(.Rows) }
+
+/// One FOR UPDATE or more, or FOR READ ONLY.
+priv fn Parser.locks(mut p: Parser) -> List<Lock> fails { Error } {
+    if p.peek() is .Read {
+        let _ = p.skip()
+        let _ = p.skip()
+        let _ = p.expect(.Only)?
+        return List {}
+    }
+    let mark = p.mark()
+    while p.tok() is .For {
+        let strength = p.lock_strength()?
+        let tables: List<From> = if p.eat(.Of) { p.qualified_names()? } else { List {} }
+        let wait: Lock.Wait = if p.eat(.Nowait) { .NoWait } else if p.eat(.Skip) {
+            let _ = p.expect(.Locked)?
+            .SkipLocked
+        } else {
+            .Wait
+        }
+        p.push(append(mut p.ast.locks, Lock { strength, tables, wait }))
+    }
+    p.list_since(mark)
+}
+
+pub fn Parser.lock_strength(mut p: Parser) -> Lock.Strength fails { Error } {
+    let _ = p.expect(.For)?
+    if p.eat(.Update) { return .Update }
+    if p.eat(.Share) { return .Share }
+    if p.eat(.Key) {
+        let _ = p.expect(.Share)?
+        return .KeyShare
+    }
+    let _ = p.expect(.No)?
+    let _ = p.expect(.Key)?
+    let _ = p.expect(.Update)?
+    .NoKeyUpdate
+}
+
+// FROM
+
+pub fn Parser.from_list(mut p: Parser) -> List<From> fails { Error } {
+    let mark = p.mark()
+    loop {
+        let item = p.from_item()?
+        p.push(item)
+        if !p.eat(.Comma) { return p.list_since(mark) }
+    }
+}
+
+/// A table or the like, with the joins it starts.
+pub fn Parser.from_item(mut p: Parser) -> Id<From> fails { Error } {
+    let first = p.from_simple()?
+    p.joins(first)?
+}
+
+/// One thing to read from, without joins unless they're in parentheses.
+priv fn Parser.from_simple(mut p: Parser) -> Id<From> fails { Error } {
+    if p.tok() is .LParen {
+        let item = p.from_parens()?
+        p.with_alias(item)?
+        return item
+    }
+    if p.tok() is .Lateral {
+        p.cannot("LATERAL", p.at())
+        let _ = p.skip()
+        if p.tok() is .LParen {
+            let at = p.at()
+            let select = p.select_in_parens()?
+            let item = p.add_from(.Subquery { select }, at)?
+            p.with_alias(item)?
+            return item
+        }
+        let item = p.table_or_function()?
+        if p.ast.from(item).source is .Table { .. } { fail p.unexpected() }
+        return item
+    }
+    p.table_or_function()?
+}
+
+/// `(SELECT ..)` or `(a JOIN b ..)`, without the alias that may follow.
+priv fn Parser.from_parens(mut p: Parser) -> Id<From> fails { Error } {
+    p.enter()?
+    let at = p.expect(.LParen)?
+    if p.starts_select() {
+        let select = p.select()?
+        let _ = p.expect(.RParen)?
+        p.leave()
+        return p.add_from(.Subquery { select }, at)?
+    }
+    let bare_join = false
+    let first = if p.tok() is .LParen {
+        let inner = p.from_parens()?
+        if p.ast.from(inner).source is .Subquery { select } {
+            if p.tok() is .RParen || p.select_goes_on() {
+                let whole = if p.tok() is .RParen { select } else { p.select_after(select)? }
+                let _ = p.expect(.RParen)?
+                p.leave()
+                return p.add_from(.Subquery { select: whole }, at)?
+            }
+        } else {
+            bare_join = true
+        }
+        p.with_alias(inner)?
+        if p.ast.from(inner).alias is .Some(_) { bare_join = false }
+        inner
+    } else {
+        p.from_simple()?
+    }
+    let item = p.joins(first)?
+    if item.at == first.at && !bare_join { fail p.unexpected() }
+    let _ = p.expect(.RParen)?
+    p.leave()
+    item
+}
+
+priv fn Parser.joins(mut p: Parser, first: Id<From>) -> Id<From> fails { Error } {
+    let left = first
+    loop {
+        let at = p.at()
+        let natural = p.tok() is .Natural
+        if p.eat(.Cross) {
+            let _ = p.expect(.Join)?
+            let right = p.from_simple()?
+            left = p.add_from(.Join { kind: .Inner, left, right, on: .Always }, at)?
+            continue
+        }
+        if natural { let _ = p.skip() } else if !(p.tok() is .Join | .Full | .Left | .Right | .Inner) { return left }
+        let kind = p.join_kind()?
+        let next = p.from_simple()?
+        if natural {
+            left = p.add_from(.Join { kind, left, right: next, on: .Natural }, at)?
+            continue
+        }
+        // `a JOIN b JOIN c ON .. ON ..`: the right side may have joins of its own first.
+        p.enter()?
+        let right = p.joins(next)?
+        p.leave()
+        let on: JoinOn = if p.eat(.Using) {
+            let columns = p.names_in_parens()?
+            let alias: Option<Text> = if p.eat(.As) { .Some(p.name()?) } else { .None }
+            .Using { columns, alias }
+        } else {
+            let _ = p.expect(.On)?
+            .On(p.expr()?)
+        }
+        left = p.add_from(.Join { kind, left, right, on }, at)?
+    }
+}
+
+priv fn Parser.join_kind(mut p: Parser) -> JoinKind fails { Error } {
+    let kind: JoinKind = match p.tok() {
+        .Left => .Left
+        .Right => .Right
+        .Full => .Full
+        _ => .Inner
+    }
+    if !(p.tok() is .Join) {
+        let outer = !(p.take().tok is .Inner)
+        if outer { let _ = p.eat(.Outer) }
+    }
+    let _ = p.expect(.Join)?
+    kind
+}
+
+priv fn Parser.table_or_function(mut p: Parser) -> Id<From> fails { Error } {
+    let t = p.cur
+    if t.tok is .Only {
+        let table = p.table_name()?
+        p.with_alias(table)?
+        p.table_sample()?
+        return table
+    }
+    if t.tok is .Rows && p.peek() is .From { return p.rows_from()? }
+    if t.tok is .Xmltable | .JsonTable && p.peek() is .LParen {
+        fail p.cannot_parse(if t.tok is .Xmltable { "XMLTABLE()" } else { "JSON_TABLE()" }, t.from)
+    }
+    let call = if p.starts_special() {
+        p.special()?
+    } else {
+        if !t.is_column_name() && !t.is_function_name() { fail p.unexpected() }
+        let name = p.take_name()
+        let path = if t.is_column_name() { p.path(.Some(name), true)? } else { Path { names: p.one_name(name), star: false, steps: List {}, broken: false } }
+        if p.tok() is .LParen {
+            if path.names.len == 1 && !t.is_function_name() || path.star || path.steps.len > 0 { fail p.unexpected() }
+            let (call, _) = p.call_args(path.names)?
+            p.add_call(call, t.from)?
+        } else {
+            if !t.is_column_name() { fail p.unexpected() }
+            let table = p.table_of(path, t.from, false)?
+            let _ = p.eat(.Star)
+            p.with_alias(table)?
+            p.table_sample()?
+            return table
+        }
+    }
+    let item = p.add_from(.Function { call }, t.from)?
+    p.ordinality()
+    p.function_alias(item)?
+    item
+}
+
+priv fn Parser.ordinality(mut p: Parser) {
+    if p.tok() is .WithLa && p.peek() is .Ordinality {
+        p.cannot("WITH ORDINALITY", p.at())
+        let _ = p.skip()
+        let _ = p.skip()
+    }
+}
+
+/// ROWS FROM (f(1), g(2) AS (a int)), which we can't do yet.
+priv fn Parser.rows_from(mut p: Parser) -> Id<From> fails { Error } {
+    let at = p.skip()
+    p.cannot("ROWS FROM", at)
+    let _ = p.skip()
+    let _ = p.expect(.LParen)?
+    let call = NO_EXPR
+    loop {
+        call = p.bare_call()?
+        if p.eat(.As) { p.column_types()? }
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.RParen)?
+    let item = p.add_from(.Function { call }, at)?
+    p.ordinality()
+    p.function_alias(item)?
+    item
+}
+
+const NO_EXPR: Id<Expr> = Id<Expr> { at: 0 }
+
+/// A function call that can't have OVER or FILTER.
+pub fn Parser.bare_call(mut p: Parser) -> Id<Expr> fails { Error } {
+    if p.starts_special() { return p.special()? }
+    let at = p.at()
+    let function = p.function_name()?
+    let (call, _) = p.call_args(function)?
+    p.add_call(call, at)?
+}
+
+/// A function's name, where a `(` must follow.
+pub fn Parser.function_name(mut p: Parser) -> Names fails { Error } {
+    let t = p.cur
+    if !t.is_column_name() && !t.is_function_name() { fail p.unexpected() }
+    let name = p.take_name()
+    let path = if t.is_column_name() { p.path(.Some(name), true)? } else { Path { names: p.one_name(name), star: false, steps: List {}, broken: false } }
+    if path.names.len == 1 && !t.is_function_name() || path.star || path.steps.len > 0 { fail p.unexpected() }
+    path.names
+}
+
+/// `AS (a int, b text)`'s list, after AS: a function's column definitions.
+priv fn Parser.column_types(mut p: Parser) fails { Error } {
+    p.cannot("column definition lists", p.at())
+    let _ = p.expect(.LParen)?
+    loop {
+        let _ = p.name()?
+        let _ = p.type_name()?
+        if p.eat(.Collate) { let _ = p.dotted_name()? }
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.RParen)?
+}
+
+priv fn Parser.function_alias(mut p: Parser, item: Id<From>) fails { Error } {
+    let has_as = p.eat(.As)
+    if has_as && p.tok() is .LParen { return p.column_types()? }
+    if !has_as && !p.cur.is_column_name() { return }
+    let name = p.name()?
+    let columns = Names {}
+    if p.tok() is .LParen {
+        let next = p.peek()
+        let is_name = p.ahead is .Some(t) && t.is_column_name()
+        if next is .RParen || !is_name || !(p.peek2() is .Comma | .RParen) { return p.column_types()? }
+        columns = p.names_in_parens()?
+    }
+    p.ast.froms[item.at].alias = .Some(Alias { name, columns })
+}
+
+/// `AS name (columns)`, all of it optional
+priv fn Parser.with_alias(mut p: Parser, item: Id<From>) fails { Error } {
+    if !p.eat(.As) && !p.cur.is_column_name() { return }
+    let name = p.name()?
+    let columns = p.optional_names()?
+    p.ast.froms[item.at].alias = .Some(Alias { name, columns })
+}
+
+priv fn Parser.table_sample(mut p: Parser) fails { Error } {
+    if !(p.tok() is .Tablesample) { return }
+    p.cannot("TABLESAMPLE", p.at())
+    let _ = p.skip()
+    let _ = p.function_name()?
+    let _ = p.exprs_in_parens()?
+    if p.eat(.Repeatable) { let _ = p.expr_in_parens()? }
+}
+
+/// `t`, `t *`, `ONLY t` or `ONLY (t)`
+pub fn Parser.table_name(mut p: Parser) -> Id<From> fails { Error } {
+    if !p.eat(.Only) {
+        let table = p.qualified_name()?
+        let _ = p.eat(.Star)
+        return table
+    }
+    let parens = p.eat(.LParen)
+    let table = p.qualified_name()?
+    if parens { let _ = p.expect(.RParen)? }
+    if p.ast.from(table).source is .Table { name, .. } { p.ast.froms[table.at].source = .Table { name, only: true } }
+    table
+}
+
+/// `database.schema.table`, with only the last part required.
+pub fn Parser.qualified_name(mut p: Parser) -> Id<From> fails { Error } {
+    let at = p.at()
+    let name = p.name()?
+    let path = p.path(.Some(name), true)?
+    p.table_of(path, at, false)?
+}
+
+pub fn Parser.qualified_names(mut p: Parser) -> List<From> fails { Error } {
+    let mark = p.mark()
+    loop {
+        let table = p.qualified_name()?
+        p.push(table)
+        if !p.eat(.Comma) { return p.list_since(mark) }
+    }
+}
+
+priv fn Parser.table_of(mut p: Parser, path: Path, at: u32, only: bool) -> Id<From> fails { Error } {
+    if path.star || path.steps.len > 0 { fail p.unexpected() }
+    if path.names.len > 3 {
+        let message = "improper qualified name (too many dotted names): ${p.dotted(path.names)}"
+        fail p.wrong(message, at)
+    }
+    p.add_from(.Table { name: path.names, only }, at)?
+}
+
+// WITH
+
+/// Reads WITH, which we can't do yet, and says where it was.
+pub fn Parser.with_clause(mut p: Parser) -> u32 fails { Error } {
+    if !(p.tok() is .With | .WithLa) { return NOWHERE }
+    let at = p.skip()
+    p.cannot("WITH queries", at)
+    if p.tok() is .Recursive {
+        let _ = p.peek()
+        if p.ahead is .Some(t) && t.is_column_name() { let _ = p.skip() }
+    }
+    loop {
+        p.with_query()?
+        if !p.eat(.Comma) { return at }
+    }
+}
+
+priv fn Parser.with_query(mut p: Parser) fails { Error } {
+    let _ = p.name()?
+    let _ = p.optional_names()?
+    let _ = p.expect(.As)?
+    if p.eat(.Not) { let _ = p.expect(.Materialized)? } else { let _ = p.eat(.Materialized) }
+    let _ = p.expect(.LParen)?
+    p.enter()?
+    let _ = p.preparable()?
+    p.leave()
+    let _ = p.expect(.RParen)?
+    if p.eat(.Search) {
+        if !p.eat(.Breadth) { let _ = p.expect(.Depth)? }
+        let _ = p.expect(.First)?
+        let _ = p.expect(.By)?
+        let _ = p.name_list()?
+        let _ = p.expect(.Set)?
+        let _ = p.name()?
+    }
+    if p.eat(.Cycle) {
+        let _ = p.name_list()?
+        let _ = p.expect(.Set)?
+        let _ = p.name()?
+        if p.eat(.To) {
+            p.constant()?
+            let _ = p.expect(.Default)?
+            p.constant()?
+        }
+        let _ = p.expect(.Using)?
+        let _ = p.name()?
+    }
+}
+
+/// Only a literal, perhaps with a type in front.
+priv fn Parser.constant(mut p: Parser) fails { Error } {
+    let plain = p.tok() is .IntLit | .NumLit | .StringLit | .BitLit | .HexLit | .True | .False | .Null
+    if !plain && !p.cur.is_column_name() && !p.cur.is_function_name() { fail p.unexpected() }
+    let e = p.simple()?
+    if !(p.ast.expr(e) is .Const { .. } | .Cast { .. }) { fail p.unexpected() }
+}
+
+// Windows, which we can't do yet either
+
+const FROM_START: u8 = 1
+const BEFORE: u8 = 2
+const CURRENT: u8 = 3
+const AFTER: u8 = 4
+const TO_END: u8 = 5
+
+/// `(name PARTITION BY a ORDER BY b ROWS ..)`
+pub fn Parser.window(mut p: Parser) fails { Error } {
+    let _ = p.expect(.LParen)?
+    if p.cur.is_column_name() && !(p.tok() is .Partition | .Range | .Rows | .Groups) { let _ = p.skip() }
+    if p.eat(.Partition) {
+        let _ = p.expect(.By)?
+        let _ = p.expr_list()?
+    }
+    if p.tok() is .Order { let _ = p.order_by()? }
+    if p.tok() is .Range | .Rows | .Groups {
+        let _ = p.skip()
+        p.frame()?
+    }
+    let _ = p.expect(.RParen)?
+}
+
+priv fn Parser.frame(mut p: Parser) fails { Error } {
+    let between = p.tok() is .Between && !(p.peek() is .ColonColon | .Dot | .LBracket)
+    if between { let _ = p.skip() }
+    let start_at = p.at()
+    let start = p.frame_end()?
+    let end = CURRENT
+    let end_at = start_at
+    if between {
+        let _ = p.expect(.And)?
+        end_at = p.at()
+        end = p.frame_end()?
+    }
+    if start == TO_END { fail p.refusal(.Windowing, "frame start cannot be UNBOUNDED FOLLOWING", start_at) }
+    if end == FROM_START { fail p.refusal(.Windowing, "frame end cannot be UNBOUNDED PRECEDING", end_at) }
+    if start == CURRENT && end == BEFORE { fail p.refusal(.Windowing, "frame starting from current row cannot have preceding rows", end_at) }
+    if start == AFTER && end <= CURRENT {
+        fail p.refusal(.Windowing, if between { "frame starting from following row cannot have preceding rows" } else { "frame starting from following row cannot end with current row" }, end_at)
+    }
+    if p.eat(.Exclude) {
+        if p.eat(.Current) { let _ = p.expect(.Row)? } else if !p.eat(.Group) && !p.eat(.Ties) {
+            let _ = p.expect(.No)?
+            let _ = p.expect(.Others)?
+        }
+    }
+}
+
+priv fn Parser.frame_end(mut p: Parser) -> u8 fails { Error } {
+    let tok = p.tok()
+    let next = p.peek()
+    if tok is .Unbounded && next is .Preceding | .Following {
+        let _ = p.skip()
+        let _ = p.skip()
+        return if next is .Preceding { FROM_START } else { TO_END }
+    }
+    if tok is .Current && next is .Row {
+        let _ = p.skip()
+        let _ = p.skip()
+        return CURRENT
+    }
+    let _ = p.expr()?
+    if p.eat(.Preceding) { return BEFORE }
+    let _ = p.expect(.Following)?
+    AFTER
+}
