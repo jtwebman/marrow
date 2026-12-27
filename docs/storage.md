@@ -181,7 +181,7 @@ The caller sets the query aside and tries the same step again when told to. Help
 
 ## What the models checked
 
-Three models in `pkg/store/*_model_tests.blood` try every order of steps at small sizes: checkpoints, the log, and undo with readers. Each rule they cover is also broken on purpose, and every break is caught. Designing them found these holes, all fixed above:
+Three models in `pkg/model` try every order of steps at small sizes: checkpoints, the log, and undo with readers. Each rule they cover is also broken on purpose, and every break is caught. Designing them found these holes, all fixed above:
 
 - Reopening rewrote the only good header first, so a second power cut could lose both (R19).
 - One flush for the epoch start and its copies could lose a confirmed commit (R11).

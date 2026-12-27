@@ -49,7 +49,7 @@ None right now.
 
 ### S2-2 Model-check the design
 - status: done
-- note: three models in `pkg/store/*_model_tests.blood` (checkpoint, log, undo and readers). They found three real holes in the design, now fixed in `docs/storage.md`. Splits, backups and a full disk aren't modelled.
+- note: three models in `pkg/model` (checkpoint, log, undo and readers). They found three real holes in the design, now fixed in `docs/storage.md`. Splits, backups and a full disk aren't modelled.
 - deps: S2-1
 - do: model writes, commits, checkpoints, WAL reuse, crashes and recovery with `verify.spec`. SQLite's 2010 to 2026 corruption bug was a checkpoint racing a write, so cover that exactly. Rules to break one at a time: R2 to R11 and R17 to R19 in `docs/storage.md`.
 - done when: the model is `.Proved` at a useful size, and deliberately broken versions are caught.
@@ -75,7 +75,7 @@ None right now.
 - done when: long random runs match a simple in-memory model, and no page bytes can make it trap (fuzzed).
 
 ### S2-5b B+tree
-- status: todo
+- status: doing
 - deps: S2-4, S2-5a
 - do: the page map (a radix tree of map pages kept in the cache); insert, replace, delete, look up and scan both ways; large values in overflow pages; new page copies after each checkpoint.
 - done when: long random runs match a simple in-memory model, including reopening the file.
