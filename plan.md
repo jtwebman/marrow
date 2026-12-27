@@ -83,6 +83,12 @@ Each step starts before the next is needed, and ends by itself once there's room
 4. **Server:** simple and prepared queries, `COPY`, error codes, and text and binary values. Test with `psql`, `pgbench`, psycopg and node-postgres, and kill the server mid-write over and over to check ACID for real. Run many writers at once and check the results against the isolation rules.
 5. **Go/no-go, after step 6** (the user's call, 2026-12-27: everything works first, then we test connections and speed): pass every ACID test, stay up when flooded with connections, starved of memory or out of disk, lose no confirmed commit when killed at random over and over, and beat stock Postgres on simple `pgbench` lookups at 1, 8 and 32 clients with full durability on. If it can't after tuning, stop and rethink. Until then we don't benchmark, but new code still has to have a design that can be fast: no work per row or per connection that we already know we'd have to throw away.
 6. **Wider SQL:** serializable transactions, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, JSONB, arrays, dates, and the system tables that ORMs and `\d` read. This comes before step 5.
+   **Search is built in** (the user's wish, 2026-12-27), so nobody needs an extension or a second server:
+   - **By words:** an index with BM25 ranking, tokenizers for many languages and for parts of words, typing mistakes, phrases and highlighting. Postgres's own `tsvector` search too, for programs that use it.
+   - **By meaning:** vectors from an AI model, with `pgvector`'s type, operators and index options, so that existing libraries work.
+   - **Both at once:** one query that merges the two rankings, with ordinary `WHERE` conditions.
+   - Indexes change in the same transaction as the rows, so a search never misses a committed row or shows one that was rolled back.
+   - The program makes the vectors. Marrow doesn't run models or call outside services itself: that would put a slow, failing network call inside a transaction. Cutting long texts into pieces that fit a model is ours to offer.
 7. **Moving in:** `marrow import postgres://...` copies tables and data from a running Postgres.
 8. **Open it to testers:** downloads, a "what works" page, a one-command bug report, and long random runs compared with stock Postgres.
 

@@ -275,9 +275,21 @@ None right now.
 - do: `COPY` of a table, some columns or a query, from and to the client, as text, CSV and binary, with Postgres's options. Files and programs on the server are refused. A long one takes turns with others and holds little memory.
 - done when: random tables and options give the same bytes, rows, errors and `CONTEXT` as stock, and damaged input never traps.
 
+### S4-3f The types of system tables
+- status: doing
+- deps: S4-2
+- do: `oid`, `name`, `"char"`, `real` and `xid`: text, binary and stored forms, keys, casts, operators and totals, as in stock.
+- done when: `types-diff.sh`, `expr-diff.sh` and `sql-diff.sh` find no difference with them among the types.
+
+### S4-3g Arrays
+- status: todo
+- deps: S4-3f
+- do: arrays of every type we have, several dimensions, subscripts and slices, `ANY` and `ALL`, `array_agg`, `unnest` and the usual functions; also `int2vector` and `oidvector`.
+- done when: the same comparisons cover them, and their readers have fuzz tests.
+
 ### S4-3c The first system tables
 - status: todo
-- deps: S4-2
+- deps: S4-3g, S3-4d
 - do: a way to read tables that are made up as they're read, with `pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_index` and `pg_constraint` on it, and `regclass`. `pgbench -i` asks `pg_class` for the `relkind` of each table it fills and stops if it gets no answer. Joins come with S6.
 - done when: queries of one of them give the same as stock for the same tables, apart from numbers that differ by nature.
 
@@ -376,10 +388,10 @@ Before step 5, because everything should work before we test connections and spe
 - do: `CREATE VIEW`, simple ones that can be changed through, and what depends on what for `DROP .. CASCADE`.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), through views too.
 
-### S6-10 More types
+### S6-10 Dates and more types
 - status: todo
 - deps: S4-2
-- do: Arrays, `date`, `time`, `interval`, `bytea`, `char`, enums and domains. Check first which of them are there.
+- do: `date`, `time`, `interval`, `bytea`, `char`, enums and domains. Check first which of them are there.
 - done when: text and binary values match stock in both directions, and each parser has a fuzz test.
 
 ### S6-10b `json` and `jsonb`
@@ -412,6 +424,31 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S4-3c, S6-3, S6-9
 - do: What `psql`'s `\d` family, `pg_dump`, Prisma, SQLAlchemy, Django and Drizzle ask for. `EXPLAIN` shows our own plans.
 - done when: each of those runs its own checks or migrations against Marrow.
+
+### S6-15 Search by words, with BM25
+- status: todo
+- deps: S6-4, S6-10
+- note: the user's idea (2026-12-27); what it covers is in `plan.md`.
+- do: first a short design in `docs/search.md`: how the index is written (names from extensions people know, such as `using bm25`), its layout on our pages, how totals that BM25 needs stay right with many transactions and old snapshots, and how updates stay cheap. Then tokenizers (Unicode words, stems for the common languages, n-grams, Chinese and Japanese), several columns with weights, phrases, prefixes, typing mistakes, the best N without scoring everything, and highlighting.
+- done when: rankings equal a simple model that scores every row, on several threads and through crashes; a search in a transaction finds exactly the rows its snapshot shows; and every reader of bytes has a fuzz test.
+
+### S6-16 Search by meaning, with vectors
+- status: todo
+- deps: S6-4, S4-3g
+- do: `vector(n)`, half precision and sparse vectors with `pgvector`'s text and binary forms, operators and functions. Exact search first, then an index for the nearest ones that takes changes and rollbacks, with `WHERE` conditions that don't lose results. Look at the choices (HNSW, IVF, graphs on disk) for a database much bigger than memory, and write the decision down.
+- done when: `pgvector`'s clients for Python and Node work unchanged, exact search equals `pgvector`'s, and the share of true nearest ones that the index finds is measured and tested.
+
+### S6-17 Both searches in one query
+- status: todo
+- deps: S6-15, S6-16
+- do: merge the rankings (reciprocal rank fusion and weights), a function that cuts long texts into pieces by tokens, and a whole example program.
+- done when: the example searches real documents by words, by meaning and by both.
+
+### S6-18 Postgres's own text search
+- status: todo
+- deps: S6-15
+- do: `tsvector`, `tsquery`, `to_tsvector`, `ts_rank`, `@@`, configurations and `GIN` indexes for them, on S6-15's parts.
+- done when: random texts and queries give the same as stock.
 
 Not planned until someone needs it: functions and triggers in PL/pgSQL (`plan.md`).
 
