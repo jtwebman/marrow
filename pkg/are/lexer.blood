@@ -1,0 +1,439 @@
+namespace are
+
+@derive(Copy, Eq)
+priv enum Token {
+    /// Before the first one.
+    Start
+    End
+    Char(u32)
+    Digit(u32)
+    Ref(u32)
+    Class(Class)
+    NotClass(Class)
+    /// `-` in brackets where it may stand for a range.
+    Dash
+    OpenCollate
+    OpenEqual
+    OpenClass
+    CloseName
+    OpenSet { negated: bool }
+    CloseSet
+    Open { captures: bool }
+    OpenLook { ahead: bool, wanted: bool }
+    Close
+    Bar
+    Any
+    Star { greedy: bool }
+    Plus { greedy: bool }
+    Maybe { greedy: bool }
+    OpenBound
+    Comma
+    CloseBound { greedy: bool }
+    If(If)
+}
+
+/// A condition on the place between two characters.
+@derive(Copy, Eq)
+priv enum If {
+    LineStart
+    LineEnd
+    TextStart
+    TextEnd
+    WordStart
+    WordEnd
+    WordEdge
+    NoWordEdge
+    /// The character after this place is in the set, or, if not `wanted`, it isn't or there's none.
+    Next { set: u32, wanted: bool }
+    Last { set: u32, wanted: bool }
+    /// The place in `Ast.looks`.
+    Look(u32)
+}
+
+/// Where in the pattern the lexer is.
+@derive(Copy, Eq)
+priv enum Context { Extended, Basic, Literal, ExtendedBound, BasicBound, Brackets, Collate, Equal, ClassName }
+
+struct Lexer {
+    src: Vec<u32>
+    at: u64 = 0
+    flags: Flags
+    context: Context = .Extended
+    /// The token the parser is looking at, and the one before it.
+    now: Token = .Start
+    last: Token = .Start
+    /// How many capturing parentheses have been opened.
+    captures: u32 = 0
+    /// Whether there's a back reference anywhere, even where it can't match.
+    has_refs: bool = false
+}
+
+fn Lexer.new(pattern: str, flags: Flags) -> Lexer fails { Fault } {
+    if pattern.len() > MAX_PATTERN { fail .TooComplex }
+    let l = Lexer { src: chars_of(pattern), flags }
+    if flags.literal && (flags.spaced || flags.stop_at_newline || flags.anchor_at_newline) { fail .Argument }
+    l.read_prefix()?
+    l.context = if l.flags.literal { .Literal } else { l.outside() }
+    l.advance()?
+    l
+}
+
+priv fn Lexer.outside(l: Lexer) -> Context { if l.flags.extended { .Extended } else { .Basic } }
+
+priv fn Lexer.done(l: Lexer) -> bool { l.at >= l.src.len() }
+
+/// The character `ahead` places further on. 0, which no pattern has, stands for none.
+priv fn Lexer.peek(l: Lexer, ahead: u64) -> u32 { if l.at + ahead < l.src.len() { l.src[l.at + ahead] } else { 0 } }
+
+priv fn Lexer.starts_with(l: Lexer, text: str) -> bool {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() { if l.peek(i) != bytes[i].to_u32() { return false } }
+    true
+}
+
+priv fn Lexer.eat(mut l: Lexer, c: u32) -> bool {
+    let there = !l.done() && l.src[l.at] == c
+    if there { l.at += 1 }
+    there
+}
+
+/// `***:`, `***=` and `(?options)`.
+priv fn Lexer.read_prefix(mut l: Lexer) fails { Fault } {
+    if l.flags.literal { return }
+    if l.src.len() - l.at >= 4 && l.starts_with("***") {
+        match l.peek(3) {
+            '?' => fail .BadPattern
+            '=' => {
+                l.at += 4
+                l.flags.set_syntax(false, false)
+                l.become_literal()
+                return
+            }
+            ':' => {
+                l.at += 4
+                l.flags.set_syntax(true, true)
+            }
+            _ => fail .Quantifier
+        }
+    }
+    if !(l.flags.extended && l.flags.advanced) || !l.starts_with("(?") || !has(Class.Alpha, l.peek(2), l.flags.ascii) { return }
+    l.at += 2
+    while has(Class.Alpha, l.peek(0), l.flags.ascii) {
+        match l.src[l.at] {
+            'b' => {
+                l.flags.set_syntax(false, false)
+                l.flags.literal = false
+            }
+            'e' => {
+                l.flags.set_syntax(true, false)
+                l.flags.literal = false
+            }
+            'q' => {
+                l.flags.set_syntax(false, false)
+                l.flags.literal = true
+            }
+            c => { if c > 127 || !l.flags.set(c.to_u8()) { fail .Option } }
+        }
+        l.at += 1
+    }
+    if !l.eat(')') { fail .Option }
+    if l.flags.literal { l.become_literal() }
+}
+
+priv fn Lexer.become_literal(mut l: Lexer) {
+    l.flags.literal = true
+    l.flags.spaced = false
+    l.flags.set_newline(false, false)
+}
+
+/// White space and comments, where they don't count.
+priv fn Lexer.skip(mut l: Lexer) {
+    if !l.flags.spaced { return }
+    loop {
+        while has(Class.Space, l.peek(0), l.flags.ascii) { l.at += 1 }
+        if l.peek(0) != '#' { break }
+        while !l.done() && l.src[l.at] != '\n' { l.at += 1 }
+    }
+}
+
+/// Goes to the next token, which is then in `now`.
+fn Lexer.advance(mut l: Lexer) fails { Fault } {
+    let old = l.now
+    let next = l.scan(old)?
+    // The rest looks at `last` only while it scans, and a comment isn't a token.
+    l.last = old
+    l.now = next
+}
+
+priv fn Lexer.scan(mut l: Lexer, before: Token) -> Token fails { Fault } {
+    loop {
+        if l.context is .Extended | .Basic | .ExtendedBound | .BasicBound { l.skip() }
+        if l.done() {
+            match l.context {
+                .Extended | .Basic | .Literal => { return .End }
+                .ExtendedBound | .BasicBound => fail .Braces
+                _ => fail .Brackets
+            }
+        }
+        let c = l.src[l.at]
+        l.at += 1
+        match l.context {
+            .Literal => { return .Char(c) }
+            .Basic => { return l.basic(c, before)? }
+            .ExtendedBound | .BasicBound => { return l.bound(c)? }
+            .Brackets => { return l.bracket(c, before)? }
+            .Collate => { return l.name_part(c, '.') }
+            .Equal => { return l.name_part(c, '=') }
+            .ClassName => { return l.name_part(c, ':') }
+            .Extended => { if l.extended(c)? is .Some(t) { return t } }
+        }
+    }
+}
+
+/// `*?` and the like prefer less.
+priv fn Lexer.greedy(mut l: Lexer) -> bool { !(l.flags.advanced && l.eat('?')) }
+
+/// `.None` for a comment.
+priv fn Lexer.extended(mut l: Lexer, c: u32) -> Option<Token> fails { Fault } {
+    .Some(match c {
+        '|' => .Bar
+        '*' => .Star { greedy: l.greedy() }
+        '+' => .Plus { greedy: l.greedy() }
+        '?' => .Maybe { greedy: l.greedy() }
+        '{' => {
+            l.skip()
+            if l.peek(0) >= '0' && l.peek(0) <= '9' {
+                l.context = .ExtendedBound
+                Token.OpenBound
+            } else {
+                Token.Char(c)
+            }
+        }
+        '(' => {
+            if !l.flags.advanced || !l.eat('?') { return .Some(.Open { captures: true }) }
+            l.at += 1
+            match if l.at > l.src.len() { 0 } else { l.src[l.at - 1] } {
+                ':' => Token.Open { captures: false }
+                '#' => {
+                    while !l.done() && l.src[l.at] != ')' { l.at += 1 }
+                    if !l.done() { l.at += 1 }
+                    return .None
+                }
+                '=' => Token.OpenLook { ahead: true, wanted: true }
+                '!' => Token.OpenLook { ahead: true, wanted: false }
+                '<' => {
+                    if l.eat('=') {
+                        Token.OpenLook { ahead: false, wanted: true }
+                    } else if l.eat('!') {
+                        Token.OpenLook { ahead: false, wanted: false }
+                    } else {
+                        fail .Quantifier
+                    }
+                }
+                _ => fail .Quantifier
+            }
+        }
+        ')' => .Close
+        '[' => l.open_brackets()
+        '.' => .Any
+        '^' => .If(.LineStart)
+        '$' => .If(.LineEnd)
+        '\\' => {
+            if l.done() { fail .Escape }
+            if l.flags.advanced { return .Some(l.escape()?) }
+            l.at += 1
+            Token.Char(l.src[l.at - 1])
+        }
+        _ => .Char(c)
+    })
+}
+
+priv fn Lexer.open_brackets(mut l: Lexer) -> Token {
+    for (text, t) in [("[:<:]]", Token.If(.WordStart)), ("[:>:]]", Token.If(.WordEnd))] {
+        if l.starts_with(text) {
+            l.at += 6
+            return t
+        }
+    }
+    l.context = .Brackets
+    .OpenSet { negated: l.eat('^') }
+}
+
+priv fn Lexer.basic(mut l: Lexer, c: u32, before: Token) -> Token fails { Fault } {
+    match c {
+        '*' => { return if before is .Start | .Open { .. } | .If(.LineStart) { .Char(c) } else { .Star { greedy: true } } }
+        '[' => { return l.open_brackets() }
+        '.' => { return .Any }
+        '^' => { return if before is .Start | .Open { .. } { .If(.LineStart) } else { .Char(c) } }
+        '$' => {
+            l.skip()
+            return if l.done() || l.starts_with("\\)") { .If(.LineEnd) } else { .Char(c) }
+        }
+        '\\' => {}
+        _ => { return .Char(c) }
+    }
+    if l.done() { fail .Escape }
+    let e = l.src[l.at]
+    l.at += 1
+    match e {
+        '{' => {
+            l.context = .BasicBound
+            .OpenBound
+        }
+        '(' => .Open { captures: true }
+        ')' => .Close
+        '<' => .If(.WordStart)
+        '>' => .If(.WordEnd)
+        _ => {
+            if e < '1' || e > '9' { return .Char(e) }
+            l.has_refs = true
+            .Ref(e - '0')
+        }
+    }
+}
+
+priv fn Lexer.bound(mut l: Lexer, c: u32) -> Token fails { Fault } {
+    if c >= '0' && c <= '9' { return .Digit(c - '0') }
+    if c == ',' { return .Comma }
+    if l.context == .BasicBound {
+        if c != '\\' || !l.eat('}') { fail .Bounds }
+        l.context = .Basic
+        return .CloseBound { greedy: true }
+    }
+    if c != '}' { fail .Bounds }
+    l.context = .Extended
+    .CloseBound { greedy: l.greedy() }
+}
+
+priv fn Lexer.bracket(mut l: Lexer, c: u32, before: Token) -> Token fails { Fault } {
+    let first = before is .OpenSet { .. }
+    match c {
+        ']' => {
+            if first { return .Char(c) }
+            l.context = l.outside()
+            .CloseSet
+        }
+        '\\' => {
+            if !l.flags.advanced { return .Char(c) }
+            if l.done() { fail .Escape }
+            let t = l.escape()?
+            if t is .Char(_) | .Class(_) | .NotClass(_) { t } else { fail .Escape }
+        }
+        '-' => { if first || l.peek(0) == ']' { .Char(c) } else { .Dash } }
+        '[' => {
+            if l.done() { fail .Brackets }
+            l.at += 1
+            match l.src[l.at - 1] {
+                '.' => {
+                    l.context = .Collate
+                    .OpenCollate
+                }
+                '=' => {
+                    l.context = .Equal
+                    .OpenEqual
+                }
+                ':' => {
+                    l.context = .ClassName
+                    .OpenClass
+                }
+                _ => {
+                    l.at -= 1
+                    .Char(c)
+                }
+            }
+        }
+        _ => .Char(c)
+    }
+}
+
+/// Inside `[.`, `[=` or `[:`, up to `mark` and `]`.
+priv fn Lexer.name_part(mut l: Lexer, c: u32, mark: u32) -> Token {
+    if c != mark || !l.eat(']') { return .Char(c) }
+    l.context = .Brackets
+    .CloseName
+}
+
+/// What comes after a backslash.
+priv fn Lexer.escape(mut l: Lexer) -> Token fails { Fault } {
+    let c = l.src[l.at]
+    l.at += 1
+    if c > 127 || !has(Class.Alnum, c, true) { return .Char(c) }
+    match c {
+        'a' => .Char(7)
+        'A' => .If(.TextStart)
+        'b' => .Char(8)
+        'B' => .Char('\\')
+        'c' => {
+            if l.done() { fail .Escape }
+            l.at += 1
+            .Char(l.src[l.at - 1] & 0x1F)
+        }
+        'd' => .Class(.Digit)
+        'D' => .NotClass(.Digit)
+        'e' => .Char(27)
+        'f' => .Char(12)
+        'm' => .If(.WordStart)
+        'M' => .If(.WordEnd)
+        'n' => .Char('\n')
+        'r' => .Char('\r')
+        's' => .Class(.Space)
+        'S' => .NotClass(.Space)
+        't' => .Char('\t')
+        'u' => l.code(4, 4)?
+        'U' => l.code(8, 8)?
+        'v' => .Char(11)
+        'w' => .Class(.Word)
+        'W' => .NotClass(.Word)
+        'x' => l.code(1, 255)?
+        'y' => .If(.WordEdge)
+        'Y' => .If(.NoWordEdge)
+        'Z' => .If(.TextEnd)
+        _ => {
+            if c < '0' || c > '9' { fail .Escape }
+            l.at -= 1
+            l.numeric_escape(c)?
+        }
+    }
+}
+
+priv fn Lexer.code(mut l: Lexer, least: u64, most: u64) -> Token fails { Fault } {
+    let c = l.digits(16, least, most)?
+    if c > LAST_CHAR { fail .Escape }
+    .Char(c)
+}
+
+/// A back reference if it's one digit or there are that many groups by now, and otherwise an octal number.
+priv fn Lexer.numeric_escape(mut l: Lexer, first: u32) -> Token fails { Fault } {
+    let start = l.at
+    if first != '0' {
+        let n = l.digits(10, 1, 255)?
+        if l.at == start + 1 || (n > 0 && n <= l.captures) {
+            l.has_refs = true
+            return .Ref(n)
+        }
+        l.at = start
+    }
+    let c = l.digits(8, 1, 3)?
+    if c > 0xFF {
+        l.at -= 1
+        c = c >> 3
+    }
+    .Char(c)
+}
+
+/// Too many digits wrap around, as in stock.
+priv fn Lexer.digits(mut l: Lexer, base: u32, least: u64, most: u64) -> u32 fails { Fault } {
+    let n: u32 = 0
+    let count: u64 = 0
+    while count < most && !l.done() {
+        let c = l.src[l.at]
+        let low = c | 0x20
+        let d = if c >= '0' && c <= '9' { c - '0' } else if low >= 'a' && low <= 'f' && c < 128 { low - 'a' + 10 } else { 99 }
+        if d >= base { break }
+        n = n.wrapping_mul(base).wrapping_add(d)
+        l.at += 1
+        count += 1
+    }
+    if count < least { fail .Escape }
+    n
+}

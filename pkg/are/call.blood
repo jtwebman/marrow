@@ -1,0 +1,263 @@
+/// What Postgres's functions do with matches: `regexp_replace`, `regexp_count` and the others.
+namespace are
+
+/// Goes over all matches in a text, each from where the last one ended.
+pub struct Matches {
+    priv from: u64
+    /// Whether empty matches at the start or end of the text, or right after another match, don't count.
+    priv skip_empty: bool
+    priv state: Going = .Ready
+    priv last_end: u64 = 0
+}
+
+@derive(Copy)
+priv enum Going { Ready, Looking, Done }
+
+/// All matches from byte `from` on, which must be the start of a character. `skip_empty` for splitting a text.
+pub fn Matches.new(from: u64, skip_empty: bool) -> Matches { Matches { from, skip_empty } }
+
+/// Finds the next match, which `m.span` then tells about. `m` must have been opened with this pattern and text.
+pub fn Matches.step(mut a: Matches, mut m: Matcher, r: Regex, text: [u8], work: u64) -> Progress fails { Error } {
+    loop {
+        match a.state {
+            .Done => { return .NoMatch }
+            .Ready => {
+                m.seek(text, a.from)
+                a.state = .Looking
+            }
+            .Looking => {}
+        }
+        match m.step(r, text, work)? {
+            .Unfinished => { return .Unfinished }
+            .NoMatch => {
+                a.state = .Done
+                return .NoMatch
+            }
+            .Match => {}
+        }
+        let whole = m.span(0) ?? NOWHERE
+        let counts = !a.skip_empty || (whole.from < text.len() && whole.to > a.last_end)
+        a.last_end = whole.to
+        a.from = whole.to
+        a.state = .Ready
+        if whole.from == whole.to {
+            if whole.to < text.len() { a.from = char_after(text, whole.to) } else { a.state = .Done }
+        }
+        if counts { return .Match }
+        // It must not go on for ever within one step.
+        if a.state is .Ready { return .Unfinished }
+    }
+}
+
+/// What to find out.
+pub enum Want {
+    /// `~` and `regexp_like`
+    Like
+    /// `regexp_count`
+    Count
+    /// `regexp_instr`: the place of match `n`, or of a group of it, or the one after it for `end`.
+    Instr { n: u32, end: bool, group: u32 }
+    /// `regexp_substr`
+    Substr { n: u32, group: u32 }
+    /// `regexp_match`: all groups of the first match, or the whole match if there are none.
+    Match
+    /// `substring(text from pattern)`: the first group, or the whole match if there are none.
+    Part
+    /// `regexp_split_to_array`
+    Split
+    /// `regexp_replace`: only match `n`, or all for 0.
+    Replace { with: str, n: u32 }
+}
+
+pub enum Answer {
+    /// NULL
+    Nothing
+    Bool(bool)
+    Number(i64)
+    Place(Span)
+    Places(Vec<Option<Span>>)
+    Text(str)
+}
+
+/// Whether the pattern has to be compiled with `captures`. Without, some patterns match quicker.
+pub fn Want.captures(w: Want) -> bool {
+    match w {
+        .Like | .Count | .Split => false
+        .Instr { group, .. } | .Substr { group, .. } => group > 0
+        .Match | .Part => true
+        .Replace { with, .. } => has_group(with)
+    }
+}
+
+/// Text longer than this is refused, as in stock.
+priv const MAX_TEXT: u64 = 0x3FFF_FFFF
+
+/// One call of such a function, which can stop and go on.
+pub struct Call {
+    priv want: Want
+    priv matches: Matches
+    priv count: u32 = 0
+    /// The end of the last match, up to which everything is in `places` or `out`.
+    priv done_to: u64 = 0
+    priv places: Vec<Option<Span>> = []
+    priv out: std.bytes.Bytes
+}
+
+/// `start` counts characters from 1. Opens `m` for the text.
+pub fn Call.new(want: Want, mut m: Matcher, r: Regex, text: [u8], start: i64) -> Call {
+    m.open(r, text)
+    let from = byte_of(text, start)
+    Call { matches: Matches.new(from, want is .Split), want: want.clone(), out: std.bytes.Bytes.new() }
+}
+
+/// Goes on for about `work` characters. `.None` means that it isn't done.
+pub fn Call.step(mut c: Call, mut m: Matcher, r: Regex, text: [u8], work: u64) -> Option<Answer> fails { Error } {
+    let before = m.work
+    loop {
+        if c.want is .Like && c.matches.state is .Ready {
+            m.seek(text, c.matches.from)
+            m.only_ask()
+            c.matches.state = .Looking
+        }
+        if c.want is .Like {
+            return match m.step(r, text, work)? {
+                .Unfinished => .None
+                .Match => .Some(.Bool(true))
+                .NoMatch => .Some(.Bool(false))
+            }
+        }
+        let progress = c.matches.step(mut m, r, text, work)?
+        if progress is .Match {
+            c.count += 1
+            if c.use_match(m, r, text)? is .Some(a) { return .Some(a) }
+        }
+        if progress is .NoMatch { return .Some(c.finish(text)?) }
+        if m.work - before >= work { return .None }
+    }
+}
+
+/// The answer, if it needs no more matches.
+priv fn Call.use_match(mut c: Call, m: Matcher, r: Regex, text: [u8]) -> Option<Answer> fails { Error } {
+    let whole = m.span(0) ?? NOWHERE
+    match c.want {
+        .Like | .Count => {}
+        .Instr { n, end, group } => {
+            if c.count == n {
+                let at = place_of_group(m, r, group)
+                return .Some(.Number(if at is .Some(s) { 1 + count_chars(text, 0, if end { s.to } else { s.from }, MAX_TEXT + 1).to_i64() } else { 0 }))
+            }
+        }
+        .Substr { n, group } => {
+            if c.count == n { return .Some(if place_of_group(m, r, group) is .Some(s) { .Place(s) } else { .Nothing }) }
+        }
+        .Match => {
+            let all: Vec<Option<Span>> = []
+            if r.captures == 0 { all.push(.Some(whole)) }
+            for g in 0..r.captures { all.push(m.span(g + 1)) }
+            return .Some(.Places(all))
+        }
+        .Part => { return .Some(if place_of_group(m, r, 1) is .Some(s) { .Place(s) } else { .Nothing }) }
+        .Split => {
+            if c.places.len() * 16 > MAX_TEXT { fail Error { code: "54000", message: "too many regular expression matches" } }
+            c.places.push(.Some(Span { from: c.done_to, to: whole.from }))
+            c.done_to = whole.to
+        }
+        .Replace { with, n } => {
+            if n == 0 || c.count == n {
+                push_limited(mut c.out, text[c.done_to..whole.from])?
+                push_replacement(mut c.out, with, m, text)?
+                c.done_to = whole.to
+            }
+            if n > 0 && c.count == n { return .Some(c.replaced(text)?) }
+        }
+    }
+    .None
+}
+
+/// There are no more matches.
+priv fn Call.finish(mut c: Call, text: [u8]) -> Answer fails { Error } {
+    match c.want {
+        .Like => .Bool(false)
+        .Count => .Number(c.count.to_i64())
+        .Instr { .. } => .Number(0)
+        .Substr { .. } | .Match | .Part => .Nothing
+        .Split => {
+            c.places.push(.Some(Span { from: c.done_to, to: text.len() }))
+            .Places(std.mem.take(mut c.places))
+        }
+        .Replace { .. } => c.replaced(text)?
+    }
+}
+
+priv fn Call.replaced(mut c: Call, text: [u8]) -> Answer fails { Error } {
+    push_limited(mut c.out, text[c.done_to..text.len()])?
+    .Text(std.mem.take(mut c.out).into_str_lossy())
+}
+
+/// The match counts as group 1 if the pattern has no groups.
+priv fn place_of_group(m: Matcher, r: Regex, group: u32) -> Option<Span> { m.span(if group == 1 && r.captures == 0 { 0 } else { group }) }
+
+priv fn push_limited(mut out: std.bytes.Bytes, more: [u8]) fails { Error } {
+    if out.len() + more.len() > MAX_TEXT {
+        fail Error { code: "54000", message: "string buffer exceeds maximum allowed length ($MAX_TEXT bytes)" }
+    }
+    out.push_bytes(more)
+}
+
+/// Whether the replacement has one of `\1` to `\9`.
+priv fn has_group(with: str) -> bool {
+    let bytes: [u8] = with
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        if bytes[i] != '\\' {
+            i += 1
+            continue
+        }
+        if bytes[i + 1] >= '1' && bytes[i + 1] <= '9' { return true }
+        i += 2
+    }
+    false
+}
+
+/// `\1` to `\9` are groups, `\&` is the whole match, `\\` a backslash, and any other backslash stays as it is.
+priv fn push_replacement(mut out: std.bytes.Bytes, with: str, m: Matcher, text: [u8]) fails { Error } {
+    let bytes: [u8] = with
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        if bytes[i] != '\\' {
+            i += 1
+            continue
+        }
+        let c = bytes[i + 1]
+        let group = if c == '&' { 0u32 } else if c >= '1' && c <= '9' { (c - '0').to_u32() } else { 99u32 }
+        if c != '\\' && group == 99 {
+            i += 1
+            continue
+        }
+        push_limited(mut out, bytes[from..i])?
+        if c == '\\' {
+            push_limited(mut out, b"\\")?
+        } else if m.span(group) is .Some(s) {
+            push_limited(mut out, text[s.from..s.to])?
+        }
+        i += 2
+        from = i
+    }
+    push_limited(mut out, bytes[from..bytes.len()])?
+}
+
+/// Where character `n` starts, counted from 1. After the last one there's the end of the text, and then nothing.
+priv fn byte_of(text: [u8], n: i64) -> u64 {
+    let left = n - 1
+    let i: u64 = 0
+    while left > 0 && i < text.len() {
+        i = char_after(text, i)
+        left -= 1
+    }
+    if left > 0 { text.len() + 1 } else { i }
+}
+
+/// The text that every match must begin with, and whether the match has to be exactly that text. Empty if there's none, or
+/// if a match can begin anywhere in a text. An index on the text can use it, unless case doesn't matter.
+pub fn Regex.fixed_prefix(r: Regex) -> (str, bool) { (r.prefix.clone(), r.prefix_is_all) }
