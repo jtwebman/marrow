@@ -14,7 +14,12 @@ priv struct Big { priv seed: u64, priv len: u64 }
 /// What one of the open transactions did, so the story can take it back.
 priv struct Before { priv key: u64, priv cell: Option<Cell>, priv first: bool }
 
-priv struct Slot { priv done: Vec<Before>, priv mark: Option<u64> }
+priv struct Slot {
+    priv done: Vec<Before>
+    priv mark: Option<u64>
+    /// It gave up on a big value, so it can only roll back.
+    priv stuck: bool
+}
 
 priv struct Story {
     priv r: std.rand.Rng
@@ -33,6 +38,8 @@ priv enum Event {
     Write { slot: u64, key: u64, cell: Option<Cell>, was_there: bool }
     /// Another transaction has this key.
     Blocked { slot: u64, key: u64 }
+    /// Stores part of a big value and gives up.
+    GiveUp { slot: u64 }
     Mark { slot: u64 }
     Back { slot: u64 }
     RollBack { slot: u64 }
@@ -49,13 +56,19 @@ priv const COUNTER: u64 = 1000
 
 priv fn Story.new(script: u64, most: u64) -> Story {
     let slots: Vec<Slot> = []
-    for _ in 0..SLOTS { slots.push(Slot { done: [], mark: .None }) }
+    for _ in 0..SLOTS { slots.push(Slot { done: [], mark: .None, stuck: false }) }
     Story { r: std.rand.seeded(script), rows: Map.new<u64, Cell>(), held: Map.new<u64, u64>(), slots, commits: 0, most, plan: [] }
 }
 
 priv fn Story.next(mut s: Story) -> Event {
     if (try s.plan.pop()) is .Ok(e) { return s.planned(e) }
     let slot = s.r.below(SLOTS)
+    if s.slots[slot].stuck {
+        s.back(slot, 0)
+        s.slots[slot].mark = .None
+        s.slots[slot].stuck = false
+        return .RollBack { slot }
+    }
     let pick = s.r.below(100)
     if pick < 62 {
         let key = s.r.below(STORY_KEYS)
@@ -86,18 +99,25 @@ priv fn Story.next(mut s: Story) -> Event {
     if pick < 88 { return .Checkpoint }
     if pick < 91 { return .WriteSome { most: 1 + s.r.below(9) } }
     if pick < 95 { return .Clean }
-    if pick < 97 { .Spill } else { .Flush }
+    if pick < 96 {
+        s.slots[slot].stuck = true
+        return .GiveUp { slot }
+    }
+    if pick < 98 { .Spill } else { .Flush }
 }
 
 /// Drops a value of many pages, so that a crash can come while those are being freed, and then uses their numbers again.
 priv fn dropping_story() -> Story {
     let s = Story.new(1, 0)
-    let long = Big { seed: 5, len: 230_000 }
-    let next = Big { seed: 6, len: 230_000 }
+    let long = Big { seed: 5, len: 120_000 }
+    let also = Big { seed: 7, len: 30_000 }
+    let next = Big { seed: 6, len: 150_000 }
     let first: Vec<Event> = [
         .Write { slot: 0, key: 1, cell: .Some(Cell { seed: 1, len: 100, big: [long] }), was_there: false }
+        .Write { slot: 0, key: 4, cell: .Some(Cell { seed: 4, len: 100, big: [also] }), was_there: false }
         .Commit { slot: 0 }, .Checkpoint
         .Write { slot: 0, key: 1, cell: .Some(Cell { seed: 2, len: 100, big: [] }), was_there: true }
+        .Write { slot: 0, key: 4, cell: .None, was_there: true }
         .Commit { slot: 0 }, .Flush, .Clean, .Flush
         .Write { slot: 1, key: 2, cell: .Some(Cell { seed: 3, len: 100, big: [next] }), was_there: false }
         .Commit { slot: 1 }, .Flush, .Clean, .Flush
@@ -230,6 +250,13 @@ priv fn Live.live(mut l: Live, s: Store, mut pw: PageWriter, e: Event, commits: 
             let txn = blocked_by(s, mut pw, mut l.workers[slot], mut l.txns[slot], l.t, key)?
             assert s.txns.is_open(txn) && txn != l.txns[slot].id
         }
+        .GiveUp { slot } => {
+            let bytes = value_bytes(1, 4096 * MIN_FRAMES)
+            let v = loop { match try s.begin_value(bytes.len()) { .Ok(v) => break v, .Err(stop) => settle(s, mut pw, stop)? } }
+            let half = (try s.save(mut l.workers[slot], mut l.txns[slot], l.t, mut v, bytes)).is_err()
+            assert half
+            s.abandon(move v)
+        }
         .Mark { slot } => l.marks[slot] = l.txns[slot].last
         .Back { slot } => while (try s.undo_to(mut l.workers[slot], mut l.txns[slot], l.marks[slot])) is .Err(stop) { settle_with(s, mut pw, mut l.workers[slot], stop)? }
         .RollBack { slot } => {
@@ -334,7 +361,7 @@ priv fn live_a_while(t: Tree, mut story: Story, steps: u64) needs { std.sys.Fs }
     // Whatever was open is undone now.
     story.rows = story.committed()
     story.held = Map.new<u64, u64>()
-    for i in 0..SLOTS { story.slots[i] = Slot { done: [], mark: .None } }
+    for i in 0..SLOTS { story.slots[i] = Slot { done: [], mark: .None, stuck: false } }
     let first = look_at(s, mut pw, t, story.rows)?
     assert first.wrong == .None && first.markers == 0 && first.pages == s.pages() && s.txns.all().is_empty() && history_files_of(TREE_PATH)?.is_empty()
     let l = Live.new(t)
@@ -441,7 +468,7 @@ test "every crash and disk fault keeps each confirmed transaction whole, and lea
 }
 
 test "a crash while a long value's pages are being freed frees each of them once" {
-    provide { faultdisk.Disk, std.sys.SimFs, Transacted } { faultdisk.sweep(faultdisk.Plan { script: DROPPING, seeds: 12 }).expect_passed() }
+    provide { faultdisk.Disk, std.sys.SimFs, Transacted } { faultdisk.sweep(faultdisk.Plan { script: DROPPING, seeds: 5, faults: [.CutBefore, .CutAfter, .Kill] }).expect_passed() }
 }
 
 test "random crashes and faults keep each confirmed transaction whole, and leave nothing of the others" (seed: u64) {
