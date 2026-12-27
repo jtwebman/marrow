@@ -1,0 +1,300 @@
+namespace faultdisk
+
+// A tiny store that's correct, plus every mistake the harness has to catch. `app.db` holds two alternating
+// headers, each naming its own four pages of one number each. Each commit changes two numbers through the log, and
+// a checkpoint moves them over.
+
+priv const DB: str = "/data/app.db"
+priv const LOG: str = "/data/app.db-wal"
+priv const NEW_DB: str = "/data/app.db-new"
+priv const PAGE: u64 = 4096
+priv const KEYS: u64 = 4
+priv const RECORD: u64 = 2 * SECTOR
+priv const MAGIC: u64 = 0x776f727261
+
+/// What a copy of the store gets wrong.
+@derive(Copy, Eq, Show)
+priv enum Mistake {
+    Nothing
+    ConfirmsBeforeFlush
+    HeaderBeforePages
+    ForgetsFolderFlush
+    NoLogChecksum
+    NoPageChecksum
+    ChecksumOnlyInPage
+    IgnoresLogOrder
+    IgnoresFlushError
+    IgnoresWriteError
+    ReadErrorMeansNew
+    ShowsUnflushed
+    EmptiesLogFirst
+}
+
+priv struct Toy {
+    priv mistake: Mistake
+    /// How many checkpoints there have been.
+    priv seq: u64
+    priv last: u64
+    priv values: Vec<u64>
+    priv records: u64
+}
+
+priv struct Header {
+    priv seq: u64
+    priv last: u64
+    priv sums: Vec<u64>
+}
+
+priv struct ToyError { priv why: str }
+
+priv fn refuse(e: std.sys.IoError) -> ToyError { ToyError { why: "$e" } }
+
+priv fn sum(bytes: [u8]) -> u64 { std.hash.xxh64(bytes, 0) }
+
+priv fn word(bytes: Vec<u8>, i: u64) -> u64 {
+    if 8 * i + 8 <= bytes.len() { std.bytes.load_u64_le(bytes, 8 * i) } else { 0 }
+}
+
+/// Fills `len` bytes with the words, over and over, and ends them with a checksum.
+priv fn sealed(words: Vec<u64>, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    while out.len() < len - 8 { out.push_u64_le(words[out.len() / 8 % words.len()]) }
+    out.push_u64_le(sum(out))
+    out
+}
+
+priv fn is_sealed(bytes: Vec<u8>) -> bool {
+    bytes.len() > 8 && word(bytes, bytes.len() / 8 - 1) == sum(bytes[..bytes.len() - 8])
+}
+
+priv fn read_file(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { ToyError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let into = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, at, len, mut into)?
+        into.into_vec()
+    } catch { e => fail refuse(e) }
+}
+
+priv fn Toy.put(t: Toy, path: str, at: u64, bytes: Vec<u8>) needs { std.sys.Fs } fails { ToyError } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.write_at(fd, at, bytes)?
+    } catch { e => if t.mistake != .IgnoresWriteError { fail refuse(e) } }
+}
+
+priv fn Toy.cut(t: Toy, path: str, len: u64) needs { std.sys.Fs } fails { ToyError } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, len)?
+    } catch { e => if t.mistake != .IgnoresWriteError { fail refuse(e) } }
+}
+
+priv fn Toy.flush(t: Toy, path: str) needs { std.sys.Fs } fails { ToyError } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { e => if t.mistake != .IgnoresFlushError { fail refuse(e) } }
+}
+
+priv fn Toy.flush_folder(t: Toy) needs { std.sys.Fs } fails { ToyError } {
+    if t.mistake == .ForgetsFolderFlush { return }
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/data"))? } catch { e => fail refuse(e) }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { ToyError } {
+    try { std.sys.Fs.exists(path)? } catch { e => fail refuse(e) }
+}
+
+/// A page holds its own number too, so that one in the wrong place can be told apart.
+priv fn page_of(key: u64, value: u64) -> Vec<u8> { sealed([key, value], PAGE) }
+
+priv fn page_at(seq: u64, key: u64) -> u64 { (2 + seq % 2 * KEYS + key) * PAGE }
+
+/// Opens the store, or makes a new one, and recovers it.
+priv fn open_toy(mistake: Mistake) -> Toy needs { std.sys.Fs } fails { ToyError } {
+    let t = Toy { mistake, seq: 0, last: 0, values: Vec.filled(KEYS, 0), records: 0 }
+    if !exists(DB)? {
+        if exists(LOG)? { fail ToyError { why: "there's a log but no database" } }
+        t.create()?
+        return t
+    }
+    let head = try { newest_header()? } catch { e => {
+        if mistake != .ReadErrorMeansNew { fail e }
+        t.create()?
+        return t
+    } }
+    t.seq = head.seq
+    t.last = head.last
+    if mistake != .ShowsUnflushed {
+        // The last process may have died with data in the cache only. Nothing may show before it's safe.
+        t.flush(DB)?
+        t.flush_folder()?
+        if exists(LOG)? { t.flush(LOG)? }
+    }
+    for key in 0..KEYS {
+        let page = read_file(DB, page_at(head.seq, key), PAGE)?
+        let good = match mistake {
+            .NoPageChecksum => true
+            .ChecksumOnlyInPage => is_sealed(page) && word(page, 0) == key
+            _ => page.len() == PAGE && sum(page) == head.sums[key]
+        }
+        if !good { fail ToyError { why: "page $key is damaged" } }
+        t.values[key] = word(page, 1)
+    }
+    t.recover()?
+    t
+}
+
+priv fn newest_header() -> Header needs { std.sys.Fs } fails { ToyError } {
+    let best: Option<Header> = .None
+    for slot in 0..2 {
+        let h = read_file(DB, slot * PAGE, SECTOR)?
+        if !is_sealed(h) || word(h, 0) != MAGIC { continue }
+        if best is .Some(b) && b.seq > word(h, 1) { continue }
+        best = .Some(Header { seq: word(h, 1), last: word(h, 2), sums: [word(h, 3 + key) for key in 0..KEYS] })
+    }
+    best ?? fail ToyError { why: "no good header" }
+}
+
+priv fn Toy.create(mut t: Toy) needs { std.sys.Fs } fails { ToyError } {
+    t.cut(NEW_DB, 0)?
+    t.write_state(NEW_DB)?
+    try { std.sys.Fs.rename(NEW_DB, DB)? } catch { e => fail refuse(e) }
+    t.flush_folder()?
+    t.empty_log()?
+    t.flush_folder()?
+}
+
+/// Writes the pages, then the header that makes them count.
+priv fn Toy.write_state(t: Toy, path: str) needs { std.sys.Fs } fails { ToyError } {
+    let words: Vec<u64> = [MAGIC, t.seq, t.last]
+    for key in 0..KEYS { words.push(sum(page_of(key, t.values[key]))) }
+    let header = sealed(words, SECTOR)
+    if t.mistake == .HeaderBeforePages {
+        t.put(path, t.seq % 2 * PAGE, header)?
+        t.flush(path)?
+    }
+    for key in 0..KEYS { t.put(path, page_at(t.seq, key), page_of(key, t.values[key]))? }
+    t.flush(path)?
+    if t.mistake != .HeaderBeforePages {
+        t.put(path, t.seq % 2 * PAGE, header)?
+        t.flush(path)?
+    }
+}
+
+/// Starts the log again for checkpoint `seq`. Records of an older checkpoint no longer count.
+priv fn Toy.empty_log(mut t: Toy) needs { std.sys.Fs } fails { ToyError } {
+    t.cut(LOG, 0)?
+    t.put(LOG, 0, sealed([MAGIC, t.seq], SECTOR))?
+    t.flush(LOG)?
+    t.records = 0
+}
+
+priv fn Toy.checkpoint(mut t: Toy) needs { std.sys.Fs } fails { ToyError } {
+    t.seq += 1
+    if t.mistake == .EmptiesLogFirst { t.empty_log()? }
+    t.write_state(DB)?
+    if t.mistake != .EmptiesLogFirst { t.empty_log()? }
+}
+
+/// Each half of a record names the commit and one changed number.
+priv fn record(seq: u64, id: u64, changes: [(u64, u64)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in changes {
+        let half = sealed([seq, id, c.0, c.1], SECTOR)
+        half.truncate(SECTOR - 8)
+        out.push_bytes(half)
+        out.push_u64_le(0)
+    }
+    out.truncate(RECORD - 8)
+    out.push_u64_le(sum(out))
+    out
+}
+
+priv fn Toy.recover(mut t: Toy) needs { std.sys.Fs } fails { ToyError } {
+    let head = if exists(LOG)? { read_file(LOG, 0, SECTOR)? } else { [] }
+    let usable = is_sealed(head) && word(head, 0) == MAGIC
+    if usable && word(head, 1) > t.seq { fail ToyError { why: "the log is newer than the database" } }
+    if !usable || word(head, 1) < t.seq {
+        t.empty_log()?
+        t.flush_folder()?
+        return
+    }
+    loop {
+        let r = read_file(LOG, SECTOR + t.records * RECORD, RECORD)?
+        if r.len() < RECORD || word(r, 0) != t.seq { break }
+        if t.mistake != .NoLogChecksum && !is_sealed(r) { break }
+        let id = word(r, 1)
+        if t.mistake != .IgnoresLogOrder && id != t.last + 1 { break }
+        for half in 0..2 {
+            let key = word(r, half * SECTOR / 8 + 2)
+            if key < KEYS { t.values[key] = word(r, half * SECTOR / 8 + 3) }
+        }
+        t.last = id
+        t.records += 1
+    }
+    if t.records > 0 { t.checkpoint()? }
+}
+
+/// The two numbers commit `id` of a script changes, and what to.
+priv fn changes_of(script: u64, id: u64) -> [(u64, u64); 2] {
+    let r = rng(script ^ (id << 32))
+    let first = pick(mut r, KEYS)
+    [(first, next(mut r)), ((first + 1 + pick(mut r, KEYS - 1)) % KEYS, next(mut r))]
+}
+
+priv fn Toy.commit(mut t: Toy, id: u64, changes: [(u64, u64)]) needs { std.sys.Fs, Ledger } fails { ToyError } {
+    Ledger.started(id)
+    t.put(LOG, SECTOR + t.records * RECORD, record(t.seq, id, changes))?
+    if t.mistake != .ConfirmsBeforeFlush { t.flush(LOG)? }
+    for c in changes { t.values[c.0] = c.1 }
+    t.last = id
+    t.records += 1
+    Ledger.confirmed(id)
+}
+
+/// Opens twice, commits every time and checkpoints now and then, all as `script` says.
+priv fn run_toy(mistake: Mistake, script: u64) needs { std.sys.Fs, Ledger } fails { ToyError } {
+    let r = rng(script)
+    for _ in 0..2 {
+        let t = open_toy(mistake)?
+        if !Ledger.reopened(found_in(t, script)) { return }
+        let every = 1 + pick(mut r, 3)
+        for _ in 0..2 + pick(mut r, 4) {
+            t.commit(t.last + 1, changes_of(script, t.last + 1))?
+            if t.records >= every { t.checkpoint()? }
+        }
+    }
+}
+
+/// The store shows commits 1 to `last`, so its numbers must be exactly what those commits leave.
+priv fn found_in(t: Toy, script: u64) -> Found {
+    let want: Vec<u64> = Vec.filled(KEYS, 0)
+    let commits: Vec<u64> = []
+    if t.last > 1000 { return .Broken { why: "commit number ${t.last} is nonsense" } }
+    for id in 1..=t.last {
+        for c in changes_of(script, id) { want[c.0] = c.1 }
+        commits.push(id)
+    }
+    if t.values != want { return .Broken { why: "the numbers aren't what commits 1 to ${t.last} leave" } }
+    .Shows { commits }
+}
+
+priv layer ToyStore(mistake: Mistake): Scenario needs { std.sys.Fs, Ledger } {
+    fn setup() fails { Stopped } {
+        try { std.sys.Fs.create_dir("/data")? } catch { e => fail Stopped { why: "$e" } }
+    }
+    fn run(script: u64) fails { Stopped } {
+        try {
+            run_toy(mistake, script)?
+        } catch { e => fail Stopped { why: e.why } }
+    }
+    fn reopen(script: u64) -> Found {
+        try { found_in(open_toy(mistake)?, script) } catch { e => .Refused { why: e.why } }
+    }
+}

@@ -1,0 +1,439 @@
+namespace faultdisk
+
+priv const FILE: str = "/a"
+
+priv fn block(fill: u8) -> Vec<u8> { Vec.filled(SECTOR, fill) }
+
+priv fn make(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(std.sys.Fs.open(path, .ReadWriteCreate)?)?
+    put(path, 0, bytes)?
+    flush(path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+}
+
+priv fn put(path: str, at: u64, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, at, bytes)?
+}
+
+priv fn cut(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, len)?
+}
+
+priv fn flush(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// The error number a call failed with, or 0.
+priv fn errno(r: Result<(), std.sys.IoError>) -> i32 {
+    match r {
+        .Ok => 0
+        .Err(e) => if e.kind is .Other { code } { code } else { -1 }
+    }
+}
+
+/// What one file may hold after a crash: any mix of the versions since its last flush, byte by byte.
+priv struct Versions { priv all: Vec<Vec<u8>> }
+
+priv fn allows(v: Versions, got: Vec<u8>) -> bool {
+    let shortest = std.u64.MAX
+    let longest: u64 = 0
+    for one in v.all {
+        shortest = std.num.min(shortest, one.len())
+        longest = std.num.max(longest, one.len())
+    }
+    if got.len() < shortest || got.len() > longest { return false }
+    for i in 0..got.len() {
+        let known = false
+        for one in v.all {
+            if (if i < one.len() { one[i] } else { 0 }) == got[i] { known = true }
+        }
+        if !known { return false }
+    }
+    true
+}
+
+test "flushed data always survives a crash, and unflushed data is always some version of itself" {
+    let crashes_with_loss: u64 = 0
+    for seed in 0..600 {
+        provide { Disk, std.sys.SimFs } {
+            let r = rng(seed)
+            let paths = ["/app.db", "/app.db-wal"]
+            let files: Vec<Versions> = []
+            for path in paths {
+                make(path, block(1))?
+                files.push(Versions { all: [block(1)] })
+            }
+            for step in 0..4 + pick(mut r, 20) {
+                let f = pick(mut r, 2)
+                let now = files[f].all[files[f].all.len() - 1].clone()
+                let choice = pick(mut r, 10)
+                if choice < 7 {
+                    let at = pick(mut r, 12) * 256
+                    let bytes: Vec<u8> = Vec.filled(1 + pick(mut r, 6000), (step + 2).to_u8())
+                    put(paths[f], at, bytes)?
+                    if now.len() < at + bytes.len() { now.resize_u8(at + bytes.len(), 0) }
+                    now.copy_from_slice(at, bytes, 0, bytes.len())
+                    files[f].all.push(now)
+                } else if choice == 7 {
+                    let len = pick(mut r, 8000)
+                    cut(paths[f], len)?
+                    now.resize_u8(len, 0)
+                    files[f].all.push(now)
+                } else {
+                    flush(paths[f])?
+                    files[f].all = [now]
+                }
+            }
+            for f in 0..2 { assert std.sys.Fs.read(paths[f])? == files[f].all[files[f].all.len() - 1] }
+            Control.power_off(seed)
+            for f in 0..2 {
+                let got = std.sys.Fs.read(paths[f])?
+                assert allows(files[f], got)
+                if got != files[f].all[files[f].all.len() - 1] { crashes_with_loss += 1 }
+            }
+        }
+    }
+    assert crashes_with_loss > 100
+}
+
+/// Writes 1 and flushes it, then writes 2 and 3 over it without a flush.
+priv fn write_three() needs { std.sys.Fs } fails { std.sys.IoError } {
+    make(FILE, block(1))?
+    put(FILE, 0, block(2))?
+    put(FILE, 0, block(3))?
+}
+
+test "a sector written twice between flushes can come back as its first version" {
+    let seen: Set<u8> = Set.new()
+    for seed in 0..100 {
+        provide { Disk, std.sys.SimFs } {
+            write_three()?
+            Control.power_off(seed)
+            let _ = seen.insert(std.sys.Fs.read(FILE)?[0])
+        }
+    }
+    assert seen.contains(1) && seen.contains(2) && seen.contains(3)
+}
+
+test "Blood's own disk never brings back a version in between, which is why ours does" {
+    for seed in 0..100 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            write_three()?
+            std.sim.Disk.crash(seed)
+            assert std.sys.Fs.read(FILE)?[0] != 2
+        }
+    }
+}
+
+test "a whole older version comes back in one piece when blocks are big" {
+    let seen = false
+    for seed in 0..200 {
+        provide { Disk, std.sys.SimFs } {
+            make(FILE, Vec.filled(4096, 1))?
+            put(FILE, 0, Vec.filled(4096, 2))?
+            put(FILE, 0, Vec.filled(4096, 3))?
+            Control.power_off(seed)
+            if std.sys.Fs.read(FILE)? == Vec.filled(4096, 2) { seen = true }
+        }
+    }
+    assert seen
+}
+
+test "a lost write is confirmed and flushed but gone after a restart, and stays gone" {
+    let cached: u64 = 0
+    let partly: u64 = 0
+    for seed in 0..60 {
+        provide { Disk, std.sys.SimFs } {
+            make(FILE, Vec.filled(4096, 1))?
+            Control.arm(.LostWrite, 1, seed)
+            put(FILE, 0, Vec.filled(2048, 2))?
+            Control.disarm()
+            flush(FILE)?
+            if std.sys.Fs.read(FILE)?[0..2048] == Vec.filled(2048, 2u8).view_of() { cached += 1 }
+            // Flushing the bytes around it mustn't bring it back.
+            put(FILE, 3072, Vec.filled(512, 3))?
+            put(FILE, 5000, Vec.filled(10, 3))?
+            flush(FILE)?
+            Control.power_off(seed)
+            let got = std.sys.Fs.read(FILE)?
+            let lost: u64 = 0
+            for i in 0..2048 { if got[i] == 1 { lost += 1 } }
+            assert lost > 0 && lost % SECTOR == 0
+            if lost < 2048 { partly += 1 }
+            assert got[2048] == 1 && got[3072] == 3 && got.len() == 5010
+            put(FILE, 0, Vec.filled(2048, 4))?
+            flush(FILE)?
+            Control.power_off(seed)
+            assert std.sys.Fs.read(FILE)?[0..2048] == Vec.filled(2048, 4u8).view_of()
+        }
+    }
+    assert cached > 10 && cached < 50
+    assert partly > 10
+}
+
+test "a lost write at the end of a file leaves zeros" {
+    for seed in 0..20 {
+        provide { Disk, std.sys.SimFs } {
+            make(FILE, block(1))?
+            Control.arm(.LostWrite, 1, seed)
+            put(FILE, SECTOR, block(2))?
+            Control.disarm()
+            flush(FILE)?
+            Control.power_off(seed)
+            let want = block(1)
+            want.push_bytes(block(0))
+            assert std.sys.Fs.read(FILE)? == want
+        }
+    }
+}
+
+test "a misplaced write lands whole in another place in the file" {
+    let places: Set<u64> = Set.new()
+    for seed in 0..60 {
+        provide { Disk, std.sys.SimFs } {
+            make(FILE, Vec.filled(8192, 1))?
+            Control.arm(.MisplacedWrite, 1, seed)
+            put(FILE, 2048, Vec.filled(1024, 2))?
+            Control.disarm()
+            flush(FILE)?
+            Control.power_off(seed)
+            let got = std.sys.Fs.read(FILE)?
+            let at: u64 = 0
+            while got[at] == 1 { at += 1 }
+            let _ = places.insert(at)
+            let want: Vec<u8> = Vec.filled(8192, 1)
+            want.copy_from_slice(at, Vec.filled(1024, 2u8), 0, 1024)
+            assert at != 2048 && got == want
+        }
+    }
+    assert places.len() > 5
+}
+
+test "with nowhere else to go, a misplaced write is lost" {
+    provide { Disk, std.sys.SimFs } {
+        make(FILE, block(1))?
+        Control.arm(.MisplacedWrite, 1, 3)
+        put(FILE, 0, block(2))?
+        Control.power_off(3)
+        assert std.sys.Fs.read(FILE)? == block(1)
+    }
+}
+
+test "damage changes flushed bytes a little, in every way, and never the length" {
+    let flips: u64 = 0
+    let zeros: u64 = 0
+    let garbage: u64 = 0
+    for seed in 0..200 {
+        provide { Disk, std.sys.SimFs } {
+            make(FILE, Vec.filled(20000, 7))?
+            Control.power_off(seed)
+            let what = Control.damage(seed)
+            let got = std.sys.Fs.read(FILE)?
+            assert got.len() == 20000
+            let changed: u64 = 0
+            for b in got { if b != 7 { changed += 1 } }
+            assert changed >= 1 && changed <= 4096
+            if what.starts_with("flipped") {
+                flips += 1
+                assert changed == 1
+            } else if what.starts_with("zeroed") { zeros += 1 } else { garbage += 1 }
+        }
+    }
+    assert flips > 20 && zeros > 20 && garbage > 20
+}
+
+test "damage during a run can hide behind the cache until a restart" {
+    let hidden: u64 = 0
+    for seed in 0..60 {
+        provide { Disk, std.sys.SimFs } {
+            make(FILE, Vec.filled(4096, 7))?
+            let _ = Control.damage(seed)
+            if std.sys.Fs.read(FILE)? == Vec.filled(4096, 7) { hidden += 1 }
+            flush(FILE)?
+            Control.power_off(seed)
+            assert std.sys.Fs.read(FILE)? != Vec.filled(4096, 7)
+        }
+    }
+    assert hidden > 10 && hidden < 50
+}
+
+test "data waiting to be flushed replaces damage under it" {
+    provide { Disk, std.sys.SimFs } {
+        make(FILE, Vec.filled(1024, 1))?
+        put(FILE, 0, block(2))?
+        Control.overwrite(FILE, 0, Vec.filled(1024, 9u8))
+        let want = block(2)
+        want.push_bytes(block(9))
+        assert std.sys.Fs.read(FILE)? == want
+        flush(FILE)?
+        Control.power_off(0)
+        assert std.sys.Fs.read(FILE)? == want
+    }
+}
+
+test "a killed program loses nothing it wrote, but its locks and descriptors go" {
+    provide { Disk, std.sys.SimFs } {
+        make(FILE, block(1))?
+        let fd = std.sys.Fs.open(FILE, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        let _ = std.sys.Fs.write_at(fd, 0, block(2))?
+        Control.kill()
+        assert (try std.sys.Fs.size(fd)).is_err()
+        assert std.sys.Fs.read(FILE)? == block(2)
+        let again = std.sys.Fs.open(FILE, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move again)
+        std.sys.Fs.lock(again, .ExclusiveNonBlocking)?
+        assert std.sys.Fs.size(again)? == SECTOR
+    }
+}
+
+test "a cut stops the program before or after one change, and every call after it" {
+    for fault in [Fault.CutBefore, Fault.CutAfter] {
+        provide { Disk, std.sys.SimFs } {
+            make(FILE, block(1))?
+            Control.arm(fault, 2, 0)
+            put(FILE, 0, block(2))?
+            assert errno(try flush(FILE)) == std.sim.CUT_ERRNO
+            assert (try cut(FILE, 0)).is_err()
+            assert (try std.sys.Fs.read(FILE)).is_err()
+            Control.power_off(1)
+            let got = std.sys.Fs.read(FILE)?
+            assert if fault == .CutAfter { got == block(2) } else { allows(Versions { all: [block(1), block(2)] }, got) }
+        }
+    }
+}
+
+test "an error, a short write and a full disk each hit the change they were aimed at" {
+    provide { Disk, std.sys.SimFs } {
+        make(FILE, block(1))?
+        Control.arm(.Error, 2, 0)
+        put(FILE, 0, block(2))?
+        assert errno(try put(FILE, 0, block(3))) == std.os.EIO
+        assert std.sys.Fs.read(FILE)? == block(2)
+        put(FILE, 0, block(4))?
+    }
+    provide { Disk, std.sys.SimFs } {
+        make(FILE, block(1))?
+        Control.arm(.ShortWrite, 1, 0)
+        assert errno(try put(FILE, 0, block(2))) == std.os.EIO
+        let got = std.sys.Fs.read(FILE)?
+        assert got[0] == 2 && got[SECTOR / 2 - 1] == 2 && got[SECTOR / 2] == 1
+    }
+    provide { Disk, std.sys.SimFs } {
+        make(FILE, block(1))?
+        Control.arm(.DiskFull, 1, 0)
+        assert errno(try put(FILE, SECTOR, block(2))) == std.os.ENOSPC
+        assert errno(try put(FILE, SECTOR, block(2))) == std.os.ENOSPC
+        put(FILE, 0, block(3))?
+        Control.power_off(0)
+        put(FILE, SECTOR, block(2))?
+    }
+}
+
+test "a failed flush drops the unflushed data for half the seeds" {
+    let dropped: u64 = 0
+    for seed in 0..40 {
+        provide { Disk, std.sys.SimFs } {
+            make(FILE, block(1))?
+            put(FILE, 0, block(2))?
+            Control.arm(.Error, 1, seed)
+            assert errno(try flush(FILE)) == std.os.EIO
+            flush(FILE)?
+            Control.power_off(seed)
+            if std.sys.Fs.read(FILE)? == block(1) { dropped += 1 }
+        }
+    }
+    assert dropped > 5 && dropped < 35
+}
+
+test "read errors hit reads, size checks and plain opens" {
+    provide { Disk, std.sys.SimFs } {
+        make(FILE, block(1))?
+        for at in 1..=3 {
+            Control.arm(.ReadError, at, 0)
+            let opened = try std.sys.Fs.open(FILE, .Read)
+            match move opened {
+                .Err => assert at == 1
+                .Ok(fd) => {
+                    assert (try std.sys.Fs.size(fd)).is_err() == (at == 2)
+                    let into = std.bytes.Bytes.new()
+                    assert (try std.sys.Fs.read_at(fd, 0, 8, mut into)).is_err() == (at == 3)
+                    std.sys.Fs.close(move fd)?
+                }
+            }
+        }
+    }
+}
+
+test "unflushed names can vanish in a crash, flushed ones can't" {
+    let gone: u64 = 0
+    for seed in 0..60 {
+        provide { Disk, std.sys.SimFs } {
+            make("/old", block(1))?
+            std.sys.Fs.rename("/old", "/new")?
+            std.sys.Fs.close(std.sys.Fs.open("/fresh", .ReadWriteCreate)?)?
+            put("/fresh", 0, block(2))?
+            flush("/fresh")?
+            Control.power_off(seed)
+            let (old, new) = (std.sys.Fs.exists("/old")?, std.sys.Fs.exists("/new")?)
+            assert old != new
+            if !std.sys.Fs.exists("/fresh")? { gone += 1 }
+            make("/kept", block(3))?
+            std.sys.Fs.remove(if old { "/old" } else { "/new" })?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            Control.power_off(seed)
+            assert std.sys.Fs.read("/kept")? == block(3)
+            assert !std.sys.Fs.exists("/old")? && !std.sys.Fs.exists("/new")?
+        }
+    }
+    assert gone > 10 && gone < 50
+}
+
+test "a saved state comes back whole, however often it's used" {
+    provide { Disk, std.sys.SimFs } {
+        make(FILE, block(1))?
+        put(FILE, 0, block(2))?
+        Ledger.started(7)
+        Control.save(1)
+        for seed in 0..10 {
+            Control.power_off(seed)
+            std.sys.Fs.remove(FILE)?
+            Ledger.started(8)
+            assert Control.restore(1)
+            assert std.sys.Fs.read(FILE)? == block(2)
+            assert Control.promises().started == [7]
+        }
+        assert !Control.restore(2)
+        assert !Control.restore(99)
+    }
+}
+
+test "an ordered flush that's only a barrier keeps its order across a crash" {
+    let dropped: u64 = 0
+    for seed in 0..100 {
+        provide { Disk, std.sys.SimFs } {
+            make("/first", block(1))?
+            make("/second", block(1))?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+            for fill in [2u8, 3, 4] {
+                put("/first", 0, block(fill))?
+                let fd = std.sys.Fs.open("/first", .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.sync(fd, .Ordered)?
+                put("/second", 0, block(fill))?
+            }
+            Control.power_off(seed)
+            let (first, second) = (std.sys.Fs.read("/first")?, std.sys.Fs.read("/second")?)
+            assert second[0] <= first[0]
+            if first[0] < 4 { dropped += 1 }
+        }
+    }
+    assert dropped > 10
+}
