@@ -226,6 +226,12 @@ None right now.
 - do: `marrow serve app.db` on 127.0.0.1 only: startup, simple queries, errors, notices and cancel.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
 
+### S4-3e `COPY` in the library
+- status: todo
+- deps: S4-3b
+- do: `COPY` for programs that embed Marrow (`marrow.Connection`), which now get `0A000`: give it rows or bytes in pieces, and take them in pieces.
+- done when: the library loads and writes the same data as the server, with the same errors, and never holds all of it in memory.
+
 ### S4-1c `SET`, `SHOW` and `RESET`
 - status: todo
 - deps: S4-1
