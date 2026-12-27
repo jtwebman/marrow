@@ -5,6 +5,8 @@ namespace store
 @derive(Copy, Eq, Show)
 pub struct Snapshot {
     pub at: u64
+    /// Transactions from this number on began later, so it shows none of them.
+    pub next: u64
     priv shard: u64
     priv id: u64
     /// How many snapshots had been cut off when this one was taken.
@@ -28,7 +30,7 @@ priv struct SnapList {
 }
 
 @derive(Copy)
-priv struct HeldSnap { id: u64, at: u64, until: u64, over: bool }
+priv struct HeldSnap { id: u64, at: u64, next: u64, until: u64, over: bool }
 
 priv const SNAP_SHARDS: u64 = 16
 
@@ -44,20 +46,22 @@ pub fn Snapshots.free(move s: Snapshots) {
 }
 
 /// Holds on to this moment, until `until` by the caller's clock at the latest. It shows only what's safe on disk (R3).
-pub fn Snapshots.take(s: Snapshots, l: Log, until: u64) -> Snapshot {
+pub fn Snapshots.take(s: Snapshots, l: Log, t: Txns, until: u64) -> Snapshot {
     let shard = s.turn.fetch_add(1, .AcqRel) % SNAP_SHARDS
     let cuts = s.cuts.load(.Acquire)
     let shards: [std.sync.Mutex<SnapList>] = s.shards.view_linear()
     // The log's position is read while holding the lock, or `oldest` could miss it.
-    let (id, at) = shards[shard].with { mut all => all.add(l.flushed(), until) }
-    Snapshot { at, shard, id, cuts }
+    let h = shards[shard].with { mut all => all.add(l, t, until) }
+    Snapshot { at: h.at, next: h.next, shard, id: h.id, cuts }
 }
 
-priv fn SnapList.add(mut l: SnapList, at: u64, until: u64) -> (u64, u64) {
-    let id = l.next
-    l.next += 1
-    l.held.push(HeldSnap { id, at, until, over: false })
-    (id, at)
+priv fn SnapList.add(mut all: SnapList, l: Log, t: Txns, until: u64) -> HeldSnap {
+    // In this order: a transaction that begins in between can't have committed before `at`.
+    let at = l.flushed()
+    let h = HeldSnap { id: all.next, at, next: t.next(), until, over: false }
+    all.next += 1
+    all.held.push(h)
+    h
 }
 
 pub fn Snapshots.let_go(s: Snapshots, x: Snapshot) {
@@ -101,14 +105,56 @@ pub fn Snapshots.oldest(s: Snapshots, flushed: u64) -> u64 {
     least
 }
 
+/// Which commits the snapshots held now still hide, though they'd need a list to know it.
+pub struct Hidden {
+    /// By `at`, each with the highest `next` up to there.
+    priv steps: Vec<(u64, u64)>
+    /// No snapshot, now or later, hides a transaction before this just because it began later.
+    pub least: u64
+}
+
+/// `flushed` is how far the log was flushed just before.
+pub fn Snapshots.hidden(s: Snapshots, t: Txns, flushed: u64) -> Hidden {
+    // Before the lists, so that it holds for a snapshot they miss.
+    let least = t.next_listed()
+    let shards: [std.sync.Mutex<SnapList>] = s.shards.view_linear()
+    // Any that's taken from now on shows all that's before this.
+    let steps: Vec<(u64, u64)> = [(flushed, std.u64.MAX)]
+    for i in 0..shards.len() { shards[i].with { mut all => for h in all.held { if !h.over { steps.push((h.at, h.next)) } } } }
+    steps.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    let most: u64 = 0
+    for i in 0..steps.len() {
+        least = std.num.min(least, steps[i].1)
+        most = std.num.max(most, steps[i].1)
+        steps[i] = (steps[i].0, most)
+    }
+    Hidden { steps, least }
+}
+
+/// Whether some snapshot can only know from the list that it doesn't show this commit.
+pub fn Hidden.needs(h: Hidden, txn: u64, end: u64) -> bool {
+    let from: u64 = 0
+    let to = h.steps.len()
+    while from < to {
+        let mid = from + (to - from) / 2
+        if h.steps[mid].0 <= end { from = mid + 1 } else { to = mid }
+    }
+    from > 0 && txn < h.steps[from - 1].1
+}
+
 /// Cuts off the snapshots whose time is up, and returns how many. Whoever reads with one is told.
-pub fn Snapshots.cut_off(s: Snapshots, now: u64) -> u64 {
+pub fn Snapshots.cut_off(s: Snapshots, now: u64) -> u64 { s.cut(now, 0) }
+
+/// Cuts off those from before `at`.
+pub fn Snapshots.cut_before(s: Snapshots, at: u64) -> u64 { s.cut(0, at) }
+
+priv fn Snapshots.cut(s: Snapshots, now: u64, at: u64) -> u64 {
     let shards: [std.sync.Mutex<SnapList>] = s.shards.view_linear()
     let count: u64 = 0
     for i in 0..shards.len() {
         count += shards[i].with { mut all =>
             let late: Vec<u64> = []
-            for h in all.held { if !h.over && h.until <= now { late.push(h.id) } }
+            for h in all.held { if !h.over && (h.until <= now || h.at < at) { late.push(h.id) } }
             // Counted first: once it's gone from the list, what it needs may go too.
             if late.len() > 0 { let _ = s.cuts.fetch_add(late.len(), .AcqRel) }
             for id in late { all.end(id) }

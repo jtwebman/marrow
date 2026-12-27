@@ -1,0 +1,120 @@
+namespace threads
+
+pub fn main() -> u8 needs { std.sys.Poll, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let n: Option<u64> = if args.len() > 0 { try std.num.parse_u64(args[0]) } else { .None }
+    let polls = args.len() > 1 && args[1] == "poll"
+    let way = if args.len() > 2 { args[2].clone() } else { "map" }
+    if way == "busy" || way == "gate" { provide { std.tasks.PoolTasks, std.sys.Clock.Live } { return busy(polls, way == "gate")? } }
+    let r = Race { started: std.sync.Atomic.new<u64>(0), least: std.sync.Atomic.new<u64>(std.u64.MAX), all: n ?? 12, gate: std.sync.Semaphore.new(0), polls }
+    if way == "map" { provide { std.tasks.PoolTasks } { by_map(r) } }
+    if way == "fork" { provide { std.tasks.PoolTasks } { by_fork(r, r.all) } }
+    if way == "n" { provide { std.tasks.PoolTasks } { std.tasks.for_n_bounded(r.all, r.all) { _ => r.run() } } }
+    let least = r.least.load(.Acquire)
+    std.sys.Stdio.write_out("${r.all} jobs, $way, ${if polls { "poll" } else { "lock" }}: ${if least == r.all { "all ran at once" } else { "only $least at once" }}\n")?
+    if least == r.all { 0 } else { 1 }
+}
+
+/// As many threads as there are CPUs never wait, like event loops that always have work, while one more is woken again and
+/// again. How long does it take to run? With `poll`, the busy ones look for events now and then without waiting. With a
+/// gate, nobody begins before all have started.
+priv fn busy(polls: bool, gated: bool) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    {
+        let busy = std.tasks.Tasks.width()
+        let (here, gate) = (std.sync.Atomic.new<u64>(0), std.sync.Semaphore.new(0))
+        let (bell, asked, done, over) = (std.sync.Semaphore.new(0), std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0))
+        let took = std.tasks.for_n_bounded(busy + 1, busy + 1, { job =>
+            let times: Vec<u64> = []
+            if here.fetch_add(1, .AcqRel) == busy { gate.release(busy + 1) }
+            if gated { gate.acquire(1) }
+            if job == busy {
+                while over.load(.Acquire) == 0 {
+                    bell.acquire(1)
+                    done.store(asked.load(.Acquire), .Release)
+                }
+                return times
+            }
+            let got: Option<Vec<u64>> = try spin(job == 0, polls, bell, asked, done, over)
+            got ?? times
+        })
+        let all = took[0].clone()
+        all.sort()
+        if all.is_empty() { std.sys.Stdio.write_out("$busy busy: the other one never ran\n")? } else {
+            std.sys.Stdio.write_out("$busy busy, polls $polls: woken ${all.len()} times, ${all[all.len() / 2] / 1000} us in the middle, ${all[all.len() - 1] / 1000} us at most\n")?
+        }
+    }
+    0
+}
+
+priv fn spin(asks: bool, polls: bool, bell: std.sync.Semaphore, asked: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, over: std.sync.Atomic<u64>) -> Vec<u64> needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.Poll.batch_capacity())
+    let (out, start) = (Vec.new<u64>(), std.sys.Clock.now())
+    let (from, n, x) = (start, 0u64, 1u64)
+    loop {
+        for _ in 0u64..20_000 { x = std.hash.mix64(x) }
+        if polls { let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(0))? }
+        let now = std.sys.Clock.now()
+        if asks {
+            if n > 0 && done.load(.Acquire) == n { out.push(now - from) }
+            if n == 0 || done.load(.Acquire) == n {
+                n += 1
+                asked.store(n, .Release)
+                from = now
+                bell.release(1)
+            }
+            if now - start > 2_000_000_000 {
+                over.store(1, .Release)
+                bell.release(1)
+                break
+            }
+        } else if over.load(.Acquire) != 0 { break }
+    }
+    if x == 0 { out.push(0) }
+    out
+}
+
+priv struct Race { priv started: std.sync.Atomic<u64>, priv least: std.sync.Atomic<u64>, priv all: u64, priv gate: std.sync.Semaphore, priv polls: bool }
+
+priv fn by_map(r: Race) needs { std.tasks.Tasks, std.sys.Poll } {
+    let jobs: Vec<u64> = []
+    for i in 0..r.all { jobs.push(i) }
+    let _ = std.tasks.par_map_dynamic(jobs, 1, { _ =>
+        r.run()
+        0u64
+    })
+}
+
+/// Each starts the rest and then runs itself, so there can be any number of them.
+priv fn by_fork(r: Race, left: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    if left == 0 { return }
+    scope {
+        let one = fork { r.run() }
+        by_fork(r, left - 1)
+        let _ = std.tasks.Task.join(move one)
+    }
+}
+
+priv fn Race.run(r: Race) needs { std.sys.Poll } {
+    if r.started.fetch_add(1, .AcqRel) + 1 == r.all { r.gate.release(r.all) }
+    let saw = if r.polls {
+        let got: Option<u64> = try wait_in_poll(r.started, r.all)
+        got ?? 0
+    } else {
+        let _ = r.gate.acquire_timeout(1, std.time.seconds(2))
+        r.started.load(.Acquire)
+    }
+    let least = r.least.load(.Acquire)
+    if saw < least { r.least.store(saw, .Release) }
+}
+
+/// Each event loop waits like this. Looks up to 20 times, for a tenth of a second each.
+priv fn wait_in_poll(started: std.sync.Atomic<u64>, all: u64) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.Poll.batch_capacity())
+    for _ in 0u64..20 {
+        if started.load(.Acquire) == all { break }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000))?
+    }
+    started.load(.Acquire)
+}

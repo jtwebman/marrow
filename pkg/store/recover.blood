@@ -14,21 +14,26 @@ pub fn log_path(path: str) -> str { "$path-wal" }
 
 /// Makes a new database. The log comes first: a database without one can't be opened (R12), and a log without a
 /// database is what a crash in the middle of this leaves.
-pub fn create_store(path: str, options: NewFile, frames: u64, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error }
-    requires is_page_size(options.page_size) && frames >= MIN_FRAMES {
+pub fn create_store(path: str, options: NewFile, frames: u64, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } {
+    create_store_in(path, options, .Frames { frames }, random)?
+}
+
+/// As `create_store`, and keeps to a memory budget.
+pub fn create_store_in(path: str, options: NewFile, memory: Memory, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error }
+    requires is_page_size(options.page_size) {
+    let .Some(shares) = memory.shares(options.page_size) else { fail too_little(options.page_size) }
     if io("look for the database", try std.sys.Fs.exists(path))? { fail .AlreadyExists }
     let log_at = log_path(path)
     if holds_data(log_at)? { fail .LogWithoutDatabase }
     let OpenLog { log, writer: log_writer, replay: _ } = create_log(log_at, options.database, random)?
     errdefer log.close()
     let made = create_file(path, NewFile { log: LogStart { from: FIRST_LSN, epoch: log.epoch }, ..options })?
-    let OpenPager { pager, writer, header: _, pages, txns: _ } = open_pager(move made, frames)?
-    let history = History.new(path, options.database, history_blocks(frames, options.page_size), 1)
-    OpenStore { store: Store.new(move pager, Wal.new(move log, log_writer), move history, Txns.new(1), pages, FIRST_ID), writer }
+    let OpenPager { pager, writer, header: _, pages, txns: _ } = open_pager(move made, shares.frames)?
+    let history = History.new(path, options.database, shares.history, 1)
+    OpenStore { store: Store.new(move pager, Wal.new(move log, log_writer), move history, Txns.new(1), pages, FIRST_ID, shares), writer }
 }
 
-/// How many megabytes of history to keep in memory, and so also the most workers that can change rows.
-priv fn history_blocks(frames: u64, page_size: u64) -> u64 { std.num.clamp(frames * page_size / (16 << 20), 8, 1024) }
+priv fn too_little(page_size: u64) -> Error { .TooLittleMemory { megabytes: least_memory(page_size) } }
 
 /// Whether there's a file with anything in it but the start of an empty log.
 priv fn holds_data(path: str) -> bool needs { std.sys.Fs } fails { Error } {
@@ -53,8 +58,11 @@ priv fn is_empty_or_head(b: [u8]) -> bool {
 }
 
 /// Opens a database and brings it to where its log ends. Every start is the same, crash or not.
-pub fn open_store(path: str, frames: u64, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } requires frames >= MIN_FRAMES {
-    let Joined { store: s, writer, replay, is_list } = join(path, frames, random)?
+pub fn open_store(path: str, frames: u64, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } { open_store_in(path, .Frames { frames }, random)? }
+
+/// As `open_store`, and keeps to a memory budget.
+pub fn open_store_in(path: str, memory: Memory, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } {
+    let Joined { store: s, writer, replay, is_list } = join(path, memory, random)?
     errdefer s.close()
     if !is_list { fail .HeaderDamaged }
     let r = Redone.new(path)
@@ -75,15 +83,27 @@ pub fn open_store(path: str, frames: u64, random: u32) -> OpenStore needs { std.
 /// `is_list` is false if the checkpoint's list of transactions makes no sense.
 priv linear struct Joined { store: Store, writer: PageWriter, replay: Replay, is_list: bool }
 
-priv fn join(path: str, frames: u64, random: u32) -> Joined needs { std.sys.Fs } fails { Error } requires frames >= MIN_FRAMES {
-    let OpenPager { pager, writer, header, pages, txns: list } = open_pager(open_file(path)?, frames)?
+priv fn open_pager_in(move opened: Opened, found: Option<Shares>) -> OpenPager needs { std.sys.Fs } fails { Error } {
+    if found is .Some(shares) { return open_pager(move opened, shares.frames)? }
+    let Opened { file, writer: _ } = move opened
+    let page_size = file.page_size
+    file.close()
+    fail too_little(page_size)
+}
+
+priv fn join(path: str, memory: Memory, random: u32) -> Joined needs { std.sys.Fs } fails { Error } {
+    let opened = open_file(path)?
+    let page_size = opened.file.page_size
+    let found = memory.shares(page_size)
+    let OpenPager { pager, writer, header, pages, txns: list } = open_pager_in(move opened, found)?
     errdefer pager.close()
+    let .Some(shares) = found else { fail too_little(page_size) }
     let start = LogStart { from: header.replay_from, epoch: header.epoch }
     let OpenLog { log, writer: log_writer, replay } = open_log(log_path(path), header.database, start, random)?
     let txns = Txns.new(header.next_txn)
     let is_list = txns.load(list)
-    let history = History.new(path, header.database, history_blocks(frames, header.page_size), header.next_history)
-    let s = Store.new(move pager, Wal.new(move log, log_writer), move history, move txns, pages, header.next_id)
+    let history = History.new(path, header.database, shares.history, header.next_history)
+    let s = Store.new(move pager, Wal.new(move log, log_writer), move history, move txns, pages, header.next_id, shares)
     Joined { store: move s, writer, replay, is_list }
 }
 
@@ -225,7 +245,7 @@ priv fn Store.help(s: Store, mut w: Worker, mut pw: PageWriter, stop: Stop, txn:
         .WritesStopped => fail .WritesStopped
         .Damaged { page, .. } => fail .PageDamaged { page, slot: 0, fault: .BadHeader }
         .HistoryLost { at } => fail .HistoryLost { file: at.file, offset: at.offset }
-        .Deadlock | .TimedOut => fail .Busy
+        .Deadlock | .TimedOut | .OverBudget => fail .Busy
         .TooBig => fail .HistoryLost { file: 0, offset: 0 }
     }
 }

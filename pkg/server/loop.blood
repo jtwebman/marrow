@@ -1,0 +1,424 @@
+/// One event loop: its sockets and their buffers. It never waits for anything but events, and holds a buffer for a
+/// connection only while a message or an answer is unfinished.
+namespace server
+
+/// What the loops ask of the database. Each loop has its own, so nothing in it needs a lock. All share `w`.
+pub trait Engine<W: ?Discard> {
+    /// A client connected. If `is_extra`, there are too many: tell it so and close.
+    fn opened(mut e: Self, w: W, id: ConnId, is_extra: bool)
+    /// Handles what it can of `input` and adds answers to `out`. What it doesn't use, it gets again next time. It may be
+    /// called when nothing has changed.
+    fn take(mut e: Self, w: W, id: ConnId, input: [u8], mut out: std.bytes.Bytes) -> Took
+    /// The connection is gone, whoever ended it.
+    fn closed(mut e: Self, w: W, id: ConnId)
+    /// Buffers grow by this much. False if there's no memory for it, and then the connection is closed.
+    fn may_hold(mut e: Self, w: W, bytes: u64) -> bool
+    fn let_go(mut e: Self, w: W, bytes: u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Took { pub used: u64, pub next: Next }
+
+@derive(Copy, Eq, Show)
+pub enum Next {
+    /// Nothing more to do until there are `need` bytes of input, counted from the first it didn't use.
+    Read { need: u64 }
+    /// There's more to do, after others had a turn and the client took what's in `out`.
+    More
+    /// Waits for something else, which will `Posts.wake` it.
+    Park
+    /// Close it once the client has everything.
+    Close
+}
+
+/// A connection. Its number is never used again soon, so a late wake can't reach the wrong one.
+@derive(Copy, Eq, Show, Hash)
+pub struct ConnId { pub at: u32, pub turn: u32 }
+
+priv fn ConnId.raw(id: ConnId) -> u64 { id.turn.to_u64() << 32 | id.at.to_u64() }
+
+priv struct Conn {
+    priv fd: i32
+    priv turn: u32
+    priv is_open: bool
+    priv is_parked: bool
+    /// The answer isn't gone yet, so nothing new is started.
+    priv is_blocked: bool
+    priv is_closing: bool
+    /// It's in the list of those that want another turn.
+    priv is_queued: bool
+    /// Its input is full, so the poller doesn't watch for more.
+    priv is_deaf: bool
+    /// Don't bother the engine with less than this.
+    priv need: u64
+    priv inbox: Vec<u8>
+    priv outbox: Vec<u8>
+}
+
+/// How much is read, or answered, at a time.
+pub const CHUNK: u64 = 64 << 10
+/// How many times in a row a connection gets a turn while it has more to do.
+priv const TURNS: u64 = 4
+
+/// Its token for new connections and for mail. Slots stay far below it.
+priv const LISTENER: u64 = std.u64.MAX
+priv const MAIL: u64 = std.u64.MAX - 1
+
+pub struct Loop {
+    priv me: u64
+    priv poll: std.sys.Poller
+    priv listener: Option<i32>
+    /// No more files can be opened, so it waits a while before it looks for new clients again.
+    priv is_full: bool
+    priv conns: Vec<Conn>
+    priv free: Vec<u32>
+    priv open: u64
+    /// How many ended since `Posts` was told.
+    priv gone: u64
+    /// Whether there may be mail from before anyone could wake it.
+    priv is_new: bool
+    priv again: Vec<ConnId>
+    priv ready: Vec<std.sys.PollEvent>
+    priv input: std.bytes.Bytes
+    priv out: std.bytes.Bytes
+}
+
+/// Loop `me` of `posts`. Only one may have the listener, which must not block.
+pub fn Loop.new(posts: Posts, me: u64, listener: Option<i32>) -> Loop needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    if listener is .Some(fd) { std.sys.Poll.register(mut poll, fd, token(LISTENER), reading())? }
+    posts.listen(me, std.sys.Poller.waker(mut poll, token(MAIL))?)
+    Loop {
+        me, poll, listener, is_full: false, conns: [], free: [], open: 0, gone: 0, is_new: true, again: []
+        ready: Vec.with_capacity<std.sys.PollEvent>(std.sys.Poll.batch_capacity())
+        input: std.bytes.Bytes.with_capacity(CHUNK), out: std.bytes.Bytes.with_capacity(CHUNK)
+    }
+}
+
+priv fn token(raw: u64) -> std.sys.Token { std.sys.Token { raw } }
+priv fn reading() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+
+pub fn Loop.open(l: Loop) -> u64 { l.open }
+
+/// Runs until `Posts.stop`.
+pub fn Loop.run<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut e: E) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    while l.turn(w, posts, mut e, .None)? {}
+}
+
+/// Waits for events, for at most `wait` nanoseconds, and handles them. False once the server stops; then all of its
+/// connections are closed.
+pub fn Loop.turn<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut e: E, wait: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let most: Option<u64> = if l.again.len() > 0 || l.is_new { .Some(0) } else if l.is_full { .Some(FULL_WAIT) } else { wait }
+    l.is_new = false
+    let ready = std.mem.take(mut l.ready)
+    let _ = std.sys.Poll.wait(mut l.poll, mut ready, most)?
+    if l.is_full { l.look_again()? }
+    for ev in ready {
+        if ev.token.raw == LISTENER { l.accept(w, posts, mut e) }
+        else if ev.token.raw != MAIL { l.on_event(w, mut e, ev) }
+    }
+    l.ready = ready
+    // Looked at every time: a wake is only a hint that there may be some.
+    let mail = posts.collect(l.me)
+    for m in mail.items { l.on_mail(w, mut e, m) }
+    let again = std.mem.take(mut l.again)
+    for id in again {
+        if l.has(id) {
+            l.conns[id.at.to_u64()].is_queued = false
+            l.serve(w, mut e, id)
+        }
+    }
+    if mail.stop { l.close_all(w, mut e) }
+    posts.left(l.me, l.gone)
+    l.gone = 0
+    !mail.stop
+}
+
+priv fn Loop.has(l: Loop, id: ConnId) -> bool {
+    let at = id.at.to_u64()
+    at < l.conns.len() && l.conns[at].is_open && l.conns[at].turn == id.turn
+}
+
+priv fn Loop.on_mail<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, m: Mail) needs { std.sys.Net, std.sys.Poll } {
+    match m {
+        .Wake { id } => if l.has(id) && l.conns[id.at.to_u64()].is_parked {
+            l.conns[id.at.to_u64()].is_parked = false
+            // New answers must not overtake old ones.
+            if !l.conns[id.at.to_u64()].is_blocked { l.serve(w, mut e, id) }
+        }
+        .Adopt { fd, is_extra } => l.adopt(w, mut e, fd, is_extra)
+    }
+}
+
+// ---- new and old connections ----
+
+/// How long to wait before accepting again when the system has no room for another file.
+priv const FULL_WAIT: u64 = 100_000_000
+
+priv fn Loop.accept<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, posts: Posts, mut e: E) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(raw) = l.listener else { return }
+    // A flood of new clients must not keep the others waiting.
+    for _ in 0..CHUNK / 1024 {
+        let listener = std.os.from_raw(raw)
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let _ = std.os.into_raw(move listener)
+        let fd: i32 = match move got {
+            .Ok(client) => std.os.into_raw(move client)
+            .Err(error) => {
+                if is_gone(error) { continue }
+                if !is_nothing(error) {
+                    std.sys.Poll.deregister(mut l.poll, raw) ?? ()
+                    l.is_full = true
+                }
+                return
+            }
+        }
+        match posts.place() {
+            .Nowhere => close_raw(fd)
+            .Loop { at, is_extra } => if at == l.me { l.adopt(w, mut e, fd, is_extra) } else { posts.send(at, .Adopt { fd, is_extra }) }
+        }
+    }
+}
+
+priv fn Loop.look_again(mut l: Loop) needs { std.sys.Poll } fails { std.sys.IoError } {
+    l.is_full = false
+    if l.listener is .Some(fd) { std.sys.Poll.register(mut l.poll, fd, token(LISTENER), reading())? }
+}
+
+priv fn Loop.adopt<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, fd: i32, is_extra: bool) needs { std.sys.Net, std.sys.Poll } {
+    let at = l.free.pop() ?? l.conns.len().to_u32()
+    if at.to_u64() == l.conns.len() { l.conns.push(Conn.new()) }
+    let id = ConnId { at, turn: l.conns[at.to_u64()].turn }
+    if (try std.sys.Poll.register(mut l.poll, fd, token(id.raw()), reading())).is_err() {
+        l.free.push(at)
+        l.gone += 1
+        close_raw(fd)
+        return
+    }
+    l.conns[at.to_u64()].fd = fd
+    l.conns[at.to_u64()].is_open = true
+    l.open += 1
+    e.opened(w, id, is_extra)
+}
+
+priv fn Conn.new() -> Conn {
+    Conn {
+        fd: -1, turn: 0, is_open: false, is_parked: false, is_blocked: false, is_closing: false, is_queued: false, is_deaf: false
+        need: 0, inbox: [], outbox: []
+    }
+}
+
+priv fn Loop.drop_conn<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) needs { std.sys.Net, std.sys.Poll } {
+    let was = std.mem.replace(mut l.conns[id.at.to_u64()], Conn { turn: id.turn + 1, ..Conn.new() })
+    std.sys.Poll.deregister(mut l.poll, was.fd) ?? ()
+    close_raw(was.fd)
+    e.let_go(w, was.inbox.len() + was.outbox.len())
+    e.closed(w, id)
+    l.open -= 1
+    l.gone += 1
+    // Its number has come round to where it began, so it's never used again.
+    if id.turn < std.u32.MAX - 1 { l.free.push(id.at) }
+}
+
+priv fn Loop.close_all<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E) needs { std.sys.Net, std.sys.Poll } {
+    for at in 0..l.conns.len() { if l.conns[at].is_open { l.drop_conn(w, mut e, ConnId { at: at.to_u32(), turn: l.conns[at].turn }) } }
+    std.sys.Poll.close(mut l.poll) ?? ()
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// Nothing to do right now.
+priv fn is_nothing(e: std.sys.IoError) -> bool {
+    match e.kind { .WouldBlock => true, .Other(code) => code == std.os.EINTR, _ => false }
+}
+
+/// The client gave up before it was accepted.
+priv fn is_gone(e: std.sys.IoError) -> bool { e.kind is .Other(code) && (code == std.os.ECONNABORTED || code == std.os.ECONNRESET) }
+
+// ---- reading and writing ----
+
+priv fn Loop.on_event<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    let id = ConnId { at: (ev.token.raw & std.u32.MAX.to_u64()).to_u32(), turn: (ev.token.raw >> 32).to_u32() }
+    if !l.has(id) { return }
+    let at = id.at.to_u64()
+    if l.conns[at].is_blocked {
+        if !ev.writable && !ev.error && !ev.hangup { return }
+        if !l.send_rest(w, mut e, id) { return }
+        if l.conns[at].is_closing {
+            l.drop_conn(w, mut e, id)
+            return
+        }
+        if !l.watch(id, reading()) { l.drop_conn(w, mut e, id) } else if !l.conns[at].is_parked { l.serve(w, mut e, id) }
+        return
+    }
+    if !ev.readable && !ev.hangup && !ev.error { return }
+    l.input.clear()
+    match read_some(l.conns[at].fd, mut l.input) {
+        .Nothing => ()
+        .Gone => l.drop_conn(w, mut e, id)
+        .Some => l.on_input(w, mut e, id)
+    }
+}
+
+priv fn Loop.on_input<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) needs { std.sys.Net, std.sys.Poll } {
+    let at = id.at.to_u64()
+    let is_busy = l.conns[at].is_parked || l.conns[at].is_queued
+    if !is_busy && l.conns[at].inbox.is_empty() {
+        let input = std.mem.take(mut l.input)
+        l.answer(w, mut e, id, input)
+        l.input = input
+        return
+    }
+    if !e.may_hold(w, l.input.len()) {
+        l.drop_conn(w, mut e, id)
+        return
+    }
+    l.conns[at].inbox.push_bytes(l.input)
+    if !is_busy {
+        l.serve(w, mut e, id)
+        return
+    }
+    // It's busy with something else. Reading a little ahead shows at once when a client leaves.
+    if l.conns[at].inbox.len() >= CHUNK && !l.conns[at].is_deaf {
+        l.conns[at].is_deaf = true
+        std.sys.Poll.deregister(mut l.poll, l.conns[at].fd) ?? ()
+    }
+}
+
+/// Goes on with what's in its inbox, if it's enough.
+priv fn Loop.serve<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) needs { std.sys.Net, std.sys.Poll } {
+    let at = id.at.to_u64()
+    if l.conns[at].inbox.len() < l.conns[at].need { return }
+    let input = std.mem.take(mut l.conns[at].inbox)
+    // Counted again if some of it stays.
+    e.let_go(w, input.len())
+    l.answer(w, mut e, id, input)
+}
+
+/// Lets the engine handle `input`, and keeps what it doesn't use.
+priv fn Loop.answer<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId, input: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    let at = id.at.to_u64()
+    let used: u64 = 0
+    let next: Next = .Read { need: l.conns[at].need }
+    l.out.clear()
+    if input.len() >= l.conns[at].need {
+        for _ in 0..TURNS {
+            let t = e.take(w, id, input[used..], mut l.out)
+            assert t.used <= input.len() - used
+            used += t.used
+            next = t.next
+            if !(next is .More) || l.out.len() >= CHUNK { break }
+        }
+    }
+    l.conns[at].need = 0
+    let rest = input[used..]
+    if rest.len() > 0 && !(next is .Close) {
+        if !e.may_hold(w, rest.len()) {
+            l.drop_conn(w, mut e, id)
+            return
+        }
+        l.conns[at].inbox = copy_of(rest)
+    }
+    if !l.send_out(w, mut e, id) { return }
+    if l.conns[at].is_deaf && (next is .Read { .. } || rest.len() < CHUNK) && !l.watch(id, reading()) {
+        l.drop_conn(w, mut e, id)
+        return
+    }
+    let is_sent = !l.conns[at].is_blocked
+    match next {
+        .Read { need } => l.conns[at].need = need
+        .Park => l.conns[at].is_parked = true
+        // If the client is behind, it goes on once that's gone.
+        .More => if is_sent {
+            l.conns[at].is_queued = true
+            l.again.push(id)
+        }
+        .Close => if is_sent { l.drop_conn(w, mut e, id) } else { l.conns[at].is_closing = true }
+    }
+}
+
+/// Sends what's in `out`, and keeps what the client can't take yet. False if the connection is gone.
+priv fn Loop.send_out<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if l.out.is_empty() { return true }
+    let at = id.at.to_u64()
+    let .Some(sent) = send_some(l.conns[at].fd, l.out, 0) else {
+        l.drop_conn(w, mut e, id)
+        return false
+    }
+    if sent == l.out.len() {
+        // One huge answer must not take memory for good.
+        if sent > 4 * CHUNK { l.out = std.bytes.Bytes.with_capacity(CHUNK) }
+        return true
+    }
+    let rest = l.out.view_of()[sent..]
+    let is_kept = e.may_hold(w, rest.len())
+    if is_kept { l.conns[at].outbox = copy_of(rest) }
+    if !is_kept || !l.watch(id, std.sys.Interest.of(.Writable)) {
+        l.drop_conn(w, mut e, id)
+        return false
+    }
+    l.conns[at].is_blocked = true
+    true
+}
+
+/// Sends what was kept. True once all of it is gone.
+priv fn Loop.send_rest<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let at = id.at.to_u64()
+    let rest = std.mem.take(mut l.conns[at].outbox)
+    let whole = rest.len()
+    let left = std.bytes.Bytes.from_vec(rest)
+    let .Some(sent) = send_some(l.conns[at].fd, left, 0) else {
+        e.let_go(w, whole)
+        l.drop_conn(w, mut e, id)
+        return false
+    }
+    e.let_go(w, sent)
+    if sent < whole {
+        left.consume(sent)
+        l.conns[at].outbox = std.bytes.Bytes.into_vec(move left)
+        return false
+    }
+    l.conns[at].is_blocked = false
+    true
+}
+
+priv fn Loop.watch(mut l: Loop, id: ConnId, what: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let at = id.at.to_u64()
+    if !l.conns[at].is_deaf { return (try std.sys.Poll.modify(mut l.poll, l.conns[at].fd, token(id.raw()), what)).is_ok() }
+    l.conns[at].is_deaf = false
+    (try std.sys.Poll.register(mut l.poll, l.conns[at].fd, token(id.raw()), what)).is_ok()
+}
+
+priv fn copy_of(b: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(b.len())
+    out.push_bytes(b)
+    out
+}
+
+@derive(Copy)
+priv enum Got { Nothing, Gone, Some }
+
+priv fn read_some(raw: i32, mut into: std.bytes.Bytes) -> Got needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let got = try std.sys.Net.recv_upto(fd, mut into, CHUNK)
+    let _ = std.os.into_raw(move fd)
+    match got { .Ok(n) => if n == 0 { .Gone } else { .Some }, .Err(error) => if is_nothing(error) { .Nothing } else { .Gone } }
+}
+
+/// How much of `b[from..]` went out, or nothing if the connection is gone.
+priv fn send_some(raw: i32, b: std.bytes.Bytes, from: u64) -> Option<u64> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let at = from
+    let alive = true
+    while at < b.len() {
+        match try std.sys.Net.send_from(fd, b, at) {
+            .Ok(n) => at += n
+            .Err(error) => {
+                alive = is_nothing(error)
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if alive { .Some(at - from) } else { .None }
+}
