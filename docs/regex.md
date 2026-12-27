@@ -21,6 +21,7 @@ Lookarounds are worked out once for the whole text, as one bit for each place.
 
 ## Limits
 - A pattern can be 1 MB long and have 100,000 states and 32,767 colors. More is `2201B`, "regular expression is too complex" or "too many colors".
+- `compile` can't stop halfway. The limits keep it short: the worst patterns we tried took about 0.15 seconds in an optimised build.
 - Work is counted in characters, and `step` stops after about as many as it's given. Without back references the time for one match grows at most with the square of the text's length. With them it can be exponential, as in Postgres, but `step` still returns.
 - A matcher keeps to about the memory it's given. A text that needs more fails with "regular expression failed: regular expression is too complex".
 
