@@ -3,6 +3,7 @@
 are_diff.py tables                     print pkg/are/unicode.blood
 are_diff.py make SEED COUNT CASES      write random questions
 are_diff.py own FOLDER CASES           write questions from Postgres's own tests; FOLDER is its source tree
+are_diff.py chars CASES                write questions about every character there is
 are_diff.py ask CASES ANSWERS          answer them with stock
 are_diff.py compare CASES STOCK OURS   report every difference
 are_diff.py sample CASES STOCK OURS    print some of the questions with stock's answers, for the repo
@@ -83,7 +84,7 @@ class Maker:
             if capture and not self.looking:
                 self.groups += 1
             return ("(" if capture else "(?:") + self.pattern(depth - 1) + ")"
-        if self.refs and k < 0.52 and not self.looking:
+        if self.refs and k < 0.52 and not self.looking and (self.groups or self.chance(0.05)):
             return "\\%d" % r.randint(1, max(1, self.groups))
         if k < 0.6:
             return "."
@@ -139,7 +140,7 @@ def mangled(r, s):
 
 def text_for(r, pattern):
     """A text that has a chance to match: letters of the pattern's kind, often repeated."""
-    n = r.choice([0, 1, 2, 3, 4, 5, 6, 8, 12, 20])
+    n = r.choice([0, 1, 2, 3, 4, 5, 6, 8, 12, 20, 20, r.choice([60, 200])])
     literal = [c for c in re.sub(r"\\.|[][(){}*+?.|^$:=!<,]", "", pattern)] + list("ab")
     out = ""
     while len(out) < n:
@@ -184,7 +185,7 @@ def make(seed, count):
     for i in range(count):
         m = Maker(r, r.random() < 0.35, r.random() < 0.3)
         flags = r.choice(FLAGS)
-        depth = r.choice([0, 1, 1, 2, 2, 3])
+        depth = r.choice([0, 1, 1, 2, 2, 3, 3, 4])
         p = m.basic(depth) if "b" in flags or "e" in flags else m.pattern(depth)
         k = r.random()
         if k < 0.12:
@@ -234,14 +235,13 @@ def own(folder):
         text = open("%s/src/test/modules/test_regex/%s" % (folder, name), encoding="utf8").read()
         for m in re.finditer(r"from test_regex\(\s*%s,\s*%s,\s*'([^']*)'\)" % (string, string), text):
             p, t, flags = value(m[1], m[2]), value(m[3], m[4]), m[5]
-            # Those of their flags that functions don't take: b basic, a and e aren't the same, and the rest test the interface.
-            syntax = "b" if "b" in flags else "q" if "q" in flags else "" if "a" in flags else "E"
-            ours = syntax.replace("E", "") + "".join(f for f in flags if f in "inpwx")
-            # A plain extended pattern can only be had by asking for it in the pattern.
-            if syntax == "E":
-                p = "(?e)" + p
-            if set(flags) & set("^$%+"):
+            # Not what a pattern can be told to do in SQL: no start or end of the text, and a made-up equivalence class.
+            if set(flags) & set("^$+"):
                 continue
+            ours = "".join(f for f in flags if f in "bqinpwx")
+            # In SQL, a plain extended pattern can only be had by asking for it in the pattern.
+            if "e" in flags:
+                p = "(?e)" + p
             ask("all", "u", t, p, ours)
             ask("all", "C", t, p, ours)
             ask("regexp_replace", "u", t, p, ours, 1, 0, "<\\&|\\1|\\2|\\3>")
@@ -250,6 +250,34 @@ def own(folder):
         ask("all", "u", value(m[1], m[2]), value(m[4], m[5]), "i" if "*" in m[3] else "")
     for m in re.finditer(r"(?:regexp_match(?:es)?|substring)\(\s*%s(?:\s*,\s*| from )%s(?:\s*,\s*'(\w*)')?\)" % (string, string), text):
         ask("all", "u", value(m[1], m[2]), value(m[3], m[4]), (m[5] or "").replace("g", ""))
+    return out
+
+
+def chars():
+    """Every character against every class, and every one that has another case against its relatives."""
+    out = []
+    ask = lambda *a: out.append("\t".join([a[0]] + [esc(str(x)) for x in a[1:]]))
+    everything = [c for c in range(1, 0x110000) if not 0xD800 <= c < 0xE000]
+    for at in range(0, len(everything), 16384):
+        t = "".join(map(chr, everything[at:at + 16384]))
+        # Beyond this there's nothing but private use and unassigned characters.
+        if at > 0x24000 and at < 0xD0000 or at > 0xE8000 and at < 0x100000:
+            continue
+        for n in NAMES:
+            for c in "uC":
+                ask("regexp_replace", c, t, "[^[:%s:]]+" % n, "", 1, 0, "-")
+    relatives = {}
+    for c in everything:
+        for k in {chr(c).lower(), chr(c).upper(), chr(c).title(), chr(c).casefold()}:
+            relatives.setdefault(k, set()).add(chr(c))
+    for c in map(chr, everything):
+        near = set().union(*(relatives[k] for k in {c.lower(), c.upper(), c.title(), c.casefold()}))
+        if len(near) == 1:
+            continue
+        t = "".join(sorted(near | {c, "a", "s", "k", "i", "I"}))
+        ask("regexp_replace", "u", t, c, "i", 1, 0, "*")
+        ask("regexp_replace", "u", t, "[%s-%s]" % (c, c), "i", 1, 0, "*")
+        ask("regexp_replace", "u", t, "(.)\\1", "i", 1, 0, "<\\1>")
     return out
 
 
@@ -330,9 +358,6 @@ class Stock:
             if isinstance(groups, str):
                 return groups
             groups = int(groups[0])
-            if groups == 1:
-                # It may be the whole match, if there's no group. An impossible choice adds one without changing the rest.
-                pass
             rows = self.run("select case g when 0 then n || ' ' else n || '.' || g || ' ' end || %s from generate_series(1, %d) n, generate_series(0, %d) g order by g > 0, n, g" % (at, min(count, 20), groups))
             if isinstance(rows, str):
                 return rows
@@ -349,6 +374,10 @@ def compare(cases, stock, ours):
             kind = "no match"
         if "statement timeout" in s:
             seen["too slow for stock"] += 1
+            continue
+        # Our limits are wider.
+        if s.endswith("regular expression is too complex\t") and o.startswith("ok"):
+            seen["too complex for stock"] += 1
             continue
         seen[kind] += 1
         if not same(q, s, o):
@@ -446,6 +475,8 @@ def main(args):
         write(args[3], make(int(args[1]), int(args[2])))
     elif args[0] == "own":
         write(args[2], own(args[1]))
+    elif args[0] == "chars":
+        write(args[1], chars())
     elif args[0] == "ask":
         s = Stock()
         write(args[2], [s.answer(q) for q in read(args[1])])

@@ -3,13 +3,14 @@
 # Usage: scripts/are-diff.sh [SEED [COUNT]]
 #        scripts/are-diff.sh SEED COUNT save    prints answers for the normal tests: apps/are_diff/stock.txt (5 60000)
 #        scripts/are-diff.sh own FOLDER         the patterns of Postgres's own tests: FOLDER is its source tree
+#        scripts/are-diff.sh chars              every character there is, with every class and any case
 #        scripts/are-diff.sh tables             prints pkg/are/unicode.blood, from what stock says of each character
 # Move saved output into place afterwards: redirecting it straight over a file empties that file first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ "${1:-}" = own ]; then
-  mkdir -p build
-  python3 scripts/are_diff.py own "$2" build/are_own_cases 2>/dev/null || python scripts/are_diff.py own "$2" build/are_own_cases
+  folder="$(cd "$2" && (pwd -W 2>/dev/null || pwd))"
+  export DOCKER_ARGS="${DOCKER_ARGS:-} -v $folder:/postgres:ro"
 fi
 exec scripts/linux.sh bash -c '
   set -euo pipefail
@@ -20,7 +21,8 @@ exec scripts/linux.sh bash -c '
   mkdir -p build
   blood pkg fetch
   blood build are_diff.main -o build/are_diff
-  if [ "$1" = own ]; then cp are_own_cases /tmp/cases; else python3 scripts/are_diff.py make "$1" "$2" /tmp/cases; fi
+  if [ "$1" = own ]; then python3 scripts/are_diff.py own /postgres /tmp/cases
+  elif [ "$1" = chars ]; then python3 scripts/are_diff.py chars /tmp/cases; else python3 scripts/are_diff.py make "$1" "$2" /tmp/cases; fi
   python3 scripts/are_diff.py ask /tmp/cases /tmp/stock
   build/are_diff < /tmp/cases > /tmp/ours
   if [ "$3" = save ]; then
