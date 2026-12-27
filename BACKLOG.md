@@ -61,7 +61,7 @@ None right now.
 - done when: everything it adds has tests, flushed data always survives a crash, the harness catches a deliberately broken toy store for each kind of fault, and any failure can be replayed from its seed.
 
 ### S2-4 File and pages
-- status: todo
+- status: doing
 - deps: S2-2, S2-3
 - do: create, open and lock the file; headers, page read and write, checksums, free pages, and a page cache inside the memory budget.
 - done when: damaged pages and headers are always reported and never trusted, and opening random bytes never traps (fuzzed).
