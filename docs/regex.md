@@ -27,7 +27,7 @@ Lookarounds are worked out once for the whole text, as one bit for each place.
 ## Differences from Postgres
 - Our limits aren't at the same sizes, and are mostly wider. Some patterns with many nested bounds that Postgres refuses work here.
 - A group with a small upper bound and a minimum of 0, such as `(a|bc){0,5}`, needs a byte of memory for each byte of its match, so on a very long text it can fail where Postgres succeeds.
-- The database has to pass valid UTF-8.
+- The caller has to pass valid UTF-8. The engine doesn't check it.
 
 ## Testing
 `scripts/are-diff.sh SEED COUNT` asks stock Postgres and us the same random questions. `own FOLDER` uses the patterns of Postgres's own tests, and `chars` tries every character with every class and any case. `apps/are_diff/stock.txt` has some of stock's answers for the normal tests. The unit, property, fuzz and hostile-pattern tests are beside the code.
