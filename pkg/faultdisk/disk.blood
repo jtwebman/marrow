@@ -1,0 +1,615 @@
+namespace faultdisk
+
+priv enum Change {
+    Bytes { at: u64, bytes: Vec<u8> }
+    Resize { len: u64 }
+}
+
+/// A place where the disk doesn't hold what the operating system's cache says it does.
+priv struct Hidden {
+    priv id: u64
+    priv at: u64
+    priv bytes: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Armed {
+    priv fault: Fault
+    priv at: u64
+    priv seed: u64
+}
+
+/// `std.sim.SimFs` plus what it can't do by itself. Files are known by inode, as `SimFs` does it, so renames
+/// don't lose track of them.
+priv struct Sim {
+    priv fs: std.sim.SimFs
+    /// Each file's changes since its last flush, so a crash can bring back any version in between.
+    priv unflushed: Map<u64, Vec<Change>>
+    priv hidden: Vec<Hidden>
+    priv armed: Option<Armed>
+    /// Whether the last armed fault makes the disk lie.
+    priv lies: bool
+    priv dead: bool
+    /// The power has just come back, so reads come from the disk itself.
+    priv cold: bool
+    priv changes: u64
+    priv reads: u64
+    priv tracing: bool
+    priv ops: Vec<Op>
+    priv note: str
+    priv promises: Promises
+}
+
+priv struct State {
+    priv now: Sim
+    priv slots: Vec<Option<Sim>>
+}
+
+priv const SLOTS: u64 = 4
+
+priv fn no_faults() -> std.sim.SimFsFaults { std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true } }
+
+priv fn new_sim() -> Sim {
+    Sim {
+        fs: std.sim.sim_fs(no_faults())
+        unflushed: Map.new()
+        hidden: []
+        armed: .None
+        lies: false
+        dead: false
+        cold: false
+        changes: 0
+        reads: 0
+        tracing: false
+        ops: []
+        note: ""
+        promises: Promises {}
+    }
+}
+
+priv fn new_state() -> State { State { now: new_sim(), slots: Vec.filled<Option<Sim>>(SLOTS, .None) } }
+
+priv fn dead_error() -> std.sys.IoError { std.sys.io(.Other { code: std.sim.CUT_ERRNO }, "") }
+
+priv fn Sim.disarm(mut s: Sim) {
+    s.armed = .None
+    s.changes = 0
+    s.reads = 0
+}
+
+/// Runs one file call, with the armed fault if this is the one it's waiting for.
+priv fn Sim.run(mut s: Sim, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+    if s.dead && !(op is .Close { .. }) { fail dead_error() }
+    s.cold = false
+    match op_kind(op) {
+        .Free => std.sim.sim_fs_run(mut s.fs, op)?
+        .Read => {
+            s.reads += 1
+            let fault = s.fault_now(s.reads, true)
+            if fault is .Some { s.fail_next(op) }
+            defer s.stop_failing()
+            std.sim.sim_fs_run(mut s.fs, op)?
+        }
+        .Change => {
+            s.changes += 1
+            if s.tracing { s.ops.push(s.describe(op)) }
+            match s.fault_now(s.changes, false) {
+                .None => s.land(op)?
+                .Some(a) => s.land_with(op, a)?
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum OpKind { Free, Read, Change }
+
+priv fn op_kind(op: std.sim.SimOp) -> OpKind {
+    match op {
+        .Read | .Stat | .StatFd | .List | .ReadSome | .ReadSomeMax | .ReadAt => .Read
+        .Open { how, .. } => if creates(how) { .Change } else { .Read }
+        .Write | .Remove | .Rename | .Exchange | .Link | .Symlink | .SetTimes | .SetTimesFd | .CreateDir | .MakeDirAll | .RemoveTree => .Change
+        .WriteAt | .WriteFd | .Sync | .SyncAs | .Truncate => .Change
+        _ => .Free
+    }
+}
+
+priv fn creates(how: std.sys.OpenHow) -> bool {
+    !(how is .Read | .ReadNonBlock | .ReadNonBlockNoFollow | .WriteOnly | .WriteOnlyNoFollow | .ReadWrite | .ReadWriteNoFollow)
+}
+
+priv fn Sim.fault_now(s: Sim, count: u64, reading: bool) -> Option<Armed> {
+    let .Some(a) = s.armed else { return .None }
+    let for_reads = a.fault is .ReadError | .ReopenReadError
+    if a.at == count && for_reads == reading { .Some(a) } else { .None }
+}
+
+/// Makes `SimFs` fail the next call with `EIO`, whichever of its counters that call goes by.
+priv fn Sim.fail_next(mut s: Sim, op: std.sim.SimOp) {
+    match op {
+        .Write | .WriteAt | .WriteFd | .Sync | .SyncAs | .Truncate => s.fs.faults.eio_at = s.fs.ops + 1
+        .Read | .ReadAt | .ReadSome | .ReadSomeMax => s.fs.faults.read_eio_at = s.fs.read_ops + 1
+        _ => s.fs.faults.meta_eio_at = s.fs.meta_ops + 1
+    }
+}
+
+priv fn Sim.stop_failing(mut s: Sim) {
+    s.fs.faults.eio_at = 0
+    s.fs.faults.read_eio_at = 0
+    s.fs.faults.meta_eio_at = 0
+    s.fs.faults.short_write_at = 0
+    s.fs.faults.drop_dirty_on_sync_eio = false
+}
+
+priv fn Sim.land_with(mut s: Sim, op: std.sim.SimOp, a: Armed) -> std.sim.SimOut fails { std.sys.IoError } {
+    let r = rng(a.seed)
+    defer s.stop_failing()
+    match a.fault {
+        .CutBefore | .Kill | .ReopenCut => {
+            s.dead = true
+            fail dead_error()
+        }
+        .CutAfter => {
+            let _ = s.land(op) ?? .Done
+            s.dead = true
+            fail dead_error()
+        }
+        .Error | .ReopenError => {
+            s.fs.faults.drop_dirty_on_sync_eio = pick(mut r, 2) == 1
+            s.fail_next(op)
+            s.land(op)?
+        }
+        .ShortWrite => {
+            s.fs.faults.short_write_at = s.fs.write_ops + 1
+            s.land(op)?
+        }
+        .DiskFull => {
+            let used: u64 = 0
+            for b in s.fs.files_by_id.values_view() { used += b.len() }
+            s.fs.faults.space = std.num.max(used, 1)
+            s.land(op)?
+        }
+        .Damage => {
+            s.cut_soon(a.seed, mut r)
+            s.damage(a.seed)
+            s.land(op)?
+        }
+        .LostWrite => {
+            s.cut_soon(a.seed, mut r)
+            s.lose(op, mut r)?
+        }
+        .MisplacedWrite => {
+            s.cut_soon(a.seed, mut r)
+            s.misplace(op, mut r)?
+        }
+        .ReadError | .ReopenReadError => s.land(op)?
+    }
+}
+
+/// A program often writes over bad data before anyone looks, so half the time the power goes out a few changes later.
+priv fn Sim.cut_soon(mut s: Sim, seed: u64, mut r: Rng) {
+    if pick(mut r, 2) == 0 { s.armed = .Some(Armed { fault: .CutBefore, at: s.changes + 1 + pick(mut r, 8), seed }) }
+}
+
+/// Where a write goes: the file's inode and the offset in it.
+priv fn Sim.target(s: Sim, op: std.sim.SimOp) -> Option<(u64, u64)> {
+    match op {
+        .WriteAt { fd, at, .. } => if s.open_file(fd) is .Some(d) { .Some((d.id, at)) } else { .None }
+        .WriteFd { fd, .. } => match s.open_file(fd) {
+            .Some(d) => .Some((d.id, if d.how is .Append { s.cached_len(d.id) } else { d.pos }))
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn Sim.open_file(s: Sim, fd: i32) -> Option<std.sim.SimFd> {
+    if fd < 3 { return .None }
+    s.fs.fds.get_cloned((fd - 3).to_u64()) ?? .None
+}
+
+priv fn Sim.cached_len(s: Sim, id: u64) -> u64 {
+    if s.fs.files_by_id.get_view(id) is .Some(b) { b.len() } else { 0 }
+}
+
+priv fn written(op: std.sim.SimOp) -> [u8] {
+    match op {
+        .WriteAt { bytes, .. } => bytes.view_of()
+        .WriteFd { bytes, .. } => bytes.view_of()
+        _ => []
+    }
+}
+
+/// Runs one change and keeps track of what's now unflushed.
+priv fn Sim.land(mut s: Sim, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+    let spot = s.target(op)
+    let short = s.fs.faults.short_write_at != 0
+    let got = try std.sim.sim_fs_run(mut s.fs, op)
+    if spot is .Some(place) {
+        let bytes = written(op)
+        let took = if got.is_ok() { bytes.len() } else if short { bytes.len() / 2 } else { 0 }
+        s.cached(place.0, place.1, bytes[0..took])
+    }
+    match op {
+        .Truncate { fd, len } => if got.is_ok() { s.resized(fd, len) }
+        .Open { how, .. } => if got is .Ok(.Fd { raw }) && how is .Truncate | .ReadWriteCreateTrunc { s.resized(raw, 0) }
+        .Sync { fd } | .SyncAs { fd, .. } => if got.is_ok() || s.fs.faults.drop_dirty_on_sync_eio { s.flushed(fd) }
+        _ => ()
+    }
+    got?
+}
+
+priv fn Sim.cached(mut s: Sim, id: u64, at: u64, bytes: [u8]) {
+    if bytes.len() == 0 { return }
+    s.unflushed.push_entry(id, .Bytes { at, bytes: bytes.to_vec() })
+    s.uncover(id, at, at + bytes.len())
+}
+
+priv fn Sim.resized(mut s: Sim, fd: i32, len: u64) {
+    if s.open_file(fd) is .Some(d) {
+        s.unflushed.push_entry(d.id, .Resize { len })
+        s.uncover(d.id, len, std.u64.MAX)
+    }
+}
+
+/// `SimFs` has just made the file durable, or dropped its unflushed data. Either way nothing is pending, but
+/// writes that never reached the disk still haven't.
+priv fn Sim.flushed(mut s: Sim, fd: i32) {
+    if s.open_file(fd) is .Some(d) { let _ = s.unflushed.remove(d.id) }
+    for h in s.hidden { put_durable(mut s.fs, h.id, h.at, h.bytes) }
+}
+
+/// A new write covers `lo..hi`, so the disk will hold the truth there again.
+priv fn Sim.uncover(mut s: Sim, id: u64, lo: u64, hi: u64) {
+    if s.hidden.is_empty() { return }
+    let kept: Vec<Hidden> = []
+    for h in s.hidden {
+        let end = h.at + h.bytes.len()
+        if h.id != id || end <= lo || h.at >= hi {
+            kept.push(h.clone())
+            continue
+        }
+        if h.at < lo { kept.push(Hidden { id, at: h.at, bytes: h.bytes[..lo - h.at].to_vec() }) }
+        if end > hi { kept.push(Hidden { id, at: hi, bytes: h.bytes[hi - h.at..].to_vec() }) }
+    }
+    s.hidden = kept
+}
+
+priv fn put_at(mut to: Vec<u8>, at: u64, bytes: [u8]) {
+    if at < to.len() { to.copy_from_slice(at, bytes, 0, std.num.min(bytes.len(), to.len() - at)) }
+}
+
+priv fn put_names(mut files: Map<str, Vec<u8>>, names: Map<str, u64>, id: u64, at: u64, bytes: [u8]) {
+    for i in 0..names.len() {
+        if names.values_view()[i] == id {
+            if files.index_of_str_opt(names.keys_view()[i]) is .Some(j) { files.with_value_mut(j) { mut b => put_at(mut b, at, bytes) } }
+        }
+    }
+}
+
+/// Changes what a power loss would leave, inside the file's length.
+priv fn put_durable(mut fs: std.sim.SimFs, id: u64, at: u64, bytes: [u8]) {
+    if fs.synced.index_of_opt(id) is .Some(i) { fs.synced.with_value_mut(i) { mut b => put_at(mut b, at, bytes) } }
+    put_names(mut fs.disk.files, fs.disk_ino, id, at, bytes)
+}
+
+/// Changes what reads see, inside the file's length.
+priv fn put_live(mut fs: std.sim.SimFs, id: u64, at: u64, bytes: [u8]) {
+    if fs.files_by_id.index_of_opt(id) is .Some(i) { fs.files_by_id.with_value_mut(i) { mut b => put_at(mut b, at, bytes) } }
+    put_names(mut fs.live.files, fs.ino, id, at, bytes)
+}
+
+/// `len` bytes at `at`, with zeros past the end.
+priv fn read_range(b: Option<view Vec<u8>>, at: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if b is .Some(v) {
+        if at < v.len() { out.push_bytes(v.view_of()[at..at + std.num.min(len, v.len() - at)]) }
+    }
+    out.resize_u8(len, 0)
+    out
+}
+
+/// Confirms a write but keeps all or some of its sectors off the disk. Half the time the operating system's
+/// cache still has the new bytes, so reads look fine until it's reopened.
+priv fn Sim.lose(mut s: Sim, op: std.sim.SimOp, mut r: Rng) -> std.sim.SimOut fails { std.sys.IoError } {
+    let .Some((id, at)) = s.target(op) else { return s.land(op)? }
+    let len = written(op).len()
+    let old = read_range(s.fs.files_by_id.get_view(id), at, len)
+    let (lo, hi) = some_sectors(at, len, mut r)
+    let out = s.land(op)?
+    let gone = old[lo..hi].to_vec()
+    s.note = "lost ${hi - lo} bytes at ${at + lo} in ${s.path_of(id)}"
+    s.hide(id, at + lo, gone, pick(mut r, 2) == 0)
+    out
+}
+
+/// All of a write, or a random run of its sectors, as offsets into it.
+priv fn some_sectors(at: u64, len: u64, mut r: Rng) -> (u64, u64) {
+    let first = at / SECTOR
+    let count = (at + len + SECTOR - 1) / SECTOR - first
+    if len == 0 || count < 2 || pick(mut r, 2) == 0 { return (0, len) }
+    let from = first + pick(mut r, count)
+    let to = from + 1 + pick(mut r, first + count - from)
+    (std.num.max(from * SECTOR, at) - at, std.num.min(to * SECTOR, at + len) - at)
+}
+
+/// Confirms a write but puts it in another place in the same file. In a file with no other place for it, it's lost.
+priv fn Sim.misplace(mut s: Sim, op: std.sim.SimOp, mut r: Rng) -> std.sim.SimOut fails { std.sys.IoError } {
+    let .Some((id, at)) = s.target(op) else { return s.land(op)? }
+    let bytes = written(op).to_vec()
+    let old = read_range(s.fs.files_by_id.get_view(id), at, bytes.len())
+    let out = s.land(op)?
+    let cached = pick(mut r, 2) == 0
+    let unit = if pick(mut r, 2) == 0 { std.num.max(bytes.len(), 1) } else { SECTOR }
+    // The write now lies inside the file, so its own place is always one of these.
+    let places = (s.cached_len(id) - bytes.len() - at % unit) / unit + 1
+    let to = at % unit + pick(mut r, places) * unit
+    s.hide(id, at, old, cached)
+    if to == at && at >= unit { to = at - unit }
+    if to == at {
+        s.note = "lost ${bytes.len()} bytes at $at in ${s.path_of(id)}"
+    } else {
+        s.note = "put ${bytes.len()} bytes for $at at $to in ${s.path_of(id)}"
+        s.hide(id, to, bytes, cached)
+    }
+    out
+}
+
+/// Makes the disk hold `bytes` at `at`, whatever was written there. Without `cached`, reads see it too.
+priv fn Sim.hide(mut s: Sim, id: u64, at: u64, bytes: Vec<u8>, cached: bool) {
+    if !cached { put_live(mut s.fs, id, at, bytes) }
+    s.hidden.push(Hidden { id, at, bytes: bytes.clone() })
+}
+
+/// Changes flushed bytes. Reads see it if the cache no longer holds them (`reread`). Where newer data is waiting
+/// to be flushed, that data still wins later.
+priv fn Sim.corrupt(mut s: Sim, id: u64, at: u64, bytes: [u8], reread: bool) {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let here = at + done
+        let len = std.num.min(SECTOR - here % SECTOR, bytes.len() - done)
+        let part = bytes[done..done + len]
+        let clean = read_range(s.fs.synced.get_view(id), here, len) == read_range(s.fs.files_by_id.get_view(id), here, len)
+        put_durable(mut s.fs, id, here, part)
+        if clean { s.hide(id, here, part.to_vec(), !reread) }
+        done += len
+    }
+}
+
+priv fn Sim.damage(mut s: Sim, seed: u64) {
+    let r = rng(seed)
+    let files: Vec<str> = [k.clone() for k in s.fs.disk.files.keys_view() if s.durable_len(k) > 0]
+    if files.is_empty() { return }
+    files.sort()
+    let path = files[pick(mut r, files.len())]
+    let id = s.fs.disk_ino.get_cloned(path) ?? 0
+    let len = s.durable_len(path)
+    let sector = pick(mut r, (len + SECTOR - 1) / SECTOR) * SECTOR
+    let kind = pick(mut r, 3)
+    let reread = pick(mut r, 2) == 0 || s.cold
+    if kind == 0 {
+        let at = sector + pick(mut r, std.num.min(SECTOR, len - sector))
+        let one = read_range(s.fs.synced.get_view(id), at, 1)
+        one[0] = one[0] ^ (1u8 << pick(mut r, 8).to_u8())
+        s.note = "flipped a bit at $at in $path"
+        s.corrupt(id, at, one, reread)
+        return
+    }
+    let bytes: Vec<u8> = Vec.zeroed_u8(std.num.min((1 + pick(mut r, 8)) * SECTOR, len - sector))
+    if kind == 1 {
+        s.note = "zeroed ${bytes.len()} bytes at $sector in $path"
+    } else {
+        s.note = "put ${bytes.len()} bytes of garbage at $sector in $path"
+        for b in mut bytes { b = next(mut r).to_u8() }
+    }
+    s.corrupt(id, sector, bytes, reread)
+}
+
+priv fn Sim.durable_len(s: Sim, path: str) -> u64 {
+    if s.fs.disk.files.get_view_str(path) is .Some(b) { b.len() } else { 0 }
+}
+
+priv fn Sim.path_of(s: Sim, id: u64) -> str {
+    for i in 0..s.fs.ino.len() {
+        if s.fs.ino.values_view()[i] == id { return s.fs.ino.keys_view()[i].clone() }
+    }
+    "a removed file"
+}
+
+priv fn Sim.path_of_fd(s: Sim, fd: i32) -> str { if s.open_file(fd) is .Some(d) { d.path } else { "a closed file" } }
+
+priv fn Sim.describe(s: Sim, op: std.sim.SimOp) -> Op {
+    if s.target(op) is .Some((id, at)) { return Op { what: .Write, path: s.path_of(id), at, len: written(op).len() } }
+    match op {
+        .Write { path, bytes } => Op { what: .Write, path: path.clone(), len: bytes.len() }
+        .Sync { fd } | .SyncAs { fd, .. } => Op { what: .Flush, path: s.path_of_fd(fd) }
+        .Truncate { fd, len } => Op { what: .Truncate, path: s.path_of_fd(fd), len }
+        .Open { path, .. } | .Remove { path } | .CreateDir { path } | .MakeDirAll { path } | .RemoveTree { path } => Op { what: .Name, path: path.clone() }
+        .Rename { from, .. } | .Exchange { from, .. } | .Link { from, .. } => Op { what: .Name, path: from.clone() }
+        _ => Op { what: .Name }
+    }
+}
+
+/// Everything the program had in memory is gone, and so are its faults and counts. Whether ordered flushes are
+/// only barriers is how the disk works, so that stays.
+priv fn Sim.forget_process(mut s: Sim) {
+    s.dead = false
+    s.disarm()
+    s.fs.faults = std.sim.SimFsFaults { ordered_volatile: s.fs.faults.ordered_volatile, ..no_faults() }
+}
+
+priv fn Sim.kill(mut s: Sim) {
+    for i in 0..s.fs.fds.len() {
+        if s.fs.fds[i] is .Some { let _ = std.sim.sim_fs_run(mut s.fs, .Close { fd: i.to_i32() + 3 }) ?? .Done }
+    }
+    s.forget_process()
+}
+
+priv fn Sim.power_off(mut s: Sim, seed: u64) {
+    let r = rng(seed)
+    let older: Vec<(u64, Vec<u8>)> = []
+    // With a write barrier waiting, an older version could break the order it promises.
+    if s.fs.barriers.is_empty() {
+        for i in 0..s.unflushed.len() {
+            let id = s.unflushed.keys_view()[i]
+            if pick(mut r, 2) == 0 { continue }
+            let base = s.fs.synced.get_cloned(id) ?? []
+            if in_between(base, s.unflushed.values_view()[i], mut r) is .Some(bytes) { older.push((id, bytes)) }
+        }
+    }
+    s.fs.faults.subsector_tear = true
+    std.sim.sim_fs_crash(mut s.fs, next(mut r))
+    for (id, bytes) in older { replace_file(mut s.fs, id, bytes) }
+    for h in s.hidden {
+        put_durable(mut s.fs, h.id, h.at, h.bytes)
+        put_live(mut s.fs, h.id, h.at, h.bytes)
+    }
+    s.hidden = []
+    s.unflushed = Map.new()
+    s.forget_process()
+    s.cold = true
+}
+
+priv fn replace_file(mut fs: std.sim.SimFs, id: u64, bytes: Vec<u8>) {
+    if !fs.files_by_id.contains(id) { return }
+    fs.files_by_id.insert(id, bytes.clone())
+    fs.synced.insert(id, bytes.clone())
+    for i in 0..fs.disk_ino.len() {
+        if fs.disk_ino.values_view()[i] == id {
+            let name = fs.disk_ino.keys_view()[i].clone()
+            fs.disk.files.insert(name.clone(), bytes.clone())
+            fs.live.files.insert(name, bytes.clone())
+        }
+    }
+}
+
+/// `SimFs` lands a sector's flushed version or its newest. A disk may also have picked up any version in between,
+/// so give every block of a random size a random version. `.None` if nothing was written twice.
+priv fn in_between(base: Vec<u8>, changes: Vec<Change>, mut r: Rng) -> Option<Vec<u8>> {
+    let block = SECTOR << pick(mut r, 6)
+    let work = base.clone()
+    let out = base.clone()
+    let out_len = base.len()
+    let versions: Vec<u64> = []
+    let twice = false
+    let count: u64 = 0
+    for c in changes {
+        count += 1
+        let (lo, hi) = match c {
+            .Bytes { at, bytes } => {
+                if work.len() < at + bytes.len() { work.resize_u8(at + bytes.len(), 0) }
+                work.copy_from_slice(at, bytes, 0, bytes.len())
+                (at, at + bytes.len())
+            }
+            .Resize { len } => {
+                let was = work.len()
+                work.resize_u8(len, 0)
+                (std.num.min(was, len), std.num.max(was, len))
+            }
+        }
+        if out.len() < work.len() { out.resize_u8(work.len(), 0) }
+        // Keeping the n-th version with chance 1 in n + 1 makes all of them, the flushed one included, equally likely.
+        if pick(mut r, count + 1) == 0 { out_len = work.len() }
+        let blocks = (hi + block - 1) / block
+        if versions.len() < blocks { versions.append_move(Vec.filled<u64>(blocks - versions.len(), 0)) }
+        for b in lo / block..blocks {
+            versions[b] += 1
+            if versions[b] > 1 { twice = true }
+            if pick(mut r, versions[b] + 1) == 0 {
+                let from = b * block
+                let to = std.num.min(from + block, out.len())
+                let now = read_range(.Some(work), from, to - from)
+                out.copy_from_slice(from, now, 0, now.len())
+            }
+        }
+    }
+    if !twice { return .None }
+    out.resize_u8(out_len, 0)
+    .Some(out)
+}
+
+/// The pretend disk. Put `std.sys.SimFs` on top of it: `provide { faultdisk.Disk, std.sys.SimFs }`.
+pub layer Disk: std.sim.Disk, Control, Ledger {
+    let state: Shared<Mutex<State>> = Shared.new_mutex<State>(new_state())
+
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        state.with_mutex<State, std.sim.SimOut> { mut s => s.now.run(op)? }
+    }
+    fn crash(seed: u64) { state.with_mutex<State, ()> { mut s => s.now.power_off(seed) } }
+    fn crash_from(mut t: std.Tape) {
+        let seed = t.pick_any()
+        state.with_mutex<State, ()> { mut s => s.now.power_off(seed) }
+    }
+    fn faults(f: std.sim.SimFsFaults) { state.with_mutex<State, ()> { mut s => s.now.fs.faults = f } }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        state.with_mutex<State, ()> { mut s => s.now.fs.faults = f }
+    }
+
+    fn arm(fault: Fault, at: u64, seed: u64) {
+        state.with_mutex<State, ()> { mut s =>
+            s.now.disarm()
+            s.now.armed = .Some(Armed { fault, at, seed })
+            s.now.lies = fault.disk_lies()
+        }
+    }
+    fn disarm() { state.with_mutex<State, ()> { mut s => s.now.disarm() } }
+    fn counts() -> Counts {
+        state.with_mutex<State, Counts> { mut s => Counts { changes: s.now.changes, reads: s.now.reads } }
+    }
+    fn trace(on: bool) {
+        state.with_mutex<State, ()> { mut s =>
+            s.now.tracing = on
+            if on { s.now.ops = [] }
+        }
+    }
+    fn ops() -> Vec<Op> { state.with_mutex<State, Vec<Op>> { mut s => s.now.ops.clone() } }
+    fn power_off(seed: u64) { state.with_mutex<State, ()> { mut s => s.now.power_off(seed) } }
+    fn kill() { state.with_mutex<State, ()> { mut s => s.now.kill() } }
+    fn damage(seed: u64) -> str {
+        state.with_mutex<State, str> { mut s =>
+            s.now.damage(seed)
+            s.now.note.clone()
+        }
+    }
+    fn overwrite(path: str, at: u64, bytes: [u8]) {
+        state.with_mutex<State, ()> { mut s =>
+            if s.now.fs.disk_ino.get_cloned(path) is .Some(id) { s.now.corrupt(id, at, bytes, true) }
+        }
+    }
+    fn note() -> str { state.with_mutex<State, str> { mut s => s.now.note.clone() } }
+    fn save(slot: u64) {
+        state.with_mutex<State, ()> { mut s => if slot < s.slots.len() { s.slots[slot] = .Some(s.now.clone()) } }
+    }
+    fn restore(slot: u64) -> bool {
+        state.with_mutex<State, bool> { mut s =>
+            if s.slots.get_view(slot) is .Some(.Some(saved)) {
+                s.now = saved.clone()
+                true
+            } else { false }
+        }
+    }
+    fn reset() { state.with_mutex<State, ()> { mut s => s.now = new_sim() } }
+    fn promises() -> Promises { state.with_mutex<State, Promises> { mut s => s.now.promises.clone() } }
+    fn trust(commits: Vec<u64>) { state.with_mutex<State, ()> { mut s => trust(mut s.now.promises, commits) } }
+
+    fn started(id: u64) { state.with_mutex<State, ()> { mut s => s.now.promises.started.push(id) } }
+    fn confirmed(id: u64) { state.with_mutex<State, ()> { mut s => s.now.promises.confirmed.push(id) } }
+    fn undone(id: u64) { state.with_mutex<State, ()> { mut s => s.now.promises.undone.push(id) } }
+    fn wrong(why: str) { state.with_mutex<State, ()> { mut s => s.now.promises.wrong.push(why.clone()) } }
+    fn reopened(found: Found) -> bool {
+        state.with_mutex<State, bool> { mut s =>
+            if s.now.dead { return false }
+            if s.now.promises.judge(found, s.now.lies) is .Some(why) {
+                s.now.promises.wrong.push(why)
+                return false
+            }
+            let .Shows { commits } = found else { return false }
+            for id in s.now.promises.confirmed {
+                if !commits.contains(id) { return false }
+            }
+            trust(mut s.now.promises, commits)
+            true
+        }
+    }
+}
