@@ -44,6 +44,11 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - `std.os.Fd` is `linear`: it must be closed or handed over on every path, including when `?` fails.
 - Closures: `{ x => .. }` straight into a call. Stored closures can't capture. Callback types can't have `needs`. Parenthesised parameters need `-> R`.
 - Index a `Vec` of linear values (locks, `Fd`) through a slice bound first: `let slots: [Slot] = v.view_linear()`, then `slots[i].page.with { .. }`. Indexing the `Vec` in place is refused with a confusing `not_copyable`.
+- `test_caps` only covers `provide` written directly in a `test` block, not in a helper. A service named in a layer or `needs` can't reach a callback.
+- `std.sys.Fs.write_atomic` doesn't flush, so a crash can lose or tear the file.
+- `[a, b]` is a fixed array. Write `let xs: Vec<u64> = [..]` to push to it.
+- Tests that take a `std.Tape` run only in the slow VM. Use `faultdisk.random` for volume.
+- `Clone` is automatic, so deriving it is an error. Structs over 64 bytes shouldn't be `Copy`.
 - Don't run two `blood build`s in one workspace at the same time.
 - `Map` and `Set` can be slowed down by hostile keys. Use `std.SecureMap` for anything a client controls.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
@@ -60,6 +65,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Windows 11, 4 CPUs in Docker. Blood on Windows is experimental: use it for quick checks and tests, but **judge speed and durability on Linux**.
 - Git Bash may not find Blood: `export PATH="$PATH:$(cygpath "$LOCALAPPDATA")/Programs/Blood/bin"`.
 - Linux box: `docker build -t marrow-dev docker`. It has Blood, Clang, stock Postgres 19, `psql`, `pgbench` and psycopg.
+- Mac (ARM): `scripts/mac.sh [command..]` runs the checks there over SSH. Before each push, run `scripts/check.sh`, `scripts/linux.sh` and `scripts/mac.sh`, all at once. If the Mac is asleep or away, say so and carry on.
 - Mounting a folder from Git Bash: `MSYS_NO_PATHCONV=1 docker run --rm -v "C:/Users/jtweb/projects/marrow:/src:ro" marrow-dev ..`. Copy sources off the mount before building, because it's slow.
 - One benchmark at a time, with nothing else running. Give scripts a way to run one part, so each piece takes about a minute. Stop only containers and processes you started.
 

@@ -1,0 +1,483 @@
+/// Every order of changes, commits, rollbacks, checkpoints, readers, history cleanup and crashes for
+/// three transactions on two rows, each on its own page. A row's value is the LSN that wrote it.
+/// The log itself is trusted here: log_model_tests.blood is where that's earned.
+namespace store
+
+priv const LOG_MAX: u8 = 13
+priv const PLACES: u8 = 12
+priv const TXNS: u8 = 3
+
+@derive(Copy, Eq)
+priv enum UndoBreak {
+    Nothing,
+    ShowBeforeFlush,
+    PageBeforeHistory,
+    ListCommitAsOpen,
+    DropBeforeFlush,
+    DropWhileRead,
+    UndoWithoutRow,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Row { value: u8, txn: u8, old: u8 }
+
+@derive(Copy, Eq, Hash)
+priv struct Leaf { row: Row, lsn: u8 }
+
+@derive(Copy, Eq, Hash)
+priv enum LogRec {
+    Nothing,
+    Changed { txn: u8, page: u8, place: u8 },
+    Undid { txn: u8, page: u8, row: Row },
+    Committed { txn: u8 },
+    Ended { txn: u8 },
+}
+
+/// An old version, and the place of the same transaction's previous one.
+@derive(Copy, Eq, Hash)
+priv enum Old { Gone, Kept { txn: u8, page: u8, row: Row, prev: u8 } }
+
+@derive(Copy, Eq, Hash)
+priv struct Place { disk: Old, seen: Old, queued: bool }
+
+@derive(Copy, Eq, Hash)
+priv enum Txn { Unused, Open { last: u8 }, Undoing { last: u8 }, Committed { last: u8 }, Ended }
+
+@derive(Copy, Eq, Hash)
+priv struct Saved { from: u8, leaves: [Leaf; 2], txns: [Txn; 4], next_place: u8 }
+
+@derive(Copy, Eq, Hash)
+priv enum Saving { Quiet, Busy { next: Saved, wrote: [bool; 2] } }
+
+@derive(Copy, Eq, Hash)
+priv enum Reader { Away, Reading { sees: u8 } }
+
+@derive(Eq, Hash)
+priv struct Work {
+    log: [LogRec; 14],
+    end: u8,
+    flushed: u8,
+    leaves: [Leaf; 2],
+    places: [Place; 13],
+    next_place: u8,
+    txns: [Txn; 4],
+    saved: Saved,
+    saving: Saving,
+    reader: Reader,
+    promised: u8,
+    changes: u8,
+    checkpoints: u8,
+    crashes: u8,
+    stopped: bool,
+}
+
+@derive(Copy)
+priv enum UndoAct {
+    ChangeRow { txn: u8, page: u8 },
+    CommitTxn { txn: u8 },
+    RollBack { txn: u8 },
+    UndoOne { txn: u8 },
+    FlushRecords,
+    FlushHistory,
+    HistoryFlushFails,
+    StartSaving,
+    SaveLeaf { page: u8 },
+    FinishSaving,
+    OpenReader,
+    CloseReader,
+    Drop { place: u8 },
+    CutPower { log_end: u8, arrived: u16 },
+    KillIt,
+}
+
+@derive(Copy)
+priv struct UndoModel { broken: UndoBreak, changes: u8, checkpoints: u8, crashes: u8, readers: bool }
+
+priv fn bit(txn: u8) -> u8 { match txn { 1 => 1, 2 => 2, 3 => 4, _ => 0 } }
+
+priv fn has(set: u8, txn: u8) -> bool {
+    txn == 0 || (set / bit(txn)) % 2 == 1
+}
+
+priv fn add_to(set: u8, txn: u8) -> u8 { if has(set, txn) { set } else { set + bit(txn) } }
+
+priv fn committed_by(log: [LogRec; 14], end: u8) -> u8 {
+    let set: u8 = 0
+    for lsn in 1..=end { if log[lsn] is .Committed { txn } { set = add_to(set, txn) } }
+    set
+}
+
+/// The LSN that finished `txn`, or 0.
+priv fn finished_at(s: Work, txn: u8) -> u8 {
+    for lsn in 1..=s.end {
+        if s.log[lsn] is .Committed { txn: t } && t == txn { return lsn }
+        if s.log[lsn] is .Ended { txn: t } && t == txn { return lsn }
+    }
+    0
+}
+
+priv fn finish_is_flushed(s: Work, txn: u8) -> bool {
+    let at = finished_at(s, txn)
+    at != 0 && at <= s.flushed
+}
+
+/// What a page must show to someone who sees exactly the transactions in `sees`.
+priv fn truth(log: [LogRec; 14], end: u8, sees: u8, page: u8) -> u8 {
+    let value: u8 = 0
+    for lsn in 1..=end {
+        if log[lsn] is .Changed { txn, page: p, .. } && p == page && has(sees, txn) { value = lsn }
+    }
+    value
+}
+
+priv fn write_log(mut s: Work, r: LogRec) -> bool {
+    if s.end == LOG_MAX { return false }
+    s.end += 1
+    s.log[s.end] = r
+    true
+}
+
+priv fn keep(mut s: Work, old: Old) -> u8 {
+    let at = s.next_place
+    if at > PLACES { return 0 }
+    s.places[at] = Place { disk: s.places[at].disk, seen: old, queued: true }
+    s.next_place += 1
+    at
+}
+
+priv fn last_of(t: Txn) -> u8 {
+    match t { .Open { last } | .Undoing { last } | .Committed { last } => last, .Unused | .Ended => 0 }
+}
+
+/// Load the checkpoint and replay the log. What isn't finished is left to undo.
+priv fn replay(m: UndoModel, was: Work, log_end: u8, places: [Place; 13]) -> Option<Work> {
+    let s = was.clone()
+    s.places = places
+    s.end = log_end
+    s.flushed = log_end
+    for lsn in (log_end + 1)..14 { s.log[lsn] = .Nothing }
+    s.leaves = s.saved.leaves
+    s.txns = s.saved.txns
+    s.next_place = s.saved.next_place
+    for lsn in 1..=log_end {
+        if s.log[lsn] is .Changed { place, .. } && place >= s.next_place { s.next_place = place + 1 }
+    }
+    for i in 1..=PLACES { if !(s.places[i].seen is .Gone) && i >= s.next_place { s.next_place = i + 1 } }
+    for lsn in (s.saved.from + 1)..=log_end {
+        match s.log[lsn] {
+            .Nothing => (),
+            .Changed { txn, page, place } => {
+                let at = place
+                if s.leaves[page].lsn < lsn {
+                    let old: Old = .Kept { txn, page, row: s.leaves[page].row, prev: last_of(s.txns[txn]) }
+                    at = keep(mut s, old)
+                    if at == 0 { return .None }
+                    s.leaves[page] = Leaf { row: Row { value: lsn, txn, old: at }, lsn }
+                }
+                s.txns[txn] = .Open { last: at }
+            },
+            .Undid { txn, page, row } => {
+                let back = row
+                let prev: u8 = 0
+                if s.places[last_of(s.txns[txn])].seen is .Kept { row: r, prev: p, .. } {
+                    back = r
+                    prev = p
+                } else if m.broken is .UndoWithoutRow {
+                    back = s.leaves[page].row
+                }
+                if s.leaves[page].lsn < lsn { s.leaves[page] = Leaf { row: back, lsn } }
+                s.txns[txn] = .Undoing { last: prev }
+            },
+            .Committed { txn } => s.txns[txn] = .Committed { last: 0 },
+            .Ended { txn } => s.txns[txn] = .Ended,
+        }
+    }
+    for t in 1..=TXNS { if s.txns[t] is .Open { last } { s.txns[t] = .Undoing { last } } }
+    s.saving = .Quiet
+    s.reader = .Away
+    s.stopped = false
+    s.promised = committed_by(s.log, s.end)
+    s.crashes += 1
+    .Some(s)
+}
+
+/// Which old versions a power cut leaves: flushed ones, plus any of the others.
+priv fn survivors(s: Work, arrived: u16) -> [Place; 13] {
+    let out = s.places
+    let rest = arrived
+    for i in 1..=PLACES {
+        let now = s.places[i]
+        let left = now.disk
+        if now.queued {
+            if rest % 2 == 1 { left = now.seen }
+            rest = rest / 2
+        }
+        out[i] = Place { disk: left, seen: left, queued: false }
+    }
+    out
+}
+
+priv fn survivor_sets(s: Work) -> u16 {
+    let n: u16 = 1
+    for p in s.places { if p.queued { n *= 2 } }
+    n
+}
+
+priv fn undo_step(m: UndoModel, was: Work, a: UndoAct) -> Option<Work> {
+    let s = was.clone()
+    let crash = a is .CutPower { .. } | .KillIt
+    if s.stopped && !crash { return .None }
+    match a {
+        .ChangeRow { txn, page } => {
+            if s.changes >= m.changes { return .None }
+            let started = s.txns[txn] is .Open { .. }
+            let fresh = s.txns[txn] is .Unused && (txn == 1 || !(s.txns[txn - 1] is .Unused))
+            if !started && !fresh { return .None }
+            let row = s.leaves[page].row
+            let taken = s.txns[row.txn] is .Open { .. } | .Undoing { .. }
+            if row.txn != txn && taken { return .None }
+            let at = keep(mut s, .Kept { txn, page, row, prev: last_of(s.txns[txn]) })
+            if at == 0 || !write_log(mut s, .Changed { txn, page, place: at }) { return .None }
+            s.leaves[page] = Leaf { row: Row { value: s.end, txn, old: at }, lsn: s.end }
+            s.txns[txn] = .Open { last: at }
+            s.changes += 1
+        },
+        .CommitTxn { txn } => {
+            let .Open { last } = s.txns[txn] else { return .None }
+            if !write_log(mut s, .Committed { txn }) { return .None }
+            s.txns[txn] = .Committed { last }
+        },
+        .RollBack { txn } => {
+            let .Open { last } = s.txns[txn] else { return .None }
+            s.txns[txn] = .Undoing { last }
+        },
+        .UndoOne { txn } => {
+            let .Undoing { last } = s.txns[txn] else { return .None }
+            if last == 0 {
+                if !write_log(mut s, .Ended { txn }) { return .None }
+                s.txns[txn] = .Ended
+                return .Some(s)
+            }
+            let .Kept { page, row, prev, .. } = s.places[last].seen else { return .None }
+            if !write_log(mut s, .Undid { txn, page, row }) { return .None }
+            s.leaves[page] = Leaf { row, lsn: s.end }
+            s.txns[txn] = .Undoing { last: prev }
+        },
+        .FlushRecords => {
+            if s.flushed == s.end { return .None }
+            s.flushed = s.end
+            s.promised = committed_by(s.log, s.end)
+        },
+        .FlushHistory => {
+            if survivor_sets(s) == 1 { return .None }
+            for i in 1..=PLACES {
+                if s.places[i].queued { s.places[i] = Place { disk: s.places[i].seen, seen: s.places[i].seen, queued: false } }
+            }
+        },
+        .HistoryFlushFails => {
+            if survivor_sets(s) == 1 { return .None }
+            for i in 1..=PLACES { s.places[i].queued = false }
+            s.stopped = true
+        },
+        .StartSaving => {
+            if !(s.saving is .Quiet) || s.checkpoints >= m.checkpoints || s.end == s.saved.from { return .None }
+            let txns = s.txns
+            if m.broken is .ListCommitAsOpen {
+                for t in 1..=TXNS {
+                    if txns[t] is .Committed { last } && !finish_is_flushed(s, t) { txns[t] = .Open { last } }
+                }
+            }
+            let next = Saved { from: s.end, leaves: s.saved.leaves, txns, next_place: s.next_place }
+            s.saving = .Busy { next, wrote: [false, false] }
+            s.checkpoints += 1
+        },
+        .SaveLeaf { page } => {
+            let .Busy { next, wrote } = s.saving else { return .None }
+            if wrote[page] || s.leaves[page].lsn == next.leaves[page].lsn || s.flushed < s.leaves[page].lsn { return .None }
+            if !(m.broken is .PageBeforeHistory) {
+                for p in s.places {
+                    if p.queued && p.seen is .Kept { txn, page: of, .. } && of == page && !finish_is_flushed(s, txn) { return .None }
+                }
+            }
+            next.leaves[page] = s.leaves[page]
+            wrote[page] = true
+            s.saving = .Busy { next, wrote }
+        },
+        .FinishSaving => {
+            let .Busy { next, .. } = s.saving else { return .None }
+            if s.flushed < next.from { return .None }
+            for lsn in 1..=next.from {
+                let page: u8 = match s.log[lsn] { .Changed { page, .. } | .Undid { page, .. } => page, _ => 2 }
+                if page < 2 && next.leaves[page].lsn < lsn { return .None }
+            }
+            s.saved = next
+            s.saving = .Quiet
+        },
+        .OpenReader => {
+            if !m.readers || !(s.reader is .Away) { return .None }
+            let sees = committed_by(s.log, if m.broken is .ShowBeforeFlush { s.end } else { s.flushed })
+            s.reader = .Reading { sees }
+            for t in 1..=TXNS { if has(sees, t) { s.promised = add_to(s.promised, t) } }
+        },
+        .CloseReader => {
+            if s.reader is .Away { return .None }
+            s.reader = .Away
+        },
+        .Drop { place } => {
+            let .Kept { txn, .. } = s.places[place].seen else { return .None }
+            if s.txns[txn] is .Open { .. } | .Undoing { .. } { return .None }
+            if !finish_is_flushed(s, txn) && !(m.broken is .DropBeforeFlush) { return .None }
+            if s.reader is .Reading { sees } && s.txns[txn] is .Committed { .. } && !has(sees, txn) && !(m.broken is .DropWhileRead) { return .None }
+            s.places[place] = Place { disk: .Gone, seen: .Gone, queued: false }
+        },
+        .CutPower { log_end, arrived } => {
+            if s.crashes >= m.crashes || log_end < s.flushed || log_end > s.end || arrived >= survivor_sets(s) { return .None }
+            return replay(m, s, log_end, survivors(s, arrived))
+        },
+        .KillIt => {
+            if s.crashes >= m.crashes { return .None }
+            return replay(m, s, s.end, s.places)
+        },
+    }
+    .Some(s)
+}
+
+/// Undo everything unfinished and compare with what the log says was committed.
+priv fn judge_opening(m: UndoModel, s: Work, log_end: u8, places: [Place; 13], mut broken: Vec<verify.FailureId>) {
+    let .Some(got) = replay(m, s, log_end, places) else { return }
+    for t in 1..=TXNS {
+        let last = if got.txns[t] is .Undoing { last } { last } else { 0 }
+        while last != 0 {
+            let .Kept { page, row, prev, .. } = got.places[last].seen else {
+                broken.push(verify.FailureId.invariant("undo", .Custom("old-version-missing")))
+                return
+            }
+            got.leaves[page].row = row
+            last = prev
+        }
+    }
+    let winners = committed_by(got.log, log_end)
+    for t in 1..=TXNS {
+        if has(s.promised, t) && !has(winners, t) { broken.push(verify.FailureId.invariant("undo", .Custom("lost-commit"))) }
+    }
+    for page in 0u8..2 {
+        if got.leaves[page].row.value != truth(got.log, log_end, winners, page) {
+            broken.push(verify.FailureId.invariant("undo", .Custom("wrong-row-after-crash")))
+        }
+    }
+}
+
+priv fn judge_reader(s: Work, sees: u8, mut broken: Vec<verify.FailureId>) {
+    for page in 0u8..2 {
+        let row = s.leaves[page].row
+        while !has(sees, row.txn) {
+            let .Kept { row: older, .. } = s.places[row.old].seen else {
+                broken.push(verify.FailureId.invariant("read", .Custom("old-version-missing")))
+                return
+            }
+            row = older
+        }
+        if row.value != truth(s.log, s.end, sees, page) { broken.push(verify.FailureId.invariant("read", .Custom("wrong-row"))) }
+    }
+}
+
+impl verify.Model<Work, UndoAct> for UndoModel {
+    fn init(_m: Self, mut out: Vec<Work>) {
+        let leaf = Leaf { row: Row { value: 0, txn: 0, old: 0 }, lsn: 0 }
+        let txns: [Txn; 4] = [Txn.Unused; 4]
+        out.push(Work {
+            log: [LogRec.Nothing; 14], end: 0, flushed: 0, leaves: [leaf, leaf],
+            places: [Place { disk: .Gone, seen: .Gone, queued: false }; 13], next_place: 1, txns,
+            saved: Saved { from: 0, leaves: [leaf, leaf], txns, next_place: 1 },
+            saving: .Quiet, reader: .Away, promised: 0, changes: 0, checkpoints: 0, crashes: 0, stopped: false,
+        })
+    }
+
+    fn actions(m: Self, s: Work, mut out: Vec<UndoAct>) {
+        let all: Vec<UndoAct> = [.FlushRecords, .FlushHistory, .HistoryFlushFails, .StartSaving, .FinishSaving, .OpenReader, .CloseReader, .KillIt]
+        for page in 0u8..2 {
+            all.push(.SaveLeaf { page })
+            for txn in 1..=TXNS { all.push(.ChangeRow { txn, page }) }
+        }
+        for txn in 1..=TXNS {
+            all.push(.CommitTxn { txn })
+            all.push(.RollBack { txn })
+            all.push(.UndoOne { txn })
+        }
+        for place in 1..=PLACES { all.push(.Drop { place }) }
+        for log_end in s.flushed..=s.end {
+            for arrived in 0..survivor_sets(s) { all.push(.CutPower { log_end, arrived }) }
+        }
+        for a in all { if undo_step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+
+    fn step(m: Self, s: Work, a: UndoAct) -> Option<Work> { undo_step(m, s, a) }
+
+    fn check(m: Self, s: Work, mut broken: Vec<verify.FailureId>) {
+        if s.reader is .Reading { sees } { judge_reader(s, sees, mut broken) }
+        judge_opening(m, s, s.end, s.places, mut broken)
+        for log_end in s.flushed..=s.end {
+            for arrived in 0..survivor_sets(s) { judge_opening(m, s, log_end, survivors(s, arrived), mut broken) }
+        }
+    }
+}
+
+impl verify.Named<UndoAct> for UndoModel {
+    fn action_name(_m: Self, a: UndoAct) -> str {
+        match a {
+            .ChangeRow { txn, page } => "txn $txn changes page $page",
+            .CommitTxn { txn } => "commit $txn",
+            .RollBack { txn } => "roll back $txn",
+            .UndoOne { txn } => "undo one of $txn",
+            .FlushRecords => "flush log",
+            .FlushHistory => "flush history",
+            .HistoryFlushFails => "history flush fails",
+            .StartSaving => "start checkpoint",
+            .SaveLeaf { page } => "write page $page",
+            .FinishSaving => "finish checkpoint",
+            .OpenReader => "open reader",
+            .CloseReader => "close reader",
+            .Drop { place } => "drop history $place",
+            .CutPower { log_end, arrived } => "power cut, log kept to $log_end, history $arrived",
+            .KillIt => "kill",
+        }
+    }
+}
+
+priv fn explore_undo(m: UndoModel, limit: u64) -> verify.Proof<UndoAct> {
+    verify.spec<UndoModel, Work, UndoAct>(m).try_explore(.{ name: "undo", max_states: .Some(limit) }).verdict
+}
+
+test "undo and checkpoints survive any crash" {
+    explore_undo(UndoModel { broken: .Nothing, changes: 2, checkpoints: 1, crashes: 1, readers: false }, 5_000_000).assert_proved()
+}
+
+test "readers always find their old version, whatever a checkpoint does" {
+    explore_undo(UndoModel { broken: .Nothing, changes: 2, checkpoints: 1, crashes: 0, readers: true }, 5_000_000).assert_proved()
+}
+
+test "readers always find their old version, whatever a crash does" {
+    explore_undo(UndoModel { broken: .Nothing, changes: 2, checkpoints: 0, crashes: 1, readers: true }, 5_000_000).assert_proved()
+}
+
+test "long random runs of everything at once" {
+    let m = UndoModel { broken: .Nothing, changes: 5, checkpoints: 3, crashes: 2, readers: true }
+    verify.spec<UndoModel, Work, UndoAct>(m).campaign(.{ name: "undo", trials: 20_000, max_steps: 60 })
+}
+
+test "breaking any undo rule is caught" {
+    let rules: Vec<(str, UndoBreak)> = [
+        ("R3 show a commit before its flush", .ShowBeforeFlush),
+        ("R4 write a page before its history", .PageBeforeHistory),
+        ("list an unflushed commit as open", .ListCommitAsOpen),
+        ("R13 drop history before the commit is flushed", .DropBeforeFlush),
+        ("R13 drop history a reader needs", .DropWhileRead),
+        ("R20 log an undo without its row", .UndoWithoutRow),
+    ]
+    let verdicts: Vec<verify.BreakVerdict> = []
+    for rule in rules {
+        let m = UndoModel { broken: rule.1, changes: 2, checkpoints: 1, crashes: 1, readers: true }
+        verdicts.push(verify.breaks(rule.0, explore_undo(m, 5_000_000), .{}))
+    }
+    verify.assert_all_break(verdicts)
+}

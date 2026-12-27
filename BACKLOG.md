@@ -5,7 +5,9 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 
 ## Current state (2026-12-27)
 - The workspace builds and tests on Windows and Linux. The speed ceiling is measured and the threading design is chosen (`docs/speed.md`, `plan.md`).
-- Next: S2-1. Side by side: S2-3, S3-1a and S3-2.
+- The storage design is written (`docs/storage.md`).
+- The design is proved at small sizes by three models, and the crash harness is ready.
+- In progress: S2-4, with S3-1a and S3-2 side by side.
 
 ## Questions for the user
 None right now.
@@ -38,25 +40,28 @@ None right now.
 ## Step 2: storage
 
 ### S2-1 Storage design
-- status: todo
+- status: done
+- note: `docs/storage.md`, with rules R1 to R17. Pages have fixed numbers and moving slots, joined by a page map, so writes never touch a live page and many writers can work at once.
 - deps: S1-2
 - do: write `docs/storage.md`: page layout, checksums (in the page and its parent), two alternating file headers, free pages, WAL records, history area, checkpoints, recovery, disk reserve, memory budget and backups. Waiting for a row lock or a flush must be something the caller can set aside, not a blocked thread. It must answer: how recovery undoes changes from an unfinished transaction that a checkpoint already wrote; how a transaction bigger than memory commits as one; and what a failed flush does.
 - done when: every ACID promise in `plan.md` points to the part of the design that keeps it. Show the user a short summary.
 
 ### S2-2 Model-check the design
-- status: todo
+- status: done
+- note: three models in `pkg/store/*_model_tests.blood` (checkpoint, log, undo and readers). They found three real holes in the design, now fixed in `docs/storage.md`. Splits, backups and a full disk aren't modelled.
 - deps: S2-1
-- do: model writes, commits, checkpoints, WAL reuse, crashes and recovery with `verify.spec`. SQLite's 2010 to 2026 corruption bug was a checkpoint racing a write, so cover that exactly.
+- do: model writes, commits, checkpoints, WAL reuse, crashes and recovery with `verify.spec`. SQLite's 2010 to 2026 corruption bug was a checkpoint racing a write, so cover that exactly. Rules to break one at a time: R2 to R11 and R17 to R19 in `docs/storage.md`.
 - done when: the model is `.Proved` at a useful size, and deliberately broken versions are caught.
 
 ### S2-3 A file system that fails on purpose
-- status: todo
+- status: done
+- note: `pkg/faultdisk`: write a `Scenario` layer for a store, then `faultdisk.sweep(..)` or `random(..)`. 13 faults, and every failure prints a token for `replay`. It assumes commits are confirmed in log order, so S2-7 may need to loosen that.
 - deps: S0-1
 - do: Blood's `std.sim.SimDisk` and `std.sys.SimFs` already crash at any write, keep random mixes of unflushed 512-byte sectors, tear one sector, fail reads, writes and flushes, and run out of space. Build on them. Add what they lack: damaged bytes, writes the disk confirmed but lost or put in the wrong place, and older versions of a sector written twice between flushes. Add a harness that runs a storage scenario, crashes it at every write with many seeds, and checks it after reopening.
 - done when: everything it adds has tests, flushed data always survives a crash, the harness catches a deliberately broken toy store for each kind of fault, and any failure can be replayed from its seed.
 
 ### S2-4 File and pages
-- status: todo
+- status: doing
 - deps: S2-2, S2-3
 - do: create, open and lock the file; headers, page read and write, checksums, free pages, and a page cache inside the memory budget.
 - done when: damaged pages and headers are always reported and never trusted, and opening random bytes never traps (fuzzed).
@@ -94,7 +99,7 @@ None right now.
 ## Step 3: first SQL
 
 ### S3-1a Values
-- status: todo
+- status: doing
 - deps: S0-1
 - do: `pkg/types` (no caps): bool, int2, int4, int8, float8, numeric, text, varchar, timestamp, timestamptz and uuid. Postgres text and binary input and output, comparison, a sortable key form, and the arithmetic and casts step 3 needs.
 - done when: values, messages and error codes match stock Postgres on random and edge-case input, key order matches SQL order, and fuzzed input never traps.
@@ -106,7 +111,7 @@ None right now.
 - done when: random rows survive a round trip, and damaged rows are reported and never trap.
 
 ### S3-2 SQL parser
-- status: todo
+- status: doing
 - deps: S0-1
 - do: lexer and parser for the step 3 statements, using Ferrogres's as the reference. Literals keep their position so S3-6 can swap them out.
 - done when: Postgres's syntax errors and positions match for the supported statements, and fuzzing finds no trap.
@@ -188,5 +193,7 @@ None right now.
 ## Later
 - **S6 Wider SQL:** serializable, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, `RETURNING`, JSONB, arrays, dates, the system tables ORMs and `\d` read, and password login.
 - **S7 Moving in:** `marrow import postgres://...`.
+- **Linux on ARM:** build and test in an ARM container (the Mac has Docker), before any claim that it works there.
+- **Connection race:** before claiming more than "far more than stock Postgres", hold idle connections in 1 GB on other SQL databases and on Postgres behind PgBouncer, measured the same way.
 - **S8 Testers:** downloads, a "what works" page, a one-command bug report and long comparison runs.
 - **Ideas:** time travel, backups of only what changed, page compression and grouped writes, automatic restart, and one crash per query once [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113) lands.

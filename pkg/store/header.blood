@@ -1,0 +1,129 @@
+namespace store
+
+pub const FORMAT: u32 = 1
+pub const HEADER_LEN: u64 = 4096
+/// The two copies sit apart, so one bad spot on the disk is unlikely to hit both.
+pub const HEADER_AT: [u64; 2] = [0, 32768]
+/// Slots start here, whatever the page size.
+pub const SLOTS_AT: u64 = 65536
+
+priv const MAGIC: [u8; 16] = b"Marrow database\x00"
+priv const SUM_AT: u64 = 4088
+
+/// Where a page is on disk, and the checksum it must have there.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub slot: u64, pub checksum: u64 }
+
+/// The start of a finished checkpoint: everything needed to find the rest of the database.
+@derive(Eq, Show)
+pub struct Header {
+    pub page_size: u64
+    pub database: u64
+    /// One higher on every header write, so the copy written last is always known.
+    pub write: u64
+    pub checkpoint: u64
+    pub epoch: u64
+    /// Replay starts at this LSN.
+    pub replay_from: u64
+    pub slots: u64
+    pub next_txn: u64
+    pub next_history: u64
+    pub map_levels: u8
+    pub map: Option<Spot>
+    pub slot_bits: Option<Spot>
+    pub page_bits: Option<Spot>
+    pub txns: Option<Spot>
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeaderFault {
+    NotMarrow
+    TooNew { format: u32 }
+    Damaged
+}
+
+priv fn put_spot(mut b: [u8], at: u64, spot: Option<Spot>) {
+    let s = spot ?? Spot { slot: std.u64.MAX, checksum: 0 }
+    std.bytes.store_u64_le_slice(mut b, at, s.slot)
+    std.bytes.store_u64_le_slice(mut b, at + 8, s.checksum)
+}
+
+priv fn get_spot(b: [u8], at: u64, slots: u64) -> Option<Spot> fails { HeaderFault } {
+    let slot = std.bytes.load_u64_le(b, at)
+    if slot == std.u64.MAX { return .None }
+    if slot >= slots { fail .Damaged }
+    .Some(Spot { slot, checksum: std.bytes.load_u64_le(b, at + 8) })
+}
+
+pub fn Header.encode(h: Header) -> Vec<u8> {
+    let b: Vec<u8> = Vec.zeroed_u8(HEADER_LEN)
+    b.copy_from_slice(0, MAGIC, 0, 16)
+    let out = b.slice_mut(0, HEADER_LEN)
+    std.bytes.store_u32_le_slice(mut out, 16, FORMAT)
+    std.bytes.store_u32_le_slice(mut out, 20, h.page_size.to_u32())
+    std.bytes.store_u64_le_slice(mut out, 24, h.database)
+    std.bytes.store_u64_le_slice(mut out, 32, h.write)
+    std.bytes.store_u64_le_slice(mut out, 40, h.checkpoint)
+    std.bytes.store_u64_le_slice(mut out, 48, h.epoch)
+    std.bytes.store_u64_le_slice(mut out, 56, h.replay_from)
+    std.bytes.store_u64_le_slice(mut out, 64, h.slots)
+    std.bytes.store_u64_le_slice(mut out, 72, h.next_txn)
+    std.bytes.store_u64_le_slice(mut out, 80, h.next_history)
+    std.bytes.store_u64_le_slice(mut out, 88, h.map_levels.to_u64())
+    put_spot(mut out, 96, h.map)
+    put_spot(mut out, 112, h.slot_bits)
+    put_spot(mut out, 128, h.page_bits)
+    put_spot(mut out, 144, h.txns)
+    std.bytes.store_u64_le_slice(mut out, SUM_AT, std.hash.xxh64(out[0..SUM_AT], 0))
+    b
+}
+
+pub fn Header.decode(b: [u8]) -> Header fails { HeaderFault } {
+    if b.len() < 16 || b[0..16] != MAGIC { fail .NotMarrow }
+    if b.len() < HEADER_LEN { fail .Damaged }
+    if std.hash.xxh64(b[0..SUM_AT], 0) != std.bytes.load_u64_le(b, SUM_AT) { fail .Damaged }
+    let format = std.bytes.load_u32_le(b, 16)
+    if format > FORMAT { fail .TooNew { format } }
+    let page_size = std.bytes.load_u32_le(b, 20).to_u64()
+    let levels = std.bytes.load_u64_le(b, 88)
+    if format == 0 || !is_page_size(page_size) || levels > 8 { fail .Damaged }
+    let slots = std.bytes.load_u64_le(b, 64)
+    Header {
+        page_size, slots
+        database: std.bytes.load_u64_le(b, 24)
+        write: std.bytes.load_u64_le(b, 32)
+        checkpoint: std.bytes.load_u64_le(b, 40)
+        epoch: std.bytes.load_u64_le(b, 48)
+        replay_from: std.bytes.load_u64_le(b, 56)
+        next_txn: std.bytes.load_u64_le(b, 72)
+        next_history: std.bytes.load_u64_le(b, 80)
+        map_levels: levels.to_u8()
+        map: get_spot(b, 96, slots)?
+        slot_bits: get_spot(b, 112, slots)?
+        page_bits: get_spot(b, 128, slots)?
+        txns: get_spot(b, 144, slots)?
+    }
+}
+
+/// The header to open from, and which copy to rewrite first (R19).
+pub struct Chosen { pub header: Header, pub rewrite_first: u64 }
+
+pub fn choose_header(a: [u8], b: [u8]) -> Chosen fails { HeaderFault } {
+    match try Header.decode(a) {
+        .Ok(x) => match try Header.decode(b) {
+            .Ok(y) => {
+                let related = x.database == y.database && x.page_size == y.page_size
+                if !related || (x.write == y.write && x != y) { fail .Damaged }
+                if y.write > x.write { Chosen { header: y, rewrite_first: 1 } } else { Chosen { header: x, rewrite_first: 0 } }
+            }
+            .Err(.TooNew { format }) => fail .TooNew { format }
+            .Err(_) => Chosen { header: x, rewrite_first: 1 }
+        }
+        .Err(.TooNew { format }) => fail .TooNew { format }
+        .Err(first) => match try Header.decode(b) {
+            .Ok(y) => Chosen { header: y, rewrite_first: 0 }
+            .Err(.TooNew { format }) => fail .TooNew { format }
+            .Err(second) => if first is .NotMarrow && second is .NotMarrow { fail .NotMarrow } else { fail .Damaged }
+        }
+    }
+}

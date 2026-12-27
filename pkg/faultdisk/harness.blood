@@ -1,0 +1,290 @@
+namespace faultdisk
+
+/// The scenario gave up, usually because a file call failed. Fine while a fault is about.
+pub struct Stopped { pub why: str }
+
+/// The program under test. Write a layer for it, then:
+///
+/// ```blood
+/// test "the store survives" {
+///     provide { faultdisk.Disk, std.sys.SimFs, MyScenario } { faultdisk.sweep(faultdisk.Plan {}).expect_passed() }
+/// }
+/// ```
+///
+/// When it fails, swap `sweep(..)` for `replay("<token>")?` to run just that case. Everything the layer does must
+/// depend only on `script`, its files and the ledger, or a failure can't be replayed. Keep nothing in memory between
+/// calls: a crash wouldn't.
+pub service Scenario {
+    /// Makes the starting files. Nothing fails here, and it isn't crashed.
+    fn setup() fails { Stopped }
+    /// Opens the store and works, telling the `Ledger` about each commit. `script` picks what to do, so random
+    /// scenarios draw everything from it. Must succeed when nothing is wrong with the disk.
+    fn run(script: u64) fails { Stopped }
+    /// Opens the store as a new process would, after `run(script)` was cut short somewhere, and reads all of it.
+    fn reopen(script: u64) -> Found
+}
+
+/// What to sweep.
+pub struct Plan {
+    pub script: u64 = 0
+    /// How many seeds to try at each place.
+    pub seeds: u64 = 16
+    pub faults: Vec<Fault> = Fault.all()
+}
+
+pub struct Failure {
+    pub case: Case
+    pub why: str
+}
+
+/// What a sweep or random run found.
+pub struct Report {
+    /// How many times a store was broken, reopened and checked.
+    pub scenarios: u64 = 0
+    /// How many changes the runs made to the disk, without faults.
+    pub changes: u64 = 0
+    pub failures: Vec<Failure> = []
+}
+
+pub fn Report.passed(r: Report) -> bool { r.failures.is_empty() }
+
+/// Whether any failure came from `fault`.
+pub fn Report.caught(r: Report, fault: Fault) -> bool {
+    for f in r.failures {
+        if f.case.fault == fault { return true }
+    }
+    false
+}
+
+/// One line per failure, each with the token that replays it.
+pub fn Report.text(r: Report) -> str {
+    let out = "${r.scenarios} scenarios, ${r.failures.len()} failures"
+    for f in r.failures { out.push("\n${f.why}\n  replay: ${f.case.token()}") }
+    out
+}
+
+/// Fails the test, printing every failure and its token, unless all scenarios passed.
+pub fn Report.expect_passed(r: Report) needs { std.test.Asserts } {
+    if !r.passed() { std.test.fail_msg(r.text()) }
+}
+
+priv const START: u64 = 0
+priv const AFTER_RUN: u64 = 1
+
+/// What the run and the first reopening do on a healthy disk.
+priv struct Healthy {
+    priv ops: Vec<Op>
+    priv reads: u64
+}
+
+/// Runs the scenario with every planned fault at every place it can hit, `seeds` times each. Stops at the first
+/// failure of each kind and goes on with the next kind.
+pub fn sweep(plan: Plan) -> Report needs { Scenario, Control } {
+    let report = Report {}
+    let .Some(healthy) = begin(plan.script, mut report) else { return report }
+    for fault in plan.faults {
+        if fault.on_reopen() { sweep_reopen(plan, fault, healthy, mut report) }
+        else { sweep_run(plan, fault, healthy, mut report) }
+    }
+    report
+}
+
+/// Runs one case again from its token.
+pub fn replay(token: str) -> Report needs { Scenario, Control } fails { BadToken } {
+    let case = Case.parse(token)?
+    let report = Report {}
+    if begin(case.script, mut report) is .Some(healthy) { run_case(case, healthy, mut report) }
+    report
+}
+
+/// Tries `count` random cases for each of `scripts` random scripts, all drawn from `seed`.
+pub fn random(seed: u64, scripts: u64, count: u64) -> Report needs { Scenario, Control } {
+    let report = Report {}
+    let r = rng(seed)
+    for _ in 0..scripts {
+        let script = next(mut r)
+        let .Some(healthy) = begin(script, mut report) else { return report }
+        for _ in 0..count {
+            let case = draw(script, healthy) { n => pick(mut r, n) }
+            run_case(case, healthy, mut report)
+            if !report.passed() { return report }
+        }
+    }
+    report
+}
+
+/// One random case drawn from a tape, for `test "..." (seed: u64, mut t: std.Tape)` and `verify.property`.
+pub fn random_from(mut t: std.Tape) -> Report needs { Scenario, Control } {
+    let report = Report {}
+    let script = t.pick_any()
+    if begin(script, mut report) is .Some(healthy) {
+        let case = draw(script, healthy) { n => t.pick(n) }
+        run_case(case, healthy, mut report)
+    }
+    report
+}
+
+priv fn draw(script: u64, healthy: Healthy, choose: u64 -> u64) -> Case {
+    let all = Fault.all()
+    let fault = all[choose(all.len())]
+    let places = if fault == .ReadError { healthy.reads } else if fault.on_reopen() { 12 } else { healthy.ops.len() }
+    Case { script, fault, at: choose(places + 1), seed: choose(std.u32.MAX.to_u64()) }
+}
+
+/// Sets up the start, then checks that the scenario works at all: a full run, and reopening after it.
+priv fn begin(script: u64, mut report: Report) -> Option<Healthy> needs { Scenario, Control } {
+    Control.reset()
+    let first = Case { script, fault: .CutBefore, at: 0, seed: 0 }
+    let set_up = try Scenario.setup()
+    if set_up is .Err(e) {
+        report.failures.push(Failure { case: first, why: "setup failed: ${e.why}" })
+        return .None
+    }
+    Control.disarm()
+    Control.save(START)
+    Control.trace(true)
+    let ran = try Scenario.run(script)
+    let healthy = Healthy { ops: Control.ops(), reads: Control.counts().reads }
+    Control.trace(false)
+    report.scenarios += 1
+    report.changes += healthy.ops.len()
+    let why: Option<str> = match ran {
+        .Err(e) => .Some("the run failed with nothing wrong: ${e.why}")
+        .Ok => {
+            Control.kill()
+            match wrong_so_far() {
+                .Some(w) => .Some(w)
+                .None => Control.promises().judge(Scenario.reopen(script), false)
+            }
+        }
+    }
+    if why is .Some(w) {
+        report.failures.push(Failure { case: first, why: "with nothing wrong: $w" })
+        return .None
+    }
+    .Some(healthy)
+}
+
+/// Whether `fault` can do anything at change `at`.
+priv fn applies(fault: Fault, at: u64, ops: Vec<Op>) -> bool {
+    if fault is .CutBefore | .Kill | .Damage && at == 0 { return true }
+    let .Some(op) = ops.get_view(at.wrapping_sub(1)) else { return false }
+    match fault {
+        .ShortWrite | .LostWrite | .MisplacedWrite => op.what == .Write && op.len > 0
+        .DiskFull => op.what is .Write | .Name | .Truncate
+        _ => true
+    }
+}
+
+/// Whether the seed only matters once the run is over, so that all seeds can share one run.
+priv fn seed_waits(fault: Fault) -> bool { fault is .CutBefore | .CutAfter | .Kill | .ShortWrite | .DiskFull | .ReadError }
+
+priv fn sweep_run(plan: Plan, fault: Fault, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
+    let places = if fault == .ReadError { healthy.reads } else { healthy.ops.len() }
+    for at in 0..places + 1 {
+        if if fault == .ReadError { at == 0 } else { !applies(fault, at, healthy.ops) } { continue }
+        for seed in 0..plan.seeds {
+            let case = Case { script: plan.script, fault, at, seed }
+            if seed == 0 || !seed_waits(fault) {
+                start(case, fault, at)
+                Control.save(AFTER_RUN)
+            } else {
+                let _ = Control.restore(AFTER_RUN)
+            }
+            finish(case, healthy, mut report)
+            if report.caught(fault) { return }
+        }
+    }
+}
+
+priv fn sweep_reopen(plan: Plan, fault: Fault, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
+    for seed in 0..plan.seeds {
+        let case = Case { script: plan.script, fault, at: 0, seed }
+        crash_somewhere(case, healthy)
+        Control.save(AFTER_RUN)
+        let _ = Scenario.reopen(plan.script)
+        let seen = Control.counts()
+        // One place past the last: reopening finishes, and then the power goes out.
+        let places = if fault == .ReopenReadError { seen.reads } else if fault == .ReopenCut { seen.changes + 1 } else { seen.changes }
+        for at in 1..=places {
+            let _ = Control.restore(AFTER_RUN)
+            finish_reopen(Case { at, ..case }, healthy, mut report)
+            if report.caught(fault) { return }
+        }
+    }
+}
+
+priv fn run_case(case: Case, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
+    if case.fault.on_reopen() {
+        crash_somewhere(case, healthy)
+        finish_reopen(case, healthy, mut report)
+    } else {
+        start(case, case.fault, case.at)
+        finish(case, healthy, mut report)
+    }
+}
+
+/// Runs the scenario from the start with one fault armed, up to where it ends or gives up.
+priv fn start(case: Case, fault: Fault, at: u64) needs { Scenario, Control } {
+    let _ = Control.restore(START)
+    Control.arm(fault, at, case.seed)
+    // Giving up is fine here. What counts is what's there afterwards.
+    Scenario.run(case.script) ?? ()
+}
+
+/// Crashes the run at a change the seed picks.
+priv fn crash_somewhere(case: Case, healthy: Healthy) needs { Scenario, Control } {
+    let r = rng(case.seed)
+    let place = pick(mut r, 2 * healthy.ops.len() + 1)
+    start(case, if place % 2 == 1 { .CutBefore } else { .CutAfter }, (place + 1) / 2)
+    Control.power_off(case.seed)
+}
+
+priv fn finish(case: Case, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
+    report.scenarios += 1
+    let lies = case.fault.disk_lies()
+    if case.fault == .Kill {
+        Control.kill()
+        if judge_and_trust(Scenario.reopen(case.script), lies) is .Some(why) { return report.add(case, healthy, why) }
+    }
+    Control.power_off(case.seed)
+    if case.fault == .Damage && case.at == 0 { let _ = Control.damage(case.seed) }
+    if judge_reopened(case, lies) is .Some(why) { report.add(case, healthy, why) }
+}
+
+/// The store has crashed once. Reopens it with a second fault, loses power again, and then it has to be right.
+priv fn finish_reopen(case: Case, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
+    report.scenarios += 1
+    Control.arm(case.fault, case.at, case.seed)
+    let found = Scenario.reopen(case.script)
+    if !(found is .Refused) {
+        if judge_and_trust(found, false) is .Some(why) { return report.add(case, healthy, why) }
+    }
+    Control.power_off(case.seed)
+    if judge_reopened(case, false) is .Some(why) { report.add(case, healthy, "after a second crash, $why") }
+}
+
+priv fn judge_reopened(case: Case, lies: bool) -> Option<str> needs { Scenario, Control } {
+    let found = Scenario.reopen(case.script)
+    if wrong_so_far() is .Some(why) { return .Some(why) }
+    Control.promises().judge(found, lies)
+}
+
+/// Judges, and remembers what was shown: once someone has seen a commit, it has to stay.
+priv fn judge_and_trust(found: Found, lies: bool) -> Option<str> needs { Control } {
+    if Control.promises().judge(found, lies) is .Some(why) { return .Some(why) }
+    if found is .Shows { commits } { Control.trust(commits) }
+    .None
+}
+
+priv fn wrong_so_far() -> Option<str> needs { Control } { Control.promises().wrong.get_cloned(0) }
+
+priv fn Report.add(mut r: Report, case: Case, healthy: Healthy, why: str) needs { Control } {
+    let place = if case.fault is .ReadError | .ReopenReadError { "read ${case.at}" }
+        else if case.fault.on_reopen() { "change ${case.at} while reopening" }
+        else if healthy.ops.get_view(case.at.wrapping_sub(1)) is .Some(op) { "change ${case.at}, a ${op.describe()}" }
+        else { "the end of the run" }
+    let note = Control.note()
+    let detail = if note.is_empty() { "" } else { " ($note)" }
+    r.failures.push(Failure { case, why: "$why. Fault: ${case.fault.name()} at $place, seed ${case.seed}$detail" })
+}
