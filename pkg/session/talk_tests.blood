@@ -1,0 +1,195 @@
+/// Sessions as an event loop has them: they share a worker, take turns, and are only stepped once their bell rang.
+namespace session
+
+priv struct Rings { rung: std.sync.Mutex<Vec<u64>> }
+
+impl desk.Bell for Rings { fn ring(b: Self, who: desk.Who) { b.rung.with { mut all => all.push(who.id) } } }
+
+priv struct Hands { reader: desk.Reader, flusher: desk.Flusher, writer: desk.Writer, sweeper: desk.Sweeper }
+
+priv fn small_house(mut hands: Option<Hands>) -> House needs { std.sys.Fs } fails { store.Error } {
+    let pages: Option<store.PageWriter> = .None
+    let s = store.create_store("app.db", store.NewFile { page_size: 4096, database: 5 }, 64, 3)?.take(mut pages)
+    let d = desk.Desk.new(1, 1 << 20)
+    let .Some(w) = pages else { assert false; return House { store: move s, desk: move d, numbers: run.RowNumbers.new(), seed: 1 } }
+    let mine = w
+    assert (try catalog.prepare(s, mut mine)).is_ok()
+    hands = .Some(Hands { reader: desk.Reader.new(), flusher: desk.Flusher.new(), writer: desk.Writer.new(d, mine), sweeper: desk.Sweeper.new(s, store.Cleaner.new()) })
+    House { store: move s, desk: move d, numbers: run.RowNumbers.new(), seed: 1 }
+}
+
+priv fn help(h: House, b: Rings, mut x: Hands, which: u64) -> bool needs { std.sys.Fs } {
+    let turn = match which {
+        0 => h.desk.read_turn(h.store, b, mut x.reader, false)
+        1 => h.desk.flush_turn(h.store, b, mut x.flusher, false)
+        2 => h.desk.write_turn(h.store, b, mut x.writer, false)
+        _ => h.desk.sweep_turn(h.store, b, mut x.sweeper, false)
+    }
+    turn is .Did
+}
+
+priv const ROWS: u64 = 300
+priv const EACH: u64 = 100
+
+/// One of them, and what it's about to say.
+priv struct Guest {
+    talk: Talk
+    queue: Vec<str>
+    is_asleep: bool
+    is_gone: bool
+    /// What its last statement gave: its rows, or the error's code.
+    rows: Vec<Vec<types.Value>>
+    code: str
+    done: u64
+    failed: u64
+}
+
+priv fn Guest.new(i: u64) -> Guest fails { expr.Error } {
+    let who = catalog.Session.new("me", "app", types.Env.new(0, types.Zone.utc()))
+    Guest { talk: Talk.new(desk.Who { at: 0, id: i }, who, 8 << 20)?, queue: [], is_asleep: false, is_gone: false, rows: [], code: "", done: 0, failed: 0 }
+}
+
+priv fn Guest.say(mut g: Guest, mut plans: run.Plans, text: str) {
+    g.rows.clear()
+    g.code = ""
+    if g.talk.ask(mut plans, text, []) > 0 { g.talk.begin(0, 0, std.u64.MAX) }
+}
+
+priv fn Guest.step(mut g: Guest, h: House, b: Rings, mut w: store.Worker, mut out: run.Batch) {
+    out.clear()
+    let got = g.talk.step(h, b, mut w, mut out)
+    for i in 0..out.rows { g.rows.push(out.row(i).to_vec()) }
+    match got {
+        .Rows => ()
+        .Wait => g.is_asleep = true
+        .Done { .. } => g.done += 1
+        .Failed { error } => {
+            g.code = error.code.clone()
+            g.failed += 1
+        }
+    }
+}
+
+/// Money moves from one row to another, or is counted, or both in one transaction.
+priv fn plan_visit(mut r: std.rand.Rng) -> Vec<str> {
+    let (from, to, sum) = (r.below(ROWS), r.below(ROWS), 1 + r.below(9))
+    let out: Vec<str> = []
+    let kind = r.below(8)
+    if kind == 0 { return ["select sum(b), count(*) from t"] }
+    if kind == 1 { return ["update t set b = b where a = ${from}", "selec", "select 1/0", "select a from t where a = ${to}"] }
+    out.push(if r.below(3) == 0 { "begin isolation level repeatable read" } else { "begin" })
+    if r.below(4) == 0 { out.push("select sum(b), count(*) from t") }
+    out.push("update t set b = b - ${sum} where a = ${from}")
+    out.push("update t set b = b + ${sum} where a = ${to}")
+    if r.below(4) == 0 { out.push("select sum(b), count(*) from t") }
+    out.push(if r.below(5) == 0 { "rollback" } else { "commit" })
+    out
+}
+
+priv fn check_sum(g: Guest, seed: u64) needs { std.test.Asserts } {
+    if g.rows.len() != 1 || g.rows[0].len() != 2 { return }
+    if g.rows[0][0] is .Int8(sum) && g.rows[0][1] is .Int8(count) { std.test.assert_eq("seed $seed: $sum in $count", sum == (ROWS * EACH).to_i64() && count == ROWS.to_i64(), true) }
+}
+
+priv fn wake(b: Rings, mut all: Vec<Guest>) {
+    for i in b.rung.with({ mut x => std.mem.take(mut x) }) { all[i].is_asleep = false }
+}
+
+/// Goes on until `all` have nothing left to do.
+priv fn mingle(h: House, b: Rings, mut hands: Hands, mut all: Vec<Guest>, seed: u64, visits: u64) needs { std.sys.Fs, std.test.Asserts } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let w = store.Worker.new(h.store.page_size(), 4)
+    let plans = run.Plans.new(4, seed)
+    let out = run.Batch.new()
+    let left = visits
+    let idle = 0u64
+    loop {
+        wake(b, mut all)
+        let ready: Vec<u64> = []
+        for i in 0..all.len() { if !all[i].is_gone && !all[i].is_asleep && (all[i].talk.is_busy() || all[i].queue.len() > 0 || left > 0) { ready.push(i) } }
+        let helped = if r.below(3) == 0 || ready.is_empty() { help(h, b, mut hands, r.below(4)) } else { false }
+        if ready.is_empty() {
+            let is_over = left == 0
+            for g in all { if g.is_asleep { is_over = false } }
+            if is_over { return }
+            if helped { idle = 0 } else { idle += 1 }
+            // Once a second, a server lets go of what nobody asks about.
+            if idle == 100 { let _ = h.desk.tick(h.store) }
+            std.test.assert_eq("seed $seed: everyone sleeps, and nobody will wake them", idle < 400, true)
+            continue
+        }
+        idle = 0
+        let i = ready[r.below(ready.len())]
+        if all[i].talk.is_busy() {
+            // Someone presses Ctrl-C, or pulls the plug.
+            if all.len() > 1 && r.below(200) == 0 { let _ = all[i].talk.cancel(h, refused("57014", "canceling statement due to user request")) }
+            all[i].step(h, b, mut w, mut out)
+            if all[i].talk.is_busy() { continue }
+            // Without its BEGIN, half of what it still wants to say would count.
+            if all[i].code.is_empty() { check_sum(all[i], seed) } else if !all[i].is_gone && all.len() > 1 { all[i].queue = ["rollback"] }
+            continue
+        }
+        if all[i].queue.is_empty() {
+            left -= 1
+            let visit = plan_visit(mut r)
+            visit.reverse()
+            all[i].queue = visit
+        }
+        if (try all[i].queue.pop()) is .Ok(text) { all[i].say(mut plans, text) }
+        // Someone who sleeps may be cancelled too, and then can go on at once.
+        let j = r.below(all.len())
+        if all[j].is_asleep && r.below(30) == 0 && all[j].talk.cancel(h, refused("57014", "canceling statement due to user request")) { all[j].is_asleep = false }
+        if all[j].is_asleep && r.below(60) == 0 {
+            all[j].talk.leave(h)
+            all[j].is_asleep = false
+            all[j].queue.clear()
+        }
+    }
+}
+
+priv fn live(h: House, b: Rings, mut hands: Hands, seed: u64) needs { std.sys.Fs, std.test.Asserts } fails { expr.Error } {
+    let all: Vec<Guest> = []
+    for i in 0u64..7 { all.push(Guest.new(i)?) }
+    let one: Vec<Guest> = [Guest.new(0)?]
+    one[0].queue = ["insert into t select a + 100, b, c from t where a < 100", "insert into t select a + 200, b, c from t where a < 100"]
+    for n in [64u64, 32, 16, 8, 4, 2, 1] { one[0].queue.push("insert into t select a + $n, b, c from t where a + $n < 100") }
+    one[0].queue.push("insert into t values (0, ${EACH}, '${std.text.repeat("long ", 100)}')")
+    one[0].queue.push("create table t (a int primary key, b int, c text)")
+    mingle(h, b, mut hands, mut one, seed, 0)
+    std.test.assert_eq("filled", one[0].failed, 0)
+    mingle(h, b, mut hands, mut all, seed, 150)
+    let (done, failed) = (0u64, 0u64)
+    for i in 0..all.len() {
+        done += all[i].done
+        failed += all[i].failed
+        all[i].queue.clear()
+        all[i].talk.leave(h)
+    }
+    mingle(h, b, mut hands, mut all, seed + 1, 0)
+    assert done > 100 && failed > 5
+    // Nobody holds the table, a row or a snapshot any more.
+    one[0].queue = ["drop table t", "select sum(b), count(*) from t"]
+    mingle(h, b, mut hands, mut one, seed, 0)
+    std.test.assert_eq("dropped", one[0].code, "")
+}
+
+test "sessions on one thread wait without holding up others, and nobody sleeps for ever" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let found: Option<Hands> = .None
+        let h = small_house(mut found)?
+        let b = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
+        let how = Result<(), expr.Error>.Ok(())
+        let writer: Option<desk.Writer> = .None
+        if std.mem.take(mut found) is .Some(x) {
+            let hands = x
+            how = try live(h, b, mut hands, seed)
+            let Hands { writer: w, reader: _, flusher: _, sweeper: _ } = hands
+            writer = .Some(w)
+        }
+        let is_open = writer.is_some()
+        h.close(writer)
+        let Rings { rung } = move b
+        let _ = std.sync.Mutex.into_inner(move rung)
+        assert is_open && how.is_ok()
+    }
+}
