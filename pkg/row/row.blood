@@ -1,0 +1,343 @@
+/// How a row's values are stored. No bytes, however damaged, can cause a trap.
+///
+///   u8   flags: 1 changed, 2 has a past, 4 deleted, 8 has values elsewhere, 16 has nulls, 32 has key rests,
+///        and in the top two bits how wide the ends are: 1, 2 or 4 bytes
+///   if changed: u64 transaction; if it has a past: u64 history file, u32 offset
+///   number of columns: one byte below 128, else two, highest first, with the top bit set
+///   if some are elsewhere: u16 how many, then u16 column, u64 length, u64 first page for each
+///   if there are nulls: one bit per column
+///   if there are key rests: u8 length of them all, then u8 which key column, u8 length, rest for each
+///   the fixed-size values; where each varying value ends, counted from the first; the varying values
+///
+/// Nulls and key columns take no room among the values, and a value elsewhere is an empty varying one.
+/// The columns are the table's first ones: a row written before `ADD COLUMN` has fewer.
+///
+/// Measured with 3, 10 and 50 columns. An end for every column is as fast, but the row is 7 to 13% bigger.
+/// Walking over lengths is up to 5 times slower. Keeping room for nulls saves 4 to 6 ns a lookup in rows that
+/// have some, but then a wide row of nulls no longer fits its page.
+namespace row
+
+/// A value kept outside its row: its stored length and its first page.
+@derive(Copy, Eq, Show)
+pub struct Outside { pub len: u64, pub page: u64 }
+
+/// What a row holds for one column.
+@derive(Copy)
+pub enum Field {
+    Null
+    /// The row is older than the column, so it has the default the column was added with.
+    Missing
+    /// The value is in the row's key; `rest` is for `Value.with_key_rest`. A null shows only in the key.
+    InKey { rest: [u8] }
+    /// For `Value.from_stored`.
+    Here { bytes: [u8] }
+    Elsewhere { at: Outside }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    BadHeader
+    /// The row's parts don't add up to its length.
+    BadLength { len: u64 }
+    /// More columns than the table has, or too few for its key.
+    BadCount { count: u64 }
+    BadNulls
+    BadRests
+    BadOutside { column: u64 }
+    BadEnd { column: u64 }
+    BadValue { column: u64 }
+    /// Asked for a column the table doesn't have.
+    NoColumn { column: u64 }
+}
+
+pub fn Fault.code(_f: Fault) -> str { "XX001" }
+
+/// What a value elsewhere takes in the row.
+priv const REF: u64 = 18
+priv const HAS_OUTSIDE: u8 = 8
+priv const HAS_NULLS: u8 = 16
+priv const HAS_RESTS: u8 = 32
+priv const WIDTH_SHIFT: u8 = 6
+priv const LONG_COUNT: u64 = 128
+
+/// The part that can be read without a layout.
+@derive(Copy)
+priv struct Front { count: u64, refs_at: u64, refs: u64, end: u64 }
+
+@inline(always)
+priv fn read_front(b: [u8]) -> Front fails { Fault } {
+    let at = change_end(b)?
+    let count = b[at].to_u64()
+    at += 1
+    if count >= LONG_COUNT {
+        if at >= b.len() { fail .BadHeader }
+        count = ((count - LONG_COUNT) << 8) | b[at].to_u64()
+        at += 1
+        if count < LONG_COUNT || count > MAX_COLUMNS { fail .BadCount { count } }
+    }
+    if b[0] & HAS_OUTSIDE == 0 { return Front { count, refs_at: at, refs: 0, end: at } }
+    if b.len() - at < 2 { fail .BadHeader }
+    let refs = std.bytes.load_u16_le(b, at).to_u64()
+    at += 2
+    if refs == 0 || refs * REF > b.len() - at { fail .BadHeader }
+    Front { count, refs_at: at, refs, end: at + refs * REF }
+}
+
+@inline(always)
+priv fn ref_column(b: [u8], refs_at: u64, k: u64) -> u64 { std.bytes.load_u16_le(b, refs_at + k * REF).to_u64() }
+
+@inline(always)
+priv fn ref_at(b: [u8], refs_at: u64, k: u64) -> Outside {
+    let at = refs_at + k * REF
+    Outside { len: std.bytes.load_u64_le(b, at + 2), page: std.bytes.load_u64_le(b, at + 10) }
+}
+
+/// The values a row keeps elsewhere, by column. Needs no layout, so a row can be cleaned up after its table is gone.
+pub fn outside_of(body: [u8]) -> Vec<(u64, Outside)> fails { Fault } {
+    let f = read_front(body)?
+    let out: Vec<(u64, Outside)> = Vec.new()
+    let next: u64 = 0
+    for k in 0..f.refs {
+        let column = ref_column(body, f.refs_at, k)
+        if column < next || column >= f.count { fail .BadOutside { column } }
+        next = column + 1
+        out.push((column, ref_at(body, f.refs_at, k)))
+    }
+    out
+}
+
+/// A row open for reading.
+pub struct Row {
+    priv b: [u8]
+    priv l: view Layout
+    priv count: u64
+    /// Where the references start, and how many there are.
+    priv refs_at: u64
+    priv refs: u64
+    /// Where the bits for nulls start, or 0 without them.
+    priv nulls_at: u64
+    /// Where the key rests start, and their length.
+    priv rests_at: u64
+    priv rests: u64
+    /// Where the fixed-size values, the ends and the varying values start.
+    priv fixed_at: u64
+    priv ends_at: u64
+    priv data_at: u64
+    priv width: u64
+}
+
+@inline(always)
+pub fn Row.open(l: Layout, body: [u8]) -> Row fails { Fault } {
+    let f = read_front(body)?
+    if f.count >= l.befores.len() || f.count < l.least { fail .BadCount { count: f.count } }
+    let all = l.befores[f.count]
+    let flags = body[0]
+    let r = Row {
+        b: body, l, count: f.count, refs_at: f.refs_at, refs: f.refs, nulls_at: 0, rests_at: 0, rests: 0
+        fixed_at: f.end, ends_at: 0, data_at: 0, width: 1
+    }
+    if f.refs != 0 { r.check_refs()? }
+    if flags & HAS_NULLS != 0 {
+        let len = (f.count + 7) / 8
+        if len == 0 { fail .BadNulls }
+        if len > body.len() - f.end { fail .BadLength { len: body.len() } }
+        if f.count % 8 != 0 && body[f.end + len - 1] >> (f.count % 8).to_u8() != 0 { fail .BadNulls }
+        r.nulls_at = f.end
+        r.fixed_at = f.end + len
+        all = minus(all, r.nulls_before(f.count))
+    }
+    if flags & HAS_RESTS != 0 {
+        if r.fixed_at >= body.len() { fail .BadLength { len: body.len() } }
+        r.rests = body[r.fixed_at].to_u64()
+        r.rests_at = r.fixed_at + 1
+        if r.rests == 0 { fail .BadRests }
+        r.fixed_at = r.rests_at + r.rests
+        if r.fixed_at > body.len() { fail .BadLength { len: body.len() } }
+        r.check_rests()?
+    }
+    let wide = flags >> WIDTH_SHIFT
+    if wide > 2 || (wide > 0 && all.varying == 0) { fail .BadHeader }
+    r.width = 1u64 << wide
+    r.ends_at = r.fixed_at + all.fixed
+    r.data_at = r.ends_at + all.varying * r.width
+    if r.data_at > body.len() { fail .BadLength { len: body.len() } }
+    let total = r.end(all.varying)
+    if r.data_at + total != body.len() || width_of(total) != wide { fail .BadLength { len: body.len() } }
+    r
+}
+
+/// A reference in the wrong place would make its column look empty.
+priv fn Row.check_refs(r: Row) fails { Fault } {
+    let next: u64 = 0
+    for k in 0..r.refs {
+        let column = ref_column(r.b, r.refs_at, k)
+        if column < next || column >= r.count || !(r.l.slots[column].kind is .Varying) { fail .BadOutside { column } }
+        next = column + 1
+    }
+}
+
+priv fn Row.check_rests(r: Row) fails { Fault } {
+    let at = r.rests_at
+    let stop = r.rests_at + r.rests
+    let next: u64 = 0
+    while at < stop {
+        if stop - at < 3 { fail .BadRests }
+        let key = r.b[at].to_u64()
+        let len = r.b[at + 1].to_u64()
+        if key < next || key >= r.l.keys || len == 0 || len > stop - at - 2 { fail .BadRests }
+        next = key + 1
+        at += 2 + len
+    }
+}
+
+@inline(always)
+priv fn width_of(total: u64) -> u8 { if total < 0x100 { 0 } else if total < 0x1_0000 { 1 } else { 2 } }
+
+/// How many columns the row has. The table's later ones are missing.
+pub fn Row.count(r: Row) -> u64 { r.count }
+
+/// Where the first `n` varying values end. The ends are known to be inside the row.
+@inline(always)
+priv fn Row.end(r: Row, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let at = r.ends_at + (n - 1) * r.width
+    match r.width {
+        1 => r.b[at].to_u64()
+        2 => std.bytes.load_u16_le(r.b, at).to_u64()
+        _ => std.bytes.load_u32_le(r.b, at).to_u64()
+    }
+}
+
+/// The null bits of 64 columns. Past the row's last column they're something else's.
+@inline(always)
+priv fn Row.null_word(r: Row, k: u64) -> u64 {
+    let from = r.nulls_at + k * 8
+    if from + 8 <= r.b.len() { return std.bytes.load_u64_le(r.b, from) }
+    let w: u64 = 0
+    for i in from..r.b.len() { w = w | (r.b[i].to_u64() << (8 * (i - from))) }
+    w
+}
+
+/// What the nulls among the first `n` columns would have taken.
+@inline(always)
+priv fn Row.nulls_before(r: Row, n: u64) -> Place {
+    let sum = Place { fixed: 0, varying: 0 }
+    for k in 0..n / 64 { sum = plus(sum, taken(r.l.masks[k], r.null_word(k))) }
+    if n % 64 != 0 { sum = plus(sum, taken(r.l.masks[n / 64], r.null_word(n / 64) & ((1u64 << (n % 64)) - 1))) }
+    sum
+}
+
+@inline(always)
+priv fn Row.is_null(r: Row, i: u64) -> bool { r.nulls_at != 0 && (r.b[r.nulls_at + i / 8] >> (i % 8).to_u8()) & 1 != 0 }
+
+/// What the columns set in `nulls` would have taken.
+@inline(always)
+@overflow(wrap)
+priv fn taken(m: Mask, nulls: u64) -> Place {
+    let fixed: u64 = 0
+    for class in 0u64..5 { fixed += (nulls & m.sizes[class]).popcount() << class }
+    Place { fixed, varying: (nulls & m.varying).popcount() }
+}
+
+@inline(always)
+priv fn minus(p: Place, q: Place) -> Place { Place { fixed: p.fixed - q.fixed, varying: p.varying - q.varying } }
+
+@inline(always)
+priv fn plus(p: Place, q: Place) -> Place { Place { fixed: p.fixed + q.fixed, varying: p.varying + q.varying } }
+
+/// Finds one column without reading the ones before it.
+@inline(always)
+pub fn Row.field(r: Row, column: u64) -> Field fails { Fault } {
+    if column >= r.l.slots.len() { fail .NoColumn { column } }
+    if column >= r.count { return .Missing }
+    let at = r.l.befores[column]
+    if r.nulls_at != 0 { at = minus(at, r.nulls_before(column)) }
+    r.read(column, at)?
+}
+
+/// Every column of the table, missing ones too.
+pub fn Row.fields(r: Row) -> Vec<Field> fails { Fault } {
+    let out: Vec<Field> = Vec.with_capacity(r.l.slots.len())
+    let at = Place { fixed: 0, varying: 0 }
+    for i in 0..r.count {
+        out.push(r.read(i, at)?)
+        if !r.is_null(i) {
+            match r.l.slots[i].kind {
+                .Key => {}
+                .Fixed => at.fixed += r.l.slots[i].size
+                .Varying => at.varying += 1
+            }
+        }
+    }
+    for _ in r.count..r.l.slots.len() { out.push(.Missing) }
+    out
+}
+
+@inline(always)
+priv fn Row.read(r: Row, column: u64, at: Place) -> Field fails { Fault } {
+    let s = r.l.slots[column]
+    let null = r.is_null(column)
+    match s.kind {
+        .Key => {
+            if null { fail .BadNulls }
+            .InKey(r.rest(s.keys))
+        }
+        .Fixed => {
+            if null { return .Null }
+            let from = r.fixed_at + at.fixed
+            .Here(r.b[from..from + s.size])
+        }
+        .Varying => {
+            let elsewhere: Option<Outside> = if r.refs == 0 { .None } else { r.find_ref(column) }
+            if null {
+                if elsewhere.is_some() { fail .BadOutside { column } }
+                return .Null
+            }
+            let from = r.data_at + r.end(at.varying)
+            let to = r.data_at + r.end(at.varying + 1)
+            if from > to || to > r.b.len() { fail .BadEnd { column } }
+            let .Some(o) = elsewhere else { return .Here(r.b[from..to]) }
+            if from != to { fail .BadOutside { column } }
+            .Elsewhere(o)
+        }
+    }
+}
+
+priv fn Row.find_ref(r: Row, column: u64) -> Option<Outside> {
+    let lo: u64 = 0
+    let hi = r.refs
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ref_column(r.b, r.refs_at, mid) < column { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < r.refs && ref_column(r.b, r.refs_at, lo) == column { .Some(ref_at(r.b, r.refs_at, lo)) } else { .None }
+}
+
+/// What the row's `key`-th key column keeps of its value. Most keep nothing.
+@inline(always)
+priv fn Row.rest(r: Row, key: u64) -> [u8] {
+    let at = r.rests_at
+    let stop = r.rests_at + r.rests
+    while at < stop {
+        let end = at + 2 + r.b[at + 1].to_u64()
+        if r.b[at] == key { return r.b[at + 2..end] }
+        at = end
+    }
+    r.b[..0]
+}
+
+/// Checks everything that can be checked without the row's key.
+pub fn check(l: Layout, body: [u8]) fails { Fault } {
+    let r = Row.open(l, body)?
+    if r.nulls_at != 0 {
+        let any = false
+        for i in 0..r.count { any = any || r.is_null(i) }
+        if !any { fail .BadNulls }
+    }
+    let fields = r.fields()?
+    for i in 0..r.count {
+        if fields[i] is .Here(bytes) {
+            let _ = try { types.Value.from_stored(l.slots[i].of, bytes)? } catch { _ => fail .BadValue { column: i } }
+        }
+    }
+}
