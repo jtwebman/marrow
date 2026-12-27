@@ -177,3 +177,142 @@ priv fn OpenStore.store_only(move o: OpenStore) -> Store {
     let writer: Option<PageWriter> = .None
     o.take(mut writer)
 }
+
+// ---- threads and a power cut ----
+
+/// What one client did: change `n` set key `keys[n]` to `versions[n]`, or took it out if that's 0.
+priv struct Deeds { keys: Vec<u64>, versions: Vec<u64>, safe: u64 }
+
+priv const CUT_KEYS: u64 = 300
+priv const CUT_CLIENTS: u64 = 3
+
+priv fn cut_key(client: u64, i: u64) -> Vec<u8> { shared_key(i * CUT_CLIENTS + client) }
+
+/// Without the writer thread, memory would never get free again.
+priv fn wait_for_writer(s: Store, stop: Stop, writing: std.sync.Atomic<u64>, mut waits: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    if writing.load(.Acquire) == 0 { fail stop }
+    wait_out(s, stop, mut waits)?
+}
+
+/// Works until the power goes. Every client has its own keys, side by side with the others'.
+priv fn cut_client(s: Store, t: Tree, seed: u64, me: u64, writing: std.sync.Atomic<u64>, mut d: Deeds) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(seed ^ (me << 40)))
+    let w = Worker.new(s.page_size(), 6)
+    let there: Vec<u64> = Vec.filled<u64>(CUT_KEYS, 0)
+    let waits: u64 = 0
+    let fast = seed % 2 == 1
+    for step in 1u64..=100_000 {
+        let i = r.below(CUT_KEYS)
+        let key = cut_key(me, i)
+        let version = if there[i] > 0 && r.below(100) < (if step / 400 % 2 == 0 { 30 } else { 80 }) { 0 } else { step }
+        // Noted first: the change may reach the disk even if we never hear that it did.
+        d.keys.push(i)
+        d.versions.push(version)
+        if version == 0 {
+            loop { match try s.remove(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+            if step % 4 == 0 { loop { match try s.tidy(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } } }
+        } else if there[i] == 0 {
+            loop { match try s.insert(mut w, t, key, .Here(shared_value(i, version))) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+        } else {
+            loop { match try s.replace(mut w, t, key, .Here(shared_value(i, version))) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+        }
+        there[i] = version
+        // Fills the log fast, so its regions are let go and used again.
+        if fast && step % 3 == 0 {
+            let bytes = value_bytes(step, 20_000)
+            let v = loop { match try s.begin_value(bytes.len()) { .Ok(v) => break v, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+            let o = loop { match try s.save(t, mut v, bytes) { .Ok(o) => break o, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+            let f = o.freeing()
+            loop { match try s.free(mut f) { .Ok(_) => break, .Err(stop) => wait_for_writer(s, stop, writing, mut waits)? } }
+        }
+        if r.below(25) == 0 {
+            s.flush()?
+            d.safe = step
+        }
+    }
+}
+
+/// Whether what's there is this client's rows after some change at or past the last one it was told is safe.
+priv fn deeds_hold(d: Deeds, found: Map<Vec<u8>, Vec<u8>>, me: u64) -> bool {
+    let now: Vec<u64> = Vec.filled<u64>(CUT_KEYS, 0)
+    let seen: Vec<u64> = []
+    for i in 0..CUT_KEYS { seen.push(if found.lookup(cut_key(me, i)) is .Some(v) { std.bytes.load_u64_le(v, 8) } else { 0 }) }
+    let differ: u64 = 0
+    for v in seen { if v != 0 { differ += 1 } }
+    if d.safe == 0 && differ == 0 { return true }
+    for n in 0..d.keys.len() {
+        let i = d.keys[n]
+        let was = now[i] == seen[i]
+        now[i] = d.versions[n]
+        let is = now[i] == seen[i]
+        if was && !is { differ += 1 } else if !was && is { differ -= 1 }
+        if differ == 0 && n + 1 >= d.safe { return true }
+    }
+    false
+}
+
+priv fn cut_while_working(seed: u64, at: u64) needs { std.sys.Fs, std.tasks.Tasks, faultdisk.Control } fails { Error, Stop } {
+    let t = first_tree(4096)?
+    faultdisk.Control.arm(if seed % 4 == 3 { .Kill } else { .CutBefore }, at, seed)
+    let worked: Option<Vec<Deeds>> = try work_until_cut(t, seed)
+    // Without any, the power went while it was still opening.
+    let deeds = worked ?? []
+    while deeds.len() < CUT_CLIENTS { deeds.push(Deeds { keys: [], versions: [], safe: 0 }) }
+    if seed % 4 == 3 { faultdisk.Control.kill() } else { faultdisk.Control.power_off(seed) }
+    faultdisk.Control.disarm()
+
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 9)?
+    defer s.close()
+    let rows = all_pairs(s, mut Worker.new(4096, 4), mut pw, t, .Up)?
+    let found = Map.new<Vec<u8>, Vec<u8>>()
+    for row in rows { found.insert(row.key.clone(), row.value.clone()) }
+    for me in 0..CUT_CLIENTS { assert deeds_hold(deeds[me], found, me) }
+    let pages = audit_rows(s, mut pw, t, rows)?.pages.len()
+    // Each client may have been halfway through a big value.
+    assert s.pages() >= pages && s.pages() <= pages + (if seed % 2 == 1 { CUT_CLIENTS * 6 } else { 0 })
+}
+
+priv fn work_until_cut(t: Tree, seed: u64) -> Vec<Deeds> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+    defer s.close()
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let working = std.sync.Atomic.new<u64>(CUT_CLIENTS)
+    let writing = std.sync.Atomic.new<u64>(1)
+    let jobs: Vec<u64> = [CUT_CLIENTS]
+    for job in 0..CUT_CLIENTS { jobs.push(job) }
+    let done = std.tasks.par_map_dynamic(jobs, 1, { job =>
+        let d = Deeds { keys: [], versions: [], safe: 0 }
+        if job == CUT_CLIENTS {
+            if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                let mine = given
+                let _ = try busy_writer(s, mut mine, working)
+                writing.store(0, .Release)
+            }
+        } else {
+            let stopped: Option<()> = try cut_client(s, t, seed, job, writing, mut d)
+            assert stopped.is_none()
+            let _ = working.fetch_sub(1, .AcqRel)
+        }
+        d
+    })
+    let _ = std.sync.Mutex.into_inner(move hand_over)
+    let out: Vec<Deeds> = []
+    for n in 1..done.len() { out.push(done[n].clone()) }
+    out
+}
+
+/// One checkpoint after another, so that most changes happen during one.
+priv fn busy_writer(s: Store, mut pw: PageWriter, working: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { Error } {
+    while working.load(.Acquire) > 0 {
+        match try s.checkpoint(mut pw) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+        match try s.write_some(mut pw, 20) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+    }
+}
+
+test "the power goes out while threads change a tree and checkpoints run, and every safe change is there" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..6 {
+        let kind = r.next()
+        provide { faultdisk.Disk, std.sys.SimFs, std.tasks.PoolTasks } { cut_while_working(kind, 1 + r.below(if kind % 2 == 1 { 9000 } else { 3000 }))? }
+    }
+}
