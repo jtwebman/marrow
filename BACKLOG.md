@@ -4,11 +4,8 @@ What's done and what's next. How to work through it: `AGENTS.md`. Why we're doin
 Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
 
 ## Current state (2026-12-27)
-- The workspace builds and tests on Windows and Linux. The speed ceiling is measured and the threading design is chosen (`docs/speed.md`, `plan.md`).
-- The storage design is written (`docs/storage.md`).
-- The design is proved at small sizes by three models, and the crash harness is ready.
-- The database file, free space and page cache work.
-- In progress: S2-5a, with S3-1a and S3-2 side by side.
+- Works: storage with crash safety, transactions with history, backups, basic SQL on one table at a time, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux and a Mac.
+- In progress: S4-2 (prepared queries), with S3-4d (rows that don't fit in memory) and S2-8b (disk reserve) side by side.
 
 ## Questions for the user
 None right now.
