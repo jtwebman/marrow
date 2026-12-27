@@ -11,6 +11,8 @@ pub enum Error {
     Io { doing: str, error: std.sys.IoError }
     /// An earlier write or flush failed, so nothing more may be written until the database is reopened.
     WritesStopped
+    /// No memory was free for a page this needed, or another thread was reading it. Nothing is lost: try again.
+    Busy
 }
 
 @derive(Copy)
@@ -20,14 +22,22 @@ pub struct NewFile {
     pub database: u64
 }
 
-/// An open, locked `app.db`.
+/// An open, locked `app.db`. Any thread may read from it.
 pub linear struct DbFile {
     priv fd: std.os.Fd
+    pub page_size: u64
+    pub database: u64
+}
+
+/// The right to write to a `DbFile`. There's one per open file, and only the writer thread holds it.
+pub struct Writer {
     priv header: Header
     priv next_copy: u64
     priv room: u64
     priv stopped: bool
 }
+
+pub linear struct Opened { pub file: DbFile, pub writer: Writer }
 
 priv const GROW_STEP: u64 = 1048576
 
@@ -52,7 +62,7 @@ priv fn sync_folder_of(path: str) needs { std.sys.Fs } fails { Error } {
 
 /// Makes a new database. It's built beside `path` and renamed into place once it's safely on disk, so a crash
 /// leaves a whole database or none.
-pub fn create_file(path: str, options: NewFile) -> DbFile needs { std.sys.Fs } fails { Error }
+pub fn create_file(path: str, options: NewFile) -> Opened needs { std.sys.Fs } fails { Error }
     requires is_page_size(options.page_size)
 {
     if io("look for the database", try std.sys.Fs.exists(path))? { fail .AlreadyExists }
@@ -68,7 +78,7 @@ pub fn create_file(path: str, options: NewFile) -> DbFile needs { std.sys.Fs } f
 
     let header = Header {
         page_size: options.page_size, database: options.database, write: 2, checkpoint: 0, epoch: 0, replay_from: 0
-        slots: 0, next_txn: 1, next_history: 1, map_levels: 0, map: .None, slot_bits: .None, page_bits: .None, txns: .None
+        slots: 0, pages: 0, next_txn: 1, next_history: 1, map_levels: 0, map: .None, slot_bits: .None, page_bits: .None, txns: .None
     }
     io("clear the new file", try std.sys.Fs.truncate(fd, 0))?
     let zeros: Vec<u8> = Vec.zeroed_u8(SLOTS_AT)
@@ -79,11 +89,11 @@ pub fn create_file(path: str, options: NewFile) -> DbFile needs { std.sys.Fs } f
     io("flush the new file", try std.sys.Fs.sync(fd, .Stable))?
     io("name the new file", try std.sys.Fs.rename(building, path))?
     sync_folder_of(path)?
-    DbFile { fd: move fd, header, next_copy: 0, room: 0, stopped: false }
+    opened(move fd, header, 0, 0)
 }
 
 /// Opens and locks a database, and makes sure both header copies are on disk before anything can be reused.
-pub fn open_file(path: str) -> DbFile needs { std.sys.Fs } fails { Error } {
+pub fn open_file(path: str) -> Opened needs { std.sys.Fs } fails { Error } {
     let fd = io("open the database", try std.sys.Fs.open(path, .ReadWrite))?
     errdefer std.sys.close_quiet(move fd)
     lock_file(fd)?
@@ -102,7 +112,12 @@ pub fn open_file(path: str) -> DbFile needs { std.sys.Fs } fails { Error } {
     let room = if size > SLOTS_AT { (size - SLOTS_AT) / header.page_size } else { 0 }
     if room < header.slots { fail .HeaderDamaged }
     write_copies(fd, mut header, chosen.rewrite_first)?
-    DbFile { fd: move fd, header, next_copy: chosen.rewrite_first, room, stopped: false }
+    opened(move fd, header, chosen.rewrite_first, room)
+}
+
+priv fn opened(move fd: std.os.Fd, move header: Header, next_copy: u64, room: u64) -> Opened {
+    let file = DbFile { fd: move fd, page_size: header.page_size, database: header.database }
+    Opened { file: move file, writer: Writer { header, next_copy, room, stopped: false } }
 }
 
 priv fn write_copies(fd: std.os.Fd, mut header: Header, first: u64) needs { std.sys.Fs } fails { Error } {
@@ -113,25 +128,26 @@ priv fn write_copies(fd: std.os.Fd, mut header: Header, first: u64) needs { std.
     }
 }
 
-pub fn DbFile.header(f: DbFile) -> Header { f.header.clone() }
+pub fn Writer.header(w: Writer) -> Header { w.header.clone() }
 
 /// How many slots the file has room for.
-pub fn DbFile.room(f: DbFile) -> u64 { f.room }
+pub fn Writer.is_stopped(w: Writer) -> bool { w.stopped }
+pub fn Writer.room(w: Writer) -> u64 { w.room }
 
-priv fn DbFile.slot_at(f: DbFile, slot: u64) -> u64 { SLOTS_AT + slot * f.header.page_size }
+priv fn DbFile.slot_at(f: DbFile, slot: u64) -> u64 { SLOTS_AT + slot * f.page_size }
 
 /// Keeps the result of a write or flush, and stops all later ones if it failed.
-priv fn DbFile.wrote<T>(mut f: DbFile, doing: str, move got: Result<T, std.sys.IoError>) -> T fails { Error } {
-    if got.is_err() { f.stopped = true }
+priv fn Writer.wrote<T>(mut w: Writer, doing: str, move got: Result<T, std.sys.IoError>) -> T fails { Error } {
+    if got.is_err() { w.stopped = true }
     io(doing, move got)?
 }
 
 /// Makes room for at least `slots` slots by writing real zeros, so a full disk shows up here.
-pub fn DbFile.grow(mut f: DbFile, slots: u64) needs { std.sys.Fs } fails { Error } {
-    if slots <= f.room { return }
-    if f.stopped { fail .WritesStopped }
+pub fn Writer.grow(mut w: Writer, f: DbFile, slots: u64) needs { std.sys.Fs } fails { Error } {
+    if slots <= w.room { return }
+    if w.stopped { fail .WritesStopped }
     let end = f.slot_at(slots)
-    let at = f.slot_at(f.room)
+    let at = f.slot_at(w.room)
     let zeros: Vec<u8> = Vec.zeroed_u8(std.num.min(GROW_STEP, end - at))
     while at < end {
         let len = std.num.min(zeros.len(), end - at)
@@ -140,51 +156,56 @@ pub fn DbFile.grow(mut f: DbFile, slots: u64) needs { std.sys.Fs } fails { Error
         at += len
     }
     let flushed = try std.sys.Fs.sync(f.fd, .Stable)
-    f.wrote("flush the database", move flushed)?
-    f.room = slots
+    w.wrote("flush the database", move flushed)?
+    w.room = slots
 }
 
 /// Writes a sealed page to a slot nothing points to.
-pub fn DbFile.write_page(mut f: DbFile, slot: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error }
-    requires slot < f.room && bytes.len() == f.header.page_size
+pub fn Writer.write_page(mut w: Writer, f: DbFile, slot: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error }
+    requires slot < w.room && bytes.len() == f.page_size
 {
-    if f.stopped { fail .WritesStopped }
+    if w.stopped { fail .WritesStopped }
     let got = try std.sys.Fs.write_at(f.fd, f.slot_at(slot), bytes)
-    let _ = f.wrote("write a page", move got)?
+    let _ = w.wrote("write a page", move got)?
 }
 
 /// Reads a page into `into`, replacing what's there, and checks it against the page map's `spot`.
 pub fn DbFile.read_page(f: DbFile, page: u64, spot: Spot, mut into: std.bytes.Bytes) -> PageInfo needs { std.sys.Fs } fails { Error } {
     into.clear()
-    if spot.slot >= f.room { fail .PageDamaged { page, slot: spot.slot, fault: .WrongLength { len: 0 } } }
-    let _ = io("read a page", try std.sys.Fs.read_at(f.fd, f.slot_at(spot.slot), f.header.page_size, mut into))?
-    if into.len() != f.header.page_size { fail .PageDamaged { page, slot: spot.slot, fault: .WrongLength { len: into.len() } } }
-    match try check_page(into, page, f.header.database, spot.checksum) {
+    if spot.slot > MAX_PAGE { fail .PageDamaged { page, slot: spot.slot, fault: .WrongLength { len: 0 } } }
+    let _ = io("read a page", try std.sys.Fs.read_at(f.fd, f.slot_at(spot.slot), f.page_size, mut into))?
+    if into.len() != f.page_size { fail .PageDamaged { page, slot: spot.slot, fault: .WrongLength { len: into.len() } } }
+    match try check_page(into, page, f.database, spot.checksum) {
         .Ok(info) => info
         .Err(fault) => fail .PageDamaged { page, slot: spot.slot, fault }
     }
 }
 
-pub fn DbFile.flush(mut f: DbFile) needs { std.sys.Fs } fails { Error } {
-    if f.stopped { fail .WritesStopped }
+pub fn Writer.flush(mut w: Writer, f: DbFile) needs { std.sys.Fs } fails { Error } {
+    if w.stopped { fail .WritesStopped }
     let got = try std.sys.Fs.sync(f.fd, .Stable)
-    f.wrote("flush the database", move got)?
+    w.wrote("flush the database", move got)?
 }
 
 /// Makes `next` the database's checkpoint. Everything it points to must already be flushed (R6). Once this
 /// returns, nothing needs the old checkpoint any more (R7).
-pub fn DbFile.finish_checkpoint(mut f: DbFile, next: Header) needs { std.sys.Fs } fails { Error } {
-    if f.stopped { fail .WritesStopped }
-    let header = Header { write: f.header.write, ..next.clone() }
-    let first = f.next_copy
+pub fn Writer.finish_checkpoint(mut w: Writer, f: DbFile, next: Header) needs { std.sys.Fs } fails { Error } {
+    if w.stopped { fail .WritesStopped }
+    let header = Header { write: w.header.write, ..next.clone() }
+    let first = w.next_copy
     // Stopped unless both copies make it.
-    f.stopped = true
+    w.stopped = true
     write_copies(f.fd, mut header, first)?
-    f.header = header
-    f.stopped = false
+    w.header = header
+    w.stopped = false
 }
 
 pub fn DbFile.close(move f: DbFile) needs { std.sys.Fs } {
-    let DbFile { fd, header: _, next_copy: _, room: _, stopped: _ } = move f
+    let DbFile { fd, page_size: _, database: _ } = move f
     std.sys.close_quiet(move fd)
+}
+
+pub fn Opened.close(move o: Opened) needs { std.sys.Fs } {
+    let Opened { file, writer: _ } = move o
+    file.close()
 }

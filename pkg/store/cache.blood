@@ -1,6 +1,6 @@
 namespace store
 
-priv const NO_PAGE: u64 = std.u64.MAX
+pub const NO_PAGE: u64 = std.u64.MAX
 priv const SHARDS: u64 = 64
 
 @derive(Copy, Eq)
@@ -30,6 +30,8 @@ pub linear struct Cache {
     priv frames: Vec<Frame>
     priv table: Vec<std.sync.Mutex<Map<u64, u64>>>
     priv hand: std.sync.Atomic<u64>
+    /// The first frames take only map pages, so writing out changed pages always has room to work.
+    priv for_map: u64
     priv page_size: u64
 }
 
@@ -54,7 +56,7 @@ priv const FRAME_EXTRA: u64 = 256
 /// How many frames fit in `budget` bytes.
 pub fn frames_for(budget: u64, page_size: u64) -> u64 { budget / (page_size + FRAME_EXTRA) }
 
-pub fn Cache.new(frames: u64, page_size: u64) -> Cache requires frames > 0 && is_page_size(page_size) {
+pub fn Cache.new(frames: u64, for_map: u64, page_size: u64) -> Cache requires frames > for_map && is_page_size(page_size) {
     let all = Vec.new_linear<Frame>()
     for _ in 0..frames {
         let body = Body {
@@ -65,11 +67,11 @@ pub fn Cache.new(frames: u64, page_size: u64) -> Cache requires frames > 0 && is
     }
     let table = Vec.new_linear<std.sync.Mutex<Map<u64, u64>>>()
     for _ in 0..SHARDS { table.push_linear(std.sync.Mutex.new<Map<u64, u64>>(Map.with_capacity<u64, u64>(frames / SHARDS + 1))) }
-    Cache { frames: move all, table: move table, hand: std.sync.Atomic.new<u64>(0), page_size }
+    Cache { frames: move all, table: move table, hand: std.sync.Atomic.new<u64>(0), for_map, page_size }
 }
 
 pub fn Cache.free(move c: Cache) {
-    let Cache { frames, table, hand: _, page_size: _ } = move c
+    let Cache { frames, table, hand: _, for_map: _, page_size: _ } = move c
     std.Vec.drain_with(move frames) { move f =>
         let Frame { used: _, body } = move f
         let _ = std.sync.Mutex.into_inner(move body)
@@ -114,11 +116,13 @@ pub fn Body.will_change(mut b: Body, log_end: u64) {
 }
 
 /// Finds a frame nobody needs and empties it.
-priv fn Cache.evict(c: Cache) -> u64 {
+priv fn Cache.evict(c: Cache, page: u64) -> u64 {
     let frames: [Frame] = c.frames.view_linear()
     let table: [std.sync.Mutex<Map<u64, u64>>] = c.table.view_linear()
+    let first = if is_map_page(page) { 0 } else { c.for_map }
     for _ in 0..frames.len() * 2 {
         let i = c.hand.fetch_add(1, .Relaxed) % frames.len()
+        if i < first { continue }
         if frames[i].used.swap(0, .Relaxed) == 1 { continue }
         let got = frames[i].body.try_with { mut b =>
             if b.state is .Reading || b.changed_from.is_some() { false } else {
@@ -140,7 +144,7 @@ pub fn Cache.claim(c: Cache, page: u64) -> Claim requires page != NO_PAGE {
     let table: [std.sync.Mutex<Map<u64, u64>>] = c.table.view_linear()
     let there = c.find(page)
     if there != NO_PAGE { return if c.is_reading(there, page) { .BeingRead } else { .Here } }
-    let i = c.evict()
+    let i = c.evict(page)
     if i == NO_PAGE { return .Full }
     let won = frames[i].body.with { mut b =>
         let won = table[shard_of(page)].with { mut t =>
@@ -209,4 +213,20 @@ pub fn Cache.wrote(c: Cache, copy: Copied) {
         b.changed_from = b.changed_again
         b.changed_again = .None
     }
+}
+
+/// Writing the copy failed, so the page still counts as changed since the first time.
+pub fn Cache.not_written(c: Cache, copy: Copied) {
+    let frames: [Frame] = c.frames.view_linear()
+    frames[copy.frame].body.with { mut b =>
+        assert b.page == copy.page && b.writing
+        b.writing = false
+        b.changed_again = .None
+    }
+}
+
+/// The page a frame holds right now, or `NO_PAGE`.
+pub fn Cache.page_in(c: Cache, frame: u64) -> u64 {
+    let frames: [Frame] = c.frames.view_linear()
+    frames[frame].body.with { mut b => if b.state is .Ready { b.page } else { NO_PAGE } }
 }

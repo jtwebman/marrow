@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R20** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R21** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -46,16 +46,15 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 
 ## Checkpoint
 
-Only one runs at a time, beside normal work. Checkpoint N+1 does this:
+One writer thread does every write to `app.db`: checkpoints, and pages that must leave memory. It alone changes the page map and hands out slots; everyone else only reads the map. Only one checkpoint runs at a time, beside normal work. Checkpoint N+1 does this:
 
 1. Note the log's end as `B`. This is where replay would start.
 2. Collect the list of open write transactions and their newest history record. One whose commit record is already in the log is listed as committed, even if it isn't flushed yet; otherwise recovery would undo it.
 3. Write every page that was first changed before `B` to a free slot. The page map changes only once the write has finished. **R4. Before a page is written, the log is flushed up to the page's last change, and so is the history of every change on it whose transaction isn't finished and flushed.** History that only readers want never has to be flushed, because no reader survives a crash. **R17. A page is marked as changed before its record enters the log,** so the checkpoint can't miss one that's changing right now.
-4. Freeze the page map: from here on, a change to a map page the checkpoint hasn't saved yet first saves the old copy for it. **R5. The saved map is exactly the map at that moment,** never a mix.
-5. Write the changed map pages, the bitmaps and the transaction list to free slots.
-6. Flush the data file. **R6. Everything the new header can reach is flushed before the header is written.**
-7. Write header copy A and flush. Then write header copy B and flush. Each header write carries a number one higher than the last.
-8. **R7. Only now** may the slots that only checkpoint N used, and the log before `B`, be reused.
+4. Write the changed map pages to free slots, lowest level first, then the bitmaps and the transaction list. The writer thread writes no other pages until this is done. **R5. So the saved map is exactly the map at one moment,** never a mix. **R21. The log is flushed up to when the list of used page numbers was copied.** Otherwise the list could call a page free because of a change that a crash then loses, and the page would be handed out while still in use.
+5. Flush the data file. **R6. Everything the new header can reach is flushed before the header is written.**
+6. Write header copy A and flush. Then write header copy B and flush. Each header write carries a number one higher than the last.
+7. **R7. Only now** may the slots that only checkpoint N used, and the log before `B`, be reused.
 
 **Why both copies first:** if only A said N+1 and A were later damaged, we'd fall back to B and checkpoint N, whose slots had been reused. With both written before any reuse, whichever copy survives is safe to use. If neither is valid, we say so and stop.
 
