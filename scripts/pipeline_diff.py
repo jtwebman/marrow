@@ -226,7 +226,7 @@ def main():
             if a == b:
                 kinds.update(x[0] for x in a)
                 continue
-            why = reason(a, b)
+            why = reason(a, b, show)
             if why:
                 reasons[why] += 1
                 break
@@ -239,7 +239,7 @@ def main():
     sys.exit(1 if wrong else 0)
 
 
-def reason(a, b):
+def reason(a, b, show):
     """Why a difference is all right, if it is (docs/server.md)."""
     at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
     x, y = a[at] if at < len(a) else "", b[at] if at < len(b) else ""
@@ -247,8 +247,13 @@ def reason(a, b):
         return y[13:80]
     if x.startswith("E C55006"):
         return "a table that's dropped while a query on it is half read"
-    if y.startswith("E C34000") and x[:2] in ("n ", "I "):
-        return "a portal that a failed Bind left behind"
+    if y.startswith("E C34000") and (x[:2] in ("n ", "I ") or x.startswith("E C25P02")):
+        return "a portal that a failure left behind"
+    if x.startswith("E ") and y.startswith("E C22023 | Munsupported format code"):
+        return "which of two mistakes is told"
+    # Then stock's next statement doesn't see what this one changed, and leaves those rows alone.
+    if any(m.startswith("s ") for m in a[:at]) and any("returning" in s for s in show):
+        return "a change whose rows were only taken in part"
     # Stock works out what it can while it binds, and all rows before it sorts them. We do when they're read.
     if x.startswith("E ") and y[:2] in ("2 ", "D "):
         return "a mistake found sooner"
