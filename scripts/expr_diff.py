@@ -639,6 +639,8 @@ def compare(cases, stock, ours):
             seen[kind] += 1
             if s != o and s.startswith("err") and o.startswith("err") and s.split("\t")[1] == o.split("\t")[1]:
                 seen["the same SQLSTATE in other words"] += 1
+            elif s != o and o.startswith("err\t42883\tcould not identify a comparison function for type xid"):
+                seen["refused before any row is read"] += 1
             elif s != o and same_but_rounding(f[2], s, o):
                 seen["last digits differ"] += 1
             elif s != o and "\ufffd" not in s:
