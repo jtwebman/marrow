@@ -178,6 +178,57 @@ priv fn OpenStore.store_only(move o: OpenStore) -> Store {
     o.take(mut writer)
 }
 
+test "the list of used pages is saved only once the log is safe up to when it was copied" {
+    provide { std.sys.MemFs } {
+        let OpenStore { store: s, writer: _ } = create_store(TREE_PATH, NEW_FILE, MIN_FRAMES, 1)?
+        defer s.close()
+        for i in 0u32..3 {
+            let _ = s.create_tree(i)?
+            let (from, pages) = s.begin_checkpoint()?
+            assert from == s.wal.log.end() && s.wal.log.flushed() == from && pages.used() == i.to_u64() + 1
+        }
+    }
+}
+
+test "a checkpoint that fails lets go of no log, however much is written after it" {
+    let at: u64 = 1
+    // The last header write and its flush come after the point where the new checkpoint already counts.
+    while failed_checkpoint(at)? { at += 1 }
+    assert at > 10
+}
+
+/// Returns false if the checkpoint has fewer than `at` operations.
+priv fn failed_checkpoint(at: u64) -> bool fails { Error, Stop } {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let t = first_tree(4096)?
+        let failed = fill_after_failure(t, at)?
+        faultdisk.Control.power_off(at)
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 2)?
+        defer s.close()
+        assert count_rows(s, mut pw, t)? == 40
+        failed
+    }
+}
+
+priv fn fill_after_failure(t: Tree, at: u64) -> bool needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 2)?
+    defer s.close()
+    put_rows(s, mut pw, t, 0, 40)?
+    s.flush()?
+    faultdisk.Control.arm(.Error, at, at)
+    let failed = (try s.checkpoint(mut pw)).is_err()
+    faultdisk.Control.disarm()
+    let w = Worker.new(4096, 4)
+    // About 3 MB of log, all on pages that stay in memory.
+    for i in 0u64..3500 {
+        let stopped = try s.replace(mut w, t, crash_key(i % 40), .Here(value_bytes(i, 600)))
+        if stopped is .Err(.WritesStopped) { break }
+        if i % 500 == 0 && (try s.flush()).is_err() { break }
+    }
+    let _ = try s.flush()
+    failed
+}
+
 // ---- threads and a power cut ----
 
 /// What one client did: change `n` set key `keys[n]` to `versions[n]`, or took it out if that's 0.
@@ -314,5 +365,56 @@ test "the power goes out while threads change a tree and checkpoints run, and ev
     for _ in 0..6 {
         let kind = r.next()
         provide { faultdisk.Disk, std.sys.SimFs, std.tasks.PoolTasks } { cut_while_working(kind, 1 + r.below(if kind % 2 == 1 { 9000 } else { 3000 }))? }
+    }
+}
+
+/// Cuts the log again and again while others change pages, and checks what a checkpoint starting there would find.
+priv fn cutter(s: Store, mut pw: PageWriter, working: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } fails { Error } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let fine = true
+    while working.load(.Acquire) > 0 {
+        let from = s.wal.log.cut()
+        for at in 0..frames.len() {
+            // Changed before the cut, so the checkpoint must write it.
+            let missed = frames[at].body.with { mut b => b.lsn < from && b.changed_from is .Some(first) && first >= from }
+            if missed { fine = false }
+        }
+        match try s.write_some(mut pw, std.u64.MAX) { .Ok(_) | .Err(.Busy) => (), .Err(e) => fail e }
+    }
+    fine
+}
+
+test "a checkpoint that starts at any moment finds every page changed before it marked as changed" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NEW_FILE, 4 * MIN_FRAMES, 1)?
+        defer s.close()
+        let t = s.create_tree(7)?
+        let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+        let working = std.sync.Atomic.new<u64>(2)
+        let done = std.tasks.par_map_dynamic([2u64, 0, 1], 1, { job =>
+            if job == 2 {
+                let .Some(given) = hand_over.with({ mut o => std.mem.take(mut o) }) else { return false }
+                let mine = given
+                return (try cutter(s, mut mine, working)) is .Ok(true)
+            }
+            let got: Option<()> = try churn(s, t, seed, job)
+            let _ = working.fetch_sub(1, .AcqRel)
+            got.is_some()
+        })
+        let _ = std.sync.Mutex.into_inner(move hand_over)
+        for ok in done { assert ok }
+    }
+}
+
+priv fn churn(s: Store, t: Tree, seed: u64, me: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(seed ^ (me << 40)))
+    let w = Worker.new(s.page_size(), 8)
+    let waits: u64 = 0
+    for i in 0u64..30_000 {
+        let key = cut_key(me, r.below(1500))
+        if r.below(3) == 0 {
+            loop { match try s.remove(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } }
+            loop { match try s.tidy(mut w, t, key) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } }
+        } else { loop { match try s.insert(mut w, t, key, .Here(shared_value(i, i))) { .Ok(_) => break, .Err(stop) => wait_out(s, stop, mut waits)? } } }
     }
 }
