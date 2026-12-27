@@ -1,0 +1,120 @@
+/// Statements that clients prepare, and the portals that run them.
+namespace front
+
+struct Prepared {
+    text: str
+    /// The types that the client gave for its parameters.
+    known: Vec<Option<types.Type>>
+    said: run.Promise
+    /// Nothing for a text without a statement.
+    kind: Option<session.Kind>
+}
+
+/// A prepared statement with its parameters, ready to give rows as the client asks for them. It lasts as long as its
+/// transaction.
+struct Portal {
+    name: str
+    from: Prepared
+    params: Vec<types.Value>
+    /// What the client wants each column as. Codes that don't exist are refused with the first row.
+    formats: Vec<i16>
+    stage: Stage
+    /// Rows for later, as messages, and how far they're sent.
+    rows: std.bytes.Bytes
+    sent: u64
+    waiting: u64
+    /// What it says at the end, and before the count if it gives rows.
+    tag: str
+    /// How many savepoints there were.
+    depth: u64
+    cost: u64
+}
+
+enum Stage {
+    Ready
+    Paused { aside: run.Aside }
+    /// All there is, is in `rows`.
+    Over
+    /// So is what came before this.
+    Failed { error: expr.Error }
+}
+
+fn Prepared.cost(p: Prepared) -> u64 {
+    let bytes = 200 + p.text.len() + p.known.len() * 2 + p.said.params.len()
+    for x in p.said.outputs { bytes += 48 + x.name.len() }
+    bytes
+}
+
+fn Portal.has_rows(p: Portal) -> bool { p.from.said.gives_rows }
+
+/// It has yet to read what it saw when it was made.
+fn Portal.reads_later(p: Portal) -> bool { p.from.kind is .Some(.Reads) && p.stage is .Ready | .Paused { .. } }
+
+/// It says `tag` at the end.
+fn Portal.finish(mut p: Portal, tag: str) {
+    p.stage = .Over
+    // The count is that of the rows that were asked for last.
+    let end = tag.len()
+    if p.has_rows() { while end > 0 && tag.byte(end - 1) != 0x20 { end -= 1 } }
+    p.tag = tag[..end].clone()
+}
+
+/// Sends up to `most` of the rows that wait, unless there's much to send already.
+fn Portal.serve(mut p: Portal, most: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n: u64 = 0
+    let start = p.sent
+    let end = p.sent
+    while n < most && end < p.rows.len() && out.len() + (end - start) < server.CHUNK {
+        end += 1 + std.bytes.load_u32_be(p.rows, end + 1).to_u64()
+        n += 1
+    }
+    let rows: [u8] = p.rows
+    out.push_bytes(rows[start..end])
+    p.sent = end
+    p.waiting -= n
+    if p.sent == p.rows.len() {
+        p.rows.clear()
+        p.sent = 0
+    }
+    n
+}
+
+priv const ABORTED: str = "current transaction is aborted, commands ignored until end of transaction block"
+
+fn no_statement(name: str) -> expr.Error { session.refused("26000", if name.is_empty() { "unnamed prepared statement does not exist" } else { "prepared statement \"$name\" does not exist" }) }
+fn no_portal(name: str) -> expr.Error { session.refused("34000", "portal \"$name\" does not exist") }
+fn aborted() -> expr.Error { session.refused("25P02", ABORTED) }
+
+/// The types of a `Parse`. One that isn't given is worked out from how the parameter is used.
+fn types_of(ids: wire.TypeIds) -> Vec<Option<types.Type>> fails { expr.Error } {
+    let out: Vec<Option<types.Type>> = []
+    for i in 0..ids.len() {
+        match ids.at(i) {
+            0 | 705 => out.push(.None)
+            oid => {
+                let known = types.Type.from_oid(oid)
+                if known is .None { fail session.refused("0A000", "not supported yet: a parameter of type $oid") }
+                out.push(known)
+            }
+        }
+    }
+    out
+}
+
+/// A parameter as the client sent it. What's wrong with it, if anything, is told with `context`.
+fn value_of(v: wire.Value, of: types.Type, env: types.Env, mut context: str) -> types.Value fails { expr.Error } {
+    let .Some(bytes) = v.bytes else { return .Null }
+    match v.format {
+        .Binary => types.Value.from_binary(of, bytes, types.NO_TYPMOD) catch { e => fail bad_value(e) }
+        .Text => {
+            wire.check_text(bytes) catch { e => fail session.refused(e.sqlstate, e.message) }
+            let was = context.clone()
+            context.push(if bytes.is_empty() { " = ''" } else { " = '...'" })
+            let value = types.Value.parse(of, std.text.from_utf8_lossy(bytes), types.NO_TYPMOD, env) catch { e => fail bad_value(e) }
+            context = was
+            value
+        }
+    }
+}
+
+priv fn bad_value(e: types.Error) -> expr.Error { expr.Error { code: e.code(), message: e.message(), detail: e.detail(), hint: e.hint() } }

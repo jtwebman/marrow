@@ -1,6 +1,7 @@
 #!/bin/bash
 # Asks `marrow serve` and stock Postgres 19 the same things over the network, and reports every difference.
-# Usage: scripts/serve-diff.sh [SEED [COUNT]]
+# First whole scripts through libpq, then pipelines of prepared queries, message by message.
+# Usage: scripts/serve-diff.sh [SEED [COUNT [scripts|pipelines]]]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 exec scripts/linux.sh bash -c '
@@ -13,6 +14,11 @@ exec scripts/linux.sh bash -c '
   build/marrow serve /tmp/db/app.db --port 5433 2> /tmp/serve.log &
   server=$!
   for _ in $(seq 100); do (echo > /dev/tcp/127.0.0.1/5433) 2>/dev/null && break; sleep 0.1; done
-  python3 scripts/serve_diff.py "$1" "$2" "host=127.0.0.1 port=5432 user=postgres" "host=127.0.0.1 port=5433 user=postgres" || { cat /tmp/serve.log; exit 1; }
+  if [ "$3" != pipelines ]; then
+    python3 scripts/serve_diff.py "$1" "$2" "host=127.0.0.1 port=5432 user=postgres" "host=127.0.0.1 port=5433 user=postgres" || { cat /tmp/serve.log; exit 1; }
+  fi
+  if [ "$3" != scripts ]; then
+    python3 scripts/pipeline_diff.py "$1" "$2" 5432 5433 || { cat /tmp/serve.log; exit 1; }
+  fi
   kill -0 $server
-' _ "${1:-1}" "${2:-1000}"
+' _ "${1:-1}" "${2:-1000}" "${3:-both}"

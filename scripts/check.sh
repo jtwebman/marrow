@@ -19,7 +19,7 @@ folder=$(mktemp -d); trap 'rm -rf "$folder"' EXIT
 # A real client, where there is one. The server is killed, and what it said was committed must be there.
 if command -v psql >/dev/null && [ "${OS:-}" != Windows_NT ]; then
   "./$exe" serve "$folder/served.db" --port 54329 & server=$!
-  trap 'kill -9 $server 2>/dev/null; rm -rf "$folder"' EXIT
+  trap 'kill -9 $server 2>/dev/null || true; rm -rf "$folder"' EXIT
   for _ in $(seq 100); do (echo > /dev/tcp/127.0.0.1/54329) 2>/dev/null && break; sleep 0.1; done
   ask() { psql -X -qAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 54329 -U me served "$@"; }
   ask -c "create table t (a int primary key, b text)" -c "insert into t values (1, 'one'), (2, 'two')"

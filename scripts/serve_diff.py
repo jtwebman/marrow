@@ -49,10 +49,13 @@ class Side:
             assert got.status == ExecStatus.COMMAND_OK, got.error_message
         self.said.clear()
 
-    def ask(self, text):
-        """All answers to one message."""
+    def ask(self, text, binary=None):
+        """All answers to one message. `binary` tells what the rows should come as, in a prepared query."""
         self.said.clear()
-        self.pg.send_query(text.encode())
+        if binary is None:
+            self.pg.send_query(text.encode())
+        else:
+            self.pg.send_query_params(text.encode(), None, result_format=int(binary))
         out = []
         while (res := self.pg.get_result()) is not None:
             out.append(self.answer(res))
@@ -66,7 +69,7 @@ class Side:
             for c in range(res.nfields):
                 out += "\t%s:%d:%d:%d:%d" % (esc(res.fname(c).decode()), res.ftype(c), res.fmod(c), res.fsize(c), res.fformat(c))
             for i in range(res.ntuples):
-                out += "\t|" + "".join("\t" + ("\\N" if (v := res.get_value(i, c)) is None else esc(v.decode())) for c in range(res.nfields))
+                out += "\t|" + "".join("\t" + ("\\N" if (v := res.get_value(i, c)) is None else esc(v.decode()) if res.fformat(c) == 0 or res.ftype(c) in (25, 1043) else v.hex()) for c in range(res.nfields))
             return out
         fields = [(res.error_field(f) or b"").decode() for f in FIELDS]
         return "\t".join(["err"] + [esc(x) for x in fields[1:]] + [(res.error_field(F.STATEMENT_POSITION) or b"0").decode(), fields[0]])
@@ -83,7 +86,8 @@ def main():
         ours.reset()
         for i, text in enumerate(script):
             asked += 1
-            a, b = stock.ask(text), ours.ask(text)
+            how = None if "; " in text or r.random() < 0.5 else r.random() < 0.5
+            a, b = stock.ask(text, how), ours.ask(text, how)
             if a == b:
                 kinds.update(x.split("\t")[0] for x in a)
                 kinds["several in one message"] += len(a) > 2
