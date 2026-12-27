@@ -1,0 +1,198 @@
+/// What a CREATE INDEX asks for, checked in the order stock Postgres 19 does. Touches nothing.
+namespace catalog
+
+priv struct IndexDefinition {
+    /// Without its number and tree.
+    index: Index
+    notices: Vec<Notice>
+    /// There's something of that name, and IF NOT EXISTS says to leave it.
+    is_there: bool
+}
+
+priv struct Asked { bound: Option<expr.Bound>, column: Option<u32>, is_fixed: bool, of: Option<types.Type> }
+
+priv fn define_index(ast: sql.Ast, c: sql.CreateIndex, session: Session, t: Table, mut facts: Facts) -> IndexDefinition fails { expr.Error } {
+    let notices: Vec<Notice> = []
+    let predicate_fixed = true
+    if c.filter is .Some(f) { predicate_fixed = check_predicate(ast, f, session, t, mut notices)? }
+    let keys: Vec<Asked> = []
+    for i in 0..c.keys.len { keys.push(ask_key(ast, ast.key(ast.item(c.keys, i)), session, t, mut notices)?) }
+    let extra: Vec<Asked> = []
+    for i in 0..c.include.len { extra.push(ask_key(ast, ast.key(ast.item(c.include, i)), session, t, mut notices)?) }
+
+    if (c.keys.len + c.include.len).to_u64() > row.MAX_KEY_COLUMNS { fail refused("54011", "cannot use more than ${row.MAX_KEY_COLUMNS} columns in an index") }
+    let name = if c.name is .Some(n) { ast.text(n).to_owned() } else { free_index_name(t.name, joined(key_names(ast, c)), mut facts) }
+    check_method(ast, c)?
+    if !predicate_fixed { fail refused("42P17", "functions in index predicate must be marked IMMUTABLE") }
+    let options = read_options(ast, c.options, true)?
+
+    let out = Index { id: 0, name, tree: store.Tree { id: 0, root: 0 }, is_unique: c.is_unique, nulls_distinct: c.nulls_distinct, keys: [], include: [], condition: .None, options }
+    let has_system = false
+    for i in 0..c.keys.len {
+        let k = ast.key(ast.item(c.keys, i))
+        if is_system_key(ast, k) {
+            has_system = true
+            continue
+        }
+        out.keys.push(check_key(ast, k, keys[i.to_u64()], session, t)?)
+    }
+    for i in 0..c.include.len {
+        let k = ast.key(ast.item(c.include, i))
+        if is_system_key(ast, k) {
+            has_system = true
+            continue
+        }
+        out.include.push(check_included(ast, k, extra[i.to_u64()], t)?)
+    }
+    if has_system { fail refused("0A000", "index creation on system columns is not supported") }
+    if c.filter is .Some(_) { out.condition = .Some(written_here(ast, c.filter_source, session)) }
+    let is_there = facts.has_relation(out.name)
+    if is_there && !c.if_not_exists { fail refused("42P07", "relation \"${out.name}\" already exists") }
+    if is_there { notices.push(Notice { code: "42P07", message: "relation \"${out.name}\" already exists, skipping" }) }
+    IndexDefinition { index: out, notices, is_there }
+}
+
+priv fn written_here(ast: sql.Ast, source: sql.Text, session: Session) -> Written {
+    Written { text: ast.text(source).trim(), now: session.env.now, zone: session.env.zone.name.clone(), order: session.env.order }
+}
+
+/// Whether it's the same for a row whenever it's asked.
+priv fn check_predicate(ast: sql.Ast, f: sql.Id<sql.Expr>, session: Session, t: Table, mut notices: Vec<Notice>) -> bool fails { expr.Error } {
+    let scope = expr.Scope { tables: [t.named(.None)] }
+    let b = expr.Binder.new(ast, scope, expr.Params.none(), session.env)
+    let x = b.condition(f, .IndexWhere)?
+    for w in b.warnings { notices.push(Notice { warning: true, code: "22023", message: w.clone() }) }
+    (move b).finish()?.conditions_alone(x)?.is_fixed()
+}
+
+priv fn ask_key(ast: sql.Ast, k: sql.Key, session: Session, t: Table, mut notices: Vec<Notice>) -> Asked fails { expr.Error } {
+    let .Expr(e) = k.of else { return Asked { bound: .None, column: .None, is_fixed: true, of: .None } }
+    let scope = expr.Scope { tables: [t.named(.None)] }
+    let b = expr.Binder.new(ast, scope, expr.Params.none(), session.env)
+    let x = b.value(e, .IndexKey)?
+    for w in b.warnings { notices.push(Notice { warning: true, code: "22023", message: w.clone() }) }
+    let tree = (move b).finish()?
+    // `(a)` is as good as `a`.
+    let column: Option<u32> = if tree.place(x) is .Some(p) { .Some(p.column) } else { .None }
+    Asked { bound: .Some(x), column, is_fixed: tree.alone(x)?.is_fixed(), of: x.of }
+}
+
+priv fn is_system_key(ast: sql.Ast, k: sql.Key) -> bool { k.of is .Column(n) && is_system_column(ast.text(n)) }
+
+priv fn key_column(ast: sql.Ast, k: sql.Key, a: Asked, t: Table) -> Option<u32> fails { expr.Error } {
+    let .Column(n) = k.of else { return a.column }
+    let name = ast.text(n).to_owned()
+    .Some(t.column(name) ?? fail refused_at("42703", "column \"$name\" does not exist", ast.position(k.at)))
+}
+
+priv fn check_key(ast: sql.Ast, k: sql.Key, a: Asked, session: Session, t: Table) -> IndexKey fails { expr.Error } {
+    let at = ast.position(k.at)
+    let column = key_column(ast, k, a, t)?
+    if !a.is_fixed { fail refused_at("42P17", "functions in index expression must be marked IMMUTABLE", at) }
+    let type_name = "unknown"
+    let of: Option<types.Type> = if column is .Some(c) { .Some(t.columns[c].of) } else { a.of }
+    if of is .Some(x) { type_name = x.name() }
+    let collation = if k.collation is .Some(names) { key_collation(ast, names, of ?? .Text, at)? } else { "" }
+    let class = if k.class is .Some(names) { key_class(ast, names, of ?? .Text, type_name)? } else { "" }
+    if of is .None || of is .Some(x) && !x.has_order() { fail no_class(type_name) }
+    if k.class_options.len > 0 { fail refused("22023", "operator class ${if class.is_empty() { "" } else { class }} has no options") }
+    let descending = k.order is .Desc
+    let nulls_first = match k.nulls { .First => true, .Last => false, .Default => descending }
+    IndexKey { of: if column is .Some(c) { .Column(c) } else { .Expr(written_here(ast, k.source, session)) }, order: types.SortOrder { descending, nulls_first }, collation, class }
+}
+
+priv fn key_collation(ast: sql.Ast, names: sql.Names, of: types.Type, at: u32) -> str fails { expr.Error } {
+    try { collation_named(ast, names, of, at)? } catch {
+        expr.Error { code, message, detail, hint, position, context } => fail expr.Error { position: if code == "42804" { position } else { 0 }, code, message, detail, hint, context }
+    }
+}
+
+priv fn check_included(ast: sql.Ast, k: sql.Key, a: Asked, t: Table) -> u32 fails { expr.Error } {
+    let at = ast.position(k.at)
+    if k.of is .Expr(_) { fail refused_at("0A000", "expressions are not supported in included columns", at) }
+    let column = key_column(ast, k, a, t)? ?? 0
+    if k.collation.is_some() { fail refused_at("42P17", "including column does not support a collation", at) }
+    if k.class.is_some() { fail refused_at("42P17", "including column does not support an operator class", at) }
+    if !(k.order is .Default) { fail refused_at("42P17", "including column does not support ASC/DESC options", at) }
+    if !(k.nulls is .Default) { fail refused_at("42P17", "including column does not support NULLS FIRST/LAST options", at) }
+    column
+}
+
+// ---- access methods and operator classes ----
+
+priv const OTHER_METHODS: [str; 5] = ["hash", "gist", "gin", "spgist", "brin"]
+
+priv fn check_method(ast: sql.Ast, c: sql.CreateIndex) fails { expr.Error } {
+    let .Some(m) = c.method else { return }
+    let name = ast.text(m).to_owned()
+    if name == "btree" { return }
+    for x in OTHER_METHODS { if x == name { fail unsupported("$name indexes", 0) } }
+    if name == "rtree" { fail unsupported("gist indexes", 0) }
+    fail refused("42704", "access method \"$name\" does not exist")
+}
+
+/// Those of Postgres for btree, and the type each is for if we have it. The `_pattern_ops` compare by bytes, and so do we always.
+priv const CLASSES: [(str, Option<types.Type>); 22] = [
+    ("bool_ops", .Some(.Bool)), ("int2_ops", .Some(.Int2)), ("int4_ops", .Some(.Int4)), ("int8_ops", .Some(.Int8)), ("float4_ops", .Some(.Float4)), ("float8_ops", .Some(.Float8))
+    ("numeric_ops", .Some(.Numeric)), ("text_ops", .Some(.Text)), ("varchar_ops", .Some(.Text)), ("text_pattern_ops", .Some(.Text)), ("varchar_pattern_ops", .Some(.Text))
+    ("bpchar_ops", .Some(.Bpchar)), ("bpchar_pattern_ops", .Some(.Bpchar)), ("timestamp_ops", .Some(.Timestamp)), ("timestamptz_ops", .Some(.Timestamptz)), ("uuid_ops", .Some(.Uuid))
+    ("oid_ops", .Some(.Oid)), ("name_ops", .Some(.Name)), ("char_ops", .Some(.Char)), ("date_ops", .None), ("time_ops", .None), ("bytea_ops", .None)
+]
+priv const OTHER_CLASSES: [str; 23] = [
+    "array_ops", "bit_ops", "cidr_ops", "enum_ops", "inet_ops", "interval_ops", "jsonb_ops", "macaddr8_ops", "macaddr_ops", "money_ops", "multirange_ops", "oid8_ops", "oidvector_ops"
+    "pg_lsn_ops", "range_ops", "record_image_ops", "record_ops", "tid_ops", "timetz_ops", "tsquery_ops", "tsvector_ops", "varbit_ops", "xid8_ops"
+]
+
+priv fn key_class(ast: sql.Ast, names: sql.Names, of: types.Type, type_name: str) -> str fails { expr.Error } {
+    let name = ast.name(names, names.len - 1).to_owned()
+    let shown = name.clone()
+    if names.len > 2 { fail refused("0A000", "cross-database references are not implemented: ${ast.name(names, 0)}.${ast.name(names, 1)}.$name") }
+    let is_ours = true
+    if names.len == 2 {
+        let schema = ast.name(names, 0).to_owned()
+        shown = "$schema.$name"
+        if !is_system_schema(schema) && schema != "public" { fail refused("3F000", "schema \"$schema\" does not exist") }
+        is_ours = schema == "pg_catalog"
+    }
+    let known = false
+    let classes: [(str, Option<types.Type>)] = CLASSES
+    for i in 0..classes.len() {
+        if !is_ours || classes[i].0 != name { continue }
+        known = true
+        let want = classes[i].1
+        if want == .Some(of) || want == .Some(.Text) && of is .Varchar { return name }
+        // Postgres sorts these as the other type.
+        if want == .Some(.Oid) && of is .Int4 || want == .Some(.Bpchar) && of is .Text | .Varchar { fail unsupported("operator class \"$name\" for type $type_name", 0) }
+    }
+    for x in OTHER_CLASSES { known = known || is_ours && x == name }
+    if known { fail refused("42804", "operator class \"$shown\" does not accept data type $type_name") }
+    fail refused("42704", "operator class \"$shown\" does not exist for access method \"btree\"")
+}
+
+// ---- its name ----
+
+/// What Postgres calls the keys: `a`, `lower` or `expr`, with a number after one that's there already.
+priv fn key_names(ast: sql.Ast, c: sql.CreateIndex) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..c.keys.len + c.include.len {
+        let k = ast.key(if i < c.keys.len { ast.item(c.keys, i) } else { ast.item(c.include, i - c.keys.len) })
+        let base: str = match k.of { .Column(n) => ast.text(n).to_owned(), .Expr(e) => ast.own_name(e) ?? "expr" }
+        let (name, pass) = (cut(base, NAME_ROOM).clone(), 0u32)
+        while out.contains(name) {
+            pass += 1
+            let digits = "$pass"
+            name = "${cut(base, NAME_ROOM - digits.len())}$digits"
+        }
+        out.push(name)
+    }
+    out
+}
+
+priv fn free_index_name(table: str, on: str, mut facts: Facts) -> str {
+    let pass = 0u32
+    loop {
+        let name = made_name(table, on, if pass == 0 { "idx" } else { "idx$pass" })
+        if !facts.has_relation(name) { return name }
+        pass += 1
+    }
+}
