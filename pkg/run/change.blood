@@ -54,7 +54,7 @@ fn insert_columns(ast: sql.Ast, i: sql.Insert, t: catalog.Table) -> Vec<Named> f
         let sql.Place.Column { name: text, steps, at } = ast.place(ast.item(i.columns, k)) else { fail unsupported("this INSERT", 0) }
         let name: str = ast.text(text).to_owned()
         let .Some(column) = t.column(name) else { fail no_such_column(t, name, ast.position(at)) }
-        if steps.len > 0 { fail unsupported("assigning to a part of a value", ast.position(at)) }
+        if steps.len > 0 { fail unsupported("INSERT into a part of a value", ast.position(at)) }
         for n in out { if n.column == column { fail refused_at("42701", "column \"$name\" specified more than once", ast.position(at)) } }
         out.push(Named { column, at })
     }
@@ -219,8 +219,11 @@ fn plan_delete(ast: sql.Ast, d: sql.Delete, target: Shape, sources: Sources, set
     out
 }
 
-/// `a = 1`, or one column of `(a, b) = (1, 2)`. Without a value it's DEFAULT.
-priv struct Set { name: str, at: u32, steps: bool, value: Option<expr.Bound> }
+/// `a = 1`, `a[1] = 1`, or one column of `(a, b) = (1, 2)`. Without a value it's DEFAULT.
+priv struct Set { name: str, at: u32, steps: sql.List<sql.Step>, value: Option<expr.Bound> }
+
+/// What a column gets, and whether that's only for a part of it.
+priv struct Given { column: u32, value: Option<expr.Bound>, partly: bool }
 
 priv fn check_sets(mut b: expr.Binder, ast: sql.Ast, assigns: sql.List<sql.Assign>) -> Vec<Set> fails { expr.Error } {
     let out: Vec<Set> = []
@@ -239,7 +242,7 @@ priv fn check_sets(mut b: expr.Binder, ast: sql.Ast, assigns: sql.List<sql.Assig
         if values.len() != a.places.len.to_u64() { fail refused_at("42601", "number of columns does not match number of values", ast.position(ast.node(a.value).at)) }
         for k in 0..a.places.len {
             let sql.Place.Column { name, steps, at } = ast.place(ast.item(a.places, k)) else { fail unsupported("this UPDATE", 0) }
-            out.push(Set { name: ast.text(name).to_owned(), at, steps: steps.len > 0, value: values[k] })
+            out.push(Set { name: ast.text(name).to_owned(), at, steps, value: values[k] })
         }
     }
     out
@@ -251,24 +254,34 @@ fn plan_update(ast: sql.Ast, u: sql.Update, target: Shape, sources: Sources, set
     let b = edit_binder(ast, u.table, target, u.sources, u.returning, set)?
     let (froms, filter, returned) = check_rest(mut b, ast, u.table, target, u.sources, sources, u.filter, u.returning)?
     let sets = check_sets(mut b, ast, u.assigns)?
-    let all: Vec<(u32, Option<expr.Bound>)> = []
+    let all: Vec<Given> = []
     for x in sets {
         let .Some(column) = target.table.column(x.name) else {
             let e = no_such_column(target.table, x.name, ast.position(x.at))
-            if x.steps && x.name == alias { e.hint = "SET target columns cannot be qualified with the relation name." }
+            if x.steps.len > 0 && x.name == alias { e.hint = "SET target columns cannot be qualified with the relation name." }
             fail e
         }
-        if x.steps { fail unsupported("assigning to a part of a value", ast.position(x.at)) }
-        all.push((column, if x.value is .Some(v) { .Some(b.fit(v, target.table.columns[column].named(), .Set)?) } else { .None }))
+        let c = target.table.columns[column].named()
+        if x.steps.len == 0 {
+            all.push(Given { column, value: if x.value is .Some(v) { .Some(b.fit(v, c, .Set)?) } else { .None }, partly: false })
+            continue
+        }
+        let .Some(value) = x.value else { fail refused_at("0A000", "cannot set an array element to DEFAULT", ast.position(x.at)) }
+        // Another part of the same column goes on from there.
+        let same = all.len()
+        for i in 0..all.len() { if all[i].column == column && all[i].partly { same = i } }
+        let before: Option<expr.Bound> = if same < all.len() { all[same].value } else { .None }
+        let now = Given { column, value: .Some(b.put_part(before, c, expr.Place { table: 0, column }, x.steps, x.at, value)?), partly: true }
+        if same < all.len() { all[same] = now } else { all.push(now) }
     }
     let warnings = b.warnings.clone()
     let base = b.scope.tables.len()
     let t = (move b).finish()?
     let out = Edit { params: t.params.clone(), warnings, deletes: false, target: Target.new(target.table)?, joined: .None, pins: [], filter: .None, set: [], moves: false, returned: compile_returning(t, base, returned)? }
-    all.sort_by { x, y => x.0.cmp(y.0) }
+    all.sort_by { x, y => x.column.cmp(y.column) }
     for i in 0..all.len() {
-        let (column, value) = all[i]
-        if i > 0 && all[i - 1].0 == column { fail refused("42601", "multiple assignments to same column \"${target.table.columns[column].name}\"") }
+        let (column, value) = (all[i].column, all[i].value)
+        if i > 0 && all[i - 1].column == column { fail refused("42601", "multiple assignments to same column \"${target.table.columns[column].name}\"") }
         out.set.push((column, if value is .Some(v) { t.compile(v, .Value)? } else { target.table.columns[column].default_program()? ?? expr.Program.null() }))
         if target.place_in_key(column).is_some() { out.moves = true }
     }

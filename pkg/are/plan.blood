@@ -1,0 +1,276 @@
+/// How a match is taken apart to find what the parentheses matched. The shape of the tree, and which end each part
+/// prefers, follow Postgres's rules (src/backend/regex/regcomp.c, by Henry Spencer), since they decide the answers.
+namespace are
+
+/// Prefers the longest match, or the shortest.
+priv const LONGER: u32 = 1
+priv const SHORTER: u32 = 2
+/// Both are in there somewhere.
+priv const MIXED: u32 = 4
+/// Something in there captures, or refers back.
+priv const CAPTURES: u32 = 8
+priv const REFERS: u32 = 16
+/// Something refers to this group.
+priv const REFERRED: u32 = 32
+
+@derive(Copy, Eq)
+priv enum Op { Plain, Ref, Both, Either, Iterate, Wrap }
+
+/// Which text a part stands for, as far as it isn't the sum of its own parts.
+@derive(Copy)
+priv enum Source { Parts, Items { from: u32, count: u32 }, Node(u32), Repeat { of: u32, least: u32, most: u32 } }
+
+struct Plan {
+    op: Op
+    /// Nobody asks what its parts matched, so it needn't be taken apart.
+    plain: bool = false
+    flags: u32
+    /// The group whose text this is, or 0.
+    capture: u32 = 0
+    /// `Both` has both, `Iterate` and `Wrap` only the first. For `Either` they're a place in `Plans.choices` and a count.
+    left: u32 = 0
+    right: u32 = 0
+    /// For `Iterate` and `Ref`, and what `Ref` refers to.
+    least: u32 = 1
+    most: u32 = 1
+    target: u32 = 0
+    source: Source = .Parts
+    /// The captures in here: from the first to before the last.
+    captures_from: u32 = 0
+    captures_to: u32 = 0
+    /// Its states: it begins in one, and it's done when it gets to `stop`, which isn't one of its own.
+    states: Fragment = Fragment {}
+}
+
+@derive(Copy, Eq)
+struct Fragment { begin: u32 = 0, stop: u32 = 0, from: u32 = 0, to: u32 = 0 }
+
+struct Plans {
+    all: Vec<Plan>
+    choices: Vec<u32>
+    root: u32 = 0
+}
+
+priv struct Planner {
+    plans: Plans
+    /// The plan of each sequence, choice and group.
+    of_node: Vec<u32>
+}
+
+/// Something in a sequence that needs a plan of its own.
+@derive(Copy)
+priv struct Piece {
+    /// Its place in the sequence, and that of the first plain item before it.
+    at: u32
+    start: u32
+    /// What all of those prefer.
+    before: u32
+    plan: u32
+    flags: u32
+}
+
+fn Plans.of(ast: Ast) -> Plans {
+    let p = Planner { plans: Plans { all: [], choices: [] }, of_node: Vec.filled<u32>(ast.nodes.len(), 0) }
+    for i in 0..ast.nodes.len() {
+        let plan = match ast.nodes[i] {
+            .Sequence { from, count } => p.sequence(ast, from, count)
+            .Either { from, count } => p.either(ast.kids[from.to_u64()..(from + count).to_u64()])
+            .Group { body, capture } => p.group(p.of_node[body.to_u64()], capture)
+            _ => { continue }
+        }
+        p.of_node[i] = plan
+    }
+    let plans = move p.plans
+    plans.root = p.of_node[ast.root.to_u64()]
+    if !ast.flags.captures { plans.forget_captures() }
+    plans
+}
+
+/// What of a part matters to the whole it's in.
+priv fn upward(flags: u32) -> u32 {
+    let both = LONGER | SHORTER
+    (flags & (MIXED | CAPTURES | REFERS)) | (if flags & both == both { MIXED } else { 0 })
+}
+
+/// The first of two parts that has a preference decides.
+priv fn combined(a: u32, b: u32) -> u32 {
+    let first = a & (LONGER | SHORTER)
+    upward(a | b) | (if first != 0 { first } else { b & (LONGER | SHORTER) })
+}
+
+/// Whether one run over the text can't settle it.
+priv fn is_messy(flags: u32) -> bool { flags & (MIXED | CAPTURES | REFERS) != 0 }
+
+priv fn preference(w: Wants) -> u32 {
+    match w {
+        .Neither => 0
+        .More => LONGER
+        .Less => SHORTER
+    }
+}
+
+priv fn Planner.add(mut p: Planner, move plan: Plan) -> u32 {
+    let (from, to) = match plan.op {
+        .Plain | .Ref => (0u32, 0u32)
+        .Both => p.captures_of([plan.left, plan.right])
+        .Wrap | .Iterate => p.captures_of([plan.left])
+        .Either => p.captures_of(p.plans.choices[plan.left.to_u64()..(plan.left + plan.right).to_u64()])
+    }
+    plan.captures_from = from
+    plan.captures_to = to
+    p.plans.all.push(move plan)
+    (p.plans.all.len() - 1).to_u32()
+}
+
+priv fn Planner.captures_of(p: Planner, parts: [u32]) -> (u32, u32) {
+    let (from, to) = (0u32, 0u32)
+    for i in parts {
+        let (a, b) = (p.plans.all[i.to_u64()].captures_from, p.plans.all[i.to_u64()].captures_to)
+        if a == b { continue }
+        from = if from == to { a } else { std.num.min(from, a) }
+        to = std.num.max(to, b)
+    }
+    (from, to)
+}
+
+priv fn Planner.flags(p: Planner, plan: u32) -> u32 { p.plans.all[plan.to_u64()].flags }
+
+priv fn Planner.either(mut p: Planner, branches: [u32]) -> u32 {
+    let flags = LONGER
+    let left = p.plans.choices.len().to_u32()
+    for b in branches {
+        let plan = p.of_node[b.to_u64()]
+        flags = flags | upward(flags | p.flags(plan))
+        p.plans.choices.push(plan)
+    }
+    p.add(Plan { op: .Either, plain: !is_messy(flags), flags, left, right: branches.len().to_u32() })
+}
+
+/// A group that captures marks the plan of what's in it, unless a group in there did that already.
+priv fn Planner.group(mut p: Planner, body: u32, capture: u32) -> u32 {
+    if capture == 0 { return body }
+    let plan = body
+    if p.plans.all[body.to_u64()].capture != 0 { plan = p.add(Plan { op: .Wrap, flags: p.flags(body), left: body }) }
+    let at = plan.to_u64()
+    p.plans.all[at].flags = p.plans.all[at].flags | CAPTURES
+    p.plans.all[at].capture = capture
+    if p.plans.all[at].captures_from == p.plans.all[at].captures_to { p.plans.all[at].captures_to = capture + 1 }
+    p.plans.all[at].captures_from = capture
+    plan
+}
+
+priv fn Planner.sequence(mut p: Planner, ast: Ast, from: u32, count: u32) -> u32 {
+    let pieces: Vec<Piece> = []
+    let start: u32 = 0
+    let flags: u32 = 0
+    for i in 0..count {
+        let item = ast.kids[(from + i).to_u64()]
+        let (atom, least, most, wants) = match ast.nodes[item.to_u64()] {
+            .Nothing | .If(_) => { continue }
+            .Repeat { of, least, most, wants } => (of, least, most, wants)
+            _ => (item, 1u32, 1u32, Wants.Neither)
+        }
+        let want = preference(wants)
+        let inner: Option<u32> = if ast.nodes[atom.to_u64()] is .Group { .. } { .Some(p.of_node[atom.to_u64()]) } else { .None }
+        let inside = if inner is .Some(plan) { p.flags(plan) } else { 0 }
+        let special = match ast.nodes[atom.to_u64()] {
+            .Ref(_) => true
+            .Group { capture, .. } => capture > 0
+            _ => false
+        }
+        if !special && !is_messy(upward(flags | want | inside)) {
+            flags = flags | want | inside
+            continue
+        }
+        let plan = if ast.nodes[atom.to_u64()] is .Ref(target) {
+            let group = p.of_node[(ast.groups[target.to_u64() - 1] - 1).to_u64()].to_u64()
+            p.plans.all[group].flags = p.plans.all[group].flags | REFERRED
+            p.add(Plan { op: .Ref, flags: REFERS | combined(want, REFERS), least, most, target, source: .Node(item) })
+        } else {
+            let one = if inner is .Some(plan) { plan } else { p.add(Plan { op: .Plain, plain: true, flags: 0, source: .Node(atom) }) }
+            p.repeated(one, item, atom, least, most, want)
+        }
+        let whole = if ast.nodes[atom.to_u64()] is .Ref(_) { REFERS } else { inside }
+        pieces.push(Piece { at: i, start, before: flags, plan, flags: combined(want, whole) })
+        start = i + 1
+        flags = 0
+    }
+    let rest: Option<u32> = if start == count && count > 0 { .None } else { .Some(p.plain(from + start, count - start, flags)) }
+    while pieces.try_pop() is .Some(piece) { rest = .Some(p.joined(piece, rest, from, count)) }
+    rest ?? 0
+}
+
+priv fn Planner.plain(mut p: Planner, from: u32, count: u32, flags: u32) -> u32 {
+    p.add(Plan { op: .Plain, plain: true, flags, source: .Items { from, count } })
+}
+
+/// The plan for `one` with a quantifier around it.
+priv fn Planner.repeated(mut p: Planner, one: u32, item: u32, atom: u32, least: u32, most: u32, want: u32) -> u32 {
+    let inside = p.flags(one)
+    let prefers = inside & (LONGER | SHORTER | MIXED)
+    if least == 1 && most == 1 && (want == 0 || prefers == 0 || want == prefers) { return one }
+    let flags = combined(want, inside)
+    // Nobody asks where each round ended.
+    if inside & (CAPTURES | REFERS) == 0 { return p.add(Plan { op: .Plain, plain: true, flags, source: .Node(item) }) }
+    // Only the last round's captures count, so the ones before it are plain.
+    if least > 0 && inside & REFERS == 0 {
+        let fewer = Source.Repeat { of: atom, least: least - 1, most: if most == FOREVER { most } else { most - 1 } }
+        let left = p.add(Plan { op: .Plain, plain: true, flags: flags & (LONGER | SHORTER), source: fewer })
+        return p.add(Plan { op: .Both, flags, left, right: one })
+    }
+    p.add(Plan { op: .Iterate, flags, left: one, least, most, source: .Node(atom) })
+}
+
+/// The plain items before a piece, the piece, and the rest of its sequence.
+priv fn Planner.joined(mut p: Planner, piece: Piece, rest: Option<u32>, from: u32, count: u32) -> u32 {
+    let first = piece.start == piece.at
+    let .Some(rest) = rest else {
+        let flags = piece.before | combined(piece.before, p.flags(piece.plan))
+        if first { return piece.plan }
+        let left = p.plain(from + piece.start, piece.at - piece.start, piece.before)
+        return p.add(Plan { op: .Both, flags, left, right: piece.plan })
+    }
+    let after = piece.flags | combined(piece.flags, p.flags(rest))
+    let flags = piece.before | combined(piece.before, after)
+    if first { return p.add(Plan { op: .Both, flags, left: piece.plan, right: rest }) }
+    let (a, b) = (p.flags(piece.plan), p.flags(rest))
+    let simple = p.plans.all[piece.plan.to_u64()].plain && p.plans.all[rest.to_u64()].plain && !is_messy(upward(a | b))
+    // It needed a plan only because it doesn't want what the items before it want.
+    let right = if simple {
+        p.plain(from + piece.at, count - piece.at, combined(a, b))
+    } else {
+        p.add(Plan { op: .Both, flags: after, left: piece.plan, right: rest })
+    }
+    let left = p.plain(from + piece.start, piece.at - piece.start, piece.before)
+    p.add(Plan { op: .Both, flags, left, right })
+}
+
+/// Where only the whole match is wanted, only captures that something refers to matter, and the rest is plain.
+priv fn Plans.forget_captures(mut p: Plans) {
+    for i in 0..p.all.len() {
+        if p.all[i].flags & REFERRED == 0 {
+            p.all[i].capture = 0
+            p.all[i].flags = p.all[i].flags & ~CAPTURES
+        }
+        if p.any_part_captures(i) { p.all[i].flags = p.all[i].flags | CAPTURES }
+        if p.all[i].flags & (CAPTURES | REFERS) == 0 {
+            p.all[i].plain = true
+            p.all[i].flags = p.all[i].flags & ~MIXED
+        }
+    }
+}
+
+priv fn Plans.any_part_captures(p: Plans, i: u64) -> bool {
+    let plan: view Plan = p.all[i]
+    match plan.op {
+        .Plain | .Ref => false
+        .Both => p.captures(plan.left) || p.captures(plan.right)
+        .Wrap | .Iterate => p.captures(plan.left)
+        .Either => {
+            for c in p.choices[plan.left.to_u64()..(plan.left + plan.right).to_u64()] { if p.captures(c) { return true } }
+            false
+        }
+    }
+}
+
+priv fn Plans.captures(p: Plans, i: u32) -> bool { p.all[i.to_u64()].flags & CAPTURES != 0 }

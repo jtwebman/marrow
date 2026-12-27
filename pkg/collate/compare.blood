@@ -1,0 +1,165 @@
+/// Comparing two texts level by level: first the letters, then the accents, then case.
+namespace collate
+
+/// `.Equal` if the texts differ in nothing that counts, which may be so for texts with other bytes.
+/// Bytes that aren't UTF-8 count as U+FFFD.
+pub fn Collation.compare(c: Collation, a: [u8], b: [u8]) -> Ordering {
+    let both = std.num.min(a.len(), b.len())
+    let same: u64 = 0
+    while same + 8 <= both && std.bytes.load_u64_le(a, same) == std.bytes.load_u64_le(b, same) { same += 8 }
+    while same < both && a[same] == b[same] { same += 1 }
+    if same == a.len() && same == b.len() { return .Equal }
+    let from = c.cut(a, b, same)
+    if c.short_compare(a, b, from) is .Some(order) { return order }
+    c.long_compare(a, b, from)
+}
+
+/// The last place at or before `at` where both texts can be cut in two. The bytes before `at` are the same.
+priv fn Collation.cut(c: Collation, a: [u8], b: [u8], at: u64) -> u64 {
+    let at = at
+    while at > 0 && ((at < a.len() && a[at] & 0xC0 == 0x80) || (at < b.len() && b[at] & 0xC0 == 0x80)) { at -= 1 }
+    while at > 0 && !(c.starts(a, at) && c.starts(b, at)) { at = before(a, at) }
+    at
+}
+
+priv fn Collation.starts(c: Collation, text: [u8], at: u64) -> bool {
+    if at >= text.len() { return true }
+    let x = read_at(text, at).c
+    if x < 0x80 && c.ascii[x.to_u64()] != 0 { return true }
+    if c.language.is_tail(x) || (c.language.flags & HANGUL != 0 && is_hangul_syllable(x)) { return false }
+    !(c.numbers && digit_value(x).is_some() && digit_value(read_at(text, before(text, at)).c).is_some())
+}
+
+/// Letter by letter, as long as each has one weight per level and none joins the one before it.
+priv fn Collation.short_compare(c: Collation, a: [u8], b: [u8], from: u64) -> Option<Ordering> {
+    let table: [u32] = c.ascii
+    let third: Ordering = .Equal
+    let i = from
+    loop {
+        if i >= a.len() { return if i >= b.len() { .Some(third) } else if short_at(table, b, i) != 0 { .Some(.Less) } else { .None } }
+        let x = short_at(table, a, i)
+        if i >= b.len() { return if x != 0 { .Some(.Greater) } else { .None } }
+        let y = short_at(table, b, i)
+        if x == 0 || y == 0 { return .None }
+        if x >> 16 != y >> 16 {
+            // The next one could still change this one.
+            if (i + 1 < a.len() && short_at(table, a, i + 1) == 0) || (i + 1 < b.len() && short_at(table, b, i + 1) == 0) { return .None }
+            return .Some(if x < y { .Less } else { .Greater })
+        }
+        if third is .Equal && x != y { third = if x < y { .Less } else { .Greater } }
+        i += 1
+    }
+}
+
+@inline
+priv fn short_at(table: [u32], text: [u8], at: u64) -> u32 {
+    let b = text[at]
+    if b < 0x80 { table[b.to_u64()] } else { 0 }
+}
+
+@derive(Copy)
+priv enum Level { First, Second, Case, Third, Fourth }
+
+priv fn Collation.long_compare(c: Collation, a: [u8], b: [u8], from: u64) -> Ordering {
+    let order = c.level(.First, a, b, from)
+    if order is .Equal && c.strength >= 2 { order = if c.backwards { c.accents_from_end(a, b, from) } else { c.level(.Second, a, b, from) } }
+    if order is .Equal && c.case_level { order = c.level(.Case, a, b, from) }
+    if order is .Equal && c.strength >= 3 { order = c.level(.Third, a, b, from) }
+    if order is .Equal && c.strength >= 4 { order = c.level(.Fourth, a, b, from) }
+    if order is .Equal && c.strength == 5 { order = compare_apart(a[from..], b[from..]) }
+    order
+}
+
+priv fn Collation.level(c: Collation, level: Level, a: [u8], b: [u8], from: u64) -> Ordering {
+    let left = Stream.new(from)
+    let right = Stream.new(from)
+    loop {
+        let x = left.weight(c, a, level)
+        let y = right.weight(c, b, level)
+        if x != y { return if x < y { .Less } else { .Greater } }
+        if x == 0 { return .Equal }
+    }
+}
+
+/// The next weight at a level, or 0 at the end, which is lower than any.
+priv fn Stream.weight(mut s: Stream, c: Collation, text: [u8], level: Level) -> u64 {
+    loop {
+        let e = s.element(c, text)
+        if e == 0 { return 0 }
+        let w = c.weight_of(e, level)
+        if w != 0 { return w }
+    }
+}
+
+/// 0 for an element that has none at this level.
+@inline
+fn Collation.weight_of(c: Collation, e: u64, level: Level) -> u64 {
+    match level {
+        .First => if e & 0xFFFF_FFFF == 0 { 0 } else { e >> 32 }
+        .Second => e >> 16 & 0xFFFF
+        .Case => c.case_weight(e)
+        .Third => c.third_weight(e)
+        .Fourth => c.fourth_weight(e)
+    }
+}
+
+/// 1 to 3. Marks have none: at the first level `ä` would come after `a` otherwise.
+priv fn Collation.case_weight(c: Collation, e: u64) -> u64 {
+    if e & 0xFFFF_FFFF == 0 { return 0 }
+    if (if c.strength == 1 { e >> 32 == 0 } else { e & 0xFFFF_0000 == 0 }) { return 0 }
+    let case = e >> 14 & 3
+    if c.case_first == CASE_UPPER { 3 - case } else { case + 1 }
+}
+
+const FOURTH_COMMON: u64 = 0xFFFF_FF3F
+
+/// A space or sign that's left out above counts here, and comes before everything else.
+priv fn Collation.fourth_weight(c: Collation, e: u64) -> u64 {
+    if e & 0xFFFF == 0 { e >> 32 } else { e & 0xFFFF | FOURTH_COMMON }
+}
+
+/// As in Canadian French, where the last accent that differs decides.
+priv fn Collation.accents_from_end(c: Collation, a: [u8], b: [u8], from: u64) -> Ordering {
+    let left = Stream.new(from)
+    let right = Stream.new(from)
+    let many: u64 = 0
+    while left.weight(c, a, .Second) != 0 { many += 1 }
+    let more: u64 = 0
+    while right.weight(c, b, .Second) != 0 { more += 1 }
+    left = Stream.new(from)
+    right = Stream.new(from)
+    for i in 0..many { if i + more < many { let _ = left.weight(c, a, .Second) } }
+    for i in 0..more { if i + many < more { let _ = right.weight(c, b, .Second) } }
+    let order = many.cmp(more)
+    loop {
+        let x = left.weight(c, a, .Second)
+        let y = right.weight(c, b, .Second)
+        if x != y { order = if x < y { .Less } else { .Greater } }
+        if x == 0 || y == 0 { return order }
+    }
+}
+
+/// By the characters themselves once taken apart.
+priv fn compare_apart(a: [u8], b: [u8]) -> Ordering {
+    let left: Vec<u32> = Vec.new()
+    let right: Vec<u32> = Vec.new()
+    let (i, j): (u64, u64) = (0, 0)
+    let (x, y): (u64, u64) = (0, 0)
+    loop {
+        if x == left.len() {
+            left.clear()
+            x = 0
+            if i < a.len() { i = push_segment(mut left, a, i) }
+        }
+        if y == right.len() {
+            right.clear()
+            y = 0
+            if j < b.len() { j = push_segment(mut right, b, j) }
+        }
+        if left.is_empty() || right.is_empty() { return left.len().cmp(right.len()) }
+        let order = (left[x] & CHARACTER).cmp(right[y] & CHARACTER)
+        if !(order is .Equal) { return order }
+        x += 1
+        y += 1
+    }
+}

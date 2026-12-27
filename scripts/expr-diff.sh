@@ -3,7 +3,7 @@
 # Usage: scripts/expr-diff.sh [SEED [COUNT]]
 #        scripts/expr-diff.sh SEED COUNT save    prints answers for the normal tests: apps/expr_diff/stock.txt (9 60000)
 #        scripts/expr-diff.sh SEED COUNT functions    calls every function and operator we have instead
-#        scripts/expr-diff.sh SEED COUNT arrays    asks about arrays instead
+#        scripts/expr-diff.sh SEED COUNT arrays    asks about arrays instead; with `save` behind it: apps/expr_diff/arrays.txt (1 20000)
 #        scripts/expr-diff.sh catalog            prints pkg/expr/catalog.blood, from stock's own tables
 # One known difference, about one query in 200,000: stock fails on a constant it only works out to guess how many rows
 # match, such as 'a'::text::timestamp, though no row gets that far. pkg/expr fails only when a row does.
@@ -23,9 +23,9 @@ exec scripts/linux.sh bash -c '
   python3 scripts/expr_diff.py $what "$1" "$2" /tmp/cases
   python3 scripts/expr_diff.py ask /tmp/cases /tmp/stock
   build/expr_diff < /tmp/cases > /tmp/ours
-  if [ "$3" = save ]; then
+  if [ "$3" = save ] || [ "$4" = save ]; then
     python3 scripts/expr_diff.py sample 1 /tmp/cases /tmp/stock /tmp/ours >&3
   else
     python3 scripts/expr_diff.py compare /tmp/cases /tmp/stock /tmp/ours >&3
   fi
-' _ "${1:-1}" "${2:-20000}" "${3:-}"
+' _ "${1:-1}" "${2:-20000}" "${3:-}" "${4:-}"

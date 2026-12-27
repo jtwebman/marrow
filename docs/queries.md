@@ -98,6 +98,12 @@ A statement that comes again with the same text isn't parsed or planned again.
 
 Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is still in use at that moment, so it too depends on the order.
 
+**Arrays**
+- Everything ordinary is as in Postgres: `id = ANY ($1)`, `tags @> ..`, `||`, subscripts and slices, `array_append` and the other functions, arrays as columns and keys, and `UPDATE t SET tags[2] = ..`.
+- `INSERT INTO t (tags[1])` and `VARIADIC` are `0A000`. Insert the whole array.
+- A comparison of `varchar[]` with `text[]`, which Postgres sometimes refuses, works.
+- In a key, each array keeps what sorting ignores (such as the zeros of `1.50`) beside it, 255 bytes for a whole row. A `numeric[]` of a hundred such numbers can be stored, but not as a key: `54000`.
+
 ## Not yet
 
 These get `0A000`:
