@@ -71,6 +71,14 @@ priv fn io<T: ?Discard>(doing: str, move got: Result<T, std.sys.IoError>) -> T f
     }
 }
 
+/// EDQUOT on Linux and on macOS: the user's share of the disk is used up.
+priv const QUOTA: [i32; 2] = [122, 69]
+
+fn is_full(e: std.sys.IoError) -> bool { e.kind is .Other { code } && (code == std.os.ENOSPC || code == QUOTA[0] || code == QUOTA[1]) }
+
+/// Whether the disk has no room for what was tried. Unlike other failures, that may pass.
+pub fn Error.is_disk_full(e: Error) -> bool { e is .Io { error, .. } && is_full(error) }
+
 priv fn lock_file(fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
     match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
         .Ok(_) => ()
@@ -181,22 +189,34 @@ priv fn Writer.wrote<T>(mut w: Writer, doing: str, move got: Result<T, std.sys.I
     io(doing, move got)?
 }
 
-/// Makes room for at least `slots` slots by writing real zeros, so a full disk shows up here.
+/// Makes room for at least `slots` slots by writing real zeros, so a full disk shows up here. If there isn't that much,
+/// it still keeps whatever `room` then says.
 pub fn Writer.grow(mut w: Writer, f: DbFile, slots: u64) needs { std.sys.Fs } fails { Error } {
     if slots <= w.room { return }
     if w.stopped { fail .WritesStopped }
-    let end = f.slot_at(slots)
-    let at = f.slot_at(w.room)
-    let zeros: Vec<u8> = Vec.zeroed_u8(std.num.min(GROW_STEP, end - at))
-    while at < end {
-        let len = std.num.min(zeros.len(), end - at)
-        // Running out of room here breaks nothing: no page points at the new slots yet.
-        let _ = io("make the database bigger", try std.sys.Fs.write_at(f.fd, at, zeros[..len]))?
-        at += len
+    let step = std.num.min(std.num.max(GROW_STEP / f.page_size, 1), slots - w.room)
+    let zeros: Vec<u8> = Vec.zeroed_u8(step * f.page_size)
+    let at = w.room
+    let why: Option<std.sys.IoError> = .None
+    while at < slots {
+        let count = std.num.min(step, slots - at)
+        // Failing here breaks nothing: no page points at the new slots yet.
+        match try std.sys.Fs.write_at(f.fd, f.slot_at(at), zeros[..count * f.page_size]) {
+            .Ok(_) => at += count
+            .Err(error) => {
+                let is_over = step == 1 || !is_full(error)
+                why = .Some(error)
+                if is_over { break }
+                step /= 2
+            }
+        }
     }
-    let flushed = try std.sys.Fs.sync(f.fd, .Stable)
-    w.wrote("flush the database", move flushed)?
-    w.room = slots
+    if at > w.room {
+        let flushed = try std.sys.Fs.sync(f.fd, .Stable)
+        w.wrote("flush the database", move flushed)?
+        w.room = at
+    }
+    if at < slots && why is .Some(error) { fail .Io { doing: "make the database bigger", error } }
 }
 
 /// Writes a sealed page to a slot nothing points to.
@@ -205,7 +225,10 @@ pub fn Writer.write_page(mut w: Writer, f: DbFile, slot: u64, bytes: [u8]) needs
 {
     if w.stopped { fail .WritesStopped }
     let got = try std.sys.Fs.write_at(f.fd, f.slot_at(slot), bytes)
-    let _ = w.wrote("write a page", move got)?
+    // Some file systems need new room even to replace what's there. Nothing points to the slot, so that can wait.
+    let must_stop = got is .Err(e) && !is_full(e)
+    if must_stop { w.stopped = true }
+    let _ = io("write a page", move got)?
 }
 
 /// Reads `count` slots into `into`, replacing what's there. Nothing is checked, and the file may end too soon.

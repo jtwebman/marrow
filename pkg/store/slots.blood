@@ -1,28 +1,28 @@
 namespace store
 
-/// Which slots may be written. A slot is never handed out while the live page map, a checkpoint being saved,
-/// or the finished checkpoint on disk still points to it.
+/// Which slots may be written. A slot is never handed out while the live page map, a checkpoint being saved, the finished
+/// checkpoint on disk or a backup still points to it. Every list has a bit for each slot, so none of them grows with what's
+/// written.
 pub struct Slots {
-    /// Live or waiting.
+    /// Whatever any of the lists below has.
     priv taken: Bits
-    /// Written since the last freeze, so no checkpoint can point to them.
-    priv fresh: Set<u64>
-    /// Replaced since the last freeze: the next checkpoint must finish first.
-    priv waiting: Vec<u64>
-    /// Replaced before the last freeze: the checkpoint being saved must finish.
-    priv leaving: Vec<u64>
-    priv saving: bool
-    /// The slots of checkpoints that backups are copying (R26).
+    /// The live map points to them.
+    priv live: Bits
+    /// The finished checkpoint on disk points to them.
+    priv disk: Bits
+    /// So does the checkpoint being saved.
+    priv saving: Option<Bits>
+    /// And those that backups are copying (R26).
     priv holds: Vec<SlotHold>
-    /// Slots that nothing but those checkpoints point to any more.
-    priv kept: Bits
+    /// How many slots nothing but the finished checkpoint has, so the next one sets them free.
+    priv leaving: u64
 }
 
 priv struct SlotHold { priv id: u64, priv slots: Bits }
 
 /// `live` holds exactly the slots the checkpoint on disk points to.
 pub fn Slots.new(move live: Bits) -> Slots {
-    Slots { taken: live, fresh: Set.new<u64>(), waiting: [], leaving: [], saving: false, holds: [], kept: Bits.new(0) }
+    Slots { taken: live.clone(), disk: live.clone(), live, saving: .None, holds: [], leaving: 0 }
 }
 
 pub fn Slots.len(s: Slots) -> u64 { s.taken.len() }
@@ -30,68 +30,78 @@ pub fn Slots.len(s: Slots) -> u64 { s.taken.len() }
 /// How many slots can be taken right now, without waiting for a checkpoint.
 pub fn Slots.free(s: Slots) -> u64 { s.taken.free() }
 
-pub fn Slots.grow(mut s: Slots, len: u64) { s.taken.grow(len) }
+/// How many more there will be once the next checkpoint is done.
+pub fn Slots.leaving(s: Slots) -> u64 { s.leaving }
+
+/// How many the live map points to.
+pub fn Slots.in_use(s: Slots) -> u64 { s.live.used() }
+
+pub fn Slots.grow(mut s: Slots, len: u64) {
+    s.taken.grow(len)
+    s.live.grow(len)
+}
 
 /// A free slot to write a page to.
 pub fn Slots.take(mut s: Slots) -> Option<u64> {
     let got = s.taken.take()
-    if got is .Some(slot) { let _ = s.fresh.insert(slot) }
+    if got is .Some(slot) { s.live.add(slot) }
     got
 }
 
 /// The live map no longer points to `slot` (R8).
 pub fn Slots.release(mut s: Slots, slot: u64) {
-    if s.fresh.remove(slot) { s.taken.remove(slot) } else { s.waiting.push(slot) }
+    s.live.remove(slot)
+    let is_held = s.is_held(slot)
+    if s.disk.has(slot) {
+        if !is_held { s.leaving += 1 }
+    } else if !is_held && !(s.saving is .Some(x) && x.has(slot)) { s.taken.remove(slot) }
 }
+
+/// Whether only the live map points to `slot`, so that it's free as soon as that lets go of it.
+pub fn Slots.is_fresh(s: Slots, slot: u64) -> bool { !s.disk.has(slot) && !(s.saving is .Some(x) && x.has(slot)) }
+
+priv fn Slots.is_held(s: Slots, slot: u64) -> bool { s.holds.any { h => h.slots.has(slot) } }
 
 /// The live map is being frozen for a new checkpoint, which now points to every live slot (R5).
-pub fn Slots.freeze(mut s: Slots) requires !s.saving {
-    s.fresh = Set.new<u64>()
-    s.leaving = std.mem.take(mut s.waiting)
-    s.saving = true
-}
+pub fn Slots.freeze(mut s: Slots) requires s.saving.is_none() { s.saving = .Some(s.live.clone()) }
 
 /// Both header copies of the new checkpoint are on disk, so nothing needs the old one (R7).
-pub fn Slots.finish(mut s: Slots) requires s.saving {
-    for slot in std.mem.take(mut s.leaving) { s.free_or_keep(slot) }
-    s.saving = false
+pub fn Slots.finish(mut s: Slots) requires s.saving.is_some() {
+    let .Some(now) = std.mem.take(mut s.saving) else { return }
+    s.let_go(std.mem.replace(mut s.disk, now))
 }
 
-priv fn Slots.free_or_keep(mut s: Slots, slot: u64) {
-    for h in s.holds {
-        if h.slots.has(slot) {
-            s.kept.add(slot)
-            return
-        }
-    }
-    s.taken.remove(slot)
+/// No header will ever point to the checkpoint that was being saved.
+pub fn Slots.abandon(mut s: Slots) { if std.mem.take(mut s.saving) is .Some(old) { s.let_go(old) } }
+
+/// Sets free what only `old` had.
+priv fn Slots.let_go(mut s: Slots, move old: Bits) {
+    old.remove_all(s.live)
+    old.remove_all(s.disk)
+    if s.saving is .Some(x) { old.remove_all(x) }
+    for h in s.holds { old.remove_all(h.slots) }
+    s.taken.remove_all(old)
+    let leaving = s.disk.clone()
+    leaving.remove_all(s.live)
+    for h in s.holds { leaving.remove_all(h.slots) }
+    s.leaving = leaving.used()
 }
 
 /// Keeps every slot of the checkpoint on disk until `unhold`, whatever other checkpoints come after it (R26).
 pub fn Slots.hold(mut s: Slots, id: u64) {
-    let slots = s.taken.clone()
-    for slot in s.fresh.items_view() { slots.remove(slot) }
-    slots.remove_all(s.kept)
-    s.kept.grow(slots.len())
-    s.holds.push(SlotHold { id, slots })
+    s.holds.push(SlotHold { id, slots: s.disk.clone() })
+    s.leaving = 0
 }
 
 pub fn Slots.unhold(mut s: Slots, id: u64) {
-    s.holds.retain() { h => h.id != id }
-    let old = std.mem.replace(mut s.kept, Bits.new(0))
-    let free = old.clone()
-    for h in s.holds { free.remove_all(h.slots) }
-    old.remove_all(free)
-    s.taken.remove_all(free)
-    if s.holds.len() > 0 { s.kept = old }
+    let kept: Vec<SlotHold> = []
+    let gone: Vec<Bits> = []
+    for h in std.mem.take(mut s.holds) { if h.id == id { gone.push(h.slots.clone()) } else { kept.push(h.clone()) } }
+    s.holds = kept
+    for old in gone { s.let_go(old.clone()) }
 }
 
 pub fn Slots.held(s: Slots) -> Vec<u64> { s.holds.map { h => h.id } }
 
-/// The slots the checkpoint being saved points to, as they must be stored in it. Call it right after `freeze`.
-pub fn Slots.frozen(s: Slots) -> Bits requires s.saving && s.waiting.is_empty() && s.fresh.is_empty() {
-    let live = s.taken.clone()
-    for slot in s.leaving { live.remove(slot) }
-    live.remove_all(s.kept)
-    live
-}
+/// The slots the checkpoint being saved points to, as they must be stored in it.
+pub fn Slots.frozen(s: Slots) -> Bits requires s.saving.is_some() { if s.saving is .Some(x) { x.clone() } else { Bits.new(0) } }

@@ -43,6 +43,7 @@ priv fn Wal.flush_to(w: Wal, end: u64) needs { std.sys.Fs } fails { Error } {
     let .Some(taken) = w.take_writer() else { fail .WritesStopped }
     let writer = taken
     let got = try writer.flush(w.log)
+    w.log.last_region.store(writer.last_region(), .Release)
     w.writer.with { mut o => o = .Some(writer) }
     if got.is_err() { w.stopped.store(1, .Release) }
     let _ = got?
@@ -57,6 +58,8 @@ pub fn Wal.release(w: Wal, from: u64) {
     let .Some(taken) = w.take_writer() else { return }
     let writer = taken
     writer.release(from)
+    w.log.proven.store(std.num.max(from, w.log.proven.load(.Relaxed)), .Release)
+    w.log.last_region.store(writer.last_region(), .Release)
     w.writer.with { mut o => o = .Some(writer) }
 }
 
@@ -77,5 +80,40 @@ pub fn Wal.unhold(w: Wal, id: u64) {
     let .Some(taken) = w.take_writer() else { return }
     let writer = taken
     writer.unhold(id)
+    w.log.last_region.store(writer.last_region(), .Release)
     w.writer.with { mut o => o = .Some(writer) }
 }
+
+/// Makes the file longer until `bytes` more have room, or fails if the disk is full. Only the thread that writes pages
+/// calls this. Others can go on flushing while it fills the file with zeros, but not while those are flushed: if that
+/// failed, theirs might not hear of it.
+pub fn Wal.make_room(w: Wal, bytes: u64) needs { std.sys.Fs } fails { Error } {
+    let claimed = w.claim(bytes)?
+    if claimed.is_empty() { return }
+    let (made, why) = make_regions(w.log.fd, claimed)
+    w.gate.acquire(1)
+    defer w.gate.release(1)
+    let flushed: Result<(), Error> = if made > 0 { try flush_log(w.log.fd) } else { .Ok(()) }
+    if flushed.is_err() { w.stopped.store(1, .Release) }
+    let .Some(taken) = w.take_writer() else { fail .WritesStopped }
+    let writer = taken
+    writer.settle(claimed, if flushed.is_ok() { made } else { 0 })
+    w.log.last_region.store(writer.last_region(), .Release)
+    w.writer.with { mut o => o = .Some(writer) }
+    flushed?
+    if why is .Some(e) { fail e }
+}
+
+priv fn Wal.claim(w: Wal, bytes: u64) -> Vec<u64> fails { Error } {
+    if w.is_stopped() { fail .WritesStopped }
+    w.gate.acquire(1)
+    defer w.gate.release(1)
+    let .Some(taken) = w.take_writer() else { fail .WritesStopped }
+    let writer = taken
+    let short = w.log.needs_up_to(bytes).saturating_sub(writer.last_region())
+    let claimed = writer.claim(std.num.max(short, LEAST_REGIONS.saturating_sub(writer.regions())))
+    w.writer.with { mut o => o = .Some(writer) }
+    claimed
+}
+
+priv fn flush_log(fd: std.os.Fd) needs { std.sys.Fs } fails { Error } { io("flush the log", try std.sys.Fs.sync(fd, .Stable))? }

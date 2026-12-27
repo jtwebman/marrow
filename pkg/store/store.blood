@@ -14,8 +14,10 @@ pub enum Stop {
     LogFull
     /// The log couldn't be flushed, so nothing may be changed until the database is opened again.
     WritesStopped
-    /// Every block of history is full. `History.spill` first, on a helper thread.
+    /// Every block of history is full. `Store.spill` first, on a helper thread.
     HistoryFull
+    /// The disk may not have room for this change. `Store.make_room` for it, on the writer thread.
+    NoRoom { rank: Rank }
     /// An old version must be read from disk first, by `Store.fetch_old` on a helper thread.
     Old { at: row.Past }
     /// That transaction isn't done with the row. `Store.wait_for` it.
@@ -101,6 +103,8 @@ pub fn Store.pages_set_aside(s: Store) -> u64 { s.numbers.with { mut n => n.set_
 /// An object number that was never used before, or nothing once all four billion are.
 pub fn Store.new_id(s: Store) -> Option<u32> fails { Stop } {
     s.ready()?
+    s.start(.Ordinary)?
+    defer s.done()
     s.ids.with { mut n =>
         if n.next > std.u32.MAX - IDS_AT_ONCE { return .None }
         if n.next == n.logged {
@@ -130,6 +134,18 @@ pub fn Store.reserve(s: Store) -> NewPage fails { Stop } {
         .Ok(new) => new
         .Err(stop) => {
             s.numbers.with { mut n => n.give_back(page) }
+            fail stop
+        }
+    }
+}
+
+/// As `reserve`, and also sets aside the room on disk. Call `done` after the change.
+fn Store.reserve_as(s: Store, rank: Rank) -> NewPage fails { Stop } {
+    s.start(rank)?
+    match try s.reserve() {
+        .Ok(new) => new
+        .Err(stop) => {
+            s.done()
             fail stop
         }
     }
@@ -211,6 +227,7 @@ priv fn has_child(bytes: [u8], page: u64) -> bool {
 /// Writes out changed pages, so their frames can be used for others. Returns how many it wrote.
 pub fn Store.write_some(s: Store, mut w: PageWriter, most: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     s.let_go_backups(mut w)
+    defer s.set_limits(mut w)
     let written: u64 = 0
     for frame in 0..s.pager.cache.frames() {
         if written == most { break }
@@ -222,10 +239,17 @@ pub fn Store.write_some(s: Store, mut w: PageWriter, most: u64) -> u64 needs { s
 }
 
 /// Makes everything changed so far safe in the data file, and lets go of the log before that. After `.Busy`, call it
-/// again.
+/// again. After any other failure it can be tried again too, unless writes have stopped.
 pub fn Store.checkpoint(s: Store, mut w: PageWriter) needs { std.sys.Fs } fails { Error } {
     s.let_go_backups(mut w)
     s.reuse_freed(mut w)
+    let got = try s.save_all(mut w)
+    if got.is_err() { w.abandon() }
+    s.set_limits(mut w)
+    got?
+}
+
+priv fn Store.save_all(s: Store, mut w: PageWriter) needs { std.sys.Fs } fails { Error } {
     let saved = s.begin_checkpoint(w.header())?
     let from = saved.header.replay_from
     s.taken.count_lists(w.slots.len())
@@ -250,6 +274,24 @@ pub fn Store.begin_checkpoint(s: Store, last: Header) -> Saved needs { std.sys.F
     Saved { header, pages, txns }
 }
 
-priv fn Store.reuse_freed(s: Store, mut w: PageWriter) {
+fn Store.reuse_freed(s: Store, mut w: PageWriter) {
     for page in w.take_freed() { s.numbers.with { mut n => n.free(page) } }
+}
+
+/// Makes room for more old versions: writes out some to free their memory, and makes sure that the disk has room for new
+/// ones. If it's full, those that nobody needs any more go first, and then the backups that keep them.
+pub fn Store.spill(s: Store) needs { std.sys.Fs } fails { Error } {
+    if !s.history.has_free_memory() { let _ = s.history.spill()? }
+    let made = try s.history.make_ready()
+    if made is .Ok(_) || s.history.is_ready() { return }
+    s.history.close_idle()
+    s.settle_ended()
+    s.drop_history()
+    let again = try s.history.make_ready()
+    if again is .Err(e) && e.is_disk_full() && !s.history.is_ready() && s.history.held().len() > 0 {
+        for id in s.history.held() { s.end_backup(id) }
+        s.drop_history()
+        again = try s.history.make_ready()
+    }
+    if !s.history.is_ready() { again? }
 }

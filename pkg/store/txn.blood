@@ -92,12 +92,15 @@ pub fn Store.write(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], w
     s.ready()?
     s.begin(mut t, if what is .Delete { .Urgent } else { .Ordinary })?
     s.stop_waiting(mut t)
+    w.rank = if what is .Delete { .Delete } else { .Ordinary }
     let frames: [Frame] = s.pager.cache.frames.view_linear()
     let tries: u64 = 0
     let splits: u64 = 0
     loop {
         let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        s.start(w.rank)?
         let how = (frames[at.frame].body.with { mut b => try s.write_in(mut b, at.page, tree, key, what, seen, mut t, mut w.draft) }).ok() ?? .Broken
+        s.done()
         match how {
             .Done | .Sparse => {
                 s.pager.cache.touch(at.frame)
@@ -168,7 +171,7 @@ priv fn Store.write_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], 
         _ => ()
     }
     let .Some(cleans) = d.draw_old(b.bytes, tree, key, what, t)? else { return .Broken }
-    let .Some(at) = s.history.add(mut d.history, mut d.old, mut t.blocks) else { return .NoHistory }
+    let .Some(at) = d.keep_old(s, mut t, if what is .Delete { .Delete } else { .Ordinary }) else { return .NoHistory }
     let past: Option<row.Past> = if is_new { .None } else { .Some(at) }
     if !d.draw_new(b.bytes, key, what, row.Change { txn: t.id, past, deleted: what is .Delete })? { return .Broken }
     let value: node.Value = .Here(d.body)
@@ -209,6 +212,13 @@ priv fn row_in(page: [u8], key: [u8]) -> RowIn fails { node.Fault } {
         .Before(_) => .None
         .Outside => .Outside
     }
+}
+
+/// Puts the record in history.
+fn Draft.keep_old(mut d: Draft, s: Store, mut t: Txn, rank: Rank) -> Option<row.Past> {
+    let at = s.history.add(mut d.history, mut d.old, mut t.blocks)
+    if at.is_some() || rank is .Ordinary { return at }
+    s.history.add_last(mut d.old, mut t.blocks)
 }
 
 /// Writes the history record of a change to what `page` has now. Returns whether it needs cleaning, or nothing if the
@@ -263,13 +273,15 @@ priv fn push_dropped(old: [u8], new: [u8], mut out: Vec<u8>) -> bool {
 /// Lists pages a big value is about to use (R25).
 pub fn Store.note_pages(s: Store, mut w: Worker, mut t: Txn, first: u64, pages: [u64]) fails { Stop } {
     s.begin(mut t, .Ordinary)?
+    s.start(.Ordinary)?
+    defer s.done()
     let bytes: Vec<u8> = []
     for page in pages { bytes.push_u64_le(page) }
     let o = Old { txn: t.id, prev: t.last, what: .Pages { first, pages: PageNumbers.over(bytes) } }
     w.draft.old_at = .None
     w.draft.old.clear()
     o.push_to(mut w.draft.old)
-    let .Some(at) = s.history.add(mut w.draft.history, mut w.draft.old, mut t.blocks) else { fail .HistoryFull }
+    let .Some(at) = w.draft.keep_old(s, mut t, .Ordinary) else { fail .HistoryFull }
     let _ = s.record(.Pages { txn: t.id, at, prev: t.last, first, pages: PageNumbers.over(bytes) }, mut w.draft.record)
     t.last = .Some(at)
 }
@@ -287,9 +299,12 @@ pub fn Store.drop_history(s: Store) needs { std.sys.Fs } { s.history.drop_before
 /// nothing, because the transaction changed nothing. Call this with no big value half saved.
 pub fn Store.commit(s: Store, mut w: Worker, mut t: Txn) -> Option<u64> fails { Stop } {
     if s.wal.is_stopped() { fail .WritesStopped }
+    let logs = t.last.is_some() || !t.blocks.is_empty()
+    if logs { s.start_ending()? }
+    defer { if logs { s.done() } }
     s.stop_waiting(mut t)
     let was = std.mem.replace(mut t, Txn.new())
-    if was.last.is_none() && was.blocks.is_empty() {
+    if !logs {
         if was.id != 0 { s.txns.set(was.id, .None) }
         if was.changes_tables { s.changed_tables(0) }
         s.locks.let_go(was.locks, was.id, 0)
@@ -315,6 +330,9 @@ pub fn Store.undo_to(s: Store, mut w: Worker, mut t: Txn, to: Option<row.Past>) 
 pub fn Store.roll_back(s: Store, mut w: Worker, mut t: Txn) fails { Stop } {
     s.undo_to(mut w, mut t, .None)?
     if s.wal.is_stopped() { fail .WritesStopped }
+    let logs = t.id != 0 && !t.blocks.is_empty()
+    if logs { s.start_ending()? }
+    defer { if logs { s.done() } }
     let was = std.mem.replace(mut t, Txn.new())
     // Plans made by the transaction itself aren't kept, so nothing that was undone is in any.
     if was.changes_tables { s.changed_tables(0) }
@@ -344,23 +362,30 @@ priv fn Store.undo_old(s: Store, mut w: Worker, txn: u64, at: row.Past, bytes: [
         .Row { tree, key, body, .. } => s.restore(mut w, tree, key, txn, o.prev, .Some(body))?
         .Pages { first, pages } => {
             for i in 0..pages.len() { s.free_made(pages.at(i), first, txn)? }
+            s.start_ending()?
             let _ = s.record(.Unmade { txn, next: o.prev }, mut w.draft.record)
+            s.done()
         }
         .Tree { tree, dropped } => {
             if !dropped { s.free_empty_tree(txn, at, tree)? }
+            s.start_ending()?
             let _ = s.record(.Unmade { txn, next: o.prev }, mut w.draft.record)
+            s.done()
         }
     }
     o.prev
 }
 
 priv fn Store.restore(s: Store, mut w: Worker, tree: Tree, key: [u8], txn: u64, next: Option<row.Past>, old: Option<[u8]>) fails { Stop } {
+    w.rank = .Finish
     let frames: [Frame] = s.pager.cache.frames.view_linear()
     let tries: u64 = 0
     let splits: u64 = 0
     loop {
         let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        s.start(w.rank)?
         let how = (frames[at.frame].body.with { mut b => try s.restore_in(mut b, at.page, tree, key, txn, next, old, mut w.draft) }).ok() ?? .Broken
+        s.done()
         match how {
             .Done => {
                 s.pager.cache.touch(at.frame)
@@ -535,12 +560,16 @@ pub fn Store.clean(s: Store, mut w: Worker, mut c: Cleaner) fails { Stop } {
         }
         let .Some(taken) = std.mem.take(mut c.now) else { return }
         let now = taken
-        let how = try s.clean_all(mut w, mut now)
+        let how = try {
+            s.clean_all(mut w, mut now)?
+            s.start_ending()?
+        }
         if how is .Err(stop) {
             c.now = .Some(now)
             fail stop
         }
         let end = s.record(.End { txn: now.txn }, mut w.draft.record)
+        s.done()
         s.txns.add_ended(Ended { txn: now.txn, end, committed: false, last: .None, cleans: false, drops_trees: false, blocks: now.blocks })
         if now.counted { s.txns.cleaned() }
     }
@@ -621,12 +650,15 @@ priv fn Store.free_logged(s: Store, mut f: Freeing, mut c: Cleaning) fails { Sto
 
 priv fn Store.remove_marker(s: Store, mut w: Worker, tree: Tree, key: [u8], txn: u64, past: row.Past) fails { Stop } {
     s.ready()?
+    w.rank = .Finish
     let frames: [Frame] = s.pager.cache.frames.view_linear()
     let tries: u64 = 0
     let splits: u64 = 0
     loop {
         let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        s.start(w.rank)?
         let how = (frames[at.frame].body.with { mut b => try s.remove_marker_in(mut b, at.page, tree, key, txn, past, mut w.draft) }).ok() ?? .Broken
+        s.done()
         match how {
             .Done | .Not { .. } => return
             .Sparse => {
