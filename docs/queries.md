@@ -50,6 +50,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | A unique value is taken, and another transaction is changing other columns of that row | Waits, then `23505` | `23505` at once |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
 | Repeatable read: a row's key changed | "concurrent update" | "concurrent delete", with the same `40001` |
+| A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | May skip the row, if it uses the index | Reads all rows, and fails as Postgres does without the index |
 | Several rows can't be stored | Complains about the first in its order | Complains about the first in ours |
 | Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
 | Two transactions make a table or schema of the same name | The second gets `23505` about an index of the catalog, even with `IF NOT EXISTS` | The second gets what it would get later: `42P07`, or the notice that it exists |

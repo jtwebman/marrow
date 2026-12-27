@@ -256,13 +256,14 @@ None right now.
 - status: doing
 - note: `SIGTERM` and Ctrl-C stop the server in good order (`Loop.stop_on`, `Loop.wind_up`), except on Windows, where Blood's watcher has no file to wait for. Also done: table and column numbers in `RowDescription`, `54011` before anything is changed, `25P02` for portals of a failed transaction, and `VACUUM` beside a query that waits. Decided and written down: `fillfactor` does nothing, a constant that fails is told at `Parse`, and whoever loses a race for a name gets the same error as if they had come later.
 - deps: S4-2
-- do: `update t set a = default where a = 1 or a > a + 1 and a = 58` gave `22003` where stock updated nothing (seen once). Threads that change tables under the race detector. Answers of a pipeline sent together at `Sync` or `Flush`, if that measures faster.
+- do: Threads that change tables under the race detector.
 - done when: each is done with a test, or refused with a clear error and listed in `docs/server.md`.
 
 ### S4-1b Many connections
 - status: todo
 - deps: S4-1
 - note: a rollback of many changes, a big sort in memory and a checkpoint still hold up their loop or thread until they're done. Blood tells the number of CPUs only through FFI, so `--loops` is an option. What a seat and a chair cost (`SEAT_COST`, `CHAIR_COST` in `pkg/front`) is a guess to be measured.
+- also: when a statement has to wait (`Next.Park`), what its pipeline answered so far goes out in a send of its own, so a prepared commit costs two sends and wakes the client twice. Keeping it in `Conn` until the next answer, as stock does, should save that. Measure it.
 - do: one event loop per core, and queries that wait (row lock, commit flush, slow client) set aside without blocking their loop.
 - done when: 100,000 idle connections stay open in a machine or VM limited to 1 GB with no swap (stock Postgres: 383), and still answer queries; memory per connection, kernel included, is in `docs/speed.md`; 10,000 active clients work without errors; the next connection past the limit gets `53300`; and one stuck client or lock never delays the others. A container's own memory count leaves out most socket memory, so measure the whole machine.
 
