@@ -1,0 +1,432 @@
+namespace wire
+
+fn hexed(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+
+/// Everything a message says. `wanted` is for a `Bind`: how many parameters its statement has.
+fn shown(m: Message, wanted: u64) -> str {
+    match m {
+        .SslRequest => "ssl"
+        .GssRequest => "gss"
+        .Startup(s) => {
+            let out = "startup 3.${s.minor} replication ${s.replication} unknown ${s.unknown_options}"
+            let user = try { hexed(s.user()?) } catch { Error { message, .. } => message.clone() }
+            out.push(" user $user database ${hexed(s.database())} options ${hexed(s.options())}")
+            let at: u64 = 0
+            while s.next_setting(mut at) is .Some(pair) { out.push(" ${hexed(pair.name)}=${hexed(pair.value)}") }
+            let unknown: u64 = 0
+            while s.next_unknown(mut unknown) is .Some(name) { out.push(" !${hexed(name)}") }
+            out
+        }
+        .Cancel { process, key } => "cancel $process ${hexed(key)}"
+        .Password(p) => "password ${hexed(p)}"
+        .SaslStart { mechanism, response } => {
+            let given = if response is .Some(r) { hexed(r) } else { "none" }
+            "sasl ${hexed(mechanism)} $given"
+        }
+        .SaslReply(data) => "sasl ${hexed(data)}"
+        .SaslBroken(e) => "sasl broken ${e.message}"
+        .Query(sql) => "query ${hexed(sql)}"
+        .Parse { name, query, types } => {
+            let out = "parse ${hexed(name)} ${hexed(query)}"
+            for i in 0..types.len() { out.push(" ${types.at(i)}") }
+            assert types.at(types.len()) == 0
+            out
+        }
+        .Bind(b) => shown_bind(b, wanted) catch { Error { sqlstate, message, context, .. } => "bind $sqlstate $message $context" }
+        .Describe { target, name } => "describe $target ${hexed(name)}"
+        .Execute { portal, max_rows } => {
+            let most: u32 = max_rows ?? 0
+            "execute ${hexed(portal)} $most"
+        }
+        .Close { target, name } => "close $target ${hexed(name)}"
+        .Sync => "sync"
+        .Flush => "flush"
+        .Terminate => "terminate"
+        .CopyData(data) => "data ${hexed(data)}"
+        .CopyDone => "done"
+        .CopyFail(reason) => "fail ${hexed(reason)}"
+        .Bad(e) => "bad ${e.sqlstate} ${e.message}"
+    }
+}
+
+fn shown_bind(b: Bind, wanted: u64) -> str fails { Error } {
+    let out = "bind ${hexed(b.portal)} ${hexed(b.statement)}"
+    let values = b.values(wanted)?
+    let at = values.start()
+    while values.next_value(mut at)? is .Some(v) {
+        let text = if v.bytes is .Some(bytes) { hexed(bytes) } else { "null" }
+        out.push(" ${v.format}:$text")
+    }
+    let formats = values.finish(mut at)?
+    out.push(" ->")
+    for i in 0..formats.codes.len() / 2 { out.push(" ${formats.code(i)}") }
+    out
+}
+
+/// A message as a client sends it, and what we should make of it.
+struct Sent { bytes: std.bytes.Bytes, text: str, wanted: u64 }
+
+fn sent(kind: u8, body: std.bytes.Bytes, text: str) -> Sent {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(kind)
+    bytes.push_u32_be(body.len().to_u32() + 4)
+    bytes.push_bytes(body)
+    Sent { bytes, text: text.clone(), wanted: 0 }
+}
+
+fn packet(code: u32, body: [u8], text: str) -> Sent {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be(body.len().to_u32() + 8)
+    bytes.push_u32_be(code)
+    bytes.push_bytes(body)
+    Sent { bytes, text: text.clone(), wanted: 0 }
+}
+
+fn random_text(mut t: std.Tape, most: u64) -> str { t.utf8(most).replace("\0", "z") }
+
+fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+fn random_bind(mut t: std.Tape) -> Sent {
+    let body = std.bytes.Bytes.new()
+    let (portal, statement) = (random_text(mut t, 6), random_text(mut t, 6))
+    put_text(mut body, portal)
+    put_text(mut body, statement)
+    let text = "bind ${hexed(portal)} ${hexed(statement)}"
+    let count = t.pick(5)
+    let given: u64 = match t.pick(3) { 0 => 0, 1 => 1, _ => count }
+    let codes: Vec<bool> = []
+    body.push_u16_be(given.to_u16())
+    for _ in 0..given {
+        let is_binary = t.bool()
+        codes.push(is_binary)
+        body.push_u16_be(if is_binary { 1 } else { 0 })
+    }
+    body.push_u16_be(count.to_u16())
+    for i in 0..count {
+        let is_binary = if given == 0 { false } else if given == 1 { codes[0] } else { codes[i] }
+        text.push(if is_binary { " Format.Binary:" } else { " Format.Text:" })
+        if t.pick(4) == 0 {
+            body.push_u32_be(std.u32.MAX)
+            text.push("null")
+            continue
+        }
+        let value: Vec<u8> = if is_binary { t.bytes(9) } else { std.bytes.of_str(random_text(mut t, 9)) }
+        body.push_u32_be(value.len().to_u32())
+        body.push_bytes(value)
+        text.push(hexed(value))
+    }
+    text.push(" ->")
+    let results = t.pick(4)
+    body.push_u16_be(results.to_u16())
+    for _ in 0..results {
+        let code = t.int_span(-2, 2)
+        body.push_u16_be(code.to_i16().to_u16())
+        text.push(" $code")
+    }
+    let s = sent('B', body, text)
+    s.wanted = count
+    s
+}
+
+/// Any message that's allowed once the client is in, except a goodbye.
+fn random_sent(mut t: std.Tape) -> Sent {
+    let body = std.bytes.Bytes.new()
+    match t.pick(9) {
+        0 => {
+            let sql = random_text(mut t, 40)
+            put_text(mut body, sql)
+            sent('Q', body, "query ${hexed(sql)}")
+        }
+        1 => {
+            let (name, sql) = (random_text(mut t, 6), random_text(mut t, 40))
+            put_text(mut body, name)
+            put_text(mut body, sql)
+            let text = "parse ${hexed(name)} ${hexed(sql)}"
+            let count = t.pick(4)
+            body.push_u16_be(count.to_u16())
+            for _ in 0..count {
+                let id = t.draw<u32>()
+                body.push_u32_be(id)
+                text.push(" $id")
+            }
+            sent('P', body, text)
+        }
+        2 | 3 => random_bind(mut t)
+        4 | 5 => {
+            let is_describe = t.bool()
+            let is_statement = t.bool()
+            let name = random_text(mut t, 9)
+            body.push_byte(if is_statement { 'S' } else { 'P' })
+            put_text(mut body, name)
+            let verb = if is_describe { "describe" } else { "close" }
+            let target = if is_statement { "Target.Statement" } else { "Target.Portal" }
+            sent(if is_describe { 'D' } else { 'C' }, body, "$verb $target ${hexed(name)}")
+        }
+        6 => {
+            let name = random_text(mut t, 9)
+            let rows = t.int_span(-2, 1000)
+            put_text(mut body, name)
+            body.push_u32_be(rows.to_i32().to_u32())
+            sent('E', body, "execute ${hexed(name)} ${std.num.max(rows, 0)}")
+        }
+        7 => sent('S', body, "sync")
+        _ => sent('H', body, "flush")
+    }
+}
+
+/// Reads all the bytes in pieces, as an event loop would.
+fn try_stream(mut t: std.Tape) fails { Error } {
+    let messages = t.vec(8, random_sent)
+    let all = std.bytes.Bytes.new()
+    for m in messages { all.push_bytes(m.bytes) }
+    let f = let_in()?
+    let inbox = Inbox.new()
+    let (at, seen): (u64, u64) = (0, 0)
+    while at < all.len() {
+        let end = std.num.min(at + 1 + t.pick(30), all.len())
+        inbox.keep(all.view_range(at, end))
+        at = end
+        loop {
+            let step = f.read(inbox.view(), MAX_MESSAGE)?
+            let used = step.used
+            if step.message is .Some(m) {
+                assert shown(m, messages[seen].wanted) == messages[seen].text
+                assert used == messages[seen].bytes.len()
+                seen += 1
+                inbox.done(used)
+            } else {
+                assert used == 0
+                break
+            }
+        }
+    }
+    assert seen == messages.len() && inbox.is_empty() && inbox.held() == 0
+}
+
+test "every message reads back as it was sent, however it's cut up" (seed: u64) {
+    verify.property(seed: seed * 1_000_000, trials: 4000) { mut t =>
+        try { try_stream(mut t)? } catch { _ => assert false }
+        true
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Stage { Startup, Password, SaslStart, SaslReply, Command, CopyIn }
+
+fn flow_at(stage: Stage) -> Flow {
+    let f = Flow.new()
+    let out = std.bytes.Bytes.new()
+    match stage {
+        .Startup => {}
+        .Password => f.ask_password(mut out)
+        .SaslStart => f.ask_sasl(mut out, ["SCRAM-SHA-256"])
+        .SaslReply => f.continue_sasl(mut out, b"")
+        .Command => f.accept(mut out)
+        .CopyIn => {
+            f.accept(mut out)
+            f.copy_in(mut out, .Text, 1)
+        }
+    }
+    f
+}
+
+fn body(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes)
+    out
+}
+
+fn one_of_each() -> Vec<(Stage, Sent)> {
+    let bind = sent('B', body(b"q\0p\0\0\x01\0\x01\0\x02\0\0\0\x02\0\xff\xff\xff\xff\xff\0\x02\0\0\0\x01"), "bind 71 70 Format.Binary:00ff Format.Binary:null -> 0 1")
+    bind.wanted = 2
+    [
+        (.Startup, packet(80877103, b"", "ssl")), (.Startup, packet(80877104, b"", "gss"))
+        (.Startup, packet(80877102, b"\0\0\x01\x02abcd", "cancel 258 61626364"))
+        (.Startup, packet(3 << 16, b"user\0u\0\0", "startup 3.0 replication Replication.None unknown 0 user 75 database 75 options "))
+        (.Startup, packet((3 << 16) | 9, b"user\0u\0database\0d\0options\0o\0a\0b\0_pq_.x\0y\0replication\0database\0\0"
+            , "startup 3.9 replication Replication.Logical unknown 1 user 75 database 64 options 6f 61=62 !5f70715f2e78"))
+        (.Password, sent('p', body(b"secret\0"), "password 736563726574"))
+        (.SaslStart, sent('p', body(b"m\0\0\0\0\x02ab"), "sasl 6d 6162")), (.SaslStart, sent('p', body(b"m\0\xff\xff\xff\xff"), "sasl 6d none"))
+        (.SaslReply, sent('p', body(b"a\0b"), "sasl 610062"))
+        (.Command, sent('Q', body(b"select\0"), "query 73656c656374")), (.Command, sent('P', body(b"n\0q\0\0\x01\0\0\0\x17"), "parse 6e 71 23"))
+        (.Command, bind), (.Command, sent('D', body(b"Sn\0"), "describe Target.Statement 6e"))
+        (.Command, sent('E', body(b"n\0\0\0\x01\0"), "execute 6e 256")), (.Command, sent('C', body(b"Pn\0"), "close Target.Portal 6e"))
+        (.Command, sent('S', body(b""), "sync")), (.Command, sent('H', body(b""), "flush")), (.Command, sent('X', body(b""), "terminate"))
+        (.CopyIn, sent('d', body(b"1\n"), "data 310a")), (.CopyIn, sent('c', body(b""), "done")), (.CopyIn, sent('f', body(b"no\0"), "fail 6e6f"))
+    ]
+}
+
+test "a message cut at any byte waits for the rest" {
+    for (stage, m) in one_of_each() {
+        for cut in 0..m.bytes.len() {
+            let f = flow_at(stage)
+            let early = f.read(m.bytes.view_range(0, cut), MAX_MESSAGE)?
+            assert early.used == 0 && early.message is .None
+            assert f == flow_at(stage)
+            let more = body(m.bytes)
+            more.push_byte('S')
+            let step = f.read(more, MAX_MESSAGE)?
+            assert step.used == m.bytes.len()
+            let .Some(message) = step.message else { return assert false }
+            assert shown(message, m.wanted) == m.text
+        }
+    }
+}
+
+/// Plays the server's part with every choice taken from `dice`, and notes all that happens.
+struct Pretend { flow: Flow, dice: u64, out: std.bytes.Bytes, events: Vec<str> }
+
+fn Pretend.roll(mut p: Pretend, n: u64) -> u64 {
+    p.dice = p.dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (p.dice >> 33) % n
+}
+
+fn Pretend.fail_with(mut p: Pretend, e: Error) {
+    p.events.push("${e.severity} ${e.sqlstate} ${e.message} ${e.context} ${e.log}")
+    let after = p.flow.failed(mut p.out, e.report())
+    if after is .Ready { p.flow.ready(mut p.out, .Failed) }
+    assert (after is .Close) == p.flow.is_closed()
+}
+
+fn Pretend.let_in(mut p: Pretend) {
+    p.flow.accept(mut p.out)
+    p.flow.ready(mut p.out, .Idle)
+}
+
+fn Pretend.answer(mut p: Pretend, m: Message) {
+    let wanted = p.roll(3)
+    p.events.push(shown(m, wanted))
+    let is_failing = p.roll(8) == 0
+    let problem = Error { severity: if p.roll(9) == 0 { .Fatal } else { .Error }, sqlstate: "XX000", message: "made up" }
+    match m {
+        .Startup(s) => {
+            p.flow.negotiate(mut p.out, s)
+            match p.roll(4) {
+                0 => p.flow.ask_password(mut p.out)
+                1 => p.flow.ask_md5(mut p.out, [1, 2, 3, 4])
+                2 => p.flow.ask_sasl(mut p.out, ["a", "b"])
+                _ => p.let_in()
+            }
+        }
+        .SslRequest | .GssRequest | .Cancel { .. } | .Terminate => {}
+        .Bad(e) | .SaslBroken(e) => p.fail_with(e)
+        _ if is_failing => p.fail_with(problem)
+        .Password(_) => p.let_in()
+        .SaslStart { .. } => p.flow.continue_sasl(mut p.out, b"more")
+        .SaslReply(_) => {
+            p.flow.finish_sasl(mut p.out, b"done")
+            p.let_in()
+        }
+        .Query(_) => if p.roll(3) == 0 { p.flow.copy_in(mut p.out, .Binary, 2) } else { p.flow.ready(mut p.out, .Idle) }
+        .Execute { .. } => if p.roll(2) == 0 { p.flow.copy_in(mut p.out, .Text, 1) } else { push_portal_suspended(mut p.out) }
+        .CopyFail(reason) => p.fail_with(copy_failed(reason))
+        .Sync => p.flow.ready(mut p.out, .InTransaction)
+        _ => {}
+    }
+}
+
+fn Pretend.receive(mut p: Pretend, input: [u8]) -> u64 {
+    let used: u64 = 0
+    let rounds: u64 = 0
+    while !p.flow.is_closed() {
+        rounds += 1
+        assert rounds <= input.len() + 2
+        let flow = p.flow
+        let step = flow.read(input[used..], 500) catch {
+            e => {
+                p.flow = flow
+                p.fail_with(e)
+                assert p.flow.is_closed()
+                break
+            }
+        }
+        p.flow = flow
+        used += step.used
+        assert used <= input.len()
+        let .Some(m) = step.message else { break }
+        p.answer(m)
+    }
+    used
+}
+
+/// Whether these are whole messages, with every error's fields in order.
+fn is_well_formed(out: [u8]) -> bool {
+    if out.starts_with(b"EFATAL:  ") { return out.ends_with(b"\n\0") }
+    let at: u64 = 0
+    while at < out.len() {
+        if at + 5 > out.len() { return false }
+        let len = std.bytes.load_u32_be(out, at + 1).to_u64()
+        if len < 4 || at + 1 + len > out.len() { return false }
+        if out[at] == 'E' {
+            let fields = out[at + 5..at + 1 + len]
+            if !fields.starts_with(b"S") || !fields.ends_with(b"\0\0") { return false }
+        }
+        at += 1 + len
+    }
+    true
+}
+
+/// Good messages with some bytes changed, dropped or repeated, or plain noise.
+fn random_input(mut t: std.Tape) -> std.bytes.Bytes {
+    if t.pick(5) == 0 { return body(t.bytes(60)) }
+    let out = std.bytes.Bytes.new()
+    let samples = one_of_each()
+    for _ in 0..1 + t.pick(6) {
+        if t.bool() { out.push_bytes(random_sent(mut t).bytes) } else { out.push_bytes(samples[t.pick(samples.len())].1.bytes) }
+    }
+    for _ in 0..t.pick(4) {
+        let at = t.pick(out.len())
+        match t.pick(5) {
+            0 => out.truncate(at)
+            1 => out.set(at, 0)
+            2 => out.set(at, 255)
+            3 => out.set(at, out.byte(at) ^ (1u8 << t.pick(8).to_u8()))
+            _ => out.set(at, t.pick(256).to_u8())
+        }
+        if out.is_empty() { break }
+    }
+    out
+}
+
+fn try_damage(mut t: std.Tape) {
+    let input = random_input(mut t)
+    let stage: Stage = match t.pick(8) { 0 => .Startup, 1 => .Password, 2 => .SaslStart, 3 => .SaslReply, 4 => .CopyIn, _ => .Command }
+    let dice = t.draw<u64>()
+    let whole = Pretend { flow: flow_at(stage), dice, out: std.bytes.Bytes.new(), events: [] }
+    let used = whole.receive(input)
+    assert is_well_formed(whole.out)
+    let _ = whole.flow.hung_up(input.view_range(used, input.len()), t.bool())
+
+    let cut_up = Pretend { flow: flow_at(stage), dice, out: std.bytes.Bytes.new(), events: [] }
+    let inbox = Inbox.new()
+    let at: u64 = 0
+    while at < input.len() {
+        let end = std.num.min(at + 1 + t.pick(20), input.len())
+        inbox.keep(input.view_range(at, end))
+        at = end
+        inbox.done(cut_up.receive(inbox.view()))
+    }
+    // Bytes right behind a request for encryption are only noticed if they come along with it.
+    if whole.events.contains("ssl") || whole.events.contains("gss") { return }
+    assert cut_up.events == whole.events
+    assert std.bytes.eq(cut_up.out, whole.out)
+    assert cut_up.flow == whole.flow
+}
+
+test "damaged messages never trap, and are read alike however they're cut up" (seed: u64) {
+    verify.property(seed: seed * 1_000_000 + 7, trials: 4000) { mut t =>
+        try_damage(mut t)
+        true
+    }
+}
+
+test "fuzzed messages" (seed: u64, mut t: std.Tape) { try_damage(mut t) }
+
+test "fuzzed streams" (seed: u64, mut t: std.Tape) { try_stream(mut t)? }
