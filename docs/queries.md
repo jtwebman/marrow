@@ -36,7 +36,7 @@ A sort, an `INSERT` that reads its own table and an `UPDATE` or `DELETE` that ma
 
 - **Sorting:** rows are packed into chunks with their sort key in front, and each full chunk is sorted. If all of them fit, they're merged as rows are asked for. If not, whatever is in memory becomes a sorted run in the file each time memory is full, and in the end the runs are merged. If there isn't memory to read all runs at once, some are merged into longer ones first.
 - **Only neighbouring runs are merged,** so rows that sort alike keep the order they came in.
-- **`LIMIT`** (with `OFFSET`) keeps only the rows that can still be among the first. Later rows that can't be are dropped as soon as their key is known, and runs end at the limit.
+- **`LIMIT`** (with `OFFSET`) keeps only the rows that can still be among the first. Later rows that can't be are dropped as soon as their key is known, and runs end at the limit. What `SELECT` asks for is still worked out for every row, so a mistake in a row past the limit is an error here, where Postgres sometimes stops before it.
 - **Up to 256 rows, or one block, stay as they are.** Packing pays off only for more, and most sorts are small.
 - **Memory:** everything held counts in the database's budget. Once three quarters of it are taken, big sorts use the file, so small statements still get memory. However small a share is, a statement may have four blocks, because merging takes two to read and one to write. If the database can't even spare that, it's `53200`.
 - **One block at a time:** a statement asks for one read or write and stops until it's done. In between it also stops after every 4,096 rows it moves in memory, so others on its thread get their turn.

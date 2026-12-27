@@ -30,7 +30,8 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 
 - **Loop:** `blood check`, `blood test`, then `blood lint` at the end. Fuzz with `blood test --fuzz 30s TARGET`. Profile with `blood profile`.
 - **Testing rhythm** (the user's call, 2026-12-27): don't run everything for every small change. While working, run only the tests that reach what you changed. After about 30 minutes of work, merge the finished branches and run the full set once: all three machines, fuzzing, long random crash runs. Fix what it finds, then commit and push. Run long fuzzing in the background while you write the next piece. Nothing is `done` until it has been through the full set.
-- **Upgrading:** check daily with `gh release list -R anomalyco/blood -L 5`, because it often releases several times a day. If there's a newer release, move to the latest and fix whatever breaks, in its own commit. Read every skipped release's `UPGRADE.md`, change the pin everywhere (`git grep` the old number, including `docker/Dockerfile`), replace `.claude/skills/blood/` with the copy from the new install, and rerun every test on Windows and Linux. Recheck "Things that already bit us" below. If a release has a bug we can't work around, stay put and add a backlog task saying why.
+- **Upgrading:** check daily with `gh release list -R anomalyco/blood -L 5`, because it often releases several times a day. If there's a newer release, move to the latest and fix whatever breaks, in its own commit. Read every skipped release's `UPGRADE.md`, change the pin everywhere (`git grep` the old number, including `docker/Dockerfile`), replace `.claude/skills/blood/` with the copy from the new install, and rerun every test on Windows and Linux. Recheck "Things that already bit us" below. If a release has a bug that stops us, fix it as under **Bugs in Blood**, and stay put only until that's done.
+- **Bugs in Blood: fix Blood, don't work around it** (the user's call, 2026-12-27). Find the cause and fix it, on a branch of the user's fork (`jtwebman/blood`) in a clone of its own, never in `../blood`. Then open an issue at `anomalyco/blood` with a small program that shows the bug and a link to the diff. **No pull requests:** they don't take them from outside. First search their issues and the newest release, in case it's known or fixed. Marrow builds with the newest release plus our fixes until a release has them (S0-C). When one does, drop ours.
 - **Compiler source and docs:** `../blood`. That checkout is newer than our pin, so read files with `git show v0.0.25:path`.
 
 ### Write it the Blood way
@@ -108,6 +109,14 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Lossy text from bytes is `std.text.from_utf8_lossy(bytes)`, lower case for ASCII is `std.text.ascii_lower_str`.
 - `if c { .Some(x) } else { .None }` needs its type on the `let`. A `verify.property` closure must return `true`.
 - In the simulated network, `NetFaults { eagain_one_in: 1 }` is the way to a client that doesn't read. The clock stands still while a socket is ready.
+- A match arm on `try c.f(mut x)` that uses `x` or breaks is refused (`live_view`). Bind the result first.
+- A list of tuples needs a typed `let` before the `for`, and an enum that derives `Copy` can't hold a `Vec`.
+- `for_n_bounded` closures can't capture `std.sys.Signals`, but they can its `poll_fd(..).raw_fd()`.
+- `std.text.push_f32_shortest` writes a whole number of 2^24 or more with all of its digits.
+- `std.sys.MemFs` copies the whole file on every write, so keep files in tests small.
+- `faultdisk`'s `.DiskFull` lasts until the file is reopened, even after `disarm`.
+- A random test that also checks it tried enough should run until it has. A fixed number of rounds fails on rare seeds.
+- To compare small costs on a busy machine, build with `--release --symbols` and count instructions with Callgrind, minus a run of one statement.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
 ### Useful facts, checked on 0.0.25
