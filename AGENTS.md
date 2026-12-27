@@ -7,7 +7,7 @@ Marrow is a new database written in **Blood** (anomalyco/blood). It runs like SQ
 
 ## When the user says "go"
 1. Read `plan.md` and `BACKLOG.md`. Then, once a day, check for a newer Blood (see **Upgrading**) and move to it before starting other work.
-2. Finish anything marked `doing` first. Otherwise take the top `todo` task whose `deps` are all `done`, and set it to `doing`.
+2. Finish anything marked `doing` first. Otherwise take the first task under **What comes first** whose `deps` are all `done`, then the top `todo` one, and set it to `doing`.
 3. Do it until its **done when** holds and the checks pass. Then set it to `done`, add a one-line note on what landed and what the next task must know, and commit.
 4. Carry on with the next task. **Don't stop unless the user says so** (their call, 2026-12-27). At a decision, pick the best option from the evidence, record it with the reason in `plan.md`, tell the user, and keep going. Only something that can't be undone or goes outside this repo waits for them: write it under `## Questions` in the backlog and work on something else.
 5. Found new work? Add a task. Split tasks that are too big instead of half-finishing them.
@@ -17,6 +17,8 @@ Report to the user in plain words: what works now, what you measured, what's nex
 ## Rules that don't bend
 - **No shortcuts.** Do it the correct, best way even when that takes much longer. Weeks of tests, fuzzing and fixing are expected. No stubs passed off as done, no weakened or skipped tests, no "good enough for now" in a design. A task whose tests are thin isn't done.
 - **ACID first.** Never trade it for speed. "Committed" is sent only after the data is flushed. Benchmarks run with full durability on.
+- **Think of who builds with it** (the user's test, 2026-12-27): why have a database, what's built with it, and what would most software engineers expect? That decides what comes first and what a default should be. Sorting is the example: people want it right for their language, and an app can't do it without fetching every row.
+- **Like Postgres, not a copy of it** (the user's call, 2026-12-27). What must match: what drivers, ORMs and the usual tools rely on, right answers, and SQLSTATEs. What needn't: exact words, which of two mistakes is told first, odd corners. Don't spend time or speed on those: teach the comparison to pass over them, and note in the docs what a user could notice. A "done when" that says "the same as stock" means this.
 - **Never a wrong answer.** SQL, types, isolation levels or options we don't support get a clear Postgres-style error with the right SQLSTATE. Never ignore or weaken them silently.
 - **Expected problems are `fails`, not traps:** bad input, overflow, full disk, damaged file, low memory. A trap ends the whole process, so use checked access (`get_view`, not `v[i]`) on anything from the network, SQL or disk. Trap on purpose only when an internal rule is broken.
 - **No `std.Unsafe`, no FFI** in Marrow's own packages.

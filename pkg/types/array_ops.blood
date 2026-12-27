@@ -1,0 +1,465 @@
+/// What SQL does with arrays: `ARRAY[..]`, subscripts, and the functions.
+namespace types
+
+@derive(Copy, Eq)
+pub enum ArrayOp {
+    /// `ARRAY[1, 2]`, and `ARRAY[a, b]` where `a` and `b` are arrays.
+    Make, Nest
+    /// `a[1][2]`
+    Item
+    /// `a[1:2][:3]`. After the array comes a number whose bits say which bounds are written, then all bounds.
+    Slice
+    Append, Prepend, Cat
+    Dims, DimCount, Length, Lower, Upper, Count
+    Fill, Position, Positions, Remove, Replace
+    ToText, FromText
+    Trim, Reverse, Sort
+    Contains, Contained, Overlap
+    /// `width_bucket(5, array[1, 10])`
+    Bucket
+}
+
+/// `of` is the type of the answer.
+pub fn array_call(op: ArrayOp, of: Type, args: [Value], env: Env) -> Value fails { Error } {
+    match op {
+        .Make => {
+            let m = Items.new(of)
+            for v in args { m.push(v)? }
+            .Array(m.finish_plain())
+        }
+        .Nest => .Array(nested(of, args)?)
+        .Append => .Array(with_end(of, args[0], args[1], true)?)
+        .Prepend => .Array(with_end(of, args[1], args[0], false)?)
+        .Cat => joined_arrays(of, args[0], args[1])?
+        .Fill => .Array(filled(of, args)?)
+        .FromText => split_text(of, args)?
+        .Bucket => bucket(args[0], args[1])?
+        _ => {
+            let .Array(a) = args[0] else { return .Null }
+            on_array(op, of, a, args, env)?
+        }
+    }
+}
+
+priv fn on_array(op: ArrayOp, of: Type, a: Array, args: [Value], env: Env) -> Value fails { Error } {
+    match op {
+        .Item => item_at(a, args[1..])
+        .Slice => slice(of, a, args)?
+        .Dims => if a.dim_count() == 0 { .Null } else { .Text(shown_dims(a.dims())) }
+        .DimCount => if a.dim_count() == 0 { .Null } else { .Int4(a.dim_count().to_i32()) }
+        .Count => .Int4(a.count.to_i32())
+        .Length | .Lower | .Upper => {
+            let .Int4(k) = args[1] else { return .Null }
+            if k < 1 || k.to_i64() > a.dim_count().to_i64() { return .Null }
+            let d = a.dim((k - 1).to_u64())
+            .Int4(match op { .Length => d.len.to_i32(), .Lower => d.low, _ => d.last().to_i32() })
+        }
+        .Position => position_of(a, args)?
+        .Positions => {
+            let m = Items.new(of)
+            for i in places_of(a, args[1], "searching for elements in")? { m.push(.Int4(a.dim(0).low + i.to_i32()))? }
+            .Array(m.finish_plain())
+        }
+        .Remove => {
+            let gone = places_of(a, args[1], "removing elements from")?
+            if gone.is_empty() { return .Array(a.clone()) }
+            if gone.len() == a.count { return .Array(Array.empty(of)) }
+            let m = Items.new(of)
+            let next: u64 = 0
+            for i in 0..a.count { if next < gone.len() && gone[next] == i { next += 1 } else { m.push_from(a, i)? } }
+            let d = Dim { len: m.count.to_u32(), low: a.dim(0).low }
+            .Array(m.finish([d]))
+        }
+        .Replace => {
+            let m = Items.new(of)
+            for i in 0..a.count { if is_same_item(a.get(i), args[1])? { m.push(args[2])? } else { m.push_from(a, i)? } }
+            .Array(m.finish(a.dims()))
+        }
+        .ToText => {
+            let .Text(between) = args[1] else { return .Null }
+            let null: Option<str> = if args.len() > 2 && args[2] is .Text(s) { .Some(s.clone()) } else { .None }
+            .Text(text_of(a, between, null, env)?)
+        }
+        .Trim => {
+            let .Int4(n) = args[1] else { return .Null }
+            let len: i32 = if a.dim_count() == 0 { 0 } else { a.dim(0).len.to_i32() }
+            if n < 0 || n > len { fail array_error("2202E", "number of elements to trim must be between 0 and $len") }
+            .Array(first_rows(of, a, (len - n).to_u32())?)
+        }
+        .Reverse => {
+            if a.count == 0 { return .Array(a.clone()) }
+            let rows = a.dim(0).len.to_u64()
+            let order: Vec<u64> = []
+            for r in 0..rows { order.push(rows - 1 - r) }
+            .Array(in_order(of, a, order)?)
+        }
+        .Sort => {
+            let descending = args.len() > 1 && args[1] is .Bool(true)
+            let nulls_first = if args.len() > 2 { args[2] is .Bool(true) } else { descending }
+            .Array(sorted(of, a, SortOrder { descending, nulls_first })?)
+        }
+        .Contains | .Contained | .Overlap => {
+            let .Array(b) = args[1] else { return .Null }
+            .Bool(match op { .Contains => has_all(a, b)?, .Contained => has_all(b, a)?, _ => has_any(a, b)? })
+        }
+        _ => .Null
+    }
+}
+
+priv fn array_error(code: str, message: str) -> Error { .Array { code: code.clone(), message: message.clone(), detail: "" } }
+
+/// The last subscript, or the one before the first when there's none.
+priv fn Dim.last(d: Dim) -> i64 { d.low.to_i64() + d.len.to_i64() - 1 }
+
+priv fn shown_dims(dims: [Dim]) -> str {
+    let out: str = ""
+    for d in dims { out.push("[${d.low}:${d.last()}]") }
+    out
+}
+
+/// Looking for a null finds nulls.
+priv fn is_same_item(x: Value, y: Value) -> bool fails { Error } {
+    if x.is_null() || y.is_null() { return x.is_null() && y.is_null() }
+    x.compare(y)? is .Some(.Equal)
+}
+
+// ---- putting together ----
+
+priv fn nested(of: Type, args: [Value]) -> Array fails { Error } {
+    let inner: Vec<Dim> = []
+    let gaps = false
+    let m = Items.new(of)
+    for v in args {
+        let .Array(a) = v else {
+            gaps = true
+            continue
+        }
+        if a.count == 0 {
+            gaps = true
+            continue
+        }
+        if inner.is_empty() { inner = a.dims() } else if !has_lengths(a.dims(), inner) { fail uneven() }
+        for i in 0..a.count { m.push_from(a, i)? }
+    }
+    if inner.is_empty() { return Array.empty(of) }
+    if gaps { fail uneven() }
+    if inner.len() == MAX_DIMS { fail too_many_dims() }
+    let dims: Vec<Dim> = [Dim { len: args.len().to_u32(), low: 1 }]
+    for d in inner { dims.push(d) }
+    count_of(dims)?
+    m.finish(dims)
+}
+
+priv fn uneven() -> Error { array_error("2202E", "multidimensional arrays must have array expressions with matching dimensions") }
+
+priv fn has_lengths(a: [Dim], b: [Dim]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].len != b[i].len { return false } }
+    true
+}
+
+/// One more element behind or in front. A null array is an empty one.
+priv fn with_end(of: Type, given: Value, x: Value, behind: bool) -> Array fails { Error } {
+    let a = if given is .Array(a) { a.clone() } else { Array.empty(of) }
+    if a.dim_count() > 1 { fail array_error("22000", "argument must be empty or one-dimensional array") }
+    let low: i32 = if a.count == 0 { 1 } else { a.dim(0).low }
+    let m = Items.new(of)
+    if !behind { m.push(x)? }
+    for i in 0..a.count { m.push_from(a, i)? }
+    if behind { m.push(x)? }
+    let dims = [Dim { len: m.count.to_u32(), low }]
+    count_of(dims)?
+    m.finish(dims)
+}
+
+/// Two arrays of as many dimensions, or one that's an element of the other.
+priv fn joined_arrays(of: Type, x: Value, y: Value) -> Value fails { Error } {
+    let .Array(a) = x else { return y.clone() }
+    let .Array(b) = y else { return x.clone() }
+    if a.count == 0 { return y.clone() }
+    if b.count == 0 { return x.clone() }
+    let (p, q) = (a.dims(), b.dims())
+    let dims: Vec<Dim> = []
+    if p.len() == q.len() && has_lengths(p[1..], q[1..]) {
+        dims = p.clone()
+        dims[0].len = p[0].len + q[0].len
+    } else if p.len() == q.len() + 1 && has_lengths(p[1..], q) {
+        dims = p.clone()
+        dims[0].len = p[0].len + 1
+    } else if q.len() == p.len() + 1 && has_lengths(q[1..], p) {
+        dims = q.clone()
+        dims[0].len = q[0].len + 1
+    } else {
+        fail .Array {
+            code: "2202E", message: "cannot concatenate incompatible arrays"
+            detail: "Arrays with dimensions ${shown_dims(p)} and ${shown_dims(q)} are not compatible for concatenation."
+        }
+    }
+    count_of(dims)?
+    let m = Items.new(of)
+    for i in 0..a.count { m.push_from(a, i)? }
+    for i in 0..b.count { m.push_from(b, i)? }
+    .Array(m.finish(dims))
+}
+
+/// `array_fill(value, lengths)`, with where each dimension starts as a third.
+priv fn filled(of: Type, args: [Value]) -> Array fails { Error } {
+    let lens = fill_numbers(args[1])?
+    let lows = if args.len() > 2 { fill_numbers(args[2])? } else { Vec.filled(lens.len(), 1i32) }
+    if lens.len() > MAX_DIMS { fail too_many_dims() }
+    if lows.len() != lens.len() { fail array_error("2202E", "wrong number of array subscripts") }
+    let dims: Vec<Dim> = []
+    for i in 0..lens.len() {
+        if lens[i] < 0 { fail too_many() }
+        dims.push(Dim { len: lens[i].to_u32(), low: lows[i] })
+    }
+    let count = count_of(dims)?
+    if count == 0 { return Array.empty(of) }
+    let m = Items.new(of)
+    for _ in 0..count { m.push(args[0])? }
+    m.finish(dims)
+}
+
+priv fn fill_numbers(v: Value) -> Vec<i32> fails { Error } {
+    let .Array(a) = v else { fail array_error("22004", "dimension array or low bound array cannot be null") }
+    if a.dim_count() > 1 { fail array_error("2202E", "wrong number of array subscripts") }
+    let all: Vec<i32> = []
+    for i in 0..a.count {
+        let .Int4(x) = a.get(i) else { fail array_error("22004", "dimension values cannot be null") }
+        all.push(x)
+    }
+    all
+}
+
+/// `string_to_array(text, between, null)`. Without `between` every character is an element.
+priv fn split_text(of: Type, args: [Value]) -> Value fails { Error } {
+    let .Text(s) = args[0] else { return .Null }
+    let null: Option<str> = if args.len() > 2 && args[2] is .Text(n) { .Some(n.clone()) } else { .None }
+    let m = Items.new(of)
+    let from: u64 = 0
+    while from < s.len() {
+        let to = s.len()
+        let next = to
+        if args[1] is .Text(between) {
+            let at = if between.is_empty() { to } else { s.find_from(between, from) ?? to }
+            if at < to {
+                to = at
+                next = at + between.len()
+                // What comes after the last one is an element too, though it's empty.
+                if next == s.len() {
+                    m.push(split_item(s[from..to].clone(), null))?
+                    m.push(split_item("", null))?
+                    break
+                }
+            }
+        } else {
+            to = from + 1
+            while to < s.len() && !s.is_char_boundary(to) { to += 1 }
+            next = to
+        }
+        m.push(split_item(s[from..to].clone(), null))?
+        from = next
+    }
+    .Array(m.finish_plain())
+}
+
+priv fn split_item(move s: str, null: Option<str>) -> Value { if null is .Some(n) && n == s { .Null } else { .Text(move s) } }
+
+priv fn text_of(a: Array, between: str, null: Option<str>, env: Env) -> str fails { Error } {
+    let out: str = ""
+    let first = true
+    for i in 0..a.count {
+        if a.is_null(i) && null is .None { continue }
+        if !first { out.push(between) }
+        first = false
+        if a.is_null(i) { out.push(null ?? "") } else { a.get(i).push_text(mut out, env) }
+        if out.len() > MAX_ARRAY_BYTES { fail array_error("54000", "a text can't be longer than $MAX_ARRAY_BYTES bytes") }
+    }
+    out
+}
+
+// ---- taking apart ----
+
+/// Null for a subscript that's null or outside, and when there are too few or too many of them.
+priv fn item_at(a: Array, subs: [Value]) -> Value {
+    if subs.len() != a.dim_count() { return .Null }
+    let at: u64 = 0
+    for k in 0..subs.len() {
+        let .Int4(x) = subs[k] else { return .Null }
+        let d = a.dim(k)
+        if x < d.low || x.to_i64() > d.last() { return .Null }
+        at = at * d.len.to_u64() + (x.to_i64() - d.low.to_i64()).to_u64()
+    }
+    a.get(at)
+}
+
+priv fn slice(of: Type, a: Array, args: [Value]) -> Value fails { Error } {
+    let .Int4(written) = args[1] else { return .Null }
+    let bounds = args[2..]
+    let n = a.dim_count()
+    let starts: Vec<u64> = []
+    let dims: Vec<Dim> = []
+    let fits = n > 0 && bounds.len() / 2 <= n
+    for i in 0..bounds.len() { if written & (1i32 << i.to_i32()) != 0 && bounds[i].is_null() { return .Null } }
+    if !fits { return .Array(Array.empty(of)) }
+    for k in 0..n {
+        let d = a.dim(k)
+        let (from, to) = (d.low.to_i64(), d.last())
+        if 2 * k < bounds.len() {
+            if bounds[2 * k] is .Int4(x) { from = std.num.max(from, x.to_i64()) }
+            if bounds[2 * k + 1] is .Int4(x) { to = std.num.min(to, x.to_i64()) }
+        }
+        if from > to { return .Array(Array.empty(of)) }
+        starts.push((from - d.low.to_i64()).to_u64())
+        dims.push(Dim { len: (to - from + 1).to_u32(), low: 1 })
+    }
+    .Array(part(of, a, starts, dims)?)
+}
+
+/// The elements from `starts` on, `dims` of them, row by row.
+priv fn part(of: Type, a: Array, starts: [u64], dims: [Dim]) -> Array fails { Error } {
+    let last = dims.len() - 1
+    let run = dims[last].len.to_u64()
+    let rows = count_of(dims)? / run
+    let m = Items.new(of)
+    for r in 0..rows {
+        // Which row, read from the last dimension but one.
+        let left = r
+        let at: u64 = 0
+        let size: u64 = a.dim(last).len.to_u64()
+        let k = last
+        while k > 0 {
+            k -= 1
+            let len = dims[k].len.to_u64()
+            at += (starts[k] + left % len) * size
+            left = left / len
+            size = size * a.dim(k).len.to_u64()
+        }
+        at += starts[last]
+        for i in at..at + run { m.push_from(a, i)? }
+    }
+    m.finish(dims)
+}
+
+priv fn first_rows(of: Type, a: Array, rows: u32) -> Array fails { Error } {
+    if a.count == 0 || rows == 0 { return Array.empty(of) }
+    let dims: Vec<Dim> = []
+    for d in a.dims() { dims.push(Dim { len: d.len, low: 1 }) }
+    dims[0].len = rows
+    part(of, a, Vec.filled(dims.len(), 0u64), dims)?
+}
+
+/// The parts of the first dimension in another order.
+priv fn in_order(of: Type, a: Array, order: [u64]) -> Array fails { Error } {
+    let size = a.count / order.len()
+    let m = Items.new(of)
+    for r in order { for i in r * size..(r + 1) * size { m.push_from(a, i)? } }
+    m.finish(a.dims())
+}
+
+// ---- looking ----
+
+priv fn position_of(a: Array, args: [Value]) -> Value fails { Error } {
+    let from: i32 = std.i32.MIN
+    if args.len() > 2 {
+        let .Int4(x) = args[2] else { fail array_error("22004", "initial position must not be null") }
+        from = x
+    }
+    if a.dim_count() > 1 { fail array_error("0A000", "searching for elements in multidimensional arrays is not supported") }
+    for i in 0..a.count {
+        let at = a.dim(0).low + i.to_i32()
+        if at >= from && is_same_item(a.get(i), args[1])? { return .Int4(at) }
+    }
+    .Null
+}
+
+/// `what` is what an error says can't be done.
+priv fn places_of(a: Array, x: Value, what: str) -> Vec<u64> fails { Error } {
+    if a.dim_count() > 1 { fail array_error("0A000", "$what multidimensional arrays is not supported") }
+    let all: Vec<u64> = []
+    for i in 0..a.count { if is_same_item(a.get(i), x)? { all.push(i) } }
+    all
+}
+
+priv fn sorted(of: Type, a: Array, order: SortOrder) -> Array fails { Error } {
+    if a.count == 0 || a.dim(0).len < 2 { return a.clone() }
+    if !a.of.has_order() { fail array_error("42883", "could not identify a comparison function for type ${a.item.name()}") }
+    let rows = a.dim(0).len.to_u64()
+    let size = a.count / rows
+    let values: Vec<Value> = []
+    for i in 0..a.count { values.push(a.get(i)) }
+    let places: Vec<u64> = []
+    for r in 0..rows { places.push(r) }
+    places.sort_by { p, q => compare_rows(values, p * size, q * size, size, order)? }?
+    in_order(of, a, places)?
+}
+
+priv fn compare_rows(values: [Value], p: u64, q: u64, size: u64, order: SortOrder) -> std.Ordering fails { Error } {
+    if size == 1 { return values[p].compare_sorted(values[q], order)? }
+    for i in 0..size {
+        let c = values[p + i].compare_sorted(values[q + i], ASC)?
+        if !(c is .Equal) { return if order.descending { c.reverse() } else { c } }
+    }
+    .Equal
+}
+
+/// From this many comparisons on, sorting one side first pays.
+priv const MANY_PAIRS: u64 = 256
+
+priv struct Lookup { values: Vec<Value>, sorted: bool }
+
+/// The elements of `a` that aren't null, ready to look for `count` values.
+priv fn Lookup.of(a: Array, count: u64) -> Lookup fails { Error } {
+    let values: Vec<Value> = []
+    for i in 0..a.count { if !a.is_null(i) { values.push(a.get(i)) } }
+    let sorted = a.of.has_order() && a.count * count > MANY_PAIRS
+    if sorted { values.sort_by { x, y => x.compare_sorted(y, ASC)? }? }
+    Lookup { values, sorted }
+}
+
+priv fn Lookup.has(l: Lookup, x: Value) -> bool fails { Error } {
+    if !l.sorted {
+        for v in l.values { if v.compare(x)? is .Some(.Equal) { return true } }
+        return false
+    }
+    let lo: u64 = 0
+    let hi = l.values.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match l.values[mid].compare(x)? {
+            .Some(.Less) => lo = mid + 1
+            .Some(.Greater) => hi = mid
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Is every element of `b` in `a`? A null is in nothing.
+priv fn has_all(a: Array, b: Array) -> bool fails { Error } {
+    if b.has_nulls() { return false }
+    let in_a = Lookup.of(a, b.count)?
+    for i in 0..b.count { if !in_a.has(b.get(i))? { return false } }
+    true
+}
+
+priv fn has_any(a: Array, b: Array) -> bool fails { Error } {
+    let in_a = Lookup.of(a, b.count)?
+    for i in 0..b.count { if !b.is_null(i) && in_a.has(b.get(i))? { return true } }
+    false
+}
+
+/// How many of the sorted thresholds aren't above `x`.
+priv fn bucket(x: Value, thresholds: Value) -> Value fails { Error } {
+    let .Array(a) = thresholds else { return .Null }
+    if x.is_null() { return .Null }
+    if a.dim_count() > 1 { fail array_error("2202E", "thresholds must be one-dimensional array") }
+    if a.has_nulls() { fail array_error("22004", "thresholds array must not contain NULLs") }
+    let lo: u64 = 0
+    let hi = a.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if x.compare(a.get(mid))? is .Some(.Less) { hi = mid } else { lo = mid + 1 }
+    }
+    .Int4(lo.to_i32())
+}
