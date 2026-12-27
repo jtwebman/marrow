@@ -1,0 +1,860 @@
+namespace sql
+
+/// Statements with semicolons between them. Empty ones don't count.
+pub fn Parser.statements(mut p: Parser) fails { Error } {
+    loop {
+        if !(p.tok() is .Semicolon | .Eof) {
+            let from = p.at()
+            let stmt = p.statement()?
+            p.ast.statements.push(Statement { stmt, from, to: p.at() })
+        }
+        if p.tok() is .Eof { return }
+        let _ = p.expect(.Semicolon)?
+    }
+}
+
+pub fn Parser.add_stmt(mut p: Parser, stmt: Stmt) -> Id<Stmt> { append(mut p.ast.stmts, stmt) }
+
+/// Stands in the tree for what `cannot` refused. Nobody gets to see it.
+pub fn Parser.nothing(mut p: Parser) -> Id<Stmt> { p.add_stmt(.Checkpoint { options: List {} }) }
+
+/// The current keyword in capitals.
+pub fn Parser.shown_word(p: Parser) -> str { std.text.ascii_upper_str(KEYWORDS[p.cur.word - 1].text) }
+
+priv fn Parser.statement(mut p: Parser) -> Id<Stmt> fails { Error } {
+    match p.tok() {
+        .Create => {
+            let _ = p.skip()
+            p.create()?
+        }
+        .Drop => {
+            let _ = p.skip()
+            p.drop()?
+        }
+        .Begin | .Start | .Commit | .End | .Rollback | .Abort | .Savepoint | .Release => p.transaction()?
+        .Set => {
+            if p.peek() is .Constraints && !(p.peek2() is .To | .From | .Equal | .Dot) { fail p.cannot_parse("SET CONSTRAINTS", p.at()) }
+            let _ = p.skip()
+            p.set()?
+        }
+        .Reset => {
+            let _ = p.skip()
+            if p.eat(.All) { return p.add_stmt(.Reset { name: .None }) }
+            let name = p.setting_to_read()?
+            p.add_stmt(.Reset { name: .Some(name) })
+        }
+        .Show => {
+            let _ = p.skip()
+            let name = if p.eat(.All) { p.lex.add_text("all") } else { p.setting_to_read()? }
+            p.add_stmt(.Show { name })
+        }
+        .Truncate => p.truncate()?
+        .Vacuum => p.vacuum()?
+        .Analyze | .Analyse => {
+            let _ = p.skip()
+            let mark = p.mark()
+            let options = if p.tok() is .LParen { p.utility_options()? } else {
+                p.flag(.Verbose, "verbose")
+                p.list_since(mark)
+            }
+            let tables = p.vacuum_tables()?
+            p.add_stmt(.Analyze { options, tables })
+        }
+        .Checkpoint => {
+            let _ = p.skip()
+            let options: List<Setting> = if p.tok() is .LParen { p.utility_options()? } else { List {} }
+            p.add_stmt(.Checkpoint { options })
+        }
+        .Explain => p.explain()?
+        .Copy => p.copy_table()?
+        .Alter | .Prepare | .Execute | .Deallocate | .Declare | .Fetch | .Move | .Close | .Grant | .Revoke | .Cluster | .Repack | .Reindex | .Comment | .Security | .Lock | .Listen | .Unlisten | .Notify | .Load | .Discard | .Do | .Call | .Refresh | .Reassign | .Import | .Wait => {
+            fail p.cannot_parse(p.shown_word(), p.at())
+        }
+        _ => p.preparable()?
+    }
+}
+
+/// What can be prepared, explained, copied and put in WITH.
+pub fn Parser.preparable(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let with_at = p.with_clause()?
+    match p.tok() {
+        .Insert => p.insert()?
+        .Update => p.update()?
+        .Delete => p.delete()?
+        .Merge => fail p.cannot_parse("MERGE", p.at())
+        .Select | .Values | .Table | .LParen => {
+            let select = p.select_rest(with_at)?
+            p.add_stmt(.Select { select })
+        }
+        _ => fail p.unexpected()
+    }
+}
+
+// INSERT, UPDATE and DELETE
+
+priv fn Parser.insert(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let _ = p.expect(.Into)?
+    let into = p.qualified_name()?
+    if p.eat(.As) { p.name_table(into)? }
+    let columns: List<Place> = List {}
+    let source: Option<Id<Select>> = .None
+    if p.eat(.Default) {
+        let _ = p.expect(.Values)?
+    } else {
+        if p.tok() is .LParen {
+            let next = p.peek()
+            if !(next is .Select | .Table | .With | .WithLa | .LParen || (next is .Values && p.peek2() is .LParen)) {
+                columns = p.places_in_parens()?
+            }
+        }
+        if p.tok() is .Overriding {
+            p.cannot("OVERRIDING", p.skip())
+            if !p.eat(.User) { let _ = p.expect(.System)? }
+            let _ = p.expect(.Value)?
+        }
+        source = .Some(p.select()?)
+    }
+    if p.tok() is .On { p.on_conflict()? }
+    let returning = p.returning()?
+    p.add_stmt(.Insert(Insert { into, columns, source, returning }))
+}
+
+priv fn Parser.name_table(mut p: Parser, table: Id<From>) fails { Error } {
+    let name = p.name()?
+    p.ast.froms[table.at].alias = .Some(Alias { name, columns: Names {} })
+}
+
+/// Reads ON CONFLICT, which we can't do yet.
+priv fn Parser.on_conflict(mut p: Parser) fails { Error } {
+    p.cannot("ON CONFLICT", p.skip())
+    let _ = p.expect(.Conflict)?
+    if p.tok() is .LParen {
+        p.index_elements()?
+        let _ = p.where_clause()?
+    } else if p.eat(.On) {
+        let _ = p.expect(.Constraint)?
+        let _ = p.name()?
+    }
+    let _ = p.expect(.Do)?
+    if p.eat(.Select) {
+        if p.tok() is .For { let _ = p.lock_strength()? }
+        let _ = p.where_clause()?
+    } else if p.eat(.Update) {
+        let _ = p.expect(.Set)?
+        let _ = p.assigns()?
+        let _ = p.where_clause()?
+    } else {
+        let _ = p.expect(.Nothing)?
+    }
+}
+
+/// `(a, (b + 1) COLLATE "C" text_ops DESC NULLS FIRST)`, only to check it.
+priv fn Parser.index_elements(mut p: Parser) fails { Error } {
+    let _ = p.expect(.LParen)?
+    loop {
+        if p.tok() is .LParen {
+            let _ = p.expr_in_parens()?
+        } else if p.starts_special_call() || p.is_call() {
+            let _ = p.bare_call()?
+        } else {
+            let _ = p.name()?
+        }
+        if p.eat(.Collate) { let _ = p.dotted_name()? }
+        if p.cur.is_column_name() {
+            let _ = p.dotted_name()?
+            if p.tok() is .LParen { let _ = p.storage_options()? }
+        }
+        if !p.eat(.Asc) { let _ = p.eat(.Desc) }
+        let _ = p.nulls_order()?
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.RParen)?
+}
+
+/// Whether a function call starts here, for places where the only other thing is a column's name.
+priv fn Parser.is_call(mut p: Parser) -> bool {
+    if p.cur.is_function_name() && p.peek() is .LParen { return true }
+    p.cur.is_column_name() && p.peek() is .Dot || p.cur.is_function_name() && !p.cur.is_column_name()
+}
+
+/// `a, b.c[1]`
+priv fn Parser.places(mut p: Parser) -> List<Place> fails { Error } {
+    let mark = p.mark()
+    loop {
+        let place = p.place()?
+        p.push(place)
+        if !p.eat(.Comma) { return p.list_since(mark) }
+    }
+}
+
+priv fn Parser.places_in_parens(mut p: Parser) -> List<Place> fails { Error } {
+    let _ = p.expect(.LParen)?
+    let places = p.places()?
+    let _ = p.expect(.RParen)?
+    places
+}
+
+priv fn Parser.place(mut p: Parser) -> Id<Place> fails { Error } {
+    let at = p.at()
+    let name = p.name()?
+    let steps = p.sound_path(.None, false)?.steps
+    append(mut p.ast.places, .Column { name, steps, at })
+}
+
+/// SET's list in UPDATE
+priv fn Parser.assigns(mut p: Parser) -> List<Assign> fails { Error } {
+    let mark = p.mark()
+    loop {
+        let places = if p.tok() is .LParen {
+            p.places_in_parens()?
+        } else {
+            let place = p.place()?
+            p.list_of(place)
+        }
+        let _ = p.expect(.Equal)?
+        let value = p.expr()?
+        p.push(append(mut p.ast.assigns, Assign { places, value }))
+        if !p.eat(.Comma) { return p.list_since(mark) }
+    }
+}
+
+/// The table to change, where a bare SET isn't an alias.
+priv fn Parser.changed_table(mut p: Parser) -> Id<From> fails { Error } {
+    let table = p.table_name()?
+    if p.eat(.As) || (p.cur.is_column_name() && !(p.tok() is .Set)) { p.name_table(table)? }
+    table
+}
+
+priv fn Parser.where_or_cursor(mut p: Parser) -> Option<Id<Expr>> fails { Error } {
+    if p.tok() is .Where && p.peek() is .Current && p.peek2() is .Of {
+        p.cannot("WHERE CURRENT OF", p.skip())
+        let _ = p.skip()
+        let _ = p.skip()
+        let _ = p.name()?
+        return .None
+    }
+    p.where_clause()?
+}
+
+priv fn Parser.update(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let table = p.changed_table()?
+    let _ = p.expect(.Set)?
+    let assigns = p.assigns()?
+    let sources: List<From> = if p.eat(.From) { p.from_list()? } else { List {} }
+    let filter = p.where_or_cursor()?
+    let returning = p.returning()?
+    p.add_stmt(.Update(Update { table, assigns, sources, filter, returning }))
+}
+
+priv fn Parser.delete(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let _ = p.expect(.From)?
+    let table = p.changed_table()?
+    let sources: List<From> = if p.eat(.Using) { p.from_list()? } else { List {} }
+    let filter = p.where_or_cursor()?
+    let returning = p.returning()?
+    p.add_stmt(.Delete(Delete { table, sources, filter, returning }))
+}
+
+priv fn Parser.returning(mut p: Parser) -> Option<Returning> fails { Error } {
+    if !p.eat(.Returning) { return .None }
+    let old_row: Option<Text> = .None
+    let new_row: Option<Text> = .None
+    if p.eat(.With) {
+        let _ = p.expect(.LParen)?
+        loop {
+            let at = p.at()
+            let old = p.eat(.Old)
+            if !old { let _ = p.expect(.New)? }
+            let _ = p.expect(.As)?
+            let name = p.name()?
+            let before = if old { old_row } else { new_row }
+            if before is .Some(_) {
+                p.refuse_later(.SyntaxError, if old { "OLD cannot be specified multiple times" } else { "NEW cannot be specified multiple times" }, at)
+            }
+            if old { old_row = .Some(name) } else { new_row = .Some(name) }
+            if !p.eat(.Comma) { break }
+        }
+        let _ = p.expect(.RParen)?
+    }
+    .Some(Returning { old_row, new_row, targets: p.targets()? })
+}
+
+// Transactions
+
+priv fn Parser.transaction(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let at = p.at()
+    let tok = p.take().tok
+    match tok {
+        .Begin | .Start => {
+            if tok is .Start { let _ = p.expect(.Transaction)? } else { p.transaction_word() }
+            let modes = if p.starts_mode() { p.modes()? } else { Modes {} }
+            return p.add_stmt(.Begin { modes })
+        }
+        .Savepoint => {
+            let name = p.name()?
+            return p.add_stmt(.Savepoint { name })
+        }
+        .Release => {
+            let name = p.savepoint()?
+            return p.add_stmt(.Release { name })
+        }
+        _ => {}
+    }
+    let commit = tok is .Commit | .End
+    if tok is .Commit | .Rollback && p.eat(.Prepared) {
+        p.cannot("two-phase commit", at)
+        let _ = p.string()?
+        return p.nothing()
+    }
+    p.transaction_word()
+    if tok is .Rollback && p.eat(.To) {
+        let name = p.savepoint()?
+        return p.add_stmt(.RollbackTo { name })
+    }
+    let chain = false
+    if p.eat(.And) {
+        chain = !p.eat(.No)
+        let _ = p.expect(.Chain)?
+    }
+    p.add_stmt(if commit { .Commit { chain } } else { .Rollback { chain } })
+}
+
+/// WORK and TRANSACTION, which mean nothing.
+priv fn Parser.transaction_word(mut p: Parser) { if !p.eat(.Work) { let _ = p.eat(.Transaction) } }
+
+/// `[SAVEPOINT] name`, where the name could be "savepoint" too.
+priv fn Parser.savepoint(mut p: Parser) -> Text fails { Error } {
+    if p.tok() is .Savepoint {
+        let _ = p.peek()
+        if p.ahead is .Some(t) && t.is_column_name() { let _ = p.skip() }
+    }
+    p.name()?
+}
+
+priv fn Parser.starts_mode(p: Parser) -> bool { p.tok() is .Isolation | .Read | .Deferrable | .Not }
+
+/// ISOLATION LEVEL and so on. The commas between them may be left out.
+priv fn Parser.modes(mut p: Parser) -> Modes fails { Error } {
+    let modes = Modes {}
+    loop {
+        match p.tok() {
+            .Isolation => {
+                let _ = p.skip()
+                let _ = p.expect(.Level)?
+                modes.isolation = .Some(p.isolation()?)
+            }
+            .Read => {
+                let _ = p.skip()
+                let only = p.eat(.Only)
+                if !only { let _ = p.expect(.Write)? }
+                modes.read_only = .Some(only)
+            }
+            .Deferrable | .Not => {
+                let not = p.eat(.Not)
+                let _ = p.expect(.Deferrable)?
+                modes.deferrable = .Some(!not)
+            }
+            _ => fail p.unexpected()
+        }
+        if !p.eat(.Comma) && !p.starts_mode() { return modes }
+    }
+}
+
+priv fn Parser.isolation(mut p: Parser) -> Isolation fails { Error } {
+    if p.eat(.Serializable) { return .Serializable }
+    if p.eat(.Repeatable) {
+        let _ = p.expect(.Read)?
+        return .RepeatableRead
+    }
+    let _ = p.expect(.Read)?
+    if p.eat(.Uncommitted) { return .ReadUncommitted }
+    let _ = p.expect(.Committed)?
+    .ReadCommitted
+}
+
+// SET, SHOW and RESET
+
+/// Whether a setting's name ends here, so the word before is that name and not syntax.
+priv fn ends_setting(tok: Tok) -> bool { tok is .To | .From | .Equal | .Dot }
+
+/// `a.b`, as one name
+priv fn Parser.setting_name(mut p: Parser) -> Text fails { Error } {
+    let first = p.name()?
+    if !(p.tok() is .Dot) { return first }
+    let whole = p.lex.text(first).to_owned()
+    while p.eat(.Dot) {
+        let next = p.name()?
+        whole.push(".")
+        whole.push(p.lex.text(next))
+    }
+    p.lex.add_text(whole)
+}
+
+/// The setting for SHOW and RESET, where some names have syntax of their own.
+priv fn Parser.setting_to_read(mut p: Parser) -> Text fails { Error } {
+    match p.tok() {
+        .Time => if p.peek() is .Zone { return p.known_setting("timezone") }
+        .Transaction => if p.peek() is .Isolation {
+            let name = p.known_setting("transaction_isolation")
+            let _ = p.expect(.Level)?
+            return name
+        }
+        .Session => if p.peek() is .Authorization { return p.known_setting("session_authorization") }
+        _ => {}
+    }
+    p.setting_name()?
+}
+
+/// The setting that the next two tokens stand for.
+priv fn Parser.known_setting(mut p: Parser, name: str) -> Text {
+    let _ = p.skip()
+    let _ = p.skip()
+    p.lex.add_text(name)
+}
+
+/// SET, after the word itself.
+priv fn Parser.set(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let next = p.peek()
+    let local = p.tok() is .Local && !ends_setting(next)
+    if local || (p.tok() is .Session && !ends_setting(next) && !(next is .Authorization) && (!(next is .Characteristics) || ends_setting(p.peek2()))) {
+        let _ = p.skip()
+        next = p.peek()
+    }
+    let at = p.at()
+    match p.tok() {
+        .Transaction => if !ends_setting(next) {
+            let _ = p.skip()
+            if p.eat(.Snapshot) {
+                p.cannot("SET TRANSACTION SNAPSHOT", at)
+                let _ = p.string()?
+                return p.nothing()
+            }
+            let modes = p.modes()?
+            return p.add_stmt(.SetTransaction { modes, session: false })
+        }
+        .Session => if next is .Characteristics {
+            if local { p.cannot("SET LOCAL SESSION CHARACTERISTICS", at) }
+            let _ = p.skip()
+            let _ = p.skip()
+            let _ = p.expect(.As)?
+            let _ = p.expect(.Transaction)?
+            let modes = p.modes()?
+            return p.add_stmt(.SetTransaction { modes, session: true })
+        } else if next is .Authorization {
+            let name = p.known_setting("session_authorization")
+            let to: SetTo = if p.eat(.Default) { .Default } else { p.set_word()? }
+            return p.add_stmt(.Set { name, to, local })
+        }
+        .Time => if next is .Zone {
+            let name = p.known_setting("timezone")
+            let to: SetTo = if p.eat(.Default) || p.eat(.Local) { .Default } else {
+                let zone = p.time_zone()?
+                .Values(p.list_of(zone))
+            }
+            return p.add_stmt(.Set { name, to, local })
+        }
+        .Catalog => if next is .StringLit {
+            let _ = p.skip()
+            fail p.refusal(.Unsupported, "current database cannot be changed", p.at())
+        }
+        .Schema => if next is .StringLit {
+            let _ = p.skip()
+            let name = p.lex.add_text("search_path")
+            let to = p.set_word()?
+            return p.add_stmt(.Set { name, to, local })
+        }
+        .Names => if !ends_setting(next) {
+            let _ = p.skip()
+            let name = p.lex.add_text("client_encoding")
+            let to: SetTo = if p.tok() is .StringLit { p.set_word()? } else {
+                let _ = p.eat(.Default)
+                .Default
+            }
+            return p.add_stmt(.Set { name, to, local })
+        }
+        .Role => if !ends_setting(next) {
+            let _ = p.skip()
+            let name = p.lex.add_text("role")
+            let to = p.set_word()?
+            return p.add_stmt(.Set { name, to, local })
+        }
+        .Xml => if next is .Option {
+            p.cannot("XML", at)
+            let _ = p.skip()
+            let _ = p.skip()
+            if !p.eat(.Document) { let _ = p.expect(.Content)? }
+            return p.nothing()
+        }
+        _ => {}
+    }
+    let name = p.setting_name()?
+    let to = p.set_to()?
+    p.add_stmt(.Set { name, to, local })
+}
+
+/// `TO value, ..`, `= DEFAULT` or `FROM CURRENT`
+priv fn Parser.set_to(mut p: Parser) -> SetTo fails { Error } {
+    if p.eat(.From) {
+        let _ = p.expect(.Current)?
+        return .Current
+    }
+    if !p.eat(.To) { let _ = p.expect(.Equal)? }
+    if p.eat(.Default) { return .Default }
+    if p.tok() is .Null {
+        let null = p.simple()?
+        return .Values(p.list_of(null))
+    }
+    let mark = p.mark()
+    loop {
+        let value = if p.starts_word() { p.word_value()? } else { p.number()? }
+        p.push(value)
+        if !p.eat(.Comma) { return .Values(p.list_since(mark)) }
+    }
+}
+
+/// One word or string as the value
+priv fn Parser.set_word(mut p: Parser) -> SetTo fails { Error } {
+    if !(p.tok() is .StringLit) && !p.cur.is_not_reserved() { fail p.unexpected() }
+    let value = p.word_value()?
+    .Values(p.list_of(value))
+}
+
+/// Whether it's a word or string that can be an option's value.
+priv fn Parser.starts_word(p: Parser) -> bool { p.tok() is .True | .False | .On | .StringLit || p.cur.is_not_reserved() }
+
+priv fn Parser.word(mut p: Parser) -> Text fails { Error } {
+    if !p.starts_word() { fail p.unexpected() }
+    if p.tok() is .StringLit { p.take().text } else { p.take_name() }
+}
+
+priv fn Parser.word_value(mut p: Parser) -> Id<Expr> fails { Error } {
+    if p.tok() is .StringLit { return p.literal()? }
+    let at = p.at()
+    let word = p.word()?
+    p.add(.Const { value: .String(word), token: NOWHERE, negated: false }, at)?
+}
+
+priv fn Parser.starts_number(p: Parser) -> bool { p.tok() is .IntLit | .NumLit | .Plus | .Minus }
+
+/// A number with or without a sign, at the sign.
+priv fn Parser.number(mut p: Parser) -> Id<Expr> fails { Error } {
+    let at = p.at()
+    let negated = p.eat(.Minus)
+    if !negated { let _ = p.eat(.Plus) }
+    if !(p.tok() is .IntLit | .NumLit) { fail p.unexpected() }
+    let t = p.take()
+    p.add(.Const { value: if t.tok is .IntLit { .Int(t.value) } else { .Number(t.text) }, token: t.from, negated }, at)?
+}
+
+priv fn Parser.time_zone(mut p: Parser) -> Id<Expr> fails { Error } {
+    if p.tok() is .StringLit | .Ident { return p.word_value()? }
+    if !(p.tok() is .Interval) { return p.number()? }
+    let type_name = p.interval_literal_type()?
+    let any_field = p.tok() is .StringLit && type_name.base is .Interval { fields: 0, .. }
+    if !(p.tok() is .StringLit) { fail p.unexpected() }
+    let arg = p.literal()?
+    if any_field {
+        let at = p.at()
+        type_name.base = p.interval_fields()?
+        if type_name.base is .Interval { fields, .. } && (fields & ~(HOUR | MINUTE)) != 0 {
+            fail p.wrong("time zone interval must be HOUR or HOUR TO MINUTE", at)
+        }
+    }
+    let to = append(mut p.ast.types, type_name)
+    p.add(.Cast { arg, to }, NOWHERE)?
+}
+
+// Options
+
+priv fn Parser.add_setting(mut p: Parser, name: Text, value: SettingValue, at: u32) { p.push(append(mut p.ast.settings, Setting { name, value, at })) }
+
+/// Pushes an option if its word is next.
+priv fn Parser.flag(mut p: Parser, tok: Tok, name: str) {
+    if p.tok() != tok { return }
+    let at = p.skip()
+    let text = p.lex.add_text(name)
+    p.add_setting(text, .None, at)
+}
+
+/// `(verbose, format json, wal off)`
+priv fn Parser.utility_options(mut p: Parser) -> List<Setting> fails { Error } {
+    let _ = p.expect(.LParen)?
+    let mark = p.mark()
+    loop {
+        let at = p.at()
+        let name = if p.eat(.Analyze) || p.eat(.Analyse) {
+            p.lex.add_text("analyze")
+        } else if p.eat(.FormatLa) {
+            p.lex.add_text("format")
+        } else {
+            if !p.cur.is_not_reserved() { fail p.unexpected() }
+            p.take_name()
+        }
+        let value: SettingValue = if p.starts_word() { .Word(p.word()?) } else if p.starts_number() { p.number_setting()? } else { .None }
+        p.add_setting(name, value, at)
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.RParen)?
+    p.list_since(mark)
+}
+
+priv fn Parser.number_setting(mut p: Parser) -> SettingValue fails { Error } {
+    let negated = p.eat(.Minus)
+    if !negated { let _ = p.eat(.Plus) }
+    if !(p.tok() is .IntLit | .NumLit) { fail p.unexpected() }
+    let t = p.take()
+    .Number { value: if t.tok is .IntLit { .Int(t.value) } else { .Number(t.text) }, negated }
+}
+
+/// `(fillfactor = 70, toast.autovacuum_enabled = off)`
+pub fn Parser.storage_options(mut p: Parser) -> List<Setting> fails { Error } { p.definitions(true)? }
+
+/// `(a = 1, b)`. Only a table's own options may have a prefix.
+pub fn Parser.definitions(mut p: Parser, prefixes: bool) -> List<Setting> fails { Error } {
+    let _ = p.expect(.LParen)?
+    let mark = p.mark()
+    loop {
+        let at = p.at()
+        let name = p.label()?
+        let prefix: Option<Text> = .None
+        if prefixes && p.eat(.Dot) {
+            prefix = .Some(name)
+            name = p.label()?
+        }
+        let value: SettingValue = if p.eat(.Equal) { p.definition()? } else { .None }
+        p.push(append(mut p.ast.settings, Setting { prefix, name, value, at }))
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.RParen)?
+    p.list_since(mark)
+}
+
+priv fn Parser.definition(mut p: Parser) -> SettingValue fails { Error } {
+    if p.tok() is .StringLit { return .Word(p.take().text) }
+    if p.starts_number() {
+        // A sign can also be an operator, which no option of ours takes.
+        if p.tok() is .IntLit | .NumLit || p.peek() is .IntLit | .NumLit { return p.number_setting()? }
+    }
+    let operator = p.tok() is .Operator && p.peek() is .LParen
+    if !operator && (p.tok() is .None || p.cur.is_reserved()) { return .Word(p.take_name()) }
+    if operator || p.operator_text() is .Some(_) {
+        p.cannot("operators as option values", p.at())
+        let _ = p.operator()?
+        return .None
+    }
+    let at = p.at()
+    let t = p.ast.type_name(p.type_name()?)
+    if t.base is .Named(names) && names.len == 1 && t.mods.len == 0 && t.dimensions == 0 && !t.set_of { return .Word(p.ast.names[names.start]) }
+    p.cannot("types as option values", at)
+    if p.eat(.Percent) { let _ = p.expect(.Type)? }
+    .None
+}
+
+// Maintenance
+
+priv fn Parser.truncate(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let _ = p.eat(.Table)
+    let mark = p.mark()
+    loop {
+        let table = p.table_name()?
+        p.push(table)
+        if !p.eat(.Comma) { break }
+    }
+    let tables: List<From> = p.list_since(mark)
+    let restart_identity = p.eat(.Restart)
+    if restart_identity || p.eat(.Continue) { let _ = p.expect(.Identity)? }
+    let cascade = p.cascade()
+    p.add_stmt(.Truncate { tables, restart_identity, cascade })
+}
+
+/// CASCADE, or RESTRICT, which is the default.
+pub fn Parser.cascade(mut p: Parser) -> bool {
+    if p.eat(.Cascade) { return true }
+    let _ = p.eat(.Restrict)
+    false
+}
+
+priv fn Parser.vacuum(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let options: List<Setting> = if p.tok() is .LParen { p.utility_options()? } else {
+        let mark = p.mark()
+        p.flag(.Full, "full")
+        p.flag(.Freeze, "freeze")
+        p.flag(.Verbose, "verbose")
+        p.flag(if p.tok() is .Analyse { .Analyse } else { .Analyze }, "analyze")
+        p.list_since(mark)
+    }
+    let tables = p.vacuum_tables()?
+    p.add_stmt(.Vacuum { options, tables })
+}
+
+/// Tables, each with columns or without, or none for all.
+priv fn Parser.vacuum_tables(mut p: Parser) -> List<Place> fails { Error } {
+    if !p.cur.is_column_name() && !(p.tok() is .Only) { return List {} }
+    let mark = p.mark()
+    loop {
+        let table = p.table_name()?
+        let columns = p.optional_names()?
+        p.push(append(mut p.ast.places, .Table { table, columns }))
+        if !p.eat(.Comma) { return p.list_since(mark) }
+    }
+}
+
+priv fn Parser.explain(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let mark = p.mark()
+    let options: List<Setting> = List {}
+    if p.tok() is .LParen {
+        let next = p.peek()
+        let query = next is .Select | .Table | .With | .WithLa | .LParen || (next is .Values && p.peek2() is .LParen)
+        if !query { options = p.utility_options()? }
+    } else {
+        p.flag(if p.tok() is .Analyse { .Analyse } else { .Analyze }, "analyze")
+        p.flag(.Verbose, "verbose")
+        options = p.list_since(mark)
+    }
+    let stmt = match p.tok() {
+        .Declare | .Refresh | .Execute => fail p.cannot_parse(p.shown_word(), p.at())
+        .Create => {
+            let _ = p.skip()
+            p.temporary()?
+            if p.tok() is .Materialized { fail p.cannot_parse("CREATE MATERIALIZED VIEW", p.at()) }
+            p.create_table(true)?
+        }
+        _ => p.preparable()?
+    }
+    p.add_stmt(.Explain { options, stmt })
+}
+
+// COPY
+
+priv fn Parser.copy_table(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let options_mark = p.mark()
+    let table: Option<Id<From>> = .None
+    let columns = Names {}
+    let query: Option<Id<Stmt>> = .None
+    if p.eat(.LParen) {
+        query = .Some(p.preparable()?)
+        let _ = p.expect(.RParen)?
+    } else {
+        if p.tok() is .Binary { p.format_flag("binary") }
+        table = .Some(p.qualified_name()?)
+        columns = p.optional_names()?
+    }
+    // Where stock Postgres says STDIN is wrong after PROGRAM.
+    let program_at = if query is .Some(_) { p.at() } else { NOWHERE }
+    let into = query is .None && p.eat(.From)
+    if !into { let _ = p.expect(.To)? }
+    let program = p.eat(.Program)
+    let file: CopyFile = if p.tok() is .StringLit {
+        let name = p.string()?
+        if program { .Program(name) } else { .File(name) }
+    } else {
+        if !p.eat(.Stdin) { let _ = p.expect(.Stdout)? }
+        .Client
+    }
+    if query is .None && p.tok() is .Using | .Delimiters {
+        program_at = p.at()
+        if p.eat(.Using) && !(p.tok() is .Delimiters) { fail p.unexpected() }
+        let at = p.skip()
+        let name = p.lex.add_text("delimiter")
+        let value = p.string()?
+        p.add_setting(name, .Word(value), at)
+    }
+    if !p.eat(.With) { let _ = p.eat(.WithLa) }
+    if p.tok() is .LParen { p.copy_options()? } else { p.old_copy_options()? }
+    let options: List<Setting> = p.list_since(options_mark)
+    let where_at = p.at()
+    let filter: Option<Id<Expr>> = if query is .None { p.where_clause()? } else { .None }
+    if program && file is .Client { fail p.wrong("STDIN/STDOUT not allowed with PROGRAM", program_at) }
+    if !into && filter is .Some(_) {
+        fail p.wrong_with_hint("WHERE clause not allowed with COPY TO", where_at, "Try the COPY (SELECT ... WHERE ...) TO variant.")
+    }
+    p.add_stmt(.Copy(Copy { table, columns, query, into, file, options, filter }))
+}
+
+/// The current word as `format word`.
+priv fn Parser.format_flag(mut p: Parser, format: str) {
+    let at = p.skip()
+    let name = p.lex.add_text("format")
+    let value = p.lex.add_text(format)
+    p.add_setting(name, .Word(value), at)
+}
+
+/// `(format csv, header, force_quote (a, b))`
+priv fn Parser.copy_options(mut p: Parser) fails { Error } {
+    let _ = p.expect(.LParen)?
+    loop {
+        let at = p.at()
+        let name = if p.eat(.FormatLa) { p.lex.add_text("format") } else { p.label()? }
+        let value: SettingValue = if p.eat(.Star) {
+            .Star
+        } else if p.tok() is .Default {
+            .Word(p.take_name())
+        } else if p.eat(.LParen) {
+            let words = p.words()?
+            let _ = p.expect(.RParen)?
+            .Words(words)
+        } else if p.starts_word() {
+            .Word(p.word()?)
+        } else if p.starts_number() {
+            p.number_setting()?
+        } else {
+            .None
+        }
+        p.add_setting(name, value, at)
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.RParen)?
+}
+
+priv fn Parser.words(mut p: Parser) -> Names fails { Error } {
+    let mark = p.names_mark()
+    loop {
+        let word = p.word()?
+        p.push_name(word)
+        if !p.eat(.Comma) { return p.names_since(mark) }
+    }
+}
+
+/// `BINARY`, `CSV HEADER QUOTE '"'` and so on, from before the list in parentheses.
+priv fn Parser.old_copy_options(mut p: Parser) fails { Error } {
+    loop {
+        let at = p.at()
+        match p.tok() {
+            .Binary => p.format_flag("binary")
+            .Csv => p.format_flag("csv")
+            .Json => p.format_flag("json")
+            .Freeze | .Header => {
+                let name = p.take_name()
+                p.add_setting(name, .None, at)
+            }
+            .Delimiter | .Null | .Quote | .Escape | .Encoding => {
+                let encoding = p.tok() is .Encoding
+                let name = p.take_name()
+                if !encoding { let _ = p.eat(.As) }
+                let value = p.string()?
+                p.add_setting(name, .Word(value), at)
+            }
+            .Force => {
+                let _ = p.skip()
+                let name = if p.eat(.Quote) { "force_quote" } else if p.eat(.Not) {
+                    let _ = p.expect(.Null)?
+                    "force_not_null"
+                } else {
+                    let _ = p.expect(.Null)?
+                    "force_null"
+                }
+                let text = p.lex.add_text(name)
+                let value: SettingValue = if p.eat(.Star) { .Star } else { .Words(p.name_list()?) }
+                p.add_setting(text, value, at)
+            }
+            _ => { return }
+        }
+    }
+}
