@@ -30,7 +30,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - done when: the full set passes on all four systems, both installers are tried on a clean system, and `psql` works against what they install.
 - note: released on 2026-12-27: https://github.com/jtwebman/marrow/releases/tag/v0.0.1. `docs/building.md` says how. All 792 tests passed on Windows, Linux (x86-64 and ARM) and a Mac, and the published files were installed and used on each.
 
-### S0-F The Windows installer waits for other programs
+### S0-H The Windows installer waits for other programs
 - status: todo
 - deps: S0-D
 - found (2026-12-27): removing Marrow took 78 seconds on a PC with many programs open. Probably `SetEnvironmentVariable`, which tells every window that the PATH changed and waits for those that are slow to answer.
@@ -682,7 +682,7 @@ Before step 5, because everything should work before we test connections and spe
 - do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
 - done when: random statements give the same as stock, also while others change the same rows.
 
-### S6-6b `LISTEN` and `NOTIFY`
+### S6-6e `LISTEN` and `NOTIFY`
 - status: doing
 - deps: S4-2
 - note: they work in the server, the library (`Connection.heard`) and `marrow shell`: `docs/notify.md`. What waits is shared by all listeners (`pkg/store/notices.blood`), and the one furthest behind is cut off with `53200` when there's no room, so nobody holds up a `NOTIFY`. Sessions that talk to each other hear the same as with stock: `scripts/serve-diff.sh SEED COUNT notices`. `pg_typeof` works its argument out now, which it didn't. Still to do: the full set, on Linux and the Mac too.
@@ -738,7 +738,7 @@ Before step 5, because everything should work before we test connections and spe
 - do: hand a part's batch on to the whole query as it is, instead of copying each row, where the part's columns have the types of the whole and nothing else is worked out.
 - done when: a test shows that a `UNION ALL` sends rows as long as its part alone can, and `KIND=ask` and `KIND=rows` agree with stock.
 
-### S2-10e A fair line for advisory locks
+### S2-10f A fair line for advisory locks
 - status: todo
 - deps: S2-10b
 - do: `pkg/store/advisory.blood` remembers only one waiter that wants a lock alone (`wants`), so of several any can get it next, and one of them may never. Keep them in the order they came, as `Lock.line` in `pkg/store/locks.blood` does for tables.
