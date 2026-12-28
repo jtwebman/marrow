@@ -32,6 +32,7 @@ import sequence_scripts
 import advice_scripts
 import chance_scripts
 import composite_scripts
+import view_scripts
 import whole_scripts
 import enum_scripts
 import system_scripts
@@ -630,6 +631,7 @@ KINDS = {
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
     "whole": (whole_scripts, 2),
+    "views": (view_scripts, 3),
 }
 
 
