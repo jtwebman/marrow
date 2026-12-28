@@ -538,7 +538,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), joins of up to 5 tables run within the memory budget with inputs that don't fit in it, and nobody starts over after a stop.
 
 ### S6-2 Grouping
-- status: doing
+- status: done
 - deps: S6-1
 - do: `GROUP BY`, `HAVING`, `DISTINCT`, aggregates with `DISTINCT`, `FILTER` and `ORDER BY`, `ROLLUP`, `CUBE` and `GROUPING SETS`.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with more groups than fit in memory.
@@ -605,11 +605,17 @@ Before step 5, because everything should work before we test connections and spe
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
 
-### S6-6 `ON CONFLICT` and `MERGE`
-- status: todo
+### S6-6 `ON CONFLICT`
+- status: doing
 - deps: S6-1
-- do: `DO NOTHING`, `DO UPDATE` with a target or constraint, and `MERGE`.
-- done when: many threads that insert the same keys lose nothing and never get `23505` from it.
+- do: `DO NOTHING`, `DO UPDATE` with a target or constraint, `excluded`, `WHERE` and `RETURNING`.
+- done when: many threads that insert the same keys lose nothing and never get `23505` from it, and random statements give the same as stock.
+
+### S6-6b `MERGE`
+- status: todo
+- deps: S6-6
+- do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
+- done when: random statements give the same as stock, also while others change the same rows.
 
 ### S6-6b `LISTEN` and `NOTIFY`
 - status: todo
