@@ -57,6 +57,12 @@ CHOSEN = [
      "@2 select id from jobs where id = (select id from jobs order by id limit 1 for update skip locked)", "@2 select array(select id from jobs order by id for update skip locked)", "@2 select exists (select 1 from jobs where id = 1 for update skip locked), exists (select 1 from jobs where id = 3 for update skip locked)", "@2 select i, (select id from jobs where id = i for update skip locked) from generate_series(1, 3) i",
      "@2 with w as (select id from jobs where id = 1 for update nowait) select 1", "@2 with w as (select id from jobs where id = 1 for update nowait) select * from w", "commit"],
     JOBS + ["create table took (id int)", "begin", "insert into took select id from jobs where not done order by id limit 2 for update skip locked", "@2 insert into took select id from jobs where not done order by id limit 2 for update skip locked returning id", "@2 with w as (select id from jobs order by id desc limit 1 for update) insert into took select id from w", "commit", "select * from took order by id"],
+    # jobs are taken by the statement that changes them
+    JOBS + ["begin", "@2 begin", "@3 begin"] + ["@%d update jobs set done = true, who = 'n%d' where id = (select id from jobs where not done order by id limit 1 for update skip locked) returning id, who" % (i, i) for i in (1, 2, 3)] + ["rollback", "@2 commit", "@3 update jobs set done = true where id in (select id from jobs where not done order by id limit 2 for update skip locked)", "@3 commit", "select * from jobs order by id"],
+    JOBS + ["begin", "with w as (select id from jobs where not done order by id limit 1 for update skip locked) update jobs set done = true from w where w.id = jobs.id returning jobs.id", "@2 with w as (select id from jobs where not done order by id limit 1 for update skip locked) update jobs set done = true from w where w.id = jobs.id returning jobs.id", "@2 delete from jobs where id = (select id from jobs where not done order by id limit 1 for update skip locked) returning *", "@2 delete from jobs where id = (select id from jobs order by id limit 1 for update nowait) returning *", "commit"],
+    JOBS + ["begin", "select id from jobs where id = 1 for update", "@2 update jobs set done = true where id = (select id from jobs where not done order by id limit 1 for update)", "update jobs set done = true where id = 1", "commit", "select * from jobs order by id"],
+    # a statement that changes the rows it locks
+    JOBS + ["update jobs set who = (select x.id || 'x' from jobs x where x.id = jobs.id - 1 for update)", "select * from jobs order by id", "update jobs set who = (select x.who || 'y' from jobs x where x.id = jobs.id + 1 for update)", "select * from jobs order by id", "begin", "update jobs set who = 'z' where id = 2", "update jobs set who = (select x.who || 'z' from jobs x where x.id = jobs.id + 1 for no key update) where id < 3", "select * from jobs order by id", "commit"],
     # nobody drops or changes a table with locked rows in it
     JOBS + ["begin", "select id from jobs where id = 1 for update", "@2 alter table jobs add z int", "select id from jobs where id = 2 for share", "commit", "select * from jobs order by id limit 1 for update"],
     JOBS + ["begin", "select id from jobs where id = 1 for update", "@2 truncate jobs", "commit", "select count(*) from jobs"],
@@ -111,6 +117,8 @@ def change(r):
         return "update t set a = a + 10 where a = %d" % r.randint(1, 5)
     if k < 0.7:
         return "delete from t where a = %d" % r.randint(1, 5)
+    if k < 0.75:
+        return "update t set b = b + 5 where a = (select a from t where %s order by a limit 1 %s) returning a, b" % (where, lock(r))
     if k < 0.8:
         return "insert into t values (%d, %d, 'x') on conflict (a) do %s" % (r.randint(1, 5), r.randint(1, 5), r.choice(["nothing", "update set b = excluded.b", "update set b = excluded.b where t.b > 2"]))
     if k < 0.9:

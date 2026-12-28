@@ -61,9 +61,9 @@ VALUES = {
     "json": document, "jsonb": document, "jsonb[]": lambda r: "array[%s::jsonb, null]" % document(r),
 }
 DEFAULTS = {
-    "timestamptz": ["now()", "current_timestamp", "'02/01/2026 12:00'", "'03/02/2026'::date", "now() + interval '1 day'", "'2026-07-01 12:00+02'"], "timestamp": ["localtimestamp", "'02/01/2026 12:00'"],
-    "date": ["current_date", "'02/01/2026'", "'2026-02-01'"], "text": ["'a' || 'b'", "upper('x')", "'-- x'", "null", "current_user"], "int": ["1 + 2", "(3)", "'7'", "-5", "case when true then 4 end -- four\n"],
-    "timestamptz[]": ["array['02/01/2026 12:00'::timestamptz]"],
+    "timestamptz": ["now()", "current_timestamp", "'02/01/2026 12:00'", "'03/02/2026'::date", "now() + interval '1 day'", "clock_timestamp()", "statement_timestamp()", "'2026-07-01 12:00+02'"], "timestamp": ["localtimestamp", "'02/01/2026 12:00'"],
+    "date": ["current_date", "'02/01/2026'", "'2026-02-01'"], "text": ["'a' || 'b'", "upper('x')", "'-- x'", "null", "current_user"], "int": ["1 + 2", "(3)", "random(1, 9)", "random(min => 1, max => 9)", "'7'", "-5", "case when true then 4 end -- four\n"],
+    "timestamptz[]": ["array['02/01/2026 12:00'::timestamptz]"], "uuid": ["gen_random_uuid()", "uuidv7()", "uuidv7('1 day')", "uuidv7(shift => '-1 day')", "'01890a5d-ac96-774b-bcce-b302099a8057'"], "float8": ["random()", "random_normal()", "random_normal(5, stddev => 2)"],
 }
 
 
