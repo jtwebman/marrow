@@ -793,11 +793,24 @@ Before step 5, because everything should work before we test connections and spe
 - do: Real serializable transactions. Refused until then.
 - done when: the known anomalies and random histories on several threads are checked for an order that explains them.
 
-### S6-13 Roles, passwords and TLS
-- status: todo
+### S6-13 Users and passwords
+- status: doing
 - deps: S4-3c
-- do: `CREATE ROLE`, `GRANT`, SCRAM login and TLS, so that the server may listen beyond this computer. Blood's crypto and TLS aren't audited: look at the choices first, and write down the decision.
-- done when: `psql` and drivers log in with a password, and nobody reads or changes what they may not.
+- do: `CREATE`, `ALTER` and `DROP ROLE`, SCRAM login and `marrow serve --listen`, so that the server may listen beyond this computer. The decisions are in `plan.md`.
+- done when: `psql` and drivers log in with a password, nobody gets in without a right one or learns which names there are, and a crash never leaves half of a change.
+- note: `pkg/scram`, `pkg/catalog/roles.blood`, `pkg/front/password.blood`, `docs/server.md`. `scripts/login-check.sh` uses real clients. `\du` needs the view `pg_roles`, which waits for S4-3c. `CONNECTION LIMIT` is kept but not followed.
+
+### S6-13d Owners, `GRANT` and `REVOKE`
+- status: todo
+- deps: S6-13
+- do: owners of tables, schemas and sequences (`OWNER TO`, `ALTER DEFAULT PRIVILEGES`), `GRANT` and `REVOKE` of rights and of roles, `SET ROLE`, roles in roles, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and users that aren't superusers. `has_table_privilege` and its like answer for real. Rights are checked when a statement is planned, and kept plans are checked again when rights change.
+- done when: with random users, rights and statements, each gets what stock gives them, `42501` at the same places, and nobody reads or changes what they may not, also through `COPY`, `RETURNING`, error messages, kept plans and foreign keys.
+
+### S6-13e TLS
+- status: todo
+- deps: S6-13
+- do: look at the choices first and write down the decision: Blood's own TLS, which isn't audited, a proxy in front that we document, or a library that is audited, for which Marrow would need FFI. Then certificates, `sslmode=require` and `verify-full`, and channel binding (`SCRAM-SHA-256-PLUS`).
+- done when: `psql`, psycopg and node-postgres connect with `sslmode=verify-full`, or `docs/server.md` shows a tested way with a proxy.
 
 ### S6-13b Who sees which rows and columns
 - status: todo
@@ -902,7 +915,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: each rule has tests for what it finds and what it must leave alone, `--fix` never changes an answer in random tests, and it exits 1 only for what's surely wrong unless asked to be strict.
 
 ### S6-20b `marrow schema`, for people and for AI
-- status: todo
+- status: doing (all works, tested on Windows; it waits for the full set)
+- landed: `marrow_schema()`, `marrow_find()` and their `_json` forms in `pkg/catalog/outline.blood` do the work, a few tables at a time, and the command only asks them, so a file, a server and any driver get the same. `scripts/schema-same.sh` checks that. New kinds of things (views, enums, domains) must be added to `Outline`, `Subject` and the JSON. `marrow guide` will be named in the first line once it's there (S6-20).
 - deps: S0-E
 - note: the user's wish (2026-12-27): an AI that writes code for a database should learn its tables with one command, not with a series of queries. It reads our own catalog, so it needn't wait for the system tables. `S6-20` builds on it.
 - do: `marrow schema FILE` lists every table in a few words each: columns, types, keys, what's unique, checks, defaults and what refers to what. `marrow schema FILE users posts` says all about those, and `--find email` finds tables and columns by a part of their name. Short text by default, since an AI pays for each word, and `--json` for programs. It never shows rows unless asked with `--sample N`, because they may be private. It changes nothing in the file.
