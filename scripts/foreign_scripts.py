@@ -8,6 +8,11 @@ def kid(rest, more=""):
     return ONE + ["create table k (i int primary key, a int references p%s%s)" % (rest, more), "insert into k values (1, 1), (2, 1), (3, 2), (4, null)"]
 
 
+
+def late(when, rest="", more=""):
+    return kid(rest + " deferrable " + when, more)
+
+
 CHOSEN = [
     # what's told of one that refers to nothing, and of one that's still needed
     kid("") + ["insert into k values (5, 9)", "insert into k values (5, 3), (6, 9)", "update k set a = 9 where i = 1", "update k set a = 3 where i = 1", "update k set a = null where i = 2", "delete from p where a = 1", "delete from p where a = 2", "delete from p", "update p set a = 9 where a = 3", "update p set a = 9 where a = 1", "update p set a = 3, c = 'same' where a = 3", "update p set b = 11 where a = 3", "insert into k select i + 10, a + 1 from k", "delete from k returning *", "delete from p returning *"] + SEE,
@@ -92,6 +97,36 @@ CHOSEN = [
     kid("") + ["begin", "insert into k values (5, 3)", "@2 truncate p, k", "commit"] + SEE + ["insert into k values (5, 3)", "insert into p values (3)", "insert into k values (5, 3)"] + SEE,
     kid("") + ["begin", "delete from p where a = 3", "@2 create table l (a int references p)", "commit", "insert into l values (3)", "insert into l values (2)", "delete from p where a = 2", "drop table k", "delete from p where a = 2", "drop table l", "delete from p where a = 2", "select * from p order by a"],
     kid("") + ["begin isolation level repeatable read", "select count(*) from k", "@2 truncate p, k", "@2 insert into p values (1)", "insert into k values (5, 1)", "rollback"] + SEE,
+    # ---- checks that wait ----
+    late("initially deferred") + ["begin", "insert into k values (5, 5)", "insert into p values (5)", "commit", "begin", "insert into k values (6, 6)", "commit", "select 1", "insert into k values (6, 6)", "insert into k values (6, 6) returning *", "delete from p where a = 1", "update p set a = 9 where a = 1"] + SEE,
+    late("initially deferred") + ["begin", "insert into k values (6, 6)", "commit and chain", "select 1", "rollback", "begin isolation level repeatable read", "insert into k values (6, 3)", "commit and chain", "show transaction_isolation", "insert into k values (7, 7)", "delete from k where i = 7", "commit"] + SEE,
+    late("") + ["insert into k values (6, 6)", "begin", "set constraints all deferred", "insert into k values (6, 6)", "delete from p where a = 1", "update k set i = i + 10", "insert into p values (6), (1)", "set constraints all immediate", "delete from p where a = 6", "rollback", "begin", "set constraints k_a_fkey deferred", "delete from p", "delete from k", "commit"] + SEE,
+    late("initially deferred") + ["begin", "insert into k values (6, 6)", "savepoint x", "set constraints all immediate", "rollback to x", "insert into p values (6)", "set constraints all immediate", "insert into k values (7, 7)", "rollback to x", "insert into k values (7, 7)", "insert into p values (6), (7)", "commit"] + SEE,
+    # what was satisfied after a savepoint isn't any more after going back to it
+    late("initially deferred") + ["begin", "insert into k values (6, 6)", "savepoint x", "insert into p values (6)", "set constraints all immediate", "set constraints all deferred", "rollback to x", "commit"] + SEE,
+    late("initially deferred") + ["begin", "savepoint x", "insert into k values (6, 6)", "savepoint y", "insert into k values (7, 7)", "rollback to x", "insert into k values (8, 3)", "savepoint z", "insert into k values (9, 9)", "rollback to z", "release x", "commit"] + SEE,
+    # only NO ACTION waits
+    late("initially deferred", " on delete cascade on update restrict") + ["begin", "update p set a = 9 where a = 1", "rollback", "begin", "delete from p where a = 1", "select * from k order by i", "commit"] + SEE,
+    late("initially deferred", " on delete set default on update set null", " default 6") + ["begin", "delete from p where a = 1", "select * from k order by i", "insert into p values (6)", "commit", "delete from p where a = 2"] + SEE + ["update p set a = 9 where a = 6"] + SEE,
+    ["create table p (a int primary key)", "create table k (i int primary key, a int constraint one references p deferrable initially deferred, b int constraint two references p deferrable, c int constraint three references p)", "begin", "set constraints one, two deferred", "insert into k values (1, 5, 6)", "insert into k values (2, null, null, 5)", "rollback", "begin", "set constraints two deferred", "insert into k values (1, 5, 6)", "insert into p values (6)", "set constraints two immediate", "insert into k values (2, null, 7)", "rollback", "begin", "insert into k values (1, 5)", "set constraints two immediate", "insert into p values (5)", "set constraints one immediate", "insert into k values (2, 7)", "rollback", "set constraints three deferred", "set constraints three immediate", "set constraints nope deferred", "set constraints public.one, k_pkey deferred", "set constraints nope.one immediate", "set constraints public.nope deferred", "set constraints a.b.c.d immediate", "select * from k"],
+    ["create table p (a int primary key)", "create schema s", "create table s.k (a int constraint one references p deferrable)", "create table k (a int constraint one references p deferrable)", "create table l (a int constraint one references p deferrable)", "begin", "set constraints one deferred", "insert into k values (1)", "insert into l values (1)", "insert into s.k values (1)", "rollback", "begin", "set constraints s.one deferred", "insert into s.k values (1)", "set constraints one immediate", "insert into k values (1)", "rollback"],
+    # tables with checks to come
+    late("initially deferred") + ["begin", "insert into k values (6, 6)", "drop table k", "rollback", "begin", "insert into k values (6, 6)", "truncate k", "rollback", "begin", "insert into k values (6, 6)", "create index on k (a)", "rollback", "begin", "insert into k values (6, 6)", "create index on p (c)", "truncate p", "rollback", "begin", "delete from p where a = 1", "drop table p cascade", "rollback", "begin", "insert into k values (6, 6)", "drop table p cascade", "commit", "select * from k order by i"],
+    late("initially deferred") + ["begin", "savepoint x", "create table l (a int references p deferrable initially deferred)", "insert into l values (9)", "rollback to x", "insert into k values (6, 3)", "commit"] + SEE,
+    # several clients
+    late("initially deferred") + ["begin", "insert into k values (5, 3)", "@2 delete from p where a = 3", "commit"] + SEE,
+    late("initially deferred") + ["begin", "insert into k values (5, 3)", "@2 begin", "@2 delete from p where a = 3", "commit", "@2 commit"] + SEE,
+    late("initially deferred") + ["begin", "insert into k values (5, 3)", "@2 begin", "@2 delete from p where a = 3", "commit", "@2 rollback"] + SEE,
+    late("initially deferred") + ["begin", "delete from p where a = 3", "@2 insert into k values (5, 3)", "commit"] + SEE,
+    late("initially deferred") + ["begin", "set constraints all immediate", "insert into k values (5, 3)", "@2 delete from p where a = 3", "commit"] + SEE,
+    late("initially deferred") + ["begin isolation level repeatable read", "select count(*) from k", "@2 insert into p values (8)", "insert into k values (5, 8)", "commit"] + SEE,
+    # a key that a row needs is taken, is going, or is gone
+    kid("") + ["begin", "insert into k values (5, 3)", "@2 insert into p values (3)", "insert into p values (3)", "commit"] + SEE,
+    kid("") + ["begin", "insert into k values (5, 3)", "delete from k where i = 5", "delete from p where a = 3", "@2 insert into p values (3)", "commit"] + SEE,
+    kid("") + ["begin", "insert into k values (5, 3)", "@2 delete from p where a = 3", "@3 insert into p values (3)", "commit"] + SEE,
+    kid("") + ["begin", "insert into k values (5, 3)", "delete from k where i = 5", "@2 delete from p where a = 3", "commit", "@3 insert into p values (3)"] + SEE,
+    kid("") + ["begin", "insert into p values (8)", "insert into k values (5, 8)", "@2 insert into p values (8)", "commit"] + SEE,
+    kid("") + ["begin", "insert into p values (8)", "insert into k values (5, 8)", "@2 insert into p values (8)", "rollback"] + SEE,
 ]
 
 ACTIONS = ["", "", "cascade", "cascade", "set null", "set default", "restrict", "no action"]
@@ -108,7 +143,7 @@ def rule(r):
 def family(r):
     """A few tables that refer to each other or themselves. Returns the statements, and each table's columns with how often
     they're null."""
-    out, tables = [], {}
+    out, tables, waits = [], {}, r.random() < 0.4
     for name in ["p", "q", "k", "l"][: r.choice([2, 3, 3, 4])]:
         earlier = list(tables)
         columns = "a int primary key, b int%s" % r.choice([" unique", " unique", ""])
@@ -121,7 +156,7 @@ def family(r):
             place = r.choice(["", "", " (b)"])
             if place and " b int unique" not in (tables.get(on, (columns,))[0]):
                 place = ""
-            columns += " references %s%s%s" % (on, place, rule(r))
+            columns += " references %s%s%s%s" % (on, place, rule(r), r.choice([" deferrable initially deferred", " deferrable"]) if waits and r.random() < 0.6 else "")
         if r.random() < 0.2:
             columns += ", unique (b, a)"
         tables[name] = (columns,)
@@ -169,7 +204,9 @@ def script(r):
             s = r.choice(["commit", "commit", "rollback"])
         elif k < 0.37:
             s = r.choice(["savepoint x", "rollback to x"])
-        elif k < 0.4:
+        elif k < 0.39 and any(" deferrable" in x for x in out):
+            s = "set constraints %s %s" % (r.choice(["all", "all", "%s_%s_fkey" % (r.choice(tables), r.choice("xy"))]), r.choice(["deferred", "immediate"]))
+        elif k < 0.42:
             s = r.choice(["truncate %s", "truncate %s cascade", "truncate %s", "drop index if exists %s_x_idx"]) % r.choice(tables)
         elif k < 0.5:
             s = r.choice(looks)

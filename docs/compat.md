@@ -59,7 +59,7 @@ The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest
 - **4** S6-4 indexes
 - **5** S4-3d and S6-5 `ALTER TABLE`
 - **6** S6-6 `ON CONFLICT`; **6b** S6-6b `LISTEN`
-- **7** S6-7 foreign keys that are added by `ALTER TABLE`, or can wait until the commit
+- **7** S6-7 foreign keys that are added by `ALTER TABLE`
 - **10c** S6-10c enums
 - **S** S4-3c and S6-14 system tables, which say what tables there are
 - **L** S2-10 row and advisory locks, `LOCK TABLE`

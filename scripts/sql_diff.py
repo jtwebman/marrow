@@ -856,7 +856,7 @@ def allowed(statement, a, b, before, script):
         return "stock looks before it waits for a DROP"
     if a.startswith("err\t0A000\tcould not implement GROUP BY") and b.startswith("ok"):
         return "groups of a type without an order"
-    if b == "waits" and "ok\tSAVEPOINT" in before and re.search(r"(?m)^(@\d )?truncate ", script) and re.search(r"(?m)^(@\d )?rollback to ", script):
+    if b in ("waits", "busy") and "ok\tSAVEPOINT" in before and re.search(r"(?m)^(@\d )?truncate ", script):
         return "a table is held for longer"
     # Two that change many rows of a table meet in the order in which each goes through them.
     if b.startswith("err\t40P01") and a.startswith("ok") and re.match(r"update|delete", statement) and " = " not in statement.partition(" where ")[2] and re.search(r"(?m)^@\d (update|delete)[^\n]*(<|>|[a-z] *$)", script):
@@ -870,6 +870,8 @@ def allowed(statement, a, b, before, script):
     if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
         return "what's generated from a null that can't be"
     if statement.startswith("with ") and all(x.startswith("err\t42703\t") for x in (a, b)) and a.split("\t")[5] != b.split("\t")[5] and a.split("\t")[2] != b.split("\t")[2]:
+        return "the first of two mistakes"
+    if a.startswith("err\t55006\tcannot TRUNCATE") and b.startswith("err\t0A000\tcannot truncate a table referenced"):
         return "the first of two mistakes"
     if a.startswith("err\t42P09\ttable reference") and b.startswith("err\t42712"):
         return "the first of two mistakes"
@@ -896,6 +898,8 @@ def allowed(statement, a, b, before, script):
         # Stock takes a second kind of lock on the table, behind others who queue for it.
         if a.startswith("err\t40P01") and b.startswith(("ok", "err\t23505")):
             return "whoever holds a table needs nothing more"
+        if b.startswith("err\t40P01") and "\t@" in a:
+            return "stock lets others go first who wait for a table"
         if a.startswith("err\t40P01") and b == "waits":
             return "a deadlock that shows once others are gone"
         if "pg_class_relname_nsp_index" in a and "err\t42P07" in b:

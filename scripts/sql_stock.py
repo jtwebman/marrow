@@ -679,6 +679,9 @@ def statement(n):
         return "(deallocate-all)" if n["isall"] == "true" else group("deallocate", word(n["name"]))
     if kind == "DISCARDSTMT":
         return group("discard", [":all", ":plans", ":sequences", ":temp"][int(n["target"])])
+    if kind == "CONSTRAINTSSETSTMT":
+        parts = [names([x for x in (r["catalogname"], r["schemaname"], r["relname"]) if x is not None]) for r in n["constraints"] or []]
+        return group("set-constraints", *parts, ":deferred" if n["deferred"] == "true" else ":immediate")
     if kind == "VARIABLESETSTMT":
         return set_or_reset(n)
     if kind == "VARIABLESHOWSTMT":
