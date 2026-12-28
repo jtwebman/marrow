@@ -183,6 +183,10 @@ A query on one table goes straight from the table to its answer. Everything else
 - **A row that an outer join doesn't have is null,** while a row of nulls is there: `t IS NULL` is true for both, and `t IS DISTINCT FROM NULL` only for the second. To tell them apart, a table that may miss a row hands on one more column, which is true in every row (`expr.PRESENT`).
 - **Two ways to compare,** both as in Postgres. Rows that are written out on both sides, as in `(a, b) < (1, 2)`, are compared field by field, use indexes and may give null. As values, as in `x = y`, `ORDER BY t`, `DISTINCT t` or `max(t)`, two nulls are alike and come last.
 - **Limits:** 1,664 fields, and rows in rows up to 100 levels.
+**JSON as rows** (`pkg/calls/records.blood`, `pkg/types/from_json.blood`): `INSERT INTO people SELECT * FROM jsonb_to_recordset($1) AS x(id int, name text)` adds many rows with one parameter.
+- **Two ways to say the columns:** `json_to_record`, `json_to_recordset` and their `jsonb` twins need column definitions, also in `ROWS FROM`. `json_populate_record(null::people, $1)` and its kin take a table's columns.
+- **Values** become any type we have, arrays too, by Postgres's rules. A missing key gives null, and the last of several equal ones counts. Each record is gone through once, however many columns there are.
+- **`0A000` so far:** starting from a row that isn't null (`json_populate_record(p, ..)`), the type of a table's rows anywhere else, these functions among the outputs, and columns of type `regclass` or `regtype`.
 
 ### Groups and repeats
 
@@ -191,8 +195,22 @@ A query on one table goes straight from the table to its answer. Everything else
 - **`ORDER BY` and `DISTINCT` in an aggregate:** each such aggregate has a sorter and a share of the memory of its own, so none can starve another, and starts over with every group. A small group never touches the temporary file, and a big one needs little memory. Without `GROUP BY`, such a query is one group that's always there.
 - **`ROLLUP`, `CUBE` and `GROUPING SETS`** turn into a list of sets, 4096 at most. Each row goes into the sort once for each set, by the set's number and only that set's values, and has nulls for the rest. So it's one pass over the table however many sets there are, but the sort has that many times the rows. `GROUPING(..)` is a small number beside a group's values, known while planning. A set without values gives a row even if the query reads none.
 - **What a group may show** is decided while checking (`pkg/expr/grouping.blood`): the same expressions as in `GROUP BY`, aggregates, and any column of a table whose whole primary key is among them, in every set if there are several.
-- **`DISTINCT` is sorting too** (`pkg/run/distinct.blood`). The outputs that `ORDER BY` doesn't name are added to the sort, repeats then come one after the other, and the sorter drops them wherever it meets them: when it keeps only the first rows for a `LIMIT`, writes to the temporary file, merges, or hands out. `DISTINCT ON` is the same with only the start of the key deciding what a repeat is. An index or the table itself gives the order instead only if no two rows can be alike, because their primary key is among the outputs. `GROUP BY` always sorts.
+- **`DISTINCT` is sorting too** (`pkg/run/distinct.blood`). The outputs that `ORDER BY` doesn't name are added to the sort, repeats then come one after the other, and the sorter drops them wherever it meets them: in memory whenever there are enough rows to make it worth it, when it writes to the temporary file, merges, or hands out. `DISTINCT ON` is the same with only the start of the key deciding what a repeat is. An index or the table itself gives the order instead only if no two rows can be alike, because their primary key is among the outputs. `GROUP BY` always sorts.
 - If the rows come in the order of a key that tells them all apart, nothing is sorted.
+
+### Window functions
+
+`OVER`, `WINDOW` and every frame there is (`ROWS`, `RANGE`, `GROUPS`, `EXCLUDE`), with `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value` and every aggregate that takes no order of its own.
+
+- **A window is a step** (`pkg/run/windowing.blood` plans it, `windower.blood` runs it) over a query that sorts its rows. Windows with the same `PARTITION BY` share a step and a sort if the order of one begins with that of the other. Any other gets a step of its own, on top. If the last one leaves the rows as `ORDER BY` wants them, they aren't sorted again.
+- **Rows are read only as far as the current one needs,** and forgotten once no later one can want them (`partition.blood`, `reel.blood`). So numbering rows, running totals, `lag` and frames that move along take little memory, however long the partition is.
+- **What needs all of the partition** (`ntile`, `percent_rank`, `cume_dist`, a frame up to `UNBOUNDED FOLLOWING`) keeps it, in the temporary file if it doesn't fit.
+- **Looking back at any row:** a `lag` whose distance differs from row to row, `nth_value` likewise, and `first_value` and its kin with `EXCLUDE` keep the partition too, with a list of at most 1,024 places in it to start reading from.
+- **The ends of a frame only move forward,** so each is looked for from where the last row's was.
+- **Rows that leave a frame are taken out of its aggregates again** (`Aggregate.take_back`), so the work for each row doesn't grow with the frame. That goes for `count`, `sum`, `avg`, `variance` and its kin over whole numbers, `numeric` and intervals, for `min`, `max`, `bool_and`, `bool_or` and `bit_xor`. Sometimes the frame is added up anew: for a `min` or `max` when the last value that equals it leaves, and for a `numeric` when nobody knows any more how many digits to show.
+- **Slow so far:** all other aggregates add up the whole frame for each row if its start moves or it has an `EXCLUDE`: those of `float8` and `real`, whose rounding would show what was there before (a sum of `float8` over the last 5,000 rows, for 30,000 rows, took about 19 seconds on a busy PC, and one of whole numbers under 0.2), `array_agg` and the like. So does `max` over rows that come in falling order.
+- **The first rows of each group** (`pkg/run/heads.blood`): `SELECT .. FROM (SELECT .., row_number() OVER (PARTITION BY a ORDER BY b) n ..) WHERE n <= 3` sorts, but the sorter keeps only what can still be among the first three of its group, while rows are in memory and whenever it writes or merges tapes. So it needs memory for the rows that are wanted, not for all. The same goes for `rank()` and `dense_rank()`, for `<`, `<=` and `=` with a constant or a parameter, and for a `WITH` query that's read once. Without a `PARTITION BY`, `row_number() <= n` is a `LIMIT` for the query underneath, and so is a `LIMIT` around window functions if they give the order that's asked for: then an index can give the first rows, and no others are read.
+- **All rows are still sorted** if another function in the same step looks further on, such as `count(*) OVER (PARTITION BY a)`, `lead` or `ntile`, or if the query inside has a `LIMIT` or `DISTINCT` of its own.
 
 ### Changes that read other tables
 
@@ -287,6 +305,8 @@ A statement that comes again with the same text isn't parsed or planned again.
 | An insert with `ON CONFLICT` waited because of another unique key, and meanwhile someone took the key that the clause is about | Goes on where it was: `23505` for the other key | Asks for the clause's key first, and waits for that |
 | `ON CONFLICT (a) WHERE b` with a `b` that isn't a boolean, or a table with the alias `excluded` | Works | `42804` and `42712` |
 | `DISTINCT ON (2)` where output 2 is there twice, and `ORDER BY` names it by what it is | `42P10`, because it takes the first of them for `ORDER BY` | Works |
+| `json_to_recordset('[{"a": 1}, {"a": "x"}]') AS x(a int) LIMIT 1`: a mistake in a record that isn't asked for | Told, because it makes all rows first | Not told |
+| A prepared `json_populate_record(null::people, $1)`, and then a column of `people` gets another name or type, is added or dropped | May go on with the old columns, and if the table is gone, it's `XX000` | `0A000`, `cached plan must not change result type`, as for `SELECT *`, and `42704` |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
 | `SELECT .. FROM (SELECT .. FOR UPDATE) x WHERE ..`, or a query in `FROM` with an `ORDER BY` or `WITH`: which rows are held | Those that meet the outer `WHERE` too, if there's no `LIMIT` inside | All that the inner query gives |
 | `FOR UPDATE` and the like of a table that an outer join may fill with nulls, if only an `EXISTS` in the `WHERE` drops those rows | Works | `0A000`, as without the `EXISTS` |
@@ -351,10 +371,11 @@ These get `0A000`:
 - `FOR UPDATE` on system tables.
 - `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`.
 - In `ALTER TABLE`: `ALTER CONSTRAINT`. `docs/altering.md` tells how the rest works.
-- Aggregates and `GROUPING` that belong to the query around the one they're in, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, whole rows of `old` and `new`, `name(t)` for `t.name`, columns and expressions of a table that are rows, column definitions (`FROM f() AS x (a int)`) and serializable transactions.
+- Aggregates and `GROUPING` that belong to the query around the one they're in, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, whole rows of `old` and `new`, `name(t)` for `t.name`, columns and expressions of a table that are rows and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Random numbers, UUIDs, the clock, sequences and `current_user` in `CHECK` (all work in `DEFAULT`), reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.
+- `IGNORE NULLS` in window functions, and `OVER` with aggregates that have an order of their own (`percentile_cont`), which Postgres refuses too.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
@@ -363,9 +384,12 @@ These get `0A000`:
 - **With little memory:** the same scripts must give the same answers with 64 pages of memory, two rows at a time, with no share for held rows and blocks of 100 bytes in the temporary file, and with spills, checkpoints and cleaning thrown in at random. Afterwards no block and no memory may be left.
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
+- **Aggregates that forget values** (`pkg/types/aggregate_tests.blood`): random values come and go, and the answer must be that of the values that are left, added up anew.
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
+- **Window functions** (`KIND=windows scripts/sql-diff.sh`, `apps/sql_diff/window_tests.blood`, `pkg/run/reel_tests.blood`): chosen and random queries against stock, with every frame, function and type. Random frames against the simplest way there is, with little memory. A partition that doesn't fit in memory must stay within it, and what only looks at rows nearby may not use the temporary file for it.
 - **Functions that give rows** (`pkg/calls/rows_tests.blood`, `apps/sql_diff/rows_tests.blood`): against counting, lookups and what does the same in one piece, with the memory a row said it needs, little memory, series of a billion and functions nested deep.
 - **Rows as values** (`KIND=whole scripts/sql-diff.sh`, `pkg/types/rows_tests.blood`, `pkg/expr/whole_tests.blood`): chosen and random queries with whole rows, their fields, JSON made of them, and outer joins that miss some, against stock. Random rows must come back from their bytes as they were, sort like their keys and fit in the room that was counted for them.
+- **JSON as rows** (`KIND=records scripts/sql-diff.sh`, `pkg/calls/records_tests.blood`, `apps/sql_diff/record_tests.blood`): chosen and random documents and columns against stock. Random records against looking up each key, broken documents, the memory a record said it needs, long values with little memory, and lists of 20,000 records in a parameter.
 - **Regular expressions** (`pkg/expr/search_tests.blood`, `pkg/marrow/library_tests.blood`, `KIND=regex scripts/sql-diff.sh`): slow ones in every place an expression can stand, hostile ones with little memory, one that's cancelled through the server while others get their answers, and random ones against stock. The engine's own tests are in `docs/regex.md`.
 - **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.

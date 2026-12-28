@@ -1,0 +1,105 @@
+/// Rows that nobody wants: what comes after a LIMIT, or after the first of each group if the query around it takes only
+/// those, as in `WHERE row_number <= 3`. A sort drops them as soon as it can tell.
+namespace run
+
+/// How many rows are wanted.
+enum Enough {
+    Limit { limit: expr.Program, offset: Option<expr.Program> }
+    UpTo { bar: expr.Bar }
+}
+
+@derive(Copy, Eq)
+enum Ranking { Rows, Rank, Dense }
+
+/// Of the rows that are alike in the first `shared` keys of the sort, only those with such a rank are wanted. Rows that are
+/// alike in the first `peers` have the same.
+struct Heads { by: Ranking, most: Enough, shared: u64, peers: u64 }
+
+/// A step can take in fewer rows if none of its functions sees that they're missing.
+struct Relief { enough: Option<Enough>, heads: Option<Heads> }
+
+fn Relief.none() -> Relief { Relief { enough: .None, heads: .None } }
+
+fn Enough.weight(e: Enough) -> u64 {
+    match e {
+        .Limit { limit, offset } => limit.weight() + weight_of(offset)
+        .UpTo { bar } => bar.most.weight()
+    }
+}
+
+/// `.None` if it's all of them.
+fn Enough.count(e: Enough, s: store.Store, mut p: Purse, x: With) -> Option<u64> fails { store.Stop, expr.Error } {
+    match e {
+        .Limit { limit, offset } => {
+            let .Int8(n) = p.once(s, limit, x, [])? else { return .None }
+            let skip: i64 = if offset is .Some(o) { if p.once(s, o, x, [])? is .Int8(n) { n } else { 0 } } else { 0 }
+            // The query that has the LIMIT refuses negative ones.
+            .Some(std.num.max(n, 0).to_u64().saturating_add(std.num.max(skip, 0).to_u64()))
+        }
+        .UpTo { bar } => {
+            let n: i64 = match p.once(s, bar.most, x, [])? {
+                .Int8(n) => n
+                .Int4(n) => n.to_i64()
+                .Int2(n) => n.to_i64()
+                _ => 0
+            }
+            .Some(std.num.max(if bar.is_below { n.saturating_sub(1) } else { n }, 0).to_u64())
+        }
+    }
+}
+
+fn Query.relieve(mut q: Query, x: Relief) {
+    q.enough = x.enough.clone()
+    // If an index gives the rows in order, there's no sort to drop them.
+    if !q.sort.is_empty() && q.shared == 0 { q.heads = x.heads.clone() }
+}
+
+/// What the last step of a query with window functions can do without. `windows` are the windows of that
+/// step.
+fn relief_of(c: expr.Checked, q: Query, p: Windowing, t: expr.Tree, numbers: [u32], calls: [expr.WindowCall], windows: [u32]) -> Relief {
+    if c.shared > 0 || p.inquires() { return Relief.none() }
+    if q.limit is .Some(limit) {
+        let is_known = is_fixed(limit) && !(q.offset is .Some(o) && !is_fixed(o))
+        if !q.sort.is_empty() || !is_known || !p.looks_back(.Rows, 0) { return Relief.none() }
+        return Relief { enough: .Some(.Limit { limit: limit.clone(), offset: q.offset.clone() }), heads: .None }
+    }
+    if q.offset.is_some() { return Relief.none() }
+    for v in q.values { if v.inquires() { return Relief.none() } }
+    for b in c.bars {
+        let .Some(place) = q.values[b.output].only_column() else { continue }
+        for i in 0..numbers.len {
+            if place != (expr.Place { table: expr.WINDOW_TABLE, column: numbers[i] }) || !windows.contains(calls[i].window) { continue }
+            let by: Ranking = match calls[i].does {
+                .RowNumber => .Rows
+                .Rank => .Rank
+                .DenseRank => .Dense
+                _ => continue
+            }
+            let count = t.window(calls[i].window).order.len()
+            if !p.looks_back(by, count) { continue }
+            let most: Enough = .UpTo { bar: b.clone() }
+            let shared = p.partition.len()
+            if by is .Rows && shared == 0 { return Relief { enough: .Some(most), heads: .None } }
+            return Relief { enough: .None, heads: .Some(Heads { by, most, shared, peers: shared + count }) }
+        }
+    }
+    Relief.none()
+}
+
+/// Whether nothing depends on rows further on in the partition, if only those are missing that rank after the others. For
+/// ranks, all rows that are alike in the first `count` keys stay together.
+priv fn Windowing.looks_back(p: Windowing, by: Ranking, count: u64) -> bool {
+    for c in p.calls {
+        let is_fine = match c.does {
+            .RowNumber | .Rank | .DenseRank => true
+            .Lag => c.args.len() < 2 || c.args[1].constant() is .Some(.Int4(n)) && n >= 0
+            .First | .Last | .Nth | .Total(_) => match p.frames[c.frame].end {
+                .Current | .Before(_) => p.frames[c.frame].unit is .Rows || !(by is .Rows) && p.peers[p.frames[c.frame].peers] >= count
+                _ => false
+            }
+            _ => false
+        }
+        if !is_fine { return false }
+    }
+    true
+}

@@ -15,6 +15,8 @@ pub struct RowsCall {
     pub width: u64
     /// The call itself, or whatever gives its one value.
     value: Bound
+    /// The columns of a function that makes records.
+    record: Vec<Column> = []
 }
 
 /// What Postgres says a function that gives rows is not allowed in, or "".
@@ -40,6 +42,7 @@ priv fn no_rows(p: Part) -> str {
         .CopyWhere => "COPY FROM WHERE conditions"
         .Filter => "FILTER"
         .Execute => "EXECUTE parameters"
+        .Window | .Frame => "window definitions"
     }
 }
 
@@ -51,20 +54,30 @@ priv fn Binder.channels(mut b: Binder, at: u32) -> u32 fails { Error } {
 
 /// The node of a function that gives rows. Whoever reads them finds it by that.
 fn Binder.rows_call(mut b: Binder, s: Shape, args: [u32], shown: str, at: u32) -> u32 fails { Error } {
+    if s.result == RECORD && calls.rows_of(s.source) is .Some(.Records { .. }) && !(b.now.part is .FromFunction) {
+        let e = b.error("0A000", "could not determine row type for result of $shown", at)
+        fail hinted(move e, "Provide a non-null record argument, or call the function in the FROM clause using a column definition list.")
+    }
+    let is_populated = calls.rows_of(s.source) is .Some(.Records { populates: true, .. })
+    let args: Vec<u32> = if is_populated { b.populate(s, args, shown, at)? } else { args.to_vec() }
+    if is_populated && !(b.now.part is .FromFunction) { fail b.cannot("rows of $shown as values", at) }
     let refused = no_rows(b.now.part)
     if !refused.is_empty() { fail b.error("0A000", "set-returning functions are not allowed in $refused", at) }
     if b.now.part is .FromFunction && b.now.rows_at.is_some() { fail b.error("0A000", FROM_TOP, b.now.rows_at ?? at) }
     let .Some(does) = calls.rows_of(s.source) else { fail b.cannot("set-returning function $shown", at) }
     let value = type_of(value_code(does, s.args))
-    let of = if type_of(s.result) is .Some(one) { one } else {
+    // A record has a type for each of its columns, and this isn't one.
+    let own: Option<types.Type> = if does is .Records { .. } { .Some(.Text) } else { type_of(s.result) }
+    let of = if own is .Some(one) { one } else {
         let whole = value ?? fail b.cannot("rows of $shown as values", at)
         if b.now.part is .FromFunction { whole } else { b.shape_of(types.RowShape { name: "", fields: fields_of(does, whole) })? }
     }
-    let taken: Vec<u32> = if s.source == "pg_listening_channels" { [b.channels(at)?] } else { args.to_vec() }
+    let start = if args.is_empty() { at } else { leftmost(at, b.at(args[0])) }
+    let taken: Vec<u32> = if s.source == "pg_listening_channels" { [b.channels(at)?] } else { move args }
     let list = put_ids(mut b.now.all, taken)
     b.now.rows_at = .Some(at)
     b.now.rows += 1
-    b.add(.Rows { does, args: list, number: b.now.rows - 1 }, of, if args.is_empty() { at } else { leftmost(at, b.at(args[0])) })
+    b.add(.Rows { does, args: list, number: b.now.rows - 1 }, of, start)
 }
 
 const MOVE_ROWS: str = "You might be able to move the set-returning function into a LATERAL FROM item."
@@ -105,7 +118,7 @@ priv const FROM_TOP: str = "set-returning functions must appear at top level of 
 // ---- in a FROM ----
 
 /// What a function in a FROM makes: what its table and its only column are called unless an alias says otherwise.
-fn Binder.rows_table(mut b: Binder, from: sql.From, list: sql.List<sql.Expr>, ordinality: bool) -> Table fails { Error } {
+fn Binder.rows_table(mut b: Binder, from: sql.From, list: sql.List<sql.RowSource>, ordinality: bool, definitions: sql.List<sql.Column>) -> Table fails { Error } {
     let alias: Option<str> = if from.alias is .Some(a) { .Some(b.ast.text(a.name).to_owned()) } else { .None }
     let before = b.see_left()?
     let was_closed = b.now.is_closed
@@ -113,14 +126,18 @@ fn Binder.rows_table(mut b: Binder, from: sql.From, list: sql.List<sql.Expr>, or
     b.enter()
     let r = RowsFrom { all: [], ordinality }
     let columns: Vec<Column> = []
-    for i in 0..list.len { b.read_rows(b.ast.item(list, i), mut r, mut columns)? }
-    if r.all.len() == 1 && names_of(r.all[0].does).is_empty() && alias is .Some(a) { columns[0].name = a.clone() }
+    for i in 0..list.len {
+        let x = b.ast.row_source(b.ast.item(list, i))
+        b.read_rows(x.call, if i == 0 { definitions } else { x.columns }, mut r, mut columns)?
+    }
+    let is_one = r.all.len() == 1 && names_of(r.all[0].does).is_empty() && !(r.all[0].does is .Records { .. })
+    if is_one && alias is .Some(a) { columns[0].name = a.clone() }
     if ordinality { columns.push(Column { name: "ordinality", of: .Int8 }) }
-    let is_value = r.all.len() == 1 && columns.len() == 1
+    let is_value = r.all.len() == 1 && columns.len() == 1 && !(r.all[0].does is .Records { .. })
     let inner = b.leave_with(b.query_of_rows(move r, move columns))?
     b.now.is_closed = was_closed
     b.now.sees.truncate(before)
-    let name = output_name(b.ast, b.ast.item(list, 0))
+    let name = output_name(b.ast, b.ast.row_source(b.ast.item(list, 0)).call)
     with_alias(b.ast, Table { schema: "", name, columns: b.now.inner[inner].columns.clone(), is_value, origin: .Query { at: inner.to_u32() } }, from.alias)?
 }
 
@@ -139,30 +156,37 @@ fn Binder.query_of_rows(mut b: Binder, move r: RowsFrom, move columns: Vec<Colum
 }
 
 /// Adds a call and its columns. `unnest(a, b)` is two of them.
-priv fn Binder.read_rows(mut b: Binder, id: sql.Id<sql.Expr>, mut r: RowsFrom, mut columns: Vec<Column>) fails { Error } {
+priv fn Binder.read_rows(mut b: Binder, id: sql.Id<sql.Expr>, definitions: sql.List<sql.Column>, mut r: RowsFrom, mut columns: Vec<Column>) fails { Error } {
     let at = b.ast.node(id).at
-    if b.ast.expr(id) is .Call { call } && b.is_long_unnest(b.ast.call(call)) {
+    if definitions.len == 0 && b.ast.expr(id) is .Call { call } && b.is_long_unnest(b.ast.call(call)) {
         let args = b.ast.call(call).args
         for i in 0..args.len {
             b.open(.FromFunction)
             let arg = b.expr(b.ast.item(args, i))?
             let s = b.function("unnest", "unnest", [arg], [], false, at)?
-            b.add_rows(b.plain_call(s, [arg], [], "unnest", at)?, id, mut r, mut columns)?
+            b.add_rows(b.plain_call(s, [arg], [], "unnest", at)?, id, definitions, mut r, mut columns)?
         }
         return
     }
     let v = b.value(id, .FromFunction)?
-    b.add_rows(v.node, id, mut r, mut columns)?
+    b.add_rows(v.node, id, definitions, mut r, mut columns)?
 }
 
-priv fn Binder.is_long_unnest(b: Binder, c: sql.Call) -> bool {
+fn Binder.is_long_unnest(b: Binder, c: sql.Call) -> bool {
     c.function.len == 1 && b.ast.name(c.function, 0) == "unnest" && c.args.len > 1 && !c.star && !c.distinct && !c.variadic && c.order_by.len == 0 && c.filter.is_none()
 }
 
-priv fn Binder.add_rows(mut b: Binder, node: u32, id: sql.Id<sql.Expr>, mut r: RowsFrom, mut columns: Vec<Column>) fails { Error } {
+priv fn Binder.add_rows(mut b: Binder, node: u32, id: sql.Id<sql.Expr>, definitions: sql.List<sql.Column>, mut r: RowsFrom, mut columns: Vec<Column>) fails { Error } {
     let x = b.settle(b.close(node))?
     let call = b.rows_in_call(x)
     if call.does is .Once && b.now.rows_at is .Some(at) { fail b.error("0A000", FROM_TOP, at) }
+    call.record = b.record_of(call, definitions, id)?
+    if call.does is .Records { .. } {
+        call.width = call.record.len()
+        for c in call.record { columns.push(c.clone()) }
+        r.all.push(call)
+        return
+    }
     let names = names_of(call.does)
     if names.is_empty() { columns.push(Column { name: output_name(b.ast, id), of: x.of ?? .Text, typmod: if call.does is .Once { x.typmod } else { types.NO_TYPMOD } }) }
     for (name, of) in names { columns.push(Column { name: name.clone(), of: of ?? x.of ?? .Text }) }
@@ -258,7 +282,10 @@ priv fn Tree.bound(t: Tree, id: u32) -> Bound { Bound { node: id, of: t.all.node
 /// An expression that's nothing but this input of a program. `.None` if it's not something of the query's rows.
 pub fn Tree.bind_input(mut t: Tree, x: Input) -> Option<Bound> {
     let kind: Kind = match x {
-        .Column(place) => .Column { place, nulled: true }
+        .Column(place) => {
+            if place.table == WINDOW_TABLE && t.window_node(place.column) is .Some(id) { return .Some(t.bound(id)) }
+            .Column { place, nulled: true }
+        }
         .Aggregate(i) => .Aggregate(i)
         .Grouped(i) => .Grouped(i)
         .Inquiry | .Turn | .Room(_) | .Query(_) => return .None
@@ -275,14 +302,21 @@ pub fn Program.read_from(mut p: Program, to: (Input) -> Place) {
 fn Tree.columns_of_rows(t: Tree, r: RowsFrom, targets: Targets) -> Vec<Column> {
     let out: Vec<Column> = []
     let of: Vec<Option<Bound>> = []
-    for x in r.all { for _ in 0..x.width { of.push(if x.width == 1 { .Some(x.value) } else { .None }) } }
+    let own: Vec<Option<types.Collation>> = []
+    for x in r.all {
+        let is_record = x.does is .Records { .. }
+        for i in 0..x.width {
+            of.push(if x.width == 1 && !is_record { .Some(x.value) } else { .None })
+            own.push(if is_record { x.record[i].collation.clone() } else { .None })
+        }
+    }
     for i in 0..targets.values.len() {
         let v = targets.values[i]
         let c = Column { name: targets.names[i].clone(), of: v.of ?? .Text, typmod: v.typmod }
         if i < of.len() && of[i] is .Some(x) && is_collated(x.of) {
             c.undecided = t.is_disputed(x.node)
             c.collation = if c.undecided { .None } else { t.collation_of(x) }
-        }
+        } else if i < own.len() { c.collation = own[i].clone() }
         out.push(c)
     }
     out

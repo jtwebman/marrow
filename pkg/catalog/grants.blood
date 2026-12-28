@@ -1,0 +1,392 @@
+/// GRANT and REVOKE of rights on objects, and ALTER DEFAULT PRIVILEGES.
+namespace catalog
+
+const PG_DATABASE: u32 = 1262
+
+/// Deeds that a statement changes. It may change one several times.
+struct Drafts { all: std.BTreeMap<(u32, u32), Draft> }
+
+priv struct Draft { class: u32, was: Option<Deed>, now: Deed }
+
+fn Drafts.new() -> Drafts { Drafts { all: std.BTreeMap.new<(u32, u32), Draft>() } }
+
+/// An object that rights are about.
+struct Granting {
+    id: u32
+    class: u32
+    kind: sql.Granted
+    name: str
+    /// The table's, in order. Columns that are gone have no name.
+    columns: Vec<str> = []
+}
+
+/// Rights as a statement names them: on the whole object, and on columns by their place from 1.
+struct Wanted { rights: u32, all: bool, columns: Vec<(u32, u32)> }
+
+priv fn word_for_kind(kind: sql.Granted) -> str { match kind { .Table => "table", .Sequence => "sequence", .Schema => "schema", .Database => "database", .Type => "type", .Function => "function" } }
+
+/// All roles and who's a member of whom.
+fn Reader.family(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View) -> Family fails { store.Stop, expr.Error } {
+    let supers: std.BTreeSet<u32> = std.BTreeSet.new<u32>()
+    let _ = supers.insert(OWNER)
+    for i in r.kept_items(s, mut w, v, [12])? { if i.flag(1) { let _ = supers.insert(std.bytes.load_u32_be(i.key, 1)) } }
+    Family { bonds: r.all_bonds(s, mut w, v)?, supers }
+}
+
+/// The deed as it is after what the statement did so far.
+fn Change.draft(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, d: Drafts, object: u32, column: u32) -> Option<Deed> fails { store.Stop, expr.Error } {
+    if d.all.get_cloned((object, column)) is .Some(x) { return .Some(x.now.clone()) }
+    c.reader.deed(s, mut w, v, object, column)?
+}
+
+fn Change.redraft(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, mut d: Drafts, object: u32, class: u32, column: u32, now: Deed) fails { store.Stop, expr.Error } {
+    let was = if d.all.get_cloned((object, column)) is .Some(x) { x.was.clone() } else { c.reader.deed(s, mut w, v, object, column)? }
+    d.all.insert((object, column), Draft { class, was, now: now.clone() })
+}
+
+fn Change.put_drafts(mut c: Change, d: Drafts) fails { expr.Error } {
+    for ((object, column), x) in d.all.entries_cloned() { c.put_deed_over(x.was, object, x.class, column, x.now)? }
+}
+
+// ---- what a statement names ----
+
+/// The numbers of the roles that something is given to or taken from. They stay until this commits.
+priv fn Change.grantees(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, list: sql.List<sql.Role>, x: Session) -> Vec<u32> fails { store.Stop, expr.Error } {
+    let out: Vec<u32> = []
+    for i in 0..list.len {
+        let named = ast.role(ast.item(list, i))
+        if named is .Public {
+            out.push(EVERYONE)
+            continue
+        }
+        let id = c.role_meant(s, mut w, v, ast, named, x)?.id
+        c.hold_role(s, mut w, mut t, v, x, id)?
+        out.push(id)
+    }
+    out
+}
+
+/// Checks the rights that a statement names against what there is for such an object. `what` is that in a message.
+priv fn asked_of(ast: sql.Ast, g: sql.Grant, kind: sql.Granted, what: str) -> (Wanted, Vec<(u32, sql.Names)>) fails { expr.Error } {
+    // GRANT ON TABLE may also name sequences.
+    let there = if kind is .Table { rights_with(.Table) | rights_with(.Sequence) } else { rights_with(kind) }
+    let (out, parts): (Wanted, Vec<(u32, sql.Names)>) = (Wanted { rights: 0, all: g.rights.len == 0, columns: [] }, [])
+    for i in 0..g.rights.len {
+        let right = ast.right(ast.item(g.rights, i))
+        let bit: Option<u32> = .None
+        if right.name is .Some(named) {
+            let name = ast.text(named).to_owned()
+            bit = right_named(name)
+            if bit.is_none() && !(name is "set" | "alter system") { fail refused("42601", "unrecognized privilege type \"$name\"") }
+            if right.columns.len > 0 && !(kind is .Table) { fail refused("0LP01", "column privileges are only valid for relations") }
+            let limits = if right.columns.len > 0 { COLUMN_RIGHTS } else { there }
+            if (bit ?? 0) & limits == 0 { fail refused("0LP01", "invalid privilege type ${name.upper()} for ${if right.columns.len > 0 { "column" } else { what }}") }
+        }
+        if right.columns.len == 0 { out.rights |= bit ?? 0 } else { parts.push((bit ?? COLUMN_RIGHTS, right.columns)) }
+    }
+    if out.all { out.rights = rights_with(kind) }
+    (out, parts)
+}
+
+/// The table or sequence with a name, held so that it stays.
+priv fn Change.granting_relation(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, n: Name, only_sequences: bool, x: Session) -> Granting fails { store.Stop, expr.Error } {
+    match look_up(mut c.reader, s, mut w, v, x, n)? {
+        .Table { id, schema, .. } | .View { id, schema, .. } => {
+            c.lock(s, mut t, id, .ShareUpdateExclusive)?
+            if only_sequences { fail refused("42809", "\"${n.name}\" is not a sequence") }
+            c.granting_table(s, mut w, v, id, n.name, schema)?
+        }
+        .Sequence { id, .. } => {
+            c.lock(s, mut t, id, .ShareUpdateExclusive)?
+            Granting { id, class: PG_CLASS, kind: .Sequence, name: n.name.clone() }
+        }
+        .Index { .. } => fail refused("42809", "\"${n.name}\" is an index")
+        .System { schema, .. } => fail unsupported("changing the rights on $schema.${n.name}", 0)
+        .NoSchema => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
+        .Nothing => fail refused("42P01", "relation \"${n.shown()}\" does not exist")
+    }
+}
+
+priv fn Change.granting_table(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32, name: str, schema: str) -> Granting fails { store.Stop, expr.Error } {
+    let out = Granting { id, class: PG_CLASS, kind: .Table, name: name.clone() }
+    if c.stale { return out }
+    let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+    for one in table.columns { out.columns.push(if one.is_dropped { "" } else { one.name.clone() }) }
+    out
+}
+
+/// The object that a deed is of.
+fn Change.granting_of(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, e: Entry) -> Granting fails { store.Stop, expr.Error } {
+    if e.class == PG_DATABASE { return Granting { id: e.object, class: e.class, kind: .Database, name: x.database.clone() } }
+    if e.class == PG_NAMESPACE { return Granting { id: e.object, class: e.class, kind: .Schema, name: c.reader.schema_name(s, mut w, v, e.object)? } }
+    if e.class == PG_TYPE { return Granting { id: e.object, class: e.class, kind: .Type, name: c.type_named(s, mut w, v, x, e.object)? } }
+    let k = c.reader.relation_at(s, mut w, v, e.object)? ?? fail damaged("object ${e.object} has rights and nothing else")
+    if c.reader.item(s, mut w, v, sequence_key(e.object))?.is_some() { return Granting { id: e.object, class: e.class, kind: .Sequence, name: k.name } }
+    c.granting_table(s, mut w, v, e.object, k.name, k.schema)?
+}
+
+/// A schema by its name.
+priv fn Change.granting_schema(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, name: str) -> Granting fails { store.Stop, expr.Error } {
+    if is_system_schema(name) { fail unsupported("changing the rights on Postgres's own schemas", 0) }
+    let id = schema_id(mut c.reader, s, mut w, v, name)? ?? fail refused("3F000", "schema \"$name\" does not exist")
+    Granting { id, class: PG_NAMESPACE, kind: .Schema, name: name.clone() }
+}
+
+/// Everything that a statement is about, held so that it stays.
+priv fn Change.granting(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, on: sql.GrantOn, x: Session) -> (sql.Granted, Vec<Granting>) fails { store.Stop, expr.Error } {
+    let out: Vec<Granting> = []
+    match on {
+        .Objects { kind, names } => {
+            for i in 0..names.len {
+                let from = ast.item(names, i)
+                match kind {
+                    .Table | .Sequence => {
+                        let n = name_of(ast, from, x, false)?
+                        out.push(c.granting_relation(s, mut w, mut t, v, n, kind is .Sequence, x)?)
+                    }
+                    .Type => {
+                        let id = c.type_to_grant(s, mut w, v, ast, from, x)?
+                        c.lock(s, mut t, id, .ShareUpdateExclusive)?
+                        out.push(Granting { id, class: PG_TYPE, kind, name: c.type_named(s, mut w, v, x, id)? })
+                    }
+                    .Schema => {
+                        let one = c.granting_schema(s, mut w, v, last_name(ast, from))?
+                        c.lock(s, mut t, one.id, .ShareUpdateExclusive)?
+                        out.push(one)
+                    }
+                    .Database => {
+                        let name = last_name(ast, from)
+                        if name != x.database { fail refused("3D000", "database \"$name\" does not exist") }
+                        c.lock(s, mut t, DATABASE, .ShareUpdateExclusive)?
+                        out.push(Granting { id: DATABASE, class: PG_DATABASE, kind, name })
+                    }
+                    .Function => fail unsupported("rights on functions", 0)
+                }
+            }
+            (kind, out)
+        }
+        .AllIn { kind, schemas } => {
+            let homes: Vec<(u32, str)> = []
+            for i in 0..schemas.len {
+                let one = c.granting_schema(s, mut w, v, ast.name(schemas, i).to_owned())?
+                homes.push((one.id, one.name.clone()))
+            }
+            for (home, schema) in homes {
+                let list: Vec<(u32, str)> = match kind { .Table => c.reader.tables(s, mut w, v, home)?, .Sequence => c.reader.sequences(s, mut w, v, home)?, _ => [] }
+                for (id, name) in list {
+                    c.lock(s, mut t, id, .ShareUpdateExclusive)?
+                    out.push(if kind is .Table { c.granting_table(s, mut w, v, id, name, schema)? } else { Granting { id, class: PG_CLASS, kind, name: name.clone() } })
+                }
+            }
+            (kind, out)
+        }
+        _ => fail damaged("rights on nothing")
+    }
+}
+
+priv fn last_name(ast: sql.Ast, from: sql.Id<sql.From>) -> str { if ast.from(from).source is .Table { name, .. } && name.len > 0 { ast.name(name, name.len - 1).to_owned() } else { "" } }
+
+// ---- GRANT and REVOKE ----
+
+/// Who gives or takes, and in whose name if they said so.
+struct Giver { me: Kin, by: Option<u32> }
+
+fn Change.plan_grant_rights(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, g: sql.Grant, x: Session) fails { store.Stop, expr.Error } {
+    let family = c.reader.family(s, mut w, v)?
+    let giver = Giver { me: family.kin(x.role), by: .None }
+    if g.by is .Some(named) {
+        let by = c.role_meant(s, mut w, v, ast, named, x)?
+        if !giver.me.has(by.id) { fail refused("42501", "must inherit privileges of role \"${by.name}\"") }
+        c.hold_role(s, mut w, mut t, v, x, by.id)?
+        giver.by = .Some(by.id)
+    }
+    let (kind, objects) = c.granting(s, mut w, mut t, v, ast, g.on, x)?
+    let wish = Wish { is_grant: g.is_grant, option: g.option, cascade: g.cascade, to: c.grantees(s, mut w, mut t, v, ast, g.to, x)? }
+    let (asked, parts) = asked_of(ast, g, kind, if kind is .Table { "relation" } else { word_for_kind(kind) })?
+    if c.stale { return }
+    let drafts = Drafts.new()
+    for one in objects {
+        asked.columns = []
+        for (rights, names) in parts { for i in 0..names.len { asked.columns.push((column_place(one, ast.name(names, i).to_owned())?, rights)) } }
+        c.grant_on(s, mut w, v, one, asked, wish, giver, family, mut drafts)?
+    }
+    c.put_drafts(drafts)?
+}
+
+priv fn column_place(of: Granting, name: str) -> u32 fails { expr.Error } {
+    if of.kind is .Sequence { fail unsupported("rights on the columns of a sequence", 0) }
+    for i in 0..of.columns.len() { if of.columns[i] == name && name != "" { return (i + 1).to_u32() } }
+    if name is "ctid" | "xmin" | "cmin" | "xmax" | "cmax" | "tableoid" { fail unsupported("rights on the column \"$name\"", 0) }
+    fail refused("42703", "column \"$name\" of relation \"${of.name}\" does not exist")
+}
+
+/// Changes who may do what with one object and its columns.
+fn Change.grant_on(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, of: Granting, asked: Wanted, wish: Wish, giver: Giver, family: Family, mut drafts: Drafts) fails { store.Stop, expr.Error } {
+    let rights = asked.rights
+    if of.kind is .Sequence && asked.all { rights = rights_with(.Sequence) }
+    if of.kind is .Sequence && rights & ~rights_with(.Sequence) != 0 {
+        c.warn("0LP01", "sequence \"${of.name}\" only supports USAGE, SELECT, and UPDATE privileges")
+        rights &= rights_with(.Sequence)
+    }
+    if of.kind is .Table && rights & ~rights_with(.Table) != 0 { fail refused("0LP01", "invalid privilege type USAGE for table") }
+
+    // Taking a right on the table takes it on its columns too, by name or not.
+    let columns: std.BTreeMap<u32, (u32, bool)> = std.BTreeMap.new<u32, (u32, bool)>()
+    if !wish.is_grant && of.kind is .Table && rights & COLUMN_RIGHTS != 0 { for i in 0..of.columns.len() { let _ = columns.insert((i + 1).to_u32(), (rights & COLUMN_RIGHTS, false)) } }
+    for (place, bits) in asked.columns { let _ = columns.insert(place, ((columns.get_cloned(place) ?? (0, true)).0 | bits, true)) }
+
+    let was = c.draft(s, mut w, v, drafts, of.id, 0)? ?? Deed {}
+    let old = was.acl.clone() ?? first_acl(of.kind, of.id, was.owner)
+    if rights != 0 {
+        let (by, may) = who_gives(old, was.owner, giver, rights)
+        c.check_may_give(old, was.owner, family.kin(by), may, rights, asked.all, wish.is_grant, of, "")?
+        let new = granted(old, was.owner, family, wish, by, rights & may)?
+        c.redraft(s, mut w, v, mut drafts, of.id, of.class, 0, Deed { owner: was.owner, acl: .Some(new) })?
+    }
+    for (place, (bits, named)) in columns.entries_cloned() {
+        let there = (c.draft(s, mut w, v, drafts, of.id, place)? ?? Deed {}).acl ?? []
+        // Rights on the table let someone give them for its columns.
+        let both = joined_acl(old, there)
+        if !named && there.is_empty() { continue }
+        let (by, may) = who_gives(both, was.owner, giver, bits)
+        if named { c.check_may_give(both, was.owner, family.kin(by), may, bits, bits == COLUMN_RIGHTS, wish.is_grant, of, of.columns[place - 1])? }
+        let new = granted(there, was.owner, family, wish, by, bits & may)?
+        c.redraft(s, mut w, v, mut drafts, of.id, of.class, place, Deed { owner: OWNER, acl: if new.is_empty() { .None } else { .Some(new) } })?
+    }
+}
+
+/// In whose name it's done, and which of the rights that one may give.
+priv fn who_gives(acl: [Share], owner: u32, giver: Giver, rights: u32) -> (u32, u32) {
+    if giver.by is .Some(by) { return (by, gives_itself(acl, owner, by) & rights) }
+    best_giver(acl, owner, giver.me, rights)
+}
+
+/// Refuses someone who has no rights at all there, and warns whoever may give less than they wanted.
+priv fn Change.check_may_give(mut c: Change, acl: [Share], owner: u32, by: Kin, may: u32, rights: u32, all: bool, is_grant: bool, of: Granting, column: str) fails { expr.Error } {
+    let shown = if column.is_empty() { "\"${of.name}\"" } else { "column \"$column\" of relation \"${of.name}\"" }
+    if may == 0 && !by.is_super {
+        let (does, gives) = mask(acl, owner, by)
+        if (does | gives) & (if column.is_empty() { rights_with(of.kind) } else { COLUMN_RIGHTS }) == 0 { fail refused("42501", "permission denied for ${if column.is_empty() { "${word_for_kind(of.kind)} ${of.name}" } else { shown }}") }
+    }
+    if may == rights || all && may != 0 { return }
+    let what = if may == 0 { "no privileges" } else { "not all privileges" }
+    if is_grant { c.warn("01007", "$what were granted for $shown") } else { c.warn("01006", "$what could be revoked for $shown") }
+}
+
+fn Change.warn(mut c: Change, code: str, message: str) { c.notices.push(Notice { code: code.clone(), message: message.clone(), warning: true }) }
+
+// ---- what new objects get ----
+
+/// Whose new objects of a kind get other rights than usual, in one schema or in all of them (0).
+struct Usual { id: u32, owner: u32, schema: u32, letter: u8, acl: Vec<Share> }
+
+priv fn usual_from(i: Item) -> Usual fails { expr.Error } {
+    if i.key.len() != 10 { fail damaged("a row with half a key") }
+    Usual { id: i.number(0)?, owner: std.bytes.load_u32_be(i.key, 1), schema: std.bytes.load_u32_be(i.key, 5), letter: i.key[9], acl: acl_from(i.text(1))? }
+}
+
+priv fn Usual.row(u: Usual, is_new: bool) -> Put { Put { key: usual_key(u.owner, u.schema, u.letter), part: .Usual, values: [number(u.id), text(acl_text(u.acl))], is_new } }
+
+priv fn letter_of(kind: sql.Granted) -> u8 { match kind { .Table => 'r', .Sequence => 'S', .Function => 'f', .Type => 'T', .Schema => 'n', .Database => 'd' } }
+
+priv fn kind_of_letter(letter: u8) -> sql.Granted { match letter { 'r' => .Table, 'S' => .Sequence, 'f' => .Function, 'T' => .Type, _ => .Schema } }
+
+/// Those of one owner, or of everyone.
+fn Reader.usuals(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, owner: Option<u32>) -> Vec<Usual> fails { store.Stop, expr.Error } {
+    let (out, prefix): (Vec<Usual>, Vec<u8>) = ([], if owner is .Some(id) { usuals_of(id) } else { [16] })
+    for i in r.kept_items(s, mut w, v, prefix)? { out.push(usual_from(i)?) }
+    out
+}
+
+/// What a new object of someone's lets others do, or nothing if that's as usual.
+fn Change.acl_for_new(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, x: Session, kind: sql.Granted, schema: u32, owner: u32) -> Option<Vec<Share>> fails { store.Stop, expr.Error } {
+    let all = c.reader.usuals(s, mut w, v, .Some(owner))?
+    if all.is_empty() { return .None }
+    let usual = usual_acl(kind, owner)
+    let out = usual.clone()
+    for u in all { if u.letter == letter_of(kind) && u.schema == 0 { out = u.acl.clone() } }
+    for u in all { if u.letter == letter_of(kind) && u.schema == schema && schema != 0 { out = joined_acl(out, u.acl) } }
+    if same_acl(out, usual) { return .None }
+    for one in out { if one.to != EVERYONE && one.to != owner { c.hold_role(s, mut w, mut t, v, x, one.to)? } }
+    .Some(out)
+}
+
+fn Change.plan_default_rights(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, schemas: sql.Names, roles: sql.List<sql.Role>, g: sql.Grant, x: Session) fails { store.Stop, expr.Error } {
+    let .Coming { kind } = g.on else { fail damaged("defaults for nothing") }
+    let family = c.reader.family(s, mut w, v)?
+    let me = family.kin(x.role)
+    let wish = Wish { is_grant: g.is_grant, option: g.option, cascade: g.cascade, to: c.grantees(s, mut w, mut t, v, ast, g.to, x)? }
+    // Sequences have a kind of their own here.
+    let (asked, _) = asked_of(ast, g, kind, if kind is .Table { "relation" } else { word_for_kind(kind) })?
+    if asked.rights & ~rights_with(kind) != 0 { fail refused("0LP01", "invalid privilege type ${word_of_right(asked.rights & ~rights_with(kind))} for relation") }
+    let owners: Vec<u32> = []
+    for r in c.roles_meant(s, mut w, v, ast, roles, x)? { owners.push(r.id) }
+    if roles.len == 0 { owners.push(x.role) }
+    for owner in owners {
+        if !me.has(owner) { fail refused("42501", "permission denied to change default privileges") }
+        c.hold_role(s, mut w, mut t, v, x, owner)?
+    }
+    if schemas.len > 0 && kind is .Schema { fail refused("0LP01", "cannot use IN SCHEMA clause when using GRANT/REVOKE ON SCHEMAS") }
+    let homes: Vec<u32> = []
+    for i in 0..schemas.len {
+        let id = c.granting_schema(s, mut w, v, ast.name(schemas, i).to_owned())?.id
+        c.lock(s, mut t, id, .Together)?
+        if !homes.contains(id) { homes.push(id) }
+    }
+    if schemas.len == 0 { homes.push(0) }
+    // Two that change the same list wait for each other.
+    for owner in owners { c.lock(s, mut t, owner, .ShareUpdateExclusive)? }
+    if c.stale { return }
+    let used: u64 = 0
+    for owner in owners {
+        for home in homes {
+            let first = if home == 0 { usual_acl(kind, owner) } else { [] }
+            let was: Option<Usual> = .None
+            for u in c.reader.usuals(s, mut w, v, .Some(owner))? { if u.schema == home && u.letter == letter_of(kind) { was = .Some(u.clone()) } }
+            let old = if was is .Some(u) { u.acl.clone() } else { first.clone() }
+            let new = granted(old, owner, family, wish, owner, asked.rights)?
+            if was is .Some(u) {
+                c.set_usual(u, new)
+                continue
+            }
+            if same_acl(new, first) { continue }
+            c.tasks.push(.Put(Usual { id: c.id(s, used)?, owner, schema: home, letter: letter_of(kind), acl: new }.row(true)))
+            used += 1
+        }
+    }
+}
+
+/// Changes such a list, or leaves it out if it says no more than what's usual.
+fn Change.set_usual(mut c: Change, was: Usual, now: [Share]) {
+    let first = if was.schema == 0 { usual_acl(kind_of_letter(was.letter), was.owner) } else { [] }
+    if same_acl(now, first) { c.tasks.push(.Clear { key: usual_key(was.owner, was.schema, was.letter) }) } else { c.tasks.push(.Put(Usual { acl: now.to_vec(), ..was.clone() }.row(false))) }
+}
+
+/// A schema that goes takes what new objects in it would get.
+fn Change.forget_usuals(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, schema: u32) fails { store.Stop, expr.Error } {
+    for u in c.reader.usuals(s, mut w, v, .None)? { if u.schema == schema { c.tasks.push(.Clear { key: usual_key(u.owner, u.schema, u.letter) }) } }
+}
+
+/// How a message names such a list.
+fn Reader.usual_shown(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, u: Usual) -> str fails { store.Stop, expr.Error } {
+    let what = match kind_of_letter(u.letter) { .Table => "relations", .Sequence => "sequences", .Function => "functions", .Type => "types", _ => "schemas" }
+    let whose = r.name_of_role_at(s, mut w, v, x, u.owner)?
+    let home = if u.schema == 0 { "" } else { " in schema ${r.schema_name(s, mut w, v, u.schema)?}" }
+    "default privileges on new $what belonging to role $whose$home"
+}
+
+/// The type that GRANT ON TYPE names.
+fn Change.type_to_grant(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, x: Session) -> u32 fails { store.Stop, expr.Error } {
+    let n = name_of(ast, name, x, false)?
+    match c.reader.type_meant(s, mut w, v, x, n.schema ?? "", n.name)? {
+        .Some(.Is(.Enum(id))) => id
+        .Some(.RowOf { .. }) => fail unsupported("rights on the type of a table's rows", 0)
+        .Some(.Is(_)) => fail hinted(refused("0LP01", "cannot set privileges of array types"), "Set the privileges of the element type instead.")
+        .Some(.NoSchema) => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
+        .Some(.Nothing) => fail refused("42704", "type \"${n.shown()}\" does not exist")
+        .None => {
+            if !expr.is_type(n.name) { fail refused("42704", "type \"${n.shown()}\" does not exist") }
+            fail unsupported("changing the rights on Postgres's own types", 0)
+        }
+    }
+}

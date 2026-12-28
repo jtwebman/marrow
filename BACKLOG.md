@@ -30,7 +30,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - done when: the full set passes on all four systems, both installers are tried on a clean system, and `psql` works against what they install.
 - note: released on 2026-12-27: https://github.com/jtwebman/marrow/releases/tag/v0.0.1. `docs/building.md` says how. All 792 tests passed on Windows, Linux (x86-64 and ARM) and a Mac, and the published files were installed and used on each.
 
-### S0-F The Windows installer waits for other programs
+### S0-H The Windows installer waits for other programs
 - status: todo
 - deps: S0-D
 - found (2026-12-27): removing Marrow took 78 seconds on a PC with many programs open. Probably `SetEnvironmentVariable`, which tells every window that the PATH changed and waits for those that are slow to answer.
@@ -606,7 +606,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: a series of a billion takes no more memory than one of ten, and random calls give the same rows as stock.
 
 ### S6-3g JSON as rows of a table
-- status: todo
+- status: doing
+- landed 2026-12-28: `json(b)_to_record(set)` with column definitions, also in `ROWS FROM`, and `json(b)_populate_record(set)` with `null::people`. Definitions are in `sql.Ast` (`RowSource.columns`, `Source.Function.columns`) and in its dump. A record goes column by column through `calls.Record`, and a value through `Value.from_json`. `KIND=records scripts/sql-diff.sh` compares chosen and random ones.
+- to know: a table's row type is `types.Meant.RowOf`, and `types.Env.rows` holds its columns while a statement is planned. It's recognised only as the first argument of the populate functions (`pkg/expr/records.blood`). S6-3h needs a real type for it, and can then start from a row that isn't null.
+- to know: definitions as text needed nothing, because functions that give rows can't be in a stored expression.
+- left: the full set, before it's `done`. The saved answers don't have the new scripts (see S6-3b). Seed 2 of `answers don't depend on how little memory there is` and seed 4 of `random crashes and faults in random scripts` take more than 400 s, and did so before this too.
 - deps: S6-3b
 - do: `json(b)_to_recordset` and `json(b)_to_record` with column definitions (`AS x(a int, b text)`), which are only of use for them, then `json(b)_populate_record(set)`. Apps insert many rows at once this way: `INSERT .. SELECT * FROM jsonb_to_recordset($1) AS x(..)`. It needs the definitions in `sql.Ast` (`Parser.column_types` reads and drops them), in its dump and in the text of definitions, and JSON turned into any type, arrays too.
 - done when: random documents and column definitions give the same rows as stock, and hostile documents are fuzzed.
@@ -681,13 +685,13 @@ Before step 5, because everything should work before we test connections and spe
 - do: new in Postgres 19: gives back the row that's in the way, with `FOR UPDATE` and its kin if asked, and `WHERE`. It's refused with `0A000` until then.
 - done when: random statements give the same as stock, also while others change the same rows.
 
-### S6-6b `MERGE`
+### S6-6d `MERGE`
 - status: todo
 - deps: S6-6
 - do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
 - done when: random statements give the same as stock, also while others change the same rows.
 
-### S6-6b `LISTEN` and `NOTIFY`
+### S6-6e `LISTEN` and `NOTIFY`
 - status: doing
 - deps: S4-2
 - note: they work in the server, the library (`Connection.heard`) and `marrow shell`: `docs/notify.md`. What waits is shared by all listeners (`pkg/store/notices.blood`), and the one furthest behind is cut off with `53200` when there's no room, so nobody holds up a `NOTIFY`. Sessions that talk to each other hear the same as with stock: `scripts/serve-diff.sh SEED COUNT notices`. `pg_typeof` works its argument out now, which it didn't. Still to do: the full set, on Linux and the Mac too.
@@ -743,7 +747,7 @@ Before step 5, because everything should work before we test connections and spe
 - do: hand a part's batch on to the whole query as it is, instead of copying each row, where the part's columns have the types of the whole and nothing else is worked out.
 - done when: a test shows that a `UNION ALL` sends rows as long as its part alone can, and `KIND=ask` and `KIND=rows` agree with stock.
 
-### S2-10e A fair line for advisory locks
+### S2-10f A fair line for advisory locks
 - status: todo
 - deps: S2-10b
 - do: `pkg/store/advisory.blood` remembers only one waiter that wants a lock alone (`wants`), so of several any can get it next, and one of them may never. Keep them in the order they came, as `Lock.line` in `pkg/store/locks.blood` does for tables.
@@ -837,7 +841,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: each gives the same as stock for random documents, and reading one field of a 10 MB document reads only the pages it needs.
 
 ### S6-11 Window functions
-- status: todo
+- status: doing
+- landed 2026-12-28: `OVER`, `WINDOW`, every frame, the ranking functions, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and aggregates over windows. How: `docs/queries.md`, "Window functions".
+- landed 2026-12-28: rows that leave a frame are taken out of `count`, `sum`, `avg`, `min`, `max` and the like.
+- landed 2026-12-28: `row_number()`, `rank()` or `dense_rank()` `<= n` around a window query, and `LIMIT`, keep only the first rows while sorting (`pkg/run/heads.blood`).
+- left: `IGNORE NULLS` (`0A000` until then; it's written on the branch `changes-nulls` and waits for Blood issue 2264, types nested more than 64 deep), and `max` of a moving frame whose rows come in falling order.
 - deps: S6-2
 - do: `OVER`, `WINDOW`, every frame, and the built-in functions.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with partitions that don't fit in memory.
@@ -856,10 +864,11 @@ Before step 5, because everything should work before we test connections and spe
 - note: `pkg/scram`, `pkg/catalog/roles.blood`, `pkg/front/password.blood`, `docs/server.md`. `scripts/login-check.sh` uses real clients. `\du` needs the view `pg_roles`, which waits for S4-3c. `CONNECTION LIMIT` is kept but not followed.
 
 ### S6-13d Owners, `GRANT` and `REVOKE`
-- status: todo
+- status: doing
 - deps: S6-13
 - do: owners of tables, schemas and sequences (`OWNER TO`, `ALTER DEFAULT PRIVILEGES`), `GRANT` and `REVOKE` of rights and of roles, `SET ROLE`, roles in roles, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and users that aren't superusers. `has_table_privilege` and its like answer for real. Rights are checked when a statement is planned, and kept plans are checked again when rights change.
 - done when: with random users, rights and statements, each gets what stock gives them, `42501` at the same places, and nobody reads or changes what they may not, also through `COPY`, `RETURNING`, error messages, kept plans and foreign keys.
+- note: the first piece landed: owners, `OWNER TO`, `REASSIGN OWNED`, `DROP OWNED`, `SET ROLE`, `SET SESSION AUTHORIZATION`, roles in roles (`pkg/catalog/deeds.blood`, `bonds.blood`, `Session.act_as`). The parser reads all of `GRANT`. **Users without `SUPERUSER` stay refused (`refuse_ordinary`) until every way to read or change something checks rights.** The second: rights on objects and their defaults (`pkg/catalog/acl.blood` has the rules, `grants.blood` the statements), `has_*_privilege` and the `acl` columns. `Reader.kin`, `acl_of` and `mask` are what the checks go by. Left: the checks, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and `FORMAT` must go up before the first limited user can exist.
 
 ### S6-13e TLS
 - status: todo

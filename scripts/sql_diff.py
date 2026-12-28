@@ -24,6 +24,8 @@ import sub_scripts
 import with_scripts
 import join_scripts
 import rows_scripts
+import record_scripts
+import grant_scripts
 import lock_scripts
 import moved_scripts
 import prepared_scripts
@@ -34,6 +36,7 @@ import chance_scripts
 import composite_scripts
 import view_scripts
 import whole_scripts
+import window_scripts
 import enum_scripts
 import system_scripts
 import types_diff
@@ -615,6 +618,7 @@ KINDS = {
     "ask": (ask_scripts, 3),
     "with": (with_scripts, 3),
     "rows": (rows_scripts, 3),
+    "records": (record_scripts, 2),
     "sequences": (sequence_scripts, 3),
     "system": (system_scripts, 0),
     "regex": (regex_scripts, 2),
@@ -627,11 +631,13 @@ KINDS = {
     "enums": (enum_scripts, 2),
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
+    "grants": (grant_scripts, 2),
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
     "whole": (whole_scripts, 2),
     "views": (view_scripts, 3),
+    "windows": (window_scripts, 3),
 }
 
 
@@ -657,7 +663,7 @@ class Client:
 
     def start_over(self):
         """The settings that every script begins with."""
-        self.conn.execute("reset all")
+        self.conn.execute("reset session authorization; reset all")
         # Only to be told of deadlocks sooner. Marrow sees them at once.
         self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
 
@@ -759,7 +765,14 @@ def ask(scripts):
             c.conn.execute("deallocate all")
         for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
             first.execute('drop schema "%s" cascade' % schema)
+        left = ", ".join('"%s"' % name for (name,) in first.execute("select rolname from pg_authid where oid >= 16384").fetchall())
+        # Stock can stumble over these when it drops who has them ("could not find tuple for default ACL").
+        first.execute("set allow_system_table_mods = on; delete from pg_default_acl; delete from pg_depend where classid = 826; delete from pg_shdepend where classid = 826; reset allow_system_table_mods")
+        if left:
+            first.execute("drop owned by %s cascade" % left)
+            first.execute("drop role %s" % left)
         first.execute("create schema public")
+        first.execute("grant usage on schema public to public")
         for s in script:
             who = 0
             if s.startswith("@"):
@@ -1327,6 +1340,14 @@ def allowed(statement, a, b, before, script):
         return "waits before it's refused"
     if statement.startswith("select") and " order by " in statement and " limit " in statement and (a[:3], b[:3]) in (("ok\t", "err"), ("err", "ok\t")) and "\t22" in (a if a[:3] == "err" else b)[:6]:
         return "a mistake in a row past the limit"
+    if "_populate_record" in statement and "\nalter table " in script and b.startswith("err\t0A000\tcached plan must not change"):
+        return "a prepared statement about a table's row type that isn't the same any more"
+    if "_populate_record" in statement and "\ndrop table " in script and a.startswith("err\tXX000\tfunction in FROM has") and b.startswith("err\t42704"):
+        return "a prepared statement about the row type of a table that's gone"
+    if "_to_record" in statement and "int2vector" in statement and a.startswith("ok") and b.startswith("err\t42804\tarray is not a valid int2vector"):
+        return "an array that's no int2vector is refused though nobody prints it"
+    if statement.startswith("select") and "_recordset(" in statement and " limit " in statement and a.startswith("err\t22") and b.startswith("ok"):
+        return "a mistake in a row past the limit"
     if a.startswith("ok") and b.startswith("err\t22003") and contradicts_itself(statement):
         return "conditions that contradict each other"
     if reads_several(statement) or re.search(r"\b(intersect|except)\b", statement):
@@ -1356,6 +1377,8 @@ def allowed(statement, a, b, before, script):
         return "either of two that waited may go first"
     if a.startswith("ok") and b.startswith("ok") and meets_its_own_parts(statement):
         return "which part of a statement comes to a row first goes by the order of rows"
+    if grant_scripts.is_known(statement, a, b, script):
+        return "corners of roles"
     return "goes by the order of rows" if goes_by_order(statement, a, b) else ""
 
 

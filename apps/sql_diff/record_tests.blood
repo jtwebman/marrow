@@ -1,0 +1,130 @@
+/// Rows that come out of JSON documents: what they take, and that they're right.
+namespace sql_diff
+
+/// A list of so many records, of about 140 bytes each.
+priv fn many_records(count: u64) -> str {
+    let json: str = "["
+    for i in 0..count { json.push("${if i == 0 { "" } else { ", " }}{\"id\": ${i + 1}, \"other\": [1, 2, {}], \"name\": \"${std.text.repeat("w", 94)}${100_000 + i}\"}") }
+    json.push("]")
+    json
+}
+
+priv fn a_document(of: types.Type, text: str) -> (types.Type, types.Value) { (of, types.Value.parse(of, text, types.NO_TYPMOD, env()) ?? .Null) }
+
+test "a long list of records in a parameter isn't copied, and goes into a table in batches" {
+    let count: u64 = 20_000
+    let json = many_records(count)
+    let (first, last) = ("${std.text.repeat("w", 94)}100000", "${std.text.repeat("w", 94)}${99_999 + count}")
+    for of in [types.Type.Json, .Jsonb] {
+        for (query, want) in [
+            ("select count(*), min(name), max(name), sum(id) from ${of.name()}_to_recordset($$1) as x(name text, id bigint)", "\t|\t$count\t$first\t$last\t${count * (count + 1) / 2}")
+            ("select count(*), min(name), max(name), sum(id) from ${of.name()}_populate_recordset(null::people, $$1)", "\t|\t$count\t$first\t$last\t${count * (count + 1) / 2}")
+            ("select id, name from ${of.name()}_to_recordset($$1) as x(name text, id bigint) offset ${count - 1}", "\t|\t$count\t$last")
+        ] {
+            provide { std.sys.MemFs, NoOne } {
+                let took = ask_rows(["create table people (id int, name text)"], query, 300_000, [a_document(of, json)])?
+                std.test.assert_eq("$query: ${took.said[..std.num.min(took.said.len(), 300)]}", only_rows(took.said), want)
+                std.test.assert_eq("$query took ${took.memory}", took.memory < 300_000, true)
+            }
+        }
+    }
+    let few: u64 = 0
+    for n in [2000u64, 6000] {
+        provide { std.sys.MemFs, NoOne } {
+            let took = ask_rows(["create table people (id int primary key, name text)"], "with i as (insert into people select * from jsonb_to_recordset($1) as x(id int, name text) returning id) select count(*), max(id) from i", 300_000, [a_document(.Jsonb, many_records(n))])?
+            std.test.assert_eq("$n: ${took.said}", only_rows(took.said), "\t|\t$n\t$n")
+            if n == 2000 { few = took.memory } else { std.test.assert_eq("three times as many took ${took.memory} and not $few", took.memory < few + 600_000, true) }
+        }
+    }
+}
+
+test "long values in records are refused before they're taken" {
+    let count: u64 = 20_000
+    let long = count * 104
+    let text = "string_agg(repeat('w', 94) || g, ' ' order by g)"
+    let many = "json_agg(repeat('w', 94) || g order by g)"
+    let from = "from generate_series(100001, ${100_000 + count}) g"
+    for (stored, column, shown, want) in [
+        (text.clone(), "text", "length(a)", "${count * 101 - 1}"), (text.clone(), "json", "length(a::text)", "${count * 101 + 1}"), (text.clone(), "jsonb", "length(a::text)", "${count * 101 + 1}")
+        (many.clone(), "text[]", "cardinality(a)", "$count"), (many.clone(), "json[]", "cardinality(a)", "$count"), (many.clone(), "jsonb[]", "cardinality(a)", "$count")
+    ] {
+        for of in ["json", "jsonb"] {
+            let before: [str] = ["create table t (j $of)", "insert into t select ${of}_build_object('b', 1, 'a', $stored) $from"]
+            let query = "select $shown from t, ${of}_to_record(j) as x(a $column, b int)"
+            let (right, refused) = (0u64, 0u64)
+            for room in [0u64, 500_000, 1_500_000, 3_000_000, 60_000_000] {
+                provide { std.sys.MemFs, NoOne } {
+                    let took = ask_beside(.Bytes { bytes: 256 << 20 }, .Some(room), before, query, 100_000, [])?
+                    if took.said.starts_with("err\t53200") {
+                        refused += 1
+                        std.test.assert_eq("$query with $room allocated ${took.heap}", room >= long || took.heap < long, true)
+                    } else {
+                        right += 1
+                        std.test.assert_eq("$query with $room", only_rows(took.said), "\t|\t$want")
+                    }
+                }
+            }
+            std.test.assert_eq("$query: $right right and $refused refused", right > 0 && refused >= 2, true)
+        }
+    }
+}
+
+test "others have a turn while a document is read that has little to give" {
+    let json: str = "["
+    for i in 0u64..400 { json.push("${if i == 0 { "" } else { ", " }}{\"other\": \"${std.text.repeat("w", 100_000)}\", \"a\": $i}") }
+    json.push("]")
+    for of in [types.Type.Json, .Jsonb] {
+        provide { std.sys.MemFs, NoOne } {
+            let took = ask_rows([], "select sum(a) from ${of.name()}_to_recordset($$1) as x(a int)", 100_000, [a_document(of, json)])?
+            std.test.assert_eq("${of.name()}", only_rows(took.said), "\t|\t79800")
+            std.test.assert_eq("${of.name()} gives ${took.turns} turns", took.turns >= 4, true)
+        }
+    }
+}
+
+test "as many columns as there can be, and one more" {
+    for (count, want) in [(1664u64, "\t|\t2\t3328"), (1665, "err\t54011")] {
+        let defined: Vec<str> = []
+        let keys: Vec<str> = []
+        for i in 0..count {
+            defined.push("c$i int")
+            keys.push("\"c${i * 7 % count}\": 1")
+        }
+        let one = "{${std.text.join(keys, ", ")}}"
+        let sum: Vec<str> = []
+        for i in 0..1664u64 { if i % 416 == 0 { sum.push("sum(c$i)") } }
+        for of in [types.Type.Json, .Jsonb] {
+            provide { std.sys.MemFs, NoOne } {
+                let took = ask_rows([], "select count(*), 416 * (${std.text.join(sum, " + ")}) from ${of.name()}_to_recordset($$1) as x(${std.text.join(defined, ", ")})", 100_000, [a_document(of, "[$one, $one]")])?
+                std.test.assert_eq("$count: ${took.said[..std.num.min(took.said.len(), 200)]}", only_rows(took.said).starts_with(want), true)
+            }
+        }
+    }
+}
+
+test "a statement that's asked again with other records, or for another shape of the table" {
+    provide { std.sys.MemFs, NoOne } {
+        let open: Option<store.PageWriter> = .None
+        let a = Alone.new(mut open)?
+        defer a.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(a.s, mut pw)?
+        let c = Crowd.new(.None)?
+        assert c.answer(a.s, mut pw, a.numbers, "create table t (a int primary key, b text)")?.starts_with("ok")
+        let query = "insert into t select * from jsonb_to_recordset($1) as x(a int, b text)"
+        let known: Vec<Option<types.Type>> = [.Some(.Jsonb)]
+        std.test.assert_eq("two", c.with(a, mut pw, query, known.clone(), [a_list(.Jsonb, "[{\"a\": 1}, {\"b\": \"x\", \"a\": 2}]")])?, "ok\tINSERT 0 2")
+        std.test.assert_eq("one", c.with(a, mut pw, query, known.clone(), [a_list(.Jsonb, "[{\"a\": 3, \"b\": {}}]")])?, "ok\tINSERT 0 1")
+        std.test.assert_eq("null", c.with(a, mut pw, query, known.clone(), [.Null])?, "ok\tINSERT 0 0")
+        std.test.assert_eq("all", only_rows(c.answer(a.s, mut pw, a.numbers, "select * from t order by a")?), "\t|\t1\t\\N\t|\t2\tx\t|\t3\t{}")
+        let shaped = "select * from jsonb_populate_record(null::t, $1)"
+        let document = a_list(.Jsonb, "{\"a\": 3, \"b\": 4, \"c\": 5}")
+        std.test.assert_eq("two columns", only_rows(c.with(a, mut pw, shaped, known.clone(), [document.clone()])?), "\t|\t3\t4")
+        assert c.answer(a.s, mut pw, a.numbers, "alter table t add column c int")?.starts_with("ok")
+        std.test.assert_eq("three columns", only_rows(c.with(a, mut pw, shaped, known.clone(), [document.clone()])?), "\t|\t3\t4\t5")
+        assert c.answer(a.s, mut pw, a.numbers, "drop table t")?.starts_with("ok")
+        std.test.assert_eq("no table", c.with(a, mut pw, shaped, known.clone(), [document])?.starts_with("err\t42704"), true)
+        c.leave(a.s, mut pw)?
+        c.weigh_all(a.s, mut pw)?
+    }
+}

@@ -1,0 +1,110 @@
+/// Values inside documents as values of any type, by the rules of `json_to_record`: a string or anything else that's
+/// single is read like a text, an array gives an array, and a string can also hold a whole array as text.
+namespace types
+
+/// `p` must be a value of a document that was checked.
+pub fn Value.from_json(p: jsonb.Piece, to: Type, typmod: i32, env: Env) -> Value fails { Error } {
+    let kind = try { p.kind()? } catch { e => fail .Json(e) }
+    if kind is .Null { return .Null }
+    if to.is_array() && !(kind is .String) { return .Array(array_from_json(p, to, typmod, env)?) }
+    if p.is_text {
+        if to is .Jsonb { return jsonb_of(words_in(p.bytes)?)? }
+        if to is .Json && !(kind is .String) { return .Json(words_in(p.bytes)?) }
+    } else if to is .Jsonb { return .Jsonb(p.bytes.to_vec()) }
+    let words = try { p.words()? } catch { e => fail .Json(e) }
+    if !(to is .Json) { return Value.parse(to, words, typmod, env)? }
+    if !(kind is .String) { return .Json(words) }
+    // Stock writes the string anew, without the escapes that it can do without.
+    let out = std.bytes.Bytes.with_capacity(2 + words.len() + added_by_escapes(words))
+    push_json_text(mut out, words)
+    .Json(out.to_str() ?? fail .Damaged { of: .Json })
+}
+
+/// How many bytes more a text takes as a JSON string.
+priv fn added_by_escapes(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text { n += match c { '"' | '\\' | 8 | 9 | 10 | 12 | 13 => 1, _ => if c < 32 { 5 } else { 0 } } }
+    n
+}
+
+priv fn words_in(bytes: [u8]) -> str fails { Error } { std.bytes.to_str(bytes) ?? fail .Damaged { of: .Json } }
+
+/// The arrays inside one another so far. The first value that isn't an array, or the first array without any, tells how
+/// many of them are dimensions. Everything that's further inside belongs to the elements.
+priv struct Nested { depth: u64, counts: Vec<Option<u32>>, path: Vec<u32>, items: Items }
+
+priv fn array_from_json(p: jsonb.Piece, to: Type, typmod: i32, env: Env) -> Array fails { Error } {
+    let n = Nested { depth: 0, counts: Vec.filled<Option<u32>>(MAX_DIMS, .None), path: [], items: Items.new(to) }
+    add_level(mut n, p, 1, typmod, env)?
+    let is_vector = to is .Int2vector | .Oidvector
+    if is_vector && (n.items.len() == 0 || n.depth > 1 || n.items.any_null) { fail .Array { code: "42804", message: "array is not a valid ${to.name()}", detail: "" } }
+    if n.items.len() == 0 { return Array.empty(to) }
+    let dims: Vec<Dim> = []
+    for k in 0..n.depth { dims.push(Dim { len: n.counts[k] ?? 0, low: if is_vector { 0 } else { 1 } }) }
+    count_of(dims)?
+    n.items.finish(dims)
+}
+
+/// Adds what's in an array that has `level - 1` others around it. It never goes deeper than `MAX_DIMS` of them.
+priv fn add_level(mut n: Nested, p: jsonb.Piece, level: u64, typmod: i32, env: Env) fails { Error } {
+    let kind = try { p.kind()? } catch { e => fail .Json(e) }
+    if !(kind is .Array) { fail .NoJsonArray { path: n.path.clone() } }
+    if level > MAX_DIMS { fail .Array { code: "54000", message: "number of array dimensions ($level) exceeds the maximum allowed ($MAX_DIMS)", detail: "" } }
+    let members = try { jsonb.Members.of(p)? } catch { e => fail .Json(e) }
+    let count: u32 = 0
+    n.path.push(0)
+    loop {
+        let found = try { members.next(p)? } catch { e => fail .Json(e) }
+        let .Some(at) = found else { break }
+        let value = p.part(at.value)
+        if n.depth == 0 && !(try { value.kind()? } catch { e => fail .Json(e) } is .Array) { n.depth = level }
+        n.path[level - 1] = count
+        if n.depth == level { n.items.push(Value.from_json(value, n.items.item, typmod, env)?)? } else { add_level(mut n, value, level + 1, typmod, env)? }
+        count += 1
+    }
+    n.path.truncate(level - 1)
+    if n.depth == 0 { n.depth = level }
+    if (n.counts[level - 1] ?? count) != count {
+        fail .Array { code: "22P02", message: "malformed JSON array", detail: "Multidimensional arrays must have sub-arrays with matching dimensions." }
+    }
+    n.counts[level - 1] = .Some(count)
+}
+
+/// How much memory `Value.from_json` takes. A few digits can stand for a long number in `jsonb`.
+pub fn from_json_room(p: jsonb.Piece, to: Type, typmod: i32) -> u64 {
+    let kind = p.kind() ?? jsonb.Kind.Null
+    if kind is .Null { return 0 }
+    if !to.is_array() || kind is .String { return room_for_one(p, kind, to, typmod) + if to.is_array() { reading_room(to, p.bytes, false) } else { 0 } }
+    let item = to.element() ?? .Text
+    let (long, m) = if p.is_text { (p.bytes.len(), marks_in(p.bytes)) } else { text_in_json(p.bytes) }
+    let largest: u64 = 0
+    let members = jsonb.Members.of(p) ?? jsonb.Members {}
+    while (members.next(p) ?? .None) is .Some(at) {
+        let one = p.part(at.value)
+        largest = std.num.max(largest, room_for_one(one, one.kind() ?? .Null, item, typmod))
+    }
+    largest + making_room(item, m.values, long + m.values * padding_of(item, typmod))
+}
+
+priv fn padding_of(of: Type, typmod: i32) -> u64 { if of is .Bpchar && typmod > 0 { typmod.to_u64() } else { 0 } }
+
+/// The same for something that's read as a single value.
+priv fn room_for_one(p: jsonb.Piece, kind: jsonb.Kind, to: Type, typmod: i32) -> u64 {
+    let n = p.bytes.len()
+    // One with escapes grows as they're undone, to twice its size at a time.
+    let undone = if p.is_text && kind is .String && p.bytes.contains('\\') { 3 * n } else { 0 }
+    if to is .Jsonb { return if p.is_text { n + undone + json_reading_room(to, p.bytes) } else { n } }
+    if kind is .String {
+        if to is .Json { return 2 * n + undone + if p.is_text { n } else { added_by_escapes(p.bytes) } }
+        return 3 * (n + padding_of(to, typmod)) + undone
+    }
+    if p.is_text { return 3 * (n + padding_of(to, typmod)) }
+    let (long, m) = text_in_json(p.bytes)
+    3 * (long + padding_of(to, typmod)) + WALK_LEVEL * m.levels
+}
+
+/// How long the text of a `jsonb` is, and what's in it.
+priv fn text_in_json(value: [u8]) -> (u64, Marks) {
+    let size = size_of_json(value)
+    (size.text, Marks { values: 2 * size.values, levels: size.levels })
+}

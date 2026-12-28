@@ -16,6 +16,10 @@ priv enum Thing {
     /// The comments on an object and its columns.
     Remarks { object: u32, remarks: Vec<Remark> }
     Role { role: Role }
+    /// What one role is a member of.
+    Bonds { bonds: Vec<Bond> }
+    /// What one role's new objects let others do.
+    Usuals { all: Vec<Usual> }
     /// The database itself.
     Itself
 }
@@ -33,6 +37,8 @@ priv enum Stage {
     /// The owner is always there.
     Owner
     Roles { after: u32 }
+    Bonds { after: u32 }
+    Usuals { after: u32 }
     Itself
     /// The only object that's asked for.
     One { id: u32 }
@@ -86,6 +92,8 @@ pub fn SystemScan.new(id: u32, who: Session, only: Option<u32>) -> SystemScan {
             "pg_description" => [.Remarks { after: 0 }]
             "pg_collation" => [.Collations { next: 0 }]
             "pg_database" => [.Itself]
+            "pg_auth_members" => [.Bonds { after: 0 }]
+            "pg_default_acl" => [.Usuals { after: 0 }]
             "pg_authid" => [.Roles { after: OWNER }, .Owner]
             _ => [.Fixed { from: 0 }]
         }
@@ -100,7 +108,7 @@ priv const MOST_ROOM: u64 = 1 << 30
 pub const SCAN_ROOM: u64 = 64 << 10
 
 /// About how many bytes it takes beside the row.
-pub fn SystemScan.weight(x: SystemScan) -> u64 { SCAN_ROOM + x.reader.weight() + match x.thing { .Some(.Table { table, .. }) => table.weight() + x.room, .Some(.Type { of }) => of.of.weight(), _ => 0 } }
+pub fn SystemScan.weight(x: SystemScan) -> u64 { SCAN_ROOM + x.reader.weight() + x.facts.rights_weight() + match x.thing { .Some(.Table { table, .. }) => table.weight() + x.room, .Some(.Type { of }) => of.of.weight(), _ => 0 } }
 
 /// The next row. If it stops, call it again: it goes on from there.
 pub fn SystemScan.next(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View) -> Scanned fails { store.Stop, expr.Error } {
@@ -111,13 +119,16 @@ pub fn SystemScan.next(mut x: SystemScan, s: store.Store, mut w: store.Worker, v
             x.count = 0
             x.given = 0
             x.room = LITTLE_ROOM
-            if x.thing is .Some(.Table { .. }) { return .Heavier }
             if x.thing is .Some(thing) { x.count = x.facts.count(x.place, thing) }
+            if x.thing is .Some(.Table { .. }) || x.facts.rights_weight() > 0 { return .Heavier }
             continue
         }
         match try x.prepared() {
             .Ok(.Some(values)) => return .Row { values }
-            .Ok(.None) => x.thing = .None
+            .Ok(.None) => {
+                x.thing = .None
+                x.facts.forget_rights()
+            }
             .Err(e) => {
                 if e.code != "53200" || x.room >= MOST_ROOM { fail e.clone() }
                 x.room *= 2
@@ -160,13 +171,20 @@ priv fn SystemScan.turn(mut x: SystemScan, s: store.Store, mut w: store.Worker, 
             while to < text.len() && text[to] != '\n' { to += 1 }
             if at < to { (.Some(.Fixed { from: at, to }), .Fixed { from: to }) } else { (.None, .Over) }
         }
-        .Stock { next } => if next < count_stock() { (.Some(.Stock { place: next }), .Stock { next: next + 1 }) } else { (.None, .Over) }
+        .Stock { next } => if next < count_stock() {
+            x.know_names(s, mut w, v, [OWNER])?
+            (.Some(.Stock { place: next }), .Stock { next: next + 1 })
+        } else { (.None, .Over) }
         .Schemas { next } => {
             let all = x.reader.schemas(s, mut w, v)?
             // Two of Postgres's own come first.
+            if next < 2 { x.know_names(s, mut w, v, [OWNER])? }
             if next == 0 { (.Some(.Schema { id: PG_CATALOG, name: "pg_catalog" }), .Schemas { next: 1 }) }
             else if next == 1 { (.Some(.Schema { id: INFORMATION_SCHEMA, name: "information_schema" }), .Schemas { next: 2 }) }
-            else if next - 2 < all.len() { (.Some(.Schema { id: all[next - 2].0, name: all[next - 2].1.clone() }), .Schemas { next: next + 1 }) }
+            else if next - 2 < all.len() {
+                x.know_rights(s, mut w, v, all[next - 2].0)?
+                (.Some(.Schema { id: all[next - 2].0, name: all[next - 2].1.clone() }), .Schemas { next: next + 1 })
+            }
             else { (.None, .Over) }
         }
         .Tables { after } => if x.reading_next(s, mut w, v, 3, after)? is .Some(id) { (x.table_thing(s, mut w, v, id)?, .Tables { after: id }) } else { (.None, .Over) }
@@ -176,7 +194,12 @@ priv fn SystemScan.turn(mut x: SystemScan, s: store.Store, mut w: store.Worker, 
         .Collations { next } => if collation_at(next) is .Some((id, collation)) { (.Some(.Collation { id, collation }), .Collations { next: next + 1 }) } else { (.None, .Over) }
         .Owner => (x.role_thing(s, mut w, v, OWNER)?, .Over)
         .Roles { after } => if x.reading_next(s, mut w, v, 12, after)? is .Some(id) { (x.role_thing(s, mut w, v, id)?, .Roles { after: id }) } else { (.None, .Over) }
-        .Itself => (.Some(.Itself), .Over)
+        .Bonds { after } => if x.reading_next(s, mut w, v, 15, after)? is .Some(id) { (.Some(.Bonds { bonds: x.reader.bonds(s, mut w, v, id)? }), .Bonds { after: id }) } else { (.None, .Over) }
+        .Usuals { after } => if x.reading_next(s, mut w, v, 16, after)? is .Some(id) { (x.usual_thing(s, mut w, v, id)?, .Usuals { after: id }) } else { (.None, .Over) }
+        .Itself => {
+            x.know_rights(s, mut w, v, DATABASE)?
+            (.Some(.Itself), .Over)
+        }
         .One { id } => (x.find(s, mut w, v, id)?, .Over)
         .Over => (.None, .Over)
     }
@@ -192,11 +215,34 @@ priv fn SystemScan.table_thing(mut x: SystemScan, s: store.Store, mut w: store.W
     // The schema's name plays no part in any row.
     let .Some(table) = x.reader.kept_table(s, mut w, v, id, "")? else { return .None }
     let how = x.reader.spelling(s, mut w, v, x.who, table)?
+    x.know_rights(s, mut w, v, id)?
     .Some(.Table { table, how, is_ready: false })
 }
 
 priv fn SystemScan.sequence_thing(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Thing> fails { store.Stop, expr.Error } {
+    x.know_rights(s, mut w, v, id)?
     if x.reader.sequence(s, mut w, v, id)? is .Some(sequence) { .Some(.Sequence { sequence }) } else { .None }
+}
+
+/// Reads whose an object is and who may do what with it, with the names of all of them.
+priv fn SystemScan.know_rights(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, id: u32) fails { store.Stop, expr.Error } {
+    let deeds = x.reader.entries_of(s, mut w, v, id)?
+    let roles: Vec<u32> = [OWNER]
+    for e in deeds { for one in e.deed.acl ?? [] { roles.push(one.to)
+        roles.push(one.by)
+    } }
+    x.know_names(s, mut w, v, roles)?
+    x.facts.deeds = deeds
+}
+
+priv fn SystemScan.know_names(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, roles: [u32]) fails { store.Stop, expr.Error } {
+    for id in roles { if id != EVERYONE && !x.facts.names.get_cloned(id).is_some() { x.facts.names.insert(id, x.reader.name_of_role_at(s, mut w, v, x.who, id)?) } }
+}
+
+priv fn SystemScan.usual_thing(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, owner: u32) -> Option<Thing> fails { store.Stop, expr.Error } {
+    let all = x.reader.usuals(s, mut w, v, .Some(owner))?
+    for u in all { for one in u.acl { x.know_names(s, mut w, v, [one.to, one.by])? } }
+    .Some(.Usuals { all })
 }
 
 priv fn SystemScan.role_thing(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Thing> fails { store.Stop, expr.Error } {
@@ -204,6 +250,7 @@ priv fn SystemScan.role_thing(mut x: SystemScan, s: store.Store, mut w: store.Wo
 }
 
 priv fn SystemScan.type_thing(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Thing> fails { store.Stop, expr.Error } {
+    x.know_rights(s, mut w, v, id)?
     if x.reader.own_type(s, mut w, v, id)? is .Some(of) { .Some(.Type { of }) } else { .None }
 }
 
@@ -213,8 +260,13 @@ priv fn SystemScan.find(mut x: SystemScan, s: store.Store, mut w: store.Worker, 
     if x.table == "pg_authid" { return x.role_thing(s, mut w, v, id)? }
     if x.table == "pg_enum" { return x.type_thing(s, mut w, v, id)? }
     let all: [StockTable] = STOCK_TABLES
-    for i in 0..all.len() { if all[i].id == id { return .Some(.Stock { place: i }) } }
-    for i in 0..STOCK_VIEWS.len() { if STOCK_VIEWS[i].id == id { return .Some(.Stock { place: all.len() + i }) } }
+    let found = for i in 0..all.len() { if all[i].id == id { break Option<u64>.Some(i) } } else {
+        for i in 0..STOCK_VIEWS.len() { if STOCK_VIEWS[i].id == id { break .Some(all.len() + i) } } else { Option<u64>.None }
+    }
+    if found is .Some(place) {
+        x.know_names(s, mut w, v, [OWNER])?
+        return .Some(.Stock { place })
+    }
     if x.reader.item(s, mut w, v, sequence_key(id))?.is_some() { return x.sequence_thing(s, mut w, v, id)? }
     let table = if x.reader.item(s, mut w, v, home_key(id))? is .Some(home) { home.number(0)? } else { id }
     x.table_thing(s, mut w, v, table)?
