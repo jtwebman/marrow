@@ -68,8 +68,8 @@ usual ASCII text twice as big.
 
 ## In the file
 
-The catalog's first row says which language the default goes by, and the version of the tables that say how languages sort
-(`types.LANGUAGES`). Marrow refuses a file whose version isn't the one it has (`0A000`), because its indexes would be out of order. So
+The file's header says which language the default goes by, and the version of the tables that say how languages sort
+(`types.LANGUAGES`). Marrow refuses a file whose version isn't the one it has (`0A000`), before it changes anything, because its indexes would be out of order. So
 nobody's index goes wrong without anyone knowing, as happens to Postgres when the system's libraries are updated. New tables need
 either a dump, as any new format does until 1.0, or a way to rebuild indexes.
 

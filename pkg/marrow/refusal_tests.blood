@@ -1,0 +1,149 @@
+/// A database that isn't opened keeps every byte of every file, whatever state it was left in.
+namespace marrow
+
+priv const HOW: Options = Options { create: false, memory_mb: 16, most_connections: 2 }
+
+priv enum Left { Closed, Cut, JustMade }
+
+/// What keeps a database from being opened, and what the error must say.
+priv struct Obstacle { name: str, code: str, says: str }
+
+priv fn begun(how: Left) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, faultdisk.Control } fails { expr.Error } {
+    let db = open("app.db", Options { collation: "de", ..Options { create: true, ..HOW } })?
+    defer db.close()
+    if how is .JustMade {
+        faultdisk.Control.save(1)
+        return
+    }
+    let c = db.connect()?
+    defer c.close()
+    let _ = c.run("create table t (s text primary key); insert into t values ('Zebra'), ('Ärger'), ('Apfel')")?
+    let _ = c.run("create table u (i int primary key, s text)")?
+    for i in 0u64..20 { let _ = c.run("insert into u select $i, repeat('x', 500)")? }
+    let _ = c.run("begin; delete from u; insert into u values (77, 'never')")?
+    faultdisk.Control.save(1)
+}
+
+/// Leaves a database as a power cut, or closing it, would.
+priv fn leave(how: Left) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, faultdisk.Control } fails { expr.Error } {
+    begun(how)?
+    if how is .Closed { return }
+    assert faultdisk.Control.restore(1)
+    faultdisk.Control.power_off(5)
+    // What an opening that was cut short may leave too.
+    let left: Vec<str> = ["app.db-temp", "app.db-history-90-redo", "app.db-new", "app.db-wal-new"]
+    for name in left { assert (try std.sys.Fs.write(name, b"left behind")).is_ok() }
+}
+
+/// Changes the header in the given copies, with a checksum that fits.
+priv fn change_header(copies: [u64], change: (mut Vec<u8>) -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.sys.Fs.read("app.db")?.view_of().to_vec()
+    for i in copies {
+        let at = store.HEADER_AT[i]
+        let one = all[at..at + store.HEADER_LEN].to_vec()
+        change(mut one)
+        let sum = std.hash.xxh64(one[..store.HEADER_LEN - 8], 0)
+        one.put_u64_le(store.HEADER_LEN - 8, sum)
+        all.copy_from_slice(at, one, 0, one.len())
+    }
+    std.sys.Fs.write("app.db", all)?
+}
+
+priv fn obstruct(which: u64, mut options: Options) -> Obstacle needs { std.sys.Fs } fails { std.sys.IoError, store.HeaderFault } {
+    let (name, code, says): (str, str, str) = match which {
+        0 => {
+            change_header([0, 1], { mut b => b.put_u32_le(16, store.FORMAT + 1) })?
+            ("the file's format", "0A000", "it has format ${store.FORMAT + 1}")
+        }
+        1 => {
+            change_header([1], { mut b => b.put_u32_le(16, store.FORMAT - 1) })?
+            ("the format of one header", "0A000", "it has format ${store.FORMAT - 1}")
+        }
+        2 => {
+            change_header([0, 1], { mut b => b.put_u32_le(store.STAMP_AT, 1) })?
+            ("the catalog's format", "0A000", "it has catalog format 1")
+        }
+        3 => {
+            change_header([0, 1], { mut b => b.put_u32_le(store.STAMP_AT + 4, 77) })?
+            ("other tables for languages", "0A000", "it has version 77 of the orders of languages")
+        }
+        4 => {
+            change_header([0, 1], { mut b => b.put_u32_le(store.STAMP_AT - 4, 0) })?
+            ("no stamp", "XX001", "it has no catalog")
+        }
+        5 => {
+            let all = std.sys.Fs.read("app.db")?.view_of().to_vec()
+            for at in store.HEADER_AT { all[at + 100] = all[at + 100] ^ 1 }
+            std.sys.Fs.write("app.db", all)?
+            ("both headers damaged", "XX001", "the start of the database file is damaged")
+        }
+        6 => {
+            let all = std.sys.Fs.read("app.db")?.view_of().to_vec()
+            std.sys.Fs.write("app.db", all[..store.SLOTS_AT - 1].to_vec())?
+            ("the end cut off", "XX001", "the start of the database file is damaged")
+        }
+        7 => {
+            std.sys.Fs.remove("app.db-wal")?
+            ("no log", "XX001", "log is missing")
+        }
+        8 => {
+            std.sys.Fs.write("app.db-wal", Vec.zeroed_u8(5 << 20))?
+            ("an empty log", "XX001", "log is missing")
+        }
+        9 => {
+            options.collation = "sv"
+            ("another collation", "22023", "the database sorts text by \"de\", not by \"sv\"")
+        }
+        _ => {
+            options.memory_mb = 1
+            ("too little memory", "53200", "the database needs at least")
+        }
+    }
+    Obstacle { name, code, says }
+}
+
+priv fn refused_untouched(which: u64, left: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.test.Asserts, faultdisk.Control } fails { std.sys.IoError, store.HeaderFault } {
+    let options = HOW.clone()
+    let x = obstruct(which, mut options)?
+    let before = faultdisk.files_now()?
+    faultdisk.Control.disarm()
+    match try open("app.db", options) {
+        .Ok(db) => {
+            db.close()
+            std.test.assert_eq("${x.name}, $left", "opened", x.code)
+        }
+        .Err(e) => {
+            std.test.assert_eq("${x.name}, $left: writes", faultdisk.Control.counts().changes, 0)
+            std.test.assert_eq("${x.name}, $left: changed", before.changed()?, .None)
+            std.test.assert_eq("${x.name}, $left: ${e.code} ${e.message}", e.code == x.code && e.message.contains(x.says), true)
+        }
+    }
+}
+
+priv fn refuses_all(how: Left, left: str, rows: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.test.Asserts, faultdisk.Control } fails { std.sys.IoError, store.HeaderFault, expr.Error } {
+    leave(how)?
+    let files = faultdisk.files_now()?
+    for which in 0u64..11 {
+        refused_untouched(which, left)?
+        files.put_back()?
+    }
+    // Nothing but the obstacle was in the way.
+    let db = open("app.db", HOW.clone())?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    std.test.assert_eq("$left: rows", asked(mut c, "select s from t order by s"), rows)
+    for name in ["app.db-temp", "app.db-history-90-redo"] { std.test.assert_eq("$left: $name", std.sys.Fs.exists(name)?, false) }
+}
+
+test "a closed database that's refused keeps every byte" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } { refuses_all(.Closed, "closed", "Apfel/Ärger/Zebra")? }
+}
+
+test "one that a power cut left does too, with all that lies beside it" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } { refuses_all(.Cut, "after a power cut", "Apfel/Ärger/Zebra")? }
+}
+
+test "and so does one whose catalog is only in its log yet" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } { refuses_all(.JustMade, "just made", "42P01")? }
+}
