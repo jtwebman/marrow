@@ -310,6 +310,10 @@ def expr(n):
         out = group("case", expr(n["arg"]) if n["arg"] else "", *whens, otherwise)
     elif kind == "COALESCEEXPR":
         out = group("coalesce", *exprs(n["args"]))
+    elif kind == "GROUPINGFUNC":
+        out = group("grouping", *exprs(n["args"]))
+    elif kind == "GROUPINGSET":
+        out = group({0: "set", 2: "rollup", 3: "cube", 4: "sets"}[int(n["kind"])], *exprs(n["content"]))
     elif kind == "MINMAXEXPR":
         out = group(["greatest", "least"][int(n["op"])], *exprs(n["args"]))
     elif kind == "TYPECAST":
@@ -440,7 +444,7 @@ def select(n):
         if distinct is not None:
             distinct = ":distinct" if distinct == [None] else ":distinct-on (" + " ".join(exprs(distinct)) + ")"
         body = [distinct, targets("targets", n["targetList"]), sources("from", n["fromClause"]), optional("where", n["whereClause"]),
-                labelled("group", "(" + " ".join(exprs(n["groupClause"])) + ")" if n["groupClause"] else ""),
+                labelled("group-distinct" if n["groupDistinct"] == "true" else "group", "(" + " ".join(exprs(n["groupClause"])) + ")" if n["groupClause"] else ""),
                 optional("having", n["havingClause"])]
     return group("select", withs(n), *body, sorts(n["sortClause"]), optional("offset", n["limitOffset"]), optional("limit", n["limitCount"]),
                  ":with-ties" if n["limitOption"] == "1" else "", *locks)

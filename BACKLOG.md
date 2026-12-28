@@ -538,13 +538,13 @@ Before step 5, because everything should work before we test connections and spe
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), joins of up to 5 tables run within the memory budget with inputs that don't fit in it, and nobody starts over after a stop.
 
 ### S6-2 Grouping
-- status: doing
+- status: done
 - deps: S6-1
 - do: `GROUP BY`, `HAVING`, `DISTINCT`, aggregates with `DISTINCT`, `FILTER` and `ORDER BY`, `ROLLUP`, `CUBE` and `GROUPING SETS`.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with more groups than fit in memory.
 - how: the rows go through `Sorter` by the grouping columns, which already goes to disk past its share of memory, and the reader sums up one group at a time as they come out. If a key gives that order, nothing is sorted. `DISTINCT` is the same without totals. Groups in memory by hash come after that, where measuring shows that they're faster.
 - order of work: 1. `GROUP BY` with columns, positions, output names and expressions, `HAVING`, and columns that a grouped primary key settles. 2. `SELECT DISTINCT` and `DISTINCT ON`. 3. `DISTINCT` and `ORDER BY` inside aggregates, `array_agg` and `string_agg`. 4. `ROLLUP`, `CUBE`, `GROUPING SETS`. Each with random comparisons.
-- note: 1 to 3 are done (2026-12-28): also `json_agg`, `jsonb_agg` and those that make objects, with `_strict`. `_unique` is `0A000`, and so are `bool_and`, `every` and the statistical ones. `KIND=aggregates scripts/sql-diff.sh SEED COUNT` compares random ones (`scripts/aggregate_scripts.py`). Not run on Linux or the Mac as a full set. 4 is next.
+- note: 1 to 4 are done (2026-12-28): also `json_agg`, `jsonb_agg` and those that make objects, with `_strict`. Then `bool_and`, `bool_or`, `every`, `bit_and`, `bit_or`, `bit_xor`, `any_value`, the variances and deviations, and those over pairs (`corr`, `regr_slope` ..). `_unique` is `0A000`. `KIND=aggregates scripts/sql-diff.sh SEED COUNT` compares random ones (`scripts/aggregate_scripts.py`). Not run on Linux or the Mac as a full set. Left, all `0A000`: `_unique`, aggregates and `GROUPING` of the query around (`(SELECT grouping(a))`), aggregates in the `ORDER BY` of `VALUES`, and `ORDER BY .. USING`. Sets that are the start of one another, as in `ROLLUP`, could share one sort: that's for when speed is measured.
 - note: `FEW_TAPES` in `pkg/run/sorter.blood` keeps 17 KB for tapes, so a share below about 5 blocks makes a tape of each row. Real blocks are 8 KB or more, so it only shows in tests. Lowering it makes merging many tapes much slower.
 
 ### S6-3 Subqueries and set operations
@@ -605,11 +605,17 @@ Before step 5, because everything should work before we test connections and spe
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
 
-### S6-6 `ON CONFLICT` and `MERGE`
-- status: todo
+### S6-6 `ON CONFLICT`
+- status: doing
 - deps: S6-1
-- do: `DO NOTHING`, `DO UPDATE` with a target or constraint, and `MERGE`.
-- done when: many threads that insert the same keys lose nothing and never get `23505` from it.
+- do: `DO NOTHING`, `DO UPDATE` with a target or constraint, `excluded`, `WHERE` and `RETURNING`.
+- done when: many threads that insert the same keys lose nothing and never get `23505` from it, and random statements give the same as stock.
+
+### S6-6b `MERGE`
+- status: todo
+- deps: S6-6
+- do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
+- done when: random statements give the same as stock, also while others change the same rows.
 
 ### S6-6b `LISTEN` and `NOTIFY`
 - status: todo
@@ -638,7 +644,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `types-diff.sh` and `expr-diff.sh` find no difference with them among the types.
 
 ### S6-7 Foreign keys
-- status: todo
+- status: doing
 - deps: S6-4, S2-10
 - do: Every action, `DEFERRABLE`, self-references and `NOT VALID`.
 - done when: random changes on several threads never leave a row without its parent, and errors match stock.
@@ -730,10 +736,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: psycopg, node-postgres and an ORM with OpenTelemetry show up in the log with their users and traces, with no change to the program but its settings; a random mix of users over few connections never sees another's context; and it's measured that queries without one are as fast as before.
 
 ### S4-3c2 `pg_get_constraintdef` and `pg_get_indexdef` in SQL
-- status: doing
+- status: done
 - deps: S4-3c, S4-3c1
 - do: the functions that give definitions, answered by the clerk with the statement's own snapshot, as names are. `col_description`, `obj_description` and the like say null until there's `COMMENT`.
 - done when: they give the same as stock for random tables, also in a query over all of `pg_index`.
+- note: `Reader.definition` (`pkg/catalog/objects.blood`), asked by `Client.define`, which takes more memory as a text needs it. `pg_get_functiondef` is null for a number that's no function and `0A000` for ours, which have no SQL.
 
 ### S4-3c3 System tables looked up for each row
 - status: todo

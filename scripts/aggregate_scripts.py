@@ -1,4 +1,4 @@
-"""Scripts for sql_diff.py about aggregates that collect their rows or want them in an order: some chosen ones, and random ones."""
+"""Scripts for sql_diff.py about aggregates that collect their rows or want them in an order: some chosen ones, and random ones. Also about grouping sets."""
 from group_scripts import made_of, shown, some_value
 from join_scripts import Made, column, conditions, leaf, sources
 
@@ -57,13 +57,58 @@ CHOSEN = [
         "select count(distinct a), count(distinct b), count(distinct c), count(distinct f), count(distinct p), count(distinct jb), count(distinct ar), count(distinct bo), count(distinct by), count(distinct tz) from t", "select array_agg(distinct a), array_agg(distinct b), array_agg(distinct b order by b desc), array_agg(distinct p) from t", "select sum(distinct a), avg(distinct a), min(distinct a), max(distinct b) from t",
         "select string_agg(distinct b, ','), string_agg(distinct b, ',' order by b), string_agg(distinct v, ',' order by v desc), string_agg(distinct p, ',' order by p) from t", "select json_agg(distinct a), jsonb_agg(distinct ar order by ar desc), json_object_agg(distinct a, b) filter (where a is not null) from t", "select count(distinct a) filter (where id > 2), count(distinct (a + 1)) from t",
         "select array_agg(distinct b order by id) from t", "select string_agg(distinct b, ',' order by b, ',') from t", "select string_agg(distinct b, ',' order by 1) from t", "select string_agg(distinct b, ',' order by b collate \"C\") from t", "select array_agg(distinct a order by a + 1) from t", "select array_agg(distinct a + 1 order by a + 1 desc) from t", "select string_agg(distinct b, v order by v, b) from t",
-        "select count(distinct j) from t", "select count(distinct x) from t", "select count(distinct *) from t", "select count(* order by id) from t", "select count(distinct) from t", "select count(distinct a, b) from t", "select count(distinct 'x'), count(distinct null) from t", "select json_object_agg(distinct j, a) from t", "select abs(distinct 1)", "select abs(1 order by 1)", "select abs(1 order by nope)", "select bool_and(distinct bo) from t", "select bool_and(bo order by id) from t",
+        "select count(distinct j) from t", "select count(distinct x) from t", "select count(distinct *) from t", "select count(* order by id) from t", "select count(distinct) from t", "select count(distinct a, b) from t", "select count(distinct 'x'), count(distinct null) from t", "select json_object_agg(distinct j, a) from t", "select abs(distinct 1)", "select abs(1 order by 1)", "select abs(1 order by nope)", 
         "select a, count(distinct b), count(b), count(distinct b) = count(b) from t group by a order by count(distinct b), a", "select a from t group by a having count(distinct id) > 1 order by a", "select count(distinct a) + count(distinct a) from t", "select count(distinct a), count(a) from t", "select distinct count(distinct a) from t group by a order by 1", "select count(distinct a) from t where id > 9", "select count(distinct a) from t order by count(distinct b)",
         "select count(distinct t.a), count(distinct u.b) from t left join t u on u.id = t.id + 1", "select x, count(distinct y) from (values (1, 1), (1, 1), (1, 2), (2, null)) v(x, y) group by x order by x", "select count(distinct x) from (select a as x from t union all select id from t) q", "select id, (select array_agg(y.id order by y.id desc) from t y where y.a = t.a), (select count(distinct y.a) from t y where y.id > t.id) from t order by id",
         "with c as (select a, array_agg(id order by id desc) as ids from t group by a) select * from c order by a", "select array_agg(distinct a order by a) from t union all select array_agg(id order by id desc) from t", "create table u (k int primary key, ids int[])", "insert into u select a, array_agg(id order by id desc) from t where a > 0 group by a returning *", "insert into u select count(distinct a) + 10, null from t returning *", "select array_agg(ids order by k) from u",
         "select array_agg(ids order by k) from u where ids is not null", "select (select count(distinct t.a + v.x) from (values (1), (1), (2)) v(x)) from t order by id",
     ],
+    ROWS + [
+        # grouping sets
+        "select a, b, count(*), sum(id) from t group by rollup(a, b) order by a, b, 3, 4", "select a, b, count(*), grouping(a, b), grouping(b, a), grouping(a) from t group by cube(a, b) order by 4, 1, 2", "select a, b, grouping(a, b), array_agg(id order by id) from t group by grouping sets ((a, b), (b), ()) order by 3, 1, 2", "select a, count(*) from t group by grouping sets (a, a) order by 1", "select a, count(*) from t group by grouping sets (a, a, ()) having grouping(a) = 0 order by 1",
+        "select a, b, c, count(*), grouping(a, b, c) from t group by a, rollup(b, c) order by 5, 1, 2, 3", "select a, b, c, count(*), grouping(a, b, c) from t group by cube(a, b), rollup(c) order by 5, 1, 2, 3", "select a, b, grouping(a, b), count(*) from t group by distinct rollup(a, b), rollup(a) order by 3, 1, 2", "select a, b, grouping(a, b), count(*) from t group by all rollup(a, b), rollup(a) order by 3, 1, 2", "select a, b, grouping(a, b), count(*) from t group by grouping sets (rollup(a, b), cube(a), grouping sets ((), b)) order by 3, 1, 2, 4",
+        "select a, b, v, count(*), grouping(a, b, v) from t group by rollup((a, b), v) order by 5, 1, 2, 3", "select count(*) from t group by ()", "select count(*), sum(a) from t where false group by ()", "select 1 from t group by ()", "select 1 from t where false group by ()", "select 1 from t where false group by (), ()", "select 1 from t group by grouping sets ((), ())", "select a from t group by ()", "select a, count(*) from t group by (), a order by a",
+        "select a, count(*), grouping(a), sum(id), array_agg(id order by id), json_agg(a) from t where false group by grouping sets (a, (), ())", "select a, count(*) from t where false group by rollup(a)", "select a, count(*) from t where false group by (), a", "select a, count(*) from t where false group by rollup(a) having count(*) > 0", "select a, count(*) from t where false group by grouping sets ((), a, (), ()) limit 2", "select count(*) from t where false group by grouping sets ((), ()) having grouping() = 0",
+        "select grouping(a) from t", "select grouping(a), a from t group by a order by a", "select grouping(b), a from t group by a", "select grouping(1), a from t group by a", "select grouping(a + 1) from t group by rollup(a)", "select grouping(a + 1), a + 1 from t group by rollup(a + 1) order by 1, 2", "select a from t where grouping(a) = 1 group by a", "select a from t group by grouping(a)", "select grouping(a) from t group by 1", "select sum(grouping(a)) from t group by a", "select grouping(sum(a)) from t group by a", "select sum(a) filter (where grouping(a) = 0) from t group by a", "select a from t join t u using (a) group by a, grouping(a)",
+        "select grouping(a), count(*) from t group by rollup(a) order by grouping(a), a", "select a, sum(id) from t group by rollup(a) order by grouping(a) desc, a nulls first", "select case when grouping(a) = 1 then 'all' else a::text end as who, count(*) from t group by rollup(a) order by grouping(a), a", "select distinct grouping(a) from t group by cube(a) order by 1", "select grouping(a) + grouping(b) as level, count(*) from t group by rollup(a, b) order by 1, 2", "select a, count(*) from t group by rollup(a) having grouping(a) = 1", "select a, count(*) from t group by rollup(a) having a is null order by 2",
+        "select id, a, count(*) from t group by rollup(id) order by 1", "select id, a, count(*) from t group by id, rollup(b) order by 1, 3, grouping(b)", "select id, a, grouping(b), count(*) from t group by grouping sets ((id), (id, b)) order by 1, 3", "select id, a from t group by grouping sets ((id), ())", "select a + 1, a, a + 2 from t group by rollup(a + 1, a) order by 1, 2, 3, grouping(a + 1, a)", "select coalesce(a, 0), a, grouping(a, coalesce(a, 0)) from t group by grouping sets (a, coalesce(a, 0)) order by 3, 1, 2", "select a is null, count(*) from t group by rollup(a) order by 1, 2", "select id is null, count(*) from t group by rollup(id) order by 1, 2",
+        "select sum(a), avg(a), max(b), count(distinct a), string_agg(b, ',' order by b desc), a, b from t group by cube(a, b) order by a, b, grouping(a, b)", "select a, sum(a), sum(a) filter (where a > 1) from t group by rollup(a) order by a, 2", "select a, count(*) from t group by rollup(1) order by 1", "select a, b as x, count(*) from t group by rollup(1, x) order by 1, 2, 3", "select a, count(*) from t group by rollup(1, 3)", "select a, count(*) from t group by rollup(1, 2)", "select a, count(*) from t group by cube(nope)",
+        "select 'k'::text, 1 + 1, count(*), grouping('k'::text, 1 + 1) from t group by rollup('k'::text, 1 + 1) order by 4", "select count(*) from t group by rollup(j)", "select ar, count(*) from t group by rollup(ar) order by 1, 2", "select p, c, count(*) from t group by cube(p, c) order by grouping(p, c), 1, 2", "select a, b from t group by rollup(a)", "select a, b, count(*) from t group by grouping sets ((a), (b)) order by 1, 2",
+        "select count(*) from t group by cube(a, a, a, a, a, a, a, a, a, a, a, a, a)", "select count(*) from t group by cube(a, a, a, a, a, a, a, a), cube(a, a, a, a, a, a, a, a)", "select count(*), sum(count) from (select count(*) as count from t group by cube(a, b, c, f, p, v, ts, tz, d, by, bo, n)) q", "select count(*) from (select 1 from t group by grouping sets (cube(a, b, c, f, p, v, ts, tz, d, by, bo, n), ())) q", "select grouping(" + ", ".join(["a"] * 31) + ") from t group by rollup(a) order by 1", "select grouping(" + ", ".join(["a"] * 32) + ") from t group by a",
+        "select x, count(*) from (select a, count(*) as x from t group by rollup(a)) q group by rollup(x) order by 1, 2", "select a, count(*) from t group by rollup(a) union all select id, 0 from t order by 1, 2", "select id, (select count(*) from (select 1 from t u where u.a = t.a group by rollup(u.id)) q) from t order by id", "select t.id, q.* from t, lateral (select u.a, grouping(u.a), count(*) from t u where u.id <= t.id group by rollup(u.a)) q order by 1, 3, 2", "select t.a, u.b, count(*) from t join t u on u.id = t.id group by cube(t.a, u.b) order by 1, 2, 3",
+        "create table s (a int, n bigint, g int)", "insert into s select a, count(*), grouping(a) from t group by rollup(a) returning *", "with q as (select a, grouping(a) as g from t group by rollup(a)) select count(*) from q where g = 1", "select rollup(a) from t", "select 1 from t group by cube", "select a from t group by rollup()", "select a from t group by grouping sets ()", "select grouping() from t", "select (select grouping(a)) from t group by a", "select row_number, a from (select a, max(id) as row_number from t group by rollup(a)) q order by 1, 2 nulls first", "select a, count(*) from t group by rollup(a) order by a limit 2 offset 1", "select a, a from t group by rollup(a), a order by 1", "select count(*) from t group by grouping sets ((x))", "select count(*) from t group by (a, b), rollup(c) order by 1",
+    ],
+    ROWS + [
+        # yes or no, bits, any, and statistics
+        "select bool_and(bo), bool_or(bo), every(bo), bool_and(a > 0), bool_or(a > 1), every(b is null) from t", "select a, bool_or(b = 'x'), bool_and(id > 1) from t group by a having bool_or(id > 0) order by a", "select bool_and(bo), bool_or(bo) from t where false", "select bool_or(null), every(null) from t", "select bool_or(a) from t", "select bool_and(distinct bo), bool_or(bo order by id) filter (where id > 2) from t", "select coalesce(bool_or(a = 2), false) from t where id > 9", "select bool_or('t'), bool_and('nope') from t",
+        "select bit_and(a), bit_or(a), bit_xor(a), bit_or(id::smallint), bit_xor(id::bigint), pg_typeof(bit_or(id::smallint)) from t", "select bit_or(c) from t", "select bit_xor(distinct a) from t", "select any_value(a order by a), any_value(b order by b desc), any_value(ar order by ar) from t where id > 1", "select any_value(a) from t where a is null", "select any_value(null) from t", "select any_value(j) from t where id = 1", "select max(any_value(a)) from t",
+        "select var_pop(a), var_samp(a), variance(a), stddev(a), stddev_samp(a), stddev_pop(a) from t", "select var_pop(c), var_samp(c), variance(c), stddev(c), stddev_samp(c), stddev_pop(c) from t", "select var_pop(f), var_samp(f), variance(f), stddev(f), stddev_samp(f), stddev_pop(f) from t", "select variance(f::real), stddev(id::smallint), stddev(id::bigint * 1000000000000), pg_typeof(stddev(id)), pg_typeof(stddev(f)) from t", "select stddev(id), variance(id), stddev_pop(id), var_pop(id), stddev(f), var_pop(f) from t where id = 1", "select stddev(id), var_pop(f), corr(f, f), regr_count(f, f) from t where false", "select stddev(b) from t", "select stddev(null) from t", "select stddev(ts - ts) from t",
+        "select stddev(x), var_pop(x) from (values ('nan'::numeric), (1)) v(x)", "select stddev(x), var_pop(x) from (values ('infinity'::numeric)) v(x)", "select stddev(x), var_pop(x) from (values ('infinity'::float8), (1), (2)) v(x)", "select variance(x) from (values (1e200::float8), (-1e200)) v(x)", "select variance(x), stddev(x) from (values (1e-200::numeric), (3e-200)) v(x)", "select var_pop(x), stddev_pop(x) from (values (1e60000::numeric), (0)) v(x)", "select var_pop(x) from (values (1e80000::numeric), (0)) v(x)", "select stddev(x) from (values (7.10), (7.1), (7.100)) v(x)",
+        "select corr(f, id), covar_pop(f, id), covar_samp(f, id), regr_avgx(f, id), regr_avgy(f, id), regr_count(f, id) from t", "select regr_intercept(f, id), regr_r2(f, id), regr_slope(f, id), regr_sxx(f, id), regr_sxy(f, id), regr_syy(f, id) from t", "select corr(a, c), regr_count(a, c), covar_samp(a, a) filter (where id = 1) from t", "select corr(1, id), corr(id, 1), regr_r2(1, id), regr_r2(id, 1), regr_slope(id, 1), regr_intercept(1.1, id), regr_avgx(id, 0.1), regr_sxx(id, 0.1) from t", "select corr(y, x), regr_avgx(y, x), covar_pop(y, x), regr_sxy(y, x) from (values (1::float8, 'nan'::float8), (2, 1)) v(y, x)", "select corr(y, x), regr_avgx(y, x), covar_pop(y, x), regr_syy(y, x) from (values (1::float8, 'infinity'::float8), (2, 1)) v(y, x)", "select regr_sxx(x, x) from (values (1e200::float8), (-1e200)) v(x)", "select corr(x, x), regr_r2(x, -x), regr_intercept(x, x) from (values (1e-160::float8), (2e-160)) v(x)", "select corr(x, x), regr_r2(x, x) from (values (1e150::float8), (3e150)) v(x)", "select corr(b, b) from t", "select corr(f) from t", "select regr_count(distinct f, a), corr(f, id order by id) from t",
+        "create table bits (b bit(3))", "select bit_or(b) from bits",
+    ],
 ]
+
+
+def grouped_by(r, by):
+    """GROUP BY's list, most often with sets, and whether each value is always there."""
+    texts = [x for x, _ in by]
+    if r.random() < 0.55:
+        return None
+    some = lambda: "(%s)" % ", ".join(r.sample(texts, r.randint(0, len(texts))))
+    def item(depth):
+        kind = r.choice(["rollup", "cube", "sets", "one"])
+        if kind == "one":
+            return some() if r.random() < 0.5 else r.choice(texts)
+        if kind == "sets":
+            return "grouping sets (%s)" % ", ".join(item(depth + 1) if depth < 2 and r.random() < 0.3 else some() for _ in range(r.randint(1, 3)))
+        inside = r.sample(texts, r.randint(1, len(texts)))
+        return "%s(%s)" % (kind, ", ".join(inside))
+    out = [item(0) for _ in range(r.choice([1, 1, 1, 2]))]
+    # Without any, the outputs would be refused each time.
+    out[0] = r.choice(["rollup(%s)", "cube(%s)", "grouping sets ((%s), ())"]) % ", ".join(r.sample(texts, len(texts))) if r.random() < 0.7 else out[0]
+    return r.choice(["", "", "distinct "]) + ", ".join(out)
+SPREADS = ("int", "smallint", "bigint", "numeric", "real", "float8")
 
 
 def arguments(r, item):
@@ -82,10 +127,23 @@ def aggregate(r, item):
     y, u = arguments(r, item)
     sorts = t != "xid"
     distinct = sorts and r.random() < 0.35
-    kind = r.choice(["count", "count", "best", "sum", "array", "array", "text", "json", "jsonb", "object"])
+    kind = r.choice(["count", "count", "best", "sum", "array", "array", "text", "json", "jsonb", "object", "truth", "bits", "any", "spread", "spread", "pair"])
     if kind == "sum" and t not in ("int", "smallint", "bigint"):
         kind = "count"
     if kind == "best" and t in ("bool", "uuid", "xid", "interval") or kind == "text" and not sorts:
+        kind = "count"
+    if kind == "truth":
+        return "%s(%s %s)" % (r.choice(["bool_and", "bool_or", "every"]), x, r.choice(["is null", "is not null"] + (["= " + some_value(r, t)] if sorts and t != "done" else [])))
+    if kind == "bits" and t in ("int", "smallint", "bigint"):
+        return "%s(%s%s)" % (r.choice(["bit_and", "bit_or", "bit_xor"]), "distinct " if distinct else "", x)
+    # What floats give depends on the order they're added in.
+    if kind == "spread" and t in SPREADS:
+        return "%s(%s%s order by %s)" % (r.choice(["var_pop", "var_samp", "variance", "stddev", "stddev_samp", "stddev_pop"]), "distinct " if distinct else "", x, x)
+    if kind == "pair" and t in SPREADS and u in SPREADS:
+        return "%s(%s, %s order by %s)" % (r.choice(["corr", "covar_pop", "covar_samp", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy"]), y, x, order(r, [x, y]))
+    if kind == "any" and sorts:
+        return "any_value(%s order by %s)" % (x, order(r, [x]))
+    if kind in ("bits", "spread", "pair", "any"):
         kind = "count"
     if kind == "object":
         # The last of equal keys counts, so all of the values are in the order.
@@ -116,13 +174,25 @@ def aggregate(r, item):
 def query(r, tables):
     item, parts = (leaf(r, tables, []), 1) if r.random() < 0.7 else sources(r, tables, 3)
     by = [made_of(r, *column(r, item)) for _ in range(r.choice([0, 1, 1, 1, 2]))]
+    sets = grouped_by(r, by) if by else None
+    if sets:
+        # Two that look the same would leave the order open.
+        by = list({shown(x, t): (x, t) for x, t in by if x in sets or r.random() < 0.03}.values()) or by[:1]
     outputs = [shown(x, t) for x, t in by] + [aggregate(r, item) for _ in range(r.choice([1, 1, 2, 3, 4]))]
+    level = "grouping(%s)" % ", ".join(x for x, _ in by)
+    if sets:
+        outputs.insert(len(by), level)
     text = "select %s from %s%s" % (", ".join(outputs), item.text, conditions(r, item, parts))
-    if by:
+    if sets:
+        text += " group by " + sets
+    elif by:
         text += " group by " + ", ".join(str(i + 1) if r.random() < 0.3 and shown(x, t) == x else x for i, (x, t) in enumerate(by))
     if r.random() < 0.2:
-        text += " having " + r.choice(["count(*) > 1", "count(distinct %s) > 1" % column(r, item)[0], "false", "count(*) < 4"])
-    if by and r.random() < 0.6:
+        text += " having " + r.choice(["count(*) > 1", "count(distinct %s) > 1" % column(r, item)[0], "false", "count(*) < 4"] + ([level + " > 0"] if sets else []))
+    if sets:
+        # Two sets can be the same, and then only the whole row tells them apart.
+        text += " order by " + ", ".join(str(i + 1) for i in range(len(by) + 1))
+    elif by and r.random() < 0.6:
         text += " order by " + ", ".join(str(i + 1) for i in range(len(by))) + r.choice(["", "", " limit 3", " offset 1"])
     return text
 
