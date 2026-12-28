@@ -1,0 +1,87 @@
+/// Values inside documents as values of any type, by the rules of `json_to_record`: a string or anything else that's
+/// single is read like a text, an array gives an array, and a string can also hold a whole array as text.
+namespace types
+
+/// `p` must be a value of a document that was checked.
+pub fn Value.from_json(p: jsonb.Piece, to: Type, typmod: i32, env: Env) -> Value fails { Error } {
+    let kind = try { p.kind()? } catch { e => fail .Json(e) }
+    if kind is .Null { return .Null }
+    if to.is_array() && !(kind is .String) { return .Array(array_from_json(p, to, typmod, env)?) }
+    if p.is_text {
+        if to is .Jsonb { return jsonb_of(words_in(p.bytes)?)? }
+        if to is .Json && !(kind is .String) { return .Json(words_in(p.bytes)?) }
+    } else if to is .Jsonb { return .Jsonb(p.bytes.to_vec()) }
+    let words = try { p.words()? } catch { e => fail .Json(e) }
+    if !(to is .Json) { return Value.parse(to, words, typmod, env)? }
+    if !(kind is .String) { return .Json(words) }
+    // Stock writes the string anew, without the escapes that it can do without.
+    let out = std.bytes.Bytes.with_capacity(words.len() + 2)
+    push_json_text(mut out, words)
+    .Json(out.to_str() ?? fail .Damaged { of: .Json })
+}
+
+priv fn words_in(bytes: [u8]) -> str fails { Error } { std.bytes.to_str(bytes) ?? fail .Damaged { of: .Json } }
+
+/// The arrays inside one another so far. The first value that isn't an array, or the first array without any, tells how
+/// many of them are dimensions. Everything that's further inside belongs to the elements.
+priv struct Nested { depth: u64, counts: Vec<Option<u64>>, items: Items }
+
+priv fn array_from_json(p: jsonb.Piece, to: Type, typmod: i32, env: Env) -> Array fails { Error } {
+    let n = Nested { depth: 0, counts: Vec.filled<Option<u64>>(MAX_DIMS, .None), items: Items.new(to) }
+    add_level(mut n, p, 1, typmod, env)?
+    if n.items.len() == 0 { return Array.empty(to) }
+    let is_vector = to is .Int2vector | .Oidvector
+    if is_vector && (n.depth > 1 || n.items.any_null) { fail .Unsupported { what: "this array as a ${to.name()}" } }
+    let dims: Vec<Dim> = []
+    for k in 0..n.depth { dims.push(Dim { len: (n.counts[k] ?? 0).to_u32(), low: if is_vector { 0 } else { 1 } }) }
+    count_of(dims)?
+    n.items.finish(dims)
+}
+
+/// Adds what's in an array that has `level - 1` others around it. It never goes deeper than `MAX_DIMS` of them.
+priv fn add_level(mut n: Nested, p: jsonb.Piece, level: u64, typmod: i32, env: Env) fails { Error } {
+    let kind = try { p.kind()? } catch { e => fail .Json(e) }
+    if !(kind is .Array) { fail .Array { code: "22P02", message: "expected JSON array", detail: "" } }
+    if level > MAX_DIMS { fail too_many_dims() }
+    let members = try { jsonb.Members.of(p)? } catch { e => fail .Json(e) }
+    let count: u64 = 0
+    loop {
+        let found = try { members.next(p)? } catch { e => fail .Json(e) }
+        let .Some(at) = found else { break }
+        let value = p.part(at.value)
+        if n.depth == 0 && !(try { value.kind()? } catch { e => fail .Json(e) } is .Array) { n.depth = level }
+        if n.depth == level { n.items.push(Value.from_json(value, n.items.item, typmod, env)?)? } else { add_level(mut n, value, level + 1, typmod, env)? }
+        count += 1
+    }
+    if n.depth == 0 { n.depth = level }
+    if (n.counts[level - 1] ?? count) != count {
+        fail .Array { code: "22P02", message: "malformed JSON array", detail: "Multidimensional arrays must have sub-arrays with matching dimensions." }
+    }
+    n.counts[level - 1] = .Some(count)
+}
+
+/// How much memory `Value.from_json` takes. A few digits can stand for a long number in `jsonb`.
+pub fn from_json_room(p: jsonb.Piece, to: Type, typmod: i32) -> u64 {
+    let padding: u64 = if typmod > 0 && (to.element() ?? to) is .Bpchar { typmod.to_u64() } else { 0 }
+    let n = p.bytes.len()
+    let kind = p.kind() ?? jsonb.Kind.Null
+    if kind is .Null { return 0 }
+    let is_string = kind is .String
+    if is_string || !to.is_array() {
+        if to is .Jsonb { return if p.is_text { n + json_reading_room(to, p.bytes) } else { 2 * n } }
+        let long = if p.is_text || is_string { n } else { text_in_json(p.bytes).0 }
+        // A control character takes six bytes when it's written as JSON again.
+        if to is .Json { return if is_string { if p.is_text { 5 * n } else { 14 * n } } else { 4 * long } }
+        return 6 * long + 3 * padding + if to.is_array() { reading_room(to, p.bytes, false) } else { 0 }
+    }
+    let (long, m) = if p.is_text { (n, marks_in(p.bytes)) } else { text_in_json(p.bytes) }
+    let item = to.element() ?? .Text
+    let inside = if item.is_json() { parsing_room(long, m) + 6 * long } else { 0 }
+    inside + 6 * long + making_room(item, m.values, 2 * long + m.values * padding)
+}
+
+/// How long the text of a `jsonb` is, and what's in it.
+priv fn text_in_json(value: [u8]) -> (u64, Marks) {
+    let size = size_of_json(value)
+    (size.text, Marks { values: 2 * size.values, levels: size.levels })
+}

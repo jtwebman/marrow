@@ -24,6 +24,7 @@ import sub_scripts
 import with_scripts
 import join_scripts
 import rows_scripts
+import record_scripts
 import lock_scripts
 import moved_scripts
 import prepared_scripts
@@ -613,6 +614,7 @@ KINDS = {
     "ask": (ask_scripts, 3),
     "with": (with_scripts, 3),
     "rows": (rows_scripts, 3),
+    "records": (record_scripts, 2),
     "sequences": (sequence_scripts, 3),
     "system": (system_scripts, 0),
     "regex": (regex_scripts, 2),

@@ -400,8 +400,9 @@ def source(n):
         return table(n)
     if kind == "RANGESUBSELECT":
         return group("from-lateral" if n["lateral"] == "true" else "from-select", select(n["subquery"]), alias(n["alias"]))
-    if kind == "RANGEFUNCTION" and not n["coldeflist"] and not any(f[1] for f in n["functions"]):
-        return group("from-function", *[expr(f[0]) for f in n["functions"]], flag(n["ordinality"], "ordinality"), alias(n["alias"]))
+    if kind == "RANGEFUNCTION":
+        calls = [x for call, defined in n["functions"] for x in (expr(call), definitions(defined))]
+        return group("from-function", *calls, flag(n["ordinality"], "ordinality"), definitions(n["coldeflist"]), alias(n["alias"]))
     if kind == "JOINEXPR":
         how = ["join", "left-join", "full-join", "right-join"][int(n["jointype"])]
         using = ""
@@ -412,6 +413,10 @@ def source(n):
         return group(how, source(n["larg"]), source(n["rarg"]), flag(n["isNatural"], "natural"), using,
                      labelled("on", expr(n["quals"])) if n["quals"] else "", alias(n["alias"]))
     raise Unknown(kind)
+
+
+def definitions(columns):
+    return ":columns (" + " ".join(column(c) for c in columns) + ")" if columns else ""
 
 
 def sources(label, items):
