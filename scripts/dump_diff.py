@@ -6,6 +6,7 @@ dump_diff.py SEED COUNT MARROW
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 
@@ -142,6 +143,9 @@ def clear(cur):
 def same(cur, x, y):
     """A default that's the same value, written in another way, is as good."""
     if x == y:
+        return True
+    # A condition that's always true leaves no row out, so it isn't kept.
+    if len(x) == 4 and x[:3] == y[:3] and re.sub(r" WHERE \(.* OR true\)$", "", x[3]) == y[3]:
         return True
     if len(x) != 7 or x[:6] != y[:6] or None in (x[6], y[6]):
         return False
