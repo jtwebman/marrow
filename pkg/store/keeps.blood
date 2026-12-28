@@ -1,5 +1,5 @@
-/// Rows that are held without being changed (`Store.hold_row`), and keys that must stay because rows elsewhere refer to
-/// them (`Store.keep_key`). A key is kept as a row is held with `.KeyShare`.
+/// Rows that are held without being changed (`Store.hold_row`), some only against losing their key (`Store.hold_key`), and
+/// keys that must stay because rows elsewhere refer to them (`Store.keep_key`).
 namespace store
 
 /// Shared by every thread. Nothing in it needs to survive a crash: recovery ends every transaction.
@@ -203,8 +203,9 @@ fn Store.kept_from(s: Store, tree: u32, key: [u8], how: Strength, txn: u64) -> O
 // ---- holding rows ----
 
 /// Holds a row until the transaction ends, or goes back to before this, without changing it. It answers as `write` does:
-/// with a snapshot, a row that it doesn't show as it is now is `.Changed`. If it stops, nothing is held.
-pub fn Store.hold_row(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], how: Strength, seen: Option<Snapshot>) -> Wrote fails { Stop } {
+/// with a snapshot, a row that it doesn't show as it is now is `.Changed`. If it stops, nothing is held. For `.KeyShare`
+/// there's `hold_key`.
+pub fn Store.hold_row(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], how: Strength, seen: Option<Snapshot>) -> Wrote fails { Stop } requires !(how is .KeyShare) {
     s.ready()?
     s.begin(mut t, .Ordinary)?
     s.stop_waiting(mut t)
@@ -265,17 +266,26 @@ priv fn Store.hold_row_in(s: Store, b: Body, page: u64, tree: Tree, key: [u8], h
 pub fn Txn.count_held(t: Txn) -> u64 { t.held.len() }
 
 /// Gives up the rows that it held after the first `count`. Whoever waits for one isn't told, so only do this once a change
-/// of its own keeps them out.
+/// of its own keeps them out. Otherwise use `free_rows`.
 pub fn Store.let_go_rows(s: Store, mut t: Txn, count: u64) {
     if t.held.len() <= count { return }
     s.keeps.let_go(t.held[count..], t.id)
     t.held.truncate(count)
 }
 
+/// The same, and whoever waits for them looks again.
+pub fn Store.free_rows(s: Store, mut t: Txn, count: u64) {
+    if t.held.len() <= count { return }
+    s.let_go_rows(mut t, count)
+    s.waits.look_again(t.id)
+}
+
 // ---- keeping keys ----
 
-/// How far `keep_key` has come with one key. Use a new one for each.
+/// How far `keep_key` or `hold_key` has come with one key. Use a new one for each.
 pub struct Keeping {
+    /// The row is held as `hold_row` does, if it's still as this shows it.
+    priv seen: Option<Snapshot>
     /// The version to look at next, of a row that another transaction isn't done with.
     priv behind: Option<Behind>
     /// That one deleted it, perhaps to add it again.
@@ -284,31 +294,44 @@ pub struct Keeping {
     priv is_new: bool
 }
 
-pub fn Keeping.new() -> Keeping { Keeping { behind: .None, is_deleted: false, is_new: false } }
+pub fn Keeping.new() -> Keeping { Keeping { seen: .None, behind: .None, is_deleted: false, is_new: false } }
 
 @derive(Copy)
-priv enum Standing { Lost, Broken, There, Missing, Blocked { txn: u64, wish: Option<RowWish> }, Unflushed, Behind { behind: Behind, deleted: bool } }
+priv enum Standing { Lost, Broken, There, Missing, Changed, OverBudget, Blocked { txn: u64, wish: Option<RowWish> }, Unflushed, Behind { behind: Behind, deleted: bool } }
 
 /// Makes sure that nobody else deletes or moves the row with this key before `t` ends. False if there's none, or none yet:
 /// another transaction may be adding it. `at` is any snapshot that's held, taken before this. If it stops, do it again
 /// with the same `k`.
 pub fn Store.keep_key(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], at: Snapshot, mut k: Keeping) -> bool fails { Stop } {
+    s.keep_at(mut w, mut t, tree, key, at, mut k)? is .Done
+}
+
+/// Holds a row with `.KeyShare`, as `hold_row` does the others, but goes on beside a change that isn't over if that leaves
+/// the row's key alone. `at` shows the row. If it stops, do it again with the same `k`.
+pub fn Store.hold_key(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], at: Snapshot, mut k: Keeping) -> Wrote fails { Stop } {
+    k.seen = .Some(at)
+    s.keep_at(mut w, mut t, tree, key, at, mut k)?
+}
+
+priv fn Store.keep_at(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], at: Snapshot, mut k: Keeping) -> Wrote fails { Stop } {
     let got = try s.keep_on(mut w, mut t, tree, key, mut k)
     if got is .Err(stop) { fail s.or_late(at, stop) }
     s.still_holds(at)?
     got?
 }
 
-priv fn Store.keep_on(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], mut k: Keeping) -> bool fails { Stop } {
+priv fn Store.keep_on(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], mut k: Keeping) -> Wrote fails { Stop } {
     let hash = s.hash_of(tree.id, key)
     if k.behind is .None {
         s.ready()?
         s.begin(mut t, .Ordinary)?
         s.stop_waiting(mut t)
-        if !t.whole.contains(tree.id) { s.make_room_to_keep(mut t, tree.id)? }
+        if k.seen.is_none() && !t.whole.contains(tree.id) { s.make_room_to_keep(mut t, tree.id)? }
         match s.keep_newest(mut w, mut t, tree, key, hash, mut k)? {
-            .There => return true
-            .Missing => return false
+            .There => return .Done
+            .Missing => return .Missing
+            .Changed => return .Changed
+            .OverBudget => fail .OverBudget
             .Blocked { txn, wish } => {
                 t.wish = wish
                 fail .Wait { txn }
@@ -320,11 +343,11 @@ priv fn Store.keep_on(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8]
             .Unflushed | .Lost | .Broken => fail .Unflushed
         }
     }
-    let .Some(first) = k.behind else { return false }
+    let .Some(first) = k.behind else { return .Missing }
     let behind = first
     for _ in 0..VERSIONS {
         let bytes = s.read_old(mut w, behind.at)?
-        let look = s.look_before(tree.id, key, behind, bytes)
+        let look = s.look_before(tree.id, key, behind, bytes, k.seen)
         w.draft.old = bytes
         w.draft.old_at = .Some(behind.at)
         match look {
@@ -334,15 +357,16 @@ priv fn Store.keep_on(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8]
                 k.behind = .Some(b)
                 continue
             }
-            .There => if !k.is_deleted { return true }
+            .There => if !k.is_deleted { return .Done }
             .Broken | .Lost => fail .HistoryLost { at: behind.at }
-            .Missing | .Blocked { .. } | .Unflushed => ()
+            .Missing | .Changed | .OverBudget | .Blocked { .. } | .Unflushed => ()
         }
         // Keeping it while waiting for the other one would look like a deadlock.
         s.unkeep(mut t, tree.id, hash, mut k)
         k.behind = .None
         if !(s.stands(behind.txn) is .Open) { fail .Unflushed }
-        if look is .Missing { return false }
+        if look is .Changed { return .Changed }
+        if look is .Missing { return .Missing }
         fail .Wait { txn: behind.txn }
     }
     fail .Again
@@ -375,6 +399,7 @@ priv fn Store.keep_newest_in(s: Store, b: Body, page: u64, tree: Tree, key: [u8]
         .Row { change: .None, .. } => .There
         .Row { change: .Some(c), .. } => {
             let stands: Stands = if c.txn == t.id { .Since { at: 0 } } else { s.stands(c.txn) }
+            if c.txn != t.id && is_after(k.seen, c.txn, stands) { return .Changed }
             if c.deleted {
                 // It may have been added by the same transaction. Then it was never there for others.
                 return match stands { .Open => if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn }, deleted: true } } else { .Blocked { txn: c.txn, wish: .None } }, .Unflushed => .Unflushed, .Since { .. } => .Missing }
@@ -386,28 +411,41 @@ priv fn Store.keep_newest_in(s: Store, b: Body, page: u64, tree: Tree, key: [u8]
     }
     if s.kept_from(tree.id, key, .KeyShare, t.id) is .Some(why) { return if why is .Blocked { txn, wish } { .Blocked { txn, wish } } else { .Unflushed } }
     let held = RowGrip { hash, how: .KeyShare }
-    if !t.whole.contains(tree.id) && s.keeps.add(held, t.id) {
+    if k.seen.is_some() {
+        if s.keeps.has(held, t.id) { return look }
+        if !s.has_room_to_keep(s.need_for((t.held.len() + 1) * KEEP_COST)) { return .OverBudget }
+        let _ = s.keeps.add(held, t.id)
+        t.held.push(held)
+        k.is_new = true
+    } else if !t.whole.contains(tree.id) && s.keeps.add(held, t.id) {
         t.keeps.push(Keep { tree: tree.id, held, after: t.last })
         k.is_new = true
     }
     look
 }
 
+/// Whether a transaction ended after the snapshot was taken.
+priv fn is_after(seen: Option<Snapshot>, txn: u64, stands: Stands) -> bool { seen is .Some(x) && stands is .Since { at } && (at >= x.at || txn >= x.next) }
+
 /// What the row was before a change of a transaction that may still be taken back. That one may have deleted it and added
 /// it again: if only the second is undone, it's gone.
-priv fn Store.look_before(s: Store, tree: u32, key: [u8], behind: Behind, bytes: [u8]) -> Standing {
+priv fn Store.look_before(s: Store, tree: u32, key: [u8], behind: Behind, bytes: [u8], seen: Option<Snapshot>) -> Standing {
     let .Some(o) = Old.read(bytes, behind.at, s.pager.file.database) else { return .Broken }
     let .Row { tree: of, key: own, body, .. } = o.what else { return .Broken }
     if o.txn != behind.txn || of.id != tree || own != key { return .Broken }
     let .Ok(change) = try row.change_of(body) else { return .Broken }
     let .Some(c) = change else { return .There }
-    if c.txn != behind.txn { return if c.deleted { .Missing } else { .There } }
+    if c.txn != behind.txn { return if is_after(seen, c.txn, s.stands(c.txn)) { .Changed } else if c.deleted { .Missing } else { .There } }
     if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn }, deleted: c.deleted } } else if c.deleted { .Blocked { txn: c.txn, wish: .None } } else { .Missing }
 }
 
 priv fn Store.unkeep(s: Store, mut t: Txn, tree: u32, hash: u64, mut k: Keeping) {
     if !k.is_new { return }
     k.is_new = false
+    if k.seen.is_some() {
+        s.free_rows(mut t, t.held.len() - 1)
+        return
+    }
     t.keeps = t.keeps.filter { x => x.held.hash != hash || x.tree != tree }
     s.keeps.let_go([RowGrip { hash, how: .KeyShare }], t.id)
 }

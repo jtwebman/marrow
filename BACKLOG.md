@@ -669,10 +669,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: psycopg's and node-postgres's own examples work, and with random transactions and crashes every listener hears of exactly the commits it should.
 
 ### S2-10 Row locks without a change
-- status: doing
+- status: done
 - deps: S3-4d
-- note: `FOR UPDATE`, `FOR NO KEY UPDATE` and `FOR SHARE` work, with `OF`, `NOWAIT` and `SKIP LOCKED`, in joins, subqueries and `WITH` ("`FOR UPDATE` and its kin" in `docs/queries.md`, "Rows held without a change" in `docs/storage.md`). `Write.Lock` is gone: `UPDATE` and `ON CONFLICT` hold rows with `Store.hold_row` too, so a row that was only held gives nobody `40001`. `KIND=locks scripts/sql-diff.sh` compares three sessions with stock.
-- next: `FOR KEY SHARE` (`0A000` now). It must go on beside an open or newer change that leaves every unique key alone, so it has to look at older versions as `Store.keep_key` does. For that an `UPDATE` that changes a unique column must hold the row as `.Update`. And `FOR UPDATE` on a row that others refer to by a unique key other than the primary one must hold that key's entry too: today a new row can refer to it meanwhile.
+- note: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE` work, with `OF`, `NOWAIT` and `SKIP LOCKED`, in joins, subqueries and `WITH` ("`FOR UPDATE` and its kin" in `docs/queries.md`, "Rows held without a change" in `docs/storage.md`). `Write.Lock` is gone: `UPDATE` and `ON CONFLICT` hold rows with `Store.hold_row` too, so a row that was only held gives nobody `40001`. `KIND=locks scripts/sql-diff.sh` compares three sessions with stock.
+- note: `FOR KEY SHARE` holds the row and its entry in every plain unique index (`Store.hold_key`), and `FOR UPDATE` the entries by which foreign keys refer to it. An `UPDATE` that changes such a key deletes the entry, so it's kept out without holding anything extra. S2-10c has to give rows in a query in `FROM` the same `Marked.indexes`.
 - do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), kept in memory with a limit as the advisory locks are. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
