@@ -576,7 +576,7 @@ Before step 5, because everything should work before we test connections and spe
 - status: todo
 - deps: S4-3c
 - note: found by the ORMs. Diesel sends `select set_config('search_path', $1, false)` after every migration, so none of its migrations work without it.
-- do: functions that change something while a query runs: `set_config`, `pg_sleep` (it stops like a wait, and can be cancelled), the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once), and later `pg_notify` (S6-6b) and `nextval` (S6-8).
+- do: functions that change something while a query runs: `set_config`, `pg_sleep` (it stops like a wait, and can be cancelled), the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once), and later `pg_notify` (S6-6b). They go the way of `nextval` (S6-8): a `Question` that `pkg/run/clerk.blood` answers.
 - done when: they do what stock's do, in the order the rows come, also when the statement fails or is undone.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
@@ -593,16 +593,23 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random changes on several threads never leave a row without its parent, and errors match stock.
 
 ### S6-8 Sequences, `serial`, identity and generated columns
-- status: todo
+- status: done
+- note: all of it but what S6-8f lists. The catalog has format 5. Numbers belong to no transaction (`Store.overwrite`, R46) and only go out once a row past them is flushed (`pkg/catalog/counters.blood`, R47). An expression that needs the session stops with a `Question`, which `pkg/run/clerk.blood` answers: S6-8b and S6-8e add theirs there. `KIND=sequences scripts/sql-diff.sh` compares only these with stock.
 - deps: S4-3h
 - do: Sequences with all their options and functions. Numbers aren't taken back, and never come twice, also after a crash.
 - done when: a crash at every write never lets a number that was handed out come again.
+
+### S6-8f The rest of sequences and generated columns
+- status: todo
+- deps: S6-8
+- do: `VIRTUAL` generated columns, which a column without either word is in Postgres 18 and later, `nextval` in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`, which some tools do), `ALTER SEQUENCE .. RENAME TO`, `SET SCHEMA` and `OWNER TO`, and temporary sequences once there are temporary tables.
+- done when: scripts with them give the same as stock.
 
 ### S6-8b UUIDs
 - status: todo
 - deps: S4-3f
 - note: the user's call (2026-12-27), see `plan.md`.
-- how: `pkg/calls/chance.blood` has the numbers and UUIDs, tested, but no expression can reach it, because a `Machine` only sees an `Env` that doesn't change. Let these functions be a kind of `Input` that `Machine.run` asks its caller for, as it does for a column in another page: it stops with the arguments in its registers, and one function in `pkg/run` answers with the session's `Chance`, the clock or a sequence, which may have to wait. S6-8 needs the same for `nextval`. Such a call is never folded, never moved out of a row, and never makes a pin. It waits until S4-1f, S4-1g and S6-4 are merged, because it goes through all of `pkg/run`.
+- how: `pkg/calls/chance.blood` has the numbers and UUIDs, tested, but no expression can reach it, because a `Machine` only sees an `Env` that doesn't change. Let these functions be a kind of `Input` that `Machine.run` asks its caller for, as it does for a column in another page: it stops with the arguments in its registers, and one function in `pkg/run` answers with the session's `Chance`, the clock or a sequence, which may have to wait. S6-8 has built that for `nextval` (`expr.Question`, `pkg/run/clerk.blood`). Such a call is never folded, never moved out of a row, and never makes a pin. It waits until S4-1f, S4-1g and S6-4 are merged, because it goes through all of `pkg/run`.
 - do: `random()` and its kin, `setseed`, `clock_timestamp()` and `statement_timestamp()`. Stock's functions: `uuidv7()` with its shift, `uuidv4()`, `gen_random_uuid()`, `uuid_extract_version` and `uuid_extract_timestamp`. Those of version 7 made by one server never go backwards, also when the clock does.
 - done when: many threads never get the same one twice, each thread's go up, and the functions match stock.
 
