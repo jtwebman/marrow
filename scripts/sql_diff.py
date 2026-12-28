@@ -1147,7 +1147,7 @@ def allowed(statement, a, b, before, script):
         return "a type's name with its schema"
     if re.match(r"insert into \w+ values \(.*::text::[kl]\b", statement) and a.startswith("err\t23") and b.startswith("err\t22P02\tinvalid input value for enum"):
         return "the first of two mistakes"
-    if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t(UPDATE|DELETE|SELECT) 0(\t[^|]*)?$", b) and "::text::" in statement:
+    if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t((UPDATE|DELETE|SELECT) 0(\t[^|]*)?|SELECT 1\tmax:[^|]*\|\t\\N\t\\N\t0\t0\t\\N ?)$", b) and "::text::" in statement:
         return "a value that no row asked for"
     if ("referenced type was concurrently dropped" in a or "cache lookup failed for type" in a) and "err\t42704" in b:
         return "a type that's gone by then"
@@ -1193,6 +1193,8 @@ def allowed(statement, a, b, before, script):
     if statement.startswith("with ") and all(x.startswith("err\t42703\t") for x in (a, b)) and a.split("\t")[5] != b.split("\t")[5] and a.split("\t")[2] != b.split("\t")[2]:
         return "the first of two mistakes"
     if a.startswith("err\t55006\tcannot TRUNCATE") and b.startswith("err\t0A000\tcannot truncate a table referenced"):
+        return "the first of two mistakes"
+    if statement.startswith("alter table") and " using " in statement and a.startswith("err\t42703\t") and b.startswith("err\t42703\t"):
         return "the first of two mistakes"
     if a.startswith("err\t42P09\ttable reference") and b.startswith("err\t42712"):
         return "the first of two mistakes"

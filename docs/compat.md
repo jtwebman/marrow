@@ -26,7 +26,7 @@ The rest is in the table: "yes", or the tasks in [`BACKLOG.md`](../BACKLOG.md) t
 | `exists` | 3 | 3 | 3 | 3 | 3 | - |
 | subqueries | 3 | 3 | 3 | - | - | - |
 | enum | 10c, S | 10c | 10c | 10c | yes | 10c |
-| only in some | insert from arrays: 3b; `listen`: 6b; cursors, `copy` and cancelling: yes | look at the tables: S | `drizzle-kit push`: 2, 3, 3b, 5, S; `pull`: 2, 3, 3b, S | `migrate status`: 3, S; `db push` and `db pull`: 3, 3b, S; `migrate dev`: all of these and `CREATE DATABASE` | `update or create` and reading in pieces: yes; `lockForUpdate`: yes; `migrate:status`, `db:show`: 3, S; `migrate:rollback`: 4, 5; `migrate:fresh`: 3, 4, 5, 7, S; looking at columns: 3, S, at indexes and foreign keys: 2, 3, 3b, S | `copy`: yes; scrolling cursors: S4-2b; types of columns: S |
+| only in some | insert from arrays: 3b; `listen`: yes; cursors, `copy` and cancelling: yes | look at the tables: S | `drizzle-kit push`: 2, 3, 3b, 5, S; `pull`: 2, 3, 3b, S | `migrate status`: 3, S; `db push` and `db pull`: 3, 3b, S; `migrate dev`: all of these and `CREATE DATABASE` | `update or create` and reading in pieces: yes; `lockForUpdate`: yes; `migrate:status`, `db:show`: 3, S; `migrate:rollback`: 4, 5; `migrate:fresh`: 3, 4, 5, 7, S; looking at columns: 3, S, at indexes and foreign keys: 2, 3, 3b, S | `copy`: yes; scrolling cursors: S4-2b; types of columns: S |
 
 ### Go, Rust and C#
 
@@ -48,17 +48,17 @@ The numbers mean the same. EF Core and Npgsql first ask for every type there is,
 | subqueries | 3 | 3 | 3 | - |
 | enum | 10c | 3, 10c, S | 10c, S | 3, 10c, S |
 | cancelling | yes | yes | - | yes |
-| only in some | `FOR UPDATE`: yes | related rows in a second query: yes | `FOR UPDATE`: yes; `diesel setup`: 2, 3, 3b, S and functions in PL/pgSQL | insert from arrays: 3b; `listen`: 6b; `inet`; `query!`, which checks queries while compiling: 2, 3b, 10c, S6-11 window functions, S |
+| only in some | `FOR UPDATE`: yes | related rows in a second query: yes | `FOR UPDATE`: yes; `diesel setup`: 2, 3, 3b, S and functions in PL/pgSQL | insert from arrays: 3b; `listen`: yes; `inet`; `query!`, which checks queries while compiling: 2, 3b, 10c, S6-11 window functions, S |
 
-The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest as with Postgres: prepared statements in every mode, batches and pipelines, `COPY` in both directions, transactions, cancelling, pools, connections that the server closed, and all the fields of an error. What they still miss is `LISTEN` (**6b**), serializable transactions (S6-12), `inet`, `pg_sleep` (**F**) and, in Npgsql, `"char"` when it doesn't load types. When `LISTEN` is refused, lib/pq connects again and tries once more, without end, so set a time limit.
+The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest as with Postgres: prepared statements in every mode, batches and pipelines, `COPY` in both directions, transactions, cancelling, pools, connections that the server closed, and all the fields of an error. `LISTEN` works with all of them. What they still miss is serializable transactions (S6-12), `inet`, `pg_sleep` (**F**) and, in Npgsql, `"char"` when it doesn't load types.
 
 ### What the numbers mean
 
 - **2** S6-2 `GROUP BY` and `DISTINCT`
 - **3** S6-3 subqueries, `WITH`, `UNION`, `LATERAL`; **3b** S6-3b functions in `FROM`
 - **4** S6-4 indexes, which work since
-- **5** S6-5 `ALTER TABLE`: changing a type. The rest works since, also primary keys (S4-3d)
-- **6** S6-6 `ON CONFLICT`; **6b** S6-6b `LISTEN`
+- **5** S6-5 `ALTER TABLE`, which works since, also for types and primary keys (S4-3d)
+- **6** S6-6 `ON CONFLICT`
 - **7** S6-7 foreign keys that are added by `ALTER TABLE`, which work since
 - **10c** S6-10c enums
 - **S** S4-3c and S6-14 system tables, which say what tables there are

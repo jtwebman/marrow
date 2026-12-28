@@ -213,19 +213,24 @@ fn Change.alter_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t:
     new.stamp = c.id(s, 0)?
     new.take_enums(who.env)?
     new.date_expressions(new.stamp)
-    for (id, options) in a.numbering {
-        c.lock(s, mut t, id, .Alone)?
+    for n in a.numbering {
+        c.lock(s, mut t, n.sequence, .Alone)?
         if c.stale { return }
-        let q = c.sequence(s, mut w, v, id)?
-        let o = read_sequence_options(ast, options, x.env, .Some(q.of))?
-        if o.owned_by is .Some((_, at)) { fail refused_at("42601", "conflicting or redundant options", at) }
-        if o.name is .Some((_, at)) { fail refused_at("42601", "invalid sequence option SEQUENCE NAME", at) }
-        let to = q.apply(o, .Some(counters.position(s, mut w, v, q)?), true)?
+        let q = c.sequence(s, mut w, v, n.sequence)?
+        let to = counters.position(s, mut w, v, q)?
+        if n.of is .Some(of) { to = q.apply(read_sequence_options(ast, sql.List {}, x.env, .Some(of))?, .Some(to), true)? }
+        for options in n.options {
+            let o = read_sequence_options(ast, options, x.env, .Some(q.of))?
+            if o.owned_by is .Some((_, at)) { fail refused_at("42601", "conflicting or redundant options", at) }
+            if o.name is .Some((_, at)) { fail refused_at("42601", "invalid sequence option SEQUENCE NAME", at) }
+            to = q.apply(o, .Some(to), true)?
+        }
         c.go_on_from(s, mut q, to, used)?
         used += 1
         c.tasks.push(.Put(q.own_row(false)))
     }
     c.fills = std.mem.take(mut a.fills)
+    c.retyped = a.retyped.clone()
     used = c.add_sequences(s, mut new, made, used)?
     c.lock_sequences(s, mut t, new, who)?
     if c.stale { return }
@@ -233,8 +238,10 @@ fn Change.alter_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t:
     used = c.number_all(s, mut new, mut makes, used)?
     c.add_foreign_keys(s, mut w, mut t, v, ast, x, mut new, a.foreign, false, used)?
     if c.stale { return }
-    if a.remakes || new.key() != old.key() { c.renew_trees(s, old, mut new, mut makes, used)? }
+    if a.remakes || new.key() != old.key() { c.renew_trees(s, old, mut new, mut makes, used)? } else { c.renew_some_trees(s, mut new, a.refilled, mut makes, used)? }
     c.find_parents(s, mut w, mut t, v, old, new)?
+    if c.stale { return }
+    c.find_children(s, mut w, mut t, v, new)?
     if c.stale { return }
     new.find_unsure()
     c.put_in_place(old, new, makes)?
@@ -244,15 +251,33 @@ fn Change.alter_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t:
 /// Gives the table new trees for all of its rows.
 priv fn Change.renew_trees(mut c: Change, s: store.Store, old: Table, mut new: Table, mut makes: Vec<Task>, from: u64) fails { store.Stop, expr.Error } {
     let used = from
-    for i in 0..new.columns.len() { new.columns[i].missing = .None }
-    let all: Vec<Which> = [.Rows]
-    for i in 0..new.rules.len() { if new.rules[i].tree is .Some(x) && old.has_tree(x.id) { all.push(.Rule(i)) } }
-    for i in 0..new.indexes.len() { all.push(.Index(i)) }
+    for which in new.forget_trees(old) {
+        new.put_tree(which, store.Tree { id: c.id(s, used)?, root: 0 })
+        used += 1
+        makes.push(.Make { which })
+    }
+}
+
+/// Gives new trees to these indexes, but not to the rows.
+priv fn Change.renew_some_trees(mut c: Change, s: store.Store, mut new: Table, indexes: [u32], mut makes: Vec<Task>, from: u64) fails { store.Stop, expr.Error } {
+    let used = from
+    let all: Vec<Which> = []
+    for i in 0..new.rules.len() { if new.rules[i].tree.is_some() && indexes.contains(new.rules[i].index) { all.push(.Rule(i)) } }
+    for i in 0..new.indexes.len() { if indexes.contains(new.indexes[i].id) { all.push(.Index(i)) } }
     for which in all {
         new.put_tree(which, store.Tree { id: c.id(s, used)?, root: 0 })
         used += 1
         makes.push(.Make { which })
     }
+}
+
+/// Gets it ready for rows that are all written again, and says which trees it needs for that.
+fn Table.forget_trees(mut new: Table, old: Table) -> Vec<Which> {
+    for i in 0..new.columns.len() { new.columns[i].missing = .None }
+    let all: Vec<Which> = [.Rows]
+    for i in 0..new.rules.len() { if new.rules[i].tree is .Some(x) && old.has_tree(x.id) { all.push(.Rule(i)) } }
+    for i in 0..new.indexes.len() { all.push(.Index(i)) }
+    all
 }
 
 fn Table.has_tree(t: Table, id: u32) -> bool {
@@ -261,8 +286,13 @@ fn Table.has_tree(t: Table, id: u32) -> bool {
 }
 
 /// Whether rows may break a constraint that all of them must keep to from now on.
-priv fn Table.has_doubts(new: Table, old: Table, r: Rule) -> bool {
-    if !r.valid || old.rules.any({ x => x.id == r.id && x.valid }) { return false }
+priv fn Table.has_doubts(new: Table, old: Table, r: Rule, retyped: [Retyped]) -> bool {
+    if !r.valid { return false }
+    // The words of a check may mean something else now, though the values are the same.
+    if retyped.any({ x => (x.is_new || r.kind is .Check) && r.columns.contains(x.column) }) { return true }
+    // It may also be the table it refers to.
+    if r.foreign is .Some(f) && f.view().table == new.id && retyped.any({ x => x.is_new && f.view().columns.contains(x.column) }) { return true }
+    if old.rules.any({ x => x.id == r.id && x.valid }) { return false }
     // A foreign key asks for nothing where its columns are null, as new ones are.
     !(r.kind is .ForeignKey && r.columns.all { i => i.to_u64() >= old.columns.len() && new.columns[i].missing.is_none() })
 }
@@ -270,34 +300,55 @@ priv fn Table.has_doubts(new: Table, old: Table, r: Rule) -> bool {
 /// Holds the tables that foreign keys in doubt refer to, and finds out what they're like.
 fn Change.find_parents(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, old: Table, new: Table) fails { store.Stop, expr.Error } {
     let ids: Vec<u32> = []
-    for r in new.rules { if r.foreign is .Some(f) && f.view().table != new.id && new.has_doubts(old, r) && !ids.contains(f.view().table) { ids.push(f.view().table) } }
+    for r in new.rules { if r.foreign is .Some(f) && f.view().table != new.id && new.has_doubts(old, r, c.retyped) && !ids.contains(f.view().table) { ids.push(f.view().table) } }
     for id in ids { c.lock(s, mut t, id, .Together)? }
     if c.stale { return }
     for id in ids { c.parents.push(c.reader.table_at(s, mut w, v, id)? ?? fail damaged("table $id is missing")) }
+    for r in new.rules {
+        let .Some(f) = r.foreign else { continue }
+        if !c.retyped.any({ x => r.columns.contains(x.column) || f.view().table == new.id && f.view().columns.contains(x.column) }) { continue }
+        let to = new.clone()
+        for p in c.parents { if p.id == f.view().table { to = p.clone() } }
+        if to.id == f.view().table { check_pairs(r.name, new, r.columns, to, f.view().columns)? }
+    }
+}
+
+/// Holds other tables whose foreign keys refer to columns that have another type now, and looks whether they still can.
+fn Change.find_children(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, new: Table) fails { store.Stop, expr.Error } {
+    for x in new.referrers {
+        if x.table == new.id || !c.retyped.any({ y => x.columns.contains(y.column) }) { continue }
+        c.lock(s, mut t, x.table, .Together)?
+        if c.stale { return }
+        if c.awaited.contains(x.table) { fail c.awaiting(s, mut w, v, x.table, "ALTER TABLE")? }
+        let child = c.reader.table_at(s, mut w, v, x.table)? ?? fail damaged("table ${x.table} is missing")
+        for i in 0..child.rules.len() {
+            let r = child.rules[i].clone()
+            if r.id != x.rule { continue }
+            check_pairs(r.name, child, r.columns, new, x.columns)?
+            if r.valid && c.retyped.any({ y => y.is_new && x.columns.contains(y.column) }) { c.children.push((child.clone(), i)) }
+        }
+    }
 }
 
 /// What the rows must be looked at for.
-fn chores_of(old: Table, new: Table, move parents: Vec<Table>, move fills: Vec<(u32, Fill)>) -> Option<Chores> {
+fn chores_of(old: Table, new: Table, move parents: Vec<Table>, move fills: Vec<(u32, Fill)>, retyped: [Retyped]) -> Option<Chores> {
     let out = Chores { table: new.clone(), nulls: [], checks: [], foreign: [], parents, builds: [], remake: .None }
     let is_remade = old.tree.id != new.tree.id
     let key = new.key() ?? []
     if is_remade { out.remake = .Some(Remake { old: old.clone(), fills }) }
     for i in 0..new.rules.len() {
         let r = new.rules[i]
-        if !new.has_doubts(old, r) { continue }
+        if !new.has_doubts(old, r, retyped) { continue }
         match r.kind {
             // Whoever sorts rows by a new key sees the nulls.
             .NotNull => for c in r.columns { if !is_remade || !key.contains(c) { out.nulls.push(c) } }
             .Check => out.checks.push(i)
-            .Unique => if old.index(r.index) is .None && !is_remade { out.builds.push(.Rule(i)) }
             .ForeignKey => out.foreign.push(i)
-            .PrimaryKey => ()
+            .Unique | .PrimaryKey => ()
         }
     }
-    if is_remade {
-        for i in 0..new.rules.len() { if new.rules[i].tree.is_some() { out.builds.push(.Rule(i)) } }
-        for i in 0..new.indexes.len() { out.builds.push(.Index(i)) }
-    }
+    for i in 0..new.rules.len() { if new.rules[i].tree is .Some(x) && !old.has_tree(x.id) { out.builds.push(.Rule(i)) } }
+    for i in 0..new.indexes.len() { if !old.has_tree(new.indexes[i].tree.id) { out.builds.push(.Index(i)) } }
     if !is_remade && out.nulls.is_empty() && out.checks.is_empty() && out.foreign.is_empty() && out.builds.is_empty() { .None } else { .Some(out) }
 }
 

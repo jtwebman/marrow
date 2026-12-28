@@ -11,6 +11,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 
 - **Simple queries:** what `psql` sends, with any number of statements in one message. They're one transaction, as in Postgres.
 - **Prepared queries,** which most drivers use: named or not, with parameters and results as text or binary, results fetched in parts, and pipelines. `PREPARE`, `EXECUTE`, `DEALLOCATE` and `DISCARD` work as SQL too (`docs/prepared.md`).
+- **`LISTEN` and `NOTIFY`,** so that sessions can tell each other that something changed. A listener that's too slow is cut off, and never holds up others (`docs/notify.md`).
 - **Cursors:** `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `WITH HOLD` (`docs/cursors.md`).
 - **`COPY`** between a table or a query and the client, as text, CSV, binary or JSON (out only), with all of Postgres 19's options. `\copy` in `psql` and `copy()` in psycopg use it.
 - **Ctrl-C** (`57014`), also while a statement waits for a row.
@@ -70,7 +71,7 @@ psql "host=192.168.1.20 dbname=app user=ann"
   ```
 
   The C library otherwise keeps freed memory for each thread, in our tests up to 65 MB more than `--memory 256`. With them the same load stayed below 200 MB.
-- **A row can be as long as there's memory for it.** It's sent in pieces, and its values are dropped as they go out. A constant takes twice its size, because the plan has it too. With `--memory 256` a row of 10 MB works and one of 40 MB of constants gets `53200`. With 2,048 a row of 200 MB arrives.
+- **A row can be as long as there's memory for it.** It's sent in pieces, and its values are dropped as they go out. A constant takes twice its size, because the plan has it too. So does a row of a `UNION ALL`, which its part and the whole query both hold for a moment. With `--memory 256` a row of 10 MB works and one of 40 MB of constants gets `53200`. With 2,048 a row of 200 MB arrives.
 - **A message that's too long** for the memory that's left is skipped and gets `53200`. The connection goes on.
 
 ### Time limits
