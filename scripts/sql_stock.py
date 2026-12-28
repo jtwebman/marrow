@@ -747,6 +747,13 @@ def statement(n):
         return group("set-schema-of-" + kind_of(n["objectType"]), table(n["relation"]), flag(n["missing_ok"], "if-exists"), ":to " + word(n["newschema"]))
     if kind == "ALTEROWNERSTMT" and n["objectType"] == "37":
         return group("set-owner-of-schema", word(n["object"]), ":to " + role(n["newowner"]))
+    if kind == "ALTEROWNERSTMT" and n["objectType"] == "50":
+        return group("set-owner-of-type", names(n["object"]), ":to " + role(n["newowner"]))
+    if kind == "ALTERENUMSTMT" and n["oldVal"] is not None:
+        return group("rename-label", names(n["typeName"]), quote(n["oldVal"]), ":to " + quote(n["newVal"]))
+    if kind == "ALTERENUMSTMT":
+        where = "" if n["newValNeighbor"] is None else (":after " if n["newValIsAfter"] == "true" else ":before ") + quote(n["newValNeighbor"])
+        return group("add-label", names(n["typeName"]), flag(n["skipIfNewValExists"], "if-not-exists"), quote(n["newVal"]), where)
     if kind == "CREATEENUMSTMT":
         return group("create-enum", names(n["typeName"]), *[quote(v) for v in n["vals"] or []])
     if kind == "COMMENTSTMT":
