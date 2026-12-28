@@ -1,0 +1,134 @@
+/// Finding all tables that a statement reads, also through views.
+namespace catalog
+
+/// A table that a statement reads, as it was found.
+///
+/// `home` is the query that names it: 0 for the statement, and from 1 on a place in `Sources.views`. `view` is the place there
+/// of its own query, if it's a view.
+pub struct SourceTable {
+    pub at: sql.Id<sql.From>
+    pub home: u32
+    pub table: Result<Table, expr.Error>
+    pub view: Option<u32>
+    /// What the view that names it calls it.
+    known_as: Option<Use>
+}
+
+/// The tables that a statement reads, in the order they're written.
+pub struct Sources {
+    pub all: Vec<SourceTable> = []
+    /// The queries of the views among them, each once.
+    pub views: Vec<expr.View> = []
+    /// Their numbers and bodies.
+    priv bodies: Vec<(u32, ViewBody)> = []
+    /// Where the search for tables is: in which query, and at which of its names.
+    priv home: u32 = 0
+    priv next: u64 = 0
+    pub who: Session = Session.new("", "", types.Env.new(0, types.Zone.utc()))
+    pub weight: u64 = 0
+}
+
+/// Whether another table must be found. `own` are those that the statement names.
+pub fn Sources.is_wanting(mut x: Sources, own: [sql.Id<sql.From>]) -> bool { x.wanted(own).is_some() }
+
+/// The one that's next, if the statement itself names it.
+pub fn Sources.own_name(mut x: Sources, own: [sql.Id<sql.From>]) -> Option<sql.Id<sql.From>> { if x.wanted(own) is .Some((0, id)) { .Some(id) } else { .None } }
+
+priv fn Sources.wanted(mut x: Sources, own: [sql.Id<sql.From>]) -> Option<(u32, sql.Id<sql.From>)> {
+    loop {
+        if x.home == 0 {
+            if x.next < own.len() { return .Some((0, own[x.next])) }
+        } else {
+            let names = x.views[x.home - 1].tables()
+            if x.next < names.len() { return .Some((x.home, names[x.next])) }
+        }
+        if x.home == x.views.len().to_u32() { return .None }
+        x.home += 1
+        x.next = 0
+    }
+}
+
+/// What the wanted name turned out to be. The query of a view that's new here must be in `query`.
+pub fn Sources.add(mut x: Sources, own: [sql.Id<sql.From>], move table: Result<Table, expr.Error>, move query: Option<expr.View>) {
+    let .Some((home, at)) = x.wanted(own) else { return }
+    let view: Option<u32> = .None
+    if table is .Ok(t) {
+        x.weight += t.weight()
+        if t.query.is_some() { view = x.view_of(t.id) }
+        if query is .Some(q) && t.query is .Some(body) {
+            x.weight += q.weight() + body.view().weight()
+            view = .Some(x.views.len().to_u32())
+            x.views.push(q)
+            x.bodies.push((t.id, body.view().to_owned()))
+        }
+    }
+    let known_as = x.use_of()
+    x.all.push(SourceTable { at, home, table: move table, view, known_as })
+    x.next += 1
+}
+
+/// The place of a view's query, if it's there.
+pub fn Sources.view_of(x: Sources, id: u32) -> Option<u32> {
+    for i in 0..x.bodies.len() { if x.bodies[i].0 == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// What the view that's being searched knows of its next table.
+priv fn Sources.use_of(x: Sources) -> Option<Use> {
+    if x.home == 0 { return .None }
+    let uses: [Use] = x.bodies[x.home - 1].1.uses
+    if x.next < uses.len() { .Some(uses[x.next].clone()) } else { .None }
+}
+
+/// The table for the binder, under the name that whoever reads it has for it.
+pub fn SourceTable.named(x: SourceTable, t: Table) -> expr.Table { if x.known_as is .Some(u) { u.names(t.named(.None)) } else { t.named(.None) } }
+
+/// Tells each view what its names mean. `env` is the statement's, once it has everything.
+pub fn Sources.settle(mut x: Sources, env: types.Env) fails { expr.Error } {
+    for i in 0..x.views.len() {
+        // Those of the system say nothing that depends on who wrote them.
+        if x.bodies[i].0 < types.FIRST_OWN { continue }
+        let own = x.bodies[i].1.env_in(x.views[i].tree(), env)?
+        x.views[i].read_with(move own)
+    }
+}
+
+/// A table that a view names.
+pub fn Reader.find_in_view(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, who: Session, mut x: Sources, mut cache: Cache) -> Table fails { store.Stop, expr.Error } {
+    let .Some((home, at)) = x.wanted([]) else { fail damaged("a view that reads nothing") }
+    let known = x.use_of()
+    if known is .None {
+        // A view of the system: its names mean the same to everyone.
+        let nobody = Session { path: [], ..who.clone() }
+        return r.find(s, mut w, v, nobody, x.views[home - 1].tree(), at, mut cache) catch {
+            e: expr.Error => fail expr.Error { position: 0, ..e }
+            _ => ?
+        }
+    }
+    let .Some(u) = known else { fail damaged("a view that reads nothing") }
+    r.find_number(s, mut w, v, u.table, mut cache)? ?? fail damaged("table ${u.table} is missing, but a view reads it")
+}
+
+/// The table or view with this number, also one of the system's.
+fn Reader.find_number(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32, mut cache: Cache) -> Option<Table> fails { store.Stop, expr.Error } {
+    if stock_table(id).is_some() || stock_view(id).is_some() {
+        if cache.tables.get_cloned(id) is .Some(t) { return .Some(t) }
+        let t = system_table_at(id, usual_in(s)?)?
+        cache.keep(t)
+        return .Some(t)
+    }
+    let .Some(x) = r.item(s, mut w, v, table_key(id))? else { return .None }
+    if cache.tables.get_cloned(id) is .Some(t) && t.stamp == x.number(2)? && r.has_same_enums(s, mut w, v, t)? { return .Some(t) }
+    let .Some(t) = r.table_at(s, mut w, v, id)? else { return .None }
+    cache.keep(t)
+    .Some(t)
+}
+
+/// The query of a view, read with at most `most` bytes. Nothing if that's too little.
+pub fn Table.read_query(t: Table, most: u64) -> Option<expr.View> fails { expr.Error } {
+    let .Some(body) = t.query else { fail damaged("a view without a query") }
+    match try sql.parse_within(body.view().query.text, most) {
+        .Ok(ast) => .Some(expr.View.of(ast) ?? fail damaged("a view that isn't a query"))
+        .Err(e) => if e.code is .TooBig { .None } else { fail damaged("a view that can't be read: ${e.message}") }
+    }
+}
