@@ -642,6 +642,8 @@ def allowed(statement, a, b):
         names = [x for x in b.split("\t|")[0].split("\t")[2:]]
         if len(set(names)) < len(names):
             return "DISTINCT ON a column that's listed twice"
+    if re.match(r"delete from \S+ (as \S+ |\w+ )?using ", statement) and a.startswith("ok") and b.startswith("ok") and a.count("\t|") == b.count("\t|"):
+        return "a deleted row may be joined to any that match"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
