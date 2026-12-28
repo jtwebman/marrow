@@ -698,8 +698,10 @@ def ask(scripts):
     out = []
     for script in scripts:
         first = clients[0].conn
+        # Random joins can give any number of rows. Whoever waits for another client isn't slow, though.
+        limit = "30s" if any(s.startswith("@") for s in script) else "1s"
         for c in clients:
-            c.conn.execute("set session characteristics as transaction isolation level read committed, read write")
+            c.conn.execute("set session characteristics as transaction isolation level read committed, read write; set statement_timeout = '%s'" % limit)
             c.conn.execute("select pg_advisory_unlock_all()")
         for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
             first.execute('drop schema "%s" cascade' % schema)
@@ -966,6 +968,8 @@ def allowed(statement, a, b, before, script):
         return "a taken key is told at once"
     if own[0] == own[1] and (max(len(won[0]), len(won[1])) > 1 or went[0] and went[1] and went[0] != went[1]):
         return "either of two that waited may go first"
+    if re.search(r"group by.*\b(cube|rollup|grouping sets)\b.*\bcoalesce\(.*order by", statement) and rows_sorted(a) == rows_sorted(b):
+        return "stock takes coalesce(x, ..) for x if x can't be null, also where a grouping set leaves it out"
     if re.search("advisory_unlock.* pg_(try_)?advisory", statement) and "\t@" in a:
         return "who lets go of a lock and wants it back may have it before those that wait"
     # Two that waited may have changed the same row by turns, or one copied what the other changed, and only now it shows.
