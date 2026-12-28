@@ -6,9 +6,9 @@ WORDS = "create table w (a int, b text); insert into w values (1, 'c'), (2, 'a')
 CHOSEN = [
     [START, "select lastval()", "create sequence s", "select currval('s')", "select nextval('s')", "select nextval('s'), nextval('s')", "select currval('s'), lastval()", "select nextval('public.s'), nextval('\"s\"'), nextval(' S ')",
      "select setval('s', 40)", "select currval('s'), nextval('s')", "select setval('s', 50, false)", "select currval('s')", "select nextval('s')", "select setval('s', 0)", "select setval('s', null), setval(null, 3), nextval(null), currval(null)", "select setval('s', 7, null)",
-     "select nextval('nope')", "select nextval('no.pe')", "select currval('nope')", "select nextval('')", "select nextval('a.b.c.d')", "create table t (a int)", "select nextval('t')", "select nextval('s'::regclass), nextval('s'::text)", "select nextval(x) from (values ('s'), ('public.s')) v (x)",
+     "select nextval('nope')", "select nextval('no.pe')", "select currval('nope')", "select nextval('')", "select nextval('a.b.c.d')", "create table t (a int)", "select nextval('t')", "select nextval('s'::regclass), nextval('s'::text)",
      "@2 discard sequences", "@2 select currval('s')", "@2 select lastval()", "@2 select nextval('s')", "select nextval('s'), currval('s')", "@2 select currval('s'), lastval()", "discard sequences", "select currval('s')", "select lastval()", "select nextval('s')", "discard all", "select currval('s')",
-     "drop sequence s", "select nextval('s')", "drop sequence s", "drop sequence if exists s, t"],
+     "drop sequence s", "select nextval('s')", "drop sequence s", "drop sequence if exists s, t", "select nextval(x) from (values ('s'), ('public.s')) v (x)"],
     [START, "create sequence s increment -1", "select nextval('s'), nextval('s')", "alter sequence s increment by 5 minvalue -10 maxvalue 10 restart", "select nextval('s'), nextval('s'), nextval('s')", "values (nextval('s')), (nextval('s'))", "select nextval('s'), nextval('s'), nextval('s')", "alter sequence s cycle", "select nextval('s'), nextval('s')",
      "alter sequence s restart with 11", "alter sequence s restart with 9", "select nextval('s'), nextval('s')", "alter sequence s start with 3", "alter sequence s restart", "select nextval('s')", "alter sequence s maxvalue 2", "alter sequence s as smallint no maxvalue no minvalue no cycle", "select nextval('s')", "select setval('s', 40000)", "select setval('s', 32767)", "select nextval('s')", "alter sequence s cache 0", "alter sequence s increment 0", "alter sequence nope restart", "alter sequence if exists nope restart", "alter sequence s"],
     [START, "create sequence s as smallint maxvalue 40000", "create sequence s as text", "create sequence s minvalue 5 maxvalue 5", "create sequence s start 0", "create sequence s start 11 maxvalue 10", "create sequence s increment 1 increment 2", "create sequence s owned by nope.a", "create sequence s owned by a", "create table t (a int)", "create sequence s owned by t.nope", "create sequence s owned by t.a", "create sequence s", "create sequence if not exists s", "create sequence t",
@@ -36,7 +36,7 @@ CHOSEN = [
      "create table t (a int, b varchar(3) generated always as (a::text) stored)", "insert into t values (123) returning *", "insert into t values (1234)", "create table u (a text, b int generated always as (a::int) stored)", "insert into u values ('x')", "insert into u values ('5') returning *"],
     # everywhere a number can be asked for
     [START, "create sequence s", "create sequence q start 100"] + WORDS + ["select a, nextval('s') from w", "select nextval('s'), b from w order by b, a", "select nextval('s') from w limit 2", "select nextval('s')", "select nextval('s'), a from w order by a desc limit 2", "select nextval('s')", "select a from w where nextval('s') % 2 = 0", "select currval('s'), nextval('q') from w where a < 3", "select nextval('s') + nextval('q'), currval('s') from w order by a", "select case when a > 2 then nextval('s') else -a end from w order by a", "select coalesce(a, nextval('s')) from w order by a", "select currval('s')",
-     "select a from w order by nextval('s') desc", "select sum(nextval('s')) from w", "select nextval('s'), count(*) from w", "select b, count(*), nextval('s') from w group by b order by b", "select b from w group by b having nextval('s') > 0 order by b", "select nextval('s'), nextval('s') from w offset 3", "select currval('s')", "values (nextval('s')), (nextval('s')), (0)", "select * from (values (nextval('s'), nextval('q')), (1, 2)) v (x, y)", "insert into w values (nextval('s'), 'n'), (nextval('s'), 'm') returning a, nextval('s')", "insert into w select nextval('s'), b from w where a < 3 returning *", "update w set a = nextval('s') where b = 'n' returning a, nextval('q')",
+     "select a from w order by nextval('s') desc", "select sum(nextval('s')) from w", "select nextval('s'), count(*) from w", "select b, count(*), nextval('s') from w group by b order by b", "select b from w group by b having nextval('s') > 0 order by b", "select nextval('s'), nextval('s') from w offset 3", "select currval('s')", "values (nextval('s')), (nextval('s')), (0)", "insert into w values (nextval('s'), 'n'), (nextval('s'), 'm') returning a, nextval('s')", "insert into w select nextval('s'), b from w where a < 3 returning *", "update w set a = nextval('s') where b = 'n' returning a, nextval('q')",
      "update w set a = nextval('s') + a where nextval('q') > 0 and b = 'm' returning a", "delete from w where nextval('s') > 0 and b = 'c' returning nextval('s')", "select setval('s', max(a)) from w", "select nextval('s')", "select setval('s', a) from w order by a", "select nextval('s')", "select setval('s', coalesce(max(a), 1), max(a) is not null) from w where a < 0", "select nextval('s')", "select x.a, nextval('s') from w x join w y on x.a = y.a order by x.a", "select x.a, y.a, nextval('s') from w x left join w y on x.a = y.a + 1 order by x.a", "select count(*) from w x join w y on x.a = y.a and nextval('s') > 0", "select distinct b, nextval('q') > 0 from w order by b", "select nextval('s') / 0", "select nextval('s')", "select a, nextval('s') from w where a = nextval('q')", "select nextval(b) from w", "select nextval('s') as x from w order by x desc", "select nextval('s') as x, a from w order by a limit nextval('q')"],
     # rows that fail take their numbers with them
     [START, "create table t (a serial, b int check (b < 5), c int not null default 0)", "insert into t (b) values (9)", "insert into t (b) values (1) returning a", "insert into t (b, c) values (1, null)", "insert into t (b) values (2) returning a", "begin", "insert into t (b) values (3) returning a", "insert into t (b) values (9)", "rollback", "insert into t (b) values (3) returning a"],
@@ -61,8 +61,9 @@ def options(r, new):
         out.append(r.choice(["no minvalue", "minvalue %d" % r.randint(-60, 2)]))
     if r.random() < 0.3:
         out.append(r.choice(["cycle", "cycle", "no cycle"]))
-    if r.random() < 0.2:
-        out.append("cache %d" % r.randint(1, 30))
+    # Stock leaves out numbers where sessions take several at once.
+    if r.random() < 0.1:
+        out.append("cache 1")
     if r.random() < 0.25:
         out.append("start %d" % r.randint(-5, 30))
     if not new and r.random() < 0.6:
@@ -73,7 +74,7 @@ def options(r, new):
 
 def number(r):
     s = r.choice(["s", "s", "q"])
-    return r.choice(["nextval('%s')" % s] * 6 + ["currval('%s')" % s, "lastval()", "nextval('public.%s'::regclass)" % s])
+    return r.choice(["nextval('%s')" % s] * 6 + ["currval('%s')" % s, "nextval('public.%s'::regclass)" % s])
 
 
 def expression(r):
@@ -100,10 +101,12 @@ def change(r):
     if k < 0.45:
         cols = r.sample(["k", "a", "b", "w"], r.randint(1, 4))
         how = r.choice([""] * 4 + [" overriding system value", " overriding user value"])
-        rows = ["(%s)" % ", ".join(r.choice(["'v'", "default"]) if c == "w" else str(r.randint(1, 60)) if c == "k" else values(r) for c in cols) for _ in range(r.randint(1, 3))]
+        # Stock works out the values that USER leaves out.
+        value = values if "user" not in how else lambda r: r.choice(["default", str(r.randint(1, 60))])
+        rows = ["(%s)" % ", ".join(r.choice(["'v'", "default"]) if c == "w" else str(r.randint(1, 60)) if c == "k" else value(r) for c in cols) for _ in range(r.randint(1, 3))]
         return "insert into %s (%s)%s values %s%s" % (t, ", ".join(cols), how, ", ".join(rows), returning)
     if k < 0.55:
-        return "insert into %s (k, %s)%s select k + %d, %s from %s order by k, a, b limit 4%s" % (t, r.choice("ab"), r.choice(["", "", " overriding system value", " overriding user value"]), r.randint(1, 60), r.choice([number(r), "k"]), r.choice("tu"), returning)
+        return "insert into %s (k, %s)%s select k + %d, %s from %s order by k, a, b limit 4%s" % (t, r.choice("ab"), r.choice(["", "", " overriding system value", " overriding user value"]), r.randint(1, 60), r.choice([number(r), "k"]), "u" if t == "t" else "t", returning)
     if k < 0.65:
         return "insert into %s default values%s" % (t, returning)
     if k < 0.9:

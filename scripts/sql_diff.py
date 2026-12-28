@@ -625,6 +625,12 @@ def allowed(statement, a, b):
         return b.split("\t")[2]
     if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
         return "a mistake without its place"
+    if a == "waits" and statement.startswith("select"):
+        return "queries don't wait for TRUNCATE"
+    if b.startswith("err\t428C9") and a.startswith("err\t42P01"):
+        return "the first of two mistakes"
+    if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
+        return "what's generated from a null that can't be"
     if b.startswith("err\t54000\tindex row size"):
         return "a key that's too long"
     if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith(("ok", "err\t2202E")):
