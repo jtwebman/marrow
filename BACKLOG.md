@@ -19,10 +19,24 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 
 ### S0-D Release 0.0.1
 - status: doing
-- deps: S2-8c, S2-8d, S4-1f, S6-1, S6-4, S6-8c, S6-10, S6-10a
+- deps: S0-E, S2-8c, S2-8d, S4-1f, S4-1g, S6-1, S6-4, S6-8c, S6-10, S6-10a
 - note: the user's call (2026-12-27): a first release that people can install and try in development. A pre-release, because the file format still changes.
 - do: programs for Windows (x86-64), Macs (ARM) and Linux (x86-64), built and tested by GitHub from the public source, with checksums. `curl .. | sh` for Macs and Linux, `irm .. | iex` for Windows, without administrator rights. The README says how to start, what works, what doesn't, and how to report a problem.
 - done when: the full set passes on all three machines, both installers are tried on a clean system, and `psql` works against what they install.
+
+### S0-E `marrow dump` and `marrow load`
+- status: doing
+- deps: S4-3f
+- note: the user's call (2026-12-27): no promise before 1.0 that a newer version opens an older file, so people need a way to move. 0.0.1 must have it, or nobody can leave it.
+- do: `apps/marrow/dump.blood` on `Connection.definitions` (`pkg/marrow/dump.blood`) and `Table.script` (`pkg/catalog/script.blood`). Indexes from `CREATE INDEX` go after a table's rows (S6-4), and so must everything that later steps add to the catalog: sequences, foreign keys, views, enums, comments, roles. **A task that adds a kind of thing to the catalog isn't done before a dump has it.**
+- done when: `scripts/dump-diff.sh` finds no difference between random databases, their dumps loaded into Marrow, and the same dumps loaded into stock.
+
+### S0-F The site at marrowdb.com
+- status: doing
+- deps: S0-D
+- note: the user's domain (2026-12-27). Simple for now; a video and a better site come closer to 1.0.
+- do: `site/public`, plain HTML and CSS, published as in `docs/site.md`. On release day, check the lists between `RELEASE DAY` and `END`, and run its examples.
+- done when: https://marrowdb.com shows it, and both install commands on it work on a clean system.
 
 ## Questions for the user
 None right now.

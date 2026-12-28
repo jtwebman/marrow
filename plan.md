@@ -23,6 +23,7 @@
 - **Big sorts may use 10 GB of temporary files** (`temp_mb`, decided 2026-12-27). Postgres has no limit, but one bad query that fills the disk would stop everyone's commits.
 
 ## Versions
+- **`marrow dump` and `marrow load` move a database** (decided 2026-12-27, because of the next line). A dump is plain SQL with `COPY` data, so stock Postgres reads it as well. They read and write files themselves, because PowerShell's `>` changes text and it has no `<`.
 - **Until 1.0 nothing is promised to stay, the file format least of all** (the user's call, 2026-12-27, as Blood does it). A Marrow opens only databases of its own format and stops with a clear error at any other. No code converts old files; people move with `marrow dump` and an import.
 - **Marrow can only be as stable as Blood,** and says so wherever it says what to expect (the user, 2026-12-27). No 1.0 before Blood has a stable release.
 
