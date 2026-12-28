@@ -127,6 +127,20 @@ by like 'a'
 txt ~ '^[a-z]+$'
 vc ~ '^\\d+$'
 txt !~* 'x'
+vc ~* 'x'
+nm !~ '^pg_'
+ch ~ 'x'
+txt ~ vc
+txt ~ any (array['a', 'b'])
+txt similar to 'a%'
+vc not similar to 'a%'
+txt similar to 'a%' escape '#'
+txt similar to vc
+substring(txt from 'a') = 'x'
+substring(txt, 'a') = 'x'
+substring(vc similar 'a' escape '#') = 'x'
+regexp_replace(txt, 'a', 'b', 'g') = 'x'
+regexp_like(vc, 'a')
 txt ~~ 'a'
 i4 between 1 and 2
 i4 not between 1 and 2
