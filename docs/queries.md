@@ -208,6 +208,19 @@ A query on one table goes straight from the table to its answer. Everything else
 - **The first rows of each group** (`pkg/run/heads.blood`): `SELECT .. FROM (SELECT .., row_number() OVER (PARTITION BY a ORDER BY b) n ..) WHERE n <= 3` sorts, but the sorter keeps only what can still be among the first three of its group, while rows are in memory and whenever it writes or merges tapes. So it needs memory for the rows that are wanted, not for all. The same goes for `rank()` and `dense_rank()`, for `<`, `<=` and `=` with a constant or a parameter, and for a `WITH` query that's read once. Without a `PARTITION BY`, `row_number() <= n` is a `LIMIT` for the query underneath, and so is a `LIMIT` around window functions if they give the order that's asked for: then an index can give the first rows, and no others are read.
 - **All rows are still sorted** if another function in the same step looks further on, such as `count(*) OVER (PARTITION BY a)`, `lead` or `ntile`, or if the query inside has a `LIMIT` or `DISTINCT` of its own.
 
+### `MERGE`
+
+`pkg/run/combine.blood` plans it and `pkg/run/combiner.blood` runs it. The changes themselves go through the same `Editor` and `Inserter` as an `UPDATE`, `DELETE` and `INSERT`, so checks, defaults, generated columns, foreign keys and indexes are theirs.
+
+1. **The source and the table are joined** as far as the `WHEN`s need it: rows without a partner come along only if some `WHEN` does something with them. What comes out waits, sorted by the table's key, in memory or in the temporary file.
+2. **Rows of the table come first, in the order of their key.** Source rows that met none come last. Each takes the first `WHEN` that fits.
+3. **A row that a second source row wants to change** gives `21000`. `DO NOTHING` doesn't count as a change, holds nothing, isn't in `RETURNING` and isn't in the number that `MERGE 5` tells.
+
+- **Read committed:** if someone changed the row since, it's waited for, followed if it moved, and the `ON` and the `WHEN`s are asked again with the row as it is now and the same source row. If they no longer belong together, both are left over: the first `NOT MATCHED BY SOURCE` that fits is done with the row, and the first `NOT MATCHED BY TARGET` that fits with the source row. If the row was deleted, only the latter is done. This is as in Postgres.
+- **It isn't an upsert.** Two sessions that both find no row for a key both insert, and the second gets `23505`, as in Postgres. `INSERT .. ON CONFLICT` is made for that.
+- **Repeatable read:** a row that changed since gives `40001`.
+- **`RETURNING`** can name columns of the source, `old`, `new` and `merge_action()`. What it needs of the source is kept beside the row.
+
 ### Changes that read other tables
 
 `UPDATE .. FROM` and `DELETE .. USING` first run the whole join, with the changed table's key as one more column, and sort what comes out by that key (`pkg/run/matching.blood`). Then each row is changed once, for the first of its matches that works. If someone changed the row since, the conditions are checked again with the row as it is now and the same rows of the other tables, as Postgres does.
@@ -333,6 +346,9 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `WITH x AS (INSERT ..) SELECT .. FROM x LIMIT 1`, and a later row of `x` can't be stored | Gives rows until it meets that one, so a client that reads few at a time gets some before the error | All of `x` runs before its first row is read, so there's only the error |
 | `ON CONFLICT DO UPDATE` meets a row that another part of the statement has changed | `21000` | The same, also if it's a query in its own `SET` that had the other part run |
 | An `UPDATE` or `DELETE` waited for a row, which then no longer fits, and its transaction goes on | Keeps the row locked until the transaction ends | Doesn't lock it |
+| A `MERGE` gives rows other keys, or adds some that others give up | In the order of its join | Rows that are there first, in the order of their key, then new ones. So either may meet a key that's still in use (`23505`) where the other doesn't |
+| `MERGE .. ON` something that isn't a boolean | Takes it for one, whatever it holds | `42804` |
+| `MERGE INTO` a system table with only `DO NOTHING` | Works | `42501` |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
 
 | A column of a query in `WITH` that nobody reads, and that fails (`1 / 0`) | Isn't worked out if the query is read only once | The same, but only if it's read in the `FROM` right beside the `WITH`. Otherwise the query fails |
@@ -388,6 +404,7 @@ These get `0A000`:
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
 - **UUIDs, random numbers and the clock** (`KIND=chance scripts/sql-diff.sh`, `pkg/calls/chance_tests.blood`, `pkg/marrow/chance_tests.blood`): against stock, with `setseed` for the numbers. Six threads make UUIDs at once: none may come twice, and each thread's must go up. They must also go up when the clock goes back. Several clients ask by turns, a few rows at a time.
 - **`ON CONFLICT`** (`KIND=conflicts scripts/sql-diff.sh`, `pkg/marrow/upsert_tests.blood`, `apps/sql_diff/conflict_tests.blood`): chosen and random scripts against stock, with three clients. Six threads add the same few keys while others delete them and move them: nothing may be lost, and nobody may be told of a duplicate.
+- **`MERGE`** (`KIND=merge scripts/sql-diff.sh`, `pkg/marrow/merge_tests.blood`): chosen and random scripts against stock, also with three sessions that change, move and delete the same rows. Threads book amounts on the same few rows, which come and go, and the sum must be right. Tens of thousands of rows must fit in little memory, and values too big for it are refused.
 - **`FOR UPDATE` and its kin** (`KIND=locks scripts/sql-diff.sh`, `pkg/store/holding_tests.blood`, `pkg/marrow/queue_tests.blood`, `pkg/front/front_tests.blood`): chosen and random scripts of three sessions against stock. Random sessions hold, change and wait for rows against a model of who may go on. Six threads take jobs in five ways and move money by amounts they read before: each job is done once, and nothing is lost. Clients of the server are woken by everything that lets go.
 - **Queries in changes** (`KIND=changes scripts/sql-diff.sh`, `pkg/marrow/asking_tests.blood`, `apps/sql_diff/change_tests.blood`): chosen and random `UPDATE`, `DELETE` and `INSERT` with queries in every place, with one and three clients, against stock. Six threads take jobs from one queue, and each job may be taken only once. 3,000 rows that each ask something must change in the memory of one, and after a crash or a disk fault a commit is there whole or not at all.
 - **Foreign keys** (`KIND=foreign scripts/sql-diff.sh`, `pkg/marrow/foreign_tests.blood`): random tables that refer to each other and themselves with every action, changed by one or three clients, against stock. Then six threads change them at both isolation levels, some of it with `ON CONFLICT`, and no snapshot may ever show a row that refers to nothing, except to a repeatable read transaction that deleted the other row itself (it still sees rows that others have pointed elsewhere, as in Postgres). After a crash or a disk fault no cascade may be there by half.

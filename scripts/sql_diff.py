@@ -1133,6 +1133,10 @@ def allowed(statement, a, b, before, script):
         return "a cursor that goes back though nobody said that it must"
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
+    if b.startswith("err\t42804\targument of JOIN/ON") and without_with(statement).startswith("merge "):
+        return "stock takes the ON of a MERGE for a boolean, whatever it is"
+    if a.startswith("err\t42P01") and b.startswith("err\t42P01") and without_with(statement).startswith("merge "):
+        return "other words for a name that isn't there"
     if statement.startswith("drop ") and what_goes_along(a) == what_goes_along(b):
         return "what goes along in another order"
     if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5] and a.rstrip("\t").split("\t")[6:] == b.rstrip("\t").split("\t")[6:]:
