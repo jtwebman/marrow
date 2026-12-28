@@ -498,6 +498,8 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-1
 - do: `GROUP BY`, `HAVING`, `DISTINCT`, aggregates with `DISTINCT`, `FILTER` and `ORDER BY`, `ROLLUP`, `CUBE` and `GROUPING SETS`.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with more groups than fit in memory.
+- how: the rows go through `Sorter` by the grouping columns, which already goes to disk past its share of memory, and the reader sums up one group at a time as they come out. If a key gives that order, nothing is sorted. `DISTINCT` is the same without totals. Groups in memory by hash come after that, where measuring shows that they're faster.
+- order of work: 1. `GROUP BY` with columns, positions, output names and expressions, `HAVING`, and columns that a grouped primary key settles. 2. `SELECT DISTINCT` and `DISTINCT ON`. 3. `DISTINCT` and `ORDER BY` inside aggregates, `array_agg` and `string_agg`. 4. `ROLLUP`, `CUBE`, `GROUPING SETS`. Each with random comparisons.
 
 ### S6-3 Subqueries, `WITH` and set operations
 - status: todo
