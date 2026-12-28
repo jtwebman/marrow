@@ -108,6 +108,8 @@ CHOSEN = [
     # a table that someone drops, renames or changes meanwhile
     TWO + ["begin", "drop table g", "@2 begin", "@2 lock g", "commit", "@2 rollback"],
     TWO + ["begin", "alter table g rename to i", "alter table h rename to g", "@2 begin", "@2 lock g in share mode", "commit", "@3 update i set b = 0 where a = 1", "@3 update g set b = 0 where a = 1", "@2 commit"],
+    TWO + ["begin", "alter table g rename to i", "alter table h rename to g", "@2 begin", "@2 lock g in share mode", "@3 update i set b = 0 where a = 1", "commit", "@3 update i set b = 5 where a = 1", "@2 commit", "select * from i order by a"],
+    TWO + ["begin", "alter table g rename to i", "alter table h rename to g", "@2 begin", "@2 lock g in row exclusive mode", "@2 lock g in share mode", "commit", "@2 commit"],
     TWO + ["begin", "alter table g add column c int", "@2 begin", "@2 lock table g in share row exclusive mode", "commit", "@2 insert into g values (5, 5, 5)", "@2 commit", "select * from g order by a"],
     # new rows that refer to a table only share it
     TWO + ["create table f (x int references g)", "begin", "lock g in share row exclusive mode", "@2 insert into f values (1)", "commit", "begin", "lock g in exclusive mode", "@2 insert into f values (2)", "commit", "begin", "lock f in share mode", "@2 delete from g where a = 2", "@3 delete from g where a = 7", "commit", "select * from f order by x"],
