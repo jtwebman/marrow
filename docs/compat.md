@@ -67,7 +67,7 @@ The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest
 - **F** functions that do something while a query runs, such as `set_config` and `pg_sleep`
 - **`DO`** a block of PL/pgSQL, with which EF Core makes its own table on every run. That isn't planned.
 
-Until then a step fails with an error that names what's missing, with two exceptions. Without foreign keys nothing refuses a delete or passes it on, so the children stay. And PDO's `getColumnMeta` hides the error and leaves out the names of the table and the type.
+Until then a step fails with an error that names what's missing, with two exceptions. Without foreign keys nothing refuses a delete or passes it on, so the children stay. And PDO's `getColumnMeta` hides the error and leaves out the table's name, and the type's if it's one that PDO doesn't know.
 
 `prisma migrate dev` makes a second database to try migrations in, and a Marrow server has only one.
 
