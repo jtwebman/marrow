@@ -261,7 +261,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `GROUP BY` or `DISTINCT` where equal values look different, such as `1.0` and `1.00` | Shows any of them | So do we, but it may be another |
 | A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
-| A row waited for someone who changed its `b`, and the condition is `b IN (SELECT ..)` or a correlated `EXISTS` | May look for the new `b` only among the rows that matched the old one, depending on its plan, and leave the row out | Looks at all rows of the query |
+| A row waited for someone who changed its `b`, and the condition is `b IN (SELECT ..)`, `NOT IN` or a correlated `EXISTS` | May look for the new `b` only among the rows that matched the old one, depending on its plan. So it can leave a row out, or with `NOT` change one that no longer fits | Looks at all rows of the query |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
 
 | A column of a query in `WITH` that nobody reads, and that fails (`1 / 0`) | Isn't worked out if the query is read only once | The same, but only if it's read in the `FROM` right beside the `WITH`. Otherwise the query fails |

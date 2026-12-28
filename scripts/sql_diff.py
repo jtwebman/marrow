@@ -792,6 +792,21 @@ def outermost(statement):
         statement = shorter
 
 
+def without_with(statement):
+    """The statement after its WITH."""
+    if not statement.startswith("with "):
+        return statement
+    deep, quoted = 0, False
+    for m in re.finditer(r"['()]|\b(?:select|insert|update|delete|values)\b", statement):
+        if m[0] == "'":
+            quoted = not quoted
+        elif not quoted and m[0] in "()":
+            deep += 1 if m[0] == "(" else -1
+        elif not quoted and deep == 0:
+            return statement[m.start():]
+    return statement
+
+
 def alike(statement, a, b):
     """Whether two answers say the same, as far as a statement settles it."""
     if "\t@" in a or "\t@" in b:
@@ -806,12 +821,14 @@ def alike(statement, a, b):
         return True
     # Of several rows that can't be stored, each may meet another one first.
     x, y = a.split("\t"), b.split("\t")
+    statement = without_with(statement)
     several = statement.startswith("update") or statement.startswith("insert") and " select " in statement
     return several and x[0] == y[0] == "err" and x[1:3] == y[1:3]
 
 
 def goes_by_order(statement, a, b):
     """Changing keys row by row works out or not depending on which row comes first, and so does which mistake is met."""
+    statement = without_with(statement)
     if not (statement.startswith("update") or statement.startswith("insert") and " select " in statement):
         return False
     codes = {x.split("\t")[1] for x in (a, b) if x.startswith("err")}
@@ -917,7 +934,7 @@ def who_waits(before, script):
 
 def someone_is_halfway(before, script):
     """Whether another session's UPDATE or DELETE waits. Which rows it has changed by then goes by the order it met them in."""
-    return any(re.match("update|delete", x) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
+    return any(re.match("update|delete", without_with(x)) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
 
 
 def keeps_its_snapshot(script, who=None):
@@ -940,7 +957,8 @@ def for_those_who_waited(a, b, before, script):
             continue
         if goes_by_order(statement, x, y):
             reasons.add("goes by the order of rows")
-        elif re.match("update|delete", statement) and re.search(r"\b(in|any|exists) \(select", statement) and x.startswith("ok") and y.startswith("ok") and changed_rows(x) < changed_rows(y):
+        elif re.match("update|delete", without_with(statement)) and x.startswith("ok") and y.startswith("ok") and (
+                changed_rows(x) < changed_rows(y) and re.search(r"\b(in|any|exists) \(select", statement) or changed_rows(x) > changed_rows(y) and re.search(r"\b(not in|all|not exists) \(select", statement)):
             reasons.add("a row that changed meanwhile is looked for among all rows of a query")
         elif " on conflict" in statement and x.startswith("err\t23505") and y == "waits":
             reasons.add("after a wait, the keys that ON CONFLICT is about are asked for first")
@@ -969,6 +987,10 @@ def allowed(statement, a, b, before, script):
     # Two that change many rows of a table meet in the order in which each goes through them.
     if b.startswith("err\t40P01") and a.startswith("ok") and re.match(r"update|delete", statement) and " = " not in statement.partition(" where ")[2] and re.search(r"(?m)^@\d (update|delete)[^\n]*(<|>|[a-z] *$)", script):
         return "rows are taken in another order"
+    if a.startswith("err\t40P01") and b.startswith("ok") and re.match(r"update .* from |delete .* using ", without_with(statement)) and someone_is_halfway(before, script):
+        return "rows are taken in another order"
+    if a.startswith("err\t23") and b == "waits" and without_with(statement).startswith("update") and "(select " in statement:
+        return "goes by the order of rows"
     if a == "waits" and statement.startswith("select"):
         return "queries don't wait for TRUNCATE"
     if a.startswith("err") and b.startswith("err") and a.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
