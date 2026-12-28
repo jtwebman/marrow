@@ -43,6 +43,10 @@ VALUES = {
     "bpchar": ["b  ", "b", ""],
     "timestamp": [dt.datetime(2000, 1, 1), dt.datetime(1969, 12, 31, 23, 59, 59, 999999), dt.datetime(9999, 12, 31)],
     "timestamptz": [dt.datetime(2026, 12, 27, 9, 30, tzinfo=UTC), dt.datetime(1, 1, 2, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))],
+    "date": [dt.date(2026, 12, 27), dt.date(1, 1, 1), dt.date(9999, 12, 31)],
+    "time": [dt.time(0, 0), dt.time(23, 59, 59, 999999)],
+    "interval": [dt.timedelta(0), dt.timedelta(days=-3, seconds=7200, microseconds=5), dt.timedelta(days=400)],
+    "bytea": [b"", b"\x00\xff\\'", bytes(range(256)) * 300],
     "uuid": [uuid.UUID(int=0), uuid.UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")],
     "real": [0.0, 1.5, 0.1, -3.4e38, float("inf")],
     "oid": [0, 4294967295, 16777217],
@@ -55,6 +59,9 @@ VALUES = {
     "timestamptz[]": [[dt.datetime(2026, 12, 27, 9, 30, tzinfo=UTC), None]],
     "bool[]": [[True, None, False]],
     "float8[]": [[0.5, -1e300]],
+    "date[]": [[dt.date(2026, 12, 27), None]],
+    "interval[]": [[dt.timedelta(days=1), dt.timedelta(hours=-1)]],
+    "bytea[]": [[b"a\x00", None, b""]],
 }
 
 with psycopg.connect(where, autocommit=True) as conn:
@@ -68,14 +75,30 @@ with psycopg.connect(where, autocommit=True) as conn:
         for i in range(max(map(len, VALUES.values())) + 1):
             row = [v[i] if i < len(v) else None for v in VALUES.values()]
             got = conn.execute("insert into every values (%s) returning *" % ", ".join([mark] * (len(row) + 1)), [i + 100 * binary] + row, binary=binary).fetchone()
-            print([x if not isinstance(x, str) or len(x) < 100 else len(x) for x in got])
+            print([x if not isinstance(x, (str, bytes)) or len(x) < 100 else len(x) for x in got])
         cur = conn.execute("select * from every order by id", binary=binary)
         print([(c.name, c.type_code, c.internal_size, c.precision, c.scale) for c in cur.description])
         for row in cur:
-            print([type(x).__name__ if x != x or isinstance(x, str) and len(x) > 99 else x for x in row])
+            print([type(x).__name__ if x != x or isinstance(x, (str, bytes)) and len(x) > 99 else x for x in row])
     for kind, name in zip(VALUES, names):
         for v in VALUES[kind]:
-            print(kind, conn.execute(sql.SQL("select count(*), min(id) from every where {} = %s").format(sql.Identifier(name)), [v]).fetchone())
+            # A list of small numbers goes as `int2[]`, which has no `=` with `int4[]`.
+            mark = sql.SQL("%s::" + kind if kind.endswith("[]") else "%s")
+            print(kind, conn.execute(sql.SQL("select count(*), min(id) from every where {} = {}").format(sql.Identifier(name), mark), [v]).fetchone())
+
+    step("dates")
+    conn.execute("create table visits (id int primary key, day date not null default current_date, at timestamptz not null default now(), took interval)")
+    for i in range(1, 8):
+        conn.execute("insert into visits values (%s, %s, %s, %s)", [i, dt.date(2026, 1, 28) + dt.timedelta(days=i), dt.datetime(2026, 1, 28, 22, tzinfo=UTC) + dt.timedelta(hours=25 * i), dt.timedelta(minutes=17 * i)])
+    show = lambda q, *a: print(conn.execute(q, a).fetchall())
+    show("select id from visits where day >= %s and day < %s order by id", dt.date(2026, 1, 30), dt.date(2026, 2, 2))
+    show("select id from visits where at > %s - interval '2 days' order by id", dt.datetime(2026, 2, 4, tzinfo=UTC))
+    show("select id from visits where at > %s + %s order by id", dt.datetime(2026, 2, 1, tzinfo=UTC), dt.timedelta(days=1))
+    show("select count(*), sum(took), avg(took), max(day) - min(day), max(at) from visits where date_trunc('month', at) = '2026-02-01Z'")
+    show("select extract(dow from day), day + 1, day - %s, took * 2 from visits where id = 3", dt.date(2026, 1, 1))
+    show("insert into visits (id) values (9) returning day = current_date, at = now(), took")
+    show("select id from visits where day = any (%s) order by id", [dt.date(2026, 1, 30), dt.date(2026, 2, 1)])
+    conn.execute("drop table visits")
 
     step("lists")
     conn.execute("create table posts (id int primary key, tags text[] not null default '{}', scores int[])")

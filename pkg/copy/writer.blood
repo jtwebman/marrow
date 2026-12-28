@@ -48,7 +48,7 @@ pub fn Writer.push_end(mut w: Writer, mut out: std.bytes.Bytes) -> bool {
 
 priv fn push_signature(mut out: std.bytes.Bytes) { out.push_bytes(b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0") }
 
-/// `push_row` writes no more than this.
+/// `push_row` takes no more memory than this, for what it writes and on the way.
 pub fn Writer.room_for(w: Writer, row: [types.Value]) -> u64 {
     let sum: u64 = 32 + (if w.o.format is .Json { 0 } else { row.len() * (3 + w.o.null.len()) })
     for i in 0..row.len() {
@@ -56,10 +56,10 @@ pub fn Writer.room_for(w: Writer, row: [types.Value]) -> u64 {
         match row[i] {
             .Text(s) | .Bpchar(s) | .Name(s) => sum += 4 + s.len() + w.escapes_in(s)
             .Null => sum += 4
-            v => sum += 16 + 2 * v.text_room()
+            v => sum += 16 + (if w.o.format is .Json { 4 } else { 2 }) * v.text_room()
         }
     }
-    sum
+    sum + types.widest(row)
 }
 
 /// How many bytes escaping can add.
@@ -70,6 +70,9 @@ priv fn Writer.escapes_in(w: Writer, text: [u8]) -> u64 {
     for c in text { if c < 32 { sum += control } else if c == '\\' || c == '"' || c == w.o.delimiter || c == w.o.quote || c == w.o.escape { sum += 1 } }
     sum
 }
+
+/// How long a text may be whose memory is used again.
+priv const KEPT: u64 = 4096
 
 pub fn Writer.push_row(mut w: Writer, mut out: std.bytes.Bytes, row: [types.Value], env: types.Env) {
     match w.o.format {
@@ -88,9 +91,10 @@ pub fn Writer.push_row(mut w: Writer, mut out: std.bytes.Bytes, row: [types.Valu
                 }
                 let text = std.mem.take(mut w.text)
                 text.clear()
+                std.text.reserve(mut text, row[i].width())
                 row[i].push_text(mut text, env)
                 w.push_field(mut out, text, i)
-                w.text = text
+                if text.len() <= KEPT { w.text = text }
             }
             out.push_byte('\n')
         }
@@ -117,6 +121,7 @@ priv fn Writer.push_binary(w: Writer, mut out: std.bytes.Bytes, row: [types.Valu
             continue
         }
         bytes.clear()
+        bytes.reserve(v.width())
         v.push_binary(mut bytes)
         out.push_u32_be(bytes.len().to_u32())
         out.push_bytes(bytes)
@@ -185,24 +190,47 @@ priv fn Writer.push_json(mut w: Writer, mut out: std.bytes.Bytes, row: [types.Va
         if i > 0 { out.push_byte(',') }
         push_json_text(mut out, std.bytes.of_str(w.names[i]))
         out.push_byte(':')
-        let v = row[i]
-        match v {
-            .Null => out.push_str("null")
-            .Bool(x) => out.push_str(if x { "true" } else { "false" })
-            .Text(s) | .Bpchar(s) | .Name(s) => push_json_text(mut out, s)
-            _ => {
-                w.text.clear()
-                v.push_text(mut w.text, env)
-                match v {
-                    .Int2(_) | .Int4(_) | .Int8(_) => out.push_str(w.text)
-                    .Float8(_) | .Float4(_) | .Numeric(_) => if w.text.contains("N") || w.text.contains("I") { push_json_text(mut out, std.bytes.of_str(w.text)) } else { out.push_str(w.text) }
-                    .Timestamp(_) | .Timestamptz(_) => push_json_time(mut out, std.bytes.of_str(w.text), v is .Timestamptz(_))
-                    _ => push_json_text(mut out, std.bytes.of_str(w.text))
-                }
+        w.push_json_value(mut out, row[i], env)
+    }
+    out.push_str("}\n")
+}
+
+priv fn Writer.push_json_value(mut w: Writer, mut out: std.bytes.Bytes, v: types.Value, env: types.Env) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(x) => out.push_str(if x { "true" } else { "false" })
+        .Array(a) => w.push_json_array(mut out, a, env)
+        _ => {
+            if w.text.len() > KEPT { w.text = "" }
+            w.text.clear()
+            std.text.reserve(mut w.text, v.width())
+            v.push_text(mut w.text, env)
+            match v {
+                .Int2(_) | .Int4(_) | .Int8(_) => out.push_str(w.text)
+                .Float8(_) | .Float4(_) | .Numeric(_) => if w.text.contains("N") || w.text.contains("I") { push_json_text(mut out, w.text) } else { out.push_str(w.text) }
+                .Timestamp(_) | .Timestamptz(_) => push_json_time(mut out, w.text, v is .Timestamptz(_))
+                _ => push_json_text(mut out, w.text)
             }
         }
     }
-    out.push_str("}\n")
+}
+
+/// An array in each other for every dimension. Where the subscripts start is lost.
+priv fn Writer.push_json_array(mut w: Writer, mut out: std.bytes.Bytes, a: types.Array, env: types.Env) {
+    // How many elements are in one bracket, for each dimension.
+    let widths: Vec<u64> = []
+    let width: u64 = 1
+    for k in 0..a.dim_count() {
+        width = width * a.dim(a.dim_count() - 1 - k).len.to_u64()
+        widths.push(width)
+    }
+    if a.is_empty() { out.push_str("[]") }
+    for i in 0..a.len() {
+        if i > 0 { out.push_byte(',') }
+        for x in widths { if i % x == 0 { out.push_byte('[') } }
+        w.push_json_value(mut out, a.get(i), env)
+        for x in widths { if (i + 1) % x == 0 { out.push_byte(']') } }
+    }
 }
 
 /// `2026-01-02 03:04:05+00` as `"2026-01-02T03:04:05+00:00"`.

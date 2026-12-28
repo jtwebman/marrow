@@ -15,7 +15,10 @@ struct Sending {
     piece: std.bytes.Bytes
     sent: u64
     paid: u64
+    /// The text of a long value that isn't text itself, or its binary form, and the memory for that.
     scratch: str
+    bytes: Vec<u8>
+    lent: u64
     /// How the step that gave these rows ended. That's for when they're gone.
     after: session.Step
 }
@@ -36,7 +39,7 @@ fn binary_of(formats: [i16]) -> Vec<bool> fails { wire.Error } {
 }
 
 fn Sending.new(move batch: run.Batch, move binary: Vec<bool>, move env: types.Env, move after: session.Step) -> Sending {
-    Sending { batch, binary, env, row: 0, column: .None, from: 0, piece: std.bytes.Bytes.new(), sent: 0, paid: 0, scratch: "", after }
+    Sending { batch, binary, env, row: 0, column: .None, from: 0, piece: std.bytes.Bytes.new(), sent: 0, paid: 0, scratch: "", bytes: [], lent: 0, after }
 }
 
 /// Whether the client has only a part of a row, so that nothing else can be told now.
@@ -45,6 +48,14 @@ fn Sending.is_within(x: Sending) -> bool { x.column.is_some() || x.sent < x.piec
 fn Sending.close(mut x: Sending, s: store.Store) {
     x.batch.clear(s)
     x.drop_piece(s)
+    x.drop_long(s)
+}
+
+priv fn Sending.drop_long(mut x: Sending, s: store.Store) {
+    if x.lent == 0 { return }
+    x.scratch = ""
+    x.bytes = []
+    s.give_memory(std.mem.replace(mut x.lent, 0))
 }
 
 priv fn Sending.drop_piece(mut x: Sending, s: store.Store) {
@@ -68,7 +79,7 @@ fn Sending.push(mut x: Sending, s: store.Store, mut writer: Vec<copy.Writer>, mu
         match x.column {
             .None => {
                 if x.row == x.batch.rows { return true }
-                if writer.is_empty() { x.begin_row(mut out)? } else { x.write_copied(s, mut writer[0])? }
+                if writer.is_empty() { x.begin_row(s, mut out)? } else { x.write_copied(s, mut writer[0])? }
             }
             .Some(k) => if k == x.batch.width { x.end_row(s) } else { x.push_value(k, mut out) }
         }
@@ -77,11 +88,18 @@ fn Sending.push(mut x: Sending, s: store.Store, mut writer: Vec<copy.Writer>, mu
 
 priv fn Sending.end_row(mut x: Sending, s: store.Store) {
     x.batch.drop_row(s, x.row)
+    x.drop_long(s)
     x.row += 1
     x.column = .None
 }
 
-priv fn Sending.begin_row(mut x: Sending, mut out: std.bytes.Bytes) fails { wire.Error } {
+priv fn Sending.begin_row(mut x: Sending, s: store.Store, mut out: std.bytes.Bytes) fails { wire.Error } {
+    // They're written once to know how long the row is, and again when it's their turn.
+    let most = 2 * types.widest(x.batch.row(x.row))
+    if most > LONG {
+        if !s.take_memory(most, s.need_for(most)) { fail wire_error(expr.out_of_memory()) }
+        x.lent = most
+    }
     let bytes = row_size(x.batch.row(x.row), x.binary, x.env, mut x.scratch)
     wire.begin_long_row(mut out, bytes, x.batch.width)?
     x.column = .Some(0)
@@ -91,20 +109,41 @@ priv fn Sending.begin_row(mut x: Sending, mut out: std.bytes.Bytes) fails { wire
 priv fn Sending.push_value(mut x: Sending, k: u64, mut out: std.bytes.Bytes) {
     let row = x.batch.row(x.row)
     match row[k] {
-        .Text(t) | .Bpchar(t) | .Name(t) => {
-            if x.from == 0 { out.push_u32_be(t.len().to_u32()) }
-            let end = std.num.min(t.len(), x.from + server.CHUNK)
-            let all: [u8] = t
-            out.push_bytes(all[x.from..end])
-            if end < t.len() {
-                x.from = end
-                return
+        .Text(t) | .Bpchar(t) | .Name(t) => if !push_piece(mut out, t, mut x.from) { return }
+        v => if x.lent == 0 || v.width() <= server.CHUNK { push_value(mut out, v, is_binary(x.binary, k), x.env, mut x.scratch) } else {
+            let is_sent = false
+            if is_binary(x.binary, k) {
+                if x.from == 0 {
+                    x.bytes = Vec.with_capacity(v.width())
+                    v.push_binary(mut x.bytes)
+                }
+                is_sent = push_piece(mut out, x.bytes, mut x.from)
+            } else {
+                if x.from == 0 { write_text(mut x.scratch, v, x.env) }
+                is_sent = push_piece(mut out, x.scratch, mut x.from)
             }
+            if !is_sent { return }
         }
-        _ => push_value(mut out, row[k], is_binary(x.binary, k), x.env, mut x.scratch)
     }
     x.from = 0
     x.column = .Some(k + 1)
+}
+
+/// Writes a chunk of a value, after its length if it's the first. True if it's the last.
+priv fn push_piece(mut out: std.bytes.Bytes, all: [u8], mut from: u64) -> bool {
+    if from == 0 { out.push_u32_be(all.len().to_u32()) }
+    let end = std.num.min(all.len(), from + server.CHUNK)
+    out.push_bytes(all[from..end])
+    from = end
+    end == all.len()
+}
+
+/// `out` moves when it grows, so it gets all it needs at once.
+priv fn write_text(mut out: str, v: types.Value, env: types.Env) {
+    out.clear()
+    let room = v.width()
+    if room > 0 { std.text.reserve(mut out, room) }
+    v.push_text(mut out, env)
 }
 
 /// A row of a COPY has to be written before anyone knows how long it is.
@@ -134,11 +173,11 @@ fn row_size(row: [types.Value], binary: [bool], env: types.Env, mut scratch: str
             .Text(t) | .Bpchar(t) | .Name(t) => t.len()
             v => if is_binary(binary, k) {
                 bytes.clear()
+                bytes.reserve(v.width())
                 v.push_binary(mut bytes)
                 bytes.len()
             } else {
-                scratch.clear()
-                v.push_text(mut scratch, env)
+                write_text(mut scratch, v, env)
                 scratch.len()
             }
         }
@@ -155,14 +194,13 @@ fn push_value(mut out: std.bytes.Bytes, v: types.Value, binary: bool, env: types
         return
     }
     if binary {
-        let bytes: Vec<u8> = []
+        let bytes: Vec<u8> = Vec.with_capacity(v.width())
         v.push_binary(mut bytes)
         out.push_u32_be(bytes.len().to_u32())
         out.push_bytes(bytes)
         return
     }
-    scratch.clear()
-    v.push_text(mut scratch, env)
+    write_text(mut scratch, v, env)
     out.push_u32_be(scratch.len().to_u32())
     out.push_str(scratch)
 }
