@@ -164,6 +164,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |
 | A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | Skips the row, if it uses the index | The same, but it may choose another index |
+| `b = 100 and c = (select ..)` with an index on `(b, c)`: no row has that `b`, and the inner query fails | Fails (`21000`) if it uses the index, and gives no rows if it reads the table | Uses the index, so it fails |
 | A partial index's condition has several parts, and one fails for a new row that another part rules out | Fails, if the failing part was written first | Works out the cheapest part first, so the row may go in |
 | Conditions contradict each other, as in `a * 2 = 0 and a * 2 = 29`, and working them out fails for some row | May notice, and read no rows | Reads them, and fails with `22003` |
 | Several rows can't be stored | Complains about the first in its order | Complains about the first in ours |

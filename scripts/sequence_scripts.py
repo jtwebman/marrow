@@ -134,7 +134,7 @@ def question(r):
     if k < 0.45:
         # A query is asked before the rows are sorted, and `currval` tells whether they had to be.
         n = r.choice([number, number, lambda r: "(select nextval('%s'))" % r.choice("sq")])
-        return "select %s from %s order by k, a, b limit %d" % (", ".join(["k", n(r), n(r)][: r.randint(1, 3)]), t, r.randint(1, 4))
+        return "select %s from %s order by k, a, b limit %d%s" % (", ".join(["k", n(r), n(r)][: r.randint(1, 3)]), t, r.randint(1, 4), r.choice(["", "", " offset 1", " offset 3"]))
     if k < 0.55:
         return "select setval('%s', %s%s)" % (r.choice("sq"), r.randint(-10, 70), r.choice(["", ", false", ", true"]))
     if k < 0.65:
