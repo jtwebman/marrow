@@ -22,7 +22,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - deps: S0-E, S2-8d, S4-1g, S4-1h, S6-1, S6-8c, S6-10, S6-10a, S6-10b
 - note: the user's call (2026-12-27): a first release that people can install and try in development. A pre-release, because the file format still changes.
 - scope (2026-12-27): S2-8c (small files), S4-1f (memory of computed values), S6-4 (indexes) and S4-3i (regular expressions) go into 0.0.2, so that people can start trying it. The release notes say what that means for them.
-- do: programs for Windows (x86-64), Macs (ARM) and Linux (x86-64), built and tested by GitHub from the public source, with checksums. `curl .. | sh` for Macs and Linux, `irm .. | iex` for Windows, without administrator rights. The README says how to start, what works, what doesn't, and how to report a problem.
+- do: programs for Windows (x86-64), Macs (ARM) and Linux (x86-64), built and tested on our own machines (the user's call, 2026-12-27: nothing runs on GitHub for now), with checksums. `curl .. | sh` for Macs and Linux, `irm .. | iex` for Windows, without administrator rights. The README says how to start, what works, what doesn't, and how to report a problem.
 - done when: the full set passes on all three machines, both installers are tried on a clean system, and `psql` works against what they install.
 
 ### S4-1h A rollback that can't go on
