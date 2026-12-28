@@ -584,6 +584,7 @@ Before step 5, because everything should work before we test connections and spe
 - landed 2026-12-28: `unnest` (also of several arrays), `generate_series`, `generate_subscripts`, `string_to_table`, `json(b)_array_elements(_text)`, `json(b)_each(_text)` and `json(b)_object_keys`, in `FROM` with `WITH ORDINALITY` and `ROWS FROM`, and among the outputs. `VARIADIC` in calls. How it works: `docs/queries.md`. `scripts/sql-diff.sh SEED COUNT rows` asks random ones.
 - memory: a 2.1 MB array of a table's row takes 4.2 MB to take apart, in `FROM` and among the outputs. That's what reading it alone takes (it was 12.6 and 8.4 MB). For one that's too long there's `53200` before it's taken.
 - left: the tools in `docs/compat.md` that wait for 3b weren't run again. Column definitions and `json_each` among the outputs are S6-3g and S6-3h, joins that hand on long values S6-3i.
+- left: renew the saved answers with `scripts/sql-diff.sh 2 80 save` once Blood's `MemFs` is fixed. Each close goes through every handle that was ever opened, so with the newest scripts `answers don't depend on how little memory there is` runs out of time on seed 6 (a cube of 12 columns, sorted with 3,000 bytes of memory). Until then they're without the newest scripts, which `scripts/sql-diff.sh` does compare.
 - to know: the saved answers are from `scripts/sql-diff.sh 2 80 save`. Seed 1 differs in one statement: in the whole run, stock misses a deadlock (`create index` against a waiting `delete`) that it finds when the script runs alone. Its `deadlock_timeout` is 1 ms there, so that isn't why; the cause isn't known.
 - to know: a new one needs a line in `ROW_SOURCES`, and `regexp_matches` and `regexp_split_to_table` come with S4-3i.
 - deps: S6-1, S4-3g
@@ -827,7 +828,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-18b Databases in memory
 - status: todo
 - deps: S4-1f
-- note: the user's idea (2026-12-27), see `plan.md`. `std.sys.MemFs` won't do: it copies the whole file on every write.
+- note: the user's idea (2026-12-27), see `plan.md`. `std.sys.MemFs` won't do as it is: each close goes through every handle that was ever opened.
 - do: a layer for `std.sys.Fs` that keeps files as blocks in memory and counts them in the budget. `:memory:` for the library, the shell and `marrow serve`; each `open` gets its own. The docs explain how a Blood program puts in storage of its own.
 - done when: the library's and server's tests also run on it, a full one gives `53100` or `53200` and goes on, and closing it gives all of its memory back.
 
