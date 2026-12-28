@@ -88,8 +88,32 @@ def index(r, table, columns):
     return out + r.choice(["", "", " where " + r.choice(CHECKS.get(of, ["%s is not null"])).replace("%%", "%").replace("%s", quoted(c))])
 
 
+ENUM_LABELS = ["", "x", "it's", "back\\slash", "NULL", "é漢😀", '"q"', "-- no", ", ", "{}"]
 WHOLE = ["int", "int8", "int2"]
 WORKED_OUT = {"int": ["%s + 1", "coalesce(%s, 0) %% 7"], "text": ["upper(%s)", "%s || '-- x'"], "int8": ["%s / 2"], "date": ["%s + 1"], "bool": ["not %s"], "numeric": ["%s"]}
+
+
+def own_types(r, schemas):
+    """Statements that make a few enums. Tables can have them from then on, and arrays of them."""
+    for kinds in (VALUES, DEFAULTS, CHECKS, FORMS, WORKED_OUT):
+        for of in [x for x in kinds if '"Mood ' in x]:
+            del kinds[of]
+    out = []
+    for i in range(r.choice([0, 0, 1, 2])):
+        name = quoted(r.choice(schemas)) + "." + quoted("Mood %d" % i)
+        labels = r.sample(ENUM_LABELS, r.randint(2, len(ENUM_LABELS)))
+        out.append("create type %s as enum (%s)" % (name, ", ".join(map(literal, labels))))
+        if r.random() < 0.3:
+            out.append("comment on type %s is %s" % (name, literal(r.choice(TEXTS[1:]))))
+        value = lambda r, labels=labels: literal(r.choice(labels))
+        one, two = literal(labels[0]), literal(labels[1])
+        many = lambda r, labels=labels, name=name: r.choice(["array[%s, null]::%s[]" % (literal(r.choice(labels)), name), "array[]::%s[]" % name])
+        VALUES.update({name: value, name + "[]": many})
+        DEFAULTS.update({name: ["%s::%s" % (one, name), "(enum_range(null::%s))[2]" % name, "enum_last(null::%s)" % name], name + "[]": ["enum_range(null::%s)" % name, "array[%s::%s]" % (two, name)]})
+        CHECKS.update({name: ["%s <> " + one + " or true", "%s in (" + one + ", " + two + ") or %s::" + name.replace("%", "%%") + " > " + two + " or true", "%s::text <> 'x'"], name + "[]": ["%s <> array[" + one + "]::" + name + "[]"]})
+        FORMS[name] = ["(%s = " + one + "::" + name + ")", "(%s > " + two + ")"]
+        WORKED_OUT[name] = ["coalesce(%s, " + two + ")", "case when %s = " + one + " then " + two + "::" + name + " end"]
+    return out
 
 
 def sequence_options(r):
@@ -155,7 +179,7 @@ def alterations(r, tables):
 def database(r):
     out = ["set timezone = '%s'" % r.choice(ZONES), "set datestyle = '%s'" % r.choice(ORDERS)]
     schemas = ["public"] + r.sample(["s", "Other one", "ünï"], r.choice([0, 0, 1, 2]))
-    out += ["create schema " + quoted(s) for s in schemas[1:]]
+    out += ["create schema " + quoted(s) for s in schemas[1:]] + own_types(r, schemas)
     made = sequences(r, schemas)
     out += [s for _, s in made]
     tables = {(r.choice(schemas), r.choice(NAMES + ["t"])) for _ in range(r.choice([1, 2, 3]))}
@@ -233,6 +257,8 @@ LOOKS = [
        from pg_sequence s join pg_class c on c.oid = s.seqrelid join pg_namespace n on n.oid = c.relnamespace order by 1, 2""",
     """select n.nspname, c.relname, a.attname, d.description from pg_description d join pg_class c on c.oid = d.objoid join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum = d.objsubid
        where d.classoid = 'pg_class'::regclass and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
+    """select n.nspname, t.typname, (select array_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid), obj_description(t.oid, 'pg_type')
+       from pg_type t join pg_namespace n on n.oid = t.typnamespace where t.typtype = 'e' order by 1, 2""",
 ]
 
 

@@ -29,6 +29,7 @@ import regex_scripts
 import sequence_scripts
 import advice_scripts
 import chance_scripts
+import enum_scripts
 import system_scripts
 import types_diff
 from types_diff import read, write
@@ -618,6 +619,7 @@ KINDS = {
     "alter": (alter_scripts, 3),
     "advice": (advice_scripts, 1),
     "chance": (chance_scripts, 1),
+    "enums": (enum_scripts, 2),
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
 }
@@ -671,6 +673,8 @@ def ask(scripts):
     names = {}
 
     def type_name(oid, mod):
+        if oid >= 16384:
+            return "own"
         if (oid, mod) not in names:
             names[oid, mod] = other.execute("select format_type(%s, %s)", (oid, mod)).fetchone()[0]
         return names[oid, mod]
@@ -996,6 +1000,16 @@ def allowed(statement, a, b, before, script):
         return "stock looks before it waits for a DROP"
     if a.startswith("err\t0A000\tcould not implement GROUP BY") and b.startswith("ok"):
         return "groups of a type without an order"
+    if a.startswith("err\t42601\timproper") and b.startswith("err\t42601\timproper"):
+        return "other words for a name with too many parts"
+    if a.startswith("err\t42804\tcollations are not supported by type public.") and a.replace("public.", "") == b:
+        return "a type's name with its schema"
+    if re.match(r"insert into \w+ values \(.*::text::[kl]\b", statement) and a.startswith("err\t23") and b.startswith("err\t22P02\tinvalid input value for enum"):
+        return "the first of two mistakes"
+    if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t(UPDATE|DELETE|SELECT) 0(\t[^|]*)?$", b) and "::text::" in statement:
+        return "a value that no row asked for"
+    if "referenced type was concurrently dropped" in a and "err\t42704" in b:
+        return "a type that's gone by then"
     if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):
         return "a column that isn't there yet"
     # Or someone else goes on in stock, and here still waits.
