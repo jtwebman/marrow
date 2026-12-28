@@ -31,12 +31,14 @@ pub struct Txn {
     priv whole: Vec<u32>
     /// What it was after when somebody who holds the row was in the way.
     priv wish: Option<RowWish>
+    /// What it says and listens to once it's committed, if anything.
+    speech: Vec<Speech>
 }
 
 /// Whether it holds a table, or anything else that `Store.lock` gives.
 pub fn Txn.holds_any(t: Txn) -> bool { !t.locks.is_empty() }
 
-pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, step: 0, waits: false, cleans: false, drops_trees: false, changes_tables: false, blocks: [], locks: [], sought: .None, session: 0, asked: .None, advice: [], held: [], keeps: [], whole: [], wish: .None } }
+pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, step: 0, waits: false, cleans: false, drops_trees: false, changes_tables: false, blocks: [], locks: [], sought: .None, session: 0, asked: .None, advice: [], held: [], keeps: [], whole: [], wish: .None, speech: [] } }
 
 /// Lets whoever asks for this tell its own changes from those that the transaction made before: a row that it changed
 /// says `step` from now on. The first step is free, and later ones cost each row four bytes. False if there were too many.
@@ -394,13 +396,19 @@ pub fn Store.commit(s: Store, mut w: Worker, mut t: Txn) -> Option<u64> fails { 
     defer { if logs { s.done() } }
     s.stop_waiting(mut t)
     let was = std.mem.replace(mut t, Txn.new())
+    let speech = std.mem.take(mut was.speech)
+    let ticket = if speech.is_empty() { 0 } else { s.take_ticket() }
     if !logs {
         if was.id != 0 { s.txns.set(was.id, .None) }
         if was.changes_tables { s.changed_tables(0) }
         s.locks.let_go(was.locks, was.id, 0)
         s.give_back_advice(was.advice, Bearer { session: was.session, txn: was.id }, 0)
         s.keeps.let_go(all_held(was), was.id)
-        return .None
+        let .Ok(p) = try speech.pop() else { return .None }
+        // It may have seen commits that aren't safe yet.
+        let end = s.log_end().saturating_sub(1)
+        s.post(ticket, end, p)
+        return .Some(end)
     }
     let end = s.record(.Commit { txn: was.id, cleans: was.cleans }, mut w.draft.record)
     s.txns.add_ended(Ended { txn: was.id, end, committed: true, last: was.last, cleans: was.cleans, drops_trees: was.drops_trees, blocks: was.blocks, held: all_held(was) })
@@ -408,6 +416,7 @@ pub fn Store.commit(s: Store, mut w: Worker, mut t: Txn) -> Option<u64> fails { 
     // Only now, so that whoever drops a tree next is cleaned up after later than this.
     s.locks.let_go(was.locks, was.id, end + 1)
     s.give_back_advice(was.advice, Bearer { session: was.session, txn: was.id }, end + 1)
+    if (try speech.pop()) is .Ok(p) { s.post(ticket, end, p) }
     .Some(end)
 }
 
@@ -428,14 +437,15 @@ pub fn Store.undo_to(s: Store, mut w: Worker, mut t: Txn, to: Option<row.Past>) 
 
 /// Where a transaction is, for a savepoint.
 @derive(Copy)
-pub struct Mark { last: Option<row.Past>, advice: u64, held: u64 }
+pub struct Mark { last: Option<row.Past>, advice: u64, held: u64, said: (u64, u64) }
 
-pub fn Txn.mark(t: Txn) -> Mark { Mark { last: t.last, advice: t.advice.len(), held: t.held.len() } }
+pub fn Txn.mark(t: Txn) -> Mark { Mark { last: t.last, advice: t.advice.len(), held: t.held.len(), said: t.said() } }
 
 /// Goes back to where the transaction was, as `undo_to` does.
 pub fn Store.go_back(s: Store, mut w: Worker, mut t: Txn, to: Mark) fails { Stop } {
     s.undo_to(mut w, mut t, to.last)?
     s.free_rows(mut t, to.held)
+    s.unsay(mut t, to.said)
     if t.advice.len() <= to.advice { return }
     s.give_back_advice(t.advice[to.advice..], Bearer { session: t.session, txn: t.id }, 0)
     t.advice.truncate(to.advice)
@@ -443,6 +453,7 @@ pub fn Store.go_back(s: Store, mut w: Worker, mut t: Txn, to: Mark) fails { Stop
 
 /// Undoes the whole transaction. If it stops, call it again to go on.
 pub fn Store.roll_back(s: Store, mut w: Worker, mut t: Txn) fails { Stop } {
+    s.unsay(mut t, (0, 0))
     s.undo_to(mut w, mut t, .None)?
     if s.wal.is_stopped() { fail .WritesStopped }
     let logs = t.id != 0 && !t.blocks.is_empty()

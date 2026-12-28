@@ -24,6 +24,7 @@ exec scripts/linux.sh bash -c '
   echo -n "no such role: ";            ask "postgresql://nobody:nope@$local" -c "select 1"
   echo -n "the owner has none: ";      ask "postgresql://anyone:nope@$local" -c "select 1"
   echo -n "how it is kept: ";          ask "postgresql://ann:s3%20cret%2C%3D%25@$local" -c "select rolname, left(rolpassword, 19) from pg_authid order by 1"
+  echo -n "whose things are: ";        ask "postgresql://ann:s3%20cret%2C%3D%25@$local" -c "create table mine (a int)" -c "set role anyone" -c "select current_user, session_user, pg_get_userbyid(relowner) from pg_class where relname = \$\$mine\$\$" -c "drop table mine"
   echo -n "\\\\password: ";            printf "new\nnew\n" | PGPASSWORD="s3 cret,=%" setsid psql -X -At -h 127.0.0.1 -p 5599 -U ann app -c "\\password" 2>&1 | tr "\n" "~"; echo
   echo -n "\\\\du: ";                  ask "postgresql://ann:new@$local" -c "\\du"
   python3 - <<P

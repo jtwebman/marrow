@@ -417,8 +417,9 @@ def source(n):
         return table(n)
     if kind == "RANGESUBSELECT":
         return group("from-lateral" if n["lateral"] == "true" else "from-select", select(n["subquery"]), alias(n["alias"]))
-    if kind == "RANGEFUNCTION" and not n["coldeflist"] and not any(f[1] for f in n["functions"]):
-        return group("from-function", *[expr(f[0]) for f in n["functions"]], flag(n["ordinality"], "ordinality"), alias(n["alias"]))
+    if kind == "RANGEFUNCTION":
+        calls = [x for call, defined in n["functions"] for x in (expr(call), definitions(defined))]
+        return group("from-function", *calls, flag(n["ordinality"], "ordinality"), definitions(n["coldeflist"]), alias(n["alias"]))
     if kind == "JOINEXPR":
         how = ["join", "left-join", "full-join", "right-join"][int(n["jointype"])]
         using = ""
@@ -429,6 +430,10 @@ def source(n):
         return group(how, source(n["larg"]), source(n["rarg"]), flag(n["isNatural"], "natural"), using,
                      labelled("on", expr(n["quals"])) if n["quals"] else "", alias(n["alias"]))
     raise Unknown(kind)
+
+
+def definitions(columns):
+    return ":columns (" + " ".join(column(c) for c in columns) + ")" if columns else ""
 
 
 def sources(label, items):
@@ -533,7 +538,8 @@ def role_options(items):
     for d in items or []:
         name, arg = d["defname"], d["arg"]
         if name in ("addroleto", "rolemembers", "adminmembers"):
-            raise Unknown(name)
+            out.append(group(name, *map(role, arg)) + at(d))
+            continue
         out.append(group(name, "" if name == "sysid" or arg is None else quote(arg) if isinstance(arg, Quoted) else arg) + at(d))
     return out
 
@@ -611,6 +617,29 @@ def column(e):
 def role(r):
     how = int(r["roletype"])
     return word(r["rolename"]) if how == 0 else ["", "CURRENT_ROLE", "CURRENT_USER", "SESSION_USER", "PUBLIC"][how]
+
+
+GRANTED = {"42": "table", "38": "sequence", "37": "schema", "9": "database", "50": "type", "19": "function", "29": "function", "35": "function"}
+
+
+def rights(items):
+    return "(" + " ".join("(" + (word(r["priv_name"]) if r["priv_name"] is not None else "all") + (name_list(r["cols"]) if r["cols"] else "") + ")" for r in items or []) + ")"
+
+
+def grant(n):
+    if n["objtype"] not in GRANTED:
+        raise Unknown("grant on " + n["objtype"])
+    kind = GRANTED[n["objtype"]]
+    if n["targtype"] == "0":
+        if kind == "function":
+            raise Unknown("grant on a function")
+        on = ":on " + kind + " " + " ".join(table(o) if kind in ("table", "sequence") else names(o) if isinstance(o, list) else word(o) for o in n["objects"])
+    elif n["targtype"] == "1":
+        on = ":all-in " + kind + " " + names(n["objects"])
+    else:
+        on = ":coming " + kind
+    return group("grant" if n["is_grant"] == "true" else "revoke", rights(n["privileges"]), on, ":to " + " ".join(map(role, n["grantees"])),
+                 flag(n["grant_option"], "option"), ":by " + role(n["grantor"]) if n["grantor"] else "", ":cascade" if n["behavior"] == "1" else "")
 
 
 # Numbers of `ObjectType` and `AlterTableType`
@@ -780,7 +809,23 @@ def statement(n):
     if kind == "CREATEROLESTMT":
         return group("create-" + ["role", "user", "group"][int(n["stmt_type"])], word(n["role"]), *role_options(n["options"]))
     if kind == "ALTERROLESTMT":
-        return group("alter-role", role(n["role"]), *role_options(n["options"]))
+        return group("alter-role", role(n["role"]), *[o.replace("(rolemembers", "(leaves") if n["action"] == "-1" else o for o in role_options(n["options"])])
+    if kind == "ALTERROLESETSTMT":
+        return group("set-for-role", role(n["role"]) if n["role"] else "ALL", ":in " + word(n["database"]) if n["database"] is not None else "", set_or_reset(n["setstmt"]))
+    if kind == "GRANTSTMT":
+        return grant(n)
+    if kind == "GRANTROLESTMT":
+        return group("grant" if n["is_grant"] == "true" else "revoke", rights(n["granted_roles"]), ":roles", ":to " + " ".join(map(role, n["grantee_roles"])),
+                     *[group(word(o["defname"]), o["arg"]) for o in n["opt"] or []], ":by " + role(n["grantor"]) if n["grantor"] else "",
+                     ":cascade" if n["behavior"] == "1" else "")
+    if kind == "ALTERDEFAULTPRIVILEGESSTMT":
+        given = {o["defname"]: o["arg"] for o in n["options"] or []}
+        return group("default-rights", ":in " + names(given["schemas"]) if "schemas" in given else "",
+                     ":for " + " ".join(map(role, given["roles"])) if "roles" in given else "", grant(n["action"]))
+    if kind == "REASSIGNOWNEDSTMT":
+        return group("reassign-owned", *map(role, n["roles"]), ":to " + role(n["newrole"]))
+    if kind == "DROPOWNEDSTMT":
+        return group("drop-owned", *map(role, n["roles"]), ":cascade" if n["behavior"] == "1" else "")
     if kind == "DROPROLESTMT":
         return group("drop-role", *[role(r) for r in n["roles"]], flag(n["missing_ok"], "if-exists"))
     if kind == "RENAMESTMT" and n["renameType"] == "34":
@@ -847,6 +892,12 @@ def statement(n):
         return group("move" if n["ismove"] == "true" else "fetch", word(n["portalname"]), way, ":all" if n["howMany"] == str(2**63 - 1) else n["howMany"])
     if kind == "CLOSEPORTALSTMT":
         return "(close-all)" if n["portalname"] is None else group("close", word(n["portalname"]))
+    if kind == "LISTENSTMT":
+        return group("listen", word(n["conditionname"]))
+    if kind == "UNLISTENSTMT":
+        return "(unlisten-all)" if n["conditionname"] is None else group("unlisten", word(n["conditionname"]))
+    if kind == "NOTIFYSTMT":
+        return group("notify", word(n["conditionname"]), *([] if n["payload"] is None else [quote(n["payload"])]))
     if kind == "DEALLOCATESTMT":
         return "(deallocate-all)" if n["isall"] == "true" else group("deallocate", word(n["name"]))
     if kind == "DISCARDSTMT":
@@ -930,7 +981,7 @@ def read_queries(path):
 
 
 # Mistakes that stock Postgres finds after parsing, and we already while parsing.
-LATER = ("OLD cannot be specified multiple times", "NEW cannot be specified multiple times", "improper relation name (too many dotted names): ")
+LATER = ("conflicting or redundant options", "OLD cannot be specified multiple times", "NEW cannot be specified multiple times", "improper relation name (too many dotted names): ")
 
 
 def judge(answer, mine):

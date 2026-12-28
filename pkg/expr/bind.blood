@@ -219,6 +219,9 @@ pub struct Level {
     window_calls: Vec<WindowCall>
     /// Where the last window function read is.
     window_at: Option<u32>
+    /// The nodes that stand for the first argument of `json_populate_record`, and those of its calls, by their numbers.
+    bases: Vec<(u32, Base)>
+    populates: Vec<(u32, Base)>
     /// The first column outside of any aggregate, and how many columns were read at all.
     column: Option<u32>
     columns: u64
@@ -246,7 +249,7 @@ pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) ->
 fn Level.new(scope: Scope, env: types.Env) -> Level {
     Level {
         scope: scope.clone(), entries: [], sees: [], beside: [], returns: [], nulled: [], all: new_nodes(env.collation), calls: [], groupings: [], slots: 0, grouped: Map.new(), uses: [], part: .Target, within: 0
-        aggregate_at: .None, first_aggregate: .None, rows_at: .None, rows: 0, windows: [], framed_windows: Set.new(), named_windows: [], window_calls: [], window_at: .None, column: .None, columns: 0, is_closed: false, outers: [], outer_columns: 0, inner: [], asked: [], shelves: [], reads_round: false, locks_rows: false
+        aggregate_at: .None, first_aggregate: .None, rows_at: .None, rows: 0, bases: [], populates: [], windows: [], framed_windows: Set.new(), named_windows: [], window_calls: [], window_at: .None, column: .None, columns: 0, is_closed: false, outers: [], outer_columns: 0, inner: [], asked: [], shelves: [], reads_round: false, locks_rows: false
     }
 }
 
@@ -847,7 +850,7 @@ priv fn Binder.session(mut b: Binder, value: sql.SessionValue, precision: i32, a
         return id
     }
     if !name.is_empty() {
-        let source = match value { .CurrentCatalog => "current_database", .CurrentSchema => "current_schema", .CurrentTime => "", _ => "current_user" }
+        let source = match value { .CurrentCatalog => "current_database", .CurrentSchema => "current_schema", .CurrentTime => "", .SessionUser => "session_user", _ => "current_user" }
         if source.is_empty() { fail b.cannot(name, at) }
         let s = b.function(source, "pg_catalog.$source", [], [], false, at)?
         return b.plain_call(s, [], [], source, at)?
@@ -868,7 +871,8 @@ priv fn Binder.about_session(mut b: Binder, source: str, args: [u32], of: types.
     let who = b.env.asker[0].clone()
     let value: types.Value = match source {
         "pgsql_version" => .Text("PostgreSQL ${setting_of(who, "server_version") ?? ""}")
-        "current_user" | "session_user" => .Name(who.user.clone())
+        "current_user" => .Name(who.user.clone())
+        "session_user" => .Name(who.session_user.clone())
         "current_database" => .Name(who.database.clone())
         "current_schema" => if who.schemas.is_empty() { .Null } else { .Name(who.schemas[0].clone()) }
         "current_schemas" => {
@@ -1315,6 +1319,7 @@ priv fn named_type(ast: sql.Ast, names: sql.Names, array: bool, env: types.Env) 
     let schema: str = if names.len == 2 { ast.name(names, 0).to_owned() } else { "" }
     let known = env.meaning_of(schema, name)
     if known is .Some(.Is(of)) { return .Some(of) }
+    if known is .Some(.RowOf { .. }) { fail unsupported("the type of a table's rows here", 0) }
     if names.len == 2 {
         if known is .Some(.NoSchema) { fail broken("3F000", "schema \"$schema\" does not exist", 0) }
         if known is .None { check_schema(schema)? }
@@ -1405,7 +1410,7 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
     if has_sequence && c.args.len > 0 && b.sequence(b.ast.item(c.args, 0))? is .Some(id) { args.push(id) }
     let is_named = !args.is_empty()
     if has_sequence && !is_named && c.args.len > 0 && b.ast.under_regclass(b.ast.item(c.args, 0)) is .Some(arg) { args.push(b.expr(arg)?) }
-    let (args, names) = b.call_args(c, args)?
+    let (args, names) = b.call_args(c, name, args)?
     if args.len() > MOST_ARGUMENTS { fail b.error("54023", "cannot pass more than $MOST_ARGUMENTS arguments to a function", at) }
     let filter = b.call_filter(c)?
     let keys: Vec<u32> = []
@@ -1524,7 +1529,7 @@ fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], names: [str], shown: 
     if calls.named(s.source) is .Some(function) && calls.text_need(function) is .Order | .Sameness {
         for id in ready { if b.node(id).of is .Some(of) && row_in(of).is_some() && !b.compares(of, calls.text_need(function) is .Order, at)? { fail b.no_comparison(of, at) } }
     }
-    if s.set { return b.rows_call(s, ready, shown, at)? }
+    if s.set || calls.rows_of(s.source) is .Some(.Records { .. }) { return b.rows_call(s, ready, shown, at)? }
     let .Some(of) = type_of(s.result) else { fail b.cannot(missing, at) }
     let written = b.keep_written(ready)
     let id = b.call_of(s, move ready, missing, of, at)?
@@ -1545,7 +1550,11 @@ priv fn Binder.call_of(mut b: Binder, s: Shape, move ready: Vec<u32>, missing: s
     if s.source == "now" { return b.add(.Now, of, at) }
     if s.source == "pg_typeof" {
         let (id, name): (u32, str) = if b.node(ready[0]).of is .Some(t) { (t.oid(), b.name_of(t)) } else { (types.UNKNOWN, "unknown") }
-        return put_const(mut b.now.all, types.Value.named(.Regtype, id, name), .Some(.Regtype), at)
+        let answer = put_const(mut b.now.all, types.Value.named(.Regtype, id, name), .Some(.Regtype), at)
+        if b.node(ready[0]).kind is .Const { .. } | .Param { .. } | .Column { .. } { return answer }
+        // Its argument is worked out all the same: it may give rows, fail, or do something.
+        let asks = b.add(.IsNull { arg: ready[0], negated: false }, .Bool, at)
+        return b.add(.Case { whens: put_ids(mut b.now.all, [asks, answer]), otherwise: answer }, .Regtype, at)
     }
     if b.about_session(s.source, ready, of, at)? is .Some(id) { return id }
     if s.source == "like_escape" { return b.add(.Escape { pattern: ready[0], escape: ready[1] }, of, start) }
@@ -1578,7 +1587,7 @@ priv fn Binder.labels(mut b: Binder, code: u32, at: u32) -> u32 fails { Error } 
 }
 
 /// Puts a call's arguments where the function wants them, and defaults in what's left.
-priv fn Binder.with_defaults(mut b: Binder, s: Shape, given: [u32], at: u32) -> Vec<u32> fails { Error } {
+fn Binder.with_defaults(mut b: Binder, s: Shape, given: [u32], at: u32) -> Vec<u32> fails { Error } {
     let all: Vec<u32> = []
     for place in 0..s.declared.len() {
         let from: Option<u64> = if s.places.is_empty() && place < given.len() { .Some(place) } else { .None }
@@ -1595,7 +1604,7 @@ priv fn Binder.with_defaults(mut b: Binder, s: Shape, given: [u32], at: u32) -> 
 }
 
 /// What a call is given after `first`: some with names, which are the last ones.
-fn Binder.call_args(mut b: Binder, c: sql.Call, first: [u32]) -> (Vec<u32>, Vec<str>) fails { Error } {
+fn Binder.call_args(mut b: Binder, c: sql.Call, function: str, first: [u32]) -> (Vec<u32>, Vec<str>) fails { Error } {
     let args = first.to_vec()
     let names: Vec<str> = []
     for i in args.len().to_u32()..c.args.len {
@@ -1603,12 +1612,14 @@ fn Binder.call_args(mut b: Binder, c: sql.Call, first: [u32]) -> (Vec<u32>, Vec<
         if n.expr is .Named { name: raw, arg } {
             let given: str = b.ast.text(raw).to_owned()
             if names.contains(given) { fail b.error("42601", "argument name \"$given\" used more than once", n.at) }
+            let is_base = given == "base"
             names.push(given)
-            args.push(b.expr(arg)?)
+            args.push(if is_base && b.row_base(function, arg)? is .Some(id) { id } else { b.expr(arg)? })
             continue
         }
         if !names.is_empty() { fail b.error("42601", "positional argument cannot follow named argument", n.at) }
-        args.push(b.expr(b.ast.item(c.args, i))?)
+        let arg = b.ast.item(c.args, i)
+        args.push(if i == 0 && b.row_base(function, arg)? is .Some(id) { id } else { b.expr(arg)? })
     }
     (args, names)
 }
