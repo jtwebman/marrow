@@ -777,6 +777,14 @@ def plain(answer):
     return re.sub(r"(?<=\t)-0(?=\t|$)", "0", re.sub(r"(\.\d*?)0+(?=\t|$)", lambda m: m.group(1) if m.group(1) != "." else "", answer))
 
 
+def level_records(answer):
+    """With 1.0 in a record as 1, as `plain` does for numbers of their own. None if it has no records."""
+    head = answer.split("\t|")[0]
+    if not re.search(r":record\b", head):
+        return None
+    return re.sub(r"(?<=[(,])(-?\d+)(\.\d*?)0+(?=[,)])", lambda m: m[1] + (m[2] if m[2] != "." else ""), plain(answer))
+
+
 def length_of(interval):
     """In seconds, with months of 30 days, as intervals are compared. Anything else stays as it is."""
     m = re.fullmatch(r"(?:([-+]?\d+) years? ?)?(?:([-+]?\d+) mons? ?)?(?:([-+]?\d+) days? ?)?(?:([-+]?)(\d+):(\d+):(\d+(?:\.\d+)?))?", interval)
@@ -923,7 +931,7 @@ def several_actions(statement):
 
 def equal_intervals(statement, a, b):
     """Whether they only differ in which of several equal intervals comes first, or before the limit."""
-    if " order by " not in statement or not MONTH.search(a):
+    if not re.search(r"\b(order by|group by|distinct|union|intersect|except)\b", statement) or not MONTH.search(a):
         return False
     rows = [sorted(MONTH.sub("a month", x).split("\t|\t")[1:]) for x in (a, b)]
     return a.startswith("ok") and b.startswith("ok") and rows[0] == rows[1]
@@ -1147,6 +1155,12 @@ def allowed(statement, a, b, before, script):
         return "either of two equal texts, one with more spaces"
     if re.match(r"err\t42703\tcolumn \w+\.count does not exist", b) and re.match(r"err\t42803\taggregate functions are not allowed", a):
         return "t.count as another way to write count(t)"
+    if a.startswith("ok") and re.search(r"\b(group by|distinct|union|intersect|except|min|max)\b", statement) and level_records(a) is not None and level_records(a) == level_records(b):
+        return "either of two equal rows"
+    if all(re.match(r"err\t42883\tcould not identify an? \w+ (operator|function) for type ", x) for x in (a, b)) and " for type record\t" in b:
+        return "a table's row type is called record"
+    if re.match(r"err\t42703\tcolumn \w+\.\w+ does not exist\t", a) and re.match(r'err\t42703\tcolumn "\w+" not found in data type ', b):
+        return "a field that a table's row doesn't have, in other words"
     if same_but_for_ties(statement, a, b):
         return "the order of rows that are sorted alike"
     if a.startswith("ok\tALTER TABLE") and b.startswith("err\t40001") and "not null" in statement:
