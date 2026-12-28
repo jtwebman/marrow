@@ -1,0 +1,128 @@
+/// Finding and locking the row that ON CONFLICT DO SELECT gives.
+///
+/// Nothing keeps others from changing the row while it's read. So the index and the table are both read with one snapshot,
+/// taken once it's known that nobody is about to change the row. If they don't belong together there, someone was faster,
+/// and all starts over with the question who has the key. Locking may have to wait and follow the row, as FOR UPDATE does,
+/// and then both are read once more.
+namespace run
+
+struct Peek {
+    has_begun: bool
+    /// Shows the row, if the statement's snapshot isn't the one to go by.
+    fresh: Option<store.Snapshot>
+    /// `body` in `Rival` is the row as that shows it.
+    is_read: bool
+    is_locked: bool
+    /// How many rows the transaction held before.
+    held: u64
+    claim: Option<Claim>
+    /// Works out which index entries are locked too.
+    gate: Gate
+    c: Current
+}
+
+fn Peek.new() -> Peek { Peek { has_begun: false, fresh: .None, is_read: false, is_locked: false, held: 0, claim: .None, gate: Gate.new(), c: Current.new() } }
+
+fn Peek.close(mut k: Peek, s: store.Store) {
+    if std.mem.take(mut k.fresh) is .Some(at) { s.let_go(at) }
+    k.drop_claim(s)
+}
+
+priv fn Peek.drop_claim(mut k: Peek, s: store.Store) {
+    if std.mem.take(mut k.claim) is .Some(claim) {
+        let c = claim
+        c.close(s)
+    }
+    k.gate.close(s)
+    k.c.let_go()
+}
+
+/// Gets ready for the next row.
+fn Peek.end(mut k: Peek) {
+    k.has_begun = false
+    k.is_read = false
+    k.is_locked = false
+}
+
+/// Reads the row that's in the way, and locks it if there's a mark. If it stops, do it again, unless the stage is another.
+fn Inserter.peek(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, plans: [Shelved], i: Insert, mark: Option<Marked>, x: With, mut p: Purse) fails { store.Stop, expr.Error } {
+    let shape = i.target.shape
+    if !r.rival.peek[0].has_begun {
+        // Whoever is changing the row is waited for, though the index has nothing to do with that.
+        if i.target.indexes[r.rival.index].tree.is_some() && !r.rival.finds(s, mut w, mut t, shape.table.tree, r.rival.key, sight.kept(), .Row)? { r.look_again(s, mut t, shape)? }
+        let .Ok(change) = try row.change_of(r.rival.body) else { fail damaged(shape.table) }
+        if mark.is_some() && sight.is_spent(change, t) { fail second_time("SELECT") }
+        r.rival.peek[0].held = t.count_held()
+        if !sight.is_kept { r.rival.peek[0].fresh = .Some(s.snapshot(sight.until)) }
+        r.rival.peek[0].has_begun = true
+    }
+    loop {
+        let at = r.rival.peek[0].fresh ?? sight.at
+        let v = store.View { at, txn: t.id }
+        if !r.rival.peek[0].is_read {
+            if !r.is_led_there(s, mut w, v, i, shape)? { r.look_again(s, mut t, shape)? }
+            r.rival.peek[0].is_read = true
+        }
+        let .Some(m) = mark else { return }
+        if r.rival.peek[0].is_locked { return }
+        let claim = std.mem.take(mut r.rival.peek[0].claim) ?? Claim.new(shape.table.tree, shape.table.name, m.how, m.wait, r.rival.key.clone(), !m.indexes.is_empty())
+        let is_there = r.rival.peek[0].lock(s, mut w, mut t, Sight { at, ..sight }, Look { at: v, plans }, m, mut claim, x.env, mut p) catch {
+            e => {
+                r.rival.peek[0].claim = .Some(claim)
+                fail e
+            }
+        }
+        is_there = is_there && claim.key == r.rival.key
+        if std.mem.take(mut claim.fresh) is .Some(now) {
+            if r.rival.peek[0].fresh is .Some(before) { s.let_go(before) }
+            r.rival.peek[0].fresh = .Some(now)
+            r.rival.peek[0].is_read = false
+        }
+        r.rival.peek[0].claim = .Some(claim)
+        r.rival.peek[0].drop_claim(s)
+        if !is_there { r.look_again(s, mut t, shape)? }
+        r.rival.peek[0].is_locked = true
+    }
+}
+
+/// Goes on until the row is locked. False if it's gone.
+priv fn Peek.lock(mut k: Peek, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, v: Look, m: Marked, mut claim: Claim, env: types.Env, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
+    loop {
+        claim.work(s, mut w, mut t, sight)?
+        match claim.end {
+            .None => ()
+            .Some(.Asks) => {
+                k.gate.file(s, v, m, claim, mut k.c, env, mut p)?
+                claim.take_entries(m, mut k.gate.filed)
+                k.gate.turned = .None
+            }
+            .Some(.Held) => {
+                if claim.fresh.is_some() && sight.is_kept { fail lost_to("update") }
+                return true
+            }
+            .Some(.Renewed) => return true
+            .Some(.Gone | .Skipped) => return false
+        }
+    }
+}
+
+/// Reads the row into `body`. False if the index doesn't lead to it in that view.
+priv fn Inserter.is_led_there(mut r: Inserter, s: store.Store, mut w: store.Worker, v: store.View, i: Insert, shape: Shape) -> bool fails { store.Stop, expr.Error } {
+    let ix = i.target.indexes[r.rival.index]
+    if ix.tree is .Some(index) {
+        let there: Vec<u8> = []
+        let key = r.filings[r.rival.index].e.key
+        if !s.read(mut w, v, index, key, mut r.rival.entry)? { return false }
+        if !push_row_key(ix.entry, key, r.rival.entry, mut there) { fail damaged(shape.table) }
+        if there != r.rival.key { return false }
+    }
+    s.read(mut w, v, shape.table.tree, r.rival.key, mut r.rival.body)?
+}
+
+/// Lets go of everything, and starts over with the question who has the key.
+priv fn Inserter.look_again(mut r: Inserter, s: store.Store, mut t: store.Txn, shape: Shape) fails { store.Stop, expr.Error } {
+    if r.rival.peek[0].has_begun { s.free_rows(mut t, r.rival.peek[0].held) }
+    r.rival.peek[0].close(s)
+    r.rival.peek[0].end()
+    let _ = r.miss(shape)?
+}

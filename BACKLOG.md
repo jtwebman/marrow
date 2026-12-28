@@ -683,16 +683,20 @@ Before step 5, because everything should work before we test connections and spe
 - note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ended both.
 
 ### S6-6c `ON CONFLICT DO SELECT`
-- status: todo
+- status: doing
 - deps: S6-6, S2-10
 - do: new in Postgres 19: gives back the row that's in the way, with `FOR UPDATE` and its kin if asked, and `WHERE`. It's refused with `0A000` until then.
 - done when: random statements give the same as stock, also while others change the same rows.
+- note: `pkg/run/peek.blood` reads the index and the row with one new snapshot, and locks with the `Claim` of `FOR UPDATE`; the `Editor` then does `WHERE` and `RETURNING` (`Errand.Selects`). `scripts/select_scripts.py` has the scripts. `docs/queries.md` has the rest under "`ON CONFLICT`".
+- note: waits for the same fix of Blood as S6-6d. Still to run then: `KIND=selects scripts/sql-diff.sh` through a real server.
 
 ### S6-6d `MERGE`
-- status: todo
+- status: doing
 - deps: S6-6
 - do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
 - done when: random statements give the same as stock, also while others change the same rows.
+- note: `pkg/expr/combined.blood` reads it, `pkg/run/combine.blood` plans it and `pkg/run/combiner.blood` runs it, with the `Editor` and `Inserter` of the other changes. Whole rows of `old` and `new` in `RETURNING` are still `0A000`, as everywhere. `docs/queries.md` has the rest under "`MERGE`".
+- note: waits for Blood to compile types nested deeper than 64: with `MERGE`, `pkg/front`, `pkg/session`'s tests and `apps/sql_diff` are refused. Still to run then: `KIND=merge scripts/sql-diff.sh`, `apps/sql_diff/change_tests.blood` (crashes), the tests of `pkg/session` and `pkg/front`, and new `answers.txt`.
 
 ### S6-6e `LISTEN` and `NOTIFY`
 - status: doing
