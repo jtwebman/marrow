@@ -46,10 +46,11 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - note: `Desk.hand_over` gives it to the sweeper, which undoes it or sets it aside and tries again at the next `tick`. One failed read was enough to bring it about. Left: S4-1i.
 
 ### S4-1i Rollbacks that can't go on, with real threads
-- status: todo
+- status: done
 - deps: S4-1h
 - do: hand a transaction over while the helpers run in threads of their own, and through a real connection to the server (`Host`, `become`), with the data race check. Open a database where a transaction that wasn't undone needs a page that's damaged for good: today its rows stay locked until the database is opened again, and nobody tested what opening does then.
 - done when: both have tests, and a page damaged for good costs its own rows and not the whole database, or `docs/storage.md` says why it must.
+- note: tested with real threads and 40 seeds of the data race check, and through the server on the simulated network. If replaying the log needs a damaged page, opening still refuses: the log then has the only copy of confirmed changes (`docs/storage.md`).
 
 ### S0-E `marrow dump` and `marrow load`
 - status: done
@@ -747,11 +748,24 @@ Not planned until someone needs it: functions and triggers in PL/pgSQL (`plan.md
 After step 6. No benchmarks and no connection tests before it.
 
 ### S2-8c Small databases that start small, and a warning before the disk is full
-- status: todo
+- status: done
 - deps: S2-8b
 - note: the disk reserve made a new, empty database 9 MB (11 after its first change); it was 1. The user asked for a much smaller start, a setting and a warning (2026-12-27): the next helper that's free does it.
 - do: log regions, history blocks and slots that start small and grow with the database, so that what's set aside is in proportion to what one change can need there. How much, and whether at all, belongs to the kind of storage and not to the engine (the user's point, 2026-12-27): nothing for a database in memory (S6-18b), little or nothing in a browser, where zeros would use up the site's quota. A setting for how much is set aside, down to nothing. With nothing, a full disk may stop all changes until there's room, but still loses nothing. At most once a minute, after a write, look at how much disk is free, and warn in the log while there's still time. Blood can't ask for free disk space, so add that in our fork first (S0-B).
 - done when: a new database with one small table takes about 1 MB, all tests of a full disk pass from that size up and with every setting, a database in memory writes no zeros ahead, and the warning comes before the first refused change.
+- note: a new database takes 1.2 MB after closing (it was 9 to 11), and one with 100 MB of rows 115 MB. Closing also deletes old versions and spare blocks that nobody needs. A page damaged for good no longer keeps the database from opening (R45). The warning goes by whether a file can still grow; by free space is S2-8e.
+
+### S2-8e Warn by free disk space
+- status: todo
+- deps: S0-B
+- do: `std.sys.Fs` can't tell how much room is left on a disk (anomalyco/blood#3692). Add it in our fork, and warn once less than a settable part is free.
+- done when: the server warns before a file can't grow, tested with a pretend disk that fills up, on Windows, Linux and the Mac.
+
+### S4-1j Cleaning that meets a damaged page
+- status: todo
+- deps: S4-1i
+- do: cleaning up after a commit that needs a page damaged for good waits for the next opening. Find out what it does while the database is open, and test it.
+- done when: one damaged page costs only its own rows and room, and cleaning goes on with everything else.
 
 ### S2-9b Backups that get along
 - status: todo
