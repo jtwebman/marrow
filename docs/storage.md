@@ -266,7 +266,8 @@ What this costs: a new, empty database takes about 9 MB: 5 for the log, 3 for hi
 **What it doesn't cover:**
 
 - **File systems that never write in place** (btrfs, ZFS, APFS) and some quotas can refuse to write over our own zeros. For pages and history that's an ordinary full disk: the checkpoint fails and is tried again. In the log it stops writes until the database is opened again. Nothing is lost.
-- **A rollback can need more pages than it gives back,** if others have filled the room its rows left. When even the last of the reserve is gone it fails with `53100` and can be tried again once there's room. Nothing is lost, and its rows stay locked until then.
+- **A rollback can need more pages than it gives back,** if others have filled the room its rows left. When even the last of the reserve is gone the statement fails with `53100`. Nothing is lost.
+- **A rollback that can't go on,** for want of room or because a page or an old version can't be read, isn't the session's any more: `Desk.hand_over` gives the transaction to the cleaner, which goes on with it as soon as it can, and tries again about once a second. The session gets a new transaction at once, or its next statement would commit what's half undone. After a failed `ROLLBACK TO` the whole block has failed. The rows stay locked until they're undone. If nothing may be written any more, that's when the database is opened again.
 - **The deletes' own history is 2 MB.** A transaction that deletes more than that at once is refused, so delete in smaller parts. If long transactions keep it all in use, deletes have to wait for one of them to end.
 - **One block that's still needed keeps the room of its whole history file,** up to 64 MB, because a place is never used twice (R18).
 - **Every crash while opening** on a full disk uses up a little of the log. There's surely room for one, and usually for several.
