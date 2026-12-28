@@ -235,6 +235,18 @@ static class Queries
             }));
             await All(c, "select views from posts where id = 1005");
         });
+        await Step("after the server closed a connection", async () =>
+        {
+            await using var few = Source(new NpgsqlConnectionStringBuilder(where.ConnectionString) { MaxPoolSize = 1 }, loads);
+            await using (var one = await few.OpenConnectionAsync())
+                await Do(one, "set idle_session_timeout to 100");
+            await Task.Delay(500);
+            // The first to use it may find out.
+            try { await using var two = await few.OpenConnectionAsync(); await Do(two, "select 1"); }
+            catch (NpgsqlException) { }
+            await using var three = await few.OpenConnectionAsync();
+            await All(three, "select count(*) from users where id between 1001 and 1004");
+        });
         // The pool sends `DISCARD ALL` or its parts before the next user gets a connection.
         await On(source, "a connection from the pool is clean", async c =>
         {

@@ -264,5 +264,12 @@ pub async fn run() {
         Ok(vec![sqlx::query_scalar::<_, i32>("select views from posts where id = 1005").fetch_one(pool).await?.to_string()])
     })
     .await;
+    step("after the server closed a connection", async {
+        let one = PgPoolOptions::new().max_connections(1).connect_with(pool.connect_options().as_ref().clone()).await?;
+        sqlx::query("set idle_session_timeout to 100").execute(&one).await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok(vec![sqlx::query_scalar::<_, i64>("select count(*) from users where id between 1001 and 1004").fetch_one(&one).await?.to_string()])
+    })
+    .await;
     step("queries checked while compiling", checked()).await;
 }

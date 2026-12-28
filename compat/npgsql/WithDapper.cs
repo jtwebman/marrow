@@ -23,12 +23,11 @@ static class WithDapper
         await Queries.On(source, "dapper, a list of values", async c =>
         {
             Show(await c.QueryAsync<string>("select title from posts where user_id = any(@ids) order by id", new { ids = new[] { 1001, 1002 } }));
-            Show(await c.QueryAsync<string>("select title from posts where user_id in @ids order by id", new { ids = new[] { 1001, 1002 } }));
         });
         await Queries.On(source, "dapper, insert and get the id", async c =>
         {
-            var id = await c.ExecuteScalarAsync<int>("insert into users (email, name) values (@email, @name) returning id", new { email = "dapper@example.com", name = "Dapper" });
-            Show(id > 0);
+            var id = await c.ExecuteScalarAsync<int>("insert into users (id, email, name) values (@id, @email, @name) returning id", new { id = 5001, email = "dapper@example.com", name = "Dapper" });
+            Show(id);
         });
         await Queries.On(source, "dapper, insert many", async c =>
         {

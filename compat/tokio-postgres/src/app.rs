@@ -272,4 +272,15 @@ pub async fn run() {
         Ok(vec![pool.get().await?.query_one("select views from posts where id = 1005", &[]).await?.get::<_, i32>(0).to_string()])
     })
     .await;
+    step("after the server closed a connection", async {
+        let mut config = deadpool_postgres::Config::new();
+        config.url = Some(std::env::var("DATABASE_URL")?);
+        config.pool = Some(deadpool_postgres::PoolConfig::new(1));
+        config.manager = Some(deadpool_postgres::ManagerConfig { recycling_method: deadpool_postgres::RecyclingMethod::Verified });
+        let pool = config.create_pool(Some(deadpool_postgres::Runtime::Tokio1), NoTls)?;
+        pool.get().await?.batch_execute("set idle_session_timeout to 100").await?;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        Ok(vec![pool.get().await?.query_one("select count(*) from users where id between 1001 and 1004", &[]).await?.get::<_, i64>(0).to_string()])
+    })
+    .await;
 }

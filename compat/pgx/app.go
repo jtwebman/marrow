@@ -305,6 +305,18 @@ func app(ctx context.Context) {
 		}
 		return First(err, all(pool, "select views from posts where id = 1005"))
 	})
+	Step("after the server closed a connection", func() error {
+		pool, err := pgxpool.New(ctx, where+"?pool_max_conns=1")
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		if _, err := pool.Exec(ctx, "set idle_session_timeout to 100"); err != nil {
+			return err
+		}
+		time.Sleep(1500 * time.Millisecond)
+		return all(pool, "select count(*) from users where id between 1001 and 1004")
+	})
 	db, err := sql.Open("pgx", where)
 	if err != nil {
 		panic(err)

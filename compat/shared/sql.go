@@ -227,4 +227,15 @@ func throughSQL(where string, db *sql.DB, array func(any) any) {
 		}
 		return First(err, ask(db, "select views from posts where id = 1005"))
 	})
+	step("after the server closed a connection", func() error {
+		db.SetMaxOpenConns(1)
+		if _, err := db.Exec("set idle_session_timeout to 100"); err != nil {
+			return err
+		}
+		time.Sleep(500 * time.Millisecond)
+		if _, err := db.Exec("select 1"); err != nil {
+			Show("one query fails")
+		}
+		return ask(db, "select count(*) from users where id between 1001 and 1004")
+	})
 }

@@ -293,4 +293,10 @@ pub fn run() {
         }
         Ok(vec![posts::table.find(1005).select(posts::views).first::<i32>(c)?.to_string()])
     });
+    step("after the server closed a connection", || {
+        let pool = Pool::builder().max_size(1).test_on_check_out(true).build(ConnectionManager::<PgConnection>::new(&url))?;
+        diesel::sql_query("set idle_session_timeout to 100").execute(&mut pool.get()?)?;
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        Ok(vec![users::table.filter(users::id.between(1001, 1004)).select(count_star()).first::<i64>(&mut pool.get()?)?.to_string()])
+    });
 }
