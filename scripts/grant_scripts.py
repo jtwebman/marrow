@@ -9,6 +9,14 @@ SEE = ["select relname, relkind, pg_get_userbyid(relowner) from pg_class where r
        "select typname, pg_get_userbyid(typowner) from pg_type where typnamespace = 'public'::regnamespace and typtype = 'e' order by 1"]
 BONDS = ["select pg_get_userbyid(roleid), pg_get_userbyid(member), pg_get_userbyid(grantor), admin_option, inherit_option, set_option from pg_auth_members where roleid >= 16384 order by 1, 2, 3"]
 IS = ["select current_user, session_user, user, current_role, current_setting('role'), current_setting('session_authorization'), current_setting('is_superuser')"]
+PLAIN = ["create role ann", "create role bob", "create role carl noinherit", "create role dora"]
+RIGHTS = ["select relname, relacl::text from pg_class where relnamespace = 'public'::regnamespace and relkind in ('r', 'S') order by 1",
+          "select relname, attname, attacl::text from pg_attribute join pg_class c on c.oid = attrelid where relnamespace = 'public'::regnamespace and attacl is not null order by 1, 2",
+          "select nspname, nspacl::text from pg_namespace where nspname like 's_' order by 1", "select typname, typacl::text from pg_type where typnamespace = 'public'::regnamespace and typname like 'e_' order by 1"]
+USUAL = ["select pg_get_userbyid(defaclrole), case when defaclnamespace = 0 then '-' else defaclnamespace::regnamespace::text end, defaclobjtype, defaclacl::text from pg_default_acl order by 1, 2, 3"]
+THINGS = ["create table t1 (a int, b int)", "create table t2 (a int, b int)", "create sequence q1", "create type e1 as enum ('x')", "create schema s1", "create table s1.t (a int)"]
+HAS = ["select r, has_table_privilege(r, 't1', 'select') s, has_table_privilege(r, 't1', 'insert, delete with grant option') i, has_any_column_privilege(r, 't1', 'select') c, has_column_privilege(r, 't1', 'a', 'update') u, has_sequence_privilege(r, 'q1', 'usage') q, "
+       "has_schema_privilege(r, 's1', 'usage') n, has_type_privilege(r, 'e1', 'usage') t from unnest(array['ann', 'bob', 'carl', 'dora']) r order by 1"]
 END = ["rollback", "reset session authorization", "drop owned by ann, bob, carl, dora cascade", "drop role ann, bob, carl, dora", "select rolname from pg_authid where oid >= 16384"]
 
 CHOSEN = [
@@ -54,10 +62,45 @@ CHOSEN = [
     # at the same time
     MAKE + ["begin", "@2 set role ann", "@2 begin", "@2 create table t1 (a int)", "drop role ann", "@2 commit", "rollback"] + SEE + ["@2 reset role"] + END,
     MAKE + ["create table t1 (a int)", "begin", "alter table t1 owner to ann", "@2 drop role ann", "commit"] + END,
+    # rights on objects: who gave what to whom, in which order
+    PLAIN + THINGS + ["grant select on t1 to ann", "grant select, insert on t1 to ann, bob", "grant all on t1 to carl", "grant all privileges on table t1 to dora with grant option", "grant update on t1 to public", "grant update on t1 to public with grant option", "grant usage on t1 to ann", "grant execute on t1 to ann", "grant nonsense on t1 to ann",
+             "grant set on t1 to ann", "grant select on nothing to ann", "grant select on t1 to nobody", "grant select on q1 to ann", "grant insert, select on q1 to ann", "grant usage on sequence q1 to bob", "grant usage on sequence t1 to bob", "grant all on q1 to carl", "grant all on sequence q1 to dora", "grant usage on schema s1 to ann", "grant all on schema s1 to bob with grant option",
+             "grant select on schema s1 to ann", "grant usage on schema nope to ann", "grant usage on type e1 to ann", "grant all on type e1 to bob", "revoke all on type e1 from public", "grant usage on type _e1 to ann", "grant usage on type nope to ann", "grant select on t1, t2, nothing to ann"] + RIGHTS + HAS
+          + ["revoke insert on t1 from ann", "revoke all on t1 from bob, carl", "revoke select on t2 from ann", "revoke grant option for select on t1 from dora", "revoke all on q1 from ann, bob", "revoke all on schema s1 from bob", "revoke update on t1 from public", "revoke all on t1 from postgres", "revoke all on t1 from nobody"] + RIGHTS + HAS + END,
+    PLAIN + THINGS + ["grant select (a), update (b) on t1 to ann", "grant all (a) on t1 to bob", "grant insert (a, b), references (b) on t1 to carl with grant option", "grant delete (a) on t1 to ann", "grant select (nope) on t1 to ann", "grant select (a) on q1 to ann", "grant select (a) on schema s1 to ann", "grant select (a, a), select (a) on t1 to dora", "grant select, update (a) on t1 to dora"]
+          + RIGHTS + HAS + ["revoke select (a) on t1 from ann", "revoke all (a) on t1 from bob", "revoke insert on t1 from carl", "revoke select on t1 from dora", "revoke select (b) on t1 from dora"] + RIGHTS + HAS + ["alter table t1 drop column a"] + RIGHTS + ["alter table t1 add a text"] + RIGHTS + END,
+    # who may give, and whose name it's in
+    PLAIN + THINGS + ["grant select, insert on t1 to ann with grant option", "set role ann", "grant select on t1 to bob", "grant select, update on t1 to bob", "grant update on t1 to bob", "grant all on t1 to carl", "grant insert on t1 to dora with grant option", "revoke select on t1 from bob", "revoke update on t1 from bob", "grant select on t2 to bob", "revoke select on t2 from bob", "grant select (a) on t1 to dora",
+             "grant update (a) on t1 to dora", "set role dora", "grant insert on t1 to carl", "grant insert (b) on t1 to carl", "grant insert on t1 to ann with grant option", "grant select on t1 to carl", "reset role"] + RIGHTS + HAS + ["revoke insert on t1 from ann", "revoke grant option for insert on t1 from ann", "revoke insert on t1 from ann cascade"] + RIGHTS + HAS + ["revoke grant option for select on t1 from ann cascade"] + RIGHTS + END,
+    PLAIN + THINGS + ["grant select on t1 to ann with grant option", "grant ann to bob", "grant ann to carl", "set role bob", "grant select on t1 to dora", "grant select on t1 to dora granted by ann", "grant select on t1 to dora granted by bob", "grant select on t1 to dora granted by carl", "revoke select on t1 from dora granted by ann", "set role carl", "grant select on t1 to dora", "grant select on t1 to dora granted by ann", "reset role",
+             "grant select on t1 to dora granted by ann", "grant insert on t1 to dora granted by ann", "grant insert on t1 to dora granted by bob", "grant insert on t1 to dora granted by dora"] + RIGHTS + HAS + END,
+    # the owner
+    PLAIN + THINGS + ["alter table t1 owner to ann"] + RIGHTS + HAS + ["set role ann", "grant select on t1 to bob with grant option", "revoke all on t1 from ann", "grant insert on t1 to ann", "set role bob", "grant select on t1 to carl, ann", "reset role"] + RIGHTS + HAS + ["alter table t1 owner to bob"] + RIGHTS + HAS + ["alter table t1 owner to carl", "alter table t1 owner to postgres"] + RIGHTS + HAS
+          + ["grant select (a) on t1 to ann, dora", "alter table t1 owner to dora"] + RIGHTS + ["reassign owned by dora to ann"] + RIGHTS + HAS + END,
+    # roles with rights can't go
+    PLAIN + THINGS + ["grant select on t1 to ann", "grant usage on schema s1 to ann", "grant usage on type e1 to ann", "grant usage on q1 to ann", "grant update (b) on t1 to ann", "drop role ann", "drop owned by ann"] + RIGHTS + ["drop role ann", "grant select on t1 to bob with grant option", "grant select on t1 to carl granted by bob", "drop role bob", "drop role carl", "drop owned by carl", "drop owned by bob"] + RIGHTS + ["drop role bob, carl", "create role ann", "create role bob", "create role carl"] + END,
+    PLAIN + THINGS + ["grant select on t1 to ann", "drop table t1", "grant usage on schema s1 to ann", "drop schema s1 cascade", "grant usage on type e1 to ann", "drop type e1", "grant all on q1 to ann", "drop sequence q1", "grant select (a) on t2 to ann", "alter table t2 drop a", "drop role ann", "create role ann"] + END,
+    PLAIN + THINGS + ["grant select on all tables in schema public to ann", "grant all on all sequences in schema public, s1 to bob", "grant all on all tables in schema public, s1 to carl with grant option", "grant execute on all functions in schema public to ann", "grant select on all tables in schema nope to ann", "grant usage on all tables in schema public to ann"] + RIGHTS + ["select relacl::text from pg_class where relname = 't'", "revoke all on all tables in schema public, s1 from ann, carl"] + RIGHTS + END,
+    PLAIN + THINGS + ["begin", "grant select on t1 to ann", "savepoint a", "grant insert on t1 to ann", "revoke select on t1 from ann"] + RIGHTS + ["rollback to a"] + RIGHTS + ["rollback"] + RIGHTS + ["begin", "grant select on t1 to ann", "@2 drop role ann", "commit", "begin", "grant select on t1 to bob", "@2 grant select on t1 to dora", "commit"] + RIGHTS + END,
+    PLAIN + ["grant connect on database postgres to ann", "grant all on database postgres to bob", "grant create on database nope to ann", "grant select on database postgres to ann", "select datacl::text from pg_database where datname = 'postgres'", "select r, has_database_privilege(r, 'postgres', 'create'), has_database_privilege(r, 'postgres', 'connect') from unnest(array['ann', 'bob', 'carl']) r order by 1", "drop role ann",
+             "revoke all on database postgres from ann, bob", "revoke temp on database postgres from public", "select datacl::text from pg_database where datname = 'postgres'", "select has_database_privilege('ann', 'postgres', 'temp')", "grant temp on database postgres to public"] + END,
+    # what new objects get
+    PLAIN + ["alter default privileges grant select on tables to ann", "alter default privileges in schema public grant insert on tables to ann, bob", "alter default privileges grant usage on sequences to bob", "alter default privileges revoke usage on types from public", "alter default privileges grant usage on schemas to ann with grant option", "alter default privileges revoke execute on functions from public",
+             "alter default privileges in schema public grant usage on schemas to ann", "alter default privileges in schema nope grant select on tables to ann", "alter default privileges grant connect on tables to ann", "alter default privileges grant usage on tables to ann", "alter default privileges for role nobody grant select on tables to ann", "alter default privileges for role dora grant all on tables to carl",
+             "alter default privileges grant select on tables to public with grant option"] + USUAL + THINGS + ["create table t3 (a serial, b int generated always as identity)"] + RIGHTS + HAS + ["select relacl::text from pg_class where relname = 't'", "alter table t1 add c serial"] + RIGHTS + ["drop role ann", "drop role carl", "drop owned by carl"] + USUAL + ["alter default privileges revoke select on tables from ann",
+             "alter default privileges revoke usage on sequences from bob", "alter default privileges grant usage on types to public", "alter default privileges grant execute on functions to public", "alter default privileges revoke all on schemas from ann", "alter default privileges in schema public revoke all on tables from ann, bob"] + USUAL + END,
+    PLAIN + ["create schema s1", "alter default privileges for role ann in schema s1, public grant select on tables to bob", "alter default privileges for role ann in schema s1 revoke select on tables from bob"] + USUAL + ["alter default privileges for role ann, bob in schema s1 grant all on tables to dora"] + USUAL + ["drop schema s1"] + USUAL + ["drop role bob", "drop role ann", "drop owned by ann"] + USUAL + END,
+    PLAIN + ["alter default privileges revoke all on tables from postgres", "create table t1 (a int)"] + RIGHTS + USUAL + ["alter default privileges grant all on tables to postgres"] + USUAL + ["grant all on schema public to ann, bob", "alter default privileges for role ann grant select on tables to bob", "set role ann", "create table t2 (a serial)", "set role bob", "alter default privileges for role ann grant select on tables to carl",
+             "alter default privileges grant select on tables to carl", "create table t3 (a int)", "reset role"] + RIGHTS + USUAL + END,
+    PLAIN + ["select nspname, nspacl::text from pg_namespace where nspname in ('pg_catalog', 'information_schema') order by 1", "select relname, relacl::text from pg_class where relname in ('pg_class', 'pg_authid', 'pg_type') order by 1", "select has_table_privilege('ann', 'pg_class', 'select'), has_table_privilege('ann', 'pg_authid', 'select'), has_table_privilege('ann', 'pg_class', 'insert')",
+             "select has_schema_privilege('ann', 'pg_catalog', 'usage'), has_schema_privilege('ann', 'pg_catalog', 'create'), has_type_privilege('ann', 'int4', 'usage'), has_type_privilege('public', 'text[]', 'usage'), has_function_privilege('ann', 'lower(text)'::text::regprocedure, 'execute')", "select has_schema_privilege('ann', 999999, 'usage'), has_table_privilege('ann', 999999, 'select')",
+             "select pg_has_role('ann', 'bob', 'member')", "grant ann to bob with inherit false", "select pg_has_role('bob', 'ann', 'member'), pg_has_role('bob', 'ann', 'usage'), pg_has_role('bob', 'ann', 'set'), pg_has_role('bob', 'ann', 'member with admin option')"] + END,
 ]
 
 
 def script(r):
+    if r.random() < 0.5:
+        return rights_script(r)
     out = list(MAKE)
     objects = ["table t1", "table t2", "sequence q1", "type e1", "schema s1"]
     for _ in range(r.randint(8, 25)):
@@ -89,9 +132,52 @@ def script(r):
     return out + ["commit"] + SEE + BONDS + IS
 
 
+def rights_script(r):
+    """Roles that may do little, and what they're given."""
+    out = PLAIN + THINGS
+    some = lambda all: ", ".join(r.sample(all, r.randint(1, 2)))
+    to = lambda: r.choice([r.choice(WHO), r.choice(WHO), some(WHO), "public"])
+    for _ in range(r.randint(10, 30)):
+        k = r.random()
+        table = r.choice(["t1", "t1", "t2", "t1, t2", "q1", "all tables in schema public"])
+        rights = r.choice([some(["select", "insert", "update", "delete"]), "all", "select", some(["select (a)", "update (a, b)", "insert (b)", "all (b)"])])
+        if k < 0.35:
+            s = "grant %s on %s to %s%s%s" % (rights, table, to(), r.choice(["", " with grant option", " with grant option"]), r.choice(["", "", "", " granted by " + r.choice(WHO)]))
+        elif k < 0.55:
+            s = "revoke %s%s on %s from %s%s%s" % (r.choice(["", "", "grant option for "]), rights, table, to(), r.choice(["", "", "", " granted by " + r.choice(WHO)]), r.choice(["", " cascade"]))
+        elif k < 0.62:
+            s = "%s %s to %s" % ("grant", r.choice(["usage on schema s1", "all on schema s1", "usage on type e1", "usage on q1", "all on sequence q1"]), to())
+        elif k < 0.67:
+            s = "revoke %s from %s" % (r.choice(["usage on schema s1", "all on schema s1", "usage on type e1", "usage on q1", "all on sequence q1"]), to())
+        elif k < 0.72:
+            s = r.choice(["grant %s to %s", "revoke %s from %s"]) % (r.choice(WHO), r.choice(WHO))
+        elif k < 0.82:
+            s = r.choice(["set role " + r.choice(WHO), "set role " + r.choice(WHO), "reset role"])
+        elif k < 0.86:
+            s = "alter table %s owner to %s" % (r.choice(["t1", "t2"]), r.choice(WHO))
+        elif k < 0.92:
+            s = "alter default privileges %s%s %s on tables %s %s" % (r.choice(["", "for role " + r.choice(WHO) + " "]), r.choice(["", "in schema public "]), *r.choice([("grant select", "to"), ("grant all", "to"), ("revoke all", "from"), ("revoke select", "from")]), to())
+
+        elif k < 0.95:
+            s = "drop owned by %s" % r.choice(WHO)
+        else:
+            s = r.choice(HAS)
+        out.append(s)
+    return out + ["reset role"] + RIGHTS + USUAL + HAS + ["create table t3 (a int)"] + RIGHTS[:1]
+
+
 def is_known(statement, a, b, script):
     """Differences that are all right."""
+    if a.startswith("err\tXX000\tcould not find tuple for default ACL"):
+        return True
     lines = lambda x: [sorted(y.split("\\n")) for y in x.split("\t")]
+    # Revoking rights on a table by someone who may not, stock warns once more for every column, its own among them.
+    a = re.sub(r'\twarning\t0100[67]\t[^\t]*for column "[^\t]*" of relation "[^\t]*"\t[^\t]*', "", a) if " (" not in statement and ("revoke" in statement or statement.startswith("drop owned")) else a
+    if a.split("\t") == b.split("\t"):
+        return True
+    # Of several tables, any of those that one may not change can be told.
+    if (" all tables " in statement or statement.startswith("drop owned")) and all(re.match(r"err\t42501\tpermission denied for table", x) for x in (a, b)):
+        return True
     # Objects that a role has, or that would go along, are told in another order.
     if a.startswith("err\t2BP01") and lines(a) == lines(b):
         return True
