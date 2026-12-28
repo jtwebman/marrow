@@ -676,11 +676,18 @@ Before step 5, because everything should work before we test connections and spe
 - do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), kept in memory with a limit as the advisory locks are. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
-### S2-10c Where `FOR UPDATE` can't reach yet
-- status: todo
+### S2-10c `FOR UPDATE` that reaches into queries in `FROM`
+- status: done
 - deps: S2-10
-- do: `FOR UPDATE` that reaches into a query in `FROM` that reads tables (Postgres passes it on, also through views, so it's needed once views are there), and on system tables. Both are `0A000`.
-- done when: the scripts of `KIND=locks` have both, and agree with stock.
+- note: the clause is passed on to the query in `FROM` (`pass_on`, `pkg/expr/locking.blood`), and a plain one is merged into the one around it, so that only rows that come out are locked (`Tree.merge`, `pkg/expr/merge.blood`; how: "It reaches into queries in `FROM`" in `docs/queries.md`). Views get this for free once they're a query in `FROM`. `KIND=locks` wraps the queries of the kinds `ask` and `joins` too. Merging more than those that lock rows belongs to S6-3e.
+- done when: the scripts of `KIND=locks` have it, and agree with stock.
+
+### S2-10e `FOR UPDATE` on system tables
+- status: todo
+- deps: S2-10c
+- note: `0A000` today. We know of no app or tool that does it, and in Postgres only a superuser may.
+- do: hold rows that are made up while they're read, which have no tree and no key that `Store.hold_row` could use.
+- done when: the scripts of `KIND=locks` have it, and agree with stock.
 
 ### S2-10d `LOCK TABLE`
 - status: done
