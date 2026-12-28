@@ -14,7 +14,7 @@ CHOSEN = [
         "select (select 1), (select null), (select 'x')", "select (select 1 where false)", "select (select id from t where id = 2)", "select (select id from t)", "select (select id, a from t)", "select (select from t)", "select (select id from t limit 1 offset 10)", "select (select 1) + 1", "select (select '1') + 1", "select (select a from t where id = 4) is null", "select (select b from t where id = 1) || 'x'", "select (select 1 as n), (select max(id) from t), (select b as c from t where id = 1)", "select (values (1))", "select (values (1), (2))", "select (select 1 union select 1)", "select (select 1 union select 2)", "select ((select 1))", "select (select (select 2))", "select (select 1.50)::int", "select (select '2024-01-01')::date", "select (select 'x'::char(3)) || '|'", "select (select b::varchar(1) from t where id = 1)",
         # with something of the row around it
         "select id, (select count(*) from u where x = id) from t order by id", "select id, (select max(z) from u where x = t.id) from t order by id", "select id, (select z from u where x = t.id and y = 1) from t order by id", "select id, (select z from u where x = t.id) from t order by id", "select id, (select t.b) from t order by id", "select id, (select b) from t order by id", "select id, (select b || z from u where x = id and y = 1) from t order by id", "select id, (select count(*) from u where x = (select max(a) from t t2 where t2.a <= t.id)) from t order by id", "select id, (select sum(n) from (select y as n from u where x = t.id) q) from t order by id", "select id, (select sum(n) from (select y as n from u where x = t.id union all select t.id) q) from t order by id", "select id, (select y from u where x = t.id union select 9 order by 1 limit 1) from t order by id", "select id, (select id from (values (t.id * 2)) v (id)) from t order by id", "select id, (select max(q.m) from (select x, max(y) as m from u where x <= t.id group by x having max(y) >= t.a) q) from t order by id",
-        "select id, (select u.y from u left join t t2 on t2.id = u.y and t2.id = t.id where u.x = t.id order by 1 limit 1) from t order by id", "select id, (select t.id + u.x from u order by 1 desc limit 1) from t order by id", "select id, (select a from u where x = 3) from t order by id", "select id, (select c) from t order by id", "select nope, (select 1) from t", "select (select nope from t)", "select (select nope.x from t)", "select (select t.nope) from t", "select id, (select id from t t2 where t2.id = t.id + 1) from t order by id",
+        "select id, (select u.y from u left join t t2 on t2.id = u.y and t2.id = t.id where u.x = t.id order by 1 limit 1) from t order by id", "select id, (select t.id + u.x from u order by 1 desc limit 1) from t order by id", "select id, (select a from u where x = 3) from t order by id", "select id, (select c) from t order by id", "select nope, (select 1) from t", "select id, (select t.* from u where x = 1 and y = 1) from t order by id", "select x, (select u.* limit 1) from u", "select id, exists (select t.* from u where x = t.id) from t order by id", "select id from t where exists (select nope.* from u)", "select id, (select sum(p) from (select t.*) q (p, o)) from t order by id", "select (select nope from t)", "select (select nope.x from t)", "select (select t.nope) from t", "select id, (select id from t t2 where t2.id = t.id + 1) from t order by id",
         # exists
         "select exists (select 1)", "select exists (select 1 where false)", "select exists (select 1 / 0 from t)", "select exists (select from none)", "select exists (select * from u), not exists (select * from none)", "select exists (select count(*) from none)", "select exists (select n from none group by n)", "select exists (select 1 from t limit 0)", "select exists (select 1 from t offset 4)", "select id from t where exists (select 1 from u where x = id) order by id", "select id from t where not exists (select 1 from u where x = id) order by id", "select id from t where exists (select 1 from u where x = id and y > 1) or id = 4 order by id", "select id, exists (select 1 from u where x = id) as e from t order by id", "select id from t where exists (select 1 from none) order by id", "select id from t where exists (select 1 from u) order by id", "select id from t where exists (select 1 from u where x = id having count(*) > 1) order by id", "select count(*) filter (where exists (select 1 from u where x = id)) from t",
         # in, any, all
@@ -37,6 +37,19 @@ CHOSEN = [
         "select (select b), count(*) from t group by (select b) order by 1", "select (select  B ), count(*) from t group by (select b /* the same */) order by 1", "select (select c), count(*) from t group by (select b)", "select (select max(x) from u where y = a) + 1, count(*) from t group by (select max(x) from u where y = a) order by 1", "select (select max(x) from u where y = id), count(*) from t group by (select max(x) from u where y = a)", "select distinct (select b) from t order by (select b)", "select distinct (select b) from t order by (select c)", "select (select '@1'), (select '@2')", "select (select '\"@1'), (select '\"@2')", "select q.n from (select 1 as n) q, (select 1 as n) p where exists (select 1 as n) and (select 1 as n) = 1", "select exists (select id from t), array(select id from t), (select id from t limit 1), (select id from t limit 1) is null, exists (select id from t where false), exists (select id from t where false)",
         "select x1.id from t x1 join u y1 on (select x1.id) = 1 join t x2 on (select x2.id) = 1 where (select x2.id) = (select x1.id) order by 1", "select (select x from u where y = 2 and x = id), (select x from u where y = 2 and x = a) from t order by id",
         "select id from t where id = (select 2) and id = (select 2)", "select (select max(id) from t where id < (select max(id) from t)), (select max(id) from t where id < (select max(id) from t))",
+    ],
+    ROWS + [
+        # LATERAL
+        "select t.id, q.* from t, lateral (select y, z from u where x = t.id) q order by 1, 2", "select t.id, q.y from t left join lateral (select y from u where x = t.id order by y desc limit 1) q on true order by 1", "select t.id, q.y from t cross join lateral (select y from u where x = t.id) q order by 1, 2", "select t.id, q.y from t inner join lateral (select y from u where x = t.id) q on q.y > 1 order by 1, 2", "select t.id, q.y from t left join lateral (select y from u where x = t.id) q on q.y > 1 order by 1, 2", "select t.id, q.y from t left join lateral (select y from u where x = t.id) q on q.y = t.a order by 1, 2",
+        "select t.id, q.y from t left join lateral (select y from u where x = t.id) q on q.y = t.a where q.y is null order by 1, 2", "select t.id, q.y from t left join lateral (select y from u where x = t.id) q on true where q.y > 1 order by 1, 2", "select t.id, q.y from t left join lateral (select y from u where x = t.id) q on true where coalesce(q.y, 0) <> t.a order by 1, 2", "select t.id, a.n, b.m from t left join lateral (select count(*) as n from u where x = t.id) a on true left join lateral (select max(y) + a.n as m from u where x = t.id) b on true order by 1", "select * from t, lateral (select t.id + 1) q (n), lateral (select n * 2, t.a) r (m, o) order by id",
+        "select * from t, lateral (select 1) q order by id", "select * from t, lateral (select * from u) q order by id, x, y", "select t.id, q.x from t, lateral (values (t.id), (t.a)) q (x) order by 1, 2", "select t.id, q.x from t, lateral (select t.id union all select y from u where x = t.id) q (x) order by 1, 2", "select t.id, q.x from t, lateral (select t.id union select y from u where x = t.id order by 1 desc limit 1) q (x) order by 1, 2", "select t.id, q.x from t, lateral (select a from t t2 where t2.id > t.id group by a having count(*) >= t.a) q (x) order by 1, 2",
+        "select t.id, u.x, q.s from t join u on u.x = t.id, lateral (select t.id + u.y as s) q order by 1, 2, 3", "select t.id, u.x, q.s from t, u left join lateral (select t.id + u.y as s) q on true order by 1, 2, 3", "select t.id, u.x, q.s from t, u left join lateral (select t.id as s where u.y = 1) q on q.s = u.x order by 1, 2, 3", "select t.id, u.x, q.s from t cross join (u left join lateral (select u.y as s) q on true) order by 1, 2, 3", "select t.id, q.x, q.s from t cross join lateral (select u.x, p.s from u left join lateral (select t.id * u.y as s) p on p.s > 1) q order by 1, 2, 3",
+        "select t.id, q.n from t join lateral (select count(*) as n from t t2 where t2.a = t.a) q on q.n = 2 order by 1", "select q.n, count(*) from t, lateral (select count(*) as n from u where x = t.id) q group by q.n order by 1", "select t.id from t, lateral (select 1 from u where x = t.id limit 1) q order by 1", "select t.id, q.id from t, lateral (select t2.id from t t2 where t2.id < t.id) q order by 1, 2", "select x, id, w from (t join u on t.id = u.x) left join lateral (select x + id as w) q on true order by 1, 2, u.y", "select id, w from t t1 join t t2 using (id) left join lateral (select id * 2 as w) q on true order by 1", "select id, w from t full join (select 9 as id) t2 using (id) left join lateral (select id * 2 as w) q on true order by 1",
+        "select * from lateral (select 1) q", "select * from lateral (select t.id) q, t", "select * from t right join lateral (select t.id) q on true", "select * from t full join lateral (select t.id) q on true", "select * from t right join lateral (select id) q on true", "select * from t left join (select t.id) q on true", "select * from (select t.id) q, t", "select * from t t1, (select t.id) q", "select * from t, lateral (select id from u) q order by 1, 6 limit 3", "select * from t, lateral (select nope) q", "select * from t join lateral (select t.id) t on true", "select t.id, q.* from t, lateral (select sum(t.id)) q", "select * from t, lateral (select 1 / (t.id - 9)) q (z) order by id",
+        "select id, (select s from u, lateral (select u.y + t.id as s) q where u.x = t.id order by 1 limit 1) from t order by id", "select id from t where exists (select 1 from u, lateral (select u.y = t.id as f) q where q.f) order by id", "select t.id, q.y from t, lateral (select y from u where x = t.id and exists (select 1 from t t2 where t2.id = u.y and t2.a = t.a)) q order by 1, 2", "select q.id, r.k from (select id from t where a = 1) q left join lateral (select q.id * 10 as k) r on true order by 1", "select t.id, u.x, v.x from t left join u on u.x = t.id and u.y = 1 left join lateral (select x from u u2 where u2.x = u.x and u2.y = 2) v on true order by 1",
+        "update t set a = q.m from lateral (select max(y) as m from u) q where id = 1 returning id, a", "update t set a = q.id from lateral (select t.id) q", "update t set a = q.m from u, lateral (select u.y * 100 as m) q where id = u.x and u.y = 1 returning id, a, q.m", "delete from u using t, lateral (select t.id + 0 as k) q where x = q.k and t.a = 9 returning *", "delete from u using lateral (select u.x) q", "insert into none select q.y from t, lateral (select y from u where x = t.id) q returning n", "select * from t, lateral (select t.*) q order by 1", "select t.id, q from t, lateral (select 1) q",
+        # as Drizzle asks for a table with its related rows
+        "select \"t\".\"id\", \"t\".\"b\", \"t_posts\".\"data\" as \"posts\" from \"t\" \"t\" left join lateral (select coalesce(max(\"t_posts\".\"y\"), 0) as \"data\" from (select * from \"u\" \"t_posts\" where \"t_posts\".\"x\" = \"t\".\"id\" order by \"t_posts\".\"y\" desc limit 5) \"t_posts\") \"t_posts\" on true order by \"t\".\"id\" limit 3",
     ],
 ]
 
@@ -92,7 +105,40 @@ def test(r, tables, item):
     return "%s %s" % (x, r.choice(["is null", "is not null", "= " + r.choice(TYPES[t]), "> " + r.choice(TYPES[t]), "<> " + r.choice(TYPES[t])]))
 
 
+def beside(r, tables, item, name):
+    """Puts a LATERAL query on the right of `item`."""
+    text, inner = source(r, tables, item)
+    k = r.random()
+    if k < 0.2:
+        x, t = column(r, item, 0)
+        query, columns = "select %s, %s from %s" % (x, column(r, inner)[0], text), 2
+    elif k < 0.4:
+        query, columns = "select count(*), max(%s) from %s" % (next((x for x, t in inner.columns if t not in ("bool", "uuid", "xid")), "1"), text), 2
+    else:
+        query, columns = "select %s, %s from %s order by 1, 2%s" % (column(r, inner)[0], column(r, inner)[0], text, r.choice(["", " limit 1", " limit 2", " offset 1"])), 2
+    how = r.choice([", lateral (%s) %s", " left join lateral (%s) %s on true", " cross join lateral (%s) %s", " left join lateral (%s) %s on %s.la is not null", " join lateral (%s) %s on %s.lb = %s.lb"])
+    alias = "%s (la, lb)" % name
+    return how % ((query, alias) + (name,) * (how.count("%s") - 2))
+
+
+def select_beside(r, tables):
+    item, parts = sources(r, tables, r.choice([1, 1, 2, 3]))
+    text = item.text
+    names = ["q9%s" % c for c in "ab"[: r.choice([1, 1, 2])]]
+    for n in names:
+        text += beside(r, tables, item, n)
+    outputs = [column(r, item)[0]] + [n + c for n in names for c in (".la", ".lb")]
+    if r.random() < 0.2:
+        outputs.append(value(r, tables, item)[0])
+    where = conditions(r, item, parts + 1)
+    if r.random() < 0.3:
+        where += "%s%s.la is %snull" % (" and " if conditions_end(where) and " where " in where else " where ", r.choice(names), r.choice(["", "not "]))
+    return "select %s from %s%s" % (", ".join(outputs), text, where if where.count(" where ") < 2 else "")
+
+
 def select(r, tables):
+    if r.random() < 0.35:
+        return select_beside(r, tables)
     item, parts = sources(r, tables, r.choice([1, 1, 2, 3]))
     outputs = []
     for _ in range(r.choice([1, 2, 2, 3])):

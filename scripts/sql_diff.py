@@ -653,9 +653,9 @@ def allowed(statement, a, b):
         return "a null in VALUES can be of any type"
     if a.startswith("err\t42P10\tSELECT DISTINCT ON") and a.split("\t")[:3] == b.split("\t")[:3]:
         return "which expression of DISTINCT ON is to blame"
-    bare = lambda x: [re.sub(r":character(?: varying)?\(\d+\)|:bpchar", ":", x.split("\t|")[0])] + rows_sorted(x)[1:]
-    if " union all " in statement and "order by" not in outermost(statement) and bare(a) == bare(b):
-        return "the length of a type if only one side of a UNION ALL is left"
+    head = lambda x: re.sub(r":character(?: varying)?\(\d+\)|:character varying(?=\t|$)|:bpchar", ":", x.split("\t|")[0])
+    if re.search(r"\b(union|intersect|except)\b", statement) and head(a) == head(b) and (a.split("\t|")[1:] == b.split("\t|")[1:] or "order by" not in outermost(statement) and rows_sorted(a)[1:] == rows_sorted(b)[1:]):
+        return "the length of a type if only one side of a UNION is left"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):

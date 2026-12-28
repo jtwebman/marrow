@@ -16,7 +16,11 @@ priv struct Entry {
 
 /// How an entry can be used in some part of the query: by its name, and its columns on their own.
 @derive(Copy)
-priv struct Visible { entry: u32, named: bool, bare: bool }
+priv struct Visible { entry: u32, named: bool, bare: bool, barred: Barred = .No }
+
+/// Why a LATERAL query may not use an entry that it can see.
+@derive(Copy)
+priv enum Barred { No, ByJoin, ByChange }
 
 /// An item of a FROM.
 pub struct Item {
@@ -44,6 +48,68 @@ pub fn Binder.add_hidden(mut b: Binder, move t: Table) { let _ = b.add_table(mov
 pub fn Binder.see(mut b: Binder, item: Item) fails { Error } {
     b.check_conflicts(b.now.sees, item.sees)?
     for v in item.sees { b.now.sees.push(v) }
+}
+
+/// Bars the rows that a statement changes from the queries beside them, or lets the rest use them again.
+pub fn Binder.bar_target(mut b: Binder, target: Item, is_barred: bool) { for i in 0..b.now.sees.len() { if b.now.sees[i].entry == target.entry { b.now.sees[i].barred = if is_barred { .ByChange } else { .No } } } }
+
+/// Lets LATERAL queries on the right side of a join use its left side. Returns what to go back to with `see_no_more`.
+fn Binder.see_beside(mut b: Binder, left: Item, kind: sql.JoinKind) -> u64 {
+    let before = b.now.beside.len()
+    for v in left.sees { b.now.beside.push(if kind is .Right | .Full { Visible { barred: .ByJoin, ..v } } else { v }) }
+    before
+}
+
+fn Binder.see_no_more(mut b: Binder, before: u64) { b.now.beside.truncate(before) }
+
+/// Checks a LATERAL query, which can use everything to its left.
+fn Binder.lateral_query(mut b: Binder, select: sql.Id<sql.Select>) -> u64 fails { Error } {
+    let before = b.now.sees.len()
+    let beside = b.now.beside.clone()
+    b.check_conflicts(b.now.sees, beside)?
+    for v in beside { b.now.sees.push(v) }
+    let at = b.inner_query(select, true, true)?
+    b.now.sees.truncate(before)
+    at
+}
+
+priv fn Binder.refuse_barred(b: Binder, entry: u32) fails { Error } {
+    for v in b.visible(b.now.part) {
+        if v.entry != entry || v.barred is .No { continue }
+        let name: str = b.now.entries[entry].name.clone()
+        let e = Error { code: "42P10", ..wrong_table(name) }
+        fail if v.barred is .ByChange { hinted(move e, cannot_be_used(name)) } else { detailed(move e, "The combining JOIN type must be INNER or LEFT for a LATERAL reference.") }
+    }
+}
+
+priv fn cannot_be_used(name: str) -> str { "There is an entry for table \"$name\", but it cannot be referenced from this part of the query." }
+
+/// The error for a table that isn't there, if it's one beside a query that isn't LATERAL.
+fn Binder.no_table_outside(b: Binder, name: str, move e: Error) -> Error {
+    if e.code != "42P01" || !e.message.starts_with("missing") { return e }
+    for i in 0..b.outside.len() {
+        let .Some(v) = b.outside[b.outside.len() - 1 - i].hidden_entry(name) else { continue }
+        let shown: str = b.outside[b.outside.len() - 1 - i].entries[v.entry].name.clone()
+        let x = detailed(wrong_table(name), cannot_be_used(shown))
+        return if v.barred is .No { hinted(move x, "To reference that table, you must mark this subquery with LATERAL.") } else { x }
+    }
+    e
+}
+
+/// An entry of that name that the query inside this one may not use.
+priv fn Level.hidden_entry(l: Level, name: str) -> Option<Visible> {
+    if !l.is_closed { return .None }
+    for v in l.beside { if l.is_called(v, name) { return .Some(v) } }
+    for v in l.sees { if l.is_called(v, name) { return .Some(v) } }
+    .None
+}
+
+/// Whether that's its name, or its table's own one.
+priv fn Level.is_called(l: Level, v: Visible, name: str) -> bool {
+    if !v.named { return false }
+    let e: [Entry] = l.entries
+    if e[v.entry].name == name { return true }
+    e[v.entry].columns is .Table { at } && l.scope.table(at.to_u64()).name == name
 }
 
 /// Lets RETURNING name what the query can, and the changed row before and after. `target` was added first.
@@ -282,6 +348,7 @@ fn Binder.find_joined(mut b: Binder, names: sql.Names, at: u32) -> u32 fails { E
     if names.len > 1 {
         let table: str = b.ast.name(names, names.len - 2).to_owned()
         let entry = b.entry_named(if names.len == 3 { b.ast.name(names, 0).to_owned() } else { "" }, table)?
+        b.refuse_barred(entry)?
         if b.column_in(entry, name)? is .Some(i) { return b.column_of(entry, i, at) }
         if is_system_column(name) { fail unsupported("system column $name", 0) }
         fail no_column(Seen { tables: b.now.scope.tables, first: 0 }, .Some(table), name)
@@ -294,7 +361,10 @@ fn Binder.find_joined(mut b: Binder, names: sql.Names, at: u32) -> u32 fails { E
             found = .Some((v.entry, i))
         }
     }
-    if found is .Some((entry, i)) { return b.column_of(entry, i, at) }
+    if found is .Some((entry, i)) {
+        b.refuse_barred(entry)?
+        return b.column_of(entry, i, at)
+    }
     if is_system_column(name) { fail unsupported("system column $name", 0) }
     if b.look_for("", name)? is .Some(_) { fail unsupported("whole rows as a value", 0) }
     fail no_column(Seen { tables: b.now.scope.tables, first: 0 }, .None, name)
@@ -329,8 +399,12 @@ fn Binder.has_named_column(b: Binder, names: sql.Names) -> bool fails { Error } 
     if names.len == 1 { return b.names_column(name, b.now.part)? }
     let table: str = b.ast.name(names, names.len - 2).to_owned()
     let schema: str = if names.len == 3 { b.ast.name(names, 0).to_owned() } else { "" }
-    if b.visible(b.now.part).is_empty() { return find_table(b.now.scope.seen(b.now.part), schema, table).is_some() }
-    b.look_for(schema, table)?.is_some()
+    b.has_table(schema, table)?
+}
+
+priv fn Binder.has_table(b: Binder, schema: str, name: str) -> bool fails { Error } {
+    if b.visible(b.now.part).is_empty() { return find_table(b.now.scope.seen(b.now.part), schema, name).is_some() }
+    b.look_for(schema, name)?.is_some()
 }
 
 /// The entry that a name before a dot means. `schema` is "" when there's none.
@@ -363,12 +437,38 @@ priv fn Binder.entry_named(b: Binder, schema: str, name: str) -> u32 fails { Err
                 if v.named && v.entry == i.to_u32() { fail hinted(wrong_table(name), "Perhaps you meant to reference the table alias \"${e.name}\".") }
             }
         }
-        fail detailed(wrong_table(name), "There is an entry for table \"${e.name}\", but it cannot be referenced from this part of the query.")
+        fail detailed(wrong_table(name), cannot_be_used(e.name))
     }
     fail broken("42P01", "missing FROM-clause entry for table \"$name\"", 0)
 }
 
 // ---- stars ----
+
+priv fn Binder.closed(mut b: Binder, all: [(str, u32)], part: Part) -> Vec<(str, Bound)> {
+    let out: Vec<(str, Bound)> = []
+    for (name, node) in all {
+        b.open(part)
+        out.push((name.clone(), b.close(node)))
+    }
+    out
+}
+
+/// The columns of the table of that name, if this query has one.
+fn Binder.all_of(mut b: Binder, schema: str, name: str, at: u32) -> Option<Vec<(str, u32)>> fails { Error } {
+    let out: Vec<(str, u32)> = []
+    if b.visible(b.now.part).is_empty() {
+        let .Some(which) = find_table(b.now.scope.seen(b.now.part), schema, name) else { return .None }
+        for i in 0..b.now.scope.table(which).columns.len() {
+            let place = Place { table: which.to_u32(), column: i.to_u32() }
+            out.push((column_at(b.now.scope, place).name.clone(), b.column_node(place, at)))
+        }
+        return .Some(out)
+    }
+    let .Some(entry) = b.look_for(schema, name)? else { return .None }
+    b.refuse_barred(entry)?
+    for i in 0..b.width(entry) { out.push((b.column_name(entry, i), b.column_of(entry, i, at))) }
+    .Some(out)
+}
 
 /// The columns that `*`, `t.*` or `s.t.*` stands for, with their names. `path` is what's before the star.
 pub fn Binder.star(mut b: Binder, path: sql.Names, part: Part, at: u32) -> Vec<(str, Bound)> fails { Error } {
@@ -376,11 +476,14 @@ pub fn Binder.star(mut b: Binder, path: sql.Names, part: Part, at: u32) -> Vec<(
     let out: Vec<(str, Bound)> = []
     let schema: str = if path.len > 1 { b.ast.name(path, path.len - 2).to_owned() } else { "" }
     let name: str = if path.len > 0 { b.ast.name(path, path.len - 1).to_owned() } else { "" }
+    if path.len > 0 && !b.outside.is_empty() && !b.has_table(schema, name)? {
+        if b.star_from_outside(schema, name, at)? is .Some(all) { return b.closed(all, part) }
+    }
     if b.visible(part).is_empty() {
         let s = b.now.scope.seen(part)
         let which = s.first
         if path.len > 0 {
-            which = find_table(s, schema, name) ?? fail Error { position: b.ast.position(at), ..no_table(s, schema, name) }
+            which = find_table(s, schema, name) ?? fail Error { position: b.ast.position(at), ..b.no_table_outside(name, no_table(s, schema, name)) }
         } else if s.tables.is_empty() || s.tables[0].hidden {
             fail b.error("42601", "SELECT * with no tables specified is not valid", at)
         }
@@ -392,7 +495,7 @@ pub fn Binder.star(mut b: Binder, path: sql.Names, part: Part, at: u32) -> Vec<(
     }
     let entries: Vec<u32> = []
     if path.len > 0 {
-        entries.push(try { b.entry_named(schema, name)? } catch { e => fail b.moved_to(e, at) })
+        entries.push(try { b.entry_named(schema, name)? } catch { e => fail b.moved_to(b.no_table_outside(name, e), at) })
     } else {
         for v in b.visible(part) { if v.bare { entries.push(v.entry) } }
     }
