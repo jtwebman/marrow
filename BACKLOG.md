@@ -637,7 +637,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: many threads that insert the same keys lose nothing and never get `23505` from it, and random statements give the same as stock.
 - note: what's there is in `docs/queries.md` under "ON CONFLICT", in `pkg/run/conflict.blood` and `rival.blood`. File format 4: a row's last change can name a step of its transaction (`Txn.next_step`), which `MERGE` and `FOR UPDATE` can use too. `Store.holder` says who has a key now, and `row.change_len` what a change adds to a row: count that before writing one.
 - note: it hasn't been through the full set (Linux, the Mac, fuzzing, long crash runs), nor `scripts/compat.sh`, so `docs/compat.md` still says 6 for upserts.
-- note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock.
+- note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ends both.
 
 ### S6-6c `ON CONFLICT DO SELECT`
 - status: todo
@@ -660,7 +660,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S2-10 Row locks without a change
 - status: todo
 - deps: S3-4d
-- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), and `pg_advisory_lock` and its kind (how migration tools keep each other out), kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
+- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), and `pg_advisory_lock` and its kind (how migration tools keep each other out), kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones. `ON CONFLICT` locks with `Write.Lock` too (`pkg/run/rival.blood`): once it doesn't, take its row about repeatable read out of the table in `docs/queries.md`, and the two rules for it out of `scripts/sql_diff.py` ("with a snapshot, ..").
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ### S6-8e Functions that do something

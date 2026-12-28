@@ -201,7 +201,9 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Repeatable read: a key that was deleted after the snapshot is used again | Works, and the transaction may then see two rows with one primary key | `40001` |
 | A unique value is taken, and another transaction is changing other columns of that row | Waits, then `23505` | `23505` at once |
 | `ON CONFLICT (b) DO NOTHING`, and another transaction is changing other columns of the row that's in the way | Waits | Leaves the new row out at once, unless `b` is the primary key |
-| Repeatable read: `ON CONFLICT`, and another transaction only has the row locked | `DO NOTHING` goes on | Waits |
+| Repeatable read: another transaction locked the row with a `DO UPDATE .. WHERE` that isn't true for it, after the snapshot | `DO NOTHING` goes on, and the row can be changed once it's unlocked | `DO NOTHING` waits, and changing the row gives `40001` (S2-10 changes both) |
+| `ON CONFLICT (a) DO UPDATE SET a = 4` on the row whose `a` is 4, while another transaction adds a row that refers to it | Waits, because the key is among the columns to set | Goes on, because the key stays the same |
+| An insert with `ON CONFLICT` waited because of another unique key, and meanwhile someone took the key that the clause is about | Goes on where it was: `23505` for the other key | Asks for the clause's key first, and waits for that |
 | `ON CONFLICT (a) WHERE b` with a `b` that isn't a boolean, or a table with the alias `excluded` | Works | `42804` and `42712` |
 | `DISTINCT ON (2)` where output 2 is there twice, and `ORDER BY` names it by what it is | `42P10`, because it takes the first of them for `ORDER BY` | Works |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
@@ -224,7 +226,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `DROP INDEX` while another transaction has read the table | Waits for it | Drops it. The other goes on with its snapshot |
 | A transaction that made or dropped an index changes the table, while others queue for it | Takes another lock behind them, and may get `40P01` | Has all it needs, and goes on |
 | Someone waits for a table that several others hold, and one of those waits for them | `40P01` at once | `40P01` as soon as the holders that aren't part of the circle are done, because it waits for one at a time |
-| Going back to a savepoint after making an index | Lets go of the table | Holds the table until the transaction ends |
+| Going back to a savepoint, or a mistake after one, when a table was changed or got an index since | Lets go of the table | Holds the table until the transaction ends |
 | `GROUP BY` or `DISTINCT` where equal values look different, such as `1.0` and `1.00` | Shows any of them | So do we, but it may be another |
 | A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
