@@ -24,6 +24,9 @@ Every change gives the table a new stamp. That's how plans that are kept find ou
 - **A dropped column keeps its place.** It loses its name, its default and `NOT NULL`, and nothing finds it any more, but the rows still have what was in it. Postgres does the same, and its tools rely on it: the numbers in `pg_attribute` have gaps. Rows that are written later have a null there, so a changed row lets go of what it had. Dropped columns count towards the 1,600 that a table can have, until its rows are written again.
 - **A row can have fewer columns than its table:** it's older than the last ones. What it lacks reads as the column's **missing value**, which the catalog keeps with the column, or as null. The missing value is worked out once, when the column is added, so `DEFAULT now()` gives every old row the same time. Changing the default later doesn't change it. A row that's written again gets the value itself.
 - **When adding a column does write every row:** if its default gives each row something else (`random()`, `nextval()`, `serial`, identity), if it's a generated column, or if the value is longer than 2 KB, because every plan would have to carry it.
+- **How every row is written again** (`pkg/run/remake.blood`): into new trees, which belong to the transaction, and then the indexes are filled from those. Whoever has an older snapshot still reads the old trees, so nobody sees a mix, and after a crash or a mistake there's only the old table. It stops and goes on like building an index, and a row that was begun is all that's ever done twice.
+- **`serial`, identity and `nextval()` number the old rows in the order of the table's key,** or in the order they were added if it has none. Postgres goes by where they lie on disk, which changes when a row does.
+- **`attmissingval`** in `pg_attribute` is `text` here, with the same characters in it. Postgres calls it `anyarray`.
 
 ## Names in expressions
 
