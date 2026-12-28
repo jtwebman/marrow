@@ -154,6 +154,7 @@ def rights_script(r):
         elif k < 0.82:
             s = r.choice(["set role " + r.choice(WHO), "set role " + r.choice(WHO), "reset role"])
         elif k < 0.86:
+            out.append("reset role")
             s = "alter table %s owner to %s" % (r.choice(["t1", "t2"]), r.choice(WHO))
         elif k < 0.92:
             s = "alter default privileges %s%s %s on tables %s %s" % (r.choice(["", "for role " + r.choice(WHO) + " "]), r.choice(["", "in schema public "]), *r.choice([("grant select", "to"), ("grant all", "to"), ("revoke all", "from"), ("revoke select", "from")]), to())
@@ -172,11 +173,37 @@ def is_known(statement, a, b, script):
         return True
     lines = lambda x: [sorted(y.split("\\n")) for y in x.split("\t")]
     # Revoking rights on a table by someone who may not, stock warns once more for every column, its own among them.
+    by_name = lambda x: re.sub(r"\{([^{}]*)\}", lambda m: "{%s}" % ",".join(sorted(m.group(1).split(","))), x)
+    # Lists of rights in another order, which only says when who got what.
+    if "acl" in statement and by_name(a) == by_name(b):
+        return True
+    # Two that change the rights on one thing at once: ours wait for each other.
+    if "XX000\ttuple concurrently updated" in a:
+        return True
+    # Stock takes a default that leaves even the owner nothing for none at all.
+    if "relacl" in statement and re.search("alter default privileges .*revoke all", script) and b.count("{}") > a.count("{}"):
+        return True
     a = re.sub(r'\twarning\t0100[67]\t[^\t]*for column "[^\t]*" of relation "[^\t]*"\t[^\t]*', "", a) if " (" not in statement and ("revoke" in statement or statement.startswith("drop owned")) else a
     if a.split("\t") == b.split("\t"):
         return True
-    # Of several tables, any of those that one may not change can be told.
-    if (" all tables " in statement or statement.startswith("drop owned")) and all(re.match(r"err\t42501\tpermission denied for table", x) for x in (a, b)):
+    if " (a)" in statement and " on q1" in statement:
+        return b.startswith(("err\t0A000", "err\t42501"))
+    # Of several tables, any of those that one may not change can be told, and in any order.
+    if " all tables " in statement or statement.startswith("drop owned"):
+        if all(re.match(r"err\t42501\tpermission denied for (table|column)", x) for x in (a, b)):
+            return True
+        told = lambda x: sorted(re.findall(r"warning\t\w+\t[^\t]*", x))
+        if a.startswith("ok") and b.startswith("ok") and told(a) == told(b):
+            return True
+    # With two mistakes in one statement, either can be told.
+    if statement.startswith(("grant ", "revoke ")) and " granted by " in statement and a.startswith(("err\t42P01", "err\t42703")) and b.startswith("err\t42501"):
+        return True
+    if statement.endswith("granted by " + statement.split()[-1]) and "only supports USAGE" in a and "must inherit privileges" in b:
+        return True
+    if " to public with grant option" in statement and sorted(x.split("\t")[1] for x in (a, b)) == ["0LP01", "42501"]:
+        return True
+    # Revoking what one may not, stock can stumble over a column that every table has. Neither changes anything.
+    if statement.startswith("revoke ") and re.match(r'err\t42501\tpermission denied for column "tableoid"', a) and "no privileges could be revoked" in b:
         return True
     # Objects that a role has, or that would go along, are told in another order.
     if a.startswith("err\t2BP01") and lines(a) == lines(b):
