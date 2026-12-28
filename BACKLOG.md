@@ -636,7 +636,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-5 `ALTER TABLE` and `COMMENT`
 - status: doing
-- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE` and `VALIDATE CONSTRAINT` (`docs/altering.md`). Left: foreign keys, defaults of new columns, types, primary keys.
+- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. Left: defaults of new columns, types, primary keys.
 - deps: S4-3d
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
@@ -669,10 +669,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: psycopg's and node-postgres's own examples work, and with random transactions and crashes every listener hears of exactly the commits it should.
 
 ### S2-10 Row locks without a change
-- status: doing
+- status: done
 - deps: S3-4d
-- note: `FOR UPDATE`, `FOR NO KEY UPDATE` and `FOR SHARE` work, with `OF`, `NOWAIT` and `SKIP LOCKED`, in joins, subqueries and `WITH` ("`FOR UPDATE` and its kin" in `docs/queries.md`, "Rows held without a change" in `docs/storage.md`). `Write.Lock` is gone: `UPDATE` and `ON CONFLICT` hold rows with `Store.hold_row` too, so a row that was only held gives nobody `40001`. `KIND=locks scripts/sql-diff.sh` compares three sessions with stock.
-- next: `FOR KEY SHARE` (`0A000` now). It must go on beside an open or newer change that leaves every unique key alone, so it has to look at older versions as `Store.keep_key` does. For that an `UPDATE` that changes a unique column must hold the row as `.Update`. And `FOR UPDATE` on a row that others refer to by a unique key other than the primary one must hold that key's entry too: today a new row can refer to it meanwhile.
+- note: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE` work, with `OF`, `NOWAIT` and `SKIP LOCKED`, in joins, subqueries and `WITH` ("`FOR UPDATE` and its kin" in `docs/queries.md`, "Rows held without a change" in `docs/storage.md`). `Write.Lock` is gone: `UPDATE` and `ON CONFLICT` hold rows with `Store.hold_row` too, so a row that was only held gives nobody `40001`. `KIND=locks scripts/sql-diff.sh` compares three sessions with stock.
+- note: `FOR KEY SHARE` holds the row and its entry in every plain unique index (`Store.hold_key`), and `FOR UPDATE` the entries by which foreign keys refer to it. An `UPDATE` that changes such a key deletes the entry, so it's kept out without holding anything extra. S2-10c has to give rows in a query in `FROM` the same `Marked.indexes`.
 - do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), kept in memory with a limit as the advisory locks are. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
@@ -711,7 +711,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-7 Foreign keys
 - status: doing
-- note: `CREATE TABLE` makes them with every action, and rows are kept by them (`pkg/catalog/foreign.blood`, `pkg/run/bonds.blood`, `pkg/store/keeps.blood`, "Foreign keys" in `docs/queries.md`). It needed only the keeping of keys from S2-10, whose `FOR KEY SHARE` can use `Store.keep_key`. `DEFERRABLE` and `SET CONSTRAINTS` work too (`pkg/run/late.blood`): a check that waits is a record in a queue of the transaction, so whoever adds another kind of check that waits (`UNIQUE DEFERRABLE`, still `0A000`) can use the same one. Still to come, with S6-5: `ALTER TABLE .. ADD CONSTRAINT .. FOREIGN KEY`, `NOT VALID`, `VALIDATE`, `DROP CONSTRAINT`; and dumps, which need `ALTER TABLE` because tables can refer to each other. Until then a dump of a database with foreign keys is refused.
+- note: `CREATE TABLE` makes them with every action, and rows are kept by them (`pkg/catalog/foreign.blood`, `pkg/run/bonds.blood`, `pkg/store/keeps.blood`, "Foreign keys" in `docs/queries.md`). It needed only the keeping of keys from S2-10, whose `FOR KEY SHARE` can use `Store.keep_key`. `DEFERRABLE` and `SET CONSTRAINTS` work too (`pkg/run/late.blood`): a check that waits is a record in a queue of the transaction, so whoever adds another kind of check that waits (`UNIQUE DEFERRABLE`, still `0A000`) can use the same one. `ALTER TABLE` adds, validates and drops them on tables that are there (`pkg/run/proof.blood`), and a dump has them.
 - deps: S6-4
 - do: Every action, `DEFERRABLE`, self-references and `NOT VALID`.
 - done when: random changes on several threads never leave a row without its parent, and errors match stock.

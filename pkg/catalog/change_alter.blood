@@ -111,13 +111,31 @@ fn Change.hold_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t: 
     .Some(c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else"))
 }
 
+/// Holds a table so that others can go on changing its rows, but nothing else about it. Whoever changes a row keeps to
+/// the constraints that aren't valid yet, so all that VALIDATE CONSTRAINT looks for is there already. The lock on the tree
+/// keeps out another VALIDATE.
+fn Change.hold_rules(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, id: u32, schema: str) -> Option<Table> fails { store.Stop, expr.Error } {
+    c.lock(s, mut t, id, .Together)?
+    if c.stale { return .None }
+    let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+    c.lock(s, mut t, table.tree.id, .Alone)?
+    if c.stale { .None } else { .Some(table) }
+}
+
+priv fn only_validates(ast: sql.Ast, actions: sql.List<sql.Action>) -> bool {
+    for i in 0..actions.len { if !(ast.action(ast.item(actions, i)) is .ValidateConstraint { .. }) { return false } }
+    actions.len > 0
+}
+
 fn Change.plan_alter(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, kind: sql.DropKind, name: sql.Id<sql.From>, if_exists: bool, actions: sql.List<sql.Action>, x: Session, counters: Counters) fails { store.Stop, expr.Error } {
     let n = name_of(ast, name, x, true)?
     let .Some(it) = c.find_altered(s, mut w, v, x, n, kind, if_exists)? else { return }
     match it {
         .Table { id, schema, .. } => {
             if kind is .Index { fail refused("42809", "\"${n.name}\" is not an index") }
-            let .Some(table) = c.hold_table(s, mut w, mut t, v, id, schema)? else { return }
+            let found = if only_validates(ast, actions) { c.hold_rules(s, mut w, mut t, v, id, schema)? } else { c.hold_table(s, mut w, mut t, v, id, schema)? }
+            let .Some(table) = found else { return }
+            if c.awaited.contains(id) { fail c.awaiting(s, mut w, v, id, "ALTER TABLE")? }
             c.alter_table(s, mut w, mut t, v, ast, actions, table, x, counters)?
         }
         .Index { id, table, schema } => {
@@ -177,7 +195,7 @@ fn Change.alter_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t:
         if c.facts.more_relations.is_empty() && c.facts.more_rules.is_empty() { break got? }
         c.learn(s, mut w, v, .Some(old.schema_id))?
     }
-    let Altered { a, foreign, made } = move done
+    let Altered { a, made } = move done
     for note in a.notices { c.notices.push(note.clone()) }
     c.plan_dropped(s, mut w, mut t, v, a, old, x)?
     if c.stale { return }
@@ -201,10 +219,11 @@ fn Change.alter_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t:
     if c.stale { return }
     let makes: Vec<Task> = []
     used = c.number_all(s, mut new, mut makes, used)?
-    c.add_foreign_keys(s, mut w, mut t, v, ast, x, mut new, foreign, false, used)?
+    c.add_foreign_keys(s, mut w, mut t, v, ast, x, mut new, a.foreign, false, used)?
     if c.stale { return }
     if new.key() != old.key() { fail unsupported("adding or dropping a primary key", 0) }
-    if new.rules.any({ r => r.kind is .ForeignKey && r.valid && !old.rules.any({ x => x.id == r.id && x.valid }) }) { fail unsupported("adding a foreign key to a table that's there", 0) }
+    c.find_parents(s, mut w, mut t, v, old, new)?
+    if c.stale { return }
     new.find_unsure()
     c.put_in_place(old, new, makes)?
     for tree in old.trees() { if !new.has_tree(tree.id) { c.tasks.push(.DropTree { tree }) } }
@@ -215,20 +234,37 @@ priv fn Table.has_tree(t: Table, id: u32) -> bool {
     false
 }
 
-/// What the rows must be looked at for: constraints that weren't there before, or that didn't hold for all rows.
-fn chores_of(old: Table, new: Table) -> Option<Chores> {
-    let out = Chores { table: new.clone(), nulls: [], checks: [], builds: [] }
+/// Whether rows may break a constraint that all of them must keep to from now on.
+priv fn Table.has_doubts(new: Table, old: Table, r: Rule) -> bool {
+    if !r.valid || old.rules.any({ x => x.id == r.id && x.valid }) { return false }
+    // A foreign key asks for nothing where its columns are null, as new ones are.
+    !(r.kind is .ForeignKey && r.columns.all { i => i.to_u64() >= old.columns.len() && new.columns[i].missing.is_none() })
+}
+
+/// Holds the tables that foreign keys in doubt refer to, and finds out what they're like.
+fn Change.find_parents(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, old: Table, new: Table) fails { store.Stop, expr.Error } {
+    let ids: Vec<u32> = []
+    for r in new.rules { if r.foreign is .Some(f) && f.view().table != new.id && new.has_doubts(old, r) && !ids.contains(f.view().table) { ids.push(f.view().table) } }
+    for id in ids { c.lock(s, mut t, id, .Together)? }
+    if c.stale { return }
+    for id in ids { c.parents.push(c.reader.table_at(s, mut w, v, id)? ?? fail damaged("table $id is missing")) }
+}
+
+/// What the rows must be looked at for.
+fn chores_of(old: Table, new: Table, move parents: Vec<Table>) -> Option<Chores> {
+    let out = Chores { table: new.clone(), nulls: [], checks: [], foreign: [], parents, builds: [] }
     for i in 0..new.rules.len() {
         let r = new.rules[i]
-        if !r.valid || old.rules.any({ x => x.id == r.id && x.valid }) { continue }
+        if !new.has_doubts(old, r) { continue }
         match r.kind {
             .NotNull => for c in r.columns { out.nulls.push(c) }
             .Check => out.checks.push(i)
-            .Unique => out.builds.push(.Rule(i))
-            _ => ()
+            .Unique => if old.index(r.index) is .None { out.builds.push(.Rule(i)) }
+            .ForeignKey => out.foreign.push(i)
+            .PrimaryKey => ()
         }
     }
-    if out.nulls.is_empty() && out.checks.is_empty() && out.builds.is_empty() { .None } else { .Some(out) }
+    if out.nulls.is_empty() && out.checks.is_empty() && out.foreign.is_empty() && out.builds.is_empty() { .None } else { .Some(out) }
 }
 
 /// The numbers of the indexes that are still empty.
@@ -284,7 +320,7 @@ fn Change.number_all(mut c: Change, s: store.Store, mut table: Table, mut makes:
         table.rules[i].place = 0
         table.rules[i].place = table.next_rule_place()
         used += 1
-        if !(table.rules[i].kind is .PrimaryKey | .Unique) { continue }
+        if !(table.rules[i].kind is .PrimaryKey | .Unique) || table.rules[i].index != 0 { continue }
         table.rules[i].index = c.id(s, used)?
         used += 1
         if table.rules[i].kind is .PrimaryKey { continue }

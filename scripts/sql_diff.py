@@ -1060,6 +1060,9 @@ def allowed(statement, a, b, before, script):
         return "queries don't wait for TRUNCATE"
     if a == "waits" and b.startswith("err\t40P01") and re.search(r"\bfor share\b", script) and who_waits(before, script):
         return "a deadlock with one of several that share a row is told at once"
+    # heap_lock_updated_tuple goes on to the row's newer versions and waits there, whatever the clause says.
+    if a == "waits" and re.search(r"\bfor key share( of [a-z, ]+)? (nowait|skip locked)", statement) and re.search(r"(?m)^(@\d )?update ", script) and re.search(r"\bfor update\b", script):
+        return "stock waits for a row that was changed and then locked, even with NOWAIT and SKIP LOCKED"
     if a.startswith("err") and b.startswith("err") and a.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
         return "a mistake that stock doesn't say the place of"
     if a == "waits" and statement.startswith(("drop", "truncate", "alter")):
@@ -1088,7 +1091,7 @@ def allowed(statement, a, b, before, script):
         return "the order of rows that are sorted alike"
     if a.startswith("ok\tALTER TABLE") and b.startswith("err\t40001") and "not null" in statement:
         return "NOT NULL while the transaction still sees a null"
-    if statement.startswith("alter table") and a.startswith("err") and b.startswith("err") and a.split("\t")[1] != b.split("\t")[1] and several_actions(statement):
+    if statement.startswith("alter table") and a.startswith("err") and b.startswith("err") and a.split("\t")[1:3] != b.split("\t")[1:3] and several_actions(statement):
         return "the first of two mistakes"
     if "\tKey ((" in a and a.lower() == b.lower():
         return "an index's expression as it was written"
@@ -1283,7 +1286,7 @@ def main():
         skip = True
         wrong += 1
         if wrong <= 25:
-            print("\n".join(s[:600] for s in script[:2] + script[2:][-5:]), "\n  stock:", a[:700], "\n  ours: ", b[:700], "\n")
+            print("\n".join(s[:600] for s in script[:7] + script[7:][-6:]), "\n  stock:", a[:700], "\n  ours: ", b[:700], "\n")
     print("%d statements in %d scripts, %d scripts differ" % (len(statements), lines.count("---"), wrong), dict(counts), dict(skipped))
     sys.exit(1 if wrong else 0)
 

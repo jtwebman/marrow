@@ -75,7 +75,7 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 
 ## `FOR UPDATE` and its kin
 
-`FOR UPDATE`, `FOR NO KEY UPDATE` and `FOR SHARE` hold the rows that a query gives until the transaction ends, so that nobody changes them meanwhile. With `SKIP LOCKED` they hand out jobs: each goes to one worker, and nobody waits.
+`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE` hold the rows that a query gives until the transaction ends, so that nobody changes them meanwhile. With `SKIP LOCKED` they hand out jobs: each goes to one worker, and nobody waits.
 
 ```sql
 UPDATE jobs SET state = 'taken' WHERE id =
@@ -88,11 +88,13 @@ UPDATE jobs SET state = 'taken' WHERE id =
 4. **Repeatable read:** a row that was changed or deleted since the snapshot gives `40001`. One that was only held doesn't.
 5. **`NOWAIT`** gives `55P03`. If one table has several clauses, the strongest counts, and `NOWAIT` goes before `SKIP LOCKED`, which goes before waiting.
 
+- **`FOR KEY SHARE` only needs the row's unique keys to stay.** It goes on beside someone's change of other columns and gives the row as it was, under repeatable read too. If a unique key was changed or the row deleted, it waits, and then gives the row as it is now (or `40001`).
+- **`FOR UPDATE` keeps out rows that would refer to this one,** by whichever unique key. The others don't.
 - **`OF` names tables** as `FROM` calls them. Without it, all tables there are held, also those in its joins. Not those of a query in `WITH`, whose own `FOR UPDATE` counts.
 - **A row that the same statement has changed is left out**, as in Postgres.
 - **Portals:** whoever fetches a few rows at a time holds only those. An `INSERT`, `UPDATE` or `DELETE` in between doesn't make the rest be read, unlike with other queries, because that would hold it too. The query tells later changes from what it saw by the transaction's steps. A statement that changes tables does make it read the rest.
 - **It holds its tables together with others,** as a change does, so nobody drops or alters them meanwhile. In a read-only transaction it's refused (`25006`).
-- **Memory:** each row takes 160 bytes until the transaction ends. If there's no room it's `53200` (R55 in `storage.md`).
+- **Memory:** each row takes 160 bytes until the transaction ends. With `FOR KEY SHARE` it's as much again for every other unique key of the table, and with `FOR UPDATE` for every one that a foreign key refers to. If there's no room it's `53200` (R55 in `storage.md`).
 
 ## Advisory locks and `pg_sleep`
 
@@ -121,6 +123,7 @@ A query on one table goes straight from the table to its answer. Everything else
 
 - **Every step does one thing: put rows in a batch, or say that there are no more.** It asks the steps it reads from for batches in the same way, so a new kind of step (grouping, `UNION`, a subquery) needs nothing from the others. A batch needn't be full: a step that has some rows and would have to work for the next ones may hand over what it has, since a `LIMIT` may not want more. So never ask again with a batch that has rows in it, unless there's a stop.
 - **The plan and what's going on in it are apart.** Plans are kept and shared. Each run has its own state for every step.
+- **A mistake in a row counts only when that row is wanted.** How many rows a step works out at once depends on the memory there is. So if the fifth row of a batch can't be worked out, the four before it are handed on, and the error comes with the next call, if there is one. Without this, `EXISTS (..)`, `LIMIT` or a join with an empty side would give rows with little memory and an error with more.
 - **A stop goes through all steps up to the caller.** Each keeps its place, and rows that are in a batch by then count. The next call finds its way down again, and only the step that stopped goes on.
 - **Rows between steps have only the columns that a later step needs.** Expressions are compiled for the places these have in their step's input.
 - **Each step that holds rows has a share of the statement's memory,** and goes to the temporary file past it, as sorting does.
@@ -133,6 +136,7 @@ A query on one table goes straight from the table to its answer. Everything else
 - **By key:** if the rows so far say what the other table's key is, or how it begins, each looks up its matches. The same goes for any of its indexes.
 - **An index's order saves the sort** with a `LIMIT`, if all other tables are looked up from the one that gives it. Such a join never changes to hashing, which would lose the order.
 - **By hash:** otherwise both sides are read in turns, and the first that ends while everything still fits is held and the other one goes past it. So the small side is held without anyone knowing sizes.
+- **An empty side ends a join early.** Before anything else it finds out whether both sides have rows, in the same order however much memory there is. A left join begins with its left side, and never reads the right one if that has none.
 - **By merging:** if neither side fits, both are sorted by the join's columns through the temporary file, and rows with the same key meet. If even one key has more rows than fit, they come in several lots, and the other side's rows with that key are read again for each. A join without an equality is this with one key for all.
 - **Looking up many rows one by one can cost more than reading the whole table.** So a join by key guesses how big the table is, and changes to a hash join once the lookups have cost as much as reading it all would. A row fetched through an index counts as a lookup too. At worst that takes twice as long as the better way.
 - **Keys** are the bytes that sorting uses, after both sides became one type, so `1.0` meets `1.00` and `'a'` meets `'a '` as a `char(n)`. The hash has a secret seed.
@@ -188,6 +192,7 @@ A query on one table goes straight from the table to its answer. Everything else
 - **Give the referring columns an index** if rows of the other table are ever deleted or get another key. As in Postgres nobody makes one for you, and without it each such key reads the whole table.
 - **The queue** holds one record for each such row and key. What doesn't fit in the statement's memory goes to the temporary file.
 - **Both tables are held** as long as the transaction changes rows that matter to the constraint, so neither can be dropped, emptied or altered meanwhile. `CREATE TABLE .. REFERENCES` waits for those who change the other table.
+- **One that isn't valid** (`NOT VALID`) holds for every row that's added, and for those whose referring columns or key change. `docs/altering.md` tells how `VALIDATE CONSTRAINT` goes through the rest.
 - **Repeatable read:** a row can only refer to one that the transaction's snapshot shows (`23503`), and one that was deleted since is `40001`. `CASCADE` and the others look for rows with a new snapshot, and stop with `40001` if one of them was added or changed since the transaction's own.
 
 ## Rows that must be held
@@ -253,12 +258,12 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `ON CONFLICT (b) DO NOTHING`, and another transaction is changing other columns of the row that's in the way | Waits | Leaves the new row out at once, unless `b` is the primary key |
 | A row that others can refer to by `a` or by `b` gets another `a`, and before that's committed someone adds a row that refers to its `b` | Waits | Goes on, because `b` stays the same |
 | A deadlock with one of several transactions that share a row | Told once the others have ended, because it waits for one at a time | Told at once |
-| `FOR UPDATE` on a row, while another transaction adds one that refers to it by a unique key other than the primary one | The other one waits | It goes on (S2-10) |
 | `ON CONFLICT (a) DO UPDATE SET a = 4` on the row whose `a` is 4, while another transaction adds a row that refers to it | Waits, because the key is among the columns to set | Goes on, because the key stays the same |
 | An insert with `ON CONFLICT` waited because of another unique key, and meanwhile someone took the key that the clause is about | Goes on where it was: `23505` for the other key | Asks for the clause's key first, and waits for that |
 | `ON CONFLICT (a) WHERE b` with a `b` that isn't a boolean, or a table with the alias `excluded` | Works | `42804` and `42712` |
 | `DISTINCT ON (2)` where output 2 is there twice, and `ORDER BY` names it by what it is | `42P10`, because it takes the first of them for `ORDER BY` | Works |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
+| `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` | Waits all the same | Fails or skips it |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |
 | A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | Skips the row, if it uses the index | The same, but it may choose another index |
@@ -282,7 +287,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `DROP INDEX` waits for a table, and someone who uses the table already needs a row of a third one who queues behind it | Lets the third one go first | `40P01` for one of them |
 | Going back to a savepoint, or a mistake after one, when a table was changed, emptied, dropped or got an index since | Lets go of the table | Holds the table until the transaction ends |
 | `GROUP BY` or `DISTINCT` where equal values look different, such as `1.0` and `1.00` | Shows any of them | So do we, but it may be another |
-| A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
+| A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours, but not on memory, unless something like `LIMIT` or `EXISTS` stops a join early: one that sorts has read both sides by then. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
 | A row waited for someone who changed its `b`, and the condition is `b IN (SELECT ..)`, `NOT IN` or a correlated `EXISTS` | May look for the new `b` only among the rows that matched the old one, depending on its plan. So it can leave a row out, or with `NOT` change one that no longer fits | Looks at all rows of the query |
 | `WITH x AS (INSERT ..) SELECT .. FROM x LIMIT 1`, and a later row of `x` can't be stored | Gives rows until it meets that one, so a client that reads few at a time gets some before the error | All of `x` runs before its first row is read, so there's only the error |
@@ -310,9 +315,9 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `FOR KEY SHARE`, `FOR UPDATE` on system tables, and `FOR UPDATE` that reaches into a query in `FROM` that reads tables: put it in that query, or name the other tables with `OF`.
-- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`, and a dump of a database that has foreign keys.
-- In `ALTER TABLE`: adding a foreign key or a primary key, dropping a primary key, `ADD COLUMN` with a default, `serial`, identity or `GENERATED`, `ALTER COLUMN .. TYPE`, `SET EXPRESSION`, and `ADD CONSTRAINT .. USING INDEX`. `docs/altering.md` tells how the rest works.
+- `FOR UPDATE` on system tables, and `FOR UPDATE` that reaches into a query in `FROM` that reads tables: put it in that query, or name the other tables with `OF`.
+- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`.
+- In `ALTER TABLE`: adding or dropping a primary key, `ADD COLUMN` with a default, `serial`, identity or `GENERATED`, `ALTER COLUMN .. TYPE`, and `SET EXPRESSION`. `docs/altering.md` tells how the rest works.
 - Aggregates and `GROUPING` that belong to the query around the one they're in, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
