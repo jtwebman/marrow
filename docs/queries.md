@@ -208,7 +208,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `ROLLUP`, `CUBE` and `GROUPING SETS`, `bool_and` and the statistical aggregates, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
+- `ROLLUP`, `CUBE` and `GROUPING SETS`, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.

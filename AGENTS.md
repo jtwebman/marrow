@@ -83,7 +83,7 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - `scripts/check.sh` runs the tests twice, unoptimised and as a release is built (`blood test --release`), and takes minutes. A release leaves out those that need the interpreter.
 - Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
 - `blood test` remembers what passed. `BLOOD_NO_VERDICT_CACHE=1` runs it again anyway.
-- `s.clear()` on a `str` makes every `std.Tape` test that reaches it `refused` ("host effects require native execution"), so it tests nothing (Blood issue 9142). Write `s = ""`. `refused` is never fine: read that count too.
+- `refused` in the tests' results is never fine: read that count too.
 - `blood lint` exits 1 for a warning, which fails the full set. Advice doesn't.
 - `"$CONST"` in a string isn't bound: write `"${CONST}"`. `??` binds looser than `==`, so write `(a ?? b) == c`.
 - `dbg` shows nothing for a test that passes, or that runs out of time.
@@ -124,7 +124,6 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - `dbg` prints nothing in `blood test --release`. Use `std.test.fail_msg`.
 - A struct with `priv` fields can't be built with a literal outside its package.
 - Two `scripts/linux.sh` runs from one checkout cancel each other too. Copy the sources to a folder of their own for each.
-- `str.clear()` in code that a `std.Tape` test reaches makes Blood refuse the test. Assign `""`.
 - `a ?? b is .X` reads as `a ?? (b is .X)`. Write `(a ?? b) is .X`.
 - `faultdisk.Control.arm` counts from the moment it's armed, and `.ReadError` also hits plain opens and flushes of a folder.
 - `for x in move xs` hands over the elements.

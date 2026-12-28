@@ -394,7 +394,13 @@ def make(seed, count):
             x = value_text(r, a, True)
             ask("cmp", a, b, x, x if r.random() < 0.2 else value_text(r, b, True))
         else:
-            how = r.choice(["count", "sum", "avg", "min", "max"])
+            how = r.choice(["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "bit_and", "bit_or", "bit_xor", "any_value"] + ["var_pop", "var_samp", "stddev_pop", "stddev_samp"] * 2)
+            if how in ("bool_and", "bool_or") and r.random() < 0.8:
+                t = "bool"
+            if how.startswith("bit") and r.random() < 0.8:
+                t = r.choice(["int2", "int4", "int8"])
+            if how.startswith(("var", "std")) and r.random() < 0.8:
+                t = r.choice(["int2", "int4", "int8", "numeric", "numeric", "numeric", "float4", "float8"])
             if t in ("name", "char") and how in ("min", "max"):
                 t = "text"  # as the binder casts it
             if t == "time" and how in ("sum", "avg"):

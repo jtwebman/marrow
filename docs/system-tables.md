@@ -23,5 +23,6 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 - Numbers of objects differ. Those of Postgres's own tables, types and functions are the same.
 - Columns for things that Marrow doesn't have are 0, null or false: sizes in pages, access rights, toast tables, `relfrozenxid`, and the type that each table has in Postgres (`reltype`). `reltuples` is -1, "not counted".
 - `adbin`, `conbin`, `indexprs` and `indpred` hold the expression as SQL, and not Postgres's inner form. `pg_get_expr` gives the same text as in Postgres.
+- `pg_get_constraintdef(oid, true)` and `pg_get_indexdef(oid, 0, true)` give the same text as without `true`. Postgres leaves out some parentheses there.
 - `ctid`, `xmin` and the other hidden columns aren't there.
 - `pg_depend` has what belongs to tables, indexes, constraints, defaults and sequences, and not what an expression needs.
