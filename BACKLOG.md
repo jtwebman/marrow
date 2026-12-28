@@ -15,7 +15,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 3. **The values apps store:** S6-10 dates and `bytea`, S6-10c enums, S6-10a time zones, S6-10b JSON, S6-8 numbers that count up, S6-8b UUIDs.
 4. **Data that stays right:** S6-6 `ON CONFLICT`, S2-10 row locks and waiting jobs, S6-7 foreign keys.
 5. **Living with an app for years:** S4-3d and S6-5 `ALTER TABLE`, S4-3c and S6-14 what ORMs and migration tools read, S6-13 passwords and TLS, S6-13b who sees which rows and columns, S6-13c which user and trace a query is for, S2-8c small files.
-6. **Then:** S6-3b, S6-6b, S6-11 window functions, S4-3j formatting, S6-9 views, search (S6-15 to S6-17), and tables made for a job (S6-21, S6-22).
+6. **Then:** S6-3b, S6-6b, S6-11 window functions, S4-3j formatting, S6-9 views, search (S6-15 to S6-17), and tables made for a job (S6-21, S6-22), and Marrow inside programs in other languages (S6-23).
 
 ### S0-D Release 0.0.1
 - status: doing
@@ -27,6 +27,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 ### S0-E `marrow dump` and `marrow load`
 - status: doing
 - deps: S4-3f
+- found (2026-12-27): 400 random databases (695 tables, 2,498 rows) are the same in Marrow and in stock after a dump. Waits for the full set, and for indexes (S6-4).
 - note: the user's call (2026-12-27): no promise before 1.0 that a newer version opens an older file, so people need a way to move. 0.0.1 must have it, or nobody can leave it.
 - do: `apps/marrow/dump.blood` on `Connection.definitions` (`pkg/marrow/dump.blood`) and `Table.script` (`pkg/catalog/script.blood`). Indexes from `CREATE INDEX` go after a table's rows (S6-4), and so must everything that later steps add to the catalog: sequences, foreign keys, views, enums, comments, roles. **A task that adds a kind of thing to the catalog isn't done before a dump has it.**
 - done when: `scripts/dump-diff.sh` finds no difference between random databases, their dumps loaded into Marrow, and the same dumps loaded into stock.
@@ -259,6 +260,13 @@ None right now.
 - deps: S4-3a, S3-4d
 - do: count what expressions make against the memory limit before it's made. Today they aren't counted, so one query with 300 columns of `''::char(10485760)`, or of a 10 MB parameter joined with `||`, takes gigabytes and ends the whole server. Kept plans aren't counted either: 128 for each loop (`PLAN_SETS`), each with a text of up to 16 KB, its tree, and a plan that grows with the table's columns. Nor is what `catalog.Reader` holds while a statement runs, such as every table of a schema that's dropped. Also: a row of about 200 MB closes the connection without an error (40 MB is fine).
 - done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
+
+### S4-1g Rows whose primary key changes while someone waits for them
+- status: doing
+- deps: S4-1, S2-7
+- do: an update that changes a primary key deletes the row under the old key and inserts it under the new one. In read committed, an `UPDATE` or `DELETE` that waited for that row found it gone and left it out, where Postgres follows it to its new key. The deleted row keeps the key it went to (R41, R42 in `docs/storage.md`), and the statement follows it.
+- done when: scripts of several sessions that change keys give the same rows and errors as stock, in read committed and repeatable read, also with joins, swapped keys and crashes in between.
+- note: found by the random comparison of joins on 2026-12-27. `FOR UPDATE` and `ON CONFLICT` need the same when they come.
 
 ### S4-3e `COPY` in the library
 - status: done
@@ -630,6 +638,14 @@ Before step 5, because everything should work before we test connections and spe
 - note: the user's idea (2026-12-27), see `plan.md`. `std.sys.MemFs` won't do: it copies the whole file on every write.
 - do: a layer for `std.sys.Fs` that keeps files as blocks in memory and counts them in the budget. `:memory:` for the library, the shell and `marrow serve`; each `open` gets its own. The docs explain how a Blood program puts in storage of its own.
 - done when: the library's and server's tests also run on it, a full one gives `53100` or `53200` and goes on, and closing it gives all of its memory back.
+
+### S6-23 `mlib`: Marrow inside programs in other languages
+- status: todo
+- deps: S0-D, S6-18b, S4-3c
+- note: the user's idea (2026-12-27), "a mlib like pglib to do the same thing". Today only Blood programs can use Marrow without a server. PGlite does this for Postgres in JavaScript, and bloodgres aims at it too.
+- do: a small C interface (open, close, query with values, prepare, step, cancel, the last error with its SQLSTATE) in a package of its own, built with `blood build --emit cdylib` and `staticlib` and a generated header. A second entry takes and gives Postgres's wire messages, as PGlite does, so that existing drivers and ORMs run on it without a socket. Then packages: npm (Node first, the browser with the WebAssembly work under "Later") and Python. Ours has what PGlite doesn't: many connections at once, and no Postgres inside.
+- rule: `@export` counts as FFI. The engine's packages stay without it; only this one has it, and no `std.Unsafe` where Blood lets us do without. A mistake inside must come back as an error, not end the caller's process: Blood's libraries return zero after a trap, so test that with a program that makes one happen.
+- done when: the same tests as the Blood library's pass from C, Node and Python on all three systems, memory is given back on close (address sanitizer), and wrong use (null, a closed handle, two threads) gets an error.
 
 ### S6-19 `marrow lint`
 - status: todo

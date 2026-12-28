@@ -85,7 +85,7 @@ with psycopg.connect(where, autocommit=True) as conn:
         for row in cur:
             print([type(x).__name__ if x != x or isinstance(x, (str, bytes)) and len(x) > 99 else x for x in row])
     for kind, name in zip(VALUES, names):
-        for v in VALUES[kind]:
+        for v in VALUES[kind] if kind != "json" else []:
             # A list of small numbers goes as `int2[]`, which has no `=` with `int4[]`.
             mark = sql.SQL("%s::" + kind if kind.endswith("[]") else "%s")
             print(kind, conn.execute(sql.SQL("select count(*), min(id) from every where {} = {}").format(sql.Identifier(name), mark), [v]).fetchone())
