@@ -23,7 +23,7 @@ blood build marrow_app.main -o marrow      # marrow.exe on Windows
 On our own machines, tests and builds alike: this PC for Windows, Docker for Linux, and a Mac over SSH for macOS and, in Docker there, for Linux on ARM. Nothing runs on GitHub, which only holds the files.
 
 1. The version is right in `pkg/marrow/version.blood`, `installer/install.sh` and `installer/install.ps1`, and `docs/releases/VERSION.md` has the notes.
-2. The full set passes: `scripts/check.sh`, `scripts/linux.sh`, `scripts/arm.sh` and `scripts/mac.sh`.
+2. The full set passes: `scripts/check.sh`, `scripts/linux.sh`, `scripts/arm.sh` and `scripts/mac.sh`. So do the drivers and ORMs, which run only here: `scripts/drivers.sh`, and `scripts/compat.sh` for every folder in `compat`. A step that worked in the last release still works.
 3. `installer/build.sh` builds and packs every system into `out`, with checksums.
 4. `installer/try-release.sh` installs those files and uses them on every system.
 5. `git tag v0.0.1`, push the tag, then `gh release create v0.0.1 out/marrow-0.0.1-* out/SHA256SUMS -R jtwebman/marrow --verify-tag --prerelease --title "Marrow 0.0.1" --notes-file docs/releases/0.0.1.md`.
