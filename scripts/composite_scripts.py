@@ -19,6 +19,13 @@ CHOSEN = [
         "select t.id, u.a from t join u on (t.a, t.b) < (u.a, u.b) order by 1, 2", "select t.id, u.a from t left join u on (t.a, t.b) = (u.a, u.b - 4) order by 1, 2", "select t.id, u.a from t left join u on t.id = u.a where (u.a, t.id) > (0, 0) order by 1, 2",
         "update t set b = 9 where (a, b) in ((1, 2), (2, 1)) returning *", "update t set (a, b) = (b, a) where (a, b) > (1, 1) returning *", "delete from t where (a, b) = (9, 1) returning id", "select * from t order by id",
     ],
+    ROWS + ["create table u (x int, y int, z text)", "insert into u values (1, 1, 'x'), (1, 2, 'y'), (2, null, 'z'), (null, null, null)", "create table none (n int, m int)"]
+    + ["select id from t where %s order by id" % c for c in [
+        "(a, b) in (select x, y from u)", "(a, b) not in (select x, y from u)", "(a, b) not in (select x, y from u where y is not null)", "(a, b) in (select n, m from none)", "(a, b) not in (select n, m from none)", "((a, b) in (select x, y from u)) is null", "((a, b) not in (select x, y from u)) is null", "(a, b, c) in (select * from u)", "(t.a, b) in (select x, y from u where z = t.c)", "(a, b) not in (select x, y from u where u.x = t.id)",
+        "(a, b) = any (select x, y from u)", "(a, b) <> any (select x, y from u)", "(a, b) <> all (select x, y from u)", "(a, b) = all (select 1, 2)", "(a, b) < any (select x, y from u)", "(a, b) <= all (select x, y from u where y < 5)", "(a, b) > any (select x, y from u)", "(a, b) >= all (select x, y from u where x = 1)", "(a, b) < all (select n, m from none)", "not (a, b) < any (select x, y from u)",
+        "(a, b) in (select 1, 'x')", "(a, b) in (select x from u)", "(a, b) in (select * from u)", "(a, b) in (select x, z from u)", "(a, b) in (values (1, 2), (2, 1))", "(a, b) in (select x, y from u union all select 2, 1)", "(a, b) in (select 1::bigint, 2.0)", "row(a) in (select x from u)", "(a + 1, b) in (select x, y from u)", "(c, a) in (select z, x from u)", "row() in (select from u)", "(a, b) + any (select x, y from u)", "(a, b) in (select x, max(y) from u group by x)", "exists (select 1 from u where (x, y) = (t.a, t.b))", "(a, b) in (select x, y from u where (x, y) in (select a, b from t t2 where t2.id > t.id))",
+    ]]
+    + ["select (1, 2) in (select 1, 2)", "select (1, 2) in (select 1, null), (1, 2) in (select 2, null)", "select id, (a, b) in (select x, y from u), (a, b) >= any (select x, y from u) from t order by id", "select t.id, u.x from t left join u on (t.a, t.b) in (select u.x, u.y) order by 1, 2", "delete from t where (a, b) in (select x, y from u) returning id", "update t set b = 0 where (a, b) not in (select x, y from u where y > 5) returning id", "insert into none select 1, 2 where (1, 2) not in (select n, m from none) returning *", "insert into none select 1, 2 where (1, 2) not in (select n, m from none) returning *"],
     # Paging: each page goes on after the last row of the one before.
     ["create table p (id int primary key, at timestamp not null, n int)", "insert into p select g, timestamp '2024-01-01' + (g / 3) * interval '1 day', g % 7 from generate_series(1, 200) g", "create index on p (at, id)", "create index on p (n desc, id desc)", "create index on p (n, at desc, id)"]
     + ["select id, at from p where (at, id) %s (timestamp '2024-01-%02d', %d) order by at %s, id %s limit 5" % (op, d, i, way, way) for op, way in [("<", "desc"), (">", "asc"), ("<=", "desc"), (">=", "asc"), ("<", "asc"), (">", "desc")] for d, i in [(1, 1), (11, 30), (11, 31), (11, 32), (30, 0)]]
@@ -104,6 +111,12 @@ def order(r, columns):
     return " order by " + ", ".join(k + (way if r.random() < 0.8 else r.choice(["", " desc", " nulls first"])) for k in keys)
 
 
+def like(r, columns, kind):
+    """A column of that type, or a value."""
+    mates = [c for c, k in columns if k == kind]
+    return "u." + r.choice(mates) if mates and r.random() < 0.85 else r.choice(KINDS[kind])
+
+
 def script(r):
     t, out = make_table(r, "t")
     u, more = make_table(r, "u")
@@ -119,7 +132,12 @@ def script(r):
         elif k < 0.86:
             left, right = fields(r, u, [("t." + c, l) for c, l in t], "u.")
             out.append("select id, (select count(*) from u where (%s) %s (%s)) from t order by id" % (", ".join(left), r.choice(["=", "<", ">="]), ", ".join(right)))
-        elif k < 0.92:
+        elif k < 0.89:
+            many = r.choice([2, 2, 3])
+            left, _ = fields(r, t, count=many, before="t.")
+            kinds = dict(t)
+            out.append("select id from t where (%s) %s (select %s from u%s) order by id" % (", ".join(left), r.choice(["in", "in", "not in", "= any", "<> all", "< any", ">= all", "<= any"]), ", ".join(like(r, u, kinds.get(x[2:], "int")) for x in left), " where %s" % condition(r, u, "u.", [("t." + c, l) for c, l in t]) if r.random() < 0.7 else ""))
+        elif k < 0.93:
             left, _ = fields(r, t)
             if any("(" in x for x in left):
                 continue
