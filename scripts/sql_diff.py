@@ -1009,6 +1009,8 @@ def allowed(statement, a, b, before, script):
         return "the first of several rows that can't be"
     if " references " in script and a.startswith("err\t23503") and b == "waits" and re.search(r"\n(@\d )?(create|drop) index", script):
         return "the first of two tables it refers to"
+    if a == "waits" and b.startswith("ok") and statement.startswith(("insert", "update")) and re.search(r" references \w+ \(b\)", script) and re.search(r"(?m)^@\d update \w+ set a = ", script):
+        return "only the row's other key is about to change"
     if b.startswith("err\t40P01") and any(x.startswith("truncate") for x in who_waits(before, script).values()):
         return "a DROP or TRUNCATE doesn't wait for those who only read"
     if a == "waits" and b.startswith("err\t23505"):
