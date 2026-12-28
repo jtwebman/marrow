@@ -8,7 +8,13 @@ def kid(rest, more=""):
     return ONE + ["create table k (i int primary key, a int references p%s%s)" % (rest, more), "insert into k values (1, 1), (2, 1), (3, 2), (4, null)"]
 
 
+# Another client moves the rows away from the one that's deleted: a snapshot from before that still shows them.
+LEFT = ["create table p (a int primary key)", "create table q (a int primary key, x int references p on delete cascade, y int references p)", "insert into p values (0), (1)", "insert into q values (1, 0, null), (2, null, 0), (3, 1, 1)"]
+LEAVES = ["@1 select * from q order by a", "@2 update q set x = 1 where a = 1", "@2 update q set y = 1 where a = 2", "@1 delete from p where a = 0", "@1 select * from p order by a", "@1 select * from q order by a", "@1 commit", "@1 select * from q order by a"]
+
 CHOSEN = [
+    LEFT + ["@1 begin"] + LEAVES,
+    LEFT + ["@1 begin isolation level repeatable read"] + LEAVES,
     # what's told of one that refers to nothing, and of one that's still needed
     kid("") + ["insert into k values (5, 9)", "insert into k values (5, 3), (6, 9)", "update k set a = 9 where i = 1", "update k set a = 3 where i = 1", "update k set a = null where i = 2", "delete from p where a = 1", "delete from p where a = 2", "delete from p", "update p set a = 9 where a = 3", "update p set a = 9 where a = 1", "update p set a = 3, c = 'same' where a = 3", "update p set b = 11 where a = 3", "insert into k select i + 10, a + 1 from k", "delete from k returning *", "delete from p returning *"] + SEE,
     kid(" on delete restrict on update restrict") + ["delete from p where a = 1", "update p set a = 9 where a = 1", "update p set a = a", "update p set c = 'other'", "delete from p where a = 4", "update p set a = 9 where a = 3"] + SEE,
