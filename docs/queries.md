@@ -122,6 +122,12 @@ A query on one table goes straight from the table to its answer. Everything else
   - `NO ACTION`: it's fine if another row has the key by now. If not, no row may refer to it.
   - `RESTRICT`: no row may refer to it.
   - `CASCADE`, `SET NULL` and `SET DEFAULT` run an ordinary `DELETE` or `UPDATE` of the rows that refer to it, planned once for each statement and constraint. So it uses an index on those columns if there is one, waits, checks and files rows like any other statement, and **what it changes joins the end of the queue.** Nothing gets deeper, however long a chain of tables is.
+- **`DEFERRABLE` constraints can wait for the end of the transaction,** by themselves (`INITIALLY DEFERRED`) or after `SET CONSTRAINTS` (`pkg/run/late.blood`). A check that waits is only a record: this row, or this key that went. It's made when `COMMIT` or `SET CONSTRAINTS .. IMMEDIATE` comes, with what's there then. One that fails at `COMMIT` undoes the transaction, and the answer is `23503`.
+  - As in Postgres only checks wait. `CASCADE`, `SET NULL`, `SET DEFAULT` and `RESTRICT` do their work at the end of the statement.
+  - A row whose check waits keeps no key yet, so others can still take the other row away. Then the check fails.
+  - **The records** are kept like the queue: in memory up to the statement's share, and then in the temporary file. They stay until the transaction ends, or until all are checked and there's no savepoint, because going back to a savepoint can bring back what a check was satisfied with. A savepoint remembers how long the queue was, and what was added since is passed over.
+  - If the temporary file is full (`53400`) while one is added, nobody knows what must be checked. The transaction can't commit any more, whatever savepoint it goes back to.
+  - A table with checks to come can't be dropped, emptied or get an index in the same transaction (`55006`).
 - **Give the referring columns an index** if rows of the other table are ever deleted or get another key. As in Postgres nobody makes one for you, and without it each such key reads the whole table.
 - **The queue** holds one record for each such row and key. What doesn't fit in the statement's memory goes to the temporary file.
 - **Both tables are held** as long as the transaction changes rows that matter to the constraint, so neither can be dropped, emptied or altered meanwhile. `CREATE TABLE .. REFERENCES` waits for those who change the other table.
@@ -208,6 +214,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `DROP INDEX` while another transaction has read the table | Waits for it | Drops it. The other goes on with its snapshot |
 | A transaction that made or dropped an index changes the table, while others queue for it | Takes another lock behind them, and may get `40P01` | Has all it needs, and goes on |
 | Someone waits for a table that several others hold, and one of those waits for them | `40P01` at once | `40P01` as soon as the holders that aren't part of the circle are done, because it waits for one at a time |
+| `DROP INDEX` waits for a table, and someone who uses the table already needs a row of a third one who queues behind it | Lets the third one go first | `40P01` for one of them |
 | Going back to a savepoint after making an index, TRUNCATE or DROP TABLE | Lets go of the table | Holds the table until the transaction ends |
 | `GROUP BY` or `DISTINCT` where equal values look different, such as `1.0` and `1.00` | Shows any of them | So do we, but it may be another |
 | A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
@@ -234,7 +241,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `DEFERRABLE` constraints, foreign keys that are added by `ALTER TABLE`, and a dump of a database that has foreign keys.
+- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`, foreign keys that are added by `ALTER TABLE`, and a dump of a database that has foreign keys.
 - Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.

@@ -48,6 +48,7 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **A generated column must say `STORED`.** Postgres takes one without a word as `VIRTUAL` since 18. Quietly storing it would be something else, for example for a program that reads what the database says about it, so it's refused until we have both.
 - **System tables are never stored** (S4-3c). Each row of `pg_class` and its like is made from our own catalog when it's read, so they can't disagree. Nobody can change them by hand, not even a superuser: that only breaks databases in Postgres. `adbin` and its like hold SQL, not Postgres's inner form, because no program outside Postgres can read that.
 - **Foreign keys** (S6-7). Needed keys are kept in memory with a limit: a transaction that refers to more than 16,384 different rows keeps every row of that table until it ends. That's rare, and without a limit one client could fill the memory. Nobody makes an index on the referring columns by itself, as in Postgres.
+- **Checks that wait** (`DEFERRABLE`, S6-7) are kept in the temporary file when there are many, where Postgres keeps them in memory. If the file is full, that transaction can't commit any more (`53400`), because a check would be missing. `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY` stays `0A000`: ORMs don't make them, and they need an index that can hold a key twice for a while.
 - **The catalog has format 6.** Older files need a dump and load.
 
 ## Where it runs
