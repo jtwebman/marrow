@@ -10,7 +10,9 @@ import sys
 import time
 from collections import Counter
 
+import ask_scripts
 import group_scripts
+import sub_scripts
 import join_scripts
 import moved_scripts
 import types_diff
@@ -443,8 +445,8 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [moved_scripts.script]
-    return CHOSEN + RETURNING + join_scripts.CHOSEN + group_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [moved_scripts.script]
+    return CHOSEN + RETURNING + join_scripts.CHOSEN + group_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -583,6 +585,15 @@ def loose(answer):
     return [head] + ["\t".join(v.rstrip(" ") if i < len(spaced) and spaced[i] else v for i, v in enumerate(x.split("\t"))) for x in rows]
 
 
+def outermost(statement):
+    """The statement without what's in parentheses."""
+    while True:
+        shorter = re.sub(r"\([^()]*\)", "", statement)
+        if shorter == statement:
+            return statement
+        statement = shorter
+
+
 def alike(statement, a, b):
     """Whether two answers say the same, as far as a statement settles it."""
     if "\t@" in a or "\t@" in b:
@@ -590,7 +601,7 @@ def alike(statement, a, b):
         return [rows_sorted(x) for x in re.split(r"(?=\t@\d\t)", a)] == [rows_sorted(x) for x in re.split(r"(?=\t@\d\t)", b)]
     if a == b:
         return True
-    if "order by" not in statement and rows_sorted(a) == rows_sorted(b) or plain(a) == plain(b):
+    if "order by" not in outermost(statement) and rows_sorted(a) == rows_sorted(b) or plain(a) == plain(b):
         return True
     # 'a' and 'a ' are equal, so either may come first, be cut off by a limit, or be the lowest.
     if a.startswith("ok") and b.startswith("ok") and loose(a) == loose(b) and (rows_sorted(a) == rows_sorted(b) or re.search(r"\b(limit|offset|min|max)\b", statement)):
@@ -628,6 +639,23 @@ def allowed(statement, a, b):
         return "the first of two mistakes in subscripts"
     if statement.startswith("update") and a.startswith("ok") and b.startswith("err\t2202E\tupper bound"):
         return "a slice that ends before it starts"
+    if a.startswith("err\t42P10\tSELECT DISTINCT ON") and b.startswith("ok"):
+        names = [x for x in b.split("\t|")[0].split("\t")[2:]]
+        if len(set(names)) < len(names):
+            return "DISTINCT ON a column that's listed twice"
+    if re.match(r"delete from \S+ (as \S+ |\w+ )?using ", statement) and a.startswith("ok") and b.startswith("ok") and a.count("\t|") == b.count("\t|"):
+        return "a deleted row may be joined to any that match"
+    if a.startswith(("err\t42703", "err\t42P01")) and a.split("\t")[:3] == b.split("\t")[:3] and "it cannot be referenced" in a + b:
+        return "a hint about a name that can't be used there"
+    if a.startswith("err\t42803\tsubquery uses ungrouped column") and b.startswith("err\t42803"):
+        return "other words for a column that isn't grouped"
+    if a.startswith("err\t42804\tUNION types") and "null" in statement and " values " in statement:
+        return "a null in VALUES can be of any type"
+    if a.startswith("err\t42P10\tSELECT DISTINCT ON") and a.split("\t")[:3] == b.split("\t")[:3]:
+        return "which expression of DISTINCT ON is to blame"
+    head = lambda x: re.sub(r":character(?: varying)?\(\d+\)|:character varying(?=\t|$)|:bpchar", ":", x.split("\t|")[0])
+    if re.search(r"\b(union|intersect|except)\b", statement) and head(a) == head(b) and (a.split("\t|")[1:] == b.split("\t|")[1:] or "order by" not in outermost(statement) and rows_sorted(a)[1:] == rows_sorted(b)[1:]):
+        return "the length of a type if only one side of a UNION is left"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):

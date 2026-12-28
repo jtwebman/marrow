@@ -1,0 +1,278 @@
+/// Queries inside expressions.
+///
+/// A program that needs the answer of one asks the purse of the step it belongs to. If the answer isn't there, the row
+/// stops with `.Again`, as it does for a page from the disk. Then `Purse.reply` works the answer out, and the row goes on
+/// from where it was. So whoever runs a program that asks must keep its place, or do the same row again.
+namespace run
+
+/// A query that the programs of a plan ask.
+struct Ask { question: expr.Question, query: Query, given: Handed }
+
+/// The steps of a plan, and what their programs ask.
+struct Steps { all: Vec<Step>, asks: Vec<Ask> }
+
+/// What a query has for parameters: the first `count` that the one around it has, which are the statement's own, and
+/// then those at `more`.
+struct Handed { count: u64, more: Vec<u32> }
+
+fn Handed.with(g: Handed, x: With) -> With {
+    let params = x.params[..g.count].to_vec()
+    for i in g.more { params.push(x.params[i].clone()) }
+    With { params, env: x.env.clone(), most_memory: x.most_memory, most_looks: x.most_looks }
+}
+
+priv fn add_questions(inputs: [expr.Input], mut to: Vec<expr.Question>) { for i in inputs { if i is .Query(q) && !to.contains(q) { to.push(q) } } }
+
+priv fn questions_of(p: Option<expr.Program>, mut to: Vec<expr.Question>) { if p is .Some(q) { add_questions(q.inputs(), mut to) } }
+
+/// What the query's own programs ask, but not those of its steps.
+fn Query.questions(q: Query) -> Vec<expr.Question> {
+    let out: Vec<expr.Question> = []
+    for p in q.pins { add_questions(p.value.inputs(), mut out) }
+    questions_of(q.filter, mut out)
+    if q.source is .Lists { rows } { for r in rows { for p in r { add_questions(p.inputs(), mut out) } } }
+    if q.totals is .Some(t) { add_questions(t.inputs(), mut out) }
+    questions_of(q.having, mut out)
+    for p in q.values { add_questions(p.inputs(), mut out) }
+    for k in q.sort { if k.by is .Value { program } { add_questions(program.inputs(), mut out) } }
+    questions_of(q.limit, mut out)
+    questions_of(q.offset, mut out)
+    out
+}
+
+priv fn Step.questions(x: Step, mut out: Vec<expr.Question>) {
+    match x {
+        .Nothing => ()
+        .One { filter } => questions_of(filter, mut out)
+        .Table { pick } => {
+            for p in pick.pins { add_questions(p.value.inputs(), mut out) }
+            questions_of(pick.filter, mut out)
+        }
+        .Join { join } => {
+            questions_of(join.filter, mut out)
+            if join.reach is .Some(r) { questions_of(r.filter, mut out) }
+        }
+        .Sift { sift } => add_questions(sift.filter.inputs(), mut out)
+        .Beside { beside } => {
+            questions_of(beside.filter, mut out)
+            questions_of(beside.after, mut out)
+        }
+        .Group { group } => {
+            for k in group.by { add_questions(k.value.inputs(), mut out) }
+            add_questions(group.totals.inputs(), mut out)
+            questions_of(group.having, mut out)
+        }
+        .Derived { derived } => questions_of(derived.filter, mut out)
+        .Merge { merge } => for side in merge.sides { for p in side.values { add_questions(p.inputs(), mut out) } }
+    }
+}
+
+fn compile_asks(all: [expr.Question], mut t: expr.Tree, set: Setting) -> Vec<Ask> fails { expr.Error } {
+    let out: Vec<Ask> = []
+    for question in all {
+        let columns: Vec<u32> = if question.gives is .Exists { [] } else { [0] }
+        t.spend(std.mem.size_of<Ask>())?
+        out.push(Ask { question, query: compile_inner(mut t, question.at, columns, set)?, given: Handed { count: t.params.len(), more: [] } })
+    }
+    out
+}
+
+/// Makes the queries that these steps ask.
+fn Steps.of(move all: Vec<Step>, mut t: expr.Tree, set: Setting) -> Steps fails { expr.Error } {
+    let questions: Vec<expr.Question> = []
+    for x in all { x.questions(mut questions) }
+    Steps { asks: compile_asks(questions, mut t, set)?, all }
+}
+
+/// Changing rows can't ask yet: a query in there must not see what the statement has changed.
+fn Plan.refuse_questions(p: Plan) fails { expr.Error } {
+    let all: Vec<expr.Question> = []
+    match p {
+        .Query(_) => ()
+        .Insert(i) => if i.returned is .Some(r) { for x in r.values { add_questions(x.inputs(), mut all) } }
+        .Edit(e) => {
+            questions_of(e.filter, mut all)
+            for x in e.pins { add_questions(x.value.inputs(), mut all) }
+            for (_, x) in e.set { add_questions(x.inputs(), mut all) }
+            if e.returned is .Some(r) { for x in r.values { add_questions(x.inputs(), mut all) } }
+            if e.joined is .Some(j) { for a in j.steps.asks { all.push(a.question) } }
+        }
+    }
+    if !all.is_empty() { fail unsupported("subqueries in UPDATE, DELETE and RETURNING", 0) }
+}
+
+// ---- at work ----
+
+@derive(Copy)
+priv enum AskStage { New, Reading, Known }
+
+/// Such a query at work, and its last answer.
+struct Asking {
+    question: expr.Question
+    stage: AskStage
+    /// What it's given. Once it was begun, that's at the end of its parameters.
+    args: Vec<types.Value>
+    x: Vec<With>
+    reader: Reader
+    /// The memory of its rows, and of what it asks itself: those answers stay.
+    inner: Purse
+    /// The memory of all else here.
+    purse: Purse
+    batch: Batch
+    spare: Batch
+    ended: bool
+    items: Vec<types.Items>
+    answer: types.Value
+}
+
+priv fn Asking.new(question: expr.Question) -> Asking {
+    // Two rows are too many for a value, and one is enough to know that there are some.
+    let rows = if question.gives is .List { ENOUGH_ROWS } else { 1 }
+    Asking { question, stage: .New, args: [], x: [], reader: Reader.new(), inner: Purse.new(0), purse: Purse.new(0), batch: Batch.of(rows, batch_size(0)), spare: Batch.of(1, 1), ended: false, items: [], answer: .Null }
+}
+
+/// Whether two values are the very same. 1.0 equals 1.00, but doesn't look like it.
+priv fn is_same(a: types.Value, b: types.Value) -> bool {
+    if a != b { return false }
+    match a {
+        .Null | .Bool(_) | .Int2(_) | .Int4(_) | .Int8(_) | .Text(_) | .Name(_) | .Uuid(_) | .Date(_) | .Timestamp(_) | .Timestamptz(_) | .Time(_) | .Oid(_) | .Bytea(_) | .Json(_) => true
+        _ => {
+            let (x, y): (Vec<u8>, Vec<u8>) = ([], [])
+            a.push_stored(mut x)
+            b.push_stored(mut y)
+            x == y
+        }
+    }
+}
+
+priv fn Asking.is_for(a: Asking, args: [types.Value]) -> bool {
+    let own: [types.Value] = if a.stage is .New { a.args } else { a.x[0].params }
+    let before = own.len - args.len
+    for i in 0..args.len { if !is_same(own[before + i], args[i]) { return false } }
+    true
+}
+
+/// Forgets the last answer.
+priv fn Asking.turn_to(mut a: Asking, s: store.Store, args: [types.Value]) fails { expr.Error } {
+    a.reader.close(s, mut a.inner)
+    a.reader = Reader.new()
+    a.inner.rest(s)
+    a.batch.clear(s)
+    a.spare.clear(s)
+    a.items.clear()
+    a.answer = .Null
+    a.ended = false
+    a.purse.end_row()
+    a.args.clear()
+    for v in args { a.purse.push(s, mut a.args, v)? }
+    a.stage = .New
+}
+
+priv fn Asking.begin(mut a: Asking, s: store.Store, p: Ask, x: With, share: u64) fails { expr.Error } {
+    if a.x.is_empty() {
+        let own = expr.heft_of(x.params[..p.given.count])
+        a.purse.charge(s, own)?
+        a.purse.kept = own
+        a.x.push(p.given.with(x))
+        a.purse.most = share
+        a.inner.most = share
+        a.batch = Batch.of(a.batch.most.0, batch_size(share))
+    }
+    a.x[0].params.truncate(p.given.count)
+    a.x[0].params.append_move(std.mem.take(mut a.args))
+    a.reader = Reader { most: .Some(share), ..Reader.new() }
+    a.stage = .Reading
+}
+
+priv fn Asking.work(mut a: Asking, s: store.Store, mut w: store.Worker, v: store.View, p: Ask, x: With, share: u64) fails { store.Stop, expr.Error } {
+    if a.stage is .New { a.begin(s, p, x, share)? }
+    if a.stage is .Known { return }
+    match a.question.gives {
+        .Exists => {
+            while a.batch.rows == 0 && a.more(s, mut w, v, p)? {}
+            a.answer = .Bool(a.batch.rows > 0)
+        }
+        .Value => {
+            while a.batch.rows == 0 && a.more(s, mut w, v, p)? {}
+            while !a.ended && a.spare.rows == 0 { a.ended = !a.reader.step(s, mut w, v, p.query, a.x[0], mut a.inner, mut a.spare)? }
+            if a.spare.rows > 0 { fail refused("21000", "more than one row returned by a subquery used as an expression") }
+            // Its memory stays with the batch.
+            a.answer = if a.batch.rows > 0 { std.mem.replace(mut a.batch.values[0], .Null) } else { .Null }
+        }
+        .List => a.gather(s, mut w, v, p)?
+    }
+    a.reader.close(s, mut a.inner)
+    a.reader = Reader.new()
+    a.inner.rest(s)
+    a.stage = .Known
+}
+
+/// Reads more rows. False if there are none.
+priv fn Asking.more(mut a: Asking, s: store.Store, mut w: store.Worker, v: store.View, p: Ask) -> bool fails { store.Stop, expr.Error } {
+    if a.ended { return false }
+    a.ended = !a.reader.step(s, mut w, v, p.query, a.x[0], mut a.inner, mut a.batch)?
+    true
+}
+
+/// Puts the values of all rows in an array.
+priv fn Asking.gather(mut a: Asking, s: store.Store, mut w: store.Worker, v: store.View, p: Ask) fails { store.Stop, expr.Error } {
+    if a.items.is_empty() { a.items.push(types.Items.new(a.question.of)) }
+    while a.more(s, mut w, v, p)? {
+        let before = a.items[0].weight()
+        for i in 0..a.batch.rows { try { a.items[0].push(a.batch.values[i])? } catch { e => fail expr.value_error(e) } }
+        a.batch.clear(s)
+        // Its lists may have twice the room they need.
+        a.purse.charge(s, 2 * (a.items[0].weight() - before))?
+    }
+    let all = (try a.items.pop()).ok() ?? types.Items.new(a.question.of)
+    a.purse.charge(s, all.weight())?
+    a.answer = .Array((move all).finish_plain())
+    a.purse.forget_but(expr.heft_of(a.x[0].params[p.given.count..]) + expr.heft(a.answer))
+}
+
+fn Asking.close(mut a: Asking, s: store.Store) {
+    a.reader.close(s, mut a.inner)
+    a.batch.clear(s)
+    a.spare.clear(s)
+    a.items.clear()
+    a.answer = .Null
+    a.x.clear()
+    a.args.clear()
+    a.inner.close(s)
+    a.purse.close(s)
+}
+
+fn Asking.settle(mut a: Asking, s: store.Store) {
+    a.reader.settle(s)
+    a.inner.settle(s)
+    a.purse.settle(s)
+}
+
+/// The answer of a query, which the current row then has. Without one it must wait: `reply` works on it.
+fn Purse.ask(mut p: Purse, s: store.Store, q: expr.Question, args: [types.Value]) -> Option<types.Value> fails { expr.Error } {
+    let at = p.asks.len()
+    for i in 0..p.asks.len() { if p.asks[i].question == q { at = i } }
+    if at == p.asks.len() {
+        p.asks.push(Asking.new(q))
+        p.asks[at].turn_to(s, args)?
+    } else if !p.asks[at].is_for(args) {
+        p.asks[at].turn_to(s, args)?
+    } else if p.asks[at].stage is .Known {
+        p.charge(s, expr.heft(p.asks[at].answer))?
+        return .Some(p.asks[at].answer.clone())
+    }
+    p.waits_for = .Some(at)
+    .None
+}
+
+/// Works out the answer that a row waits for, if one does. If it stops, do it again.
+fn Purse.reply(mut p: Purse, s: store.Store, mut w: store.Worker, v: store.View, asks: [Ask], x: With) fails { store.Stop, expr.Error } {
+    let .Some(at) = p.waits_for else { return }
+    for a in asks {
+        if a.question != p.asks[at].question { continue }
+        p.asks[at].work(s, mut w, v, a, x, p.most)?
+        p.waits_for = .None
+        return
+    }
+    fail refused("XX000", "a query inside this one has no plan")
+}
