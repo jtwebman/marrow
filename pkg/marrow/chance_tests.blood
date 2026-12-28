@@ -1,0 +1,114 @@
+/// UUIDs, random numbers and the clock, asked for by many at once.
+namespace marrow
+
+priv const MAKERS: u64 = 6
+priv const EACH_MAKES: u64 = 300
+
+/// Makes rows one by one and many at once, and returns the version 7 UUIDs in the order they came, or nothing if they didn't go up.
+priv fn make_some(db: Db, who: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let c = match try db.connect() { .Ok(x) => move x, .Err(_) => return [] }
+    defer c.close()
+    let all: Vec<str> = []
+    while all.len() < EACH_MAKES {
+        let n: u64 = if all.len() % 3 == 0 { 1 } else { 40 }
+        match try c.query("insert into made (who) select $who from generate_series(1, $n) returning id", []) {
+            .Ok(r) => for row in r.rows { all.push(row[0].to_text(types.Env.new(0, types.Zone.utc()))) }
+            .Err(_) => return []
+        }
+    }
+    for i in 1..all.len() { if !(all[i - 1] < all[i]) { return [] } }
+    all
+}
+
+test "threads never get the same UUID twice, and each one's go up" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { most_connections: MAKERS + 1, ..FEW })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        std.test.assert_eq("table", asked(mut c, "create table made (id uuid primary key default uuidv7(), v uuid unique default gen_random_uuid(), who int, at timestamptz default clock_timestamp(), x float default random())"), "CREATE TABLE")
+        let all = crew.Crew.new(MAKERS)
+        let made = std.tasks.for_n_bounded(MAKERS, MAKERS, { who =>
+            all.gather()
+            make_some(db, who)
+        })
+        let seen: Set<str> = Set.new()
+        for i in 0..MAKERS {
+            std.test.assert_eq("thread $i made ${made[i].len()}", made[i].len() >= EACH_MAKES, true)
+            for id in made[i] { std.test.assert_eq("new", seen.insert(id.clone()), true) }
+        }
+        std.test.assert_eq("all", asked(mut c, "select count(*), count(distinct id), count(distinct v), count(distinct x) > count(*) - 3 from made"), "${seen.len()}|${seen.len()}|${seen.len()}|t")
+        std.test.assert_eq("versions", asked(mut c, "select distinct uuid_extract_version(id), uuid_extract_version(v) from made"), "7|4")
+        std.test.assert_eq("each found by its keys", asked(mut c, "select count(*) from made a where (select b.at from made b where b.id = a.id) = a.at and (select b.id from made b where b.v = a.v) = a.id"), "${seen.len()}")
+        std.test.assert_eq("times", asked(mut c, "select count(*) from made where not at between now() - interval '1 minute' and clock_timestamp() or abs(extract(epoch from at - uuid_extract_timestamp(id))) > 5"), "0")
+    }
+}
+
+test "a clock that stands still or goes back stops no UUIDs, and nobody guesses another database's" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let seen: Set<str> = Set.new()
+        for name in ["a.db", "b.db"] {
+            let db = open(name, FEW)?
+            defer db.close()
+            let (a, b) = (db.connect()?, db.connect()?)
+            defer a.close()
+            defer b.close()
+            let last = ""
+            for i in 0u64..40 {
+                let got = if i % 2 == 0 { asked(mut a, "select uuidv7(), gen_random_uuid(), random()") } else { asked(mut b, "select uuidv7(), gen_random_uuid(), random()") }
+                std.test.assert_eq("$got after $last", last < got, true)
+                last = got.clone()
+                for x in got.split("|") { std.test.assert_eq("$x is new", seen.insert(if x.len() == 36 { x[19..].clone() } else { x.clone() }), true) }
+            }
+        }
+    }
+}
+
+test "time goes on while a statement runs, but not for the statement itself" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        std.test.assert_eq("a nap", asked(mut c, "select b - a between '0.05 s' and '5 s' from (select clock_timestamp() a, pg_sleep(0.05), clock_timestamp() b) s"), "t")
+        std.test.assert_eq("a long sum", asked(mut c, "select b - a > '0', c = d from (select clock_timestamp() a, statement_timestamp() c, (select count(*) from generate_series(1, 200000)), clock_timestamp() b, statement_timestamp() d) s"), "t|t")
+        std.test.assert_eq("begin", asked(mut c, "begin"), "BEGIN")
+        std.test.assert_eq("asleep", asked(mut c, "select pg_sleep(0.02) is null"), "f")
+        std.test.assert_eq("later in the transaction", asked(mut c, "select statement_timestamp() - now() between '0.02 s' and '5 s', clock_timestamp() >= statement_timestamp()"), "t|t")
+        std.test.assert_eq("commit", asked(mut c, "commit"), "COMMIT")
+        // All statements of one query began when it did.
+        let all = c.run("create table w (n int, s timestamptz, t timestamptz); insert into w values (1, statement_timestamp(), now()); commit; select pg_sleep(0.01); insert into w values (2, statement_timestamp(), now()); select count(distinct s), count(distinct t), min(s) = min(t) from w")?
+        std.test.assert_eq("one query", shown(all[all.len() - 1]), "1|1|t")
+        std.test.assert_eq("many rows, one by one", asked(mut c, "select count(distinct x) > 100, max(x) > min(x) from (select clock_timestamp() x from generate_series(1, 3000)) s"), "t|t")
+    }
+}
+
+test "a COPY fills in new UUIDs and the time, and a dump keeps how" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        std.test.assert_eq("table", asked(mut c, "create table t (n int, id uuid primary key default uuidv7(), v uuid unique default uuidv4(), at timestamptz default clock_timestamp(), k numeric default random(0.5, 1.5), later uuid default uuidv7(shift => '1 day'))"), "CREATE TABLE")
+        c.copy_in("copy t (n) from stdin")?
+        for i in 0u64..500 { c.send("$i\n")? }
+        std.test.assert_eq("tag", c.end_copy()?, "COPY 500")
+        std.test.assert_eq("filled in", asked(mut c, "select count(*), count(distinct id), count(distinct v), count(at), count(k), bool_and(later > id) from t"), "500|500|500|500|500|t")
+        std.test.assert_eq("in order", asked(mut c, "select count(*) from (select n, lag from (select n, (select max(b.n) from t b where b.id < a.id) lag from t a where n < 50) s where lag is distinct from nullif(n - 1, -1)) s"), "0")
+        std.test.assert_eq("defaults", asked(mut c, "select string_agg(pg_get_expr(adbin, adrelid), ', ' order by adnum) from pg_attrdef"), "uuidv7(), uuidv4(), clock_timestamp(), random(0.5, 1.5), uuidv7(shift => '1 day'::interval)")
+    }
+}
+
+test "a random number with many digits takes no more memory than there is" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let got = asked(mut c, "select x > 0, x < 1e100000 from (select random(0, 1e100000) x) s")
+        std.test.assert_eq("long gave $got", got, "t|t")
+        let before = db.house.store.memory_used()
+        std.test.assert_eq("many", asked(mut c, "select count(*) from generate_series(1, 200) where random(0, 1e100000) >= 0"), "200")
+        std.test.assert_eq("given back", db.house.store.memory_used() <= before + (64 << 10), true)
+    }
+}
