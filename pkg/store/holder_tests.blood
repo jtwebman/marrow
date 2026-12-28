@@ -1,0 +1,100 @@
+namespace store
+
+priv fn do_hold(s: Store, mut pw: PageWriter, mut w: Worker, mut x: Txn, t: Tree, key: u64, seen: Option<Snapshot>, mut into: Vec<u8>) -> Holder needs { std.sys.Fs } fails { Error, Stop } {
+    loop {
+        match try s.holder(mut w, mut x, t, story_key(key), seen, mut into) {
+            .Ok(h) => return h
+            .Err(.Wait { txn }) => fail Stop.Wait { txn }
+            .Err(stop) => settle_with(s, mut pw, mut w, stop)?
+        }
+    }
+}
+
+/// Whether `holder` says of a row in a story what's so. `is_late` if it was changed since the snapshot, in a commit.
+fn knows_holder(s: Store, mut pw: PageWriter, mut w: Worker, mut l: Live, story: Story, t: Tree, slot: u64, key: u64, seen: Option<Snapshot>, is_late: bool) -> bool needs { std.sys.Fs } fails { Error, Stop } {
+    let into: Vec<u8> = []
+    if story.held.lookup(key) is .Some(by) && by != slot {
+        let x = Txn.new()
+        let is_told = false
+        let _ = do_hold(s, mut pw, mut w, mut x, t, key, seen, mut into) catch {
+            Stop.Wait { txn } => {
+                is_told = txn == l.txns[by].id
+                Holder.Nobody
+            }
+            e => fail e
+        }
+        s.roll_back(mut w, mut x)?
+        return is_told
+    }
+    let is_own = story.held.lookup(key) == .Some(slot)
+    let got = do_hold(s, mut pw, mut w, mut l.txns[slot], t, key, seen, mut into)?
+    got == (if story.rows.contains(key) { Holder.Row { is_newer: is_late && !is_own } } else { .Nobody })
+}
+
+test "who has a key is told as it is now, whatever a snapshot shows" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, a, b, into) = (Worker.new(4096, 4), Txn.new(), Txn.new(), Vec.new<u8>())
+        assert do_hold(s, mut pw, mut w, mut b, t, 1, .None, mut into)? is .Nobody && b.id == 0
+        assert do_write(s, mut pw, mut w, mut a, t, 1, .Insert { body: number_body(1) })? is .Done
+        assert do_hold(s, mut pw, mut w, mut a, t, 1, .None, mut into)? == .Row { is_newer: false } && number_in(into) == 1
+        // Whoever has to wait gets a number, or no deadlock would be found.
+        assert (try s.holder(mut w, mut b, t, story_key(1), .None, mut into)) is .Err(.Wait { txn }) && txn == a.id && b.id != 0
+        let _ = s.commit(mut w, mut a)?
+        assert (try s.holder(mut w, mut b, t, story_key(1), .None, mut into)) is .Err(.Unflushed)
+        s.flush()?
+        let held = s.snapshot(5)
+        assert do_hold(s, mut pw, mut w, mut b, t, 1, .Some(held), mut into)? == .Row { is_newer: false }
+        assert do_write(s, mut pw, mut w, mut a, t, 1, .Update { body: number_body(2) })? is .Done
+        let _ = s.commit(mut w, mut a)?
+        assert do_hold(s, mut pw, mut w, mut b, t, 1, .Some(held), mut into)? == .Row { is_newer: true } && number_in(into) == 2
+        assert do_hold(s, mut pw, mut w, mut b, t, 1, .None, mut into)? == .Row { is_newer: false }
+        assert do_write(s, mut pw, mut w, mut a, t, 1, .Delete)? is .Done
+        assert (try s.holder(mut w, mut b, t, story_key(1), .None, mut into)) is .Err(.Wait { .. })
+        assert do_hold(s, mut pw, mut w, mut a, t, 1, .Some(held), mut into)? is .Nobody
+        let _ = s.commit(mut w, mut a)?
+        assert do_hold(s, mut pw, mut w, mut b, t, 1, .Some(held), mut into)? is .Nobody
+        assert s.snapshots.cut_off(5) == 1
+        assert (try s.holder(mut w, mut b, t, story_key(1), .Some(held), mut into)) is .Err(.TimedOut)
+        s.roll_back(mut w, mut b)?
+    }
+}
+
+priv fn step_at(s: Store, t: Tree, mut w: Worker, mut x: Txn, key: u64) -> Option<u32> fails { Stop } {
+    let into: Vec<u8> = []
+    let _ = s.holder(mut w, mut x, t, story_key(key), .None, mut into)?
+    if (try row.change_of(into)) is .Ok(.Some(c)) { .Some(c.step) } else { .None }
+}
+
+test "a row says in which step of its transaction it was changed" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x) = (Worker.new(4096, 4), Txn.new())
+        // Nothing to tell it from yet.
+        assert x.next_step() && x.step == 0
+        for key in 1u64..=3 { assert do_write(s, mut pw, mut w, mut x, t, key, .Insert { body: number_body(1) })? is .Done }
+        assert x.next_step() && x.step == 1
+        assert do_write(s, mut pw, mut w, mut x, t, 2, .Update { body: number_body(2) })? is .Done
+        assert step_at(s, t, mut w, mut x, 1)? == .Some(0) && step_at(s, t, mut w, mut x, 2)? == .Some(1)
+        let mark = x.last
+        assert x.next_step() && x.step == 2
+        assert do_write(s, mut pw, mut w, mut x, t, 2, .Update { body: number_body(3) })? is .Done
+        assert step_at(s, t, mut w, mut x, 2)? == .Some(2)
+        s.undo_to(mut w, mut x, mark)?
+        // Going back doesn't bring a step back, or the next one would take those rows for its own.
+        assert step_at(s, t, mut w, mut x, 2)? == .Some(1) && x.step == 2
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        assert do_write(s, mut pw, mut w, mut x, t, 2, .Lock)? is .Done
+        assert step_at(s, t, mut w, mut x, 2)? == .Some(row.ONLY_LOCKED)
+        assert do_write(s, mut pw, mut w, mut x, t, 2, .Update { body: number_body(4) })? is .Done
+        assert step_at(s, t, mut w, mut x, 2)? == .Some(0)
+        x.step = row.ONLY_LOCKED - 1
+        assert !x.next_step()
+        s.roll_back(mut w, mut x)?
+    }
+}
