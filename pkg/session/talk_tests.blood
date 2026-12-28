@@ -8,8 +8,12 @@ impl desk.Bell for Rings { fn ring(b: Self, who: desk.Who) { b.rung.with { mut a
 priv struct Hands { reader: desk.Reader, flusher: desk.Flusher, writer: desk.Writer, sweeper: desk.Sweeper }
 
 priv fn small_house(mut hands: Option<Hands>) -> House needs { std.sys.Fs } fails { store.Error } {
+    house_of(store.create_store("app.db", store.NewFile { page_size: 4096, database: 5, stamp: catalog.stamp_for(types.default_collation("")) }, 64, 3)?, mut hands)?
+}
+
+priv fn house_of(move o: store.OpenStore, mut hands: Option<Hands>) -> House needs { std.sys.Fs } fails { store.Error } {
     let pages: Option<store.PageWriter> = .None
-    let s = store.create_store("app.db", store.NewFile { page_size: 4096, database: 5, stamp: catalog.stamp_for(types.default_collation("")) }, 64, 3)?.take(mut pages)
+    let s = (move o).take(mut pages)
     s.set_temp_block(1024)
     let d = desk.Desk.new(1, 1 << 20)
     let .Some(w) = pages else { assert false; return House { store: move s, desk: move d, numbers: run.RowNumbers.new(), seed: 1, collation: types.default_collation("") } }
@@ -43,6 +47,8 @@ priv struct Guest {
     code: str
     done: u64
     failed: u64
+    /// What its last statement said when it was over.
+    tag: str
     /// How often others got a turn before it was over.
     slices: u64
     /// Can't take the next rows it gets.
@@ -53,7 +59,7 @@ priv fn Guest.new(i: u64) -> Guest fails { expr.Error } {
     let who = catalog.Session.new("me", "app", types.Env.new(0, types.Zone.utc()))
     // Some can hardly keep a row in memory.
     let most_memory = [0u64, 20_000, 8 << 20][i % 3]
-    Guest { talk: Talk.new(desk.Who { at: 0, id: i }, who, most_memory)?, queue: [], is_asleep: false, is_gone: false, rows: [], code: "", done: 0, failed: 0, slices: 0, chokes: false }
+    Guest { talk: Talk.new(desk.Who { at: 0, id: i }, who, most_memory)?, queue: [], is_asleep: false, is_gone: false, rows: [], code: "", done: 0, failed: 0, tag: "", slices: 0, chokes: false }
 }
 
 priv fn Guest.say(mut g: Guest, mut plans: run.Plans, text: str) {
@@ -74,7 +80,10 @@ priv fn Guest.step(mut g: Guest, h: House, b: Rings, mut w: store.Worker, mut ou
             g.is_asleep = true
             g.slices += 1
         }
-        .Done { .. } => g.done += 1
+        .Done { tag } => {
+            g.tag = tag.clone()
+            g.done += 1
+        }
         .Failed { error } => {
             g.code = error.code.clone()
             g.failed += 1
@@ -235,5 +244,346 @@ test "sessions on one thread wait without holding up others, and nobody sleeps f
         let Rings { rung } = move b
         let _ = std.sync.Mutex.into_inner(move rung)
         assert is_open && how.is_ok()
+    }
+}
+
+// ---- a disk that's full now and then ----
+
+/// What a session was told of the rows it added.
+@derive(Copy)
+priv struct Told { sure: u64, unsure: u64, refused: u64 }
+
+/// Runs one statement to its end. Where it can't go on for want of room, there's room after a while.
+priv fn Guest.ask_patiently(mut g: Guest, h: House, b: Rings, mut hands: Hands, mut w: store.Worker, text: str) -> str needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } {
+    g.say(mut run.Plans.new(4, 1), text)
+    g.go_on(h, b, mut hands, mut w, text)
+}
+
+priv fn Guest.go_on(mut g: Guest, h: House, b: Rings, mut hands: Hands, mut w: store.Worker, text: str) -> str needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } {
+    let out = run.Batch.new()
+    for i in 0u64..40_000 {
+        if !g.talk.is_busy() { return g.code.clone() }
+        // The other one has nothing to do.
+        if b.rung.with({ mut all => std.mem.take(mut all) }).len() > 0 { g.is_asleep = false }
+        if !g.is_asleep { g.step(h, b, mut w, mut out) }
+        for which in 0u64..4 { let _ = help(h, b, mut hands, which) }
+        if i % 100 == 99 { let _ = h.desk.tick(h.store) }
+        if i == 2000 { faultdisk.Control.make_space() }
+    }
+    std.test.assert_eq("it never ends: $text", true, false)
+    ""
+}
+
+priv fn hard_times(h: House, b: Rings, mut hands: Hands, seed: u64) -> Told needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let w = store.Worker.new(h.store.page_size(), 4)
+    let all: Vec<Guest> = []
+    for i in 0u64..2 { if (try Guest.new(i)) is .Ok(g) { all.push(g) } }
+    let told = Told { sure: 0, unsure: 0, refused: 0 }
+    for text in ["create table t (a int primary key, b int, c text)", "insert into t values (0, 100, ''), (1, 100, '')"] {
+        assert all[0].ask_patiently(h, b, mut hands, mut w, text).is_empty()
+    }
+    for round in 0u64..12 {
+        faultdisk.Control.fill(r.below(60))
+        for _ in 0u64..25 {
+            let i = r.below(2)
+            let n = 1 + r.below(40)
+            let first = 10 + told.sure + told.unsure + told.refused
+            let visit: Vec<str> = ["begin"]
+            for k in 0..n { visit.push("insert into t values (${first + k}, 0, '${std.text.repeat("so many words ", 1 + r.below(60))}')") }
+            visit.push("update t set b = b - 7 where a = $i")
+            if r.below(3) == 0 {
+                visit.push("savepoint s")
+                visit.push("update t set b = b - 1000 where a = $i")
+                visit.push("rollback to s")
+            }
+            visit.push("update t set b = b + 7 where a = ${1 - i}")
+            visit.push("commit")
+            let code = ""
+            for text in visit {
+                code = all[i].ask_patiently(h, b, mut hands, mut w, text)
+                if code.len() > 0 { break }
+            }
+            if code == "" { told.sure += n } else if code == "08007" { told.unsure += n } else {
+                std.test.assert_eq("seed $seed: $code", code, "53100")
+                told.refused += n
+                // What's left of the block must not count, even if it's committed.
+                code = all[i].ask_patiently(h, b, mut hands, mut w, "commit")
+                std.test.assert_eq("seed $seed: ending gave $code", code.is_empty() || code == "53100", true)
+            }
+        }
+        faultdisk.Control.make_space()
+        // Whatever wasn't sure is on the disk once anything is.
+        std.test.assert_eq("seed $seed, round $round", all[0].ask_patiently(h, b, mut hands, mut w, "update t set b = b where a = 0"), "")
+        std.test.assert_eq("seed $seed, round $round", all[1].ask_patiently(h, b, mut hands, mut w, "select sum(b), count(*) from t"), "")
+        let row = all[1].rows[0].clone()
+        let (sum, count) = (if row[0] is .Int8(x) { x } else { -1 }, if row[1] is .Int8(x) { x } else { -1 })
+        std.test.assert_eq("seed $seed, round $round: $sum in $count rows, ${told.sure} sure, ${told.unsure} not", (sum, count), (200i64, (2 + told.sure + told.unsure).to_i64()))
+    }
+    told
+}
+
+test "whatever a full disk stops is undone as a whole, and what isn't known yet comes true" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let found: Option<Hands> = .None
+        let h = small_house(mut found)?
+        let b = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
+        let told = Told { sure: 0, unsure: 0, refused: 0 }
+        if std.mem.take(mut found) is .Some(x) {
+            let hands = x
+            told = hard_times(h, b, mut hands, seed)
+            found = .Some(hands)
+        }
+        pull_down(move h, found, move b)
+        std.test.assert_eq("seed $seed: ${told.sure} sure, ${told.unsure} not, ${told.refused} refused", told.sure > 0 && told.refused > 0, true)
+    }
+}
+
+// ---- a rollback that's stopped ----
+
+/// How a transaction comes to be undone.
+@derive(Copy, Eq, Show)
+priv enum Undoing { RollBack, ToSavepoint, Cancelled, Leaves }
+
+/// What stops it.
+@derive(Copy, Eq, Show)
+priv enum Trouble { Read { nth: u64 }, Full }
+
+priv const FILLER: u64 = 240
+/// So many, and a statement that changes every row has changed a good part.
+priv const STEPS: u64 = 40
+
+priv fn filler(from: u64, n: u64, table: str) -> str {
+    let text = "insert into $table values "
+    for k in from..from + n { text = "$text${if k == from { "" } else { ", " }}($k, 0, '${std.text.repeat("so many words ", 40)}')" }
+    text
+}
+
+/// Undoing begins, and the disk makes trouble. Then the same session goes on, and another one looks at what's there.
+/// Returns whether anything was stopped.
+priv fn stop_undoing(h: House, b: Rings, mut hands: Hands, how: Undoing, trouble: Trouble) -> bool needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } {
+    let label = "$how, $trouble"
+    let w = store.Worker.new(h.store.page_size(), 4)
+    let all: Vec<Guest> = []
+    for i in 0u64..2 { if (try Guest.new(i)) is .Ok(g) { all.push(g) } }
+    let ready: Vec<str> = ["create table t (a int primary key, b int, c text)", "create table other (a int primary key, b int, c text)", "insert into t values (0, 100, ''), (1, 100, '')"]
+    for i in 0u64..4 {
+        ready.push(filler(10 + i * 60, 60, "t"))
+        ready.push(filler(i * 60, 60, "other"))
+    }
+    for text in ready { std.test.assert_eq("$label: ready", all[0].ask_patiently(h, b, mut hands, mut w, text), "") }
+    let changes: Vec<str> = ["update t set b = b - 1000 where a = 0", "update t set b = b + 1 where a > 9", filler(1000, 60, "t")]
+    if how is .Cancelled {
+        all[0].say(mut run.Plans.new(4, 1), "update t set b = b + 1, c = c || 'x'")
+        let out = run.Batch.new()
+        for _ in 0u64..STEPS {
+            all[0].step(h, b, mut w, mut out)
+            for which in 0u64..4 { let _ = help(h, b, mut hands, which) }
+        }
+        assert all[0].talk.is_busy()
+    } else {
+        for text in ["begin", "update t set b = b - 1000 where a = 1", "savepoint s"] { std.test.assert_eq("$label: before", all[0].ask_patiently(h, b, mut hands, mut w, text), "") }
+        for text in changes { std.test.assert_eq("$label: before", all[0].ask_patiently(h, b, mut hands, mut w, text), "") }
+    }
+    // Pushes the changed pages out of memory.
+    std.test.assert_eq("$label: other", all[1].ask_patiently(h, b, mut hands, mut w, "select sum(b), count(c) from other"), "")
+    let crowd = 0u64
+    match trouble {
+        .Read { nth } => faultdisk.Control.arm(.ReadError, nth, 1)
+        .Full => {
+            faultdisk.Control.fill(0)
+            // Others are at it too, and need all the room that was kept.
+            while crowd < 200 && (try h.store.start_ending()) is .Ok(_) { crowd += 1 }
+        }
+    }
+    let code = ""
+    match how {
+        .RollBack => code = all[0].ask_patiently(h, b, mut hands, mut w, "rollback")
+        .ToSavepoint => code = all[0].ask_patiently(h, b, mut hands, mut w, "rollback to s")
+        .Cancelled => {
+            assert all[0].talk.cancel(h, refused("57014", "enough"))
+            all[0].is_asleep = false
+            code = all[0].go_on(h, b, mut hands, mut w, "cancelled")
+            std.test.assert_eq("$label: cancelled gave '$code'", code == "57014" || code == "58030" || code == "53100", true)
+        }
+        .Leaves => {
+            all[0].talk.leave(h)
+            all[0].is_asleep = false
+            code = all[0].go_on(h, b, mut hands, mut w, "leaves")
+            assert all[0].talk.is_free()
+        }
+    }
+    let is_told = !code.is_empty()
+    let is_hit = match trouble { .Read { nth } => faultdisk.Control.counts().reads >= nth, .Full => code == "53100" }
+    for _ in 0..crowd { h.store.done() }
+    faultdisk.Control.make_space()
+    faultdisk.Control.disarm()
+    // The next client in this place, or the next statement, is a transaction of its own.
+    let next = all[0].ask_patiently(h, b, mut hands, mut w, "insert into other values (5000, 0, '')")
+    std.test.assert_eq("$label: next after '$code' gave '$next'", next, if how is .ToSavepoint && is_told { "25P02" } else { "" })
+    if !(how is .ToSavepoint) { std.test.assert_eq("$label: next says", all[0].tag, "INSERT 0 1") }
+    if how is .ToSavepoint { std.test.assert_eq("$label: over", all[0].ask_patiently(h, b, mut hands, mut w, if is_told { "commit" } else { "rollback" }), "") }
+    // It can change the rows, so nothing holds them any longer.
+    std.test.assert_eq("$label: rows are free", all[1].ask_patiently(h, b, mut hands, mut w, "update t set b = b where a < 2"), "")
+    std.test.assert_eq("$label: look", all[1].ask_patiently(h, b, mut hands, mut w, "select sum(b), count(*) from t"), "")
+    let row = all[1].rows[0].clone()
+    let (sum, count) = (if row[0] is .Int8(x) { x } else { -1 }, if row[1] is .Int8(x) { x } else { -1 })
+    std.test.assert_eq("$label, told '$code': sum $sum in $count rows", (sum, count), (200i64, (2 + FILLER).to_i64()))
+    is_hit
+}
+
+priv fn in_small_house(how: Undoing, trouble: Trouble) -> bool needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } fails { store.Error } {
+    let found: Option<Hands> = .None
+    let h = small_house(mut found)?
+    let b = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
+    let is_hit = false
+    if std.mem.take(mut found) is .Some(x) {
+        let hands = x
+        is_hit = stop_undoing(h, b, mut hands, how, trouble)
+        found = .Some(hands)
+    }
+    pull_down(move h, found, move b)
+    is_hit
+}
+
+priv fn stop_each(how: Undoing, nths: [u64]) needs { std.test.Asserts } fails { store.Error } {
+    let hit = 0u64
+    for nth in nths {
+        provide { faultdisk.Disk, std.sys.SimFs } { if in_small_house(how, .Read { nth })? { hit += 1 } }
+    }
+    std.test.assert_eq("$how: a read failed $hit times", hit >= 3, true)
+}
+
+test "a rollback that can't read what to undo is over for the session, and done later" { stop_each(.RollBack, [1, 2, 3, 5, 9, 17, 33])? }
+test "going back to a savepoint fails the block if it can't be read" { stop_each(.ToSavepoint, [1, 2, 3, 5, 9, 17, 33])? }
+test "a cancelled statement is undone later if that can't be read" { stop_each(.Cancelled, [1, 2, 3, 5, 9, 17, 33])? }
+test "whoever leaves can't leave half a transaction to the next in the same place" { stop_each(.Leaves, [1, 2, 3, 5, 9, 17, 33])? }
+
+test "a full disk holds up a rollback while others need the room too, but never stops it" {
+    for how in [Undoing.RollBack, .ToSavepoint, .Cancelled, .Leaves] {
+        provide { faultdisk.Disk, std.sys.SimFs } { std.test.assert_eq("$how was stopped", in_small_house(how, .Full)?, false) }
+    }
+}
+
+priv fn pull_down(move h: House, move hands: Option<Hands>, move b: Rings) needs { std.sys.Fs } {
+    let writer: Option<desk.Writer> = .None
+    if hands is .Some(x) {
+        let Hands { writer: w, reader: _, flusher: _, sweeper: _ } = x
+        writer = .Some(w)
+    }
+    h.close(writer)
+    let Rings { rung } = move b
+    let _ = std.sync.Mutex.into_inner(move rung)
+}
+
+/// One transaction is left half undone. With `stops`, that's because nothing may be written any more.
+priv fn leave_undone(stops: bool) needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } fails { store.Error } {
+    let found: Option<Hands> = .None
+    let h = small_house(mut found)?
+    let b = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
+    if std.mem.take(mut found) is .Some(x) {
+        let hands = x
+        let w = store.Worker.new(h.store.page_size(), 4)
+        let all: Vec<Guest> = []
+        for i in 0u64..2 { if (try Guest.new(i)) is .Ok(g) { all.push(g) } }
+        for text in ["create table t (a int primary key, b int, c text)", "insert into t values (0, 100, ''), (1, 100, '')", "begin", "update t set b = b - 1000 where a = 0"] {
+            std.test.assert_eq("stops: $stops, $text", all[0].ask_patiently(h, b, mut hands, mut w, text), "")
+        }
+        if stops {
+            faultdisk.Control.arm(.Error, 1, 1)
+            std.test.assert_eq("a commit that isn't flushed", all[1].ask_patiently(h, b, mut hands, mut w, "update t set c = 'x' where a = 1"), "58030")
+            faultdisk.Control.disarm()
+            assert h.store.wal.is_stopped()
+            assert !all[0].ask_patiently(h, b, mut hands, mut w, "commit").is_empty()
+            // Only a block can still read once nothing may be written.
+            for text in ["begin", "select sum(b) from t"] { std.test.assert_eq("stopped, $text", all[0].ask_patiently(h, b, mut hands, mut w, text), "") }
+            std.test.assert_eq("nobody sees what was refused", all[0].rows[0][0] is .Int8(200), true)
+        } else {
+            std.test.assert_eq("flushes it", all[1].ask_patiently(h, b, mut hands, mut w, "update t set c = 'x' where a = 1"), "")
+            h.desk.hand_over(h.store, mut all[0].talk.client.txn)
+        }
+        found = .Some(hands)
+    }
+    pull_down(move h, found, move b)
+}
+
+test "what still isn't undone when the database closes is undone when it opens again" {
+    for stops in [false, true] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            leave_undone(stops)?
+            let found: Option<Hands> = .None
+            let h = house_of(store.open_store("app.db", 64, 4)?, mut found)?
+            let b = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
+            if std.mem.take(mut found) is .Some(x) {
+                let hands = x
+                let w = store.Worker.new(h.store.page_size(), 4)
+                if (try Guest.new(0)) is .Ok(made) {
+                    let g = made
+                    std.test.assert_eq("stops: $stops, free", g.ask_patiently(h, b, mut hands, mut w, "update t set b = b"), "")
+                    std.test.assert_eq("stops: $stops, look", g.ask_patiently(h, b, mut hands, mut w, "select sum(b) from t"), "")
+                    std.test.assert_eq("stops: $stops, sum", g.rows[0][0] is .Int8(200), true)
+                }
+                found = .Some(hands)
+            }
+            pull_down(move h, found, move b)
+        }
+    }
+}
+
+/// The session's rollback fails, and then the cleaner's.
+priv fn fail_twice(h: House, b: Rings, mut hands: Hands) needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } {
+    let w = store.Worker.new(h.store.page_size(), 4)
+    let all: Vec<Guest> = []
+    for i in 0u64..2 { if (try Guest.new(i)) is .Ok(g) { all.push(g) } }
+    let ready: Vec<str> = ["create table t (a int primary key, b int, c text)", "create table other (a int primary key, b int, c text)", "insert into t values (0, 100, ''), (1, 100, '')"]
+    for i in 0u64..4 {
+        ready.push(filler(10 + i * 60, 60, "t"))
+        ready.push(filler(i * 60, 60, "other"))
+    }
+    ready.push("begin")
+    ready.push("update t set b = b - 1000")
+    for text in ready { std.test.assert_eq("ready", all[0].ask_patiently(h, b, mut hands, mut w, text), "") }
+    std.test.assert_eq("other", all[1].ask_patiently(h, b, mut hands, mut w, "select sum(b), count(c) from other"), "")
+    // Whatever it has started is over, so that the next read is the rollback's.
+    for i in 0u64..40 { let _ = help(h, b, mut hands, i % 4) }
+    faultdisk.Control.arm(.ReadError, 1, 1)
+    let g = all[0]
+    g.say(mut run.Plans.new(4, 1), "rollback")
+    let out = run.Batch.new()
+    while g.talk.is_busy() {
+        g.step(h, b, mut w, mut out)
+        if g.talk.is_busy() { let _ = help(h, b, mut hands, 0) }
+    }
+    std.test.assert_eq("rollback gave '${g.code}'", g.code, "58030")
+    let _ = h.desk.take_troubles()
+    // Until it can't even begin. Then all of the log is flushed, and no flush wakes the cleaner either.
+    let end = 0u64
+    while end != h.store.log_end() {
+        end = h.store.log_end()
+        let _ = h.desk.tick(h.store)
+        let _ = help(h, b, mut hands, 1)
+        faultdisk.Control.arm(.ReadError, 1, 1)
+        for _ in 0u64..4 { let _ = help(h, b, mut hands, 3) }
+        std.test.assert_eq("the cleaner failed too", h.desk.take_troubles().len(), 1)
+    }
+    faultdisk.Control.disarm()
+    assert h.store.wal.log.flushed() >= end
+    // Nobody commits meanwhile, which would also wake the cleaner.
+    std.test.assert_eq("waits for a row", all[1].ask_patiently(h, b, mut hands, mut w, "update t set b = b where a = 0"), "")
+    std.test.assert_eq("look", all[1].ask_patiently(h, b, mut hands, mut w, "select sum(b) from t"), "")
+    std.test.assert_eq("sum", all[1].rows[0][0] is .Int8(200), true)
+}
+
+test "what the cleaner can't undo either is tried again soon" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let found: Option<Hands> = .None
+        let h = small_house(mut found)?
+        let b = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
+        if std.mem.take(mut found) is .Some(x) {
+            let hands = x
+            fail_twice(h, b, mut hands)
+            found = .Some(hands)
+        }
+        pull_down(move h, found, move b)
     }
 }
