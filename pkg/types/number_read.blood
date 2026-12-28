@@ -1,0 +1,152 @@
+/// `to_number`: reads a text by a pattern. The rules are Postgres's; see licenses/postgresql.txt.
+namespace types
+
+/// What was read of a number so far.
+priv struct NumberText {
+    form: NumberForm
+    text: [u8]
+    at: u64
+    /// Its sign, or a blank, and then its digits.
+    number: str
+    before: u64
+    after: u64
+    past_point: bool
+    has_roman: bool
+}
+
+priv fn number_by(text: str, pattern: str) -> Value fails { Error } {
+    if pattern.is_empty() { return .Null }
+    let form = NumberForm.of(pattern)?
+    if form.exponent { fail .Undefined { code: "0A000", message: "\"EEEE\" not supported for input" } }
+    let r = NumberText { form, text, at: 0, number: " ", before: 0, after: 0, past_point: false, has_roman: false }
+    let p = Pattern.of(pattern)
+    while !r.done() {
+        let .Some(piece) = p.next_number() else { break }
+        match piece {
+            .Plain(_) => r.step()
+            .Word { name, .. } => r.take(name)?
+        }
+    }
+    let written = if r.number.ends_with(".") { r.number[..r.number.len() - 1].clone() } else { r.number.clone() }
+    let n = Numeric.parse(written, NO_TYPMOD)?
+    // More digits than the pattern has before the point: `to_number('123', '9.99')`.
+    let most = if r.has_roman { r.before } else { form.before + form.times }
+    if !n.is_zero() && leading_digits(n).1 >= most.to_i64() {
+        let scale = r.after.to_i64()
+        fail .FieldOverflow { precision: most.to_i64() + scale, scale }
+    }
+    if !form.shifts { return .Numeric(n) }
+    .Numeric(n.mul(Numeric.from_i64(10).power(Numeric.from_i64(-form.times.to_i64()))?)?)
+}
+
+priv fn NumberText.done(r: NumberText) -> bool { r.at >= r.text.len() }
+
+priv fn NumberText.step(mut r: NumberText) { if !r.done() { r.at += char_size(r.text, r.at) } }
+
+/// Over as many characters, up to one that can be of a number.
+priv fn NumberText.skip(mut r: NumberText, count: u64) {
+    for _ in 0..count {
+        let c = byte_or_zero(r.text, r.at)
+        if r.done() || c >= '0' && c <= '9' || c == '.' || c == ',' || c == '+' || c == '-' { return }
+        r.step()
+    }
+}
+
+priv fn NumberText.set_sign(mut r: NumberText, c: u8) {
+    let was = std.mem.take(mut r.number)
+    r.number.push_byte(c)
+    r.number.push(was[1..])
+}
+
+priv fn NumberText.take(mut r: NumberText, name: NumberName) fails { Error } {
+    let c = r.text[r.at]
+    match name {
+        .Nine | .Zero | .Point | .LocalPoint => {
+            r.digit(name is .Nine | .Zero)
+            r.at += 1
+        }
+        .Comma | .Group => if c == ',' && (r.before + r.after > 0 || !r.form.bare) { r.at += 1 }
+        .Currency => r.skip(1)
+        .Ending => if !(r.form.roman || r.form.point || r.number.starts_with("-")) { r.skip(2) }
+        .Minus => if c == '-' { r.signed_by(c) } else { r.skip(1) }
+        .Plus => if c == '+' { r.signed_by(c) } else { r.skip(1) }
+        .Either => if c == '-' || c == '+' { r.signed_by(c) } else { r.skip(1) }
+        .Roman => r.roman()?
+        .Blank | .Exponent | .Bare | .Sign | .Angles | .Times | .Nothing => {}
+    }
+}
+
+priv fn NumberText.signed_by(mut r: NumberText, c: u8) {
+    r.set_sign(c)
+    r.at += 1
+}
+
+priv fn NumberText.is_digit_at(r: NumberText, at: u64) -> bool {
+    let c = byte_or_zero(r.text, at)
+    c >= '0' && c <= '9'
+}
+
+/// A digit or the point, and a sign beside it. Leaves `at` on the last character it used.
+priv fn NumberText.digit(mut r: NumberText, is_digit: bool) {
+    if r.text[r.at] == ' ' { r.at += 1 }
+    if r.done() { return }
+    let anchored = r.form.sign != .Nowhere
+    if r.number.starts_with(" ") && is_digit && r.before + r.after == 0 {
+        let c = r.text[r.at]
+        if c == '-' || c == '<' && r.form.angles { r.signed_by('-') } else if c == '+' { r.signed_by(c) }
+        if r.done() { return }
+    }
+    let reads = false
+    if r.is_digit_at(r.at) {
+        if r.past_point && r.after == r.form.after { return }
+        r.number.push_byte(r.text[r.at])
+        if r.past_point { r.after += 1 } else { r.before += 1 }
+        reads = true
+    } else if r.form.point && !r.past_point && r.text[r.at] == '.' {
+        r.number.push(".")
+        r.past_point = true
+        reads = true
+    }
+    if !r.number.starts_with(" ") || r.before + r.after == 0 { return }
+    // A sign behind the last digit. Postgres looks for it at every digit, because the text may have fewer than the pattern.
+    if anchored {
+        let c = byte_or_zero(r.text, r.at + 1)
+        if reads && (c == '-' || c == '+') {
+            r.at += 1
+            r.set_sign(c)
+        }
+    } else if !reads && (r.form.plus || r.form.minus) {
+        let c = r.text[r.at]
+        if c == '-' || c == '+' { r.set_sign(c) }
+    }
+}
+
+priv fn is_roman(c: u8) -> bool { lowered(c) is 'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm' }
+
+priv fn NumberText.roman(mut r: NumberText) fails { Error } {
+    while !r.done() && is_blank(r.text[r.at]) { r.at += 1 }
+    let word: str = ""
+    while !r.done() && word.len() < LONGEST_ROMAN && is_roman(r.text[r.at]) {
+        word.push_byte(r.text[r.at] & 0xdf)
+        r.at += 1
+    }
+    let n = roman_value(word)
+    if word.is_empty() || to_roman(n) != word { fail .Undefined { code: "22P02", message: "invalid Roman numeral" } }
+    let digits = "$n"
+    r.number.push(digits)
+    r.before += digits.len()
+    r.has_roman = true
+}
+
+/// What the letters add up to, whether they're in a right order or not.
+priv fn roman_value(word: str) -> i64 {
+    let n: i64 = 0
+    let at: u64 = 0
+    for (value, letters) in ROMAN_PARTS {
+        while word[at..].starts_with(letters) {
+            n += value
+            at += letters.len()
+        }
+    }
+    n
+}
