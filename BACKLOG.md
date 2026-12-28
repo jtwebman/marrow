@@ -544,7 +544,7 @@ Before step 5, because everything should work before we test connections and spe
 - landed 2026-12-28: all of it, also in what `INSERT` reads. A program that needs an answer stops its row, the query runs, and the row goes on (`pkg/run/asking.blood`). The same answer isn't worked out twice for the same values, so once there are functions such as `random()` and `nextval`, a query with one mustn't be remembered. How it works: `docs/queries.md`, "Queries in queries". Subqueries in `UPDATE`, `DELETE` and `RETURNING` are S6-3d. Not run on ARM Linux yet.
 
 ### S6-3c `WITH`
-- status: doing
+- status: done
 - landed 2026-12-28: `WITH` and `WITH RECURSIVE` in queries and in front of `INSERT`. How it works: `docs/queries.md`, "Queries in queries". In front of `UPDATE` and `DELETE` it came to S6-3d, the rest to S6-3f. `scripts/with_scripts.py` makes the random ones.
 - deps: S6-3
 - do: `WITH` in queries and in front of `INSERT`, `UPDATE` and `DELETE`, also `RECURSIVE`. Each is worked out once and only as far as it's read, so that a `LIMIT` ends an endless one. What's read once, right there, runs like a query in `FROM`. Those that change rows come with S6-3d. Then `SEARCH` and `CYCLE`.
