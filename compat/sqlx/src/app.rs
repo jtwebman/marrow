@@ -201,7 +201,7 @@ pub async fn run() {
     })
     .await;
     step("a stream of rows", async {
-        let mut rows = sqlx::query("select a.id, repeat('x', 1000) as x from users a cross join posts b cross join tags c where a.id between $1 and 1004 and c.id < 2000").bind(1001).fetch(pool);
+        let mut rows = sqlx::query("select a.id, repeat('x', 1000) as x from users a cross join posts b cross join tags c where a.id between $1 and 1004 and b.id between 1001 and 1005 and c.id < 2000").bind(1001).fetch(pool);
         let mut size = 0;
         while let Some(r) = rows.try_next().await? {
             size += <PgRow as Row>::get::<&str, _>(&r, "x").len();
