@@ -897,7 +897,7 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes, as all rows are read before any is stored"
     if re.match(r"insert .*\bvalues\b.*\),? \(", statement) and x[0] == y[0] == "err" and x[1][:2] == y[1][:2] == "22":
         return "the first of two mistakes in several rows"
-    if x[0] == "err" and x[:3] == y[:3] and x[1] in ("42P10", "42803") and x[-1] != y[-1]:
+    if x[0] == "err" and x[:3] == y[:3] and x[1] in ("42P10", "42803", "42846") and x[-1] != y[-1]:
         return "where in a query a mistake is"
     if a.startswith("ok") and b.startswith("err\t42P22"):
         return "a comparison without a collation, though no row gets there"

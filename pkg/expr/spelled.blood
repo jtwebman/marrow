@@ -1,0 +1,513 @@
+/// A checked expression as text again, the way stock Postgres 19 shows it in `pg_get_expr`: tools compare what they find
+/// there with their own schema, letter by letter.
+///
+/// A tree doesn't say how it was written: `now()` and CURRENT_TIMESTAMP are one node, and so are a function and the
+/// casts that `||` makes by itself. A binder that was told to `keep_spelling` notes that beside the nodes. Others don't, so
+/// queries pay nothing for it.
+namespace expr
+
+/// What a node doesn't say about how Postgres shows it.
+priv enum Note {
+    /// The name of an operator that's a function here.
+    Operator(str)
+    /// A call as it was written. The last of its arguments may have names. Those from `variadic` on are one array for
+    /// Postgres.
+    Function { name: str, args: Ids, names: Vec<str>, variadic: u32, syntax: Option<sql.Builtin> }
+    Session(sql.SessionValue)
+    /// What stands behind CASE.
+    Case { arg: u32 }
+    /// The array of an IN list: its elements before the operator's cast, which Postgres does with the whole array.
+    List { items: Ids, of: types.Type, to: types.Type }
+    /// An AND or OR that Postgres puts together two by two.
+    Pairs
+    /// A cast that Postgres doesn't have.
+    Hidden
+    /// A cast that Postgres does while it reads the literal under it.
+    Reading
+    /// A cast to `regclass`, which stands for one to `text`.
+    Regclass
+    /// The number of a sequence, which stands for its name.
+    Sequence
+    /// A subscript of a `jsonb`.
+    Subscript
+}
+
+/// Without a variadic argument.
+priv const NOT_VARIADIC: u32 = 0xFFFF_FFFF
+
+/// How expressions are to be shown.
+pub struct Spelling {
+    /// The zone and the order of dates of whoever reads it.
+    pub env: types.Env
+    /// The names of sequences by their numbers, as SQL writes them. Others show their number, as in Postgres.
+    pub sequences: Vec<(u32, str)> = []
+    /// The schemas where names are found without saying so. `pg_catalog` always is.
+    pub path: Vec<str> = ["public"]
+    /// How many bytes it may take.
+    pub most: u64 = std.u64.MAX
+}
+
+/// Makes the binder note what `Tree.spelled` needs. It must be told before it reads anything. The tree is only good for that
+/// then: what depends on the session has no value in it.
+pub fn Binder.keep_spelling(mut b: Binder) { b.now.all.is_noted = true }
+
+fn Binder.note(mut b: Binder, id: u32, move what: Note) { if b.now.all.is_noted { b.now.all.notes.insert(id, move what) } }
+
+/// Keeps the arguments of a call as they are now.
+fn Binder.keep_written(mut b: Binder, args: [u32]) -> Ids { if b.now.all.is_noted { put_ids(mut b.now.all, args) } else { Ids { start: 0, len: 0 } } }
+
+/// Which argument is the first that Postgres puts in an array.
+fn first_variadic(s: Shape) -> u32 {
+    if !s.variadic || s.declared[s.declared.len() - 1] == ANY { return NOT_VARIADIC }
+    (s.declared.len() - 1).to_u32()
+}
+
+/// To Postgres a vector is `anyarray` as it is.
+fn Binder.note_vector(mut b: Binder, made: u32, arg: u32) { if made != arg && b.now.all.is_noted && is_vector(b.node(arg).of) { b.note(made, .Hidden) } }
+
+priv fn is_vector(of: Option<types.Type>) -> bool { of is .Some(.Int2vector | .Oidvector) }
+
+fn Binder.note_call(mut b: Binder, id: u32, name: str, variadic: u32, args: Ids, names: [str]) {
+    if !b.now.all.is_noted { return }
+    b.now.all.notes.insert(id, .Function { name: name.clone(), args, names: names.to_vec(), variadic, syntax: .None })
+}
+
+/// The call that was just noted has a syntax of its own.
+fn Binder.note_syntax(mut b: Binder, id: u32, function: sql.Builtin) {
+    let .Some(.Function { name, args, names, variadic, .. }) = b.now.all.notes.remove(id) else { return }
+    b.now.all.notes.insert(id, .Function { name, args, names, variadic, syntax: .Some(function) })
+}
+
+/// What's still to be written, the last first.
+priv enum Piece {
+    Word(str)
+    /// `shows` if casts that nobody wrote are shown too.
+    Part { node: u32, shows: bool }
+    /// `typed` if its type is said where Postgres would read it as another.
+    Constant { value: u32, of: Option<types.Type>, typmod: i32, typed: bool }
+    Sequence { value: u32 }
+    /// The conditions of an AND or OR that stands first in another one.
+    Inner { node: u32 }
+    /// A word of CASE, on a line of its own.
+    Line { word: str, deeper: i32 }
+}
+
+/// How far Postgres goes in for each CASE.
+priv const STEP: u64 = 4
+priv const MOST_SPACES: u64 = 40
+
+/// The spaces before a line. Postgres starts over when a line would go in too far.
+priv fn spaces_at(level: u64) -> u64 { if level < MOST_SPACES { level } else { (MOST_SPACES + (level - MOST_SPACES) / STEP) % MOST_SPACES } }
+
+/// Text in quotes. Backslashes are only letters in it.
+pub fn as_literal(s: str) -> str { "'${std.text.replace(s, "'", "''")}'" }
+
+/// The expression as Postgres shows it. `columns` are the names of the table's columns.
+pub fn Tree.spelled(t: Tree, x: Bound, columns: [str], how: Spelling) -> str fails { Error } {
+    let slots: Vec<u32> = Vec.filled(t.slots.to_u64(), 0)
+    for n in t.all.nodes { if n.kind is .Let { slot, value, .. } { slots[slot] = value } }
+    how.check(t, 0, 0, 0)?
+    let out: str = ""
+    let level: u64 = 0
+    // A space that's still to be written, if the line doesn't end there.
+    let has_gap = false
+    let work: Vec<Piece> = [.Part { node: x.node, shows: false }]
+    while (try work.pop()) is .Ok(piece) {
+        if has_gap && piece is .Word(_) | .Constant { .. } | .Sequence { .. } {
+            out.push(" ")
+            has_gap = false
+        }
+        match piece {
+            .Word(word) => has_gap = push_word(mut out, word)
+            .Part { node, shows } => {
+                how.check(t, out.len(), work.len() + pieces_of(t.all.nodes[node].kind), 0)?
+                let pieces = t.pieces(slots, columns, how, node, shows)?
+                while (try pieces.pop()) is .Ok(p) { work.push(p) }
+            }
+            .Constant { value, of, typmod, typed } => {
+                let v = t.all.consts[value]
+                how.check(t, out.len(), work.len(), 4 * v.text_room())?
+                push_constant(mut out, v, of, typmod, typed, how.env)
+            }
+            .Sequence { value } => out.push(how.sequence(t.all.consts[value]))
+            .Inner { node } => {
+                how.check(t, out.len(), work.len() + pieces_of(t.all.nodes[node].kind), 0)?
+                let pieces = t.conditions(node)
+                while (try pieces.pop()) is .Ok(p) { work.push(p) }
+            }
+            .Line { word, deeper } => {
+                if deeper < 0 { level -= STEP }
+                out.push("\n${" ".repeat(spaces_at(level))}")
+                has_gap = push_word(mut out, word)
+                if deeper > 0 { level += STEP }
+            }
+        }
+        how.check(t, out.len(), work.len(), 0)?
+    }
+    out
+}
+
+/// Whether a space is left to write.
+priv fn push_word(mut out: str, word: str) -> bool {
+    let has_gap = word.ends_with(" ")
+    out.push(if has_gap { word[..word.len() - 1] } else { word })
+    has_gap
+}
+
+/// The most pieces that a node becomes, about.
+priv fn pieces_of(k: Kind) -> u64 {
+    8 + 3 * match k {
+        .And { args } | .Or { args } | .Coalesce { args } | .Best { args, .. } | .Call { args, .. } => args.len.to_u64()
+        .Case { whens, .. } => whens.len.to_u64()
+        .In { items, .. } => items.len.to_u64()
+        _ => 0
+    }
+}
+
+/// What a node takes with its note and with the words that it was made from.
+priv const NODE_COST: u64 = 256
+
+/// Text that grows is there twice for a moment.
+priv fn Spelling.check(how: Spelling, t: Tree, written: u64, waiting: u64, more: u64) fails { Error } {
+    check_big(t.spent, more.saturating_add(t.all.nodes.len() * NODE_COST + 2 * written + waiting * std.mem.size_of<Piece>()), how.most)?
+}
+
+priv fn Spelling.sequence(how: Spelling, v: types.Value) -> str {
+    let .Int8(id) = v else { return "" }
+    let shown = "$id"
+    for (known, name) in how.sequences { if known.to_i64() == id { shown = name.clone() } }
+    "${as_literal(shown)}::regclass"
+}
+
+pub fn Spelling.collation(how: Spelling, c: types.Collation) -> str {
+    if c.schema == "pg_catalog" || how.path.contains(c.schema) { sql.quoted(c.name) } else { "${sql.quoted(c.schema)}.${sql.quoted(c.name)}" }
+}
+
+priv fn push_constant(mut out: str, v: types.Value, of: Option<types.Type>, typmod: i32, typed: bool, env: types.Env) {
+    let needs_type = true
+    if v is .Null { out.push("NULL") } else {
+        let text = v.to_text(env)
+        let plain = match v {
+            .Int4(x) => x >= 0
+            .Numeric(_) => text.byte(0) >= '0' && text.byte(0) <= '9' && text.contains(".")
+            _ => false
+        }
+        if v is .Bool(yes) { out.push(if yes { "true" } else { "false" }) } else { out.push(if plain { text } else { as_literal(text) }) }
+        needs_type = !plain && !(v is .Bool(_)) && of.is_some()
+    }
+    if typed && needs_type {
+        out.push("::")
+        out.push(if of is .Some(t) { t.full_name(typmod) } else { "unknown" })
+    }
+}
+
+priv fn word(s: str) -> Piece { .Word(s.clone()) }
+
+priv fn line(s: str, deeper: i32) -> Piece { .Line { word: s.clone(), deeper } }
+
+priv fn part(node: u32, shows: bool) -> Piece { .Part { node, shows } }
+
+/// `a, b`
+priv fn push_list(t: Nodes, mut all: Vec<Piece>, list: Ids) {
+    for i in 0..list.len {
+        if i > 0 { all.push(word(", ")) }
+        all.push(part(item(t, list, i), true))
+    }
+}
+
+priv fn listing(t: Nodes, before: str, list: Ids) -> Vec<Piece> {
+    let all: Vec<Piece> = [word(before)]
+    push_list(t, mut all, list)
+    all.push(word(")"))
+    all
+}
+
+/// `(a op b)`
+priv fn between(left: u32, op: str, right: u32) -> Vec<Piece> { [word("("), part(left, true), word(" $op "), part(right, true), word(")")] }
+
+/// `(a op)`
+priv fn behind(arg: u32, shows: bool, what: str) -> Vec<Piece> { [word("("), part(arg, shows), word(" $what)")] }
+
+priv fn cast_to(arg: u32, of: str) -> Vec<Piece> { [word("("), part(arg, false), word(")::$of")] }
+
+/// What a node is made of, in the order it's written.
+priv fn Tree.pieces(t: Tree, slots: [u32], columns: [str], how: Spelling, id: u32, shows: bool) -> Vec<Piece> fails { Error } {
+    let n = t.all.nodes[id]
+    if t.all.notes.get_view(id) is .Some(note) {
+        match note {
+            .Function { name, args, names, variadic, syntax } => return t.call_pieces(name, args, names, variadic, syntax)
+            .Session(value) => return [word("${std.text.ascii_upper_str(session_name(value))}${if n.typmod >= 0 { "(${n.typmod})" } else { "" }}")]
+            _ => ()
+        }
+    }
+    if operator_name(t.all, id) is .Some(op) {
+        let args = arguments(t.all, n.kind)
+        return if args.len() == 1 { [word("($op "), part(args[0], true), word(")")] } else { between(args[0], op, args[1]) }
+    }
+    match n.kind {
+        .Const { value } => if t.all.notes.get_view(id) is .Some(.Sequence) { [.Sequence(value)] } else { [.Constant { value, of: n.of, typmod: n.typmod, typed: true }] }
+        .Column { place, .. } => [word(sql.quoted(columns[place.column]))]
+        .Slot { slot, .. } => [part(slots[slot], shows)]
+        .Let { body, .. } => [part(body, shows)]
+        .Cast { arg, explicit } => t.cast_pieces(id, n, arg, explicit, shows)?
+        .Collate { arg, collation } => [word("("), part(arg, shows), word(" COLLATE ${how.collation(t.all.collations[collation])})")]
+        .Not { arg } => [word("(NOT "), part(arg, false), word(")")]
+        .IsNull { arg, negated } => behind(arg, true, if negated { "IS NOT NULL" } else { "IS NULL" })
+        .IsTruth { arg, truth, negated } => behind(arg, false, "IS ${if negated { "NOT " } else { "" }}${match truth { .True => "TRUE", .False => "FALSE", .Unknown => "UNKNOWN" }}")
+        .Distinct { left, right, negated } => if negated { [word("(NOT ("), part(left, true), word(" IS DISTINCT FROM "), part(right, true), word("))")] } else { between(left, "IS DISTINCT FROM", right) }
+        .NullIf { left, right } => [word("NULLIF("), part(left, true), word(", "), part(right, true), word(")")]
+        .And { .. } | .Or { .. } => t.logic_pieces(id)
+        .Coalesce { args } => listing(t.all, "COALESCE(", args)
+        .Best { args, greatest } => listing(t.all, if greatest { "GREATEST(" } else { "LEAST(" }, args)
+        .Case { whens, otherwise } => t.case_pieces(id, whens, otherwise)?
+        .In { arg, negated, .. } => t.in_pieces(id, arg, negated)?
+        .Each { array, body, every, .. } => t.each_pieces(array, body, every)?
+        .Call { function, args, .. } => t.array_pieces(id, n, calls.source_of(function), args, shows)?
+        _ => fail unspelled()
+    }
+}
+
+priv fn unspelled() -> Error { unsupported("the text of this expression", 0) }
+
+/// The name of the operator that a node is, if it's one.
+priv fn operator_name(t: Nodes, id: u32) -> Option<str> {
+    match t.nodes[id].kind {
+        .Same { .. } => .Some("+")
+        .Negate { .. } => .Some("-")
+        .Arith { op, .. } => .Some(op.symbol())
+        .Compare { op, .. } => .Some(match op { .Eq => "=", .Ne => "<>", .Lt => "<", .Le => "<=", .Gt => ">", .Ge => ">=" })
+        .Concat { .. } => .Some("||")
+        .Like { fold, negated, .. } => .Some(match (fold is .Exact, negated) { (true, false) => "~~", (true, true) => "!~~", (false, false) => "~~*", (false, true) => "!~~*" })
+        .Call { .. } => if t.notes.get_view(id) is .Some(.Operator(name)) { .Some(name.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn Tree.cast_pieces(t: Tree, id: u32, n: Node, arg: u32, explicit: bool, shows: bool) -> Vec<Piece> fails { Error } {
+    let of = n.of ?? .Text
+    let under = t.all.nodes[arg]
+    if t.all.notes.get_view(id) is .Some(note) {
+        match note {
+            .Hidden => return if under.kind is .Const { value } && under.of is .None { [.Constant { value, of: .Some(of), typmod: n.typmod, typed: true }] } else { [part(arg, shows)] }
+            // Postgres shows the name that such a number has now: `'integer'::regtype` for 'int4'.
+            .Reading => if under.kind is .Const { value } {
+                if (of.element() ?? of).is_named() && !t.all.consts[value].is_null() { fail unspelled() }
+                return [.Constant { value, of: .Some(of), typmod: n.typmod, typed: true }]
+            }
+            .Regclass => return if under.kind is .Const { value } && t.all.consts[value].is_null() { [word("NULL::regclass")] } else { cast_to(arg, "regclass") }
+            _ => ()
+        }
+    }
+    // A constant's own type gives way to the one it gets.
+    if n.of is .Some(.Interval) && n.typmod == types.NO_TYPMOD && under.kind is .Cast { arg: value, .. } && t.all.notes.get_view(arg) is .Some(.Reading) && t.all.nodes[value].kind is .Const { value: place } { return [.Constant { value: place, of: n.of, typmod: n.typmod, typed: true }] }
+    if !explicit && !shows { return [part(arg, false)] }
+    let shown = of.full_name(n.typmod)
+    if under.kind is .Const { value } && under.of == n.of { return [.Constant { value, of: n.of, typmod: types.NO_TYPMOD, typed: false }, word("::$shown")] }
+    cast_to(arg, shown)
+}
+
+/// `(a AND b)`, and `((a AND b) AND c)` for what BETWEEN and IN are made of.
+priv fn Tree.logic_pieces(t: Tree, id: u32) -> Vec<Piece> {
+    let (args, joint) = logic_of(t.all.nodes[id].kind)
+    if !(t.all.notes.get_view(id) is .Some(.Pairs)) { return [word("("), .Inner { node: id }, word(")")] }
+    let open: str = "("
+    for _ in 2..args.len { open.push("(") }
+    let all: Vec<Piece> = [word(open)]
+    for i in 0..args.len {
+        if i > 0 { all.push(word(joint)) }
+        all.push(part(item(t.all, args, i), false))
+        if i > 0 && i + 1 < args.len { all.push(word(")")) }
+    }
+    all.push(word(")"))
+    all
+}
+
+priv fn logic_of(k: Kind) -> (Ids, str) {
+    match k {
+        .And { args } => (args, " AND ")
+        .Or { args } => (args, " OR ")
+        _ => (Ids { start: 0, len: 0 }, "")
+    }
+}
+
+/// `a AND b`. Postgres makes `(a AND b) AND c` one list too, but not `a AND (b AND c)`.
+priv fn Tree.conditions(t: Tree, id: u32) -> Vec<Piece> {
+    let (args, joint) = logic_of(t.all.nodes[id].kind)
+    let first = item(t.all, args, 0)
+    let is_same = logic_of(t.all.nodes[first].kind).1 == joint && !(t.all.notes.get_view(first) is .Some(.Pairs))
+    let all: Vec<Piece> = [if is_same { .Inner { node: first } } else { part(first, false) }]
+    for i in 1..args.len {
+        all.push(word(joint))
+        all.push(part(item(t.all, args, i), false))
+    }
+    all
+}
+
+priv fn Tree.case_pieces(t: Tree, id: u32, whens: Ids, otherwise: u32) -> Vec<Piece> fails { Error } {
+    let all: Vec<Piece> = [line("CASE", 1)]
+    let is_simple = false
+    if t.all.notes.get_view(id) is .Some(.Case { arg }) {
+        all.push(word(" "))
+        all.push(part(arg, true))
+        is_simple = true
+    }
+    for i in 0..whens.len {
+        let x = item(t.all, whens, i)
+        if i % 2 == 1 {
+            all.push(word(" THEN "))
+            all.push(part(x, true))
+            continue
+        }
+        all.push(line("WHEN ", 0))
+        // Its value is compared with what stands behind CASE.
+        all.push(part(if is_simple { t.sides(x)?.1 } else { x }, false))
+    }
+    all.push(line("ELSE ", 0))
+    all.push(part(otherwise, true))
+    all.push(line("END", -1))
+    all
+}
+
+/// What an operator stands between.
+priv fn Tree.sides(t: Tree, id: u32) -> (u32, u32) fails { Error } {
+    let args = arguments(t.all, t.all.nodes[id].kind)
+    if operator_name(t.all, id) is .None || args.len() != 2 { fail unspelled() }
+    (args[0], args[1])
+}
+
+priv fn Tree.in_pieces(t: Tree, id: u32, arg: u32, negated: bool) -> Vec<Piece> fails { Error } {
+    let .Some(.List { items, of, to }) = t.all.notes.get_view(id) else { fail unspelled() }
+    let is_cast = of != to
+    let all: Vec<Piece> = [word("("), part(arg, true), word("${if negated { " <> ALL (" } else { " = ANY (" }}${if is_cast { "(" } else { "" }}ARRAY[")]
+    push_list(t.all, mut all, items)
+    all.push(word(if is_cast { "])::${to.full_name(types.NO_TYPMOD)}[]))" } else { "]))" }))
+    all
+}
+
+priv fn Tree.each_pieces(t: Tree, array: u32, body: u32, every: bool) -> Vec<Piece> fails { Error } {
+    let (left, right) = t.sides(body)?
+    let op = operator_name(t.all, body) ?? ""
+    let all: Vec<Piece> = [word("("), part(left, true), word(" $op ${if every { "ALL" } else { "ANY" }} (")]
+    // Postgres casts the array and not its elements.
+    let element = t.all.nodes[right]
+    if element.kind is .Cast { .. } || is_vector(t.all.nodes[array].of) { all.append_move(cast_to(array, "${(element.of ?? .Text).full_name(element.typmod)}[]")) } else { all.push(part(array, true)) }
+    all.push(word("))"))
+    all
+}
+
+/// `ARRAY[..]` and subscripts.
+priv fn Tree.array_pieces(t: Tree, id: u32, n: Node, source: str, args: Ids, shows: bool) -> Vec<Piece> fails { Error } {
+    if source is "[..]" | "[[..]]" {
+        let all: Vec<Piece> = [word("ARRAY[")]
+        push_list(t.all, mut all, args)
+        all.push(word(if args.len == 0 { "]::${(n.of ?? .Text).full_name(types.NO_TYPMOD)}" } else { "]" }))
+        return all
+    }
+    let sliced = source == "[:]"
+    if !sliced && source != "[]" && !(t.all.notes.get_view(id) is .Some(.Subscript)) { fail unspelled() }
+    let base = item(t.all, args, 0)
+    if t.all.nodes[base].kind is .Cast { arg, explicit: false } && is_vector(t.all.nodes[arg].of) { base = arg }
+    let all: Vec<Piece> = if t.all.nodes[base].kind is .Column { .. } { [part(base, shows)] } else { [word("("), part(base, shows), word(")")] }
+    if !sliced {
+        for i in 1..args.len {
+            all.push(word("["))
+            all.push(part(item(t.all, args, i), false))
+            all.push(word("]"))
+        }
+        return all
+    }
+    let .Const { value } = t.all.nodes[item(t.all, args, 1)].kind else { fail unspelled() }
+    let written: i32 = if t.all.consts[value] is .Int4(bits) { bits } else { 0 }
+    for i in 2..args.len {
+        all.push(word(if i % 2 == 0 { "[" } else { ":" }))
+        if written & (1i32 << (i - 2).to_i32()) != 0 { all.push(part(item(t.all, args, i), false)) }
+        if i % 2 == 1 { all.push(word("]")) }
+    }
+    all
+}
+
+priv fn Tree.call_pieces(t: Tree, name: str, args: Ids, names: [str], variadic: u32, syntax: Option<sql.Builtin>) -> Vec<Piece> {
+    if syntax is .Some(f) && t.own_syntax(f, args) is .Some(all) { return all }
+    let all: Vec<Piece> = [word("${sql.quoted(name)}(")]
+    let plain = args.len - names.len().to_u32()
+    for i in 0..args.len {
+        if i > 0 { all.push(word(", ")) }
+        if i == variadic { all.push(word("VARIADIC ARRAY[")) }
+        if i >= plain { all.push(word("${sql.quoted(names[i - plain])} => ")) }
+        all.push(part(item(t.all, args, i), true))
+    }
+    all.push(word(if variadic < args.len { "])" } else { ")" }))
+    all
+}
+
+/// The functions that SQL has a syntax for, or nothing if Postgres shows this one as any other.
+priv fn Tree.own_syntax(t: Tree, function: sql.Builtin, args: Ids) -> Option<Vec<Piece>> {
+    let n = args.len
+    let form: str = match function {
+        .Timezone => if n == 1 { "(#0 AT LOCAL)" } else { "(#1 AT TIME ZONE #0)" }
+        .Extract => "EXTRACT(${sql.quoted(t.text_of(args, 0))} FROM #1)"
+        .Position => "POSITION((#1) IN (#0))"
+        .Overlay => if n == 3 { "OVERLAY(#0 PLACING #1 FROM #2)" } else { "OVERLAY(#0 PLACING #1 FROM #2 FOR #3)" }
+        .Overlaps => "((#0, #1) OVERLAPS (#2, #3))"
+        .Substring => if t.all.nodes[item(t.all, args, 1)].of is .Some(.Int4) { if n == 2 { "SUBSTRING(#0 FROM #1)" } else { "SUBSTRING(#0 FROM #1 FOR #2)" } } else if n == 3 { "SUBSTRING(#0 SIMILAR #1 ESCAPE #2)" } else { return .None }
+        .Btrim => if n == 1 { "TRIM(BOTH FROM #0)" } else { "TRIM(BOTH #1 FROM #0)" }
+        .Ltrim => if n == 1 { "TRIM(LEADING FROM #0)" } else { "TRIM(LEADING #1 FROM #0)" }
+        .Rtrim => if n == 1 { "TRIM(TRAILING FROM #0)" } else { "TRIM(TRAILING #1 FROM #0)" }
+        .Normalize => if n == 1 { "NORMALIZE(#0)" } else { "NORMALIZE(#0, ${t.text_of(args, 1)})" }
+        .IsNormalized => if n == 1 { "(#0 IS NORMALIZED)" } else { "(#0 IS ${t.text_of(args, 1)} NORMALIZED)" }
+        .PgCollationFor | .SystemUser => return .None
+    }
+    let all: Vec<Piece> = []
+    let from: u64 = 0
+    while (try form.find_from("#", from)) is .Ok(at) {
+        // A field of EXTRACT may have a # in it.
+        let digit = if at + 1 < form.len() { form.byte(at + 1) } else { 0 }
+        if digit < '0' || digit >= '0' + n.to_u8() || function is .Extract && digit != '1' {
+            all.push(word(form[from..at + 1]))
+            from = at + 1
+            continue
+        }
+        all.push(word(form[from..at]))
+        all.push(part(item(t.all, args, (digit - '0').to_u32()), false))
+        from = at + 2
+    }
+    all.push(word(form[from..]))
+    .Some(all)
+}
+
+/// The text that an argument is, such as the field of EXTRACT.
+priv fn Tree.text_of(t: Tree, args: Ids, i: u32) -> str { if t.all.nodes[item(t.all, args, i)].kind is .Const { value } && t.all.consts[value] is .Text(s) { s.clone() } else { "" } }
+
+/// Whether it's a null without anything done to it.
+pub fn Tree.is_null(t: Tree, x: Bound) -> bool {
+    let id = x.node
+    while t.all.nodes[id].kind is .Cast { arg, .. } && (t.all.notes.get_view(id) is .Some(.Reading) || t.all.nodes[id].of is .Some(.Interval) && t.all.nodes[id].typmod == types.NO_TYPMOD && t.all.nodes[arg].of is .Some(.Interval)) { id = arg }
+    t.all.nodes[id].kind is .Const { value } && t.all.consts[value].is_null()
+}
+
+/// The expression that an index is sorted by, as `pg_get_indexdef` shows it: a column has no parentheses, a call neither.
+/// A COLLATE around it isn't in there: it's the key's own.
+pub fn Tree.spelled_as_key(t: Tree, x: Bound, columns: [str], how: Spelling) -> str fails { Error } {
+    let id = t.without_collate(x.node)
+    let shown = t.spelled(Bound { node: id, ..x }, columns, how)?
+    if t.all.nodes[id].kind is .Column { .. } || t.is_call(id) { shown } else { "($shown)" }
+}
+
+/// The collation of what `spelled_as_key` shows. Postgres writes the key's own behind it only if it's another one.
+pub fn Tree.key_collation(t: Tree, x: Bound) -> Option<types.Collation> { t.collation(Bound { node: t.without_collate(x.node), ..x }) }
+
+priv fn Tree.without_collate(t: Tree, id: u32) -> u32 {
+    let at = id
+    while t.all.nodes[at].kind is .Collate { arg, .. } { at = arg }
+    at
+}
+
+/// Whether Postgres writes it as a call.
+priv fn Tree.is_call(t: Tree, id: u32) -> bool {
+    if t.all.nodes[id].kind is .Coalesce { .. } | .NullIf { .. } | .Best { .. } { return true }
+    match t.all.notes.get_view(id) {
+        .Some(.Session(_)) => true
+        .Some(.Function { syntax, .. }) => !(syntax is .Some(.Timezone | .Overlaps | .IsNormalized))
+        _ => false
+    }
+}
