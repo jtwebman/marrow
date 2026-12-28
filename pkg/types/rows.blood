@@ -1,0 +1,262 @@
+/// Whole rows as values: `ROW(1, 'a')`, or `t` for a row of table t. See `docs/types.md`.
+namespace types
+
+/// A row. Its fields have no names here, but the shape has.
+pub struct Fields {
+    /// The place of its shape in `Env.shapes`.
+    pub shape: u32
+    /// Of each field, because a null doesn't say it.
+    pub types: Vec<Type>
+    pub values: Vec<Value>
+}
+
+/// What the rows of one origin in a statement look like.
+pub struct RowShape {
+    /// The table that they're of, or "".
+    pub name: str
+    pub fields: Vec<RowField>
+    /// A text in it has a collation that isn't the database's, so there's no saying what comes first.
+    pub has_own_order: bool = false
+    /// That collation takes some texts for equal that aren't the same.
+    pub is_loose: bool = false
+    /// How many rows are in each other, this one included.
+    pub levels: u32 = 1
+}
+
+@derive(Eq)
+pub struct RowField { pub name: str, pub of: Type, pub typmod: i32 }
+
+/// A type's number in a stored row is its place in `ALL`, this and the place of a shape, or the number of an enum.
+priv const FIRST_SHAPE: u32 = 256
+/// The array of the type with the rest of the number.
+priv const ARRAY_OF: u32 = 0x8000_0000
+/// How many shapes a statement can have.
+pub const MOST_SHAPES: u64 = 8_000
+/// Whoever goes through a row calls itself for every level.
+pub const MOST_ROW_LEVELS: u32 = 100
+/// Quotes double with each level, so no computer has that much.
+priv const MOST_ROOM: u64 = 1 << 40
+/// Stands for a length.
+priv const NULL_FIELD: u32 = 0xffff_ffff
+priv const FIELD_HEAD: u64 = 8
+
+pub fn RowShape.types(x: RowShape) -> Vec<Type> {
+    let out: Vec<Type> = []
+    for f in x.fields { out.push(f.of) }
+    out
+}
+
+/// About how many bytes of memory it takes.
+pub fn RowShape.weight(x: RowShape) -> u64 {
+    let sum = std.mem.size_of<RowShape>() + x.name.len()
+    for f in x.fields { sum += std.mem.size_of<RowField>() + f.name.len() }
+    sum
+}
+
+pub fn Type.is_row(t: Type) -> bool { t is .Record(_) }
+
+pub fn Value.row(shape: u32, move types: Vec<Type>, move values: Vec<Value>) -> Value requires types.len() == values.len() { .Row(Box.new(Fields { shape, types, values })) }
+
+/// A field of a row, from 0, or null for anything else.
+pub fn Value.field(v: Value, i: u64) -> Value { if v is .Row(x) { x.view_of()[0].values.get_cloned(i) ?? .Null } else { .Null } }
+
+/// Whether each field is null, or none is. All fields of a missing row are.
+pub fn Value.are_fields_null(v: Value, wanted: bool) -> bool {
+    let .Row(x) = v else { return wanted }
+    for y in x.view_of()[0].values { if y.is_null() != wanted { return false } }
+    true
+}
+
+/// The memory it has beside that of a value.
+fn Fields.weight(x: Fields) -> u64 {
+    let sum = std.mem.size_of<Fields>() + x.types.len() * std.mem.size_of<Type>()
+    for v in x.values { sum += v.weight() }
+    sum
+}
+
+// ---- stored ----
+
+priv fn plain_number(t: Type) -> u32 {
+    match t {
+        .Enum(id) => id
+        .Record(at) => FIRST_SHAPE + at
+        _ => {
+            let all: [Type] = ALL
+            for i in 0..all.len() { if all[i] == t { return i.to_u32() } }
+            0
+        }
+    }
+}
+
+priv fn plain_type(n: u32) -> Option<Type> {
+    let all: [Type] = ALL
+    if n < all.len() { return .Some(all[n]) }
+    if n >= FIRST_OWN { return .Some(.Enum(n)) }
+    if n >= FIRST_SHAPE && n - FIRST_SHAPE < MOST_SHAPES { .Some(.Record(n - FIRST_SHAPE)) } else { .None }
+}
+
+priv fn stored_number(t: Type) -> u32 { if t is .Array(e) { ARRAY_OF | e.code } else { plain_number(t) } }
+
+priv fn type_with_number(n: u32) -> Option<Type> {
+    let .Some(t) = plain_type(n & ~ARRAY_OF) else { return .None }
+    if n & ARRAY_OF == 0 { .Some(t) } else { t.array() }
+}
+
+/// Its shape, the number of fields, and then each: the type, the length and the value.
+priv fn push_stored_row(mut out: Vec<u8>, x: Fields) {
+    out.push_u32_le(x.shape)
+    out.push_u32_le(x.values.len().to_u32())
+    for i in 0..x.values.len() {
+        out.push_u32_le(stored_number(x.types[i]))
+        out.push_u32_le(if x.values[i].is_null() { NULL_FIELD } else { x.values[i].stored_len().to_u32() })
+        x.values[i].push_stored(mut out)
+    }
+}
+
+priv fn stored_row_len(x: Fields) -> u64 {
+    let sum = 8 + FIELD_HEAD * x.values.len()
+    for v in x.values { sum += v.stored_len() }
+    sum
+}
+
+priv fn stored_row(of: Type, bytes: [u8]) -> Value fails { Error } {
+    if bytes.len() < 8 { fail .Damaged { of } }
+    let (shape, count) = (std.bytes.load_u32_le(bytes, 0), std.bytes.load_u32_le(bytes, 4).to_u64())
+    let left = bytes.len() - 8
+    if count > left / FIELD_HEAD { fail .Damaged { of } }
+    let (types, values): (Vec<Type>, Vec<Value>) = (Vec.with_capacity(count), Vec.with_capacity(count))
+    let at: u64 = 8
+    for _ in 0..count {
+        if bytes.len() - at < FIELD_HEAD { fail .Damaged { of } }
+        let t = type_with_number(std.bytes.load_u32_le(bytes, at)) ?? fail .Damaged { of }
+        let len = std.bytes.load_u32_le(bytes, at + 4)
+        at += FIELD_HEAD
+        types.push(t)
+        if len == NULL_FIELD {
+            values.push(.Null)
+            continue
+        }
+        if bytes.len() - at < len.to_u64() { fail .Damaged { of } }
+        values.push(Value.from_stored(t, bytes[at..at + len.to_u64()])?)
+        at += len.to_u64()
+    }
+    if at != bytes.len() { fail .Damaged { of } }
+    Value.row(shape, move types, move values)
+}
+
+/// What reading it takes beside its bytes.
+priv fn stored_row_room(bytes: [u8]) -> u64 {
+    let (sum, at): (u64, u64) = (0, 8)
+    while at <= bytes.len() && bytes.len() - at >= FIELD_HEAD {
+        let (number, len) = (std.bytes.load_u32_le(bytes, at), std.bytes.load_u32_le(bytes, at + 4))
+        sum += std.mem.size_of<Value>() + std.mem.size_of<Type>()
+        at += FIELD_HEAD
+        if len == NULL_FIELD { continue }
+        if bytes.len() - at < len.to_u64() { break }
+        if type_with_number(number) is .Some(of) { sum += stored_room(of, bytes[at..at + len.to_u64()]) }
+        at += len.to_u64()
+    }
+    sum
+}
+
+// ---- text, binary and JSON ----
+
+/// The fields in parentheses, with nothing for a null. What could be taken for something else is in quotes, where a
+/// quote or a backslash is doubled.
+priv fn push_row_text(mut out: str, x: Fields, env: Env) {
+    out.push("(")
+    let word: str = ""
+    for i in 0..x.values.len() {
+        if i > 0 { out.push(",") }
+        if x.values[i].is_null() { continue }
+        word = std.text.with_capacity(x.values[i].width())
+        x.values[i].push_text(mut word, env)
+        if needs_row_quotes(word) { push_row_quoted(mut out, word) } else { out.push(word) }
+    }
+    out.push(")")
+}
+
+priv fn needs_row_quotes(s: [u8]) -> bool {
+    for b in s { if b is '"' | '\\' | '(' | ')' | ',' | ' ' || b >= 9 && b <= 13 { return true } }
+    s.len() == 0
+}
+
+priv fn push_row_quoted(mut out: str, s: str) {
+    out.push("\"")
+    let bytes: [u8] = s
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if !(bytes[i] is '"' | '\\') { continue }
+        // The character once here, and again with what comes after it.
+        out.push(s[from..i + 1])
+        from = i
+    }
+    out.push(s[from..])
+    out.push("\"")
+}
+
+/// The most that its text takes.
+priv fn row_room(x: Fields) -> u64 {
+    let sum = 2 + 3 * x.values.len()
+    for v in x.values { sum = std.num.min(sum + 2 * v.text_room(), MOST_ROOM) }
+    sum
+}
+
+/// How many fields, and for each its type's number, its length and the binary form.
+priv fn push_row_binary(mut out: Vec<u8>, x: Fields, env: Env) {
+    out.push_u32_be(x.values.len().to_u32())
+    for i in 0..x.values.len() {
+        out.push_u32_be(x.types[i].oid())
+        let at = out.len()
+        out.push_u32_be(NULL_FIELD)
+        if x.values[i].is_null() { continue }
+        x.values[i].push_binary(mut out, env)
+        let len = (out.len() - at - 4).to_u32()
+        for k in 0u64..4 { out[at + k] = (len >> (24 - 8 * k).to_u32()).to_u8() }
+    }
+}
+
+/// An object, with `between` after each field.
+pub fn Fields.push_json(x: Fields, mut out: std.bytes.Bytes, between: str, env: Env) {
+    out.push_byte('{')
+    for i in 0..x.values.len() {
+        if i > 0 { out.push_str(between) }
+        push_json_text(mut out, env.shapes[x.shape].fields[i].name)
+        out.push_byte(':')
+        x.values[i].push_json(mut out, env)
+    }
+    out.push_byte('}')
+}
+
+// ---- comparison ----
+
+/// As Postgres compares records: the first fields that differ decide, and a null is the same as another and comes last.
+priv fn compare_fields(a: Fields, b: Fields, by: TextOrder) -> std.Ordering fails { Error } {
+    let most = std.num.min(a.values.len(), b.values.len())
+    for i in 0..most {
+        let (s, t) = (a.types[i], b.types[i])
+        if s != t && !(s is .Record(_) && t is .Record(_)) {
+            fail .Undefined { code: "42804", message: "cannot compare dissimilar column types ${s.name()} and ${t.name()} at record column ${i + 1}" }
+        }
+        let x = a.values[i]
+        let y = b.values[i]
+        if x.is_null() && y.is_null() { continue }
+        if x.is_null() { return .Greater }
+        let order = x.compare(y, by)? ?? .Less
+        if !(order is .Equal) { return order }
+    }
+    if a.values.len() != b.values.len() { fail .Undefined { code: "42804", message: "cannot compare record types with different numbers of columns" } }
+    .Equal
+}
+
+priv fn are_same_fields(a: Fields, b: Fields) -> bool {
+    if a.values.len() != b.values.len() { return false }
+    for i in 0..a.values.len() { if a.values[i] != b.values[i] { return false } }
+    true
+}
+
+/// The keys of its fields, each of which begins with 1 or 2, and then 0.
+priv fn push_row_key(mut out: Vec<u8>, x: Fields, by: TextOrder) {
+    for v in x.values { v.push_key(mut out, ASC, by) }
+    out.push_byte(0)
+}
