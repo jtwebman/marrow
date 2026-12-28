@@ -681,7 +681,7 @@ Before step 5, because everything should work before we test connections and spe
 - do: new in Postgres 19: gives back the row that's in the way, with `FOR UPDATE` and its kin if asked, and `WHERE`. It's refused with `0A000` until then.
 - done when: random statements give the same as stock, also while others change the same rows.
 
-### S6-6b `MERGE`
+### S6-6d `MERGE`
 - status: todo
 - deps: S6-6
 - do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
