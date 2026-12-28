@@ -162,7 +162,7 @@ def main():
     seed, count, marrow = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
     first = psycopg.connect("host=127.0.0.1 user=postgres dbname=first options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
     second = psycopg.connect("host=127.0.0.1 user=postgres dbname=second options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
-    wrong = tables = lines = refused = unsupported = 0
+    wrong = tables = indexes = lines = refused = unsupported = 0
     folder = "/tmp/dumps"
     os.makedirs(folder, exist_ok=True)
     for i in range(count):
@@ -208,11 +208,12 @@ def main():
                 tables, lines = tables + 1, lines + len(a) - 1
                 if a != b:
                     faults.append("rows of %s: %r" % (name, [x for x in zip(a, b) if x[0] != x[1]][:3]))
+            indexes += sum(s.startswith("create") and " index " in s[:20] for s in kept)
         if faults:
             wrong += 1
             print("--- %d\n%s" % (i, "\n".join(faults)))
-    print("%d databases with %d tables and %d rows: %d differ, %d refused, %d use what we don't support yet" % (count, tables, lines, wrong, refused, unsupported))
-    sys.exit(1 if wrong or refused or lines < count or unsupported * 10 > count else 0)
+    print("%d databases with %d tables, %d indexes and %d rows: %d differ, %d refused, %d use what we don't support yet" % (count, tables, indexes, lines, wrong, refused, unsupported))
+    sys.exit(1 if wrong or refused or lines < count or indexes < count or unsupported * 10 > count else 0)
 
 
 main()
