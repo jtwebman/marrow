@@ -993,6 +993,8 @@ def allowed(statement, a, b, before, script):
         return "goes by the order of rows"
     if a == "waits" and statement.startswith("select") and not re.search(r"\bfor (update|no key update|share|key share)\b", statement):
         return "queries don't wait for TRUNCATE"
+    if a == "waits" and b.startswith("err\t40P01") and re.search(r"\bfor share\b", script) and who_waits(before, script):
+        return "a deadlock with one of several that share a row is told at once"
     if a.startswith("err") and b.startswith("err") and a.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
         return "a mistake that stock doesn't say the place of"
     if a == "waits" and statement.startswith(("drop", "truncate", "alter")):

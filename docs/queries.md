@@ -250,6 +250,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | A unique value is taken, and another transaction is changing other columns of that row | Waits, then `23505` | `23505` at once |
 | `ON CONFLICT (b) DO NOTHING`, and another transaction is changing other columns of the row that's in the way | Waits | Leaves the new row out at once, unless `b` is the primary key |
 | A row that others can refer to by `a` or by `b` gets another `a`, and before that's committed someone adds a row that refers to its `b` | Waits | Goes on, because `b` stays the same |
+| A deadlock with one of several transactions that share a row | Told once the others have ended, because it waits for one at a time | Told at once |
 | `FOR UPDATE` on a row, while another transaction adds one that refers to it by a unique key other than the primary one | The other one waits | It goes on (S2-10) |
 | `ON CONFLICT (a) DO UPDATE SET a = 4` on the row whose `a` is 4, while another transaction adds a row that refers to it | Waits, because the key is among the columns to set | Goes on, because the key stays the same |
 | An insert with `ON CONFLICT` waited because of another unique key, and meanwhile someone took the key that the clause is about | Goes on where it was: `23505` for the other key | Asks for the clause's key first, and waits for that |
