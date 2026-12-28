@@ -62,7 +62,7 @@ Only programs on the same computer can connect, because there are no passwords y
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** `GROUP BY`, subqueries, numbers that count up by themselves (`serial`), foreign keys, `ALTER TABLE`, views, passwords, and the system tables that ORMs and `\d` read. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** `GROUP BY`, subqueries, numbers that count up by themselves (`serial`), foreign keys, regular expressions, `ALTER TABLE`, views, passwords, and the system tables that ORMs and `\d` read. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 

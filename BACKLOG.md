@@ -4,9 +4,9 @@ What's done and what's next. How to work through it: `AGENTS.md`. Why we're doin
 Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
 
 ## Current state (2026-12-27)
-- Works: storage with crash safety, transactions with history, backups, basic SQL on one table at a time, the library, the shell, and a server that `psql`, psycopg and node-postgres can use, with `COPY`, settings and time limits. Tested on Windows, Linux and a Mac.
+- Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, no grouping or subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- In progress: S4-3g (arrays), S6-1 (joins), S6-4 (indexes), S4-1f (memory of computed values), S4-3i (regular expressions) and S0-C (our own Blood). S2-8b (disk reserve), S3-4d (rows that don't fit in memory), S4-3f (types of system tables) and S4-3h (functions) wait for the full set.
+- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S4-1f (memory of computed values), S2-8c (small files) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
@@ -18,15 +18,37 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 6. **Then:** S6-3b, S6-6b, S6-11 window functions, S4-3j formatting, S6-9 views, search (S6-15 to S6-17), and tables made for a job (S6-21, S6-22), and Marrow inside programs in other languages (S6-23).
 
 ### S0-D Release 0.0.1
-- status: doing
-- deps: S0-E, S2-8d, S4-1g, S6-1, S6-8c, S6-10, S6-10a, S6-10b
+- status: done
+- deps: S0-E, S2-8d, S4-1g, S4-1h, S6-1, S6-8c, S6-10, S6-10a, S6-10b
 - note: the user's call (2026-12-27): a first release that people can install and try in development. A pre-release, because the file format still changes.
 - scope (2026-12-27): S2-8c (small files), S4-1f (memory of computed values), S6-4 (indexes) and S4-3i (regular expressions) go into 0.0.2, so that people can start trying it. The release notes say what that means for them.
-- do: programs for Windows (x86-64), Macs (ARM) and Linux (x86-64), built and tested by GitHub from the public source, with checksums. `curl .. | sh` for Macs and Linux, `irm .. | iex` for Windows, without administrator rights. The README says how to start, what works, what doesn't, and how to report a problem.
-- done when: the full set passes on all three machines, both installers are tried on a clean system, and `psql` works against what they install.
+- do: programs for Windows (x86-64), Macs (ARM) and Linux (x86-64), built and tested on our own machines (the user's call, 2026-12-27: nothing runs on GitHub for now), with checksums. `curl .. | sh` for Macs and Linux, `irm .. | iex` for Windows, without administrator rights. The README says how to start, what works, what doesn't, and how to report a problem.
+- done when: the full set passes on all four systems, both installers are tried on a clean system, and `psql` works against what they install.
+- note: released on 2026-12-27: https://github.com/jtwebman/marrow/releases/tag/v0.0.1. `docs/building.md` says how. All 792 tests passed on Windows, Linux (x86-64 and ARM) and a Mac, and the published files were installed and used on each.
+
+### S0-F The Windows installer waits for other programs
+- status: todo
+- deps: S0-D
+- found (2026-12-27): removing Marrow took 78 seconds on a PC with many programs open. Probably `SetEnvironmentVariable`, which tells every window that the PATH changed and waits for those that are slow to answer.
+- do: find out where the time goes. If that's it, tell the others without waiting for them. Also try the installer with PowerShell 7, which this PC doesn't have, now that GitHub doesn't.
+- done when: installing and removing take a few seconds on the same PC, and a new terminal finds `marrow`.
+
+### S4-1h A rollback that can't go on
+- status: done
+- deps: S2-8b
+- found (2026-12-27): if a rollback stops for good (full disk, no memory, an old version that can't be read), the session keeps the half-undone transaction, and its next statement commits what's left of it. Found while doing S2-8c, whose branch hands such a transaction to the cleaner. Blocks 0.0.1.
+- do: the desk takes the transaction over and undoes it once it can, and until then others wait for its rows. The session gets a new one. The same for ROLLBACK TO, for the rollback after a commit that failed, and for a client that's gone.
+- done when: tests bring about each cause on a simulated disk, fail without the fix and pass with it, and the full set passes.
+- note: `Desk.hand_over` gives it to the sweeper, which undoes it or sets it aside and tries again at the next `tick`. One failed read was enough to bring it about. Left: S4-1i.
+
+### S4-1i Rollbacks that can't go on, with real threads
+- status: todo
+- deps: S4-1h
+- do: hand a transaction over while the helpers run in threads of their own, and through a real connection to the server (`Host`, `become`), with the data race check. Open a database where a transaction that wasn't undone needs a page that's damaged for good: today its rows stay locked until the database is opened again, and nobody tested what opening does then.
+- done when: both have tests, and a page damaged for good costs its own rows and not the whole database, or `docs/storage.md` says why it must.
 
 ### S0-E `marrow dump` and `marrow load`
-- status: doing
+- status: done
 - deps: S4-3f
 - found (2026-12-27): 400 random databases (695 tables, 2,498 rows) are the same in Marrow and in stock after a dump. Waits for the full set, and for indexes (S6-4).
 - note: the user's call (2026-12-27): no promise before 1.0 that a newer version opens an older file, so people need a way to move. 0.0.1 must have it, or nobody can leave it.
@@ -141,18 +163,18 @@ None right now.
 - note: `budget.blood`. `open_store_in(path, .Bytes { .. })` divides the budget: half for pages, an eighth for old versions, the rest for transactions and whoever asks with `Store.take_memory` (queries, connections). On `Stop.OverBudget`: `clean`, then `cut_oldest`, or else `53200`. A worker's own buffers and a session's snapshot aren't counted here, so S4 must count them for each connection.
 
 ### S2-8b Disk reserve
-- status: doing
+- status: done
 - deps: S2-8, S2-9
 - do: room for the log and data file is made ahead with real zeros, so a flush never runs out. Every change first makes sure that the next checkpoint can still finish (R16). Ordinary changes stop earlier than deletes, rollbacks and commits. Old versions that don't fit on disk fail the checkpoint without stopping the database. Give up a held backup if that's what takes the room. Turn `Slots.waiting`, `leaving` and `fresh` into `Bits`, so that they don't grow with every page written.
 - done when: with the disk full at any write, nothing traps or is lost, reads, commits, rollbacks and deletes still work, a restart works, and changes go on once there's room.
 - note: works; `docs/storage.md`, "Disk space" (R16, R32 to R36), and `room.blood`. A change calls `Store.start(rank)` first and `done` after. `Stop.NoRoom { rank }` means `make_room` on the writer thread, `HistoryFull { rank }` means `spill(rank)` on a helper; if those fail with a full disk it's `53100`. A new database takes 9 MB, and 11 after its first change (it was 1). One transaction can't delete more than 2 MB of old rows on a full disk. The crash sweeps take two to three times as long, because every opening writes zeros. Passed on Windows and Linux; waits for the Mac.
-- note: merged; waits for the full set.
 
 ### S2-8d Replay looked for old versions that were gone
-- status: doing
+- status: done
 - deps: S2-8b
 - do: after a crash or from a backup, under load, the database sometimes couldn't be opened (`HistoryLost`): 1 of 232 backups made while threads worked, 1 of 40 power cuts. Replay read old versions of transactions that had ended, which nothing keeps (R37). In `main` since the disk reserve (`96122bf`); the part about cleaning up is older.
 - done when: a test that changes rows between any two pages of a checkpoint fails without the fix and passes with it, and the threaded tests of backups and power cuts pass under load for as long as it took to see them fail ten times.
+- note: 2,300 backups made while threads worked and 2,300 power cuts, with half the processors kept busy, on ARM Linux before 0.0.1: none failed.
 
 ### S2-9 Backup
 - status: done
@@ -206,8 +228,8 @@ None right now.
 - done when: a file of SQL gives the same output on Marrow and stock Postgres.
 
 ### S3-4d Rows that don't fit in memory
-- status: doing
-- note: `app.db-temp`, `Stop.Temp`, `pkg/run/sorter.blood` and `spool.blood`. To hold rows, use `Spool` or `Sorter` with the statement's `Purse`, and close them on every path. `DISTINCT`, `GROUP BY` and joins can build on both. Waits for the full set.
+- status: done
+- note: `app.db-temp`, `Stop.Temp`, `pkg/run/sorter.blood` and `spool.blood`. To hold rows, use `Spool` or `Sorter` with the statement's `Purse`, and close them on every path. `DISTINCT`, `GROUP BY` and joins can build on both.
 - deps: S3-4
 - do: sort, and collect rows for `INSERT .. SELECT` and key changes, in temporary files once a statement has used its share of memory. Helper threads write and read them, and they go away with the statement and after a crash. Count statement memory in the total budget too. Until then such a statement gets `53200`.
 - done when: a sort ten times bigger than its memory gives the right order at a speed that's in `docs/speed.md`, and a full disk or a crash in the middle leaves no file behind.
@@ -263,7 +285,7 @@ None right now.
 - done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
 
 ### S4-1g Rows whose primary key changes while someone waits for them
-- status: doing
+- status: done
 - deps: S4-1, S2-7
 - do: an update that changes a primary key deletes the row under the old key and inserts it under the new one. In read committed, an `UPDATE` or `DELETE` that waited for that row found it gone and left it out, where Postgres follows it to its new key. The deleted row keeps the key it went to (R41, R42 in `docs/storage.md`), and the statement follows it.
 - done when: scripts of several sessions that change keys give the same rows and errors as stock, in read committed and repeatable read, also with joins, swapped keys and crashes in between.
@@ -330,7 +352,7 @@ None right now.
 - done when: random tables and options give the same bytes, rows, errors and `CONTEXT` as stock, and damaged input never traps.
 
 ### S4-3f The types of system tables
-- status: doing
+- status: done
 - deps: S4-2
 - do: `oid`, `name`, `"char"`, `real` and `xid`: text, binary and stored forms, keys, casts, operators and totals, as in stock.
 - done when: `types-diff.sh`, `expr-diff.sh` and `sql-diff.sh` find no difference with them among the types.
@@ -351,7 +373,7 @@ None right now.
 - done when: each one has a small program that shows it on the newest release, and is either fixed and reported with the diff, with our workaround taken out, or struck off with the reason.
 
 ### S4-3h Ordinary functions
-- status: doing
+- status: done
 - deps: S4-3f
 - note: there was no task for these. Arrays, JSON, dates and system tables all need the way to call them.
 - do: one way to call a built-in function: any number of arguments, `VARIADIC`, defaults, strict ones, and whether an answer may be worked out while planning. All of stock's `pg_proc` is in the catalog, with the name of each one's source, so that choosing one and its mistakes are as in stock also for those we lack, and aliases and operators share one implementation. Each function says how much memory it needs before it runs (S4-1f). Then the functions on text (`length`, `lower`, `substring`, `position`, `replace`, `split_part`, `lpad`, `trim`, `format`, ..), numbers (`abs`, `round`, `trunc`, `power`, `sqrt`, `mod`, `random`, ..), `md5`, `version`, `current_schema` and such, and the operators that are still missing (`^`, `@`, `&`, `|`, `<<`, ..). `pg_typeof` waits for `regtype` (S4-3c).
@@ -371,7 +393,7 @@ None right now.
 - done when: random patterns and values match stock, and the pattern reader has a fuzz test.
 
 ### S6-10a Time zones by name
-- status: doing
+- status: done
 - deps: S4-3h
 - note: `pkg/types/zone_table.blood` reads `zone_data.blood` (148 KB for 598 names, version 2026f), which `scripts/zone-tables.sh` renews from the Linux box. `scripts/types-diff.sh SEED COUNT zones` asks stock about times around the changes of every zone. Names such as `US/Eastern`, which Debian's Postgres lacks, work too.
 - note: found when looking for quiet simplifications (2026-12-27): `America/New_York` is refused with `0A000`, though it's what most programs set. Only UTC, fixed offsets and POSIX rules work.
@@ -379,12 +401,12 @@ None right now.
 - done when: random times in every zone, around every change of its offset, are the same as in stock with the same version of the tables.
 
 ### S4-3g Arrays
-- status: doing
+- status: done
 - deps: S4-3h
 - note: planned layout: a value holds its stored bytes (dimensions, which are null, then the elements), so reading one from a row is a copy, and an element is found without reading the others. Stock's answers to 240 questions were collected first; the rules that surprise most are in the comparisons.
 - do: arrays of every type we have, several dimensions, subscripts and slices, `ANY` and `ALL`, `array_agg`, `unnest` and the usual functions; also `int2vector` and `oidvector`.
 - done when: the same comparisons cover them, and their readers have fuzz tests.
-- note: done but for the full set. `scripts/expr-diff.sh SEED COUNT arrays` asks random questions, `sql-diff.sh` has tables with arrays. `array_agg` is left to S6-2, `unnest` and `VARIADIC` to S6-3b, looking up `= ANY` in an index to S3-6c.
+- note: `scripts/expr-diff.sh SEED COUNT arrays` asks random questions, `sql-diff.sh` has tables with arrays. `array_agg` is left to S6-2, `unnest` and `VARIADIC` to S6-3b, looking up `= ANY` in an index to S3-6c.
 
 ### S3-6c Several keys at once
 - status: todo
@@ -393,13 +415,19 @@ None right now.
 - done when: `sql-diff.sh` finds the same rows and errors as before, and a test counts the pages read.
 
 ### S6-8c Text in the order of a language
-- status: doing
+- status: done
 - deps: S4-3h
 - note: the user's call (2026-12-27): sorting by bytes is a bad default, because it puts `Äpfel` after `Zebra`, and an app can't sort for itself without fetching all the rows. The next helper that's free does this. Columns already keep the name of their collation, and names of other orders are refused. Blood has no tables for this.
 - do: Unicode's root order as the default of every new database, built in, with the version of its tables kept in the file, so that no update of a system or of Marrow changes an index without anyone knowing. Databases made before keep sorting by bytes. Then the languages that differ from it (`de-x-icu`, `sv-x-icu` and so on), a default for a whole database that's chosen when it's made, and `COLLATE` in queries, columns and indexes, `"C"` among them. `name` columns stay with `"C"`. Two texts are equal only if their bytes are.
 - also: orders that ignore case, or case and accents, with `CREATE COLLATION .. (provider = icu, deterministic = false)`, so that a unique e-mail address or a search for `jose` works as people expect. Numbers inside text by their value (`kn`), so that `file2` comes before `file10`.
 - fast: `ORDER BY name LIMIT 20` reads 20 entries of an index and sorts nothing. Text that's only ASCII takes a short way. Text that's only looked up by equality needn't be read back from a key.
 - done when: Unicode's own conformance tests pass, random texts in many scripts sort as in stock with ICU apart from differences between Unicode versions, keys sort as comparing does, and a test counts the pages that a sorted page of rows reads. The docs say how much bigger and slower such an index is.
+
+### S6-8d The rest of collations
+- status: todo
+- deps: S6-8c, S6-4
+- do: `CREATE COLLATION` and `DROP COLLATION`, `COLLATE` in `CREATE INDEX`, `pg_collation_for`, `pg_unicode_fast`.
+- done when: random texts and rules give the same as stock with ICU, apart from differences between Unicode versions.
 
 ### S4-3c The first system tables
 - status: todo
@@ -443,7 +471,7 @@ None right now.
 Before step 5, because everything should work before we test connections and speed (the user's call, 2026-12-27). Each task updates `docs/queries.md` and the README's list.
 
 ### S6-1 Joins
-- status: doing
+- status: done
 - deps: S3-4d
 - do: Several tables in `FROM`, `JOIN` of every kind with `ON`, `USING` and `NATURAL`, `UPDATE .. FROM` and `DELETE .. USING`. Lookups by key where there is one, otherwise a hash or merge join that goes to disk past its memory. `Rows` keep their place when a statement stops, as `docs/queries.md` demands.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), joins of up to 5 tables run within the memory budget with inputs that don't fit in it, and nobody starts over after a stop.
@@ -524,7 +552,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), through views too.
 
 ### S6-10 Dates, times, intervals and bytes
-- status: doing
+- status: done
 - deps: S4-2
 - do: `date`, `time`, `interval` and `bytea` with their operators and functions, `extract`, `date_trunc`, `date_bin`, `age`, `OVERLAPS`, `AT TIME ZONE`, `make_interval(days => 3)` and other named arguments, and all of it in keys, `COPY` and the drivers. Enums and domains are S6-10c.
 - done when: text and binary values match stock in both directions, and each parser has a fuzz test.
@@ -536,12 +564,12 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), and the drivers' programs use an enum.
 
 ### S6-10b `json` and `jsonb`
-- status: doing
+- status: done
 - deps: S6-10
 - note: the user's idea (2026-12-27): Blood has a very good JSON parser, so these could be much faster than in Postgres. `std.json.Cursor` and `Pull` (0.0.25) read strictly by RFC 8259, 32 bytes at a time, without building a tree. Postgres differs where it matters, so test each: numbers keep every digit, `jsonb` sorts its keys by length and then bytes and keeps the last of two equal ones, `json` keeps its text, `\u0000` is refused in `jsonb`, and error messages and depth.
 - do: `json` as text, checked in one pass. `jsonb` in a layout of our own: sorted keys and places to jump to. Both in columns, casts, parameters, `COPY`, arrays, keys and system tables, with every operator and function that gives one value.
 - done when: random documents, paths and expressions give the same as stock, the parsers and the reader of stored bytes have fuzz tests, damaged bytes never trap, and the drivers' programs use both types.
-- note: `pkg/types/jsonb` (the layout), `pkg/types/json.blood` (values and sort keys), `pkg/calls/json.blood` (functions), `docs/json.md`. Compare with `scripts/json-diff.sh` and `scripts/expr-diff.sh SEED COUNT json`. Waits for the full set.
+- note: `pkg/types/jsonb` (the layout), `pkg/types/json.blood` (values and sort keys), `pkg/calls/json.blood` (functions), `docs/json.md`. Compare with `scripts/json-diff.sh` and `scripts/expr-diff.sh SEED COUNT json`.
 
 ### S6-10d The rest of JSON
 - status: todo
