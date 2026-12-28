@@ -840,6 +840,28 @@ def names_one_of_twins(statement):
     return any(x.isdigit() and 0 < int(x) <= len(outputs) and outputs.count(outputs[int(x) - 1]) > 1 for x in on)
 
 
+def session(line):
+    return line[:2] if line.startswith("@") else "@1"
+
+
+def someone_is_halfway(before, script):
+    """Whether another session's UPDATE or DELETE waits. Which rows it has changed by then goes by the order it met them in."""
+    waiting = {}
+    lines = script.split("\n")
+    for line, said in zip(lines[:-1], before.split("\n")):
+        for who in re.findall(r"\t(@\d)\t", said):
+            waiting.pop(who, None)
+        if said == "waits":
+            waiting[session(line)] = line[3:] if line.startswith("@") else line
+    return any(re.match("update|delete", x) for who, x in waiting.items() if who != session(lines[-1]))
+
+
+def keeps_its_snapshot(script):
+    lines = script.split("\n")
+    begun = [x for x in lines if session(x) == session(lines[-1]) and re.match(r"(@\d )?begin", x)]
+    return bool(begun) and "repeatable read" in begun[-1]
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
@@ -926,12 +948,20 @@ def allowed(statement, a, b, before, script):
             return "other words for a name that isn't there"
         if a == "waits" and b.startswith("ok") and " do nothing" in statement:
             return "a row that's in the way is enough, though others change its other columns"
+        if a.startswith("ok") and b == "waits" and " do nothing" in statement and keeps_its_snapshot(script):
+            return "with a snapshot, a lock is waited for"
+        if a.startswith("err\t42601\tmultiple assignments") and b.startswith(("err\t42P10", "err\t42601\tmultiple assignments")):
+            return "the first of two mistakes"
+        if a == "waits" and b.startswith("err\t23502"):
+            return "the first of two mistakes, as all rows are read before any is stored"
         if a.startswith("ok") and b.startswith("err\t42804\targument of WHERE") and " do " in statement.split(" where ")[1]:
             return "a condition for the index that isn't one"
         if a.startswith("ok") and b.startswith("err\t42712") and "into t as excluded" in statement:
             return "a table that's called excluded itself"
     if a.startswith("err\t40P01") and b.startswith("err\t23505"):
         return "a taken key is told at once"
+    if (b.startswith("err\t40P01") or a == "waits" and b.startswith("ok\tUPDATE")) and someone_is_halfway(before, script):
+        return "goes by what a waiting statement has changed already"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
