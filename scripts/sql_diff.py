@@ -856,10 +856,14 @@ def allowed(statement, a, b, before, script):
         return "stock looks before it waits for a DROP"
     if a.startswith("err\t0A000\tcould not implement GROUP BY") and b.startswith("ok"):
         return "groups of a type without an order"
+    if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):
+        return "a column that isn't there yet"
     if a == "waits" and statement.startswith("select"):
         return "queries don't wait for TRUNCATE"
-    if a == "waits" and statement.startswith(("drop", "truncate")):
-        return "a DROP or TRUNCATE doesn't wait for those who only read"
+    if a.startswith("err") and b.startswith("err") and a.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
+        return "a mistake that stock doesn't say the place of"
+    if a == "waits" and statement.startswith(("drop", "truncate", "alter")):
+        return "a DROP, TRUNCATE or ALTER doesn't wait for those who only read"
     if b.startswith("err\t428C9") and a.startswith("err\t42P01") or b.startswith("err\t42712") and a.startswith("err\t42P09"):
         return "the first of two mistakes"
     if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
@@ -876,6 +880,8 @@ def allowed(statement, a, b, before, script):
         return "either of two equal intervals"
     if a.startswith("err\t42P17") and b.startswith("ok\tCREATE INDEX") and re.search(r" where .* and .*\bnull\b", statement):
         return "an index whose condition never holds"
+    if "\tKey ((" in a and a.lower() == b.lower():
+        return "an index's expression as it was written"
     x, y = a.split("\t"), b.split("\t")
     if x[:2] == y[:2] == ["err", "23505"] and x[2] == y[2]:
         if "could not create unique index" in x[2]:
