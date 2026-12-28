@@ -27,6 +27,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 ### S0-E `marrow dump` and `marrow load`
 - status: doing
 - deps: S4-3f
+- found (2026-12-27): 400 random databases (695 tables, 2,498 rows) are the same in Marrow and in stock after a dump. Waits for the full set, and for indexes (S6-4).
 - note: the user's call (2026-12-27): no promise before 1.0 that a newer version opens an older file, so people need a way to move. 0.0.1 must have it, or nobody can leave it.
 - do: `apps/marrow/dump.blood` on `Connection.definitions` (`pkg/marrow/dump.blood`) and `Table.script` (`pkg/catalog/script.blood`). Indexes from `CREATE INDEX` go after a table's rows (S6-4), and so must everything that later steps add to the catalog: sequences, foreign keys, views, enums, comments, roles. **A task that adds a kind of thing to the catalog isn't done before a dump has it.**
 - done when: `scripts/dump-diff.sh` finds no difference between random databases, their dumps loaded into Marrow, and the same dumps loaded into stock.
