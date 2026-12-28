@@ -725,6 +725,12 @@ Before step 5, because everything should work before we test connections and spe
 - note: `Waits` sees who holds a table and who's in the line for it as it is at the moment (`Lacks.Table`, `pkg/store/waits.blood`), as for advisory locks. Someone who waits only for their turn, and because of that in a circle, goes out of turn (`Store.lock`). It also finds a deadlock at once with any of several holders.
 - done when: schedules of three sessions that change a table and its rows give no deadlock that stock doesn't.
 
+### S2-10e A fair line for advisory locks
+- status: todo
+- deps: S2-10b
+- do: `pkg/store/advisory.blood` remembers only one waiter that wants a lock alone (`wants`), so of several any can get it next, and one of them may never. Keep them in the order they came, as `Lock.line` in `pkg/store/locks.blood` does for tables.
+- done when: a test shows the order, the model in its tests knows the line, and `KIND=advice` agrees with stock also on who gets a freed lock first.
+
 ### S6-10e `inet`, `cidr` and `macaddr`
 - status: todo
 - deps: S6-10
