@@ -77,6 +77,8 @@ POOL = [
     ("deallocate s1", []), ("deallocate prepare s2", []), ("deallocate all", []), ("discard all", []),
     ("prepare s1 as select a, c from t where a = $1", []), ("prepare s2 (int) as update t set b = b + $1 where a < 4 returning a, b", []), ("prepare s3 as select * from t order by a", []), ("execute s1(2)", []), ("execute s1('4')", []), ("execute s1", []), ("execute s2(1)", []), ("execute s2(3, 4)", []), ("execute s3", []), ("execute s3; execute s1(1); select 5", []),
     ("select name, from_sql, parameter_types, result_types from pg_prepared_statements order by name", []),
+    ("declare p1 cursor for select * from t order by a", []), ("declare p1 scroll cursor for select a, b, e from t where a > $1 order by a", [INT4]), ("declare p2 binary no scroll cursor with hold for select a, b, c, i from t order by a", []), ("declare p2 cursor for select 1 / (a - 3) from t order by a", []),
+    ("fetch p1", []), ("fetch 2 p1", []), ("fetch all p2", []), ("fetch 3 p2", []), ("move 2 p1", []), ("fetch backward 2 p1", []), ("close p1", []), ("close p2", []), ("close all", []), ("select name, is_holdable, is_binary from pg_cursors order by name", []),
     ("begin isolation level repeatable read", []), ("begin read only", []), ("set transaction read only", []),
     ("", []), ("-- nothing", []), ("select 1; select 2", []), ("selec", []), ("select nope from t", []), ("select * from nope", []), ("select $2::int4", []), ("select $1", [TEXT]),
     ("vacuum t", []), ("vacuum analyze", []), ("analyze t (a)", []), ("truncate t", []), ("drop table t", []), (CREATE, []), ("create table u (a int primary key, b text)", []), ("insert into u values (1, 'one') on conflict do nothing", []), ("drop table if exists u", []), ("select * from u", []), ("create table if not exists t (a int)", []),
@@ -229,7 +231,7 @@ def main():
     for n in range(count):
         known, shown = {}, []
         for side in (stock, ours):
-            side.ask([query("rollback"), query("drop table if exists t, u"), query(CREATE), query(FILL)] + [message("C", b"S" + z(x)) for x in set(NAMES)] + [SYNC])
+            side.ask([query("rollback"), query("close all"), query("drop table if exists t, u"), query(CREATE), query(FILL)] + [message("C", b"S" + z(x)) for x in set(NAMES)] + [SYNC])
         for _ in range(r.randint(1, 8)):
             all, show = batch(r, known)
             shown += show

@@ -17,6 +17,7 @@ import alter_scripts
 import ask_scripts
 import change_scripts
 import conflict_scripts
+import cursor_scripts
 import foreign_scripts
 import group_scripts
 import sub_scripts
@@ -624,6 +625,7 @@ KINDS = {
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
     "prepared": (prepared_scripts, 2),
+    "cursors": (cursor_scripts, 2),
 }
 
 
