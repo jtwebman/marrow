@@ -338,6 +338,9 @@ def call(n):
         raise Unknown("window")
     name = n["funcname"]
     args = exprs(n["args"])
+    if name == ["pg_catalog", "json_object"]:
+        # Written like any other call, and nobody else can have one of that name.
+        name = name[1:]
     if n["funcformat"] == "3" and name[0] == "pg_catalog":
         return group("sql", name[1], *args)
     return group("call", names(name), *args, flag(n["agg_star"], "star"), flag(n["agg_distinct"], "distinct"),
@@ -405,7 +408,8 @@ def optional(label, e):
 
 
 def select(n):
-    if n["node"] != "SELECTSTMT" or n["withClause"] or n["intoClause"] or n["windowClause"] or n["groupDistinct"] == "true":
+    # GROUP BY DISTINCT says something only with grouping sets, which we have none of.
+    if n["node"] != "SELECTSTMT" or n["withClause"] or n["intoClause"] or n["windowClause"]:
         raise Unknown("select")
     locks = []
     for lock in n["lockingClause"] or []:
