@@ -633,10 +633,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ### S6-8e Functions that do something
-- status: todo
+- status: doing
 - deps: S4-3c
-- note: found by the ORMs. Diesel sends `select set_config('search_path', $1, false)` after every migration, so none of its migrations work without it.
-- do: functions that change something while a query runs: `set_config`, `pg_sleep` (it stops like a wait, and can be cancelled), the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once), and later `pg_notify` (S6-6b). They go the way of `nextval` (S6-8): a `Question` that `pkg/run/clerk.blood` answers.
+- note: `set_config` works, and `current_setting` of a name that's only known while the query runs. With them came what tools ask of a schema: sizes (`pkg/store/measure.blood` samples big trees), `has_.._privilege`, `pg_has_role`, `pg_index_has_property` and its like, `pg_backend_pid`, `txid_current`, `pg_postmaster_start_time` (`pkg/run/facts.blood`). `KIND=system scripts/sql-diff.sh` compares them all with stock. `COPY pg_class TO STDOUT` never ended; it works now.
+- do: what's left are functions that wait: `pg_sleep` (it can be cancelled) and the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once). Both need the type `void`. A session can hold such a lock with no transaction open, so waiting for one needs more than `Store.wait_for`, and deadlocks have to be found across both kinds. Then `pg_notify` (S6-6b).
 - done when: they do what stock's do, in the order the rows come, also when the statement fails or is undone.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
