@@ -15,6 +15,10 @@ priv const ENTRY_BITS: u32 = 4
 /// Patterns with more colors than this remember steps in `few`, where a new one may push out an old one.
 priv const MAX_WIDTH: u64 = 256
 priv const FEW: u64 = 4096
+/// How many bytes sets and steps may take, unless a few sets need more.
+priv const MOST_CACHED: u64 = 256 << 10
+/// How many sets can be added between two looks at the room: when a part begins at a place, for the step, and after a dead end.
+priv const SETS_AT_ONCE: u64 = 3
 /// No symbol: the text's start or end. Colors follow.
 priv const EDGE: u32 = 0
 
@@ -43,8 +47,8 @@ priv struct Known {
 }
 
 struct Cache {
-    /// How many bytes it may take before it's emptied.
-    limit: u64
+    /// From here on it's emptied rather than grown.
+    most: u64 = MOST_CACHED
     /// Entries for one set: one for each color and one for the edge. 0 if there are too many colors.
     width: u64
     known: Vec<Known> = []
@@ -57,8 +61,9 @@ struct Cache {
     seen: Vec<u32>
     round: u32 = 0
     /// Sets being made.
-    list: Vec<u32> = []
-    todo: Vec<u32> = []
+    list: Vec<u32>
+    before: Vec<u32>
+    todo: Vec<u32>
     accept: bool = false
     /// Whether the last step depended on a lookaround, so it's true for one place only.
     placed: bool = false
@@ -70,23 +75,64 @@ struct Cache {
 @derive(Copy)
 priv struct Few { set: u32 = 0, symbol: u32 = 0, entry: u32 = 0 }
 
-fn Cache.new(r: Regex, limit: u64) -> Cache {
+/// How many bytes a new one takes.
+fn Cache.room(r: Regex) -> u64 { (r.states.len() * 5 + 4 + FIRST_TABLE) * 4 + if r.colors.count.to_u64() + 1 > MAX_WIDTH { FEW * std.mem.size_of<Few>() } else { 0 } }
+
+priv const FIRST_TABLE: u64 = 16
+
+fn Cache.new(r: Regex) -> Cache {
     let width = r.colors.count.to_u64() + 1
-    let c = Cache { limit, width: if width > MAX_WIDTH { 0 } else { width }, seen: Vec.filled<u32>(r.states.len(), 0) }
-    c.table = Vec.filled<u32>(64, 0)
+    let n = r.states.len()
+    // Each state is added once, and leads to two others at most.
+    let c = Cache {
+        width: if width > MAX_WIDTH { 0 } else { width }, seen: Vec.filled<u32>(n, 0)
+        list: Vec.with_capacity<u32>(n + 1), before: Vec.with_capacity<u32>(n + 1), todo: Vec.with_capacity<u32>(2 * n + 2)
+    }
+    c.table = Vec.filled<u32>(FIRST_TABLE, 0)
     if c.width == 0 { c.few = Vec.filled<Few>(FEW, Few {}) }
     c
 }
 
 fn Cache.size(c: Cache) -> u64 {
-    c.known.len() * 20 + (c.states.len() + c.steps.len() + c.table.len() + c.seen.len() + c.list.len() + c.todo.len()) * 4 + c.few.len() * 12
+    let words = c.states.cap() + c.steps.cap() + c.table.cap() + c.seen.cap() + c.list.cap() + c.before.cap() + c.todo.cap()
+    words * 4 + c.known.cap() * std.mem.size_of<Known>() + c.few.cap() * std.mem.size_of<Few>()
+}
+
+/// Whether so many more sets fit, however many states they have, after `known` and `states` that are there.
+priv fn Cache.fits(c: Cache, more: u64, known: u64, states: u64) -> bool {
+    known + more <= c.known.cap() && (known + more) * 2 <= c.table.len() && (known + more) * c.width <= c.steps.cap() && states + more * c.list.cap() <= c.states.cap()
+}
+
+/// Makes sure that there's room for the next sets. Otherwise it says how many bytes more it needs than `allowed`.
+@inline
+fn Cache.lacks(mut c: Cache, allowed: u64) -> u64 { if c.fits(SETS_AT_ONCE, c.known.len(), c.states.len()) { 0 } else { c.grow(allowed) } }
+
+@inline(never)
+priv fn Cache.grow(mut c: Cache, allowed: u64) -> u64 {
+    let known = std.num.max(2 * c.known.cap(), 4)
+    let steps = known * c.width
+    let states = std.num.max(2 * c.states.cap(), SETS_AT_ONCE * c.list.cap())
+    let grows = (c.known.len() + SETS_AT_ONCE > c.known.cap(), c.states.len() + SETS_AT_ONCE * c.list.cap() > c.states.cap())
+    // The old ones are still there while they move.
+    let more = (if grows.0 { known * std.mem.size_of<Known>() + (steps + 2 * known) * 4 } else { 0 }) + (if grows.1 { states * 4 } else { 0 })
+    // What's too much is emptied by `keep`.
+    if c.size() + more > c.most && c.fits(SETS_AT_ONCE, 0, 0) { return 0 }
+    if c.size() + more > allowed { return c.size() + more - allowed }
+    if grows.0 {
+        c.known.reserve(known - c.known.len())
+        c.steps.reserve(steps - c.steps.len())
+        c.grow_table(2 * known)
+    }
+    if grows.1 { c.states.reserve(states - c.states.len()) }
+    0
 }
 
 priv fn Cache.clear(mut c: Cache) {
     c.known.clear()
     c.states.clear()
     c.steps.clear()
-    c.table = Vec.filled<u32>(64, 0)
+    for i in 0..c.table.len() { c.table[i] = 0 }
+    c.work += c.table.len() / 8
     for i in 0..c.few.len() { c.few[i] = Few {} }
     c.emptied += 1
 }
@@ -151,9 +197,10 @@ fn Cache.follow(mut c: Cache, r: Regex, m: Machine, arounds: [Vec<u64>], set: u3
     if symbol == EDGE {
         result = result | DEAD
     } else {
-        let now = std.mem.take(mut c.list)
+        let now = std.mem.replace(mut c.list, std.mem.take(mut c.before))
         c.begin_set()
         c.take(r, m, now, symbol - 1)
+        c.before = move now
         if c.list.len() == 0 { result = result | (if m.anywhere { IDLE } else { DEAD }) }
         if m.anywhere { c.add_first(r, m) }
     }
@@ -285,7 +332,7 @@ priv fn Cache.take(mut c: Cache, r: Regex, m: Machine, now: [u32], color: u32) {
     }
 }
 
-/// The number of the set in `list`, which is added if it's new.
+/// The number of the set in `list`, which is added if it's new. `lacks` made sure of the room.
 priv fn Cache.keep(mut c: Cache, r: Regex, m: Machine, last: u32) -> u32 {
     c.list.sort_unstable()
     let waiting = c.has_conditions(r, m)
@@ -294,9 +341,7 @@ priv fn Cache.keep(mut c: Cache, r: Regex, m: Machine, last: u32) -> u32 {
     for s in c.list { hash = (hash ^ hash >> 29 ^ s.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9) }
     // The machine is part of the set, since sets of two machines go on in different ways.
     c.list.push(m.id)
-    let bytes = (c.list.len() + c.width) * 4 + 28
-    if c.known.len() > 0 && c.size() + bytes > c.limit { c.clear() }
-    if (c.known.len() + 1) * 2 > c.table.len() { c.grow_table() }
+    if !c.fits(1, c.known.len(), c.states.len()) { c.clear() }
     let mask = c.table.len() - 1
     let i = hash ^ hash >> 32
     while c.table[i & mask] != 0 {
@@ -321,9 +366,11 @@ priv fn Cache.is_same(c: Cache, k: u32, last: u32) -> bool {
     true
 }
 
-priv fn Cache.grow_table(mut c: Cache) {
-    let old = std.mem.take(mut c.table)
-    c.table = Vec.filled<u32>(old.len() * 2, 0)
+priv fn Cache.grow_table(mut c: Cache, size: u64) {
+    let length: u64 = 16
+    while length < size { length *= 2 }
+    if length <= c.table.len() { return }
+    c.table = Vec.filled<u32>(length, 0)
     let mask = c.table.len() - 1
     for n in 0..c.known.len() {
         let k = c.known[n]
