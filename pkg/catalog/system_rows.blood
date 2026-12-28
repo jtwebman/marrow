@@ -16,8 +16,8 @@ priv const PG_TYPE: u32 = 1247
 pub const DATABASE: u32 = 5
 priv const DEFAULT_COLLATION: u32 = 100
 
-/// What `pg_type` says of a type's values.
-priv struct Look { len: i16, by_value: bool, align: u8, storage: u8, collation: u32 }
+/// What `pg_type` says of a type's values, and which functions write them.
+priv struct Look { len: i16, by_value: bool, align: u8, storage: u8, collation: u32, category: u8 = 'U', out: str = "", send: str = "" }
 
 /// An operator class for B-tree indexes.
 priv struct Class { id: u32, name: str, of: u32, is_default: bool }
@@ -35,11 +35,11 @@ priv fn first_byte(text: str) -> u8 { if text.is_empty() { 0 } else { text.byte(
 
 fn SystemFacts.of(table: str) -> SystemFacts {
     let f = SystemFacts { looks: std.BTreeMap.new<u32, Look>(), classes: [], functions: std.BTreeMap.new<str, u32>() }
-    if table is "pg_attribute" | "pg_index" {
+    if table is "pg_attribute" | "pg_index" | "pg_type" {
         for line in "${STOCK_TYPE}".lines() {
             let v = line.trim().split("|")
             if v.len() < 29 { continue }
-            f.looks.insert(number_of(v[0]), Look { len: (std.num.parse_i64(v[4]) ?? 0).to_i16(), by_value: v[5] == "true", align: first_byte(v[22]), storage: first_byte(v[23]), collation: number_of(v[28]) })
+            f.looks.insert(number_of(v[0]), Look { len: (std.num.parse_i64(v[4]) ?? 0).to_i16(), by_value: v[5] == "true", align: first_byte(v[22]), storage: first_byte(v[23]), collation: number_of(v[28]), category: first_byte(v[7]), out: v[16].clone(), send: v[18].clone() })
         }
     }
     if table == "pg_index" {
@@ -87,7 +87,13 @@ fn SystemFacts.count(f: SystemFacts, place: u64, x: Thing) -> u64 {
             "pg_class" | "pg_sequence" => 1
             _ => 0
         }
-        .Type { of } => if table == "pg_enum" { of.of.labels.len() } else { 2 }
+        .Type { of } => if table == "pg_enum" { if of.of is .Enum(e) { e.labels.len() } else { 0 } } else if table == "pg_constraint" { 0 } else { 2 }
+        .Domain { of } => match table {
+            "pg_enum" => 0
+            "pg_constraint" => of.rules.len()
+            "pg_depend" => of.domain_needs().len()
+            _ => 2
+        }
         .Remarks { remarks, .. } => remarks.len()
         _ => 1
     }
@@ -133,7 +139,24 @@ fn SystemFacts.row(f: SystemFacts, place: u64, x: Thing, i: u64, who: Session) -
         .Schema { id, name } => [.Oid(id), .Name(name.clone()), .Oid(OWNER), .Null]
         .Table { table: t, how, .. } => f.table_row(table, t, i, how)?
         .Sequence { sequence } => f.sequence_row(table, sequence, i)
-        .Type { of } => match table { "pg_enum" => label_values(of.of, i), "pg_depend" => of.needs(i).row(), _ => f.type_row(of, i) }
+        .Type { of } => {
+            let .Enum(e) = of.of else { fail damaged("a type of an unknown kind") }
+            match table { "pg_enum" => label_values(e, i), "pg_depend" => needs_of_type(e.id, of.schema_id, i).row(), _ => f.type_row(e.id, if i == 0 { e.name } else { e.array }, of.schema_id, .None, i == 1) }
+        }
+        .Domain { of: t, array, how } => match table {
+            "pg_depend" => t.domain_needs()[i].row()
+            "pg_constraint" => {
+                let values = constraint_row(t, t.rules[i], how)?
+                values[8] = .Oid(0)
+                values[9] = .Oid(t.id)
+                values[20] = .Null
+                values
+            }
+            _ => {
+                let default: Option<str> = if i == 0 { t.default_text(0, how)? } else { .None }
+                f.type_row(t.id, if i == 0 { t.name } else { array }, t.schema_id, .Some(Under { c: t.columns[0].clone(), default }), i == 1)
+            }
+        }
         .Collation { id, collation } => collation_row(id, collation)
         .Remarks { object, remarks } => [.Oid(object), .Oid(remarks[i].class), .Int4(remarks[i].column.to_i32()), .Text(remarks[i].text.clone())]
         .Role { role: r } => [
@@ -212,6 +235,8 @@ priv struct Attribute {
     of: u32
     name: str
     type_id: types.Type
+    /// What a domain's values are.
+    like: Option<types.Type> = .None
     /// Its place, from 0.
     at: u64
     typmod: i32 = -1
@@ -226,8 +251,8 @@ priv struct Attribute {
 
 /// What's left of a column that was dropped: tools look for `attisdropped`, or see no type.
 priv fn SystemFacts.look_of(f: SystemFacts, of: types.Type) -> Look {
-    if of is .Enum(_) { return Look { len: 4, by_value: true, align: 'i', storage: 'p', collation: 0 } }
-    f.looks.get_cloned(of.oid()) ?? Look { len: -1, by_value: false, align: 'i', storage: 'x', collation: 0 }
+    if of is .Enum(_) { return Look { len: 4, by_value: true, align: 'i', storage: 'p', collation: 0, category: 'E', out: "enum_out", send: "enum_send" } }
+    f.looks.get_cloned(of.oid()) ?? Look { len: -1, by_value: false, align: 'i', storage: 'x', collation: 0, category: 'A', out: "array_out", send: "array_send" }
 }
 
 priv fn SystemFacts.dropped_attribute(f: SystemFacts, table: u32, c: Column, at: u64) -> Vec<types.Value> {
@@ -241,7 +266,7 @@ priv fn SystemFacts.dropped_attribute(f: SystemFacts, table: u32, c: Column, at:
 
 priv fn SystemFacts.attribute(f: SystemFacts, a: Attribute) -> Vec<types.Value> {
     let id = a.type_id.oid()
-    let look = f.look_of(a.type_id)
+    let look = f.look_of(a.like ?? a.type_id)
     [
         .Oid(a.of), .Name(a.name.clone()), .Oid(id), .Int2(look.len), .Int2((a.at + 1).to_i16()), .Int4(a.typmod), .Int2(if a.type_id is .Array(_) { 1 } else { 0 }), .Bool(look.by_value), .Char(look.align)
         .Char(look.storage), .Char(0), .Bool(a.not_null), .Bool(a.has_default), .Bool(!a.missing.is_empty()), .Char(a.identity), .Char(a.generated), .Bool(false), .Bool(true), .Int2(0)
@@ -274,7 +299,7 @@ priv fn SystemFacts.table_row(f: SystemFacts, table: str, t: Table, i: u64, how:
                 if c.is_dropped { return f.dropped_attribute(t.id, c, i) }
                 let identity: u8 = if c.identity is .Some(x) { if x.always { 'a' } else { 'd' } } else { 0 }
                 return f.attribute(Attribute {
-                    of: t.id, name: c.name.clone(), type_id: c.of, at: i, typmod: c.typmod, not_null: c.not_null, collation: f.collation_of(c.of, c.collation), has_default: c.default_id != 0, missing: if c.missing is .Some(v) { array_of(.Text, [.Text(v.to_text(how.env))]).to_text(how.env) } else { "" }
+                    of: t.id, name: c.name.clone(), type_id: c.declared(), like: .Some(c.of), at: i, typmod: c.declared_typmod(), not_null: c.not_null, collation: f.collation_of(c.of, c.collation), has_default: c.default_id != 0, missing: if c.missing is .Some(v) { array_of(.Text, [.Text(v.to_text(how.env))]).to_text(how.env) } else { "" }
                     identity, generated: if c.generated.is_some() { 's' } else { 0 }
                 })
             }
@@ -440,7 +465,7 @@ priv fn Table.needs(t: Table) -> Vec<Dependence> {
     let out: Vec<Dependence> = [Dependence { class: PG_CLASS, id: t.id, on_class: PG_NAMESPACE, on: t.schema_id, how: 'n' }]
     for i in 0..t.columns.len() {
         let c = t.columns[i]
-        if enum_in(c.of).is_some() && !c.is_dropped { out.push(Dependence { class: PG_CLASS, id: t.id, part: (i + 1).to_u32(), on_class: PG_TYPE, on: c.of.oid(), how: 'n' }) }
+        if own_in(c.declared()).is_some() && !c.is_dropped { out.push(Dependence { class: PG_CLASS, id: t.id, part: (i + 1).to_u32(), on_class: PG_TYPE, on: c.declared().oid(), how: 'n' }) }
         if c.default_id == 0 { continue }
         out.push(Dependence { class: PG_ATTRDEF, id: c.default_id, on_class: PG_CLASS, on: t.id, column: (i + 1).to_u32(), how: if c.generated.is_some() { 'i' } else { 'a' } })
         if c.default is .Some(w) { for q in w.view().sequences { out.push(Dependence { class: PG_ATTRDEF, id: c.default_id, on_class: PG_CLASS, on: q, how: 'n' }) } }
@@ -463,24 +488,47 @@ priv fn Table.needs(t: Table) -> Vec<Dependence> {
 
 // ---- types that users made ----
 
-priv fn OwnType.needs(t: OwnType, i: u64) -> Dependence {
-    if i == 0 { Dependence { class: PG_TYPE, id: t.of.id, on_class: PG_NAMESPACE, on: t.schema_id, how: 'n' } } else { Dependence { class: PG_TYPE, id: t.of.id + 1, on_class: PG_TYPE, on: t.of.id, how: 'i' } }
+priv fn needs_of_type(id: u32, schema: u32, i: u64) -> Dependence {
+    if i == 0 { Dependence { class: PG_TYPE, id, on_class: PG_NAMESPACE, on: schema, how: 'n' } } else { Dependence { class: PG_TYPE, id: id + 1, on_class: PG_TYPE, on: id, how: 'i' } }
 }
+
+/// What a domain needs, from its shape.
+priv fn Table.domain_needs(t: Table) -> Vec<Dependence> {
+    let out: Vec<Dependence> = [needs_of_type(t.id, t.schema_id, 0), needs_of_type(t.id, t.schema_id, 1)]
+    let over = t.columns[0].declared()
+    if own_in(over).is_some() { out.push(Dependence { class: PG_TYPE, id: t.id, on_class: PG_TYPE, on: over.oid(), how: 'n' }) }
+    if t.columns[0].default is .Some(w) { for q in w.view().sequences { out.push(Dependence { class: PG_TYPE, id: t.id, on_class: PG_CLASS, on: q, how: 'n' }) } }
+    for r in t.rules { out.push(Dependence { class: PG_CONSTRAINT, id: r.id, on_class: PG_TYPE, on: t.id, how: 'a' }) }
+    out
+}
+
+/// What a domain is over, as the column of its shape, and its default as text.
+priv struct Under { c: Column, default: Option<str> }
 
 priv fn SystemFacts.function(f: SystemFacts, name: str) -> types.Value { types.Value.named(.Regproc, f.functions.get_cloned(name) ?? 0, if name.is_empty() { "-" } else { name }) }
 
-/// The type, and then its array.
-priv fn SystemFacts.type_row(f: SystemFacts, t: OwnType, i: u64) -> Vec<types.Value> {
-    let is_array = i == 1
-    let look = f.look_of(if is_array { types.array_of_enum(t.of.id) } else { .Enum(t.of.id) })
-    let kind = if is_array { "array" } else { "enum" }
-    [
-        .Oid(t.of.id + i.to_u32()), .Name(if is_array { t.of.array.clone() } else { t.of.name.clone() }), .Oid(t.schema_id), .Oid(OWNER), .Int2(look.len), .Bool(look.by_value)
-        .Char(if is_array { 'b' } else { 'e' }), .Char(if is_array { 'A' } else { 'E' }), .Bool(false), .Bool(true), .Char(','), .Oid(0)
-        f.function(if is_array { "array_subscript_handler" } else { "" }), .Oid(if is_array { t.of.id } else { 0 }), .Oid(if is_array { 0 } else { t.of.id + 1 })
-        f.function("${kind}_in"), f.function("${kind}_out"), f.function("${kind}_recv"), f.function("${kind}_send"), f.function(""), f.function(""), f.function(if is_array { "array_typanalyze" } else { "" })
+/// A type that a user made, or its array.
+priv fn SystemFacts.type_row(f: SystemFacts, id: u32, name: str, schema: u32, under: Option<Under>, is_array: bool) -> Vec<types.Value> {
+    let look = if under is .Some(u) { f.look_of(if is_array { u.c.of.array() ?? u.c.of } else { u.c.of }) } else { f.look_of(if is_array { types.array_of_enum(id) } else { .Enum(id) }) }
+    let over_array = under is .Some(u) && u.c.of is .Array(_)
+    let kind = if is_array { "array" } else if under.is_some() { "domain" } else { "enum" }
+    let mark: u8 = if is_array { 'b' } else if under.is_some() { 'd' } else { 'e' }
+    let row: Vec<types.Value> = [
+        .Oid(if is_array { id + 1 } else { id }), .Name(name.clone()), .Oid(schema), .Oid(OWNER), .Int2(look.len), .Bool(look.by_value)
+        .Char(mark), .Char(look.category), .Bool(false), .Bool(true), .Char(','), .Oid(0)
+        f.function(if is_array { "array_subscript_handler" } else { "" }), .Oid(if is_array { id } else { 0 }), .Oid(if is_array { 0 } else { id + 1 })
+        f.function("${kind}_in"), f.function(look.out), f.function("${kind}_recv"), f.function(look.send), f.function(""), f.function(""), f.function(if is_array || over_array { "array_typanalyze" } else { "" })
         .Char(look.align), .Char(look.storage), .Bool(false), .Oid(0), .Int4(-1), .Int4(0), .Oid(0), .Null, .Null, .Null
     ]
+    if under is .Some(u) && !is_array {
+        row[24] = .Bool(u.c.not_null)
+        row[25] = .Oid(u.c.declared().oid())
+        row[26] = .Int4(u.c.declared_typmod())
+        row[27] = .Int4(if u.c.declared() is .Array(_) { 1 } else { 0 })
+        row[30] = if u.default is .Some(text) { .Text(text.clone()) } else { .Null }
+    }
+    if under is .Some(u) { row[28] = .Oid(f.collation_of(u.c.of, u.c.collation)) }
+    row
 }
 
 /// Labels count from 1 in their order, also those that came in between later.

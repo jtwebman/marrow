@@ -59,11 +59,17 @@ pub struct Chores {
     /// The foreign keys that all rows must keep to, and the other tables that they refer to.
     pub foreign: Vec<u64>
     pub parents: Vec<Table>
+    /// What all values of some columns must keep to.
+    pub domains: Vec<Doubt>
     /// The indexes that have nothing in them yet.
     pub builds: Vec<Which>
     /// The rows must be put into `table` first.
     pub remake: Option<Remake>
 }
+
+/// A constraint of a domain that a column is of, which its values may break.
+@derive(Copy)
+pub struct Doubt { pub column: u32, pub domain: u32, pub rule: u32 }
 
 /// Where the rows are, and what they get in some columns. Those that aren't named keep what they have.
 pub struct Remake { pub old: Table, pub fills: Vec<(u32, Fill)> }
@@ -261,8 +267,9 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
         .CreateEnum { name, labels } => c.plan_create_enum(s, mut w, mut t, v, ast, name, labels, x)?
         .AddLabel { name, label, if_not_exists, place } => c.plan_add_label(s, mut w, mut t, v, ast, name, ast.text(label).to_owned(), if_not_exists, place, x)?
         .RenameLabel { name, from, to } => c.plan_rename_label(s, mut w, mut t, v, ast, name, ast.text(from).to_owned(), ast.text(to).to_owned(), x)?
-        .SetTypeOwner { name, owner } => c.plan_set_type_owner(s, mut w, v, ast, name, owner, x)?
-        .Drop { kind: .Type, names, if_exists, cascade } => c.plan_drop_types(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
+        .SetTypeOwner { name, owner } => c.plan_set_type_owner(s, mut w, v, ast, name, owner, .Any, x)?
+        .CreateDomain { name, column } => c.plan_create_domain(s, mut w, mut t, v, ast, name, ast.column(column), x)?
+        .Drop { kind: .Type | .Domain, names, if_exists, cascade } => c.plan_drop_types(s, mut w, mut t, v, ast, names, ast.stmt(c.stmt) is .Drop { kind: .Domain, .. }, if_exists, cascade, x)?
         .Drop { kind: .Schema, names, if_exists, cascade } => c.plan_drop_schemas(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Truncate { tables, restart_identity, cascade } => {
             c.plan_truncate(s, mut w, mut t, v, ast, tables, cascade, x)?
@@ -365,7 +372,7 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     c.notices.append_move(move notices)
     let table = Table { id: c.id(s, 0)?, stamp: c.id(s, 1)?, schema_id: home, schema, name: n.name.clone(), usual: x.env.collation.clone(), tree: store.Tree { id: c.id(s, 2)?, root: 0 }, options, columns, rules }
     check_size(table)?
-    table.take_enums(who.env)?
+    table.take_types(who.env)?
     table.date_expressions(table.stamp)
     let used: u64 = 3
     c.tasks.push(.Put(table.name_row(true)))
@@ -503,10 +510,10 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
     let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
     let who = x.clone()
     if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
-    c.hold_enums(s, mut t, table)?
+    c.hold_types(s, mut t, table)?
     if c.stale { return }
-    c.reader.show_enums(s, mut w, v, x, mut table.enums)?
-    know_enums(mut who.env, table)
+    c.reader.show_types(s, mut w, v, x, mut table.enums, mut table.domains)?
+    know_types_of(mut who.env, table)
     let d = loop {
         c.take_room(s)?
         let got = try define_index(ast, create, who, table, c.most, mut c.facts)
@@ -523,9 +530,9 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
     table.stamp = c.id(s, 2)?
     let i = table.indexes.len()
     c.tasks.push(.Put(table.index_name_row(index.name, index.id)))
-    let had = table.enum_ids()
+    let had = table.type_ids()
     table.indexes.push(index)
-    table.take_enums(who.env)?
+    table.take_types(who.env)?
     table.date_expressions(table.stamp)
     for need in table.type_need_rows() { if !had.contains(std.bytes.load_u32_be(need.key, 1)) { c.tasks.push(.Put(need.clone())) } }
     check_size(table)?
@@ -689,11 +696,16 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
     let tables: Vec<(u32, str)> = []
     let sequences: Vec<u32> = []
     let kinds: Vec<u32> = []
-    for list in own { for (id, _, kind) in list { if kind is .Table { let _ = gone.insert(id) } } }
+    let whole: Vec<u32> = []
+    for list in own { for (id, _, kind) in list { if kind is .Table { whole.push(id) } } }
+    for id in whole { let _ = gone.insert(id) }
     for list in own { for (id, _, kind) in list { if kind is .Type { kinds.push(id) } } }
+    for list in own { for (id, _, kind) in list { if kind is .Sequence { sequences.push(id) } } }
     let k = Cascade.new(gone)
-    c.find_losses(s, mut w, mut t, v, kinds, cascade, mut k)?
+    k.kinds = move kinds
+    c.find_gone(s, mut w, mut t, v, whole, mut sequences, cascade, mut k)?
     if c.stale { return }
+    sequences.clear()
     // Postgres takes what was made last first, and tells of it the other way round.
     for i in 0..schemas.len() {
         let (of, schema) = schemas[i].clone()
@@ -711,8 +723,7 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
                     if c.sequence(s, mut w, v, id)?.owner.is_none() { k.add(.Sequence(id), .Schema(of)) }
                 }
                 .Type => {
-                    c.follow_type(s, mut w, v, id, mut k)?
-                    k.add(.Type(.Enum(id)), .Schema(of))
+                    c.follow_type(s, mut w, v, id, .Some(.Schema(of)), mut k)?
                 }
             }
         }
@@ -722,7 +733,6 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
     let subject = if asked == 1 { "schema ${schemas[0].1}" } else { "" }
     c.plan_gone(s, mut w, mut t, v, tables, sequences, k, subject, cascade, x)?
     if c.stale { return }
-    for id in kinds { c.drop_type(s, mut w, v, id)? }
     for (id, name) in schemas {
         c.tasks.push(.Cut { key: schema_key(name) })
         c.forget_comments(s, mut w, v, id)?
@@ -785,7 +795,7 @@ pub fn Table.own_row(t: Table, is_new: bool) -> Put {
 
 pub fn Table.column_row(t: Table, i: u64, is_new: bool) -> Put {
     let c = t.columns[i]
-    let values: Vec<types.Value> = [text(c.name), number(c.of.oid()), .Int4(c.typmod), .Bool(c.not_null), text(if c.collation.is_default() { "" } else { c.collation.kept() })]
+    let values: Vec<types.Value> = [text(c.name), number(c.declared().oid()), .Int4(c.declared_typmod()), .Bool(c.not_null), text(if c.collation.is_default() { "" } else { c.collation.kept() })]
     let boxed = if c.generated.is_some() { c.generated } else { c.default }
     let own: Option<types.Written> = if boxed is .Some(w) { .Some(w.view().to_owned()) } else { .None }
     push_written(mut values, own)
@@ -889,7 +899,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             c.tasks.push(.Put(table.own_index_row(index, true)))
             c.tasks.push(.Put(table.home_row(table.indexes[index].id)))
             c.tasks.push(.Put(table.own_row(false)))
-            c.chores.push(Chores { table, nulls: [], checks: [], foreign: [], parents: [], builds: [.Index(index)], remake: .None })
+            c.chores.push(Chores { table, nulls: [], checks: [], foreign: [], parents: [], domains: [], builds: [.Index(index)], remake: .None })
         }
         .DropIndexes { id, schema, indexes } => {
             let table = c.load(s, mut w, v, id, schema)? ?? return .None
@@ -901,7 +911,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
                 c.drop_index_rows(table, i)
                 c.tasks.push(.DropTree { tree: table.indexes[i].tree })
             }
-            let had = table.enum_ids()
+            let had = table.type_ids()
             table.indexes = table.indexes.filter { ix => !indexes.contains(ix.id) }
             c.drop_type_needs(table, had)
             c.tasks.push(.Put(table.own_row(false)))
@@ -952,7 +962,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             c.ids.clear()
             c.tasks.push(.Put(table.name_row(false)))
             c.tasks.push(.Put(table.own_row(false)))
-            let had = table.enum_ids()
+            let had = table.type_ids()
             for i in columns {
                 let .Some(w) = table.columns[i].default else { return .None }
                 for q in w.view().sequences { c.tasks.push(.Clear { key: need_key(q, id, i) }) }
@@ -1023,7 +1033,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
 
 /// Of the types that a table had and has no more.
 priv fn Change.drop_type_needs(mut c: Change, table: Table, had: Vec<u32>) {
-    let still = table.enum_ids()
+    let still = table.type_ids()
     for id in had { if !still.contains(id) { c.tasks.push(.Clear { key: need_key(id, table.id, 0) }) } }
 }
 

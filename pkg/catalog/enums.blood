@@ -3,8 +3,13 @@ namespace catalog
 
 priv const AN_ENUM: i16 = 0
 
-/// The enum in a type's number, which can also be that of its array.
-priv fn enum_in(of: types.Type) -> Option<u32> { if (of.element() ?? of) is .Enum(id) { .Some(id) } else { .None } }
+/// The number of the user's type that this is, or that it's an array of.
+fn own_in(of: types.Type) -> Option<u32> { if (of.element() ?? of) is .Enum(id) | .Domain(id) { .Some(id) } else { .None } }
+
+/// The type that an array is one of has the number before it.
+priv fn is_array_number(id: u32) -> bool { id % 2 == 1 }
+
+priv fn whole_name(schema: str, name: str) -> str { "${sql.quoted(schema)}.${sql.quoted(name)}" }
 
 // ---- rows ----
 
@@ -32,7 +37,7 @@ priv fn label_key(id: u32, label: u32) -> Vec<u8> {
 }
 
 priv fn enum_row(e: types.EnumType, schema: u32, is_new: bool) -> Put {
-    Put { key: type_key(e.id), part: .Type, values: [number(schema), text(e.name), number(e.stamp), .Int2(AN_ENUM), text(e.array)], is_new }
+    Put { key: type_key(e.id), part: .Type, values: [number(schema), text(e.name), number(e.stamp), .Int2(AN_ENUM), text(e.array), .Null, .Null, .Null], is_new }
 }
 
 priv fn type_name_row(schema: u32, name: str, id: u32) -> Put { Put { key: type_name_key(schema, name), part: .TypeName, values: [number(id)], is_new: true } }
@@ -69,44 +74,80 @@ priv fn label_from(x: Item) -> types.Label fails { expr.Error } {
 
 // ---- finding them ----
 
-/// A user's type: what it is, and its schema's number.
-struct OwnType { schema_id: u32, of: types.EnumType }
+enum OwnKind { Enum(types.EnumType), Domain(types.DomainType) }
 
-fn Reader.own_type(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<OwnType> fails { store.Stop, expr.Error } {
+/// A user's type: what it is, and its schema's number.
+struct OwnType { schema_id: u32, of: OwnKind }
+
+fn OwnType.id(t: OwnType) -> u32 { match t.of { .Enum(e) => e.id, .Domain(d) => d.id } }
+
+fn OwnType.schema(t: OwnType) -> str { match t.of { .Enum(e) => e.schema.clone(), .Domain(d) => d.schema.clone() } }
+
+fn OwnType.name(t: OwnType) -> str { match t.of { .Enum(e) => e.name.clone(), .Domain(d) => d.name.clone() } }
+
+/// What the type of its arrays is called.
+fn OwnType.array(t: OwnType) -> str { match t.of { .Enum(e) => e.array.clone(), .Domain(d) => d.array.clone() } }
+
+/// About how many bytes it takes.
+fn OwnType.weight(t: OwnType) -> u64 { match t.of { .Enum(e) => e.weight(), .Domain(d) => d.weight() } }
+
+/// The row that says what it's called.
+fn OwnType.row(t: OwnType, is_new: bool) -> Put { match t.of { .Enum(e) => enum_row(e, t.schema_id, is_new), .Domain(d) => domain_row(d, t.schema_id, is_new) } }
+
+/// The same with other names, in another schema.
+fn OwnType.moved(t: OwnType, schema: u32, name: str, array: str, stamp: u32) -> OwnType {
+    OwnType { schema_id: schema, of: match t.of {
+        .Enum(e) => .Enum(types.EnumType { name: name.clone(), array: array.clone(), stamp, ..e.clone() })
+        .Domain(d) => .Domain(types.DomainType { name: name.clone(), array: array.clone(), stamp, ..d.clone() })
+    } }
+}
+
+/// A type as its own rows say it is: what a domain's values are has to be found out yet.
+fn Reader.read_type(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<OwnType> fails { store.Stop, expr.Error } {
     let rows = r.kept_items(s, mut w, v, rows_of_type(id))?
     if rows.is_empty() { return .None }
     let schema = r.schema_name(s, mut w, v, rows[0].number(0)?)?
-    .Some(type_from(rows, id, schema)?)
+    .Some(type_from(rows, id, schema, usual_in(s)?)?)
+}
+
+fn Reader.own_type(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<OwnType> fails { store.Stop, expr.Error } {
+    let .Some(t) = r.read_type(s, mut w, v, id)? else { return .None }
+    if !(t.of is .Domain(_)) { return .Some(t) }
+    let (enums, domains): (Vec<types.EnumType>, Vec<types.DomainType>) = ([], [])
+    if r.learn_types(s, mut w, v, [id], mut enums, mut domains)? is .Some(missing) { fail damaged("type $missing is missing") }
+    .Some(OwnType { schema_id: t.schema_id, of: .Domain(domains[0].clone()) })
 }
 
 /// Puts a type together from its rows.
-priv fn type_from(rows: Vec<Item>, id: u32, schema: str) -> OwnType fails { expr.Error } requires rows.len() > 0 {
+priv fn type_from(rows: Vec<Item>, id: u32, schema: str, usual: types.Collation) -> OwnType fails { expr.Error } requires rows.len() > 0 {
     let first = rows[0]
     if !(first.part is .Type) { fail damaged("type $id has no row of its own") }
-    if first.small(3) != AN_ENUM.to_i64() { fail damaged("type $id is of an unknown kind") }
+    let schema_id = first.number(0)?
+    let kind = first.small(3)
+    if kind == A_DOMAIN.to_i64() && id % types.TYPE_STEP == types.DOMAIN_STEP { return OwnType { schema_id, of: .Domain(domain_from(rows, id, schema, usual)?) } }
+    if kind != AN_ENUM.to_i64() || id % types.TYPE_STEP != 0 { fail damaged("type $id is of an unknown kind") }
     let name = first.text(1)
     let labels: Vec<types.Label> = []
     for i in 1..rows.len() { labels.push(label_from(rows[i])?) }
     labels.sort_by { a, b => a.place.cmp(b.place) }
-    OwnType { schema_id: first.number(0)?, of: types.EnumType { id, stamp: first.number(2)?, shown: "${sql.quoted(schema)}.${sql.quoted(name)}", schema: schema.clone(), name, array: first.text(4), labels } }
+    OwnType { schema_id, of: .Enum(types.EnumType { id, stamp: first.number(2)?, shown: whole_name(schema, name), schema: schema.clone(), name, array: first.text(4), labels }) }
 }
 
 /// The enum with this number: its name, and its labels in order.
 pub fn Reader.enum_with(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<types.EnumType> fails { store.Stop, expr.Error } {
-    let .Some(x) = r.own_type(s, mut w, v, id)? else { return .None }
-    .Some(x.of)
+    if r.own_type(s, mut w, v, id)? is .Some(x) && x.of is .Enum(e) { .Some(e.clone()) } else { .None }
 }
 
-/// The same for a type's number, which can also be that of an array of it.
-fn Reader.enum_of_type(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<types.EnumType> fails { store.Stop, expr.Error } {
+/// The user's type with this number, which can also be that of an array of it.
+fn Reader.type_of_number(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<OwnType> fails { store.Stop, expr.Error } {
     if id < types.FIRST_OWN { return .None }
     let .Some(of) = types.Type.from_oid(id) else { return .None }
-    let .Some(own) = enum_in(of) else { return .None }
-    r.enum_with(s, mut w, v, own)?
+    let .Some(own) = own_in(of) else { return .None }
+    r.own_type(s, mut w, v, own)?
 }
 
 /// Only the row that says what a type is called, and changes with it.
-priv fn Reader.enum_stamp(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<u32> fails { store.Stop, expr.Error } {
+fn Reader.type_stamp(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<u32> fails { store.Stop, expr.Error } {
     let .Some(x) = r.item(s, mut w, v, type_key(id))? else { return .None }
     .Some(x.number(2)?)
 }
@@ -114,7 +155,7 @@ priv fn Reader.enum_stamp(mut r: Reader, s: store.Store, mut w: store.Worker, v:
 /// The numbers and names of a schema's types, by name, without those of their arrays.
 pub fn Reader.types_in(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, schema: u32) -> Vec<(u32, str)> fails { store.Stop, expr.Error } {
     let out: Vec<(u32, str)> = []
-    for x in r.kept_items(s, mut w, v, schemas_types(schema))? { if x.number(0)? % types.TYPE_STEP == 0 { out.push((x.number(0)?, x.name(5)?)) } }
+    for x in r.kept_items(s, mut w, v, schemas_types(schema))? { if !is_array_number(x.number(0)?) { out.push((x.number(0)?, x.name(5)?)) } }
     out
 }
 
@@ -143,57 +184,54 @@ fn Reader.type_meant(mut r: Reader, s: store.Store, mut w: store.Worker, v: stor
 
 /// The type's name, with its schema if it doesn't mean this one without it.
 fn Reader.type_shown(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, id: u32, schema: str, name: str) -> str fails { store.Stop, expr.Error } {
-    if r.type_meant(s, mut w, v, x, "", name)? is .Some(.Is(.Enum(other))) && other == id { sql.quoted(name) } else { "${sql.quoted(schema)}.${sql.quoted(name)}" }
+    if r.type_meant(s, mut w, v, x, "", name)? is .Some(.Is(of)) && of.oid() == id { sql.quoted(name) } else { whole_name(schema, name) }
 }
 
-/// Enums with the names that the session has for them.
-pub fn Reader.show_enums(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, mut all: Vec<types.EnumType>) fails { store.Stop, expr.Error } {
-    for i in 0..all.len() {
-        let e = all[i].clone()
-        all[i].shown = r.type_shown(s, mut w, v, x, e.id, e.schema, e.name)?
-    }
+/// Gives types the names that the session has for them.
+pub fn Reader.show_types(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, mut enums: Vec<types.EnumType>, mut domains: Vec<types.DomainType>) fails { store.Stop, expr.Error } {
+    for i in 0..enums.len() { enums[i].shown = r.type_shown(s, mut w, v, x, enums[i].id, enums[i].schema.clone(), enums[i].name.clone())? }
+    for i in 0..domains.len() { domains[i].shown = r.type_shown(s, mut w, v, x, domains[i].id, domains[i].schema.clone(), domains[i].name.clone())? }
 }
 
-/// Adds what the types' names in a statement mean.
+/// Adds what the types' names in a statement mean, and what these types are.
 pub fn Reader.know_types(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, ast: sql.Ast, mut env: types.Env) fails { store.Stop, expr.Error } {
-    let found: Vec<types.EnumType> = []
+    let found: Vec<u32> = []
     for (schema, name) in ast.type_names() {
         let .Some(meant) = r.type_meant(s, mut w, v, x, schema, name)? else { continue }
         env.types.push(types.NamedType { schema: schema.clone(), name: name.clone(), meant })
-        let .Is(of) = meant else { continue }
-        let .Some(id) = enum_in(of) else { continue }
-        if env.enum_with(id).is_some() || found.any({ e => e.id == id }) { continue }
-        found.push(r.enum_with(s, mut w, v, id)? ?? fail damaged("type $id has a name and nothing else"))
+        if meant is .Is(of) { found.push(of.oid()) }
     }
-    r.show_enums(s, mut w, v, x, mut found)?
-    env.enums.append_move(move found)
+    if r.learn_types(s, mut w, v, found, mut env.enums, mut env.domains)? is .Some(id) { fail damaged("type $id has a name and nothing else") }
+    r.show_types(s, mut w, v, x, mut env.enums, mut env.domains)?
 }
 
-/// Adds the enums of a table.
-pub fn know_enums(mut env: types.Env, t: Table) { for e in t.enums { if env.enum_with(e.id).is_none() { env.enums.push(e.clone()) } } }
+/// Adds types by their numbers, and what they use in turn. False if one isn't there.
+pub fn Reader.know_numbers(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, numbers: [u32], mut env: types.Env) -> Option<u32> fails { store.Stop, expr.Error } { r.learn_types(s, mut w, v, numbers, mut env.enums, mut env.domains)? }
+
+/// Adds the types of a table.
+pub fn know_types_of(mut env: types.Env, t: Table) {
+    for e in t.enums { if env.enum_with(e.id).is_none() { env.enums.push(e.clone()) } }
+    for d in t.domains { if env.domain_with(d.id).is_none() { env.domains.push(d.clone()) } }
+}
 
 /// What a statement knows, for one that works on this table beside its own.
 pub fn Table.env_with(t: Table, env: types.Env) -> types.Env {
     let out = env.clone()
-    know_enums(mut out, t)
+    know_types_of(mut out, t)
     out
 }
 
 // ---- those of a table ----
 
-/// The enums that its columns have and its expressions name.
-fn Table.enum_ids(t: Table) -> Vec<u32> {
+/// The users' types that its columns have and its expressions name.
+fn Table.type_ids(t: Table) -> Vec<u32> {
     let out: Vec<u32> = []
-    for c in t.columns { if !c.is_dropped && enum_in(c.of) is .Some(id) && !out.contains(id) { out.push(id) } }
-    for w in t.expressions() { for id in w.types { if types.Type.from_oid(id) is .Some(of) && enum_in(of) is .Some(e) && !out.contains(e) { out.push(e) } } }
+    for c in t.columns { if !c.is_dropped { add_types([c.declared().oid()], mut out) } }
+    for w in t.expressions() { add_types(w.types, mut out) }
     out
 }
 
-fn Table.type_name(t: Table, of: types.Type) -> str {
-    let env = types.Env.new(0, types.Zone.utc())
-    env.enums = t.enums.clone()
-    env.name_of(of)
-}
+fn Table.type_name(t: Table, of: types.Type) -> str { t.env_with(types.Env.new(0, types.Zone.utc())).name_of(of) }
 
 /// All expressions that its definition has.
 fn Table.expressions(t: Table) -> Vec<types.Written> {
@@ -211,29 +249,36 @@ fn Table.expressions(t: Table) -> Vec<types.Written> {
 }
 
 /// What reading them takes from now on is remembered by the reader, so nothing starts over after a stop.
-fn Reader.find_enums(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, mut t: Table) fails { store.Stop, expr.Error } {
-    for id in t.enum_ids() { t.enums.push(r.enum_with(s, mut w, v, id)? ?? fail damaged("type $id of table ${t.id} is missing")) }
+fn Reader.find_types(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, mut t: Table) fails { store.Stop, expr.Error } {
+    if r.learn_types(s, mut w, v, t.type_ids(), mut t.enums, mut t.domains)? is .Some(id) { fail damaged("type $id of table ${t.id} is missing") }
 }
 
-/// Whether the enums that a table was read with are still the same.
-fn Reader.has_same_enums(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, t: Table) -> bool fails { store.Stop, expr.Error } {
-    for e in t.enums { if r.enum_stamp(s, mut w, v, e.id)? != .Some(e.stamp) { return false } }
+/// Whether the types that a table was read with are still the same.
+fn Reader.has_same_types(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, t: Table) -> bool fails { store.Stop, expr.Error } {
+    for e in t.enums { if r.type_stamp(s, mut w, v, e.id)? != .Some(e.stamp) { return false } }
+    for d in t.domains { if r.type_stamp(s, mut w, v, d.id)? != .Some(d.stamp) { return false } }
     true
 }
 
-/// The enums that a changed table has: those that the statement knows, by the names that the session has for them, and
+/// The types that a changed table has: those that the statement knows, by the names that the session has for them, and
 /// those of the old one.
-fn Table.take_enums(mut t: Table, known: types.Env) fails { expr.Error } {
-    let all = std.mem.take(mut t.enums)
-    for id in t.enum_ids() {
-        let had = all.filter { e => e.id == id }
-        t.enums.push(if known.enum_with(id) is .Some(e) { e.to_owned() } else if !had.is_empty() { had[0].clone() } else { fail damaged("type $id of table ${t.id} is missing") })
-    }
+fn Table.take_types(mut t: Table, known: types.Env) fails { expr.Error } {
+    let all = known.clone()
+    know_types_of(mut all, t)
+    let (enums, domains) = pick_types(t.type_ids(), all.enums, all.domains)?
+    t.enums = enums
+    t.domains = domains
+}
+
+/// Its types get the names that a session has for them. `env` must know them all.
+pub fn Table.take_names(mut t: Table, env: types.Env) {
+    for i in 0..t.enums.len() { if env.enum_with(t.enums[i].id) is .Some(e) { t.enums[i].shown = e.shown.clone() } }
+    for i in 0..t.domains.len() { if env.domain_with(t.domains[i].id) is .Some(d) { t.domains[i].shown = d.shown.clone() } }
 }
 
 /// Says when its new expressions were written: a label means what it did then, whatever it's called later.
 fn Table.date_expressions(mut t: Table, now: u32) {
-    if t.enums.is_empty() { return }
+    if t.enums.is_empty() && t.domains.is_empty() { return }
     for i in 0..t.columns.len() {
         if t.columns[i].default is .Some(w) { t.columns[i].default = .Some(Box.new(dated(w.view().to_owned(), now))) }
         if t.columns[i].generated is .Some(w) { t.columns[i].generated = .Some(Box.new(dated(w.view().to_owned(), now))) }
@@ -249,6 +294,6 @@ priv fn dated(move w: types.Written, now: u32) -> types.Written { if w.as_of == 
 
 fn Table.type_need_rows(t: Table) -> Vec<Put> {
     let out: Vec<Put> = []
-    for id in t.enum_ids() { out.push(need_row(id, t.id, 0, .Type)) }
+    for id in t.type_ids() { out.push(need_row(id, t.id, 0, .Type)) }
     out
 }

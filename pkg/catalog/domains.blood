@@ -1,0 +1,180 @@
+/// Domains: their rows, and what types use in turn. See `docs/types.md`.
+namespace catalog
+
+priv const A_DOMAIN: i16 = 1
+
+priv fn type_rule_key(id: u32, rule: u32) -> Vec<u8> {
+    let out = rows_of_type(id)
+    out.push(2)
+    out.push_u32_be(rule)
+    out
+}
+
+priv fn domain_row(d: types.DomainType, schema: u32, is_new: bool) -> Put {
+    // What it has from another domain is read from there.
+    let typmod = if d.over.domain().is_some() { types.NO_TYPMOD } else { d.typmod }
+    let values: Vec<types.Value> = [number(schema), text(d.name), number(d.stamp), .Int2(A_DOMAIN), text(d.array), number(d.over.oid()), .Int4(typmod), text(if d.collation.is_default() { "" } else { d.collation.kept() })]
+    Put { key: type_key(d.id), part: .Type, values, is_new }
+}
+
+priv fn type_rule_row(domain: u32, r: types.DomainRule) -> Put { written_row(domain, r.id, r.name, r.condition, r.valid, false) }
+
+priv fn written_row(domain: u32, id: u32, name: str, w: Option<types.Written>, valid: bool, is_default: bool) -> Put {
+    let values: Vec<types.Value> = [text(name)]
+    push_written(mut values, w)
+    values.push(names_text(w))
+    values.push(.Bool(valid))
+    values.push(.Bool(is_default))
+    Put { key: type_rule_key(domain, id), part: .TypeRule, values, is_new: true }
+}
+
+/// Puts a domain together from its rows. What its values are is still that of `over`.
+priv fn domain_from(rows: Vec<Item>, id: u32, schema: str, usual: types.Collation) -> types.DomainType fails { expr.Error } requires rows.len() > 0 {
+    let first = rows[0]
+    let name = first.text(1)
+    let over = types.Type.from_oid(first.number(5)?) ?? fail damaged("what type $id is over is unknown")
+    let kept = first.text(7)
+    let d = types.DomainType {
+        id, stamp: first.number(2)?, shown: whole_name(schema, name), schema: schema.clone(), name, array: first.text(4), over, base: over, typmod: first.small(6).to_i32()
+        collation: if kept.is_empty() { usual.clone() } else { types.kept_collation(kept) ?? fail damaged("the collation of type $id is unknown") }
+        default: .None
+    }
+    if !over.takes_typmod(d.typmod) { fail damaged("type $id can't have the modifier ${d.typmod}") }
+    for i in 1..rows.len() {
+        let x = rows[i]
+        if !(x.part is .TypeRule) || x.key.len() != 10 { fail damaged("a constraint of type $id with a bad key") }
+        let number = std.bytes.load_u32_be(x.key, 6)
+        if x.flag(8) {
+            if d.default_id != 0 { fail damaged("type $id has two defaults") }
+            d.default = .Some(x.written(1, 6) ?? fail damaged("the default of type $id is nothing"))
+            d.default_id = number
+            continue
+        }
+        d.rules.push(types.DomainRule { id: number, name: x.text(0), condition: x.written(1, 6), valid: x.flag(7) })
+    }
+    // Postgres checks them in this order.
+    d.rules.sort_by { a, b => a.name.cmp(b.name) }
+    d
+}
+
+/// The numbers of the types that a domain needs itself, never those of arrays.
+priv fn types_under(d: types.DomainType) -> Vec<u32> {
+    let out: Vec<u32> = []
+    add_types([d.over.oid()], mut out)
+    for w in written_in_domain(d) { add_types(w.types, mut out) }
+    out
+}
+
+fn written_in_domain(d: types.DomainType) -> Vec<types.Written> {
+    let out: Vec<types.Written> = []
+    if d.default is .Some(w) { out.push(w.clone()) }
+    for r in d.rules { if r.condition is .Some(w) { out.push(w.clone()) } }
+    out
+}
+
+/// Adds the numbers of users' types, and of what they're arrays of, that aren't there yet.
+fn add_types(numbers: [u32], mut out: Vec<u32>) {
+    for n in numbers { if types.Type.from_oid(n) is .Some(of) && own_in(of) is .Some(id) && !out.contains(id) { out.push(id) } }
+}
+
+/// Says what the values of domains are, once all that they're over are among them.
+priv fn resolve_domains(mut all: Vec<types.DomainType>) fails { expr.Error } {
+    let places = Map.new<u32, u64>()
+    for i in 0..all.len() { places.insert(all[i].id, i) }
+    let done = Set.new<u32>()
+    for i in 0..all.len() {
+        let line: Vec<u64> = []
+        let at = i
+        loop {
+            if done.contains(all[at].id) { break }
+            line.push(at)
+            let .Some(under) = all[at].over.domain() else { break }
+            at = places.get_cloned(under) ?? fail damaged("type $under is missing")
+            if line.contains(at) { fail damaged("type $under is over itself") }
+        }
+        while !line.is_empty() {
+            let now = line[line.len() - 1]
+            line.truncate(line.len() - 1)
+            let _ = done.insert(all[now].id)
+            let over = all[now].over
+            let .Some(under) = over.domain() else { continue }
+            let from = places.get_cloned(under) ?? fail damaged("type $under is missing")
+            let base = all[from].base
+            all[now].base = if over is .Array(_) { base.array() ?? fail damaged("an array of arrays") } else { base }
+            all[now].typmod = all[from].typmod
+        }
+    }
+}
+
+/// Adds types by their numbers, which can be those of arrays, and all that they use in turn: what a domain is over, and
+/// what its expressions name. Gives back a number that no type has, if there's one.
+fn Reader.learn_types(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, numbers: [u32], mut enums: Vec<types.EnumType>, mut domains: Vec<types.DomainType>) -> Option<u32> fails { store.Stop, expr.Error } {
+    let next: Vec<u32> = []
+    add_types(numbers, mut next)
+    let known = Set.new<u32>()
+    for e in enums { let _ = known.insert(e.id) }
+    for d in domains { let _ = known.insert(d.id) }
+    let before = domains.len()
+    let i: u64 = 0
+    while i < next.len() {
+        let id = next[i]
+        i += 1
+        if !known.insert(id) { continue }
+        let .Some(own) = r.read_type(s, mut w, v, id)? else { return .Some(id) }
+        match own.of {
+            .Enum(e) => enums.push(e.clone())
+            .Domain(d) => {
+                add_types(types_under(d), mut next)
+                domains.push(d.clone())
+            }
+        }
+    }
+    if domains.len() > before { resolve_domains(mut domains)? }
+    .None
+}
+
+/// The types with these numbers among those that somebody knows already, with all that they use in turn.
+fn pick_types(numbers: [u32], enums: [types.EnumType], domains: [types.DomainType]) -> (Vec<types.EnumType>, Vec<types.DomainType>) fails { expr.Error } {
+    let next: Vec<u32> = []
+    add_types(numbers, mut next)
+    let (some, others): (Vec<types.EnumType>, Vec<types.DomainType>) = ([], [])
+    let i: u64 = 0
+    while i < next.len() {
+        let id = next[i]
+        i += 1
+        if enums.find_index({ e => e.id == id }) is .Some(at) { some.push(enums[at].clone()) }
+        else if domains.find_index({ d => d.id == id }) is .Some(at) {
+            add_types(types_under(domains[at]), mut next)
+            others.push(domains[at].clone())
+        } else { fail damaged("type $id is missing") }
+    }
+    (some, others)
+}
+
+/// That a domain needs these types, and the sequences that its default takes numbers from.
+fn domain_need_rows(d: types.DomainType) -> Vec<Put> {
+    let out: Vec<Put> = []
+    for id in types_under(d) { out.push(need_row(id, d.id, 0, .Domain)) }
+    if d.default is .Some(w) {
+        let known: Vec<u32> = []
+        for q in w.sequences {
+            if known.contains(q) { continue }
+            known.push(q)
+            out.push(need_row(q, d.id, 0, .Domain))
+        }
+    }
+    out
+}
+
+/// All rows of the catalog that a domain has.
+fn rows_of_domain(d: types.DomainType, schema: u32) -> Vec<Put> {
+    let out: Vec<Put> = [type_name_row(schema, d.name, d.id), type_name_row(schema, d.array, d.id + 1), domain_row(d, schema, true)]
+    if d.default_id != 0 { out.push(written_row(d.id, d.default_id, "", d.default, true, true)) }
+    for r in d.rules {
+        out.push(type_rule_row(d.id, r))
+        out.push(Put { key: rule_name_key(schema, r.name, d.id), part: .RuleName, values: [], is_new: true })
+        out.push(Put { key: home_key(r.id), part: .Home, values: [number(d.id)], is_new: true })
+    }
+    out.append_move(domain_need_rows(d))
+    out
+}
