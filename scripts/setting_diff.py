@@ -60,7 +60,7 @@ def statement(r):
     if x < 0.68:
         return f"reset {name}"
     if x < 0.70:
-        return "reset all"
+        return r.choice(["reset all", "discard all", "discard all", "discard plans", "discard temp; discard sequences", "discard all; select 1"])
     if x < 0.72:
         return f"set session characteristics as transaction {r.choice(['read only', 'read write', 'isolation level repeatable read'])}"
     if x < 0.80:
