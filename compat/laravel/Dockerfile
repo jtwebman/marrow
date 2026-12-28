@@ -9,6 +9,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev libic
 WORKDIR /app
 ENV APP_ENV=local APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= DB_CONNECTION=pgsql CACHE_STORE=array LOG_CHANNEL=stderr
 COPY --from=packages /app/vendor ./vendor
-COPY laravel/ ./
+COPY laravel/ shared/steps.php ./
 RUN mkdir -p bootstrap/cache storage/framework/views storage/logs
-ENTRYPOINT ["bash", "-c", "export DB_HOST=$PGHOST DB_PORT=$PGPORT DB_DATABASE=$PGDATABASE DB_USERNAME=$PGUSER DB_PASSWORD=$PGPASSWORD; exec php app.php \"$1\"", "app"]
+ENTRYPOINT ["bash", "-c", "export DB_HOST=$PGHOST DB_PORT=$PGPORT DB_DATABASE=$PGDATABASE DB_USERNAME=$PGUSER DB_PASSWORD=$PGPASSWORD; exec php -d display_errors=stderr app.php \"$1\"", "app"]

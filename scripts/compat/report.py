@@ -1,13 +1,14 @@
 """Compares what a program printed with stock and with Marrow, step by step.
 
 report.py NAME FOLDER    FOLDER has {stock,marrow}.{txt,log}. Writes {stock,marrow}.sql there and prints a line per step.
+The steps that are the same go to `same` there, the rest to `others`.
 """
 import json
 import re
 import sys
 
 name, folder = sys.argv[1], sys.argv[2]
-HEAD = re.compile(r"step ([^:]+): (.*)")
+HEAD = re.compile(r"step (.+?): (.*)")
 
 
 def steps(server):
@@ -44,17 +45,20 @@ def statements(server):
 stock, marrow = steps("stock"), steps("marrow")
 statements("stock")
 said = statements("marrow")
-same = 0
+same = []
 for step, want in stock.items():
     got = marrow.get(step)
+    if want[0] != "ok":
+        print(f"{name} | {step} | THE PROGRAM IS WRONG, stock says {want[0]}")
+        continue
     if got == want:
-        same += 1
-        print(f"{name} | {step} | same" + ("" if want[0] == "ok" else f" (both {want[0]})"))
+        same.append(step)
+        print(f"{name} | {step} | same")
         continue
     if got is None:
         print(f"{name} | {step} | NOT REACHED")
     elif got[0] != want[0]:
-        print(f"{name} | {step} | FAILS {got[0]}" + ("" if want[0] == "ok" else f" (stock: {want[0]})"))
+        print(f"{name} | {step} | FAILS {got[0]}")
     else:
         print(f"{name} | {step} | DIFFERENT")
         for a, b in zip(want + [None] * len(got), got + [None] * len(want)):
@@ -67,5 +71,8 @@ for step, want in stock.items():
             if line not in seen:
                 seen.add(line)
                 print(line)
-print(f"{name}: {same} of {len(stock)} steps the same")
-sys.exit(same < len(stock) or not stock)
+print(f"{name}: {len(same)} of {len(stock)} steps the same")
+with open(f"{folder}/same", "w", encoding="utf-8", newline="\n") as f:
+    f.writelines(f"{name} | {step}\n" for step in same)
+with open(f"{folder}/others", "w", encoding="utf-8", newline="\n") as f:
+    f.writelines(f"{name} | {step}\n" for step in stock if step not in same)

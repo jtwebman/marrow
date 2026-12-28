@@ -15,6 +15,7 @@ main({
       show(user);
       const post = { user_id: user.id, title: 'From Eve', body: 'Hi' };
       show((await sql`insert into posts ${sql(post)} returning id, title, published`)[0]);
+      await sql`delete from users where email = 'eve@example.com'`;
     });
     await step('insert many', async () => {
       const rows = [1, 2, 3].map((i) => ({ email: `many${i}@example.com`, name: `Many ${i}`, score: i }));
@@ -42,6 +43,8 @@ main({
     });
     await step('one to many', async () => {
       show(await sql`select u.name, p.title from users u left join posts p on p.user_id = u.id where u.id > 1000 order by u.id, p.id`);
+    });
+    await step('related rows as JSON', async () => {
       show(await sql`
         select u.id, u.name, (select coalesce(json_agg(json_build_object('id', p.id, 'title', p.title) order by p.id), '[]') from posts p where p.user_id = u.id) as posts
         from users u where u.id > 1000 order by u.id`);
@@ -50,7 +53,6 @@ main({
       show(await sql`
         select p.title, t.name from posts p join post_tags pt on pt.post_id = p.id join tags t on t.id = pt.tag_id
         order by p.id, t.id`);
-      show(await sql`select title from posts p where exists (select 1 from post_tags pt where pt.post_id = p.id and pt.tag_id = ${1001}) order by id`);
     });
     await step('count', async () => {
       show(await sql`select count(*)::int as n, sum(views) as views, avg(views)::float as mean, max(created_at) as latest from posts where id > 1000`);
@@ -137,6 +139,41 @@ main({
       show(await sql`insert into tickets (id, title, state) values (1, 'Broken', 'closed') returning state`);
       show(await sql`select title from tickets where state = ${'closed'}`);
       await refused(() => sql`insert into tickets (id, title, state) values (2, 'Bad', ${'nope'})`);
+    });
+    await step('exists', async () => {
+      show(await sql`select title from posts p where exists (select 1 from post_tags pt where pt.post_id = p.id and pt.tag_id = ${1001}) order by id`);
+      show(await sql`select title from posts where id in (select post_id from post_tags where tag_id = ${1001}) order by id`);
+    });
+    await step('subqueries', async () => {
+      show(await sql`with busy as (select user_id, views from posts where views > 60) select name, views from busy join users on users.id = busy.user_id order by views`);
+      show(await sql`select id from (select id, views from posts where published) p where views < 60 order by id`);
+      show(await sql`select name from users where id = 1001 union select name from tags where id = 1003 order by name`);
+    });
+    await step('insert from arrays', async () => {
+      const made = await sql`insert into tags (id, name) select * from unnest(${[3001, 3002]}::int[], ${['x', 'y']}::text[]) returning id, name`;
+      show(made);
+    });
+    await step('cursor', async () => {
+      const parts = [];
+      for await (const rows of sql`select id from posts where id between 1001 and 1005 order by id`.cursor(2)) parts.push(rows.map((r) => r.id));
+      show(parts);
+    });
+    await step('copy', async () => {
+      const { pipeline } = await import('node:stream/promises');
+      const { Readable } = await import('node:stream');
+      await pipeline(Readable.from(['4001\tcopied\n', '4002\ttoo\n']), await sql`copy tags (id, name) from stdin`.writable());
+      const out = [];
+      for await (const part of await sql`copy (select id, name from tags where id > 4000 order by id) to stdout`.readable()) out.push(part.toString());
+      show(out.join(''));
+    });
+    await step('cancel', async () => {
+      const slow = sql.unsafe(`select count(*) from ${'abcdefghijklmnop'.split('').map((x) => `posts ${x}`).join(', ')}`).execute();
+      setTimeout(() => slow.cancel(), 200);
+      await refused(() => slow);
+    });
+    await step('listen', async () => {
+      const heard = new Promise((ok, no) => sql.listen('news', ok).then(() => sql.notify('news', 'hello')).catch(no));
+      show(await heard);
     });
     await step('pool', async () => {
       const pool = postgres({ max: 10 });
