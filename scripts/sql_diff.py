@@ -1311,6 +1311,10 @@ def allowed(statement, a, b, before, script):
         return "a mistake in a row past the limit"
     if "_populate_record" in statement and "\nalter table " in script and b.startswith("err\t0A000\tcached plan must not change"):
         return "a prepared statement about a table's row type that isn't the same any more"
+    if "_populate_record" in statement and "\ndrop table " in script and a.startswith("err\tXX000\tfunction in FROM has") and b.startswith("err\t42704"):
+        return "a prepared statement about the row type of a table that's gone"
+    if "_to_record" in statement and "int2vector" in statement and a.startswith("ok") and b.startswith("err\t42804\tarray is not a valid int2vector"):
+        return "an array that's no int2vector is refused though nobody prints it"
     if statement.startswith("select") and "_recordset(" in statement and " limit " in statement and a.startswith("err\t22") and b.startswith("ok"):
         return "a mistake in a row past the limit"
     if a.startswith("ok") and b.startswith("err\t22003") and contradicts_itself(statement):

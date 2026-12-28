@@ -606,7 +606,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: a series of a billion takes no more memory than one of ten, and random calls give the same rows as stock.
 
 ### S6-3g JSON as rows of a table
-- status: todo
+- status: doing
+- landed 2026-12-28: `json(b)_to_record(set)` with column definitions, also in `ROWS FROM`, and `json(b)_populate_record(set)` with `null::people`. Definitions are in `sql.Ast` (`RowSource.columns`, `Source.Function.columns`) and in its dump. A record goes column by column through `calls.Record`, and a value through `Value.from_json`. `KIND=records scripts/sql-diff.sh` compares chosen and random ones.
+- to know: a table's row type is `types.Meant.RowOf`, and `types.Env.rows` holds its columns while a statement is planned. It's recognised only as the first argument of the populate functions (`pkg/expr/records.blood`). S6-3h needs a real type for it, and can then start from a row that isn't null.
+- to know: definitions as text needed nothing, because functions that give rows can't be in a stored expression.
+- left: the full set, before it's `done`. The saved answers don't have the new scripts (see S6-3b).
 - deps: S6-3b
 - do: `json(b)_to_recordset` and `json(b)_to_record` with column definitions (`AS x(a int, b text)`), which are only of use for them, then `json(b)_populate_record(set)`. Apps insert many rows at once this way: `INSERT .. SELECT * FROM jsonb_to_recordset($1) AS x(..)`. It needs the definitions in `sql.Ast` (`Parser.column_types` reads and drops them), in its dump and in the text of definitions, and JSON turned into any type, arrays too.
 - done when: random documents and column definitions give the same rows as stock, and hostile documents are fuzzed.
