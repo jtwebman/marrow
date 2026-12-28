@@ -25,6 +25,7 @@ import join_scripts
 import rows_scripts
 import lock_scripts
 import moved_scripts
+import prepared_scripts
 import regex_scripts
 import sequence_scripts
 import advice_scripts
@@ -622,6 +623,7 @@ KINDS = {
     "enums": (enum_scripts, 2),
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
+    "prepared": (prepared_scripts, 2),
 }
 
 
@@ -737,6 +739,8 @@ def ask(scripts):
         for c in clients:
             c.conn.execute("set session characteristics as transaction isolation level read committed, read write; set statement_timeout = '%s'" % limit)
             c.conn.execute("select pg_advisory_unlock_all()")
+            c.conn.execute("close all")
+            c.conn.execute("deallocate all")
         for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
             first.execute('drop schema "%s" cascade' % schema)
         first.execute("create schema public")
