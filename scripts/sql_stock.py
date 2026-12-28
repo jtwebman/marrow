@@ -70,7 +70,7 @@ KINDS = ["", "any", "all", "distinct", "not-distinct", "nullif", "in", "like", "
          "between", "not-between", "between-symmetric", "not-between-symmetric"]
 TAGS = ["ANY", "ALL", "DISTINCT", "NOT_DISTINCT", "NULLIF", "IN", "LIKE", "ILIKE", "SIMILAR",
         "BETWEEN", "NOT_BETWEEN", "BETWEEN_SYM", "NOT_BETWEEN_SYM"]
-DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence", "50": "drop-type"}
+DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence", "50": "drop-type", "52": "drop-view"}
 SESSION = ["current_date", "current_time", "current_time", "current_timestamp", "current_timestamp",
            "localtime", "localtime", "localtimestamp", "localtimestamp", "current_role", "current_user",
            "user", "session_user", "current_catalog", "current_schema"]
@@ -598,7 +598,7 @@ def role(r):
 
 # Numbers of `ObjectType` and `AlterTableType`
 LOCK_MODES = "access-share", "row-share", "row-exclusive", "share-update-exclusive", "share", "share-row-exclusive", "exclusive", "access-exclusive"
-KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence", "50": "type"}
+KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence", "50": "type", "52": "view"}
 PLAIN_ACTIONS = {"4": "drop-not-null", "5": "set-not-null", "7": "drop-expression", "13": "drop-column", "20": "validate", "22": "drop-constraint", "64": "drop-identity"}
 
 
@@ -735,6 +735,9 @@ def statement(n):
                      optional("where", n["whereClause"]), returning(n["returningClause"]))
     if kind == "CREATESTMT":
         return create_table(n)
+    if kind == "VIEWSTMT":
+        return group("create-view", table(n["view"]), flag(n["replace"], "or-replace"), name_list(n["aliases"]) if n["aliases"] else "", settings("options", n["options"]),
+                     statement(n["query"]), ["", ":check-local", ":check-cascaded"][int(n["withCheckOption"])])
     if kind == "INDEXSTMT":
         if n["concurrent"] == "true" or n["tableSpace"]:
             raise Unknown("index")
