@@ -66,8 +66,9 @@ priv enum Step {
     InList { a: u32, list: u32, out: u32, negated: bool, order: u32 }
     InRegisters { a: u32, first: u32, len: u32, out: u32, negated: bool, order: u32 }
     Call { function: u32, of: types.Type, first: u32, len: u32, out: u32, strict: bool, order: u32 }
-    /// Null if an argument is. If not, someone else must answer.
-    Inquire { function: u32, first: u32, len: u32, out: u32 }
+    /// Null if an argument is. If not, someone else must answer. If it's the same for every row, `kept` is a place to note
+    /// that `out` has the answer, or else `UNUSED`.
+    Inquire { function: u32, first: u32, len: u32, out: u32, kept: u32 }
     /// `a op ANY (list)`, without steps for each element. `known` is a place for the elements in order, or `UNUSED`.
     AnyCompare { op: Comparison, a: u32, list: u32, out: u32, every: bool, known: u32, order: u32 }
     /// Starts going through the array in `list`, or goes to `to` when it's null.
@@ -98,6 +99,10 @@ pub struct Program {
     priv inputs: Vec<Input>
     /// How many arrays a machine may keep in order, because they're the same for every row.
     priv known: u32
+    /// How many answers it keeps for all rows.
+    priv kept: u32
+    /// Whether the result is one of those answers, which later rows need too.
+    priv stays: bool
     priv registers: u32
     priv result: u32
 }
@@ -176,17 +181,17 @@ pub fn Program.weight(p: Program) -> u64 {
 
 /// A program that gives a column of its row, as `x` says it is.
 pub fn Program.column(place: Place, x: Bound) -> Program {
-    Program { of: x.of, typmod: x.typmod, steps: [.Load { input: 0, out: 0 }], nodes: [], consts: [], lists: [], orders: TextOrders {}, params: [], inputs: [.Column(place)], known: 0, registers: 1, result: 0 }
+    Program { of: x.of, typmod: x.typmod, steps: [.Load { input: 0, out: 0 }], nodes: [], consts: [], lists: [], orders: TextOrders {}, params: [], inputs: [.Column(place)], known: 0, kept: 0, stays: false, registers: 1, result: 0 }
 }
 
 /// A program that says null.
 pub fn Program.null() -> Program {
-    Program { of: .None, typmod: types.NO_TYPMOD, steps: [], nodes: [], consts: [.Null], lists: [], orders: TextOrders {}, params: [], inputs: [], known: 0, registers: 1, result: 0 }
+    Program { of: .None, typmod: types.NO_TYPMOD, steps: [], nodes: [], consts: [.Null], lists: [], orders: TextOrders {}, params: [], inputs: [], known: 0, kept: 0, stays: false, registers: 1, result: 0 }
 }
 
 /// A program that gives a column as it is.
 pub fn Program.carried(place: Place) -> Program {
-    Program { of: .None, typmod: types.NO_TYPMOD, steps: [.Load { input: 0, out: 0 }], nodes: [], consts: [], lists: [], orders: TextOrders {}, params: [], inputs: [.Column(place)], known: 0, registers: 1, result: 0 }
+    Program { of: .None, typmod: types.NO_TYPMOD, steps: [.Load { input: 0, out: 0 }], nodes: [], consts: [], lists: [], orders: TextOrders {}, params: [], inputs: [.Column(place)], known: 0, kept: 0, stays: false, registers: 1, result: 0 }
 }
 
 priv struct Builder {
@@ -206,11 +211,12 @@ priv struct Builder {
 }
 
 priv fn build(f: Folder, roots: [u32], filter: bool, x: Bound) -> Program fails { Error } {
-    let p = Program { of: x.of, typmod: if filter { types.NO_TYPMOD } else { f.node(roots[0]).typmod }, steps: [], nodes: [], consts: [], lists: [], orders: TextOrders {}, params: [], inputs: [], known: 0, registers: 0, result: 0 }
+    let p = Program { of: x.of, typmod: if filter { types.NO_TYPMOD } else { f.node(roots[0]).typmod }, steps: [], nodes: [], consts: [], lists: [], orders: TextOrders {}, params: [], inputs: [], known: 0, kept: 0, stays: false, registers: 0, result: 0 }
     let b = Builder { f, p, places: Vec.filled(f.out.nodes.len(), UNUSED), slots: Vec.filled(f.slots.len(), UNUSED), loaded: [], recent: [], next: 0, orders: [], heft: 0 }
     b.assign_registers(roots)?
     if roots.len() == 1 {
         b.p.result = b.emit(roots[0], .None)?
+        b.p.stays = b.f.asks_once(roots[0])
     } else {
         let out = b.temporary()
         let ends: Vec<u64> = []
@@ -225,7 +231,7 @@ priv fn build(f: Folder, roots: [u32], filter: bool, x: Bound) -> Program fails 
         b.p.result = out
     }
     assert filter || roots.len() == 1
-    let done = std.mem.replace(mut b.p, Program { of: .None, typmod: 0, steps: [], nodes: [], consts: [], lists: [], orders: TextOrders {}, params: [], inputs: [], known: 0, registers: 0, result: 0 })
+    let done = std.mem.replace(mut b.p, Program { of: .None, typmod: 0, steps: [], nodes: [], consts: [], lists: [], orders: TextOrders {}, params: [], inputs: [], known: 0, kept: 0, stays: false, registers: 0, result: 0 })
     done
 }
 
@@ -235,6 +241,7 @@ priv fn Builder.assign_registers(mut b: Builder, roots: [u32]) fails { Error } {
     let used: Vec<bool> = Vec.filled(b.f.out.nodes.len(), false)
     for id in roots { used[id] = true }
     let slots: Vec<u32> = []
+    let answers: Vec<u32> = []
     let inputs: Vec<u32> = []
     let params: Vec<u32> = []
     let i = used.len()
@@ -258,13 +265,17 @@ priv fn Builder.assign_registers(mut b: Builder, roots: [u32]) fails { Error } {
                 if b.f.slots[slot] is .Some(value) { used[value] = true }
             }
             .In { arg, items, .. } if b.f.all_const(items) => used[arg] = true
-            _ => for a in arguments(b.f.out, k) { used[a] = true }
+            _ => {
+                if b.f.asks_once(i.to_u32()) { answers.push(i.to_u32()) }
+                for a in arguments(b.f.out, k) { used[a] = true }
+            }
         }
     }
     b.next = b.p.consts.len().to_u32()
     b.place_params(params)
     b.place_inputs(inputs)
     for slot in slots { b.slots[slot] = b.temporary() }
+    for id in answers { b.places[id] = b.temporary() }
 }
 
 priv fn Builder.count(mut b: Builder, bytes: u64) fails { Error } {
@@ -356,6 +367,7 @@ priv fn Builder.emit(mut b: Builder, id: u32, want: Option<u32>) -> u32 fails { 
         .Slot { slot, .. } => b.leaf(b.slots[slot], want)
         .Column { .. } | .Aggregate { .. } | .Grouped { .. } => b.load(b.places[id], want)
         .Collate { .. } | .Let { .. } | .Each { .. } | .Outer { .. } | .Query { .. } => b.emit_other(n, want)?
+        .Call { .. } if b.places[id] != UNUSED => b.kept_answer(n, b.places[id], want)?
         .And { .. } | .Or { .. } | .Coalesce { .. } | .Best { .. } | .Case { .. } | .In { .. } | .Call { .. } => b.emit_list(n, want)?
         _ => {
             let (args, count) = operands(n.kind)
@@ -588,8 +600,20 @@ priv fn Builder.call(mut b: Builder, function: u32, of: types.Type, args: Ids, s
     let first = b.in_a_row(args)?
     b.next = before
     let out = want ?? b.temporary()
-    b.step(if calls.asks(function) is .Some(_) { .Inquire { function, first, len: args.len, out } } else { .Call { function, of, first, len: args.len, out, strict, order } })
+    b.step(if calls.asks(function) is .Some(_) { .Inquire { function, first, len: args.len, out, kept: UNUSED } } else { .Call { function, of, first, len: args.len, out, strict, order } })
     out
+}
+
+/// Asks for what's the same for every row, once.
+priv fn Builder.kept_answer(mut b: Builder, n: Node, out: u32, want: Option<u32>) -> u32 fails { Error } {
+    if n.kind is .Call { function, args, .. } {
+        let before = b.next
+        let first = b.in_a_row(args)?
+        b.next = before
+        b.p.kept += 1
+        b.step(.Inquire { function, first, len: args.len, out, kept: b.p.kept - 1 })
+    }
+    b.leaf(out, want)
 }
 
 /// An operator with every element of an array.

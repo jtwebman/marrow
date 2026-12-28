@@ -1,0 +1,241 @@
+/// What an index has for each row of its table. A primary key counts as one: the table itself is in its order.
+///
+/// An entry's key is what the index is sorted by, and then the key of the table's row, so that equal ones can stand
+/// beside each other. In a unique index only rows that may be equal have that, those with a null.
+namespace run
+
+struct Index {
+    name: str
+    is_unique: bool
+    nulls_distinct: bool
+    keys: Vec<Part>
+    include: Vec<u32>
+    /// It has only the rows for which this is true.
+    condition: Option<expr.Program>
+    /// `.None` for the primary key.
+    tree: Option<store.Tree>
+    /// Its rows: the key of the table's row, then how long that is if it's the end of the entry's key instead, and
+    /// INCLUDE's columns. A constraint's index only has the first, and always.
+    entry: row.Layout
+    is_rule: bool
+    /// The columns that an entry is made of.
+    uses: Vec<u32>
+}
+
+struct Part { of: types.Type, order: types.SortOrder, by: types.TextOrder, from: Part.From, shown: str }
+
+enum Part.From { Column(u32), Program(expr.Program) }
+
+fn Index.of_rule(t: catalog.Table, r: catalog.Rule) -> Index fails { expr.Error } {
+    let entry = (try row.Layout.new([row.Column { of: .Text, key: false }])).ok() ?? fail damaged(t)
+    let out = Index { name: r.name.clone(), is_unique: true, nulls_distinct: r.nulls_distinct, keys: [], include: [], condition: .None, tree: r.tree, entry, is_rule: true, uses: r.columns.clone() }
+    for c in r.columns { out.keys.push(column_part(t, c, types.ASC, t.columns[c].collation)?) }
+    out
+}
+
+/// It fails if making its programs takes more than `most` bytes.
+fn Index.of_index(t: catalog.Table, ix: catalog.Index, most: u64) -> Index fails { expr.Error } {
+    let left = most
+    let out = Index { name: ix.name.clone(), is_unique: ix.is_unique, nulls_distinct: ix.nulls_distinct, keys: [], include: ix.include.clone(), condition: .None, tree: .Some(ix.tree), entry: entry_layout(t, ix)?, is_rule: false, uses: ix.include.clone() }
+    for k in ix.keys {
+        match k.of {
+            .Column(c) => {
+                out.use(c)
+                out.keys.push(column_part(t, c, k.order, k.sorts_by(t.columns[c].of))?)
+            }
+            .Expr(w) => {
+                let x = t.key_work(w, left)?
+                left = left.saturating_sub(x.weight())
+                for c in x.alone.columns() { out.use(c) }
+                out.keys.push(Part { of: x.alone.of, order: k.order, by: order_by(t, x.alone.of, k.sorts_by(x.alone.of))?, from: .Program(x.program.clone()), shown: x.shown.clone() })
+            }
+        }
+    }
+    if t.condition_work(ix, left)? is .Some(x) {
+        for c in x.alone.columns() { out.use(c) }
+        out.condition = .Some(x.program.clone())
+    }
+    out
+}
+
+fn entry_layout(t: catalog.Table, ix: catalog.Index) -> row.Layout fails { expr.Error } {
+    let columns: Vec<row.Column> = [row.Column { of: .Text, key: false }, row.Column { of: .Int2, key: false }]
+    for c in ix.include { columns.push(row.Column { of: t.columns[c].of, key: false }) }
+    (try row.Layout.new(columns)).ok() ?? fail damaged(t)
+}
+
+/// What it takes beside its table's.
+fn Index.weight(ix: Index) -> u64 {
+    let sum = std.mem.size_of<Index>() + ix.name.len() + 4 * (ix.include.len() + ix.uses.len()) + (if ix.condition is .Some(p) { p.weight() } else { 0 })
+    for k in ix.keys { sum += std.mem.size_of<Part>() + k.shown.len() + k.by.weight() + (if k.from is .Program(p) { p.weight() } else { 0 }) }
+    sum
+}
+
+priv fn Index.use(mut ix: Index, column: u32) { if !ix.uses.contains(column) { ix.uses.push(column) } }
+
+priv fn column_part(t: catalog.Table, column: u32, order: types.SortOrder, by: types.Collation) -> Part fails { expr.Error } {
+    let c = t.columns[column]
+    Part { of: c.of, order, by: order_by(t, c.of, by)?, from: .Column(column), shown: sql.quoted(c.name) }
+}
+
+/// Finds the key of the table's row in an entry. False if there's none.
+fn push_row_key(entry: row.Layout, key: [u8], body: [u8], mut out: Vec<u8>) -> bool {
+    let .Ok(r) = try row.Row.open(entry, body) else { return false }
+    match try r.field(0) {
+        .Ok(.Here(bytes)) => {
+            out.push_bytes(bytes)
+            return true
+        }
+        .Ok(.Null) => ()
+        _ => return false
+    }
+    let .Ok(.Here(bytes)) = try r.field(1) else { return false }
+    let .Ok(.Int2(len)) = try types.Value.from_stored(.Int2, bytes) else { return false }
+    if len < 0 || len.to_u64() > key.len() { return false }
+    out.push_bytes(key[key.len() - len.to_u64()..])
+    true
+}
+
+/// What an index has for one row.
+struct Filed {
+    /// A partial index doesn't have every row.
+    is_in: bool
+    key: Vec<u8>
+    body: Vec<u8>
+    /// What it's sorted by.
+    values: Vec<types.Value>
+}
+
+/// Works out entries, one after another.
+struct Filing {
+    e: Filed
+    /// How far it has come: the condition, the keys and then INCLUDE.
+    next: u64
+    is_done: bool
+    has_null: bool
+    extra: Vec<types.Value>
+    condition: expr.Machine
+    keys: Vec<expr.Machine>
+}
+
+fn Filing.new(ix: Index) -> Filing {
+    let f = Filing { e: Filed { is_in: false, key: [], body: [], values: [] }, next: 0, is_done: true, has_null: false, extra: [], condition: expr.Machine.idle(), keys: [] }
+    if ix.condition is .Some(p) { f.condition = expr.Machine.new(p, []) }
+    for k in ix.keys { f.keys.push(if k.from is .Program(p) { expr.Machine.new(p, []) } else { expr.Machine.idle() }) }
+    f
+}
+
+fn filings(t: Target) -> Vec<Filing> {
+    let out: Vec<Filing> = []
+    for ix in t.indexes { out.push(Filing.new(ix)) }
+    out
+}
+
+/// Lets go of every big value. What's there of an entry doesn't count any more.
+fn Filing.shed(mut f: Filing) {
+    f.is_done = true
+    f.condition.restart()
+    for i in 0..f.keys.len() { f.keys[i].restart() }
+    f.e.values.clear()
+    f.extra.clear()
+}
+
+priv fn Filing.begin(mut f: Filing) {
+    if !f.is_done { return }
+    f.is_done = false
+    f.next = 0
+    f.has_null = false
+    f.e.is_in = true
+    f.e.key.clear()
+    f.e.body.clear()
+    f.e.values.clear()
+    f.extra.clear()
+}
+
+/// Works out the entry of the row that `c` has turned to. If it stops, do it again: it goes on from there.
+fn Filing.work(mut f: Filing, s: store.Store, v: store.View, shape: Shape, ix: Index, body: [u8], mut c: Current, row_key: [u8], x: With, mut p: Purse) fails { store.Stop, expr.Error } {
+    f.begin()
+    if f.next == 0 {
+        if ix.condition is .Some(q) {
+            c.work_out(s, v, shape, body, q, mut f.condition, x, mut p)?
+            f.e.is_in = f.condition.is_true(q)
+        }
+        f.next = 1
+    }
+    if !f.e.is_in {
+        f.is_done = true
+        return
+    }
+    while f.next <= ix.keys.len() {
+        let i = f.next - 1
+        match ix.keys[i].from {
+            .Column(column) => {
+                let value = c.value(s, v, shape, body, column, mut p)?
+                f.add_key(s, mut p, ix.keys[i], move value)?
+            }
+            .Program(q) => {
+                c.work_out(s, v, shape, body, q, mut f.keys[i], x, mut p)?
+                f.add_key(s, mut p, ix.keys[i], f.keys[i].value(q))?
+            }
+        }
+        f.next += 1
+    }
+    while f.next <= ix.keys.len() + ix.include.len() {
+        f.extra.push(c.value(s, v, shape, body, ix.include[f.next - 1 - ix.keys.len()], mut p)?)
+        f.next += 1
+    }
+    f.finish(s, shape, ix, row_key)?
+}
+
+/// The same for a row whose values are all there.
+fn Filing.work_on(mut f: Filing, s: store.Store, shape: Shape, ix: Index, values: [types.Value], row_key: [u8], x: With, mut p: Purse) fails { store.Stop, expr.Error } {
+    f.is_done = true
+    f.begin()
+    if ix.condition is .Some(q) {
+        p.work(s, mut f.condition, q, x, values, .None)?
+        f.e.is_in = f.condition.is_true(q)
+    }
+    if !f.e.is_in { return }
+    for i in 0..ix.keys.len() {
+        match ix.keys[i].from {
+            .Column(column) => {
+                let value = p.copy_of(s, values[column])?
+                f.add_key(s, mut p, ix.keys[i], move value)?
+            }
+            .Program(q) => {
+                p.work(s, mut f.keys[i], q, x, values, .None)?
+                f.add_key(s, mut p, ix.keys[i], f.keys[i].value(q))?
+            }
+        }
+    }
+    for column in ix.include { f.extra.push(p.copy_of(s, values[column])?) }
+    f.finish(s, shape, ix, row_key)?
+}
+
+priv fn Filing.add_key(mut f: Filing, s: store.Store, mut p: Purse, k: Part, move v: types.Value) fails { expr.Error } {
+    p.push_key(s, mut f.e.key, v, k.order, k.by)?
+    f.has_null = f.has_null || v.is_null()
+    f.e.values.push(v)
+}
+
+/// Rows with a null never clash, unless the index says so, because their own key makes them different.
+priv fn Filing.finish(mut f: Filing, s: store.Store, shape: Shape, ix: Index, row_key: [u8]) fails { expr.Error } {
+    let has_tail = !ix.is_unique || f.has_null && ix.nulls_distinct
+    if has_tail { f.e.key.push_bytes(row_key) }
+    check_key(s, ix.name, f.e.key)?
+    let sources: Vec<row.Source> = []
+    let len: types.Value = if has_tail { .Int2(row_key.len().to_i16()) } else { .Null }
+    let nothing: types.Value = .Null
+    sources.push(if ix.is_rule || !has_tail { .Keep(.Here(row_key)) } else { .Set(nothing) })
+    if !ix.is_rule {
+        sources.push(.Set(len))
+        for x in f.extra { sources.push(.Set(x)) }
+        let most = store.node.most_here(s.page_size(), f.e.key.len())
+        let plan = (try row.plan(ix.entry, sources, most)).ok() ?? fail damaged(shape.table)
+        if !plan.fits || plan.move_out.len() > 0 { fail too_long(ix.name, f.e.key.len() + plan.size, f.e.key.len() + most) }
+    }
+    if (try row.write(ix.entry, sources, .None, mut f.e.body)).is_err() { fail damaged(shape.table) }
+    f.is_done = true
+}
+
+fn too_long(name: str, size: u64, most: u64) -> expr.Error { refused("54000", "index row size $size exceeds maximum $most for index \"$name\"") }
