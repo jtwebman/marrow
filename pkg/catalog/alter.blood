@@ -35,8 +35,18 @@ struct Altering {
     numbering: Vec<(u32, sql.List<sql.SequenceOption>)>
     /// The first of the columns that are new.
     first_new: u64
+    /// All rows must be written again, in new trees.
+    remakes: bool
+    /// What the rows that are there get in some of the columns then.
+    fills: Vec<(u32, Fill)>
+    /// Defaults that are worked out once, and one that nobody has worked out yet. Nothing else counts then.
+    told: Told
+    wants: Option<expr.Program>
     notices: Vec<Notice>
 }
+
+/// What the defaults of new columns turned out to be, in the order they were asked for. Big ones aren't kept.
+struct Told { answers: Vec<Option<types.Value>>, used: u64 }
 
 /// What it comes to.
 struct Altered { a: Altering, made: Vec<Made> }
@@ -63,7 +73,7 @@ priv fn pass_of(ast: sql.Ast, a: sql.Action) -> Pass {
 }
 
 /// `owned` are the sequences that belong to the table.
-priv fn alter(ast: sql.Ast, actions: sql.List<sql.Action>, session: Session, table: Table, owned: Vec<Owned>, most: u64, mut facts: Facts) -> Altered fails { expr.Error } {
+priv fn alter(ast: sql.Ast, actions: sql.List<sql.Action>, session: Session, table: Table, owned: Vec<Owned>, answers: Vec<Option<types.Value>>, most: u64, mut facts: Facts) -> Altered fails { expr.Error } {
     let session = session.clone()
     session.env.most = most
     let d = nothing_defined(ast, session, table.schema, table.name, false)
@@ -74,7 +84,7 @@ priv fn alter(ast: sql.Ast, actions: sql.List<sql.Action>, session: Session, tab
         if !c.is_dropped { d.places.insert(c.name.clone(), i) }
     }
     for r in table.rules { let _ = d.names.insert(r.name.clone()) }
-    let a = Altering { table: table.clone(), owned: owned.clone(), foreign: [], drops: [], sequences: [], gone: [], columns: [], untold: [], numbering: [], first_new: table.columns.len(), notices: [] }
+    let a = Altering { table: table.clone(), owned: owned.clone(), foreign: [], drops: [], sequences: [], gone: [], columns: [], untold: [], numbering: [], first_new: table.columns.len(), remakes: false, fills: [], told: Told { answers: answers.clone(), used: 0 }, wants: .None, notices: [] }
     let passes: [Pass] = PASSES
     for pass in passes {
         for i in 0..actions.len {
@@ -82,7 +92,7 @@ priv fn alter(ast: sql.Ast, actions: sql.List<sql.Action>, session: Session, tab
             if pass_of(ast, action) != pass { continue }
             a.apply(mut d, action, mut facts)?
             // It'll be refused, and what comes after would only find that something is missing.
-            if a.drops.len() > 0 && !a.drops[a.drops.len() - 1].cascade && !a.drops[a.drops.len() - 1].dependents.is_empty() { return Altered { a, made: [] } }
+            if a.wants.is_some() || a.drops.len() > 0 && !a.drops[a.drops.len() - 1].cascade && !a.drops[a.drops.len() - 1].dependents.is_empty() { return Altered { a, made: [] } }
         }
         match pass {
             .Check => {
@@ -236,15 +246,49 @@ fn Altering.add_column(mut a: Altering, mut d: Defining, c: sql.Column, if_not_e
     d.check_keys()?
     keys.append_move(std.mem.take(mut d.keys))
     d.keys = keys
+    a.check_one_primary(d, d.ast.position(c.at))?
     let i = d.columns.len() - 1
+    let counts = !d.numbered.is_empty()
     d.make_sequences(mut facts)?
     d.numbered.clear()
     d.add_default(i)?
     // The constraint gives it, once that has a name.
     d.columns[i].not_null = false
-    let x = d.columns[i]
-    if x.default.is_some() || x.identity.is_some() || x.generated.is_some() { fail unsupported("ADD COLUMN with a default", d.ast.position(c.at)) }
+    if counts || d.columns[i].generated.is_some() {
+        a.remakes = true
+        if counts { a.fills.push((i.to_u32(), if d.columns[i].default is .Some(w) { .Default(w.view().to_owned()) } else { .Number })) }
+    } else if d.columns[i].default is .Some(w) {
+        a.fills.push((i.to_u32(), .Default(w.view().to_owned())))
+        a.fill_once(mut d, i, w.view().to_owned())?
+    }
 }
+
+/// A missing value that's longer is written to every row instead, because each plan would have to carry it.
+pub const MOST_MISSING: u64 = 2048
+
+/// Finds what older rows have in a new column, if its default gives them all the same.
+priv fn Altering.fill_once(mut a: Altering, mut d: Defining, i: u64, w: Written) fails { expr.Error } {
+    let env = w.env(d.session.env.collation)?
+    env.most = d.session.env.most
+    let checked = d.columns[i].default_in(w, env, false)?
+    if checked.tree.is_volatile() {
+        a.remakes = true
+        return
+    }
+    let program = (move checked).program()?
+    let answer: Option<types.Value> = program.constant()
+    if answer.is_none() {
+        if a.told.used == a.told.answers.len() {
+            a.wants = .Some(move program)
+            return
+        }
+        answer = a.told.answers[a.told.used].clone()
+        a.told.used += 1
+    }
+    if answer is .Some(v) && fits_in_plans(v) { d.columns[i].missing = if v.is_null() { .None } else { .Some(v) } } else { a.remakes = true }
+}
+
+priv fn fits_in_plans(v: types.Value) -> bool { v.weight() <= MOST_MISSING && as_stored(v).len() <= MOST_MISSING }
 
 fn Defining.forget_default(mut d: Defining, i: u64) {
     d.columns[i].default = .None
@@ -402,10 +446,14 @@ fn Altering.add_constraint(mut a: Altering, mut d: Defining, r: sql.Constraint, 
     d.check_keys()?
     keys.append_move(std.mem.take(mut d.keys))
     d.keys = keys
+    a.check_one_primary(d, d.ast.position(r.at))?
+}
+
+priv fn Altering.check_one_primary(a: Altering, d: Defining, at: u32) fails { expr.Error } {
     let primary: u64 = 0
     for k in d.keys { if k.primary { primary += 1 } }
     for x in a.table.rules { if x.kind is .PrimaryKey { primary += 1 } }
-    if primary > 1 { fail refused_at("42P16", "multiple primary keys for table \"${d.table}\" are not allowed", d.ast.position(r.at)) }
+    if primary > 1 { fail refused_at("42P16", "multiple primary keys for table \"${d.table}\" are not allowed", at) }
 }
 
 /// Makes a unique index the index of a constraint. It keeps its tree, because the keys there are the same.
