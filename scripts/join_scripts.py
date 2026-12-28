@@ -48,6 +48,12 @@ class Made:
             parts.append("primary key (%s)" % ", ".join(self.key))
         self.create = "create table %s (%s)" % (name, ", ".join(parts))
 
+    def index(self, r):
+        names = r.sample([n for n, _ in self.columns], min(r.choice([1, 1, 1, 2]), len(self.columns)))
+        n, t = r.choice(self.columns)
+        part = r.choice(["", "", "", " where %s is not null" % n, " where %s >= %s" % (n, r.choice(TYPES[t][:2]))])
+        return "create index on %s (%s)%s" % (self.name, ", ".join(x + r.choice(["", "", " desc", " nulls first"]) for x in names), part)
+
     def rows(self, r):
         """Rows one at a time, so that a bad one doesn't lose the others."""
         many = r.choice([0, 1, 3, 6, 10])
@@ -376,6 +382,8 @@ def script(r):
     out = [t.create for t in tables]
     for t in tables:
         out += t.rows(r)
+    if r.random() < 0.6:
+        out += [t.index(r) for t in tables for _ in range(r.randint(0, 2))]
     for _ in range(r.randint(6, 14)):
         k = r.random()
         if k < 0.2:
@@ -399,6 +407,17 @@ TABLES = [
 ]
 
 CHOSEN = [
+    # rows looked up in indexes
+    TABLES + [
+        "create index on t (b, a desc)", "create index on u (d)", "create index on v (d) where f <> 'two'", "create index on v (lower(f))", "create index on t (c desc)", "create index on u ((d / 10))",
+        "select * from u join t on t.b = u.d where u.a = 2 order by t.a", "select * from u left join t on t.b = u.d order by u.a, t.a desc limit 4", "select * from u left join t on t.b = u.d where u.a = 2 order by t.a desc limit 1", "select * from t left join u on u.a = t.a order by t.b, t.a desc limit 3", "select * from t join u on u.a = t.a order by t.c desc limit 2",
+        "select * from u join v on v.d = u.a and v.f <> 'two'", "select * from t join v on lower(v.f) = t.c", "select * from t left join v on lower(v.f) = t.c order by t.a", "select * from t join u on u.d / 10 = t.a order by t.a, u.a", "select * from u join t on t.b between u.d - 10 and u.d order by u.a, t.a", "select * from v left join u on u.d = v.b left join t on t.b = u.d order by v.d, u.a, t.a",
+        "update t set b = t.b + 10 from u where u.d = t.b and u.a = 2 returning t.a, t.b", "update t set b = u.d from u where u.a = t.a", "select * from t order by b, a", "update u set d = u.d + 10 from t where t.b = u.d and t.a = 2", "select * from u order by d, a", "delete from t using u where t.b = u.d and u.a = 3 returning *", "select count(*) from t join u on t.b = u.d", "select * from t order by a",
+    ],
+    ["create table t (a int primary key, b float8, c date, d timestamp, e name)", "create table u (a int primary key, b real, c timestamp, d date, e text)", "create index on t (b)", "create index on t (c)", "create index on t (d)", "create index on t (e)", "create index on u (b)", "create index on u (c)", "create index on u (d)", "create index on u (e)",
+        "insert into t values (1, 0.1, '2020-01-01', '2020-01-01 00:00', 'x'), (2, 0.1::real, '2020-01-02', '2020-01-02 10:00', 'y'), (3, 'nan', 'infinity', '-infinity', ''), (4, null, null, null, null), (5, -0.0, '2020-01-03', '2020-01-03', 'x')",
+        "insert into u values (1, 0.1, '2020-01-01 00:00', '2020-01-01', 'x'), (2, 0, '2020-01-02 10:00', '2020-01-02', 'z'), (3, 'nan', 'infinity', '-infinity', ''), (4, null, null, null, null), (5, 1e30, '2020-01-03', '2020-01-03', 'x')",
+        *["select t.a, u.a from %s order by 1, 2" % x for k in "bcde" for x in ("t left join u on u.%s = t.%s and t.a < 9" % (k, k), "u left join t on t.%s = u.%s and u.a < 9" % (k, k), "t join u on t.%s = u.%s where t.a = 2" % (k, k), "u join t on t.%s < u.%s where u.a = 5" % (k, k), "t join u on t.%s <= u.%s where t.a = 2" % (k, k))]],
     TABLES + [
         "select * from t, u where t.a = u.a", "select * from t cross join u", "select * from t inner join u on true", "select * from t left join u on t.a = u.a and u.d = 10",
         "select * from t left join u on t.a = u.a where u.d = 10", "select * from t left join u on t.a = u.a where u.a is null", "select * from t right join u on t.b = u.d", "select * from t full join u on t.b = u.d and t.a = u.a",

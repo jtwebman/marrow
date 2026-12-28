@@ -119,6 +119,15 @@ A **write** that fails because the disk is full stops nothing for good. In the d
 - **The oldest snapshot:** each loop keeps a list of its own snapshots, and takes the flushed position while holding that list's lock. The cleaner reads the flushed position first and the lists after, so it can't miss one.
 - **Time limit:** a snapshot can be cut off when its time is up, and what only it needed then goes. A reader checks after every step whether its snapshot still counts, and throws away what it read if not. A write checks too, with the row locked: a conflict it should find may be forgotten by then.
 
+### Indexes and old snapshots
+
+Rows change in place, so an index can't point at one version of a row. It doesn't have to: **an index is a tree with versions of its own, read with the same snapshot as its table.**
+
+- **An entry is a row** in the index's tree. It has the indexed values, and the key of the table's row. Changing an indexed value deletes one entry and inserts another, in the transaction that changes the row. The old entry stays as a deleted row's marker for as long as some snapshot can see it, like any other deleted row, and goes the same way.
+- **R38. Whoever finds an entry must read its row with the same snapshot and transaction.** Every change brings the index in step before the statement ends, so at each commit the index equals its table. What a snapshot shows is the state after some commits, so an entry it shows leads to a row it shows, with the values the entry has. An old snapshot sees the old entry, and through history the old row. If there's no row, the file is damaged (`XX001`).
+- **R39. A new index is used only by snapshots that are newer than it.** The table is held from before the first row is read until the commit, so at that commit the index equals the table. An older snapshot doesn't find the index in the catalog. The one exception is a repeatable read transaction that makes an index itself: its snapshot is older than the entries, so it keeps the index up to date but doesn't read by it.
+- **The condition still runs for each row.** The index only says where to look, so it may leave too much to read, never too little.
+
 ### What a change does
 
 Under the leaf's lock: check who changed the row last, work out where the next old version will go, build the new row pointing there, and put it in the leaf. If it doesn't fit, nothing has changed, and the leaf is split first. Then the old version goes to history, and last the log record, which holds the new row, the transaction and that place.
@@ -133,8 +142,9 @@ Under the leaf's lock: check who changed the row last, work out where the next o
 An update that changes a row's primary key deletes it under the old key and inserts it under the new one. Whoever waited for the row, or still sees the old version, must be able to follow it, as Postgres does.
 
 - **R41. The marker of a moved row holds the key it went to** (`Write.Move`). It's an ordinary part of the row, so the log, replay, history, undo and backups carry it like any other, and it goes when the marker goes. An ordinary delete leaves no key.
-- **R42. The insert under the new key is the transaction's very next change after the move.** So its history record names the marker's as the change before it. That tells it from other rows that came through the same key, also in the same transaction. Long values are therefore stored before the row leaves its old key.
+- **R42. The insert under the new key is the transaction's very next change after the move.** So its history record names the marker's as the change before it. That tells it from other rows that came through the same key, also in the same transaction. Long values are therefore stored before the row leaves its old key, and its indexes are brought in step after it has arrived.
 - **Following a row** (`Store.trace`, `pkg/store/trail.blood`) takes two snapshots: one that shows the row under the key we know, and a new one. It goes back through the key's versions from the newest one, passing over whatever the new snapshot doesn't show, until it meets the version we know. The last thing it saw before that is what happened first: nothing or a change (the row is still here), a delete, or a move. After a move it goes on under the new key in the same way, down to the version that this move brought. Another row that has taken the old key is therefore never mistaken for ours.
+- **Only tables have such markers.** An entry of an index is deleted and inserted without a trace, so whoever found a row through an index follows it in the table, and never looks for its new entry.
 - **Nothing it needs can be gone,** because the first snapshot is still held (R13), and everything it reads is newer than that. It keeps its place when it has to stop.
 - **It costs one look into history for each change since the first snapshot,** and only for rows that someone changed under us. A row that went back and forth between two keys many times in between makes it read the same versions again for every move.
 

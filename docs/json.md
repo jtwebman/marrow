@@ -12,7 +12,7 @@ Finding one field must not need the rest of the document: a long value is spread
 
 A key for sorting holds the whole document in the order of Postgres: an empty array first, then `null`, text, numbers, `false`, `true`, arrays and objects by their size, then what's in them. Numbers that are equal but look different, such as 1 and 1.0, have the same key, and how they look is kept behind it.
 
-Not there yet: `json_agg` and its kin, functions that give rows (`jsonb_each`, `jsonb_array_elements`), `UPDATE .. SET doc['a'] = ..`, `jsonpath`, the syntax of the SQL standard (`JSON_VALUE`, `IS JSON`, `JSON_OBJECT('a': 1)`), an index for `@>`, and reading only a part of a long value.
+Not there yet: `json_agg` and its kin, `UPDATE .. SET doc['a'] = ..`, `jsonpath`, the syntax of the SQL standard (`JSON_VALUE`, `IS JSON`, `JSON_OBJECT('a': 1)`), an index for `@>`, and reading only a part of a long value.
 
 ## The layout
 

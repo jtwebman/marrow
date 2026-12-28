@@ -24,6 +24,9 @@ pub enum Part {
     Generated
     /// COPY .. WHERE
     CopyWhere
+    /// What an index is on, and its own WHERE.
+    IndexKey
+    IndexWhere
     /// An aggregate's own FILTER.
     Filter
 }
@@ -45,6 +48,8 @@ priv fn no_aggregates(p: Part) -> str {
         .Default => "aggregate functions are not allowed in DEFAULT expressions"
         .Generated => "aggregate functions are not allowed in column generation expressions"
         .CopyWhere => "aggregate functions are not allowed in COPY FROM WHERE conditions"
+        .IndexKey => "aggregate functions are not allowed in index expressions"
+        .IndexWhere => "aggregate functions are not allowed in index predicates"
         .Filter => "aggregate functions are not allowed in FILTER"
     }
 }
@@ -488,7 +493,7 @@ priv fn Binder.param(mut b: Binder, number: i32, at: u32) -> u32 fails { Error }
     while b.params.types.len() <= i { b.params.types.push(.None) }
     let id = put(mut b.now.all, Node { kind: .Param(i), of: b.params.types[i], start: at })
     b.now.uses.push(id)
-    id
+    if b.params.types[i] is .Some(of) && (of.element() ?? of).is_named() { b.named(id, of, at) } else { id }
 }
 
 priv fn Binder.column_ref(mut b: Binder, names: sql.Names, star: bool, at: u32) -> u32 fails { Error } {
@@ -847,7 +852,12 @@ fn Binder.coerce(mut b: Binder, id: u32, to: types.Type, typmod: i32, context: t
         return .Some(if under == arg { id } else { b.recollate(under, collation) })
     }
     let .Some(from) = n.of else {
-        let typed = if n.kind is .Param { number } { b.type_param(id, number, to, at)? } else { b.type_literal(id, to, typmod)? }
+        let is_named = (to.element() ?? to).is_named()
+        let typed = if n.kind is .Param { number } { b.type_param(id, number, to, at)? } else {
+            let plain: types.Type = if is_named { if to is .Array(_) { types.Type.Text.array() ?? .Text } else { .Text } } else { to }
+            b.type_literal(id, plain, typmod)?
+        }
+        if is_named { return .Some(b.named(typed, to, at)) }
         return .Some(if typmod == types.NO_TYPMOD { typed } else { b.add_cast(typed, to, typmod, explicit, at) })
     }
     // A written cast to `varchar` takes the length off a `varchar(5)`.
@@ -858,7 +868,15 @@ fn Binder.coerce(mut b: Binder, id: u32, to: types.Type, typmod: i32, context: t
     .Some(b.add_cast(id, to, typmod, explicit, at))
 }
 
+/// Only the database knows which name goes with which number, so such a cast asks it. A parameter comes as either.
+priv fn Binder.named(mut b: Binder, arg: u32, to: types.Type, at: u32) -> u32 {
+    let .Some(function) = calls.named("::${(to.element() ?? to).short_name()}") else { return arg }
+    let args = put_ids(mut b.now.all, [arg])
+    put(mut b.now.all, Node { kind: .Call { function, args, strict: true, fixed: false }, of: .Some(to), start: leftmost(at, b.at(arg)) })
+}
+
 fn Binder.add_cast(mut b: Binder, arg: u32, to: types.Type, typmod: i32, explicit: bool, at: u32) -> u32 {
+    if (to.element() ?? to).is_named() && b.node(arg).of != .Some(to) { return b.named(arg, to, at) }
     put(mut b.now.all, Node { kind: .Cast { arg, explicit }, of: .Some(to), typmod, start: leftmost(at, b.at(arg)) })
 }
 
@@ -1109,6 +1127,15 @@ pub fn type_named(ast: sql.Ast, id: sql.Id<sql.TypeName>, env: types.Env) -> Typ
     try { read_type(ast, t, env)? } catch { e => fail Error { position: ast.position(t.at), ..e.clone() } }
 }
 
+/// The type that a text names, as in `'varchar(10)'::regtype`.
+pub fn type_from_text(name: str, env: types.Env) -> types.Type fails { Error } {
+    let (ast, id) = try { sql.parse_type(name)? } catch { e => fail Error { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), context: "invalid type name \"$name\"" } }
+    let t = ast.type_name(id)
+    if t.set_of { fail broken("42601", "invalid type name \"$name\"", 0) }
+    let found = try { type_named(ast, id, env)? } catch { e => fail Error { position: 0, ..e.clone() } }
+    found.of
+}
+
 /// Its errors have no position yet.
 priv fn read_type(ast: sql.Ast, t: sql.TypeName, env: types.Env) -> TypeOf fails { Error } {
     let known: Option<types.Type> = match t.base {
@@ -1334,8 +1361,8 @@ priv fn Binder.about_sequence(mut b: Binder, name: str, args: [u32], is_named: b
     if !is_named {
         let of = b.node(args[0]).of
         if of is .Some(.Int2 | .Int4 | .Int8) { fail b.cannot("a sequence's number as an argument", b.at(args[0])) }
-        if of is .Some(t) && !(t is .Text | .Varchar | .Bpchar) { return .None }
-        ready[0] = if of is .None { b.argument(args[0], code_of(.Some(.Text)))? } else { b.to_text(args[0]) }
+        if of is .Some(t) && !(t is .Text | .Varchar | .Bpchar | .Regclass) { return .None }
+        ready[0] = if of is .None { b.argument(args[0], code_of(.Some(.Text)))? } else if of is .Some(.Regclass) { args[0] } else { b.to_text(args[0]) }
     }
     for i in 1..args.len() {
         let wanted: types.Type = if i == 1 { .Int8 } else { .Bool }
@@ -1377,6 +1404,10 @@ fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], shown: str, at: u32) 
     let .Some(of) = type_of(s.result) else { fail b.cannot(missing, at) }
     let start = if ready.is_empty() { at } else { leftmost(at, b.at(ready[0])) }
     if s.source == "now" { return b.add(.Now, of, at) }
+    if s.source == "pg_typeof" {
+        let (id, name): (u32, str) = if b.node(ready[0]).of is .Some(t) { (t.oid(), t.name()) } else { (types.UNKNOWN, "unknown") }
+        return put_const(mut b.now.all, types.Value.named(.Regtype, id, name), .Some(.Regtype), at)
+    }
     if b.about_session(s.source, ready, of, at)? is .Some(id) { return id }
     if s.source == "like_escape" { return b.add(.Escape { pattern: ready[0], escape: ready[1] }, of, start) }
     if s.source == "cast" { return b.add_cast(ready[0], of, types.NO_TYPMOD, true, at) }
