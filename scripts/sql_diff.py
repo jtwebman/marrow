@@ -639,8 +639,8 @@ def goes_by_order(statement, a, b):
 
 
 def reads_several(statement):
-    """Whether it joins tables, which each may do in another order."""
-    return bool(re.search(r"\bjoin\b|\b(from|using) [^()]*,", statement))
+    """Whether it joins tables, which each may do in another order, or has a WITH, whose columns are worked out if anybody reads one."""
+    return bool(re.search(r"\bjoin\b|\b(from|using) [^()]*,|\bwith (recursive )?\w+ .*\bas ", statement))
 
 
 def allowed(statement, a, b):

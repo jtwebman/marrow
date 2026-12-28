@@ -83,7 +83,7 @@ def same_types(r, tables, types, depth):
     item, parts = sources(r, tables, 1, [], depth + 1)
     outputs = []
     for t in types:
-        fits = [c for c in (column(r, item) for _ in range(12)) if c[1] == t or kin(c[1], t) and r.random() < 0.3]
+        fits = [c for c in (column(r, item) for _ in range(12)) if c[1] == t or kin(c[1], t) and (t in LOOK_ALIKE or c[1] not in LOOK_ALIKE) and r.random() < 0.3]
         outputs.append(fits[0][0] if fits else r.choice(TYPES[t]) if r.random() < 0.5 else "null")
     if r.random() < 0.01:
         outputs.append("1")
