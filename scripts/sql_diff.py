@@ -996,8 +996,10 @@ def allowed(statement, a, b, before, script):
         return "queries don't wait for TRUNCATE"
     if a == "waits" and b.startswith("err\t40P01") and re.search(r"\bfor share\b", script) and who_waits(before, script):
         return "a deadlock with one of several that share a row is told at once"
+    if a.startswith("err") and re.match(r"err\t0A000\tFOR [A-Z ]+ (is not allowed with|cannot be applied to) ", b):
+        return "another mistake than that it can't lock"
     # heap_lock_updated_tuple goes on to the row's newer versions and waits there, whatever the clause says.
-    if a == "waits" and re.search(r"\bfor key share( of [a-z, ]+)? (nowait|skip locked)", statement) and re.search(r"(?m)^(@\d )?update ", script) and re.search(r"\bfor update\b", script):
+    if a == "waits" and re.search(r"\bfor key share( of [a-z, ]+)? (nowait|skip locked)", statement) and re.search(r"(?m)^(@\d )?update ", script) and re.search(r"\bfor update\b|\bdelete from ", script):
         return "stock waits for a row that was changed and then locked, even with NOWAIT and SKIP LOCKED"
     if a.startswith("err") and b.startswith("err") and a.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
         return "a mistake that stock doesn't say the place of"

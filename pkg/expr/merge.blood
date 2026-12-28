@@ -7,14 +7,59 @@ fn Checked.is_plain(q: Checked) -> bool {
     q.lists.is_none() && q.set.is_none() && q.rows.is_none() && q.sets.is_empty() && q.groups.is_none() && q.having.is_none() && !q.is_total && q.sort.is_empty() && q.shared == 0 && q.limit.is_none() && q.offset.is_none()
 }
 
+/// Whether it can be part of the query around it, which hasn't been asked to leave it alone.
+fn Inner.is_simple(x: Inner, s: sql.Select) -> bool {
+    if s.locks.len > 0 || s.with.len > 0 || !x.query.is_plain() { return false }
+    // An output that counts would be worked out for every use.
+    for v in x.query.targets.values { if x.tree.value_inquires(v.node) { return false } }
+    true
+}
+
+/// More nodes than that aren't copied for one query: an output that's used twice in each of many queries, one in the
+/// other, would double every time.
+priv const MOST_COPIED: u64 = 100_000
+
 /// Whether the query that makes this table can be merged into the one that reads it.
 pub fn Tree.can_merge(t: Tree, table: u32) -> bool {
     let .Query { at } = t.origins[table] else { return false }
     let x = t.inner[at]
     if !(x.query.froms is .Some(f) && f.may_merge) { return false }
-    // An output that counts would be worked out for every use.
-    for v in x.query.targets.values { if x.tree.value_inquires(v.node) { return false } }
-    true
+    let (inside, around) = (sizes_of(x.tree.all), sizes_of(t.all))
+    let copied: u64 = 0
+    for n in t.all.nodes { if n.kind is .Column { place, .. } && place.table == table { copied = copied.saturating_add(inside[x.query.targets.values[place.column].node].nodes) } }
+    // Whoever walks an expression calls itself for every level, and no statement may have more of them.
+    copied <= MOST_COPIED && deepest(inside) + deepest(around) <= sql.MAX_DEPTH
+}
+
+/// How many levels an expression has, and how many nodes.
+@derive(Copy)
+priv struct Size { levels: u32, nodes: u64 }
+
+priv fn sizes_of(t: Nodes) -> Vec<Size> {
+    let known: Vec<Size> = Vec.filled(t.nodes.len(), Size { levels: 0, nodes: 0 })
+    for i in 0..t.nodes.len() { let _ = size_of_node(t, i.to_u32(), mut known) }
+    known
+}
+
+priv fn size_of_node(t: Nodes, id: u32, mut known: Vec<Size>) -> Size {
+    if known[id].levels > 0 { return known[id] }
+    let all = arguments(t, t.nodes[id].kind)
+    if t.nodes[id].kind is .Let { value, .. } { all.push(value) }
+    let out = Size { levels: 0, nodes: 1 }
+    for a in all {
+        let x = size_of_node(t, a, mut known)
+        out.levels = std.num.max(out.levels, x.levels)
+        out.nodes = out.nodes.saturating_add(x.nodes)
+    }
+    out.levels += 1
+    known[id] = out
+    out
+}
+
+priv fn deepest(all: [Size]) -> u32 {
+    let most: u32 = 0
+    for x in all { most = std.num.max(most, x.levels) }
+    most
 }
 
 /// Where the parts of the other tree go.
@@ -41,13 +86,13 @@ pub fn Tree.merge(mut t: Tree, table: u32, mut c: Checked) fails { Error } {
     t.spend(t.inner[at].tree.all.nodes.len() * std.mem.size_of<Node>())?
     let given: Vec<u32> = []
     for x in t.inner[at].tree.outers { given.push(x.arg) }
-    let m = Move { from: t.inner[at].clone(), inner: t.inner.len().to_u32(), tables: t.origins.len().to_u32(), orders: t.orders.made.len().to_u32(), given, slots: [] }
+    let nobody = Inner { query: Checked.new(Targets.new()), tree: Tree.of(new_nodes(t.all.collations[0])), columns: [] }
+    let m = Move { from: std.mem.replace(mut t.inner[at], nobody), inner: t.inner.len().to_u32(), tables: t.origins.len().to_u32(), orders: t.orders.made.len().to_u32(), given, slots: [] }
     t.note_who_depends(table, m.tables)
     for o in m.from.tree.orders.made { t.orders.made.push(o.clone()) }
     for n in m.from.tree.not_null { t.not_null.push(n.clone()) }
     for o in m.from.tree.origins { t.origins.push(if o is .Query { at: i } { .Query { at: m.inner + i } } else { o }) }
-    for i in 0..m.from.tree.inner.len() {
-        let x = m.from.tree.inner[i].clone()
+    for x in move std.mem.take(mut m.from.tree.inner) {
         for k in 0..x.tree.outers.len() {
             x.tree.outers[k].arg = t.carry(mut m, x.tree.outers[k].arg, false)?
             if x.tree.outers[k].beside is .Some(b) { x.tree.outers[k].beside = .Some(m.tables + b) }

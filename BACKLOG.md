@@ -580,7 +580,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3e Fast subqueries
 - status: todo
 - deps: S6-3
-- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. Then `(a, b) IN (..)` and aggregates of the query around.
+- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`, also into those that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). `Tree.merge` (`pkg/expr/merge.blood`) makes one query of two, so far only for `FOR UPDATE`. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. Then `(a, b) IN (..)` and aggregates of the query around.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows

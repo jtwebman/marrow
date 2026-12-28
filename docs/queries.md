@@ -89,9 +89,10 @@ UPDATE jobs SET state = 'taken' WHERE id =
 - **`FOR KEY SHARE` only needs the row's unique keys to stay.** It goes on beside someone's change of other columns and gives the row as it was, under repeatable read too. If a unique key was changed or the row deleted, it waits, and then gives the row as it is now (or `40001`).
 - **`FOR UPDATE` keeps out rows that would refer to this one,** by whichever unique key. The others don't.
 - **`OF` names tables** as `FROM` calls them. Without it, all tables there are held, also those in its joins. Not those of a query in `WITH`, whose own `FOR UPDATE` counts.
+- **It reaches into queries in `FROM`,** and into those in theirs. A plain one, with only a `WHERE`, is merged into the query around it first (`Tree.merge`, `pkg/expr/merge.blood`), so `SELECT * FROM (SELECT .. WHERE ..) x LIMIT 1 FOR UPDATE` holds one row. One with an `ORDER BY`, a `LIMIT`, a `WITH` or a `FOR UPDATE` of its own, or with something like `random()` among its outputs, holds every row that it gives. With `DISTINCT`, `GROUP BY`, `UNION`, sums or functions that give rows it's refused (`0A000`), as in Postgres. Merging is done only for this: other queries in `FROM` run as they're written.
 - **A row that the same statement has changed is left out**, as in Postgres.
 - **Portals:** whoever fetches a few rows at a time holds only those. An `INSERT`, `UPDATE` or `DELETE` in between doesn't make the rest be read, unlike with other queries, because that would hold it too. The query tells later changes from what it saw by the transaction's steps. A statement that changes tables does make it read the rest.
-- **It holds its tables together with others,** as a change does, so nobody drops or alters them meanwhile. In a read-only transaction it's refused (`25006`).
+- **It holds its tables as `ROW SHARE`,** so nobody drops or alters them meanwhile. In a read-only transaction it's refused (`25006`).
 - **Memory:** each row takes 160 bytes until the transaction ends. With `FOR KEY SHARE` it's as much again for every other unique key of the table, and with `FOR UPDATE` for every one that a foreign key refers to. If there's no room it's `53200` (R55 in `storage.md`).
 
 ## `LOCK TABLE`
@@ -267,7 +268,8 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `ON CONFLICT (a) WHERE b` with a `b` that isn't a boolean, or a table with the alias `excluded` | Works | `42804` and `42712` |
 | `DISTINCT ON (2)` where output 2 is there twice, and `ORDER BY` names it by what it is | `42P10`, because it takes the first of them for `ORDER BY` | Works |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
-| `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` | Waits all the same | Fails or skips it |
+| `SELECT .. FROM (SELECT .. FOR UPDATE) x WHERE ..`, or a query in `FROM` with an `ORDER BY` or `WITH`: which rows are held | Those that meet the outer `WHERE` too, if there's no `LIMIT` inside | All that the inner query gives |
+| `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` or deleted it | Waits all the same | Fails or skips it |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |
 | A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | Skips the row, if it uses the index | The same, but it may choose another index |
@@ -316,7 +318,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `FOR UPDATE` on system tables, and `FOR UPDATE` that reaches into a query in `FROM` that reads tables: put it in that query, or name the other tables with `OF`.
+- `FOR UPDATE` on system tables.
 - `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`.
 - In `ALTER TABLE`: adding or dropping a primary key, `ADD COLUMN` with a default, `serial`, identity or `GENERATED`, `ALTER COLUMN .. TYPE`, and `SET EXPRESSION`. `docs/altering.md` tells how the rest works.
 - Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` with a statement in it that changes rows, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
