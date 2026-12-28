@@ -903,6 +903,8 @@ def allowed(statement, a, b, before, script):
             return "a query whose answer is looked up in an index is asked first"
     if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith(("ok", "err\t2202E")):
         return "arrays of two kinds of text"
+    if a.startswith("err\t2201B") and a.split("\t")[2].endswith("too complex") and b.startswith("ok"):
+        return "a pattern that's too big for stock"
     if a.startswith("err\t2202E") and b.startswith("err\t2202E"):
         return "the first of two mistakes in subscripts"
     if statement.startswith("update") and a.startswith("ok") and b.startswith("err\t2202E\tupper bound"):
