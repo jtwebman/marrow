@@ -33,7 +33,8 @@ QUESTIONS = [
     "select c.relname, (select count(*) from pg_attribute a where a.attrelid = c.oid and a.attnum > 0) from pg_class c where c.relkind = 'r' and c.relnamespace = 'public'::regnamespace order by 1", "select c.relname, x.attname from pg_class c, lateral (select a.attname from pg_attribute a where a.attrelid = c.oid and a.attnum > 0 order by a.attnum desc limit 1) x where c.relkind = 'r' and c.relnamespace = 'public'::regnamespace order by 1",
     "select exists (select from pg_class where relname = 'plain' and relkind = 'r')", "with k as (select oid, relname from pg_class where relnamespace = 'app'::regnamespace) select relname, conname from k left join pg_constraint on conrelid = k.oid order by 1, 2",
 ]
-CHANGES = ["delete from pg_class", "insert into pg_namespace (nspname) values ('x')", "update pg_attribute set attname = 'x'", "drop table pg_class", "create index on pg_class (relname)", "truncate pg_class", "select nope from pg_class", "select * from pg_catalog.nope", "select relname from public.pg_class"]
+# Not deletes and such: stock lets its superuser do that, and is broken afterwards.
+CHANGES = ["drop table pg_class", "create index on pg_class (relname)", "truncate pg_class", "select nope from pg_class", "select * from pg_catalog.nope", "select relname from public.pg_class"]
 LOOK = f"select relname, relkind from pg_class where {OWN} order by 1, 2"
 
 CHOSEN = [
