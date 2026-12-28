@@ -64,6 +64,7 @@ priv fn Desk.read_page<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, page: 
 
 /// Answers requests that all ended the same way.
 priv fn Desk.done<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, all: [Ticket], error: Option<store.Error>) {
+    if error is .Some(e) && e.is_disk_full() { d.met_full.store(1, .Release) }
     for t in all { if error is .Some(e) { d.answer(b, t, .Not { why: .Failed { error: e.clone() } }) } else { d.answer(b, t, .Go) } }
     d.stop_if_broken(s, b)
 }
@@ -103,7 +104,7 @@ pub fn Desk.flush_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut f:
 priv fn Desk.is_checkpoint_due(d: Desk, s: store.Store) -> bool { s.log_end() > d.next_checkpoint.load(.Acquire) }
 
 /// Writes changed pages, and makes checkpoints. Only one thread may do this.
-pub struct Writer { priv pages: store.PageWriter, priv due: Vec<Wanted> }
+pub struct Writer { pub pages: store.PageWriter, priv due: Vec<Wanted> }
 
 pub fn Writer.new(d: Desk, move pages: store.PageWriter) -> Writer {
     d.next_checkpoint.store(pages.header().replay_from + d.most_log, .Release)
@@ -126,9 +127,16 @@ pub fn Desk.write_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w:
             d.written(s, b, w, due, got.err())
         }
     }
-    if s.is_short() && !s.wal.is_stopped() && (try s.grow_ahead(mut w.pages)) is .Err(error) {
-        if w.pages.is_stopped() { s.wal.stop() }
-        d.trouble(s, b, .Failed { error })
+    if s.is_short() && !s.wal.is_stopped() {
+        match try s.grow_ahead(mut w.pages) {
+            .Ok(true) => ()
+            // What's set aside is still there, so this comes before anyone is refused.
+            .Ok(false) => d.met_full.store(1, .Release)
+            .Err(error) => {
+                if w.pages.is_stopped() { s.wal.stop() }
+                d.trouble(s, b, .Failed { error: error.clone() })
+            }
+        }
     }
     if d.is_checkpoint_due(s) && !s.wal.is_stopped() { d.checkpoint(s, b, mut w) }
     .Did
@@ -156,15 +164,21 @@ priv fn Desk.checkpoint<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w
 
 /// Notes what went wrong when nobody asked for it.
 priv fn Desk.trouble<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, why: Trouble) {
-    d.troubles.with { mut all => if all.len() < 100 { all.push(why.clone()) } }
+    // It would come again and again, so that's told apart.
+    if why is .Failed { error } && error.is_disk_full() { d.met_full.store(1, .Release) } else { d.troubles.with { mut all => if all.len() < 100 { all.push(why.clone()) } } }
     d.stop_if_broken(s, b)
 }
 
 /// The last checkpoint, once every helper has ended.
 pub fn Writer.finish(mut w: Writer, s: store.Store) needs { std.sys.Fs } fails { store.Error } {
+    s.drop_all_history()?
     loop {
         match try s.checkpoint(mut w.pages) {
-            .Ok(_) => return
+            .Ok(_) => {
+                s.history.trim()
+                s.cut_log()
+                return
+            }
             .Err(.Busy) => ()
             .Err(e) => fail e
         }
@@ -179,10 +193,16 @@ pub struct Sweeper {
     priv due: Vec<Ticket>
     priv new: Vec<Ticket>
     priv progress: Option<store.Progress>
+    /// The transaction it's undoing, which a session had to leave.
+    priv left: Option<store.Txn>
+    /// Those it couldn't undo either. They hold up neither the others nor cleaning, which may be what makes room for them.
+    priv stuck: Vec<store.Txn>
+    /// It's done with undoing for now.
+    priv is_cleaning: bool
 }
 
 pub fn Sweeper.new(s: store.Store, move cleaner: store.Cleaner) -> Sweeper {
-    Sweeper { worker: store.Worker.new(s.page_size(), 16), cleaner, due: [], new: [], progress: .None }
+    Sweeper { worker: store.Worker.new(s.page_size(), 16), cleaner, due: [], new: [], progress: .None, left: .None, stuck: [], is_cleaning: false }
 }
 
 pub fn Desk.sweep_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper, waits: bool) -> Turn needs { std.sys.Fs } {
@@ -192,9 +212,19 @@ pub fn Desk.sweep_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w:
     match d.look(CLEANER) {
         // It asked for something itself, and will be nudged.
         .Wait => return .Did
-        .Not { why } => { let _ = d.give_up(s, b, mut w, why) }
+        .Not { why } => {
+            let _ = d.give_up(s, b, mut w, why)
+            w.progress = .None
+            w.is_cleaning = false
+            if std.mem.take(mut w.left) is .Some(t) {
+                w.stuck.push(t)
+                if !d.sweep(s, b, mut w) { return .Did }
+            }
+        }
         .Go | .Old { .. } => {
-            if std.mem.take(mut w.progress) is .Some(p) { w.worker.go_on(p) }
+            if std.mem.take(mut w.progress) is .Some(p) { w.worker.go_on(p) } else if d.may_retry.swap(0, .AcqRel) != 0 {
+                while (try w.stuck.pop()) is .Ok(t) { d.left.with { mut all => all.push(t) } }
+            }
             if !d.sweep(s, b, mut w) { return .Did }
         }
     }
@@ -202,15 +232,48 @@ pub fn Desk.sweep_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w:
     .Did
 }
 
+/// Rolls back what sessions had to leave. False if it waits for something.
+priv fn Desk.undo_left<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper) -> bool needs { std.sys.Fs } {
+    loop {
+        if w.left.is_none() { w.left = d.left.with { mut all => (try all.pop()).ok() } }
+        let .Some(taken) = std.mem.take(mut w.left) else { return true }
+        let t = taken
+        match try d.roll_back(s, b, mut w.worker, mut t) {
+            .Ok(_) => { let _ = d.left_count.fetch_sub(1, .AcqRel) }
+            .Err(stop) => {
+                w.left = .Some(t)
+                match d.help_sweeper(s, b, mut w, stop) {
+                    .Go => ()
+                    .Wait => return false
+                    .Not { .. } => if std.mem.take(mut w.left) is .Some(x) { w.stuck.push(x) }
+                }
+            }
+        }
+    }
+}
+
 /// False if it waits for something.
 priv fn Desk.sweep<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper) -> bool needs { std.sys.Fs } {
     loop {
-        let oldest = s.unread()
+        if !w.is_cleaning && !d.undo_left(s, b, mut w) { return false }
+        w.is_cleaning = true
+        if !d.clean_up(s, b, mut w) { return false }
+        w.is_cleaning = false
+        // More may have come while it waited.
+        if d.left.with({ mut all => all.is_empty() }) { return true }
+    }
+}
+
+/// False if it waits for something.
+priv fn Desk.clean_up<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper) -> bool needs { std.sys.Fs } {
+    loop {
+        let (oldest, flushed) = (s.unread(), s.wal.log.flushed())
         match try s.clean(mut w.worker, mut w.cleaner) {
             .Ok(_) => {
                 s.drop_history()
+                d.swept.store(flushed, .Release)
                 // It's no trouble if the disk is full. Whoever needs a block hears of it.
-                let _ = try s.history.make_ready()
+                if (try s.history.make_ready()) is .Err(e) && e.is_disk_full() { d.met_full.store(1, .Release) }
                 d.stop_if_broken(s, b)
                 if d.is_swept(s, b, mut w, oldest) { return true }
             }
@@ -268,9 +331,9 @@ priv fn Desk.wait_for_room(d: Desk, mut w: Sweeper, rank: Option<store.Rank>) ->
     .Wait
 }
 
-/// Tries again after the next nudge.
+/// Tries again after the next nudge. Those who need memory only hear of it if cleaning is what failed.
 priv fn Desk.give_up<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper, why: Trouble) -> After {
-    for t in std.mem.take(mut w.due) { d.answer(b, t, .Not { why: why.clone() }) }
+    if w.left.is_none() { for t in std.mem.take(mut w.due) { d.answer(b, t, .Not { why: why.clone() }) } }
     d.trouble(s, b, why)
     .Not { why: why.clone() }
 }

@@ -1,0 +1,260 @@
+/// CREATE, ALTER and DROP SEQUENCE, and what goes with a sequence or a table when it's dropped.
+namespace catalog
+
+fn Change.plan_create_sequence(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, if_not_exists: bool, options: sql.List<sql.SequenceOption>, x: Session) fails { store.Stop, expr.Error } {
+    // Stock doesn't say where in the query a sequence is named.
+    let n = Name { at: 0, ..name_of(ast, name, x, true)? }
+    // Without IF NOT EXISTS, mistakes in the options come first.
+    if !if_not_exists { let _ = new_sequence(read_sequence_options(ast, options, x.env, .None)?, n.name, false)? }
+    let (schema, home) = schema_for(mut c.reader, s, mut w, v, n, x)?
+    let .Some(schema_id) = home else {
+        fail detailed(refused("42501", "permission denied to create \"$schema.${n.name}\""), "System catalog modifications are currently disallowed.")
+    }
+    c.lock(s, mut t, schema_id, .Together)?
+    if c.stale { return }
+    let is_there = c.reader.item(s, mut w, v, relation_key(schema_id, n.name))?.is_some()
+    if is_there && if_not_exists {
+        c.note("42P07", "relation \"${n.name}\" already exists, skipping", "")
+        return
+    }
+    let o = read_sequence_options(ast, options, x.env, .None)?
+    let (q, start) = new_sequence(o, n.name, false)?
+    if is_there { fail refused("42P07", "relation \"${n.name}\" already exists") }
+    q.schema_id = schema_id
+    if o.owned_by is .Some((names, at)) { q.owner = c.new_owner(s, mut w, mut t, v, ast, names, at, schema_id, x)? }
+    if c.stale { return }
+    q.id = c.id(s, 0)?
+    q.count = c.id(s, 1)?
+    c.add_sequence(q, start)
+}
+
+/// Everything that a new sequence needs.
+fn Change.add_sequence(mut c: Change, q: Sequence, start: Position) {
+    c.tasks.push(.Put(q.name_row()))
+    c.tasks.push(.Put(q.own_row(true)))
+    c.tasks.push(.Put(count_row(q.count, start)))
+    if q.owner is .Some(o) { c.tasks.push(.Put(need_row(o.table, q.id, o.column, .Owner))) }
+}
+
+/// The column that OWNED BY names, whose table is then held.
+priv fn Change.new_owner(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.Names, at: u32, schema_id: u32, x: Session) -> Option<Owner> fails { store.Stop, expr.Error } {
+    let last = ast.name(names, names.len - 1).to_owned()
+    if names.len == 1 {
+        if last == "none" { return .None }
+        fail hinted(refused("42601", "invalid OWNED BY option"), "Specify OWNED BY table.column or OWNED BY NONE.")
+    }
+    let n = Name { schema: if names.len > 2 { .Some(ast.name(names, names.len - 3).to_owned()) } else { .None }, name: ast.name(names, names.len - 2).to_owned(), at }
+    let shown = if n.schema is .Some(schema) { "$schema.${n.name}" } else { n.name.clone() }
+    match look_up(mut c.reader, s, mut w, v, x, n)? {
+        .Table { id, schema_id: home, schema, .. } => {
+            c.lock(s, mut t, id, .Together)?
+            if c.stale { return .None }
+            if home != schema_id { fail refused("55000", "sequence must be in same schema as table it is linked to") }
+            let .Some(table) = c.reader.kept_table(s, mut w, v, id, schema)? else { fail damaged("table $id has a name and nothing else") }
+            let .Some(column) = table.column(last) else { fail refused("42703", "column \"$last\" of relation \"${n.name}\" does not exist") }
+            .Some(Owner { table: id, column, is_identity: false })
+        }
+        .Index { .. } => fail detailed(refused("42809", "sequence cannot be owned by relation \"${n.name}\""), "This operation is not supported for indexes.")
+        .Sequence { .. } => fail detailed(refused("42809", "sequence cannot be owned by relation \"${n.name}\""), "This operation is not supported for sequences.")
+        .System { schema, .. } => fail system_table(schema, n.name)
+        .NoSchema => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
+        .Nothing => fail refused("42P01", "relation \"$shown\" does not exist")
+    }
+}
+
+fn Change.plan_alter_sequence(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, if_exists: bool, options: sql.List<sql.SequenceOption>, x: Session, counters: Counters) fails { store.Stop, expr.Error } {
+    let n = name_of(ast, name, x, true)?
+    let shown = if n.schema is .Some(schema) { "$schema.${n.name}" } else { n.name.clone() }
+    let id = match look_up(mut c.reader, s, mut w, v, x, n)? {
+        .Sequence { id, .. } => id
+        .Table { .. } | .Index { .. } => fail refused("42809", "\"${n.name}\" is not a sequence")
+        .System { schema, .. } => fail system_table(schema, n.name)
+        .NoSchema => {
+            if !if_exists { fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist") }
+            c.note("00000", "relation \"${n.name}\" does not exist, skipping", "")
+            return
+        }
+        .Nothing => {
+            if !if_exists { fail refused("42P01", "relation \"$shown\" does not exist") }
+            c.note("00000", "relation \"${n.name}\" does not exist, skipping", "")
+            return
+        }
+    }
+    // Nobody can be taking numbers from it then.
+    c.lock(s, mut t, id, .Alone)?
+    if c.stale { return }
+    let q = c.sequence(s, mut w, v, id)?
+    let old = q.clone()
+    let o = read_sequence_options(ast, options, x.env, .None)?
+    let is_identity = q.owner is .Some(was) && was.is_identity
+    let to = q.apply(o, .Some(counters.position(s, mut w, v, q)?), false)?
+    if o.owned_by is .Some((names, at)) {
+        if is_identity && q.owner is .Some(was) {
+            let table = c.reader.item(s, mut w, v, table_key(was.table))? ?? fail damaged("the table of sequence $id is missing")
+            fail detailed(refused("0A000", "cannot change ownership of identity sequence"), "Sequence \"${n.name}\" is linked to table \"${table.text(1)}\".")
+        }
+        q.owner = c.new_owner(s, mut w, mut t, v, ast, names, at, q.schema_id, x)?
+        if c.stale { return }
+        if q.owner != old.owner {
+            if old.owner is .Some(was) { c.tasks.push(.Clear { key: need_key(was.table, id, was.column) }) }
+            if q.owner is .Some(new) { c.tasks.push(.Put(need_row(new.table, id, new.column, .Owner))) }
+        }
+    }
+    if !(o.owned_by.is_some() && options.len == 1) { c.go_on_from(s, mut q, to, 0)? }
+    c.tasks.push(.Put(q.own_row(false)))
+}
+
+/// Gives a sequence a new count that begins at `to`. The old one's is there until the transaction commits.
+priv fn Change.go_on_from(mut c: Change, s: store.Store, mut q: Sequence, to: Position, i: u64) fails { store.Stop, expr.Error } {
+    c.tasks.push(.Cut { key: count_key(q.count) })
+    q.count = c.id(s, i)?
+    c.tasks.push(.Put(count_row(q.count, to)))
+}
+
+/// TRUNCATE .. RESTART IDENTITY: the sequences that belong to a table start over.
+fn Change.plan_restart(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, tables: [u32]) fails { store.Stop, expr.Error } {
+    let restarted: u64 = 0
+    for table in tables {
+        for (id, _, need) in c.reader.needs(s, mut w, v, table)? {
+            if !(need is .Owner) { continue }
+            c.lock(s, mut t, id, .Alone)?
+            if c.stale { continue }
+            let q = c.sequence(s, mut w, v, id)?
+            c.go_on_from(s, mut q, Position { last: q.start, is_called: false }, restarted)?
+            restarted += 1
+            c.tasks.push(.Put(q.own_row(false)))
+        }
+    }
+}
+
+fn Change.sequence(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Sequence fails { store.Stop, expr.Error } {
+    c.reader.sequence(s, mut w, v, id)? ?? fail damaged("sequence $id has a name and nothing else")
+}
+
+fn Change.plan_drop_sequences(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, if_exists: bool, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
+    let all = c.find_all(s, mut w, v, ast, names, x)?
+    let ids: Vec<u32> = []
+    for (n, it) in all {
+        let name = n.name.clone()
+        match it.clone() {
+            .Sequence { id, .. } => {
+                c.lock(s, mut t, id, .Alone)?
+                if !ids.contains(id) { ids.push(id) }
+            }
+            .Table { .. } => fail hinted(refused("42809", "\"$name\" is not a sequence"), "Use DROP TABLE to remove a table.")
+            .Index { .. } => fail hinted(refused("42809", "\"$name\" is not a sequence"), "Use DROP INDEX to remove an index.")
+            .System { schema, .. } => fail system_table(schema, name)
+            .NoSchema => c.missing_schema(n, if_exists)?
+            .Nothing => {
+                if !if_exists { fail refused("42P01", "sequence \"$name\" does not exist") }
+                c.note("00000", "sequence \"$name\" does not exist, skipping", "")
+            }
+        }
+    }
+    check_rest(ast, names, all.len(), x)?
+    if c.stale { return }
+    for id in ids {
+        let q = c.sequence(s, mut w, v, id)?
+        let .Some(o) = q.owner else { continue }
+        if !o.is_identity { continue }
+        let .Some(table) = c.table_with(s, mut w, v, o.table, o.column)? else { fail damaged("sequence $id belongs to nothing") }
+        let column = table.columns[o.column].name.clone()
+        let shown = c.shown(s, mut w, v, x, table.id, table.schema, table.name)?
+        fail hinted(refused("2BP01", "cannot drop sequence ${q.name} because column $column of table $shown requires it"), "You can drop column $column of table $shown instead.")
+    }
+    let subject = if ids.len() == 1 { "sequence ${c.sequence(s, mut w, v, ids[0])?.name}" } else { "" }
+    c.plan_gone(s, mut w, mut t, v, [], ids, [], subject, cascade, x)?
+}
+
+fn Change.missing_schema(mut c: Change, n: Name, if_exists: bool) fails { expr.Error } {
+    let schema = n.schema.clone() ?? ""
+    if !if_exists { fail refused("3F000", "schema \"$schema\" does not exist") }
+    c.note("00000", "schema \"$schema\" does not exist, skipping", "")
+}
+
+/// Plans the end of tables and sequences that are locked already, with everything that can't be there without them.
+/// `listed` says what the statement drops besides what it names, and `subject` is that one thing, or "" for several.
+fn Change.plan_gone(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, tables: [(u32, str)], sequences: [u32], listed: [Listed], subject: str, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
+    let gone: Set<u32> = Set.new<u32>()
+    for (id, _) in tables { let _ = gone.insert(id) }
+    let ids = sequences.to_vec()
+    for (table, _) in tables {
+        for (id, _, need) in c.reader.needs(s, mut w, v, table)? {
+            if !(need is .Owner) || ids.contains(id) { continue }
+            c.lock(s, mut t, id, .Alone)?
+            ids.push(id)
+        }
+    }
+    if c.stale { return }
+    let also = listed.to_vec()
+    // The columns elsewhere that lose their defaults, by table.
+    let columns: std.BTreeMap<u32, Vec<u32>> = std.BTreeMap.new<u32, Vec<u32>>()
+    for id in ids {
+        for (table, column, need) in c.reader.needs(s, mut w, v, id)? {
+            if !(need is .Default) || gone.contains(table) { continue }
+            let list = columns.get_cloned(table) ?? []
+            if list.contains(column) { continue }
+            list.push(column)
+            columns.insert(table, list)
+            let q = c.sequence(s, mut w, v, id)?
+            let .Some(other) = c.table_with(s, mut w, v, table, column)? else { fail damaged("a default in a table that's gone") }
+            let home = c.reader.schema_name(s, mut w, v, q.schema_id)?
+            let what = "default value for column ${other.columns[column].name} of table ${c.shown(s, mut w, v, x, table, other.schema, other.name)?}"
+            also.push(Listed { what, on: "sequence ${c.shown(s, mut w, v, x, id, home, q.name)?}" })
+        }
+    }
+    c.tell_cascade(also, subject, cascade)?
+    for (table, _) in columns.entries_cloned() { c.lock(s, mut t, table, .Alone)? }
+    if c.stale { return }
+    for (id, list) in columns.entries_cloned() {
+        let .Some(table) = c.table_with(s, mut w, v, id, list[0])? else { fail damaged("a default in a table that's gone") }
+        c.tasks.push(.Undefault { id, schema: table.schema.clone(), columns: list.clone() })
+    }
+    for (id, schema) in tables { c.tasks.push(.DropTable { id, schema: schema.clone() }) }
+    for id in ids {
+        let q = c.sequence(s, mut w, v, id)?
+        for (table, column, _) in c.reader.needs(s, mut w, v, id)? { c.tasks.push(.Clear { key: need_key(id, table, column) }) }
+        if q.owner is .Some(o) { c.tasks.push(.Clear { key: need_key(o.table, id, o.column) }) }
+        c.tasks.push(.Cut { key: count_key(q.count) })
+        c.tasks.push(.Cut { key: sequence_key(id) })
+        c.tasks.push(.Cut { key: relation_key(q.schema_id, q.name) })
+    }
+}
+
+/// Something that goes along, and what it depends on.
+priv struct Listed { what: str, on: str }
+
+/// How many objects a message lists.
+priv const MOST_LISTED: u64 = 100
+
+/// Refuses, or says what else is dropped.
+fn Change.tell_cascade(mut c: Change, also: [Listed], subject: str, cascade: bool) fails { expr.Error } {
+    let total = also.len()
+    if total == 0 { return }
+    let lines: Vec<str> = []
+    for x in also[..std.num.min(total, MOST_LISTED)] { lines.push(if cascade { "drop cascades to ${x.what}" } else { "${x.what} depends on ${x.on}" }) }
+    let detail = "${std.text.join(lines, "\n")}${more_of(total - lines.len())}"
+    if !cascade {
+        let message = if subject.is_empty() { "cannot drop desired object(s) because other objects depend on them" } else { "cannot drop $subject because other objects depend on it" }
+        fail hinted(detailed(refused("2BP01", message), detail), "Use DROP ... CASCADE to drop the dependent objects too.")
+    }
+    if total == 1 { c.note("00000", lines[0], "") } else { c.note("00000", "drop cascades to $total other objects", detail) }
+}
+
+/// The table with this object number, if it's there and has the column.
+priv fn Change.table_with(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32, column: u32) -> Option<Table> fails { store.Stop, expr.Error } {
+    let .Some(x) = c.reader.item(s, mut w, v, table_key(id))? else { return .None }
+    let schema = c.reader.schema_name(s, mut w, v, x.number(0)?)?
+    let .Some(t) = c.reader.kept_table(s, mut w, v, id, schema)? else { return .None }
+    if column.to_u64() < t.columns.len() { .Some(t) } else { .None }
+}
+
+pub fn Reader.schema_name(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> str fails { store.Stop, expr.Error } {
+    for (known, name) in r.schemas(s, mut w, v)? { if known == id { return name.clone() } }
+    fail damaged("schema $id is missing")
+}
+
+/// A name with its schema, if it doesn't mean this object without it.
+fn Change.shown(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, id: u32, schema: str, name: str) -> str fails { store.Stop, expr.Error } {
+    c.reader.shown(s, mut w, v, x, id, schema, name)?
+}

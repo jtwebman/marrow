@@ -1,29 +1,46 @@
 /// Running an UPDATE or DELETE.
 ///
 /// Each row is changed as the statement's snapshot shows it. If someone else changed it since, a statement that keeps
-/// its snapshot fails; another looks at the row as it is now, and checks the condition again.
+/// its snapshot fails; another looks at the row as it is now, wherever it is, and checks the condition again.
+///
+/// Our own changes always show, so a row that the statement puts under a key further on could be met there again, or hide
+/// another one. So once keys change, all rows are found first, and `taken` says which keys to beware of.
 namespace run
 
 @derive(Copy)
 priv enum Doing {
     Find
-    /// Gets the row again as a new snapshot shows it.
+    /// Takes a new snapshot to find out what became of the row.
+    Look
     Again
+    /// Someone else has the row. Whether it's still meant is only sure once they're done.
+    Hold
+    /// The row has another key now, so the rest are found before it's changed. Then it's the first one's turn again.
+    List
     Filter
     /// Remembers the key for when all are found.
     Keep
     Set { next: u64 }
+    Generate { next: u64 }
     Check { next: u64 }
     Plan
     /// Makes sure nobody else changes the row while its long values are stored.
     Lock
     Row
-    /// The row is gone from its old key and must be stored under the new one.
+    /// Takes the row from its old key.
+    Leave
+    /// Stores it under the new one, which must be the very next change (R42).
     Move
-    /// `removed` if the index's old entry is gone, but the new one isn't there yet.
-    Entries { next: u64, removed: bool }
+    Entries { next: u64, step: Upkeep }
     Return { next: u64 }
 }
+
+/// What's done to a row's entry in an index: first both are worked out, then the old one goes and the new one comes.
+@derive(Copy)
+priv enum Upkeep { Old, New, Cut, Put }
+
+/// About what a key in `taken` costs beside its bytes.
+priv const TAKEN: u64 = 64
 
 struct Editor {
     begun: bool
@@ -44,13 +61,24 @@ struct Editor {
     body: Vec<u8>
     c: Current
     new_key: Vec<u8>
+    new_body: Vec<u8>
     /// Shows the row as it is now, if the statement's snapshot doesn't.
     fresh: Option<store.Snapshot>
+    /// The one before that, while the row is looked for.
+    before: Option<store.Snapshot>
+    trail: store.Trail
+    /// Keys under which the statement put a row that isn't the one its snapshot shows there.
+    taken: std.BTreeMap<Vec<u8>, bool>
+    taken_size: u64
     stowed: Stowed
     filter: expr.Machine
     set: Vec<expr.Machine>
+    generated: Vec<expr.Machine>
     checks: Vec<expr.Machine>
     returning: Vec<expr.Machine>
+    /// One for each index: its entry for the row as it was, and as it will be.
+    old: Vec<Filing>
+    new: Vec<Filing>
     row: Vec<types.Value>
     done: u64
 }
@@ -68,17 +96,18 @@ fn lost_to(what: str) -> expr.Error { refused("40001", "could not serialize acce
 fn Editor.idle() -> Editor {
     Editor {
         begun: false, scan: Scan.nothing(), by_key: false, finding: false, found: Spool.new(), has_key: false, matches: [], is_sure: false, doing: .Find, key: [], body: [], c: Current.new()
-        new_key: [], fresh: .None, stowed: Stowed.new(), filter: expr.Machine.idle(), set: [], checks: [], returning: [], row: [], done: 0
+        new_key: [], new_body: [], fresh: .None, before: .None, trail: store.Trail.new([]), taken: std.BTreeMap.new<Vec<u8>, bool>(), taken_size: 0, stowed: Stowed.new(), filter: expr.Machine.idle(), set: [], generated: [], checks: [], returning: [], old: [], new: [], row: [], done: 0
     }
 }
 
 fn Editor.new(e: Edit, x: With, mut memory: Purse) -> Editor {
     let g = Editor.idle()
     if e.joined is .Some(j) { g.matches.push(Matches.new(j, x, mut memory)) }
-    g.by_key = e.moves && e.joined.is_none()
-    g.finding = g.by_key
+    g.by_key = e.finds_first
+    g.finding = e.finds_first
     if e.filter is .Some(p) { g.filter = expr.Machine.new(p, x.params) }
     for (_, p) in e.set { g.set.push(expr.Machine.new(p, x.params)) }
+    for (_, p) in e.generated { g.generated.push(expr.Machine.new(p, x.params)) }
     for c in e.target.checks { g.checks.push(expr.Machine.new(c.program, x.params)) }
     g.returning = machines_for(e.returned, x)
     g
@@ -89,16 +118,21 @@ fn Editor.close(mut g: Editor, s: store.Store, mut p: Purse) {
     for i in 0..g.matches.len() { g.matches[i].close(s, mut p) }
     g.stowed.close(s)
     g.let_go(s)
+    p.give(g.taken_size)
+    g.taken_size = 0
 }
 
-priv fn Editor.let_go(mut g: Editor, s: store.Store) { if std.mem.take(mut g.fresh) is .Some(at) { s.let_go(at) } }
+priv fn Editor.let_go(mut g: Editor, s: store.Store) {
+    if std.mem.take(mut g.fresh) is .Some(at) { s.let_go(at) }
+    if std.mem.take(mut g.before) is .Some(at) { s.let_go(at) }
+}
 
 /// Changes rows until there are none left, or `out` is full: then it returns true. If it stops, do it again: it goes on
 /// from there.
 fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, e: Edit, x: With, mut memory: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
     let shape = e.target.shape
     if !g.begun {
-        g.scan = Scan.new(shape.table.tree, span_of(shape, e.pins, s, mut memory, x), .Up)
+        g.scan = Scan.along(e.path, shape.table.tree, s, mut memory, x)?
         memory.end_row()
         g.begun = true
     }
@@ -116,12 +150,49 @@ fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.
                     continue
                 }
                 if !g.find(s, mut w, v, shape, mut memory)? { return false }
-                g.turn(shape)?
+            }
+            .Look => {
+                // What was worked out for it is worked out again. A match is still needed.
+                if e.joined.is_none() { g.end_row(mut memory) }
+                g.before = std.mem.take(mut g.fresh)
+                g.fresh = .Some(s.snapshot(sight.until))
+                g.trail = store.Trail.new(g.key)
+                g.doing = .Again
             }
             .Again => {
-                let is_there = s.read(mut w, v, shape.table.tree, g.key, mut g.body)?
+                let is_there = s.trace(mut w, g.before ?? sight.at, v.at, shape.table.tree, mut g.trail)?
                 if sight.is_kept { fail lost_to(if is_there { "update" } else { "delete" }) }
-                if is_there { g.turn(shape)? } else { g.finish_row(s) }
+                if !is_there {
+                    g.finish_row(s)
+                    continue
+                }
+                if g.trail.key != g.key {
+                    if !g.by_key && e.joined.is_none() {
+                        g.let_go(s)
+                        g.doing = .List
+                        continue
+                    }
+                    g.key = g.trail.key.clone()
+                    g.take_key(s, mut memory, g.key.clone())?
+                }
+                std.mem.swap(mut g.body, mut g.trail.row)
+                if std.mem.take(mut g.before) is .Some(at) { s.let_go(at) }
+                if g.trail.is_held() { g.doing = .Hold } else { g.turn(shape)? }
+            }
+            .Hold => match try s.write(mut w, mut t, shape.table.tree, g.key, .Lock, .Some(v.at)) {
+                .Ok(.Done) => g.turn(shape)?
+                .Ok(.Changed) => g.doing = .Look
+                .Ok(_) => fail damaged(shape.table)
+                .Err(stop) => {
+                    if stop is .Wait { .. } { g.doing = .Look }
+                    fail stop
+                }
+            }
+            .List => {
+                g.found.add(s, mut memory, g.key, [])?
+                g.by_key = true
+                g.finding = true
+                g.doing = .Find
             }
             .Filter => {
                 if e.filter is .Some(p) && !g.is_sure {
@@ -146,6 +217,15 @@ fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.
                     g.c.changed[column] = .Some(g.set[i].value(p))
                 }
                 g.c.shows_changed = true
+                g.doing = .Generate { next: 0 }
+            }
+            .Generate { next } => {
+                for i in next..e.generated.len() {
+                    g.doing = .Generate { next: i }
+                    let (column, p) = e.generated[i]
+                    g.c.work_out(s, v, shape, g.body, p, mut g.generated[i], x, mut memory)?
+                    g.c.changed[column] = .Some(g.generated[i].value(p))
+                }
                 g.doing = .Check { next: 0 }
             }
             .Check { next } => {
@@ -158,36 +238,47 @@ fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.
                 g.doing = if plan.move_out.is_empty() { .Row } else { .Lock }
             }
             .Lock => {
-                let wrote = s.write(mut w, mut t, shape.table.tree, g.key, .Lock, .Some(v.at))?
-                if g.is_mine(s, wrote, sight, shape)? { g.doing = .Row }
+                let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, .Lock, .Some(v.at))
+                if g.is_mine(wrote, sight, shape)? { g.doing = .Row }
             }
             .Row => {
-                let moves = !e.deletes && g.new_key != g.key
-                let wrote: store.Wrote = if e.deletes || moves {
-                    s.write(mut w, mut t, shape.table.tree, g.key, .Delete, .Some(v.at))?
-                } else {
-                    let body = g.stowed.make_row(s, mut w, mut t, e.target, g.key, g.c.sources(shape, g.body)?)?
-                    s.write(mut w, mut t, shape.table.tree, g.key, .Update { body }, .Some(v.at))?
+                if !e.deletes {
+                    g.new_body = g.stowed.make_row(s, mut w, mut t, e.target, g.new_key, g.c.sources(shape, g.body)?)?
+                    if g.new_key != g.key {
+                        g.doing = .Leave
+                        continue
+                    }
                 }
-                if g.is_mine(s, wrote, sight, shape)? { g.doing = if moves { .Move } else { .Entries { next: 0, removed: false } } }
+                let what: store.Write = if e.deletes { .Delete } else { .Update { body: g.new_body } }
+                let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, what, .Some(v.at))
+                if g.is_mine(wrote, sight, shape)? { g.doing = .Entries { next: 0, step: .Old } }
+            }
+            .Leave => {
+                let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, .Move { to: g.new_key }, .Some(v.at))
+                if g.is_mine(wrote, sight, shape)? { g.doing = .Move }
             }
             .Move => {
-                let body = g.stowed.make_row(s, mut w, mut t, e.target, g.new_key, g.c.sources(shape, g.body)?)?
-                match s.write(mut w, mut t, shape.table.tree, g.new_key, .Insert { body }, sight.kept())? {
+                let seen: Option<store.Snapshot> = if g.taken.contains(g.new_key) { .None } else { .Some(sight.at) }
+                match s.write(mut w, mut t, shape.table.tree, g.new_key, .Insert { body: g.new_body }, seen)? {
                     .Done => ()
-                    .Changed => fail lost_to("delete")
-                    _ => fail duplicate(shape.table, e.target.uniques[0], g.c.values(s, v, shape, g.body, shape.key, mut memory)?, x.env)
+                    .Changed => {
+                        if sight.is_kept { fail lost_to("delete") }
+                        // The row that our snapshot shows there has moved on, or is gone.
+                        g.take_key(s, mut memory, g.new_key.clone())?
+                        continue
+                    }
+                    _ => fail duplicate(e.target.indexes[0], g.c.values(s, v, shape, g.body, shape.key, mut memory)?, x.env)
                 }
-                g.doing = .Entries { next: 0, removed: false }
+                g.doing = .Entries { next: 0, step: .Old }
             }
-            .Entries { next, removed } => {
-                if next == e.target.uniques.len() {
+            .Entries { next, step } => {
+                if next == e.target.indexes.len() {
                     g.row.clear()
                     if e.deletes { for i in 0..g.c.changed.len() { g.c.changed[i] = .Some(.Null) } }
                     g.c.shows_changed = !e.deletes
                     g.doing = .Return { next: 0 }
                 } else {
-                    g.change_entry(s, mut w, mut t, v, sight.kept(), next, removed, e, x, mut memory)?
+                    g.change_entry(s, mut w, mut t, v, sight.kept(), next, step, e, x, mut memory)?
                 }
             }
             .Return { next } => {
@@ -206,7 +297,7 @@ fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.
     }
 }
 
-/// Finds the next row. False once there are none left.
+/// Finds the next row and turns to it. False once there are none left.
 priv fn Editor.find(mut g: Editor, s: store.Store, mut w: store.Worker, v: store.View, shape: Shape, mut memory: Purse) -> bool fails { store.Stop, expr.Error } {
     if g.finding || !g.by_key {
         if g.scan.ready(s, mut w, v)? {
@@ -215,7 +306,8 @@ priv fn Editor.find(mut g: Editor, s: store.Store, mut w: store.Worker, v: store
             g.key.push_bytes(g.scan.key())
             g.body.clear()
             g.body.push_bytes(body)
-            g.scan.next += 1
+            g.scan.pass()
+            g.turn(shape)?
             return true
         }
         if !g.finding { return false }
@@ -229,28 +321,51 @@ priv fn Editor.find(mut g: Editor, s: store.Store, mut w: store.Worker, v: store
             g.key.push_bytes(key_in(g.found.record()))
             g.has_key = true
         }
+        if g.taken.contains(g.key) {
+            g.has_key = false
+            g.doing = .Look
+            return true
+        }
         let is_there = s.read(mut w, v, shape.table.tree, g.key, mut g.body)?
         g.has_key = false
-        if is_there { return true }
+        if is_there {
+            g.turn(shape)?
+            return true
+        }
     }
+}
+
+/// Remembers that the statement puts a row under this key, or has followed one there.
+priv fn Editor.take_key(mut g: Editor, s: store.Store, mut p: Purse, move key: Vec<u8>) fails { expr.Error } {
+    if g.taken.contains(key) { return }
+    let size = key.len() + TAKEN
+    p.must(s, size)?
+    g.taken_size += size
+    let _ = g.taken.insert(key, true)
 }
 
 /// Finds the next row that a match says to change, or another match for a row that others have changed meanwhile.
 priv fn Editor.find_match(mut g: Editor, s: store.Store, mut w: store.Worker, v: store.View, shape: Shape, j: Joined, x: With, mut memory: Purse) -> bool fails { store.Stop, expr.Error } {
     g.c.others.clear()
-    if !g.matches[0].advance(s, mut w, v, j, x, mut memory)? {
+    // An UPDATE or DELETE can't have a WITH yet.
+    let none = Shelves.new(0)
+    if !g.matches[0].advance(s, mut w, Look { at: v, plans: [] }, mut none, j, x, mut memory)? {
         g.let_go(s)
         return false
     }
     let is_new = !g.matches[0].is_same()
+    let is_hidden = false
     if is_new {
         g.let_go(s)
         g.key = g.matches[0].sorter.key().to_vec()
-        if !s.read(mut w, v, shape.table.tree, g.key, mut g.body)? { fail damaged(shape.table) }
+        is_hidden = g.taken.contains(g.key)
+        if !is_hidden && !s.read(mut w, v, shape.table.tree, g.key, mut g.body)? { fail damaged(shape.table) }
         g.matches[0].turn()
     }
-    g.turn(shape)?
-    g.is_sure = is_new
+    if is_hidden { g.doing = .Look } else {
+        g.turn(shape)?
+        g.is_sure = is_new
+    }
     std.mem.swap(mut g.c.others, mut g.matches[0].row)
     g.matches[0].has_next = false
     true
@@ -272,8 +387,11 @@ priv fn Editor.end_row(mut g: Editor, mut memory: Purse) {
     g.row.clear()
     g.filter.shed()
     for k in 0..g.set.len() { g.set[k].shed() }
+    for k in 0..g.generated.len() { g.generated[k].shed() }
     for k in 0..g.checks.len() { g.checks[k].shed() }
     for k in 0..g.returning.len() { g.returning[k].shed() }
+    for k in 0..g.old.len() { g.old[k].shed() }
+    for k in 0..g.new.len() { g.new[k].shed() }
     memory.end_row()
 }
 
@@ -284,15 +402,19 @@ priv fn Editor.finish_row(mut g: Editor, s: store.Store) {
 }
 
 /// Whether the row was still as the snapshot shows it. If not, it has to be looked at again.
-priv fn Editor.is_mine(mut g: Editor, s: store.Store, wrote: store.Wrote, sight: Sight, shape: Shape) -> bool fails { expr.Error } {
-    match wrote {
-        .Done => return true
-        .Changed => ()
-        .Exists | .Missing => fail damaged(shape.table)
+///
+/// Also if someone is changing what's under its key, before waiting for them: the row may have left, and the one that's
+/// there now is none of our business.
+priv fn Editor.is_mine(mut g: Editor, got: Result<store.Wrote, store.Stop>, sight: Sight, shape: Shape) -> bool fails { store.Stop, expr.Error } {
+    let is_free = !(got is .Err(.Wait { .. })) || sight.is_kept
+    if is_free {
+        match got? {
+            .Done => return true
+            .Changed => ()
+            .Exists | .Missing => fail damaged(shape.table)
+        }
     }
-    g.let_go(s)
-    g.fresh = .Some(s.snapshot(sight.until))
-    g.doing = .Again
+    g.doing = .Look
     false
 }
 
@@ -301,7 +423,7 @@ priv fn Editor.check(mut g: Editor, s: store.Store, v: store.View, next: u64, e:
     let shape = e.target.shape
     let t = shape.table
     if next == 0 {
-        for (column, _) in e.set {
+        for column in e.changed {
             if t.columns[column].not_null && g.c.changed[column] is .Some(.Null) { fail failing_row(null_in(t, column), g.whole_row(s, v, shape, mut memory)?, x.env) }
         }
         if e.target.bad_check is .Some(error) { fail error.clone() }
@@ -329,51 +451,61 @@ priv fn Editor.make_new_key(mut g: Editor, s: store.Store, v: store.View, e: Edi
     let key: Vec<u8> = []
     let values = g.c.values(s, v, shape, g.body, shape.key, mut memory)?
     for i in 0..values.len() { memory.push_key(s, mut key, values[i], types.ASC, shape.by[i])? }
-    check_key(s, e.target.uniques[0].name, key)?
+    check_key(s, e.target.indexes[0].name, key)?
     g.new_key = key
     if g.new_key == g.key { return }
     let all = g.whole_row(s, v, shape, mut memory)?
     for i in 0..all.len() { g.c.changed[i] = .Some(std.mem.replace(mut all[i], .Null)) }
 }
 
-/// Brings one index in step with the row.
-priv fn Editor.change_entry(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, kept: Option<store.Snapshot>, at: u64, removed: bool, e: Edit, x: With, mut memory: Purse) fails { store.Stop, expr.Error } {
-    let u = e.target.uniques[at]
+/// Brings one index in step with the row, one step at a time.
+priv fn Editor.change_entry(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, kept: Option<store.Snapshot>, at: u64, step: Upkeep, e: Edit, x: With, mut memory: Purse) fails { store.Stop, expr.Error } {
+    let ix = e.target.indexes[at]
     let shape = e.target.shape
-    let moved = !e.deletes && g.new_key != g.key
-    let is_set = false
-    for (column, _) in e.set { if u.columns.contains(column) { is_set = true } }
-    let next: Doing = .Entries { next: at + 1, removed: false }
-    if u.tree.is_none() || !(e.deletes || moved || is_set) {
-        g.doing = next
+    let after: Doing = .Entries { next: at + 1, step: .Old }
+    let .Some(index) = ix.tree else {
+        g.doing = after
         return
     }
-    let index = u.tree ?? shape.table.tree
-    g.c.shows_changed = false
-    let old = entry_key(u, g.c.values(s, v, shape, g.body, u.columns, mut memory)?, g.key, s, mut memory)?
-    g.c.shows_changed = true
-    if e.deletes {
-        if !(s.write(mut w, mut t, index, old, .Delete, .None)? is .Done) { fail damaged(shape.table) }
-        g.doing = next
-        return
+    match step {
+        .Old => {
+            let moved = !e.deletes && g.new_key != g.key
+            if !e.deletes && !moved && !e.sets_any(ix.uses) {
+                g.doing = after
+                return
+            }
+            if g.old.is_empty() { g.old = filings(e.target) }
+            g.c.shows_changed = false
+            g.old[at].work(s, v, shape, ix, g.body, mut g.c, g.key, x, mut memory)?
+            g.doing = .Entries { next: at, step: if e.deletes { .Cut } else { .New } }
+        }
+        .New => {
+            if g.new.is_empty() { g.new = filings(e.target) }
+            g.c.shows_changed = true
+            g.new[at].work(s, v, shape, ix, g.body, mut g.c, g.new_key, x, mut memory)?
+            if g.old[at].e.is_in && g.new[at].e.is_in && g.old[at].e.key == g.new[at].e.key {
+                if g.old[at].e.body != g.new[at].e.body && !(s.write(mut w, mut t, index, g.new[at].e.key, .Update { body: g.new[at].e.body }, .None)? is .Done) { fail damaged(shape.table) }
+                g.doing = after
+                return
+            }
+            g.doing = .Entries { next: at, step: .Cut }
+        }
+        .Cut => {
+            if g.old[at].e.is_in && !(s.write(mut w, mut t, index, g.old[at].e.key, .Delete, .None)? is .Done) { fail damaged(shape.table) }
+            g.doing = if !e.deletes && g.new[at].e.is_in { .Entries { next: at, step: .Put } } else { after }
+        }
+        .Put => {
+            match s.write(mut w, mut t, index, g.new[at].e.key, .Insert { body: g.new[at].e.body }, if ix.is_unique { kept } else { .None })? {
+                .Done => ()
+                .Changed => fail lost_to("delete")
+                _ => fail duplicate(ix, g.new[at].e.values, x.env)
+            }
+            g.doing = after
+        }
     }
-    let values = g.c.values(s, v, shape, g.body, u.columns, mut memory)?
-    let new = entry_key(u, values, g.new_key, s, mut memory)?
-    let body = entry_row(e.target, g.new_key)?
-    if new == old {
-        if moved && !(s.write(mut w, mut t, index, old, .Update { body }, .None)? is .Done) { fail damaged(shape.table) }
-        g.doing = next
-        return
-    }
-    check_key(s, u.name, new)?
-    if !removed {
-        if !(s.write(mut w, mut t, index, old, .Delete, .None)? is .Done) { fail damaged(shape.table) }
-        g.doing = .Entries { next: at, removed: true }
-    }
-    match s.write(mut w, mut t, index, new, .Insert { body }, kept)? {
-        .Done => ()
-        .Changed => fail lost_to("delete")
-        _ => fail duplicate(shape.table, u, values, x.env)
-    }
-    g.doing = next
+}
+
+fn Edit.sets_any(e: Edit, columns: Vec<u32>) -> bool {
+    for column in e.changed { if columns.contains(column) { return true } }
+    false
 }

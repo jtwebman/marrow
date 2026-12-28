@@ -38,7 +38,9 @@ fn Folder.order_of(f: Folder, n: Node) -> view types.TextOrder { f.from.orders.a
 
 priv fn Folder.put(mut f: Folder, n: Node) -> u32 {
     let varies = match n.kind {
-        .Column { .. } | .Aggregate { .. } => true
+        .Column { .. } | .Aggregate { .. } | .Grouped { .. } => true
+        // `nextval` gives another answer each time.
+        .Call { function, .. } if calls.asks(function) is .Some(what) && what.can_change() => true
         .Slot { slot, .. } => if f.slots[slot] is .Some(value) { f.varies[value] } else { false }
         k => {
             let any = false
@@ -50,6 +52,9 @@ priv fn Folder.put(mut f: Folder, n: Node) -> u32 {
     f.never_null.push(f.find_never_null(n))
     put(mut f.out, n)
 }
+
+/// Whether it asks the database for something that's the same for every row.
+fn Folder.asks_once(f: Folder, id: u32) -> bool { !f.varies[id] && f.node(id).kind is .Call { function, .. } && calls.asks(function).is_some() }
 
 /// Works out a node whose arguments, a second one if it has any, are constants.
 priv fn Folder.put_worked_out(mut f: Folder, n: Node, left: u32, right: Option<u32>) -> u32 fails { Error } {
@@ -75,7 +80,7 @@ fn Folder.put_bool(mut f: Folder, yes: bool, start: u32) -> u32 { f.put_const(.B
 /// The nodes right under one. A `Let` only counts its body: a slot stands for the value.
 priv fn arguments(t: Nodes, k: Kind) -> Vec<u32> {
     match k {
-        .Const { .. } | .Param { .. } | .Column { .. } | .Aggregate { .. } | .Now | .Slot { .. } => []
+        .Const { .. } | .Param { .. } | .Outer { .. } | .Column { .. } | .Aggregate { .. } | .Grouped { .. } | .Now | .Slot { .. } => []
         .Let { body, .. } => [body]
         .Collate { arg, .. } => [arg]
         .Cast { arg, .. } | .Same { arg } | .Negate { arg } | .Not { arg } | .IsNull { arg, .. } | .IsTruth { arg, .. } => [arg]
@@ -83,7 +88,7 @@ priv fn arguments(t: Nodes, k: Kind) -> Vec<u32> {
         .Like { text, pattern, .. } => [text, pattern]
         .Each { array, body, .. } => [array, body]
         .Escape { pattern, escape } => [pattern, escape]
-        .And { args } | .Or { args } | .Coalesce { args } | .Best { args, .. } | .Call { args, .. } => listed(t, args)
+        .And { args } | .Or { args } | .Coalesce { args } | .Best { args, .. } | .Call { args, .. } | .Query { args, .. } => listed(t, args)
         .Case { whens, otherwise } => {
             let all = listed(t, whens)
             all.push(otherwise)
@@ -126,6 +131,7 @@ priv fn Folder.find_never_null(f: Folder, n: Node) -> bool {
         .Const { value } => !f.out.consts[value].is_null()
         .Column { place, nulled } => !nulled && f.from.not_null[place.table][place.column]
         .IsNull { .. } | .IsTruth { .. } => true
+        .Query { gives, .. } => !(gives is .Value)
         .Call { function, .. } => calls.never_null(function)
         .Let { body, .. } => f.never_null[body]
         .Cast { arg, .. } => f.never_null[arg] && f.relabels(arg, n)
@@ -145,12 +151,35 @@ priv fn Folder.find_never_null(f: Folder, n: Node) -> bool {
 
 // ---- folding ----
 
+/// It calls itself for every level of an expression. In a build that isn't optimised each branch has its own place on the
+/// stack, also those not taken, so they're spread over a few functions.
 fn Folder.fold(mut f: Folder, id: u32) -> u32 fails { Error } {
     let n = f.from.all.nodes[id]
     if n.order == NO_ORDER { fail no_order(n.kind) }
     match n.kind {
+        .Const { .. } | .Param { .. } | .Outer { .. } | .Column { .. } | .Grouped { .. } | .Now | .Slot { .. } => f.leaf(n)?
+        .And { .. } | .Or { .. } | .Coalesce { .. } | .Best { .. } | .Case { .. } | .In { .. } | .Call { .. } => f.with_list(n)?
+        .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } | .Distinct { left, right, .. } | .NullIf { left, right } => f.two(n, left, right)?
+        _ => f.other(n)?
+    }
+}
+
+priv fn Folder.with_list(mut f: Folder, n: Node) -> u32 fails { Error } {
+    match n.kind {
+        .And { args } => f.logic(n, args, true)?
+        .Or { args } => f.logic(n, args, false)?
+        .Coalesce { args } => f.coalesce(n, args)?
+        .Best { args, .. } => f.best(n, args)?
+        .Case { whens, otherwise } => f.case_of(n, whens, otherwise)?
+        .In { arg, items, .. } => f.in_list(n, arg, items)?
+        .Call { args, .. } => f.call(n, args)?
+        _ => f.put(n)
+    }
+}
+
+priv fn Folder.other(mut f: Folder, n: Node) -> u32 fails { Error } {
+    match n.kind {
         .Collate { arg, .. } => f.fold(arg)?
-        .Const { .. } | .Param { .. } | .Column { .. } | .Now | .Slot { .. } => f.leaf(n)?
         .Aggregate { index } => f.aggregate(n, index)?
         .Let { slot, value, body } => {
             f.slots[slot] = .Some(f.fold(value)?)
@@ -159,17 +188,11 @@ fn Folder.fold(mut f: Folder, id: u32) -> u32 fails { Error } {
         }
         .Cast { arg, .. } | .Same { arg } | .Negate { arg } | .IsNull { arg, .. } | .IsTruth { arg, .. } => f.one(n, arg)?
         .Not { arg } => f.opposite(f.fold(arg)?)
-        .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } | .Distinct { left, right, .. } | .NullIf { left, right } => f.two(n, left, right)?
         .Like { text, pattern, .. } => f.two(n, text, pattern)?
         .Escape { pattern, escape } => f.two(n, pattern, escape)?
-        .And { args } => f.logic(n, args, true)?
-        .Or { args } => f.logic(n, args, false)?
-        .Coalesce { args } => f.coalesce(n, args)?
-        .Best { args, .. } => f.best(n, args)?
-        .Case { whens, otherwise } => f.case_of(n, whens, otherwise)?
-        .In { arg, items, .. } => f.in_list(n, arg, items)?
         .Each { slot, array, body, every } => f.each(n, slot, array, body, every)?
-        .Call { args, .. } => f.call(n, args)?
+        .Query { args, .. } => f.query(n, args)?
+        _ => f.put(n)
     }
 }
 
@@ -189,7 +212,8 @@ priv fn Folder.leaf(mut f: Folder, n: Node) -> u32 fails { Error } {
 /// `Tree.totals` folds what's in an aggregate too. Here it only finds the mistakes in their right order.
 priv fn Folder.aggregate(mut f: Folder, n: Node, index: u32) -> u32 fails { Error } {
     let c = f.from.calls[index]
-    if c.arg is .Some(arg) { let _ = f.fold(arg)? }
+    for i in 0..c.args.len { let _ = f.fold(item(f.from.all, c.args, i))? }
+    for i in 0..c.keys.len { let _ = f.fold(item(f.from.all, c.keys, i))? }
     if c.filter is .Some(filter) { let _ = f.fold(filter)? }
     f.put(n)
 }
@@ -288,6 +312,12 @@ priv fn Folder.call(mut f: Folder, n: Node, raw: Ids) -> u32 fails { Error } {
     f.put(Node { kind: .Call { function, args, strict, fixed }, ..n })
 }
 
+priv fn Folder.query(mut f: Folder, n: Node, raw: Ids) -> u32 fails { Error } {
+    let .Query { at, gives, inquires, .. } = n.kind else { return f.put(n) }
+    let args: Vec<u32> = []
+    for i in 0..raw.len { args.push(f.fold(item(f.from.all, raw, i))?) }
+    f.put(Node { kind: .Query { at, args: put_ids(mut f.out, args), gives, inquires }, ..n })
+}
 /// What a constant takes as a node, in lists of them and in order for the program.
 priv const CONSTANT_COST: u64 = 256
 
@@ -306,7 +336,7 @@ priv fn Folder.each(mut f: Folder, n: Node, slot: u32, raw_array: u32, raw_body:
             let items: Vec<u32> = []
             count_big(mut f.spent, a.len() * CONSTANT_COST + 2 * a.element_room(), f.from.most)?
             for i in 0..a.len() { items.push(f.put_const(a.get(i), element)) }
-            return f.finish_in(Node { order: f.node(body).order, ..n }, left, move items, every)?
+            return f.finish_in(Node { order: f.node(body).order, collation: f.node(body).collation, ..n }, left, move items, every)?
         }
     }
     f.put(Node { kind: .Each { slot, array, body, every }, ..n })
@@ -535,6 +565,7 @@ priv fn Folder.add_cost(mut f: Folder, id: u32, mut total: f64) {
         .Call { function, .. } => for _ in 0..calls.steps(function) { total += OPERATOR_COST }
         // An array has ten elements, as far as Postgres can tell, and the answer comes half way.
         .Each { .. } => total += 4.0 * OPERATOR_COST
+        .Query { .. } => total += QUERY_COST
         .Slot { slot, counted } if counted => {
             if f.slot_costs[slot] is .None {
                 let own: f64 = 0.0
@@ -547,6 +578,9 @@ priv fn Folder.add_cost(mut f: Folder, id: u32, mut total: f64) {
     }
     for a in arguments(f.out, n.kind) { f.add_cost(a, mut total) }
 }
+
+/// Any query costs more than every other condition.
+priv const QUERY_COST: f64 = 1000.0
 
 /// From this many constants on, Postgres looks a value up in a hash table.
 priv const MOST_COMPARED: u32 = 9
@@ -592,10 +626,12 @@ priv fn goes_before(a: Condition, b: Condition) -> bool {
     a.written < b.written
 }
 
-fn Folder.bare(f: Folder, id: u32) -> Kind {
+fn Folder.bare(f: Folder, id: u32) -> Kind { f.node(f.bare_id(id)).kind }
+
+fn Folder.bare_id(f: Folder, id: u32) -> u32 {
     let next = id
     loop {
-        if f.node(next).kind is .Let { body, .. } { next = body } else { return f.node(next).kind }
+        if f.node(next).kind is .Let { body, .. } { next = body } else { return next }
     }
 }
 
@@ -733,6 +769,9 @@ priv fn outline(k: Kind) -> (u32, u32, u32) {
         .Call { function, .. } => (26, function, 0)
         .Each { slot, every, .. } => (27, slot, flag(every))
         .Collate { collation, .. } => (28, collation, 0)
+        .Grouped { index } => (29, index, 0)
+        .Outer { index } => (30, index, 0)
+        .Query { at, gives, .. } => (31, at, match gives { .Value => 0, .Exists => 1, .List => 2 })
     }
 }
 

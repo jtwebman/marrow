@@ -1,0 +1,187 @@
+/// Rows in the order they came in, which any number of readers go through while more are added. What doesn't fit in memory
+/// goes to the temporary file, and stays there until the rack is closed.
+///
+/// Every step may stop. Do it again then, with the same row: it goes on from there.
+namespace run
+
+priv struct Slab { bytes: Vec<u8>, size: u64 }
+
+struct Rack {
+    /// The first rows. Nothing is added to these any more once something is on the tape.
+    slabs: Vec<Slab>
+    recorder: Recorder
+    /// The record that goes on the tape, how much room it has, and whether it's there.
+    record: Vec<u8>
+    room: u64
+    is_packed: bool
+    count: u64
+}
+
+fn Rack.new() -> Rack { Rack { slabs: [], recorder: Recorder.idle(), record: [], room: 0, is_packed: false, count: 0 } }
+
+fn Rack.add(mut x: Rack, s: store.Store, mut p: Purse, key: [u8], row: [types.Value]) fails { store.Stop, expr.Error } {
+    if !x.is_packed {
+        let size = size_of(key, row)?
+        if !x.recorder.is_open() {
+            if x.has_slab(s, mut p, size.all()) {
+                let last = x.slabs.len() - 1
+                pack(mut x.slabs[last].bytes, size, key, row)
+                x.count += 1
+                return
+            }
+            x.recorder.open(s, mut p)?
+        }
+        if size.all() > x.room {
+            p.must(s, size.all() - x.room)?
+            x.room = size.all()
+            x.record = Vec.with_capacity(x.room)
+        }
+        x.record.clear()
+        pack(mut x.record, size, key, row)
+        x.is_packed = true
+    }
+    x.recorder.add(s, mut p, x.record)?
+    x.is_packed = false
+    x.count += 1
+}
+
+/// Whether the last slab has room for a record. Adds one if it can.
+priv fn Rack.has_slab(mut x: Rack, s: store.Store, mut p: Purse, len: u64) -> bool {
+    let sum: u64 = 0
+    for b in x.slabs { sum += b.size }
+    if x.slabs.len() > 0 {
+        let last = x.slabs.len() - 1
+        if x.slabs[last].size - x.slabs[last].bytes.len() >= len { return true }
+    }
+    let block = s.temp_block()
+    let size = std.num.max(std.num.clamp(sum, block / 8, 4 * block), len)
+    if !p.take(s, size, if x.slabs.is_empty() { 0 } else { 2 * block }) { return false }
+    x.slabs.push(Slab { bytes: Vec.with_capacity(size), size })
+    true
+}
+
+fn Rack.drop_record(mut x: Rack, mut p: Purse) {
+    p.give(x.room)
+    x.room = 0
+    x.record = []
+}
+
+fn Rack.close(mut x: Rack, s: store.Store, mut p: Purse) {
+    if x.count == 0 && x.slabs.is_empty() && !x.recorder.is_open() { return }
+    x.recorder.close(s, mut p)
+    x.drop_record(mut p)
+    for b in x.slabs { p.give(b.size) }
+    x = Rack.new()
+}
+
+// ---- reading ----
+
+/// How far a reader has come.
+struct Place {
+    /// How many rows it has had.
+    done: u64
+    /// Where its row starts, or the next one does: in a slab, or in a block of the tape once `slab` is past the last.
+    slab: u64
+    block: u64
+    at: u64
+    /// How long its row is, if it's all there and not in `whole`.
+    len: u64
+    /// The block, if it was read, and the memory for that is taken.
+    buf: std.bytes.Bytes
+    is_loaded: bool
+    has_room: bool
+    call: Option<u64>
+    /// Its row if that goes on from one block to the next, and how much memory was taken for that.
+    whole: Vec<u8>
+    room: u64
+}
+
+fn Place.new() -> Place { Place { done: 0, slab: 0, block: 0, at: 0, len: 0, buf: std.bytes.Bytes.new(), is_loaded: false, has_room: false, call: .None, whole: [], room: 0 } }
+
+/// Moves on to the next row. False if there's none yet. If it stops, do it again.
+fn Rack.next(mut x: Rack, s: store.Store, mut r: Place, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
+    if r.done == x.count { return false }
+    if r.len > 0 || is_whole(r.whole) {
+        r.at += r.len
+        r.len = 0
+        r.whole.clear()
+    }
+    while r.slab < x.slabs.len() {
+        if r.at < x.slabs[r.slab].bytes.len() {
+            r.len = record_len(x.slabs[r.slab].bytes.view_of()[r.at..])
+            r.done += 1
+            return true
+        }
+        r.slab += 1
+        r.at = if r.slab == x.slabs.len() { store.TEMP_HEAD } else { 0 }
+    }
+    if r.at == 0 { r.at = store.TEMP_HEAD }
+    x.next_on_tape(s, mut r, mut p)?
+    r.done += 1
+    true
+}
+
+priv fn Rack.next_on_tape(mut x: Rack, s: store.Store, mut r: Place, mut p: Purse) fails { store.Stop, expr.Error } {
+    loop {
+        let on_disk = r.block < x.recorder.tape.blocks.len()
+        if on_disk && !r.is_loaded { x.load(s, mut r, mut p)? }
+        let bytes: [u8] = if on_disk { r.buf } else { x.recorder.out }
+        if r.at >= bytes.len {
+            // Everything up to `count` was added, so there's more.
+            if !on_disk { fail damaged_file() }
+            r.block += 1
+            r.at = store.TEMP_HEAD
+            r.is_loaded = false
+            continue
+        }
+        let rest = bytes[r.at..]
+        if r.whole.is_empty() && rest.len >= RECORD_HEAD {
+            let len = record_len(rest)
+            if len <= rest.len {
+                r.len = len
+                return
+            }
+        }
+        let want = if r.whole.len() < RECORD_HEAD { RECORD_HEAD } else { record_len(r.whole) }
+        if want > x.recorder.tape.longest { fail damaged_file() }
+        if want > r.room {
+            p.must(s, want - r.room)?
+            r.room = want
+            r.whole.reserve(want - r.whole.len())
+        }
+        let some = std.num.min(want - r.whole.len(), rest.len)
+        r.whole.push_bytes(rest[..some])
+        r.at += some
+        if is_whole(r.whole) { return }
+    }
+}
+
+/// Reads the block that the reader is at.
+priv fn Rack.load(mut x: Rack, s: store.Store, mut r: Place, mut p: Purse) fails { store.Stop, expr.Error } {
+    if r.call.is_none() {
+        // The last one may still be on its way out.
+        if r.block + 1 == x.recorder.tape.blocks.len() { x.recorder.wait(s)? }
+        if !r.has_room {
+            p.must(s, s.temp_block())?
+            r.has_room = true
+        }
+        let b = std.mem.replace(mut r.buf, std.bytes.Bytes.new())
+        b.reserve(s.temp_block())
+        r.call = .Some(s.read_temp(x.recorder.tape.id, r.block, x.recorder.tape.blocks[r.block], b))
+    }
+    if result_of(s, mut r.call)? is .Some(b) { r.buf = b }
+    r.is_loaded = true
+}
+
+/// The reader's row.
+@inline fn Rack.record(x: Rack, r: Place) -> [u8] from { x, r } {
+    if r.len == 0 { return r.whole.view_of() }
+    let bytes: [u8] = if r.slab < x.slabs.len() { x.slabs[r.slab].bytes } else if r.block < x.recorder.tape.blocks.len() { r.buf } else { x.recorder.out }
+    bytes[r.at..r.at + r.len]
+}
+
+fn Place.close(mut r: Place, s: store.Store, mut p: Purse) {
+    if r.has_room { let_go_of_buffer(s, mut p, mut r.call) }
+    p.give(r.room)
+    r = Place.new()
+}

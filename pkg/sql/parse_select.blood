@@ -13,18 +13,18 @@ pub fn Parser.starts_select(mut p: Parser) -> bool {
 pub fn Parser.select_goes_on(p: Parser) -> bool { p.tok() is .Union | .Intersect | .Except | .Order | .Limit | .Offset | .Fetch | .For }
 
 pub fn Parser.select(mut p: Parser) -> Id<Select> fails { Error } {
-    let with_at = p.with_clause()?
-    p.select_rest(with_at)?
+    let (with, at) = p.with_clause()?
+    p.select_rest(with, at)?
 }
 
-/// A query after its WITH, which was at `with_at`.
-pub fn Parser.select_rest(mut p: Parser, with_at: u32) -> Id<Select> fails { Error } {
+/// A query after its WITH.
+pub fn Parser.select_rest(mut p: Parser, with: List<With>, with_at: u32) -> Id<Select> fails { Error } {
     p.enter()?
     let first = p.select_part()?
     let id = p.select_after(first)?
-    if with_at != NOWHERE {
-        if p.ast.select(id).has_with { fail p.wrong("multiple WITH clauses not allowed", with_at) }
-        p.ast.selects[id.at].has_with = true
+    if with.len > 0 {
+        if p.ast.select(id).with.len > 0 { fail p.wrong("multiple WITH clauses not allowed", with_at) }
+        p.add_with(id, with)?
     }
     p.leave()
     id
@@ -218,10 +218,8 @@ priv fn Parser.into_table(mut p: Parser) fails { Error } {
 
 priv fn Parser.group_by(mut p: Parser) -> List<Expr> fails { Error } {
     let _ = p.expect(.By)?
-    if p.tok() is .All | .Distinct {
-        if p.tok() is .Distinct { p.cannot("GROUP BY DISTINCT", p.at()) }
-        let _ = p.skip()
-    }
+    // They matter only to grouping sets.
+    if p.tok() is .All | .Distinct { let _ = p.skip() }
     p.group_items()?
 }
 
@@ -464,12 +462,11 @@ priv fn Parser.from_simple(mut p: Parser) -> Id<From> fails { Error } {
         return item
     }
     if p.tok() is .Lateral {
-        p.cannot("LATERAL", p.at())
         let _ = p.skip()
         if p.tok() is .LParen {
             let at = p.at()
             let select = p.select_in_parens()?
-            let item = p.add_from(.Subquery { select }, at)?
+            let item = p.add_from(.Subquery { select, lateral: true }, at)?
             p.with_alias(item)?
             return item
         }
@@ -486,17 +483,17 @@ priv fn Parser.from_parens(mut p: Parser) -> Id<From> fails { Error } {
         let select = p.select()?
         let _ = p.expect(.RParen)?
         p.leave()
-        return p.add_from(.Subquery { select }, at)?
+        return p.add_from(.Subquery { select, lateral: false }, at)?
     }
     let bare_join = false
     let first = if p.tok() is .LParen {
         let inner = p.from_parens()?
-        if p.ast.from(inner).source is .Subquery { select } {
+        if p.ast.from(inner).source is .Subquery { select, .. } {
             if p.tok() is .RParen || p.select_goes_on() {
                 let whole = if p.tok() is .RParen { select } else { p.select_after(select)? }
                 let _ = p.expect(.RParen)?
                 p.leave()
-                return p.add_from(.Subquery { select: whole }, at)?
+                return p.add_from(.Subquery { select: whole, lateral: false }, at)?
             }
         } else {
             bare_join = true
@@ -739,31 +736,64 @@ priv fn Parser.table_of(mut p: Parser, path: Path, at: u32, only: bool) -> Id<Fr
 
 // WITH
 
-/// Reads WITH, which we can't do yet, and says where it was.
-pub fn Parser.with_clause(mut p: Parser) -> u32 fails { Error } {
-    if !(p.tok() is .With | .WithLa) { return NOWHERE }
+/// WITH, if there is one, and where it was.
+pub fn Parser.with_clause(mut p: Parser) -> (List<With>, u32) fails { Error } {
+    if !(p.tok() is .With | .WithLa) { return (List {}, NOWHERE) }
     let at = p.skip()
-    p.cannot("WITH queries", at)
+    let recursive = false
     if p.tok() is .Recursive {
         let _ = p.peek()
-        if p.ahead is .Some(t) && t.is_column_name() { let _ = p.skip() }
+        if p.ahead is .Some(t) && t.is_column_name() {
+            let _ = p.skip()
+            recursive = true
+        }
     }
+    let mark = p.mark()
+    let start = p.froms_so_far()
     loop {
-        p.with_query()?
-        if !p.eat(.Comma) { return at }
+        let one = p.with_query(at)?
+        p.ast.withs[one.at].recursive = recursive
+        p.ast.withs[one.at].known.from = if recursive { start } else { p.froms_so_far() }
+        p.push(one)
+        if !p.eat(.Comma) { return (p.list_since(mark), at) }
     }
 }
 
-priv fn Parser.with_query(mut p: Parser) fails { Error } {
-    let _ = p.name()?
-    let _ = p.optional_names()?
+pub fn Parser.froms_so_far(p: Parser) -> u32 { p.ast.froms.len().to_u32() }
+
+/// Its names are known up to here.
+pub fn Parser.end_with(mut p: Parser, with: List<With>) {
+    for i in 0..with.len {
+        let id = p.ast.item(with, i)
+        p.ast.withs[id.at].known.to = p.froms_so_far()
+    }
+}
+
+priv fn Parser.with_query(mut p: Parser, clause: u32) -> Id<With> fails { Error } {
+    let at = p.at()
+    let name = p.name()?
+    let columns = p.optional_names()?
     let _ = p.expect(.As)?
-    if p.eat(.Not) { let _ = p.expect(.Materialized)? } else { let _ = p.eat(.Materialized) }
+    let kept: Kept = if p.eat(.Not) {
+        let _ = p.expect(.Materialized)?
+        .No
+    } else if p.eat(.Materialized) { .Yes } else { .Default }
     let _ = p.expect(.LParen)?
     p.enter()?
-    let _ = p.preparable()?
+    let start = p.at()
+    let inside = Stretch { from: p.froms_so_far() }
+    let stmt = p.preparable()?
+    inside.to = p.froms_so_far()
     p.leave()
     let _ = p.expect(.RParen)?
+    p.search_and_cycle()?
+    let .Select { select } = p.ast.stmt(stmt) else { fail p.cannot_parse("statements that change rows in WITH", start) }
+    append(mut p.ast.withs, With { recursive: false, name, at, columns, kept, select, clause, inside, known: Stretch {} })
+}
+
+/// Only reads them.
+priv fn Parser.search_and_cycle(mut p: Parser) fails { Error } {
+    if p.tok() is .Search | .Cycle { p.cannot("SEARCH and CYCLE", p.at()) }
     if p.eat(.Search) {
         if !p.eat(.Breadth) { let _ = p.expect(.Depth)? }
         let _ = p.expect(.First)?

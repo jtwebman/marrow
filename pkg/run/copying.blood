@@ -54,10 +54,11 @@ fn check_copy(ast: sql.Ast, c: sql.Copy) fails { expr.Error } {
 /// The columns that a COPY names, or all.
 priv fn copied_columns(ast: sql.Ast, c: sql.Copy, t: catalog.Table) -> Vec<u32> fails { expr.Error } {
     let out: Vec<u32> = []
-    if c.columns.len == 0 { for i in 0..t.columns.len() { out.push(i.to_u32()) } }
+    if c.columns.len == 0 { for i in 0..t.columns.len() { if t.columns[i].generated.is_none() { out.push(i.to_u32()) } } }
     for i in 0..c.columns.len {
         let name: str = ast.name(c.columns, i).to_owned()
         let .Some(column) = t.column(name) else { fail no_such_column(t, name, 0) }
+        if t.columns[column].generated.is_some() { fail expr.Error { code: "42P10", message: "column \"$name\" is a generated column", detail: "Generated columns cannot be used in COPY." } }
         if out.contains(column) { fail refused("42701", "column \"$name\" specified more than once") }
         out.push(column)
     }
@@ -65,20 +66,26 @@ priv fn copied_columns(ast: sql.Ast, c: sql.Copy, t: catalog.Table) -> Vec<u32> 
 }
 
 /// Checks a COPY. The plan is that of its query, or what reads or fills the table.
-fn plan_copy(ast: sql.Ast, c: sql.Copy, target: Option<catalog.Table>, sources: Sources, env: types.Env, read_only: bool) -> (Plan, Copying) fails { expr.Error } {
-    let set = Setting { params: expr.Params.none(), env: env.clone() }
+fn plan_copy(ast: sql.Ast, c: sql.Copy, target: Option<catalog.Table>, sources: Sources, env: types.Env, blind: [u32], read_only: bool) -> (Plan, Copying) fails { expr.Error } {
+    let set = Setting.new(Sources {}, expr.Params.none(), env, blind)?
     if c.query is .Some(stmt) {
         let options = copy.Options.read(ast, c)?
-        let p = plan(ast, stmt, target, sources, set.params, env)?
+        let p = plan(ast, stmt, target, sources, set.params, env, blind)?
         if !p.gives_rows() { fail refused("0A000", "COPY query must have a RETURNING clause") }
         let names: Vec<str> = []
         for x in p.outputs() { names.push(x.name.clone()) }
         return (p, Copying { forced: options.forced(names, names, "")?, options, table: "", names, columns: [] })
     }
-    if sources.missing is .Some(e) { fail e.clone() }
-    let .Some(t) = if c.into { target } else { sources.tables.get_cloned(0) } else { fail unsupported("this statement", 0) }
+    let read: Option<catalog.Table> = if c.into { target } else { .None }
+    if !c.into && sources.all.len() > 0 {
+        match sources.all[0].table {
+            .Ok(t) => read = .Some(t.clone())
+            .Err(e) => fail e.clone()
+        }
+    }
+    let .Some(t) = read else { fail unsupported("this statement", 0) }
     let shape = Shape.new(t)?
-    let filter: Option<expr.Program> = if c.filter is .Some(f) { .Some(copy_filter(ast, f, shape, set)?) } else { .None }
+    let filter: Option<expr.Program> = if c.filter is .Some(f) { .Some(copy_filter(ast, f, shape, mut set)?) } else { .None }
     let columns = copied_columns(ast, c, t)?
     if c.into && read_only { fail refused("25006", "cannot execute COPY FROM in a read-only transaction") }
     let options = copy.Options.read(ast, c)?
@@ -87,24 +94,31 @@ fn plan_copy(ast: sql.Ast, c: sql.Copy, target: Option<catalog.Table>, sources: 
     let known: Vec<str> = []
     for x in t.columns { known.push(x.name.clone()) }
     let how = Copying { forced: options.forced(names, known, t.name)?, options: options.clone(), table: t.name.clone(), names, columns: [] }
-    if !c.into { return (.Query(plan_table(ast, shape, columns, set)?), how) }
+    if !c.into { return (.Query(plan_table(ast, shape, columns, mut set)?), how) }
     let i = plan_fill(shape, columns, filter, options.has_default(), mut set)?
     for k in columns {
         let x = t.columns[k]
-        how.columns.push(copy.InColumn { name: x.name.clone(), of: x.of, typmod: x.typmod, has_default: x.default.is_some() })
+        how.columns.push(copy.InColumn { name: x.name.clone(), of: x.of, typmod: x.typmod, has_default: x.default.is_some() || x.identity.is_some() })
     }
     (.Insert(i), how)
 }
 
-priv fn copy_filter(ast: sql.Ast, f: sql.Id<sql.Expr>, shape: Shape, set: Setting) -> expr.Program fails { expr.Error } {
+priv fn copy_filter(ast: sql.Ast, f: sql.Id<sql.Expr>, shape: Shape, mut set: Setting) -> expr.Program fails { expr.Error } {
     // It's asked before NOT NULL is checked.
     let table = shape.table.named(.None)
     for i in 0..table.columns.len() { table.columns[i].not_null = false }
     let scope = expr.Scope { tables: [table] }
-    let b = expr.Binder.new(ast, scope, set.params, set.env)
+    let b = set.binder(ast, scope)
     let x = b.condition(f, .CopyWhere)?
     let t = (move b).finish()?
-    t.compile(x, .Filter)?
+    let p = t.compile(x, .Filter)?
+    let read: Vec<expr.Place> = []
+    p.add_columns(mut read)
+    for at in read {
+        let c = shape.table.columns[at.column]
+        if c.generated.is_some() { fail expr.Error { code: "42P10", message: "generated columns are not supported in COPY FROM WHERE conditions", detail: "Column \"${c.name}\" is a generated column." } }
+    }
+    p
 }
 
 /// An INSERT whose rows come from outside.

@@ -13,7 +13,11 @@ pub fn Parser.statements(mut p: Parser) fails { Error } {
     }
 }
 
-pub fn Parser.add_stmt(mut p: Parser, stmt: Stmt) -> Id<Stmt> { append(mut p.ast.stmts, stmt) }
+pub fn Parser.add_stmt(mut p: Parser, stmt: Stmt) -> Id<Stmt> {
+    let before = p.ast.reads.len()
+    p.ast.reads.push(Stretch { from: if before == 0 { 0 } else { p.ast.reads[before - 1].to }, to: p.froms_so_far() })
+    append(mut p.ast.stmts, stmt)
+}
 
 /// Stands in the tree for what `cannot` refused. Nobody gets to see it.
 pub fn Parser.nothing(mut p: Parser) -> Id<Stmt> { p.add_stmt(.Checkpoint { options: List {} }) }
@@ -75,7 +79,18 @@ priv fn Parser.statement(mut p: Parser) -> Id<Stmt> fails { Error } {
             let name = p.name()?
             p.add_stmt(.Deallocate { name: .Some(name) })
         }
-        .Alter | .Prepare | .Execute | .Declare | .Fetch | .Move | .Close | .Grant | .Revoke | .Cluster | .Repack | .Reindex | .Comment | .Security | .Lock | .Listen | .Unlisten | .Notify | .Load | .Discard | .Do | .Call | .Refresh | .Reassign | .Import | .Wait => {
+        .Discard => {
+            let _ = p.skip()
+            let what: Discarded = match p.tok() { .All => .All, .Plans => .Plans, .Sequences => .Sequences, .Temp | .Temporary => .Temp, _ => fail p.unexpected() }
+            let _ = p.skip()
+            p.add_stmt(.Discard { what })
+        }
+        .Alter => {
+            let at = p.skip()
+            if p.tok() is .Sequence { return p.alter_sequence()? }
+            fail p.cannot_parse("ALTER", at)
+        }
+        .Prepare | .Execute | .Declare | .Fetch | .Move | .Close | .Grant | .Revoke | .Cluster | .Repack | .Reindex | .Comment | .Security | .Lock | .Listen | .Unlisten | .Notify | .Load | .Do | .Call | .Refresh | .Reassign | .Import | .Wait => {
             fail p.cannot_parse(p.shown_word(), p.at())
         }
         _ => p.preparable()?
@@ -84,29 +99,34 @@ priv fn Parser.statement(mut p: Parser) -> Id<Stmt> fails { Error } {
 
 /// What can be prepared, explained, copied and put in WITH.
 pub fn Parser.preparable(mut p: Parser) -> Id<Stmt> fails { Error } {
-    let with_at = p.with_clause()?
-    match p.tok() {
-        .Insert => p.insert()?
-        .Update => p.update()?
-        .Delete => p.delete()?
+    let start = p.froms_so_far()
+    let (with, with_at) = p.with_clause()?
+    let id = match p.tok() {
+        .Insert => p.insert(with)?
+        .Update => p.update(with)?
+        .Delete => p.delete(with)?
         .Merge => fail p.cannot_parse("MERGE", p.at())
         .Select | .Values | .Table | .LParen => {
-            let select = p.select_rest(with_at)?
+            let select = p.select_rest(with, with_at)?
             p.add_stmt(.Select { select })
         }
         _ => fail p.unexpected()
     }
+    // The queries of its WITH are statements too, and came first.
+    p.ast.reads[id.at].from = start
+    id
 }
 
 // INSERT, UPDATE and DELETE
 
-priv fn Parser.insert(mut p: Parser) -> Id<Stmt> fails { Error } {
+priv fn Parser.insert(mut p: Parser, with: List<With>) -> Id<Stmt> fails { Error } {
     let _ = p.skip()
     let _ = p.expect(.Into)?
     let into = p.qualified_name()?
     if p.eat(.As) { p.name_table(into)? }
     let columns: List<Place> = List {}
     let source: Option<Id<Select>> = .None
+    let overriding: Option<Overriding> = .None
     if p.eat(.Default) {
         let _ = p.expect(.Values)?
     } else {
@@ -116,16 +136,17 @@ priv fn Parser.insert(mut p: Parser) -> Id<Stmt> fails { Error } {
                 columns = p.places_in_parens()?
             }
         }
-        if p.tok() is .Overriding {
-            p.cannot("OVERRIDING", p.skip())
-            if !p.eat(.User) { let _ = p.expect(.System)? }
+        if p.eat(.Overriding) {
+            overriding = .Some(if p.eat(.User) { .User } else { .System })
+            if overriding is .Some(.System) { let _ = p.expect(.System)? }
             let _ = p.expect(.Value)?
         }
         source = .Some(p.select()?)
     }
     if p.tok() is .On { p.on_conflict()? }
     let returning = p.returning()?
-    p.add_stmt(.Insert(Insert { into, columns, source, returning }))
+    p.end_with(with)
+    p.add_stmt(.Insert(Insert { with, into, columns, overriding, source, returning }))
 }
 
 priv fn Parser.name_table(mut p: Parser, table: Id<From>) fails { Error } {
@@ -138,7 +159,7 @@ priv fn Parser.on_conflict(mut p: Parser) fails { Error } {
     p.cannot("ON CONFLICT", p.skip())
     let _ = p.expect(.Conflict)?
     if p.tok() is .LParen {
-        p.index_elements()?
+        let _ = p.index_keys()?
         let _ = p.where_clause()?
     } else if p.eat(.On) {
         let _ = p.expect(.Constraint)?
@@ -157,33 +178,10 @@ priv fn Parser.on_conflict(mut p: Parser) fails { Error } {
     }
 }
 
-/// `(a, (b + 1) COLLATE "C" text_ops DESC NULLS FIRST)`, only to check it.
-priv fn Parser.index_elements(mut p: Parser) fails { Error } {
-    let _ = p.expect(.LParen)?
-    loop {
-        if p.tok() is .LParen {
-            let _ = p.expr_in_parens()?
-        } else if p.starts_special_call() || p.is_call() {
-            let _ = p.bare_call()?
-        } else {
-            let _ = p.name()?
-        }
-        if p.eat(.Collate) { let _ = p.dotted_name()? }
-        if p.cur.is_column_name() {
-            let _ = p.dotted_name()?
-            if p.tok() is .LParen { let _ = p.storage_options()? }
-        }
-        if !p.eat(.Asc) { let _ = p.eat(.Desc) }
-        let _ = p.nulls_order()?
-        if !p.eat(.Comma) { break }
-    }
-    let _ = p.expect(.RParen)?
-}
-
 /// Whether a function call starts here, for places where the only other thing is a column's name.
-priv fn Parser.is_call(mut p: Parser) -> bool {
+pub fn Parser.is_call(mut p: Parser) -> bool {
     if p.cur.is_function_name() && p.peek() is .LParen { return true }
-    p.cur.is_column_name() && p.peek() is .Dot || p.cur.is_function_name() && !p.cur.is_column_name()
+    p.cur.is_column_name() && p.peek() is .Dot | .LBracket || p.cur.is_function_name() && !p.cur.is_column_name()
 }
 
 /// `a, b.c[1]`
@@ -246,7 +244,7 @@ priv fn Parser.where_or_cursor(mut p: Parser) -> Option<Id<Expr>> fails { Error 
     p.where_clause()?
 }
 
-priv fn Parser.update(mut p: Parser) -> Id<Stmt> fails { Error } {
+priv fn Parser.update(mut p: Parser, with: List<With>) -> Id<Stmt> fails { Error } {
     let _ = p.skip()
     let table = p.changed_table()?
     let _ = p.expect(.Set)?
@@ -254,17 +252,19 @@ priv fn Parser.update(mut p: Parser) -> Id<Stmt> fails { Error } {
     let sources: List<From> = if p.eat(.From) { p.from_list()? } else { List {} }
     let filter = p.where_or_cursor()?
     let returning = p.returning()?
-    p.add_stmt(.Update(Update { table, assigns, sources, filter, returning }))
+    p.end_with(with)
+    p.add_stmt(.Update(Update { with, table, assigns, sources, filter, returning }))
 }
 
-priv fn Parser.delete(mut p: Parser) -> Id<Stmt> fails { Error } {
+priv fn Parser.delete(mut p: Parser, with: List<With>) -> Id<Stmt> fails { Error } {
     let _ = p.skip()
     let _ = p.expect(.From)?
     let table = p.changed_table()?
     let sources: List<From> = if p.eat(.Using) { p.from_list()? } else { List {} }
     let filter = p.where_or_cursor()?
     let returning = p.returning()?
-    p.add_stmt(.Delete(Delete { table, sources, filter, returning }))
+    p.end_with(with)
+    p.add_stmt(.Delete(Delete { with, table, sources, filter, returning }))
 }
 
 priv fn Parser.returning(mut p: Parser) -> Option<Returning> fails { Error } {
@@ -548,10 +548,10 @@ priv fn Parser.word_value(mut p: Parser) -> Id<Expr> fails { Error } {
     p.add(.Const { value: .String(word), token: NOWHERE, negated: false }, at)?
 }
 
-priv fn Parser.starts_number(p: Parser) -> bool { p.tok() is .IntLit | .NumLit | .Plus | .Minus }
+pub fn Parser.starts_number(p: Parser) -> bool { p.tok() is .IntLit | .NumLit | .Plus | .Minus }
 
 /// A number with or without a sign, at the sign.
-priv fn Parser.number(mut p: Parser) -> Id<Expr> fails { Error } {
+pub fn Parser.number(mut p: Parser) -> Id<Expr> fails { Error } {
     let at = p.at()
     let negated = p.eat(.Minus)
     if !negated { let _ = p.eat(.Plus) }

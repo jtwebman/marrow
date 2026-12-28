@@ -39,6 +39,15 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **The library starts no threads.**
 - **`time with time zone` is left out for now.** Postgres's own manual advises against it, and hardly any app uses it. It's `0A000`, and so is `CURRENT_TIME`, which gives one; `LOCALTIME` works.
 - **How much disk is set aside** grows with the database, and belongs to the kind of storage. The user asked for a small start.
+- **0.0.1 goes out without ordinary indexes, the memory limit for computed values, small new databases and regular expressions.** The user asked for a release once the bugs are fixed, and those four would hold it up. They come in 0.0.2.
+- **`WITH RECURSIVE` with `UNION` tells repeated rows apart by 128 bits of a secret hash** instead of the rows themselves, so it needs 16 bytes a row however long the rows are. Among a billion rows, the odds of taking a new row for an old one are less than one in 10^20. It must fit in memory until S6-3f.
+- **New tables for how languages sort need a dump and load,** as a new file format does, until there's a way to rebuild indexes.
+
+- **The numbers of a sequence belong to no transaction** (S6-8). They're taken in batches of 32 to 1,024 and only go out once a row that's past them is on disk. That way nobody waits for another transaction, hardly anyone waits for the disk, and no number comes twice. The price is a gap of at most two batches after a crash; Postgres leaves out up to 32.
+- **`CACHE` of a sequence does nothing.** Sessions of Postgres set numbers aside with it, so that they needn't share one place. Here all share one in memory, and skipping numbers would only surprise people.
+- **A generated column must say `STORED`.** Postgres takes one without a word as `VIRTUAL` since 18. Quietly storing it would be something else, for example for a program that reads what the database says about it, so it's refused until we have both.
+- **System tables are never stored** (S4-3c). Each row of `pg_class` and its like is made from our own catalog when it's read, so they can't disagree. Nobody can change them by hand, not even a superuser: that only breaks databases in Postgres. `adbin` and its like hold SQL, not Postgres's inner form, because no program outside Postgres can read that.
+- **The catalog has format 6.** Older files need a dump and load.
 
 ## Where it runs
 - **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.
@@ -105,6 +114,7 @@ Each step starts before the next is needed, and ends by itself once there's room
 4. **Server:** simple and prepared queries, `COPY`, error codes, and text and binary values. Test with `psql`, `pgbench`, psycopg and node-postgres, and kill the server mid-write over and over to check ACID for real. Run many writers at once and check the results against the isolation rules.
 5. **Go/no-go, after step 6** (the user's call, 2026-12-27: everything works first, then we test connections and speed): pass every ACID test, stay up when flooded with connections, starved of memory or out of disk, lose no confirmed commit when killed at random over and over, and beat stock Postgres on simple `pgbench` lookups at 1, 8 and 32 clients with full durability on. If it can't after tuning, stop and rethink. Until then we don't benchmark, but new code still has to have a design that can be fast: no work per row or per connection that we already know we'd have to throw away.
 6. **Wider SQL:** serializable transactions, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, JSONB, arrays, dates, and the system tables that ORMs and `\d` read. This comes before step 5.
+   **System tables are only a way to read our own catalog** (the user's idea, 2026-12-27). `pg_class`, `information_schema` and the like aren't stored anywhere: their rows are made while a query reads them, from the format we keep anyway, in the query's own snapshot. So nothing has to be kept the same twice, and our format stays free to change. A condition such as `attrelid = 'users'::regclass` goes straight to that table. They're read-only, and we only make those that tools ask for.
    **UUIDs:** Postgres 19's own functions, `uuidv7()`, `uuidv4()` and `gen_random_uuid()` (the user's call, 2026-12-27). Our docs and examples use version 7: it sorts by time, so new rows go to the end of the tree instead of all over it.
    **Search is built in** (the user's wish, 2026-12-27), so nobody needs an extension or a second server:
    - **By words:** an index with BM25 ranking, tokenizers for many languages and for parts of words, typing mistakes, phrases and highlighting. Postgres's own `tsvector` search too, for programs that use it.

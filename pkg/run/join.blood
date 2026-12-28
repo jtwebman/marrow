@@ -29,11 +29,13 @@ struct Join {
     /// What rows must do to come out, matched or not.
     after: Option<expr.Program>
     out: Vec<expr.Place>
+    /// The query counts on the order in which looking rows up gives them, so it can't do anything else.
+    keeps_order: bool
 }
 
 struct Reach {
-    /// About the right table's own columns. The values are worked out from the left row.
-    pins: Vec<expr.Pin>
+    /// The way to the right table's rows. The values of its tests are worked out from the left row.
+    path: Path
     /// All that two rows must do to match.
     filter: Option<expr.Program>
 }
@@ -41,13 +43,21 @@ struct Reach {
 /// A program and what it runs on, or nothing.
 priv struct Test { machine: expr.Machine }
 
+/// Its side, the key's next value, and what the purse counted before.
+@derive(Copy)
+priv struct Taken { side: u64, next: u64, before: u64 }
+
 priv fn Test.shed(mut t: Test) { t.machine.shed() }
 
 priv fn Test.new(p: Option<expr.Program>, x: With) -> Test { Test { machine: if p is .Some(q) { expr.Machine.new(q, x.params) } else { expr.Machine.idle() } } }
 
-/// A side that isn't there is all null.
-priv fn run_on(s: store.Store, p: expr.Program, mut m: expr.Machine, rows: [Vec<types.Value>], there: (bool, bool), x: With, mut memory: Purse) fails { expr.Error } {
+/// A side that isn't there is all null. If it stops, do it again.
+priv fn run_on(s: store.Store, p: expr.Program, mut m: expr.Machine, rows: [Vec<types.Value>], there: (bool, bool), x: With, mut memory: Purse) fails { store.Stop, expr.Error } {
     loop {
+        if m.is_inquiring(p) {
+            let v = memory.inquiring.answer_for(mut m, p)?
+            m.give(p, v)
+        }
         let wants = m.run(p, x.params, x.env, mut memory.meter) { input, mut into => {
             if input is .Column(place) && is_there(there, place.table) {
                 if expr.heft(rows[place.table][place.column]) > 0 { return false }
@@ -58,18 +68,20 @@ priv fn run_on(s: store.Store, p: expr.Program, mut m: expr.Machine, rows: [Vec<
         match wants {
             .None => return
             .Some(.Room(n)) => memory.lend(s, n)?
+            .Some(.Query(question)) => m.answer(p, memory.ask(s, question, m.asked(p))? ?? fail .Again)
             .Some(.Column(place)) => {
                 memory.charge(s, expr.heft(rows[place.table][place.column]))?
                 m.give(p, rows[place.table][place.column].clone())
             }
-            .Some(.Aggregate(_)) => return
+            .Some(.Inquiry) => ()
+            .Some(.Aggregate(_) | .Grouped(_)) => return
         }
     }
 }
 
 priv fn is_there(there: (bool, bool), side: u32) -> bool { if side == 0 { there.0 } else { there.1 } }
 
-priv fn Test.passes(mut t: Test, s: store.Store, p: Option<expr.Program>, rows: [Vec<types.Value>], there: (bool, bool), x: With, mut memory: Purse) -> bool fails { expr.Error } {
+priv fn Test.passes(mut t: Test, s: store.Store, p: Option<expr.Program>, rows: [Vec<types.Value>], there: (bool, bool), x: With, mut memory: Purse) -> bool fails { store.Stop, expr.Error } {
     let .Some(q) = p else { return true }
     run_on(s, q, mut t.machine, rows, there, x, mut memory)?
     t.machine.is_true(q)
@@ -102,14 +114,27 @@ priv enum Meeting {
     Done
 }
 
+/// What's left to do for the rows in `rows`.
+@derive(Copy)
+priv enum Pending {
+    No
+    /// Whether they match, and then to give them out. `held` is the place of the one that's held, if one is.
+    Match { held: Option<u64> }
+    /// Giving them out, or one with nulls for the side that isn't there.
+    Tell { left: bool, right: bool }
+}
+
 struct Joiner {
     now: Meeting
+    trial: Pending
     inputs: Vec<Work>
     feeds: Vec<Feed>
     /// The rows that are being compared, left and right.
     rows: Vec<Vec<types.Value>>
     key: Vec<u8>
     keys: Vec<Vec<expr.Machine>>
+    /// A row that was taken and whose key isn't there yet: a key can ask for something and stop.
+    taken: Option<Taken>
     filter: Test
     after: Test
     made: Vec<types.Value>
@@ -125,7 +150,9 @@ struct Joiner {
 
     // Finding by key.
     picker: Vec<Picker>
-    pins: Vec<expr.Machine>
+    tests: Vec<expr.Machine>
+    /// What the tests before this gave for the row that was taken.
+    values: Vec<Option<types.Value>>
     reach: Test
     looks: u64
     /// So many looks are cheaper than reading the whole table, once that's known.
@@ -161,39 +188,43 @@ struct Joiner {
     is_kept: bool
 }
 
-fn Joiner.new(steps: [Step], p: Join, x: With, share: u64) -> Joiner {
+fn Joiner.new(steps: Steps, p: Join, x: With, share: u64) -> Joiner {
     let bytes = batch_size(share)
     let k = Joiner {
-        now: .Gathering, inputs: [Work.new(steps, p.left, x, share), Work.new(steps, p.right, x, share)], feeds: [], rows: [[], []], key: [], keys: [[], []], filter: Test.new(p.filter, x), after: Test.new(p.after, x), made: []
-        purse: Purse.new(share.saturating_sub(2 * bytes)), is_grouped: false, group: 0, seed: .None, turns: 0, picker: [], pins: [], reach: Test.new(.None, x), looks: 0, enough: x.most_looks, sides: [Side.new(), Side.new()], held: 0, chunk: 0, entry: 0
+        now: .Gathering, trial: .No, inputs: [Work.new(steps, p.left, x, share), Work.new(steps, p.right, x, share)], feeds: [], rows: [[], []], key: [], keys: [[], []], taken: .None, filter: Test.new(p.filter, x), after: Test.new(p.after, x), made: []
+        purse: Purse.new(share.saturating_sub(2 * bytes)), is_grouped: false, group: 0, seed: .None, turns: 0, picker: [], tests: [], values: [], reach: Test.new(.None, x), looks: 0, enough: if p.keeps_order { .Some(std.u64.MAX) } else { x.most_looks }, sides: [Side.new(), Side.new()], held: 0, chunk: 0, entry: 0
         is_turned: false, matched: false, candidate: .None, rest: 0, sorters: [], purses: [], due: .None, is_sorted: [false, false], has_record: [false, false], is_over: [false, false], is_last: false, is_first: true
         again: Spool.new(), later: Spool.new(), is_kept: false
     }
-    for _ in 0..2 { k.feeds.push(Feed { batch: Batch.of(ENOUGH_ROWS, bytes), at: 0, ended: false }) }
+    for _ in 0..2 { k.feeds.push(Feed { batch: Batch.of(steps.at_once, bytes), at: 0, ended: false }) }
     for e in p.keys {
         k.keys[0].push(expr.Machine.new(e.left, x.params))
         k.keys[1].push(expr.Machine.new(e.right, x.params))
     }
-    if p.reach is .Some(r) && steps[p.right] is .Table { pick } {
+    if p.reach is .Some(r) && steps.all[p.right] is .Table { pick } {
         k.now = .Looking
-        k.picker.push(Picker.new(pick, x))
-        for pin in r.pins { k.pins.push(expr.Machine.new(pin.value, x.params)) }
+        k.picker.push(Picker.new(pick, r.path, x))
+        for t in r.path.tests { k.tests.push(if t.how is .Is { value, .. } { expr.Machine.new(value, x.params) } else { expr.Machine.idle() }) }
         k.reach = Test.new(r.filter, x)
     }
     k
 }
 
-fn Joiner.step(mut k: Joiner, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], p: Join, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+fn Joiner.step(mut k: Joiner, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Join, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if !(k.trial is .No) {
+        k.finish_trial(s, p, x, mut out)?
+        if k.now is .Looking { k.end_match(1) }
+    }
     loop {
         if out.is_full() { return true }
         match k.now {
-            .Looking => k.look(s, mut w, v, steps, p, x, mut out)?
-            .Gathering => k.gather(s, mut w, v, steps, p, x, mut out)?
+            .Looking => k.look(s, mut w, v, mut h, steps, p, x, mut out)?
+            .Gathering => k.gather(s, mut w, v, mut h, steps, p, x, mut out)?
             .Preparing => k.prepare(s)?
-            .Passing => k.pass(s, mut w, v, steps, p, x, mut out)?
+            .Passing => k.pass(s, mut w, v, mut h, steps, p, x, mut out)?
             .Rest | .GroupRest => k.tell_rest(s, p, x, mut out)?
             .Moving => k.move_chunks(s)?
-            .Sorting => k.sort(s, mut w, v, steps, p, x, mut out)?
+            .Sorting => k.sort(s, mut w, v, mut h, steps, p, x, mut out)?
             .Matching => k.meet(s, p, x, mut out)?
             .Filling => k.fill(s)?
             .Grouping => k.group(s, p, x, mut out)?
@@ -228,7 +259,7 @@ priv fn Joiner.let_go(mut k: Joiner, s: store.Store) {
     k.after.machine = expr.Machine.idle()
     k.reach.machine = expr.Machine.idle()
     k.keys = [[], []]
-    k.pins = []
+    k.tests = []
     k.picker = []
     k.purse.close(s)
     for i in 0..k.sorters.len() {
@@ -275,7 +306,7 @@ priv fn Joiner.drop_turn(mut k: Joiner) {
         for i in 0..k.keys[side].len() { k.keys[side][i].shed() }
         k.rows[side].clear()
     }
-    for i in 0..k.pins.len() { k.pins[i].shed() }
+    for i in 0..k.tests.len() { k.tests[i].shed() }
     k.filter.shed()
     k.after.shed()
     k.reach.shed()
@@ -296,7 +327,7 @@ priv fn Joiner.begin_turn(mut k: Joiner) fails { store.Stop } {
 priv fn big(bytes: u64) -> u64 { if bytes < expr.BIG { 0 } else { bytes } }
 
 /// Is there a row of a side in its batch? False if there are no more at all.
-priv fn Joiner.has_row(mut k: Joiner, side: u64, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], p: Join, x: With) -> bool fails { store.Stop, expr.Error } {
+priv fn Joiner.has_row(mut k: Joiner, side: u64, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Join, x: With) -> bool fails { store.Stop, expr.Error } {
     loop {
         if k.feeds[side].at < k.feeds[side].batch.rows { return true }
         if k.feeds[side].at > 0 {
@@ -306,41 +337,62 @@ priv fn Joiner.has_row(mut k: Joiner, side: u64, s: store.Store, mut w: store.Wo
             k.feeds[side].at = 0
         }
         if k.feeds[side].ended { return false }
-        let more = k.inputs[side].step(s, mut w, v, steps, if side == 0 { p.left } else { p.right }, x, mut k.feeds[side].batch)?
+        let more = k.inputs[side].step(s, mut w, v, mut h, steps, if side == 0 { p.left } else { p.right }, x, mut k.feeds[side].batch)?
         k.feeds[side].ended = !more
     }
 }
 
+/// Nothing else may stop before its key is there, or the row would be lost.
 priv fn Joiner.take_row(mut k: Joiner, side: u64) {
     let at = k.feeds[side].at
     k.feeds[side].batch.take(at, mut k.rows[side])
     k.feeds[side].at += 1
+    k.key.clear()
+    k.taken = .Some(Taken { side, next: 0, before: k.purse.meter.used })
 }
 
-/// Works out the key of a side's row. False if there's a null in it, so that it can't match.
-priv fn Joiner.find_key(mut k: Joiner, s: store.Store, side: u64, p: Join, x: With) -> bool fails { expr.Error } {
-    let before = k.purse.meter.used
-    let is_whole = k.make_key(s, side, p, x)?
-    if k.purse.meter.used != before {
-        for i in 0..p.keys.len() { k.keys[side][i].shed() }
-        k.purse.meter.used = before + k.key.len()
+/// Works out the key of the row that was taken. False if there's a null in it, so that it can't match. If it stops, do it
+/// again: it goes on from there.
+priv fn Joiner.find_key(mut k: Joiner, s: store.Store, p: Join, x: With) -> bool fails { store.Stop, expr.Error } {
+    let is_whole = true
+    while is_whole && k.taken is .Some(t) && t.next < p.keys.len() {
+        let program = if t.side == 0 { p.keys[t.next].left } else { p.keys[t.next].right }
+        run_on(s, program, mut k.keys[t.side][t.next], k.rows, (t.side == 0, t.side == 1), x, mut k.purse)?
+        let v = k.keys[t.side][t.next].value(program)
+        is_whole = k.purse.push_join_key(s, mut k.key, v, p.keys[t.next].of, x.env)?
+        k.taken = .Some(Taken { next: t.next + 1, ..t })
+    }
+    let .Some(t) = std.mem.take(mut k.taken) else { return is_whole }
+    if k.purse.meter.used != t.before {
+        for i in 0..p.keys.len() { k.keys[t.side][i].shed() }
+        k.purse.meter.used = t.before + k.key.len()
     }
     is_whole
 }
 
-priv fn Joiner.make_key(mut k: Joiner, s: store.Store, side: u64, p: Join, x: With) -> bool fails { expr.Error } {
-    k.key.clear()
-    for i in 0..p.keys.len() {
-        let program = if side == 0 { p.keys[i].left } else { p.keys[i].right }
-        run_on(s, program, mut k.keys[side][i], k.rows, (side == 0, side == 1), x, mut k.purse)?
-        let v = k.keys[side][i].value(program)
-        if !k.purse.push_join_key(s, mut k.key, v, p.keys[i].of, x.env)? { return false }
+/// Does what `trial` says. A condition can ask for something and stop. Then `step` comes back here first, so whoever sets
+/// a trial must have done everything else for these rows.
+priv fn Joiner.finish_trial(mut k: Joiner, s: store.Store, p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
+    if k.trial is .Match { held } {
+        let is_match = if held is .Some(_) { k.filter.passes(s, p.filter, k.rows, (true, true), x, mut k.purse)? } else {
+            p.reach is .Some(r) && k.reach.passes(s, r.filter, k.rows, (true, true), x, mut k.purse)?
+        }
+        if !is_match {
+            k.trial = .No
+            return
+        }
+        k.matched = true
+        if held is .Some(i) { k.sides[k.held].matched[i] = true }
+        k.trial = .Tell { left: true, right: true }
     }
-    true
+    if k.trial is .Tell { left, right } {
+        k.tell(s, p, (left, right), x, mut out)?
+        k.trial = .No
+    }
 }
 
 /// Gives out the rows as they are now, or nulls for a side that isn't there.
-priv fn Joiner.tell(mut k: Joiner, s: store.Store, p: Join, there: (bool, bool), x: With, mut out: Batch) fails { expr.Error } {
+priv fn Joiner.tell(mut k: Joiner, s: store.Store, p: Join, there: (bool, bool), x: With, mut out: Batch) fails { store.Stop, expr.Error } {
     if !k.after.passes(s, p.after, k.rows, there, x, mut k.purse)? { return }
     k.made.clear()
     for place in p.out {
@@ -354,7 +406,11 @@ priv fn Joiner.tell(mut k: Joiner, s: store.Store, p: Join, there: (bool, bool),
     k.purse.hand_over(mut out, mut k.made)
 }
 
-priv fn Joiner.tell_alone(mut k: Joiner, s: store.Store, side: u64, p: Join, x: With, mut out: Batch) fails { expr.Error } { if p.kind.keeps(side) { k.tell(s, p, (side == 0, side == 1), x, mut out)? } }
+priv fn Joiner.tell_alone(mut k: Joiner, s: store.Store, side: u64, p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
+    if !p.kind.keeps(side) { return }
+    k.trial = .Tell { left: side == 0, right: side == 1 }
+    k.finish_trial(s, p, x, mut out)?
+}
 
 // ---- finding by key ----
 
@@ -363,44 +419,42 @@ priv const LOOKS_FOR_LEAF: u64 = 4
 /// Nobody has to ask how big a table is before that many looks.
 priv const FEW_LOOKS: u64 = 64
 
-priv fn Joiner.look(mut k: Joiner, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
+priv fn Joiner.look(mut k: Joiner, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
     let .Some(r) = p.reach else { return k.end(s) }
-    let .Table { pick } = steps[p.right] else { return k.end(s) }
+    let .Table { pick } = steps.all[p.right] else { return k.end(s) }
     while !out.is_full() {
         if !k.is_turned {
-            k.begin_turn()?
-            if !k.has_row(0, s, mut w, v, steps, p, x)? { return k.end(s) }
-            if p.keys.len() > 0 && k.looks >= (k.enough ?? FEW_LOOKS) {
-                if k.enough is .Some(_) {
-                    k.now = .Gathering
-                    return
+            if k.taken.is_none() {
+                k.begin_turn()?
+                if !k.has_row(0, s, mut w, v, mut h, steps, p, x)? { return k.end(s) }
+                // Each row that an index leads to is another look.
+                if p.keys.len() > 0 && k.looks + k.picker[0].fetched >= (k.enough ?? FEW_LOOKS) {
+                    if k.enough is .Some(_) {
+                        k.now = .Gathering
+                        return
+                    }
+                    k.enough = .Some(std.num.max(FEW_LOOKS, s.guess_leaves(mut w, pick.shape.table.tree)? * LOOKS_FOR_LEAF))
+                    continue
                 }
-                k.enough = .Some(std.num.max(FEW_LOOKS, s.guess_leaves(mut w, pick.shape.table.tree)? * LOOKS_FOR_LEAF))
-                continue
+                k.take_row(0)
             }
-            k.take_row(0)
-            let values: Vec<Option<types.Value>> = []
-            for i in 0..r.pins.len() {
-                // If it can't be worked out, the filter will tell.
-                let got = try run_on(s, r.pins[i].value, mut k.pins[i], k.rows, (true, false), x, mut k.purse)
-                values.push(if got is .Ok(_) { short_enough(s, .Some(k.pins[i].value(r.pins[i].value))) } else {
-                    k.pins[i] = expr.Machine.new(r.pins[i].value, x.params)
-                    .None
-                })
+            for i in k.values.len()..r.path.tests.len() {
+                let v = k.test_value(r.path.tests[i], i, s, x)?
+                k.values.push(v)
             }
-            k.picker[0].turn_to(pick, span_for(pick.shape, r.pins, values))
-            for i in 0..k.pins.len() { k.pins[i].shed() }
+            k.taken = .None
+            let values = std.mem.take(mut k.values)
+            k.picker[0].turn_to(span_for(r.path, values), r.path.order)
+            for i in 0..k.tests.len() { k.tests[i].shed() }
             k.purse.end_row()
             k.is_turned = true
             k.matched = false
             k.looks += 1
         }
-        if k.picker[0].next(s, mut w, v, pick, x, mut k.purse)? {
+        if k.picker[0].next(s, mut w, v.at, pick, x, mut k.purse)? {
             k.rows[1] = std.mem.take(mut k.picker[0].row)
-            if k.reach.passes(s, r.filter, k.rows, (true, true), x, mut k.purse)? {
-                k.matched = true
-                k.tell(s, p, (true, true), x, mut out)?
-            }
+            k.trial = .Match { held: .None }
+            k.finish_trial(s, p, x, mut out)?
             k.end_match(1)
             continue
         }
@@ -410,21 +464,38 @@ priv fn Joiner.look(mut k: Joiner, s: store.Store, mut w: store.Worker, v: store
     }
 }
 
+/// `.None` if it can't be worked out: the filter will tell.
+priv fn Joiner.test_value(mut k: Joiner, t: expr.Test, i: u64, s: store.Store, x: With) -> Option<types.Value> fails { store.Stop } {
+    let .Is { value, .. } = t.how else { return .None }
+    let is_known = try {
+        run_on(s, value, mut k.tests[i], k.rows, (true, false), x, mut k.purse)?
+        true
+    } catch {
+        expr.Error { .. } => false
+        e => fail e
+    }
+    if is_known { return short_enough(s, .Some(k.tests[i].value(value))) }
+    k.tests[i] = expr.Machine.new(value, x.params)
+    .None
+}
+
 // ---- holding one side ----
 
-priv fn Joiner.gather(mut k: Joiner, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
+priv fn Joiner.gather(mut k: Joiner, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
     while !out.is_full() {
-        k.begin_turn()?
         // Whichever has less so far, so that the smaller one ends first.
-        let side: u64 = if k.sides[1].bytes <= k.sides[0].bytes { 1 } else { 0 }
-        if !k.has_row(side, s, mut w, v, steps, p, x)? {
-            if k.sides[side].count == 0 && !p.kind.keeps(1 - side) { return k.end(s) }
-            k.held = side
-            k.now = if k.sides[side].reserve(s, mut k.purse, p.keys.len() > 0, false)? { .Preparing } else { .Moving }
-            return
+        let side: u64 = if k.taken is .Some(t) { t.side } else if k.sides[1].bytes <= k.sides[0].bytes { 1 } else { 0 }
+        if k.taken.is_none() {
+            k.begin_turn()?
+            if !k.has_row(side, s, mut w, v, mut h, steps, p, x)? {
+                if k.sides[side].count == 0 && !p.kind.keeps(1 - side) { return k.end(s) }
+                k.held = side
+                k.now = if k.sides[side].reserve(s, mut k.purse, p.keys.len() > 0, false)? { .Preparing } else { .Moving }
+                return
+            }
+            k.take_row(side)
         }
-        k.take_row(side)
-        if !k.find_key(s, side, p, x)? {
+        if !k.find_key(s, p, x)? {
             k.tell_alone(s, side, p, x, mut out)?
             continue
         }
@@ -443,12 +514,12 @@ priv fn Joiner.prepare(mut k: Joiner, s: store.Store) fails { store.Stop } {
     k.now = .Passing
 }
 
-priv fn Joiner.pass(mut k: Joiner, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
+priv fn Joiner.pass(mut k: Joiner, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
     let side = 1 - k.held
     let by_key = p.keys.len() > 0
     while !out.is_full() {
         if !k.is_turned {
-            k.begin_turn()?
+            if k.taken.is_none() { k.begin_turn()? }
             let is_known = true
             if k.chunk < k.sides[side].chunks.len() {
                 if k.entry == k.sides[side].chunks[k.chunk].entries.len() {
@@ -464,13 +535,15 @@ priv fn Joiner.pass(mut k: Joiner, s: store.Store, mut w: store.Worker, v: store
                 k.purse.read(s, record, mut k.rows[side])?
                 k.entry += 1
             } else {
-                if !k.has_row(side, s, mut w, v, steps, p, x)? {
-                    k.rest = 0
-                    k.now = .Rest
-                    return
+                if k.taken.is_none() {
+                    if !k.has_row(side, s, mut w, v, mut h, steps, p, x)? {
+                        k.rest = 0
+                        k.now = .Rest
+                        return
+                    }
+                    k.take_row(side)
                 }
-                k.take_row(side)
-                is_known = k.find_key(s, side, p, x)?
+                is_known = k.find_key(s, p, x)?
             }
             k.candidate = if !is_known { .None } else if !by_key { k.sides[k.held].start() } else if k.seed is .Some(seed) { k.sides[k.held].first(k.key, seed) } else { .None }
             k.purse.hold_on()
@@ -493,10 +566,8 @@ priv fn Joiner.go_past(mut k: Joiner, s: store.Store, p: Join, by_key: bool, x: 
         let record = k.sides[k.held].record(i)
         if by_key && key_in(record) != k.key.view_of() { continue }
         k.purse.read(s, record, mut k.rows[k.held])?
-        if !k.filter.passes(s, p.filter, k.rows, (true, true), x, mut k.purse)? { continue }
-        k.matched = true
-        k.sides[k.held].matched[i] = true
-        k.tell(s, p, (true, true), x, mut out)?
+        k.trial = .Match { held: .Some(i) }
+        k.finish_trial(s, p, x, mut out)?
     }
     true
 }
@@ -524,7 +595,9 @@ priv fn Joiner.move_chunks(mut k: Joiner, s: store.Store) fails { store.Stop } {
         let share = k.purse.most / 3
         for side in 0..2 {
             k.sides[side].unreserve(mut k.purse)
-            k.sorters.push(Sorter.new(.None))
+            let x = Sorter.new(.None)
+            x.keep_records()
+            k.sorters.push(move x)
             k.purses.push(Purse.new(share))
         }
         k.purse.most = share
@@ -542,7 +615,7 @@ priv fn Joiner.move_chunks(mut k: Joiner, s: store.Store) fails { store.Stop } {
     k.now = .Sorting
 }
 
-priv fn Joiner.sort(mut k: Joiner, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
+priv fn Joiner.sort(mut k: Joiner, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
     for side in 0..2 {
         while !k.is_sorted[side] {
             if out.is_full() { return }
@@ -550,14 +623,16 @@ priv fn Joiner.sort(mut k: Joiner, s: store.Store, mut w: store.Worker, v: store
                 k.sorters[i].add(s, mut k.purses[i], mut k.key, mut k.rows[i])?
                 k.due = .None
             }
-            k.begin_turn()?
-            if !k.has_row(side, s, mut w, v, steps, p, x)? {
-                k.sorters[side].finish(s, mut k.purses[side])?
-                k.is_sorted[side] = true
-                break
+            if k.taken.is_none() {
+                k.begin_turn()?
+                if !k.has_row(side, s, mut w, v, mut h, steps, p, x)? {
+                    k.sorters[side].finish(s, mut k.purses[side])?
+                    k.is_sorted[side] = true
+                    break
+                }
+                k.take_row(side)
             }
-            k.take_row(side)
-            if k.find_key(s, side, p, x)? { k.due = .Some(side) } else { k.tell_alone(s, side, p, x, mut out)? }
+            if k.find_key(s, p, x)? { k.due = .Some(side) } else { k.tell_alone(s, side, p, x, mut out)? }
         }
     }
     k.now = .Matching

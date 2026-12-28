@@ -9,7 +9,7 @@ enum Source {
     /// The rows of VALUES.
     Lists { rows: Vec<Vec<expr.Program>> }
     /// What the last of these steps gives. They have done the filter's work too.
-    Steps { steps: Vec<Step> }
+    Steps { steps: Steps }
 }
 
 enum SortBy { Output { at: u64 }, Value { program: expr.Program } }
@@ -23,265 +23,171 @@ pub struct Query {
     /// Warnings for the client, SQLSTATE 22023.
     pub warnings: Vec<str>
     source: Source
-    pins: Vec<expr.Pin>
+    path: Path
     filter: Option<expr.Program>
     /// If this is there, the query gives one row for all it reads.
     totals: Option<expr.Totals>
     having: Option<expr.Program>
     /// VALUES has some only if its columns must be cast.
     values: Vec<expr.Program>
+    /// Outputs that are worked out after sorting, because they ask for something each time, and in the order the client sees.
+    /// Their places have nothing until then, and the columns they need come after the outputs.
+    late: Vec<(u64, expr.Program)>
     sort: Vec<SortKey>
-    /// The table's own order will do, or that backwards.
-    order: store.Order
+    /// For DISTINCT: how many of the sort's keys rows are told apart by. Only the first of those that share them counts.
+    shared: u64
     limit: Option<expr.Program>
     offset: Option<expr.Program>
+    /// What its own programs ask.
+    asks: Vec<Ask>
+    /// The queries of its WITH that others share the rows of, by number, and what each is given.
+    own: Vec<(u32, Handed)>
+    /// Those queries. The outermost query gets all that the statement has in the end, each at the place of its number.
+    shelves: Vec<Shelved>
     /// For the INSERT that it's the source of.
     returned: Option<Returned>
 }
 
 fn Query.empty() -> Query {
-    Query { outputs: [], params: [], warnings: [], source: .Nothing, pins: [], filter: .None, totals: .None, having: .None, values: [], sort: [], order: .Up, limit: .None, offset: .None, returned: .None }
-}
-
-/// What a statement is checked with.
-struct Setting { params: expr.Params, env: types.Env }
-
-/// Planning may take that much less from now on.
-fn Setting.spend(mut set: Setting, bytes: u64) { set.env.most = set.env.most.saturating_sub(bytes) }
-
-/// What gives a column its default.
-fn Setting.default_of(mut set: Setting, t: catalog.Table, column: u64) -> Option<expr.Program> fails { expr.Error } {
-    let p = t.default_program(column, set.env.most)?
-    if p is .Some(x) { set.spend(x.weight()) }
-    p
-}
-
-/// The tables that a query reads. Refuses what we can't do yet.
-fn tables_of(ast: sql.Ast, id: sql.Id<sql.Select>) -> Vec<sql.Id<sql.From>> fails { expr.Error } {
-    let q = ast.select(id)
-    if q.with_ties { fail unsupported("WITH TIES", 0) }
-    if q.locks.len > 0 { fail unsupported("FOR UPDATE", 0) }
-    match q.body {
-        .Values { .. } => []
-        .SetOp { .. } => fail unsupported("UNION, INTERSECT and EXCEPT", 0)
-        .Query { distinct, sources, group_by, .. } => {
-            if !(distinct is .No) { fail unsupported("DISTINCT", 0) }
-            if group_by.len > 0 { fail unsupported("GROUP BY", ast.position(ast.start(ast.item(group_by, 0)))) }
-            tables_in(ast, sources)?
-        }
-    }
-}
-
-/// The names a query may use for a table.
-fn named(ast: sql.Ast, id: sql.Id<sql.From>, shape: Shape) -> expr.Table fails { expr.Error } {
-    let from = ast.from(id)
-    let .Some(a) = from.alias else { return shape.table.named(.None) }
-    let alias: str = ast.text(a.name).to_owned()
-    let t = shape.table.named(.Some(alias.clone()))
-    if a.columns.len.to_u64() > t.columns.len() {
-        fail refused_at("42P10", "table \"$alias\" has ${t.columns.len()} columns available but ${a.columns.len} columns specified", 0)
-    }
-    for i in 0..a.columns.len { t.columns[i].name = ast.name(a.columns, i).to_owned() }
-    t
+    Query { outputs: [], params: [], warnings: [], source: .Nothing, path: whole_table(), filter: .None, totals: .None, having: .None, values: [], late: [], sort: [], shared: 0, limit: .None, offset: .None, asks: [], own: [], shelves: [], returned: .None }
 }
 
 /// Checks a query. With `into` it's the source of an INSERT.
-fn plan_query(ast: sql.Ast, id: sql.Id<sql.Select>, sources: Sources, mut set: Setting, into: Option<Into>) -> Query fails { expr.Error } {
-    let list = match ast.select(id).body {
-        .Values { rows } => return plan_values(ast, id, rows, mut set, into)?
-        .Query { sources: list, .. } => list
-        _ => fail unsupported("this query", 0)
-    }
+fn plan_query(ast: sql.Ast, id: sql.Id<sql.Select>, mut set: Setting, into: Option<Into>) -> Query fails { expr.Error } {
     let scope = expr.Scope {}
-    let shape: Option<Shape> = .None
-    let froms: Option<Froms> = .None
-    if is_plain(ast, list) && list.len > 0 {
-        if sources.missing is .Some(e) { fail e.clone() }
-        let t = Shape.new(sources.tables[0])?
-        scope.tables.push(named(ast, ast.item(list, 0), t)?)
-        shape = .Some(t)
-    }
     if into is .Some(x) { scope.returning = x.sees.clone() }
-    if !is_plain(ast, list) { sources.count(mut set)? }
-    if is_plain(ast, list) && into is .Some(x) { scope.tables.push(x.table.clone()) }
-    let b = expr.Binder.new(ast, scope, set.params, set.env)
-    if !is_plain(ast, list) {
-        if into is .Some(x) { b.add_hidden(x.table.clone()) }
-        let f = Froms.new()
-        f.read(mut b, ast, list, sources)?
-        froms = .Some(f)
+    let b = set.binder(ast, scope)
+    if into is .Some(x) {
+        b.check_withs(x.with)?
+        b.add_hidden(x.table.clone())
     }
-    let c = check_query(mut b, ast, id, into)?
-    let returned: Option<Targets> = if into is .Some(x) { check_returning(mut b, ast, x.returning)? } else { .None }
+    let c = b.query(id, into.is_none())?
+    if into is .Some(x) { fit_into(mut c, mut b, ast, x)? }
+    let returned: Option<expr.Targets> = if into is .Some(x) { check_returning(mut b, ast, x.returning)? } else { .None }
     let warnings = b.warnings.clone()
-    let base = b.scope.tables.len()
+    let base = b.now.scope.tables.len()
     let t = (move b).finish()?
-    let q = c.compile(mut t, shape, move froms)?
+    let q = compile_query(c, mut t, set)?
+    q.collect_shelves(t.shelf_count)
     q.returned = compile_returning(mut t, base, returned)?
     q.warnings = warnings
     set.spend(t.spent)
     q
 }
 
-/// Columns of a table as they are.
-fn plan_table(ast: sql.Ast, shape: Shape, columns: [u32], set: Setting) -> Query fails { expr.Error } {
-    let scope = expr.Scope { tables: [shape.table.named(.None)] }
-    let b = expr.Binder.new(ast, scope, set.params, set.env)
-    let c = Checked { outputs: [], values: [], filter: .None, having: .None, sort: [], limit: .None, offset: .None }
-    let (names, origins): (Vec<str>, Vec<(u32, u32)>) = ([], [])
-    for column in columns {
-        c.values.push(b.column(expr.Place { table: 0, column }, sql.NOWHERE))
-        names.push(shape.table.columns[column].name.clone())
-        origins.push((0, 0))
+/// Leaves the outputs that ask for something for after the sorting, as Postgres does: `select nextval('s'), a from t
+/// order by a` counts in the order of `a`.
+priv fn Query.put_off(mut q: Query) {
+    if q.sort.is_empty() || q.totals.is_some() { return }
+    let is_key: Vec<bool> = Vec.filled(q.values.len(), false)
+    for k in q.sort { if k.by is .Output { at } { is_key[at] = true } }
+    let needed: Vec<expr.Place> = []
+    let shown = q.values.len()
+    for i in 0..shown {
+        if is_key[i] || !q.values[i].inquires() { continue }
+        q.values[i].add_columns(mut needed)
+        q.late.push((i, std.mem.replace(mut q.values[i], expr.Program.null())))
     }
-    c.outputs = Targets { names, values: c.values.clone(), origins }.outputs()
+    for i in 0..q.late.len() { q.late[i].1.move_columns { x => expr.Place { table: 0, column: shown.to_u32() + found_at(needed, x).column } } }
+    for x in needed { q.values.push(expr.Program.carried(x)) }
+}
+
+/// Whether making its rows asks for something, such as a sequence's next number.
+fn Query.inquires(q: Query) -> bool {
+    if q.filter is .Some(p) && p.inquires() { return true }
+    for p in q.values { if p.inquires() { return true } }
+    for (_, p) in q.late { if p.inquires() { return true } }
+    if q.source is .Lists { rows } { for row in rows { for p in row { if p.inquires() { return true } } } }
+    for a in q.asks { if a.query.inquires() { return true } }
+    for x in q.shelves { if x.query.inquires() { return true } }
+    q.source is .Steps { steps } && steps.at_once == 1
+}
+
+/// Columns of a table as they are.
+fn plan_table(ast: sql.Ast, shape: Shape, columns: [u32], mut set: Setting) -> Query fails { expr.Error } {
+    let b = expr.Binder.new(ast, expr.Scope {}, set.params, set.env)
+    let f = expr.Froms.new()
+    let _ = b.add_target(mut f, shape.table.named(.None))
+    let targets = expr.Targets.new()
+    for column in columns {
+        targets.values.push(b.column(expr.Place { table: 0, column }, sql.NOWHERE))
+        targets.names.push(shape.table.columns[column].name.clone())
+        targets.origins.push((0, 0))
+    }
+    let c = expr.Checked.new(targets)
+    c.froms = .Some(f)
     let t = (move b).finish()?
-    c.compile(mut t, .Some(shape.clone()), .None)?
+    set.target = .Some(shape.clone())
+    compile_query(c, mut t, set)?
 }
 
-/// A query whose parts are checked but not compiled.
-priv struct Checked {
-    outputs: Vec<Output>
-    values: Vec<expr.Bound>
-    filter: Option<expr.Bound>
-    having: Option<expr.Bound>
-    sort: Vec<(Option<u64>, expr.Bound, types.SortOrder)>
-    limit: Option<expr.Bound>
-    offset: Option<expr.Bound>
-}
-
-/// As in Postgres. Clients count on it, and it must be known before anything is changed.
-const MOST_OUTPUTS: u64 = 1664
-
-/// The outputs of a SELECT or RETURNING.
-struct Targets { names: Vec<str>, values: Vec<expr.Bound>, origins: Vec<(u32, u32)> }
-
-fn Targets.outputs(t: Targets) -> Vec<Output> {
+fn outputs_of(t: expr.Targets) -> Vec<Output> {
     let out: Vec<Output> = []
     for i in 0..t.values.len() { out.push(Output { name: t.names[i].clone(), of: t.values[i].of ?? .Text, typmod: t.values[i].typmod, table: t.origins[i].0, column: t.origins[i].1 }) }
     out
 }
 
-fn check_targets(mut b: expr.Binder, ast: sql.Ast, targets: sql.List<sql.Target>, part: expr.Part) -> Targets fails { expr.Error } {
-    let out = Targets { names: [], values: [], origins: [] }
-    for i in 0..targets.len {
-        let t = ast.target(ast.item(targets, i))
-        if ast.expr(t.expr) is .Column { names: path, star: true } {
-            for (name, v) in b.star(path, part, ast.node(t.expr).at)? {
-                out.origins.push(b.origin(v))
-                out.values.push(v)
-                out.names.push(name.clone())
-            }
-            continue
-        }
-        let v = b.value(t.expr, part)?
-        out.origins.push(b.origin(v))
-        out.values.push(v)
-        out.names.push(if t.name is .Some(n) { ast.text(n).to_owned() } else { output_name(ast, t.expr) })
-    }
-    out
-}
-
-priv fn check_query(mut b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.Select>, into: Option<Into>) -> Checked fails { expr.Error } {
-    let s = ast.select(id)
-    let .Query { targets, filter, having, .. } = s.body else { fail unsupported("this query", 0) }
-    let Targets { names, values, origins } = check_targets(mut b, ast, targets, .Target)?
-    let c = Checked { outputs: [], values: [], filter: .None, having: .None, sort: [], limit: .None, offset: .None }
-    if filter is .Some(f) { c.filter = .Some(b.condition(f, .Where)?) }
-    if having is .Some(h) { c.having = .Some(b.condition(h, .Having)?) }
-    c.sort = check_sort(mut b, ast, s.order_by, names, mut values)?
-    c.values = values
-    if s.offset is .Some(o) { c.offset = .Some(b.row_count(o, .Offset)?) }
-    if s.limit is .Some(l) { c.limit = .Some(b.row_count(l, .Limit)?) }
-    if into is .None { for i in 0..c.values.len() { c.values[i] = b.settle(c.values[i])? } }
-    let total = c.having is .Some(_)
-    for v in c.values { if v.has_aggregates { total = true } }
-    for k in c.sort { if k.1.has_aggregates { total = true } }
-    if total {
-        let all = c.values.clone()
-        for k in c.sort { if k.0 is .None { all.push(k.1) } }
-        if c.having is .Some(h) { all.push(h) }
-        b.check_grouping(all)?
-    }
-    let width = c.values.len()
-    for k in c.sort { if k.0 is .None { width += 1 } }
-    if width > MOST_OUTPUTS { fail refused("54011", "target lists can have at most $MOST_OUTPUTS entries") }
-    if into is .Some(x) { c.fit_into(mut b, ast, x)? }
-    c.outputs = Targets { names, values: c.values.clone(), origins }.outputs()
-    c
-}
-
 /// Turns the outputs into the types of the columns that INSERT puts them in. Rows are still sorted by what they were.
-priv fn Checked.fit_into(mut c: Checked, mut b: expr.Binder, ast: sql.Ast, into: Into) fails { expr.Error } {
-    check_count(b, ast, c.values, into)?
-    for i in 0..c.values.len() { c.values[i] = b.fit(c.values[i], into.table.columns[into.columns[i].column], .Values)? }
-    for i in 0..c.sort.len() { c.sort[i].0 = .None }
+priv fn fit_into(mut c: expr.Checked, mut b: expr.Binder, ast: sql.Ast, into: Into) fails { expr.Error } {
+    check_count(b, ast, c.targets.values, into)?
+    for i in 0..c.targets.values.len() { c.targets.values[i] = b.fit(c.targets.values[i], into.table.columns[into.columns[i].column], .Values)? }
+    for i in 0..c.sort.len() { c.sort[i].at = .None }
 }
 
-/// The output that ORDER BY means, or a value of its own.
-priv fn check_sort(mut b: expr.Binder, ast: sql.Ast, sorts: sql.List<sql.Sort>, names: [str], mut values: Vec<expr.Bound>) -> Vec<(Option<u64>, expr.Bound, types.SortOrder)> fails { expr.Error } {
-    let out: Vec<(Option<u64>, expr.Bound, types.SortOrder)> = []
-    for i in 0..sorts.len {
-        let k = ast.sort(ast.item(sorts, i))
-        let at = output_meant(b, ast, k.expr, names, values)?
-        let bound = if at is .Some(n) { values[n] } else { b.value(k.expr, .OrderBy)? }
-        let x = b.settle(bound)?
-        if at is .Some(n) { values[n] = x }
-        if x.of is .Some(of) && !of.has_order() {
-            fail expr.Error { hint: "Use an explicit ordering operator or modify the query.", ..refused_at("42883", "could not identify an ordering operator for type ${of.name()}", ast.position(ast.start(k.expr))) }
-        }
-        let descending = match k.order {
-            .Default | .Asc => false
-            .Desc => true
-            .Using(_) => fail unsupported("ORDER BY .. USING", ast.position(ast.start(k.expr)))
-        }
-        let nulls_first = match k.nulls { .Default => descending, .First => true, .Last => false }
-        out.push((at, x, types.SortOrder { descending, nulls_first }))
-    }
-    out
+/// Makes a query that can run.
+fn compile_query(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
+    let q = compile_alone(c, mut t, set)?
+    q.put_off()
+    q.asks = compile_asks(q.questions(), mut t, set)?
+    q.make_shelves(mut t, set)?
+    q
 }
 
-priv fn output_meant(b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.Expr>, names: [str], values: [expr.Bound]) -> Option<u64> fails { expr.Error } {
-    let at = ast.node(id).at
-    match ast.expr(id) {
-        .Const { value: .Int(n), negated, .. } => {
-            let place = if negated { -n.to_i64() } else { n.to_i64() }
-            if place < 1 || place > names.len().to_i64() { fail refused_at("42P10", "ORDER BY position $place is not in select list", ast.position(at)) }
-            .Some(place.to_u64() - 1)
-        }
-        .Const { .. } => fail refused_at("42601", "non-integer constant in ORDER BY", ast.position(at))
-        .Column { names: path, star: false } if path.len == 1 => {
-            let name: str = ast.name(path, 0).to_owned()
-            let found: Option<u64> = .None
-            for i in 0..names.len() {
-                if names[i] != name { continue }
-                if found is .Some(first) {
-                    if !b.same(values[first], values[i]) { fail refused_at("42702", "ORDER BY \"$name\" is ambiguous", ast.position(at)) }
-                } else {
-                    found = .Some(i)
-                }
-            }
-            found
-        }
-        _ => .None
+/// Makes the queries of its WITH.
+fn Query.make_shelves(mut q: Query, mut t: expr.Tree, set: Setting) fails { expr.Error } {
+    for x in t.shelves.clone() {
+        let columns: Vec<u32> = []
+        for i in 0..t.inner[x.at].columns.len() { columns.push(i.to_u32()) }
+        t.spend(std.mem.size_of<Shelved>())?
+        let query = compile_inner(mut t, x.at, columns, set)?
+        let at_once = if query.inquires() { 1 } else { ENOUGH_ROWS }
+        q.shelves.push(Shelved { number: x.number, query, at_once })
+        q.own.push((x.number, given_to(t, x.at, [])))
     }
 }
 
-/// In the order in which Postgres works out what's constant, since that can fail.
-priv fn Checked.compile(c: Checked, mut t: expr.Tree, shape: Option<Shape>, move froms: Option<Froms>) -> Query fails { expr.Error } {
+/// The same without what it asks. In the order in which Postgres works out what's constant, since that can fail.
+priv fn compile_alone(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
     let q = Query.empty()
-    q.outputs = c.outputs.clone()
+    q.outputs = outputs_of(c.targets)
     q.params = t.params.clone()
-    if shape is .Some(s) { q.source = .Table { shape: s.clone() } }
-    for v in c.values { q.values.push(t.compile(v, .Value)?) }
-    for k in c.sort { q.sort.push(SortKey { by: if k.0 is .Some(at) { .Output { at } } else { .Value { program: t.compile(k.1, .Value)? } }, order: k.2, text: t.text_order(k.1)? }) }
-    if froms is .None && c.filter is .Some(f) { q.filter = .Some(t.compile(f, .Filter)?) }
+    if c.lists is .Some(lists) {
+        let _ = t.columns_of(c)?
+        let rows: Vec<Vec<expr.Program>> = []
+        for l in lists {
+            let row: Vec<expr.Program> = []
+            for x in l { row.push(t.compile(x, .Value)?) }
+            rows.push(row)
+        }
+        q.source = .Lists { rows }
+        return q
+    }
+    if c.set is .Some(x) {
+        q.source = .Steps { steps: compile_set(x, mut t, set)? }
+        for i in 0..c.targets.values.len() { q.values.push(expr.Program.column(expr.Place { table: 0, column: i.to_u32() }, c.targets.values[i])) }
+        return q
+    }
+    for v in c.targets.values { q.values.push(t.compile(v, .Value)?) }
+    for k in c.sort { q.sort.push(SortKey { by: if k.at is .Some(at) { .Output { at } } else { .Value { program: t.compile(k.value, .Value)? } }, order: k.order, text: t.text_order(k.value)? }) }
+    q.shared = c.shared
+    let froms: expr.Froms = if c.froms is .Some(f) { f.clone() } else { expr.Froms.new() }
+    let only: Option<Only> = if c.groups.is_none() { set.only_table(t, froms) } else { .None }
+    let is_plain = only.is_some() || c.groups.is_none() && froms.tops.is_empty()
+    if is_plain && c.filter is .Some(f) { q.filter = .Some(t.compile(f, .Filter)?) }
     if c.having is .Some(h) { q.having = .Some(t.compile(h, .Filter)?) }
     if c.offset is .Some(o) { q.offset = .Some(t.compile(o, .Value)?) }
     if c.limit is .Some(l) { q.limit = .Some(t.compile(l, .Value)?) }
-    let total = c.having is .Some(_)
-    for v in c.values { if v.has_aggregates { total = true } }
-    for k in c.sort { if k.1.has_aggregates { total = true } }
+    let total = c.is_total
     if total {
         let inputs: Vec<expr.Input> = []
         for p in q.values { inputs.append_move(p.inputs().to_vec()) }
@@ -289,19 +195,61 @@ priv fn Checked.compile(c: Checked, mut t: expr.Tree, shape: Option<Shape>, move
         if q.having is .Some(h) { inputs.append_move(h.inputs().to_vec()) }
         q.totals = .Some(t.totals_for(inputs)?)
     }
-    if (move froms) is .Some(f) {
-        let (steps, spent) = steps_of(t, move f, c.filter, q.columns())?
-        t.spent = spent
-        q.read_steps(move steps)
+    let puts_in_order = q.totals is .Some(x) && !x.sorted.is_empty()
+    if c.groups.is_some() || puts_in_order {
+        let whole = expr.Grouping { by: [], carried: [] }
+        q.filter = .None
+        q.read_groups(mut t, if c.groups is .Some(g) { g } else { whole }, move froms, c.filter, set)?
         return q
     }
-    let .Some(s) = shape else { return q }
-    if c.filter is .Some(f) && s.key.len() > 0 { q.pins = s.pins(mut t, f)? }
-    if !total && key_order(s, c, t) is .Some(order) {
-        q.order = order
-        q.sort = []
+    let want = Wanted { is_limited: c.limit.is_some(), ..anything() }
+    if !total && (q.shared == 0 || tells_rows_apart(c, only, t)) { for k in c.sort { want.sort.push((k.value, k.order)) } }
+    if !is_plain {
+        let (steps, gives_order) = steps_of(mut t, move froms, c.filter, set, q.columns(), if want.is_limited { want.sort } else { [] })?
+        q.read_steps(Steps.of(move steps, mut t, set)?)
+        if gives_order { q.sort = [] }
+        return q
     }
+    let .Some(x) = only else { return q }
+    t.spend(x.shape.weight())?
+    q.source = .Table { shape: x.shape.clone() }
+    let (path, gives_order, spent) = path_for(t, c.filter, x.shape, x.at, want, set.blind)?
+    t.spent = spent
+    q.path = path
+    if gives_order && want.sort.len() > 0 {
+        q.sort = []
+        q.shared = 0
+    }
+    // An INSERT has its own table before the one it reads.
+    if x.at > 0 { q.move_columns { y => expr.Place { table: 0, column: y.column } } }
     q
+}
+
+/// The one table that a query reads, and its place in the scope.
+priv struct Only { at: u32, shape: Shape }
+
+priv fn Setting.only_table(set: Setting, t: expr.Tree, f: expr.Froms) -> Option<Only> {
+    if f.tops.len() != 1 { return .None }
+    let .Table { at } = f.parts[f.tops[0]] else { return .None }
+    let .Some(shape) = set.shape(t.origins[at]) else { return .None }
+    .Some(Only { at, shape })
+}
+
+/// Makes everything that reads a row find its columns elsewhere.
+priv fn Query.move_columns(mut q: Query, to: (expr.Place) -> expr.Place) {
+    for i in 0..q.values.len() { q.values[i].move_columns { x => to(x) } }
+    for i in 0..q.sort.len() {
+        q.sort[i].by = match std.mem.replace(mut q.sort[i].by, .Output { at: 0 }) {
+            .Value { program } => .Value { program: moved(move program) { x => to(x) } }
+            .Output { at } => .Output { at }
+        }
+    }
+    if std.mem.take(mut q.filter) is .Some(f) { q.filter = .Some(moved(move f) { x => to(x) }) }
+    if std.mem.take(mut q.having) is .Some(h) { q.having = .Some(moved(move h) { x => to(x) }) }
+    if std.mem.take(mut q.totals) is .Some(t) {
+        t.move_columns { x => to(x) }
+        q.totals = .Some(t)
+    }
 }
 
 /// Every column that its programs read, once each.
@@ -315,29 +263,44 @@ priv fn Query.columns(q: Query) -> Vec<expr.Place> {
 }
 
 /// Makes it read the rows of steps that give its columns.
-priv fn Query.read_steps(mut q: Query, move steps: Vec<Step>) {
+priv fn Query.read_steps(mut q: Query, move steps: Steps) {
     let columns = q.columns()
-    for i in 0..q.values.len() { q.values[i].move_columns { x => found_at(columns, x) } }
-    for i in 0..q.sort.len() {
-        let by = std.mem.replace(mut q.sort[i].by, .Output { at: 0 })
-        q.sort[i].by = match move by {
-            .Value { program } => {
-                let p = move program
-                p.move_columns { x => found_at(columns, x) }
-                .Value { program: move p }
-            }
-            .Output { at } => .Output { at }
-        }
-    }
-    if std.mem.take(mut q.having) is .Some(p) {
-        p.move_columns { x => found_at(columns, x) }
-        q.having = .Some(p)
-    }
-    if std.mem.take(mut q.totals) is .Some(u) {
-        u.move_columns { x => found_at(columns, x) }
-        q.totals = .Some(u)
-    }
+    q.move_columns { x => found_at(columns, x) }
     q.source = .Steps { steps: move steps }
+}
+
+/// Makes it read the rows of a step that puts them in groups.
+priv fn Query.read_groups(mut q: Query, mut t: expr.Tree, g: expr.Grouping, move f: expr.Froms, filter: Option<expr.Bound>, set: Setting) fails { expr.Error } {
+    let .Some(totals) = std.mem.take(mut q.totals) else { return }
+    let by: Vec<GroupKey> = []
+    for x in g.by { by.push(GroupKey { value: t.compile(x, .Value)?, text: t.text_order(x)? }) }
+    let summed: Vec<expr.Place> = []
+    totals.add_columns(mut summed)
+    let wanted = summed.clone()
+    for k in by { k.value.add_columns(mut wanted) }
+    for x in g.carried { if !wanted.contains(x) { wanted.push(x) } }
+    let (steps, _) = steps_of(mut t, move f, filter, set, wanted, [])?
+    for i in 0..by.len() { by[i].value.move_columns { x => found_at(wanted, x) } }
+    let carried: Vec<u32> = []
+    for x in g.carried { carried.push(found_at(wanted, x).column) }
+    // The aggregates find what the groups have anyway there, and the rest after it.
+    let count = g.by.len() + g.carried.len()
+    let (read, places): (Vec<u32>, Vec<u32>) = ([], [])
+    for x in summed {
+        let place = count + read.len()
+        for i in 0..g.by.len() { if t.place(g.by[i]) == .Some(x) { place = i } }
+        if place == count + read.len() { read.push(found_at(wanted, x).column) }
+        places.push(place.to_u32())
+    }
+    totals.move_columns { x => expr.Place { table: 0, column: places[found_at(summed, x).column] } }
+    let having: Option<expr.Program> = .None
+    if q.having is .Some(h) { having = .Some(h.grouped(count)) }
+    q.having = .None
+    for i in 0..q.values.len() { q.values[i] = q.values[i].grouped(count) }
+    for i in 0..q.sort.len() { if q.sort[i].by is .Value { program } { q.sort[i].by = .Value { program: program.grouped(count) } } }
+    let from = steps.len() - 1
+    steps.push(.Group { group: Group { from, by, carried, read, totals, having } })
+    q.source = .Steps { steps: Steps.of(move steps, mut t, set)? }
 }
 
 fn found_at(columns: [expr.Place], x: expr.Place) -> expr.Place {
@@ -346,91 +309,16 @@ fn found_at(columns: [expr.Place], x: expr.Place) -> expr.Place {
     x
 }
 
-/// Whether the table's rows come in the order wanted already, forwards or backwards. Columns of the key are never null.
-priv fn key_order(s: Shape, c: Checked, t: expr.Tree) -> Option<store.Order> {
-    if c.sort.is_empty() { return .None }
-    let down = c.sort[0].2.descending
-    for i in 0..c.sort.len() {
-        // Rows are unique by now, so whatever follows changes nothing.
-        if i == s.key.len() { break }
-        let (_, x, order) = c.sort[i]
-        if order.descending != down || t.place(x) != .Some(expr.Place { table: 0, column: s.key[i] }) { return .None }
-        if t.collation(x) is .Some(by) && !by.sorts_like(s.table.columns[s.key[i]].collation) { return .None }
-    }
-    if s.key.is_empty() { return .None }
-    .Some(if down { .Down } else { .Up })
-}
-
-// ---- VALUES ----
-
-fn values_name(at: u64) -> str { "column${at + 1}" }
-
-/// VALUES as a query of its own.
-priv fn plan_values(ast: sql.Ast, id: sql.Id<sql.Select>, rows: sql.List<sql.Row>, mut set: Setting, into: Option<Into>) -> Query fails { expr.Error } {
-    let scope = expr.Scope {}
-    if into is .Some(x) { scope.tables.push(x.table.clone()) }
-    let b = expr.Binder.new(ast, scope, set.params, set.env)
-    let lists: Vec<Vec<expr.Bound>> = []
-    for i in 0..rows.len {
-        let items = ast.row(ast.item(rows, i)).items
-        let list: Vec<expr.Bound> = []
-        for j in 0..items.len { list.push(b.value(ast.item(items, j), .Values)?) }
-        if i > 0 && list.len() != lists[0].len() { fail refused_at("42601", "VALUES lists must all be the same length", ast.position(ast.start(ast.item(items, 0)))) }
-        lists.push(list)
-    }
-    let columns: Vec<expr.Column> = []
-    for j in 0..lists[0].len() {
-        let one: Vec<expr.Bound> = []
-        for l in lists { one.push(l[j]) }
-        let fit = b.common(one, "VALUES")?
-        let typmod = fit[0].typmod
-        for i in 0..fit.len() {
-            lists[i][j] = fit[i]
-            if fit[i].typmod != typmod { typmod = types.NO_TYPMOD }
+/// Whether no two rows of a table are alike in what a DISTINCT tells them apart by. Then it drops none.
+priv fn tells_rows_apart(c: expr.Checked, only: Option<Only>, t: expr.Tree) -> bool {
+    let .Some(Only { at, shape: s }) = only else { return false }
+    for column in s.key {
+        let is_there = false
+        for i in 0..c.shared {
+            let x = c.sort[i].value
+            if t.place(x) == .Some(expr.Place { table: at, column }) && !(t.collation(x) is .Some(by) && !by.sorts_like(s.table.columns[column].collation)) { is_there = true }
         }
-        columns.push(expr.Column { name: values_name(j), of: fit[0].of ?? .Text, typmod })
+        if !is_there { return false }
     }
-    let warnings = b.warnings.clone()
-    let t = (move b).finish()?
-    for j in 0..columns.len() {
-        let one: Vec<expr.Bound> = []
-        for l in lists { one.push(l[j]) }
-        columns[j].collation = t.common_collation(one)?
-    }
-    let programs: Vec<Vec<expr.Program>> = []
-    let outside = expr.Scope { tables: [expr.Table { schema: "", name: "*VALUES*", columns: columns.clone() }] }
-    let params: Vec<Option<types.Type>> = []
-    for p in t.params { params.push(.Some(p)) }
-    if into is .Some(x) { outside.returning = x.sees.clone() }
-    let after = expr.Binder.new(ast, outside, if params.is_empty() { set.params.clone() } else { expr.Params.of(params) }, set.env)
-    let c = Checked { outputs: [], values: [], filter: .None, having: .None, sort: [], limit: .None, offset: .None }
-    let names: Vec<str> = []
-    for j in 0..columns.len() {
-        c.values.push(after.column(expr.Place { table: 0, column: j.to_u32() }, sql.NOWHERE))
-        c.outputs.push(Output { name: columns[j].name.clone(), of: columns[j].of, typmod: columns[j].typmod })
-        names.push(columns[j].name.clone())
-    }
-    let s = ast.select(id)
-    c.sort = check_sort(mut after, ast, s.order_by, names, mut c.values)?
-    for k in c.sort { if k.1.has_aggregates { fail unsupported("aggregates over VALUES", 0) } }
-    if s.offset is .Some(o) { c.offset = .Some(after.row_count(o, .Offset)?) }
-    if s.limit is .Some(l) { c.limit = .Some(after.row_count(l, .Limit)?) }
-    if into is .Some(x) { c.fit_into(mut after, ast, x)? }
-    let returned: Option<Targets> = if into is .Some(x) { check_returning(mut after, ast, x.returning)? } else { .None }
-    let tree = (move after).finish()?
-    for l in lists {
-        let row: Vec<expr.Program> = []
-        for x in l { row.push(t.compile(x, .Value)?) }
-        programs.push(row)
-    }
-    set.spend(t.spent)
-    // It was bound before that was known.
-    if set.env.most == 0 { fail expr.out_of_memory() }
-    let q = c.compile(mut tree, .None, .None)?
-    q.returned = compile_returning(mut tree, outside.tables.len(), returned)?
-    set.spend(tree.spent)
-    q.source = .Lists { rows: programs }
-    if into is .None { q.values = [] }
-    q.warnings = warnings
-    q
+    s.key.len() > 0
 }

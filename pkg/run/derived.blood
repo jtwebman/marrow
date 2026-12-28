@@ -1,0 +1,264 @@
+/// Queries in a FROM.
+namespace run
+
+struct Derived {
+    from: DerivedFrom
+    /// Which of its outputs its rows have.
+    columns: Vec<u32>
+    /// Finds its columns in such a row.
+    filter: Option<expr.Program>
+    /// Which values of such a row are handed on, unless it's all of them.
+    out: Option<Vec<u32>>
+    given: Handed
+}
+
+enum DerivedFrom {
+    /// Its place among the queries that the tree has, and the query once it's made. That has a place of its own, or every
+    /// step of every plan would be as big.
+    Query { at: u32, query: Box<Query> }
+    Shelf { number: u32 }
+    System { of: Box<SystemSource> }
+}
+
+/// A system table. `object` gives the number of the one object that rows are wanted of.
+struct SystemSource { table: u32, who: catalog.Session, object: Option<expr.Program> }
+
+fn SystemSource.weight(x: SystemSource) -> u64 { std.mem.size_of<SystemSource>() + x.who.user.len() + x.who.database.len() + if x.object is .Some(p) { p.weight() } else { 0 } }
+
+fn Derived.new(move from: DerivedFrom, columns: Vec<u32>, given: Handed) -> Derived { Derived { from: move from, columns: columns.clone(), filter: .None, out: .None, given: given.clone() } }
+
+/// What a query in a FROM is given: what the one around it was given itself, or something of the rows beside it, for
+/// which `gifts` has the numbers.
+fn given_to(t: expr.Tree, at: u32, gifts: [Gift]) -> Handed {
+    let more: Vec<u32> = []
+    let own = gifts.to_vec()
+    own.retain { x => x.query == at }
+    let next: u64 = 0
+    for x in t.handed(at) {
+        more.push(match x {
+            .Param { number } => number
+            .Row { .. } => {
+                next += 1
+                own[next - 1].number
+            }
+        })
+    }
+    Handed { count: t.params.len(), more }
+}
+
+/// Something of a row that a LATERAL query is given.
+struct Gift {
+    query: u32
+    /// Of the query, among the scope's tables.
+    table: u32
+    /// The parameter that it becomes, after all others.
+    number: u32
+    value: expr.Program
+    columns: Vec<expr.Place>
+    tables: expr.TableSet
+    /// Whether a step gives it already.
+    is_given: bool
+}
+
+fn gifts_of(mut t: expr.Tree) -> Vec<Gift> fails { expr.Error } {
+    let out: Vec<Gift> = []
+    for table in 0..t.origins.len() {
+        let .Query { at } = t.origins[table] else { continue }
+        for x in t.handed(at) {
+            let .Row { value } = x else { continue }
+            let p = t.compile(value, .Value)?
+            let (columns, tables): (Vec<expr.Place>, expr.TableSet) = ([], expr.TableSet.of([]))
+            p.add_columns(mut columns)
+            for c in columns { tables.add(c.table) }
+            out.push(Gift { query: at, table: table.to_u32(), number: (t.count_params() + out.len()).to_u32(), value: p, columns, tables, is_given: false })
+        }
+    }
+    out
+}
+
+/// Makes one of the queries in `t`, with only some of its outputs, so that the others can't fail either.
+fn compile_inner(mut t: expr.Tree, at: u32, columns: [u32], set: Setting) -> Query fails { expr.Error } {
+    let c = t.inner[at].query.clone()
+    c.keep(columns)
+    t.inner[at].tree.spent = t.spent
+    let q = compile_query(c, mut t.inner[at].tree, set)?
+    t.spent = t.inner[at].tree.spent
+    q
+}
+
+/// Gets the rows of a query, a shelf or a system table.
+struct Fetcher {
+    reader: Reader
+    /// The query's parameters, if they aren't those of the query around it.
+    x: Option<With>
+    /// Its place on the shelf, and a row from there.
+    place: Place
+    /// The scan of a system table, once it began, and what of the purse is for that.
+    scan: Vec<catalog.SystemScan>
+    paid: u64
+    whole: Vec<types.Value>
+    row: Vec<types.Value>
+    purse: Purse
+}
+
+priv fn Fetcher.step(mut f: Fetcher, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, p: Derived, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    match p.from {
+        .Query { query, .. } => {
+            let q = query.view_of()
+            if f.x is .Some(own) { f.reader.step(s, mut w, v, mut h, q[0], own, mut f.purse, mut out)? } else { f.reader.step(s, mut w, v, mut h, q[0], x, mut f.purse, mut out)? }
+        }
+        .Shelf { number } => f.take(s, mut w, v, mut h, number, p.columns, mut out)?
+        .System { of } => f.scan_system(s, mut w, v.at, of.view_of()[0], p.columns, x, mut out)?
+    }
+}
+
+/// Takes rows from a shelf. What's there is handed on before anything else is worked out.
+priv fn Fetcher.take(mut f: Fetcher, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, number: u32, columns: [u32], mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    loop {
+        if out.is_full() { return true }
+        if f.purse.is_tired() { fail .Again }
+        if h.all[number].rack.next(s, mut f.place, mut f.purse)? {
+            f.purse.read(s, h.all[number].rack.record(f.place), mut f.whole)?
+            for i in columns { f.row.push(std.mem.replace(mut f.whole[i], .Null)) }
+            f.purse.hand_over(mut out, mut f.row)
+            if f.purse.is_loaded() {
+                f.whole.clear()
+                f.purse.end_row()
+            }
+        } else {
+            if out.rows > 0 { return true }
+            if h.all[number].source.is_empty() { return false }
+            fail h.wait_for(number)
+        }
+    }
+}
+
+/// Pays for what a scan takes now.
+priv fn Fetcher.pay_scan(mut f: Fetcher, s: store.Store, now: u64) fails { expr.Error } {
+    if now > f.paid { f.purse.stretch(s, now - f.paid)? } else { f.purse.give(f.paid - now) }
+    f.paid = now
+}
+
+priv fn Fetcher.end_scan(mut f: Fetcher) {
+    f.scan.clear()
+    f.purse.give(f.paid)
+    f.paid = 0
+}
+
+priv fn Fetcher.scan_system(mut f: Fetcher, s: store.Store, mut w: store.Worker, v: store.View, t: SystemSource, columns: [u32], x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if f.scan.is_empty() {
+        let only: Option<u32> = .None
+        if t.object is .Some(p) {
+            // Null, or what no object can have, is nobody's number.
+            only = f.purse.again(s, p, x)?.object_number()
+            f.purse.forget()
+        }
+        f.pay_scan(s, catalog.SCAN_ROOM)?
+        f.scan.push(catalog.SystemScan.new(t.table, t.who, only))
+    }
+    while !out.is_full() {
+        if f.purse.is_tired() { fail .Again }
+        let got = f.scan[0].next(s, mut w, v)?
+        f.pay_scan(s, f.scan[0].weight())?
+        let row: Vec<types.Value> = match move got {
+            .Row { values } => values
+            .Heavier => continue
+            .Over => return false
+        }
+        for i in columns { f.purse.push(s, mut f.row, row[i])? }
+        f.purse.hand_over(mut out, mut f.row)
+        if f.purse.is_loaded() { f.purse.end_row() }
+    }
+    true
+}
+
+priv fn Fetcher.close(mut f: Fetcher, s: store.Store) {
+    f.reader.close(s, mut f.purse)
+    f.reader = Reader.new()
+    f.place.close(s, mut f.purse)
+    f.end_scan()
+    f.whole.clear()
+    f.purse.close(s)
+}
+
+/// Such a step at work.
+struct Deriver {
+    fetcher: Fetcher
+    /// The memory of the row that's checked here.
+    purse: Purse
+    filter: expr.Machine
+    batch: Batch
+    next: u64
+    ended: bool
+    row: Vec<types.Value>
+}
+
+fn Deriver.new(p: Derived, x: With, share: u64, at_once: u64) -> Deriver {
+    let bytes = batch_size(share)
+    let most = share.saturating_sub(bytes)
+    let fetcher = Fetcher { reader: Reader { most: .Some(most), ..Reader.new() }, x: if p.given.more.is_empty() { .None } else { .Some(p.given.with(x)) }, place: Place.new(), scan: [], paid: 0, whole: [], row: [], purse: Purse.new(most) }
+    Deriver { fetcher, purse: Purse.new(share), filter: machine_of(p.filter, x), batch: Batch.of(at_once, bytes), next: 0, ended: false, row: [] }
+}
+
+/// Starts over with the same parameters. What the query's own programs asked may still be known.
+fn Deriver.again(mut d: Deriver, s: store.Store) {
+    d.fetcher.reader.close(s, mut d.fetcher.purse)
+    d.fetcher.reader = Reader { most: d.fetcher.reader.most, ..Reader.new() }
+    d.fetcher.end_scan()
+    d.fetcher.purse.rest(s)
+    d.batch.clear(s)
+    d.next = 0
+    d.ended = false
+}
+
+fn Deriver.step(mut d: Deriver, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, p: Derived, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if p.filter.is_none() && p.out.is_none() { return d.fetcher.step(s, mut w, v, mut h, p, x, mut out)? }
+    while !out.is_full() {
+        if d.next == d.batch.rows {
+            if d.ended { return false }
+            if out.rows > 0 { return true }
+            d.fill(s, mut w, v, mut h, p, x)?
+            continue
+        }
+        if d.purse.is_tired() { fail .Again }
+        if d.passes(s, p, x)? {
+            let row = d.batch.row(d.next)
+            if p.out is .Some(some) { for i in some { d.purse.push(s, mut d.row, row[i])? } } else { for v in row { d.purse.push(s, mut d.row, v)? } }
+            d.purse.hand_over(mut out, mut d.row)
+        }
+        d.next += 1
+        if d.purse.is_loaded() {
+            d.filter.shed()
+            d.purse.end_row()
+        }
+    }
+    true
+}
+
+priv fn Deriver.fill(mut d: Deriver, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, p: Derived, x: With) fails { store.Stop, expr.Error } {
+    d.batch.clear(s)
+    d.next = 0
+    errdefer { let _ = pay_rest(s, mut d.batch) }
+    d.ended = !d.fetcher.step(s, mut w, v, mut h, p, x, mut d.batch)?
+    if !pay_rest(s, mut d.batch) { fail expr.out_of_memory() }
+}
+
+priv fn Deriver.passes(mut d: Deriver, s: store.Store, p: Derived, x: With) -> bool fails { store.Stop, expr.Error } {
+    let .Some(f) = p.filter else { return true }
+    d.purse.work(s, mut d.filter, f, x, d.batch.row(d.next), .None)?
+    d.filter.is_true(f)
+}
+
+fn Deriver.settle(mut d: Deriver, s: store.Store) {
+    d.fetcher.reader.settle(s)
+    d.fetcher.purse.settle(s)
+    d.purse.settle(s)
+}
+
+fn Deriver.close(mut d: Deriver, s: store.Store) {
+    d.fetcher.close(s)
+    d.batch.clear(s)
+    d.filter.shed()
+    d.row.clear()
+    d.purse.close(s)
+}

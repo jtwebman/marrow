@@ -1,0 +1,220 @@
+namespace sql_diff
+
+/// What one table's rows give by the simplest way there is, for each of `ask`.
+priv struct Asked { query: str, want: Vec<str>, is_ordered: bool }
+
+priv fn key_text(k: Option<i64>) -> str { if k is .Some(n) { "$n" } else { "\\N" } }
+
+/// Nulls come last, as they do in ORDER BY.
+priv fn key_order(a: Option<i64>, b: Option<i64>) -> std.Ordering {
+    let (x, y) = (a ?? std.i64.MAX, b ?? std.i64.MAX)
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+/// The rows with each key, in the order of the keys.
+priv fn by_key(rows: [Row]) -> Vec<Vec<Row>> {
+    let sorted: Vec<Row> = rows.to_vec()
+    sorted.sort_by { a, b => key_order(a.key, b.key) }
+    let out: Vec<Vec<Row>> = []
+    for x in sorted {
+        if out.len() == 0 || out[out.len() - 1][0].key != x.key { out.push([]) }
+        out[out.len() - 1].push(x.clone())
+    }
+    out
+}
+
+priv fn grouped(rows: [Row], least: u64) -> Asked {
+    let want: Vec<str> = []
+    for g in by_key(rows) {
+        if g.len() < least { continue }
+        let (sum, low, high) = (0i64, g[0].id, g[0].id)
+        for x in g { sum += x.x; low = std.num.min(low, x.id); high = std.num.max(high, x.id) }
+        want.push("\t${key_text(g[0].key)}\t${g.len()}\t$sum\t$low\t$high")
+    }
+    Asked { query: "select k, count(*), sum(x), min(id), max(id) from l group by k having count(*) >= $least order by k", want, is_ordered: true }
+}
+
+priv fn grouped_twice(rows: [Row]) -> Asked {
+    let want: Vec<str> = []
+    for g in by_key(rows) { for x in 0i64..10 {
+        let n = 0u64
+        for y in g { if y.x == x { n += 1 } }
+        if n > 0 { want.push("\t$x\t$n\t${key_text(g[0].key)}") }
+    } }
+    Asked { query: "select x, count(id), k from l group by k, x", want, is_ordered: false }
+}
+
+priv fn told_apart(rows: [Row], most: Option<u64>) -> Asked {
+    let want: Vec<str> = []
+    for g in by_key(rows) { for x in 0i64..10 { if g.view_of().any({ y => y.x == x }) { want.push("\t${key_text(g[0].key)}\t$x") } } }
+    let query: str = "select distinct k, x from l order by k, x"
+    if most is .Some(n) {
+        query.push(" limit $n")
+        want.truncate(std.num.min(n, want.len()))
+    }
+    Asked { query, want, is_ordered: true }
+}
+
+priv fn firsts_of(rows: [Row], most: Option<u64>) -> Asked {
+    let want: Vec<str> = []
+    for g in by_key(rows) {
+        let best = g[0]
+        for y in g { if y.x > best.x || y.x == best.x && y.id < best.id { best = y } }
+        want.push("\t${key_text(best.key)}\t${best.id}")
+    }
+    let query: str = "select distinct on (k) k, id from l order by k, x desc, id"
+    if most is .Some(n) {
+        query.push(" limit $n")
+        want.truncate(std.num.min(n, want.len()))
+    }
+    Asked { query, want, is_ordered: true }
+}
+
+/// What aggregates give that want a group's rows in an order, or each value once.
+priv fn in_order(move g: Vec<Row>) -> str {
+    g.sort_by { a, b => if a.x != b.x { b.x.cmp(a.x) } else { a.id.cmp(b.id) } }
+    let ids: Vec<str> = []
+    for y in g { ids.push("${y.id}") }
+    let (values, n): (str, u64) = ("", 0)
+    for x in 0i64..10 {
+        if !g.view_of().any({ y => y.x == x }) { continue }
+        if n > 0 { values.push("-") }
+        values.push("$x")
+        n += 1
+    }
+    if n == 0 { "\\N\t0\t\\N\t0" } else { "{${std.text.join(ids, ",")}}\t$n\t$values\t${g.len()}" }
+}
+
+priv const IN_ORDER: str = "array_agg(id order by x desc, id), count(distinct x), string_agg(distinct x::text, '-'), count(*)"
+
+priv fn sorted_groups(rows: [Row]) -> Asked {
+    let want: Vec<str> = []
+    for g in by_key(rows) {
+        let k = g[0].key
+        want.push("\t${in_order(g.clone())}\t${key_text(k)}")
+    }
+    Asked { query: "select $IN_ORDER, k from l group by k", want, is_ordered: false }
+}
+
+priv fn all_sorted(rows: [Row]) -> Asked { Asked { query: "select $IN_ORDER from l", want: ["\t${in_order(rows.to_vec())}"], is_ordered: false } }
+
+/// Without an order of their own, rows are taken as they come, whatever puts groups together.
+priv fn as_they_come(rows: [Row]) -> Asked {
+    let want: Vec<str> = []
+    for g in by_key(rows) {
+        let rows = g.clone()
+        rows.sort_by { a, b => if a.x != b.x { a.x.cmp(b.x) } else { b.id.cmp(a.id) } }
+        let ids: Vec<str> = []
+        for y in rows { ids.push("${y.id}") }
+        want.push("\t${key_text(g[0].key)}\t[${std.text.join(ids, ", ")}]")
+    }
+    Asked { query: "select k, json_agg(id) from (select * from l order by x, id desc) q group by k order by k", want, is_ordered: true }
+}
+
+/// Groups of joined rows, in which every row of `l` meets those of `r` with its key.
+priv fn joined_groups(l: [Row], r: [Row]) -> Asked {
+    let want: Vec<str> = []
+    for g in by_key(l) {
+        let k = g[0].key
+        let n = 0u64
+        for y in r { if k.is_some() && y.key == k { n += 1 } }
+        want.push("\t${key_text(k)}\t${g.len() * std.num.max(n, 1)}\t${g.len() * n}")
+    }
+    Asked { query: "select l.k, count(*), count(r.id) from l left join r on l.k = r.k group by l.k order by 1", want, is_ordered: true }
+}
+
+priv fn group_randomly(seed: u64, mut spilled: u64) needs { std.test.Asserts } fails { Bug } {
+    let r = std.rand.seeded(std.hash.mix64(seed + 77))
+    let keys = [1u64, 5, 50, 1000][r.below(4)]
+    let (left, right) = (rows_for(mut r, [0u64, 1, 60, 150][r.below(4)], keys), rows_for(mut r, 40, keys))
+    let say: Vec<str> = []
+    fill_table(mut say, "l", mut left, r.below(2) == 0, [0u64, 10, 300][r.below(3)])
+    fill_table(mut say, "r", mut right, r.below(2) == 0, 10)
+    let most: Option<u64> = if r.below(2) == 0 { .Some(r.below(20)) } else { .None }
+    let all: Vec<Asked> = [grouped(left, 1), grouped(left, 2 + r.below(3)), grouped_twice(left), told_apart(left, most), firsts_of(left, most), joined_groups(left, right), sorted_groups(left), all_sorted(left), as_they_come(left)]
+    provide { std.sys.MemFs, NoOne } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(64, mut open)?
+        defer s.close()
+        let .Some(pw) = open else { fail Bug { what: "no writer" } }
+        prepare(s, mut pw)?
+        if r.below(2) == 0 { s.set_temp_block(256) }
+        let numbers = run.RowNumbers.new()
+        defer numbers.free()
+        let c = Crowd.new(.Some(seed))?
+        if r.below(3) > 0 { c.all[0] = Talk.new(env(), false, [0u64, 4000, 40_000][r.below(3)])? }
+        if r.below(3) > 0 { c.all[0].c.limit_looks([0u64, 1, 7, 100_000][r.below(4)]) }
+        for line in say {
+            let said = c.answer(s, mut pw, numbers, line)?
+            if !said.starts_with("ok") { fail Bug { what: said } }
+        }
+        for a in all {
+            let before = s.new_tape()
+            let said = c.answer(s, mut pw, numbers, a.query)?
+            if s.new_tape() > before + 1 { spilled += 1 }
+            let parts = said.split("\t|")
+            let (head, got) = (parts[0].clone(), parts.slice(1, parts.len()))
+            let want = a.want.clone()
+            if !a.is_ordered {
+                got.sort()
+                want.sort()
+            }
+            std.test.assert_eq("${a.query}: $head, seed $seed", got.len(), want.len())
+            for i in 0..got.len() { if got[i] != want[i] { std.test.assert_eq("${a.query}: row $i, seed $seed", got[i], want[i]) } }
+        }
+        c.leave(s, mut pw)?
+        c.weigh_all(s, mut pw)?
+    }
+}
+
+test "groups and distinct rows are what the simplest way finds, however little memory there is" (seed: u64) {
+    let spilled: u64 = 0
+    for n in seed * 15..seed * 15 + 15 { group_randomly(n, mut spilled)? }
+    assert spilled > 10
+}
+
+test "groups and distinct rows that don't fit in memory are made within it" {
+    let w = std.text.repeat("w", 300)
+    for (query, want) in [("select w, count(*), sum(id) from a group by w order by w desc limit 1", "\t|\t${w}999\t1\t${999 * 7919 % ROWS}"), ("select distinct on (w) w, id from a order by w desc, id offset ${ROWS - 1}", "\t|\t${w}0\t0")] {
+        provide { std.sys.MemFs, NoOne } {
+            let (said, most, spilled) = join_big(query, .Some(0))?
+            std.test.assert_eq("$query: $said", said, want)
+            std.test.assert_eq("memory: $most", most <= SHARE + SHARE / 10, true)
+            assert spilled >= 2
+        }
+    }
+}
+
+test "one big group whose rows are put in order is made within little memory" {
+    let sum = ROWS * (ROWS - 1) / 2
+    let queries = [
+        ("select count(distinct w), count(distinct id), sum(k order by w desc), count(*) from a", "\t|\t$ROWS\t$ROWS\t$sum\t$ROWS")
+        ("select k < 0, count(distinct w || '-' || id), max(w order by w) from a group by k < 0", "\t|\tf\t$ROWS\t${std.text.repeat("w", 300)}999")
+    ]
+    for (query, want) in queries {
+        provide { std.sys.MemFs, NoOne } {
+            let (said, most, spilled) = join_big(query, .Some(0))?
+            std.test.assert_eq("$query: $said", said, want)
+            std.test.assert_eq("memory: $most", most <= SHARE + SHARE / 10, true)
+            assert spilled >= 2
+        }
+    }
+}
+
+test "thousands of small groups whose rows are put in order don't make a file each" {
+    provide { std.sys.MemFs, NoOne } {
+        let (said, most, spilled) = join_big("select count(*), sum(n), max(s) from (select id / 3 as g, count(distinct w) as n, string_agg(k::text, ',' order by w) as s from a group by id / 3) q", .Some(0), 2 * SHARE)?
+        std.test.assert_eq("the answer: $said", said.starts_with("\t|\t${ROWS / 3}\t$ROWS\t"), true)
+        std.test.assert_eq("memory: $most, tapes: $spilled", most <= 2 * SHARE && spilled < 100, true)
+    }
+}
+
+test "the least and the greatest document go by the order of the database" {
+    let lines: Vec<str> = ["create table t (d jsonb[])", "insert into t values (array['\"b\"'::jsonb]), (array['\"ä\"'::jsonb]), (array['\"B\"'::jsonb])", "select min(d), max(d) from t"]
+    for (language, want) in [("und", "\t|\t{\"\\\"ä\\\"\"}\t{\"\\\"B\\\"\"}"), ("", "\t|\t{\"\\\"B\\\"\"}\t{\"\\\"ä\\\"\"}")] {
+        provide { std.sys.MemFs, NoOne } {
+            let said = told(lines, true, 0, language)?.said[2].replace("\\\\", "\\")
+            std.test.assert_eq("in \"$language\": $said", said.ends_with(want), true)
+        }
+    }
+}

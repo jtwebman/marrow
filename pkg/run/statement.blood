@@ -14,22 +14,117 @@ pub struct Names {
 
 /// Refuses what we can't do yet with the statement's tables.
 pub fn names_in(ast: sql.Ast, stmt: sql.Id<sql.Stmt>) -> Names fails { expr.Error } {
-    match ast.stmt(stmt) {
-        .Select { select } => Names { target: .None, sources: tables_of(ast, select)? }
-        .Insert(i) => Names { target: .Some(i.into), sources: if i.source is .Some(select) { tables_of(ast, select)? } else { [] } }
-        .Update(u) => Names { target: .Some(u.table), sources: tables_in(ast, u.sources)? }
-        .Delete(d) => Names { target: .Some(d.table), sources: tables_in(ast, d.sources)? }
+    let target: Option<sql.Id<sql.From>> = match ast.stmt(stmt) {
+        .Select { .. } => .None
+        .Insert(i) => .Some(i.into)
+        .Update(u) => .Some(u.table)
+        .Delete(d) => .Some(d.table)
         .Copy(c) => {
             check_copy(ast, c)?
             if c.query is .Some(query) { return names_in(ast, query)? }
-            if c.into { Names { target: c.table, sources: [] } } else { Names { target: .None, sources: if c.table is .Some(t) { [t] } else { [] } } }
+            if c.into { c.table } else { .None }
         }
         _ => fail unsupported("this statement", 0)
+    }
+    let sources = ast.tables_named(stmt)
+    if target is .Some(t) { sources = without(sources, t) }
+    Names { target, sources }
+}
+
+priv fn without(all: [sql.Id<sql.From>], one: sql.Id<sql.From>) -> Vec<sql.Id<sql.From>> {
+    let out: Vec<sql.Id<sql.From>> = []
+    for x in all { if x.at != one.at { out.push(x) } }
+    out
+}
+
+/// A table that a statement reads, as it was found.
+pub struct Found { pub at: sql.Id<sql.From>, pub table: Result<catalog.Table, expr.Error> }
+
+/// The tables that a statement reads, in the order they're written.
+pub struct Sources {
+    pub all: Vec<Found> = []
+    pub who: catalog.Session = catalog.Session.new("", "", types.Env.new(0, types.Zone.utc()))
+    priv weight: u64 = 0
+}
+
+fn Sources.add(mut x: Sources, at: sql.Id<sql.From>, move table: Result<catalog.Table, expr.Error>) {
+    if table is .Ok(t) { x.weight += t.weight() }
+    x.all.push(Found { at, table: move table })
+}
+
+/// What a statement is checked with.
+struct Setting {
+    params: expr.Params
+    env: types.Env
+    /// The tables that it names, twice: for whoever checks names, and for who reads rows.
+    named: Vec<expr.NamedTable>
+    shapes: Vec<Option<Shape>>
+    /// Those of them that are system tables, which have no shape.
+    systems: Vec<Option<catalog.Table>>
+    who: catalog.Session
+    /// The one that it changes, if it can read that.
+    target: Option<Shape>
+    /// Indexes that the statement's snapshot is too old for.
+    blind: Vec<u32>
+}
+
+fn Setting.new(sources: Sources, params: expr.Params, env: types.Env, blind: [u32]) -> Setting fails { expr.Error } {
+    let set = Setting { params: params.clone(), env: env.clone(), named: [], shapes: [], systems: [], who: sources.who.clone(), target: .None, blind: blind.to_vec() }
+    // Names for the binder and shapes for the steps, twice each.
+    if 4 * sources.weight > env.most { fail expr.out_of_memory() }
+    set.spend(4 * sources.weight)
+    for x in sources.all {
+        if x.table is .Ok(t) && t.is_system() {
+            set.named.push(expr.NamedTable { at: x.at, found: .Ok(t.named(.None)) })
+            set.shapes.push(.None)
+            set.systems.push(.Some(t.clone()))
+            continue
+        }
+        set.systems.push(.None)
+        let shape: Result<Shape, expr.Error> = match x.table { .Ok(t) => try Shape.new(t), .Err(e) => .Err(e.clone()) }
+        match shape {
+            .Ok(found) => {
+                set.named.push(expr.NamedTable { at: x.at, found: .Ok(found.table.named(.None)) })
+                set.shapes.push(.Some(found))
+            }
+            .Err(e) => {
+                set.named.push(expr.NamedTable { at: x.at, found: .Err(e) })
+                set.shapes.push(.None)
+            }
+        }
+    }
+    set
+}
+
+/// Planning may take that much less from now on.
+fn Setting.spend(mut set: Setting, bytes: u64) { set.env.most = set.env.most.saturating_sub(bytes) }
+
+/// What gives a column its default.
+fn Setting.default_of(mut set: Setting, t: catalog.Table, column: u64) -> Option<expr.Program> fails { expr.Error } {
+    let p = t.default_program(column, set.env.most)?
+    if p is .Some(x) { set.spend(x.weight()) }
+    p
+}
+
+/// It takes the names along, so ask for it just once.
+fn Setting.binder(mut set: Setting, ast: sql.Ast, scope: expr.Scope) -> expr.Binder {
+    let b = expr.Binder.new(ast, scope, set.params, set.env)
+    b.know(std.mem.take(mut set.named))
+    b
+}
+
+/// What a table is like, unless it's a query.
+fn Setting.shape(set: Setting, origin: expr.Origin) -> Option<Shape> {
+    match origin {
+        .Itself => set.target.clone()
+        .Stored { at } => set.shapes[at].clone()
+        .Query { .. } | .Shelf { .. } => .None
     }
 }
 
 /// Call this once the target is known, before the others are looked up: Postgres finds these mistakes first.
 pub fn check_target(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: catalog.Table) fails { expr.Error } {
+    if target.is_system() { fail refused("42501", "permission denied: \"${target.name}\" is a system catalog") }
     match ast.stmt(stmt) {
         .Insert(i) => { let _ = insert_columns(ast, i, target)? }
         .Copy(c) => if c.query is .Some(query) { check_target(ast, query, target)? }
@@ -37,18 +132,21 @@ pub fn check_target(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: catalog.Table)
     }
 }
 
-/// Checks a statement. `target` and `sources` are the tables that `names_in` told about.
-pub fn plan(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: Option<catalog.Table>, sources: Sources, params: expr.Params, env: types.Env) -> Plan fails { expr.Error } {
-    let set = Setting { params: params.clone(), env: env.clone() }
-    if ast.stmt(stmt) is .Select { select } { return .Query(plan_query(ast, select, sources, mut set, .None)?) }
+/// Checks a statement. `target` and `sources` are the tables that `names_in` told about. It doesn't read the indexes in `blind`.
+pub fn plan(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: Option<catalog.Table>, sources: Sources, params: expr.Params, env: types.Env, blind: [u32]) -> Plan fails { expr.Error } {
+    let set = Setting.new(sources, params, env, blind)?
+    if ast.stmt(stmt) is .Select { select } { return .Query(plan_query(ast, select, mut set, .None)?) }
     let .Some(t) = target else { fail unsupported("this statement", 0) }
     let shape = Shape.new(t)?
-    match ast.stmt(stmt) {
+    if ast.stmt(stmt) is .Update(_) | .Delete(_) { set.target = .Some(shape.clone()) }
+    let p: Plan = match ast.stmt(stmt) {
         .Insert(i) => .Insert(plan_insert(ast, i, shape, sources, mut set)?)
-        .Update(u) => .Edit(plan_update(ast, u, shape, sources, mut set)?)
-        .Delete(d) => .Edit(plan_delete(ast, d, shape, sources, mut set)?)
+        .Update(u) => .Edit(plan_update(ast, u, shape, mut set)?)
+        .Delete(d) => .Edit(plan_delete(ast, d, shape, mut set)?)
         _ => fail unsupported("this statement", 0)
     }
+    p.refuse_questions()?
+    p
 }
 
 pub fn Plan.params(p: Plan) -> [types.Type] {
@@ -89,7 +187,7 @@ pub fn Plan.gives_rows(p: Plan) -> bool {
 }
 
 /// A plan at work. It has just the one of the three that suits the plan: making all of them would cost every lookup.
-pub struct Run { reader: Vec<Reader>, inserter: Vec<Inserter>, editor: Vec<Editor>, x: With, purse: Purse, count: u64 }
+pub struct Run { reader: Vec<Reader>, inserter: Vec<Inserter>, editor: Vec<Editor>, x: With, purse: Purse, shelves: Shelves, count: u64 }
 
 pub enum Outcome {
     /// `out` has rows. There may be more.
@@ -98,6 +196,8 @@ pub enum Outcome {
     Done { count: u64 }
     /// It needs more of the data that a COPY reads: `feed` it, then call `step` again.
     Wants
+    /// It needs to know something: call `answer`, then `step` again. Rows that are in `out` are good.
+    Inquires { inquiry: expr.Inquiry }
     /// Call `step` again once the reason is gone. Rows that are in `out` are good.
     Stopped { stop: store.Stop }
     /// Undo the transaction, at least to before this statement.
@@ -107,7 +207,10 @@ pub enum Outcome {
 pub fn Run.new(p: Plan, move x: With) -> Run fails { expr.Error } {
     let want = p.params().len()
     if x.params.len() != want { fail refused("08P01", "the statement needs $want parameters, but got ${x.params.len()}") }
-    let r = Run { reader: [], inserter: [], editor: [], purse: Purse.new(x.most_memory), x, count: 0 }
+    let shelves = p.count_shelves()
+    // Each shelf has as much as the rest of the statement.
+    x.most_memory /= shelves + 1
+    let r = Run { reader: [], inserter: [], editor: [], purse: Purse.new(x.most_memory), x, shelves: Shelves.new(shelves), count: 0 }
     match p {
         .Query(_) => r.reader.push(Reader.new())
         .Insert(i) => r.inserter.push(Inserter.new(i, r.x))
@@ -116,26 +219,46 @@ pub fn Run.new(p: Plan, move x: With) -> Run fails { expr.Error } {
     r
 }
 
+priv fn Plan.count_shelves(p: Plan) -> u64 {
+    match p {
+        .Query(q) => q.shelves.len()
+        .Insert(i) => i.source.shelves.len()
+        .Edit(_) => 0
+    }
+}
+
 /// Goes on until `out` is full, it's done or it can't. The same plan must be given every time. Only a statement that
 /// changes rows uses the transaction.
 pub fn Run.step(mut r: Run, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, p: Plan, numbers: RowNumbers, mut out: Batch) -> Outcome {
     let got = try r.attempt(s, mut w, mut t, sight, p, numbers, mut out)
+    if got is .Err(.Again) && r.inquiry() is .Some(inquiry) { return .Inquires { inquiry } }
     if got is .Err(stop) { return if stop is .TooBig { .Refused { error: r.blame(refused("54000", "a key is too long for an index"), false) } } else { .Stopped { stop } } }
     // While it waits for its client, others can have what it doesn't use.
     if got is .Ok(.Rows | .Wants) {
         r.purse.settle(s)
         for i in 0..r.reader.len() { r.reader[i].settle(s) }
+        r.shelves.settle(s)
     }
     (move got).ok() ?? .Stopped { stop: .Again }
 }
 
 priv fn Run.attempt(mut r: Run, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, p: Plan, numbers: RowNumbers, mut out: Batch) -> Outcome fails { store.Stop } {
     try {
-        if r.go_on(s, mut w, mut t, sight, p, numbers, mut out)? { if r.is_hungry() { .Wants } else { .Rows } } else { .Done { count: r.count } }
+        if r.go_through(s, mut w, mut t, sight, p, numbers, mut out)? { if r.is_hungry() { .Wants } else { .Rows } } else { .Done { count: r.count } }
     } catch {
-        expr.Error { code, message, detail, hint, position, context } => .Refused { error: expr.Error { code, message, detail, hint, position, context } }
-        e => fail e
+        e: expr.Error => .Refused { error: expr.Error { about: about_table(p, e.about), ..e } }
+        _ => ?
     }
+}
+
+/// Where a row breaks a rule, only the rule is known. The table is the one that changes.
+priv fn about_table(p: Plan, move about: Vec<expr.About>) -> Vec<expr.About> {
+    let t = match p { .Query(_) => return about, .Insert(i) => i.target.shape.table, .Edit(e) => e.target.shape.table }
+    for i in 0..about.len() {
+        about[i].schema = t.schema.clone()
+        about[i].table = t.name.clone()
+    }
+    about
 }
 
 priv fn Run.is_hungry(r: Run) -> bool { r.inserter.len() > 0 && r.inserter[0].is_hungry }
@@ -143,15 +266,32 @@ priv fn Run.is_hungry(r: Run) -> bool { r.inserter.len() > 0 && r.inserter[0].is
 fn Run.blame(r: Run, move e: expr.Error, has_line: bool) -> expr.Error { if r.inserter.is_empty() { e } else { r.inserter[0].blame(e, has_line) } }
 
 /// True if there may be more rows.
+priv fn Run.go_through(mut r: Run, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, p: Plan, numbers: RowNumbers, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    loop {
+        let at = store.View { at: sight.at, txn: t.id }
+        match p {
+            .Query(q) => r.shelves.serve(s, mut w, Look { at, plans: q.shelves })?
+            .Insert(i) => r.shelves.serve(s, mut w, Look { at, plans: i.source.shelves })?
+            .Edit(_) => ()
+        }
+        let more = r.go_on(s, mut w, mut t, sight, p, numbers, mut out) catch {
+            store.Stop.Again if r.shelves.wanted.len() > 0 => continue
+            e => fail e
+        }
+        return more
+    }
+}
+
 priv fn Run.go_on(mut r: Run, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, p: Plan, numbers: RowNumbers, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
     match p {
         .Query(q) => {
-            let more = r.reader[0].step(s, mut w, store.View { at: sight.at, txn: t.id }, q, r.x, mut r.purse, mut out)?
+            let v = Look { at: store.View { at: sight.at, txn: t.id }, plans: q.shelves }
+            let more = r.reader[0].step(s, mut w, v, mut r.shelves, q, r.x, mut r.purse, mut out)?
             r.count = r.reader[0].given
             more
         }
         .Insert(i) => {
-            let more = r.inserter[0].step(s, mut w, mut t, sight, i, r.x, numbers, mut r.purse, mut out)?
+            let more = r.inserter[0].step(s, mut w, mut t, sight, mut r.shelves, i, r.x, numbers, mut r.purse, mut out)?
             r.count = r.inserter[0].done
             more
         }
@@ -176,5 +316,6 @@ pub fn Run.close(mut r: Run, s: store.Store) {
     for i in 0..r.reader.len() { r.reader[i].close(s, mut r.purse) }
     for i in 0..r.inserter.len() { r.inserter[i].close(s, mut r.purse) }
     for i in 0..r.editor.len() { r.editor[i].close(s, mut r.purse) }
+    r.shelves.close(s)
     r.purse.close(s)
 }

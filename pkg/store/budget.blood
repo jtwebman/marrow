@@ -13,7 +13,7 @@ pub enum Memory {
 @derive(Copy, Eq, Show)
 pub struct Shares {
     pub frames: u64
-    /// Megabytes of old versions.
+    /// Blocks of old versions.
     pub history: u64
     /// How much of the log may wait to be flushed.
     pub log: u64
@@ -23,6 +23,7 @@ pub struct Shares {
 
 priv const MOST_WAITING: u64 = 8 << 20
 priv const LEAST_WAITING: u64 = 256 << 10
+priv const MOST_HISTORY: u64 = 1 << 30
 /// The program itself, and what the allocator can't use. `apps/membench` measures it.
 priv const OWN: u64 = 3 << 20
 
@@ -38,15 +39,15 @@ pub fn Memory.shares(m: Memory, page_size: u64) -> Option<Shares> {
     match m {
         .Frames { frames } => {
             if frames < MIN_FRAMES { return .None }
-            .Some(Shares { frames, history: std.num.clamp(frames * page_size / (16 << 20), 8, 1024), log: MOST_WAITING, limit: std.u64.MAX, fixed: 0 })
+            .Some(Shares { frames, history: std.num.clamp(frames * page_size / 16, 8 << 20, MOST_HISTORY) / history_block(page_size), log: MOST_WAITING, limit: std.u64.MAX, fixed: 0 })
         }
         .Bytes { bytes } => {
             if bytes <= OWN { return .None }
             let frames = frames_for((bytes - OWN) / 2, page_size)
-            let history = std.num.clamp(bytes / 8 / HISTORY_BLOCK, 2, 1024)
+            let history = std.num.clamp(bytes / 8, 2 << 20, MOST_HISTORY) / history_block(page_size)
             let log = std.num.clamp(bytes / 32, LEAST_WAITING, MOST_WAITING)
             // A batch being written is there twice, and the list that holds it doubles.
-            let fixed = OWN + frames * (page_size + FRAME_EXTRA) + history * HISTORY_BLOCK + 3 * log
+            let fixed = OWN + frames * (page_size + FRAME_EXTRA) + history * history_block(page_size) + 3 * log
             if frames < MIN_FRAMES || fixed > bytes / 8 * 7 { return .None }
             .Some(Shares { frames, history, log, limit: bytes, fixed })
         }
@@ -70,7 +71,7 @@ pub enum Need {
     /// More than most statements need. It leaves others a tenth of that.
     Modest
     Ordinary
-    /// It frees something or lets an administrator in, so it may use the last sixteenth too.
+    /// It frees something, or a connection would be lost without it, so it may use the last sixteenth too.
     Urgent
 }
 
@@ -82,29 +83,54 @@ pub struct Taken {
     priv loose: std.sync.Atomic<u64>
     /// What the lists of pages and slots take. They grow with the database.
     priv lists: std.sync.Atomic<u64>
+    /// How many of `bytes` hold messages on their way.
+    priv buffers: std.sync.Atomic<u64>
+    /// Who's being worked for, and how many of these were ever used.
+    tabs: Vec<Tab>
+    places: std.sync.Atomic<u64>
 }
 
-pub fn Taken.new(shares: Shares) -> Taken { Taken { shares, bytes: std.sync.Atomic.new<u64>(0), loose: std.sync.Atomic.new<u64>(0), lists: std.sync.Atomic.new<u64>(0) } }
+pub fn Taken.new(shares: Shares) -> Taken {
+    let tabs: Vec<Tab> = []
+    for _ in 0..MOST_TURNS { tabs.push(Tab.new()) }
+    Taken { shares, bytes: std.sync.Atomic.new<u64>(0), loose: std.sync.Atomic.new<u64>(0), lists: std.sync.Atomic.new<u64>(0), buffers: std.sync.Atomic.new<u64>(0), tabs, places: std.sync.Atomic.new<u64>(0) }
+}
 
 pub fn Store.shares(s: Store) -> Shares { s.taken.shares }
 
 /// How many bytes are spoken for.
-pub fn Store.memory_used(s: Store) -> u64 {
-    s.taken.shares.fixed + s.taken.lists.load(.Relaxed) + s.txns.count() * TXN_COST + s.locks.places() * LOCK_COST + s.taken.bytes.load(.Acquire)
+pub fn Store.memory_used(s: Store) -> u64 { s.memory_beside(s.taken.bytes.load(.Acquire)) }
+
+/// All that's used, if so many bytes of it were asked for.
+priv fn Store.memory_beside(s: Store, asked: u64) -> u64 {
+    s.taken.shares.fixed + s.taken.lists.load(.Relaxed) + s.txns.count() * TXN_COST + s.locks.places() * LOCK_COST + asked
 }
 
-priv fn Store.fits(s: Store, bytes: u64, need: Need) -> bool {
-    let limit = s.taken.shares.limit
-    let ordinary = limit - limit / 16
-    let free = ordinary - std.num.min(s.taken.shares.fixed, ordinary)
-    let most = match need {
-        .Urgent => limit
-        .Ordinary => ordinary
-        .Modest => ordinary - free / 10
-        .Elastic => ordinary - free / 4
+/// How much of `free` whoever needs this must leave to others.
+priv fn Need.spares(n: Need, free: u64) -> u64 {
+    match n {
+        .Elastic => free / 4
+        .Modest => free / 10
+        .Ordinary | .Urgent => 0
     }
-    let used = s.memory_used()
-    used <= most && bytes <= most - used
+}
+
+priv fn Store.fits(s: Store, bytes: u64, need: Need) -> bool { s.fits_beside(s.taken.bytes.load(.Acquire), bytes, need, 0) }
+
+/// Whether there's room for `bytes` more once `asked` are taken. If they're for one client, `all` is what it has then.
+priv fn Store.fits_beside(s: Store, asked: u64, bytes: u64, need: Need, all: u64) -> bool {
+    let limit = s.taken.shares.limit
+    let used = s.memory_beside(asked)
+    if need is .Urgent { return used <= limit && bytes <= limit - used }
+    let last = limit / 16
+    let ordinary = limit - last
+    let free = ordinary - std.num.min(s.taken.shares.fixed, ordinary)
+    // Many small wishes add up, so it also counts what the client has altogether. Up to a tenth, it must leave four times
+    // that much. So the greediest takes no more than a fifth of what those before it have left of that tenth.
+    let spare = std.num.max(need.spares(free), std.num.min(all.saturating_mul(4), free / 10))
+    // Messages have the last sixteenth to themselves, so up to there they take nothing from queries.
+    let counts = used - std.num.min(s.taken.buffers.load(.Acquire), std.num.min(last, used))
+    counts <= ordinary - spare && bytes <= ordinary - spare - counts
 }
 
 /// Whether another transaction may begin.
@@ -115,12 +141,36 @@ pub fn Store.has_room_for_lock(s: Store, need: Need) -> bool { s.fits(LOCK_COST,
 /// Asks for memory before it's allocated. If the answer is yes, `give_memory` the same number back later. If it's no,
 /// spill something or fail with `53200`.
 pub fn Store.take_memory(s: Store, bytes: u64, need: Need) -> bool {
+    let held = s.has_now()
+    if !s.take(bytes, need, if held is .Some(x) { x.saturating_add(bytes) } else { 0 }) { return false }
+    s.on_tab(bytes)
+    true
+}
+
+/// The same for what no single client has. `give_shared` it back.
+pub fn Store.take_shared(s: Store, bytes: u64) -> bool { s.take(bytes, .Ordinary, 0) }
+
+/// The same for messages from or to a client that has `held` already. `give_buffer` it back. Without a little for them
+/// a connection is lost, so short ones may use what queries can't have.
+pub fn Store.take_buffer(s: Store, bytes: u64, held: u64) -> bool {
+    if !s.take(bytes, if bytes <= SHORT_MESSAGES { .Urgent } else { s.need_for(bytes) }, held.saturating_add(bytes)) { return false }
+    let _ = s.taken.buffers.fetch_add(bytes, .AcqRel)
+    true
+}
+
+priv const SHORT_MESSAGES: u64 = 256 << 10
+
+priv fn Store.take(s: Store, bytes: u64, need: Need, all: u64) -> bool {
+    // Nothing is always there, also when others have too much.
+    if bytes == 0 { return true }
     if bytes > s.taken.shares.limit { return false }
-    // Counted first, so that two who ask at once can't both get the last of it.
-    let _ = s.taken.bytes.fetch_add(bytes, .AcqRel)
-    if !s.fits(0, need) {
-        let _ = s.taken.bytes.fetch_sub(bytes, .AcqRel)
-        return false
+    let asked = s.taken.bytes.load(.Acquire)
+    loop {
+        // What doesn't fit is never counted, not even for a moment, or others would be refused what there is room for.
+        if !s.fits_beside(asked, bytes, need, all) { return false }
+        let (now, is_mine) = s.taken.bytes.compare_exchange(asked, asked + bytes, .AcqRel, .Acquire)
+        if is_mine { break }
+        asked = now
     }
     let loose = s.taken.loose.load(.Acquire)
     if loose > 0 && s.memory_used().saturating_add(loose) > s.taken.shares.limit && s.taken.loose.swap(0, .AcqRel) > 0 { let _ = std.mem.trim_heap() }
@@ -137,8 +187,19 @@ priv const LITTLE: u64 = 128 << 10
 /// Free what it was for first.
 pub fn Store.give_memory(s: Store, bytes: u64) {
     if bytes == 0 { return }
+    s.off_tab(bytes)
+    s.give_shared(bytes)
+}
+
+pub fn Store.give_shared(s: Store, bytes: u64) {
+    if bytes == 0 { return }
     let _ = s.taken.loose.fetch_add(bytes, .AcqRel)
     let _ = s.taken.bytes.fetch_sub(bytes, .AcqRel)
+}
+
+pub fn Store.give_buffer(s: Store, bytes: u64) {
+    s.give_shared(bytes)
+    let _ = s.taken.buffers.fetch_sub(bytes, .AcqRel)
 }
 
 /// Five lists have a bit for every slot, one has a bit for every page, and a checkpoint copies some of them. That's a

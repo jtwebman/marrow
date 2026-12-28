@@ -1,0 +1,207 @@
+/// The queries of a WITH that others share the rows of. Each puts its rows on a shelf, where any number of readers find them.
+/// It goes on only when a reader wants a row that isn't there yet, so one that would never end is fine if nobody wants
+/// everything.
+namespace run
+
+/// Such a query in the plan of its statement, which has them all in one list, each at the place of its number.
+struct Shelved { number: u32, query: Query, at_once: u64 }
+
+/// What every step is told: which rows it sees, and the queries of the statement's WITHs.
+struct Look { at: store.View, plans: [Shelved] }
+
+struct Shelf {
+    rack: Rack
+    purse: Purse
+    /// The query at work, unless it's over. While it works it isn't here.
+    source: Vec<Filler>
+}
+
+/// One for each number.
+///
+/// A reader that has had all there is doesn't make the query go on itself, but stops and says so in `wanted`. Then `serve`
+/// does it, and the reader goes on. That way it doesn't matter how many of these queries read one another in a row.
+struct Shelves {
+    all: Vec<Shelf>
+    /// The last one goes first: the others wait for its rows.
+    wanted: Vec<u32>
+}
+
+/// Gives a shelf its rows.
+struct Filler {
+    reader: Reader
+    x: With
+    inner: Purse
+    batch: Batch
+    next: u64
+    ended: bool
+}
+
+fn Shelf.new() -> Shelf { Shelf { rack: Rack.new(), purse: Purse.new(0), source: [] } }
+
+fn Shelves.new(count: u64) -> Shelves {
+    let all: Vec<Shelf> = []
+    for _ in 0..count { all.push(Shelf.new()) }
+    Shelves { all, wanted: [] }
+}
+
+/// Makes a shelf ready for the rows of its query, which gets `x`. What was there is gone.
+fn Shelves.start(mut h: Shelves, s: store.Store, v: Look, number: u32, move x: With) fails { expr.Error } {
+    let n = number.to_u64()
+    h.all[n].close(s)
+    let share = x.most_memory / 2
+    h.all[n].purse.most = share
+    h.all[n].purse.charge(s, expr.heft_of(x.params))?
+    h.all[n].purse.hold_on()
+    h.all[n].source.push(Filler { reader: Reader { most: .Some(share), ..Reader.new() }, x: move x, inner: Purse.new(share), batch: Batch.of(v.plans[n].at_once, batch_size(share)), next: 0, ended: false })
+}
+
+/// What a reader stops with that needs another row from here.
+fn Shelves.wait_for(mut h: Shelves, number: u32) -> store.Stop {
+    h.wanted.push(number)
+    .Again
+}
+
+/// Gets readers the rows that they wait for.
+fn Shelves.serve(mut h: Shelves, s: store.Store, mut w: store.Worker, v: Look) fails { store.Stop, expr.Error } {
+    while h.wanted.len() > 0 {
+        let waiting = h.wanted.len()
+        h.fill(s, mut w, v, h.wanted[waiting - 1]) catch {
+            store.Stop.Again if h.wanted.len() > waiting => continue
+            e => fail e
+        }
+        h.wanted.truncate(waiting - 1)
+    }
+}
+
+/// Puts more rows on a shelf, or finds that there won't be any.
+priv fn Shelves.fill(mut h: Shelves, s: store.Store, mut w: store.Worker, v: Look, number: u32) fails { store.Stop, expr.Error } {
+    let n = number.to_u64()
+    let .Ok(f) = try h.all[n].source.pop() else { return }
+    let has_more = try { f.work(s, mut w, v, mut h, v.plans[n].query)? } catch {
+        e => {
+            h.all[n].source.push(move f)
+            fail e
+        }
+    }
+    h.all[n].source.push(move f)
+    if has_more { h.all[n].take_rows(s)? } else { h.all[n].end_source(s) }
+}
+
+/// Sees to it that there are rows in the batch. False if there are none left.
+priv fn Filler.work(mut f: Filler, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, q: Query) -> bool fails { store.Stop, expr.Error } {
+    while f.next == f.batch.rows {
+        if f.ended { return false }
+        f.batch.clear(s)
+        f.next = 0
+        f.ended = !f.reader.step(s, mut w, v, mut h, q, f.x, mut f.inner, mut f.batch)?
+    }
+    true
+}
+
+priv fn Shelf.end_source(mut x: Shelf, s: store.Store) {
+    for i in 0..x.source.len() { x.source[i].close(s) }
+    x.source.clear()
+}
+
+priv fn Shelf.take_rows(mut x: Shelf, s: store.Store) fails { store.Stop, expr.Error } {
+    while x.source[0].next < x.source[0].batch.rows {
+        x.rack.add(s, mut x.purse, [], x.source[0].batch.row(x.source[0].next))?
+        x.source[0].next += 1
+    }
+}
+
+priv fn Filler.close(mut f: Filler, s: store.Store) {
+    f.reader.close(s, mut f.inner)
+    f.batch.clear(s)
+    f.inner.close(s)
+}
+
+fn Shelf.close(mut x: Shelf, s: store.Store) {
+    x.end_source(s)
+    x.rack.close(s, mut x.purse)
+    x.purse.close(s)
+}
+
+/// Gives back what isn't used, while the statement waits for its client.
+fn Shelves.settle(mut h: Shelves, s: store.Store) {
+    for i in 0..h.all.len() {
+        h.all[i].purse.settle(s)
+        for k in 0..h.all[i].source.len() {
+            h.all[i].source[k].reader.settle(s)
+            h.all[i].source[k].inner.settle(s)
+        }
+    }
+}
+
+fn Shelves.close(mut h: Shelves, s: store.Store) { for i in 0..h.all.len() { h.all[i].close(s) } }
+
+// ---- plans ----
+
+/// Takes the queries of all WITHs out of a query and those in it, and puts each at the place of its number. There are `count`.
+fn Query.collect_shelves(mut q: Query, count: u64) {
+    if count == 0 { return }
+    let all: Vec<Shelved> = []
+    q.give_shelves(mut all)
+    let next: u64 = 0
+    while next < all.len() {
+        let inner = std.mem.replace(mut all[next].query, Query.empty())
+        inner.give_shelves(mut all)
+        all[next].query = move inner
+        next += 1
+    }
+    for i in 0..count { q.shelves.push(Shelved { number: i.to_u32(), query: Query.empty(), at_once: 1 }) }
+    for x in move all {
+        let at = x.number.to_u64()
+        q.shelves[at] = x
+    }
+}
+
+priv fn Query.give_shelves(mut q: Query, mut to: Vec<Shelved>) {
+    to.append_move(std.mem.take(mut q.shelves))
+    for i in 0..q.asks.len() { q.asks[i].query.give_shelves(mut to) }
+    q.source = match std.mem.replace(mut q.source, .Nothing) {
+        .Steps { steps } => .Steps { steps: without_shelves(move steps, mut to) }
+        x => x
+    }
+}
+
+priv fn without_shelves(move from: Steps, mut to: Vec<Shelved>) -> Steps {
+    let steps = from
+    for i in 0..steps.asks.len() { steps.asks[i].query.give_shelves(mut to) }
+    for i in 0..steps.all.len() {
+        if !(steps.all[i] is .Derived { .. }) { continue }
+        steps.all[i] = match std.mem.replace(mut steps.all[i], .Nothing) {
+            .Derived { derived } => .Derived { derived: Derived { from: feed_without_shelves(derived.from, mut to), ..derived } }
+            x => x
+        }
+    }
+    steps
+}
+
+priv fn feed_without_shelves(move f: DerivedFrom, mut to: Vec<Shelved>) -> DerivedFrom {
+    match f {
+        .Query { at, query } => {
+            let own = move query
+            let q = own.take()
+            q.give_shelves(mut to)
+            .Query { at, query: Box.new(move q) }
+        }
+        x => x
+    }
+}
+
+/// The shelves that a query and those in it read.
+fn Query.add_reads(q: Query, mut to: Vec<u32>) {
+    for a in q.asks { for n in a.reads { if !to.contains(n) { to.push(n) } } }
+    for x in q.shelves { x.query.add_reads(mut to) }
+    let .Steps { steps } = q.source else { return }
+    for a in steps.asks { for n in a.reads { if !to.contains(n) { to.push(n) } } }
+    for x in steps.all {
+        let .Derived { derived } = x else { continue }
+        match derived.from {
+            .Query { query, .. } => query.view_of()[0].add_reads(mut to)
+            .Shelf { number } => if !to.contains(number) { to.push(number) }
+            .System { .. } => ()
+        }
+    }
+}

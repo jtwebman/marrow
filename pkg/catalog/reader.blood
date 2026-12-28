@@ -113,6 +113,7 @@ priv fn Going.read_row(mut g: Going, s: store.Store) -> Option<expr.Error> fails
     let of = columns_of(part)
     let body: Vec<u8> = match g.rows.value(g.next) { .Here(b) => b.to_vec(), .Elsewhere { .. } => return .Some(damaged("a row that's too long")) }
     let .Ok(fields) = try fields_of(part, body) else { return .Some(damaged("a row that can't be read")) }
+    if g.values.is_empty() { g.values = Vec.with_capacity(of.len()) }
     while g.values.len() < of.len() {
         let i = g.values.len()
         let bytes: Vec<u8> = match fields[i] {
@@ -151,8 +152,9 @@ priv enum Got { Missing, Null, Here(Vec<u8>), Elsewhere(row.Outside), InKey(Vec<
 
 priv fn fields_of(part: Part, body: [u8]) -> Vec<Got> fails { row.Fault } {
     let l = layout_of(part)
-    let out: Vec<Got> = []
-    for f in row.Row.open(l, body)?.fields()? {
+    let fields = row.Row.open(l, body)?.fields()?
+    let out: Vec<Got> = Vec.with_capacity(fields.len())
+    for f in fields {
         out.push(match f {
             .Missing => .Missing
             .Null => .Null
@@ -209,7 +211,19 @@ pub fn Item.tree(i: Item, at: u64) -> store.Tree fails { expr.Error } {
 pub fn Item.written(i: Item, at: u64) -> Option<Written> {
     let .Text(text) = i.values[at] else { return .None }
     let order: types.DateOrder = match i.small(at + 3) { 1 => .Dmy, 2 => .Ymd, _ => .Mdy }
-    .Some(Written { text: text.clone(), now: i.small(at + 1), zone: i.text(at + 2), order })
+    .Some(Written { text: text.clone(), now: i.small(at + 1), zone: i.text(at + 2), order, sequences: i.numbers(at + 4) })
+}
+
+priv fn boxed(w: Option<Written>) -> Option<Box<Written>> { if w is .Some(x) { .Some(Box.new(x.clone())) } else { .None } }
+
+/// Object numbers with commas between.
+priv fn Item.numbers(i: Item, at: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for part in i.text(at).split(",") {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        if n is .Some(id) && id <= std.u32.MAX.to_u64() { out.push(id.to_u32()) }
+    }
+    out
 }
 
 /// What's after the fixed part of a key.
@@ -222,15 +236,20 @@ pub fn Item.name(i: Item, from: u64) -> str fails { expr.Error } {
 // ---- tables ----
 
 /// The database's default collation.
-pub fn Reader.usual(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View) -> types.Collation fails { store.Stop, expr.Error } {
-    let .Some(x) = r.item(s, mut w, v, format_key())? else { fail damaged("it has no format") }
-    types.default_collation(x.text(2))
-}
+priv fn usual_in(s: store.Store) -> types.Collation fails { expr.Error } { usual_of(s.stamp()) catch { _ => fail damaged("it doesn't say how its text sorts") } }
 
 /// The table with this object number.
 pub fn Reader.load(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32, schema: str) -> Option<Table> fails { store.Stop, expr.Error } {
-    let usual = r.usual(s, mut w, v)?
+    let usual = usual_in(s)?
     let items = r.items(s, mut w, v, table_prefix(id))?
+    if items.is_empty() { return .None }
+    .Some(table_from(items, id, schema, usual)?)
+}
+
+/// Like `load`, but remembers it, for a step that needs several.
+fn Reader.kept_table(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32, schema: str) -> Option<Table> fails { store.Stop, expr.Error } {
+    let usual = usual_in(s)?
+    let items = r.kept_items(s, mut w, v, table_prefix(id))?
     if items.is_empty() { return .None }
     .Some(table_from(items, id, schema, usual)?)
 }
@@ -241,7 +260,7 @@ priv fn table_from(items: Vec<Item>, id: u32, schema: str, usual: types.Collatio
     if !(first.part is .Table) { fail damaged("table $id has no row of its own") }
     let t = Table {
         id, stamp: first.number(2)?, schema_id: first.number(0)?, schema: schema.clone(), name: first.text(1), usual: usual.clone(), tree: first.tree(3)?, options: first.text(5)
-        columns: [], rules: []
+        columns: Vec.with_capacity(items.len()), rules: []
     }
     for i in 1..items.len() {
         let x = items[i]
@@ -252,34 +271,49 @@ priv fn table_from(items: Vec<Item>, id: u32, schema: str, usual: types.Collatio
             if !of.takes_typmod(typmod) { fail damaged("a type of table $id can't have the modifier $typmod") }
             let kept = x.text(4)
             let collation = if kept.is_empty() { usual.clone() } else { types.kept_collation(kept) ?? fail damaged("a collation of table $id is unknown") }
-            t.columns.push(Column { name: x.text(0), of, typmod, not_null: x.flag(3), collation, default: x.written(5) })
+            let c = Column { name: x.text(0), of, typmod, not_null: x.flag(3), collation, default: .None }
+            if !(x.values[12] is .Null) { c.default_id = x.number(12)? }
+            match x.small(10) {
+                0 => c.default = boxed(x.written(5))
+                1 => c.identity = .Some(Identity { sequence: x.number(11)?, always: true })
+                2 => c.identity = .Some(Identity { sequence: x.number(11)?, always: false })
+                3 => c.generated = boxed(x.written(5))
+                _ => fail damaged("a column of table $id gets its values in an unknown way")
+            }
+            t.columns.push(c)
         } else if x.part is .Rule { t.rules.push(rule_from(x, t.columns.len())?) }
+        else if x.part is .Index { t.indexes.push(index_from(x, t)?) }
+        else if x.part is .IndexKey { add_key(x, mut t)? }
         else { fail damaged("table $id has two rows of its own") }
     }
+    for ix in t.indexes { if ix.keys.is_empty() { fail damaged("index ${ix.id} has no keys") } }
     t
 }
 
 priv const RULE_KINDS: [RuleKind; 4] = [.NotNull, .Check, .PrimaryKey, .Unique]
+
+/// `0,2` as the places of columns
+priv fn places_in(list: str, columns: u64) -> Vec<u32> fails { expr.Error } {
+    let out: Vec<u32> = []
+    if list.is_empty() { return out }
+    for part in list.split(",") {
+        let n = std.num.parse_u64(part) ?? fail damaged("a constraint or index on nothing")
+        if n >= columns { fail damaged("a constraint or index on a column that isn't there") }
+        out.push(n.to_u32())
+    }
+    out
+}
 
 priv fn rule_from(x: Item, columns: u64) -> Rule fails { expr.Error } {
     let kinds: [RuleKind] = RULE_KINDS
     let at = x.small(1)
     if at < 0 || at.to_u64() >= kinds.len() { fail damaged("a constraint of an unknown kind") }
     let kind = kinds[at.to_u64()]
-    let used: Vec<u32> = []
-    let list = x.text(2)
-    if !list.is_empty() {
-        for part in list.split(",") {
-            let n = std.num.parse_u64(part) ?? fail damaged("a constraint on nothing")
-            if n >= columns { fail damaged("a constraint on a column that isn't there") }
-            used.push(n.to_u32())
-        }
-    }
     let index = if x.values[4] is .Null { 0 } else { x.number(4)? }
     Rule {
-        name: x.text(0), kind, columns: used, nulls_distinct: x.flag(3), index
+        name: x.text(0), kind, columns: places_in(x.text(2), columns)?, nulls_distinct: x.flag(3), index
         tree: if x.values[5] is .Null { .None } else { .Some(x.tree(5)?) }
-        options: x.text(7), condition: x.written(8)
+        options: x.text(7), condition: x.written(8), id: x.number(13)?
     }
 }
 
@@ -293,6 +327,6 @@ pub fn Reader.schemas(mut r: Reader, s: store.Store, mut w: store.Worker, v: sto
 /// The numbers and names of a schema's tables, by name.
 pub fn Reader.tables(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, schema: u32) -> Vec<(u32, str)> fails { store.Stop, expr.Error } {
     let out: Vec<(u32, str)> = []
-    for x in r.kept_items(s, mut w, v, relations_of(schema))? { if !x.flag(1) { out.push((x.number(0)?, x.name(5)?)) } }
+    for x in r.kept_items(s, mut w, v, relations_of(schema))? { if !x.flag(1) && !x.is_sequence() { out.push((x.number(0)?, x.name(5)?)) } }
     out
 }

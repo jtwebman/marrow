@@ -22,7 +22,7 @@ fn answer_all(input: str) -> str fails { Bug } {
     let any = false
     for line in input.lines() {
         if line != "---" {
-            script.push(line.replace("\\\\", "\\"))
+            script.push(unescaped(line))
             continue
         }
         if any { out.push(answer_script(script)?) }
@@ -38,18 +38,20 @@ fn answer_script(script: Vec<str>) -> str fails { Bug } {
     let out: str = ""
     provide { std.sys.MemFs } {
         let open: Option<store.PageWriter> = .None
-        let s = match try store.create_store("ddl.db", store.NewFile { page_size: 4096, database: 7 }, 1024, 1) {
+        let s = match try store.create_store("ddl.db", store.NewFile { page_size: 4096, database: 7, stamp: catalog.stamp_for(types.default_collation("")) }, 1024, 1) {
             .Ok(o) => (move o).take(mut open)
             .Err(_) => fail Bug { what: "no database" }
         }
         defer s.close()
         let .Some(pw) = open else { fail Bug { what: "no writer" } }
         if (try catalog.prepare(s, mut pw)).is_err() { fail Bug { what: "no catalog" } }
+        let counters = catalog.Counters.new()
+        defer counters.free()
         let w = store.Worker.new(4096, 4)
         let env = types.Env.new(1_600_000_000_000_000 - 946_684_800_000_000, types.Zone.utc())
         let c = Client { x: catalog.Session.new("postgres", "postgres", env), t: store.Txn.new(), in_block: false, failed: false, cache: catalog.Cache.new() }
         for line in script {
-            out.push(c.answer(s, mut w, mut pw, line)?)
+            out.push(c.answer(s, mut w, mut pw, counters, line)?)
             out.push("\n")
         }
     }
@@ -57,6 +59,20 @@ fn answer_script(script: Vec<str>) -> str fails { Bug } {
 }
 
 fn escaped(s: str) -> str { s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") }
+
+fn unescaped(s: str) -> str {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            i += 1
+            out.push(match b[i] { 't' => '\t', 'n' => '\n', 'r' => '\r', c => c })
+        } else { out.push(b[i]) }
+        i += 1
+    }
+    out.into_str() ?? s.clone()
+}
 
 fn clear(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, stop: store.Stop) needs { std.sys.Fs } fails { Bug } {
     if (try catalog.clear(s, mut w, mut pw, stop)).is_err() { fail Bug { what: "stopped for good" } }
@@ -77,8 +93,10 @@ fn error_line(code: str, message: str, detail: str, hint: str, position: u32) ->
 
 fn aborted() -> str { error_line("25P02", "current transaction is aborted, commands ignored until end of transaction block", "", "", 0) }
 
-fn Client.answer(mut c: Client, s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, line: str) -> str needs { std.sys.Fs } fails { Bug } {
+fn Client.answer(mut c: Client, s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, counters: catalog.Counters, line: str) -> str needs { std.sys.Fs } fails { Bug } {
     if line == "\\d" { return if c.failed { aborted() } else { describe(s, mut w, mut pw, c.t.id)? } }
+    if line == "\\s" { return spell_all(s, mut w, mut pw, counters, c.t.id)? }
+    if line.starts_with("\\i ") || line.starts_with("\\c ") { return spell_new(s, mut w, mut pw, counters, c.t.id, line[3..], line.starts_with("\\i "))? }
     let ast = match try sql.parse(line) {
         .Ok(a) => a
         .Err(e) => {
@@ -109,7 +127,7 @@ fn Client.answer(mut c: Client, s: store.Store, mut w: store.Worker, mut pw: sto
     }
     let job = catalog.Change.new(ast, stmt, c.t)
     let out = loop {
-        match job.step(s, mut w, mut c.t, ast, c.x, std.u64.MAX) {
+        match job.step(s, mut w, mut c.t, ast, c.x, counters, std.u64.MAX) {
             .Done => {
                 if !c.in_block { c.end(s, mut w, mut pw, true)? }
                 break "ok"
@@ -157,16 +175,31 @@ fn describe_seen(s: store.Store, mut w: store.Worker, v: store.View) -> str fail
         let out: str = "state"
         let tables: str = ""
         let rules: str = ""
+        let indexes: str = ""
+        let sequences: str = ""
         for (id, schema) in r.schemas(s, mut w, v)? {
             out.push("\tschema ${escaped(schema)}")
             for (table, _) in r.tables(s, mut w, v, id)? {
                 let .Some(t) = r.load(s, mut w, v, table, schema)? else { return "a table without rows" }
                 tables.push(show_table(t))
                 rules.push(show_rules(t))
+                indexes.push(show_indexes(t))
+            }
+            for (number, _) in r.sequences(s, mut w, v, id)? {
+                let .Some(q) = r.sequence(s, mut w, v, number)? else { return "a sequence without a row" }
+                let owner: str = "-"
+                if q.owner is .Some(o) {
+                    let .Some(t) = r.load(s, mut w, v, o.table, schema)? else { return "a sequence of no table" }
+                    owner = "${t.name}.${t.columns[o.column].name}${if o.is_identity { " identity" } else { "" }}"
+                }
+                let line = "sequence $schema.${q.name} | ${q.of.name()} ${q.start} ${q.step} ${q.least} ${q.most} ${q.cache} ${q.cycles} | $owner"
+                sequences.push("\t${escaped(line)}")
             }
         }
         out.push(tables)
         out.push(rules)
+        out.push(indexes)
+        out.push(sequences)
         out
     } catch {
         expr.Error { message, .. } => message
@@ -178,10 +211,35 @@ fn show_table(t: catalog.Table) -> str {
     let columns: Vec<str> = []
     for i in 0..t.columns.len() {
         let c = t.columns[i]
-        columns.push("${i + 1}:${c.name}:${c.of.full_name(c.typmod)}${if c.not_null { ":not null" } else { "" }}${if c.default.is_some() { ":default" } else { "" }}")
+        columns.push("${i + 1}:${c.name}:${c.of.full_name(c.typmod)}${if c.not_null { ":not null" } else { "" }}${if c.default.is_some() { ":default" } else { "" }}${filled(c)}")
     }
     let line = "table ${t.schema}.${t.name} | ${t.options} | ${std.text.join(columns, " ")}"
     "\t${escaped(line)}"
+}
+
+fn show_indexes(t: catalog.Table) -> str {
+    let all = t.indexes.clone()
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    let out: str = ""
+    for ix in all {
+        let columns: Vec<str> = []
+        let options: Vec<str> = []
+        let classes: Vec<str> = []
+        for k in ix.keys {
+            columns.push(match k.of { .Column(c) => "${c + 1}", .Expr(_) => "0" })
+            options.push("${(if k.order.descending { 1u8 } else { 0 }) + (if k.order.nulls_first { 2u8 } else { 0 })}")
+            classes.push(if k.class.ends_with("_pattern_ops") || k.class == "varchar_ops" { k.class.clone() } else { "" })
+        }
+        for c in ix.include { columns.push("${c + 1}") }
+        let line = "index ${t.schema}.${t.name} | ${ix.name} | ${ix.is_unique} | ${!ix.nulls_distinct} | ${ix.options} | ${std.text.join(columns, " ")} | ${std.text.join(options, " ")} | ${ix.keys.len()} | ${std.text.join(classes, ",")} | ${ix.condition.is_some()}"
+        out.push("\t${escaped(line)}")
+    }
+    out
+}
+
+fn filled(c: catalog.Column) -> str {
+    if c.generated.is_some() { return ":generated" }
+    if c.identity is .Some(x) { if x.always { ":always" } else { ":by default" } } else { "" }
 }
 
 fn show_rules(t: catalog.Table) -> str {

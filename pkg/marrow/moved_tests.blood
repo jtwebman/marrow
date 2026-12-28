@@ -1,0 +1,86 @@
+/// Many threads that give rows other keys while others go through the whole table.
+namespace marrow
+
+const HERD: u64 = 40
+const PASTURE: u64 = 90
+
+/// A few moves in one transaction, some of them undone.
+fn wander(mut c: Connection, mut r: std.rand.Rng) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let _ = c.run("begin")?
+    for _ in 0..1 + r.below(5) {
+        let _ = c.run("savepoint x")?
+        let (to, n): (types.Value, types.Value) = (.Int4(r.below(PASTURE).to_i32()), .Int4(r.below(HERD).to_i32()))
+        let taken = try { c.query("update t set a = $1 where n = $2", [to, n])?; false } catch { e => if e.code == "23505" { true } else { fail e } }
+        if taken || r.below(5) == 0 { let _ = c.run("rollback to x")? }
+    }
+    let _ = c.run(if r.below(6) == 0 { "rollback" } else { "commit" })?
+}
+
+/// Changes every row, wherever it is, and says whether it met each of them once.
+fn count_all(mut c: Connection, how: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let text = match how {
+        0 => "update t set v = v + 1 returning n"
+        1 => "update t set v = t.v + x from u where t.n = u.n returning t.n"
+        _ => "update t set a = t.a + 1000, v = v + 1 where n >= 0 returning n"
+    }
+    if how > 1 { let _ = c.run("begin")? }
+    let r = c.query(text, [])?
+    if how > 1 { let _ = c.run("update t set a = a - 1000; commit")? }
+    let seen: Vec<bool> = Vec.filled<bool>(HERD, false)
+    for i in 0..r.rows.len() {
+        let n = number(r, i, 0).to_u64()
+        if seen[n] { return false }
+        seen[n] = true
+    }
+    r.rows.len() == HERD
+}
+
+/// How often it changed every row, or what went wrong.
+fn herd(db: Db, who: u64, seed: u64) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed * 100 + who))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let counts: u64 = 0
+    for _ in 0u64..60 {
+        let done = try { if who % 2 == 0 { wander(mut c, mut r)?; true } else { count_all(mut c, r.below(3))? } } catch { e => {
+            // Someone else was in the way, or has the key.
+            let codes: Vec<str> = ["40P01", "55P03", "23505"]
+            if !codes.contains(e.code) { return .Err("${e.code} ${e.message}") }
+            let _ = try c.run("rollback")
+            continue
+        } }
+        if !done { return .Err("a row was missed, or met twice") }
+        if who % 2 == 1 { counts += 1 }
+    }
+    .Ok(counts)
+}
+
+test "whoever changes every row meets each of them once, though others move them all the while" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 13, most_connections: THREADS + 1, lock_wait_ms: 2000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, n int unique, v int not null); create table u (n int, x int); create index on t (v) include (a); create index on t ((a + n) desc) where v > 2")?
+        for n in 0..HERD { let _ = c.query("insert into t values ($1, $1, 0)", [.Int4(n.to_i32())])? }
+        let _ = c.run("insert into u select n, 1 from t")?
+        let all = crew.Crew.new(THREADS)
+        let ends = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+            all.gather()
+            herd(db, who, seed)
+        })
+        let sum: u64 = 0
+        for i in 0..THREADS {
+            match ends[i] {
+                .Ok(n) => sum += n
+                .Err(why) => std.test.assert_eq("thread $i: $why", "wrong", "")
+            }
+        }
+        assert sum > THREADS
+        std.test.assert_eq("every change is there", asked(mut c, "select count(*), min(v), max(v), max(n), max(a) < 1000 from t"), "$HERD|$sum|$sum|${HERD - 1}|t")
+        std.test.assert_eq("and the index agrees", asked(mut c, "select count(*) from t x join t y on x.n = y.n and x.a = y.a"), "$HERD")
+        let whole = asked(mut c, "select count(*), sum(a), sum(n) from t")
+        std.test.assert_eq("and the one of v", asked(mut c, "select count(*), sum(a), sum(n) from t where v >= 0"), whole)
+        std.test.assert_eq("and the partial one", asked(mut c, "select count(*), sum(a), sum(n) from t where v > 2 and a + n > -1"), whole)
+    }
+}

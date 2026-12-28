@@ -70,7 +70,7 @@ KINDS = ["", "any", "all", "distinct", "not-distinct", "nullif", "in", "like", "
          "between", "not-between", "between-symmetric", "not-between-symmetric"]
 TAGS = ["ANY", "ALL", "DISTINCT", "NOT_DISTINCT", "NULLIF", "IN", "LIKE", "ILIKE", "SIMILAR",
         "BETWEEN", "NOT_BETWEEN", "BETWEEN_SYM", "NOT_BETWEEN_SYM"]
-DROPPED = {"42": "drop-table", "37": "drop-schema"}
+DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence"}
 SESSION = ["current_date", "current_time", "current_time", "current_timestamp", "current_timestamp",
            "localtime", "localtime", "localtimestamp", "localtimestamp", "current_role", "current_user",
            "user", "session_user", "current_catalog", "current_schema"]
@@ -338,8 +338,13 @@ def call(n):
         raise Unknown("window")
     name = n["funcname"]
     args = exprs(n["args"])
+    if name == ["pg_catalog", "json_object"]:
+        # Written like any other call, and nobody else can have one of that name.
+        name = name[1:]
     if n["funcformat"] == "3" and name[0] == "pg_catalog":
         return group("sql", name[1], *args)
+    if name == ["pg_catalog", "json_object"]:
+        name = name[1:]  # Always that one in stock. We have no others.
     return group("call", names(name), *args, flag(n["agg_star"], "star"), flag(n["agg_distinct"], "distinct"),
                  flag(n["func_variadic"], "variadic"), sorts(n["agg_order"]),
                  labelled("filter", expr(n["agg_filter"])) if n["agg_filter"] else "")
@@ -380,9 +385,9 @@ def source(n):
     kind = n["node"]
     if kind == "RANGEVAR":
         return table(n)
-    if kind == "RANGESUBSELECT" and n["lateral"] == "false":
-        return group("from-select", select(n["subquery"]), alias(n["alias"]))
-    if kind == "RANGEFUNCTION" and n["lateral"] == n["ordinality"] == n["is_rowsfrom"] == "false" and not n["coldeflist"]:
+    if kind == "RANGESUBSELECT":
+        return group("from-lateral" if n["lateral"] == "true" else "from-select", select(n["subquery"]), alias(n["alias"]))
+    if kind == "RANGEFUNCTION" and n["ordinality"] == n["is_rowsfrom"] == "false" and not n["coldeflist"]:
         return group("from-function", expr(n["functions"][0][0]), alias(n["alias"]))
     if kind == "JOINEXPR":
         how = ["join", "left-join", "full-join", "right-join"][int(n["jointype"])]
@@ -404,8 +409,21 @@ def optional(label, e):
     return labelled(label, expr(e)) if e else ""
 
 
+def withs(n):
+    clause = n["withClause"]
+    if not clause:
+        return ""
+    shown = []
+    for x in clause["ctes"]:
+        if x["search_clause"] or x["cycle_clause"]:
+            raise Unknown("search")
+        kept = ["", ":materialized", ":not-materialized"][int(x["ctematerialized"])]
+        shown.append(group(word(x["ctename"]) + at(x), *[word(c) for c in x["aliascolnames"] or []], kept, select(x["ctequery"])))
+    return (":with-recursive (" if clause["recursive"] == "true" else ":with (") + " ".join(shown) + ")"
+
+
 def select(n):
-    if n["node"] != "SELECTSTMT" or n["withClause"] or n["intoClause"] or n["windowClause"] or n["groupDistinct"] == "true":
+    if n["node"] != "SELECTSTMT" or n["intoClause"] or n["windowClause"]:
         raise Unknown("select")
     locks = []
     for lock in n["lockingClause"] or []:
@@ -424,7 +442,7 @@ def select(n):
         body = [distinct, targets("targets", n["targetList"]), sources("from", n["fromClause"]), optional("where", n["whereClause"]),
                 labelled("group", "(" + " ".join(exprs(n["groupClause"])) + ")" if n["groupClause"] else ""),
                 optional("having", n["havingClause"])]
-    return group("select", *body, sorts(n["sortClause"]), optional("offset", n["limitOffset"]), optional("limit", n["limitCount"]),
+    return group("select", withs(n), *body, sorts(n["sortClause"]), optional("offset", n["limitOffset"]), optional("limit", n["limitCount"]),
                  ":with-ties" if n["limitOption"] == "1" else "", *locks)
 
 
@@ -462,6 +480,22 @@ def settings(label, items):
     return labelled(label, "(" + " ".join(out) + ")" if out else "")
 
 
+def sequence_options(items):
+    out = []
+    for d in items or []:
+        name, arg = d["defname"], d["arg"]
+        if name == "cycle":
+            name, arg = "cycle" if arg == "true" else "no-cycle", ""
+        elif name in ("logged", "unlogged"):
+            raise Unknown(name)
+        elif isinstance(arg, dict):
+            arg = type_name(arg)
+        elif isinstance(arg, list):
+            arg = names(arg)
+        out.append(group(name, arg) + at(d))
+    return out
+
+
 def constraint(c):
     kind = int(c["contype"])
     keys = name_list(c["keys"]) if c["keys"] else ""
@@ -481,10 +515,23 @@ def constraint(c):
         rule = "primary-key" + keys
     elif kind == 7:
         rule = "unique" + keys + (" :nulls-not-distinct" if c["nulls_not_distinct"] == "true" else "")
+    elif kind == 3:
+        rule = " ".join(["identity", ":always"][: 2 if c["generated_when"] in ("a", "97") else 1] + sequence_options(c["options"]))
+        return group("constraint", ":name " + word(c["conname"]) if c["conname"] is not None else "", rule) + at(c)
+    elif kind == 4:
+        rule = "generated " + (":stored " if c["generated_kind"] in ("s", "115") else "") + expr(c["raw_expr"])
     else:
         raise Unknown("constraint")
     return group("constraint", ":name " + word(c["conname"]) if c["conname"] is not None else "", rule,
                  settings("options", c["options"])) + at(c)
+
+
+def keys(label, items):
+    out = [group("key", word(k["name"]) if k["name"] is not None else expr(k["expr"]),
+                 ":collate " + names(k["collation"]) if k["collation"] else "", ":class " + names(k["opclass"]) if k["opclass"] else "",
+                 settings("class-options", k["opclassopts"]), ["", ":asc", ":desc"][int(k["ordering"])],
+                 ["", ":nulls-first", ":nulls-last"][int(k["nulls_ordering"])]) + at(k) for k in items or []]
+    return labelled(label, "(" + " ".join(out) + ")" if out else "")
 
 
 def create_table(n):
@@ -538,14 +585,13 @@ def set_or_reset(n):
 
 def statement(n):
     kind = n["node"]
-    if n.get("withClause") and kind != "SELECTSTMT":
-        raise Unknown("with")
     if kind == "SELECTSTMT":
         return select(n)
     if kind == "INSERTSTMT":
-        if n["onConflictClause"] or n["override"] != "0":
+        if n["onConflictClause"]:
             raise Unknown("on conflict")
-        return group("insert", table(n["relation"]), column_places(n["cols"]) if n["cols"] else "",
+        return group("insert", withs(n), table(n["relation"]), column_places(n["cols"]) if n["cols"] else "",
+                     ["", ":overriding-user", ":overriding-system"][int(n["override"])],
                      select(n["selectStmt"]) if n["selectStmt"] else "", returning(n["returningClause"]))
     if kind == "UPDATESTMT":
         sets, i, items = [], 0, n["targetList"]
@@ -556,22 +602,35 @@ def statement(n):
                 value = value["source"]
             sets.append(group("set", column_places(items[i:i + many]), expr(value)))
             i += many
-        return group("update", table(n["relation"]), *sets, sources("from", n["fromClause"]),
+        return group("update", withs(n), table(n["relation"]), *sets, sources("from", n["fromClause"]),
                      optional("where", n["whereClause"]), returning(n["returningClause"]))
     if kind == "DELETESTMT":
-        return group("delete", table(n["relation"]), sources("from", n["usingClause"]),
+        return group("delete", withs(n), table(n["relation"]), sources("from", n["usingClause"]),
                      optional("where", n["whereClause"]), returning(n["returningClause"]))
     if kind == "CREATESTMT":
         return create_table(n)
+    if kind == "INDEXSTMT":
+        if n["concurrent"] == "true" or n["tableSpace"]:
+            raise Unknown("index")
+        return group("create-index", word(n["idxname"]) if n["idxname"] is not None else "", table(n["relation"]),
+                     ":using " + word(n["accessMethod"]) if n["accessMethod"] != "btree" else "", keys("keys", n["indexParams"]),
+                     keys("include", n["indexIncludingParams"]), flag(n["unique"], "unique"), flag(n["nulls_not_distinct"], "nulls-not-distinct"),
+                     flag(n["if_not_exists"], "if-not-exists"), settings("options", n["options"]), optional("where", n["whereClause"]))
     if kind == "CREATESCHEMASTMT" and not n["schemaElts"]:
         role = n["authrole"]
         if role:
             how = int(role["roletype"])
             role = ":owner " + (word(role["rolename"]) if how == 0 else ["", "CURRENT_ROLE", "CURRENT_USER", "SESSION_USER", "PUBLIC"][how])
         return group("create-schema", word(n["schemaname"]) if n["schemaname"] is not None else "", role, flag(n["if_not_exists"], "if-not-exists"))
+    if kind == "CREATESEQSTMT":
+        if n["ownerId"] != "0" or n["for_identity"] != "false":
+            raise Unknown("sequence")
+        return group("create-sequence", table(n["sequence"]), flag(n["if_not_exists"], "if-not-exists"), *sequence_options(n["options"]))
+    if kind == "ALTERSEQSTMT":
+        return group("alter-sequence", table(n["sequence"]), flag(n["missing_ok"], "if-exists"), *sequence_options(n["options"]))
     if kind == "DROPSTMT":
         what = DROPPED.get(n["removeType"])
-        if not what:
+        if not what or n["concurrent"] == "true":
             raise Unknown("drop")
         shown = [names(o) if isinstance(o, list) else word(o) for o in n["objects"]]
         return group(what, *shown, flag(n["missing_ok"], "if-exists"), ":cascade" if n["behavior"] == "1" else "")
@@ -590,6 +649,8 @@ def statement(n):
         raise Unknown("two-phase")
     if kind == "DEALLOCATESTMT":
         return "(deallocate-all)" if n["isall"] == "true" else group("deallocate", word(n["name"]))
+    if kind == "DISCARDSTMT":
+        return group("discard", [":all", ":plans", ":sequences", ":temp"][int(n["target"])])
     if kind == "VARIABLESETSTMT":
         return set_or_reset(n)
     if kind == "VARIABLESHOWSTMT":

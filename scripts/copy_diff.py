@@ -12,7 +12,7 @@ import struct
 import sys
 from collections import Counter
 
-SKIPPED = b"FLRSVstcdn"
+SKIPPED = b"FLRSV"
 
 
 def z(text):

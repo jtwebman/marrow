@@ -1,0 +1,213 @@
+/// A query of a WITH that reads itself.
+///
+/// It goes in rounds. The first term gives the rows of the first round. In every later one the second term runs, and where
+/// the query names itself it finds the rows that the round before gave. When a round gives none, it's over.
+namespace run
+
+struct Recur {
+    first: MergeSide
+    again: MergeSide
+    /// The shelf where the second term finds the last round.
+    round: u32
+    /// How the columns are told apart, if each row counts only once.
+    by: Option<Vec<types.TextOrder>>
+}
+
+struct Recurser {
+    /// The term that's at work.
+    input: Vec<Work>
+    is_first: bool
+    values: Vec<expr.Machine>
+    batch: Batch
+    at: u64
+    ended: bool
+    share: u64
+    purse: Purse
+    row: Vec<types.Value>
+    key: Vec<u8>
+    /// The row is worked out, and new, but it isn't on `next` yet.
+    is_due: bool
+    /// What this round has given.
+    next: Shelf
+    seen: Seen
+    turns: u64
+}
+
+fn Recurser.new(p: Recur, x: With, share: u64, at_once: u64) -> Recurser {
+    // The rows of this round and those that were seen have a share each, and the shelf of the last round has its own.
+    let each = share / 3
+    let bytes = batch_size(each)
+    let k = Recurser { input: [], is_first: true, values: [], batch: Batch.of(at_once, bytes), at: 0, ended: false, share: each, purse: Purse.new(each.saturating_sub(bytes)), row: [], key: [], is_due: false, next: Shelf.new(), seen: Seen.new(), turns: 0 }
+    k.next.purse.most = each
+    for q in p.first.values { k.values.push(expr.Machine.new(q, x.params)) }
+    k
+}
+
+fn Recurser.step(mut k: Recurser, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Recur, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    while !out.is_full() {
+        if !k.is_due {
+            if k.at == k.batch.rows {
+                // The next row may take a whole round. Whoever asked may have enough without it.
+                if out.rows > 0 { return true }
+                if !k.fill(s, mut w, v, mut h, steps, p, x)? { return false }
+                continue
+            }
+            k.turns += 1
+            if k.turns >= A_LOT || k.purse.is_tired() {
+                k.turns = 0
+                fail .Again
+            }
+            let is_new = k.read_row(s, p, x)?
+            k.at += 1
+            if !is_new {
+                k.end_row()
+                continue
+            }
+            k.is_due = true
+        }
+        k.next.rack.add(s, mut k.next.purse, [], k.row)?
+        k.is_due = false
+        k.purse.hand_over(mut out, mut k.row)
+        k.end_row()
+    }
+    true
+}
+
+/// Reads more rows of a term. False once a round had none.
+priv fn Recurser.fill(mut k: Recurser, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Recur, x: With) -> bool fails { store.Stop, expr.Error } {
+    if k.ended && !k.start_round(s, mut h, p, x) { return false }
+    let side = if k.is_first { p.first } else { p.again }
+    if k.input.is_empty() { k.input.push(Work.new(steps, side.from, x, k.share)) }
+    k.batch.clear(s)
+    k.at = 0
+    k.ended = !k.input[0].step(s, mut w, v, mut h, steps, side.from, x, mut k.batch)?
+    true
+}
+
+/// False if there's nothing to go on with.
+priv fn Recurser.start_round(mut k: Recurser, s: store.Store, mut h: Shelves, p: Recur, x: With) -> bool {
+    if k.is_first {
+        k.end_term(s)
+        k.is_first = false
+        k.values.clear()
+        for q in p.again.values { k.values.push(expr.Machine.new(q, x.params)) }
+    } else { k.input[0].derived[0].again(s) }
+    let is_over = k.next.rack.count == 0
+    let last = std.mem.replace(mut k.next, Shelf.new())
+    k.next.purse.most = k.share
+    std.mem.swap(mut h.all[p.round], mut last)
+    last.close(s)
+    k.ended = is_over
+    !is_over
+}
+
+/// Works out the row that's next in the batch. False if it was there before. If it stops, do it again.
+priv fn Recurser.read_row(mut k: Recurser, s: store.Store, p: Recur, x: With) -> bool fails { store.Stop, expr.Error } {
+    let values: [expr.Program] = if k.is_first { p.first.values } else { p.again.values }
+    errdefer k.drop_row()
+    k.row.clear()
+    if values.is_empty() { k.batch.take(k.at, mut k.row) }
+    let row = k.batch.row(k.at)
+    for i in 0..values.len {
+        k.purse.work(s, mut k.values[i], values[i], x, row, .None)?
+        k.row.push(k.values[i].value(values[i]))
+    }
+    let .Some(by) = p.by else { return true }
+    k.key.clear()
+    for i in 0..k.row.len() { k.purse.push_key(s, mut k.key, k.row[i], types.ASC, by[i])? }
+    k.seen.add(s, mut k.purse, k.key)?
+}
+
+priv fn Recurser.end_row(mut k: Recurser) { if k.purse.is_loaded() { k.drop_row() } }
+
+priv fn Recurser.drop_row(mut k: Recurser) {
+    for i in 0..k.values.len() { k.values[i].shed() }
+    k.row.clear()
+    k.key = []
+    k.purse.end_row()
+}
+
+priv fn Recurser.end_term(mut k: Recurser, s: store.Store) {
+    for i in 0..k.input.len() { k.input[i].close(s) }
+    k.input.clear()
+}
+
+fn Recurser.close(mut k: Recurser, s: store.Store) {
+    k.end_term(s)
+    k.batch.clear(s)
+    k.values.clear()
+    k.row.clear()
+    k.key = []
+    k.next.close(s)
+    k.seen.close(mut k.purse)
+    k.purse.close(s)
+}
+
+fn Recurser.settle(mut k: Recurser, s: store.Store) {
+    for i in 0..k.input.len() { k.input[i].settle(s) }
+    k.next.purse.settle(s)
+    k.purse.settle(s)
+}
+
+// ---- rows that were there before ----
+
+/// Tells whether a row was there before, by 128 bits of a hash whose key nobody outside knows. Even among a billion rows, the
+/// odds that two different ones have the same are less than one in 10^20: far less than those of a broken disk.
+struct Seen {
+    /// Each is in the first free place from where its hash says. The number of places is a power of two, and most are free.
+    /// (0, 0) is a free place.
+    places: Vec<(u64, u64)>
+    count: u64
+    keys: Option<(std.crypto.SipKey, std.crypto.SipKey)>
+}
+
+priv const FIRST_PLACES: u64 = 256
+priv const PLACE_SIZE: u64 = 16
+
+fn Seen.new() -> Seen { Seen { places: [], count: 0, keys: .None } }
+
+/// Remembers a row by its key. False if it was there before.
+fn Seen.add(mut x: Seen, s: store.Store, mut p: Purse, key: [u8]) -> bool fails { expr.Error } {
+    let (one, two) = x.keys ?? (s.hash_key(), second_key(s.hash_key()))
+    x.keys = .Some((one, two))
+    if 2 * x.count >= x.places.len() { x.grow(s, mut p)? }
+    let hash = (one.hash24(key), two.hash24(key) | 1)
+    if !put_hash(mut x.places, hash) { return false }
+    x.count += 1
+    true
+}
+
+priv fn second_key(k: std.crypto.SipKey) -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [0; 16]
+    let (a, b) = (k.hash24([1]), k.hash24([2]))
+    for i in 0..8 {
+        bytes[i] = ((a >> (8 * i)) & 0xff).to_u8()
+        bytes[8 + i] = ((b >> (8 * i)) & 0xff).to_u8()
+    }
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn put_hash(mut places: Vec<(u64, u64)>, hash: (u64, u64)) -> bool {
+    let mask = places.len() - 1
+    let at = hash.0 & mask
+    while places[at] != (0, 0) {
+        if places[at] == hash { return false }
+        at = (at + 1) & mask
+    }
+    places[at] = hash
+    true
+}
+
+priv fn Seen.grow(mut x: Seen, s: store.Store, mut p: Purse) fails { expr.Error } {
+    let had = x.places.len()
+    let want = std.num.max(FIRST_PLACES, 2 * had)
+    p.stretch(s, want * PLACE_SIZE)?
+    let old = std.mem.replace(mut x.places, Vec.filled(want, (0, 0)))
+    for h in old { if h != (0, 0) { let _ = put_hash(mut x.places, h) } }
+    p.give(had * PLACE_SIZE)
+}
+
+fn Seen.close(mut x: Seen, mut p: Purse) {
+    p.give(x.places.len() * PLACE_SIZE)
+    x = Seen.new()
+}

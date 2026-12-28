@@ -1,0 +1,214 @@
+/// Aggregates that put all their rows into one value: `array_agg`, `string_agg` and those that make JSON.
+///
+/// The value grows with every row, so whoever adds one asks `Collector.room` first, and `Collector.heft` for what it takes
+/// from then on.
+namespace calls
+
+@derive(Copy, Eq)
+priv enum Into { List, Nested, Text, Bytes, JsonList, JsonObject, JsonbList, JsonbObject }
+
+/// One of the aggregates.
+@derive(Copy, Eq)
+pub struct Collecting {
+    priv into: Into
+    /// Without the rows whose value is null.
+    priv strict: bool
+}
+
+/// The aggregate with this name in Postgres that takes a value of type `of`, if we have it.
+pub fn collecting(name: str, of: Option<types.Type>) -> Option<Collecting> {
+    let strict = std.text.ends_with(name, "_strict")
+    let plain = if strict { name[..name.len() - 7] } else { name[..] }
+    let into: Into = match plain {
+        "array_agg" => if of is .Some(t) && t.is_array() { .Nested } else { .List }
+        "string_agg" => if of is .Some(.Bytea) { .Bytes } else { .Text }
+        "json_agg" => .JsonList
+        "json_object_agg" => .JsonObject
+        "jsonb_agg" => .JsonbList
+        "jsonb_object_agg" => .JsonbObject
+        _ => return .None
+    }
+    .Some(Collecting { into, strict })
+}
+
+/// Whether a row without a value changes nothing. Any other makes a list of a group's rows, though it may stay empty.
+pub fn Collecting.skips_nulls(how: Collecting) -> bool { how.into is .Text | .Bytes }
+
+/// What the rows made so far.
+pub struct Collector {
+    priv how: Collecting
+    priv has_any: bool
+    priv items: types.Items
+    /// What each of the arrays in an array has.
+    priv dims: Vec<types.Dim>
+    priv text: std.bytes.Bytes
+    priv made: types.jsonb.Builder
+}
+
+/// `of` is the type of the answer.
+pub fn Collector.new(how: Collecting, of: types.Type) -> Collector {
+    Collector { how, has_any: false, items: types.Items.new(of), dims: [], text: std.bytes.Bytes.new(), made: types.jsonb.Builder.new() }
+}
+
+/// What's put behind the last row's text.
+priv const ENDING: u64 = 2
+/// No small value has a longer text as JSON.
+priv const SHORT: u64 = 4096
+/// A stored value takes up to this many times its text.
+priv const STORED: u64 = 3
+
+/// At least how much memory `add` takes for a moment, what's kept afterwards included. 0 if there's room for the row already.
+pub fn Collector.room(c: Collector, x: types.Value, y: types.Value) -> u64 {
+    match c.how.into {
+        .List => c.items.room_for(1, std.num.max(x.stored_len(), 16))
+        .Nested => if x is .Array(a) { c.items.room_for(a.len(), a.size()) } else { 0 }
+        .Text | .Bytes => if x.is_null() { 0 } else { c.text_room(x.stored_len() + y.stored_len()) }
+        .JsonList | .JsonObject => {
+            let (long, making) = both_as_json(.Json, x, y)
+            making + c.text_room(long + 8)
+        }
+        .JsonbList | .JsonbObject => {
+            let (long, making) = both_as_json(.Jsonb, x, y)
+            making + c.made.room_for(STORED * long + 16)
+        }
+    }
+}
+
+priv fn Collector.text_room(c: Collector, more: u64) -> u64 {
+    let len = c.text.len() + more + ENDING
+    if len <= c.text.cap() { 0 } else { 2 * len }
+}
+
+/// How long the two get at most, and what making them takes besides.
+priv fn both_as_json(of: types.Type, x: types.Value, y: types.Value) -> (u64, u64) {
+    if is_short(x) && is_short(y) { return (2 * SHORT, 0) }
+    (types.json_len(x) + types.json_len(y), types.json_pair_room(of, x, y))
+}
+
+priv fn is_short(v: types.Value) -> bool { v.weight() < SHORT / 8 && v.width() < SHORT / 8 }
+
+/// How many bytes it keeps, if that's many.
+pub fn Collector.heft(c: Collector) -> u64 {
+    let bytes = c.items.held() + c.text.cap() + c.made.held()
+    if bytes < 1024 { 0 } else { bytes }
+}
+
+/// Takes in a row: a value, or a key and its value, or a text and what's put between it and the one before.
+pub fn Collector.add(mut c: Collector, x: types.Value, y: types.Value, env: types.Env) fails { Failure } {
+    match c.how.into {
+        .List => try { c.items.push(x)? } catch { e => fail of_value(e) }
+        .Nested => c.add_array(x)?
+        .Text | .Bytes => {
+            if x.is_null() { return }
+            if c.has_any { c.push(y)? }
+            c.push(x)?
+        }
+        .JsonList | .JsonObject => c.add_json(x, y, env)?
+        .JsonbList | .JsonbObject => c.add_jsonb(x, y, env)?
+    }
+    c.has_any = true
+}
+
+priv fn Collector.push(mut c: Collector, v: types.Value) fails { Failure } {
+    let has = c.text.len()
+    match v {
+        .Text(s) => c.text.push_str(s)
+        .Bytea(b) => c.text.push_bytes(b)
+        _ => {}
+    }
+    c.check_length(has)?
+}
+
+/// Postgres stops at a gigabyte.
+priv fn Collector.check_length(c: Collector, before: u64) fails { Failure } {
+    if c.text.len() + ENDING >= MOST_BYTES { fail buffer_full(before, c.text.len() - before) }
+}
+
+priv fn Collector.add_array(mut c: Collector, x: types.Value) fails { Failure } {
+    let .Array(a) = x else { fail failed("22004", "cannot accumulate null arrays") }
+    if a.is_empty() { fail bad_shape("cannot accumulate empty arrays") }
+    if !c.has_any {
+        if a.dim_count() == types.MAX_DIMS { fail failed("54000", "number of array dimensions (${types.MAX_DIMS + 1}) exceeds the maximum allowed (${types.MAX_DIMS})") }
+        c.dims = a.dims()
+    } else if a.dims() != c.dims { fail bad_shape("cannot accumulate arrays of different dimensionality") }
+    try { for i in 0..a.len() { c.items.push_from(a, i)? } } catch { e => fail of_value(e) }
+}
+
+priv fn Collector.add_json(mut c: Collector, x: types.Value, y: types.Value, env: types.Env) fails { Failure } {
+    let is_object = c.how.into is .JsonObject
+    let start = if is_object { "{ " } else { "[" }
+    if !c.has_any { c.text.push_str(start) }
+    if is_object && x.is_null() { fail failed("22004", "null value not allowed for object key") }
+    if c.how.strict && (if is_object { y.is_null() } else { x.is_null() }) { return }
+    let before = c.text.len()
+    if before > start.len() { c.text.push_str(if !is_object && x is .Array(_) { ", \n " } else { ", " }) }
+    if is_object {
+        types.push_json_text(mut c.text, key_text(x, env)?)
+        c.text.push_str(" : ")
+        y.push_json(mut c.text, env)
+    } else { x.push_json(mut c.text, env) }
+    c.check_length(before)?
+}
+
+priv fn Collector.add_jsonb(mut c: Collector, x: types.Value, y: types.Value, env: types.Env) fails { Failure } {
+    let is_object = c.how.into is .JsonbObject
+    if !c.has_any { if is_object { c.made.begin_object() } else { c.made.begin_array() } }
+    if is_object && x.is_null() { fail failed("22023", "field name must not be null") }
+    if c.how.strict && (if is_object { y.is_null() } else { x.is_null() }) { return }
+    let name = if is_object { key_text(x, env)? } else { "" }
+    let value = if is_object { jsonb_value(y, env)? } else { jsonb_value(x, env)? }
+    // An object goes without JSON's own nulls too, but not an array.
+    if is_object && c.how.strict && (try types.jsonb.kind(value)).ok() is .Some(.Null) { return }
+    try {
+        if is_object { c.made.key(name)? }
+        c.made.stored(value)?
+    } catch { e => fail of_json(e) }
+}
+
+/// What making the answer takes, while the rows are still there.
+pub fn Collector.finishing_room(c: Collector) -> u64 { c.items.finishing_room() + c.text.len() + c.made.finishing_room() }
+
+/// The answer: null without rows. The collector is empty afterwards.
+pub fn Collector.finish(mut c: Collector) -> types.Value fails { Failure } {
+    if !c.has_any { return .Null }
+    c.has_any = false
+    match c.how.into {
+        .List => .Array(c.items.take().finish_plain())
+        .Nested => c.nested()?
+        .Text => .Text(c.whole_text(""))
+        .Bytes => .Bytea(c.whole(""))
+        .JsonList => .Json(c.whole_text("]"))
+        .JsonObject => .Json(c.whole_text(" }"))
+        .JsonbList | .JsonbObject => {
+            try { c.made.end()? } catch { e => fail of_json(e) }
+            let made = std.mem.replace(mut c.made, types.jsonb.Builder.new())
+            .Jsonb(made.finish())
+        }
+    }
+}
+
+priv fn Collector.nested(mut c: Collector) -> types.Value fails { Failure } {
+    let items = c.items.take()
+    let of_each: u64 = 1
+    for d in c.dims { of_each = of_each * d.len.to_u64() }
+    let dims: Vec<types.Dim> = [types.Dim { len: (items.len() / of_each).to_u32(), low: 1 }]
+    for d in c.dims { dims.push(d) }
+    let _ = try { types.count_of(dims)? } catch { e => fail of_value(e) }
+    .Array(items.finish(dims))
+}
+
+/// A list that grew can have twice the room it needs, which nobody would count.
+priv fn Collector.whole(mut c: Collector, end: str) -> Vec<u8> {
+    c.text.push_str(end)
+    let all = std.mem.replace(mut c.text, std.bytes.Bytes.new())
+    if all.cap() <= all.len() + all.len() / 4 + 64 { return all.into_vec() }
+    let out: Vec<u8> = Vec.with_capacity(all.len())
+    out.push_bytes(all.view_of())
+    out
+}
+
+priv fn Collector.whole_text(mut c: Collector, end: str) -> str {
+    let made = try c.whole(end).into_str()
+    assert made.is_ok()
+    made.ok() ?? ""
+}

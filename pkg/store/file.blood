@@ -39,12 +39,13 @@ pub enum Error {
     Busy
 }
 
-@derive(Copy)
 pub struct NewFile {
     pub page_size: u64 = DEFAULT_PAGE_SIZE
     /// A random number that marks every page and log batch as belonging to this database.
     pub database: u64
     pub log: LogStart = LogStart { from: 0, epoch: 0 }
+    /// What `FoundStore.stamp` will say, at most `MAX_STAMP` bytes.
+    pub stamp: Vec<u8> = []
 }
 
 /// An open, locked `app.db`. Any thread may read from it.
@@ -52,14 +53,18 @@ pub linear struct DbFile {
     priv fd: std.os.Fd
     pub page_size: u64
     pub database: u64
+    pub stamp: Vec<u8>
 }
 
 /// The right to write to a `DbFile`. There's one per open file, and only the writer thread holds it.
 pub struct Writer {
     priv header: Header
     priv next_copy: u64
+    /// How many slots from the first on are really on disk.
     priv room: u64
     priv stopped: bool
+    /// Nothing is set aside: pages may be written right after the end of the file.
+    priv bare: bool
 }
 
 pub linear struct Opened { pub file: DbFile, pub writer: Writer }
@@ -122,13 +127,14 @@ priv fn name_file(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { Error }
 /// Makes a new database. It's built beside `path` and renamed into place once it's safely on disk, so a crash
 /// leaves a whole database or none.
 pub fn create_file(path: str, options: NewFile) -> Opened needs { std.sys.Fs } fails { Error }
-    requires is_page_size(options.page_size)
+    requires is_page_size(options.page_size) && options.stamp.len() <= MAX_STAMP
 {
     let fd = start_file(path)?
     errdefer std.sys.close_quiet(move fd)
     let header = Header {
         page_size: options.page_size, database: options.database, write: 2, checkpoint: 0, epoch: options.log.epoch, replay_from: options.log.from
         slots: 0, pages: 0, next_txn: 1, next_history: 1, next_id: FIRST_ID, map_levels: 0, map: .None, slot_bits: .None, page_bits: .None, txns: .None
+        stamp: options.stamp.clone()
     }
     let zeros: Vec<u8> = Vec.zeroed_u8(SLOTS_AT)
     let _ = io("write the new file", try std.sys.Fs.write_at(fd, 0, zeros))?
@@ -143,8 +149,8 @@ priv fn header_error(why: HeaderFault) -> Error {
     match why { .NotMarrow => .NotMarrow, .OtherFormat { format } => .OtherFormat { format }, .Damaged => .HeaderDamaged }
 }
 
-/// Opens and locks a database, and makes sure both header copies are on disk before anything can be reused.
-pub fn open_file(path: str) -> Opened needs { std.sys.Fs } fails { Error } {
+/// Opens and locks a database, and changes nothing. Nothing can be written until `confirm`.
+pub fn find_file(path: str) -> Opened needs { std.sys.Fs } fails { Error } {
     let fd = io("open the database", try std.sys.Fs.open(path, .ReadWrite))?
     errdefer std.sys.close_quiet(move fd)
     lock_file(fd)?
@@ -159,15 +165,30 @@ pub fn open_file(path: str) -> Opened needs { std.sys.Fs } fails { Error } {
     let size = io("measure the database", try std.sys.Fs.size(fd))?
     let header = chosen.header.clone()
     if size < SLOTS_AT + header.slots * header.page_size { fail .HeaderDamaged }
-    write_copies(fd, mut header, chosen.rewrite_first)?
     // The file may be longer, but a power cut can leave that part without room on disk.
     let room = header.slots
-    opened(move fd, header, chosen.rewrite_first, room)
+    let Opened { file, writer } = opened(move fd, header, chosen.rewrite_first, room)
+    writer.stopped = true
+    Opened { file: move file, writer }
 }
 
 priv fn opened(move fd: std.os.Fd, move header: Header, next_copy: u64, room: u64) -> Opened {
-    let file = DbFile { fd: move fd, page_size: header.page_size, database: header.database }
-    Opened { file: move file, writer: Writer { header, next_copy, room, stopped: false } }
+    let file = DbFile { fd: move fd, page_size: header.page_size, database: header.database, stamp: header.stamp.clone() }
+    Opened { file: move file, writer: Writer { header, next_copy, room, stopped: false, bare: false } }
+}
+
+/// Makes sure that both header copies are on disk, before anything can be reused (R19).
+pub fn Writer.confirm(mut w: Writer, f: DbFile) needs { std.sys.Fs } fails { Error } {
+    write_copies(f.fd, mut w.header, w.next_copy)?
+    w.stopped = false
+}
+
+/// For whoever has nothing more to check.
+pub fn open_file(path: str) -> Opened needs { std.sys.Fs } fails { Error } {
+    let Opened { file, writer } = find_file(path)?
+    errdefer file.close()
+    writer.confirm(file)?
+    Opened { file: move file, writer }
 }
 
 priv fn write_copies(fd: std.os.Fd, mut header: Header, first: u64) needs { std.sys.Fs } fails { Error } {
@@ -222,11 +243,27 @@ pub fn Writer.grow(mut w: Writer, f: DbFile, slots: u64) needs { std.sys.Fs } fa
     if at < slots && why is .Some(error) { fail .Io { doing: "make the database bigger", error } }
 }
 
+/// Fills what lies between the end of the file and slot `slots` with zeros, so that the file has no holes (R39).
+fn Writer.close_gap(mut w: Writer, f: DbFile, slots: u64) needs { std.sys.Fs } fails { Error } {
+    if slots <= w.room { return }
+    let zeros: Vec<u8> = Vec.zeroed_u8(f.page_size)
+    while w.room < slots {
+        w.write_slot(f, w.room, zeros)?
+        w.room += 1
+    }
+}
+
 /// Writes a sealed page to a slot nothing points to.
 pub fn Writer.write_page(mut w: Writer, f: DbFile, slot: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error }
-    requires slot < w.room && bytes.len() == f.page_size
+    requires (slot < w.room || w.bare) && bytes.len() == f.page_size
 {
     if w.stopped { fail .WritesStopped }
+    w.close_gap(f, slot)?
+    w.write_slot(f, slot, bytes)?
+    w.room = std.num.max(w.room, slot + 1)
+}
+
+priv fn Writer.write_slot(mut w: Writer, f: DbFile, slot: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
     let got = try std.sys.Fs.write_at(f.fd, f.slot_at(slot), bytes)
     // Some file systems need new room even to replace what's there. Nothing points to the slot, so that can wait.
     let must_stop = got is .Err(e) && !is_full(e)
@@ -240,11 +277,16 @@ pub fn DbFile.read_slots(f: DbFile, first: u64, count: u64, mut into: std.bytes.
     let _ = io("read pages", try std.sys.Fs.read_at(f.fd, f.slot_at(first), count * f.page_size, mut into))?
 }
 
+priv const READING: str = "read a page"
+
+/// Whether only one page can't be read. The rest of the database may be fine.
+fn Error.is_bad_page(e: Error) -> bool { e is .PageDamaged { .. } || e is .Io { doing, .. } && doing == READING }
+
 /// Reads a page into `into`, replacing what's there, and checks it against the page map's `spot`.
 pub fn DbFile.read_page(f: DbFile, page: u64, spot: Spot, mut into: std.bytes.Bytes) -> PageInfo needs { std.sys.Fs } fails { Error } {
     into.clear()
     if spot.slot > MAX_PAGE { fail .PageDamaged { page, slot: spot.slot, fault: .WrongLength { len: 0 } } }
-    let _ = io("read a page", try std.sys.Fs.read_at(f.fd, f.slot_at(spot.slot), f.page_size, mut into))?
+    let _ = io(READING, try std.sys.Fs.read_at(f.fd, f.slot_at(spot.slot), f.page_size, mut into))?
     if into.len() != f.page_size { fail .PageDamaged { page, slot: spot.slot, fault: .WrongLength { len: into.len() } } }
     match try check_page(into, page, f.database, spot.checksum) {
         .Ok(info) => info
@@ -272,7 +314,7 @@ pub fn Writer.finish_checkpoint(mut w: Writer, f: DbFile, next: Header) needs { 
 }
 
 pub fn DbFile.close(move f: DbFile) needs { std.sys.Fs } {
-    let DbFile { fd, page_size: _, database: _ } = move f
+    let DbFile { fd, page_size: _, database: _, stamp: _ } = move f
     std.sys.close_quiet(move fd)
 }
 

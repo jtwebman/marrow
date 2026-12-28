@@ -16,6 +16,10 @@ struct Purse {
     kept: u64
     /// The bytes of big values since others last had a turn.
     toil: u64
+    inquiring: Inquiring
+    /// The queries that programs asked, and which of them the current row waits for.
+    asks: Vec<Asking>
+    waits_for: Option<u64>
 }
 
 /// The least to lend at once, so that small additions don't ask each time. It's less if the share is small.
@@ -27,7 +31,7 @@ priv fn Purse.loan(p: Purse) -> u64 { std.num.clamp(p.most / 16, 4 << 10, A_LOAN
 /// merge into a third.
 const LEAST_BLOCKS: u64 = 4
 
-fn Purse.new(most: u64) -> Purse { Purse { most, held: 0, used: 0, meter: expr.Meter.new(0), kept: 0, toil: 0 } }
+fn Purse.new(most: u64) -> Purse { Purse { most, held: 0, used: 0, meter: expr.Meter.new(0), kept: 0, toil: 0, inquiring: Inquiring.nothing(), asks: [], waits_for: .None } }
 
 /// False if there's no more to be had: then put something on disk. `spare` is what that will take, kept for `must`.
 fn Purse.take(mut p: Purse, s: store.Store, bytes: u64, spare: u64) -> bool {
@@ -43,6 +47,13 @@ fn Purse.take(mut p: Purse, s: store.Store, bytes: u64, spare: u64) -> bool {
 fn Purse.must(mut p: Purse, s: store.Store, bytes: u64) fails { expr.Error } {
     if !p.hold(s, p.used + bytes, .Ordinary) { fail refused("53200", "out of memory") }
     p.used += bytes
+}
+
+/// The same for something big that has no other place. Those who have much leave something for everyone else.
+fn Purse.stretch(mut p: Purse, s: store.Store, bytes: u64) fails { expr.Error } {
+    let want = p.used + bytes
+    if !p.hold(s, want, s.need_for(want)) { fail expr.out_of_memory() }
+    p.used = want
 }
 
 priv fn Purse.hold(mut p: Purse, s: store.Store, want: u64, need: store.Need) -> bool {
@@ -81,6 +92,13 @@ fn Purse.lend(mut p: Purse, s: store.Store, missing: u64) fails { expr.Error } {
 fn Purse.brace(mut p: Purse, s: store.Store, bytes: u64) fails { expr.Error } {
     let missing = p.meter.lacks(bytes)
     if missing > 0 { p.lend(s, missing)? }
+}
+
+/// Adds a copy of a value to the current row.
+@inline
+fn Purse.push(mut p: Purse, s: store.Store, mut row: Vec<types.Value>, v: types.Value) fails { expr.Error } {
+    p.charge(s, expr.heft(v))?
+    row.push(v.clone())
 }
 
 /// The current row has so many bytes more until it's over.
@@ -172,9 +190,14 @@ priv fn Purse.pass_on(mut p: Purse, mut out: Batch, at: u64) {
     p.held -= bytes
 }
 
-/// Works out a program whose inputs are all in `row`: columns, unless their table is `missing`, or sums.
-fn Purse.work(mut p: Purse, s: store.Store, mut m: expr.Machine, q: expr.Program, x: With, row: [types.Value], missing: Option<u32>) fails { expr.Error } {
+/// Works out a program whose inputs are all in `row`: columns, unless their table is `missing`, or sums. If it stops, do
+/// it again with the same machine: it goes on from there.
+fn Purse.work(mut p: Purse, s: store.Store, mut m: expr.Machine, q: expr.Program, x: With, row: [types.Value], missing: Option<u32>) fails { store.Stop, expr.Error } {
     loop {
+        if m.is_inquiring(q) {
+            let v = if p.inquiring.recalls { p.inquiring.recall(mut m, q)? } else { p.inquiring.answer_for(mut m, q)? }
+            m.give(q, v)
+        }
         let wants = m.run(q, x.params, x.env, mut p.meter) { input, mut into => {
             let i = place_in(input, missing)
             if i < row.len {
@@ -190,6 +213,8 @@ fn Purse.work(mut p: Purse, s: store.Store, mut m: expr.Machine, q: expr.Program
         match wants {
             .None => return
             .Some(.Room(n)) => p.lend(s, n)?
+            .Some(.Inquiry) => ()
+            .Some(.Query(question)) => m.answer(q, p.ask(s, question, m.asked(q))? ?? fail .Again)
             .Some(input) => {
                 let i = place_in(input, missing)
                 p.charge(s, expr.heft(row[i]))?
@@ -202,20 +227,90 @@ fn Purse.work(mut p: Purse, s: store.Store, mut m: expr.Machine, q: expr.Program
 priv fn place_in(input: expr.Input, missing: Option<u32>) -> u64 {
     match input {
         .Column(place) => if missing == .Some(place.table) { std.u64.MAX } else { place.column.to_u64() }
-        .Aggregate(i) => i.to_u64()
-        .Room(_) => std.u64.MAX
+        .Aggregate(i) | .Grouped(i) => i.to_u64()
+        .Room(_) | .Query(_) | .Inquiry => std.u64.MAX
     }
 }
 
-/// The answer of a program that's run just this once.
-fn Purse.once(mut p: Purse, s: store.Store, q: expr.Program, x: With, row: [types.Value]) -> types.Value fails { expr.Error } {
+/// Adds a row to a group. If it stops, do it again.
+fn Purse.count(mut p: Purse, s: store.Store, mut counter: expr.Counter, t: expr.Totals, mut group: expr.Sums, x: With, row: [types.Value]) fails { store.Stop, expr.Error } {
+    loop {
+        if counter.is_inquiring(t) {
+            let v = p.inquiring.answer_to(mut counter, t)?
+            counter.give(t, v)
+        }
+        let wants = counter.add(t, x.params, mut group, x.env, mut p.meter) { input, mut into => {
+            let i = place_in(input, .None)
+            if expr.heft(row[i]) > 0 { false } else {
+                into = row[i].clone()
+                true
+            }
+        } }?
+        match wants {
+            .None => return
+            .Some(.Room(n)) => p.lend(s, n)?
+            .Some(.Inquiry) => ()
+            .Some(.Query(question)) => counter.answer(t, p.ask(s, question, counter.asked(t))? ?? fail .Again)
+            .Some(input) => {
+                let v = row[place_in(input, .None)]
+                p.charge(s, expr.heft(v))?
+                counter.give(t, v.clone())
+            }
+        }
+    }
+}
+
+/// What a group's aggregates give, which the current row has from then on. If it fails, it's all over.
+fn Purse.sum_up(mut p: Purse, s: store.Store, t: expr.Totals, mut group: expr.Sums) -> Vec<types.Value> fails { expr.Error } {
+    p.brace(s, group.finishing_room())?
+    let before = group.heft()
+    let sums = t.results(mut group)?
+    let gone = before - group.heft()
+    p.meter.used -= gone
+    p.kept -= gone
+    p.charge(s, expr.heft_of(sums))?
+    sums
+}
+
+/// A copy for the current row.
+fn Purse.copy_of(mut p: Purse, s: store.Store, v: types.Value) -> types.Value fails { expr.Error } {
+    p.charge(s, expr.heft(v))?
+    v.clone()
+}
+
+/// The answer of a program that's run just this once. If it stops, it must be the next one that's worked out: then it goes
+/// on from there.
+fn Purse.once(mut p: Purse, s: store.Store, q: expr.Program, x: With, row: [types.Value]) -> types.Value fails { store.Stop, expr.Error } {
     let before = p.meter.used
-    let m = expr.Machine.new(q, x.params)
-    p.work(s, mut m, q, x, row, .None)?
+    let m = std.mem.take(mut p.inquiring.lone) ?? expr.Machine.new(q, x.params)
+    p.work(s, mut m, q, x, row, .None) catch {
+        e: expr.Error => fail e
+        stop => {
+            p.inquiring.lone = .Some(m)
+            fail stop
+        }
+    }
     let v = m.value(q)
     p.meter.used = before + expr.heft(v)
     v
 }
+
+/// The same for one that only asks for what lasts. If it stops, it can be done again with others in between, until
+/// `forget`.
+fn Purse.again(mut p: Purse, s: store.Store, q: expr.Program, x: With) -> types.Value fails { store.Stop, expr.Error } {
+    let before = p.meter.used
+    errdefer { p.meter.used = before }
+    let m = expr.Machine.new(q, x.params)
+    p.inquiring.recalls = true
+    defer { p.inquiring.recalls = false }
+    p.work(s, mut m, q, x, [], .None)?
+    let v = m.value(q)
+    p.meter.used = before + expr.heft(v)
+    v
+}
+
+/// Everything that was worked out by `again` is done.
+fn Purse.forget(mut p: Purse) { p.inquiring.known.clear() }
 
 /// Makes sure that a value can go into a key.
 priv fn Purse.ready_key(mut p: Purse, s: store.Store, mut key: Vec<u8>, v: types.Value, by: types.TextOrder) fails { expr.Error } {
@@ -247,14 +342,24 @@ fn Purse.push_join_key(mut p: Purse, s: store.Store, mut key: Vec<u8>, v: types.
 
 /// Gives everything back that isn't used, in the end or while the statement waits for its client.
 fn Purse.settle(mut p: Purse, s: store.Store) {
+    for i in 0..p.asks.len() { p.asks[i].settle(s) }
     if p.held > p.used { s.give_memory(p.held - p.used) }
     p.held = p.used
 }
 
 /// The statement is over, and so is its last row.
 fn Purse.close(mut p: Purse, s: store.Store) {
+    for i in 0..p.asks.len() { p.asks[i].close(s) }
+    p.asks.clear()
+    p.waits_for = .None
+    p.rest(s)
+}
+
+/// The last row is over, but what queries answered may be asked again.
+fn Purse.rest(mut p: Purse, s: store.Store) {
     p.used -= p.meter.held + p.meter.kept
     p.meter = expr.Meter.new(0)
     p.kept = 0
-    p.settle(s)
+    if p.held > p.used { s.give_memory(p.held - p.used) }
+    p.held = p.used
 }

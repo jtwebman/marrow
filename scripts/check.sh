@@ -2,13 +2,25 @@
 # Everything that must pass before a commit: types, tests, lint, and a real build of the program.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-command -v blood >/dev/null || export PATH="$PATH:$(cygpath "$LOCALAPPDATA")/Programs/Blood/bin"
+blood=$(scripts/blood.sh); export PATH="$blood:$PATH"
 exe=build/marrow; [ "${OS:-}" = Windows_NT ] && exe=build/marrow.exe
 mkdir -p build
 blood pkg fetch
 blood check
 # The crash sweeps take up to three minutes each on a busy machine.
-blood test --timeout 400
+# Only on Linux, because on a Mac this build copies a big table for each look into it (anomalyco/blood#9609).
+if [ "$(uname)" = Linux ]; then blood test --timeout 400; fi
+# Built as a release is. Blood leaves out the tests that need its interpreter, so those run after it.
+log=build/tests.log
+blood test --release --timeout 400 > "$log" 2>&1 || true
+grep -v '^refused .*: tape, search and trace require VM execution' "$log"
+read -r picked passed failed refused < <(sed -nE 's/.*listed=[0-9]+ picked=([0-9]+) executed=[0-9]+ passed=([0-9]+) failed=([0-9]+) skipped=[0-9]+ refused=([0-9]+).*/\1 \2 \3 \4/p' "$log" | tail -1)
+rest=(); while IFS= read -r name; do rest+=("$name"); done < <(sed -nE 's/^refused (.*): tape, search and trace require VM execution\r?$/\1/p' "$log")
+if [ "$failed" != 0 ] || [ "$refused" != "${#rest[@]}" ] || [ $((passed + refused)) != "$picked" ]; then exit 1; fi
+if [ "${#rest[@]}" -gt 0 ] && [ "$(uname)" != Linux ]; then
+  blood test "${rest[@]}" --engine vm --timeout 400 | tee "$log.rest"
+  grep -q " passed=${#rest[@]} failed=0 " "$log.rest"
+fi
 blood lint
 blood build marrow_app.main -o "$exe"
 "./$exe" --version

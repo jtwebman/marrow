@@ -21,6 +21,9 @@ VALUES = {
     "work_mem": ["64", "'2MB'", "1", "'3 parsecs'", "100000"],
     "synchronous_commit": ["off", "on", "local"],
     "enable_seqscan": ["off", "yes", "0"],
+    "enable_nestloop": ["off", "maybe"],
+    "plan_cache_mode": ["force_generic_plan", "auto", "never"],
+    "maintenance_work_mem": ["'1GB'", "1", "2048"],
     "my.own": ["1", "'x y'", "b"],
     "My.Other": ["2.50", "-7"],
     "nope": ["1"],
@@ -44,12 +47,23 @@ class Listener(Side):
             elif kind in "EN":
                 said.append(kind + " " + " | ".join(x.decode("utf8", "replace") for x in body.split(b"\0") if x and x[:1] not in SKIPPED))
             elif kind == "Z":
+                # Stock sends the columns before it finds that a setting isn't there, and we don't always.
+                said = [x for x, after in zip(said, said[1:] + [""]) if not (x[0] == "T" and after[:1] == "E")]
                 return said + sorted(changed) + ["Z " + body.decode()]
             else:
                 said.append(kind + " %r" % body)
 
 
+def question(r):
+    if r.random() < 0.3:
+        return "select " + r.choice(["current_schema", "current_schema()", "current_schemas(true)", "current_schemas(false)", "current_user, session_user"])
+    name = r.choice([x for x in VALUES if x != "server_version"] + READ_ONLY)
+    return f"select current_setting('{r.choice([name, name.upper()])}'{r.choice(['', '', ', true', ', false', ', null'])})"
+
+
 def statement(r):
+    if r.random() < 0.15:
+        return question(r)
     name = r.choice(list(VALUES))
     x = r.random()
     if x < 0.34:
@@ -60,7 +74,7 @@ def statement(r):
     if x < 0.68:
         return f"reset {name}"
     if x < 0.70:
-        return "reset all"
+        return r.choice(["reset all", "discard all", "discard all", "discard plans", "discard temp; discard sequences", "discard all; select 1"])
     if x < 0.72:
         return f"set session characteristics as transaction {r.choice(['read only', 'read write', 'isolation level repeatable read'])}"
     if x < 0.80:

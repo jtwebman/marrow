@@ -198,7 +198,7 @@ fn optional_program(mut tree: expr.Tree, x: Option<expr.Bound>, purpose: expr.Pu
 fn Query.run(q: Query, ast: sql.Ast, scope: expr.Scope, params: expr.Params, rows: [Vec<types.Value>], picks: Vec<u64>, w: World) -> str fails { Said } {
     let said = try { q.answer(ast, scope, params, rows, picks, w)? } catch {
         expr.Error { code, message, detail, hint, position } => fail Said { code, message, detail, hint, position }
-        Said { code, message, detail, hint, position } => fail Said { code, message, detail, hint, position }
+        said: Said => fail said
     }
     said
 }
@@ -221,8 +221,8 @@ fn Query.answer(q: Query, ast: sql.Ast, scope: expr.Scope, params: expr.Params, 
     let grouped = having.is_some()
     for x in outputs { grouped = grouped || x.has_aggregates }
     if grouped {
-        b.check_grouping(outputs)?
-        if having is .Some(h) { b.check_grouping([h])? }
+        let _ = b.group([], outputs)?
+        if having is .Some(h) { let _ = b.group([], [h])? }
     }
     let tree = b.finish()?
 
@@ -235,7 +235,15 @@ fn Query.answer(q: Query, ast: sql.Ast, scope: expr.Scope, params: expr.Params, 
     let programs: Vec<expr.Program> = []
     for x in outputs { programs.push(tree.compile(x, .Value)?) }
     let where_program = optional_program(mut tree, filter, .Filter)?
-    let pins: Vec<expr.Pin> = if filter is .Some(x) { tree.pins(x)? } else { [] }
+    let keys: Vec<expr.Alone> = []
+    let columns = columns_of("t")
+    let by: Vec<types.Collation> = []
+    for i in 0..columns.len() {
+        keys.push(expr.column_alone(columns[i], i.to_u32()))
+        by.push((columns[i].collation ?? types.default_collation("")).clone())
+    }
+    let m = tree.matcher(filter, 0)?
+    let tests = m.tests(keys, by)?
     let having_program = optional_program(mut tree, having, .Filter)?
     let users: Vec<expr.Program> = programs.clone()
     if having_program is .Some(p) { users.push(p.clone()) }
@@ -254,7 +262,7 @@ fn Query.answer(q: Query, ast: sql.Ast, scope: expr.Scope, params: expr.Params, 
         for row in rows {
             let tables: Vec<Vec<types.Value>> = [row.clone(), w.others[0].clone()]
             if most is .Some(n) && found - skip >= n { break }
-            if where_program is .Some(p) && !passes(p, pins, values, tables, w)? { continue }
+            if where_program is .Some(p) && !passes(p, tests, values, tables, w)? { continue }
             let line: str = ""
             for p in programs { line.push(shown_value(run_twice(p, values, tables, [], w.env)?, w.env)) }
             found += 1
@@ -267,14 +275,14 @@ fn Query.answer(q: Query, ast: sql.Ast, scope: expr.Scope, params: expr.Params, 
     let memory = expr.Meter.endless()
     for row in rows {
         let tables: Vec<Vec<types.Value>> = [row.clone(), w.others[0].clone()]
-        if where_program is .Some(p) && !passes(p, pins, values, tables, w)? { continue }
+        if where_program is .Some(p) && !passes(p, tests, values, tables, w)? { continue }
         loop {
             let missing = counter.add(totals, values, mut group, w.env, mut memory) { input, mut into => is_at_hand(input) && put_input(input, tables, [], mut into) }?
             let .Some(input) = missing else { break }
             counter.give(totals, value_of(input, tables, []))
         }
     }
-    let results = totals.results(group)?
+    let results = totals.results(mut group)?
     if most is .Some(0) { return out }
     if having_program is .Some(p) && !(run_twice(p, values, [], results, w.env)? is .Bool(true)) { return out }
     let line: str = ""
@@ -284,7 +292,7 @@ fn Query.answer(q: Query, ast: sql.Ast, scope: expr.Scope, params: expr.Params, 
 }
 
 fn value_of(input: expr.Input, tables: [Vec<types.Value>], results: [types.Value]) -> types.Value {
-    match input { .Column(p) => tables[p.table][p.column].clone(), .Aggregate(i) => results[i].clone(), .Room(_) => .Null }
+    match input { .Column(p) => tables[p.table][p.column].clone(), .Aggregate(i) => results[i].clone(), .Grouped(_) | .Room(_) | .Query(_) | .Inquiry => .Null }
 }
 
 fn put_input(input: expr.Input, tables: [Vec<types.Value>], results: [types.Value], mut into: types.Value) -> bool {
@@ -292,7 +300,7 @@ fn put_input(input: expr.Input, tables: [Vec<types.Value>], results: [types.Valu
     true
 }
 
-fn is_at_hand(input: expr.Input) -> bool { match input { .Column(p) => p.column % 2 == 0, .Aggregate(i) => i % 2 == 0, .Room(_) => false } }
+fn is_at_hand(input: expr.Input) -> bool { match input { .Column(p) => p.column % 2 == 0, .Aggregate(i) | .Grouped(i) => i % 2 == 0, .Room(_) | .Query(_) | .Inquiry => false } }
 
 /// Runs a program with its inputs at hand, then again handing over every other one, which must give the same.
 fn run_twice(p: expr.Program, params: [types.Value], tables: [Vec<types.Value>], results: [types.Value], env: types.Env) -> types.Value fails { expr.Error, Said } {
@@ -314,14 +322,24 @@ fn run_twice(p: expr.Program, params: [types.Value], tables: [Vec<types.Value>],
     first
 }
 
-/// Does a row pass the filter? If so, it must satisfy every pin.
-fn passes(p: expr.Program, pins: [expr.Pin], params: [types.Value], tables: [Vec<types.Value>], w: World) -> bool fails { expr.Error, Said } {
+/// Does a row pass the filter? If so, it must satisfy every test of a key.
+fn passes(p: expr.Program, tests: [expr.Test], params: [types.Value], tables: [Vec<types.Value>], w: World) -> bool fails { expr.Error, Said } {
     let yes = run_twice(p, params, tables, [], w.env)? is .Bool(true)
     if !yes { return false }
-    for pin in pins {
-        let of = columns_of("t")[pin.column.column].of
-        let have = tables[0][pin.column.column].clone()
-        let fine = match pin.key(pin.value.once(params, w.env)?, of) {
+    for t in tests {
+        let of = columns_of("t")[t.key].of
+        // No index can have it.
+        if !of.has_order() { continue }
+        let have = tables[0][t.key].clone()
+        let key = match t.how {
+            .Null => {
+                if !have.is_null() { fail bug("a row that a test for null rules out") }
+                continue
+            }
+            .NotNull => expr.Key.Everything
+            .Is { op, value } => expr.key_for(op, value.once(params, w.env)?, of)
+        }
+        let fine = match key {
             .Nothing => false
             .Everything => !have.is_null()
             .At { op, value } => {
@@ -334,7 +352,7 @@ fn passes(p: expr.Program, pins: [expr.Pin], params: [types.Value], tables: [Vec
                 }
             }
         }
-        if !fine { fail bug("a row that a pin rules out") }
+        if !fine { fail bug("a row that a test of a key rules out") }
     }
     true
 }

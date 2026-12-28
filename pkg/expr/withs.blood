@@ -1,0 +1,246 @@
+/// The queries of a WITH, and who reads them.
+///
+/// Each is checked where its clause is, before anything else there. One that's read just once, right in the FROM of the query
+/// that has it, is no different from a query written there. The rows of any other are put on a shelf that all its readers share.
+namespace expr
+
+/// What's known of a query in a WITH.
+priv struct Shelf {
+    with: sql.Id<sql.With>
+    /// It has what the last round of the query found, for the query itself.
+    is_round: bool
+    /// How many queries there are around the one that has it.
+    depth: u64
+    columns: Vec<Column>
+    /// As those of `Targets`.
+    origins: Vec<(u32, u32)>
+    readers: Vec<ShelfReader>
+}
+
+/// `inside` is the query of a WITH that it's a part of.
+@derive(Copy)
+priv struct ShelfReader { inside: Option<u32>, depth: u64 }
+
+/// Why a query can't read itself somewhere.
+@derive(Copy, Eq)
+priv enum Forbidden { FirstTerm, Subquery, OuterJoin, Intersect, Except }
+
+/// A query that reads itself, while it's being checked.
+@derive(Copy)
+priv struct Building {
+    with: sql.Id<sql.With>
+    select: sql.Id<sql.Select>
+    /// The shelf with the rows that the last round found.
+    round: u32
+    forbidden: Option<Forbidden>
+    is_read: bool
+}
+
+/// A query whose rows are put on a shelf: which one, and its place in the tree's `inner`.
+@derive(Copy)
+pub struct Shelved { pub number: u32, pub at: u32 }
+
+priv fn Binder.with_name(b: Binder, id: sql.Id<sql.With>) -> str { b.ast.text(b.ast.with(id).name).to_owned() }
+
+pub fn Binder.check_withs(mut b: Binder, with: sql.List<sql.With>) fails { Error } {
+    let names: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for i in 0..with.len {
+        let w = b.ast.with(b.ast.item(with, i))
+        let name: str = b.ast.text(w.name).to_owned()
+        if names.contains(name) { fail b.error("42712", "WITH query name \"$name\" specified more than once", w.at) }
+        names.insert(name, true)
+    }
+    for id in b.in_order(with)? { b.check_with(id)? }
+}
+
+/// The queries of a clause, each after those it reads.
+priv fn Binder.in_order(b: Binder, with: sql.List<sql.With>) -> Vec<sql.Id<sql.With>> fails { Error } {
+    let left: Vec<sql.Id<sql.With>> = []
+    for i in 0..with.len { left.push(b.ast.item(with, i)) }
+    if left.is_empty() || !b.ast.with(left[0]).recursive { return left }
+    let needs: Vec<Vec<u32>> = []
+    for id in left { needs.push(b.others_read(id, left)) }
+    let out: Vec<sql.Id<sql.With>> = []
+    let is_done: Vec<bool> = Vec.filled(left.len(), false)
+    while out.len() < left.len() {
+        let before = out.len()
+        for i in 0..left.len() {
+            if is_done[i] { continue }
+            let is_ready = true
+            for k in needs[i] { is_ready = is_ready && is_done[k] }
+            if !is_ready { continue }
+            is_done[i] = true
+            out.push(left[i])
+        }
+        if out.len() > before { continue }
+        for i in 0..left.len() { if !is_done[i] { fail b.error("0A000", "mutual recursion between WITH items is not implemented", b.ast.with(left[i]).at) } }
+    }
+    out
+}
+
+/// The places in `all` of those that `id` reads, but for itself.
+priv fn Binder.others_read(b: Binder, id: sql.Id<sql.With>, all: [sql.Id<sql.With>]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in b.ast.withs_read(id) { for i in 0..all.len { if all[i].at == x.at && x.at != id.at { out.push(i.to_u32()) } } }
+    out
+}
+
+priv fn Binder.check_with(mut b: Binder, id: sql.Id<sql.With>) fails { Error } {
+    let w = b.ast.with(id)
+    let number = b.shelves.len()
+    b.shelves.push(Shelf { with: id, is_round: false, depth: b.outside.len(), columns: [], origins: [], readers: [] })
+    b.defining.push(number.to_u32())
+    let reads_itself = false
+    for x in b.ast.withs_read(id) { reads_itself = reads_itself || x.at == id.at }
+    let at = if reads_itself { b.recursive_query(id)? } else { b.inner_query(w.select, true, true)? }
+    let _ = try b.defining.pop()
+    b.shelves[number].columns = b.columns_named(id, b.now.inner[at].columns)?
+    b.shelves[number].origins = b.now.inner[at].query.targets.origins.clone()
+    b.now.shelves.push(Shelved { number: number.to_u32(), at: at.to_u32() })
+}
+
+/// Its columns under the names that the WITH gives them.
+priv fn Binder.columns_named(b: Binder, id: sql.Id<sql.With>, columns: [Column]) -> Vec<Column> fails { Error } {
+    let w = b.ast.with(id)
+    if w.columns.len.to_u64() > columns.len {
+        fail b.error("42P10", "WITH query \"${b.with_name(id)}\" has ${columns.len} columns available but ${w.columns.len} columns specified", w.at)
+    }
+    let out = columns.to_vec()
+    for i in 0..w.columns.len { out[i].name = b.ast.name(w.columns, i).to_owned() }
+    out
+}
+
+// ---- queries that read themselves ----
+
+priv fn Binder.recursive_query(mut b: Binder, id: sql.Id<sql.With>) -> u64 fails { Error } {
+    let w = b.ast.with(id)
+    let s = b.ast.select(w.select)
+    if !(s.body is .SetOp { op: .Union, .. }) { fail b.error("42P19", "recursive query \"${b.with_name(id)}\" does not have the form non-recursive-term UNION [ALL] recursive-term", w.at) }
+    let first: Option<sql.Id<sql.Expr>> = if s.order_by.len > 0 { .Some(b.ast.sort(b.ast.item(s.order_by, 0)).expr) } else { .None }
+    for (what, at) in [("ORDER BY", first), ("OFFSET", s.offset), ("LIMIT", s.limit)] { if at is .Some(id) { fail b.error("0A000", "$what in a recursive query is not implemented", b.ast.start(id)) } }
+    let round = b.shelves.len().to_u32()
+    b.shelves.push(Shelf { with: id, is_round: true, depth: b.outside.len(), columns: [], origins: [], readers: [] })
+    b.building.push(Building { with: id, select: w.select, round, forbidden: .None, is_read: false })
+    let at = b.inner_query(w.select, true, true)?
+    let _ = try b.building.pop()
+    at
+}
+
+/// Which of those being built has this as its query.
+fn Binder.builds(b: Binder, select: sql.Id<sql.Select>) -> Option<u64> {
+    for i in 0..b.building.len() { if b.building[i].select.at == select.at { return .Some(i) } }
+    .None
+}
+
+/// What's checked until `allow` can't read the queries that are being built, or not that one of them. Says which it changed.
+fn Binder.forbid(mut b: Binder, why: Forbidden, only: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.building.len() {
+        if b.building[i].forbidden.is_some() || only is .Some(k) && k != i { continue }
+        b.building[i].forbidden = .Some(why)
+        out.push(i)
+    }
+    out
+}
+
+fn Binder.allow(mut b: Binder, changed: [u64]) { for i in changed { b.building[i].forbidden = .None } }
+
+/// The first term is checked, so the columns of the query are known.
+fn Binder.start_round(mut b: Binder, k: u64, first: [Column]) fails { Error } {
+    let x = b.building[k]
+    b.shelves[x.round].columns = b.columns_named(x.with, first)?
+    b.shelves[x.round].origins = Vec.filled(first.len, (0, 0))
+}
+
+/// Both terms are checked. The second gets what it gave itself, so the types must be those of the first.
+fn Binder.end_round(b: Binder, k: u64, c: Checked, set: SetOf) fails { Error } {
+    let x = b.building[k]
+    let name = b.with_name(x.with)
+    for i in 0..c.targets.values.len() {
+        let (first, all) = (b.shelves[x.round].columns[i].clone(), c.targets.values[i])
+        let of = all.of ?? .Text
+        let start = b.now.inner[0].output_start(i) ?? b.ast.with(x.with).at
+        if first.of != of || first.typmod != all.typmod {
+            let (was, now) = (first.of.full_name(first.typmod), of.full_name(all.typmod))
+            fail hinted(b.error("42804", "recursive query \"$name\" column ${i + 1} has type $was in non-recursive term but type $now overall", start), "Cast the output of the non-recursive term to the correct type.")
+        }
+        if first.undecided != set.undecided[i] || first.collation != set.collations[i] {
+            let (was, now) = (collation_name(first.collation), collation_name(set.collations[i]))
+            fail hinted(b.error("42P21", "recursive query \"$name\" column ${i + 1} has collation \"$was\" in non-recursive term but collation \"$now\" overall", start), "Use the COLLATE clause to set the collation of the non-recursive term.")
+        }
+    }
+}
+
+priv fn collation_name(c: Option<types.Collation>) -> str { if c is .Some(x) { x.name.clone() } else { "default" } }
+
+/// Whether the query reads the rows of the last round, right in its FROM.
+fn Binder.refuse_aggregates_in_round(b: Binder) fails { Error } {
+    if b.now.reads_round && b.now.first_aggregate is .Some(at) { fail b.error("42P19", "aggregate functions are not allowed in a recursive query's recursive term", at) }
+}
+
+// ---- readers ----
+
+/// The query of a WITH that what's being checked is a part of.
+priv fn Binder.defined_now(b: Binder) -> Option<u32> { if b.defining.is_empty() { .None } else { .Some(b.defining[b.defining.len() - 1]) } }
+
+/// The table that such a query is to one that names it.
+fn Binder.table_with(mut b: Binder, id: sql.Id<sql.With>, from: sql.Id<sql.From>) -> Table fails { Error } {
+    let name = b.with_name(id)
+    let at = b.ast.from(from).at
+    let number = b.shelf_of(id)
+    for i in 0..b.building.len() {
+        if b.building[i].with.at != id.at { continue }
+        if b.building[i].forbidden is .Some(why) { fail b.error("42P19", "recursive reference to query \"$name\" must not appear within ${where_it_is(why)}", at) }
+        if b.building[i].is_read { fail b.error("42P19", "recursive reference to query \"$name\" must not appear more than once", at) }
+        b.building[i].is_read = true
+        b.now.reads_round = true
+        number = b.building[i].round
+    }
+    b.shelves[number].readers.push(ShelfReader { inside: b.defined_now(), depth: b.outside.len() })
+    Table { schema: "", name, columns: b.shelves[number].columns.clone(), origin: .Shelf { number } }
+}
+
+/// The last one, in case the same clause was checked twice.
+priv fn Binder.shelf_of(b: Binder, id: sql.Id<sql.With>) -> u32 {
+    let k = b.shelves.len()
+    while k > 0 {
+        k -= 1
+        if b.shelves[k].with.at == id.at && !b.shelves[k].is_round { return k.to_u32() }
+    }
+    assert false
+    0
+}
+
+priv fn where_it_is(why: Forbidden) -> str {
+    match why {
+        .FirstTerm => "its non-recursive term"
+        .Subquery => "a subquery"
+        .OuterJoin => "an outer join"
+        .Intersect => "INTERSECT"
+        .Except => "EXCEPT"
+    }
+}
+
+/// Which queries of the current one's WITH need a shelf. Those that nobody reads never run, and one with a single reader in
+/// this query's own FROM takes its place there.
+fn Binder.take_shelves(mut b: Binder, mut origins: Vec<Origin>) -> Vec<Shelved> {
+    let own = std.mem.take(mut b.now.shelves)
+    let out: Vec<Shelved> = []
+    if own.is_empty() { return out }
+    let around = b.defined_now()
+    // Whoever reads a shelf from inside another one is part of a later one.
+    let is_wanted: Vec<bool> = Vec.filled(b.shelves.len(), false)
+    let k = b.shelves.len()
+    while k > own[0].number.to_u64() {
+        k -= 1
+        for r in b.shelves[k].readers { is_wanted[k] = is_wanted[k] || r.inside == around || r.inside is .Some(m) && is_wanted[m] }
+    }
+    for x in own {
+        if !is_wanted[x.number] { continue }
+        let s = b.shelves[x.number]
+        if s.readers.len() == 1 && s.readers[0].depth == s.depth && !(b.ast.with(s.with).kept is .Yes) {
+            for i in 0..origins.len() { if origins[i] == (.Shelf { number: x.number }) { origins[i] = .Query { at: x.at } } }
+        } else { out.push(x) }
+    }
+    out
+}

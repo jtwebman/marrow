@@ -30,6 +30,8 @@ pub enum Write {
     Insert { body: [u8] }
     Update { body: [u8] }
     Delete
+    /// Deletes it, and leaves behind where it goes. Its insert under that key must be the transaction's next change (R42).
+    Move { to: [u8] }
     /// Changes nothing, but no one else can change the row until this transaction ends.
     Lock
 }
@@ -61,8 +63,10 @@ pub fn Draft.new(page_size: u64) -> Draft {
     Draft { scratch: Vec.zeroed_u8(page_size), record: [], body: [], drops: [], history: HistoryWriter.new(), old: [], old_at: .None, chase: .None }
 }
 
-/// The columns part of a marker: no columns.
+/// A row without columns, which is all that's left of a deleted one.
 priv const NO_ROW: [u8; 2] = [0, 0]
+
+priv fn Write.deletes(w: Write) -> bool { w is .Delete | .Move { .. } }
 
 @derive(Copy)
 priv enum Did {
@@ -161,7 +165,7 @@ priv fn Store.write_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], 
             let is_there = !(change is .Some(c) && c.deleted)
             if is_there == (what is .Insert { .. }) { return .Not { why: if is_there { .Exists } else { .Missing } } }
             if what is .Lock && change is .Some(c) && c.txn == t.id { return .Done }
-            len = row.MAX_CHANGE + (match what { .Insert { body } | .Update { body } => body.len(), .Delete => NO_ROW.len(), .Lock => old.len() })
+            len = row.MAX_CHANGE + (match what { .Insert { body } | .Update { body } => body.len(), .Delete => NO_ROW.len(), .Move { to } => NO_ROW.len() + to.len(), .Lock => old.len() })
         }
         .Broken => return .Broken
     }
@@ -173,7 +177,7 @@ priv fn Store.write_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], 
     let .Some(cleans) = d.draw_old(b.bytes, tree, key, what, t)? else { return .Broken }
     let .Some(at) = d.keep_old(s, mut t, if what is .Delete { .Delete } else { .Ordinary }) else { return .NoHistory }
     let past: Option<row.Past> = if is_new { .None } else { .Some(at) }
-    if !d.draw_new(b.bytes, key, what, row.Change { txn: t.id, past, deleted: what is .Delete })? { return .Broken }
+    if !d.draw_new(b.bytes, key, what, row.Change { txn: t.id, past, deleted: what.deletes() })? { return .Broken }
     let value: node.Value = .Here(d.body)
     let done = if is_new { node.insert(mut b.bytes, mut d.scratch, key, value)? } else { node.replace(mut b.bytes, mut d.scratch, key, value)? }
     assert done is .Done
@@ -182,6 +186,59 @@ priv fn Store.write_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], 
     b.lsn = s.record(.Change { txn: t.id, at, prev: t.last, tree, page, is_new, key, body: d.body }, mut d.record)
     t.last = .Some(at)
     if cleans { t.cleans = true }
+    .Done
+}
+
+/// Gives a row other values for everyone at once, in no transaction: rolling back doesn't take them back, and no old version
+/// is kept (R44). Whoever calls this must hold the row in another way, so that no transaction changes it meanwhile.
+/// Once the log is flushed past the LSN this returns, a crash can't lose it. Nothing if there's no such row.
+pub fn Store.overwrite(s: Store, mut w: Worker, tree: Tree, key: [u8], body: [u8]) -> Option<u64> fails { Stop } {
+    s.ready()?
+    w.rank = .Ordinary
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let tries: u64 = 0
+    let splits: u64 = 0
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        let end: u64 = 0
+        s.start(w.rank)?
+        let how = (frames[at.frame].body.with { mut b => try s.overwrite_in(mut b, at.page, tree, key, body, mut w.draft, mut end) }).ok() ?? .Broken
+        s.done()
+        match how {
+            .Done => {
+                s.pager.cache.touch(at.frame)
+                return .Some(end)
+            }
+            .Not { .. } => return .None
+            _ => s.get_past(mut w, how, tree, key, at.page, mut tries, mut splits)?
+        }
+    }
+}
+
+/// Runs with the leaf locked.
+priv fn Store.overwrite_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], body: [u8], mut d: Draft, mut end: u64) -> Did fails { node.Fault } {
+    if !b.is_in(page, tree, 0) { return .Lost }
+    if !b.is_changed() && s.pager.cache.is_crowded() { return .Crowded }
+    match row_in(b.bytes, key)? {
+        .Outside => return .Lost
+        .Elsewhere | .Broken => return .Broken
+        .None => return .Not { why: .Missing }
+        .Row { change, .. } => {
+            if change is .Some(c) && c.deleted { return .Not { why: .Missing } }
+            d.body.clear()
+            if (try row.push_with_change(body, change, mut d.body)).is_err() { return .Broken }
+        }
+    }
+    let value: node.Value = .Here(d.body)
+    match node.replace(mut b.bytes, mut d.scratch, key, value)? {
+        .Done => ()
+        .Full => return .Full { lsn: b.lsn, len: d.body.len() }
+        .TooBig => return .TooBig
+        _ => return .Broken
+    }
+    s.pager.cache.will_change(mut b, s.log_end())
+    end = s.record(.Put { tree: tree.id, page, is_new: false, key, value }, mut d.record)
+    b.lsn = end
     .Done
 }
 
@@ -234,9 +291,9 @@ priv fn Draft.draw_old(mut d: Draft, page: [u8], tree: Tree, key: [u8], what: Wr
             .Some(false)
         }
         .Row { body: old, .. } => {
-            let new: [u8] = match what { .Insert { body } | .Update { body } => body, .Delete => NO_ROW, .Lock => old }
+            let new: [u8] = match what { .Insert { body } | .Update { body } => body, .Delete | .Move { .. } => NO_ROW, .Lock => old }
             if !push_dropped(old, new, mut d.drops) { return .None }
-            let o = Old { txn: t.id, prev: t.last, what: .Row { tree, key, body: old, deletes: what is .Delete, drops: Drops.over(d.drops) } }
+            let o = Old { txn: t.id, prev: t.last, what: .Row { tree, key, body: old, deletes: what.deletes(), drops: Drops.over(d.drops) } }
             o.push_to(mut d.old)
             .Some(o.needs_cleaning())
         }
@@ -249,7 +306,11 @@ priv fn Draft.draw_new(mut d: Draft, page: [u8], key: [u8], what: Write, change:
     d.body.clear()
     let body: [u8] = match what {
         .Insert { body } | .Update { body } => body
-        .Delete => NO_ROW
+        .Delete | .Move { .. } => {
+            let to: [u8] = match what { .Move { to } => to, _ => b"" }
+            row.push_marker(change, to, mut d.body)
+            return true
+        }
         .Lock => match row_in(page, key)? { .Row { body, .. } => body, _ => return false }
     }
     (try row.push_with_change(body, .Some(change), mut d.body)).is_ok()

@@ -16,7 +16,7 @@ pub struct Change {
     /// A lock was taken after the snapshot.
     stale: bool
     look_again: bool
-    /// How much memory the constants in a new table's expressions may take.
+    /// How much memory the constants in new expressions may take.
     most: u64
     planned: bool
     /// The next one is last.
@@ -31,6 +31,8 @@ pub struct Change {
     saving: Option<store.Saving>
     /// The tables that have no rows once it's done.
     pub emptied: Vec<u32>
+    /// The table of a new index, which has nothing in it yet, and the index's place there.
+    pub to_build: Option<(Table, u64)>
 }
 
 pub enum Outcome {
@@ -49,18 +51,29 @@ priv const MOST_DEFINED: u64 = 1 << 20
 priv enum Task {
     Put(Put)
     Cut { key: Vec<u8> }
-    /// Makes the tree of `Change.table`, or of one of its constraints.
-    Make { rule: Option<u64> }
+    /// The same if it's there. Two objects that go together may both take it away.
+    Clear { key: Vec<u8> }
+    /// Makes one of the trees of `Change.table`.
+    Make { which: Which }
     /// Adds the rest of the new table's rows.
     Fill
+    /// Adds the rows of a new index.
+    FillIndex { index: u64 }
+    /// Drops some of a table's indexes.
+    DropIndexes { id: u32, schema: str, indexes: Vec<u32> }
     Empty { id: u32, schema: str }
     /// Puts the emptied table in the place of the old one, whose trees go.
     Swap { old: Vec<store.Tree> }
     DropTable { id: u32, schema: str }
+    /// Takes away the defaults of some columns.
+    Undefault { id: u32, schema: str, columns: Vec<u32> }
     DropTree { tree: store.Tree }
 }
 
-/// Starts CREATE TABLE, CREATE SCHEMA, DROP or TRUNCATE.
+@derive(Copy)
+priv enum Which { Rows, Rule(u64), Index(u64) }
+
+/// Starts CREATE TABLE, CREATE SCHEMA, CREATE INDEX, CREATE or ALTER SEQUENCE, DROP or TRUNCATE.
 pub fn Change.new(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, t: store.Txn) -> Change {
     let c = blank(stmt)
     for n in ast.notices { c.notices.push(Notice { code: n.sqlstate.clone(), message: n.message.clone() }) }
@@ -71,14 +84,14 @@ pub fn Change.new(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, t: store.Txn) -> Change 
 priv fn blank(stmt: sql.Id<sql.Stmt>) -> Change {
     Change {
         stmt, notices: [], before: .None, view: .None, stale: false, look_again: false, most: 64 << 10, planned: false, tasks: [], reader: Reader.new()
-        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: []
+        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], to_build: .None
     }
 }
 
 /// Goes on until it's done or can't. `ast` and `x` must stay the same. `until` is for `Store.snapshot`.
-pub fn Change.step(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, ast: sql.Ast, x: Session, until: u64) -> Outcome {
+pub fn Change.step(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, ast: sql.Ast, x: Session, counters: Counters, until: u64) -> Outcome {
     s.will_change_tables(mut t)
-    match try c.go(s, mut w, mut t, ast, x, until) {
+    match try c.go(s, mut w, mut t, ast, x, counters, until) {
         .Ok(.None) => {
             c.close(s)
             .Done
@@ -108,7 +121,7 @@ priv fn Change.forget(mut c: Change, s: store.Store) {
     c.facts = Facts.new()
 }
 
-priv fn Change.go(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, ast: sql.Ast, x: Session, until: u64) -> Option<expr.Error> fails { store.Stop } {
+priv fn Change.go(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, ast: sql.Ast, x: Session, counters: Counters, until: u64) -> Option<expr.Error> fails { store.Stop } {
     try {
         loop {
             if c.look_again {
@@ -125,24 +138,25 @@ priv fn Change.go(mut c: Change, s: store.Store, mut w: store.Worker, mut t: sto
             let v = if c.view is .Some(v) { store.View { at: v.at, txn: t.id } } else { store.View { at: s.snapshot(until), txn: t.id } }
             c.view = .Some(v)
             if !c.planned {
-                c.plan(s, mut w, mut t, v, ast, x)?
+                c.plan(s, mut w, mut t, v, ast, x, counters)?
                 if c.stale { continue }
+                c.ids.clear()
                 c.planned = true
                 c.tasks.reverse()
             }
             if c.work(s, mut w, mut t, v)? { return .None }
         }
     } catch {
-        expr.Error { code, message, detail, hint, position, context } => .Some(expr.Error { code, message, detail, hint, position, context })
-        e => fail e
+        e: expr.Error => .Some(e)
+        _ => ?
     }
 }
 
-priv fn Change.lock(mut c: Change, s: store.Store, mut t: store.Txn, id: u32, how: store.Hold) fails { store.Stop } {
+fn Change.lock(mut c: Change, s: store.Store, mut t: store.Txn, id: u32, how: store.Hold) fails { store.Stop } {
     if s.lock(mut t, id, how)? { c.stale = true }
 }
 
-priv fn Change.id(mut c: Change, s: store.Store, i: u64) -> u32 fails { store.Stop, expr.Error } {
+fn Change.id(mut c: Change, s: store.Store, i: u64) -> u32 fails { store.Stop, expr.Error } {
     while c.ids.len() <= i { c.ids.push(s.new_id()? ?? fail refused("54000", "the database has no object numbers left")) }
     c.ids[i]
 }
@@ -150,24 +164,34 @@ priv fn Change.id(mut c: Change, s: store.Store, i: u64) -> u32 fails { store.St
 // ---- planning ----
 
 /// Works out what to do, in order. Nothing counts if it leaves `stale` set.
-priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, x: Session) fails { store.Stop, expr.Error } {
+priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, x: Session, counters: Counters) fails { store.Stop, expr.Error } {
     let kept = ast.notices.len()
     c.notices.truncate(kept)
     c.tasks.clear()
     c.ids.clear()
     c.emptied.clear()
+    c.to_build = .None
     c.table = .None
     match ast.stmt(c.stmt) {
         .CreateTable(create) => c.plan_table(s, mut w, mut t, v, ast, create, x)?
         .CreateSchema { name, owner, if_not_exists } => c.plan_schema(s, mut w, v, ast, name, owner, if_not_exists, x)?
-        .Drop { kind: .Table, names, if_exists, .. } => c.plan_drop(s, mut w, mut t, v, ast, names, if_exists, x)?
+        .CreateIndex { index } => c.plan_index(s, mut w, mut t, v, ast, ast.index(index), x)?
+        .Drop { kind: .Index, names, if_exists, .. } => c.plan_drop_index(s, mut w, mut t, v, ast, names, if_exists, x)?
+        .CreateSequence { name, if_not_exists, options } => c.plan_create_sequence(s, mut w, mut t, v, ast, name, if_not_exists, options, x)?
+        .AlterSequence { name, if_exists, options } => c.plan_alter_sequence(s, mut w, mut t, v, ast, name, if_exists, options, x, counters)?
+        .Drop { kind: .Table, names, if_exists, cascade } => c.plan_drop(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
+        .Drop { kind: .Sequence, names, if_exists, cascade } => c.plan_drop_sequences(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Drop { kind: .Schema, names, if_exists, cascade } => c.plan_drop_schemas(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
-        .Truncate { tables, .. } => c.plan_truncate(s, mut w, mut t, v, ast, tables, x)?
+        .Truncate { tables, restart_identity, .. } => {
+            c.plan_truncate(s, mut w, mut t, v, ast, tables, x)?
+            let emptied = c.emptied.clone()
+            if restart_identity && !c.stale { c.plan_restart(s, mut w, mut t, v, emptied)? }
+        }
         _ => fail refused("0A000", "not supported yet: this statement")
     }
 }
 
-priv fn Change.note(mut c: Change, code: str, message: str, detail: str) { c.notices.push(Notice { code: code.clone(), message: message.clone(), detail: detail.clone() }) }
+fn Change.note(mut c: Change, code: str, message: str, detail: str) { c.notices.push(Notice { code: code.clone(), message: message.clone(), detail: detail.clone() }) }
 
 /// The schema a new table goes in.
 priv fn schema_for(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, n: Name, x: Session) -> (str, Option<u32>) fails { store.Stop, expr.Error } {
@@ -204,6 +228,16 @@ priv fn Change.learn(mut c: Change, s: store.Store, mut w: store.Worker, v: stor
     }
 }
 
+/// Memory for checking expressions. If it's too little, plan again with more.
+priv fn Change.take_room(c: Change, s: store.Store) fails { expr.Error } { if !s.take_memory(c.most, .Ordinary) { fail expr.out_of_memory() } }
+
+priv fn Change.ask_for_more(mut c: Change) {
+    c.most *= 4
+    c.stale = true
+}
+
+priv fn check_size(t: Table) fails { expr.Error } { if t.weight() > MOST_DEFINED { fail refused("54000", "the definition of table \"${t.name}\" takes more than ${MOST_DEFINED >> 20} MB") } }
+
 priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, create: sql.CreateTable, x: Session) fails { store.Stop, expr.Error } {
     let n = name_of(ast, create.name, x, true)?
     let (schema, schema_id) = schema_for(mut c.reader, s, mut w, v, n, x)?
@@ -222,35 +256,63 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
             return
         }
     }
+    let who = x.clone()
+    who.env.sequences = c.reader.sequences_named(s, mut w, v, x, ast)?
     let d = loop {
-        if !s.take_memory(c.most, .Ordinary) { fail expr.out_of_memory() }
-        let got = try define(ast, create, x, schema, n.name, c.most, mut c.facts)
+        c.take_room(s)?
+        let got = try define(ast, create, who, schema, n.name, c.most, mut c.facts)
         s.give_memory(c.most)
-        if got is .Err(e) && e.code == "53200" {
-            c.most *= 4
-            c.stale = true
-            return
-        }
+        if got is .Err(e) && e.code == "53200" { return c.ask_for_more() }
         if c.facts.more_relations.is_empty() && c.facts.more_rules.is_empty() { break got? }
         c.learn(s, mut w, v, schema_id)?
     }
     let .Some(home) = schema_id else { fail damaged("a table without a schema") }
-    let Definition { options, columns, rules, notices } = move d
+    let Definition { options, columns, rules, sequences, notices } = move d
     c.notices.append_move(move notices)
     let table = Table { id: c.id(s, 0)?, stamp: c.id(s, 1)?, schema_id: home, schema, name: n.name.clone(), usual: x.env.collation.clone(), tree: store.Tree { id: c.id(s, 2)?, root: 0 }, options, columns, rules }
-    if table.weight() > MOST_DEFINED { fail refused("54000", "the definition of table \"${n.name}\" takes more than ${MOST_DEFINED >> 20} MB") }
+    check_size(table)?
     let used: u64 = 3
     c.tasks.push(.Put(table.name_row(true)))
-    let makes: Vec<Task> = [.Make { rule: .None }]
+    for made in sequences {
+        let q = made.sequence.clone()
+        q.id = c.id(s, used)?
+        q.count = c.id(s, used + 1)?
+        used += 2
+        q.schema_id = home
+        q.owner = .Some(Owner { table: table.id, column: made.column.to_u32(), is_identity: made.always.is_some() })
+        if made.always is .Some(always) { table.columns[made.column].identity = .Some(Identity { sequence: q.id, always }) }
+        else if table.columns[made.column].default is .Some(w) { table.columns[made.column].default = .Some(Box.new(Written { sequences: [q.id], ..w.view().to_owned() })) }
+        c.add_sequence(q, made.start)
+    }
+    for i in 0..table.columns.len() {
+        let .Some(w) = table.columns[i].default else { continue }
+        let known: Vec<u32> = []
+        for q in w.view().sequences {
+            if known.contains(q) { continue }
+            known.push(q)
+            // One that this statement makes is nobody else's yet.
+            for (_, there) in who.env.sequences { if there == q { c.lock(s, mut t, q, .Together)? } }
+            c.tasks.push(.Put(need_row(q, table.id, i.to_u32(), .Default)))
+        }
+    }
+    if c.stale { return }
+    for i in 0..table.columns.len() {
+        if table.columns[i].default.is_none() && table.columns[i].generated.is_none() { continue }
+        table.columns[i].default_id = c.id(s, used)?
+        used += 1
+    }
+    let makes: Vec<Task> = [.Make { which: .Rows }]
     for i in 0..table.rules.len() {
+        table.rules[i].id = c.id(s, used)?
+        used += 1
         if !(table.rules[i].kind is .PrimaryKey | .Unique) { continue }
         table.rules[i].index = c.id(s, used)?
         used += 1
-        c.tasks.push(.Put(table.index_row(table.rules[i])))
+        c.tasks.push(.Put(table.index_name_row(table.rules[i].name, table.rules[i].index)))
         if table.rules[i].kind is .Unique {
             table.rules[i].tree = .Some(store.Tree { id: c.id(s, used)?, root: 0 })
             used += 1
-            makes.push(.Make { rule: .Some(i) })
+            makes.push(.Make { which: .Rule(i) })
         }
     }
     c.tasks.append_move(move makes)
@@ -280,7 +342,7 @@ priv fn Change.plan_schema(mut c: Change, s: store.Store, mut w: store.Worker, v
 }
 
 /// What each name is, up to the first that can't be one.
-priv fn Change.find_all(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, x: Session) -> Vec<(Name, Found)> fails { store.Stop, expr.Error } {
+fn Change.find_all(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, x: Session) -> Vec<(Name, Found)> fails { store.Stop, expr.Error } {
     let out: Vec<(Name, Found)> = []
     for i in 0..names.len {
         // What's wrong with an earlier name is told first.
@@ -291,23 +353,24 @@ priv fn Change.find_all(mut c: Change, s: store.Store, mut w: store.Worker, v: s
     out
 }
 
-priv fn Change.plan_drop(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, if_exists: bool, x: Session) fails { store.Stop, expr.Error } {
+priv fn Change.plan_drop(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, if_exists: bool, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
     let all = c.find_all(s, mut w, v, ast, names, x)?
     let ids: Set<u32> = Set.new<u32>()
+    let (tables, last): (Vec<(u32, str)>, str) = ([], "")
     for (n, it) in all {
         let name = n.name.clone()
         match it.clone() {
             .Table { id, schema, .. } => {
                 c.lock(s, mut t, id, .Alone)?
-                if ids.insert(id) { c.tasks.push(.DropTable { id, schema }) }
+                if ids.insert(id) {
+                    last = c.shown(s, mut w, v, x, id, schema, name)?
+                    tables.push((id, schema))
+                }
             }
-            .Index => fail hinted(refused("42809", "\"$name\" is not a table"), "Use DROP INDEX to remove an index.")
-            .System { schema } => fail system_table(schema, name)
-            .NoSchema => {
-                let schema = n.schema.clone() ?? ""
-                if !if_exists { fail refused("3F000", "schema \"$schema\" does not exist") }
-                c.note("00000", "schema \"$schema\" does not exist, skipping", "")
-            }
+            .Index { .. } => fail hinted(refused("42809", "\"$name\" is not a table"), "Use DROP INDEX to remove an index.")
+            .Sequence { .. } => fail hinted(refused("42809", "\"$name\" is not a table"), "Use DROP SEQUENCE to remove a sequence.")
+            .System { schema, .. } => fail system_table(schema, name)
+            .NoSchema => c.missing_schema(n, if_exists)?
             .Nothing => {
                 if !if_exists { fail refused("42P01", "table \"$name\" does not exist") }
                 c.note("00000", "table \"$name\" does not exist, skipping", "")
@@ -315,12 +378,91 @@ priv fn Change.plan_drop(mut c: Change, s: store.Store, mut w: store.Worker, mut
         }
     }
     check_rest(ast, names, all.len(), x)?
+    if !c.stale { c.plan_gone(s, mut w, mut t, v, tables, [], [], if tables.len() == 1 { "table $last" } else { "" }, cascade, x)? }
 }
 
 /// Fails for the name that `find_all` stopped at, if any.
 priv fn check_rest(ast: sql.Ast, names: sql.List<sql.From>, done: u64, x: Session) fails { expr.Error } {
     if done < names.len.to_u64() { let _ = name_of(ast, ast.item(names, done.to_u32()), x, false)? }
 }
+
+priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, create: sql.CreateIndex, x: Session) fails { store.Stop, expr.Error } {
+    let n = name_of(ast, create.table, x, false)?
+    let (id, schema) = match look_up(mut c.reader, s, mut w, v, x, n)? {
+        .Table { id, schema, .. } => (id, schema.clone())
+        .Index { .. } => fail detailed(refused("42809", "cannot open relation \"${n.name}\""), "This operation is not supported for indexes.")
+        .Sequence { .. } => fail detailed(refused("42809", "cannot create index on relation \"${n.name}\""), "This operation is not supported for sequences.")
+        .System { schema, .. } => fail system_table(schema, n.name)
+        .NoSchema => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
+        .Nothing => fail refused("42P01", "relation \"${if n.schema is .Some(q) { "$q.${n.name}" } else { n.name.clone() }}\" does not exist")
+    }
+    c.lock(s, mut t, id, .Alone)?
+    if c.stale { return }
+    let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+    let d = loop {
+        c.take_room(s)?
+        let got = try define_index(ast, create, x, table, c.most, mut c.facts)
+        s.give_memory(c.most)
+        if got is .Err(e) && e.code == "53200" { return c.ask_for_more() }
+        if c.facts.more_relations.is_empty() { break got? }
+        c.learn(s, mut w, v, .Some(table.schema_id))?
+    }
+    let IndexDefinition { index, notices, is_there } = move d
+    c.notices.append_move(move notices)
+    if is_there { return }
+    index.id = c.id(s, 0)?
+    index.tree.id = c.id(s, 1)?
+    table.stamp = c.id(s, 2)?
+    let i = table.indexes.len()
+    c.tasks.push(.Put(table.index_name_row(index.name, index.id)))
+    table.indexes.push(index)
+    check_size(table)?
+    c.tasks.push(.Put(table.name_row(false)))
+    c.tasks.push(.Make { which: .Index(i) })
+    c.tasks.push(.FillIndex { index: i })
+    c.table = .Some(table)
+}
+
+priv fn Change.plan_drop_index(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, if_exists: bool, x: Session) fails { store.Stop, expr.Error } {
+    let all = c.find_all(s, mut w, v, ast, names, x)?
+    // Tables, with those of their indexes that go.
+    let drops: Vec<(u32, str, Vec<u32>)> = []
+    for (n, it) in all {
+        let name = n.name.clone()
+        match it.clone() {
+            .Index { id, table, schema } => {
+                c.lock(s, mut t, table, .Alone)?
+                let at = drops.len()
+                for i in 0..drops.len() { if drops[i].0 == table { at = i } }
+                if at == drops.len() { drops.push((table, schema, [])) }
+                if !drops[at].2.contains(id) { drops[at].2.push(id) }
+            }
+            .Table { .. } => fail not_an_index(name)
+            .Sequence { .. } => fail hinted(refused("42809", "\"$name\" is not an index"), "Use DROP SEQUENCE to remove a sequence.")
+            .System { schema, .. } => fail if schema == "pg_catalog" && !name.ends_with("_index") { not_an_index(name) } else { system_table(schema, name) }
+            .NoSchema => c.missing_schema(n, if_exists)?
+            .Nothing => {
+                if !if_exists { fail refused("42704", "index \"$name\" does not exist") }
+                c.note("00000", "index \"$name\" does not exist, skipping", "")
+            }
+        }
+    }
+    check_rest(ast, names, all.len(), x)?
+    if c.stale { return }
+    for (id, schema, indexes) in drops {
+        let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+        for r in table.rules {
+            if r.index == 0 || !indexes.contains(r.index) { continue }
+            let rule = sql.quoted(r.name)
+            let index = c.shown(s, mut w, v, x, r.index, schema, r.name)?
+            let on = c.shown(s, mut w, v, x, id, schema, table.name)?
+            fail hinted(refused("2BP01", "cannot drop index $index because constraint $rule on table $on requires it"), "You can drop constraint $rule on table $on instead.")
+        }
+        c.tasks.push(.DropIndexes { id, schema: schema.clone(), indexes: indexes.clone() })
+    }
+}
+
+priv fn not_an_index(name: str) -> expr.Error { hinted(refused("42809", "\"$name\" is not an index"), "Use DROP TABLE to remove a table.") }
 
 priv fn system_table(schema: str, name: str) -> expr.Error {
     if schema == "pg_catalog" { refused("42501", "permission denied: \"$name\" is a system catalog") } else { unsupported("tables in $schema", 0) }
@@ -340,8 +482,8 @@ priv fn Change.plan_truncate(mut c: Change, s: store.Store, mut w: store.Worker,
                     c.emptied.push(id)
                 }
             }
-            .Index => fail refused("42809", "\"$name\" is not a table")
-            .System { schema } => fail system_table(schema, name)
+            .Index { .. } | .Sequence { .. } => fail refused("42809", "\"$name\" is not a table")
+            .System { schema, .. } => fail system_table(schema, name)
             .NoSchema => fail refused("3F000", "schema \"${schema ?? ""}\" does not exist")
             .Nothing => {
                 let shown = if schema is .Some(q) { "$q.$name" } else { name }
@@ -351,9 +493,6 @@ priv fn Change.plan_truncate(mut c: Change, s: store.Store, mut w: store.Worker,
     }
     check_rest(ast, names, all.len(), x)?
 }
-
-/// How many objects a message lists.
-priv const MOST_LISTED: u64 = 100
 
 priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, if_exists: bool, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
     let schemas: Vec<(u32, str)> = []
@@ -376,53 +515,39 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
         if ids.insert(id) { schemas.push((id, name)) }
     }
     if c.stale { return }
-    let tables: Vec<Vec<(u32, str)>> = []
+    let own: Vec<Vec<(u32, str, bool)>> = []
     for (id, _) in schemas {
-        let own = c.reader.tables(s, mut w, v, id)?
-        for (table, _) in own { c.lock(s, mut t, table, .Alone)? }
-        tables.push(own)
+        let list: Vec<(u32, str, bool)> = []
+        for (table, name) in c.reader.tables(s, mut w, v, id)? { list.push((table, name.clone(), true)) }
+        for (sequence, name) in c.reader.sequences(s, mut w, v, id)? { list.push((sequence, name.clone(), false)) }
+        for (object, _, _) in list { c.lock(s, mut t, object, .Alone)? }
+        own.push(list)
     }
     if c.stale { return }
 
-    // Postgres takes the schemas from last to first, and each one's tables in the order they were made.
-    let total: u64 = 0
-    let list: Vec<(u32, str, str)> = []
+    // Postgres takes the schemas from last to first, and what's in each in the order it was made.
+    let listed: Vec<Listed> = []
+    let tables: Vec<(u32, str)> = []
+    let sequences: Vec<u32> = []
     for back in 0..schemas.len() {
         let i = schemas.len() - 1 - back
-        let own = tables[i].clone()
-        own.sort_by { a, b => a.0.cmp(b.0) }
-        total += own.len()
-        for (id, name) in own { list.push((id, schemas[i].1.clone(), name.clone())) }
-    }
-    let listed = std.num.min(total, MOST_LISTED)
-    let shown: Vec<str> = []
-    while shown.len() < listed {
-        let (id, schema, name) = list[shown.len()].clone()
-        let seen = look_up(mut c.reader, s, mut w, v, x, Name { schema: .None, name: name.clone(), at: 0 })?
-        let plain = seen is .Table { id: other, .. } && other == id
-        shown.push(if plain { sql.quoted(name) } else { "${sql.quoted(schema)}.${sql.quoted(name)}" })
-    }
-    if total > 0 && !cascade {
-        let detail: str = ""
-        for i in 0..listed {
-            if i > 0 { detail.push("\n") }
-            detail.push("table ${shown[i]} depends on schema ${list[i].1}")
+        let schema = schemas[i].1.clone()
+        let list = own[i].clone()
+        list.sort_by { a, b => a.0.cmp(b.0) }
+        for (id, name, is_table) in list {
+            if is_table { tables.push((id, schema.clone())) } else {
+                sequences.push(id)
+                // One that belongs to a table goes with that.
+                if c.sequence(s, mut w, v, id)?.owner.is_some() { continue }
+            }
+            // Only this many are shown.
+            let shown = if listed.len() < MOST_LISTED { c.shown(s, mut w, v, x, id, schema, name)? } else { "" }
+            listed.push(Listed { what: "${if is_table { "table" } else { "sequence" }} $shown", on: "schema $schema" })
         }
-        detail.push(more_of(total - listed))
-        let message = if asked == 1 { "cannot drop schema ${schemas[0].1} because other objects depend on it" } else { "cannot drop desired object(s) because other objects depend on them" }
-        fail hinted(detailed(refused("2BP01", message), detail), "Use DROP ... CASCADE to drop the dependent objects too.")
     }
-    if total == 1 { c.note("00000", "drop cascades to table ${shown[0]}", "") }
-    if total > 1 {
-        let detail: str = ""
-        for i in 0..listed {
-            if i > 0 { detail.push("\n") }
-            detail.push("drop cascades to table ${shown[i]}")
-        }
-        detail.push(more_of(total - listed))
-        c.note("00000", "drop cascades to $total other objects", detail)
-    }
-    for (id, schema, _) in list { c.tasks.push(.DropTable { id, schema: schema.clone() }) }
+    let subject = if asked == 1 { "schema ${schemas[0].1}" } else { "" }
+    c.plan_gone(s, mut w, mut t, v, tables, sequences, listed, subject, cascade, x)?
+    if c.stale { return }
     for (_, name) in schemas { c.tasks.push(.Cut { key: schema_key(name) }) }
 }
 
@@ -445,12 +570,10 @@ priv fn push_written(mut out: Vec<types.Value>, w: Option<Written>) {
         out.push(.Int8(x.now))
         out.push(text(x.zone))
         out.push(.Int2(match x.order { .Mdy => 0, .Dmy => 1, .Ymd => 2 }))
-    } else { for _ in 0..4 { out.push(.Null) } }
-}
-
-/// `language` is what the default collation goes by, or "" if that's bytes.
-priv fn format_row(made_by: str, language: str) -> Put {
-    Put { key: format_key(), part: .Format, values: [.Int4(FORMAT), text(made_by), text(language), .Int4(types.LANGUAGES)], is_new: true }
+        let ids: Vec<str> = []
+        for id in x.sequences { ids.push("$id") }
+        out.push(if ids.is_empty() { .Null } else { .Text(std.text.join(ids, ",")) })
+    } else { for _ in 0..5 { out.push(.Null) } }
 }
 
 priv fn schema_row(name: str, id: u32) -> Put { Put { key: schema_key(name), part: .Schema, values: [number(id)], is_new: true } }
@@ -459,36 +582,43 @@ pub fn Table.name_row(t: Table, is_new: bool) -> Put {
     Put { key: relation_key(t.schema_id, t.name), part: .Relation, values: [number(t.id), .Bool(false), number(t.id), number(t.stamp)], is_new }
 }
 
-pub fn Table.index_row(t: Table, r: Rule) -> Put {
-    Put { key: relation_key(t.schema_id, r.name), part: .Relation, values: [number(r.index), .Bool(true), number(t.id), .Null], is_new: true }
+pub fn Table.index_name_row(t: Table, name: str, id: u32) -> Put {
+    Put { key: relation_key(t.schema_id, name), part: .Relation, values: [number(id), .Bool(true), number(t.id), .Null], is_new: true }
 }
+
+priv fn Table.home_row(t: Table, id: u32) -> Put { Put { key: home_key(id), part: .Home, values: [number(t.id)], is_new: true } }
 
 pub fn Table.own_row(t: Table, is_new: bool) -> Put {
     Put { key: table_key(t.id), part: .Table, values: [number(t.schema_id), text(t.name), number(t.stamp), number(t.tree.id), root_of(t.tree), text(t.options)], is_new }
 }
 
-pub fn Table.column_row(t: Table, i: u64) -> Put {
+pub fn Table.column_row(t: Table, i: u64, is_new: bool) -> Put {
     let c = t.columns[i]
     let values: Vec<types.Value> = [text(c.name), number(c.of.oid()), .Int4(c.typmod), .Bool(c.not_null), text(if c.collation.is_default() { "" } else { c.collation.kept() })]
-    push_written(mut values, c.default)
-    Put { key: column_key(t.id, i), part: .Column, values, is_new: true }
+    let own = if c.generated.is_some() { c.generated } else { c.default }
+    push_written(mut values, if own is .Some(w) { .Some(w.view().to_owned()) } else { .None })
+    if c.identity is .Some(x) {
+        values.push(.Int2(if x.always { 1 } else { 2 }))
+        values.push(number(x.sequence))
+    } else {
+        values.push(if c.generated.is_some() { .Int2(3) } else { .Null })
+        values.push(.Null)
+    }
+    values.push(if c.default_id == 0 { .Null } else { number(c.default_id) })
+    Put { key: column_key(t.id, i), part: .Column, values, is_new }
 }
 
 pub fn Table.rule_row(t: Table, i: u64, is_new: bool) -> Put {
     let r = t.rules[i]
-    let columns: str = ""
-    for c in r.columns {
-        if !columns.is_empty() { columns.push(",") }
-        columns.push("$c")
-    }
     let kind: i16 = match r.kind { .NotNull => 0, .Check => 1, .PrimaryKey => 2, .Unique => 3 }
-    let values: Vec<types.Value> = [text(r.name), .Int2(kind), text(columns), .Bool(r.nulls_distinct), number(r.index)]
+    let values: Vec<types.Value> = [text(r.name), .Int2(kind), text(places_text(r.columns)), .Bool(r.nulls_distinct), number(r.index)]
     if r.tree is .Some(tree) {
         values.push(number(tree.id))
         values.push(root_of(tree))
     } else { for _ in 0..2 { values.push(.Null) } }
     values.push(text(r.options))
     push_written(mut values, r.condition)
+    values.push(number(r.id))
     Put { key: rule_key(t.id, i), part: .Rule, values, is_new }
 }
 
@@ -525,13 +655,12 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
     match task {
         .Put(p) => return .Some(c.put(s, mut w, mut t, p)? ?? return .None)
         .Cut { key } => if !(s.write(mut w, mut t, TREE, key, .Delete, .None)? is .Done) { return .None }
+        .Clear { key } => { let _ = s.write(mut w, mut t, TREE, key, .Delete, .None)? }
         .DropTree { tree } => s.drop_tree(mut w, mut t, tree)?
-        .Make { rule } => {
+        .Make { which } => {
             let .Some(table) = c.table.clone() else { return .None }
-            if rule is .Some(i) {
-                let id = if table.rules[i].tree is .Some(x) { x.id } else { return .None }
-                table.rules[i].tree = .Some(s.make_tree(mut w, mut t, id)?)
-            } else { table.tree = s.make_tree(mut w, mut t, table.tree.id)? }
+            let id = match which { .Rows => table.tree.id, .Rule(i) => if table.rules[i].tree is .Some(x) { x.id } else { return .None }, .Index(i) => table.indexes[i].tree.id }
+            table.put_tree(which, s.make_tree(mut w, mut t, id)?)
             c.table = .Some(table)
         }
         .Fill => {
@@ -539,9 +668,32 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             for i in 0..table.rules.len() {
                 c.tasks.push(.Put(Put { key: rule_name_key(table.schema_id, table.rules[i].name, table.id), part: .RuleName, values: [], is_new: true }))
                 c.tasks.push(.Put(table.rule_row(i, true)))
+                c.tasks.push(.Put(table.home_row(table.rules[i].id)))
+                if table.rules[i].index != 0 { c.tasks.push(.Put(table.home_row(table.rules[i].index))) }
             }
-            for i in 0..table.columns.len() { c.tasks.push(.Put(table.column_row(i))) }
+            for i in 0..table.columns.len() { c.tasks.push(.Put(table.column_row(i, true))) }
             c.tasks.push(.Put(table.own_row(true)))
+        }
+        .FillIndex { index } => {
+            let .Some(table) = std.mem.take(mut c.table) else { return .None }
+            for k in 0..table.indexes[index].keys.len() { c.tasks.push(.Put(table.index_key_row(index, k))) }
+            c.tasks.push(.Put(table.own_index_row(index, true)))
+            c.tasks.push(.Put(table.home_row(table.indexes[index].id)))
+            c.tasks.push(.Put(table.own_row(false)))
+            c.to_build = .Some((table, index))
+        }
+        .DropIndexes { id, schema, indexes } => {
+            let table = c.load(s, mut w, v, id, schema)? ?? return .None
+            let taken: u64 = 0
+            table.stamp = c.next_id(s, mut taken)? ?? return .None
+            c.ids.clear()
+            for gone in indexes {
+                let i = table.index(gone) ?? return .None
+                c.drop_index_rows(table, i)
+                c.tasks.push(.DropTree { tree: table.indexes[i].tree })
+            }
+            c.tasks.push(.Put(table.own_row(false)))
+            c.tasks.push(.Put(table.name_row(false)))
         }
         .Empty { id, schema } => {
             let table = c.load(s, mut w, v, id, schema)? ?? return .None
@@ -553,9 +705,13 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             for i in 0..table.rules.len() {
                 if table.rules[i].tree.is_none() { continue }
                 table.rules[i].tree = .Some(store.Tree { id: c.next_id(s, mut taken)? ?? return .None, root: 0 })
-                after.push(.Make { rule: .Some(i) })
+                after.push(.Make { which: .Rule(i) })
             }
-            after.push(.Make { rule: .None })
+            for i in 0..table.indexes.len() {
+                table.indexes[i].tree = store.Tree { id: c.next_id(s, mut taken)? ?? return .None, root: 0 }
+                after.push(.Make { which: .Index(i) })
+            }
+            after.push(.Make { which: .Rows })
             c.ids.clear()
             c.table = .Some(table)
             c.tasks.append_move(move after)
@@ -564,11 +720,30 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             let .Some(table) = std.mem.take(mut c.table) else { return .None }
             for tree in old { c.tasks.push(.DropTree { tree }) }
             for i in 0..table.rules.len() { if table.rules[i].tree.is_some() { c.tasks.push(.Put(table.rule_row(i, false))) } }
+            for i in 0..table.indexes.len() { c.tasks.push(.Put(table.own_index_row(i, false))) }
             c.tasks.push(.Put(table.own_row(false)))
             c.tasks.push(.Put(table.name_row(false)))
         }
+        .Undefault { id, schema, columns } => {
+            let table = c.load(s, mut w, v, id, schema)? ?? return .None
+            let taken: u64 = 0
+            table.stamp = c.next_id(s, mut taken)? ?? return .None
+            c.ids.clear()
+            c.tasks.push(.Put(table.name_row(false)))
+            c.tasks.push(.Put(table.own_row(false)))
+            for i in columns {
+                let .Some(w) = table.columns[i].default else { return .None }
+                for q in w.view().sequences { c.tasks.push(.Clear { key: need_key(q, id, i) }) }
+                table.columns[i].default = .None
+                table.columns[i].default_id = 0
+                c.tasks.push(.Put(table.column_row(i.to_u64(), false)))
+            }
+        }
         .DropTable { id, schema } => {
             let table = c.load(s, mut w, v, id, schema)? ?? return .None
+            for i in 0..table.columns.len() {
+                if table.columns[i].default is .Some(w) { for q in w.view().sequences { c.tasks.push(.Clear { key: need_key(q, id, i.to_u32()) }) } }
+            }
             for tree in table.trees() { c.tasks.push(.DropTree { tree }) }
             c.tasks.push(.Cut { key: table_key(id) })
             for i in 0..table.columns.len() { c.tasks.push(.Cut { key: column_key(id, i) }) }
@@ -576,18 +751,38 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
                 let r = table.rules[i]
                 c.tasks.push(.Cut { key: rule_key(id, i) })
                 c.tasks.push(.Cut { key: rule_name_key(table.schema_id, r.name, id) })
-                if r.index != 0 { c.tasks.push(.Cut { key: relation_key(table.schema_id, r.name) }) }
+                c.tasks.push(.Cut { key: home_key(r.id) })
+                if r.index != 0 {
+                    c.tasks.push(.Cut { key: relation_key(table.schema_id, r.name) })
+                    c.tasks.push(.Cut { key: home_key(r.index) })
+                }
             }
+            for i in 0..table.indexes.len() { c.drop_index_rows(table, i) }
             c.tasks.push(.Cut { key: relation_key(table.schema_id, table.name) })
         }
     }
     .Some(true)
 }
 
+priv fn Change.drop_index_rows(mut c: Change, table: Table, i: u64) {
+    for key in table.index_rows(i) { c.tasks.push(.Cut { key: key.clone() }) }
+    c.tasks.push(.Cut { key: home_key(table.indexes[i].id) })
+    c.tasks.push(.Cut { key: relation_key(table.schema_id, table.indexes[i].name) })
+}
+
+priv fn Table.put_tree(mut t: Table, which: Which, tree: store.Tree) {
+    match which {
+        .Rows => t.tree = tree
+        .Rule(i) => t.rules[i].tree = .Some(tree)
+        .Index(i) => t.indexes[i].tree = tree
+    }
+}
+
 /// Every tree a table has.
 pub fn Table.trees(t: Table) -> Vec<store.Tree> {
     let out: Vec<store.Tree> = [t.tree]
     for r in t.rules { if r.tree is .Some(x) { out.push(x) } }
+    for ix in t.indexes { out.push(ix.tree) }
     out
 }
 

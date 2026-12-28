@@ -1,4 +1,4 @@
-/// Writes a table's definition as the statement that makes it.
+/// Writes the definitions of tables and sequences as the statements that make them.
 namespace catalog
 
 /// What to run to get the same table again, in a session with time zone UTC and date style "ISO, MDY".
@@ -14,17 +14,41 @@ priv fn Table.neutral(t: Table, now: i64) -> types.Env { types.Env { order: .Mdy
 /// Whether the constraint's name is one that nobody gave, and that it would get again.
 pub fn Table.is_made_name(t: Table, r: Rule) -> bool { r.kind is .NotNull && r.columns.len() == 1 && r.name == made_name(t.name, t.columns[r.columns[0]].name, "not_null") }
 
+pub fn FoundSequence.name(c: FoundSequence) -> str { "${sql.quoted(c.schema)}.${sql.quoted(c.sequence.name)}" }
+
+pub fn FoundSequence.script(c: FoundSequence) -> str { "create sequence ${c.name()} as ${c.sequence.of.name()} ${c.sequence.options()};\n" }
+
+/// Makes a new one go on where this one is, or "" if that's where it starts.
+pub fn FoundSequence.script_of_position(c: FoundSequence) -> str {
+    if !c.at.is_called && c.at.last == c.sequence.start { return "" }
+    "select setval(${sql.quoted_text(c.name())}, ${c.at.last}, ${c.at.is_called});\n"
+}
+
+priv fn Sequence.options(q: Sequence) -> str {
+    "increment by ${q.step} minvalue ${q.least} maxvalue ${q.most} start with ${q.start} cache ${q.cache}${if q.cycles { " cycle" } else { "" }}"
+}
+
 /// `shared` are names that several constraints of the schema have. One that's made up could come out differently then,
 /// so they're all written.
-pub fn Table.script(t: Table, shared: std.BTreeSet<str>) -> Script fails { expr.Error } {
-    let w = Writing { warnings: [], home: .None, lines: [] }
+pub fn Table.script(t: Table, shared: std.BTreeSet<str>, sequences: std.BTreeMap<u32, FoundSequence>) -> Script fails { expr.Error } {
+    let w = Writing { warnings: [], home: .None, lines: [], names: names_in(sequences) }
     for i in 0..t.columns.len() {
         let c = t.columns[i]
         let line = "${sql.quoted(c.name)} ${c.of.full_name(c.typmod)}"
-        if !c.collation.is_default() { line.push(" collate ${if c.collation.schema == "pg_catalog" { "" } else { "${sql.quoted(c.collation.schema)}." }}${sql.quoted(c.collation.name)}") }
-        if c.default is .Some(x) {
+        if !c.collation.is_default() { line.push(collated(c.collation)) }
+        if c.default is .Some(boxed) {
+            let x = boxed.view()
             let source: Source = .Default(i)
             line.push(" default ${w.expression(t, x, source, "default of column \"${c.name}\"")?}")
+        }
+        if c.generated is .Some(boxed) {
+            let x = boxed.view()
+            let source: Source = .Generated(i)
+            line.push(" generated always as ${w.expression(t, x, source, "expression of column \"${c.name}\"")?} stored")
+        }
+        if c.identity is .Some(x) {
+            let .Some(own) = sequences.get_cloned(x.sequence) else { fail damaged("sequence ${x.sequence} is missing") }
+            line.push(" generated ${if x.always { "always" } else { "by default" }} as identity (sequence name ${own.name()} ${own.sequence.options()})")
         }
         for r in t.rules {
             if !(r.kind is .NotNull) || r.columns.len() != 1 || r.columns[0].to_u64() != i { continue }
@@ -48,12 +72,49 @@ pub fn Table.script(t: Table, shared: std.BTreeSet<str>) -> Script fails { expr.
     }
     let body = if w.lines.is_empty() { "()" } else { "(\n    ${std.text.join(w.lines, ",\n    ")}\n)" }
     let make = "create table ${sql.quoted(t.schema)}.${sql.quoted(t.name)} $body${if t.options.is_empty() { "" } else { " with (${t.options})" }};\n"
-    let .Some(home) = w.home else { return Script { sql: make, warnings: w.warnings } }
-    let order = match home.order { .Mdy => "MDY", .Dmy => "DMY", .Ymd => "YMD" }
-    Script { sql: "set timezone = ${sql.quoted_text(home.zone)};\nset datestyle = 'ISO, $order';\n${make}set timezone = 'UTC';\nset datestyle = 'ISO, MDY';\n", warnings: w.warnings }
+    Script { sql: w.at_home(make), warnings: w.warnings }
 }
 
-priv fn Table.names_of(t: Table, columns: [u32]) -> str {
+/// What makes the table's indexes again, in the order they were made. Constraints have theirs without it.
+pub fn Table.index_script(t: Table) -> Script fails { expr.Error } {
+    let out = Script { sql: "", warnings: [] }
+    for i in 0..t.indexes.len() {
+        let ix = t.indexes[i]
+        let w = Writing { warnings: [], home: .None, lines: [], names: std.BTreeMap.new<u32, str>() }
+        let what = "index \"${ix.name}\""
+        for k in 0..ix.keys.len() {
+            let key = ix.keys[k]
+            let (line, usual) = match key.of {
+                .Column(c) => (sql.quoted(t.columns[c].name), t.columns[c].collation.clone())
+                .Expr(x) => ("(${w.expression(t, x, .Key, what)?})", t.key_work(x)?.collation)
+            }
+            if key.collation != usual { line.push(collated(key.collation)) }
+            if !key.class.is_empty() { line.push(" ${sql.quoted(key.class)}") }
+            if key.order.descending { line.push(" desc") }
+            if key.order.nulls_first != key.order.descending { line.push(if key.order.nulls_first { " nulls first" } else { " nulls last" }) }
+            w.lines.push(line)
+        }
+        let make = "create ${if ix.is_unique { "unique " } else { "" }}index ${sql.quoted(ix.name)} on ${sql.quoted(t.schema)}.${sql.quoted(t.name)} (${std.text.join(w.lines, ", ")})"
+        if ix.include.len() > 0 { make.push(" include (${t.names_of(ix.include)})") }
+        if !ix.nulls_distinct { make.push(" nulls not distinct") }
+        if !ix.options.is_empty() { make.push(" with (${ix.options})") }
+        if ix.condition is .Some(x) { make.push(" where ${w.expression(t, x, .Where, what)?}") }
+        out.sql.push(w.at_home("$make;\n"))
+        for x in w.warnings { out.warnings.push(x.clone()) }
+    }
+    out
+}
+
+/// The statement in the session that its words need.
+priv fn Writing.at_home(w: Writing, make: str) -> str {
+    let .Some(home) = w.home else { return make.clone() }
+    let order = match home.order { .Mdy => "MDY", .Dmy => "DMY", .Ymd => "YMD" }
+    "set timezone = ${sql.quoted_text(home.zone)};\nset datestyle = 'ISO, $order';\n${make}set timezone = 'UTC';\nset datestyle = 'ISO, MDY';\n"
+}
+
+priv fn collated(c: types.Collation) -> str { " collate ${if c.schema == "pg_catalog" { "" } else { "${sql.quoted(c.schema)}." }}${sql.quoted(c.name)}" }
+
+fn Table.names_of(t: Table, columns: [u32]) -> str {
     let out: Vec<str> = []
     for p in columns { out.push(sql.quoted(t.columns[p].name)) }
     std.text.join(out, ", ")
@@ -62,7 +123,11 @@ priv fn Table.names_of(t: Table, columns: [u32]) -> str {
 @derive(Copy)
 priv enum Source {
     Default(u64)
+    Generated(u64)
     Check(u64)
+    /// A key of an index, and which rows one has.
+    Key
+    Where
 }
 
 priv struct Writing {
@@ -70,41 +135,83 @@ priv struct Writing {
     /// The session that the table was made in, if its words need that one. All of a table's come from one statement.
     home: Option<Written>
     lines: Vec<str>
+    /// The sequences' own, with their schemas.
+    names: std.BTreeMap<u32, str>
 }
 
 /// The words as they are, if they mean the same in any session at any time. If not, the value they had, or the settings
 /// they need.
 priv fn Writing.expression(mut w: Writing, t: Table, x: Written, source: Source, what: str) -> str fails { expr.Error } {
     let own = x.env(t.usual)?
-    let .Some(meant) = t.program(x, own, source)? else { return x.closed() }
+    let meant = t.program(x, own, source)?
     let later = x.env(t.usual)?
     // Far enough for another hour, day, month and year.
     later.now = x.now + 400 * 86_400_000_000 + 3_723_000_001
     let depends_on_time = !t.means(x, later, source, meant)
     let depends_on_session = !t.means(x, t.neutral(x.now), source, meant)
-    if !depends_on_time && !depends_on_session { return x.closed() }
+    if !depends_on_time && !depends_on_session { return x.closed(w.names)? }
     if meant.constant() is .Some(v) && meant.of is .Some(of) {
         if v.is_null() { return "null" }
         return "${sql.quoted_text(v.to_text(t.neutral(x.now)))}::${of.full_name(meant.typmod)}"
     }
     if depends_on_session { w.home = .Some(x.clone()) }
     if depends_on_time { w.warnings.push("the $what of table \"${t.schema}\".\"${t.name}\" depends on when the table is made: ${x.text}") }
-    x.closed()
+    x.closed(w.names)?
 }
 
-priv fn Table.program(t: Table, x: Written, env: types.Env, source: Source) -> Option<expr.Program> fails { expr.Error } {
+priv fn Table.program(t: Table, x: Written, env: types.Env, source: Source) -> expr.Program fails { expr.Error } {
     match source {
-        .Default(i) => t.columns[i].default_in(x, env)?
-        .Check(_) => .Some(t.check_in(x, env)?)
+        .Default(i) => t.columns[i].default_in(x, env, false)?.program()?
+        .Generated(i) => t.generated_in(i, x, env, false)?.program()?
+        .Check(_) => t.check_in(x, env, false)?.program()?
+        .Key => t.key_in(x, env)?.program
+        .Where => t.condition_in(x, env)?.program
     }
 }
 
 priv fn Table.means(t: Table, x: Written, env: types.Env, source: Source, meant: expr.Program) -> bool {
     match try t.program(x, env, source) {
-        .Ok(.Some(p)) => p.is_same(meant)
+        .Ok(p) => p.is_same(meant)
         _ => false
     }
 }
 
-/// So that a comment at its end doesn't swallow what follows.
-priv fn Written.closed(x: Written) -> str { if x.text.contains("--") { "${x.text}\n" } else { x.text.clone() } }
+/// So that a comment at its end doesn't swallow what follows, and with the schemas of the sequences it names.
+priv fn Written.closed(x: Written, names: std.BTreeMap<u32, str>) -> str fails { expr.Error } {
+    let text = x.with_schemas(names)?
+    if text.contains("--") { "$text\n" } else { text }
+}
+
+priv fn Written.with_schemas(x: Written, names: std.BTreeMap<u32, str>) -> str fails { expr.Error } {
+    if x.sequences.is_empty() { return x.text.clone() }
+    let query = "$SELECT${x.text}"
+    let ast = x.parse()?
+    let known = x.named_sequences(ast)?
+    let wanted = std.BTreeMap.new<u32, str>()
+    for (name, at) in ast.places_of_sequences() {
+        for (other, id) in known {
+            if other != name { continue }
+            let .Some(whole) = names.get_cloned(id) else { fail damaged("sequence $id is missing") }
+            wanted.insert(at, sql.quoted_text(whole))
+        }
+    }
+    let (out, done): (str, u64) = ("", 0)
+    let lexer = sql.Lexer.new(query) catch { sql.Error { message, .. } => fail damaged("an expression can't be read: $message") }
+    loop {
+        let t = lexer.read()
+        if t.tok is .Eof { break }
+        if wanted.get_cloned(t.from) is .Some(name) {
+            out.push(query[done..t.from.to_u64()])
+            out.push(name)
+            done = t.to.to_u64()
+        }
+    }
+    out.push(query[done..])
+    out[SELECT.len()..].clone()
+}
+
+priv fn names_in(sequences: std.BTreeMap<u32, FoundSequence>) -> std.BTreeMap<u32, str> {
+    let out = std.BTreeMap.new<u32, str>()
+    for (id, c) in sequences.entries_cloned() { out.insert(id, c.name()) }
+    out
+}

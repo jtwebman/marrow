@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ "${1:-}" = conformance ]; then
-  command -v blood >/dev/null || export PATH="$PATH:$(cygpath "$LOCALAPPDATA")/Programs/Blood/bin"
+  blood=$(scripts/blood.sh); export PATH="$blood:$PATH"
   exe=build/collate_diff; [ "${OS:-}" = Windows_NT ] && exe=build/collate_diff.exe
   mkdir -p build
   blood build collate_diff.main -o "$exe"

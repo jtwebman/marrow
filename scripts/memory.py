@@ -1,10 +1,12 @@
 """Asks for values that are far too big: memory.py PORT SEED SECONDS MEMORY_MB. The server must be process 1."""
 import collections, random, sys, threading, time
-import psycopg
+import psycopg, psycopg.types.json
 
 port, seed, seconds, memory = map(int, sys.argv[1:])
 where = f"host=127.0.0.1 port={port} user=postgres"
 MB = 1 << 20
+# Python can't read numbers as long as some of these.
+psycopg.types.json.set_json_loads(len)
 FINE = {None, "53200", "54000", "57014"}
 seen, wrong, quick, lock = collections.Counter(), [], [0, 0.0, 0], threading.Lock()
 slowest = collections.Counter()
@@ -89,6 +91,7 @@ def heavy(k):
         except psycopg.Error as e:
             code = e.sqlstate or f"none: {str(e)[:100]}"
         except MemoryError: code = "57014"
+        except Exception as e: code = f"none: {type(e).__name__} {str(e)[:100]}"
         with lock:
             seen[name, code] += 1
             slowest[name] = max(slowest[name], time.time() - began)

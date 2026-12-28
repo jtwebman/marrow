@@ -69,6 +69,45 @@ test "a script is one transaction, unless it says otherwise" {
     }
 }
 
+test "a key as long as one can be is read, sorted and handed on" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        std.test.assert_eq("table", asked(mut c, "create table t (a text primary key, b int)"), "CREATE TABLE")
+        std.test.assert_eq("index", asked(mut c, "create index on t (b) where b > 1"), "CREATE INDEX")
+        std.test.assert_eq("rows", asked(mut c, "insert into t values (repeat('x', 500), 1), (repeat('y', 900), 2), (repeat('z', 512), 3)"), "INSERT 0 3")
+        let (x, y, z) = (std.text.repeat("x", 500), std.text.repeat("y", 900), std.text.repeat("z", 512))
+        for (query, want) in [
+            ("select a from t", "$x/$y/$z"), ("select a, b from t order by a desc", "$z|3/$y|2/$x|1"), ("select a from t where b > 1 order by b desc", "$z/$y"), ("select u.a from t join t u on u.a = t.a where t.b = 2", y.clone()), ("select a, count(*) from t where b = 3 group by a", "$z|1")
+            ("update t set a = a || '!' where b = 2 returning old.a, new.a", "$y|$y!"), ("delete from t where b = 3 returning a", z.clone())
+        ] { std.test.assert_eq(query, asked(mut c, query), want) }
+    }
+}
+
+/// Three bytes in a key can stand for millions of spaces.
+test "a key that's long only when it's read is paid for like any big value" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        for (mb, asks) in [(400u64, true), (14, false)] {
+            let db = open("app.db", Options { memory_mb: mb, ..FEW })?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            if asks {
+                std.test.assert_eq("table", asked(mut c, "create table t (a bpchar primary key, b int)"), "CREATE TABLE")
+                std.test.assert_eq("row", asked(mut c, "insert into t values ('b'::char(9000000), 1)"), "INSERT 0 1")
+            }
+            let rest = asked(mut c, "select b from t")
+            std.test.assert_eq("the rest of the row with $mb MB: $rest", rest, "1")
+            let key = asked(mut c, "select a from t")
+            std.test.assert_eq("the key with $mb MB", if key.len() == 9_000_000 { "all of it" } else { key }, if asks { "all of it" } else { "53200" })
+            std.test.assert_eq("in an expression", asked(mut c, "select a || '!' = 'b!' from t"), if asks { "t" } else { "53200" })
+            std.test.assert_eq("goes on", asked(mut c, "select 1"), "1")
+        }
+    }
+}
+
 test "files that can't be used are refused" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
         let gone = try open("app.db", Options { create: false, ..FEW })
@@ -213,6 +252,56 @@ test "a plan that's kept doesn't keep the time" {
     }
 }
 
+test "a session can be asked who and where it is, and what's set, also when the query comes again" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let who = asked(mut c, "show session_authorization")
+        std.test.assert_eq("who", asked(mut c, "select current_user = '$who', user = session_user, current_role = current_user, current_database() = current_catalog"), "t|t|t|t")
+        std.test.assert_eq("version", asked(mut c, "select version()"), "PostgreSQL ${asked(mut c, "show server_version")}")
+        std.test.assert_eq("number", asked(mut c, "select current_setting('server_version_num')::integer / 10000"), "19")
+        let schema = "select current_schema, current_schema(), current_schemas(false), current_schemas(true)"
+        std.test.assert_eq("public", asked(mut c, schema), "public|public|{public}|{pg_catalog,public}")
+        std.test.assert_eq("path", asked(mut c, "set search_path to nowhere, own, public, own"), "SET")
+        std.test.assert_eq("not there yet", asked(mut c, schema), "public|public|{public}|{pg_catalog,public}")
+        std.test.assert_eq("schema", asked(mut c, "create schema own"), "CREATE SCHEMA")
+        std.test.assert_eq("there now", asked(mut c, schema), "own|own|{own,public}|{pg_catalog,own,public}")
+        std.test.assert_eq("path", asked(mut c, "set search_path to nowhere"), "SET")
+        std.test.assert_eq("none", asked(mut c, schema), "-|-|{}|{pg_catalog}")
+        std.test.assert_eq("path", asked(mut c, "set search_path to public, pg_catalog"), "SET")
+        std.test.assert_eq("pg_catalog in its place", asked(mut c, schema), "public|public|{public,pg_catalog}|{public,pg_catalog}")
+
+        let zone = "select current_setting('TIMEZONE'), current_setting('timezone', true)"
+        for name in ["UTC", "Europe/Paris"] {
+            std.test.assert_eq("zone", asked(mut c, "set timezone to '$name'"), "SET")
+            std.test.assert_eq("zone $name", asked(mut c, zone), "$name|$name")
+        }
+        let level = "select current_setting('transaction_isolation')"
+        std.test.assert_eq("level", asked(mut c, level), "read committed")
+        std.test.assert_eq("begin", asked(mut c, "begin isolation level repeatable read"), "BEGIN")
+        std.test.assert_eq("its level", asked(mut c, level), "repeatable read")
+        std.test.assert_eq("commit", asked(mut c, "commit"), "COMMIT")
+
+        std.test.assert_eq("no such", asked(mut c, "select current_setting('nope')"), "42704")
+        std.test.assert_eq("nor so", asked(mut c, "select current_setting('nope', false)"), "42704")
+        std.test.assert_eq("may miss", asked(mut c, "select current_setting('nope', true), current_setting('app.tenant', true) is null"), "-|t")
+        std.test.assert_eq("own", asked(mut c, "set app.tenant to 'seven'"), "SET")
+        std.test.assert_eq("own", asked(mut c, "select current_setting('app.tenant', true)"), "seven")
+        std.test.assert_eq("null", asked(mut c, "select current_setting(null)"), "-")
+
+        std.test.assert_eq("table", asked(mut c, "create table public.t (a text, b text)"), "CREATE TABLE")
+        std.test.assert_eq("insert", asked(mut c, "insert into t values (current_schema(), current_setting('app.tenant')), ('x', 'y')"), "INSERT 0 2")
+        std.test.assert_eq("where", asked(mut c, "select b from t where a = current_schema"), "seven")
+
+        // What isn't known before the query runs is refused, and so is what would be kept with a table.
+        std.test.assert_eq("a column", asked(mut c, "select current_setting(b) from t"), "0A000")
+        std.test.assert_eq("a default", asked(mut c, "create table u (a text default current_user)"), "0A000")
+        std.test.assert_eq("a check", asked(mut c, "create table u (a text check (a = current_user))"), "0A000")
+    }
+}
+
 test "a query that comes again sees its table change" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
         let db = open("app.db", FEW)?
@@ -223,7 +312,7 @@ test "a query that comes again sees its table change" {
         for q in ["create table t (a int primary key)", "insert into t values (1), (2)"] { let _ = c.query(q, [])? }
         let find = "select * from t where a = $1"
         for n in 1i32..=4 { std.test.assert_eq("$n", shown(c.query(find, [.Int4(1 + n % 2)])?), "${1 + n % 2}") }
-        assert c.line.talk.client.reused
+        assert c.talk.client.reused
         // The same text, but `$1` isn't the same.
         let same = "select a, $1 from t where a = 1"
         for v in [types.Value.Int4(7), types.Value.Int8(8), types.Value.Text("x"), types.Value.Int4(9)] {
@@ -232,7 +321,7 @@ test "a query that comes again sees its table change" {
             std.test.assert_eq("value", r.rows[0][1] == v, true)
         }
         for _ in 0u64..3 { std.test.assert_eq("warnings", c.query("select a::text::timestamp(9) from t where a > 9", [])?.notices.len(), 1) }
-        assert c.line.talk.client.reused
+        assert c.talk.client.reused
         for _ in 0u64..2 { std.test.assert_eq("change", asked(mut c, "update t set a = a where a = 1"), "UPDATE 1") }
         std.test.assert_eq("read only", asked(mut c, "begin read only"), "BEGIN")
         std.test.assert_eq("refused", asked(mut c, "update t set a = a where a = 1"), "25006")
@@ -316,5 +405,214 @@ test "queries together may only take as much disk space as the options say" {
         defer c.close()
         std.test.assert_eq("a sort", asked(mut c, "select a, b from wide order by a % 10, a"), "53400")
         std.test.assert_eq("the first ones", asked(mut c, "select a from wide order by b, a desc limit 2"), "4095/4094")
+    }
+}
+
+/// How big its files are, together.
+priv fn all_bytes(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sum: u64 = 0
+    for x in std.sys.Fs.list(".")? { if x.name.starts_with(path) { sum += std.sys.Fs.stat(x.name)?.len } }
+    sum
+}
+
+test "a small database is small, by how much is set aside" {
+    for (reserve, least, most) in [(Option<u64>.None, 1000u64, 1500u64), (.Some(0), 100, 700), (.Some(8), 6000, 13000)] {
+        provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+            let options = Options { reserve_mb: reserve, ..Options {} }
+            let sizes: Vec<u64> = []
+            {
+                let db = open("app.db", options)?
+                defer db.close()
+                sizes.push(all_bytes("app.db")? >> 10)
+            }
+            sizes.push(all_bytes("app.db")? >> 10)
+            {
+                let db = open("app.db", options)?
+                defer db.close()
+                let c = db.connect()?
+                defer c.close()
+                assert asked(mut c, "create table t (a int primary key, b text)") == "CREATE TABLE"
+                assert asked(mut c, "insert into t values (1, 'one')") == "INSERT 0 1"
+                sizes.push(all_bytes("app.db")? >> 10)
+            }
+            sizes.push(all_bytes("app.db")? >> 10)
+            for kb in sizes { std.test.assert_eq("${reserve.is_some()}: $sizes KB", kb >= least && kb <= most, true) }
+        }
+    }
+}
+
+/// KB of old versions on disk.
+priv fn old_versions() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: u64 = 0
+    for x in std.sys.Fs.list(".")? { if x.name.contains("app.db-history") { all += std.sys.Fs.stat(x.name)?.len } }
+    all >> 10
+}
+
+test "what a lot of changes made the log is gone once the database is closed" {
+    for (reserve, most, most_old) in [(Option<u64>.None, 1000u64, 2200u64), (.Some(0), 300, 0), (.Some(8), 4000, 4200)] {
+        provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+            let options = Options { reserve_mb: reserve, ..FEW }
+            let (big, old) = (0u64, 0u64)
+            {
+                let db = open("app.db", options)?
+                defer db.close()
+                let c = db.connect()?
+                defer c.close()
+                fill_wide(mut c)?
+                for _ in 0u64..3 { let _ = c.run("update wide set b = b || 'x'")? }
+                big = std.sys.Fs.stat("app.db-wal")?.len >> 10
+                old = old_versions()?
+            }
+            let small = std.sys.Fs.stat("app.db-wal")?.len >> 10
+            std.test.assert_eq("${reserve.is_some()}: $big KB, then $small", big > 5000 && small <= most, true)
+            std.test.assert_eq("${reserve.is_some()}: old versions $old KB, then ${old_versions()?}", old >= most_old && old_versions()? <= most_old, true)
+            let db = open("app.db", options)?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            std.test.assert_eq("all there", asked(mut c, "select count(*) from wide where b like '% xxx'"), "4096")
+        }
+    }
+}
+
+/// A rollback whose `nth` read fails, or a connection that closes then. Returns whether it was told.
+priv fn undo_badly(closes: bool, nth: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Control, std.test.Asserts } fails { expr.Error } {
+    let label = "closes: $closes, read $nth"
+    let code = ""
+    {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        fill_wide(mut c)?
+        let _ = c.run("create table t (a int primary key, b int); insert into t values (0, 100), (1, 100)")?
+        {
+            let other = db.connect()?
+            defer other.close()
+            let _ = other.run("begin; update t set b = b - 1000 where a = 0; update wide set b = b || a")?
+            let _ = c.run("select a, b from wide order by b")?
+            faultdisk.Control.arm(.ReadError, nth, 1)
+            if !closes { code = asked(mut other, "rollback") }
+            if !closes { std.test.assert_eq("$label: next", asked(mut other, "insert into t values (${10 + nth}, 0)"), "INSERT 0 1") }
+        }
+        faultdisk.Control.disarm()
+        std.test.assert_eq("$label: rows are free", asked(mut c, "update t set b = b where a = 0"), "UPDATE 1")
+        std.test.assert_eq("$label, told '$code'", asked(mut c, "select sum(b) from t"), "200")
+    }
+    let db = open("app.db", FEW)?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    std.test.assert_eq("$label, told '$code', opened again", asked(mut c, "select sum(b) from t"), "200")
+    std.test.assert_eq("$label, told '$code', wide", asked(mut c, "select count(*) from wide where b like '%wide '"), "4096")
+    code == "58030"
+}
+
+test "a connection that can't roll back leaves nothing half undone, and no rows locked" {
+    let told = 0u64
+    for closes in [false, true] {
+        for nth in [1u64, 2, 20, 200] {
+            provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } { if undo_badly(closes, nth)? { told += 1 } }
+        }
+    }
+    std.test.assert_eq("$told were told", told >= 2, true)
+}
+
+test "who waits for a row tries to undo what holds it, even if that failed before" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { lock_wait_ms: 60_000, ..FEW })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        fill_wide(mut c)?
+        let _ = c.run("create table t (a int primary key, b int); insert into t values (0, 100), (1, 100)")?
+        let other = db.connect()?
+        defer other.close()
+        let _ = other.run("begin; update t set b = b - 1000 where a = 0; update wide set b = b || a")?
+        let _ = c.run("select a, b from wide order by b; select * from t")?
+        let _ = db.house.desk.take_troubles()
+        // The next tick isn't due when it starts to wait, so it has to wake up for that.
+        let _ = db.tick(std.sys.Clock.now() + SECOND)
+        db.house.desk.hand_over(db.house.store, mut other.talk.client.txn)
+        faultdisk.Control.arm(.ReadError, 1, 1)
+        std.test.assert_eq("changes it", asked(mut c, "update t set b = b where a = 0"), "UPDATE 1")
+        std.test.assert_eq("the cleaner failed first", db.house.desk.take_troubles().len(), 1)
+        std.test.assert_eq("sum", asked(mut c, "select sum(b) from t"), "200")
+    }
+}
+
+/// Changes to the data file that `overwrite` can take back: where, and what was there.
+priv fn spoil_pages_with(text: [u8]) -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs, faultdisk.Control } fails { std.sys.IoError } {
+    let all = std.sys.Fs.read("app.db")?.view_of().to_vec()
+    let out: Vec<(u64, Vec<u8>)> = []
+    let at = 0u64
+    while at + 8192 <= all.len() {
+        let page: [u8] = all[at..at + 8192]
+        if std.bytes.rfind(page, text).is_some() {
+            out.push((at, page[..512].to_vec()))
+            faultdisk.Control.overwrite("app.db", at, Vec.filled<u8>(512, 0x5a))
+        }
+        at += 8192
+    }
+    out
+}
+
+test "a page that's damaged for good keeps only the rows of its unfinished transaction from being changed" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        {
+            let db = open("app.db", FEW)?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            fill_wide(mut c)?
+            let _ = c.run("create table t (a int primary key, b int); create table apart (a int primary key, c text); insert into t select a, 100 from wide where a < 3")?
+            let other = db.connect()?
+            defer other.close()
+            let _ = other.run("begin; update t set b = 0 where a = 1; insert into apart values (1, 'neverseenneverseen'); update wide set b = '' where a = 7")?
+            // Enough for checkpoints while that's open.
+            for _ in 0u64..4 { let _ = c.run("update wide set b = b || 'x' where a > 7")? }
+            faultdisk.Control.power_off(3)
+        }
+        let spoiled = spoil_pages_with(b"neverseenneverseen")?
+        std.test.assert_eq("a checkpoint had it", spoiled.len() > 0, true)
+        for heals in [false, true] {
+            // Long enough for the sweeper, which tries again about every second.
+            let db = open("app.db", Options { lock_wait_ms: 3000, ..FEW })?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            std.test.assert_eq("others can be changed", asked(mut c, "update t set b = b + 1 where a <> 1"), "UPDATE 2")
+            std.test.assert_eq("all can be read", asked(mut c, "select b from t where a = 1"), "100")
+            std.test.assert_eq("this one waits", asked(mut c, "update t set b = b + 1 where a = 1"), "55P03")
+            std.test.assert_eq("the page tells", asked(mut c, "select * from apart"), "XX001")
+            if heals {
+                for (at, bytes) in spoiled { faultdisk.Control.overwrite("app.db", at, bytes) }
+                std.test.assert_eq("it's undone soon after", asked(mut c, "update t set b = b + 1 where a = 1"), "UPDATE 1")
+                std.test.assert_eq("nothing of it is left", asked(mut c, "select count(*) from apart"), "0")
+            }
+        }
+    }
+}
+
+test "a value that's too big for the memory there is fails alone" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let rows: Vec<str> = []
+        for i in 0..200 { rows.push("($i, $i % 3)") }
+        assert (try c.run("create table t (a int primary key, b int); insert into t values ${std.text.join(rows, ", ")}")).is_ok()
+        let big = "repeat(a::text, 100000)"
+        for sum in ["string_agg($big, ',')", "array_agg($big)", "json_agg($big)", "jsonb_agg($big)", "jsonb_object_agg(a, $big)", "string_agg($big, ',' order by a desc)", "json_agg(distinct $big)"] {
+            for query in ["select length($sum::text) from t", "select b, length($sum::text) from t group by b"] {
+                let before = std.perf.heap_bytes()
+                std.test.assert_eq(query, asked(mut c, query), "53200")
+                let took = std.perf.heap_bytes() - before
+                std.test.assert_eq("$query took $took", took < 500_000_000, true)
+            }
+        }
+        std.test.assert_eq("the rest goes on", asked(mut c, "select count(*), max(length($big)) from t"), "200|300000")
+        std.test.assert_eq("so does a smaller one", asked(mut c, "select length(string_agg($big, '')) from t where a < 2"), "200000")
     }
 }

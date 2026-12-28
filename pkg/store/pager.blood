@@ -46,7 +46,8 @@ priv const BITS_TAG: u64 = 0x4000_0000_0000_0000
 priv const PAGE_BITS_TAG: u64 = 0x6000_0000_0000_0000
 priv const TXNS_TAG: u64 = 0x7000_0000_0000_0000
 priv const BITS_HEAD: u64 = PAGE_HEAD + 16
-priv const GROW_SLOTS: u64 = 128
+/// The fewest slots to add at once, unless nothing is set aside.
+priv const GROW_SLOTS: u64 = 16
 /// Nobody waits for more than this many bytes at once.
 priv const GROW_MOST: u64 = 32 << 20
 pub const MIN_FRAMES: u64 = 64
@@ -55,10 +56,7 @@ pub fn open_pager(move opened: Opened, frames: u64) -> OpenPager needs { std.sys
     let Opened { file, writer } = move opened
     errdefer file.close()
     let header = writer.header()
-    let bits_slots: Vec<u64> = []
-    let live = read_bits(file, header.slot_bits, BITS_TAG, header.slots, mut bits_slots)?
-    let pages = read_bits(file, header.page_bits, PAGE_BITS_TAG, header.pages, mut bits_slots)?
-    let txns = read_chain(file, header.txns, TXNS_TAG, std.u64.MAX, mut bits_slots)?
+    let Lists { live, pages, txns, slots: bits_slots } = read_lists(file, header)?
     let buffer: Vec<u8> = Vec.zeroed_u8(file.page_size)
     let map_live = live.used().saturating_sub(pages.used() + bits_slots.len())
     let page_size = file.page_size
@@ -70,6 +68,17 @@ pub fn open_pager(move opened: Opened, frames: u64) -> OpenPager needs { std.sys
         writer: PageWriter { writer, slots: Slots.new(live), bits_slots, buffer, map_changes: Map.new<u64, u64>(), freed: [], top_lsn: 0, map_live, map_fresh: 0 }
         header, pages, txns
     }
+}
+
+/// What a checkpoint lists, and the slots where that is.
+struct Lists { live: Bits, pages: Bits, txns: std.bytes.Bytes, slots: Vec<u64> }
+
+fn read_lists(f: DbFile, header: Header) -> Lists needs { std.sys.Fs } fails { Error } {
+    let slots: Vec<u64> = []
+    let live = read_bits(f, header.slot_bits, BITS_TAG, header.slots, mut slots)?
+    let pages = read_bits(f, header.page_bits, PAGE_BITS_TAG, header.pages, mut slots)?
+    let txns = read_chain(f, header.txns, TXNS_TAG, std.u64.MAX, mut slots)?
+    Lists { live, pages, txns, slots }
 }
 
 pub fn Pager.close(move p: Pager) needs { std.sys.Fs } {
@@ -245,14 +254,15 @@ pub fn Pager.add_page(p: Pager, page: u64, bytes: [u8], lsn: u64, log_end: u64) 
 /// A free slot. There always is one for what changes set room aside for, but replay makes changes without.
 priv fn PageWriter.take_slot(mut w: PageWriter, p: Pager) -> u64 needs { std.sys.Fs } fails { Error } {
     if w.slots.take() is .Some(slot) { return slot }
-    w.add_slots(p, 1)?
+    // The page itself makes the file longer.
+    if w.writer.bare { w.slots.grow(w.slots.len() + 1) } else { w.add_slots(p, std.num.clamp(w.slots.len() / 8, GROW_SLOTS, GROW_MOST / p.file.page_size))? }
     w.slots.take() ?? std.u64.MAX
 }
 
-/// Makes the file bigger by at least `more` slots, or by as many as the disk has room for before it fails.
+/// Makes the file bigger by `more` slots, or by as many as the disk has room for before it fails.
 fn PageWriter.add_slots(mut w: PageWriter, p: Pager, more: u64) needs { std.sys.Fs } fails { Error } {
     let len = w.slots.len()
-    let got = try w.writer.grow(p.file, len + std.num.max(more, std.num.clamp(len / 8, GROW_SLOTS, std.num.max(GROW_MOST / p.file.page_size, GROW_SLOTS))))
+    let got = try w.writer.grow(p.file, len + more)
     if w.writer.room() > len { w.slots.grow(w.writer.room()) }
     got?
 }
@@ -457,11 +467,13 @@ pub fn PageWriter.prepare_checkpoint(mut w: PageWriter, p: Pager, mut next: Save
     next.pages.write_to(mut bytes)
     let page_bits = w.write_chain(p, bytes, PAGE_BITS_TAG, slots[slot_pages..slot_pages + page_pages])?
     let txns = w.write_chain(p, next.txns, TXNS_TAG, slots[slot_pages + page_pages..])?
+    // A slot at the end may have been taken for a page that wasn't written after all.
+    w.writer.close_gap(p.file, live.len())?
     w.writer.flush(p.file)?
     let top = p.top()
     Header {
         checkpoint: w.writer.header().checkpoint + 1, slots: live.len(), pages: next.pages.len()
-        map_levels: top.levels, map: top.spot, slot_bits, page_bits, txns, ..next.header
+        map_levels: top.levels, map: top.spot, slot_bits, page_bits, txns, ..next.header.clone()
     }
 }
 

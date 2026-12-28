@@ -6,8 +6,10 @@ namespace catalog
 priv fn told(s: store.Store, mut c: Client, mut pw: store.PageWriter, x: Session, query: str) -> str needs { std.sys.Fs } fails { Unready } {
     let ast = asked(query)?
     let change = Change.new(ast, ast.statements[0].stmt, c.t)
+    let counters = Counters.new()
+    defer counters.free()
     loop {
-        match change.step(s, mut c.w, mut c.t, ast, x, std.u64.MAX) {
+        match change.step(s, mut c.w, mut c.t, ast, x, counters, std.u64.MAX) {
             .Done => return "ok"
             .Refused { error } => return "${error.code} ${error.message}"
             .Stopped { stop: .Wait { .. } } => {
@@ -154,79 +156,63 @@ priv fn put_column(input: expr.Input, row: Vec<types.Value>, mut into: types.Val
     true
 }
 
-test "a database made by a later version isn't touched" { refuses_format(FORMAT + 1)? }
-
-test "nor one made by an earlier version" { refuses_format(FORMAT - 1)? }
-
-priv fn refuses_format(other: i32) fails { Unready } {
+test "a catalog is made once, and a database without a stamp gets none" {
     provide { std.sys.MemFs } {
         let open: Option<store.PageWriter> = .None
         let s = created(mut open)?
         defer s.close()
         let .Some(pw) = open else { assert false; return }
         prepare(s, mut pw)?
+        let pages = s.pages()
         prepare(s, mut pw)?
-        let c = client()
-        let row = Put { key: format_key(), part: .Format, values: [.Int4(other), .Text("another"), .Text(""), .Int4(types.LANGUAGES)], is_new: false }
-        let change = blank(sql.Id<sql.Stmt> { at: 0 })
-        let put = loop { match try change.put(s, mut c.w, mut c.t, row) { .Ok(x) => break x, .Err(stop) => clear(s, mut c.w, mut pw, stop)? } }
-        assert put == .Some(true)
-        finish(s, mut c, mut pw)?
-        let how = try prepare(s, mut pw)
-        assert how is .Err(.OtherFormat { format }) && format == other
+        assert pages > 0 && s.pages() == pages
+        let other: Option<store.PageWriter> = .None
+        let bare = (try store.create_store("bare.db", store.NewFile { page_size: 4096, database: 98 }, 64, 7)).ok() ?? { assert false; return }
+        let x = (move bare).take(mut other)
+        defer x.close()
+        let .Some(w) = other else { assert false; return }
+        assert (try prepare(x, mut w)) is .Err(.Damaged { .. })
     }
 }
 
-/// Puts another format in a database.
-priv fn reformat(s: store.Store, mut c: Client, mut pw: store.PageWriter, values: Vec<types.Value>) needs { std.sys.Fs } fails { Unready } {
-    let l = layout_of(.Format)
-    let sources: Vec<row.Source> = []
-    for v in values { sources.push(.Set(v)) }
-    let body: Vec<u8> = []
-    assert (try row.write(l, sources, .None, mut body)).is_ok()
-    loop { match try s.write(mut c.w, mut c.t, TREE, format_key(), .Update { body }, .None) { .Ok(how) => { assert how is .Done; break }, .Err(stop) => clear(s, mut c.w, mut pw, stop)? } }
-    finish(s, mut c, mut pw)?
+test "a stamp tells the default collation, and any that isn't quite ours is refused" {
+    for language in ["", "und", "de", "sv-AX", "de-u-co-phonebk-kn"] {
+        let usual = types.default_collation(language)
+        assert usual_of(stamp_for(usual))? == usual
+    }
+    let ours = types.LANGUAGES
+    for format in [0i32, FORMAT - 1, FORMAT + 1] { assert (try usual_of(stamp_of(format, ours, "de", "another"))) is .Err(.OtherFormat { format: f }) && f == format.to_u32() }
+    for version in [0i32, ours + 1] { assert (try usual_of(stamp_of(FORMAT, version, "de", "another"))) is .Err(.OtherOrders { version: v }) && v == version.to_u32() }
+    assert (try usual_of(stamp_of(FORMAT, ours, "klingon-x", "another"))) is .Err(.Damaged { .. })
+    let whole = stamp_of(FORMAT, ours, "de", "")
+    assert usual_of(whole)?.locale == "de"
+    for len in 0..whole.len() { assert (try usual_of(whole[..len])) is .Err(.Damaged { .. }) }
 }
 
-priv fn read_format(s: store.Store, mut c: Client, v: store.View, mut r: Reader) -> Vec<types.Value> fails { store.Stop } {
-    let got: Option<Item> = try { r.item(s, mut c.w, v, format_key())? } catch { expr.Error { .. } => .None, e => fail e }
-    if got is .Some(x) { x.values.clone() } else { [] }
-}
-
-priv fn format_now(s: store.Store, mut c: Client, mut pw: store.PageWriter) -> Vec<types.Value> needs { std.sys.Fs } fails { Unready } {
-    let v = view_now(s, c)
-    defer s.let_go(v.at)
-    let r = Reader.new()
-    loop {
-        match try read_format(s, mut c, v, mut r) {
-            .Ok(values) => return values
-            .Err(stop) => clear(s, mut c.w, mut pw, stop)?
-        }
+test "random and half-right stamps never trap" (seed: u64) {
+    let good = stamp_for(types.default_collation("de"))
+    verify.property(seed: seed * 1_000_000, trials: 5000) { mut t =>
+        let b = good.clone()
+        for _ in 0..t.pick(6) { b[t.pick(b.len())] = t.pick(256).to_u8() }
+        let len = t.pick(b.len() + 1)
+        match try usual_of(b[..len]) { .Ok(c) => len >= 12 && (try c.open()).is_ok(), .Err(_) => true }
     }
 }
 
-test "a database keeps how its text sorts, and one with other orders is refused" {
+test "a database keeps how its text sorts, and new columns go by it" {
     provide { std.sys.MemFs } {
         let open: Option<store.PageWriter> = .None
-        let s = created(mut open)?
+        let s = created(mut open, "de")?
         defer s.close()
         let .Some(pw) = open else { assert false; return }
         let german = types.default_collation("de")
         let c = client()
-        assert prepare(s, mut pw, german)? == german && prepare(s, mut pw)? == german && prepare(s, mut pw, types.default_collation("sv"))? == german
-        assert format_now(s, mut c, mut pw)? == [.Int4(2), .Text(MADE_BY), .Text("de"), .Int4(types.LANGUAGES)]
+        assert prepare(s, mut pw)? == german && prepare(s, mut pw)? == german
         assert told(s, mut c, mut pw, someone(), "create table t (a text, b text collate \"C\", c text collate \"default\", d text[] collate \"sv-AX-x-icu\", e varchar collate pg_catalog.unicode, f name, g int)")? == "ok"
         finish(s, mut c, mut pw)?
         let shown: Vec<str> = []
         for column in table_now(s, mut c, mut pw, "t")?.columns { shown.push("${column.collation.name} ${column.collation.locale}") }
         assert shown == ["default de", "C ", "default de", "sv-AX-x-icu sv-AX", "unicode und", "default de", "default de"]
-
-        reformat(s, mut c, mut pw, [.Int4(2), .Text("later"), .Text("de"), .Int4(types.LANGUAGES + 1)])?
-        assert (try prepare(s, mut pw)) is .Err(.OtherOrders { version: 2 })
-        for (language, number) in [(types.Value.Text("klingon-x"), types.Value.Int4(types.LANGUAGES)), (.Null, .Int4(types.LANGUAGES)), (.Text("de"), .Null)] {
-            reformat(s, mut c, mut pw, [.Int4(2), .Text("later"), language.clone(), number.clone()])?
-            assert (try prepare(s, mut pw)) is .Err(.Damaged { .. })
-        }
     }
 }
 
@@ -236,6 +222,8 @@ test "a schema with many tables is dropped in steps, and rolling back in the mid
         let s = created_with(8192, mut open)?
         defer s.close()
         let .Some(pw) = open else { assert false; return }
+        let counters = Counters.new()
+        defer counters.free()
         prepare(s, mut pw)?
         let c = client()
         let x = someone()
@@ -246,7 +234,7 @@ test "a schema with many tables is dropped in steps, and rolling back in the mid
         let change = Change.new(ast, ast.statements[0].stmt, c.t)
         let steps: u64 = 0
         while steps < 3 {
-            match change.step(s, mut c.w, mut c.t, ast, x, std.u64.MAX) {
+            match change.step(s, mut c.w, mut c.t, ast, x, counters, std.u64.MAX) {
                 .Stopped { stop } => {
                     if stop is .Again { steps += 1 }
                     clear(s, mut c.w, mut pw, stop)?
@@ -272,7 +260,7 @@ test "a schema with many tables is dropped in steps, and rolling back in the mid
             while (try s.clean(mut c.w, mut cleaner)) is .Err(stop) { clear(s, mut c.w, mut pw, stop)? }
             assert (try s.flush()).is_ok()
         }
-        let world = World { schemas: ["public"], tables: Map.new<str, Kept>() }
+        let world = World { schemas: ["public"], tables: Map.new<str, Kept>(), sequences: [] }
         assert audit(s, mut pw, world, .None)? == .None
     }
 }
@@ -283,6 +271,8 @@ test "a name that another transaction takes first is seen on looking again, and 
         let s = created(mut open)?
         defer s.close()
         let .Some(pw) = open else { assert false; return }
+        let counters = Counters.new()
+        defer counters.free()
         prepare(s, mut pw)?
         let (a, b) = (client(), client())
         let x = someone()
@@ -291,7 +281,7 @@ test "a name that another transaction takes first is seen on looking again, and 
         let change = Change.new(ast, ast.statements[0].stmt, b.t)
         let waited = false
         loop {
-            match change.step(s, mut b.w, mut b.t, ast, x, std.u64.MAX) {
+            match change.step(s, mut b.w, mut b.t, ast, x, counters, std.u64.MAX) {
                 .Done => break
                 .Refused { error } => fail Unready.Damaged { why: error.message.clone() }
                 .Stopped { stop: .Wait { .. } } => {
@@ -315,16 +305,18 @@ test "giving up on a statement anywhere while it saves a long default leaves no 
         let s = created(mut open)?
         defer s.close()
         let .Some(pw) = open else { assert false; return }
+        let counters = Counters.new()
+        defer counters.free()
         prepare(s, mut pw)?
         let c = client()
         let x = someone()
         let ast = asked("create table t (a int, b text default '${std.text.repeat("long", 200_000)}')")?
-        let world = World { schemas: ["public"], tables: Map.new<str, Kept>() }
+        let world = World { schemas: ["public"], tables: Map.new<str, Kept>(), sequences: [] }
         let saving: u64 = 0
         for most in 0u64..60 {
             let change = Change.new(ast, ast.statements[0].stmt, c.t)
             for _ in 0..most {
-                match change.step(s, mut c.w, mut c.t, ast, x, std.u64.MAX) {
+                match change.step(s, mut c.w, mut c.t, ast, x, counters, std.u64.MAX) {
                     .Stopped { stop } => clear(s, mut c.w, mut pw, stop)?
                     _ => break
                 }
@@ -346,6 +338,8 @@ test "a statement whose snapshot is cut off anywhere takes a new one and finishe
         let s = created(mut open)?
         defer s.close()
         let .Some(pw) = open else { assert false; return }
+        let counters = Counters.new()
+        defer counters.free()
         prepare(s, mut pw)?
         let c = client()
         let x = someone()
@@ -362,7 +356,7 @@ test "a statement whose snapshot is cut off anywhere takes a new one and finishe
             let change = Change.new(ast, ast.statements[0].stmt, c.t)
             let (stops, ended) = (0u64, false)
             while !ended {
-                match change.step(s, mut c.w, mut c.t, ast, x, if stops <= at { 5 } else { std.u64.MAX }) {
+                match change.step(s, mut c.w, mut c.t, ast, x, counters, if stops <= at { 5 } else { std.u64.MAX }) {
                     .Done => ended = true
                     .Refused { error } => fail Unready.Damaged { why: error.message.clone() }
                     .Stopped { stop } => clear(s, mut c.w, mut pw, stop)?
@@ -399,7 +393,7 @@ priv fn rows_of_table() -> Vec<Put> {
         id: 20_000, stamp: 20_001, schema_id: PUBLIC, schema: "public", name: "t", usual: usual.clone(), tree: store.Tree { id: 20_002, root: 7 }, options: "fillfactor=70"
         columns: [
             Column { name: "a", of: .Int4, typmod: -1, not_null: true, collation: usual.clone(), default: .None }
-            Column { name: "b", of: .Varchar, typmod: 14, not_null: false, collation: types.Collation { schema: "public", name: "ci", locale: "und-u-ks-level2", exact: false }, default: .Some(when.clone()) }
+            Column { name: "b", of: .Varchar, typmod: 14, not_null: false, collation: types.Collation { schema: "public", name: "ci", locale: "und-u-ks-level2", exact: false }, default: .Some(Box.new(when.clone())) }
             Column { name: "filler", of: .Bpchar, typmod: 88, not_null: false, collation: usual.clone(), default: .None }
         ]
         rules: [
@@ -410,7 +404,7 @@ priv fn rows_of_table() -> Vec<Put> {
         ]
     }
     let out: Vec<Put> = [t.own_row(true)]
-    for i in 0..t.columns.len() { out.push(t.column_row(i)) }
+    for i in 0..t.columns.len() { out.push(t.column_row(i, true)) }
     for i in 0..t.rules.len() { out.push(t.rule_row(i, true)) }
     out
 }
@@ -458,10 +452,24 @@ priv fn use_it(t: Table) {
     for r in t.rules { let _ = try t.check_program(r) }
 }
 
+test "the text of a definition has a budget" {
+    let when = Written { text: "a > 0 and b <> '${std.text.repeat("x", 50_000)}'", now: 5, zone: "UTC", order: .Mdy }
+    let t = read_back(stored(rows_of_table()))?
+    let r = Rule { name: "c", kind: .Check, columns: [0, 1], condition: .Some(when) }
+    let how = expr.Spelling { env: types.Env.new(0, types.Zone.utc()) }
+    let shown = t.rule_text(r, how)?
+    assert shown.starts_with("CHECK (((a > 0) AND ((b)::text <> 'xxx") && shown.ends_with("xxx'::text)))") && shown.len() == 50_045
+    for most in [0u64, 1000, 10_000, 100_000] {
+        let e = (try t.rule_text(r, expr.Spelling { most, ..how.clone() })).err()
+        assert e is .Some(x) && x.code == "53200"
+    }
+    assert t.rule_text(r, expr.Spelling { most: 1_000_000, ..how })? == shown
+}
+
 test "a definition reads back as it was" {
     let t = read_back(stored(rows_of_table()))?
     let again: Vec<Put> = [t.own_row(true)]
-    for i in 0..t.columns.len() { again.push(t.column_row(i)) }
+    for i in 0..t.columns.len() { again.push(t.column_row(i, true)) }
     for i in 0..t.rules.len() { again.push(t.rule_row(i, true)) }
     assert stored(again) == stored(rows_of_table())
     assert t.key() == .Some([0]) && t.column("b") == .Some(1) && t.column("c") == .None && t.trees().len() == 2
@@ -474,7 +482,7 @@ test "a length that no char can have is damage, not a request for memory" {
     let t = read_back(stored(rows_of_table()))?
     t.columns[2].typmod = std.i32.MAX
     let rows: Vec<Put> = [t.own_row(true)]
-    for i in 0..t.columns.len() { rows.push(t.column_row(i)) }
+    for i in 0..t.columns.len() { rows.push(t.column_row(i, true)) }
     assert (try read_back(stored(rows))) is .Err(e) && e.code == "XX001"
 }
 
