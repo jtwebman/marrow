@@ -73,7 +73,7 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **[Regular expressions](docs/regex.md)** as in Postgres: `~`, `~*`, `SIMILAR TO` and the `regexp_` functions.
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
 - **Transactions** with savepoints, read committed and repeatable read, many writers at once, `SELECT .. FOR UPDATE`, `FOR SHARE` and the two others, with `NOWAIT` and `SKIP LOCKED` ([job queues](docs/queries.md#for-update-and-its-kin)), `LOCK TABLE`, and advisory locks (`pg_advisory_lock`).
-- **Prepared statements,** as drivers make them and with `PREPARE` and `EXECUTE` ([how they work](docs/prepared.md)).
+- **Prepared statements,** as drivers make them and with `PREPARE` and `EXECUTE` ([how they work](docs/prepared.md)), and **cursors** for results that are too big to hold: `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `SCROLL` and `WITH HOLD` ([more](docs/cursors.md)).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL, which stock Postgres can load too.
 - **Passwords:** `CREATE USER .. SUPERUSER PASSWORD ..`, with SCRAM as in Postgres. Everyone who gets in may do everything for now: `GRANT` isn't there yet, and neither is TLS.
 - **Drivers:** psycopg and node-postgres are tested.
@@ -115,6 +115,7 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 - **[Storage design](docs/storage.md):** how data stays safe through crashes
 - **[Running queries](docs/queries.md):** how SQL runs on it, and where it differs from Postgres on purpose
 - **[Prepared statements](docs/prepared.md)**
+- **[Cursors](docs/cursors.md)**
 - **[The server](docs/server.md):** what it can do, and how it works
 - **[The library and the shell](docs/library.md):** how to use them
 - **[Measurements](docs/speed.md):** what we've timed so far, against stock Postgres
