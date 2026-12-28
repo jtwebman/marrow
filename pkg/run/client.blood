@@ -876,19 +876,22 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
         }
         c.target = .Some(t)
     }
-    while c.sources.all.len() < names.sources.len() {
-        let id = names.sources[c.sources.all.len()]
-        let found: Result<catalog.Table, expr.Error> = try { .Ok(c.find(s, mut w, at, ast, id)?) } catch {
+    while c.sources.wanted(names) is .Some((home, id)) {
+        let found: Result<catalog.Table, expr.Error> = try { .Ok(if home == 0 { c.find(s, mut w, at, ast, id)? } else { c.find_in_view(s, mut w, at, home, id)? }) } catch {
             e: expr.Error => .Err(e)
             _ => ?
         }
         // Unlike a table that isn't there, this is no mistake that waits for its turn.
-        if found is .Ok(t) && !c.pay_for_tables(s, t.weight()) { fail expr.out_of_memory() }
-        c.sources.add(id, move found)
+        let query: Option<expr.View> = .None
+        if found is .Ok(t) {
+            if !c.pay_for_tables(s, t.weight()) { fail expr.out_of_memory() }
+            if t.query is .Some(text) && c.sources.view_of(t.id).is_none() { query = .Some(c.read_view(s, t.weight(), text)?) }
+        }
+        c.sources.add(id, move found, move query)
     }
     c.sources.who = c.session.clone()
     let (target, read) = (stamped(c.target), stamped_all(c.sources.all))
-    let asks = ast.asks_about_session()
+    let asks = ast.asks_about_session() || any_view(c.sources, sql.Ast.asks_about_session)
     let env = c.session.env.clone()
     if asks { env.asker.push(c.asker(s, mut w, at, ast)?) }
     env.sequences = c.reader.sequences_named(s, mut w, store.View { at, txn: c.txn.id }, c.session, ast)?
@@ -904,7 +907,7 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
         return c.run_plan(s, ast)?
     }
     let (p, is_usual) = c.make_plan(s, ast, env)?
-    c.planned = .Some(Planned { weight: p.weight(), plan: p, target, sources: read, sequences: env.sequences, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !asks && !goes_by_clock(ast) })
+    c.planned = .Some(Planned { weight: p.weight(), plan: p, target, sources: read, sequences: env.sequences, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !asks && !goes_by_clock(ast) && !any_view(c.sources, goes_by_clock) })
     c.run_plan(s, ast)?
 }
 
@@ -917,14 +920,48 @@ priv fn Client.find(mut c: Client, s: store.Store, mut w: store.Worker, at: stor
     t
 }
 
+/// A view's names mean the same to everyone.
+priv fn Client.find_in_view(mut c: Client, s: store.Store, mut w: store.Worker, at: store.Snapshot, home: u32, id: sql.Id<sql.From>) -> catalog.Table fails { store.Stop, expr.Error } {
+    let who = catalog.Session { path: [], ..c.session.clone() }
+    c.reader.find(s, mut w, store.View { at, txn: c.txn.id }, who, c.sources.views[home - 1].tree(), id, mut c.cache) catch {
+        e: expr.Error => fail expr.Error { position: 0, ..e }
+        _ => ?
+    }
+}
+
+/// The query of a view, once there's memory for it. `beside` is taken for something else.
+priv fn Client.read_view(mut c: Client, s: store.Store, beside: u64, text: str) -> expr.View fails { expr.Error } {
+    let most: u64 = LITTLE_VIEW
+    loop {
+        if !c.pay_for_tables(s, beside + most) { fail expr.out_of_memory() }
+        match try sql.parse_within(text, most) {
+            .Ok(ast) => return expr.View.of(ast) ?? fail damaged_file()
+            .Err(e) => if !(e.code is .TooBig) { fail damaged_file() }
+        }
+        most *= 2
+    }
+}
+
+priv const LITTLE_VIEW: u64 = 64 << 10
+
+priv fn any_view(x: Sources, has: (sql.Ast) -> bool) -> bool {
+    for v in x.views { if has(v.tree()) { return true } }
+    false
+}
+
+priv fn add_strings(ast: sql.Ast, mut to: Vec<str>) {
+    for text in ast.strings() {
+        let one: str = ast.text(text).to_owned()
+        to.push(std.text.ascii_lower_str(one))
+    }
+}
+
 /// What the statement may want to know of the session. Any string in it can be the name of a setting.
 priv fn Client.asker(mut c: Client, s: store.Store, mut w: store.Worker, at: store.Snapshot, ast: sql.Ast) -> types.Asker fails { store.Stop, expr.Error } {
     let schemas = c.reader.path(s, mut w, store.View { at, txn: c.txn.id }, c.session)?
     let names: Vec<str> = ["server_version"]
-    for text in ast.strings() {
-        let one: str = ast.text(text).to_owned()
-        names.push(std.text.ascii_lower_str(one))
-    }
+    add_strings(ast, mut names)
+    for v in c.sources.views { add_strings(v.tree(), mut names) }
     let known: Vec<(str, str)> = []
     for name in names { if (try c.shown_setting(name)) is .Ok(x) { known.push((name.clone(), x.1.clone())) } }
     types.Asker { user: c.session.user.clone(), database: c.session.database.clone(), schemas, settings: known, only_describes: c.describes }
