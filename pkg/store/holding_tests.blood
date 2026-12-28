@@ -14,7 +14,7 @@ priv struct FieldHold { who: u64, key: u64, how: Strength }
 
 /// `was` is whether the row was there before.
 @derive(Copy)
-priv struct FieldChange { who: u64, key: u64, was: bool }
+priv struct FieldChange { who: u64, key: u64, was: bool, deletes: bool }
 
 /// `by_change`: the one it waits for has changed the row.
 @derive(Copy)
@@ -47,10 +47,26 @@ priv fn Farm.holders(f: Farm, me: u64, key: u64, task: Task) -> Vec<u64> {
     out
 }
 
+/// Whether the row was there before a change that isn't over, and whether that ever took it away.
+priv fn Farm.before(f: Farm, who: u64, key: u64) -> (bool, bool) {
+    let all = f.changes.filter { c => c.key == key && c.who == who }
+    (all[0].was, all.any { c => c.deletes })
+}
+
 /// Who keeps `me` from it. A row that isn't there has no holders.
 priv fn Farm.in_the_way(f: Farm, me: u64, key: u64, task: Task) -> Vec<u64> {
-    if f.changer(me, key) is .Some(who) { return [who] }
+    if f.changer(me, key) is .Some(who) {
+        if !(task is .Hold { how: .KeyShare }) { return [who] }
+        let (was, is_deleted) = f.before(who, key)
+        if was && is_deleted { return [who] }
+        if !was { return f.holders(me, key, task) }
+    }
     if f.there[key] { f.holders(me, key, task) } else { [] }
+}
+
+priv fn Farm.answer(f: Farm, me: u64, key: u64, task: Task) -> Wrote {
+    if task is .Hold { how: .KeyShare } && f.changer(me, key) is .Some(who) { return if f.before(who, key).0 { .Done } else { .Missing } }
+    if f.there[key] == (task is .Add) { if task is .Add { .Exists } else { .Missing } } else { .Done }
 }
 
 priv fn Farm.after(f: Farm, who: u64) -> Vec<u64> { if f.all[who].wait is .Some(x) { if x.by_change { [x.on] } else { f.holders(who, x.key, x.task) } } else { [] } }
@@ -80,9 +96,11 @@ priv fn Farm.is_settled(f: Farm, s: Store, me: u64) -> bool {
 priv fn Farm.attempt(mut f: Farm, s: Store, mut pw: PageWriter, me: u64, t: Tree, key: u64, task: Task) -> Result<Wrote, Stop> needs { std.sys.Fs } fails { Error, Stop } {
     let body = number_body(key + 100 * me)
     let bytes = story_key(key)
+    let (at, k) = (s.snapshot(std.u64.MAX), Keeping.new())
+    defer s.let_go(at)
     loop {
         let what: Write = match task { .Add => .Insert { body }, .Delete => .Delete, _ => .Update { body } }
-        let got = if task is .Hold { how } { try s.hold_row(mut f.all[me].w, mut f.all[me].x, t, bytes, how, .None) } else { try s.write(mut f.all[me].w, mut f.all[me].x, t, bytes, what, .None) }
+        let got = if task is .Hold { how: .KeyShare } { try s.hold_key(mut f.all[me].w, mut f.all[me].x, t, bytes, at, mut k) } else if task is .Hold { how } { try s.hold_row(mut f.all[me].w, mut f.all[me].x, t, bytes, how, .None) } else { try s.write(mut f.all[me].w, mut f.all[me].x, t, bytes, what, .None) }
         match got {
             .Err(.Wait { txn }) => return .Err(.Wait { txn })
             .Err(stop) => settle_with(s, mut pw, mut f.all[me].w, stop)?
@@ -93,15 +111,16 @@ priv fn Farm.attempt(mut f: Farm, s: Store, mut pw: PageWriter, me: u64, t: Tree
 
 priv fn Farm.does(mut f: Farm, s: Store, mut pw: PageWriter, me: u64, t: Tree, key: u64, task: Task) needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
     let blocked = f.in_the_way(me, key, task)
-    let by_change = f.changer(me, key).is_some()
+    let by_change = f.changer(me, key).is_some() && !(task is .Hold { how: .KeyShare } && !f.before(f.changer(me, key) ?? me, key).1)
     match f.attempt(s, mut pw, me, t, key, task)? {
         .Ok(how) => {
-            std.test.assert_eq("$me gets to $task on $key, with these in the way", blocked, Vec.new<u64>())
-            std.test.assert_eq("$task on $key", how, if f.there[key] == (task is .Add) { if task is .Add { .Exists } else { .Missing } } else { .Done })
+            // A row that someone is adding isn't there yet, whether or not they hold it too.
+            if !(how is .Missing && task is .Hold { how: .KeyShare }) { std.test.assert_eq("$me gets to $task on $key, with these in the way", blocked, Vec.new<u64>()) }
+            std.test.assert_eq("$task on $key", how, f.answer(me, key, task))
             f.all[me].wait = .None
             if !(how is .Done) { return }
             if task is .Hold { how: x } { f.holds.push(FieldHold { who: me, key, how: x }) } else {
-                f.changes.push(FieldChange { who: me, key, was: f.there[key] })
+                f.changes.push(FieldChange { who: me, key, was: f.there[key], deletes: task is .Delete })
                 f.there[key] = !(task is .Delete)
             }
         }
@@ -241,6 +260,55 @@ test "a row that was only held isn't newer than an older snapshot, and one that 
     }
 }
 
+test "a row's key can be held beside a change that isn't over, but not one that was taken away or changed since" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, a, b) = (Worker.new(4096, 4), Txn.new(), Txn.new())
+        for key in 1u64..=5 { assert do_write(s, mut pw, mut w, mut a, t, key, .Insert { body: number_body(1) })? is .Done }
+        let _ = s.commit(mut w, mut a)?
+        s.flush()?
+        let old = s.snapshot(std.u64.MAX)
+        assert do_write(s, mut pw, mut w, mut a, t, 2, .Update { body: number_body(2) })? is .Done
+        let _ = s.commit(mut w, mut a)?
+        s.flush()?
+        for n in 1u64..=3 { for key in 1u64..=2 { assert do_write(s, mut pw, mut w, mut a, t, key, .Update { body: number_body(9 + n) })? is .Done } }
+        assert do_write(s, mut pw, mut w, mut a, t, 3, .Delete)? is .Done
+        assert do_write(s, mut pw, mut w, mut a, t, 3, .Insert { body: number_body(9) })? is .Done
+        assert do_write(s, mut pw, mut w, mut a, t, 6, .Insert { body: number_body(9) })? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut a, t, 4, .NoKeyUpdate, .None)? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut a, t, 5, .Update, .None)? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 1, .KeyShare, .Some(old))? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 2, .KeyShare, .Some(old))? is .Changed
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 2, .KeyShare, .None)? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 4, .KeyShare, .Some(old))? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 6, .KeyShare, .Some(old))? is .Missing
+        std.test.assert_eq("nothing is left of what was refused", b.count_held(), 3)
+        for key in [3u64, 5] {
+            let k = Keeping.new()
+            loop {
+                match try s.hold_key(mut w, mut b, t, story_key(key), old, mut k) {
+                    .Err(.Wait { txn }) => {
+                        std.test.assert_eq("who is in the way on $key", txn, a.id)
+                        break
+                    }
+                    .Err(stop) => settle_with(s, mut pw, mut w, stop)?
+                    .Ok(_) => std.test.fail_msg("got $key")
+                }
+            }
+            std.test.assert_eq("nothing is held while waiting for $key", b.count_held(), 3)
+        }
+        s.let_go(old)
+        // It goes with every change but one that takes the row away.
+        assert do_write(s, mut pw, mut w, mut a, t, 1, .Update { body: number_body(20) })? is .Done
+        assert (try s.write(mut w, mut a, t, story_key(1), .Delete, .None)) is .Err(.Wait { .. })
+        s.roll_back(mut w, mut b)?
+        assert do_write(s, mut pw, mut w, mut a, t, 1, .Delete)? is .Done
+        s.roll_back(mut w, mut a)?
+    }
+}
+
 test "holding more rows than there's memory for is refused, and no others are held instead" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let t = first_tree(4096)?
@@ -270,7 +338,7 @@ test "holding more rows than there's memory for is refused, and no others are he
         std.test.assert_eq("$held rows held", held > 5000 && held < many, true)
         assert s.keeps.places() == held && s.memory_used() <= 16 << 20
         // One that it has already takes no more, and others still have a little room.
-        assert s.hold_row(mut w, mut a, t, story_key(3), .KeyShare, .None)? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut a, t, 3, .KeyShare, .None)? is .Done
         assert do_write(s, mut pw, mut w, mut b, t, held + 1, .Update { body: number_body(2) })? is .Done
         s.roll_back(mut w, mut b)?
         s.roll_back(mut w, mut a)?
