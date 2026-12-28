@@ -116,7 +116,7 @@ A query on one table goes straight from the table to its answer. Everything else
 
 ### Functions that give rows
 
-`unnest`, `generate_series`, `generate_subscripts`, `string_to_table`, `json_array_elements`, `json_each`, `json_object_keys` and their kin give one row after another (`pkg/calls/rows.blood`), and one step runs them all (`pkg/run/spread.blood`).
+`unnest`, `generate_series`, `generate_subscripts`, `string_to_table`, `json_array_elements`, `json_each`, `json_object_keys`, `regexp_matches`, `regexp_split_to_table` and their kin give one row after another (`pkg/calls/rows.blood`), and one step runs them all (`pkg/run/spread.blood`).
 
 - **In `FROM`** they may read what's to their left, with or without `LATERAL`. `WITH ORDINALITY`, names for the columns, `ROWS FROM (..)` and ordinary functions work too.
 - **Among the outputs** the query without them becomes a step below, and theirs hands on a row for each that they give, with nulls after the shorter ones. `LIMIT` stops them.
@@ -183,7 +183,7 @@ Blood can't recover from running out of memory: the whole process would end. So 
 - **Indexes** count the same way: the programs of their expressions and conditions, the entry that's being worked out with its keys, and what a build sorts. A table's definition, its indexes included, may take 1 MB, because whoever uses the table reads all of it. More gets `54000`.
 - **Arrays ask for three times what they hold,** because they're built from a list of values. An array given to `= ANY ($1)` takes about 64 bytes for each element.
 - **JSON** asks for up to 24 times a text's size to read it as `jsonb`, and for less if it has few values. Reading a stored one takes nearly as much, because it's made once more to see whether it's sound. Finding a field asks only for what was found (`pkg/types/json_room.blood`).
-- **Big values are work, too:** after 8 MB of them a statement lets others have a turn. It can't stop in the middle of one expression.
+- **Big values are work, too:** after 8 MB of them a statement lets others have a turn. In the middle of an expression only a regular expression can stop (`docs/regex.md`), and it does the same with its work.
 
 Joins do the same between their steps. Each has a purse of its own for the rows it holds and the two at hand. A row that's taken past many others stays paid for until its turn is over, and so does a key that a whole group shares. A batch between two steps pays for all its rows, small ones too, because a long chain has many of them. It gathers an eighth of the step's share, 4 to 64 KB. Planning a join pays for four copies of what's known about its tables before it begins.
 
@@ -286,6 +286,7 @@ These get `0A000`:
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
 - **Functions that give rows** (`pkg/calls/rows_tests.blood`, `apps/sql_diff/rows_tests.blood`): against counting, lookups and what does the same in one piece, with the memory a row said it needs, little memory, series of a billion and functions nested deep.
+- **Regular expressions** (`pkg/expr/search_tests.blood`, `pkg/marrow/library_tests.blood`, `KIND=regex scripts/sql-diff.sh`): slow ones in every place an expression can stand, hostile ones with little memory, one that's cancelled through the server while others get their answers, and random ones against stock. The engine's own tests are in `docs/regex.md`.
 - **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
 - **`ON CONFLICT`** (`KIND=conflicts scripts/sql-diff.sh`, `pkg/marrow/upsert_tests.blood`, `apps/sql_diff/conflict_tests.blood`): chosen and random scripts against stock, with three clients. Six threads add the same few keys while others delete them and move them: nothing may be lost, and nobody may be told of a duplicate.
