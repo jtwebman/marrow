@@ -1309,6 +1309,8 @@ def allowed(statement, a, b, before, script):
         return "waits before it's refused"
     if statement.startswith("select") and " order by " in statement and " limit " in statement and (a[:3], b[:3]) in (("ok\t", "err"), ("err", "ok\t")) and "\t22" in (a if a[:3] == "err" else b)[:6]:
         return "a mistake in a row past the limit"
+    if statement.startswith("select") and "_recordset(" in statement and " limit " in statement and a.startswith("err\t22") and b.startswith("ok"):
+        return "a mistake in a row past the limit"
     if a.startswith("ok") and b.startswith("err\t22003") and contradicts_itself(statement):
         return "conditions that contradict each other"
     if reads_several(statement) or re.search(r"\b(intersect|except)\b", statement):

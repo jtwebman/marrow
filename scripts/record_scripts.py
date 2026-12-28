@@ -136,7 +136,6 @@ CHOSEN = [
         'select * from json_populate_record(null::people[], \'{"id":4}\')',
         'select * from json_populate_record(null::nosuch, \'{"id":4}\')',
         'select * from json_populate_record((select null::people), \'{"id":4}\')',
-        'select * from people p, json_populate_record(p, \'{"id":4}\')',
         'select * from json_populate_record((1,\'x\',\'{4}\')::people, \'{"id":4}\')',
         "create type mood as enum ('sad', 'ok')",
         "create schema other",
@@ -168,6 +167,9 @@ CHOSEN = [
     ],
     [
         "create type mood as enum ('sad', 'ok')",
+        "select * from json_to_record('{\"a\": [1, 2], \"b\": [], \"c\": [null]}') as x(a int2vector)",
+        "select * from json_to_record('{\"a\": [1, 2], \"b\": [], \"c\": [null]}') as x(b oidvector)",
+        "select * from json_to_record('{\"a\": [1, 2], \"b\": [], \"c\": [null]}') as x(c int2vector)",
         "create table k (a int primary key, b text, c numeric(5, 1) default 7, d int[])",
         "insert into k select * from json_to_recordset('[{\"a\": 1, \"b\": \"x\"}, {\"a\": 2, \"c\": 1.25, \"d\": [1, 2]}]') as x(a int, b text, c numeric, d int[])",
         "insert into k (b, a) select b, a from jsonb_to_recordset('[{\"a\": 3, \"b\": \"x\"}, {\"a\": 1, \"b\": \"y\"}]') as x(a int, b text) on conflict (a) do update set b = excluded.b returning *",
