@@ -634,7 +634,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: the same random queries give the same rows with and without such an index, and a search for a prefix in a big table reads only a few pages.
 
 ### S6-5 `ALTER TABLE` and `COMMENT`
-- status: todo
+- status: doing
+- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE` and `VALIDATE CONSTRAINT` (`docs/altering.md`). Left: foreign keys, defaults of new columns, types, primary keys.
 - deps: S4-3d
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.

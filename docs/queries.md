@@ -271,11 +271,12 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`, foreign keys that are added by `ALTER TABLE`, and a dump of a database that has foreign keys.
+- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`, and a dump of a database that has foreign keys.
+- In `ALTER TABLE`: adding a foreign key or a primary key, dropping a primary key, `ADD COLUMN` with a default, `serial`, identity or `GENERATED`, `ALTER COLUMN .. TYPE`, `SET EXPRESSION`, and `ADD CONSTRAINT .. USING INDEX`. `docs/altering.md` tells how the rest works.
 - Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE`, `ON CONFLICT DO UPDATE` and `RETURNING`, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
-- Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.
+- Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested

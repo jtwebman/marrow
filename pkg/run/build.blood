@@ -13,14 +13,9 @@ struct Build {
     ix: Index
     tree: store.Tree
     phase: Building
-    /// What the rows are read with. Holding on to one for long would keep every old version made since, so it's renewed
-    /// now and then.
-    at: Option<store.Snapshot>
-    scan: Scan
-    /// The last row that the scan has left behind. It can't say so itself once it reads on.
-    last: Vec<u8>
+    sweep: Sweep
     c: Current
-    /// Whether `c` has turned to the scan's row, and whether its entry is ready for the sorter.
+    /// Whether `c` has turned to the sweep's row, and whether its entry is ready for the sorter.
     turned: bool
     is_filed: bool
     filing: Filing
@@ -34,26 +29,27 @@ struct Build {
     stored: u64
 }
 
-/// For the index at `place` in the table's list.
-fn Build.new(s: store.Store, t: catalog.Table, place: u64, most_memory: u64) -> Build fails { expr.Error } {
+/// For an index of the table, or the one of a constraint.
+fn Build.new(s: store.Store, t: catalog.Table, which: catalog.Which, most_memory: u64) -> Build fails { expr.Error } {
     let shape = Shape.new(t)?
     let purse = Purse.new(most_memory)
     errdefer purse.settle(s)
-    let ix = paid_index(s, t, t.indexes[place], mut purse)?
+    let ix = paid_index(s, t, which, mut purse)?
     let weight = ix.weight()
+    let tree = ix.tree ?? fail damaged(t)
     Build {
-        filing: Filing.new(ix), ix, tree: t.indexes[place].tree, phase: .Read, at: .None, scan: everything(t.tree), last: [], shape
+        filing: Filing.new(ix), ix, tree, phase: .Read, sweep: Sweep.new(t.tree), shape
         c: Current.new(), turned: false, is_filed: false, sorter: Sorter.new(.None), purse, weight, key: [], body: [], stored: 0
     }
 }
 
 /// Makes the programs of an index with memory that's asked for first. It has to be guessed: if it's too little, try again
 /// with more.
-priv fn paid_index(s: store.Store, t: catalog.Table, ix: catalog.Index, mut p: Purse) -> Index fails { expr.Error } {
+priv fn paid_index(s: store.Store, t: catalog.Table, which: catalog.Which, mut p: Purse) -> Index fails { expr.Error } {
     let most = TO_PLAN
     loop {
         p.must(s, most)?
-        let got = try Index.of_index(t, ix, most)
+        let got = try index_at(t, which, most)
         p.give(most)
         match move got {
             .Ok(x) => {
@@ -63,6 +59,14 @@ priv fn paid_index(s: store.Store, t: catalog.Table, ix: catalog.Index, mut p: P
             .Err(e) => if e.code != "53200" { fail e }
         }
         most *= 4
+    }
+}
+
+priv fn index_at(t: catalog.Table, which: catalog.Which, most: u64) -> Index fails { expr.Error } {
+    match which {
+        .Index(i) => Index.of_index(t, t.indexes[i], most)?
+        .Rule(i) => Index.of_rule(t, t.rules[i])?
+        .Rows => fail damaged(t)
     }
 }
 
@@ -106,7 +110,7 @@ priv fn Build.step(mut b: Build, s: store.Store, mut w: store.Worker, mut t: sto
                 b.stored += 1
                 if b.stored % STORES == 0 { fail .Again }
             }
-            .Refuse => b.refuse(s, mut w, b.view(s, t.id, until), x) catch {
+            .Refuse => b.refuse(s, mut w, b.sweep.view(s, t.id, until), x) catch {
                 store.Stop.TimedOut => b.renew(s)
                 e => fail e
             }
@@ -116,32 +120,25 @@ priv fn Build.step(mut b: Build, s: store.Store, mut w: store.Worker, mut t: sto
 
 /// Reads the table and gives the sorter each row's entry. False after it had to begin a row again.
 priv fn Build.gather(mut b: Build, s: store.Store, mut w: store.Worker, txn: u64, until: u64, x: With) -> bool fails { store.Stop, expr.Error } {
-    let v = b.view(s, txn, until)
+    let v = b.sweep.view(s, txn, until)
     b.read_rows(s, mut w, v, x) catch {
         store.Stop.TimedOut => {
             b.renew(s)
-            b.scan.go_back_to(b.last)
             return false
         }
         store.Stop.Again => {
-            b.let_go(s)
+            b.sweep.let_go(s)
             fail store.Stop.Again
         }
         e => fail e
     }
-    b.let_go(s)
+    b.sweep.let_go(s)
     true
-}
-
-priv fn Build.view(mut b: Build, s: store.Store, txn: u64, until: u64) -> store.View {
-    let at = b.at ?? s.snapshot(until)
-    b.at = .Some(at)
-    store.View { at, txn }
 }
 
 /// The snapshot was cut off, and what was read with it doesn't count.
 priv fn Build.renew(mut b: Build, s: store.Store) {
-    b.let_go(s)
+    b.sweep.renew(s)
     b.end_row()
 }
 
@@ -153,18 +150,16 @@ priv fn Build.end_row(mut b: Build) {
     b.purse.end_row()
 }
 
-priv fn Build.let_go(mut b: Build, s: store.Store) { if std.mem.take(mut b.at) is .Some(at) { s.let_go(at) } }
-
 priv fn Build.read_rows(mut b: Build, s: store.Store, mut w: store.Worker, v: store.View, x: With) fails { store.Stop, expr.Error } {
     loop {
         if !b.is_filed {
-            if !b.scan.ready(s, mut w, v)? { return }
-            let .Some(body) = b.scan.body() else { fail damaged(b.shape.table) }
+            if !b.sweep.scan.ready(s, mut w, v)? { return }
+            let .Some(body) = b.sweep.scan.body() else { fail damaged(b.shape.table) }
             if !b.turned {
-                b.c.turn_to(b.shape, b.scan.key(), b.shape.key.len() > 0)?
+                b.c.turn_to(b.shape, b.sweep.scan.key(), b.shape.key.len() > 0)?
                 b.turned = true
             }
-            b.filing.work(s, v, b.shape, b.ix, body, mut b.c, b.scan.key(), x, mut b.purse)?
+            b.filing.work(s, v, b.shape, b.ix, body, mut b.c, b.sweep.scan.key(), x, mut b.purse)?
             if b.filing.e.is_in { b.put_together() }
             b.is_filed = true
         }
@@ -173,11 +168,7 @@ priv fn Build.read_rows(mut b: Build, s: store.Store, mut w: store.Worker, v: st
             b.sorter.add(s, mut b.purse, mut b.key, mut nothing)?
         }
         b.end_row()
-        if b.scan.is_last() {
-            b.last.clear()
-            b.last.push_bytes(b.scan.key())
-        }
-        b.scan.pass()
+        b.sweep.pass()
         if b.purse.is_tired() { fail .Again }
     }
 }
@@ -219,7 +210,7 @@ priv fn Build.refuse(mut b: Build, s: store.Store, mut w: store.Worker, v: store
 }
 
 fn Build.close(mut b: Build, s: store.Store) {
-    b.let_go(s)
+    b.sweep.let_go(s)
     b.sorter.close(s, mut b.purse)
     b.purse.give(std.mem.replace(mut b.weight, 0))
     b.purse.close(s)

@@ -33,7 +33,25 @@ CHOSEN = [
          "select conname, obj_description(oid, 'pg_constraint') from pg_constraint where conrelid = 't'::regclass order by 1", "select description from pg_description where objoid = 't'::regclass and objsubid = 2", "comment on table t is null", "select obj_description('t'::regclass)", "alter table t drop b", "select description from pg_description where objoid >= 16384", "drop table t", "select description from pg_description where objoid >= 16384"],
     # what tools see of it
     T + ["alter table t drop b", "alter table t add d numeric(5,2)", "select attnum, attname, atttypid::regtype, atttypmod, attisdropped, attnotnull, atthasdef, atthasmissing from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum", "select column_name, ordinal_position, data_type from information_schema.columns where table_name = 't' order by 2", "select relnatts from pg_class where oid = 't'::regclass", "select has_column_privilege('t', 'd', 'select'), has_column_privilege('t', 2::int2, 'select'), has_column_privilege('t', 3::int2, 'select')", "select has_column_privilege('t', 'b', 'select')", "select format_type(atttypid, atttypmod) from pg_attribute where attrelid = 't'::regclass and attisdropped"],
+    # rules that the rows there must keep to
+    T + ["alter table t alter b set not null", "alter table t alter c set not null", "insert into t values (4, 1, null)", "update t set c = null", "update t set b = 0 where b is null", "alter table t alter b set not null", "insert into t values (4)"] + SEE + ["select * from t where b is null"],
+    T + ["alter table t add check (b > 10)", "alter table t add constraint k check (b < 100)", "alter table t add constraint k check (b < 100)", "insert into t values (4, 100, 'w')", "insert into t values (4, null, 'w')", "alter table t add check (c <> 'z') not valid", "insert into t values (5, 5, 'z')", "update t set b = 5 where a = 3", "update t set c = 'v' where a = 3", "alter table t validate constraint t_c_check", "alter table t validate constraint t_c_check", "alter table t validate constraint nope"] + SEE,
+    T + ["alter table t add constraint n not null b not valid", "insert into t values (4)", "select * from t where b is null", "update t set c = 'q' where a = 3", "alter table t alter b set not null", "alter table t validate constraint n", "update t set b = 7 where a = 3", "alter table t validate constraint n", "select * from t where b is null", "select conname, convalidated, pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass order by 1"],
+    T + ["alter table t add check (b is not null), add constraint n not null b not valid", "alter table t add constraint n not null b not valid, add check (b is null or b > 0)", "alter table t add check (b is not null)", "alter table t add check (b is not null), validate constraint n", "select * from t where b is null"],
+    T + ["alter table t add check (a / (b - 10) > 5)", "alter table t add check (a + b > 0), add check (length(c) = 1), alter c set not null", "alter table t add d int check (d > 0)", "alter table t add e int check (e is not null)", "alter table t add f int not null", "alter table t add g int not null, drop c"] + SEE,
+    ["create table t (a int)", "alter table t add b int not null, add c int check (c is not null), add d int unique", "insert into t values (1, 2, 3, 4)", "insert into t values (1, 2, 3, 4)", "insert into t values (1, 2, 3)", "insert into t values (1, null, 3)"],
+    ["create table t (a int, b text)", "insert into t select n, repeat('x', n * 40) from generate_series(1, 300) n", "alter table t add check (length(b) < 12000), add check (length(b) = a * 40)", "alter table t add check (length(b) < 11000)", "alter table t add constraint u unique (a), alter b set not null", "insert into t values (300, 'w')", "insert into t values (301, null)", "select count(*), sum(length(b)) from t"],
+    # keys
+    T + ["alter table t add unique (c), add constraint bb unique (b)", "insert into t values (4, 4, 'z')", "insert into t values (4, null, 'w')", "alter table t add constraint bn unique nulls not distinct (b)", "insert into t values (5, 5, 'v')", "update t set b = 6 where a = 4", "alter table t add constraint bn unique nulls not distinct (b)", "insert into t values (6, null, 'u')", "select * from t where c = 'z'", "select * from t where b = 10"] + SEE,
+    T + ["insert into t values (4, 10, 'x')", "alter table t add unique (b)", "alter table t add unique (b, c)", "alter table t add unique (a, c)", "alter table t add unique (nope)", "alter table t add unique (a, a)", "delete from t where a = 4", "alter table t add unique (b)", "alter table t add unique (b)", "alter table t rename b to bb", "insert into t values (4, 10, 'w')"] + SEE,
     # ---- several clients ----
+    T + ["begin isolation level repeatable read", "select * from t order by a", "@2 update t set b = 5 where a = 3", "@2 alter table t alter b set not null", "select * from t where b is null", "commit", "select * from t where b is null"],
+    T + ["begin isolation level repeatable read", "select * from t order by a", "@2 update t set b = 5 where a = 3", "alter table t alter b set not null", "select * from t where b is null", "rollback", "alter table t alter b set not null"] + SEE,
+    T + ["begin isolation level repeatable read", "select * from t order by a", "@2 update t set b = 99 where a = 1", "alter table t add unique (b)", "select * from t where b = 10", "select * from t where b = 99", "commit", "select * from t where b = 10", "select * from t where b = 99"],
+    T + ["begin", "alter table t add check (b > 0)", "@2 insert into t values (4, -1)", "commit"] + SEE,
+    T + ["begin", "insert into t values (4, -1)", "@2 alter table t add check (b > 0)", "commit"] + SEE,
+    T + ["begin", "alter table t add unique (c)", "@2 insert into t values (4, 4, 'x')", "rollback"] + SEE,
+    T + ["begin", "savepoint x", "alter table t add unique (b)", "insert into t values (4, 10)", "rollback to x", "insert into t values (4, 10)", "alter table t add unique (b)", "rollback"] + SEE,
     T + ["begin", "alter table t add d int", "@2 select * from t order by a", "@3 insert into t values (4)", "commit", "@2 select * from t order by a"] + SEE,
     T + ["begin", "alter table t drop b", "@2 insert into t values (4, 4, 'w')", "rollback"] + SEE,
     T + ["begin", "alter table t drop b", "@2 insert into t values (4, 4, 'w')", "commit"] + SEE,
@@ -46,7 +64,7 @@ CHOSEN = [
 ]
 
 # How far we are: 1 for what touches no row, 2 for what looks at all rows, 3 for what changes them.
-READY = 1
+READY = 2
 TYPES = ["int", "int", "int", "text", "bigint", "numeric(6,2)", "varchar(4)"]
 
 
@@ -94,8 +112,10 @@ class Table:
             return "alter %s set default %s" % (c, value(r, of))
         if k < 0.75:
             return "alter %s drop default" % c
-        if k < 0.88:
+        if k < 0.82:
             return "alter %s drop not null" % c
+        if READY > 1 and k < 0.94:
+            return r.choice(["alter %s set not null", "alter %s set not null", "add check (%s is not null)", "add check (%s is null or %s = %s) not valid", "add unique (%s)", "add constraint t_%s_key unique (%s, " + self.some() + ")", "validate constraint t_%s_check", "add constraint t_%s_not_null not null %s not valid"]).replace("%s", c)
         return "drop constraint if exists %s" % r.choice(["t_%s_key", "t_%s_check", "t_%s_not_null"]).replace("%s", c)
 
     def alter(self):
