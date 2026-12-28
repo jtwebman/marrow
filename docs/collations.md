@@ -2,7 +2,7 @@
 
 A new database sorts text the way people expect: `apple`, `Banana`, `cherry`, `Émile`, and not capitals first and accents last. That's
 Unicode's order with CLDR's changes, which suits nearly every language, and it's built in: `pkg/collate` makes the same order on every
-computer. A database made before this keeps sorting by bytes, and so does one that's made with `"C"`.
+computer. One that's made with `"C"` sorts by bytes.
 
 ## What can be asked for
 
@@ -69,9 +69,11 @@ usual ASCII text twice as big.
 ## In the file
 
 The catalog's first row says which language the default goes by, and the version of the tables that say how languages sort
-(`types.LANGUAGES`). Marrow refuses a file whose version isn't the one it has, because its indexes would be out of order. So a new version
-of Marrow can only bring new tables together with a way to rebuild indexes, and nobody's index goes wrong without anyone knowing, as
-happens to Postgres when the system's libraries are updated.
+(`types.LANGUAGES`). Marrow refuses a file whose version isn't the one it has (`0A000`), because its indexes would be out of order. So
+nobody's index goes wrong without anyone knowing, as happens to Postgres when the system's libraries are updated. New tables need
+either a dump, as any new format does until 1.0, or a way to rebuild indexes.
 
-Databases from before have catalog format 1, sort by bytes and stay as they are. The first column in the order of a language makes that
-format 2, so that an older Marrow, which would put rows in the wrong place, refuses the file.
+## Joins
+
+Two texts are equal only if their bytes are, so joins match rows by their bytes in every collation: those keys are shorter and quicker
+to make. A table's own key finds the rows for `=` whatever its collation is, but for `<` and the like only if both sort alike.
