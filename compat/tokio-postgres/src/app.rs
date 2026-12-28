@@ -228,7 +228,7 @@ pub async fn run() {
             tokio::time::sleep(Duration::from_millis(300)).await;
             token.cancel_query(NoTls).await
         });
-        let done = c.execute("select pg_sleep(20)", &[]).await;
+        let done = c.execute("select count(*) from posts a, posts b, posts c, posts d, posts e, posts f, posts g, posts h, posts i, posts j, posts k, posts l, posts m, posts n", &[]).await;
         Ok(vec![refused(done), c.query_one("select 'still here'", &[]).await?.get(0)])
     })
     .await;

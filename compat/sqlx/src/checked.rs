@@ -13,7 +13,7 @@ async fn main() -> Result<(), sqlx::Error> {
     let user = sqlx::query!("insert into users (email, name) values ($1, $2) returning id, bio", "checked@example.com", "Checked").fetch_one(&pool).await?;
     println!("{:?}", user.bio);
     let joined = sqlx::query!(
-        "select p.id, p.title, p.created_at, u.name, c.body as comment, count(*) over () as total
+        "select p.id, p.title, p.created_at, u.name, c.body as \"comment?\", count(*) over () as total
          from posts p join users u on u.id = p.user_id left join comments c on c.post_id = p.id
          where p.published = $1 and p.views > $2 order by p.id, c.id",
         true,

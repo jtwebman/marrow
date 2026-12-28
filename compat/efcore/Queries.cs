@@ -174,7 +174,7 @@ static class Queries
             db.Add(new Sample { Id = 1, Day = new DateOnly(2026, 12, 27), At = at, Wall = DateTime.SpecifyKind(at, DateTimeKind.Unspecified) });
             await db.SaveChangesAsync();
             Show(await db.Samples.Where(s => s.Id == 1).Select(s => new { s.Day, s.At, s.Wall }).SingleAsync());
-            Show(await db.Samples.Where(s => s.At > At("2026-12-01T00:00:00Z") && s.Day == new DateOnly(2026, 12, 27)).Select(s => new { s.At!.Value.Year, s.At.Value.Date, s.Day!.Value.DayOfWeek, Next = s.Day.Value.AddMonths(1) }).SingleAsync());
+            Show(await db.Samples.Where(s => s.At > At("2026-12-01T00:00:00Z") && s.Day == new DateOnly(2026, 12, 27)).Select(s => new { s.At!.Value.Year, s.At.Value.Date, s.Day!.Value.DayOfWeek, Next = s.Day.Value.AddDays(1) }).SingleAsync());
             Show(await db.Posts.Where(p => p.Id > 1000 && p.CreatedAt < DateTime.UtcNow.AddDays(-1)).CountAsync());
         });
         await Db("json", async db =>
@@ -206,7 +206,7 @@ static class Queries
         await Db("cancel", async db =>
         {
             using var soon = new CancellationTokenSource(300);
-            try { await db.Database.ExecuteSqlRawAsync("select pg_sleep(20)", soon.Token); Show("not cancelled"); }
+            try { await db.Database.ExecuteSqlRawAsync("select count(*) from posts a, posts b, posts c, posts d, posts e, posts f, posts g, posts h, posts i, posts j, posts k, posts l, posts m, posts n", soon.Token); Show("not cancelled"); }
             catch (OperationCanceledException) { Show("cancelled"); }
             Show(await db.Users.Where(u => u.Id == 1002).Select(u => u.Name).SingleAsync());
         });

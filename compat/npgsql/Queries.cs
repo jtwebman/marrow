@@ -29,43 +29,57 @@ static class Queries
         return await ask.ExecuteNonQueryAsync();
     }
 
-    public static async Task Run(NpgsqlDataSource source)
+    /// `loads` is false for Npgsql's own option for servers without its system tables. Then it knows only its own types.
+    public static NpgsqlDataSource Source(NpgsqlConnectionStringBuilder where, bool loads)
+    {
+        var made = new NpgsqlDataSourceBuilder(where.ConnectionString);
+        if (!loads) made.ConfigureTypeLoading(x => x.EnableTypeLoading(false));
+        return made.Build();
+    }
+
+    // Each step opens a connection, which comes from the pool.
+    public static Task On(NpgsqlDataSource source, string name, Func<NpgsqlConnection, Task> work) => Step(name, async () =>
     {
         await using var c = await source.OpenConnectionAsync();
+        await work(c);
+    });
+
+    public static async Task Run(NpgsqlDataSource source, NpgsqlConnectionStringBuilder where, bool loads)
+    {
         var at = new DateTime(2026, 12, 27, 9, 30, 0, DateTimeKind.Utc).AddTicks(1234560);
         var id = Guid.Parse("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
 
-        await Step("read by id", async () =>
+        await On(source, "read by id", async c =>
         {
             await All(c, "select id, email, name, score, created_at from users where id = $1", 1001);
             await All(c, "select id from users where id = $1", 9);
         });
-        await Step("numbers", () => All(c, "select $1, $2, $3, $4, $5, $6, $7", true, short.MinValue, int.MaxValue, long.MinValue, 1.5f, 0.1, -1234567890123456.125m));
-        await Step("text and bytes", async () =>
+        await On(source, "numbers", c => All(c, "select $1, $2, $3, $4, $5, $6, $7", true, short.MinValue, int.MaxValue, long.MinValue, 1.5f, 0.1, -1234567890123456.125m));
+        await On(source, "text and bytes", async c =>
         {
             await All(c, "select $1, $2::varchar(5), $3::char(4), $4::name, $5", "caf\u00e9 \U0001f600", "abcde", "ab", "me", new byte[] { 0, 255, 92 });
             await All(c, "select $1, $2::\"char\", $3", id, new NpgsqlParameter { Value = 'r', NpgsqlDbType = NpgsqlDbType.InternalChar }, new NpgsqlParameter { Value = 4294967295u, NpgsqlDbType = NpgsqlDbType.Oid });
         });
-        await Step("dates", async () =>
+        await On(source, "dates", async c =>
         {
             await All(c, "insert into samples (id, day, at, wall) values (1, $1, $2, $3) returning day, at, wall", new DateOnly(2026, 12, 27), at, DateTime.SpecifyKind(at, DateTimeKind.Unspecified));
             await All(c, "select $1, $2::text", new TimeOnly(9, 30, 0, 5), new TimeSpan(1, 2, 3, 4));
             await All(c, "select date_trunc('month', at), extract(year from at)::int, (at at time zone 'Europe/Oslo')::text from samples where at > $1 and day = $2", at.AddHours(-1), new DateOnly(2026, 12, 27));
         });
-        await Step("json", async () =>
+        await On(source, "json", async c =>
         {
             await All(c, "insert into samples (id, doc) values (2, $1) returning doc", new NpgsqlParameter { Value = """{"theme": "dark", "deep": {"n": 1}}""", NpgsqlDbType = NpgsqlDbType.Jsonb });
             await All(c, "select doc->>'theme', doc#>>'{deep,n}' from samples where doc @> $1", new NpgsqlParameter { Value = """{"theme": "dark"}""", NpgsqlDbType = NpgsqlDbType.Jsonb });
             await All(c, "select $1", new NpgsqlParameter { Value = "[1, null]", NpgsqlDbType = NpgsqlDbType.Json });
         });
-        await Step("arrays", async () =>
+        await On(source, "arrays", async c =>
         {
             await All(c, "insert into samples (id, words, numbers) values (3, $1, $2) returning words, numbers", new[] { "a", "b \"c\"", "d,e" }, new List<int> { 1, 2, 3 });
             await All(c, "select id from samples where words @> $1 and $2 = any(numbers) and id = any($3)", new[] { "a" }, 2, new[] { 1, 3 });
             await All(c, "select $1, $2, $3", new[] { id }, new[] { at }, Array.Empty<bool>());
         });
-        await Step("nulls", () => All(c, "select $1::int, $2::text, $3", null, null, new NpgsqlParameter<string?> { TypedValue = null }));
-        await Step("parameters by name", async () =>
+        await On(source, "nulls", c => All(c, "select $1::int, $2::text, $3", null, null, new NpgsqlParameter<string?> { TypedValue = null }));
+        await On(source, "parameters by name", async c =>
         {
             await using var ask = new NpgsqlCommand("select name, @x + 1 from users where id = @id and score >= @x", c);
             ask.Parameters.AddWithValue("id", 1001);
@@ -74,7 +88,7 @@ static class Queries
             await r.ReadAsync();
             Show(r.GetString(0), r.GetInt32(1));
         });
-        await Step("prepared", async () =>
+        await On(source, "prepared", async c =>
         {
             await using var ask = new NpgsqlCommand("select name from users where id = $1", c) { Parameters = { new NpgsqlParameter<int> { TypedValue = 0 } } };
             await ask.PrepareAsync();
@@ -87,7 +101,7 @@ static class Queries
             Show(names, ask.IsPrepared);
             await ask.UnprepareAsync();
         });
-        await Step("batch", async () =>
+        await On(source, "batch", async c =>
         {
             await using var many = new NpgsqlBatch(c)
             {
@@ -105,14 +119,14 @@ static class Queries
                 } while (await r.NextResultAsync());
             Show(many.BatchCommands.Cast<NpgsqlBatchCommand>().Select(x => x.RecordsAffected));
         });
-        await Step("a mistake in a batch", async () =>
+        await On(source, "a mistake in a batch", async c =>
         {
             await using (var many = new NpgsqlBatch(c) { BatchCommands = { new("insert into tags (id, name) values (3100, 'x')"), new("insert into tags (id, name) values (3100, 'y')"), new("insert into tags (id, name) values (3101, 'z')") } })
                 await Refused(() => many.ExecuteNonQueryAsync());
             await All(c, "select count(*) from tags where id >= 3100");
         });
-        await Step("several statements", async () => Show(await Do(c, "create table more (a int primary key); insert into more values (1), (2); drop table more")));
-        await Step("transactions", async () =>
+        await On(source, "several statements", async c => Show(await Do(c, "create table more (a int primary key); insert into more values (1), (2); drop table more")));
+        await On(source, "transactions", async c =>
         {
             await using (var tx = await c.BeginTransactionAsync())
             {
@@ -128,26 +142,26 @@ static class Queries
             await All(c, "select id, score from users where id in (1002, 1003) order by id");
         });
         foreach (var level in new[] { IsolationLevel.ReadCommitted, IsolationLevel.RepeatableRead, IsolationLevel.Serializable })
-            await Step($"isolation {level}", async () =>
+            await On(source, $"isolation {level}", async c =>
             {
                 await using var tx = await c.BeginTransactionAsync(level);
                 await All(c, "select current_setting('transaction_isolation')");
                 await tx.CommitAsync();
             });
-        await Step("the parts of an error", async () =>
+        await On(source, "the parts of an error", async c =>
         {
             foreach (var sql in new[] { "insert into users (id, email, name) values (2201, 'ada@example.com', 'Again')", "insert into users (id, email) values (1, 'x')", "selec 1", "select * from nope", "select nope from users", "select 1 / 0" })
                 try { await Do(c, sql); }
                 catch (PostgresException e) { Show(e.SqlState, e.Severity, e.InvariantSeverity, e.SchemaName, e.TableName, e.ColumnName, e.ConstraintName, e.Position); }
         });
-        await Step("notices", async () =>
+        await On(source, "notices", async c =>
         {
             void Heard(object _, NpgsqlNoticeEventArgs e) => Show(e.Notice.SqlState, e.Notice.Severity);
             c.Notice += Heard;
             await Do(c, "drop table if exists nope");
             c.Notice -= Heard;
         });
-        await Step("copy in and out", async () =>
+        await On(source, "copy in and out", async c =>
         {
             await using (var into = await c.BeginBinaryImportAsync("copy samples (id, at, words, price, doc) from stdin (format binary)"))
             {
@@ -168,7 +182,7 @@ static class Queries
             await All(c, "select count(*) from tags where id = 5000");
             await Do(c, "delete from tags where id >= 4000; delete from samples where id >= 4000");
         });
-        await Step("a large answer, read a piece at a time", async () =>
+        await On(source, "a large answer, read a piece at a time", async c =>
         {
             await using var ask = new NpgsqlCommand("select a.id, repeat('x', 100000) from users a cross join posts b where a.id > 1000", c);
             await using var r = await ask.ExecuteReaderAsync(CommandBehavior.SequentialAccess);
@@ -181,21 +195,21 @@ static class Queries
             }
             Show(n, size);
         });
-        await Step("cancel by a token", async () =>
+        await On(source, "cancel by a token", async c =>
         {
             using var soon = new CancellationTokenSource(300);
-            await using var ask = new NpgsqlCommand("select pg_sleep(20)", c);
+            await using var ask = new NpgsqlCommand("select count(*) from posts a, posts b, posts c, posts d, posts e, posts f, posts g, posts h, posts i, posts j, posts k, posts l, posts m, posts n", c);
             try { await ask.ExecuteNonQueryAsync(soon.Token); Show("not cancelled"); }
             catch (OperationCanceledException e) { Show("cancelled", Code(e.InnerException!)); }
             await All(c, "select 'still here'");
         });
-        await Step("cancel by a time limit", async () =>
+        await On(source, "cancel by a time limit", async c =>
         {
-            await using (var ask = new NpgsqlCommand("select pg_sleep(20)", c) { CommandTimeout = 1 })
+            await using (var ask = new NpgsqlCommand("select count(*) from posts a, posts b, posts c, posts d, posts e, posts f, posts g, posts h, posts i, posts j, posts k, posts l, posts m, posts n", c) { CommandTimeout = 1 })
                 await Refused(() => ask.ExecuteNonQueryAsync());
             await All(c, "select 'still here'");
         });
-        await Step("listen", async () =>
+        await On(source, "listen", async c =>
         {
             void Heard(object _, NpgsqlNotificationEventArgs e) => Show(e.Channel, e.Payload);
             c.Notification += Heard;
@@ -204,7 +218,7 @@ static class Queries
             await c.WaitAsync(TimeSpan.FromSeconds(3));
             c.Notification -= Heard;
         });
-        await Step("pool", async () =>
+        await On(source, "pool", async c =>
         {
             await Task.WhenAll(Enumerable.Range(0, 130).Select(async i =>
             {
@@ -222,9 +236,9 @@ static class Queries
             await All(c, "select views from posts where id = 1005");
         });
         // The pool sends `DISCARD ALL` or its parts before the next user gets a connection.
-        await Step("a connection from the pool is clean", async () =>
+        await On(source, "a connection from the pool is clean", async c =>
         {
-            await using var few = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(source.ConnectionString) { Password = "postgres", MaxPoolSize = 1 });
+            await using var few = Source(new NpgsqlConnectionStringBuilder(where.ConnectionString) { MaxPoolSize = 1 }, loads);
             await using (var one = await few.OpenConnectionAsync())
                 await Do(one, "set statement_timeout to 5000");
             await using (var two = await few.OpenConnectionAsync())

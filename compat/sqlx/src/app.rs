@@ -201,7 +201,7 @@ pub async fn run() {
     })
     .await;
     step("a stream of rows", async {
-        let mut rows = sqlx::query("select a.id, repeat('x', 1000) as x from users a cross join posts b cross join tags c where a.id > $1").bind(1000).fetch(pool);
+        let mut rows = sqlx::query("select a.id, repeat('x', 1000) as x from users a cross join posts b cross join tags c where a.id between $1 and 1004 and c.id < 2000").bind(1001).fetch(pool);
         let mut size = 0;
         while let Some(r) = rows.try_next().await? {
             size += <PgRow as Row>::get::<&str, _>(&r, "x").len();
@@ -231,13 +231,13 @@ pub async fn run() {
     step("options at login", async {
         let options: PgConnectOptions = url.parse()?;
         let mut c = options.options([("statement_timeout", "1000")]).application_name("app").connect().await?;
-        let found = vec![format!("{:?}", sqlx::query_as::<_, (String, String)>("select current_setting('statement_timeout'), current_setting('application_name')").fetch_one(&mut c).await?), refused(sqlx::query("select pg_sleep(20)").execute(&mut c).await)];
+        let found = vec![format!("{:?}", sqlx::query_as::<_, (String, String)>("select current_setting('statement_timeout'), current_setting('application_name')").fetch_one(&mut c).await?), refused(sqlx::query("select count(*) from posts a, posts b, posts c, posts d, posts e, posts f, posts g, posts h, posts i, posts j, posts k, posts l, posts m, posts n").execute(&mut c).await)];
         c.close().await?;
         Ok(found)
     })
     .await;
     step("give up on a query", async {
-        let late = tokio::time::timeout(Duration::from_millis(300), sqlx::query("select pg_sleep(3)").execute(pool)).await;
+        let late = tokio::time::timeout(Duration::from_millis(300), sqlx::query("select count(*) from posts a, posts b, posts c, posts d, posts e, posts f, posts g, posts h, posts i, posts j, posts k, posts l, posts m, posts n").execute(pool)).await;
         Ok(vec![late.is_err().to_string(), names(pool, "select 'still here'").await?])
     })
     .await;

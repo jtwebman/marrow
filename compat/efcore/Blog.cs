@@ -91,6 +91,9 @@ public class Blog : DbContext
         Password = Environment.GetEnvironmentVariable("PGPASSWORD"),
         Database = database ?? Environment.GetEnvironmentVariable("PGDATABASE"),
         SslMode = SslMode.Disable,
+        MaxPoolSize = 10,
+        // Entity Framework keeps one data source for each connection string.
+        ApplicationName = LoadTypes ? "blog" : "blog without types",
     }.ConnectionString;
 
     /// False: go on without Npgsql's list of the server's types, by its own option for servers that lack the system tables.

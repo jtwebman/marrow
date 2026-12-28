@@ -221,7 +221,7 @@ pub fn run() {
             .values((samples::id.eq(1), samples::day.eq(day), samples::at.eq(when), samples::wall.eq(when.naive_utc())))
             .returning((samples::day, samples::at, samples::wall))
             .get_result(c)?;
-        let old: i64 = posts::table.filter(posts::created_at.lt(now)).filter(posts::id.gt(1000)).select(count_star()).first(c)?;
+        let old: i64 = posts::table.filter(posts::created_at.lt(now)).filter(posts::id.between(1001, 1005)).select(count_star()).first(c)?;
         let on: Vec<i32> = samples::table.filter(samples::day.eq(day)).select(samples::id).load(c)?;
         Ok(vec![format!("{row:?} {old} {on:?}")])
     });

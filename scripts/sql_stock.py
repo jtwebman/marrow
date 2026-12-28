@@ -590,6 +590,8 @@ def statement(n):
         raise Unknown("two-phase")
     if kind == "DEALLOCATESTMT":
         return "(deallocate-all)" if n["isall"] == "true" else group("deallocate", word(n["name"]))
+    if kind == "DISCARDSTMT":
+        return group("discard", [":all", ":plans", ":sequences", ":temp"][int(n["target"])])
     if kind == "VARIABLESETSTMT":
         return set_or_reset(n)
     if kind == "VARIABLESHOWSTMT":

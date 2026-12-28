@@ -305,7 +305,7 @@ func app(db *gorm.DB) {
 	Step("cancel", func() error {
 		ctx, done := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer done()
-		err := db.WithContext(ctx).Exec("select pg_sleep(20)").Error
+		err := db.WithContext(ctx).Exec("select count(*) from posts a, posts b, posts c, posts d, posts e, posts f, posts g, posts h, posts i, posts j, posts k, posts l, posts m, posts n").Error
 		Show(errors.Is(err, context.DeadlineExceeded) || Code(err) == "57014")
 		var name string
 		err = db.Raw("select name from users where id = 1002").Scan(&name).Error

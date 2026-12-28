@@ -198,7 +198,7 @@ func throughSQL(where string, db *sql.DB, array func(any) any) {
 		ctx, done := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer done()
 		from := time.Now()
-		_, err := db.ExecContext(ctx, "select pg_sleep(20)")
+		_, err := db.ExecContext(ctx, "select count(*) from posts a, posts b, posts c, posts d, posts e, posts f, posts g, posts h, posts i, posts j, posts k, posts l, posts m, posts n")
 		Show(err != nil, time.Since(from) < 5*time.Second)
 		return ask(db, "select 1")
 	})

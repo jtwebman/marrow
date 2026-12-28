@@ -49,16 +49,16 @@ func schema(db *gorm.DB) {
 	migrate(db)
 	Step("migrate again", func() error { return db.AutoMigrate(&User{}, &Post{}, &Tag{}, &Comment{}, &Sample{}, &Ticket{}) })
 	m := db.Migrator()
-	Step("migrator: is it there", func() error {
+	Step("migrator, is it there", func() error {
 		Show(m.CurrentDatabase(), m.HasTable(&Post{}), m.HasTable("nope"), m.HasColumn(&Post{}, "Title"), m.HasIndex(&Post{}, "UserID"), m.HasConstraint(&Post{}, "views_are_counted"))
 		return nil
 	})
-	Step("migrator: tables", func() error {
+	Step("migrator, tables", func() error {
 		tables, err := m.GetTables()
 		Show(tables)
 		return err
 	})
-	Step("migrator: columns", func() error {
+	Step("migrator, columns", func() error {
 		columns, err := m.ColumnTypes(&Post{})
 		for _, c := range columns {
 			null, _ := c.Nullable()
@@ -68,7 +68,7 @@ func schema(db *gorm.DB) {
 		}
 		return err
 	})
-	Step("migrator: indexes", func() error {
+	Step("migrator, indexes", func() error {
 		indexes, err := m.GetIndexes(&Post{})
 		for _, i := range indexes {
 			unique, _ := i.Unique()
@@ -76,7 +76,7 @@ func schema(db *gorm.DB) {
 		}
 		return err
 	})
-	Step("migrator: changes", func() error {
+	Step("migrator, changes", func() error {
 		return First(
 			m.RenameColumn(&Post{}, "body", "words"),
 			m.RenameColumn(&Post{}, "words", "body"),

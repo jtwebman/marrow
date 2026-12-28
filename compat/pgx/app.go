@@ -247,7 +247,7 @@ func app(ctx context.Context) {
 		if err != nil {
 			return err
 		}
-		_, err = other.Exec(short, "select pg_sleep(20)")
+		_, err = other.Exec(short, "select count(*) from posts a, posts b, posts c, posts d, posts e, posts f, posts g, posts h, posts i, posts j, posts k, posts l, posts m, posts n")
 		Show(errors.Is(err, context.DeadlineExceeded), other.IsClosed())
 		return all(c, "select 1")
 	})
@@ -258,9 +258,12 @@ func app(ctx context.Context) {
 		}
 		defer other.Close(ctx)
 		time.AfterFunc(300*time.Millisecond, func() { _ = other.PgConn().CancelRequest(ctx) })
-		_, err = other.Exec(ctx, "select pg_sleep(20)")
+		_, err = other.Exec(ctx, "select count(*) from posts a, posts b, posts c, posts d, posts e, posts f, posts g, posts h, posts i, posts j, posts k, posts l, posts m, posts n")
 		Refused(err)
 		return all(other, "select 'still here'")
+	})
+	Step("pg_sleep", func() error {
+		return run("select pg_sleep(0.01)")
 	})
 	Step("listen", func() error {
 		if err := First(run("listen news"), run("notify news, 'hello'")); err != nil {
