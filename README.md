@@ -66,7 +66,7 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **Passwords:** `CREATE USER .. SUPERUSER PASSWORD ..`, with SCRAM as in Postgres. Everyone who gets in may do everything for now: `GRANT` isn't there yet, and neither is TLS.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** `WITH` in front of `UPDATE` and `DELETE`, foreign keys and primary keys in `ALTER TABLE`, a new column with a default, changing a column's type, views, `GRANT`, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** statements inside `WITH` that change rows, foreign keys and primary keys in `ALTER TABLE`, a new column with a default, changing a column's type, views, `GRANT`, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 
