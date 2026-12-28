@@ -110,6 +110,11 @@ CROWDS = [
     on("begin", "update t set b = 11 where a = 1", "@2 with x as (update t set c = 'x' where a = 2 returning a) update t set c = 'y' where a <= 2 returning a, b, c", "commit"),
     on("begin", "update t set b = 11 where a = 1", "@2 " + RR, "@2 with x as (delete from t where a = 1 returning a) select * from x", "commit", "@2 rollback"),
     on("begin", "insert into u values (9, 9)", "@2 with x as (insert into u values (9, 1) on conflict (a) do update set b = u.b + 1 returning b) select * from x", "commit"),
+    # The tables that parts change are held like a target, also when the plan is there already.
+    on("@2 with x as (delete from t where a = 1 returning a, b), y as (insert into u select a + 20, b from x returning a) select a from y", "begin", "lock table u in share mode", "@2 with x as (delete from t where a = 1 returning a, b), y as (insert into u select a + 20, b from x returning a) select a from y", "commit", "begin", "lock table t in share mode", "@2 with x as (delete from t where a = 2 returning a, b), y as (insert into u select a + 20, b from x returning a) select a from y", "commit"),
+    on("@2 begin", "@2 with x as (delete from t where a = 3 returning a, b), y as (insert into u select a + 20, b from x returning a) select a from y", "lock table t in share mode nowait", "lock table t in row exclusive mode nowait", "lock table u in share mode nowait", "@2 commit"),
+    on("@2 begin", "@2 with x as (select a from t for update), y as (delete from t where a = 1 returning a) select count(*) from x", "lock table t in share mode nowait", "@2 commit"),
+    on("@2 with x as (update u set b = 1 where a = 1 returning a) select * from x", "drop table u", "@2 with x as (update u set b = 1 where a = 1 returning a) select * from x"),
     on("begin", "update t set b = 11 where a = 1", "@2 with x as (delete from u where a = 5), y as (delete from t where a = 1) select 1", "rollback"),
     # many rows, so that each statement stops and goes on
     ["create table t /* big */ (a int primary key, b int)", "insert into t select g, g % 7 from generate_series(1, 2000) g", "update t set b = (select count(*) from t x where x.a < 5) + b where a in (select a from t where b < 5)", "select count(*), sum(b) from t",
