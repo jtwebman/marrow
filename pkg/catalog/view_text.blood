@@ -1,0 +1,296 @@
+/// Writes a view's query down for others: with the names that things have now, and so that it means the same in any session.
+///
+/// The words stay as their author put them. Only what would mean something else by now is replaced: names of tables, types
+/// and sequences, literals such as `'now'`, and a star over a table that has more columns than it had.
+namespace catalog
+
+/// What a view does as a query. The query may call its columns otherwise than the view.
+pub struct ViewText { pub query: str, pub columns: Vec<str> }
+
+/// A piece of the text that's replaced, up to `to`.
+priv struct Piece { to: u32, text: str }
+
+priv struct Rewriting {
+    tokens: Vec<sql.Token>
+    pieces: std.BTreeMap<u32, Piece>
+}
+
+fn Sources.of_view(t: Table, move query: expr.View, who: Session) -> Sources fails { expr.Error } {
+    let .Some(body) = t.query else { fail damaged("a view without a query") }
+    Sources { views: [query], bodies: [(t.id, body.view().to_owned())], who: who.clone(), weight: t.weight() }
+}
+
+/// `names` has what the text calls each table and sequence, by number, and for types the names are in `env`.
+fn Sources.view_text(x: Sources, names: std.BTreeMap<u32, str>, env: types.Env) -> ViewText fails { expr.Error } {
+    let body = x.bodies[0].1.clone()
+    let ast = x.views[0].tree()
+    let own = body.env_in(ast, env)?
+    // The binder is to see the view's query as a statement.
+    let named = x.named()
+    for i in 0..named.len() { if named[i].home == 1 { named.push(expr.NamedTable { home: 0, ..named[i].clone() }) } }
+    let .Select { select } = ast.stmt(ast.statements[0].stmt) else { fail damaged("a view that isn't a query") }
+    let bound = bind_view(ast, select, named, x.views, own)?
+    let r = Rewriting { tokens: tokens_of(body.query.text)?, pieces: std.BTreeMap.new<u32, Piece>() }
+    let today: Vec<Table> = []
+    for y in x.all {
+        if y.home != 1 { continue }
+        match y.table {
+            .Ok(t) => today.push(t.clone())
+            .Err(e) => fail e.clone()
+        }
+    }
+    let has_more = std.BTreeSet.new<u32>()
+    for i in 0..today.len() { if !newer_columns(body.uses, i, today[i]).is_empty() { let _ = has_more.insert(today[i].id) } }
+    r.stars(ast, bound.notes.stars, has_more)?
+    r.literals(ast, bound.notes.literals, env)?
+    let moved = r.tables(ast, body, today, names)?
+    r.columns(ast, body, moved)
+    r.sequences(ast, body, names)?
+    r.types(ast, own, env)?
+    let columns: Vec<str> = []
+    for c in bound.columns { columns.push(c.name.clone()) }
+    ViewText { query: r.finish(body.query.text), columns }
+}
+
+priv fn tokens_of(text: str) -> Vec<sql.Token> fails { expr.Error } {
+    let lexer = sql.Lexer.new(text) catch { sql.Error { message, .. } => fail damaged("a view can't be read: $message") }
+    let out: Vec<sql.Token> = []
+    loop {
+        let t = lexer.read()
+        out.push(t)
+        if t.tok is .Eof { return out }
+    }
+}
+
+/// The columns that a table has got since.
+priv fn newer_columns(uses: [Use], i: u64, t: Table) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if i >= uses.len { return out }
+    for k in uses[i].columns.len()..t.columns.len() { if !t.columns[k].is_dropped { out.push(k.to_u32()) } }
+    out
+}
+
+/// The place of the token that starts there.
+priv fn Rewriting.token_at(r: Rewriting, at: u32) -> u64 fails { expr.Error } {
+    let (low, high): (u64, u64) = (0, r.tokens.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if r.tokens[middle].from < at { low = middle + 1 } else { high = middle }
+    }
+    if low == r.tokens.len() || r.tokens[low].from != at { fail damaged("a view with half a word") }
+    low
+}
+
+/// Replaces the tokens from one to another, both included.
+priv fn Rewriting.put(mut r: Rewriting, from: u64, to: u64, text: str) { r.pieces.insert(r.tokens[from].from, Piece { to: r.tokens[to].to, text: text.clone() }) }
+
+priv fn Rewriting.finish(r: Rewriting, text: str) -> str {
+    let (out, done): (str, u64) = ("", 0)
+    for (from, p) in r.pieces.entries_cloned() {
+        if from.to_u64() < done { continue }
+        out.push(text[done..from.to_u64()])
+        out.push(p.text)
+        done = p.to.to_u64()
+    }
+    out.push(text[done..])
+    out
+}
+
+/// Spells out those stars that would take in columns that are newer than the view.
+priv fn Rewriting.stars(mut r: Rewriting, ast: sql.Ast, all: [expr.NotedStar], has_more: std.BTreeSet<u32>) fails { expr.Error } {
+    for star in all {
+        if !(star.tables.any { id => has_more.contains(id) }) { continue }
+        if star.is_of_row { fail unsupported("the definition of a view with (row).*, when a table has columns that are newer than the view", 0) }
+        let words: Vec<str> = []
+        // The table's alias is what the view called it, so its name is enough.
+        let table = if star.path.is_empty() { "" } else { sql.quoted(star.path[star.path.len() - 1]) }
+        for (own, name) in star.columns {
+            let before = if !table.is_empty() { table.clone() } else if own.is_empty() { "" } else { sql.quoted(own) }
+            words.push(if before.is_empty() { sql.quoted(name) } else { "$before.${sql.quoted(name)}" })
+        }
+        let from = r.token_at(star.at)?
+        r.put(from, from + 2 * star.path.len(), std.text.join(words, ", "))
+    }
+}
+
+/// Puts the value in place of text that means something else elsewhere or at another time.
+priv fn Rewriting.literals(mut r: Rewriting, ast: sql.Ast, all: [expr.NotedLiteral], env: types.Env) fails { expr.Error } {
+    // Two sessions that agree on little. What both take for the same means that everywhere.
+    let one = types.Env { order: .Ymd, enums: env.enums.clone(), as_of: std.u32.MAX, ..types.Env.new(0, types.Zone.utc()) }
+    let .Ok(far) = try types.Zone.parse("Asia/Kolkata") else { fail damaged("no time zones") }
+    let other = types.Env { order: .Dmy, enums: env.enums.clone(), as_of: std.u32.MAX, ..types.Env.new(400 * 86_400_000_000 + 3_723_000_001, far) }
+    let plain = types.Env { order: .Mdy, ..one.clone() }
+    let sessions: [types.Env] = [one, other, plain.clone()]
+    for x in all {
+        let at = r.token_at(x.at)?
+        if !(r.tokens[at].tok is .StringLit | .UnicodeString) { fail unsupported("the definition of a view with such a literal", 0) }
+        let text: str = ast.text(r.tokens[at].text).to_owned()
+        let is_same = true
+        for e in sessions { is_same = is_same && (try types.Value.parse(x.of, text, types.NO_TYPMOD, e)) is .Ok(v) && v == x.value }
+        if !is_same { r.put(at, at, sql.quoted_text(x.value.to_text(plain))) }
+    }
+}
+
+/// Gives the tables their names of now, and back to the query those that it knows. True for each that has an alias now and
+/// had none.
+priv fn Rewriting.tables(mut r: Rewriting, ast: sql.Ast, body: ViewBody, today: [Table], names: std.BTreeMap<u32, str>) -> Vec<bool> fails { expr.Error } {
+    let places = ast.tables_named(ast.statements[0].stmt)
+    if places.len() != body.uses.len() || today.len != body.uses.len() { fail damaged("a view that reads something else than it says") }
+    let named = std.BTreeSet.new<str>()
+    for name in ast.columns_named() { let _ = named.insert(name.clone()) }
+    let joined = ast.names_joined()
+    for name in joined.names { let _ = named.insert(name.clone()) }
+    let joins_by_name = joined.is_natural
+    let out: Vec<bool> = []
+    for i in 0..places.len() {
+        let u = body.uses[i]
+        let from = ast.from(places[i])
+        let first = r.token_at(from.at)?
+        if r.tokens[first].tok is .Only { first += 1 }
+        if r.tokens[first].tok is .LParen { first += 1 }
+        let last = first
+        while r.tokens[last + 1].tok is .Dot { last += 2 }
+        let name = names.get_cloned(u.table) ?? fail damaged("table ${u.table} is missing")
+        let given: u64 = if from.alias is .Some(a) { a.columns.len.to_u64() } else { 0 }
+        let columns = known_columns(u, today[i], given, named, joins_by_name)
+        let is_renamed = today[i].name != u.name
+        out.push(from.alias.is_none() && (is_renamed || columns.is_some()))
+        r.put(first, last, if from.alias.is_none() && (is_renamed || columns.is_some()) { "$name AS ${sql.quoted(u.name)}${listed_names(columns ?? [], "(")}" } else { name })
+        let .Some(more) = columns else { continue }
+        if from.alias is .None { continue }
+        let alias = last + 1
+        if r.tokens[alias].tok is .As { alias += 1 }
+        let end = if given == 0 { alias } else { alias + 2 * given }
+        // What's there stays, and the others come behind it.
+        let kept = r.tokens[end].text
+        r.put(end, end, "${sql.quoted(ast.text(kept).to_owned())}${listed_names(more, if given == 0 { "(" } else { ", " })}")
+    }
+    out
+}
+
+priv fn listed_names(names: [str], before: str) -> str {
+    if names.len == 0 { return "" }
+    let all: Vec<str> = []
+    for n in names { all.push(sql.quoted(n)) }
+    "$before${std.text.join(all, ", ")}${if before == "(" { ")" } else { "" }}"
+}
+
+/// The names that the query has for the table's columns behind the first `given`, or nothing if it can do without: they're
+/// what the columns are called, and none that's newer is in the way of a name that the query uses.
+priv fn known_columns(u: Use, t: Table, given: u64, named: std.BTreeSet<str>, joins_by_name: bool) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let is_needed = false
+    let seen: u64 = 0
+    let next: u64 = 0
+    for i in 0..t.columns.len() {
+        if t.columns[i].is_dropped { continue }
+        seen += 1
+        if seen <= given { continue }
+        let is_known = i < u.columns.len() && !u.columns[i].is_empty()
+        if is_known {
+            is_needed = is_needed || u.columns[i] != t.columns[i].name
+            out.push(u.columns[i].clone())
+            continue
+        }
+        is_needed = is_needed || joins_by_name || named.contains(t.columns[i].name)
+        loop {
+            next += 1
+            if !u.columns.contains("?new$next?") { break }
+        }
+        out.push("?new$next?")
+    }
+    if is_needed { .Some(out) } else { .None }
+}
+
+/// `s.t.a` can't be said any more once `t` has an alias, or when it's in another schema.
+priv fn Rewriting.columns(mut r: Rewriting, ast: sql.Ast, body: ViewBody, has_alias: [bool]) {
+    if !(has_alias.any { x => x }) { return }
+    for (at, parts) in ast.places_of_columns() {
+        if parts != 3 { continue }
+        let .Ok(first) = try r.token_at(at) else { continue }
+        let schema = ast.text(r.tokens[first].text).to_owned()
+        let table = ast.text(r.tokens[first + 2].text).to_owned()
+        for i in 0..body.uses.len() {
+            if !has_alias[i] || body.uses[i].schema != schema || body.uses[i].name != table { continue }
+            r.put(first, first + 2, sql.quoted(table))
+            break
+        }
+    }
+}
+
+priv fn Rewriting.sequences(mut r: Rewriting, ast: sql.Ast, body: ViewBody, names: std.BTreeMap<u32, str>) fails { expr.Error } {
+    let known = body.query.named_sequences(ast)?
+    for (name, at) in ast.places_of_sequences() {
+        for (other, id) in known {
+            if other != name { continue }
+            let now = names.get_cloned(id) ?? fail damaged("sequence $id is missing")
+            let place = r.token_at(at)?
+            if now != name { r.put(place, place, sql.quoted_text(now)) }
+        }
+    }
+}
+
+/// `own` knows what the names in the query mean, and `env` what the types are called now.
+priv fn Rewriting.types(mut r: Rewriting, ast: sql.Ast, own: types.Env, env: types.Env) fails { expr.Error } {
+    for (schema, name, at, parts) in ast.places_of_types() {
+        let .Some(.Is(of)) = own.meaning_of(schema, name) else { continue }
+        if enum_in(of).is_none() { continue }
+        let first = r.token_at(at)?
+        let last = first + 2 * (parts.to_u64() - 1)
+        let now = env.name_of(of)
+        if !(of is .Array(_)) { r.put(first, last, now) }
+        // `mood[] '{sad}'` isn't in the language.
+        else if r.tokens[last + 1].tok is .StringLit { r.put(first, last + 1, "cast(${sql.quoted_text(ast.text(r.tokens[last + 1].text).to_owned())} as $now)") }
+        else { r.put(first, last, now) }
+    }
+}
+
+// ---- for a session ----
+
+/// The tables that a view reads and those that they read, with its own query first. Nothing if `most` bytes are too few.
+fn Reader.sources_of(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, t: Table, most: u64) -> Option<Sources> fails { store.Stop, expr.Error } {
+    let .Some(query) = t.read_query(most)? else { return .None }
+    let out = Sources.of_view(t, move query, x)?
+    let cache = Cache.new()
+    while out.is_wanting([]) {
+        let found: Result<Table, expr.Error> = try { .Ok(r.find_in_view(s, mut w, v, x, mut out, mut cache)?) } catch {
+            e: expr.Error => .Err(e)
+            _ => ?
+        }
+        let query: Option<expr.View> = .None
+        if found is .Ok(one) && one.query.is_some() && out.view_of(one.id).is_none() {
+            query = one.read_query(most)?
+            if query.is_none() { return .None }
+        }
+        out.add([], move found, move query)
+        if out.weight > most { return .None }
+    }
+    .Some(out)
+}
+
+/// A view's query as `pg_get_viewdef` gives it.
+fn Reader.view_definition(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, t: Table, most: u64) -> str fails { store.Stop, expr.Error } {
+    let .Some(sources) = r.sources_of(s, mut w, v, x, t, most)? else { fail expr.out_of_memory() }
+    let env = x.env.clone()
+    env.most = most
+    env.enums = t.enums.clone()
+    for one in sources.all { if one.table is .Ok(table) { know_enums(mut env, table) } }
+    r.show_enums(s, mut w, v, x, mut env.enums)?
+    sources.settle(env)?
+    let names = std.BTreeMap.new<u32, str>()
+    for i in 0..sources.all.len() {
+        let one = sources.all[i]
+        if one.home != 1 || !(one.table is .Ok(_)) { continue }
+        let .Ok(table) = one.table else { continue }
+        names.insert(table.id, r.shown(s, mut w, v, x, table.id, table.schema, table.name)?)
+    }
+    let .Some(body) = t.query else { fail damaged("a view without a query") }
+    for q in body.view().query.sequences { names.insert(q, r.name_at(s, mut w, v, x, .Regclass, q)?) }
+    let text = sources.view_text(names, env)?
+    let own: Vec<str> = []
+    for c in t.columns { own.push(c.name.clone()) }
+    if own == text.columns { return "${text.query};" }
+    let all: Vec<str> = []
+    for name in own { all.push(sql.quoted(name)) }
+    "SELECT * FROM (${text.query}\n) AS ${sql.quoted(t.name)}(${std.text.join(all, ", ")});"
+}
