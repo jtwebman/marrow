@@ -893,7 +893,7 @@ def allowed(statement, a, b, before, script):
             return "an index's expression as it was written"
     if "ok\tCREATE INDEX" in before or "ok\tDROP INDEX" in before or re.match(r"(create|drop) .*index", statement):
         # What a savepoint took is held until the transaction ends.
-        if "ok\tSAVEPOINT" in before and (b == "waits" or "\t@" in a and "\t@" not in b):
+        if "ok\tSAVEPOINT" in before and (b in ("waits", "busy") or "\t@" in a and "\t@" not in b):
             return "a table is held for longer"
         if "err\t40001" in b:
             return "a table that others changed"
