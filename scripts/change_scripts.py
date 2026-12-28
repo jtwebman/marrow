@@ -55,6 +55,9 @@ ENDS = [
          "insert into t values (1, 1, 'n'), (2, 2, 'm'), (3, 3, 'k') on conflict (a) do update set c = excluded.c where t.a in (select a from u where b = 200) returning a", "insert into t values (1, 1, 'n') on conflict (a) do update set b = (select a from u)",
          "insert into t select a, b, c from u on conflict (a) do update set b = excluded.b, d = (select count(*) from t x where x.b >= 100) returning *", "with q as (select max(b) n from t) insert into t values (1), (2) on conflict (a) do update set b = (select n from q) + t.a returning (select n from q), b",
          "insert into t values (1), (1) on conflict (a) do update set b = (select max(b) + 1 from t)", "insert into t values (1), (7) on conflict do nothing returning (select count(*) from t)"),
+    # A mistake in a later row, when RETURNING has told about the ones before.
+    each("insert into t values (11, 21), (12, (select b from u)) returning b", "insert into t values (11, 21), (12, (select 1 / (a - a) from u where a = 1)) returning a, (select count(*) from t)",
+         "insert into t (a, b) select a + 10, case when a > 1 then (select b from u) end from u on conflict do nothing returning b"),
 ]
 # What the transaction did before does show, and what the statement does itself doesn't.
 OWN = [

@@ -1042,6 +1042,8 @@ def for_those_who_waited(a, b, before, script):
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
+    if b.startswith("err\tXX"):
+        return None
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
     if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5] and a.rstrip("\t").split("\t")[6:] == b.rstrip("\t").split("\t")[6:]:
