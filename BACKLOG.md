@@ -6,7 +6,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-28)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, grouping, queries in queries, `UNION`, `WITH` and `WITH RECURSIVE`), numbers that count up, generated columns, text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql` and the drivers and ORMs under `compat/` can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac. The Mac's Docker is off, so ARM Linux wasn't in the last runs.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. For 0.0.2 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. On branches: S6-4 (indexes), S4-3c (system tables), the rest of S6-2, S6-3b, and S4-3i (regular expressions).
+- 0.0.1 is out. For 0.0.2 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. Also S6-4 (indexes). On branches: S4-3c (system tables), the rest of S6-2, S6-3b, and S4-3i (regular expressions).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
@@ -576,7 +576,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: a series of a billion takes no more memory than one of ten, and random calls give the same rows as stock.
 
 ### S6-4 Indexes that aren't unique
-- status: doing
+- status: done
+- landed 2026-12-28: `CREATE INDEX` and `DROP INDEX` with all of the above. How a way to the rows is chosen: `docs/queries.md` and `pkg/run/choice.blood`. Not yet: `CONCURRENTLY`, and merging or `BitmapAnd` of several indexes.
 - deps: S3-4d
 - do: `CREATE INDEX`, `DROP INDEX`, several columns, `DESC`, expressions, `WHERE`, `INCLUDE`. The planner uses them for equality, ranges and order.
 - done when: the storage tests with crashes and random changes run with such indexes, every index has exactly its table's rows, and each query gives the same rows with and without them.
