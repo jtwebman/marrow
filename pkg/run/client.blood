@@ -21,7 +21,7 @@ struct Modes { keeps_snapshot: bool, read_only: bool }
 struct Usual { modes: Modes, limits: Limits }
 
 /// Read-only mode that began after it ends with it.
-struct Savepoint { name: str, last: Option<row.Past>, mark: u64, read_only: bool }
+struct Savepoint { name: str, last: Option<row.Past>, mark: u64, read_only: bool, checks: Standing }
 
 /// What becomes of the settings when the transaction, or a part of it, has ended.
 @derive(Copy)
@@ -91,6 +91,8 @@ pub struct Client {
     promise: Option<Promise>
     /// It reads for later, so what goes wrong is told then, and harms nothing now.
     reads_ahead: bool
+    /// A COMMIT waits for deferred checks, and says whether another transaction follows.
+    ends: Option<bool>
     /// The session has the prepared statement that's to go.
     may_deallocate: bool
     /// What was begun this deep in the transaction, or deeper, is over.
@@ -148,7 +150,7 @@ priv enum Copied { No, Begun, Going }
 priv enum Answer { Tag { tag: str }, Error { error: expr.Error } }
 
 @derive(Copy)
-priv enum Phase { Start, Show, Look, Tidy, Run, Bond, Change, Finish, Say }
+priv enum Phase { Start, Show, Look, Tidy, Defer, Run, Bond, Change, Finish, Say }
 
 /// After so many rows found by key, a join reads the whole table instead. It goes by the table's size otherwise.
 pub fn Client.limit_looks(mut c: Client, n: u64) { c.most_looks = .Some(n) }
@@ -160,7 +162,7 @@ pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     all.at_login("transaction_timeout", "0")
     Client {
         session, settings: all, settles: .None, shown: .None, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: Usual { modes, limits: Limits { statement: 0, lock: 0, transaction: 0, idle_in: 0, idle: 0 } }, keeps_time: false, ended: 0, kept: .None, savepoints: [], cache: catalog.Cache.of(most_memory / 256), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
-        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, most_looks: .None, paid: 0, paid_tables: 0, paid_block: 0, paid_settings: 0, outline: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, sources: Sources {}, must_check: false, planned: .None, bonds: Bonds.new(), may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], built: [], found: [], change: .None, build: [], clerk: Clerk.new(), drawn: Drawn.nothing(), answer: .None
+        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, ends: .None, may_deallocate: false, undone: .None, known: .None, most_memory, most_looks: .None, paid: 0, paid_tables: 0, paid_block: 0, paid_settings: 0, outline: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, sources: Sources {}, must_check: false, planned: .None, bonds: Bonds.new(), may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], built: [], found: [], change: .None, build: [], clerk: Clerk.new(), drawn: Drawn.nothing(), answer: .None
     }
 }
 
@@ -292,7 +294,9 @@ pub fn Client.set_aside(mut c: Client) -> Aside {
     if c.is_open { c.in_batch = true }
     c.doing = .Say
     c.answer = .None
-    Aside { own: std.mem.take(mut c.own), bonds: std.mem.replace(mut c.bonds, Bonds.new()), clerk: std.mem.replace(mut c.clerk, Clerk.new()), planned: std.mem.take(mut c.planned), run: std.mem.take(mut c.run), until: c.until, paid: std.mem.replace(mut c.paid, 0) }
+    let bonds = std.mem.replace(mut c.bonds, Bonds.new())
+    c.bonds.late = std.mem.replace(mut bonds.late, Late.new())
+    Aside { own: std.mem.take(mut c.own), bonds, clerk: std.mem.replace(mut c.clerk, Clerk.new()), planned: std.mem.take(mut c.planned), run: std.mem.take(mut c.run), until: c.until, paid: std.mem.replace(mut c.paid, 0) }
 }
 
 /// Goes on with a query that was set aside in the same transaction.
@@ -306,7 +310,10 @@ pub fn Client.take_up(mut c: Client, move a: Aside) {
     c.reads_ahead = false
     c.until = until
     c.own = own
-    c.bonds = bonds
+    // What this one knows about tables goes, and is paid back once the statement is over.
+    let others = std.mem.replace(mut c.bonds, bonds)
+    c.bonds.late = others.late
+    c.bonds.paid += others.paid
     c.clerk = clerk
     // The transaction may have let go of them, by going back to a savepoint.
     c.clerk.known.clear()
@@ -468,7 +475,7 @@ priv fn Client.pay_for_settings(mut c: Client, s: store.Store, mark: u64) fails 
 fn Client.lasting(c: Client) -> u64 { c.settings.weight() + c.drawn.weight() }
 
 /// What it has paid for.
-pub fn Client.held(c: Client) -> u64 { c.paid + c.paid_tables + c.paid_block + c.paid_settings + c.bonds.paid }
+pub fn Client.held(c: Client) -> u64 { c.paid + c.paid_tables + c.paid_block + c.paid_settings + c.bonds.paid + c.bonds.late.purse.held }
 
 /// Gives back what it holds, before it's dropped.
 pub fn Client.free(mut c: Client, s: store.Store) {
@@ -487,6 +494,7 @@ priv fn Client.forget_block(mut c: Client, s: store.Store) {
     c.savepoints.clear()
     c.fresh.clear()
     c.built.clear()
+    c.bonds.late.close(s)
     s.give_memory(std.mem.replace(mut c.paid_block, 0))
 }
 
@@ -523,6 +531,11 @@ priv fn Client.advance(mut c: Client, s: store.Store, mut w: store.Worker, ast: 
         }
         .Tidy => {
             let failed = c.attempt_tidy(s, mut w, ast)?
+            if failed is .Some(error) { c.refuse(error.clone()) }
+            .None
+        }
+        .Defer => {
+            let failed = c.attempt_deferring(s, mut w, ast)?
             if failed is .Some(error) { c.refuse(error.clone()) }
             .None
         }
@@ -643,7 +656,9 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
         .CreateTable(_) | .CreateSchema { .. } | .CreateIndex { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .Drop { .. } | .Truncate { .. } => {
             if c.modes.read_only { return c.fail_with("25006", "cannot execute ${word_for(stmt)} in a read-only transaction") }
             c.keep_snapshot(s)
-            c.change = .Some(catalog.Change.new(ast, c.stmt, c.txn))
+            let change = catalog.Change.new(ast, c.stmt, c.txn)
+            change.awaited = c.bonds.late.tables()
+            c.change = .Some(change)
             c.doing = .Change
         }
         .Begin { modes } => {
@@ -659,9 +674,11 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
         .Rollback { chain } => return c.end_block(s, false, chain)
         .Savepoint { name } => {
             if !(c.state is .Open) { return c.fail_with("25P01", "SAVEPOINT can only be used in transaction blocks") }
-            if !s.take_memory(SAVEPOINT_COST, .Ordinary) { return c.fail_with("53200", "out of memory") }
-            c.paid_block += SAVEPOINT_COST
-            c.savepoints.push(Savepoint { name: ast.text(name).to_owned(), last: c.txn.last, mark: c.settings.mark(), read_only: c.modes.read_only })
+            let checks = c.bonds.late.standing()
+            let cost = SAVEPOINT_COST + checks.weight()
+            if !s.take_memory(cost, .Ordinary) { return c.fail_with("53200", "out of memory") }
+            c.paid_block += cost
+            c.savepoints.push(Savepoint { name: ast.text(name).to_owned(), last: c.txn.last, mark: c.settings.mark(), read_only: c.modes.read_only, checks })
             return c.say("SAVEPOINT")
         }
         .Release { name } => {
@@ -675,6 +692,11 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
         .RollbackTo { name } => {
             if c.state is .Idle { return c.fail_with("25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks") }
             let .Some(i) = c.savepoint(ast.text(name).to_owned()) else { return c.fail_with("3B001", "savepoint \"${ast.text(name)}\" does not exist") }
+            let back: Result<(), expr.Error> = try c.bonds.late.go_back(s, c.savepoints[i].checks.clone())
+            if back is .Err(e) {
+                c.refuse(e.clone())
+                return .None
+            }
             c.savepoints.truncate(i + 1)
             c.fresh = c.fresh.filter { x => x.1 <= i }
             c.undone = .Some(i + 1)
@@ -684,6 +706,10 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
             c.settles = .Some(.Undo { to: c.savepoints[i].mark })
             let _ = c.say("ROLLBACK")
             return .Some(.End { how: .UndoTo { last } })
+        }
+        .SetConstraints { .. } => {
+            if c.state is .Idle && !c.in_batch { c.warn("25P01", "SET CONSTRAINTS can only be used in transaction blocks") }
+            c.doing = .Defer
         }
         .Deallocate { name } => {
             c.keep_snapshot(s)
@@ -764,8 +790,18 @@ priv fn Client.end_block(mut c: Client, s: store.Store, commits: bool, chain: bo
         c.warn("25P01", "there is no transaction in progress")
     }
     let good = commits && !(was is .Failed)
-    c.ended += 1
     if c.savepoints.len() > 0 { c.modes = Modes { read_only: c.savepoints[0].read_only, ..c.modes } }
+    if good && c.bonds.late.is_due(.None) {
+        // From here on it's like a transaction of one statement: a check that fails undoes all of it.
+        c.ends = .Some(chain)
+        c.savepoints.clear()
+        c.state = .Idle
+        c.more = false
+        c.holds = false
+        c.finish_with("COMMIT")
+        return .None
+    }
+    c.ended += 1
     c.forget_block(s)
     c.has_read = false
     c.in_batch = false
@@ -785,6 +821,15 @@ priv fn Client.finish(mut c: Client, s: store.Store) -> Option<Reply> {
     let failed = c.answer is .Some(.Error { .. })
     if c.state is .Idle {
         if !failed && (c.more || c.holds) { return .None }
+        if !failed && c.bonds.late.is_due(.None) {
+            c.bonds.catch_up(c.most_memory, .None)
+            c.doing = .Bond
+            return .None
+        }
+        if std.mem.take(mut c.ends) is .Some(chain) {
+            c.ended += 1
+            if chain && !failed { c.state = .Open }
+        }
         c.forget_block(s)
         c.has_read = false
         c.in_batch = false
@@ -828,6 +873,34 @@ priv fn Client.attempt_tidy(mut c: Client, s: store.Store, mut w: store.Worker, 
         e: expr.Error => .Some(e)
         _ => ?
     }
+}
+
+priv fn Client.attempt_deferring(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast) -> Option<expr.Error> fails { store.Stop } {
+    try {
+        c.defer_checks(s, mut w, ast)?
+        .None
+    } catch {
+        e: expr.Error => .Some(e)
+        _ => ?
+    }
+}
+
+/// SET CONSTRAINTS.
+priv fn Client.defer_checks(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast) fails { store.Stop, expr.Error } {
+    let .SetConstraints { names, deferred } = ast.stmt(c.stmt) else { return }
+    let rules: Option<Vec<u32>> = .None
+    if names.len > 0 {
+        // Like everything about definitions, it goes by what's there now.
+        if c.own.is_none() { c.own = .Some(s.snapshot(c.until)) }
+        let .Some(at) = c.own else { return }
+        rules = .Some(c.reader.constraints_named(s, mut w, store.View { at, txn: c.txn.id }, c.session, ast, names, deferred)?)
+    }
+    c.bonds.begin(c.most_memory)
+    c.bonds.late.set(s, rules, deferred)?
+    c.finish_with("SET CONSTRAINTS")
+    if deferred || !c.bonds.late.is_due(rules) { return }
+    c.bonds.catch_up(c.most_memory, rules)
+    c.doing = .Bond
 }
 
 /// VACUUM or ANALYZE.
