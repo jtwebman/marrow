@@ -104,6 +104,21 @@ A query on one table goes straight from the table to its answer. Everything else
 
 `UPDATE .. FROM` and `DELETE .. USING` first run the whole join, with the changed table's key as one more column, and sort what comes out by that key (`pkg/run/matching.blood`). Then each row is changed once, for the first of its matches that works. If someone changed the row since, the conditions are checked again with the row as it is now and the same rows of the other tables, as Postgres does.
 
+## Foreign keys
+
+`pkg/run/bonds.blood` looks after them while a statement changes rows, on both sides.
+
+- **A row that refers to another keeps that one's key** (`Store.keep_key`, R48 to R51 in `docs/storage.md`), as soon as the row is there. Until the transaction ends nobody else can delete that row or give it another key, but they can change the rest of it, and any number of transactions can keep the same key. That's what `FOR KEY SHARE` does in Postgres. The key is looked up in the index that the constraint relies on, and a statement remembers about a thousand of those it has found.
+- **If the other row isn't there yet,** the row joins a queue, and is looked at again once the statement's own rows are done. So a table that refers to itself can get its rows in any order.
+- **A key that goes or changes joins the same queue.** Then, one key after another:
+  - `NO ACTION`: it's fine if another row has the key by now. If not, no row may refer to it.
+  - `RESTRICT`: no row may refer to it.
+  - `CASCADE`, `SET NULL` and `SET DEFAULT` run an ordinary `DELETE` or `UPDATE` of the rows that refer to it, planned once for each statement and constraint. So it uses an index on those columns if there is one, waits, checks and files rows like any other statement, and **what it changes joins the end of the queue.** Nothing gets deeper, however long a chain of tables is.
+- **Give the referring columns an index** if rows of the other table are ever deleted or get another key. As in Postgres nobody makes one for you, and without it each such key reads the whole table.
+- **The queue** holds one record for each such row and key. What doesn't fit in the statement's memory goes to the temporary file.
+- **Both tables are held** as long as the transaction changes rows that matter to the constraint, so neither can be dropped, emptied or altered meanwhile. `CREATE TABLE .. REFERENCES` waits for those who change the other table.
+- **Repeatable read:** a row can only refer to one that the transaction's snapshot shows (`23503`), and one that was deleted since is `40001`. `CASCADE` and the others look for rows with a new snapshot, and stop with `40001` if one of them was added or changed since the transaction's own.
+
 ## Rows that must be held
 
 A sort, an `INSERT` that reads its own table and an `UPDATE` or `DELETE` that may move rows have to hold rows before they can go on. Each statement has a share of memory for them. What's over goes to `app.db-temp` (see `docs/storage.md`).
@@ -172,6 +187,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `b = 100 and c = (select ..)` with an index on `(b, c)`: no row has that `b`, and the inner query fails | Fails (`21000`) if it uses the index, and gives no rows if it reads the table | Uses the index, so it fails |
 | A partial index's condition has several parts, and one fails for a new row that another part rules out | Fails, if the failing part was written first | Works out the cheapest part first, so the row may go in |
 | Conditions contradict each other, as in `a * 2 = 0 and a * 2 = 29`, and working them out fails for some row | May notice, and read no rows | Reads them, and fails with `22003` |
+| `ON DELETE SET DEFAULT`, and the default is the key that was deleted | "update or delete on table .." | "insert or update on table ..", with the same `23503` |
 | Several rows can't be stored | Complains about the first in its order | Complains about the first in ours |
 | `DROP` or `TRUNCATE` of something that an open transaction has only read | Waits for it, and those who want to read wait for the `DROP` | Doesn't wait. The transaction goes on with what its snapshot has |
 | `nextval` in a query in `FROM`, with a `WHERE` around it on its other columns | May drop rows first, and so take fewer numbers | Takes a number for each row |
@@ -209,6 +225,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
+- `DEFERRABLE` constraints, foreign keys that are added by `ALTER TABLE`, and a dump of a database that has foreign keys.
 - Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
@@ -224,6 +241,7 @@ These get `0A000`:
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
 - **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
+- **Foreign keys** (`KIND=foreign scripts/sql-diff.sh`, `pkg/marrow/foreign_tests.blood`): random tables that refer to each other and themselves with every action, changed by one or three clients, against stock. Then six threads change them at both isolation levels, and no snapshot may ever show a row that refers to nothing. After a crash or a disk fault no cascade may be there by half.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.
 - **With and without indexes** (`apps/sql_diff/index_tests.blood`): the same random statements in two databases, one with indexes that come and go. Every query must give the same rows, in the same order if it asks for one.
 - **Building indexes** (`apps/sql_diff/build_tests.blood`): a table that doesn't fit in memory gets its indexes while others commit and snapshots are cut off, and must still get an entry for every row.

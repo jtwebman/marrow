@@ -1,0 +1,154 @@
+/// Foreign keys with many threads, and with crashes.
+namespace marrow
+
+const FAMILY: str = "create table homes (id int primary key, code int unique, pad text); create table people (id int primary key, home int references homes on delete cascade on update cascade, code int references homes (code) on delete set null on update cascade, boss int references people on delete set null); create table pets (id int primary key, home int references homes, owner int references people on delete cascade on update cascade); create index on people (home); create index on pets (owner)"
+
+/// Counts the rows that refer to one that isn't there. It's one statement, so it sees one moment.
+const ORPHANS: str = "select (select count(*) from people x left join homes h on h.id = x.home where x.home is not null and h.id is null) + (select count(*) from people x left join homes h on h.code = x.code where x.code is not null and h.id is null) + (select count(*) from people x left join people b on b.id = x.boss where x.boss is not null and b.id is null) + (select count(*) from pets x left join homes h on h.id = x.home where x.home is not null and h.id is null) + (select count(*) from pets x left join people b on b.id = x.owner where x.owner is not null and b.id is null)"
+
+/// Changes a row or a few, any of which others may need.
+fn stir(mut r: std.rand.Rng) -> str {
+    let (a, b, c) = (r.below(12), r.below(12), r.below(12))
+    match r.below(14) {
+        0 | 1 => "insert into homes values ($a, ${r.below(12)}, 'x')"
+        2 | 3 | 4 => "insert into people values ($a, $b, $c, ${if r.below(2) == 0 { "null" } else { "${r.below(12)}" }})"
+        5 | 6 => "insert into pets values ($a, $b, $c)"
+        7 => "delete from homes where id = $a"
+        8 => "delete from people where id = $a"
+        9 => "update homes set id = $a where id = $b"
+        10 => "update homes set code = $a, pad = pad || 'y' where id = $b"
+        11 => "update people set id = $a, home = $b where id = $c"
+        12 => "delete from pets where id > $a"
+        _ => "update pets set home = $a where owner = $b"
+    }
+}
+
+/// How many statements worked, or what went wrong.
+fn crowd_on(db: Db, seed: u64) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let good: u64 = 0
+    for _ in 0u64..60 {
+        let is_block = r.below(2) == 0
+        if is_block && (try c.run(if r.below(2) == 0 { "begin" } else { "begin isolation level repeatable read" })).is_err() { return .Err("no block") }
+        let steps = if is_block { 1 + r.below(4) } else { 1 }
+        for _ in 0..steps {
+            let line = if r.below(8) == 0 { ORPHANS } else { stir(mut r) }
+            match try c.query(line, []) {
+                .Ok(rows) => {
+                    good += 1
+                    if line == ORPHANS && number(rows, 0, 0) != 0 { return .Err("${number(rows, 0, 0)} orphans") }
+                }
+                .Err(e) => {
+                    let codes: Vec<str> = ["23505", "23503", "40001", "40P01", "55P03"]
+                    if !codes.contains(e.code) { return .Err("$line: ${e.code} ${e.message}") }
+                    break
+                }
+            }
+        }
+        if is_block && (try c.run(if r.below(5) == 0 { "rollback" } else { "commit" })).is_err() { return .Err("no end") }
+    }
+    .Ok(good)
+}
+
+test "whatever threads do to them at once, no row ever refers to one that isn't there" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 32, most_connections: THREADS + 1, lock_wait_ms: 2000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run(FAMILY)?
+        let all = crew.Crew.new(THREADS)
+        let went = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+            all.gather()
+            crowd_on(db, seed * 100 + who)
+        })
+        let good: u64 = 0
+        for x in went {
+            match x {
+                .Ok(n) => good += n
+                .Err(why) => std.test.fail_msg(why)
+            }
+        }
+        assert good > 100
+        std.test.assert_eq("orphans", asked(mut c, ORPHANS), "0")
+        std.test.assert_eq("blocks and calls", db.house.store.temp_used(), (0u64, 0u64))
+    }
+}
+
+// ---- crashes ----
+
+priv layer Related: faultdisk.Scenario needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } { if (try relate(script)) is .Err(e) { fail faultdisk.Stopped { why: "${e.code} ${e.message}" } } }
+    fn reopen(script: u64) -> faultdisk.Found { match try check_related(script) { .Ok(found) => found, .Err(e) => .Refused { why: "${e.code} ${e.message}" } } }
+}
+
+const SHOWS_ALL: str = "select 1, id, code, 0, 0 from homes union all select 2, id, home, code, boss from people union all select 3, id, home, owner, 0 from pets order by 1, 2"
+
+/// A step fails by itself in the same way each time, or for a reason that ends the script.
+fn relate_step(mut c: Connection, script: u64, step: u64) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    if step == 0 {
+        let _ = c.run("$FAMILY; create table steps (n int); insert into steps values (0); insert into homes select x, x, '' from (values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11)) v (x); insert into people select id, id / 2, id / 3, id / 2 from homes; insert into pets select id, id / 2 + 6, id from homes")?
+        return
+    }
+    let r = std.rand.seeded(std.hash.mix64(script ^ step << 40))
+    let _ = c.run("begin")?
+    for i in 0u64..4 {
+        let _ = c.run("savepoint s")?
+        let line = stir(mut r)
+        if (try c.run(line)) is .Err(e) {
+            if !e.code.starts_with("23") { fail e.clone() }
+            let _ = c.run("rollback to s")?
+        }
+    }
+    let _ = c.run("update steps set n = $step; commit")?
+}
+
+fn relate(script: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } fails { expr.Error } {
+    let db = open("app.db", Options { memory_mb: 13 })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    for step in 0..STEPS {
+        faultdisk.Ledger.started(step + 1)
+        relate_step(mut c, script, step)?
+        faultdisk.Ledger.confirmed(step + 1)
+    }
+}
+
+fn check_related(script: u64) -> faultdisk.Found needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.Error } {
+    let is_there = (try std.sys.Fs.exists("app.db")).ok() ?? false
+    if !is_there { return .Shows { commits: [] } }
+    let db = open("app.db", Options { create: false, memory_mb: 13 })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let steps = match try c.query("select n from steps", []) {
+        .Ok(r) => shown(r)
+        .Err(e) => {
+            if e.code == "42P01" { return .Shows { commits: [] } }
+            fail e.clone()
+        }
+    }
+    let last = std.num.parse_u64(steps) ?? { return .Broken { why: "the count is $steps" } }
+    let orphans = shown(c.query(ORPHANS, [])?)
+    if orphans != "0" { return .Broken { why: "$orphans orphans" } }
+    let has = shown(c.query(SHOWS_ALL, [])?)
+    provide { std.sys.MemFs } {
+        let other = open("app.db", Options { memory_mb: 13 })?
+        defer other.close()
+        let d = other.connect()?
+        defer d.close()
+        for step in 0..=last { relate_step(mut d, script, step)? }
+        if shown(d.query(SHOWS_ALL, [])?) != has { return .Broken { why: "after ${last + 1} commits the tables are wrong" } }
+    }
+    let commits: Vec<u64> = []
+    for n in 1..=last + 1 { commits.push(n) }
+    .Shows { commits }
+}
+
+test "a crash or disk fault leaves nothing half cascaded" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live, Related } { faultdisk.random(seed, 1, 12).expect_passed() }
+}
