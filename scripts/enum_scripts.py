@@ -75,6 +75,16 @@ CHOSEN = [
     [MOOD, "create table t (m mood)", "insert into t values ('ok')", "begin", "drop type mood cascade", "@2 select * from t", "@3 insert into t values ('sad')", "rollback", "@2 commit", "select count(*) from t", "begin", "insert into t values ('happy')", "@2 drop type mood", "@2 drop type mood cascade", "commit", "select count(*) from t", "select * from t limit 1"],
     [MOOD, "create table t (id int, m mood default 'ok')", "create table u (m mood)", "drop type if exists nope, mood cascade", "drop type if exists nope, mood cascade", "alter table t add m int default 3", "select * from t"],
     [MOOD, "create table p (m mood primary key, n int)", "create table c (id int, m mood references p)", "drop type mood", "drop type mood cascade", "select n from p", "select * from c"],
+    # a primary key that goes, so that the rows stand in another order
+    [MOOD, "create table p (id int, m mood, n int unique, t text, primary key (m, id))", "create index on p (t)", "create index on p (n) include (t)", "create table c (id int primary key, m mood, n int references p (n), foreign key (m, id) references p)", "comment on constraint p_pkey on p is 'gone'", "insert into p select i, case i % 3 when 0 then 'sad' when 1 then 'ok' else 'happy' end::mood, i * 2, repeat('x', 900) || i from generate_series(1, 300) i",
+     "insert into c values (1, 'ok', 2), (2, 'happy', null)", "drop type mood", "begin", "drop type mood cascade", "select count(*), sum(id), sum(length(t)) from p", "rollback", "select m, count(*) from p group by m order by m", "drop type mood cascade", *LEFT, "select id, n, length(t) from p where n = 40", "select count(*), sum(id), sum(length(t)) from p", "insert into p values (1, 2, 'x')", "insert into p values (1, 1000, 'x')", "insert into p (n) values (1002)", "select id, n from p where t = 'x'",
+     "update p set n = n + 1 where id = 1 returning id, n", "delete from p where id > 200", "select count(*) from p", "select * from c order by id", "alter table p add primary key (n)", *LEFT],
+    [MOOD, "create table p (m mood primary key)", "create table u (m mood primary key, l mood[], n int default 5)", "create table c (id int primary key, m mood)", "insert into p values ('ok'), ('sad')", "insert into u values ('happy', '{ok}')", "insert into c values (1, 'ok')", "drop type mood cascade", *LEFT, "select count(*) from p", "select * from u", "select * from c", "insert into u values (default) returning *", "insert into p default values", "select count(*) from p"],
+    ["create type k as enum ('a', 'b')", "create type l as enum ('p', 'q')", "create table t (x k primary key, y l, z int)", "create table u (y l primary key, x k)", "insert into t values ('a', 'q', 1), ('b', 'p', 2)", "insert into u values ('q', 'b'), ('p', null)", "begin", "alter table t add w l default 'q'", "drop type k cascade", "select * from t order by z", "savepoint s", "drop type l cascade", "select * from t order by z", "rollback to s", "select * from u order by y", "commit", "select * from t order by z", "drop type l cascade", "select * from t order by z", "select count(*) from u"],
+    ["create schema s", "create type s.k as enum ('a', 'b')", "create table t (x s.k primary key, y int)", "create table s.p (id int primary key)", "insert into t values ('b', 1), ('a', 2)", "drop schema s cascade", *LEFT, "select * from t order by y"],
+    [MOOD, "create table t (m mood primary key, n int)", "insert into t values ('ok', 1), ('sad', 2)", "@2 begin isolation level repeatable read", "@2 select * from t order by m", "@3 begin", "@3 select n from t where m = 'ok'", "drop type mood cascade", "@3 commit", "@2 select n from t order by n", "@2 commit", "select * from t order by n"],
+    [MOOD, "create table t (m mood primary key, n int)", "insert into t values ('ok', 1), ('sad', 2)", "begin", "drop type mood cascade", "@2 insert into t values ('happy', 3)", "insert into t values (4)", "commit", "@2 insert into t values (5)", "select * from t order by n"],
+    [MOOD, "create table g (id int, m mood, g int generated always as (case when m = 'ok' then 1 else 2 end) stored, primary key (g))", "insert into g values (1, 'ok')", "drop type mood cascade", "select * from g"],
     ["create type a as enum ('1')", "create type b as enum ('1')", "create table t (x a, y b, z int, check (x::text = y::text), check (z > 0 and y = '1'))", "create index on t (z) where x = '1' and y = '1'", "drop type b cascade", *LEFT, "insert into t values ('1', 0)", "drop type a cascade", *LEFT],
     # what transactions do
     ["begin", MOOD, "create table t (m mood)", "insert into t values ('ok')", "@2 select 'ok'::mood", "select * from t", "savepoint a", "drop table t", "drop type mood", "select 'ok'::mood", "rollback to a", "select m from t where m = 'ok'", "commit", "@2 select * from t", "begin", "drop table t", "drop type mood", "rollback", "select 'ok'::mood, * from t"],
@@ -124,7 +134,7 @@ CHOSEN += [
 def falling(r):
     """Tables that use two enums in all sorts of ways, and then one of these goes."""
     out = ["create type k as enum ('a', 'b', 'c')", "create schema s", "create type s.l as enum ('p', 'q')", "create sequence q"]
-    tables = []
+    tables, made = [], {}
     for name in ["t", "u", "s.v"][:r.randint(1, 3)]:
         columns = [(c, r.choice(["int", "int", "text", "k", "k", "k[]", "s.l", "s.l", "s.l[]"])) for c in "abcdef"[:r.randint(2, 6)]]
         lines, kinds = [], dict(columns)
@@ -140,10 +150,12 @@ def falling(r):
                     line += " generated always as (%s) stored" % {"int": "coalesce(%s, 1)", "k": "case when %s = 'a' then 1 else 2 end", "k[]": "array_length(%s, 1)", "s.l": "case when %s < 'q' then 1 else 2 end", "s.l[]": "array_length(%s, 1)"}[other[1]] % other[0]
                     kinds[c] = "made"
             if r.random() < 0.2 and "generated" not in line:
-                line += r.choice([" unique", " not null"])
+                line += r.choice([" unique", " not null"] + [" primary key"] * (" primary key" not in " ".join(lines)))
             lines.append(line)
         if "generated always as (coalesce" in " ".join(lines):
             lines = [x.split(" generated")[0] for x in lines]
+        if "primary key" not in " ".join(lines) and r.random() < 0.3:
+            lines.append("primary key (%s)" % ", ".join(r.sample([c for c, _ in columns], r.randint(1, 2))))
         for _ in range(r.randint(0, 2)):
             c, of = r.choice(columns)
             lines.append("check (%s)" % r.choice(["%s is not null or 'a'::k < 'b'" % c, "'p'::s.l::text <> 'x'", "%s is null or %s is null" % (c, r.choice(columns)[0])]))
@@ -160,13 +172,20 @@ def falling(r):
                     out.append("create unique index on %s (%s)%s" % (to, d, r.choice(["", "", " include (%s)" % r.choice([x for x, _ in there if x != d])])))
                 out.append("alter table %s add foreign key (%s) references %s (%s)" % (name, c, to, d))
         tables.append((name, columns))
+        made[name] = [c for c in kinds if kinds[c] == "made" and "generated always" in " ".join(lines)]
     if r.random() < 0.3:
         name, columns = r.choice(tables)
         out.append("alter sequence q owned by %s.%s" % (name, r.choice(columns)[0]))
     out += ["insert into %s default values" % name for name, _ in tables]
+    for name, columns in tables:
+        given = [(c, of) for c, of in columns if c not in made[name]]
+        for i in range(3 if given else 0):
+            values = [{"int": str(i + 1), "text": "'%d'" % i, "k": "'%s'" % "abc"[i], "k[]": "'{%s}'" % "abc"[i], "s.l": "'%s'" % "pq"[i % 2], "s.l[]": "'{%s,%s}'" % ("pq"[i % 2], "qp"[i // 2])}[of] for _, of in given]
+            out.append("insert into %s (%s) values (%s)" % (name, ", ".join(c for c, _ in given), ", ".join(values)))
     drops = ["drop type k", "drop type s.l", "drop type k, s.l", "drop type s.l, k", "drop schema s"]
     out += [r.choice(drops), r.choice(drops) + " cascade", *LEFT]
     out += ["insert into %s default values returning *" % name for name, _ in tables]
+    out += ["select * from %s" % name for name, _ in tables]
     return out + [r.choice(drops) + " cascade", *LEFT]
 
 
