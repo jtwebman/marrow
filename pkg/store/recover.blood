@@ -109,8 +109,11 @@ pub fn FoundStore.begin(move f: FoundStore, random: u32) -> OpenStore needs { st
         s.finish_all(mut writer, left, mut r)?
         s.checkpoint(mut writer)?
     }
-    // Only now can't the next opening want an old version any more, if this one is cut short.
-    for file in files { s.history.take_over(file)? }
+    // Only now can't the next opening want an old version any more, if this one is cut short. What couldn't be undone still
+    // needs its own, which are no newer than its last change.
+    let needed: u64 = 0
+    for (_, info) in s.txns.all() { if info.done.at is .Some(at) { needed = std.num.max(needed, at.file) } }
+    for file in files { if file > needed { s.history.take_over(file)? } }
     s.prepare_disk(mut writer)?
     OpenStore { store: move s, writer }
 }
@@ -352,19 +355,52 @@ priv fn Store.show_all(s: Store) -> Vec<(u64, TxnInfo)> {
     s.txns.all()
 }
 
-/// Undoes what didn't commit, and finishes cleaning up after what did.
+/// Undoes what didn't commit, and finishes cleaning up after what did. All this needs is on disk since before the last
+/// checkpoint, so one that needs a page that can't be read can wait, and only its own rows stay locked (R45).
 priv fn Store.finish_all(s: Store, mut pw: PageWriter, left: Vec<(u64, TxnInfo)>, mut old: Redone) needs { std.sys.Fs } fails { Error } {
     let w = Worker.new(s.page_size(), 16)
     for (txn, info) in left {
         let tries: u64 = 0
         if info.state is .Open {
             let t = Txn { id: txn, last: info.done.at, ..Txn.new() }
-            while (try s.roll_back(mut w, mut t)) is .Err(stop) { s.help(mut w, mut pw, stop, txn, mut old, mut tries)? }
+            while (try s.roll_back(mut w, mut t)) is .Err(stop) { if !s.help_or_leave(mut w, mut pw, stop, txn, mut old, mut tries)? { break } }
         } else {
             let c = Cleaner.resume(txn, info.done)
-            while (try s.clean(mut w, mut c)) is .Err(stop) { s.help(mut w, mut pw, stop, txn, mut old, mut tries)? }
+            while (try s.clean(mut w, mut c)) is .Err(stop) { if !s.help_or_leave(mut w, mut pw, stop, txn, mut old, mut tries)? { break } }
         }
     }
+}
+
+/// False if the transaction must be left as it is.
+priv fn Store.help_or_leave(s: Store, mut w: Worker, mut pw: PageWriter, stop: Stop, txn: u64, mut old: Redone, mut tries: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    match try s.help(mut w, mut pw, stop, txn, mut old, mut tries) {
+        .Ok(_) => true
+        .Err(e) => {
+            if !e.is_bad_page() { fail e }
+            s.left.with { mut all => all.push(LeftOver { txn, why: e, gone_at: .None }) }
+            false
+        }
+    }
+}
+
+/// The transactions that opening couldn't undo, for whoever tries again. Call it before any other begins.
+pub fn Store.unfinished(s: Store) -> Vec<Txn> {
+    let out: Vec<Txn> = []
+    for (txn, info) in s.txns.all() { if info.state is .Open { out.push(Txn { id: txn, last: info.done.at, ..Txn.new() }) } }
+    out
+}
+
+/// A backup would lack the old versions that these need.
+fn Store.check_none_left(s: Store) fails { Error } {
+    let why = s.left.with { mut all => s.why_left(mut all) }
+    if why is .Some(e) { fail e }
+}
+
+priv fn Store.why_left(s: Store, mut all: Vec<LeftOver>) -> Option<Error> {
+    for i in 0..all.len() { if all[i].gone_at is .None && s.txns.look(all[i].txn) is .None { all[i].gone_at = .Some(s.log_end()) } }
+    let flushed = s.wal.log.flushed()
+    all.retain { x => !(x.gone_at is .Some(at) && at <= flushed) }
+    if all.len() > 0 { .Some(all[0].why.clone()) } else { .None }
 }
 
 /// Removes what a step stopped for.

@@ -442,3 +442,56 @@ test "who waits for a row tries to undo what holds it, even if that failed befor
         std.test.assert_eq("sum", asked(mut c, "select sum(b) from t"), "200")
     }
 }
+
+/// Changes to the data file that `overwrite` can take back: where, and what was there.
+priv fn spoil_pages_with(text: [u8]) -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs, faultdisk.Control } fails { std.sys.IoError } {
+    let all = std.sys.Fs.read("app.db")?.view_of().to_vec()
+    let out: Vec<(u64, Vec<u8>)> = []
+    let at = 0u64
+    while at + 8192 <= all.len() {
+        let page: [u8] = all[at..at + 8192]
+        if std.bytes.rfind(page, text).is_some() {
+            out.push((at, page[..512].to_vec()))
+            faultdisk.Control.overwrite("app.db", at, Vec.filled<u8>(512, 0x5a))
+        }
+        at += 8192
+    }
+    out
+}
+
+test "a page that's damaged for good keeps only the rows of its unfinished transaction from being changed" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        {
+            let db = open("app.db", FEW)?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            fill_wide(mut c)?
+            let _ = c.run("create table t (a int primary key, b int); create table apart (a int primary key, c text); insert into t select a, 100 from wide where a < 3")?
+            let other = db.connect()?
+            defer other.close()
+            let _ = other.run("begin; update t set b = 0 where a = 1; insert into apart values (1, 'neverseenneverseen'); update wide set b = '' where a = 7")?
+            // Enough for checkpoints while that's open.
+            for _ in 0u64..4 { let _ = c.run("update wide set b = b || 'x' where a > 7")? }
+            faultdisk.Control.power_off(3)
+        }
+        let spoiled = spoil_pages_with(b"neverseenneverseen")?
+        std.test.assert_eq("a checkpoint had it", spoiled.len() > 0, true)
+        for heals in [false, true] {
+            // Long enough for the sweeper, which tries again about every second.
+            let db = open("app.db", Options { lock_wait_ms: 3000, ..FEW })?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            std.test.assert_eq("others can be changed", asked(mut c, "update t set b = b + 1 where a <> 1"), "UPDATE 2")
+            std.test.assert_eq("all can be read", asked(mut c, "select b from t where a = 1"), "100")
+            std.test.assert_eq("this one waits", asked(mut c, "update t set b = b + 1 where a = 1"), "55P03")
+            std.test.assert_eq("the page tells", asked(mut c, "select * from apart"), "XX001")
+            if heals {
+                for (at, bytes) in spoiled { faultdisk.Control.overwrite("app.db", at, bytes) }
+                std.test.assert_eq("it's undone soon after", asked(mut c, "update t set b = b + 1 where a = 1"), "UPDATE 1")
+                std.test.assert_eq("nothing of it is left", asked(mut c, "select count(*) from apart"), "0")
+            }
+        }
+    }
+}
