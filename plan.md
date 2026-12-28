@@ -66,6 +66,9 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **Renaming a schema gives each of its tables a new version,** because sessions remember tables with their schemas' names. It locks them for a moment.
 - **Comments of one object take at most 1 MB together** (`54000`), and `COMMENT ON DATABASE` is refused.
 - **`marrow schema` is a function in the database,** `marrow_schema()`, and the command only asks for it. So a file, a server and any driver tell the same, and an AI that's only connected through a driver can ask too.
+- **Views** (S6-9, `docs/views.md`). A view keeps the words it was written with, and beside them the number of every table and type it reads. Postgres keeps only a tree of numbers and prints it back in its own layout, so authors lose their comments and formatting.
+  - An object's name as a constant in a view, such as `'people'::regclass`, is refused until S6-9c. The name would silently mean another object after a rename.
+  - Changing rows through a view is a task of its own (S6-9b) and gets an error until then.
 
 ## Where it runs
 - **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.
