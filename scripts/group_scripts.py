@@ -1,5 +1,5 @@
 """Scripts with GROUP BY for sql_diff.py: some chosen ones, and random ones over one table or a join."""
-from join_scripts import TYPES, Item, Made, column, conditions, sources
+from join_scripts import TYPES, Item, Made, column, conditions, leaf, sources
 
 ROWS = [
     "create table t (id int primary key, a int, b text, c numeric, j json, x xid, jb jsonb, f float8, p char(3))", "create table u (x int, y int, z text, primary key (x, y))",
@@ -167,8 +167,7 @@ def script(r):
             out += t.rows(r)
     for _ in range(r.randint(8, 14)):
         if r.random() < 0.65:
-            t = r.choice(tables)
-            item, parts = Item(t.name, {t.name: t.columns}, t.columns), 1
+            item, parts = leaf(r, tables, []), 1
         else:
             item, parts = sources(r, tables, 3)
         out.append(grouped(r, tables, item, parts) if r.random() < 0.7 else distinct(r, item, parts))

@@ -61,7 +61,56 @@ class Item:
         self.text, self.named, self.columns = text, named, columns
 
 
-def leaf(r, tables, used):
+def values_list(r):
+    """VALUES, whose first row says what the types are."""
+    types = [r.choice(OFTEN) for _ in range(r.randint(1, 3))]
+    cast = lambda t, first: ("%s::" + t if first else "%s") % r.choice(TYPES[t])
+    rows = ["(%s)" % ", ".join(cast(t, i == 0) for t in types) for i in range(r.choice([1, 2, 3, 5]))]
+    return "values " + ", ".join(rows), [("column%d" % (i + 1), t) for i, t in enumerate(types)]
+
+
+def query(r, tables, depth):
+    """A query with a name for each output, and what those are."""
+    if r.random() < 0.12:
+        return values_list(r)
+    item, parts = sources(r, tables, r.choice([1, 1, 1, 2]), [], depth + 1)
+    outputs = [column(r, item) for _ in range(r.choice([1, 2, 2, 3, 4]))]
+    k = r.random()
+    if k < 0.12 and parts == 1 and len(set(n for n, _ in item.columns)) == len(item.columns):
+        return "select * from " + item.text + conditions(r, item, parts), item.columns
+    if k < 0.24:
+        by, over = outputs[:-1], outputs[-1][0]
+        text = "select %s from %s%s%s" % (", ".join([x for x, _ in by] + ["count(%s)" % over]), item.text, conditions(r, item, parts), " group by " + ", ".join(x for x, _ in by) if by else "")
+        names = ["g%d" % i for i in range(len(by))] + ["count"]
+        text = text.replace("select ", "select " + ", ".join(["%s as %s" % (x, n) for (x, _), n in zip(by, names)] + [""]), 1).replace(", ".join([x for x, _ in by] + ["count("]), "count(", 1) if by else text
+        return text, [(n, t) for n, (_, t) in zip(names, by)] + [("count", "bigint")]
+    names = r.sample("abcdefgh", len(outputs))
+    shown = ["%s as %s" % (x, n) for (x, _), n in zip(outputs, names)]
+    columns = [(n, t) for n, (_, t) in zip(names, outputs)]
+    if r.random() < 0.1:
+        shown.append("1 / 0 as bad")
+    text = "select %s%s from %s%s" % ("distinct " if k < 0.34 and "1 / 0" not in shown[-1] and not any(t in ("xid", "numeric", "float8", "real", "char(3)", "bpchar") for _, t in columns) else "", ", ".join(shown), item.text, conditions(r, item, parts))
+    if k > 0.75:
+        order = [str(i + 1) if t != "xid" else "%s::text" % outputs[i][0] for i, (_, t) in enumerate(columns)]
+        text += " order by " + ", ".join(x + r.choice(["", " desc"]) for x in order) + r.choice(["", " limit 2", " limit 3 offset 1", " offset 1"])
+    return text, columns
+
+
+def derived(r, tables, used, depth):
+    text, columns = query(r, tables, depth)
+    alias = "q%d" % len(used)
+    used.append(alias)
+    text = "(%s) %s" % (text, alias)
+    if r.random() < 0.2:
+        names = r.sample("abcdefg", r.randint(1, len(columns)))
+        text += " (%s)" % ", ".join(names)
+        columns = [(names[i] if i < len(names) else n, t) for i, (n, t) in enumerate(columns)]
+    return Item(text, {alias: columns}, columns)
+
+
+def leaf(r, tables, used, depth=0):
+    if r.random() < 0.15 and depth < 3:
+        return derived(r, tables, used, depth)
     t = r.choice(tables)
     alias, columns, text = t.name, list(t.columns), t.name
     if t.name in used and r.random() < 0.97 or r.random() < 0.3:
@@ -154,12 +203,12 @@ def join(r, left, right):
     return Item("%s %s %s on %s" % (left.text, kind, right.text, on(r, left, right)), named, left.columns + right.columns)
 
 
-def from_item(r, tables, used, count):
+def from_item(r, tables, used, count, depth=0):
     if count == 1:
-        return leaf(r, tables, used)
+        return leaf(r, tables, used, depth)
     first = r.randint(1, count - 1) if r.random() < 0.4 else count - 1
-    left = from_item(r, tables, used, first)
-    right = from_item(r, tables, used, count - first)
+    left = from_item(r, tables, used, first, depth)
+    right = from_item(r, tables, used, count - first, depth)
     if count - first > 1 or first > 1 and r.random() < 0.2:
         right.text = "(%s)" % right.text if count - first > 1 else right.text
     out = join(r, left, right)
@@ -177,14 +226,14 @@ def from_item(r, tables, used, count):
     return out
 
 
-def sources(r, tables, most=5, used=None):
+def sources(r, tables, most=5, used=None, depth=0):
     """What follows FROM, as one item that has all its names."""
     used = [] if used is None else used
     count = r.choice([n for n in (2, 2, 2, 3, 3, 4, 5) if n <= most] or [1])
     parts = []
     while count > 0:
         n = r.randint(1, count) if r.random() < 0.3 else count
-        parts.append(from_item(r, tables, used, n))
+        parts.append(from_item(r, tables, used, n, depth))
         count -= n
     named, columns = {}, []
     for p in parts:
