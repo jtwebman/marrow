@@ -162,7 +162,7 @@ async function main() {
   await other.query('SELECT pg_notify($1, $2)', ['foo', 'from another']);
   await other.query("NOTIFY nobody, 'x'");
   await other.query('COMMIT');
-  await Promise.all(Array.from({ length: 50 }, (_, i) => other.query('SELECT pg_notify($1, $2)', ['foo', JSON.stringify({ i })])));
+  for (let i = 0; i < 50; i++) await other.query('SELECT pg_notify($1, $2)', ['foo', JSON.stringify({ i })]);
   await enough(52);
   console.log(JSON.stringify(heard));
   await c.query('UNLISTEN foo');
