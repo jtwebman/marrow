@@ -612,11 +612,20 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random documents and column definitions give the same rows as stock, and hostile documents are fuzzed.
 
 ### S6-3h Whole rows as values
-- status: doing
-- landed 2026-12-28, part 1: rows compared field by field (`pkg/expr/bind_row.blood`): `=`, `<`, `IN`, `BETWEEN`, `IS NULL`, `IS DISTINCT FROM`, and with a query's rows. `(a, b) < ($1, $2)` is a range of an index on `(a, b)`: a `Test` that `follows` narrows the one before it (`pkg/run/span.blood`). `KIND=composite scripts/sql-diff.sh` asks random ones. A row beside something that isn't written as a row is still refused, and so are rows in rows.
+- status: done
+- landed 2026-12-28, part 1: rows compared field by field (`pkg/expr/bind_row.blood`): `=`, `<`, `IN`, `BETWEEN`, `IS NULL`, `IS DISTINCT FROM`, and with a query's rows. `(a, b) < ($1, $2)` is a range of an index on `(a, b)`: a `Test` that `follows` narrows the one before it (`pkg/run/span.blood`). `KIND=composite scripts/sql-diff.sh` asks random ones.
+- landed 2026-12-28, part 2: rows are values (`types.Value.Row`). `ROW(..)`, `SELECT t FROM t`, `(t).a`, `(t).*`, `count(t)`, `array_agg(t)`, `row_to_json(t)`, `json_agg(t)`, `to_jsonb(t)`, `json_each(..)` among the outputs, rows in rows and in arrays, sorting, grouping and joining by them, `t IS NULL`, and their text and binary forms. How it works and what differs from stock: `docs/queries.md`, "Rows as values". `KIND=whole scripts/sql-diff.sh` asks random ones.
+- to know: a row's type is `.Record(n)`, whose `n` counts in the plan's `rows` (`types.RowShape`), so it means nothing outside its plan. The whole row of a table is made where it's used from the columns that are asked for; whether an outer join found one is the column `PRESENT` (`pkg/expr/bind_whole.blood`).
+- left: S6-3m.
 - deps: S6-3b
 - do: a type for rows: `SELECT json_each(d)`, `(json_each(d)).key`, `SELECT t FROM t`, `row_to_json(t)`, `json_agg(t)`, `count(t)`, `ROW(1, 2)`, comparing them, and how they're written as text and in binary.
 - done when: random queries with them give the same as stock.
+
+### S6-3m What's left of rows as values
+- status: todo
+- deps: S6-3h
+- do: whole rows of `old` and `new` in `RETURNING`, `name(t)` as another way to write `t.name`, `UNION` and `CASE` of rows whose fields have different types, sorting rows by another collation, and the whole row of a full join that's inside another outer join. Each gets `0A000` or, for `name(t)`, `42883` until then. Columns that hold rows need types that people make (`CREATE TYPE .. AS (..)`), so they aren't part of this.
+- done when: `KIND=whole` asks for them too and gives the same as stock.
 
 ### S6-3i Long values that a join hands on
 - status: todo
@@ -804,7 +813,9 @@ Before step 5, because everything should work before we test connections and spe
 - done when: each gives the same as stock for random documents, and reading one field of a 10 MB document reads only the pages it needs.
 
 ### S6-11 Window functions
-- status: todo
+- status: doing
+- landed 2026-12-28: `OVER`, `WINDOW`, every frame, the ranking functions, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and aggregates over windows. How: `docs/queries.md`, "Window functions".
+- left: `IGNORE NULLS` (`0A000` until then), taking rows out of `sum`, `count` and `avg` when a frame moves on, `min` and `max` of moving frames without adding up again, and `row_number() <= n` without sorting everything.
 - deps: S6-2
 - do: `OVER`, `WINDOW`, every frame, and the built-in functions.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with partitions that don't fit in memory.
