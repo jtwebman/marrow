@@ -22,6 +22,7 @@ import with_scripts
 import join_scripts
 import rows_scripts
 import moved_scripts
+import regex_scripts
 import sequence_scripts
 import system_scripts
 import types_diff
@@ -596,11 +597,11 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "foreign": foreign_scripts, "alter": alter_scripts, "rows": rows_scripts}.get("".join(sys.argv[5:6]))
+    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "regex": regex_scripts, "foreign": foreign_scripts, "alter": alter_scripts, "rows": rows_scripts}.get("".join(sys.argv[5:6]))
     if only:
         return only.CHOSEN + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script] + [foreign_scripts.script] * 3 + [alter_scripts.script] * 3
-    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + foreign_scripts.CHOSEN + alter_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [regex_scripts.script] * 2 + [moved_scripts.script] + [foreign_scripts.script] * 3 + [alter_scripts.script] * 3
+    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + regex_scripts.CHOSEN + foreign_scripts.CHOSEN + alter_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -858,6 +859,11 @@ def allowed(statement, a, b, before, script):
         return "groups of a type without an order"
     if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):
         return "a column that isn't there yet"
+    if b == "waits" and "ok\tSAVEPOINT" in before and re.search(r"(?m)^(@\d )?truncate ", script) and re.search(r"(?m)^(@\d )?rollback to ", script):
+        return "a table is held for longer"
+    # Two that change many rows of a table meet in the order in which each goes through them.
+    if b.startswith("err\t40P01") and a.startswith("ok") and re.match(r"update|delete", statement) and " = " not in statement.partition(" where ")[2] and re.search(r"(?m)^@\d (update|delete)[^\n]*(<|>|[a-z] *$)", script):
+        return "rows are taken in another order"
     if a == "waits" and statement.startswith("select"):
         return "queries don't wait for TRUNCATE"
     if a.startswith("err") and b.startswith("err") and a.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
@@ -909,6 +915,8 @@ def allowed(statement, a, b, before, script):
             return "a query whose answer is looked up in an index is asked first"
     if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith(("ok", "err\t2202E")):
         return "arrays of two kinds of text"
+    if a.startswith("err\t2201B") and a.split("\t")[2].endswith("too complex") and b.startswith("ok"):
+        return "a pattern that's too big for stock"
     if a.startswith("err\t2202E") and b.startswith("err\t2202E"):
         return "the first of two mistakes in subscripts"
     if statement.startswith("update") and a.startswith("ok") and b.startswith("err\t2202E\tupper bound"):
