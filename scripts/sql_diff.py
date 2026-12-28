@@ -1067,6 +1067,16 @@ def for_those_who_waited(a, b, before, script):
     return ", ".join(sorted(reasons))
 
 
+def what_goes_along(answer):
+    """The answer with what a DROP takes along in the order of the alphabet, and without what each needs."""
+    def in_order(field):
+        items = field.split("\\n")
+        if not all(x.startswith("drop cascades to ") or " depends on " in x for x in items):
+            return field
+        return "\\n".join(sorted(x.partition(" depends on ")[0] for x in items))
+    return "\t".join(map(in_order, answer.split("\t")))
+
+
 IN_PIECES = "pieces of a query whose rows have no order"
 
 
@@ -1101,6 +1111,8 @@ def allowed(statement, a, b, before, script):
         return "a cursor that goes back though nobody said that it must"
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
+    if statement.startswith("drop ") and what_goes_along(a) == what_goes_along(b):
+        return "what goes along in another order"
     if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5] and a.rstrip("\t").split("\t")[6:] == b.rstrip("\t").split("\t")[6:]:
         return "a mistake without its place"
     if a.startswith("err\tXX000\tcould not open relation with OID") and b.startswith("err\t42P01"):
@@ -1182,6 +1194,10 @@ def allowed(statement, a, b, before, script):
         return "the order of rows that are sorted alike"
     if a.startswith("ok\tALTER TABLE") and b.startswith("err\t40001") and "not null" in statement:
         return "NOT NULL while the transaction still sees a null"
+    if "primary key" in statement and {x.split("\t")[1] for x in (a, b) if x.startswith("err")} == {"23502", "23505"}:
+        return "the first of two mistakes"
+    if all(x.startswith("err\t23505\tduplicate key") for x in (a, b)) and a.split("\t")[3] == b.split("\t")[3]:
+        return "either of two constraints on the same columns"
     if statement.startswith("alter table") and a.startswith("err") and b.startswith("err") and a.split("\t")[1:3] != b.split("\t")[1:3] and several_actions(statement):
         return "the first of two mistakes"
     if "\tKey ((" in a and a.lower() == b.lower():

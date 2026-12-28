@@ -117,6 +117,34 @@ def own_types(r, schemas):
     return out
 
 
+def altered_types(r, schemas, made):
+    """More labels, and other names for labels and types, in between the changes to the tables that have them."""
+    out = []
+    for statement in made:
+        got = re.fullmatch(r"create type (.*) as enum \((.*)\)", statement, re.S)
+        if not got:
+            continue
+        full, labels = got[1], [x for x in ENUM_LABELS if literal(x) in statement]
+        for i in range(r.choice([0, 0, 1, 3])):
+            kind = r.random()
+            if kind < 0.45:
+                old = labels.pop(r.randrange(len(labels))) if len(labels) > 1 and r.random() < 0.7 else labels[0]
+                labels = [x for x in labels if x != old] + ["was %s %d" % (old, i)]
+                out.append("alter type %s rename value %s to %s" % (full, literal(old), literal(labels[-1])))
+            elif kind < 0.75:
+                near = r.choice(labels)
+                labels.append(r.choice(["new %d", "it's %d", "n\\%d"]) % i)
+                out.append("alter type %s add value %s%s" % (full, literal(labels[-1]), r.choice(["", " before " + literal(near), " after " + literal(near)])))
+            elif kind < 0.9:
+                out.append("alter type %s rename to %s" % (full, quoted("Mood %s %d" % (len(out), i))))
+                full = full.rsplit(".", 1)[0] + "." + quoted("Mood %s %d" % (len(out) - 1, i))
+            else:
+                to = r.choice(schemas)
+                out.append("alter type %s set schema %s" % (full, quoted(to)))
+                full = quoted(to) + "." + full.split('.', 1)[1]
+    return out
+
+
 def sequence_options(r):
     start = r.randint(1, 9)
     return " ".join(x for x in ["increment %d" % r.choice([1, 2, 7, -1, -3]) if r.random() < 0.4 else "", "minvalue -50" if r.random() < 0.3 else "minvalue 1", "maxvalue 90" if r.random() < 0.3 else "",
@@ -167,6 +195,13 @@ def alterations(r, tables, keyed):
             out.append("alter table %s add constraint %s check (%s)%s" % (full, quoted("c %d" % i), r.choice(CHECKS[of]).replace("%%", "%").replace("%s", name), doubt))
         elif kind < 0.75:
             out.append("alter table %s %s" % (full, r.choice(["alter %s set not null" % name, "add constraint %s not null %s not valid" % (quoted("n %d" % i), name)])))
+        elif kind < 0.79:
+            # Its name goes by the table's, or it's `k`.
+            own = quoted(full.rsplit(".", 1)[1].strip('"').replace('""', '"') + "_pkey")
+            gone = ", ".join("drop constraint if exists %s" % x for x in [own, "k"])
+            also = ", add %sprimary key (%s)" % (r.choice(["", "constraint k "]), name) if r.random() < 0.7 else ""
+            keyed.add(full)
+            out.append("alter table %s %s%s" % (full, gone, also))
         elif kind < 0.83:
             out.append("alter table %s drop column %s" % (full, name))
         elif kind < 0.87:
@@ -189,7 +224,8 @@ def alterations(r, tables, keyed):
 def database(r):
     out = ["set timezone = '%s'" % r.choice(ZONES), "set datestyle = '%s'" % r.choice(ORDERS)]
     schemas = ["public"] + r.sample(["s", "Other one", "ünï"], r.choice([0, 0, 1, 2]))
-    out += ["create schema " + quoted(s) for s in schemas[1:]] + own_types(r, schemas)
+    types = own_types(r, schemas)
+    out += ["create schema " + quoted(s) for s in schemas[1:]] + types
     made = sequences(r, schemas)
     out += [s for _, s in made]
     tables = {(r.choice(schemas), r.choice(NAMES + ["t"])) for _ in range(r.choice([1, 2, 3]))}
@@ -246,6 +282,7 @@ def database(r):
                 out.append("select setval(pg_get_serial_sequence(%s, %s), %d)" % (literal(full), literal(c), r.randint(1, 60)))
         known.append((full, columns))
     out += alterations(r, known, keyed) if known else []
+    out += altered_types(r, schemas, types)
     for full, _ in made:
         out += use(r, full)
         if tables and r.random() < 0.3:

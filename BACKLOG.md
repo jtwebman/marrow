@@ -508,7 +508,8 @@ None right now.
 - note: the text comes from the checked tree and from notes that the binder keeps only after `keep_spelling` (`pkg/expr/spelled.blood`). A new kind of node for an operator needs its name in `operator_name`, and a new kind of expression a case in `Tree.pieces`: without one it's `0A000`, never a wrong text. Then add it to `CHECKS` in `scripts/spell_diff.py`.
 
 ### S4-3d `ALTER TABLE .. ADD PRIMARY KEY`
-- status: todo
+- status: doing
+- note: adding, dropping and changing a key works, also with `USING INDEX` and together with other changes (`docs/altering.md`). `Change.alter_table` gives the table new trees when its key differs, and `pkg/run/remake.blood` sorts. The full set has to run.
 - deps: S3-4d, S4-2
 - do: rows are kept in the order of the key, so this makes the table again with an external sort, checks for `null` and doubles, and switches over in the transaction.
 - done when: it's in the catalog's random stories with crashes and faults, and in `scripts/ddl-diff.sh`.
@@ -645,7 +646,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-5 `ALTER TABLE` and `COMMENT`
 - status: doing
-- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. New columns can have any default, be `serial`, identity or generated: `pkg/run/remake.blood` writes a table again where it must, and can sort by another key already. Left: types, `SET EXPRESSION`, primary keys.
+- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. New columns can have any default, be `serial`, identity or generated: `pkg/run/remake.blood` writes a table again where it must, and sorts by another key. Left: types and `SET EXPRESSION`.
 - deps: S4-3d
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
@@ -774,9 +775,9 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-10c Enums and domains
 - status: doing
-- landed: enums ([how they work](docs/types.md)): `CREATE TYPE .. AS ENUM` and `DROP TYPE`, columns, arrays, defaults, checks, keys, indexes, parameters, `COPY`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type`, `pg_enum` and dumps. Compared with stock by `KIND=enums scripts/sql-diff.sh` and `scripts/dump-diff.sh`.
-- left, in this order: `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`) with renamed labels in dumps, `DROP TYPE` and `DROP SCHEMA .. CASCADE` while something outside uses the type, an enum in the drivers' programs, domains.
-- the next one must know: a value holds the place of its label, and whatever turns it into text needs `types.Env.enums`. `Reader.enum_with` gives an enum's name and labels, `Reader.types_in` a schema's types, `Survey.enums` all of them (for `marrow_schema()`). An expression in the catalog keeps the numbers of the types that it names (`Written.types`) and when it was written (`as_of`): use `Table.env_of(w)`, never `Written.env` alone. Whoever adds a `Written` to a table must put it into `Table.expressions`. Key kinds 10 and 11 are the types'.
+- landed: enums ([how they work](docs/types.md)): `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (labels, name, schema) and `DROP TYPE`, with `CASCADE` too (`cascade.blood`), columns, arrays, defaults, checks, keys, indexes, parameters, `COPY`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type`, `pg_enum` and dumps. Compared with stock by `KIND=enums scripts/sql-diff.sh` and `scripts/dump-diff.sh`.
+- left: domains. psycopg and node-postgres use an enum (`scripts/drivers.sh`). `DROP TYPE .. CASCADE` refuses a primary key's type until `ALTER TABLE` can drop such a key.
+- the next one must know: a value holds the place of its label, and whatever turns it into text needs `types.Env.enums`. `Reader.enum_with` gives an enum's name and labels, `Reader.types_in` a schema's types, `Survey.enums` all of them (for `marrow_schema()`). An expression in the catalog keeps the numbers of the types that it names (`Written.types`) and when it was written (`as_of`): use `Table.env_of(w)`, never `Written.env` alone. Whoever adds a `Written` to a table must put it into `Table.expressions`. Key kinds 10 and 11 are the types'. Under read committed a statement can meet a label that's newer than its snapshot, so whoever reads values goes through `Current` with the `env`, which asks for it (`Purse.ask_label`, `Client.find_label`) or says `XX001`.
 - deps: S6-10
 - do: `CREATE TYPE .. AS ENUM`, adding and renaming values, `CREATE DOMAIN` with its checks, and dropping both. Most ORMs make enums. They're the first types that a user makes, so they need a table of types in the catalog, with numbers that clients can look up in `pg_type` and `pg_enum`.
 - done when: random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), and the drivers' programs use an enum.

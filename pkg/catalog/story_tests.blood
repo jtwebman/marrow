@@ -20,22 +20,33 @@ priv struct Kept {
     indexes: Vec<(str, u64)> = []
     /// The columns that were added later, "" if they're gone again.
     added: Vec<str> = []
-    /// What the rows that were there have in them.
+    /// What the rows that were there have in them, until all are written again and have it themselves.
     given: Vec<Option<str>> = []
     /// The sequence that its default takes numbers from, as it's called now.
     takes: str = ""
+    /// The type that its columns `c` and `d` have, by its mark, or 0.
+    kind: u64 = 0
     comment: str = ""
     /// Those of the columns that were added.
     notes: Vec<str> = []
     rules: Ruled = .No
+    /// Whether a primary key was added or dropped later, and which it was.
+    rekeyed: Option<bool> = .None
+    /// The foreign key of `.AddRules` relies on the primary key.
+    leans: bool = false
 }
+
+priv fn Kept.has_key(t: Kept) -> bool { t.rekeyed ?? (t.shape != 2) }
 
 /// Whether it has the constraints of `.AddRules`.
 @derive(Copy, Eq)
 priv enum Ruled { No, Unproven, Yes }
 
 /// The sequences are those that belong to no table, and `marks` tells which one of that name it is.
-priv struct World { schemas: Vec<str>, tables: Map<str, Kept>, sequences: Vec<str>, marks: Map<str, u64> }
+priv struct World { schemas: Vec<str>, tables: Map<str, Kept>, sequences: Vec<str>, marks: Map<str, u64>, types: Vec<Kind> = [] }
+
+/// An enum, and the mark that it keeps under any name.
+priv struct Kind { name: str, mark: u64, labels: Vec<str> }
 
 priv fn new_world() -> World { World { schemas: ["public"], tables: Map.new<str, Kept>(), sequences: [], marks: Map.new<str, u64>() } }
 
@@ -58,9 +69,15 @@ priv enum Ddl {
     Move { schema: str, name: str, to: str }
     RenameSchema { from: str, to: str }
     Comment { schema: str, name: str, column: str, text: str }
+    NewType { schema: str, mark: u64 }
+    DropType { schema: str, maybe: bool, cascade: bool }
+    AddLabel { schema: str, label: str, maybe: bool }
+    RenameLabel { schema: str, from: str, to: str }
     AddRules { schema: str, name: str }
     ProveRules { schema: str, name: str }
     DropRules { schema: str, name: str }
+    AddKey { schema: str, name: str }
+    DropKey { schema: str, name: str }
 }
 
 priv enum Deed {
@@ -79,6 +96,7 @@ priv fn shape_text(shape: u64) -> str {
         2 => "(a int not null, b text, unique (a, b), check (b <> '${long_text(2)}'))"
         4 => "(a int primary key, b text, c serial)"
         5 => "(a int primary key, b text, c int default nextval('s.q'))"
+        7 => "(a int primary key, b text, c s.m default 'x', d s.m[] not null, unique (c, a), check (c <> 'y' or a > -9), check ('x'::s.m::text <> b))"
         _ => "(a int primary key, b text collate \"sv-x-icu\" default '${long_text(3)}', unique (b), unique (b, a))"
     }
 }
@@ -86,6 +104,7 @@ priv fn shape_text(shape: u64) -> str {
 priv fn index_text(kind: u64) -> str {
     match kind {
         0 => "(b)"
+        3 => "((c > 'x')) include (b)"
         1 => "((a + 1) desc, (b || '${long_text(5)}') collate \"C\") include (a, b)"
         _ => "(b text_ops nulls first, a) where b <> '${long_text(6)}'"
     }
@@ -109,6 +128,12 @@ priv fn Ddl.text(d: Ddl) -> str {
         .AddRules { schema, name } => "alter table $schema.$name add constraint ${name}_self foreign key (a) references $schema.$name (a) not valid, add constraint ${name}_once unique (a), add constraint ${name}_big check (a > -5) not valid"
         .ProveRules { schema, name } => "alter table $schema.$name validate constraint ${name}_self, validate constraint ${name}_big"
         .DropRules { schema, name } => "alter table $schema.$name drop constraint ${name}_once cascade, drop constraint if exists ${name}_self, drop constraint ${name}_big"
+        .AddKey { schema, name } => "alter table $schema.$name add primary key (a)"
+        .DropKey { schema, name } => "alter table $schema.$name drop constraint ${name}_pkey"
+        .NewType { schema, .. } => "create type $schema.m as enum ('x', 'y', 'w')"
+        .DropType { schema, maybe, cascade } => "drop type ${if maybe { "if exists " } else { "" }}$schema.m${if cascade { " cascade" } else { "" }}"
+        .AddLabel { schema, label, maybe } => "alter type $schema.m add value ${if maybe { "if not exists " } else { "" }}'$label' before 'y'"
+        .RenameLabel { schema, from, to } => "alter type $schema.m rename value '$from' to '$to'"
         .Comment { schema, name, column, text } => "comment on ${if column == "" { "table $schema.$name" } else { "column $schema.$name.$column" }} is '$text'"
         .NewIndex { schema, table, name, kind, maybe } => "create ${if kind == 2 { "unique " } else { "" }}index ${if maybe { "if not exists " } else { "" }}$name on $schema.$table ${index_text(kind)}"
         .DropIndex { schema, name, maybe } => "drop index ${if maybe { "if exists " } else { "" }}$schema.$name"
@@ -146,6 +171,30 @@ priv fn World.drop_sequence(mut w: World, full: str, cascade: bool) -> bool {
     true
 }
 
+/// What a table of shape 7 becomes when the type of its columns goes.
+priv const WITHOUT_TYPE: u64 = 8
+priv const OF_TYPE: u64 = 7
+/// The kind of index that only such a table can have.
+priv const OF_TYPE_ONLY: u64 = 3
+
+priv fn World.type_at(w: World, name: str) -> Option<u64> {
+    for i in 0..w.types.len() { if w.types[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Drops a type. False if a table needs it.
+priv fn World.drop_type(mut w: World, i: u64, cascade: bool) -> bool {
+    let mark = w.types[i].mark
+    for name in w.tables.keys_view().to_vec() {
+        let .Some(t) = w.tables.get_cloned(name) else { continue }
+        if t.kind != mark { continue }
+        if !cascade { return false }
+        w.tables.insert(name.clone(), Kept { shape: WITHOUT_TYPE, kind: 0, indexes: t.indexes.filter { x => x.1 != OF_TYPE_ONLY }, ..t })
+    }
+    w.types = w.types.filter { x => x.mark != mark }
+    true
+}
+
 /// The table that's changed, or why there is none.
 priv fn World.altered(w: World, schema: str, name: str) -> Result<Kept, str> {
     if !w.schemas.contains(schema) { return .Err("3F000") }
@@ -171,13 +220,19 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
                 if !cascade { return "2BP01" }
                 let _ = w.drop_sequence("$name.q", true)
             }
+            if w.type_at("$name.m") is .Some(i) {
+                if !cascade { return "2BP01" }
+                let _ = w.drop_type(i, true)
+            }
             w.schemas = w.schemas.filter { x => x != name }
         }
         .NewTable { schema, name, shape, maybe } => {
             if !w.schemas.contains(schema) { return "3F000" }
-            if w.tables.contains("$schema.$name") { return if maybe { "ok" } else { "42P07" } }
+            if maybe && w.tables.contains("$schema.$name") { return "ok" }
+            if shape == OF_TYPE && w.type_at("s.m").is_none() { return if w.schemas.contains("s") { "42704" } else { "3F000" } }
+            if w.tables.contains("$schema.$name") { return "42P07" }
             if shape == 5 && !w.sequences.contains("s.q") { return "42P01" }
-            w.tables.insert("$schema.$name", Kept { shape, rows: Map.new<u64, RowText>(), takes: if shape == 5 { "s.q" } else { "" } })
+            w.tables.insert("$schema.$name", Kept { shape, rows: Map.new<u64, RowText>(), takes: if shape == 5 { "s.q" } else { "" }, kind: if shape == OF_TYPE && w.type_at("s.m") is .Some(i) { w.types[i].mark } else { 0 } })
         }
         .AddColumn { schema, name, maybe, given } => {
             let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
@@ -223,11 +278,13 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
             for name in w.tables.keys_view().to_vec() { if w.tables.get_cloned(name) is .Some(t) && t.takes == "$from.q" { w.tables.insert(name.clone(), Kept { takes: "$to.q", ..t }) } }
             for i in 0..w.sequences.len() { if w.sequences[i] == "$from.q" { w.sequences[i] = "$to.q" } }
             if w.marks.remove("$from.q") is .Some(mark) { w.marks.insert("$to.q", mark) }
+            if w.type_at("$from.m") is .Some(i) { w.types[i].name = "$to.m" }
         }
         .AddRules { schema, name } => {
             let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
             if t.rules != .No { return "42710" }
             t.rules = .Unproven
+            t.leans = t.has_key()
             w.tables.insert("$schema.$name", t)
         }
         .ProveRules { schema, name } => {
@@ -240,6 +297,22 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
             let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
             if t.rules == .No { return "42704" }
             t.rules = .No
+            t.leans = false
+            w.tables.insert("$schema.$name", t)
+        }
+        .AddKey { schema, name } => {
+            let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
+            if t.has_key() { return "42P16" }
+            t.rekeyed = .Some(true)
+            for i in 0..t.given.len() { t.given[i] = .None }
+            w.tables.insert("$schema.$name", t)
+        }
+        .DropKey { schema, name } => {
+            let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
+            if !t.has_key() { return "42704" }
+            if t.leans { return "2BP01" }
+            t.rekeyed = .Some(false)
+            for i in 0..t.given.len() { t.given[i] = .None }
             w.tables.insert("$schema.$name", t)
         }
         .Comment { schema, name, column, text } => {
@@ -262,6 +335,7 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
         .NewIndex { schema, table, name, kind, maybe } => {
             if !w.schemas.contains(schema) { return "3F000" }
             let .Some(t) = w.tables.get_cloned("$schema.$table") else { return "42P01" }
+            if kind == OF_TYPE_ONLY && t.shape != OF_TYPE { return if t.shape is 0 | 2 | 3 | 8 { "42703" } else { "22P02" } }
             if w.table_of(schema, name).is_some() { return if maybe { "ok" } else { "42P07" } }
             t.indexes.push((name.clone(), kind))
             w.tables.insert("$schema.$table", t)
@@ -284,6 +358,34 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
             if !w.sequences.contains("$schema.q") { return if maybe { "ok" } else { "42P01" } }
             if !w.drop_sequence("$schema.q", cascade) { return "2BP01" }
         }
+        .NewType { schema, mark } => {
+            if !w.schemas.contains(schema) { return "3F000" }
+            if w.type_at("$schema.m").is_some() { return "42710" }
+            w.types.push(Kind { name: "$schema.m", mark, labels: ["x", "y", "w"] })
+        }
+        .DropType { schema, maybe, cascade } => {
+            if !w.schemas.contains(schema) { return if maybe { "ok" } else { "3F000" } }
+            let .Some(i) = w.type_at("$schema.m") else { return if maybe { "ok" } else { "42704" } }
+            if !w.drop_type(i, cascade) { return "2BP01" }
+        }
+        .AddLabel { schema, label, maybe } => {
+            if !w.schemas.contains(schema) { return "3F000" }
+            let .Some(i) = w.type_at("$schema.m") else { return "42704" }
+            if w.types[i].labels.contains(label) { return if maybe { "ok" } else { "42710" } }
+            let all: Vec<str> = []
+            for x in w.types[i].labels {
+                if x == "y" { all.push(label.clone()) }
+                all.push(x.clone())
+            }
+            w.types[i].labels = all
+        }
+        .RenameLabel { schema, from, to } => {
+            if !w.schemas.contains(schema) { return "3F000" }
+            let .Some(i) = w.type_at("$schema.m") else { return "42704" }
+            if !w.types[i].labels.contains(from) { return "22023" }
+            if w.types[i].labels.contains(to) { return "42710" }
+            for k in 0..w.types[i].labels.len() { if w.types[i].labels[k] == from { w.types[i].labels[k] = to.clone() } }
+        }
         .Alter { schema, .. } => {
             if !w.schemas.contains(schema) { return "3F000" }
             if !w.sequences.contains("$schema.q") { return "42P01" }
@@ -294,7 +396,7 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
 
 /// How many things there are.
 priv fn World.things(w: World) -> u64 {
-    let n = w.schemas.len() + w.tables.len() + w.sequences.len()
+    let n = w.schemas.len() + w.tables.len() + w.sequences.len() + w.types.len()
     w.tables.for_each { _, t => n += t.indexes.len() }
     n
 }
@@ -409,6 +511,11 @@ pub fn Story.count(mut st: Story, what: str) {
     st.done.insert(what.clone(), (st.done.lookup(what) ?? 0) + 1)
 }
 
+priv fn Story.is_dull(st: Story) -> bool {
+    for (what, least) in [("ok", 21u64), ("index", 1), ("rows", 11), ("altered", 4), ("ruled", 1), ("remade", 1), ("lost", 1)] { if (st.done.lookup(what) ?? 0) < least { return true } }
+    false
+}
+
 /// Makes the table that counts commits.
 pub fn Story.begin(mut st: Story, s: store.Store, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
     let ast = asked("create table counter (n int primary key)")?
@@ -505,7 +612,14 @@ pub fn Story.choose(mut st: Story) -> Ddl {
     let maybe = st.r.below(4) == 0
     let own = HOMES[1 + st.r.below(2)].clone()
     let index = INDEXES[st.r.below(2)].clone()
-    match st.r.below(38) {
+    match st.r.below(52) {
+        38 | 39 | 40 | 41 => .NewType { schema: if st.r.below(3) > 0 { "s" } else { schema }, mark: st.r.next() | 1 }
+        42 | 43 => .DropType { schema: if st.r.below(2) == 0 { "s" } else { schema }, maybe, cascade: st.r.below(3) > 0 }
+        44 => .AddLabel { schema, label: ["n", "o"][st.r.below(2)].clone(), maybe }
+        45 => if st.r.below(2) == 0 { .RenameLabel { schema, from: "w", to: "v" } } else { .RenameLabel { schema, from: "v", to: "w" } }
+        46 | 47 => .NewTable { schema, name, shape: OF_TYPE, maybe }
+        48 | 49 => .DropKey { schema, name }
+        50 | 51 => .AddKey { schema, name }
         32 | 33 | 34 => .AddRules { schema, name }
         35 | 36 => .ProveRules { schema, name }
         37 => .DropRules { schema, name }
@@ -522,7 +636,7 @@ pub fn Story.choose(mut st: Story) -> Ddl {
         10 | 11 => .Empty { schema, name }
         12 | 13 | 14 => .NewSequence { schema: if st.r.below(2) == 0 { "s" } else { schema }, maybe, mark: st.r.next() }
         15 | 16 => .DropSequence { schema: if st.r.below(2) == 0 { "s" } else { schema }, maybe, cascade: st.r.below(2) == 0 }
-        17 | 18 | 19 => .NewIndex { schema, table: name, name: index, kind: st.r.below(3), maybe }
+        17 | 18 | 19 => .NewIndex { schema, table: name, name: index, kind: st.r.below(4), maybe }
         20 => .DropIndex { schema, name: index, maybe }
         _ => {
             let how = match st.r.below(4) { 0 => "restart", 1 => "increment by 3", 2 => "owned by none", _ => "restart with 7 cache 5" }
@@ -536,20 +650,23 @@ priv fn Story.take_number(mut st: Story, k: u64, s: store.Store, mut pw: store.P
     let name = "${HOMES[st.r.below(3)]}.${["q", "t_c_seq", "u_c_seq"][st.r.below(3)]}"
     let many = 1 + st.r.below(3) * st.r.below(30)
     for _ in 0..many {
+        let v = view_now(s, st.clients[k])
+        let r = Reader.new()
         let taken = loop {
-            let v = view_now(s, st.clients[k])
-            let got = try number_once(s, mut st.clients[k], v, name, counters)
-            s.let_go(v.at)
-            match got {
+            match try number_once(s, mut st.clients[k], v, mut r, name, counters) {
                 .Ok(x) => break x
                 .Err(.Wait { .. }) => {
                     s.stop_waiting(mut st.clients[k].t)
                     break .None
                 }
-                .Err(.Again) => ()
+                .Err(.Again) => {
+                    s.let_go(v.at)
+                    v = view_now(s, st.clients[k])
+                }
                 .Err(stop) => clear(s, mut st.clients[k].w, mut pw, stop)?
             }
         }
+        s.let_go(v.at)
         let .Some((count, n)) = taken else { return }
         if st.numbers.lookup(count) is .Some(last) && n <= last { fail .Damaged { why: "$name gave $n after $last" } }
         st.numbers.insert(count, n)
@@ -558,9 +675,8 @@ priv fn Story.take_number(mut st: Story, k: u64, s: store.Store, mut pw: store.P
 }
 
 /// The number and which count it's from, or nothing if there's no such sequence.
-priv fn number_once(s: store.Store, mut c: Client, v: store.View, name: str, counters: Counters) -> Option<(u32, i64)> fails { store.Stop } {
+priv fn number_once(s: store.Store, mut c: Client, v: store.View, mut r: Reader, name: str, counters: Counters) -> Option<(u32, i64)> fails { store.Stop } {
     try {
-        let r = Reader.new()
         let id = r.sequence_named(s, mut c.w, v, someone(), name)?
         if id == types.NO_SEQUENCE { return .None }
         // Whoever is new here takes a snapshot that shows what others did before.
@@ -591,18 +707,25 @@ pub fn Story.go_on(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWrit
                 let mark: Option<u64> = if job.ddl is .DropSequence { schema, .. } { see.marks.get_cloned("$schema.q") } else { .None }
                 expect("${job.ddl.text()} worked", see.run(job.ddl), "ok")?
                 // With nothing to do, nothing is held either, so another client may change what was there.
-                if mark is .Some(m) { st.clients[k].deeds.push(.Gone { mark: m, cascade: job.ddl is .DropSequence { cascade: true, .. } }) } else if job.ddl is .Empty { .. } | .AddColumn { .. } | .DropColumn { .. } | .RenameColumn { .. } | .Move { .. } | .RenameSchema { .. } | .Comment { .. } | .AddRules { .. } | .ProveRules { .. } | .DropRules { .. } || see.things() != was { st.clients[k].deeds.push(.Ddl(job.ddl.clone())) }
+                if mark is .Some(m) { st.clients[k].deeds.push(.Gone { mark: m, cascade: job.ddl is .DropSequence { cascade: true, .. } }) } else if job.ddl is .Empty { .. } | .AddColumn { .. } | .DropColumn { .. } | .RenameColumn { .. } | .Move { .. } | .RenameSchema { .. } | .Comment { .. } | .AddRules { .. } | .ProveRules { .. } | .DropRules { .. } | .AddKey { .. } | .DropKey { .. } | .AddLabel { .. } | .RenameLabel { .. } || see.things() != was { st.clients[k].deeds.push(.Ddl(job.ddl.clone())) }
                 if job.change.chores is .Some(todo) {
                     let table = todo.table
+                    let mine = see.tables.get_cloned("${table.schema}.${table.name}")
+                    if todo.remake.is_some() {
+                        st.count("remade")
+                        st.remake(k, s, mut pw, table, mine)?
+                    }
                     for which in todo.builds {
+                        if todo.remake.is_some() { break }
                         st.count("index")
                         let tree = match which { .Index(i) => table.indexes[i].tree, .Rule(i) => table.rules[i].tree ?? table.tree, .Rows => table.tree }
-                        st.build(k, s, mut pw, tree, see.tables.get_cloned("${table.schema}.${table.name}"))?
+                        st.build(k, s, mut pw, tree, mine)?
                     }
                 }
                 st.count("ok")
                 if job.ddl is .AddColumn { .. } | .DropColumn { .. } | .RenameColumn { .. } | .Move { .. } | .RenameSchema { .. } | .Comment { .. } { st.count("altered") }
                 if job.ddl is .AddRules { .. } | .ProveRules { .. } | .DropRules { .. } { st.count("ruled") }
+                if job.ddl is .DropType { cascade: true, .. } { for x in see.tables.keys_view() { if see.tables.get_cloned(x) is .Some(t) && t.shape == WITHOUT_TYPE { st.count("lost") } } }
                 return
             }
             .Refused { error } => {
@@ -628,6 +751,15 @@ pub fn Story.go_on(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWrit
             }
         }
     }
+}
+
+/// Puts every row into the table's new trees.
+pub fn Story.remake(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWriter, table: Table, kept: Option<Kept>) needs { std.sys.Fs } fails { Unready } {
+    let .Some(t) = kept else { fail .Damaged { why: "a new tree without a table" } }
+    let c = st.clients[k].clone()
+    st.clients[k].w = store.Worker.new(4096, 3)
+    for key in t.rows.keys_view() { assert change_row(s, mut c, mut pw, table, key, t.rows.get_cloned(key), false)? }
+    st.clients[k] = c
 }
 
 /// Gives a new index what `change_row` would have.
@@ -802,6 +934,7 @@ priv fn has_indexes(t: Table, want: Vec<(str, u64)>) -> bool {
         let good = match want[i].1 {
             0 => keys == "1 false false  ; " && ix.include.is_empty() && condition == "" && !ix.is_unique
             1 => keys == "a + 1 true true  ; b || '${long_text(5)}' false false C ; " && ix.include == [0u32, 1] && condition == "" && !ix.is_unique
+            OF_TYPE_ONLY => keys == "c > 'x' false false  ; " && ix.include == [1u32] && condition == "" && !ix.is_unique
             _ => keys == "1 false true  text_ops; 0 false false  ; " && ix.include.is_empty() && condition == "b <> '${long_text(6)}'" && ix.is_unique
         }
         if !good { return false }
@@ -810,7 +943,7 @@ priv fn has_indexes(t: Table, want: Vec<(str, u64)>) -> bool {
 }
 
 /// Whether it's what `shape_text` says.
-priv fn is_shape(t: Table, shape: u64, added: [str], given: [Option<str>], rules: Ruled) -> bool {
+priv fn is_shape(t: Table, shape: u64, added: [str], given: [Option<str>], rules: Ruled, keyed: bool) -> bool {
     let names: Vec<str> = []
     let n = t.name
     let (extra, proven) = (0u64, 0u64)
@@ -818,25 +951,28 @@ priv fn is_shape(t: Table, shape: u64, added: [str], given: [Option<str>], rules
         if ["${n}_self", "${n}_once", "${n}_big"].contains(r.name) {
             extra += 1
             if r.valid { proven += 1 }
-        } else { names.push(r.name.clone()) }
+        } else if r.name != "${n}_pkey" { names.push(r.name.clone()) }
     }
     if extra != (if rules == .No { 0u64 } else { 3 }) || proven != (match rules { .No => 0u64, .Unproven => 1, .Yes => 3 }) || t.referrers.len() != (if rules == .No { 0u64 } else { 1 }) { return false }
     let want: Vec<str> = match shape {
-        0 => ["${n}_a_not_null", "${n}_pkey"]
-        1 => ["${n}_c_check", "${n}_a_not_null", "${n}_pkey", "${n}_b_key"]
+        0 => ["${n}_a_not_null"]
+        1 => ["${n}_c_check", "${n}_a_not_null", "${n}_b_key"]
         2 => ["${n}_b_check", "${n}_a_not_null", "${n}_a_b_key"]
-        4 => ["${n}_a_not_null", "${n}_c_not_null", "${n}_pkey"]
-        5 | 6 => ["${n}_a_not_null", "${n}_pkey"]
-        _ => ["${n}_a_not_null", "${n}_pkey", "${n}_b_key", "${n}_b_a_key"]
+        4 => ["${n}_a_not_null", "${n}_c_not_null"]
+        7 => ["${n}_check", "${n}_b_check", "${n}_a_not_null", "${n}_d_not_null", "${n}_c_a_key"]
+        5 | 6 | 8 => ["${n}_a_not_null"]
+        _ => ["${n}_a_not_null", "${n}_b_key", "${n}_b_a_key"]
     }
-    let base: u64 = if shape == 1 || shape > 3 { 3 } else { 2 }
+    let base: u64 = match shape { 0 | 2 | 3 => 2, 7 | 8 => 4, _ => 3 }
+    if shape == WITHOUT_TYPE && !(t.columns[2].is_dropped && t.columns[3].is_dropped && t.enums.is_empty()) { return false }
+    if shape == OF_TYPE && !(t.columns[2].of is .Enum(_) && t.columns[3].of is .Array(_) && t.enums.len() == 1) { return false }
     if t.columns.len() != base + added.len() { return false }
     for i in 0..added.len() { if t.columns[base + i].name != added[i] || t.columns[base + i].is_dropped != (added[i] == "") || !(added[i] == "") && t.columns[base + i].missing != given[i].clone().map({ move x => types.Value.Text(x) }) { return false } }
-    let text = if shape == 2 { if t.rules[0].condition is .Some(w) { w.text.clone() } else { "" } } else if t.columns[base - 1].default is .Some(w) { w.view().text.clone() } else { "" }
-    let wanted: str = match shape { 0 | 6 => "", 1 => "7", 4 => "nextval('${n}_c_seq'::regclass)", 5 => "nextval('s.q')", 2 => "(b <> '${long_text(2)}')", _ => "'${long_text(3)}'" }
+    let text = if shape == 2 { if t.rules[0].condition is .Some(w) { w.text.clone() } else { "" } } else if t.columns[if shape == OF_TYPE { 2u64 } else { base - 1 }].default is .Some(w) { w.view().text.clone() } else { "" }
+    let wanted: str = match shape { 0 | 6 | 8 => "", 7 => "'x'", 1 => "7", 4 => "nextval('${n}_c_seq'::regclass)", 5 => "nextval('s.q')", 2 => "(b <> '${long_text(2)}')", _ => "'${long_text(3)}'" }
     let sorts: str = match shape { 1 => "C", 3 => "sv-x-icu", _ => "default" }
     if t.columns[1].collation.name != sorts || t.columns[0].collation != types.default_collation("de") { return false }
-    names == want && text == wanted && t.columns[0].not_null && t.key().is_some() == (shape != 2) && t.trees().len() == [1u64, 2, 2, 3, 1, 1, 1][shape] + t.indexes.len() + (if rules == .No { 0 } else { 1 })
+    names == want && text == wanted && t.columns[0].not_null && t.key().is_some() == keyed && t.trees().len() == [1u64, 2, 2, 3, 1, 1, 1, 2, 1][shape] + t.indexes.len() + (if rules == .No { 0 } else { 1 })
 }
 
 /// That `v` sees exactly this world, however its tables are found.
@@ -857,7 +993,7 @@ priv fn assert_shows(s: store.Store, mut w: store.Worker, mut pw: store.PageWrit
                 fail .Damaged { why: "$full isn't found: $codes" }
             }
             expect("the cached one", all_of(t), all_of(fresh))?
-            assert is_shape(t, kept.shape, kept.added, kept.given, kept.rules) && has_indexes(t, kept.indexes)
+            if !is_shape(t, kept.shape, kept.added, kept.given, kept.rules, kept.has_key()) || !has_indexes(t, kept.indexes) { fail .Damaged { why: "$full isn't what shape ${kept.shape} with ${kept.added}, ${match kept.rules { .No => "no rules", .Unproven => "rules in doubt", .Yes => "rules" }}, a key: ${kept.has_key()} and ${kept.indexes.len()} indexes is: ${all_of(t)}" } }
             assert rows_seen(s, mut w, mut pw, v, t, kept.rows)?
             let q = Reader.new()
             let remarks = loop { match try remarks_once(s, mut w, v, mut q, t.id) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
@@ -875,6 +1011,11 @@ priv fn assert_shows(s: store.Store, mut w: store.Worker, mut pw: store.PageWrit
     let sequences: Vec<str> = world.sequences.clone()
     for (full, t) in world.tables.entries() { if t.shape == 4 { sequences.push("${full}_c_seq") } }
     sequences.sort()
+    let kinds: Vec<str> = []
+    for x in world.types { kinds.push("${x.name}(${std.text.join(x.labels, " ")})") }
+    kinds.sort()
+    let known = loop { match try types_once(s, mut w, v, mut r) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+    expect("the types", std.text.join(known, " "), std.text.join(kinds, " "))?
     let counts: Vec<u32> = []
     let there = loop { match try sequences_once(s, mut w, v, mut r, mut counts) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
     let all = loop { match try all_remarks(s, mut w, v, mut r) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
@@ -900,6 +1041,7 @@ priv fn sequences_once(s: store.Store, mut w: store.Worker, v: store.View, mut r
         let out: Vec<str> = []
         let needs: u64 = 0
         for (schema, home) in r.schemas(s, mut w, v)? {
+            for (id, _) in r.types_in(s, mut w, v, schema)? { needs += r.needs(s, mut w, v, id)?.len() }
             for (id, name) in r.sequences(s, mut w, v, schema)? {
                 let .Some(q) = r.sequence(s, mut w, v, id)? else { return ["$name has no row"] }
                 if !counts.contains(q.count) {
@@ -918,6 +1060,41 @@ priv fn sequences_once(s: store.Store, mut w: store.Worker, v: store.View, mut r
         }
         let (rows, counts, all) = (r.kept_items(s, mut w, v, [5u8])?.len(), r.kept_items(s, mut w, v, [7u8])?.len(), r.kept_items(s, mut w, v, [6u8])?.len())
         if rows != out.len() || counts != out.len() || all != needs { return ["$rows sequences, $counts counts and $all needs for ${out.len()} names and $needs needs"] }
+        out.sort()
+        out
+    } catch {
+        expr.Error { message, .. } => [message]
+        e => fail e
+    }
+}
+
+/// The types with their labels, or what's wrong with them: just those tables that use a type say so, and no row is left over.
+priv fn types_once(s: store.Store, mut w: store.Worker, v: store.View, mut r: Reader) -> Vec<str> fails { store.Stop } {
+    try {
+        let out: Vec<str> = []
+        let (rows, users, uses): (u64, u64, u64) = (0, 0, 0)
+        for (schema, home) in r.schemas(s, mut w, v)? {
+            for (id, name) in r.types_in(s, mut w, v, schema)? {
+                let .Some(e) = r.enum_with(s, mut w, v, id)? else { return ["$name has no row"] }
+                if e.name != name || e.schema != home { return ["$name is another one"] }
+                let labels: Vec<str> = []
+                for l in e.labels { labels.push(l.name.clone()) }
+                rows += 1 + labels.len()
+                for (table, _, need) in r.needs(s, mut w, v, id)? {
+                    let .Some(t) = r.table_at(s, mut w, v, table)? else { return ["$name is used by nothing"] }
+                    if !(need is .Type) || !t.enum_ids().contains(id) { return ["$name isn't used as it says"] }
+                    users += 1
+                }
+                out.push("$home.$name(${std.text.join(labels, " ")})")
+            }
+            for (table, _) in r.tables(s, mut w, v, schema)? {
+                let .Some(t) = r.table_at(s, mut w, v, table)? else { return ["a table without a row"] }
+                uses += t.enum_ids().len()
+            }
+        }
+        let (all, names) = (r.kept_items(s, mut w, v, [10u8])?.len(), r.kept_items(s, mut w, v, [11u8])?.len())
+        if users != uses { return ["$users uses of types for $uses"] }
+        if all != rows || names != 2 * out.len() { return ["$all rows and $names names for ${out.len()} types"] }
         out.sort()
         out
     } catch {
@@ -1094,14 +1271,18 @@ priv fn tell_all(mut st: Story, lives: u64, turns: u64) -> str {
 
 priv fn live_on(mut st: Story, lives: u64, turns: u64) needs { std.sys.Fs } fails { Unready } {
     first_life(mut st)?
-    for _ in 0..lives { another_life(mut st, turns)? }
+    let life: u64 = 0
+    while life < lives || life < 20 * lives && st.is_dull() {
+        another_life(mut st, turns)?
+        life += 1
+    }
 }
 
 test "statements that change tables, and rows in them, do what they should in overlapping transactions" (seed: u64) {
     let st = Story.new(seed)
     let end = tell_all(mut st, 5, 200)
     std.test.assert_eq("story $seed: $end", end, "fine")
-    assert (st.done.lookup("ok") ?? 0) > 20 && (st.done.lookup("index") ?? 0) > 0 && (st.done.lookup("rows") ?? 0) > 10 && (st.done.lookup("altered") ?? 0) > 3 && (st.done.lookup("ruled") ?? 0) > 0
+    assert !st.is_dull()
 }
 
 // ---- crashes ----
