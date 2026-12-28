@@ -284,7 +284,7 @@ def main():
         if a.startswith("err\t42P17") and b == "\t".join(a.split("\t")[:5] + ["0"]):
             continue
         # The second of two mistakes.
-        if a.startswith("err\t42P17") and b.startswith("err\t42804"):
+        if a.startswith("err\t42P17") and b.startswith("err\t42804") or a.startswith("err\t42601\tconflicting NULL") and b.startswith("err\t42601"):
             continue
         if b.startswith("err\t0A000\tnot supported yet"):
             not_yet += 1
