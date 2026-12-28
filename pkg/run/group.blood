@@ -11,23 +11,27 @@ namespace run
 struct Group {
     from: u64
     by: Vec<GroupKey>
+    /// See `expr.Grouping`. Each row is sorted once for each set, by the set's number and its values.
+    sets: Vec<Vec<u32>>
+    /// For each set, or for the only one, what every `GROUPING(..)` gives.
+    marks: Vec<Vec<types.Value>>
     /// Columns that are the same in the whole group.
     carried: Vec<u32>
     /// Columns that only the aggregates read.
     read: Vec<u32>
-    /// They find their columns in a row with the key's values, then `carried`, then `read`.
+    /// They find their columns in a row with the key's values, then `marks`, then `carried`, then `read`.
     totals: expr.Totals
-    /// Which groups are wanted, by what comes out: the key's values, then `carried`, then the aggregates.
+    /// Which groups are wanted, by what comes out: the key's values, then `marks`, then `carried`, then the aggregates.
     having: Option<expr.Program>
 }
 
 /// All rows are one group, which is there even without any.
-priv fn Group.is_whole(p: Group) -> bool { p.by.is_empty() }
+priv fn Group.is_whole(p: Group) -> bool { p.by.is_empty() && p.sets.is_empty() }
 
 struct GroupKey { value: expr.Program, text: types.TextOrder }
 
 /// Everything a group has beside its aggregates.
-priv fn Group.width(p: Group) -> u64 { p.by.len() + p.carried.len() }
+priv fn Group.width(p: Group) -> u64 { p.by.len() + p.marks[0].len() + p.carried.len() }
 
 @derive(Copy)
 priv enum Taking { Next, Tell, Count, Sort }
@@ -55,6 +59,13 @@ struct Grouper {
     now: Option<Vec<u8>>
     shared: Vec<types.Value>
     sums: expr.Sums
+    /// With `sets`, the values that the current row is grouped by, and which set has its turn.
+    given: Vec<types.Value>
+    is_given: bool
+    nth: u64
+    /// Without rows, the sets without values are groups all the same. So many sets were looked at for that.
+    empties: u64
+    has_rows: bool
     /// For each of `Totals.sorted`, the group's rows, and which of them has its turn.
     sorters: Vec<Sorter>
     /// What each of them may use, so that none takes it all.
@@ -80,7 +91,7 @@ fn Grouper.new(steps: Steps, p: Group, x: With, share: u64) -> Grouper {
     let aside = if count == 0 { 0 } else if p.is_whole() { pot / 8 * 7 } else { pot / 2 }
     let k = Grouper {
         input: [Work.new(steps, p.from, x, share)], batch: Batch.of(steps.at_once, bytes), at: 0, ended: false, by: [], having: if p.having is .Some(h) { expr.Machine.new(h, x.params) } else { expr.Machine.idle() }
-        counter: expr.Counter.new(p.totals, x.params), purse: Purse.new(pot - aside), sorter: Sorter.new(.None), key: [], row: [], is_due: false, is_sorted: false, keyed: 0, phase: .Next, now: .None, shared: [], sums: expr.Sums.none(), sorters: [], pockets: [], turn: 0, own_key: [], own_row: [], is_held: false, done: .None, is_last: false, is_over: false, turns: 0
+        counter: expr.Counter.new(p.totals, x.params), purse: Purse.new(pot - aside), sorter: Sorter.new(.None), key: [], row: [], is_due: false, is_sorted: false, keyed: 0, phase: .Next, now: .None, shared: [], sums: expr.Sums.none(), given: [], is_given: false, nth: 0, empties: 0, has_rows: false, sorters: [], pockets: [], turn: 0, own_key: [], own_row: [], is_held: false, done: .None, is_last: false, is_over: false, turns: 0
     }
     for g in p.by { k.by.push(expr.Machine.new(g.value, x.params)) }
     for a in p.totals.sorted {
@@ -122,6 +133,7 @@ priv fn Grouper.let_go(mut k: Grouper, s: store.Store) {
     k.counter.shed()
     k.now = .None
     k.shared = []
+    k.given = []
     k.sums = expr.Sums.none()
     k.done = .None
     k.purse.close(s)
@@ -151,14 +163,15 @@ fn Grouper.step(mut k: Grouper, s: store.Store, mut w: store.Worker, v: Look, mu
         k.is_sorted = true
     }
     while !k.is_over {
+        if out.is_full() && (k.phase is .Next || k.is_last && k.now.is_some()) { return true }
         if k.phase is .Next {
-            if out.is_full() { return true }
             k.rest()?
             k.is_last = if p.is_whole() { !k.has_input(s, mut w, v, mut h, steps, p, x)? } else { !k.sorter.next(s)? }
             k.phase = .Tell
         }
         if k.is_last {
             k.tell(s, p, x, mut out)?
+            if k.has_empty(p)? { continue }
             k.is_over = true
             k.let_go(s)
         } else {
@@ -166,6 +179,21 @@ fn Grouper.step(mut k: Grouper, s: store.Store, mut w: store.Worker, v: Look, mu
             k.end_row()
             k.phase = .Next
         }
+    }
+    false
+}
+
+/// Starts the next group that's there without any rows.
+priv fn Grouper.has_empty(mut k: Grouper, p: Group) -> bool fails { expr.Error } {
+    if k.has_rows { return false }
+    while k.empties < p.sets.len() {
+        let at = k.empties
+        k.empties += 1
+        if !p.sets[at].is_empty() { continue }
+        k.start([], p)?
+        k.shared = Vec.filled<types.Value>(p.by.len(), .Null)
+        for x in p.marks[at] { k.shared.push(x.clone()) }
+        return true
     }
     false
 }
@@ -197,12 +225,24 @@ priv fn Grouper.sort(mut k: Grouper, s: store.Store, mut w: store.Worker, v: Loo
         if !k.is_due {
             if !k.has_input(s, mut w, v, mut h, steps, p, x)? { return k.sorter.finish(s, mut k.purse)? }
             if k.purse.is_tired() { fail .Again }
-            k.read_row(s, p, x)?
-            k.at += 1
+            if p.sets.is_empty() {
+                k.read_row(s, p, x)?
+            } else {
+                k.rest()?
+                k.read_for_set(s, p, x)?
+            }
             k.is_due = true
         }
         k.sorter.add(s, mut k.purse, mut k.key, mut k.row)?
         k.is_due = false
+        if k.nth + 1 < p.sets.len() {
+            k.nth += 1
+            k.purse.forget_but(expr.heft_of(k.given))
+            continue
+        }
+        k.nth = 0
+        k.is_given = false
+        k.at += 1
         k.end_row()
     }
 }
@@ -222,9 +262,45 @@ priv fn Grouper.read_row(mut k: Grouper, s: store.Store, p: Group, x: With) fail
         k.row.push(move value)
     }
     k.keyed = 0
+    for x in p.marks[0] { k.row.push(x.clone()) }
+    k.read_others(s, p)?
+}
+
+priv fn Grouper.read_others(mut k: Grouper, s: store.Store, p: Group) fails { expr.Error } {
+    let row = k.batch.row(k.at)
     for from in [p.carried.view_of(), p.read.view_of()] {
         for c in from { k.purse.push(s, mut k.row, row[c])? }
     }
+}
+
+/// The same for the set that has its turn. What the row is grouped by is worked out only once.
+priv fn Grouper.read_for_set(mut k: Grouper, s: store.Store, p: Group, x: With) fails { store.Stop, expr.Error } {
+    if !k.is_given {
+        if k.keyed == 0 { k.given.clear() }
+        let row = k.batch.row(k.at)
+        for i in k.keyed..p.by.len() {
+            k.keyed = i
+            k.purse.work(s, mut k.by[i], p.by[i].value, x, row, .None)?
+            k.given.push(k.by[i].value(p.by[i].value))
+        }
+        k.keyed = 0
+        k.is_given = true
+    }
+    k.key = [(k.nth >> 8).to_u8(), (k.nth & 0xff).to_u8()]
+    k.row.clear()
+    let set = p.sets[k.nth].view_of()
+    let next: u64 = 0
+    for i in 0..p.by.len() {
+        if next == set.len || set[next] != i.to_u32() {
+            k.row.push(.Null)
+            continue
+        }
+        next += 1
+        k.purse.push_key(s, mut k.key, k.given[i], types.ASC, p.by[i].text)?
+        k.purse.push(s, mut k.row, k.given[i])?
+    }
+    for x in p.marks[k.nth] { k.row.push(x.clone()) }
+    k.read_others(s, p)?
 }
 
 priv fn Grouper.start(mut k: Grouper, move key: Vec<u8>, p: Group) fails { expr.Error } {
@@ -235,6 +311,7 @@ priv fn Grouper.start(mut k: Grouper, move key: Vec<u8>, p: Group) fails { expr.
 /// Adds the current row to its group. If that's a new one, the last one is done. If it stops, do it again.
 priv fn Grouper.take(mut k: Grouper, s: store.Store, p: Group, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
     if k.phase is .Tell {
+        k.has_rows = true
         if p.is_whole() {
             k.read_row(s, p, x)?
             k.at += 1
