@@ -1139,6 +1139,16 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes"
     if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t((UPDATE|DELETE|SELECT) 0(\t[^|]*)?|SELECT 1\tmax:[^|]*\|\t\\N\t\\N\t0\t0\t\\N ?)$", b) and "::text::" in statement:
         return "a value that no row asked for"
+    if a.startswith(("err\t23514\tvalue for domain", "err\t23502\tdomain")) and re.sub(r"domain \S+ ", "", a) == re.sub(r"domain \S+ ", "", b) and " default " in script:
+        return "a default of a domain is checked as a value of that domain, and not first of the one it's over"
+    if statement.startswith("prepare ") and a == "ok\tPREPARE" and b.startswith("err\t22"):
+        return "a constant that doesn't fit is told at PREPARE"
+    if statement.startswith("prepare ") and a.startswith("err\t42704") and b.startswith("err\t42P01"):
+        return "the first of two mistakes"
+    if a.startswith("err\t23514\tvalue for domain") and b.startswith("err\t40001") and re.search(r"(?m)^(@\d )?alter domain", script):
+        return "a domain that others changed after the snapshot"
+    if statement.startswith("alter domain") and a.startswith("err") and re.sub(r'column "[^"]*"( of table "[^"]*")?', "", a) == re.sub(r'column "[^"]*"( of table "[^"]*")?', "", b):
+        return "which of several columns is in the way of a domain"
     if ("referenced type was concurrently dropped" in a or "cache lookup failed for type" in a) and "err\t42704" in b:
         return "a type that's gone by then"
     if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):

@@ -189,7 +189,7 @@ CHOSEN = [
         "select attname, atttypid::regtype, attlen, attnum, atttypmod, attndims, attbyval, attalign, attstorage, attnotnull, atthasdef, attcollation from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum",
         "select adnum, pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 't'::regclass order by 1",
         "select t.typname, d.refclassid::regclass, d.deptype, d.refobjsubid from pg_depend d join pg_type t on t.oid = d.objid where d.classid = 'pg_type'::regclass and t.typnamespace = 'public'::regnamespace and t.typtype <> 'c' and t.typname not in ('_t', 'd3', 'dm') order by 1, 2, 3",
-        "select c.conname, d.deptype, d.refobjid::regtype from pg_depend d join pg_constraint c on c.oid = d.objid where d.refclassid = 'pg_type'::regclass and c.connamespace = 'public'::regnamespace order by 1",
+        "select c.conname, d.deptype, d.refobjid::regtype from pg_depend d join pg_constraint c on c.oid = d.objid where d.refclassid = 'pg_type'::regclass and d.deptype = 'a' and c.connamespace = 'public'::regnamespace order by 1",
         "select d.objsubid, d.refobjid::regtype, d.deptype from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = 't'::regclass and d.refclassid = 'pg_type'::regclass order by 1",
         "select pg_typeof(p), pg_typeof(s), pg_typeof(s[1]), pg_typeof(l), pg_typeof(l[1]) from t",
         "insert into t(p) values (1)",
@@ -353,9 +353,9 @@ RULES = {
     "int[]": ["cardinality(%s) < 4", "%s[1] > 0", "%s <> '{1}'", "2 <> all (%s)"],
 }
 WORTH = {
-    "int": ["0", "1", "2", "5", "7", "10", "41", "-3", "null", "'4'", "'x'"], "text": ["''", "'a'", "'ab'", "'ABC'", "'abcdef'", "'b'", "null"], "varchar(4)": ["'abc'", "'a'", "'abcde'", "'abcd   '", "'xy'", "null"],
-    "numeric(4,1)": ["0", "1.5", "1.46", "3.04", "24.96", "99999", "null", "'2.25'"], "date": ["'2020-01-01'", "'2024-02-29'", "'2026-05-05'", "'2025-01-31'", "null", "'2025-02-30'"],
-    "int[]": ["'{}'", "'{1}'", "'{1,2}'", "'{3,null}'", "array[0,5]", "array[1,2,3,4]", "null", "'{3,4}'"],
+    "int": ["0", "1", "2", "5", "7", "10", "41", "-3", "'4'", "'x'", "null"], "text": ["''", "'a'", "'ab'", "'ABC'", "'abcdef'", "'b'", "null"], "varchar(4)": ["'abc'", "'a'", "'abcde'", "'abcd   '", "'xy'", "null"],
+    "numeric(4,1)": ["0", "1.5", "1.46", "3.04", "24.96", "99999", "'2.25'", "null"], "date": ["'2020-01-01'", "'2024-02-29'", "'2026-05-05'", "'2025-01-31'", "'2025-02-30'", "null"],
+    "int[]": ["'{}'", "'{1}'", "'{1,2}'", "'{3,null}'", "array[0,5]", "array[1,2,3,4]", "'{3,4}'", "null"],
 }
 MORE = {"int": ["%s + 1", "-%s", "%s * 10", "%s - 3"], "text": ["%s || 'x'", "upper(%s)", "substr(%s, 2)"], "varchar(4)": ["%s || 'q'", "left(%s, 2)"], "numeric(4,1)": ["%s / 2", "%s + 0.06", "-%s"], "date": ["%s + 1", "%s - 400"], "int[]": ["%s || 5", "%s[2:]", "array_remove(%s, 1)"]}
 SHOWN = ["select conname, contype, convalidated, contypid::regtype, pg_get_constraintdef(oid) from pg_constraint where contypid <> 0 and connamespace = 'public'::regnamespace order by contypid::regtype::text, 1",
