@@ -592,7 +592,7 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    if os.environ.get("KIND") == "system":
+    if len(sys.argv) > 5 and sys.argv[5] == "system":
         return system_scripts.CHOSEN
     if len(sys.argv) > 5 and sys.argv[5] == "sequences":
         return sequence_scripts.CHOSEN + [sequence_scripts.script(r) for _ in range(count)]
