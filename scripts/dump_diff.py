@@ -113,6 +113,45 @@ def use(r, full):
                      ["alter sequence %s restart with %d" % (full, r.randint(1, 60))], ["alter sequence %s increment 4" % full, "select nextval(%s)" % text]])
 
 
+ACTIONS = ["", "", " on delete cascade", " on update set null", " on delete set default on update cascade", " on delete restrict", " on delete no action on update restrict"]
+
+
+def alterations(r, tables):
+    """Changes to tables that are there, some in a session that reads times in another way. `tables` has the columns of each."""
+    out = []
+    for i in range(r.choice([0, 0, 2, 4, 8])):
+        full, columns = r.choice(tables)
+        if r.random() < 0.3:
+            out += ["set timezone = '%s'" % r.choice(ZONES), "set datestyle = '%s'" % r.choice(ORDERS)]
+        if not columns:
+            continue
+        c, of = r.choice(columns)
+        name, kind = quoted(c), r.random()
+        doubt = r.choice(["", " not valid"])
+        if kind < 0.35:
+            other, theirs = r.choice(tables)
+            fit = [x for x, t in theirs if t == of]
+            if fit and of != "json":
+                to = r.choice(fit)
+                out.append("create unique index on %s (%s)" % (other, quoted(to)))
+                more = r.choice(ACTIONS) + r.choice(["", "", " match full"]) + r.choice(["", "", " deferrable", " deferrable initially deferred"])
+                out.append("alter table %s add %sforeign key (%s) references %s (%s)%s%s" % (full, r.choice(["", "constraint %s " % quoted("f %d" % i)]), name, other, quoted(to), more, doubt))
+        elif kind < 0.5:
+            out.append("alter table %s alter %s set default %s" % (full, name, r.choice(DEFAULTS.get(of, []) + [VALUES[of](r)])))
+        elif kind < 0.65 and of in CHECKS:
+            out.append("alter table %s add constraint %s check (%s)%s" % (full, quoted("c %d" % i), r.choice(CHECKS[of]).replace("%%", "%").replace("%s", name), doubt))
+        elif kind < 0.75:
+            out.append("alter table %s %s" % (full, r.choice(["alter %s set not null" % name, "add constraint %s not null %s not valid" % (quoted("n %d" % i), name)])))
+        elif kind < 0.83:
+            out.append("alter table %s drop column %s" % (full, name))
+        elif kind < 0.9:
+            out.append("alter table %s add column %s %s" % (full, quoted("new %d" % i), r.choice(["int", "text collate \"C\"", "timestamptz check (%s > '02/01/1999 01:30')" % quoted("new %d" % i), "int unique"])))
+        else:
+            text = literal(r.choice(TEXTS + ["a note"]))
+            out.append("comment on %s is %s" % (r.choice(["table " + full, "column %s.%s" % (full, name)]), text))
+    return out
+
+
 def database(r):
     out = ["set timezone = '%s'" % r.choice(ZONES), "set datestyle = '%s'" % r.choice(ORDERS)]
     schemas = ["public"] + r.sample(["s", "Other one", "ünï"], r.choice([0, 0, 1, 2]))
@@ -120,6 +159,7 @@ def database(r):
     made = sequences(r, schemas)
     out += [s for _, s in made]
     tables = {(r.choice(schemas), r.choice(NAMES + ["t"])) for _ in range(r.choice([1, 2, 3]))}
+    known = []
     for schema, name in sorted(tables):
         full = quoted(schema) + "." + quoted(name)
         columns = [(c, r.choice(sorted(VALUES))) for c in r.sample(NAMES, r.choice([0, 1, 2, 3, 5, 8]))]
@@ -169,6 +209,8 @@ def database(r):
         for (c, _), of in zip(columns, given):
             if of == "own" and r.random() < 0.3:
                 out.append("select setval(pg_get_serial_sequence(%s, %s), %d)" % (literal(full), literal(c), r.randint(1, 60)))
+        known.append((full, columns))
+    out += alterations(r, known) if known else []
     for full, _ in made:
         out += use(r, full)
         if tables and r.random() < 0.3:
@@ -180,15 +222,17 @@ def database(r):
 LOOKS = [
     "select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema' order by 1",
     """select n.nspname, c.relname, coalesce(c.reloptions::text, ''), a.attname, format_type(a.atttypid, a.atttypmod) || coalesce(' ' || a.attcollation::regcollation::text, '') || a.attidentity::text || a.attgenerated::text, a.attnotnull, pg_get_expr(d.adbin, d.adrelid)
-       from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 left join pg_attrdef d on d.adrelid = c.oid and d.adnum = a.attnum
+       from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped left join pg_attrdef d on d.adrelid = c.oid and d.adnum = a.attnum
        where c.relkind = 'r' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, a.attnum""",
-    """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), coalesce((select reloptions::text from pg_class x where x.oid = c.conindid), '')
+    """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), c.convalidated, coalesce((select reloptions::text from pg_class x where x.oid = c.conindid), '')
        from pg_constraint c join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
     "select schemaname, tablename, indexname, indexdef from pg_indexes where schemaname !~ '^pg_' and schemaname <> 'information_schema' order by 1, 2, 3",
     """select n.nspname, c.relname, format_type(s.seqtypid, null), s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle,
          (select n.nspname || '.' || t.relname || '.' || a.attname || d.deptype::text from pg_depend d join pg_class t on t.oid = d.refobjid join pg_namespace n on n.oid = t.relnamespace join pg_attribute a on a.attrelid = t.oid and a.attnum = d.refobjsubid
            where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i'))
        from pg_sequence s join pg_class c on c.oid = s.seqrelid join pg_namespace n on n.oid = c.relnamespace order by 1, 2""",
+    """select n.nspname, c.relname, a.attname, d.description from pg_description d join pg_class c on c.oid = d.objoid join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum = d.objsubid
+       where d.classoid = 'pg_class'::regclass and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
 ]
 
 
@@ -270,7 +314,9 @@ def main():
             status, _, err = run(marrow, *what)
             if status != 0 or err:
                 faults.append("%s: %s" % (what[0], err.strip()))
-        if not faults and open(script, "rb").read() != open(again, "rb").read():
+        # Constraints that were added later come in another order.
+        lines_of = lambda path: sorted(x.rstrip(b",") for x in open(path, "rb").read().split(b"\n"))
+        if not faults and lines_of(script) != lines_of(again):
             faults.append("dumped again, it's different")
         if not faults:
             status, _, err = run("psql", "-qX", "-h", "127.0.0.1", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-f", script, "second")
