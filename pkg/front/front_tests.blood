@@ -444,7 +444,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Rules, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Chances, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Rules, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -588,6 +588,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Rules => names_rules(f, mut t)?
         .Cancels => cancels(f, mut t)?
         .Naps => naps(f, mut t)?
+        .Chances => chances(f, mut t)?
         .Limits => limits(f, mut t)?
         .Stops => {
             stops(f, mut t)?
@@ -868,6 +869,63 @@ priv fn naps(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Pol
     assert t.answer(f, mut b, "select pg_advisory_unlock(1)")?.rows == ["t"] && t.answer(f, mut c, "")?.status == 'T'
     hang_up(b.fd)
     hang_up(c.fd)
+}
+
+/// UUIDs and the time, asked for by several clients in every way there is.
+priv fn chances(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    assert t.answer(f, mut a, "create table n (id uuid default uuidv7() primary key, at timestamptz default clock_timestamp(), r float8 default random(), a int)")?.codes.is_empty()
+    // The time goes on within a message, a statement and a transaction, but for those it began with.
+    let x = t.answer(f, mut a, "begin; select set_config('my.now', now()::text, false), set_config('my.at', clock_timestamp()::text, false), pg_sleep(0.2); select now() = current_setting('my.now')::timestamptz, statement_timestamp() = now(), clock_timestamp() - current_setting('my.at')::timestamptz between '200 ms' and '1 s'")?
+    std.test.assert_eq("in a message: ${x.codes}", x.rows.len() == 2 && x.rows[1] == "t|t|t", true)
+    let x = t.answer(f, mut a, "select now() = current_setting('my.now')::timestamptz, statement_timestamp() > now(), clock_timestamp() >= statement_timestamp()")?
+    std.test.assert_eq("in a transaction: ${x.rows}", x.rows == ["t|t|t"] && t.answer(f, mut a, "commit")?.status == 'I', true)
+    let x = t.answer(f, mut a, "select bool_and(c > b) from (select clock_timestamp() b, pg_sleep(0.01), clock_timestamp() c from generate_series(1, 5)) s")?
+    std.test.assert_eq("in a row: ${x.rows} ${x.codes}", x.rows == ["t"], true)
+    // By turns, each a few rows at a time. A query may make some ahead of when they're asked for.
+    let (made, all): (Vec<Vec<str>>, Set<str>) = ([[], []], Set.new())
+    let two = [a, b]
+    for i in 0u64..2 {
+        assert t.answer(f, mut two[i], "begin")?.status == 'T'
+        two[i].prepare("u", "select uuidv7(), clock_timestamp() >= now() from generate_series(1, 30)")
+        two[i].bind("p", "u")
+    }
+    for turn in 0u64..10 {
+        for i in 0u64..2 {
+            push_execute(mut two[i].says, "p", if turn == 9 { 0 } else { 3 })
+            two[i].sync()
+            let x = t.answer(f, mut two[i], "")?
+            std.test.assert_eq("rows by turns: ${x.rows.len()} ${x.codes}", x.rows.len(), 3)
+            for r in x.rows {
+                let id = r[0..36].clone()
+                std.test.assert_eq("$id is new and later", r.ends_with("|t") && all.insert(id.clone()) && (made[i].is_empty() || made[i][made[i].len() - 1] < id), true)
+                made[i].push(id)
+            }
+        }
+    }
+    std.test.assert_eq("by turns", all.len(), 60)
+    // One that's asked for after another client got its answer is later.
+    for i in 1u64..10 {
+        let x = t.answer(f, mut two[i % 2], "select uuidv7()")?.rows[0].clone()
+        std.test.assert_eq("$x after ${made[0][made[0].len() - 1]}", made[0][made[0].len() - 1] < x && made[1][made[1].len() - 1] < x, true)
+        made[i % 2].push(x)
+    }
+    for i in 0u64..2 { assert t.answer(f, mut two[i], "commit")?.status == 'I' }
+    // Rows from clients get theirs too, and each its own.
+    two[0].ask("copy n (a) from stdin")
+    for i in 0u64..500 { two[0].copy_more("$i\n", "") }
+    two[0].copy_more("500\n", COPY_DONE)
+    assert t.answer(f, mut two[0], "")?.tags == ["COPY 501"]
+    let x = t.answer(f, mut two[1], "select count(distinct id), count(distinct r), count(at), string_agg(a::text, ',' order by id) = string_agg(a::text, ',' order by a) from n")?
+    std.test.assert_eq("copied: ${x.rows} ${x.codes}", x.rows == ["501|501|501|t"], true)
+    // Whoever asks without end can be cancelled, and holds nobody up.
+    two[0].ask("select count(uuidv7()), max(clock_timestamp()) from generate_series(1, 1000000000)")
+    t.pass(f, mut two[0], 500)?
+    assert two[0].waits && t.answer(f, mut two[1], "select uuid_extract_version(uuidv4())")?.rows == ["4"]
+    ask_to_cancel(two[0], true)
+    std.test.assert_eq("cancelled", t.answer(f, mut two[0], "")?.codes == ["57014"], true)
+    std.test.assert_eq("and goes on", t.answer(f, mut two[0], "select uuid_extract_version(uuidv7())")?.rows == ["7"], true)
+    for c in two { hang_up(c.fd) }
 }
 
 /// The server stops while clients do all kinds of things.
@@ -2570,6 +2628,10 @@ test "a statement can be cancelled while it waits, and only with the right key" 
 
 test "whoever sleeps or waits for an advisory lock holds nobody up, and can always be stopped" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Naps)? }
+}
+
+test "random numbers, UUIDs and the time come to every client, however it asks" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Chances)? }
 }
 
 test "messages that are wrong or not supported yet fail only what they belong to" {
