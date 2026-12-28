@@ -765,6 +765,9 @@ Before step 5, because everything should work before we test connections and spe
 - status: todo
 - deps: S6-3
 - do: `CREATE VIEW`, simple ones that can be changed through, and what depends on what for `DROP .. CASCADE`.
+- how (2026-12-28): a view is a `catalog.Table` with a query, as the system views are. It keeps the query as a `Written` (its text, and what literals, sequences and types in it meant then), and for every table it names, in the order of the text, that table's number with the name and number of each column it saw. Whoever reads the view finds tables and columns by those numbers. So a rename changes nothing in it, a column added later doesn't show in its `*`, and whatever it uses can't be dropped without `CASCADE`. While the binder is in a view, `env` is the view's own.
+- how: `marrow dump` and `pg_get_viewdef` write the text with today's names: `*` spelled out, each table as `schema.name AS alias`, with a list of column names if one was renamed.
+- steps: 1. make, read, replace, drop, rename, comment. 2. What depends on what, `CASCADE`, `pg_depend` and `pg_rewrite`. 3. `pg_views`, `pg_get_viewdef`, dump and `marrow schema`. 4. Changing rows through simple ones, with `WITH CHECK OPTION`.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), through views too.
 
 ### S6-10 Dates, times, intervals and bytes
