@@ -8,6 +8,8 @@ enum Source {
     Table { shape: Shape }
     /// The rows of VALUES.
     Lists { rows: Vec<Vec<expr.Program>> }
+    /// What the last of these steps gives. They have done the filter's work too.
+    Steps { steps: Vec<Step> }
 }
 
 enum SortBy { Output { at: u64 }, Value { program: expr.Program } }
@@ -44,33 +46,19 @@ fn Query.empty() -> Query {
 /// What a statement is checked with.
 struct Setting { params: expr.Params, env: types.Env }
 
-/// The one table that a query reads, if it reads any. Refuses what we can't do yet.
-fn table_of(ast: sql.Ast, id: sql.Id<sql.Select>) -> Option<sql.Id<sql.From>> fails { expr.Error } {
+/// The tables that a query reads. Refuses what we can't do yet.
+fn tables_of(ast: sql.Ast, id: sql.Id<sql.Select>) -> Vec<sql.Id<sql.From>> fails { expr.Error } {
     let q = ast.select(id)
     if q.with_ties { fail unsupported("WITH TIES", 0) }
     if q.locks.len > 0 { fail unsupported("FOR UPDATE", 0) }
     match q.body {
-        .Values { .. } => .None
+        .Values { .. } => []
         .SetOp { .. } => fail unsupported("UNION, INTERSECT and EXCEPT", 0)
         .Query { distinct, sources, group_by, .. } => {
             if !(distinct is .No) { fail unsupported("DISTINCT", 0) }
             if group_by.len > 0 { fail unsupported("GROUP BY", ast.position(ast.start(ast.item(group_by, 0)))) }
-            if sources.len == 0 { return .None }
-            if sources.len > 1 { fail unsupported("joins", ast.position(ast.from(ast.item(sources, 1)).at)) }
-            let from = ast.item(sources, 0)
-            check_table(ast, from)?
-            .Some(from)
+            tables_in(ast, sources)?
         }
-    }
-}
-
-fn check_table(ast: sql.Ast, id: sql.Id<sql.From>) fails { expr.Error } {
-    let from = ast.from(id)
-    match from.source {
-        .Table { .. } => ()
-        .Subquery { .. } => fail unsupported("subqueries", ast.position(from.at))
-        .Function { .. } => fail unsupported("functions in FROM", ast.position(from.at))
-        .Join { .. } => fail unsupported("joins", ast.position(from.at))
     }
 }
 
@@ -88,22 +76,37 @@ fn named(ast: sql.Ast, id: sql.Id<sql.From>, shape: Shape) -> expr.Table fails {
 }
 
 /// Checks a query. With `into` it's the source of an INSERT.
-fn plan_query(ast: sql.Ast, id: sql.Id<sql.Select>, shape: Option<Shape>, set: Setting, into: Option<Into>) -> Query fails { expr.Error } {
-    if ast.select(id).body is .Values { rows } { return plan_values(ast, id, rows, set, into)? }
-    let from = table_of(ast, id)?
-    let scope = expr.Scope {}
-    if from is .Some(f) && shape is .Some(t) { scope.tables.push(named(ast, f, t)?) }
-    if into is .Some(x) {
-        scope.tables.push(x.table.clone())
-        scope.returning = x.sees.clone()
+fn plan_query(ast: sql.Ast, id: sql.Id<sql.Select>, sources: Sources, set: Setting, into: Option<Into>) -> Query fails { expr.Error } {
+    let list = match ast.select(id).body {
+        .Values { rows } => return plan_values(ast, id, rows, set, into)?
+        .Query { sources: list, .. } => list
+        _ => fail unsupported("this query", 0)
     }
+    let scope = expr.Scope {}
+    let shape: Option<Shape> = .None
+    let froms: Option<Froms> = .None
+    if is_plain(ast, list) && list.len > 0 {
+        if sources.missing is .Some(e) { fail e.clone() }
+        let t = Shape.new(sources.tables[0])?
+        scope.tables.push(named(ast, ast.item(list, 0), t)?)
+        shape = .Some(t)
+    }
+    if into is .Some(x) { scope.returning = x.sees.clone() }
+    if is_plain(ast, list) && into is .Some(x) { scope.tables.push(x.table.clone()) }
     let b = expr.Binder.new(ast, scope, set.params, set.env)
-    let c = check_query(mut b, ast, id, scope, into)?
-    let returned: Option<Targets> = if into is .Some(x) { check_returning(mut b, ast, scope, x.returning)? } else { .None }
+    if !is_plain(ast, list) {
+        if into is .Some(x) { b.add_hidden(x.table.clone()) }
+        let f = Froms.new()
+        f.read(mut b, ast, list, sources)?
+        froms = .Some(f)
+    }
+    let c = check_query(mut b, ast, id, into)?
+    let returned: Option<Targets> = if into is .Some(x) { check_returning(mut b, ast, x.returning)? } else { .None }
     let warnings = b.warnings.clone()
+    let base = b.scope.tables.len()
     let t = (move b).finish()?
-    let q = c.compile(t, shape)?
-    q.returned = compile_returning(t, scope, returned)?
+    let q = c.compile(t, shape, froms)?
+    q.returned = compile_returning(t, base, returned)?
     q.warnings = warnings
     q
 }
@@ -121,7 +124,7 @@ fn plan_table(ast: sql.Ast, shape: Shape, columns: [u32], set: Setting) -> Query
     }
     c.outputs = Targets { names, values: c.values.clone(), origins }.outputs()
     let t = (move b).finish()?
-    c.compile(t, .Some(shape.clone()))?
+    c.compile(t, .Some(shape.clone()), .None)?
 }
 
 /// A query whose parts are checked but not compiled.
@@ -147,12 +150,16 @@ fn Targets.outputs(t: Targets) -> Vec<Output> {
     out
 }
 
-fn check_targets(mut b: expr.Binder, ast: sql.Ast, scope: expr.Scope, targets: sql.List<sql.Target>, part: expr.Part) -> Targets fails { expr.Error } {
+fn check_targets(mut b: expr.Binder, ast: sql.Ast, targets: sql.List<sql.Target>, part: expr.Part) -> Targets fails { expr.Error } {
     let out = Targets { names: [], values: [], origins: [] }
     for i in 0..targets.len {
         let t = ast.target(ast.item(targets, i))
         if ast.expr(t.expr) is .Column { names: path, star: true } {
-            add_star(mut b, ast, scope, part, path, ast.node(t.expr).at, mut out)?
+            for (name, v) in b.star(path, part, ast.node(t.expr).at)? {
+                out.origins.push(b.origin(v))
+                out.values.push(v)
+                out.names.push(name.clone())
+            }
             continue
         }
         let v = b.value(t.expr, part)?
@@ -163,10 +170,10 @@ fn check_targets(mut b: expr.Binder, ast: sql.Ast, scope: expr.Scope, targets: s
     out
 }
 
-priv fn check_query(mut b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.Select>, scope: expr.Scope, into: Option<Into>) -> Checked fails { expr.Error } {
+priv fn check_query(mut b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.Select>, into: Option<Into>) -> Checked fails { expr.Error } {
     let s = ast.select(id)
     let .Query { targets, filter, having, .. } = s.body else { fail unsupported("this query", 0) }
-    let Targets { names, values, origins } = check_targets(mut b, ast, scope, targets, .Target)?
+    let Targets { names, values, origins } = check_targets(mut b, ast, targets, .Target)?
     let c = Checked { outputs: [], values: [], filter: .None, having: .None, sort: [], limit: .None, offset: .None }
     if filter is .Some(f) { c.filter = .Some(b.condition(f, .Where)?) }
     if having is .Some(h) { c.having = .Some(b.condition(h, .Having)?) }
@@ -197,22 +204,6 @@ priv fn Checked.fit_into(mut c: Checked, mut b: expr.Binder, ast: sql.Ast, into:
     check_count(b, ast, c.values, into)?
     for i in 0..c.values.len() { c.values[i] = b.fit(c.values[i], into.table.columns[into.columns[i].column], .Values)? }
     for i in 0..c.sort.len() { c.sort[i].0 = .None }
-}
-
-/// `*` and `t.*`
-priv fn add_star(mut b: expr.Binder, ast: sql.Ast, scope: expr.Scope, part: expr.Part, path: sql.Names, at: u32, mut out: Targets) fails { expr.Error } {
-    let which: u64 = if part is .Returning { scope.tables.len() } else { 0 }
-    if path.len == 0 {
-        if which == scope.tables.len() + scope.returning.len() || scope.table(which).hidden { fail refused_at("42601", "SELECT * with no tables specified is not valid", ast.position(at)) }
-    } else {
-        which = expr.table_named(scope, part, if path.len > 1 { ast.name(path, path.len - 2).to_owned() } else { "" }, ast.name(path, path.len - 1).to_owned(), ast.position(at))?
-    }
-    for i in 0..scope.table(which).columns.len() {
-        let v = b.column(expr.Place { table: which.to_u32(), column: i.to_u32() }, at)
-        out.origins.push(b.origin(v))
-        out.values.push(v)
-        out.names.push(scope.table(which).columns[i].name.clone())
-    }
 }
 
 /// The output that ORDER BY means, or a value of its own.
@@ -265,14 +256,19 @@ priv fn output_meant(b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.Expr>, names: 
 }
 
 /// In the order in which Postgres works out what's constant, since that can fail.
-priv fn Checked.compile(c: Checked, t: expr.Tree, shape: Option<Shape>) -> Query fails { expr.Error } {
+priv fn Checked.compile(c: Checked, t: expr.Tree, shape: Option<Shape>, froms: Option<Froms>) -> Query fails { expr.Error } {
     let q = Query.empty()
     q.outputs = c.outputs.clone()
     q.params = t.params.clone()
     if shape is .Some(s) { q.source = .Table { shape: s.clone() } }
     for v in c.values { q.values.push(t.compile(v, .Value)?) }
     for k in c.sort { q.sort.push(SortKey { by: if k.0 is .Some(at) { .Output { at } } else { .Value { program: t.compile(k.1, .Value)? } }, order: k.2, text: t.text_order(k.1)? }) }
-    if c.filter is .Some(f) { q.filter = .Some(t.compile(f, .Filter)?) }
+    let planner: Option<Planner> = .None
+    if froms is .Some(f) {
+        let p = Planner.new(t, f.clone())?
+        p.take_filter(c.filter)?
+        planner = .Some(p)
+    } else if c.filter is .Some(f) { q.filter = .Some(t.compile(f, .Filter)?) }
     if c.having is .Some(h) { q.having = .Some(t.compile(h, .Filter)?) }
     if c.offset is .Some(o) { q.offset = .Some(t.compile(o, .Value)?) }
     if c.limit is .Some(l) { q.limit = .Some(t.compile(l, .Value)?) }
@@ -285,6 +281,11 @@ priv fn Checked.compile(c: Checked, t: expr.Tree, shape: Option<Shape>) -> Query
         if q.having is .Some(h) { users.push(h.clone()) }
         q.totals = .Some(t.totals(users)?)
     }
+    if planner is .Some(p) {
+        let steps = (move p).finish(q.columns())?
+        q.read_steps(move steps)
+        return q
+    }
     let .Some(s) = shape else { return q }
     if c.filter is .Some(f) && s.key.len() > 0 { q.pins = s.pins(t, f)? }
     if !total && key_order(s, c, t) is .Some(order) {
@@ -292,6 +293,46 @@ priv fn Checked.compile(c: Checked, t: expr.Tree, shape: Option<Shape>) -> Query
         q.sort = []
     }
     q
+}
+
+/// Every column that its programs read, once each.
+priv fn Query.columns(q: Query) -> Vec<expr.Place> {
+    let out: Vec<expr.Place> = []
+    for p in q.values { p.add_columns(mut out) }
+    for k in q.sort { if k.by is .Value { program } { program.add_columns(mut out) } }
+    if q.having is .Some(h) { h.add_columns(mut out) }
+    if q.totals is .Some(t) { t.add_columns(mut out) }
+    out
+}
+
+/// Makes it read the rows of steps that give its columns.
+priv fn Query.read_steps(mut q: Query, move steps: Vec<Step>) {
+    let columns = q.columns()
+    for i in 0..q.values.len() { q.values[i].move_columns { x => found_at(columns, x) } }
+    for i in 0..q.sort.len() {
+        if q.sort[i].by is .Value { program } {
+            let p = program.clone()
+            p.move_columns { x => found_at(columns, x) }
+            q.sort[i].by = .Value { program: p }
+        }
+    }
+    if q.having is .Some(h) {
+        let p = h.clone()
+        p.move_columns { x => found_at(columns, x) }
+        q.having = .Some(p)
+    }
+    if q.totals is .Some(t) {
+        let u = t.clone()
+        u.move_columns { x => found_at(columns, x) }
+        q.totals = .Some(u)
+    }
+    q.source = .Steps { steps: move steps }
+}
+
+fn found_at(columns: [expr.Place], x: expr.Place) -> expr.Place {
+    for i in 0..columns.len { if columns[i] == x { return expr.Place { table: 0, column: i.to_u32() } } }
+    assert false
+    x
 }
 
 /// Whether the table's rows come in the order wanted already, forwards or backwards. Columns of the key are never null.
@@ -364,15 +405,15 @@ priv fn plan_values(ast: sql.Ast, id: sql.Id<sql.Select>, rows: sql.List<sql.Row
     if s.offset is .Some(o) { c.offset = .Some(after.row_count(o, .Offset)?) }
     if s.limit is .Some(l) { c.limit = .Some(after.row_count(l, .Limit)?) }
     if into is .Some(x) { c.fit_into(mut after, ast, x)? }
-    let returned: Option<Targets> = if into is .Some(x) { check_returning(mut after, ast, outside, x.returning)? } else { .None }
+    let returned: Option<Targets> = if into is .Some(x) { check_returning(mut after, ast, x.returning)? } else { .None }
     let tree = (move after).finish()?
     for l in lists {
         let row: Vec<expr.Program> = []
         for x in l { row.push(t.compile(x, .Value)?) }
         programs.push(row)
     }
-    let q = c.compile(tree, .None)?
-    q.returned = compile_returning(tree, outside, returned)?
+    let q = c.compile(tree, .None, .None)?
+    q.returned = compile_returning(tree, outside.tables.len(), returned)?
     q.source = .Lists { rows: programs }
     if into is .None { q.values = [] }
     q.warnings = warnings

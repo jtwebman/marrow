@@ -48,6 +48,12 @@ fn Batch.add(mut b: Batch, mut row: Vec<types.Value>) {
     row.clear()
 }
 
+/// Moves a row's values out. It can't be read again.
+fn Batch.take(mut b: Batch, i: u64, mut into: Vec<types.Value>) {
+    into.clear()
+    for j in i * b.width..(i + 1) * b.width { into.push(std.mem.replace(mut b.values[j], .Null)) }
+}
+
 /// Adds the row of a record. False if that makes no sense.
 fn Batch.add_packed(mut b: Batch, record: [u8]) -> bool {
     let before = b.values.len()
@@ -64,6 +70,8 @@ pub struct With {
     pub env: types.Env
     /// How much memory it may use for rows that it must have all together. The rest goes to the temporary file.
     pub most_memory: u64
+    /// After so many rows found by key, a join reads the whole table instead. Without this it goes by the table's size.
+    pub most_looks: Option<u64> = .None
 }
 
 /// A query that's running. It changes nothing.
@@ -73,6 +81,9 @@ struct Reader {
     /// The next list of VALUES.
     next: u64
     ended: bool
+    /// What gives the rows if it takes several steps, and those it gave last.
+    work: Vec<Work>
+    joined: Batch
     job: Job
     /// All rows were read, and come from the sorter now.
     is_sorted: bool
@@ -107,7 +118,7 @@ fn Reader.new() -> Reader {
         at: .Start, needs_key: false, c: Current.new(), row: [], key: [], filter: expr.Machine.idle(), values: [], sort: []
         counter: expr.Counter.idle(), group: [], sorts: false, sorter: Sorter.new(.None)
     }
-    Reader { begun: false, scan: Scan.nothing(), next: 0, ended: false, job, is_sorted: false, skip: 0, left: .None, given: 0 }
+    Reader { begun: false, scan: Scan.nothing(), next: 0, ended: false, work: [], joined: Batch.new(), job, is_sorted: false, skip: 0, left: .None, given: 0 }
 }
 
 /// Whether a program with these inputs needs a column of the key.
@@ -153,7 +164,14 @@ priv fn Reader.begin(mut r: Reader, q: Query, x: With) fails { expr.Error } {
 /// Adds rows to `out` until it's full, or none are left: then it returns false. If it stops, do it again; the rows that
 /// are in `out` by then are good.
 fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
-    if !r.begun { r.begin(q, x)? }
+    if !r.begun {
+        r.begin(q, x)?
+        if q.source is .Steps { steps } {
+            let share = x.most_memory / (holders(steps) + if r.job.sorts { 1 } else { 0 } + 1)
+            p.most = share
+            r.work.push(Work.new(steps, steps.len() - 1, x, share))
+        }
+    }
     while !r.is_sorted {
         if r.left == .Some(0) { return false }
         if out.is_full() { return true }
@@ -170,7 +188,10 @@ fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View
     r.hand_out_sorted(s, mut out)?
 }
 
-fn Reader.close(mut r: Reader, s: store.Store, mut p: Purse) { r.job.sorter.close(s, mut p) }
+fn Reader.close(mut r: Reader, s: store.Store, mut p: Purse) {
+    r.job.sorter.close(s, mut p)
+    for i in 0..r.work.len() { r.work[i].close(s) }
+}
 
 /// Reads one row and works it out: into `row`, the aggregates or the sorter. False at the end.
 priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
@@ -187,6 +208,22 @@ priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: s
                 for program in rows[r.next] { r.job.row.push(program.once(x.params, x.env)?) }
                 r.next += 1
                 r.job.work_listed(q, x)?
+                r.job.at = .Keep
+            }
+            if r.job.sorts { r.job.sorter.add(s, mut p, mut r.job.key, mut r.job.row)? }
+            r.job.at = .Start
+            true
+        }
+        .Steps { steps } => {
+            if !(r.job.at is .Keep) {
+                while r.next == r.joined.rows {
+                    if r.ended { return false }
+                    r.joined.clear()
+                    r.next = 0
+                    r.ended = !r.work[0].step(s, mut w, v, steps, steps.len() - 1, x, mut r.joined)?
+                }
+                r.job.work_joined(q, x, r.joined.row(r.next))?
+                r.next += 1
                 r.job.at = .Keep
             }
             if r.job.sorts { r.job.sorter.add(s, mut p, mut r.job.key, mut r.job.row)? }
@@ -236,6 +273,35 @@ priv fn Job.work_listed(mut j: Job, q: Query, x: With) fails { expr.Error } {
     } else {
         for p in q.values { j.row.push(with_columns(p, row, x)?) }
     }
+}
+
+/// Works out a row that came from other steps.
+priv fn Job.work_joined(mut j: Job, q: Query, x: With, row: [types.Value]) fails { expr.Error } {
+    if q.totals is .Some(t) {
+        let _ = j.counter.add(t, mut j.group, x.env) { input, mut into => load_from(row, input, mut into) }?
+        return
+    }
+    j.row.clear()
+    j.key.clear()
+    for i in 0..q.values.len() {
+        let _ = j.values[i].run(q.values[i], x.env) { input, mut into => load_from(row, input, mut into) }?
+        j.row.push(j.values[i].value(q.values[i]))
+    }
+    if !j.sorts { return }
+    for i in 0..q.sort.len() {
+        match q.sort[i].by {
+            .Output { at } => j.row[at].push_key(mut j.key, q.sort[i].order, q.sort[i].text)
+            .Value { program } => {
+                let _ = j.sort[i].run(program, x.env) { input, mut into => load_from(row, input, mut into) }?
+                j.sort[i].value(program).push_key(mut j.key, q.sort[i].order, q.sort[i].text)
+            }
+        }
+    }
+}
+
+priv fn load_from(row: [types.Value], input: expr.Input, mut into: types.Value) -> bool {
+    if input is .Column(place) { into = row[place.column].clone() }
+    true
 }
 
 priv fn with_columns(p: expr.Program, row: [types.Value], x: With) -> types.Value fails { expr.Error } {

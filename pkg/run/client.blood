@@ -96,6 +96,7 @@ pub struct Client {
     /// What was begun this deep in the transaction, or deeper, is over.
     undone: Option<u64>
     most_memory: u64
+    most_looks: Option<u64>
     until: u64
     /// The parameters, with the types that the client gave. Without any, `$1` is a mistake.
     known: Option<Vec<Option<types.Type>>>
@@ -104,6 +105,7 @@ pub struct Client {
     own: Option<store.Snapshot>
     reader: catalog.Reader
     target: Option<catalog.Table>
+    sources: Sources
     /// The target was only just held, so it may have changed since the snapshot.
     must_check: bool
     planned: Option<Planned>
@@ -133,6 +135,9 @@ priv enum Answer { Tag { tag: str }, Error { error: expr.Error } }
 @derive(Copy)
 priv enum Phase { Start, Show, Look, Tidy, Run, Change, Finish, Say }
 
+/// After so many rows found by key, a join reads the whole table instead. It goes by the table's size otherwise.
+pub fn Client.limit_looks(mut c: Client, n: u64) { c.most_looks = .Some(n) }
+
 pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     let modes = Modes { keeps_snapshot: false, read_only: false }
     // Until someone keeps the time for it.
@@ -140,7 +145,7 @@ pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     all.at_login("transaction_timeout", "0")
     Client {
         session, settings: all, settles: .None, shown: .None, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: Usual { modes, limits: Limits { statement: 0, lock: 0, transaction: 0, idle_in: 0, idle: 0 } }, keeps_time: false, ended: 0, kept: .None, savepoints: [], cache: catalog.Cache.new(), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
-        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], found: [], change: .None, answer: .None
+        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, most_looks: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, sources: Sources {}, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], found: [], change: .None, answer: .None
     }
 }
 
@@ -382,6 +387,7 @@ priv fn Client.close_work(mut c: Client, s: store.Store) {
     c.reader = catalog.Reader.new()
     c.found.clear()
     c.target = .None
+    c.sources = Sources {}
     c.must_check = false
 }
 
@@ -759,21 +765,30 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
         }
         c.target = .Some(t)
     }
-    let source: Option<catalog.Table> = if names.source is .Some(id) { .Some(c.find(s, mut w, at, ast, id)?) } else { .None }
-    let (target, read) = (stamped(c.target), stamped(source))
+    while c.sources.missing.is_none() && c.sources.tables.len() < names.sources.len() {
+        let found: Option<catalog.Table> = try { .Some(c.find(s, mut w, at, ast, names.sources[c.sources.tables.len()])?) } catch {
+            expr.Error { code, message, detail, hint, position, context } => {
+                c.sources.missing = .Some(expr.Error { code, message, detail, hint, position, context })
+                .None
+            }
+            e => fail e
+        }
+        if found is .Some(t) { c.sources.tables.push(t) }
+    }
+    let (target, read) = (stamped(c.target), stamped_all(c.sources.tables))
     if ast.stmt(c.stmt) is .Copy(x) {
-        let (p, how) = plan_copy(ast, x, c.target, source, c.session.env, c.modes.read_only)?
+        let (p, how) = plan_copy(ast, x, c.target, c.sources, c.session.env, c.modes.read_only)?
         c.copying = .Some(how)
-        c.planned = .Some(Planned { plan: p, target, source: read, checked_at: at.at, lasts: false })
+        c.planned = .Some(Planned { plan: p, target, sources: read, checked_at: at.at, lasts: false })
         return c.run_plan(ast)?
     }
-    let still_good = if c.planned is .Some(p) { p.target == target && p.source == read && c.suits(p.plan) } else { false }
+    let still_good = if c.planned is .Some(p) { p.target == target && p.sources == read && c.suits(p.plan) } else { false }
     if still_good && std.mem.take(mut c.planned) is .Some(p) {
         c.planned = .Some(Planned { checked_at: std.num.max(p.checked_at, at.at), lasts: !c.txn.has_changed_tables(), ..p })
         return c.run_plan(ast)?
     }
-    let (p, is_usual) = c.make_plan(ast, source)?
-    c.planned = .Some(Planned { plan: p, target, source: read, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !goes_by_clock(ast) })
+    let (p, is_usual) = c.make_plan(ast)?
+    c.planned = .Some(Planned { plan: p, target, sources: read, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !goes_by_clock(ast) })
     c.run_plan(ast)?
 }
 
@@ -789,15 +804,15 @@ priv fn Client.find(mut c: Client, s: store.Store, mut w: store.Worker, at: stor
 priv fn Client.suits(c: Client, p: Plan) -> bool { if c.promise is .Some(said) { p.params() == said.params.view_of() } else { true } }
 
 /// The plan, and whether anyone else who sends this text would get the same.
-priv fn Client.make_plan(c: Client, ast: sql.Ast, source: Option<catalog.Table>) -> (Plan, bool) fails { expr.Error } {
+priv fn Client.make_plan(c: Client, ast: sql.Ast) -> (Plan, bool) fails { expr.Error } {
     let given = if c.known is .Some(known) { expr.Params.of(known) } else { expr.Params.none() }
-    let .Some(said) = c.promise else { return (plan(ast, c.stmt, c.target, source, given, c.session.env)?, true) }
+    let .Some(said) = c.promise else { return (plan(ast, c.stmt, c.target, c.sources, given, c.session.env)?, true) }
     let env = types.Env { now: said.now, ..c.session.env.clone() }
-    if (try plan(ast, c.stmt, c.target, source, given, env)) is .Ok(p) && c.suits(p) { return (p.clone(), true) }
+    if (try plan(ast, c.stmt, c.target, c.sources, given, env)) is .Ok(p) && c.suits(p) { return (p.clone(), true) }
     // The tables changed so much that its parameters would have other types now.
     let known: Vec<Option<types.Type>> = []
     for t in said.params { known.push(.Some(t)) }
-    (plan(ast, c.stmt, c.target, source, expr.Params.of(known), env)?, false)
+    (plan(ast, c.stmt, c.target, c.sources, expr.Params.of(known), env)?, false)
 }
 
 priv fn Client.run_plan(mut c: Client, ast: sql.Ast) fails { expr.Error } {
@@ -812,7 +827,7 @@ priv fn Client.run_plan(mut c: Client, ast: sql.Ast) fails { expr.Error } {
     let p = planned.plan
     if c.modes.read_only && !(p is .Query(_)) { fail refused("25006", "cannot execute ${word_for(changing(ast, c.stmt))} in a read-only transaction") }
     for message in p.warnings() { c.warn("22023", message) }
-    let run = Run.new(p, With { params: c.params.clone(), env: c.session.env.clone(), most_memory: c.most_memory })?
+    let run = Run.new(p, With { params: c.params.clone(), env: c.session.env.clone(), most_memory: c.most_memory, most_looks: c.most_looks })?
     if c.copying is .Some(how) && how.is_in() { run.read_from(how.intake(c.most_memory)) }
     c.run = .Some(run)
     c.planned = .Some(planned)
@@ -829,6 +844,7 @@ priv fn changing(ast: sql.Ast, id: sql.Id<sql.Stmt>) -> sql.Stmt {
 priv fn Client.look_again(mut c: Client, s: store.Store) {
     if std.mem.take(mut c.own) is .Some(at) { s.let_go(at) }
     c.reader = catalog.Reader.new()
+    c.sources = Sources {}
 }
 
 priv fn Client.check_kept(c: Client, s: store.Store, mut w: store.Worker, t: catalog.Table) fails { store.Stop, expr.Error } {
