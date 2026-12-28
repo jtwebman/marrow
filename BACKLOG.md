@@ -804,7 +804,7 @@ Before step 5, because everything should work before we test connections and spe
 - do: `date`, `time`, `interval` and `bytea` with their operators and functions, `extract`, `date_trunc`, `date_bin`, `age`, `OVERLAPS`, `AT TIME ZONE`, `make_interval(days => 3)` and other named arguments, and all of it in keys, `COPY` and the drivers. Enums and domains are S6-10c.
 - done when: text and binary values match stock in both directions, and each parser has a fuzz test.
 
-### S6-8b Which number a row takes first
+### S6-8g Which number a row takes first
 - status: todo
 - deps: S6-8
 - note: found by random scripts, 2026-12-28, and older than JSON as rows. Stock works out a row's values from left to right and an identity number where its column stands, but after a value that fails. Here the row has taken its number by then, so a failed `INSERT` leaves a gap that stock doesn't have:
