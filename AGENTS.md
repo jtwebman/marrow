@@ -117,7 +117,6 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - A list of tuples needs a typed `let` before the `for`, and an enum that derives `Copy` can't hold a `Vec`.
 - `for_n_bounded` closures can't capture `std.sys.Signals`, but they can its `poll_fd(..).raw_fd()`.
 - A `const` list of tuples whose arrays differ in length doesn't type-check: give it `Vec<(.., Vec<T>)>`.
-- `std.sys.MemFs` copies the whole file on every write, so keep files in tests small.
 - `faultdisk`'s `.DiskFull` lasts until the file is reopened, even after `disarm`.
 - A random test that also checks it tried enough should run until it has. A fixed number of rounds fails on rare seeds.
 - To compare small costs on a busy machine, build with `--release --symbols` and count instructions with Callgrind, minus a run of one statement.
