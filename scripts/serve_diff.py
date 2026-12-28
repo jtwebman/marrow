@@ -84,10 +84,13 @@ def main():
     for script in scripts:
         stock.reset()
         ours.reset()
+        said = ""
         for i, text in enumerate(script):
             asked += 1
             how = None if "; " in text or r.random() < 0.5 else r.random() < 0.5
             a, b = stock.ask(text, how), ours.ask(text, how)
+            said += "\n".join(a) + "\n"
+            sent = "\n".join(script[: i + 1])
             if a == b:
                 kinds.update(x.split("\t")[0] for x in a)
                 kinds["several in one message"] += len(a) > 2
@@ -100,10 +103,10 @@ def main():
                     s = statements[min(k, len(statements) - 1)]
                     # In binary, 1.50 and 1.5 can't be told to be equal here, so which came first is left to the text runs.
                     if not alike(s, x, y) and not (how and rows_sorted(x) == rows_sorted(y)):
-                        why[allowed(s, x, y)] += 1
+                        why[allowed(s, x, y, said, sent)] += 1
             else:
                 last = [z for z in b if z.startswith("err")]
-                why[allowed(text, "", last[-1]) if last else ""] += 1
+                why[allowed(text, "", last[-1], said, sent) if last else ""] += 1
             if not why:
                 continue
             if "" not in why:
