@@ -452,7 +452,7 @@ def make(seed, count):
 
 class Client:
     def __init__(self, psycopg, name):
-        self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True)
+        self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True, prepare_threshold=None)
         # Only to be told of deadlocks sooner. Marrow sees them at once.
         self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
         self.pid = self.conn.info.backend_pid
