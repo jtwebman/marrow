@@ -1127,7 +1127,7 @@ def allowed(statement, a, b, before, script):
         return "a type's name with its schema"
     if re.match(r"insert into \w+ values \(.*::text::[kl]\b", statement) and a.startswith("err\t23") and b.startswith("err\t22P02\tinvalid input value for enum"):
         return "the first of two mistakes"
-    if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t(UPDATE|DELETE|SELECT) 0(\t[^|]*)?$", b) and "::text::" in statement:
+    if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t((UPDATE|DELETE|SELECT) 0(\t[^|]*)?|SELECT 1\tmax:[^|]*\|\t\\N\t\\N\t0\t0\t\\N ?)$", b) and "::text::" in statement:
         return "a value that no row asked for"
     if ("referenced type was concurrently dropped" in a or "cache lookup failed for type" in a) and "err\t42704" in b:
         return "a type that's gone by then"
