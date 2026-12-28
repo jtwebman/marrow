@@ -134,9 +134,28 @@ def read_number(r):
     return lit(spoiled(r, s)), pattern
 
 
+UNITS = ["microseconds", "microsecond", "usec", "us", "milliseconds", "msec", "ms", "second", "sec", "s", "minute", "min", "m", "hour", "hr", "h", "day", "d", "week", "w", "month", "mon", "quarter", "qtr", "year", "yr", "y", "decade", "dec", "century", "cent", "c", "millennium", "mil",
+         "millennia", "epoch", "dow", "isodow", "doy", "isoyear", "julian", "jd", "j", "timezone", "timezone_h", "timezone_hour", "timezone_m", "timezone_minute", "z", "YEAR", "Days", "weeks", "now", "today", "infinity", "am", "bc", "", " day", "nonsense"]
+WHOLE = [("timestamp", STAMPS), ("timestamptz", STAMPS), ("date", STAMPS), ("interval", SPANS), ("time", ["00:00", "23:59:59.999999", "24:00", "12:34:56.789"])]
+
+
+def parts():
+    """Every unit of times of every kind."""
+    out = []
+    for kind, values in WHOLE:
+        for v in values:
+            for unit in UNITS:
+                value = "%s::%s" % (lit(v), kind)
+                out.append("select extract(%s from %s), date_part(%s, %s) from t" % (lit(unit), value, lit(unit), value))
+                out.append("select date_trunc(%s, %s) from t" % (lit(unit), value))
+                if kind == "timestamptz":
+                    out.append("select date_trunc(%s, %s, 'EST5EDT4,M3.2.0,M11.1.0') from t" % (lit(unit), value))
+    return out
+
+
 def questions(r, count):
     """A time zone, and a query to ask with it."""
-    out = []
+    out = [("<-0330>3:30", q) for q in parts()]
     for i in range(count):
         k = r.random()
         if k < 0.25:
