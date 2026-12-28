@@ -587,6 +587,7 @@ def role(r):
 
 
 # Numbers of `ObjectType` and `AlterTableType`
+LOCK_MODES = "access-share", "row-share", "row-exclusive", "share-update-exclusive", "share", "share-row-exclusive", "exclusive", "access-exclusive"
 KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence", "50": "type"}
 PLAIN_ACTIONS = {"4": "drop-not-null", "5": "set-not-null", "7": "drop-expression", "13": "drop-column", "20": "validate", "22": "drop-constraint", "64": "drop-identity"}
 
@@ -760,6 +761,8 @@ def statement(n):
     if kind == "TRUNCATESTMT":
         return group("truncate", sources("tables", n["relations"]), flag(n["restart_seqs"], "restart-identity"),
                      ":cascade" if n["behavior"] == "1" else "")
+    if kind == "LOCKSTMT":
+        return group("lock-table", sources("tables", n["relations"]), LOCK_MODES[int(n["mode"]) - 1], flag(n["nowait"], "nowait"))
     if kind == "TRANSACTIONSTMT":
         chain = flag(n["chain"], "chain")
         how = int(n["kind"])
