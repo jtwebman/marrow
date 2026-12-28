@@ -295,6 +295,9 @@ class Maker:
             return "%s %sbetween %s%s and %s" % (sub(of), maybe(), r.choice(["", "", "symmetric "]), sub(self.near(of)), sub(self.near(of)))
         if k < 0.78:
             tail = " escape " + r.choice(["'\\'", "''", "'x'", "'%'", "'ab'", "'é'", "null", sub("text")]) if self.chance(0.3) else ""
+            if self.chance(0.5):
+                p = lit(r.choice(PATTERNS)) if self.chance(0.8) else sub("text")
+                return "%s %s %s" % (sub(self.near("text")), r.choice(["~", "~*", "!~", "!~*"]), p) if self.chance(0.8) else "%s %ssimilar to %s%s" % (sub(self.near("text")), maybe(), p, tail)
             return "%s %s%s %s%s" % (sub(self.near("text")), maybe(), r.choice(["like", "ilike"]), sub("text"), tail)
         return "%s %s %s" % (sub(of), r.choice(COMPARE), sub(self.near(of)))
 
@@ -327,13 +330,18 @@ SPECIAL.update(timezone=ZONES)
 SPECIAL_AT = {("encode", 1): ["hex", "base64", "escape", "HEX", "base64url", "base32hex", "x", ""], ("decode", 1): ["hex", "base64", "escape", "Base64", "base64url", "base32hex", "x"],
               ("decode", 0): ["", "00ff", "0g", "YWJj", "YWI=", "YQ==", "YQ", "a b\n", "\\000abc", "\\\\", "DEADbeef", "123", "-_-_", "CPNMU===", "cpnmu", "!"], ("date_trunc", 2): ZONES, ("date_add", 2): ZONES, ("date_subtract", 2): ZONES,
               ("convert_from", 1): ["UTF8", "utf-8", "LATIN1", "SQL_ASCII", "x"], ("convert_to", 1): ["UTF8", "latin1", "iso88591", "x"], ("convert", 1): ["UTF8", "LATIN1"], ("convert", 2): ["UTF8", "LATIN1", "x"]}
+PATTERNS = ["", "a", "^a", "b$", "^$", "a|b", "[a-c]+", "(a)(b)?", "\\w+", "\\d", "[[:alpha:]]", "^.{2}", "(", "a{2,1}", "\\s", "(a|b)*c", "(.)\\1", "A", "é", "%", "a%", "_b", "#\"a#\""]
+for name, last in (("regexp_like", 2), ("regexp_match", 2), ("regexp_count", 3), ("regexp_instr", 5), ("regexp_substr", 4), ("regexp_split_to_array", 2), ("regexp_replace", 3), ("regexp_replace", 5), ("substring", 9), ("~", 9), ("~*", 9), ("!~", 9), ("!~*", 9)):
+    SPECIAL_AT[name, 1] = PATTERNS
+    SPECIAL_AT[name, last] = ["", "i", "g", "gi", "n", "x", "z", "c", "1"]
+SPECIAL_AT["regexp_replace", 2] = ["", "x", "<\\1>", "\\&", "\\", "\\9"]
 YEARS = [2020, 2021, 1999, 1, 0, -1, -44, 4713, -4714, 5874897, 5874898, 294276, 294277, 2147483647]
 # Calls with a syntax of their own, or with named arguments.
 WRITTEN = ["extract(PART from TIMEISH)", "extract('PART' from TIMEISH)", "TIMEISH at time zone ZONE", "TIMEISH at time zone INTERVAL", "TIMEISH at local", "(DATE, DATE) overlaps (DATE, INTERVAL)", "(TIMEISH, INTERVAL) overlaps (TIMEISH, TIMEISH)", "(TIME, TIME) overlaps (TIME, INTERVAL)",
            "make_interval(days => INT)", "make_interval(INT, INT, hours => INT, secs => FLOAT)", "make_interval(weeks => INT, mins => INT)", "make_interval(day => INT)", "make_interval(years => INT, INT)", "make_interval(years => INT, years => INT)", "make_interval(INT, years => INT)", "make_interval()",
            "make_interval(INT, INT, INT, INT, INT, INT, FLOAT)", "abs(x => INT)", "substring(BYTEA from INT for INT)", "substring(BYTEA from INT)", "position(BYTEA in BYTEA)", "overlay(BYTEA placing BYTEA from INT for INT)", "overlay(BYTEA placing BYTEA from INT)", "trim(both BYTEA from BYTEA)", "trim(leading BYTEA from BYTEA)",
            "TIMEISH + INTERVAL", "TIMEISH - INTERVAL", "TIMEISH - TIMEISH", "INTERVAL + TIMEISH", "DATE + INT", "DATE - INT", "DATE + TIME", "DATE - DATE", "TIME - TIME", "INTERVAL * FLOAT", "FLOAT * INTERVAL", "INTERVAL / FLOAT", "- INTERVAL", "INTERVAL * INT", "BYTEA || BYTEA", "BYTEA like BYTEA", "BYTEA not like BYTEA",
-           "current_date is null", "localtime is null", "current_date - current_date", "current_date = now()::date", "localtime(0) = localtime(0)", "pg_typeof(current_date)::text", "TIMEISH + 'TEXTISH'", "'TEXTISH' + TIMEISH", "TIMEISH - 'TEXTISH'", "TIME + DATE", "date_trunc('PART', TIMEISH)", "date_bin(INTERVAL, TIMEISH, TIMEISH)", "age(TIMEISH, TIMEISH)"]
+           "current_date is null", "localtime is null", "current_date - current_date", "current_date = now()::date", "localtime(0) = localtime(0)", "pg_typeof(current_date)::text", "TIMEISH + 'TEXTISH'", "'TEXTISH' + TIMEISH", "TIMEISH - 'TEXTISH'", "TIME + DATE", "date_trunc('PART', TIMEISH)", "date_bin(INTERVAL, TIMEISH, TIMEISH)", "age(TIMEISH, TIMEISH)", "substring('foobar' from 'o(.)')", "substring('foobar' similar 'f#\"%#\"r' escape '#')", "'abc' similar to 'a%'", "'abc' not similar to '_b_' escape '#'"]
 SHAPES = ["", "a", "abc", "ABC abc", "héllo wörld", "日本語", "  a b  ", "abcabcabc", "a,b,,c", "ǅ ß ŉ İ", "O'Neil", "a\\b", "%s", "MiXed_Case-3rd o'clock", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "😀a", "\t x \n", "bc", ",", "b", "xyz", "select", "é", "ΑΣ ας Σ", "ǆ ﬁ", "ÀÉÎ x"]
 COUNTS = [0, 1, 2, 3, 4, 5, 7, 10, 31, 32, 63, 64, 65, 100, 1000, -1, -2, -3, -5, -100, 97, 233, 26085, 55296, 57344, 1114111, 1114112, 2147483647, -2147483648]
 WIDE = [2147483648, 4294967296, 9223372036854775807, -9223372036854775808, 9223372036854775806, 1000000007, -6700417, 48, 18]
@@ -346,7 +354,8 @@ FLOATS = ["0", "-0", "1", "-1", "0.5", "-0.5", "0.25", "1.5", "2.5", "-2.5", "3.
 def ours():
     """The functions and operators we have: a name, what it takes, and what it gives."""
     text = open("pkg/expr/catalog.blood", encoding="utf-8").read()
-    have = set(re.findall(r'\("([^"]+)", \.', open("pkg/calls/calls.blood", encoding="utf-8").read()))
+    # Those that ask about the database have none to ask here.
+    have = set(re.findall(r'\("([^"]+)", \.(?!Asks)', open("pkg/calls/calls.blood", encoding="utf-8").read()))
     codes = re.search(r'OURS = "(.*?)"', open("scripts/expr_catalog.py", encoding="utf-8").read())[1].split()[:-2]
     kinds = [m for m in re.findall(r'TypeInfo \{ name: "((?:[^"\\]|\\.)*)"', text)]
     named_code = lambda c: codes[int(c)] if int(c) < len(codes) else kinds[int(c)] if int(c) < len(kinds) else ""
@@ -379,7 +388,7 @@ def argument(r, m, t, name, place):
     if k < 0.25:
         return m.column(t)
     bare = r.random() < 0.3
-    if (name, place) in SPECIAL_AT:
+    if (name, place) in SPECIAL_AT and (t in TEXTS or not name.startswith("regexp_")):
         s = lit(r.choice(SPECIAL_AT[name, place]))
     elif name.startswith("make_") and place == 0 and t == "int4":
         return "(%d)" % r.choice(YEARS)

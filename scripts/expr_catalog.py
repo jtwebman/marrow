@@ -51,13 +51,14 @@ def main():
     for oid, (name, *_) in types.items():
         if name in OURS:
             code[oid] = OURS.index(name)
-    for oid in sorted(used - {0}):
-        code.setdefault(oid, len(code))
-    code[0] = 255
-    # The one type without an array still has a place for it.
+    # The types without an array still have a place for it.
     for i, name in enumerate(["pg_node_tree", "void"]):
         types[-1 - i] = ["_" + name, name + "[]", "A", False]
         code[-1 - i] = OURS.index("_" + name)
+    for oid in sorted(used - {0}):
+        code.setdefault(oid, len(code))
+    code[0] = 255
+    assert sorted(c for oid, c in code.items() if oid) == list(range(len(code) - 1))
     out = [NOTICE + "namespace expr", ""]
     out += ["/// Our own types come first, in the order of `types.ALL`, then the arrays of them. A code is a place in this table.", "priv const ARRAYS: u8 = %d" % (len(OURS) // 2), "priv const UNKNOWN: u8 = %d" % OURS.index("unknown")]
     for t in ("any", "anyarray", "anyelement", "anynonarray", "anyenum", "anyrange", "anymultirange", "anycompatible", "anycompatiblearray",
