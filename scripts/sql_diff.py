@@ -913,8 +913,6 @@ def for_those_who_waited(a, b, before, script):
             reasons.add("goes by the order of rows")
         elif " on conflict" in statement and x.startswith("err\t23505") and y == "waits":
             reasons.add("after a wait, the keys that ON CONFLICT is about are asked for first")
-        elif " do update " in script and keeps_its_snapshot(script, who) and x.startswith("ok") and y.startswith("err\t40001"):
-            reasons.add("with a snapshot, a row that was only locked has changed")
         else:
             return ""
     return ", ".join(sorted(reasons))
@@ -1031,8 +1029,6 @@ def allowed(statement, a, b, before, script):
             return "a row that's in the way is enough, though others change its other columns"
         if a == "waits" and b.startswith("ok") and " references " in script and re.search(r" do update set .*\b[ab]\)? = ", statement):
             return "a key that's set to what it was can be referred to meanwhile"
-        if a.startswith(("ok", "err\t23505")) and b == "waits" and " do nothing" in statement and keeps_its_snapshot(script):
-            return "with a snapshot, a lock is waited for"
         if a.startswith("err\t42601\tmultiple assignments") and b.startswith(("err\t42P10", "err\t42601\tmultiple assignments")):
             return "the first of two mistakes"
         if a == "waits" and b.startswith("err\t23502"):
@@ -1043,7 +1039,7 @@ def allowed(statement, a, b, before, script):
             return "a table that's called excluded itself"
     if a.startswith("err\t40P01") and b.startswith("err\t23505"):
         return "a taken key is told at once"
-    if (b.startswith("err\t40P01") or a == "waits" and b.startswith("ok\tUPDATE")) and someone_is_halfway(before, script):
+    if (b.startswith("err\t40P01") or a == "waits" and b.startswith("ok\tUPDATE") or statement.endswith(("skip locked", "nowait"))) and someone_is_halfway(before, script):
         return "goes by what a waiting statement has changed already"
     if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"} | ({"21000"} if " on conflict" in statement else set()):
         return "the first of several rows that can't be"
