@@ -6,6 +6,8 @@ namespace run
 
 @derive(Copy)
 enum ClaimEnd {
+    /// The row is locked. Now its entries in some unique indexes are needed (`entries`), to lock those too.
+    Asks
     /// The row is locked, and as the statement's snapshot shows it.
     Held
     /// The row is locked, but it was changed since: `key` and `body` are what it is now, and `fresh` shows it.
@@ -17,7 +19,10 @@ enum ClaimEnd {
 }
 
 @derive(Copy)
-priv enum Claiming { Hold, Look, Trace }
+priv enum Claiming { Hold, Look, Trace, Read, ReadOld, Entries { next: u64 } }
+
+/// What an index has for a row.
+struct Pinned { tree: store.Tree, key: Vec<u8> }
 
 struct Claim {
     tree: store.Tree
@@ -27,11 +32,22 @@ struct Claim {
     wait: sql.Lock.Wait
     key: Vec<u8>
     body: Vec<u8>
+    /// The row as the statement's snapshot shows it, if that's another version and `.KeyShare` has to compare them.
+    old_key: Vec<u8>
+    old_body: Vec<u8>
+    /// Whether there are indexes whose entries are locked too.
+    priv has_entries: bool
+    entries: Option<Vec<Pinned>>
+    /// Every unique key is what it was in the old version.
+    keeps_keys: bool
     /// Shows the row as it is now, if the statement's snapshot doesn't.
     fresh: Option<store.Snapshot>
     /// The one before that, while the row is looked for.
     priv before: Option<store.Snapshot>
     priv trail: store.Trail
+    priv keeping: store.Keeping
+    /// How many rows the transaction held before.
+    priv held: Option<u64>
     priv doing: Claiming
     end: Option<ClaimEnd>
 }
@@ -44,8 +60,9 @@ fn hold_row(s: store.Store, mut w: store.Worker, mut t: store.Txn, tree: store.T
     got
 }
 
-fn Claim.new(tree: store.Tree, name: str, how: store.Strength, wait: sql.Lock.Wait, move key: Vec<u8>) -> Claim {
-    Claim { tree, name: name.clone(), how, wait, key, body: [], fresh: .None, before: .None, trail: store.Trail.new([]), doing: .Hold, end: .None }
+fn Claim.new(tree: store.Tree, name: str, how: store.Strength, wait: sql.Lock.Wait, move key: Vec<u8>, has_entries: bool) -> Claim {
+    let old_key = key.clone()
+    Claim { tree, name: name.clone(), how, wait, key, body: [], old_key, old_body: [], has_entries, entries: .None, keeps_keys: true, fresh: .None, before: .None, trail: store.Trail.new([]), keeping: store.Keeping.new(), held: .None, doing: .Hold, end: .None }
 }
 
 fn Claim.close(mut c: Claim, s: store.Store) {
@@ -62,17 +79,36 @@ fn Claim.work(mut c: Claim, s: store.Store, mut w: store.Worker, mut t: store.Tx
                 c.before = std.mem.take(mut c.fresh)
                 c.fresh = .Some(s.snapshot(sight.until))
                 c.trail = store.Trail.new(c.key)
+                c.entries = .None
                 c.doing = .Trace
             }
             .Trace => {
                 let is_there = s.trace(mut w, c.before ?? sight.at, c.fresh ?? sight.at, c.tree, mut c.trail)?
-                if sight.is_kept { fail lost_to(if is_there { "update" } else { "delete" }) }
+                if sight.is_kept && !(is_there && c.how is .KeyShare) { fail lost_to(if is_there { "update" } else { "delete" }) }
                 if std.mem.take(mut c.before) is .Some(at) { s.let_go(at) }
                 if is_there {
                     c.key = std.mem.take(mut c.trail.key)
                     c.body = std.mem.take(mut c.trail.row)
+                    c.keeps_keys = c.key == c.old_key
+                    if sight.is_kept && !c.keeps_keys { fail lost_to("update") }
                     c.doing = .Hold
                 } else { c.end = .Some(.Gone) }
+            }
+            .Read => {
+                // The trace has found it otherwise.
+                if c.fresh.is_none() && !s.read(mut w, sight.view(t), c.tree, c.key, mut c.body)? { fail damaged_row(c.name) }
+                c.doing = if c.fresh.is_some() && c.how is .KeyShare && c.old_body.is_empty() { .ReadOld } else { .Entries { next: 0 } }
+            }
+            .ReadOld => {
+                if !s.read(mut w, sight.view(t), c.tree, c.old_key, mut c.old_body)? { fail damaged_row(c.name) }
+                c.doing = .Entries { next: 0 }
+            }
+            .Entries { next } => {
+                let .Some(all) = c.entries else {
+                    c.end = .Some(.Asks)
+                    return
+                }
+                if next == all.len() { c.finish(sight)? } else { c.hold_entry(s, mut w, mut t, sight, all[next].tree, all[next].key, next)? }
             }
         }
     }
@@ -82,13 +118,75 @@ fn Claim.work(mut c: Claim, s: store.Store, mut w: store.Worker, mut t: store.Tx
 priv fn Claim.is_changed_here(mut c: Claim, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight) -> bool fails { store.Stop } {
     if sight.before == store.EVERY_STEP { return false }
     let now: Vec<u8> = []
-    if s.holder(mut w, mut t, c.tree, c.key, .None, mut now)? is .Nobody { return true }
+    match try s.holder(mut w, mut t, c.tree, c.key, .None, mut now) {
+        .Ok(.Nobody) => return true
+        .Ok(_) => ()
+        // Someone else changed it last, which `.KeyShare` allows.
+        .Err(.Wait { .. } | .Unflushed) => return false
+        .Err(stop) => fail stop
+    }
     (try row.change_of(now)) is .Ok(.Some(last)) && last.txn == t.id && last.step >= sight.before
 }
 
+/// `hold_row` in the claim's way, with one key after another.
+priv fn Claim.take(mut c: Claim, s: store.Store, mut w: store.Worker, mut t: store.Txn, tree: store.Tree, key: [u8], seen: Option<store.Snapshot>) -> Result<store.Wrote, store.Stop> fails { expr.Error } {
+    let .Some(at) = seen else { return hold_row(s, mut w, mut t, tree, key, c.how, seen)? }
+    if !(c.how is .KeyShare) { return hold_row(s, mut w, mut t, tree, key, c.how, seen)? }
+    let got = try s.hold_key(mut w, mut t, tree, key, at, mut c.keeping)
+    if got is .Err(.OverBudget) && t.id != 0 { fail expr.out_of_memory() }
+    if got.is_ok() { c.keeping = store.Keeping.new() }
+    got
+}
+
+/// All is locked. An older version will do for whoever only needs the keys, if they're still the same.
+priv fn Claim.finish(mut c: Claim, sight: Sight) fails { expr.Error } {
+    if c.fresh.is_none() || c.how is .KeyShare && c.keeps_keys {
+        c.end = .Some(.Held)
+        return
+    }
+    if sight.is_kept { fail lost_to("update") }
+    c.end = .Some(.Renewed)
+}
+
+/// Locks the row's entry in an index: what a foreign key that relies on the index keeps, and what goes when an UPDATE changes
+/// the key. Nothing stays locked while it waits, or whoever has the entry couldn't change the row.
+priv fn Claim.hold_entry(mut c: Claim, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, tree: store.Tree, key: [u8], next: u64) fails { store.Stop, expr.Error } {
+    // With the row locked against every change, the entry can't be another one than the row's.
+    let seen: Option<store.Snapshot> = if c.how is .KeyShare { .Some(c.fresh ?? sight.at) } else { .None }
+    match c.take(s, mut w, mut t, tree, key, seen)? {
+        .Ok(.Done) => c.doing = .Entries { next: next + 1 }
+        .Ok(.Changed) => {
+            c.give_back(s, mut t)
+            c.doing = .Look
+        }
+        .Ok(.Missing | .Exists) => fail damaged_row(c.name)
+        .Err(stop) => {
+            if !(stop is .Wait { .. } | .Unflushed) { fail stop }
+            c.give_back(s, mut t)
+            c.doing = .Hold
+            c.wait_or_not(stop)?
+        }
+    }
+}
+
+priv fn Claim.give_back(c: Claim, s: store.Store, mut t: store.Txn) { if c.held is .Some(count) { s.free_rows(mut t, count) } }
+
+priv fn damaged_row(name: str) -> expr.Error { refused("XX001", "an index of \"$name\" doesn't have a row of it") }
+
+priv fn Claim.wait_or_not(mut c: Claim, stop: store.Stop) fails { store.Stop, expr.Error } {
+    match c.wait {
+        .Wait => fail stop
+        .SkipLocked => c.end = .Some(.Skipped)
+        .NoWait => fail refused("55P03", "could not obtain lock on row in relation \"${c.name}\"")
+    }
+}
+
 priv fn Claim.hold(mut c: Claim, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight) fails { store.Stop, expr.Error } {
-    match hold_row(s, mut w, mut t, c.tree, c.key, c.how, .Some(c.fresh ?? sight.at))? {
-        .Ok(.Done) => c.end = .Some(if c.is_changed_here(s, mut w, mut t, sight)? { .Gone } else if c.fresh.is_some() { .Renewed } else { .Held })
+    if c.held.is_none() { c.held = .Some(t.count_held()) }
+    match c.take(s, mut w, mut t, c.tree, c.key.clone(), .Some(c.fresh ?? sight.at))? {
+        .Ok(.Done) => {
+            if c.is_changed_here(s, mut w, mut t, sight)? { c.end = .Some(.Gone) } else if c.has_entries { c.doing = .Read } else { c.finish(sight)? }
+        }
         .Ok(.Changed) => c.doing = .Look
         .Ok(.Missing | .Exists) => c.end = .Some(.Gone)
         .Err(stop) => {
@@ -98,11 +196,7 @@ priv fn Claim.hold(mut c: Claim, s: store.Store, mut w: store.Worker, mut t: sto
                 c.doing = .Look
                 return
             }
-            match c.wait {
-                .Wait => fail stop
-                .SkipLocked => c.end = .Some(.Skipped)
-                .NoWait => fail refused("55P03", "could not obtain lock on row in relation \"${c.name}\"")
-            }
+            c.wait_or_not(stop)?
         }
     }
 }
