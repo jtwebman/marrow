@@ -73,7 +73,16 @@ Adding or dropping a primary key, and the columns above. The rows go from the ol
 - **It doesn't begin again.** It remembers the last row it's done with, and gives way to others every few hundred rows.
 - **A repeatable read transaction that changes its own snapshot's table this way** finds the newest rows in the new tree, not those of its snapshot. So does Postgres, whose manual warns about it.
 
-Types whose values are stored in the same bytes need no new rows, only a new definition: `varchar(10)` to a longer one or to `text`.
+## Another type
+
+- **Values that are stored in the same bytes** need no new rows, only a new definition: `varchar(10)` to a longer one or to `text`, `numeric(6,2)` to `numeric(8,2)`, or a time with more digits. `USING a::varchar(20)`, which some migration tools always write, counts as nothing if the column's words would do.
+- **Otherwise every row is written again,** with what `USING` gives or the value cast as an `INSERT` would. `USING` sees the old row, with columns that the same statement drops or changes too.
+- **Checks, indexes and constraints that use the column are read again,** from the words that Postgres shows for them: `CHECK (b > 0)` on a `numeric` column becomes `b > 0::numeric::float8` when that gets the type `float8`. If the words make no sense with the new type, the statement is refused. Checks are proven again, even if no row changes, since they may mean something else now.
+- **Foreign keys** must have types that can still be compared, on both sides. Those that refer to the column are proven again once its rows are written, with the other table held so that nobody changes it.
+- **The default** keeps its words. A bare `'5'` has the old type, so it's refused if that can't be cast.
+- An identity column's sequence gets the new type. A `serial`'s keeps its own, as in Postgres.
+- A column that a generated one is made from can't change (`0A000`), as in Postgres.
+- Another collation only gives new trees to the indexes that sort by it.
 
 ## In the catalog
 

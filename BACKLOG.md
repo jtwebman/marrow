@@ -646,15 +646,16 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-5 `ALTER TABLE` and `COMMENT`
 - status: doing
-- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. New columns can have any default, be `serial`, identity or generated: `pkg/run/remake.blood` writes a table again where it must, and sorts by another key. Left: types and `SET EXPRESSION`.
+- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. New columns can have any default, be `serial`, identity or generated: `pkg/run/remake.blood` writes a table again where it must, and sorts by another key. `ALTER COLUMN .. TYPE` is in `pkg/catalog/retype.blood`, where `check_may_change` has all that refuses a column. Left: `SET EXPRESSION`.
 - deps: S4-3d
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
 
 ### S6-5d `current_user` and its like in defaults
-- status: todo
-- do: `DEFAULT CURRENT_USER`, `SESSION_USER`, `CURRENT_DATABASE()`, `CURRENT_SCHEMA` and functions like them say who runs the statement that adds the row. `created_by text DEFAULT current_user` is common. `CREATE TABLE` and `ALTER TABLE` say `0A000` for them now (`current_setting(..)` works), because what makes a table's defaults (`Written.env`, `pkg/catalog/table.blood`) doesn't know the session. In a new column, the rows that are there get what holds for whoever adds it.
+- status: doing
+- do: `DEFAULT CURRENT_USER`, `SESSION_USER`, `CURRENT_DATABASE()`, `CURRENT_SCHEMA`, `CURRENT_SCHEMAS(..)` and `version()` in `CREATE TABLE` and `ALTER TABLE`.
 - done when: `scripts/ddl-diff.sh`, `scripts/dump-diff.sh` and `scripts/sql-diff.sh` have them in `CREATE TABLE` and `ADD COLUMN`, and a plan that's kept isn't used for another user.
+- landed: a statement that asks for them itself still has the answer put into its plan, which is used once. An expression of a table asks when it runs (`calls.Asks.About`), so its plan suits everybody. Rows that are there get what holds for whoever adds the column. In a `CHECK` they stay `0A000`, and in a generated column or an index's condition they're `42P17`, as in Postgres. Waits for the full set.
 
 ### S6-6 `ON CONFLICT`
 - status: doing

@@ -25,6 +25,10 @@ CHECKS = {
     "date": ["%s >= '03/02/1950'"],
 }
 
+# Types that a column may well get instead of its own.
+ALIKE = {"int": ["int8", "numeric", "int2", "text", "float8"], "int8": ["int", "numeric", "text"], "int2": ["int", "int8"], "text": ["varchar(9)", "text"], "varchar(9)": ["text"], "numeric(6,2)": ["numeric", "float8", "int"],
+         "numeric": ["numeric(6,2)", "text", "float8"], "timestamp": ["timestamptz", "date", "timestamp(1)"], "timestamp(1)": ["timestamp"], "timestamptz": ["timestamp", "date", "text"], "date": ["timestamp", "timestamptz", "text"]}
+
 
 def literal(s):
     return ("E'" if "\\" in s else "'") + s.replace("\\", "\\\\").replace("'", "''") + "'"
@@ -181,7 +185,13 @@ def alterations(r, tables, keyed):
         c, of = r.choice(columns)
         name, kind = quoted(c), r.random()
         doubt = r.choice(["", " not valid"])
-        if kind < 0.35:
+        if r.random() < 0.25:
+            to = r.choice(ALIKE.get(of, ["text"]) if r.random() < 0.6 else list(VALUES))
+            how = r.choice(["", "", " using %s::%s" % (name, to), " using %s::text::%s" % (name, to), " using %s" % VALUES[to](r), " using null"])
+            sort = " collate %s" % quoted(r.choice(COLLATIONS)) if to in ("text", "varchar(9)") and r.random() < 0.4 else ""
+            out.append("alter table %s %salter %s type %s%s%s" % (full, r.choice(["", "", "alter %s drop default, " % name]), name, to, sort, how))
+            columns[columns.index((c, of))] = (c, to)
+        elif kind < 0.35:
             other, theirs = r.choice(tables)
             fit = [x for x, t in theirs if t == of]
             if fit and of != "json":
@@ -207,7 +217,7 @@ def alterations(r, tables, keyed):
         elif kind < 0.87:
             new = r.choice([t for t in DEFAULTS if t in VALUES])
             # Stock and Marrow each fill it themselves, so it has to be the same whenever that is.
-            fixed = [x for x in DEFAULTS[new] if not re.search(r"now|random|uuid|timestamp|current_user", x)] + [VALUES[new](r)]
+            fixed = [x for x in DEFAULTS[new] if not re.search(r"now|random|uuid|timestamp", x)] + [VALUES[new](r)]
             how = r.choice(["default %s", "default (case when random() < 2 then %s end)", "generated always as (%s) stored"]) % r.choice(fixed)
             out.append("alter table %s add column %s %s %s" % (full, quoted("filled %d" % i), new, how))
             # Rows get their numbers by key, but in stock by their place on disk.
@@ -296,7 +306,7 @@ LOOKS = [
     """select n.nspname, c.relname, coalesce(c.reloptions::text, ''), a.attname, format_type(a.atttypid, a.atttypmod) || coalesce(' ' || a.attcollation::regcollation::text, '') || a.attidentity::text || a.attgenerated::text, a.attnotnull, pg_get_expr(d.adbin, d.adrelid)
        from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped left join pg_attrdef d on d.adrelid = c.oid and d.adnum = a.attnum
        where c.relkind = 'r' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, a.attnum""",
-    """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), c.convalidated, coalesce((select reloptions::text from pg_class x where x.oid = c.conindid), '')
+    """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), c.convalidated, coalesce((select reloptions::text from pg_class x where x.oid = c.conindid and c.contype in ('p', 'u')), '')
        from pg_constraint c join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
     "select schemaname, tablename, indexname, indexdef from pg_indexes where schemaname !~ '^pg_' and schemaname <> 'information_schema' order by 1, 2, 3",
     """select n.nspname, c.relname, format_type(s.seqtypid, null), s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle,
