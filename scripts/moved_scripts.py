@@ -95,6 +95,10 @@ CROWDS = [
     passes("update t set c = c + 100 where b in (4, 7) returning *", "update t set a = 9 where a = 7", "update t set a = 7 where a = 4", first="create table t (a int primary key, b int, c int unique)")
     + ["select c from t where c = 104", "insert into t values (50, 50, 104)", "delete from t where a = 7", "insert into t values (50, 50, 104)"],
     passes("delete from t where b in (4, 7) returning *", "update t set a = 9 where a = 7", "update t set a = 7 where a = 4", first="create table t (a int primary key, b int, c int unique)") + ["insert into t values (50, 50, 4), (51, 51, 7)"],
+    # found by an index, whose rows it all goes through in the order of the table
+    *[passes(change, *moves, rows="insert into t values (1, 1, 4), (4, 4, 4), (7, 7, 4)", more=["create index t_c on t (c) include (b)", "create index on t ((a + b) desc) where b > 3"]) + ["select a, b from t where c = 4 order by a", "select a, b from t where c = 5 order by a"]
+      for change in ("update t set b = b + 100 where c = 4 returning *", "update t set c = c + 1 where c = 4 returning *", "update t set a = a + 20 where c = 4 returning *", "delete from t where c = 4 returning *")
+      for moves in (["update t set a = 9 where a = 4", "insert into t values (4, 0, 4)"], ["update t set a = 9, c = 5 where a = 4"], ["update t set a = 9 where a = 7", "update t set a = 7 where a = 4"], ["begin", "update t set c = 5 where a = 4", "update t set c = 4, a = 2 where a = 4"])],
     # other keys, and values that take pages of their own
     ["create table t (a text, b bigint, c text, primary key (a, b))", "insert into t values ('a', 1, 'x'), ('a', 2, 'y')", "@2 begin", "@2 update t set a = 'b', b = -5 where b = 2", "update t set c = c || '!' where c = 'y'", "@2 commit", "select * from t order by a, b"],
     ["create table t (a int primary key, b int, c text)", "insert into t values (1, 1, 'x'), (4, 4, %s)" % LONG, "@2 begin", "@2 update t set a = 9 where a = 4", "update t set c = c || 'y' where b = 4", "@2 update t set c = %s || 'z', a = 8 where a = 9" % LONG, "@2 commit", "select a, b, length(c), right(c, 3) from t order by a",
@@ -127,7 +131,8 @@ def change(r):
 def script(r):
     out = []
     for _ in range(r.randint(1, 3)):
-        out += ["create table t (a int primary key, n int%s, v int)" % r.choice(["", "", " unique"]), "insert into t values (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)", "create table u (n int, x int)", "insert into u values (1, 1), (2, 2), (3, 3), (5, 9)"]
+        kept = r.sample(["create index on t (v, n)", "create index on t (n desc) include (v)", "create index on t ((a + n)) where v > 2"], r.choice([0, 0, 1, 2]))
+        out += ["create table t (a int primary key, n int%s, v int)" % r.choice(["", "", " unique"]), *kept, "insert into t values (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)", "create table u (n int, x int)", "insert into u values (1, 1), (2, 2), (3, 3), (5, 9)"]
         if r.random() < 0.15:
             out += ["begin isolation level repeatable read", "select * from t order by a"]
         elif r.random() < 0.3:

@@ -345,13 +345,17 @@ test "whatever a full disk stops is undone as a whole, and what isn't known yet 
 @derive(Copy, Eq, Show)
 priv enum Undoing { RollBack, ToSavepoint, Cancelled, Leaves }
 
+/// What's undone, besides a change to one row.
+@derive(Copy, Eq, Show)
+priv enum Work { Rows, MakesIndex, DropsIndex }
+
 /// What stops it.
 @derive(Copy, Eq, Show)
 priv enum Trouble { Read { nth: u64 }, Full }
 
 priv const FILLER: u64 = 240
-/// So many, and a statement that changes every row has changed a good part.
-priv const STEPS: u64 = 40
+/// Once a statement that changes every row has logged so much, it has changed a good part.
+priv const LOGGED: u64 = 40_000
 
 priv fn filler(from: u64, n: u64, table: str) -> str {
     let text = "insert into $table values "
@@ -361,8 +365,8 @@ priv fn filler(from: u64, n: u64, table: str) -> str {
 
 /// Undoing begins, and the disk makes trouble. Then the same session goes on, and another one looks at what's there.
 /// Returns whether anything was stopped.
-priv fn stop_undoing(h: House, b: Rings, mut hands: Hands, how: Undoing, trouble: Trouble) -> bool needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } {
-    let label = "$how, $trouble"
+priv fn stop_undoing(h: House, b: Rings, mut hands: Hands, work: Work, logged: u64, how: Undoing, trouble: Trouble) -> bool needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } {
+    let label = "$work, $logged logged, $how, $trouble"
     let w = store.Worker.new(h.store.page_size(), 4)
     let all: Vec<Guest> = []
     for i in 0u64..2 { if (try Guest.new(i)) is .Ok(g) { all.push(g) } }
@@ -371,16 +375,21 @@ priv fn stop_undoing(h: House, b: Rings, mut hands: Hands, how: Undoing, trouble
         ready.push(filler(10 + i * 60, 60, "t"))
         ready.push(filler(i * 60, 60, "other"))
     }
+    if work is .DropsIndex { ready.push("create index i on t (substr(c, 1, 200), b)") }
     for text in ready { std.test.assert_eq("$label: ready", all[0].ask_patiently(h, b, mut hands, mut w, text), "") }
     let changes: Vec<str> = ["update t set b = b - 1000 where a = 0", "update t set b = b + 1 where a > 9", filler(1000, 60, "t")]
+    if work is .MakesIndex { changes.push("create unique index i on t (substr(c, 1, 200), b, a)") }
+    if work is .DropsIndex { changes.push("drop index i") }
     if how is .Cancelled {
-        all[0].say(h, mut run.Plans.new(4, 1, 0), "update t set b = b + 1, c = c || 'x'")
+        all[0].say(h, mut run.Plans.new(4, 1, 0), if work is .MakesIndex { "create unique index i on t (substr(c, 1, 200), b, a)" } else { "update t set b = b + 1, c = c || 'x'" })
         let out = run.Batch.new()
-        for _ in 0u64..STEPS {
+        let from = h.store.log_end()
+        for _ in 0u64..5000 {
+            if h.store.log_end() - from >= logged { break }
             all[0].step(h, b, mut w, mut out)
             for which in 0u64..4 { let _ = help(h, b, mut hands, which) }
         }
-        assert all[0].talk.is_busy()
+        std.test.assert_eq("$label: still at it", all[0].talk.is_busy(), true)
     } else {
         for text in ["begin", "update t set b = b - 1000 where a = 1", "savepoint s"] { std.test.assert_eq("$label: before", all[0].ask_patiently(h, b, mut hands, mut w, text), "") }
         for text in changes { std.test.assert_eq("$label: before", all[0].ask_patiently(h, b, mut hands, mut w, text), "") }
@@ -429,29 +438,36 @@ priv fn stop_undoing(h: House, b: Rings, mut hands: Hands, how: Undoing, trouble
     let row = all[1].rows[0].clone()
     let (sum, count) = (if row[0] is .Int8(x) { x } else { -1 }, if row[1] is .Int8(x) { x } else { -1 })
     std.test.assert_eq("$label, told '$code': sum $sum in $count rows", (sum, count), (200i64, (2 + FILLER).to_i64()))
+    if work is .MakesIndex { std.test.assert_eq("$label: its name is free", all[1].ask_patiently(h, b, mut hands, mut w, "create index i on t (substr(c, 1, 200), b)"), "") }
+    if !(work is .Rows) {
+        // By the index: its entries must be those of the rows.
+        std.test.assert_eq("$label: by the index", all[1].ask_patiently(h, b, mut hands, mut w, "select sum(b), count(*) from t where substr(c, 1, 200) >= ''"), "")
+        std.test.assert_eq("$label, told '$code': the index has the same", all[1].rows[0] == row, true)
+        std.test.assert_eq("$label: gone", all[1].ask_patiently(h, b, mut hands, mut w, "drop index i"), "")
+    }
     is_hit
 }
 
-priv fn in_small_house(how: Undoing, trouble: Trouble) -> bool needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } fails { store.Error } {
+priv fn in_small_house(work: Work, logged: u64, how: Undoing, trouble: Trouble) -> bool needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } fails { store.Error } {
     let found: Option<Hands> = .None
     let h = small_house(mut found)?
     let b = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
     let is_hit = false
     if std.mem.take(mut found) is .Some(x) {
         let hands = x
-        is_hit = stop_undoing(h, b, mut hands, how, trouble)
+        is_hit = stop_undoing(h, b, mut hands, work, logged, how, trouble)
         found = .Some(hands)
     }
     pull_down(move h, found, move b)
     is_hit
 }
 
-priv fn stop_each(how: Undoing, nths: [u64]) needs { std.test.Asserts } fails { store.Error } {
+priv fn stop_each(how: Undoing, nths: [u64], work: Work = .Rows, logged: u64 = LOGGED) needs { std.test.Asserts } fails { store.Error } {
     let hit = 0u64
     for nth in nths {
-        provide { faultdisk.Disk, std.sys.SimFs } { if in_small_house(how, .Read { nth })? { hit += 1 } }
+        provide { faultdisk.Disk, std.sys.SimFs } { if in_small_house(work, logged, how, .Read { nth })? { hit += 1 } }
     }
-    std.test.assert_eq("$how: a read failed $hit times", hit >= 3, true)
+    std.test.assert_eq("$work, $logged logged, $how: a read failed $hit times", hit >= 3, true)
 }
 
 test "a rollback that can't read what to undo is over for the session, and done later" { stop_each(.RollBack, [1, 2, 3, 5, 9, 17, 33])? }
@@ -459,9 +475,18 @@ test "going back to a savepoint fails the block if it can't be read" { stop_each
 test "a cancelled statement is undone later if that can't be read" { stop_each(.Cancelled, [1, 2, 3, 5, 9, 17, 33])? }
 test "whoever leaves can't leave half a transaction to the next in the same place" { stop_each(.Leaves, [1, 2, 3, 5, 9, 17, 33])? }
 
+test "an index that's being made is gone if its rollback can't go on, and its table is free" {
+    for how in [Undoing.RollBack, .ToSavepoint, .Leaves] { stop_each(how, [1, 2, 3, 5, 9, 17], .MakesIndex)? }
+    for logged in [30_000u64, LOGGED, 60_000] { stop_each(.Cancelled, [1, 2, 3, 5, 9], .MakesIndex, logged)? }
+}
+
+test "an index that was dropped is back if the rollback can't go on" { for how in [Undoing.RollBack, .ToSavepoint, .Leaves] { stop_each(how, [1, 2, 3, 5, 9, 17], .DropsIndex)? } }
+
 test "a full disk holds up a rollback while others need the room too, but never stops it" {
-    for how in [Undoing.RollBack, .ToSavepoint, .Cancelled, .Leaves] {
-        provide { faultdisk.Disk, std.sys.SimFs } { std.test.assert_eq("$how was stopped", in_small_house(how, .Full)?, false) }
+    for work in [Work.Rows, .MakesIndex] {
+        for how in [Undoing.RollBack, .ToSavepoint, .Cancelled, .Leaves] {
+            provide { faultdisk.Disk, std.sys.SimFs } { std.test.assert_eq("$work, $how was stopped", in_small_house(work, LOGGED, how, .Full)?, false) }
+        }
     }
 }
 

@@ -10,6 +10,9 @@ import sys
 from types_diff import esc, read, unesc, write
 
 # Each script starts with nothing but the schema public. `\d` asks for everything that's there.
+T = "create table t (id int primary key, a int, b text, c bigint, n numeric(5,2), v varchar(5), p char(5), s timestamp, o oid, x xid, ch \"char\")"
+T32 = ", ".join(["a"] * 32)
+
 CHOSEN = [
     # names
     ["create table t (a int)", "create table t (b int)", "create table if not exists t (b int)", "create table T (b int)", 'create table "T" (b int)', "\\d"],
@@ -77,6 +80,32 @@ CHOSEN = [
     # transactions
     ["begin", "create table t (a int primary key)", "create schema s", "create table s.t (a int)", "rollback", "\\d", "begin", "create table t (a int primary key)", "drop table t", "create table t (b int)", "commit", "\\d", "begin", "drop table t", "create table t (c int unique)", "truncate t", "commit", "\\d", "begin", "drop table t", "rollback", "\\d"],
     ["create table t (a int)", "begin", "drop table t", "drop table t", "create table u (a int)", "commit", "\\d"],
+    # indexes: what they're on
+    [T, "create index on nosuch (a)", "create index on s9.t (a)", "create index on t_pkey (a)", "create index on a.b.c (a)", "create index on pg_class (oid)", "create index i on t (a, b desc, c nulls first, n desc nulls last)", "create unique index on t (a) nulls not distinct", "create index on t (a) nulls not distinct", "\\d"],
+    [T, "create index on t (z)", "create index on t (a) include (z)", "create index on t (z) include (y)", "create index on t (ctid)", "create index on t (a) include (ctid)", "create index on t (ctid, z)", "create index on t (x)", "create index on t (a) include (x)", "create index on t ((x))", "create index on t (a, a) include (a)", "\\d"],
+    [T, "create index on t ((a + 1)) include ((a + 2))", 'create index on t (a) include (b collate "C")', "create index on t (a) include (b text_ops)", "create index on t (a) include (b desc)", "create index on t (a) include (b asc)", "create index on t (a) include (b nulls first)", "create index on t (a) include (b, c)", "\\d"],
+    [T, 'create index on t (a collate "C")', 'create index on t (b collate "nope")', 'create index on t (b collate nope."C")', 'create index on t (b collate pg_catalog."C")', 'create index on t ((b || v) collate "C" text_ops desc)', 'create index on t ((a) collate "C")', "\\d", 'create index on t ((b collate "C"))'],
+    [T, "create index on t (b nope_ops)", "create index on t (b int4_ops)", "create index on t (a text_ops)", "create index on t (a date_ops)", "create index on t (a int4_ops (x = 1))", "create index on t (b nope.text_ops)", "create index on t (b public.text_ops)", "create index on t (b a.b.text_ops)", "create index on t (x int4_ops)",
+     "create index on t (b text_pattern_ops, v varchar_pattern_ops, v varchar_ops, v text_ops, p bpchar_ops, p bpchar_pattern_ops, a pg_catalog.int4_ops, n numeric_ops, s timestamp_ops, o oid_ops)", "create index on t (ch text_ops)", "create index on t (p text_ops)", "\\d"],
+    # Ours is refused, so nothing can follow it.
+    [T, "create index on t using hash (a)"],
+    [T, "create index on t using nope (a)", "create index on t using BTREE (a)", 'create index on t using "BTREE" (a)', "create index on t using nope (z)", "create index on t using nope (a) where sum(a) > 1", "create index on t using nope (a) with (fillfactor = 1)", "\\d"],
+    [T, "create index on t ((now()))", "create index on t ((b::timestamptz))", "create index on t ((s::text))", "create index on t ((s::timestamptz))", "create index on t (a) where now() > '2020-01-01'", "create index on t (a) where b::timestamp > '2020-01-01'", "create index on t (a) where s > '2020-01-01'", "create index on t ((s > '2020-01-01'))", "create index on t (z) where now() is null", "create index on t (z, (now()))", "create index on t ((now()), z)", "\\d"],
+    [T, "create index on t (a) where a", "create index on t (a) where a = 'x'", "create index on t (a) where (select true)", "create index on t (((select 1)))", "create index on t ((sum(a)))", "create index on t (a) where sum(a) > 1", "create index on t ((a = 1)) where z = 1", "create index on t ((z + 1))", "create index on t ((public.t.a + 1)) where x.a = 1", "create index on t ((public.t.a + 1)) where t.a = 1", "\\d"],
+    [T, "create index on t ((1))", "create index on t (('x'))", "create index on t ((null))", "create index on t (($1))", "create index on t (a) where $1", "create index on t ((1 / 0))", "create index on t ((a / 0))", "create index on t (a) where 1 / 0 = 1", "create index on t (a) where true", "create index on t (a) where false", "create index on t (a) where null", "create index on t ((a::numeric(5,2)), (b::varchar(3)))", "create index on t ((s::timestamp(9)))", "\\d"],
+    [T, "create index on t (%s) include (a)" % T32, "create index on t (z, %s)" % T32, "create index on t (%s)" % T32, "\\d"],
+    # and their names
+    [T, "create index t on t (a)", "create index t_pkey on t (a)", "create index if not exists t on t (a)", "create index if not exists t on t (z)", "create index if not exists t on nosuch (a)", "create index if not exists i on t (a)", "create index if not exists i on t (b)", "create table i (a int)", "create table if not exists i (a int)", "select * from i", "drop table i", "truncate i", "\\d"],
+    [T, "create index on t ((a + 1), (a + 2), a, b, a, (b || 'x'), (a::text), (case when a > 1 then 2 end), (coalesce(a, 1)), (a is null))", "create index on t (a, (a::text), (a::bigint)) include (b, a)", "create index on t (a)", "create index on t (a)", "create unique index on t (a)", "drop index t_a_idx1", "create index on t (a)", "create index on t ((case a when 1 then b end))", "create index on t ((nullif(a, 1)), (nullif(a, 2)), (greatest(a, 1)))", "\\d"],
+    ['create table "Odd One" ("A" int, "é" text)', 'create index on "Odd One" ("A", "é")', 'create index "I" on "Odd One" ((("A")))', "\\d", 'drop index "Odd One_A_é_idx"', "drop index i", "\\d"],
+    ["create table abcdefghijabcdefghijabcdefghijabcdefghij (abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabc int, b int)", *["create index on abcdefghijabcdefghijabcdefghijabcdefghij (%s)" % c for c in ("b", "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabc", "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabc, abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabc", "b, b, abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabc")], "\\d"],
+    ["create table t (a int, constraint t_a_idx check (a > 0))", "create index on t (a)", "create schema s", "create table s.t (a int)", "create index on s.t (a)", "create index i on s.t (a)", "create index i on t (a)", "\\d", "drop index i", "drop index i", "drop index s.i", "drop schema s", "drop schema s cascade", "\\d"],
+    # options
+    [T, *["create index on t (a) with (%s)" % o for o in ("fillfactor = 5", "fillfactor = 50, nope = 1", "toast.fillfactor = 50", "fillfactor = 50, fillfactor = 50", "fillfactor", "fillfactor = 70")], "create index on t (z) with (nope = 1)", "\\d"],
+    # dropping them
+    [T, "create index i on t (a)", "create index j on t (b)", "drop index nope", "drop index if exists nope", "drop index if exists nope, s9.x, t", "drop index s9.x", "drop index if exists s9.x", "drop index t", "drop table i", "drop index t_pkey", "drop index i, t_pkey", "drop index t_pkey cascade", "drop index if exists t_pkey, i restrict", "\\d",
+     "drop index i, j, i", "\\d", "drop index i, a.b.c", "drop index pg_class", "drop index pg_catalog.pg_class", "drop schema i", "drop index i"],
+    [T, "begin", "create index i on t (a)", "create index j on t (b)", "drop index i", "create unique index i on t (b)", "\\d", "rollback", "\\d", "begin", "create index i on t (a)", "commit", "truncate t", "\\d", "drop table t", "\\d", "create table i (a int)"],
     # sequences
     ["create sequence s", "create sequence s", "create sequence if not exists s", "create table s (a int)", "create sequence s_as as smallint", "create sequence x increment -3 minvalue -9 maxvalue 7 start 2 cache 4 cycle", "create sequence y as integer increment by 5 no minvalue no maxvalue start with 3 no cycle", "create sequence z as bigint maxvalue 10 minvalue 2", "\\d", "alter sequence x increment 2 no cycle", "alter sequence y as smallint", "alter sequence z as smallint maxvalue 5 restart 3", "alter sequence s no maxvalue owned by none", "\\d", "drop sequence s, x", "drop sequence y, nope", "drop sequence if exists y, nope", "\\d"],
     ["create sequence s start 5 minvalue 6", "create sequence s start 5 maxvalue 4", "create sequence s minvalue 9 maxvalue 8", "create sequence s as smallint minvalue -40000", "create sequence s as nope", "create sequence s as numeric", "create sequence s cache 0", "create sequence s cache -1", "create sequence s increment 0", "create sequence s cycle no cycle", "create sequence s as int as int", "create sequence s start 1 start 2", "create sequence s restart 3", "create sequence nope.s", "create sequence pg_catalog.s", "create sequence a.b.c.d", "create sequence s increment 9223372036854775807", "create sequence q minvalue 9223372036854775808", "create sequence q increment 1.5", "\\d"],
@@ -157,6 +186,8 @@ def create_table(r):
 
 
 def statement(r):
+    if r.random() < 0.3:
+        return create_index(r) if r.random() < 0.75 else "drop index %s%s" % ("if exists " if r.random() < 0.3 else "", ", ".join(index_name(r) for _ in range(r.choice([1, 1, 2]))))
     kind = r.random()
     if kind < 0.42:
         return create_table(r)
@@ -177,6 +208,21 @@ def statement(r):
     return r.choice(["begin", "commit", "rollback", "\\d"])
 
 
+def index_key(r):
+    k = r.choice(COLUMNS) if r.random() < 0.7 else r.choice(["(%s + 1)", "(%s)", "(%s || 'x')", "(%s is null)", "coalesce(%s, 1)", "(%s::text)", "(case when %s then 1 end)"]).replace("%s", r.choice(COLUMNS))
+    return k + r.choice(["", "", "", ' collate "C"']) + r.choice(["", "", "", "", " int4_ops", " text_ops"]) + r.choice(["", "", " desc", " asc"]) + r.choice(["", "", " nulls first", " nulls last"])
+
+
+def create_index(r):
+    keys = ", ".join(index_key(r) for _ in range(r.choice([1, 1, 2, 3])))
+    return "create %sindex %s%son %s (%s)%s%s%s%s" % (r.choice(["", "", "unique "]), "if not exists i " if r.random() < 0.15 else "", "", table(r), keys, " include (%s)" % r.choice(COLUMNS) if r.random() < 0.15 else "", " nulls not distinct" if r.random() < 0.1 else "",
+                                                        " with (fillfactor = 70)" if r.random() < 0.05 else "", " where " + condition(r) if r.random() < 0.25 else "") if r.random() < 0.7 else "create index %s on %s (%s)" % (r.choice(["i", "t", "u", "t_a_idx", "t_pkey"]), table(r), keys)
+
+
+def index_name(r):
+    return r.choice(["", "", "public.", "s."]) + r.choice(["i", "i", "t_a_idx", "t_b_idx", "t_expr_idx", "u_a_idx", "t_pkey", "t"])
+
+
 def random_script(r):
     return [statement(r) for _ in range(r.randint(4, 14))] + ["\\d"]
 
@@ -195,6 +241,10 @@ SHOW = [
     """select n.nspname || '.' || t.relname, c.conname, c.contype::text, coalesce(array_to_string(c.conkey, ','), ''), coalesce((select i.indnullsnotdistinct from pg_index i where i.indexrelid = c.conindid), false)::text,
          coalesce((select array_to_string(x.reloptions, ',') from pg_class x where x.oid = c.conindid), '')
        from pg_constraint c join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by n.nspname collate "C", t.relname collate "C", c.conname collate "C" """,
+    """select n.nspname || '.' || t.relname, x.relname, i.indisunique::text, i.indnullsnotdistinct::text, coalesce(array_to_string(x.reloptions, ','), ''), i.indkey::text, i.indoption::text, i.indnkeyatts::text,
+         (select string_agg(case when o.opcdefault then '' else o.opcname end, ',' order by k) from unnest(i.indclass) with ordinality u (c, k) join pg_opclass o on o.oid = u.c), (i.indpred is not null)::text
+       from pg_index i join pg_class x on x.oid = i.indexrelid join pg_class t on t.oid = i.indrelid join pg_namespace n on n.oid = t.relnamespace
+       where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' and not exists (select from pg_constraint c where c.conindid = i.indexrelid) order by n.nspname collate "C", t.relname collate "C", x.relname collate "C" """,
     """select n.nspname || '.' || c.relname, concat_ws(' ', format_type(s.seqtypid, null), s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, case when s.seqcycle then 'true' else 'false' end),
          coalesce((select t.relname || '.' || a.attname || case when d.deptype = 'i' then ' identity' else '' end from pg_depend d join pg_class t on t.oid = d.refobjid join pg_attribute a on a.attrelid = t.oid and a.attnum = d.refobjsubid
            where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i')), '-')
@@ -204,7 +254,7 @@ SHOW = [
 
 def show(cur):
     parts = []
-    for query, tag in zip(SHOW, ("schema", "table", "constraint", "sequence")):
+    for query, tag in zip(SHOW, ("schema", "table", "constraint", "index", "sequence")):
         for row in cur.execute(query).fetchall():
             parts.append(tag + " " + " | ".join(row))
     return "\t".join(["state"] + [esc(p) for p in parts])
@@ -275,6 +325,9 @@ def main():
         skip = True
         # Stock's own index stops these before its check does.
         if "\t23505\t" in a and "pg_constraint" in a and b.startswith("err\t42710"):
+            continue
+        # Stock looks for an expression's columns in an index before it says that indexes can't have indexes.
+        if a.startswith("err\t42") and script[-1].startswith("create") and "\tcannot open relation" in b:
             continue
         # We look at each default when the table is made, and at a sequence's owner before the sequence is there.
         if a.startswith("ok") and b.startswith("err\t42809\t") and "is not a sequence" in b and "nextval" in x:
