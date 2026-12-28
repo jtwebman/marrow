@@ -29,6 +29,7 @@ import regex_scripts
 import sequence_scripts
 import advice_scripts
 import chance_scripts
+import composite_scripts
 import enum_scripts
 import system_scripts
 import types_diff
@@ -622,6 +623,7 @@ KINDS = {
     "enums": (enum_scripts, 2),
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
+    "composite": (composite_scripts, 2),
 }
 
 
