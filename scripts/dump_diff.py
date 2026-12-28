@@ -380,7 +380,7 @@ LOOKS = [
        where d.classoid = 'pg_class'::regclass and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
     """select n.nspname, t.typname, (select array_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid), obj_description(t.oid, 'pg_type')
        from pg_type t join pg_namespace n on n.oid = t.typnamespace where t.typtype = 'e' order by 1, 2""",
-    """select n.nspname, t.typname, format_type(t.typbasetype, t.typtypmod), t.typnotnull, t.typcollation::regcollation::text, obj_description(t.oid, 'pg_type'), t.typdefault
+    """select n.nspname, t.typname, format_type(t.typbasetype, t.typtypmod), t.typnotnull, t.typcollation::regcollation::text, obj_description(t.oid, 'pg_type'), pg_get_expr(t.typdefaultbin, 0)
        from pg_type t join pg_namespace n on n.oid = t.typnamespace where t.typtype = 'd' and n.nspname <> 'information_schema' order by 1, 2""",
     """select n.nspname, t.typname, c.conname, c.convalidated, pg_get_constraintdef(c.oid), obj_description(c.oid, 'pg_constraint')
        from pg_constraint c join pg_type t on t.oid = c.contypid join pg_namespace n on n.oid = t.typnamespace where n.nspname <> 'information_schema' order by 1, 2, 3""",
@@ -403,7 +403,10 @@ def same(cur, x, y):
         return True
     if len(x) != 7 or x[:6] != y[:6] or None in (x[6], y[6]) or "nextval" in x[6]:
         return False
-    return cur.execute("select (%s)::text is not distinct from (%s)::text" % (x[6], y[6])).fetchone()[0]
+    try:
+        return cur.execute("select (%s)::text is not distinct from (%s)::text" % (x[6], y[6])).fetchone()[0]
+    except psycopg.Error:
+        return False
 
 
 def rows(cur, table):

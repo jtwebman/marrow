@@ -70,6 +70,7 @@ The user wants to hear of each of these when it's made, and can change any of th
   - A parameter declared as a domain is described as the type below it, as columns are in Postgres too. Drivers then know how to send it. It's checked all the same.
   - An array of a domain that's over an array is refused (`0A000`), because our arrays can't have arrays inside. Hardly anyone makes one.
   - A domain and everything that it's made of take at most 1 MB (`54000`), as an enum's labels do, because each session that uses it keeps all of that in memory.
+  - Rows from before a rule can always be deleted, and their old index entries go without asking the rule again. As in Postgres, a domain's rules don't count when an expression has to give the same answer always.
   - `ALTER TABLE .. DROP COLUMN` of a `serial` column whose sequence a domain's default uses is refused (`0A000`) until the default is changed. The domain could be in any other table.
 - **`marrow schema` is a function in the database,** `marrow_schema()`, and the command only asks for it. So a file, a server and any driver tell the same, and an AI that's only connected through a driver can ask too.
 

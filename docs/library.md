@@ -17,7 +17,7 @@ What's in a database, for people and for an AI that has to learn it without aski
 
 - `marrow schema app.db`: a line for each table, with columns, types, keys, what refers to what, defaults, checks and comments. What Marrow works out by itself, such as the names of constraints, isn't in there. Tables of the schemas on the `search_path` have no schema in front of their name.
 - `marrow schema app.db notes people`: all about these tables, as you'd write it in SQL, with their indexes and what refers to them.
-- `--find mail`: tables, columns, sequences and enums with that in their name, and enums with it in a label, in capitals or not.
+- `--find mail`: tables, columns, sequences, domains and enums with that in their name, and enums with it in a label, in capitals or not.
 - `--json`: the same for programs, with every name as it is. In the text, control characters are shown as spaces.
 - `--sample 3`: also the first three rows of each table that you named. Without it you never see data, because that may be private.
 - `--port 5432` in place of the file: asks the server that has the file open.
