@@ -331,6 +331,21 @@ None right now.
 - do: when other work of the same connection has to wait for a query that's half read, its rows are kept in memory and fail with `53200` when there are many (`Host.keep_rows`, `docs/server.md`). Keep them in a `Spool`.
 - done when: a huge query that's read in pieces between other statements arrives whole, within the memory limit.
 
+### S4-2c Drivers of other languages
+- status: doing
+- deps: S4-2
+- note: the user's wish (2026-12-27): test what people build with ourselves.
+- do: small, ordinary programs with postgres.js (Node), pgx and `lib/pq` (Go), tokio-postgres and sqlx (Rust), Npgsql (C#) and PDO (PHP), each run against stock and Marrow in a container of its own, with pinned versions: every type we have, parameters as text and binary, prepared statements and pools, transactions and savepoints, errors by their SQLSTATE, cancelling, `COPY` where the driver has it. Fix in Marrow what differs.
+- done when: `scripts/compat.sh` runs them all and finds the same answers, apart from what's listed in `docs/compat.md` with the task that brings it.
+
+### S4-2d ORMs and frameworks
+- status: doing
+- deps: S4-2c
+- note: the user's wish (2026-12-27): Drizzle, Prisma, Kysely, Laravel, and what Go, Rust and C# programmers use. Someone offered to test Drizzle (issue 1); the user would rather we do it ourselves.
+- do: the same small app (users, posts, tags, comments) in Drizzle, Prisma, Kysely, Laravel's Eloquent, GORM, Diesel and Entity Framework Core, with Dapper beside it, made the way each one's own guide says: its migrations, inserts that return ids, related rows, paging, search, totals by group, upserts, transactions. A step that fails doesn't stop the others. `docs/compat.md` says which steps work in each, and for the others the SQL that was sent and the task that brings it.
+- then: put the tasks under "What comes first" in the order in which they let the most steps work.
+- done when: every step of every app gives the same as with stock. Until then this stays `doing` and is run again after each task that it waits for.
+
 ### S4-2b `PREPARE`, `DECLARE` and `DISCARD`
 - status: todo
 - deps: S4-2, S3-4d
@@ -613,7 +628,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-14 System tables for ORMs and `\d`, `EXPLAIN`
 - status: todo
 - deps: S4-3c, S6-3, S6-9
-- do: What `psql`'s `\d` family, `pg_dump`, Prisma, SQLAlchemy, Django and Drizzle ask for. `EXPLAIN` shows our own plans.
+- do: What `psql`'s `\d` family, `pg_dump`, SQLAlchemy, Django and the apps of S4-2d ask for. `EXPLAIN` shows our own plans.
 - done when: each of those runs its own checks or migrations against Marrow.
 
 ### S6-14b `ltree`: paths in a tree
