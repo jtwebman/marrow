@@ -6,10 +6,12 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, no grouping or subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S4-1f (memory of computed values), S2-8c (small files) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood).
+- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S4-1f (memory of computed values), S2-8c (small files) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S6-2 (`GROUP BY`) and S4-2c and S4-2d (drivers and ORMs).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
+**First of all, the user's call (2026-12-27):** S6-2 `GROUP BY`, and the system tables that tools read to find out which tables exist (S4-3c, then S6-14, with the subqueries of S6-3 that their questions use). S4-2d collects what each tool asks.
+
 1. **Text people read:** S6-8c, sorting in the order of a language, straight from an index.
 2. **Questions over several tables:** S6-1 joins, S6-4 indexes, S6-2 grouping, S6-3 subqueries, S4-3g arrays with S3-6c (`id = ANY ($1)`, how ORMs load related rows).
 3. **The values apps store:** S6-10 dates and `bytea`, S6-10c enums, S6-10a time zones, S6-10b JSON, S6-8 numbers that count up, S6-8b UUIDs.
@@ -331,6 +333,21 @@ None right now.
 - do: when other work of the same connection has to wait for a query that's half read, its rows are kept in memory and fail with `53200` when there are many (`Host.keep_rows`, `docs/server.md`). Keep them in a `Spool`.
 - done when: a huge query that's read in pieces between other statements arrives whole, within the memory limit.
 
+### S4-2c Drivers of other languages
+- status: doing
+- deps: S4-2
+- note: the user's wish (2026-12-27): test what people build with ourselves.
+- do: small, ordinary programs with postgres.js (Node), pgx and `lib/pq` (Go), tokio-postgres and sqlx (Rust), Npgsql (C#) and PDO (PHP), each run against stock and Marrow in a container of its own, with pinned versions: every type we have, parameters as text and binary, prepared statements and pools, transactions and savepoints, errors by their SQLSTATE, cancelling, `COPY` where the driver has it. Fix in Marrow what differs.
+- done when: `scripts/compat.sh` runs them all and finds the same answers, apart from what's listed in `docs/compat.md` with the task that brings it.
+
+### S4-2d ORMs and frameworks
+- status: doing
+- deps: S4-2c
+- note: the user's wish (2026-12-27): Drizzle, Prisma, Kysely, Laravel, and what Go, Rust and C# programmers use. Someone offered to test Drizzle (issue 1); the user would rather we do it ourselves.
+- do: the same small app (users, posts, tags, comments) in Drizzle, Prisma, Kysely, Laravel's Eloquent, GORM, Diesel and Entity Framework Core, with Dapper beside it, made the way each one's own guide says: its migrations, inserts that return ids, related rows, paging, search, totals by group, upserts, transactions. A step that fails doesn't stop the others. `docs/compat.md` says which steps work in each, and for the others the SQL that was sent and the task that brings it.
+- then: put the tasks under "What comes first" in the order in which they let the most steps work.
+- done when: every step of every app gives the same as with stock. Until then this stays `doing` and is run again after each task that it waits for.
+
 ### S4-2b `PREPARE`, `DECLARE` and `DISCARD`
 - status: todo
 - deps: S4-2, S3-4d
@@ -477,7 +494,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), joins of up to 5 tables run within the memory budget with inputs that don't fit in it, and nobody starts over after a stop.
 
 ### S6-2 Grouping
-- status: todo
+- status: doing
 - deps: S6-1
 - do: `GROUP BY`, `HAVING`, `DISTINCT`, aggregates with `DISTINCT`, `FILTER` and `ORDER BY`, `ROLLUP`, `CUBE` and `GROUPING SETS`.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with more groups than fit in memory.
@@ -613,7 +630,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-14 System tables for ORMs and `\d`, `EXPLAIN`
 - status: todo
 - deps: S4-3c, S6-3, S6-9
-- do: What `psql`'s `\d` family, `pg_dump`, Prisma, SQLAlchemy, Django and Drizzle ask for. `EXPLAIN` shows our own plans.
+- do: What `psql`'s `\d` family, `pg_dump`, SQLAlchemy, Django and the apps of S4-2d ask for. `EXPLAIN` shows our own plans.
 - done when: each of those runs its own checks or migrations against Marrow.
 
 ### S6-14b `ltree`: paths in a tree
