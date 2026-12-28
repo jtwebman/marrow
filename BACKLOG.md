@@ -289,12 +289,19 @@ None right now.
 - do: count what expressions make against the memory limit before it's made. Today they aren't counted, so one query with 300 columns of `''::char(10485760)`, or of a 10 MB parameter joined with `||`, takes gigabytes and ends the whole server. Kept plans aren't counted either: 128 for each loop (`PLAN_SETS`), each with a text of up to 16 KB, its tree, and a plan that grows with the table's columns. Nor is what `catalog.Reader` holds while a statement runs, such as every table of a schema that's dropped. Also: a row of about 200 MB closes the connection without an error (40 MB is fine).
 - done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
 - note: a program asks for room before it makes anything of 512 bytes or more (`expr.Meter`, `run.Purse`), and too much fails that statement with `53200`. Rows that are handed on take their memory along. A new function needs a line in `calls.room`, a new type `heft`, `weight`, `text_room`, `width`, `longest_key` and `stored_room`, a new step `Step.weight`; whoever holds rows uses a `Purse` or `pay_rest`. Groups count theirs too. Not counted: values under 512 bytes in a row, answers of functions under 4 KB, 32 KB each for parsing and planning.
+- note: a random test with more seeds found that small pieces weren't added up for each client, so a few greedy ones could leave nothing for the others. Now they are (`pkg/store/tab.blood`). Whoever keeps memory for a client on another thread, or hands it from one client to another, must say so with `off_tab` and `on_tab`; `Host.owed` shows in tests what was forgotten.
 
 ### S4-1k Smaller errors
 - status: todo
 - deps: S6-3, S6-4, S6-8
 - do: every `?` keeps room on the stack for a whole `expr.Error`, about 150 bytes, and an unoptimised build keeps it for each branch, so deep expressions need far more stack than they should (`Folder.fold` and `Builder.emit` were split for that). Keep the detail, hint, context and what it's about in a list of none or one. Then look at the largest frames again: `objdump`, and the first subtraction from the stack pointer.
 - done when: an `Error` takes 80 bytes or less, the same nested queries need at most half as much stack, and all tests pass.
+
+### S4-1n Fair memory in the library
+- status: todo
+- deps: S4-1f
+- do: the server counts what each client has (`Store.begin_turn`), but connections of the library (`pkg/marrow`) don't, so there one connection can still take nearly everything in small pieces. Give each a tab as well. They can be used from any thread, so they need a place of their own instead of a loop's.
+- done when: a small query works beside greedy connections in one process, tested as in `pkg/store/tab_tests.blood`.
 
 ### S4-1l Memory limits without settings
 - status: todo
