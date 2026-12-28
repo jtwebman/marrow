@@ -77,7 +77,7 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **Passwords:** `CREATE USER .. SUPERUSER PASSWORD ..`, with SCRAM as in Postgres. Everyone who gets in may do everything for now: `GRANT` isn't there yet, and neither is TLS.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** primary keys in `ALTER TABLE`, a new column with a default, changing a column's type, `ALTER TYPE` and domains, views, `GRANT`, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** primary keys in `ALTER TABLE`, changing a column's type, `ALTER TYPE` and domains, views, `GRANT`, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 
