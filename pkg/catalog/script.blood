@@ -9,7 +9,7 @@ pub struct Script {
 }
 
 /// What such a session has, in a database that sorts text the same.
-priv fn Table.neutral(t: Table, now: i64) -> types.Env { types.Env { order: .Mdy, collation: t.usual.clone(), ..types.Env.new(now, types.Zone.utc()) } }
+priv fn Table.neutral(t: Table, now: i64) -> types.Env { types.Env { order: .Mdy, collation: t.usual.clone(), enums: t.enums.clone(), ..types.Env.new(now, types.Zone.utc()) } }
 
 /// Whether the constraint's name is one that nobody gave, and that it would get again.
 pub fn Table.is_made_name(t: Table, r: Rule) -> bool { r.kind is .NotNull && r.columns.len() == 1 && r.name == made_name(t.name, t.columns[r.columns[0]].name, "not_null") }
@@ -36,7 +36,7 @@ pub fn Table.script(t: Table, shared: std.BTreeSet<str>, sequences: std.BTreeMap
     for i in 0..t.columns.len() {
         let c = t.columns[i]
         if c.is_dropped { continue }
-        let line = "${sql.quoted(c.name)} ${c.of.full_name(c.typmod)}"
+        let line = "${sql.quoted(c.name)} ${t.neutral(0).full_name_of(c.of, c.typmod)}"
         if !c.collation.is_default() { line.push(collated(c.collation)) }
         if c.default is .Some(boxed) {
             let x = boxed.view()
@@ -126,10 +126,16 @@ priv fn Table.common_home(t: Table) -> Option<Written> fails { expr.Error } {
     for i in 0..t.columns.len() { if t.columns[i].default is .Some(x) { all.push((.Default(i), x.view().to_owned())) } }
     for i in 0..t.rules.len() { if t.rules[i].condition is .Some(x) && t.rules[i].valid { all.push((.Check(i), x.clone())) } }
     for (source, x) in all {
-        let meant = t.program(x, x.env(t.usual)?, source)?
+        let meant = t.program(x, t.env_of(x)?, source)?
         if meant.constant().is_none() && !t.means(x, t.neutral(x.now), source, meant) { return .Some(x.clone()) }
     }
     .None
+}
+
+pub fn script_of_enum(e: types.EnumType) -> str {
+    let labels: Vec<str> = []
+    for l in e.labels { labels.push(sql.quoted_text(l.name)) }
+    "create type ${sql.quoted(e.schema)}.${sql.quoted(e.name)} as enum (${std.text.join(labels, ", ")});\n"
 }
 
 /// What makes the table's indexes again, in the order they were made. Constraints have theirs without it.
@@ -221,28 +227,27 @@ priv struct Worded {
 priv fn Worded.suits(x: Worded, t: Table, home: Option<Written>) -> bool fails { expr.Error } {
     if x.is_value { return true }
     let .Some(h) = home else { return x.home.is_none() }
-    let env = h.env(t.usual)?
-    env.now = x.of.now
+    let env = types.Env { now: x.of.now, enums: t.enums.clone(), ..h.env(t.usual)? }
     t.means(x.of, env, x.source, x.meant)
 }
 
 /// The words as they are, if they mean the same in any session at any time. If not, the value they had, or the settings
 /// they need.
 priv fn Writing.expression(mut w: Writing, t: Table, x: Written, source: Source, what: str) -> Worded fails { expr.Error } {
-    let own = x.env(t.usual)?
+    let own = t.env_of(x)?
     let meant = t.program(x, own, source)?
-    let later = x.env(t.usual)?
+    let later = t.env_of(x)?
     // Far enough for another hour, day, month and year.
     later.now = x.now + 400 * 86_400_000_000 + 3_723_000_001
     let depends_on_time = !t.means(x, later, source, meant)
     let depends_on_session = !t.means(x, t.neutral(x.now), source, meant)
     if (depends_on_time || depends_on_session) && meant.constant() is .Some(v) && meant.of is .Some(of) {
-        let text: str = if v.is_null() { "null" } else { "${sql.quoted_text(v.to_text(t.neutral(x.now)))}::${of.full_name(meant.typmod)}" }
+        let text: str = if v.is_null() { "null" } else { "${sql.quoted_text(v.to_text(t.neutral(x.now)))}::${t.neutral(0).full_name_of(of, meant.typmod)}" }
         return Worded { text, home: .None, is_value: true, of: x.clone(), source, meant }
     }
     if depends_on_time { w.warnings.push("the $what of table \"${t.schema}\".\"${t.name}\" depends on when the table is made: ${x.text}") }
     let home: Option<Written> = if depends_on_session { .Some(x.clone()) } else { .None }
-    Worded { text: x.closed(w.names)?, home, is_value: false, of: x.clone(), source, meant }
+    Worded { text: x.closed(w.names, t.enums)?, home, is_value: false, of: x.clone(), source, meant }
 }
 
 priv fn Table.program(t: Table, x: Written, env: types.Env, source: Source) -> expr.Program fails { expr.Error } {
@@ -262,33 +267,43 @@ priv fn Table.means(t: Table, x: Written, env: types.Env, source: Source, meant:
     }
 }
 
-/// So that a comment at its end doesn't swallow what follows, and with the schemas of the sequences it names.
-priv fn Written.closed(x: Written, names: std.BTreeMap<u32, str>) -> str fails { expr.Error } {
-    let text = x.with_schemas(names)?
+/// So that a comment at its end doesn't swallow what follows, and with the schemas of the sequences and types it names.
+priv fn Written.closed(x: Written, names: std.BTreeMap<u32, str>, enums: [types.EnumType]) -> str fails { expr.Error } {
+    let text = x.with_schemas(names, enums)?
     if text.contains("--") { "$text\n" } else { text }
 }
 
-priv fn Written.with_schemas(x: Written, names: std.BTreeMap<u32, str>) -> str fails { expr.Error } {
-    if x.sequences.is_empty() { return x.text.clone() }
+priv fn Written.with_schemas(x: Written, names: std.BTreeMap<u32, str>, enums: [types.EnumType]) -> str fails { expr.Error } {
+    if x.sequences.is_empty() && x.types.is_empty() { return x.text.clone() }
     let query = "$SELECT${x.text}"
     let ast = x.parse()?
     let known = x.named_sequences(ast)?
-    let wanted = std.BTreeMap.new<u32, str>()
+    // By where they start, and how many words they take the place of.
+    let wanted = std.BTreeMap.new<u32, (str, u32)>()
     for (name, at) in ast.places_of_sequences() {
         for (other, id) in known {
             if other != name { continue }
             let .Some(whole) = names.get_cloned(id) else { fail damaged("sequence $id is missing") }
-            wanted.insert(at, sql.quoted_text(whole))
+            wanted.insert(at, (sql.quoted_text(whole), 1))
         }
+    }
+    let kinds = x.names_in(ast, types.Env.new(0, types.Zone.utc()))?
+    for (schema, name, at, parts) in ast.places_of_types() {
+        let .Some(.Is(of)) = kinds.meaning_of(schema, name) else { continue }
+        let .Some(own) = enum_in(of) else { continue }
+        let whole: Option<str> = .None
+        for e in enums { if e.id == own { whole = .Some("${sql.quoted(e.schema)}.${sql.quoted(if of is .Array(_) { "_${e.name}" } else { e.name })}") } }
+        wanted.insert(at, (whole ?? fail damaged("type $own is missing"), 2 * parts - 1))
     }
     let (out, done): (str, u64) = ("", 0)
     let lexer = sql.Lexer.new(query) catch { sql.Error { message, .. } => fail damaged("an expression can't be read: $message") }
     loop {
         let t = lexer.read()
         if t.tok is .Eof { break }
-        if wanted.get_cloned(t.from) is .Some(name) {
+        if wanted.get_cloned(t.from) is .Some((name, words)) {
             out.push(query[done..t.from.to_u64()])
             out.push(name)
+            for _ in 1..words { t = lexer.read() }
             done = t.to.to_u64()
         }
     }

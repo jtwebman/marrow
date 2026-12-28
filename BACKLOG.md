@@ -683,8 +683,9 @@ Before step 5, because everything should work before we test connections and spe
 - done when: the scripts of `KIND=locks` have both, and agree with stock.
 
 ### S2-10d `LOCK TABLE`
-- status: todo
-- deps: S2-10b
+- status: done
+- note: `LOCK TABLE` works in its eight modes with `NOWAIT` ("`LOCK TABLE`" in `docs/queries.md`). `Hold` in `pkg/store/locks.blood` has all eight, against a model, and holding rows takes only `ROW SHARE`. `CREATE INDEX` and `ALTER TABLE` could take the weaker modes that Postgres gives them: they still take the table for themselves. `KIND=locks` compares every pair of modes with stock.
+- deps: S2-10
 - do: `LOCK TABLE` in its eight modes with `NOWAIT`. We have two ways to hold a table, so decide which modes share one, and say in the docs who waits longer than in Postgres. **L** in `docs/compat.md` says who may need it: check those first, since that mark also stood for row locks.
 - done when: schedules of three sessions agree with stock, but for what the docs say.
 
@@ -751,7 +752,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: text and binary values match stock in both directions, and each parser has a fuzz test.
 
 ### S6-10c Enums and domains
-- status: todo
+- status: doing
+- landed: enums ([how they work](docs/types.md)): `CREATE TYPE .. AS ENUM` and `DROP TYPE`, columns, arrays, defaults, checks, keys, indexes, parameters, `COPY`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type`, `pg_enum` and dumps. Compared with stock by `KIND=enums scripts/sql-diff.sh` and `scripts/dump-diff.sh`.
+- left, in this order: `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`) with renamed labels in dumps, `DROP TYPE` and `DROP SCHEMA .. CASCADE` while something outside uses the type, an enum in the drivers' programs, domains.
+- the next one must know: a value holds the place of its label, and whatever turns it into text needs `types.Env.enums`. `Reader.enum_with` gives an enum's name and labels, `Reader.types_in` a schema's types, `Survey.enums` all of them (for `marrow_schema()`). An expression in the catalog keeps the numbers of the types that it names (`Written.types`) and when it was written (`as_of`): use `Table.env_of(w)`, never `Written.env` alone. Whoever adds a `Written` to a table must put it into `Table.expressions`. Key kinds 10 and 11 are the types'.
 - deps: S6-10
 - do: `CREATE TYPE .. AS ENUM`, adding and renaming values, `CREATE DOMAIN` with its checks, and dropping both. Most ORMs make enums. They're the first types that a user makes, so they need a table of types in the catalog, with numbers that clients can look up in `pg_type` and `pg_enum`.
 - done when: random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), and the drivers' programs use an enum.
