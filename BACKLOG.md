@@ -571,8 +571,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: walking such a graph with 64 MB gives what a walk in a program does, and random ones give the same as stock.
 
 ### S6-3d Queries in statements that change rows
-- status: doing
-- landed 2026-12-28, part 1: queries anywhere in `UPDATE`, `DELETE`, `ON CONFLICT DO UPDATE` and `RETURNING`, and `SET (a, b) = (SELECT ..)`. Such a statement has a step of its own, and its queries hide what it did in it (`Sight.before`). `scripts/change_scripts.py` makes the random ones. Part 2, the same day: `WITH` in front of `UPDATE` and `DELETE`. Left: statements that change rows inside `WITH`.
+- status: done
+- landed 2026-12-28, part 1: queries anywhere in `UPDATE`, `DELETE`, `ON CONFLICT DO UPDATE` and `RETURNING`, and `SET (a, b) = (SELECT ..)`. Such a statement has a step of its own, and its queries hide what it did in it (`Sight.before`). `scripts/change_scripts.py` makes the random ones. Part 2, the same day: `WITH` in front of `UPDATE` and `DELETE`. Part 3, the same day: statements inside `WITH` that change rows, also several, and parts that nobody reads. They run on the shelves of `WITH`, each to its end (`pkg/run/parts.blood`), and `Store.last_change` tells whether another part had a row first. How it works: `docs/queries.md`, "Changing rows".
 - deps: S6-3c
 - do: Subqueries in `UPDATE`, `DELETE` and `RETURNING`, `WITH` in front of `UPDATE` and `DELETE`, and `WITH x AS (DELETE .. RETURNING ..)`. All parts of a statement see the rows as they were before it, so the storage must tell a statement's own changes apart.
 - done when: random ones give the same rows as stock, with several clients at once and after a conflict too.
@@ -580,7 +580,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3e Fast subqueries
 - status: todo
 - deps: S6-3
-- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. Then `(a, b) IN (..)` and aggregates of the query around.
+- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`, also into those that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). `Tree.merge` (`pkg/expr/merge.blood`) makes one query of two, so far only for `FOR UPDATE`. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. Then `(a, b) IN (..)` and aggregates of the query around.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
@@ -676,11 +676,18 @@ Before step 5, because everything should work before we test connections and spe
 - do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), kept in memory with a limit as the advisory locks are. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
-### S2-10c Where `FOR UPDATE` can't reach yet
-- status: todo
+### S2-10c `FOR UPDATE` that reaches into queries in `FROM`
+- status: done
 - deps: S2-10
-- do: `FOR UPDATE` that reaches into a query in `FROM` that reads tables (Postgres passes it on, also through views, so it's needed once views are there), and on system tables. Both are `0A000`.
-- done when: the scripts of `KIND=locks` have both, and agree with stock.
+- note: the clause is passed on to the query in `FROM` (`pass_on`, `pkg/expr/locking.blood`), and a plain one is merged into the one around it, so that only rows that come out are locked (`Tree.merge`, `pkg/expr/merge.blood`; how: "It reaches into queries in `FROM`" in `docs/queries.md`). Views get this for free once they're a query in `FROM`. `KIND=locks` wraps the queries of the kinds `ask` and `joins` too. Merging more than those that lock rows belongs to S6-3e.
+- done when: the scripts of `KIND=locks` have it, and agree with stock.
+
+### S2-10e `FOR UPDATE` on system tables
+- status: todo
+- deps: S2-10c
+- note: `0A000` today. We know of no app or tool that does it, and in Postgres only a superuser may.
+- do: hold rows that are made up while they're read, which have no tree and no key that `Store.hold_row` could use.
+- done when: the scripts of `KIND=locks` have it, and agree with stock.
 
 ### S2-10d `LOCK TABLE`
 - status: done
@@ -698,9 +705,9 @@ Before step 5, because everything should work before we test connections and spe
 - done when: they do what stock's do, in the order the rows come, also when the statement fails or is undone.
 
 ### S2-10b Tables: lining up without a deadlock
-- status: todo
+- status: done
 - deps: S6-8e
-- do: a statement that lines up behind a `DROP`, `CREATE INDEX` or `TRUNCATE` that waits can be in a circle only because of the line, and one of them gets `40P01`. Postgres lets it go first. `Waits` does that for advisory locks (`is_stuck_in_line`); let `Locks` use it too.
+- note: `Waits` sees who holds a table and who's in the line for it as it is at the moment (`Lacks.Table`, `pkg/store/waits.blood`), as for advisory locks. Someone who waits only for their turn, and because of that in a circle, goes out of turn (`Store.lock`). It also finds a deadlock at once with any of several holders.
 - done when: schedules of three sessions that change a table and its rows give no deadlock that stock doesn't.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
@@ -786,11 +793,24 @@ Before step 5, because everything should work before we test connections and spe
 - do: Real serializable transactions. Refused until then.
 - done when: the known anomalies and random histories on several threads are checked for an order that explains them.
 
-### S6-13 Roles, passwords and TLS
-- status: todo
+### S6-13 Users and passwords
+- status: doing
 - deps: S4-3c
-- do: `CREATE ROLE`, `GRANT`, SCRAM login and TLS, so that the server may listen beyond this computer. Blood's crypto and TLS aren't audited: look at the choices first, and write down the decision.
-- done when: `psql` and drivers log in with a password, and nobody reads or changes what they may not.
+- do: `CREATE`, `ALTER` and `DROP ROLE`, SCRAM login and `marrow serve --listen`, so that the server may listen beyond this computer. The decisions are in `plan.md`.
+- done when: `psql` and drivers log in with a password, nobody gets in without a right one or learns which names there are, and a crash never leaves half of a change.
+- note: `pkg/scram`, `pkg/catalog/roles.blood`, `pkg/front/password.blood`, `docs/server.md`. `scripts/login-check.sh` uses real clients. `\du` needs the view `pg_roles`, which waits for S4-3c. `CONNECTION LIMIT` is kept but not followed.
+
+### S6-13d Owners, `GRANT` and `REVOKE`
+- status: todo
+- deps: S6-13
+- do: owners of tables, schemas and sequences (`OWNER TO`, `ALTER DEFAULT PRIVILEGES`), `GRANT` and `REVOKE` of rights and of roles, `SET ROLE`, roles in roles, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and users that aren't superusers. `has_table_privilege` and its like answer for real. Rights are checked when a statement is planned, and kept plans are checked again when rights change.
+- done when: with random users, rights and statements, each gets what stock gives them, `42501` at the same places, and nobody reads or changes what they may not, also through `COPY`, `RETURNING`, error messages, kept plans and foreign keys.
+
+### S6-13e TLS
+- status: todo
+- deps: S6-13
+- do: look at the choices first and write down the decision: Blood's own TLS, which isn't audited, a proxy in front that we document, or a library that is audited, for which Marrow would need FFI. Then certificates, `sslmode=require` and `verify-full`, and channel binding (`SCRAM-SHA-256-PLUS`).
+- done when: `psql`, psycopg and node-postgres connect with `sslmode=verify-full`, or `docs/server.md` shows a tested way with a proxy.
 
 ### S6-13b Who sees which rows and columns
 - status: todo
@@ -895,7 +915,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: each rule has tests for what it finds and what it must leave alone, `--fix` never changes an answer in random tests, and it exits 1 only for what's surely wrong unless asked to be strict.
 
 ### S6-20b `marrow schema`, for people and for AI
-- status: todo
+- status: doing (all works, tested on Windows; it waits for the full set)
+- landed: `marrow_schema()`, `marrow_find()` and their `_json` forms in `pkg/catalog/outline.blood` do the work, a few tables at a time, and the command only asks them, so a file, a server and any driver get the same. `scripts/schema-same.sh` checks that. New kinds of things (views, enums, domains) must be added to `Outline`, `Subject` and the JSON. `marrow guide` will be named in the first line once it's there (S6-20).
 - deps: S0-E
 - note: the user's wish (2026-12-27): an AI that writes code for a database should learn its tables with one command, not with a series of queries. It reads our own catalog, so it needn't wait for the system tables. `S6-20` builds on it.
 - do: `marrow schema FILE` lists every table in a few words each: columns, types, keys, what's unique, checks, defaults and what refers to what. `marrow schema FILE users posts` says all about those, and `--find email` finds tables and columns by a part of their name. Short text by default, since an AI pays for each word, and `--json` for programs. It never shows rows unless asked with `--sample N`, because they may be private. It changes nothing in the file.

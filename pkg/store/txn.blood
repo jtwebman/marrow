@@ -18,7 +18,7 @@ pub struct Txn {
     priv blocks: Vec<u64>
     priv locks: Vec<u32>
     /// The lock it waits to have for itself.
-    priv wants: Option<u32>
+    priv sought: Option<Sought>
     /// The session it belongs to, if others may wait for that: `Store.advise`.
     pub session: u64
     priv asked: Option<Asked>
@@ -36,7 +36,7 @@ pub struct Txn {
 /// Whether it holds a table, or anything else that `Store.lock` gives.
 pub fn Txn.holds_any(t: Txn) -> bool { !t.locks.is_empty() }
 
-pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, step: 0, waits: false, cleans: false, drops_trees: false, changes_tables: false, blocks: [], locks: [], wants: .None, session: 0, asked: .None, advice: [], held: [], keeps: [], whole: [], wish: .None } }
+pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, step: 0, waits: false, cleans: false, drops_trees: false, changes_tables: false, blocks: [], locks: [], sought: .None, session: 0, asked: .None, advice: [], held: [], keeps: [], whole: [], wish: .None } }
 
 /// Lets whoever asks for this tell its own changes from those that the transaction made before: a row that it changed
 /// says `step` from now on. The first step is free, and later ones cost each row four bytes. False if there were too many.
@@ -564,8 +564,11 @@ pub fn Store.lock(s: Store, mut t: Txn, id: u32, how: Hold) -> bool fails { Stop
     let need: Need = if how is .Alone { .Urgent } else { .Ordinary }
     s.begin(mut t, need)?
     if !s.has_room_for_lock(need) && !t.locks.contains(id) { fail .OverBudget }
-    if t.wants != .Some(id) { s.stop_waiting(mut t) }
-    let new = match s.locks.take(id, t.id, how, s.wal.log.flushed()) {
+    let sought = Sought { id, how }
+    if t.sought != .Some(sought) { s.stop_waiting(mut t) }
+    let got = s.locks.take(id, t.id, how, true, s.wal.log.flushed())
+    if got is .Held { .. } && s.is_stuck_in_line(t.id, .Table { sought }, t.session_name()) { got = s.locks.take(id, t.id, how, false, s.wal.log.flushed()) }
+    let new = match got {
         .Took => {
             t.locks.push(id)
             true
@@ -574,11 +577,10 @@ pub fn Store.lock(s: Store, mut t: Txn, id: u32, how: Hold) -> bool fails { Stop
         .HadIt => false
         .Unflushed => fail .Unflushed
         .Held { by } => {
-            if how.has_line() { t.wants = .Some(id) }
+            t.sought = .Some(sought)
             fail .Wait { txn: by }
         }
     }
-    t.wants = .None
     s.stop_waiting(mut t)
     new
 }
@@ -593,16 +595,24 @@ pub fn Store.held_as(s: Store, t: Txn, id: u32) -> HeldAs { HeldAs { modes: s.lo
 pub fn Store.hold_less(s: Store, mut t: Txn, id: u32, was: HeldAs) {
     if was.modes == 0 { t.locks.retain { x => x != id } }
     s.locks.give_back(id, t.id, was.modes)
-    s.waits.look_again(t.id)
 }
 
 /// Notes that `t` waits for `holder`, which a step stopped for, or fails if that would be a deadlock. Do the step again
 /// once `may_go` says so. Whoever waits for one of those that it returns may go at once.
 pub fn Store.wait_for(s: Store, mut t: Txn, holder: u64) -> Vec<u64> fails { Stop } {
-    let how = s.waits.add(s.advisory, s.keeps, t.id, holder, t.asked, t.wish, if t.session != 0 { name_of_session(t.session) } else { 0 })
+    let how = s.add_wait(t.id, holder, t.lacks(), t.session_name())
     let .Waits { free } = how else { fail .Deadlock }
     t.waits = true
     free
+}
+
+/// The name by which others may wait for its session, or 0.
+fn Txn.session_name(t: Txn) -> u64 { if t.session != 0 { name_of_session(t.session) } else { 0 } }
+
+priv fn Txn.lacks(t: Txn) -> Lacks {
+    if t.asked is .Some(asked) { return .Advice { asked } }
+    if t.sought is .Some(sought) { return .Table { sought } }
+    if t.wish is .Some(wish) { .Row { wish } } else { .End }
 }
 
 /// Whether there's a point in trying again what `t` waits to do.
@@ -610,6 +620,7 @@ pub fn Store.may_go(s: Store, t: Txn) -> bool {
     if !t.waits { return true }
     let .Some(holder) = s.waits.look(t.id) else { return true }
     if t.asked is .Some(x) { return s.advisory.in_the_way(x, t.id) != .Some(holder) }
+    if t.sought is .Some(x) { return !s.locks.all_in_the_way(x, t.id, true).contains(holder) }
     if !(s.stands(holder) is .Open) { return true }
     // It may have gone back to before it held the row.
     t.wish is .Some(x) && !s.keeps.in_the_way(x, t.id).contains(holder)
@@ -622,13 +633,12 @@ pub fn Store.stop_waiting(s: Store, mut t: Txn) {
     t.wish = .None
     if t.waits {
         s.waits.remove(t.id)
-        if t.session != 0 { s.waits.remove(name_of_session(t.session)) }
+        if t.session != 0 { s.waits.remove(t.session_name()) }
         t.waits = false
     }
-    if t.wants is .Some(id) {
-        s.locks.stop_wanting(id, t.id)
-        t.wants = .None
-        s.waits.look_again(t.id)
+    if t.sought is .Some(x) {
+        s.locks.stop_wanting(x.id, t.id)
+        t.sought = .None
     }
     if t.asked is .Some(x) {
         s.advisory.stop_wanting(x.of, t.id)

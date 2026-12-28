@@ -431,7 +431,7 @@ def withs(n):
         if x["search_clause"] or x["cycle_clause"]:
             raise Unknown("search")
         kept = ["", ":materialized", ":not-materialized"][int(x["ctematerialized"])]
-        shown.append(group(word(x["ctename"]) + at(x), *[word(c) for c in x["aliascolnames"] or []], kept, select(x["ctequery"])))
+        shown.append(group(word(x["ctename"]) + at(x), *[word(c) for c in x["aliascolnames"] or []], kept, statement(x["ctequery"])))
     return (":with-recursive (" if clause["recursive"] == "true" else ":with (") + " ".join(shown) + ")"
 
 
@@ -508,6 +508,16 @@ def sequence_options(items):
         elif isinstance(arg, list):
             arg = names(arg)
         out.append(group(name, arg) + at(d))
+    return out
+
+
+def role_options(items):
+    out = []
+    for d in items or []:
+        name, arg = d["defname"], d["arg"]
+        if name in ("addroleto", "rolemembers", "adminmembers"):
+            raise Unknown(name)
+        out.append(group(name, "" if name == "sysid" or arg is None else quote(arg) if isinstance(arg, Quoted) else arg) + at(d))
     return out
 
 
@@ -734,6 +744,14 @@ def statement(n):
     if kind == "CREATESCHEMASTMT" and not n["schemaElts"]:
         owner = ":owner " + role(n["authrole"]) if n["authrole"] else ""
         return group("create-schema", word(n["schemaname"]) if n["schemaname"] is not None else "", owner, flag(n["if_not_exists"], "if-not-exists"))
+    if kind == "CREATEROLESTMT":
+        return group("create-" + ["role", "user", "group"][int(n["stmt_type"])], word(n["role"]), *role_options(n["options"]))
+    if kind == "ALTERROLESTMT":
+        return group("alter-role", role(n["role"]), *role_options(n["options"]))
+    if kind == "DROPROLESTMT":
+        return group("drop-role", *[role(r) for r in n["roles"]], flag(n["missing_ok"], "if-exists"))
+    if kind == "RENAMESTMT" and n["renameType"] == "34":
+        return group("rename-role", word(n["subname"]), word(n["newname"]))
     if kind == "CREATESEQSTMT":
         if n["ownerId"] != "0" or n["for_identity"] != "false":
             raise Unknown("sequence")

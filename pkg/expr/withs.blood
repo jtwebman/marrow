@@ -2,6 +2,9 @@
 ///
 /// Each is checked where its clause is, before anything else there. One that's read just once, right in the FROM of the query
 /// that has it, is no different from a query written there. The rows of any other are put on a shelf that all its readers share.
+///
+/// A statement there that changes rows is checked by whoever knows about those, between `begin_change` and `end_change`. It
+/// always gets a shelf, since it runs even if nobody reads what it returns.
 namespace expr
 
 /// What's known of a query in a WITH.
@@ -15,7 +18,12 @@ priv struct Shelf {
     /// As those of `Targets`.
     origins: Vec<(u32, u32)>
     readers: Vec<ShelfReader>
+    /// It's a statement that changes rows, and whether that one returns any.
+    changes: bool
+    gives_rows: bool
 }
+
+priv fn Shelf.new(with: sql.Id<sql.With>, is_round: bool, depth: u64) -> Shelf { Shelf { with, is_round, depth, columns: [], origins: [], readers: [], changes: false, gives_rows: true } }
 
 /// `inside` is the query of a WITH that it's a part of.
 @derive(Copy)
@@ -42,7 +50,18 @@ pub struct Shelved { pub number: u32, pub at: u32 }
 
 priv fn Binder.with_name(b: Binder, id: sql.Id<sql.With>) -> str { b.ast.text(b.ast.with(id).name).to_owned() }
 
+/// Checks the queries of a WITH that isn't in front of the whole statement.
 pub fn Binder.check_withs(mut b: Binder, with: sql.List<sql.With>) fails { Error } {
+    let all = b.withs_in_order(with)?
+    for id in all {
+        let w = b.ast.with(id)
+        if w.query is .Change { .. } { fail b.error("0A000", "WITH clause containing a data-modifying statement must be at the top level", w.at) }
+    }
+    for id in all { if b.ast.with(id).query is .Select { select } { b.check_with(id, select)? } }
+}
+
+/// The queries of a clause, each after those it reads.
+pub fn Binder.withs_in_order(b: Binder, with: sql.List<sql.With>) -> Vec<sql.Id<sql.With>> fails { Error } {
     let names: std.BTreeMap<str, bool> = std.BTreeMap.new()
     for i in 0..with.len {
         let w = b.ast.with(b.ast.item(with, i))
@@ -50,10 +69,9 @@ pub fn Binder.check_withs(mut b: Binder, with: sql.List<sql.With>) fails { Error
         if names.contains(name) { fail b.error("42712", "WITH query name \"$name\" specified more than once", w.at) }
         names.insert(name, true)
     }
-    for id in b.in_order(with)? { b.check_with(id)? }
+    b.in_order(with)?
 }
 
-/// The queries of a clause, each after those it reads.
 priv fn Binder.in_order(b: Binder, with: sql.List<sql.With>) -> Vec<sql.Id<sql.With>> fails { Error } {
     let left: Vec<sql.Id<sql.With>> = []
     for i in 0..with.len { left.push(b.ast.item(with, i)) }
@@ -85,14 +103,43 @@ priv fn Binder.others_read(b: Binder, id: sql.Id<sql.With>, all: [sql.Id<sql.Wit
     out
 }
 
-priv fn Binder.check_with(mut b: Binder, id: sql.Id<sql.With>) fails { Error } {
-    let w = b.ast.with(id)
+priv fn Binder.reads_itself(b: Binder, id: sql.Id<sql.With>) -> bool {
+    for x in b.ast.withs_read(id) { if x.at == id.at { return true } }
+    false
+}
+
+/// Checks a query of a WITH, `select`.
+pub fn Binder.check_with(mut b: Binder, id: sql.Id<sql.With>, select: sql.Id<sql.Select>) fails { Error } {
+    let number = b.start_shelf(id)
+    let at = if b.reads_itself(id) { b.recursive_query(id, select)? } else { b.inner_query(select, true, true)? }
+    b.end_shelf(id, number, at)?
+}
+
+/// Starts on a statement in a WITH that changes rows, which has a level of its own. Then check it, and call `end_change`.
+pub fn Binder.begin_change(mut b: Binder, id: sql.Id<sql.With>) -> u64 fails { Error } {
+    if b.reads_itself(id) { fail b.error("42P19", "recursive query \"${b.with_name(id)}\" must not contain data-modifying statements", b.ast.with(id).at) }
+    let number = b.start_shelf(id)
+    b.shelves[number].changes = true
+    b.enter()
+    number
+}
+
+/// Ends what `begin_change` began, with what the statement returns, if it does. Answers with its shelf.
+pub fn Binder.end_change(mut b: Binder, id: sql.Id<sql.With>, number: u64, returned: Option<Targets>) -> Shelved fails { Error } {
+    b.shelves[number].gives_rows = returned.is_some()
+    let at = b.leave_with(Checked.new(if returned is .Some(t) { t.clone() } else { Targets.new() }))?
+    b.end_shelf(id, number, at)?
+    Shelved { number: number.to_u32(), at: at.to_u32() }
+}
+
+priv fn Binder.start_shelf(mut b: Binder, id: sql.Id<sql.With>) -> u64 {
     let number = b.shelves.len()
-    b.shelves.push(Shelf { with: id, is_round: false, depth: b.outside.len(), columns: [], origins: [], readers: [] })
+    b.shelves.push(Shelf.new(id, false, b.outside.len()))
     b.defining.push(number.to_u32())
-    let reads_itself = false
-    for x in b.ast.withs_read(id) { reads_itself = reads_itself || x.at == id.at }
-    let at = if reads_itself { b.recursive_query(id)? } else { b.inner_query(w.select, true, true)? }
+    number
+}
+
+priv fn Binder.end_shelf(mut b: Binder, id: sql.Id<sql.With>, number: u64, at: u64) fails { Error } {
     let _ = try b.defining.pop()
     b.shelves[number].columns = b.columns_named(id, b.now.inner[at].columns)?
     b.shelves[number].origins = b.now.inner[at].query.targets.origins.clone()
@@ -112,16 +159,16 @@ priv fn Binder.columns_named(b: Binder, id: sql.Id<sql.With>, columns: [Column])
 
 // ---- queries that read themselves ----
 
-priv fn Binder.recursive_query(mut b: Binder, id: sql.Id<sql.With>) -> u64 fails { Error } {
+priv fn Binder.recursive_query(mut b: Binder, id: sql.Id<sql.With>, select: sql.Id<sql.Select>) -> u64 fails { Error } {
     let w = b.ast.with(id)
-    let s = b.ast.select(w.select)
+    let s = b.ast.select(select)
     if !(s.body is .SetOp { op: .Union, .. }) { fail b.error("42P19", "recursive query \"${b.with_name(id)}\" does not have the form non-recursive-term UNION [ALL] recursive-term", w.at) }
     let first: Option<sql.Id<sql.Expr>> = if s.order_by.len > 0 { .Some(b.ast.sort(b.ast.item(s.order_by, 0)).expr) } else { .None }
     for (what, at) in [("ORDER BY", first), ("OFFSET", s.offset), ("LIMIT", s.limit)] { if at is .Some(id) { fail b.error("0A000", "$what in a recursive query is not implemented", b.ast.start(id)) } }
     let round = b.shelves.len().to_u32()
-    b.shelves.push(Shelf { with: id, is_round: true, depth: b.outside.len(), columns: [], origins: [], readers: [] })
-    b.building.push(Building { with: id, select: w.select, round, forbidden: .None, is_read: false })
-    let at = b.inner_query(w.select, true, true)?
+    b.shelves.push(Shelf.new(id, true, b.outside.len()))
+    b.building.push(Building { with: id, select, round, forbidden: .None, is_read: false })
+    let at = b.inner_query(select, true, true)?
     let _ = try b.building.pop()
     at
 }
@@ -196,6 +243,7 @@ fn Binder.table_with(mut b: Binder, id: sql.Id<sql.With>, from: sql.Id<sql.From>
         b.now.reads_round = true
         number = b.building[i].round
     }
+    if !b.shelves[number].gives_rows { fail b.error("0A000", "WITH query \"$name\" does not have a RETURNING clause", at) }
     b.shelves[number].readers.push(ShelfReader { inside: b.defined_now(), depth: b.outside.len() })
     Table { schema: "", name, columns: b.shelves[number].columns.clone(), origin: .Shelf { number } }
 }
@@ -229,7 +277,8 @@ fn Binder.take_shelves(mut b: Binder, mut origins: Vec<Origin>) -> Vec<Shelved> 
     if own.is_empty() { return out }
     let around = b.defined_now()
     // Whoever reads a shelf from inside another one is part of a later one.
-    let is_wanted: Vec<bool> = Vec.filled(b.shelves.len(), false)
+    let is_wanted: Vec<bool> = []
+    for x in b.shelves { is_wanted.push(x.changes) }
     let k = b.shelves.len()
     while k > own[0].number.to_u64() {
         k -= 1
@@ -238,7 +287,7 @@ fn Binder.take_shelves(mut b: Binder, mut origins: Vec<Origin>) -> Vec<Shelved> 
     for x in own {
         if !is_wanted[x.number] { continue }
         let s = b.shelves[x.number]
-        if s.readers.len() == 1 && s.readers[0].depth == s.depth && !(b.ast.with(s.with).kept is .Yes) && !b.now.inner[x.at].tree.locks_rows {
+        if !s.changes && s.readers.len() == 1 && s.readers[0].depth == s.depth && !(b.ast.with(s.with).kept is .Yes) && !b.now.inner[x.at].tree.locks_rows {
             for i in 0..origins.len() { if origins[i] == (.Shelf { number: x.number }) { origins[i] = .Query { at: x.at } } }
         } else { out.push(x) }
     }

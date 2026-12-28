@@ -1,0 +1,245 @@
+/// Merging a query in a FROM into the one around it. As in Postgres, a lock on its rows then only takes those that the
+/// whole query gives, and not all that the inner one has.
+namespace expr
+
+/// Whether each of its rows is one of what it reads, and it does nothing else with them.
+fn Checked.is_plain(q: Checked) -> bool {
+    q.lists.is_none() && q.set.is_none() && q.rows.is_none() && q.sets.is_empty() && q.groups.is_none() && q.having.is_none() && !q.is_total && q.sort.is_empty() && q.shared == 0 && q.limit.is_none() && q.offset.is_none()
+}
+
+/// Whether it can be part of the query around it, which hasn't been asked to leave it alone.
+fn Inner.is_simple(x: Inner, s: sql.Select) -> bool {
+    if s.locks.len > 0 || s.with.len > 0 || !x.query.is_plain() { return false }
+    // An output that counts would be worked out for every use.
+    for v in x.query.targets.values { if x.tree.value_inquires(v.node) { return false } }
+    true
+}
+
+/// More nodes than that aren't copied for one query: an output that's used twice in each of many queries, one in the
+/// other, would double every time.
+priv const MOST_COPIED: u64 = 4000
+
+/// Whether the query that makes this table can be merged into the one that reads it.
+pub fn Tree.can_merge(t: Tree, table: u32) -> bool {
+    let .Query { at } = t.origins[table] else { return false }
+    let x = t.inner[at]
+    if !(x.query.froms is .Some(f) && f.may_merge) { return false }
+    let (inside, around) = (sizes_of(x.tree.all), sizes_of(t.all))
+    let copied: u64 = 0
+    for n in t.all.nodes { if n.kind is .Column { place, .. } && place.table == table { copied = copied.saturating_add(inside[x.query.targets.values[place.column].node].nodes) } }
+    // Whoever walks an expression calls itself for every level, and no statement may have more of them.
+    copied <= MOST_COPIED && deepest(inside) + deepest(around) <= sql.MAX_DEPTH
+}
+
+/// How many levels an expression has, and how many nodes.
+@derive(Copy)
+priv struct Size { levels: u32, nodes: u64 }
+
+priv fn sizes_of(t: Nodes) -> Vec<Size> {
+    let known: Vec<Size> = Vec.filled(t.nodes.len(), Size { levels: 0, nodes: 0 })
+    for i in 0..t.nodes.len() { let _ = size_of_node(t, i.to_u32(), mut known) }
+    known
+}
+
+priv fn size_of_node(t: Nodes, id: u32, mut known: Vec<Size>) -> Size {
+    if known[id].levels > 0 { return known[id] }
+    let all = arguments(t, t.nodes[id].kind)
+    if t.nodes[id].kind is .Let { value, .. } { all.push(value) }
+    let out = Size { levels: 0, nodes: 1 }
+    for a in all {
+        let x = size_of_node(t, a, mut known)
+        out.levels = std.num.max(out.levels, x.levels)
+        out.nodes = out.nodes.saturating_add(x.nodes)
+    }
+    out.levels += 1
+    known[id] = out
+    out
+}
+
+priv fn deepest(all: [Size]) -> u32 {
+    let most: u32 = 0
+    for x in all { most = std.num.max(most, x.levels) }
+    most
+}
+
+/// Where the parts of the other tree go.
+priv struct Move {
+    from: Inner
+    /// The places of its queries, tables and orders.
+    inner: u32
+    tables: u32
+    orders: u32
+    /// What it was given, as nodes of the tree around it.
+    given: Vec<u32>
+    /// What each slot became, the last one last. Every copy has slots of its own, or two in one expression would share them.
+    slots: Vec<(Slotted, u32)>
+}
+
+/// A slot of the other tree, or of the one around it.
+@derive(Copy, Eq)
+priv struct Slotted { slot: u32, is_own: bool }
+
+/// Merges the query that makes `table` into `c`, the query of this tree. No outer join may leave out its rows.
+pub fn Tree.merge(mut t: Tree, table: u32, mut c: Checked) fails { Error } {
+    let (.Query { at }, .Some(around)) = (t.origins[table], c.froms.clone()) else { return }
+    let .Some(own) = t.inner[at].query.froms.clone() else { return }
+    t.spend(t.inner[at].tree.all.nodes.len() * std.mem.size_of<Node>())?
+    let given: Vec<u32> = []
+    for x in t.inner[at].tree.outers { given.push(x.arg) }
+    let nobody = Inner { query: Checked.new(Targets.new()), tree: Tree.of(new_nodes(t.all.collations[0])), columns: [] }
+    let m = Move { from: std.mem.replace(mut t.inner[at], nobody), inner: t.inner.len().to_u32(), tables: t.origins.len().to_u32(), orders: t.orders.made.len().to_u32(), given, slots: [] }
+    t.note_who_depends(table, m.tables)
+    for o in m.from.tree.orders.made { t.orders.made.push(o.clone()) }
+    for n in m.from.tree.not_null { t.not_null.push(n.clone()) }
+    for o in m.from.tree.origins { t.origins.push(if o is .Query { at: i } { .Query { at: m.inner + i } } else { o }) }
+    for x in move std.mem.take(mut m.from.tree.inner) {
+        for k in 0..x.tree.outers.len() {
+            x.tree.outers[k].arg = t.carry(mut m, x.tree.outers[k].arg, false)?
+            if x.tree.outers[k].beside is .Some(b) { x.tree.outers[k].beside = .Some(m.tables + b) }
+        }
+        t.inner.push(x)
+    }
+    if m.from.query.filter is .Some(f) {
+        let more = t.carry_bound(mut m, f)?
+        c.filter = .Some(if c.filter is .Some(old) { t.both(old, more) } else { more })
+    }
+    c.froms = .Some(t.merge_froms(mut m, around, own, table)?)
+    for i in 0..t.all.nodes.len() {
+        let .Column { place, .. } = t.all.nodes[i].kind else { continue }
+        if place.table != table { continue }
+        let _ = t.carry(mut m, m.from.query.targets.values[place.column].node, false)?
+        // Its last node takes the column's place. If it stayed, the next merge would do its work twice.
+        if (try t.all.nodes.pop()) is .Ok(made) {
+            t.all.nodes[i].kind = made.kind
+            t.all.nodes[i].order = made.order
+        }
+    }
+}
+
+/// What reads a column of `table` may read no column afterwards. It still has to wait for the tables that replace it.
+priv fn Tree.note_who_depends(mut t: Tree, table: u32, first: u32) {
+    for i in 0..t.inner.len() {
+        for k in 0..t.inner[i].tree.outers.len() {
+            let x = t.inner[i].tree.outers[k].arg
+            if t.inner[i].tree.outers[k].beside == .Some(table) || t.reads(x, table) { t.inner[i].tree.outers[k].beside = .Some(first) }
+        }
+    }
+}
+
+priv fn Tree.reads(t: Tree, id: u32, table: u32) -> bool {
+    let work: Vec<u32> = [id]
+    while (try work.pop()) is .Ok(i) {
+        let k = t.all.nodes[i].kind
+        if k is .Column { place, .. } && place.table == table { return true }
+        if k is .Let { value, .. } { work.push(value) }
+        work.append_move(arguments(t.all, k))
+    }
+    false
+}
+
+priv fn Tree.both(mut t: Tree, a: Bound, b: Bound) -> Bound {
+    let args = put_ids(mut t.all, [a.node, b.node])
+    Bound { node: put(mut t.all, Node { kind: .And { args }, of: .Some(.Bool), start: t.all.nodes[a.node].start }), ..a }
+}
+
+/// The FROM with that query's own in its place.
+priv fn Tree.merge_froms(mut t: Tree, mut m: Move, around: Froms, own: Froms, table: u32) -> Froms fails { Error } {
+    let out = Froms { may_merge: around.may_merge, ..Froms.new() }
+    let places: Vec<u32> = []
+    for part in around.parts {
+        places.push(match part {
+            .Table { at } if at == table => t.add_parts(mut m, own, mut out)?
+            .Table { at } => out.add(part, [at])
+            .Join { kind, left, right, on } => out.add_join(kind, places[left], places[right], on)
+        })
+    }
+    for top in around.tops { out.tops.push(places[top]) }
+    for x in around.locks { if x.at == table { for y in own.locks { out.locks.push(RowLock { at: m.tables + y.at, ..y }) } } else { out.locks.push(x) } }
+    out
+}
+
+/// What it reads, as one part.
+priv fn Tree.add_parts(mut t: Tree, mut m: Move, own: Froms, mut out: Froms) -> u32 fails { Error } {
+    let places: Vec<u32> = []
+    for part in own.parts {
+        places.push(match part {
+            .Table { at } => out.add(.Table { at: m.tables + at }, [m.tables + at])
+            .Join { kind, left, right, on } => {
+                let condition: Option<Bound> = if on is .Some(x) { .Some(t.carry_bound(mut m, x)?) } else { .None }
+                out.add_join(kind, places[left], places[right], condition)
+            }
+        })
+    }
+    let all = places[own.tops[0]]
+    for i in 1..own.tops.len() { all = out.add_join(.Inner, all, places[own.tops[i]], .None) }
+    all
+}
+
+priv fn Froms.add_join(mut f: Froms, kind: sql.JoinKind, left: u32, right: u32, on: Option<Bound>) -> u32 {
+    let tables = f.tables[left].clone()
+    tables.add_all(f.tables[right])
+    f.parts.push(.Join { kind, left, right, on })
+    f.tables.push(tables)
+    (f.parts.len() - 1).to_u32()
+}
+
+// ---- nodes ----
+
+priv fn Tree.carry_bound(mut t: Tree, mut m: Move, x: Bound) -> Bound fails { Error } { Bound { node: t.carry(mut m, x.node, false)?, ..x } }
+
+/// Copies a node with all that's under it, from the other tree or with `is_own` from this one.
+priv fn Tree.carry(mut t: Tree, mut m: Move, id: u32, is_own: bool) -> u32 fails { Error } {
+    t.spend(std.mem.size_of<Node>())?
+    let n = if is_own { t.all.nodes[id] } else { m.from.tree.all.nodes[id] }
+    if !is_own && n.kind is .Param { number } && number.to_u64() >= t.params.len() { return t.carry(mut m, m.given[number.to_u64() - t.params.len()], true)? }
+    if n.kind is .Let { slot, value, body } {
+        let v = t.carry(mut m, value, is_own)?
+        let made = t.new_slot(mut m, slot, is_own)
+        let b = t.carry(mut m, body, is_own)?
+        return put(mut t.all, Node { kind: .Let { slot: made, value: v, body: b }, ..t.moved(m, n, is_own) })
+    }
+    if n.kind is .Each { slot, array, body, every } {
+        let a = t.carry(mut m, array, is_own)?
+        let made = t.new_slot(mut m, slot, is_own)
+        let b = t.carry(mut m, body, is_own)?
+        return put(mut t.all, Node { kind: .Each { slot: made, array: a, body: b, every }, ..t.moved(m, n, is_own) })
+    }
+    let ids = if is_own { arguments(t.all, n.kind) } else { arguments(m.from.tree.all, n.kind) }
+    for i in 0..ids.len() { ids[i] = t.carry(mut m, ids[i], is_own)? }
+    let kind = with_arguments(mut t.all, t.moved_leaf(m, n.kind, is_own)?, ids)
+    put(mut t.all, Node { kind, ..t.moved(m, n, is_own) })
+}
+
+priv fn Tree.new_slot(mut t: Tree, mut m: Move, slot: u32, is_own: bool) -> u32 {
+    m.slots.push((Slotted { slot, is_own }, t.slots))
+    t.slots += 1
+    t.slots - 1
+}
+
+/// The node with this tree's numbers for what it's compared by.
+priv fn Tree.moved(mut t: Tree, m: Move, n: Node, is_own: bool) -> Node {
+    if is_own { return n }
+    let collation = collation_id(mut t.all, m.from.tree.all.collations[n.collation])
+    Node { collation, order: if n.order == 0 || n.order == NO_ORDER { n.order } else { m.orders + n.order }, ..n }
+}
+
+/// The same for what a node names itself.
+priv fn Tree.moved_leaf(mut t: Tree, m: Move, k: Kind, is_own: bool) -> Kind fails { Error } {
+    match k {
+        .Slot { slot, counted } => {
+            let now = slot
+            for (was, made) in m.slots { if was == (Slotted { slot, is_own }) { now = made } }
+            .Slot { slot: now, counted }
+        }
+        .Const { value } => {
+            let v = if is_own { t.all.consts[value].clone() } else { m.from.tree.all.consts[value].clone() }
+            t.spend(heft(v))?
+            t.all.consts.push(v)
+            .Const((t.all.consts.len() - 1).to_u32())
+        }
+        .Column { place, nulled } if !is_own => .Column { place: Place { table: m.tables + place.table, column: place.column }, nulled }
+        .Query { at, args, gives, inquires } if !is_own => .Query { at: m.inner + at, args, gives, inquires }
+        .Collate { arg, collation } if !is_own => .Collate { arg, collation: collation_id(mut t.all, m.from.tree.all.collations[collation]) }
+        _ => k
+    }
+}

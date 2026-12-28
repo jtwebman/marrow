@@ -115,6 +115,9 @@ CROWDS = [
     meets("select id, format('%s', x) from (select * from t where id = 1 for update) s"),
     meets("insert into t values (1, 'b', null, 'new') on conflict (id) do update set y = t.x::text || excluded.x::text returning t.x, t.y, old.z"),
     meets("insert into t values (1, 'b', null, 'new') on conflict (id) do nothing"),
+    meets("with p as (update t set y = x::text || z::text where id = 1 returning *) select x, x::text, z, y, x < 'a' from p"),
+    meets("with p as (delete from t where id = 1 returning x, z) insert into t select 9, x, z, x::text || z[1]::text from p returning *"),
+    meets("with p as (insert into t values (1, 'b') on conflict (id) do update set y = t.x::text returning x, y) update t set y = p.x::text || p.y from p where t.id = 2 returning t.x, t.y"),
     # nobody waits for a new label
     ["create type m as enum ('a', 'b')", "create table t (id int primary key, x m)", "begin", "insert into t values (1, 'a')", "@2 begin isolation level repeatable read", "@2 select * from t", "@3 alter type m add value 'c'", "@3 insert into t values (2, 'c')", "insert into t values (3, 'c') returning *", "@2 select * from t", "@2 insert into t values (4, 'b') returning x", "commit", "@2 commit", "@2 select * from t order by id"],
     # a key that others have, and one that took others along

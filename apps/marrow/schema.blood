@@ -1,0 +1,201 @@
+/// `marrow schema`: what's in a database, for people and for AI. The database tells it all, so a file and a server say the
+/// same.
+namespace marrow_app
+
+const SCHEMA_USAGE: str = "marrow schema FILE [TABLE..] [--find TEXT] [--json] [--sample ROWS], or --port PORT in place of FILE"
+
+struct Asked {
+    file: str
+    port: Option<u16>
+    names: Vec<str>
+    find: Option<str>
+    as_json: bool
+    sample: u64
+}
+
+fn read_asked(args: [str]) -> Asked fails { expr.Error } {
+    let out = Asked { file: "", port: .None, names: [], find: .None, as_json: false, sample: 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--json" {
+            out.as_json = true
+            continue
+        }
+        if name != "--port" && name != "--find" && name != "--sample" {
+            if name.starts_with("--") { fail session.refused("42601", "unknown option $name") }
+            out.names.push(name)
+            continue
+        }
+        if i == args.len() { fail session.refused("22023", "$name needs a value") }
+        let given = args[i].clone()
+        i += 1
+        if name == "--find" {
+            out.find = .Some(given)
+            continue
+        }
+        let number: Option<u64> = try std.num.parse_u64(given)
+        let n = number ?? 0
+        if n == 0 || name == "--port" && n > 65535 { fail session.refused("22023", "$name needs a number above 0") }
+        if name == "--port" { out.port = .Some(n.to_u16()) } else { out.sample = n }
+    }
+    if out.port is .None {
+        if out.names.is_empty() { fail session.refused("42601", "which database?") }
+        out.file = out.names[0].clone()
+        out.names = out.names.slice(1, out.names.len())
+    }
+    if out.find is .Some(_) && out.names.len() > 0 { fail session.refused("42601", "--find looks through all tables, so name none") }
+    if out.sample > 0 && (out.as_json || out.names.is_empty()) { fail session.refused("42601", "--sample needs the names of tables, and goes without --json") }
+    out
+}
+
+/// What came back for one statement, as text. A null is empty.
+struct Answer { names: Vec<str>, to_right: Vec<bool>, rows: Vec<Vec<str>> }
+
+/// Which statements to send, and what to print of the answers.
+struct Telling { asked: Asked, waiting: std.VecDeque<str>, answered: u64, heads: Vec<str> }
+
+fn Telling.new(move asked: Asked) -> Telling {
+    let kind = if asked.as_json { "_json" } else { "" }
+    let first = if asked.find is .Some(text) { "select marrow_find$kind(${sql.quoted_text(text)})" } else { "select marrow_schema$kind(${asked.list()})" }
+    let waiting = std.VecDeque.new<str>()
+    waiting.push_back(first)
+    Telling { asked, waiting, answered: 0, heads: [] }
+}
+
+priv fn Asked.list(a: Asked) -> str {
+    let out: Vec<str> = []
+    for n in a.names { out.push(sql.quoted_text(n)) }
+    std.text.join(out, ", ")
+}
+
+fn Telling.next(mut t: Telling) -> Option<str> { t.waiting.pop_front() }
+
+fn Telling.take(mut t: Telling, a: Answer) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = t.answered
+    t.answered += 1
+    if n == 0 {
+        for r in a.rows { std.sys.Stdio.write_out(if t.asked.as_json { "${r[0]}\n" } else { visible(r[0]) })? }
+        // These have their schemas, because a table may have been found outside of the search path.
+        if t.asked.sample > 0 { t.waiting.push_back("select format('%I.%I', x ->> 'schema', x ->> 'name') from json_array_elements(marrow_schema_json(${t.asked.list()}) -> 'tables') x") }
+        return
+    }
+    if n == 1 {
+        for r in a.rows {
+            t.waiting.push_back("select * from ${r[0]} limit ${t.asked.sample}")
+            t.heads.push(r[0].clone())
+        }
+        return
+    }
+    let (table, out) = (Table.new(a.names, a.to_right), "${if n == 2 { "\n" } else { "" }}${visible(t.heads[n - 2])}\n")
+    for r in a.rows { table.add(r, mut out) }
+    table.finish(mut out)
+    std.sys.Stdio.write_out(out)?
+}
+
+/// The exit status: 1 if the database refused, 2 if there was nobody to ask.
+fn schema(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let asked = match try read_asked(args) {
+        .Ok(x) => x
+        .Err(e) => {
+            std.sys.Stdio.eprintln("marrow: ${e.message}")
+            return misused(SCHEMA_USAGE)
+        }
+    }
+    let port = asked.port
+    let file = asked.file.clone()
+    let t = Telling.new(asked)
+    if port is .Some(p) { ask_server(p, t)? } else { ask_file(file, t)? }
+}
+
+priv fn ask_file(path: str, move t: Telling) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let db = opened(path, marrow.Options { create: false }) ?? return 2
+    defer db.close()
+    let c = connected(db) ?? return 2
+    defer c.close()
+    while t.next() is .Some(query) {
+        let got: Result<Answer, expr.Error> = try {
+            let rows = c.query(query, [])?
+            answer_of(c, rows)?
+        }
+        match got {
+            .Ok(answer) => t.take(answer)?
+            .Err(e) => {
+                told_off(e.message, e.hint)
+                return 1
+            }
+        }
+    }
+    0
+}
+
+priv fn told_off(message: str, hint: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("marrow: ${visible(message)}")
+    if !hint.is_empty() { std.sys.Stdio.eprintln("HINT:  ${visible(hint)}") }
+}
+
+priv fn answer_of(c: marrow.Connection, got: marrow.Rows) -> Answer fails { expr.Error } {
+    let out = Answer { names: [], to_right: [], rows: [] }
+    for o in got.columns {
+        out.names.push(o.name.clone())
+        out.to_right.push(is_number(o.of.oid()))
+    }
+    for i in 0..got.rows.len() {
+        let cells: Vec<str> = []
+        for v in got.rows[i] { cells.push(c.show(v)?) }
+        out.rows.push(cells)
+    }
+    out
+}
+
+/// The numbers that Postgres gives types whose values stand to the right in a table.
+priv fn is_number(oid: u32) -> bool { oid is 20 | 21 | 23 | 26 | 28 | 700 | 701 | 1700 }
+
+priv fn ask_server(port: u16, move t: Telling) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let how = pg.Config { host: "127.0.0.1", port, user: "marrow", database: "marrow", sslmode: .Disable, application_name: "marrow schema" }
+    let c = match try pg.connect(how) {
+        .Ok(x) => move x
+        .Err(e) => {
+            told_off("no answer at port $port: ${words_for(e)}", "")
+            return 2
+        }
+    }
+    defer c.close()
+    while t.next() is .Some(query) {
+        match try c.query(query, [], 0, .None) {
+            .Ok(got) => t.take(answer_from(got))?
+            .Err(.Server(e)) => {
+                told_off(e.message, e.hint)
+                return 1
+            }
+            .Err(e) => {
+                told_off(words_for(e), "")
+                return 2
+            }
+        }
+    }
+    0
+}
+
+priv fn words_for(e: pg.Error) -> str {
+    match e {
+        .Config(x) | .Io(x) | .Protocol(x) | .Auth(x) | .Tls(x) | .Codec(x) | .Unsupported(x) => x.clone()
+        .Server(x) => x.message.clone()
+        .Closed => "the connection was closed"
+    }
+}
+
+priv fn answer_from(got: pg.QueryResult) -> Answer {
+    let out = Answer { names: [], to_right: [], rows: [] }
+    for f in got.fields {
+        out.names.push(f.name.clone())
+        out.to_right.push(is_number(f.type_oid))
+    }
+    for row in got.rows {
+        let cells: Vec<str> = []
+        for v in row { cells.push(if v is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "" }) }
+        out.rows.push(cells)
+    }
+    out
+}
