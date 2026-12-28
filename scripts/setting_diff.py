@@ -44,12 +44,23 @@ class Listener(Side):
             elif kind in "EN":
                 said.append(kind + " " + " | ".join(x.decode("utf8", "replace") for x in body.split(b"\0") if x and x[:1] not in SKIPPED))
             elif kind == "Z":
+                # Stock sends the columns before it finds that a setting isn't there, and we don't always.
+                said = [x for x, after in zip(said, said[1:] + [""]) if not (x[0] == "T" and after[:1] == "E")]
                 return said + sorted(changed) + ["Z " + body.decode()]
             else:
                 said.append(kind + " %r" % body)
 
 
+def question(r):
+    if r.random() < 0.3:
+        return "select " + r.choice(["current_schema", "current_schema()", "current_schemas(true)", "current_schemas(false)", "current_user, session_user"])
+    name = r.choice([x for x in VALUES if x != "server_version"] + READ_ONLY)
+    return f"select current_setting('{r.choice([name, name.upper()])}'{r.choice(['', '', ', true', ', false', ', null'])})"
+
+
 def statement(r):
+    if r.random() < 0.15:
+        return question(r)
     name = r.choice(list(VALUES))
     x = r.random()
     if x < 0.34:
