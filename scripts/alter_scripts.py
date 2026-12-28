@@ -86,6 +86,7 @@ CHOSEN = [
     T + ["begin isolation level repeatable read", "select * from t order by a", "@2 insert into t values (4)", "commit"] + SEE,
     T + ["begin", "alter table t add d int", "@2 alter table t add d int", "@3 alter table t add if not exists d int", "commit"] + SEE,
     T + ["begin", "comment on table t is 'one'", "@2 comment on table t is 'two'", "@3 select obj_description('t'::regclass)", "commit", "select obj_description('t'::regclass)"],
+    T + ["alter table t add d int primary key", "alter table t add constraint k primary key (b)"] + SEE,
 ]
 
 # How far we are: 1 for what touches no row, 2 for what looks at all rows, 3 for what changes them.
