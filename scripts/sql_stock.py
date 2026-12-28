@@ -406,8 +406,21 @@ def optional(label, e):
     return labelled(label, expr(e)) if e else ""
 
 
+def withs(n):
+    clause = n["withClause"]
+    if not clause:
+        return ""
+    shown = []
+    for x in clause["ctes"]:
+        if x["search_clause"] or x["cycle_clause"]:
+            raise Unknown("search")
+        kept = ["", ":materialized", ":not-materialized"][int(x["ctematerialized"])]
+        shown.append(group(word(x["ctename"]) + at(x), *[word(c) for c in x["aliascolnames"] or []], kept, select(x["ctequery"])))
+    return (":with-recursive (" if clause["recursive"] == "true" else ":with (") + " ".join(shown) + ")"
+
+
 def select(n):
-    if n["node"] != "SELECTSTMT" or n["withClause"] or n["intoClause"] or n["windowClause"]:
+    if n["node"] != "SELECTSTMT" or n["intoClause"] or n["windowClause"]:
         raise Unknown("select")
     locks = []
     for lock in n["lockingClause"] or []:
@@ -426,7 +439,7 @@ def select(n):
         body = [distinct, targets("targets", n["targetList"]), sources("from", n["fromClause"]), optional("where", n["whereClause"]),
                 labelled("group", "(" + " ".join(exprs(n["groupClause"])) + ")" if n["groupClause"] else ""),
                 optional("having", n["havingClause"])]
-    return group("select", *body, sorts(n["sortClause"]), optional("offset", n["limitOffset"]), optional("limit", n["limitCount"]),
+    return group("select", withs(n), *body, sorts(n["sortClause"]), optional("offset", n["limitOffset"]), optional("limit", n["limitCount"]),
                  ":with-ties" if n["limitOption"] == "1" else "", *locks)
 
 
@@ -540,14 +553,12 @@ def set_or_reset(n):
 
 def statement(n):
     kind = n["node"]
-    if n.get("withClause") and kind != "SELECTSTMT":
-        raise Unknown("with")
     if kind == "SELECTSTMT":
         return select(n)
     if kind == "INSERTSTMT":
         if n["onConflictClause"] or n["override"] != "0":
             raise Unknown("on conflict")
-        return group("insert", table(n["relation"]), column_places(n["cols"]) if n["cols"] else "",
+        return group("insert", withs(n), table(n["relation"]), column_places(n["cols"]) if n["cols"] else "",
                      select(n["selectStmt"]) if n["selectStmt"] else "", returning(n["returningClause"]))
     if kind == "UPDATESTMT":
         sets, i, items = [], 0, n["targetList"]
@@ -558,10 +569,10 @@ def statement(n):
                 value = value["source"]
             sets.append(group("set", column_places(items[i:i + many]), expr(value)))
             i += many
-        return group("update", table(n["relation"]), *sets, sources("from", n["fromClause"]),
+        return group("update", withs(n), table(n["relation"]), *sets, sources("from", n["fromClause"]),
                      optional("where", n["whereClause"]), returning(n["returningClause"]))
     if kind == "DELETESTMT":
-        return group("delete", table(n["relation"]), sources("from", n["usingClause"]),
+        return group("delete", withs(n), table(n["relation"]), sources("from", n["usingClause"]),
                      optional("where", n["whereClause"]), returning(n["returningClause"]))
     if kind == "CREATESTMT":
         return create_table(n)
