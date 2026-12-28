@@ -1,113 +1,5 @@
-/// Turning a FROM into steps: names first, then which condition goes where, and in which order the tables are joined.
+/// Turning a FROM into steps: which condition goes where, and in which order the tables are joined.
 namespace run
-
-/// The tables that a statement reads, in the order they're written.
-pub struct Sources {
-    pub tables: Vec<catalog.Table> = []
-    /// Why there are no more. It counts once everything before that table was checked.
-    pub missing: Option<expr.Error> = .None
-}
-
-/// More of them would take too much stack.
-priv const MOST_SOURCES: u64 = 256
-
-/// The tables named in a FROM. Refuses what we can't do yet.
-fn tables_in(ast: sql.Ast, list: sql.List<sql.From>) -> Vec<sql.Id<sql.From>> fails { expr.Error } {
-    let out: Vec<sql.Id<sql.From>> = []
-    for i in 0..list.len { add_tables(ast, ast.item(list, i), mut out)? }
-    if out.len() > MOST_SOURCES { fail refused("54001", "a statement can read at most $MOST_SOURCES tables") }
-    out
-}
-
-priv fn add_tables(ast: sql.Ast, id: sql.Id<sql.From>, mut out: Vec<sql.Id<sql.From>>) fails { expr.Error } {
-    let from = ast.from(id)
-    match from.source {
-        .Table { .. } => out.push(id)
-        .Join { left, right, .. } => {
-            add_tables(ast, left, mut out)?
-            add_tables(ast, right, mut out)?
-        }
-        .Subquery { .. } => fail unsupported("subqueries", ast.position(from.at))
-        .Function { .. } => fail unsupported("functions in FROM", ast.position(from.at))
-    }
-}
-
-/// Is there just one table, or none? Then none of this is needed.
-fn is_plain(ast: sql.Ast, list: sql.List<sql.From>) -> bool { list.len == 0 || (list.len == 1 && ast.from(ast.item(list, 0)).source is .Table { .. }) }
-
-// ---- names ----
-
-@derive(Copy)
-priv enum Part { Table { at: u32 }, Join { kind: sql.JoinKind, left: u32, right: u32, on: Option<expr.Bound> } }
-
-/// A FROM whose names are known.
-struct Froms {
-    /// Each after those it's made of.
-    parts: Vec<Part>
-    tables: Vec<expr.TableSet>
-    /// The parts that commas separate.
-    tops: Vec<u32>
-    /// By the table's place in the scope.
-    shapes: Vec<(u32, Shape)>
-}
-
-fn Froms.new() -> Froms { Froms { parts: [], tables: [], tops: [], shapes: [] } }
-
-priv fn Froms.add(mut f: Froms, move part: Part, tables: [u32]) -> u32 {
-    f.parts.push(move part)
-    f.tables.push(expr.TableSet.of(tables))
-    (f.parts.len() - 1).to_u32()
-}
-
-/// Just one table, or none.
-fn Froms.plain(shape: Option<Shape>) -> Froms {
-    let f = Froms.new()
-    if shape is .Some(s) {
-        f.shapes.push((0, s.clone()))
-        f.tops.push(f.add(.Table { at: 0 }, [0]))
-    }
-    f
-}
-
-/// A table that's named before the FROM: the one that's changed.
-fn Froms.add_target(mut f: Froms, mut b: expr.Binder, shape: Shape, move t: expr.Table) -> expr.Item {
-    let item = b.add_table(move t)
-    f.shapes.push((item.tables[0], shape.clone()))
-    let part = f.add(.Table { at: item.tables[0] }, item.tables)
-    f.tops.push(part)
-    item
-}
-
-/// Checks a FROM, and lets the rest of the query use its names.
-fn Froms.read(mut f: Froms, mut b: expr.Binder, ast: sql.Ast, list: sql.List<sql.From>, sources: Sources) fails { expr.Error } {
-    let next: u64 = 0
-    for i in 0..list.len {
-        let (part, item) = f.read_item(mut b, ast, ast.item(list, i), sources, mut next)?
-        b.see(item)?
-        f.tops.push(part)
-    }
-}
-
-priv fn Froms.read_item(mut f: Froms, mut b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.From>, sources: Sources, mut next: u64) -> (u32, expr.Item) fails { expr.Error } {
-    let from = ast.from(id)
-    match from.source {
-        .Table { .. } => {
-            if next == sources.tables.len() { fail if sources.missing is .Some(e) { e.clone() } else { unsupported("this query", 0) } }
-            let shape = Shape.new(sources.tables[next])?
-            next += 1
-            let item = b.add_table(named(ast, id, shape)?)
-            f.shapes.push((item.tables[0], shape))
-            (f.add(.Table { at: item.tables[0] }, item.tables), item)
-        }
-        .Join { kind, left, right, on } => {
-            let (l, x) = f.read_item(mut b, ast, left, sources, mut next)?
-            let (r, y) = f.read_item(mut b, ast, right, sources, mut next)?
-            let (item, condition) = b.join(x, y, kind, on, from.alias)?
-            (f.add(.Join { kind, left: l, right: r, on: condition }, item.tables), item)
-        }
-        _ => fail unsupported("this query", ast.position(from.at))
-    }
-}
 
 // ---- steps ----
 
@@ -116,8 +8,11 @@ priv struct Rules { all: Vec<u32>, never: bool }
 
 /// Makes the steps for a FROM with its conditions.
 struct Planner {
-    f: Froms
+    f: expr.Froms
     c: expr.Clauses
+    /// Of the scope's tables: what they're like if they're stored, and where they come from.
+    shapes: Vec<Option<Shape>>
+    origins: Vec<expr.Origin>
     kinds: Vec<sql.JoinKind>
     /// The ON of each part.
     ons: Vec<Rules>
@@ -128,8 +23,10 @@ struct Planner {
 }
 
 /// Works out what's constant in every ON, which can fail.
-fn Planner.new(t: expr.Tree, move f: Froms) -> Planner fails { expr.Error } {
-    let p = Planner { f, c: t.clauses(), kinds: [], ons: [], filter: Rules { all: [], never: false }, steps: [], slots: [] }
+fn Planner.new(t: expr.Tree, move f: expr.Froms, set: Setting) -> Planner fails { expr.Error } {
+    let shapes: Vec<Option<Shape>> = []
+    for o in t.origins { shapes.push(set.shape(o)) }
+    let p = Planner { f, c: t.clauses(), shapes, origins: t.origins.clone(), kinds: [], ons: [], filter: Rules { all: [], never: false }, steps: [], slots: [] }
     for i in 0..p.f.parts.len() {
         let (kind, on): (sql.JoinKind, Option<expr.Bound>) = if p.f.parts[i] is .Join { kind, on, .. } { (kind, on) } else { (.Inner, .None) }
         p.kinds.push(kind)
@@ -147,13 +44,15 @@ priv fn rules_of(mut c: expr.Clauses, x: Option<expr.Bound>) -> Rules fails { ex
 }
 
 /// The steps whose last one gives these columns, each of which must be there once.
-fn Planner.finish(move p: Planner, wanted: [expr.Place]) -> Vec<Step> fails { expr.Error } {
+fn Planner.finish(move p: Planner, t: expr.Tree, set: Setting, wanted: [expr.Place]) -> Vec<Step> fails { expr.Error } {
     let k = p
     let tops = k.f.tops.clone()
     let (all, never) = (k.filter.all.clone(), k.filter.never)
     for part in tops { k.simplify(part, all) }
     let _ = k.plan_group(tops, Rules { all, never }, wanted)?
-    k.steps
+    let steps = std.mem.take(mut k.steps)
+    for i in 0..steps.len() { if steps[i] is .Derived { derived } { steps[i] = .Derived { derived: Derived { query: compile_inner(t.inner[derived.at], derived.columns, set)?, ..derived.clone() } } } }
+    steps
 }
 
 priv fn Planner.any_drops(p: Planner, rules: [u32], tables: expr.TableSet) -> bool {
@@ -234,9 +133,9 @@ priv fn Planner.plan_part(mut p: Planner, part: u32, move rules: Vec<u32>, wante
 }
 
 priv fn Planner.plan_table(mut p: Planner, at: u32, rules: [u32], wanted: [expr.Place]) -> u64 fails { expr.Error } {
-    let shape = p.shape(at)
     let filter = p.c.filter(rules)?
     if filter is .Some(f) { filter = .Some(moved(f) { x => expr.Place { table: 0, column: x.column } }) }
+    let .Some(shape) = p.shapes[at].clone() else { return p.plan_derived(at, filter, wanted) }
     let pins = p.c.pins(rules, at, shape.collations(), expr.TableSet.of([]))?
     for i in 0..pins.len() { pins[i].column.table = 0 }
     let columns: Vec<u32> = []
@@ -244,13 +143,22 @@ priv fn Planner.plan_table(mut p: Planner, at: u32, rules: [u32], wanted: [expr.
     p.add_step(.Table { pick: Pick.new(shape, pins, filter, columns) }, wanted.to_vec())
 }
 
-priv fn Planner.shape(p: Planner, at: u32) -> Shape {
-    for x in p.f.shapes { if x.0 == at { return x.1.clone() } }
-    assert false
-    p.f.shapes[0].1.clone()
+/// Reads a query. It gives the wanted columns, and after them those that only the filter needs.
+priv fn Planner.plan_derived(mut p: Planner, at: u32, filter: Option<expr.Program>, wanted: [expr.Place]) -> u64 {
+    let .Query { at: inner } = p.origins[at] else { return p.add_step(.Nothing, wanted.to_vec()) }
+    let all: Vec<expr.Place> = []
+    for x in wanted { all.push(expr.Place { table: 0, column: x.column }) }
+    let own: Option<expr.Program> = .None
+    if filter is .Some(f) {
+        f.add_columns(mut all)
+        own = .Some(moved(f) { x => found_at(all, x) })
+    }
+    let columns: Vec<u32> = []
+    for x in all { columns.push(x.column) }
+    p.add_step(.Derived { derived: Derived { at: inner, query: Query.empty(), columns, filter: own, width: wanted.len() } }, wanted.to_vec())
 }
 
-priv fn moved(p: expr.Program, to: (expr.Place) -> expr.Place) -> expr.Program {
+fn moved(p: expr.Program, to: (expr.Place) -> expr.Place) -> expr.Program {
     let q = p.clone()
     q.move_columns { x => to(x) }
     q
@@ -397,8 +305,7 @@ priv fn Planner.rank(p: Planner, part: u32, own: [u32], between: [u32], joined: 
     both.add_all(p.f.tables[part])
     let now: Vec<u32> = []
     for i in between { if p.c.needs_only(i, both) { now.push(i) } }
-    if p.f.parts[part] is .Table { at } {
-        let shape = p.shape(at)
+    if p.f.parts[part] is .Table { at } && p.shapes[at] is .Some(shape) {
         let (key, by) = (shape.key.clone(), shape.collations())
         let said = p.c.pinned(own, at, by, expr.TableSet.of([]))
         for x in p.c.pinned(now, at, by, joined) { said.push(x) }

@@ -1,0 +1,396 @@
+/// Checks whole queries: what they read, what comes out of them and in which order.
+namespace expr
+
+/// A table that a statement names, as whoever looked it up found it.
+pub struct NamedTable { pub at: sql.Id<sql.From>, pub found: Result<Table, Error> }
+
+/// Where the rows of a table in the scope come from.
+@derive(Copy, Eq)
+pub enum Origin {
+    /// The table that the statement changes, or none.
+    Itself
+    /// A place in the list of `NamedTable` that the binder was given.
+    Stored { at: u32 }
+    /// A place in the tree's `inner`.
+    Query { at: u32 }
+}
+
+/// A part of a FROM.
+@derive(Copy)
+pub enum FromPart { Table { at: u32 }, Join { kind: sql.JoinKind, left: u32, right: u32, on: Option<Bound> } }
+
+/// A FROM whose names are known.
+pub struct Froms {
+    /// Each after those it's made of.
+    pub parts: Vec<FromPart>
+    pub tables: Vec<TableSet>
+    /// The parts that commas separate.
+    pub tops: Vec<u32>
+}
+
+pub fn Froms.new() -> Froms { Froms { parts: [], tables: [], tops: [] } }
+
+fn Froms.add(mut f: Froms, move part: FromPart, tables: [u32]) -> u32 {
+    f.parts.push(move part)
+    f.tables.push(TableSet.of(tables))
+    (f.parts.len() - 1).to_u32()
+}
+
+/// Just the scope's first table, or none.
+pub fn Froms.plain(has_table: bool) -> Froms {
+    let f = Froms.new()
+    if has_table { f.tops.push(f.add(.Table { at: 0 }, [0])) }
+    f
+}
+
+/// What a FROM reads, more of which would take too much stack.
+priv const MOST_SOURCES: u64 = 256
+
+/// A table that's named before the FROM: the one that's changed.
+pub fn Binder.add_target(mut b: Binder, mut f: Froms, move t: Table) -> Item {
+    let item = b.add_table(move t)
+    let part = f.add(.Table { at: item.tables[0] }, item.tables)
+    f.tops.push(part)
+    item
+}
+
+/// Checks a FROM, and lets the rest of the query use its names.
+pub fn Binder.read_from(mut b: Binder, mut f: Froms, list: sql.List<sql.From>) fails { Error } {
+    for i in 0..list.len {
+        let (part, item) = b.read_item(mut f, b.ast.item(list, i))?
+        b.see(item)?
+        f.tops.push(part)
+    }
+}
+
+priv fn Binder.read_item(mut b: Binder, mut f: Froms, id: sql.Id<sql.From>) -> (u32, Item) fails { Error } {
+    let from = b.ast.from(id)
+    if f.parts.len() > 2 * MOST_SOURCES { fail broken("54001", "a statement can read at most $MOST_SOURCES tables", 0) }
+    match from.source {
+        .Join { kind, left, right, on } => {
+            let (l, x) = b.read_item(mut f, left)?
+            let (r, y) = b.read_item(mut f, right)?
+            let (item, condition) = b.join(x, y, kind, on, from.alias)?
+            (f.add(.Join { kind, left: l, right: r, on: condition }, item.tables), item)
+        }
+        .Function { .. } => fail b.cannot("functions in FROM", from.at)
+        .Table { .. } => {
+            let item = b.add_table(b.named_table(id)?)
+            (f.add(.Table { at: item.tables[0] }, item.tables), item)
+        }
+        .Subquery { select } => {
+            let item = b.add_table(b.derived_table(select, from)?)
+            (f.add(.Table { at: item.tables[0] }, item.tables), item)
+        }
+    }
+}
+
+/// A table that was looked up, with the names that this FROM gives it.
+priv fn Binder.named_table(b: Binder, id: sql.Id<sql.From>) -> Table fails { Error } {
+    for i in 0..b.named.len() {
+        if b.named[i].at.at != id.at { continue }
+        match b.named[i].found {
+            .Ok(t) => return renamed(b.ast, id, Table { origin: .Stored { at: i.to_u32() }, ..t.clone() })?
+            .Err(e) => fail e.clone()
+        }
+    }
+    fail b.cannot("this query", b.ast.from(id).at)
+}
+
+/// Gives a table the alias it has in a FROM.
+pub fn renamed(ast: sql.Ast, id: sql.Id<sql.From>, move t: Table) -> Table fails { Error } {
+    let .Some(a) = ast.from(id).alias else { return t }
+    let alias: str = ast.text(a.name).to_owned()
+    if a.columns.len.to_u64() > t.columns.len() {
+        fail broken("42P10", "table \"$alias\" has ${t.columns.len()} columns available but ${a.columns.len} columns specified", 0)
+    }
+    for i in 0..a.columns.len { t.columns[i].name = ast.name(a.columns, i).to_owned() }
+    t.alias = .Some(alias)
+    t
+}
+
+/// A query in a FROM, as the table that it makes.
+priv fn Binder.derived_table(mut b: Binder, select: sql.Id<sql.Select>, from: sql.From) -> Table fails { Error } {
+    let inner = b.inner_query(select, false)?
+    let columns: Vec<Column> = b.now.inner[inner].columns.clone()
+    let t = Table { schema: "", name: "unnamed_subquery", columns, origin: .Query { at: inner.to_u32() } }
+    let .Some(a) = from.alias else {
+        t.nameless = true
+        return t
+    }
+    let alias: str = b.ast.text(a.name).to_owned()
+    if a.columns.len.to_u64() > t.columns.len() {
+        fail broken("42P10", "table \"$alias\" has ${t.columns.len()} columns available but ${a.columns.len} columns specified", 0)
+    }
+    for i in 0..a.columns.len { t.columns[i].name = b.ast.name(a.columns, i).to_owned() }
+    t.alias = .Some(alias)
+    t
+}
+
+// ---- the rest of a SELECT ----
+
+/// The outputs of a SELECT or RETURNING.
+pub struct Targets {
+    pub names: Vec<str>
+    pub values: Vec<Bound>
+    /// The table each is read from as it is, and the column's number there, or 0.
+    pub origins: Vec<(u32, u32)>
+}
+
+pub fn Targets.new() -> Targets { Targets { names: [], values: [], origins: [] } }
+
+/// What to sort by, and which output that is, if any.
+@derive(Copy)
+pub struct SortItem { pub at: Option<u64>, pub value: Bound, pub order: types.SortOrder }
+
+/// A query whose parts are checked.
+pub struct Checked {
+    pub targets: Targets
+    /// `.None` if it's at most one table, and that's the scope's first.
+    pub froms: Option<Froms>
+    /// For VALUES, whose columns are the scope's first table.
+    pub lists: Option<Vec<Vec<Bound>>>
+    pub filter: Option<Bound>
+    pub having: Option<Bound>
+    /// Without a GROUP BY there are none, though there may be aggregates.
+    pub groups: Option<Grouping>
+    pub sort: Vec<SortItem>
+    /// How many of the sort's items tell rows apart, for DISTINCT.
+    pub shared: u64
+    pub limit: Option<Bound>
+    pub offset: Option<Bound>
+}
+
+pub fn Checked.new(move targets: Targets) -> Checked {
+    Checked { targets, froms: .None, lists: .None, filter: .None, having: .None, groups: .None, sort: [], shared: 0, limit: .None, offset: .None }
+}
+
+/// Gives up all outputs but these. What sorts by one of the others works it out by itself.
+pub fn Checked.keep(mut c: Checked, columns: [u32]) {
+    let places: Vec<Option<u64>> = Vec.filled(c.targets.values.len(), .None)
+    let t = Targets.new()
+    for i in 0..columns.len() {
+        let at = columns[i]
+        t.names.push(c.targets.names[at].clone())
+        t.values.push(c.targets.values[at])
+        t.origins.push(c.targets.origins[at])
+        places[at] = .Some(i)
+    }
+    c.targets = t
+    for i in 0..c.sort.len() { if c.sort[i].at is .Some(at) { c.sort[i].at = places[at] } }
+    let .Some(lists) = c.lists else { return }
+    let kept: Vec<Vec<Bound>> = []
+    for l in lists {
+        let row: Vec<Bound> = []
+        for at in columns { row.push(l[at]) }
+        kept.push(row)
+    }
+    c.lists = .Some(kept)
+}
+
+/// As in Postgres. Clients count on it, and it must be known before anything is changed.
+pub const MOST_OUTPUTS: u64 = 1664
+
+pub fn Binder.check_targets(mut b: Binder, targets: sql.List<sql.Target>, part: Part) -> Targets fails { Error } {
+    let out = Targets.new()
+    for i in 0..targets.len {
+        let t = b.ast.target(b.ast.item(targets, i))
+        if b.ast.expr(t.expr) is .Column { names: path, star: true } {
+            for (name, v) in b.star(path, part, b.ast.node(t.expr).at)? {
+                out.origins.push(b.origin(v))
+                out.values.push(v)
+                out.names.push(name.clone())
+            }
+            continue
+        }
+        let v = b.value(t.expr, part)?
+        out.origins.push(b.origin(v))
+        out.values.push(v)
+        out.names.push(if t.name is .Some(n) { b.ast.text(n).to_owned() } else { output_name(b.ast, t.expr) })
+    }
+    out
+}
+
+/// Refuses the parts of a query that we can't do yet.
+pub fn Binder.refuse_parts(b: Binder, s: sql.Select) fails { Error } {
+    if s.with_ties { fail unsupported("WITH TIES", 0) }
+    if s.locks.len > 0 { fail unsupported("FOR UPDATE", 0) }
+    if s.body is .SetOp { .. } { fail unsupported("UNION, INTERSECT and EXCEPT", 0) }
+}
+
+/// Checks everything after the FROM. Outputs that nothing gave a type become text if they're `settled`.
+pub fn Binder.check_rest(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -> Checked fails { Error } {
+    let s = b.ast.select(id)
+    let .Query { targets, filter, having, group_by, .. } = s.body else { fail unsupported("this query", 0) }
+    let c = Checked.new(b.check_targets(targets, .Target)?)
+    let names = c.targets.names.clone()
+    let values = c.targets.values.clone()
+    if filter is .Some(f) { c.filter = .Some(b.condition(f, .Where)?) }
+    if having is .Some(h) { c.having = .Some(b.condition(h, .Having)?) }
+    c.sort = b.check_sort(s.order_by, names, mut values)?
+    let keys = b.check_groups(group_by, names, mut values)?
+    c.shared = b.check_distinct(id, names, mut values, mut c.sort)?
+    b.check_limits(s, mut c)?
+    if settled { for i in 0..values.len() { values[i] = b.settle(values[i])? } }
+    let total = c.having is .Some(_)
+    for v in values { if v.has_aggregates { total = true } }
+    for k in c.sort { if k.value.has_aggregates { total = true } }
+    if total || group_by.len > 0 {
+        let all = values.clone()
+        for k in c.sort { if k.at is .None { all.push(k.value) } }
+        if c.having is .Some(h) { all.push(h) }
+        let g = b.group(keys, all)?
+        if group_by.len > 0 { c.groups = .Some(g) }
+    }
+    let width = values.len()
+    for k in c.sort { if k.at is .None { width += 1 } }
+    if width > MOST_OUTPUTS { fail broken("54011", "target lists can have at most $MOST_OUTPUTS entries", 0) }
+    c.targets.values = move values
+    c
+}
+
+pub fn Binder.check_limits(mut b: Binder, s: sql.Select, mut c: Checked) fails { Error } {
+    if s.offset is .Some(o) { c.offset = .Some(b.row_count(o, .Offset)?) }
+    if s.limit is .Some(l) { c.limit = .Some(b.row_count(l, .Limit)?) }
+}
+
+/// The output that ORDER BY means, or a value of its own.
+pub fn Binder.check_sort(mut b: Binder, sorts: sql.List<sql.Sort>, names: [str], mut values: Vec<Bound>) -> Vec<SortItem> fails { Error } {
+    let out: Vec<SortItem> = []
+    for i in 0..sorts.len {
+        let k = b.ast.sort(b.ast.item(sorts, i))
+        let (at, x) = b.sorted_value(k.expr, names, mut values, "ORDER BY")?
+        if x.of is .Some(of) && !of.has_order() {
+            fail hinted(b.error("42883", "could not identify an ordering operator for type ${of.name()}", b.ast.start(k.expr)), "Use an explicit ordering operator or modify the query.")
+        }
+        let descending = match k.order {
+            .Default | .Asc => false
+            .Desc => true
+            .Using(_) => fail b.cannot("ORDER BY .. USING", b.ast.start(k.expr))
+        }
+        let nulls_first = match k.nulls { .Default => descending, .First => true, .Last => false }
+        out.push(SortItem { at, value: x, order: types.SortOrder { descending, nulls_first } })
+    }
+    out
+}
+
+/// An item of ORDER BY or DISTINCT ON, and the output that it is.
+priv fn Binder.sorted_value(mut b: Binder, id: sql.Id<sql.Expr>, names: [str], mut values: Vec<Bound>, part: str) -> (Option<u64>, Bound) fails { Error } {
+    let at = b.output_meant(id, names, values, part)?
+    let x = b.settle(if at is .Some(n) { values[n] } else { b.value(id, .OrderBy)? })?
+    if at is .None { for i in 0..values.len() { if at is .None && b.same(values[i], x) { at = .Some(i) } } }
+    if at is .Some(n) { values[n] = x }
+    (at, x)
+}
+
+/// The values that rows of one group have in common.
+priv fn Binder.check_groups(mut b: Binder, items: sql.List<sql.Expr>, names: [str], mut values: Vec<Bound>) -> Vec<Bound> fails { Error } {
+    let out: Vec<Bound> = []
+    let all: Vec<sql.Id<sql.Expr>> = []
+    for i in 0..items.len { add_group_items(b.ast, b.ast.item(items, i), mut all) }
+    for id in all {
+        let is_column = b.ast.expr(id) is .Column { names: path, star: false } && path.len == 1 && b.is_input(b.ast.name(path, 0), id)?
+        let at: Option<u64> = if is_column { .None } else { b.output_meant(id, names, values, "GROUP BY")? }
+        let bound = if at is .Some(n) { values[n] } else { b.value(id, .GroupBy)? }
+        b.check_group_by(bound)?
+        let x = b.settle(bound)?
+        if at is .Some(n) { values[n] = x }
+        if x.of is .Some(of) && !of.has_equality() { fail b.error("42883", "could not identify an equality operator for type ${of.name()}", b.ast.start(id)) }
+        out.push(x)
+    }
+    out
+}
+
+priv fn Binder.is_input(b: Binder, name: str, id: sql.Id<sql.Expr>) -> bool fails { Error } {
+    try { b.names_column(name, .GroupBy)? } catch { e => fail b.moved_to(e, b.ast.node(id).at) }
+}
+
+/// `(a, b)` is two items, but `row(a, b)` is one.
+priv fn add_group_items(ast: sql.Ast, id: sql.Id<sql.Expr>, mut to: Vec<sql.Id<sql.Expr>>) {
+    if ast.expr(id) is .Row { items, explicit: false } { for i in 0..items.len { add_group_items(ast, ast.item(items, i), mut to) } } else { to.push(id) }
+}
+
+/// The output that an item of ORDER BY or GROUP BY means, if it's a number or a name.
+priv fn Binder.output_meant(b: Binder, id: sql.Id<sql.Expr>, names: [str], values: [Bound], part: str) -> Option<u64> fails { Error } {
+    let at = b.ast.node(id).at
+    match b.ast.expr(id) {
+        .Const { value: .Int(n), negated, .. } => {
+            let place = if negated { -n.to_i64() } else { n.to_i64() }
+            if place < 1 || place > names.len().to_i64() { fail b.error("42P10", "$part position $place is not in select list", at) }
+            .Some(place.to_u64() - 1)
+        }
+        .Const { .. } => fail b.error("42601", "non-integer constant in $part", at)
+        .Column { names: path, star: false } if path.len == 1 => {
+            let name: str = b.ast.name(path, 0).to_owned()
+            let found: Option<u64> = .None
+            for i in 0..names.len() {
+                if names[i] != name { continue }
+                if found is .Some(first) {
+                    if !b.same(values[first], values[i]) { fail b.error("42702", "$part \"$name\" is ambiguous", at) }
+                } else {
+                    found = .Some(i)
+                }
+            }
+            found
+        }
+        _ => .None
+    }
+}
+
+// ---- DISTINCT ----
+
+/// Makes DISTINCT a matter of sorting, and says how many of the sort's keys tell rows apart. ORDER BY's come first.
+priv fn Binder.check_distinct(mut b: Binder, id: sql.Id<sql.Select>, names: [str], mut values: Vec<Bound>, mut sort: Vec<SortItem>) -> u64 fails { Error } {
+    let s = b.ast.select(id)
+    let .Query { distinct, .. } = s.body else { return 0 }
+    match distinct {
+        .No => 0
+        .All => {
+            for i in 0..sort.len() {
+                if sort[i].at is .None { fail b.error("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list", b.ast.start(b.ast.sort(b.ast.item(s.order_by, i.to_u32())).expr)) }
+            }
+            for i in 0..values.len() {
+                values[i] = b.settle(values[i])?
+                b.must_equal(values[i])?
+                if !b.sorts_by(sort, .Some(i), values[i]) { sort.push(SortItem { at: .Some(i), value: values[i], order: types.ASC }) }
+            }
+            sort.len()
+        }
+        .On(items) => b.check_distinct_on(items, names, mut values, mut sort)?
+    }
+}
+
+priv fn Binder.check_distinct_on(mut b: Binder, items: sql.List<sql.Expr>, names: [str], mut values: Vec<Bound>, mut sort: Vec<SortItem>) -> u64 fails { Error } {
+    let on: Vec<SortItem> = []
+    let starts: Vec<u32> = []
+    for i in 0..items.len {
+        let item = b.ast.item(items, i)
+        let (at, x) = b.sorted_value(item, names, mut values, "DISTINCT ON")?
+        b.must_equal(x)?
+        if b.sorts_by(on, at, x) { continue }
+        on.push(SortItem { at, value: x, order: types.ASC })
+        starts.push(b.ast.start(item))
+    }
+    let shared: u64 = 0
+    while shared < sort.len() && b.sorts_by(on, sort[shared].at, sort[shared].value) { shared += 1 }
+    for i in 0..on.len() {
+        if b.sorts_by(sort[..shared], on[i].at, on[i].value) { continue }
+        if shared < sort.len() { fail b.error("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions", starts[i]) }
+        sort.push(on[i])
+        shared += 1
+    }
+    shared
+}
+
+priv fn Binder.sorts_by(b: Binder, sort: [SortItem], at: Option<u64>, x: Bound) -> bool {
+    for k in sort { if at is .Some(_) && k.at == at || b.same(k.value, x) { return true } }
+    false
+}
+
+priv fn Binder.must_equal(b: Binder, x: Bound) fails { Error } {
+    if x.of is .Some(of) && !of.has_equality() { fail b.error("42883", "could not identify an equality operator for type ${of.name()}", b.at(x.node)) }
+}
+
+// ---- VALUES ----
+
+pub fn values_name(at: u64) -> str { "column${at + 1}" }

@@ -1,0 +1,270 @@
+/// Queries inside a query. Each has names, nodes and a tree of its own. What one reads of the queries around it, it's given
+/// as arguments, so while it runs those are no different from parameters.
+namespace expr
+
+/// What a query inside an expression gives.
+@derive(Copy, Eq)
+pub enum Gives {
+    /// The value in its only row, or null without one.
+    Value
+    /// Whether it has a row.
+    Exists
+    /// The values of all its rows, as an array.
+    List
+}
+
+/// A query inside another one.
+pub struct Inner { pub query: Checked, pub tree: Tree, pub columns: Vec<Column> }
+
+/// A value of the query around this one.
+@derive(Eq)
+priv struct Outer {
+    /// Its node there.
+    arg: u32
+    of: Option<types.Type>
+    typmod: i32
+    collation: Option<types.Collation>
+}
+
+/// Starts on a query inside this one.
+priv fn Binder.enter(mut b: Binder) {
+    let child = Level.new(Scope { collations: b.now.scope.collations.clone() }, b.env)
+    b.outside.push(std.mem.replace(mut b.now, child))
+}
+
+/// Goes back to the query around it.
+priv fn Binder.leave(mut b: Binder) -> Tree fails { Error } {
+    let tree = b.make_tree()?
+    if (try b.outside.pop()) is .Ok(parent) { b.now = parent }
+    tree
+}
+
+/// Checks a query inside this one, and answers with its place in `inner`. It can use the names of this one only if it `sees` them.
+fn Binder.inner_query(mut b: Binder, id: sql.Id<sql.Select>, sees: bool) -> u64 fails { Error } {
+    let was_closed = b.now.is_closed
+    b.now.is_closed = !sees
+    b.enter()
+    let q = b.query(id, true)?
+    let tree = b.leave()?
+    b.now.is_closed = was_closed
+    let columns: Vec<Column> = []
+    for i in 0..q.targets.values.len() {
+        let x = q.targets.values[i]
+        columns.push(Column { name: q.targets.names[i].clone(), of: x.of ?? .Text, typmod: x.typmod, collation: tree.collation_of(x)? })
+    }
+    if q.lists is .Some(lists) { for i in 0..columns.len() { columns[i].collation = tree.common_collation(column_of_lists(lists, i))? } }
+    b.now.inner.push(Inner { query: q, tree, columns })
+    b.now.inner.len() - 1
+}
+
+priv fn column_of_lists(lists: [Vec<Bound>], at: u64) -> Vec<Bound> {
+    let out: Vec<Bound> = []
+    for l in lists { out.push(l[at]) }
+    out
+}
+
+/// Checks the query that the binder was made or entered for. Outputs that nothing gave a type become text if they're `settled`.
+pub fn Binder.query(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -> Checked fails { Error } {
+    let s = b.ast.select(id)
+    b.refuse_parts(s)?
+    match s.body {
+        .Query { sources, .. } => {
+            let f = Froms.new()
+            b.read_from(mut f, sources)?
+            let c = b.check_rest(id, settled)?
+            c.froms = .Some(f)
+            c
+        }
+        .Values { rows } => if s.order_by.len == 0 && s.limit.is_none() && s.offset.is_none() { b.check_lists(rows)? } else { b.check_sorted_lists(id, rows)? }
+        .SetOp { .. } => fail b.cannot("this query", sql.NOWHERE)
+    }
+}
+
+/// The rows of VALUES, brought to one type for each column.
+pub fn Binder.check_lists(mut b: Binder, rows: sql.List<sql.Row>) -> Checked fails { Error } {
+    let lists: Vec<Vec<Bound>> = []
+    for i in 0..rows.len {
+        let items = b.ast.row(b.ast.item(rows, i)).items
+        let list: Vec<Bound> = []
+        for j in 0..items.len { list.push(b.value(b.ast.item(items, j), .Values)?) }
+        if i > 0 && list.len() != lists[0].len() { fail b.error("42601", "VALUES lists must all be the same length", b.ast.start(b.ast.item(items, 0))) }
+        lists.push(list)
+    }
+    let c = Checked.new(Targets.new())
+    for j in 0..lists[0].len() {
+        let fit = b.common(column_of_lists(lists, j), "VALUES")?
+        let first = fit[0]
+        for i in 0..fit.len() {
+            lists[i][j] = fit[i]
+            if fit[i].typmod != first.typmod { first.typmod = types.NO_TYPMOD }
+        }
+        c.targets.names.push(values_name(j))
+        c.targets.values.push(first)
+        c.targets.origins.push((0, 0))
+    }
+    c.lists = .Some(lists)
+    c
+}
+
+/// `VALUES .. ORDER BY ..` is a query on the rows.
+priv fn Binder.check_sorted_lists(mut b: Binder, id: sql.Id<sql.Select>, rows: sql.List<sql.Row>) -> Checked fails { Error } {
+    b.enter()
+    let q = b.check_lists(rows)?
+    let tree = b.leave()?
+    let columns: Vec<Column> = []
+    let c = Checked.new(Targets.new())
+    for j in 0..q.targets.values.len() {
+        let x = q.targets.values[j]
+        let collation: Option<types.Collation> = if q.lists is .Some(lists) { tree.common_collation(column_of_lists(lists, j))? } else { .None }
+        columns.push(Column { name: values_name(j), of: x.of ?? .Text, typmod: x.typmod, collation })
+    }
+    b.now.inner.push(Inner { query: q, tree, columns: columns.clone() })
+    let item = b.add_table(Table { schema: "", name: "*VALUES*", columns, origin: .Query { at: (b.now.inner.len() - 1).to_u32() } })
+    let f = Froms.new()
+    let part = f.add(.Table { at: item.tables[0] }, item.tables)
+    f.tops.push(part)
+    b.see(item)?
+    let width = b.now.scope.tables[item.tables[0]].columns.len()
+    for j in 0..width {
+        c.targets.names.push(values_name(j))
+        c.targets.values.push(b.column(Place { table: item.tables[0], column: j.to_u32() }, sql.NOWHERE))
+        c.targets.origins.push((0, 0))
+    }
+    let s = b.ast.select(id)
+    c.sort = b.check_sort(s.order_by, c.targets.names, mut c.targets.values)?
+    for k in c.sort { if k.value.has_aggregates { fail unsupported("aggregates over VALUES", 0) } }
+    b.check_limits(s, mut c)?
+    c.froms = .Some(f)
+    c
+}
+
+// ---- names from further out ----
+
+/// The value that a name means in one of the queries around this one, innermost first. `.None` if none has it.
+fn Binder.from_outside(mut b: Binder, names: sql.Names, at: u32) -> Option<u32> fails { Error } {
+    let k = b.outside.len()
+    while k > 0 {
+        k -= 1
+        if b.outside[k].is_closed { continue }
+        std.mem.swap(mut b.now, mut b.outside[k])
+        let found = try b.named_here(names, at)
+        std.mem.swap(mut b.now, mut b.outside[k])
+        let .Some(node) = found? else { continue }
+        // Every query on the way here is given it by the one around it.
+        for j in k..b.outside.len() {
+            let x = b.outside[j].value_of(node)
+            node = if j + 1 < b.outside.len() { b.outside[j + 1].take_from(x, at) } else { b.now.take_from(x, at) }
+        }
+        b.now.outer_columns += 1
+        return .Some(node)
+    }
+    .None
+}
+
+priv fn Binder.named_here(mut b: Binder, names: sql.Names, at: u32) -> Option<u32> fails { Error } {
+    if b.has_named_column(names)? { .Some(b.own_column(names, at)?) } else { .None }
+}
+
+priv fn Level.value_of(l: Level, id: u32) -> Outer {
+    let n = l.all.nodes[id]
+    Outer { arg: id, of: n.of, typmod: n.typmod, collation: l.plain_collation(id) }
+}
+
+/// The node for a value of the query around it.
+priv fn Level.take_from(mut l: Level, move x: Outer, at: u32) -> u32 {
+    let (of, typmod) = (x.of, x.typmod)
+    let index = l.outers.len()
+    for i in 0..l.outers.len() { if l.outers[i] == x { index = i } }
+    if index == l.outers.len() { l.outers.push(move x) }
+    put(mut l.all, Node { kind: .Outer { index: index.to_u32() }, of, typmod, start: at })
+}
+
+/// The collation that something has because of where it's from, if that isn't the database's.
+fn Level.given_collation(l: Level, k: Kind) -> Option<types.Collation> {
+    match k {
+        .Column { place, .. } => column_at(l.scope, place).collation.clone()
+        .Outer { index } => l.outers[index].collation.clone()
+        .Query { at, gives: .Value | .List, .. } => l.inner[at].columns[0].collation.clone()
+        _ => .None
+    }
+}
+
+/// The same for a column that a join made of two.
+priv fn Level.plain_collation(l: Level, id: u32) -> Option<types.Collation> {
+    match l.all.nodes[id].kind {
+        .Cast { arg, .. } => l.plain_collation(arg)
+        .Coalesce { args } => l.plain_collation(item(l.all, args, 0))
+        k => l.given_collation(k)
+    }
+}
+
+// ---- in expressions ----
+
+/// The node for a query that was just checked.
+priv fn Binder.put_query(mut b: Binder, at: u64, gives: Gives, of: types.Type, typmod: i32, start: u32) -> u32 {
+    let args: Vec<u32> = []
+    for x in b.now.inner[at].tree.outers { args.push(x.arg) }
+    let list = put_ids(mut b.now.all, args)
+    put(mut b.now.all, Node { kind: .Query { at: at.to_u32(), args: list, gives }, of: .Some(of), typmod, start })
+}
+
+/// Its only column.
+priv fn Binder.only_column(b: Binder, at: u64, message: str, position: u32) -> Column fails { Error } {
+    if b.now.inner[at].columns.len() != 1 { fail b.error("42601", message, position) }
+    b.now.inner[at].columns[0].clone()
+}
+
+fn Binder.exists(mut b: Binder, select: sql.Id<sql.Select>, at: u32) -> u32 fails { Error } {
+    let q = b.inner_query(select, true)?
+    b.put_query(q, .Exists, .Bool, types.NO_TYPMOD, at)
+}
+
+fn Binder.scalar(mut b: Binder, select: sql.Id<sql.Select>, at: u32) -> u32 fails { Error } {
+    let q = b.inner_query(select, true)?
+    let c = b.only_column(q, "subquery must return only one column", at)?
+    b.put_query(q, .Value, c.of, c.typmod, at)
+}
+
+/// `ARRAY(SELECT ..)`
+fn Binder.array_of(mut b: Binder, select: sql.Id<sql.Select>, at: u32) -> u32 fails { Error } {
+    let q = b.inner_query(select, true)?
+    let c = b.only_column(q, "subquery must return only one column", at)?
+    if c.of is .Array(_) { fail b.cannot("ARRAY of a query that gives arrays", at) }
+    let .Some(of) = c.of.array() else { fail b.error("42704", "could not find array type for data type ${c.of.name()}", at) }
+    b.put_query(q, .List, of, c.typmod, at)
+}
+
+/// `a IN (SELECT ..)` and `a < ALL (SELECT ..)`. The answer for all rows is that of an operator with an array of them.
+fn Binder.compare_query(mut b: Binder, arg: sql.Id<sql.Expr>, op: Option<sql.Names>, every: bool, select: sql.Id<sql.Select>, at: u32) -> u32 fails { Error } {
+    if b.ast.expr(arg) is .Row { .. } { fail b.cannot("row values", at) }
+    let q = b.inner_query(select, true)?
+    let left = b.expr(arg)?
+    if b.now.inner[q].columns.is_empty() { fail b.error("42601", "subquery has too few columns", at) }
+    let c = b.only_column(q, "subquery has too many columns", at)?
+    let .Some(of) = c.of.array() else { fail b.cannot("a query that gives arrays here", at) }
+    let array = b.put_query(q, .List, of, c.typmod, at)
+    let k = b.keep(left)
+    b.now.slots += 1
+    let slot = b.now.slots - 1
+    let element = put(mut b.now.all, Node { kind: .Slot { slot, counted: false }, of: .Some(c.of), typmod: c.typmod, start: at })
+    let (name, shown): (str, str) = if op is .Some(names) { (b.operator_name(names, b.dotted(names), .Some(k.node), element, at)?, b.dotted(names)) } else { ("=", "=") }
+    let body = b.operator(name, shown, .Some(b.reuse(k)), element, at)?
+    if !(b.node(body).of is .Some(.Bool)) { fail b.error("42804", "operator $shown must return type boolean, not type ${shown_type(b.node(body).of)}", at) }
+    let id = b.add(.Each { slot, array, body, every }, .Bool, leftmost(at, b.at(left)))
+    b.release(k, id)
+}
+
+// ---- once everything was read ----
+
+/// Turns what comes from further out into parameters after the statement's own.
+fn Tree.settle(mut t: Tree, params: [types.Type]) {
+    t.params = params.to_vec()
+    for i in 0..t.all.nodes.len() { if t.all.nodes[i].kind is .Outer { index } { t.all.nodes[i].kind = .Param(params.len().to_u32() + index) } }
+    for i in 0..t.inner.len() { t.inner[i].tree.settle(params) }
+}
+
+/// How a checked expression sorts, if not as the database does.
+priv fn Tree.collation_of(t: Tree, x: Bound) -> Option<types.Collation> fails { Error } {
+    if !is_collated(x.of) || t.all.nodes[x.node].collation == 0 { return .None }
+    .Some(t.all.collations[t.all.nodes[x.node].collation].clone())
+}
