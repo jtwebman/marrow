@@ -488,7 +488,7 @@ None right now.
 
 ### S4-3c1 Definitions as text, as tools read them
 - status: doing
-- deps: S4-3b
+- deps: S3-4d
 - do: defaults, checks, generated columns, constraints and the indexes of keys as the text that `pg_get_expr`, `pg_get_constraintdef` and `pg_get_indexdef` show, because tools compare it with their own schema.
 - done when: random tables have the same text as stock, and it's in the full set.
 - note: all of it is written and the same as stock (`scripts/spell-diff.sh`); only the full set hasn't run yet. `Table.default_text`, `condition_text`, `rule_text` and `index_text` (`pkg/catalog/spelled.blood`) are what the SQL functions call. `expr.Spelling` has the reader's zone, the schemas they needn't name, the sequences' names as SQL writes them, and the budget. A default that's only null has no text, and stock has no row in `pg_attrdef` for it.
