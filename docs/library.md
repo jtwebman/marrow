@@ -12,6 +12,25 @@ marrow app.db "copy t from stdin (format csv)" < rows.csv
 marrow app.db "copy t to stdout" > rows.txt
 ```
 
+## Moving a database to another version
+
+```
+marrow dump old.db all.sql        writes everything into a new file, as SQL
+marrow load new.db all.sql        runs it, or any other script, and stops at the first error
+```
+
+Do the first with the Marrow that made the database, and the second with the new one. Until version 1.0 that can be needed with any release.
+
+- **It's one moment:** the dump is a single transaction. Nobody else can have the file open meanwhile, also no server.
+- **Once `dump` returns with status 0, the script is safe on disk.** It never overwrites a file, and if it fails, nothing is left behind.
+- **Text sorts as it did:** a comment in the dump names the database's collation, and `load` makes the new database with it. `marrow --collation NAME load ..` chooses another. For stock Postgres, make the database with the same one yourself.
+- **`load` first looks whether a dump has its end,** so one that was cut off isn't loaded half. If a statement fails, what came before it stays: delete the new database and start again.
+- **Stock Postgres can load it too,** with `psql -f all.sql`. `scripts/dump-diff.sh` does that with random databases and compares every table, rule and row.
+- **Defaults and checks** mean what they did: `default '02/01/2026'` is written as the date it was. Only a check that was compared with `'now'` can't be kept, and `dump` warns of it.
+- Without a second name, `dump` writes to the output. Don't use `>` for that in Windows PowerShell 5.1, which changes the text.
+
+## What the shell prints
+
 It prints what `psql` prints, character for character: `scripts/shell-diff.sh` compares the two on a list of scripts. The exceptions are on purpose:
 
 - **Control characters in error messages are shown as text** (`\x1B`), as `psql` does only in tables. No stored value can take over your terminal.
