@@ -61,16 +61,7 @@ Only programs on the same computer can connect, because there are no passwords y
 
 [Open an issue](https://github.com/jtwebman/marrow/issues): a wrong answer, a crash, a file that won't open, or something your app needs. What people try to build decides what comes next. We don't take pull requests, but a good report is worth as much.
 
-### Build it yourself
-
-You need [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16 or newer. On Windows that also means the Visual Studio C++ build tools.
-
-```sh
-git clone https://github.com/jtwebman/marrow
-cd marrow
-blood pkg fetch
-blood build marrow_app.main -o marrow      # marrow.exe on Windows
-```
+To build it yourself, see [docs/building.md](docs/building.md).
 
 ## The plan in short
 
