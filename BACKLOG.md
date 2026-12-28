@@ -512,7 +512,8 @@ Before step 5, because everything should work before we test connections and spe
 - status: todo
 - deps: S4-3f
 - note: the user's call (2026-12-27), see `plan.md`.
-- do: stock's functions: `uuidv7()` with its shift, `uuidv4()`, `gen_random_uuid()`, `uuid_extract_version` and `uuid_extract_timestamp`. Those of version 7 made by one server never go backwards, also when the clock does.
+- how: `pkg/calls/chance.blood` has the numbers and UUIDs, tested, but no expression can reach it, because a `Machine` only sees an `Env` that doesn't change. Let these functions be a kind of `Input` that `Machine.run` asks its caller for, as it does for a column in another page: it stops with the arguments in its registers, and one function in `pkg/run` answers with the session's `Chance`, the clock or a sequence, which may have to wait. S6-8 needs the same for `nextval`. Such a call is never folded, never moved out of a row, and never makes a pin. It waits until S4-1f, S4-1g and S6-4 are merged, because it goes through all of `pkg/run`.
+- do: `random()` and its kin, `setseed`, `clock_timestamp()` and `statement_timestamp()`. Stock's functions: `uuidv7()` with its shift, `uuidv4()`, `gen_random_uuid()`, `uuid_extract_version` and `uuid_extract_timestamp`. Those of version 7 made by one server never go backwards, also when the clock does.
 - done when: many threads never get the same one twice, each thread's go up, and the functions match stock.
 
 ### S6-9 Views
@@ -534,12 +535,18 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), and the drivers' programs use an enum.
 
 ### S6-10b `json` and `jsonb`
-- status: todo
+- status: doing
 - deps: S6-10
 - note: the user's idea (2026-12-27): Blood has a very good JSON parser, so these could be much faster than in Postgres. `std.json.Cursor` and `Pull` (0.0.25) read strictly by RFC 8259, 32 bytes at a time, without building a tree. Postgres differs where it matters, so test each: numbers keep every digit, `jsonb` sorts its keys by length and then bytes and keeps the last of two equal ones, `json` keeps its text, `\u0000` is refused in `jsonb`, and error messages and depth.
-- do: `json` as text, checked in one pass. `jsonb` in a layout of our own: sorted keys and places to jump to, so that a field is found without reading the rest, also in a value of many pages (`docs/storage.md`, reading a value in part). Every operator and function, `jsonpath`, the SQL/JSON functions, and an index for `@>` and `?`.
-- done when: random documents and paths give the same as stock, the parsers and the reader of stored bytes have fuzz tests, damaged bytes never trap, and reading one field of a 10 MB document reads only the pages it needs.
-- note: the core is done (`pkg/jsonb`, `docs/json.md`, `scripts/json-diff.sh`): text, binary, reading in parts, every operator and function but `jsonpath`. Left: `jsonpath`, the SQL/JSON functions, plugging it into SQL and storage, and the index. Use `Containment.step` where a query must be cancellable.
+- do: `json` as text, checked in one pass. `jsonb` in a layout of our own: sorted keys and places to jump to. Both in columns, casts, parameters, `COPY`, arrays, keys and system tables, with every operator and function that gives one value.
+- done when: random documents, paths and expressions give the same as stock, the parsers and the reader of stored bytes have fuzz tests, damaged bytes never trap, and the drivers' programs use both types.
+- note: `pkg/types/jsonb` (the layout), `pkg/types/json.blood` (values and sort keys), `pkg/calls/json.blood` (functions), `docs/json.md`. Compare with `scripts/json-diff.sh` and `scripts/expr-diff.sh SEED COUNT json`. Waits for the full set.
+
+### S6-10d The rest of JSON
+- status: todo
+- deps: S6-10b, S6-2, S6-4
+- do: in this order: `json_agg`, `jsonb_agg` and the two that make objects, which ORMs use to load related rows in one query; the functions that give rows, in `FROM` and in the select list; `UPDATE .. SET doc['a'] = ..`; reading one field of a long value without reading the rest (`Finder` in `pkg/types/jsonb`); an index for `@>` and `?`; `jsonpath` with its functions and operators; the SQL standard's functions, `IS JSON` and `JSON_TABLE`. Use `Containment.step` where a query must be cancellable.
+- done when: each gives the same as stock for random documents, and reading one field of a 10 MB document reads only the pages it needs.
 
 ### S6-11 Window functions
 - status: todo

@@ -3,6 +3,7 @@ Then all three must have the same tables, rules and rows. Run it through scripts
 
 dump_diff.py SEED COUNT MARROW
 """
+import json
 import os
 import random
 import subprocess
@@ -31,6 +32,13 @@ def quoted(name):
     return '"' + name.replace('"', '""') + '"'
 
 
+def document(r):
+    text = lambda: r.choice(TEXTS).replace("\x01", "")
+    value = r.choice([None, True, 1, 1.5, text(), [text(), 1, None], {}, [], {text(): text(), "b": [1, {"c": text()}], "a": 2}])
+    s = json.dumps(value, ensure_ascii=r.random() < 0.5, indent=r.choice([None, None, 2]))
+    return literal(r.choice([s, s, "1.500", '{"b" : 1.0,  "a":[ ]}']))
+
+
 def moment(r):
     return "%04d-%02d-%02d %02d:%02d:%02d.%06d" % (r.randint(1950, 2090), r.randint(1, 12), r.randint(1, 28), r.randint(0, 23), r.randint(0, 59), r.randint(0, 59), r.choice([0, 500000, 123456]))
 
@@ -49,12 +57,34 @@ VALUES = {
     "interval day to second(2)": lambda r: "'%d days 1.236 s'" % r.randint(-9, 9), "uuid": lambda r: "'%032x'" % r.getrandbits(128), "bytea": lambda r: "'\\x%s'" % bytes(r.getrandbits(8) for _ in range(r.randint(0, 6))).hex(),
     "int[]": lambda r: r.choice(["'{}'", "'{1,null,-3}'", "'{{1,2},{3,4}}'", "'[0:1]={5,6}'"]), "text[]": lambda r: "array[%s]" % ", ".join(literal(r.choice(TEXTS)) for _ in range(r.randint(1, 3))),
     "varchar(3)[]": lambda r: "'{ab,\"c d\"}'", "timestamptz[]": lambda r: "array['%s'::timestamptz]" % moment(r), '"char"': lambda r: "'x'", "name": lambda r: "'some name'",
+    "json": document, "jsonb": document, "jsonb[]": lambda r: "array[%s::jsonb, null]" % document(r),
 }
 DEFAULTS = {
     "timestamptz": ["now()", "current_timestamp", "'02/01/2026 12:00'", "'03/02/2026'::date", "now() + interval '1 day'", "'2026-07-01 12:00+02'"], "timestamp": ["localtimestamp", "'02/01/2026 12:00'"],
     "date": ["current_date", "'02/01/2026'", "'2026-02-01'"], "text": ["'a' || 'b'", "upper('x')", "'-- x'", "null", "current_user"], "int": ["1 + 2", "(3)", "'7'", "-5", "case when true then 4 end -- four\n"],
     "timestamptz[]": ["array['02/01/2026 12:00'::timestamptz]"],
 }
+
+
+# Expressions for indexes.
+FORMS = {
+    "int": ["(%s + 1)", "abs(%s)", "((%s))"], "text": ["lower(%s)", "(%s || E'\\\\''')", "length(%s)"], "timestamptz": ["(%s > '02/01/1999 01:30')"], "date": ["(%s - '03/02/1950'::date)"],
+    "json": ["(%s->>'a')", "(%s #>> '{a,b}')"], "jsonb": ["(%s->>'a')", "((%s->'b')::text)", "(%s ? 'it''s')"],
+}
+
+
+def index(r, table, columns):
+    keys = []
+    for c, of in r.sample(columns, min(len(columns), r.choice([1, 1, 2, 3]))):
+        c, is_text = quoted(c), of.startswith(("text", "varchar", "char(")) and not of.endswith("]")
+        key = r.choice(["%s", "%s", "(%s is null)"] + FORMS.get(of, [])).replace("%s", c)
+        if is_text and not key.startswith("length") and not key.endswith("is null)"):
+            key += r.choice(["", "", " collate " + quoted(r.choice(COLLATIONS))]) + (r.choice(["", "", " text_pattern_ops", " text_ops"]) if of == "text" else "")
+        keys.append(key + r.choice(["", "", " desc", " nulls first", " desc nulls last", " asc nulls last"]))
+    c, of = r.choice(columns)
+    out = "create %sindex %son %s (%s)" % (r.choice(["", "", "", "unique "]), r.choice(["", "", quoted(r.choice(NAMES) + "?") + " "]), table, ", ".join(keys))
+    out += r.choice(["", "", "", " include (%s)" % quoted(c)]) + r.choice(["", "", "", " nulls not distinct"]) + r.choice(["", "", "", " with (fillfactor=80)"])
+    return out + r.choice(["", "", " where " + r.choice(CHECKS.get(of, ["%s is not null"])).replace("%%", "%").replace("%s", quoted(c))])
 
 
 def database(r):
@@ -72,17 +102,20 @@ def database(r):
                 item += " collate " + quoted(r.choice(COLLATIONS))
             if r.random() < 0.3:
                 item += " default " + r.choice(DEFAULTS.get(of, []) + [VALUES[of](r)])
-            if r.random() < 0.2:
+            if r.random() < 0.2 and of != "json":
                 item += r.choice([" not null", " constraint %s not null" % quoted(r.choice(NAMES)), " unique"])
             if of in CHECKS and r.random() < 0.4:
                 item += r.choice(["", " constraint " + quoted(r.choice(NAMES) + "!")]) + " check (" + r.choice(CHECKS[of]).replace("%%", "%").replace("%s", quoted(c)) + ")"
             items.append(item)
-        if columns and r.random() < 0.5:
-            key = r.sample([c for c, _ in columns], r.randint(1, min(3, len(columns))))
+        fit = [c for c, of in columns if of != "json"]
+        if fit and r.random() < 0.5:
+            key = r.sample(fit, r.randint(1, min(3, len(fit))))
             items.append(r.choice(["", "constraint k "]) + "primary key (%s)" % ", ".join(map(quoted, key)) + r.choice(["", " with (fillfactor=80)"]))
-        if columns and r.random() < 0.3:
-            items.append("unique %s(%s)" % (r.choice(["", "nulls not distinct "]), ", ".join(map(quoted, r.sample([c for c, _ in columns], 1)))))
+        if fit and r.random() < 0.3:
+            items.append("unique %s(%s)" % (r.choice(["", "nulls not distinct "]), ", ".join(map(quoted, r.sample(fit, 1)))))
         out.append("create table %s (%s)%s" % (full, ", ".join(items), r.choice(["", "", " with (fillfactor=60)"])))
+        for _ in range(r.choice([0, 0, 1, 2, 3]) if columns else 0):
+            out.append(index(r, full, columns))
         for _ in range(r.choice([0, 1, 5, 20]) if columns else 0):
             out.append("insert into %s values (%s)" % (full, ", ".join("null" if r.random() < 0.15 else VALUES[of](r) for _, of in columns)))
     return out
@@ -95,6 +128,7 @@ LOOKS = [
        where c.relkind = 'r' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, a.attnum""",
     """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), coalesce((select reloptions::text from pg_class x where x.oid = c.conindid), '')
        from pg_constraint c join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
+    "select schemaname, tablename, indexname, indexdef from pg_indexes where schemaname !~ '^pg_' and schemaname <> 'information_schema' order by 1, 2, 3",
 ]
 
 

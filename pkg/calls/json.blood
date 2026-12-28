@@ -1,0 +1,247 @@
+/// Functions of `json` and `jsonb`. The first argument, or the answer, says which.
+namespace calls
+
+@derive(Copy, Eq)
+priv enum JsonOp {
+    /// `->` and `->>`: one field or element.
+    Get
+    /// `#>` and `#>>`, and subscripts: the path as an array, or one argument for each step.
+    GetPath
+    Exists, ExistsAny, ExistsAll, Contains, Contained
+    Concat, Delete, DeletePath, Set, SetLax, Insert, StripNulls
+    TypeOf, Count, Pretty
+    BuildObject, BuildArray, FromArrays, FromValue, FromArray
+}
+
+priv fn of_json(e: types.jsonb.Error) -> Failure { of_value(.Json(e.clone())) }
+
+priv fn is_true(args: [types.Value], i: u64) -> bool { i < args.len() && args[i] is .Bool(true) }
+
+priv fn document(args: [types.Value], i: u64) -> [u8] from { args } {
+    match args[i] {
+        .Jsonb(b) => b[..]
+        _ => {
+            assert false
+            b""
+        }
+    }
+}
+
+/// The texts of an array, or those of all arguments from `from` on.
+priv fn names_in(args: [types.Value], from: u64) -> Vec<Option<str>> {
+    let names: Vec<Option<str>> = []
+    for i in from..args.len() {
+        match args[i] {
+            .Array(a) => for k in 0..a.len() { names.push(if a.get(k) is .Text(s) { .Some(s.clone()) } else { .None }) }
+            .Text(s) => names.push(.Some(s.clone()))
+            _ => names.push(.None)
+        }
+    }
+    names
+}
+
+priv fn on_json(f: JsonOp, of: types.Type, args: [types.Value], env: types.Env) -> types.Value fails { Failure } {
+    match f {
+        .Get => return get_json(args[0], [match args[1] { .Int4(x) => .Element(x.to_i64()), _ => .Field(text(args, 1).to_owned()) }], of)?
+        .GetPath => {
+            if args[0].is_null() || args.len() == 2 && args[1].is_null() { return .Null }
+            let path: Vec<types.jsonb.Place> = []
+            for name in names_in(args, 1) {
+                let .Some(s) = name else { return .Null }
+                path.push(.Either(s.clone()))
+            }
+            return get_json(args[0], path, of)?
+        }
+        .BuildObject => return build_object(of, args, env)?
+        .BuildArray => return build_array(of, args, env)?
+        .FromArrays => return object_of_texts(of, args)?
+        .FromValue => return if of is .Json { .Json(json_text(args[0], env)) } else { .Jsonb(jsonb_value(args[0], env)?) }
+        .FromArray => {
+            let out = std.bytes.Bytes.new()
+            if args[0] is .Array(a) { a.push_json(mut out, if is_true(args, 1) { ",\n " } else { "," }, env) }
+            return .Json(std.text.from_utf8_lossy(out.into_vec()))
+        }
+        .SetLax => return set_lax(args)?
+        .Delete if args[0].is_null() => return .Null
+        _ => {}
+    }
+    if args[0] is .Json(s) {
+        return try { match f {
+            .TypeOf => types.Value.Text(types.jsonb.json_type(s)?)
+            .Count => .Int4(types.jsonb.json_array_length(s)?.to_i32())
+            _ => .Json(types.jsonb.json_strip_nulls(s, is_true(args, 1))?)
+        } } catch { e => fail of_json(e) }
+    }
+    let v = document(args, 0)
+    try { match f {
+        .TypeOf => types.Value.Text(types.jsonb.kind(v)?.name().clone())
+        .Count => .Int4(types.jsonb.array_length(v)?.to_i32())
+        .Pretty => .Text(types.jsonb.pretty(v)?)
+        .Exists => .Bool(types.jsonb.exists(v, text(args, 1))?)
+        .ExistsAny => .Bool(types.jsonb.exists_any(v, names_in(args, 1))?)
+        .ExistsAll => .Bool(types.jsonb.exists_all(v, names_in(args, 1))?)
+        .Contains => .Bool(types.jsonb.contains(v, document(args, 1))?)
+        .Contained => .Bool(types.jsonb.contains(document(args, 1), v)?)
+        .Concat => .Jsonb(types.jsonb.concat(v, document(args, 1))?)
+        .Delete => .Jsonb(if args.len() == 2 && args[1] is .Int4(i) { types.jsonb.without_element(v, i.to_i64())? } else { types.jsonb.without_all(v, names_in(args, 1))? })
+        .DeletePath => .Jsonb(types.jsonb.without_path(v, names_in(args[..2], 1))?)
+        .Set => .Jsonb(types.jsonb.set(v, names_in(args[..2], 1), document(args, 2), is_true(args, 3))?)
+        .Insert => .Jsonb(types.jsonb.insert(v, names_in(args[..2], 1), document(args, 2), is_true(args, 3))?)
+        _ => .Jsonb(types.jsonb.strip_nulls(v, is_true(args, 1))?)
+    } } catch { e => fail of_json(e) }
+}
+
+/// `of` is `Text` for the operators that give text.
+priv fn get_json(from: types.Value, path: [types.jsonb.Place], of: types.Type) -> types.Value fails { Failure } {
+    try {
+        match from {
+            .Json(s) => match types.jsonb.json_get(s, path, of is .Text)? {
+                .Some(found) => if of is .Text { types.Value.Text(found.clone()) } else { .Json(found.clone()) }
+                .None => .Null
+            }
+            .Jsonb(b) => {
+                let .Some(found) = types.jsonb.find(b, path)? else { return .Null }
+                if of is .Text { if types.jsonb.unquoted(found)? is .Some(s) { types.Value.Text(s.clone()) } else { .Null } } else { .Jsonb(found.to_vec()) }
+            }
+            _ => .Null
+        }
+    } catch { e => fail of_json(e) }
+}
+
+/// `use_json_null` and so on: what a null for the new value does.
+priv const LAX_WAYS: str = "null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\""
+
+priv fn set_lax(args: [types.Value]) -> types.Value fails { Failure } {
+    if args[0].is_null() || args[1].is_null() || args[3].is_null() { return .Null }
+    let given: Vec<types.Value> = [args[0].clone(), args[1].clone(), args[2].clone(), args[3].clone()]
+    if args[4].is_null() { fail failed("22023", LAX_WAYS) }
+    if args[2].is_null() {
+        match text(args, 4) {
+            "use_json_null" => given[2] = .Jsonb(try { types.jsonb.parse("null")? } catch { e => fail of_json(e) })
+            "delete_key" => return on_json(.DeletePath, .Jsonb, given, types.Env.new(0, types.Zone.utc()))?
+            "return_target" => return args[0].clone()
+            "raise_exception" => {
+                let told = detailed(failed("22004", "JSON value must not be null"), "Exception was raised because null_value_treatment is \"raise_exception\".")
+                fail hinted(told, "To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.")
+            }
+            _ => fail failed("22023", LAX_WAYS)
+        }
+    }
+    on_json(.Set, .Jsonb, given, types.Env.new(0, types.Zone.utc()))?
+}
+
+priv fn json_text(v: types.Value, env: types.Env) -> str {
+    let out = std.bytes.Bytes.new()
+    v.push_json(mut out, env)
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+priv fn jsonb_value(v: types.Value, env: types.Env) -> Vec<u8> fails { Failure } {
+    if v is .Jsonb(b) { return b.clone() }
+    try { types.jsonb.parse(json_text(v, env))? } catch { e => fail of_json(e) }
+}
+
+/// The name a value gives when it's a key.
+priv fn key_text(v: types.Value, env: types.Env) -> str fails { Failure } {
+    match v {
+        .Array(_) | .Json(_) | .Jsonb(_) => fail failed("22023", "key value must be scalar, not array, composite, or json")
+        .Bool(x) => if x { "true" } else { "false" }
+        .Timestamp(_) | .Timestamptz(_) => {
+            let quoted = json_text(v, env)
+            quoted[1..quoted.len() - 1].clone()
+        }
+        _ => v.to_text(env)
+    }
+}
+
+priv fn build_object(of: types.Type, args: [types.Value], env: types.Env) -> types.Value fails { Failure } {
+    if args.len() % 2 != 0 {
+        fail hinted(failed("22023", "argument list must have even number of elements"), "The arguments of ${of.name()}_build_object() must consist of alternating keys and values.")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..args.len() {
+        if i % 2 == 1 {
+            args[i].push_json(mut out, env)
+            continue
+        }
+        if args[i].is_null() { fail if of is .Json { failed("22004", "null value not allowed for object key") } else { failed("22023", "argument ${i + 1}: key must not be null") } }
+        if i > 0 { out.push_str(", ") }
+        types.push_json_text(mut out, std.bytes.of_str(key_text(args[i], env)?))
+        out.push_str(" : ")
+    }
+    out.push_byte('}')
+    as_document(of, move out)?
+}
+
+priv fn build_array(of: types.Type, args: [types.Value], env: types.Env) -> types.Value fails { Failure } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..args.len() {
+        if i > 0 { out.push_str(", ") }
+        args[i].push_json(mut out, env)
+    }
+    out.push_byte(']')
+    as_document(of, move out)?
+}
+
+priv fn as_document(of: types.Type, move out: std.bytes.Bytes) -> types.Value fails { Failure } {
+    let made = std.text.from_utf8_lossy(out.into_vec())
+    if of is .Json { return .Json(made) }
+    .Jsonb(try { types.jsonb.parse(made)? } catch { e => fail of_json(e) })
+}
+
+priv fn bad_shape(message: str) -> Failure { failed("2202E", message) }
+
+/// `json_object`: keys and values one after another, or in rows of two, or in two arrays.
+priv fn object_of_texts(of: types.Type, args: [types.Value]) -> types.Value fails { Failure } {
+    let .Array(a) = args[0] else { return .Null }
+    let names = names_in(args[..1], 0)
+    let values: Vec<Option<str>> = []
+    let step: u64 = 1
+    if args.len() == 2 {
+        let .Array(b) = args[1] else { return .Null }
+        if a.dim_count() > 1 || a.dim_count() != b.dim_count() { fail bad_shape("wrong number of array subscripts") }
+        if a.len() != b.len() { fail bad_shape("mismatched array dimensions") }
+        values = names_in(args[1..], 0)
+    } else {
+        step = 2
+        match a.dim_count() {
+            0 | 1 => if a.len() % 2 != 0 { fail bad_shape("array must have even number of elements") }
+            2 => if a.dim(1).len != 2 { fail bad_shape("array must have two columns") }
+            _ => fail bad_shape("wrong number of array subscripts")
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let i: u64 = 0
+    while i < names.len() {
+        let .Some(name) = names[i] else { fail failed("22004", "null value not allowed for object key") }
+        if i > 0 { out.push_str(", ") }
+        types.push_json_text(mut out, std.bytes.of_str(name))
+        out.push_str(" : ")
+        let value: Option<str> = if step == 2 { names[i + 1].clone() } else { values[i].clone() }
+        if value is .Some(s) { types.push_json_text(mut out, std.bytes.of_str(s)) } else { out.push_str("null") }
+        i += step
+    }
+    out.push_byte('}')
+    as_document(of, move out)?
+}
+
+/// At least how much memory the answer takes. Any byte of a string may become six.
+priv fn json_room(f: JsonOp, args: [types.Value]) -> u64 {
+    match f {
+        .TypeOf | .Count | .Exists | .ExistsAny | .ExistsAll | .Contains | .Contained => 0
+        .Pretty => if args[0] is .Jsonb(b) { types.jsonb.pretty_room(b) ?? 0 } else { 0 }
+        .BuildObject | .BuildArray | .FromArrays | .FromValue | .FromArray => {
+            let n: u64 = 0
+            for v in args { n += 8 + if v is .Json(_) | .Jsonb(_) { v.text_room() } else { 6 * v.text_room() } }
+            n
+        }
+        _ => {
+            let n: u64 = 0
+            for v in args { n += v.text_room() }
+            2 * n
+        }
+    }
+}
