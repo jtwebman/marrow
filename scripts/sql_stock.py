@@ -490,6 +490,8 @@ def sequence_options(items):
         name, arg = d["defname"], d["arg"]
         if name == "cycle":
             name, arg = "cycle" if arg == "true" else "no-cycle", ""
+        elif name == "generated":
+            name, arg = "generated-always" if arg == "97" else "generated-by-default", ""
         elif name in ("logged", "unlogged"):
             raise Unknown(name)
         elif isinstance(arg, dict):
@@ -522,9 +524,10 @@ def foreign_key(c):
 def constraint(c):
     kind = int(c["contype"])
     keys = name_list(c["keys"]) if c["keys"] else ""
-    plain = {"is_no_inherit": "false", "without_overlaps": "false", "including": None, "indexname": None, "indexspace": None}
+    plain = {"is_no_inherit": "false", "without_overlaps": "false", "including": None, "indexspace": None}
     if kind != 9:
-        plain |= {"deferrable": "false", "initdeferred": "false", "skip_validation": "false"}
+        plain |= {"deferrable": "false", "initdeferred": "false"}
+    index = f" :index {word(c['indexname'])}" if c["indexname"] is not None else ""
     if any(c[k] != v for k, v in plain.items()) or (kind == 5 and c["is_enforced"] == "false"):
         raise Unknown("constraint")
     if kind == 0:
@@ -536,9 +539,9 @@ def constraint(c):
     elif kind == 5:
         rule = "check " + expr(c["raw_expr"])
     elif kind == 6:
-        rule = "primary-key" + keys
+        rule = "primary-key" + keys + index
     elif kind == 7:
-        rule = "unique" + keys + (" :nulls-not-distinct" if c["nulls_not_distinct"] == "true" else "")
+        rule = "unique" + keys + index + (" :nulls-not-distinct" if c["nulls_not_distinct"] == "true" else "")
     elif kind == 3:
         rule = " ".join(["identity", ":always"][: 2 if c["generated_when"] in ("a", "97") else 1] + sequence_options(c["options"]))
         return group("constraint", ":name " + word(c["conname"]) if c["conname"] is not None else "", rule) + at(c)
@@ -551,7 +554,7 @@ def constraint(c):
     else:
         raise Unknown("constraint")
     return group("constraint", ":name " + word(c["conname"]) if c["conname"] is not None else "", rule,
-                 settings("options", c["options"])) + at(c)
+                 settings("options", c["options"]), ":not-valid" if kind != 9 and c["skip_validation"] == "true" else "") + at(c)
 
 
 def keys(label, items):
@@ -560,6 +563,65 @@ def keys(label, items):
                  settings("class-options", k["opclassopts"]), ["", ":asc", ":desc"][int(k["ordering"])],
                  ["", ":nulls-first", ":nulls-last"][int(k["nulls_ordering"])]) + at(k) for k in items or []]
     return labelled(label, "(" + " ".join(out) + ")" if out else "")
+
+
+def column(e):
+    if e["node"] != "COLUMNDEF" or e["compression"] or e["storage_name"] or e["fdwoptions"]:
+        raise Unknown(e["node"])
+    collation = ":collate " + names(e["collClause"]["collname"]) if e["collClause"] else ""
+    return group("column", word(e["colname"]), type_name(e["typeName"]), collation, *[constraint(c) for c in e["constraints"] or []]) + at(e)
+
+
+def role(r):
+    how = int(r["roletype"])
+    return word(r["rolename"]) if how == 0 else ["", "CURRENT_ROLE", "CURRENT_USER", "SESSION_USER", "PUBLIC"][how]
+
+
+# Numbers of `ObjectType` and `AlterTableType`
+KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence"}
+PLAIN_ACTIONS = {"4": "drop-not-null", "5": "set-not-null", "7": "drop-expression", "13": "drop-column", "20": "validate", "22": "drop-constraint", "64": "drop-identity"}
+
+
+def kind_of(n):
+    if n not in KIND:
+        raise Unknown("kind")
+    return KIND[n]
+
+
+def action(c):
+    kind, d = c["subtype"], c["def"]
+    name = word(c["name"]) if c["name"] is not None else ""
+    if kind == "0":
+        return group("add", column(d), flag(c["missing_ok"], "if-not-exists"))
+    if kind == "2":
+        return group("set-default", name, expr(d)) if d else group("drop-default", name)
+    if kind in PLAIN_ACTIONS:
+        return group(PLAIN_ACTIONS[kind], name, flag(c["missing_ok"], "if-exists"), ":cascade" if c["behavior"] == "1" else "")
+    if kind == "6":
+        return group("set-expression", name, expr(d))
+    if kind == "16":
+        return group("add", constraint(d))
+    if kind == "24":
+        collation = ":collate " + names(d["collClause"]["collname"]) if d["collClause"] else ""
+        return group("set-type", name, type_name(d["typeName"]), collation, optional("using", d["raw_default"]))
+    if kind == "26":
+        return group("owner", role(c["newowner"]))
+    if kind in ("34", "35"):
+        return group("set" if kind == "34" else "reset", settings("options", d))
+    if kind == "62":
+        return group("add-identity", name, constraint(d))
+    if kind == "63":
+        return group("set-identity", name, *sequence_options(d))
+    raise Unknown("action")
+
+
+def commented(n):
+    if n["objtype"] == "41":
+        what = "constraint"
+    else:
+        what = "column" if n["objtype"] == "6" else kind_of(n["objtype"])
+    name = names(n["object"]) if isinstance(n["object"], list) else word(n["object"])
+    return group("comment", what, name, ":is " + quote(n["comment"]) if n["comment"] is not None else "")
 
 
 def create_table(n):
@@ -572,12 +634,8 @@ def create_table(n):
     for e in n["tableElts"] or []:
         if e["node"] == "CONSTRAINT":
             constraints.append(constraint(e))
-        elif e["node"] == "COLUMNDEF" and not e["compression"] and not e["storage_name"] and not e["fdwoptions"]:
-            collation = ":collate " + names(e["collClause"]["collname"]) if e["collClause"] else ""
-            columns.append(group("column", word(e["colname"]), type_name(e["typeName"]), collation,
-                                 *[constraint(c) for c in e["constraints"] or []]) + at(e))
         else:
-            raise Unknown(e["node"])
+            columns.append(column(e))
     return group("create-table", table(n["relation"]), flag(n["if_not_exists"], "if-not-exists"), *columns, *constraints,
                  settings("options", n["options"]))
 
@@ -645,17 +703,28 @@ def statement(n):
                      keys("include", n["indexIncludingParams"]), flag(n["unique"], "unique"), flag(n["nulls_not_distinct"], "nulls-not-distinct"),
                      flag(n["if_not_exists"], "if-not-exists"), settings("options", n["options"]), optional("where", n["whereClause"]))
     if kind == "CREATESCHEMASTMT" and not n["schemaElts"]:
-        role = n["authrole"]
-        if role:
-            how = int(role["roletype"])
-            role = ":owner " + (word(role["rolename"]) if how == 0 else ["", "CURRENT_ROLE", "CURRENT_USER", "SESSION_USER", "PUBLIC"][how])
-        return group("create-schema", word(n["schemaname"]) if n["schemaname"] is not None else "", role, flag(n["if_not_exists"], "if-not-exists"))
+        owner = ":owner " + role(n["authrole"]) if n["authrole"] else ""
+        return group("create-schema", word(n["schemaname"]) if n["schemaname"] is not None else "", owner, flag(n["if_not_exists"], "if-not-exists"))
     if kind == "CREATESEQSTMT":
         if n["ownerId"] != "0" or n["for_identity"] != "false":
             raise Unknown("sequence")
         return group("create-sequence", table(n["sequence"]), flag(n["if_not_exists"], "if-not-exists"), *sequence_options(n["options"]))
     if kind == "ALTERSEQSTMT":
         return group("alter-sequence", table(n["sequence"]), flag(n["missing_ok"], "if-exists"), *sequence_options(n["options"]))
+    if kind == "ALTERTABLESTMT":
+        return group("alter-" + kind_of(n["objtype"]), table(n["relation"]), flag(n["missing_ok"], "if-exists"), *[action(c) for c in n["cmds"]])
+    if kind == "RENAMESTMT":
+        what = {"6": "column-of-" + KIND.get(n["relationType"], "?"), "41": "constraint"}.get(n["renameType"]) or kind_of(n["renameType"])
+        if what == "schema":
+            return group("rename-schema", word(n["subname"]), ":to " + word(n["newname"]))
+        return group("rename-" + what, table(n["relation"]), flag(n["missing_ok"], "if-exists"),
+                     word(n["subname"]) if n["subname"] is not None else "", ":to " + word(n["newname"]))
+    if kind == "ALTEROBJECTSCHEMASTMT":
+        return group("set-schema-of-" + kind_of(n["objectType"]), table(n["relation"]), flag(n["missing_ok"], "if-exists"), ":to " + word(n["newschema"]))
+    if kind == "ALTEROWNERSTMT" and n["objectType"] == "37":
+        return group("set-owner-of-schema", word(n["object"]), ":to " + role(n["newowner"]))
+    if kind == "COMMENTSTMT":
+        return commented(n)
     if kind == "DROPSTMT":
         what = DROPPED.get(n["removeType"])
         if not what or n["concurrent"] == "true":
