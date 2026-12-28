@@ -7,6 +7,12 @@ P = ["create table p (a int primary key, b int unique)", "create table c (x int,
 BOTH = ["select * from p order by a", "select * from c order by x, y"]
 
 CHOSEN = [
+    # other expressions
+    ["create table t (a int primary key, b int generated always as (a * 2) stored, c text)", "insert into t values (1), (2), (3)", "alter table t alter b set expression as (a * 3)", "select * from t order by a", "insert into t values (4)", "update t set a = 9 where a = 1", "select * from t order by a", "alter table t alter b set expression as (length(c))", "select * from t order by a", "alter table t alter b set expression as (nope)", "alter table t alter b set expression as (b + 1)", "alter table t alter b set expression as (random())", "alter table t alter b set expression as ('x')", "alter table t alter b set expression as (c)", "alter table t alter c set expression as (a)", "alter table t alter nope set expression as (a)", "alter table t alter b set expression as (a / (a - 2))", "select * from t order by a"],
+    ["create table t (a int primary key, b int not null generated always as (a) stored unique check (b > 0))", "create index i on t (b desc) where b < 5", "create index j on t ((b + a))", "insert into t values (1), (2), (3)", "alter table t alter b set expression as (a / 3)", "alter table t alter b set expression as (a - 3)", "alter table t alter b set expression as (nullif(a, 2))", "alter table t alter b set expression as (4 - a)", "select * from t where b = 1", "select * from t where b + a = 4 order by a", "insert into t values (4)", "insert into t values (-1)", "select * from t order by b"],
+    ["create table t (a int, b int generated always as (a) stored)", "insert into t values (1), (2)", "alter table t alter b set expression as (d), add d int default 7", "select * from t order by a", "alter table t add c int, alter b set expression as (a + coalesce(c, 1)), alter b type bigint", "select * from t order by a", "alter table t alter b type text, alter b set expression as (a || '!')", "select * from t order by a", "alter table t add e int generated always as (a) stored, alter e set expression as (a * 10)", "select * from t order by a", "alter table t alter b set expression as (a::text), alter b set expression as (d::text)", "select * from t order by a", "alter table t alter b drop expression, alter b set expression as ('5')", "alter table t alter b set expression as (null)", "select * from t order by a", "alter table t drop a, alter b set expression as (a::text)"],
+    ["create table t (a int primary key, b int generated always as (a + 1) stored references t)", "insert into t values (0)", "create table p (b int generated always as (x * 2) stored primary key, x int)", "insert into p (x) values (1), (2)", "create table q (a int references p)", "insert into q values (2)", "alter table p alter b set expression as (x * 3)", "alter table p alter b set expression as (4 / x)", "select * from p order by b", "insert into q values (1)", "alter table p alter b set expression as (x)", "insert into q values (4)"],
+    ["create table t (a int, b int generated always as (a) stored)", "insert into t select i, default from generate_series(1, 40) i", "begin", "alter table t alter b set expression as (-a)", "select min(b), max(b) from t", "rollback", "select min(b), max(b) from t", "@2 begin isolation level repeatable read", "@2 select sum(b) from t", "alter table t alter b set expression as (-a)", "@2 select sum(b) from t", "@2 commit", "@2 select sum(b) from t"],
     # other types
     ["create type mood as enum ('sad', 'ok')", "create table t (a mood[], b mood, c int, primary key (a), unique (b))", "insert into t values ('{sad}', 'ok', 1), ('{ok,null}', 'sad', 2)", "create index i on t (b, a)", "alter table t alter a type text, alter b type varchar(3)", "select * from t order by a", "alter table t alter a type mood[] using a::mood[], alter b type mood using 'ok'", "alter table t alter a type mood[] using a::mood[], alter b type mood using b::mood", "select * from t order by a", "select a from t where b = 'ok'", "drop type mood", "drop type mood cascade", "select * from t"],
     ["create table t (a int primary key, b text, c varchar(5), d numeric(6,2) default 5, e text default '7')", "insert into t values (1, '10', 'x', 1.25), (2, '-3', null, null)", "alter table t alter b type int", "alter table t alter b type int using b", "alter table t alter b type int using b::int", "select * from t order by b", "alter table t alter c type varchar(20), alter d type numeric(8,2)", "update t set c = repeat('y', 15), d = 123456.78 where a = 2", "alter table t alter c type varchar(3)", "alter table t alter c type varchar(3) using c::varchar(3)", "alter table t alter d type int", "select * from t order by a", "alter table t alter e type int", "alter table t alter e drop default, alter e type int using e::int, alter e set default 9", "insert into t (a) values (3)", "select * from t order by a"],
@@ -148,8 +154,8 @@ CHOSEN = [
     U + ["begin", "select * from t where a = 1 for update", "alter table t add primary key (a)", "@2 update t set b = 0 where a = 1", "update t set b = 5 where a = 1", "commit"] + SEE,
 ]
 
-# How far we are: 1 for what touches no row, 2 for what looks at all rows, 3 for what changes them, 4 for primary keys, 5 for other types.
-READY = 5
+# How far we are: 1 for what touches no row, 2 for what looks at all rows, 3 for what changes them, 4 for primary keys, 5 for other types, 6 for other expressions.
+READY = 6
 TYPES = ["int", "int", "int", "text", "bigint", "numeric(6,2)", "varchar(4)"]
 
 
@@ -164,7 +170,7 @@ class Table:
     """What a random script believes that table t has. It may be wrong once a transaction is rolled back, which only makes for more mistakes."""
 
     def __init__(self, r):
-        self.r, self.columns, self.serial = r, {}, 0
+        self.r, self.columns, self.serial, self.made = r, {}, 0, []
         for name in "abc"[: r.choice([2, 3, 3])]:
             self.columns[name] = "int" if name == "a" else r.choice(TYPES)
         self.key = r.random() < 0.6
@@ -194,6 +200,7 @@ class Table:
                 same = r.choice([value(r, of)] * 6 + ["(random() * 0)::int", "nextval('s') * 0 + 1", "coalesce(%s, 1 + 2)" % value(r, of) if "int" in of else "null"])
                 if whole and r.random() < 0.15:
                     self.columns[c] = "int"
+                    self.made.append(c)
                     return "add %s int generated always as (%s + 1) stored%s" % (c, r.choice(whole), r.choice(["", "", " unique", " not null"]))
                 return "add %s %s default %s%s" % (c, of, same, r.choice(["", "", "", " not null", " unique", " check (%s is not null)" % c, " check (%s = %s)" % (c, value(r, of)), " references p"]))
             return "add %s %s%s" % (c, of, r.choice(["", "", "", " unique", " null", " check (%s is null or %s is not null)" % (c, c)][: 5 if READY == 1 else 6]))
@@ -206,6 +213,9 @@ class Table:
             return "alter %s drop default" % c
         if k < 0.72:
             return "alter %s drop not null" % c
+        if READY > 5 and self.made and r.random() < 0.2:
+            whole = [n for n, t in self.columns.items() if t in ("int", "bigint")]
+            return "alter %s set expression as (%s)" % (r.choice(self.made), "%s %s %d" % (r.choice(whole or ["1"]), r.choice("+-*"), r.randint(0, 3)))
         if READY > 4 and k < 0.84 and c in self.columns:
             to = r.choice(TYPES + ["float8", "varchar(9)"])
             self.columns[c] = to
