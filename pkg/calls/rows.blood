@@ -1,0 +1,167 @@
+/// Functions that give any number of rows. Each comes when it's asked for, so a long series takes no more memory than a
+/// short one, and what's taken apart stays with the caller.
+namespace calls
+
+@derive(Copy, Eq, Show)
+pub enum RowsOf {
+    /// The value of any other expression, once.
+    Once
+    Unnest
+    /// `generate_series`
+    Series
+    /// `generate_subscripts`
+    Subscripts
+}
+
+/// By Postgres's names for what does the work.
+priv const ROW_SOURCES: [(str, RowsOf); 12] = [
+    ("array_unnest", .Unnest),
+    ("generate_series_int4", .Series), ("generate_series_step_int4", .Series), ("generate_series_int8", .Series), ("generate_series_step_int8", .Series),
+    ("generate_series_numeric", .Series), ("generate_series_step_numeric", .Series), ("generate_series_timestamp", .Series),
+    ("generate_series_timestamptz", .Series), ("generate_series_timestamptz_at_zone", .Series),
+    ("generate_subscripts", .Subscripts), ("generate_subscripts_nodir", .Subscripts),
+]
+
+pub fn rows_of(source: str) -> Option<RowsOf> {
+    let all: [(str, RowsOf)] = ROW_SOURCES
+    for x in all { if x.0 == source { return .Some(x.1) } }
+    .None
+}
+
+/// How far one of them has got.
+pub struct Rows {
+    does: RowsOf
+    /// What's next: the place of an element, or a subscript.
+    at: i64
+    /// How many more rows there are, or whether there's one for a series.
+    left: u64
+    /// What a series gives next.
+    value: types.Value
+}
+
+/// Starts it for these arguments, which every call of `next` must have too.
+pub fn Rows.new(does: RowsOf, args: [types.Value], env: types.Env) -> Rows fails { Failure } {
+    let r = Rows { does, at: 0, left: 0, value: .Null }
+    if does is .Once {
+        r.left = 1
+        return r
+    }
+    for v in args { if v.is_null() { return r } }
+    match does {
+        .Unnest => if args[0] is .Array(a) { r.left = a.len() }
+        .Series => {
+            check_series(args)?
+            r.value = args[0].clone()
+            r.left = if reaches(r.value, args)? { 1 } else { 0 }
+        }
+        .Subscripts => {
+            let .Array(a) = args[0] else { return r }
+            let .Int4(dim) = args[1] else { return r }
+            if dim < 1 || dim.to_u64() > a.dim_count() { return r }
+            let d = a.dim((dim - 1).to_u64())
+            r.left = d.len.to_u64()
+            r.at = d.low.to_i64() + if is_true(args, 2) { d.len.to_i64() - 1 } else { 0 }
+        }
+        .Once => ()
+    }
+    r
+}
+
+/// How much memory the next row takes, before it's made.
+pub fn Rows.room(r: Rows, args: [types.Value]) -> u64 {
+    if r.left == 0 { return 0 }
+    match r.does {
+        .Once => args[0].weight()
+        .Unnest => if args[0] is .Array(a) { a.item_room(r.at.to_u64()) } else { 0 }
+        .Series => if r.value is .Numeric(_) { 2 * r.value.weight() + all_weight(args) } else { 0 }
+        .Subscripts => 0
+    }
+}
+
+priv fn all_weight(args: [types.Value]) -> u64 {
+    let n: u64 = 0
+    for v in args { n += v.weight() }
+    n
+}
+
+/// Adds the values of the next row to `out`. False if there's none.
+pub fn Rows.next(mut r: Rows, args: [types.Value], env: types.Env, mut out: Vec<types.Value>) -> bool fails { Failure } {
+    if r.left == 0 { return false }
+    r.left -= 1
+    match r.does {
+        .Once => out.push(args[0].clone())
+        .Unnest => {
+            out.push(if args[0] is .Array(a) { a.get(r.at.to_u64()) } else { .Null })
+            r.at += 1
+        }
+        .Series => {
+            // As in stock, a mistake in the row after this one is told now.
+            let after = if series_step(r.value, args, env)? is .Some(v) { v } else { types.Value.Null }
+            r.left = if !after.is_null() && reaches(after, args)? { 1 } else { 0 }
+            out.push(std.mem.replace(mut r.value, after))
+        }
+        .Subscripts => {
+            out.push(.Int4(r.at.to_i32()))
+            r.at += if is_true(args, 2) { -1 } else { 1 }
+        }
+    }
+    true
+}
+
+// ---- series ----
+
+priv const NO_STEP: str = "step size cannot equal zero"
+
+priv fn check_series(args: [types.Value]) fails { Failure } {
+    let what: [str] = ["start value", "stop value", "step size"]
+    for i in 0..args.len {
+        if args[i] is .Numeric(x) && !x.is_finite() { fail failed("22023", "${what[i]} cannot be ${if x.is_nan() { "NaN" } else { "infinity" }}") }
+    }
+    if args.len < 3 { return }
+    if step_sign(args) == 0 { fail failed("22023", NO_STEP) }
+    if args[2] is .Interval(x) && !x.is_finite() { fail failed("22023", "step size cannot be infinite") }
+}
+
+/// Whether the steps go up, down or nowhere.
+priv fn step_sign(args: [types.Value]) -> i64 {
+    if args.len < 3 { return 1 }
+    match args[2] {
+        .Int4(x) => sign_of(x.cmp(0))
+        .Int8(x) => sign_of(x.cmp(0))
+        .Numeric(x) => x.sign()
+        .Interval(x) => sign_of(x.cmp(types.Interval { micros: 0, days: 0, months: 0 }))
+        _ => 0
+    }
+}
+
+priv fn sign_of(o: std.Ordering) -> i64 { match o { .Less => -1, .Equal => 0, .Greater => 1 } }
+
+/// Whether a value isn't beyond the end.
+priv fn reaches(v: types.Value, args: [types.Value]) -> bool fails { Failure } {
+    let .Some(o) = try { v.compare(args[1], .Bytes)? } catch { e => fail of_value(e) } else { return false }
+    if step_sign(args) > 0 { !(o is .Greater) } else { !(o is .Less) }
+}
+
+/// The value after `v`, or nothing if whole numbers don't go that far.
+priv fn series_step(v: types.Value, args: [types.Value], env: types.Env) -> Option<types.Value> fails { Failure } {
+    match v {
+        .Int4(x) => {
+            let step: i32 = if args.len > 2 && args[2] is .Int4(y) { y } else { 1 }
+            .Some(.Int4(try { x.checked_add(step)? } catch { _ => return .None }))
+        }
+        .Int8(x) => {
+            let step: i64 = if args.len > 2 && args[2] is .Int8(y) { y } else { 1 }
+            .Some(.Int8(try { x.checked_add(step)? } catch { _ => return .None }))
+        }
+        .Numeric(x) => {
+            let step = if args.len > 2 && args[2] is .Numeric(y) { y.clone() } else { types.Numeric.from_i64(1) }
+            .Some(.Numeric(try { x.add(step)? } catch { e => fail of_value(e) }))
+        }
+        _ => {
+            let parts: Vec<types.Value> = [v.clone(), args[2].clone()]
+            if args.len > 3 { parts.push(args[3].clone()) }
+            let of: types.Type = if v is .Timestamp(_) { .Timestamp } else { .Timestamptz }
+            .Some(try { types.time_call(.Add, of, parts, env)? } catch { e => fail of_value(e) })
+        }
+    }
+}

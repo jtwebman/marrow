@@ -1,0 +1,151 @@
+/// Functions that give rows.
+namespace expr
+
+/// Such functions side by side. One that ends before the others goes on with nulls.
+pub struct RowsFrom {
+    pub all: Vec<RowsCall>
+    /// The last column has the number of the row.
+    pub ordinality: bool
+}
+
+pub struct RowsCall {
+    pub does: calls.RowsOf
+    pub args: Vec<Bound>
+    /// How many columns it has.
+    pub width: u64
+    /// The call itself, or whatever gives its one value.
+    value: Bound
+}
+
+/// What Postgres says a function that gives rows is not allowed in, or "".
+priv fn no_rows(p: Part) -> str {
+    match p {
+        .FromFunction => ""
+        .Target => "the outputs of a SELECT"
+        .OrderBy => "ORDER BY"
+        .GroupBy => "GROUP BY"
+        .Where => "WHERE"
+        .JoinOn => "JOIN conditions"
+        .Having => "HAVING"
+        .Limit => "LIMIT"
+        .Offset => "OFFSET"
+        .Values => "VALUES"
+        .Set => "UPDATE"
+        .Returning => "RETURNING"
+        .Check => "check constraints"
+        .Default => "DEFAULT expressions"
+        .Generated => "column generation expressions"
+        .CopyWhere => "COPY FROM WHERE conditions"
+        .Filter => "FILTER"
+    }
+}
+
+/// The node of a function that gives rows. Whoever reads them finds it by that.
+fn Binder.rows_call(mut b: Binder, s: Shape, args: [u32], shown: str, at: u32) -> u32 fails { Error } {
+    let refused = no_rows(b.now.part)
+    if !refused.is_empty() { fail b.error("0A000", "set-returning functions are not allowed in $refused", at) }
+    if b.now.part is .FromFunction && b.now.rows_at.is_some() { fail b.error("0A000", FROM_TOP, b.now.rows_at ?? at) }
+    let .Some(does) = calls.rows_of(s.source) else { fail b.cannot("set-returning function $shown", at) }
+    let .Some(of) = type_of(s.result) else { fail b.cannot("set-returning function $shown", at) }
+    let list = put_ids(mut b.now.all, args)
+    b.now.rows_at = .Some(at)
+    b.add(.Rows { does, args: list }, of, if args.is_empty() { at } else { leftmost(at, b.at(args[0])) })
+}
+
+priv const FROM_TOP: str = "set-returning functions must appear at top level of FROM"
+
+// ---- in a FROM ----
+
+/// What a function in a FROM makes: what its table and its only column are called unless an alias says otherwise.
+fn Binder.rows_table(mut b: Binder, from: sql.From, list: sql.List<sql.Expr>, ordinality: bool) -> Table fails { Error } {
+    let alias: Option<str> = if from.alias is .Some(a) { .Some(b.ast.text(a.name).to_owned()) } else { .None }
+    let before = b.see_left()?
+    let was_closed = b.now.is_closed
+    b.now.is_closed = false
+    b.enter()
+    let r = RowsFrom { all: [], ordinality }
+    let columns: Vec<Column> = []
+    for i in 0..list.len { b.read_rows(b.ast.item(list, i), mut r, mut columns)? }
+    if r.all.len() == 1 && r.all[0].does.names().is_empty() && alias is .Some(a) { columns[0].name = a.clone() }
+    if ordinality { columns.push(Column { name: "ordinality", of: .Int8 }) }
+    let inner = b.leave_with(b.query_of_rows(move r, move columns))?
+    b.now.is_closed = was_closed
+    b.now.sees.truncate(before)
+    let name = output_name(b.ast, b.ast.item(list, 0))
+    with_alias(b.ast, Table { schema: "", name, columns: b.now.inner[inner].columns.clone(), origin: .Query { at: inner.to_u32() } }, from.alias)?
+}
+
+/// A query that gives all columns of these rows, which are its only table.
+fn Binder.query_of_rows(mut b: Binder, move r: RowsFrom, move columns: Vec<Column>) -> Checked {
+    let t = Targets.new()
+    for c in columns {
+        t.names.push(c.name.clone())
+        t.origins.push((0, 0))
+    }
+    let _ = b.add_table(Table { schema: "", name: "", columns: move columns })
+    for i in 0..t.names.len() { t.values.push(b.column(Place { table: 0, column: i.to_u32() }, sql.NOWHERE)) }
+    let c = Checked.new(t)
+    c.rows = .Some(r)
+    c
+}
+
+/// Adds a call and its columns. `unnest(a, b)` is two of them.
+priv fn Binder.read_rows(mut b: Binder, id: sql.Id<sql.Expr>, mut r: RowsFrom, mut columns: Vec<Column>) fails { Error } {
+    let at = b.ast.node(id).at
+    if b.ast.expr(id) is .Call { call } && b.is_long_unnest(b.ast.call(call)) {
+        let args = b.ast.call(call).args
+        for i in 0..args.len {
+            b.open(.FromFunction)
+            let arg = b.expr(b.ast.item(args, i))?
+            let s = b.function("unnest", "unnest", [arg], [], at)?
+            b.add_rows(b.plain_call(s, [arg], "unnest", at)?, id, mut r, mut columns)?
+        }
+        return
+    }
+    let v = b.value(id, .FromFunction)?
+    b.add_rows(v.node, id, mut r, mut columns)?
+}
+
+priv fn Binder.is_long_unnest(b: Binder, c: sql.Call) -> bool {
+    c.function.len == 1 && b.ast.name(c.function, 0) == "unnest" && c.args.len > 1 && !c.star && !c.distinct && !c.variadic && c.order_by.len == 0 && c.filter.is_none()
+}
+
+priv fn Binder.add_rows(mut b: Binder, node: u32, id: sql.Id<sql.Expr>, mut r: RowsFrom, mut columns: Vec<Column>) fails { Error } {
+    let x = b.settle(b.close(node))?
+    let call = b.rows_in_call(x)
+    if call.does is .Once && b.now.rows_at is .Some(at) { fail b.error("0A000", FROM_TOP, at) }
+    let names = call.does.names()
+    if names.is_empty() { columns.push(Column { name: output_name(b.ast, id), of: x.of ?? .Text, typmod: x.typmod }) }
+    for (name, of) in names { columns.push(Column { name: name.clone(), of: of ?? x.of ?? .Text }) }
+    r.all.push(call)
+}
+
+fn Binder.rows_in_call(b: Binder, x: Bound) -> RowsCall {
+    let n = b.node(x.node)
+    let .Rows { does, args } = n.kind else { return RowsCall { does: .Once, args: [x], width: 1, value: x } }
+    let all: Vec<Bound> = []
+    for id in listed(b.now.all, args) { all.push(b.close(id)) }
+    RowsCall { does, args: all, width: std.num.max(does.names().len(), 1), value: x }
+}
+
+/// The names and types of its columns, if the function itself says them. `.None` is the type it gives.
+priv fn calls.RowsOf.names(f: calls.RowsOf) -> Vec<(str, Option<types.Type>)> { [] }
+
+// ---- once everything was read ----
+
+/// The columns of functions side by side.
+fn Tree.columns_of_rows(t: Tree, r: RowsFrom, targets: Targets) -> Vec<Column> {
+    let out: Vec<Column> = []
+    let of: Vec<Option<Bound>> = []
+    for x in r.all { for _ in 0..x.width { of.push(if x.width == 1 { .Some(x.value) } else { .None }) } }
+    for i in 0..targets.values.len() {
+        let v = targets.values[i]
+        let c = Column { name: targets.names[i].clone(), of: v.of ?? .Text, typmod: v.typmod }
+        if i < of.len() && of[i] is .Some(x) && is_collated(x.of) {
+            c.undecided = t.is_disputed(x.node)
+            c.collation = if c.undecided { .None } else { t.collation_of(x) }
+        }
+        out.push(c)
+    }
+    out
+}
