@@ -642,8 +642,11 @@ def goes_by_order(statement, a, b):
 
 
 def reads_several(statement):
-    """Whether it joins tables, which each may do in another order, or has a WITH, whose columns are worked out if anybody reads one."""
-    return bool(re.search(r"\bjoin\b|\b(from|using) [^()]*,|\bwith (recursive )?\w+ .*\bas ", statement))
+    """Whether it joins tables, which each may do in another order, looks for some rows of a query in its FROM, or has a WITH, whose columns are worked out if anybody reads one."""
+    flat = statement
+    while (less := re.sub(r"\([^()]*\)", "", flat)) != flat:
+        flat = less
+    return any(re.search(r"\bjoin\b|\b(from|using) [^()]*,|\bwith (recursive )?\w+ .*\bas |\bfrom \(select .*\bwhere\b", x) for x in (statement, flat))
 
 
 def allowed(statement, a, b):

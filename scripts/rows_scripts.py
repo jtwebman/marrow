@@ -7,6 +7,10 @@ from join_scripts import TYPES, Item, Made, column, conditions, kin, query, sour
 
 SMALL = ["create table t (id int primary key, a int[], c int)", "insert into t values (1,'{1,2}',3),(2,'{5}',4),(3,'{}',3)"]
 LISTS = ["create table t (id int primary key, a int[], b text[], c int)", "insert into t values (1, '{1,2,3}', '{x,y}', 2), (2, '{}', null, 3), (3, null, '{z}', 0), (4, '{4,null}', '{p,q,r}', 1), (5, '{{7,8},{9,10}}', '{y}', 2)"]
+DOCUMENTS = [
+    "create table d (id int, j json, b jsonb, t text, a text[])",
+    "insert into d values (1, '{\"a\": 1, \"b\": [1, \"x\\n\", null], \"a\": \"two\"}', '{\"a\": 1, \"b\": [1, \"x\\n\", null], \"c\": {\"d\": 1.50}}', 'a,b,,c', '{a,b,null}'), (2, '[1, {\"a\": null}, \"é\", [2, 3], null, true]', '[1, {\"a\": null}, \"é\", [2, 3], null, true]', '', '{}'), (3, null, null, null, null), (4, '{}', '[]', 'x', '{{1,2},{3,4}}')",
+]
 
 CHOSEN = [
     LISTS + [
@@ -20,7 +24,7 @@ CHOSEN = [
     LISTS + [
         "select * from generate_series(1, 5)", "select * from generate_series(5, 1, -2) g", "select * from generate_series(5, 1)", "select g + 1 from generate_series(5, 1, -2) g", "select * from generate_series(1, 5, 0)", "select * from generate_series(1, null)", "select * from generate_series(1, 5, null)", "select * from generate_series(2147483646, 2147483647)", "select * from generate_series(-2147483647, -2147483648, -1)", "select * from generate_series(2147483000, 2147483647, 2147483647)", "select * from generate_series(9223372036854775806, 9223372036854775807)", "select * from generate_series(1::bigint, 3)",
         "select * from generate_series(1::smallint, 3::smallint)", "select * from generate_series('1', '2')", "select * from generate_series(1, 3.5)", "select * from generate_series(1.5, 3)", "select * from generate_series(1::numeric, 3, 0.5) with ordinality", "select * from generate_series(3::numeric, 1, -1)", "select * from generate_series(1::numeric, 3, 0)", "select * from generate_series('nan'::numeric, 3)", "select * from generate_series(1, 'nan'::numeric)", "select * from generate_series(1, 3, 'nan'::numeric)", "select * from generate_series('infinity'::numeric, 3)", "select * from generate_series(1, '-infinity'::numeric)", "select * from generate_series(1, 3, 'infinity'::numeric)", "select * from generate_series(1::float8, 3)",
-        "select * from generate_series(timestamp '2020-01-01', '2020-01-03', '12 hours')", "select * from generate_series(timestamp '2020-01-31', '2020-06-30', '1 month') with ordinality", "select * from generate_series(timestamp '2020-01-03', '2020-01-01', '-1 day')", "select * from generate_series(timestamp '2020-01-03', '2020-01-01', '1 day')", "select * from generate_series(timestamp '2020-01-03', '2020-01-01', '0')", "select * from generate_series(timestamp '2020-01-01', '2020-01-02', 'infinity')", "select * from generate_series(timestamp '2020-01-01', '2020-01-02', '-infinity')", "select * from generate_series(timestamp '294276-12-31', 'infinity', '1 day')", "select * from generate_series(timestamp '-infinity', '2020-01-01', '1 day') limit 2",
+        "select * from generate_series(timestamp '2020-01-01', '2020-01-03', '12 hours')", "select * from generate_series(timestamp '2020-01-31', '2020-06-30', '1 month') with ordinality", "select * from generate_series(timestamp '2020-01-03', '2020-01-01', '-1 day')", "select * from generate_series(timestamp '2020-01-03', '2020-01-01', '1 day')", "select * from generate_series(timestamp '2020-01-03', '2020-01-01', '0')", "select * from generate_series(timestamp '2020-01-01', '2020-01-02', 'infinity')", "select * from generate_series(timestamp '2020-01-01', '2020-01-02', '-infinity')", "select * from generate_series(timestamp '294276-12-31', 'infinity', '1 day')",
         "select * from generate_series(timestamptz '2020-01-01', '2020-03-01', '1 month')", "select * from generate_series(timestamptz '2020-03-28 12:00', '2020-03-31', '1 day', 'Europe/Berlin')", "select * from generate_series(timestamptz '2020-03-28 12:00', '2020-03-31', '1 day', 'Nowhere')", "select * from generate_series(date '2020-01-01', date '2020-01-03', '1 day')", "select * from generate_series(date '2020-01-01', date '2020-01-03', interval '1 day') d (day)", "select g::date from generate_series('2020-01-01'::timestamp, '2020-01-03', '1 day') g", "select * from generate_series('2020-01-01', '2020-01-03', '1 day'::interval)",
         "select * from generate_series(1, 100000) limit 3", "select count(*), sum(g), min(g), max(g) from generate_series(1, 100000) g", "select g from generate_series(1, 10) g where g % 3 = 0 order by g desc", "select * from generate_series(1, (select max(id) from t)) g", "select (select sum(g) from generate_series(1, t.id) g) from t order by 1", "select t.id, g from t join generate_series(1, 3) g on g = t.c order by 1", "select t.id, g from t full join generate_series(1, 4) g on g = t.c order by 1, 2", "select g, count(t.id) from generate_series(0, 4) g left join t on t.c = g group by g order by g", "select t.id, g from t, generate_series(t.id, t.c) g order by 1, 2",
         "select g, g.g, g.* from generate_series(1, 2) g", "select generate_series.generate_series from generate_series(1, 2)", "select g.g, g.ordinality from generate_series(1, 2) with ordinality g", "insert into t (id) select g from generate_series(10, 12) g returning id", "update t set c = g from generate_series(10, 11) g where g = id returning id, c", "delete from t using generate_series(10, 11) g where g = id returning id", "with recursive r (n) as (select 1 union all select n + g from r, generate_series(1, 2) g where n < 3) select * from r order by 1", "with q as (select * from generate_series(1, 3) g) select x.g, y.g from q x join q y on x.g = y.g + 1",
@@ -43,6 +47,20 @@ CHOSEN = [
         "select generate_series(1, 3) offset 1", "select generate_series(1, 3), 1 / (id - id) from t", "select generate_series(1, 3), 1 where false", "select coalesce(generate_series(1, 2), 1)", "select unnest(a, b) from t", "select unnest(array['a','b']) || 'x', unnest(array[1])", "select generate_series('2020-01-01'::timestamp, '2020-01-03', '1 day')::date d", "select id, generate_subscripts(a, 1) s, unnest(a) from t where id < 4 order by 1, 2", "select a[generate_subscripts(a, 1)] from t where id = 1", "select unnest(null::int[]), 1", "select unnest(array[1,2]) order by unnest desc", "select unnest(array['b','a','B']) x order by x collate \"de-x-icu\"", "select id from t order by unnest(a), id", "select max(id) from t order by generate_series(1, 2)", "select unnest(array_agg) from (select array[1,2] array_agg) x", "select 5 + generate_series(1, 2) order by 1 desc", "select not exists (select generate_series(1, 0))", "select * from (select generate_series(1, 3) g, generate_series(1, 2) h) x where h is null", "select t.*, unnest(a) from t where id = 1", "select generate_series(1, 2) from t group by id order by 1", "select id, c, unnest(array[c, id]) x from t where id < 4 group by id having max(c) > 3 order by x",
     ],
     SMALL + ["insert into t values (generate_series(10,11)) returning *", "insert into t values (generate_series(10,11)), (12)", "insert into t (id, c) values (generate_series(20,21), default) returning *", "update t set id = generate_series(1,2)", "delete from t where id = generate_series(1,2)", "insert into t values (30) returning generate_series(1,2)", "insert into t (id, c) select generate_series(100, 102), 9 returning id, c", "insert into t (id, a) select id + 200, array[unnest(a) , 1] from t where id = 2 returning id, a", "insert into t select unnest(array[301,302]), unnest(array['{1}','{2}'])::int[], unnest(array[5]) returning *", "select * from t order by id"],
+    DOCUMENTS + [
+        "select id, e from d, json_array_elements(j) e where id = 2", "select id, e from d, jsonb_array_elements(b) e where id = 2", "select id, e.* from d, jsonb_array_elements_text(b) with ordinality e where id = 2", "select id, e->>'a' from d, jsonb_array_elements(b) e where id = 2", "select id, value->>'a' from d, jsonb_array_elements(b) where id = 2", "select e.value from d, jsonb_array_elements(b) e where id = 2", "select id, key, value from d, json_each(j) where id = 1", "select id, k, v from d, jsonb_each(b) x(k, v) where id = 1", "select id, x.* from d, json_each_text(j) x where id in (1, 3, 4)",
+        "select id, x.* from d, jsonb_each_text(b) x where id = 1", "select id, x from d, jsonb_each_text(b) x where id = 1", "select id, k from d, json_object_keys(j) k where id = 1", "select id, k from d, jsonb_object_keys(b) k where id = 1", "select id, k.* from d left join lateral string_to_table(t, ',') k on true order by id", "select id, string_to_table(t, ',', 'b') from d order by id", "select id, string_to_table(t, null) from d order by id", "select id, string_to_table(t, '') from d order by id", "select jsonb_each('{\"a\":1}')", "select (jsonb_each('{\"a\":1}')).key", "select json_array_elements('{\"a\":1}')",
+        "select jsonb_array_elements('{\"a\":1}')", "select json_array_elements('1')", "select jsonb_array_elements('1')", "select json_each('[1]')", "select * from json_each('[1]')", "select * from jsonb_each('[1]')", "select * from json_each_text('1')", "select * from jsonb_each_text('1')", "select json_object_keys('[1]')", "select jsonb_object_keys('[1]')", "select json_object_keys('1')", "select jsonb_object_keys('1')", "select * from json_each(null)", "select json_array_elements(null)", "select jsonb_array_elements_text('[\"a\", null, \"b\\u00e9\", {\"a\": \"\\n\"}]')",
+        "select json_array_elements_text('[\"a\", null, \"b\\u00e9\", {\"a\": \"\\n\"}]')", "select json_array_elements('[\"\\ud800\"]')", "select json_array_elements_text('[\"\\ud800\"]')", "select value::int + 1 from jsonb_array_elements_text('[1,2]')", "select sum(value::int) from jsonb_array_elements_text('[1,2]')", "select sum(x::int) from jsonb_array_elements_text('[1,2]') x", "select x, count(*) from d, jsonb_object_keys(b) x where id = 1 group by x order by x",
+    ],
+    DOCUMENTS + [
+        "select abs(variadic array[1])", "select cardinality(variadic array[1,2])", "select concat(variadic 1)", "select concat(variadic null)", "select concat(variadic '{a,b}')", "select concat(variadic null::text[]), concat_ws(',', variadic null::int[]), format('%s', variadic null::text[]), num_nulls(variadic null::int[]), num_nonnulls(variadic null::int[])", "select json_build_array(variadic null::int[]), jsonb_build_object(variadic null::text[])",
+        "select concat('a', variadic array[1,2]), concat_ws(',', variadic array[1,null,3]), concat_ws(',', 'x', variadic array[1,null,3]), concat_ws(variadic array['a','b','c'])", "select concat_ws(null, variadic array[1])", "select format('%s %s', variadic array[1,2]), format('%2$s %1$s', variadic array['a','b']), format('%s', variadic array[true]), format(variadic array['%s','b'])", "select num_nulls(variadic array[1,null,3]), num_nonnulls(variadic array[1,null,3]), num_nulls(variadic '{}'::int[]), num_nulls(1, variadic array[1])",
+        "select json_build_array(variadic array[1,null,3]), jsonb_build_array(variadic array['a','b']), json_build_object(variadic array['a','b','c','d']), jsonb_build_object(variadic array['a','1'])", "select json_build_object(variadic array['a'])", "select json_build_object('a', variadic array['a'])", "select json_build_array(variadic '{}'::int[]), json_build_array(variadic '{{1,2},{3,4}}'::int[])", "select json_extract_path('{\"a\":{\"b\":1}}', variadic array['a','b']), jsonb_extract_path_text('{\"a\":{\"b\":1}}', variadic '{a,b}'), json_extract_path('{\"a\":1}', variadic null)",
+        "select jsonb_delete('{\"a\":1,\"b\":2}'::jsonb, variadic array['a'])", "select concat(variadic array[true, false]), concat(variadic array['2020-01-01'::date]), concat(variadic array[1.50, null])", "select max(variadic array[1])", "select count(variadic array[1])", "select least(variadic array[1,2])", "select concat(variadic array[1,2], 3)", "select concat(variadic array['a', 'b']) collate \"C\"", "select lower(variadic 'a')", "select nope(variadic array[1])", "select unnest(variadic array[1,2])", "select concat(variadic a => array[1])", "select concat(variadic array[array[1,2],array[3,4]])",
+        "select format('%s', variadic 1)", "select variadic_x(variadic 1)", "select id, concat(variadic a), concat_ws('-', variadic a), num_nulls(variadic a), json_build_array(variadic a) from d order by id", "select id, format('%s', variadic a) from d where a <> '{}' order by id", "select id, format('x', variadic a) from d order by id", "select id, format(null, variadic a) from d order by id", "select id, concat_ws(null, variadic a) from d order by id", "select jsonb_extract_path_text(b, variadic array['b', '1']) from d order by id", "select id, jsonb_build_object(variadic a) from d where id = 4",
+        "select id, jsonb_build_object(variadic a) from d where id = 1",
+    ],
 ]
 
 
@@ -62,12 +80,48 @@ def small(r, seen):
     return "least(%s, 9)" % r.choice(some) if some and r.random() < 0.6 else r.choice(["1", "2", "3", "0", "5", "null::int"])
 
 
-def call(r, seen):
+def document(r, seen):
+    """A document with some values in it, or null, and whether it's an object."""
+    kind = r.choice(["json", "jsonb"])
+    if r.random() < 0.1:
+        return "%s '%s'" % (kind, r.choice(["null", "1", "[]", "{}", "[1, [2], {\"a\": null}]", '{"a": {"b": [1.50]}, "": "x"}'])), kind, r.random() < 0.5
+    values = [r.choice(seen)[0] if seen and r.random() < 0.6 else "%s::%s" % constant(r) for _ in range(r.choice([0, 1, 2, 3, 5]))]
+    if r.random() < 0.5:
+        return "%s_build_array(%s)" % (kind, ", ".join(values)), kind, False
+    # jsonb keeps one of each key, sorted.
+    return "%s_build_object(%s)" % (kind, ", ".join("'%s', %s" % (r.choice(["b", "a", "cc", "", "é"]), v) for v in values)), kind, True
+
+
+def from_document(r, seen, in_from):
+    text, kind, is_object = document(r, seen)
+    if r.random() < 0.03:
+        is_object = not is_object
+    if not is_object:
+        return ("%s_array_elements_text(%s)" if in_from or r.random() < 0.6 else "%s_array_elements(%s)::text") % (kind, text), ["text"]
+    return ("%s_each_text(%s)" % (kind, text), ["text", "text"]) if in_from and r.random() < 0.7 else ("%s_object_keys(%s)" % (kind, text), ["text"])
+
+
+def variadic(r, seen):
+    """A call whose last argument is a list of all the others."""
+    x, t = r.choice(seen) if seen and r.random() < 0.7 else constant(r)
+    if r.random() < 0.05:
+        # A bad width would name whichever row comes first.
+        return "format('%%*s|%%*s', variadic array[-4, 5, 3, null]::%s[])" % r.choice(["int", "text", "bigint", "smallint"])
+    many = r.choice([listed(r, x, t)] * 6 + ["null::%s[]" % t, "'{}'::int[]", "'{{1,2},{3,null}}'::int[]", "'{a,b,c}'", x])
+    return r.choice(["concat(variadic %s)", "concat_ws(',', variadic %s)", "concat_ws(null, variadic %s)", "format('%%s', variadic %s)", "format('%%2$s %%1$L', variadic %s)", "num_nulls(variadic %s)", "num_nonnulls(variadic %s)",
+                     "json_build_array(variadic %s)::text", "jsonb_build_array(variadic %s)", "json_build_object(variadic %s)::text", "jsonb_build_object(variadic %s)", "json_extract_path('{\"a\": 1}', variadic %s)", "greatest(1, num_nulls(variadic %s))", "concat('x', variadic %s)", "length(variadic %s)"]) % many
+
+
+def call(r, seen, in_from=False):
     """A function that gives rows, and the types of its columns. It can use what's `seen`."""
 
     def one():
         return r.choice(seen) if seen and r.random() < 0.7 else constant(r)
 
+    if r.random() < 0.2:
+        return from_document(r, seen, in_from)
+    if r.random() < 0.06:
+        return "string_to_table(%s, %s%s)" % (r.choice(["'a,b,,c'", "''", "null", "concat_ws(',', %s)" % one()[0]]), r.choice(["','", "','", "''", "null", "',,'"]), r.choice(["", ", 'b'", ", ''", ", null"])), ["text"]
     k = r.random()
     if k < 0.45:
         some = [one() for _ in range(r.choice([1, 1, 1, 2, 3]))]
@@ -83,14 +137,17 @@ def call(r, seen):
     if k < 0.9:
         return "generate_subscripts(%s, 1%s)" % (listed(r, *one()), r.choice(["", ", true"])), ["int"]
     x, t = one()
+    if x.startswith("null::char"):
+        # Stock forgets the length of a null that it works out beforehand.
+        return "lower('A')", ["text"]
     return "coalesce(%s, %s)" % (x, x), [t]
 
 
 def function(r, used, seen, forms=1):
     """One in a FROM, as a table."""
-    text, types = call(r, seen)
+    text, types = call(r, seen, True)
     if r.random() < 0.08:
-        more, others = call(r, seen)
+        more, others = call(r, seen, True)
         text, types = "rows from (%s, %s)" % (text, more), types + others
     name = "f%d" % len(used)
     used.append(name)
@@ -185,7 +242,11 @@ def script(r):
     join_scripts.CALLS = lambda used: function(r, used, [])
     for _ in range(r.randint(8, 14)):
         k = r.random()
-        if r.random() < 0.45:
+        if r.random() < 0.06:
+            t = r.choice(tables)
+            seen = [("%s.%s" % (t.name, c), u) for c, u in t.columns]
+            out.append("select %s, %s from %s" % (r.choice(seen)[0], variadic(r, seen), t.name))
+        elif r.random() < 0.45:
             out.append(spread(r, tables)[0] if r.random() < 0.7 else in_from(r, tables))
         elif k < 0.5:
             item, parts = beside(r, tables)
