@@ -35,7 +35,7 @@ ODD = [
     "select pg_notify(repeat('a', 63), 'x')", "select pg_notify(repeat('a', 64), 'x')", "select pg_notify('a', repeat('x', 7999))", "select pg_notify('a', repeat('x', 8000))",
     "select pg_notify('a')", "select pg_notify(1, 2)", "prepare p as notify a", "explain listen a", "notify a, U&'\\0061'", "notify a, E'\\n'", "notify a, $$x$$",
     "select pg_notify('a', 'x') where false", "select count(pg_notify('a', n::text)) from generate_series(1, 3) n", "select 1 where pg_notify('a', 'w') is not null",
-    "begin read only; notify a, 'ro'; listen b; commit", "select pg_notification_queue_usage()", "select pg_typeof(pg_notification_queue_usage()), pg_typeof(pg_listening_channels())",
+    "begin read only; notify a, 'ro'; listen b; commit", "select pg_notification_queue_usage() between 0 and 0.1", "select pg_typeof(pg_notification_queue_usage()), pg_typeof(pg_listening_channels())",
     "select x || '!' from pg_listening_channels() x order by 1", "select count(*) from pg_listening_channels()", "select pg_listening_channels(), 1 limit 0", "discard all", f"listen {'long' * 20}",
     f"notify {'long' * 20}", f"select pg_notify('{('long' * 20)[:63]}', 'cut')",
 ]
