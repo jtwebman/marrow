@@ -15,6 +15,7 @@ from decimal import Decimal
 import aggregate_scripts
 import alter_scripts
 import ask_scripts
+import conflict_scripts
 import foreign_scripts
 import group_scripts
 import sub_scripts
@@ -24,6 +25,7 @@ import rows_scripts
 import moved_scripts
 import regex_scripts
 import sequence_scripts
+import advice_scripts
 import system_scripts
 import types_diff
 from types_diff import read, write
@@ -595,20 +597,42 @@ CROWDS = [
 ]
 
 
+# The scripts of each kind, and how often the random ones come among all.
+KINDS = {
+    "joins": (join_scripts, 3),
+    "groups": (group_scripts, 3),
+    "aggregates": (aggregate_scripts, 2),
+    "subqueries": (sub_scripts, 2),
+    "ask": (ask_scripts, 3),
+    "with": (with_scripts, 3),
+    "rows": (rows_scripts, 3),
+    "sequences": (sequence_scripts, 3),
+    "system": (system_scripts, 0),
+    "regex": (regex_scripts, 2),
+    "conflicts": (conflict_scripts, 3),
+    "foreign": (foreign_scripts, 3),
+    "alter": (alter_scripts, 3),
+    "advice": (advice_scripts, 1),
+    "moved": (moved_scripts, 1),
+}
+
+
 def make(seed, count):
     r = random.Random(seed)
-    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "regex": regex_scripts, "foreign": foreign_scripts, "alter": alter_scripts, "rows": rows_scripts}.get("".join(sys.argv[5:6]))
-    if only:
-        return only.CHOSEN + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [regex_scripts.script] * 2 + [moved_scripts.script] + [foreign_scripts.script] * 3 + [alter_scripts.script] * 3
-    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + regex_scripts.CHOSEN + foreign_scripts.CHOSEN + alter_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    if sys.argv[5:6]:
+        only = KINDS[sys.argv[5]][0]
+        return getattr(only, "CHOSEN", []) + getattr(only, "CROWDS", []) + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
+    chosen = CHOSEN + RETURNING + INDEXES + [s for m, _ in KINDS.values() for s in getattr(m, "CHOSEN", [])]
+    chosen += CROWDS + [s for m, _ in KINDS.values() for s in getattr(m, "CROWDS", [])]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [m.script for m, often in KINDS.values() for _ in range(often)]
+    return chosen + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
     def __init__(self, psycopg, name):
         self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True, prepare_threshold=None)
         # Only to be told of deadlocks sooner. Marrow sees them at once.
-        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'; set statement_timeout = '1s'")
+        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
         self.pid = self.conn.info.backend_pid
         self.said = []
         self.busy = False
@@ -698,8 +722,11 @@ def ask(scripts):
     out = []
     for script in scripts:
         first = clients[0].conn
+        # Random joins can give any number of rows. Whoever waits for another client isn't slow, though.
+        limit = "30s" if any(s.startswith("@") for s in script) else "1s"
         for c in clients:
-            c.conn.execute("set session characteristics as transaction isolation level read committed, read write")
+            c.conn.execute("set session characteristics as transaction isolation level read committed, read write; set statement_timeout = '%s'" % limit)
+            c.conn.execute("select pg_advisory_unlock_all()")
         for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
             first.execute('drop schema "%s" cascade' % schema)
         first.execute("create schema public")
@@ -869,12 +896,57 @@ def names_one_of_twins(statement):
     return any(x.isdigit() and 0 < int(x) <= len(outputs) and outputs.count(outputs[int(x) - 1]) > 1 for x in on)
 
 
+def session(line):
+    return line[:2] if line.startswith("@") else "@1"
+
+
+def who_waits(before, script):
+    """The sessions that wait as the last statement of the script is sent, each with what it waits with."""
+    waiting = {}
+    for line, said in zip(script.split("\n")[:-1], before.split("\n")):
+        for who in re.findall(r"\t(@\d)\t", said):
+            waiting.pop(who, None)
+        if said == "waits":
+            waiting[session(line)] = line[3:] if line.startswith("@") else line
+    return waiting
+
+
+def someone_is_halfway(before, script):
+    """Whether another session's UPDATE or DELETE waits. Which rows it has changed by then goes by the order it met them in."""
+    return any(re.match("update|delete", x) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
+
+
+def keeps_its_snapshot(script, who=None):
+    lines = script.split("\n")
+    begun = [x for x in lines if session(x) == (who or session(lines[-1])) and re.match(r"(@\d )?begin", x)]
+    return bool(begun) and "repeatable read" in begun[-1]
+
+
+def for_those_who_waited(a, b, before, script):
+    """Why what others are told differs, now that they needn't wait any longer."""
+    waiting, reasons = who_waits(before, script), set()
+    parts = [dict((x[:2], x[3:].rstrip("\t")) for x in re.split(r"\t(?=@\d\t)", y)[1:]) for y in (a, b)]
+    for who in {x for p in parts for x in p}:
+        statement, x, y = waiting.get(who, ""), *(p.get(who, "waits") for p in parts)
+        if rows_sorted(x) == rows_sorted(y):
+            continue
+        if goes_by_order(statement, x, y):
+            reasons.add("goes by the order of rows")
+        elif " on conflict" in statement and x.startswith("err\t23505") and y == "waits":
+            reasons.add("after a wait, the keys that ON CONFLICT is about are asked for first")
+        elif " do update " in script and keeps_its_snapshot(script, who) and x.startswith("ok") and y.startswith("err\t40001"):
+            reasons.add("with a snapshot, a row that was only locked has changed")
+        else:
+            return ""
+    return ", ".join(sorted(reasons))
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
-    if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
+    if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5] and a.rstrip("\t").split("\t")[6:] == b.rstrip("\t").split("\t")[6:]:
         return "a mistake without its place"
     if a.startswith("err\tXX000\tcould not open relation with OID") and b.startswith("err\t42P01"):
         return "stock looks before it waits for a DROP"
@@ -882,7 +954,7 @@ def allowed(statement, a, b, before, script):
         return "groups of a type without an order"
     if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):
         return "a column that isn't there yet"
-    if b == "waits" and "ok\tSAVEPOINT" in before and re.search(r"(?m)^(@\d )?truncate ", script) and re.search(r"(?m)^(@\d )?rollback to ", script):
+    if b in ("waits", "busy") and "ok\tSAVEPOINT" in before and re.search(r"(?m)^(@\d )?truncate ", script):
         return "a table is held for longer"
     # Two that change many rows of a table meet in the order in which each goes through them.
     if b.startswith("err\t40P01") and a.startswith("ok") and re.match(r"update|delete", statement) and " = " not in statement.partition(" where ")[2] and re.search(r"(?m)^@\d (update|delete)[^\n]*(<|>|[a-z] *$)", script):
@@ -898,6 +970,8 @@ def allowed(statement, a, b, before, script):
     if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
         return "what's generated from a null that can't be"
     if statement.startswith("with ") and all(x.startswith("err\t42703\t") for x in (a, b)) and a.split("\t")[5] != b.split("\t")[5] and a.split("\t")[2] != b.split("\t")[2]:
+        return "the first of two mistakes"
+    if a.startswith("err\t55006\tcannot TRUNCATE") and b.startswith("err\t0A000\tcannot truncate a table referenced"):
         return "the first of two mistakes"
     if a.startswith("err\t42P09\ttable reference") and b.startswith("err\t42712"):
         return "the first of two mistakes"
@@ -925,15 +999,19 @@ def allowed(statement, a, b, before, script):
             return "either of the rows that are alike"
         if x[3].split(")=(")[-1] == y[3].split(")=(")[-1]:
             return "an index's expression as it was written"
+    if " references " in script and "ok\tSAVEPOINT" in before and b == "waits" and statement.startswith(("drop", "truncate")):
+        return "a table is held for longer"
     if "ok\tCREATE INDEX" in before or "ok\tDROP INDEX" in before or re.match(r"(create|drop) .*index", statement):
         # What a savepoint took is held until the transaction ends.
-        if "ok\tSAVEPOINT" in before and (b == "waits" or "\t@" in a and "\t@" not in b):
+        if "ok\tSAVEPOINT" in before and (b in ("waits", "busy") or "\t@" in a and "\t@" not in b):
             return "a table is held for longer"
         if "err\t40001" in b:
             return "a table that others changed"
         # Stock takes a second kind of lock on the table, behind others who queue for it.
         if a.startswith("err\t40P01") and b.startswith(("ok", "err\t23505")):
             return "whoever holds a table needs nothing more"
+        if b.startswith("err\t40P01") and "\t@" in a:
+            return "stock lets others go first who wait for a table"
         if a.startswith("err\t40P01") and b == "waits":
             return "a deadlock that shows once others are gone"
         if "pg_class_relname_nsp_index" in a and "err\t42P07" in b:
@@ -975,8 +1053,35 @@ def allowed(statement, a, b, before, script):
     head = lambda x: re.sub(r":character(?: varying)?\(\d+\)|:character varying(?=\t|$)|:bpchar", ":", x.split("\t|")[0])
     if re.search(r"\b(union|intersect|except)\b", statement) and head(a) == head(b) and (a.split("\t|")[1:] == b.split("\t|")[1:] or "order by" not in outermost(statement) and rows_sorted(a)[1:] == rows_sorted(b)[1:]):
         return "the length of a type if only one side of a UNION is left"
-    if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"}:
+    if " on conflict" in statement:
+        if a.startswith(("err\t42703", "err\t42P01")) and a.split("\t")[:2] == b.split("\t")[:2]:
+            return "other words for a name that isn't there"
+        if a.startswith(("waits", "err\t40P01")) and b.startswith("ok") and " do nothing" in statement:
+            return "a row that's in the way is enough, though others change its other columns"
+        if a == "waits" and b.startswith("ok") and " references " in script and re.search(r" do update set .*\b[ab]\)? = ", statement):
+            return "a key that's set to what it was can be referred to meanwhile"
+        if a.startswith(("ok", "err\t23505")) and b == "waits" and " do nothing" in statement and keeps_its_snapshot(script):
+            return "with a snapshot, a lock is waited for"
+        if a.startswith("err\t42601\tmultiple assignments") and b.startswith(("err\t42P10", "err\t42601\tmultiple assignments")):
+            return "the first of two mistakes"
+        if a == "waits" and b.startswith("err\t23502"):
+            return "the first of two mistakes, as all rows are read before any is stored"
+        if a.startswith("ok") and b.startswith("err\t42804\targument of WHERE") and " do " in statement.split(" where ")[1]:
+            return "a condition for the index that isn't one"
+        if a.startswith("ok") and b.startswith("err\t42712") and "into t as excluded" in statement:
+            return "a table that's called excluded itself"
+    if a.startswith("err\t40P01") and b.startswith("err\t23505"):
+        return "a taken key is told at once"
+    if (b.startswith("err\t40P01") or a == "waits" and b.startswith("ok\tUPDATE")) and someone_is_halfway(before, script):
+        return "goes by what a waiting statement has changed already"
+    if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"} | ({"21000"} if " on conflict" in statement else set()):
         return "the first of several rows that can't be"
+    if " references " in script and a.startswith("err\t23503") and b == "waits" and re.search(r"\n(@\d )?(create|drop) index", script):
+        return "the first of two tables it refers to"
+    if a == "waits" and b.startswith("ok") and statement.startswith(("insert", "update")) and re.search(r" references \w+ \(b\)", script) and re.search(r"(?m)^@\d update \w+ set a = ", script):
+        return "only the row's other key is about to change"
+    if b.startswith("err\t40P01") and any(x.startswith("truncate") for x in who_waits(before, script).values()):
+        return "a DROP or TRUNCATE doesn't wait for those who only read"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
@@ -989,7 +1094,7 @@ def allowed(statement, a, b, before, script):
         return "a mistake in a row past the limit"
     if a.startswith("ok") and b.startswith("err\t22003") and contradicts_itself(statement):
         return "conditions that contradict each other"
-    if reads_several(statement):
+    if reads_several(statement) or re.search(r"\b(intersect|except)\b", statement):
         if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith(("ok", "err\t22")):
             return "a full join without an equality"
         if any(x.startswith("err\t22") for x in (a, b)) and all(x.startswith(("ok", "err\t22")) for x in (a, b)):
@@ -1002,6 +1107,12 @@ def allowed(statement, a, b, before, script):
         return "a taken key is told at once"
     if own[0] == own[1] and (max(len(won[0]), len(won[1])) > 1 or went[0] and went[1] and went[0] != went[1]):
         return "either of two that waited may go first"
+    if re.search(r"group by.*\b(cube|rollup|grouping sets)\b.*\bcoalesce\(.*order by", statement) and rows_sorted(a) == rows_sorted(b):
+        return "stock takes coalesce(x, ..) for x if x can't be null, also where a grouping set leaves it out"
+    if re.search("advisory_unlock.* pg_(try_)?advisory", statement) and "\t@" in a:
+        return "who lets go of a lock and wants it back may have it before those that wait"
+    if own[0] == own[1] and (went[0] or went[1]) and (reason := for_those_who_waited(a, b, before, script)):
+        return reason
     # Two that waited may have changed the same row by turns, or one copied what the other changed, and only now it shows.
     changed = r"\t@\d\tok\t(?:UPDATE [1-9].*\t@\d\tok\t(?:UPDATE|INSERT 0)|INSERT 0 [1-9].*\t@\d\tok\tUPDATE) [1-9]"
     if statement.startswith("select") and b.startswith("ok") and re.search(changed, before) and a.count("|") == b.count("|"):
@@ -1027,7 +1138,7 @@ def main():
             else:
                 scripts[-1].append(unesc(x))
         answers = ask(scripts)
-        # Random joins can give any number of rows. What takes stock a second is left out.
+        # What takes stock too long is left out.
         slow = {i for i, a in enumerate(answers) if a.startswith("err\t57014\t")}
         write(args[1], [a for i, a in enumerate(answers) if i not in slow])
         at, kept = 0, []

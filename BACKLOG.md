@@ -434,6 +434,9 @@ None right now.
 ### S4-3i Regular expressions
 - status: doing
 - deps: S4-3h
+- landed 2026-12-28: everything under "do", and `regexp_matches` and `regexp_split_to_table`. Memory is asked for first, and a slow pattern stops in between and can be cancelled. How it works: `docs/regex.md`. `KIND=regex scripts/sql-diff.sh SEED COUNT` asks random ones in SQL.
+- left: long fuzzing, the Mac and ARM. An index for `~ '^abc'` and `LIKE 'abc%'` is S6-4c.
+- to know: `calls.Searcher` works all of them out, in steps. A function that searches has a `.Regex` in `calls.SOURCES`, with a twin whose name ends in `/C`. `expr.Input.Turn` means that others should have a turn: whoever runs a program stops with `store.Stop.Again`, keeps the machine and calls `run` again. `Purse.once` and `Purse.again` do that.
 - do: an engine of our own in `pkg/are` with Postgres's rules (its manual, 9.7.3): advanced, extended and basic ones, longest and shortest matches as it decides them, back references, lookaround, classes, embedded options, and its error messages. Blood's `pkg/regex` chooses matches differently, so it can only be read for ideas. Time and memory are limited for hostile patterns, and a statement can be cancelled while one runs. Then `~`, `~*`, `!~`, `SIMILAR TO`, `substring .. from`, and the `regexp_` functions.
 - done when: random patterns and texts match stock, stock's own regression patterns pass, and the parser and the matcher have fuzz tests.
 
@@ -586,7 +589,7 @@ Before step 5, because everything should work before we test connections and spe
 - left: the tools in `docs/compat.md` that wait for 3b weren't run again. Column definitions and `json_each` among the outputs are S6-3g and S6-3h, joins that hand on long values S6-3i.
 - left: renew the saved answers with `scripts/sql-diff.sh 2 80 save` once Blood's `MemFs` is fixed. Each close goes through every handle that was ever opened, so with the newest scripts `answers don't depend on how little memory there is` runs out of time on seed 6 (a cube of 12 columns, sorted with 3,000 bytes of memory). Until then they're without the newest scripts, which `scripts/sql-diff.sh` does compare.
 - to know: the saved answers are from `scripts/sql-diff.sh 2 80 save`. Seed 1 differs in one statement: in the whole run, stock misses a deadlock (`create index` against a waiting `delete`) that it finds when the script runs alone. Its `deadlock_timeout` is 1 ms there, so that isn't why; the cause isn't known.
-- to know: a new one needs a line in `ROW_SOURCES`, and `regexp_matches` and `regexp_split_to_table` come with S4-3i.
+- to know: a new one needs a line in `ROW_SOURCES`. `regexp_matches` and `regexp_split_to_table` came with S4-3i.
 - deps: S6-1, S4-3g
 - do: `generate_series` for numbers and times, `unnest`, `generate_subscripts` and `regexp_matches` in `FROM`, with `WITH ORDINALITY`, and among the outputs. Apps fill the gaps in a report with the first, and insert many rows at once with `INSERT .. SELECT unnest($1), unnest($2)`.
 - do: `VARIADIC` in calls too, such as `concat(VARIADIC names)`.
@@ -624,6 +627,12 @@ Before step 5, because everything should work before we test connections and spe
 - do: 1. A condition outside a query in a FROM picks an index inside it: `select * from (select a, b from t) x where b = 5` reads the whole table now, and ORMs write such queries. 2. `b in (select ..)` and `b = any(array(select ..))` use an index on `b`. 3. An INSERT of several rows that fails on `currval` has taken an identity number already, and stock hasn't. 4. "random big values leave nothing behind" fails on extra seeds (the `starved` branch of its helper): find out why. 5. Keys over 512 bytes with pages of 8 KB in the random SQL scripts.
 - done when: each has a test that failed before.
 
+### S6-4c An index for text that begins with something
+- status: todo
+- deps: S6-4, S4-3i
+- do: `name LIKE 'abc%'`, `name ~ '^abc'` and `starts_with(name, 'abc')` read only that part of an index whose order allows it (the "C" collation). `are.Regex.fixed_prefix` gives the text for a pattern. Decide what happens with other collations: Postgres needs an index with `text_pattern_ops` there.
+- done when: the same random queries give the same rows with and without such an index, and a search for a prefix in a big table reads only a few pages.
+
 ### S6-5 `ALTER TABLE` and `COMMENT`
 - status: doing
 - note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE` and `VALIDATE CONSTRAINT` (`docs/altering.md`). Left: foreign keys, defaults of new columns, types, primary keys.
@@ -636,6 +645,15 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-1
 - do: `DO NOTHING`, `DO UPDATE` with a target or constraint, `excluded`, `WHERE` and `RETURNING`.
 - done when: many threads that insert the same keys lose nothing and never get `23505` from it, and random statements give the same as stock.
+- note: what's there is in `docs/queries.md` under "ON CONFLICT", in `pkg/run/conflict.blood` and `rival.blood`. File format 4: a row's last change can name a step of its transaction (`Txn.next_step`), which `MERGE` and `FOR UPDATE` can use too. `Store.holder` says who has a key now, and `row.change_len` what a change adds to a row: count that before writing one.
+- note: it hasn't been through the full set (Linux, the Mac, fuzzing, long crash runs), nor `scripts/compat.sh`, so `docs/compat.md` still says 6 for upserts.
+- note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ends both.
+
+### S6-6c `ON CONFLICT DO SELECT`
+- status: todo
+- deps: S6-6, S2-10
+- do: new in Postgres 19: gives back the row that's in the way, with `FOR UPDATE` and its kin if asked, and `WHERE`. It's refused with `0A000` until then.
+- done when: random statements give the same as stock, also while others change the same rows.
 
 ### S6-6b `MERGE`
 - status: todo
@@ -652,15 +670,22 @@ Before step 5, because everything should work before we test connections and spe
 ### S2-10 Row locks without a change
 - status: todo
 - deps: S3-4d
-- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), and `pg_advisory_lock` and its kind (how migration tools keep each other out), kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
+- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), kept in memory with a limit as the advisory locks are. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ### S6-8e Functions that do something
-- status: doing
+- status: done
 - deps: S4-3c
 - note: `set_config` works, and `current_setting` of a name that's only known while the query runs. With them came what tools ask of a schema: sizes (`pkg/store/measure.blood` samples big trees), `has_.._privilege`, `pg_has_role`, `pg_index_has_property` and its like, `pg_backend_pid`, `txid_current`, `pg_postmaster_start_time` (`pkg/run/facts.blood`). `KIND=system scripts/sql-diff.sh` compares them all with stock. `COPY pg_class TO STDOUT` never ended; it works now.
-- do: what's left are functions that wait: `pg_sleep` (it can be cancelled) and the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once). Both need the type `void`. A session can hold such a lock with no transaction open, so waiting for one needs more than `Store.wait_for`, and deadlocks have to be found across both kinds. Then `pg_notify` (S6-6b).
+- note: naps and advisory locks work ("Advisory locks and `pg_sleep`" in `docs/queries.md`). `KIND=advice scripts/sql-diff.sh` has three sessions take, line up for and let go of them, with rows, savepoints and deadlocks: 1,513 scripts agree with stock but for who gets a freed lock first. `Waits` looks at who is in the way at that moment, which S2-10 can use for shared row locks. `pg_notify` comes with S6-6b.
+- do: `set_config`, `pg_sleep`, the advisory locks and the facts that tools ask for.
 - done when: they do what stock's do, in the order the rows come, also when the statement fails or is undone.
+
+### S2-10b Tables: lining up without a deadlock
+- status: todo
+- deps: S6-8e
+- do: a statement that lines up behind a `DROP`, `CREATE INDEX` or `TRUNCATE` that waits can be in a circle only because of the line, and one of them gets `40P01`. Postgres lets it go first. `Waits` does that for advisory locks (`is_stuck_in_line`); let `Locks` use it too.
+- done when: schedules of three sessions that change a table and its rows give no deadlock that stock doesn't.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
 - status: todo
@@ -671,7 +696,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-7 Foreign keys
 - status: doing
-- note: `CREATE TABLE` makes them with every action, and rows are kept by them (`pkg/catalog/foreign.blood`, `pkg/run/bonds.blood`, `pkg/store/keeps.blood`, "Foreign keys" in `docs/queries.md`). It needed only the keeping of keys from S2-10, whose `FOR KEY SHARE` can use `Store.keep_key`. Still to come: `DEFERRABLE` and `SET CONSTRAINTS`; `ALTER TABLE .. ADD CONSTRAINT .. FOREIGN KEY`, `NOT VALID`, `VALIDATE`, `DROP CONSTRAINT`; and dumps, which need `ALTER TABLE` because tables can refer to each other. Until then a dump of a database with foreign keys is refused.
+- note: `CREATE TABLE` makes them with every action, and rows are kept by them (`pkg/catalog/foreign.blood`, `pkg/run/bonds.blood`, `pkg/store/keeps.blood`, "Foreign keys" in `docs/queries.md`). It needed only the keeping of keys from S2-10, whose `FOR KEY SHARE` can use `Store.keep_key`. `DEFERRABLE` and `SET CONSTRAINTS` work too (`pkg/run/late.blood`): a check that waits is a record in a queue of the transaction, so whoever adds another kind of check that waits (`UNIQUE DEFERRABLE`, still `0A000`) can use the same one. Still to come, with S6-5: `ALTER TABLE .. ADD CONSTRAINT .. FOREIGN KEY`, `NOT VALID`, `VALIDATE`, `DROP CONSTRAINT`; and dumps, which need `ALTER TABLE` because tables can refer to each other. Until then a dump of a database with foreign keys is refused.
 - deps: S6-4
 - do: Every action, `DEFERRABLE`, self-references and `NOT VALID`.
 - done when: random changes on several threads never leave a row without its parent, and errors match stock.

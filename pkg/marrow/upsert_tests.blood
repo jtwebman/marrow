@@ -1,0 +1,161 @@
+/// Many threads that add rows with the same keys.
+namespace marrow
+
+const COUNTERS: u64 = 6
+const ONES: u64 = 120
+
+/// What a thread did that must show in the end.
+struct Upserts { hits: i64, words: i64, first: i64 }
+
+/// Adds one to a few counters at once, in an order of its own, so that two of them can block each other.
+fn hit_many(mut c: Connection, mut r: std.rand.Rng) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let n = r.below(COUNTERS)
+    let level = if r.below(3) == 0 { "begin isolation level repeatable read" } else { "begin" }
+    let _ = c.run(level)?
+    let _ = c.query("insert into hits values ($1, 1), ($2, 1) on conflict (k) do update set n = hits.n + excluded.n", [.Int4(n.to_i32()), .Int4(((n + 1 + r.below(COUNTERS - 1)) % COUNTERS).to_i32())])?
+    let _ = c.query("insert into hits values ($1, 1) on conflict (k) do update set n = hits.n + excluded.n", [.Int4(n.to_i32())])?
+    if r.below(4) == 0 {
+        let _ = c.run("rollback")?
+        return 0
+    }
+    let _ = c.run("commit")?
+    3
+}
+
+/// One of these alone can't get into a deadlock, and nobody else has a reason to refuse it.
+fn hit_one(mut c: Connection, mut r: std.rand.Rng, mut did: Upserts) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let k: types.Value = .Int4(r.below(COUNTERS).to_i32())
+    let word: types.Value = .Text(["one", "ONE", "Two", "twO", "three", "THREE"][r.below(6)].clone())
+    match r.below(8) {
+        0 | 1 | 2 => {
+            let _ = c.query("insert into hits values ($1, 1) on conflict (k) do update set n = hits.n + 1", [k])?
+            did.hits += 1
+        }
+        3 => {
+            let gone = c.query("delete from hits where k = $1 returning n", [k])?
+            if gone.rows.len() > 0 { did.hits -= number(gone, 0, 0) }
+        }
+        4 | 5 => {
+            let got = c.query("insert into words (word, n) values ($1, 1) on conflict (lower(word)) where n > 0 do update set n = words.n + 1, word = excluded.word returning old.n, n", [word])?
+            assert got.rows.len() == 1 && number(got, 0, 1) == (if got.rows[0][0].is_null() { 1 } else { number(got, 0, 0) + 1 })
+            did.words += 1
+        }
+        6 => {
+            let gone = c.query("delete from words where lower(word) = lower($1) returning n", [word])?
+            for i in 0..gone.rows.len() { did.words -= number(gone, i, 0) }
+        }
+        _ => {
+            // Its id changes, and with that where the index leads.
+            let _ = c.query("update words set id = default where lower(word) = lower($1)", [word])?
+        }
+    }
+}
+
+fn upsert_all(db: Db, who: u64, seed: u64) -> Result<Upserts, str> needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed * 100 + who))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let did = Upserts { hits: 0, words: 0, first: 0 }
+    for i in 0..ONES {
+        match try c.query("insert into once values ($1, $2) on conflict do nothing returning who", [.Int4(i.to_i32()), .Int4(who.to_i32())]) {
+            .Ok(got) => did.first += got.rows.len().to_i64()
+            .Err(e) => return .Err("once: ${e.code} ${e.message}")
+        }
+        if (try hit_one(mut c, mut r, mut did)) is .Err(e) { return .Err("one: ${e.code} ${e.message}") }
+        if r.below(3) > 0 { continue }
+        match try hit_many(mut c, mut r) {
+            .Ok(n) => did.hits += n
+            .Err(e) => {
+                let codes: Vec<str> = ["40P01", "40001"]
+                if !codes.contains(e.code) { return .Err("many: ${e.code} ${e.message}") }
+                if (try c.run("rollback")).is_err() { return .Err("no way back") }
+            }
+        }
+    }
+    .Ok(did)
+}
+
+test "threads that add the same keys with ON CONFLICT lose nothing, and none is told of a duplicate" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Whoever waited this long would have waited for ever.
+        let db = open("app.db", Options { memory_mb: 13, most_connections: THREADS + 1, lock_wait_ms: 60_000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table hits (k int primary key, n int not null); create table once (k int unique, who int); create table words (id int generated always as identity primary key, word text, n int not null); create unique index on words (lower(word)) where n > 0; create index on words (n) include (word)")?
+        let all = crew.Crew.new(THREADS)
+        let ends = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+            all.gather()
+            upsert_all(db, who, seed)
+        })
+        let sum = Upserts { hits: 0, words: 0, first: 0 }
+        for i in 0..THREADS {
+            match ends[i] {
+                .Ok(x) => {
+                    sum.hits += x.hits
+                    sum.words += x.words
+                    sum.first += x.first
+                }
+                .Err(why) => std.test.assert_eq("thread $i: $why", "wrong", "")
+            }
+        }
+        std.test.assert_eq("every hit counts", asked(mut c, "select coalesce(sum(n), 0) from hits"), "${sum.hits}")
+        std.test.assert_eq("every word too", asked(mut c, "select coalesce(sum(n), 0), count(distinct lower(word)) = count(*) from words"), "${sum.words}|t")
+        std.test.assert_eq("as its index has it", asked(mut c, "select coalesce(sum(n), 0) from words where n >= 0"), "${sum.words}")
+        std.test.assert_eq("one was first with each", asked(mut c, "select count(*), count(distinct k) from once"), "$ONES|$ONES")
+        std.test.assert_eq("and knows it", sum.first, ONES.to_i64())
+    }
+}
+
+test "values too big for the memory are refused in ON CONFLICT too, on either side" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, b text, n int unique); insert into t values (1, 'x', 1)")?
+        let refused: u64 = 0
+        for size in [1000u64, 100_000, 1_000_000, 2_000_000, 5_000_000, 9_000_000] {
+            for text in ["b = excluded.b", "b = excluded.b || excluded.b", "b = t.b || excluded.b", "a = 1 where t.b || 'x' <> excluded.b", "b = 'x', n = 1"] {
+                let got = try c.query("insert into t values (1, repeat('y', $size), 1) on conflict (n) do update set $text returning a", [])
+                if got is .Err(e) {
+                    refused += 1
+                    std.test.assert_eq("$size: $text: ${e.message}", e.code, "53200")
+                }
+            }
+            std.test.assert_eq("it goes on", asked(mut c, "insert into t values (1, 'z', 1) on conflict (a) do update set b = excluded.b returning b"), "z")
+        }
+        std.test.assert_eq("some fit and some don't: $refused", refused > 3 && refused < 25, true)
+    }
+}
+
+test "ON CONFLICT takes parameters everywhere, with the type of what they're put beside, also when the plan is kept" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, b text, n bigint default 5); create unique index on t (lower(b)) where n > 0")?
+        let all = "insert into t values ($1, $2, $3) on conflict (a) do update set b = excluded.b || $4, n = $5 + t.n where t.n < $6 returning old.n, n, b"
+        for i in 0i64..8 {
+            let got = c.query(all, [.Int4(1), .Text("x$i"), .Int8(10), .Text("!"), .Int8(i), .Int8(20)])?
+            let n = 10 + i * (i + 1) / 2
+            if i > 0 && n - i >= 20 {
+                assert got.rows.is_empty() && got.tag == "INSERT 0 0"
+                continue
+            }
+            assert got.rows.len() == 1 && got.tag == "INSERT 0 1" && got.rows[0][0].is_null() == (i == 0) && number(got, 0, 1) == n
+        }
+        // Null in SET, and a parameter that only DO UPDATE has.
+        let nulled = c.query("insert into t values (1, 'q') on conflict (a) do update set b = $1, n = $2 returning b is null, n", [.Null, .Int8(3)])?
+        std.test.assert_eq("null: ${shown(nulled)}", shown(nulled), "t|3")
+        for (query, code) in [
+            ("insert into t values (1) on conflict (a) do update set n = $1 / 0", "22012"), ("insert into t values (1) on conflict (b) do update set n = $1", "42P10")
+            ("insert into t values (2), (2) on conflict (a) do update set n = $1", "21000"), ("insert into t values (3) on conflict (a) do update set n = excluded.zz + $1", "42703")
+        ] {
+            let got = try c.query(query, [.Int8(1)])
+            std.test.assert_eq(query, match got { .Ok(_) => "it went through", .Err(e) => e.code.clone() }, code)
+        }
+        std.test.assert_eq("it goes on", asked(mut c, "select count(*), sum(n) from t"), "1|3")
+    }
+}

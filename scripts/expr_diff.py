@@ -356,7 +356,7 @@ def ours():
     text = open("pkg/expr/catalog.blood", encoding="utf-8").read()
     # Those that ask about the database have none to ask here.
     have = set(re.findall(r'\("([^"]+)", \.(?!Asks)', open("pkg/calls/calls.blood", encoding="utf-8").read()))
-    codes = re.search(r'OURS = "(.*?)"', open("scripts/expr_catalog.py", encoding="utf-8").read())[1].split()[:-1]
+    codes = re.search(r'OURS = "(.*?)"', open("scripts/expr_catalog.py", encoding="utf-8").read())[1].split()[:-2]
     kinds = [m for m in re.findall(r'TypeInfo \{ name: "((?:[^"\\]|\\.)*)"', text)]
     named_code = lambda c: codes[int(c)] if int(c) < len(codes) else kinds[int(c)] if int(c) < len(kinds) else ""
     functions = []

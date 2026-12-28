@@ -38,8 +38,9 @@ test "a snapshot holds until it's let go or its time is up, and the oldest one c
 
 test "of those that wait in a circle, exactly the last one is told" (seed: u64) {
     let r = std.rand.seeded(seed)
-    let w = Waits.new()
+    let (w, none) = (Waits.new(), Advisory.new())
     defer w.free()
+    defer none.free()
     let on: Map<u64, u64> = Map.new<u64, u64>()
     for _ in 0..500 {
         let who = 1 + r.below(12)
@@ -55,7 +56,7 @@ test "of those that wait in a circle, exactly the last one is told" (seed: u64) 
             let holder = 1 + (who + r.below(11)) % 12
             let next = holder
             while next != who && on.lookup(next) is .Some(after) { next = after }
-            assert w.add(who, holder) == (next != who)
+            assert (w.add(none, who, holder, .None, 0) is .Waits { .. }) == (next != who)
             if next != who { on.insert(who, holder) }
         }
         for who_else in 1u64..=12 { assert w.look(who_else) == on.lookup(who_else) }
@@ -65,6 +66,19 @@ test "of those that wait in a circle, exactly the last one is told" (seed: u64) 
 // ---- a story with readers ----
 
 /// A snapshot, and what it has to show.
+/// What a transaction had changed when it began a step, for a view that shows no more of it than that.
+priv struct StepBegun { priv txn: u64, priv step: u32, priv done: u64, priv rows: Map<u64, Option<Cell>> }
+
+/// Goes on to another step. A row that's only locked isn't changed: `locks` has those that were locked first.
+priv fn begin_step(story: Story, mut x: Txn, slot: u64, locks: Set<u64>) -> Option<StepBegun> {
+    if x.id == 0 || !x.next_step() { return .None }
+    let counts: Map<u64, u64> = Map.new<u64, u64>()
+    for b in story.slots[slot].done { counts.insert(b.key, (counts.lookup(b.key) ?? 0) + 1) }
+    let rows: Map<u64, Option<Cell>> = Map.new<u64, Option<Cell>>()
+    for key in counts.keys_view() { if counts.lookup(key) != .Some(1) || !locks.contains(key) { rows.insert(key, story.rows.get_cloned(key)) } }
+    .Some(StepBegun { txn: x.id, step: x.step, done: story.slots[slot].done.len(), rows })
+}
+
 priv struct Watcher { priv snap: Snapshot, priv rows: Map<u64, Cell>, priv commits: u64 }
 
 /// Every row as `v` sees it, one by one and by scanning, against `rows`. Big values too.
@@ -116,6 +130,9 @@ test "a snapshot shows its moment for as long as it's held, whatever is changed,
         let ends: Vec<u64> = []
         let all: Vec<Watcher> = []
         let changed: Map<u64, u64> = Map.new<u64, u64>()
+        let begun: Vec<Option<StepBegun>> = []
+        for _ in 0..SLOTS { begun.push(.None) }
+        let locks: Set<u64> = Set.new<u64>()
         for step in 0u64..400 {
             let e = story.next()
             if l.live(s, mut pw, e, story.commits)? is .Some(end) {
@@ -123,6 +140,10 @@ test "a snapshot shows its moment for as long as it's held, whatever is changed,
                 states.push(story.committed())
                 for k in story.just_changed { changed.insert(k, story.commits) }
             }
+            for key in 0..STORY_KEYS { if !story.held.contains(key) { let _ = locks.remove(key) } }
+            for slot in 0..SLOTS { if begun[slot] is .Some(b) && (b.txn != l.txns[slot].id || b.done > story.slots[slot].done.len()) { begun[slot] = .None } }
+            let next = r.below(SLOTS)
+            if r.below(4) == 0 { begun[next] = begin_step(story, mut l.txns[next], next, locks) }
             if r.below(8) == 0 && all.len() < 6 {
                 let snap = s.snapshot(std.u64.MAX)
                 let commits: u64 = 0
@@ -138,15 +159,25 @@ test "a snapshot shows its moment for as long as it's held, whatever is changed,
                 let mine = all[i].rows.clone()
                 for key in story.held.keys_view() { if story.held.lookup(key) == .Some(slot) { if story.rows.get_cloned(key) is .Some(c) { mine.insert(key, c) } else { let _ = mine.remove(key) } } }
                 assert sees_all(s, mut pw, mut w, View { at: all[i].snap, txn: l.txns[slot].id }, t, mine, .Up)?
+                for b in begun {
+                    let .Some(x) = b else { continue }
+                    let then = all[i].rows.clone()
+                    for key in x.rows.keys_view() { if x.rows.get_cloned(key) is .Some(.Some(c)) { then.insert(key, c) } else { let _ = then.remove(key) } }
+                    assert sees_all(s, mut pw, mut w, View { at: all[i].snap, txn: x.txn, step: x.step }, t, then, .Up)?
+                }
             }
             let slot = r.below(SLOTS)
             let key = r.below(STORY_KEYS)
+            assert knows_holder(s, mut pw, mut w, mut l, story, t, r.below(SLOTS), key, all[i].snap, (changed.lookup(key) ?? 0) > all[i].commits)?
             if !story.slots[slot].stuck && !story.held.contains(key) {
                 let late = (changed.lookup(key) ?? 0) > all[i].commits
                 let how = do_write_seen(s, mut pw, mut w, mut l.txns[slot], t, key, .Lock, all[i].snap)?
                 if late { assert how is .Changed } else {
                     assert how == (if story.rows.contains(key) { .Done } else { .Missing })
-                    if how is .Done { story.put(slot, key, story.rows.get_cloned(key)) }
+                    if how is .Done {
+                        story.put(slot, key, story.rows.get_cloned(key))
+                        locks.insert(key)
+                    }
                 }
             }
             if i > 0 && r.below(4) == 0 {
@@ -345,12 +376,12 @@ test "going back to a savepoint lets those go who waited for a row it gives back
         assert do_write(s, mut pw, mut w, mut a, t, 2, .Insert { body: number_body(1) })? is .Done
         assert do_write(s, mut pw, mut w, mut b, t, 3, .Insert { body: number_body(1) })? is .Done
         assert (try s.write(mut w, mut b, t, story_key(2), .Insert { body: number_body(2) }, .None)) is .Err(.Wait { .. })
-        s.wait_for(mut b, a.id)?
+        let _ = s.wait_for(mut b, a.id)?
         assert !s.may_go(b)
         assert (try s.wait_for(mut a, b.id)) is .Err(.Deadlock)
         s.undo_to(mut w, mut a, mark)?
         assert s.may_go(b)
-        s.wait_for(mut a, b.id)?
+        let _ = s.wait_for(mut a, b.id)?
         assert !s.may_go(a)
         assert do_write(s, mut pw, mut w, mut b, t, 2, .Insert { body: number_body(2) })? is .Done
         assert (try s.write(mut w, mut b, t, story_key(1), .Lock, .None)) is .Err(.Wait { .. })
