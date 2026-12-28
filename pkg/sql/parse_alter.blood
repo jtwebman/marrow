@@ -1,0 +1,425 @@
+namespace sql
+
+/// After ALTER
+pub fn Parser.alter(mut p: Parser, at: u32) -> Id<Stmt> fails { Error } {
+    match p.tok() {
+        .Table => p.alter_table()?
+        .Index => p.alter_index()?
+        .Sequence => p.alter_sequence()?
+        .Schema => p.alter_schema()?
+        _ => fail p.cannot_parse("ALTER", at)
+    }
+}
+
+pub fn Parser.if_exists(mut p: Parser) -> bool {
+    if !(p.tok() is .If) || !(p.peek() is .Exists) { return false }
+    let _ = p.skip()
+    let _ = p.skip()
+    true
+}
+
+priv fn Parser.alter_table(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    if p.tok() is .All { fail p.cannot_parse("tablespaces", p.at()) }
+    let if_exists = p.if_exists()
+    let name = p.table_name()?
+    if p.tok() is .Rename { return p.rename(.Table, name, if_exists)? }
+    if p.tok() is .Set && p.peek() is .Schema { return p.set_schema(.Table, name, if_exists)? }
+    p.alter_actions(.Table, name, if_exists)?
+}
+
+priv fn Parser.alter_index(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    if p.tok() is .All { fail p.cannot_parse("tablespaces", p.at()) }
+    let if_exists = p.if_exists()
+    let name = p.qualified_name()?
+    if p.tok() is .Rename { return p.rename_object(.Index, name, if_exists)? }
+    if p.tok() is .Depends || p.tok() is .No && p.peek() is .Depends { fail p.cannot_parse("extensions", p.at()) }
+    p.alter_actions(.Index, name, if_exists)?
+}
+
+/// `ALTER SCHEMA s RENAME TO t`, or `OWNER TO r`
+priv fn Parser.alter_schema(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let at = p.at()
+    let schema = p.name()?
+    if p.tok() is .Rename {
+        let name = p.add_from(.Table { name: p.one_name(schema), only: false }, at)?
+        return p.rename_object(.Schema, name, false)?
+    }
+    let _ = p.expect(.Owner)?
+    let _ = p.expect(.To)?
+    let owner = p.role()?
+    p.add_stmt(.SetOwner { schema, owner })
+}
+
+/// At RENAME, for a table
+priv fn Parser.rename(mut p: Parser, kind: DropKind, name: Id<From>, if_exists: bool) -> Id<Stmt> fails { Error } {
+    if p.peek() is .To { return p.rename_object(kind, name, if_exists)? }
+    let _ = p.skip()
+    let is_constraint = p.eat(.Constraint)
+    if !is_constraint { let _ = p.eat(.Column) }
+    let from = p.name()?
+    let _ = p.expect(.To)?
+    let to = p.name()?
+    p.add_stmt(.Rename { what: if is_constraint { .Constraint { name: from } } else { .Column { kind, name: from } }, name, if_exists, to })
+}
+
+/// At RENAME, where only TO can follow
+pub fn Parser.rename_object(mut p: Parser, kind: DropKind, name: Id<From>, if_exists: bool) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let _ = p.expect(.To)?
+    let to = p.name()?
+    p.add_stmt(.Rename { what: .Object(kind), name, if_exists, to })
+}
+
+/// At SET SCHEMA
+pub fn Parser.set_schema(mut p: Parser, kind: DropKind, name: Id<From>, if_exists: bool) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let _ = p.skip()
+    let schema = p.name()?
+    p.add_stmt(.SetSchema { kind, name, if_exists, schema })
+}
+
+/// `ADD .., DROP ..`
+pub fn Parser.alter_actions(mut p: Parser, kind: DropKind, name: Id<From>, if_exists: bool) -> Id<Stmt> fails { Error } {
+    if p.tok() is .Attach | .Detach | .Merge { fail p.cannot_parse("partitioned tables", p.at()) }
+    let mark = p.mark()
+    loop {
+        if p.action()? is .Some(action) { p.push(append(mut p.ast.actions, action)) }
+        if !p.eat(.Comma) { break }
+    }
+    p.add_stmt(.Alter { kind, name, if_exists, actions: p.list_since(mark) })
+}
+
+/// Nothing if it's one we can't do.
+priv fn Parser.action(mut p: Parser) -> Option<Action> fails { Error } {
+    let at = p.at()
+    match p.tok() {
+        .Add => {
+            let _ = p.skip()
+            if p.starts_constraint() { return .Some(.AddConstraint { constraint: p.table_constraint()? }) }
+            let _ = p.eat(.Column)
+            let if_not_exists = p.if_not_exists()?
+            .Some(.AddColumn { column: p.column()?, if_not_exists })
+        }
+        .Alter => p.alter_column()?
+        .Drop => {
+            let _ = p.skip()
+            let is_constraint = p.eat(.Constraint)
+            if !is_constraint { let _ = p.eat(.Column) }
+            let if_exists = p.if_exists()
+            let name = p.name()?
+            let cascade = p.cascade()
+            .Some(if is_constraint { .DropConstraint { name, if_exists, cascade } } else { .DropColumn { name, if_exists, cascade } })
+        }
+        .Validate => {
+            let _ = p.skip()
+            let _ = p.expect(.Constraint)?
+            .Some(.ValidateConstraint { name: p.name()? })
+        }
+        .Owner => {
+            let _ = p.skip()
+            let _ = p.expect(.To)?
+            .Some(.SetOwner { owner: p.role()? })
+        }
+        .Set => p.set_for_table()?
+        .Reset => {
+            let _ = p.skip()
+            .Some(.ResetOptions { options: p.storage_options()? })
+        }
+        .Cluster => {
+            p.cannot("CLUSTER", p.skip())
+            let _ = p.expect(.On)?
+            let _ = p.name()?
+            .None
+        }
+        .Enable | .Disable => {
+            p.switch_on_or_off()?
+            .None
+        }
+        .Force => {
+            let _ = p.skip()
+            p.row_security(at)?
+            .None
+        }
+        .No => {
+            let _ = p.skip()
+            if p.eat(.Force) {
+                p.row_security(at)?
+                return .None
+            }
+            p.cannot("INHERIT", at)
+            let _ = p.expect(.Inherit)?
+            let _ = p.qualified_name()?
+            .None
+        }
+        .Inherit => {
+            p.cannot("INHERIT", p.skip())
+            let _ = p.qualified_name()?
+            .None
+        }
+        .Of => {
+            p.cannot("tables of a type", p.skip())
+            let _ = p.dotted_name()?
+            .None
+        }
+        .Not => {
+            p.cannot("tables of a type", p.skip())
+            let _ = p.expect(.Of)?
+            .None
+        }
+        .Replica => {
+            p.cannot("REPLICA IDENTITY", p.skip())
+            let _ = p.expect(.Identity)?
+            if p.eat(.Using) {
+                let _ = p.expect(.Index)?
+                let _ = p.name()?
+            } else if !p.eat(.Nothing) && !p.eat(.Full) { let _ = p.expect(.Default)? }
+            .None
+        }
+        .Options => fail p.cannot_parse("foreign tables", at)
+        _ => fail p.unexpected()
+    }
+}
+
+/// ENABLE or DISABLE, for triggers, rules and row security
+priv fn Parser.switch_on_or_off(mut p: Parser) fails { Error } {
+    let enable = p.tok() is .Enable
+    let at = p.skip()
+    if p.tok() is .Row { return p.row_security(at)? }
+    let special = enable && (p.eat(.Always) || p.eat(.Replica))
+    if p.eat(.Rule) {
+        p.cannot("rules", at)
+        let _ = p.name()?
+        return
+    }
+    p.cannot("triggers", at)
+    let _ = p.expect(.Trigger)?
+    if !special && (p.eat(.All) || p.eat(.User)) { return }
+    let _ = p.name()?
+}
+
+priv fn Parser.row_security(mut p: Parser, at: u32) fails { Error } {
+    p.cannot("row level security", at)
+    let _ = p.expect(.Row)?
+    let _ = p.expect(.Level)?
+    let _ = p.expect(.Security)?
+}
+
+/// At SET, about the whole table
+priv fn Parser.set_for_table(mut p: Parser) -> Option<Action> fails { Error } {
+    let at = p.skip()
+    match p.tok() {
+        .LParen => { return .Some(.SetOptions { options: p.storage_options()? }) }
+        .Without => {
+            let _ = p.skip()
+            if p.eat(.Oids) { p.cannot("SET WITHOUT OIDS", at) } else {
+                let _ = p.expect(.Cluster)?
+                p.cannot("CLUSTER", at)
+            }
+        }
+        .Logged | .Unlogged => p.cannot("unlogged tables", p.skip())
+        .Access => {
+            let _ = p.skip()
+            let _ = p.expect(.Method)?
+            p.cannot("table access methods", at)
+            if !p.eat(.Default) { let _ = p.name()? }
+        }
+        .Tablespace => {
+            let _ = p.skip()
+            p.cannot("tablespaces", at)
+            let _ = p.name()?
+        }
+        _ => fail p.unexpected()
+    }
+    .None
+}
+
+/// `ALTER a ..`, or `ALTER CONSTRAINT a ..`
+priv fn Parser.alter_column(mut p: Parser) -> Option<Action> fails { Error } {
+    let at = p.skip()
+    if p.eat(.Constraint) {
+        p.cannot("ALTER CONSTRAINT", at)
+        let _ = p.name()?
+        if !p.eat(.Inherit) { p.altered_attributes()? }
+        return .None
+    }
+    let _ = p.eat(.Column)
+    if p.tok() is .IntLit {
+        let _ = p.skip()
+        let _ = p.expect(.Set)?
+        p.statistics(at)?
+        return .None
+    }
+    let name = p.name()?
+    match p.tok() {
+        .Set => p.set_for_column(name, at)?
+        .Drop => {
+            let _ = p.skip()
+            if p.eat(.Default) { return .Some(.DropDefault { name }) }
+            if p.eat(.Not) {
+                let _ = p.expect(.Null)?
+                return .Some(.DropNotNull { name })
+            }
+            let is_identity = p.eat(.Identity)
+            if !is_identity { let _ = p.expect(.Expression)? }
+            let if_exists = p.eat(.If)
+            if if_exists { let _ = p.expect(.Exists)? }
+            .Some(if is_identity { .DropIdentity { name, if_exists } } else { .DropExpression { name, if_exists } })
+        }
+        .Add => {
+            let _ = p.skip()
+            if !(p.tok() is .Generated) { fail p.unexpected() }
+            .Some(.AddIdentity { name, rule: p.identity()? })
+        }
+        .Reset => {
+            let _ = p.skip()
+            let _ = p.storage_options()?
+            p.cannot("a column's options", at)
+            .None
+        }
+        .Restart => .Some(.SetIdentity { name, options: p.identity_options()? })
+        .Type => p.set_type(name)?
+        .Options => fail p.cannot_parse("foreign tables", p.at())
+        _ => fail p.unexpected()
+    }
+}
+
+/// `ALTER a SET ..`, at SET
+priv fn Parser.set_for_column(mut p: Parser, name: Text, at: u32) -> Option<Action> fails { Error } {
+    let what = p.peek()
+    if what is .Generated | .As | .Cache | .Cycle | .Increment | .Logged | .Unlogged | .Maxvalue | .Minvalue | .No | .Owned | .Sequence | .Start | .Restart {
+        return .Some(.SetIdentity { name, options: p.identity_options()? })
+    }
+    let _ = p.skip()
+    let rule_at = p.at()
+    let from = p.cur.to
+    match what {
+        .Default => {
+            let _ = p.skip()
+            let value = p.expr()?
+            .Some(.SetDefault { name, rule: p.rule(.Default { value }, rule_at, Text { at: from, len: p.at() - from }) })
+        }
+        .Not => {
+            let _ = p.skip()
+            let _ = p.expect(.Null)?
+            .Some(.SetNotNull { name })
+        }
+        .Expression => {
+            let _ = p.skip()
+            let _ = p.expect(.As)?
+            let start = p.at()
+            let value = p.expr_in_parens()?
+            let source = Text { at: start, len: p.at() - start }
+            .Some(.SetExpression { name, rule: p.rule(.Generated { value, source, stored: false }, rule_at, source) })
+        }
+        .Data => {
+            let _ = p.skip()
+            p.set_type(name)?
+        }
+        .Statistics => {
+            p.statistics(at)?
+            .None
+        }
+        .LParen => {
+            let _ = p.storage_options()?
+            p.cannot("a column's options", at)
+            .None
+        }
+        .Storage | .Compression => {
+            let feature = "column ${p.shown_word()}"
+            let _ = p.skip()
+            p.cannot(feature, at)
+            if !p.eat(.Default) { let _ = p.name()? }
+            .None
+        }
+        _ => fail p.unexpected()
+    }
+}
+
+priv fn Parser.rule(mut p: Parser, rule: Rule, at: u32, source: Text) -> Id<Constraint> { append(mut p.ast.constraints, Constraint { name: .None, rule, at, source }) }
+
+priv fn Parser.statistics(mut p: Parser, at: u32) fails { Error } {
+    let _ = p.expect(.Statistics)?
+    p.cannot("SET STATISTICS", at)
+    if p.eat(.Default) { return }
+    if !p.eat(.Minus) { let _ = p.eat(.Plus) }
+    let _ = p.expect(.IntLit)?
+}
+
+/// `TYPE int COLLATE "C" USING a::int`, at TYPE
+priv fn Parser.set_type(mut p: Parser, name: Text) -> Option<Action> fails { Error } {
+    let _ = p.expect(.Type)?
+    let to = p.type_name()?
+    let collation_at = p.at()
+    let collation: Option<Names> = if p.eat(.Collate) { .Some(p.dotted_name()?) } else { .None }
+    let from = p.cur.to
+    let using: Option<Id<Expr>> = if p.eat(.Using) { .Some(p.expr()?) } else { .None }
+    .Some(.SetType { name, to, collation, collation_at, using, source: Text { at: from, len: if using is .None { 0 } else { p.at() - from } } })
+}
+
+/// GENERATED .. AS IDENTITY, for a column that's there
+priv fn Parser.identity(mut p: Parser) -> Id<Constraint> fails { Error } {
+    let at = p.skip()
+    let always = p.generated_when()?
+    let _ = p.expect(.As)?
+    let _ = p.expect(.Identity)?
+    let options = p.options_in_parens()?
+    p.rule(.Identity { always, options }, at, Text { at, len: 0 })
+}
+
+// COMMENT ON
+
+/// At COMMENT
+pub fn Parser.comment(mut p: Parser) -> Id<Stmt> fails { Error } {
+    let _ = p.skip()
+    let _ = p.expect(.On)?
+    let at = p.at()
+    let on: Commented = match p.tok() {
+        .Table => p.commented(.Table)?
+        .Index => p.commented(.Index)?
+        .Sequence => p.commented(.Sequence)?
+        .Schema => {
+            let _ = p.skip()
+            let name_at = p.at()
+            let schema = p.name()?
+            .Object { kind: .Schema, name: p.add_from(.Table { name: p.one_name(schema), only: false }, name_at)? }
+        }
+        .Column => {
+            let _ = p.skip()
+            .Column { name: p.dotted_name()? }
+        }
+        .Constraint => {
+            let _ = p.skip()
+            let name = p.name()?
+            let _ = p.expect(.On)?
+            if p.tok() is .Domain { fail p.cannot_parse("domains", p.at()) }
+            .Constraint { name, table: p.any_name()? }
+        }
+        .View | .Materialized | .Foreign | .Collation | .Conversion | .Statistics | .Text | .Access | .Event | .Extension | .Procedural | .Language | .Publication | .Server | .Type | .Domain | .Policy | .Rule | .Trigger | .Function | .Procedure | .Routine | .Aggregate | .Operator | .Cast | .Transform | .Subscription | .Tablespace | .Database | .Role | .Large => {
+            let what = "COMMENT ON ${p.shown_word()}"
+            fail p.cannot_parse(what, at)
+        }
+        _ => fail p.unexpected()
+    }
+    let _ = p.expect(.Is)?
+    let text: Option<Text> = if p.eat(.Null) { .None } else { .Some(p.string()?) }
+    p.add_stmt(.Comment(Comment { on, text }))
+}
+
+priv fn Parser.commented(mut p: Parser, kind: DropKind) -> Commented fails { Error } {
+    let _ = p.skip()
+    .Object { kind, name: p.any_name()? }
+}
+
+/// A name with dots in it, which stock only looks at after parsing
+priv fn Parser.any_name(mut p: Parser) -> Id<From> fails { Error } {
+    let at = p.at()
+    let name = p.dotted_name()?
+    if name.len > 3 {
+        let message = "improper relation name (too many dotted names): ${p.dotted(name)}"
+        p.refuse_later(.SyntaxError, message, NOWHERE)
+    }
+    p.add_from(.Table { name, only: false }, at)?
+}

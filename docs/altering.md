@@ -1,0 +1,55 @@
+# Changing tables
+
+What `ALTER TABLE`, `ALTER INDEX`, `ALTER SCHEMA` and `COMMENT ON` do, and how others go on reading meanwhile. `storage.md` tells how trees and transactions work, and `queries.md` how rows are read.
+
+## The short version
+
+- **An older snapshot sees the old table, a newer one the new, and never a mix.** A definition is ordinary rows of the catalog, so each snapshot reads the one that goes with its rows.
+- **Most changes touch no row.** Adding a column with a default that's the same for every row is instant, and so are dropping one, renaming, and changing a default.
+- **What must look at every row reads the table once,** however many things there are to check, and can stop and go on.
+- **What must write every row writes a new tree** beside the old one. Until the commit the old one is still there, so a rollback or a crash just drops the new one.
+
+## One statement
+
+`Change` looks up the table, holds it alone, and looks again with a new snapshot if the lock was new. Nobody can be changing rows then: whoever writes holds the table until its transaction ends. Readers hold nothing and go on (R31).
+
+Then it works out the whole new definition in memory: a copy of the table, changed by one action after the other. Several actions go in the order that Postgres has them: what drops things first, then types, new columns, constraints, and the rest. So `DROP COLUMN a, ADD COLUMN a int` works, and so does a constraint on a column that's added in the same statement.
+
+Last it compares the catalog's rows for the old and the new table by their keys, and inserts, changes and deletes what differs. There's no code for each action that must remember which rows it has to change. New names go first: if someone took one just before, it all begins again.
+
+Every change gives the table a new stamp. That's how plans that are kept find out, also those of tables that refer to it.
+
+## Columns
+
+- **A dropped column keeps its place.** It loses its name, its default and `NOT NULL`, and nothing finds it any more, but the rows still have what was in it. Postgres does the same, and its tools rely on it: the numbers in `pg_attribute` have gaps. Rows that are written later have a null there, so a changed row lets go of what it had. Dropped columns count towards the 1,600 that a table can have, until its rows are written again.
+- **A row can have fewer columns than its table:** it's older than the last ones. What it lacks reads as the column's **missing value**, which the catalog keeps with the column, or as null. The missing value is worked out once, when the column is added, so `DEFAULT now()` gives every old row the same time. Changing the default later doesn't change it. A row that's written again gets the value itself.
+- **When adding a column does write every row:** if its default gives each row something else (`random()`, `nextval()`, `serial`, identity), if it's a generated column, or if the value is longer than 2 KB, because every plan would have to carry it.
+
+## Names in expressions
+
+Checks, defaults, generated columns and indexes keep their expressions as text, with what its literals and sequences mean. So renaming a column rewrites the texts that use it. The parser says where the names are; nothing else of the text changes. A table's own name in one (`t.a > 0`) is left out as soon as the table gets another name or schema.
+
+## Looking at every row
+
+`SET NOT NULL`, `ADD CHECK`, `VALIDATE CONSTRAINT`, and constraints on a new column. The table is read once with a snapshot that's renewed now and then, as when an index is made, and each row must pass everything. A new `UNIQUE` is an index that's made as `CREATE INDEX` does. A foreign key asks for each row whether what it refers to is there.
+
+`NOT VALID` skips it: the catalog says that older rows may break the rule, and `VALIDATE CONSTRAINT` looks at them later.
+
+## Writing every row
+
+`ALTER COLUMN .. TYPE`, adding or dropping a primary key, and the columns above. The rows go from the old tree to a new one that only this transaction knows, and the indexes are made anew.
+
+- If the key stays the same, they're copied in order. If not, they're sorted by the new key first, on disk if there are many.
+- Long values are copied to pages of the new tree.
+- The old tree goes when the transaction commits, and its pages once no snapshot needs it (R29).
+- **After a crash in the middle** the transaction has no commit, so the new tree and the catalog's changes go, as for any other transaction.
+- **It doesn't begin again.** It remembers the last row it's done with, and gives way to others every few hundred rows.
+- **A repeatable read transaction that changes its own snapshot's table this way** finds the newest rows in the new tree, not those of its snapshot. So does Postgres, whose manual warns about it.
+
+Types whose values are stored in the same bytes need no new rows, only a new definition: `varchar(10)` to a longer one or to `text`.
+
+## In the catalog
+
+The format is still 6. New are values at the end of a column's row: whether it's dropped, and its missing value; and a new kind of row for comments. Files from before simply don't have them.
+
+A comment goes with its object, and a column's with the column. `pg_description` shows them.

@@ -13,6 +13,7 @@ from collections import Counter
 from decimal import Decimal
 
 import aggregate_scripts
+import alter_scripts
 import ask_scripts
 import foreign_scripts
 import group_scripts
@@ -595,13 +596,34 @@ CROWDS = [
 ]
 
 
+# The scripts of each kind, and how often the random ones come among all.
+KINDS = {
+    "joins": (join_scripts, 3),
+    "groups": (group_scripts, 3),
+    "aggregates": (aggregate_scripts, 2),
+    "subqueries": (sub_scripts, 2),
+    "ask": (ask_scripts, 3),
+    "with": (with_scripts, 3),
+    "rows": (rows_scripts, 3),
+    "sequences": (sequence_scripts, 3),
+    "system": (system_scripts, 0),
+    "regex": (regex_scripts, 2),
+    "foreign": (foreign_scripts, 3),
+    "alter": (alter_scripts, 3),
+    "advice": (advice_scripts, 1),
+    "moved": (moved_scripts, 1),
+}
+
+
 def make(seed, count):
     r = random.Random(seed)
-    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "regex": regex_scripts, "foreign": foreign_scripts, "rows": rows_scripts, "advice": advice_scripts}.get("".join(sys.argv[5:6]))
-    if only:
-        return only.CHOSEN + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [regex_scripts.script] * 2 + [moved_scripts.script, advice_scripts.script] + [foreign_scripts.script] * 3
-    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + regex_scripts.CHOSEN + foreign_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + advice_scripts.CHOSEN + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    if sys.argv[5:6]:
+        only = KINDS[sys.argv[5]][0]
+        return getattr(only, "CHOSEN", []) + getattr(only, "CROWDS", []) + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
+    chosen = CHOSEN + RETURNING + INDEXES + [s for m, _ in KINDS.values() for s in getattr(m, "CHOSEN", [])]
+    chosen += CROWDS + [s for m, _ in KINDS.values() for s in getattr(m, "CROWDS", [])]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [m.script for m, often in KINDS.values() for _ in range(often)]
+    return chosen + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -860,6 +882,8 @@ def allowed(statement, a, b, before, script):
         return "stock looks before it waits for a DROP"
     if a.startswith("err\t0A000\tcould not implement GROUP BY") and b.startswith("ok"):
         return "groups of a type without an order"
+    if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):
+        return "a column that isn't there yet"
     if b in ("waits", "busy") and "ok\tSAVEPOINT" in before and re.search(r"(?m)^(@\d )?truncate ", script):
         return "a table is held for longer"
     # Two that change many rows of a table meet in the order in which each goes through them.
@@ -867,8 +891,10 @@ def allowed(statement, a, b, before, script):
         return "rows are taken in another order"
     if a == "waits" and statement.startswith("select"):
         return "queries don't wait for TRUNCATE"
-    if a == "waits" and statement.startswith(("drop", "truncate")):
-        return "a DROP or TRUNCATE doesn't wait for those who only read"
+    if a.startswith("err") and b.startswith("err") and a.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
+        return "a mistake that stock doesn't say the place of"
+    if a == "waits" and statement.startswith(("drop", "truncate", "alter")):
+        return "a DROP, TRUNCATE or ALTER doesn't wait for those who only read"
     if b.startswith("err\t428C9") and a.startswith("err\t42P01") or b.startswith("err\t42712") and a.startswith("err\t42P09"):
         return "the first of two mistakes"
     if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
@@ -887,6 +913,8 @@ def allowed(statement, a, b, before, script):
         return "either of two equal intervals"
     if a.startswith("err\t42P17") and b.startswith("ok\tCREATE INDEX") and re.search(r" where .* and .*\bnull\b", statement):
         return "an index whose condition never holds"
+    if "\tKey ((" in a and a.lower() == b.lower():
+        return "an index's expression as it was written"
     x, y = a.split("\t"), b.split("\t")
     if x[:2] == y[:2] == ["err", "23505"] and x[2] == y[2]:
         if "could not create unique index" in x[2]:
