@@ -16,7 +16,7 @@ marrow app.db "copy t to stdout" > rows.txt
 What's in a database, for people and for an AI that has to learn it without asking the system tables one question after another. It changes nothing.
 
 - `marrow schema app.db`: a line for each table, with columns, types, keys, what refers to what, defaults, checks and comments. What Marrow works out by itself, such as the names of constraints, isn't in there. Tables of the schemas on the `search_path` have no schema in front of their name.
-- `marrow schema app.db notes people`: all about these tables, as you'd write it in SQL, with their indexes and what refers to them.
+- `marrow schema app.db notes people`: all about these tables, as you'd write it in SQL, with their indexes and what refers to them, and for a view its query.
 - `--find mail`: tables, columns, sequences and enums with that in their name, and enums with it in a label, in capitals or not.
 - `--json`: the same for programs, with every name as it is. In the text, control characters are shown as spaces.
 - `--sample 3`: also the first three rows of each table that you named. Without it you never see data, because that may be private.
@@ -38,7 +38,7 @@ Do the first with the Marrow that made the database, and the second with the new
 - **Text sorts as it did:** a comment in the dump names the database's collation, and `load` makes the new database with it. `marrow --collation NAME load ..` chooses another. For stock Postgres, make the database with the same one yourself.
 - **`load` first looks whether a dump has its end,** so one that was cut off isn't loaded half. If a statement fails, what came before it stays: delete the new database and start again.
 - **Stock Postgres can load it too,** with `psql -f all.sql`. `scripts/dump-diff.sh` does that with random databases and compares every table, rule and row.
-- **All of it is there:** tables, rows, sequences and how far they've come, indexes, constraints (also those that aren't valid) and comments.
+- **All of it is there:** tables, views, rows, sequences and how far they've come, indexes, constraints (also those that aren't valid) and comments.
 - **Defaults and checks** mean what they did: `default '02/01/2026'` is written as the date it was. Only a check that was compared with `'now'` can't be kept, and `dump` warns of it.
 - **Users and their passwords** aren't in it, as with `pg_dump`. Make them again after loading.
 - Without a second name, `dump` writes to the output. Don't use `>` for that in Windows PowerShell 5.1, which changes the text.
