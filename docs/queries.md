@@ -42,6 +42,7 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 - **Best first:** at most one row; then the most keys with one value from the front on; then a range; then the order wanted, if there's a `LIMIT`; then the table itself. A partial index gets credit for its condition.
 - **Rows aren't counted yet.** So `b > 5` goes through an index on `b` even if that's nearly every row, where Postgres would know better.
 - **Order:** an index gives `ORDER BY` forwards or backwards, past keys that have one value, and with the table's key at the end. Nulls have to be on the right side too, unless there can't be any.
+- **Pages after a certain row** (keyset paging): `WHERE (created_at, id) < ($1, $2) ORDER BY created_at DESC, id DESC LIMIT 20` starts right behind that row in an index on `(created_at, id)`, however far down the page is. It works for as many keys as the row has in front, with all of them ascending or all descending, also behind keys that have one value (`WHERE tenant = $1 AND (created_at, id) < ..`). If only the first keys fit, those still help.
 - **The filter always runs,** so the choice changes how fast an answer comes, and never what it is.
 - **In a join** a value may also come from a row of the tables before it, so `p.puid = u.id` reads `p` through an index on `puid`, once for each row of `u`.
 - **An `UPDATE` that changes what its index is read by** finds all its rows first, or it could meet a row again further on.
@@ -150,6 +151,10 @@ A query on one table goes straight from the table to its answer. Everything else
 - **Looking up many rows one by one can cost more than reading the whole table.** So a join by key guesses how big the table is, and changes to a hash join once the lookups have cost as much as reading it all would. A row fetched through an index counts as a lookup too. At worst that takes twice as long as the better way.
 - **Keys** are the bytes that sorting uses, after both sides became one type, so `1.0` meets `1.00` and `'a'` meets `'a '` as a `char(n)`. The hash has a secret seed.
 
+### Rows side by side
+
+`(a, b) = (1, 2)`, `<`, `IN ((1, 2), (3, 4))`, `BETWEEN`, `IS NULL` and `IS DISTINCT FROM` compare field by field, as in Postgres (`pkg/expr/bind_row.blood`). `=` becomes one condition for each pair, which joins and indexes use like any other. For `<` and its kin the first pair that differs decides, and the fields after it aren't worked out. A null in the pair that would decide makes it null. `(a, b) = (SELECT ..)`, `IN (SELECT ..)`, `ANY` and `ALL` work too.
+
 ### Queries in queries
 
 - **In `FROM`** a query is a step that runs its own plan and hands on only the outputs that are read (`pkg/run/derived.blood`). `nextval` and the like are worked out even if nobody reads them, as in Postgres. `UNION`, `INTERSECT` and `EXCEPT` read such steps in turns, or sort and compare them (`pkg/run/sets.blood`).
@@ -158,7 +163,7 @@ A query on one table goes straight from the table to its answer. Everything else
 - **`LATERAL`** runs the query again for each row of what's to its left (`pkg/run/beside.blood`). What it reads of that row is given to it like a parameter.
 - **`WITH`:** a query that's read once, in the `FROM` right beside its `WITH`, runs there like any other. The rows of all others go on a shelf (`pkg/run/shelf.blood`), in memory or in the temporary file, and everyone who reads the query finds them there. It goes on only when a reader wants a row that isn't there yet, and one that nobody reads never runs. A reader doesn't make it go on itself: it stops, and the statement does it (`Shelves.serve`). So any number of them can read one another in a row without using up the stack.
 - **`WITH RECURSIVE`** goes in rounds (`pkg/run/recur.blood`). Each round reads the rows of the one before from a shelf of their own. With `UNION`, a row counts if it wasn't there before, which is told by 128 bits of a keyed hash, 16 bytes for each row.
-- **Slow so far:** a query that depends on the row and finds nothing by key reads its whole table for each row.
+- **Slow so far:** a query that depends on the row and finds nothing by key reads its whole table for each row. `(a, b) IN (SELECT ..)` compares each row with all that the query gave, one after the other. An `EXISTS` that finds its rows by key is faster.
 
 ### Functions that give rows
 
@@ -328,7 +333,7 @@ These get `0A000`:
 - `FOR UPDATE` on system tables.
 - `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`.
 - In `ALTER TABLE`: adding or dropping a primary key, `ALTER COLUMN .. TYPE`, and `SET EXPRESSION`. `docs/altering.md` tells how the rest works.
-- Aggregates and `GROUPING` that belong to the query around the one they're in, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
+- Aggregates and `GROUPING` that belong to the query around the one they're in, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, rows as values (`SELECT t FROM t`, `ROW(1, 2)`, `row_to_json(t)`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Random numbers, UUIDs, the clock and sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.

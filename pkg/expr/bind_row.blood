@@ -1,0 +1,177 @@
+/// Rows that are compared field by field: `(a, b) < (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`.
+namespace expr
+
+/// What stands on one side of a comparison: a value, or a row's fields.
+priv struct Side { is_row: bool, fields: Vec<u32> }
+
+/// The same if several places use it.
+priv struct KeptSide { is_row: bool, fields: Vec<Kept> }
+
+fn Binder.is_row(b: Binder, raw: sql.Id<sql.Expr>) -> bool { b.ast.expr(raw) is .Row { .. } }
+
+fn Binder.side_of(mut b: Binder, raw: sql.Id<sql.Expr>) -> Side fails { Error } {
+    let .Row { items, .. } = b.ast.expr(raw) else { return Side { is_row: false, fields: [b.expr(raw)?] } }
+    Side { is_row: true, fields: b.fields(items)? }
+}
+
+fn Binder.fields(mut b: Binder, items: sql.List<sql.Expr>) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
+    for i in 0..items.len {
+        let id = b.ast.item(items, i)
+        if b.ast.expr(id) is .Column { names, star: true } {
+            for (_, node) in b.star_nodes(names, b.ast.node(id).at)? { out.push(node) }
+        } else { out.push(b.expr(id)?) }
+    }
+    out
+}
+
+fn Binder.keep_side(mut b: Binder, s: Side) -> KeptSide {
+    let fields: Vec<Kept> = []
+    for x in s.fields { fields.push(b.keep(x)) }
+    KeptSide { is_row: s.is_row, fields }
+}
+
+fn KeptSide.once(s: Side) -> KeptSide {
+    let fields: Vec<Kept> = []
+    for node in s.fields { fields.push(Kept { node, slot: .None }) }
+    KeptSide { is_row: s.is_row, fields }
+}
+
+fn Binder.reuse_side(mut b: Binder, k: KeptSide) -> Side {
+    let fields: Vec<u32> = []
+    for x in k.fields { fields.push(b.reuse(x)) }
+    Side { is_row: k.is_row, fields }
+}
+
+fn Binder.release_side(mut b: Binder, k: KeptSide, body: u32) -> u32 {
+    let out = body
+    for x in k.fields { out = b.release(x, out) }
+    out
+}
+
+fn Binder.sides_give_rows(b: Binder, all: [Side]) -> bool {
+    for s in all { for x in s.fields { if b.gives_rows(x) { return true } } }
+    false
+}
+
+/// `left op right`, whichever they are.
+fn Binder.compare_sides(mut b: Binder, name: str, shown: str, left: Side, right: Side, at: u32) -> u32 fails { Error } {
+    if left.is_row != right.is_row { fail b.cannot("comparing a row with a value", at) }
+    if !left.is_row { return b.operator(name, shown, .Some(left.fields[0]), right.fields[0], at)? }
+    b.compare_rows(name, shown, left.fields, right.fields, at)?
+}
+
+/// Equal rows are equal in every field, and others differ in one. For the other operators, the first fields that differ decide.
+fn Binder.compare_rows(mut b: Binder, name: str, shown: str, left: [u32], right: [u32], at: u32) -> u32 fails { Error } {
+    b.check_width(left, right, at)?
+    if left.is_empty() { fail b.error("0A000", "cannot compare rows of zero length", at) }
+    let pairs: Vec<u32> = []
+    for i in 0..left.len() {
+        let x = b.operator(name, shown, .Some(left[i]), right[i], at)?
+        if !(b.node(x).of is .Some(.Bool)) { fail b.error("42804", "row comparison operator must yield type boolean, not type ${b.shown_type(b.node(x).of)}", at) }
+        if b.gives_rows(x) { fail b.error("42804", "row comparison operator must not return a set", at) }
+        pairs.push(x)
+    }
+    if pairs.len() == 1 { return pairs[0] }
+    let op: Comparison = .Eq
+    for i in 0..pairs.len() {
+        let .Compare { op: own, .. } = b.node(pairs[i]).kind else {
+            fail hinted(b.error("0A000", "could not determine interpretation of row comparison operator $shown", at), "Row comparison operators must be associated with btree operator families.")
+        }
+        op = own
+    }
+    if op is .Eq | .Ne { return b.joined(pairs, op is .Eq, at) }
+    let start = b.at(pairs[0])
+    b.add(.RowCompare { op, pairs: put_ids(mut b.now.all, pairs) }, .Bool, start)
+}
+
+priv fn Binder.check_width(b: Binder, left: [u32], right: [u32], at: u32) fails { Error } {
+    if left.len() != right.len() { fail b.error("42601", "unequal number of entries in row expressions", at) }
+}
+
+/// `(a, b) IS DISTINCT FROM (c, d)`: whether a pair is.
+fn Binder.distinct_rows(mut b: Binder, left: Side, right: Side, negated: bool, at: u32) -> u32 fails { Error } {
+    if !left.is_row || !right.is_row { fail b.cannot("comparing a row with a value", at) }
+    b.check_width(left.fields, right.fields, at)?
+    let pairs: Vec<u32> = []
+    for i in 0..left.fields.len() { pairs.push(b.distinct_from(left.fields[i], right.fields[i], false, at)?) }
+    let any = if pairs.is_empty() { put_const(mut b.now.all, .Bool(false), .Some(.Bool), at) } else if pairs.len() == 1 { pairs[0] } else { b.joined(pairs, false, at) }
+    if negated { b.add(.Not(any), .Bool, b.at(any)) } else { any }
+}
+
+/// `(a, b) IS NULL`: all of them are. `IS NOT NULL` is true if none is, so both can be false.
+fn Binder.null_row(mut b: Binder, items: sql.List<sql.Expr>, negated: bool, at: u32) -> u32 fails { Error } {
+    let parts: Vec<u32> = []
+    for arg in b.fields(items)? { parts.push(b.add(.IsNull { arg, negated }, .Bool, b.at(arg))) }
+    if parts.is_empty() { return put_const(mut b.now.all, .Bool(true), .Some(.Bool), at) }
+    if parts.len() == 1 { parts[0] } else { b.joined(parts, true, at) }
+}
+
+/// `(a, b) IN ((1, 2), (3, 4))` is one comparison for each.
+fn Binder.in_rows(mut b: Binder, left: Side, raw: sql.List<sql.Expr>, negated: bool, at: u32) -> u32 fails { Error } {
+    let op = if negated { "<>" } else { "=" }
+    let rows: Vec<Side> = []
+    for i in 0..raw.len { rows.push(b.side_of(b.ast.item(raw, i))?) }
+    // Postgres copies parameters before it learns their type.
+    let plain: Vec<Node> = []
+    for x in left.fields { plain.push(b.node(x)) }
+    let k = b.keep_side(left)
+    let parts: Vec<u32> = []
+    for i in 0..rows.len() {
+        let again = b.reuse_side(k)
+        for j in 0..plain.len() { if i > 0 && plain[j].kind is .Param { .. } && plain[j].of is .None { again.fields[j] = b.param_again(plain[j]) } }
+        parts.push(b.compare_sides(op, op, again, rows[i], at)?)
+    }
+    let id = if parts.len() == 1 { parts[0] } else { b.joined(parts, negated, at) }
+    if parts.len() > 1 { b.note(id, .Pairs) }
+    b.release_side(k, id)
+}
+
+/// `(a, b) = (SELECT c, d ..)`: with the only row of a query, or nulls if it gives none.
+fn Binder.compare_row_of(mut b: Binder, name: str, shown: str, left: sql.List<sql.Expr>, select: sql.Id<sql.Select>, at: u32) -> u32 fails { Error } {
+    let right = b.parts_of(select, at)?
+    let fields = b.fields(left)?
+    if fields.len() != right.len() { fail b.wrong_width(fields.len(), right.len(), at) }
+    b.compare_rows(name, shown, fields, right, at)?
+}
+
+/// `(a, b) IN (SELECT ..)` and `(a, b) < ALL (SELECT ..)`, with the query at `q`.
+fn Binder.compare_rows_of(mut b: Binder, left: sql.List<sql.Expr>, op: Option<sql.Names>, every: bool, q: u64, at: u32) -> u32 fails { Error } {
+    let shown: str = if op is .Some(names) { b.dotted(names) } else { "=" }
+    let name: str = if op is .Some(names) { b.row_operator(names, at)? } else { "=" }
+    let fields = b.fields(left)?
+    let columns = b.now.inner[q].columns.clone()
+    if fields.len() != columns.len() { fail b.wrong_width(fields.len(), columns.len(), at) }
+    if fields.is_empty() { fail b.error("0A000", "cannot compare rows of zero length", at) }
+    let slot = b.now.slots
+    b.now.slots += columns.len().to_u32()
+    let (arrays, elements): (Vec<u32>, Vec<u32>) = ([], [])
+    for i in 0..columns.len() {
+        let c = columns[i]
+        let .Some(of) = c.of.array() else { fail b.cannot("a query that gives arrays here", at) }
+        let gives: Gives = if columns.len() == 1 { .List } else { .Lists { column: i.to_u32(), count: columns.len().to_u32() } }
+        arrays.push(b.put_query(q, gives, of, c.typmod, at))
+        elements.push(put(mut b.now.all, Node { kind: .Slot { slot: slot + i.to_u32(), counted: false }, of: .Some(c.of), typmod: c.typmod, start: at }))
+    }
+    let k = b.keep_side(Side { is_row: true, fields })
+    let body = b.compare_rows(name, shown, b.reuse_side(k).fields, elements, at)?
+    let others = put_ids(mut b.now.all, arrays[1..])
+    let id = b.add(.Each { slot, array: arrays[0], others, body, every }, .Bool, b.at(body))
+    b.release_side(k, id)
+}
+
+priv fn Binder.wrong_width(b: Binder, wanted: u64, given: u64, at: u32) -> Error { b.error("42601", "subquery has too ${if given > wanted { "many" } else { "few" }} columns", at) }
+
+/// The operator's name without its schema.
+priv fn Binder.row_operator(b: Binder, op: sql.Names, at: u32) -> str fails { Error } {
+    if op.len > 2 || op.len == 2 && b.ast.name(op, 0) != "pg_catalog" { fail b.cannot("rows with this operator", at) }
+    b.ast.name(op, op.len - 1).to_owned()
+}
+
+/// An operator with a row on one side at least.
+fn Binder.binary_rows(mut b: Binder, op: sql.Names, shown: str, left: sql.Id<sql.Expr>, right: sql.Id<sql.Expr>, at: u32) -> u32 fails { Error } {
+    let name = b.row_operator(op, at)?
+    if b.ast.expr(left) is .Row { items, .. } && b.ast.expr(right) is .Scalar { select } { return b.compare_row_of(name, shown, items, select, at)? }
+    let x = b.side_of(left)?
+    b.compare_sides(name, shown, x, b.side_of(right)?, at)?
+}
