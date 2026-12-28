@@ -13,6 +13,7 @@ from collections import Counter
 import ask_scripts
 import group_scripts
 import sub_scripts
+import with_scripts
 import join_scripts
 import moved_scripts
 import types_diff
@@ -445,8 +446,8 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [moved_scripts.script]
-    return CHOSEN + RETURNING + join_scripts.CHOSEN + group_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [moved_scripts.script]
+    return CHOSEN + RETURNING + join_scripts.CHOSEN + group_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
