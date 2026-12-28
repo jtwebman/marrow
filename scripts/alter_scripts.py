@@ -2,6 +2,8 @@
 
 T = ["create table t (a int primary key, b int, c text)", "insert into t values (1, 10, 'x'), (2, 20, 'y'), (3, null, 'z')"]
 SEE = ["select * from t order by a"]
+P = ["create table p (a int primary key, b int unique)", "create table c (x int, y int)", "insert into p values (1, 10), (2, 20), (3, 30)", "insert into c values (1, 10), (2, 1), (null, 7)"]
+BOTH = ["select * from p order by a", "select * from c order by x, y"]
 
 CHOSEN = [
     # what older rows have in a new column
@@ -47,6 +49,26 @@ CHOSEN = [
     T + ["create unique index i on t (b)", "create unique index j on t (c, b)", "create unique index k on t (b) nulls not distinct", "alter table t add constraint u unique using index i", "insert into t values (4, null, 'w'), (5, 10, 'v')", "insert into t values (4, null, 'w')", "update t set b = 11 where a = 3", "alter table t add unique using index j, add unique using index k", "insert into t values (4, 5, 'x'), (5, 20, 'x')", "delete from t where b = 20", "update t set b = null where a = 1", "alter table t add unique using index u", "alter table t drop constraint u", "alter table t rename constraint j to jj", "select * from t where c = 'z' and b = 11", "select * from t where b is null"] + SEE,
     T + ["create unique index e on t ((a + 1))", "create unique index p on t (b) where b > 0", "create index n on t (b)", "create unique index d on t (b desc)", "create unique index o on t (c text_pattern_ops)", "create table z (a int)", "create unique index zi on z (a)", "alter table t add unique using index e", "alter table t add unique using index p", "alter table t add unique using index n", "alter table t add unique using index d", "alter table t add unique using index o", "alter table t add unique using index zi", "alter table t add unique using index nope", "alter table z add constraint t unique using index zi", "alter table z add constraint zz unique using index zi, drop column a"] + SEE,
     ["create table t (a int primary key, b int)", "create unique index i on t (b)", "create table r (x int references t (b))", "insert into t values (1, 1), (2, null)", "insert into r values (1)", "alter table t add constraint u unique using index i", "insert into r values (1), (null)", "insert into r values (2)", "delete from t where a = 1", "alter table t drop constraint u", "alter table t drop constraint u cascade", "insert into r values (2)"],
+    # foreign keys
+    P + ["alter table c add constraint f foreign key (x) references p", "alter table c add foreign key (y) references p", "alter table c add foreign key (y) references p (b)", "alter table c add foreign key (y) references p (n)", "insert into c values (9, 1)", "delete from p where a = 1", "alter table c drop constraint f", "delete from p where a = 1"] + BOTH,
+    P + ["insert into c values (9, 1), (8, null)", "alter table c add constraint f foreign key (x) references p not valid", "insert into c values (7, 1)", "update c set y = 2 where x = 9", "update c set x = 9 where x = 9", "update c set x = 7 where x = 9", "alter table c validate constraint f", "delete from p where a = 1", "delete from c where x = 9", "alter table c validate constraint f", "delete from c where x > 5", "alter table c validate constraint f", "alter table c validate constraint f", "insert into c values (7, 1)", "select conname, convalidated, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'c'::regclass and contype = 'f'"] + BOTH,
+    P + ["alter table c add constraint f foreign key (x) references p on delete cascade, add constraint g foreign key (y) references p on delete set null on update cascade", "delete from p where a = 2", "update p set a = 10 where a = 1", "update p set a = 11 where a = 3"] + BOTH,
+    P + ["alter table p add up int references p", "insert into p (a, b, up) values (4, 40, 1), (5, 50, 6), (6, 60, 5)", "insert into p (a, up) values (7, 8)", "alter table p add unique (b, a), add constraint s foreign key (b, up) references p (b, a)", "update p set up = a", "alter table p add constraint s foreign key (b, up) references p (b, a)", "update p set up = 2 where a = 1", "alter table p add d int, add e int references p, add check (e is null or e > 0)", "update p set e = 1 where a = 2", "update p set e = 100 where a = 2"] + BOTH,
+    P + ["alter table c add foreign key (x, y) references p (a, b)", "alter table p add unique (a, b)", "alter table c add constraint f foreign key (x, y) references p (a, b) match full", "update c set y = x * 10", "alter table c add constraint f foreign key (x, y) references p (a, b) match full", "insert into c values (null, null)", "insert into c values (1, null)", "alter table c drop constraint f", "insert into c values (1, null)", "alter table c add constraint f foreign key (x, y) references p (a, b)", "alter table c add constraint g foreign key (x, y) references p (a, b) match full"] + BOTH,
+    ["create table p (a numeric primary key, d date unique, s varchar(5) unique)", "create table c (a int, f float8, d timestamp, s text, n int)", "insert into p values (1.50, '2020-01-01', 'x'), (2.0, '2020-01-02', 'y')", "insert into c values (2, 2, '2020-01-02', 'y'), (null, null, '2020-01-01', 'x')", "alter table c add foreign key (a) references p, add foreign key (f) references p, add foreign key (d) references p (d), add foreign key (s) references p (s)", "alter table c add foreign key (a) references p, add foreign key (d) references p (d), add foreign key (s) references p (s)", "alter table c add foreign key (a) references p, add foreign key (s) references p (s)", "insert into c (a) values (1)", "insert into c (s) values ('z')", "alter table c add foreign key (n) references p (s)", "alter table c add foreign key (s) references p (a)"],
+    ["create table p (a int primary key)", "create table c (id int primary key, x int)", "insert into p select generate_series(1, 700)", "insert into c select n, n % 700 + 1 from generate_series(1, 2500) n", "alter table c add constraint f foreign key (x) references p on delete cascade", "alter table c drop constraint f", "update c set x = 701 where id = 2222", "alter table c add constraint f foreign key (x) references p", "alter table c add constraint f foreign key (x) references p on delete cascade not valid", "delete from p where a < 100", "select count(*) from c", "delete from p where a = 701", "alter table c validate constraint f", "update c set x = 700 where id = 2222", "alter table c validate constraint f"],
+    P + ["insert into c values (9, 1)", "alter table c validate constraint f, add constraint f foreign key (x) references p not valid", "alter table c validate constraint c_x_fkey, add foreign key (x) references p not valid", "delete from c where x = 9", "alter table c validate constraint f, add constraint f foreign key (x) references p not valid", "alter table c validate constraint f, drop constraint f"] + BOTH,
+    P + ["begin", "@2 alter table c add constraint f foreign key (x) references p", "@2 insert into c values (9, 9)", "insert into c values (3, 3)", "commit"] + BOTH,
+    P + ["begin", "insert into c values (9, 1)", "@2 alter table c add constraint f foreign key (x) references p", "commit"] + BOTH,
+    P + ["begin", "delete from p where a = 1", "@2 alter table c add constraint f foreign key (x) references p", "commit"] + BOTH,
+    P + ["begin", "delete from p where a = 1", "alter table c add constraint f foreign key (x) references p", "rollback", "begin", "insert into p values (9, 90)", "insert into c values (9, 9)", "alter table c add constraint f foreign key (x) references p", "@2 insert into c values (9, 9)", "commit"] + BOTH,
+    # others can change rows while constraints are validated
+    T + ["alter table t add constraint k check (b > 0) not valid, add constraint n not null b not valid", "begin", "insert into t values (4, 4)", "@2 alter table t validate constraint k", "@2 begin", "@2 delete from t where a = 3", "@2 alter table t validate constraint n", "insert into t values (5, 5)", "@3 alter table t validate constraint n", "commit", "update t set b = null where a = 5", "@2 commit"] + SEE + ["select conname, convalidated from pg_constraint where conrelid = 't'::regclass order by 1"],
+    T + ["alter table t add constraint k check (b > 0) not valid", "begin", "alter table t validate constraint k", "@2 insert into t values (5, 5)", "@2 insert into t values (6, -5)", "@2 alter table t add z int", "commit"] + SEE,
+    P + ["alter table c add constraint f foreign key (x) references p not valid", "begin", "alter table c validate constraint f", "@2 insert into c values (3, 3)", "@2 insert into p values (4, 4)", "@2 delete from p where a = 1", "@2 delete from p where a = 4", "@2 alter table p drop b", "commit"] + BOTH,
+    P + ["alter table c add constraint f foreign key (x) references p not valid", "begin", "delete from p where a = 1", "@2 alter table c validate constraint f", "delete from c where x = 1", "commit"] + BOTH,
+    P + ["insert into c values (9, 9)", "alter table c add constraint f foreign key (x) references p not valid", "begin", "insert into p values (9, 90)", "@2 alter table c validate constraint f", "commit", "alter table c validate constraint f"] + BOTH,
+    P + ["alter table c add constraint f foreign key (x) references p deferrable initially deferred", "begin", "insert into c values (9, 9)", "alter table c add foreign key (y) references p", "rollback", "begin", "insert into c values (9, 9)", "insert into p values (9, 9)", "commit"] + BOTH,
     # ---- several clients ----
     T + ["begin isolation level repeatable read", "select * from t order by a", "@2 update t set b = 5 where a = 3", "@2 alter table t alter b set not null", "select * from t where b is null", "commit", "select * from t where b is null"],
     T + ["begin isolation level repeatable read", "select * from t order by a", "@2 update t set b = 5 where a = 3", "alter table t alter b set not null", "select * from t where b is null", "rollback", "alter table t alter b set not null"] + SEE,
@@ -118,6 +140,10 @@ class Table:
         if k < 0.82:
             return "alter %s drop not null" % c
         if READY > 1 and k < 0.94:
+            if r.random() < 0.35:
+                to = r.choice(["p", "p", "p", "t", "t (%s)" % self.some()])
+                how = r.choice(["", "", " on delete cascade", " on delete set null on update cascade", " match full", " not valid", " not valid"])
+                return r.choice(["add foreign key (%s) references %s%s", "add constraint f foreign key (%s) references %s%s", "add constraint f foreign key (%s) references %s%s"]) % (c, to, how) if r.random() < 0.7 else "validate constraint f"
             return r.choice(["alter %s set not null", "alter %s set not null", "add check (%s is not null)", "add check (%s is null or %s = %s) not valid", "add unique (%s)", "add constraint t_%s_key unique (%s, " + self.some() + ")", "validate constraint t_%s_check", "add unique using index t_%s_idx", "add constraint u unique using index t_%s_idx", "add constraint t_%s_not_null not null %s not valid"]).replace("%s", c)
         return "drop constraint if exists %s" % r.choice(["t_%s_key", "t_%s_check", "t_%s_not_null"]).replace("%s", c)
 
@@ -164,7 +190,7 @@ class Table:
 
 def script(r):
     t = Table(r)
-    out = [t.make()] + [t.change() for _ in range(r.randint(1, 4))]
+    out = ["create table p (a int primary key)", "insert into p select generate_series(0, 6)", "create table q (x int)", "insert into q values (1), (null)"] + [t.make()] + [t.change() for _ in range(r.randint(1, 4))]
     if r.random() < 0.5:
         out.append(t.index())
     crowd = r.random() < 0.2
@@ -179,6 +205,10 @@ def script(r):
             s = t.look()
         elif k < 0.96:
             s = t.index()
+        elif k < 0.98:
+            s = r.choice(["delete from p where a = %d", "insert into p values (%d)", "insert into q values (%d)", "update p set a = 9 where a = %d"]) % r.randint(0, 9)
+        elif k < 0.99:
+            s = "alter table q add constraint r foreign key (x) references t%s" % r.choice(["", " (%s)" % t.some(), " not valid"])
         else:
             s = "truncate t"
         if not crowd and r.random() < 0.15:
@@ -193,4 +223,4 @@ def script(r):
             out.append("@%d %s" % (r.choice([1, 2]), r.choice(["begin", "commit", "commit", "rollback"])))
     if open_at is not None:
         out.append("commit")
-    return out + [t.look()] if not crowd else out
+    return out + [t.look(), "select * from p order by a"] if not crowd else out
