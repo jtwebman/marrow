@@ -1,10 +1,16 @@
 """Scripts about FOR UPDATE and the like, for scripts/sql_diff.py. Three sessions lock rows, wait for each other, change them and give up."""
 
+import ask_scripts
+import join_scripts
+
 JOBS = ["create table jobs (id int primary key, done bool not null default false, who text)", "insert into jobs (id) select i from generate_series(1, 6) i"]
 PAIR = ["create table a (id int primary key, b int, n int)", "create table b (id int primary key, t text)", "insert into b values (1, 'one'), (2, 'two'), (3, 'three')", "insert into a values (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, null, 40)"]
 KEYS = ["create table k (id int primary key, e int unique, n int, p int)", "create unique index on k (p) where p > 0", "create unique index on k ((n + 100))", "insert into k values (1, 10, 1, 1), (2, 20, 2, 2), (3, null, 3, 3)"]
 TWO = ["create table g (a int primary key, b int)", "create table h (a int primary key, b int)", "insert into g values (1, 1), (2, 2)", "insert into h values (1, 1), (2, 2)"]
 MODES = ["access share", "row share", "row exclusive", "share update exclusive", "share", "share row exclusive", "exclusive", "access exclusive"]
+EXPRESSIONS = ["n + b", "-n", "+n", "n::text || b", "nullif(n, 20)", "coalesce(b, n, 0)", "greatest(n, b)", "least(n, 25, b)", "case b when 1 then n when 2 then -n end", "case when n > 15 then 'x' when b = 1 then 'y' else null end", "abs(n - 25)", "array[b, n]", "(array[b, n])[2]", "substr('hello', b, 2)", "upper(n::text || 'x')",
+               "(select t from b where b.id = a.b)", "(select max(b.id) + a.n from b)", "array(select b.id + a.id from b order by 1)", "n::numeric / 3", "round(n / 7.0, 2)", "'2020-01-01'::date + n", "n * interval '1 day'", "extract(year from '2020-01-01'::date + n)", "'x' || id collate \"C\"", "json_build_object('n', n)", "(jsonb_build_object('n', n) -> 'n')::text", "position('0' in n::text)", "length((select string_agg(t, a.n::text order by t) from b))"]
+TESTS = ["b = 1", "n between 10 and 25", "not (n between b and 15)", "b in (1, 3)", "n not in (10, b)", "b is null", "b is distinct from 1", "(b = 1) is not true", "n = any (array[10, b, 30])", "n > all (array[b, 5])", "id = any (select b.id from b)", "n <> all (select b.id from b where b.id <> a.b)", "exists (select 1 from b where b.id = a.b and t like 'o%')", "n::text like '%0'", "n::text ilike '_0' escape '!'", "n::text ~ '^[12]'", "b = 1 or n > 25 and not n = 40", "b = 1 and n = 10", "n::text collate \"C\" > '2'"]
 REFERS = KEYS + ["create table r (id int primary key, e int references k (e))"]
 LOOSE = ["create table l (x int, y text)", "insert into l values (1, 'a'), (2, 'b'), (2, 'b')"]
 
@@ -97,7 +103,7 @@ CHOSEN = [
      "begin", "select * from (select id from jobs where not done order by id limit 3) x where id > 1 for update", "@2 select id from jobs order by id for update skip locked", "rollback",
      "begin", "select * from (with w as (select 1) select id from jobs where id < 3) x order by id limit 1 for update", "@2 select id from jobs order by id for update skip locked", "rollback",
      "begin", "select id from (select * from (select id + 0 as id from jobs) y where id > 2) x where id < 5 order by id desc limit 1 for share", "@2 select id from jobs order by id for update skip locked", "rollback",
-     "begin", "select * from (select id from jobs where id < 4 for share) x where id = 2 for update", "@2 select id from jobs order by id for update skip locked", "@2 select id from jobs order by id for share skip locked", "rollback"],
+     "begin", "select * from (select id from jobs where id < 4 for share) x order by id desc limit 1 for update", "@2 select id from jobs order by id for update skip locked", "@2 select id from jobs order by id for share skip locked", "rollback"],
     JOBS + PAIR + ["select * from (select distinct done from jobs) x for update", "select * from (select done from jobs group by done) x for update", "select * from (select count(*) from jobs) x for share", "select * from (select 1 having true) x for update", "select * from (select generate_series(1, 2) from jobs) x for update",
      "select * from (select id from jobs union select 1) x for update", "select * from (select id from jobs union select 1) x, a for update of a", "select * from (select 1 as n) x for update", "select * from (values (1), (2)) x (n) order by n for update", "select * from (select * from generate_series(1, 3) g) x order by g for update",
      "select * from (select id from (select distinct id from jobs) y) x for no key update", "select * from (with w as (select id from jobs) select * from w) x order by id limit 1 for update",
@@ -111,6 +117,8 @@ CHOSEN = [
      "select x.id, x.has from (select id, exists (select 1 from b where b.id = a.b) as has from a) x where x.has order by id for update", "select x.id, x.id = any (array(select id from b)) from (select id from a where id in (select id from b)) x order by id for update",
      "select x.k, x.k, x.k + 1 from (select case when n > 5 then n else -n end as k from a) x order by 1 for update", "select * from (select id, t from b where t = any (array['x', 'y', 'one', 'two', 'b1', 'b2'])) x (i, j) order by i for update",
      "select x from (select id from a) x order by id for update", "select x.* from (select id, now() is not null as n from a) x order by id for update", "select x.id, x.r between 0 and 1 from (select id, random() as r from a) x order by id for update", "insert into a select id + 100, b, n from (select * from a) x for update", "select count(*) from a"],
+    # every kind of expression, used twice
+    PAIR + ["select x.e, x.e from (select id, %s as e from a) x where x.e is not null order by id for update" % e for e in EXPRESSIONS] + ["select x.id, x.e is distinct from x.e, case when x.e then 1 end from (select id, %s as e from a) x where x.e order by id for update" % e for e in TESTS],
     # the rows are looked at once more, with the inner condition and what's worked out inside
     JOBS + ["begin", "update jobs set who = 'z', done = false where id = 1", "@2 select * from (select id, who || '!' as w from jobs where not done) x order by id limit 1 for update", "commit",
      "begin", "update jobs set done = true where id = 1", "@2 select * from (select id, who from jobs where not done) x order by id limit 1 for update", "commit",
@@ -207,7 +215,21 @@ def change(r):
     return "update u set y = y + 1 where x = %d" % r.randint(1, 3)
 
 
+def wrapped(r):
+    """Queries of other kinds of scripts, as they are and in a FROM."""
+    out = []
+    for s in r.choice([ask_scripts, join_scripts]).script(r):
+        if s.startswith("select ") and r.random() < 0.8:
+            if r.random() < 0.75:
+                s = "select * from (%s) q" % s
+            s += " " + r.choice(LOCKS)
+        out.append(s)
+    return out
+
+
 def script(r):
+    if r.random() < 0.35:
+        return wrapped(r)
     out = ["create table t (a int primary key, b int, c text)", "create table u (x int, y int)", "create table v (a int primary key, d int, e int unique)", "create table f (x int references v (e))"]
     if r.random() < 0.3:
         out.append("create index on t (b)")
