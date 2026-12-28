@@ -296,7 +296,7 @@ LOOKS = [
     """select n.nspname, c.relname, coalesce(c.reloptions::text, ''), a.attname, format_type(a.atttypid, a.atttypmod) || coalesce(' ' || a.attcollation::regcollation::text, '') || a.attidentity::text || a.attgenerated::text, a.attnotnull, pg_get_expr(d.adbin, d.adrelid)
        from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped left join pg_attrdef d on d.adrelid = c.oid and d.adnum = a.attnum
        where c.relkind = 'r' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, a.attnum""",
-    """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), c.convalidated, coalesce((select reloptions::text from pg_class x where x.oid = c.conindid), '')
+    """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), c.convalidated, coalesce((select reloptions::text from pg_class x where x.oid = c.conindid and c.contype in ('p', 'u')), '')
        from pg_constraint c join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
     "select schemaname, tablename, indexname, indexdef from pg_indexes where schemaname !~ '^pg_' and schemaname <> 'information_schema' order by 1, 2, 3",
     """select n.nspname, c.relname, format_type(s.seqtypid, null), s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle,
