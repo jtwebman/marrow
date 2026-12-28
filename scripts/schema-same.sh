@@ -4,7 +4,7 @@
 set -euo pipefail
 program=$(realpath "$1"); port=${2:-5479}
 work=$(mktemp -d); server=
-trap '[ -z "$server" ] || { kill "$server" 2>/dev/null; wait "$server" 2>/dev/null; }; cd /; rm -rf "$work"' EXIT
+trap '[ -z "$server" ] || { kill "$server" 2>/dev/null; wait "$server" 2>/dev/null || true; }; cd /; rm -rf "$work"' EXIT
 cd "$work"
 cat > all.sql <<'SQL'
 create table people (id bigint primary key generated always as identity, email varchar(200) not null unique, prefs jsonb default '{"a": "\n"}');
