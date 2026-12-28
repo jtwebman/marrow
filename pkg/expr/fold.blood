@@ -14,11 +14,23 @@ struct Folder {
     /// What each slot's value became.
     slots: Vec<Option<u32>>
     slot_costs: Vec<Option<f64>>
+    /// The bytes of big values that were made since the statement's planning began, also of those that are gone.
+    spent: u64
 }
 
 fn Folder.new(t: Tree) -> Folder {
-    Folder { from: t, env: types.Env.new(0, types.Zone.utc()), out: new_nodes(t.all.collations[0]), varies: [], never_null: [], flipped: Map.new(), slots: Vec.filled(t.slots.to_u64(), .None), slot_costs: Vec.filled(t.slots.to_u64(), .None) }
+    Folder { from: t, env: types.Env.new(0, types.Zone.utc()), out: new_nodes(t.all.collations[0]), varies: [], never_null: [], flipped: Map.new(), slots: Vec.filled(t.slots.to_u64(), .None), slot_costs: Vec.filled(t.slots.to_u64(), .None), spent: t.spent }
 }
+
+/// Fails if a statement's big values would take more than it may have. Its planner can try again with more.
+fn count_big(mut spent: u64, bytes: u64, most: u64) fails { Error } {
+    if bytes == 0 { return }
+    spent = spent.saturating_add(bytes)
+    if spent > most { fail out_of_memory() }
+}
+
+/// The same for what's only needed for a moment.
+fn check_big(spent: u64, bytes: u64, most: u64) fails { Error } { if bytes > 0 && spent.saturating_add(bytes) > most { fail out_of_memory() } }
 
 fn Folder.node(f: Folder, id: u32) -> Node { f.out.nodes[id] }
 
@@ -37,6 +49,19 @@ priv fn Folder.put(mut f: Folder, n: Node) -> u32 {
     f.varies.push(varies)
     f.never_null.push(f.find_never_null(n))
     put(mut f.out, n)
+}
+
+/// Works out a node whose arguments, a second one if it has any, are constants.
+priv fn Folder.put_worked_out(mut f: Folder, n: Node, left: u32, right: Option<u32>) -> u32 fails { Error } {
+    let none: Vec<types.Value> = [.Null]
+    let i = f.const_place(left)
+    let j: u64 = if right is .Some(id) { f.const_place(id) } else { 0 }
+    let xs: [types.Value] = f.out.consts
+    let ys: [types.Value] = if right.is_some() { f.out.consts } else { none }
+    check_big(f.spent, need_of(n, xs[i], ys[j], f.order_of(n)), f.from.most)?
+    let v = apply(n, xs[i], ys[j], f.env, f.order_of(n))?
+    count_big(mut f.spent, heft(v), f.from.most)?
+    f.put_const(move v, n)
 }
 
 /// The value `like` turned out to have.
@@ -80,7 +105,7 @@ priv fn listed(t: Nodes, list: Ids) -> Vec<u32> {
 
 // ---- constants ----
 
-priv fn Folder.is_const(f: Folder, id: u32) -> bool { f.node(id).kind is .Const { .. } }
+fn Folder.is_const(f: Folder, id: u32) -> bool { f.node(id).kind is .Const { .. } }
 
 fn Folder.is_null(f: Folder, id: u32) -> bool { f.node(id).kind is .Const { value } && f.out.consts[value].is_null() }
 
@@ -92,7 +117,8 @@ fn Folder.all_const(f: Folder, list: Ids) -> bool {
     true
 }
 
-fn Folder.const_value(f: Folder, id: u32) -> types.Value { if f.node(id).kind is .Const { value } { f.out.consts[value].clone() } else { .Null } }
+/// Where a constant is in `out.consts`. Only for constants.
+fn Folder.const_place(f: Folder, id: u32) -> u64 { if f.node(id).kind is .Const { value } { value.to_u64() } else { f.out.consts.len() } }
 
 /// Can it be seen without rows that it's never null? Only what Postgres sees too: this decides which mistakes never happen.
 priv fn Folder.find_never_null(f: Folder, n: Node) -> bool {
@@ -119,12 +145,35 @@ priv fn Folder.find_never_null(f: Folder, n: Node) -> bool {
 
 // ---- folding ----
 
+/// It calls itself for every level of an expression. In a build that isn't optimised each branch has its own place on the
+/// stack, also those not taken, so they're spread over a few functions.
 fn Folder.fold(mut f: Folder, id: u32) -> u32 fails { Error } {
     let n = f.from.all.nodes[id]
     if n.order == NO_ORDER { fail no_order(n.kind) }
     match n.kind {
+        .Const { .. } | .Param { .. } | .Column { .. } | .Grouped { .. } | .Now | .Slot { .. } => f.leaf(n)?
+        .And { .. } | .Or { .. } | .Coalesce { .. } | .Best { .. } | .Case { .. } | .In { .. } | .Call { .. } => f.with_list(n)?
+        .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } | .Distinct { left, right, .. } | .NullIf { left, right } => f.two(n, left, right)?
+        _ => f.other(n)?
+    }
+}
+
+priv fn Folder.with_list(mut f: Folder, n: Node) -> u32 fails { Error } {
+    match n.kind {
+        .And { args } => f.logic(n, args, true)?
+        .Or { args } => f.logic(n, args, false)?
+        .Coalesce { args } => f.coalesce(n, args)?
+        .Best { args, .. } => f.best(n, args)?
+        .Case { whens, otherwise } => f.case_of(n, whens, otherwise)?
+        .In { arg, items, .. } => f.in_list(n, arg, items)?
+        .Call { args, .. } => f.call(n, args)?
+        _ => f.put(n)
+    }
+}
+
+priv fn Folder.other(mut f: Folder, n: Node) -> u32 fails { Error } {
+    match n.kind {
         .Collate { arg, .. } => f.fold(arg)?
-        .Const { .. } | .Param { .. } | .Column { .. } | .Grouped { .. } | .Now | .Slot { .. } => f.leaf(n)
         .Aggregate { index } => f.aggregate(n, index)?
         .Let { slot, value, body } => {
             f.slots[slot] = .Some(f.fold(value)?)
@@ -133,23 +182,19 @@ fn Folder.fold(mut f: Folder, id: u32) -> u32 fails { Error } {
         }
         .Cast { arg, .. } | .Same { arg } | .Negate { arg } | .IsNull { arg, .. } | .IsTruth { arg, .. } => f.one(n, arg)?
         .Not { arg } => f.opposite(f.fold(arg)?)
-        .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } | .Distinct { left, right, .. } | .NullIf { left, right } => f.two(n, left, right)?
         .Like { text, pattern, .. } => f.two(n, text, pattern)?
         .Escape { pattern, escape } => f.two(n, pattern, escape)?
-        .And { args } => f.logic(n, args, true)?
-        .Or { args } => f.logic(n, args, false)?
-        .Coalesce { args } => f.coalesce(n, args)?
-        .Best { args, .. } => f.best(n, args)?
-        .Case { whens, otherwise } => f.case_of(n, whens, otherwise)?
-        .In { arg, items, .. } => f.in_list(n, arg, items)?
         .Each { slot, array, body, every } => f.each(n, slot, array, body, every)?
-        .Call { args, .. } => f.call(n, args)?
+        _ => f.put(n)
     }
 }
 
-priv fn Folder.leaf(mut f: Folder, n: Node) -> u32 {
+priv fn Folder.leaf(mut f: Folder, n: Node) -> u32 fails { Error } {
     match n.kind {
-        .Const { value } => f.put_const(f.from.all.consts[value].clone(), n)
+        .Const { value } => {
+            count_big(mut f.spent, heft(f.from.all.consts[value]), f.from.most)?
+            f.put_const(f.from.all.consts[value].clone(), n)
+        }
         .Slot { slot, .. } => {
             if f.slots[slot] is .Some(value) && is_leaf(f.node(value).kind) { value } else { f.put(n) }
         }
@@ -179,7 +224,7 @@ priv fn Folder.one(mut f: Folder, n: Node, raw: u32) -> u32 fails { Error } {
     }
     if f.is_const(arg) {
         let session = n.kind is .Cast { .. } && is_session_cast(f.node(arg).of ?? .Text, n.of ?? .Text)
-        if !session || f.is_null(arg) { return f.put_const(apply(n, f.const_value(arg), .Null, f.env, .Bytes)?, n) }
+        if !session || f.is_null(arg) { return f.put_worked_out(n, arg, .None)? }
     }
     if n.kind is .Cast { .. } && f.node(arg).of is .Some(from) && changes_nothing(from, n.of ?? .Text, n.typmod) {
         return f.stand_in(arg, n)
@@ -207,7 +252,7 @@ priv fn Folder.two(mut f: Folder, n: Node, raw_left: u32, raw_right: u32) -> u32
     if n.kind is .NullIf { .. } && nulls { return left }
     let session = !nulls && is_zoned_pair(f.node(left).of, f.node(right).of)
     if f.is_const(left) && f.is_const(right) && !session {
-        return f.put_const(apply(n, f.const_value(left), f.const_value(right), f.env, f.order_of(n))?, n)
+        return f.put_worked_out(n, left, .Some(right))?
     }
     if n.kind is .Distinct { negated, .. } {
         if f.is_null(right) { return f.null_test(left, !negated, n.start) }
@@ -245,25 +290,37 @@ priv fn Folder.call(mut f: Folder, n: Node, raw: Ids) -> u32 fails { Error } {
         known = known && f.is_const(id)
     }
     if known && fixed {
+        let copies: u64 = 0
+        for id in ids { copies += heft(f.out.consts[f.const_place(id)]) }
+        check_big(f.spent, copies, f.from.most)?
         let values: Vec<types.Value> = []
-        for id in ids { values.push(f.const_value(id)) }
+        for id in ids { values.push(f.out.consts[f.const_place(id)].clone()) }
+        check_big(f.spent, copies.saturating_add(need_of_call(function, n.of ?? .Text, values, f.order_of(n))), f.from.most)?
         let v = try { calls.call(function, n.of ?? .Text, values, f.env, f.order_of(n))? } catch { e => fail call_error(e) }
+        count_big(mut f.spent, heft(v), f.from.most)?
         return f.put_const(move v, n)
     }
     let args = put_ids(mut f.out, ids)
     f.put(Node { kind: .Call { function, args, strict, fixed }, ..n })
 }
 
+/// What a constant takes as a node, in lists of them and in order for the program.
+priv const CONSTANT_COST: u64 = 256
+
 /// `x = ANY` of a constant array is an ordinary IN list, and so is `x <> ALL`.
 priv fn Folder.each(mut f: Folder, n: Node, slot: u32, raw_array: u32, raw_body: u32, every: bool) -> u32 fails { Error } {
     let array = f.fold(raw_array)?
     let body = f.fold(raw_body)?
     if f.is_null(array) { return f.put_const(.Null, n) }
-    if f.const_value(array) is .Array(a) {
+    if !f.is_const(array) { return f.put(Node { kind: .Each { slot, array, body, every }, ..n }) }
+    let value = f.const_place(array)
+    check_big(f.spent, heft(f.out.consts[value]), f.from.most)?
+    if f.out.consts[value].clone() is .Array(a) {
         if a.is_empty() { return f.put_bool(every, n.start) }
         if f.node(body).kind is .Compare { op, left, right } && f.node(right).kind is .Slot { slot: s, .. } && s == slot && op is .Eq | .Ne && every == (op is .Ne) {
             let element = f.node(right)
             let items: Vec<u32> = []
+            count_big(mut f.spent, a.len() * CONSTANT_COST + 2 * a.element_room(), f.from.most)?
             for i in 0..a.len() { items.push(f.put_const(a.get(i), element)) }
             return f.finish_in(Node { order: f.node(body).order, ..n }, left, move items, every)?
         }
@@ -358,9 +415,16 @@ priv fn Folder.best(mut f: Folder, n: Node, raw: Ids) -> u32 fails { Error } {
     }
     if !fixed { return f.put(Node { kind: .Best { args: put_ids(mut f.out, kept), greatest }, typmod: f.shared_typmod(kept), ..n }) }
     check_order(n.of)?
-    let best: types.Value = .Null
-    for id in kept { keep_better(mut best, f.const_value(id), greatest, f.order_of(n))? }
-    f.put_const(move best, n)
+    let consts: [types.Value] = f.out.consts
+    let by = f.order_of(n)
+    let best = f.const_place(kept[0])
+    for id in kept {
+        let i = f.const_place(id)
+        check_big(f.spent, room_to_compare(by, consts[best], consts[i]), f.from.most)?
+        if is_better(consts[best], consts[i], greatest, by)? { best = i }
+    }
+    count_big(mut f.spent, heft(consts[best]), f.from.most)?
+    f.put_const(consts[best].clone(), n)
 }
 
 /// Postgres only finds out when it's about to run.
@@ -369,13 +433,12 @@ priv fn check_order(of: Option<types.Type>) fails { Error } {
 }
 
 /// Of two equal values the first one stays, which shows for 1.0 and 1.00.
-priv fn keep_better(mut best: types.Value, move x: types.Value, greatest: bool, by: types.TextOrder) fails { Error } {
-    if x.is_null() { return }
-    let better = match try { x.compare(best, by)? } catch { e => fail value_error(e) } {
+priv fn is_better(best: types.Value, x: types.Value, greatest: bool, by: types.TextOrder) -> bool fails { Error } {
+    if x.is_null() { return false }
+    match try { x.compare(best, by)? } catch { e => fail value_error(e) } {
         .None => true
         .Some(o) => if greatest { o is .Greater } else { o is .Less }
     }
-    if better { best = move x }
 }
 
 priv fn Folder.case_of(mut f: Folder, n: Node, raw: Ids, otherwise: u32) -> u32 fails { Error } {
@@ -416,10 +479,13 @@ priv fn Folder.finish_in(mut f: Folder, n: Node, arg: u32, move kept: Vec<u32>, 
     for id in kept { fixed = fixed && f.is_const(id) }
     fixed = fixed && !is_zoned_pair(f.node(arg).of, f.node(kept[0]).of)
     if !fixed { return f.put(Node { kind: .In { arg, items: put_ids(mut f.out, kept), negated }, ..n }) }
-    let v = f.const_value(arg)
+    let consts: [types.Value] = f.out.consts
+    let v = f.const_place(arg)
     let answer: Option<bool> = .Some(false)
     for id in kept {
-        match compare(v, f.const_value(id), f.env, f.order_of(n))? {
+        let x = f.const_place(id)
+        check_big(f.spent, room_to_compare(f.order_of(n), consts[v], consts[x]), f.from.most)?
+        match compare(consts[v], consts[x], f.env, f.order_of(n))? {
             .Some(.Equal) => {
                 answer = .Some(true)
                 break
@@ -632,7 +698,7 @@ priv fn Folder.is_same(f: Folder, a: u32, b: u32) -> bool {
         if x == y { continue }
         let (n, m) = (f.node(x), f.node(y))
         if n.of != m.of || n.typmod != m.typmod || n.order != m.order || n.collation != m.collation || outline(n.kind) != outline(m.kind) { return false }
-        if n.kind is .Const { .. } && !is_same_value(f.const_value(x), f.const_value(y), f.env) { return false }
+        if n.kind is .Const { .. } && !is_same_value(f.out.consts[f.const_place(x)], f.out.consts[f.const_place(y)], f.env) { return false }
         let under = arguments(f.out, n.kind)
         let others = arguments(f.out, m.kind)
         if under.len() != others.len() { return false }
@@ -642,7 +708,12 @@ priv fn Folder.is_same(f: Folder, a: u32, b: u32) -> bool {
 }
 
 /// 1.0 and 1.00 are equal, but not the same.
-priv fn is_same_value(x: types.Value, y: types.Value, env: types.Env) -> bool { x.is_null() == y.is_null() && x.to_text(env) == y.to_text(env) }
+priv fn is_same_value(x: types.Value, y: types.Value, env: types.Env) -> bool {
+    match (x, y) {
+        (.Text(a), .Text(b)) => a == b
+        _ => x.is_null() == y.is_null() && x.weight() == y.weight() && x.to_text(env) == y.to_text(env)
+    }
+}
 
 priv fn flag(yes: bool) -> u32 { if yes { 1 } else { 0 } }
 
