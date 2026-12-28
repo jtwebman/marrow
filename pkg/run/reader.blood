@@ -177,16 +177,21 @@ priv fn Query.uses_key(q: Query, shape: Shape) -> bool {
     q.totals is .Some(t) && uses_key(shape, t.inputs())
 }
 
-priv fn row_count(p: Option<expr.Program>, s: store.Store, mut purse: Purse, x: With, code: str, what: str) -> Option<u64> fails { expr.Error } {
+priv fn row_count(p: Option<expr.Program>, s: store.Store, mut purse: Purse, x: With, code: str, what: str) -> Option<u64> fails { store.Stop, expr.Error } {
     let .Some(program) = p else { return .None }
     let .Int8(n) = purse.once(s, program, x, [])? else { return .None }
     if n < 0 { fail refused(code, "$what must not be negative") }
     .Some(n.to_u64())
 }
 
-priv fn Reader.begin(mut r: Reader, s: store.Store, q: Query, x: With, mut p: Purse) fails { expr.Error } {
+priv fn Reader.begin(mut r: Reader, s: store.Store, q: Query, x: With, mut p: Purse) fails { store.Stop, expr.Error } {
+    // What can stop comes first, since it's done again then.
     r.skip = row_count(q.offset, s, mut p, x, "2201X", "OFFSET")? ?? 0
     r.left = row_count(q.limit, s, mut p, x, "2201W", "LIMIT")?
+    if q.source is .Table { shape } {
+        r.scan = Scan.new(shape.table.tree, span_of(shape, q.pins, s, mut p, x)?, q.order)
+        r.job.needs_key = q.uses_key(shape)
+    }
     if q.filter is .Some(f) { r.job.filter = expr.Machine.new(f, x.params) }
     for f in q.values { r.job.values.push(expr.Machine.new(f, x.params)) }
     for k in q.sort { r.job.sort.push(if k.by is .Value { program } { expr.Machine.new(program, x.params) } else { expr.Machine.idle() }) }
@@ -198,10 +203,6 @@ priv fn Reader.begin(mut r: Reader, s: store.Store, q: Query, x: With, mut p: Pu
         r.job.sorter = Sorter.new(if r.left is .Some(n) { (try n.checked_add(r.skip)).ok() } else { .None })
         if q.shared > 0 { r.job.sorter.drop_repeats() }
     }
-    if q.source is .Table { shape } {
-        r.scan = Scan.new(shape.table.tree, span_of(shape, q.pins, s, mut p, x), q.order)
-        r.job.needs_key = q.uses_key(shape)
-    }
     p.end_row()
     r.begun = true
 }
@@ -209,13 +210,27 @@ priv fn Reader.begin(mut r: Reader, s: store.Store, q: Query, x: With, mut p: Pu
 /// Adds rows to `out` until it's full, or none are left: then it returns false. If it stops, do it again; the rows that
 /// are in `out` by then are good.
 fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if q.asks.is_empty() { return r.go_on(s, mut w, v, q, x, mut p, mut out)? }
+    loop {
+        p.reply(s, mut w, v, q.asks, x)?
+        let more: Option<bool> = try { .Some(r.go_on(s, mut w, v, q, x, mut p, mut out)?) } catch {
+            store.Stop.Again if p.waits_for.is_some() => .None
+            e => fail e
+        }
+        if more is .Some(x) { return x }
+    }
+}
+
+priv fn Reader.go_on(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
     if !r.begun {
+        let share = (r.most ?? x.most_memory) / if q.asks.is_empty() { 1 } else { 2 }
+        if !q.asks.is_empty() { p.most = share }
         r.begin(s, q, x, mut p)?
         if q.source is .Steps { steps } {
-            let share = (r.most ?? x.most_memory) / (holders(steps) + if r.job.sorts { 1 } else { 0 } + 1)
+            share /= holders(steps) + if r.job.sorts { 1 } else { 0 } + 1
             p.most = share
             r.joined = Batch.of(ENOUGH_ROWS, batch_size(share))
-            r.work.push(Work.new(steps, steps.len() - 1, x, share))
+            r.work.push(Work.new(steps, steps.all.len() - 1, x, share))
         }
     }
     while !r.is_sorted {
@@ -253,16 +268,18 @@ priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: s
     match q.source {
         .Nothing => {
             if r.ended { return false }
+            let is_wanted = r.job.work_alone(s, q, x, mut p)?
             r.ended = true
-            r.job.work_alone(s, q, x, mut p)?
+            is_wanted
         }
         .Lists { rows } => {
             if !(r.job.at is .Keep) {
                 if r.next == rows.len() { return false }
+                errdefer r.job.drop_row(mut p)
                 r.job.row.clear()
                 for program in rows[r.next] { r.job.row.push(p.once(s, program, x, [])?) }
-                r.next += 1
                 r.job.work_listed(s, q, x, mut p)?
+                r.next += 1
                 r.job.at = .Keep
             }
             if r.job.sorts { r.job.sorter.add(s, mut p, mut r.job.key, mut r.job.row)? }
@@ -275,7 +292,7 @@ priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: s
                     if r.ended { return false }
                     r.joined.clear(s)
                     r.next = 0
-                    r.ended = !r.work[0].step(s, mut w, v, steps, steps.len() - 1, x, mut r.joined)?
+                    r.ended = !r.work[0].step(s, mut w, v, steps, steps.all.len() - 1, x, mut r.joined)?
                 }
                 r.job.work_joined(s, q, x, mut p, r.joined.row(r.next))?
                 r.next += 1
@@ -318,14 +335,13 @@ priv fn Job.drop_row(mut j: Job, mut p: Purse) {
 }
 
 /// The one row of a query without a table. False if the filter drops it.
-priv fn Job.work_alone(mut j: Job, s: store.Store, q: Query, x: With, mut purse: Purse) -> bool fails { expr.Error } {
+priv fn Job.work_alone(mut j: Job, s: store.Store, q: Query, x: With, mut purse: Purse) -> bool fails { store.Stop, expr.Error } {
+    errdefer j.drop_row(mut purse)
     j.sorts = false
     if q.filter is .Some(p) && !(purse.once(s, p, x, [])? is .Bool(true)) { return false }
     if q.totals is .Some(t) {
-        loop {
-            let wants = j.counter.add(t, x.params, mut j.group, x.env, mut purse.meter) { _, _ => false }?
-            if wants is .Some(.Room(n)) { purse.lend(s, n)? } else { return true }
-        }
+        purse.count(s, mut j.counter, t, mut j.group, x, [])?
+        return true
     }
     j.row.clear()
     for p in q.values { j.row.push(purse.once(s, p, x, [])?) }
@@ -335,7 +351,7 @@ priv fn Job.work_alone(mut j: Job, s: store.Store, q: Query, x: With, mut purse:
 }
 
 /// Casts and sorts a row of VALUES by its own columns.
-priv fn Job.work_listed(mut j: Job, s: store.Store, q: Query, x: With, mut purse: Purse) fails { expr.Error } {
+priv fn Job.work_listed(mut j: Job, s: store.Store, q: Query, x: With, mut purse: Purse) fails { store.Stop, expr.Error } {
     j.key.clear()
     let row = std.mem.take(mut j.row)
     for i in 0..q.sort.len() {
@@ -354,17 +370,26 @@ priv fn Job.work_listed(mut j: Job, s: store.Store, q: Query, x: With, mut purse
     }
 }
 
-/// Works out a row that came from other steps.
-priv fn Job.work_joined(mut j: Job, s: store.Store, q: Query, x: With, mut purse: Purse, row: [types.Value]) fails { expr.Error } {
+/// Works out a row that came from other steps. If it stops, do it again.
+priv fn Job.work_joined(mut j: Job, s: store.Store, q: Query, x: With, mut purse: Purse, row: [types.Value]) fails { store.Stop, expr.Error } {
     if q.totals is .Some(t) { return purse.count(s, mut j.counter, t, mut j.group, x, row)? }
-    j.row.clear()
-    j.key.clear()
-    for i in 0..q.values.len() {
-        purse.work(s, mut j.values[i], q.values[i], x, row, .None)?
-        j.row.push(j.values[i].value(q.values[i]))
+    if j.at is .Start {
+        j.row.clear()
+        j.key.clear()
+        j.at = .Values { next: 0 }
     }
+    if j.at is .Values { next } {
+        for i in next..q.values.len() {
+            j.at = .Values { next: i }
+            purse.work(s, mut j.values[i], q.values[i], x, row, .None)?
+            j.row.push(j.values[i].value(q.values[i]))
+        }
+        j.at = .Sort { next: 0 }
+    }
+    let .Sort { next } = j.at else { return }
     if !j.sorts { return }
-    for i in 0..q.sort.len() {
+    for i in next..q.sort.len() {
+        j.at = .Sort { next: i }
         match q.sort[i].by {
             .Output { at } => purse.push_key(s, mut j.key, j.row[at], q.sort[i].order, q.sort[i].text)?
             .Value { program } => {
@@ -432,7 +457,8 @@ priv fn Job.work(mut j: Job, s: store.Store, v: store.View, q: Query, shape: Sha
 }
 
 /// Makes the one row of a query with aggregates. False if HAVING drops it.
-priv fn Job.sum_up(mut j: Job, s: store.Store, q: Query, t: expr.Totals, x: With, mut purse: Purse) -> bool fails { expr.Error } {
+priv fn Job.sum_up(mut j: Job, s: store.Store, q: Query, t: expr.Totals, x: With, mut purse: Purse) -> bool fails { store.Stop, expr.Error } {
+    errdefer j.drop_row(mut purse)
     // Adding up a long number takes two more copies.
     purse.brace(s, 3 * expr.group_heft(j.group))?
     let sums = t.results(j.group)?

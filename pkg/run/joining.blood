@@ -49,8 +49,9 @@ fn steps_of(mut t: expr.Tree, move f: expr.Froms, filter: Option<expr.Bound>, se
         if !(steps[i] is .Derived { .. }) { continue }
         steps[i] = match std.mem.replace(mut steps[i], .Nothing) {
             .Derived { derived } => {
+                let given = given_to(t, derived.at)?
                 let query = compile_inner(mut t, derived.at, derived.columns, set)?
-                .Derived { derived: Derived { query, ..derived } }
+                .Derived { derived: Derived { query, given, ..derived } }
             }
             x => x
         }
@@ -198,7 +199,7 @@ priv fn Planner.plan_derived(mut p: Planner, at: u32, move filter: Option<expr.P
         columns.push(all[i].column)
         is_all = is_all && out[i] == i.to_u32()
     }
-    p.add_step(.Derived { derived: Derived { filter: own, out: if is_all { .None } else { .Some(out) }, ..Derived.new(inner, columns, Query.empty()) } }, wanted.to_vec())?
+    p.add_step(.Derived { derived: Derived { filter: own, out: if is_all { .None } else { .Some(out) }, ..Derived.new(inner, columns, Query.empty(), Handed { count: 0, more: [] }) } }, wanted.to_vec())?
 }
 
 fn moved(move p: expr.Program, to: (expr.Place) -> expr.Place) -> expr.Program {
@@ -211,13 +212,29 @@ fn moved(move p: expr.Program, to: (expr.Place) -> expr.Place) -> expr.Program {
 priv fn Planner.plan_outer(mut p: Planner, left: u32, right: u32, kind: JoinKind, on: Rules, rules: [u32], wanted: [expr.Place]) -> u64 fails { expr.Error } {
     let (in_left, in_right) = (p.f.tables[left].clone(), p.f.tables[right].clone())
     let (to_left, to_right, between, after): (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [], [])
-    for i in rules { if kind is .Left && p.c.needs_only(i, in_left) { to_left.push(i) } else { after.push(i) } }
+    let late: Vec<u32> = []
+    for i in rules { if kind is .Left && p.c.needs_only(i, in_left) { to_left.push(i) } else if p.c.asks(i) { late.push(i) } else { after.push(i) } }
+    if !late.is_empty() {
+        let rest: Vec<u32> = []
+        for i in rules { if !late.contains(i) { rest.push(i) } }
+        let step = p.plan_outer(left, right, kind, on, rest, p.with_columns(wanted, late))?
+        return p.sift(step, late, wanted)?
+    }
     for i in on.all { if kind is .Left && p.c.needs_only(i, in_right) { to_right.push(i) } else { between.push(i) } }
     let inside = p.with_columns(p.with_columns(wanted, between), after)
     let l = p.plan_part(left, to_left, of_tables(inside, in_left))?
     let want_right = of_tables(inside, in_right)
     let r = if on.never && kind is .Left { p.add_step(.Nothing, want_right)? } else { p.plan_part(right, to_right.clone(), want_right)? }
     p.plan_join(kind, l, r, in_left, right, between, on.never, to_right, after, wanted)?
+}
+
+/// Checks the rules that ask queries. A join can't stop in the middle to wait for an answer.
+priv fn Planner.sift(mut p: Planner, step: u64, rules: [u32], wanted: [expr.Place]) -> u64 fails { expr.Error } {
+    let .Some(f) = p.c.filter(rules)? else { return step }
+    let given = p.slots[step].clone()
+    let out: Vec<u32> = []
+    for x in wanted { out.push(found_at(given, x).column) }
+    p.add_step(.Sift { sift: Sift { from: step, filter: moved(move f) { x => found_at(given, x) }, out } }, wanted.to_vec())?
 }
 
 /// One step for two others, the right one of which is for `part` and applies the rules `own` already.
@@ -227,7 +244,8 @@ priv fn Planner.plan_join(mut p: Planner, kind: JoinKind, l: u64, r: u64, in_lef
     let keys: Vec<expr.Equality> = []
     let others: Vec<u32> = []
     for i in between {
-        let .Some(e) = p.c.equality(i, in_left, in_right)? else {
+        let equality: Option<expr.Equality> = if p.c.asks(i) { .None } else { p.c.equality(i, in_left, in_right)? }
+        let .Some(e) = equality else {
             others.push(i)
             continue
         }
@@ -253,6 +271,13 @@ priv fn Planner.joined_filter(mut p: Planner, rules: [u32], left: [expr.Place], 
     .Some(moved(move f) { x => side_of(left, right, x) })
 }
 
+/// The rules that ask no queries.
+priv fn Planner.plain(p: Planner, rules: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in rules { if !p.c.asks(i) { out.push(i) } }
+    out
+}
+
 /// How many columns of a key are known.
 priv fn known_part(key: [u32], said: Vec<(u32, bool)>) -> u64 {
     for i in 0..key.len() { if !said.contains((key[i], true)) { return i } }
@@ -261,20 +286,21 @@ priv fn known_part(key: [u32], said: Vec<(u32, bool)>) -> u64 {
 
 /// How to find the right step's rows by key, if the left ones say more about it than is known anyway.
 priv fn Planner.reach(mut p: Planner, r: u64, part: u32, own: [u32], between: [u32], has_keys: bool, in_left: expr.TableSet, left: [expr.Place], right: [expr.Place]) -> Option<Reach> fails { expr.Error } {
+    let (own, plain) = (p.plain(own), p.plain(between))
     let .Table { pick } = p.steps[r] else { return .None }
     let .Table { at } = p.f.parts[part] else { return .None }
     let key = pick.shape.key.clone()
     let by = pick.shape.collations()
     let said = p.c.pinned(own, at, by, expr.TableSet.of([]))
     let before = known_part(key, said)
-    let new = p.c.pinned(between, at, by, in_left)
+    let new = p.c.pinned(plain, at, by, in_left)
     for x in new { said.push(x) }
     let with = known_part(key, said)
     // A range helps too, if there's no better way.
     let has_range = !has_keys && with < key.len() && new.contains((key[with], false))
     if with == before && !has_range { return .None }
     let pins = p.c.pins(own, at, by, expr.TableSet.of([]))?
-    for x in p.c.pins(between, at, by, in_left)? { pins.push(expr.Pin { column: x.column, op: x.op, value: moved(x.value.clone()) { y => side_of(left, right, y) }, collation: x.collation.clone() }) }
+    for x in p.c.pins(plain, at, by, in_left)? { pins.push(expr.Pin { column: x.column, op: x.op, value: moved(x.value.clone()) { y => side_of(left, right, y) }, collation: x.collation.clone() }) }
     for i in 0..pins.len() { pins[i].column.table = 0 }
     .Some(Reach { pins, filter: p.joined_filter(between, left, right)? })
 }
@@ -302,7 +328,7 @@ priv fn Planner.plan_group(mut p: Planner, parts: [u32], move rules: Rules, want
     // What each unit can check on its own, and what it takes several for.
     let own: Vec<Vec<u32>> = []
     for _ in units { own.push([]) }
-    let (loose, between): (Vec<u32>, Vec<u32>) = ([], [])
+    let (loose, between, late): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
     for i in all.all {
         if p.c.needs_only(i, expr.TableSet.of([])) {
             loose.push(i)
@@ -316,7 +342,14 @@ priv fn Planner.plan_group(mut p: Planner, parts: [u32], move rules: Rules, want
                 break
             }
         }
-        if !alone { between.push(i) }
+        if alone { continue }
+        if p.c.asks(i) { late.push(i) } else { between.push(i) }
+    }
+    if !late.is_empty() {
+        let rest: Vec<u32> = []
+        for i in all.all { if !late.contains(i) { rest.push(i) } }
+        let step = p.plan_group(units, Rules { all: rest, never: false }, p.with_columns(wanted, late))?
+        return p.sift(step, late, wanted)?
     }
     let left: Vec<u64> = []
     for u in 0..units.len() { left.push(u) }
