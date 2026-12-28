@@ -1,0 +1,256 @@
+/// What goes along with a type, by DROP TYPE and DROP SCHEMA with CASCADE: columns, and what can't be there without them.
+///
+/// First it's found out what each table loses. Then it's listed, in the order that Postgres does. A table loses it all at
+/// once, in one task.
+namespace catalog
+
+/// What a table loses but goes on without. Constraints and indexes are given by number, columns by place.
+struct Loss {
+    columns: Vec<u32>
+    defaults: Vec<u32>
+    rules: Vec<u32>
+    indexes: Vec<u32>
+    /// Those of `indexes` that use none of the columns.
+    apart: Vec<u32>
+    /// All its indexes that go, also those of constraints.
+    keys: Vec<u32>
+}
+
+fn Loss.none() -> Loss { Loss { columns: [], defaults: [], rules: [], indexes: [], apart: [], keys: [] } }
+
+priv fn Loss.has_any(x: Loss, columns: [u32]) -> bool { columns.any { c => x.columns.contains(c) } }
+
+priv fn Written.names_any(w: Written, types: [u32]) -> bool { w.types.any { t => types.contains(t) } }
+
+priv fn Index.names_any(ix: Index, types: [u32]) -> bool {
+    if ix.condition is .Some(w) && w.names_any(types) { return true }
+    for k in ix.keys { if k.of is .Expr(w) && w.names_any(types) { return true } }
+    false
+}
+
+/// What it loses if these types go, which come with their arrays.
+fn Table.loss(t: Table, types: [u32]) -> Loss fails { expr.Error } {
+    let x = Loss.none()
+    let used = t.uses()?
+    for i in 0..t.columns.len() {
+        let c = t.columns[i]
+        if c.is_dropped { continue }
+        if types.contains(c.of.oid()) || c.generated is .Some(w) && w.view().names_any(types) { x.columns.push(i.to_u32()) }
+        else if c.default is .Some(w) && w.view().names_any(types) { x.defaults.push(i.to_u32()) }
+    }
+    // None of these uses another.
+    let first = x.columns.clone()
+    for (place, columns) in used.generated { if !x.columns.contains(place) && columns.any({ c => first.contains(c) }) { x.columns.push(place) } }
+    for (index, columns) in used.indexes { if x.has_any(columns) { x.indexes.push(index) } }
+    for ix in t.indexes { if !x.indexes.contains(ix.id) && ix.names_any(types) { x.apart.push(ix.id) } }
+    x.indexes.append_move(x.apart.clone())
+    x.keys = x.indexes.clone()
+    for r in t.rules {
+        if !x.has_any(r.columns) && !(r.condition is .Some(w) && w.names_any(types)) { continue }
+        x.rules.push(r.id)
+        if r.index != 0 { x.keys.push(r.index) }
+    }
+    for r in t.referrers { if r.table == t.id && x.keys.contains(r.key) && !x.rules.contains(r.rule) { x.rules.push(r.rule) } }
+    x
+}
+
+fn Table.lose(mut t: Table, x: Loss) {
+    for i in x.columns {
+        let was = t.columns[i].clone()
+        t.columns[i] = Column { name: "", of: was.of, typmod: was.typmod, not_null: false, collation: was.collation.clone(), default: .None, is_dropped: true }
+    }
+    for i in x.defaults {
+        t.columns[i].default = .None
+        t.columns[i].default_id = 0
+    }
+    t.rules = t.rules.filter { r => !x.rules.contains(r.id) }
+    t.indexes = t.indexes.filter { ix => !x.indexes.contains(ix.id) }
+    let own = t.id
+    t.referrers = t.referrers.filter { r => !x.keys.contains(r.key) && !(r.table == own && x.rules.contains(r.rule)) }
+    let still = t.enum_ids()
+    t.enums = t.enums.filter { e => still.contains(e.id) }
+}
+
+// ---- finding ----
+
+/// Something that a message can name.
+@derive(Copy, Eq)
+enum Entity {
+    Schema(u32)
+    Table(u32)
+    Sequence(u32)
+    Type(types.Type)
+    Column { table: u32, place: u32 }
+    Default { table: u32, place: u32 }
+    Rule { table: u32, rule: u32 }
+    Index { table: u32, index: u32 }
+}
+
+/// All that types take with them.
+struct Cascade {
+    /// The tables that go as a whole.
+    gone: Set<u32>
+    /// By table, for those that stay.
+    losses: std.BTreeMap<u32, Loss>
+    /// What goes, each before what it depends on, which stands beside it. A message has them the other way round.
+    found: Vec<(Entity, Entity)>
+    /// The marks of what's in `found` or about to be.
+    seen: Set<u64>
+}
+
+fn Cascade.new(gone: Set<u32>) -> Cascade { Cascade { gone: gone.clone(), losses: std.BTreeMap.new<u32, Loss>(), found: [], seen: Set.new<u64>() } }
+
+fn Cascade.loss(k: Cascade, table: u32) -> Loss { k.losses.get_cloned(table) ?? Loss.none() }
+
+/// A column has the same as its default, and only one of them can go. No table has the number 0.
+priv fn Entity.mark(x: Entity) -> u64 {
+    match x {
+        .Column { table, place } | .Default { table, place } => (table.to_u64() << 32) + place.to_u64()
+        .Rule { rule: id, .. } | .Index { index: id, .. } | .Schema(id) | .Table(id) | .Sequence(id) => id.to_u64()
+        .Type(of) => of.oid().to_u64()
+    }
+}
+
+fn Cascade.has_default(k: Cascade, table: u32, place: u32) -> bool { k.seen.contains(Entity.Default { table, place }.mark()) }
+
+/// Adds something that has nothing to go before it, unless it's there.
+fn Cascade.add(mut k: Cascade, x: Entity, on: Entity) { if k.seen.insert(x.mark()) { k.found.push((x, on)) } }
+
+/// Finds what each table loses, once they're locked if they really will.
+fn Change.find_losses(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, kinds: [u32], locks: bool, mut k: Cascade) fails { store.Stop, expr.Error } {
+    let all: Vec<u32> = []
+    let tables: Vec<u32> = []
+    for id in kinds {
+        all.push(id)
+        all.push(types.array_of_enum(id).oid())
+        for (table, _, need) in c.reader.needs(s, mut w, v, id)? { if need is .Type && !k.gone.contains(table) && !tables.contains(table) { tables.push(table) } }
+    }
+    tables.sort_by { a, b => a.cmp(b) }
+    if locks { for id in tables { c.lock(s, mut t, id, .Alone)? } }
+    if c.stale { return }
+    for id in tables { k.losses.insert(id, c.user_table(s, mut w, v, id)?.loss(all)?) }
+}
+
+fn Change.user_table(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Table fails { store.Stop, expr.Error } { c.reader.table_at(s, mut w, v, id)? ?? fail damaged("table $id uses a type and is missing") }
+
+/// Adds what goes with a type. Postgres starts with what was made last, and with a type's array after all others.
+fn Change.follow_type(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32, mut k: Cascade) fails { store.Stop, expr.Error } {
+    for of in [types.Type.Enum(id), types.array_of_enum(id)] {
+        let next: Vec<(u32, Entity)> = []
+        for (table, _, need) in c.reader.needs(s, mut w, v, id)? { if need is .Type && !k.gone.contains(table) { c.user_table(s, mut w, v, table)?.push_users(of, k.loss(table), mut next) } }
+        next.sort_by { a, b => b.0.cmp(a.0) }
+        for (_, x) in next {
+            if x is .Column { table, place } { c.follow_column(s, mut w, v, table, place, .Type(of), mut k)? } else { k.add(x, .Type(of)) }
+        }
+    }
+}
+
+/// What depends on a type by itself, with the numbers they have for Postgres. What also goes with a column isn't told.
+priv fn Table.push_users(t: Table, of: types.Type, x: Loss, mut out: Vec<(u32, Entity)>) {
+    let names = [of.oid()]
+    for i in 0..t.columns.len() {
+        let c = t.columns[i]
+        if c.is_dropped { continue }
+        let place = i.to_u32()
+        if c.of == of { out.push((t.id, .Column { table: t.id, place })) }
+        if c.generated is .Some(w) && w.view().names_any(names) { out.push((c.default_id, .Column { table: t.id, place })) }
+        if x.defaults.contains(place) && c.default is .Some(w) && w.view().names_any(names) { out.push((c.default_id, .Default { table: t.id, place })) }
+    }
+    for r in t.rules { if r.condition is .Some(w) && w.names_any(names) && !x.has_any(r.columns) { out.push((r.id, .Rule { table: t.id, rule: r.id })) } }
+    for ix in t.indexes { if ix.names_any(names) && x.apart.contains(ix.id) { out.push((ix.id, .Index { table: t.id, index: ix.id })) } }
+}
+
+/// Adds a column, and what can't be there without it.
+priv fn Change.follow_column(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, table: u32, place: u32, on: Entity, mut k: Cascade) fails { store.Stop, expr.Error } {
+    let own: Entity = .Column { table, place }
+    if !k.seen.insert(own.mark()) { return }
+    let t = c.user_table(s, mut w, v, table)?
+    let next: Vec<(u32, Entity, Entity)> = []
+    for (other, columns) in t.uses()?.generated { if columns.contains(place) { next.push((t.columns[other].default_id, .Column { table, place: other }, own)) } }
+    for r in t.referrers {
+        if !k.loss(table).keys.contains(r.key) || k.gone.contains(r.table) { continue }
+        let on: Entity = if r.columns.contains(place) { own } else if t.carries(r.key, place) { .Index { table, index: r.key } } else { continue }
+        let child = c.user_table(s, mut w, v, r.table)?
+        if !child.rules.any({ x => x.id == r.rule && k.loss(r.table).has_any(x.columns) }) { next.push((r.rule, .Rule { table: r.table, rule: r.rule }, on)) }
+    }
+    for (sequence, column, need) in c.reader.needs(s, mut w, v, table)? {
+        if !(need is .Owner) || column != place { continue }
+        for (user, there, how) in c.reader.needs(s, mut w, v, sequence)? {
+            if !(how is .Default) || k.gone.contains(user) || k.loss(user).columns.contains(there) { continue }
+            next.push((c.user_table(s, mut w, v, user)?.columns[there].default_id, .Default { table: user, place: there }, .Sequence(sequence)))
+        }
+    }
+    next.sort_by { a, b => b.0.cmp(a.0) }
+    for (_, x, needed) in next {
+        // Nothing depends on a generated column but what's told here too.
+        if x is .Column { place: other, .. } { c.follow_column(s, mut w, v, table, other, needed, mut k)? } else { k.add(x, needed) }
+    }
+    k.found.push((own, on))
+}
+
+/// Whether an index has this column besides its keys.
+priv fn Table.carries(t: Table, index: u32, place: u32) -> bool { t.index(index) is .Some(i) && t.indexes[i].include.contains(place) }
+
+// ---- telling ----
+
+/// What a message says of it all. After as many as it shows, the texts are empty.
+fn Change.list_found(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, k: Cascade) -> Vec<Listed> fails { store.Stop, expr.Error } {
+    let out: Vec<Listed> = []
+    for back in 0..k.found.len() {
+        let (what, on) = k.found[k.found.len() - 1 - back]
+        out.push(if back < MOST_LISTED { Listed { what: c.called(s, mut w, v, x, what)?, on: c.called(s, mut w, v, x, on)? } } else { Listed { what: "", on: "" } })
+    }
+    out
+}
+
+priv fn Change.called(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, one: Entity) -> str fails { store.Stop, expr.Error } {
+    match one {
+        .Schema(id) => "schema ${c.reader.schema_name(s, mut w, v, id)?}"
+        .Table(id) => "table ${c.table_called(s, mut w, v, x, id)?}"
+        .Sequence(id) => {
+            let q = c.sequence(s, mut w, v, id)?
+            let home = c.reader.schema_name(s, mut w, v, q.schema_id)?
+            "sequence ${c.shown(s, mut w, v, x, id, home, q.name)?}"
+        }
+        .Type(of) => {
+            let .Some(id) = enum_in(of) else { fail damaged("a type that isn't an enum") }
+            "type ${c.type_named(s, mut w, v, x, id)?}${if of is .Enum(_) { "" } else { "[]" }}"
+        }
+        .Column { table, place } => "column ${sql.quoted(c.user_table(s, mut w, v, table)?.columns[place].name)} of table ${c.table_called(s, mut w, v, x, table)?}"
+        .Default { table, place } => "default value for column ${sql.quoted(c.user_table(s, mut w, v, table)?.columns[place].name)} of table ${c.table_called(s, mut w, v, x, table)?}"
+        .Rule { table, rule } => {
+            let t = c.user_table(s, mut w, v, table)?
+            c.shown_rule(s, mut w, v, x, t, rule)?
+        }
+        .Index { table, index } => {
+            let t = c.user_table(s, mut w, v, table)?
+            "index ${c.shown(s, mut w, v, x, index, t.schema, t.index_name(index) ?? "")?}"
+        }
+    }
+}
+
+priv fn Change.table_called(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, id: u32) -> str fails { store.Stop, expr.Error } {
+    let t = c.user_table(s, mut w, v, id)?
+    c.shown(s, mut w, v, x, id, t.schema, t.name)?
+}
+
+// ---- planning ----
+
+/// Notes which foreign keys go, here and elsewhere, and who must hear of it.
+fn Table.note_loss(t: Table, k: Cascade, mut leaving: Leaving) {
+    let x = k.loss(t.id)
+    for r in t.referrers { if x.keys.contains(r.key) && r.table != t.id && !k.gone.contains(r.table) && !k.loss(r.table).rules.contains(r.rule) { note_rule(mut leaving.rules, r.table, r.rule) } }
+    for r in t.rules { if x.rules.contains(r.id) && r.foreign is .Some(f) && f.view().table != t.id && !k.gone.contains(f.view().table) { note_rule(mut leaving.told, f.view().table, r.id) } }
+}
+
+/// Plans what's left to do about the tables that lose something, after all that others do to them.
+fn Change.plan_losses(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, k: Cascade) fails { store.Stop, expr.Error } {
+    for (id, x) in k.losses.entries_cloned() {
+        let t = c.user_table(s, mut w, v, id)?
+        if t.rules.any({ r => r.kind is .PrimaryKey && x.rules.contains(r.id) }) { fail unsupported("adding or dropping a primary key", 0) }
+        for i in c.reader.kept_items(s, mut w, v, comments_of(id))? { for place in x.columns { if i.key == comment_key(id, place + 1) { c.tasks.push(.Clear { key: i.key.clone() }) } } }
+        for object in x.rules { c.forget_comments(s, mut w, v, object)? }
+        for object in x.keys { c.forget_comments(s, mut w, v, object)? }
+        c.tasks.push(.Lose { id, schema: t.schema.clone(), loss: x.clone() })
+    }
+}

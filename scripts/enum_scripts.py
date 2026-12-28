@@ -1,10 +1,17 @@
 """Scripts about enums, for scripts/sql_diff.py."""
 
+import re
+
 MOOD = "create type mood as enum ('sad', 'ok', 'happy')"
 COLOR = "create type color as enum ('red', 'green', 'blue', 'light blue', 'Red')"
 KINDS_OF = ("select typname, typnamespace::regnamespace, typowner::regrole is not null, typlen, typbyval, typtype, typcategory, typispreferred, typisdefined, typdelim, typrelid, typsubscript, typelem::regtype, "
             "typarray::regtype, typinput, typoutput, typreceive, typsend, typmodin, typmodout, typanalyze, typalign, typstorage, typnotnull, typbasetype, typtypmod, typndims, typcollation, typdefaultbin, typdefault, typacl "
             "from pg_type where oid >= 16384 and typtype = 'e' or typelem >= 16384 and typname not in ('_t', '_u', '_w') order by typname")
+
+# What there is of tables, as the system tables tell it.
+LEFT = ["select c.oid::regclass::text, attnum, attname, format_type(atttypid, atttypmod), attnotnull, attgenerated, attisdropped, pg_get_expr(adbin, adrelid) from pg_class c join pg_attribute a on attrelid = c.oid left join pg_attrdef on adrelid = c.oid and adnum = attnum where relkind = 'r' and c.oid >= 16384 and attnum > 0 order by 1, 2",
+        "select conrelid::regclass::text, conname, pg_get_constraintdef(oid) from pg_constraint where conrelid >= 16384 order by 1, 2", "select indrelid::regclass::text, pg_get_indexdef(indexrelid) from pg_index where indrelid >= 16384 and indrelid::regclass::text not like 'pg_toast%' order by 1, 2",
+        "select relname from pg_class where relkind = 'S' order by 1", "select typname from pg_type where typtype = 'e' or typelem >= 16384 and typname not in ('_t', '_u', '_v', '_p', '_c', '_e', '_d', '_w', '_only1') order by 1"]
 
 CHOSEN = [
     # making them
@@ -48,6 +55,27 @@ CHOSEN = [
     [MOOD, "create table t (a mood check (a <> 'ok') default 'sad', b mood[], c text default 'sad'::mood::text)", "create index on t (a) where a = 'sad'", "drop type mood", "drop type t", "drop type _mood", "drop type int4", "drop type nope", "drop type if exists nope", "drop type if exists nope.x, mood", "drop type nope.x", "drop type mood, mood", "alter table t drop column a, drop column b", "drop type mood", "alter table t alter c drop default", "drop type mood", "select 'ok'::mood", "select typname from pg_type where oid >= 16384 and typtype = 'e'", MOOD, "drop type mood restrict",
      "create schema s", "create type s.a as enum ('x')", "create table s.t (x s.a)", "drop schema s", "drop schema s cascade", "select count(*) from pg_enum", "create type a as enum ('1')", "create type b as enum ('2')", "drop type a, b", "drop type a"],
     [MOOD, "create table t (id int, m mood)", "create table u (id int check (id::text <> 'ok'::mood::text))", "drop type mood", "drop table u", "drop type mood", "drop table t", "drop type mood", "create table t (m mood)"],
+    # a column is gone, and then its type
+    [MOOD, "create table t (id int primary key, a mood, b mood[], c text)", "insert into t values (1, 'ok', '{sad,ok}', 'x'), (2, 'sad', null, 'y'), (3, null, '{}', 'z')", "alter table t drop column a", "select * from t order by id", "update t set c = 'w' where id = 1 returning *", "alter table t drop column b", "drop type mood", "select * from t order by id",
+     "update t set id = id + 10 where id < 3 returning *", "insert into t values (3, 'q') on conflict (id) do update set c = t.c || excluded.c returning *", "create index on t (c)", "delete from t where id = 11 returning *", MOOD, "alter table t add a mood", "update t set a = 'happy' where id = 12", "select * from t order by id"],
+    # what goes along
+    ["create type m as enum ('a', 'b')", "create table p (id int, x m unique, y m[], z text default 'a'::m::text, w int check (w::text <> 'b'::m::text), g int generated always as (case when x = 'a' then 1 else 2 end) stored, n int)",
+     "create index i1 on p (n) where x > 'a'", "create index i2 on p (n) where case when n > 0 then 'a'::m else 'b' end < 'b'", "create index i3 on p ((g + 1))", "create table c (id int, x m references p (x), check (x <> 'b'), check (id > 0 or x = 'a'))",
+     "create table only1 (x m)", "insert into p (id, x) values (1, 'a'), (2, 'b')", "insert into c values (1, 'a')", "comment on column p.x is 'gone'", "comment on index i2 is 'gone too'", "drop type m", "drop type m restrict", "begin", "drop type m cascade", *LEFT, "rollback", "select * from p order by id", "@2 begin", "@2 select x from p order by id",
+     "drop type m cascade", "@2 commit", "@2 select * from p order by id", *LEFT, "insert into p values (3, 'z', 0, 5) returning *", "insert into c values (7) returning *", "select * from only1", "insert into only1 default values", "select count(*) from only1", "alter table only1 add x int", "select * from only1", "create type m as enum ('c')", "alter table c add x m", "insert into c values (8, 'c')", "select * from c order by id",
+     "select count(*) from pg_description where description like 'gone%'"],
+    ["create schema s", "create type s.k as enum ('a', 'b')", "create table s.t (a s.k, b s.k)", "create table t (a s.k unique, b s.k not null, c s.k[] unique, foreign key (a) references t (a), constraint both_ check (a < b))", "create sequence sq", "create table u (id int default nextval('sq'), l s.k default 'a', o int)",
+     "create index on u (o, l)", "create index on u (o) include (l)", "insert into u (o) values (1)", "drop schema s", "drop schema s cascade", *LEFT, "select * from u", "insert into u (o) values (2) returning *"],
+    ["create type k1 as enum ('a')", "create type k2 as enum ('b')", "create table v (a k1, b k2, check ('a'::k1::text <> 'b'::k2::text), c int)", "create table w (d int default array_length('{b,b}'::k2[], 1), e k2[], f k1)", "drop type k1, k2", "drop type k2, k1", "drop type k1, k2 cascade", *LEFT, "insert into w default values returning *"],
+    # keys that go because of a column that they carry, and sequences that go with one
+    ["create type k as enum ('a', 'b')", "create table p (id int, n int, x k, g int generated always as (case when x = 'a' then 1 else 2 end) stored)", "create unique index carries on p (n) include (x)", "create unique index made on p (id, g)", "create table c (a int references p (n), b int, d int, foreign key (b, d) references p (id, g))", "create sequence q owned by p.x",
+     "create table e (a int default nextval('q'), b int)", "insert into p values (1, 1, 'a')", "insert into c values (1, 1, 1)", "insert into e values (default, 1)", "drop type k", "drop type k cascade", *LEFT, "insert into c values (5, 5, 5)", "insert into e (b) values (2)", "select * from e order by b", "select nextval('q')", "delete from p", "select * from p"],
+    ["create type k as enum ('a', 'b')", "create schema s", "create table s.p (x k unique, y int unique)", "create table c (a k references s.p (x), b int references s.p (y), c k)", "drop schema s", "drop schema s cascade", *LEFT, "insert into c values ('a', 1)", "drop type k cascade", "select * from c"],
+    ["create schema s", "create type s.k as enum ('a')", "create table s.p (x s.k unique, y int)", "create table c (a s.k references s.p (x), b int)", "create sequence s.q", "create table d (a int default nextval('s.q'), b s.k)", "alter sequence s.q owned by s.p.y", "drop schema s", "drop schema s cascade", *LEFT, "drop table c, d"],
+    [MOOD, "create table t (m mood)", "insert into t values ('ok')", "begin", "drop type mood cascade", "@2 select * from t", "@3 insert into t values ('sad')", "rollback", "@2 commit", "select count(*) from t", "begin", "insert into t values ('happy')", "@2 drop type mood", "@2 drop type mood cascade", "commit", "select count(*) from t", "select * from t limit 1"],
+    [MOOD, "create table t (id int, m mood default 'ok')", "create table u (m mood)", "drop type if exists nope, mood cascade", "drop type if exists nope, mood cascade", "alter table t add m int default 3", "select * from t"],
+    [MOOD, "create table p (m mood primary key, n int)", "create table c (id int, m mood references p)", "drop type mood", "drop type mood cascade", "select n from p", "select * from c"],
+    ["create type a as enum ('1')", "create type b as enum ('1')", "create table t (x a, y b, z int, check (x::text = y::text), check (z > 0 and y = '1'))", "create index on t (z) where x = '1' and y = '1'", "drop type b cascade", *LEFT, "insert into t values ('1', 0)", "drop type a cascade", *LEFT],
     # what transactions do
     ["begin", MOOD, "create table t (m mood)", "insert into t values ('ok')", "@2 select 'ok'::mood", "select * from t", "savepoint a", "drop table t", "drop type mood", "select 'ok'::mood", "rollback to a", "select m from t where m = 'ok'", "commit", "@2 select * from t", "begin", "drop table t", "drop type mood", "rollback", "select 'ok'::mood, * from t"],
     [MOOD, "create table t (m mood)", "begin", "insert into t values ('ok')", "@2 drop type mood", "@2 begin", "@2 create table u (m mood)", "drop table t", "commit", "drop type mood", "@2 commit", "drop type mood"],
@@ -64,6 +92,124 @@ CHOSEN = [
 
 LABELS = ["a", "b", "c", "dd", "E", "f g", "h'h", "zz", "Aa", "10", "9", "ä"]
 
+NAMES = "select typname, typtype, typelem::regtype, typarray::regtype, typnamespace::regnamespace from pg_type where oid >= 16384 and (typtype = 'e' or typelem in (select oid from pg_type where typtype = 'e')) order by 1, 5"
+LABELS_OF = "select t.typname, e.enumlabel from pg_enum e join pg_type t on t.oid = e.enumtypid order by 1, e.enumsortorder"
+SHOWN = "select pg_get_constraintdef(oid) from pg_constraint where contype = 'c' and conrelid <> 0 order by 1"
+
+CHOSEN += [
+    # more labels
+    ["create type m as enum ('a', 'b', 'c')", "create table t (id int, x m default 'b', z m[], check (x <> 'c'))", "create index on t (x) where x > 'a'", "insert into t values (1, 'a', '{a,b}'), (2, 'b', '{}'), (3, null, null)",
+     "alter type m add value 'd'", "alter type m add value 'a0' after 'a'", "alter type m add value 'zz' before 'a'", "alter type m add value 'b2' before 'c'", "alter type m add value 'b1' after 'b'", LABELS_OF,
+     "insert into t values (4, 'd', '{zz,b1}'), (5, 'zz', array['a0'::m, 'b2']), (6, 'b1', null)", "select * from t order by x, id", "select x < 'b', x >= 'a0', greatest(x, 'b1') from t order by id", "select enum_range(null::m), enum_range('a0', 'b2'::m), enum_first(null::m), enum_last(null::m)", "select id from t where x > 'a' order by 1", "select max(x), min(x) from t",
+     "alter type m add value 'a'", "alter type m add value if not exists 'a'", "alter type m add value if not exists 'a' before 'nope'", "alter type m add value if not exists 'n1'", "alter type m add value 'q' before 'nope'", "alter type m add value 'q' after 'nope'", "alter type m add value 'a' after 'nope'", "alter type m add value ''", "alter type m add value %s" % ("'%s'" % ("x" * 64)), "alter type m add value if not exists '%s'" % ("x" * 64),
+     "alter type nope add value 'x'", "alter type nope.nope add value 'x'", "alter type _m add value 'x'", "alter type m[] add value 'x'", "alter type int4 add value 'x'", "alter type int add value 'x'", "alter type t add value 'x'", "alter type if exists m add value 'x'", "alter type m add value x", "alter type m add value 'y' before 'a' after 'b'", "alter type m add value 'y' before", "alter type m drop value 'a'", "alter type m rename", LABELS_OF],
+    ["create type m as enum ()", "alter type m add value 'b'", "alter type m add value 'a' before 'b'"] + ["alter type m add value 'x%d' after 'a'" % i for i in range(30)] + ["alter type m add value 'y%d' before 'b'" % i for i in range(30)] + [LABELS_OF, "create table t (x m primary key)", "insert into t select unnest(enum_range(null::m))", "select x from t order by x", "select x from t where x between 'x3' and 'y3' order by x desc"],
+    # labels with other names
+    ["create type m as enum ('a', 'b', 'c')", "create table t (id int, x m default 'b', y m default 'b'::text::m, z m[] default '{a,b}', check (x <> 'c'), check (x::text <> 'zz'), g bool generated always as (x = 'a') stored)", "create index i on t (x) where x > 'a'", "create index j on t ((x < 'b'), (array[x, 'a']))", "insert into t (id, x) values (1, 'a')", "insert into t (id) values (2)",
+     "alter type m rename value 'a' to 'A'", "select * from t order by id", "insert into t (id, x) values (3, 'a')", "insert into t (id, x) values (3, 'A')", "alter type m rename value 'b' to 'B'", "insert into t (id) values (4)", "insert into t (id, y) values (4, null)", "insert into t values (5, 'c', null)", "alter type m rename value 'c' to 'a'", "insert into t values (6, 'a', null)", "insert into t values (6, 'A', 'a')", "select * from t order by id",
+     SHOWN, "select pg_get_expr(adbin, adrelid) from pg_attrdef order by adnum", "select pg_get_indexdef('i'::regclass), pg_get_indexdef('j'::regclass)", "select id from t where x > 'A' order by id", "alter table t add check (x < 'a')", "alter table t alter x set default 'A'", "alter table t rename column x to xx", "alter type m rename value 'A' to 'b'", "insert into t (id, y) values (7, 'b')", "insert into t (id, xx, y) values (8, 'a', 'b')", "select * from t order by id", SHOWN,
+     "alter type m rename value 'nope' to 'x'", "alter type m rename value 'b' to 'a'", "alter type m rename value 'b' to 'b'", "alter type m rename value 'nope' to 'b'", "alter type m rename value 'b' to '%s'" % ("x" * 64), "alter type int4 rename value 'b' to 'c'", "alter type m rename value b to 'c'", "alter type t rename value 'b' to 'c'", "alter type m rename value 'b' to ''", "select * from t order by id", LABELS_OF],
+    # types with other names
+    ["create type m as enum ('a', 'b')", "create table t (x m default 'a', z m[] default '{a,b}', check (x <> 'b'::m))", "insert into t default values", "alter type m rename to m2", "select * from t", "select 'a'::m", "select 'a'::m2, pg_typeof(x), pg_typeof(z) from t", "insert into t values ('b')", SHOWN, "alter type m2 rename to t", "alter type m2 rename to _q", NAMES, "alter type _q rename to m2", "create table u (a int)", "alter type m2 rename to u", "alter type m2 rename to m2", "alter type _m2 rename to foo", "alter type t rename to foo", "alter type nope rename to foo", "alter type nope.m rename to foo", "alter type m2 rename to _m2", NAMES, "select null::_m2, null::__m2, null::m2", "alter type _m2 rename to \"%s\"" % ("n" * 63), NAMES, "alter type %s rename to m" % ("n" * 63), NAMES, "create sequence sq", "alter type m rename to sq", "select * from t", "comment on type sq is 'said'", "alter type sq rename to m", "select obj_description('m'::regtype)"],
+    ["create type m as enum ('a', 'b')", "create table t (x m default 'a', z m[], check (x <> 'b'::m))", "create schema s", "alter type m set schema s", "select 'a'::m", "select 'a'::s.m", "insert into t values ('a', '{a}'), ('b')", "insert into t values ('a', '{a}')", "select *, pg_typeof(x), pg_typeof(z) from t", SHOWN, NAMES, "alter type s._m set schema s", "alter type s.m set schema s", "alter type s.m set schema nope", "create type m as enum ('other')", "alter type m set schema s", "create table s._x (a int)", "create type _x as enum ()", "alter type _x set schema s", "alter type s._m rename to foo", "alter type t set schema s", "alter type nope set schema s", "set search_path = s, public", "select *, pg_typeof(x) from t", "select 'a'::m", "alter type m rename value 'a' to 'z'", "select * from t", "reset search_path", "drop type m", "drop table t", "drop type m", "drop type m", "drop schema s"],
+    # the names of arrays give way
+    ["create type w as enum ('a')", "create type _w as enum ('b')", "create type __w as enum ('c')", NAMES, "select null::_w, '{a}'::___w, '{b}'::__w_1", "alter type _w rename to zz", "drop type __w", NAMES, "alter type w rename to w2", NAMES, "create table _w2 (a int)", NAMES, "create type zz3 as enum ()", "alter table _w2 rename to _zz3", NAMES, "create table _zz (a int)", "create type ab as enum ()", "alter type ab rename to _ab", NAMES, "create sequence _w2", "create type q as enum ()", "create sequence _q", NAMES, "create type _q as enum ()", NAMES, "create schema s", "alter type _q set schema s", "alter type q set schema s", NAMES, "drop schema s"],
+    # owners
+    ["create type m as enum ('a')", "alter type m owner to current_user", "alter type m owner to nobody", "alter type nope owner to nobody", "alter type nope owner to current_user", "alter type _m owner to current_user", "alter table m owner to current_user"],
+    # undone with the rest
+    ["create type m as enum ('a', 'b')", "create table t (x m default 'a')", "begin", "alter type m rename value 'a' to 'A'", "insert into t default values returning x", "savepoint x", "alter type m rename to n", "alter type n rename value 'b' to 'a'", "insert into t values ('a') returning x", "rollback to x", "select * from t", "select 'b'::m", "rollback", "select 'a'::m", "insert into t default values returning x", "begin", "create type k as enum ('a')", "alter type k add value 'new' before 'a'", "select 'new'::k < 'a'", "commit", "select 'new'::k", LABELS_OF],
+]
+
+
+def falling(r):
+    """Tables that use two enums in all sorts of ways, and then one of these goes."""
+    out = ["create type k as enum ('a', 'b', 'c')", "create schema s", "create type s.l as enum ('p', 'q')", "create sequence q"]
+    tables = []
+    for name in ["t", "u", "s.v"][:r.randint(1, 3)]:
+        columns = [(c, r.choice(["int", "int", "text", "k", "k", "k[]", "s.l", "s.l", "s.l[]"])) for c in "abcdef"[:r.randint(2, 6)]]
+        lines, kinds = [], dict(columns)
+        ints = [c for c, of in columns if of == "int"]
+        for c, of in columns:
+            line = "%s %s" % (c, of)
+            roll = r.random()
+            if roll < 0.35:
+                line += " default " + {"int": r.choice(["7", "length('a'::k::text)", "array_length('{p,q}'::s.l[], 1)", "nextval('q')"]), "text": r.choice(["'x'", "'b'::k::text", "'p'::s.l"]), "k": "'b'", "k[]": "'{a,b}'", "s.l": "'q'", "s.l[]": "array['p'::s.l]"}[of]
+            elif roll < 0.5 and of == "int":
+                other = r.choice([x for x in columns if x[0] != c])
+                if other[1] != "text":
+                    line += " generated always as (%s) stored" % {"int": "coalesce(%s, 1)", "k": "case when %s = 'a' then 1 else 2 end", "k[]": "array_length(%s, 1)", "s.l": "case when %s < 'q' then 1 else 2 end", "s.l[]": "array_length(%s, 1)"}[other[1]] % other[0]
+                    kinds[c] = "made"
+            if r.random() < 0.2 and "generated" not in line:
+                line += r.choice([" unique", " not null"])
+            lines.append(line)
+        if "generated always as (coalesce" in " ".join(lines):
+            lines = [x.split(" generated")[0] for x in lines]
+        for _ in range(r.randint(0, 2)):
+            c, of = r.choice(columns)
+            lines.append("check (%s)" % r.choice(["%s is not null or 'a'::k < 'b'" % c, "'p'::s.l::text <> 'x'", "%s is null or %s is null" % (c, r.choice(columns)[0])]))
+        out.append("create table %s (%s)" % (name, ", ".join(lines)))
+        for _ in range(r.randint(0, 3)):
+            c, d = r.choice(columns)[0], r.choice(columns)[0]
+            out.append(r.choice(["create index on %s (%s)", "create index on %s (%s) where case when " + d + " is null then 'a'::k else 'b' end < 'b'", "create unique index on %s (%s)" + (" include (%s)" % d if d != c else ""), "create index on %s ((%s is null))", "create index on %s (%s) where " + d + " is not null"]) % (name, c))
+        if tables and r.random() < 0.7:
+            to, there = r.choice(tables)
+            pairs = [(c, d) for c, of in columns for d, other in there if of == other]
+            if pairs:
+                c, d = r.choice(pairs)
+                if r.random() < 0.7:
+                    out.append("create unique index on %s (%s)%s" % (to, d, r.choice(["", "", " include (%s)" % r.choice([x for x, _ in there if x != d])])))
+                out.append("alter table %s add foreign key (%s) references %s (%s)" % (name, c, to, d))
+        tables.append((name, columns))
+    if r.random() < 0.3:
+        name, columns = r.choice(tables)
+        out.append("alter sequence q owned by %s.%s" % (name, r.choice(columns)[0]))
+    out += ["insert into %s default values" % name for name, _ in tables]
+    drops = ["drop type k", "drop type s.l", "drop type k, s.l", "drop type s.l, k", "drop schema s"]
+    out += [r.choice(drops), r.choice(drops) + " cascade", *LEFT]
+    out += ["insert into %s default values returning *" % name for name, _ in tables]
+    return out + [r.choice(drops) + " cascade", *LEFT]
+
+
+def meets(what, after=()):
+    """While one client has row 1 of the table, another waits for it, and the row gets a label that came later."""
+    return (["create type m as enum ('a', 'b')", "create table t (id int primary key, x m, z m[], y text)", "insert into t values (1, 'a', '{a}', 'one'), (2, 'b', '{b,null}', 'two')", "begin", "update t set y = 'mine' where id = 1", "@2 " + what, "@3 alter type m add value 'c' before 'a'", "@3 alter type m add value 'd'",
+             "update t set x = 'c', z = '{a,c}' where id = 1", "commit"] + list(after) + ["@2 select * from t order by id", "@2 select 'c'::m, 'd'::m", "select * from t order by id"])
+
+
+CROWDS = [
+    # a row that got a label after the statement began
+    meets("update t set y = x::text || z::text where id = 1 returning *"),
+    meets("update t set y = 'changed' where x = 'a' returning id"),
+    meets("update t set y = 'changed' where x <> 'a' returning id"),
+    meets("update t set y = u.x::text from t u where u.id = 2 and t.id = 1 returning t.x, t.z[2], u.id, t.y"),
+    meets("delete from t where id = 1 returning x, z, greatest(x, z[1])"),
+    meets("select x, z, y from t where id = 1 for update"),
+    meets("select x::text, x < 'a', array_to_string(z, '+') from t where id = 1 for share"),
+    meets("with w as (select * from t where id = 1 for update) select w.*, u.up from w, lateral (select upper(w.x::text) up) u"),
+    meets("select (select max(q.x)::text || y from (select t.x) q) from t where id = 1 for update"),
+    meets("select id, format('%s', x) from (select * from t where id = 1 for update) s"),
+    meets("insert into t values (1, 'b', null, 'new') on conflict (id) do update set y = t.x::text || excluded.x::text returning t.x, t.y, old.z"),
+    meets("insert into t values (1, 'b', null, 'new') on conflict (id) do nothing"),
+    meets("with p as (update t set y = x::text || z::text where id = 1 returning *) select x, x::text, z, y, x < 'a' from p"),
+    meets("with p as (delete from t where id = 1 returning x, z) insert into t select 9, x, z, x::text || z[1]::text from p returning *"),
+    meets("with p as (insert into t values (1, 'b') on conflict (id) do update set y = t.x::text returning x, y) update t set y = p.x::text || p.y from p where t.id = 2 returning t.x, t.y"),
+    # a new column of the type in rows that were there
+    [MOOD, "create table t (id int primary key)", "insert into t values (1), (2)", "alter table t add m mood not null default 'ok', add l mood[] default '{sad,happy}'", "select * from t order by id", "select id from t where m = 'ok' and 'sad' = any (l) order by id",
+     "alter type mood rename value 'ok' to 'fine'", "select * from t order by id", "create index on t (m)", "select id from t where m > 'sad' order by id", "update t set m = 'happy' where id = 2", "drop type mood", "drop type mood cascade", "select * from t order by id", "insert into t values (3)", "alter table t add n int default 7", "select * from t order by id"],
+    [MOOD, "create table t (id int primary key, n int)", "insert into t values (1, 1), (2, 0)", "alter table t add m mood default (case when random() < 2 then 'happy' else 'sad' end)::mood", "select * from t order by id", "alter table t add o mood generated always as (case when n > 0 then 'ok'::mood else m end) stored", "select * from t order by id",
+     "alter type mood add value 'glad' before 'ok'", "alter table t add p mood default 'glad', add q timestamptz default clock_timestamp()", "select id, m, o, p from t order by id", "alter table t drop p", "drop type mood cascade", "select id, n from t order by id"],
+    # what goes along with a type while others use its tables
+    [MOOD, "create table t (id int primary key, m mood, n int)", "insert into t values (1, 'ok', 5)", "begin", "drop type mood cascade", "@2 insert into t (id, n) values (2, 6)", "@3 select id, n from t", "commit", "@2 select * from t order by id"],
+    [MOOD, "create table t (id int primary key, m mood, n int)", "insert into t values (1, 'ok', 5)", "begin", "drop type mood cascade", "@2 insert into t values (2, 'sad', 6)", "commit", "@2 insert into t values (3, 7)", "select * from t order by id"],
+    [MOOD, "create table t (id int primary key, m mood)", "insert into t values (1, 'ok')", "begin", "insert into t values (2, 'sad')", "@2 drop type mood cascade", "@3 select 'ok'::mood", "commit", "select * from t order by id", "select 'ok'::mood"],
+    [MOOD, "create table t (id int primary key, m mood)", "begin", "drop type mood cascade", "@2 create table u (m mood)", "rollback", "@2 drop type mood cascade", "select * from t", "insert into u default values"],
+    [MOOD, "create table p (m mood unique)", "create table c (m mood references p (m), n int)", "begin", "insert into c (n) values (1)", "@2 drop type mood cascade", "@3 insert into p values (null)", "commit", "select * from c", "select count(*) from p"],
+    # nobody waits for a new label
+    ["create type m as enum ('a', 'b')", "create table t (id int primary key, x m)", "begin", "insert into t values (1, 'a')", "@2 begin isolation level repeatable read", "@2 select * from t", "@3 alter type m add value 'c'", "@3 insert into t values (2, 'c')", "insert into t values (3, 'c') returning *", "@2 select * from t", "@2 insert into t values (4, 'b') returning x", "commit", "@2 commit", "@2 select * from t order by id"],
+    # a key that others have, and one that took others along
+    ["create type m as enum ('a', 'b')", "create table p (x m primary key)", "create table c (id int primary key, x m references p on delete set null on update cascade, y text, check (x::text <> 'b'))", "insert into p values ('a'), ('b')", "insert into c values (1, 'a')", "begin", "insert into c values (2, 'a')", "@2 delete from p where x = 'a'", "@3 alter type m add value 'c'", "@3 insert into p values ('c')", "commit", "@2 select * from c order by id", "@2 update p set x = 'a' where x = 'c'", "@2 select * from p order by x"],
+]
+
 
 def lit(s):
     return "'" + s.replace("'", "''") + "'"
@@ -71,6 +217,8 @@ def lit(s):
 
 def script(r):
     """Two enums and a table with both, and all sorts of statements about it."""
+    if r.random() < 0.3:
+        return falling(r)
     kinds = {"k": r.sample(LABELS, r.randint(1, 7)), "l": r.sample(LABELS, r.randint(1, 4))}
     out = ["create type %s as enum (%s)" % (k, ", ".join(map(lit, v))) for k, v in kinds.items()]
     out.append("create table t (id int primary key, x k%s, y l%s, z k[]%s)" % (
@@ -96,10 +244,31 @@ def script(r):
         return r.choice(["x", "y", "z", "x::text", "z[1]", "greatest(x, %s)" % label(), "least(x, z[1])", "coalesce(x, %s)" % label(), "nullif(x, %s)" % label(), "enum_range(x, null)", "enum_first(x)", "x < %s" % label(), "case when %s then x else %s end" % (cond(0), label()),
                          "z || x", "array_position(z, x)", "to_jsonb(z)", "pg_typeof(z)", "array_sort(z)", "case x when %s then 1 else 0 end" % label(), "y || '-'", "y::text || '-'"])
 
+    def altered():
+        """Another label, or another name for one. Stock doesn't let a transaction use a label that it made itself."""
+        of = r.choice("kkkl")
+        new = r.choice([x for x in LABELS if x not in kinds[of]] or LABELS)
+        if r.random() < 0.5 and kinds[of]:
+            old = r.choice(kinds[of])
+            said = "alter type %s rename value %s to %s" % (of, lit(old), lit(new))
+            if new not in kinds[of]:
+                kinds[of] = [new if x == old else x for x in kinds[of]]
+            return said
+        if is_open:
+            return "select 1"
+        if new not in kinds[of]:
+            kinds[of] = kinds[of] + [new]
+        return "alter type %s add value %s%s%s" % (of, r.choice(["", "", "if not exists "]), lit(new), r.choice(["", " before %s", " after %s"]).replace("%s", lit(r.choice(kinds[of][:-1] or LABELS))))
+
     at = 0
+    is_open = False
     for _ in range(r.randint(10, 24)):
+        if re.match("begin|commit|rollback", out[-1]):
+            is_open = out[-1] == "begin"
         roll = r.random()
-        if roll < 0.35:
+        if r.random() < 0.12:
+            out.append(altered())
+        elif roll < 0.35:
             rows = []
             for _ in range(r.randint(1, 5)):
                 at += 1
@@ -126,4 +295,8 @@ def script(r):
                 "select id, u from t, unnest(z) u where %s order by 1, 2" % cond(),
                 "select pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass and contype = 'c' order by 1",
             ]))
+    if r.random() < 0.3:
+        gone = r.choice("xyz")
+        out += ["rollback", "alter table t drop column %s" % gone, r.choice(["select 1", "drop type k", "drop type l", "drop type k cascade", "drop type l cascade"]), "update t set id = id + 100 where id % 2 = 1 returning *", "insert into t (id) values (2), (900) on conflict (id) do update set id = t.id + 200 returning *",
+                "create index on t (id desc)", "select * from t order by id", "delete from t where id % 3 = 0 returning *", "alter table t add %s int" % gone, "select * from t order by id"]
     return out

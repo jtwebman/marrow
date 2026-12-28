@@ -31,6 +31,7 @@ fn Sequence.options(q: Sequence) -> str {
 /// `shared` are names that several constraints of the schema have. One that's made up could come out differently then,
 /// so they're all written.
 pub fn Table.script(t: Table, shared: std.BTreeSet<str>, sequences: std.BTreeMap<u32, FoundSequence>) -> Script fails { expr.Error } {
+    let t = t.with_new_labels()?
     let w = Writing { warnings: [], home: t.common_home()?, lines: [], names: names_in(sequences) }
     let (full, apart): (str, str) = (t.full_name(), "")
     for i in 0..t.columns.len() {
@@ -92,6 +93,7 @@ pub fn Table.script(t: Table, shared: std.BTreeSet<str>, sequences: std.BTreeMap
 /// The table's constraints that can only be made once all tables and their rows are there: those that refer to other rows,
 /// and those that some rows may break. `others` are all tables.
 pub fn Table.late_script(t: Table, others: [Table], sequences: std.BTreeMap<u32, FoundSequence>) -> Script fails { expr.Error } {
+    let t = t.with_new_labels()?
     let w = Writing { warnings: [], home: .None, lines: [], names: names_in(sequences) }
     let out = Script { sql: "", warnings: [] }
     for i in 0..t.rules.len() {
@@ -145,6 +147,7 @@ pub fn script_of_enum(e: types.EnumType) -> str {
 
 /// What makes the table's indexes again, in the order they were made. Constraints have theirs without it.
 pub fn Table.index_script(t: Table) -> Script fails { expr.Error } {
+    let t = t.with_new_labels()?
     let out = Script { sql: "", warnings: [] }
     for i in 0..t.indexes.len() {
         let ix = t.indexes[i]
@@ -272,6 +275,57 @@ priv fn Table.means(t: Table, x: Written, env: types.Env, source: Source, meant:
     }
 }
 
+// ---- labels that were renamed ----
+
+/// The same table, with the names that labels have now in the expressions that were written before.
+priv fn Table.with_new_labels(t: Table) -> Table fails { expr.Error } {
+    let out = t.clone()
+    if !t.enums.any({ e => e.labels.any({ l => !l.before.is_empty() }) }) { return out }
+    for i in 0..t.columns.len() {
+        if t.columns[i].default is .Some(x) { out.columns[i].default = .Some(Box.new(t.with_labels_in(x.view().to_owned(), .Default(i))?)) }
+        if t.columns[i].generated is .Some(x) { out.columns[i].generated = .Some(Box.new(t.with_labels_in(x.view().to_owned(), .Generated(i))?)) }
+    }
+    for i in 0..t.rules.len() { if t.rules[i].condition is .Some(x) { out.rules[i].condition = .Some(t.with_labels_in(x, .Check(i))?) } }
+    for i in 0..t.indexes.len() {
+        for k in 0..t.indexes[i].keys.len() { if t.indexes[i].keys[k].of is .Expr(x) { out.indexes[i].keys[k].of = .Expr(t.with_labels_in(x, .Key)?) } }
+        if t.indexes[i].condition is .Some(x) { out.indexes[i].condition = .Some(t.with_labels_in(x, .Where)?) }
+    }
+    out
+}
+
+/// An expression as it is, or with the names that its labels have now in place of those they had.
+priv fn Table.with_labels_in(t: Table, x: Written, source: Source) -> Written fails { expr.Error } {
+    let own = t.env_of(x)?
+    let meant = t.program(x, own, source)?
+    let now = types.Env { as_of: std.u32.MAX, ..own.clone() }
+    if t.means(x, now, source, meant) { return x.clone() }
+    let checked = match source {
+        .Default(i) => t.columns[i].default_in(x, own, false)?
+        .Generated(i) => t.generated_in(i, x, own, false)?
+        .Check(_) => t.check_in(x, own, false)?
+        .Key => t.key_of(x.parse()?, x.names_in(x.parse()?, own)?, false)?
+        .Where => t.where_of(x.parse()?, x.names_in(x.parse()?, own)?, false)?
+    }
+    let read = std.BTreeMap.new<u32, str>()
+    for (at, v) in checked.tree.read_labels() { read.insert(at, expr.as_literal(v.to_text(now))) }
+    let query = "$SELECT${x.text}"
+    let (text, done): (str, u64) = ("", 0)
+    let lexer = sql.Lexer.new(query) catch { sql.Error { message, .. } => fail damaged("an expression can't be read: $message") }
+    loop {
+        let k = lexer.read()
+        if k.tok is .Eof { break }
+        if !(k.tok is .StringLit) { continue }
+        let .Some(label) = read.get_cloned(k.from) else { continue }
+        text.push(query[done..k.from.to_u64()])
+        text.push(label)
+        done = k.to.to_u64()
+    }
+    text.push(query[done..])
+    let out = Written { text: text[SELECT.len()..].clone(), as_of: std.u32.MAX, ..x.clone() }
+    if !t.means(out, now, source, meant) { fail unsupported("a dump of the expression ${x.text}, now that its labels have other names", 0) }
+    out
+}
+
 /// So that a comment at its end doesn't swallow what follows, and with the schemas of the sequences and types it names.
 priv fn Written.closed(x: Written, names: std.BTreeMap<u32, str>, enums: [types.EnumType]) -> str fails { expr.Error } {
     let text = x.with_schemas(names, enums)?
@@ -285,6 +339,8 @@ priv fn Written.with_schemas(x: Written, names: std.BTreeMap<u32, str>, enums: [
     let known = x.named_sequences(ast)?
     // By where they start, and how many words they take the place of.
     let wanted = std.BTreeMap.new<u32, (str, u32)>()
+    // A new database may give the type of an array another name of its own, so they're written with brackets.
+    let arrays = std.BTreeSet.new<u32>()
     for (name, at) in ast.places_of_sequences() {
         for (other, id) in known {
             if other != name { continue }
@@ -297,20 +353,27 @@ priv fn Written.with_schemas(x: Written, names: std.BTreeMap<u32, str>, enums: [
         let .Some(.Is(of)) = kinds.meaning_of(schema, name) else { continue }
         let .Some(own) = enum_in(of) else { continue }
         let whole: Option<str> = .None
-        for e in enums { if e.id == own { whole = .Some("${sql.quoted(e.schema)}.${sql.quoted(if of is .Array(_) { "_${e.name}" } else { e.name })}") } }
+        for e in enums { if e.id == own { whole = .Some("${sql.quoted(e.schema)}.${sql.quoted(e.name)}") } }
         wanted.insert(at, (whole ?? fail damaged("type $own is missing"), 2 * parts - 1))
+        if of is .Array(_) { let _ = arrays.insert(at) }
     }
     let (out, done): (str, u64) = ("", 0)
     let lexer = sql.Lexer.new(query) catch { sql.Error { message, .. } => fail damaged("an expression can't be read: $message") }
-    loop {
-        let t = lexer.read()
-        if t.tok is .Eof { break }
-        if wanted.get_cloned(t.from) is .Some((name, words)) {
-            out.push(query[done..t.from.to_u64()])
-            out.push(name)
-            for _ in 1..words { t = lexer.read() }
-            done = t.to.to_u64()
+    let t = lexer.read()
+    while !(t.tok is .Eof) {
+        let from = t.from
+        let .Some((name, words)) = wanted.get_cloned(from) else {
+            t = lexer.read()
+            continue
         }
+        out.push(query[done..from.to_u64()])
+        for _ in 1..words { t = lexer.read() }
+        done = t.to.to_u64()
+        t = lexer.read()
+        if !arrays.contains(from) { out.push(name) } else if t.tok is .StringLit {
+            out.push("cast(${query[t.from.to_u64()..t.to.to_u64()].clone()} as $name[])")
+            done = t.to.to_u64()
+        } else { out.push("$name[]") }
     }
     out.push(query[done..])
     out[SELECT.len()..].clone()

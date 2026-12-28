@@ -2,7 +2,7 @@
 // the same.
 //
 // node app.js PORT
-const { Client, Pool } = require('pg');
+const { Client, Pool, types } = require('pg');
 const Cursor = require('pg-cursor');
 
 const config = { host: '127.0.0.1', port: Number(process.argv[2]), user: 'postgres', database: 'postgres', application_name: 'app' };
@@ -62,6 +62,30 @@ async function main() {
   show(await c.query('select tags[1], scores, cardinality(tags) from posts where tags @> $1', [['a']]));
   await failing(() => c.query('select id from posts where id = any ($1)', [['x']]));
   await c.query('drop table posts');
+
+  step('an enum');
+  // Its number is another one in each database.
+  const plain = (r) => console.log(r.command, r.rowCount, JSON.stringify(r.rows), r.fields.map((f) => [f.name, f.dataTypeSize, f.dataTypeModifier, f.format].join(':')).join(' '));
+  await c.query('drop table if exists days');
+  await c.query('drop type if exists mood');
+  await c.query("create type mood as enum ('sad', 'so so', 'happy')");
+  await c.query("create table days (id int primary key, felt mood not null default 'so so', all_day mood[])");
+  plain(await c.query('insert into days values ($1, $2, $3) returning *', [1, 'happy', ['sad', null, 'so so']]));
+  const known = (await c.query("select typarray, (select json_agg(enumlabel order by enumsortorder) from pg_enum where enumtypid = t.oid) as labels from pg_type t where typname = 'mood'")).rows[0];
+  console.log(JSON.stringify(known.labels));
+  types.setTypeParser(known.typarray, types.getTypeParser(1009));
+  plain(await c.query('insert into days (id, all_day) values ($1, $2) returning *', [2, []]));
+  plain(await c.query('insert into days values ($1, $2, null) returning *', [3, 'sad']));
+  plain(await c.query('select id, felt, all_day from days where felt >= $1 order by felt desc', ['so so']));
+  plain(await c.query('select id from days where felt = any ($1) order by id', [['sad', 'happy']]));
+  plain(await c.query('select felt, count(*)::int as n from days group by felt order by felt'));
+  for (let i = 1; i < 4; i++) plain(await c.query({ name: 'days', text: 'select * from days where id = $1', values: [i] }));
+  await failing(() => c.query('insert into days values ($1, $2)', [4, 'glad']));
+  await c.query("alter type mood add value 'glad' after 'so so'");
+  plain(await c.query({ name: 'more days', text: 'insert into days values ($1, $2) returning felt', values: [4, 'glad'] }));
+  await failing(() => c.query('drop type mood'));
+  await c.query('drop table days');
+  await c.query('drop type mood');
 
   step('prepared by name');
   for (let i = 0; i < 6; i++) show(await c.query({ name: 'by id', text: 'select id, f from every where id = $1', values: [i % 3] }));

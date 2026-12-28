@@ -20,7 +20,7 @@ fn Change.plan_create_sequence(mut c: Change, s: store.Store, mut w: store.Worke
     let o = read_sequence_options(ast, options, x.env, .None)?
     let (q, start) = new_sequence(o, n.name, false)?
     if is_there { fail refused("42P07", "relation \"${n.name}\" already exists") }
-    c.check_no_type(s, mut w, v, schema_id, n.name)?
+    c.check_no_type(s, mut w, mut t, v, schema_id, n.name)?
     q.schema_id = schema_id
     if o.owned_by is .Some((names, at)) { q.owner = c.new_owner(s, mut w, mut t, v, ast, names, at, schema_id, x)? }
     if c.stale { return }
@@ -164,7 +164,7 @@ fn Change.plan_drop_sequences(mut c: Change, s: store.Store, mut w: store.Worker
         fail hinted(refused("2BP01", "cannot drop sequence ${q.name} because column $column of table $shown requires it"), "You can drop column $column of table $shown instead.")
     }
     let subject = if ids.len() == 1 { "sequence ${c.sequence(s, mut w, v, ids[0])?.name}" } else { "" }
-    c.plan_gone(s, mut w, mut t, v, [], ids, [], subject, cascade, x)?
+    c.plan_gone(s, mut w, mut t, v, [], ids, Cascade.new(Set.new<u32>()), subject, cascade, x)?
 }
 
 fn Change.missing_schema(mut c: Change, n: Name, if_exists: bool) fails { expr.Error } {
@@ -174,10 +174,10 @@ fn Change.missing_schema(mut c: Change, n: Name, if_exists: bool) fails { expr.E
 }
 
 /// Plans the end of tables and sequences that are locked already, with everything that can't be there without them.
-/// `listed` says what the statement drops besides what it names, and `subject` is that one thing, or "" for several.
-fn Change.plan_gone(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, tables: [(u32, str)], sequences: [u32], listed: [Listed], subject: str, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
-    let gone: Set<u32> = Set.new<u32>()
-    for (id, _) in tables { let _ = gone.insert(id) }
+/// `k` has what the statement drops besides what it names, and `subject` is that one thing, or "" for several.
+fn Change.plan_gone(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, tables: [(u32, str)], sequences: [u32], k: Cascade, subject: str, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
+    let k = k.clone()
+    for (id, _) in tables { let _ = k.gone.insert(id) }
     let ids = sequences.to_vec()
     for (table, _) in tables {
         for (id, _, need) in c.reader.needs(s, mut w, v, table)? {
@@ -186,23 +186,31 @@ fn Change.plan_gone(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
             ids.push(id)
         }
     }
+    for (table, loss) in k.losses.entries_cloned() {
+        for (id, column, need) in c.reader.needs(s, mut w, v, table)? {
+            if !(need is .Owner) || !loss.columns.contains(column) || ids.contains(id) { continue }
+            c.lock(s, mut t, id, .Alone)?
+            ids.push(id)
+        }
+    }
     if c.stale { return }
-    let (also, leaving) = (listed.to_vec(), Leaving.new())
+    let (also, leaving) = (c.list_found(s, mut w, v, x, k)?, Leaving.new())
     for (id, schema) in tables {
         let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
-        c.leave_with(s, mut w, v, x, table, .None, gone, mut leaving, mut also)?
-        table.take_leave(gone, mut leaving)
+        c.leave_with(s, mut w, v, x, table, .None, k, mut leaving, mut also)?
+        table.take_leave(k.gone, mut leaving)
     }
+    for (id, _) in k.losses.entries_cloned() { c.user_table(s, mut w, v, id)?.note_loss(k, mut leaving) }
     // The columns elsewhere that lose their defaults, by table.
     let columns: std.BTreeMap<u32, Vec<u32>> = std.BTreeMap.new<u32, Vec<u32>>()
     for id in ids {
         for (table, column, need) in c.reader.needs(s, mut w, v, id)? {
-            if !(need is .Default) || gone.contains(table) { continue }
+            if !(need is .Default) || k.gone.contains(table) || k.loss(table).columns.contains(column) { continue }
             let list = columns.get_cloned(table) ?? []
             if list.contains(column) { continue }
             list.push(column)
             columns.insert(table, list)
-            also.push(c.shown_default(s, mut w, v, x, table, column, id)?)
+            if !k.has_default(table, column) { also.push(c.shown_default(s, mut w, v, x, table, column, id)?) }
         }
     }
     c.tell_cascade(also, subject, cascade)?
@@ -225,6 +233,7 @@ fn Change.plan_gone(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
         c.tasks.push(.DropTable { id, schema: schema.clone() })
     }
     for id in ids { c.drop_sequence(s, mut w, v, id)? }
+    c.plan_losses(s, mut w, v, k)?
 }
 
 fn Change.drop_sequence(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32) fails { store.Stop, expr.Error } {

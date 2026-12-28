@@ -1061,6 +1061,16 @@ def for_those_who_waited(a, b, before, script):
     return ", ".join(sorted(reasons))
 
 
+def what_goes_along(answer):
+    """The answer with what a DROP takes along in the order of the alphabet, and without what each needs."""
+    def in_order(field):
+        items = field.split("\\n")
+        if not all(x.startswith("drop cascades to ") or " depends on " in x for x in items):
+            return field
+        return "\\n".join(sorted(x.partition(" depends on ")[0] for x in items))
+    return "\t".join(map(in_order, answer.split("\t")))
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
@@ -1068,6 +1078,8 @@ def allowed(statement, a, b, before, script):
         return None
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
+    if statement.startswith("drop ") and what_goes_along(a) == what_goes_along(b):
+        return "what goes along in another order"
     if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5] and a.rstrip("\t").split("\t")[6:] == b.rstrip("\t").split("\t")[6:]:
         return "a mistake without its place"
     if a.startswith("err\tXX000\tcould not open relation with OID") and b.startswith("err\t42P01"):

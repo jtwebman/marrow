@@ -115,6 +115,7 @@ priv enum Task {
     Rehome { id: u32, schema: str }
     /// Drops some of a table's foreign keys. Whom they refer to must hear of it by `Unrefer`, or go too.
     DropRules { id: u32, schema: str, rules: Vec<u32> }
+    Lose { id: u32, schema: str, loss: Loss }
     /// Forgets some of the foreign keys that refer to a table.
     Unrefer { id: u32, schema: str, rules: Vec<u32> }
 }
@@ -210,7 +211,7 @@ priv fn Change.go(mut c: Change, s: store.Store, mut w: store.Worker, mut t: sto
 priv fn Change.refuse_awaited(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View) fails { store.Stop, expr.Error } {
     if c.awaited.is_empty() { return }
     for i in 0..c.tasks.len() {
-        let (id, word) = match c.tasks[i] { .DropTable { id, .. } => (id, "DROP TABLE"), .Empty { id, .. } => (id, "TRUNCATE"), _ => continue }
+        let (id, word) = match c.tasks[i] { .DropTable { id, .. } => (id, "DROP TABLE"), .Lose { id, .. } => (id, "ALTER TABLE"), .Empty { id, .. } => (id, "TRUNCATE"), _ => continue }
         if c.awaited.contains(id) { fail c.awaiting(s, mut w, v, id, word)? }
     }
 }
@@ -258,6 +259,9 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
         .Drop { kind: .Table, names, if_exists, cascade } => c.plan_drop(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Drop { kind: .Sequence, names, if_exists, cascade } => c.plan_drop_sequences(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .CreateEnum { name, labels } => c.plan_create_enum(s, mut w, mut t, v, ast, name, labels, x)?
+        .AddLabel { name, label, if_not_exists, place } => c.plan_add_label(s, mut w, mut t, v, ast, name, ast.text(label).to_owned(), if_not_exists, place, x)?
+        .RenameLabel { name, from, to } => c.plan_rename_label(s, mut w, mut t, v, ast, name, ast.text(from).to_owned(), ast.text(to).to_owned(), x)?
+        .SetTypeOwner { name, owner } => c.plan_set_type_owner(s, mut w, v, ast, name, owner, x)?
         .Drop { kind: .Type, names, if_exists, cascade } => c.plan_drop_types(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Drop { kind: .Schema, names, if_exists, cascade } => c.plan_drop_schemas(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Truncate { tables, restart_identity, cascade } => {
@@ -342,7 +346,12 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     }
     let who = x.clone()
     if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
-    if schema_id is .Some(id) { c.facts.has_type = c.reader.type_id(s, mut w, v, id, n.name)?.is_some() }
+    if schema_id is .Some(id) {
+        let freed = c.free_type_name(s, mut w, mut t, v, id, n.name, mut [n.name.clone()])?
+        c.facts.has_type = freed.is_none()
+        if freed is .Some(tasks) { c.tasks.append_cloned(tasks) }
+    }
+    if c.stale { return }
     let d = loop {
         c.take_room(s)?
         let got = try define(ast, create, who, schema, n.name, c.most, mut c.facts)
@@ -470,7 +479,7 @@ priv fn Change.plan_drop(mut c: Change, s: store.Store, mut w: store.Worker, mut
         }
     }
     check_rest(ast, names, all.len(), x)?
-    if !c.stale { c.plan_gone(s, mut w, mut t, v, tables, [], [], if tables.len() == 1 { "table $last" } else { "" }, cascade, x)? }
+    if !c.stale { c.plan_gone(s, mut w, mut t, v, tables, [], Cascade.new(Set.new<u32>()), if tables.len() == 1 { "table $last" } else { "" }, cascade, x)? }
 }
 
 /// Fails for the name that `find_all` stopped at, if any.
@@ -494,6 +503,8 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
     let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
     let who = x.clone()
     if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    c.hold_enums(s, mut t, table)?
+    if c.stale { return }
     c.reader.show_enums(s, mut w, v, x, mut table.enums)?
     know_enums(mut who.env, table)
     let d = loop {
@@ -565,7 +576,7 @@ priv fn Change.plan_drop_index(mut c: Change, s: store.Store, mut w: store.Worke
             total += 1
             last = c.shown(s, mut w, v, x, i, schema, table.index_name(i) ?? "")?
         }
-        c.leave_with(s, mut w, v, x, table, .Some(indexes.clone()), Set.new<u32>(), mut leaving, mut also)?
+        c.leave_with(s, mut w, v, x, table, .Some(indexes.clone()), Cascade.new(Set.new<u32>()), mut leaving, mut also)?
         for i in indexes { c.forget_comments(s, mut w, v, i)? }
         c.tasks.push(.DropIndexes { id, schema: schema.clone(), indexes: indexes.clone() })
     }
@@ -674,45 +685,43 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
     }
     if c.stale { return }
 
-    // Postgres takes the schemas from last to first, and what's in each in the order it was made.
-    let listed: Vec<Listed> = []
     let gone: Set<u32> = Set.new<u32>()
     let tables: Vec<(u32, str)> = []
     let sequences: Vec<u32> = []
     let kinds: Vec<u32> = []
     for list in own { for (id, _, kind) in list { if kind is .Table { let _ = gone.insert(id) } } }
-    let has_users = false
-    for back in 0..schemas.len() {
-        let i = schemas.len() - 1 - back
-        let schema = schemas[i].1.clone()
+    for list in own { for (id, _, kind) in list { if kind is .Type { kinds.push(id) } } }
+    let k = Cascade.new(gone)
+    c.find_losses(s, mut w, mut t, v, kinds, cascade, mut k)?
+    if c.stale { return }
+    // Postgres takes what was made last first, and tells of it the other way round.
+    for i in 0..schemas.len() {
+        let (of, schema) = schemas[i].clone()
         let list = own[i].clone()
-        list.sort_by { a, b => a.0.cmp(b.0) }
-        for (id, name, kind) in list {
+        list.sort_by { a, b => b.0.cmp(a.0) }
+        for (id, _, kind) in list {
             match kind {
-                .Table => tables.push((id, schema.clone()))
+                .Table => {
+                    tables.push((id, schema.clone()))
+                    k.add(.Table(id), .Schema(of))
+                }
                 .Sequence => {
                     sequences.push(id)
                     // One that belongs to a table goes with that.
-                    if c.sequence(s, mut w, v, id)?.owner.is_some() { continue }
+                    if c.sequence(s, mut w, v, id)?.owner.is_none() { k.add(.Sequence(id), .Schema(of)) }
                 }
                 .Type => {
-                    kinds.push(id)
-                    listed.push(Listed { what: "type ${c.type_named(s, mut w, v, x, id)?}", on: "schema $schema" })
-                    let had = listed.len()
-                    c.list_users(s, mut w, v, x, id, gone, mut listed)?
-                    has_users = has_users || listed.len() > had
-                    continue
+                    c.follow_type(s, mut w, v, id, mut k)?
+                    k.add(.Type(.Enum(id)), .Schema(of))
                 }
             }
-            // Only this many are shown.
-            let shown = if listed.len() < MOST_LISTED { c.shown(s, mut w, v, x, id, schema, name)? } else { "" }
-            listed.push(Listed { what: "${if kind is .Table { "table" } else { "sequence" }} $shown", on: "schema $schema" })
         }
     }
+    tables.reverse()
+    sequences.reverse()
     let subject = if asked == 1 { "schema ${schemas[0].1}" } else { "" }
-    c.plan_gone(s, mut w, mut t, v, tables, sequences, listed, subject, cascade, x)?
+    c.plan_gone(s, mut w, mut t, v, tables, sequences, k, subject, cascade, x)?
     if c.stale { return }
-    if has_users { fail in_use() }
     for id in kinds { c.drop_type(s, mut w, v, id)? }
     for (id, name) in schemas {
         c.tasks.push(.Cut { key: schema_key(name) })
@@ -970,6 +979,16 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             c.tasks.push(.Put(table.name_row(false)))
             c.tasks.push(.Put(table.own_row(false)))
             for rule in rules { c.tasks.push(.Cut { key: referrer_key(id, rule) }) }
+        }
+        .Lose { id, schema, loss } => {
+            let old = c.load(s, mut w, v, id, schema)? ?? return .None
+            let table = old.clone()
+            table.lose(loss)
+            let taken: u64 = 0
+            table.stamp = c.next_id(s, mut taken)? ?? return .None
+            c.ids.clear()
+            for tree in old.trees() { if !table.has_tree(tree.id) { c.tasks.push(.DropTree { tree }) } }
+            for names in [true, false] { for x in changes(old.rows(), table.rows(), names) { c.tasks.push(x.clone()) } }
         }
         .DropTable { id, schema } => {
             let table = c.load(s, mut w, v, id, schema)? ?? return .None
