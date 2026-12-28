@@ -1,0 +1,341 @@
+/// Foreign keys: what a REFERENCES asks for, checked against the table that it refers to in the order stock Postgres 19
+/// does. That table's definition says who refers to it, so whoever changes its rows knows whom to ask.
+namespace catalog
+
+/// What a foreign key has besides other constraints.
+pub struct Foreign {
+    /// The table it refers to, and there the columns that go with `Rule.columns`.
+    pub table: u32
+    pub columns: Vec<u32>
+    /// The number of the index that shows no two rows there are alike.
+    pub key: u32
+    /// MATCH FULL: either all of its columns are null or none is.
+    pub full: bool = false
+    pub on_update: sql.KeyAction = .NoAction
+    pub on_delete: sql.KeyAction = .NoAction
+    /// The columns that ON DELETE SET sets.
+    pub sets: Vec<u32> = []
+    pub deferrable: bool = false
+    pub deferred: bool = false
+    /// False after NOT VALID: rows from before may refer to nothing.
+    pub valid: bool = true
+}
+
+/// A foreign key elsewhere, or here, that refers to this table.
+pub struct Referrer {
+    /// The constraint's number and its table's.
+    pub rule: u32
+    pub table: u32
+    /// Places in this table, and the index that the constraint relies on.
+    pub columns: Vec<u32>
+    pub key: u32
+}
+
+/// A foreign key as asked for. Its own columns are given by name.
+priv struct AskedForeign { name: str, columns: Vec<str>, key: sql.ForeignKey }
+
+fn Foreign.weight(f: Foreign) -> u64 { std.mem.size_of<Foreign>() + 4 * (f.columns.len() + f.sets.len()) }
+
+/// The same columns can go together if any value of the one could be compared with those of the other without more ado.
+priv fn can_refer(from: types.Type, to: types.Type) -> bool {
+    if from == to { return true }
+    if from.element().is_some() || to.element().is_some() { return false }
+    match (from, to) {
+        (.Int2 | .Int4 | .Int8, .Int2 | .Int4 | .Int8) => true
+        (.Float4 | .Float8, .Float4 | .Float8) => true
+        (.Date | .Timestamp | .Timestamptz, .Date | .Timestamp | .Timestamptz) => true
+        (.Text | .Varchar | .Name, .Text | .Varchar | .Name) => true
+        _ => types.cast_context(from, to) is .Some(.Implicit)
+    }
+}
+
+/// The places of columns in a list, which may not be system columns.
+priv fn Table.places_named(t: Table, names: [str]) -> Vec<u32> fails { expr.Error } {
+    let out: Vec<u32> = []
+    for name in names {
+        let .Some(place) = t.column(name) else {
+            if is_system_column(name) { fail refused("0A000", "system columns cannot be used in foreign keys") }
+            fail refused("42703", "column \"$name\" referenced in foreign key constraint does not exist")
+        }
+        if out.len() == row.MAX_KEY_COLUMNS { fail refused("54011", "cannot have more than ${row.MAX_KEY_COLUMNS} keys in a foreign key") }
+        out.push(place)
+    }
+    out
+}
+
+/// The index that lets no two rows have the same values in just these columns.
+priv fn Table.key_on(t: Table, columns: [u32]) -> u32 fails { expr.Error } {
+    for i in 0..columns.len() { if columns[..i].contains(columns[i]) { fail refused("42830", "foreign key referenced-columns list must not contain duplicates") } }
+    for r in t.rules { if r.kind is .PrimaryKey | .Unique && same_places(r.columns, columns) { return r.index } }
+    for ix in t.indexes {
+        if !ix.is_unique || ix.condition.is_some() { continue }
+        let keys: Vec<u32> = []
+        for k in ix.keys { if k.of is .Column(c) { keys.push(c) } }
+        if keys.len() == ix.keys.len() && same_places(keys, columns) { return ix.id }
+    }
+    fail refused("42830", "there is no unique constraint matching given keys for referenced table \"${t.name}\"")
+}
+
+priv fn same_places(a: [u32], b: [u32]) -> bool { a.len == b.len && a.all { x => b.contains(x) } }
+
+/// Works out a new foreign key of `t`. `to` is the table it refers to, which may be `t` itself, as it will be.
+priv fn Table.new_foreign(t: Table, ast: sql.Ast, asked: AskedForeign, to: Table) -> Rule fails { expr.Error } {
+    let k = asked.key
+    let columns = t.places_named(asked.columns)?
+    let sets = t.places_named(names_in_list(ast, k.sets))?
+    for i in sets { if !columns.contains(i) { fail refused("42P10", "column \"${t.columns[i].name}\" referenced in ON DELETE SET action must be part of foreign key") } }
+    let others: Vec<u32> = []
+    let key: u32 = 0
+    if k.others.len == 0 {
+        for r in to.rules {
+            if !(r.kind is .PrimaryKey) { continue }
+            others = r.columns.clone()
+            key = r.index
+        }
+        if others.is_empty() { fail refused("42704", "there is no primary key for referenced table \"${to.name}\"") }
+    } else {
+        others = to.places_named(names_in_list(ast, k.others))?
+        key = to.key_on(others)?
+    }
+    for i in columns {
+        if t.columns[i].generated.is_none() { continue }
+        if k.on_update is .SetNull | .SetDefault | .Cascade { fail generated_action("UPDATE") }
+        if k.on_delete is .SetNull | .SetDefault { fail generated_action("DELETE") }
+    }
+    if columns.len() != others.len() { fail refused("42830", "number of referencing and referenced columns for foreign key disagree") }
+    for i in 0..columns.len() {
+        let (a, b) = (t.columns[columns[i]].clone(), to.columns[others[i]].clone())
+        if can_refer(a.of, b.of) { continue }
+        fail detailed(refused("42804", "foreign key constraint \"${asked.name}\" cannot be implemented"), "Key columns \"${a.name}\" of the referencing table and \"${b.name}\" of the referenced table are of incompatible types: ${a.of.name()} and ${b.of.name()}.")
+    }
+    let foreign = Foreign { table: to.id, columns: others, key, full: k.full, on_update: k.on_update, on_delete: k.on_delete, sets, deferrable: k.deferrable, deferred: k.deferred }
+    Rule { name: asked.name.clone(), kind: .ForeignKey, columns, foreign: .Some(Box.new(foreign)) }
+}
+
+priv fn generated_action(when: str) -> expr.Error { refused("42601", "invalid ON $when action for foreign key constraint containing generated column") }
+
+priv fn names_in_list(ast: sql.Ast, names: sql.Names) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..names.len { out.push(ast.name(names, i).to_owned()) }
+    out
+}
+
+/// The table that a foreign key of `t` refers to, held alone so that it can be told. If the lock is new, `c.stale` is set
+/// and the answer doesn't count. `t` isn't in the catalog yet if it's new.
+priv fn Change.referred(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, x: Session, table: Table, to: sql.Id<sql.From>, is_new: bool) -> Table fails { store.Stop, expr.Error } {
+    let n = name_of(ast, to, x, false)?
+    if is_new && c.means(s, mut w, v, x, n, table)? { return table.clone() }
+    let (id, schema) = match look_up(mut c.reader, s, mut w, v, x, n)? {
+        .Table { id, schema, .. } => (id, schema.clone())
+        .Index { .. } => fail detailed(refused("42809", "cannot open relation \"${n.name}\""), "This operation is not supported for indexes.")
+        .Sequence { .. } => fail refused("42809", "referenced relation \"${n.name}\" is not a table")
+        .System { schema, .. } => fail system_table(schema, n.name)
+        .NoSchema => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
+        .Nothing => fail refused("42P01", "relation \"${if n.schema is .Some(q) { "$q.${n.name}" } else { n.name.clone() }}\" does not exist")
+    }
+    if id == table.id { return table.clone() }
+    c.lock(s, mut t, id, .Alone)?
+    c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+}
+
+/// Whether the name would mean this new table once it's there.
+priv fn Change.means(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, n: Name, table: Table) -> bool fails { store.Stop, expr.Error } {
+    if n.name != table.name { return false }
+    if n.schema is .Some(schema) { return schema == table.schema }
+    for schema in x.schemas() {
+        if schema == table.schema { return true }
+        if is_system_schema(schema) { if expr.is_system_table(n.name) { return false } } else if schema_id(mut c.reader, s, mut w, v, schema)? is .Some(id) && c.reader.item(s, mut w, v, relation_key(id, n.name))?.is_some() { return false }
+    }
+    false
+}
+
+/// Adds foreign keys to `table`, whose other constraints and indexes have their numbers already. Those that refer to other
+/// tables are noted there too. Numbers from `used` on are free. If `c.stale` is set, nothing counts.
+fn Change.add_foreign_keys(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, x: Session, mut table: Table, asked: [AskedForeign], is_new: bool, from: u64) fails { store.Stop, expr.Error } {
+    let used = from
+    // The others that must be told, each once.
+    let told: Vec<Table> = []
+    for a in asked {
+        let to = c.referred(s, mut w, mut t, v, ast, x, table, a.key.table, is_new)?
+        if c.stale { return }
+        let r = table.new_foreign(ast, a, to)?
+        let .Some(f) = r.foreign else { continue }
+        r.id = c.id(s, used)?
+        used += 1
+        r.place = table.next_rule_place()
+        let referrer = Referrer { rule: r.id, table: table.id, columns: f.view().columns.clone(), key: f.view().key }
+        table.rules.push(r)
+        if to.id == table.id {
+            table.referrers.push(referrer)
+            continue
+        }
+        c.tasks.push(.Put(referrer_row(to.id, referrer)))
+        let known: u64 = 0
+        while known < told.len() && told[known].id != to.id { known += 1 }
+        if known == told.len() { told.push(to) }
+        told[known].referrers.push(referrer)
+    }
+    for to in told {
+        check_size(to)?
+        let new = to.clone()
+        new.stamp = c.id(s, used)?
+        used += 1
+        c.tasks.push(.Put(new.name_row(false)))
+        c.tasks.push(.Put(new.own_row(false)))
+    }
+}
+
+// ---- what goes with a table, an index or a constraint ----
+
+/// Foreign keys that go, by the table that has them, and those that a table no longer hears of, likewise.
+struct Leaving { rules: std.BTreeMap<u32, Vec<u32>>, told: std.BTreeMap<u32, Vec<u32>> }
+
+fn Leaving.new() -> Leaving { Leaving { rules: std.BTreeMap.new<u32, Vec<u32>>(), told: std.BTreeMap.new<u32, Vec<u32>>() } }
+
+priv fn note_rule(mut m: std.BTreeMap<u32, Vec<u32>>, table: u32, rule: u32) {
+    let list = m.get_cloned(table) ?? []
+    if list.contains(rule) { return }
+    list.push(rule)
+    m.insert(table, list)
+}
+
+/// The foreign keys of other tables that can't be there without this one, or without those of its indexes that are given,
+/// and what a message says of each.
+fn Change.leave_with(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, t: Table, indexes: Option<Vec<u32>>, gone: Set<u32>, mut leaving: Leaving, mut also: Vec<Listed>) fails { store.Stop, expr.Error } {
+    for r in t.referrers {
+        if gone.contains(r.table) || indexes is .Some(some) && !some.contains(r.key) { continue }
+        let child = if r.table == t.id { t.clone() } else { c.reader.table_at(s, mut w, v, r.table)? ?? fail damaged("table ${r.table} is missing") }
+        let name = child.rule_name(r.rule)?
+        let on = if indexes is .Some(_) { "index ${c.shown(s, mut w, v, x, r.key, t.schema, t.index_name(r.key) ?? "")?}" } else { "table ${c.shown(s, mut w, v, x, t.id, t.schema, t.name)?}" }
+        also.push(Listed { what: "constraint ${sql.quoted(name)} on table ${c.shown(s, mut w, v, x, child.id, child.schema, child.name)?}", on })
+        note_rule(mut leaving.rules, r.table, r.rule)
+        if indexes is .Some(_) { note_rule(mut leaving.told, t.id, r.rule) }
+    }
+}
+
+/// The tables that the foreign keys of `t` refer to hear that it goes.
+fn Table.take_leave(t: Table, gone: Set<u32>, mut leaving: Leaving) {
+    for r in t.rules { if r.foreign is .Some(f) && !gone.contains(f.view().table) { note_rule(mut leaving.told, f.view().table, r.id) } }
+}
+
+priv fn Table.rule_name(t: Table, id: u32) -> str fails { expr.Error } {
+    for r in t.rules { if r.id == id { return r.name.clone() } }
+    fail damaged("constraint $id of table ${t.id} is missing")
+}
+
+/// Holds the tables that must change, which are all still there afterwards, and plans it. Nothing counts if `c.stale` is set.
+fn Change.plan_leaving(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, leaving: Leaving) fails { store.Stop, expr.Error } {
+    for (id, _) in leaving.rules.entries_cloned() { c.lock(s, mut t, id, .Alone)? }
+    for (id, _) in leaving.told.entries_cloned() { c.lock(s, mut t, id, .Alone)? }
+    if c.stale { return }
+    for (id, rules) in leaving.rules.entries_cloned() { c.tasks.push(.DropRules { id, schema: c.schema_of(s, mut w, v, id)?, rules: rules.clone() }) }
+    for (id, rules) in leaving.told.entries_cloned() { c.tasks.push(.Unrefer { id, schema: c.schema_of(s, mut w, v, id)?, rules: rules.clone() }) }
+}
+
+priv fn Change.schema_of(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, table: u32) -> str fails { store.Stop, expr.Error } {
+    let t = c.reader.item(s, mut w, v, table_key(table))? ?? fail damaged("table $table is missing")
+    c.reader.schema_name(s, mut w, v, t.number(0)?)?
+}
+
+/// Adds the tables that refer to those being emptied, or refuses if they aren't to be emptied too.
+fn Change.follow_referrers(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, mut ids: Set<u32>, cascade: bool) fails { store.Stop, expr.Error } {
+    let i: u64 = 0
+    while i < c.emptied.len() {
+        let id = c.emptied[i]
+        i += 1
+        let table = c.reader.table_at(s, mut w, v, id)? ?? fail damaged("table $id is missing")
+        for r in table.referrers {
+            if ids.contains(r.table) { continue }
+            let child = c.reader.table_at(s, mut w, v, r.table)? ?? fail damaged("table ${r.table} is missing")
+            if !cascade {
+                fail hinted(detailed(refused("0A000", "cannot truncate a table referenced in a foreign key constraint"), "Table \"${child.name}\" references \"${table.name}\"."), "Truncate table \"${child.name}\" at the same time, or use TRUNCATE ... CASCADE.")
+            }
+            c.note("00000", "truncate cascades to table \"${child.name}\"", "")
+            c.lock(s, mut t, child.id, .Alone)?
+            if c.stale { return }
+            let _ = ids.insert(child.id)
+            c.tasks.push(.Empty { id: child.id, schema: child.schema.clone() })
+            c.emptied.push(child.id)
+        }
+    }
+}
+
+// ---- rows ----
+
+fn Table.next_rule_place(t: Table) -> u32 {
+    let next: u32 = 0
+    for r in t.rules { next = std.num.max(next, r.place + 1) }
+    next
+}
+
+fn referrer_row(table: u32, r: Referrer) -> Put { Put { key: referrer_key(table, r.rule), part: .Referrer, values: [number(r.table), text(places_text(r.columns)), number(r.key)], is_new: true } }
+
+fn push_foreign(mut out: Vec<types.Value>, foreign: Option<Box<Foreign>>) {
+    let .Some(boxed) = foreign else {
+        for _ in 0..10 { out.push(.Null) }
+        return
+    }
+    let f = boxed.view()
+    out.push(number(f.table))
+    out.push(text(places_text(f.columns)))
+    out.push(number(f.key))
+    out.push(.Bool(f.full))
+    out.push(.Int2(action_number(f.on_update)))
+    out.push(.Int2(action_number(f.on_delete)))
+    out.push(text(places_text(f.sets)))
+    out.push(.Bool(f.deferrable))
+    out.push(.Bool(f.deferred))
+    out.push(.Bool(f.valid))
+}
+
+priv const ACTIONS: [sql.KeyAction; 5] = [.NoAction, .Restrict, .Cascade, .SetNull, .SetDefault]
+
+priv fn action_number(a: sql.KeyAction) -> i16 { match a { .NoAction => 0, .Restrict => 1, .Cascade => 2, .SetNull => 3, .SetDefault => 4 } }
+
+priv fn action_with(n: i64) -> sql.KeyAction fails { expr.Error } {
+    let all: [sql.KeyAction] = ACTIONS
+    if n < 0 || n.to_u64() >= all.len() { fail damaged("a foreign key does something unknown") }
+    all[n.to_u64()]
+}
+
+/// The places of columns that `table_from` can't look at, because they're another table's.
+priv const ANY_PLACE: u64 = 1 << 16
+
+fn foreign_from(x: Item, at: u64, own: Vec<u32>, columns: u64) -> Option<Box<Foreign>> fails { expr.Error } {
+    if x.values[at] is .Null { return .None }
+    let others = places_in(x.text(at + 1), ANY_PLACE)?
+    let sets = places_in(x.text(at + 6), columns)?
+    if others.len() != own.len() || own.is_empty() { fail damaged("a foreign key with columns that don't go together") }
+    for i in sets { if !own.contains(i) { fail damaged("a foreign key that sets another column") } }
+    .Some(Box.new(Foreign {
+        table: x.number(at)?, columns: others, key: x.number(at + 2)?, full: x.flag(at + 3), on_update: action_with(x.small(at + 4))?, on_delete: action_with(x.small(at + 5))?, sets
+        deferrable: x.flag(at + 7), deferred: x.flag(at + 8), valid: x.flag(at + 9)
+    }))
+}
+
+fn referrer_from(x: Item, columns: u64) -> Referrer fails { expr.Error } {
+    Referrer { rule: referrer_in(x.key) ?? fail damaged("a foreign key without a number"), table: x.number(0)?, columns: places_in(x.text(1), columns)?, key: x.number(2)? }
+}
+
+// ---- text ----
+
+/// The table that a foreign key refers to with its columns, as `pg_get_constraintdef` writes it: `p(a, b)`.
+pub fn Reader.referred_text(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, f: Foreign) -> str fails { store.Stop, expr.Error } {
+    let .Some(to) = r.table_at(s, mut w, v, f.table)? else { fail damaged("a foreign key refers to table ${f.table}, which is missing") }
+    "${r.shown(s, mut w, v, x, to.id, to.schema, to.name)?}(${to.names_of(f.columns)})"
+}
+
+/// `other` is what `referred_text` gives.
+fn Table.foreign_text(t: Table, r: Rule, f: Foreign, other: str) -> str {
+    let out = "FOREIGN KEY (${t.names_of(r.columns)}) REFERENCES $other"
+    if f.full { out.push(" MATCH FULL") }
+    if !(f.on_update is .NoAction) { out.push(" ON UPDATE ${action_text(f.on_update)}") }
+    if !(f.on_delete is .NoAction) { out.push(" ON DELETE ${action_text(f.on_delete)}") }
+    if f.sets.len() > 0 { out.push(" (${t.names_of(f.sets)})") }
+    if f.deferrable { out.push(" DEFERRABLE") }
+    if f.deferred { out.push(" INITIALLY DEFERRED") }
+    if !f.valid { out.push(" NOT VALID") }
+    out
+}
+
+priv fn action_text(a: sql.KeyAction) -> str { match a { .NoAction => "NO ACTION", .Restrict => "RESTRICT", .Cascade => "CASCADE", .SetNull => "SET NULL", .SetDefault => "SET DEFAULT" } }
