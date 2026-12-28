@@ -607,7 +607,7 @@ class Client:
     def __init__(self, psycopg, name):
         self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True, prepare_threshold=None)
         # Only to be told of deadlocks sooner. Marrow sees them at once.
-        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'; set statement_timeout = '1s'")
+        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
         self.pid = self.conn.info.backend_pid
         self.said = []
         self.busy = False
@@ -697,8 +697,10 @@ def ask(scripts):
     out = []
     for script in scripts:
         first = clients[0].conn
+        # Random joins can give any number of rows. Whoever waits for another client isn't slow, though.
+        limit = "30s" if any(s.startswith("@") for s in script) else "1s"
         for c in clients:
-            c.conn.execute("set session characteristics as transaction isolation level read committed, read write")
+            c.conn.execute("set session characteristics as transaction isolation level read committed, read write; set statement_timeout = '%s'" % limit)
         for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
             first.execute('drop schema "%s" cascade' % schema)
         first.execute("create schema public")
@@ -1056,7 +1058,7 @@ def main():
             else:
                 scripts[-1].append(unesc(x))
         answers = ask(scripts)
-        # Random joins can give any number of rows. What takes stock a second is left out.
+        # What takes stock too long is left out.
         slow = {i for i, a in enumerate(answers) if a.startswith("err\t57014\t")}
         write(args[1], [a for i, a in enumerate(answers) if i not in slow])
         at, kept = 0, []
