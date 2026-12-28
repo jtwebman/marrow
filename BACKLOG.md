@@ -6,7 +6,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins and grouping, no subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S4-1f (memory of computed values), S2-8c (small files) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S6-2 (`GROUP BY`) and S4-2c and S4-2d (drivers and ORMs).
+- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S6-3 (subqueries), S6-8 (sequences) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`) and S4-2c and S4-2d (drivers and ORMs).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
@@ -284,10 +284,29 @@ None right now.
 - done when: `psql` can create, fill and query a table, and fuzzed messages never trap.
 
 ### S4-1f Memory of computed values
-- status: doing
+- status: done
 - deps: S4-3a, S3-4d
 - do: count what expressions make against the memory limit before it's made. Today they aren't counted, so one query with 300 columns of `''::char(10485760)`, or of a 10 MB parameter joined with `||`, takes gigabytes and ends the whole server. Kept plans aren't counted either: 128 for each loop (`PLAN_SETS`), each with a text of up to 16 KB, its tree, and a plan that grows with the table's columns. Nor is what `catalog.Reader` holds while a statement runs, such as every table of a schema that's dropped. Also: a row of about 200 MB closes the connection without an error (40 MB is fine).
 - done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
+- note: a program asks for room before it makes anything of 512 bytes or more (`expr.Meter`, `run.Purse`), and too much fails that statement with `53200`. Rows that are handed on take their memory along. A new function needs a line in `calls.room`, a new type `heft`, `weight`, `text_room`, `width`, `longest_key` and `stored_room`, a new step `Step.weight`; whoever holds rows uses a `Purse` or `pay_rest`. Groups count theirs too. Not counted: values under 512 bytes in a row, answers of functions under 4 KB, 32 KB each for parsing and planning.
+
+### S4-1k Smaller errors
+- status: todo
+- deps: S6-3, S6-4, S6-8
+- do: every `?` keeps room on the stack for a whole `expr.Error`, about 150 bytes, and an unoptimised build keeps it for each branch, so deep expressions need far more stack than they should (`Folder.fold` and `Builder.emit` were split for that). Keep the detail, hint, context and what it's about in a list of none or one. Then look at the largest frames again: `objdump`, and the first subtraction from the stack pointer.
+- done when: an `Error` takes 80 bytes or less, the same nested queries need at most half as much stack, and all tests pass.
+
+### S4-1l Memory limits without settings
+- status: todo
+- deps: S4-1f
+- do: on Linux the memory limit holds only with two `MALLOC_` variables set (`docs/server.md`), because glibc keeps freed blocks for each thread; without them it went 65 MB over. Blood has no way to set that from a program: add it in our fork and offer it.
+- done when: the container test passes without them.
+
+### S4-1m `jsonb` that isn't rebuilt for every read
+- status: todo
+- deps: S4-1f
+- do: `Value.from_stored` checks and rebuilds a whole `jsonb` each time a row is read. Check it once, when it's stored, or read from it in place.
+- done when: `d ->> 'k'` on a 100 KB document costs in step with the part it reads.
 
 ### S4-1g Rows whose primary key changes while someone waits for them
 - status: done

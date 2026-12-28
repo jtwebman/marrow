@@ -37,6 +37,20 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 - **The log says that the disk is full** before the first change is refused (with `--reserve 0` when it is), and then at most every 10 minutes. A warning while there's still plenty of time is built in too, but waits for a way to ask how much of the disk is free, which Blood doesn't have yet.
 - **Past the limit** a client gets `53300`, and if memory runs out, `53200`.
 
+### Memory
+
+`--memory` is for everything: pages, sessions, queries and messages. What doesn't fit fails with `53200` for that client only.
+
+- **Set two variables on Linux,** or the process can take more than that:
+
+  ```sh
+  MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072 marrow serve app.db --memory 256
+  ```
+
+  The C library otherwise keeps freed memory for each thread, in our tests up to 65 MB more than `--memory 256`. With them the same load stayed below 200 MB.
+- **A row can be as long as there's memory for it.** It's sent in pieces, and its values are dropped as they go out. A constant takes twice its size, because the plan has it too. With `--memory 256` a row of 10 MB works and one of 40 MB of constants gets `53200`. With 2,048 a row of 200 MB arrives.
+- **A message that's too long** for the memory that's left is skipped and gets `53200`. The connection goes on.
+
 ### Time limits
 
 `transaction_timeout`, `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` and `idle_session_timeout` work as in Postgres, with the same errors: the ones for statements and locks fail the statement, and the others close the connection. What's different:

@@ -36,19 +36,33 @@ fn Current.turn_to(mut c: Current, shape: Shape, key: [u8], needs_key: bool) fai
     }
 }
 
+/// Drops the values that may be big.
+fn Current.let_go(mut c: Current) {
+    c.fetched = []
+    c.changed.clear()
+    c.bytes = []
+}
+
 /// The places of a changed row's old and new version, right after the table's own and its place in RETURNING.
 priv const OLD: u32 = 2
 priv const NEW: u32 = 3
 
-/// Gives a column's value if it takes no reading. Damage counts as something to read, so `fetch` tells about it.
-fn Current.load(c: Current, shape: Shape, r: row.Row, place: expr.Place, mut into: types.Value) -> bool {
+/// Gives a column's value if it takes no reading and isn't big. Damage counts as something to read, so `fetch` tells
+/// about it.
+fn Current.load(c: Current, shape: Shape, r: row.Row, place: expr.Place, mut into: types.Value) -> bool { c.look(shape, r, place, expr.BIG, mut into) }
+
+/// Gives a column's value if that's at hand and may take less than `most` bytes.
+@inline
+priv fn Current.look(c: Current, shape: Shape, r: row.Row, place: expr.Place, most: u64, mut into: types.Value) -> bool {
     let column = place.column
     if place.table == OTHERS {
+        if expr.heft(c.others[column]) >= most { return false }
         into = c.others[column].clone()
         return true
     }
     let shows_changed = if place.table == OLD { false } else { c.shows_changed || place.table == NEW }
     if shows_changed && c.changed[column] is .Some(v) {
+        if expr.heft(v) >= most { return false }
         into = v.clone()
         return true
     }
@@ -56,18 +70,22 @@ fn Current.load(c: Current, shape: Shape, r: row.Row, place: expr.Place, mut int
     match field {
         .Null => into = .Null
         .Here(bytes) => {
+            // Numbers take a little more than their bytes.
+            if bytes.len() + 64 >= most { return false }
             let .Ok(v) = try types.Value.from_stored(shape.table.columns[column].of, bytes) else { return false }
             into = move v
         }
         .InKey(rest) => {
             let .Some(i) = shape.place_in_key(column) else { return false }
             if i >= c.keys.len() { return false }
+            if c.keys[i].weight() + 32 >= most { return false }
             let .Ok(v) = try c.keys[i].clone().with_key_rest(rest) else { return false }
             into = move v
         }
         .Elsewhere(_) => {
             for i in 0..c.fetched.len() {
                 if c.fetched[i].0 != column { continue }
+                if c.fetched[i].1.weight() >= most { return false }
                 into = c.fetched[i].1.clone()
                 return true
             }
@@ -78,14 +96,30 @@ fn Current.load(c: Current, shape: Shape, r: row.Row, place: expr.Place, mut int
     true
 }
 
-/// Gives a column's value wherever it is.
-fn Current.fetch(mut c: Current, s: store.Store, v: store.View, shape: Shape, r: row.Row, place: expr.Place) -> types.Value fails { store.Stop, expr.Error } {
+/// How big the value of a column can be that's at hand, or 0.
+priv fn Current.size(c: Current, r: row.Row, place: expr.Place) -> u64 {
+    let column = place.column
+    if place.table == OTHERS { return expr.heft(c.others[column]) }
+    if place.table != OLD && (c.shows_changed || place.table == NEW) && c.changed[column] is .Some(v) { return expr.heft(v) }
+    for i in 0..c.fetched.len() { if c.fetched[i].0 == column { return expr.heft(c.fetched[i].1) } }
+    if (try r.field(column.to_u64())) is .Ok(.Here(bytes)) { bytes.len() + 64 } else { 0 }
+}
+
+/// Gives a column's value wherever it is. It counts for the current row.
+fn Current.fetch(mut c: Current, s: store.Store, v: store.View, shape: Shape, r: row.Row, place: expr.Place, mut p: Purse) -> types.Value fails { store.Stop, expr.Error } {
     let out: types.Value = .Null
-    if c.load(shape, r, place, mut out) { return out }
+    p.brace(s, c.size(r, place))?
+    if c.look(shape, r, place, std.u64.MAX, mut out) {
+        p.meter.used += expr.heft(out)
+        return out
+    }
     let column = place.column
     let .Ok(.Elsewhere(at)) = try r.field(column.to_u64()) else { fail damaged(shape.table) }
     let reading = store.Outside { len: at.len, page: at.page }.read_from(0)
     if std.mem.take(mut c.reading) is .Some((of, begun)) && of == column { reading = begun } else { c.bytes.clear() }
+    // Twice: its bytes and then the value, or the value and a copy for whoever asks for it again.
+    p.brace(s, 2 * at.len + 128)?
+    c.bytes.reserve(at.len - c.bytes.len())
     loop {
         match try s.read_some_seen(v, mut reading, mut c.bytes) {
             .Ok(true) => ()
@@ -96,16 +130,26 @@ fn Current.fetch(mut c: Current, s: store.Store, v: store.View, shape: Shape, r:
             }
         }
     }
+    p.brace(s, 2 * at.len + 128 + types.stored_room(shape.table.columns[column].of, c.bytes))?
     let value = (try types.Value.from_stored(shape.table.columns[column].of, c.bytes)).ok() ?? fail damaged(shape.table)
+    c.bytes = []
+    p.meter.used += 2 * expr.heft(value)
     c.fetched.push((column, value.clone()))
     value
 }
 
 /// The values of some columns.
-fn Current.values(mut c: Current, s: store.Store, v: store.View, shape: Shape, body: [u8], columns: [u32]) -> Vec<types.Value> fails { store.Stop, expr.Error } {
+fn Current.values(mut c: Current, s: store.Store, v: store.View, shape: Shape, body: [u8], columns: [u32], mut p: Purse) -> Vec<types.Value> fails { store.Stop, expr.Error } {
     let r = (try row.Row.open(shape.layout, body)).ok() ?? fail damaged(shape.table)
     let out: Vec<types.Value> = []
-    for column in columns { out.push(c.fetch(s, v, shape, r, expr.Place { table: 0, column })?) }
+    // If it stops, it begins again.
+    errdefer p.meter.used -= expr.heft_of(out)
+    for column in columns {
+        let place = expr.Place { table: 0, column }
+        let value: types.Value = .Null
+        if !c.load(shape, r, place, mut value) { value = c.fetch(s, v, shape, r, place, mut p)? }
+        out.push(move value)
+    }
     out
 }
 
@@ -121,29 +165,33 @@ fn Current.sources(c: Current, shape: Shape, body: [u8]) -> Vec<row.Source> from
 }
 
 /// Works out a program for the row. If it stops, do it again: it goes on from there.
-fn Current.work_out(mut c: Current, s: store.Store, v: store.View, shape: Shape, body: [u8], p: expr.Program, mut m: expr.Machine, env: types.Env) fails { store.Stop, expr.Error } {
+fn Current.work_out(mut c: Current, s: store.Store, v: store.View, shape: Shape, body: [u8], q: expr.Program, mut m: expr.Machine, x: With, mut p: Purse) fails { store.Stop, expr.Error } {
     let r = (try row.Row.open(shape.layout, body)).ok() ?? fail damaged(shape.table)
     loop {
-        if c.asked is .Some(.Column(place)) {
-            let value = c.fetch(s, v, shape, r, place)?
-            m.give(p, move value)
+        if c.asked is .Some(input) {
+            if input is .Column(place) {
+                let value = c.fetch(s, v, shape, r, place, mut p)?
+                m.give(q, move value)
+            } else if input is .Room(n) { p.lend(s, n)? }
             c.asked = .None
         }
-        c.asked = m.run(p, env) { input, mut into => if input is .Column(place) { c.load(shape, r, place, mut into) } else { false } }?
+        c.asked = m.run(q, x.params, x.env, mut p.meter) { input, mut into => if input is .Column(place) { c.load(shape, r, place, mut into) } else { false } }?
         if c.asked.is_none() { return }
     }
 }
 
 /// Adds the row to a query's aggregates.
-fn Current.count(mut c: Current, s: store.Store, v: store.View, shape: Shape, body: [u8], t: expr.Totals, mut counter: expr.Counter, mut group: Vec<types.Aggregate>, env: types.Env) fails { store.Stop, expr.Error } {
+fn Current.count(mut c: Current, s: store.Store, v: store.View, shape: Shape, body: [u8], t: expr.Totals, mut counter: expr.Counter, mut group: Vec<types.Aggregate>, x: With, mut p: Purse) fails { store.Stop, expr.Error } {
     let r = (try row.Row.open(shape.layout, body)).ok() ?? fail damaged(shape.table)
     loop {
-        if c.asked is .Some(.Column(place)) {
-            let value = c.fetch(s, v, shape, r, place)?
-            counter.give(t, move value)
+        if c.asked is .Some(input) {
+            if input is .Column(place) {
+                let value = c.fetch(s, v, shape, r, place, mut p)?
+                counter.give(t, move value)
+            } else if input is .Room(n) { p.lend(s, n)? }
             c.asked = .None
         }
-        c.asked = counter.add(t, mut group, env) { input, mut into => if input is .Column(place) { c.load(shape, r, place, mut into) } else { false } }?
+        c.asked = counter.add(t, x.params, mut group, x.env, mut p.meter) { input, mut into => if input is .Column(place) { c.load(shape, r, place, mut into) } else { false } }?
         if c.asked.is_none() { return }
     }
 }

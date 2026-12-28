@@ -1,0 +1,374 @@
+/// Big values: whatever the budget, the answer is the same or it's "out of memory", and the count is what's really there.
+namespace expr
+
+priv const BIG_PIECES: [str; 50] = ["s", "$1", "$2", "n", "'x'", "''::char(3000)", "coalesce(b::text, s)", "greatest(s, $1)", "nullif(s, 'a')", "(case when ok then s else $1 end)", "(s like $1 escape $2)::text", "n::text", "(n * n)::text", "s::varchar(700)::char(900)"
+    "repeat(s, 7)", "lpad(s, 3000, $1)", "replace(s, 'a', $2 || 'bcd')", "upper(s)", "concat(s, n, $1)", "concat_ws($1, a, n, s)", "('1e5000'::numeric + a)::text", "(n * 1e9000)::text"
+    "format('%s%5000s%I', s, a, $1)", "translate(s, 'a%', $2)"
+    "array_to_string(string_to_array(s, 'a'), $1)", "array_append(string_to_array(s, '%'), $1)::text", "array_fill(s, array[3])::text", "(string_to_array(s, null))[5]"
+    "(array[s, $1, b::text] || $2)::text", "(s = any(array[$1, s, 'zz']))::text", "(s like any(string_to_array(s, 'a')))::text"
+    "array_replace(string_to_array(s, 'b'), 'a', $1)::text", "array_length(('{' || repeat('1,', 900) || '2}')::int[], 1)::text"
+    "array_sort(string_to_array(s, null))::text", "array[n, n]::text[]::text", "('{b}'::char(4000)[])::text", "(s = any($3))::text", "(s <> all($3))::text"
+    "$3[3]", "(s > any($3))::text", "array_length($3 || s, 1)::text", "(string_to_array($1, 'b') @> array[s])::text"
+    "to_jsonb(s)::text", "(jsonb_build_object('k', s, 'n', n) || jsonb_build_object($1, a))::text", "jsonb_build_array(s, $1, n) ->> 0", "to_jsonb($3)::text", "json_build_object(s, $1) ->> s"
+    "jsonb_pretty(jsonb_build_array(s, n, 1))", "(to_jsonb(s) < to_jsonb($1))::text", "('[' || repeat('1,', 900) || '1]')::jsonb::text"]
+
+/// Texts that make many big values on the way.
+priv fn big_expression(mut t: std.Tape) -> str {
+    let pieces: [str] = BIG_PIECES
+    let out = pieces[t.pick(pieces.len())].clone()
+    for _ in 0..t.pick(6) {
+        let next = pieces[t.pick(pieces.len())]
+        out = match t.pick(6) {
+            0 => "($out || $next)::char(${1 + t.pick(5000)})"
+            1 => "coalesce(nullif($out, $next), $next)"
+            2 => "case when $out < $next then $out else $next || $out end"
+            3 => "least($out, $next, 'zz')"
+            _ => "$out || $next"
+        }
+    }
+    out
+}
+
+priv fn long_text(n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push(if i % 7 == 0 { "%" } else { "ab" }) }
+    out
+}
+
+priv fn long_list_of_texts(n: u64) -> types.Value {
+    let of = types.Type.from_oid(1009) ?? .Text
+    let out = "{"
+    for i in 0..n { out.push(if i == 0 { "a" } else { ",x${i % 90}" }) }
+    out.push("}")
+    types.Value.parse(of, out, types.NO_TYPMOD, test_env()) ?? .Null
+}
+
+priv fn long_number(n: u64) -> types.Value {
+    let out = "1."
+    for _ in 0..n { out.push("7") }
+    types.Value.parse(.Numeric, out, types.NO_TYPMOD, test_env()) ?? .Null
+}
+
+/// Runs it with only as much memory as it asks for each time, up to `most`.
+priv fn run_tightly(p: Program, params: [types.Value], row: [types.Value], most: u64) -> types.Value fails { Error } {
+    let m = Machine.new(p, params)
+    let memory = Meter.new(0)
+    let before = heft_of(m.registers)
+    assert before == 0
+    // Twice, as for two rows.
+    let last: types.Value = .Null
+    for _ in 0..2 {
+        loop {
+            let missing = m.run(p, params, test_env(), mut memory) { input, mut into => {
+                if input is .Column(place) && heft(row[place.column]) == 0 {
+                    into = row[place.column].clone()
+                    true
+                } else { false }
+            } }?
+            // A register that's used again for something small stays counted until the row is over.
+            assert memory.used >= heft_of(m.registers)
+            match missing {
+                .None => break
+                .Some(.Room(n)) => {
+                    assert n > 0
+                    if memory.held + n > most { fail out_of_memory() }
+                    memory.held += n
+                }
+                .Some(.Column(place)) => {
+                    memory.used += heft(row[place.column])
+                    memory.held = std.num.max(memory.held, memory.used)
+                    m.give(p, row[place.column].clone())
+                }
+                .Some(.Aggregate(_) | .Grouped(_)) => assert false
+            }
+        }
+        last = m.value(p)
+        assert memory.used >= heft_of(m.registers) + heft(last)
+        assert memory.used <= memory.held
+        m.shed()
+        assert heft_of(m.registers) == 0
+        memory.used = 0
+    }
+    last
+}
+
+priv fn big_answer(text: str, tight: Option<u64>) -> str fails { Error } {
+    let params: Vec<types.Value> = [.Text(long_text(900)), .Text("a"), long_list_of_texts(600)]
+    let row = test_row()
+    row[5] = .Text(long_text(2000))
+    row[8] = long_number(3000)
+    let r = ready(text, .Target, Params.of([.Some(.Text), .Some(.Text), long_list_of_texts(1).type_of()]))?
+    let p = r.tree.compile(r.bound, .Value)?
+    let v: types.Value = if tight is .Some(most) { run_tightly(p, params, row, most)? } else {
+        let m = Machine.new(p, params)
+        let memory = Meter.endless()
+        let _ = m.run(p, params, test_env(), mut memory) { input, mut into => loaded(row, input, mut into) }?
+        m.value(p)
+    }
+    if v.is_null() { "null" } else { v.to_text(test_env()) }
+}
+
+priv fn big_said(text: str, tight: Option<u64>) -> str { big_answer(text, tight) catch { Error { code, message, .. } => "$code $message" } }
+
+test "a tight budget gives the same answers" { same_when_tight(3) }
+
+test "a tight budget gives the same answers, with other expressions" { same_when_tight(4) }
+
+priv fn same_when_tight(seed: u64) needs { std.test.Asserts } {
+    verify.property(seed: seed, trials: 1_500) { mut t =>
+        let text = big_expression(mut t)
+        let want = big_said(text, .None)
+        std.test.assert_eq(text, big_said(text, .Some(std.u64.MAX)), want)
+        let most = t.pick(60_000)
+        let got = big_said(text, .Some(most))
+        assert got == want || got == "53200 out of memory"
+        true
+    }
+}
+
+test "what's too big is refused before it's made" {
+    let text = "s"
+    for _ in 0..300 { text.push(" || s") }
+    assert big_said("(b = 1 or $text = '')::text", .Some(1 << 20)) == "53200 out of memory"
+    assert big_said("(s || s)::char(10485760)::text", .Some(10 << 20)) == "53200 out of memory"
+    let much: [str] = [
+        "repeat(s, 100000)", "lpad(s, 100000000)", "rpad($1, 100000000, s)", "replace(repeat(s, 300), 'a', $1)", "concat_ws(repeat(s, 300), ${many_of("a", 90)})"
+        "format('%100000000s', a)", "concat(${many_of("a::text::numeric * 1e130000", 60)})", "${many_of("(n * 1e130000)::text", 60, " || ")}", "quote_literal(repeat(s, 300))"
+        "('1e131000'::numeric + a)::text::char(10000000)", "repeat('x', a + 100000000)"
+        "array_fill(s, array[10000, 100])::text", "array_fill(a, array[100000000])::text", "array_replace(string_to_array(s, null), 'a', repeat(s, 20))::text"
+        "('[' || repeat('1e131071,', 100) || a || ']')::jsonb::text", "jsonb_pretty(('[' || repeat('1e131071,', 100) || a || ']')::jsonb)", "('[' || repeat('1e131071,', 100) || a || ']')::jsonb::json::text"
+        "('[' || repeat('0,', 100000) || a || ']')::jsonb is null"
+        "to_jsonb(repeat(s, 100))::text", "jsonb_build_array(${many_of("repeat(s, 20)", 20)})::text", "jsonb_build_object('k', repeat(s, 100)) || '{}'::jsonb is null"
+        "array_to_string(string_to_array(s, null), repeat(s, 20))", "(string_to_array(s, null)::char(100000)[])::text", "('{a,b}'::text || s)::char(10485760)::text"
+    ]
+    // Less than this is made on the way there.
+    let tight: [(str, u64)] = [("(s || s)::char(10485760)::text", 200_000), ("repeat(s, 60) || repeat(s, 60)", 700_000), ("array[repeat(s, 60)] || array[repeat(s, 60)]", 450_000), ("repeat(s, 60)::text[]::text", 450_000), ("concat(${many_of("greatest('1e131000'::numeric, a)::text", 4)})", 1_000_000)]
+    let all: Vec<(str, u64)> = []
+    for (x, most) in tight { all.push((x.clone(), most)) }
+    for x in much { all.push((x.clone(), 4_000_000)) }
+    for (x, most) in all {
+        let before = std.perf.heap_bytes()
+        std.test.assert_eq(x, big_said(x, .Some(500_000)), "53200 out of memory")
+        let made = std.perf.heap_bytes() - before
+        std.test.assert_eq("$x made $made bytes", made < most, true)
+    }
+}
+
+/// What it asked for at most, and what it made in all.
+priv fn asked_and_made(text: str) -> (u64, u64, u64) fails { Error } {
+    let params: Vec<types.Value> = [.Text(long_text(30_000)), long_list_of_texts(20_000)]
+    let r = ready(text, .Target, Params.of([.Some(.Text), params[1].type_of()]))?
+    let p = r.tree.compile(r.bound, .Value)?
+    let m = Machine.new(p, params)
+    let memory = Meter.new(0)
+    let small = std.perf.heap_allocs() * 64
+    let before = std.perf.heap_bytes()
+    loop {
+        let missing = m.run(p, params, test_env(), mut memory) { _, _ => false }?
+        match missing {
+            .Some(.Room(n)) => memory.held += n
+            _ => break
+        }
+    }
+    let made = std.perf.heap_bytes() - before
+    (memory.held + memory.kept, made, made.saturating_sub(std.perf.heap_allocs() * 64 - small))
+}
+
+test "arrays ask for as much as they take" {
+    let all: [str] = [
+        "string_to_array($1, null)", "string_to_array($1, 'a')", "string_to_array($1, null)::char(30)[]", "array_fill(1, array[length($1)])", "array_fill($1, array[20])"
+        "array_replace($2, 'x1', $1)", "array_append($2, 'x')", "array_remove($2, 'x1')", "array_positions($2, 'x1')", "array_reverse($2)", "array_sort($2)", "$2 || $2"
+        "$2 @> $2", "$2::text", "array_to_string($2, ', ')", "('{' || repeat('1,', length($1)) || '2}')::int8[]", "('{' || repeat('t,', length($1)) || 't}')::bool[]"
+        "$1::bytea", "$1::bytea || $1::bytea", "($1::bytea)::text", "encode($1::bytea, 'hex')", "encode($1::bytea, 'escape')", "encode($1::bytea, 'base64')", "decode(repeat('ab', length($1)), 'hex')"
+        "decode(repeat('ab12', length($1)), 'base64')", "decode($1, 'escape')", "convert_to($1, 'latin1')", "convert_from(decode(repeat('e1', length($1)), 'hex'), 'latin1')", "convert(decode(repeat('e1', length($1)), 'hex'), 'latin1', 'utf8')"
+        "reverse($1::bytea)", "btrim($1::bytea, 'x'::bytea)", "substring($1::bytea, 3)", "overlay($1::bytea placing $1::bytea from 9000)", "textsend($1)", "sha256($1::bytea)", "array_fill(decode('abc0', 'hex'), array[length($1)])::text"
+        "('[' || repeat('1,', length($1)) || '1]')::jsonb", "('[' || repeat('1,', length($1)) || '1]')::json", "to_jsonb($1)", "to_jsonb($2)", "jsonb_build_object('k', $1)::text"
+        "json_build_array($1, $1)", "(('[' || repeat('1,', length($1)) || '1]')::jsonb || '[1]'::jsonb)::text", "(('[' || repeat('[0],', length($1)) || '1]')::jsonb) ->> 9", "jsonb_pretty(to_jsonb($2))"
+        "('[' || repeat('{\"b\":0,\"a\":0},', length($1)) || '1]')::jsonb", "to_jsonb($2) - 'x1'", "to_jsonb($2) @> to_jsonb($2)", "to_jsonb($2) < to_jsonb($2)", "array_to_json($2)"
+        "int2vectorsend((repeat('1 ', length($1)))::int2vector)", "array_fill('1 day'::interval, array[length($1)])::text"
+        "array_fill(1, array[length($1)])::text[]", "array_fill(1, array[length($1)])::numeric[]", "'x50' = any($2)", "($2)[2:9000]", "'x' < any(string_to_array($1, 'b'))"
+    ]
+    for text in all {
+        // Lists that grow are made anew each time, which comes to as much again. What's small isn't counted.
+        let (asked, made, big) = asked_and_made(text)?
+        std.test.assert_eq("$text asked for $asked bytes and made $made", big <= 2 * asked + 20_000 && asked <= 20 * made, true)
+    }
+}
+
+priv fn many_of(x: str, n: u64, between: str = ", ") -> str {
+    let out = x.clone()
+    for _ in 1..n { out.push("$between$x") }
+    out
+}
+
+/// How constants fare when a statement's planning may take `most` bytes.
+priv fn folded(text: str, most: u64) -> str {
+    let env = test_env()
+    env.most = most
+    let ast = parsed(text) catch { Error { code, .. } => { return code } }
+    let scope = test_scope()
+    try {
+        let b = Binder.new(ast, scope, Params.none(), env)
+        let x = b.settle(b.value(first_target(ast), .Target)?)?
+        let tree = b.finish()?
+        let p = tree.compile(x, .Value)?
+        assert tree.spent <= most && tree.spent >= p.heft()
+        "${p.heft()}"
+    } catch { Error { code, message, .. } => "$code $message" }
+}
+
+test "constants are counted while planning" {
+    assert folded("''::char(1000)", 100_000) == "1000"
+    assert folded("''::char(1000)", 900) == "53200 out of memory"
+    assert folded("''::char(10485760) || ''::char(10485760)", 1 << 20) == "53200 out of memory"
+    assert folded("length", 10) == "42703 column \"length\" does not exist"
+    assert folded("'${long_text(1000)}'", 1000) == "53200 out of memory"
+    assert folded("'${long_text(1000)}'", 20_000) == "1857"
+    assert folded("a in (1, ${long_number(3000).to_text(test_env())}, 2)", 2000) == "53200 out of memory"
+    assert folded("s in ('a', ''::char(3000)::text || '${long_text(1000)}')", 1000) == "53200 out of memory"
+    assert folded("greatest(''::char(1000), ''::char(2000))", 2500) == "53200 out of memory"
+    assert folded("a + 1", 1000) == "0"
+    let before = std.perf.heap_bytes()
+    for x in ["repeat('x', 100000000)", "s like repeat('x', 100000000)", "lpad('x', 1000000000)", "a in (length(repeat('x', 100000000)), 2)", "'1e131000'::numeric::text", "'1e131000'::numeric + 1"
+        "array_fill(1, array[100000000])", "1 = any(('{' || repeat('1,', 3000) || '2}')::int[])", "'{a,b,c}'::char(10485760)[]", "'[1e131071]'::jsonb::text", "'[${std.text.repeat("1,", 3000)}2]'::jsonb is null", "jsonb_build_array(repeat('x', 30000), 1)", "1 = any('{${std.text.repeat("1,", 3000)}2}')"] {
+        std.test.assert_eq(x, folded(x, 40_000), "53200 out of memory")
+    }
+    assert std.perf.heap_bytes() - before < 2_000_000
+    assert folded("'1e131000'::numeric::text", 300_000) == "131001"
+    assert folded("a = any('{${std.text.repeat("1,", 3000)}2}')", 2_000_000) == "0"
+    // Each of them becomes a constant of its own.
+    assert folded("a = any('{${std.text.repeat("1,", 3000)}2}')", 300_000) == "53200 out of memory"
+    assert folded("repeat('x', 3000)", 10_000) == "3000" && folded("length(repeat('x', 3000))", 10_000) == "0"
+}
+
+test "a big constant or parameter isn't copied for every program" {
+    let params: Vec<types.Value> = [.Text(long_text(5000)), .Text("a")]
+    let r = ready("s = $1 || $2 or s like $1 or s in ($2, $1) or 'q' = coalesce($1, s)", .Target, Params.of([.Some(.Text), .Some(.Text)]))?
+    let p = r.tree.compile(r.bound, .Value)?
+    let m = Machine.new(p, params)
+    assert heft_of(m.registers) == 0
+    let c = ready("$1", .Target, Params.of([.Some(.Text)]))?
+    let q = c.tree.compile(c.bound, .Value)?
+    let n = Machine.new(q, params)
+    let memory = Meter.new(9000)
+    assert n.run(q, params, test_env(), mut memory) { _, _ => false }? is .Some(.Room(n)) && n > 0
+    memory.held = 20_000
+    assert n.run(q, params, test_env(), mut memory) { _, _ => false }?.is_none()
+    assert n.value(q) == params[0] && memory.used == heft(params[0]) && heft_of(n.registers) == 0
+}
+
+test "an array that's kept in order is counted for as long as it's there" {
+    let params = [long_list_of_texts(600)]
+    let r = ready("s = any($1)", .Target, Params.of([params[0].type_of()]))?
+    let p = r.tree.compile(r.bound, .Value)?
+    let m = Machine.new(p, params)
+    let memory = Meter.new(0)
+    for turn in 0..3 {
+        loop {
+            let missing = m.run(p, params, test_env(), mut memory) { input, mut into => loaded(test_row(), input, mut into) }?
+            let .Some(.Room(n)) = missing else { break }
+            assert turn == 0
+            memory.held += n
+        }
+        assert memory.kept >= 600 * std.mem.size_of<types.Value>() && memory.used == 0
+        m.shed()
+    }
+}
+
+test "groups count what they keep" {
+    let (scope, env) = (test_scope(), test_env())
+    let ast = parsed("max(s) || min(s || s) || sum(n)::text || count(s)::text || max(a)::text")?
+    let b = Binder.new(ast, scope, Params.none(), env)
+    let x = b.value(first_target(ast), .Target)?
+    let tree = b.finish()?
+    let totals = tree.totals([tree.compile(x, .Value)?])?
+    let group = totals.group()?
+    let counter = Counter.new(totals, [])
+    let memory = Meter.new(0)
+    let row = test_row()
+    for i in 0..40 {
+        row[5] = .Text(long_text(std.hash.mix64(i) % 3000))
+        row[8] = long_number(std.hash.mix64(i + 99) % 6000)
+        loop {
+            let missing = counter.add(totals, [], mut group, env, mut memory) { input, mut into => {
+                if input is .Column(place) && heft(row[place.column]) == 0 { loaded(row, input, mut into) } else { false }
+            } }?
+            match missing {
+                .None => break
+                .Some(.Room(n)) => memory.held += n
+                .Some(input) => {
+                    let v: types.Value = .Null
+                    let _ = loaded(row, input, mut v)
+                    memory.used += heft(v)
+                    counter.give(totals, move v)
+                }
+            }
+        }
+        counter.shed()
+        // The rest was the row's own.
+        assert memory.used >= group_heft(group)
+        memory.used = group_heft(group)
+        assert group_heft(group) < 40_000 || i < 0
+    }
+    assert group_heft(group) > 0
+}
+
+test "comparing long numbers in an order that reads them asks for memory, and keeps none" {
+    let params: Vec<types.Value> = [.Text(std.text.repeat("7", 20_000)), .Text("${std.text.repeat("7", 20_000)}1")]
+    let list = types.Value.parse(types.Type.from_oid(1009) ?? .Text, "{${params[1].to_text(test_env())},${std.text.repeat("7", 12_000)},3,4,5,6,7,8,9}", types.NO_TYPMOD, test_env()) ?? .Null
+    params.push(list)
+    for (locale, exact, reads) in [("und-u-kn", true, true), ("und-u-kn", false, true), ("und", true, false), ("", true, false)] {
+        for text in ["$1 < $2", "greatest($1, $2)", "$1 < any($3)", "array_sort($3)", "$1 in ($2, $1)", "$1 in ('7', '8')", "$1 between $2 and $1"] {
+            let ast = parsed(text)?
+            let env = types.Env { collation: types.Collation { exact, ..types.default_collation(locale) }, ..test_env() }
+            let types_of: Vec<Option<types.Type>> = [.Some(.Text), .Some(.Text), params[2].type_of()]
+            let b = Binder.new(ast, Scope {}, Params.of(types_of), env)
+            let x = b.settle(b.value(first_target(ast), .Target)?)?
+            let t = b.finish()?
+            let p = t.compile(x, .Value)?
+            let m = Machine.new(p, params)
+            let memory = Meter.new(0)
+            let asked: u64 = 0
+            let before = std.perf.heap_bytes()
+            loop {
+                let .Some(.Room(n)) = m.run(p, params, env, mut memory) { _, _ => false }? else { break }
+                memory.held += n
+                asked += n
+            }
+            let made = std.perf.heap_bytes() - before
+            // A list that has to be worked out is there until the row is over.
+            let listed = if text.contains("in ($") { heft_of(params[..2]) } else { 0 }
+            std.test.assert_eq("$text by '$locale', $exact, asked for $asked and made $made", (asked >= 200_000) == (reads && !(exact && text.contains(" in "))) && memory.used <= heft(m.value(p)) + listed, true)
+        }
+    }
+}
+
+test "comparing nested documents asks for all that it takes, and keeps none" {
+    let env = test_env()
+    let params: Vec<types.Value> = []
+    for inside in ["1", "2"] { params.push(types.Value.parse(.Jsonb, "${"[".repeat(5000)}$inside${"]".repeat(5000)}", types.NO_TYPMOD, env)?) }
+    // Finding out how deep they are takes some too, which is freed before anything else is made.
+    let start = std.perf.heap_bytes()
+    assert types.json_comparing_room(params[0], params[1]) > 1_000_000
+    let looked = std.perf.heap_bytes() - start
+    for text in ["$1 < $2", "$1 = $2"] {
+        let ast = parsed(text)?
+        let types_of: Vec<Option<types.Type>> = [.Some(.Jsonb), .Some(.Jsonb)]
+        let b = Binder.new(ast, Scope {}, Params.of(types_of), env)
+        let x = b.settle(b.value(first_target(ast), .Target)?)?
+        let t = b.finish()?
+        let p = t.compile(x, .Value)?
+        let m = Machine.new(p, params)
+        let memory = Meter.new(0)
+        let (asked, looks): (u64, u64) = (0, 1)
+        let before = std.perf.heap_bytes()
+        loop {
+            let .Some(.Room(n)) = m.run(p, params, env, mut memory) { _, _ => false }? else { break }
+            memory.held += n
+            asked += n
+            looks += 1
+        }
+        let made = (std.perf.heap_bytes() - before).saturating_sub(looks * looked)
+        std.test.assert_eq("$text asked for $asked and made $made", asked >= made && made > 100_000 && memory.used == 0, true)
+    }
+}
