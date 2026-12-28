@@ -1,0 +1,143 @@
+"""Scripts about FOR UPDATE and the like, for scripts/sql_diff.py. Three sessions lock rows, wait for each other, change them and give up."""
+
+JOBS = ["create table jobs (id int primary key, done bool not null default false, who text)", "insert into jobs (id) select i from generate_series(1, 6) i"]
+PAIR = ["create table a (id int primary key, b int, n int)", "create table b (id int primary key, t text)", "insert into b values (1, 'one'), (2, 'two'), (3, 'three')", "insert into a values (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, null, 40)"]
+LOOSE = ["create table l (x int, y text)", "insert into l values (1, 'a'), (2, 'b'), (2, 'b')"]
+
+CHOSEN = [
+    # what it is without anyone else
+    JOBS + PAIR + LOOSE + ["select * from jobs where id < 3 order by id for update", "select id from jobs order by id limit 2 for update", "select id from jobs order by id desc offset 1 limit 2 for no key update", "select id from jobs limit 0 for share", "select count(*) from (select id from jobs for update) x",
+     "select a.id, b.t from a join b on a.b = b.id order by a.id for update", "select a.id, b.t from a left join b on a.b = b.id order by a.id for update of a", "select a.id, t from a, b where a.b = b.id order by 1 for update of b, a", "select * from l order by x for update", "select x + 1 as z, y || 'x' from l where x > 1 order by y, x for share",
+     "select 1 for update", "select * from generate_series(1, 2) for update", "select id from a, generate_series(1, 2) g order by id, g for update", "select id, v from a, (values (1), (2)) v (v) order by 1, 2 for update", "with w as (select 1 as x) select id, x from a, w order by id for update", "select id from jobs where id in (select b from a) order by id for update",
+     "select id, (select t from b where b.id = a.b) from a order by id for update", "select nextval from (select 1 as nextval) x for update", "select a.* from a order by n + 1 desc for update", "select from jobs for update", "select a.id from a order by 1 for update"],
+    # what it can't be with
+    JOBS + PAIR + ["select distinct done from jobs for update", "select done from jobs group by done for update", "select max(id) from jobs for share", "select 1 from jobs having true for update", "select generate_series(1, 2) from jobs for update", "select id from jobs union select 1 for update", "(select id from jobs for update) union select 1", "values (1) for update",
+     "select * from jobs for update of nothing", "select * from jobs for update of public.jobs", "select * from jobs j for update of jobs", "select * from (a join b on a.b = b.id) x for update of x", "select * from generate_series(1, 2) g for update of g", "with w as (select 1) select * from w for update of w", "select * from a left join b on a.b = b.id for update",
+     "select * from a left join b on a.b = b.id for update of b", "select * from a right join b on a.b = b.id for share of a", "select * from a full join b on a.b = b.id for update of a", "select a.id from a left join b on a.b = b.id where b.t > 'a' order by 1 for update", "select a.id from a full join b on a.b = b.id where b.t > 'a' and a.n > 0 order by 1 for update",
+     "select a.id from a full join b on a.b = b.id where a.n > 0 order by 1 for update of a", "select a.id from a full join b on a.b = b.id where a.n > 0 order by 1 for update of b", "begin read only", "select * from jobs for update", "rollback", "begin read only", "select 1 for update", "select * from (select * from jobs for share) x", "rollback", "select * from jobs for update nowait skip locked", "select * from jobs for update for share for update of jobs nowait"],
+    # jobs are handed out one by one
+    JOBS + ["begin", "@2 begin", "@3 begin"] + ["@%d select id from jobs where not done order by id limit 1 for update skip locked" % i for i in (1, 2, 3)] + ["update jobs set done = true, who = 'one' where id = 1", "commit", "@2 rollback", "select id from jobs where not done order by id limit 2 for update skip locked", "@3 commit", "select id from jobs where not done order by id for update skip locked", "select * from jobs order by id"],
+    JOBS + ["begin", "select id from jobs where not done order by id limit 2 for update skip locked", "@2 select id from jobs where not done order by id limit 2 for update skip locked", "@2 select id from jobs order by id offset 1 limit 2 for update skip locked", "@2 select id from jobs order by id desc limit 5 for update skip locked", "@2 select id from jobs where id = 1 for update nowait", "@2 select id from jobs where id = 3 for update nowait", "@2 select id from jobs order by id for share nowait", "commit", "@2 select id from jobs where id = 1 for update nowait"],
+    # a job that's done while someone waits for it isn't one any more, and the next one isn't looked for
+    JOBS + ["begin", "select id from jobs where not done order by id limit 1 for update", "@2 begin", "@2 select id from jobs where not done order by id limit 1 for update", "update jobs set done = true where id = 1", "commit", "@2 rollback"],
+    JOBS + ["begin", "update jobs set who = 'x' where id = 1", "@2 begin", "@2 select id, who from jobs where not done order by id limit 1 for update", "commit", "@2 update jobs set who = who || 'y' where id = 1", "@2 commit", "select * from jobs where id = 1"],
+    JOBS + ["begin", "delete from jobs where id = 1", "@2 select id, who from jobs order by id limit 2 for update", "commit", "select count(*) from jobs"],
+    # the row moves to another key, comes back, or someone else takes its place
+    JOBS + ["begin", "update jobs set id = 100 where id = 1", "@2 select id, who from jobs where who is null order by id for update", "commit"],
+    JOBS + ["begin", "update jobs set id = 100 where id = 1", "@2 select id, who from jobs where id = 1 for update", "commit"],
+    JOBS + ["begin", "update jobs set id = 100 where id = 1", "insert into jobs values (1, false, 'other')", "@2 select id, who from jobs where id < 3 order by id for update", "@3 select id from jobs where id < 3 order by id for update skip locked", "commit"],
+    # the order stays as it was, and what comes out is new
+    JOBS + ["begin", "update jobs set who = 'z' where id = 2", "@2 select id, who, id * 2 as d from jobs order by who nulls first, id for update", "commit"],
+    # a change that's undone was none
+    JOBS + ["begin", "update jobs set done = true where id = 1", "@2 select * from jobs where id = 1 and not done for update", "rollback"],
+    # which go together
+    JOBS + ["begin", "@2 begin", "@3 begin", "select id from jobs where id = 1 for share", "@2 select id from jobs where id = 1 for share", "@3 update jobs set who = 'x' where id = 1", "commit", "@2 commit", "@3 commit", "select who from jobs where id = 1"],
+    JOBS + ["begin", "@2 begin", "select id from jobs where id = 1 for no key update", "@2 select id from jobs where id = 1 for share nowait", "@2 rollback", "@2 select id from jobs where id = 1 for no key update skip locked", "@2 delete from jobs where id = 1", "commit", "select count(*) from jobs"],
+    # both share, and both want more
+    JOBS + ["begin", "@2 begin", "select id from jobs where id = 1 for share", "@2 select id from jobs where id = 1 for share", "update jobs set who = 'a' where id = 1", "@2 update jobs set who = 'b' where id = 1", "rollback", "@2 rollback", "select who from jobs where id = 1"],
+    JOBS + ["begin", "@2 begin", "@3 begin", "select id from jobs where id = 1 for share", "@2 select id from jobs where id = 1 for share", "@3 select id from jobs where id = 2 for update", "@3 select id from jobs where id = 1 for update", "@2 select id from jobs where id = 2 for update", "commit", "@2 rollback", "@3 rollback"],
+    JOBS + ["begin", "@2 begin", "select id from jobs where id = 1 for update", "@2 select id from jobs where id = 2 for update", "select id from jobs where id = 2 for update", "@2 select id from jobs where id = 1 for update", "@2 rollback", "rollback"],
+    # savepoints
+    JOBS + ["begin", "savepoint s", "select id from jobs where id = 1 for update", "@2 select id from jobs where id = 1 for update", "rollback to s", "savepoint t", "select id from jobs where id = 2 for update", "@2 select id from jobs where id = 2 for update skip locked", "select id from jobs where id = 2 for update of nobody", "@2 select id from jobs where id = 2 for update skip locked", "rollback to s", "@2 select id from jobs where id = 2 for update skip locked", "commit"],
+    JOBS + ["begin", "select id from jobs where id = 1 for share", "savepoint s", "select id from jobs where id = 1 for update", "@2 select id from jobs where id = 1 for share skip locked", "rollback to s", "@2 select id from jobs where id = 1 for share skip locked", "@2 select id from jobs where id = 1 for update skip locked", "commit"],
+    # one snapshot for the whole transaction
+    JOBS + ["begin isolation level repeatable read", "select count(*) from jobs", "@2 begin", "@2 select id from jobs where id = 1 for update", "select id from jobs where id = 1 for update", "@2 commit", "update jobs set who = 'a' where id = 1", "commit"],
+    JOBS + ["begin isolation level repeatable read", "select count(*) from jobs", "@2 update jobs set who = 'b' where id = 1", "select id from jobs where id = 2 for update", "select id from jobs where id = 1 for update", "rollback", "begin isolation level repeatable read", "select count(*) from jobs", "@2 delete from jobs where id = 1", "select id from jobs where id = 1 for share", "rollback"],
+    JOBS + ["begin isolation level repeatable read", "select count(*) from jobs", "@2 begin", "@2 insert into jobs values (1) on conflict (id) do update set who = 'x' where false", "select id from jobs where id = 1 for update skip locked", "insert into jobs values (1) on conflict do nothing", "@2 commit", "update jobs set who = 'mine' where id = 1", "commit", "select who from jobs where id = 1"],
+    # joins: only what's named, and the conditions once more
+    PAIR + ["begin", "select a.id, b.t from a join b on a.b = b.id where a.id = 1 for update of a", "@2 select id from b order by id for update nowait", "@2 select id from a order by id for update skip locked", "commit"],
+    PAIR + ["begin", "update a set b = 2 where id = 1", "@2 select a.id, b.id, b.t, n from a join b on a.b = b.id order by a.id for update of a", "commit", "begin", "update a set b = 3 where id = 1", "@2 select a.id, b.id, b.t, n from a left join b on a.b = b.id order by a.id for update of a", "commit"],
+    PAIR + ["begin", "update b set t = 'new' where id = 1", "@2 select a.id, b.t, b.t || a.n from a join b on a.b = b.id order by a.id for update", "commit", "begin", "update b set t = 'zzz' where id = 1", "@2 select a.id, b.t from a join b on a.b = b.id and b.t < 'p' order by a.id for update", "commit"],
+    PAIR + ["begin", "update a set b = 3 where id = 1", "@2 select a.id, b.id, c.id from a left join (b join b c on b.id = c.id) on a.b = b.id where n < 30 order by a.id for update of a", "commit", "begin", "update a set n = 99 where id = 2", "@2 select a.id, b.id from b right join a on a.b = b.id where n < 30 order by a.id for update of a", "commit"],
+    PAIR + ["begin", "update a set n = 0 where id = 2", "@2 select a.id, n, b.id from a full join b on a.b = b.id and n > 5 where a.id < 3 order by a.id for update of a", "commit"],
+    # each clause for its own table
+    PAIR + ["begin", "select a.id, b.id from a join b on a.b = b.id where a.id = 1 for update of a for share of b", "@2 select id from b where id = 1 for share nowait", "@2 select id from b where id = 1 for update nowait", "@2 select a.id, b.id from a join b on a.b = b.id order by a.id for update of a skip locked for share of b nowait", "@2 select a.id, b.id from a join b on a.b = b.id order by a.id for update of b nowait for update of a skip locked", "commit"],
+    # in queries in queries, and in WITH
+    JOBS + ["begin", "with w as (select id from jobs where not done order by id limit 2 for update skip locked) select * from w", "@2 with w as (select id from jobs where not done order by id limit 2 for update skip locked) select * from w order by id desc limit 1", "@2 select * from (select id from jobs order by id for update skip locked) x limit 1", "@2 select (select id from jobs order by id limit 1 for update skip locked)",
+     "@2 select id from jobs where id = (select id from jobs order by id limit 1 for update skip locked)", "@2 select array(select id from jobs order by id for update skip locked)", "@2 select exists (select 1 from jobs where id = 1 for update skip locked), exists (select 1 from jobs where id = 3 for update skip locked)", "@2 select i, (select id from jobs where id = i for update skip locked) from generate_series(1, 3) i",
+     "@2 with w as (select id from jobs where id = 1 for update nowait) select 1", "@2 with w as (select id from jobs where id = 1 for update nowait) select * from w", "commit"],
+    JOBS + ["create table took (id int)", "begin", "insert into took select id from jobs where not done order by id limit 2 for update skip locked", "@2 insert into took select id from jobs where not done order by id limit 2 for update skip locked returning id", "@2 with w as (select id from jobs order by id desc limit 1 for update) insert into took select id from w", "commit", "select * from took order by id"],
+    # nobody drops or changes a table with locked rows in it
+    JOBS + ["begin", "select id from jobs where id = 1 for update", "@2 alter table jobs add z int", "select id from jobs where id = 2 for share", "commit", "select * from jobs order by id limit 1 for update"],
+    JOBS + ["begin", "select id from jobs where id = 1 for update", "@2 truncate jobs", "commit", "select count(*) from jobs"],
+    # rows that refer to one that's locked
+    ["create table p (id int primary key, x int)", "create table c (id int primary key, p int references p on delete cascade)", "insert into p values (1, 1), (2, 2)", "begin", "select id from p where id = 1 for update", "@2 insert into c values (1, 2)", "@2 insert into c values (2, 1)", "commit", "begin", "select id from p where id = 1 for no key update", "@2 insert into c values (3, 1)", "commit",
+     "begin", "@2 begin", "@2 insert into c values (4, 1)", "select id from p where id = 1 for no key update nowait", "select id from p where id = 1 for update nowait", "rollback", "select id from p where id = 1 for update", "@2 commit", "select count(*) from c"],
+    LOOSE + ["begin", "select * from l where x = 2 limit 1 for update", "@2 select * from l order by x for update skip locked", "@2 update l set y = 'c' where x = 1", "commit", "select * from l order by x"],
+]
+
+LOCKS = ["for update"] * 4 + ["for no key update"] * 2 + ["for share"] * 3
+
+
+def lock(r, of=()):
+    out = r.choice(LOCKS)
+    if of and r.random() < 0.6:
+        out += " of " + ", ".join(r.sample(of, r.randint(1, len(of))))
+    return out + r.choice(["", "", "", " nowait", " skip locked", " skip locked"])
+
+
+def condition(r, t=""):
+    return r.choice(["{t}a = %d" % r.randint(1, 5), "{t}a <= %d" % r.randint(1, 5), "{t}b > %d" % r.randint(0, 4), "{t}c = 'x'", "not {t}c = 'x' and {t}b < 5", "true", "{t}b in (1, 3)", "{t}a between 2 and 4"]).format(t=t)
+
+
+def query(r):
+    k = r.random()
+    if k < 0.55:
+        s = "select %s from t where %s order by %s" % (r.choice(["*", "a, b", "a, b * 2 + a", "c, a"]), condition(r), r.choice(["a", "a desc", "b, a", "c desc, a"]))
+        if r.random() < 0.5:
+            s += r.choice([" limit 1", " limit 2", " offset 1", " limit 2 offset 1"])
+        return s + " " + lock(r)
+    if k < 0.65:
+        return "select u.x, u.y from u where %s order by x, y %s" % (r.choice(["x < 3", "y > 1", "true"]), lock(r))
+    if k < 0.85:
+        kind = r.choice(["join", "join", "left join"])
+        clause = lock(r, ("t",)) if kind == "left join" else lock(r, ("t", "v"))
+        if kind == "left join" and " of " not in clause:
+            clause = "for update of t"
+        return "select t.a, t.b, v.a, v.d from t %s v on t.b = v.a%s where %s order by t.a, v.a %s" % (kind, r.choice(["", " and v.d > 1"]), condition(r, "t."), clause)
+    if k < 0.93:
+        return "with w as (select a, b from t where %s order by a %s %s) select * from w order by a" % (condition(r), r.choice(["", "limit 1", "limit 2"]), lock(r))
+    return "select a from t where a = (select a from t where %s order by a limit 1 %s)" % (condition(r), lock(r))
+
+
+def change(r):
+    k = r.random()
+    where = condition(r)
+    if k < 0.4:
+        return "update t set b = b + 1 where " + where
+    if k < 0.5:
+        return "update t set c = '%s' where %s" % (r.choice("xyz"), where)
+    if k < 0.6:
+        return "update t set a = a + 10 where a = %d" % r.randint(1, 5)
+    if k < 0.7:
+        return "delete from t where a = %d" % r.randint(1, 5)
+    if k < 0.8:
+        return "insert into t values (%d, %d, 'x') on conflict (a) do %s" % (r.randint(1, 5), r.randint(1, 5), r.choice(["nothing", "update set b = excluded.b", "update set b = excluded.b where t.b > 2"]))
+    if k < 0.9:
+        return "update v set d = d + 1 where a = %d" % r.randint(1, 5)
+    return "update u set y = y + 1 where x = %d" % r.randint(1, 3)
+
+
+def script(r):
+    out = ["create table t (a int primary key, b int, c text)", "create table u (x int, y int)", "create table v (a int primary key, d int)"]
+    if r.random() < 0.3:
+        out.append("create index on t (b)")
+    out += ["insert into t select i, i % 4 + 1, case when i % 2 = 0 then 'x' else 'y' end from generate_series(1, 5) i", "insert into u values (1, 1), (2, 2), (3, 3)", "insert into v select i, i from generate_series(1, 5) i"]
+    for _ in range(r.randint(8, 25)):
+        k = r.random()
+        if k < 0.5:
+            s = query(r)
+        elif k < 0.66:
+            s = change(r)
+        elif k < 0.8:
+            s = r.choice(["begin", "begin", "begin", "begin isolation level repeatable read"])
+        elif k < 0.85:
+            s = "savepoint s"
+        elif k < 0.89:
+            s = "rollback to s"
+        else:
+            s = r.choice(["commit", "commit", "rollback"])
+        out.append("@%d %s" % (r.randint(1, 3), s))
+    # Whoever still waits is let go one by one.
+    out += ["@%d rollback" % i for _ in range(3) for i in (1, 2, 3)]
+    return out + ["select * from t order by a", "select * from u order by x, y"]

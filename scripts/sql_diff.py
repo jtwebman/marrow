@@ -22,6 +22,7 @@ import sub_scripts
 import with_scripts
 import join_scripts
 import rows_scripts
+import lock_scripts
 import moved_scripts
 import regex_scripts
 import sequence_scripts
@@ -614,6 +615,7 @@ KINDS = {
     "alter": (alter_scripts, 3),
     "advice": (advice_scripts, 1),
     "moved": (moved_scripts, 1),
+    "locks": (lock_scripts, 2),
 }
 
 
