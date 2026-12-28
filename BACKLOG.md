@@ -545,14 +545,21 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-3c `WITH`
 - status: doing
+- landed 2026-12-28: `WITH` and `WITH RECURSIVE` in queries and in front of `INSERT`. How it works: `docs/queries.md`, "Queries in queries". In front of `UPDATE` and `DELETE` it came to S6-3d, the rest to S6-3f. `scripts/with_scripts.py` makes the random ones.
 - deps: S6-3
 - do: `WITH` in queries and in front of `INSERT`, `UPDATE` and `DELETE`, also `RECURSIVE`. Each is worked out once and only as far as it's read, so that a `LIMIT` ends an endless one. What's read once, right there, runs like a query in `FROM`. Those that change rows come with S6-3d. Then `SEARCH` and `CYCLE`.
 - done when: random ones, nested, read several times and recursive, give the same rows as stock, also with little memory and in the temporary file.
 
+### S6-3f The rest of `WITH`
+- status: todo
+- deps: S6-3c
+- do: 1. `WITH RECURSIVE` with `UNION` puts the hashes of the rows it has seen in the temporary file when they don't fit in memory (`Seen` in `pkg/run/recur.blood`), so that a graph with a hundred million nodes can be walked. 2. A query that's read once is put in place wherever that is, not only in the `FROM` beside its `WITH`: less to copy, and columns that nobody reads aren't worked out. 3. `SEARCH` and `CYCLE`, which need rows as values. 4. Finding what a name in a `WITH` means looks at all queries of the statement (`Ast.with_named`): 1,000 of them take 0.3 seconds.
+- done when: walking such a graph with 64 MB gives what a walk in a program does, and random ones give the same as stock.
+
 ### S6-3d Queries in statements that change rows
 - status: todo
 - deps: S6-3c
-- do: Subqueries in `UPDATE`, `DELETE` and `RETURNING`, and `WITH x AS (DELETE .. RETURNING ..)`. All parts of a statement see the rows as they were before it, so the storage must tell a statement's own changes apart.
+- do: Subqueries in `UPDATE`, `DELETE` and `RETURNING`, `WITH` in front of `UPDATE` and `DELETE`, and `WITH x AS (DELETE .. RETURNING ..)`. All parts of a statement see the rows as they were before it, so the storage must tell a statement's own changes apart.
 - done when: random ones give the same rows as stock, with several clients at once and after a conflict too.
 
 ### S6-3e Fast subqueries

@@ -40,6 +40,7 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **`time with time zone` is left out for now.** Postgres's own manual advises against it, and hardly any app uses it. It's `0A000`, and so is `CURRENT_TIME`, which gives one; `LOCALTIME` works.
 - **How much disk is set aside** grows with the database, and belongs to the kind of storage. The user asked for a small start.
 - **0.0.1 goes out without ordinary indexes, the memory limit for computed values, small new databases and regular expressions.** The user asked for a release once the bugs are fixed, and those four would hold it up. They come in 0.0.2.
+- **`WITH RECURSIVE` with `UNION` tells repeated rows apart by 128 bits of a secret hash** instead of the rows themselves, so it needs 16 bytes a row however long the rows are. Among a billion rows, the odds of taking a new row for an old one are less than one in 10^20. It must fit in memory until S6-3f.
 - **New tables for how languages sort need a dump and load,** as a new file format does, until there's a way to rebuild indexes.
 
 - **The numbers of a sequence belong to no transaction** (S6-8). They're taken in batches of 32 to 1,024 and only go out once a row that's past them is on disk. That way nobody waits for another transaction, hardly anyone waits for the disk, and no number comes twice. The price is a gap of at most two batches after a crash; Postgres leaves out up to 32.

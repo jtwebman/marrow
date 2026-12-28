@@ -59,6 +59,8 @@ A query on one table goes straight from the table to its answer. Everything else
 - **In an expression** it's asked when the row at hand needs it (`pkg/run/asking.blood`). The row then waits, the query runs, and the row goes on where it was. An answer is kept until what the query is given from outside changes, so one that's given nothing runs once, as in Postgres. One that's given something and counts on a sequence runs again for each row (`expr.Lasts`). What `IN` and `ANY` look through is sorted once and searched.
 - **Written twice, asked once:** the same query in `SELECT` and in `ORDER BY` or `GROUP BY` is one. If it counts on a sequence (`nextval`, `currval` ..), it's another one each time it's written in `SELECT`.
 - **`LATERAL`** runs the query again for each row of what's to its left (`pkg/run/beside.blood`). What it reads of that row is given to it like a parameter.
+- **`WITH`:** a query that's read once, in the `FROM` right beside its `WITH`, runs there like any other. The rows of all others go on a shelf (`pkg/run/shelf.blood`), in memory or in the temporary file, and everyone who reads the query finds them there. It goes on only when a reader wants a row that isn't there yet, and one that nobody reads never runs. A reader doesn't make it go on itself: it stops, and the statement does it (`Shelves.serve`). So any number of them can read one another in a row without using up the stack.
+- **`WITH RECURSIVE`** goes in rounds (`pkg/run/recur.blood`). Each round reads the rows of the one before from a shelf of their own. With `UNION`, a row counts if it wasn't there before, which is told by 128 bits of a keyed hash, 16 bytes for each row.
 - **Slow so far:** a query that depends on the row and finds nothing by key reads its whole table for each row.
 
 ### Groups and repeats
@@ -145,6 +147,8 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
 
+| A column of a query in `WITH` that nobody reads, and that fails (`1 / 0`) | Isn't worked out if the query is read only once | The same, but only if it's read in the `FROM` right beside the `WITH`. Otherwise the query fails |
+| `WITH RECURSIVE` with `UNION` and millions of rows | Puts those it has seen on disk | Keeps 32 to 64 bytes for each in memory, and stops with `53200` if there's no room |
 | `CACHE` with more than 1 | Each session sets that many numbers aside, and leaves out those it doesn't use | It's kept and shown, but every session gets the next number. Memory holds more than that for all of them anyway |
 | A crash | May leave out up to 32 numbers of a sequence | May leave out up to 2,048 |
 | `OVERRIDING USER VALUE` with several rows of `VALUES` | Works out the values that it then throws away | Doesn't, so a mistake in them isn't told |
@@ -162,7 +166,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `ROLLUP`, `CUBE` and `GROUPING SETS`, `DISTINCT` and `ORDER BY` inside an aggregate, `WITH`, subqueries in `UPDATE`, `DELETE` and `RETURNING`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
+- `ROLLUP`, `CUBE` and `GROUPING SETS`, `DISTINCT` and `ORDER BY` inside an aggregate, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
