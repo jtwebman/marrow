@@ -25,6 +25,7 @@ import with_scripts
 import join_scripts
 import rows_scripts
 import lock_scripts
+import merge_scripts
 import moved_scripts
 import prepared_scripts
 import regex_scripts
@@ -620,6 +621,7 @@ KINDS = {
     "regex": (regex_scripts, 2),
     "conflicts": (conflict_scripts, 3),
     "changes": (change_scripts, 3),
+    "merge": (merge_scripts, 3),
     "foreign": (foreign_scripts, 3),
     "alter": (alter_scripts, 3),
     "advice": (advice_scripts, 1),
@@ -831,7 +833,7 @@ def without_with(statement):
     if not statement.startswith("with "):
         return statement
     deep, quoted = 0, False
-    for m in re.finditer(r"['()]|\b(?:select|insert|update|delete|values)\b", statement):
+    for m in re.finditer(r"['()]|\b(?:select|insert|update|delete|merge|values)\b", statement):
         if m[0] == "'":
             quoted = not quoted
         elif not quoted and m[0] in "()":
@@ -844,7 +846,7 @@ def without_with(statement):
 def changes_several(statement):
     """Whether it changes rows one by one that come in no particular order, itself or in its WITH."""
     main = without_with(statement)
-    return main.startswith("update") or main.startswith("insert") and " select " in main or statement.startswith("with ") and bool(re.search(r"\bas \((update|insert into \w+ *(\([^()]*\))? *select) ", statement))
+    return main.startswith(("update", "merge")) or main.startswith("insert") and " select " in main or statement.startswith("with ") and bool(re.search(r"\bas \((update|merge|insert into \w+ *(\([^()]*\))? *select) ", statement))
 
 
 def meets_its_own_parts(statement):
@@ -865,7 +867,7 @@ def meets_its_own_parts(statement):
 
 
 def has_parts(statement):
-    return statement.startswith("with ") and bool(re.search(r"\bas \((update|delete from|insert into) ", statement))
+    return statement.startswith("with ") and bool(re.search(r"\bas \((update|delete from|insert into|merge into) ", statement))
 
 
 def alike(statement, a, b):
