@@ -1,0 +1,310 @@
+/// Functions with regular expressions. They keep what they compiled for the next row, and can stop and go on.
+namespace calls
+
+@derive(Copy, Eq)
+priv enum RegexOp {
+    /// `~` and its like
+    Is { any_case: bool, negated: bool }
+    Count, Instr, Like, Match, Split, Substr
+    /// `substring(text from pattern)`
+    Part
+    Replace
+}
+
+/// What a call is after when all but its text is constant, with the pattern compiled. Any number of threads can use it.
+pub struct Pattern { priv want: are.Want, priv start: i64, priv regex: are.Regex }
+
+/// `args` are the call's, of which the first is the text and doesn't matter. `.None` if it takes more than `most` bytes.
+pub fn Pattern.of(number: u32, args: [types.Value], most: u64) -> Option<Pattern> fails { Failure } {
+    let .Some((op, ascii)) = regex_op(number) else { return .None }
+    let (want, flags, start) = asked(op, args)?
+    flags.ascii = ascii
+    flags.captures = want.captures()
+    let regex = try { are.compile(text(args, 1), flags, most)? } catch { e => fail of_regex(e) }
+    if regex is .Some(r) { .Some(Pattern { want, start, regex: r }) } else { .None }
+}
+
+/// How many bytes it takes.
+pub fn Pattern.size(p: Pattern) -> u64 { p.regex.size() + if p.want is .Replace { with, .. } { with.len() } else { 0 } }
+
+pub fn Pattern.is_same(p: Pattern, q: Pattern) -> bool { p.want == q.want && p.start == q.start && p.regex.is_same(q.regex) }
+
+/// How much work it was to compile, in the units of `Searcher.step`.
+pub fn Pattern.effort(p: Pattern) -> u64 { p.regex.effort() }
+
+/// One place in a query that calls such a function.
+pub struct Searcher {
+    /// For a constant pattern.
+    priv fixed: Vec<are.Matcher>
+    /// The others, and the one used last comes first.
+    priv ready: Vec<Ready>
+    /// One that's compiled but has no work space yet, and how many bytes to compile the next one with.
+    priv fresh: Option<are.Regex>
+    priv trying: u64
+    priv running: Option<are.Call>
+    /// What it found, before it's made into a value.
+    priv answer: Option<are.Answer>
+    priv work: u64
+}
+
+/// A compiled pattern with its work space.
+priv struct Ready { regex: are.Regex, matcher: are.Matcher }
+
+/// As many as stock keeps.
+priv const MOST_READY: u64 = 32
+/// How many bytes those together may take, besides the one in use.
+priv const MOST_KEPT: u64 = 1 << 20
+
+pub enum Stepped {
+    /// The work allowed is done, but the call isn't. Call `step` again with the same arguments.
+    Unfinished
+    /// The same, but it needs so many bytes more than it was allowed.
+    Lacks(u64)
+    Done(types.Value)
+}
+
+pub fn Searcher.new() -> Searcher { Searcher { fixed: [], ready: [], fresh: .None, trying: 0, running: .None, answer: .None, work: 0 } }
+
+/// How many bytes it takes now.
+pub fn Searcher.size(s: Searcher) -> u64 {
+    let n = std.mem.size_of<Searcher>() + s.ready.cap() * std.mem.size_of<Ready>()
+    if s.fixed.cap() > 0 { n += (s.fixed.cap() - s.fixed.len()) * std.mem.size_of<are.Matcher>() }
+    for m in s.fixed { n += m.size() }
+    if s.fresh is .Some(r) { n += r.size() }
+    if s.answer is .Some(.Places(all)) { n += all.cap() * std.mem.size_of<Option<are.Span>>() }
+    if s.answer is .Some(.Text(t)) { n += t.len() }
+    for r in s.ready { n += r.size() }
+    n
+}
+
+/// How much work it has done since it was last asked, in the units of `step`.
+pub fn Searcher.worked(mut s: Searcher) -> u64 { std.mem.replace(mut s.work, 0) }
+
+priv fn Ready.size(r: Ready) -> u64 { r.regex.size() + r.matcher.size() }
+
+priv fn regex_op(number: u32) -> Option<(RegexOp, bool)> {
+    let all: [(str, Function)] = SOURCES
+    if all[number].1 is .Regex { op, ascii } { .Some((op, ascii)) } else { .None }
+}
+
+/// Whether the function needs a `Searcher`.
+pub fn searches(number: u32) -> bool { regex_op(number) is .Some(_) }
+
+/// Works the function out for about `work` characters, with no more than `allowed` bytes altogether. `args` has only the
+/// text if there's a `pattern`.
+pub fn Searcher.step(mut s: Searcher, number: u32, of: types.Type, pattern: Option<Pattern>, args: [types.Value], allowed: u64, work: u64) -> Stepped fails { Failure } {
+    let .Some((op, ascii)) = regex_op(number) else { return .Done(wrong(types.Value.Null)) }
+    let subject: [u8] = text(args, 0)
+    if s.answer.is_none() {
+        let outcome = if pattern is .Some(p) { s.search(p, subject, allowed, work)? } else { s.search_any(op, ascii, args, allowed, work)? }
+        match move outcome {
+            .Unfinished => { return .Unfinished }
+            .Lacks(bytes) => { return .Lacks(bytes) }
+            .Done(answer) => s.answer = .Some(answer)
+        }
+    }
+    let missing = (s.size() + s.room_for_answer()).saturating_sub(allowed)
+    if missing > 0 { return .Lacks(missing) }
+    let .Some(answer) = std.mem.take(mut s.answer) else { return .Unfinished }
+    .Done(match move answer {
+        .Nothing => .Null
+        .Bool(yes) => .Bool(yes != (op is .Is { negated: true, .. }))
+        .Number(n) => sized(.Int4, n)?
+        .Place(at) => .Text(piece(subject, at))
+        .Text(t) => .Text(t)
+        .Places(places) => texts_at(of, subject, places)?
+    })
+}
+
+/// How much is needed to make the answer into a value.
+priv fn Searcher.room_for_answer(s: Searcher) -> u64 {
+    match s.answer {
+        .Some(.Place(at)) => at.to - at.from
+        // They're put together, which moves them as they grow, and then copied.
+        .Some(.Places(all)) => {
+            let n: u64 = 0
+            for p in all { n += 24 + if p is .Some(at) { at.to - at.from } else { 0 } }
+            4 * n
+        }
+        _ => 0
+    }
+}
+
+priv fn Searcher.search(mut s: Searcher, p: Pattern, subject: [u8], allowed: u64, work: u64) -> are.Outcome fails { Failure } {
+    if s.fixed.is_empty() {
+        let missing = (s.size() + are.Matcher.room(p.regex)).saturating_sub(allowed)
+        if missing > 0 { return .Lacks(missing) }
+        s.fixed = Vec.with_capacity(1)
+        s.fixed.push(are.Matcher.new(p.regex, 0))
+    }
+    s.fixed[0].allow(allowed.saturating_sub(std.mem.size_of<Searcher>()))
+    let call = std.mem.take(mut s.running) ?? are.Call.new(p.want, mut s.fixed[0], subject, p.start)
+    let outcome = try step_on(mut s.fixed[0], p.regex, mut call, subject, work, mut s.work)
+    s.go_on_later(move call, move outcome)?
+}
+
+priv fn step_on(mut m: are.Matcher, r: are.Regex, mut call: are.Call, subject: [u8], work: u64, mut done: u64) -> are.Outcome fails { are.Error } {
+    let before = m.work()
+    let outcome = try call.step(mut m, r, subject, work)
+    done += m.work() - before + 1
+    if !(outcome is .Ok(.Unfinished | .Lacks(_))) { m.rest() }
+    outcome?
+}
+
+/// Keeps the call if it isn't done.
+priv fn Searcher.go_on_later(mut s: Searcher, move call: are.Call, move outcome: Result<are.Outcome, are.Error>) -> are.Outcome fails { Failure } {
+    match move outcome {
+        .Err(e) => fail of_regex(e)
+        .Ok(o) => {
+            if !(o is .Done(_)) { s.running = .Some(call) }
+            o
+        }
+    }
+}
+
+priv fn Searcher.search_any(mut s: Searcher, op: RegexOp, ascii: bool, args: [types.Value], allowed: u64, work: u64) -> are.Outcome fails { Failure } {
+    let (want, flags, start) = asked(op, args)?
+    flags.ascii = ascii
+    flags.captures = want.captures()
+    let missing = s.prepare(text(args, 1), flags, allowed)?
+    if missing > 0 { return .Lacks(missing) }
+    let subject: [u8] = text(args, 0)
+    let others = s.size() - s.ready[0].matcher.size()
+    s.ready[0].matcher.allow(allowed.saturating_sub(others))
+    let call = std.mem.take(mut s.running) ?? are.Call.new(want, mut s.ready[0].matcher, subject, start)
+    let outcome = try s.ready[0].go_on(mut call, subject, work, mut s.work)
+    s.go_on_later(move call, move outcome)?
+}
+
+priv fn Ready.go_on(mut r: Ready, mut call: are.Call, subject: [u8], work: u64, mut done: u64) -> are.Outcome fails { are.Error } { step_on(mut r.matcher, r.regex, mut call, subject, work, mut done)? }
+
+/// Forgets the call that isn't done, because its arguments won't come back.
+pub fn Searcher.stop(mut s: Searcher) {
+    s.running = .None
+    s.answer = .None
+}
+
+priv fn piece(subject: [u8], at: are.Span) -> str { std.text.from_utf8_lossy(subject[at.from..at.to]) }
+
+priv fn texts_at(of: types.Type, subject: [u8], places: [Option<are.Span>]) -> types.Value fails { Failure } {
+    let items = types.Items.new(of)
+    for p in places {
+        let v: types.Value = if p is .Some(at) { .Text(piece(subject, at)) } else { .Null }
+        try { items.push(v)? } catch { e => fail of_value(e) }
+    }
+    .Array(items.finish_plain())
+}
+
+/// Puts the pattern first, and compiles it if it isn't there. Answers how many bytes it lacks for that: then call it again.
+priv fn Searcher.prepare(mut s: Searcher, pattern: str, flags: are.Flags, allowed: u64) -> u64 fails { Failure } {
+    for i in 0..s.ready.len() {
+        if s.ready[i].regex.is_of(pattern, flags) {
+            if i > 0 && (try s.ready.remove(i)) is .Ok(one) { let _ = try s.ready.insert(0, move one) }
+            return 0
+        }
+    }
+    if s.fresh is .Some(r) && !r.is_of(pattern, flags) { s.fresh = .None }
+    while s.fresh.is_none() {
+        if s.trying == 0 { s.trying = are.likely_room(pattern) }
+        let missing = s.make_way(s.trying, allowed)
+        if missing > 0 { return missing }
+        let made = try are.compile(pattern, flags, s.trying)
+        s.trying = if made is .Ok(.None) { 4 * s.trying } else { 0 }
+        s.fresh = try { made? } catch { e => {
+            s.work += 8 * pattern.len()
+            fail of_regex(e)
+        } }
+        s.work += if s.fresh is .Some(r) { r.effort() } else { 8 * pattern.len() }
+    }
+    let room = if s.fresh is .Some(r) { are.Matcher.room(r) } else { 0 }
+    // The list of them grows only once.
+    let missing = s.make_way(room + if s.ready.cap() < MOST_READY { MOST_READY * std.mem.size_of<Ready>() } else { 0 }, allowed)
+    if missing > 0 { return missing }
+    if s.ready.cap() < MOST_READY { s.ready.reserve(MOST_READY - s.ready.len()) }
+    if s.ready.len() == MOST_READY { let _ = s.ready.try_pop() }
+    if std.mem.take(mut s.fresh) is .Some(regex) {
+        let matcher = are.Matcher.new(regex, 0)
+        let _ = try s.ready.insert(0, Ready { regex, matcher })
+    }
+    0
+}
+
+/// Makes room for `bytes`, of which patterns that weren't used for long give up theirs once all take a lot. Answers how
+/// many are missing.
+priv fn Searcher.make_way(mut s: Searcher, bytes: u64, allowed: u64) -> u64 {
+    while s.ready.len() > 0 && s.size() + bytes > MOST_KEPT { let _ = s.ready.try_pop() }
+    (s.size() + bytes).saturating_sub(allowed)
+}
+
+/// What the arguments ask for: how, with which flags, and from which character on.
+priv fn asked(op: RegexOp, args: [types.Value]) -> (are.Want, are.Flags, i64) fails { Failure } {
+    let n = args.len()
+    match op {
+        .Is { any_case, .. } => (.Like, are.Flags.operator(any_case), 1)
+        .Part => (.Part, are.Flags.operator(false), 1)
+        .Like => (.Like, once(args, 2, "regexp_like")?, 1)
+        .Match => (.Match, once(args, 2, "regexp_match")?, 1)
+        .Split => (.Split, once(args, 2, "regexp_split_to_array")?, 1)
+        .Count => {
+            let start = at_least(args, 2, "start", 1, 1)?
+            (.Count, once(args, 3, "regexp_count")?, start)
+        }
+        .Instr => {
+            let start = at_least(args, 2, "start", 1, 1)?
+            let nth = at_least(args, 3, "n", 1, 1)?
+            let end = at_least(args, 4, "endoption", 0, 0)?
+            if end > 1 { fail of_regex(are.bad_parameter("endoption", end)) }
+            let group = at_least(args, 6, "subexpr", 0, 0)?
+            (.Instr { n: nth.to_u32(), end: end == 1, group: group.to_u32() }, once(args, 5, "regexp_instr")?, start)
+        }
+        .Substr => {
+            let start = at_least(args, 2, "start", 1, 1)?
+            let nth = at_least(args, 3, "n", 1, 1)?
+            let group = at_least(args, 5, "subexpr", 0, 0)?
+            (.Substr { n: nth.to_u32(), group: group.to_u32() }, once(args, 4, "regexp_substr")?, start)
+        }
+        .Replace => {
+            let with = text(args, 2).to_owned()
+            if n == 4 && args[3] is .Text(options) {
+                if options.len() > 0 && options.byte(0) >= '0' && options.byte(0) <= '9' {
+                    let first = options[0..1].clone()
+                    let hint = "If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly."
+                    fail hinted(failed("22023", "invalid regular expression option: \"$first\""), hint)
+                }
+                let (flags, all) = parsed(args, 3)?
+                return (.Replace { with, n: if all { 0 } else { 1 } }, flags, 1)
+            }
+            let start = at_least(args, 3, "start", 1, 1)?
+            let nth = at_least(args, 4, "n", 0, 1)?
+            (.Replace { with, n: nth.to_u32() }, parsed(args, 5)?.0, start)
+        }
+    }
+}
+
+priv fn of_regex(e: are.Error) -> Failure { Failure { code: e.code.clone(), message: e.message.clone(), hint: e.hint.clone() } }
+
+/// Argument `i`, or `usual` if there's none.
+priv fn at_least(args: [types.Value], i: u64, name: str, least: i64, usual: i64) -> i64 fails { Failure } {
+    let given = if i < args.len() { whole(args, i) } else { usual }
+    if given < least { fail of_regex(are.bad_parameter(name, given)) }
+    given
+}
+
+/// The options in argument `i`, and whether `g` is one of them.
+priv fn parsed(args: [types.Value], i: u64) -> (are.Flags, bool) fails { Failure } {
+    let options: str = if i < args.len() { text(args, i).to_owned() } else { "" }
+    try { are.Flags.parse(options)? } catch { e => fail of_regex(e) }
+}
+
+priv fn once(args: [types.Value], i: u64, function: str) -> are.Flags fails { Failure } {
+    let (flags, all) = parsed(args, i)?
+    if all { fail of_regex(are.not_global(function)) }
+    flags
+}
+
+/// `similar_to_escape`, and `similar_escape`, which takes a null for no escape.
+priv fn similar(args: [types.Value]) -> types.Value fails { Failure } {
+    if args[0].is_null() { return .Null }
+    let escape: Option<str> = if args.len() > 1 && args[1] is .Text(e) { .Some(e.clone()) } else { .None }
+    .Text(try { are.similar_to_escape(text(args, 0), escape)? } catch { e => fail of_regex(e) })
+}

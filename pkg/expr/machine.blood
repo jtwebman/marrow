@@ -14,7 +14,16 @@ pub struct Machine {
     priv known: Vec<Option<Items>>
     /// Which answers are there that hold for every row.
     priv kept: Vec<bool>
+    /// One for each of `Program.searches`, once it was needed.
+    priv searchers: Vec<Vec<Searching>>
+    /// Whether it waits for the answer to an inquiry.
+    priv asks: bool
+    /// The bytes of `known`.
+    priv ordered: u64
 }
+
+/// `counted` is what the meter has for it.
+priv struct Searching { searcher: calls.Searcher, counted: u64 }
 
 /// `params` are all of the query's, and each must be null or of the type the tree says.
 pub fn Machine.new(p: Program, params: [types.Value]) -> Machine {
@@ -28,7 +37,7 @@ pub fn Machine.new(p: Program, params: [types.Value]) -> Machine {
     }
     for _ in registers.len()..p.registers.to_u64() { registers.push(.Null) }
     for (number, r) in p.params { if heft(params[number]) > 0 { has_far = true } else { registers[r] = params[number].clone() } }
-    Machine { registers, has_far, copies: false, at: 0, known: Vec.filled(p.known.to_u64(), .None), kept: Vec.filled(p.kept.to_u64(), false) }
+    Machine { registers, has_far, copies: false, at: 0, known: Vec.filled(p.known.to_u64(), .None), kept: Vec.filled(p.kept.to_u64(), false), searchers: Vec.filled(p.searches.len(), []), asks: false, ordered: 0 }
 }
 
 /// Works the program out for one row, with the same `params` every time. `load` puts an input's value in the place it's
@@ -39,6 +48,7 @@ pub fn Machine.run(mut m: Machine, p: Program, params: [types.Value], env: types
     let steps: [Step] = p.steps
     let at = m.at
     m.at = 0
+    m.asks = false
     while at < steps.len() {
         let s = steps[at]
         at += 1
@@ -55,6 +65,7 @@ pub fn Machine.run(mut m: Machine, p: Program, params: [types.Value], env: types
                 for v in m.registers[first.to_u64()..(first + len).to_u64()] { null = null || v.is_null() }
                 if !null || takes_null(function) {
                     m.at = at
+                    m.asks = true
                     return .Some(.Inquiry)
                 }
                 m.registers[out] = .Null
@@ -107,6 +118,7 @@ pub fn Machine.run(mut m: Machine, p: Program, params: [types.Value], env: types
                 }
                 _ => m.registers[out] = .Null
             }
+            .Search { search, first, len, out } => if m.search(p, params, search, first, len, out, at, mut memory)? is .Some(needs) { return .Some(needs) }
             _ => {
                 let missing = m.slow(p, params, s, at, env, mut memory)?
                 if missing > 0 { return .Some(.Room(missing)) }
@@ -140,13 +152,12 @@ priv fn Machine.seat(m: Machine, p: Program, r: u32) -> u64 {
 /// Copies an answer that's a constant or a parameter to its register. Returns how much room there isn't.
 @inline(never)
 priv fn Machine.bring(mut m: Machine, p: Program, params: [types.Value], mut memory: Meter) -> u64 {
-    let v = m.among(p, params, p.result)[m.seat(p, p.result)]
     let is_far = m.registers[p.result].is_null()
-    let need = heft(v)
+    let need = heft(m.among(p, params, p.result)[m.seat(p, p.result)])
     let missing = memory.lacks(if is_far && m.copies { 2 * need } else { need })
     if missing > 0 { return missing }
     if is_far && need > 0 {
-        let here = v.clone()
+        let here = m.among(p, params, p.result)[m.seat(p, p.result)].clone()
         m.registers[p.result] = move here
         memory.used += need
     }
@@ -156,11 +167,21 @@ priv fn Machine.bring(mut m: Machine, p: Program, params: [types.Value], mut mem
 /// Forgets where it was, for another row. What it knows of all rows stays.
 pub fn Machine.restart(mut m: Machine) {
     m.shed()
-    m.at = 0
+    m.reset()
 }
 
 /// Lets go of every big value, so none is there to be counted.
-pub fn Machine.shed(mut m: Machine) { for i in 0..m.registers.len() { if heft(m.registers[i]) > 0 { m.registers[i] = .Null } } }
+pub fn Machine.shed(mut m: Machine) {
+    for i in 0..m.registers.len() { if heft(m.registers[i]) > 0 { m.registers[i] = .Null } }
+    for i in 0..m.searchers.len() { if m.searchers[i].len() > 0 { m.searchers[i][0].searcher.stop() } }
+}
+
+/// The machine won't run again, so nothing of it stays. Its big values are the caller's.
+pub fn Machine.leave(mut m: Machine, mut memory: Meter) {
+    for i in 0..m.searchers.len() { for x in m.searchers[i] { memory.give_up(x.counted) } }
+    memory.give_up(m.ordered)
+    m = Machine.idle()
+}
 
 /// Takes in one more part of an AND or OR, and answers whether `settles` was it.
 @inline
@@ -308,6 +329,46 @@ priv fn Machine.slow(mut m: Machine, p: Program, params: [types.Value], s: Step,
     0
 }
 
+/// How much work a program may do before others have a turn, in the units of `Searcher.step`, and as how many bytes one counts.
+priv const A_TURN: u64 = 1 << 20
+priv const UNIT: u64 = 8
+
+/// Does the step before `next`, for a while. If it isn't done by then, or needs more room, it says so, and `at` says where
+/// to go on.
+@inline(never)
+priv fn Machine.search(mut m: Machine, p: Program, params: [types.Value], search: u32, first: u32, len: u32, out: u32, next: u64, mut memory: Meter) -> Option<Input> fails { Error } {
+    let x: view Search = p.searches[search]
+    let one: Vec<Searching> = if m.searchers[search].is_empty() { [Searching { searcher: calls.Searcher.new(), counted: 0 }] } else { std.mem.take(mut m.searchers[search]) }
+    let xs = m.among(p, params, first)
+    let at = m.seat(p, first)
+    let args = xs[at..at + len.to_u64()]
+    let null = false
+    for v in args { null = null || v.is_null() }
+    let work = A_TURN.saturating_sub(memory.toil / UNIT)
+    let stepped: Result<calls.Stepped, calls.Failure> = if null { .Ok(.Done(.Null)) } else if work == 0 { .Ok(.Unfinished) } else {
+        try one[0].searcher.step(x.function, x.of, x.pattern, args, one[0].counted + memory.held.saturating_sub(memory.used), work)
+    }
+    memory.keep_instead(mut one[0].counted, one[0].searcher.size())
+    memory.toil += one[0].searcher.worked() * UNIT
+    m.searchers[search] = move one
+    match move stepped {
+        .Ok(.Done(v)) => {
+            let missing = m.put(out, move v, next, mut memory)
+            if missing > 0 { .Some(.Room(missing)) } else { .None }
+        }
+        .Ok(.Lacks(bytes)) => {
+            m.at = next - 1
+            .Some(.Room(bytes))
+        }
+        .Ok(.Unfinished) => {
+            m.at = next - 1
+            memory.toil = 0
+            .Some(.Turn)
+        }
+        .Err(e) => fail call_error(e)
+    }
+}
+
 /// Puts the next element of an array in its register. False if there's none left. It may need more memory first.
 priv fn Machine.next_element(mut m: Machine, p: Program, params: [types.Value], list: u32, place: u32, element: u32, next: u64, mut memory: Meter, mut missing: u64) -> bool {
     let .Int8(i) = m.registers[place] else { return false }
@@ -331,15 +392,17 @@ priv const FEW: u64 = 8
 priv fn Machine.look_through(mut m: Machine, p: Program, params: [types.Value], list: u32, known: u32, by: types.TextOrder, mut memory: Meter) -> u64 {
     if known == UNUSED || m.known[known] is .Some(_) { return 0 }
     let all: Vec<types.Value> = []
+    let bytes: u64 = 0
     // What a query gave is asked for again unless it's kept here.
     if m.among(p, params, list)[m.seat(p, list)] is .Array(array) && (array.len() >= FEW || !p.is_param(list)) {
-        let bytes = big(array.len() * (std.mem.size_of<types.Value>() + 8) + 2 * array.size())
+        bytes = big(array.len() * (std.mem.size_of<types.Value>() + 8) + 2 * array.size())
         let missing = memory.lacks(bytes + by.reading_room(array.size()))
         if missing > 0 { return missing }
         memory.keep(bytes)
         all.reserve(array.len())
         for i in 0..array.len() { all.push(array.get(i)) }
     } else { return 0 }
+    m.ordered += bytes
     m.known[known] = .Some(in_order(move all, by))
     0
 }
@@ -448,12 +511,12 @@ pub struct Inquiry { pub asks: calls.Asks, pub args: Vec<types.Value> }
 
 /// Whether `run` answered `.Inquiry` and nobody has given the answer yet.
 @inline
-pub fn Machine.is_inquiring(m: Machine, p: Program) -> bool { m.at > 0 && p.steps[m.at - 1] is .Inquire { .. } }
+pub fn Machine.is_inquiring(m: Machine, p: Program) -> bool { m.asks }
 
 /// What it is that `run` answered `.Inquiry` for, or nothing if it isn't waiting for that. This takes it out, so only the
 /// first call tells.
 pub fn Machine.inquiry(mut m: Machine, p: Program) -> Option<Inquiry> {
-    if m.at == 0 { return .None }
+    if !m.asks { return .None }
     let .Inquire { function, first, len, .. } = p.steps[m.at - 1] else { return .None }
     let .Some(asks) = calls.asks(function) else { return .None }
     let args: Vec<types.Value> = []
@@ -463,7 +526,10 @@ pub fn Machine.inquiry(mut m: Machine, p: Program) -> Option<Inquiry> {
 }
 
 /// Starts the row over, though the last one isn't done.
-pub fn Machine.reset(mut m: Machine) { m.at = 0 }
+pub fn Machine.reset(mut m: Machine) {
+    m.at = 0
+    m.asks = false
+}
 
 /// Whether it may ask for something that can change while it runs.
 pub fn Program.inquires(p: Program) -> bool {
@@ -472,10 +538,11 @@ pub fn Program.inquires(p: Program) -> bool {
 }
 
 /// A machine that has no program.
-pub fn Machine.idle() -> Machine { Machine { registers: [], has_far: false, copies: false, at: 0, known: [], kept: [] } }
+pub fn Machine.idle() -> Machine { Machine { registers: [], has_far: false, copies: false, at: 0, known: [], kept: [], searchers: [], asks: false, ordered: 0 } }
 
 /// Hands over the input `run` asked for. If it's big, the caller has counted it.
 pub fn Machine.give(mut m: Machine, p: Program, move v: types.Value) {
+    m.asks = false
     match p.steps[m.at - 1] {
         .Load { out, .. } => m.registers[out] = move v
         .Inquire { out, kept, .. } => {
@@ -516,13 +583,16 @@ pub fn Machine.value(mut m: Machine, p: Program) -> types.Value {
 pub fn Program.once(p: Program, params: [types.Value], env: types.Env) -> types.Value fails { Error } {
     let m = Machine.new(p, params)
     let memory = Meter.endless()
-    let missing = m.run(p, params, env, mut memory) { _, _ => false }?
-    assert missing is .None
+    loop {
+        let missing = m.run(p, params, env, mut memory) { _, _ => false }?
+        if missing is .None { break }
+        assert missing is .Some(.Turn)
+    }
     m.value(p)
 }
 
 /// How much memory its machine takes for small values.
-pub fn Program.machine_size(p: Program) -> u64 { p.registers.to_u64() * REGISTER }
+pub fn Program.machine_size(p: Program) -> u64 { p.registers.to_u64() * REGISTER + p.searches.len() * 24 }
 
 /// A value, and what many small texts have beside it.
 priv const REGISTER: u64 = 64

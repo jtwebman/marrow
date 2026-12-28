@@ -11,6 +11,8 @@ pub struct Span { pub from: u64, pub to: u64 }
 pub enum Progress {
     /// The work allowed is done, but the match isn't. Call `step` again.
     Unfinished
+    /// It needs so many bytes more than it may take. See `allow`, and call `step` again.
+    Lacks(u64)
     NoMatch
     /// `span` has the answers.
     Match
@@ -19,11 +21,14 @@ pub enum Progress {
 @derive(Copy, Eq)
 priv enum Phase { Around(u32), Search, NextStart, TryStart, End, Starts, TakeApart, Found, Missing }
 
-/// Work space for matching one pattern, which can be used for many texts. The pattern and the text are passed to each
-/// call, and have to be the same until a search is over.
+/// Work space for matching one pattern, which can be used for many texts. The pattern is passed to each call, and so is
+/// the text, which has to be the same until a search is over.
 pub struct Matcher {
-    priv pattern: Id
-    priv limit: u64
+    /// How many bytes it may take, and how many more it needs.
+    priv allowed: u64
+    priv missing: u64 = 0
+    /// What a `Call` has gathered so far.
+    priv beside: u64 = 0
     priv cache: Cache
     priv marks: Marks = Marks {}
     /// Where each lookaround of the pattern holds in this text.
@@ -56,10 +61,6 @@ pub struct Matcher {
     priv budget: i64 = 0
 }
 
-/// What makes two patterns the same.
-@derive(Eq)
-priv struct Id { text: str, flags: Flags }
-
 priv const NOWHERE: Span = Span { from: 1, to: 0 }
 
 /// A part of the match that's being taken apart.
@@ -84,26 +85,23 @@ struct Frame {
 @derive(Copy, Eq)
 priv enum Stage { New, Marked, Middle, Right, Left, Both, Branch, Empty, Rounds, Pick, Endpoint, Verify }
 
-/// The least memory a matcher makes do with, in bytes, besides the pattern's own size.
-pub const MIN_MEMORY: u64 = 1 << 16
+/// How many bytes a new matcher takes.
+pub fn Matcher.room(r: Regex) -> u64 { std.mem.size_of<Matcher>() + Cache.room(r) + list_room((r.groups.to_u64() + 1) * std.mem.size_of<Span>()) + list_room(FEW_FRAMES * std.mem.size_of<Frame>()) }
 
-/// `memory` is about how many bytes it may take. A match that needs more fails.
-pub fn Matcher.new(r: Regex, memory: u64) -> Matcher {
-    let limit = std.num.max(memory, MIN_MEMORY)
-    Matcher { pattern: r.id(), limit, cache: Cache.new(r, limit / 2) }
-}
+priv const FEW_FRAMES: u64 = 4
 
-fn Regex.id(r: Regex) -> Id { Id { text: r.pattern.clone(), flags: r.flags } }
+/// `allowed` is how many bytes it may take. It takes `room` anyway.
+pub fn Matcher.new(r: Regex, allowed: u64) -> Matcher { Matcher { allowed, cache: Cache.new(r), spans: Vec.with_capacity(r.groups.to_u64() + 1), frames: Vec.with_capacity(FEW_FRAMES) } }
 
-/// Makes it ready for a text, which must be valid UTF-8. A matcher that belonged to another pattern forgets that one.
-pub fn Matcher.open(mut m: Matcher, r: Regex, text: [u8]) {
-    if m.pattern.text != r.pattern || m.pattern.flags != r.flags {
-        m.pattern = r.id()
-        m.cache = Cache.new(r, m.limit / 2)
-    }
+/// Lets it take so many bytes altogether.
+pub fn Matcher.allow(mut m: Matcher, bytes: u64) { m.allowed = bytes }
+
+/// Makes it ready for a text, which must be valid UTF-8.
+pub fn Matcher.open(mut m: Matcher, text: [u8]) {
     m.arounds.clear()
     m.starts.clear()
     m.wasted = 0
+    m.beside = 0
     m.seek(text, 0)
 }
 
@@ -132,54 +130,63 @@ pub fn Matcher.span(m: Matcher, group: u32) -> Option<Span> {
 /// How much work it has done since it was made, in the units of `step`.
 pub fn Matcher.work(m: Matcher) -> u64 { m.work }
 
-/// About how many bytes it takes now.
-pub fn Matcher.size(m: Matcher) -> u64 {
-    let around: u64 = 0
-    for a in m.arounds { around += a.len() * 8 }
-    m.cache.size() + around + (m.marks.bits.len() + m.starts.len() + m.ends.len()) * 8 + m.marks.rounds.len() + m.frames.len() * 80 + m.spans.len() * 16
+/// How many bytes it takes now.
+pub fn Matcher.size(m: Matcher) -> u64 { m.cache.size() + m.size_for_text() + m.beside + (m.spans.cap() * std.mem.size_of<Span>()) + std.mem.size_of<Matcher>() }
+
+/// What it takes besides, which grows with the text and not with the pattern.
+priv fn Matcher.size_for_text(m: Matcher) -> u64 {
+    let words = m.marks.bits.cap() + m.starts.cap() + m.ends.cap()
+    for a in m.arounds { words += a.cap() }
+    words * 8 + m.marks.rounds.cap() + m.frames.cap() * std.mem.size_of<Frame>() + m.arounds.cap() * std.mem.size_of<Vec<u64>>()
 }
 
-/// Whether the text has a match at or after byte `from`, with no limit on the work.
-pub fn Matcher.find(mut m: Matcher, r: Regex, text: [u8], from: u64) -> bool fails { Error } {
-    m.seek(text, from)
-    loop {
-        match m.step(r, text, 1_000_000)? {
-            .Unfinished => {}
-            .NoMatch => { return false }
-            .Match => { return true }
-        }
-    }
+/// Lets go of what a long text took.
+pub fn Matcher.rest(mut m: Matcher) {
+    m.phase = .Missing
+    m.scan = .None
+    m.beside = 0
+    if m.size_for_text() <= LITTLE { return }
+    m.marks = Marks {}
+    m.arounds = []
+    m.starts = []
+    m.ends = []
+    m.frames = Vec.with_capacity(FEW_FRAMES)
 }
+
+/// How much of that it keeps for the next text.
+priv const LITTLE: u64 = 4096
 
 /// Goes on with the search for about `work` characters. A step may do somewhat more.
-pub fn Matcher.step(mut m: Matcher, r: Regex, text: [u8], work: u64) -> Progress fails { Error } {
+pub fn Matcher.step(mut m: Matcher, r: Regex, text: [u8], work: u64) -> Progress {
     m.budget = std.num.clamp(work, 1, 1 << 40).to_i64()
     let given = m.budget
     let result = m.steps(r, text)
     m.work += (given - m.budget).to_u64()
-    if result is .None { fail gave_up() }
-    result ?? .NoMatch
+    result
 }
 
-/// `.None` if it needs more memory than it may take.
-priv fn Matcher.steps(mut m: Matcher, r: Regex, text: [u8]) -> Option<Progress> {
+priv fn Matcher.steps(mut m: Matcher, r: Regex, text: [u8]) -> Progress {
     loop {
         if m.scan is .Some(scan) {
             let s = scan
             let before = m.budget
-            let done = s.run(r, text, mut m.cache, mut m.marks, m.arounds, mut m.budget)
+            let ran = s.run(r, text, mut m.cache, m.allowed.saturating_sub(m.size() - m.cache.size()), mut m.marks, m.arounds, mut m.budget)
             if m.phase is .End { m.wasted += (before - m.budget).to_u64() }
             m.scan = .Some(s)
-            if !done { return .Some(.Unfinished) }
+            match ran {
+                .Done => {}
+                .Paused => { return .Unfinished }
+                .Lacks(bytes) => { return .Lacks(bytes) }
+            }
             m.hit = s.found
             m.scan = .None
             if m.phase is .Search { m.begin = s.cold }
         }
-        if m.phase is .Found { return .Some(.Match) }
-        if m.phase is .Missing { return .Some(.NoMatch) }
-        if m.budget <= 0 { return .Some(.Unfinished) }
+        if m.phase is .Found { return .Match }
+        if m.phase is .Missing { return .NoMatch }
+        if m.budget <= 0 { return .Unfinished }
         m.budget -= 1
-        if !m.advance(r, text) { return .None }
+        if !m.advance(r, text) { return .Lacks(m.missing) }
     }
 }
 
@@ -189,8 +196,13 @@ priv fn ask_machine(states: Fragment, id: u64, forward: bool, anywhere: bool) ->
 
 fn Regex.machine(r: Regex, plan: u32, forward: bool) -> Machine { ask_machine(r.plans.all[plan.to_u64()].states, plan.to_u64(), forward, false) }
 
-/// Whether another `bytes` fit.
-fn Matcher.has_room(m: Matcher, bytes: u64) -> bool { m.size() - m.cache.size() + bytes <= m.limit / 2 }
+/// Whether a list of so many bytes fits. If not, it notes how many are missing.
+fn Matcher.has_room(mut m: Matcher, bytes: u64) -> bool {
+    m.missing = m.lacks(bytes)
+    m.missing == 0
+}
+
+fn Matcher.lacks(m: Matcher, bytes: u64) -> u64 { (m.size() + list_room(bytes)).saturating_sub(m.allowed) }
 
 /// Marks for the places from `from` to `to`. False if there's no room.
 fn Matcher.make_marks(mut m: Matcher, from: u64, to: u64) -> bool {
@@ -218,7 +230,7 @@ fn Matcher.make_rounds(mut m: Matcher, from: u64, to: u64) -> bool {
     true
 }
 
-/// Decides what to do next, after a scan or a part is done. False if there's no room.
+/// Decides what to do next, after a scan or a part is done. False if there's no room: then it changed nothing that counts.
 priv fn Matcher.advance(mut m: Matcher, r: Regex, text: [u8]) -> bool {
     let root = r.plans.root
     match m.phase {
@@ -229,6 +241,10 @@ priv fn Matcher.advance(mut m: Matcher, r: Regex, text: [u8]) -> bool {
                 m.phase = .Search
                 m.search(r, text)
                 return true
+            }
+            if m.arounds.cap() < r.arounds.len() {
+                if !m.has_room(r.arounds.len() * std.mem.size_of<Vec<u64>>()) { return false }
+                m.arounds.reserve(r.arounds.len() - m.arounds.len())
             }
             if !m.make_marks(0, text.len()) { return false }
             let a = r.arounds[m.arounds.len()]
@@ -291,7 +307,18 @@ priv fn Matcher.advance(mut m: Matcher, r: Regex, text: [u8]) -> bool {
             }
         }
         .TakeApart => {
-            if m.frames.len() > 0 { return m.take_apart(r, text) }
+            if m.frames.len() > 0 {
+                let f = m.frames[m.frames.len() - 1]
+                let frames = m.frames.len()
+                // It waits itself, and for two parts at most.
+                if frames + 2 > m.frames.cap() {
+                    if !m.has_room(2 * m.frames.cap() * std.mem.size_of<Frame>()) { return false }
+                    m.frames.reserve(2 * m.frames.cap() - frames)
+                }
+                if m.take_apart(r, text) { return true }
+                m.frames.push(f)
+                return false
+            }
             if m.matched {
                 m.phase = .Found
                 return true
