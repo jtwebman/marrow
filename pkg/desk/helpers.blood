@@ -64,6 +64,7 @@ priv fn Desk.read_page<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, page: 
 
 /// Answers requests that all ended the same way.
 priv fn Desk.done<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, all: [Ticket], error: Option<store.Error>) {
+    if error is .Some(e) && e.is_disk_full() { d.met_full.store(1, .Release) }
     for t in all { if error is .Some(e) { d.answer(b, t, .Not { why: .Failed { error: e.clone() } }) } else { d.answer(b, t, .Go) } }
     d.stop_if_broken(s, b)
 }
@@ -126,9 +127,16 @@ pub fn Desk.write_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w:
             d.written(s, b, w, due, got.err())
         }
     }
-    if s.is_short() && !s.wal.is_stopped() && (try s.grow_ahead(mut w.pages)) is .Err(error) {
-        if w.pages.is_stopped() { s.wal.stop() }
-        d.trouble(s, b, .Failed { error })
+    if s.is_short() && !s.wal.is_stopped() {
+        match try s.grow_ahead(mut w.pages) {
+            .Ok(true) => ()
+            // What's set aside is still there, so this comes before anyone is refused.
+            .Ok(false) => d.met_full.store(1, .Release)
+            .Err(error) => {
+                if w.pages.is_stopped() { s.wal.stop() }
+                d.trouble(s, b, .Failed { error: error.clone() })
+            }
+        }
     }
     if d.is_checkpoint_due(s) && !s.wal.is_stopped() { d.checkpoint(s, b, mut w) }
     .Did
@@ -156,15 +164,21 @@ priv fn Desk.checkpoint<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w
 
 /// Notes what went wrong when nobody asked for it.
 priv fn Desk.trouble<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, why: Trouble) {
-    d.troubles.with { mut all => if all.len() < 100 { all.push(why.clone()) } }
+    // It would come again and again, so that's told apart.
+    if why is .Failed { error } && error.is_disk_full() { d.met_full.store(1, .Release) } else { d.troubles.with { mut all => if all.len() < 100 { all.push(why.clone()) } } }
     d.stop_if_broken(s, b)
 }
 
 /// The last checkpoint, once every helper has ended.
 pub fn Writer.finish(mut w: Writer, s: store.Store) needs { std.sys.Fs } fails { store.Error } {
+    s.drop_all_history()?
     loop {
         match try s.checkpoint(mut w.pages) {
-            .Ok(_) => return
+            .Ok(_) => {
+                s.history.trim()
+                s.cut_log()
+                return
+            }
             .Err(.Busy) => ()
             .Err(e) => fail e
         }
@@ -253,12 +267,13 @@ priv fn Desk.sweep<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Swe
 /// False if it waits for something.
 priv fn Desk.clean_up<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper) -> bool needs { std.sys.Fs } {
     loop {
-        let oldest = s.unread()
+        let (oldest, flushed) = (s.unread(), s.wal.log.flushed())
         match try s.clean(mut w.worker, mut w.cleaner) {
             .Ok(_) => {
                 s.drop_history()
+                d.swept.store(flushed, .Release)
                 // It's no trouble if the disk is full. Whoever needs a block hears of it.
-                let _ = try s.history.make_ready()
+                if (try s.history.make_ready()) is .Err(e) && e.is_disk_full() { d.met_full.store(1, .Release) }
                 d.stop_if_broken(s, b)
                 if d.is_swept(s, b, mut w, oldest) { return true }
             }

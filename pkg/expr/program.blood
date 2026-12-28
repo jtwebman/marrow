@@ -15,6 +15,8 @@ pub enum Input {
     Grouped(u32)
     /// The answer to `Machine.question`.
     Asked
+    /// So many bytes more in its meter.
+    Room(u64)
 }
 
 @derive(Copy, Eq)
@@ -87,11 +89,19 @@ pub enum Purpose {
 priv const UNUSED: u32 = 0xFFFF_FFFF
 
 /// Fails when a constant part of the expression does, as Postgres does before it reads a row.
-pub fn Tree.compile(t: Tree, x: Bound, purpose: Purpose) -> Program fails { Error } {
+pub fn Tree.compile(mut t: Tree, x: Bound, purpose: Purpose) -> Program fails { Error } {
+    let (p, spent) = compiled(t, x, purpose)?
+    t.spent = spent
+    p
+}
+
+/// The program, and what the statement has spent by then.
+priv fn compiled(t: Tree, x: Bound, purpose: Purpose) -> (Program, u64) fails { Error } {
     let f = Folder.new(t)
     if purpose is .Value {
         let id = f.fold(x.node)?
-        return build(f, [id], false, x)?
+        if f.is_const(id) && heft(f.out.consts[f.const_place(id)]) > 0 { return f.just(id, x)? }
+        return with_spent(f, build(f, [id], false, x)?)?
     }
     let ids: Vec<u32> = []
     if f.conditions(x.node)? is .Some(all) {
@@ -100,7 +110,43 @@ pub fn Tree.compile(t: Tree, x: Bound, purpose: Purpose) -> Program fails { Erro
     } else {
         ids.push(f.put_bool(false, 0))
     }
-    build(f, ids, true, x)?
+    with_spent(f, build(f, ids, true, x)?)?
+}
+
+/// A big constant on its own goes to the program without being there twice.
+priv fn Folder.just(mut f: Folder, id: u32, x: Bound) -> (Program, u64) fails { Error } {
+    let p = Program { of: x.of, typmod: f.node(id).typmod, registers: 1, ..Program.null() }
+    let before = p.weight()
+    let i = f.const_place(id)
+    p.consts[0] = std.mem.replace(mut f.out.consts[i], .Null)
+    let spent = f.spent.saturating_add(before)
+    if spent > f.from.most { fail out_of_memory() }
+    (p, spent)
+}
+
+fn with_spent(f: Folder, move p: Program) -> (Program, u64) fails { Error } {
+    let spent = f.spent.saturating_add(p.weight())
+    if spent > f.from.most { fail out_of_memory() }
+    (p, spent)
+}
+
+/// What its big constants take.
+pub fn Program.heft(p: Program) -> u64 {
+    let sum = heft_of(p.consts)
+    for l in p.lists { sum += heft_of(l.values) }
+    sum
+}
+
+/// About how much memory it takes.
+pub fn Program.weight(p: Program) -> u64 {
+    let n = 250 + p.machine_size() + p.steps.len() * std.mem.size_of<Step>() + p.nodes.len() * std.mem.size_of<Node>() + (p.params.len() + p.inputs.len()) * 16
+    for v in p.consts { n += v.weight() }
+    for o in p.orders.made { n += o.weight() }
+    for l in p.lists {
+        n += 64
+        for v in l.values { n += v.weight() }
+    }
+    n
 }
 
 /// A program that says null.
@@ -120,12 +166,14 @@ priv struct Builder {
     next: u32
     /// Where each of the tree's orders is in the program, from 1, or 0.
     orders: Vec<u32>
+    /// What its big constants take so far.
+    heft: u64
 }
 
 priv fn build(f: Folder, roots: [u32], filter: bool, x: Bound) -> Program fails { Error } {
     let p = Program { of: x.of, typmod: if filter { types.NO_TYPMOD } else { f.node(roots[0]).typmod }, steps: [], nodes: [], consts: [], lists: [], orders: TextOrders {}, params: [], inputs: [], known: 0, registers: 0, result: 0 }
-    let b = Builder { f, p, places: Vec.filled(f.out.nodes.len(), UNUSED), slots: Vec.filled(f.slots.len(), UNUSED), loaded: [], recent: [], next: 0, orders: [] }
-    b.assign_registers(roots)
+    let b = Builder { f, p, places: Vec.filled(f.out.nodes.len(), UNUSED), slots: Vec.filled(f.slots.len(), UNUSED), loaded: [], recent: [], next: 0, orders: [], heft: 0 }
+    b.assign_registers(roots)?
     if roots.len() == 1 {
         b.p.result = b.emit(roots[0], .None)?
     } else {
@@ -148,7 +196,7 @@ priv fn build(f: Folder, roots: [u32], filter: bool, x: Bound) -> Program fails 
 
 /// Finds what the expression still uses and gives it registers. A node comes after the ones under it, so going
 /// back from the last one meets every use of a value before the value.
-priv fn Builder.assign_registers(mut b: Builder, roots: [u32]) {
+priv fn Builder.assign_registers(mut b: Builder, roots: [u32]) fails { Error } {
     let used: Vec<bool> = Vec.filled(b.f.out.nodes.len(), false)
     for id in roots { used[id] = true }
     let slots: Vec<u32> = []
@@ -162,6 +210,7 @@ priv fn Builder.assign_registers(mut b: Builder, roots: [u32]) {
         match k {
             .Const { value } => {
                 b.places[i] = b.p.consts.len().to_u32()
+                b.count(heft(b.f.out.consts[value]))?
                 b.p.consts.push(b.f.out.consts[value].clone())
             }
             .Param { .. } => params.push(i.to_u32())
@@ -181,6 +230,12 @@ priv fn Builder.assign_registers(mut b: Builder, roots: [u32]) {
     b.place_params(params)
     b.place_inputs(inputs)
     for slot in slots { b.slots[slot] = b.temporary() }
+}
+
+priv fn Builder.count(mut b: Builder, bytes: u64) fails { Error } {
+    if bytes == 0 { return }
+    b.heft += bytes
+    if b.f.spent.saturating_add(b.heft) > b.f.from.most { fail out_of_memory() }
 }
 
 priv fn Builder.place_params(mut b: Builder, ids: [u32]) {
@@ -258,32 +313,45 @@ priv fn Builder.rejoin(mut b: Builder, mark: u64) {
 }
 
 /// Adds the steps for a node, and answers which register gets its value: `want` if there is one.
+/// Few branches in one function, for the reason that `Folder.fold` gives.
 priv fn Builder.emit(mut b: Builder, id: u32, want: Option<u32>) -> u32 fails { Error } {
     let n = b.f.node(id)
     match n.kind {
-        .Collate { arg, .. } => b.emit(arg, want)?
         .Const { .. } | .Param { .. } => b.leaf(b.places[id], want)
         .Slot { slot, .. } => b.leaf(b.slots[slot], want)
-        .Column { .. } | .Aggregate { .. } | .Grouped { .. } => {
-            let r = b.places[id]
-            let input = r - b.first_input()
-            if !b.loaded[input] {
-                b.loaded[input] = true
-                b.recent.push(input)
-                b.step(.Load { input, out: r })
-            }
-            b.leaf(r, want)
+        .Column { .. } | .Aggregate { .. } | .Grouped { .. } => b.load(b.places[id], want)
+        .Collate { .. } | .Let { .. } | .Each { .. } => b.emit_other(n, want)?
+        .And { .. } | .Or { .. } | .Coalesce { .. } | .Best { .. } | .Case { .. } | .In { .. } | .Call { .. } => b.emit_list(n, want)?
+        _ => {
+            let (args, count) = operands(n.kind)
+            b.applied(n, args[..count], want)?
         }
-        .Now => b.applied(n, [], want)?
-        .Let { slot, body, .. } => {
-            let value = b.f.slots[slot] ?? 0
-            if b.slots[slot] != UNUSED { let _ = b.emit(value, .Some(b.slots[slot]))? }
-            b.emit(body, want)?
-        }
-        .Cast { arg, .. } | .Same { arg } | .Negate { arg } | .Not { arg } | .IsNull { arg, .. } | .IsTruth { arg, .. } => b.applied(n, [arg], want)?
-        .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } | .Distinct { left, right, .. } | .NullIf { left, right } => b.applied(n, [left, right], want)?
-        .Like { text, pattern, .. } => b.applied(n, [text, pattern], want)?
-        .Escape { pattern, escape } => b.applied(n, [pattern, escape], want)?
+    }
+}
+
+/// What an operator that always gets as many values is applied to, and how many those are.
+priv fn operands(k: Kind) -> ([u32; 2], u64) {
+    match k {
+        .Cast { arg, .. } | .Same { arg } | .Negate { arg } | .Not { arg } | .IsNull { arg, .. } | .IsTruth { arg, .. } => ([arg, 0], 1)
+        .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } | .Distinct { left, right, .. } | .NullIf { left, right } => ([left, right], 2)
+        .Like { text, pattern, .. } => ([text, pattern], 2)
+        .Escape { pattern, escape } => ([pattern, escape], 2)
+        _ => ([0, 0], 0)
+    }
+}
+
+priv fn Builder.load(mut b: Builder, out: u32, want: Option<u32>) -> u32 {
+    let input = out - b.first_input()
+    if !b.loaded[input] {
+        b.loaded[input] = true
+        b.recent.push(input)
+        b.step(.Load { input, out })
+    }
+    b.leaf(out, want)
+}
+
+priv fn Builder.emit_list(mut b: Builder, n: Node, want: Option<u32>) -> u32 fails { Error } {
+    match n.kind {
         .And { args } => b.logic(args, true, want)?
         .Or { args } => b.logic(args, false, want)?
         .Coalesce { args } => b.coalesce(args, want)?
@@ -293,8 +361,21 @@ priv fn Builder.emit(mut b: Builder, id: u32, want: Option<u32>) -> u32 fails { 
         }
         .Case { whens, otherwise } => b.case_of(whens, otherwise, want)?
         .In { arg, items, negated } => b.in_list(arg, items, negated, n.order, want)?
-        .Each { slot, array, body, every } => b.each(slot, array, body, every, want)?
         .Call { function, args, strict, .. } => b.call(function, n.of ?? .Text, args, strict, n.order, want)?
+        _ => b.applied(n, [], want)?
+    }
+}
+
+priv fn Builder.emit_other(mut b: Builder, n: Node, want: Option<u32>) -> u32 fails { Error } {
+    match n.kind {
+        .Collate { arg, .. } => b.emit(arg, want)?
+        .Let { slot, body, .. } => {
+            let value = b.f.slots[slot] ?? 0
+            if b.slots[slot] != UNUSED { let _ = b.emit(value, .Some(b.slots[slot]))? }
+            b.emit(body, want)?
+        }
+        .Each { slot, array, body, every } => b.each(slot, array, body, every, want)?
+        _ => b.applied(n, [], want)?
     }
 }
 
@@ -412,6 +493,14 @@ priv fn Builder.in_list(mut b: Builder, arg: u32, items: Ids, negated: bool, tre
     if b.f.all_const(items) {
         b.next = before
         let out = want ?? b.temporary()
+        let longest: u64 = 0
+        for i in 0..items.len {
+            let bytes = heft(b.f.out.consts[b.f.const_place(item(b.f.out, items, i))])
+            b.count(bytes)?
+            longest = std.num.max(longest, bytes)
+        }
+        // They're about to be sorted.
+        check_big(b.f.spent, b.p.orders.at(order).reading_room(2 * longest), b.f.from.most)?
         b.p.lists.push(constant_items(b.f, items, b.p.orders.at(order)))
         b.step(.InList { a, list: (b.p.lists.len() - 1).to_u32(), out, negated, order })
         return out
@@ -482,14 +571,13 @@ priv fn Builder.load_all(mut b: Builder, id: u32) fails { Error } {
 
 priv fn constant_items(f: Folder, items: Ids, by: types.TextOrder) -> Items {
     let values: Vec<types.Value> = []
-    for i in 0..items.len { values.push(f.const_value(item(f.out, items, i))) }
+    for i in 0..items.len { values.push(f.out.consts[f.const_place(item(f.out, items, i))].clone()) }
     in_order(move values, by)
 }
 
 priv fn in_order(move all: Vec<types.Value>, by: types.TextOrder) -> Items {
-    let values: Vec<types.Value> = []
-    let has_null = false
-    for v in move all { if v.is_null() { has_null = true } else { values.push(move v) } }
-    values.sort_by { x, y => x.compare_sorted(y, types.ASC, by) ?? .Equal }
-    Items { values, has_null }
+    let count = all.len()
+    all.retain { v => !v.is_null() }
+    all.sort_by { x, y => x.compare_sorted(y, types.ASC, by) ?? .Equal }
+    Items { has_null: all.len() < count, values: all }
 }

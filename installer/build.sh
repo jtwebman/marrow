@@ -23,6 +23,7 @@ build_mac() {
 }
 build_windows() {
   mkdir -p bin
+  local blood; blood=$(scripts/blood.sh); PATH="$blood:$PATH"
   blood pkg fetch
   blood build marrow_app.main --target windows-x64 -o bin/marrow.exe
   installer/package.sh windows-x86_64 bin/marrow.exe out

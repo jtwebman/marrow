@@ -495,6 +495,9 @@ def make(seed, count):
         ask("row", "o", *row)
     for t, values in SAMPLES.items():
         ask("sample", t, *values)
+    # No question asks for one, but stock can take a parameter for it, as in `$1 - 'a'::text`.
+    for t in ("json", "jsonb"):
+        ask("sample", t, '{"a": 1, "b": [1.0, null]}', "[]", '"a"')
     for zone in ("EST5EDT4,M3.2.0,M11.1.0", "<+0530>-5:30"):
         ask("zone", zone)
         for rows, query, params in CHOSEN:

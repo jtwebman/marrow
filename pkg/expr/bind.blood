@@ -102,6 +102,9 @@ pub struct Tree {
     /// What texts are compared by, where that isn't by bytes.
     priv orders: TextOrders
     priv not_null: Vec<Vec<bool>>
+    /// The bytes of the big values that planning has made so far, and how many it may make: `Env.most`.
+    pub spent: u64
+    priv most: u64
 }
 
 /// Checks the expressions of one query, in the order Postgres does: the first mistake is the one reported.
@@ -132,6 +135,7 @@ pub struct Binder {
     /// The first column outside of any aggregate, and how many columns were read at all.
     column: Option<u32>
     columns: u64
+    spent: u64
     /// Warnings for the client, SQLSTATE 22023.
     pub warnings: Vec<str>
 }
@@ -139,7 +143,7 @@ pub struct Binder {
 pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) -> Binder {
     Binder {
         ast, scope: scope.clone(), entries: [], sees: [], returns: [], nulled: [], env, all: new_nodes(env.collation), calls: [], slots: 0, params: params.clone(), grouped: Map.new(), uses: [], part: .Target, within: 0
-        aggregate_at: .None, column: .None, columns: 0, warnings: []
+        aggregate_at: .None, column: .None, columns: 0, spent: 0, warnings: []
     }
 }
 
@@ -268,7 +272,8 @@ pub fn Binder.finish(move b: Binder) -> Tree fails { Error } {
         for c in t.columns { columns.push(c.not_null) }
         not_null.push(move columns)
     }
-    Tree { all: b.all.clone(), calls: b.calls.clone(), slots: b.slots, params, orders, not_null }
+    let usual = b.all.collations[0].clone()
+    Tree { all: std.mem.replace(mut b.all, new_nodes(usual)), calls: b.calls.clone(), slots: b.slots, params, orders, not_null, spent: b.spent, most: b.env.most }
 }
 
 /// The column that the whole expression is, if it's nothing more.
@@ -366,7 +371,11 @@ priv fn Binder.literal(mut b: Binder, value: sql.Value, negated: bool, at: u32) 
         .Null => put_const(mut b.all, .Null, .None, at)
         .Bool(x) => put_const(mut b.all, .Bool(x), .Some(.Bool), at)
         .Int(x) => put_const(mut b.all, .Int4(if negated { -x } else { x }), .Some(.Int4), at)
-        .String(text) => put_const(mut b.all, .Text(b.ast.text(text).to_owned()), .None, at)
+        .String(text) => {
+            let len = b.ast.text(text).len()
+            b.count(len)?
+            put_const(mut b.all, .Text(b.ast.text(text).to_owned()), .None, at)
+        }
         .Number(text) => b.number(b.ast.text(text).to_owned(), negated, at)?
         .Bits(_) | .Hex(_) => fail b.cannot("bit strings", at)
     }
@@ -379,6 +388,7 @@ priv fn Binder.number(mut b: Binder, digits: str, negated: bool, at: u32) -> u32
         let small = x.to_i32()
         return if small.to_i64() == x { put_const(mut b.all, .Int4(small), .Some(.Int4), at) } else { put_const(mut b.all, .Int8(x), .Some(.Int8), at) }
     }
+    b.count(text.len())?
     let v = try { types.Value.parse(.Numeric, text, types.NO_TYPMOD, b.env)? } catch { e => fail b.value_error(e, at) }
     put_const(mut b.all, move v, .Some(.Numeric), at)
 }
@@ -751,13 +761,21 @@ fn Binder.add_cast(mut b: Binder, arg: u32, to: types.Type, typmod: i32, explici
 priv fn Binder.type_literal(mut b: Binder, id: u32, to: types.Type, typmod: i32) -> u32 fails { Error } {
     let n = b.node(id)
     let .Const { value } = n.kind else { return id }
+    b.count(heft(b.all.consts[value]))?
     let v: types.Value = if b.all.consts[value] is .Text(s) {
+        if to.is_large_to_read() && s.len() >= SHORT_ARRAY { check_big(b.spent, types.reading_room(to, s, false), b.env.most)? }
         try { types.Value.parse(to, s, if to is .Interval { typmod } else { types.NO_TYPMOD }, b.env)? } catch { e => fail b.value_error(e, n.start) }
     } else {
         .Null
     }
+    if v is .Array(_) | .Json(_) | .Jsonb(_) { b.count(heft(v))? }
     put_const(mut b.all, move v, .Some(to), n.start)
 }
+
+/// Text that's shorter doesn't make a big array.
+priv const SHORT_ARRAY: u64 = 64
+
+priv fn Binder.count(mut b: Binder, bytes: u64) fails { Error } { if bytes >= BIG { count_big(mut b.spent, bytes, b.env.most)? } }
 
 /// The first use of a parameter without a type decides it.
 priv fn Binder.type_param(mut b: Binder, id: u32, number: u32, to: types.Type, at: u32) -> u32 fails { Error } {
@@ -1285,6 +1303,34 @@ priv fn Binder.aggregate(mut b: Binder, kind: types.AggregateKind, shown: str, c
     if c.distinct { fail b.cannot("DISTINCT in an aggregate", at) }
     if c.order_by.len > 0 { fail b.cannot("ORDER BY in an aggregate", at) }
     let of: types.Type = if arg is .Some(x) { b.node(x).of ?? .Text } else { .Int8 }
-    b.calls.push(Call { kind: if args.is_empty() { .CountRows } else { kind }, arg, of, filter })
-    b.add(.Aggregate((b.calls.len() - 1).to_u32()), type_of(s.result) ?? .Text, at)
+    let call = Call { kind: if args.is_empty() { .CountRows } else { kind }, arg, of, filter }
+    let index = b.same_call(call) ?? {
+        b.calls.push(call)
+        b.calls.len() - 1
+    }
+    b.add(.Aggregate(index.to_u32()), type_of(s.result) ?? .Text, at)
+}
+
+/// The same aggregate written twice is worked out once, unless its answer can differ.
+priv fn Binder.same_call(b: Binder, x: Call) -> Option<u64> {
+    for i in 0..b.calls.len() {
+        let y = b.calls[i]
+        if x.kind == y.kind && x.of == y.of && b.is_repeated(x.arg, y.arg) && b.is_repeated(x.filter, y.filter) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Binder.is_repeated(b: Binder, x: Option<u32>, y: Option<u32>) -> bool {
+    match (x, y) {
+        (.None, .None) => true
+        (.Some(i), .Some(j)) => is_same(b.all, i, j) && !b.may_differ(i)
+        _ => false
+    }
+}
+
+priv fn Binder.may_differ(b: Binder, id: u32) -> bool {
+    let kind = b.node(id).kind
+    if kind is .Call { fixed: false, .. } || kind is .Let { value, .. } && b.may_differ(value) { return true }
+    for a in arguments(b.all, kind) { if b.may_differ(a) { return true } }
+    false
 }

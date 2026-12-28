@@ -3,6 +3,10 @@ namespace store
 
 pub linear struct OpenStore { pub store: Store, pub writer: PageWriter }
 
+/// What a database may use of the computer it's on.
+@derive(Copy)
+pub struct Means { pub memory: Memory, pub reserve: Reserve = .Share }
+
 /// Takes an opened store apart, because other packages can't. The one writer goes to `writer`.
 pub fn OpenStore.take(move o: OpenStore, mut writer: Option<PageWriter>) -> Store {
     let OpenStore { store, writer: w } = move o
@@ -20,21 +24,26 @@ pub fn create_store(path: str, options: NewFile, frames: u64, random: u32) -> Op
 
 /// As `create_store`, and keeps to a memory budget.
 pub fn create_store_in(path: str, options: NewFile, memory: Memory, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error }
-    requires is_page_size(options.page_size) && options.stamp.len() <= MAX_STAMP { ready_to_go(make_files(path, options, memory, random)?)? }
+    requires is_page_size(options.page_size) && options.stamp.len() <= MAX_STAMP { create_store_with(path, options, Means { memory }, random)? }
 
-priv fn make_files(path: str, options: NewFile, memory: Memory, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } {
-    let .Some(shares) = memory.shares(options.page_size) else { fail too_little(options.page_size) }
+/// As `create_store_in`, and says how much room on disk to set aside.
+pub fn create_store_with(path: str, options: NewFile, means: Means, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error }
+    requires is_page_size(options.page_size) && options.stamp.len() <= MAX_STAMP { ready_to_go(make_files(path, options, means, random)?)? }
+
+priv fn make_files(path: str, options: NewFile, means: Means, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } {
+    let .Some(shares) = means.memory.shares(options.page_size) else { fail too_little(options.page_size) }
     if io("look for the database", try std.sys.Fs.exists(path))? { fail .AlreadyExists }
     let log_at = log_path(path)
     if holds_data(log_at)? { fail .LogWithoutDatabase }
-    let OpenLog { log, writer: log_writer, replay: _ } = create_log(log_at, options.database, random)?
+    let OpenLog { log, writer: log_writer, replay: _ } = create_log(log_at, LogOf { database: options.database, page_size: options.page_size, bare: means.reserve is .Nothing }, random)?
     errdefer log.close()
     let made = create_file(path, NewFile { log: LogStart { from: FIRST_LSN, epoch: log.epoch }, ..options.clone() })?
     let OpenPager { pager, writer, header: _, pages, txns: _ } = open_pager(move made, shares.frames)?
-    let history = History.new(path, options.database, shares.history, 1)
+    writer.writer.bare = means.reserve is .Nothing
+    let history = History.new(path, options.database, HistoryHow { page_size: options.page_size, blocks: shares.history, first_file: 1, reserve: means.reserve })
     clear_temp(path)
     let temp = Temp.new(path, options.database ^ log.epoch, shares)
-    OpenStore { store: Store.new(move pager, Wal.new(move log, log_writer), move history, move temp, Txns.new(1), pages, FIRST_ID, shares), writer }
+    OpenStore { store: Store.new(move pager, Wal.new(move log, log_writer), move history, move temp, Txns.new(1), pages, FIRST_ID, shares, means.reserve), writer }
 }
 
 priv fn ready_to_go(move o: OpenStore) -> OpenStore needs { std.sys.Fs } fails { Error } {
@@ -72,7 +81,10 @@ priv fn is_empty_or_head(b: [u8]) -> bool {
 pub fn open_store(path: str, frames: u64, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } { open_store_in(path, .Frames { frames }, random)? }
 
 /// As `open_store`, and keeps to a memory budget.
-pub fn open_store_in(path: str, memory: Memory, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } { find_store(path, memory)?.begin(random)? }
+pub fn open_store_in(path: str, memory: Memory, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } { open_store_with(path, Means { memory }, random)? }
+
+/// As `open_store_in`, and says how much room on disk to set aside.
+pub fn open_store_with(path: str, means: Means, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } { find_store_with(path, means)?.begin(random)? }
 
 /// Brings a database to where its log ends. Everything that can refuse it has been checked, so this is the first to write (R43).
 pub fn FoundStore.begin(move f: FoundStore, random: u32) -> OpenStore needs { std.sys.Fs } fails { Error } {
@@ -80,7 +92,7 @@ pub fn FoundStore.begin(move f: FoundStore, random: u32) -> OpenStore needs { st
     let Joined { store: s, writer, replay } = (move f).join(random)?
     errdefer s.close()
     remove_redo_files(path)?
-    let r = Redone.new(path, s.pager.file.database, s.pager.cache.frames() * s.page_size())
+    let r = Redone.new(path, s.pager.file.database, s.page_size(), s.pager.cache.frames() * s.page_size())
     defer r.close()
     let top_file = writer.header().next_history - 1
     let found = s.replay_all(mut writer, mut replay, mut r, mut top_file)?
@@ -97,22 +109,25 @@ pub fn FoundStore.begin(move f: FoundStore, random: u32) -> OpenStore needs { st
         s.finish_all(mut writer, left, mut r)?
         s.checkpoint(mut writer)?
     }
-    // Only now can't the next opening want an old version any more, if this one is cut short.
-    for file in files { s.history.take_over(file)? }
+    // Only now can't the next opening want an old version any more, if this one is cut short. What couldn't be undone still
+    // needs its own, which are no newer than its last change.
+    let needed: u64 = 0
+    for (_, info) in s.txns.all() { if info.done.at is .Some(at) { needed = std.num.max(needed, at.file) } }
+    for file in files { if file > needed { s.history.take_over(file)? } }
     s.prepare_disk(mut writer)?
     OpenStore { store: move s, writer }
 }
 
 /// Makes room for the first changes. A full disk is no reason not to open: rows can still be read, and deleted.
 priv fn Store.prepare_disk(s: Store, mut w: PageWriter) needs { std.sys.Fs } fails { Error } {
-    s.grow_ahead(mut w)?
+    let _ = s.grow_ahead(mut w)?
     if (try s.history.make_ready()) is .Err(e) && !e.is_disk_full() { fail e }
 }
 
 priv linear struct Joined { store: Store, writer: PageWriter, replay: Replay }
 
 /// A database or a backup that's open and can be used, and that nothing has changed yet.
-pub linear struct FoundStore { priv path: str, priv memory: Memory, priv stamp: Vec<u8>, priv files: FoundFiles }
+pub linear struct FoundStore { priv path: str, priv means: Means, priv stamp: Vec<u8>, priv files: FoundFiles }
 
 priv linear enum FoundFiles { Database { d: FoundDatabase }, Backup { b: FoundBackup } }
 
@@ -120,14 +135,17 @@ priv linear struct FoundDatabase { priv pages: OpenPager, priv shares: Shares, p
 
 /// Opens a database and checks everything that may be a reason to refuse it, without writing anything (R43). `stamp` is there for
 /// whoever has reasons of its own.
-pub fn find_store(path: str, memory: Memory) -> FoundStore needs { std.sys.Fs } fails { Error } {
+pub fn find_store(path: str, memory: Memory) -> FoundStore needs { std.sys.Fs } fails { Error } { find_store_with(path, Means { memory })? }
+
+/// As `find_store`, and says how much room on disk to set aside once it's used.
+pub fn find_store_with(path: str, means: Means) -> FoundStore needs { std.sys.Fs } fails { Error } {
     let stamp: Vec<u8> = []
-    let files = find_files(path, memory, mut stamp)?
-    FoundStore { path: path.clone(), memory, stamp, files: move files }
+    let files = find_files(path, means, mut stamp)?
+    FoundStore { path: path.clone(), means, stamp, files: move files }
 }
 
-priv fn find_files(path: str, memory: Memory, mut stamp: Vec<u8>) -> FoundFiles needs { std.sys.Fs } fails { Error } {
-    match try find_database(path, memory) {
+priv fn find_files(path: str, means: Means, mut stamp: Vec<u8>) -> FoundFiles needs { std.sys.Fs } fails { Error } {
+    match try find_database(path, means) {
         .Ok(d) => {
             stamp = d.pages.header.stamp.clone()
             return .Database { d: move d }
@@ -135,14 +153,14 @@ priv fn find_files(path: str, memory: Memory, mut stamp: Vec<u8>) -> FoundFiles 
         .Err(.IsBackup) => ()
         .Err(e) => fail e
     }
-    match find_backup(path, memory)? {
+    match find_backup(path, means.memory)? {
         .Some(b) => {
             stamp = b.stamp()
             .Backup { b: move b }
         }
         // Someone else has just made a database of it.
         .None => {
-            let d = find_database(path, memory)?
+            let d = find_database(path, means)?
             stamp = d.pages.header.stamp.clone()
             .Database { d: move d }
         }
@@ -154,7 +172,7 @@ pub fn FoundStore.stamp(f: FoundStore) -> Vec<u8> { f.stamp.clone() }
 
 /// Leaves it as it was.
 pub fn FoundStore.close(move f: FoundStore) needs { std.sys.Fs } {
-    let FoundStore { path: _, memory: _, stamp: _, files } = move f
+    let FoundStore { path: _, means: _, stamp: _, files } = move f
     match move files {
         .Database { d } => (move d).close()
         .Backup { b } => (move b).close()
@@ -176,43 +194,44 @@ priv fn open_pager_in(move opened: Opened, found: Option<Shares>) -> OpenPager n
     fail too_little(page_size)
 }
 
-priv fn find_database(path: str, memory: Memory) -> FoundDatabase needs { std.sys.Fs } fails { Error } {
+priv fn find_database(path: str, means: Means) -> FoundDatabase needs { std.sys.Fs } fails { Error } {
     let opened = find_file(path)?
     let page_size = opened.file.page_size
-    let found = memory.shares(page_size)
+    let found = means.memory.shares(page_size)
     let OpenPager { pager, writer, header, pages, txns } = open_pager_in(move opened, found)?
     errdefer pager.close()
     let .Some(shares) = found else { fail too_little(page_size) }
     if !is_txn_list(txns) { fail .HeaderDamaged }
-    let log = find_log(log_path(path), header.database, LogStart { from: header.replay_from, epoch: header.epoch })?
+    let log = find_log(log_path(path), LogOf { database: header.database, page_size, bare: means.reserve is .Nothing }, LogStart { from: header.replay_from, epoch: header.epoch })?
     FoundDatabase { pages: OpenPager { pager: move pager, writer, header, pages, txns }, shares, log: move log }
 }
 
 /// A backup becomes an ordinary database first.
 priv fn FoundStore.join(move f: FoundStore, random: u32) -> Joined needs { std.sys.Fs } fails { Error } {
-    let FoundStore { path, memory, stamp: _, files } = move f
+    let FoundStore { path, means, stamp: _, files } = move f
     match move files {
-        .Database { d } => (move d).join(path, random)?
+        .Database { d } => (move d).join(path, means, random)?
         .Backup { b } => {
             (move b).unpack(path)?
-            find_database(path, memory)?.join(path, random)?
+            find_database(path, means)?.join(path, means, random)?
         }
     }
 }
 
 /// The first writes to a database that's opened: its headers, and then a new epoch in its log.
-priv fn FoundDatabase.join(move d: FoundDatabase, path: str, random: u32) -> Joined needs { std.sys.Fs } fails { Error } {
+priv fn FoundDatabase.join(move d: FoundDatabase, path: str, means: Means, random: u32) -> Joined needs { std.sys.Fs } fails { Error } {
     let FoundDatabase { pages: found, shares, log: old_log } = move d
     let OpenPager { pager, writer, header, pages, txns: list } = move found
     errdefer pager.close()
     writer.writer.confirm(pager.file) catch { e => { old_log.close(); fail e } }
     let OpenLog { log, writer: log_writer, replay } = old_log.begin(random)?
-    let history = History.new(path, header.database, shares.history, header.next_history)
+    writer.writer.bare = means.reserve is .Nothing
+    let history = History.new(path, header.database, HistoryHow { page_size: header.page_size, blocks: shares.history, first_file: header.next_history, reserve: means.reserve })
     clear_temp(path)
     let temp = Temp.new(path, header.database ^ log.epoch, shares)
     let txns = Txns.new(header.next_txn)
     let _ = txns.load(list)
-    let s = Store.new(move pager, Wal.new(move log, log_writer), move history, move temp, move txns, pages, header.next_id, shares)
+    let s = Store.new(move pager, Wal.new(move log, log_writer), move history, move temp, move txns, pages, header.next_id, shares, means.reserve)
     Joined { store: move s, writer, replay }
 }
 
@@ -336,19 +355,52 @@ priv fn Store.show_all(s: Store) -> Vec<(u64, TxnInfo)> {
     s.txns.all()
 }
 
-/// Undoes what didn't commit, and finishes cleaning up after what did.
+/// Undoes what didn't commit, and finishes cleaning up after what did. All this needs is on disk since before the last
+/// checkpoint, so one that needs a page that can't be read can wait, and only its own rows stay locked (R45).
 priv fn Store.finish_all(s: Store, mut pw: PageWriter, left: Vec<(u64, TxnInfo)>, mut old: Redone) needs { std.sys.Fs } fails { Error } {
     let w = Worker.new(s.page_size(), 16)
     for (txn, info) in left {
         let tries: u64 = 0
         if info.state is .Open {
             let t = Txn { id: txn, last: info.done.at, ..Txn.new() }
-            while (try s.roll_back(mut w, mut t)) is .Err(stop) { s.help(mut w, mut pw, stop, txn, mut old, mut tries)? }
+            while (try s.roll_back(mut w, mut t)) is .Err(stop) { if !s.help_or_leave(mut w, mut pw, stop, txn, mut old, mut tries)? { break } }
         } else {
             let c = Cleaner.resume(txn, info.done)
-            while (try s.clean(mut w, mut c)) is .Err(stop) { s.help(mut w, mut pw, stop, txn, mut old, mut tries)? }
+            while (try s.clean(mut w, mut c)) is .Err(stop) { if !s.help_or_leave(mut w, mut pw, stop, txn, mut old, mut tries)? { break } }
         }
     }
+}
+
+/// False if the transaction must be left as it is.
+priv fn Store.help_or_leave(s: Store, mut w: Worker, mut pw: PageWriter, stop: Stop, txn: u64, mut old: Redone, mut tries: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    match try s.help(mut w, mut pw, stop, txn, mut old, mut tries) {
+        .Ok(_) => true
+        .Err(e) => {
+            if !e.is_bad_page() { fail e }
+            s.left.with { mut all => all.push(LeftOver { txn, why: e, gone_at: .None }) }
+            false
+        }
+    }
+}
+
+/// The transactions that opening couldn't undo, for whoever tries again. Call it before any other begins.
+pub fn Store.unfinished(s: Store) -> Vec<Txn> {
+    let out: Vec<Txn> = []
+    for (txn, info) in s.txns.all() { if info.state is .Open { out.push(Txn { id: txn, last: info.done.at, ..Txn.new() }) } }
+    out
+}
+
+/// A backup would lack the old versions that these need.
+fn Store.check_none_left(s: Store) fails { Error } {
+    let why = s.left.with { mut all => s.why_left(mut all) }
+    if why is .Some(e) { fail e }
+}
+
+priv fn Store.why_left(s: Store, mut all: Vec<LeftOver>) -> Option<Error> {
+    for i in 0..all.len() { if all[i].gone_at is .None && s.txns.look(all[i].txn) is .None { all[i].gone_at = .Some(s.log_end()) } }
+    let flushed = s.wal.log.flushed()
+    all.retain { x => !(x.gone_at is .Some(at) && at <= flushed) }
+    if all.len() > 0 { .Some(all[0].why.clone()) } else { .None }
 }
 
 /// Removes what a step stopped for.

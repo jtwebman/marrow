@@ -29,11 +29,11 @@ Report to the user in plain words: what works now, what you measured, what's nex
 - **Git:** commit to `main` and push after each finished task. The repo (`jtwebman/marrow`) is **public**, so never commit secrets, personal details or anything from another private project. Don't publish a release or force-push unless the user asks. Keep `README.md` honest about what works. License is MIT; only take code from sources that allow that, and keep their notices.
 
 ## Blood
-Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of it is probably wrong. Load the `blood` skill in `.claude/skills/blood/SKILL.md` before writing any Blood, and use `blood guide [topic]` (language, ownership, effects, testing, concurrency, traps, perf, packages) and `blood map --sig std/bytes.blood` for exact signatures.
+Pinned to **0.0.25 with our own fixes** (`scripts/blood.pin`). It's pre-alpha and changes almost daily, so your memory of it is probably wrong. Load the `blood` skill in `.claude/skills/blood/SKILL.md` before writing any Blood, and use `blood guide [topic]` (language, ownership, effects, testing, concurrency, traps, perf, packages) and `blood map --sig std/bytes.blood` for exact signatures.
 
 - **Loop:** `blood check`, `blood test`, then `blood lint` at the end. Fuzz with `blood test --fuzz 30s TARGET`. Profile with `blood profile`.
 - **Testing rhythm** (the user's call, 2026-12-27): don't run everything for every small change. While working, run only the tests that reach what you changed. After about 30 minutes of work, merge the finished branches and run the full set once: all three machines, fuzzing, long random crash runs. Fix what it finds, then commit and push. Run long fuzzing in the background while you write the next piece. Nothing is `done` until it has been through the full set. The tests with other people's libraries (`scripts/drivers.sh`, `scripts/compat.sh`) aren't part of it: they run before each release, and while working on what one of them needs.
-- **Upgrading:** check daily with `gh release list -R anomalyco/blood -L 5`, because it often releases several times a day. If there's a newer release, move to the latest and fix whatever breaks, in its own commit. Read every skipped release's `UPGRADE.md`, change the pin everywhere (`git grep` the old number, including `docker/Dockerfile`), replace `.claude/skills/blood/` with the copy from the new install, and rerun every test on Windows and Linux. Recheck "Things that already bit us" below. If a release has a bug that stops us, fix it as under **Bugs in Blood**, and stay put only until that's done.
+- **Upgrading:** check daily with `gh release list -R anomalyco/blood -L 5`, because it often releases several times a day. If there's a newer release, move to the latest and fix whatever breaks, in its own commit. Read every skipped release's `UPGRADE.md`, change the pin everywhere (`git grep` the old number, including `docker/Dockerfile`), replace `.claude/skills/blood/` with the copy from the new install, and move the fork's `marrow` branch to the new release with those of our fixes that it lacks, put its commit in `scripts/blood.pin`, and rerun every test on Windows and Linux. Recheck "Things that already bit us" below. If a release has a bug that stops us, fix it as under **Bugs in Blood**, and stay put only until that's done.
 - **Bugs in Blood: fix them, no workarounds.** As soon as one shows up, before going on with what hit it: 1. keep the code that shows it as it is. 2. Make a small program that shows it on the newest release. 3. Find the cause and fix it, with a test in Blood's own suite, on a branch of the user's fork (`jtwebman/blood`) in a clone of its own, never in `../blood`. 4. Open an issue at `anomalyco/blood` with the small program and a link to the diff. 5. Put the fix on the fork's `marrow` branch, build Marrow with that, and go on with the code as it was first written. If it turns out that Blood is right and our code is wrong, say so and why. **No pull requests:** they don't take them from outside. First search their issues and the newest release, in case it's known or fixed. Marrow builds with the newest release plus our fixes until a release has them (S0-C). When one does, drop ours.
 - **Compiler source and docs:** `../blood`. That checkout is newer than our pin, so read files with `git show v0.0.25:path`.
 
@@ -133,6 +133,14 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - Two `scripts/linux.sh` runs from one checkout cancel each other too. Copy the sources to a folder of their own for each.
 - `str.clear()` in code that a `std.Tape` test reaches makes Blood refuse the test. Assign `""`.
 - `a ?? b is .X` reads as `a ?? (b is .X)`. Write `(a ?? b) is .X`.
+- `faultdisk.Control.arm` counts from the moment it's armed, and `.ReadError` also hits plain opens and flushes of a folder.
+- `for x in move xs` hands over the elements.
+- `std.perf.heap_bytes` is all that was ever allocated, not what's in use.
+- `std.text.reserve` before every append makes it quadratic.
+- A test that only looks for `53200` doesn't show that the memory was counted before it was taken. Check what was allocated too.
+- An unoptimised build gives every branch of a function its own place on the stack, so split functions that call themselves for each level of a query.
+- Time things in Docker with a monotonic clock. The wall clock there jumps by seconds.
+- Two containers from one checkout cancel each other's tests, and stopping `linux.sh` leaves its container running.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
 ### Useful facts, checked on 0.0.25
