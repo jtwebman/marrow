@@ -529,11 +529,29 @@ Before step 5, because everything should work before we test connections and spe
 - order of work: 1. `GROUP BY` with columns, positions, output names and expressions, `HAVING`, and columns that a grouped primary key settles. 2. `SELECT DISTINCT` and `DISTINCT ON`. 3. `DISTINCT` and `ORDER BY` inside aggregates, `array_agg` and `string_agg`. 4. `ROLLUP`, `CUBE`, `GROUPING SETS`. Each with random comparisons.
 - note: 1 and 2 are done. 3 waits for S4-1f, since those answers grow with their rows and must be counted.
 
-### S6-3 Subqueries, `WITH` and set operations
-- status: todo
+### S6-3 Subqueries and set operations
+- status: doing
 - deps: S6-1
-- do: Subqueries in expressions and in `FROM`, correlated ones too, `EXISTS`, `IN`, `ANY`, `ALL`, `LATERAL`, `WITH` (recursive and with changes), `UNION`, `INTERSECT`, `EXCEPT` and `VALUES` anywhere.
+- do: Subqueries in expressions and in `FROM`, correlated ones too, `EXISTS`, `IN`, `ANY`, `ALL`, `LATERAL`, `UNION`, `INTERSECT`, `EXCEPT` and `VALUES` anywhere in a query.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), with several levels of nesting.
+
+### S6-3c `WITH`
+- status: todo
+- deps: S6-3
+- do: `WITH` in queries and in front of `INSERT`, `UPDATE` and `DELETE`, also `RECURSIVE`. Each is worked out once and only as far as it's read, so that a `LIMIT` ends an endless one. What's read once, right there, runs like a query in `FROM`. Those that change rows come with S6-3d. Then `SEARCH` and `CYCLE`.
+- done when: random ones, nested, read several times and recursive, give the same rows as stock, also with little memory and in the temporary file.
+
+### S6-3d Queries in statements that change rows
+- status: todo
+- deps: S6-3c
+- do: Subqueries in `UPDATE`, `DELETE` and `RETURNING`, and `WITH x AS (DELETE .. RETURNING ..)`. All parts of a statement see the rows as they were before it, so the storage must tell a statement's own changes apart.
+- done when: random ones give the same rows as stock, with several clients at once and after a conflict too.
+
+### S6-3e Fast subqueries
+- status: todo
+- deps: S6-3
+- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. Then `(a, b) IN (..)` and aggregates of the query around.
+- done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
 - status: todo
