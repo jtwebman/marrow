@@ -64,7 +64,7 @@ priv fn Parser.select_part(mut p: Parser) -> Id<Select> fails { Error } {
             let sources = p.list_of(table)
             let star = p.add(.Column { names: Names {}, star: true }, NOWHERE)?
             let targets = p.list_of(append(mut p.ast.targets, Target { expr: star, name: .None, at: NOWHERE }))
-            p.add_select(Select { body: .Query { distinct: .No, targets, sources, filter: .None, group_by: List {}, distinct_groups: false, having: .None } })?
+            p.add_select(Select { body: .Query { distinct: .No, targets, sources, filter: .None, group_by: List {}, distinct_groups: false, having: .None, windows: List {} } })?
         }
         _ => fail p.unexpected()
     }
@@ -168,17 +168,8 @@ priv fn Parser.query(mut p: Parser) -> Id<Select> fails { Error } {
     let filter = p.where_clause()?
     let (group_by, distinct_groups) = if p.eat(.Group) { p.group_by()? } else { (List<Expr> {}, false) }
     let having: Option<Id<Expr>> = if p.eat(.Having) { .Some(p.expr()?) } else { .None }
-    if p.tok() is .Window {
-        p.cannot("window functions", p.at())
-        let _ = p.skip()
-        loop {
-            let _ = p.name()?
-            let _ = p.expect(.As)?
-            p.window()?
-            if !p.eat(.Comma) { break }
-        }
-    }
-    p.add_select(Select { body: .Query { distinct, targets, sources, filter, group_by, distinct_groups, having } })?
+    let windows: List<Window> = if p.eat(.Window) { p.window_clause()? } else { List {} }
+    p.add_select(Select { body: .Query { distinct, targets, sources, filter, group_by, distinct_groups, having, windows } })?
 }
 
 pub fn Parser.where_clause(mut p: Parser) -> Option<Id<Expr>> fails { Error } { if p.eat(.Where) { .Some(p.expr()?) } else { .None } }
@@ -578,7 +569,7 @@ priv fn Parser.table_or_function(mut p: Parser) -> Id<From> fails { Error } {
     if p.tok() is .LParen {
         if path.names.len == 1 && !t.is_function_name() || path.star || path.steps.len > 0 { fail p.unexpected() }
         let (call, _) = p.call_args(path.names)?
-        return p.function_source(p.list_of(p.add_call(call, t.from)?), t.from)?
+        return p.function_source(p.add_call(call, t.from)?, t.from)?
     }
     let table = p.table_of(path, t.from, false)?
     let _ = p.eat(.Star)
@@ -594,13 +585,18 @@ priv fn Parser.from_function(mut p: Parser) -> Id<From> fails { Error } {
         fail p.cannot_parse(if t.tok is .Xmltable { "XMLTABLE()" } else { "JSON_TABLE()" }, t.from)
     }
     let call = p.bare_call()?
-    p.function_source(p.list_of(call), t.from)?
+    p.function_source(call, t.from)?
 }
 
-priv fn Parser.function_source(mut p: Parser, calls: List<Expr>, at: u32) -> Id<From> fails { Error } {
+priv fn Parser.function_source(mut p: Parser, call: Id<Expr>, at: u32) -> Id<From> fails { Error } {
+    let one = append(mut p.ast.row_sources, RowSource { call })
+    p.function_sources(p.list_of(one), false, at)?
+}
+
+priv fn Parser.function_sources(mut p: Parser, calls: List<RowSource>, listed: bool, at: u32) -> Id<From> fails { Error } {
     let ordinality = p.eat(.WithLa)
     if ordinality { let _ = p.expect(.Ordinality)? }
-    let item = p.add_from(.Function { calls, ordinality }, at)?
+    let item = p.add_from(.Function { calls, listed, ordinality, columns: List {} }, at)?
     p.function_alias(item)?
     item
 }
@@ -613,12 +609,12 @@ priv fn Parser.rows_from(mut p: Parser) -> Id<From> fails { Error } {
     let mark = p.mark()
     loop {
         let call = p.bare_call()?
-        p.push(call)
-        if p.eat(.As) { p.column_types()? }
+        let columns: List<Column> = if p.eat(.As) { p.column_definitions()? } else { List {} }
+        p.push(append(mut p.ast.row_sources, RowSource { call, columns }))
         if !p.eat(.Comma) { break }
     }
     let _ = p.expect(.RParen)?
-    p.function_source(p.list_since(mark), at)?
+    p.function_sources(p.list_since(mark), true, at)?
 }
 
 /// A function call that can't have OVER or FILTER.
@@ -640,30 +636,38 @@ pub fn Parser.function_name(mut p: Parser) -> Names fails { Error } {
     path.names
 }
 
-/// `AS (a int, b text)`'s list, after AS: a function's column definitions.
-priv fn Parser.column_types(mut p: Parser) fails { Error } {
-    p.cannot("column definition lists", p.at())
+/// `AS (a int, b text)`'s list, after AS.
+priv fn Parser.column_definitions(mut p: Parser) -> List<Column> fails { Error } {
     let _ = p.expect(.LParen)?
+    let mark = p.mark()
     loop {
-        let _ = p.name()?
-        let _ = p.type_name()?
-        if p.eat(.Collate) { let _ = p.dotted_name()? }
+        let at = p.at()
+        let name = p.name()?
+        let type_name = p.type_name()?
+        let collation_at = p.at()
+        let collation: Option<Names> = if p.eat(.Collate) { .Some(p.dotted_name()?) } else { .None }
+        p.push(append(mut p.ast.columns, Column { name, type_name, collation, collation_at, constraints: List {}, at }))
         if !p.eat(.Comma) { break }
     }
     let _ = p.expect(.RParen)?
+    p.list_since(mark)
+}
+
+priv fn Parser.define_columns(mut p: Parser, item: Id<From>) fails { Error } {
+    let list = p.column_definitions()?
+    if p.ast.from(item).source is .Function { calls, listed, ordinality, .. } { p.ast.froms[item.at].source = .Function { calls, listed, ordinality, columns: list } }
 }
 
 priv fn Parser.function_alias(mut p: Parser, item: Id<From>) fails { Error } {
     let has_as = p.eat(.As)
-    if has_as && p.tok() is .LParen { return p.column_types()? }
+    if has_as && p.tok() is .LParen { return p.define_columns(item)? }
     if !has_as && !p.cur.is_column_name() { return }
     let name = p.name()?
     let columns = Names {}
     if p.tok() is .LParen {
         let next = p.peek()
         let is_name = p.ahead is .Some(t) && t.is_column_name()
-        if next is .RParen || !is_name || !(p.peek2() is .Comma | .RParen) { return p.column_types()? }
-        columns = p.names_in_parens()?
+        if next is .RParen || !is_name || !(p.peek2() is .Comma | .RParen) { p.define_columns(item)? } else { columns = p.names_in_parens()? }
     }
     p.ast.froms[item.at].alias = .Some(Alias { name, columns })
 }
@@ -812,81 +816,4 @@ priv fn Parser.constant(mut p: Parser) fails { Error } {
     if !plain && !p.cur.is_column_name() && !p.cur.is_function_name() { fail p.unexpected() }
     let e = p.simple()?
     if !(p.ast.expr(e) is .Const { .. } | .Cast { .. }) { fail p.unexpected() }
-}
-
-// Windows, which we can't do yet either
-
-const FROM_START: u8 = 1
-const BEFORE: u8 = 2
-const CURRENT: u8 = 3
-const AFTER: u8 = 4
-const TO_END: u8 = 5
-
-/// `(name PARTITION BY a ORDER BY b ROWS ..)`
-pub fn Parser.window(mut p: Parser) fails { Error } {
-    let _ = p.expect(.LParen)?
-    if p.cur.is_column_name() && !(p.tok() is .Partition | .Range | .Rows | .Groups) { let _ = p.skip() }
-    if p.eat(.Partition) {
-        let _ = p.expect(.By)?
-        let _ = p.expr_list()?
-    }
-    if p.tok() is .Order { let _ = p.order_by()? }
-    if p.tok() is .Range | .Rows | .Groups {
-        let _ = p.skip()
-        p.frame()?
-    }
-    let _ = p.expect(.RParen)?
-}
-
-priv fn Parser.frame(mut p: Parser) fails { Error } {
-    let between = p.tok() is .Between && !p.names_frame_start()
-    if between {
-        let _ = p.skip()
-        if p.tok() is .Between | .Like | .Ilike | .Similar | .NotLa { fail p.unexpected() }
-    }
-    let start_at = p.at()
-    let start = p.frame_end()?
-    let end = CURRENT
-    let end_at = start_at
-    if between {
-        let _ = p.expect(.And)?
-        end_at = p.at()
-        end = p.frame_end()?
-    }
-    if start == TO_END { fail p.early_refusal(.Windowing, "frame start cannot be UNBOUNDED FOLLOWING", start_at) }
-    if end == FROM_START { fail p.early_refusal(.Windowing, "frame end cannot be UNBOUNDED PRECEDING", end_at) }
-    if start == CURRENT && end == BEFORE { fail p.early_refusal(.Windowing, "frame starting from current row cannot have preceding rows", end_at) }
-    if start == AFTER && end <= CURRENT {
-        fail p.early_refusal(.Windowing, if between { "frame starting from following row cannot have preceding rows" } else { "frame starting from following row cannot end with current row" }, end_at)
-    }
-    if p.eat(.Exclude) {
-        if p.eat(.Current) { let _ = p.expect(.Row)? } else if !p.eat(.Group) && !p.eat(.Ties) {
-            let _ = p.expect(.No)?
-            let _ = p.expect(.Others)?
-        }
-    }
-}
-
-/// Whether the BETWEEN here is a column: what follows can only go on with an expression.
-priv fn Parser.names_frame_start(mut p: Parser) -> bool {
-    p.peek() is .Dot | .LBracket | .ColonColon | .Star | .Slash | .Percent | .Caret | .Less | .Greater | .Equal | .LessEq | .GreaterEq | .NotEq | .And | .Or | .Is | .Isnull | .Notnull | .In | .Collate
-}
-
-priv fn Parser.frame_end(mut p: Parser) -> u8 fails { Error } {
-    let tok = p.tok()
-    let next = p.peek()
-    if tok is .Unbounded && next is .Preceding | .Following {
-        let _ = p.skip()
-        let _ = p.skip()
-        return if next is .Preceding { FROM_START } else { TO_END }
-    }
-    if tok is .Current && next is .Row {
-        let _ = p.skip()
-        let _ = p.skip()
-        return CURRENT
-    }
-    let _ = p.expr()?
-    if p.eat(.Preceding) { return BEFORE }
-    let _ = p.expect(.Following)?
-    AFTER
 }

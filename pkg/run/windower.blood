@@ -1,0 +1,489 @@
+/// Window functions at work. Every step may stop, and goes on from there when it's done again.
+namespace run
+
+struct Windower {
+    rows: Partition
+    purse: Purse
+    /// The current row's number in its partition, and whether it was read.
+    now: u64
+    is_read: bool
+    current: Bookmark
+    /// The current row's peers, and the ends of those.
+    peers: Vec<Peers>
+    ends: Vec<Scout>
+    frames: Vec<Framer>
+    jobs: Vec<Jobber>
+    /// The offsets of the frames, once there was a row.
+    far: Vec<types.Value>
+    /// What the functions gave for the current row.
+    answers: Vec<types.Value>
+    row: Vec<types.Value>
+}
+
+@derive(Copy)
+priv enum Placing { Nothing, Start, Both }
+
+struct Framer {
+    placed: Placing
+    /// The frame's first row, and the one after its last, which may be before it.
+    start: Scout
+    end: Scout
+    /// The rows that were added up: from the first of these to before the second, without what's excluded for row `for_row`.
+    first: u64
+    next: u64
+    for_row: u64
+    adder: Bookmark
+    /// Reads the rows that are taken out again.
+    leaver: Bookmark
+    /// Whether there's a sum already, and whether the adder must still go to `first`.
+    has_sums: bool
+    is_new: bool
+    counter: expr.Counter
+    sums: expr.Sums
+    /// What they come to, if nothing was added since.
+    told: Option<Vec<types.Value>>
+}
+
+struct Jobber {
+    machines: Vec<expr.Machine>
+    cursor: Bookmark
+    /// What it was told besides, for the current row: how many rows away, or which one of the frame.
+    number: Option<types.Value>
+    /// For `ntile`, in how many parts the partition goes.
+    parts: u64
+    /// How far back `lag` and `lead` look from the current row, if that's known.
+    back: Option<u64>
+    /// The value of the row that it was asked for last.
+    known: Option<(u64, types.Value)>
+}
+
+fn Windower.new(steps: Steps, p: Windowing, x: With, share: u64) -> Windower {
+    let k = Windower { rows: Partition.new(steps, p, x, share), purse: Purse.new(share / 8), now: 0, is_read: false, current: Bookmark.new(), peers: [], ends: [], frames: [], jobs: [], far: [], answers: [], row: [] }
+    for _ in p.peers {
+        k.peers.push(Peers { start: 0, group: 0 })
+        k.ends.push(Scout.new())
+    }
+    for f in p.frames { k.frames.push(Framer { placed: .Nothing, start: Scout.new(), end: Scout.new(), first: 0, next: 0, for_row: 0, adder: Bookmark.new(), leaver: Bookmark.new(), has_sums: false, is_new: false, counter: expr.Counter.new(f.totals, x.params), sums: expr.Sums.none(), told: .None }) }
+    for c in p.calls {
+        let own: Vec<expr.Machine> = []
+        for a in c.args { own.push(expr.Machine.new(a, x.params)) }
+        k.jobs.push(Jobber { machines: own, cursor: Bookmark.new(), number: .None, parts: 0, back: .None, known: .None })
+    }
+    k
+}
+
+fn Windower.close(mut k: Windower, s: store.Store) {
+    k.leave_partition(s)
+    k.rows.close(s)
+    k.far.clear()
+    k.row.clear()
+    k.purse.close(s)
+}
+
+fn Windower.settle(mut k: Windower, s: store.Store) {
+    k.rows.settle(s)
+    k.purse.settle(s)
+}
+
+priv fn Framer.start_over(mut f: Framer, s: store.Store, mut reel: Reel) {
+    f.start.close(s, mut reel)
+    f.end.close(s, mut reel)
+    f.adder.close(s, mut reel)
+    f.leaver.close(s, mut reel)
+    f.placed = .Nothing
+    f.first = 0
+    f.next = 0
+    f.has_sums = false
+    f.sums = expr.Sums.none()
+    f.told = .None
+}
+
+/// Forgets everything about the rows on the reel.
+priv fn Windower.leave_partition(mut k: Windower, s: store.Store) {
+    k.current.close(s, mut k.rows.reel)
+    for i in 0..k.ends.len() { k.ends[i].close(s, mut k.rows.reel) }
+    for i in 0..k.frames.len() { k.frames[i].start_over(s, mut k.rows.reel) }
+    for i in 0..k.jobs.len() {
+        k.jobs[i].cursor.close(s, mut k.rows.reel)
+        k.jobs[i].number = .None
+        k.jobs[i].parts = 0
+        k.jobs[i].known = .None
+    }
+    k.answers.clear()
+    k.is_read = false
+    k.now = 0
+    k.rows.start_over(s)
+    k.end_row()
+}
+
+/// Drops the big values of whatever is done with.
+@inline
+priv fn Windower.end_row(mut k: Windower) { if k.purse.is_loaded() { k.shed() } }
+
+@inline(never)
+priv fn Windower.shed(mut k: Windower) {
+    let kept = expr.heft_of(k.current.row) + expr.heft_of(k.answers) + expr.heft_of(k.far)
+    for i in 0..k.frames.len() { kept += k.frames[i].shed() }
+    for i in 0..k.jobs.len() { kept += k.jobs[i].shed() }
+    k.purse.let_go(kept)
+}
+
+/// Answers how much it keeps.
+priv fn Framer.shed(mut f: Framer) -> u64 {
+    f.counter.shed()
+    let kept = expr.heft_of(f.start.cursor.row) + expr.heft_of(f.end.cursor.row) + expr.heft_of(f.adder.row) + expr.heft_of(f.leaver.row) + f.sums.heft()
+    if f.told is .Some(all) { kept += expr.heft_of(all) }
+    kept
+}
+
+priv fn Jobber.shed(mut j: Jobber) -> u64 {
+    for m in 0..j.machines.len() { j.machines[m].shed() }
+    let kept = expr.heft_of(j.cursor.row)
+    if j.known is .Some((_, v)) { kept += expr.heft(v) }
+    kept
+}
+
+fn Windower.step(mut k: Windower, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    while !out.is_full() {
+        if k.purse.is_tired() { fail .Again }
+        if !k.turn_to_next(s, mut w, v, mut h, steps, p, x)? { return false }
+        while k.answers.len() < p.calls.len() {
+            let i = k.answers.len()
+            let answer = k.work_out(s, mut w, v, mut h, steps, p, x, i)?
+            k.answers.push(answer)
+            k.jobs[i].number = .None
+            k.end_row()
+        }
+        for i in p.kept { k.purse.push(s, mut k.row, k.current.row[i])? }
+        for i in 0..k.answers.len() { k.row.push(std.mem.replace(mut k.answers[i], .Null)) }
+        k.answers.clear()
+        k.purse.hand_over(mut out, mut k.row)
+        k.end_row()
+        k.now += 1
+        k.is_read = false
+    }
+    true
+}
+
+/// Reads the next row, of the next partition if there's one. False if there's none.
+priv fn Windower.turn_to_next(mut k: Windower, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With) -> bool fails { store.Stop, expr.Error } {
+    if k.is_read { return true }
+    while !k.rows.has_row(s, mut w, v, mut h, steps, p, x, k.now)? {
+        if k.rows.is_last() { return false }
+        k.leave_partition(s)
+    }
+    if k.far.len() < p.offsets.len() { k.read_offsets(s, p, x)? }
+    if !k.rows.reel.jumps { k.rows.reel.drop_before(k.wanted(p)) }
+    k.rows.reel.go_to(s, mut k.current, k.now)?
+    k.rows.reel.read(s, mut k.current, mut k.purse)?
+    for i in 0..k.peers.len() { k.peers[i] = k.rows.reel.peers(k.current, i) }
+    for i in 0..k.frames.len() { k.frames[i].placed = .Nothing }
+    k.is_read = true
+    true
+}
+
+/// The first row that this one or a later one may look at.
+priv fn Windower.wanted(k: Windower, p: Windowing) -> u64 {
+    let least = k.now
+    for i in 0..p.frames.len() {
+        if !(p.frames[i].start is .First && p.frames[i].without is .Nothing) { least = std.num.min(least, k.frames[i].start.at) }
+        least = std.num.min(least, k.frames[i].end.at)
+        if p.frames[i].has_totals { least = std.num.min(least, k.frames[i].next) }
+        if p.frames[i].takes_back { least = std.num.min(least, k.frames[i].first) }
+    }
+    for i in 0..p.calls.len() {
+        let f = p.calls[i].frame
+        match p.calls[i].does {
+            .Lag | .Lead => least = least.saturating_sub(k.jobs[i].back ?? std.u64.MAX)
+            .First | .Nth => if !(p.frames[f].start is .First && k.jobs[i].known.is_some()) { least = std.num.min(least, k.frames[f].start.at) }
+            .Last => least = std.num.min(least, k.frames[f].end.at.saturating_sub(1))
+            _ => ()
+        }
+    }
+    least
+}
+
+// ---- frames ----
+
+priv fn Windower.read_offsets(mut k: Windower, s: store.Store, p: Windowing, x: With) fails { store.Stop, expr.Error } {
+    while k.far.len() < p.offsets.len() {
+        let o = p.offsets[k.far.len()]
+        let by = k.purse.once(s, o.value, x, [])?
+        let end = if o.is_start { "starting" } else { "ending" }
+        if by.is_null() { fail refused("22004", "frame $end offset must not be null") }
+        if !types.is_distance(by) { fail refused("22013", if o.is_range { "invalid preceding or following size in window function" } else { "frame $end offset must not be negative" }) }
+        k.far.push(by)
+    }
+}
+
+priv fn Windower.far_at(k: Windower, i: u64) -> u64 { if k.far[i] is .Int8(n) { std.num.max(n, 0).to_u64() } else { 0 } }
+
+/// The row after the last peer of the current one.
+priv fn Windower.end_of_peers(mut k: Windower, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With, i: u64) -> u64 fails { store.Stop, expr.Error } {
+    k.ends[i].at = std.num.max(k.ends[i].at, k.now + 1)
+    k.rows.find_group(s, mut w, v, mut h, steps, p, x, mut k.ends[i], i, k.peers[i].group + 1)?
+    k.ends[i].at
+}
+
+/// Finds out where the current row's frame starts and ends.
+priv fn Windower.place(mut k: Windower, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With, i: u64) fails { store.Stop, expr.Error } {
+    let f = p.frames[i]
+    if k.frames[i].placed is .Nothing {
+        match f.start {
+            .First => ()
+            .Last => k.frames[i].start.at = k.rows.count(s, mut w, v, mut h, steps, p, x)?
+            .Current => k.frames[i].start.at = if f.unit is .Rows { k.now } else { k.peers[f.peers].start }
+            .Before(o) | .After(o) => {
+                let is_before = f.start is .Before(_)
+                match f.unit {
+                    .Rows => k.frames[i].start.at = if is_before { k.now.saturating_sub(k.far_at(o)) } else { k.now.saturating_add(k.far_at(o)) }
+                    .Groups => {
+                        let group = k.peers[f.peers].group
+                        let from = if is_before { group.saturating_sub(k.far_at(o)) } else { group.saturating_add(k.far_at(o)) }
+                        k.rows.find_group(s, mut w, v, mut h, steps, p, x, mut k.frames[i].start, f.peers, from)?
+                    }
+                    .Range => k.find_value(s, mut w, v, mut h, steps, p, x, i, true, o, is_before)?
+                }
+            }
+        }
+        k.frames[i].placed = .Start
+    }
+    if k.frames[i].placed is .Start {
+        match f.end {
+            .First => ()
+            .Last => k.frames[i].end.at = k.rows.count(s, mut w, v, mut h, steps, p, x)?
+            .Current => k.frames[i].end.at = if f.unit is .Rows { k.now + 1 } else { k.end_of_peers(s, mut w, v, mut h, steps, p, x, f.peers)? }
+            .Before(o) | .After(o) => {
+                let is_before = f.end is .Before(_)
+                match f.unit {
+                    .Rows => {
+                        let after = if is_before { (k.now + 1).saturating_sub(k.far_at(o)) } else { k.now.saturating_add(k.far_at(o)).saturating_add(1) }
+                        let has_all = after == 0 || k.rows.has_row(s, mut w, v, mut h, steps, p, x, after - 1)?
+                        k.frames[i].end.at = if has_all { after } else { k.rows.reel.count() }
+                    }
+                    .Groups => {
+                        let (group, far) = (k.peers[f.peers].group, k.far_at(o))
+                        if !is_before || far <= group {
+                            let past = if is_before { group - far + 1 } else { group.saturating_add(far).saturating_add(1) }
+                            k.rows.find_group(s, mut w, v, mut h, steps, p, x, mut k.frames[i].end, f.peers, past)?
+                        }
+                    }
+                    .Range => k.find_value(s, mut w, v, mut h, steps, p, x, i, false, o, is_before)?
+                }
+            }
+        }
+        k.frames[i].placed = .Both
+    }
+}
+
+/// Moves the start or the end of a RANGE on for the current row.
+priv fn Windower.find_value(mut k: Windower, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With, i: u64, is_start: bool, o: u64, is_before: bool) fails { store.Stop, expr.Error } {
+    let key = p.order[0]
+    let is_down = key.order.descending
+    while k.rows.has_row(s, mut w, v, mut h, steps, p, x, if is_start { k.frames[i].start.at } else { k.frames[i].end.at })? {
+        if is_start { k.rows.reel.visit(s, mut k.frames[i].start, mut k.purse)? } else { k.rows.reel.visit(s, mut k.frames[i].end, mut k.purse)? }
+        let there = if is_start { k.frames[i].start.cursor.row[key.column] } else { k.frames[i].end.cursor.row[key.column] }
+        let here = k.current.row[key.column]
+        // Nulls are peers, and as far away from everything else as can be.
+        let is_there: bool = if there.is_null() || here.is_null() {
+            let (a, b) = (there.is_null() != key.order.nulls_first, here.is_null() != key.order.nulls_first)
+            if is_start { a || !b } else { a && !b }
+        } else {
+            let is_in = try { types.is_in_range(there, here, k.far[o], is_before != is_down, is_start != is_down, x.env.zone)? } catch { e => fail expr.value_error(e) }
+            is_in == is_start
+        }
+        if is_there { return }
+        if is_start { k.frames[i].start.at += 1 } else { k.frames[i].end.at += 1 }
+        k.end_row()
+    }
+}
+
+/// Goes to the row that it's at, and reads it.
+priv fn Reel.visit(mut x: Reel, s: store.Store, mut to: Scout, mut p: Purse) fails { store.Stop, expr.Error } {
+    x.go_to(s, mut to.cursor, to.at)?
+    x.read(s, mut to.cursor, mut p)?
+}
+
+/// Rows that the current row's frame goes without, as two stretches at most.
+priv fn Windower.excluded(mut k: Windower, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With, i: u64) -> [(u64, u64); 2] fails { store.Stop, expr.Error } {
+    let f = p.frames[i]
+    match f.without {
+        .Nothing => [(0, 0), (0, 0)]
+        .Current => [(k.now, k.now + 1), (0, 0)]
+        .Group => [(k.peers[f.peers].start, k.end_of_peers(s, mut w, v, mut h, steps, p, x, f.peers)?), (0, 0)]
+        .Ties => [(k.peers[f.peers].start, k.now), (k.now + 1, k.end_of_peers(s, mut w, v, mut h, steps, p, x, f.peers)?)]
+    }
+}
+
+priv fn is_excluded(row: u64, all: [(u64, u64); 2]) -> bool { all[0].0 <= row && row < all[0].1 || all[1].0 <= row && row < all[1].1 }
+
+/// Takes the rows before `from` out of the sums, if that's less work than adding up all others anew.
+priv fn Windower.take_back(mut k: Windower, s: store.Store, p: Windowing, x: With, i: u64, from: u64) fails { store.Stop, expr.Error } {
+    if !k.frames[i].has_sums || k.frames[i].next <= from || from - k.frames[i].first > k.frames[i].next - from { return }
+    while k.frames[i].first < from {
+        k.rows.reel.rest()?
+        k.rows.reel.go_to(s, mut k.frames[i].leaver, k.frames[i].first)?
+        k.rows.reel.read(s, mut k.frames[i].leaver, mut k.purse)?
+        k.frames[i].counter.takes_back = true
+        k.purse.count(s, mut k.frames[i].counter, p.frames[i].totals, mut k.frames[i].sums, x, k.frames[i].leaver.row)?
+        k.frames[i].counter.takes_back = false
+        k.frames[i].first += 1
+        k.frames[i].told = .None
+        k.end_row()
+        if k.frames[i].sums.is_lost {
+            k.frames[i].has_sums = false
+            return
+        }
+    }
+}
+
+/// Adds up the current row's frame, whose place is known.
+priv fn Windower.add_up(mut k: Windower, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With, i: u64) fails { store.Stop, expr.Error } {
+    let without = k.excluded(s, mut w, v, mut h, steps, p, x, i)?
+    let is_partial = !(p.frames[i].without is .Nothing)
+    let (from, to) = (k.frames[i].start.at, std.num.min(k.frames[i].end.at, k.rows.reel.count()))
+    if p.frames[i].takes_back { k.take_back(s, p, x, i, from)? }
+    if !k.frames[i].has_sums || k.frames[i].first != from || is_partial && k.frames[i].for_row != k.now {
+        k.frames[i].sums = p.frames[i].totals.group()?
+        k.frames[i].told = .None
+        k.frames[i].first = from
+        k.frames[i].next = from
+        k.frames[i].for_row = k.now
+        k.frames[i].has_sums = true
+        k.frames[i].is_new = true
+    }
+    while k.frames[i].next < to {
+        k.rows.reel.rest()?
+        if is_partial && is_excluded(k.frames[i].next, without) {
+            k.frames[i].next += 1
+            continue
+        }
+        if k.frames[i].is_new {
+            k.rows.reel.go_to(s, mut k.frames[i].start.cursor, from)?
+            k.frames[i].adder.place.go_to(k.frames[i].start.cursor.before)
+            k.frames[i].is_new = false
+        }
+        k.rows.reel.go_to(s, mut k.frames[i].adder, k.frames[i].next)?
+        k.rows.reel.read(s, mut k.frames[i].adder, mut k.purse)?
+        k.purse.count(s, mut k.frames[i].counter, p.frames[i].totals, mut k.frames[i].sums, x, k.frames[i].adder.row)?
+        k.frames[i].next += 1
+        k.frames[i].told = .None
+        k.end_row()
+    }
+    if k.frames[i].told.is_none() { k.frames[i].told = .Some(k.purse.sum_so_far(s, p.frames[i].totals, k.frames[i].sums)?) }
+}
+
+// ---- functions ----
+
+/// What a function gives for the current row. If it stops, it must be the next one that's worked out.
+priv fn Windower.work_out(mut k: Windower, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With, i: u64) -> types.Value fails { store.Stop, expr.Error } {
+    let c = p.calls[i]
+    match c.does {
+        .RowNumber => .Int8(k.now.to_i64() + 1)
+        .Rank => .Int8(k.peers[c.peers].start.to_i64() + 1)
+        .DenseRank => .Int8(k.peers[c.peers].group.to_i64() + 1)
+        .PercentRank => {
+            let all = k.rows.count(s, mut w, v, mut h, steps, p, x)?
+            .Float8(if all < 2 { 0.0 } else { k.peers[c.peers].start.to_f64() / (all - 1).to_f64() })
+        }
+        .CumeDist => {
+            let all = k.rows.count(s, mut w, v, mut h, steps, p, x)?
+            .Float8(k.end_of_peers(s, mut w, v, mut h, steps, p, x, c.peers)?.to_f64() / all.to_f64())
+        }
+        .Ntile => {
+            if k.jobs[i].parts == 0 {
+                let .Int4(n) = k.told(s, p, x, i, 0)? else { return .Null }
+                if n <= 0 { fail refused("22014", "argument of ntile must be greater than zero") }
+                k.jobs[i].parts = n.to_u64()
+            }
+            let all = k.rows.count(s, mut w, v, mut h, steps, p, x)?
+            .Int4(part_of_row(k.now, all, k.jobs[i].parts))
+        }
+        .Lag | .Lead => k.look_away(s, mut w, v, mut h, steps, p, x, i, c.does is .Lag)?
+        .First | .Last | .Nth => {
+            let nth: u64 = 1
+            if c.does is .Nth {
+                let .Int4(n) = k.told(s, p, x, i, 1)? else { return .Null }
+                if n <= 0 { fail refused("22016", "argument of nth_value must be greater than zero") }
+                nth = n.to_u64()
+            }
+            k.place(s, mut w, v, mut h, steps, p, x, c.frame)?
+            let without = k.excluded(s, mut w, v, mut h, steps, p, x, c.frame)?
+            let (from, to) = (k.frames[c.frame].start.at, k.frames[c.frame].end.at)
+            let row = if c.does is .Last { last_of(from, to, without) } else { nth_of(from, nth, without) }
+            if from >= to || row < from || row >= to { return .Null }
+            k.value_at(s, p, x, i, row)?
+        }
+        .Total(n) => {
+            k.place(s, mut w, v, mut h, steps, p, x, c.frame)?
+            k.add_up(s, mut w, v, mut h, steps, p, x, c.frame)?
+            let .Some(all) = k.frames[c.frame].told else { return .Null }
+            k.purse.copy_of(s, all[n])?
+        }
+    }
+}
+
+/// In which of so many parts of about the same size a row is. The first ones are longer if it doesn't come out even.
+priv fn part_of_row(row: u64, all: u64, parts: u64) -> i32 {
+    let (size, over) = (all / parts, all % parts)
+    let longer = over * (size + 1)
+    let part = if row < longer { row / (size + 1) } else { over + (row - longer) / size }
+    part.to_i32() + 1
+}
+
+/// The number of the frame's nth row, which may be past its end.
+priv fn nth_of(from: u64, nth: u64, without: [(u64, u64); 2]) -> u64 {
+    let row = from.saturating_add(nth - 1)
+    for (a, b) in without {
+        let start = std.num.max(a, from)
+        if start < b && start <= row { row = row.saturating_add(b - start) }
+    }
+    row
+}
+
+/// The number of the frame's last row. It's before `from` if there's none.
+priv fn last_of(from: u64, to: u64, without: [(u64, u64); 2]) -> u64 {
+    // How many rows are left in front of it, so that nothing goes below 0.
+    let end = to
+    for (a, b) in [without[1], without[0]] { if a < end && end <= b { end = a } }
+    if end <= from { std.u64.MAX } else { end - 1 }
+}
+
+/// One of a function's arguments for the current row, worked out once.
+priv fn Windower.told(mut k: Windower, s: store.Store, p: Windowing, x: With, i: u64, arg: u64) -> types.Value fails { store.Stop, expr.Error } {
+    if k.jobs[i].number is .Some(v) { return v.clone() }
+    k.purse.work(s, mut k.jobs[i].machines[arg], p.calls[i].args[arg], x, k.current.row, .None)?
+    let v = k.jobs[i].machines[arg].value(p.calls[i].args[arg])
+    k.jobs[i].number = .Some(v.clone())
+    v
+}
+
+/// What a function's first argument is for some row.
+priv fn Windower.value_at(mut k: Windower, s: store.Store, p: Windowing, x: With, i: u64, row: u64) -> types.Value fails { store.Stop, expr.Error } {
+    let q = p.calls[i].args[0]
+    if k.jobs[i].known is .Some((at, v)) && at == row { return k.purse.copy_of(s, v)? }
+    k.rows.reel.go_to(s, mut k.jobs[i].cursor, row)?
+    k.rows.reel.read(s, mut k.jobs[i].cursor, mut k.purse)?
+    k.purse.work(s, mut k.jobs[i].machines[0], q, x, k.jobs[i].cursor.row, .None)?
+    let v = k.jobs[i].machines[0].value(q)
+    if !q.inquires() { k.jobs[i].known = .Some((row, k.purse.copy_of(s, v)?)) }
+    v
+}
+
+/// `lag` and `lead`
+priv fn Windower.look_away(mut k: Windower, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With, i: u64, is_back: bool) -> types.Value fails { store.Stop, expr.Error } {
+    let far: i64 = 1
+    if p.calls[i].args.len() > 1 {
+        let .Int4(n) = k.told(s, p, x, i, 1)? else {
+            k.jobs[i].back = .Some(0)
+            return .Null
+        }
+        far = n.to_i64()
+    }
+    let row = k.now.to_i64() + if is_back { -far } else { far }
+    k.jobs[i].back = .Some(std.num.max(k.now.to_i64() - row, 0).to_u64())
+    if row >= 0 && k.rows.has_row(s, mut w, v, mut h, steps, p, x, row.to_u64())? { return k.value_at(s, p, x, i, row.to_u64())? }
+    if p.calls[i].args.len() < 3 { return .Null }
+    k.purse.work(s, mut k.jobs[i].machines[2], p.calls[i].args[2], x, k.current.row, .None)?
+    k.jobs[i].machines[2].value(p.calls[i].args[2])
+}

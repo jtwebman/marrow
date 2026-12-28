@@ -1,14 +1,11 @@
 /// Who may do what, how big things are, and what indexes are like, for the functions that tell.
 namespace catalog
 
-/// The number of the database's role for everyone.
-priv const EVERYONE: u32 = 0
-
-/// Whether the user, or the role that comes first of `args`, may do one of the things that the last of them names. There
-/// is one user, who may do everything. Nothing if what it's about isn't there.
+/// Whether the user, or the role that comes first of `args`, may do one of the things that the last of them names.
+/// Nothing if what it's about isn't there.
 pub fn Reader.may(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, of: calls.Thing, args: [types.Value]) -> Option<bool> fails { store.Stop, expr.Error } {
     let own: u64 = match of { .Column => 3, _ => 2 }
-    let role = if args.len() > own { r.role_in(s, mut w, v, x, args[0])? } else { OWNER }
+    let role = if args.len() > own { r.role_in(s, mut w, v, x, args[0], !(of is .Role))? } else { x.who(x.role) }
     let at = args.len() - own
     let object = args[at]
     let id: u32 = match of {
@@ -21,7 +18,7 @@ pub fn Reader.may(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.V
             if !(object is .Oid(_)) && words_in(object) != x.database { fail refused("3D000", "database \"${words_in(object)}\" does not exist") }
             0
         }
-        .Role => r.role_in(s, mut w, v, x, object)?
+        .Role => r.role_in(s, mut w, v, x, object, false)?.id
     }
     let column: Option<bool> = if of is .Column { r.has_column(s, mut w, v, x, id, args[at + 1])? } else { .Some(true) }
     let list = calls.rights(of, words_in(args[args.len() - 1])) catch { f => fail refused(f.code, f.message) }
@@ -34,30 +31,59 @@ pub fn Reader.may(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.V
     }
     if of is .Table | .AnyColumn | .Column && r.relation_at(s, mut w, v, id)?.is_none() { return .None }
     if column is .None { return .None }
-    if role == OWNER { return .Some(true) }
-    for one in list { if everyone_may(of, id, one)? { return .Some(true) } }
+    if role.is_super { return .Some(true) }
+    if of is .Role {
+        for one in list { if r.is_one_of(s, mut w, v, role, id, one)? { return .Some(true) } }
+        return .Some(false)
+    }
+    let object_id = if of is .Database { DATABASE } else if of is .Type && types.Type.from_oid(id) is .Some(known) && enum_in(known) is .Some(element) { element } else { id }
+    let kind: sql.Granted = match of { .Sequence => .Sequence, .Schema => .Schema, .Database => .Database, .Function => .Function, .Type => .Type, _ => .Table }
+    if of is .Schema && r.namespace_at(s, mut w, v, id)?.is_none() { return .None }
+    let kin = r.kin(s, mut w, v, role)?
+    let deeds = r.entries_of(s, mut w, v, object_id)?
+    let owner = r.owner_of(s, mut w, v, object_id)?
+    let (may, gives) = mask(r.acl_of(s, mut w, v, kind, object_id)?, owner, kin)
+    let place = if of is .Column { r.place_of_column(s, mut w, v, x, id, args[at + 1])? } else { 0 }
+    for e in deeds {
+        if e.column == 0 || !(of is .AnyColumn) && e.column != place { continue }
+        let (more, gives_more) = mask(e.deed.acl ?? [], owner, kin)
+        may |= more
+        gives |= gives_more
+    }
+    for one in list { if (if one.to_give { gives } else { may }) & (right_named(one.name) ?? 0) != 0 { return .Some(true) } }
     .Some(false)
 }
 
-/// `OWNER` for anyone who may do everything, or `EVERYONE` for any other number. Names have to be there.
-priv fn Reader.role_in(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, arg: types.Value) -> u32 fails { store.Stop, expr.Error } {
+/// A number that nobody has stands for one without rights of its own, like `public`. Names have to be there.
+priv fn Reader.role_in(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, arg: types.Value, knows_public: bool) -> Who fails { store.Stop, expr.Error } {
+    if arg is .Oid(n) { return if r.role_at(s, mut w, v, x, n)? is .Some(role) { role.who() } else { Who { id: n, name: "", is_super: false } } }
     let name = words_in(arg)
-    let role = if arg is .Oid(n) { r.role_at(s, mut w, v, x, n)? } else if name == x.user { return OWNER } else { r.role_named(s, mut w, v, x, name)? }
-    if role is .Some(found) { return if found.is_super { OWNER } else { EVERYONE } }
-    if !(arg is .Oid(_)) && name != "public" { fail no_role(name) }
-    EVERYONE
+    if knows_public && name == "public" { return Who { id: 0, name, is_super: false } }
+    (r.role_named(s, mut w, v, x, name)? ?? fail no_role(name)).who()
 }
 
-/// What a new database lets everyone do.
-priv fn everyone_may(of: calls.Thing, id: u32, r: calls.Right) -> bool fails { expr.Error } {
-    if r.to_give { return false }
-    match of {
-        .Function | .Type => true
-        .Database => r.name != "create"
-        .Schema => r.name == "usage" && (id == PG_CATALOG || id == INFORMATION_SCHEMA || id == PUBLIC)
-        .Table | .Column | .AnyColumn if stock_table(id).is_some() => fail unsupported("asking what everyone may do with a system table", 0)
-        _ => false
-    }
+/// Whether someone has the rights of a role, is a member of it, may take it on, or may give it to others.
+priv fn Reader.is_one_of(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, who: Who, role: u32, one: calls.Right) -> bool fails { store.Stop, expr.Error } {
+    if one.to_give { return r.giver(s, mut w, v, who, role, .Any)?.is_some() }
+    r.is_like(s, mut w, v, who, role, match one.name { "usage" => .Inherits, "set" => .Sets, _ => .Any })?
+}
+
+/// A role with all whose rights it has.
+pub fn Reader.kin(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, who: Who) -> Kin fails { store.Stop, expr.Error } {
+    Kin { id: who.id, is_super: who.is_super, all: if who.is_super { [who.id] } else { r.reach(s, mut w, v, who.id, .Inherits)? } }
+}
+
+/// Who may do what with an object, not counting the rights on its columns.
+pub fn Reader.acl_of(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, kind: sql.Granted, id: u32) -> Vec<Share> fails { store.Stop, expr.Error } {
+    let d = r.deed(s, mut w, v, id, 0)? ?? Deed {}
+    d.acl ?? first_acl(kind, id, d.owner)
+}
+
+/// The place of a column, from 1, by its name or number. 0 for one that every table has.
+priv fn Reader.place_of_column(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, id: u32, which: types.Value) -> u32 fails { store.Stop, expr.Error } {
+    if which is .Int2(n) { return if n > 0 { n.to_u32() } else { 0 } }
+    let .Some(t) = r.table_or_system(s, mut w, v, x, id)? else { return 0 }
+    if t.column(words_in(which)) is .Some(i) { i + 1 } else { 0 }
 }
 
 priv fn words_in(v: types.Value) -> str { if v is .Text(t) | .Name(t) | .Bpchar(t) { t.clone() } else { "" } }

@@ -337,6 +337,8 @@ def expr(n):
         out = group("named", word(n["name"]), expr(n["arg"]))
     elif kind == "SQLVALUEFUNCTION":
         out = SESSION[int(n["op"])] + (f"({n['typmod']})" if n["typmod"] != "-1" else "")
+    elif kind == "MERGESUPPORTFUNC":
+        out = "merge-action"
     elif kind == "SETTODEFAULT":
         out = "default"
     elif kind == "FUNCCALL":
@@ -347,8 +349,8 @@ def expr(n):
 
 
 def call(n):
-    if n["over"] or n["ignore_nulls"] != "0" or n["agg_within_group"] == "true":
-        raise Unknown("window")
+    if n["agg_within_group"] == "true":
+        raise Unknown("within group")
     name = n["funcname"]
     args = exprs(n["args"])
     if name == ["pg_catalog", "json_object"]:
@@ -360,7 +362,22 @@ def call(n):
         name = name[1:]  # Always that one in stock. We have no others.
     return group("call", names(name), *args, flag(n["agg_star"], "star"), flag(n["agg_distinct"], "distinct"),
                  flag(n["func_variadic"], "variadic"), sorts(n["agg_order"]),
-                 labelled("filter", expr(n["agg_filter"])) if n["agg_filter"] else "")
+                 labelled("filter", expr(n["agg_filter"])) if n["agg_filter"] else "", ["", ":ignore-nulls", ":respect-nulls"][int(n["ignore_nulls"])],
+                 labelled("over", window(n["over"])) if n["over"] else "")
+
+
+def window(n):
+    """Of OVER or WINDOW. The options of its frame are bits: see `parsenodes.h`."""
+    how = int(n["frameOptions"])
+    frame = ""
+    if how & 1:
+        unit = "range" if how & 2 else "rows" if how & 4 else "groups"
+        start = "first" if how & 0x20 else "last" if how & 0x80 else "current" if how & 0x200 else labelled("before" if how & 0x800 else "after", expr(n["startOffset"]))
+        end = "first" if how & 0x40 else "last" if how & 0x100 else "current" if how & 0x400 else labelled("before" if how & 0x1000 else "after", expr(n["endOffset"]))
+        without = "current" if how & 0x8000 else "group" if how & 0x10000 else "ties" if how & 0x20000 else ""
+        frame = f":{unit} {start} {end}" + (f" :without-{without}" if without else "")
+    return group("window", word(n["name"]) if n["name"] else "", ":base " + word(n["refname"]) if n["refname"] else "",
+                 ":partition (" + " ".join(exprs(n["partitionClause"])) + ")" if n["partitionClause"] else "", sorts(n["orderClause"]), frame) + at(n)
 
 
 def sorts(items):
@@ -400,8 +417,9 @@ def source(n):
         return table(n)
     if kind == "RANGESUBSELECT":
         return group("from-lateral" if n["lateral"] == "true" else "from-select", select(n["subquery"]), alias(n["alias"]))
-    if kind == "RANGEFUNCTION" and not n["coldeflist"] and not any(f[1] for f in n["functions"]):
-        return group("from-function", *[expr(f[0]) for f in n["functions"]], flag(n["ordinality"], "ordinality"), alias(n["alias"]))
+    if kind == "RANGEFUNCTION":
+        calls = [x for call, defined in n["functions"] for x in (expr(call), definitions(defined))]
+        return group("from-function", *calls, flag(n["ordinality"], "ordinality"), definitions(n["coldeflist"]), alias(n["alias"]))
     if kind == "JOINEXPR":
         how = ["join", "left-join", "full-join", "right-join"][int(n["jointype"])]
         using = ""
@@ -412,6 +430,10 @@ def source(n):
         return group(how, source(n["larg"]), source(n["rarg"]), flag(n["isNatural"], "natural"), using,
                      labelled("on", expr(n["quals"])) if n["quals"] else "", alias(n["alias"]))
     raise Unknown(kind)
+
+
+def definitions(columns):
+    return ":columns (" + " ".join(column(c) for c in columns) + ")" if columns else ""
 
 
 def sources(label, items):
@@ -436,7 +458,7 @@ def withs(n):
 
 
 def select(n):
-    if n["node"] != "SELECTSTMT" or n["intoClause"] or n["windowClause"]:
+    if n["node"] != "SELECTSTMT" or n["intoClause"]:
         raise Unknown("select")
     locks = []
     for lock in n["lockingClause"] or []:
@@ -454,7 +476,7 @@ def select(n):
             distinct = ":distinct" if distinct == [None] else ":distinct-on (" + " ".join(exprs(distinct)) + ")"
         body = [distinct, targets("targets", n["targetList"]), sources("from", n["fromClause"]), optional("where", n["whereClause"]),
                 labelled("group-distinct" if n["groupDistinct"] == "true" else "group", "(" + " ".join(exprs(n["groupClause"])) + ")" if n["groupClause"] else ""),
-                optional("having", n["havingClause"])]
+                optional("having", n["havingClause"]), labelled("windows", "(" + " ".join(map(window, n["windowClause"])) + ")" if n["windowClause"] else "")]
     return group("select", withs(n), *body, sorts(n["sortClause"]), optional("offset", n["limitOffset"]), optional("limit", n["limitCount"]),
                  ":with-ties" if n["limitOption"] == "1" else "", *locks)
 
@@ -516,7 +538,8 @@ def role_options(items):
     for d in items or []:
         name, arg = d["defname"], d["arg"]
         if name in ("addroleto", "rolemembers", "adminmembers"):
-            raise Unknown(name)
+            out.append(group(name, *map(role, arg)) + at(d))
+            continue
         out.append(group(name, "" if name == "sysid" or arg is None else quote(arg) if isinstance(arg, Quoted) else arg) + at(d))
     return out
 
@@ -594,6 +617,29 @@ def column(e):
 def role(r):
     how = int(r["roletype"])
     return word(r["rolename"]) if how == 0 else ["", "CURRENT_ROLE", "CURRENT_USER", "SESSION_USER", "PUBLIC"][how]
+
+
+GRANTED = {"42": "table", "38": "sequence", "37": "schema", "9": "database", "50": "type", "19": "function", "29": "function", "35": "function"}
+
+
+def rights(items):
+    return "(" + " ".join("(" + (word(r["priv_name"]) if r["priv_name"] is not None else "all") + (name_list(r["cols"]) if r["cols"] else "") + ")" for r in items or []) + ")"
+
+
+def grant(n):
+    if n["objtype"] not in GRANTED:
+        raise Unknown("grant on " + n["objtype"])
+    kind = GRANTED[n["objtype"]]
+    if n["targtype"] == "0":
+        if kind == "function":
+            raise Unknown("grant on a function")
+        on = ":on " + kind + " " + " ".join(table(o) if kind in ("table", "sequence") else names(o) if isinstance(o, list) else word(o) for o in n["objects"])
+    elif n["targtype"] == "1":
+        on = ":all-in " + kind + " " + names(n["objects"])
+    else:
+        on = ":coming " + kind
+    return group("grant" if n["is_grant"] == "true" else "revoke", rights(n["privileges"]), on, ":to " + " ".join(map(role, n["grantees"])),
+                 flag(n["grant_option"], "option"), ":by " + role(n["grantor"]) if n["grantor"] else "", ":cascade" if n["behavior"] == "1" else "")
 
 
 # Numbers of `ObjectType` and `AlterTableType`
@@ -719,6 +765,18 @@ def on_conflict(n):
     return group("on-conflict", *target, *action) + at(n)
 
 
+def merge_when(w):
+    kind = ["matched", "not-matched-by-source", "not-matched-by-target"][int(w["matchKind"])]
+    action = {"2": ":update", "3": ":insert", "4": ":delete", "7": ":do-nothing"}[w["commandType"]]
+    inside = []
+    if action == ":update":
+        inside = assigned(w["targetList"])
+    elif action == ":insert":
+        inside = [column_places(w["targetList"]) if w["targetList"] else "", ["", ":overriding-user", ":overriding-system"][int(w["override"])],
+                  group("values", *exprs(w["values"])) if w["values"] else ""]
+    return group(kind, optional("and", w["condition"]), action, *inside)
+
+
 def statement(n):
     kind = n["node"]
     if kind == "SELECTSTMT":
@@ -733,6 +791,9 @@ def statement(n):
     if kind == "DELETESTMT":
         return group("delete", withs(n), table(n["relation"]), sources("from", n["usingClause"]),
                      optional("where", n["whereClause"]), returning(n["returningClause"]))
+    if kind == "MERGESTMT":
+        return group("merge", withs(n), table(n["relation"]), source(n["sourceRelation"]), labelled("on", expr(n["joinCondition"])),
+                     *[merge_when(w) for w in n["mergeWhenClauses"]], returning(n["returningClause"]))
     if kind == "CREATESTMT":
         return create_table(n)
     if kind == "INDEXSTMT":
@@ -748,7 +809,23 @@ def statement(n):
     if kind == "CREATEROLESTMT":
         return group("create-" + ["role", "user", "group"][int(n["stmt_type"])], word(n["role"]), *role_options(n["options"]))
     if kind == "ALTERROLESTMT":
-        return group("alter-role", role(n["role"]), *role_options(n["options"]))
+        return group("alter-role", role(n["role"]), *[o.replace("(rolemembers", "(leaves") if n["action"] == "-1" else o for o in role_options(n["options"])])
+    if kind == "ALTERROLESETSTMT":
+        return group("set-for-role", role(n["role"]) if n["role"] else "ALL", ":in " + word(n["database"]) if n["database"] is not None else "", set_or_reset(n["setstmt"]))
+    if kind == "GRANTSTMT":
+        return grant(n)
+    if kind == "GRANTROLESTMT":
+        return group("grant" if n["is_grant"] == "true" else "revoke", rights(n["granted_roles"]), ":roles", ":to " + " ".join(map(role, n["grantee_roles"])),
+                     *[group(word(o["defname"]), o["arg"]) for o in n["opt"] or []], ":by " + role(n["grantor"]) if n["grantor"] else "",
+                     ":cascade" if n["behavior"] == "1" else "")
+    if kind == "ALTERDEFAULTPRIVILEGESSTMT":
+        given = {o["defname"]: o["arg"] for o in n["options"] or []}
+        return group("default-rights", ":in " + names(given["schemas"]) if "schemas" in given else "",
+                     ":for " + " ".join(map(role, given["roles"])) if "roles" in given else "", grant(n["action"]))
+    if kind == "REASSIGNOWNEDSTMT":
+        return group("reassign-owned", *map(role, n["roles"]), ":to " + role(n["newrole"]))
+    if kind == "DROPOWNEDSTMT":
+        return group("drop-owned", *map(role, n["roles"]), ":cascade" if n["behavior"] == "1" else "")
     if kind == "DROPROLESTMT":
         return group("drop-role", *[role(r) for r in n["roles"]], flag(n["missing_ok"], "if-exists"))
     if kind == "RENAMESTMT" and n["renameType"] == "34":
@@ -904,7 +981,7 @@ def read_queries(path):
 
 
 # Mistakes that stock Postgres finds after parsing, and we already while parsing.
-LATER = ("OLD cannot be specified multiple times", "NEW cannot be specified multiple times", "improper relation name (too many dotted names): ")
+LATER = ("conflicting or redundant options", "OLD cannot be specified multiple times", "NEW cannot be specified multiple times", "improper relation name (too many dotted names): ")
 
 
 def judge(answer, mine):

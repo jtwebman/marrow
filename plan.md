@@ -37,9 +37,19 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **Users and passwords** (2026-12-28). Reasons: it must start without any setup, as SQLite does, and never be open to a network by accident.
   - A new database has no users, and programs on the same computer get in by any name. As soon as one user has a password, everybody who connects needs one. The server doesn't listen beyond this computer before that.
   - Opening the file never asks for a password: whoever can read the file has the data anyway.
-  - Until `GRANT` works, users can only be made as `SUPERUSER`, because one that's said to have few rights and has all is worse than an error.
+  - Until every statement checks rights, users can only be made as `SUPERUSER`, because one that's said to have few rights and has all is worse than an error.
   - From outside, a wrong password can't be told from a name that doesn't exist. Only SCRAM, no MD5: Postgres is giving that up too.
   - A dump leaves out users, as `pg_dump` does.
+- **Owners and grants** (2026-12-28, S6-13d).
+  - Sessions, owners and grants go by a user's number, never by the name, so a rename or a new user of the same name changes nobody's rights.
+  - Only what's unusual is written down: an object without a row belongs to the database's owner and has a new one's rights. Old files need no change, and a database with one user pays nothing.
+  - Changes of users and memberships wait for each other. Stock lets two at once make a circle.
+  - A dump leaves out owners and grants and warns of it, since the users aren't in it either and a new file has none.
+  - `GRANT` keeps rights before anything checks them, which is safe only because everyone is still a superuser. The docs say so.
+  - Rights on Postgres's own objects, on functions and on system columns can't be changed (`0A000`): nothing of ours would follow them, and saying yes would be a lie.
+  - What the right to give rests on goes with it, by Postgres's rules, also where those leave something behind: with roles in roles, a right can outlast its giver's.
+  - A default that leaves an owner nothing is followed. Postgres takes it for no default, which gives more than was asked for.
+  - Postgres's own schemas and tables, `public` aside, can't change owner (`0A000`), and `public` belongs to the database's owner, not to the made-up role `pg_database_owner`.
 - **`VACUUM` does nothing and `VACUUM FULL` is refused.**
 - **One file is one database,** and other names are refused.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.

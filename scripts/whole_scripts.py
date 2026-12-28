@@ -41,6 +41,10 @@ CHOSEN = [
         "json_each('{\"a\": 1, \"b\": \"x\"}')", "jsonb_each(j) from d order by 1", "(jsonb_each(j)).* from d order by 1", "id, (json_each_text(k)).value from d", "(json_each_text(k)).key, json_each_text(k) from d", "json_each(k), generate_series(1, 3) from d where id = 1", "e.key, row_to_json(e) from d, jsonb_each(j) e order by 1", "x from d, lateral (select id, j) x order by x.id",
         "(select t) from t order by 1", "(select row_to_json(t)) from t order by t.id", "t.id from t where exists (select 1 from u where u.t_id = (t).id) order by 1", "t.id, (select array_agg(u order by u.id) from u where u.t_id = t.id) from t order by 1",
     ]] + ["with recursive r as (select t, 1 as n from t where id = 1 union all select r.t, n + 1 from r where n < 3) select * from r", "with r as materialized (select t, id from t) select (t).s, id from r order by 2"],
+    # Columns that were dropped, whose type may be gone too.
+    BOTH + ["alter table t drop column a", "alter table u add column late int default 7", "alter table u drop column w", "create table n (x int, id int)", "insert into n values (5, 1), (null, 4)", "alter table n drop column x"] + ["select %s" % x for x in [
+        "t, u from t left join u on u.t_id = t.id order by t.id, u.id", "t, n, n is null from t full join n on n.id = t.id order by t.id, n.id", "n, (u).late from n left join u on u.id = n.id order by n.id", "t.id, count(u), row_to_json(max(u)) from t left join u on u.t_id = t.id group by t.id order by 1",
+    ]],
     # In statements that change rows.
     BOTH + [
         "update t set a = 1 where t = row(3, 5, 'q\"r'::text) returning t", "update t set s = (t).s || row(1, 2)::text where id = 1 returning (t).*, t", "update t set a = x.id from (select t.id, u from t left join u on u.t_id = t.id and u.id = 2) x where x.id = t.id and t.id = 1 returning t, x, x.u", "update u set w = 'zwei' where id = 2 returning u, row_to_json(u)", "delete from u using t where t.id = u.t_id and t.id = 3 returning u, t", "insert into t select 10 + (x).id, (x).a, 'n' from t x where id = 1 returning t",

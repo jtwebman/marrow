@@ -8,7 +8,7 @@ Finding one field must not need the rest of the document: a long value is spread
 
 ## In SQL
 
-`json`, `jsonb` and arrays of them work in columns, parameters, casts and `COPY`, with the operators `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-` and `#-`, places in brackets such as `doc['tags'][0]`, and the functions that build, change and measure documents. `jsonb` can be compared, sorted and a primary key; `json` can't, as in Postgres.
+`json`, `jsonb` and arrays of them work in columns, parameters, casts and `COPY`, with the operators `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-` and `#-`, places in brackets such as `doc['tags'][0]`, and the functions that build, change and measure documents. `jsonb` can be compared, sorted and a primary key; `json` can't, as in Postgres. `jsonb_to_recordset` and its kin [give a document's records as rows](queries.md#functions-that-give-rows).
 
 A key for sorting holds the whole document in the order of Postgres: an empty array first, then `null`, text, numbers, `false`, `true`, arrays and objects by their size, then what's in them. Numbers that are equal but look different, such as 1 and 1.0, have the same key, and how they look is kept behind it.
 

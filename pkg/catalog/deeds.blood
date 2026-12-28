@@ -1,0 +1,246 @@
+/// Whose an object is, and who may do what with it.
+///
+/// Most databases have one user, so only what's unusual is written down: an object without a row is its owner's, by
+/// `OWNER`, and has the rights that a new one has.
+namespace catalog
+
+pub struct Deed {
+    pub owner: u32 = OWNER
+    /// Who may do what, or nothing if that's as usual.
+    pub acl: Option<Vec<Share>> = .None
+}
+
+priv fn Deed.is_usual(d: Deed) -> bool { d.owner == OWNER && d.acl.is_none() }
+
+/// A deed with whom it's about: an object, in which of the system tables that is, and its column from 1, or 0.
+struct Entry { object: u32, class: u32, column: u32, deed: Deed }
+
+priv fn entry_from(i: Item) -> Entry fails { expr.Error } {
+    if i.key.len() != 7 { fail damaged("a row with half a key") }
+    Entry { object: std.bytes.load_u32_be(i.key, 1), column: std.bytes.load_u16_be(i.key, 5).to_u32(), class: i.number(1)?, deed: Deed { owner: i.number(0)?, acl: if i.values.len() > 2 && i.values[2] is .Text(t) { .Some(acl_from(t)?) } else { .None } } }
+}
+
+priv fn Entry.row(e: Entry, is_new: bool) -> Put {
+    Put { key: deed_key(e.object, e.column), part: .Deed, is_new, values: [number(e.deed.owner), number(e.class), if e.deed.acl is .Some(all) { text(acl_text(all)) } else { .Null }] }
+}
+
+/// Of the object itself, or with a column of that.
+fn Reader.deed(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, object: u32, column: u32) -> Option<Deed> fails { store.Stop, expr.Error } {
+    for i in r.kept_items(s, mut w, v, deeds_of(object))? {
+        let e = entry_from(i)?
+        if e.column == column { return .Some(e.deed) }
+    }
+    .None
+}
+
+fn Reader.entries_of(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, object: u32) -> Vec<Entry> fails { store.Stop, expr.Error } {
+    let out: Vec<Entry> = []
+    for i in r.kept_items(s, mut w, v, deeds_of(object))? { out.push(entry_from(i)?) }
+    out
+}
+
+/// Whose a table, sequence, schema or type is. An index is whose its table is.
+pub fn Reader.owner_of(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, object: u32) -> u32 fails { store.Stop, expr.Error } {
+    if r.deed(s, mut w, v, object, 0)? is .Some(d) { d.owner } else { OWNER }
+}
+
+/// Every deed there is.
+priv fn Change.entries(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View) -> Vec<Entry> fails { store.Stop, expr.Error } {
+    let out: Vec<Entry> = []
+    for i in c.reader.kept_items(s, mut w, v, [14])? { out.push(entry_from(i)?) }
+    out
+}
+
+/// Makes sure that a role isn't dropped before this commits, because something is to be its own or to have it.
+fn Change.hold_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, x: Session, id: u32) fails { store.Stop, expr.Error } {
+    if id == OWNER { return }
+    c.lock(s, mut t, id, .Together)?
+    if !c.stale && c.reader.role_at(s, mut w, v, x, id)?.is_none() { fail refused("42704", "role $id was concurrently dropped") }
+}
+
+/// Says whose a new object is, and what others may do with it from the start.
+fn Change.give(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, x: Session, object: u32, kind: sql.Granted, schema: u32, owner: u32) fails { store.Stop, expr.Error } {
+    let deed = Deed { owner, acl: c.acl_for_new(s, mut w, mut t, v, x, kind, schema, owner)? }
+    let class: u32 = match kind { .Schema => PG_NAMESPACE, .Type => PG_TYPE, _ => PG_CLASS }
+    if !deed.is_usual() { c.tasks.push(.Put(Entry { object, class, column: 0, deed }.row(true))) }
+}
+
+/// Puts a new deed in the place of the old one, for an object that's held.
+fn Change.put_deed(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, object: u32, class: u32, column: u32, now: Deed) fails { store.Stop, expr.Error } {
+    let was = c.reader.deed(s, mut w, v, object, column)?
+    c.put_deed_over(was, object, class, column, now)?
+}
+
+fn Change.put_deed_over(mut c: Change, was: Option<Deed>, object: u32, class: u32, column: u32, now: Deed) fails { expr.Error } {
+    if now.acl is .Some(all) && acl_text(all).len() > MOST_DEFINED { fail refused("54000", "the rights on one object take more than ${MOST_DEFINED >> 20} MB") }
+    let usual = now.is_usual() || column > 0 && (now.acl ?? []).is_empty()
+    if usual {
+        if was.is_some() { c.tasks.push(.Cut { key: deed_key(object, column) }) }
+    } else { c.tasks.push(.Put(Entry { object, class, column, deed: now.clone() }.row(was.is_none()))) }
+}
+
+/// An object that goes takes its deeds with it.
+fn Change.forget_deeds(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, object: u32) fails { store.Stop, expr.Error } {
+    for i in c.reader.kept_items(s, mut w, v, deeds_of(object))? { c.tasks.push(.Clear { key: i.key.clone() }) }
+}
+
+/// The same for columns that go.
+fn Change.forget_column_deeds(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, object: u32, columns: [u32]) fails { store.Stop, expr.Error } {
+    for i in c.reader.kept_items(s, mut w, v, deeds_of(object))? { if columns.any({ n => i.key == deed_key(object, n + 1) }) { c.tasks.push(.Clear { key: i.key.clone() }) } }
+}
+
+/// Gives an object that's held to someone else, with what the old owner had and gave.
+fn Change.hand_over(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, object: u32, class: u32, to: u32) fails { store.Stop, expr.Error } {
+    let from = c.reader.owner_of(s, mut w, v, object)?
+    if from == to { return }
+    let all = c.reader.entries_of(s, mut w, v, object)?
+    if !all.any({ e => e.column == 0 }) { c.put_deed_over(.None, object, class, 0, Deed { owner: to })? }
+    for e in all {
+        let acl: Option<Vec<Share>> = if e.deed.acl is .Some(old) { .Some(with_owner(old, from, to)) } else { .None }
+        c.put_deed_over(.Some(e.deed.clone()), object, class, e.column, Deed { owner: if e.column == 0 { to } else { OWNER }, acl })?
+    }
+}
+
+/// ALTER .. OWNER TO, for an object that's held.
+fn Change.set_owner(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, object: u32, class: u32, owner: sql.Role, x: Session) fails { store.Stop, expr.Error } {
+    let to = c.role_meant(s, mut w, v, ast, owner, x)?.id
+    c.hold_role(s, mut w, mut t, v, x, to)?
+    if c.stale { return }
+    c.hand_over(s, mut w, v, object, class, to)?
+    if class != PG_CLASS { return }
+    for (sequence, _, need) in c.reader.needs(s, mut w, v, object)? { if need is .Owner { c.hand_over(s, mut w, v, sequence, class, to)? } }
+}
+
+/// ALTER SEQUENCE .. OWNER TO. One that belongs to a table is whose the table is.
+fn Change.set_sequence_owner(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, id: u32, owner: sql.Role, x: Session) fails { store.Stop, expr.Error } {
+    let to = c.role_meant(s, mut w, v, ast, owner, x)?.id
+    if to == c.reader.owner_of(s, mut w, v, id)? { return }
+    let q = c.sequence(s, mut w, v, id)?
+    if q.owner is .Some(o) {
+        let table = c.reader.relation_at(s, mut w, v, o.table)? ?? fail damaged("the table of sequence $id is missing")
+        fail detailed(refused("0A000", "cannot change owner of sequence \"${q.name}\""), "Sequence \"${q.name}\" is linked to table \"${table.name}\".")
+    }
+    c.set_owner(s, mut w, mut t, v, ast, id, PG_CLASS, owner, x)?
+}
+
+fn Change.plan_set_type_owner(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, owner: sql.Role, x: Session) fails { store.Stop, expr.Error } {
+    let id = c.type_to_alter(s, mut w, v, ast, name, x, false)?
+    c.lock(s, mut t, id, .ShareUpdateExclusive)?
+    if !c.stale { c.set_owner(s, mut w, mut t, v, ast, id, PG_TYPE, owner, x)? }
+}
+
+fn Change.plan_set_owner(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, schema: str, owner: sql.Role, x: Session) fails { store.Stop, expr.Error } {
+    if is_system_schema(schema) { fail unsupported("changing Postgres's own schemas", 0) }
+    let id = schema_id(mut c.reader, s, mut w, v, schema)? ?? fail refused("3F000", "schema \"$schema\" does not exist")
+    c.lock(s, mut t, id, .ShareUpdateExclusive)?
+    if !c.stale { c.set_owner(s, mut w, mut t, v, ast, id, PG_NAMESPACE, owner, x)? }
+}
+
+/// How a message names an object, such as `table t`.
+priv fn Reader.described(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, e: Entry) -> str fails { store.Stop, expr.Error } {
+    if e.class == PG_DATABASE { return "database ${sql.quoted(x.database)}" }
+    if e.class == PG_NAMESPACE { return "schema ${sql.quoted(r.schema_name(s, mut w, v, e.object)?)}" }
+    if e.class == PG_TYPE { return "type ${r.own_type_name(s, mut w, v, x, e.object)? ?? "${e.object}"}" }
+    let Known { schema, name, .. } = r.relation_at(s, mut w, v, e.object)? ?? fail damaged("object ${e.object} has an owner and nothing else")
+    let what = if r.item(s, mut w, v, sequence_key(e.object))?.is_some() { "sequence" } else { "table" }
+    let shown = r.shown(s, mut w, v, x, e.object, schema, name)?
+    if e.column == 0 { return "$what $shown" }
+    let t = r.kept_table(s, mut w, v, e.object, schema)? ?? fail damaged("table ${e.object} has a name and nothing else")
+    if e.column.to_u64() > t.columns.len() { fail damaged("rights on a column that isn't there") }
+    "column ${sql.quoted(t.columns[e.column - 1].name)} of $what $shown"
+}
+
+/// Refuses to drop roles that own something, or gave others a role.
+fn Change.refuse_owners(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, name: str, id: u32, gone: [u32]) fails { store.Stop, expr.Error } {
+    let lines: Vec<str> = []
+    for e in c.entries(s, mut w, v)? {
+        if e.deed.owner == id && e.column == 0 { lines.push("owner of ${c.reader.described(s, mut w, v, x, e)?}") }
+        else if is_in_acl(e.deed.acl ?? [], id) { lines.push("privileges for ${c.reader.described(s, mut w, v, x, e)?}") }
+    }
+    for u in c.reader.usuals(s, mut w, v, .None)? {
+        if u.owner != id && !is_in_acl(u.acl, id) { continue }
+        lines.push("${if u.owner == id { "owner of" } else { "privileges for" }} ${c.reader.usual_shown(s, mut w, v, x, u)?}")
+    }
+    for b in c.reader.all_bonds(s, mut w, v)? {
+        if b.grantor != id || gone.contains(b.member) || gone.contains(b.role) { continue }
+        lines.push("privileges for membership of role ${c.reader.name_of_role_at(s, mut w, v, x, b.member)?} in role ${c.reader.name_of_role_at(s, mut w, v, x, b.role)?}")
+    }
+    if lines.is_empty() { return }
+    let shown = std.num.min(lines.len(), MOST_LISTED)
+    fail detailed(refused("2BP01", "role \"$name\" cannot be dropped because some objects depend on it"), "${std.text.join(lines[..shown].to_vec(), "\n")}${more_of(lines.len() - shown)}")
+}
+
+// ---- all that someone owns ----
+
+/// Whoever REASSIGN OWNED and DROP OWNED are about.
+priv fn Change.owners(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, list: sql.List<sql.Role>, is_drop: bool, me: Kin, x: Session) -> Vec<u32> fails { store.Stop, expr.Error } {
+    let out: Vec<u32> = []
+    let word = if is_drop { "drop" } else { "reassign" }
+    let all = c.roles_meant(s, mut w, v, ast, list, x)?
+    for r in all { if !me.has(r.id) { fail detailed(refused("42501", "permission denied to $word objects"), "Only roles with privileges of role \"${r.name}\" may $word objects owned by it.") } }
+    for r in all {
+        if r.id == OWNER { fail refused("2BP01", "cannot ${if is_drop { "drop" } else { "reassign ownership of" }} objects owned by role ${r.name} because they are required by the database system") }
+        out.push(r.id)
+    }
+    out
+}
+
+fn Change.plan_reassign(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, roles: sql.List<sql.Role>, to: sql.Role, x: Session) fails { store.Stop, expr.Error } {
+    let me = c.reader.kin(s, mut w, v, x.who(x.role))?
+    let from = c.owners(s, mut w, v, ast, roles, false, me, x)?
+    let heir = c.role_meant(s, mut w, v, ast, to, x)?
+    if !me.has(heir.id) { fail detailed(refused("42501", "permission denied to reassign objects"), "Only roles with privileges of role \"${heir.name}\" may reassign objects to it.") }
+    let new = heir.id
+    c.hold_role(s, mut w, mut t, v, x, new)?
+    let all = c.entries(s, mut w, v)?.filter { e => e.column == 0 && from.contains(e.deed.owner) }
+    for e in all { c.lock(s, mut t, e.object, .ShareUpdateExclusive)? }
+    if c.stale { return }
+    for e in all { c.hand_over(s, mut w, v, e.object, e.class, new)? }
+}
+
+fn Change.plan_drop_owned(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, roles: sql.List<sql.Role>, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
+    let me = c.reader.kin(s, mut w, v, x.who(x.role))?
+    let from = c.owners(s, mut w, v, ast, roles, true, me, x)?
+    let every = c.entries(s, mut w, v)?
+    let all: Vec<Entry> = every.filter { e => e.column == 0 && from.contains(e.deed.owner) }
+    for e in all { c.lock(s, mut t, e.object, .Alone)? }
+    if c.stale { return }
+    let (schemas, loose): (Vec<(u32, str)>, Vec<Loose>) = ([], [])
+    for e in all { if e.class == PG_NAMESPACE { schemas.push((e.object, c.reader.schema_name(s, mut w, v, e.object)?)) } }
+    for e in all {
+        if e.class == PG_NAMESPACE { continue }
+        let (home, kind): (u32, Held) = if e.class == PG_TYPE { ((c.reader.own_type(s, mut w, v, e.object)? ?? fail damaged("type ${e.object} is missing")).schema_id, .Type) } else {
+            let k = c.reader.relation_at(s, mut w, v, e.object)? ?? fail damaged("object ${e.object} has an owner and nothing else")
+            (k.schema_id, if c.reader.item(s, mut w, v, sequence_key(e.object))?.is_some() { .Sequence } else { .Table })
+        }
+        loose.push(Loose { id: e.object, schema: c.reader.schema_name(s, mut w, v, home)?, kind, goes_along: schemas.any({ x => x.0 == home }) })
+    }
+    c.take_back(s, mut w, mut t, v, x, every, from)?
+    c.drop_all(s, mut w, mut t, v, schemas, loose, "", cascade, x)?
+}
+
+/// Takes away what some roles may do with things that aren't their own, as whoever runs the statement can.
+priv fn Change.take_back(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, x: Session, every: [Entry], from: [u32]) fails { store.Stop, expr.Error } {
+    let family = c.reader.family(s, mut w, v)?
+    let giver = Giver { me: family.kin(x.role), by: .None }
+    let wish = Wish { is_grant: false, option: false, cascade: true, to: from.to_vec() }
+    let (drafts, seen) = (Drafts.new(), std.BTreeSet.new<u32>())
+    let is_own: std.BTreeSet<u32> = std.BTreeSet.new<u32>()
+    for e in every { if e.column == 0 && from.contains(e.deed.owner) { let _ = is_own.insert(e.object) } }
+    for e in every {
+        if is_own.contains(e.object) || !from.any({ id => is_in_acl(e.deed.acl ?? [], id) }) || !seen.insert(e.object) { continue }
+        c.lock(s, mut t, e.object, .ShareUpdateExclusive)?
+        if c.stale { return }
+        let of = c.granting_of(s, mut w, v, x, e)?
+        c.grant_on(s, mut w, v, of, Wanted { rights: rights_with(of.kind), all: true, columns: [] }, wish, giver, family, mut drafts)?
+    }
+    c.put_drafts(drafts)?
+    for u in c.reader.usuals(s, mut w, v, .None)? {
+        if from.contains(u.owner) {
+            c.tasks.push(.Clear { key: usual_key(u.owner, u.schema, u.letter) })
+            continue
+        }
+        if !from.any({ id => is_in_acl(u.acl, id) }) { continue }
+        c.set_usual(u, granted(u.acl, u.owner, family, wish, u.owner, std.u32.MAX)?)
+    }
+}
