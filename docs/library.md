@@ -71,7 +71,7 @@ while c.fetch()? { for i in 0..c.rows() { use_it(c.row(i)) } }
 
   Pieces to `send` can be cut anywhere. With `(format binary)`, `send_row` takes a row of values instead, which must have exactly the columns' types. Until `end_copy` returns, nothing is changed, and any other statement gives the load up.
 - **When a commit returns, it's on disk.** If it fails with `58030`, nobody knows whether it will be there after opening the file again, just as with a lost connection.
-- **A statement waits up to 5 seconds** for a row that someone else is changing (`lock_wait_ms`), then fails with `55P03`. Deadlocks are found at once.
+- **A statement waits up to 5 seconds** for a row that someone else is changing, or for an advisory lock (`lock_wait_ms`), then fails with `55P03`. Deadlocks are found at once.
 - **Errors** have Postgres's code, message, detail, hint and position.
 - **A parameter has the type of its value.** `.Text("1")` isn't a number, and `.Null` fits anywhere. Working the types out from the statement comes with S4-2.
 - **Text sorts as people expect,** in every language. `collation` in the options chooses another order when the database is made: `docs/collations.md`.

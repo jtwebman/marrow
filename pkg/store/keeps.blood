@@ -18,9 +18,9 @@ pub struct Keeps {
 /// Few keys have more than one.
 priv struct Keepers { first: u64, others: Vec<u64> }
 
-/// One that a transaction has.
+/// One that a transaction has, and its last change before that. Going back to before that change gives it up.
 @derive(Copy)
-pub struct Keep { priv tree: u32, priv hash: u64 }
+pub struct Keep { priv tree: u32, priv hash: u64, priv after: Option<row.Past> }
 
 priv const KEEP_SHARDS: u64 = 16
 
@@ -127,14 +127,16 @@ fn Store.kept_from(s: Store, tree: u32, key: [u8], txn: u64) -> Option<Did> {
 pub struct Keeping {
     /// The version to look at next, of a row that another transaction isn't done with.
     priv behind: Option<Behind>
+    /// That one deleted it, perhaps to add it again.
+    priv is_deleted: bool
     /// The transaction didn't keep the key before.
     priv is_new: bool
 }
 
-pub fn Keeping.new() -> Keeping { Keeping { behind: .None, is_new: false } }
+pub fn Keeping.new() -> Keeping { Keeping { behind: .None, is_deleted: false, is_new: false } }
 
 @derive(Copy)
-priv enum Standing { Lost, Broken, There, Missing, Blocked { txn: u64 }, Unflushed, Behind { behind: Behind } }
+priv enum Standing { Lost, Broken, There, Missing, Blocked { txn: u64 }, Unflushed, Behind { behind: Behind, deleted: bool } }
 
 /// Makes sure that nobody else deletes or moves the row with this key before `t` ends. False if there's none, or none yet:
 /// another transaction may be adding it. `at` is any snapshot that's held, taken before this. If it stops, do it again
@@ -157,7 +159,10 @@ priv fn Store.keep_on(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8]
             .There => return true
             .Missing => return false
             .Blocked { txn } => fail .Wait { txn }
-            .Behind { behind } => k.behind = .Some(behind)
+            .Behind { behind, deleted } => {
+                k.behind = .Some(behind)
+                k.is_deleted = deleted
+            }
             .Unflushed | .Lost | .Broken => fail .Unflushed
         }
     }
@@ -169,12 +174,13 @@ priv fn Store.keep_on(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8]
         w.draft.old = bytes
         w.draft.old_at = .Some(behind.at)
         match look {
-            .Behind { behind: b } => {
+            .Behind { behind: b, deleted } => {
                 behind = b
+                k.is_deleted = k.is_deleted || deleted
                 k.behind = .Some(b)
                 continue
             }
-            .There => return true
+            .There => if !k.is_deleted { return true }
             .Broken | .Lost => fail .HistoryLost { at: behind.at }
             .Missing | .Blocked { .. } | .Unflushed => ()
         }
@@ -216,15 +222,16 @@ priv fn Store.keep_newest_in(s: Store, b: Body, page: u64, tree: Tree, key: [u8]
         .Row { change: .Some(c), .. } => {
             let stands: Stands = if c.txn == t.id { .Since { at: 0 } } else { s.stands(c.txn) }
             if c.deleted {
-                return match stands { .Open => .Blocked { txn: c.txn }, .Unflushed => .Unflushed, .Since { .. } => .Missing }
+                // It may have been added by the same transaction. Then it was never there for others.
+                return match stands { .Open => if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn }, deleted: true } } else { .Blocked { txn: c.txn } }, .Unflushed => .Unflushed, .Since { .. } => .Missing }
             }
-            if stands is .Since { .. } { .There } else if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn } } } else {
+            if stands is .Since { .. } { .There } else if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn }, deleted: false } } else {
                 return if stands is .Open { .Missing } else { .Unflushed }
             }
         }
     }
     if !t.whole.contains(tree.id) && s.keeps.add(hash, t.id) {
-        t.keeps.push(Keep { tree: tree.id, hash })
+        t.keeps.push(Keep { tree: tree.id, hash, after: t.last })
         k.is_new = true
     }
     look
@@ -239,15 +246,14 @@ priv fn Store.look_before(s: Store, tree: u32, key: [u8], behind: Behind, bytes:
     let .Ok(change) = try row.change_of(body) else { return .Broken }
     let .Some(c) = change else { return .There }
     if c.txn != behind.txn { return if c.deleted { .Missing } else { .There } }
-    if c.deleted { return .Blocked { txn: c.txn } }
-    if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn } } } else { .Missing }
+    if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn }, deleted: c.deleted } } else if c.deleted { .Blocked { txn: c.txn } } else { .Missing }
 }
 
 priv fn Store.unkeep(s: Store, mut t: Txn, tree: u32, hash: u64, mut k: Keeping) {
     if !k.is_new { return }
     k.is_new = false
     t.keeps = t.keeps.filter { x => x.hash != hash || x.tree != tree }
-    s.keeps.let_go([Keep { tree, hash }], t.id)
+    s.keeps.let_go([Keep { tree, hash, after: .None }], t.id)
 }
 
 /// Makes sure that the transaction can keep one key more. If it has too many, it keeps all of a tree instead of each: then
@@ -265,10 +271,30 @@ priv fn Store.make_room_to_keep(s: Store, mut t: Txn, tree: u32) fails { Stop } 
     }
     // Without one to give up there's no memory to win.
     if most < 2 { fail .OverBudget }
-    let whole = Keep { tree: which, hash: s.hash_of_tree(which) }
-    if s.keeps.add(whole.hash, t.id) { t.keeps.push(whole) }
+    let hash = s.hash_of_tree(which)
+    let _ = s.keeps.add(hash, t.id)
     t.whole.push(which)
-    let single = t.keeps.filter { x => x.tree == which && x.hash != whole.hash }
-    t.keeps = t.keeps.filter { x => x.tree != which || x.hash == whole.hash }
+    let single = t.keeps.filter { x => x.tree == which }
+    // It stands for the first of them, so it stays as long as that one would have.
+    let kept: Vec<Keep> = []
+    let is_in = false
+    for x in t.keeps {
+        if x.tree != which { kept.push(x) } else if !is_in {
+            kept.push(Keep { hash, ..x })
+            is_in = true
+        }
+    }
+    t.keeps = kept
     s.keeps.let_go(single, t.id)
+}
+
+/// The change at `at` is undone, and so is every row that needed what was kept since.
+fn Store.unkeep_after(s: Store, mut t: Txn, at: row.Past) {
+    let n = t.keeps.len()
+    while n > 0 && t.keeps[n - 1].after == .Some(at) { n -= 1 }
+    if n == t.keeps.len() { return }
+    let gone = t.keeps.slice(n, t.keeps.len())
+    t.keeps.truncate(n)
+    for x in gone { if x.hash == s.hash_of_tree(x.tree) { t.whole = t.whole.filter { y => y != x.tree } } }
+    s.keeps.let_go(gone, t.id)
 }

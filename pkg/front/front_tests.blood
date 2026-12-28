@@ -444,7 +444,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Rules, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Rules, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -587,6 +587,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Fresh => starts_anew(f, mut t)?
         .Rules => names_rules(f, mut t)?
         .Cancels => cancels(f, mut t)?
+        .Naps => naps(f, mut t)?
         .Limits => limits(f, mut t)?
         .Stops => {
             stops(f, mut t)?
@@ -617,7 +618,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
     }
     t.settle(f)?
     for h in t.hosts { std.test.assert_eq("nothing is left: ${h.seated()} ${h.left_behind()} ${h.timed()}, memory ${f.house.store.memory_used()}", h.seated() + h.left_behind() + h.timed(), 0) }
-    for h in t.hosts { std.test.assert_eq("clients left with", h.owed, 0) }
+    for h in t.hosts { std.test.assert_eq("clients left with ${h.owed}", h.owed, 0) }
     std.test.assert_eq("temporary blocks and calls", f.house.store.temp_used(), (0u64, 0u64))
     t.end(f)?
     writer = .Some(t.writer)
@@ -765,6 +766,25 @@ priv fn cancels(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.
     let x = t.answer(f, mut b, "")?
     assert x.codes == ["57014"] && x.status == 'E'
     assert t.answer(f, mut b, "commit")?.tags == ["ROLLBACK"]
+    // In the middle of one long search, while others on the same loop get their answers.
+    let d = visitor(mut t, f, 0, ME)?
+    let beside = visitor(mut t, f, 0, ME)?
+    if beside.process >> 25 != d.process >> 25 {
+        let next = visitor(mut t, f, 0, ME)?
+        hang_up(beside.fd)
+        beside = next
+    }
+    assert beside.process >> 25 == d.process >> 25
+    // It would take ages.
+    d.ask("select (repeat('a', 2000) || 'cb' || a) ~ '(?:([ab]+)(?:\\1)?)*c\\1' from t where a = 1")
+    t.pass(f, mut d, 200)?
+    std.test.assert_eq("someone else's turn", t.answer(f, mut beside, "select 1")?.rows == ["1"], true)
+    assert d.waits
+    ask_to_cancel(d, true)
+    std.test.assert_eq("while searching", t.answer(f, mut d, "")?.codes == ["57014"], true)
+    std.test.assert_eq("after a search", t.answer(f, mut d, "select 'ab' ~ '^(a)b'")?.rows == ["t"], true)
+    hang_up(d.fd)
+    hang_up(beside.fd)
     // Whoever leaves while waiting for a row doesn't hold anything up, and neither does whoever leaves with one.
     b.ask("begin; update t set b = 1 where a = 2; update t set b = 1 where a = 1")
     t.pass(f, mut b, 500)?
@@ -773,6 +793,80 @@ priv fn cancels(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.
     hang_up(a.fd)
     let c = visitor(mut t, f, 0, ME)?
     std.test.assert_eq("undone", t.answer(f, mut c, "update t set b = b + 1 where a in (1, 2) returning b")?.rows == ["101", "101"], true)
+    hang_up(c.fd)
+}
+
+/// Clients that sleep, and that wait for advisory locks. Neither holds up anybody else in the same loop.
+priv fn naps(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let (a, b, c) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    let start = std.sys.Clock.now()
+    a.ask("select pg_sleep(0.3), 'up'; select i, pg_sleep(0.1) from generate_series(1, 2) i")
+    std.test.assert_eq("others go on", t.answer(f, mut b, "select 1")?.rows == ["1"] && std.sys.Clock.now() < start + 100_000_000, true)
+    std.test.assert_eq("still asleep", t.wait(f, mut a, start, 280)?.len() == 0 && a.waits, true)
+    let x = t.answer(f, mut a, "")?
+    std.test.assert_eq("awake: ${x.rows} ${x.codes}", x.rows == ["|up", "1|", "2|"], true)
+    let took = std.sys.Clock.now() - start
+    std.test.assert_eq("three naps took $took", took >= 500_000_000 && took < 600_000_000, true)
+    // Until a time, which may have been.
+    let start = std.sys.Clock.now()
+    assert t.answer(f, mut a, "select pg_sleep_until(now() + interval '300 ms')")?.tags == ["SELECT 1"]
+    let took = std.sys.Clock.now() - start
+    std.test.assert_eq("until then took $took", took >= 290_000_000 && took < 350_000_000, true)
+    assert t.answer(f, mut a, "select pg_sleep_until(now() - interval '1 day'), pg_sleep_until('infinity') from generate_series(1, 0)")?.tags == ["SELECT 0"]
+    // Whoever sleeps can be cancelled, stopped by a limit, or leave.
+    for how in ["cancelled", "stopped"] {
+        assert t.answer(f, mut a, if how == "stopped" { "set statement_timeout to 200" } else { "begin" })?.codes.is_empty()
+        let start = std.sys.Clock.now()
+        a.ask("select pg_sleep(1000)")
+        t.wait(f, mut a, start, 100)?
+        assert a.waits
+        if how == "cancelled" { ask_to_cancel(a, true) }
+        std.test.assert_eq(how, t.answer(f, mut a, "")?.codes == ["57014"] && std.sys.Clock.now() < start + 250_000_000, true)
+        assert t.answer(f, mut a, "rollback; select pg_sleep(0.1)")?.codes.is_empty()
+    }
+    a.ask("select pg_sleep(1000)")
+    t.pass(f, mut a, 500)?
+    hang_up(a.fd)
+    // A lock of the session stays after its transaction, and goes with the session.
+    assert t.answer(f, mut b, "begin; select pg_advisory_lock(1), pg_advisory_xact_lock(2); rollback")?.status == 'I'
+    std.test.assert_eq("held", t.answer(f, mut c, "select pg_try_advisory_lock(1), pg_try_advisory_lock(2), pg_advisory_unlock(2)")?.rows == ["f|t|t"], true)
+    c.ask("select pg_advisory_lock(1)")
+    t.pass(f, mut c, 500)?
+    assert c.waits
+    hang_up(b.fd)
+    assert t.answer(f, mut c, "")?.tags == ["SELECT 1"]
+    // Those that wait can give up, by a limit or when they're told to.
+    let b = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut b, "set lock_timeout to 200")?.tags == ["SET"]
+    assert t.answer(f, mut b, "select pg_advisory_lock(1)")?.codes == ["55P03"]
+    assert t.answer(f, mut b, "set lock_timeout to 0")?.tags == ["SET"]
+    b.ask("select pg_advisory_lock_shared(1)")
+    t.pass(f, mut b, 500)?
+    ask_to_cancel(b, true)
+    assert t.answer(f, mut b, "")?.codes == ["57014"]
+    // Everything that lets go tells those that wait.
+    for how in ["select pg_advisory_unlock(1)", "select pg_advisory_unlock_all()", "discard all", "begin; select pg_advisory_unlock(1); savepoint a"] {
+        b.ask("select pg_advisory_lock(1)")
+        t.pass(f, mut b, 500)?
+        assert b.waits
+        assert t.answer(f, mut c, how)?.codes.is_empty()
+        std.test.assert_eq(how, t.answer(f, mut b, "")?.tags == ["SELECT 1"], true)
+        assert t.answer(f, mut b, "select pg_advisory_unlock(1)")?.rows == ["t"]
+        assert t.answer(f, mut c, "rollback; select pg_advisory_lock(1)")?.codes.is_empty()
+    }
+    assert t.answer(f, mut c, "discard all; ")?.tags == ["DISCARD ALL"]
+    // What a savepoint took goes back with it. A deadlock is told to one of the two.
+    assert t.answer(f, mut c, "begin; savepoint a; select pg_advisory_xact_lock(1)")?.status == 'T'
+    b.ask("select pg_advisory_lock(1)")
+    t.pass(f, mut b, 500)?
+    assert b.waits && t.answer(f, mut c, "rollback to a")?.status == 'T'
+    assert t.answer(f, mut b, "")?.tags == ["SELECT 1"]
+    assert t.answer(f, mut c, "select pg_advisory_xact_lock(2)")?.status == 'T'
+    c.ask("select pg_advisory_xact_lock(1)")
+    t.pass(f, mut c, 500)?
+    assert c.waits && t.answer(f, mut b, "select pg_advisory_lock(2)")?.codes == ["40P01"]
+    assert t.answer(f, mut b, "select pg_advisory_unlock(1)")?.rows == ["t"] && t.answer(f, mut c, "")?.status == 'T'
+    hang_up(b.fd)
     hang_up(c.fd)
 }
 
@@ -1471,6 +1565,62 @@ priv fn what_counts(f: Front, mut t: Town, mut c: Client) needs { std.sys.Fs, st
     assert t.answer(f, mut c, "deallocate old")?.codes == ["26000"]
 }
 
+/// Checks that wait are made by whatever ends the transaction.
+priv fn checked_late(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let c = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut c, "create table up (a int primary key); create table down (i int primary key, a int references up deferrable initially deferred)")?.codes.is_empty()
+    for how in 0u64..3 {
+        for is_good in [false, true] {
+            let lines: Vec<str> = ["insert into down values (1, 1)"]
+            if is_good { lines.push("insert into up values (1)") }
+            if how < 2 {
+                assert t.answer(f, mut c, "begin")?.status == 'T'
+                for x in lines { assert t.answer(f, mut c, x)?.codes.is_empty() }
+                if how == 0 { c.ask("commit") } else { c.ask_prepared("commit", 0, 0) }
+            } else {
+                for x in lines {
+                    c.prepare("", x)
+                    c.bind("", "")
+                    push_execute(mut c.says, "", 0)
+                }
+                c.sync()
+            }
+            let x = t.answer(f, mut c, "")?
+            std.test.assert_eq("$how, $is_good: ${std.text.join(x.codes, " ")} ${std.text.join(x.tags, ", ")}", x.status == 'I' && (if is_good { x.codes.is_empty() } else { x.codes == ["23503"] }), true)
+            std.test.assert_eq("$how, $is_good", t.answer(f, mut c, "select count(*) from down")?.rows == [if is_good { "1" } else { "0" }], true)
+            assert t.answer(f, mut c, "delete from down; delete from up")?.codes.is_empty()
+        }
+    }
+    assert t.answer(f, mut c, "begin; insert into down values (1, 1)")?.status == 'T'
+    hang_up(c.fd)
+}
+
+/// Rows with foreign keys come while other statements are half read.
+priv fn half_changed(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let c = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut c, "create table up (a int primary key); create table down (i int primary key, a int references up on update cascade on delete cascade); insert into up values (1), (2)")?.codes.is_empty()
+    assert t.answer(f, mut c, "begin; insert into down values (-1, 1)")?.status == 'T'
+    c.prepare("", "insert into down select a, 1 from t where a < 3 returning i")
+    c.bind("p", "")
+    c.prepare("reads", "select a from t where a < 3 order by a")
+    c.bind("q", "reads")
+    push_execute(mut c.says, "p", 1)
+    push_execute(mut c.says, "q", 1)
+    c.sync()
+    assert t.answer(f, mut c, "")?.rows == ["0", "0"]
+    assert t.answer(f, mut c, "insert into down values (-2, 2)")?.tags == ["INSERT 0 1"]
+    assert t.answer(f, mut c, "savepoint x; insert into down values (-3, 3)")?.codes == ["23503"]
+    assert t.answer(f, mut c, "rollback to x")?.status == 'T'
+    push_execute(mut c.says, "p", 0)
+    push_execute(mut c.says, "q", 0)
+    c.sync()
+    assert t.answer(f, mut c, "")?.rows == ["1", "2", "1", "2"]
+    assert t.answer(f, mut c, "commit; select count(*), sum(a) from down")?.rows == ["5|6"]
+    assert t.answer(f, mut c, "update up set a = a + 10; delete from up where a = 12; select count(*), sum(a) from down")?.rows == ["4|44"]
+    assert t.answer(f, mut c, "drop table down, up")?.codes.is_empty()
+    hang_up(c.fd)
+}
+
 /// Queries that are half read stay right when others change what they read, and what they hold is given back.
 priv fn portals(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     fill(f, mut t)?
@@ -1516,6 +1666,8 @@ priv fn portals(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.
     push_execute(mut c.says, "p", 0)
     c.sync()
     assert t.answer(f, mut c, "")?.codes == ["34000"]
+    half_changed(f, mut t)?
+    checked_late(f, mut t)?
     // Someone who leaves with a query half read.
     let d = visitor(mut t, f, 0, ME)?
     assert t.answer(f, mut d, "begin")?.status == 'T'
@@ -1937,7 +2089,7 @@ priv fn enough(f: Front, mut t: Town, mb: u64) needs { std.sys.Fs, std.sys.Net, 
         ("select count(*) from long x where c = (select c from long y where y.c = x.c)", ["1"], 6 * size)
         ("select count(*) from one where 'x' < all (select c from several where c like '%1')", ["1"], 3 * size)
         ("select cardinality(array(select c from several where c like '%1')) from one", ["3"], 5 * size / 2)
-        ("select length(q.x) from long x, lateral (select x.c x from long y) q", ["$size"], 7 * size)
+        ("select length(q.x) from long x, lateral (select x.c x from long y) q", ["$size"], 6 * size)
         ("select length(q.x) from several x, lateral (select x.c || y.c x from several y where y.c = x.c offset 0) q where x.c like '%11'", ["${size / 2 + 4}"], 3 * size)
         ("select length(q.c) from long x left join lateral (select x.c from one where a = 1 limit 1) q on q.c = x.c", ["$size"], 6 * size)
     ]
@@ -2411,6 +2563,10 @@ test "an error tells in fields of their own which table, column and constraint i
 
 test "a statement can be cancelled while it waits, and only with the right key" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Cancels)? }
+}
+
+test "whoever sleeps or waits for an advisory lock holds nobody up, and can always be stopped" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Naps)? }
 }
 
 test "messages that are wrong or not supported yet fail only what they belong to" {

@@ -59,14 +59,14 @@ The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest
 - **4** S6-4 indexes
 - **5** S4-3d and S6-5 `ALTER TABLE`
 - **6** S6-6 `ON CONFLICT`; **6b** S6-6b `LISTEN`
-- **7** S6-7 foreign keys
+- **7** S6-7 foreign keys that are added by `ALTER TABLE`
 - **10c** S6-10c enums
 - **S** S4-3c and S6-14 system tables, which say what tables there are
-- **L** S2-10 row and advisory locks, `LOCK TABLE`
-- **F** functions that do something while a query runs, such as `set_config` and `pg_sleep`
+- **L** S2-10 row locks, `LOCK TABLE`. Advisory locks work since
+- **F** functions that do something while a query runs. `set_config`, `pg_sleep` and advisory locks work since
 - **`DO`** a block of PL/pgSQL, with which EF Core makes its own table on every run. That isn't planned.
 
-Until then a step fails with an error that names what's missing, with two exceptions. Without foreign keys nothing refuses a delete or passes it on, so the children stay. And PDO's `getColumnMeta` hides the error and leaves out the table's name, and the type's if it's one that PDO doesn't know.
+Until then a step fails with an error that names what's missing, with one exception: PDO's `getColumnMeta` hides the error and leaves out the table's name, and the type's if it's one that PDO doesn't know.
 
 `prisma migrate dev` makes a second database to try migrations in, and a Marrow server has only one.
 

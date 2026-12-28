@@ -1,0 +1,247 @@
+/// Checks of foreign keys that wait for the end of the transaction, or until SET CONSTRAINTS wants them done.
+///
+/// A check looks at what's there when it's made, so making one too many does no harm: what a statement added and a savepoint
+/// took back is only passed over because its table may be gone. Nothing leaves the queue before the transaction ends, as
+/// going back to a savepoint can also bring back what a check was satisfied with.
+namespace run
+
+struct Late {
+    purse: Purse
+    queue: Rack
+    place: Place
+    now: Standing
+    /// From where to where the queue has only what was undone, in order.
+    undone: Vec<(u64, u64)>
+    /// The queue still has to finish the record of a statement that was given up.
+    is_torn: bool
+    /// The file was full when a record should have gone there, so nobody knows what must be checked.
+    is_lost: bool
+    fires: Firing
+}
+
+/// What's being checked now.
+priv enum Firing { Nothing, All, Some { rules: Vec<u32> } }
+
+/// What a savepoint brings back.
+struct Standing {
+    /// What SET CONSTRAINTS said, of all and then of single ones.
+    all: Option<bool>
+    each: Vec<(u32, bool)>
+    /// How long the queue was.
+    count: u64
+    /// Everything before this was checked, and for some constraints a bit more.
+    from: Spot
+    ahead: Vec<(u32, Spot)>
+    /// What has checks to come: a table, and its constraint or one that refers to it.
+    due: Vec<(u32, u32)>
+}
+
+priv const NOTE_COST: u64 = 64
+
+fn Standing.new() -> Standing { Standing { all: .None, each: [], count: 0, from: Spot.start(), ahead: [], due: [] } }
+
+fn Standing.weight(x: Standing) -> u64 { NOTE_COST * (x.each.len() + x.ahead.len() + x.due.len()) }
+
+fn Late.new(s: store.Store, most_memory: u64) -> Late fails { expr.Error } {
+    let purse = Purse.new(most_memory)
+    purse.must(s, std.mem.size_of<Late>())?
+    Late { purse, queue: Rack.new(), place: Place.new(), now: Standing.new(), undone: [], is_torn: false, is_lost: false, fires: .Nothing }
+}
+
+/// Whether checks of this constraint wait now.
+fn waits(late: Vec<Late>, r: catalog.Rule) -> bool {
+    let .Some(f) = r.foreign else { return false }
+    if !f.view().deferrable { return false }
+    if late.is_empty() { return f.view().deferred }
+    for (rule, deferred) in late[0].now.each { if rule == r.id { return deferred } }
+    late[0].now.all ?? f.view().deferred
+}
+
+/// SET CONSTRAINTS. No rules are all of them.
+fn Late.set(mut l: Late, s: store.Store, rules: Option<Vec<u32>>, deferred: bool) fails { expr.Error } {
+    let .Some(some) = rules else {
+        l.purse.give(NOTE_COST * l.now.each.len())
+        l.now.each.clear()
+        l.now.all = .Some(deferred)
+        return
+    }
+    for id in some {
+        let at: Option<u64> = .None
+        for i in 0..l.now.each.len() { if l.now.each[i].0 == id { at = .Some(i) } }
+        if at is .Some(i) { l.now.each[i].1 = deferred } else {
+            l.purse.must(s, NOTE_COST)?
+            l.now.each.push((id, deferred))
+        }
+    }
+}
+
+// ---- what's to come ----
+
+/// Adds a record, which starts with what `Event.head` says. If it stops, do it again with the same one.
+fn Late.add(mut l: Late, s: store.Store, table: u32, rule: u32, head: [u8], values: [types.Value]) fails { store.Stop, expr.Error } {
+    l.mend(s)?
+    l.queue.add(s, mut l.purse, head, values) catch {
+        e: expr.Error => fail l.lose(e)
+        stop => fail stop
+    }
+    if l.now.due.contains((table, rule)) { return }
+    l.purse.must(s, NOTE_COST)?
+    l.now.due.push((table, rule))
+}
+
+/// Finishes what a statement left behind that was given up. All that it did was undone.
+priv fn Late.mend(mut l: Late, s: store.Store) fails { store.Stop, expr.Error } {
+    if l.is_lost { fail refused("53400", "the temporary file was full, so what the transaction must still check is lost") }
+    if !l.is_torn { return }
+    l.queue.add(s, mut l.purse, [], []) catch {
+        e: expr.Error => fail l.lose(e)
+        stop => fail stop
+    }
+    l.is_torn = false
+    l.forget_since(s, l.queue.count - 1)?
+}
+
+priv fn Late.lose(mut l: Late, move e: expr.Error) -> expr.Error {
+    l.is_lost = l.is_lost || e.code == "53400"
+    e
+}
+
+/// Whether the checks of these constraints have something to do.
+fn Late.is_due(l: Late, rules: Option<Vec<u32>>) -> bool {
+    let .Some(some) = rules else { return !l.now.due.is_empty() }
+    l.now.due.any { x => some.contains(x.1) }
+}
+
+/// The tables whose rows still have to be looked at.
+fn Late.tables(l: Late) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (table, _) in l.now.due { if !out.contains(table) { out.push(table) } }
+    out
+}
+
+// ---- checking ----
+
+fn Late.fire(mut l: Late, rules: Option<Vec<u32>>) {
+    let from = l.now.from
+    if rules is .Some(some) {
+        // As far as the one that's furthest behind.
+        let least: Option<Spot> = .None
+        for id in some {
+            let its = l.now.from
+            for (rule, spot) in l.now.ahead { if rule == id { its = spot } }
+            if least is .None || least is .Some(x) && its.done < x.done { least = .Some(its) }
+        }
+        from = least ?? from
+        l.fires = .Some { rules: some.clone() }
+    } else { l.fires = .All }
+    l.place = Place.from_spot(from)
+}
+
+fn is_firing(late: Vec<Late>) -> bool { late.len() > 0 && late[0].is_firing() }
+
+priv fn Late.is_firing(l: Late) -> bool { !(l.fires is .Nothing) }
+
+/// Moves on to the next that must be checked now. False if there's none. If it stops, do it again.
+fn Late.next(mut l: Late, s: store.Store) -> bool fails { store.Stop, expr.Error } {
+    l.mend(s)?
+    for _ in 0u64..A_LOOK {
+        if !l.queue.next(s, mut l.place, mut l.purse)? { return false }
+        if l.is_wanted() { return true }
+    }
+    fail .Again
+}
+
+/// How many to pass over before others have a turn.
+priv const A_LOOK: u64 = 4096
+
+fn Late.record(l: Late) -> [u8] from { l } { l.queue.record(l.place) }
+
+priv fn Late.is_wanted(l: Late) -> bool {
+    let nth = l.place.done - 1
+    let (low, high) = (0u64, l.undone.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if l.undone[mid].1 <= nth { low = mid + 1 } else { high = mid }
+    }
+    if low < l.undone.len() && l.undone[low].0 <= nth { return false }
+    let rule = rule_in(key_in(l.record()))
+    if l.fires is .Some { rules } && !rules.contains(rule) { return false }
+    for (id, spot) in l.now.ahead { if id == rule { return nth >= spot.done } }
+    true
+}
+
+/// All that `fire` asked for is checked. If there's no savepoint to go back to, that's over for good.
+fn Late.fired(mut l: Late, s: store.Store, has_savepoints: bool) fails { expr.Error } {
+    let spot = l.place.spot()
+    l.place.close(s, mut l.purse)
+    match std.mem.replace(mut l.fires, Firing.Nothing) {
+        .Some { rules } => {
+            for id in rules {
+                let was = l.now.ahead.len()
+                l.now.ahead = l.now.ahead.filter { x => x.0 != id }
+                if l.now.ahead.len() == was { l.purse.must(s, NOTE_COST)? }
+                l.now.ahead.push((id, spot))
+            }
+            let was = l.now.due.len()
+            l.now.due = l.now.due.filter { x => !rules.contains(x.1) }
+            l.purse.give(NOTE_COST * (was - l.now.due.len()))
+        }
+        _ => {
+            l.purse.give(NOTE_COST * (l.now.ahead.len() + l.now.due.len()))
+            l.now.ahead.clear()
+            l.now.due.clear()
+            l.now.from = spot
+        }
+    }
+    if has_savepoints || !l.now.due.is_empty() || l.is_torn { return }
+    l.empty(s)
+}
+
+/// The running statement is over. If it was stopped halfway, what it began to add still has to be finished.
+fn Late.rest(mut l: Late, s: store.Store) {
+    if l.queue.is_packed { l.is_torn = true }
+    if l.is_firing() { l.place.close(s, mut l.purse) }
+    l.fires = .Nothing
+}
+
+// ---- going back ----
+
+/// For a savepoint.
+fn Late.standing(l: Late) -> Standing { Standing { count: l.queue.count, ..l.now.clone() } }
+
+fn Late.go_back(mut l: Late, s: store.Store, move to: Standing) fails { expr.Error } {
+    // One of them may be less than what's there now, and the other more.
+    let (old, new) = (l.now.weight(), to.weight())
+    if new > old { l.purse.must(s, new - old)? } else { l.purse.give(old - new) }
+    let count = to.count
+    l.now = to
+    l.forget_since(s, count)?
+}
+
+priv fn Late.forget_since(mut l: Late, s: store.Store, count: u64) fails { expr.Error } {
+    if l.queue.count == count { return }
+    let from = count
+    while l.undone.len() > 0 && l.undone[l.undone.len() - 1].1 >= from {
+        let last = l.undone[l.undone.len() - 1].0
+        let _ = try l.undone.pop()
+        l.purse.give(NOTE_COST)
+        from = std.num.min(from, last)
+    }
+    l.purse.must(s, NOTE_COST)?
+    l.undone.push((from, l.queue.count))
+}
+
+priv fn Late.empty(mut l: Late, s: store.Store) {
+    l.queue.close(s, mut l.purse)
+    l.purse.give(NOTE_COST * (l.undone.len() + l.now.ahead.len()))
+    l.undone.clear()
+    l.now.ahead.clear()
+    l.now.from = Spot.start()
+}
+
+/// The transaction is over.
+fn Late.close(mut l: Late, s: store.Store) {
+    l.place.close(s, mut l.purse)
+    l.queue.close(s, mut l.purse)
+    l.purse.empty(s)
+}

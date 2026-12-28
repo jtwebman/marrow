@@ -28,6 +28,7 @@ pub struct Regex {
     priv groups: u32
     priv flags: Flags
     priv has_refs: bool
+    priv effort: u64
     priv colors: Colors
     priv states: Vec<State>
     /// The states that go to state `s`: those from `came_from[s]` to before `came_from[s + 1]` in `sources`.
@@ -43,23 +44,38 @@ pub struct Regex {
     priv prefix_is_all: bool
 }
 
-/// Fails with the words stock has for a pattern it can't use.
-pub fn compile(pattern: str, flags: Flags) -> Regex fails { Error } {
-    match try compiled(pattern, flags) {
-        .Ok(r) => move r
+/// `.None` if it would take more than `most` bytes. Fails with the words stock has for a pattern it can't use.
+pub fn compile(pattern: str, flags: Flags, most: u64 = std.u64.MAX) -> Option<Regex> fails { Error } {
+    let done = try compiled(pattern, flags, most)
+    match move done {
+        .Ok(r) => .Some(r)
+        .Err(.NoRoom) => .None
         .Err(f) => fail refused(f)
     }
 }
 
-/// About how many bytes it takes.
+/// How many bytes to try to compile a pattern with. Some take more.
+pub fn likely_room(pattern: str) -> u64 { 8192 + 128 * pattern.len() }
+
+pub fn Regex.is_of(r: Regex, pattern: str, flags: Flags) -> bool { r.flags == flags && r.pattern == pattern }
+
+pub fn Regex.is_same(r: Regex, other: Regex) -> bool { r.is_of(other.pattern, other.flags) }
+
+/// How many bytes it takes.
 pub fn Regex.size(r: Regex) -> u64 {
-    r.colors.starts.len() * 6 + r.colors.ranges.len() * 4 + r.colors.offsets.len() * 4 + (r.states.len() + r.plans.all.len() * 6) * 16 + r.came_from.len() * 4 + r.sources.len() * 4 + 1024
+    let small = r.came_from.cap() + r.sources.cap() + r.colors.starts.cap() + r.colors.offsets.cap() + r.colors.ranges.cap() + r.plans.choices.cap()
+    r.pattern.len() + r.prefix.len() + small * 4 + (r.colors.color.cap() + r.colors.low.cap()) * 2
+        + r.states.cap() * std.mem.size_of<State>() + r.plans.all.cap() * std.mem.size_of<Plan>() + r.arounds.cap() * std.mem.size_of<Around>() + std.mem.size_of<Regex>()
 }
 
-priv fn compiled(pattern: str, flags: Flags) -> Regex fails { Fault } {
-    let ast = parse(pattern, flags)?
-    let plans = Plans.of(ast)
-    let b = Builder.new(ast)
+/// About how much work it was to compile, in the units of `Matcher.step`.
+pub fn Regex.effort(r: Regex) -> u64 { r.effort }
+
+priv fn compiled(pattern: str, flags: Flags, most: u64) -> Regex fails { Fault } {
+    let ast = parse(pattern, flags, most)?
+    let room = ast.room
+    let plans = Plans.of(ast, mut room)?
+    let b = Builder.new(ast, room)?
     let last = b.add(.Final)?
     b.run(ast, mut plans, last, .Plan(plans.root))?
     let arounds: Vec<Around> = []
@@ -69,17 +85,20 @@ priv fn compiled(pattern: str, flags: Flags) -> Regex fails { Fault } {
         let from = b.states.len().to_u32()
         b.run(ast, mut plans, stop, .Node { node: look.body, loose: false })?
         let states = Fragment { begin: b.now, stop, from, to: b.states.len().to_u32() }
-        arounds.push(Around { states, ahead: look.ahead, wanted: look.wanted })
+        b.room.push(mut arounds, Around { states, ahead: look.ahead, wanted: look.wanted })?
     }
-    let colors = Colors.of(ast.sets)?
-    let (came_from, sources) = b.reversed()
-    let (prefix, prefix_is_all) = leading_text(ast)
+    room = b.room
+    let (colors, work) = Colors.of(ast.sets, mut room)?
+    let (came_from, sources) = b.reversed(mut room)?
+    let (prefix, prefix_is_all) = leading_text(ast, mut room)?
+    room.take(pattern.len())?
     Regex {
         captures: if ast.flags.captures { ast.captures } else { 0 }
         pattern: pattern.clone()
         groups: ast.captures
         flags: ast.flags
         has_refs: ast.has_refs
+        effort: 8 * (pattern.len() + work) + 16 * (ast.nodes.len() + b.steps)
         colors
         states: move b.states
         came_from
@@ -121,12 +140,15 @@ struct Builder {
     /// Which nodes make no states, and which make none if conditions are left out.
     empty: Vec<bool>
     empty_loose: Vec<bool>
+    room: Room
     steps: u64 = 0
 }
 
-fn Builder.new(ast: Ast) -> Builder {
-    let empty: Vec<bool> = []
-    let loose: Vec<bool> = []
+fn Builder.new(ast: Ast, room: Room) -> Builder fails { Fault } {
+    let left = room
+    left.take(2 * ast.nodes.len())?
+    let empty: Vec<bool> = Vec.with_capacity(ast.nodes.len())
+    let loose: Vec<bool> = Vec.with_capacity(ast.nodes.len())
     for n in ast.nodes {
         let (e, l) = match n {
             .Nothing => (true, true)
@@ -145,7 +167,7 @@ fn Builder.new(ast: Ast) -> Builder {
         empty.push(e)
         loose.push(l)
     }
-    Builder { empty, empty_loose: loose }
+    Builder { empty, empty_loose: loose, room: left }
 }
 
 priv fn all_in(which: [bool], nodes: [u32]) -> bool {
@@ -155,7 +177,7 @@ priv fn all_in(which: [bool], nodes: [u32]) -> bool {
 
 fn Builder.add(mut b: Builder, s: State) -> u32 fails { Fault } {
     if b.states.len() >= MAX_STATES { fail .TooComplex }
-    b.states.push(s)
+    b.room.push(mut b.states, s)?
     (b.states.len() - 1).to_u32()
 }
 
@@ -166,13 +188,15 @@ priv fn Builder.is_empty(b: Builder, node: u32, loose: bool) -> bool {
 /// Builds what `task` asks for in front of `next`. It begins at `now` afterwards.
 fn Builder.run(mut b: Builder, ast: Ast, mut plans: Plans, next: u32, task: Task) fails { Fault } {
     b.now = next
-    b.tasks.push(task)
+    b.later(task)?
     while b.tasks.try_pop() is .Some(t) {
         b.steps += 1
         if b.steps > MAX_STATES * 16 { fail .TooComplex }
         b.step(ast, mut plans, t)?
     }
 }
+
+priv fn Builder.later(mut b: Builder, task: Task) fails { Fault } { b.room.push(mut b.tasks, task)? }
 
 priv fn Builder.step(mut b: Builder, ast: Ast, mut plans: Plans, task: Task) fails { Fault } {
     match task {
@@ -184,42 +208,42 @@ priv fn Builder.step(mut b: Builder, ast: Ast, mut plans: Plans, task: Task) fai
                 b.steps += 1
             }
             if left == 0 { return }
-            b.tasks.push(.Items { from, count: left - 1, loose })
-            b.tasks.push(.Node { node: ast.kids[(from + left - 1).to_u64()], loose })
+            b.later(.Items { from, count: left - 1, loose })?
+            b.later(.Node { node: ast.kids[(from + left - 1).to_u64()], loose })?
         }
         .Branches { from, count, done, next, loose, plans: of_plans } => {
-            if done > 0 { b.begins.push(b.now) }
+            if done > 0 { b.room.push(mut b.begins, b.now)? }
             if done == count {
                 b.choose(count)?
                 return
             }
             b.now = next
-            b.tasks.push(.Branches { from, count, done: done + 1, next, loose, plans: of_plans })
+            b.later(.Branches { from, count, done: done + 1, next, loose, plans: of_plans })?
             let at = (from + done).to_u64()
-            b.tasks.push(if of_plans { .Plan(plans.choices[at]) } else { .Node { node: ast.kids[at], loose } })
+            b.later(if of_plans { .Plan(plans.choices[at]) } else { .Node { node: ast.kids[at], loose } })?
         }
         .Repeat { of, least, most, loose } => {
             if most == 0 || b.is_empty(of, loose) { return }
             if most == FOREVER {
-                if least > 1 { b.tasks.push(.Times { of, count: least - 1, loose }) }
+                if least > 1 { b.later(.Times { of, count: least - 1, loose })? }
                 b.open_loop(least > 0)?
             } else {
-                b.tasks.push(.Times { of, count: least, loose })
-                b.tasks.push(.UpTo { of, count: most - least, next: b.now, loose })
+                b.later(.Times { of, count: least, loose })?
+                b.later(.UpTo { of, count: most - least, next: b.now, loose })?
                 return
             }
-            b.tasks.push(.Node { node: of, loose })
+            b.later(.Node { node: of, loose })?
         }
         .Times { of, count, loose } => {
             if count == 0 || b.is_empty(of, loose) { return }
-            b.tasks.push(.Times { of, count: count - 1, loose })
-            b.tasks.push(.Node { node: of, loose })
+            b.later(.Times { of, count: count - 1, loose })?
+            b.later(.Node { node: of, loose })?
         }
         .UpTo { of, count, next, loose } => {
             if count == 0 || b.is_empty(of, loose) { return }
-            b.tasks.push(.UpTo { of, count: count - 1, next, loose })
-            b.tasks.push(.MaybeSkip { next })
-            b.tasks.push(.Node { node: of, loose })
+            b.later(.UpTo { of, count: count - 1, next, loose })?
+            b.later(.MaybeSkip { next })?
+            b.later(.Node { node: of, loose })?
         }
         .MaybeSkip { next } => { b.now = b.add(.Split { a: b.now, b: next })? }
         .CloseLoop { split, at_least_once } => {
@@ -237,7 +261,7 @@ priv fn Builder.step(mut b: Builder, ast: Ast, mut plans: Plans, task: Task) fai
 /// What's built next is a round of a loop, until its `CloseLoop`.
 priv fn Builder.open_loop(mut b: Builder, at_least_once: bool) fails { Fault } {
     let split = b.add(.Split { a: NO_STATE, b: b.now })?
-    b.tasks.push(.CloseLoop { split, at_least_once })
+    b.later(.CloseLoop { split, at_least_once })?
     b.now = split
 }
 
@@ -254,11 +278,11 @@ priv fn Builder.node(mut b: Builder, ast: Ast, node: u32, loose: bool) fails { F
         .Nothing => {}
         .Set(set) => { b.now = b.add(.Take { set, to: b.now })? }
         .If(cond) => { b.now = b.add(.If { cond, to: b.now })? }
-        .Ref(target) => { b.tasks.push(.Node { node: ast.groups[target.to_u64() - 1] - 1, loose: true }) }
-        .Either { from, count } => { b.tasks.push(.Branches { from, count, done: 0, next: b.now, loose, plans: false }) }
-        .Sequence { from, count } => { b.tasks.push(.Items { from, count, loose }) }
-        .Group { body, .. } => { b.tasks.push(.Node { node: body, loose }) }
-        .Repeat { of, least, most, .. } => { b.tasks.push(.Repeat { of, least, most, loose }) }
+        .Ref(target) => { b.later(.Node { node: ast.groups[target.to_u64() - 1] - 1, loose: true })? }
+        .Either { from, count } => { b.later(.Branches { from, count, done: 0, next: b.now, loose, plans: false })? }
+        .Sequence { from, count } => { b.later(.Items { from, count, loose })? }
+        .Group { body, .. } => { b.later(.Node { node: body, loose })? }
+        .Repeat { of, least, most, .. } => { b.later(.Repeat { of, least, most, loose })? }
     }
 }
 
@@ -266,21 +290,21 @@ priv fn Builder.plan(mut b: Builder, mut plans: Plans, p: u32) fails { Fault } {
     let at = p.to_u64()
     plans.all[at].states.stop = b.now
     plans.all[at].states.from = b.states.len().to_u32()
-    b.tasks.push(.EndPlan(p))
+    b.later(.EndPlan(p))?
     let (left, right) = (plans.all[at].left, plans.all[at].right)
     match plans.all[at].op {
         .Both => {
-            b.tasks.push(.Plan(left))
-            b.tasks.push(.Plan(right))
+            b.later(.Plan(left))?
+            b.later(.Plan(right))?
         }
-        .Wrap => { b.tasks.push(.Plan(left)) }
-        .Either => { b.tasks.push(.Branches { from: left, count: right, done: 0, next: b.now, loose: false, plans: true }) }
+        .Wrap => { b.later(.Plan(left))? }
+        .Either => { b.later(.Branches { from: left, count: right, done: 0, next: b.now, loose: false, plans: true })? }
         .Iterate => { b.iterate(plans, at)? }
         .Plain | .Ref => match plans.all[at].source {
             .Parts => {}
-            .Items { from, count } => { b.tasks.push(.Items { from, count, loose: false }) }
-            .Node(node) => { b.tasks.push(.Node { node, loose: false }) }
-            .Repeat { of, least, most } => { b.tasks.push(.Repeat { of, least, most, loose: false }) }
+            .Items { from, count } => { b.later(.Items { from, count, loose: false })? }
+            .Node(node) => { b.later(.Node { node, loose: false })? }
+            .Repeat { of, least, most } => { b.later(.Repeat { of, least, most, loose: false })? }
         }
     }
 }
@@ -290,19 +314,21 @@ priv fn Builder.iterate(mut b: Builder, plans: Plans, at: u64) fails { Fault } {
     let (left, least, most) = (plans.all[at].left, plans.all[at].least, plans.all[at].most)
     let of: u32 = if plans.all[at].source is .Node(node) { node } else { 0 }
     if most == FOREVER {
-        if least > 1 { b.tasks.push(.Times { of, count: least - 1, loose: false }) }
+        if least > 1 { b.later(.Times { of, count: least - 1, loose: false })? }
         b.open_loop(least > 0)?
     } else if least == most {
-        b.tasks.push(.Times { of, count: least - 1, loose: false })
+        b.later(.Times { of, count: least - 1, loose: false })?
     } else {
-        b.tasks.push(.Times { of, count: least, loose: false })
-        b.tasks.push(.UpTo { of, count: most - least - 1, next: b.now, loose: false })
-        b.tasks.push(.MaybeSkip { next: b.now })
+        b.later(.Times { of, count: least, loose: false })?
+        b.later(.UpTo { of, count: most - least - 1, next: b.now, loose: false })?
+        b.later(.MaybeSkip { next: b.now })?
     }
-    b.tasks.push(.Plan(left))
+    b.later(.Plan(left))?
 }
 
-fn Builder.reversed(b: Builder) -> (Vec<u32>, Vec<u32>) {
+fn Builder.reversed(b: Builder, mut room: Room) -> (Vec<u32>, Vec<u32>) fails { Fault } {
+    // Every state goes to two others at most.
+    room.take(4 * 4 * (b.states.len() + 1))?
     let counts = Vec.filled<u32>(b.states.len() + 1, 0)
     for s in b.states { for to in targets(s) { if to != NO_STATE { counts[to.to_u64() + 1] += 1 } } }
     for i in 1..counts.len() { counts[i] += counts[i - 1] }
@@ -327,7 +353,7 @@ priv fn targets(s: State) -> [u32; 2] {
 }
 
 /// See `Regex.fixed_prefix`.
-priv fn leading_text(ast: Ast) -> (str, bool) {
+priv fn leading_text(ast: Ast, mut room: Room) -> (str, bool) fails { Fault } {
     let text = ""
     let steps: u64 = 0
     let state: Leading = .Start
@@ -338,8 +364,8 @@ priv fn leading_text(ast: Ast) -> (str, bool) {
         if steps > 10_000 { break }
         match ast.nodes[node.to_u64()] {
             .Nothing => {}
-            .Sequence { from, count } => { for i in 0..count { todo.push(ast.kids[(from + count - 1 - i).to_u64()]) } }
-            .Group { body, .. } => { todo.push(body) }
+            .Sequence { from, count } => { for i in 0..count { room.push(mut todo, ast.kids[(from + count - 1 - i).to_u64()])? } }
+            .Group { body, .. } => { room.push(mut todo, body)? }
             .If(cond) => {
                 let at_start = cond is .TextStart || (cond is .LineStart && !ast.flags.anchor_at_newline)
                 let at_end = cond is .TextEnd || (cond is .LineEnd && !ast.flags.anchor_at_newline)
@@ -354,11 +380,13 @@ priv fn leading_text(ast: Ast) -> (str, bool) {
             .Set(set) => {
                 let ranges: [Range] = ast.sets[set.to_u64()]
                 if !(state is .Text) || ranges.len() != 1 || ranges[0].from != ranges[0].to || !is_scalar(ranges[0].from) { break }
+                // The text moves as it grows.
+                room.take(3 * 4)?
                 std.text.push_scalar(mut text, ranges[0].from)
             }
             .Repeat { of, least, most, .. } => {
                 if state is .Start || least != most { break }
-                for _ in 0..least { todo.push(of) }
+                for _ in 0..least { room.push(mut todo, of)? }
             }
             _ => break
         }

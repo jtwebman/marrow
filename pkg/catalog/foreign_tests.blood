@@ -1,0 +1,169 @@
+namespace catalog
+
+/// Runs a statement and commits it, or undoes it all.
+priv fn told_all(s: store.Store, mut c: Client, mut pw: store.PageWriter, counters: Counters, query: str) -> str needs { std.sys.Fs } fails { Unready } {
+    let answer = told_with(s, mut c, mut pw, counters, query)?
+    if answer.starts_with("ok") { finish(s, mut c, mut pw)? } else { undo(s, mut c, mut pw)? }
+    answer
+}
+
+priv fn undo(s: store.Store, mut c: Client, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    loop { match try s.roll_back(mut c.w, mut c.t) { .Ok(_) => return, .Err(stop) => clear(s, mut c.w, mut pw, stop)? } }
+}
+
+priv fn every_table(s: store.Store, mut c: Client, mut pw: store.PageWriter, counters: Counters) -> Vec<Table> needs { std.sys.Fs } fails { Unready } {
+    let v = view_now(s, c)
+    defer s.let_go(v.at)
+    let x = Survey.new()
+    loop {
+        let e: Option<store.Stop> = try { 
+            x.step(s, mut c.w, v, counters)?
+            .None
+        } catch { expr.Error { message, .. } => fail .Damaged { why: message.clone() }, stop => .Some(stop) }
+        let .Some(stop) = e else { return x.tables }
+        clear(s, mut c.w, mut pw, stop)?
+    }
+}
+
+/// Every foreign key is known to the table it refers to, just as it is, and to no other. Says how many there are.
+priv fn check_web(tables: [Table]) -> u64 fails { Unready } {
+    let (have, told): (Vec<str>, Vec<str>) = ([], [])
+    for t in tables {
+        let places: Vec<u32> = []
+        for r in t.rules {
+            if places.contains(r.place) { fail .Damaged { why: "${t.name} has two constraints in place ${r.place}" } }
+            places.push(r.place)
+            if r.foreign is .Some(f) { have.push("${r.id} of ${t.id} on ${f.view().table} ${places_text(f.view().columns)} ${f.view().key}") }
+        }
+        for r in t.referrers {
+            told.push("${r.rule} of ${r.table} on ${t.id} ${places_text(r.columns)} ${r.key}")
+            if t.index_name(r.key).is_none() { fail .Damaged { why: "${t.name} has lost an index that a foreign key needs" } }
+        }
+    }
+    have.sort()
+    told.sort()
+    expect("who refers", std.text.join(told, "\n"), std.text.join(have, "\n"))?
+    have.len()
+}
+
+test "what a foreign key may refer to, and what may go while it's there" {
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(s, mut pw)?
+        let (c, counters) = (client(), Counters.new())
+        defer counters.free()
+        let needs = "cannot drop table p because other objects depend on it"
+        let steps: Vec<(str, str)> = [
+            ("create table p (id int primary key, a int unique, b text, c numeric, unique (a, b))", "ok")
+            ("create unique index p_b on p (b)", "ok")
+            ("create unique index p_part on p (c) where c > 0", "ok")
+            ("create unique index p_expr on p ((c + 1))", "ok")
+            ("create sequence q", "ok")
+            ("create table t (x int references nope)", "42P01 relation \"nope\" does not exist")
+            ("create table t (x int references nope.nope)", "3F000 schema \"nope\" does not exist")
+            ("create table t (x int references p_b)", "42809 cannot open relation \"p_b\": This operation is not supported for indexes.")
+            ("create table t (x int references q)", "42809 referenced relation \"q\" is not a table")
+            ("create table t (x int references pg_class)", "42501 permission denied: \"pg_class\" is a system catalog")
+            ("create table t (x int references p (nope))", "42703 column \"nope\" referenced in foreign key constraint does not exist")
+            ("create table t (x int references p (b))", "42804 foreign key constraint \"t_x_fkey\" cannot be implemented: Key columns \"x\" of the referencing table and \"b\" of the referenced table are of incompatible types: integer and text.")
+            ("create table t (x int references p (c))", "42830 there is no unique constraint matching given keys for referenced table \"p\"")
+            ("create table t (x numeric references p)", "42804 foreign key constraint \"t_x_fkey\" cannot be implemented: Key columns \"x\" of the referencing table and \"id\" of the referenced table are of incompatible types: numeric and integer.")
+            ("create table t (x int, y int, foreign key (x, y) references p)", "42830 number of referencing and referenced columns for foreign key disagree")
+            ("create table t (x int, foreign key (y) references p)", "42703 column \"y\" referenced in foreign key constraint does not exist")
+            ("create table t (x int, foreign key (x, x) references p (a, a))", "42830 foreign key referenced-columns list must not contain duplicates")
+            ("create table t (x int, y int, foreign key (x) references p on delete set null (y))", "42P10 column \"y\" referenced in ON DELETE SET action must be part of foreign key")
+            ("create table t (x int references t)", "42704 there is no primary key for referenced table \"t\"")
+            ("create table t (x int primary key, y int references t, z int references t (y))", "42830 there is no unique constraint matching given keys for referenced table \"t\"")
+            ("create table t (x int constraint c references p constraint c references p (a))", "42710 constraint \"c\" for relation \"t\" already exists")
+            ("create table t (x int deferrable)", "42601 misplaced DEFERRABLE clause")
+            ("create table t (x int references p deferrable not deferrable)", "42601 multiple DEFERRABLE/NOT DEFERRABLE clauses not allowed")
+            ("create table t (x int references p initially deferred initially immediate)", "42601 multiple INITIALLY IMMEDIATE/DEFERRED clauses not allowed")
+            ("create table t (x int references p not deferrable initially deferred)", "42601 constraint declared INITIALLY DEFERRED must be DEFERRABLE")
+            ("create table t (x int generated always as (1) stored references p on delete set null)", "42601 invalid ON DELETE action for foreign key constraint containing generated column")
+            ("create table t (x int references p, y int references p on delete cascade)", "ok")
+            ("drop table p", "2BP01 $needs: constraint t_x_fkey on table t depends on table p\nconstraint t_y_fkey on table t depends on table p")
+            ("truncate p", "0A000 cannot truncate a table referenced in a foreign key constraint: Table \"t\" references \"p\".")
+            ("truncate p, t", "ok")
+            ("truncate p cascade", "ok; truncate cascades to table \"t\"")
+            ("create table u (b text references p (b), a int references p (a))", "ok")
+            ("drop index p_b", "2BP01 cannot drop index p_b because other objects depend on it: constraint u_b_fkey on table u depends on index p_b")
+            ("drop index p_a_key cascade", "2BP01 cannot drop index p_a_key because constraint p_a_key on table p requires it")
+            ("drop index p_b cascade", "ok; drop cascades to constraint u_b_fkey on table u")
+            ("drop table p cascade", "ok; drop cascades to 3 other objects: drop cascades to constraint t_x_fkey on table t\ndrop cascades to constraint t_y_fkey on table t\ndrop cascades to constraint u_a_fkey on table u")
+            ("drop table t, u", "ok")
+            // Tables that refer to themselves and through each other.
+            ("create table t (x int primary key, y int references t, z int unique references t (z))", "ok")
+            ("truncate t", "ok")
+            ("create table u (x int references t, y int)", "ok")
+            ("drop table t, u", "ok")
+            ("create schema s", "ok")
+            ("create table s.p (id int primary key)", "ok")
+            ("create table t (x int references s.p)", "ok")
+            ("drop schema s", "2BP01 cannot drop schema s because other objects depend on it: table s.p depends on schema s\nconstraint t_x_fkey on table t depends on table s.p")
+            ("drop schema s cascade", "ok; drop cascades to 2 other objects: drop cascades to table s.p\ndrop cascades to constraint t_x_fkey on table t")
+            ("drop table t", "ok")
+        ]
+        for (query, answer) in steps {
+            std.test.assert_eq(query, told_all(s, mut c, mut pw, counters, query)?, answer)
+            let _ = check_web(every_table(s, mut c, mut pw, counters)?)?
+        }
+        assert every_table(s, mut c, mut pw, counters)?.is_empty()
+    }
+}
+
+priv fn some_table(mut r: std.rand.Rng) -> str { ["a", "b", "c", "s.d"][r.below(4)].clone() }
+
+priv fn some_statement(mut r: std.rand.Rng) -> str {
+    let cascade = if r.below(3) == 0 { " cascade" } else { "" }
+    match r.below(10) {
+        0 | 1 | 2 | 3 | 4 => {
+            let out = "create table ${some_table(mut r)} (k int primary key, u int unique, v int not null"
+            for i in 0..r.below(4) {
+                let on = match r.below(4) { 0 => "(u)", 1 => "(v)", _ => "" }
+                out.push(", f$i int references ${some_table(mut r)} $on on delete ${["cascade", "restrict", "set null"][r.below(3)]}")
+            }
+            out.push(")")
+            out
+        }
+        5 | 6 => "create unique index on ${some_table(mut r)} (v)"
+        7 => "drop table ${some_table(mut r)}${if r.below(3) == 0 { ", ${some_table(mut r)}" } else { "" }}$cascade"
+        8 => if r.below(2) == 0 { "drop index ${some_table(mut r)}_v_idx$cascade" } else { "truncate ${some_table(mut r)}, ${some_table(mut r)}$cascade" }
+        _ => if r.below(6) == 0 { "drop schema s$cascade" } else { "create schema if not exists s" }
+    }
+}
+
+test "whatever tables come and go, each knows just who refers to it" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(s, mut pw)?
+        let (c, counters, r) = (client(), Counters.new(), std.rand.seeded(seed))
+        defer counters.free()
+        let (most, went): (u64, u64) = (0, 0)
+        let rounds: u64 = 0
+        while rounds < 100 || most < 3 || went < 3 {
+            rounds += 1
+            assert rounds < 2000
+            let before = every_table(s, mut c, mut pw, counters)?
+            // Several in one transaction, which may be undone.
+            let failed = false
+            for _ in 0..1 + r.below(3) {
+                if failed { continue }
+                let answer = told_with(s, mut c, mut pw, counters, some_statement(mut r))?
+                failed = !answer.starts_with("ok")
+                if failed && answer.starts_with("XX") { fail Unready.Damaged { why: answer } }
+                if answer.contains("cascades to") { went += 1 }
+            }
+            if failed || r.below(5) == 0 {
+                undo(s, mut c, mut pw)?
+                std.test.assert_eq("as before", every_table(s, mut c, mut pw, counters)?.len(), before.len())
+            } else { finish(s, mut c, mut pw)? }
+            most = std.num.max(most, check_web(every_table(s, mut c, mut pw, counters)?)?)
+        }
+    }
+}

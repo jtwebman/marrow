@@ -1,0 +1,494 @@
+/// What ALTER TABLE makes of a table. Touches nothing: it changes a copy of the definition, one action after the other in
+/// the order that Postgres has them, and says what else must be done.
+namespace catalog
+
+/// A sequence that goes with one of the table's columns, and the columns, by table, whose defaults take numbers from it.
+struct Owned { sequence: u32, column: u32, users: Vec<(u32, u32)> }
+
+/// What only goes along with CASCADE.
+@derive(Copy)
+priv enum Dependent {
+    /// A foreign key that refers to a key that goes.
+    ForeignKey { rule: u32, table: u32 }
+    Default { table: u32, column: u32, sequence: u32 }
+    /// A generated column of the same table.
+    Column { place: u32 }
+}
+
+/// Something that an action drops: `column a of`, or `constraint c on`, and then the table. `index` is the constraint's.
+struct Dropped { what: str, index: str = "", cascade: bool, dependents: Vec<Dependent> }
+
+struct Altering {
+    /// As it is so far, except that its columns are in `Defining`.
+    table: Table
+    owned: Vec<Owned>
+    drops: Vec<Dropped>
+    /// The sequences, constraints and indexes that go, and the places of such columns.
+    sequences: Vec<u32>
+    gone: Vec<u32>
+    columns: Vec<u32>
+    /// The tables that no longer hear of a foreign key, with its number.
+    untold: Vec<(u32, u32)>
+    /// Options for identity columns' sequences.
+    numbering: Vec<(u32, sql.List<sql.SequenceOption>)>
+    /// Constraints that were NOT VALID, and that all rows must keep to now.
+    validated: Vec<u32>
+    /// The first of the columns that are new.
+    first_new: u64
+    notices: Vec<Notice>
+}
+
+/// What it comes to.
+struct Altered { a: Altering, foreign: Vec<AskedForeign>, made: Vec<Made> }
+
+/// Actions in one statement go in this order, and those of the same kind as they're written.
+@derive(Copy, Eq)
+priv enum Pass { Drop, SetType, AddColumn, Check, NotNull, Key, Other }
+
+priv const PASSES: [Pass; 7] = [.Drop, .SetType, .AddColumn, .Check, .NotNull, .Key, .Other]
+
+priv fn pass_of(ast: sql.Ast, a: sql.Action) -> Pass {
+    match a {
+        .DropColumn { .. } | .DropConstraint { .. } | .DropDefault { .. } | .DropNotNull { .. } | .DropExpression { .. } | .DropIdentity { .. } => .Drop
+        .SetType { .. } | .SetExpression { .. } => .SetType
+        .AddColumn { .. } => .AddColumn
+        .SetNotNull { .. } => .NotNull
+        .AddConstraint { constraint } => match ast.constraint(constraint).rule {
+            .Unique { .. } | .PrimaryKey { .. } => .Key
+            .Foreign { .. } => .Other
+            _ => .Check
+        }
+        _ => .Other
+    }
+}
+
+/// `owned` are the sequences that belong to the table.
+priv fn alter(ast: sql.Ast, actions: sql.List<sql.Action>, session: Session, table: Table, owned: Vec<Owned>, most: u64, mut facts: Facts) -> Altered fails { expr.Error } {
+    let session = session.clone()
+    session.env.most = most
+    let d = nothing_defined(ast, session, table.schema, table.name, false)
+    for i in 0..table.columns.len() {
+        let c = table.columns[i]
+        d.columns.push(c.clone())
+        d.defaults.push(.None)
+        if !c.is_dropped { d.places.insert(c.name.clone(), i) }
+    }
+    for r in table.rules { let _ = d.names.insert(r.name.clone()) }
+    let a = Altering { table: table.clone(), owned: owned.clone(), drops: [], sequences: [], gone: [], columns: [], untold: [], numbering: [], validated: [], first_new: table.columns.len(), notices: [] }
+    let passes: [Pass] = PASSES
+    for pass in passes {
+        for i in 0..actions.len {
+            let action = ast.action(ast.item(actions, i))
+            if pass_of(ast, action) != pass { continue }
+            a.apply(mut d, action, mut facts)?
+            // It'll be refused, and what comes after would only find that something is missing.
+            if a.drops.len() > 0 && !a.drops[a.drops.len() - 1].cascade && !a.drops[a.drops.len() - 1].dependents.is_empty() { return Altered { a, foreign: [], made: [] } }
+        }
+        match pass {
+            .Check => {
+                let rules: Vec<Rule> = []
+                d.add_checks(mut rules, mut facts)?
+                a.table.rules.append_move(move rules)
+            }
+            .Key => {
+                let rules: Vec<Rule> = []
+                a.leave_known_not_nulls(mut d)?
+                d.add_not_nulls(mut rules, mut facts)?
+                d.add_keys(mut rules, mut facts)?
+                for r in move rules { a.table.rules.push(move r) }
+            }
+            _ => ()
+        }
+    }
+    let foreign = d.name_foreign(mut facts)?
+    for w in d.warned() { a.notices.push(w.clone()) }
+    a.table.columns = std.mem.take(mut d.columns)
+    Altered { a, foreign, made: std.mem.take(mut d.sequences) }
+}
+
+priv fn no_column_of(table: str, name: str) -> expr.Error { refused("42703", "column \"$name\" of relation \"$table\" does not exist") }
+
+/// Where the column is that an action names.
+fn Defining.altered(d: Defining, name: str) -> u64 fails { expr.Error } {
+    if d.place(name) is .Some(i) { return i }
+    if is_system_column(name) { fail refused("0A000", "cannot alter system column \"$name\"") }
+    fail no_column_of(d.table, name)
+}
+
+fn Altering.note(mut a: Altering, code: str, message: str) { a.notices.push(Notice { code: code.clone(), message: message.clone() }) }
+
+fn Altering.apply(mut a: Altering, mut d: Defining, action: sql.Action, mut facts: Facts) fails { expr.Error } {
+    let ast = d.ast
+    match action {
+        .AddColumn { column, if_not_exists } => a.add_column(mut d, ast.column(column), if_not_exists, mut facts)?
+        .DropColumn { name, if_exists, cascade } => a.drop_column(mut d, ast.text(name).to_owned(), if_exists, cascade, mut facts)?
+        .SetDefault { name, rule } => {
+            let i = d.altered(ast.text(name).to_owned())?
+            let c = d.columns[i].clone()
+            if c.identity.is_some() { fail refused("42601", "column \"${c.name}\" of relation \"${d.table}\" is an identity column") }
+            if c.generated.is_some() { fail hinted(refused("42601", "column \"${c.name}\" of relation \"${d.table}\" is a generated column"), "Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead.") }
+            d.forget_default(i)
+            d.defaults[i] = .Some(ast.constraint(rule))
+            d.add_default(i)?
+        }
+        .DropDefault { name } => {
+            let i = d.altered(ast.text(name).to_owned())?
+            let c = d.columns[i].clone()
+            if c.identity.is_some() { fail hinted(refused("42601", "column \"${c.name}\" of relation \"${d.table}\" is an identity column"), "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.") }
+            if c.generated.is_some() { fail hinted(refused("42601", "column \"${c.name}\" of relation \"${d.table}\" is a generated column"), "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.") }
+            d.forget_default(i)
+        }
+        .SetNotNull { name } => {
+            let i = d.altered(ast.text(name).to_owned())?
+            d.not_nulls.push(NotNull { name: .None, column: d.columns[i].name.clone() })
+        }
+        .DropNotNull { name } => {
+            let i = d.altered(ast.text(name).to_owned())?
+            let c = d.columns[i].clone()
+            if c.identity.is_some() { fail refused("42601", "column \"${c.name}\" of relation \"${d.table}\" is an identity column") }
+            if a.not_null_rule(i) is .Some(rule) {
+                a.check_may_be_null(d, i)?
+                let nothing = Dropped { what: "", cascade: false, dependents: [] }
+                a.drop_rule(mut d, rule, mut nothing, mut facts)
+            }
+        }
+        .SetType { .. } => fail unsupported("ALTER COLUMN .. TYPE", 0)
+        .SetExpression { .. } => fail unsupported("ALTER COLUMN .. SET EXPRESSION", 0)
+        .DropExpression { name, if_exists } => {
+            let i = d.altered(ast.text(name).to_owned())?
+            if d.columns[i].generated.is_some() { return d.forget_default(i) }
+            let message = "column \"${d.columns[i].name}\" of relation \"${d.table}\" is not a generated column"
+            if !if_exists { fail refused("55000", message) }
+            a.note("00000", "$message, skipping")
+        }
+        .AddIdentity { name, rule } => a.add_identity(mut d, d.altered(ast.text(name).to_owned())?, ast.constraint(rule), mut facts)?
+        .SetIdentity { name, options } => a.set_identity(mut d, d.altered(ast.text(name).to_owned())?, options)?
+        .DropIdentity { name, if_exists } => {
+            let i = d.altered(ast.text(name).to_owned())?
+            if d.columns[i].identity is .Some(x) {
+                let drop = Dropped { what: "the identity of column ${sql.quoted(d.columns[i].name)} of", cascade: false, dependents: [] }
+                a.drop_sequences_of(mut d, i.to_u32(), .Some(x.sequence), [], mut drop)
+                a.drops.push(drop)
+                d.columns[i].identity = .None
+                return
+            }
+            let message = "column \"${d.columns[i].name}\" of relation \"${d.table}\" is not an identity column"
+            if !if_exists { fail refused("55000", message) }
+            a.note("00000", "$message, skipping")
+        }
+        .AddConstraint { constraint } => a.add_constraint(mut d, ast.constraint(constraint))?
+        .DropConstraint { name, if_exists, cascade } => a.drop_constraint(mut d, ast.text(name).to_owned(), if_exists, cascade, mut facts)?
+        .ValidateConstraint { name } => {
+            let given = ast.text(name).to_owned()
+            let i = a.rule_named(given) ?? fail refused("42704", "constraint \"$given\" of relation \"${d.table}\" does not exist")
+            if a.table.rules[i].kind is .PrimaryKey | .Unique { fail refused("42809", "cannot validate constraint \"$given\" of relation \"${d.table}\"") }
+            a.validate(mut d, i)
+        }
+        .SetOptions { options } => {
+            let given = read_options(ast, options, false)?
+            if !given.is_empty() { a.table.options = given }
+        }
+        .ResetOptions { options } => if resets_fillfactor(ast, options)? { a.table.options = "" }
+        .SetOwner { owner } => check_role(ast, owner, d.session.user)?
+    }
+}
+
+/// Whether RESET names `fillfactor`. Postgres passes over what it doesn't know.
+priv fn resets_fillfactor(ast: sql.Ast, options: sql.List<sql.Setting>) -> bool fails { expr.Error } {
+    let found = false
+    for i in 0..options.len {
+        let o = ast.setting(ast.item(options, i))
+        if !(o.value is .None) { fail refused("42601", "RESET must not include values for parameters") }
+        found = found || o.prefix.is_none() && ast.text(o.name) == "fillfactor"
+    }
+    found
+}
+
+/// There's only one role that can own anything.
+priv fn check_role(ast: sql.Ast, r: sql.Role, user: str) fails { expr.Error } {
+    let name: str = match r {
+        .Named(t) => ast.text(t).to_owned()
+        .Public => "public"
+        _ => return
+    }
+    if name != user { fail refused("42704", "role \"$name\" does not exist") }
+}
+
+// ---- columns ----
+
+fn Altering.add_column(mut a: Altering, mut d: Defining, c: sql.Column, if_not_exists: bool, mut facts: Facts) fails { expr.Error } {
+    let name = d.ast.text(c.name).to_owned()
+    if is_system_column(name) { fail refused("42701", "column name \"$name\" conflicts with a system column name") }
+    if d.place(name).is_some() {
+        let message = "column \"$name\" of relation \"${d.table}\" already exists"
+        if !if_not_exists { fail refused("42701", message) }
+        return a.note("42701", "$message, skipping")
+    }
+    if d.columns.len() >= row.MAX_COLUMNS { fail refused("54011", "tables can have at most ${row.MAX_COLUMNS} columns") }
+    let keys = std.mem.take(mut d.keys)
+    d.add_column(c)?
+    d.check_keys()?
+    keys.append_move(std.mem.take(mut d.keys))
+    d.keys = keys
+    let i = d.columns.len() - 1
+    d.make_sequences(mut facts)?
+    d.numbered.clear()
+    d.add_default(i)?
+    // The constraint gives it, once that has a name.
+    d.columns[i].not_null = false
+    let x = d.columns[i]
+    if x.default.is_some() || x.identity.is_some() || x.generated.is_some() { fail unsupported("ADD COLUMN with a default", d.ast.position(c.at)) }
+}
+
+fn Defining.forget_default(mut d: Defining, i: u64) {
+    d.columns[i].default = .None
+    d.columns[i].generated = .None
+    d.columns[i].default_id = 0
+    d.defaults[i] = .None
+}
+
+fn Altering.drop_column(mut a: Altering, mut d: Defining, name: str, if_exists: bool, cascade: bool, mut facts: Facts) fails { expr.Error } {
+    let .Some(first) = d.place(name) else {
+        if is_system_column(name) { fail refused("0A000", "cannot drop system column \"$name\"") }
+        if !if_exists { fail no_column_of(d.table, name) }
+        return a.note("00000", "column \"$name\" of relation \"${d.table}\" does not exist, skipping")
+    }
+    let drop = Dropped { what: "column ${sql.quoted(name)} of", cascade, dependents: [] }
+    let going: Vec<u32> = [first.to_u32()]
+    let next: u64 = 0
+    // What uses it can only be told while it's still there.
+    a.table.columns = d.columns.clone()
+    let used = a.table.uses()?
+    while next < going.len() {
+        let c = going[next]
+        next += 1
+        for (column, uses) in used.generated {
+            if !uses.contains(c) || going.contains(column) { continue }
+            going.push(column)
+            drop.dependents.push(.Column { place: column })
+        }
+    }
+    // One constraint can take others with it, so they're looked up again each time.
+    while a.rule_on(going) is .Some(k) { a.drop_rule(mut d, k, mut drop, mut facts) }
+    for (index, uses) in used.indexes { if uses.any({ c => going.contains(c) }) && a.table.index(index) is .Some(k) { a.drop_index(mut d, k, mut drop, mut facts) } }
+    for c in going { a.drop_sequences_of(mut d, c, .None, going, mut drop) }
+    for c in going {
+        let was = d.columns[c].clone()
+        let _ = d.places.remove(was.name)
+        a.columns.push(c)
+        d.defaults[c] = .None
+        d.columns[c] = Column { name: "", of: was.of, typmod: was.typmod, not_null: false, collation: was.collation.clone(), default: .None, is_dropped: true }
+    }
+    a.drops.push(drop)
+}
+
+/// The sequences that belong to a column go with it, or `only` one of them.
+fn Altering.drop_sequences_of(mut a: Altering, mut d: Defining, column: u32, only: Option<u32>, going: [u32], mut drop: Dropped) {
+    for o in a.owned {
+        if o.column != column || only is .Some(one) && one != o.sequence || a.sequences.contains(o.sequence) { continue }
+        a.sequences.push(o.sequence)
+        for (table, user) in o.users {
+            if table == a.table.id {
+                if going.contains(user) || !d.columns[user].takes_from(o.sequence) { continue }
+                d.forget_default(user.to_u64())
+            }
+            drop.dependents.push(.Default { table, column: user, sequence: o.sequence })
+        }
+    }
+}
+
+fn Column.takes_from(c: Column, sequence: u32) -> bool { c.default is .Some(w) && w.view().sequences.contains(sequence) }
+
+/// The columns that expressions use: of generated columns by their places, and of indexes, with their other columns, by number.
+struct Uses { generated: Vec<(u32, Vec<u32>)>, indexes: Vec<(u32, Vec<u32>)> }
+
+/// By their names, because what's worked out leaves out what makes no difference.
+fn Table.columns_in(t: Table, w: Written) -> Vec<u32> fails { expr.Error } {
+    let out: Vec<u32> = []
+    for name in w.parse()?.columns_named() { if t.column(name) is .Some(c) { out.push(c) } }
+    out
+}
+
+fn Table.uses(t: Table) -> Uses fails { expr.Error } {
+    let out = Uses { generated: [], indexes: [] }
+    for i in 0..t.columns.len() {
+        let .Some(w) = t.columns[i].generated else { continue }
+        out.generated.push((i.to_u32(), t.columns_in(w.view())?))
+    }
+    for ix in t.indexes {
+        let columns = ix.include.clone()
+        for k in ix.keys {
+            match k.of {
+                .Column(c) => columns.push(c)
+                .Expr(w) => columns.append_move(t.columns_in(w)?)
+            }
+        }
+        if ix.condition is .Some(w) { columns.append_move(t.columns_in(w)?) }
+        out.indexes.push((ix.id, columns))
+    }
+    out
+}
+
+// ---- identity ----
+
+fn Altering.add_identity(mut a: Altering, mut d: Defining, i: u64, r: sql.Constraint, mut facts: Facts) fails { expr.Error } {
+    let .Identity { always, options } = r.rule else { return }
+    let c = d.columns[i].clone()
+    let about = "column \"${c.name}\" of relation \"${d.table}\""
+    if !c.not_null { fail refused("55000", "$about must be declared NOT NULL before identity can be added") }
+    if c.identity.is_some() { fail refused("55000", "$about is already an identity column") }
+    if c.default.is_some() || c.generated.is_some() { fail refused("55000", "$about already has a default value") }
+    d.numbered.push(Numbered { column: i, always: .Some(always), options, at: 0 })
+    d.make_sequences(mut facts)?
+    d.numbered.clear()
+}
+
+fn Altering.set_identity(mut a: Altering, mut d: Defining, i: u64, options: sql.List<sql.SequenceOption>) fails { expr.Error } {
+    let c = d.columns[i].clone()
+    let .Some(x) = c.identity else { fail refused("55000", "column \"${c.name}\" of relation \"${d.table}\" is not an identity column") }
+    let chosen = false
+    for k in 0..options.len {
+        let .Generated { always } = d.ast.sequence_option(d.ast.item(options, k)).kind else { continue }
+        if chosen { fail refused("42601", "conflicting or redundant options") }
+        chosen = true
+        d.columns[i].identity = .Some(Identity { always, ..x })
+    }
+    if x.sequence == 0 { fail unsupported("adding an identity and changing it in the same statement", 0) }
+    a.numbering.push((x.sequence, options))
+}
+
+// ---- constraints ----
+
+fn Altering.rule_named(a: Altering, name: str) -> Option<u64> {
+    for i in 0..a.table.rules.len() { if a.table.rules[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// A constraint on any of these columns. Foreign keys come first, because they may refer to the table itself, and then
+/// nobody else needs that key.
+fn Altering.rule_on(a: Altering, columns: [u32]) -> Option<u64> {
+    let other: Option<u64> = .None
+    for i in 0..a.table.rules.len() {
+        if !a.table.rules[i].columns.any({ c => columns.contains(c) }) { continue }
+        if a.table.rules[i].kind is .ForeignKey { return .Some(i) }
+        other = .Some(i)
+    }
+    other
+}
+
+fn Altering.not_null_rule(a: Altering, column: u64) -> Option<u64> {
+    for i in 0..a.table.rules.len() {
+        let r = a.table.rules[i]
+        if r.kind is .NotNull && r.columns.len() == 1 && r.columns[0].to_u64() == column { return .Some(i) }
+    }
+    .None
+}
+
+fn Altering.check_may_be_null(a: Altering, d: Defining, column: u64) fails { expr.Error } {
+    for r in a.table.rules { if r.kind is .PrimaryKey && r.columns.contains(column.to_u32()) { fail refused("42P16", "column \"${d.columns[column].name}\" is in a primary key") } }
+}
+
+fn Altering.add_constraint(mut a: Altering, mut d: Defining, r: sql.Constraint) fails { expr.Error } {
+    if r.rule is .Unique { index: .Some(_), .. } | .PrimaryKey { index: .Some(_), .. } { fail unsupported("constraints that use an existing index", d.ast.position(r.at)) }
+    let keys = std.mem.take(mut d.keys)
+    d.add_rule(r)?
+    d.check_keys()?
+    keys.append_move(std.mem.take(mut d.keys))
+    d.keys = keys
+    let primary: u64 = 0
+    for k in d.keys { if k.primary { primary += 1 } }
+    for x in a.table.rules { if x.kind is .PrimaryKey { primary += 1 } }
+    if primary > 1 { fail refused_at("42P16", "multiple primary keys for table \"${d.table}\" are not allowed", d.ast.position(r.at)) }
+}
+
+/// NOT NULL for a column that has it already asks for nothing new, unless it's not sure of all rows yet.
+fn Altering.leave_known_not_nulls(mut a: Altering, mut d: Defining) fails { expr.Error } {
+    let new: Vec<NotNull> = []
+    let given = std.mem.take(mut d.not_nulls)
+    for n in move given {
+        let known: Option<u64> = if d.place(n.column) is .Some(column) { a.not_null_rule(column) } else { .None }
+        let .Some(i) = known else {
+            new.push(move n)
+            continue
+        }
+        let r = a.table.rules[i]
+        if n.name is .Some(name) && name != r.name {
+            fail hinted(refused("55000", "cannot create not-null constraint \"$name\" on column \"${n.column}\" of table \"${d.table}\""), "A not-null constraint named \"${r.name}\" is already defined for this column.")
+        }
+        if n.valid { a.validate(mut d, i) }
+    }
+    d.not_nulls = new
+}
+
+fn Altering.validate(mut a: Altering, mut d: Defining, i: u64) {
+    let r = a.table.rules[i].clone()
+    if r.valid { return }
+    a.table.rules[i].valid = true
+    if r.id != 0 { a.validated.push(r.id) }
+    if r.kind is .NotNull { for c in r.columns { d.columns[c].is_unsure = false } }
+}
+
+fn Altering.drop_constraint(mut a: Altering, mut d: Defining, name: str, if_exists: bool, cascade: bool, mut facts: Facts) fails { expr.Error } {
+    let .Some(i) = a.rule_named(name) else {
+        let message = "constraint \"$name\" of relation \"${d.table}\" does not exist"
+        if !if_exists { fail refused("42704", message) }
+        return a.note("00000", "$message, skipping")
+    }
+    let r = a.table.rules[i].clone()
+    if r.kind is .NotNull {
+        for c in r.columns {
+            a.check_may_be_null(d, c.to_u64())?
+            if d.columns[c].identity.is_some() { fail refused("42601", "column \"${d.columns[c].name}\" of relation \"${d.table}\" is an identity column") }
+        }
+    }
+    let drop = Dropped { what: "constraint ${sql.quoted(name)} on", index: if r.index == 0 { "" } else { name.clone() }, cascade, dependents: [] }
+    a.drop_rule(mut d, i, mut drop, mut facts)
+    a.drops.push(drop)
+}
+
+/// Takes a constraint away, and the foreign keys that need it.
+fn Altering.drop_rule(mut a: Altering, mut d: Defining, i: u64, mut drop: Dropped, mut facts: Facts) {
+    let r = a.table.rules[i].clone()
+    a.table.rules = a.table.rules.filter { x => x.place != r.place }
+    let _ = d.names.remove(r.name)
+    facts.rules.insert(r.name.clone(), false)
+    a.gone.push(r.id)
+    if r.kind is .NotNull {
+        for c in r.columns {
+            d.columns[c].not_null = false
+            d.columns[c].is_unsure = false
+        }
+    }
+    if r.foreign is .Some(f) {
+        if f.view().table == a.table.id { a.table.referrers = a.table.referrers.filter { x => x.rule != r.id } } else { a.untold.push((f.view().table, r.id)) }
+    }
+    if r.index == 0 { return }
+    a.gone.push(r.index)
+    facts.relations.insert(r.name.clone(), false)
+    a.drop_key(mut d, r.index, mut drop, mut facts)
+}
+
+/// Takes away the foreign keys that rely on an index.
+fn Altering.drop_key(mut a: Altering, mut d: Defining, index: u32, mut drop: Dropped, mut facts: Facts) {
+    let leaving: Vec<Referrer> = a.table.referrers.filter { x => x.key == index }
+    a.table.referrers = a.table.referrers.filter { x => x.key != index }
+    for x in leaving {
+        drop.dependents.push(.ForeignKey { rule: x.rule, table: x.table })
+        if x.table != a.table.id { continue }
+        for k in a.table.rules {
+            if k.id != x.rule { continue }
+            let _ = d.names.remove(k.name)
+            facts.rules.insert(k.name.clone(), false)
+            a.gone.push(k.id)
+        }
+        a.table.rules = a.table.rules.filter { k => k.id != x.rule }
+    }
+}
+
+fn Altering.drop_index(mut a: Altering, mut d: Defining, i: u64, mut drop: Dropped, mut facts: Facts) {
+    let ix = a.table.indexes[i].clone()
+    a.table.indexes = a.table.indexes.filter { x => x.id != ix.id }
+    a.gone.push(ix.id)
+    facts.relations.insert(ix.name.clone(), false)
+    a.drop_key(mut d, ix.id, mut drop, mut facts)
+}

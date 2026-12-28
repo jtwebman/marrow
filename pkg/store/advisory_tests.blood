@@ -1,0 +1,196 @@
+namespace store
+
+priv const PEOPLE: u64 = 4
+priv const NUMBERS: u64 = 3
+
+/// What a session must hold: which number, whether shared, and the transaction's place for one that ends with it.
+@derive(Copy, Eq)
+priv struct Grip { session: u64, number: u64, shared: bool, for_txn: bool }
+
+@derive(Copy)
+priv struct Wish { number: u64, how: Taking, on: u64 }
+
+priv struct Person { x: Txn, w: Worker, wish: Option<Wish>, marks: Vec<(Mark, Vec<Grip>)> }
+
+priv struct Office { people: Vec<Person>, held: Vec<Grip>, deadlocks: u64, waits: u64, noes: u64 }
+
+priv fn advice(number: u64) -> Advice { Advice { pair: number == 0, number: number / 2 } }
+
+/// Who else has it in a way that doesn't go with `shared`.
+priv fn Office.is_taken(o: Office, me: u64, number: u64, shared: bool) -> bool {
+    for h in o.held { if h.number == number && h.session != me && !(h.shared && shared) { return true } }
+    false
+}
+
+/// Whether someone else waits to have it alone.
+priv fn Office.is_wanted(o: Office, me: u64, number: u64) -> bool {
+    for i in 0..PEOPLE { if i != me && o.people[i].wish is .Some(x) && x.number == number && !x.how.shared { return true } }
+    false
+}
+
+priv fn Office.holds(o: Office, me: u64, number: u64) -> bool {
+    for h in o.held { if h.number == number && h.session == me { return true } }
+    false
+}
+
+priv fn Office.session_of(o: Office, name: u64) -> u64 needs { std.test.Asserts } {
+    for i in 0..PEOPLE { if name == name_of_session(i + 1) || o.people[i].x.id == name { return i } }
+    std.test.fail_msg("nobody is called $name")
+    0
+}
+
+/// Whether `x.on` is one of those that keep `me` from having it: it has it, or it's before `me` in the line.
+priv fn Office.is_kept_out(o: Office, me: u64, x: Wish) -> bool {
+    for h in o.held { if h.number == x.number && h.session == x.on && !(h.shared && x.how.shared) { return true } }
+    o.people[x.on].wish is .Some(other) && other.number == x.number && !other.how.shared && !o.holds(me, x.number)
+}
+
+/// Whether `me` waits for itself, through those that have what the others wait for.
+priv fn Office.is_circle(o: Office, me: u64, number: u64, shared: bool) -> bool {
+    let (next, i): (Vec<u64>, u64) = (o.keepers(me, number, shared), 0)
+    while i < next.len() {
+        if next[i] == me { return true }
+        if o.people[next[i]].wish is .Some(x) { for k in o.keepers(next[i], x.number, x.how.shared) { if !next.contains(k) { next.push(k) } } }
+        i += 1
+    }
+    false
+}
+
+priv fn Office.keepers(o: Office, me: u64, number: u64, shared: bool) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for h in o.held { if h.number == number && h.session != me && !(h.shared && shared) { all.push(h.session) } }
+    all
+}
+
+priv fn Office.ask(mut o: Office, s: Store, me: u64, number: u64, how: Taking) needs { std.test.Asserts } {
+    let hand = Grip { session: me, number, shared: how.shared, for_txn: how.for_txn }
+    match try s.advise(mut o.people[me].x, me + 1, advice(number), how) {
+        .Ok(true) => {
+            assert !o.is_taken(me, number, how.shared)
+            o.people[me].wish = .None
+            if !o.held.contains(hand) { o.held.push(hand) }
+        }
+        .Ok(false) => {
+            assert !how.waits && (o.is_taken(me, number, how.shared) || o.is_wanted(me, number) && !o.holds(me, number))
+            o.noes += 1
+        }
+        .Err(.Wait { txn }) => {
+            assert how.waits && (o.is_taken(me, number, how.shared) || o.is_wanted(me, number) && !o.holds(me, number))
+            assert o.is_kept_out(me, Wish { number, how, on: o.session_of(txn) })
+            match try s.wait_for(mut o.people[me].x, txn) {
+                .Ok(_) => {
+                    assert !o.is_circle(me, number, how.shared)
+                    o.people[me].wish = .Some(Wish { number, how, on: o.session_of(txn) })
+                    o.waits += 1
+                }
+                .Err(.Deadlock) => {
+                    assert o.is_circle(me, number, how.shared)
+                    o.deadlocks += 1
+                    o.end(s, me, false)
+                }
+                .Err(why) => std.test.fail_msg(std.text.show(why))
+            }
+        }
+        .Err(why) => std.test.fail_msg(std.text.show(why))
+    }
+}
+
+priv fn Office.end(mut o: Office, s: Store, me: u64, commits: bool) {
+    let done: Result<(), Stop> = try { if commits { let _ = s.commit(mut o.people[me].w, mut o.people[me].x)? } else { s.roll_back(mut o.people[me].w, mut o.people[me].x)? } }
+    assert done.is_ok()
+    o.people[me].wish = .None
+    o.people[me].marks = []
+    o.held = o.held.filter { h => !(h.session == me && h.for_txn) }
+}
+
+/// Goes back to a savepoint. What belongs to the session stays.
+priv fn Office.go_back(mut o: Office, s: Store, me: u64) {
+    let .Ok(m) = try o.people[me].marks.pop() else { return }
+    assert (try s.go_back(mut o.people[me].w, mut o.people[me].x, m.0)).is_ok()
+    o.people[me].wish = .None
+    o.held = o.held.filter { h => !(h.session == me && h.for_txn) || m.1.contains(h) }
+}
+
+priv fn Office.step(mut o: Office, s: Store, mut r: std.rand.Rng) needs { std.test.Asserts } {
+    let me = r.below(PEOPLE)
+    if o.people[me].wish is .Some(x) {
+        if s.may_go(o.people[me].x) { o.ask(s, me, x.number, x.how) } else if r.below(8) == 0 { o.end(s, me, false) }
+    } else {
+        match r.below(10) {
+            0 => o.end(s, me, r.below(2) == 0)
+            1 | 2 => {
+                let mine = o.held.filter { h => h.session == me && !h.for_txn }
+                if mine.is_empty() { return }
+                let h = mine[r.below(mine.len())]
+                s.unadvise(me + 1, advice(h.number), h.shared)
+                o.held = o.held.filter { x => x != h }
+            }
+            3 => o.people[me].marks.push((o.people[me].x.mark(), o.held.clone()))
+            4 => o.go_back(s, me)
+            _ => o.ask(s, me, r.below(NUMBERS), Taking { shared: r.below(2) == 0, for_txn: r.below(2) == 0, waits: r.below(4) > 0 })
+        }
+    }
+    // Nobody is left waiting for what they could have.
+    for i in 0..PEOPLE {
+        let .Some(x) = o.people[i].wish else { continue }
+        let is_free = !o.is_taken(i, x.number, x.how.shared) && (o.holds(i, x.number) || !o.is_wanted(i, x.number))
+        if is_free { assert s.may_go(o.people[i].x) }
+    }
+}
+
+/// Nobody wants anything new, and whoever doesn't wait lets go of all. Then all get what they wait for.
+priv fn Office.finish(mut o: Office, s: Store) needs { std.test.Asserts } {
+    for _ in 0..2 * PEOPLE {
+        for me in 0..PEOPLE {
+            if o.people[me].wish is .Some(x) { if s.may_go(o.people[me].x) { o.ask(s, me, x.number, x.how) } }
+            if o.people[me].wish is .Some(_) { continue }
+            o.end(s, me, false)
+            for h in o.held { if h.session == me { s.unadvise(me + 1, advice(h.number), h.shared) } }
+            o.held = o.held.filter { h => h.session != me }
+        }
+    }
+    for p in o.people { assert p.wish is .None }
+}
+
+test "advisory locks are had alone or shared, end when they should, and nobody waits for ever" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = first_tree(4096)?
+        let OpenStore { store: s, writer: _ } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+        defer s.close()
+        let r = std.rand.seeded(seed)
+        let o = Office { people: [], held: [], deadlocks: 0, waits: 0, noes: 0 }
+        for _ in 0..PEOPLE { o.people.push(Person { x: Txn.new(), w: Worker.new(4096, 6), wish: .None, marks: [] }) }
+        for _ in 0..3000 { o.step(s, mut r) }
+        assert o.deadlocks > 5 && o.waits > 50 && o.noes > 20
+        o.finish(s)
+        for i in 0..PEOPLE { o.end(s, i, false) }
+        for h in o.held { s.unadvise(h.session + 1, advice(h.number), h.shared) }
+        assert s.advisory.places() == 0
+    }
+}
+
+test "an advisory lock that a commit gives back is only had once everyone can see the commit" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: given } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+        defer s.close()
+        let pw = given
+        let (a, b) = (Keeper.new(), Keeper.new())
+        let one = number_body(1)
+        let (alone, shared) = (Taking { shared: false, for_txn: true, waits: true }, Taking { shared: true, for_txn: true, waits: false })
+        for how in [alone, shared] {
+            assert s.advise(mut a.x, 1, advice(1), how)?
+            expect_word("a row", a.does(s, mut pw, t, if how.shared { 2 } else { 1 }, .Insert { body: one })?, "Done")
+            let _ = s.commit(mut a.w, mut a.x)?
+            assert (try s.advise(mut b.x, 2, advice(1), alone)) is .Err(.Unflushed)
+            // What was only shared doesn't tell of anything that others who share it must see.
+            assert (try s.advise(mut b.x, 2, advice(1), shared)).is_ok() == how.shared
+            s.flush()?
+            assert s.advise(mut b.x, 2, advice(1), shared)?
+            s.roll_back(mut b.w, mut b.x)?
+        }
+        let _ = s.advise(mut b.x, 2, advice(2), shared)?
+        s.roll_back(mut b.w, mut b.x)?
+        assert s.advisory.places() == 0
+    }
+}

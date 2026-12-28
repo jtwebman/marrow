@@ -112,7 +112,7 @@ A **write** that fails because the disk is full stops nothing for good. In the d
 - **Our own changes always show,** also those the same statement just made. So a statement that reads what it changes must work out all its new rows first, and an open cursor must be read to its end before its table is changed.
 - **Writing:** if the row's last change isn't finished and isn't ours, wait for that transaction, and for its flush once it commits (R3). If it committed after our snapshot, read committed finds out what became of the row (below) and looks at it again, and repeatable read fails with `40001`.
 - **Row locks** are the unfinished change itself. Locks without a change (`FOR UPDATE`) are kept in memory only, since a crash ends every transaction anyway.
-- **Deadlocks:** a transaction waits for one other at a time, so before waiting we follow the chain. If it leads back to us, fail with `40P01`. Going back to a savepoint gives rows back, so everyone who waits for that transaction then looks again; otherwise they'd wait for nothing, and could look like part of a deadlock.
+- **Deadlocks:** for a row or a table a transaction waits for one other at a time, and for an advisory lock for everyone who has it, so before waiting we follow all of them (`pkg/store/waits.blood`). If it leads back to us, fail with `40P01`. Going back to a savepoint gives rows back, so everyone who waits for that transaction then looks again; otherwise they'd wait for nothing, and could look like part of a deadlock.
 - **Rollback and savepoints:** walk the transaction's history backwards, undoing each change and logging the undo.
 - **A snapshot is one number:** how far the log was flushed when it was taken. A commit is visible if its record is before that, which is R3 without any extra bookkeeping. The commit record enters the log, and its place enters the commit list, under one lock; otherwise a reader could look in between and see the same commit both ways.
 - **The commit list is short:** a snapshot also remembers the next transaction number. Whatever has that number or a higher one began later and is hidden without looking. So the list only needs unfinished transactions, those that some snapshot saw running and that committed since, and those with cleaning left. A reader that stays for 10 minutes doesn't make it grow. A transaction that's in neither can be seen by everyone. A number below which that's true for all is kept beside it, so most rows need no lookup.
@@ -135,6 +135,7 @@ Under the leaf's lock: check who changed the row last, work out where the next o
 - **R22. Replay puts an old version back in the very place it had.** The log names it, and replay finds the row exactly as it was, so the bytes are the same too. Rows, old versions and undo records can then point at history without anything having to be translated. This replaces the earlier plan to use new places after a crash.
 - **History's order follows the log's:** the old version is in memory before its record enters the log. So "flush the history up to LSN x" means: read the log's end, then write out every block with unfinished changes. A page with a later LSN waits for the next flush (R4).
 - **Every record names the change before it,** and an undo record names the next one to undo. So replay knows how far each transaction got from the log alone, even if the checkpoint's list of transactions is newer than the place replay starts.
+- **A row can say which step of its transaction changed it** (`Txn.next_step`, `Change.step`). A statement that must not change a row twice asks for a step of its own, and then knows its own changes from earlier ones. The first step of a transaction takes no room, and later ones four bytes in each row. A row that's only locked says so in the same place. Steps never go back, also when a savepoint does.
 - **A deleted row leaves a marker** in the leaf: just its last change. It's removed when nobody can see the row any more.
 
 ### Rows that move to another key
@@ -147,6 +148,16 @@ An update that changes a row's primary key deletes it under the old key and inse
 - **Only tables have such markers.** An entry of an index is deleted and inserted without a trace, so whoever found a row through an index follows it in the table, and never looks for its new entry.
 - **Nothing it needs can be gone,** because the first snapshot is still held (R13), and everything it reads is newer than that. It keeps its place when it has to stop.
 - **It costs one look into history for each change since the first snapshot,** and only for rows that someone changed under us. A row that went back and forth between two keys many times in between makes it read the same versions again for every move.
+
+### Keys that others need
+
+A foreign key needs the row that it refers to until the transaction ends, but not the rest of that row (`pkg/store/keeps.blood`). So a transaction can **keep a key**: any number of them can keep the same one, others can change the row's other columns, and whoever wants to delete the row or move it waits.
+
+- It's in memory only, as a hash of the tree and the key, because a crash ends every transaction. Two keys with one hash only make someone wait for nothing.
+- **R48. A key is kept in the same step that sees the row, with its leaf locked, and a delete or a move asks for keepers with the leaf locked too.** So one of the two always comes first. A row that an open transaction added isn't there yet, and one that it deleted makes the keeper wait.
+- **R49. A keeper that commits counts until its commit is flushed.** Before that no snapshot shows the row that needs the key, so whoever deletes the other one couldn't find it.
+- **R50. A key is kept until the transaction ends or goes back to before the change that needed it.** Undoing a change gives up what was kept right after it. If all keys of a tree are kept instead (R51), that goes with the first of them.
+- **R51. The number of keys is limited** by memory: 64 to 16,384 for each transaction. Past that it keeps every key of the tree where it has the most, and then nobody else can delete anything there until it ends.
 
 ### Changes that belong to no transaction
 
@@ -386,6 +397,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 | Creating and changing tables too | The catalog is ordinary rows, and whole trees are made and dropped with the transaction (R29 to R31) |
 | A commit that breaks a rule changes nothing | Checked before the commit record; rollback uses history |
 | Read committed and repeatable read | Snapshots, history, R3, R13, R14, R41, R42 |
+| No row refers to one that isn't there | R48, R49, `pkg/run/bonds.blood` |
 | Refuse levels we don't have | Not storage's job: S2-7 and S3-4 |
 | Confirmed means on disk | R1, R2, R10 |
 | A number from a sequence never comes twice | R46, R47 |

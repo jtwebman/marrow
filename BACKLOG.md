@@ -434,6 +434,9 @@ None right now.
 ### S4-3i Regular expressions
 - status: doing
 - deps: S4-3h
+- landed 2026-12-28: everything under "do", and `regexp_matches` and `regexp_split_to_table`. Memory is asked for first, and a slow pattern stops in between and can be cancelled. How it works: `docs/regex.md`. `KIND=regex scripts/sql-diff.sh SEED COUNT` asks random ones in SQL.
+- left: long fuzzing, the Mac and ARM. An index for `~ '^abc'` and `LIKE 'abc%'` is S6-4c.
+- to know: `calls.Searcher` works all of them out, in steps. A function that searches has a `.Regex` in `calls.SOURCES`, with a twin whose name ends in `/C`. `expr.Input.Turn` means that others should have a turn: whoever runs a program stops with `store.Stop.Again`, keeps the machine and calls `run` again. `Purse.once` and `Purse.again` do that.
 - do: an engine of our own in `pkg/are` with Postgres's rules (its manual, 9.7.3): advanced, extended and basic ones, longest and shortest matches as it decides them, back references, lookaround, classes, embedded options, and its error messages. Blood's `pkg/regex` chooses matches differently, so it can only be read for ideas. Time and memory are limited for hostile patterns, and a statement can be cancelled while one runs. Then `~`, `~*`, `!~`, `SIMILAR TO`, `substring .. from`, and the `regexp_` functions.
 - done when: random patterns and texts match stock, stock's own regression patterns pass, and the parser and the matcher have fuzz tests.
 
@@ -582,12 +585,34 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3b Functions that give rows
 - status: doing
 - landed 2026-12-28: `unnest` (also of several arrays), `generate_series`, `generate_subscripts`, `string_to_table`, `json(b)_array_elements(_text)`, `json(b)_each(_text)` and `json(b)_object_keys`, in `FROM` with `WITH ORDINALITY` and `ROWS FROM`, and among the outputs. `VARIADIC` in calls. How it works: `docs/queries.md`. `scripts/sql-diff.sh SEED COUNT rows` asks random ones.
-- left: an array of 2.2 MB in a table takes 8.4 MB to take apart among the outputs and 12.6 MB in `FROM` (reading it alone: 4.2 MB), so it's copied on the way. No test yet that shows `53200` for one that's too long. `scripts/sql-diff.sh 1 80` differs in one statement, for which stock is to blame: in the whole run it misses a deadlock (`create index` against a waiting `delete`) that it does find when the script runs alone. So the saved answers are from seed 2. `json_each` among the outputs needs whole rows as values. The tools in `docs/compat.md` that wait for 3b weren't run again.
-- to know: a new one needs a line in `ROW_SOURCES`, and `regexp_matches` and `regexp_split_to_table` come with S4-3i.
+- memory: a 2.1 MB array of a table's row takes 4.2 MB to take apart, in `FROM` and among the outputs. That's what reading it alone takes (it was 12.6 and 8.4 MB). For one that's too long there's `53200` before it's taken.
+- left: the tools in `docs/compat.md` that wait for 3b weren't run again. Column definitions and `json_each` among the outputs are S6-3g and S6-3h, joins that hand on long values S6-3i.
+- left: renew the saved answers with `scripts/sql-diff.sh 2 80 save` once Blood's `MemFs` is fixed. Each close goes through every handle that was ever opened, so with the newest scripts `answers don't depend on how little memory there is` runs out of time on seed 6 (a cube of 12 columns, sorted with 3,000 bytes of memory). Until then they're without the newest scripts, which `scripts/sql-diff.sh` does compare.
+- to know: the saved answers are from `scripts/sql-diff.sh 2 80 save`. Seed 1 differs in one statement: in the whole run, stock misses a deadlock (`create index` against a waiting `delete`) that it finds when the script runs alone. Its `deadlock_timeout` is 1 ms there, so that isn't why; the cause isn't known.
+- to know: a new one needs a line in `ROW_SOURCES`. `regexp_matches` and `regexp_split_to_table` came with S4-3i.
 - deps: S6-1, S4-3g
 - do: `generate_series` for numbers and times, `unnest`, `generate_subscripts` and `regexp_matches` in `FROM`, with `WITH ORDINALITY`, and among the outputs. Apps fill the gaps in a report with the first, and insert many rows at once with `INSERT .. SELECT unnest($1), unnest($2)`.
 - do: `VARIADIC` in calls too, such as `concat(VARIADIC names)`.
 - done when: a series of a billion takes no more memory than one of ten, and random calls give the same rows as stock.
+
+### S6-3g JSON as rows of a table
+- status: todo
+- deps: S6-3b
+- do: `json(b)_to_recordset` and `json(b)_to_record` with column definitions (`AS x(a int, b text)`), which are only of use for them, then `json(b)_populate_record(set)`. Apps insert many rows at once this way: `INSERT .. SELECT * FROM jsonb_to_recordset($1) AS x(..)`. It needs the definitions in `sql.Ast` (`Parser.column_types` reads and drops them), in its dump and in the text of definitions, and JSON turned into any type, arrays too.
+- done when: random documents and column definitions give the same rows as stock, and hostile documents are fuzzed.
+
+### S6-3h Whole rows as values
+- status: todo
+- deps: S6-3b
+- do: a type for rows: `SELECT json_each(d)`, `(json_each(d)).key`, `SELECT t FROM t`, `row_to_json(t)`, `ROW(1, 2)`, comparing them (`(a, b) IN ..`), and how they're written as text and in binary.
+- done when: random queries with them give the same as stock.
+
+### S6-3i Long values that a join hands on
+- status: todo
+- deps: S6-1
+- found (2026-12-28): `SELECT id, cardinality(a) FROM t, unnest(a) x` copies the whole array for each of its elements: 20,000 texts of 100 bytes didn't end within 30 seconds. Every join does that with a long value of either side that's asked for after it. The memory is counted and others get their turn, but it's slow.
+- do: hand on long values without a copy, or work out before the join what only needs one side.
+- done when: the query above takes about as long as without `cardinality(a)`, with the same memory.
 
 ### S6-4 Indexes that aren't unique
 - status: done
@@ -602,6 +627,12 @@ Before step 5, because everything should work before we test connections and spe
 - do: 1. A condition outside a query in a FROM picks an index inside it: `select * from (select a, b from t) x where b = 5` reads the whole table now, and ORMs write such queries. 2. `b in (select ..)` and `b = any(array(select ..))` use an index on `b`. 3. An INSERT of several rows that fails on `currval` has taken an identity number already, and stock hasn't. 4. "random big values leave nothing behind" fails on extra seeds (the `starved` branch of its helper): find out why. 5. Keys over 512 bytes with pages of 8 KB in the random SQL scripts.
 - done when: each has a test that failed before.
 
+### S6-4c An index for text that begins with something
+- status: todo
+- deps: S6-4, S4-3i
+- do: `name LIKE 'abc%'`, `name ~ '^abc'` and `starts_with(name, 'abc')` read only that part of an index whose order allows it (the "C" collation). `are.Regex.fixed_prefix` gives the text for a pattern. Decide what happens with other collations: Postgres needs an index with `text_pattern_ops` there.
+- done when: the same random queries give the same rows with and without such an index, and a search for a prefix in a big table reads only a few pages.
+
 ### S6-5 `ALTER TABLE` and `COMMENT`
 - status: todo
 - deps: S4-3d
@@ -613,6 +644,15 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-1
 - do: `DO NOTHING`, `DO UPDATE` with a target or constraint, `excluded`, `WHERE` and `RETURNING`.
 - done when: many threads that insert the same keys lose nothing and never get `23505` from it, and random statements give the same as stock.
+- note: what's there is in `docs/queries.md` under "ON CONFLICT", in `pkg/run/conflict.blood` and `rival.blood`. File format 4: a row's last change can name a step of its transaction (`Txn.next_step`), which `MERGE` and `FOR UPDATE` can use too. `Store.holder` says who has a key now, and `row.change_len` what a change adds to a row: count that before writing one.
+- note: it hasn't been through the full set (Linux, the Mac, fuzzing, long crash runs), nor `scripts/compat.sh`, so `docs/compat.md` still says 6 for upserts.
+- note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ends both.
+
+### S6-6c `ON CONFLICT DO SELECT`
+- status: todo
+- deps: S6-6, S2-10
+- do: new in Postgres 19: gives back the row that's in the way, with `FOR UPDATE` and its kin if asked, and `WHERE`. It's refused with `0A000` until then.
+- done when: random statements give the same as stock, also while others change the same rows.
 
 ### S6-6b `MERGE`
 - status: todo
@@ -629,15 +669,22 @@ Before step 5, because everything should work before we test connections and spe
 ### S2-10 Row locks without a change
 - status: todo
 - deps: S3-4d
-- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), and `pg_advisory_lock` and its kind (how migration tools keep each other out), kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
+- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), kept in memory with a limit as the advisory locks are. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ### S6-8e Functions that do something
-- status: todo
+- status: done
 - deps: S4-3c
-- note: found by the ORMs. Diesel sends `select set_config('search_path', $1, false)` after every migration, so none of its migrations work without it.
-- do: functions that change something while a query runs: `set_config`, `pg_sleep` (it stops like a wait, and can be cancelled), the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once), and later `pg_notify` (S6-6b). They go the way of `nextval` (S6-8): a `Question` that `pkg/run/clerk.blood` answers.
+- note: `set_config` works, and `current_setting` of a name that's only known while the query runs. With them came what tools ask of a schema: sizes (`pkg/store/measure.blood` samples big trees), `has_.._privilege`, `pg_has_role`, `pg_index_has_property` and its like, `pg_backend_pid`, `txid_current`, `pg_postmaster_start_time` (`pkg/run/facts.blood`). `KIND=system scripts/sql-diff.sh` compares them all with stock. `COPY pg_class TO STDOUT` never ended; it works now.
+- note: naps and advisory locks work ("Advisory locks and `pg_sleep`" in `docs/queries.md`). `KIND=advice scripts/sql-diff.sh` has three sessions take, line up for and let go of them, with rows, savepoints and deadlocks: 1,513 scripts agree with stock but for who gets a freed lock first. `Waits` looks at who is in the way at that moment, which S2-10 can use for shared row locks. `pg_notify` comes with S6-6b.
+- do: `set_config`, `pg_sleep`, the advisory locks and the facts that tools ask for.
 - done when: they do what stock's do, in the order the rows come, also when the statement fails or is undone.
+
+### S2-10b Tables: lining up without a deadlock
+- status: todo
+- deps: S6-8e
+- do: a statement that lines up behind a `DROP`, `CREATE INDEX` or `TRUNCATE` that waits can be in a circle only because of the line, and one of them gets `40P01`. Postgres lets it go first. `Waits` does that for advisory locks (`is_stuck_in_line`); let `Locks` use it too.
+- done when: schedules of three sessions that change a table and its rows give no deadlock that stock doesn't.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
 - status: todo
@@ -648,7 +695,8 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-7 Foreign keys
 - status: doing
-- deps: S6-4, S2-10
+- note: `CREATE TABLE` makes them with every action, and rows are kept by them (`pkg/catalog/foreign.blood`, `pkg/run/bonds.blood`, `pkg/store/keeps.blood`, "Foreign keys" in `docs/queries.md`). It needed only the keeping of keys from S2-10, whose `FOR KEY SHARE` can use `Store.keep_key`. `DEFERRABLE` and `SET CONSTRAINTS` work too (`pkg/run/late.blood`): a check that waits is a record in a queue of the transaction, so whoever adds another kind of check that waits (`UNIQUE DEFERRABLE`, still `0A000`) can use the same one. Still to come, with S6-5: `ALTER TABLE .. ADD CONSTRAINT .. FOREIGN KEY`, `NOT VALID`, `VALIDATE`, `DROP CONSTRAINT`; and dumps, which need `ALTER TABLE` because tables can refer to each other. Until then a dump of a database with foreign keys is refused.
+- deps: S6-4
 - do: Every action, `DEFERRABLE`, self-references and `NOT VALID`.
 - done when: random changes on several threads never leave a row without its parent, and errors match stock.
 
@@ -806,7 +854,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-18b Databases in memory
 - status: todo
 - deps: S4-1f
-- note: the user's idea (2026-12-27), see `plan.md`. `std.sys.MemFs` won't do: it copies the whole file on every write.
+- note: the user's idea (2026-12-27), see `plan.md`. `std.sys.MemFs` won't do as it is: each close goes through every handle that was ever opened.
 - do: a layer for `std.sys.Fs` that keeps files as blocks in memory and counts them in the budget. `:memory:` for the library, the shell and `marrow serve`; each `open` gets its own. The docs explain how a Blood program puts in storage of its own.
 - done when: the library's and server's tests also run on it, a full one gives `53100` or `53200` and goes on, and closing it gives all of its memory back.
 
