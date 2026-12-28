@@ -3,7 +3,11 @@
 An experimental database written in [Blood](https://github.com/anomalyco/blood). It aims to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
 
 > [!WARNING]
-> **For trying out, not for data you care about.** Marrow is brand new, Blood itself is pre-alpha, and the file format still changes, so a newer Marrow may not open an older file.
+> **For trying out, not for data you care about.** Marrow is brand new.
+>
+> **Anything may change until version 1.0, the file format too.** We don't promise that a newer Marrow opens a database made by an older one. If it can't, it says so and leaves the file alone. To move your data, export it with the old version and import it with the new one.
+>
+> **Marrow can only be as stable as Blood.** The language it's written in is pre-alpha and changes almost daily, and its own authors say that its safety checks have gaps and its cryptography hasn't been audited. Marrow won't reach 1.0 before Blood is stable and has a stable release.
 
 ## Install
 
