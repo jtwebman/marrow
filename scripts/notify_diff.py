@@ -143,7 +143,10 @@ def main():
     for _ in range(int(sys.argv[2])):
         for s in sides:
             s.begin()
-        done = []
+        done = [f"@{i} listen {r.choice(CHANNELS)}" for i in range(PEOPLE) for _ in range(r.randint(0, 3))]
+        for line in done:
+            for s in sides:
+                s.say(int(line[1]), line[3:])
         for _ in range(r.randint(5, 25)):
             i, text = r.randrange(PEOPLE), statement(r)
             done.append(f"@{i} {text}")
