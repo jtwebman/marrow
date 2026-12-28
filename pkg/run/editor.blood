@@ -73,6 +73,8 @@ struct Editor {
     new_body: Vec<u8>
     /// Shows the row as it is now, if the statement's snapshot doesn't.
     fresh: Option<store.Snapshot>
+    /// How many rows the transaction held before this one, if it's held.
+    held: Option<u64>
     /// The one before that, while the row is looked for.
     before: Option<store.Snapshot>
     trail: store.Trail
@@ -122,7 +124,7 @@ fn lost_to(what: str) -> expr.Error { refused("40001", "could not serialize acce
 fn Editor.idle() -> Editor {
     Editor {
         has_shelves: false, begun: false, is_told: false, scan: Scan.nothing(), by_key: false, finding: false, found: Spool.new(), has_key: false, matches: [], is_sure: false, doing: .Find, key: [], body: [], c: Current.new()
-        new_key: [], new_body: [], fresh: .None, before: .None, trail: store.Trail.new([]), vow: .None, taken: std.BTreeMap.new<Vec<u8>, bool>(), taken_size: 0, stowed: Stowed.new(), filter: expr.Machine.idle(), set: [], generated: [], checks: [], returning: [], old: [], new: [], row: [], done: 0
+        new_key: [], new_body: [], fresh: .None, held: .None, before: .None, trail: store.Trail.new([]), vow: .None, taken: std.BTreeMap.new<Vec<u8>, bool>(), taken_size: 0, stowed: Stowed.new(), filter: expr.Machine.idle(), set: [], generated: [], checks: [], returning: [], old: [], new: [], row: [], done: 0
     }
 }
 
@@ -147,6 +149,9 @@ fn Editor.close(mut g: Editor, s: store.Store, mut p: Purse) {
     p.give(g.taken_size)
     g.taken_size = 0
 }
+
+/// Its own change keeps others from the row now, so it needn't be held as well.
+priv fn Editor.stop_holding(mut g: Editor, s: store.Store, mut t: store.Txn) { if std.mem.take(mut g.held) is .Some(count) { s.let_go_rows(mut t, count) } }
 
 priv fn Editor.let_go(mut g: Editor, s: store.Store) {
     if std.mem.take(mut g.fresh) is .Some(at) { s.let_go(at) }
@@ -222,13 +227,19 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
                 if std.mem.take(mut g.before) is .Some(at) { s.let_go(at) }
                 if g.trail.is_held() { g.doing = .Hold } else { g.turn(shape)? }
             }
-            .Hold => match try s.write(mut w, mut t, shape.table.tree, g.key, .Lock, sight.judge(v.at)) {
-                .Ok(.Done) => g.turn(shape)?
-                .Ok(.Changed) => g.doing = .Look
-                .Ok(_) => fail damaged(shape.table)
-                .Err(stop) => {
-                    if stop is .Wait { .. } { g.doing = .Look }
-                    fail stop
+            .Hold => {
+                let held = t.count_held()
+                match hold_row(s, mut w, mut t, shape.table.tree, g.key, e.strength(), sight.judge(v.at))? {
+                    .Ok(.Done) => {
+                        if g.held.is_none() { g.held = .Some(held) }
+                        g.turn(shape)?
+                    }
+                    .Ok(.Changed) => g.doing = .Look
+                    .Ok(_) => fail damaged(shape.table)
+                    .Err(stop) => {
+                        if stop is .Wait { .. } { g.doing = .Look }
+                        fail stop
+                    }
                 }
             }
             .List => {
@@ -282,8 +293,12 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
                 g.doing = if plan.move_out.is_empty() { .Row } else { .Lock }
             }
             .Lock => {
-                let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, .Lock, sight.judge(v.at))
-                if g.is_mine(wrote, sight, shape)? { g.doing = .Row }
+                let held = t.count_held()
+                let got = hold_row(s, mut w, mut t, shape.table.tree, g.key, e.strength(), sight.judge(v.at))?
+                if g.is_mine(got, sight, shape)? {
+                    if g.held.is_none() { g.held = .Some(held) }
+                    g.doing = .Row
+                }
             }
             .Row => {
                 if !e.deletes {
@@ -295,7 +310,10 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
                 }
                 let what: store.Write = if e.deletes { .Delete } else { .Update { body: g.new_body } }
                 let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, what, sight.judge(v.at))
-                if g.is_mine(wrote, sight, shape)? { g.doing = .Entries { next: 0, step: .Old } }
+                if g.is_mine(wrote, sight, shape)? {
+                    g.stop_holding(s, mut t)
+                    g.doing = .Entries { next: 0, step: .Old }
+                }
             }
             .Refuse => if g.is_there_to_stay(s, mut w, mut t, sight, v, shape)? {
                 g.done = 1
@@ -303,7 +321,10 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
             }
             .Leave => {
                 let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, .Move { to: g.new_key }, sight.judge(v.at))
-                if g.is_mine(wrote, sight, shape)? { g.doing = .Move }
+                if g.is_mine(wrote, sight, shape)? {
+                    g.stop_holding(s, mut t)
+                    g.doing = .Move
+                }
             }
             .Move => {
                 let seen: Option<store.Snapshot> = if g.taken.contains(g.new_key) { .None } else { sight.judge(sight.at) }
@@ -349,9 +370,11 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
     }
 }
 
-/// Tells it which row to change, instead of having it look for some. The row must be locked, so that nobody else changes it.
-/// `others` is what its programs find at `OTHERS`.
-fn Editor.give(mut g: Editor, shape: Shape, key: [u8], move body: Vec<u8>, mut others: Vec<types.Value>) fails { expr.Error } {
+/// Tells it which row to change, instead of having it look for some. The row must be held, so that nobody else changes it.
+/// `fresh` shows it if the statement's snapshot doesn't, and the editor lets go of that. `others` is what its programs find
+/// at `OTHERS`.
+fn Editor.give(mut g: Editor, shape: Shape, key: [u8], move body: Vec<u8>, fresh: Option<store.Snapshot>, mut others: Vec<types.Value>) fails { expr.Error } {
+    g.fresh = fresh
     g.begun = true
     g.is_told = true
     g.key.clear()
@@ -463,6 +486,8 @@ fn Editor.shed(mut g: Editor) {
 
 priv fn Editor.finish_row(mut g: Editor, s: store.Store) {
     g.let_go(s)
+    // As in Postgres, a row stays held if it was waited for and then not changed.
+    g.held = .None
     if g.matches.len() > 0 { g.matches[0].is_settled = true }
     g.doing = .Find
 }
@@ -643,6 +668,9 @@ priv fn Editor.lose(mut g: Editor, s: store.Store, v: store.View, r: catalog.Ref
     }
     b.lose(s, shape.table.id, r.rule, values, e.deletes)?
 }
+
+/// How others are kept from a row that's about to be changed.
+fn Edit.strength(e: Edit) -> store.Strength { if e.deletes || e.moves { .Update } else { .NoKeyUpdate } }
 
 fn Edit.sets_any(e: Edit, columns: Vec<u32>) -> bool {
     for column in e.changed { if columns.contains(column) { return true } }

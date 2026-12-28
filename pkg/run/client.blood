@@ -392,7 +392,7 @@ pub fn Client.end_batch(mut c: Client) requires c.needs_end() {
 
 /// Offers a plan from when the same statement ran before. It's used if the tables are still the same.
 pub fn Client.reuse(mut c: Client, move planned: Option<Planned>) {
-    c.may_reuse = if planned is .Some(p) { p.target.is_none() } else { false }
+    c.may_reuse = if planned is .Some(p) { p.held.is_empty() } else { false }
     c.planned = planned
 }
 
@@ -954,10 +954,10 @@ priv fn Client.tidy(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
 priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast) fails { store.Stop, expr.Error } {
     let names = names_in(ast, c.stmt)?
     c.keep_snapshot(s)
-    if c.describes { c.may_reuse = c.planned.is_some() } else if c.planned is .Some(p) && p.target is .Some(t) && c.own.is_none() && s.same_tables(p.checked_at, if c.kept is .Some(old) { old.at } else { p.checked_at }) {
+    if c.describes { c.may_reuse = c.planned.is_some() } else if c.planned is .Some(p) && !p.held.is_empty() && c.own.is_none() && s.same_tables(p.checked_at, if c.kept is .Some(old) { old.at } else { p.checked_at }) {
         // Held before the snapshot is taken, so nothing has to be done twice. If the snapshot is older, the table may
         // still change just before it's held.
-        if !catalog.hold(s, mut c.txn, t.id)? && c.kept is .Some(_) { c.must_check = true }
+        for id in p.held { if !catalog.hold(s, mut c.txn, id)? && c.kept is .Some(_) { c.must_check = true } }
         c.may_reuse = true
     }
     if c.kept.is_none() && c.own.is_none() { c.own = .Some(s.snapshot(c.until)) }
@@ -986,11 +986,21 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
             _ => ?
         }
         // Unlike a table that isn't there, this is no mistake that waits for its turn.
-        if found is .Ok(t) && !c.pay_for_tables(s, t.weight()) { fail expr.out_of_memory() }
+        if found is .Ok(t) {
+            if !c.pay_for_tables(s, t.weight()) { fail expr.out_of_memory() }
+            if names.locks(id) && !t.is_system() && !c.describes {
+                if !catalog.hold(s, mut c.txn, t.id)? { c.must_check = true }
+                if c.must_check {
+                    if c.kept is .Some(_) { c.check_kept(s, mut w, t)? } else { c.look_again(s) }
+                    c.must_check = false
+                    if c.kept is .None { return }
+                }
+            }
+        }
         c.sources.add(id, move found)
     }
     c.sources.who = c.session.clone()
-    let (target, read) = (stamped(c.target), stamped_all(c.sources.all))
+    let (target, read, held) = (stamped(c.target), stamped_all(c.sources.all), c.held_by(names))
     let asks = ast.asks_about_session()
     let env = c.session.env.clone()
     if asks { env.asker.push(c.asker(s, mut w, at, ast)?) }
@@ -999,7 +1009,7 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
     if ast.stmt(c.stmt) is .Copy(x) {
         let (p, how) = c.make_copy(s, ast, x, env)?
         c.copying = .Some(Box.new(how))
-        c.planned = .Some(Planned { weight: p.weight() + 3 * weight_of_enums(env.enums), plan: p, target, sources: read, sequences: env.sequences, types: env.types, enums: env.enums, checked_at: at.at, lasts: false })
+        c.planned = .Some(Planned { weight: p.weight() + 3 * weight_of_enums(env.enums), plan: p, target, held, sources: read, sequences: env.sequences, types: env.types, enums: env.enums, checked_at: at.at, lasts: false })
         return c.run_plan(s, ast)?
     }
     let still_good = if c.planned is .Some(p) { p.target == target && p.sources == read && p.sequences == env.sequences && p.types == env.types && stamps_of(p.enums) == stamps_of(env.enums) && c.suits(p.plan) } else { false }
@@ -1008,8 +1018,15 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
         return c.run_plan(s, ast)?
     }
     let (p, is_usual) = c.make_plan(s, ast, env)?
-    c.planned = .Some(Planned { weight: p.weight() + 3 * weight_of_enums(env.enums), plan: p, target, sources: read, sequences: env.sequences, types: env.types, enums: env.enums, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !asks && !goes_by_clock(ast) })
+    c.planned = .Some(Planned { weight: p.weight() + 3 * weight_of_enums(env.enums), plan: p, target, held, sources: read, sequences: env.sequences, types: env.types, enums: env.enums, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !asks && !goes_by_clock(ast) })
     c.run_plan(s, ast)?
+}
+
+priv fn Client.held_by(c: Client, names: Names) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.target is .Some(t) { out.push(t.id) }
+    for x in c.sources.all { if names.locks(x.at) && x.table is .Ok(t) && !t.is_system() && !out.contains(t.id) { out.push(t.id) } }
+    out
 }
 
 priv fn Client.find(mut c: Client, s: store.Store, mut w: store.Worker, at: store.Snapshot, ast: sql.Ast, id: sql.Id<sql.From>) -> catalog.Table fails { store.Stop, expr.Error } {
@@ -1102,8 +1119,10 @@ priv fn Client.run_plan(mut c: Client, s: store.Store, ast: sql.Ast) fails { exp
     let .Some(planned) = std.mem.take(mut c.planned) else { return }
     let p = planned.plan
     if c.modes.read_only && !(p is .Query(_)) { fail refused("25006", "cannot execute ${word_for(changing(ast, c.stmt))} in a read-only transaction") }
+    if c.modes.read_only && p is .Query(_) && !planned.held.is_empty() && ast.first_lock() is .Some(how) { fail refused("25006", "cannot execute SELECT ${expr.lock_clause(how)} in a read-only transaction") }
     for message in p.warnings() { c.warn("22023", message) }
     let run = Run.new(p, With { params: settled_params(std.mem.take(mut c.params), p.params(), c.session.env)?, env: c.session.env.clone(), most_memory: c.most_memory, most_looks: c.most_looks })?
+    run.locks_rows = p is .Query(_) && !planned.held.is_empty()
     if c.copying is .Some(how) && how.view().is_in() { run.read_from(how.view().intake(c.most_memory)) }
     c.bonds.begin(c.most_memory)
     c.run = .Some(run)

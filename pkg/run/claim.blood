@@ -1,0 +1,108 @@
+/// Locking one row for FOR UPDATE and the like.
+///
+/// A query that locks a row can't do so itself: it only reads, and has no transaction. It leaves a claim with the shelves
+/// and stops, `Run` carries that out, and the query goes on from there with the answer.
+namespace run
+
+@derive(Copy)
+enum ClaimEnd {
+    /// The row is locked, and as the statement's snapshot shows it.
+    Held
+    /// The row is locked, but it was changed since: `key` and `body` are what it is now, and `fresh` shows it.
+    Renewed
+    /// It isn't there any more.
+    Gone
+    /// Someone else has it, and the query doesn't wait.
+    Skipped
+}
+
+@derive(Copy)
+priv enum Claiming { Hold, Look, Trace }
+
+struct Claim {
+    tree: store.Tree
+    /// What the table is called, for the error.
+    name: str
+    how: store.Strength
+    wait: sql.Lock.Wait
+    key: Vec<u8>
+    body: Vec<u8>
+    /// Shows the row as it is now, if the statement's snapshot doesn't.
+    fresh: Option<store.Snapshot>
+    /// The one before that, while the row is looked for.
+    priv before: Option<store.Snapshot>
+    priv trail: store.Trail
+    priv doing: Claiming
+    end: Option<ClaimEnd>
+}
+
+/// Holds a row as `Store.hold_row` does, or fails if there's no memory for that. Most of it may be the transaction's own, so
+/// whoever waited could do so for ever.
+fn hold_row(s: store.Store, mut w: store.Worker, mut t: store.Txn, tree: store.Tree, key: [u8], how: store.Strength, seen: Option<store.Snapshot>) -> Result<store.Wrote, store.Stop> fails { expr.Error } {
+    let got = try s.hold_row(mut w, mut t, tree, key, how, seen)
+    if got is .Err(.OverBudget) && t.id != 0 { fail expr.out_of_memory() }
+    got
+}
+
+fn Claim.new(tree: store.Tree, name: str, how: store.Strength, wait: sql.Lock.Wait, move key: Vec<u8>) -> Claim {
+    Claim { tree, name: name.clone(), how, wait, key, body: [], fresh: .None, before: .None, trail: store.Trail.new([]), doing: .Hold, end: .None }
+}
+
+fn Claim.close(mut c: Claim, s: store.Store) {
+    if std.mem.take(mut c.fresh) is .Some(at) { s.let_go(at) }
+    if std.mem.take(mut c.before) is .Some(at) { s.let_go(at) }
+}
+
+/// Locks the row as it is now, whichever key it has by then. If it stops, do it again.
+fn Claim.work(mut c: Claim, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight) fails { store.Stop, expr.Error } {
+    while c.end.is_none() {
+        match c.doing {
+            .Hold => c.hold(s, mut w, mut t, sight)?
+            .Look => {
+                c.before = std.mem.take(mut c.fresh)
+                c.fresh = .Some(s.snapshot(sight.until))
+                c.trail = store.Trail.new(c.key)
+                c.doing = .Trace
+            }
+            .Trace => {
+                let is_there = s.trace(mut w, c.before ?? sight.at, c.fresh ?? sight.at, c.tree, mut c.trail)?
+                if sight.is_kept { fail lost_to(if is_there { "update" } else { "delete" }) }
+                if std.mem.take(mut c.before) is .Some(at) { s.let_go(at) }
+                if is_there {
+                    c.key = std.mem.take(mut c.trail.key)
+                    c.body = std.mem.take(mut c.trail.row)
+                    c.doing = .Hold
+                } else { c.end = .Some(.Gone) }
+            }
+        }
+    }
+}
+
+/// Whether the statement that the query is part of has changed the row itself. As in Postgres, that's no row for it then.
+priv fn Claim.is_changed_here(mut c: Claim, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight) -> bool fails { store.Stop } {
+    if sight.before == store.EVERY_STEP { return false }
+    let now: Vec<u8> = []
+    if s.holder(mut w, mut t, c.tree, c.key, .None, mut now)? is .Nobody { return true }
+    (try row.change_of(now)) is .Ok(.Some(last)) && last.txn == t.id && last.step >= sight.before
+}
+
+priv fn Claim.hold(mut c: Claim, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight) fails { store.Stop, expr.Error } {
+    match hold_row(s, mut w, mut t, c.tree, c.key, c.how, .Some(c.fresh ?? sight.at))? {
+        .Ok(.Done) => c.end = .Some(if c.is_changed_here(s, mut w, mut t, sight)? { .Gone } else if c.fresh.is_some() { .Renewed } else { .Held })
+        .Ok(.Changed) => c.doing = .Look
+        .Ok(.Missing | .Exists) => c.end = .Some(.Gone)
+        .Err(stop) => {
+            if !(stop is .Wait { .. } | .Unflushed) { fail stop }
+            // Whoever changes what's under the key may do so to another row, now that this one has moved.
+            if !t.waits_for_holder() && c.fresh.is_none() && !sight.is_kept {
+                c.doing = .Look
+                return
+            }
+            match c.wait {
+                .Wait => fail stop
+                .SkipLocked => c.end = .Some(.Skipped)
+                .NoWait => fail refused("55P03", "could not obtain lock on row in relation \"${c.name}\"")
+            }
+        }
+    }
+}
