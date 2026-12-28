@@ -139,3 +139,77 @@ test "holding more rows than the memory allows is refused, and all of them are f
         std.test.assert_eq("all are free", c.query("update t set a = a where a > 0", [])?.tag, "UPDATE 60000")
     }
 }
+
+fn change_and_wait(db: Db, all: crew.Crew, change: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let done: Result<(), expr.Error> = try {
+        let _ = c.run("begin")?
+        let _ = c.run(change)?
+    }
+    all.gather()
+    let _ = try std.tasks.sleep(std.time.millis(50))
+    match done { .Err(e) => .Err(e.message.clone()), .Ok(_) => match try c.run("commit") { .Ok(_) => .Ok("changed"), .Err(e) => .Err(e.message.clone()) } }
+}
+
+fn ask_after(db: Db, all: crew.Crew, query: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    all.gather()
+    match try c.query(query, []) { .Ok(x) => .Ok(shown(x)), .Err(e) => .Err("${e.code} ${e.message}") }
+}
+
+test "a row that changed while someone waited for it has its new values, also those that don't fit in the cache" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 13, lock_wait_ms: 60_000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (id int primary key, k int unique, v text); insert into t values (1, 10, 'short'), (2, 20, 'short')")?
+        for (change, query, answer) in [
+            ("update t set v = repeat('ab', 700000) where id = 1", "select id, length(v), right(v, 1) from t where length(v) > 0 order by id for update", "1|1400000|b\n2|5|t")
+            ("update t set v = repeat('cd', 700000), k = 11 where id = 1", "select id, k, length(v), right(v, 1) from t where v like '%d' or id = 2 or k = 10 order by id for key share", "1|11|1400000|d\n2|20|5|t")
+            ("update t set v = 'x' where id = 1", "select id, k, length(v), right(v, 1) from t order by id for key share", "1|11|1400000|d\n2|20|5|t")
+        ] {
+            let all = crew.Crew.new(2)
+            let ends = std.tasks.for_n_bounded(2, 2, { who => if who == 0 { change_and_wait(db, all, change) } else { ask_after(db, all, query) } })
+            for end in ends { if end is .Err(why) { std.test.assert_eq("$change: $why", "wrong", "") } }
+            std.test.assert_eq(query, ends[1].clone().ok() ?? "", answer)
+        }
+    }
+}
+
+test "FOR KEY SHARE keeps a row's keys as they are, and FOR UPDATE keeps out those who refer to any of them" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { lock_wait_ms: 1 })?
+        defer db.close()
+        let (a, b) = (db.connect()?, db.connect()?)
+        defer a.close()
+        defer b.close()
+        let _ = a.run("create table t (id int primary key, k int unique, m int, n int, unique (m, n)); insert into t values (1, 10, 1, 1), (2, 20, 2, null); create table r (m int, n int, foreign key (m, n) references t (m, n)); create table q (k int references t (k))")?
+        for (held, tried, code) in [
+            ("select from t for key share", "update t set k = 11 where id = 1", "55P03")
+            ("select from t for key share", "update t set k = k where id = 1", "")
+            ("select from t for key share", "update t set n = 5 where id = 2", "55P03")
+            ("select from t for key share", "delete from t where id = 2", "55P03")
+            ("select from t for key share", "select from t for no key update", "")
+            ("select from t for key share", "select from t for update", "55P03")
+            ("select from t for update", "insert into r values (1, 1)", "55P03")
+            ("select from t for update", "insert into q values (20)", "55P03")
+            ("select from t for no key update", "insert into q values (20); insert into r values (1, 1)", "")
+            ("insert into q values (20)", "select from t for update", "55P03")
+            ("insert into q values (20)", "select from t for no key update", "")
+            ("update t set k = 21 where id = 2", "select from t for key share", "55P03")
+            ("update t set k = k + 0 where id = 2", "select from t for key share", "")
+            ("update t set k = 21 where id = 2; update t set k = 20 where id = 2", "select from t where id = 1 for key share", "")
+        ] {
+            let _ = a.run("begin; $held")?
+            let _ = b.run("begin")?
+            let got = try b.run(tried)
+            let said = match got { .Ok(_) => "", .Err(e) => e.code.clone() }
+            std.test.assert_eq("$held; $tried: ${match got { .Ok(_) => "", .Err(e) => e.message.clone() }}", said, code)
+            let _ = b.run("rollback")?
+            let _ = a.run("rollback")?
+        }
+    }
+}
