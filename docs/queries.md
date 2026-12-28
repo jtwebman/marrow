@@ -127,6 +127,15 @@ UPDATE jobs SET state = 'taken' WHERE id =
 - **The clock:** `now()` is when the transaction began, `statement_timestamp()` when the client's message came, and `clock_timestamp()` goes on while a query runs.
 - **Each row gets its own,** also as a column's default, with `COPY` and in a query inside a query.
 
+## Numbers and times as text
+
+`to_char`, `to_number`, `to_timestamp` and `to_date` take the patterns of [Postgres's manual](https://www.postgresql.org/docs/current/functions-formatting.html), all of them, and give the same answers, odd ones too. `pkg/types/pattern.blood` reads a pattern piece by piece, `time_pattern.blood` and `number_pattern.blood` write, and `time_read.blood` and `number_read.blood` read.
+
+- **Names are English:** months and days don't follow a language setting, and `TM` changes nothing but the blanks behind a name. A number has a point, commas between thousands, and a blank for the currency sign (`L`), as in a Postgres with the `C` locale.
+- **What surprises people in Postgres too:** `MM` is the month and `MI` the minute. `HH` goes to 12, so `13` is an error: write `HH24`. A number gets a blank for its sign, and names are filled up with blanks: `FM` leaves both out. `to_number('1,234', 'FM9,999')` is 123, because with `FM` the comma of the text takes the place of a digit: leave out the `FM`. A number that's too long for its pattern is shown as `##`.
+- **For programs, a cast is better:** `'2026-12-28'::date` checks more than `to_date`, which passes over what it doesn't expect.
+- **Memory:** a short pattern can ask for much text (`J` is up to nine digits), so a long one is read once beforehand to count what the answer takes. Without room for it, that's `53200`.
+
 ## Plans of several steps
 
 A query on one table goes straight from the table to its answer. Everything else is a list of **steps** (`pkg/run/steps.blood`), each a place in the list, and the last one gives the rows that the query's outputs, totals and sorting work on.
@@ -343,6 +352,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 
 | A column of a query in `WITH` that nobody reads, and that fails (`1 / 0`) | Isn't worked out if the query is read only once | The same, but only if it's read in the `FROM` right beside the `WITH`. Otherwise the query fails |
 | `WITH RECURSIVE` with `UNION` and millions of rows | Puts those it has seen on disk | Keeps 32 to 64 bytes for each in memory, and stops with `53200` if there's no room |
+| `date_part('epoch', ..)` of an interval | Adds up floats, so the last digit can be off: `37015506.789000005` | The nearest float: `37015506.789` |
 | `SELECT nextval('s'), generate_series(1, 2)` | Takes three numbers and shows two | Takes two |
 | `CACHE` with more than 1 | Each session sets that many numbers aside, and leaves out those it doesn't use | It's kept and shown, but every session gets the next number. Memory holds more than that for all of them anyway |
 | A crash | May leave out up to 32 numbers of a sequence | May leave out up to 2,048 |
@@ -392,6 +402,7 @@ These get `0A000`:
 - **JSON as rows** (`KIND=records scripts/sql-diff.sh`, `pkg/calls/records_tests.blood`, `apps/sql_diff/record_tests.blood`): chosen and random documents and columns against stock. Random records against looking up each key, broken documents, the memory a record said it needs, long values with little memory, and lists of 20,000 records in a parameter.
 - **Regular expressions** (`pkg/expr/search_tests.blood`, `pkg/marrow/library_tests.blood`, `KIND=regex scripts/sql-diff.sh`): slow ones in every place an expression can stand, hostile ones with little memory, one that's cancelled through the server while others get their answers, and random ones against stock. The engine's own tests are in `docs/regex.md`.
 - **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
+- **Patterns for numbers and times** (`scripts/expr-diff.sh SEED COUNT patterns`, `pkg/types/pattern_tests.blood`): random patterns, values and spoiled texts against stock, and every unit of `extract`, `date_part` and `date_trunc` with chosen times. Any bytes as a pattern, what's shown in full read back again, and the memory that was said against what was taken. `apps/expr_diff/patterns.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
 - **UUIDs, random numbers and the clock** (`KIND=chance scripts/sql-diff.sh`, `pkg/calls/chance_tests.blood`, `pkg/marrow/chance_tests.blood`): against stock, with `setseed` for the numbers. Six threads make UUIDs at once: none may come twice, and each thread's must go up. They must also go up when the clock goes back. Several clients ask by turns, a few rows at a time.
 - **`ON CONFLICT`** (`KIND=conflicts scripts/sql-diff.sh`, `pkg/marrow/upsert_tests.blood`, `apps/sql_diff/conflict_tests.blood`): chosen and random scripts against stock, with three clients. Six threads add the same few keys while others delete them and move them: nothing may be lost, and nobody may be told of a duplicate.

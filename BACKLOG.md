@@ -449,7 +449,10 @@ None right now.
 - done when: random patterns and texts match stock, stock's own regression patterns pass, and the parser and the matcher have fuzz tests.
 
 ### S4-3j Formatting numbers and dates
-- status: todo
+- status: doing
+- landed 2026-12-28: all four, with every pattern of the manual. How it works: `docs/queries.md`. `scripts/expr-diff.sh SEED COUNT patterns` compares random patterns, values and texts with stock, and every unit of `extract`, `date_part` and `date_trunc`, which only lacked `timetz` (S6-10f). That found a wrong answer, now fixed: `extract(ms from time '00:00:10')` was `1.000`.
+- to know: `types.Pattern` gives the pieces of a pattern one by one and keeps none. `types.pattern_room` says how much memory an answer takes. `.Pattern` in `types.Error` has a detail and a hint.
+- left: the full set, before it's `done`.
 - deps: S4-3h
 - do: `to_char`, `to_number`, `to_timestamp` and `to_date` with every pattern in the manual (9.8). `extract`, `date_part` and `date_trunc` come here too.
 - done when: random patterns and values match stock, and the pattern reader has a fuzz test.
@@ -800,6 +803,26 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S4-2
 - do: `date`, `time`, `interval` and `bytea` with their operators and functions, `extract`, `date_trunc`, `date_bin`, `age`, `OVERLAPS`, `AT TIME ZONE`, `make_interval(days => 3)` and other named arguments, and all of it in keys, `COPY` and the drivers. Enums and domains are S6-10c.
 - done when: text and binary values match stock in both directions, and each parser has a fuzz test.
+
+### S6-8b Which number a row takes first
+- status: todo
+- deps: S6-8
+- note: found by random scripts, 2026-12-28, and older than JSON as rows. Stock works out a row's values from left to right and an identity number where its column stands, but after a value that fails. Here the row has taken its number by then, so a failed `INSERT` leaves a gap that stock doesn't have:
+  ```sql
+  CREATE TABLE t (k int UNIQUE, a int GENERATED ALWAYS AS IDENTITY, b serial, w text DEFAULT 'w');
+  CREATE SEQUENCE q CYCLE;
+  INSERT INTO t (a, b, w) VALUES (DEFAULT, DEFAULT, DEFAULT), (DEFAULT, currval('q'), DEFAULT) RETURNING *;  -- 55000 in both
+  INSERT INTO t (w) OVERRIDING SYSTEM VALUE VALUES ('v') RETURNING *;  -- stock: a = 2, b = 2; Marrow: a = 3, b = 2
+  ```
+- do: find stock's order for one row and for several, with defaults, identity and `serial`, and take numbers in the same one. Gaps are allowed in both, so this is no wrong answer, only a difference that random scripts keep meeting. If the right order costs speed, write it down in `docs/queries.md` and teach the comparison instead.
+- done when: this script gives the same as stock, or the docs say why not, and random scripts with failing defaults show no difference.
+
+### S6-10f `time with time zone`
+- status: todo
+- deps: S6-10
+- note: Postgres's own manual advises against the type, so few use it. Until then it's `0A000`.
+- do: the type `timetz` with its text and binary forms, casts, operators, `AT TIME ZONE`, `extract` and `date_part`, in keys, arrays and `COPY`, and `current_time`.
+- done when: `scripts/types-diff.sh` and `scripts/expr-diff.sh` cover it and match stock.
 
 ### S6-10c Enums and domains
 - status: doing
