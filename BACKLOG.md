@@ -261,6 +261,13 @@ None right now.
 - do: count what expressions make against the memory limit before it's made. Today they aren't counted, so one query with 300 columns of `''::char(10485760)`, or of a 10 MB parameter joined with `||`, takes gigabytes and ends the whole server. Kept plans aren't counted either: 128 for each loop (`PLAN_SETS`), each with a text of up to 16 KB, its tree, and a plan that grows with the table's columns. Nor is what `catalog.Reader` holds while a statement runs, such as every table of a schema that's dropped. Also: a row of about 200 MB closes the connection without an error (40 MB is fine).
 - done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
 
+### S4-1g Rows whose primary key changes while someone waits for them
+- status: doing
+- deps: S4-1, S2-7
+- do: an update that changes a primary key deletes the row under the old key and inserts it under the new one. In read committed, an `UPDATE` or `DELETE` that waited for that row found it gone and left it out, where Postgres follows it to its new key. The deleted row keeps the key it went to (R41, R42 in `docs/storage.md`), and the statement follows it.
+- done when: scripts of several sessions that change keys give the same rows and errors as stock, in read committed and repeatable read, also with joins, swapped keys and crashes in between.
+- note: found by the random comparison of joins on 2026-12-27. `FOR UPDATE` and `ON CONFLICT` need the same when they come.
+
 ### S4-3e `COPY` in the library
 - status: done
 - note: `pkg/marrow/moving.blood`: `copy_in`, `send`, `send_row`, `end_copy`, `copy_out`, `take_data`. The shell uses them, and prints what `psql` does.

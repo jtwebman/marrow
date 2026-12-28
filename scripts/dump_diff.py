@@ -13,6 +13,7 @@ import psycopg
 NAMES = ["a", "b", "Id", "select", "a b", 'q"q', "ünï", "x'y", "back\\slash", "value", "1st", "user"]
 TEXTS = ["", "x", "it's", "back\\slash", "tab\there", "line\nbreak", "\\.", "\\N", "é漢😀", "a\r", '"q"', "-- no", "$$", "\x01", ", "]
 ZONES = ["UTC", "America/New_York", "Asia/Kolkata", "-03", "Europe/Paris", "+05:45"]
+COLLATIONS = ["C", "POSIX", "unicode", "pg_c_utf8", "de-x-icu", "sv-SE-x-icu", "default"]
 ORDERS = ["ISO, MDY", "ISO, DMY", "ISO, YMD"]
 CHECKS = {
     "int": ["%s > -100", "%s is null or %s <> 7", "%s between -1000 and 1000", "%s in (1, 2, null) or true"],
@@ -67,6 +68,8 @@ def database(r):
         items = []
         for c, of in columns:
             item = quoted(c) + " " + of
+            if of.startswith(("text", "varchar", "char(")) and r.random() < 0.3:
+                item += " collate " + quoted(r.choice(COLLATIONS))
             if r.random() < 0.3:
                 item += " default " + r.choice(DEFAULTS.get(of, []) + [VALUES[of](r)])
             if r.random() < 0.2:
@@ -87,7 +90,7 @@ def database(r):
 
 LOOKS = [
     "select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema' order by 1",
-    """select n.nspname, c.relname, coalesce(c.reloptions::text, ''), a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, pg_get_expr(d.adbin, d.adrelid)
+    """select n.nspname, c.relname, coalesce(c.reloptions::text, ''), a.attname, format_type(a.atttypid, a.atttypmod) || coalesce(' ' || a.attcollation::regcollation::text, ''), a.attnotnull, pg_get_expr(d.adbin, d.adrelid)
        from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 left join pg_attrdef d on d.adrelid = c.oid and d.adnum = a.attnum
        where c.relkind = 'r' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, a.attnum""",
     """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), coalesce((select reloptions::text from pg_class x where x.oid = c.conindid), '')
@@ -143,7 +146,7 @@ def main():
         with open(script + ".in", "w", encoding="utf-8", newline="") as f:
             f.write(";\n".join(kept) + ";\n")
         faults = []
-        status, _, err = run(marrow, "load", old, script + ".in")
+        status, _, err = run(marrow, "--collation", r.choice(["unicode", "C", "sv", "und-u-kn"]), "load", old, script + ".in")
         if status != 0 and "not supported yet" in err:
             unsupported += 1
             continue

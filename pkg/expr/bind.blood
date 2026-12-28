@@ -83,7 +83,14 @@ pub struct Bound {
 
 /// `count(a) FILTER (WHERE b)`
 @derive(Copy)
-priv struct Call { kind: types.AggregateKind, arg: Option<u32>, of: types.Type, filter: Option<u32> }
+priv struct Call {
+    kind: types.AggregateKind
+    arg: Option<u32>
+    of: types.Type
+    filter: Option<u32>
+    /// As a node has it.
+    order: u32 = 0
+}
 
 /// Everything a query's expressions turned into.
 pub struct Tree {
@@ -92,6 +99,8 @@ pub struct Tree {
     priv slots: u32
     /// The type of `$1` and so on.
     pub params: Vec<types.Type>
+    /// What texts are compared by, where that isn't by bytes.
+    priv orders: TextOrders
     priv not_null: Vec<Vec<bool>>
 }
 
@@ -121,16 +130,14 @@ pub struct Binder {
     /// The first column outside of any aggregate, and how many columns were read at all.
     column: Option<u32>
     columns: u64
-    /// What `is_plain_text` found.
-    plain: Map<u32, bool>
     /// Warnings for the client, SQLSTATE 22023.
     pub warnings: Vec<str>
 }
 
 pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) -> Binder {
     Binder {
-        ast, scope: scope.clone(), entries: [], sees: [], returns: [], nulled: [], env, all: Nodes {}, calls: [], slots: 0, params: params.clone(), uses: [], part: .Target, within: 0
-        aggregate_at: .None, column: .None, columns: 0, plain: Map.new(), warnings: []
+        ast, scope: scope.clone(), entries: [], sees: [], returns: [], nulled: [], env, all: new_nodes(env.collation), calls: [], slots: 0, params: params.clone(), uses: [], part: .Target, within: 0
+        aggregate_at: .None, column: .None, columns: 0, warnings: []
     }
 }
 
@@ -269,6 +276,7 @@ pub fn Binder.finish(move b: Binder) -> Tree fails { Error } {
         let .Some(t) = b.params.types[i] else { fail broken("42P18", "could not determine data type of parameter $$${i + 1}", 0) }
         params.push(t)
     }
+    let orders = b.derive_collations()?
     let not_null: Vec<Vec<bool>> = []
     for i in 0..b.scope.tables.len() + b.scope.returning.len() {
         let t = b.scope.table(i)
@@ -276,11 +284,16 @@ pub fn Binder.finish(move b: Binder) -> Tree fails { Error } {
         for c in t.columns { columns.push(c.not_null) }
         not_null.push(move columns)
     }
-    Tree { all: b.all.clone(), calls: b.calls.clone(), slots: b.slots, params, not_null }
+    Tree { all: b.all.clone(), calls: b.calls.clone(), slots: b.slots, params, orders, not_null }
 }
 
 /// The column that the whole expression is, if it's nothing more.
-pub fn Tree.place(t: Tree, x: Bound) -> Option<Place> { if t.all.nodes[x.node].kind is .Column { place, .. } { .Some(place) } else { .None } }
+/// The column that it is, whatever its collation.
+pub fn Tree.place(t: Tree, x: Bound) -> Option<Place> {
+    let at = x.node
+    while t.all.nodes[at].kind is .Collate { arg, .. } { at = arg }
+    if t.all.nodes[at].kind is .Column { place, .. } { .Some(place) } else { .None }
+}
 
 /// Every column that was named, once each.
 pub fn Tree.columns(t: Tree) -> Vec<Place> {
@@ -346,6 +359,7 @@ fn Binder.expr(mut b: Binder, id: sql.Id<sql.Expr>) -> u32 fails { Error } {
         .Session { value, precision } => b.session(value, precision, n.at)?
         .Array { items } => b.array(items, .None, types.NO_TYPMOD, n.at)?
         .Access { base, steps } => b.access(base, steps, n.at)?
+        .Collate { arg, collation } => b.collate(arg, collation, n.at)?
         .AnyArray { arg, op, all, array } => b.any_array(arg, op, all, array, n.at)?
         .Builtin { function, args } if !(function is .SystemUser | .PgCollationFor) => b.builtin(function, args, n.at)?
         _ => b.refuse(n)?
@@ -356,7 +370,6 @@ priv fn Binder.refuse(b: Binder, n: sql.Node) -> u32 fails { Error } {
     let feature = match n.expr {
         .Default => fail b.error("42601", "DEFAULT is not allowed in this context", n.at)
         .Row { .. } => "row values"
-        .Collate { .. } => "COLLATE"
         .Named { .. } => "named arguments"
         .Builtin { function, .. } => "function ${function.name()}"
         _ => "subqueries"
@@ -682,6 +695,10 @@ fn Binder.release(mut b: Binder, k: Kept, body: u32) -> u32 {
 fn Binder.coerce(mut b: Binder, id: u32, to: types.Type, typmod: i32, context: types.CastContext, at: u32) -> Option<u32> fails { Error } {
     let n = b.node(id)
     let explicit = context is .Explicit
+    if n.kind is .Collate { arg, collation } {
+        let .Some(under) = b.coerce(arg, to, typmod, context, at)? else { return .None }
+        return .Some(if under == arg { id } else { b.recollate(under, collation) })
+    }
     let .Some(from) = n.of else {
         let typed = if n.kind is .Param { number } { b.type_param(id, number, to, at)? } else { b.type_literal(id, to, typmod)? }
         return .Some(if typmod == types.NO_TYPMOD { typed } else { b.add_cast(typed, to, typmod, explicit, at) })
@@ -856,10 +873,7 @@ fn Binder.operator(mut b: Binder, name: str, shown: str, left: Option<u32>, righ
     b.add(match kind {
         .Arith { op, .. } => .Arith { op, left: x, right: y }
         .Compare { op, .. } => .Compare { op, left: x, right: y }
-        .Like { fold, negated, .. } => {
-            let plain = fold is .Any && (is_plain_text(b.all, x, mut b.plain) || is_plain_text(b.all, y, mut b.plain))
-            .Like { fold: if plain { .Ascii } else { fold }, negated, text: x, pattern: y }
-        }
+        .Like { fold, negated, .. } => .Like { fold, negated, text: x, pattern: y }
         .Concat { .. } => {
             let l_text = b.to_text(x)
             .Concat { left: l_text, right: b.to_text(y) }
@@ -1157,8 +1171,7 @@ priv fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], shown: str, at: 
     if s.source == "now" { return b.add(.Now, of, at) }
     if s.source == "like_escape" { return b.add(.Escape { pattern: ready[0], escape: ready[1] }, of, start) }
     if s.source == "cast" { return b.add_cast(ready[0], of, types.NO_TYPMOD, true, at) }
-    let plain = s.source is "lower" | "upper" | "initcap" && is_plain_text(b.all, ready[0], mut b.plain)
-    let .Some(function) = calls.named(if plain { "${s.source}/C" } else { s.source.clone() }) else { fail b.cannot(missing, at) }
+    let .Some(function) = calls.named(s.source) else { fail b.cannot(missing, at) }
     if s.missing > 0 || !s.places.is_empty() { ready = b.with_defaults(s, ready, at)? }
     if s.source is "quote_literal/1" | "quote_nullable/1" { ready[0] = b.to_text(ready[0]) }
     let list = put_ids(mut b.all, ready)

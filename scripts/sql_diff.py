@@ -123,8 +123,8 @@ TYPES = {
     "numeric(6,2)": ["0", "1", "1.5", "2.255", "-3.1", "null", "1234.5"],
     "numeric": ["0", "1", "1.0", "1.00", "2.50", "-3.1", "null", "'nan'", "1e20"],
     "float8": ["0", "1", "1.5", "-0.0", "'nan'", "'infinity'", "null", "1e300"],
-    "text": ["''", "'a'", "'b'", "'ab'", "'abc'", "'B'", "'é'", "null", "'z'", LONG],
-    "varchar(4)": ["''", "'a'", "'b'", "'abcd'", "'ab  '", "null", "'z'"],
+    "text": ["''", "'a'", "'b'", "'ab'", "'abc'", "'B'", "'é'", "'E z'", "'ö'", "null", "'z'", LONG],
+    "varchar(4)": ["''", "'a'", "'b'", "'Ab'", "'ä'", "'abcd'", "'ab  '", "null", "'z'"],
     "char(4)": ["''", "'a'", "'a  '", "'b'", "'abcd'", "'ab  '", "'é'", "null", "'z'", "'abcd  '"],
     "char": ["''", "'a'", "'a '", "'b'", "' '", "null", "'z'"],
     "bpchar": ["''", "'a'", "'a '", "'a    '", "'b'", "'ab  '", "null", "'z'", LONG],
@@ -153,6 +153,13 @@ TYPES = {
 LISTS = {"int[]": "1", "text[]": "'a'::text", "varchar(4)[]": "'b'::varchar", "numeric(6,2)[]": "1.5", "bool[]": "true", "timestamptz[]": "'2020-01-01'::timestamptz", "date[]": "date '2020-01-01'", "bytea[]": "'a'::bytea"}
 NUMBERS = ("int", "smallint", "bigint", "numeric(6,2)", "numeric", "float8", "real")
 WORDS = ("text", "varchar(4)", "char(4)", "char", "bpchar", "name")
+SORTED = WORDS[:-1] + ("text[]", "varchar(4)[]")
+ORDERS = ["C", "C", "de-x-icu", "sv-x-icu", "und-x-icu", "default", "cs-CZ-x-icu"]
+
+
+def collate(r, t, chance):
+    return ' collate "%s"' % r.choice(ORDERS) if t in SORTED and r.random() < chance else ""
+
 
 
 class Table:
@@ -166,7 +173,7 @@ class Table:
             self.key = r.sample(fit, min(r.choice([1, 1, 1, 2]), len(fit)))
         parts = []
         for n, t in self.columns:
-            part = "%s %s" % (n, t)
+            part = "%s %s" % (n, t) + collate(r, t, 0.25)
             if r.random() < 0.15:
                 part += " not null"
             if r.random() < 0.2:
@@ -232,7 +239,7 @@ def condition(r, table):
     elif t + "[]" in LISTS and r.random() < 0.25:
         out = "%s = any (%s)" % (n, literal(r, t + "[]"))
     elif k < 0.55:
-        out = "%s %s %s" % (n, r.choice(["=", "=", "=", "<", ">", "<=", ">=", "<>"]), literal(r, t))
+        out = "%s %s %s" % (n, r.choice(["=", "=", "=", "<", ">", "<=", ">=", "<>"]), literal(r, t)) + collate(r, t, 0.15)
     elif k < 0.65:
         out = "%s is %snull" % (n, r.choice(["", "not "]))
     elif k < 0.75:
@@ -240,7 +247,7 @@ def condition(r, table):
     elif k < 0.85:
         out = "%s between %s and %s" % (n, literal(r, t), literal(r, t))
     else:
-        out = "%s %s %s" % (n, r.choice(["=", "<", ">"]), value(r, t, table))
+        out = "%s %s %s" % (n, r.choice(["=", "<", ">"]), value(r, t, table)) + collate(r, t, 0.15)
     if r.random() < 0.3:
         out = "%s %s %s" % (out, r.choice(["and", "and", "or"]), condition(r, table))
     return "not (%s)" % out if r.random() < 0.05 else out
@@ -305,9 +312,10 @@ def select(r, tables):
     # Every output in the end, so that only equal rows can change places.
     order = [r.choice(["%d", "%d desc", "%d nulls first", "%d desc nulls last"]) % (i + 1) for i in r.sample(range(count), count)]
     if r.random() < 0.3:
-        order.insert(0, value(r, r.choice(["int", "text"]), table) + " + 0" if r.random() < 0.1 else r.choice(table.columns)[0] + r.choice(["", " desc"]))
+        n, t = r.choice(table.columns)
+        order.insert(0, value(r, r.choice(["int", "text"]), table) + " + 0" if r.random() < 0.1 else n + collate(r, t, 0.4) + r.choice(["", " desc"]))
     if table.key and outputs == "*" and r.random() < 0.6:
-        order = [n + (" desc" if r.random() < 0.5 else "") for n in table.key]
+        order = [n + collate(r, dict(table.columns)[n], 0.2) + (" desc" if r.random() < 0.5 else "") for n in table.key]
     limit = r.choice(["", "", "", " limit %d" % r.randint(0, 4), " offset %d" % r.randint(0, 4), " limit %d offset %d" % (r.randint(0, 4), r.randint(0, 4))])
     return "select %s from %s%s order by %s%s" % (outputs, table.name, where(r, table), ", ".join(order), limit)
 

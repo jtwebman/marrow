@@ -23,6 +23,7 @@ Do the first with the Marrow that made the database, and the second with the new
 
 - **It's one moment:** the dump is a single transaction. Nobody else can have the file open meanwhile, also no server.
 - **Once `dump` returns with status 0, the script is safe on disk.** It never overwrites a file, and if it fails, nothing is left behind.
+- **Text sorts as it did:** a comment in the dump names the database's collation, and `load` makes the new database with it. `marrow --collation NAME load ..` chooses another. For stock Postgres, make the database with the same one yourself.
 - **`load` first looks whether a dump has its end,** so one that was cut off isn't loaded half. If a statement fails, what came before it stays: delete the new database and start again.
 - **Stock Postgres can load it too,** with `psql -f all.sql`. `scripts/dump-diff.sh` does that with random databases and compares every table, rule and row.
 - **Defaults and checks** mean what they did: `default '02/01/2026'` is written as the date it was. Only a check that was compared with `'now'` can't be kept, and `dump` warns of it.
@@ -73,6 +74,7 @@ while c.fetch()? { for i in 0..c.rows() { use_it(c.row(i)) } }
 - **A statement waits up to 5 seconds** for a row that someone else is changing (`lock_wait_ms`), then fails with `55P03`. Deadlocks are found at once.
 - **Errors** have Postgres's code, message, detail, hint and position.
 - **A parameter has the type of its value.** `.Text("1")` isn't a number, and `.Null` fits anywhere. Working the types out from the statement comes with S4-2.
+- **Text sorts as people expect,** in every language. `collation` in the options chooses another order when the database is made: `docs/collations.md`.
 - **`memory_mb` is for everything** the database uses. The least is 13 MB with 8 KB pages.
 - **Sorts that don't fit in memory use `app.db-temp`,** which goes when the database closes. `temp_mb` says how big it may get: 10 GB unless you change it. Past that a statement fails with `53400`.
 - **A new database takes about 1 MB,** and some of that is room set aside so that deletes and rollbacks still work on a full disk. It grows with the database. `reserve_mb` sets about how much it is. With 0 nothing is set aside, and a full disk stops all changes until there's room, but nothing committed is lost.

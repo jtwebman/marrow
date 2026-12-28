@@ -55,6 +55,7 @@ Only programs on the same computer can connect, because there are no passwords y
 
 - **Tables** with primary keys, unique and check rules and defaults.
 - **`SELECT`** from one table with `WHERE`, `ORDER BY`, `LIMIT` and simple totals; `INSERT`, `UPDATE`, `DELETE` and `RETURNING`.
+- **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
 - **Transactions** with savepoints, read committed and repeatable read, many writers at once.
 - **`COPY`** in and out, `SET`, time limits, cancelling.
 - **Drivers:** psycopg and node-postgres are tested.
