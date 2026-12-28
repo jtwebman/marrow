@@ -45,13 +45,14 @@ PLAIN["int"] = PLAIN["smallint"] = PLAIN["bigint"] = ["0", "1", "2", "3", "null"
 
 def make_table(r, name):
     columns = [(c, r.choice(["int", "int", "int"] + list(KINDS))) for c in "abc"[:r.choice([2, 2, 3])]]
-    made = ["create table %s (id int primary key, %s)" % (name, ", ".join("%s %s%s" % (c, k, " not null" if r.random() < 0.2 else "") for c, k in columns))]
+    sure = {c for c, _ in columns if r.random() < 0.2}
+    made = ["create table %s (id int primary key, %s)" % (name, ", ".join("%s %s%s" % (c, k, " not null" if c in sure else "") for c, k in columns))]
     names = [c for c, _ in columns] + ["id"]
     for _ in range(r.choice([0, 1, 1, 2])):
         keys = r.sample(names, r.choice([2, 2, 3]))
         made.append("create index on %s (%s)%s" % (name, ", ".join(k + r.choice(["", "", "", " desc", " desc nulls last", " nulls first"]) for k in keys), r.choice([""] * 6 + [" where %s" % compared(r, columns + [("id", "int")], "")])))
     for i in range(0, 24, 8):
-        made.append("insert into %s values %s" % (name, ", ".join("(%d, %s)" % (i + j, ", ".join(r.choice(PLAIN[k]) for _, k in columns)) for j in range(8))))
+        made.append("insert into %s values %s" % (name, ", ".join("(%d, %s)" % (i + j, ", ".join(r.choice([x for x in PLAIN[k] if c not in sure or x != "null"]) for c, k in columns)) for j in range(8))))
     return columns + [("id", "int")], made
 
 
