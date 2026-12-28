@@ -39,6 +39,8 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **The library starts no threads.**
 - **`time with time zone` is left out for now.** Postgres's own manual advises against it, and hardly any app uses it. It's `0A000`, and so is `CURRENT_TIME`, which gives one; `LOCALTIME` works.
 - **How much disk is set aside** grows with the database, and belongs to the kind of storage. The user asked for a small start.
+- **0.0.1 goes out without ordinary indexes, the memory limit for computed values, small new databases and regular expressions.** The user asked for a release once the bugs are fixed, and those four would hold it up. They come in 0.0.2.
+- **New tables for how languages sort need a dump and load,** as a new file format does, until there's a way to rebuild indexes.
 
 ## Where it runs
 - **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.
