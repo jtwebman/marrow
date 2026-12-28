@@ -20,6 +20,7 @@ COMMIT;
 
 **What differs from Postgres**
 - Postgres goes back without `SCROLL` only if the plan happens to allow it, and otherwise says `55000`. Here it's allowed for every query that gives the same again. `is_scrollable` in `pg_cursors` says so.
+- `FETCH` from a portal of the protocol whose statement gives no rows is `55000`. Postgres says `XX000`, an internal error.
 - A table can be changed, emptied or dropped while a cursor reads it, also in the same transaction. The cursor goes on with what was there. Postgres refuses that with `55006`.
 - `UPDATE` and `DELETE .. WHERE CURRENT OF` are `0A000` for now. Name the row by its key.
 - The options with `FOR UPDATE` are those of Postgres: not with `SCROLL`, `INSENSITIVE` or `WITH HOLD`.
