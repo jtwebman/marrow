@@ -50,13 +50,11 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - Fields in `package.blood` are separated by newlines or commas, never spaces.
 - `std.os.Fd` is `linear`: it must be closed or handed over on every path, including when `?` fails.
 - Closures: `{ x => .. }` straight into a call. Stored closures can't capture. Callback types can't have `needs`. Parenthesised parameters need `-> R`.
-- Index a `Vec` of linear values (locks, `Fd`) through a slice bound first: `let slots: [Slot] = v.view_linear()`, then `slots[i].page.with { .. }`. Indexing the `Vec` in place is refused with a confusing `not_copyable`.
 - `test_caps` only covers `provide` written directly in a `test` block, not in a helper. A service named in a layer or `needs` can't reach a callback.
 - `std.sys.Fs.write_atomic` doesn't flush, so a crash can lose or tear the file.
 - `[a, b]` is a fixed array. Write `let xs: Vec<u64> = [..]` to push to it.
 - Tests that take a `std.Tape` run only in the slow VM. Use `faultdisk.random` for volume.
 - `Clone` is automatic, so deriving it is an error. Structs over 64 bytes shouldn't be `Copy`.
-- `Mutex.with` can't run a callback your function was given (`block_expand`). Lock where the work is done instead of wrapping the lock.
 - A `view T` returned by a function loses its methods, and `.clone()` on it gives another view. Go through a slice, or return an owned copy.
 - Another file, even a test beside it, can't call a `priv` method or a method of a `priv` type. The error only says there's no such method.
 - `str.push_byte` traps on bytes of 128 or more. Build a `Vec<u8>` and convert it.
@@ -65,13 +63,11 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - Even then, a thread beyond the number of CPUs doesn't **start** until one that runs waits, so busy ones can keep it out for ever. Call `crew.Crew.gather` first in each. After that the operating system shares the CPUs out fairly.
 - `priv fn T.f` is visible only in its own file, but a plain `priv fn` is visible in the whole namespace.
 - A view returned from a function counts as borrowing every argument. Take the slice again before changing the page.
-- An interpolated string passed straight into a call inside `fail ..` is refused with a misleading `BorrowedReturn` (anomalyco/blood#518). Bind it with `let` first.
-- Indexing a big `const` array copies all of it onto the stack in the tests' native code, which the Mac uses (anomalyco/blood#9609; `KEYWORDS`: 32 KB for each level of nesting). Bind it to a slice first: `let all: [T] = TABLE`.
-- A method named `next` is taken for `std.Iter`, and one named `copy` can't be declared.
+- A method named `copy` can't be declared.
 - Helpers share one scratch folder. Give each its own uniquely named folder there, keep scripts in it too, and delete only that one. One helper ran another's script of the same name and changed its files.
 - Don't run two `blood build`s in one workspace at the same time.
 - `Map` and `Set` can be slowed down by hostile keys. Use `std.SecureMap` for anything a client controls.
-- Keep `.with { .. }` blocks one line long and do the work in a function: `x.with { mut b => try s.work(mut b, ..) }`. Nesting two while changing an outer variable fails with `block_expand`.
+- Keep `.with { .. }` blocks short and do the work in a function: `x.with { mut b => try s.work(mut b, ..) }`.
 - `try` wraps one failure type. For several, give the result a type: `let x: Option<T> = try f()`.
 - `region`, `move` and `test` are keywords, also in patterns. A pattern can't bind `mut`.
 - `x is .A | .B` doesn't look inside an `Option`. Write `.Some(.A | .B)`.
@@ -84,17 +80,16 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - `blood test --seeds START:COUNT` runs only seeded tests and skips the others. With it, the time limit must name the test: `--timeout "store.the test's name=300"`; a bare number is refused, so read the output, not just the exit code of a pipe.
 - A second `blood test` in the same checkout cancels the first (`superseded`), and the first can still exit 0. Run long ones in a clone of their own.
 - A `Waker` mustn't be used while holding a lock. Take a `share()` of it inside, and wake outside.
-- `scripts/check.sh` runs the tests as a release is built (`blood test --release`), which takes minutes, and then those that need the interpreter. On Linux it also runs the unoptimised build.
+- `scripts/check.sh` runs the tests twice, unoptimised and as a release is built (`blood test --release`), and takes minutes. A release leaves out those that need the interpreter.
 - Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
 - `blood test` remembers what passed. `BLOOD_NO_VERDICT_CACHE=1` runs it again anyway.
 - `s.clear()` on a `str` makes every `std.Tape` test that reaches it `refused` ("host effects require native execution"), so it tests nothing (Blood issue 9142). Write `s = ""`. `refused` is never fine: read that count too.
 - `blood lint` exits 1 for a warning, which fails the full set. Advice doesn't.
 - `"$CONST"` in a string isn't bound: write `"${CONST}"`. `??` binds looser than `==`, so write `(a ?? b) == c`.
-- A `str` parameter's `.clone()` counts as borrowed when the caller passes a view: copy it with `push` into a new `str` (`calls.owned`).
 - `dbg` shows nothing for a test that passes, or that runs out of time.
 - A struct literal in the header of `if`, `while` or `match` doesn't parse. Bind it first.
 - Methods of a trait can't have `needs`. Pass in what they would ask for, such as the time.
-- `blood check` passes some code that `blood test` refuses (`BorrowedDef`), such as `c.a.step(c.db, mut c.b)` where `db` is a `view`. Keep what changes in a struct of its own and pass the rest as arguments.
+- `e: Error => ..` in a `catch` takes every failure of that type whole. Don't take one apart to build it again: a field added later gets lost.
 - The simulated network takes any amount at once, so it can't show that a slow client holds memory.
 - `std.BTreeMap` is another way out for keys that clients choose: it doesn't hash them.
 - To handle one failure type of several: `try { .. } catch { expr.Error { .. } => .., e => fail e }`.
@@ -104,18 +99,17 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - An empty `std.BTreeMap` is about 170 bytes. Where there are many, keep a `Vec` of none or one.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
 - **Never start over after a stop** (`docs/queries.md`). Work that needs two pages or old versions, and begins again after fetching each, can go on for ever. Keep your place.
-- A pattern can't compare with a variable, and guards on `|` patterns or on `.Err(_)` can be refused. A pattern can't change what it binds either: `std.mem.take` the value, change it and put it back.
-- `match try f() { .Ok(x) => x }` gives a view. Write `.Ok(x) => move x` to keep a linear value, or clone.
+- A pattern can't compare with a variable, and it can't change what it binds: `std.mem.take` the value, change it and put it back.
 - To give back a linear value that something else borrowed, borrow it in a function of its own.
-- A method that changes one field while reading a `view` in another is refused (`LenderKilled`). Split the struct in two, as `marrow.Connection` does.
+- `LenderKilled` means that something changed while a `view` of it was still read. Changing another field, or what the view's owner was only borrowed from, is fine.
 - `s[a..b]` of a `str` is a view in some places and not in others. `.clone()` it to keep it.
 - Clock and randomness layers can only be provided in a `test` or `main`. Helpers take `needs`.
 - `text.lines()` drops `\r` too.
 - `std.test.assert_eq` prints only its label, so put what you want to see in there.
-- A list literal of numbers needs a typed `let` or a suffix before it's indexed, and byte strings of different lengths in one list need `Vec<[u8]>`. `const X: [u8] = b".."` is refused.
+- A list literal of numbers needs a typed `let` or a suffix before it's indexed, and byte strings of different lengths in one list need `Vec<[u8]>`.
 - `x.slice_mut(..)[0] = b` is refused. Bind the slice first.
 - What holds a `str` can't derive `Copy`. A borrowed `str` parameter needs `.clone()` to go into a struct, also inside `==` with a list.
-- `Vec.remove(i)` fails with `NotFound`, so it needs `try`. `[str]` has no `.contains`, but `Vec<str>` has.
+- `Vec.remove(i)` fails with `NotFound`, so it needs `try`.
 - Lossy text from bytes is `std.text.from_utf8_lossy(bytes)`, lower case for ASCII is `std.text.ascii_lower_str`.
 - `if c { .Some(x) } else { .None }` needs its type on the `let`. A `verify.property` closure must return `true`.
 - In the simulated network, `NetFaults { eagain_one_in: 1 }` is the way to a client that doesn't read. The clock stands still while a socket is ready.
@@ -128,7 +122,6 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - A random test that also checks it tried enough should run until it has. A fixed number of rounds fails on rare seeds.
 - To compare small costs on a busy machine, build with `--release --symbols` and count instructions with Callgrind, minus a run of one statement.
 - `dbg` prints nothing in `blood test --release`. Use `std.test.fail_msg`.
-- A slice of a `str` inside an interpolated string that's passed to a call can be refused (`view_escapes`). `.clone()` it into a `let` first.
 - A struct with `priv` fields can't be built with a literal outside its package.
 - Two `scripts/linux.sh` runs from one checkout cancel each other too. Copy the sources to a folder of their own for each.
 - `str.clear()` in code that a `std.Tape` test reaches makes Blood refuse the test. Assign `""`.
