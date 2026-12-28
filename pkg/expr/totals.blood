@@ -1,25 +1,65 @@
 /// A query's aggregates while rows go by.
 namespace expr
 
-struct Total {
-    kind: types.AggregateKind
-    of: types.Type
-    filter: Option<Program>
-    arg: Option<Program>
-    /// Of `Totals.orders`.
-    order: u32
+@derive(Copy, Eq)
+priv enum Way {
+    /// Its state stays small, or as big as a value.
+    Sum(types.AggregateKind)
+    /// It keeps something of every row.
+    Collect(calls.Collecting)
 }
 
+@derive(Copy)
+struct Total {
+    way: Way
+    /// What it adds up, or for one that collects its rows, what it gives.
+    of: types.Type
+    /// Folding can drop an aggregate, as in `count(a) + null`. Then its mistakes don't happen either.
+    is_used: bool
+    /// The first of its programs is its filter.
+    is_filtered: bool
+    /// Its programs in `Totals.programs`: the filter, then its arguments.
+    from: u64
+    to: u64
+    /// Of `Totals.orders`.
+    order: u32
+    /// Which of `Sums.plain` or `Sums.lists` is its state.
+    place: u64
+}
+
+priv fn Total.arg(a: Total) -> u64 { a.from + if a.is_filtered { 1 } else { 0 } }
+
 /// What each aggregate of a query does with a row.
-pub struct Totals { all: Vec<Total>, priv orders: TextOrders }
+pub struct Totals { all: Vec<Total>, programs: Vec<Program>, priv orders: TextOrders }
 
 /// The machines for a query's aggregates. One is enough for any number of groups.
 pub struct Counter {
-    priv filters: Vec<Machine>
-    priv args: Vec<Machine>
-    /// Where to go on once the caller has given the input it was asked for: the aggregate, and whether its filter let the row in.
+    /// One for each of `Totals.programs`.
+    priv machines: Vec<Machine>
+    /// Where to go on once the caller has given what it was asked for: the aggregate, and the program.
     priv at: u64
-    priv let_in: bool
+    priv program: u64
+}
+
+/// The aggregates of one group so far.
+pub struct Sums { priv plain: Vec<types.Aggregate>, priv lists: Vec<calls.Collector> }
+
+pub fn Sums.none() -> Sums { Sums { plain: [], lists: [] } }
+
+/// What the big values that a group keeps take, which are still counted after `shed`.
+pub fn Sums.heft(g: Sums) -> u64 {
+    let sum: u64 = 0
+    for a in g.plain { sum += a.heft() }
+    for a in g.lists { sum += a.heft() }
+    sum
+}
+
+/// What `Totals.results` takes for a moment. Adding up a long number takes two more copies.
+pub fn Sums.finishing_room(g: Sums) -> u64 {
+    let sum: u64 = 0
+    for a in g.plain { sum += 3 * a.heft() }
+    for a in g.lists { if a.heft() > 0 { sum += a.finishing_room() } }
+    sum
 }
 
 /// Compiles the aggregates that `users` ask for: the programs of the outputs and of HAVING.
@@ -33,20 +73,23 @@ pub fn Tree.totals(mut t: Tree, users: [Program]) -> Totals fails { Error } {
 pub fn Tree.totals_for(mut t: Tree, inputs: [Input]) -> Totals fails { Error } {
     let used: Vec<bool> = Vec.filled(t.calls.len(), false)
     for input in inputs { if input is .Aggregate(i) { used[i] = true } }
-    let all: Vec<Total> = []
+    let out = Totals { all: [], programs: [], orders: TextOrders {} }
+    let (plain, lists): (u64, u64) = (0, 0)
     for i in 0..t.calls.len() {
         let c = t.calls[i]
-        // Folding can drop an aggregate, as in `count(a) + null`. Then its mistakes don't happen either.
-        if !used[i] {
-            all.push(Total { kind: c.kind, of: c.of, filter: .None, arg: .None, order: 0 })
-            continue
+        let a = Total { way: c.way, of: c.of, is_used: used[i], is_filtered: c.filter.is_some(), from: out.programs.len(), to: out.programs.len(), order: c.order, place: 0 }
+        if a.is_used {
+            if c.order == NO_ORDER { fail no_order(.Aggregate(i.to_u32())) }
+            a.place = if a.way is .Sum(_) { plain } else { lists }
+            if a.way is .Sum(_) { plain += 1 } else { lists += 1 }
+            if c.filter is .Some(id) { out.programs.push(t.compile(whole_node(t, id), .Value)?) }
+            for k in 0..c.args.len { out.programs.push(t.compile(whole_node(t, item(t.all, c.args, k)), .Value)?) }
+            a.to = out.programs.len()
         }
-        if c.order == NO_ORDER { fail no_order(.Aggregate(i.to_u32())) }
-        let arg: Option<Program> = if c.arg is .Some(id) { .Some(t.compile(whole_node(t, id), .Value)?) } else { .None }
-        let filter: Option<Program> = if c.filter is .Some(id) { .Some(t.compile(whole_node(t, id), .Value)?) } else { .None }
-        all.push(Total { kind: c.kind, of: c.of, filter: move filter, arg: move arg, order: c.order })
+        out.all.push(a)
     }
-    Totals { all, orders: t.orders.clone() }
+    out.orders = t.orders.clone()
+    out
 }
 
 priv fn whole_node(t: Tree, id: u32) -> Bound {
@@ -55,139 +98,130 @@ priv fn whole_node(t: Tree, id: u32) -> Bound {
 }
 
 pub fn Totals.weight(t: Totals) -> u64 {
-    let sum = 0
+    let sum = 128 * t.all.len()
     for o in t.orders.made { sum += o.weight() }
-    for a in t.all {
-        sum += 128
-        if a.arg is .Some(p) { sum += p.weight() }
-        if a.filter is .Some(p) { sum += p.weight() }
-    }
+    for p in t.programs { sum += p.weight() }
     sum
 }
 
 /// The running state of one group without rows.
-pub fn Totals.group(t: Totals) -> Vec<types.Aggregate> fails { Error } {
-    let states: Vec<types.Aggregate> = []
-    for a in t.all { states.push(try { types.Aggregate.new(a.kind, a.of)? } catch { e => fail value_error(e) }) }
-    states
+pub fn Totals.group(t: Totals) -> Sums fails { Error } {
+    let g = Sums.none()
+    for a in t.all {
+        if !a.is_used { continue }
+        match a.way {
+            .Sum(kind) => g.plain.push(try { types.Aggregate.new(kind, a.of)? } catch { e => fail value_error(e) })
+            .Collect(how) => g.lists.push(calls.Collector.new(how, a.of))
+        }
+    }
+    g
 }
 
 pub fn Counter.new(t: Totals, params: [types.Value]) -> Counter {
-    let c = Counter { filters: [], args: [], at: 0, let_in: false }
-    for a in t.all {
-        c.filters.push(if a.filter is .Some(p) { Machine.new(p, params) } else { Machine.idle() })
-        // A lowest or highest value is kept, and so is a sum.
-        c.args.push(if a.arg is .Some(p) { Machine { copies: true, ..Machine.new(p, params) } } else { Machine.idle() })
-    }
+    let c = Counter.idle()
+    for p in t.programs { c.machines.push(Machine.new(p, params)) }
+    // A lowest or highest value is kept, and so is a sum.
+    for a in t.all { if a.way is .Sum(_) { for i in a.arg()..a.to { c.machines[i].copies = true } } }
     c
 }
 
 /// For a query without aggregates.
-pub fn Counter.idle() -> Counter { Counter { filters: [], args: [], at: 0, let_in: false } }
+pub fn Counter.idle() -> Counter { Counter { machines: [], at: 0, program: 0 } }
 
 /// Everything the aggregates may ask for.
 pub fn Totals.inputs(t: Totals) -> Vec<Input> {
     let out: Vec<Input> = []
-    for a in t.all {
-        if a.filter is .Some(p) { for i in p.inputs { out.push(i) } }
-        if a.arg is .Some(p) { for i in p.inputs { out.push(i) } }
-    }
+    for p in t.programs { for i in p.inputs { out.push(i) } }
     out
 }
 
 /// Adds one row to a group. Asks for inputs and room as `Machine.run` does.
-pub fn Counter.add(mut c: Counter, t: Totals, params: [types.Value], mut group: Vec<types.Aggregate>, env: types.Env, mut memory: Meter, load: (Input, mut types.Value) -> bool) -> Option<Input> fails { Error } {
+pub fn Counter.add(mut c: Counter, t: Totals, params: [types.Value], mut group: Sums, env: types.Env, mut memory: Meter, load: (Input, mut types.Value) -> bool) -> Option<Input> fails { Error } {
     while c.at < t.all.len() {
-        let i = c.at
-        if t.all[i].filter is .Some(p) && !c.let_in {
-            if c.filters[i].run(p, params, env, mut memory, load)? is .Some(missing) { return .Some(missing) }
-            if !c.filters[i].is_true(p) {
-                c.at += 1
-                continue
+        let a = t.all[c.at]
+        let passes = true
+        while c.program < a.to {
+            let i = c.program
+            if c.machines[i].run(t.programs[i], params, env, mut memory, load)? is .Some(missing) { return .Some(missing) }
+            if a.is_filtered && i == a.from && !c.machines[i].is_true(t.programs[i]) {
+                passes = false
+                break
             }
-            c.let_in = true
+            c.program += 1
         }
-        if t.all[i].arg is .Some(p) {
-            if c.args[i].run(p, params, env, mut memory, load)? is .Some(missing) { return .Some(missing) }
-            let before = group[i].heft()
-            let by = t.orders.at(t.all[i].order)
-            let missing = memory.lacks(by.reading_room(before + heft(c.args[i].registers[p.result])))
+        if passes && a.is_used {
+            let missing = c.take_in(t, a, mut group, env, mut memory)?
             if missing > 0 { return .Some(.Room(missing)) }
-            try { group[i].add(c.args[i].registers[p.result], by)? } catch { e => fail value_error(e) }
-            let after = group[i].heft()
-            if after != before { memory.used = memory.used + after - before }
-        } else {
-            try { group[i].add(.Null, .Bytes)? } catch { e => fail value_error(e) }
         }
+        c.program = a.to
         c.at += 1
-        c.let_in = false
     }
     c.at = 0
+    c.program = 0
     .None
 }
 
-/// What the big values that groups keep take, which are still counted after `shed`.
-pub fn group_heft(group: [types.Aggregate]) -> u64 {
-    let sum: u64 = 0
-    for a in group { sum += a.heft() }
-    sum
+/// Adds what the aggregate's programs gave, unless it answers how much room there isn't.
+@inline
+priv fn Counter.take_in(mut c: Counter, t: Totals, a: Total, mut group: Sums, env: types.Env, mut memory: Meter) -> u64 fails { Error } {
+    let i = a.arg()
+    if i == a.to {
+        try { group.plain[a.place].add(.Null, .Bytes)? } catch { e => fail value_error(e) }
+        return 0
+    }
+    let r = t.programs[i].result
+    if a.way is .Collect(_) {
+        if i + 1 == a.to { return add_to_list(mut group.lists[a.place], c.machines[i].registers[r], .Null, env, mut memory)? }
+        return add_to_list(mut group.lists[a.place], c.machines[i].registers[r], c.machines[i + 1].registers[t.programs[i + 1].result], env, mut memory)?
+    }
+    let before = group.plain[a.place].heft()
+    let by = t.orders.at(a.order)
+    let missing = memory.lacks(by.reading_room(before + heft(c.machines[i].registers[r])))
+    if missing > 0 { return missing }
+    try { group.plain[a.place].add(c.machines[i].registers[r], by)? } catch { e => fail value_error(e) }
+    let after = group.plain[a.place].heft()
+    if after != before { memory.used = memory.used + after - before }
+    0
+}
+
+priv fn add_to_list(mut list: calls.Collector, x: types.Value, y: types.Value, env: types.Env, mut memory: Meter) -> u64 fails { Error } {
+    let missing = memory.lacks(list.room(x, y))
+    if missing > 0 { return missing }
+    let before = list.heft()
+    try { list.add(x, y, env)? } catch { e => fail call_error(e) }
+    memory.used = memory.used + list.heft() - before
+    0
 }
 
 /// Lets go of every big value, but for those of the groups.
-pub fn Counter.shed(mut c: Counter) {
-    for i in 0..c.args.len() {
-        c.filters[i].shed()
-        c.args[i].shed()
-    }
-}
+pub fn Counter.shed(mut c: Counter) { for i in 0..c.machines.len() { c.machines[i].shed() } }
 
 /// Hands over the input `add` asked for.
-pub fn Counter.give(mut c: Counter, t: Totals, move v: types.Value) {
-    let i = c.at
-    if t.all[i].filter is .Some(p) && !c.let_in {
-        c.filters[i].give(p, move v)
-    } else if t.all[i].arg is .Some(p) {
-        c.args[i].give(p, move v)
-    }
-}
+pub fn Counter.give(mut c: Counter, t: Totals, move v: types.Value) { c.machines[c.program].give(t.programs[c.program], move v) }
 
 /// Whether `add` answered `.Inquiry` and nobody has given the answer yet.
-pub fn Counter.is_inquiring(c: Counter, t: Totals) -> bool {
-    let i = c.at
-    if i >= t.all.len() { return false }
-    if t.all[i].filter is .Some(p) && !c.let_in { return c.filters[i].is_inquiring(p) }
-    if t.all[i].arg is .Some(p) { c.args[i].is_inquiring(p) } else { false }
-}
+pub fn Counter.is_inquiring(c: Counter, t: Totals) -> bool { c.program < t.programs.len() && c.machines[c.program].is_inquiring(t.programs[c.program]) }
 
 /// What `add` answered `.Inquiry` for, if it was that. Only the first call tells.
-pub fn Counter.inquiry(mut c: Counter, t: Totals) -> Option<Inquiry> {
-    let i = c.at
-    if i >= t.all.len() { return .None }
-    if t.all[i].filter is .Some(p) && !c.let_in { return c.filters[i].inquiry(p) }
-    if t.all[i].arg is .Some(p) { c.args[i].inquiry(p) } else { .None }
-}
+pub fn Counter.inquiry(mut c: Counter, t: Totals) -> Option<Inquiry> { if c.program < t.programs.len() { c.machines[c.program].inquiry(t.programs[c.program]) } else { .None } }
 
 /// The same for a query.
-pub fn Counter.asked(c: Counter, t: Totals) -> [types.Value] {
-    let i = c.at
-    if t.all[i].filter is .Some(p) && !c.let_in { return c.filters[i].asked(p) }
-    if t.all[i].arg is .Some(p) { return c.args[i].asked(p) }
-    let nothing: [types.Value] = c.args[i].registers
-    nothing[0..0]
-}
+pub fn Counter.asked(c: Counter, t: Totals) -> [types.Value] { c.machines[c.program].asked(t.programs[c.program]) }
 
-pub fn Counter.answer(mut c: Counter, t: Totals, move v: types.Value) {
-    let i = c.at
-    if t.all[i].filter is .Some(p) && !c.let_in {
-        c.filters[i].answer(p, move v)
-    } else if t.all[i].arg is .Some(p) {
-        c.args[i].answer(p, move v)
-    }
-}
+pub fn Counter.answer(mut c: Counter, t: Totals, move v: types.Value) { c.machines[c.program].answer(t.programs[c.program], move v) }
 
-/// What `Input.Aggregate(i)` is for each `i`, once a group has all its rows.
-pub fn Totals.results(t: Totals, group: Vec<types.Aggregate>) -> Vec<types.Value> fails { Error } {
+/// What `Input.Aggregate(i)` is for each `i`, once a group has all its rows. What collected them is empty afterwards.
+pub fn Totals.results(t: Totals, mut group: Sums) -> Vec<types.Value> fails { Error } {
     let out: Vec<types.Value> = []
-    for i in 0..t.all.len() { out.push(try { group[i].result()? } catch { e => fail value_error(e) }) }
+    for a in t.all {
+        if !a.is_used {
+            out.push(.Null)
+            continue
+        }
+        out.push(match a.way {
+            .Sum(_) => try { group.plain[a.place].result()? } catch { e => fail value_error(e) }
+            .Collect(_) => try { group.lists[a.place].finish()? } catch { e => fail call_error(e) }
+        })
+    }
     out
 }
