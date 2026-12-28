@@ -91,6 +91,8 @@ pub struct Bound {
     /// `.None` when it's a literal or a parameter that nothing gave a type yet: `Binder.settle` makes it text.
     pub of: Option<types.Type>
     pub typmod: i32
+    /// As a node has it.
+    pub domain: u32 = 0
     pub has_aggregates: bool
 }
 
@@ -143,6 +145,8 @@ pub struct Tree {
     /// The bytes of the big values that planning has made so far, and how many it may make: `Env.most`.
     pub spent: u64
     priv most: u64
+    /// What to say when a value breaks a rule of its domain.
+    refusals: Vec<Refusal> = []
     /// It locks rows itself. Those inside it may do so too.
     locks_rows: bool
 }
@@ -166,6 +170,8 @@ pub struct Binder {
     shelves: Vec<Shelf>
     defining: Vec<u32>
     building: Vec<Building>
+    /// The rules of the domains that values were made of so far.
+    checks: Vec<ReadyDomain>
 }
 
 /// What's known of one query, without those inside and around it.
@@ -219,7 +225,7 @@ pub struct Level {
 }
 
 pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) -> Binder {
-    Binder { ast, env, params: params.clone(), spent: 0, warnings: [], named: [], now: Level.new(scope, env), outside: [], shelves: [], defining: [], building: [] }
+    Binder { ast, env, params: params.clone(), spent: 0, warnings: [], named: [], now: Level.new(scope, env), outside: [], shelves: [], defining: [], building: [], checks: [] }
 }
 
 fn Level.new(scope: Scope, env: types.Env) -> Level {
@@ -271,8 +277,9 @@ pub fn Binder.assign(mut b: Binder, id: sql.Id<sql.Expr>, column: Column, part: 
 pub fn Binder.given(mut b: Binder, id: sql.Id<sql.Expr>, number: u64, of: types.Type) -> Bound fails { Error } {
     b.open(.Execute)
     let node = b.expr(id)?
-    let .Some(fit) = b.coerce(node, of, types.NO_TYPMOD, .Assignment, sql.NOWHERE)? else {
-        let e = b.error("42804", "parameter $$$number of type ${b.shown_type(b.node(node).of)} cannot be coerced to the expected type ${b.env.name_of(of)}", b.at(node))
+    let t = declared_as(of, types.NO_TYPMOD, b.env)?
+    let .Some(fit) = b.coerce(node, t.of, t.typmod, .Assignment, sql.NOWHERE)? else {
+        let e = b.error("42804", "parameter $$$number of type ${b.shown_of(node)} cannot be coerced to the expected type ${b.env.name_of(of)}", b.at(node))
         fail hinted(move e, "You will need to rewrite or cast the expression.")
     }
     b.close(fit)
@@ -287,11 +294,12 @@ pub fn Binder.fit(mut b: Binder, x: Bound, column: Column, part: Part) -> Bound 
 priv fn Binder.fit_node(mut b: Binder, node: u32, column: Column, part: Part) -> Bound fails { Error } {
     let .Some(fit) = b.coerce(node, column.of, column.typmod, .Assignment, sql.NOWHERE)? else {
         let what = if part is .Default | .Generated { "default expression" } else { "expression" }
-        let message = "column \"${column.name}\" is of type ${b.env.name_of(column.of)} but $what is of type ${b.shown_type(b.node(node).of)}"
+        let message = "column \"${column.name}\" is of type ${b.env.name_of(declared(column.of, column.domain))} but $what is of type ${b.shown_of(node)}"
         let e = b.error("42804", message, if part is .Default | .Generated { sql.NOWHERE } else { b.at(node) })
         fail hinted(move e, "You will need to rewrite or cast the expression.")
     }
-    b.close(fit)
+    let made = b.as_domain(fit, column.domain, false, sql.NOWHERE)?
+    b.close(made)
 }
 
 /// Gives an expression whose type is still unknown its last chance: it's text. Postgres does this for a SELECT's
@@ -307,10 +315,11 @@ pub fn Binder.common(mut b: Binder, xs: [Bound], what: str) -> Vec<Bound> fails 
     let nodes: Vec<u32> = []
     for x in xs { nodes.push(x.node) }
     let t = b.common_type(nodes, what)? ?? .Text
+    let domain = b.shared_domain(nodes)
     let out: Vec<Bound> = []
     for x in xs {
         let node = b.to_common(x.node, t, what)?
-        out.push(Bound { node, of: .Some(t), typmod: b.node(node).typmod, ..x })
+        out.push(Bound { node, of: .Some(t), typmod: b.node(node).typmod, domain, ..x })
     }
     out
 }
@@ -354,7 +363,7 @@ pub fn Binder.finish(move b: Binder) -> Tree fails { Error } {
     b.check_params(t)?
     for i in 0..b.params.types.len() {
         let .Some(of) = b.params.types[i] else { fail broken("42P18", "could not determine data type of parameter $$${i + 1}", 0) }
-        params.push(of)
+        params.push(b.env.base_of(of))
     }
     t.settle(params)
     t
@@ -364,7 +373,7 @@ pub fn Binder.finish(move b: Binder) -> Tree fails { Error } {
 priv fn Binder.check_params(b: Binder, t: Tree) fails { Error } {
     for id in t.uses {
         let n = t.all.nodes[id]
-        if n.kind is .Param { number } && n.of != b.params.types[number] {
+        if n.kind is .Param { number } && n.of != b.param_type(number) {
             fail b.error("42P08", "could not determine data type of parameter $$${number + 1}", n.start)
         }
     }
@@ -387,9 +396,10 @@ fn Binder.make_tree(mut b: Binder) -> Tree fails { Error } {
         origins.push(t.origin)
     }
     let shelves = b.take_shelves(mut origins)
+    let refusals = if b.checks.is_empty() { [] } else { refusals_of(b.now.all, b.env) }
     Tree {
         all: std.mem.replace(mut b.now.all, new_nodes(b.env.collation)), calls: std.mem.take(mut b.now.calls), slots: b.now.slots, params: [], orders, not_null, origins
-        uses: std.mem.take(mut b.now.uses), outers: std.mem.take(mut b.now.outers), inner: std.mem.take(mut b.now.inner), spent: b.spent, most: b.env.most, shelves, shelf_count: b.shelves.len(), locks_rows: b.now.locks_rows
+        uses: std.mem.take(mut b.now.uses), outers: std.mem.take(mut b.now.outers), inner: std.mem.take(mut b.now.inner), spent: b.spent, most: b.env.most, shelves, shelf_count: b.shelves.len(), refusals, locks_rows: b.now.locks_rows
     }
 }
 
@@ -422,7 +432,7 @@ fn Binder.open(mut b: Binder, part: Part) {
 
 fn Binder.close(b: Binder, node: u32) -> Bound {
     let n = b.node(node)
-    Bound { node, of: n.of, typmod: n.typmod, has_aggregates: b.now.aggregate_at.is_some() }
+    Bound { node, of: n.of, typmod: n.typmod, domain: n.domain, has_aggregates: b.now.aggregate_at.is_some() }
 }
 
 // ---- nodes ----
@@ -530,10 +540,15 @@ priv fn Binder.param(mut b: Binder, number: i32, at: u32) -> u32 fails { Error }
     let i = (number - 1).to_u32()
     b.params.types.reserve(number.to_u64() - std.num.min(number.to_u64(), b.params.types.len()))
     while b.params.types.len() <= i { b.params.types.push(.None) }
-    let id = put(mut b.now.all, Node { kind: .Param(i), of: b.params.types[i], start: at })
+    let id = put(mut b.now.all, Node { kind: .Param(i), of: b.param_type(i), start: at })
     b.now.uses.push(id)
-    if b.params.types[i] is .Some(of) && (of.element() ?? of).is_named() { b.named(id, of, at) } else { id }
+    let .Some(of) = b.params.types[i] else { return id }
+    if of.domain().is_some() { return b.as_domain(id, of.oid(), false, at)? }
+    if (of.element() ?? of).is_named() { b.named(id, of, at) } else { id }
 }
+
+/// What a parameter's values are. The client can say that they're of a domain, and whatever uses them makes sure of it.
+priv fn Binder.param_type(b: Binder, number: u32) -> Option<types.Type> { if b.params.types[number] is .Some(of) { .Some(b.env.base_of(of)) } else { .None } }
 
 priv fn Binder.column_ref(mut b: Binder, names: sql.Names, star: bool, at: u32) -> u32 fails { Error } {
     if b.now.part is .Default { fail b.error("0A000", "cannot use column reference in DEFAULT expression", at) }
@@ -554,7 +569,7 @@ fn Binder.own_column(mut b: Binder, names: sql.Names, at: u32) -> u32 fails { Er
 
 fn Binder.column_node(mut b: Binder, place: Place, at: u32) -> u32 {
     let c = column_at(b.now.scope, place)
-    let id = put(mut b.now.all, Node { kind: .Column { place, nulled: b.now.nulled.get_cloned(place.table.to_u64()) ?? false }, of: .Some(c.of), typmod: c.typmod, start: at })
+    let id = put(mut b.now.all, Node { kind: .Column { place, nulled: b.now.nulled.get_cloned(place.table.to_u64()) ?? false }, of: .Some(c.of), typmod: c.typmod, domain: c.domain, start: at })
     if b.now.within == 0 && b.now.column is .None { b.now.column = .Some(id) }
     b.now.columns += 1
     id
@@ -650,10 +665,11 @@ priv fn Binder.several(mut b: Binder, raw: sql.List<sql.Expr>, greatest: Option<
     for i in 0..raw.len { args.push(b.expr(b.ast.item(raw, i))?) }
     if greatest is .None { b.refuse_rows(before, what)? }
     let of = b.common_type(args, what)? ?? .Text
+    let domain = b.shared_domain(args)
     for i in 0..args.len() { args[i] = b.to_common(args[i], of, what)? }
     let list = put_ids(mut b.now.all, args)
     let kind: Kind = if greatest is .Some(g) { .Best { args: list, greatest: g } } else { .Coalesce(list) }
-    put(mut b.now.all, Node { kind, of: .Some(of), typmod: b.common_typmod(args), start: at })
+    put(mut b.now.all, Node { kind, of: .Some(of), typmod: b.common_typmod(args), domain, start: at })
 }
 
 priv fn Binder.case_of(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, whens: sql.List<sql.When>, otherwise: Option<sql.Id<sql.Expr>>, at: u32) -> u32 fails { Error } {
@@ -677,6 +693,7 @@ priv fn Binder.case_of(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, whens: sql.
     results[0] = if otherwise is .Some(e) { b.expr(e)? } else { put_const(mut b.now.all, .Null, .None, sql.NOWHERE) }
     b.refuse_rows(before, "CASE")?
     let of = b.common_type(results, "CASE")? ?? .Text
+    let domain = b.shared_domain(results)
     let arms: Vec<u32> = []
     for i in 0..results.len() {
         results[i] = b.to_common(results[i], of, if i == 0 { "CASE/ELSE" } else { "CASE/WHEN" })?
@@ -686,7 +703,7 @@ priv fn Binder.case_of(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, whens: sql.
         }
     }
     let kind = Kind.Case { whens: put_ids(mut b.now.all, arms), otherwise: results[0] }
-    let id = put(mut b.now.all, Node { kind, of: .Some(of), typmod: b.common_typmod(results), start: at })
+    let id = put(mut b.now.all, Node { kind, of: .Some(of), typmod: b.common_typmod(results), domain, start: at })
     if kept is .Some(k) { b.note(id, .Case { arg: k.node }) }
     if kept is .Some(k) { b.release(k, id) } else { id }
 }
@@ -927,7 +944,9 @@ fn Binder.coerce(mut b: Binder, id: u32, to: types.Type, typmod: i32, context: t
         return .Some(fit)
     }
     // A written cast to `varchar` takes the length off a `varchar(5)`.
-    if from == to && (typmod == n.typmod || (typmod == types.NO_TYPMOD && context is .Implicit)) { return .Some(id) }
+    if from == to && (typmod == n.typmod || (typmod == types.NO_TYPMOD && context is .Implicit)) {
+        return .Some(if n.domain != 0 && (explicit || b.now.all.is_noted) { put(mut b.now.all, Node { kind: .Cast { arg: id, explicit }, domain: 0, start: leftmost(at, n.start), ..n }) } else { id })
+    }
     let .Some(least) = types.cast_context(from, to) else { return .None }
     let allowed = match context { .Explicit => true, .Assignment => !(least is .Explicit), .Implicit => least is .Implicit }
     if !allowed { return .None }
@@ -979,7 +998,7 @@ priv fn Binder.type_param(mut b: Binder, id: u32, number: u32, to: types.Type, a
 }
 
 priv fn Binder.wrong_argument(b: Binder, what: str, want: types.Type, id: u32) -> Error {
-    b.error("42804", "argument of $what must be type ${b.env.name_of(want)}, not type ${b.shown_type(b.node(id).of)}", b.at(id))
+    b.error("42804", "argument of $what must be type ${b.env.name_of(want)}, not type ${b.shown_of(id)}", b.at(id))
 }
 
 fn Binder.to_bool(mut b: Binder, id: u32, what: str) -> u32 fails { Error } {
@@ -1014,7 +1033,7 @@ priv fn is_implicit(from: types.Type, to: types.Type) -> bool { types.cast_conte
 
 fn Binder.to_common(mut b: Binder, id: u32, to: types.Type, what: str) -> u32 fails { Error } {
     b.coerce(id, to, types.NO_TYPMOD, .Implicit, sql.NOWHERE)? ?? {
-        fail b.error("42846", "$what could not convert type ${b.shown_type(b.node(id).of)} to ${b.env.name_of(to)}", b.at(id))
+        fail b.error("42846", "$what could not convert type ${b.shown_of(id)} to ${b.env.name_of(to)}", b.at(id))
     }
 }
 
@@ -1073,8 +1092,8 @@ priv fn check_schema(name: str) fails { Error } {
 
 /// `integer + text`
 priv fn Binder.shown_use(b: Binder, shown: str, left: Option<u32>, right: u32) -> str {
-    let before = if left is .Some(l) { "${b.shown_type(b.node(l).of)} " } else { "" }
-    "$before$shown ${b.shown_type(b.node(right).of)}"
+    let before = if left is .Some(l) { "${b.shown_of(l)} " } else { "" }
+    "$before$shown ${b.shown_of(right)}"
 }
 
 /// `name` is the operator, and `shown` how it was written.
@@ -1127,6 +1146,7 @@ priv fn Binder.other_operator(mut b: Binder, name: str, s: Signature, left: Opti
     let .Some(function) = calls.named(SOURCES[s.source]) else { fail b.cannot("operator ${signature_shown(name, s)}", at) }
     let .Some(of) = type_of(s.result) else { fail b.cannot("operator ${signature_shown(name, s)}", at) }
     let args: Vec<u32> = []
+    let domain = if left is .Some(x) { b.domain_joined(SOURCES[s.source], x, right) } else { 0 }
     if left is .Some(x) { args.push(b.argument(x, s.args[0])?) }
     args.push(b.argument(right, s.args[1])?)
     if name is "@>" | "<@" | "&&" && left is .Some(x) {
@@ -1137,7 +1157,7 @@ priv fn Binder.other_operator(mut b: Binder, name: str, s: Signature, left: Opti
     let list = put_ids(mut b.now.all, args)
     // Next to a null, `||` leaves an array as it is.
     let strict = !(SOURCES[s.source] is "array_append" | "array_prepend" | "array_cat")
-    let id = b.add(.Call { function, args: list, strict, fixed: !(of is .Timestamptz) }, of, start)
+    let id = put(mut b.now.all, Node { kind: .Call { function, args: list, strict, fixed: !(of is .Timestamptz) }, of: .Some(of), domain, start })
     if b.now.all.is_noted { b.note(id, .Operator(name.clone())) }
     id
 }
@@ -1182,7 +1202,9 @@ fn Binder.to_text(mut b: Binder, id: u32) -> u32 {
 // ---- written casts ----
 
 /// What a type's name stands for, with the warning Postgres sends when it lowers a precision.
-pub struct TypeOf { pub of: types.Type, pub typmod: i32, pub warning: Option<str> = .None }
+///
+/// Of a domain or an array of one, `of` and `typmod` are what that's made over, and `domain` is its number.
+pub struct TypeOf { pub of: types.Type, pub typmod: i32, pub domain: u32 = 0, pub warning: Option<str> = .None }
 
 priv fn Binder.cast(mut b: Binder, arg: sql.Id<sql.Expr>, to: sql.Id<sql.TypeName>, at: u32) -> u32 fails { Error } {
     let t = type_named(b.ast, to, b.env)?
@@ -1190,9 +1212,11 @@ priv fn Binder.cast(mut b: Binder, arg: sql.Id<sql.Expr>, to: sql.Id<sql.TypeNam
     let inner = b.ast.node(arg)
     let id = if inner.expr is .Array { items } && t.of is .Array(_) { b.array(items, .Some(t.of), t.typmod, inner.at)? } else { b.expr(arg)? }
     let from = if at == sql.NOWHERE { b.ast.type_name(to).at } else { at }
-    b.coerce(id, t.of, t.typmod, .Explicit, from)? ?? {
-        fail b.error("42846", "cannot cast type ${b.shown_type(b.node(id).of)} to ${b.env.name_of(t.of)}", from)
+    if t.domain != 0 && b.node(id).domain == t.domain { return id }
+    let made = b.coerce(id, t.of, t.typmod, .Explicit, from)? ?? {
+        fail b.error("42846", "cannot cast type ${b.shown_of(id)} to ${b.env.name_of(t.declared())}", from)
     }
+    b.as_domain(made, t.domain, true, from)?
 }
 
 /// Looks up a type, for a cast or for a column of CREATE TABLE.
@@ -1207,7 +1231,7 @@ pub fn type_from_text(name: str, env: types.Env) -> types.Type fails { Error } {
     let t = ast.type_name(id)
     if t.set_of { fail broken("42601", "invalid type name \"$name\"", 0) }
     let found = try { type_named(ast, id, env)? } catch { e => fail Error { position: 0, ..e.clone() } }
-    found.of
+    found.declared()
 }
 
 /// Its errors have no position yet.
@@ -1239,7 +1263,7 @@ priv fn read_type(ast: sql.Ast, t: sql.TypeName, env: types.Env) -> TypeOf fails
     if t.mods.len == 0 {
         // `char` is `char(1)`. In front of a literal it's `.AnyChar`, which has no limit.
         let m = types.Modifier.of(of, if t.base is .Char { [1] } else { [] }) catch { e => fail value_error(e) }
-        return TypeOf { of: arrayed(of, t), typmod: m.typmod }
+        return declared_as(arrayed(of, t), m.typmod, env)?
     }
     if !(of is .Numeric | .Varchar | .Bpchar | .Timestamp | .Timestamptz | .Time) { fail value_error(if of.is_own() { .Undefined { code: "42601", message: "type modifier is not allowed for type \"${env.name_of(of)}\"" } } else { .NoModifier { of } }) }
     let mods: Vec<i32> = []
@@ -1321,7 +1345,7 @@ fn Binder.function(b: Binder, name: str, shown: str, args: [u32], names: [str], 
         if i > 0 { list.push(", ") }
         if i + names.len() >= args.len() { list.push("${names[i + names.len() - args.len()]} => ") }
         codes.push(code_of(b.node(args[i]).of))
-        list.push(b.shown_type(b.node(args[i]).of))
+        list.push(b.shown_of(args[i]))
     }
     let missing = "function $shown($list) does not exist"
     match choose_function(name, codes, names, listed) {
@@ -1497,10 +1521,16 @@ fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], names: [str], shown: 
         if i < s.declared.len() && s.declared[i] == ANYARRAY { b.note_vector(arg, args[i]) }
         ready.push(arg)
     }
-    if s.set { return b.rows_call(s, ready, shown, at)? }
+    let domain = b.domain_given(s, args)
+    if s.set {
+        let rows = b.rows_call(s, ready, shown, at)?
+        b.now.all.nodes[rows].domain = domain
+        return rows
+    }
     let .Some(of) = type_of(s.result) else { fail b.cannot(missing, at) }
     let written = b.keep_written(ready)
     let id = b.call_of(s, move ready, missing, of, at)?
+    if domain != 0 { b.now.all.nodes[id].domain = domain }
     b.note_call(id, s.name, first_variadic(s), written, names)
     id
 }
@@ -1517,7 +1547,7 @@ priv fn Binder.call_of(mut b: Binder, s: Shape, move ready: Vec<u32>, missing: s
     let start = if ready.is_empty() { at } else { leftmost(at, b.at(ready[0])) }
     if s.source == "now" { return b.add(.Now, of, at) }
     if s.source == "pg_typeof" {
-        let (id, name): (u32, str) = if b.node(ready[0]).of is .Some(t) { (t.oid(), b.env.name_of(t)) } else { (types.UNKNOWN, "unknown") }
+        let (id, name): (u32, str) = if declared_type(b.node(ready[0])) is .Some(t) { (t.oid(), b.env.name_of(t)) } else { (types.UNKNOWN, "unknown") }
         return put_const(mut b.now.all, types.Value.named(.Regtype, id, name), .Some(.Regtype), at)
     }
     if b.about_session(s.source, ready, of, at)? is .Some(id) { return id }
@@ -1591,7 +1621,8 @@ priv fn Binder.aggregate(mut b: Binder, name: str, shown: str, c: sql.Call, args
         b.now.calls.push(call)
         b.now.calls.len() - 1
     }
-    b.add(.Aggregate(index.to_u32()), gives, at)
+    let domain = if name is "min" | "max" { 0 } else { b.domain_given(s, args) }
+    put(mut b.now.all, Node { kind: .Aggregate(index.to_u32()), of: .Some(gives), domain, start: at })
 }
 
 /// What an aggregate's rows are sorted by, and how. `given` are its arguments `args`, once they have the types that it takes.

@@ -1,0 +1,262 @@
+/// Values of a domain: what turns a value into one is a CASE that refuses it if a rule doesn't hold, so that everything
+/// that works with expressions works with them too.
+///
+/// A node's `of` is always what the domain is made over, since operators and functions only know that. `Node.domain` says
+/// what it was declared as.
+namespace expr
+
+/// What the binder needs of a domain that the statement makes values of.
+priv struct ReadyDomain {
+    domain: u32
+    conditions: Vec<ReadyRule>
+}
+
+/// A rule's condition, which reads its value as the only column there is. Without one, it's NOT NULL.
+priv struct ReadyRule {
+    rule: u32
+    condition: Option<ReadyCondition>
+    /// How `VALUE` compares, if not as the database does.
+    collation: Option<types.Collation>
+}
+
+priv struct ReadyCondition { all: Nodes, root: u32, slots: u32 }
+
+/// What a type means: what its values are, and which domain says so. Errors have no position.
+pub fn declared_as(of: types.Type, typmod: i32, env: types.Env) -> TypeOf fails { Error } {
+    let .Some(id) = of.domain() else { return TypeOf { of, typmod } }
+    let .Some(d) = env.domain_with(id) else { fail broken("XX000", "cache lookup failed for type $id", 0) }
+    if !(of is .Array(_)) { return TypeOf { of: d.base, typmod: d.typmod, domain: of.oid() } }
+    let .Some(all) = d.base.array() else { fail unsupported("arrays of a domain over an array", 0) }
+    TypeOf { of: all, typmod: d.typmod, domain: of.oid() }
+}
+
+/// The type to tell people about.
+pub fn TypeOf.declared(t: TypeOf) -> types.Type { declared(t.of, t.domain) }
+
+/// The type that something was declared as: `domain` is the number of a domain, or of an array of one, or 0.
+pub fn declared(of: types.Type, domain: u32) -> types.Type { if domain == 0 { of } else { types.Type.from_oid(domain) ?? of } }
+
+fn declared_type(n: Node) -> Option<types.Type> { if n.domain == 0 { n.of } else { types.Type.from_oid(n.domain) } }
+
+/// The type of a node as errors show it.
+fn Binder.shown_of(b: Binder, id: u32) -> str { b.shown_type(declared_type(b.node(id))) }
+
+/// The domain that all of them are of, or 0.
+fn Binder.shared_domain(b: Binder, ids: [u32]) -> u32 {
+    if ids.is_empty() { return 0 }
+    let domain = b.node(ids[0]).domain
+    if ids.all({ id => b.node(id).domain == domain }) { domain } else { 0 }
+}
+
+/// The domain of an array's elements, or of an array of what `domain` says.
+fn item_domain(domain: u32) -> u32 { if types.Type.from_oid(domain) is .Some(.Array(_)) && domain != 0 { domain - 1 } else { 0 } }
+
+fn array_domain(domain: u32) -> u32 { if types.Type.from_oid(domain) is .Some(.Domain(_)) { domain + 1 } else { 0 } }
+
+/// The domain of what a function gives, which takes and gives `anyelement` or the like: that of all its arguments, if they agree.
+fn Binder.domain_given(b: Binder, s: Shape, args: [u32]) -> u32 {
+    let gives_array = s.gives == ANYARRAY || s.gives == ANYCOMPATIBLEARRAY
+    if !is_generic(s.gives) || args.is_empty() || args.all({ id => b.node(id).domain == 0 }) { return 0 }
+    let all: Vec<u32> = []
+    for i in 0..args.len() {
+        let takes = s.declared[std.num.min(i, s.declared.len() - 1)]
+        if is_generic(takes) { all.push(if takes == ANYARRAY || takes == ANYCOMPATIBLEARRAY { item_domain(b.node(args[i]).domain) } else { b.node(args[i]).domain }) }
+    }
+    if all.is_empty() || all.view_of().any({ x => x != all[0] }) { return 0 }
+    if gives_array { array_domain(all[0]) } else { all[0] }
+}
+
+/// The same for `||` between arrays, or an array and an element.
+fn Binder.domain_joined(b: Binder, source: str, left: u32, right: u32) -> u32 {
+    let (l, r) = (b.node(left).domain, b.node(right).domain)
+    let (one, other) = match source {
+        "array_append" => (item_domain(l), r)
+        "array_prepend" => (l, item_domain(r))
+        "array_cat" => (item_domain(l), item_domain(r))
+        _ => return 0
+    }
+    if one == other { array_domain(one) } else { 0 }
+}
+
+/// A value of the type that a domain is over, as one of that domain, or an array for an array of it.
+fn Binder.as_domain(mut b: Binder, id: u32, domain: u32, explicit: bool, at: u32) -> u32 fails { Error } {
+    let n = b.node(id)
+    if n.domain == domain { return id }
+    let start = leftmost(at, n.start)
+    if b.now.all.is_noted { return put(mut b.now.all, Node { kind: .Cast { arg: id, explicit }, domain, start, ..n }) }
+    if domain == 0 { return id }
+    let known = types.Type.from_oid(domain)
+    let number = (if known is .Some(t) { t.domain() } else { Option<u32>.None }) ?? fail broken("XX000", "cache lookup failed for type $domain", 0)
+    let place = b.ready(number)?
+    let count = b.checks[place].conditions.len()
+    let like = Node { domain, start, ..n }
+    let k = if count == 0 { Kept { node: id, slot: .None } } else { b.keep(id) }
+    let arms: Vec<u32> = []
+    if known is .Some(.Array(_)) && count > 0 {
+        let array = b.reuse(k)
+        b.now.slots += 1
+        let slot = b.now.slots - 1
+        let element = put(mut b.now.all, Node { kind: .Slot { slot, counted: false }, of: if n.of is .Some(t) { t.element() } else { .None }, typmod: n.typmod, start })
+        let yes = Node { kind: .Now, of: .Some(.Bool), start }
+        let rules = b.refusals(place, Kept { node: element, slot: .None }, yes)?
+        let whens = put_ids(mut b.now.all, rules)
+        let otherwise = put_const(mut b.now.all, .Bool(true), .Some(.Bool), start)
+        let body = b.add(.Case { whens, otherwise }, .Bool, start)
+        let all = b.add(.Each { slot, array, others: NO_IDS, body, every: true }, .Bool, start)
+        // It's never false: an element that's wrong ends the statement.
+        arms = [b.add(.IsTruth { arg: all, truth: .False, negated: false }, .Bool, start), put(mut b.now.all, Node { kind: .Refuse { domain: number, rule: 0 }, ..like })]
+    } else { arms = b.refusals(place, k, like)? }
+    let otherwise = b.reuse(k)
+    let whens = put_ids(mut b.now.all, arms)
+    let made = put(mut b.now.all, Node { kind: .Case { whens, otherwise }, ..like })
+    let out = b.release(k, made)
+    // A domain's own collation is that of its values, whatever they were made of.
+    if is_collated(n.of) && b.env.domain_with(number) is .Some(d) && d.collation != b.env.collation {
+        let c = collation_id(mut b.now.all, d.collation)
+        for x in [made, out] { b.now.all.implied.insert(x, c) }
+    }
+    out
+}
+
+/// For each rule a condition that says when it's broken, and what refuses the value then. That looks `like` the value.
+priv fn Binder.refusals(mut b: Binder, place: u64, k: Kept, like: Node) -> Vec<u32> fails { Error } {
+    let arms: Vec<u32> = []
+    let domain = b.checks[place].domain
+    for i in 0..b.checks[place].conditions.len() {
+        let value = b.reuse(k)
+        let rule = b.checks[place].conditions[i].rule
+        let broken_if = if b.checks[place].conditions[i].condition.is_none() { b.add(.IsNull { arg: value, negated: false }, .Bool, like.start) } else {
+            let bytes = 0u64
+            if b.checks[place].conditions[i].condition is .Some(c) { bytes = 3 * c.all.nodes.len() * std.mem.size_of<Node>() }
+            count_big(mut b.spent, bytes, b.env.most)?
+            let given = b.node(value)
+            let holds = graft(mut b.now.all, mut b.now.slots, b.checks[place].conditions[i], given)
+            b.add(.IsTruth { arg: holds, truth: .False, negated: false }, .Bool, like.start)
+        }
+        arms.push(broken_if)
+        arms.push(put(mut b.now.all, Node { kind: .Refuse { domain, rule }, ..like }))
+    }
+    arms
+}
+
+/// Copies a rule's condition with `value` where it says VALUE.
+priv fn graft(mut to: Nodes, mut slots: u32, r: ReadyRule, value: Node) -> u32 {
+    let .Some(c) = r.condition else { return 0 }
+    let from = c.all
+    let first = slots
+    slots += c.slots
+    let made: Vec<u32> = Vec.with_capacity(from.nodes.len())
+    for i in 0..from.nodes.len() {
+        let n = from.nodes[i]
+        let kind: Kind = match n.kind {
+            .Column { .. } => value.kind
+            .Slot { slot, counted } => .Slot { slot: first + slot, counted }
+            .Let { slot, value: v, body } => .Let { slot: first + slot, value: made[v], body: made[body] }
+            .Const { value: v } => {
+                to.consts.push(from.consts[v].clone())
+                .Const((to.consts.len() - 1).to_u32())
+            }
+            .Collate { arg, collation } => .Collate { arg: made[arg], collation: collation_id(mut to, from.collations[collation]) }
+            k => {
+                let ids = arguments(from, k)
+                for j in 0..ids.len() { ids[j] = made[ids[j]] }
+                let moved = with_arguments(mut to, k, ids)
+                if moved is .Each { slot, array, others, body, every } { .Each { slot: first + slot, array, others, body, every } } else { moved }
+            }
+        }
+        let id = put(mut to, Node { kind, start: value.start, ..n })
+        if n.kind is .Column { .. } && is_collated(n.of) {
+            let c = if r.collation is .Some(own) { collation_id(mut to, own) } else { 0 }
+            to.implied.insert(id, c)
+        }
+        if from.implied.lookup(i.to_u32()) is .Some(own) { to.implied.insert(id, collation_id(mut to, from.collations[own])) }
+        made.push(id)
+    }
+    made[c.root]
+}
+
+/// Where in `checks` a domain is. Its rules are read the first time, after those of the domains that they name, so that this
+/// doesn't call itself.
+priv fn Binder.ready(mut b: Binder, id: u32) -> u64 fails { Error } {
+    if b.place_of(id) is .Some(place) { return place }
+    let work: Vec<u32> = [id]
+    while !work.is_empty() {
+        let now = work[work.len() - 1]
+        let .Some(d) = b.env.domain_with(now) else { fail broken("XX000", "cache lookup failed for type $now", 0) }
+        let before = work.len()
+        for other in named_in(d) {
+            if b.place_of(other).is_some() { continue }
+            if work.contains(other) { fail broken("54001", "stack depth limit exceeded", 0) }
+            work.push(other)
+            break
+        }
+        if work.len() > before { continue }
+        let made = ReadyDomain { domain: now, conditions: [] }
+        for r in d.rules { made.conditions.push(b.ready_rule(d, r)?) }
+        b.checks.push(move made)
+        work.truncate(before - 1)
+    }
+    b.checks.len() - 1
+}
+
+priv fn Binder.place_of(b: Binder, id: u32) -> Option<u64> {
+    for i in 0..b.checks.len() { if b.checks[i].domain == id { return .Some(i) } }
+    .None
+}
+
+/// The domains that a domain's rules name.
+priv fn named_in(d: types.DomainType) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in d.rules { if r.condition is .Some(w) {
+        for t in w.types { if types.Type.from_oid(t) is .Some(of) && of.domain() is .Some(id) && !out.contains(id) { out.push(id) } }
+    } }
+    out
+}
+
+priv fn Binder.ready_rule(mut b: Binder, d: types.DomainType, r: types.DomainRule) -> ReadyRule fails { Error } {
+    let .Some(w) = r.condition else { return ReadyRule { rule: r.id, condition: .None, collation: .None } }
+    let value = value_column(b.env, d, r.of)
+    let ast = parse_written(w, b.env.most)?
+    let env = rule_env(w, ast, b.env)?
+    let child = Binder.new(ast, Scope { tables: [value_table(value)], collations: b.now.scope.collations.clone() }, Params.none(), env)
+    child.checks = std.mem.take(mut b.checks)
+    child.spent = b.spent
+    let x = child.condition(expression_in(ast)?, .Check)?
+    b.checks = std.mem.take(mut child.checks)
+    b.spent = child.spent
+    let all = std.mem.replace(mut child.now.all, new_nodes(b.env.collation))
+    ReadyRule { rule: r.id, collation: value.collation, condition: .Some(ReadyCondition { all, root: x.node, slots: child.now.slots }) }
+}
+
+/// What VALUE is in the rules of `owner`: `d`, or a domain that it's over.
+pub fn value_column(env: types.Env, d: types.DomainType, owner: u32) -> Column {
+    let (over, collation) = if owner != d.id && env.domain_with(owner) is .Some(own) { (own.over, own.collation.clone()) } else { (d.over, d.collation.clone()) }
+    Column { name: "value", of: d.base, typmod: d.typmod, domain: if over is .Domain(id) { id } else { 0 }, collation: if collation == env.collation { .None } else { .Some(collation) } }
+}
+
+/// The only table in the rules of a domain.
+pub fn value_table(value: Column) -> Table { Table { schema: "", name: "", columns: [value.clone()], nameless: true } }
+
+/// What the literals and names in a rule mean, with the types that `env` knows.
+pub fn rule_env(w: types.Written, ast: sql.Ast, env: types.Env) -> types.Env fails { Error } {
+    let own = written_env(w, env.collation)?
+    own.enums = env.enums.clone()
+    own.domains = env.domains.clone()
+    own.as_of = w.as_of
+    own.most = env.most
+    names_known(w, ast, own)?
+}
+
+/// What to say to a value that breaks a rule, once for each that these nodes check.
+fn refusals_of(all: Nodes, env: types.Env) -> Vec<Refusal> {
+    let out: Vec<Refusal> = []
+    for n in all.nodes {
+        let .Refuse { domain, rule } = n.kind else { continue }
+        if out.view_of().any({ x => x.domain == domain && x.rule == rule }) { continue }
+        let r = env.broken_rule(domain, rule)
+        out.push(Refusal { domain, rule, error: Error { code: r.code, message: r.message, about: [About { schema: r.schema, datatype: r.datatype, constraint: r.constraint }] } })
+    }
+    out
+}
+
+struct Refusal { domain: u32, rule: u32, error: Error }
