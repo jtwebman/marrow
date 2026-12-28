@@ -8,12 +8,12 @@ import sys
 
 MOST = 25
 asks = re.compile(
-    r"\bpg_catalog\b|information_schema|\bpg_[a-z_]+|\bregclass\b|\bregtype\b|\bversion\(\)|\bcurrent_(schema|database)|\bto_reg|^\s*show\b|\b(col|obj)_description\b",
+    r"\bpg_catalog\b|information_schema|\bpg_[a-z_]+|\bregclass\b|\bregtype\b|\bversion\(\)|\bcurrent_(schema|database)|\bto_reg|\bexplain\b|^\s*show\b|\b(col|obj)_description\b",
     re.I,
 )
 print(f"-- What the tools of {sys.argv[1]} ask about the tables, with the answers of stock Postgres 19 for the blog app.")
 print(f"-- Written by: scripts/compat.sh --schema {sys.argv[1]}")
-seen, step = {}, None
+seen, numbers, step = {}, {}, None
 for line in sys.stdin:
     one = json.loads(line)
     sql = one.get("sql", "")
@@ -24,14 +24,21 @@ for line in sys.stdin:
     if one["step"] != step:
         step = one["step"]
         print(f"\n-- ======== {step}")
-    key = (sql, json.dumps(one.get("params")))
-    if key in seen:
-        print(f"-- query {seen[key]} again")
+    sql = sql.strip().rstrip(";")
+    params = json.dumps(one.get("params") or [], ensure_ascii=False)
+    if (sql, params) in seen:
+        if seen[sql, params] != step:
+            print(f"-- query {numbers[sql]} again, with {params}")
+        seen[sql, params] = step
         continue
-    seen[key] = len(seen) + 1
-    print(f"\n-- ---- query {seen[key]}, {one['how']}\n{sql.strip()};")
-    if one.get("params"):
-        print(f"-- with {json.dumps(one['params'], ensure_ascii=False)}")
+    seen[sql, params] = step
+    if sql in numbers:
+        print(f"\n-- query {numbers[sql]} with {params}")
+    else:
+        numbers[sql] = len(numbers) + 1
+        print(f"\n-- ---- query {numbers[sql]}, {one['how']}\n{sql};")
+        if one.get("params"):
+            print(f"-- with {params}")
     if "error" in one:
         print(f"-- error {one['error'].get('C')}: {one['error'].get('M')}")
     for r in one.get("results", []):
