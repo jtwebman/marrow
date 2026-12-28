@@ -1,0 +1,254 @@
+/// Roles that are members of others, and GRANT and REVOKE for those.
+namespace catalog
+
+/// That `member` is one of `role`'s.
+@derive(Copy, Eq, Show)
+pub struct Bond {
+    pub id: u32
+    pub role: u32
+    pub member: u32
+    pub grantor: u32
+    /// Whether the member may give the role to others, has its rights by itself, and may take it on with SET ROLE.
+    pub admin: bool
+    pub inherits: bool
+    pub sets: bool
+}
+
+/// Which bonds count for a question.
+@derive(Copy, Eq, Show)
+pub enum Reach { Any, Inherits, Sets }
+
+fn Bond.counts(b: Bond, r: Reach) -> bool { match r { .Any => true, .Inherits => b.inherits, .Sets => b.sets } }
+
+priv fn bond_from(i: Item) -> Bond fails { expr.Error } {
+    if i.key.len() != 13 { fail damaged("a row with half a key") }
+    let (member, role, grantor) = (std.bytes.load_u32_be(i.key, 1), std.bytes.load_u32_be(i.key, 5), std.bytes.load_u32_be(i.key, 9))
+    Bond { id: i.number(0)?, role, member, grantor, admin: i.flag(1), inherits: i.flag(2), sets: i.flag(3) }
+}
+
+priv fn Bond.row(b: Bond, is_new: bool) -> Put { Put { key: bond_key(b.member, b.role, b.grantor), part: .Bond, values: [number(b.id), .Bool(b.admin), .Bool(b.inherits), .Bool(b.sets)], is_new } }
+
+/// What a role is a member of, without what those are members of.
+fn Reader.bonds(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, member: u32) -> Vec<Bond> fails { store.Stop, expr.Error } {
+    let out: Vec<Bond> = []
+    for i in r.kept_items(s, mut w, v, bonds_of(member))? { out.push(bond_from(i)?) }
+    out
+}
+
+/// All there are.
+fn Reader.all_bonds(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View) -> Vec<Bond> fails { store.Stop, expr.Error } {
+    let out: Vec<Bond> = []
+    for i in r.kept_items(s, mut w, v, [15])? { out.push(bond_from(i)?) }
+    out
+}
+
+/// A role and all that it's a member of, however far away.
+pub fn Reader.reach(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32, how: Reach) -> Vec<u32> fails { store.Stop, expr.Error } {
+    let (all, seen): (Vec<u32>, std.BTreeSet<u32>) = ([id], std.BTreeSet.new<u32>())
+    let _ = seen.insert(id)
+    let at: u64 = 0
+    while at < all.len() {
+        for b in r.bonds(s, mut w, v, all[at])? { if b.counts(how) && seen.insert(b.role) { all.push(b.role) } }
+        at += 1
+    }
+    all
+}
+
+/// Whether `who` may do what `role` may, may take it on, or is one of its members, by `how`. Whoever may do everything always can.
+pub fn Reader.is_like(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, who: Who, role: u32, how: Reach) -> bool fails { store.Stop, expr.Error } {
+    if who.is_super || who.id == role { return true }
+    r.reach(s, mut w, v, who.id, how)?.contains(role)
+}
+
+/// Someone among those that `who` can act for by `how` who may give `role` to others. For the owner that's the owner.
+fn Reader.giver(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, who: Who, role: u32, how: Reach) -> Option<u32> fails { store.Stop, expr.Error } {
+    if who.is_super { return .Some(OWNER) }
+    for id in r.reach(s, mut w, v, who.id, how)? {
+        for b in r.bonds(s, mut w, v, id)? { if b.role == role && b.admin { return .Some(id) } }
+    }
+    .None
+}
+
+// ---- GRANT and REVOKE ----
+
+/// The options that a statement names.
+@derive(Copy)
+struct BondOptions { admin: Option<bool> = .None, inherits: Option<bool> = .None, sets: Option<bool> = .None }
+
+fn BondOptions.names_any(o: BondOptions) -> bool { o.admin.is_some() || o.inherits.is_some() || o.sets.is_some() }
+
+priv fn read_member_options(ast: sql.Ast, list: sql.List<sql.MemberOption>) -> BondOptions fails { expr.Error } {
+    let o = BondOptions {}
+    for i in 0..list.len {
+        let x = ast.member_option(ast.item(list, i))
+        match ast.text(x.name) {
+            "admin" => o.admin = .Some(x.on)
+            "inherit" => o.inherits = .Some(x.on)
+            "set" => o.sets = .Some(x.on)
+            other => fail refused("42601", "unrecognized role option \"$other\"")
+        }
+    }
+    o
+}
+
+/// The role that a statement means.
+fn Change.role_meant(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, r: sql.Role, x: Session) -> Role fails { store.Stop, expr.Error } {
+    let name: str = match r {
+        .Named(t) => ast.text(t).to_owned()
+        .Public => "public"
+        .SessionUser => return c.reader.role_at(s, mut w, v, x, x.speaker.id)? ?? fail no_role(x.speaker.name)
+        _ => return c.reader.role_at(s, mut w, v, x, x.role)? ?? fail no_role(x.user)
+    }
+    c.reader.role_named(s, mut w, v, x, name)? ?? fail no_role(name)
+}
+
+fn Change.roles_meant(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, list: sql.List<sql.Role>, x: Session) -> Vec<Role> fails { store.Stop, expr.Error } {
+    let out: Vec<Role> = []
+    for i in 0..list.len {
+        let role = c.role_meant(s, mut w, v, ast, ast.role(ast.item(list, i)), x)?
+        if !out.any({ r => r.id == role.id }) { out.push(role) }
+    }
+    out
+}
+
+/// Whoever runs the statement, as the catalog has them now.
+fn Change.me(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session) -> Who fails { store.Stop, expr.Error } {
+    (c.reader.role_at(s, mut w, v, x, x.role)? ?? fail no_role(x.user)).who()
+}
+
+fn Reader.name_of_role_at(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, id: u32) -> str fails { store.Stop, expr.Error } {
+    if r.role_at(s, mut w, v, x, id)? is .Some(role) { role.name.clone() } else { "$id" }
+}
+
+fn Change.plan_grant_roles(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, g: sql.Grant, x: Session) fails { store.Stop, expr.Error } {
+    if !c.hold_roles(s, mut t)? { return }
+    let o = read_member_options(ast, g.options)?
+    let by: Option<Role> = if g.by is .Some(named) { .Some(c.role_meant(s, mut w, v, ast, named, x)?) } else { .None }
+    let members = c.roles_meant(s, mut w, v, ast, g.to, x)?
+    let used: u64 = 0
+    for i in 0..g.rights.len {
+        let right = ast.right(ast.item(g.rights, i))
+        if right.columns.len > 0 { fail refused("0LP01", "column names cannot be included in GRANT/REVOKE ROLE") }
+        let .Some(named) = right.name else { fail damaged("a role without a name") }
+        let name = ast.text(named).to_owned()
+        let role = c.reader.role_named(s, mut w, v, x, name)? ?? fail no_role(name)
+        if g.is_grant { c.add_members(s, mut w, v, x, role, members, o, by, mut used)? } else { c.remove_members(s, mut w, v, x, role, members, o, by, g.cascade)? }
+    }
+}
+
+/// Whether the user may change who's a member of a role.
+priv fn Change.check_giver(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, me: Who, role: Role, grants: bool) fails { store.Stop, expr.Error } {
+    let word = if grants { "grant" } else { "revoke" }
+    if role.is_super {
+        if !me.is_super { fail detailed(refused("42501", "permission denied to $word role \"${role.name}\""), "Only roles with the SUPERUSER attribute may $word roles with the SUPERUSER attribute.") }
+        return
+    }
+    if c.reader.giver(s, mut w, v, me, role.id, .Any)?.is_none() { fail detailed(refused("42501", "permission denied to $word role \"${role.name}\""), "Only roles with the ADMIN option on role \"${role.name}\" may $word this role.") }
+}
+
+/// In whose name it's done: that one's grants go with their right to give.
+priv fn Change.grantor_for(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, me: Who, role: Role, by: Option<Role>, grants: bool) -> u32 fails { store.Stop, expr.Error } {
+    let .Some(given) = by else { return c.reader.giver(s, mut w, v, me, role.id, .Inherits)? ?? fail refused("42501", "permission denied to grant role \"${role.name}\"") }
+    if !c.reader.is_like(s, mut w, v, me, given.id, .Inherits)? {
+        if grants { fail detailed(refused("42501", "permission denied to grant privileges as role \"${given.name}\""), "Only roles with privileges of role \"${given.name}\" may grant privileges as this role.") }
+        fail detailed(refused("42501", "permission denied to revoke privileges granted by role \"${given.name}\""), "Only roles with privileges of role \"${given.name}\" may revoke privileges granted by this role.")
+    }
+    if grants && given.id != OWNER && !c.reader.bonds(s, mut w, v, given.id)?.any({ b => b.role == role.id && b.admin }) {
+        fail detailed(refused("42501", "permission denied to grant privileges as role \"${given.name}\""), "The grantor must have the ADMIN option on role \"${role.name}\".")
+    }
+    given.id
+}
+
+fn Change.add_members(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, role: Role, members: [Role], o: BondOptions, by: Option<Role>, mut used: u64) fails { store.Stop, expr.Error } {
+    let me = c.me(s, mut w, v, x)?
+    c.check_giver(s, mut w, v, me, role, true)?
+    let grantor = c.grantor_for(s, mut w, v, me, role, by, true)?
+    let above = c.reader.reach(s, mut w, v, role.id, .Any)?
+    for m in members { if above.contains(m.id) { fail refused("0LP01", "role \"${role.name}\" is a member of role \"${m.name}\"") } }
+    if o.admin is .Some(true) && grantor != OWNER { c.refuse_circle(s, mut w, v, role.id, members, grantor)? }
+    for m in members {
+        let there = c.reader.bonds(s, mut w, v, m.id)?.filter { b => b.role == role.id && b.grantor == grantor }
+        if there.is_empty() {
+            let id = c.id(s, used)?
+            used += 1
+            c.tasks.push(.Put(Bond { id, role: role.id, member: m.id, grantor, admin: o.admin ?? false, inherits: o.inherits ?? m.inherits, sets: o.sets ?? true }.row(true)))
+            continue
+        }
+        let was = there[0]
+        let now = Bond { admin: o.admin ?? was.admin, inherits: o.inherits ?? was.inherits, sets: o.sets ?? was.sets, ..was }
+        if now == was {
+            let who = c.reader.name_of_role_at(s, mut w, v, x, grantor)?
+            c.note("00000", "role \"${m.name}\" has already been granted membership in role \"${role.name}\" by role \"$who\"", "")
+            continue
+        }
+        c.tasks.push(.Put(now.row(false)))
+    }
+}
+
+/// Nobody may give the right to give back to whom they have it from: then neither could lose it any more.
+priv fn Change.refuse_circle(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, role: u32, members: [Role], grantor: u32) fails { store.Stop, expr.Error } {
+    let all = c.reader.all_bonds(s, mut w, v)?.filter { b => b.role == role }
+    let ends = Vec.filled<End>(all.len(), End {})
+    for i in 0..all.len() { if members.any({ m => m.id == all[i].member }) { undo_bond(all, mut ends, i, false, true)? } }
+    let from_owner = members.any { m => m.id == OWNER }
+    for i in 0..all.len() { if all[i].member == grantor && all[i].admin && !ends[i].whole && !ends[i].admin && !from_owner { return } }
+    fail refused("0LP01", "ADMIN option cannot be granted back to your own grantor")
+}
+
+/// What a bond loses.
+@derive(Copy, Eq)
+priv struct End { whole: bool = false, admin: bool = false, inherits: bool = false, sets: bool = false }
+
+/// Ends a bond, or its member's right to give the role to others, with all that rests on that.
+priv fn undo_bond(all: [Bond], mut ends: Vec<End>, first: u64, only_admin: bool, cascade: bool) fails { expr.Error } {
+    let left: Vec<(u64, bool)> = [(first, only_admin)]
+    while (try left.pop()) is .Ok((i, only)) {
+        if ends[i].whole || only && ends[i].admin { continue }
+        if only { ends[i].admin = true } else { ends[i].whole = true }
+        if !all[i].admin { continue }
+        let still = false
+        for k in 0..all.len() { still = still || all[k].member == all[i].member && all[k].admin && !ends[k].whole && !ends[k].admin }
+        if still { continue }
+        for k in 0..all.len() {
+            if all[k].grantor != all[i].member || ends[k].whole { continue }
+            if !cascade { fail hinted(refused("2BP01", "dependent privileges exist"), "Use CASCADE to revoke them too.") }
+            left.push((k, false))
+        }
+    }
+}
+
+fn Change.remove_members(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, role: Role, members: [Role], o: BondOptions, by: Option<Role>, cascade: bool) fails { store.Stop, expr.Error } {
+    let me = c.me(s, mut w, v, x)?
+    c.check_giver(s, mut w, v, me, role, false)?
+    let grantor = c.grantor_for(s, mut w, v, me, role, by, false)?
+    let all = c.reader.all_bonds(s, mut w, v)?.filter { b => b.role == role.id }
+    let ends = Vec.filled<End>(all.len(), End {})
+    for m in members {
+        let found = false
+        for i in 0..all.len() {
+            if all[i].member != m.id || all[i].grantor != grantor { continue }
+            found = true
+            if !o.names_any() || o.admin.is_some() { undo_bond(all, mut ends, i, o.names_any(), cascade)? }
+            if o.inherits.is_some() { ends[i].inherits = true }
+            if o.sets.is_some() { ends[i].sets = true }
+        }
+        if !found {
+            let who = c.reader.name_of_role_at(s, mut w, v, x, grantor)?
+            c.notices.push(Notice { code: "01000", message: "role \"${m.name}\" has not been granted membership in role \"${role.name}\" by role \"$who\"", warning: true })
+        }
+    }
+    c.end_bonds(all, ends)
+}
+
+priv fn Change.end_bonds(mut c: Change, all: [Bond], ends: [End]) {
+    for i in 0..all.len() {
+        let (b, e) = (all[i], ends[i])
+        if e.whole { c.tasks.push(.Cut { key: bond_key(b.member, b.role, b.grantor) }) }
+        else if e.admin || e.inherits || e.sets { c.tasks.push(.Put(Bond { admin: b.admin && !e.admin, inherits: b.inherits && !e.inherits, sets: b.sets && !e.sets, ..b }.row(false))) }
+    }
+}
+
+fn Change.plan_grant(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, g: sql.Grant, x: Session) fails { store.Stop, expr.Error } {
+    if g.on is .Roles { return c.plan_grant_roles(s, mut w, mut t, v, ast, g, x)? }
+    fail unsupported(if g.is_grant { "GRANT" } else { "REVOKE" }, 0)
+}

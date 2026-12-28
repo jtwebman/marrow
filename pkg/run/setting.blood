@@ -137,8 +137,47 @@ fn put_to_use(mut x: catalog.Session, all: settings.Settings) -> Usual {
         if read is .Ok(z) { x.env.zone = z.clone() }
     }
     x.path = names_of(all.get("search_path")) ?? []
+    x.act_as(number_of(all.get(settings.SPEAKER)), number_of(all.get(settings.ROLE)))
     let modes = Modes { keeps_snapshot: all.get("default_transaction_isolation") == "repeatable read", read_only: all.get("default_transaction_read_only") == "on" }
     Usual { modes, limits: limits_of(all) }
+}
+
+priv fn number_of(word: str) -> Option<u32> { if word.is_empty() { .None } else { .Some((std.num.parse_u64(word) ?? 0).to_u32()) } }
+
+/// The session, or with `speaks` also whoever speaks in it, is this role from now on, or without one whoever it was at first.
+fn Client.be(mut c: Client, speaks: bool, who: Option<catalog.Who>, local: bool) {
+    let id: str = if who is .Some(x) { "${x.id}" } else { "" }
+    if who is .Some(x) { c.session.know(x.clone()) }
+    if speaks { c.settings.set(settings.SPEAKER, id, local) }
+    c.settings.set(settings.ROLE, if speaks { "" } else { id }, local)
+    c.usual = put_to_use(mut c.session, c.settings)
+    c.settings.set("session_authorization", c.session.speaker.name, local)
+    c.settings.set("is_superuser", if c.session.is_super { "on" } else { "off" }, local)
+}
+
+/// `SET ROLE`, or with `speaks` `SET SESSION AUTHORIZATION`, to a role that has to be looked up.
+fn Client.take_role(mut c: Client, s: store.Store, mut w: store.Worker, v: store.View, speaks: bool, name: str, local: bool) fails { store.Stop, expr.Error } {
+    let role = c.reader.role_named(s, mut w, v, c.session, name)? ?? fail refused("22023", "role \"$name\" does not exist")
+    if speaks {
+        let me = c.reader.role_at(s, mut w, v, c.session, c.session.login)?
+        if role.id != c.session.login && !(me is .Some(x) && x.is_super) { fail refused("42501", "permission denied to set session authorization \"$name\"") }
+    } else {
+        let me = c.reader.role_at(s, mut w, v, c.session, c.session.speaker.id)? ?? fail refused("22023", "role \"${c.session.speaker.name}\" does not exist")
+        if !c.reader.is_like(s, mut w, v, me.who(), role.id, .Sets)? { fail refused("42501", "permission denied to set role \"$name\"") }
+    }
+    let mark = c.settings.mark()
+    c.be(speaks, .Some(role.who()), local)
+    c.pay_for_settings(s, mark)?
+}
+
+/// Looks up who its roles are now, if that may have changed.
+fn Client.know_itself(mut c: Client, s: store.Store, mut w: store.Worker, v: store.View) fails { store.Stop, expr.Error } {
+    if !c.txn.has_changed_tables() && c.known_at is .Some(at) && s.same_tables(at, v.at.at) { return }
+    let x = c.session.clone()
+    x.renew(mut c.reader, s, mut w, v)?
+    c.session = x
+    c.usual = put_to_use(mut c.session, c.settings)
+    c.known_at = if c.txn.has_changed_tables() { .None } else { .Some(v.at.at) }
 }
 
 priv fn unknown(name: str) -> expr.Error { refused("42704", "unrecognized configuration parameter \"$name\"") }
@@ -188,7 +227,7 @@ priv fn is_custom(name: str) -> bool {
     true
 }
 
-priv fn Client.is_outside(c: Client) -> bool { c.state is .Idle && !c.in_batch }
+fn Client.is_outside(c: Client) -> bool { c.state is .Idle && !c.in_batch }
 
 /// What a setting is to become. A list for `search_path` is one text, with its names in quotes where they need them.
 enum NewSetting { Text(str), Default, Current }
@@ -213,10 +252,10 @@ fn Client.put_setting(mut c: Client, given: str, to: NewSetting, local: bool) fa
             if c.enter_modes(modes) is .Some(error) { fail error.clone() }
             return
         }
+        // Whom a name means is for `take_role` to find out.
         "role" | "session_authorization" => {
-            if to is .Text(who) {
-                if who != c.session.user && !(name == "role" && who == "none") { fail unsupported("other users", 0) }
-            }
+            if to is .Text(who) && !(name == "role" && who == "none") { fail unsupported("other users here", 0) }
+            if !(to is .Current) { c.be(name == "session_authorization", .None, local) }
             return
         }
         _ => ()
@@ -254,7 +293,7 @@ fn Client.reset_setting(mut c: Client, given: Option<str>) fails { expr.Error } 
     if name.starts_with("transaction_") && (name == "transaction_isolation" || name == "transaction_read_only" || name == "transaction_deferrable") {
         fail refused("0A000", "parameter \"$name\" cannot be reset")
     }
-    if name == "role" || name == "session_authorization" { return }
+    if name == "role" || name == "session_authorization" { return c.be(name == "session_authorization", .None, false) }
     let known = settings.find(name)
     // One with a dot is known from then on.
     if known is .None && !is_custom(name) { fail unknown(name) }
@@ -272,8 +311,9 @@ fn Client.shown_setting(c: Client, given: str) -> (str, str) fails { expr.Error 
         "transaction_isolation" => return (name, if c.modes.keeps_snapshot { "repeatable read" } else { "read committed" })
         "transaction_read_only" => return (name, if c.modes.read_only { "on" } else { "off" })
         "transaction_deferrable" => return (name, "off")
-        "session_authorization" => return (name, c.session.user.clone())
-        "role" => return (name, "none")
+        "session_authorization" => return (name, c.session.speaker.name.clone())
+        "role" => return (name, if c.settings.get(settings.ROLE).is_empty() { "none" } else { c.session.user.clone() })
+        "is_superuser" => return (name, if c.session.is_super { "on" } else { "off" })
         _ => ()
     }
     if settings.find(name) is .Some(k) { return (k.name.clone(), k.show(c.settings.get(k.name))) }
