@@ -25,6 +25,10 @@ CHECKS = {
     "date": ["%s >= '03/02/1950'"],
 }
 
+# Types that a column may well get instead of its own.
+ALIKE = {"int": ["int8", "numeric", "int2", "text", "float8"], "int8": ["int", "numeric", "text"], "int2": ["int", "int8"], "text": ["varchar(9)", "text"], "varchar(9)": ["text"], "numeric(6,2)": ["numeric", "float8", "int"],
+         "numeric": ["numeric(6,2)", "text", "float8"], "timestamp": ["timestamptz", "date", "timestamp(1)"], "timestamp(1)": ["timestamp"], "timestamptz": ["timestamp", "date", "text"], "date": ["timestamp", "timestamptz", "text"]}
+
 
 def literal(s):
     return ("E'" if "\\" in s else "'") + s.replace("\\", "\\\\").replace("'", "''") + "'"
@@ -181,7 +185,20 @@ def alterations(r, tables, keyed):
         c, of = r.choice(columns)
         name, kind = quoted(c), r.random()
         doubt = r.choice(["", " not valid"])
-        if kind < 0.35:
+        if r.random() < 0.25:
+            to = r.choice(ALIKE.get(of, ["text"]) if r.random() < 0.6 else list(VALUES))
+            how = r.choice(["", "", " using %s::%s" % (name, to), " using %s::text::%s" % (name, to), " using %s" % VALUES[to](r), " using null"])
+            sort = " collate %s" % quoted(r.choice(COLLATIONS)) if to in ("text", "varchar(9)") and r.random() < 0.4 else ""
+            out.append("alter table %s %salter %s type %s%s%s" % (full, r.choice(["", "", "alter %s drop default, " % name]), name, to, sort, how))
+            columns[columns.index((c, of))] = (c, to)
+        elif r.random() < 0.1 and of in ("int", "text", "date", "timestamptz", "timestamp"):
+            # What a constant means depends on the session, and the column isn't one.
+            made = quoted("worked %d" % i)
+            ways = {"int": ["%s + 1", "nullif(%s, 7)"], "text": ["%s || '02/01/2026'", "upper(%s)"]}.get(of, ["coalesce(%s, '02/01/2026')", "greatest(%s, '03/02/1950')", "%s"])
+            out.append("alter table %s add column %s %s generated always as (%s) stored%s" % (full, made, of, r.choice(ways).replace("%s", name), r.choice(["", "", " not null"])))
+            out += r.choice([[], ["set timezone = '%s'" % r.choice(ZONES), "set datestyle = '%s'" % r.choice(ORDERS)]])
+            out.append("alter table %s alter %s set expression as (%s)" % (full, made, r.choice(ways).replace("%s", name)))
+        elif kind < 0.35:
             other, theirs = r.choice(tables)
             fit = [x for x, t in theirs if t == of]
             if fit and of != "json":
