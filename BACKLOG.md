@@ -582,12 +582,34 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3b Functions that give rows
 - status: doing
 - landed 2026-12-28: `unnest` (also of several arrays), `generate_series`, `generate_subscripts`, `string_to_table`, `json(b)_array_elements(_text)`, `json(b)_each(_text)` and `json(b)_object_keys`, in `FROM` with `WITH ORDINALITY` and `ROWS FROM`, and among the outputs. `VARIADIC` in calls. How it works: `docs/queries.md`. `scripts/sql-diff.sh SEED COUNT rows` asks random ones.
-- left: an array of 2.2 MB in a table takes 8.4 MB to take apart among the outputs and 12.6 MB in `FROM` (reading it alone: 4.2 MB), so it's copied on the way. No test yet that shows `53200` for one that's too long. `scripts/sql-diff.sh 1 80` differs in one statement, for which stock is to blame: in the whole run it misses a deadlock (`create index` against a waiting `delete`) that it does find when the script runs alone. So the saved answers are from seed 2. `json_each` among the outputs needs whole rows as values. The tools in `docs/compat.md` that wait for 3b weren't run again.
+- memory: a 2.1 MB array of a table's row takes 4.2 MB to take apart, in `FROM` and among the outputs. That's what reading it alone takes (it was 12.6 and 8.4 MB). For one that's too long there's `53200` before it's taken.
+- left: the tools in `docs/compat.md` that wait for 3b weren't run again. Column definitions and `json_each` among the outputs are S6-3g and S6-3h, joins that hand on long values S6-3i.
+- left: renew the saved answers with `scripts/sql-diff.sh 2 80 save` once Blood's `MemFs` is fixed. Each close goes through every handle that was ever opened, so with the newest scripts `answers don't depend on how little memory there is` runs out of time on seed 6 (a cube of 12 columns, sorted with 3,000 bytes of memory). Until then they're without the newest scripts, which `scripts/sql-diff.sh` does compare.
+- to know: the saved answers are from `scripts/sql-diff.sh 2 80 save`. Seed 1 differs in one statement: in the whole run, stock misses a deadlock (`create index` against a waiting `delete`) that it finds when the script runs alone. Its `deadlock_timeout` is 1 ms there, so that isn't why; the cause isn't known.
 - to know: a new one needs a line in `ROW_SOURCES`, and `regexp_matches` and `regexp_split_to_table` come with S4-3i.
 - deps: S6-1, S4-3g
 - do: `generate_series` for numbers and times, `unnest`, `generate_subscripts` and `regexp_matches` in `FROM`, with `WITH ORDINALITY`, and among the outputs. Apps fill the gaps in a report with the first, and insert many rows at once with `INSERT .. SELECT unnest($1), unnest($2)`.
 - do: `VARIADIC` in calls too, such as `concat(VARIADIC names)`.
 - done when: a series of a billion takes no more memory than one of ten, and random calls give the same rows as stock.
+
+### S6-3g JSON as rows of a table
+- status: todo
+- deps: S6-3b
+- do: `json(b)_to_recordset` and `json(b)_to_record` with column definitions (`AS x(a int, b text)`), which are only of use for them, then `json(b)_populate_record(set)`. Apps insert many rows at once this way: `INSERT .. SELECT * FROM jsonb_to_recordset($1) AS x(..)`. It needs the definitions in `sql.Ast` (`Parser.column_types` reads and drops them), in its dump and in the text of definitions, and JSON turned into any type, arrays too.
+- done when: random documents and column definitions give the same rows as stock, and hostile documents are fuzzed.
+
+### S6-3h Whole rows as values
+- status: todo
+- deps: S6-3b
+- do: a type for rows: `SELECT json_each(d)`, `(json_each(d)).key`, `SELECT t FROM t`, `row_to_json(t)`, `ROW(1, 2)`, comparing them (`(a, b) IN ..`), and how they're written as text and in binary.
+- done when: random queries with them give the same as stock.
+
+### S6-3i Long values that a join hands on
+- status: todo
+- deps: S6-1
+- found (2026-12-28): `SELECT id, cardinality(a) FROM t, unnest(a) x` copies the whole array for each of its elements: 20,000 texts of 100 bytes didn't end within 30 seconds. Every join does that with a long value of either side that's asked for after it. The memory is counted and others get their turn, but it's slow.
+- do: hand on long values without a copy, or work out before the join what only needs one side.
+- done when: the query above takes about as long as without `cardinality(a)`, with the same memory.
 
 ### S6-4 Indexes that aren't unique
 - status: done
@@ -633,10 +655,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ### S6-8e Functions that do something
-- status: todo
+- status: doing
 - deps: S4-3c
-- note: found by the ORMs. Diesel sends `select set_config('search_path', $1, false)` after every migration, so none of its migrations work without it.
-- do: functions that change something while a query runs: `set_config`, `pg_sleep` (it stops like a wait, and can be cancelled), the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once), and later `pg_notify` (S6-6b). They go the way of `nextval` (S6-8): a `Question` that `pkg/run/clerk.blood` answers.
+- note: `set_config` works, and `current_setting` of a name that's only known while the query runs. With them came what tools ask of a schema: sizes (`pkg/store/measure.blood` samples big trees), `has_.._privilege`, `pg_has_role`, `pg_index_has_property` and its like, `pg_backend_pid`, `txid_current`, `pg_postmaster_start_time` (`pkg/run/facts.blood`). `KIND=system scripts/sql-diff.sh` compares them all with stock. `COPY pg_class TO STDOUT` never ended; it works now.
+- do: what's left are functions that wait: `pg_sleep` (it can be cancelled) and the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once). Both need the type `void`. A session can hold such a lock with no transaction open, so waiting for one needs more than `Store.wait_for`, and deadlocks have to be found across both kinds. Then `pg_notify` (S6-6b).
 - done when: they do what stock's do, in the order the rows come, also when the statement fails or is undone.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
@@ -807,7 +829,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-18b Databases in memory
 - status: todo
 - deps: S4-1f
-- note: the user's idea (2026-12-27), see `plan.md`. `std.sys.MemFs` won't do: it copies the whole file on every write.
+- note: the user's idea (2026-12-27), see `plan.md`. `std.sys.MemFs` won't do as it is: each close goes through every handle that was ever opened.
 - do: a layer for `std.sys.Fs` that keeps files as blocks in memory and counts them in the budget. `:memory:` for the library, the shell and `marrow serve`; each `open` gets its own. The docs explain how a Blood program puts in storage of its own.
 - done when: the library's and server's tests also run on it, a full one gives `53100` or `53200` and goes on, and closing it gives all of its memory back.
 

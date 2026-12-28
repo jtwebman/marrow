@@ -15,6 +15,10 @@ pub fn checked_setting(k: settings.Known, given: str) -> str fails { expr.Error 
             if said != "utf8" && said != "unicode" { fail only(k.name, given, "UTF8") }
             "UTF8"
         }
+        "search_path" => {
+            if names_of(value).is_none() { fail expr.Error { code: "22023", message: "invalid value for parameter \"search_path\": \"$value\"", detail: "List syntax is invalid." } }
+            value
+        }
         "application_name" => plain(value)
         "extra_float_digits" => {
             // Above 0, all digits that matter are shown, as we always do.
@@ -63,29 +67,47 @@ priv fn date_order(value: str) -> types.DateOrder fails { expr.Error } {
     order
 }
 
-/// The names in a `search_path`, where quotes keep commas, blanks and capitals.
-fn names_of(list: str) -> Vec<str> {
+/// The names in a `search_path`, where quotes keep commas, blanks and capitals. Nothing if it isn't such a list.
+fn names_of(list: str) -> Option<Vec<str>> {
     let out: Vec<str> = []
-    let (word, quoted, was_quoted) = (std.bytes.Bytes.new(), false, false)
     let bytes = std.bytes.of_str(list)
-    let i: u64 = 0
-    while i < bytes.len() {
-        let b = bytes[i]
-        i += 1
-        if b == '"' {
-            if quoted && i < bytes.len() && bytes[i] == '"' {
-                word.push_byte('"')
+    let i = past_blanks(bytes, 0)
+    if i == bytes.len() { return .Some(out) }
+    loop {
+        let word = std.bytes.Bytes.new()
+        if i < bytes.len() && bytes[i] == '"' {
+            i += 1
+            loop {
+                if i == bytes.len() { return .None }
+                let b = bytes[i]
                 i += 1
-            } else { quoted = !quoted }
-            was_quoted = true
-        } else if quoted { word.push_byte(b) } else if b == ',' {
-            if was_quoted || !word.is_empty() { out.push(std.text.from_utf8_lossy(word.view_of())) }
-            word.clear()
-            was_quoted = false
-        } else if b != ' ' && b != '\t' && b != '\n' { word.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+                if b == '"' {
+                    if i == bytes.len() || bytes[i] != '"' { break }
+                    i += 1
+                }
+                word.push_byte(b)
+            }
+        } else {
+            while i < bytes.len() && bytes[i] != ',' && !is_blank(bytes[i]) {
+                word.push_byte(if bytes[i] >= 'A' && bytes[i] <= 'Z' { bytes[i] + 32 } else { bytes[i] })
+                i += 1
+            }
+            if word.is_empty() { return .None }
+        }
+        out.push(std.text.from_utf8_lossy(word.view_of()))
+        i = past_blanks(bytes, i)
+        if i == bytes.len() { return .Some(out) }
+        if bytes[i] != ',' { return .None }
+        i = past_blanks(bytes, i + 1)
     }
-    if was_quoted || !word.is_empty() { out.push(std.text.from_utf8_lossy(word.view_of())) }
-    out
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+priv fn past_blanks(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    i
 }
 
 /// How long things may take, in nanoseconds. 0 is for ever.
@@ -114,7 +136,7 @@ fn put_to_use(mut x: catalog.Session, all: settings.Settings) -> Usual {
         assert read is .Ok(_)
         if read is .Ok(z) { x.env.zone = z.clone() }
     }
-    x.path = names_of(all.get("search_path"))
+    x.path = names_of(all.get("search_path")) ?? []
     let modes = Modes { keeps_snapshot: all.get("default_transaction_isolation") == "repeatable read", read_only: all.get("default_transaction_read_only") == "on" }
     Usual { modes, limits: limits_of(all) }
 }
@@ -168,14 +190,21 @@ priv fn is_custom(name: str) -> bool {
 
 priv fn Client.is_outside(c: Client) -> bool { c.state is .Idle && !c.in_batch }
 
+/// What a setting is to become. A list for `search_path` is one text, with its names in quotes where they need them.
+enum NewSetting { Text(str), Default, Current }
+
 fn Client.change_setting(mut c: Client, ast: sql.Ast, given: str, to: sql.SetTo, local: bool) fails { expr.Error } {
-    let name: str = std.text.ascii_lower_str(given)
     if local && c.is_outside() { c.warn("25P01", "SET LOCAL can only be used in transaction blocks") }
+    let name: str = std.text.ascii_lower_str(given)
+    c.put_setting(given, match to { .Default => .Default, .Current => .Current, .Values(list) => .Text(whole_of(ast, name, list)?) }, local)?
+}
+
+fn Client.put_setting(mut c: Client, given: str, to: NewSetting, local: bool) fails { expr.Error } {
+    let name: str = std.text.ascii_lower_str(given)
     match name {
         "transaction_isolation" | "transaction_read_only" => {
             if to is .Default { fail refused("0A000", "parameter \"$name\" cannot be reset") }
-            let .Values(list) = to else { fail unsupported("this value of a setting", 0) }
-            let value = whole_of(ast, name, list)?
+            let .Text(value) = to else { fail unsupported("this value of a setting", 0) }
             let usual = settings.find("default_$name")
             let .Some(k) = usual else { fail unknown(name) }
             let kept = checked_setting(settings.Known { name: name.clone(), ..k }, value)?
@@ -185,8 +214,7 @@ fn Client.change_setting(mut c: Client, ast: sql.Ast, given: str, to: sql.SetTo,
             return
         }
         "role" | "session_authorization" => {
-            if to is .Values(list) {
-                let who = whole_of(ast, name, list)?
+            if to is .Text(who) {
                 if who != c.session.user && !(name == "role" && who == "none") { fail unsupported("other users", 0) }
             }
             return
@@ -202,10 +230,7 @@ fn Client.change_setting(mut c: Client, ast: sql.Ast, given: str, to: sql.SetTo,
     let value = match to {
         .Current => c.settings.get(shown)
         .Default => c.usual_of(shown, known)?
-        .Values(list) => {
-            let text = whole_of(ast, name, list)?
-            if known is .Some(k) { checked_setting(k, text)? } else { text }
-        }
+        .Text(text) => if known is .Some(k) { checked_setting(k, text)? } else { text.clone() }
     }
     if !c.keeps_time && known is .Some(k) && k.stand is .Timed && value != "0" { fail unsupported("\"${k.name}\" outside of the server", 0) }
     c.settings.set(shown, value, local)

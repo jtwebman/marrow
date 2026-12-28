@@ -26,4 +26,7 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 - `pg_get_constraintdef(oid, true)` and `pg_get_indexdef(oid, 0, true)` give the same text as without `true`. Postgres leaves out some parentheses there.
 - `conpfeqop`, `conppeqop` and `conffeqop`, the operators that a foreign key compares with, are null, because there's no `pg_operator`. Postgres keeps foreign keys with triggers, and we don't, so `pg_trigger` has none, but `relhastriggers` is true for both tables as in Postgres.
 - `ctid`, `xmin` and the other hidden columns aren't there.
+- The size functions (`pg_table_size`, `pg_total_relation_size` and the others) count our pages. That's exact for small tables. For big ones they look at up to a few hundred pages and work out the rest, so the answer can be some percent off. A primary key's index has no size of its own, because the table is stored in its order. System tables have none either.
+- There's one user, who may do everything, so `has_table_privilege` and its like answer true for them. For `public` they answer what Postgres's usual rights would be.
+- `has_function_privilege` takes a function's number, not yet its signature as text.
 - `pg_depend` has what belongs to tables, indexes, constraints, defaults and sequences, and not what an expression needs.
