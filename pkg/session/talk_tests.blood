@@ -7,9 +7,9 @@ impl desk.Bell for Rings { fn ring(b: Self, who: desk.Who) { b.rung.with { mut a
 
 priv struct Hands { reader: desk.Reader, flusher: desk.Flusher, writer: desk.Writer, sweeper: desk.Sweeper }
 
-priv fn small_house(mut hands: Option<Hands>) -> House needs { std.sys.Fs } fails { store.Error } {
+priv fn small_house(mut hands: Option<Hands>, reserve: store.Reserve = .Share) -> House needs { std.sys.Fs } fails { store.Error } {
     let pages: Option<store.PageWriter> = .None
-    let s = store.create_store("app.db", store.NewFile { page_size: 4096, database: 5 }, 64, 3)?.take(mut pages)
+    let s = store.create_store_with("app.db", store.NewFile { page_size: 4096, database: 5 }, store.Means { memory: .Frames { frames: 64 }, reserve }, 3)?.take(mut pages)
     s.set_temp_block(1024)
     let d = desk.Desk.new(1, 1 << 20)
     let .Some(w) = pages else { assert false; return House { store: move s, desk: move d, numbers: run.RowNumbers.new(), seed: 1 } }
@@ -235,5 +235,96 @@ test "sessions on one thread wait without holding up others, and nobody sleeps f
         let Rings { rung } = move b
         let _ = std.sync.Mutex.into_inner(move rung)
         assert is_open && how.is_ok()
+    }
+}
+
+// ---- a disk that's full now and then ----
+
+/// What a session was told of the rows it added.
+priv struct Told { sure: u64, unsure: u64, refused: u64 }
+
+/// Runs one statement to its end. Where it can't go on for want of room, there's room after a while.
+priv fn Guest.ask_patiently(mut g: Guest, h: House, b: Rings, mut hands: Hands, mut w: store.Worker, text: str) -> str needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } {
+    let (plans, out) = (run.Plans.new(4, 1), run.Batch.new())
+    g.say(mut plans, text)
+    for i in 0u64..40_000 {
+        if !g.talk.is_busy() { return g.code.clone() }
+        // The other one has nothing to do.
+        if b.rung.with({ mut all => std.mem.take(mut all) }).len() > 0 { g.is_asleep = false }
+        if !g.is_asleep { g.step(h, b, mut w, mut out) }
+        for which in 0u64..4 { let _ = help(h, b, mut hands, which) }
+        if i % 100 == 99 { let _ = h.desk.tick(h.store) }
+        if i == 2000 { faultdisk.Control.make_space() }
+    }
+    std.test.assert_eq("it never ends: $text", true, false)
+    ""
+}
+
+priv fn hard_times(h: House, b: Rings, mut hands: Hands, seed: u64) -> Told needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let w = store.Worker.new(h.store.page_size(), 4)
+    let all: Vec<Guest> = []
+    for i in 0u64..2 { if (try Guest.new(i)) is .Ok(g) { all.push(g) } }
+    let told = Told { sure: 0, unsure: 0, refused: 0 }
+    for text in ["create table t (a int primary key, b int, c text)", "insert into t values (0, 100, ''), (1, 100, '')"] {
+        assert all[0].ask_patiently(h, b, mut hands, mut w, text).is_empty()
+    }
+    for round in 0u64..12 {
+        faultdisk.Control.fill(r.below(60))
+        for _ in 0u64..25 {
+            let i = r.below(2)
+            let n = 1 + r.below(40)
+            let first = 10 + told.sure + told.unsure + told.refused
+            let visit: Vec<str> = ["begin"]
+            for k in 0..n { visit.push("insert into t values (${first + k}, 0, '${std.text.repeat("so many words ", 1 + r.below(60))}')") }
+            visit.push("update t set b = b - 7 where a = $i")
+            if r.below(3) == 0 {
+                visit.push("savepoint s")
+                visit.push("update t set b = b - 1000 where a = $i")
+                visit.push("rollback to s")
+            }
+            visit.push("update t set b = b + 7 where a = ${1 - i}")
+            visit.push("commit")
+            let code = ""
+            for text in visit {
+                code = all[i].ask_patiently(h, b, mut hands, mut w, text)
+                if code.len() > 0 { break }
+            }
+            if code == "" { told.sure += n } else if code == "08007" { told.unsure += n } else {
+                std.test.assert_eq("seed $seed: $code", code, "53100")
+                told.refused += n
+                // What's left of the block must not count, even if it's committed.
+                code = all[i].ask_patiently(h, b, mut hands, mut w, "commit")
+                std.test.assert_eq("seed $seed: ending gave $code", code.is_empty() || code == "53100", true)
+            }
+        }
+        faultdisk.Control.make_space()
+        // Whatever wasn't sure is on the disk once anything is.
+        std.test.assert_eq("seed $seed, round $round", all[0].ask_patiently(h, b, mut hands, mut w, "update t set b = b where a = 0"), "")
+        std.test.assert_eq("seed $seed, round $round", all[1].ask_patiently(h, b, mut hands, mut w, "select sum(b), count(*) from t"), "")
+        let row = all[1].rows[0].clone()
+        let (sum, count) = (if row[0] is .Int8(x) { x } else { -1 }, if row[1] is .Int8(x) { x } else { -1 })
+        std.test.assert_eq("seed $seed, round $round: $sum in $count rows, ${told.sure} sure, ${told.unsure} not", (sum, count), (200i64, (2 + told.sure + told.unsure).to_i64()))
+    }
+    told
+}
+
+test "whatever a full disk stops is undone as a whole, and what isn't known yet comes true" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let found: Option<Hands> = .None
+        let h = small_house(mut found, [store.Reserve.Nothing, .Share, .Bytes { bytes: 0 }][seed % 3])?
+        let b = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
+        let writer: Option<desk.Writer> = .None
+        let told = Told { sure: 0, unsure: 0, refused: 0 }
+        if std.mem.take(mut found) is .Some(x) {
+            let hands = x
+            told = hard_times(h, b, mut hands, seed)
+            let Hands { writer: w, reader: _, flusher: _, sweeper: _ } = hands
+            writer = .Some(w)
+        }
+        h.close(writer)
+        let Rings { rung } = move b
+        let _ = std.sync.Mutex.into_inner(move rung)
+        std.test.assert_eq("seed $seed: ${told.sure} sure, ${told.unsure} not, ${told.refused} refused", told.sure > 0 && told.refused > 0, true)
     }
 }

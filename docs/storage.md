@@ -254,7 +254,7 @@ Three things, and each has a least that one change needs, whatever the size of t
 | | At least | Grows with the database to |
 |---|---|---|
 | Slots | what R32 counts for one change, and 8 more | a quarter more than there are, up to 32 MB |
-| Log | 5 regions (640 KB) | a quarter more than is in use, up to 32 MB |
+| Log | 5 regions (640 KB) | a quarter of what's in use beyond that, up to 32 MB |
 | History for deletes | 2 blocks (128 KB) | an eighth of the database, up to 2 MB |
 
 - **Why the least is enough at any size:** a page, a region and a block are all counted in pages of this database, and so is the biggest change. It dirties three pages, logs one record of a page and a half at most, and saves one old version, which fits in a block several times. None of that depends on how many rows there are. So R32 to R34 hold for a new database as they do for a big one, and what grows is only how much can be done before the next checkpoint, and how much one transaction can delete on a full disk.
@@ -266,8 +266,10 @@ Three things, and each has a least that one change needs, whatever the size of t
 | `Reserve` | For | What it does |
 |---|---|---|
 | `Share` | files on a disk, the default | as in the table above |
-| `Bytes` | someone who wants more or less | about this much beyond the least: half of it for deletes' history, a quarter for the log, a quarter for slots. Files don't grow ahead by more than that |
+| `Bytes` | someone who wants more or less | roughly this much beyond the least: half of it for deletes' history, a quarter for the log, a quarter for slots, and an eighth for blocks of history ahead of need. Files don't grow ahead by more than that |
 | `Nothing` | databases in memory, and in a browser, where zeros would use up the site's quota | see below |
+
+The library's option is `reserve_mb` and the server's `--reserve`: without it `Share`, with 0 `Nothing`, and any other number is that many MB of `Bytes`.
 
 It isn't kept in the file. The next opening may say something else, and then sets aside what's missing.
 

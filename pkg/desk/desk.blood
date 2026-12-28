@@ -69,6 +69,11 @@ pub struct Desk {
     priv closing: std.sync.Atomic<u64>
     /// What went wrong while no session waited for it.
     priv troubles: std.sync.Mutex<Vec<Trouble>>
+    /// Transactions whose sessions couldn't roll them back for lack of room, and how many aren't undone yet.
+    priv left: std.sync.Mutex<Vec<store.Txn>>
+    priv left_count: std.sync.Atomic<u64>
+    /// Someone has run into a full disk.
+    priv met_full: std.sync.Atomic<u64>
 }
 
 /// For sessions in `places` places. Those are numbered from 0.
@@ -83,17 +88,19 @@ pub fn Desk.new(places: u64, most_log: u64) -> Desk requires places > 0 {
         jobs: Tray.new<Job>(), flushes: Tray.new<Ticket>(), room: Tray.new<Wanted>(), budget: Tray.new<Ticket>()
         next_checkpoint: std.sync.Atomic.new<u64>(std.u64.MAX), most_log, kept_by: std.sync.Atomic.new<u64>(0)
         closing: std.sync.Atomic.new<u64>(0), troubles: std.sync.Mutex.new<Vec<Trouble>>([])
+        left: std.sync.Mutex.new<Vec<store.Txn>>([]), left_count: std.sync.Atomic.new<u64>(0), met_full: std.sync.Atomic.new<u64>(0)
     }
 }
 
 /// Call it once every helper has ended.
 pub fn Desk.free(move d: Desk) {
-    let Desk { asked, numbers: _, rows, pages, spills, jobs, flushes, room, budget, next_checkpoint: _, most_log: _, kept_by: _, closing: _, troubles } = move d
+    let Desk { asked, numbers: _, rows, pages, spills, jobs, flushes, room, budget, next_checkpoint: _, most_log: _, kept_by: _, closing: _, troubles, left, left_count: _, met_full: _ } = move d
     std.Vec.drain_with(move asked) { move m => let _ = std.sync.Mutex.into_inner(move m) }
     let _ = std.sync.Mutex.into_inner(move rows)
     let _ = std.sync.Mutex.into_inner(move pages)
     let _ = std.sync.Mutex.into_inner(move spills)
     let _ = std.sync.Mutex.into_inner(move troubles)
+    let _ = std.sync.Mutex.into_inner(move left)
     jobs.free()
     flushes.free()
     room.free()
@@ -117,11 +124,29 @@ fn Desk.close_all(d: Desk) {
 
 pub fn Desk.take_troubles(d: Desk) -> Vec<Trouble> { d.troubles.with { mut t => std.mem.take(mut t) } }
 
+/// Whether anyone has run into a full disk since this was asked last.
+pub fn Desk.take_full(d: Desk) -> bool { d.met_full.swap(0, .AcqRel) != 0 }
+
+/// Takes over a transaction that its session can't roll back now, and leaves it a new one. The sweeper undoes it once it
+/// can. Until then others wait for its rows.
+pub fn Desk.hand_over(d: Desk, s: store.Store, mut t: store.Txn) {
+    if s.wal.is_stopped() || t.id == 0 && !t.holds_any() { return }
+    s.stop_waiting(mut t)
+    let _ = d.left_count.fetch_add(1, .AcqRel)
+    let mine = std.mem.replace(mut t, store.Txn.new())
+    d.left.with { mut all => all.push(mine) }
+    d.budget.nudge()
+}
+
 /// Call this about once a second. Rollbacks and cleaning also write to the log, but nobody waits for that to be safe, so
 /// while nothing commits, history and memory they're done with would stay. A flush at once would hold up the next commit.
 /// Returns whether there was anything.
 pub fn Desk.tick(d: Desk, s: store.Store) -> bool {
     let trims = d.tidy(s)
+    if d.left_count.load(.Acquire) > 0 && !s.wal.is_stopped() {
+        d.budget.nudge()
+        trims = true
+    }
     if s.wal.is_stopped() || s.wal.log.flushed() >= s.log_end() { return trims }
     d.flushes.nudge()
     true
