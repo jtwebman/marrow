@@ -1,0 +1,218 @@
+/// The statements that a session has prepared, with PREPARE or in the protocol: they share their names.
+namespace run
+
+/// What a statement is about.
+@derive(Copy, Eq)
+pub enum Kind {
+    Reads
+    /// It reads, and may hold rows with FOR UPDATE or the like.
+    Locks
+    /// It changes rows.
+    Changes
+    /// It changes tables or anything else that lasts.
+    Defines
+    /// Ends a transaction or goes back in it, so it runs in one that failed too.
+    Leaves
+    /// It runs a prepared one, and which that is by then isn't known before.
+    Runs
+    /// Only about the transaction or the session itself.
+    Minds
+}
+
+pub fn kind_of(ast: sql.Ast, stmt: sql.Id<sql.Stmt>) -> Kind {
+    match ast.stmt(stmt) {
+        .Select { .. } => if !ast.targets_in_with(stmt).is_empty() { .Changes } else if ast.first_lock().is_some() { .Locks } else { .Reads }
+        .Insert { .. } | .Update(_) | .Delete(_) | .Copy(_) => .Changes
+        .Commit { .. } | .Rollback { .. } | .RollbackTo { .. } => .Leaves
+        .Begin { .. } | .Savepoint { .. } | .Release { .. } | .SetTransaction { .. } | .Prepare { .. } | .Deallocate { .. } | .Discard { .. } | .Set { .. } | .Reset { .. } | .Show { .. } | .Vacuum { .. } | .Analyze { .. } | .LockTable { .. } => .Minds
+        .Execute { .. } => .Runs
+        _ => .Defines
+    }
+}
+
+pub struct Prepared {
+    /// What the client sent for it. With PREPARE, the statement itself starts only at `from`.
+    written: str
+    from: u64
+    /// The types that the client gave for its parameters.
+    pub known: Vec<Option<types.Type>>
+    pub said: Promise
+    /// Nothing for a text without a statement.
+    pub kind: Option<Kind>
+    made: i64
+    by_sql: bool
+    /// How often it was asked for its rows.
+    ran: i64
+}
+
+/// One that the client sent as it is.
+pub fn Prepared.new(text: str, known: [Option<types.Type>], move said: Promise, kind: Option<Kind>, now: i64) -> Prepared {
+    Prepared { written: text.clone(), from: 0, known: known.to_vec(), said, kind, made: now, by_sql: false, ran: 0 }
+}
+
+pub fn Prepared.text(p: Prepared) -> str { p.written[p.from..].clone() }
+
+pub fn Prepared.cost(p: Prepared) -> u64 {
+    let bytes = 200 + p.written.len() + p.known.len() * 2 + p.said.params.len()
+    for x in p.said.outputs { bytes += 56 + x.name.len() }
+    bytes
+}
+
+pub fn no_statement(name: str) -> expr.Error { refused("26000", if name.is_empty() { "unnamed prepared statement does not exist" } else { "prepared statement \"$name\" does not exist" }) }
+
+pub struct Statements {
+    /// By name, "" for the one without. No map before there are any: an empty one is big.
+    priv shelf: Vec<std.BTreeMap<str, Prepared>>
+    /// The memory they take.
+    held: u64
+}
+
+fn Statements.nothing() -> Statements { Statements { shelf: [], held: 0 } }
+
+pub fn Statements.find(x: Statements, name: str) -> Option<Prepared> { if x.shelf.is_empty() { .None } else { x.shelf[0].get_cloned(name) } }
+
+/// The same for one that's going to run.
+pub fn Statements.to_run(mut x: Statements, name: str) -> Option<Prepared> {
+    if x.shelf.is_empty() { return .None }
+    let .Some(p) = x.shelf[0].remove(name) else { return .None }
+    p.ran += 1
+    x.shelf[0].insert(name.clone(), p.clone())
+    .Some(p)
+}
+
+pub fn Statements.add(mut x: Statements, s: store.Store, name: str, move p: Prepared) fails { expr.Error } {
+    if !x.shelf.is_empty() && x.shelf[0].contains(name) { fail refused("42P05", "prepared statement \"$name\" already exists") }
+    let cost = p.cost() + name.len()
+    if !s.take_memory(cost, s.need_for(cost)) { fail expr.Error { hint: "Close prepared statements that aren't needed any more.", ..expr.out_of_memory() } }
+    x.held += cost
+    if x.shelf.is_empty() { x.shelf.push(std.BTreeMap.new<str, Prepared>()) }
+    x.shelf[0].insert(name.clone(), p)
+}
+
+/// False if there's none of that name.
+pub fn Statements.drop(mut x: Statements, s: store.Store, name: str) -> bool {
+    if x.shelf.is_empty() { return false }
+    let .Some(old) = x.shelf[0].remove(name) else { return false }
+    let cost = old.cost() + name.len()
+    x.held -= cost
+    s.give_memory(cost)
+    true
+}
+
+/// All but the one without a name.
+fn Statements.drop_named(mut x: Statements, s: store.Store) {
+    let kept = x.find("")
+    x.shelf.clear()
+    let left: u64 = if kept is .Some(p) { p.cost() } else { 0 }
+    s.give_memory(x.held - left)
+    x.held = left
+    let .Some(p) = kept else { return }
+    x.shelf.push(std.BTreeMap.new<str, Prepared>())
+    x.shelf[0].insert("", p)
+}
+
+pub fn Statements.clear(mut x: Statements, s: store.Store) {
+    x.shelf.clear()
+    s.give_memory(std.mem.replace(mut x.held, 0))
+}
+
+// ---- PREPARE and EXECUTE ----
+
+/// The PREPARE that runs: its name, and the types that it gives.
+struct Naming { name: str, types: sql.List<sql.TypeName> }
+
+/// The EXECUTE that runs, and what it runs with once that's worked out.
+struct Calling { of: Prepared, args: sql.List<sql.Expr>, values: Option<Vec<types.Value>>, outputs: Option<Vec<Output>> }
+
+fn types_given(ast: sql.Ast, all: sql.List<sql.TypeName>, env: types.Env) -> Vec<Option<types.Type>> fails { expr.Error } {
+    let out: Vec<Option<types.Type>> = []
+    for i in 0..all.len {
+        let id = ast.item(all, i)
+        let is_unknown = ast.type_name(id).base is .Named(names) && names.len == 1 && ast.name(names, 0) == "unknown"
+        out.push(if is_unknown { .None } else { .Some(expr.type_named(ast, id, env)?.of) })
+    }
+    out
+}
+
+/// Works out what EXECUTE gives, like a query with one row.
+fn plan_args(ast: sql.Ast, args: sql.List<sql.Expr>, of: [types.Type], env: types.Env) -> Plan fails { expr.Error } {
+    let set = Setting.new(Sources {}, expr.Params.none(), env, [])?
+    let b = set.binder(ast, expr.Scope {})
+    let targets = expr.Targets.new()
+    for i in 0..args.len { targets.add("", b.given(ast.item(args, i), i.to_u64() + 1, of[i.to_u64()])?) }
+    let t = (move b).finish()?
+    .Query(compile_query(expr.Checked.new(targets), mut t, set)?)
+}
+
+fn Client.begin_preparing(mut c: Client, ast: sql.Ast, name: sql.Text, all: sql.List<sql.TypeName>, stmt: sql.Id<sql.Stmt>) {
+    if ast.text(name).is_empty() { return c.refuse(refused("42P14", "invalid statement name: must not be empty")) }
+    c.naming = .Some(Naming { name: ast.text(name).to_owned(), types: all })
+    c.promise = .None
+    c.params.clear()
+    c.describes = true
+    c.peeks = false
+    c.stmt = stmt
+    c.doing = .Look
+}
+
+/// After `.Prepares`: `written` is the PREPARE, and what it prepares starts at `from`.
+pub fn Client.prepare(mut c: Client, s: store.Store, written: str, from: u64) {
+    let .Some(x) = std.mem.take(mut c.naming) else { return }
+    let known: Vec<Option<types.Type>> = std.mem.take(mut c.known) ?? []
+    let p = Prepared { written: written.clone(), from, known, said: c.promised(), kind: c.prepares, made: c.time, by_sql: true, ran: 0 }
+    c.describes = false
+    c.planned = .None
+    let done: Result<(), expr.Error> = try c.prepared.add(s, x.name, p)
+    if done is .Err(e) { return c.refuse(e.clone()) }
+    c.finish_with("PREPARE")
+}
+
+fn Client.begin_calling(mut c: Client, ast: sql.Ast, name: sql.Text, args: sql.List<sql.Expr>) {
+    let shown: str = ast.text(name).to_owned()
+    if c.describes {
+        if c.prepared.find(shown) is .Some(p) { c.outline = .Some(Promise { params: [], ..p.said }) }
+        let _ = c.say("")
+        return
+    }
+    let .Some(p) = c.prepared.to_run(shown) else { return c.refuse(no_statement(shown)) }
+    let want = p.said.params.len()
+    if args.len.to_u64() != want {
+        return c.refuse(expr.Error { detail: "Expected $want parameters but got ${args.len}.", ..refused("42601", "wrong number of parameters for prepared statement \"$shown\"") })
+    }
+    let outputs: Option<Vec<Output>> = if std.mem.take(mut c.promise) is .Some(said) { .Some(said.outputs) } else { .None }
+    c.calling = .Some(Calling { of: p, args, values: if want == 0 { .Some([]) } else { .None }, outputs })
+    c.known = .None
+    c.params.clear()
+    c.doing = if want == 0 { .Call } else { .Look }
+}
+
+/// The one row of what an EXECUTE gives is there.
+fn Client.take_args(mut c: Client, s: store.Store, mut out: Batch) {
+    let row: Vec<types.Value> = std.mem.take(mut out.values)
+    out.clear(s)
+    c.planned = .None
+    c.close_work(s)
+    let bytes: u64 = 0
+    for v in row { bytes += 32 + v.weight() }
+    if !pay(s, mut c.paid_args, bytes) { return c.refuse(expr.out_of_memory()) }
+    if std.mem.take(mut c.calling) is .Some(x) { c.calling = .Some(Calling { values: .Some(row), ..x }) }
+    c.doing = .Call
+}
+
+/// After `.Executes`: goes on with that statement as `ast` says it, which must be given from then on. `planned` is its plan
+/// from another time, if there's one.
+pub fn Client.execute(mut c: Client, ast: sql.Ast, move planned: Option<Planned>) {
+    let .Some(x) = std.mem.take(mut c.calling) else { return }
+    if ast.statements.len() != 1 { return c.refuse(no_other()) }
+    let stmt = ast.statements[0].stmt
+    if !(ast.stmt(stmt) is .Select { .. } | .Insert { .. } | .Update(_) | .Delete(_)) { return c.refuse(no_other()) }
+    if x.outputs is .Some(all) && !is_alike(all, x.of.said.outputs) { return c.refuse(refused("0A000", "cached plan must not change result type")) }
+    c.stmt = stmt
+    c.known = .Some(x.of.known)
+    c.params = x.values ?? []
+    c.promise = .Some(x.of.said)
+    c.reuse(planned)
+    c.doing = .Look
+}
+
+priv fn no_other() -> expr.Error { unsupported("EXECUTE of a statement that isn't SELECT, INSERT, UPDATE, DELETE or VALUES", 0) }
