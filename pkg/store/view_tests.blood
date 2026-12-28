@@ -37,35 +37,48 @@ test "a snapshot holds until it's let go or its time is up, and the oldest one c
 }
 
 test "of those that wait in a circle, exactly the last one is told" (seed: u64) {
-    let r = std.rand.seeded(seed)
-    let (w, none) = (Waits.new(), Advisory.new())
-    defer w.free()
-    defer none.free()
-    let on: Map<u64, u64> = Map.new<u64, u64>()
-    for _ in 0..500 {
-        let who = 1 + r.below(12)
-        if on.contains(who) {
-            if r.below(2) == 0 {
-                w.remove(who)
-                let _ = on.remove(who)
+    provide { std.sys.MemFs } {
+        let _ = first_tree(4096)?
+        let OpenStore { store: s, writer: _ } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let r = std.rand.seeded(seed)
+        let on: Map<u64, u64> = Map.new<u64, u64>()
+        for _ in 0..500 {
+            let who = 1 + r.below(12)
+            if on.contains(who) {
+                if r.below(2) == 0 {
+                    s.waits.remove(who)
+                    let _ = on.remove(who)
+                } else {
+                    s.waits.look_again(who)
+                    for other in 1u64..=12 { if on.lookup(other) == .Some(who) { let _ = on.remove(other) } }
+                }
             } else {
-                w.look_again(who)
-                for other in 1u64..=12 { if on.lookup(other) == .Some(who) { let _ = on.remove(other) } }
+                let holder = 1 + (who + r.below(11)) % 12
+                let next = holder
+                while next != who && on.lookup(next) is .Some(after) { next = after }
+                assert (s.add_wait(who, holder, .End, 0) is .Waits { .. }) == (next != who)
+                if next != who { on.insert(who, holder) }
             }
-        } else {
-            let holder = 1 + (who + r.below(11)) % 12
-            let next = holder
-            while next != who && on.lookup(next) is .Some(after) { next = after }
-            assert (w.add(none, who, holder, .None, 0) is .Waits { .. }) == (next != who)
-            if next != who { on.insert(who, holder) }
+            for who_else in 1u64..=12 { assert s.waits.look(who_else) == on.lookup(who_else) }
         }
-        for who_else in 1u64..=12 { assert w.look(who_else) == on.lookup(who_else) }
     }
 }
 
 // ---- a story with readers ----
 
 /// A snapshot, and what it has to show.
+/// What a transaction had changed when it began a step, for a view that shows no more of it than that.
+priv struct StepBegun { priv txn: u64, priv step: u32, priv done: u64, priv rows: Map<u64, Option<Cell>> }
+
+/// Goes on to another step.
+priv fn begin_step(story: Story, mut x: Txn, slot: u64) -> Option<StepBegun> {
+    if x.id == 0 || !x.next_step() { return .None }
+    let rows: Map<u64, Option<Cell>> = Map.new<u64, Option<Cell>>()
+    for b in story.slots[slot].done { rows.insert(b.key, story.rows.get_cloned(b.key)) }
+    .Some(StepBegun { txn: x.id, step: x.step, done: story.slots[slot].done.len(), rows })
+}
+
 priv struct Watcher { priv snap: Snapshot, priv rows: Map<u64, Cell>, priv commits: u64 }
 
 /// Every row as `v` sees it, one by one and by scanning, against `rows`. Big values too.
@@ -117,6 +130,8 @@ test "a snapshot shows its moment for as long as it's held, whatever is changed,
         let ends: Vec<u64> = []
         let all: Vec<Watcher> = []
         let changed: Map<u64, u64> = Map.new<u64, u64>()
+        let begun: Vec<Option<StepBegun>> = []
+        for _ in 0..SLOTS { begun.push(.None) }
         for step in 0u64..400 {
             let e = story.next()
             if l.live(s, mut pw, e, story.commits)? is .Some(end) {
@@ -124,6 +139,9 @@ test "a snapshot shows its moment for as long as it's held, whatever is changed,
                 states.push(story.committed())
                 for k in story.just_changed { changed.insert(k, story.commits) }
             }
+            for slot in 0..SLOTS { if begun[slot] is .Some(b) && (b.txn != l.txns[slot].id || b.done > story.slots[slot].done.len()) { begun[slot] = .None } }
+            let next = r.below(SLOTS)
+            if r.below(4) == 0 { begun[next] = begin_step(story, mut l.txns[next], next) }
             if r.below(8) == 0 && all.len() < 6 {
                 let snap = s.snapshot(std.u64.MAX)
                 let commits: u64 = 0
@@ -139,17 +157,22 @@ test "a snapshot shows its moment for as long as it's held, whatever is changed,
                 let mine = all[i].rows.clone()
                 for key in story.held.keys_view() { if story.held.lookup(key) == .Some(slot) { if story.rows.get_cloned(key) is .Some(c) { mine.insert(key, c) } else { let _ = mine.remove(key) } } }
                 assert sees_all(s, mut pw, mut w, View { at: all[i].snap, txn: l.txns[slot].id }, t, mine, .Up)?
+                for b in begun {
+                    let .Some(x) = b else { continue }
+                    let then = all[i].rows.clone()
+                    for key in x.rows.keys_view() { if x.rows.get_cloned(key) is .Some(.Some(c)) { then.insert(key, c) } else { let _ = then.remove(key) } }
+                    assert sees_all(s, mut pw, mut w, View { at: all[i].snap, txn: x.txn, step: x.step }, t, then, .Up)?
+                }
             }
             let slot = r.below(SLOTS)
             let key = r.below(STORY_KEYS)
             assert knows_holder(s, mut pw, mut w, mut l, story, t, r.below(SLOTS), key, all[i].snap, (changed.lookup(key) ?? 0) > all[i].commits)?
             if !story.slots[slot].stuck && !story.held.contains(key) {
                 let late = (changed.lookup(key) ?? 0) > all[i].commits
-                let how = do_write_seen(s, mut pw, mut w, mut l.txns[slot], t, key, .Lock, all[i].snap)?
-                if late { assert how is .Changed } else {
-                    assert how == (if story.rows.contains(key) { .Done } else { .Missing })
-                    if how is .Done { story.put(slot, key, story.rows.get_cloned(key)) }
-                }
+                let before = l.txns[slot].count_held()
+                let how = do_hold_row(s, mut pw, mut w, mut l.txns[slot], t, key, .Update, .Some(all[i].snap))?
+                assert how == (if late { .Changed } else if story.rows.contains(key) { .Done } else { .Missing })
+                s.let_go_rows(mut l.txns[slot], before)
             }
             if i > 0 && r.below(4) == 0 {
                 s.let_go(all[i].snap)
@@ -355,7 +378,7 @@ test "going back to a savepoint lets those go who waited for a row it gives back
         let _ = s.wait_for(mut a, b.id)?
         assert !s.may_go(a)
         assert do_write(s, mut pw, mut w, mut b, t, 2, .Insert { body: number_body(2) })? is .Done
-        assert (try s.write(mut w, mut b, t, story_key(1), .Lock, .None)) is .Err(.Wait { .. })
+        assert (try s.hold_row(mut w, mut b, t, story_key(1), .Update, .None)) is .Err(.Wait { .. })
         assert (try s.wait_for(mut b, a.id)) is .Err(.Deadlock)
         s.roll_back(mut w, mut b)?
         assert s.may_go(a)
@@ -447,7 +470,7 @@ test "a snapshot held for long doesn't keep a list of all that's committed after
         let left = s.txns.all()
         assert left.len() == 1 && left[0].0 == first
         assert do_read_seen(s, mut pw, mut w, View { at: held, txn: 0 }, t, 9999)? == .None && do_read_seen(s, mut pw, mut w, View { at: held, txn: 0 }, t, 3)? == .None
-        assert do_write_seen(s, mut pw, mut w, mut x, t, 3, .Lock, held)? is .Changed && do_write_seen(s, mut pw, mut w, mut x, t, 9999, .Lock, held)? is .Changed
+        assert do_hold_row(s, mut pw, mut w, mut x, t, 3, .Update, .Some(held))? is .Changed && do_hold_row(s, mut pw, mut w, mut x, t, 9999, .Update, .Some(held))? is .Changed
         let now = s.snapshot(std.u64.MAX)
         assert do_read_seen(s, mut pw, mut w, View { at: now, txn: 0 }, t, 9999)? == .Some(1) && do_read_seen(s, mut pw, mut w, View { at: now, txn: 0 }, t, 3)? == .Some(983)
         s.roll_back(mut w, mut x)?
@@ -467,9 +490,13 @@ test "nobody can build on a commit before it's safe" {
         assert do_write(s, mut pw, mut w, mut x, t, 1, .Delete)? is .Done
         let _ = s.commit(mut w, mut x)?
         let body = number_body(2)
-        for (key, what) in [(1u64, Write.Insert { body }), (2, .Insert { body }), (2, .Update { body }), (3, .Lock), (3, .Delete), (1, .Delete)] {
+        for (key, what) in [(1u64, Write.Insert { body }), (2, .Insert { body }), (2, .Update { body }), (3, .Delete), (1, .Delete)] {
             assert (try s.write(mut w, mut y, t, story_key(key), what, .None)) is .Err(.Unflushed)
         }
+        for how in [Strength.Share, .NoKeyUpdate, .Update] { assert (try s.hold_row(mut w, mut y, t, story_key(3), how, .None)) is .Err(.Unflushed) }
+        let (now, k) = (s.snapshot(std.u64.MAX), Keeping.new())
+        assert (try s.hold_key(mut w, mut y, t, story_key(3), now, mut k)) is .Err(.Unflushed)
+        s.let_go(now)
         s.flush()?
         assert s.write(mut w, mut y, t, story_key(1), .Insert { body }, .None)? is .Done && s.write(mut w, mut y, t, story_key(2), .Insert { body }, .None)? is .Exists
         s.roll_back(mut w, mut y)?
@@ -526,9 +553,10 @@ test "a write with a snapshot that was cut off can't miss a change that's been f
         assert s.snapshots.cut_off(5) == 1
         s.clean(mut w, mut c)?
         assert s.txns.count() == 1
-        for what in [Write.Update { body: number_body(3) }, .Delete, .Lock] {
+        for what in [Write.Update { body: number_body(3) }, .Delete] {
             assert (try s.write(mut w, mut y, t, story_key(1), what, .Some(old))) is .Err(.TimedOut)
         }
+        for key in 1u64..=5 { assert (try s.hold_row(mut w, mut y, t, story_key(key), .Update, .Some(old))) is .Err(.TimedOut) }
         s.roll_back(mut w, mut y)?
     }
 }

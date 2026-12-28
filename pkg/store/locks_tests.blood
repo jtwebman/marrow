@@ -1,0 +1,195 @@
+namespace store
+
+priv const EVERY_HOLD: [Hold; 8] = [.AccessShare, .RowShare, .Together, .ShareUpdateExclusive, .Share, .ShareRowExclusive, .Exclusive, .Alone]
+
+/// The table of conflicts in Postgres's documentation, line by line.
+priv fn keeps_out(a: Hold, b: Hold) -> bool {
+    match a {
+        .AccessShare => b is .Alone
+        .RowShare => b is .Exclusive | .Alone
+        .Together => b is .Share | .ShareRowExclusive | .Exclusive | .Alone
+        .ShareUpdateExclusive => b is .ShareUpdateExclusive | .Share | .ShareRowExclusive | .Exclusive | .Alone
+        .Share => b is .Together | .ShareUpdateExclusive | .ShareRowExclusive | .Exclusive | .Alone
+        .ShareRowExclusive => !(b is .AccessShare | .RowShare)
+        .Exclusive => !(b is .AccessShare)
+        .Alone => true
+    }
+}
+
+@derive(Copy)
+priv struct TableHold { txn: u64, how: Hold }
+
+test "a table is held in every mode just as Postgres's table of conflicts has it, and later ones line up" (seed: u64) {
+    let (l, r) = (Locks.new(), std.rand.seeded(seed ^ 77))
+    defer l.free()
+    let id: u32 = 9
+    let held: Vec<TableHold> = []
+    // Who waits first for a strong mode, and for which.
+    let first: Option<TableHold> = .None
+    let (end, waits, raised, lined, given_back): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    for _ in 0u64..3000 {
+        let txn = 1 + r.below(5)
+        if r.below(4) == 0 {
+            if first is .Some(x) && x.txn == txn {
+                l.stop_wanting(id, txn)
+                first = .None
+            }
+            if held.any({ h => h.txn == txn }) {
+                end += 1
+                l.let_go([id], txn, end)
+            }
+            held = held.filter { h => h.txn != txn }
+            continue
+        }
+        let how = EVERY_HOLD[r.below(8)]
+        let was = l.modes_of(id, txn)
+        let mine = held.filter { h => h.txn == txn }
+        let in_the_way = held.filter { h => h.txn != txn && keeps_out(how, h.how) }
+        let has_it = !(EVERY_HOLD[..].any { x => keeps_out(how, x) && !(mine.any { m => keeps_out(m.how, x) }) })
+        let is_behind = mine.is_empty() && first is .Some(x) && x.txn != txn && keeps_out(how, x.how)
+        match l.take(id, txn, how, true, std.u64.MAX) {
+            .HadIt => assert has_it
+            .Held { by } => {
+                assert !has_it
+                waits += 1
+                if in_the_way.is_empty() {
+                    lined += 1
+                    assert is_behind && first is .Some(x) && x.txn == by
+                } else {
+                    assert in_the_way.any { h => h.txn == by }
+                    if how.has_line() && first is .None { first = .Some(TableHold { txn, how }) }
+                }
+            }
+            got => {
+                assert !has_it && in_the_way.is_empty() && !is_behind && got == (if mine.is_empty() { Took.Took } else { .Raised })
+                if !mine.is_empty() { raised += 1 }
+                if first is .Some(x) && x.txn == txn && !(EVERY_HOLD[..].any { y => keeps_out(x.how, y) && !keeps_out(how, y) && !(mine.any { m => keeps_out(m.how, y) }) }) { first = .None }
+                if r.below(4) == 0 {
+                    l.give_back(id, txn, was)
+                    given_back += 1
+                } else { held.push(TableHold { txn, how }) }
+            }
+        }
+    }
+    assert waits > 300 && raised > 30 && lined > 30 && given_back > 30
+    for txn in 1u64..=5 {
+        l.stop_wanting(id, txn)
+        l.let_go([id], txn, 0)
+    }
+    l.tidy(std.u64.MAX)
+    assert l.len() == 0 && l.places() == 0
+}
+
+test "a mode isn't given before the commit that it had to wait for is safe" {
+    for (was, wants, waits) in [
+        (Hold.Together, Hold.Together, false), (.Together, .RowShare, false), (.Together, .Share, true), (.Together, .Alone, true), (.Share, .Together, true), (.ShareRowExclusive, .AccessShare, true), (.Exclusive, .RowShare, true), (.Alone, .AccessShare, true)
+    ] {
+        let l = Locks.new()
+        assert l.take(1, 7, was, true, 100) is .Took
+        l.let_go([1], 7, 150)
+        std.test.assert_eq("$wants after $was", l.take(1, 8, wants, true, 100) is .Unflushed, waits)
+        assert l.take(1, 8, wants, true, 150) is .Took | .HadIt
+        l.free()
+    }
+}
+
+// ---- tables that several transactions ask for, against a model of who holds what ----
+
+priv const ASKERS: u64 = 5
+priv const TABLES: u64 = 3
+
+priv struct Asker { x: Txn, w: Worker, has: Vec<(u32, Hold)>, waits: Option<(u32, Hold)> }
+
+priv struct Queue { all: Vec<Asker>, waited: u64, deadlocks: u64, jumped: u64 }
+
+/// Who keeps `me` from what it waits for, the line left out.
+priv fn Queue.in_the_way(q: Queue, me: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some((id, how)) = q.all[me].waits else { return out }
+    for i in 0..ASKERS { if i != me && q.all[i].has.any({ x => x.0 == id && keeps_out(how, x.1) }) { out.push(i) } }
+    out
+}
+
+/// Whether `me` waits for itself, whatever the line.
+priv fn Queue.is_circle(q: Queue, me: u64) -> bool {
+    let next = q.in_the_way(me)
+    let i: u64 = 0
+    while i < next.len() {
+        if next[i] == me { return true }
+        for x in q.in_the_way(next[i]) { if !next.contains(x) { next.push(x) } }
+        i += 1
+    }
+    false
+}
+
+priv fn Queue.end(mut q: Queue, s: Store, me: u64) needs { std.test.Asserts } {
+    assert (try s.roll_back(mut q.all[me].w, mut q.all[me].x)).is_ok()
+    q.all[me].has = []
+    q.all[me].waits = .None
+}
+
+priv fn Queue.ask(mut q: Queue, s: Store, me: u64, id: u32, how: Hold) needs { std.test.Asserts } {
+    let was = q.all[me].waits.is_some()
+    q.all[me].waits = .Some((id, how))
+    match try s.lock(mut q.all[me].x, id, how) {
+        .Ok(_) => {
+            std.test.assert_eq("$how is free for $me", q.in_the_way(me).is_empty(), true)
+            // Someone who waits for a stronger one is still there, so it wasn't its turn.
+            if was && !q.all[me].has.any({ x => x.0 == id }) { for i in 0..ASKERS { if i != me && q.all[i].waits is .Some((of, x)) && of == id && x.has_line() && keeps_out(how, x) { q.jumped += 1 } } }
+            q.all[me].waits = .None
+            q.all[me].has.push((id, how))
+        }
+        .Err(.Wait { txn }) => {
+            if (try s.wait_for(mut q.all[me].x, txn)).is_ok() {
+                std.test.assert_eq("a circle isn't missed", q.is_circle(me), false)
+                q.waited += 1
+            } else {
+                std.test.assert_eq("a circle that's only there because of the line", q.is_circle(me), true)
+                q.deadlocks += 1
+                q.end(s, me)
+            }
+        }
+        .Err(stop) => std.test.assert_eq("$stop", "", "no such stop")
+    }
+}
+
+/// Whoever may go does, until nobody can.
+priv fn Queue.settle(mut q: Queue, s: Store) needs { std.test.Asserts } {
+    for _ in 0..10 * ASKERS {
+        let moved = false
+        for me in 0..ASKERS {
+            let .Some((id, how)) = q.all[me].waits else { continue }
+            if !s.may_go(q.all[me].x) { continue }
+            q.ask(s, me, id, how)
+            moved = true
+        }
+        if !moved { return }
+    }
+    std.test.assert_eq("they go on asking", true, false)
+}
+
+test "whoever waits for a table is told of a deadlock only if it's one without the line, and nobody waits for ever" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = first_tree(4096)?
+        let OpenStore { store: s, writer: _ } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+        defer s.close()
+        let r = std.rand.seeded(seed ^ 1234)
+        let q = Queue { all: [], waited: 0, deadlocks: 0, jumped: 0 }
+        for _ in 0..ASKERS { q.all.push(Asker { x: Txn.new(), w: Worker.new(4096, 6), has: [], waits: .None }) }
+        for _ in 0..3000 {
+            let me = r.below(ASKERS)
+            if q.all[me].waits.is_some() {
+                // It gives up, as when it's cancelled.
+                if r.below(12) == 0 { q.end(s, me) }
+            } else if r.below(5) == 0 { q.end(s, me) } else { q.ask(s, me, 90 + r.below(TABLES).to_u32(), EVERY_HOLD[r.below(8)]) }
+            q.settle(s)
+        }
+        assert q.waited > 200 && q.deadlocks > 20 && q.jumped > 10
+        // Whoever doesn't wait ends, until there's nobody.
+        for _ in 0..ASKERS {
+            for me in 0..ASKERS { if q.all[me].waits.is_none() { q.end(s, me) } }
+            q.settle(s)
+        }
+        for a in q.all { assert a.waits.is_none() }
+    }
+}

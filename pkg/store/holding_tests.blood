@@ -1,0 +1,449 @@
+namespace store
+
+// ---- rows held by several sessions, against a model of who keeps whom out ----
+
+priv const FARMERS: u64 = 4
+priv const FIELDS: u64 = 4
+priv const EVERY_WAY: [Strength; 4] = [.KeyShare, .Share, .NoKeyUpdate, .Update]
+
+@derive(Copy, Eq, Show)
+priv enum Task { Hold { how: Strength }, Change, Delete, Add }
+
+@derive(Copy)
+priv struct FieldHold { who: u64, key: u64, how: Strength }
+
+/// `was` is whether the row was there before.
+@derive(Copy)
+priv struct FieldChange { who: u64, key: u64, was: bool, deletes: bool }
+
+/// `by_change`: the one it waits for has changed the row.
+@derive(Copy)
+priv struct FieldWait { key: u64, task: Task, on: u64, by_change: bool }
+
+priv struct Farmer { x: Txn, w: Worker, wait: Option<FieldWait>, marks: Vec<(Mark, u64, u64)> }
+
+priv struct Farm { all: Vec<Farmer>, holds: Vec<FieldHold>, changes: Vec<FieldChange>, there: Vec<bool>, waits: u64, deadlocks: u64 }
+
+/// As in the table in Postgres's documentation.
+priv fn goes_with(a: Strength, b: Strength) -> bool {
+    match (a, b) {
+        (.KeyShare, .Update) | (.Update, _) => false
+        (.KeyShare, _) | (.Share, .KeyShare | .Share) | (.NoKeyUpdate, .KeyShare) => true
+        _ => false
+    }
+}
+
+priv fn Task.strength(k: Task) -> Option<Strength> { match k { .Hold { how } => .Some(how), .Change => .Some(.NoKeyUpdate), .Delete => .Some(.Update), .Add => .None } }
+
+priv fn Farm.changer(f: Farm, me: u64, key: u64) -> Option<u64> {
+    for c in f.changes { if c.key == key && c.who != me { return .Some(c.who) } }
+    .None
+}
+
+priv fn Farm.holders(f: Farm, me: u64, key: u64, task: Task) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(how) = task.strength() else { return out }
+    for h in f.holds { if h.key == key && h.who != me && !goes_with(how, h.how) && !out.contains(h.who) { out.push(h.who) } }
+    out
+}
+
+/// Whether the row was there before a change that isn't over, and whether that ever took it away.
+priv fn Farm.before(f: Farm, who: u64, key: u64) -> (bool, bool) {
+    let all = f.changes.filter { c => c.key == key && c.who == who }
+    (all[0].was, all.any { c => c.deletes })
+}
+
+/// Who keeps `me` from it. A row that isn't there has no holders.
+priv fn Farm.in_the_way(f: Farm, me: u64, key: u64, task: Task) -> Vec<u64> {
+    if f.changer(me, key) is .Some(who) {
+        if !(task is .Hold { how: .KeyShare }) { return [who] }
+        let (was, is_deleted) = f.before(who, key)
+        if was && is_deleted { return [who] }
+        if !was { return f.holders(me, key, task) }
+    }
+    if f.there[key] { f.holders(me, key, task) } else { [] }
+}
+
+priv fn Farm.answer(f: Farm, me: u64, key: u64, task: Task) -> Wrote {
+    if task is .Hold { how: .KeyShare } && f.changer(me, key) is .Some(who) { return if f.before(who, key).0 { .Done } else { .Missing } }
+    if f.there[key] == (task is .Add) { if task is .Add { .Exists } else { .Missing } } else { .Done }
+}
+
+priv fn Farm.after(f: Farm, who: u64) -> Vec<u64> { if f.all[who].wait is .Some(x) { if x.by_change { [x.on] } else { f.holders(who, x.key, x.task) } } else { [] } }
+
+priv fn Farm.is_circle(f: Farm, me: u64, first: Vec<u64>) -> bool {
+    let (next, i): (Vec<u64>, u64) = (first.clone(), 0)
+    while i < next.len() {
+        if next[i] == me { return true }
+        for x in f.after(next[i]) { if !next.contains(x) { next.push(x) } }
+        i += 1
+    }
+    false
+}
+
+priv fn Farm.named(f: Farm, txn: u64) -> u64 needs { std.test.Asserts } {
+    for i in 0..FARMERS { if f.all[i].x.id == txn { return i } }
+    std.test.fail_msg("nobody is called $txn")
+    0
+}
+
+/// Whether nobody has yet to find out that they can go on.
+priv fn Farm.is_settled(f: Farm, s: Store, me: u64) -> bool {
+    for i in 0..FARMERS { if i != me && f.all[i].wait.is_some() && s.may_go(f.all[i].x) { return false } }
+    true
+}
+
+priv fn Farm.attempt(mut f: Farm, s: Store, mut pw: PageWriter, me: u64, t: Tree, key: u64, task: Task) -> Result<Wrote, Stop> needs { std.sys.Fs } fails { Error, Stop } {
+    let body = number_body(key + 100 * me)
+    let bytes = story_key(key)
+    let (at, k) = (s.snapshot(std.u64.MAX), Keeping.new())
+    defer s.let_go(at)
+    loop {
+        let what: Write = match task { .Add => .Insert { body }, .Delete => .Delete, _ => .Update { body } }
+        let got = if task is .Hold { how: .KeyShare } { try s.hold_key(mut f.all[me].w, mut f.all[me].x, t, bytes, at, mut k) } else if task is .Hold { how } { try s.hold_row(mut f.all[me].w, mut f.all[me].x, t, bytes, how, .None) } else { try s.write(mut f.all[me].w, mut f.all[me].x, t, bytes, what, .None) }
+        match got {
+            .Err(.Wait { txn }) => return .Err(.Wait { txn })
+            .Err(stop) => settle_with(s, mut pw, mut f.all[me].w, stop)?
+            .Ok(how) => return .Ok(how)
+        }
+    }
+}
+
+priv fn Farm.does(mut f: Farm, s: Store, mut pw: PageWriter, me: u64, t: Tree, key: u64, task: Task) needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    let blocked = f.in_the_way(me, key, task)
+    let by_change = f.changer(me, key).is_some() && !(task is .Hold { how: .KeyShare } && !f.before(f.changer(me, key) ?? me, key).1)
+    match f.attempt(s, mut pw, me, t, key, task)? {
+        .Ok(how) => {
+            // A row that someone is adding isn't there yet, whether or not they hold it too.
+            if !(how is .Missing && task is .Hold { how: .KeyShare }) { std.test.assert_eq("$me gets to $task on $key, with these in the way", blocked, Vec.new<u64>()) }
+            std.test.assert_eq("$task on $key", how, f.answer(me, key, task))
+            f.all[me].wait = .None
+            if !(how is .Done) { return }
+            if task is .Hold { how: x } { f.holds.push(FieldHold { who: me, key, how: x }) } else {
+                f.changes.push(FieldChange { who: me, key, was: f.there[key], deletes: task is .Delete })
+                f.there[key] = !(task is .Delete)
+            }
+        }
+        .Err(.Wait { txn }) => {
+            let on = f.named(txn)
+            std.test.assert_eq("$me waits to $task on $key for $on, one of $blocked", blocked.contains(on), true)
+            let (is_circle, is_settled) = (f.is_circle(me, blocked), f.is_settled(s, me))
+            match try s.wait_for(mut f.all[me].x, txn) {
+                .Ok(_) => {
+                    if is_settled { std.test.assert_eq("$me waits in a circle for $on to $task on $key", is_circle, false) }
+                    f.all[me].wait = .Some(FieldWait { key, task, on, by_change })
+                    f.waits += 1
+                }
+                .Err(_) => {
+                    if is_settled { std.test.assert_eq("a circle, when $me wants to $task on $key", is_circle, true) }
+                    f.deadlocks += 1
+                    f.end(s, me, false)
+                }
+            }
+        }
+        .Err(why) => std.test.fail_msg(std.text.show(why))
+    }
+}
+
+priv fn Farm.undo(mut f: Farm, me: u64, holds: u64, changes: u64) {
+    let (kept, n): (Vec<FieldHold>, u64) = ([], 0)
+    for h in f.holds {
+        if h.who == me {
+            n += 1
+            if n > holds { continue }
+        }
+        kept.push(h)
+    }
+    f.holds = kept
+    let mine: Vec<u64> = []
+    for i in 0..f.changes.len() { if f.changes[i].who == me { mine.push(i) } }
+    while mine.len() > changes {
+        let i = mine[mine.len() - 1]
+        f.there[f.changes[i].key] = f.changes[i].was
+        let _ = try f.changes.remove(i)
+        mine.truncate(mine.len() - 1)
+    }
+}
+
+priv fn Farm.end(mut f: Farm, s: Store, me: u64, commits: bool) {
+    let done: Result<(), Stop> = try { if commits { let _ = s.commit(mut f.all[me].w, mut f.all[me].x)? } else { s.roll_back(mut f.all[me].w, mut f.all[me].x)? } }
+    assert done.is_ok()
+    if commits { f.changes = f.changes.filter { c => c.who != me } }
+    f.undo(me, 0, 0)
+    f.all[me].wait = .None
+    f.all[me].marks.clear()
+}
+
+priv fn Farm.step(mut f: Farm, s: Store, mut pw: PageWriter, t: Tree, mut r: std.rand.Rng) needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    let me = r.below(FARMERS)
+    if f.all[me].wait.is_some() {
+        if r.below(6) == 0 { f.end(s, me, false) }
+    } else {
+        match r.below(12) {
+            0 => {
+                f.end(s, me, r.below(2) == 0)
+                s.flush()?
+            }
+            1 => {
+                let (holds, changes) = (f.holds.filter { h => h.who == me }, f.changes.filter { c => c.who == me })
+                f.all[me].marks.push((f.all[me].x.mark(), holds.len(), changes.len()))
+            }
+            2 => if (try f.all[me].marks.pop()) is .Ok(m) {
+                assert (try s.go_back(mut f.all[me].w, mut f.all[me].x, m.0)).is_ok()
+                f.undo(me, m.1, m.2)
+            }
+            3 => f.does(s, mut pw, me, t, r.below(FIELDS), .Delete)?
+            4 | 5 => f.does(s, mut pw, me, t, r.below(FIELDS), .Add)?
+            6 => f.does(s, mut pw, me, t, r.below(FIELDS), .Change)?
+            _ => f.does(s, mut pw, me, t, r.below(FIELDS), .Hold { how: EVERY_WAY[r.below(4)] })?
+        }
+    }
+    // Whoever can go on is told, and tries again.
+    for i in 0..FARMERS { if f.all[i].wait is .Some(x) && s.may_go(f.all[i].x) { f.does(s, mut pw, i, t, x.key, x.task)? } }
+    for i in 0..FARMERS {
+        let .Some(x) = f.all[i].wait else { continue }
+        std.test.assert_eq("$i waits for nobody to ${x.task} on ${x.key}", s.may_go(f.all[i].x) || !f.in_the_way(i, x.key, x.task).is_empty(), true)
+    }
+}
+
+test "rows are held, changed, waited for and given back just as Postgres's table of conflicts has it" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: given } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (pw, r) = (given, std.rand.seeded(seed ^ 1031))
+        let f = Farm { all: [], holds: [], changes: [], there: Vec.filled(FIELDS, false), waits: 0, deadlocks: 0 }
+        for _ in 0..FARMERS { f.all.push(Farmer { x: Txn.new(), w: Worker.new(4096, 4), wait: .None, marks: [] }) }
+        let steps: u64 = 0
+        while steps < 1500 || f.waits < 60 || f.deadlocks < 5 {
+            f.step(s, mut pw, t, mut r)?
+            steps += 1
+            assert steps < 100_000
+        }
+        for i in 0..FARMERS { f.end(s, i, i % 2 == 0) }
+        s.flush()?
+        s.settle_ended()
+        std.test.assert_eq("nothing is left", s.keeps.places(), 0)
+    }
+}
+
+test "a row that was only held isn't newer than an older snapshot, and one that was changed is" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, a, b) = (Worker.new(4096, 4), Txn.new(), Txn.new())
+        for key in 1u64..=3 { assert do_write(s, mut pw, mut w, mut a, t, key, .Insert { body: number_body(1) })? is .Done }
+        let _ = s.commit(mut w, mut a)?
+        s.flush()?
+        let old = s.snapshot(std.u64.MAX)
+        for key in 1u64..=3 { assert do_hold_row(s, mut pw, mut w, mut a, t, key, .Update, .None)? is .Done }
+        assert do_write(s, mut pw, mut w, mut a, t, 2, .Update { body: number_body(2) })? is .Done
+        assert do_write(s, mut pw, mut w, mut a, t, 3, .Delete)? is .Done
+        assert s.commit(mut w, mut a)?.is_some()
+        // The commit isn't safe yet, so nobody may build on it.
+        for key in 1u64..=3 { assert (try s.hold_row(mut w, mut b, t, story_key(key), .Share, .Some(old))) is .Err(.Unflushed) }
+        s.flush()?
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 1, .Update, .Some(old))? is .Done
+        assert do_write_seen(s, mut pw, mut w, mut b, t, 1, .Update { body: number_body(4) }, old)? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 2, .KeyShare, .Some(old))? is .Changed
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 3, .Update, .Some(old))? is .Changed
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 3, .Update, .None)? is .Missing
+        s.let_go(old)
+        s.roll_back(mut w, mut b)?
+        // Whoever only held rows has nothing to flush.
+        assert do_hold_row(s, mut pw, mut w, mut a, t, 1, .Update, .None)? is .Done
+        assert s.commit(mut w, mut a)? == .None
+        assert s.keeps.places() > 0
+        s.settle_ended()
+        assert s.keeps.places() == 0
+    }
+}
+
+test "a row's key can be held beside a change that isn't over, but not one that was taken away or changed since" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, a, b) = (Worker.new(4096, 4), Txn.new(), Txn.new())
+        for key in 1u64..=5 { assert do_write(s, mut pw, mut w, mut a, t, key, .Insert { body: number_body(1) })? is .Done }
+        let _ = s.commit(mut w, mut a)?
+        s.flush()?
+        let old = s.snapshot(std.u64.MAX)
+        assert do_write(s, mut pw, mut w, mut a, t, 2, .Update { body: number_body(2) })? is .Done
+        let _ = s.commit(mut w, mut a)?
+        s.flush()?
+        for n in 1u64..=3 { for key in 1u64..=2 { assert do_write(s, mut pw, mut w, mut a, t, key, .Update { body: number_body(9 + n) })? is .Done } }
+        assert do_write(s, mut pw, mut w, mut a, t, 3, .Delete)? is .Done
+        assert do_write(s, mut pw, mut w, mut a, t, 3, .Insert { body: number_body(9) })? is .Done
+        assert do_write(s, mut pw, mut w, mut a, t, 6, .Insert { body: number_body(9) })? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut a, t, 4, .NoKeyUpdate, .None)? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut a, t, 5, .Update, .None)? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 1, .KeyShare, .Some(old))? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 2, .KeyShare, .Some(old))? is .Changed
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 2, .KeyShare, .None)? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 4, .KeyShare, .Some(old))? is .Done
+        assert do_hold_row(s, mut pw, mut w, mut b, t, 6, .KeyShare, .Some(old))? is .Missing
+        std.test.assert_eq("nothing is left of what was refused", b.count_held(), 3)
+        for key in [3u64, 5] {
+            let k = Keeping.new()
+            loop {
+                match try s.hold_key(mut w, mut b, t, story_key(key), old, mut k) {
+                    .Err(.Wait { txn }) => {
+                        std.test.assert_eq("who is in the way on $key", txn, a.id)
+                        break
+                    }
+                    .Err(stop) => settle_with(s, mut pw, mut w, stop)?
+                    .Ok(_) => std.test.fail_msg("got $key")
+                }
+            }
+            std.test.assert_eq("nothing is held while waiting for $key", b.count_held(), 3)
+        }
+        s.let_go(old)
+        // It goes with every change but one that takes the row away.
+        assert do_write(s, mut pw, mut w, mut a, t, 1, .Update { body: number_body(20) })? is .Done
+        assert (try s.write(mut w, mut a, t, story_key(1), .Delete, .None)) is .Err(.Wait { .. })
+        s.roll_back(mut w, mut b)?
+        assert do_write(s, mut pw, mut w, mut a, t, 1, .Delete)? is .Done
+        s.roll_back(mut w, mut a)?
+    }
+}
+
+test "holding more rows than there's memory for is refused, and no others are held instead" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: given } = open_store_in(TREE_PATH, .Bytes { bytes: 16 << 20 }, 8)?
+        defer s.close()
+        let (pw, w, a, b) = (given, Worker.new(4096, 4), Txn.new(), Txn.new())
+        let many: u64 = 100_000
+        for key in 0..many {
+            assert do_write(s, mut pw, mut w, mut a, t, key, .Insert { body: number_body(1) })? is .Done
+            if key % 500 == 499 {
+                let _ = s.commit(mut w, mut a)?
+                s.flush()?
+                s.settle_ended()
+            }
+        }
+        let held: u64 = 0
+        while held < many {
+            match try s.hold_row(mut w, mut a, t, story_key(held), .Share, .None) {
+                .Ok(got) => {
+                    assert got is .Done
+                    held += 1
+                }
+                .Err(.OverBudget) => break
+                .Err(stop) => settle_with(s, mut pw, mut w, stop)?
+            }
+        }
+        std.test.assert_eq("$held rows held", held > 5000 && held < many, true)
+        assert s.keeps.places() == held && s.memory_used() <= 16 << 20
+        // One that it has already takes no more, and others still have a little room.
+        assert do_hold_row(s, mut pw, mut w, mut a, t, 3, .KeyShare, .None)? is .Done
+        assert do_write(s, mut pw, mut w, mut b, t, held + 1, .Update { body: number_body(2) })? is .Done
+        s.roll_back(mut w, mut b)?
+        s.roll_back(mut w, mut a)?
+        assert s.keeps.places() == 0
+    }
+}
+
+// ---- handing out jobs ----
+
+priv const HANDS: u64 = 6
+priv const JOBS: u64 = 120
+
+priv struct Shift { done: Vec<u64>, skipped: u64, undone: u64, failed: bool }
+
+/// Takes the first job that nobody else has, as `ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED` does. False if all are done.
+priv fn Shift.work(mut g: Shift, s: Store, t: Tree, mut w: Worker, mut x: Txn, mut r: std.rand.Rng, mut waits: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let at = s.snapshot(std.u64.MAX)
+    defer s.let_go(at)
+    let (key, body, open) = (0u64, Vec.new<u8>(), 0u64)
+    let mine: Option<u64> = .None
+    while key < JOBS && mine.is_none() {
+        let there = loop { match try s.read(mut w, View { at, txn: x.id }, t, story_key(key), mut body) { .Ok(b) => break b, .Err(stop) => wait_out(s, stop, mut waits)? } }
+        assert there
+        if number_in(body) == 1 {
+            open += 1
+            loop {
+                match try s.hold_row(mut w, mut x, t, story_key(key), .Update, .Some(at)) {
+                    .Ok(got) => {
+                        assert got is .Done | .Changed
+                        if got is .Done { mine = .Some(key) }
+                        break
+                    }
+                    .Err(.Wait { .. } | .Unflushed) => {
+                        g.skipped += 1
+                        break
+                    }
+                    .Err(stop) => wait_out(s, stop, mut waits)?
+                }
+            }
+        }
+        key += 1
+    }
+    let .Some(job) = mine else {
+        s.roll_back(mut w, mut x)?
+        // The last ones may only wait for that.
+        s.flush()?
+        return open > 0
+    }
+    if r.below(4) == 0 { let _ = try std.tasks.sleep(std.time.nanos(200_000)) }
+    if r.below(5) == 0 {
+        g.undone += 1
+        while (try s.roll_back(mut w, mut x)) is .Err(stop) { wait_out(s, stop, mut waits)? }
+        return true
+    }
+    loop { match try s.write(mut w, mut x, t, story_key(job), .Update { body: number_body(2) }, .Some(at)) { .Ok(got) => { assert got is .Done; break }, .Err(stop) => wait_out(s, stop, mut waits)? } }
+    while (try s.commit(mut w, mut x)) is .Err(stop) { wait_out(s, stop, mut waits)? }
+    if r.below(2) == 0 { s.flush()? }
+    g.done.push(job)
+    true
+}
+
+test "on several threads that skip what others hold, each job is done once and none is left" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: given } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+        defer s.close()
+        let pw = given
+        {
+            let (w, x) = (Worker.new(4096, 4), Txn.new())
+            for key in 0..JOBS { assert do_write(s, mut pw, mut w, mut x, t, key, .Insert { body: number_body(1) })? is .Done }
+            let _ = s.commit(mut w, mut x)?
+            s.flush()?
+            save(s, mut pw)?
+        }
+        let hands = crew.Crew.new(HANDS + 1)
+        let working = std.sync.Atomic.new<u64>(HANDS)
+        let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+        let all = std.tasks.for_n_bounded(HANDS + 1, HANDS + 1, { me =>
+            hands.gather()
+            let g = Shift { done: [], skipped: 0, undone: 0, failed: false }
+            if me == HANDS {
+                if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given_on) {
+                    let own = given_on
+                    let _ = try busy_writer(s, mut own, working)
+                }
+                return g
+            }
+            let (w, x, r, waits) = (Worker.new(4096, 6), Txn.new(), std.rand.seeded(std.hash.mix64(seed ^ (me << 32))), 0u64)
+            loop {
+                let more: Option<bool> = try g.work(s, t, mut w, mut x, mut r, mut waits)
+                g.failed = more.is_none()
+                if more != .Some(true) { break }
+            }
+            let _ = working.fetch_sub(1, .AcqRel)
+            g
+        })
+        let _ = std.sync.Mutex.into_inner(move hand_over)
+        let times: Vec<u64> = Vec.filled(JOBS, 0)
+        for g in all {
+            std.test.assert_eq("done ${g.done} skipped ${g.skipped} undone ${g.undone}", g.failed, false)
+            for job in g.done { times[job] += 1 }
+        }
+        for job in 0..JOBS { std.test.assert_eq("how often job $job was done", times[job], 1) }
+        s.flush()?
+        s.settle_ended()
+        std.test.assert_eq("nothing is left", s.keeps.places(), 0)
+    }
+}

@@ -16,6 +16,11 @@ OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timesta
 # Then the arrays of them, in the same order, and `unknown`.
 OURS += ["_" + x for x in OURS] + ["unknown"]
 
+TEXT, JSON, TEXTS = 25, 114, 1009
+# Marrow's own functions, which stock doesn't have.
+MARROWS = [(name + end, "fss-", args, variadic, given) for end in ("", "_json") for name, args, variadic, given in [
+    ("marrow_find", [TEXT], 0, ["part"]), ("marrow_schema", [], 0, None), ("marrow_schema", [TEXTS], TEXT, ["tables"])]]
+
 
 def names(title, const, words):
     lines = textwrap.wrap(" ".join(words), 130, break_long_words=False, break_on_hyphens=False)
@@ -43,6 +48,8 @@ def main():
                 case when proargmodes is null then proargnames else array(select n from unnest(proargnames, proargmodes) as a (n, m) where m in ('i', 'b', 'v')) end,
                 exists (select from pg_cast where castfunc = p.oid and pronargs = 1)
             from pg_proc p where pronamespace = 'pg_catalog'::regnamespace order by proname collate "C", oid""")
+        functions += [(name, kind, JSON if name.endswith("_json") else TEXT, args, variadic, 0, None, name, given, False) for name, kind, args, variadic, given in MARROWS]
+        functions.sort(key=lambda f: f[0].encode())
         casts = ask("select castsource::int4, casttarget::int4 from pg_cast where castcontext = 'i' and castsource <> casttarget order by oid")
         type_names = [n for n, in ask("select typname::text from pg_type where typnamespace = 'pg_catalog'::regnamespace and typname !~ '^_' order by 1")]
 
@@ -60,18 +67,18 @@ def main():
     code[0] = 255
     assert sorted(c for oid, c in code.items() if oid) == list(range(len(code) - 1))
     out = [NOTICE + "namespace expr", ""]
-    out += ["/// Our own types come first, in the order of `types.ALL`, then the arrays of them. A code is a place in this table.", "priv const ARRAYS: u8 = %d" % (len(OURS) // 2), "priv const UNKNOWN: u8 = %d" % OURS.index("unknown")]
+    out += ["/// Our own types come first, in the order of `types.ALL`, then the arrays of them. A code is a place in this table.", "priv const ARRAYS: u32 = %d" % (len(OURS) // 2), "priv const UNKNOWN: u32 = %d" % OURS.index("unknown")]
     for t in ("any", "anyarray", "anyelement", "anynonarray", "anyenum", "anyrange", "anymultirange", "anycompatible", "anycompatiblearray",
               "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange", "record"):
         found = [c for oid, c in code.items() if oid and types[oid][0] == t]
         if found:
-            out.append(f"priv const {t.upper()}: u8 = {found[0]}")
+            out.append(f"priv const {t.upper()}: u32 = {found[0]}")
     rows = sorted((c, *types[oid]) for oid, c in code.items() if oid)
     out += ["", f"priv const KINDS: [TypeInfo; {len(rows)}] = ["]
     out += [f"""    TypeInfo {{ name: "{shown.replace('"', chr(92) + '"')}", category: '{cat}', preferred: {str(best).lower()} }},""" for _, _, shown, cat, best in rows]
     out += ["]", "", "/// Casts from a type of ours that happen without being written."]
     pairs = [(code[a], code[b]) for a, b in casts if a in code and b in code and code[a] < OURS.index("unknown")]
-    out += [f"priv const IMPLICIT: [(u8, u8); {len(pairs)}] = ["]
+    out += [f"priv const IMPLICIT: [(u32, u32); {len(pairs)}] = ["]
     out += ["    " + " ".join(f"({a}, {b})," for a, b in pairs[i:i + 12]) for i in range(0, len(pairs), 12)] + ["]", ""]
     first = {}
     for i, row in enumerate(operators):

@@ -1,11 +1,11 @@
 # The server
 
 ```
-marrow serve app.db [--port 5432] [--memory MB] [--temp MB] [--reserve MB] [--connections N] [--loops N] [--collation NAME]
+marrow serve app.db [--port 5432] [--listen ADDRESS] [--memory MB] [--temp MB] [--reserve MB] [--connections N] [--loops N] [--collation NAME]
 psql -h 127.0.0.1 app
 ```
 
-It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 connections and 4 event loops. Sorts that don't fit in memory may take 10 GB of disk (`--temp`), then they fail with `53400`. `--collation` says how a new database sorts text (`docs/collations.md`). Only programs on the same computer can connect, because nobody has to give a password yet, and the user name is taken as it's said.
+It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 connections and 4 event loops. Sorts that don't fit in memory may take 10 GB of disk (`--temp`), then they fail with `53400`. `--collation` says how a new database sorts text (`docs/collations.md`). Only programs on the same computer can connect, unless you say so with `--listen` (see [Passwords](#passwords)).
 
 ## What works
 
@@ -15,6 +15,27 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 - **Ctrl-C** (`57014`), also while a statement waits for a row.
 - **`scripts/serve-diff.sh`** asks this server and stock Postgres 19 the same random things and compares all that a client hears: rows, column names, types and sizes, tags, notices, whether a transaction is open, and errors with their code, message, detail, hint and position. Then it sends both random pipelines of prepared queries and compares every message, and random `COPY`s with good and damaged data.
 - **`scripts/drivers.sh`** runs one ordinary program with psycopg and one with node-postgres on both, which must print the same.
+
+## Passwords
+
+A new database has no users: any program on this computer gets in, by any name. To let in others, make a user with a password, and then say on which address to listen (`*` for all):
+
+```
+marrow app.db "create user ann superuser password 'a long one'"
+marrow serve app.db --listen '*'
+psql "host=192.168.1.20 dbname=app user=ann"
+```
+
+- **As soon as one user has a password, everyone needs one** who connects to the server, also from this computer. A notice says so. If nobody has one any more, programs on this computer get in without, and the server won't listen beyond it: it doesn't start with `--listen`, and if it already listens, it lets nobody in.
+- **Whoever can open the file can do everything**, as with SQLite: `marrow app.db` and the library ask for no password. That's also the way back in if you forget yours.
+- **`CREATE`, `ALTER` and `DROP` `ROLE`, `USER` and `GROUP`** work as in Postgres, with `LOGIN`, `VALID UNTIL` and the other options, and `\password` in `psql`. `CONNECTION LIMIT` is kept but not followed yet.
+- **Every user may do everything** until `GRANT` works, so for now they must be made with `SUPERUSER`. Without it, it's `0A000`, not a user that can do more than you meant.
+- **The first statement about users writes down the owner** too, by the name that you're connected with. From then on, names that don't exist are refused.
+- **Passwords go through SCRAM-SHA-256,** as in Postgres: neither the network nor the file has the password itself. A wrong password, a name that doesn't exist, a user without a password and one that's expired all look the same from outside (`28P01`). A login may take a minute.
+- **The connection isn't encrypted.** Everything but the password can be read, and changed, on the way. Between computers, put it in a private network, a tunnel (SSH, WireGuard) or behind a proxy that does TLS.
+- **Not yet, `0A000`:** passwords with letters beyond ASCII, those that are already scrambled with MD5, users in groups, and settings of a user (`ALTER ROLE .. SET`).
+- **`marrow dump` leaves out users**, as `pg_dump` does.
+- **`scripts/login-check.sh`** logs in with `psql` and psycopg, with right and wrong passwords.
 
 ## What doesn't yet
 

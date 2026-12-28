@@ -31,9 +31,23 @@ Checks, defaults, generated columns and indexes keep their expressions as text, 
 
 ## Looking at every row
 
-`SET NOT NULL`, `ADD CHECK`, `VALIDATE CONSTRAINT`, and constraints on a new column. The table is read once with a snapshot that's renewed now and then, as when an index is made, and each row must pass everything. A new `UNIQUE` is an index that's made as `CREATE INDEX` does. A foreign key asks for each row whether what it refers to is there.
+`SET NOT NULL`, `ADD CHECK`, `VALIDATE CONSTRAINT`, and constraints on a new column. The table is read once with a snapshot that's renewed now and then, as when an index is made, and each row must pass everything. A new `UNIQUE` is an index that's made as `CREATE INDEX` does. With `USING INDEX` it takes over the tree of an index that's there, at once, because the keys in it are the same. A foreign key asks for each row whether what it refers to is there, and keeps that key until the transaction ends, as a row that's added does.
+
+All of it happens after the catalog has changed, in the same transaction, one piece of work after another (`pkg/run/toil.blood`). If a row breaks a rule, the statement fails and its changes are undone.
+
+A repeatable read transaction may still see rows from before others changed them. So it doesn't read the indexes that it made itself, which don't have those. And if one of its rows has a null where it asks for `NOT NULL`, that's `40001`: queries leave out `IS NULL` for such a column, so they'd miss the row. Postgres lets it through, and may then give a wrong answer.
 
 `NOT VALID` skips it: the catalog says that older rows may break the rule, and `VALIDATE CONSTRAINT` looks at them later.
+
+**While `VALIDATE CONSTRAINT` runs, others can change rows too.** It holds the table together with them, and only the change of the definition alone. They already obey the constraint, so whatever they write is fine, and only the rows from before need a look. One thing could slip through: a bad row that gets another key moves, perhaps to where the reading has been already. So a row that moves is checked against every foreign key that isn't valid yet, though its referring columns stay the same. That's the one case where Marrow refuses an `UPDATE` (`23503`) that Postgres allows.
+
+This makes the way to add a foreign key to a big table that's in use: `ADD CONSTRAINT .. NOT VALID` takes a moment, and `VALIDATE CONSTRAINT` takes its time without holding up anyone.
+
+## In a dump
+
+`marrow dump` writes tables first, then rows and indexes, then what refers to other tables, what isn't valid and comments. So tables can refer to each other in a circle, and rows that break a constraint that isn't valid load again.
+
+A default or check means what it did in the session that wrote it (`'02/01/2026'` is January or February). If a table has some from different sessions, those that would mean something else are added by a statement of their own, after a `SET` of what they need. A generated column can't be, until there's `SET EXPRESSION`: that dump is refused.
 
 ## Writing every row
 

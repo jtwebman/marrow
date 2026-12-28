@@ -4,9 +4,9 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 
 ## What's there
 
-- About the database's own objects: `pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_sequence`, `pg_depend`, `pg_namespace`, `pg_database`, `pg_authid` and `pg_collation`.
-- The same in every database: `pg_type`, `pg_proc`, `pg_am`, `pg_opclass` and others. They only list what Marrow has.
-- Always empty, because Marrow has no such things yet: `pg_enum`, `pg_trigger`, `pg_policy`, `pg_inherits` and others.
+- About the database's own objects: `pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_sequence`, `pg_enum`, `pg_depend`, `pg_namespace`, `pg_database`, `pg_authid` and `pg_collation`.
+- The same in every database: `pg_proc`, `pg_am`, `pg_opclass` and others. They only list what Marrow has. `pg_type` has the enums too, and the array of each.
+- Always empty, because Marrow has no such things yet: `pg_trigger`, `pg_policy`, `pg_inherits` and others.
 - Not yet: views on them such as `pg_tables` and `pg_roles`, and `information_schema`. They get `0A000`.
 
 ## How it works
@@ -27,6 +27,6 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 - `conpfeqop`, `conppeqop` and `conffeqop`, the operators that a foreign key compares with, are null, because there's no `pg_operator`. Postgres keeps foreign keys with triggers, and we don't, so `pg_trigger` has none, but `relhastriggers` is true for both tables as in Postgres.
 - `ctid`, `xmin` and the other hidden columns aren't there.
 - The size functions (`pg_table_size`, `pg_total_relation_size` and the others) count our pages. That's exact for small tables. For big ones they look at up to a few hundred pages and work out the rest, so the answer can be some percent off. A primary key's index has no size of its own, because the table is stored in its order. System tables have none either.
-- There's one user, who may do everything, so `has_table_privilege` and its like answer true for them. For `public` they answer what Postgres's usual rights would be.
+- Every user may do everything, so `has_table_privilege` and its like answer true for them. For `public` they answer what Postgres's usual rights would be.
 - `has_function_privilege` takes a function's number, not yet its signature as text.
 - `pg_depend` has what belongs to tables, indexes, constraints, defaults and sequences, and not what an expression needs.

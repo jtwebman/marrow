@@ -26,7 +26,7 @@ priv fn listen_here() -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
 
 priv fn found(loops: u64, most: u64, longest: u64, memory_mb: u64, mut helpers: Option<session.Helpers>, reserve_mb: Option<u64> = .None) -> Front needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
     let house = session.open("app.db", session.OpenHow { create: true, memory_mb, places: loops, reserve_mb }, mut helpers)?
-    Front.new(move house, "app", loops, most, longest * 1_000_000_000, [7; 32])
+    Front.new(move house, "app", loops, most, longest * 1_000_000_000, false, [7; 32])
 }
 
 /// As little as the database works with.
@@ -108,7 +108,18 @@ priv struct Client {
     owes_sync: bool
     /// Copied data comes.
     is_copying: bool
+    /// How it logs in, if it's asked to.
+    password: str
+    trick: Trick
+    /// What it said first, and then what the server must answer in the end.
+    proof: str
+    /// The server's first message.
+    salted: str
 }
+
+/// What a client does wrong while it logs in.
+@derive(Copy, Eq)
+priv enum Trick { Nothing, OtherMechanism, NoResponse, Garbage, OtherNonce, NoProof, Asks, Silent }
 
 priv fn dial() -> Option<i32> needs { std.sys.Net } {
     match move (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F000001), PORT), .None)) {
@@ -144,7 +155,7 @@ priv fn push_message(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
 priv fn Client.new(fd: i32, minor: u32, settings: [str]) -> Client {
     let says = std.bytes.Bytes.new()
     push_startup(mut says, minor, settings)
-    Client { fd, says, said: 0, heard: std.bytes.Bytes.new(), is_over: false, at: 0, process: 0, key: [], now: Answer.new(), answers: [], queue: [], waits: false, welcomed: false, has_columns: false, columns: [], is_prepared: false, before: 0, data: [], owes_sync: false, is_copying: false }
+    Client { fd, says, said: 0, heard: std.bytes.Bytes.new(), is_over: false, at: 0, process: 0, key: [], now: Answer.new(), answers: [], queue: [], waits: false, welcomed: false, has_columns: false, columns: [], is_prepared: false, before: 0, data: [], owes_sync: false, is_copying: false, password: "", trick: .Nothing, proof: "", salted: "" }
 }
 
 priv fn Client.ask(mut c: Client, text: str) {
@@ -284,6 +295,64 @@ priv fn columns_of(body: [u8]) -> Vec<(str, u32, u16)> {
     out
 }
 
+priv const FIRST: str = "n=,r=client-nonce"
+
+/// The client's half of SCRAM: its last message, and what the server must answer.
+priv fn prove(password: str, salted: str) -> (str, str) {
+    let parts = salted.split(",")
+    assert parts.len() == 3 && parts[0].starts_with("r=client-nonce") && parts[0].len() > 30
+    let salt = std.enc.base64_decode_vec(std.bytes.of_str(parts[1][2..]), .Standard) ?? []
+    let salting = std.crypto.pbkdf2_hmac_sha256(std.bytes.of_str(password), salt, (std.num.parse_u64(parts[2][2..]) ?? 0).to_u32(), 32) ?? []
+    let key = std.crypto.hmac_sha256(salting, "Client Key")
+    let before = "c=biws,${parts[0]}"
+    let said = "$FIRST,$salted,$before"
+    let signature = std.crypto.hmac_sha256(std.crypto.sha256(key), said)
+    for i in 0u64..32 { key[i] = key[i] ^ signature[i] }
+    let theirs = std.crypto.hmac_sha256(std.crypto.hmac_sha256(salting, "Server Key"), said)
+    ("$before,p=${std.enc.base64_str(key, .Standard)}", "v=${std.enc.base64_str(theirs, .Standard)}")
+}
+
+priv fn push_secret(mut out: std.bytes.Bytes, body: [u8]) {
+    out.push_byte('p')
+    out.push_u32_be(body.len().to_u32() + 4)
+    out.push_bytes(body)
+}
+
+priv fn Client.log_in(mut c: Client, code: u32, body: [u8]) {
+    let text = std.text.from_utf8_lossy(body)
+    match code {
+        0 => ()
+        10 => {
+            assert text == "SCRAM-SHA-256\0\0"
+            if c.trick is .Silent { return }
+            if c.trick is .Asks { return push_message(mut c.says, 'Q', "select 1") }
+            let b = std.bytes.Bytes.new()
+            b.push_str(if c.trick is .OtherMechanism { "SCRAM-SHA-1\0" } else { "SCRAM-SHA-256\0" })
+            let first = "n,,$FIRST"
+            if c.trick is .NoResponse { b.push_u32_be(std.u32.MAX) } else {
+                b.push_u32_be(first.len().to_u32())
+                b.push_str(first)
+            }
+            push_secret(mut c.says, b)
+        }
+        11 if text.is_empty() => push_secret(mut c.says, std.bytes.of_str("n,,$FIRST"))
+        11 => {
+            c.salted = text.clone()
+            let (last, proof) = prove(c.password, text)
+            c.proof = proof
+            let sent = match c.trick {
+                .Garbage => "?"
+                .OtherNonce => last.replace("nonce", "NONCE")
+                .NoProof => last.split(",p=")[0].clone()
+                _ => last
+            }
+            push_secret(mut c.says, std.bytes.of_str(sent))
+        }
+        12 => { assert text == c.proof }
+        _ => { assert false }
+    }
+}
+
 /// Takes in every whole message, and makes sure that it may come there.
 priv fn Client.read(mut c: Client) {
     while c.at + 5 <= c.heard.len() {
@@ -294,7 +363,10 @@ priv fn Client.read(mut c: Client) {
         let body: Vec<u8> = c.heard.view_of()[c.at + 5..c.at + 1 + len].to_vec()
         c.at += 1 + len
         match kind {
-            'R' => { assert !c.welcomed }
+            'R' => {
+                assert !c.welcomed
+                c.log_in(std.bytes.load_u32_be(body, 0), body[4..])
+            }
             'S' => { assert !c.welcomed || c.waits }
             'K' => {
                 c.process = std.bytes.load_u32_be(body, 0)
@@ -444,7 +516,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Rules, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Queue, Chances, Choices, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Rules, Passwords, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -572,6 +644,8 @@ priv fn with_town(seed: u64, most: u64, play: Play) needs { std.sys.Fs, std.sys.
     let helpers: Option<session.Helpers> = .None
     let memory_mb = match play { .Heavy { mb } | .Burdens { mb, .. } => mb, .LongRows => 704, .Enough => 64, _ => session_memory() }
     let f = found(2, most, if play is .Limits { 2 } else { 3600 }, memory_mb, mut helpers)?
+    if play is .Passwords { f.login_time = 200_000_000 }
+    if play is .Public { f.is_public = true }
     let writer: Option<desk.Writer> = .None
     let done = try run_town(f, std.mem.take(mut helpers), seed, play, mut writer)
     f.close(writer)
@@ -585,9 +659,14 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Random { odds } => story(f, mut t, seed, odds)?
         .Refusals => refusals(f, mut t)?
         .Fresh => starts_anew(f, mut t)?
+        .Passwords => passwords(f, mut t)?
+        .Public => from_outside(f, mut t)?
         .Rules => names_rules(f, mut t)?
         .Cancels => cancels(f, mut t)?
         .Naps => naps(f, mut t)?
+        .Queue => queue(f, mut t)?
+        .Chances => chances(f, mut t)?
+        .Choices => choices(f, mut t)?
         .Limits => limits(f, mut t)?
         .Stops => {
             stops(f, mut t)?
@@ -671,6 +750,69 @@ priv fn refusals(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys
     let h = visitor(mut t, f, 0, ME)?
     assert h.welcomed
     for x in [c.fd, d.fd, g.fd, h.fd] { hang_up(x) }
+}
+
+/// Someone who tries to log in, and "in" or the SQLSTATE that they get.
+priv fn knock(f: Front, mut t: Town, user: str, password: str, trick: Trick) -> (Client, str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let c = Client.new(dial() ?? -1, 0, ["user", user.clone(), "database", "app"])
+    c.password = password.clone()
+    c.trick = trick
+    let x = t.answer(f, mut c, "")?
+    let got: str = if c.welcomed { "in" } else { std.text.join(x.codes, ",") }
+    std.test.assert_eq("$user, $password: $got, but not closed", c.welcomed != c.is_over, true)
+    (c, got)
+}
+
+priv fn passwords(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    knock_all(f, mut t, [("me", "", .Nothing, "in"), ("anyone", "", .Nothing, "in")])?
+    let c = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut c, "create role ann superuser login; create role bob superuser; create user eve superuser")?.codes.is_empty()
+    knock_all(f, mut t, [("me", "", .Nothing, "in"), ("ann", "", .Nothing, "in"), ("bob", "", .Nothing, "28000"), ("anyone", "", .Nothing, "28000")])?
+    // Nobody gets in without one once it's committed.
+    assert t.answer(f, mut c, "begin; alter role ann password 'a'")?.codes.is_empty()
+    knock_all(f, mut t, [("ann", "", .Nothing, "in")])?
+    assert t.answer(f, mut c, "commit; alter role bob password 'b'; create user carl superuser password 'c' valid until '1950-01-01'; create user dora superuser password 'd' valid until '2999-01-01'")?.codes.is_empty()
+    knock_all(f, mut t, [
+        ("ann", "a", .Nothing, "in"), ("dora", "d", .Nothing, "in"), ("ann", "a", .NoResponse, "in"), ("ann", "b", .Nothing, "28P01"), ("ann", "", .Nothing, "28P01"), ("carl", "c", .Nothing, "28P01"), ("eve", "", .Nothing, "28P01")
+        ("me", "", .Nothing, "28P01"), ("anyone", "a", .Nothing, "28P01"), ("bob", "b", .Nothing, "28000"), ("bob", "a", .Nothing, "28P01"), ("ann", "a", .OtherMechanism, "08P01"), ("ann", "a", .Garbage, "08P01")
+        ("ann", "a", .OtherNonce, "08P01"), ("ann", "a", .NoProof, "08P01"), ("ann", "a", .Asks, "08P01"), ("ann", "a", .Silent, "57014")
+    ])?
+    // Whether there's such a role doesn't show: its salt stays the same too, and is another for each name.
+    let salts: Vec<str> = []
+    for user in ["anyone", "anyone", "someone", "ann", "ann"] {
+        let (x, _) = knock(f, mut t, user, "wrong", .Nothing)?
+        hang_up(x.fd)
+        salts.push(x.salted.split(",")[1].clone())
+    }
+    assert salts[0] == salts[1] && salts[1] != salts[2] && salts[3] == salts[4] && salts[2].len() == salts[3].len()
+    // One who says nothing at all is cut off without a word, and one who leaves is forgotten.
+    let mute = Client.new(dial() ?? -1, 0, ME)
+    mute.said = mute.says.len()
+    assert t.answer(f, mut mute, "")?.codes.is_empty() && mute.is_over
+    hang_up(mute.fd)
+    let gone = Client.new(dial() ?? -1, 0, ["user", "ann", "database", "app"])
+    gone.trick = .Silent
+    for _ in 0u64..30 { t.pass(f, mut gone, 1)? }
+    hang_up(gone.fd)
+    // Who is in stays in, and without passwords all are as they were.
+    assert t.answer(f, mut c, "select current_user")?.rows == ["me"]
+    assert t.answer(f, mut c, "alter role ann password null; drop role bob, carl; alter role dora password ''")?.codes.is_empty()
+    knock_all(f, mut t, [("me", "", .Nothing, "in"), ("ann", "", .Nothing, "in"), ("bob", "", .Nothing, "28000")])?
+    hang_up(c.fd)
+}
+
+priv fn knock_all(f: Front, mut t: Town, all: [(str, str, Trick, str)]) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    for (user, password, trick, want) in all {
+        let (c, got) = knock(f, mut t, user, password, trick)?
+        std.test.assert_eq("$user with \"$password\": $got, not $want", got, want.clone())
+        if c.welcomed { assert t.answer(f, mut c, "select current_user")?.rows == [user.clone()] }
+        hang_up(c.fd)
+    }
+}
+
+/// A server that others can reach lets nobody in without a password, whatever the roles say.
+priv fn from_outside(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    knock_all(f, mut t, [("me", "", .Nothing, "28P01"), ("anyone", "x", .Nothing, "28P01")])?
 }
 
 /// A pool sends DISCARD ALL before someone else gets the connection.
@@ -868,6 +1010,119 @@ priv fn naps(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Pol
     assert t.answer(f, mut b, "select pg_advisory_unlock(1)")?.rows == ["t"] && t.answer(f, mut c, "")?.status == 'T'
     hang_up(b.fd)
     hang_up(c.fd)
+}
+
+/// UUIDs and the time, asked for by several clients in every way there is.
+priv fn chances(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    assert t.answer(f, mut a, "create table n (id uuid default uuidv7() primary key, at timestamptz default clock_timestamp(), r float8 default random(), a int)")?.codes.is_empty()
+    // The time goes on within a message, a statement and a transaction, but for those it began with.
+    let x = t.answer(f, mut a, "begin; select set_config('my.now', now()::text, false), set_config('my.at', clock_timestamp()::text, false), pg_sleep(0.2); select now() = current_setting('my.now')::timestamptz, statement_timestamp() = now(), clock_timestamp() - current_setting('my.at')::timestamptz between '200 ms' and '1 s'")?
+    std.test.assert_eq("in a message: ${x.codes}", x.rows.len() == 2 && x.rows[1] == "t|t|t", true)
+    let x = t.answer(f, mut a, "select now() = current_setting('my.now')::timestamptz, statement_timestamp() > now(), clock_timestamp() >= statement_timestamp()")?
+    std.test.assert_eq("in a transaction: ${x.rows}", x.rows == ["t|t|t"] && t.answer(f, mut a, "commit")?.status == 'I', true)
+    let x = t.answer(f, mut a, "select bool_and(c > b) from (select clock_timestamp() b, pg_sleep(0.01), clock_timestamp() c from generate_series(1, 5)) s")?
+    std.test.assert_eq("in a row: ${x.rows} ${x.codes}", x.rows == ["t"], true)
+    // By turns, each a few rows at a time. A query may make some ahead of when they're asked for.
+    let (made, all): (Vec<Vec<str>>, Set<str>) = ([[], []], Set.new())
+    let two = [a, b]
+    for i in 0u64..2 {
+        assert t.answer(f, mut two[i], "begin")?.status == 'T'
+        two[i].prepare("u", "select uuidv7(), clock_timestamp() >= now() from generate_series(1, 30)")
+        two[i].bind("p", "u")
+    }
+    for turn in 0u64..10 {
+        for i in 0u64..2 {
+            push_execute(mut two[i].says, "p", if turn == 9 { 0 } else { 3 })
+            two[i].sync()
+            let x = t.answer(f, mut two[i], "")?
+            std.test.assert_eq("rows by turns: ${x.rows.len()} ${x.codes}", x.rows.len(), 3)
+            for r in x.rows {
+                let id = r[0..36].clone()
+                std.test.assert_eq("$id is new and later", r.ends_with("|t") && all.insert(id.clone()) && (made[i].is_empty() || made[i][made[i].len() - 1] < id), true)
+                made[i].push(id)
+            }
+        }
+    }
+    std.test.assert_eq("by turns", all.len(), 60)
+    // One that's asked for after another client got its answer is later.
+    for i in 1u64..10 {
+        let x = t.answer(f, mut two[i % 2], "select uuidv7()")?.rows[0].clone()
+        std.test.assert_eq("$x after ${made[0][made[0].len() - 1]}", made[0][made[0].len() - 1] < x && made[1][made[1].len() - 1] < x, true)
+        made[i % 2].push(x)
+    }
+    for i in 0u64..2 { assert t.answer(f, mut two[i], "commit")?.status == 'I' }
+    // Rows from clients get theirs too, and each its own.
+    two[0].ask("copy n (a) from stdin")
+    for i in 0u64..500 { two[0].copy_more("$i\n", "") }
+    two[0].copy_more("500\n", COPY_DONE)
+    assert t.answer(f, mut two[0], "")?.tags == ["COPY 501"]
+    let x = t.answer(f, mut two[1], "select count(distinct id), count(distinct r), count(at), string_agg(a::text, ',' order by id) = string_agg(a::text, ',' order by a) from n")?
+    std.test.assert_eq("copied: ${x.rows} ${x.codes}", x.rows == ["501|501|501|t"], true)
+    // Whoever asks without end can be cancelled, and holds nobody up.
+    two[0].ask("select count(uuidv7()), max(clock_timestamp()) from generate_series(1, 1000000000)")
+    t.pass(f, mut two[0], 500)?
+    assert two[0].waits && t.answer(f, mut two[1], "select uuid_extract_version(uuidv4())")?.rows == ["4"]
+    ask_to_cancel(two[0], true)
+    std.test.assert_eq("cancelled", t.answer(f, mut two[0], "")?.codes == ["57014"], true)
+    std.test.assert_eq("and goes on", t.answer(f, mut two[0], "select uuid_extract_version(uuidv7())")?.rows == ["7"], true)
+    for c in two { hang_up(c.fd) }
+}
+
+/// A type that one client makes and others use, in every way there is to ask.
+priv fn choices(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    assert t.answer(f, mut b, "select 'ok'::mood")?.codes == ["42704"]
+    assert t.answer(f, mut a, "begin; create type mood as enum ('sad', 'ok', 'happy'); create table f (id int primary key, m mood, all_of mood[])")?.codes.is_empty()
+    assert t.answer(f, mut a, "insert into f values (1, 'happy', '{ok,sad}')")?.codes.is_empty()
+    std.test.assert_eq("nobody sees it before it's committed", t.answer(f, mut b, "select 'ok'::mood")?.codes == ["42704"], true)
+    assert t.answer(f, mut a, "commit")?.status == 'I' && t.answer(f, mut b, "select 'ok'::mood < 'happy'")?.rows == ["t"]
+    b.prepare("add", "insert into f values (2, $1) returning m, all_of")
+    b.prepare("find", "select id, m from f where m >= $1 order by m")
+    b.prepare("many", "select id, m = any($1) from f order by id")
+    t.gives(f, mut b, [], [], "preparing")?
+    b.bind_one("p", "add", "ok", 1)
+    push_execute(mut b.says, "p", 0)
+    t.gives(f, mut b, ["ok|"], [], "a label")?
+    for wanted in [0u16, 1] {
+        b.bind_one("p", "find", "ok", 0)
+        push_execute(mut b.says, "p", 1)
+        push_execute(mut b.says, "p", 0)
+        t.gives(f, mut b, ["2|ok", "1|happy"], [], "asked for a few at a time")?
+        b.bind_one("p", "many", "{happy,NULL}", 0)
+        push_execute(mut b.says, "p", 0)
+        t.gives(f, mut b, ["1|t", "2|"], [], "labels in an array")?
+        b.bind_one("p", "find", "glad", wanted)
+        push_execute(mut b.says, "p", 0)
+        t.gives(f, mut b, [], ["22P02"], "a label that isn't one")?
+    }
+    b.ask("copy f from stdin")
+    b.copy_more("3\tsad\t{}\n4\t\\N\t{sad}\n", COPY_DONE)
+    assert t.answer(f, mut b, "")?.tags == ["COPY 2"]
+    b.ask("copy f from stdin")
+    b.copy_more("5\tsad\t{}\n6\tsadder\t{sad}\n", COPY_DONE)
+    let x = t.answer(f, mut b, "")?
+    std.test.assert_eq("a bad label: ${x.codes} ${x.tags}", x.codes == ["22P02"], true)
+    let x = t.answer(f, mut b, "select string_agg(m::text, ' ' order by m), count(*) from f")?
+    std.test.assert_eq("copied: ${x.rows} ${x.codes}", x.rows == ["sad ok happy|4"], true)
+    // Whoever writes with the type keeps it there, and whoever prepared something with it hears that it's another one now.
+    assert t.answer(f, mut b, "begin; insert into f values (7, 'ok') returning m")?.rows == ["ok"]
+    a.ask("drop table f; drop type mood")
+    t.pass(f, mut a, 500)?
+    assert a.waits && t.answer(f, mut b, "commit")?.status == 'I'
+    std.test.assert_eq("dropped", t.answer(f, mut a, "")?.codes.is_empty(), true)
+    assert t.answer(f, mut a, "create type mood as enum ('happy', 'ok'); create table f (id int primary key, m mood, all_of mood[]); insert into f values (1, 'ok')")?.codes.is_empty()
+    b.bind_one("p", "find", "happy", 0)
+    push_execute(mut b.says, "p", 0)
+    b.sync()
+    let x = t.answer(f, mut b, "")?
+    std.test.assert_eq("with a type that's gone: ${x.rows} ${x.codes}", x.rows.is_empty() && x.codes == ["42704"], true)
+    b.prepare("again", "select id, m from f where m >= $1 order by m")
+    b.bind_one("p", "again", "happy", 0)
+    push_execute(mut b.says, "p", 0)
+    t.gives(f, mut b, ["1|ok"], [], "with the new one")?
+    hang_up(a.fd)
+    hang_up(b.fd)
 }
 
 /// The server stops while clients do all kinds of things.
@@ -1251,7 +1506,7 @@ priv fn crowd(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Po
     let all: Vec<Client> = []
     for _ in 0u64..40 { all.push(visitor(mut t, f, 0, ME)?) }
     std.test.assert_eq("a chair takes ${std.mem.size_of<Chair>()} bytes", std.mem.size_of<Chair>() < CHAIR_COST * 7 / 8, true)
-    std.test.assert_eq("40 seats", f.house.store.memory_used() == used + 40 * SEAT_COST, true)
+    std.test.assert_eq("40 seats", f.house.store.memory_used() - (t.hosts[0].chairs.len() + t.hosts[1].chairs.len()) * CHAIR_COST == used + 40 * SEAT_COST, true)
     for i in 0..all.len() { assert t.answer(f, mut all[i], "begin")?.status == 'T' }
     std.test.assert_eq("40 chairs", t.hosts[0].seated() + t.hosts[1].seated() == 40 && f.house.store.memory_used() >= used + 40 * (SEAT_COST + CHAIR_COST), true)
     for i in 0..all.len() { assert t.answer(f, mut all[i], "commit")?.status == 'I' }
@@ -1288,7 +1543,7 @@ priv fn Client.bind_one(mut c: Client, portal: str, name: str, value: str, wante
 priv fn Town.gives(mut t: Town, f: Front, mut c: Client, rows: [str], codes: [str], what: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     c.sync()
     let x = t.answer(f, mut c, "")?
-    std.test.assert_eq("$what gave ${x.rows.len()} rows and ${std.text.join(x.codes, " ")}", x.rows.view_of() == rows && x.codes.view_of() == codes, true)
+    std.test.assert_eq("$what gave ${x.rows.len()} rows, ${if x.rows.is_empty() { "none" } else { x.rows[0][..std.num.min(x.rows[0].len(), 60)] }}, and ${std.text.join(x.codes, " ")}", x.rows.view_of() == rows && x.codes.view_of() == codes, true)
 }
 
 /// What was said of a prepared query holds, whatever happens to its tables, its transaction or the queries beside it.
@@ -1616,8 +1871,112 @@ priv fn half_changed(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std
     c.sync()
     assert t.answer(f, mut c, "")?.rows == ["1", "2", "1", "2"]
     assert t.answer(f, mut c, "commit; select count(*), sum(a) from down")?.rows == ["5|6"]
+    // All of a statement in WITH runs, however few of the rows are asked for.
+    assert t.answer(f, mut c, "begin; insert into up values (5), (6), (7)")?.status == 'T'
+    c.prepare("", "with x as (delete from up where a > 4 returning a), y as (insert into down values (-5, 1), (-6, 1)) select a from x order by a")
+    c.bind("p", "")
+    push_execute(mut c.says, "p", 1)
+    c.sync()
+    assert t.answer(f, mut c, "")?.rows == ["5"]
+    assert t.answer(f, mut c, "select (select count(*) from up), (select count(*) from down)")?.rows == ["2|7"]
+    push_execute(mut c.says, "p", 0)
+    c.sync()
+    assert t.answer(f, mut c, "")?.rows == ["6", "7"]
+    assert t.answer(f, mut c, "rollback; select (select count(*) from up), (select count(*) from down)")?.rows == ["2|5"]
+    assert t.answer(f, mut c, "insert into up values (5), (6), (7)")?.codes.is_empty()
+    let copied = t.answer(f, mut c, "copy (with x as (delete from up where a > 4 returning a), y as (insert into down values (-5, 1)) select a from x order by a limit 2) to stdout")?
+    std.test.assert_eq("copied: ${std.text.join(copied.rows, ";")}", copied.rows == ["5\n", "6\n"] && copied.tags == ["COPY 2"], true)
+    assert t.answer(f, mut c, "select (select count(*) from up), (select count(*) from down)")?.rows == ["2|6"]
+    assert t.answer(f, mut c, "delete from down where i = -5")?.tags == ["DELETE 1"]
     assert t.answer(f, mut c, "update up set a = a + 10; delete from up where a = 12; select count(*), sum(a) from down")?.rows == ["4|44"]
     assert t.answer(f, mut c, "drop table down, up")?.codes.is_empty()
+    hang_up(c.fd)
+}
+
+/// Clients that take jobs from a table, and that wait for each other's rows.
+priv fn queue(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let (a, b, c) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    assert t.answer(f, mut a, "create table jobs (id int primary key, done bool default false); insert into jobs select i from generate_series(1, 1000) i")?.codes.is_empty()
+    let next = "select id from jobs where not done order by id limit 1 for update"
+    // Outside of a transaction it's over at once.
+    assert t.answer(f, mut a, next)?.rows == ["1"] && t.answer(f, mut b, "$next nowait")?.rows == ["1"]
+    // Both wait for the same one. The first finds it done and takes the next, but holds what it waited for all the same.
+    assert t.answer(f, mut a, "begin; $next; update jobs set done = true where id = 1")?.rows == ["1"]
+    b.ask("begin; $next")
+    t.pass(f, mut b, 500)?
+    c.ask("begin; select id from jobs where id = 1 for share")
+    t.pass(f, mut c, 500)?
+    assert b.waits && c.waits && t.answer(f, mut a, "commit")?.tags == ["COMMIT"]
+    let x = t.answer(f, mut b, "")?
+    std.test.assert_eq("the job is done: ${x.rows} ${x.codes}", x.rows == ["2"], true)
+    t.pass(f, mut c, 500)?
+    assert c.waits && t.answer(f, mut b, "rollback")?.status == 'I'
+    assert t.answer(f, mut c, "")?.rows == ["1"] && t.answer(f, mut c, "rollback")?.status == 'I'
+    // Whoever holds the row lets go in every way there is.
+    for how in ["commit", "rollback", "rollback to a", "leaves"] {
+        let d = visitor(mut t, f, 0, ME)?
+        assert t.answer(f, mut d, "begin; savepoint a; select id from jobs where id = 2 for update")?.rows == ["2"]
+        b.ask("select id from jobs where id = 2 for no key update")
+        t.pass(f, mut b, 500)?
+        std.test.assert_eq("waits until $how", b.waits && t.answer(f, mut c, "$next skip locked")?.rows == ["3"] && t.answer(f, mut c, "$next nowait")?.codes == ["55P03"], true)
+        if how == "leaves" { hang_up(d.fd) } else { assert t.answer(f, mut d, how)?.codes.is_empty() }
+        std.test.assert_eq(how, t.answer(f, mut b, "")?.rows == ["2"], true)
+        if how != "leaves" { hang_up(d.fd) }
+    }
+    // Those that wait can give up, by a limit or when they're told to, and one of those in a circle is told.
+    assert t.answer(f, mut a, "begin; select id from jobs where id = 2 for share")?.status == 'T'
+    assert t.answer(f, mut b, "set lock_timeout to 200")?.tags == ["SET"]
+    assert t.answer(f, mut b, next)?.codes == ["55P03"] && t.answer(f, mut b, "set lock_timeout to 0")?.tags == ["SET"]
+    b.ask(next)
+    t.pass(f, mut b, 500)?
+    ask_to_cancel(b, true)
+    assert t.answer(f, mut b, "")?.codes == ["57014"]
+    assert t.answer(f, mut b, "begin; select id from jobs where id = 2 for share")?.rows == ["2"]
+    a.ask("update jobs set done = false where id = 2")
+    t.pass(f, mut a, 500)?
+    assert a.waits && t.answer(f, mut b, "select id from jobs where id = 2 for update")?.codes == ["40P01"]
+    assert t.answer(f, mut b, "rollback")?.status == 'I' && t.answer(f, mut a, "")?.tags == ["UPDATE 1"] && t.answer(f, mut a, "rollback")?.status == 'I'
+    // Whoever reads a few at a time holds only those, whatever it does with them meanwhile.
+    assert t.answer(f, mut a, "begin")?.status == 'T'
+    a.prepare("", "select id from jobs where not done order by id for update skip locked")
+    a.bind("p", "")
+    push_execute(mut a.says, "p", 2)
+    a.sync()
+    assert t.answer(f, mut a, "")?.rows == ["2", "3"]
+    let free = "select id from jobs where not done order by id limit 2 for update skip locked"
+    std.test.assert_eq("the next ones are free", t.answer(f, mut b, free)?.rows == ["4", "5"], true)
+    a.prepare("", "update jobs set done = true where id in (2, 3, 5)")
+    a.bind("", "")
+    push_execute(mut a.says, "", 0)
+    a.sync()
+    assert t.answer(f, mut a, "")?.tags == ["UPDATE 3"]
+    std.test.assert_eq("also after a change", t.answer(f, mut b, free)?.rows == ["4", "6"], true)
+    push_execute(mut a.says, "p", 2)
+    a.sync()
+    let x = t.answer(f, mut a, "")?
+    std.test.assert_eq("without one that it changed itself: ${x.rows}", x.rows == ["4", "6"], true)
+    std.test.assert_eq("and those are taken", t.answer(f, mut b, free)?.rows == ["7", "8"], true)
+    // Another table needn't stay as it is, so the rest is read before.
+    a.prepare("", "alter table jobs add n int")
+    a.bind("", "")
+    push_execute(mut a.says, "", 0)
+    push_execute(mut a.says, "p", 0)
+    a.sync()
+    let x = t.answer(f, mut a, "")?
+    std.test.assert_eq("the rest: ${x.rows.len()} ${x.codes}", x.rows.len() == 994 && x.rows[0] == "7" && x.rows[993] == "1000", true)
+    assert t.answer(f, mut a, "commit")?.status == 'I'
+    std.test.assert_eq("all are free", t.answer(f, mut b, free)?.rows == ["4", "6"], true)
+    // A thousand at once, given back with the rest each time.
+    let used: Vec<u64> = []
+    for _ in 0u64..20 {
+        assert t.answer(f, mut a, "begin; select count(*) from (select id from jobs for update offset 0) x")?.rows == ["1000"]
+        assert t.answer(f, mut b, free)?.rows.is_empty() && t.answer(f, mut a, "rollback")?.status == 'I' && t.answer(f, mut b, free)?.rows.len() == 2
+        t.settle(f)?
+        used.push(f.house.store.memory_used())
+    }
+    std.test.assert_eq("memory: $used", used[19] <= used[1], true)
+    hang_up(a.fd)
+    hang_up(b.fd)
     hang_up(c.fd)
 }
 
@@ -1808,6 +2167,8 @@ priv fn bombs() -> Vec<str> {
         "create index on t (b, (repeat(c, 10000000))) include (c)"
         "create index on t (a) where ${many("c::char(9000000) > ''::char(9000001)", 60, " and ")}"
         "create unique index on t ((array_fill(a, array[100000000])))"
+        "alter table t add check (${many("c::char(10000000)::text", 40, " || ")} > 'a')"
+        "alter table t add check (${many("''::char(10485760)", 60, " || ")} > 'a' or a > 0)"
         "insert into heavy_key values (1)"
         "insert into heavy_key select a from t"
         "copy heavy_key from stdin<<<1\n2\n"
@@ -1972,7 +2333,7 @@ priv fn heavy(f: Front, mut t: Town, mb: u64) needs { std.sys.Fs, std.sys.Net, s
     }
     // A long query, though there's little in it: its text is there a few times, and nobody knows yet how big its tree is.
     // This is a little below the most that fits, and the other a little above.
-    let good = free * if mb < 20 { 30 } else { 46 } / 1000
+    let good = free * if mb < 20 { 62 } else { 95 } / 1000
     for (size, code) in [(good, ""), (good * 13 / 10, "53200"), (good, "")] {
         let y = t.answer(f, mut a, "select 1 --${std.text.repeat("x", size)}")?
         std.test.assert_eq("a query of $size bytes with $free: ${y.codes}", y.codes == (if code == "" { [] } else { [code.clone()] }), true)
@@ -2078,6 +2439,7 @@ priv fn enough(f: Front, mut t: Town, mb: u64) needs { std.sys.Fs, std.sys.Net, 
         ("select length(c) from long group by c having c <> 'x'", ["$size"], 8 * size)
         ("create index k on long ((length(c || c || c))); drop index k", [], 7 * size)
         ("create index k on long (a) where c || c || c > 'x'; drop index k", [], 7 * size)
+        ("alter table long add constraint k check (c || c || c > 'x'); alter table long drop constraint k", [], 7 * size)
         ("insert into keyed select * from long; delete from keyed", [], 4 * size)
         ("select length(x) from (select c x from long offset 0) q where x <> 'x'", ["$size"], 5 * size)
         ("select length(x) from (select c x from long union select c from long) q", ["$size"], 11 * size)
@@ -2515,7 +2877,7 @@ priv fn turns(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Po
     // Asked directly, since this network takes any amount at once.
     let h = Host.new(f, 0)
     let (id, now) = (server.ConnId { at: 0, turn: 0 }, server.Moment { wall: 0, clock: 0 })
-    h.opened(f, id, false)
+    h.opened(f, id, false, 0)
     let out = std.bytes.Bytes.new()
     let says = Client.new(-1, 0, ME).says
     assert h.take(f, id, now, says, mut out).next is .More
@@ -2553,6 +2915,14 @@ test "odd logins are refused with the right code, and one too many too" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 3, .Refusals)? }
 }
 
+test "with a password someone gets in, and without it nobody does or learns anything" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Passwords)? }
+}
+
+test "a server that others can reach lets nobody in without a password" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Public)? }
+}
+
 test "after DISCARD ALL a session is as it was at its login" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 3, .Fresh)? }
 }
@@ -2567,6 +2937,18 @@ test "a statement can be cancelled while it waits, and only with the right key" 
 
 test "whoever sleeps or waits for an advisory lock holds nobody up, and can always be stopped" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Naps)? }
+}
+
+test "whoever waits for a row that FOR UPDATE holds goes on once it's free, and no more rows are held than were asked for" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Queue)? }
+}
+
+test "random numbers, UUIDs and the time come to every client, however it asks" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Chances)? }
+}
+
+test "a type that a client makes is there for all, however they ask, and stays while someone writes with it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Choices)? }
 }
 
 test "messages that are wrong or not supported yet fail only what they belong to" {
@@ -2718,8 +3100,13 @@ priv fn undone_later(f: Front, mut t: Town, mut b: Client, leaves: bool, nth: u6
         told = x.codes.len() > 0
         std.test.assert_eq("$label, rolled back: ${std.text.join(x.codes, " ")}", (told && x.codes[0] != "58030", x.status), (false, 'I'))
     }
-    // Whoever gets its chair next, and itself, starts afresh.
+    // Whoever gets its chair next, and itself, starts afresh. A login reads too, so it may be the one whose read fails.
     let c = visitor(mut t, f, 0, ME)?
+    if !c.welcomed {
+        std.test.assert_eq("$label, a login fails", c.answers[0].codes == ["58030"] && c.is_over, true)
+        hang_up(c.fd)
+        c = visitor(mut t, f, 0, ME)?
+    }
     for who in 0u64..2 {
         if who == 0 && leaves { continue }
         let text = "insert into notes values (${nth * 2 + who}, 'x'); select 1"

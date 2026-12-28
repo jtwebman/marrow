@@ -15,6 +15,8 @@ pub struct Talk {
     /// How often it has waited for a row or a table.
     priv times: u64
     priv is_leaving: bool
+    /// When the query was asked, which is the time of all its statements.
+    priv asked: i64
 }
 
 /// A transaction, or a part of one, that's being ended.
@@ -29,7 +31,12 @@ priv struct Ending {
 @derive(Copy, Eq)
 pub enum Kind {
     Reads
+    /// It reads, and may hold rows with FOR UPDATE or the like.
+    Locks
+    /// It changes rows.
     Changes
+    /// It changes tables or anything else that lasts.
+    Defines
     /// Ends a transaction or goes back in it, so it runs in one that failed too.
     Leaves
     /// Only about the transaction or the session itself.
@@ -55,7 +62,7 @@ pub enum Step {
 pub fn Talk.new(who: desk.Who, move session: catalog.Session, most_memory: u64) -> Talk fails { expr.Error } {
     let nothing = (try sql.parse("")).ok() ?? fail refused("XX000", "can't read nothing")
     let query = run.Kept.new("", [], session, move nothing)
-    Talk { client: run.Client.new(session, most_memory), errand: desk.Errand.new(who), query, paid: 0, is_busy: false, ending: .None, for_row: false, times: 0, is_leaving: false }
+    Talk { client: run.Client.new(session, most_memory), errand: desk.Errand.new(who), query, paid: 0, is_busy: false, ending: .None, for_row: false, times: 0, is_leaving: false, asked: 0 }
 }
 
 /// Whether another session could use it: nothing runs, and no transaction is open.
@@ -112,10 +119,10 @@ priv fn Talk.forget(mut t: Talk, s: store.Store) {
 }
 
 /// Reads a query. A long one, or one with a big tree, gets memory for that first: twice for the text, and some for the
-/// tree, which has to be guessed.
+/// tree, which has to be guessed. If there isn't that much it begins with less, because one long literal needs next to nothing.
 priv fn Talk.read(mut t: Talk, s: store.Store, text: str) -> sql.Ast fails { sql.Error } {
-    let most = std.num.max(8 * run.FREE, 8 * text.len())
-    if text.len() > run.FREE && !run.pay(s, mut t.paid, 2 * text.len() + most) { fail too_big() }
+    let least = 8 * run.FREE
+    let most = if text.len() <= run.FREE { least } else { run.pay_to_try(s, mut t.paid, 2 * text.len(), std.num.max(least, 8 * text.len()), least) ?? fail too_big() }
     loop {
         match try sql.parse_within(text, most) {
             .Ok(ast) => return ast
@@ -149,8 +156,15 @@ pub fn Talk.refuse(mut t: Talk, move e: expr.Error) requires !t.is_busy {
 /// the clock that the snapshots are cut off by.
 pub fn Talk.begin(mut t: Talk, i: u64, now: i64, until: u64) requires !t.is_busy && i < t.query.ast.statements.len() {
     let all = t.query.ast.statements.len()
-    t.client.start(t.query.ast.statements[i].stmt, now, until, i + 1 < all, all > 1)
+    if i == 0 { t.asked = now }
+    t.client.start(t.query.ast.statements[i].stmt, t.asked, until, i + 1 < all, all > 1)
     if all == 1 { t.client.reuse(std.mem.take(mut t.query.planned)) }
+    t.is_busy = true
+}
+
+/// Finds out who the session's user is, for `client.visitor`.
+pub fn Talk.meet(mut t: Talk, until: u64) requires t.is_free() {
+    t.client.meet(until)
     t.is_busy = true
 }
 
@@ -188,10 +202,11 @@ pub fn Talk.take_up(mut t: Talk, move a: run.Aside) requires !t.is_busy {
 /// What statement `i` of the query is about.
 pub fn Talk.kind(t: Talk, i: u64) -> Kind requires i < t.query.ast.statements.len() {
     match t.query.ast.stmt(t.query.ast.statements[i].stmt) {
-        .Select { .. } => .Reads
+        .Select { .. } => if !t.query.ast.targets_in_with(t.query.ast.statements[i].stmt).is_empty() { .Changes } else if t.query.ast.first_lock().is_some() { .Locks } else { .Reads }
+        .Insert { .. } | .Update(_) | .Delete(_) | .Copy(_) => .Changes
         .Commit { .. } | .Rollback { .. } | .RollbackTo { .. } => .Leaves
-        .Begin { .. } | .Savepoint { .. } | .Release { .. } | .SetTransaction { .. } | .Deallocate { .. } | .Discard { .. } | .Set { .. } | .Reset { .. } | .Show { .. } | .Vacuum { .. } | .Analyze { .. } => .Minds
-        _ => .Changes
+        .Begin { .. } | .Savepoint { .. } | .Release { .. } | .SetTransaction { .. } | .Deallocate { .. } | .Discard { .. } | .Set { .. } | .Reset { .. } | .Show { .. } | .Vacuum { .. } | .Analyze { .. } | .LockTable { .. } => .Minds
+        _ => .Defines
     }
 }
 
@@ -216,6 +231,7 @@ pub fn Talk.end_batch(mut t: Talk) requires !t.is_busy && t.client.needs_end() {
 }
 
 /// Goes on with the statement until it has something to tell or must wait. `w` may be shared with others who take turns.
+/// Say `client.tell_time` before, or a statement that needs to know never goes on.
 pub fn Talk.step<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut w: store.Worker, mut out: run.Batch) -> Step requires t.is_busy {
     loop {
         if t.client.nap() is .Some(_) { return .Wait }

@@ -1,15 +1,16 @@
-/// Indexes of tables that don't fit in memory.
+/// Indexes and constraints of tables that don't fit in memory.
 namespace sql_diff
 
 /// The first client's statement, step by step. After every stop another one commits something small and, if it can, takes
 /// away the oldest snapshot.
-priv fn Crowd.answer_harassed(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, numbers: run.RowNumbers, line: str, mut cuts: u64, mut stops: u64) -> str needs { std.sys.Fs, Listener } fails { Bug } {
+priv fn Crowd.answer_harassed(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, numbers: run.RowNumbers, line: str, mut cuts: u64, mut stops: u64, meanwhile: str = "") -> str needs { std.sys.Fs, Listener } fails { Bug } {
     c.all[0].start(mut c.plans, line)
     loop {
         match c.all[0].step(s, mut c.w, numbers) {
             .Stopped { stop } => {
                 stops += 1
                 if stops % 3 == 0 {
+                    if meanwhile != "" { let _ = c.answer(s, mut pw, numbers, meanwhile)? }
                     let said = c.answer(s, mut pw, numbers, "@2 update u set a = a + 1")?
                     if !said.starts_with("ok\tUPDATE 1") { fail Bug { what: said } }
                     while (try s.clean(mut c.w, mut c.cleaner)) is .Err(why) { clear(s, mut c.w, mut pw, why)? }
@@ -26,7 +27,7 @@ priv fn Crowd.answer_harassed(mut c: Crowd, s: store.Store, mut pw: store.PageWr
                 c.all[0].busy = false
                 return error_line(error)
             }
-            _ => fail Bug { what: "a build has no rows" }
+            _ => fail Bug { what: "it has no rows" }
         }
     }
 }
@@ -45,7 +46,7 @@ test "an index has every row of a big table, whatever stops its building" (seed:
         defer s.close()
         let .Some(pw) = open else { assert false; return }
         prepare(s, mut pw)?
-        let numbers = run.RowNumbers.new()
+        let numbers = run.RowNumbers.new([7; 32])
         defer numbers.free()
         // One seed of three has all the memory it wants.
         let c = Crowd.new(.Some(seed))?
@@ -59,14 +60,56 @@ test "an index has every row of a big table, whatever stops its building" (seed:
         for line in ["update t set c = '${std.text.repeat("wide", 1500)}' where a % 97 = 0", "delete from t where a % 5 = 4", "begin", "update t set b = 20 where a % 11 = 3", "delete from t where a % 11 = 5"] { c.assert_said(s, mut pw, numbers, line, "ok")? }
         let (cuts, stops) = (0u64, 0u64)
         for line in ["create index i on t (b, (a % 7) desc)", "create index j on t ((c || '!' = 'x')) include (b) where b < 9"] { std.test.assert_eq(line, c.answer_harassed(s, mut pw, numbers, line, mut cuts, mut stops)?, "CREATE INDEX") }
+        // Rows that are gone would break these, and so would what the first ones had before.
+        for (line, want) in [
+            ("alter table t add check (b < 13 or a % 11 = 3), alter b set not null, add check (length(c) > 100), add unique (a, b)", "ALTER TABLE")
+            ("alter table t add constraint ba unique nulls not distinct (b, a)", "ALTER TABLE")
+        ] {
+            let got = c.answer_harassed(s, mut pw, numbers, line, mut cuts, mut stops)?
+            std.test.assert_eq("$line: $got", got == want, true)
+        }
         std.test.assert_eq("snapshots were cut off $cuts times in $stops stops", cuts > 0, true)
         c.assert_said(s, mut pw, numbers, "commit", "ok")?
         std.test.assert_eq("one that clashes", c.answer_harassed(s, mut pw, numbers, "create unique index k on t (b)", mut cuts, mut stops)?.starts_with("err\t23505"), true)
+        for (line, code) in [("alter table t add check (a % 97 <> 0 or a < 900)", "23514"), ("alter table t add constraint v unique (b)", "23505"), ("alter table t add check (1 / (a - 1020) < 5)", "22012")] {
+            let got = c.answer_harassed(s, mut pw, numbers, line, mut cuts, mut stops)?
+            std.test.assert_eq("$line: $got", got.starts_with("err\t$code"), true)
+        }
+        c.assert_said(s, mut pw, numbers, "insert into t values (4, null, 'x')", "err\t23502")?
+        c.assert_said(s, mut pw, numbers, "insert into t values (4, 13, 'x')", "err\t23514")?
         let there: Vec<u64> = []
         for a in 0..STORED { if a % 5 != 4 && a % 11 != 5 { there.push(a) } }
         c.assert_said(s, mut pw, numbers, "select count(*) from t where b >= 0", "\t${there.len()}")?
         std.test.assert_eq("its way", c.all[0].c.way(), "i")
         c.assert_said(s, mut pw, numbers, "select count(*) from t where b = 20", "\t${there.filter { a => a % 11 == 3 }.len()}")?
+        let _ = c.look(s, mut pw, numbers)?
+        c.leave(s, mut pw)?
+        c.weigh_all(s, mut pw)?
+    }
+}
+
+test "no row slips past a constraint that's being validated by moving to where it has looked already" (seed: u64) {
+    provide { std.sys.MemFs, NoOne } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(64, mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(s, mut pw)?
+        let numbers = run.RowNumbers.new([7; 32])
+        defer numbers.free()
+        let c = Crowd.new(.Some(seed))?
+        for line in ["create table u (a int primary key)", "insert into u values (0)", "create table p (a int primary key)", "insert into p select generate_series(1, 50)", "create table t (a int primary key, x int, c text)", "insert into t select n, n % 50 + 1, repeat('long ', 60) from generate_series(100, 1500) n", "insert into t values (2000, 51, 'bad'), (2001, null, null)", "alter table t add constraint f foreign key (x) references p not valid, add constraint k check (c <> 'worse') not valid"] { c.assert_said(s, mut pw, numbers, line, "ok")? }
+        let (cuts, stops) = (0u64, 0u64)
+        // The bad row and a good one go to the front, again and again.
+        for (move_it, slips) in [("@2 update t set a = 1 where a = 2000", "err\t23503"), ("@2 update t set a = 2, x = 51 where a = 2001", "err\t23503")] {
+            let got = c.answer_harassed(s, mut pw, numbers, "alter table t validate constraint f", mut cuts, mut stops, move_it)?
+            std.test.assert_eq("$move_it: $got", got.starts_with("err\t23503"), true)
+            c.assert_said(s, mut pw, numbers, move_it, slips)?
+        }
+        std.test.assert_eq("snapshots were cut off $cuts times in $stops stops", cuts > 0, true)
+        c.assert_said(s, mut pw, numbers, "delete from t where a = 2000", "ok")?
+        std.test.assert_eq("both", c.answer_harassed(s, mut pw, numbers, "alter table t validate constraint f, validate constraint k", mut cuts, mut stops, "@2 update t set a = 3000 - a where a = 1500")?, "ALTER TABLE")
+        c.assert_said(s, mut pw, numbers, "select count(*) from t where x not in (select a from p)", "\t0")?
         let _ = c.look(s, mut pw, numbers)?
         c.leave(s, mut pw)?
         c.weigh_all(s, mut pw)?

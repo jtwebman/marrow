@@ -70,7 +70,7 @@ KINDS = ["", "any", "all", "distinct", "not-distinct", "nullif", "in", "like", "
          "between", "not-between", "between-symmetric", "not-between-symmetric"]
 TAGS = ["ANY", "ALL", "DISTINCT", "NOT_DISTINCT", "NULLIF", "IN", "LIKE", "ILIKE", "SIMILAR",
         "BETWEEN", "NOT_BETWEEN", "BETWEEN_SYM", "NOT_BETWEEN_SYM"]
-DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence"}
+DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence", "50": "drop-type"}
 SESSION = ["current_date", "current_time", "current_time", "current_timestamp", "current_timestamp",
            "localtime", "localtime", "localtimestamp", "localtimestamp", "current_role", "current_user",
            "user", "session_user", "current_catalog", "current_schema"]
@@ -177,6 +177,15 @@ def word(s):
 
 def names(items):
     return ".".join(word(n) for n in items)
+
+
+def named(thing):
+    """A type is named by a node of its own, a schema by a word, and all else by a list."""
+    if isinstance(thing, dict):
+        if thing["pct_type"] == "true" or thing["arrayBounds"]:
+            raise Unknown("a type that isn't a name")
+        return names(thing["names"])
+    return names(thing) if isinstance(thing, list) else word(thing)
 
 
 def operator(items):
@@ -422,7 +431,7 @@ def withs(n):
         if x["search_clause"] or x["cycle_clause"]:
             raise Unknown("search")
         kept = ["", ":materialized", ":not-materialized"][int(x["ctematerialized"])]
-        shown.append(group(word(x["ctename"]) + at(x), *[word(c) for c in x["aliascolnames"] or []], kept, select(x["ctequery"])))
+        shown.append(group(word(x["ctename"]) + at(x), *[word(c) for c in x["aliascolnames"] or []], kept, statement(x["ctequery"])))
     return (":with-recursive (" if clause["recursive"] == "true" else ":with (") + " ".join(shown) + ")"
 
 
@@ -502,6 +511,16 @@ def sequence_options(items):
     return out
 
 
+def role_options(items):
+    out = []
+    for d in items or []:
+        name, arg = d["defname"], d["arg"]
+        if name in ("addroleto", "rolemembers", "adminmembers"):
+            raise Unknown(name)
+        out.append(group(name, "" if name == "sysid" or arg is None else quote(arg) if isinstance(arg, Quoted) else arg) + at(d))
+    return out
+
+
 ACTIONS = {"a": "", "r": "restrict", "c": "cascade", "n": "set-null", "d": "set-default"}
 
 
@@ -578,7 +597,7 @@ def role(r):
 
 
 # Numbers of `ObjectType` and `AlterTableType`
-KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence"}
+KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence", "50": "type"}
 PLAIN_ACTIONS = {"4": "drop-not-null", "5": "set-not-null", "7": "drop-expression", "13": "drop-column", "20": "validate", "22": "drop-constraint", "64": "drop-identity"}
 
 
@@ -620,7 +639,7 @@ def commented(n):
         what = "constraint"
     else:
         what = "column" if n["objtype"] == "6" else kind_of(n["objtype"])
-    name = names(n["object"]) if isinstance(n["object"], list) else word(n["object"])
+    name = named(n["object"])
     return group("comment", what, name, ":is " + quote(n["comment"]) if n["comment"] is not None else "")
 
 
@@ -720,6 +739,14 @@ def statement(n):
     if kind == "CREATESCHEMASTMT" and not n["schemaElts"]:
         owner = ":owner " + role(n["authrole"]) if n["authrole"] else ""
         return group("create-schema", word(n["schemaname"]) if n["schemaname"] is not None else "", owner, flag(n["if_not_exists"], "if-not-exists"))
+    if kind == "CREATEROLESTMT":
+        return group("create-" + ["role", "user", "group"][int(n["stmt_type"])], word(n["role"]), *role_options(n["options"]))
+    if kind == "ALTERROLESTMT":
+        return group("alter-role", role(n["role"]), *role_options(n["options"]))
+    if kind == "DROPROLESTMT":
+        return group("drop-role", *[role(r) for r in n["roles"]], flag(n["missing_ok"], "if-exists"))
+    if kind == "RENAMESTMT" and n["renameType"] == "34":
+        return group("rename-role", word(n["subname"]), word(n["newname"]))
     if kind == "CREATESEQSTMT":
         if n["ownerId"] != "0" or n["for_identity"] != "false":
             raise Unknown("sequence")
@@ -738,13 +765,15 @@ def statement(n):
         return group("set-schema-of-" + kind_of(n["objectType"]), table(n["relation"]), flag(n["missing_ok"], "if-exists"), ":to " + word(n["newschema"]))
     if kind == "ALTEROWNERSTMT" and n["objectType"] == "37":
         return group("set-owner-of-schema", word(n["object"]), ":to " + role(n["newowner"]))
+    if kind == "CREATEENUMSTMT":
+        return group("create-enum", names(n["typeName"]), *[quote(v) for v in n["vals"] or []])
     if kind == "COMMENTSTMT":
         return commented(n)
     if kind == "DROPSTMT":
         what = DROPPED.get(n["removeType"])
         if not what or n["concurrent"] == "true":
             raise Unknown("drop")
-        shown = [names(o) if isinstance(o, list) else word(o) for o in n["objects"]]
+        shown = [named(o) for o in n["objects"]]
         return group(what, *shown, flag(n["missing_ok"], "if-exists"), ":cascade" if n["behavior"] == "1" else "")
     if kind == "TRUNCATESTMT":
         return group("truncate", sources("tables", n["relations"]), flag(n["restart_seqs"], "restart-identity"),

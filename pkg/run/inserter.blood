@@ -40,6 +40,8 @@ struct Inserter {
     batch: Batch
     next: u64
     more: bool
+    /// The batch has some of its rows, and stopped before it had them all.
+    is_filling: bool
     /// The rows of an INSERT that reads its own table, which are all there before the first is added.
     spool: Spool
     is_gathered: bool
@@ -59,11 +61,13 @@ struct Inserter {
 }
 
 fn Inserter.idle() -> Inserter {
-    Inserter { reader: Reader.new(), intake: [], is_hungry: false, filter: expr.Machine.idle(), batch: Batch.new(), next: 0, more: true, spool: Spool.new(), is_gathered: false, defaults: [], generated: [], checks: [], returning: [], filings: [], stage: .Work, values: [], told: [], key: [], stowed: Stowed.new(), rival: Rival.new(), done: 0 }
+    Inserter { reader: Reader.new(), intake: [], is_hungry: false, filter: expr.Machine.idle(), batch: Batch.new(), next: 0, is_filling: false, more: true, spool: Spool.new(), is_gathered: false, defaults: [], generated: [], checks: [], returning: [], filings: [], stage: .Work, values: [], told: [], key: [], stowed: Stowed.new(), rival: Rival.new(), done: 0 }
 }
 
-fn Inserter.new(i: Insert, x: With) -> Inserter {
+/// `most` is what its source may use for rows.
+fn Inserter.new(i: Insert, x: With, most: u64) -> Inserter {
     let r = Inserter.idle()
+    r.reader.most = .Some(most)
     // A query that sorts or counts has read everything before it gives its first row.
     r.is_gathered = !i.reads_itself || i.source.sort.len() > 0 || i.source.totals.is_some()
     for (_, p) in i.defaults { r.defaults.push(expr.Machine.new(p, x.params)) }
@@ -124,13 +128,12 @@ priv fn Inserter.refill(mut r: Inserter, s: store.Store, mut w: store.Worker, v:
 
 /// Adds rows until there are none left, or `out` is full: then it returns true. If it stops, do it again: it goes on
 /// from there.
-fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, mut h: Shelves, i: Insert, x: With, numbers: RowNumbers, mut b: Bonds, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
-    let at = sight.at
+fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, plans: [Shelved], mut h: Shelves, i: Insert, x: With, numbers: RowNumbers, mut b: Bonds, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
     let turns: u64 = 0
     loop {
         if out.is_full() { return true }
         if turns == A_TURN || p.is_tired() || !r.intake.is_empty() && r.intake[0].remarks.len() >= MANY_REMARKS { fail .Again }
-        let v = Look { at: store.View { at, txn: t.id }, plans: i.source.shelves }
+        let v = Look { at: sight.view(t), plans }
         if !r.is_gathered { r.gather(s, mut w, v, mut h, i, x, mut p)? }
         if r.next == r.batch.rows && !r.intake.is_empty() {
             match r.take_in(s, x, mut p)? {
@@ -146,10 +149,12 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
                 }
                 .Row => ()
             }
-        } else if r.next == r.batch.rows {
+        } else if r.next == r.batch.rows || r.is_filling {
             if !r.more { return false }
             if r.next > 0 { r.empty_batch(s) }
+            r.is_filling = true
             r.more = r.refill(s, mut w, v, mut h, i, x, mut p)?
+            r.is_filling = false
         }
         if r.next == r.batch.rows {
             if r.more { continue }
@@ -170,7 +175,7 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
             r.stage = .Number
         }
         if i.conflict is .Some(c) {
-            if !r.upsert(s, mut w, mut t, sight, i, c.view(), x, numbers, mut b, mut p, mut out)? {
+            if !r.upsert(s, mut w, mut t, sight, plans, mut h, i, c.view(), x, numbers, mut b, mut p, mut out)? {
                 r.end_row(mut p)
                 r.stage = .Work
                 r.next += 1
@@ -183,7 +188,7 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
                 _ => ?
             }
         }
-        if i.returned is .Some(y) { r.hand_out(s, y, x, mut p, mut out)? }
+        if i.returned is .Some(y) { r.hand_out(s, mut w, Look { at: sight.view(t), plans }, mut h, y, x, mut p, mut out)? }
         r.end_row(mut p)
         r.stage = .Work
         r.next += 1
@@ -314,7 +319,20 @@ fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t:
 }
 
 /// Adds what RETURNING wants to know of the new row. There's no old one. If it stops, do it again.
-priv fn Inserter.hand_out(mut r: Inserter, s: store.Store, y: Returned, x: With, mut p: Purse, mut out: Batch) fails { store.Stop, expr.Error } {
+priv fn Inserter.hand_out(mut r: Inserter, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, y: Returned, x: With, mut p: Purse, mut out: Batch) fails { store.Stop, expr.Error } {
+    let is_told = false
+    while !is_told {
+        p.reply(s, mut w, v, mut h, y.asks, x)?
+        is_told = try { r.tell(s, y, x, mut p)? } catch {
+            store.Stop.Again if p.waits_for.is_some() => false
+            e => fail e
+        }
+    }
+    p.hand_over(mut out, mut r.told)
+}
+
+/// Works it out. If it stops, do it again.
+priv fn Inserter.tell(mut r: Inserter, s: store.Store, y: Returned, x: With, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
     if r.stage is .Return { next } {
         for k in next..y.values.len() {
             r.stage = .Return { next: k }
@@ -322,7 +340,7 @@ priv fn Inserter.hand_out(mut r: Inserter, s: store.Store, y: Returned, x: With,
             r.told.push(r.returning[k].value(y.values[k]))
         }
     }
-    p.hand_over(mut out, mut r.told)
+    true
 }
 
 /// Makes the new row's values, and checks what must hold for them. False if a COPY leaves it out. If it stops, do it again.

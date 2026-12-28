@@ -33,6 +33,8 @@ pub struct Query {
     /// Outputs that are worked out after sorting, because they ask for something each time, and in the order the client sees.
     /// Their places have nothing until then, and the columns they need come after the outputs.
     late: Vec<(u64, expr.Program)>
+    /// If it locks rows, all outputs are late ones, and its rows have the columns that those and the locking need.
+    locking: Option<Box<Locking>>
     sort: Vec<SortKey>
     /// For DISTINCT: how many of the sort's keys rows are told apart by. Only the first of those that share them counts.
     shared: u64
@@ -50,38 +52,22 @@ pub struct Query {
 }
 
 fn Query.empty() -> Query {
-    Query { outputs: [], params: [], warnings: [], source: .Nothing, path: whole_table(), filter: .None, totals: .None, having: .None, values: [], late: [], sort: [], shared: 0, limit: .None, offset: .None, asks: [], own: [], shelves: [], returned: .None, conflict: .None }
+    Query { outputs: [], params: [], warnings: [], source: .Nothing, path: whole_table(), filter: .None, totals: .None, having: .None, values: [], late: [], locking: .None, sort: [], shared: 0, limit: .None, offset: .None, asks: [], own: [], shelves: [], returned: .None, conflict: .None }
 }
 
-/// Checks a query. With `into` it's the source of an INSERT.
-fn plan_query(ast: sql.Ast, id: sql.Id<sql.Select>, mut set: Setting, into: Option<Into>) -> Query fails { expr.Error } {
-    let scope = expr.Scope {}
-    if into is .Some(x) { scope.returning = x.sees.clone() }
-    let b = set.binder(ast, scope)
-    if into is .Some(x) {
-        b.check_withs(x.with)?
-        b.add_hidden(x.table.clone())
-    }
-    let c = b.query(id, into.is_none())?
-    if into is .Some(x) { fit_into(mut c, mut b, ast, x)? }
-    let conflict: Option<CheckedConflict> = if into is .Some(x) { check_conflict(mut b, ast, x)? } else { .None }
-    let returned: Option<expr.Targets> = if into is .Some(x) { check_returning(mut b, ast, x.returning)? } else { .None }
-    let warnings = b.warnings.clone()
-    let base = b.now.scope.tables.len()
-    let t = (move b).finish()?
-    let q = compile_query(c, mut t, set)?
-    q.collect_shelves(t.shelf_count)
-    q.returned = compile_returning(mut t, base, returned)?
-    if into is .Some(x) { q.conflict = make_conflict(mut t, ast, conflict, x, base, q.returned, mut set)? }
-    q.warnings = warnings
-    set.spend(t.spent)
-    q
+/// Adds an INSERT's RETURNING and ON CONFLICT.
+fn Query.add_ends(mut q: Query, mut t: expr.Tree, ast: sql.Ast, conflict: Option<CheckedConflict>, into: Into, base: u64, returned: Option<expr.Targets>, mut set: Setting) fails { expr.Error } {
+    let all = compile_returning(mut t, base, returned)?
+    q.conflict = make_conflict(mut t, ast, conflict, into, base, all, mut set)?
+    let .Some(r) = all else { return }
+    r.ask(mut t, set)?
+    q.returned = .Some(r)
 }
 
 /// Leaves the outputs that ask for something for after the sorting, as Postgres does: `select nextval('s'), a from t
 /// order by a` counts in the order of `a`.
 priv fn Query.put_off(mut q: Query) {
-    if q.sort.is_empty() || q.totals.is_some() { return }
+    if q.sort.is_empty() || q.totals.is_some() || q.locking.is_some() { return }
     let is_key: Vec<bool> = Vec.filled(q.values.len(), false)
     for k in q.sort { if k.by is .Output { at } { is_key[at] = true } }
     let needed: Vec<expr.Place> = []
@@ -95,8 +81,9 @@ priv fn Query.put_off(mut q: Query) {
     for x in needed { q.values.push(expr.Program.carried(x)) }
 }
 
-/// Whether making its rows asks for something, such as a sequence's next number.
+/// Whether making its rows does more than read: it asks for something, such as a sequence's next number, or locks them.
 fn Query.inquires(q: Query) -> bool {
+    if q.locking.is_some() { return true }
     if q.filter is .Some(p) && p.inquires() { return true }
     for p in q.values { if p.inquires() { return true } }
     for (_, p) in q.late { if p.inquires() { return true } }
@@ -130,7 +117,7 @@ fn outputs_of(t: expr.Targets) -> Vec<Output> {
 }
 
 /// Turns the outputs into the types of the columns that INSERT puts them in. Rows are still sorted by what they were.
-priv fn fit_into(mut c: expr.Checked, mut b: expr.Binder, ast: sql.Ast, into: Into) fails { expr.Error } {
+fn fit_into(mut c: expr.Checked, mut b: expr.Binder, ast: sql.Ast, into: Into) fails { expr.Error } {
     check_count(b, ast, c.targets.values, into)?
     for i in 0..c.targets.values.len() { c.targets.values[i] = b.fit(c.targets.values[i], into.table.columns[into.columns[i].column], .Values)? }
     for i in 0..c.sort.len() { c.sort[i].at = .None }
@@ -153,19 +140,40 @@ fn compile_on_shelves(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query 
 
 /// Makes the queries of its WITH.
 fn Query.make_shelves(mut q: Query, mut t: expr.Tree, set: Setting) fails { expr.Error } {
+    let (all, own) = shelves_of(mut t, set)?
+    q.shelves = all
+    q.own = own
+}
+
+/// The queries of the WITH of what's in `t`, and what each is given.
+fn shelves_of(mut t: expr.Tree, set: Setting) -> (Vec<Shelved>, Vec<(u32, Handed)>) fails { expr.Error } {
+    let all: Vec<Shelved> = []
+    let own: Vec<(u32, Handed)> = []
     for x in t.shelves.clone() {
         let columns: Vec<u32> = []
         for i in 0..t.inner[x.at].columns.len() { columns.push(i.to_u32()) }
         t.spend(std.mem.size_of<Shelved>())?
         let query = compile_inner(mut t, x.at, columns, set)?
         let at_once = if query.inquires() { 1 } else { ENOUGH_ROWS }
-        q.shelves.push(Shelved { number: x.number, query, at_once })
-        q.own.push((x.number, given_to(t, x.at, [])))
+        all.push(Shelved { number: x.number, query, at_once, change: .None, given: .None })
+        own.push((x.number, given_to(t, x.at, [])))
     }
+    (all, own)
 }
 
 /// The same without what it asks. In the order in which Postgres works out what's constant, since that can fail.
 priv fn compile_alone(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
+    if c.froms is .Some(f) && !f.locks.is_empty() {
+        let whole = c.clone()
+        merge_locked(mut whole, mut t, set)?
+        if whole.froms is .Some(all) && locks_tables(all, t) { return compile_locking(whole, all.clone(), mut t, set)? }
+        return compile_reading(whole, mut t, set)?
+    }
+    compile_reading(c, mut t, set)?
+}
+
+/// The same for one that locks no rows itself.
+priv fn compile_reading(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
     let q = Query.empty()
     q.outputs = outputs_of(c.targets)
     q.params = t.params.clone()
@@ -277,7 +285,7 @@ fn Query.columns(q: Query) -> Vec<expr.Place> {
 }
 
 /// Makes it read the rows of steps that give its columns.
-priv fn Query.read_steps(mut q: Query, move steps: Steps) {
+fn Query.read_steps(mut q: Query, move steps: Steps) {
     let columns = q.columns()
     q.move_columns { x => found_at(columns, x) }
     q.source = .Steps { steps: move steps }

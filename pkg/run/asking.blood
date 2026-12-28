@@ -33,7 +33,7 @@ fn Handed.with(g: Handed, x: With) -> With {
     With { params, env: x.env.clone(), most_memory: x.most_memory, most_looks: x.most_looks }
 }
 
-priv fn add_questions(inputs: [expr.Input], mut to: Vec<expr.Question>) { for i in inputs { if i is .Query(q) && !to.contains(q) { to.push(q) } } }
+priv fn add_questions(inputs: [expr.Input], mut to: Vec<expr.Question>) { for i in inputs { if i is .Query(q) && !to.contains(q.whole()) { to.push(q.whole()) } } }
 
 priv fn questions_of(p: Option<expr.Program>, mut to: Vec<expr.Question>) { if p is .Some(q) { add_questions(q.inputs(), mut to) } }
 
@@ -49,6 +49,10 @@ fn Query.questions(q: Query) -> Vec<expr.Question> {
     questions_of(q.having, mut out)
     for p in q.values { add_questions(p.inputs(), mut out) }
     for (_, p) in q.late { add_questions(p.inputs(), mut out) }
+    if q.locking is .Some(l) {
+        questions_of(l.view().filter, mut out)
+        for on in l.view().ons { questions_of(on, mut out) }
+    }
     for k in q.sort { if k.by is .Value { program } { add_questions(program.inputs(), mut out) } }
     questions_of(q.limit, mut out)
     questions_of(q.offset, mut out)
@@ -90,7 +94,9 @@ priv fn Step.questions(x: Step, mut out: Vec<expr.Question>) {
 fn compile_asks(all: [expr.Question], mut t: expr.Tree, set: Setting) -> Vec<Ask> fails { expr.Error } {
     let out: Vec<Ask> = []
     for question in all {
-        let columns: Vec<u32> = if question.gives is .Exists { [] } else { [0] }
+        let columns: Vec<u32> = []
+        let count: u32 = match question.gives { .Exists => 0, .Value | .List => 1, .Part { count, .. } => count }
+        for i in 0..count { columns.push(i) }
         t.spend(std.mem.size_of<Ask>())?
         let query = compile_inner(mut t, question.at, columns, set)?
         let reads: Vec<u32> = []
@@ -136,26 +142,21 @@ priv fn Step.inquires(x: Step) -> bool {
     }
 }
 
-/// Changing rows can't ask yet: a query in there must not see what the statement has changed.
-fn Plan.refuse_questions(p: Plan) fails { expr.Error } {
+/// What its programs ask, but not those of the steps that find its rows.
+fn Edit.questions(e: Edit) -> Vec<expr.Question> {
     let all: Vec<expr.Question> = []
-    match p {
-        .Query(_) => ()
-        .Insert(i) => {
-            if i.returned is .Some(r) { for x in r.values { add_questions(x.inputs(), mut all) } }
-            if i.conflict is .Some(c) && c.view().edit is .Some(e) { e.add_questions_of(mut all) }
-        }
-        .Edit(e) => e.add_questions_of(mut all)
-    }
-    if !all.is_empty() { fail unsupported("subqueries in UPDATE, DELETE and RETURNING", 0) }
-}
-
-priv fn Edit.add_questions_of(e: Edit, mut all: Vec<expr.Question>) {
-    questions_of(e.filter, mut all)
     add_asked_by(e.path, mut all)
+    questions_of(e.filter, mut all)
     for (_, x) in e.set { add_questions(x.inputs(), mut all) }
     if e.returned is .Some(r) { for x in r.values { add_questions(x.inputs(), mut all) } }
-    if e.joined is .Some(j) { for a in j.steps.asks { all.push(a.question) } }
+    all
+}
+
+/// Makes the queries that an INSERT's RETURNING asks.
+fn Returned.ask(mut r: Returned, mut t: expr.Tree, set: Setting) fails { expr.Error } {
+    let all: Vec<expr.Question> = []
+    for x in r.values { add_questions(x.inputs(), mut all) }
+    r.asks = compile_asks(all, mut t, set)?
 }
 
 // ---- at work ----
@@ -180,6 +181,9 @@ struct Asking {
     ended: bool
     items: Vec<types.Items>
     answer: types.Value
+    /// The answer if it's a row, and how many of its values were handed out.
+    row: Vec<types.Value>
+    taken: u32
     /// The answer isn't good any more, whatever it's given.
     is_stale: bool
 }
@@ -187,7 +191,7 @@ struct Asking {
 priv fn Asking.new(question: expr.Question) -> Asking {
     // Two rows are too many for a value, and one is enough to know that there are some.
     let rows = if question.gives is .List { ENOUGH_ROWS } else { 1 }
-    Asking { question, stage: .New, args: [], x: [], reader: Reader.new(), inner: Purse.new(0), purse: Purse.new(0), batch: Batch.of(rows, batch_size(0)), spare: Batch.of(1, 1), ended: false, items: [], answer: .Null, is_stale: false }
+    Asking { question, stage: .New, args: [], x: [], reader: Reader.new(), inner: Purse.new(0), purse: Purse.new(0), batch: Batch.of(rows, batch_size(0)), spare: Batch.of(1, 1), ended: false, items: [], answer: .Null, row: [], taken: 0, is_stale: false }
 }
 
 /// Whether two values are the very same. 1.0 equals 1.00, but doesn't look like it.
@@ -221,6 +225,8 @@ priv fn Asking.turn_to(mut a: Asking, s: store.Store, args: [types.Value]) fails
     a.spare.clear(s)
     a.items.clear()
     a.answer = .Null
+    a.row.clear()
+    a.taken = 0
     a.is_stale = false
     a.ended = false
     a.purse.end_row()
@@ -253,12 +259,12 @@ priv fn Asking.work(mut a: Asking, s: store.Store, mut w: store.Worker, v: Look,
             while a.batch.rows == 0 && a.more(s, mut w, v, mut h, p)? {}
             a.answer = .Bool(a.batch.rows > 0)
         }
-        .Value => {
+        .Value | .Part { .. } => {
             while a.batch.rows == 0 && a.more(s, mut w, v, mut h, p)? {}
             while !a.ended && a.spare.rows == 0 { a.ended = !a.reader.step(s, mut w, v, mut h, p.query, a.x[0], mut a.inner, mut a.spare)? }
             if a.spare.rows > 0 { fail refused("21000", "more than one row returned by a subquery used as an expression") }
             // Its memory stays with the batch.
-            a.answer = if a.batch.rows > 0 { std.mem.replace(mut a.batch.values[0], .Null) } else { .Null }
+            if a.question.gives is .Part { .. } { if a.batch.rows > 0 { a.batch.take(0, mut a.row) } } else { a.answer = if a.batch.rows > 0 { std.mem.replace(mut a.batch.values[0], .Null) } else { .Null } }
         }
         .List => a.gather(s, mut w, v, mut h, p)?
     }
@@ -311,6 +317,7 @@ fn Asking.close(mut a: Asking, s: store.Store) {
     a.spare.clear(s)
     a.items.clear()
     a.answer = .Null
+    a.row.clear()
     a.x.clear()
     a.args.clear()
     a.inner.close(s)
@@ -323,19 +330,32 @@ fn Asking.settle(mut a: Asking, s: store.Store) {
     a.purse.settle(s)
 }
 
+/// Hands out the answer to `q`, or its part of it.
+priv fn Asking.tell(mut a: Asking, s: store.Store, q: expr.Question, mut p: Purse) -> types.Value fails { expr.Error } {
+    a.taken += 1
+    let .Part { column, count } = q.gives else {
+        a.is_stale = q.lasts is .Row
+        return p.copy_of(s, a.answer)?
+    }
+    a.is_stale = q.lasts is .Row && a.taken == count
+    if a.row.is_empty() { .Null } else { p.copy_of(s, a.row[column])? }
+}
+
 /// The answer of a query, which the current row then has. Without one it must wait: `reply` works on it.
 fn Purse.ask(mut p: Purse, s: store.Store, q: expr.Question, args: [types.Value]) -> Option<types.Value> fails { expr.Error } {
+    let whole = q.whole()
     let at = p.asks.len()
-    for i in 0..p.asks.len() { if p.asks[i].question == q { at = i } }
+    for i in 0..p.asks.len() { if p.asks[i].question == whole { at = i } }
     if at == p.asks.len() {
-        p.asks.push(Asking.new(q))
+        p.asks.push(Asking.new(whole))
         p.asks[at].turn_to(s, args)?
     } else if p.asks[at].is_stale || !p.asks[at].is_for(args) {
         p.asks[at].turn_to(s, args)?
     } else if p.asks[at].stage is .Known {
-        p.asks[at].is_stale = q.lasts is .Row
-        p.charge(s, expr.heft(p.asks[at].answer))?
-        return .Some(p.asks[at].answer.clone())
+        let a = std.mem.replace(mut p.asks[at], Asking.new(whole))
+        let v = try a.tell(s, q, mut p)
+        p.asks[at] = move a
+        return .Some(v?)
     }
     p.waits_for = .Some(at)
     .None
@@ -346,7 +366,14 @@ fn Purse.reply(mut p: Purse, s: store.Store, mut w: store.Worker, v: Look, mut h
     let .Some(at) = p.waits_for else { return }
     for a in asks {
         if a.question != p.asks[at].question { continue }
-        p.asks[at].work(s, mut w, v, mut h, a, x, p.most)?
+        p.asks[at].work(s, mut w, v, mut h, a, x, p.most) catch {
+            e: expr.Error => {
+                // It counts only when its row is wanted. Until then others, such as RETURNING, ask with the same purse.
+                p.waits_for = .None
+                fail e
+            }
+            e => fail e
+        }
         p.waits_for = .None
         return
     }

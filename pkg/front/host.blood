@@ -23,6 +23,8 @@ priv struct Seat {
     is_ready: bool
     /// Its time was up, or the server stops, and it hears that next.
     late: Option<Limit>
+    /// Someone who isn't in yet.
+    newcomer: Option<Box<Newcomer>>
 }
 
 /// What a chair's statement is for.
@@ -38,6 +40,8 @@ priv enum Doing {
     /// The place of a portal, how many rows the client wants, and how many it got.
     Portal { p: u64, most: u64, given: u64 }
     Sync
+    /// Finds out who wants to come in.
+    Meet
 }
 
 priv struct Chair {
@@ -82,10 +86,11 @@ priv struct Chair {
 
 /// Whose patience is at an end.
 @derive(Copy, Eq)
-priv enum Limit { Transaction, Statement, Lock, IdleIn, Idle, Stop, Nap }
+priv enum Limit { LogIn, Transaction, Statement, Lock, IdleIn, Idle, Stop, Nap }
 
 fn Limit.error(x: Limit) -> wire.Error {
     match x {
+        .LogIn => fatal("57014", "canceling authentication due to timeout")
         .Transaction => fatal("25P04", "terminating connection due to transaction timeout")
         .IdleIn => fatal("25P03", "terminating connection due to idle-in-transaction timeout")
         .Idle => fatal("57P05", "terminating connection due to idle-session timeout")
@@ -135,14 +140,15 @@ pub fn Host.new(f: Front, at: u64) -> Host {
 /// Each holds a few plans.
 priv const PLAN_SETS: u64 = 16
 
-priv fn Seat.empty() -> Seat { Seat { is_taken: false, is_extra: false, turn: 0, flow: wire.Flow.new(), habits: .None, chair: .None, shelf: [], held: 0, has: 0, due: 0, idle_from: 0, is_ready: false, late: .None } }
+priv fn Seat.empty() -> Seat { Seat { is_taken: false, is_extra: false, turn: 0, flow: wire.Flow.new(), habits: .None, chair: .None, shelf: [], held: 0, has: 0, due: 0, idle_from: 0, is_ready: false, late: .None, newcomer: .None } }
 
 impl server.Engine<Front> for Host {
-    fn opened(mut e: Self, w: Front, id: server.ConnId, is_extra: bool) {
+    fn opened(mut e: Self, w: Front, id: server.ConnId, is_extra: bool, now: u64) {
         while e.seats.len() <= id.at.to_u64() { e.seats.push(Seat.empty()) }
         // Without memory for it, it's one too many.
         let has_room = w.house.store.take_shared(SEAT_COST)
-        e.seats[id.at.to_u64()] = Seat { is_taken: has_room, is_extra: is_extra || !has_room, turn: id.turn, ..Seat.empty() }
+        e.seats[id.at.to_u64()] = Seat { is_taken: has_room, is_extra: is_extra || !has_room, turn: id.turn, idle_from: now, ..Seat.empty() }
+        e.keep_time(w, id, now)
     }
 
     fn take(mut e: Self, w: Front, id: server.ConnId, at: server.Moment, input: [u8], mut out: std.bytes.Bytes) -> server.Took {
@@ -162,7 +168,7 @@ impl server.Engine<Front> for Host {
             let id = server.ConnId.of(first.0.1)
             let i = id.at.to_u64()
             e.seats[i].due = 0
-            let .Some(x) = e.limit_of(id) else { continue }
+            let .Some(x) = e.limit_of(w.login_time, id) else { continue }
             if x.1 is .Nap {
                 if e.seats[i].chair is .Some(c) {
                     e.chairs[c].naps = 0
@@ -185,6 +191,7 @@ impl server.Engine<Front> for Host {
     fn closed(mut e: Self, w: Front, id: server.ConnId) {
         e.begin_turn(w, id)
         let was = std.mem.replace(mut e.seats[id.at.to_u64()], Seat.empty())
+        if was.newcomer is .Some(_) { w.house.store.give_shared(NEWCOMER_COST) }
         if was.due > 0 { let _ = e.dues.remove((was.due, id.raw())) }
         if std.mem.take(mut was.habits) is .Some(h) {
             let mine = h
@@ -294,7 +301,7 @@ priv fn Host.must_end(e: Host, id: server.ConnId) -> Option<Limit> {
 priv fn Host.end_for(mut e: Host, w: Front, id: server.ConnId, why: Limit, mut out: std.bytes.Bytes) -> server.Next {
     let i = id.at.to_u64()
     // Someone who hasn't logged in yet may not even speak our language.
-    if why is .Stop && e.seats[i].chair.is_none() && e.seats[i].habits.is_none() { return .Close }
+    if why is .Stop | .LogIn && e.seats[i].chair.is_none() && e.seats[i].habits.is_none() { return .Close }
     if e.seats[i].chair is .Some(c) && e.is_within_row(c) { return .Close }
     e.break_off(w, id, why.error(), mut out)
 }
@@ -307,7 +314,7 @@ priv fn Host.keep_time(mut e: Host, w: Front, id: server.ConnId, now: u64) {
     if !e.seats[i].is_taken { return }
     if e.seats[i].is_ready && e.seats[i].idle_from == 0 { e.seats[i].idle_from = now }
     if e.seats[i].chair is .Some(c) { e.note_limits(w, c, now, false) }
-    let due: u64 = if e.limit_of(id) is .Some(x) { x.0 } else { 0 }
+    let due: u64 = if e.limit_of(w.login_time, id) is .Some(x) { x.0 } else { 0 }
     let was = e.seats[i].due
     if due == was { return }
     if was > 0 { let _ = e.dues.remove((was, id.raw())) }
@@ -348,9 +355,10 @@ priv fn Host.starts(mut e: Host, w: Front, c: u64, at: server.Moment) {
 priv fn later(from: u64, limit: u64) -> u64 { (try from.checked_add(limit)).ok() ?? std.u64.MAX }
 
 /// The first limit that a connection meets if nothing changes, and when.
-priv fn Host.limit_of(e: Host, id: server.ConnId) -> Option<(u64, Limit)> {
+priv fn Host.limit_of(e: Host, login_time: u64, id: server.ConnId) -> Option<(u64, Limit)> {
     let i = id.at.to_u64()
     let Seat { chair, is_ready, idle_from, .. } = e.seats[i]
+    if e.seats[i].newcomer is .Some(_) || chair is .None && e.seats[i].habits is .None { return .Some((later(idle_from, login_time), .LogIn)) }
     let .Some(c) = chair else {
         if !is_ready { return .None }
         let limit = if e.seats[i].habits is .Some(h) { h.limits().idle } else { 0 }
@@ -419,7 +427,7 @@ priv fn Host.free_chair(mut e: Host, w: Front) -> u64 fails { expr.Error } {
 }
 
 /// Gives the chair to others once no transaction is open.
-priv fn Host.stand(mut e: Host, w: Front, id: server.ConnId, c: u64) {
+fn Host.stand(mut e: Host, w: Front, id: server.ConnId, c: u64) {
     e.settle(w, c)
     e.chairs[c].talk.rest(w.house)
     if !e.chairs[c].talk.is_free() { return }
@@ -540,7 +548,7 @@ priv fn Host.hear(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, m
             wire.push_refusal(mut out)
             .More
         }
-        .Startup(s) => e.log_in(w, id, s, mut out)
+        .Startup(s) => e.log_in(w, id, at, s, mut out)
         .Cancel { process, key } => {
             w.cancel(process, key)
             .Close
@@ -574,12 +582,15 @@ priv fn Host.hear(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, m
             if x.severity is .Fatal | .Panic | .Log { return e.break_off(w, id, x, mut out) }
             e.go_wrong(w, id, at, error_from(x), mut out)
         }
-        .Password(_) | .SaslStart { .. } | .SaslReply(_) | .SaslBroken(_) => e.break_off(w, id, fatal("08P01", "nobody asked for a password"), mut out)
+        .Password(_) => e.break_off(w, id, fatal("08P01", "nobody asked for a password"), mut out)
+        .SaslStart { mechanism, response } => e.hear_first(w, id, std.text.from_utf8_lossy(mechanism), response, mut out)
+        .SaslReply(said) => e.hear_secret(w, id, said, mut out)
+        .SaslBroken(x) => e.break_off(w, id, x, mut out)
     }
 }
 
 /// Tells why, and closes.
-priv fn Host.break_off(mut e: Host, w: Front, id: server.ConnId, x: wire.Error, mut out: std.bytes.Bytes) -> server.Next {
+fn Host.break_off(mut e: Host, w: Front, id: server.ConnId, x: wire.Error, mut out: std.bytes.Bytes) -> server.Next {
     e.note_error(w, x)
     let flow = e.seats[id.at.to_u64()].flow
     let _ = flow.failed(mut out, x.report())
@@ -587,7 +598,8 @@ priv fn Host.break_off(mut e: Host, w: Front, id: server.ConnId, x: wire.Error, 
     .Close
 }
 
-priv fn Host.log_in(mut e: Host, w: Front, id: server.ConnId, s: wire.Startup, mut out: std.bytes.Bytes) -> server.Next {
+/// Lets a client in, or asks for a password first.
+priv fn Host.log_in(mut e: Host, w: Front, id: server.ConnId, at: server.Moment, s: wire.Startup, mut out: std.bytes.Bytes) -> server.Next {
     let i = id.at.to_u64()
     e.seats[i].flow.negotiate(mut out, s)
     if e.seats[i].is_extra { return e.break_off(w, id, fatal("53300", "sorry, too many clients already"), mut out) }
@@ -596,19 +608,29 @@ priv fn Host.log_in(mut e: Host, w: Front, id: server.ConnId, s: wire.Startup, m
         .Err(x) => return e.break_off(w, id, x, mut out)
     }
     if !guest.habits.pay(w.house.store) { return e.break_off(w, id, fatal("53200", "out of memory"), mut out) }
-    let start = out.len()
-    e.seats[i].flow.accept(mut out)
-    if (try push_welcome(mut out, guest)) is .Err(x) {
-        out.truncate(start)
-        guest.habits.free(w.house.store)
-        return e.break_off(w, id, wire.Error { severity: .Fatal, ..x }, mut out)
+    let Guest { habits, all, user } = move guest
+    e.seats[i].habits = .Some(habits)
+    if !w.house.store.take_shared(NEWCOMER_COST) { return e.break_off(w, id, fatal("53200", "out of memory"), mut out) }
+    e.seats[i].newcomer = .Some(Box.new(Newcomer { all, user, refusal: .None, stage: .Unknown }))
+    let c = match try e.sit(w, id) {
+        .Ok(c) => c
+        .Err(x) => return e.break_off(w, id, fatal(x.code, x.message), mut out)
     }
+    e.chairs[c].doing = .Meet
+    e.starts(w, c, at)
+    e.chairs[c].talk.meet(e.until(c, at))
+    e.go_on(w, id, c, at, mut out)
+}
+
+/// The client is in.
+fn Host.let_in(mut e: Host, w: Front, id: server.ConnId, x: Newcomer, mut out: std.bytes.Bytes) fails { wire.Error } {
+    let i = id.at.to_u64()
+    e.seats[i].flow.accept(mut out)
+    push_welcome(mut out, x)?
     let key = w.key_of(e.at, id)
     let shown: [u8] = key
     wire.push_key(mut out, process_of(e.at, id), shown[..e.seats[i].flow.key_len()])
-    e.seats[i].habits = .Some(guest.habits)
     e.ready(w, id, mut out)
-    .More
 }
 
 /// The client may go on. If no transaction is open, its chair is free.
@@ -691,12 +713,14 @@ priv fn Host.fail_now(mut e: Host, w: Front, id: server.ConnId, x: expr.Error, m
 
 /// Goes on with what the client asked for, for as long as it's this connection's turn.
 priv fn Host.go_on(mut e: Host, w: Front, id: server.ConnId, c: u64, at: server.Moment, mut out: std.bytes.Bytes) -> server.Next {
+    e.chairs[c].talk.client.tell_time(now_of(at))
     loop {
         let is_late = !e.chairs[c].sending.is_empty()
         if !is_late && !e.chairs[c].talk.is_busy() {
             if e.proceed(w, id, c, at, mut out) is .Some(next) { return next }
             continue
         }
+        if !is_late { e.batch.take_at_most(e.rows_to_lock(c)) }
         let got: session.Step = if is_late { .Slice } else { e.chairs[c].talk.step(w.house, w, mut e.w, mut e.batch) }
         // Also when it stopped: whatever is there by then is right.
         let handed = try e.pass_on(w, c, is_late, mut got, mut out)
@@ -725,7 +749,7 @@ priv fn Host.go_on(mut e: Host, w: Front, id: server.ConnId, c: u64, at: server.
                     continue
                 }
                 if got is .Slice { e.tell_notices(c, mut out) }
-                if got is .Slice || out.len() >= server.CHUNK { return .More }
+                if got is .Slice || out.len() >= server.CHUNK || e.chairs[c].talk.client.wants_time() { return .More }
             }
             .Wait => {
                 if e.chairs[c].talk.client.nap() is .Some(nap) && e.chairs[c].naps == 0 { e.chairs[c].naps = later(at.clock, session.nap_from(nap, now_of(at))) }
@@ -750,10 +774,10 @@ priv fn Host.go_on(mut e: Host, w: Front, id: server.ConnId, c: u64, at: server.
                     }
                     continue
                 }
-                e.chairs[c].doing = .Nothing
+                let is_new = std.mem.replace(mut e.chairs[c].doing, .Nothing) is .Meet
                 e.tell_notices(c, mut out)
                 e.settle(w, c)
-                return e.fail_now(w, id, error, mut out)
+                return if is_new { e.break_off(w, id, fatal(error.code, error.message), mut out) } else { e.fail_now(w, id, error, mut out) }
             }
             .Done { tag } => {
                 if std.mem.take(mut e.chairs[c].ahead) is .Some(p) {
@@ -764,7 +788,7 @@ priv fn Host.go_on(mut e: Host, w: Front, id: server.ConnId, c: u64, at: server.
                 let says = tag.clone()
                 if (try e.finish_copy(c, mut out)) is .Err(x) { return e.break_off(w, id, x, mut out) }
                 e.end_copy(w, c)
-                if (try e.finished(w, id, c, says, mut out)) is .Err(x) { return e.break_off(w, id, x, mut out) }
+                if (try e.finished(w, id, c, at, says, mut out)) is .Err(x) { return e.break_off(w, id, x, mut out) }
                 // A `Sync` gives the chair back, and then it may be gone.
                 if e.chair_of(id).is_none() { return .More }
             }
@@ -787,7 +811,7 @@ priv fn Host.proceed(mut e: Host, w: Front, id: server.ConnId, c: u64, at: serve
             let kind = e.chairs[c].talk.kind(e.chairs[c].at)
             // A simple query runs in a portal without a name, but a failed transaction doesn't get that far.
             if (kind is .Leaves || !(e.chairs[c].talk.client.state() is .Failed)) && e.portal_of(c, "") is .Some(p) { e.drop_portal(w, c, p) }
-            if kind is .Changes && e.read_ahead(w, c, at) { return .None }
+            if e.read_ahead(w, c, at, kind) { return .None }
             if std.mem.replace(mut e.chairs[c].must_ask, false) {
                 let text = std.mem.take(mut e.chairs[c].text)
                 let _ = e.chairs[c].talk.ask(w.house, mut e.plans, text, [])
@@ -807,7 +831,7 @@ priv fn Host.proceed(mut e: Host, w: Front, id: server.ConnId, c: u64, at: serve
 }
 
 /// What ran is over, and says this.
-priv fn Host.finished(mut e: Host, w: Front, id: server.ConnId, c: u64, tag: str, mut out: std.bytes.Bytes) fails { wire.Error } {
+priv fn Host.finished(mut e: Host, w: Front, id: server.ConnId, c: u64, at: server.Moment, tag: str, mut out: std.bytes.Bytes) fails { wire.Error } {
     match e.chairs[c].doing {
         .Query => {
             e.wind_up(c, tag, mut out)?
@@ -830,6 +854,10 @@ priv fn Host.finished(mut e: Host, w: Front, id: server.ConnId, c: u64, tag: str
         .Sync => {
             e.chairs[c].doing = .Nothing
             e.ready(w, id, mut out)
+        }
+        .Meet => {
+            e.chairs[c].doing = .Nothing
+            e.judge(w, id, c, at, mut out)?
         }
         .Refuse | .Nothing => e.chairs[c].doing = .Nothing
     }
@@ -944,10 +972,18 @@ priv fn Host.keep_written(mut e: Host, w: Front, c: u64, p: u64, binary: [bool],
     if !is_kept { fail expr.Error { hint: "Read the other queries' rows to the end first, or ask for fewer.", ..expr.out_of_memory() } }
 }
 
+/// Rows that are locked and then not wanted would keep others from them. `.None` if as many as fit may come.
+priv fn Host.rows_to_lock(e: Host, c: u64) -> Option<u64> {
+    if e.chairs[c].ahead is .Some(_) { return .None }
+    let .Portal { p, most, given } = e.chairs[c].doing else { return .None }
+    if most == std.u64.MAX || !(e.chairs[c].portals[p].from.kind is .Some(.Locks)) { return .None }
+    .Some(std.num.max(most - given - e.chairs[c].portals[p].waiting, 1))
+}
+
 /// Whether a query that's still being read has as many rows as the client wants for now.
 priv fn Host.has_enough(e: Host, c: u64) -> bool {
     if e.chairs[c].ahead is .Some(_) || !e.chairs[c].talk.is_busy() { return false }
-    if e.chairs[c].doing is .Portal { p, most, given } { e.chairs[c].portals[p].from.kind is .Some(.Reads) && given + e.chairs[c].portals[p].waiting >= most } else { false }
+    if e.chairs[c].doing is .Portal { p, most, given } { e.chairs[c].portals[p].can_pause() && given + e.chairs[c].portals[p].waiting >= most } else { false }
 }
 
 priv fn Host.wind_up(mut e: Host, c: u64, tag: str, mut out: std.bytes.Bytes) fails { wire.Error } {
@@ -1332,7 +1368,7 @@ priv fn Host.go_on_with(mut e: Host, w: Front, id: server.ConnId, c: u64, p: u64
         }
         .Ready => {
             e.chairs[c].portals[p].stage = .Ready
-            if !(e.chairs[c].portals[p].from.kind is .Some(.Changes)) || !e.read_ahead(w, c, at) {
+            if !e.read_ahead(w, c, at, e.chairs[c].portals[p].from.kind ?? .Minds) {
                 if e.start_portal(w, c, p, at) { e.look_for_dropped(id, c, 0) }
             }
             .None
@@ -1350,11 +1386,11 @@ priv fn Host.start_portal(mut e: Host, w: Front, c: u64, p: u64, at: server.Mome
     true
 }
 
-/// Starts to read a portal to its end, if there's one that hasn't seen everything yet. What comes next in the same
+/// Starts to read a portal to its end, if there's one that hasn't seen everything yet and what comes `next` in the same
 /// transaction would change what it sees.
-priv fn Host.read_ahead(mut e: Host, w: Front, c: u64, at: server.Moment) -> bool {
+priv fn Host.read_ahead(mut e: Host, w: Front, c: u64, at: server.Moment, next: session.Kind) -> bool {
     for p in 0..e.chairs[c].portals.len() {
-        if !e.chairs[c].portals[p].reads_later() { continue }
+        if !e.chairs[c].portals[p].must_read_before(next) { continue }
         match std.mem.replace(mut e.chairs[c].portals[p].stage, .Over) {
             .Paused { aside } => e.chairs[c].talk.take_up(aside)
             _ => {

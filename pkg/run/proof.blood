@@ -1,0 +1,200 @@
+/// Making sure that the rows a table has already keep to what ALTER TABLE asks of them from now on.
+///
+/// The table is held until the transaction ends. Others can only change rows meanwhile if they keep to all of it already,
+/// so what was looked at once stays right.
+namespace run
+
+/// What to make sure of: columns that mustn't be null, and the places of checks and foreign keys.
+struct Duty { nulls: Vec<u32> = [], checks: Vec<u64> = [], foreign: Vec<u64> = [] }
+
+/// A foreign key and the table it refers to.
+priv struct Relation { rule: u64, parent: catalog.Table, tie: Tie }
+
+struct Proof {
+    shape: Shape
+    /// The columns that mustn't be null.
+    nulls: Vec<u32>
+    checks: Vec<Check>
+    machines: Vec<expr.Machine>
+    sweep: Sweep
+    /// To look at the rows as they were in this snapshot instead. A mistake there is another transaction's doing.
+    kept: Option<store.Snapshot>
+    c: Current
+    /// Whether `c` has turned to the sweep's row, and how many of `checks` and then `relations` that row passed.
+    turned: bool
+    passed: u64
+    relations: Vec<Relation>
+    /// The key that it's looking for in a relation's index, and the row there.
+    sought: Option<Vec<u8>>
+    there: Vec<u8>
+    purse: Purse
+    /// What the programs take.
+    weight: u64
+}
+
+fn Proof.new(s: store.Store, chores: catalog.Chores, duty: Duty, kept: Option<store.Snapshot>, most_memory: u64) -> Proof fails { expr.Error } {
+    let t = chores.table
+    let x = Proof { shape: Shape.new(t)?, nulls: duty.nulls.clone(), checks: [], machines: [], sweep: Sweep.new(t.tree), kept, c: Current.new(), turned: false, passed: 0, relations: [], sought: .None, there: [], purse: Purse.new(most_memory), weight: 0 }
+    if (try x.prepare(s, chores, duty)) is .Err(e) {
+        x.close(s)
+        fail e
+    }
+    x
+}
+
+priv fn Proof.prepare(mut x: Proof, s: store.Store, chores: catalog.Chores, duty: Duty) fails { expr.Error } {
+    let t = chores.table
+    for i in duty.foreign {
+        let .Some(f) = t.rules[i].foreign else { fail damaged(t) }
+        let parent = t.clone()
+        for p in chores.parents { if p.id == f.view().table { parent = p.clone() } }
+        if parent.id != f.view().table { fail damaged(t) }
+        x.relations.push(Relation { rule: i, tie: tie_to(parent, t.rules[i], f.view(), t.stamp)?, parent })
+    }
+    for i in duty.checks {
+        let program = paid_check(s, t, t.rules[i], mut x.purse)?
+        x.weight += program.weight()
+        x.machines.push(expr.Machine.new(program, []))
+        x.checks.push(Check { name: t.rules[i].name.clone(), program: move program, holds: true })
+    }
+}
+
+/// Makes a check's program with memory that's asked for first. It has to be guessed: if it's too little, try again with
+/// more.
+priv fn paid_check(s: store.Store, t: catalog.Table, r: catalog.Rule, mut p: Purse) -> expr.Program fails { expr.Error } {
+    let most = TO_PLAN
+    loop {
+        p.must(s, most)?
+        let got = try t.check_program(r, most)
+        p.give(most)
+        match move got {
+            .Ok(.Some(x)) => {
+                p.must(s, x.weight())?
+                return move x
+            }
+            .Ok(.None) => fail damaged(t)
+            .Err(e) => if e.code != "53200" { fail e }
+        }
+        most *= 4
+    }
+}
+
+/// Goes on until all rows were seen, or says which rule one breaks. If it stops, do it again.
+fn Proof.attempt(mut x: Proof, s: store.Store, mut w: store.Worker, txn: u64, until: u64, env: types.Env) -> Option<expr.Error> fails { store.Stop } {
+    try {
+        while !x.look(s, mut w, txn, until, With { params: [], env: env.clone(), most_memory: 0 })? {}
+        .None
+    } catch {
+        e: expr.Error => .Some(e)
+        _ => ?
+    }
+}
+
+/// False after it had to begin a row again.
+priv fn Proof.look(mut x: Proof, s: store.Store, mut w: store.Worker, txn: u64, until: u64, how: With) -> bool fails { store.Stop, expr.Error } {
+    if x.kept is .Some(at) {
+        x.read_rows(s, mut w, store.View { at, txn }, how)?
+        return true
+    }
+    let v = x.sweep.view(s, txn, until)
+    x.read_rows(s, mut w, v, how) catch {
+        store.Stop.TimedOut => {
+            x.sweep.renew(s)
+            x.end_row()
+            return false
+        }
+        store.Stop.Again => {
+            x.sweep.let_go(s)
+            fail store.Stop.Again
+        }
+        e => fail e
+    }
+    x.sweep.let_go(s)
+    true
+}
+
+priv fn Proof.end_row(mut x: Proof) {
+    x.turned = false
+    x.passed = 0
+    x.sought = .None
+    x.c.let_go()
+    x.purse.end_row()
+}
+
+priv fn Proof.read_rows(mut x: Proof, s: store.Store, mut w: store.Worker, v: store.View, how: With) fails { store.Stop, expr.Error } {
+    while x.sweep.scan.ready(s, mut w, v)? {
+        let .Some(body) = x.sweep.scan.body() else { fail damaged(x.shape.table) }
+        if !x.turned {
+            let empty = x.shape.first_null(body, x.nulls)?
+            if empty is .Some(column) { fail if x.kept is .Some(_) { lost_to("update") } else { nulls_in(x.shape.table, column) } }
+            x.c.turn_to(x.shape, x.sweep.scan.key(), x.checks.len() + x.relations.len() > 0 && x.shape.key.len() > 0)?
+            x.turned = true
+        }
+        while x.passed < x.checks.len() {
+            let i = x.passed
+            x.c.work_out(s, v, x.shape, body, x.checks[i].program, mut x.machines[i], how, mut x.purse)?
+            if x.machines[i].value(x.checks[i].program) is .Bool(false) { fail broken_by_some(x.shape.table, x.checks[i]) }
+            x.passed += 1
+        }
+        while x.passed < x.checks.len() + x.relations.len() {
+            x.relate(s, mut w, v, body, x.passed - x.checks.len(), how.env)?
+            x.sought = .None
+            x.passed += 1
+        }
+        x.end_row()
+        x.sweep.pass()
+        if x.purse.is_tired() { fail .Again }
+    }
+}
+
+/// Makes sure that what the row refers to is there. Nobody can take it away afterwards: whoever deletes a key looks for
+/// rows that refer to it, and finds this one.
+priv fn Proof.relate(mut x: Proof, s: store.Store, mut w: store.Worker, v: store.View, body: [u8], i: u64, env: types.Env) fails { store.Stop, expr.Error } {
+    let rule = x.shape.table.rules[x.relations[i].rule].clone()
+    if x.sought is .None {
+        let values = x.c.values(s, v, x.shape, body, rule.columns, mut x.purse)?
+        if refers_to_none(rule, values) { return }
+        x.sought = x.relations[i].tie.key_for(s, values, env, mut x.purse)?
+        if x.sought is .None { fail refers_to_nothing(x.shape.table, rule, x.relations[i].parent, values, env) }
+    }
+    let .Some(key) = std.mem.take(mut x.sought) else { return }
+    let tree = x.relations[i].tie.tree
+    let found = try s.read(mut w, v, tree, key, mut x.there)
+    if found is .Err(stop) {
+        x.sought = .Some(key)
+        fail stop
+    }
+    if found is .Ok(true) { return }
+    let values = x.c.values(s, v, x.shape, body, rule.columns, mut x.purse)?
+    fail refers_to_nothing(x.shape.table, rule, x.relations[i].parent, values, env)
+}
+
+/// The first of these columns that has a null in this row.
+fn Shape.first_null(shape: Shape, body: [u8], columns: [u32]) -> Option<u32> fails { expr.Error } {
+    if columns.is_empty() { return .None }
+    let r = (try row.Row.open(shape.layout, body)).ok() ?? fail damaged(shape.table)
+    for column in columns {
+        let field = (try r.field(column.to_u64())).ok() ?? fail damaged(shape.table)
+        if field is .Null || field is .Missing && shape.table.columns[column].missing.is_none() { return .Some(column) }
+    }
+    .None
+}
+
+priv fn nulls_in(t: catalog.Table, column: u32) -> expr.Error {
+    let name = t.columns[column].name.clone()
+    let e = refused("23502", "column \"$name\" of relation \"${t.name}\" contains null values")
+    e.about = [expr.About { schema: t.schema.clone(), table: t.name.clone(), column: name }]
+    e
+}
+
+priv fn broken_by_some(t: catalog.Table, c: Check) -> expr.Error {
+    let e = refused("23514", "check constraint \"${c.name}\" of relation \"${t.name}\" is violated by some row")
+    e.about = [expr.About { schema: t.schema.clone(), table: t.name.clone(), constraint: c.name.clone() }]
+    e
+}
+
+fn Proof.close(mut x: Proof, s: store.Store) {
+    x.sweep.let_go(s)
+    x.purse.give(std.mem.replace(mut x.weight, 0))
+    x.purse.close(s)
+}

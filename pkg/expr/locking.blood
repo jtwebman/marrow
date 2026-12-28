@@ -1,0 +1,150 @@
+/// FOR UPDATE and the like: which tables of a query have their rows locked, and how.
+namespace expr
+
+/// How the rows of one of the scope's tables are locked.
+@derive(Copy)
+pub struct RowLock { pub at: u32, pub strength: sql.Lock.Strength, pub wait: sql.Lock.Wait }
+
+/// How such a clause is written.
+pub fn lock_clause(how: sql.Lock.Strength) -> str {
+    match how {
+        .Update => "FOR UPDATE"
+        .NoKeyUpdate => "FOR NO KEY UPDATE"
+        .Share => "FOR SHARE"
+        .KeyShare => "FOR KEY SHARE"
+    }
+}
+
+/// Something in a FROM, and its place among the scope's tables. A join has none.
+priv struct LockItem { id: sql.Id<sql.From>, at: Option<u32> }
+
+/// Everything in a FROM, each part of a join before the join. `next` is the place that the first table has.
+priv fn lock_items(ast: sql.Ast, list: sql.List<sql.From>, next: u64) -> Vec<LockItem> {
+    let out: Vec<LockItem> = []
+    let place = next.to_u32()
+    for i in 0..list.len { add_lock_items(ast, ast.item(list, i), mut place, mut out) }
+    out
+}
+
+priv fn add_lock_items(ast: sql.Ast, id: sql.Id<sql.From>, mut place: u32, mut out: Vec<LockItem>) {
+    if ast.from(id).source is .Join { left, right, .. } {
+        add_lock_items(ast, left, mut place, mut out)
+        add_lock_items(ast, right, mut place, mut out)
+        out.push(LockItem { id, at: .None })
+        return
+    }
+    out.push(LockItem { id, at: .Some(place) })
+    place += 1
+}
+
+/// Why the rows of a query can't be locked, or "": each of them must be one row of every table.
+priv fn no_locks(s: sql.Select, c: Checked) -> str {
+    let .Query { distinct, having, group_by, .. } = s.body else { return "not allowed with UNION/INTERSECT/EXCEPT" }
+    if !(distinct is .No) { return "not allowed with DISTINCT clause" }
+    if group_by.len > 0 { return "not allowed with GROUP BY clause" }
+    if having.is_some() { return "not allowed with HAVING clause" }
+    if c.is_total { return "not allowed with aggregate functions" }
+    if !c.sets.is_empty() { return "not allowed with set-returning functions in the target list" }
+    ""
+}
+
+/// Refuses a lock on what isn't a plain query, such as VALUES or one side of a UNION.
+fn Binder.refuse_locks(b: Binder, s: sql.Select, why: str) fails { Error } {
+    if s.locks.len > 0 { fail b.error("0A000", "${lock_clause(b.ast.lock(s.locks, 0).strength)} $why", sql.NOWHERE) }
+}
+
+/// Finds the tables whose rows the query locks. The first of its FROM is the scope's table `first`.
+fn Binder.check_locks(mut b: Binder, s: sql.Select, c: Checked, first: u64, mut f: Froms) fails { Error } {
+    let .Query { sources, .. } = s.body else { return }
+    if s.locks.len == 0 { return }
+    let items = lock_items(b.ast, sources, first)
+    for i in 0..s.locks.len {
+        let x = b.ast.lock(s.locks, i)
+        let clause = lock_clause(x.strength)
+        let why = no_locks(s, c)
+        if !why.is_empty() { fail b.error("0A000", "$clause is $why", sql.NOWHERE) }
+        for item in items { if x.tables.len == 0 && item.at is .Some(at) { b.lock_any(item.id, at, x, mut f)? } }
+        for k in 0..x.tables.len { b.lock_named(items, b.ast.item(x.tables, k), x, mut f)? }
+    }
+    let any = false
+    for x in f.locks { any = any || !(b.now.scope.tables[x.at].origin is .Query { at } && !b.now.inner[at].tree.locks_rows) }
+    b.now.locks_rows = any
+}
+
+/// Locks a table that no OF names. What isn't one has nothing to lock.
+priv fn Binder.lock_any(mut b: Binder, id: sql.Id<sql.From>, at: u32, x: sql.Lock, mut f: Froms) fails { Error } {
+    match b.ast.from(id).source {
+        .Table { .. } => if b.ast.with_named(id).is_none() { f.lock(RowLock { at, strength: x.strength, wait: x.wait }) }
+        .Subquery { select, .. } => {
+            let .Query { at: inner } = b.now.scope.tables[at].origin else { return }
+            if pass_on(b.ast, select, x, mut b.now.inner[inner])? { f.lock(RowLock { at, strength: x.strength, wait: x.wait }) }
+        }
+        .Join { .. } | .Function { .. } => ()
+    }
+}
+
+/// Locks the rows of a query in a FROM as the one around it asks: those of all its tables. False if there's nothing in it
+/// that an outer join could leave out: a simple query without tables is as good as its values.
+priv fn pass_on(ast: sql.Ast, id: sql.Id<sql.Select>, x: sql.Lock, mut to: Inner) -> bool fails { Error } {
+    let s = ast.select(id)
+    if s.body is .Values { .. } { return s.with.len > 0 || s.order_by.len > 0 || s.limit.is_some() || s.offset.is_some() }
+    let why = no_locks(s, to.query)
+    if !why.is_empty() { fail broken("0A000", "${lock_clause(x.strength)} is $why", 0) }
+    let is_simple = to.is_simple(s)
+    let (.Query { sources, .. }, .Some(f)) = (s.body, std.mem.take(mut to.query.froms)) else { return !is_simple }
+    for item in lock_items(ast, sources, 0) {
+        let .Some(at) = item.at else { continue }
+        match ast.from(item.id).source {
+            .Table { .. } => if ast.with_named(item.id).is_some() { continue }
+            .Subquery { select, .. } => {
+                let .Query { at: inner } = to.tree.origins[at] else { continue }
+                if !pass_on(ast, select, x, mut to.tree.inner[inner])? { continue }
+                if to.tree.inner[inner].tree.locks_rows { to.tree.locks_rows = true }
+                f.lock(RowLock { at, strength: x.strength, wait: x.wait })
+                continue
+            }
+            .Join { .. } | .Function { .. } => continue
+        }
+        f.lock(RowLock { at, strength: x.strength, wait: x.wait })
+        to.tree.locks_rows = true
+    }
+    f.may_merge = is_simple && !f.locks.is_empty()
+    let has_any = !is_simple || !f.locks.is_empty()
+    to.query.froms = .Some(f)
+    has_any
+}
+
+priv fn Binder.lock_named(mut b: Binder, items: [LockItem], named: sql.Id<sql.From>, x: sql.Lock, mut f: Froms) fails { Error } {
+    let clause = lock_clause(x.strength)
+    let from = b.ast.from(named)
+    let .Table { name: path, .. } = from.source else { return }
+    if path.len != 1 { fail b.error("42601", "$clause must specify unqualified relation names", from.at) }
+    let name: str = b.ast.name(path, 0).to_owned()
+    for item in items {
+        let known: Option<str> = if b.ast.from(item.id).alias is .Some(a) { .Some(b.ast.text(a.name).to_owned()) } else if item.at is .Some(at) && !b.now.scope.tables[at].nameless { .Some(b.now.scope.tables[at].name.clone()) } else { .None }
+        if !(known is .Some(own) && own == name) { continue }
+        let what = match b.ast.from(item.id).source {
+            .Join { .. } => "a join"
+            .Function { .. } => "a function"
+            .Table { .. } if b.ast.with_named(item.id).is_some() => "a WITH query"
+            _ => ""
+        }
+        if !what.is_empty() { fail b.error("0A000", "$clause cannot be applied to $what", from.at) }
+        if item.at is .Some(at) { b.lock_any(item.id, at, x, mut f)? }
+        return
+    }
+    fail b.error("42P01", "relation \"$name\" in $clause clause not found in FROM clause", from.at)
+}
+
+priv fn force_of(how: sql.Lock.Strength) -> u8 { match how { .KeyShare => 0, .Share => 1, .NoKeyUpdate => 2, .Update => 3 } }
+
+/// Of several clauses for one table the strongest counts, and the one that has the least patience.
+priv fn Froms.lock(mut f: Froms, x: RowLock) {
+    for i in 0..f.locks.len() {
+        if f.locks[i].at != x.at { continue }
+        if force_of(x.strength) > force_of(f.locks[i].strength) { f.locks[i].strength = x.strength }
+        if x.wait is .NoWait || f.locks[i].wait is .Wait { f.locks[i].wait = x.wait }
+        return
+    }
+    f.locks.push(x)
+}

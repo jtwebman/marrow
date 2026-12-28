@@ -48,15 +48,17 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 
 ## Changing rows
 
-- **A statement never sees its own changes.** `INSERT .. SELECT` from the same table collects its rows first, and an `UPDATE` that changes the key finds all its rows first.
-- **Read committed:** each statement has its own snapshot. If someone changed a row after it, the statement waits for them, takes the row as it is now, checks `WHERE` again and works out the new values again. If they gave it another key, it's followed there, however often it moved (R41 and R42 in `storage.md`). A row that was deleted is gone, even if another one has its key by now.
+- **A statement never sees its own changes.** `INSERT .. SELECT` from the same table collects its rows first, and an `UPDATE` that changes the key finds all its rows first. Queries in `SET`, `WHERE`, `RETURNING` and `DO UPDATE` run while rows change, so they leave the statement's own changes out: such a statement gets a step of its own (`Txn.next_step`), and its queries look with `Sight.view`, which hides that step.
+- **Queries** are asked as in a `SELECT` (see "Queries in queries"): one that's given nothing runs once, one that counts on the row runs again if what it's given changes. `SET (a, b) = (SELECT ..)` asks once for both. A `WITH` in front works as in a query, and doesn't see the table that changes.
+- **Statements in `WITH` that change rows** (`WITH gone AS (DELETE .. RETURNING ..) INSERT INTO archive SELECT * FROM gone`) are the parts of one statement (`pkg/run/parts.blood`). All parts see the tables as they were before it, so what one did shows to the others only through its `RETURNING`. Each runs to its end, even if nobody reads it. One that's read runs as soon as somebody wants a row of it, and its rows wait in memory or in the temporary file. The others run at the end, the last one first, as in Postgres. The number of rows in the answer (`INSERT 0 5`) is that of the statement behind the `WITH`.
+- **Two parts and one row:** the first to come to a row changes it, and the other passes over it. Which one that is isn't settled, in Postgres either, so don't write such statements. A key that a part deleted is free for the parts that read its rows.
+- **Read committed:** each statement has its own snapshot. If someone changed a row after it, the statement waits for them, takes the row as it is now, checks `WHERE` again and works out the new values again. Queries that count on the row are asked again with its new values, still under the statement's snapshot, and the others keep their answer, as in Postgres. So of several workers with `UPDATE jobs .. WHERE id = (SELECT id .. LIMIT 1)`, one gets the job, and the others must also check that it's still free (`AND state = 'new'`). If they gave it another key, it's followed there, however often it moved (R41 and R42 in `storage.md`). A row that was deleted is gone, even if another one has its key by now.
 - **Each row is changed once, though our own changes always show.** A row that the statement puts under a key further on could be met there again, or hide the row that its snapshot shows there. So a statement that changes keys finds all its rows first. The same goes for one that changes what the index it goes by holds. Any other goes through the table as it changes it, until it has to follow a row to another key: then it finds the rest first too. Keys that it takes from a row someone else moved away or deleted are remembered, and that row, if it was found, is followed from there.
-- **`FOR UPDATE` isn't there yet.** It and its kin will need the same: lock, and on `Changed` follow the row with `Store.trace`, check the condition again and lock it under its new key. `Write.Lock` makes the row ours, so it shows under the new key too, and has to be minded as above.
 - **Repeatable read:** one snapshot for the whole transaction, taken by its first query. A row that changed since gives `40001`.
 - **A row stays the same one when its key changes.** If a row is deleted and another is put under the same key, that's another row.
 - **Errors undo the statement.** Outside a transaction block that's everything. Inside one, the block can only be rolled back, or go back to a savepoint.
 - **`RETURNING`** tells about each row as soon as it's changed. It can name the row before and after the change as `old` and `new`, as in Postgres 18 and later. When the client's batch is full the statement pauses, and changes the rest once there's room.
-- **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`.
+- **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`. If there's only a circle because someone lines up for a table behind another who waits for it, that one goes first instead, as in Postgres.
 
 ### `ON CONFLICT`
 
@@ -65,11 +67,43 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 1. **First the indexes are asked who has the row's key** (`Store.holder`), as it is now and not as the snapshot shows it. A row that someone is still changing is waited for. We have nothing in the table for this row meanwhile, so two statements that add the same single row can't block each other.
 2. **If nobody has it, the row goes in as always.** Someone else may have been faster by then. Then the row is taken out again (`undo_to` where it began), and it starts over with the question. The same goes if *another* unique index has a key of the row: only if nobody is in the way at the second look is that a `23505`.
 3. **`DO NOTHING`** leaves the row out.
-4. **`DO UPDATE`** locks the row that's in the way, looks whether the index still leads to it, and changes it as it is then. If it's gone meanwhile, or moved to another key, it starts over with the question. A row for which `WHERE` isn't true stays locked, as in Postgres.
+4. **`DO UPDATE`** holds the row that's in the way (`Store.hold_row`), looks whether the index still leads to it, and changes it as it is then. If it's gone meanwhile, or moved to another key, it starts over with the question. A row for which `WHERE` isn't true stays held, as in Postgres.
 
 - **A row can be changed only once** (`21000`). Each row says which step of its transaction changed it last (`docs/storage.md`), so nothing has to be remembered, however many rows there are.
 - **Repeatable read:** a row in the way that's newer than the snapshot gives `40001`, also with `DO NOTHING`.
 - **Several rows in one statement** can still block each other, if two statements have the same ones in another order: `40P01` for one of them. Sorting them by key avoids that, in Postgres too.
+
+## `FOR UPDATE` and its kin
+
+`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE` hold the rows that a query gives until the transaction ends, so that nobody changes them meanwhile. With `SKIP LOCKED` they hand out jobs: each goes to one worker, and nobody waits.
+
+```sql
+UPDATE jobs SET state = 'taken' WHERE id =
+  (SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *;
+```
+
+1. **Rows are held last, as in Postgres:** after `WHERE`, joins and `ORDER BY`, and before `OFFSET` and `LIMIT`. So `LIMIT 1` with `SKIP LOCKED` goes on until it has one, and holds no more than it gives and `OFFSET` skips.
+2. **Reading and holding are apart.** A query only reads, and has no transaction. For each row it leaves a `Claim` (`pkg/run/claim.blood`) with the statement and stops. The statement carries that out and lets the query go on where it was (`Gate`, `pkg/run/locking.blood`). That works the same in a subquery or a `WITH` query, however deep, and also while the claim waits.
+3. **Read committed:** if someone else changed the row since the statement began, it's held as it is now. The new values take the place of the old ones, and the conditions of the joins and `WHERE` are checked once more. If they aren't true any more, it's not a row of the query, but it stays held. The other tables' rows stay those that were found first, also if the new values would match others, and the order stays as well. Postgres does the same (EvalPlanQual).
+4. **Repeatable read:** a row that was changed or deleted since the snapshot gives `40001`. One that was only held doesn't.
+5. **`NOWAIT`** gives `55P03`. If one table has several clauses, the strongest counts, and `NOWAIT` goes before `SKIP LOCKED`, which goes before waiting.
+
+- **`FOR KEY SHARE` only needs the row's unique keys to stay.** It goes on beside someone's change of other columns that isn't committed yet, and gives the row as it was. It waits if a unique key was changed, the row was deleted, or the other one holds it `FOR UPDATE` as well. If the change is committed by the time it has the row, waited or not, it gives the row as it is now and checks the conditions again, like the others. Under repeatable read it gives the row as the snapshot has it, or `40001` if a unique key was changed or the row deleted.
+- **`FOR UPDATE` keeps out rows that would refer to this one,** by whichever unique key. The others don't.
+- **`OF` names tables** as `FROM` calls them. Without it, all tables there are held, also those in its joins. Not those of a query in `WITH`, whose own `FOR UPDATE` counts.
+- **It reaches into queries in `FROM`,** and into those in theirs. A plain one, with only a `WHERE`, is merged into the query around it first (`Tree.merge`, `pkg/expr/merge.blood`), so `SELECT * FROM (SELECT .. WHERE ..) x LIMIT 1 FOR UPDATE` holds one row. One with an `ORDER BY`, a `LIMIT`, a `WITH` or a `FOR UPDATE` of its own, or with something like `random()` among its outputs, holds every row that it gives. With `DISTINCT`, `GROUP BY`, `UNION`, sums or functions that give rows it's refused (`0A000`), as in Postgres. Merging is done only for this: other queries in `FROM` run as they're written.
+- **A row that the same statement has changed is left out**, as in Postgres.
+- **Portals:** whoever fetches a few rows at a time holds only those. An `INSERT`, `UPDATE` or `DELETE` in between doesn't make the rest be read, unlike with other queries, because that would hold it too. The query tells later changes from what it saw by the transaction's steps. A statement that changes tables does make it read the rest.
+- **It holds its tables as `ROW SHARE`,** so nobody drops or alters them meanwhile. In a read-only transaction it's refused (`25006`).
+- **Memory:** each row takes 160 bytes until the transaction ends. With `FOR KEY SHARE` it's as much again for every other unique key of the table, and with `FOR UPDATE` for every one that a foreign key refers to. If there's no room it's `53200` (R55 in `storage.md`).
+
+## `LOCK TABLE`
+
+`LOCK TABLE t IN .. MODE` with all eight modes, `NOWAIT` and several tables, until the transaction ends. EF Core's migrations use it, and apps do to keep others from adding rows while they check something. The modes keep each other out as in Postgres, with one difference: **a query takes no lock,** because its snapshot is enough. So `ACCESS EXCLUSIVE` keeps out everyone who changes or locks something in the table, but not those who only read it, and doesn't wait for them either. If readers must wait too, have them take `LOCK TABLE t IN ACCESS SHARE MODE` first.
+
+- **A transaction that keeps to one snapshot should lock first,** as in Postgres: `LOCK TABLE` doesn't take the snapshot, so the next query sees all that was committed before the lock. If it reads first and the table's definition changes before it's locked, changing its rows gives `40001`.
+- **`CREATE INDEX`, `ALTER TABLE` and `TRUNCATE`** take `ACCESS EXCLUSIVE`, also where Postgres takes less.
+- System tables can't be locked (`42501`).
 
 ## Advisory locks and `pg_sleep`
 
@@ -82,12 +116,23 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 - **A nap** (`pg_sleep`, `pg_sleep_for`, `pg_sleep_until`) keeps no thread busy, so thousands can sleep. `statement_timeout`, a cancel and a lost connection end it.
 - **What's different:** a session that lets go of a lock and takes it again in the same query may have it before one that waited to share it. `pg_locks` doesn't show these locks yet (S6-14).
 
+## UUIDs, random numbers and the clock
+
+**Use `uuidv7()` for keys:** `id uuid PRIMARY KEY DEFAULT uuidv7()`. They sort by the time they were made, so new rows go to the end of the table instead of all over it. `uuidv4()` and `gen_random_uuid()` are random all through, and `uuid_extract_timestamp` and `uuid_extract_version` read them. The code is `pkg/calls/chance.blood` and `pkg/run/chance.blood`.
+
+- **`uuidv7()` goes up across the whole server,** in every connection and thread, also when the clock is set back while it runs. That's the order they're made in: a query may make a few rows ahead of when its client asks for them. Postgres promises that only within one connection. Two servers, or a clock that was set back before a restart, can still give out times that overlap. The rest of each UUID is random, so they don't clash.
+- **Nobody can guess the next one.** The operating system gives 32 random bytes when the database is opened, and each connection gets a ChaCha20 key made from those, which is replaced as it's used. So a UUID or a `random()` asks the operating system for nothing. A copy of a running machine, memory and all, gives out the same ones as the original until both are started again.
+- **`setseed` gives the numbers that Postgres gives,** for `random()`, `random(1, 6)`, `random_normal()` and the others. Which row gets which number depends on the order in which rows are read, and that can differ. UUIDs don't follow `setseed`, as in Postgres.
+- **The clock:** `now()` is when the transaction began, `statement_timestamp()` when the client's message came, and `clock_timestamp()` goes on while a query runs.
+- **Each row gets its own,** also as a column's default, with `COPY` and in a query inside a query.
+
 ## Plans of several steps
 
 A query on one table goes straight from the table to its answer. Everything else is a list of **steps** (`pkg/run/steps.blood`), each a place in the list, and the last one gives the rows that the query's outputs, totals and sorting work on.
 
 - **Every step does one thing: put rows in a batch, or say that there are no more.** It asks the steps it reads from for batches in the same way, so a new kind of step (grouping, `UNION`, a subquery) needs nothing from the others. A batch needn't be full: a step that has some rows and would have to work for the next ones may hand over what it has, since a `LIMIT` may not want more. So never ask again with a batch that has rows in it, unless there's a stop.
 - **The plan and what's going on in it are apart.** Plans are kept and shared. Each run has its own state for every step.
+- **A mistake in a row counts only when that row is wanted.** How many rows a step works out at once depends on the memory there is. So if the fifth row of a batch can't be worked out, the four before it are handed on, and the error comes with the next call, if there is one. Without this, `EXISTS (..)`, `LIMIT` or a join with an empty side would give rows with little memory and an error with more.
 - **A stop goes through all steps up to the caller.** Each keeps its place, and rows that are in a batch by then count. The next call finds its way down again, and only the step that stopped goes on.
 - **Rows between steps have only the columns that a later step needs.** Expressions are compiled for the places these have in their step's input.
 - **Each step that holds rows has a share of the statement's memory,** and goes to the temporary file past it, as sorting does.
@@ -100,6 +145,7 @@ A query on one table goes straight from the table to its answer. Everything else
 - **By key:** if the rows so far say what the other table's key is, or how it begins, each looks up its matches. The same goes for any of its indexes.
 - **An index's order saves the sort** with a `LIMIT`, if all other tables are looked up from the one that gives it. Such a join never changes to hashing, which would lose the order.
 - **By hash:** otherwise both sides are read in turns, and the first that ends while everything still fits is held and the other one goes past it. So the small side is held without anyone knowing sizes.
+- **An empty side ends a join early.** Before anything else it finds out whether both sides have rows, in the same order however much memory there is. A left join begins with its left side, and never reads the right one if that has none.
 - **By merging:** if neither side fits, both are sorted by the join's columns through the temporary file, and rows with the same key meet. If even one key has more rows than fit, they come in several lots, and the other side's rows with that key are read again for each. A join without an equality is this with one key for all.
 - **Looking up many rows one by one can cost more than reading the whole table.** So a join by key guesses how big the table is, and changes to a hash join once the lookups have cost as much as reading it all would. A row fetched through an index counts as a lookup too. At worst that takes twice as long as the better way.
 - **Keys** are the bytes that sorting uses, after both sides became one type, so `1.0` meets `1.00` and `'a'` meets `'a '` as a `char(n)`. The hash has a secret seed.
@@ -155,6 +201,7 @@ A query on one table goes straight from the table to its answer. Everything else
 - **Give the referring columns an index** if rows of the other table are ever deleted or get another key. As in Postgres nobody makes one for you, and without it each such key reads the whole table.
 - **The queue** holds one record for each such row and key. What doesn't fit in the statement's memory goes to the temporary file.
 - **Both tables are held** as long as the transaction changes rows that matter to the constraint, so neither can be dropped, emptied or altered meanwhile. `CREATE TABLE .. REFERENCES` waits for those who change the other table.
+- **One that isn't valid** (`NOT VALID`) holds for every row that's added, and for those whose referring columns or key change. `docs/altering.md` tells how `VALIDATE CONSTRAINT` goes through the rest.
 - **Repeatable read:** a row can only refer to one that the transaction's snapshot shows (`23503`), and one that was deleted since is `40001`. `CASCADE` and the others look for rows with a new snapshot, and stop with `40001` if one of them was added or changed since the transaction's own.
 
 ## Rows that must be held
@@ -218,13 +265,17 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Repeatable read: a key that was deleted after the snapshot is used again | Works, and the transaction may then see two rows with one primary key | `40001` |
 | A unique value is taken, and another transaction is changing other columns of that row | Waits, then `23505` | `23505` at once |
 | `ON CONFLICT (b) DO NOTHING`, and another transaction is changing other columns of the row that's in the way | Waits | Leaves the new row out at once, unless `b` is the primary key |
-| Repeatable read: another transaction locked the row with a `DO UPDATE .. WHERE` that isn't true for it, after the snapshot | `DO NOTHING` goes on, and the row can be changed once it's unlocked | `DO NOTHING` waits, and changing the row gives `40001` (S2-10 changes both) |
 | A row that others can refer to by `a` or by `b` gets another `a`, and before that's committed someone adds a row that refers to its `b` | Waits | Goes on, because `b` stays the same |
+| A deadlock with one of several transactions that share a row | Told once the others have ended, because it waits for one at a time | Told at once |
 | `ON CONFLICT (a) DO UPDATE SET a = 4` on the row whose `a` is 4, while another transaction adds a row that refers to it | Waits, because the key is among the columns to set | Goes on, because the key stays the same |
 | An insert with `ON CONFLICT` waited because of another unique key, and meanwhile someone took the key that the clause is about | Goes on where it was: `23505` for the other key | Asks for the clause's key first, and waits for that |
 | `ON CONFLICT (a) WHERE b` with a `b` that isn't a boolean, or a table with the alias `excluded` | Works | `42804` and `42712` |
 | `DISTINCT ON (2)` where output 2 is there twice, and `ORDER BY` names it by what it is | `42P10`, because it takes the first of them for `ORDER BY` | Works |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
+| `SELECT .. FROM (SELECT .. FOR UPDATE) x WHERE ..`, or a query in `FROM` with an `ORDER BY` or `WITH`: which rows are held | Those that meet the outer `WHERE` too, if there's no `LIMIT` inside | All that the inner query gives |
+| `FOR UPDATE` and the like of a table that an outer join may fill with nulls, if only an `EXISTS` in the `WHERE` drops those rows | Works | `0A000`, as without the `EXISTS` |
+| `FOR KEY SHARE`, read committed: a row's other columns were changed, and that was committed after the statement began | Gives the new row if it had to wait for it, and otherwise the one before | Always the new one |
+| `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` or deleted it | Waits all the same | Fails or skips it |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |
 | A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | Skips the row, if it uses the index | The same, but it may choose another index |
@@ -237,18 +288,21 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `nextval` in a query in `FROM`, with a `WHERE` around it on its other columns | May drop rows first, and so take fewer numbers | Takes a number for each row |
 | Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
 | Two transactions make a table or schema of the same name | The second gets `23505` about an index of the catalog, even with `IF NOT EXISTS` | The second gets what it would get later: `42P07`, or the notice that it exists |
+| `random() BETWEEN 0.2 AND 0.4` | Takes two numbers, one for each side | Takes one, so it's true for a fifth of the rows |
 | Rows without `ORDER BY` | In its order | In the order of the key or of the index it uses, and after a join in whatever order it was done |
 | Two rows clash in a new unique index | Shows either of them | So does this, but it may be the other |
 | An error shows the key of an index on an expression | In its own words: `(a IS NULL)` | As it was written: `(a is null)` |
 | Repeatable read: another transaction made or dropped an index of a table after the snapshot, and this one changes the table | Works | `40001` |
 | `DROP INDEX` while another transaction has read the table | Waits for it | Drops it. The other goes on with its snapshot |
 | A transaction that made or dropped an index changes the table, while others queue for it | Takes another lock behind them, and may get `40P01` | Has all it needs, and goes on |
-| Someone waits for a table that several others hold, and one of those waits for them | `40P01` at once | `40P01` as soon as the holders that aren't part of the circle are done, because it waits for one at a time |
-| `DROP INDEX` waits for a table, and someone who uses the table already needs a row of a third one who queues behind it | Lets the third one go first | `40P01` for one of them |
-| Going back to a savepoint, or a mistake after one, when a table was changed, emptied, dropped or got an index since | Lets go of the table | Holds the table until the transaction ends |
+| Going back to a savepoint, or a mistake after one, when a table was locked, changed, emptied, dropped or got an index since | Lets go of the table | Holds the table until the transaction ends |
 | `GROUP BY` or `DISTINCT` where equal values look different, such as `1.0` and `1.00` | Shows any of them | So do we, but it may be another |
-| A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
+| A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours, but not on memory, unless something like `LIMIT` or `EXISTS` stops a join early: one that sorts has read both sides by then. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
+| A row waited for someone who changed its `b`, and the condition is `b IN (SELECT ..)`, `NOT IN` or a correlated `EXISTS` | May look for the new `b` only among the rows that matched the old one, depending on its plan. So it can leave a row out, or with `NOT` change one that no longer fits | Looks at all rows of the query |
+| `WITH x AS (INSERT ..) SELECT .. FROM x LIMIT 1`, and a later row of `x` can't be stored | Gives rows until it meets that one, so a client that reads few at a time gets some before the error | All of `x` runs before its first row is read, so there's only the error |
+| `ON CONFLICT DO UPDATE` meets a row that another part of the statement has changed | `21000` | The same, also if it's a query in its own `SET` that had the other part run |
+| An `UPDATE` or `DELETE` waited for a row, which then no longer fits, and its transaction goes on | Keeps the row locked until the transaction ends | Doesn't lock it |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
 
 | A column of a query in `WITH` that nobody reads, and that fails (`1 / 0`) | Isn't worked out if the query is read only once | The same, but only if it's read in the `FROM` right beside the `WITH`. Otherwise the query fails |
@@ -271,11 +325,13 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`, foreign keys that are added by `ALTER TABLE`, and a dump of a database that has foreign keys.
-- Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE`, `ON CONFLICT DO UPDATE` and `RETURNING`, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
+- `FOR UPDATE` on system tables.
+- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`.
+- In `ALTER TABLE`: adding or dropping a primary key, `ADD COLUMN` with a default, `serial`, identity or `GENERATED`, `ALTER COLUMN .. TYPE`, and `SET EXPRESSION`. `docs/altering.md` tells how the rest works.
+- Aggregates and `GROUPING` that belong to the query around the one they're in, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
-- Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.
+- Random numbers, UUIDs, the clock and sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
@@ -289,7 +345,10 @@ These get `0A000`:
 - **Regular expressions** (`pkg/expr/search_tests.blood`, `pkg/marrow/library_tests.blood`, `KIND=regex scripts/sql-diff.sh`): slow ones in every place an expression can stand, hostile ones with little memory, one that's cancelled through the server while others get their answers, and random ones against stock. The engine's own tests are in `docs/regex.md`.
 - **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
+- **UUIDs, random numbers and the clock** (`KIND=chance scripts/sql-diff.sh`, `pkg/calls/chance_tests.blood`, `pkg/marrow/chance_tests.blood`): against stock, with `setseed` for the numbers. Six threads make UUIDs at once: none may come twice, and each thread's must go up. They must also go up when the clock goes back. Several clients ask by turns, a few rows at a time.
 - **`ON CONFLICT`** (`KIND=conflicts scripts/sql-diff.sh`, `pkg/marrow/upsert_tests.blood`, `apps/sql_diff/conflict_tests.blood`): chosen and random scripts against stock, with three clients. Six threads add the same few keys while others delete them and move them: nothing may be lost, and nobody may be told of a duplicate.
+- **`FOR UPDATE` and its kin** (`KIND=locks scripts/sql-diff.sh`, `pkg/store/holding_tests.blood`, `pkg/marrow/queue_tests.blood`, `pkg/front/front_tests.blood`): chosen and random scripts of three sessions against stock. Random sessions hold, change and wait for rows against a model of who may go on. Six threads take jobs in five ways and move money by amounts they read before: each job is done once, and nothing is lost. Clients of the server are woken by everything that lets go.
+- **Queries in changes** (`KIND=changes scripts/sql-diff.sh`, `pkg/marrow/asking_tests.blood`, `apps/sql_diff/change_tests.blood`): chosen and random `UPDATE`, `DELETE` and `INSERT` with queries in every place, with one and three clients, against stock. Six threads take jobs from one queue, and each job may be taken only once. 3,000 rows that each ask something must change in the memory of one, and after a crash or a disk fault a commit is there whole or not at all.
 - **Foreign keys** (`KIND=foreign scripts/sql-diff.sh`, `pkg/marrow/foreign_tests.blood`): random tables that refer to each other and themselves with every action, changed by one or three clients, against stock. Then six threads change them at both isolation levels, some of it with `ON CONFLICT`, and no snapshot may ever show a row that refers to nothing, except to a repeatable read transaction that deleted the other row itself (it still sees rows that others have pointed elsewhere, as in Postgres). After a crash or a disk fault no cascade may be there by half.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.
 - **With and without indexes** (`apps/sql_diff/index_tests.blood`): the same random statements in two databases, one with indexes that come and go. Every query must give the same rows, in the same order if it asks for one.
