@@ -177,7 +177,7 @@ def window(r, columns):
 def call(r, columns, is_total):
     x, t = r.choice(columns)
     n, _ = r.choice([c for c in columns if c[1] in NUMBERS])
-    loose = ["rank()", "dense_rank()", "percent_rank()", "cume_dist()", "count(*)", "count(%s)" % x, "sum(%s)" % n, "avg(%s)" % n, "min(%s + 0.00)" % n, "max(%s + 0.00)" % n, "bool_or(%s is null)" % x, "variance(%s)" % n]
+    loose = ["rank()", "dense_rank()", "percent_rank()", "cume_dist()", "count(*)", "count(%s)" % x, "sum(%s)" % n, "avg(%s)" % n, "min(%s + 0.00)" % n, "max(%s + 0.00)" % n, "bool_or(%s is null)" % x, "variance(%s)" % n, "bool_and(%s <> 1)" % n, "bit_xor(id)", "sum(%s)" % n, "sum(id * interval '1 hour')", "stddev_pop(%s + 0.5)" % n]
     if r.random() < 0.1:
         return r.choice(["count(*)", "sum(%s)" % n, "max(%s)" % n]) + " filter (where %s)" % r.choice(["%s is not null" % x, "id % 2 = 0", "false"])
     if not is_total or r.random() < 0.35:
