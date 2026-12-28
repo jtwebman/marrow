@@ -45,7 +45,7 @@ A default is kept as its author wrote it: `'ok'::mood`. Both words may be rename
 
 The catalog has a row for each column of the type, or of an array of it, and one for each table with an expression that names it. `DROP TYPE` finds them there. Without `CASCADE` it lists them and refuses.
 
-With `CASCADE` it takes them along: columns of the type, generated columns that use one of these or name the type, defaults, checks and indexes that name it, and whatever a dropped column takes along: its constraints and indexes, foreign keys elsewhere that need those, and its sequences with the defaults that use them. The tables stay, with all their rows. `DROP SCHEMA .. CASCADE` does the same for the types in the schema. If one of the columns is in a primary key, you get `0A000`, as with `ALTER TABLE .. DROP COLUMN`.
+With `CASCADE` it takes them along: columns of the type, generated columns that use one of these or name the type, defaults, checks and indexes that name it, and whatever a dropped column takes along: its constraints and indexes, foreign keys elsewhere that need those, and its sequences with the defaults that use them. The tables stay, with all their rows. `DROP SCHEMA .. CASCADE` does the same for the types in the schema. If one of the columns is in a primary key, the key goes too, and all rows of that table are written again, because they stand in the key's order.
 
 A table with a column of the type holds a lock on it while it's made, and `ALTER TYPE` and `DROP TYPE` hold it alone.
 
