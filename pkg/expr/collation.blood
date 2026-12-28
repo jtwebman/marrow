@@ -13,7 +13,7 @@ const NO_ORDER: u32 = 0xFFFF_FFFF
 
 /// What decided on a collation. The later ones win.
 @derive(Copy, Eq)
-priv enum Reason { None, Implicit, Conflict, Explicit }
+priv enum Reason { None, Undecided, Implicit, Conflict, Explicit }
 
 /// `other` is what it doesn't agree with.
 @derive(Copy)
@@ -60,15 +60,15 @@ fn Binder.collate(mut b: Binder, raw: sql.Id<sql.Expr>, names: sql.Names, at: u3
     let arg = b.expr(raw)?
     let n = b.node(arg)
     if !is_collated(n.of) { fail b.error("42804", "collations are not supported by type ${shown_type(n.of)}", at) }
-    let c = try { collation_named(b.ast, names, b.env.collation, b.scope.collations)? } catch { e => fail b.moved_to(e, at) }
+    let c = try { collation_named(b.ast, names, b.env.collation, b.now.scope.collations)? } catch { e => fail b.moved_to(e, at) }
     if n.of == .Some(.Name) && !c.locale.is_empty() { arg = b.coerce(arg, .Text, types.NO_TYPMOD, .Implicit, at)? ?? arg }
-    put(mut b.all, Node { kind: .Collate { arg, collation: collation_id(mut b.all, c) }, start: leftmost(at, n.start), ..b.node(arg) })
+    put(mut b.now.all, Node { kind: .Collate { arg, collation: collation_id(mut b.now.all, c) }, start: leftmost(at, n.start), ..b.node(arg) })
 }
 
 /// A cast goes under a COLLATE, which has no meaning around a type that isn't text.
 fn Binder.recollate(mut b: Binder, node: u32, collation: u32) -> u32 {
     let n = b.node(node)
-    if is_collated(n.of) { put(mut b.all, Node { kind: .Collate { arg: node, collation }, ..n }) } else { node }
+    if is_collated(n.of) { put(mut b.now.all, Node { kind: .Collate { arg: node, collation }, ..n }) } else { node }
 }
 
 /// What's known so far, and the node that each slot stands for.
@@ -76,14 +76,14 @@ priv struct Deriving { all: Vec<Derived>, slots: Vec<u32> }
 
 /// Gives every node its collation and every comparison its order.
 fn Binder.derive_collations(mut b: Binder) -> TextOrders fails { Error } {
-    let d = Deriving { all: Vec.with_capacity(b.all.nodes.len()), slots: Vec.filled(b.slots.to_u64(), 0) }
-    for n in b.all.nodes {
+    let d = Deriving { all: Vec.with_capacity(b.now.all.nodes.len()), slots: Vec.filled(b.now.slots.to_u64(), 0) }
+    for n in b.now.all.nodes {
         if n.kind is .Let { slot, value, .. } { d.slots[slot] = value }
         if n.kind is .Each { slot, array, .. } { d.slots[slot] = array }
     }
     let orders = Orders { all: TextOrders {}, of: [] }
-    for i in 0..b.all.nodes.len() {
-        let n = b.all.nodes[i]
+    for i in 0..b.now.all.nodes.len() {
+        let n = b.now.all.nodes[i]
         let under = b.under(d, n)?
         let own = Derived { reason: .None, collation: DEFAULT }
         if is_collated(n.of) { own = if under.reason is .None { b.usual_of(n) } else { under } }
@@ -94,39 +94,45 @@ fn Binder.derive_collations(mut b: Binder) -> TextOrders fails { Error } {
         if used.reason is .None && b.takes_documents(n) { used = Derived { reason: .Implicit, collation: DEFAULT } }
         if used.reason is .None { continue }
         n.collation = used.collation
-        if used.reason is .Conflict { b.all.conflicts.insert(i.to_u32(), (used.collation, used.other)) }
+        match used.reason {
+            .Conflict => b.now.all.conflicts.insert(i.to_u32(), (used.collation, used.other))
+            .Undecided => { let _ = b.now.all.undecided.insert(i.to_u32()) }
+            .Explicit => { let _ = b.now.all.explicit.insert(i.to_u32()) }
+            _ => ()
+        }
         b.put_to_use(mut n, used, mut orders)?
         if n.order != 0 && n.order != NO_ORDER && b.compares_names(n) {
             if used.reason is .Explicit { fail unsupported("names in the order of a language", b.ast.position(n.start)) }
             n.order = 0
         }
-        b.all.nodes[i] = n
+        b.now.all.nodes[i] = n
     }
-    for i in 0..b.calls.len() {
-        let c = b.calls[i]
+    for i in 0..b.now.calls.len() {
+        let c = b.now.calls[i]
         if !(c.kind is .Min | .Max) || c.arg is .None { continue }
         let arg = d.all[c.arg ?? 0]
         if arg.reason is .None { continue }
-        b.calls[i].order = orders.order_for(b.all.collations[arg.collation], arg, true)?
+        b.now.calls[i].order = orders.order_for(b.now.all.collations[arg.collation], arg, true)?
     }
     orders.all
 }
 
 priv fn Binder.takes_documents(b: Binder, n: Node) -> bool {
-    for id in arguments(b.all, n.kind) { if is_document(b.node(id).of) { return true } }
+    for id in arguments(b.now.all, n.kind) { if is_document(b.node(id).of) { return true } }
     false
 }
 
 /// `pkg/types` compares two names by their bytes, whatever it's told.
 priv fn Binder.compares_names(b: Binder, n: Node) -> bool {
-    for id in arguments(b.all, n.kind) { if !is_name(b.node(id).of) { return false } }
+    for id in arguments(b.now.all, n.kind) { if !is_name(b.node(id).of) { return false } }
     true
 }
 
 /// What a node has when nothing under it says anything.
 priv fn Binder.usual_of(mut b: Binder, n: Node) -> Derived {
     if is_name(n.of) { return Derived { reason: .Implicit, collation: BY_NAME } }
-    if n.kind is .Column { place, .. } && column_at(b.scope, place).collation is .Some(c) { return Derived { reason: .Implicit, collation: collation_id(mut b.all, c) } }
+    if b.now.is_undecided(n.kind) { return Derived { reason: .Undecided, collation: DEFAULT } }
+    if b.now.given_collation(n.kind) is .Some(c) { return Derived { reason: .Implicit, collation: collation_id(mut b.now.all, c) } }
     Derived { reason: .Implicit, collation: DEFAULT }
 }
 
@@ -135,21 +141,23 @@ priv fn Binder.under(b: Binder, d: Deriving, n: Node) -> Derived fails { Error }
     let all = Derived { reason: .None, collation: DEFAULT }
     let from: Vec<u32> = match n.kind {
         .Slot { slot, .. } => [d.slots[slot]]
-        .Aggregate { index } => if b.calls[index].arg is .Some(arg) { [arg] } else { [] }
+        .Aggregate { index } => if b.now.calls[index].arg is .Some(arg) { [arg] } else { [] }
         // Conditions decide between the results, and have nothing to do with how those compare.
         .Case { whens, otherwise } => {
             let results: Vec<u32> = [otherwise]
-            for i in 0..whens.len { if i % 2 == 1 { results.push(item(b.all, whens, i)) } }
+            for i in 0..whens.len { if i % 2 == 1 { results.push(item(b.now.all, whens, i)) } }
             results
         }
-        k => arguments(b.all, k)
+        // It has the collation of its column, whatever it's given.
+        .Query { .. } => []
+        k => arguments(b.now.all, k)
     }
     for id in from {
         let x = d.all[id]
         if x.reason is .None { continue }
         if b.outranks(x, all) { all = x } else if !b.outranks(all, x) && x.collation != all.collation {
             if x.reason is .Explicit {
-                let (one, two) = (b.all.collations[all.collation].name.clone(), b.all.collations[x.collation].name.clone())
+                let (one, two) = (b.now.all.collations[all.collation].name.clone(), b.now.all.collations[x.collation].name.clone())
                 fail b.error("42P21", "collation mismatch between explicit collations \"$one\" and \"$two\"", b.at(id))
             }
             all = Derived { reason: .Conflict, collation: all.collation, other: x.collation }
@@ -164,14 +172,14 @@ priv fn Binder.outranks(b: Binder, x: Derived, y: Derived) -> bool {
     x.reason is .Implicit && x.collation != DEFAULT && y.collation == DEFAULT
 }
 
-priv fn rank(r: Reason) -> u8 { match r { .None => 0, .Implicit => 1, .Conflict => 2, .Explicit => 3 } }
+priv fn rank(r: Reason) -> u8 { match r { .None => 0, .Undecided => 1, .Implicit => 2, .Conflict => 3, .Explicit => 4 } }
 
 /// The orders that a query compares by, once each, and which collations they're of.
 priv struct Orders { all: TextOrders, of: Vec<u32> }
 
 /// 0 for by bytes, and otherwise its place and 1. Texts that are equal only if their bytes are can be compared for that by bytes.
 priv fn Orders.order_for(mut o: Orders, c: types.Collation, used: Derived, sorts: bool) -> u32 fails { Error } {
-    if used.reason is .Conflict { return NO_ORDER }
+    if used.reason is .Conflict | .Undecided { return NO_ORDER }
     if c.locale.is_empty() || (c.exact && !sorts) { return 0 }
     for i in 0..o.of.len() { if o.of[i] == used.collation { return (i + 1).to_u32() } }
     o.all.made.push(try { c.open()? } catch { e => fail value_error(e) })
@@ -180,7 +188,7 @@ priv fn Orders.order_for(mut o: Orders, c: types.Collation, used: Derived, sorts
 }
 
 priv fn Binder.put_to_use(b: Binder, mut n: Node, used: Derived, mut orders: Orders) fails { Error } {
-    let c = b.all.collations[used.collation]
+    let c = b.now.all.collations[used.collation]
     match n.kind {
         .Compare { op, .. } => n.order = orders.order_for(c, used, !(op is .Eq | .Ne))?
         .Best { .. } => n.order = orders.order_for(c, used, true)?
@@ -224,6 +232,7 @@ fn no_order(k: Kind) -> Error {
 pub fn Tree.text_order(t: Tree, x: Bound) -> types.TextOrder fails { Error } {
     let n = t.all.nodes[x.node]
     if !is_collated(n.of) && !is_document(n.of) { return .Bytes }
+    if t.all.undecided.contains(x.node) { fail no_order(n.kind) }
     if t.all.conflicts.lookup(x.node) is .Some((one, two)) {
         let (a, c) = (t.all.collations[one].name.clone(), t.all.collations[two].name.clone())
         let e = broken("42P21", "collation mismatch between implicit collations \"$a\" and \"$c\"", 0)
@@ -244,10 +253,13 @@ pub fn Tree.common_collation(t: Tree, rows: [Bound]) -> Option<types.Collation> 
     if found == DEFAULT { .None } else { .Some(t.all.collations[found].clone()) }
 }
 
+/// Whether more than one collation claims it.
+fn Tree.is_disputed(t: Tree, node: u32) -> bool { t.all.conflicts.contains(node) || t.all.undecided.contains(node) }
+
 /// The collation of an expression, if it has one and everything in it agrees.
 pub fn Tree.collation(t: Tree, x: Bound) -> Option<types.Collation> {
     let n = t.all.nodes[x.node]
-    if !is_collated(n.of) || t.all.conflicts.contains(x.node) { return .None }
+    if !is_collated(n.of) || t.is_disputed(x.node) { return .None }
     .Some(t.all.collations[n.collation].clone())
 }
 

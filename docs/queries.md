@@ -53,6 +53,14 @@ A query on one table goes straight from the table to its answer. Everything else
 - **Looking up many rows one by one can cost more than reading the whole table.** So a join by key guesses how big the table is, and changes to a hash join once the lookups have cost as much as reading it all would. At worst that takes twice as long as the better way.
 - **Keys** are the bytes that sorting uses, after both sides became one type, so `1.0` meets `1.00` and `'a'` meets `'a '` as a `char(n)`. The hash has a secret seed.
 
+### Queries in queries
+
+- **In `FROM`** a query is a step that runs its own plan and hands on only the outputs that are read (`pkg/run/derived.blood`). `nextval` and the like are worked out even if nobody reads them, as in Postgres. `UNION`, `INTERSECT` and `EXCEPT` read such steps in turns, or sort and compare them (`pkg/run/sets.blood`).
+- **In an expression** it's asked when the row at hand needs it (`pkg/run/asking.blood`). The row then waits, the query runs, and the row goes on where it was. An answer is kept until what the query is given from outside changes, so one that's given nothing runs once, as in Postgres. One that's given something and counts on a sequence runs again for each row (`expr.Lasts`). What `IN` and `ANY` look through is sorted once and searched.
+- **Written twice, asked once:** the same query in `SELECT` and in `ORDER BY` or `GROUP BY` is one. If it counts on a sequence (`nextval`, `currval` ..), it's another one each time it's written in `SELECT`.
+- **`LATERAL`** runs the query again for each row of what's to its left (`pkg/run/beside.blood`). What it reads of that row is given to it like a parameter.
+- **Slow so far:** a query that depends on the row and finds nothing by key reads its whole table for each row.
+
 ### Groups and repeats
 
 - **`GROUP BY`** is a step (`pkg/run/group.blood`). It sorts its rows by the values they're grouped by, through the temporary file if there are many, and sums up one group at a time. So memory doesn't depend on how many groups there are.
@@ -85,7 +93,8 @@ Blood can't recover from running out of memory: the whole process would end. So 
 - **A row borrows 64 KB or more at a time,** less if the statement's share is small, and gives it back when it's over. A row that's handed on, to a sort, a portal or the client, takes the memory for its values along.
 - **Constants while planning** count the same way. A statement starts with 32 KB for its tree and as much for its plan. If that's too little, it asks for four times as much and plans again.
 - **Also counted:** parameters, the parser's tree (before it's built, by the number of tokens), kept plans, definitions of tables, settings, savepoints and messages.
-- **Whoever has more than 1 MB** (or a 256th of a bigger budget) must leave a quarter of what's free for others, and whoever has more than 128 KB a tenth.
+- **Whoever has much is refused first.** What isn't set aside for pages and such is shared by all queries. Something of more than 1 MB (or a 256th of a bigger budget) must leave a quarter of it for others, and something of more than 128 KB a tenth. What a client has altogether counts too, however small its pieces are: it must leave four times as much as it has, up to a tenth. So of what's left of that tenth, each client gets a fifth at most.
+- **That has an end.** With `--memory 14` queries share a little over 1 MB. When three clients have taken all they can, a small query still runs beside them, and beside a fourth it doesn't.
 - **Arrays ask for three times what they hold,** because they're built from a list of values. An array given to `= ANY ($1)` takes about 64 bytes for each element.
 - **JSON** asks for up to 24 times a text's size to read it as `jsonb`, and for less if it has few values. Reading a stored one takes nearly as much, because it's made once more to see whether it's sound. Finding a field asks only for what was found (`pkg/types/json_room.blood`).
 - **Big values are work, too:** after 8 MB of them a statement lets others have a turn. It can't stop in the middle of one expression.
@@ -98,7 +107,7 @@ A new function whose answer can be long needs a line in `calls.room`. A new kind
 
 ## Numbers, identity and generated columns
 
-- **`nextval`, `currval`, `setval`, `lastval` and `pg_get_serial_sequence` ask the session.** An expression is worked out by a small program that knows nothing but its values. One that reaches such a call stops there and hands over the question, the step ends with `Asks`, `pkg/run/clerk.blood` answers, and the program goes on behind the call. Nothing is asked twice, so every step that can hold such a program keeps its place in the row: filters, joins, groups, `HAVING`, `VALUES`, outputs and defaults.
+- **`nextval`, `currval`, `setval`, `lastval` and `pg_get_serial_sequence` ask the session.** An expression is worked out by a small program that knows nothing but its values. One that reaches such a call stops there and hands over the question, the step ends with `Inquires`, `pkg/run/clerk.blood` answers, and the program goes on behind the call. Nothing is asked twice, so every step that can hold such a program keeps its place in the row: filters, joins, groups, `HAVING`, `VALUES`, outputs and defaults.
 - **Such a call is never worked out while planning,** nor moved to where it would be asked more or less often. In a query with `ORDER BY`, outputs that ask are worked out after the sort, in its order, as in Postgres.
 - **An `INSERT` whose values ask takes one row at a time,** so `currval` in a row's default or in `RETURNING` is that row's number.
 - **Rows that fail take their numbers with them,** as in Postgres: they're gaps.
@@ -126,6 +135,8 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |
 | A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | May skip the row, if it uses the index | Reads all rows, and fails as Postgres does without the index |
 | Several rows can't be stored | Complains about the first in its order | Complains about the first in ours |
+| `DROP` or `TRUNCATE` of something that an open transaction has only read | Waits for it, and those who want to read wait for the `DROP` | Doesn't wait. The transaction goes on with what its snapshot has |
+| `nextval` in a query in `FROM`, with a `WHERE` around it on its other columns | May drop rows first, and so take fewer numbers | Takes a number for each row |
 | Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
 | Two transactions make a table or schema of the same name | The second gets `23505` about an index of the catalog, even with `IF NOT EXISTS` | The second gets what it would get later: `42P07`, or the notice that it exists |
 | Rows without `ORDER BY` | In its order | In the order of the key, and after a join in whatever order it was done |
@@ -151,7 +162,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `ROLLUP`, `CUBE` and `GROUPING SETS`, `DISTINCT` and `ORDER BY` inside an aggregate, subqueries, functions in `FROM` and serializable transactions.
+- `ROLLUP`, `CUBE` and `GROUPING SETS`, `DISTINCT` and `ORDER BY` inside an aggregate, `WITH`, subqueries in `UPDATE`, `DELETE` and `RETURNING`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.

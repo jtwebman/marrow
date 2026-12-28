@@ -6,7 +6,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins and grouping, no subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S6-3 (subqueries), S6-8 (sequences) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`) and S4-2c and S4-2d (drivers and ORMs).
+- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S6-3c (`WITH`), S6-8 (sequences) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 (queries in queries, `UNION`) and S4-2c and S4-2d (drivers and ORMs).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
@@ -289,12 +289,19 @@ None right now.
 - do: count what expressions make against the memory limit before it's made. Today they aren't counted, so one query with 300 columns of `''::char(10485760)`, or of a 10 MB parameter joined with `||`, takes gigabytes and ends the whole server. Kept plans aren't counted either: 128 for each loop (`PLAN_SETS`), each with a text of up to 16 KB, its tree, and a plan that grows with the table's columns. Nor is what `catalog.Reader` holds while a statement runs, such as every table of a schema that's dropped. Also: a row of about 200 MB closes the connection without an error (40 MB is fine).
 - done when: such queries get `53200` or `54000` and everybody else goes on, tested with small and big limits, and a row that's too big to send gets an error.
 - note: a program asks for room before it makes anything of 512 bytes or more (`expr.Meter`, `run.Purse`), and too much fails that statement with `53200`. Rows that are handed on take their memory along. A new function needs a line in `calls.room`, a new type `heft`, `weight`, `text_room`, `width`, `longest_key` and `stored_room`, a new step `Step.weight`; whoever holds rows uses a `Purse` or `pay_rest`. Groups count theirs too. Not counted: values under 512 bytes in a row, answers of functions under 4 KB, 32 KB each for parsing and planning.
+- note: a random test with more seeds found that small pieces weren't added up for each client, so a few greedy ones could leave nothing for the others. Now they are (`pkg/store/tab.blood`). Whoever keeps memory for a client on another thread, or hands it from one client to another, must say so with `off_tab` and `on_tab`; `Host.owed` shows in tests what was forgotten.
 
 ### S4-1k Smaller errors
 - status: todo
 - deps: S6-3, S6-4, S6-8
 - do: every `?` keeps room on the stack for a whole `expr.Error`, about 150 bytes, and an unoptimised build keeps it for each branch, so deep expressions need far more stack than they should (`Folder.fold` and `Builder.emit` were split for that). Keep the detail, hint, context and what it's about in a list of none or one. Then look at the largest frames again: `objdump`, and the first subtraction from the stack pointer.
 - done when: an `Error` takes 80 bytes or less, the same nested queries need at most half as much stack, and all tests pass.
+
+### S4-1n Fair memory in the library
+- status: todo
+- deps: S4-1f
+- do: the server counts what each client has (`Store.begin_turn`), but connections of the library (`pkg/marrow`) don't, so there one connection can still take nearly everything in small pieces. Give each a tab as well. They can be used from any thread, so they need a place of their own instead of a loop's.
+- done when: a small query works beside greedy connections in one process, tested as in `pkg/store/tab_tests.blood`.
 
 ### S4-1l Memory limits without settings
 - status: todo
@@ -529,11 +536,30 @@ Before step 5, because everything should work before we test connections and spe
 - order of work: 1. `GROUP BY` with columns, positions, output names and expressions, `HAVING`, and columns that a grouped primary key settles. 2. `SELECT DISTINCT` and `DISTINCT ON`. 3. `DISTINCT` and `ORDER BY` inside aggregates, `array_agg` and `string_agg`. 4. `ROLLUP`, `CUBE`, `GROUPING SETS`. Each with random comparisons.
 - note: 1 and 2 are done. 3 waits for S4-1f, since those answers grow with their rows and must be counted.
 
-### S6-3 Subqueries, `WITH` and set operations
-- status: todo
+### S6-3 Subqueries and set operations
+- status: done
 - deps: S6-1
-- do: Subqueries in expressions and in `FROM`, correlated ones too, `EXISTS`, `IN`, `ANY`, `ALL`, `LATERAL`, `WITH` (recursive and with changes), `UNION`, `INTERSECT`, `EXCEPT` and `VALUES` anywhere.
+- do: Subqueries in expressions and in `FROM`, correlated ones too, `EXISTS`, `IN`, `ANY`, `ALL`, `LATERAL`, `UNION`, `INTERSECT`, `EXCEPT` and `VALUES` anywhere in a query.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), with several levels of nesting.
+- landed 2026-12-28: all of it, also in what `INSERT` reads. A program that needs an answer stops its row, the query runs, and the row goes on (`pkg/run/asking.blood`). The same answer isn't worked out twice for the same values, so once there are functions such as `random()` and `nextval`, a query with one mustn't be remembered. How it works: `docs/queries.md`, "Queries in queries". Subqueries in `UPDATE`, `DELETE` and `RETURNING` are S6-3d. Not run on ARM Linux yet.
+
+### S6-3c `WITH`
+- status: doing
+- deps: S6-3
+- do: `WITH` in queries and in front of `INSERT`, `UPDATE` and `DELETE`, also `RECURSIVE`. Each is worked out once and only as far as it's read, so that a `LIMIT` ends an endless one. What's read once, right there, runs like a query in `FROM`. Those that change rows come with S6-3d. Then `SEARCH` and `CYCLE`.
+- done when: random ones, nested, read several times and recursive, give the same rows as stock, also with little memory and in the temporary file.
+
+### S6-3d Queries in statements that change rows
+- status: todo
+- deps: S6-3c
+- do: Subqueries in `UPDATE`, `DELETE` and `RETURNING`, and `WITH x AS (DELETE .. RETURNING ..)`. All parts of a statement see the rows as they were before it, so the storage must tell a statement's own changes apart.
+- done when: random ones give the same rows as stock, with several clients at once and after a conflict too.
+
+### S6-3e Fast subqueries
+- status: todo
+- deps: S6-3
+- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. Then `(a, b) IN (..)` and aggregates of the query around.
+- done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
 - status: todo
@@ -594,7 +620,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-8 Sequences, `serial`, identity and generated columns
 - status: done
-- note: all of it but what S6-8f lists. The catalog has format 5. Numbers belong to no transaction (`Store.overwrite`, R46) and only go out once a row past them is flushed (`pkg/catalog/counters.blood`, R47). An expression that needs the session stops with a `Question`, which `pkg/run/clerk.blood` answers: S6-8b and S6-8e add theirs there. `KIND=sequences scripts/sql-diff.sh` compares only these with stock.
+- note: all of it but what S6-8f lists. The catalog has format 5. Numbers belong to no transaction (`Store.overwrite`, R46) and only go out once a row past them is flushed (`pkg/catalog/counters.blood`, R47). An expression that needs the session stops with an `Inquiry`, which `pkg/run/clerk.blood` answers: S6-8b and S6-8e add theirs there. `KIND=sequences scripts/sql-diff.sh` compares only these with stock.
 - deps: S4-3h
 - do: Sequences with all their options and functions. Numbers aren't taken back, and never come twice, also after a crash.
 - done when: a crash at every write never lets a number that was handed out come again.
@@ -609,7 +635,7 @@ Before step 5, because everything should work before we test connections and spe
 - status: todo
 - deps: S4-3f
 - note: the user's call (2026-12-27), see `plan.md`.
-- how: `pkg/calls/chance.blood` has the numbers and UUIDs, tested, but no expression can reach it, because a `Machine` only sees an `Env` that doesn't change. Let these functions be a kind of `Input` that `Machine.run` asks its caller for, as it does for a column in another page: it stops with the arguments in its registers, and one function in `pkg/run` answers with the session's `Chance`, the clock or a sequence, which may have to wait. S6-8 has built that for `nextval` (`expr.Question`, `pkg/run/clerk.blood`). Such a call is never folded, never moved out of a row, and never makes a pin. It waits until S4-1f, S4-1g and S6-4 are merged, because it goes through all of `pkg/run`.
+- how: `pkg/calls/chance.blood` has the numbers and UUIDs, tested, but no expression can reach it, because a `Machine` only sees an `Env` that doesn't change. Let these functions be a kind of `Input` that `Machine.run` asks its caller for, as it does for a column in another page: it stops with the arguments in its registers, and one function in `pkg/run` answers with the session's `Chance`, the clock or a sequence, which may have to wait. S6-8 has built that for `nextval` (`expr.Inquiry`, `pkg/run/clerk.blood`), also in queries inside queries (`Tree.inquires`, `expr.Lasts`). Such a call is never folded, never moved out of a row, and never makes a pin. It waits until S4-1f, S4-1g and S6-4 are merged, because it goes through all of `pkg/run`.
 - do: `random()` and its kin, `setseed`, `clock_timestamp()` and `statement_timestamp()`. Stock's functions: `uuidv7()` with its shift, `uuidv4()`, `gen_random_uuid()`, `uuid_extract_version` and `uuid_extract_timestamp`. Those of version 7 made by one server never go backwards, also when the clock does.
 - done when: many threads never get the same one twice, each thread's go up, and the functions match stock.
 

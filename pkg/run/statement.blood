@@ -14,17 +14,98 @@ pub struct Names {
 
 /// Refuses what we can't do yet with the statement's tables.
 pub fn names_in(ast: sql.Ast, stmt: sql.Id<sql.Stmt>) -> Names fails { expr.Error } {
-    match ast.stmt(stmt) {
-        .Select { select } => Names { target: .None, sources: tables_of(ast, select)? }
-        .Insert(i) => Names { target: .Some(i.into), sources: if i.source is .Some(select) { tables_of(ast, select)? } else { [] } }
-        .Update(u) => Names { target: .Some(u.table), sources: tables_in(ast, u.sources)? }
-        .Delete(d) => Names { target: .Some(d.table), sources: tables_in(ast, d.sources)? }
+    let target: Option<sql.Id<sql.From>> = match ast.stmt(stmt) {
+        .Select { .. } => .None
+        .Insert(i) => .Some(i.into)
+        .Update(u) => .Some(u.table)
+        .Delete(d) => .Some(d.table)
         .Copy(c) => {
             check_copy(ast, c)?
             if c.query is .Some(query) { return names_in(ast, query)? }
-            if c.into { Names { target: c.table, sources: [] } } else { Names { target: .None, sources: if c.table is .Some(t) { [t] } else { [] } } }
+            if c.into { c.table } else { .None }
         }
         _ => fail unsupported("this statement", 0)
+    }
+    let sources = ast.tables_named(stmt)
+    if target is .Some(t) { sources = without(sources, t) }
+    Names { target, sources }
+}
+
+priv fn without(all: [sql.Id<sql.From>], one: sql.Id<sql.From>) -> Vec<sql.Id<sql.From>> {
+    let out: Vec<sql.Id<sql.From>> = []
+    for x in all { if x.at != one.at { out.push(x) } }
+    out
+}
+
+/// A table that a statement reads, as it was found.
+pub struct Found { pub at: sql.Id<sql.From>, pub table: Result<catalog.Table, expr.Error> }
+
+/// The tables that a statement reads, in the order they're written.
+pub struct Sources {
+    pub all: Vec<Found> = []
+    priv weight: u64 = 0
+}
+
+fn Sources.add(mut x: Sources, at: sql.Id<sql.From>, move table: Result<catalog.Table, expr.Error>) {
+    if table is .Ok(t) { x.weight += t.weight() }
+    x.all.push(Found { at, table: move table })
+}
+
+/// What a statement is checked with.
+struct Setting {
+    params: expr.Params
+    env: types.Env
+    /// The tables that it names, twice: for whoever checks names, and for who reads rows.
+    named: Vec<expr.NamedTable>
+    shapes: Vec<Option<Shape>>
+    /// The one that it changes, if it can read that.
+    target: Option<Shape>
+}
+
+fn Setting.new(sources: Sources, params: expr.Params, env: types.Env) -> Setting fails { expr.Error } {
+    let set = Setting { params: params.clone(), env: env.clone(), named: [], shapes: [], target: .None }
+    // Names for the binder and shapes for the steps, twice each.
+    if 4 * sources.weight > env.most { fail expr.out_of_memory() }
+    set.spend(4 * sources.weight)
+    for x in sources.all {
+        let shape: Result<Shape, expr.Error> = match x.table { .Ok(t) => try Shape.new(t), .Err(e) => .Err(e.clone()) }
+        match shape {
+            .Ok(found) => {
+                set.named.push(expr.NamedTable { at: x.at, found: .Ok(found.table.named(.None)) })
+                set.shapes.push(.Some(found))
+            }
+            .Err(e) => {
+                set.named.push(expr.NamedTable { at: x.at, found: .Err(e) })
+                set.shapes.push(.None)
+            }
+        }
+    }
+    set
+}
+
+/// Planning may take that much less from now on.
+fn Setting.spend(mut set: Setting, bytes: u64) { set.env.most = set.env.most.saturating_sub(bytes) }
+
+/// What gives a column its default.
+fn Setting.default_of(mut set: Setting, t: catalog.Table, column: u64) -> Option<expr.Program> fails { expr.Error } {
+    let p = t.default_program(column, set.env.most)?
+    if p is .Some(x) { set.spend(x.weight()) }
+    p
+}
+
+/// It takes the names along, so ask for it just once.
+fn Setting.binder(mut set: Setting, ast: sql.Ast, scope: expr.Scope) -> expr.Binder {
+    let b = expr.Binder.new(ast, scope, set.params, set.env)
+    b.know(std.mem.take(mut set.named))
+    b
+}
+
+/// What a table is like, unless it's a query.
+fn Setting.shape(set: Setting, origin: expr.Origin) -> Option<Shape> {
+    match origin {
+        .Itself => set.target.clone()
+        .Stored { at } => set.shapes[at].clone()
+        .Query { .. } => .None
     }
 }
 
@@ -39,16 +120,19 @@ pub fn check_target(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: catalog.Table)
 
 /// Checks a statement. `target` and `sources` are the tables that `names_in` told about.
 pub fn plan(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: Option<catalog.Table>, sources: Sources, params: expr.Params, env: types.Env) -> Plan fails { expr.Error } {
-    let set = Setting { params: params.clone(), env: env.clone() }
-    if ast.stmt(stmt) is .Select { select } { return .Query(plan_query(ast, select, sources, mut set, .None)?) }
+    let set = Setting.new(sources, params, env)?
+    if ast.stmt(stmt) is .Select { select } { return .Query(plan_query(ast, select, mut set, .None)?) }
     let .Some(t) = target else { fail unsupported("this statement", 0) }
     let shape = Shape.new(t)?
-    match ast.stmt(stmt) {
+    if ast.stmt(stmt) is .Update(_) | .Delete(_) { set.target = .Some(shape.clone()) }
+    let p: Plan = match ast.stmt(stmt) {
         .Insert(i) => .Insert(plan_insert(ast, i, shape, sources, mut set)?)
-        .Update(u) => .Edit(plan_update(ast, u, shape, sources, mut set)?)
-        .Delete(d) => .Edit(plan_delete(ast, d, shape, sources, mut set)?)
+        .Update(u) => .Edit(plan_update(ast, u, shape, mut set)?)
+        .Delete(d) => .Edit(plan_delete(ast, d, shape, mut set)?)
         _ => fail unsupported("this statement", 0)
     }
+    p.refuse_questions()?
+    p
 }
 
 pub fn Plan.params(p: Plan) -> [types.Type] {

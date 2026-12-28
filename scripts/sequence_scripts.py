@@ -43,6 +43,14 @@ CHOSEN = [
     # who holds what
     [START, "create sequence s", "begin", "select nextval('s')", "@2 alter sequence s restart", "@3 select nextval('s')", "commit", "@2 select nextval('s')", "@3 select nextval('s')", "begin", "@2 begin", "select nextval('s')", "@2 select nextval('s')", "@2 select setval('s', 90)", "select nextval('s')", "commit", "@2 commit", "create table t (a int default nextval('s'))", "begin", "insert into t default values returning a", "@2 insert into t default values returning a", "commit", "select * from t order by a"],
     [START, "create schema x", "create schema y", "create sequence x.s start 5", "create sequence y.s start 50", "select nextval('x.s'), nextval('y.s')", "set search_path = x", "select nextval('s')", "create table t (a int default nextval('s'))", "insert into t default values returning a", "set search_path = y", "select nextval('s')", "insert into x.t default values returning a", "select pg_get_serial_sequence('x.t', 'a')", "reset search_path", "drop schema x", "drop schema y cascade", "drop schema x cascade", "select nextval('x.s')"],
+    # in queries inside queries: once if they're given nothing, and otherwise anew for each row
+    [START, "create sequence s"] + WORDS + ["select (select nextval('s')) from w", "select (select nextval('s')), (select nextval('s')) from w", "select a, (select nextval('s') + w.a * 0) from w", "select a, (select nextval('s') where v.a > 0), (select nextval('s') where v.a > 0) from (values (1), (1), (1)) v (a)", "select a, (select (select nextval('s')) + w.a * 0) from w", "select a, (select (select nextval('s') + w.a * 0)) from w", "select (select sum((select nextval('s') + w.a * 0 + v.b * 0)) from (values (1), (2)) v (b)) from w", "select a, (select max(x) from (select (select nextval('s') + w.a * 0) x from (values (1), (2)) v (b)) y) from w",
+     "select exists (select nextval('s')), nextval('s')", "select exists (select 1 where nextval('s') > 0), nextval('s')", "select a, exists (select nextval('s') from w x where x.a = w.a) from w", "select nextval('s')", "select exists (select 1 from (select nextval('s') from w) x)", "select nextval('s')", "select a from w where (select nextval('s')) > 0", "select nextval('s')", "select a from w where (select nextval('s') + w.a * 0) % 2 = 0", "select nextval('s')", "select a from w where a in (select nextval('s') - 40 from w x) order by a", "select nextval('s')", "select a from w where a in (select nextval('s') * 0 + w.a)", "select nextval('s')",
+     "select array(select nextval('s') from w), a from w", "select array(select nextval('s') + w.a * 0 from (values (1), (2)) v (b)), a from w", "select sum((select nextval('s'))) from w", "select sum((select nextval('s') + w.a * 0)) from w", "select nextval('s')", "select case when a > 2 then (select nextval('s')) end from w", "select case when a > 2 then (select nextval('s') + w.a * 0) end from w", "select nextval('s')", "select distinct (select nextval('s')) from w", "select a, (select nextval('s') + w.a * 0) from w order by (select nextval('s') + w.a * 0) desc", "select (select nextval('s') + w.a * 0) from w group by (select nextval('s') + w.a * 0) order by 1", "select nextval('s')", "select (select nextval('s') from w)", "select a from w order by a limit (select nextval('s') * 0 + 2)", "select nextval('s')", "select x.a, (select nextval('s') + x.a * 0) from w x join w y on x.a = y.a order by x.a", "select nextval('s') from w group by b having (select nextval('s')) > 0", "insert into w select (select nextval('s') + w.a * 0), b from w returning a, b", "insert into w values ((select nextval('s')), 'v'), ((select nextval('s')), (select nextval('s'))::text) returning *", "select currval('s')", "select (select sum((select w.a + 0)) from (values (1), (2)) v (b)) from w"],
+    # in a FROM, where they're worked out even if nobody reads them
+    [START, "create sequence s"] + WORDS + ["select n, n from (select nextval('s') n from w) x", "select a from (select a, nextval('s') n from w) x", "select nextval('s')", "select a from (select a, 1 / (a - a) z, nextval('s') n from w where a < 0) x", "select n from (select nextval('s') n from w) x limit 1", "select nextval('s')", "select n from (select nextval('s') n from w) x where n % 2 = 0", "select nextval('s')", "select count(*) from (select nextval('s') from w) x", "select nextval('s')", "select 1 from (select a from w order by nextval('s')) x", "select nextval('s')", "select n, n from (select nextval('s') n) x", "select 1 from (select nextval('s') n) x", "select nextval('s')",
+     "select 1 from (select n from (select nextval('s') n from w) y) x", "select nextval('s')", "select 1 from (values (nextval('s')), (nextval('s'))) x", "select nextval('s')", "select b from (values (nextval('s'), 1), (nextval('s'), 2)) x (a, b)", "select nextval('s')", "select 1 from (select (select nextval('s') + w.a * 0) from w) x", "select nextval('s')", "select a, n from w, lateral (select nextval('s') + a * 0 n) x", "select a, n from w, lateral (select nextval('s') n) x", "select w.a from w, lateral (select nextval('s') + w.a * 0 n) x", "select nextval('s')", "select w.a, x.n from w left join (select a, nextval('s') n from w) x on x.a = w.a order by 1",
+     "select nextval('s') union all select nextval('s') from w", "select nextval('s') union select nextval('s') from w order by 1", "select 1 from (select nextval('s') union select nextval('s')) x", "select nextval('s')", "select 1 from (select nextval('s'), 2 union all select nextval('s'), 3) x", "select nextval('s')", "select a from (select a, nextval('s') from w union all select a, 7 from w) x order by a", "select nextval('s')", "select nextval('s') n from w union all select 0 limit 2", "select nextval('s')", "insert into w select nextval('s'), n::text from (select nextval('s') n from w) x returning *", "select a, nextval('s') from (select a from w where a < 4 order by a desc) x order by a", "select nextval('s')", "select b, n from (select b, count(*), nextval('s') n from w where a < 4 group by b order by b) x", "select nextval('s')"],
 ]
 
 
@@ -114,23 +122,31 @@ def change(r):
     return "delete from %s where k = %d%s" % (t, r.randint(1, 60), returning)
 
 
+def asked(r):
+    return r.choice(["%s"] * 4 + ["(select %s)", "(select max(n) from (values (%s), (1)) v (n))"]) % number(r)
+
+
 def question(r):
     t = r.choice(["t", "t", "u"])
     k = r.random()
     if k < 0.3:
-        return "select " + ", ".join(number(r) for _ in range(r.randint(1, 3)))
+        return "select " + ", ".join(asked(r) for _ in range(r.randint(1, 3)))
     if k < 0.45:
-        return "select %s from %s order by k, a, b limit %d" % (", ".join(["k", number(r), number(r)][: r.randint(1, 3)]), t, r.randint(1, 4))
+        # A query is asked before the rows are sorted, and `currval` tells whether they had to be.
+        n = r.choice([number, number, lambda r: "(select nextval('%s'))" % r.choice("sq")])
+        return "select %s from %s order by k, a, b limit %d" % (", ".join(["k", n(r), n(r)][: r.randint(1, 3)]), t, r.randint(1, 4))
     if k < 0.55:
         return "select setval('%s', %s%s)" % (r.choice("sq"), r.randint(-10, 70), r.choice(["", ", false", ", true"]))
     if k < 0.65:
         return "select setval('%s', coalesce(max(k), 1)) from %s" % (r.choice("sq"), t)
     if k < 0.72:
-        return "select w, count(*), %s from %s group by w order by w" % (number(r), t)
+        return "select w, count(*), %s from %s group by w order by w" % (asked(r), t)
     if k < 0.8:
-        return "select count(*), sum(%s) from %s" % (number(r), t)
+        return "select count(*), sum(%s) from %s" % (asked(r), t)
     if k < 0.86:
         return "select pg_get_serial_sequence('%s', '%s')" % (t, r.choice("ab"))
+    if k < 0.93:
+        return "select x.n, currval('s') from (select k, %s n from %s order by k, a, b limit %d) x limit %d" % (asked(r), t, r.randint(1, 5), r.randint(1, 3))
     return "select * from %s order by k, a, b" % t
 
 
