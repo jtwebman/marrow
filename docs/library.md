@@ -58,6 +58,7 @@ while c.fetch()? { for i in 0..c.rows() { use_it(c.row(i)) } }
 ```
 
 - **`Db` can be shared by threads.** Each needs its own `Connection`, which has at most one transaction and one statement at a time.
+- **`show`** gives a value as text, as Postgres would send it. It fails for an enum's value that this connection never got: only the database knows what its label is.
 - **`query`** runs one statement and returns all its rows. **`start` and `fetch`** hand them over in batches. **`run`** takes any number of statements without parameters; those outside a block are one transaction, as in Postgres.
 - **`COPY`** moves many rows in pieces, so they never have to fit in memory:
 

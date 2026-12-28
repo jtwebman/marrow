@@ -2,7 +2,7 @@
 
 `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')` makes a type for a column that takes one of a few words. Most ORMs make them. This is how they work inside, and where they differ from Postgres.
 
-**What works:** `CREATE TYPE .. AS ENUM` and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. **Not yet:** `ALTER TYPE`, `DROP TYPE .. CASCADE` while something uses the type, other kinds of types, and domains. They get `0A000`.
+**What works:** `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`, `SET SCHEMA`, and `OWNER TO` yourself) and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. **Not yet:** `DROP TYPE .. CASCADE` while something uses the type, other kinds of types, and domains. They get `0A000`.
 
 ## What a value is
 
@@ -33,7 +33,13 @@ What the number stands for is an `EnumType`: its name, and each label with its p
 
 ## Names that change
 
-A default is kept as its author wrote it: `'ok'::mood`. Both words may be renamed later, so an expression in the catalog keeps the numbers of the types that it names, and the last object number that had been given out when it was written. **A label is then looked up as of that number:** each keeps its former names, and until when it had them. What's shown, in a dump too, are the names of today.
+A default is kept as its author wrote it: `'ok'::mood`. Both words may be renamed later, so an expression in the catalog keeps the numbers of the types that it names, and the last object number that had been given out when it was written. **A label is then looked up as of that number:** each keeps its former names, and until when it had them. `RENAME VALUE` forgets those that no expression goes by any more. What's shown, in a dump too, are the names of today: a dump has the author's words, with only the labels and names in them replaced.
+
+**Nobody waits for a new label.** `ADD VALUE` doesn't wait for those who use the type, nor they for it. So an `UPDATE` can wait for a row and then find a label in it that wasn't there when the statement began. It asks the catalog for that one label and goes on where it was. Labels that it knew keep the names that they had for it.
+
+**A label that not even the newest catalog has is damage** (`XX001`). It's told wherever such a value is met, and never shown as something else.
+
+`RENAME VALUE`, `RENAME TO` and `SET SCHEMA` change what words mean, so they wait for whoever makes a table or an index with the type.
 
 ## What depends on a type
 
@@ -45,5 +51,6 @@ A table with a column of the type holds a lock on it while it's made, and `ALTER
 
 - **Labels take at most 1 MB for each type.** Whoever uses a table with such a column keeps all of them in memory. That's some 10,000 labels of 60 letters.
 - **`pg_enum.enumsortorder`** counts 1, 2, 3 and so on. In Postgres a label that's added between two others has a number between theirs.
-- **Two types whose array types would have the same name** (`w` and `_w`, which leaves nothing for an array of `w`) both have an array called `_w`. Postgres calls the second one `__w`.
+- **An array type's name** is the type's after a `_`, and it gives way to whoever wants that name, all as in Postgres. But tables have no array types here, so they never make one give way.
 - **A new label can be used at once,** in the transaction that added it. Postgres gives `55P04`. It can't take the label out of an index again if the transaction fails, and we undo every change.
+- **A statement keeps the names that labels had when it began,** also if another session renames one meanwhile. Postgres shows the new name from then on.
