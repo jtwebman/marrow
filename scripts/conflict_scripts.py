@@ -126,7 +126,7 @@ def source(r):
 def statement(r, targets):
     x = r.random()
     if x < 0.12:
-        return "update t set %s where %s" % (*r.choice([("d = d + 1", "d > %d" % r.randint(1, 6)), ("a = a + 1", "b = %d" % r.randint(1, 6)), ("b = b + 1", "a = %d" % r.randint(1, 6)), ("c = lower(c)", "a = %d" % r.randint(1, 6)), ("a = b, b = a", "a = %d" % r.randint(1, 6))]))
+        return "update t set %s where %s" % r.choice([("d = d + 1", "d > %d" % r.randint(1, 6)), ("a = a + 1", "b = %d" % r.randint(1, 6)), ("b = b + 1", "a = %d" % r.randint(1, 6)), ("c = lower(c)", "a = %d" % r.randint(1, 6)), ("a = b, b = a", "a = %d" % r.randint(1, 6))])
     if x < 0.24:
         return "delete from t where " + r.choice(["a = %s", "b = %s", "b > %s and a > 3"]) % r.randint(1, 6)
     out = "insert into t " + source(r)
