@@ -580,7 +580,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
-- status: todo
+- status: doing
+- landed 2026-12-28: `unnest` (also of several arrays), `generate_series`, `generate_subscripts`, `string_to_table`, `json(b)_array_elements(_text)`, `json(b)_each(_text)` and `json(b)_object_keys`, in `FROM` with `WITH ORDINALITY` and `ROWS FROM`, and among the outputs. `VARIADIC` in calls. How it works: `docs/queries.md`. `scripts/sql-diff.sh SEED COUNT rows` asks random ones.
+- left: an array of 2.2 MB in a table takes 8.4 MB to take apart among the outputs and 12.6 MB in `FROM` (reading it alone: 4.2 MB), so it's copied on the way. No test yet that shows `53200` for one that's too long. `scripts/sql-diff.sh 1 80` differs in one statement, for which stock is to blame: in the whole run it misses a deadlock (`create index` against a waiting `delete`) that it does find when the script runs alone. So the saved answers are from seed 2. `json_each` among the outputs needs whole rows as values. The tools in `docs/compat.md` that wait for 3b weren't run again.
+- to know: a new one needs a line in `ROW_SOURCES`, and `regexp_matches` and `regexp_split_to_table` come with S4-3i.
 - deps: S6-1, S4-3g
 - do: `generate_series` for numbers and times, `unnest`, `generate_subscripts` and `regexp_matches` in `FROM`, with `WITH ORDINALITY`, and among the outputs. Apps fill the gaps in a report with the first, and insert many rows at once with `INSERT .. SELECT unnest($1), unnest($2)`.
 - do: `VARIADIC` in calls too, such as `concat(VARIADIC names)`.

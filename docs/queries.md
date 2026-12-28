@@ -90,6 +90,14 @@ A query on one table goes straight from the table to its answer. Everything else
 - **`WITH RECURSIVE`** goes in rounds (`pkg/run/recur.blood`). Each round reads the rows of the one before from a shelf of their own. With `UNION`, a row counts if it wasn't there before, which is told by 128 bits of a keyed hash, 16 bytes for each row.
 - **Slow so far:** a query that depends on the row and finds nothing by key reads its whole table for each row.
 
+### Functions that give rows
+
+`unnest`, `generate_series`, `generate_subscripts`, `string_to_table`, `json_array_elements`, `json_each`, `json_object_keys` and their kin give one row after another (`pkg/calls/rows.blood`), and one step runs them all (`pkg/run/spread.blood`).
+
+- **In `FROM`** they may read what's to their left, with or without `LATERAL`. `WITH ORDINALITY`, names for the columns, `ROWS FROM (..)` and ordinary functions work too.
+- **Among the outputs** the query without them becomes a step below, and theirs hands on a row for each that they give, with nulls after the shorter ones. `LIMIT` stops them.
+- **Nothing is made beforehand:** a series of a billion rows takes the memory of a short one, and lets others have a turn like any long query. An array or document in a parameter is read where it is. One that comes from a table is still copied on the way, once among the outputs and twice in `FROM`. Those copies are counted.
+
 ### Groups and repeats
 
 - **`GROUP BY`** is a step (`pkg/run/group.blood`). It sorts its rows by the values they're grouped by, through the temporary file if there are many, and sums up one group at a time. So memory doesn't depend on how many groups there are.
@@ -192,6 +200,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 
 | A column of a query in `WITH` that nobody reads, and that fails (`1 / 0`) | Isn't worked out if the query is read only once | The same, but only if it's read in the `FROM` right beside the `WITH`. Otherwise the query fails |
 | `WITH RECURSIVE` with `UNION` and millions of rows | Puts those it has seen on disk | Keeps 32 to 64 bytes for each in memory, and stops with `53200` if there's no room |
+| `SELECT nextval('s'), generate_series(1, 2)` | Takes three numbers and shows two | Takes two |
 | `CACHE` with more than 1 | Each session sets that many numbers aside, and leaves out those it doesn't use | It's kept and shown, but every session gets the next number. Memory holds more than that for all of them anyway |
 | A crash | May leave out up to 32 numbers of a sequence | May leave out up to 2,048 |
 | `OVERRIDING USER VALUE` with several rows of `VALUES` | Works out the values that it then throws away | Doesn't, so a mistake in them isn't told |
@@ -202,14 +211,14 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 
 **Arrays**
 - Everything ordinary is as in Postgres: `id = ANY ($1)`, `tags @> ..`, `||`, subscripts and slices, `array_append` and the other functions, arrays as columns and keys, and `UPDATE t SET tags[2] = ..`.
-- `INSERT INTO t (tags[1])` and `VARIADIC` are `0A000`. Insert the whole array.
+- `INSERT INTO t (tags[1])` is `0A000`. Insert the whole array.
 - A comparison of `varchar[]` with `text[]`, which Postgres sometimes refuses, works.
 - In a key, each array keeps what sorting ignores (such as the zeros of `1.50`) beside it, 255 bytes for a whole row. A `numeric[]` of a hundred such numbers can be stored, but not as a key: `54000`.
 
 ## Not yet
 
 These get `0A000`:
-- Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
+- Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.
@@ -222,6 +231,7 @@ These get `0A000`:
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
+- **Functions that give rows** (`pkg/calls/rows_tests.blood`, `apps/sql_diff/rows_tests.blood`): against counting, lookups and what does the same in one piece, with the memory a row said it needs, little memory, series of a billion and functions nested deep.
 - **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.

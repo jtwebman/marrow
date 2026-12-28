@@ -1,0 +1,228 @@
+namespace sql_diff
+
+/// An answer, and what it took: the most memory, how often others had a turn, and how much was written to temporary files.
+priv struct Took { said: str, memory: u64, turns: u64, tapes: u64 }
+
+/// Asks a client that may use `share`, with parameters.
+priv fn ask_rows(before: [str], query: str, share: u64, params: Vec<(types.Type, types.Value)>) -> Took needs { std.sys.Fs, Listener, std.test.Asserts } fails { Bug } {
+    let open: Option<store.PageWriter> = .None
+    let s = created(64, mut open)?
+    defer s.close()
+    let .Some(pw) = open else { fail Bug { what: "no writer" } }
+    prepare(s, mut pw)?
+    s.set_temp_block(4096)
+    let numbers = run.RowNumbers.new()
+    defer numbers.free()
+    let c = Crowd.new(.None)?
+    for line in before {
+        let said = c.answer(s, mut pw, numbers, line)?
+        if !said.starts_with("ok") { fail Bug { what: said } }
+    }
+    c.all[1] = Talk.new(env(), false, share)?
+    let ast = sql.parse(query) ?? fail Bug { what: "can't read $query" }
+    c.all[1].begin(ast, 0, false)
+    let known: Vec<Option<types.Type>> = []
+    let values: Vec<types.Value> = []
+    for (of, v) in params {
+        known.push(.Some(of))
+        values.push(v.clone())
+    }
+    if !values.is_empty() { c.all[1].c.give(known, values) }
+    let (first, tapes) = (s.memory_used(), s.new_tape())
+    let took = Took { said: "", memory: 0, turns: 0, tapes: 0 }
+    loop {
+        match c.all[1].step(s, mut c.w, numbers) {
+            .Rows => ()
+            .Stopped { stop: .Again } => took.turns += 1
+            .Stopped { stop } => clear(s, mut c.w, mut pw, stop)?
+            .End { how } => c.end(s, mut pw, 1, how)?
+            .Done { .. } => break
+            .Refused { error } => {
+                took.said = error_line(error)
+                break
+            }
+            _ => fail Bug { what: "something else" }
+        }
+        took.memory = std.num.max(took.memory, s.memory_used() - std.num.min(first, s.memory_used()))
+    }
+    if took.said.is_empty() { took.said = c.all[1].rows.clone() }
+    c.all[1].busy = false
+    took.tapes = s.new_tape() - tapes - 1
+    c.leave(s, mut pw)?
+    c.weigh_all(s, mut pw)?
+    std.test.assert_eq("nothing is left of $query", s.temp_used(), (0u64, 0u64))
+    took
+}
+
+priv fn only_rows(said: str) -> str { if said.starts_with("ok") { said[said.find("\t|\t") ?? said.len()..].clone() } else { said.clone() } }
+
+test "a series is only as long as someone wants its rows" {
+    let billion = "generate_series(1, 1000000000)"
+    for (query, want) in [
+        ("select * from $billion limit 3", "\t|\t1\t|\t2\t|\t3")
+        ("select $billion limit 2", "\t|\t1\t|\t2")
+        ("select $billion, generate_series(1, 2) limit 1 offset 2", "\t|\t3\t\\N")
+        ("select g + 1 from $billion g where g % 1000 = 0 limit 2", "\t|\t1001\t|\t2001")
+        ("select exists (select from $billion g where g > 5000)", "\t|\tt")
+        ("select exists (select $billion)", "\t|\tt")
+        ("select x, y from generate_series(1, 2) x, generate_series(x, 1000000000) y limit 2", "\t|\t1\t1\t|\t1\t2")
+        ("select x, (select y from generate_series(x, 1000000000) y offset 10 limit 1) from generate_series(1, 2) x", "\t|\t1\t11\t|\t2\t12")
+        ("select * from generate_series(timestamp '-infinity', '2020-01-01', '1 day') limit 2", "\t|\t-infinity\t|\t-infinity")
+        ("select * from generate_series(1::numeric, 1e100000) offset 3 limit 1", "\t|\t4")
+        ("with q as (select $billion n) select n from q limit 2", "\t|\t1\t|\t2")
+        ("select $billion union all select 5 limit 2", "\t|\t1\t|\t2")
+    ] {
+        provide { std.sys.MemFs, NoOne } { std.test.assert_eq(query, only_rows(ask_rows([], query, 100_000, [])?.said), want) }
+    }
+}
+
+test "a long series takes no more memory than a short one, and lets others have a turn" {
+    for form in [
+        "select count(*), sum(g) from generate_series(1, N) g"
+        "select count(*), sum(g) from generate_series(1, N) with ordinality x (g, n) where g = n"
+        "select count(*), sum(g) from (select generate_series(1, N) g) q"
+        "select count(*), sum(y) from generate_series(1, N / 10) x, generate_series(x * 10 - 9, x * 10) y"
+        "select count(*), sum(y) from (select x, generate_series(x * 10 - 9, x * 10) y from generate_series(1, N / 10) x) q"
+        "select count(*), sum(x) from (select generate_series(1, N) x, unnest('{1,2}'::int[])) q"
+    ] {
+        let few: u64 = 0
+        for n in [20_000u64, 200_000] {
+            provide { std.sys.MemFs, NoOne } {
+                let took = ask_rows([], form.replace("N", "$n"), 1 << 20, [])?
+                std.test.assert_eq("$n of $form", only_rows(took.said), "\t|\t$n\t${n * (n + 1) / 2}")
+                if n == 20_000 { few = took.memory } else {
+                    std.test.assert_eq("$form takes ${took.memory}, not $few", took.memory <= few + 60_000, true)
+                    std.test.assert_eq("$form gives ${took.turns} turns", took.turns >= n / 10_000, true)
+                }
+            }
+        }
+    }
+}
+
+/// So many texts of 100 bytes.
+priv fn long_array(count: u64) -> types.Value {
+    let items = types.Items.new(types.Type.Text.array() ?? .Text)
+    for i in 0..count { items.push(.Text("${std.text.repeat("w", 94)}${100_000 + i}")) ?? () }
+    .Array(items.finish_plain())
+}
+
+test "a long array or document in a parameter isn't copied when it comes apart" {
+    let texts = types.Type.Text.array() ?? .Text
+    let count: u64 = 20_000
+    let whole = long_array(count)
+    let json: str = "["
+    for i in 0..count { json.push("${if i == 0 { "" } else { ", " }}\"${std.text.repeat("w", 94)}${100_000 + i}\"") }
+    json.push("]")
+    let want = "\t|\t$count\t${std.text.repeat("w", 94)}100000\t${std.text.repeat("w", 94)}119999"
+    for (from, of, v) in [
+        ("unnest($1)", texts, whole.clone())
+        ("json_array_elements_text($1)", types.Type.Json, types.Value.Json(json.clone()))
+        ("jsonb_array_elements_text($1)", types.Type.Jsonb, types.Value.parse(.Jsonb, json, types.NO_TYPMOD, env()) ?? .Null)
+        ("string_to_table($1, ', ')", types.Type.Text, types.Value.Text(json.replace("\"", "").replace("[", "").replace("]", "")))
+    ] {
+        for query in ["select count(*), min(x), max(x) from $from x", "select count(*), min(x), max(x) from (select $from x) q"] {
+            provide { std.sys.MemFs, NoOne } {
+                let took = ask_rows([], query, 300_000, [(of, v.clone())])?
+                std.test.assert_eq("$query: ${took.said[..std.num.min(took.said.len(), 300)]}", only_rows(took.said), want)
+                std.test.assert_eq("$query took ${took.memory}", took.memory < 300_000, true)
+            }
+        }
+    }
+}
+
+test "rows are right however little memory there is" (seed: u64) {
+    let r = std.rand.seeded(std.hash.mix64(seed + 41))
+    for _ in 0u64..60 {
+        let longest = if r.below(4) == 0 { 60_000u64 } else { 20 }
+        let rows = 1 + r.below(20)
+        let line: str = "insert into t values "
+        let want: Vec<str> = []
+        for id in 0..rows {
+            let texts: Vec<str> = []
+            let len = [0u64, 1, 5, 40][r.below(4)]
+            for i in 0..len { texts.push("${std.text.repeat("abc", r.below(if i == 0 { longest } else { 20 }))}$i") }
+            let numbers = r.below(8)
+            for i in 0..std.num.max(len, numbers) { want.push("\t|\t$id\t${if i < len { texts[i].clone() } else { "\\N" }}\t${if i < numbers { "${i + 1}" } else { "\\N" }}") }
+            line.push("${if id == 0 { "" } else { ", " }}($id, '{${std.text.join(texts, ",")}}', $numbers)")
+        }
+        let share = [0u64, 2000, 10_000, 100_000][r.below(4)]
+        let query = [
+            "select id, unnest(a) x, generate_series(1, n) y from t order by id"
+            "select id, x, y from t, rows from (unnest(a), generate_series(1, n)) with ordinality f (x, y, o) order by id, o"
+            "select id, x, y from (select id, unnest(a) x, generate_series(1, n) y, generate_series(1, 50) o from t) q where x is not null or y is not null order by id, o"
+        ][r.below(3)].clone()
+        provide { std.sys.MemFs, NoOne } {
+            let took = ask_rows(["create table t (id int primary key, a text[], n int)", line], query, share, [])?
+            std.test.assert_eq("$query with $share", only_rows(took.said), std.text.join(want, ""))
+        }
+    }
+}
+
+test "what these functions are given may ask for something" {
+    provide { std.sys.MemFs, NoOne } {
+        let said = answer_script([
+            "create table t (id int primary key)", "insert into t values (1), (2)", "create sequence s"
+            "select generate_series(1, nextval('s') + 1)"
+            "select id, unnest(array[nextval('s'), id]) from t order by id"
+            "select id, x from t, unnest(array[nextval('s'), id]) x order by id, x"
+            "select unnest(k.conkey) from pg_constraint k where k.conrelid = 't'::regclass and k.contype = 'p'"
+        ], Setup {})?
+        let want: [str] = ["\t|\t1\t|\t2", "\t|\t1\t2\t|\t1\t1\t|\t2\t3\t|\t2\t2", "\t|\t1\t1\t|\t1\t4\t|\t2\t2\t|\t2\t5", "\t|\t1"]
+        for i in 0..want.len() { std.test.assert_eq("number $i", only_rows(said[i + 3]), want[i]) }
+    }
+}
+
+test "functions nested as deep as they go are answered or refused" {
+    for kind in 0u64..6 {
+        let (before, inside, after) = match kind {
+            0 => ("generate_series(1, ", "1", ")")
+            1 => ("generate_series(1, (select ", "1", "))")
+            2 => ("(select * from generate_series(1, ", "1", "))")
+            3 => ("(select g from (select unnest(array[", "1", "]) g) q)")
+            4 => ("(select sum(x)::int from unnest(array[1]) with ordinality u (x, n), generate_series(n::int, ", "1", ") y)")
+            _ => ("(select value::int from json_array_elements_text(json_build_array(", "1", ")))")
+        }
+        let script: Vec<str> = []
+        let depths: Vec<u64> = [1, 2, 10, 30, 40, 60, 70, 83, 99, 124, 166, 249, 498]
+        for depth in depths { script.push("select ${std.text.repeat(before, depth)}$inside${std.text.repeat(after, depth)}") }
+        provide { std.sys.MemFs, NoOne } {
+            let said = answer_script(script, Setup {})?
+            let deepest: u64 = 0
+            for i in 0..depths.len() {
+                let got = said[i].clone()
+                if got.starts_with("err\t54001") { continue }
+                std.test.assert_eq("kind $kind, ${depths[i]} deep: ${got[..std.num.min(got.len(), 200)]}", got.starts_with("ok\tSELECT 1\t") && got.ends_with("\t|\t1"), true)
+                deepest = depths[i]
+            }
+            std.test.assert_eq("kind $kind goes no deeper than $deepest", deepest >= 30, true)
+        }
+    }
+    // Each reads the one before.
+    let line: str = "select f59 from generate_series(1, 1) f0"
+    for i in 1u64..60 { line.push(", generate_series(f${i - 1}, 1) f$i") }
+    provide { std.sys.MemFs, NoOne } { std.test.assert_eq("in a row", only_rows(answer_script([line], Setup {})?[0]), "\t|\t1") }
+}
+
+test "a statement that's asked again with other lists doesn't remember the first" {
+    provide { std.sys.MemFs, NoOne } {
+        let open: Option<store.PageWriter> = .None
+        let a = Alone.new(mut open)?
+        defer a.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(a.s, mut pw)?
+        let c = Crowd.new(.None)?
+        let ints = types.Type.Int4.array() ?? .Int4
+        assert c.answer(a.s, mut pw, a.numbers, "create table t (a int primary key, b text)")?.starts_with("ok")
+        let query = "insert into t select unnest($1::int[]), unnest($2::text[])"
+        let texts = types.Type.Text.array() ?? .Text
+        std.test.assert_eq("two", c.with(a, mut pw, query, [.Some(ints), .Some(texts)], [a_list(ints, "{1,2}"), a_list(texts, "{x,y}")])?, "ok\tINSERT 0 2")
+        std.test.assert_eq("three", c.with(a, mut pw, query, [.Some(ints), .Some(texts)], [a_list(ints, "{3,4,5}"), a_list(texts, "{z}")])?, "ok\tINSERT 0 3")
+        std.test.assert_eq("null", c.with(a, mut pw, query, [.Some(ints), .Some(texts)], [.Null, .Null])?, "ok\tINSERT 0 0")
+        std.test.assert_eq("all", only_rows(c.answer(a.s, mut pw, a.numbers, "select * from t order by a")?), "\t|\t1\tx\t|\t2\ty\t|\t3\tz\t|\t4\t\\N\t|\t5\t\\N")
+        std.test.assert_eq("variadic", c.with(a, mut pw, "select concat_ws('-', variadic $1)", [.Some(texts)], [a_list(texts, "{a,null,b}")])?, "ok\tSELECT 1\tconcat_ws:text\t|\ta-b")
+        c.leave(a.s, mut pw)?
+        c.weigh_all(a.s, mut pw)?
+    }
+}
+
+priv fn a_list(of: types.Type, text: str) -> types.Value { types.Value.parse(of, text, types.NO_TYPMOD, env()) ?? .Null }
