@@ -982,7 +982,7 @@ def allowed(statement, a, b, before, script):
         return "groups of a type without an order"
     if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):
         return "a column that isn't there yet"
-    if (b in ("waits", "busy") or b.startswith("err\t55P03")) and re.search(r"(?m)^(@\d )?(truncate|lock) ", script) and re.search(r"(?m)^(@\d )?rollback to ", script):
+    if (b in ("waits", "busy") or b.startswith("err\t55P03")) and re.search(r"(?m)^(@\d )?(truncate|lock) ", script) and "ok\tSAVEPOINT" in before:
         return "a table is held for longer"
     # Two that change many rows of a table meet in the order in which each goes through them.
     if b.startswith("err\t40P01") and a.startswith("ok") and re.match(r"update|delete", statement) and " = " not in statement.partition(" where ")[2] and re.search(r"(?m)^@\d (update|delete)[^\n]*(<|>|[a-z] *$)", script):
