@@ -216,6 +216,29 @@ def statement(r, columns):
     return "select id from t%s%s order by %s, id" % (where, windows, calls[0].replace("array_agg(id)", "count(id)"))
 
 
+def firsts(r, columns):
+    """Only the first rows, of each group or of all, with other functions beside that may need the rest."""
+    x, y = r.choice(columns)[0], r.choice(columns)[0]
+    by = r.choice(["row_number()", "rank()", "dense_rank()"])
+    group = r.choice(["", "partition by %s " % x, "partition by %s " % x])
+    ends_in_id = by == "row_number()" or r.random() < 0.3
+    order = "order by %s%s%s" % (y, r.choice(["", " desc", " nulls first"]), ", id" if ends_in_id else "")
+    beside = "".join(", %s over (%s%s) as x%d" % (
+        r.choice(["count(*)", "sum(id)", "rank()", "max(id)", "cume_dist()"] + (["lag(id)", "lead(id)", "lag(id, -1)", "lag(id, 2)", "last_value(id)", "ntile(2)"] if ends_in_id else [])),
+        group, r.choice([order, order, order + (" rows 2 preceding" if ends_in_id else " groups 1 preceding"), order + " range between unbounded preceding and unbounded following"]), i) for i in range(r.choice([0, 0, 1, 2])))
+    n = r.choice([0, 1, 1, 2, 3, 5, 20, -1])
+    where = r.choice(["", "", " where id % 3 <> 0"])
+    if r.random() < 0.3 and ends_in_id:
+        return "select id, %s over (%s%s) as n%s from t%s order by %s%s limit %d%s" % (by, group, order, beside, where, x + ", " if group else "", order[9:], max(n, 0), r.choice(["", " offset 2", " offset 0"]))
+    bar = r.choice(["n <= %d", "n < %d", "n = %d", "%d >= n", "n <= %d and id > 3", "n between 1 and %d", "n <= %d or id = 7", "n <= %d and n < 4", "n > %d", "n <= %d + 0.5"]) % n
+    inner = "select id, %s over (%s%s) as n%s from t%s%s" % (by, group, order, beside, where, r.choice(["", "", "", " order by id limit 6"]))
+    if r.random() < 0.3:
+        return "with q as (%s) select * from q where %s order by id" % (inner, bar)
+    if r.random() < 0.2:
+        return "select t.id, q.* from t left join (%s) q on q.id = t.id and %s order by t.id" % (inner, bar.replace("n ", "q.n ", 1).replace("id", "q.id") if bar.startswith("n") and " and n" not in bar else "q.n < 3")
+    return "select * from (%s) q where %s order by id" % (inner, bar)
+
+
 def grouped(r, columns):
     a, b = r.sample([c for c in columns if c[1] in ("int", "smallint", "text", "bigint")], 2)
     by = r.choice([a[0], "%s, %s" % (a[0], b[0]), "rollup (%s, %s)" % (a[0], b[0])])
@@ -237,5 +260,6 @@ def script(r):
         r.choice(["null", "'2020-01-01 00:00Z'", "'2020-01-01 05:00Z'", "'2020-01-03 00:00Z'"]), r.choice(TYPES[columns[-2][1]]), r.choice(TYPES[columns[-1][1]])) for i in r.sample(range(1, 60), count)]
     out.append("insert into t values " + ", ".join(rows))
     for _ in range(10):
-        out.append(grouped(r, columns) if r.random() < 0.15 else statement(r, columns))
+        k = r.random()
+        out.append(grouped(r, columns) if k < 0.12 else firsts(r, columns) if k < 0.4 else statement(r, columns))
     return out
