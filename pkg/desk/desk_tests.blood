@@ -58,12 +58,16 @@ priv struct Guest {
     /// How often the disk was too full.
     priv refused: u64
     priv is_broken: bool
+    /// As a session does it: what it can't undo at once is left to the sweeper.
+    priv hands_over: bool
+    priv handed: u64
 }
 
 priv fn Guest.new(who: Who, t: store.Tree, seed: u64, turns: u64) -> Guest {
     Guest {
         errand: Errand.new(who), r: std.rand.seeded(std.hash.mix64(seed ^ (who.id + 1) << 40)), t, act: .Begin, left: turns, steps: 0, number: 0
         x: store.Txn.new(), repeatable: false, snap: .None, now: .None, mark: .None, changes: [], diary: diary.Diary.new(), told: 0, lost: 0, refused: 0, is_broken: false
+        hands_over: false, handed: 0
     }
 }
 
@@ -177,12 +181,22 @@ priv fn Guest.go<B: ?Discard + Bell>(mut g: Guest, d: Desk, s: store.Store, b: B
             g.over(d, s)
         }
         .Leave => {
-            d.roll_back(s, b, mut w, mut g.x)?
-            g.over(d, s)
+            // Now and then with nothing undone, and now and then with a part of it.
+            if g.hands_over && g.r.below(8) == 0 { g.hand_over(d, s); return true }
+            match try d.roll_back(s, b, mut w, mut g.x) {
+                .Ok(_) => g.over(d, s)
+                .Err(stop) => if g.hands_over && g.r.below(8) == 0 { g.hand_over(d, s) } else { fail stop }
+            }
         }
         .Gone => ()
     }
     true
+}
+
+priv fn Guest.hand_over(mut g: Guest, d: Desk, s: store.Store) {
+    d.hand_over(s, mut g.x)
+    g.handed += 1
+    g.over(d, s)
 }
 
 priv fn Guest.over(mut g: Guest, d: Desk, s: store.Store) {
@@ -233,6 +247,7 @@ priv fn Guest.turn(mut g: Guest, s: store.Store, mut w: store.Worker, key: u64, 
 /// It can't have what it asked for.
 priv fn Guest.lose(mut g: Guest, d: Desk, s: store.Store, why: Trouble) {
     g.drop_now(d, s)
+    if g.hands_over && g.act is .Leave | .Back && !s.wal.is_stopped() { g.hand_over(d, s); return }
     match why {
         .Stopped { stop: .Deadlock | .TimedOut } | .NoMemory => {
             assert !(g.act is .Commit | .Flush { .. } | .Leave)
@@ -628,15 +643,15 @@ priv fn Halls.free(move h: Halls) {
 }
 
 /// What everyone in one place did.
-priv struct Tale { priv diaries: Vec<diary.Diary>, priv told: u64, priv lost: u64, priv broken: u64 }
+priv struct Tale { priv diaries: Vec<diary.Diary>, priv told: u64, priv lost: u64, priv broken: u64, priv handed: u64 = 0 }
 
 /// Like an event loop: it only sleeps when none of its guests can go on.
-priv fn host(d: Desk, s: store.Store, b: Halls, t: store.Tree, place: u64, seed: u64, clock: std.sync.Atomic<u64>) -> Tale needs { std.sys.Fs } {
+priv fn host(d: Desk, s: store.Store, b: Halls, t: store.Tree, place: u64, seed: u64, clock: std.sync.Atomic<u64>, hands_over: bool = false) -> Tale needs { std.sys.Fs } {
     let w = store.Worker.new(4096, 6)
     let guests: Vec<Guest> = []
     let ready: Vec<u64> = []
     for id in 0u64..5 {
-        guests.push(Guest.new(Who { at: place, id: id }, t, seed ^ (place + 1) << 20, 40))
+        guests.push(Guest { hands_over, ..Guest.new(Who { at: place, id: id }, t, seed ^ (place + 1) << 20, 40) })
         ready.push(id)
     }
     let r = std.rand.seeded(seed ^ place)
@@ -663,10 +678,92 @@ priv fn host(d: Desk, s: store.Store, b: Halls, t: store.Tree, place: u64, seed:
     for g in guests {
         tale.told += g.told
         tale.lost += g.lost
+        tale.handed += g.handed
         if g.is_broken { tale.broken += 1 }
         tale.diaries.push(g.diary.clone())
     }
     tale
+}
+
+/// One of the helpers, until the desk is closed.
+priv fn help_until_over(d: Desk, s: store.Store, b: Halls, which: u64, pages: std.sync.Mutex<Option<store.PageWriter>>) needs { std.sys.Fs } {
+    match which {
+        0 => {
+            let f = Flusher.new()
+            while !(d.flush_turn(s, b, mut f, true) is .Over) {}
+        }
+        1 => if pages.with({ mut p => std.mem.take(mut p) }) is .Some(pw) {
+            let w = Writer.new(d, pw)
+            while !(d.write_turn(s, b, mut w, true) is .Over) {}
+        }
+        2 => {
+            let w = Sweeper.new(s, store.Cleaner.new())
+            while !(d.sweep_turn(s, b, mut w, true) is .Over) {}
+        }
+        _ => {
+            let r = Reader.new()
+            while !(d.read_turn(s, b, mut r, true) is .Over) {}
+        }
+    }
+}
+
+/// Lets a read fail every now and then until all guests are gone, and waits for what they left. Returns whether all of it
+/// was undone.
+priv fn spoil_reads(d: Desk, s: store.Store, here: std.sync.Atomic<u64>, seed: u64) -> bool needs { faultdisk.Control, std.tasks.Tasks } {
+    let r = std.rand.seeded(seed)
+    while here.load(.Acquire) > 0 {
+        faultdisk.Control.arm(.ReadError, 1 + r.below(40), r.next())
+        let _ = d.tick(s)
+        let _ = try std.tasks.sleep(std.time.nanos(200_000 + r.below(800_000)))
+    }
+    faultdisk.Control.disarm()
+    for _ in 0u64..20_000 {
+        if d.left_count.load(.Acquire) == 0 { return true }
+        let _ = d.tick(s)
+        let _ = try std.tasks.sleep(std.time.nanos(1_000_000))
+    }
+    false
+}
+
+test "what sessions can't undo is undone by a sweeper in a thread of its own, while reads fail and others wait for the rows" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let t = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+        defer s.close()
+        let d = Desk.new(PLACES, 200_000)
+        defer d.free()
+        let b = Halls.new()
+        defer b.free()
+        let pages = std.sync.Mutex.new<Option<store.PageWriter>>(std.mem.take(mut writer))
+        let (clock, here) = (std.sync.Atomic.new<u64>(1), std.sync.Atomic.new<u64>(PLACES))
+        let undone = std.sync.Atomic.new<u64>(0)
+        let all_of_them = crew.Crew.new(PLACES + 6)
+        let tales = std.tasks.for_n_bounded(PLACES + 6, PLACES + 6, { job =>
+            all_of_them.gather()
+            if job < PLACES {
+                let tale = host(d, s, b, t, job, seed, clock, true)
+                let _ = here.fetch_sub(1, .AcqRel)
+                return tale
+            }
+            if job == PLACES + 5 {
+                if spoil_reads(d, s, here, seed) { undone.store(1, .Release) }
+                d.close()
+            } else { help_until_over(d, s, b, job - PLACES, pages) }
+            Tale { diaries: [], told: 0, lost: 0, broken: 0 }
+        })
+        let _ = std.sync.Mutex.into_inner(move pages)
+        let (diaries, told, broken, handed) = (Vec.new<diary.Diary>(), 0u64, 0u64, 0u64)
+        for tale in tales {
+            told += tale.told
+            broken += tale.broken
+            handed += tale.handed
+            for one in tale.diaries { diaries.push(one.clone()) }
+        }
+        assert diary.what_is_wrong(ROWS, diaries) == .None
+        std.test.assert_eq("told $told, handed over $handed, broken $broken, waiting ${d.open()}", told > 0 && handed > 0 && broken == 0 && d.open() == 0, true)
+        std.test.assert_eq("all undone", (undone.load(.Acquire), s.wal.is_stopped()), (1u64, false))
+    }
 }
 
 test "with every helper in a thread of its own, nobody waits for ever, and all that's read is right" (seed: u64) {
@@ -689,24 +786,7 @@ test "with every helper in a thread of its own, nobody waits for ever, and all t
                 if here.fetch_sub(1, .AcqRel) == 1 { d.close() }
                 return tale
             }
-            match job - PLACES {
-                0 => {
-                    let f = Flusher.new()
-                    while !(d.flush_turn(s, b, mut f, true) is .Over) {}
-                }
-                1 => if pages.with({ mut p => std.mem.take(mut p) }) is .Some(pw) {
-                    let w = Writer.new(d, pw)
-                    while !(d.write_turn(s, b, mut w, true) is .Over) {}
-                }
-                2 => {
-                    let w = Sweeper.new(s, store.Cleaner.new())
-                    while !(d.sweep_turn(s, b, mut w, true) is .Over) {}
-                }
-                _ => {
-                    let r = Reader.new()
-                    while !(d.read_turn(s, b, mut r, true) is .Over) {}
-                }
-            }
+            help_until_over(d, s, b, job - PLACES, pages)
             Tale { diaries: [], told: 0, lost: 0, broken: 0 }
         })
         let _ = std.sync.Mutex.into_inner(move pages)
@@ -1097,6 +1177,51 @@ priv fn Desk.stop_waiting_for<B: ?Discard + Bell>(d: Desk, b: B, who: Who, move 
     let places: [std.sync.Mutex<Map<Who, Asked>>] = d.asked.view_linear()
     let number = places[std.num.min(who.at, places.len() - 1)].with { mut m => if m.get_view(who) is .Some(a) { a.number } else { 0 } }
     d.answer(b, Ticket { who, number }, move answer)
+}
+
+test "a file that can't be opened just now stops nothing, and what goes to it is written the next time" {
+    let refused = 0u64
+    for nth in 1u64..40 {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let t = furnish()?
+            let writer: Option<store.PageWriter> = .None
+            let x = store.Txn.new()
+            {
+                let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+                defer s.close()
+                let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+                let pw = taken
+                let w = store.Worker.new(4096, 4)
+                // The old versions fill more than a block.
+                for turn in 0u64..3 { for key in ROWS..ROWS + 200 { put(s, mut pw, mut w, mut x, t, key, .Update { body: body_of(turn) })? } }
+                s.retire(mut w)
+                faultdisk.Control.arm(.ReadError, nth, nth)
+                let first = try s.history.spill()
+                let second = try s.write_some(mut pw, std.u64.MAX)
+                faultdisk.Control.disarm()
+                if first.is_err() || second.is_err() { refused += 1 }
+                assert !s.history.is_stopped() && !pw.is_stopped() && !s.wal.is_stopped()
+                let _ = s.history.spill()?
+                s.flush()?
+                loop { match try s.checkpoint(mut pw) { .Ok(_) => break, .Err(.Busy) => (), .Err(e) => fail e } }
+            }
+            faultdisk.Control.power_off(nth)
+            // Undoing needs every old version.
+            let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+            defer s.close()
+            let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+            let pw = taken
+            let w = store.Worker.new(4096, 4)
+            let snap = s.snapshot(std.u64.MAX)
+            for key in ROWS..ROWS + 200 {
+                let into: Vec<u8> = []
+                loop { match try s.read(mut w, store.View { at: snap, txn: 0 }, t, key_bytes(key), mut into) { .Ok(_) => break, .Err(stop) => help_out(s, mut pw, stop)? } }
+                std.test.assert_eq("read $nth, row $key", number_of(into), key)
+            }
+            s.snapshots.let_go(snap)
+        }
+    }
+    assert refused > 0
 }
 
 test "whichever file can't be flushed, nothing may be changed after that" {
