@@ -1011,12 +1011,12 @@ def has_waited_with_others(before, script, who):
 
 
 def someone_is_halfway(before, script):
-    """Whether another session's UPDATE or DELETE waits. Which rows it has changed by then goes by the order it met them in."""
-    return any(re.match("update|delete", without_with(x)) or has_parts(x) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
+    """Whether another session's UPDATE, DELETE or MERGE waits. Which rows it has changed by then goes by the order it met them in."""
+    return any(re.match("update|delete|merge", without_with(x)) or has_parts(x) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
 
 
 def changes_or_has_parts(statement):
-    return bool(re.match("update|delete", without_with(statement))) or has_parts(statement)
+    return bool(re.match("update|delete|merge", without_with(statement))) or has_parts(statement)
 
 
 def two_were_let_go(before, script):
@@ -1032,7 +1032,7 @@ def two_were_let_go(before, script):
 
 
 def holds_what_it_passed_over(before, script):
-    """Whether another session is in a transaction whose UPDATE or DELETE had waited. Stock then has a lock on the row, even
+    """Whether another session is in a transaction whose UPDATE, DELETE or MERGE had waited. Stock then has a lock on the row, even
     if that no longer fitted."""
     lines, waiting, open_ones, held = script.split("\n"), {}, set(), set()
     for line, said in zip(lines[:-1], before.split("\n")):
@@ -1326,6 +1326,9 @@ def allowed(statement, a, b, before, script):
     if a.startswith("err\t40P01") and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if (b.startswith("err\t40P01") or a == "waits" and b.startswith(("ok\tUPDATE", "ok\tDELETE")) or a.startswith("ok") and b == "waits" and re.match("update|delete", statement) or re.search(r"\b(skip locked|nowait)\b", statement)) and someone_is_halfway(before, script):
+        return "goes by what a waiting statement has changed already"
+    stuck = [z == "waits" or z.startswith("err\t40P01") for z in (a, b)]
+    if stuck[0] != stuck[1] and someone_is_halfway(before, script) and any(z.startswith("merge ") for z in [without_with(statement), *map(without_with, who_waits(before, script).values())]):
         return "goes by what a waiting statement has changed already"
     if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"} | ({"21000"} if " on conflict" in statement else set()):
         return "the first of several rows that can't be"
