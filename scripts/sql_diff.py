@@ -807,6 +807,22 @@ def without_with(statement):
     return statement
 
 
+def changes_several(statement):
+    """Whether it changes rows one by one that come in no particular order, itself or in its WITH."""
+    main = without_with(statement)
+    return main.startswith("update") or main.startswith("insert") and " select " in main or statement.startswith("with ") and bool(re.search(r"\bas \((update|insert into \w+ *(\([^()]*\))? *select) ", statement))
+
+
+def meets_its_own_parts(statement):
+    """Whether it changes a table that a part of its WITH changes too, and asks for a part's rows on the way. How far it
+    got by then goes by the order of rows, and a row that's changed already is passed over."""
+    main = without_with(statement)
+    changed = r"(?:update|delete from|insert into) (\w+)"
+    parts = re.findall(r"\b(\w+) as \(" + changed, statement)
+    own = re.match(changed, main)
+    return bool(own) and own[1] in [x for _, x in parts] and any(re.search(r"\(select [^()]*(\(\*\))?[^()]* from %s\b" % x, main) for x, _ in parts)
+
+
 def alike(statement, a, b):
     """Whether two answers say the same, as far as a statement settles it."""
     if "\t@" in a or "\t@" in b:
@@ -821,20 +837,17 @@ def alike(statement, a, b):
         return True
     # Of several rows that can't be stored, each may meet another one first.
     x, y = a.split("\t"), b.split("\t")
-    statement = without_with(statement)
-    several = statement.startswith("update") or statement.startswith("insert") and " select " in statement
-    return several and x[0] == y[0] == "err" and x[1:3] == y[1:3]
+    return changes_several(statement) and x[0] == y[0] == "err" and x[1:3] == y[1:3]
 
 
 def goes_by_order(statement, a, b):
     """Changing keys row by row works out or not depending on which row comes first, and so does which mistake is met."""
-    statement = without_with(statement)
-    if not (statement.startswith("update") or statement.startswith("insert") and " select " in statement):
+    if not changes_several(statement):
         return False
     codes = {x.split("\t")[1] for x in (a, b) if x.startswith("err")}
     # Of several bad rows, each may meet another one first, which the message tells.
     both = a.startswith("err") and b.startswith("err")
-    return "23505" in codes or (len(codes) == 2 or both) and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"}
+    return "23505" in codes or (len(codes) == 2 or both) and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"} or both and codes == {"21000", "23502"} and without_with(statement).startswith("update")
 
 
 COMPARED = re.compile(r"\(*([a-z][a-z0-9_ *+-]*?)\)* (=|<>|<=|>=|<|>) (-?\d+)\)*")
@@ -1106,7 +1119,7 @@ def allowed(statement, a, b, before, script):
             return "a table that's called excluded itself"
     if a.startswith("err\t40P01") and b.startswith("err\t23505"):
         return "a taken key is told at once"
-    if (b.startswith("err\t40P01") or a == "waits" and b.startswith("ok\tUPDATE") or a.startswith("ok") and b == "waits" and re.match("update|delete", statement)) and someone_is_halfway(before, script):
+    if (b.startswith("err\t40P01") or a == "waits" and b.startswith(("ok\tUPDATE", "ok\tDELETE")) or a.startswith("ok") and b == "waits" and re.match("update|delete", statement)) and someone_is_halfway(before, script):
         return "goes by what a waiting statement has changed already"
     if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"} | ({"21000"} if " on conflict" in statement else set()):
         return "the first of several rows that can't be"
@@ -1151,6 +1164,8 @@ def allowed(statement, a, b, before, script):
     changed = r"\t@\d\tok\t(?:UPDATE [1-9].*\t@\d\tok\t(?:UPDATE|INSERT 0)|INSERT 0 [1-9].*\t@\d\tok\tUPDATE) [1-9]"
     if statement.startswith("select") and b.startswith("ok") and re.search(changed, before) and a.count("|") == b.count("|"):
         return "either of two that waited may go first"
+    if a.startswith("ok") and b.startswith("ok") and meets_its_own_parts(statement):
+        return "which part of a statement comes to a row first goes by the order of rows"
     return "goes by the order of rows" if goes_by_order(statement, a, b) else ""
 
 
