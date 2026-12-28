@@ -1,0 +1,77 @@
+/// One login: the client's two messages and our two answers.
+namespace scram
+
+/// The only way to log in that we offer. The one with `-PLUS` needs TLS.
+pub const MECHANISM: str = "SCRAM-SHA-256"
+
+/// A message that isn't what the protocol asks for.
+pub struct Fault { pub sqlstate: str, pub message: str, pub detail: str = "" }
+
+pub struct Exchange {
+    priv secret: Secret
+    /// What the client said first, without what it said about the channel, and what we answered.
+    priv asked: str
+    priv answered: str
+    priv nonce: str
+    /// What the client must repeat of the channel.
+    priv channel: str
+}
+
+priv fn broken(detail: str) -> Fault { Fault { sqlstate: "08P01", message: "malformed SCRAM message", detail: detail.clone() } }
+
+/// Reads the client's first message, and says what to answer. `random` is for this login alone.
+pub fn Exchange.begin(move secret: Secret, message: [u8], random: [u8]) -> (Exchange, str) fails { Fault } requires random.len >= 18 {
+    let text = text_of(message)?
+    let channel = match std.bytes.of_str(text).get_cloned(0) {
+        .Some('n') => "biws"
+        // It could bind the login to the channel, and believes that we can't, which is so.
+        .Some('y') => "eSws"
+        .Some('p') => fail Fault { detail: "The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data.", ..broken("") }
+        _ => fail broken("Unexpected channel-binding flag.")
+    }
+    let rest: str = text[1..].clone()
+    if !rest.starts_with(",") { fail broken("Comma expected.") }
+    if rest.starts_with(",a") { fail Fault { sqlstate: "0A000", message: "client uses authorization identity, but it is not supported" } }
+    if !rest.starts_with(",,") { fail broken("Unexpected attribute in client-first-message.") }
+    let asked: str = rest[2..].clone()
+    if asked.starts_with("m=") { fail Fault { sqlstate: "0A000", message: "client requires an unsupported SCRAM extension" } }
+    let parts = asked.split(",")
+    // Postgres takes the name from the start of the connection, and so do we.
+    if !parts[0].starts_with("n=") { fail broken("Attribute \"n\" expected.") }
+    let theirs = value_of(parts, 1, "r")?
+    if theirs.is_empty() { fail broken("The nonce is empty.") }
+    for b in std.bytes.of_str(theirs) { if b < 0x21 || b > 0x7E { fail broken("Non-printable characters in SCRAM nonce.") } }
+    let nonce = "$theirs${std.enc.base64_str(random, .Standard)}"
+    let answered = "r=$nonce,s=${std.enc.base64_str(secret.salt.view_of(), .Standard)},i=${secret.rounds}"
+    let x = Exchange { secret, asked, answered: answered.clone(), nonce, channel }
+    (x, answered)
+}
+
+/// Reads the client's last message. If it knows the password, this is our proof that we know the secret; else nothing.
+pub fn Exchange.finish(x: Exchange, message: [u8]) -> Option<str> fails { Fault } {
+    let text = text_of(message)?
+    let parts = text.split(",")
+    if value_of(parts, 0, "c")? != x.channel { fail Fault { sqlstate: "08P01", message: "unexpected SCRAM channel-binding attribute in client-final-message" } }
+    if value_of(parts, 1, "r")? != x.nonce { fail Fault { sqlstate: "08P01", message: "invalid SCRAM response", detail: "Nonce does not match." } }
+    let last = value_of(parts, parts.len() - 1, "p")?
+    let proof = key_of(last) ?? fail broken("Malformed proof in client-final-message.")
+    let before: str = text[..text.len() - last.len() - 3].clone()
+    let said = "${x.asked},${x.answered},$before"
+    let signature = std.crypto.hmac_sha256(x.secret.stored, said)
+    let client: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut client)
+    for i in 0u64..32 { client[i] = proof[i] ^ signature[i] }
+    if !std.crypto.ct_eq(std.crypto.sha256(client), x.secret.stored) { return .None }
+    .Some("v=${std.enc.base64_str(std.crypto.hmac_sha256(x.secret.server, said), .Standard)}")
+}
+
+priv fn text_of(message: [u8]) -> str fails { Fault } {
+    for b in message { if b == 0 { fail broken("The message has a zero byte in it.") } }
+    if !std.bytes.is_valid_utf8(message) { fail broken("The message isn't text.") }
+    std.text.from_utf8_lossy(message)
+}
+
+priv fn value_of(parts: [str], at: u64, name: str) -> str fails { Fault } {
+    if at >= parts.len() || !parts[at].starts_with("$name=") { fail broken("Attribute \"$name\" expected.") }
+    parts[at][2..].clone()
+}
