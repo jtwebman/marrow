@@ -21,6 +21,7 @@ import join_scripts
 import rows_scripts
 import moved_scripts
 import sequence_scripts
+import advice_scripts
 import system_scripts
 import types_diff
 from types_diff import read, write
@@ -594,11 +595,11 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "rows": rows_scripts}.get("".join(sys.argv[5:6]))
+    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "rows": rows_scripts, "advice": advice_scripts}.get("".join(sys.argv[5:6]))
     if only:
         return only.CHOSEN + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script]
-    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script, advice_scripts.script]
+    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + advice_scripts.CHOSEN + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -697,6 +698,7 @@ def ask(scripts):
         first = clients[0].conn
         for c in clients:
             c.conn.execute("set session characteristics as transaction isolation level read committed, read write")
+            c.conn.execute("select pg_advisory_unlock_all()")
         for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
             first.execute('drop schema "%s" cascade' % schema)
         first.execute("create schema public")
