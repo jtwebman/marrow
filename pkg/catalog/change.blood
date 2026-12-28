@@ -33,6 +33,10 @@ pub struct Change {
     pub emptied: Vec<u32>
     /// The tables whose rows the transaction still has to check.
     pub awaited: Vec<u32>
+    /// The tables that LOCK TABLE holds now.
+    pub locked: Vec<u32>
+    /// Those that it took, and how they were held before.
+    took: Vec<(u32, store.HeldAs)>
     /// What's left to do with the table's rows. Only then does the new definition hold.
     pub chores: Option<Chores>
     /// The other tables that new foreign keys refer to, for `chores`.
@@ -110,13 +114,13 @@ pub fn Change.new(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, t: store.Txn) -> Change 
 priv fn blank(stmt: sql.Id<sql.Stmt>) -> Change {
     Change {
         stmt, notices: [], before: .None, view: .None, stale: false, look_again: false, most: 64 << 10, planned: false, tasks: [], reader: Reader.new()
-        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: .None, parents: [], awaited: []
+        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: .None, parents: [], awaited: [], locked: [], took: []
     }
 }
 
 /// Goes on until it's done or can't. `ast` and `x` must stay the same. `until` is for `Store.snapshot`.
 pub fn Change.step(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, ast: sql.Ast, x: Session, counters: Counters, until: u64) -> Outcome {
-    s.will_change_tables(mut t)
+    if !(ast.stmt(c.stmt) is .LockTable { .. }) { s.will_change_tables(mut t) }
     match try c.go(s, mut w, mut t, ast, x, counters, until) {
         .Ok(.None) => {
             c.close(s)
@@ -211,6 +215,7 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
     c.tasks.clear()
     c.ids.clear()
     c.emptied.clear()
+    c.locked.clear()
     c.chores = .None
     c.parents.clear()
     c.table = .None
@@ -231,6 +236,7 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
             let emptied = c.emptied.clone()
             if restart_identity && !c.stale { c.plan_restart(s, mut w, mut t, v, emptied)? }
         }
+        .LockTable { tables, mode, nowait } => c.plan_lock(s, mut w, mut t, v, ast, tables, hold_for(mode), nowait, x)?
         .Alter { kind, name, if_exists, actions } => c.plan_alter(s, mut w, mut t, v, ast, kind, name, if_exists, actions, x, counters)?
         .Rename { what, name, if_exists, to } => c.plan_rename(s, mut w, mut t, v, ast, what, name, if_exists, ast.text(to).to_owned(), x)?
         .SetSchema { kind, name, if_exists, schema } => c.plan_set_schema(s, mut w, mut t, v, ast, kind, name, if_exists, ast.text(schema).to_owned(), x)?
@@ -542,6 +548,42 @@ priv fn not_an_index(name: str) -> expr.Error { hinted(refused("42809", "\"$name
 
 priv fn system_table(schema: str, name: str) -> expr.Error {
     if schema == "pg_catalog" { refused("42501", "permission denied: \"$name\" is a system catalog") } else { unsupported("tables in $schema", 0) }
+}
+
+priv fn hold_for(mode: sql.TableLock) -> store.Hold {
+    match mode { .AccessShare => .AccessShare, .RowShare => .RowShare, .RowExclusive => .Together, .ShareUpdateExclusive => .ShareUpdateExclusive, .Share => .Share, .ShareRowExclusive => .ShareRowExclusive, .Exclusive => .Exclusive, .AccessExclusive => .Alone }
+}
+
+priv fn names_table(all: [(Name, Found)], id: u32) -> bool { all.any { a => a.1 is .Table { id: own, .. } && own == id } }
+
+/// LOCK TABLE takes one table after another. If a name means another table once it has the lock, it gives back the first.
+priv fn Change.plan_lock(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, how: store.Hold, nowait: bool, x: Session) fails { store.Stop, expr.Error } {
+    let all = c.find_all(s, mut w, v, ast, names, x)?
+    for (id, was) in c.took { if !names_table(all, id) { s.hold_less(mut t, id, was) } }
+    c.took.retain { x => names_table(all, x.0) }
+    for (n, it) in all {
+        let name = n.name.clone()
+        match it.clone() {
+            .Table { id, .. } => {
+                if !(c.took.any { a => a.0 == id }) { c.took.push((id, s.held_as(t, id))) }
+                match try s.lock(mut t, id, how) {
+                    .Ok(is_new) => if is_new { c.stale = true }
+                    .Err(.Wait { .. }) if nowait => {
+                        s.stop_waiting(mut t)
+                        fail refused("55P03", "could not obtain lock on relation \"$name\"")
+                    }
+                    .Err(stop) => fail stop
+                }
+                c.locked.push(id)
+            }
+            .Index { .. } => fail detailed(refused("42809", "cannot lock relation \"$name\""), "This operation is not supported for indexes.")
+            .Sequence { .. } => fail detailed(refused("42809", "cannot lock relation \"$name\""), "This operation is not supported for sequences.")
+            .System { schema, .. } => fail system_table(schema, name)
+            .NoSchema => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
+            .Nothing => fail refused("42P01", "relation \"${if n.schema is .Some(q) { "$q.$name" } else { name }}\" does not exist")
+        }
+    }
+    check_rest(ast, names, all.len(), x)?
 }
 
 priv fn Change.plan_truncate(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, cascade: bool, x: Session) fails { store.Stop, expr.Error } {

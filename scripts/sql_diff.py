@@ -996,7 +996,8 @@ def allowed(statement, a, b, before, script):
         return "a type that's gone by then"
     if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):
         return "a column that isn't there yet"
-    if b in ("waits", "busy") and "ok\tSAVEPOINT" in before and re.search(r"(?m)^(@\d )?truncate ", script):
+    # Or someone else goes on in stock, and here still waits.
+    if (b in ("waits", "busy") or b.startswith("err\t55P03") or re.match(r"\t@\d\tok\t(TRUNCATE|LOCK) TABLE", a[len(b):]) and a.startswith(b)) and re.search(r"(?m)^(@\d )?(truncate|lock) ", script) and "ok\tSAVEPOINT" in before:
         return "a table is held for longer"
     # Two that change many rows of a table meet in the order in which each goes through them.
     if b.startswith("err\t40P01") and a.startswith("ok") and re.match(r"update|delete", statement) and " = " not in statement.partition(" where ")[2] and re.search(r"(?m)^@\d (update|delete)[^\n]*(<|>|[a-z] *$)", script):

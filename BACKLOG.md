@@ -683,8 +683,9 @@ Before step 5, because everything should work before we test connections and spe
 - done when: the scripts of `KIND=locks` have both, and agree with stock.
 
 ### S2-10d `LOCK TABLE`
-- status: todo
-- deps: S2-10b
+- status: done
+- note: `LOCK TABLE` works in its eight modes with `NOWAIT` ("`LOCK TABLE`" in `docs/queries.md`). `Hold` in `pkg/store/locks.blood` has all eight, against a model, and holding rows takes only `ROW SHARE`. `CREATE INDEX` and `ALTER TABLE` could take the weaker modes that Postgres gives them: they still take the table for themselves. `KIND=locks` compares every pair of modes with stock.
+- deps: S2-10
 - do: `LOCK TABLE` in its eight modes with `NOWAIT`. We have two ways to hold a table, so decide which modes share one, and say in the docs who waits longer than in Postgres. **L** in `docs/compat.md` says who may need it: check those first, since that mark also stood for row locks.
 - done when: schedules of three sessions agree with stock, but for what the docs say.
 
