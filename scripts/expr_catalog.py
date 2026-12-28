@@ -16,6 +16,11 @@ OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timesta
 # Then the arrays of them, in the same order, and `unknown`.
 OURS += ["_" + x for x in OURS] + ["unknown"]
 
+TEXT, JSON, TEXTS = 25, 114, 1009
+# Marrow's own functions, which stock doesn't have.
+MARROWS = [(name + end, "fss-", args, variadic, given) for end in ("", "_json") for name, args, variadic, given in [
+    ("marrow_find", [TEXT], 0, ["part"]), ("marrow_schema", [], 0, None), ("marrow_schema", [TEXTS], TEXT, ["tables"])]]
+
 
 def names(title, const, words):
     lines = textwrap.wrap(" ".join(words), 130, break_long_words=False, break_on_hyphens=False)
@@ -43,6 +48,8 @@ def main():
                 case when proargmodes is null then proargnames else array(select n from unnest(proargnames, proargmodes) as a (n, m) where m in ('i', 'b', 'v')) end,
                 exists (select from pg_cast where castfunc = p.oid and pronargs = 1)
             from pg_proc p where pronamespace = 'pg_catalog'::regnamespace order by proname collate "C", oid""")
+        functions += [(name, kind, JSON if name.endswith("_json") else TEXT, args, variadic, 0, None, name, given, False) for name, kind, args, variadic, given in MARROWS]
+        functions.sort(key=lambda f: f[0].encode())
         casts = ask("select castsource::int4, casttarget::int4 from pg_cast where castcontext = 'i' and castsource <> casttarget order by oid")
         type_names = [n for n, in ask("select typname::text from pg_type where typnamespace = 'pg_catalog'::regnamespace and typname !~ '^_' order by 1")]
 
