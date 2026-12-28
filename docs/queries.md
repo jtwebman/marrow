@@ -53,6 +53,14 @@ A query on one table goes straight from the table to its answer. Everything else
 - **Looking up many rows one by one can cost more than reading the whole table.** So a join by key guesses how big the table is, and changes to a hash join once the lookups have cost as much as reading it all would. At worst that takes twice as long as the better way.
 - **Keys** are the bytes that sorting uses, after both sides became one type, so `1.0` meets `1.00` and `'a'` meets `'a '` as a `char(n)`. The hash has a secret seed.
 
+### Queries in queries
+
+- **In `FROM`** a query is a step that runs its own plan and hands on only the outputs that are read (`pkg/run/derived.blood`). `UNION`, `INTERSECT` and `EXCEPT` read such steps in turns, or sort and compare them (`pkg/run/sets.blood`).
+- **In an expression** it's asked when the row at hand needs it (`pkg/run/asking.blood`). The row then waits, the query runs, and the row goes on where it was. An answer is kept until what the query is given from outside changes, so one that's given nothing runs once. What `IN` and `ANY` look through is sorted once and searched.
+- **Written twice, asked once:** the same query in `SELECT` and in `ORDER BY` or `GROUP BY` is one. A function that gives something else each time must be left out of this and of keeping answers.
+- **`LATERAL`** runs the query again for each row of what's to its left (`pkg/run/beside.blood`). What it reads of that row is given to it like a parameter.
+- **Slow so far:** a query that depends on the row and finds nothing by key reads its whole table for each row.
+
 ### Groups and repeats
 
 - **`GROUP BY`** is a step (`pkg/run/group.blood`). It sorts its rows by the values they're grouped by, through the temporary file if there are many, and sums up one group at a time. So memory doesn't depend on how many groups there are.
@@ -85,7 +93,8 @@ Blood can't recover from running out of memory: the whole process would end. So 
 - **A row borrows 64 KB or more at a time,** less if the statement's share is small, and gives it back when it's over. A row that's handed on, to a sort, a portal or the client, takes the memory for its values along.
 - **Constants while planning** count the same way. A statement starts with 32 KB for its tree and as much for its plan. If that's too little, it asks for four times as much and plans again.
 - **Also counted:** parameters, the parser's tree (before it's built, by the number of tokens), kept plans, definitions of tables, settings, savepoints and messages.
-- **Whoever has more than 1 MB** (or a 256th of a bigger budget) must leave a quarter of what's free for others, and whoever has more than 128 KB a tenth.
+- **Whoever has much is refused first.** What isn't set aside for pages and such is shared by all queries. Something of more than 1 MB (or a 256th of a bigger budget) must leave a quarter of it for others, and something of more than 128 KB a tenth. What a client has altogether counts too, however small its pieces are: it must leave four times as much as it has, up to a tenth. So of what's left of that tenth, each client gets a fifth at most.
+- **That has an end.** With `--memory 14` queries share a little over 1 MB. When three clients have taken all they can, a small query still runs beside them, and beside a fourth it doesn't.
 - **Arrays ask for three times what they hold,** because they're built from a list of values. An array given to `= ANY ($1)` takes about 64 bytes for each element.
 - **JSON** asks for up to 24 times a text's size to read it as `jsonb`, and for less if it has few values. Reading a stored one takes nearly as much, because it's made once more to see whether it's sound. Finding a field asks only for what was found (`pkg/types/json_room.blood`).
 - **Big values are work, too:** after 8 MB of them a statement lets others have a turn. It can't stop in the middle of one expression.
@@ -136,7 +145,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `ROLLUP`, `CUBE` and `GROUPING SETS`, `DISTINCT` and `ORDER BY` inside an aggregate, subqueries, functions in `FROM` and serializable transactions.
+- `ROLLUP`, `CUBE` and `GROUPING SETS`, `DISTINCT` and `ORDER BY` inside an aggregate, `WITH`, subqueries in `UPDATE`, `DELETE` and `RETURNING`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested

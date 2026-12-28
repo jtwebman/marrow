@@ -1,0 +1,122 @@
+/// UNION, INTERSECT and EXCEPT. Each is a query of its own, whose tables are its two sides.
+namespace expr
+
+/// What such a query does with its sides, which are the scope's tables.
+pub struct SetOf {
+    pub op: sql.SetOp
+    pub all: bool
+    /// The columns of each side, brought to one type for both.
+    pub sides: Vec<Vec<Bound>>
+    /// How the columns sort, if not as the database does.
+    pub collations: Vec<Option<types.Collation>>
+    pub undecided: Vec<bool>
+}
+
+/// What the collation of an output comes from.
+priv enum Say { Nothing, Usual, Column(types.Collation), Written(types.Collation) }
+
+priv fn name_of(op: sql.SetOp) -> str { match op { .Union => "UNION", .Intersect => "INTERSECT", .Except => "EXCEPT" } }
+
+fn Binder.check_set(mut b: Binder, op: sql.SetOp, all: bool, left: sql.Id<sql.Select>, right: sql.Id<sql.Select>) -> Checked fails { Error } {
+    let what = name_of(op)
+    for side in [left, right] {
+        let at = b.inner_query(side, false, false)?
+        let columns = b.now.inner[at].columns.clone()
+        let _ = b.add_table(Table { schema: "", name: "", columns, nameless: true, origin: .Query { at: at.to_u32() } })
+    }
+    let width = b.now.inner[0].columns.len()
+    if b.now.inner[1].columns.len() != width {
+        let first = b.now.inner[1].output_start(0) ?? b.now.inner[0].output_start(0) ?? sql.NOWHERE
+        fail b.error("42601", "each $what query must have the same number of columns", first)
+    }
+    let c = Checked.new(Targets.new())
+    let set = SetOf { op, all, sides: [[], []], collations: [], undecided: [] }
+    for i in 0..width {
+        let both = b.common([b.side_column(0, i), b.side_column(1, i)], what)?
+        let shown = both[0]
+        if both[1].typmod != shown.typmod { shown.typmod = types.NO_TYPMOD }
+        if !(op is .Union && all) { b.must_equal(both[0])? }
+        c.targets.names.push(b.now.inner[0].query.targets.names[i].clone())
+        c.targets.values.push(shown)
+        c.targets.origins.push((0, 0))
+        for k in 0..2 { set.sides[k].push(both[k]) }
+        let (by, undecided): (Option<types.Collation>, bool) = if is_collated(shown.of) { b.settle_collation(op is .Union && all, i)? } else { (.None, false) }
+        set.collations.push(by)
+        set.undecided.push(undecided)
+    }
+    c.set = .Some(set)
+    c
+}
+
+/// Where an output is written.
+priv fn Inner.output_start(i: Inner, at: u64) -> Option<u32> {
+    if i.query.lists.is_none() && at < i.query.targets.values.len() { .Some(i.tree.all.nodes[i.query.targets.values[at].node].start) } else { .None }
+}
+
+/// A column of a side. A literal or parameter that nothing gave a type stands for itself: the other side says what it is.
+priv fn Binder.side_column(mut b: Binder, side: u64, at: u64) -> Bound {
+    let x = b.now.inner[side].query.targets.values[at]
+    let n = b.now.inner[side].tree.all.nodes[x.node]
+    if x.of is .Some(_) { return b.column(Place { table: side.to_u32(), column: at.to_u32() }, b.now.inner[side].output_start(at) ?? sql.NOWHERE) }
+    let node = match n.kind {
+        .Const { value } => {
+            let v = b.now.inner[side].tree.all.consts[value].clone()
+            put_const(mut b.now.all, move v, .None, n.start)
+        }
+        _ => {
+            b.now.inner[side].tree.forget_use(x.node)
+            b.param_again(n)
+        }
+    }
+    Bound { node, ..x }
+}
+
+/// Nobody reads this output any more, so its parameter needs no type here.
+priv fn Tree.forget_use(mut t: Tree, id: u32) {
+    let left: Vec<u32> = []
+    for x in t.uses { if x != id { left.push(x) } }
+    t.uses = left
+}
+
+// ---- collations ----
+
+priv fn Inner.says(i: Inner, at: u64) -> Say {
+    let c = i.columns[at]
+    if c.undecided { return .Nothing }
+    // `COLLATE "default"` is as much of a word as any other.
+    if i.is_explicit(at) { return .Written(c.collation.clone() ?? types.Collation { name: "default" }) }
+    if c.collation is .Some(x) { .Column(x.clone()) } else if is_name(.Some(c.of)) { .Column(types.Collation { name: "C" }) } else { .Usual }
+}
+
+/// How a column of a UNION sorts, and whether that's undecided. Only a UNION ALL can do with that, which is `lax`.
+priv fn Binder.settle_collation(b: Binder, lax: bool, at: u64) -> (Option<types.Collation>, bool) fails { Error } {
+    let start = b.now.inner[1].output_start(at) ?? sql.NOWHERE
+    match (b.now.inner[0].says(at), b.now.inner[1].says(at)) {
+        (.Written(x), .Written(y)) => {
+            if x != y { fail b.error("42P21", "collation mismatch between explicit collations \"${x.name}\" and \"${y.name}\"", start) }
+            (usual_or(x), false)
+        }
+        (.Written(x), _) => (usual_or(x), false)
+        (_, .Written(y)) => (usual_or(y), false)
+        (.Column(x), .Column(y)) => {
+            if x == y { return (.Some(x.clone()), false) }
+            if !lax { fail hinted(b.error("42P21", "collation mismatch between implicit collations \"${x.name}\" and \"${y.name}\"", start), "You can choose the collation by applying the COLLATE clause to one or both expressions.") }
+            (.None, true)
+        }
+        (.Column(x), _) => (.Some(x.clone()), false)
+        (_, .Column(y)) => (.Some(y.clone()), false)
+        (.Nothing, .Nothing) => (.None, true)
+        _ => (.None, false)
+    }
+}
+
+priv fn usual_or(c: types.Collation) -> Option<types.Collation> { if c.name == "default" { .None } else { .Some(c.clone()) } }
+
+/// How a column sorts, to find rows that are alike.
+pub fn Tree.set_order(t: Tree, s: SetOf, at: u64) -> types.TextOrder fails { Error } {
+    let x = s.sides[0][at]
+    if !is_collated(x.of) { return t.text_order(x)? }
+    if s.undecided[at] { fail no_order(t.all.nodes[x.node].kind) }
+    let c = if s.collations[at] is .Some(own) { own.clone() } else { t.all.collations[0].clone() }
+    try { c.open()? } catch { e => fail value_error(e) }
+}
