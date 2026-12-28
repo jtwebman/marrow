@@ -32,6 +32,7 @@ import sequence_scripts
 import advice_scripts
 import chance_scripts
 import composite_scripts
+import whole_scripts
 import enum_scripts
 import system_scripts
 import types_diff
@@ -628,6 +629,7 @@ KINDS = {
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
+    "whole": (whole_scripts, 2),
 }
 
 
@@ -645,12 +647,17 @@ def make(seed, count):
 class Client:
     def __init__(self, psycopg, name):
         self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True, prepare_threshold=None)
-        # Only to be told of deadlocks sooner. Marrow sees them at once.
-        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
+        self.start_over()
         self.pid = self.conn.info.backend_pid
         self.said = []
         self.busy = False
         self.conn.add_notice_handler(lambda d: self.said.append("\t".join([d.severity_nonlocalized.lower(), d.sqlstate, esc(d.message_primary or ""), esc(d.message_detail or "")])))
+
+    def start_over(self):
+        """The settings that every script begins with."""
+        self.conn.execute("reset all")
+        # Only to be told of deadlocks sooner. Marrow sees them at once.
+        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
 
     def start(self, statement):
         self.said.clear()
@@ -680,7 +687,9 @@ def ask(scripts):
 
     def type_name(oid, mod):
         if oid >= 16384:
-            return "own"
+            # We call every row a record. One that isn't committed yet can't be looked up.
+            found = other.execute("select t.typtype, e.typtype from pg_type t left join pg_type e on e.oid = t.typelem where t.oid = %s", (oid,)).fetchone()
+            return {("c", None): "record", ("b", "c"): "record[]"}.get(found, "own")
         if (oid, mod) not in names:
             names[oid, mod] = other.execute("select format_type(%s, %s)", (oid, mod)).fetchone()[0]
         return names[oid, mod]
@@ -741,6 +750,7 @@ def ask(scripts):
         # Random joins can give any number of rows. Whoever waits for another client isn't slow, though.
         limit = "30s" if any(s.startswith("@") for s in script) else "1s"
         for c in clients:
+            c.start_over()
             c.conn.execute("set session characteristics as transaction isolation level read committed, read write; set statement_timeout = '%s'" % limit)
             c.conn.execute("select pg_advisory_unlock_all()")
             c.conn.execute("close all")
@@ -777,6 +787,14 @@ def rows_sorted(answer):
 def plain(answer):
     """1.50 sorts like 1.5, and -0 like 0, so which of them comes first is open."""
     return re.sub(r"(?<=\t)-0(?=\t|$)", "0", re.sub(r"(\.\d*?)0+(?=\t|$)", lambda m: m.group(1) if m.group(1) != "." else "", answer))
+
+
+def level_records(answer):
+    """With 1.0 in a record as 1, as `plain` does for numbers of their own. None if it has no records."""
+    head = answer.split("\t|")[0]
+    if not re.search(r":record\b", head):
+        return None
+    return re.sub(r"(?<=[(,])(-?\d+)(\.\d*?)0+(?=[,)])", lambda m: m[1] + (m[2] if m[2] != "." else ""), plain(answer))
 
 
 def length_of(interval):
@@ -925,7 +943,7 @@ def several_actions(statement):
 
 def equal_intervals(statement, a, b):
     """Whether they only differ in which of several equal intervals comes first, or before the limit."""
-    if " order by " not in statement or not MONTH.search(a):
+    if not re.search(r"\b(order by|group by|distinct|union|intersect|except)\b", statement) or not MONTH.search(a):
         return False
     rows = [sorted(MONTH.sub("a month", x).split("\t|\t")[1:]) for x in (a, b)]
     return a.startswith("ok") and b.startswith("ok") and rows[0] == rows[1]
@@ -1121,6 +1139,8 @@ def allowed(statement, a, b, before, script):
         return "groups of a type without an order"
     if re.match(r"err\t55000\tcannot (insert into|update|delete from) view", a) and b.startswith("err\t42501"):
         return "other words for a view of the system's"
+    if re.match(r'err\t42809\t"pg_\w+" is not a table', a) and b.startswith("err\t42501"):
+        return "other words for a view of the system's"
     if a.startswith("err\t42601\timproper") and b.startswith("err\t42601\timproper"):
         return "other words for a name with too many parts"
     if a.startswith("err\t42804\tcollations are not supported by type public.") and a.replace("public.", "") == b:
@@ -1190,6 +1210,12 @@ def allowed(statement, a, b, before, script):
         return "either of two equal texts, one with more spaces"
     if re.match(r"err\t42703\tcolumn \w+\.count does not exist", b) and re.match(r"err\t42803\taggregate functions are not allowed", a):
         return "t.count as another way to write count(t)"
+    if a.startswith("ok") and re.search(r"\b(group by|distinct|union|intersect|except|min|max)\b", statement) and level_records(a) is not None and level_records(a) == level_records(b):
+        return "either of two equal rows"
+    if all(re.match(r"err\t42883\tcould not identify an? \w+ (operator|function) for type ", x) for x in (a, b)) and " for type record\t" in b:
+        return "a table's row type is called record"
+    if re.match(r"err\t42703\tcolumn \w+\.\w+ does not exist\t", a) and re.match(r'err\t42703\tcolumn "\w+" not found in data type ', b):
+        return "a field that a table's row doesn't have, in other words"
     if same_but_for_ties(statement, a, b):
         return "the order of rows that are sorted alike"
     if a.startswith("ok\tALTER TABLE") and b.startswith("err\t40001") and "not null" in statement:
