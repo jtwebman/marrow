@@ -1,0 +1,270 @@
+/// Writing all rows of a table again, in new trees: a column got another value in each of them, or they stand in another
+/// order now.
+///
+/// The table is held until the transaction ends, so its old tree stays as it is. The new one belongs to the transaction,
+/// so after a crash or a mistake there's only the old one. Indexes are filled afterwards.
+namespace run
+
+priv enum Making {
+    Turn
+    /// What some of the columns get, worked out from the old row.
+    Fill { next: u64 }
+    Gather
+    Generate { next: u64 }
+    /// The new row is all there.
+    Made
+}
+
+@derive(Copy, Eq)
+priv enum Remaking.Phase { Read, Sort, Move, Store }
+
+struct Remaking {
+    old: Shape
+    new: Shape
+    fills: Vec<(u32, expr.Program)>
+    filling: Vec<expr.Machine>
+    generated: Vec<(u32, expr.Program)>
+    generating: Vec<expr.Machine>
+    phase: Remaking.Phase
+    sweep: Sweep
+    c: Current
+    making: Making
+    values: Vec<types.Value>
+    key: Vec<u8>
+    stowed: Stowed
+    /// For rows that get another key.
+    sorter: Sorter
+    sorts: bool
+    /// The last hidden row number, for a table that has no key any more.
+    number: u64
+    purse: Purse
+    /// What the programs take.
+    weight: u64
+    stored: u64
+}
+
+fn Remaking.new(s: store.Store, t: catalog.Table, how: catalog.Remake, most_memory: u64) -> Remaking fails { expr.Error } {
+    let (old, new) = (Shape.new(how.old)?, Shape.new(t)?)
+    let sorts = !new.key.is_empty() && !is_same_order(old, new, how.fills)
+    let x = Remaking {
+        old, new, fills: [], filling: [], generated: [], generating: [], phase: .Read, sweep: Sweep.new(how.old.tree), c: Current.new(), making: .Turn, values: [], key: []
+        stowed: Stowed.new(), sorter: Sorter.new(.None), sorts, number: 0, purse: Purse.new(most_memory), weight: 0, stored: 0
+    }
+    if (try x.prepare(s, t, how)) is .Err(e) {
+        x.close(s)
+        fail e
+    }
+    x
+}
+
+/// Whether each row's key stays the same.
+priv fn is_same_order(old: Shape, new: Shape, fills: Vec<(u32, catalog.Fill)>) -> bool {
+    if old.key != new.key { return false }
+    for i in 0..new.key.len() {
+        let c = new.key[i]
+        if old.table.columns[c].of != new.table.columns[c].of || old.table.columns[c].collation != new.table.columns[c].collation || fills.any({ x => x.0 == new.key[i] }) { return false }
+    }
+    true
+}
+
+priv fn Remaking.prepare(mut x: Remaking, s: store.Store, t: catalog.Table, how: catalog.Remake) fails { expr.Error } {
+    for (column, fill) in how.fills {
+        let program = x.paid(s, t, column, .Some(fill.clone()))?
+        x.filling.push(expr.Machine.new(program, []))
+        x.fills.push((column, move program))
+    }
+    for i in how.old.columns.len()..t.columns.len() {
+        if t.columns[i].generated.is_none() { continue }
+        let program = x.paid(s, t, i.to_u32(), .None)?
+        x.generating.push(expr.Machine.new(program, []))
+        x.generated.push((i.to_u32(), move program))
+    }
+}
+
+/// Makes the program for a column, which is a generated one if there's no `fill`, with memory that's asked for first. It has to be guessed: if it's too little, try again with more.
+priv fn Remaking.paid(mut x: Remaking, s: store.Store, t: catalog.Table, column: u32, fill: Option<catalog.Fill>) -> expr.Program fails { expr.Error } {
+    let most = TO_PLAN
+    loop {
+        x.purse.must(s, most)?
+        let got = try program_for(t, column.to_u64(), fill, most)
+        x.purse.give(most)
+        match move got {
+            .Ok(p) => {
+                x.purse.must(s, p.weight())?
+                x.weight += p.weight()
+                return move p
+            }
+            .Err(e) => if e.code != "53200" { fail e }
+        }
+        most *= 4
+    }
+}
+
+priv fn program_for(t: catalog.Table, column: u64, fill: Option<catalog.Fill>, most: u64) -> expr.Program fails { expr.Error } {
+    if fill is .Some(how) { return t.fill_program(column, how, most)? }
+    let .Some(program) = t.generated_program(column, most)? else { fail damaged(t) }
+    move program
+}
+
+/// Goes on until all rows are there, or says why they can't be. If it stops, do it again.
+fn Remaking.attempt(mut x: Remaking, s: store.Store, mut w: store.Worker, mut t: store.Txn, until: u64, env: types.Env) -> Option<expr.Error> fails { store.Stop } {
+    try {
+        x.step(s, mut w, mut t, until, With { params: [], env: env.clone(), most_memory: 0 })?
+        .None
+    } catch {
+        e: expr.Error => .Some(e)
+        _ => ?
+    }
+}
+
+priv fn Remaking.step(mut x: Remaking, s: store.Store, mut w: store.Worker, mut t: store.Txn, until: u64, how: With) fails { store.Stop, expr.Error } {
+    loop {
+        match x.phase {
+            .Read => {
+                if !x.make(s, mut w, t.id, until, how)? { x.phase = if x.sorts { .Sort } else { return } }
+                else if x.sorts {
+                    x.sorter.add(s, mut x.purse, mut x.key, mut x.values)?
+                    x.end_row(true)
+                } else { x.phase = .Store }
+            }
+            .Sort => {
+                x.sorter.finish(s, mut x.purse)?
+                x.phase = .Move
+            }
+            .Move => {
+                if !x.sorter.next(s)? { return }
+                x.key.clear()
+                x.key.push_bytes(x.sorter.key())
+                x.values.clear()
+                x.sorter.take(s, mut x.purse, mut x.values)?
+                x.phase = .Store
+            }
+            .Store => {
+                let sources: Vec<row.Source> = []
+                for v in x.values { sources.push(.Set(v)) }
+                let body = x.stowed.make_row(s, mut w, mut t, x.new, x.key, move sources)?
+                match s.write(mut w, mut t, x.new.table.tree, x.key, .Insert { body }, .None)? {
+                    .Done => ()
+                    .Exists if !x.new.key.is_empty() => fail x.duplicate(how.env)
+                    _ => fail damaged(x.new.table)
+                }
+                x.stowed.outside.clear()
+                x.end_row(!x.sorts)
+                x.phase = if x.sorts { .Move } else { .Read }
+                x.stored += 1
+                if x.stored % STORES == 0 {
+                    x.sweep.let_go(s)
+                    fail .Again
+                }
+            }
+        }
+    }
+}
+
+priv fn Remaking.duplicate(x: Remaking, env: types.Env) -> expr.Error {
+    let (names, texts): (Vec<str>, Vec<str>) = ([], [])
+    for c in x.new.key {
+        names.push(sql.quoted(x.new.table.columns[c].name))
+        texts.push(x.values[c].to_text(env))
+    }
+    let t = x.new.table
+    let name: str = ""
+    for r in t.rules { if r.kind is .PrimaryKey { name = r.name.clone() } }
+    let e = refused("23505", "could not create unique index \"$name\"")
+    e.detail = "Key (${std.text.join(names, ", ")})=(${std.text.join(texts, ", ")}) is duplicated."
+    e.about = [expr.About { schema: t.schema.clone(), table: t.name.clone(), constraint: name }]
+    e
+}
+
+/// The row is in the new table or the sorter, or has to begin again.
+priv fn Remaking.end_row(mut x: Remaking, is_read: bool) {
+    x.values.clear()
+    x.making = .Turn
+    for i in 0..x.filling.len() { x.filling[i].restart() }
+    for i in 0..x.generating.len() { x.generating[i].restart() }
+    x.c.let_go()
+    x.purse.end_row()
+    if is_read { x.sweep.pass() }
+}
+
+/// Makes the next row. False if there are no more.
+priv fn Remaking.make(mut x: Remaking, s: store.Store, mut w: store.Worker, txn: u64, until: u64, how: With) -> bool fails { store.Stop, expr.Error } {
+    loop {
+        if x.making is .Made { return true }
+        let v = x.sweep.view(s, txn, until)
+        let is_there = x.make_with(s, mut w, v, how) catch {
+            store.Stop.TimedOut => {
+                x.sweep.renew(s)
+                x.end_row(false)
+                continue
+            }
+            store.Stop.Again => {
+                x.sweep.let_go(s)
+                fail store.Stop.Again
+            }
+            e => fail e
+        }
+        if !is_there { x.sweep.let_go(s) }
+        return is_there
+    }
+}
+
+priv fn Remaking.make_with(mut x: Remaking, s: store.Store, mut w: store.Worker, v: store.View, how: With) -> bool fails { store.Stop, expr.Error } {
+    if !x.sweep.scan.ready(s, mut w, v)? { return false }
+    let .Some(body) = x.sweep.scan.body() else { fail damaged(x.old.table) }
+    if x.making is .Turn {
+        if x.purse.is_tired() { fail .Again }
+        x.c.turn_to(x.old, x.sweep.scan.key(), x.old.key.len() > 0)?
+        x.making = .Fill { next: 0 }
+    }
+    if x.making is .Fill { next } {
+        for i in next..x.fills.len() {
+            x.making = .Fill { next: i }
+            x.c.work_out(s, v, x.old, body, x.fills[i].1, mut x.filling[i], how, mut x.purse)?
+        }
+        x.making = .Gather
+    }
+    if x.making is .Gather {
+        let kept: Vec<u32> = []
+        for i in 0..x.old.table.columns.len() { if !x.old.table.columns[i].is_dropped && !x.new.table.columns[i].is_dropped && !x.fills.any({ f => f.0 == i.to_u32() }) { kept.push(i.to_u32()) } }
+        let had = x.c.values(s, v, x.old, body, kept, how.env, mut x.purse)?
+        x.values.clear()
+        for _ in 0..x.new.table.columns.len() { x.values.push(.Null) }
+        for i in 0..kept.len() { x.values[kept[i]] = std.mem.replace(mut had[i], .Null) }
+        for i in 0..x.fills.len() { x.values[x.fills[i].0] = x.filling[i].value(x.fills[i].1) }
+        x.making = .Generate { next: 0 }
+    }
+    if x.making is .Generate { next } {
+        for i in next..x.generated.len() {
+            x.making = .Generate { next: i }
+            x.purse.work(s, mut x.generating[i], x.generated[i].1, how, x.values, .None)?
+            x.values[x.generated[i].0] = x.generating[i].value(x.generated[i].1)
+        }
+        x.make_key(s)?
+        x.making = .Made
+    }
+    true
+}
+
+priv fn Remaking.make_key(mut x: Remaking, s: store.Store) fails { expr.Error } {
+    x.key.clear()
+    if x.new.key.is_empty() && !x.old.key.is_empty() {
+        x.number += 1
+        x.key = number_key(x.number)
+    } else if !x.sorts { x.key.push_bytes(x.sweep.scan.key()) } else {
+        for i in 0..x.new.key.len() {
+            if x.values[x.new.key[i]].is_null() { fail nulls_in(x.new.table, x.new.key[i]) }
+            x.purse.push_key(s, mut x.key, x.values[x.new.key[i]], types.ASC, x.new.by[i])?
+        }
+        check_key(s, x.new.table.name, x.key)?
+    }
+}
+
+/// Gives back everything, also what's stored of a long value whose row never came.
+fn Remaking.close(mut x: Remaking, s: store.Store) {
+    x.sweep.let_go(s)
+    x.stowed.close(s)
+    x.sorter.close(s, mut x.purse)
+    x.purse.give(std.mem.replace(mut x.weight, 0))
+    x.purse.close(s)
+}

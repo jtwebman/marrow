@@ -580,7 +580,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3e Fast subqueries
 - status: todo
 - deps: S6-3
-- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`, also into those that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). `Tree.merge` (`pkg/expr/merge.blood`) makes one query of two, so far only for `FOR UPDATE`. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. Then `(a, b) IN (..)` and aggregates of the query around.
+- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`, also into those that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). `Tree.merge` (`pkg/expr/merge.blood`) makes one query of two, so far only for `FOR UPDATE`. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. `(a, b) IN (SELECT ..)` compares each row with every row of the query (`Kind.Each` with `others`), even if the query needs nothing from outside: 10,000 with 10,000 are 100 million comparisons. Then aggregates of the query around.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
@@ -603,9 +603,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random documents and column definitions give the same rows as stock, and hostile documents are fuzzed.
 
 ### S6-3h Whole rows as values
-- status: todo
+- status: doing
+- landed 2026-12-28, part 1: rows compared field by field (`pkg/expr/bind_row.blood`): `=`, `<`, `IN`, `BETWEEN`, `IS NULL`, `IS DISTINCT FROM`, and with a query's rows. `(a, b) < ($1, $2)` is a range of an index on `(a, b)`: a `Test` that `follows` narrows the one before it (`pkg/run/span.blood`). `KIND=composite scripts/sql-diff.sh` asks random ones. A row beside something that isn't written as a row is still refused, and so are rows in rows.
 - deps: S6-3b
-- do: a type for rows: `SELECT json_each(d)`, `(json_each(d)).key`, `SELECT t FROM t`, `row_to_json(t)`, `ROW(1, 2)`, comparing them (`(a, b) IN ..`), and how they're written as text and in binary.
+- do: a type for rows: `SELECT json_each(d)`, `(json_each(d)).key`, `SELECT t FROM t`, `row_to_json(t)`, `json_agg(t)`, `count(t)`, `ROW(1, 2)`, comparing them, and how they're written as text and in binary.
 - done when: random queries with them give the same as stock.
 
 ### S6-3i Long values that a join hands on
@@ -636,10 +637,15 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-5 `ALTER TABLE` and `COMMENT`
 - status: doing
-- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. Left: defaults of new columns, types, primary keys.
+- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. New columns can have any default, be `serial`, identity or generated: `pkg/run/remake.blood` writes a table again where it must, and can sort by another key already. Left: types, `SET EXPRESSION`, primary keys.
 - deps: S4-3d
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
+
+### S6-5d `current_user` and its like in defaults
+- status: todo
+- do: `DEFAULT CURRENT_USER`, `SESSION_USER`, `CURRENT_DATABASE()`, `CURRENT_SCHEMA` and functions like them say who runs the statement that adds the row. `created_by text DEFAULT current_user` is common. `CREATE TABLE` and `ALTER TABLE` say `0A000` for them now (`current_setting(..)` works), because what makes a table's defaults (`Written.env`, `pkg/catalog/table.blood`) doesn't know the session. In a new column, the rows that are there get what holds for whoever adds it.
+- done when: `scripts/ddl-diff.sh`, `scripts/dump-diff.sh` and `scripts/sql-diff.sh` have them in `CREATE TABLE` and `ADD COLUMN`, and a plan that's kept isn't used for another user.
 
 ### S6-6 `ON CONFLICT`
 - status: doing
@@ -761,7 +767,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-10c Enums and domains
 - status: doing
 - landed: enums ([how they work](docs/types.md)): `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (labels, name, schema) and `DROP TYPE`, with `CASCADE` too (`cascade.blood`), columns, arrays, defaults, checks, keys, indexes, parameters, `COPY`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type`, `pg_enum` and dumps. Compared with stock by `KIND=enums scripts/sql-diff.sh` and `scripts/dump-diff.sh`.
-- left, in this order: an enum in the drivers' programs, domains. `DROP TYPE .. CASCADE` refuses a primary key's type until `ALTER TABLE` can drop such a key.
+- left: domains. psycopg and node-postgres use an enum (`scripts/drivers.sh`). `DROP TYPE .. CASCADE` refuses a primary key's type until `ALTER TABLE` can drop such a key.
 - the next one must know: a value holds the place of its label, and whatever turns it into text needs `types.Env.enums`. `Reader.enum_with` gives an enum's name and labels, `Reader.types_in` a schema's types, `Survey.enums` all of them (for `marrow_schema()`). An expression in the catalog keeps the numbers of the types that it names (`Written.types`) and when it was written (`as_of`): use `Table.env_of(w)`, never `Written.env` alone. Whoever adds a `Written` to a table must put it into `Table.expressions`. Key kinds 10 and 11 are the types'. Under read committed a statement can meet a label that's newer than its snapshot, so whoever reads values goes through `Current` with the `env`, which asks for it (`Purse.ask_label`, `Client.find_label`) or says `XX001`.
 - deps: S6-10
 - do: `CREATE TYPE .. AS ENUM`, adding and renaming values, `CREATE DOMAIN` with its checks, and dropping both. Most ORMs make enums. They're the first types that a user makes, so they need a table of types in the catalog, with numbers that clients can look up in `pg_type` and `pg_enum`.

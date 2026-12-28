@@ -193,6 +193,11 @@ CROWDS = [
     meets("with p as (update t set y = x::text || z::text where id = 1 returning *) select x, x::text, z, y, x < 'a' from p"),
     meets("with p as (delete from t where id = 1 returning x, z) insert into t select 9, x, z, x::text || z[1]::text from p returning *"),
     meets("with p as (insert into t values (1, 'b') on conflict (id) do update set y = t.x::text returning x, y) update t set y = p.x::text || p.y from p where t.id = 2 returning t.x, t.y"),
+    # a new column of the type in rows that were there
+    [MOOD, "create table t (id int primary key)", "insert into t values (1), (2)", "alter table t add m mood not null default 'ok', add l mood[] default '{sad,happy}'", "select * from t order by id", "select id from t where m = 'ok' and 'sad' = any (l) order by id",
+     "alter type mood rename value 'ok' to 'fine'", "select * from t order by id", "create index on t (m)", "select id from t where m > 'sad' order by id", "update t set m = 'happy' where id = 2", "drop type mood", "drop type mood cascade", "select * from t order by id", "insert into t values (3)", "alter table t add n int default 7", "select * from t order by id"],
+    [MOOD, "create table t (id int primary key, n int)", "insert into t values (1, 1), (2, 0)", "alter table t add m mood default (case when random() < 2 then 'happy' else 'sad' end)::mood", "select * from t order by id", "alter table t add o mood generated always as (case when n > 0 then 'ok'::mood else m end) stored", "select * from t order by id",
+     "alter type mood add value 'glad' before 'ok'", "alter table t add p mood default 'glad', add q timestamptz default clock_timestamp()", "select id, m, o, p from t order by id", "alter table t drop p", "drop type mood cascade", "select id, n from t order by id"],
     # what goes along with a type while others use its tables
     [MOOD, "create table t (id int primary key, m mood, n int)", "insert into t values (1, 'ok', 5)", "begin", "drop type mood cascade", "@2 insert into t (id, n) values (2, 6)", "@3 select id, n from t", "commit", "@2 select * from t order by id"],
     [MOOD, "create table t (id int primary key, m mood, n int)", "insert into t values (1, 'ok', 5)", "begin", "drop type mood cascade", "@2 insert into t values (2, 'sad', 6)", "commit", "@2 insert into t values (3, 7)", "select * from t order by id"],
