@@ -609,9 +609,10 @@ priv fn word_for(stmt: sql.Stmt) -> str {
         .CreateIndex { .. } => "CREATE INDEX"
         .CreateSequence { .. } => "CREATE SEQUENCE"
         .AlterSequence { .. } => "ALTER SEQUENCE"
-        .Drop { kind, .. } => match kind { .Table => "DROP TABLE", .Index => "DROP INDEX", .Sequence => "DROP SEQUENCE", .Schema => "DROP SCHEMA" }
+        .CreateEnum { .. } => "CREATE TYPE"
+        .Drop { kind, .. } => match kind { .Table => "DROP TABLE", .Index => "DROP INDEX", .Sequence => "DROP SEQUENCE", .Schema => "DROP SCHEMA", .Type => "DROP TYPE" }
         .Truncate { .. } => "TRUNCATE TABLE"
-        .Alter { kind, .. } | .Rename { what: .Object(kind) | .Column { kind, .. }, .. } | .SetSchema { kind, .. } => match kind { .Table => "ALTER TABLE", .Index => "ALTER INDEX", .Sequence => "ALTER SEQUENCE", .Schema => "ALTER SCHEMA" }
+        .Alter { kind, .. } | .Rename { what: .Object(kind) | .Column { kind, .. }, .. } | .SetSchema { kind, .. } => match kind { .Table => "ALTER TABLE", .Index => "ALTER INDEX", .Sequence => "ALTER SEQUENCE", .Schema => "ALTER SCHEMA", .Type => "ALTER TYPE" }
         .Rename { .. } => "ALTER TABLE"
         .SetOwner { .. } => "ALTER SCHEMA"
         .Comment(_) => "COMMENT"
@@ -673,7 +674,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
                 .Err(e) => c.refuse(e.clone())
             }
         }
-        .CreateTable(_) | .CreateSchema { .. } | .CreateIndex { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .Drop { .. } | .Truncate { .. } | .Alter { .. } | .Rename { .. } | .SetSchema { .. } | .SetOwner { .. } | .Comment(_) => {
+        .CreateTable(_) | .CreateSchema { .. } | .CreateIndex { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .CreateEnum { .. } | .Drop { .. } | .Truncate { .. } | .Alter { .. } | .Rename { .. } | .SetSchema { .. } | .SetOwner { .. } | .Comment(_) => {
             if c.modes.read_only { return c.fail_with("25006", "cannot execute ${word_for(stmt)} in a read-only transaction") }
             c.keep_snapshot(s)
             if !c.pay_for_tables(s, std.mem.size_of<catalog.Change>()) { return c.fail_with("53200", "out of memory") }
@@ -994,19 +995,20 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
     let env = c.session.env.clone()
     if asks { env.asker.push(c.asker(s, mut w, at, ast)?) }
     env.sequences = c.reader.sequences_named(s, mut w, store.View { at, txn: c.txn.id }, c.session, ast)?
+    c.know_types(s, mut w, at, ast, mut env)?
     if ast.stmt(c.stmt) is .Copy(x) {
         let (p, how) = c.make_copy(s, ast, x, env)?
         c.copying = .Some(Box.new(how))
-        c.planned = .Some(Planned { weight: p.weight(), plan: p, target, sources: read, sequences: env.sequences, checked_at: at.at, lasts: false })
+        c.planned = .Some(Planned { weight: p.weight() + weight_of_enums(env.enums), plan: p, target, sources: read, sequences: env.sequences, types: env.types, enums: env.enums, checked_at: at.at, lasts: false })
         return c.run_plan(s, ast)?
     }
-    let still_good = if c.planned is .Some(p) { p.target == target && p.sources == read && p.sequences == env.sequences && c.suits(p.plan) } else { false }
+    let still_good = if c.planned is .Some(p) { p.target == target && p.sources == read && p.sequences == env.sequences && p.types == env.types && stamps_of(p.enums) == stamps_of(env.enums) && c.suits(p.plan) } else { false }
     if still_good && std.mem.take(mut c.planned) is .Some(p) {
         c.planned = .Some(Planned { checked_at: std.num.max(p.checked_at, at.at), lasts: !c.txn.has_changed_tables(), ..p })
         return c.run_plan(s, ast)?
     }
     let (p, is_usual) = c.make_plan(s, ast, env)?
-    c.planned = .Some(Planned { weight: p.weight(), plan: p, target, sources: read, sequences: env.sequences, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !asks && !goes_by_clock(ast) })
+    c.planned = .Some(Planned { weight: p.weight() + weight_of_enums(env.enums), plan: p, target, sources: read, sequences: env.sequences, types: env.types, enums: env.enums, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !asks && !goes_by_clock(ast) })
     c.run_plan(s, ast)?
 }
 
@@ -1087,7 +1089,10 @@ priv fn Client.plan_within(c: Client, ast: sql.Ast, usual: types.Env, most: u64)
 
 priv fn Client.run_plan(mut c: Client, s: store.Store, ast: sql.Ast) fails { expr.Error } {
     c.must_check = false
-    if c.planned is .Some(p) && !pay(s, mut c.paid, p.weight) { fail expr.out_of_memory() }
+    if c.planned is .Some(p) {
+        if !pay(s, mut c.paid, p.weight) { fail expr.out_of_memory() }
+        c.session.env.enums = p.enums.clone()
+    }
     if c.copying is .None && c.promise is .Some(said) && c.planned is .Some(p) && !is_alike(said.outputs, p.plan.outputs()) { fail refused("0A000", "cached plan must not change result type") }
     if c.describes {
         c.answer = .Some(.Tag { tag: "" })
@@ -1098,7 +1103,7 @@ priv fn Client.run_plan(mut c: Client, s: store.Store, ast: sql.Ast) fails { exp
     let p = planned.plan
     if c.modes.read_only && !(p is .Query(_)) { fail refused("25006", "cannot execute ${word_for(changing(ast, c.stmt))} in a read-only transaction") }
     for message in p.warnings() { c.warn("22023", message) }
-    let run = Run.new(p, With { params: std.mem.take(mut c.params), env: c.session.env.clone(), most_memory: c.most_memory, most_looks: c.most_looks })?
+    let run = Run.new(p, With { params: settled_params(std.mem.take(mut c.params), p.params(), c.session.env)?, env: c.session.env.clone(), most_memory: c.most_memory, most_looks: c.most_looks })?
     if c.copying is .Some(how) && how.view().is_in() { run.read_from(how.view().intake(c.most_memory)) }
     c.bonds.begin(c.most_memory)
     c.run = .Some(run)

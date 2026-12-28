@@ -217,6 +217,8 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
         .AlterSequence { name, if_exists, options } => c.plan_alter_sequence(s, mut w, mut t, v, ast, name, if_exists, options, x, counters)?
         .Drop { kind: .Table, names, if_exists, cascade } => c.plan_drop(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Drop { kind: .Sequence, names, if_exists, cascade } => c.plan_drop_sequences(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
+        .CreateEnum { name, labels } => c.plan_create_enum(s, mut w, mut t, v, ast, name, labels, x)?
+        .Drop { kind: .Type, names, if_exists, cascade } => c.plan_drop_types(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Drop { kind: .Schema, names, if_exists, cascade } => c.plan_drop_schemas(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Truncate { tables, restart_identity, cascade } => {
             c.plan_truncate(s, mut w, mut t, v, ast, tables, cascade, x)?
@@ -277,7 +279,7 @@ fn Change.ask_for_more(mut c: Change) {
     c.stale = true
 }
 
-priv fn check_size(t: Table) fails { expr.Error } { if t.weight() > MOST_DEFINED { fail refused("54000", "the definition of table \"${t.name}\" takes more than ${MOST_DEFINED >> 20} MB") } }
+priv fn check_size(t: Table) fails { expr.Error } { if t.own_weight() > MOST_DEFINED { fail refused("54000", "the definition of table \"${t.name}\" takes more than ${MOST_DEFINED >> 20} MB") } }
 
 priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, create: sql.CreateTable, x: Session) fails { store.Stop, expr.Error } {
     let n = name_of(ast, create.name, x, true)?
@@ -298,7 +300,8 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
         }
     }
     let who = x.clone()
-    who.env.sequences = c.reader.sequences_named(s, mut w, v, x, ast)?
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    if schema_id is .Some(id) { c.facts.has_type = c.reader.type_id(s, mut w, v, id, n.name)?.is_some() }
     let d = loop {
         c.take_room(s)?
         let got = try define(ast, create, who, schema, n.name, c.most, mut c.facts)
@@ -312,8 +315,11 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     c.notices.append_move(move notices)
     let table = Table { id: c.id(s, 0)?, stamp: c.id(s, 1)?, schema_id: home, schema, name: n.name.clone(), usual: x.env.collation.clone(), tree: store.Tree { id: c.id(s, 2)?, root: 0 }, options, columns, rules }
     check_size(table)?
+    table.take_enums(who.env)?
+    table.date_expressions(table.stamp)
     let used: u64 = 3
     c.tasks.push(.Put(table.name_row(true)))
+    for need in table.type_need_rows() { c.tasks.push(.Put(need.clone())) }
     for made in sequences {
         let q = made.sequence.clone()
         q.id = c.id(s, used)?
@@ -445,9 +451,12 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
     if c.stale { return }
     if c.awaited.contains(id) { fail c.awaiting(s, mut w, v, id, "CREATE INDEX")? }
     let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+    let who = x.clone()
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    know_enums(mut who.env, table)
     let d = loop {
         c.take_room(s)?
-        let got = try define_index(ast, create, x, table, c.most, mut c.facts)
+        let got = try define_index(ast, create, who, table, c.most, mut c.facts)
         s.give_memory(c.most)
         if got is .Err(e) && e.code == "53200" { return c.ask_for_more() }
         if c.facts.more_relations.is_empty() { break got? }
@@ -461,7 +470,11 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
     table.stamp = c.id(s, 2)?
     let i = table.indexes.len()
     c.tasks.push(.Put(table.index_name_row(index.name, index.id)))
+    let had = table.enum_ids()
     table.indexes.push(index)
+    table.take_enums(who.env)?
+    table.date_expressions(table.stamp)
+    for need in table.type_need_rows() { if !had.contains(std.bytes.load_u32_be(need.key, 1)) { c.tasks.push(.Put(need.clone())) } }
     check_size(table)?
     c.tasks.push(.Put(table.name_row(false)))
     c.tasks.push(.Make { which: .Index(i) })
@@ -636,6 +649,15 @@ priv fn push_written(mut out: Vec<types.Value>, w: Option<Written>) {
     } else { for _ in 0..5 { out.push(.Null) } }
 }
 
+/// When it was written, and the types it names. Nothing if it has nothing to do with types of users.
+priv fn names_text(w: Option<Written>) -> types.Value {
+    let .Some(x) = w else { return .Null }
+    if x.as_of == std.u32.MAX { return .Null }
+    let ids: Vec<str> = ["${x.as_of}"]
+    for id in x.types { ids.push("$id") }
+    .Text(std.text.join(ids, ","))
+}
+
 priv fn schema_row(name: str, id: u32) -> Put { Put { key: schema_key(name), part: .Schema, values: [number(id)], is_new: true } }
 
 pub fn Table.name_row(t: Table, is_new: bool) -> Put {
@@ -655,8 +677,9 @@ pub fn Table.own_row(t: Table, is_new: bool) -> Put {
 pub fn Table.column_row(t: Table, i: u64, is_new: bool) -> Put {
     let c = t.columns[i]
     let values: Vec<types.Value> = [text(c.name), number(c.of.oid()), .Int4(c.typmod), .Bool(c.not_null), text(if c.collation.is_default() { "" } else { c.collation.kept() })]
-    let own = if c.generated.is_some() { c.generated } else { c.default }
-    push_written(mut values, if own is .Some(w) { .Some(w.view().to_owned()) } else { .None })
+    let boxed = if c.generated.is_some() { c.generated } else { c.default }
+    let own: Option<Written> = if boxed is .Some(w) { .Some(w.view().to_owned()) } else { .None }
+    push_written(mut values, own)
     if c.identity is .Some(x) {
         values.push(.Int2(if x.always { 1 } else { 2 }))
         values.push(number(x.sequence))
@@ -667,6 +690,7 @@ pub fn Table.column_row(t: Table, i: u64, is_new: bool) -> Put {
     values.push(if c.default_id == 0 { .Null } else { number(c.default_id) })
     values.push(if c.is_dropped { .Bool(true) } else { .Null })
     values.push(if c.missing is .Some(v) { .Bytea(as_stored(v)) } else { .Null })
+    values.push(names_text(own))
     Put { key: column_key(t.id, i), part: .Column, values, is_new }
 }
 
@@ -688,6 +712,7 @@ pub fn Table.rule_row(t: Table, i: u64, is_new: bool) -> Put {
     push_written(mut values, r.condition)
     values.push(number(r.id))
     push_foreign(mut values, r.foreign, r.valid)
+    values.push(names_text(r.condition))
     Put { key: rule_key(t.id, r.place.to_u64()), part: .Rule, values, is_new }
 }
 
@@ -767,6 +792,9 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
                 c.drop_index_rows(table, i)
                 c.tasks.push(.DropTree { tree: table.indexes[i].tree })
             }
+            let had = table.enum_ids()
+            table.indexes = table.indexes.filter { ix => !indexes.contains(ix.id) }
+            c.drop_type_needs(table, had)
             c.tasks.push(.Put(table.own_row(false)))
             c.tasks.push(.Put(table.name_row(false)))
         }
@@ -815,6 +843,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             c.ids.clear()
             c.tasks.push(.Put(table.name_row(false)))
             c.tasks.push(.Put(table.own_row(false)))
+            let had = table.enum_ids()
             for i in columns {
                 let .Some(w) = table.columns[i].default else { return .None }
                 for q in w.view().sequences { c.tasks.push(.Clear { key: need_key(q, id, i) }) }
@@ -822,6 +851,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
                 table.columns[i].default_id = 0
                 c.tasks.push(.Put(table.column_row(i.to_u64(), false)))
             }
+            c.drop_type_needs(table, had)
         }
         .DropRules { id, schema, rules } => {
             let table = c.load(s, mut w, v, id, schema)? ?? return .None
@@ -846,6 +876,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             for i in 0..table.columns.len() {
                 if table.columns[i].default is .Some(w) { for q in w.view().sequences { c.tasks.push(.Clear { key: need_key(q, id, i.to_u32()) }) } }
             }
+            for need in table.type_need_rows() { c.tasks.push(.Clear { key: need.key.clone() }) }
             for tree in table.trees() { c.tasks.push(.DropTree { tree }) }
             c.tasks.push(.Cut { key: table_key(id) })
             for i in 0..table.columns.len() { c.tasks.push(.Cut { key: column_key(id, i) }) }
@@ -863,6 +894,12 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
         }
     }
     .Some(true)
+}
+
+/// Of the types that a table had and has no more.
+priv fn Change.drop_type_needs(mut c: Change, table: Table, had: Vec<u32>) {
+    let still = table.enum_ids()
+    for id in had { if !still.contains(id) { c.tasks.push(.Clear { key: need_key(id, table.id, 0) }) } }
 }
 
 priv fn Change.drop_rule_rows(mut c: Change, table: Table, r: Rule) {
