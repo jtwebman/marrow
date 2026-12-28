@@ -1,6 +1,7 @@
 # Marrow plan
 
 **Goal:** a new database in Blood that runs like SQLite but speaks Postgres: same protocol, SQL and types, so existing Postgres drivers work.
+**Half the reason for it:** to help Blood with a real, hard project (the user, 2026-12-28). A bug that we find in Blood gets the time it needs to be fixed there, even when Marrow has to wait.
 **License:** MIT, like Blood.
 **Who it's for:** people who want to test it hard. Not for data you can't lose while Blood is pre-alpha.
 

@@ -645,12 +645,17 @@ def make(seed, count):
 class Client:
     def __init__(self, psycopg, name):
         self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True, prepare_threshold=None)
-        # Only to be told of deadlocks sooner. Marrow sees them at once.
-        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
+        self.start_over()
         self.pid = self.conn.info.backend_pid
         self.said = []
         self.busy = False
         self.conn.add_notice_handler(lambda d: self.said.append("\t".join([d.severity_nonlocalized.lower(), d.sqlstate, esc(d.message_primary or ""), esc(d.message_detail or "")])))
+
+    def start_over(self):
+        """The settings that every script begins with."""
+        self.conn.execute("reset all")
+        # Only to be told of deadlocks sooner. Marrow sees them at once.
+        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
 
     def start(self, statement):
         self.said.clear()
@@ -741,6 +746,7 @@ def ask(scripts):
         # Random joins can give any number of rows. Whoever waits for another client isn't slow, though.
         limit = "30s" if any(s.startswith("@") for s in script) else "1s"
         for c in clients:
+            c.start_over()
             c.conn.execute("set session characteristics as transaction isolation level read committed, read write; set statement_timeout = '%s'" % limit)
             c.conn.execute("select pg_advisory_unlock_all()")
             c.conn.execute("close all")
@@ -1120,6 +1126,8 @@ def allowed(statement, a, b, before, script):
     if a.startswith("err\t0A000\tcould not implement GROUP BY") and b.startswith("ok"):
         return "groups of a type without an order"
     if re.match(r"err\t55000\tcannot (insert into|update|delete from) view", a) and b.startswith("err\t42501"):
+        return "other words for a view of the system's"
+    if re.match(r'err\t42809\t"pg_\w+" is not a table', a) and b.startswith("err\t42501"):
         return "other words for a view of the system's"
     if a.startswith("err\t42601\timproper") and b.startswith("err\t42601\timproper"):
         return "other words for a name with too many parts"
