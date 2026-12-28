@@ -49,7 +49,18 @@ with psycopg.connect("host=127.0.0.1 dbname=app user=me") as db:
     print(db.execute("select body from notes where id = %s", [1]).fetchone())
 ```
 
-Only programs on the same computer can connect, because there are no passwords yet. There's also a [library](docs/library.md) for programs written in Blood.
+For whoever has to learn a database, also an AI that writes code for it, one command tells what's there in a few words:
+
+```
+$ marrow schema app.db
+-- Made by marrow 0.0.1. ?: may be null, pk: primary key, ->: refers to, =: default, auto: numbers itself
+notes: id integer pk, author bigint -> people, body text, tags text[]?, at timestamptz? = now()
+people: id bigint pk auto, email text unique
+```
+
+`marrow schema app.db notes` tells all about a table, `--find mail` looks for names, `--json` is for programs, and `--port 5432` asks a server that has the file open. [More](docs/library.md#marrow-schema)
+
+Only programs on the same computer can connect until someone has a password. [How to let others in](docs/server.md#passwords). There's also a [library](docs/library.md) for programs written in Blood.
 
 ## What works today
 
@@ -63,9 +74,10 @@ Only programs on the same computer can connect, because there are no passwords y
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
 - **Transactions** with savepoints, read committed and repeatable read, many writers at once, `SELECT .. FOR UPDATE`, `FOR SHARE` and the two others, with `NOWAIT` and `SKIP LOCKED` ([job queues](docs/queries.md#for-update-and-its-kin)), `LOCK TABLE`, and advisory locks (`pg_advisory_lock`).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL, which stock Postgres can load too.
+- **Passwords:** `CREATE USER .. SUPERUSER PASSWORD ..`, with SCRAM as in Postgres. Everyone who gets in may do everything for now: `GRANT` isn't there yet, and neither is TLS.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** primary keys in `ALTER TABLE`, changing a column's type, `ALTER TYPE` and domains, views, passwords, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** primary keys in `ALTER TABLE`, changing a column's type, `ALTER TYPE` and domains, views, `GRANT`, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 
