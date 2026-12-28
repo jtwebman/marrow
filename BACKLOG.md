@@ -648,7 +648,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: many threads that insert the same keys lose nothing and never get `23505` from it, and random statements give the same as stock.
 - note: what's there is in `docs/queries.md` under "ON CONFLICT", in `pkg/run/conflict.blood` and `rival.blood`. File format 4: a row's last change can name a step of its transaction (`Txn.next_step`), which `MERGE` and `FOR UPDATE` can use too. `Store.holder` says who has a key now, and `row.change_len` what a change adds to a row: count that before writing one.
 - note: it hasn't been through the full set (Linux, the Mac, fuzzing, long crash runs), nor `scripts/compat.sh`, so `docs/compat.md` still says 6 for upserts.
-- note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ends both.
+- note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ended both.
 
 ### S6-6c `ON CONFLICT DO SELECT`
 - status: todo
@@ -669,10 +669,24 @@ Before step 5, because everything should work before we test connections and spe
 - done when: psycopg's and node-postgres's own examples work, and with random transactions and crashes every listener hears of exactly the commits it should.
 
 ### S2-10 Row locks without a change
-- status: todo
+- status: doing
 - deps: S3-4d
+- note: `FOR UPDATE`, `FOR NO KEY UPDATE` and `FOR SHARE` work, with `OF`, `NOWAIT` and `SKIP LOCKED`, in joins, subqueries and `WITH` ("`FOR UPDATE` and its kin" in `docs/queries.md`, "Rows held without a change" in `docs/storage.md`). `Write.Lock` is gone: `UPDATE` and `ON CONFLICT` hold rows with `Store.hold_row` too, so a row that was only held gives nobody `40001`. `KIND=locks scripts/sql-diff.sh` compares three sessions with stock.
+- next: `FOR KEY SHARE` (`0A000` now). It must go on beside an open or newer change that leaves every unique key alone, so it has to look at older versions as `Store.keep_key` does. For that an `UPDATE` that changes a unique column must hold the row as `.Update`. And `FOR UPDATE` on a row that others refer to by a unique key other than the primary one must hold that key's entry too: today a new row can refer to it meanwhile.
 - do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), kept in memory with a limit as the advisory locks are. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
+
+### S2-10c Where `FOR UPDATE` can't reach yet
+- status: todo
+- deps: S2-10
+- do: `FOR UPDATE` that reaches into a query in `FROM` that reads tables (Postgres passes it on, also through views, so it's needed once views are there), and on system tables. Both are `0A000`.
+- done when: the scripts of `KIND=locks` have both, and agree with stock.
+
+### S2-10d `LOCK TABLE`
+- status: todo
+- deps: S2-10b
+- do: `LOCK TABLE` in its eight modes with `NOWAIT`. We have two ways to hold a table, so decide which modes share one, and say in the docs who waits longer than in Postgres. **L** in `docs/compat.md` says who may need it: check those first, since that mark also stood for row locks.
+- done when: schedules of three sessions agree with stock, but for what the docs say.
 
 ### S6-8e Functions that do something
 - status: done
