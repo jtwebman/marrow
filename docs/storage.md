@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R37** and **R41** to **R43** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R37** and **R41** to **R44** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -134,6 +134,12 @@ An update that changes a row's primary key deletes it under the old key and inse
 - **Following a row** (`Store.trace`, `pkg/store/trail.blood`) takes two snapshots: one that shows the row under the key we know, and a new one. It goes back through the key's versions from the newest one, passing over whatever the new snapshot doesn't show, until it meets the version we know. The last thing it saw before that is what happened first: nothing or a change (the row is still here), a delete, or a move. After a move it goes on under the new key in the same way, down to the version that this move brought. Another row that has taken the old key is therefore never mistaken for ours.
 - **Nothing it needs can be gone,** because the first snapshot is still held (R13), and everything it reads is newer than that. It keeps its place when it has to stop.
 - **It costs one look into history for each change since the first snapshot,** and only for rows that someone changed under us. A row that went back and forth between two keys many times in between makes it read the same versions again for every move.
+
+### Changes that belong to no transaction
+
+A sequence's next number must move on at once for everybody, and rolling back mustn't bring it back. So `Store.overwrite` gives a row another body outside any transaction.
+
+- **R44. An overwritten row keeps the mark of the transaction that last changed it, and no old version is kept.** Whoever could see the row sees the new body, and whoever couldn't still can't, so a sequence made in a transaction that rolls back goes with it. The change is logged like any other to a page, but it names no transaction, so nothing undoes it. It's safe once the log is flushed past the LSN that `overwrite` returns. Rolling back a delete would bring back an older body, so nobody may delete the row and overwrite it at the same time: whoever overwrites holds the object together with others, and whoever drops it holds it alone (R31).
 
 ### Cleaning up after a commit
 

@@ -1,0 +1,198 @@
+namespace store
+
+// Rows that are overwritten while a transaction makes and drops them. Every overwriting has the next number, which is what
+// it writes, and then writes to `ANCHOR` too. So that says how far the log came.
+
+priv const SPOTS: u64 = 5
+/// A row that stays.
+priv const ANCHOR: u64 = 5
+
+/// The scripts that are swept, below 100, are short, because a sweep runs one again for every write in it.
+priv fn acts_in(script: u64) -> u64 { if script < 100 { 14 } else { 45 } }
+
+@derive(Copy)
+priv enum Act { Make { key: u64 }, Drop { key: u64 }, Overwrite { key: u64 }, Mark, Back, Commit, RollBack, Flush, Checkpoint, WriteSome, Clean }
+
+priv struct Ledgers {
+    priv r: std.rand.Rng
+    /// What each key holds for everyone, for the open transaction, and at its mark.
+    priv all: Map<u64, u64>
+    priv own: Map<u64, u64>
+    priv marked: Map<u64, u64>
+    /// Keys that the transaction has dropped a row from. It doesn't make another there, because nobody overwrites such rows.
+    priv spent: Set<u64>
+    priv count: u64
+}
+
+priv fn Ledgers.new(seed: u64) -> Ledgers { Ledgers { r: std.rand.seeded(std.hash.mix64(seed)), all: Map.new<u64, u64>(), own: Map.new<u64, u64>(), marked: Map.new<u64, u64>(), spent: Set.new<u64>(), count: 0 } }
+
+priv fn put_if_there(mut m: Map<u64, u64>, key: u64, n: u64) { if m.contains(key) { m.insert(key, n) } }
+
+priv fn Ledgers.next(mut b: Ledgers) -> Act {
+    let key = b.r.below(SPOTS)
+    let pick = b.r.below(100)
+    if pick < 60 && b.own.contains(key) {
+        b.count += 1
+        put_if_there(mut b.all, key, b.count)
+        put_if_there(mut b.marked, key, b.count)
+        b.own.insert(key, b.count)
+        return .Overwrite { key }
+    }
+    if pick < 74 {
+        if b.own.contains(key) {
+            let _ = b.own.remove(key)
+            let _ = b.spent.insert(key)
+            return .Drop { key }
+        }
+        if b.spent.contains(key) { return .Flush }
+        b.own.insert(key, 0)
+        return .Make { key }
+    }
+    if pick < 77 {
+        b.marked = b.own.clone()
+        return .Mark
+    }
+    if pick < 80 {
+        b.own = b.marked.clone()
+        return .Back
+    }
+    if pick < 87 {
+        b.all = b.own.clone()
+        b.marked = b.own.clone()
+        b.spent = Set.new<u64>()
+        return .Commit
+    }
+    if pick < 90 {
+        b.own = b.all.clone()
+        b.marked = b.own.clone()
+        b.spent = Set.new<u64>()
+        return .RollBack
+    }
+    if pick < 94 { .Flush } else if pick < 95 { .WriteSome } else if pick < 99 { .Clean } else { .Checkpoint }
+}
+
+priv fn numbered(n: u64) -> Vec<u8> { row_bytes(Cell { seed: n, len: n * 137 % 600, big: [] }, []) }
+
+priv struct Hand { priv t: Tree, priv w: Worker, priv x: Txn, priv mark: Option<row.Past>, priv cleaner: Cleaner }
+
+priv fn do_overwrite(s: Store, mut pw: PageWriter, mut w: Worker, t: Tree, key: [u8], body: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error, Stop } {
+    loop { match try s.overwrite(mut w, t, key, body) { .Ok(end) => return end, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+}
+
+/// Returns where the log has the overwriting, if it was one.
+priv fn Hand.do_act(mut h: Hand, s: Store, mut pw: PageWriter, a: Act, count: u64) -> Option<u64> needs { std.sys.Fs } fails { Error, Stop } {
+    match a {
+        .Make { key } => {
+            assert do_overwrite(s, mut pw, mut h.w, h.t, story_key(key), numbered(1))?.is_none()
+            assert do_write(s, mut pw, mut h.w, mut h.x, h.t, key, .Insert { body: numbered(0) })? is .Done
+        }
+        .Drop { key } => assert do_write(s, mut pw, mut h.w, mut h.x, h.t, key, .Delete)? is .Done
+        .Overwrite { key } => {
+            assert do_overwrite(s, mut pw, mut h.w, h.t, story_key(key), numbered(count))?.is_some()
+            let end = do_overwrite(s, mut pw, mut h.w, h.t, story_key(ANCHOR), numbered(count))?
+            assert end.is_some()
+            return end
+        }
+        .Mark => h.mark = h.x.last
+        .Back => while (try s.undo_to(mut h.w, mut h.x, h.mark)) is .Err(stop) { settle_with(s, mut pw, mut h.w, stop)? }
+        .Commit => {
+            loop { match try s.commit(mut h.w, mut h.x) { .Ok(_) => break, .Err(stop) => settle_with(s, mut pw, mut h.w, stop)? } }
+            h.mark = .None
+        }
+        .RollBack => {
+            while (try s.roll_back(mut h.w, mut h.x)) is .Err(stop) { settle_with(s, mut pw, mut h.w, stop)? }
+            h.mark = .None
+        }
+        .Flush => s.flush()?
+        .Checkpoint => save(s, mut pw)?
+        .WriteSome => { let _ = s.write_some(mut pw, 3)? }
+        .Clean => {
+            while (try s.clean(mut h.w, mut h.cleaner)) is .Err(stop) {
+                s.flush()?
+                settle_with(s, mut pw, mut h.w, stop)?
+            }
+            s.drop_history()
+        }
+    }
+    .None
+}
+
+/// What a committed reader finds under each key.
+priv fn all_there(s: Store, mut pw: PageWriter, t: Tree) -> Map<u64, u64> needs { std.sys.Fs } fails { Error, Stop } {
+    let w = Worker.new(4096, 4)
+    let at = s.snapshot(std.u64.MAX)
+    defer s.let_go(at)
+    let found = Map.new<u64, u64>()
+    for key in 0..SPOTS {
+        let into: Vec<u8> = []
+        let there = loop { match try s.read(mut w, View { at, txn: 0 }, t, story_key(key), mut into) { .Ok(x) => break x, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+        if there { found.insert(key, number_in(into)) }
+    }
+    found
+}
+
+priv fn overwriting_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store(TREE_PATH, NewFile { page_size: 4096, database: 99 }, MIN_FRAMES, 7)?
+    defer s.close()
+    let h = Hand { t: s.create_tree(7)?, w: Worker.new(4096, 4), x: Txn.new(), mark: .None, cleaner: Cleaner.new() }
+    assert do_write(s, mut pw, mut h.w, mut h.x, h.t, ANCHOR, .Insert { body: numbered(0) })? is .Done
+    let _ = h.do_act(s, mut pw, .Commit, 0)?
+    s.flush()?
+    let b = Ledgers.new(script)
+    let ends: Vec<u64> = []
+    let safe: u64 = 0
+    for _ in 0..acts_in(script) {
+        let a = b.next()
+        if a is .Overwrite { .. } { faultdisk.Ledger.started(b.count) }
+        if h.do_act(s, mut pw, a, b.count)? is .Some(end) { ends.push(end) }
+        while safe < ends.len() && ends[safe] < s.wal.log.flushed() {
+            safe += 1
+            faultdisk.Ledger.confirmed(safe)
+        }
+        if a is .Flush | .Checkpoint && all_there(s, mut pw, h.t)? != b.all { faultdisk.Ledger.wrong("the rows aren't what they should be") }
+    }
+}
+
+priv fn overwriting_read(script: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Error, Stop } {
+    let .Ok(there) = try std.sys.Fs.exists(TREE_PATH) else { return .Refused { why: "can't look" } }
+    if !there { return .Shows { commits: [] } }
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+    defer s.close()
+    if s.pages() == 0 { return .Shows { commits: [] } }
+    let tree = Tree { id: 7, root: 0 }
+    let .Some(anchor) = do_get(s, mut Worker.new(4096, 4), mut pw, tree, story_key(ANCHOR))? else { return .Shows { commits: [] } }
+    let count = number_in(anchor)
+    let found = all_there(s, mut pw, tree)?
+    let b = Ledgers.new(script)
+    let fits = b.all == found
+    // What follows the last number in the log may be there too, up to the row that got the next one.
+    for _ in 0..acts_in(script) {
+        let a = b.next()
+        if b.count > count + 1 || b.count == count + 1 && !(a is .Overwrite { .. }) { break }
+        if b.count >= count { fits = fits || b.all == found }
+    }
+    if !fits { return .Broken { why: "after number $count it holds other rows than it did" } }
+    let shown: Vec<u64> = []
+    for n in 1..=count { shown.push(n) }
+    .Shows { commits: shown }
+}
+
+priv layer Overwritten: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        let done: Option<()> = try overwriting_run(script)
+        if done.is_none() { fail faultdisk.Stopped { why: "the store gave up" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        let found: Option<faultdisk.Found> = try overwriting_read(script)
+        found ?? .Refused { why: "the store wouldn't open" }
+    }
+}
+
+test "what's overwritten stays so after every crash and disk fault, whatever becomes of the transaction that made the row" {
+    provide { faultdisk.Disk, std.sys.SimFs, Overwritten } { faultdisk.sweep(faultdisk.Plan { script: 1, seeds: 1 }).expect_passed() }
+}
+
+test "random crashes and faults lose nothing that was overwritten and flushed" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, Overwritten } { faultdisk.random(seed, 5, 20).expect_passed() }
+}
