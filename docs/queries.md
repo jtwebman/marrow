@@ -101,6 +101,8 @@ A query on one table goes straight from the table to its answer. Everything else
 ### Groups and repeats
 
 - **`GROUP BY`** is a step (`pkg/run/group.blood`). It sorts its rows by the values they're grouped by, through the temporary file if there are many, and sums up one group at a time. So memory doesn't depend on how many groups there are.
+- **Aggregates that keep their rows** (`array_agg`, `string_agg`, `json_agg` and the like, `pkg/calls/collect.blood`) count their memory before they take it. An answer that's too big is `53200`. Rows come in the order they were read in.
+- **`ORDER BY` and `DISTINCT` in an aggregate:** each such aggregate has a sorter and a share of the memory of its own, so none can starve another, and starts over with every group. A small group never touches the temporary file, and a big one needs little memory. Without `GROUP BY`, such a query is one group that's always there.
 - **What a group may show** is decided while checking (`pkg/expr/grouping.blood`): the same expressions as in `GROUP BY`, aggregates, and any column of a table whose whole primary key is among them.
 - **`DISTINCT` is sorting too** (`pkg/run/distinct.blood`). The outputs that `ORDER BY` doesn't name are added to the sort, repeats then come one after the other, and the sorter drops them wherever it meets them: when it keeps only the first rows for a `LIMIT`, writes to the temporary file, merges, or hands out. `DISTINCT ON` is the same with only the start of the key deciding what a repeat is. An index or the table itself gives the order instead only if no two rows can be alike, because their primary key is among the outputs. `GROUP BY` always sorts.
 - If the rows come in the order of a key that tells them all apart, nothing is sorted.
@@ -197,6 +199,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 
 | A column of a query in `WITH` that nobody reads, and that fails (`1 / 0`) | Isn't worked out if the query is read only once | The same, but only if it's read in the `FROM` right beside the `WITH`. Otherwise the query fails |
 | `WITH RECURSIVE` with `UNION` and millions of rows | Puts those it has seen on disk | Keeps 32 to 64 bytes for each in memory, and stops with `53200` if there's no room |
+| `SELECT nextval('s'), generate_series(1, 2)` | Takes three numbers and shows two | Takes two |
 | `CACHE` with more than 1 | Each session sets that many numbers aside, and leaves out those it doesn't use | It's kept and shown, but every session gets the next number. Memory holds more than that for all of them anyway |
 | A crash | May leave out up to 32 numbers of a sequence | May leave out up to 2,048 |
 | `OVERRIDING USER VALUE` with several rows of `VALUES` | Works out the values that it then throws away | Doesn't, so a mistake in them isn't told |
@@ -214,7 +217,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `ROLLUP`, `CUBE` and `GROUPING SETS`, `DISTINCT` and `ORDER BY` inside an aggregate, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
+- `ROLLUP`, `CUBE` and `GROUPING SETS`, `bool_and` and the statistical aggregates, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.

@@ -1,0 +1,136 @@
+"""Scripts for sql_diff.py about aggregates that collect their rows or want them in an order: some chosen ones, and random ones."""
+from group_scripts import made_of, shown, some_value
+from join_scripts import Made, column, conditions, leaf, sources
+
+ROWS = [
+    "create table t (id int primary key, a int, b text, c numeric, ar int[], j json, jb jsonb, x xid, f float8, p char(3), v varchar(4), ts timestamp, tz timestamptz, d date, by bytea, bo bool, n name, ta text[])",
+    "insert into t values (1, 1, 'x', 1.0, '{1,2}', '1', '{\"b\":1,\"a\":[1.50,\"q\"]}', '1', 0.1, 'q', 'v', '2020-01-01', '2020-01-01 12:00+02', '2020-01-01', '\\x00ff', true, 'nn', '{a,\"b c\"}')",
+    "insert into t values (2, 1, null, 1.00, '{3,4}', '{\"a\" : 1}', '[]', '1', 'nan', null, '', 'infinity', null, '2020-02-02', '', false, '', '{null,\"\"}')",
+    "insert into t values (3, 2, 'y\"\\', null, '{5,6}', null, 'null', '2', '-0', 'r s', null, null, '2020-01-01', null, null, null, 'm', '{\"a\\\"b\",\"c,d\"}')",
+    "insert into t values (4, 2, 'x', 1, null, null, null, null, null, 'q  ', 'é', null, null, null, 'k', true, null, null)",
+    "insert into t values (5, null, e'\\t\\u0001', 1e30, '{{1},{2}}', '\"s\"', '\"s\"', '7', 1e300, null, null, '0001-01-01 BC', null, 'infinity', 'l', null, 'm', '{}')",
+]
+
+COLLECTED = ["array_agg(%s)", "json_agg(%s)", "jsonb_agg(%s)", "json_agg_strict(%s)", "jsonb_agg_strict(%s)"]
+COLUMNS = ["id", "a", "b", "c", "j", "jb", "x", "f", "p", "v", "ts", "tz", "d", "by", "bo", "n"]
+
+CHOSEN = [
+    # every type
+    ROWS + ["select %s from t" % ", ".join(f % c for f in COLLECTED) for c in COLUMNS]
+    + ["select %s from t" % ", ".join(f % c for f in COLLECTED[1:]) for c in ("ar", "ta")]
+    + ["select json_object_agg(id, %s), jsonb_object_agg(id, %s), json_object_agg_strict(id, %s), jsonb_object_agg_strict(id, %s) from t" % (c, c, c, c) for c in COLUMNS + ["ar", "ta"]]
+    + ["select json_object_agg(%s, id), jsonb_object_agg(%s, id) from t where %s is not null" % (c, c, c) for c in COLUMNS + ["ar", "ta"]]
+    + ["select string_agg(%s, ',') from t" % c for c in COLUMNS + ["ta"]],
+    ROWS + [
+        # string_agg
+        "select string_agg(b, ','), string_agg(b, null), string_agg(b, id::text), string_agg(null, ','), string_agg(b, '') from t", "select string_agg(b, ', ') from t where id > 9", "select string_agg(by, '\\xaa'), string_agg(by, null), string_agg(by, by) from t",
+        "select string_agg('x', 'y') from t", "select string_agg(null, null)", "select string_agg('a'::bytea, ',')", "select string_agg(id, ',') from t", "select string_agg(b) from t", "select string_agg(b, ',', ',') from t", "select string_agg(id::text, a::text) from t", "select string_agg(b, 1) from t",
+        "select a, string_agg(id::text, '-') from t group by a order by a", "select string_agg(v, p) from t", "select length(string_agg(b || 'zz', ',')) from t", "select string_agg(b, ',') filter (where a = 1), string_agg(b, ',') filter (where false) from t",
+        # array_agg
+        "select array_agg(ar) from t where id < 4", "select array_agg(ar) from t", "select array_agg(ar) from t where id > 4", "select array_agg(ar) from t where id > 2", "select array_agg(ta) from t where id < 4", "select array_agg(ta) from t where id = 5", "select array_agg(ar) from t where id > 9",
+        "select a, array_agg(id), array_agg(b) from t group by a order by a", "select array_agg(array[id, a]) from t", "select array_agg(array[array[id, a], array[a, id]]) from t", "select (array_agg(id))[2], array_length(array_agg(id), 1), cardinality(array_agg(id)) from t", "select array_agg('{{{{{{1}}}}}}'::int[]) from t",
+        "select array_agg('x')", "select array_agg(null)", "select array_agg('x'::text), array_agg(null::int)", "select array_agg(*) from t", "select array_agg() from t", "select array_agg(id, a) from t", "select array_agg(ar) from (values ('[2:3]={1,2}'::int[]), ('[2:3]={1,2}')) x(ar)",
+        "select array_agg(ar) from (values ('[2:3]={1,2}'::int[]), ('{1,2}')) x(ar)", "select array_agg(id) = '{1,2,3,4,5}', array_agg(id) || 6, 3 = any(array_agg(id)) from t", "select array_agg(id) from t having cardinality(array_agg(id)) > 4", "select array_agg(id) from t having cardinality(array_agg(id)) > 5",
+        "select array_agg(id + a) filter (where a is not null) from t", "select array_agg(1 / (a - 1)) from t", "select array_agg(sum(id)) from t", "select id from t where array_agg(id) = '{1}'", "select id from t group by id having array_agg(id) = '{1}'", "select array_agg(id) from t group by a order by 1", "select array_agg(random()) is null from t",
+        # JSON
+        "select json_agg('x')", "select json_agg(null)", "select jsonb_agg(null)", "select json_agg(1), jsonb_agg(true), json_agg('x'::text), json_agg(null::int)", "select json_object_agg(b, id) from t", "select jsonb_object_agg(b, id) from t", "select json_object_agg_strict(b, null::int) from t", "select jsonb_object_agg_strict(b, null::int) from t",
+        "select json_object_agg(a, id), jsonb_object_agg(a, id) from t where a > 0", "select json_object_agg('a', 'b'), jsonb_object_agg('a', 'b'), json_object_agg('a', null), jsonb_object_agg('a', null)", "select json_object_agg(id) from t", "select json_object_agg(null, 1)", "select jsonb_object_agg(null, 1)",
+        "select json_agg_strict(b), jsonb_agg_strict(b) from t where b is null", "select json_object_agg_strict(id, b), jsonb_object_agg_strict(id, b) from t where b is null", "select json_agg(b), jsonb_agg(b), json_object_agg(id, b), jsonb_object_agg(id, b), json_agg_strict(b) from t where false",
+        "select a, json_agg(id), jsonb_agg(jb), json_object_agg(id, jb) from t group by a order by a", "select json_agg(json_build_object('id', id, 'b', b)), jsonb_agg(jsonb_build_object('id', id, 'b', b)) from t", "select json_build_object('all', json_agg(id)) from t", "select jsonb_agg(id) -> 1, jsonb_object_agg(id, b) ->> '1' from t",
+        "select coalesce(json_agg(id) filter (where id > 9), '[]') from t", "select json_agg(array[b, v]), jsonb_agg(array[array[id, 1], array[a, 2]]) from t",
+        "select id, (select json_agg(json_build_object('id', y.id)) from t y where y.a = t.a) from t order by id", "select id, array(select y.id from t y where y.a = t.a), (select array_agg(y.id) from t y where y.a = t.a) from t order by id",
+        "select x.a, x.ids from (select a, array_agg(id) as ids from t group by a) x order by a", "select (select array_agg(t.id)) from t", "select a, count(*) from t group by a having json_agg(id)::text = '[1, 2]'", "select array_agg(id), array_agg(id), array_agg(a) from t",
+        # rows of VALUES
+        "select sum(x), array_agg(x), string_agg(x::text, '+') from (values (1), (2), (3)) v(x)", "select y, json_agg(x) from (values (1, 'a'), (2, 'b'), (3, 'a')) v(x, y) group by y order by y", "values (1), (2) order by count(*)", "select count(*) from (values (1), (2)) v",
+        # into tables
+        "create table u (k int primary key, ids int[], names text, doc jsonb)", "insert into u select a, array_agg(id), string_agg(b, ','), jsonb_agg(c) from t where a > 0 group by a returning *", "update u set ids = (select array_agg(id) from t where a = k) where k = 1 returning *",
+        "select k, unnest from u, unnest(ids)", "select bool_and(bo) from t", "select t.a, array_agg(t.id) from t join u on u.k = t.a where t.a = 1 group by t.a",
+    ],
+    ROWS + [
+        # in an order
+        "select array_agg(b order by b desc), array_agg(b order by b desc nulls last), array_agg(id order by a desc, id), array_agg(b order by a, b, id) from t", "select string_agg(b, ',' order by id desc), string_agg(id::text, '' order by a nulls first, id desc) from t", "select json_agg(id order by id desc), json_object_agg(id, a order by id desc), jsonb_object_agg(a, id order by id desc) filter (where a > 0) from t",
+        "select a, array_agg(id order by id desc), count(*), sum(id) from t group by a order by a", "select string_agg(b, ',' order by 1, id) from t", "select string_agg(b, ',' order by 1, id desc) from t", "select string_agg(b, ',' order by 'k', id) from t", "select string_agg(b, ',' order by nope) from t", "select array_agg(id order by x) from t", "select count(j order by j) from t",
+        "select array_agg(id order by jb, id), array_agg(id order by ar, id), array_agg(id order by ta desc, id) from t", "select array_agg(b order by b using <) from t", "select array_agg(a order by sum(id)) from t", "select max(id order by id), min(b order by id), sum(f order by id), avg(c order by c) from t", "select array_agg(id order by 1 / (a - 1)) from t", "select array_agg(1 / (a - 1) order by id) from t",
+        "select array_agg(id order by id) from t where id > 9", "select a, array_agg(id order by id) from t where id > 9 group by a", "select array_agg(id order by id) from t having false", "select array_agg(id order by id) from t having count(*) = 5", "select array_agg(id order by id) from t limit 0", "select array_agg(id order by id) from t offset 1", "select array_agg(1 order by 2)", "select 1 where false having array_agg(1 order by 1) is null",
+        "select array_agg(p order by p, id), string_agg(p, '|' order by p, id), string_agg(p, '|' order by p desc, id desc) from t", "select array_agg(b order by b collate \"C\", id) from t", "select array_agg(id order by random()) is null from t",
+        # DISTINCT
+        "select count(distinct a), count(distinct b), count(distinct c), count(distinct f), count(distinct p), count(distinct jb), count(distinct ar), count(distinct bo), count(distinct by), count(distinct tz) from t", "select array_agg(distinct a), array_agg(distinct b), array_agg(distinct b order by b desc), array_agg(distinct p) from t", "select sum(distinct a), avg(distinct a), min(distinct a), max(distinct b) from t",
+        "select string_agg(distinct b, ','), string_agg(distinct b, ',' order by b), string_agg(distinct v, ',' order by v desc), string_agg(distinct p, ',' order by p) from t", "select json_agg(distinct a), jsonb_agg(distinct ar order by ar desc), json_object_agg(distinct a, b) filter (where a is not null) from t", "select count(distinct a) filter (where id > 2), count(distinct (a + 1)) from t",
+        "select array_agg(distinct b order by id) from t", "select string_agg(distinct b, ',' order by b, ',') from t", "select string_agg(distinct b, ',' order by 1) from t", "select string_agg(distinct b, ',' order by b collate \"C\") from t", "select array_agg(distinct a order by a + 1) from t", "select array_agg(distinct a + 1 order by a + 1 desc) from t", "select string_agg(distinct b, v order by v, b) from t",
+        "select count(distinct j) from t", "select count(distinct x) from t", "select count(distinct *) from t", "select count(* order by id) from t", "select count(distinct) from t", "select count(distinct a, b) from t", "select count(distinct 'x'), count(distinct null) from t", "select json_object_agg(distinct j, a) from t", "select abs(distinct 1)", "select abs(1 order by 1)", "select abs(1 order by nope)", "select bool_and(distinct bo) from t", "select bool_and(bo order by id) from t",
+        "select a, count(distinct b), count(b), count(distinct b) = count(b) from t group by a order by count(distinct b), a", "select a from t group by a having count(distinct id) > 1 order by a", "select count(distinct a) + count(distinct a) from t", "select count(distinct a), count(a) from t", "select distinct count(distinct a) from t group by a order by 1", "select count(distinct a) from t where id > 9", "select count(distinct a) from t order by count(distinct b)",
+        "select count(distinct t.a), count(distinct u.b) from t left join t u on u.id = t.id + 1", "select x, count(distinct y) from (values (1, 1), (1, 1), (1, 2), (2, null)) v(x, y) group by x order by x", "select count(distinct x) from (select a as x from t union all select id from t) q", "select id, (select array_agg(y.id order by y.id desc) from t y where y.a = t.a), (select count(distinct y.a) from t y where y.id > t.id) from t order by id",
+        "with c as (select a, array_agg(id order by id desc) as ids from t group by a) select * from c order by a", "select array_agg(distinct a order by a) from t union all select array_agg(id order by id desc) from t", "create table u (k int primary key, ids int[])", "insert into u select a, array_agg(id order by id desc) from t where a > 0 group by a returning *", "insert into u select count(distinct a) + 10, null from t returning *", "select array_agg(ids order by k) from u",
+        "select array_agg(ids order by k) from u where ids is not null", "select (select count(distinct t.a + v.x) from (values (1), (1), (2)) v(x)) from t order by id",
+    ],
+]
+
+
+def arguments(r, item):
+    """A value for an aggregate that looks the same whenever it's equal, and its type."""
+    x, t = made_of(r, *column(r, item)) if r.random() < 0.3 else column(r, item)
+    return shown(x, t), t
+
+
+def order(r, items):
+    return ", ".join(x + r.choice(["", "", " desc", " nulls first", " desc nulls last"]) for x in items)
+
+
+def aggregate(r, item):
+    """Its rows are in an order that leaves nothing open, unless they're only counted."""
+    x, t = arguments(r, item)
+    y, u = arguments(r, item)
+    sorts = t != "xid"
+    distinct = sorts and r.random() < 0.35
+    kind = r.choice(["count", "count", "best", "sum", "array", "array", "text", "json", "jsonb", "object"])
+    if kind == "sum" and t not in ("int", "smallint", "bigint"):
+        kind = "count"
+    if kind == "best" and t in ("bool", "uuid", "xid", "interval") or kind == "text" and not sorts:
+        kind = "count"
+    if kind == "object":
+        # The last of equal keys counts, so all of the values are in the order.
+        keys = [x] if u == "xid" else [x, y]
+        if not sorts:
+            return "count(%s)" % x
+        out = "%s_object_agg(%s, %s)" % (r.choice(["json", "jsonb"]), x, r.choice([y, y, "(%s)::text" % y]))
+        out = out[:-1] + (" order by %s)" % order(r, keys) if u != "xid" else ")")
+        if u == "xid":
+            return "count(%s)" % x
+        return out + " filter (where %s is not null)" % x
+    args = x if kind != "text" else "(%s)::text, %s" % (x, r.choice(["','", "', '", "''", "null", "(%s)::text" % x]))
+    value = x if kind != "text" else "(%s)::text" % x
+    name = {"count": "count", "best": r.choice(["min", "max"]), "sum": r.choice(["sum", "avg"]), "array": "array_agg", "text": "string_agg", "json": r.choice(["json_agg", "json_agg_strict"]), "jsonb": r.choice(["jsonb_agg", "jsonb_agg_strict"])}[kind]
+    if not sorts:
+        return "count(%s)" % x
+    by = [value]
+    if not distinct and u != "xid" and r.random() < 0.5:
+        by.insert(0, y)
+    free = kind in ("count", "best", "sum") or distinct
+    text = "%s(%s%s%s)" % (name, "distinct " if distinct else "", args, " order by " + order(r, by) if not free or r.random() < 0.4 else "")
+    if r.random() < 0.15:
+        y, u = column(r, item)
+        text += " filter (where %s %s)" % (y, r.choice(["is null", "is not null", "= " + some_value(r, u)]))
+    return text
+
+
+def query(r, tables):
+    item, parts = (leaf(r, tables, []), 1) if r.random() < 0.7 else sources(r, tables, 3)
+    by = [made_of(r, *column(r, item)) for _ in range(r.choice([0, 1, 1, 1, 2]))]
+    outputs = [shown(x, t) for x, t in by] + [aggregate(r, item) for _ in range(r.choice([1, 1, 2, 3, 4]))]
+    text = "select %s from %s%s" % (", ".join(outputs), item.text, conditions(r, item, parts))
+    if by:
+        text += " group by " + ", ".join(str(i + 1) if r.random() < 0.3 and shown(x, t) == x else x for i, (x, t) in enumerate(by))
+    if r.random() < 0.2:
+        text += " having " + r.choice(["count(*) > 1", "count(distinct %s) > 1" % column(r, item)[0], "false", "count(*) < 4"])
+    if by and r.random() < 0.6:
+        text += " order by " + ", ".join(str(i + 1) for i in range(len(by))) + r.choice(["", "", " limit 3", " offset 1"])
+    return text
+
+
+def script(r):
+    tables = [Made(r, n) for n in "tuv"[: r.randint(1, 3)]]
+    out = [t.create for t in tables]
+    for t in tables:
+        for _ in range(r.choice([1, 2, 3])):
+            out += t.rows(r)
+    return out + [query(r, tables) for _ in range(r.randint(8, 14))]

@@ -61,6 +61,20 @@ CHOSEN = [
         "select format('%s', variadic 1)", "select variadic_x(variadic 1)", "select id, concat(variadic a), concat_ws('-', variadic a), num_nulls(variadic a), json_build_array(variadic a) from d order by id", "select id, format('%s', variadic a) from d where a <> '{}' order by id", "select id, format('x', variadic a) from d order by id", "select id, format(null, variadic a) from d order by id", "select id, concat_ws(null, variadic a) from d order by id", "select jsonb_extract_path_text(b, variadic array['b', '1']) from d order by id", "select id, jsonb_build_object(variadic a) from d where id = 4",
         "select id, jsonb_build_object(variadic a) from d where id = 1",
     ],
+    SMALL + [
+        # with aggregates and system tables
+        "select unnest(array_agg(id order by id desc)) from t", "select unnest(array_agg(distinct c)), generate_series(1, count(*)::int) from t", "select c, unnest(array_agg(id order by id desc)), count(*) from t group by c order by c, 2", "select c, json_array_elements_text(json_agg(id order by id)) from t group by c order by c, 2", "select array_agg(unnest(a)) from t", "select array_agg(id order by unnest(a)) from t", "select string_agg(id::text, ',' order by generate_series(1, 2)) from t", "select count(distinct unnest(a)) from t", "select array_agg(x order by x desc) from t, unnest(a) x",
+        "select id, (select array_agg(x order by n desc) from unnest(a) with ordinality u(x, n)) from t order by id", "select string_agg(g::text, ',' order by g desc) from generate_series(1, 5) g", "select json_agg(g) from generate_series(1, 3) g", "select concat(variadic array_agg(id order by id)) from t", "select string_agg(variadic array['a']) from t", "select array_agg(variadic a order by id) from t where id = 1", "select json_object_agg(k, v order by k) from t, json_each('{\"b\":1,\"a\":2}') x(k, v) where id = 1",
+        "select n.nspname, unnest(c.conkey) from pg_constraint c join pg_namespace n on n.oid = c.connamespace where c.conrelid = 't'::regclass and c.contype = 'p'", "select a.attname, k.n from pg_constraint c cross join lateral unnest(c.conkey) with ordinality k(attnum, n) join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.attnum where c.conrelid = 't'::regclass and c.contype = 'p' order by k.n", "select i.indkey[s], s from pg_index i, generate_subscripts(i.indkey, 1) s where i.indrelid = 't'::regclass",
+        "select unnest(i.indkey), unnest(i.indoption) from pg_index i where i.indrelid = 't'::regclass",
+    ],
+    SMALL + ["create sequence s start 3",
+        # what's asked while it runs
+        "select unnest(a) from t where 't'::regclass::oid::int > 5 order by 1", "select generate_series(1, 't'::regclass::oid::int) limit 1", "select generate_series(1, nextval('s'))", "select id, generate_series(1, nextval('s')) from t order by id, 2", "select * from generate_series(1, nextval('s'))", "select t.id, g from t, generate_series(1, nextval('s') - t.id) g order by 1, 2", "select currval('s')", "select unnest(a), 't'::regclass from t order by 1", "select concat(variadic array[nextval('s')])",
+        "insert into t (id) select unnest(array[21, nextval('s')]) returning id",
+        # stock takes a number more here, so nothing may follow
+        "select nextval('s'), generate_series(1, 2)",
+    ],
 ]
 
 
