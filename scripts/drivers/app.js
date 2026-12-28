@@ -41,6 +41,16 @@ async function main() {
   show(await c.query({ text: 'select a, b, c, d, f from every where id < $1 order by id', values: [4], rowMode: 'array' }));
   show(await c.query({ text: 'select id, a, b, d, f from every where id < $1 order by id', values: [4], binary: true }));
 
+  step('json');
+  await c.query('drop table if exists documents');
+  await c.query('create table documents (id int primary key, a json, b jsonb, c jsonb[])');
+  const documents = [[1, { b: 1, aa: [1, null, 'x'] }, { b: 1, aa: [1, null, 'caf\u00e9'], a: 0.5 }, [{ a: 1 }, null]], [2, '[1, 2]', JSON.stringify([1, 2]), []], [3, null, null, null]];
+  for (const d of documents) show(await c.query('insert into documents values ($1, $2, $3, $4) returning *', d));
+  show(await c.query("select id, b->'aa'->>2 as x, b->'aa' as y from documents where b @> $1", [{ b: 1 }]));
+  show(await c.query("update documents set b = jsonb_set(b, '{aa,0}', $1) where b ? 'aa' returning b", [{ new: true }]));
+  show(await c.query('select b from documents where b = $1', [JSON.stringify([1, 2])]));
+  await failing(() => c.query('insert into documents values (4, $1)', ['{"a":']));
+
   step('lists');
   await c.query("create table posts (id int primary key, tags text[] not null default '{}', scores int[], at timestamptz[])");
   for (const row of [[1, ['a', 'say "hi"', null, 'x,y'], [1, 2], [new Date(0)]], [2, [], null, []], [3, ['b', 'NULL'], [[1, 2], [3, 4]], null]]) {

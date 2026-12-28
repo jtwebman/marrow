@@ -37,7 +37,7 @@ pub fn Value.push_key(v: Value, mut out: Vec<u8>, order: SortOrder, by: TextOrde
         .Float8(x) => out.push_u64_be(float8_key(x))
         .Numeric(n) => push_numeric_key(mut out, n)
         .Text(s) => by.push_key(mut out, s)
-        .Name(s) => push_text_key(mut out, s)
+        .Name(s) | .Json(s) => push_text_key(mut out, s)
         .Bpchar(s) => push_trimmed_key(mut out, s, by)
         .Uuid(u) => {
             out.push_u64_be(u.hi)
@@ -53,6 +53,7 @@ pub fn Value.push_key(v: Value, mut out: Vec<u8>, order: SortOrder, by: TextOrde
             out.push_u64_be(micros.to_u64())
         }
         .Bytea(b) => push_text_key(mut out, b)
+        .Jsonb(b) => push_jsonb_key(mut out, b, by)
         .Array(a) => push_array_key(mut out, a, by)
     }
     if order.descending {
@@ -188,6 +189,8 @@ priv fn KeyReader.value(mut r: KeyReader, t: Type, flip: u64, by: TextOrder) -> 
             .Interval(Interval.of_span(days, r.take(t, 8, flip)?.to_i64()) ?? fail .Damaged { of: t })
         }
         .Bytea => .Bytea(r.escaped(t, flip)?)
+        .Json => stored_json(r.text(t, flip)?)?
+        .Jsonb => .Jsonb(r.jsonb(flip, by)?)
         .Int2vector | .Oidvector | .Array(_) => .Array(r.array(t, flip, by)?)
     }
 }
@@ -237,6 +240,63 @@ priv fn KeyReader.numeric(mut r: KeyReader, flip: u64) -> Numeric fails { Error 
     n
 }
 
+/// An array or object that's being read back.
+@derive(Copy)
+priv struct Unread { object: bool, left: u64 }
+
+/// Reads what `push_jsonb_key` wrote.
+priv fn KeyReader.jsonb(mut r: KeyReader, flip: u64, by: TextOrder) -> Vec<u8> fails { Error } {
+    let b = jsonb.Builder.new()
+    let open: Vec<Unread> = []
+    loop {
+        let depth = open.len()
+        if depth > 0 && open[depth - 1].object { r.json_key(mut b, flip, by)? }
+        let what = r.take(.Jsonb, 1, flip)?.to_u8()
+        if what == JSON_ARRAY || what == JSON_OBJECT {
+            if depth == jsonb.MAX_STORED_DEPTH { fail .Damaged { of: .Jsonb } }
+            let object = what == JSON_OBJECT
+            if object { b.begin_object() } else { b.begin_array() }
+            open.push(Unread { object, left: r.take(.Jsonb, 4, flip)? })
+        } else {
+            r.json_scalar(what, depth, mut b, flip, by)?
+            if depth > 0 { open[depth - 1].left -= 1 }
+        }
+        while open.len() > 0 && open[open.len() - 1].left == 0 {
+            try { b.end()? } catch { _ => fail .Damaged { of: .Jsonb } }
+            open.truncate(open.len() - 1)
+            if open.len() > 0 { open[open.len() - 1].left -= 1 }
+        }
+        if open.is_empty() { return b.finish() }
+    }
+}
+
+priv fn KeyReader.json_key(mut r: KeyReader, mut b: jsonb.Builder, flip: u64, by: TextOrder) fails { Error } {
+    let name = r.text_by(.Jsonb, flip, by)?
+    try { b.key(name)? } catch { _ => fail .Damaged { of: .Jsonb } }
+}
+
+priv fn KeyReader.json_scalar(mut r: KeyReader, what: u8, depth: u64, mut b: jsonb.Builder, flip: u64, by: TextOrder) fails { Error } {
+    match what {
+        JSON_NOTHING if depth == 0 => {
+            b.begin_array()
+            try { b.end()? } catch { _ => fail .Damaged { of: .Jsonb } }
+        }
+        JSON_NULL => b.null()
+        JSON_FALSE => b.bool(false)
+        JSON_TRUE => b.bool(true)
+        JSON_STRING => {
+            let s = r.text_by(.Jsonb, flip, by)?
+            try { b.string(s)? } catch { _ => fail .Damaged { of: .Jsonb } }
+        }
+        JSON_NUMBER => {
+            let n = r.numeric(flip)?
+            if !n.is_finite() { fail .Damaged { of: .Jsonb } }
+            try { b.number(n)? } catch { _ => fail .Damaged { of: .Jsonb } }
+        }
+        _ => fail .Damaged { of: .Jsonb }
+    }
+}
+
 /// The fewest digits after the point that still show the whole value.
 priv fn least_scale(n: Numeric) -> i64 {
     if n.digits.is_empty() { return 0 }
@@ -273,6 +333,7 @@ pub fn Value.push_key_rest(v: Value, mut out: Vec<u8>) {
             out.push_u32_le(x.months.to_u32())
         }
         .Array(a) => push_array_rest(mut out, a)
+        .Jsonb(b) => push_jsonb_rest(mut out, b)
         _ => {}
     }
 }
@@ -298,6 +359,7 @@ pub fn Value.with_key_rest(move v: Value, rest: [u8]) -> Value fails { Error } {
         }
         .Interval(x) if rest.len() == 8 => .Interval(x.split_as(std.bytes.load_i32_le(rest, 0), std.bytes.load_i32_le(rest, 4)) ?? fail .Damaged { of: .Interval })
         .Array(a) => .Array(array_with_rest(a, rest)?)
+        .Jsonb(b) => .Jsonb(jsonb_with_rest(b, rest)?)
         _ => fail .Damaged { of: v.type_of() ?? .Text }
     }
 }
@@ -337,7 +399,7 @@ priv fn KeyReader.array(mut r: KeyReader, of: Type, flip: u64, by: TextOrder) ->
 }
 
 /// What the keys of the elements left out: for each that left something, how many were passed over since the last one,
-/// how long it is, and its bytes.
+/// how long it is (one byte, or four for `jsonb`), and its bytes.
 priv fn push_array_rest(mut out: Vec<u8>, a: Array) {
     let since: u64 = 0
     let rest: Vec<u8> = []
@@ -348,7 +410,7 @@ priv fn push_array_rest(mut out: Vec<u8>, a: Array) {
             since += 1
         } else {
             out.push_u32_le(since.to_u32())
-            out.push_byte(rest.len().to_u8())
+            if a.item is .Jsonb { out.push_u32_le(rest.len().to_u32()) } else { out.push_byte(rest.len().to_u8()) }
             out.push_bytes(rest)
             since = 0
         }
@@ -358,11 +420,12 @@ priv fn push_array_rest(mut out: Vec<u8>, a: Array) {
 priv fn array_with_rest(a: Array, rest: [u8]) -> Array fails { Error } {
     let items = Items.new(a.of)
     let at: u64 = 0
+    let head: u64 = if a.item is .Jsonb { 8 } else { 5 }
     while at < rest.len() {
-        if rest.len() - at < 5 { fail .Damaged { of: a.of } }
+        if rest.len() - at < head { fail .Damaged { of: a.of } }
         let since = std.bytes.load_u32_le(rest, at).to_u64()
-        let len = rest[at + 4].to_u64()
-        at += 5
+        let len = if head == 8 { std.bytes.load_u32_le(rest, at + 4).to_u64() } else { rest[at + 4].to_u64() }
+        at += head
         if len == 0 || len > rest.len() - at || since >= a.count - items.len() { fail .Damaged { of: a.of } }
         for _ in 0..since { items.push_from(a, items.len())? }
         items.push(a.get(items.len()).with_key_rest(rest[at..at + len])?)?

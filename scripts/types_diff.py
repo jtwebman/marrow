@@ -18,10 +18,10 @@ NUMBERS = "int2 int4 int8 numeric float8 float4".split()
 TEXTS = ("text", "varchar", "bpchar")
 OID = dict(bool=16, int2=21, int4=23, int8=20, float8=701, numeric=1700, text=25, varchar=1043, bpchar=1042,
            timestamp=1114, timestamptz=1184, uuid=2950, float4=700, oid=26, name=19, char=18, xid=28,
-           date=1082, time=1083, interval=1186, bytea=17)
+           date=1082, time=1083, interval=1186, bytea=17, json=114, jsonb=3802)
 ARRAY_OID = dict(_bool=1000, _int2=1005, _int4=1007, _int8=1016, _float8=1022, _numeric=1231, _text=1009, _varchar=1015, _bpchar=1014,
                  _timestamp=1115, _timestamptz=1185, _uuid=2951, _float4=1021, _oid=1028, _name=1003, _char=1002, _xid=1011,
-                 _date=1182, _time=1183, _interval=1187, _bytea=1001)
+                 _date=1182, _time=1183, _interval=1187, _bytea=1001, _json=199, _jsonb=3807)
 # Arithmetic with the others is compared by expr_diff.py.
 PLAIN = [t for t in TYPES if t[:4] not in ("date", "time", "inte")]
 TIMES = {("date", "timestamp"), ("date", "timestamptz"), ("timestamp", "date"), ("timestamptz", "date"), ("timestamp", "time"), ("timestamptz", "time"), ("time", "interval"), ("interval", "time"),

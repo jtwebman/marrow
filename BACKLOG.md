@@ -534,12 +534,18 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), and the drivers' programs use an enum.
 
 ### S6-10b `json` and `jsonb`
-- status: todo
+- status: doing
 - deps: S6-10
 - note: the user's idea (2026-12-27): Blood has a very good JSON parser, so these could be much faster than in Postgres. `std.json.Cursor` and `Pull` (0.0.25) read strictly by RFC 8259, 32 bytes at a time, without building a tree. Postgres differs where it matters, so test each: numbers keep every digit, `jsonb` sorts its keys by length and then bytes and keeps the last of two equal ones, `json` keeps its text, `\u0000` is refused in `jsonb`, and error messages and depth.
-- do: `json` as text, checked in one pass. `jsonb` in a layout of our own: sorted keys and places to jump to, so that a field is found without reading the rest, also in a value of many pages (`docs/storage.md`, reading a value in part). Every operator and function, `jsonpath`, the SQL/JSON functions, and an index for `@>` and `?`.
-- done when: random documents and paths give the same as stock, the parsers and the reader of stored bytes have fuzz tests, damaged bytes never trap, and reading one field of a 10 MB document reads only the pages it needs.
-- note: the core is done (`pkg/jsonb`, `docs/json.md`, `scripts/json-diff.sh`): text, binary, reading in parts, every operator and function but `jsonpath`. Left: `jsonpath`, the SQL/JSON functions, plugging it into SQL and storage, and the index. Use `Containment.step` where a query must be cancellable.
+- do: `json` as text, checked in one pass. `jsonb` in a layout of our own: sorted keys and places to jump to. Both in columns, casts, parameters, `COPY`, arrays, keys and system tables, with every operator and function that gives one value.
+- done when: random documents, paths and expressions give the same as stock, the parsers and the reader of stored bytes have fuzz tests, damaged bytes never trap, and the drivers' programs use both types.
+- note: `pkg/types/jsonb` (the layout), `pkg/types/json.blood` (values and sort keys), `pkg/calls/json.blood` (functions), `docs/json.md`. Compare with `scripts/json-diff.sh` and `scripts/expr-diff.sh SEED COUNT json`. Waits for the full set.
+
+### S6-10d The rest of JSON
+- status: todo
+- deps: S6-10b, S6-2, S6-4
+- do: in this order: `json_agg`, `jsonb_agg` and the two that make objects, which ORMs use to load related rows in one query; the functions that give rows, in `FROM` and in the select list; `UPDATE .. SET doc['a'] = ..`; reading one field of a long value without reading the rest (`Finder` in `pkg/types/jsonb`); an index for `@>` and `?`; `jsonpath` with its functions and operators; the SQL standard's functions, `IS JSON` and `JSON_TABLE`. Use `Containment.step` where a query must be cancellable.
+- done when: each gives the same as stock for random documents, and reading one field of a 10 MB document reads only the pages it needs.
 
 ### S6-11 Window functions
 - status: todo

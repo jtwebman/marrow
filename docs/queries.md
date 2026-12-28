@@ -78,6 +78,7 @@ Blood can't recover from running out of memory: the whole process would end. So 
 - **Also counted:** parameters, the parser's tree (before it's built, by the number of tokens), kept plans, definitions of tables, settings, savepoints and messages.
 - **Whoever has more than 1 MB** (or a 256th of a bigger budget) must leave a quarter of what's free for others, and whoever has more than 128 KB a tenth.
 - **Arrays ask for three times what they hold,** because they're built from a list of values. An array given to `= ANY ($1)` takes about 64 bytes for each element.
+- **JSON** asks for up to 24 times a text's size to read it as `jsonb`, and for less if it has few values. Reading a stored one takes nearly as much, because it's made once more to see whether it's sound. Finding a field asks only for what was found (`pkg/types/json_room.blood`).
 - **Big values are work, too:** after 8 MB of them a statement lets others have a turn. It can't stop in the middle of one expression.
 
 Joins do the same between their steps. Each has a purse of its own for the rows it holds and the two at hand. A row that's taken past many others stays paid for until its turn is over, and so does a key that a whole group shares. A batch between two steps pays for all its rows, small ones too, because a long chain has many of them. It gathers an eighth of the step's share, 4 to 64 KB. Planning a join pays for four copies of what's known about its tables before it begins.

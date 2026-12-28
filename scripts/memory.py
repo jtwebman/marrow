@@ -30,7 +30,7 @@ def text(r, depth):
 def ask(c, r):
     """One thing that may take much, and how it's named in the counts."""
     x, size = text(r, r.randrange(4)), r.choice([1000, 100_000, MB, 10 * MB, 40 * MB])
-    pick = r.randrange(26)
+    pick = r.randrange(30)
     if pick == 0: return "300 columns", lambda: c.execute(f"select {many(chr(39) * 2 + '::char(10485760)', 300)}").fetchall()
     if pick == 1:
         n = r.choice([2, 10, 100, 300])
@@ -57,6 +57,10 @@ def ask(c, r):
     if pick == 23: return "a join of all pairs", lambda: c.execute(f"select a, {x} from t join t y (d, e, f) on d < 9 and {x} > f").fetchall()
     if pick == 24: return "a join with big rows", lambda: c.execute(f"select {many(x, r.randrange(1, 9))}, f from t full join t y (d, e, f) on a = e + d order by f limit 50").fetchall()
     if pick == 25: return "an update with a join", lambda: c.execute(f"update t set c = left({x} || f, 20000) from t y (d, e, f) where a = d and a < 9 returning f, {x}").fetchall()
+    if pick == 26: return "json read", lambda: c.execute("select %s::jsonb -> 0", ("[" + "0," * (size // 2) + "1]",)).fetchall()
+    if pick == 27: return "json built", lambda: c.execute(f"select jsonb_build_object('k', {x}, 'n', c) || to_jsonb({x}) from t where a < 9").fetchall()
+    if pick == 28: return "json with long numbers", lambda: c.execute(f"select ('[' || repeat('1e131071,', {size // 1000}) || a || ']')::jsonb from t where a < 3").fetchall()
+    if pick == 29: return "json nested", lambda: c.execute("select jsonb_pretty(%s::jsonb), a from t where a < 3", ("[" * (n := min(size // 2, 16000)) + "]" * n,)).fetchall()
     if pick == 14: return "clear", lambda: c.execute("delete from kept")
     return "an update", lambda: c.execute(f"update t set c = left({x}, 20000) where a = {r.randrange(400)}" if r.randrange(2) else f"update kept set c = {x.replace('b >', 'a >')}")
 

@@ -1,10 +1,18 @@
 # JSON
 
-`pkg/jsonb` has all of `json` and `jsonb` that doesn't need SQL: reading, printing, operators and functions. `json` is text that was checked and kept as it is. `jsonb` is stored in our own layout, described here. The tests in `layout_tests.blood` pin its bytes.
+`pkg/types/jsonb` has all of `json` and `jsonb` that doesn't need SQL: reading, printing, operators and functions. `json` is text that was checked and kept as it is. `jsonb` is stored in our own layout, described here. The tests in `layout_tests.blood` pin its bytes.
 
 ## What it's for
 
 Finding one field must not need the rest of the document: a long value is spread over many pages, and only the pages that are needed should be read. Most documents are under 200 bytes, so the layout must also be small.
+
+## In SQL
+
+`json`, `jsonb` and arrays of them work in columns, parameters, casts and `COPY`, with the operators `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-` and `#-`, places in brackets such as `doc['tags'][0]`, and the functions that build, change and measure documents. `jsonb` can be compared, sorted and a primary key; `json` can't, as in Postgres.
+
+A key for sorting holds the whole document in the order of Postgres: an empty array first, then `null`, text, numbers, `false`, `true`, arrays and objects by their size, then what's in them. Numbers that are equal but look different, such as 1 and 1.0, have the same key, and how they look is kept behind it.
+
+Not there yet: `json_agg` and its kin, functions that give rows (`jsonb_each`, `jsonb_array_elements`), `UPDATE .. SET doc['a'] = ..`, `jsonpath`, the syntax of the SQL standard (`JSON_VALUE`, `IS JSON`, `JSON_OBJECT('a': 1)`), an index for `@>`, and reading only a part of a long value.
 
 ## The layout
 
@@ -68,7 +76,9 @@ For bytes that are all there, use `find`, `to_text`, `contains` and the others. 
 
 The table comes before the values and its width depends on their size, so a value can't be written front to back in one go. The parser goes through the text once and makes a flat list of 8-byte words, one for each value and two for each key, that point into the text. Then all sizes are known, and the bytes are written once, in order. Operators like `||` do the same with words that point into the old value, so what doesn't change is copied as one piece.
 
-**Memory:** everything that is allocated to read a text adds up to at most 24 times its size, and 1.5 MB for the nesting. That's the worst we found, objects with two tiny fields; plain numbers take 18 and long strings under 3. What's in use at one time is less. The stored value takes at most 3 times the text (`0,` becomes 5 bytes in a very large array). Only printing can grow more, as in Postgres: `1e131071` has 131,072 digits, and `jsonb_pretty` indents. `Printer` gives such text in pieces.
+**Memory:** everything that is allocated to read a text adds up to at most 24 times its size, and 1.5 MB for the nesting, or 5 MB when 16,000 levels are closed again. That's the worst we found, objects with two tiny fields; plain numbers take 18 and long strings under 3. What's in use at one time is less. The stored value takes at most 3 times the text (`0,` becomes 5 bytes in a very large array). Only printing can grow more, as in Postgres: `1e131071` has 131,072 digits, and `jsonb_pretty` indents. `Printer` gives such text in pieces.
+
+A statement asks for that memory first (`json_room.blood`, measured by its tests). To say how much, a document of 512 bytes or more is gone through once, and a smaller one only if a number in it could be very long.
 
 ## Damaged bytes
 
@@ -81,4 +91,4 @@ Readers check every place before they use it, and a value inside another is alwa
 - The errors for too much nesting and too long a text have other details, as those talk about Postgres's stack and buffers.
 - Strings compare by bytes, as in stock with the `C` collation, whatever the database's own collation is.
 - `json` keeps stock's oddities: with equal keys the last one counts, but a path can still go through an earlier one, and a place counted from an array's end is worked out once, from the first array at that level that is long enough. `'{"x":[1,2,3],"a":[4,5]}'::json #> '{a,-1}'` is null there and here. `jsonb` has none of that.
-- `jsonpath` isn't there yet.
+- In `count(x)`, stock doesn't work out an `x` it can prove is never null, and so misses a mistake in it. We report it.
