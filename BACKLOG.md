@@ -10,7 +10,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
-**First of all, the user's call (2026-12-27):** S6-2 `GROUP BY`, and the system tables that tools read to find out which tables exist (S4-3c, then S6-14, with the subqueries of S6-3 that their questions use). S4-2d collects what each tool asks.
+**First of all, the user's call (2026-12-27):** S6-2 `GROUP BY`, and the system tables that tools read to find out which tables exist (S4-3c, then S6-14, with the subqueries of S6-3 that their questions use). S4-2d collects what each tool asks. Then S6-20b, `marrow schema`, which is small and helps everyone who builds with an AI.
 
 1. **Text people read:** S6-8c, sorting in the order of a language, straight from an index.
 2. **Questions over several tables:** S6-1 joins, S6-4 indexes, S6-2 grouping, S6-3 subqueries, S4-3g arrays with S3-6c (`id = ANY ($1)`, how ORMs load related rows).
@@ -702,6 +702,15 @@ Before step 5, because everything should work before we test connections and spe
 - note: the user's wish (2026-12-27); what these tools are is in `plan.md`.
 - do: errors from the parser and, with `--db FILE` or migrations that are run on an empty database in memory, from the types. Then rules, each with a name, an example and a way to switch it off in a comment (the lexer skips comments today, so let it hand them over), such as `update` or `delete` without `where`, `= null`, `not in` with a query that can give nulls, `limit` without `order by`, joins without a condition, conditions that can't use an index because of a cast, foreign keys without an index, `timestamp` where `timestamptz` is meant, and changes to big tables that lock out others. `--fix` only where the meaning stays the same. `--json`.
 - done when: each rule has tests for what it finds and what it must leave alone, `--fix` never changes an answer in random tests, and it exits 1 only for what's surely wrong unless asked to be strict.
+
+### S6-20b `marrow schema`, for people and for AI
+- status: todo
+- deps: S0-E
+- note: the user's wish (2026-12-27): an AI that writes code for a database should learn its tables with one command, not with a series of queries. It reads our own catalog, so it needn't wait for the system tables. `S6-20` builds on it.
+- do: `marrow schema FILE` lists every table in a few words each: columns, types, keys, what's unique, checks, defaults and what refers to what. `marrow schema FILE users posts` says all about those, and `--find email` finds tables and columns by a part of their name. Short text by default, since an AI pays for each word, and `--json` for programs. It never shows rows unless asked with `--sample N`, because they may be private. It changes nothing in the file.
+- do: also for a database that a server has open, since a file can only be open once: given `--port 5432` in place of a file, it asks the server, which answers with the same code.
+- do: it says what version made the file, and names `marrow guide` for the SQL that works.
+- done when: a schema of 200 tables is listed on a page or two, the JSON has everything that `marrow dump` writes about tables, both ways of asking give the same, and an example is in the README.
 
 ### S6-20 `marrow docs` and `marrow guide`
 - status: todo
