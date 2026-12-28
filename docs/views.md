@@ -41,6 +41,7 @@ A dump writes each view after those that it reads. That's not always the order t
 ## Dropping and altering
 
 - `cascade.blood` follows needs from tables, columns, types, sequences and keys to views, and from views to views.
+- A column that a view reads can't change its type (`0A000`, as in Postgres): drop the view first.
 - `CREATE OR REPLACE VIEW` may add columns at the end. Names, types and collations of those that were there stay, or it's `42P16`.
 - A view that would read itself is refused with `42P17`.
 - Everyone who uses a view locks it like a table, and the tables below it too.

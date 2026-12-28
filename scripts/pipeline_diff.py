@@ -273,6 +273,8 @@ def reason(a, b, show):
         return "a table that's dropped while a query on it is half read"
     if y.startswith("E C34000") and (x[:2] in ("n ", "I ") or x[:8] in ("E C25P02", "E C55000")) or y.startswith("E C55000") and x.startswith("E C25P02"):
         return "a portal that a failure left behind"
+    if x.startswith("E CXX000 | Munsupported portal strategy") and y.startswith("E C55000"):
+        return "a FETCH from a portal that gives no rows"
     if x.startswith("E C22") and (y.startswith("E C22023 | Munsupported format code") or y.startswith("E C08P01 | Mbind message has")):
         return "which of two mistakes is told"
     if x.startswith("E C23505") and y.startswith("E C23505"):

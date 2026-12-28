@@ -81,6 +81,12 @@ CHOSEN = [
     T + [
         "create view v as select id, a from t", "prepare p as select * from v where id < 3", "execute p", "create or replace view v as select id, a + 100 as a from t", "execute p", "create or replace view v as select id, a, b from t", "execute p", "alter table t rename a to q", "drop view v", "execute p",
     ],
+    # other types for columns that a view reads, or doesn't
+    T + [
+        "create view v as select id from t where a > 1", "alter table t alter a type bigint", "alter table t alter a type int", "alter table t alter b type varchar(40)", "alter table t alter id type bigint", "select * from v",
+        "create view w as select * from t", "alter table t alter b type text", "alter table t add d int generated always as (a + 1) stored", "create view x as select d from t", "alter table t alter d set expression as (a + 2)", "select * from x order by d",
+        "alter view v alter id type bigint", "drop view v, w", "alter table t alter a type bigint", "alter table t alter b type text", "select * from t order by id", SAID,
+    ],
     # many deep
     ["create table t (a int)", "insert into t values (1)", "create view v0 as select a from t"] + ["create view v%d as select a + 1 as a from v%d" % (i, i - 1) for i in range(1, 21)] + ["select * from v20", "drop view v3", "drop view v3 cascade", SAID, "select * from v2"],
     T + ["create view v with (security_barrier) as select * from t", "create view v with (nope = 1) as select 1", "create view o2 with (security_barrier, security_barrier) as select 1", "create view o3 with (security_barrier = maybe) as select 1", VIEWS, "select reloptions from pg_class where relname = 'v'"],

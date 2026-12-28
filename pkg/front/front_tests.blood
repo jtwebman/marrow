@@ -661,7 +661,10 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Fresh => starts_anew(f, mut t)?
         .Passwords => passwords(f, mut t)?
         .Public => from_outside(f, mut t)?
-        .Rules => names_rules(f, mut t)?
+        .Rules => {
+            names_rules(f, mut t)?
+            names_users(f, mut t)?
+        }
         .Cancels => cancels(f, mut t)?
         .Naps => naps(f, mut t)?
         .Queue => queue(f, mut t)?
@@ -847,6 +850,25 @@ priv fn starts_anew(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.
     }
     std.test.assert_eq("it did nothing", t.answer(f, mut c, "show my.own")?.rows == ["d"], true)
     hang_up(c.fd)
+}
+
+/// Who added a row is right for each user, also in statements that were prepared before.
+priv fn names_users(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let (c, d) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ["user", "ann", "database", "app"])?)
+    assert t.answer(f, mut c, "create table notes (id int primary key, made_by text default current_user, at_login name default session_user)")?.codes.is_empty()
+    for x in 0i32..3 {
+        for (user, client) in [("me", 0u64), ("ann", 1)] {
+            let id = 10 * x + client.to_i32()
+            let text = "${if x == 0 { "prepare add as insert into notes values ($$1) returning made_by || ' ' || at_login; " } else { "" }}execute add ($id)"
+            let got = if client == 0 { t.answer(f, mut c, text)?.rows } else { t.answer(f, mut d, text)?.rows }
+            std.test.assert_eq("$user adds $id", std.text.join(got, "/"), "$user $user")
+        }
+        // Another version of the table, so it's planned again.
+        assert t.answer(f, mut d, "alter table notes add x$x text default current_user")?.codes.is_empty()
+    }
+    std.test.assert_eq("new columns", std.text.join(t.answer(f, mut c, "select id || x0 || x1 || x2 from notes order by id")?.rows, " "), "0annannann 1annannann 10meannann 11annannann 20memeann 21annannann")
+    hang_up(c.fd)
+    hang_up(d.fd)
 }
 
 /// Programs tell one unique key from another by the constraint's name, which is in a field of its own.
@@ -1605,20 +1627,23 @@ priv fn promises(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys
         assert t.answer(f, mut c, "rollback")?.status == 'I'
     }
 
-    // A prepared change is told apart too, and a query that must be read ahead of it may not take all memory.
+    // A query that's half read when something changes goes on with the old rows, though all of them are more than a client
+    // may have.
     let most = t.hosts[0].most_memory
-    // All of column c is about 41,000 bytes.
+    // All of column c is about 41,000 bytes, and the longest one 9000. In four parts, so that each row has plenty of room.
     let wide = most / 38_000 + 1
-    let columns = Vec.filled<str>(wide, "c")
-    c.prepare("wide", "select ${std.text.join(columns, ", ")} from t order by a")
+    let part = "(select ${std.text.join(Vec.filled<str>(wide / 4 + 1, "c"), ", ")} from t order by a)"
+    c.prepare("long", std.text.join(Vec.filled<str>(4, part), " union all "))
+    // Its first row is more than all the memory that's free.
+    c.prepare("huge", "select ${std.text.join(Vec.filled<str>(3 * wide, "c"), ", ")} from t order by a")
     c.prepare("change", "update t set b = 5 where a = 1")
     t.gives(f, mut c, [], [], "preparing more")?
     assert t.answer(f, mut c, "begin")?.status == 'T'
     let calm = f.house.store.memory_used()
-    c.bind("w", "wide")
+    c.bind("l", "long")
     c.bind("p", "y")
     push_execute(mut c.says, "p", 1)
-    push_execute(mut c.says, "w", 1)
+    push_execute(mut c.says, "l", 1)
     c.sync()
     assert t.answer(f, mut c, "")?.rows.len() == 2
     std.test.assert_eq("only what's asked for is kept", f.house.store.memory_used() < calm + most / 2, true)
@@ -1628,28 +1653,40 @@ priv fn promises(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys
     assert t.answer(f, mut c, "")?.tags == ["UPDATE 1"]
     push_execute(mut c.says, "p", 0)
     t.gives(f, mut c, ["101", "102"], [], "what was there before the change")?
-    push_execute(mut c.says, "w", 0)
+    let before = f.house.store.memory_used()
+    push_execute(mut c.says, "l", 0)
     c.sync()
     let x = t.answer(f, mut c, "")?
-    std.test.assert_eq("too much to keep gave ${std.text.join(x.codes, " ")}", x.codes == ["53200"] && x.status == 'E', true)
+    let bytes: u64 = 0
+    for i in 0..x.rows.len() {
+        assert x.rows[i].starts_with("${(i + 1) % ROWS},")
+        bytes += x.rows[i].len()
+    }
+    std.test.assert_eq("the rest gave ${x.rows.len()} rows of $bytes bytes, and ${std.text.join(x.codes, " ")}", x.rows.len() == 4 * ROWS - 1 && bytes > most && x.status == 'T', true)
+    std.test.assert_eq("memory went from $before to ${f.house.store.memory_used()}", f.house.store.memory_used() < before + most / 16, true)
+    c.bind("", "huge")
+    push_execute(mut c.says, "", 0)
+    c.sync()
+    let y = t.answer(f, mut c, "")?
+    std.test.assert_eq("a row that's too big gave ${y.rows.len()} rows and ${std.text.join(y.codes, " ")}", y.rows.is_empty() && y.codes == ["53200"] && y.status == 'E', true)
     assert t.answer(f, mut c, "rollback")?.status == 'I'
 
     // One that's too big for a single go waits in the middle, while another runs. Then both texts again.
-    c.bind("w", "wide")
-    push_execute(mut c.says, "w", 1)
+    c.bind("l", "long")
+    push_execute(mut c.says, "l", 1)
     c.bind("p", "y")
     push_execute(mut c.says, "p", 0)
-    push_execute(mut c.says, "w", 0)
+    push_execute(mut c.says, "l", 0)
     c.bind("", "y")
     push_execute(mut c.says, "", 0)
     c.sync()
     let turns = t.answer(f, mut c, "")?.rows
-    assert turns.len() == ROWS + 6 && turns[0].starts_with("0,") && turns[ROWS + 2].starts_with("39,")
-    for i in 0u64..3 { assert turns[1 + i] == "${100 + i}" && turns[ROWS + 3 + i] == "${100 + i}" }
+    std.test.assert_eq("taking turns gave ${turns.len()} rows", turns.len() == 4 * ROWS + 6 && turns[0].starts_with("0,") && turns[4 * ROWS + 2].starts_with("39,"), true)
+    for i in 0u64..3 { assert turns[1 + i] == "${100 + i}" && turns[4 * ROWS + 3 + i] == "${100 + i}" }
     // And one that nobody reads to its end.
     assert t.answer(f, mut c, "begin")?.status == 'T'
-    c.bind("w", "wide")
-    push_execute(mut c.says, "w", 1)
+    c.bind("l", "long")
+    push_execute(mut c.says, "l", 1)
     c.sync()
     assert t.answer(f, mut c, "")?.rows.len() == 1
     assert t.answer(f, mut c, "rollback")?.status == 'I'
@@ -1980,6 +2017,25 @@ priv fn queue(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Po
     hang_up(c.fd)
 }
 
+/// A portal can't fetch from or close itself, and BINARY says nothing about what the protocol asks for.
+priv fn own_portals(f: Front, mut t: Town, mut c: Client) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    for (text, codes) in [("fetch 3 own", "55000"), ("move own", "55000"), ("close own", "24000"), ("close all", "")] {
+        assert t.answer(f, mut c, "begin; declare x cursor for select a from t order by a")?.status == 'T'
+        c.prepare("", text)
+        c.bind("own", "")
+        push_execute(mut c.says, "own", 0)
+        let wanted: Vec<str> = if codes == "" { [] } else { [codes.clone()] }
+        t.gives(f, mut c, [], wanted, text)?
+        if codes == "" { assert t.answer(f, mut c, "fetch x")?.codes == ["34000"] }
+        assert t.answer(f, mut c, "rollback")?.status == 'I'
+    }
+    assert t.answer(f, mut c, "begin; declare x binary cursor for select a from t order by a")?.status == 'T'
+    std.test.assert_eq("FETCH gives it in binary", t.answer(f, mut c, "fetch x")?.rows == ["\0\0\0\0"], true)
+    push_execute(mut c.says, "x", 2)
+    t.gives(f, mut c, ["1", "2"], [], "Execute straight to a cursor")?
+    assert t.answer(f, mut c, "rollback")?.status == 'I'
+}
+
 /// Queries that are half read stay right when others change what they read, and what they hold is given back.
 priv fn portals(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     fill(f, mut t)?
@@ -2037,6 +2093,7 @@ priv fn portals(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.
     assert t.answer(f, mut d, "")?.rows.len() == 1
     hang_up(d.fd)
     what_counts(f, mut t, mut c)?
+    own_portals(f, mut t, mut c)?
     push_message(mut c.says, 'C', "Ss")
     push_message(mut c.says, 'C', "Sbad")
     c.sync()

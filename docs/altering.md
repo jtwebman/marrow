@@ -60,7 +60,7 @@ A table's rows stand in the order of its primary key, and its indexes find them 
 
 `marrow dump` writes tables first, then rows and indexes, then what refers to other tables, what isn't valid and comments. So tables can refer to each other in a circle, and rows that break a constraint that isn't valid load again.
 
-A default or check means what it did in the session that wrote it (`'02/01/2026'` is January or February). If a table has some from different sessions, those that would mean something else are added by a statement of their own, after a `SET` of what they need. A generated column can't be, until there's `SET EXPRESSION`: that dump is refused.
+A default or check means what it did in the session that wrote it (`'02/01/2026'` is January or February). If a table has some from different sessions, those that would mean something else are added by a statement of their own, after a `SET` of what they need. A generated column is made with `(null)` then, and gets its expression by `SET EXPRESSION` before any row comes.
 
 ## Writing every row
 
@@ -73,7 +73,18 @@ Adding or dropping a primary key, and the columns above. The rows go from the ol
 - **It doesn't begin again.** It remembers the last row it's done with, and gives way to others every few hundred rows.
 - **A repeatable read transaction that changes its own snapshot's table this way** finds the newest rows in the new tree, not those of its snapshot. So does Postgres, whose manual warns about it.
 
-Types whose values are stored in the same bytes need no new rows, only a new definition: `varchar(10)` to a longer one or to `text`.
+## Another type
+
+- **Values that are stored in the same bytes** need no new rows, only a new definition: `varchar(10)` to a longer one or to `text`, `numeric(6,2)` to `numeric(8,2)`, or a time with more digits. `USING a::varchar(20)`, which some migration tools always write, counts as nothing if the column's words would do.
+- **Otherwise every row is written again,** with what `USING` gives or the value cast as an `INSERT` would. `USING` sees the old row, with columns that the same statement drops or changes too.
+- **Checks, indexes and constraints that use the column are read again,** from the words that Postgres shows for them: `CHECK (b > 0)` on a `numeric` column becomes `b > 0::numeric::float8` when that gets the type `float8`. If the words make no sense with the new type, the statement is refused. Checks are proven again, even if no row changes, since they may mean something else now.
+- **Foreign keys** must have types that can still be compared, on both sides. Those that refer to the column are proven again once its rows are written, with the other table held so that nobody changes it.
+- **The default** keeps its words. A bare `'5'` has the old type, so it's refused if that can't be cast.
+- An identity column's sequence gets the new type. A `serial`'s keeps its own, as in Postgres.
+- A column that a generated one is made from can't change (`0A000`), as in Postgres.
+- Another collation only gives new trees to the indexes that sort by it.
+
+`SET EXPRESSION` works out a generated column for every row again. Constraints on it are proven again, and so are foreign keys that refer to it. It can use columns that the same statement adds.
 
 ## In the catalog
 
