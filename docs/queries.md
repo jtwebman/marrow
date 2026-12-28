@@ -36,7 +36,7 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 
 A query on one table goes straight from the table to its answer. Everything else is a list of **steps** (`pkg/run/steps.blood`), each a place in the list, and the last one gives the rows that the query's outputs, totals and sorting work on.
 
-- **Every step does one thing: put rows in a batch until it's full, or say that there are no more.** It asks the steps it reads from for batches in the same way, so a new kind of step (grouping, `UNION`, a subquery) needs nothing from the others.
+- **Every step does one thing: put rows in a batch, or say that there are no more.** It asks the steps it reads from for batches in the same way, so a new kind of step (grouping, `UNION`, a subquery) needs nothing from the others. A batch needn't be full: a step that has some rows and would have to work for the next ones may hand over what it has, since a `LIMIT` may not want more. So never ask again with a batch that has rows in it, unless there's a stop.
 - **The plan and what's going on in it are apart.** Plans are kept and shared. Each run has its own state for every step.
 - **A stop goes through all steps up to the caller.** Each keeps its place, and rows that are in a batch by then count. The next call finds its way down again, and only the step that stopped goes on.
 - **Rows between steps have only the columns that a later step needs.** Expressions are compiled for the places these have in their step's input.
