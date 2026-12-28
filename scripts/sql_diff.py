@@ -452,7 +452,7 @@ def make(seed, count):
     only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts}.get("".join(sys.argv[5:6]))
     if only:
         return only.CHOSEN + [only.script(r) for _ in range(count)]
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script]
     return CHOSEN + RETURNING + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + sequence_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
@@ -653,6 +653,8 @@ def allowed(statement, a, b):
         return "a mistake without its place"
     if a.startswith("err\tXX000\tcould not open relation with OID") and b.startswith("err\t42P01"):
         return "stock looks before it waits for a DROP"
+    if a.startswith("err\t0A000\tcould not implement GROUP BY") and b.startswith("ok"):
+        return "groups of a type without an order"
     if a == "waits" and statement.startswith("select"):
         return "queries don't wait for TRUNCATE"
     if a == "waits" and statement.startswith("drop"):
@@ -663,6 +665,8 @@ def allowed(statement, a, b):
         return "what's generated from a null that can't be"
     if b.startswith("err\t54000\tindex row size"):
         return "a key that's too long"
+    if "Perhaps you misplaced ORDER BY" in a and a.split("\t")[:3] == b.split("\t")[:3]:
+        return "a hint about ORDER BY in an aggregate"
     if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith(("ok", "err\t2202E")):
         return "arrays of two kinds of text"
     if a.startswith("err\t2202E") and b.startswith("err\t2202E"):

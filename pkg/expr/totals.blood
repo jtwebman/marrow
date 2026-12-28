@@ -18,8 +18,12 @@ struct Total {
     is_used: bool
     /// The first of its programs is its filter.
     is_filtered: bool
-    /// Its programs in `Totals.programs`: the filter, then its arguments.
+    /// Its rows are put in order before any is added, by whoever goes through them.
+    is_sorted: bool
+    /// Its programs in `Totals.programs`: the filter, then its arguments, then what else it's sorted by.
     from: u64
+    /// Where its arguments end.
+    args: u64
     to: u64
     /// Of `Totals.orders`.
     order: u32
@@ -29,8 +33,27 @@ struct Total {
 
 priv fn Total.arg(a: Total) -> u64 { a.from + if a.is_filtered { 1 } else { 0 } }
 
+/// Whether a row without a value changes nothing.
+priv fn Total.skips_nulls(a: Total) -> bool { match a.way { .Sum(kind) => kind != .CountRows, .Collect(how) => how.skips_nulls() } }
+
+/// An aggregate with ORDER BY or DISTINCT. A row that `Counter.lets_in` has the values of `args`, and goes in the order of
+/// `keys`. In the end `Totals.add_row` takes all of them, or with DISTINCT the first of those whose keys are the same.
+pub struct SortedTotal {
+    /// Its place among all aggregates.
+    pub at: u64
+    pub distinct: bool
+    /// Programs, for `Counter.value`.
+    pub args: Vec<u64>
+    pub keys: Vec<TotalKey>
+}
+
+pub struct TotalKey { pub by: KeySource, pub order: types.SortOrder, pub text: types.TextOrder }
+
+@derive(Copy)
+pub enum KeySource { Arg(u64), Program(u64) }
+
 /// What each aggregate of a query does with a row.
-pub struct Totals { all: Vec<Total>, programs: Vec<Program>, priv orders: TextOrders }
+pub struct Totals { all: Vec<Total>, programs: Vec<Program>, priv orders: TextOrders, pub sorted: Vec<SortedTotal> }
 
 /// The machines for a query's aggregates. One is enough for any number of groups.
 pub struct Counter {
@@ -39,6 +62,8 @@ pub struct Counter {
     /// Where to go on once the caller has given what it was asked for: the aggregate, and the program.
     priv at: u64
     priv program: u64
+    /// Which of the aggregates wanted the last row.
+    priv let_in: Vec<bool>
 }
 
 /// The aggregates of one group so far.
@@ -73,23 +98,42 @@ pub fn Tree.totals(mut t: Tree, users: [Program]) -> Totals fails { Error } {
 pub fn Tree.totals_for(mut t: Tree, inputs: [Input]) -> Totals fails { Error } {
     let used: Vec<bool> = Vec.filled(t.calls.len(), false)
     for input in inputs { if input is .Aggregate(i) { used[i] = true } }
-    let out = Totals { all: [], programs: [], orders: TextOrders {} }
+    let out = Totals { all: [], programs: [], orders: TextOrders {}, sorted: [] }
     let (plain, lists): (u64, u64) = (0, 0)
     for i in 0..t.calls.len() {
         let c = t.calls[i]
-        let a = Total { way: c.way, of: c.of, is_used: used[i], is_filtered: c.filter.is_some(), from: out.programs.len(), to: out.programs.len(), order: c.order, place: 0 }
+        let a = Total { way: c.way, of: c.of, is_used: used[i], is_filtered: c.filter.is_some(), is_sorted: c.keys.len > 0, from: out.programs.len(), args: out.programs.len(), to: out.programs.len(), order: c.order, place: 0 }
         if a.is_used {
             if c.order == NO_ORDER { fail no_order(.Aggregate(i.to_u32())) }
             a.place = if a.way is .Sum(_) { plain } else { lists }
             if a.way is .Sum(_) { plain += 1 } else { lists += 1 }
             if c.filter is .Some(id) { out.programs.push(t.compile(whole_node(t, id), .Value)?) }
             for k in 0..c.args.len { out.programs.push(t.compile(whole_node(t, item(t.all, c.args, k)), .Value)?) }
+            a.args = out.programs.len()
+            if a.is_sorted { t.add_sorted(mut out, a, c, i)? }
             a.to = out.programs.len()
         }
         out.all.push(a)
     }
     out.orders = t.orders.clone()
     out
+}
+
+priv fn Tree.add_sorted(mut t: Tree, mut out: Totals, a: Total, c: Call, at: u64) fails { Error } {
+    let x = SortedTotal { at, distinct: c.distinct, args: [], keys: [] }
+    for i in a.arg()..a.args { x.args.push(i) }
+    for k in 0..c.keys.len {
+        let id = item(t.all, c.keys, k)
+        let way = item(t.all, c.ways, k)
+        let by: Option<KeySource> = .None
+        for j in 0..c.args.len { if by.is_none() && is_same(t.all, item(t.all, c.args, j), id) { by = .Some(.Arg(j.to_u64())) } }
+        if by.is_none() {
+            by = .Some(.Program(out.programs.len()))
+            out.programs.push(t.compile(whole_node(t, id), .Value)?)
+        }
+        x.keys.push(TotalKey { by: by ?? .Arg(0), order: types.SortOrder { descending: way & BACKWARDS != 0, nulls_first: way & NULLS_FIRST != 0 }, text: t.text_order(whole_node(t, id))? })
+    }
+    out.sorted.push(x)
 }
 
 priv fn whole_node(t: Tree, id: u32) -> Bound {
@@ -101,6 +145,7 @@ pub fn Totals.weight(t: Totals) -> u64 {
     let sum = 128 * t.all.len()
     for o in t.orders.made { sum += o.weight() }
     for p in t.programs { sum += p.weight() }
+    for x in t.sorted { sum += 64 + 8 * x.args.len() + 64 * x.keys.len() }
     sum
 }
 
@@ -120,13 +165,14 @@ pub fn Totals.group(t: Totals) -> Sums fails { Error } {
 pub fn Counter.new(t: Totals, params: [types.Value]) -> Counter {
     let c = Counter.idle()
     for p in t.programs { c.machines.push(Machine.new(p, params)) }
+    c.let_in = Vec.filled(t.all.len(), false)
     // A lowest or highest value is kept, and so is a sum.
-    for a in t.all { if a.way is .Sum(_) { for i in a.arg()..a.to { c.machines[i].copies = true } } }
+    for a in t.all { if a.way is .Sum(_) { for i in a.arg()..a.args { c.machines[i].copies = true } } }
     c
 }
 
 /// For a query without aggregates.
-pub fn Counter.idle() -> Counter { Counter { machines: [], at: 0, program: 0 } }
+pub fn Counter.idle() -> Counter { Counter { machines: [], at: 0, program: 0, let_in: [] } }
 
 /// Everything the aggregates may ask for.
 pub fn Totals.inputs(t: Totals) -> Vec<Input> {
@@ -135,7 +181,7 @@ pub fn Totals.inputs(t: Totals) -> Vec<Input> {
     out
 }
 
-/// Adds one row to a group. Asks for inputs and room as `Machine.run` does.
+/// Adds one row to a group, but for the aggregates that are `sorted`. Asks for inputs and room as `Machine.run` does.
 pub fn Counter.add(mut c: Counter, t: Totals, params: [types.Value], mut group: Sums, env: types.Env, mut memory: Meter, load: (Input, mut types.Value) -> bool) -> Option<Input> fails { Error } {
     while c.at < t.all.len() {
         let a = t.all[c.at]
@@ -149,7 +195,7 @@ pub fn Counter.add(mut c: Counter, t: Totals, params: [types.Value], mut group: 
             }
             c.program += 1
         }
-        if passes && a.is_used {
+        if a.is_sorted { c.let_in[c.at] = passes && !(a.skips_nulls() && c.machines[a.arg()].registers[t.programs[a.arg()].result].is_null()) } else if passes && a.is_used {
             let missing = c.take_in(t, a, mut group, env, mut memory)?
             if missing > 0 { return .Some(.Room(missing)) }
         }
@@ -165,20 +211,25 @@ pub fn Counter.add(mut c: Counter, t: Totals, params: [types.Value], mut group: 
 @inline
 priv fn Counter.take_in(mut c: Counter, t: Totals, a: Total, mut group: Sums, env: types.Env, mut memory: Meter) -> u64 fails { Error } {
     let i = a.arg()
-    if i == a.to {
-        try { group.plain[a.place].add(.Null, .Bytes)? } catch { e => fail value_error(e) }
-        return 0
-    }
+    if i == a.args { return t.add_values(a, .Null, .Null, mut group, env, mut memory)? }
     let r = t.programs[i].result
-    if a.way is .Collect(_) {
-        if i + 1 == a.to { return add_to_list(mut group.lists[a.place], c.machines[i].registers[r], .Null, env, mut memory)? }
-        return add_to_list(mut group.lists[a.place], c.machines[i].registers[r], c.machines[i + 1].registers[t.programs[i + 1].result], env, mut memory)?
-    }
+    if i + 1 == a.args { return t.add_values(a, c.machines[i].registers[r], .Null, mut group, env, mut memory)? }
+    t.add_values(a, c.machines[i].registers[r], c.machines[i + 1].registers[t.programs[i + 1].result], mut group, env, mut memory)?
+}
+
+/// Adds a row's values to an aggregate that puts its rows in order. Answers how much room there isn't: then nothing was added.
+pub fn Totals.add_row(t: Totals, at: u64, row: [types.Value], mut group: Sums, env: types.Env, mut memory: Meter) -> u64 fails { Error } {
+    if row.len() == 1 { t.add_values(t.all[at], row[0], .Null, mut group, env, mut memory)? } else { t.add_values(t.all[at], row[0], row[1], mut group, env, mut memory)? }
+}
+
+@inline
+priv fn Totals.add_values(t: Totals, a: Total, x: types.Value, y: types.Value, mut group: Sums, env: types.Env, mut memory: Meter) -> u64 fails { Error } {
+    if a.way is .Collect(_) { return add_to_list(mut group.lists[a.place], x, y, env, mut memory)? }
     let before = group.plain[a.place].heft()
     let by = t.orders.at(a.order)
-    let missing = memory.lacks(by.reading_room(before + heft(c.machines[i].registers[r])))
+    let missing = memory.lacks(by.reading_room(before + heft(x)))
     if missing > 0 { return missing }
-    try { group.plain[a.place].add(c.machines[i].registers[r], by)? } catch { e => fail value_error(e) }
+    try { group.plain[a.place].add(x, by)? } catch { e => fail value_error(e) }
     let after = group.plain[a.place].heft()
     if after != before { memory.used = memory.used + after - before }
     0
@@ -192,6 +243,12 @@ priv fn add_to_list(mut list: calls.Collector, x: types.Value, y: types.Value, e
     memory.used = memory.used + list.heft() - before
     0
 }
+
+/// Whether an aggregate that's `sorted` wants the row that `add` was last given.
+pub fn Counter.lets_in(c: Counter, x: SortedTotal) -> bool { c.let_in[x.at] }
+
+/// What one of its programs gave, once for each row. If it's big, it's still counted.
+pub fn Counter.value(mut c: Counter, t: Totals, program: u64) -> types.Value { c.machines[program].value(t.programs[program]) }
 
 /// Lets go of every big value, but for those of the groups.
 pub fn Counter.shed(mut c: Counter) { for i in 0..c.machines.len() { c.machines[i].shed() } }
