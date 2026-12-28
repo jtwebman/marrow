@@ -431,7 +431,7 @@ def withs(n):
         if x["search_clause"] or x["cycle_clause"]:
             raise Unknown("search")
         kept = ["", ":materialized", ":not-materialized"][int(x["ctematerialized"])]
-        shown.append(group(word(x["ctename"]) + at(x), *[word(c) for c in x["aliascolnames"] or []], kept, select(x["ctequery"])))
+        shown.append(group(word(x["ctename"]) + at(x), *[word(c) for c in x["aliascolnames"] or []], kept, statement(x["ctequery"])))
     return (":with-recursive (" if clause["recursive"] == "true" else ":with (") + " ".join(shown) + ")"
 
 
