@@ -55,9 +55,9 @@ A query on one table goes straight from the table to its answer. Everything else
 
 ### Queries in queries
 
-- **In `FROM`** a query is a step that runs its own plan and hands on only the outputs that are read (`pkg/run/derived.blood`). `UNION`, `INTERSECT` and `EXCEPT` read such steps in turns, or sort and compare them (`pkg/run/sets.blood`).
-- **In an expression** it's asked when the row at hand needs it (`pkg/run/asking.blood`). The row then waits, the query runs, and the row goes on where it was. An answer is kept until what the query is given from outside changes, so one that's given nothing runs once. What `IN` and `ANY` look through is sorted once and searched.
-- **Written twice, asked once:** the same query in `SELECT` and in `ORDER BY` or `GROUP BY` is one. A function that gives something else each time must be left out of this and of keeping answers.
+- **In `FROM`** a query is a step that runs its own plan and hands on only the outputs that are read (`pkg/run/derived.blood`). `nextval` and the like are worked out even if nobody reads them, as in Postgres. `UNION`, `INTERSECT` and `EXCEPT` read such steps in turns, or sort and compare them (`pkg/run/sets.blood`).
+- **In an expression** it's asked when the row at hand needs it (`pkg/run/asking.blood`). The row then waits, the query runs, and the row goes on where it was. An answer is kept until what the query is given from outside changes, so one that's given nothing runs once, as in Postgres. One that's given something and counts on a sequence runs again for each row (`expr.Lasts`). What `IN` and `ANY` look through is sorted once and searched.
+- **Written twice, asked once:** the same query in `SELECT` and in `ORDER BY` or `GROUP BY` is one. If it counts on a sequence (`nextval`, `currval` ..), it's another one each time it's written in `SELECT`.
 - **`LATERAL`** runs the query again for each row of what's to its left (`pkg/run/beside.blood`). What it reads of that row is given to it like a parameter.
 - **Slow so far:** a query that depends on the row and finds nothing by key reads its whole table for each row.
 
@@ -105,6 +105,15 @@ A new function whose answer can be long needs a line in `calls.room`. A new kind
 
 `scripts/memory.sh` lets clients ask a real server for far too much, in a container with little more memory than the server was given.
 
+## Numbers, identity and generated columns
+
+- **`nextval`, `currval`, `setval`, `lastval` and `pg_get_serial_sequence` ask the session.** An expression is worked out by a small program that knows nothing but its values. One that reaches such a call stops there and hands over the question, the step ends with `Inquires`, `pkg/run/clerk.blood` answers, and the program goes on behind the call. Nothing is asked twice, so every step that can hold such a program keeps its place in the row: filters, joins, groups, `HAVING`, `VALUES`, outputs and defaults.
+- **Such a call is never worked out while planning,** nor moved to where it would be asked more or less often. In a query with `ORDER BY`, outputs that ask are worked out after the sort, in its order, as in Postgres.
+- **An `INSERT` whose values ask takes one row at a time,** so `currval` in a row's default or in `RETURNING` is that row's number.
+- **Rows that fail take their numbers with them,** as in Postgres: they're gaps.
+- **A row is made in this order:** the given values, defaults and identity, generated columns, then the rules and the indexes. An `UPDATE` works out only the generated columns whose sources it changes.
+- **What depends on what** is kept with the table: `serial` and identity sequences go with their column, and one that a default names can only be dropped with `CASCADE`.
+
 ## Plans that are kept
 
 A statement that comes again with the same text isn't parsed or planned again.
@@ -126,6 +135,8 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |
 | A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | May skip the row, if it uses the index | Reads all rows, and fails as Postgres does without the index |
 | Several rows can't be stored | Complains about the first in its order | Complains about the first in ours |
+| `DROP` or `TRUNCATE` of something that an open transaction has only read | Waits for it, and those who want to read wait for the `DROP` | Doesn't wait. The transaction goes on with what its snapshot has |
+| `nextval` in a query in `FROM`, with a `WHERE` around it on its other columns | May drop rows first, and so take fewer numbers | Takes a number for each row |
 | Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
 | Two transactions make a table or schema of the same name | The second gets `23505` about an index of the catalog, even with `IF NOT EXISTS` | The second gets what it would get later: `42P07`, or the notice that it exists |
 | Rows without `ORDER BY` | In its order | In the order of the key, and after a join in whatever order it was done |
@@ -133,6 +144,12 @@ A statement that comes again with the same text isn't parsed or planned again.
 | A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
+
+| `CACHE` with more than 1 | Each session sets that many numbers aside, and leaves out those it doesn't use | It's kept and shown, but every session gets the next number. Memory holds more than that for all of them anyway |
+| A crash | May leave out up to 32 numbers of a sequence | May leave out up to 2,048 |
+| `OVERRIDING USER VALUE` with several rows of `VALUES` | Works out the values that it then throws away | Doesn't, so a mistake in them isn't told |
+| A default names something that isn't a sequence, as in `nextval('some_table')` | Told with the first row | Told when the table is made |
+| A generated value would be worked out from a null that the row isn't allowed to have | The message shows the row with it or without it | It may be the other |
 
 Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is still in use at that moment, so it too depends on the order.
 
@@ -146,6 +163,8 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 
 These get `0A000`:
 - `ROLLUP`, `CUBE` and `GROUPING SETS`, `DISTINCT` and `ORDER BY` inside an aggregate, `WITH`, subqueries in `UPDATE`, `DELETE` and `RETURNING`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
+- `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
+- Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
@@ -155,5 +174,6 @@ These get `0A000`:
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
+- **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.
 - **After every script** each index matches its table, each row keeps the table's rules, and every page belongs to something.

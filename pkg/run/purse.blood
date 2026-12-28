@@ -16,6 +16,7 @@ struct Purse {
     kept: u64
     /// The bytes of big values since others last had a turn.
     toil: u64
+    inquiring: Inquiring
     /// The queries that programs asked, and which of them the current row waits for.
     asks: Vec<Asking>
     waits_for: Option<u64>
@@ -30,7 +31,7 @@ priv fn Purse.loan(p: Purse) -> u64 { std.num.clamp(p.most / 16, 4 << 10, A_LOAN
 /// merge into a third.
 const LEAST_BLOCKS: u64 = 4
 
-fn Purse.new(most: u64) -> Purse { Purse { most, held: 0, used: 0, meter: expr.Meter.new(0), kept: 0, toil: 0, asks: [], waits_for: .None } }
+fn Purse.new(most: u64) -> Purse { Purse { most, held: 0, used: 0, meter: expr.Meter.new(0), kept: 0, toil: 0, inquiring: Inquiring.nothing(), asks: [], waits_for: .None } }
 
 /// False if there's no more to be had: then put something on disk. `spare` is what that will take, kept for `must`.
 fn Purse.take(mut p: Purse, s: store.Store, bytes: u64, spare: u64) -> bool {
@@ -182,20 +183,14 @@ priv fn Purse.pass_on(mut p: Purse, mut out: Batch, at: u64) {
     p.held -= bytes
 }
 
-/// Works out a program whose inputs are all in `row`: columns, unless their table is `missing`, or sums. If it stops, do it again.
+/// Works out a program whose inputs are all in `row`: columns, unless their table is `missing`, or sums. If it stops, do
+/// it again with the same machine: it goes on from there.
 fn Purse.work(mut p: Purse, s: store.Store, mut m: expr.Machine, q: expr.Program, x: With, row: [types.Value], missing: Option<u32>) fails { store.Stop, expr.Error } {
-    if !p.advance(s, mut m, q, x, row, missing)? { fail .Again }
-}
-
-/// The same for a program that asks no queries.
-fn Purse.work_plain(mut p: Purse, s: store.Store, mut m: expr.Machine, q: expr.Program, x: With, row: [types.Value], missing: Option<u32>) fails { expr.Error } {
-    let is_done = p.advance(s, mut m, q, x, row, missing)?
-    assert is_done
-}
-
-/// False if it must wait for the answer of a query.
-priv fn Purse.advance(mut p: Purse, s: store.Store, mut m: expr.Machine, q: expr.Program, x: With, row: [types.Value], missing: Option<u32>) -> bool fails { expr.Error } {
     loop {
+        if m.is_inquiring(q) {
+            let v = p.inquiring.answer_for(mut m, q)?
+            m.give(q, v)
+        }
         let wants = m.run(q, x.params, x.env, mut p.meter) { input, mut into => {
             let i = place_in(input, missing)
             if i < row.len {
@@ -209,12 +204,10 @@ priv fn Purse.advance(mut p: Purse, s: store.Store, mut m: expr.Machine, q: expr
             }
         } }?
         match wants {
-            .None => return true
+            .None => return
             .Some(.Room(n)) => p.lend(s, n)?
-            .Some(.Query(question)) => {
-                let .Some(v) = p.ask(s, question, m.asked(q))? else { return false }
-                m.answer(q, move v)
-            }
+            .Some(.Inquiry) => ()
+            .Some(.Query(question)) => m.answer(q, p.ask(s, question, m.asked(q))? ?? fail .Again)
             .Some(input) => {
                 let i = place_in(input, missing)
                 p.charge(s, expr.heft(row[i]))?
@@ -228,13 +221,17 @@ priv fn place_in(input: expr.Input, missing: Option<u32>) -> u64 {
     match input {
         .Column(place) => if missing == .Some(place.table) { std.u64.MAX } else { place.column.to_u64() }
         .Aggregate(i) | .Grouped(i) => i.to_u64()
-        .Room(_) | .Query(_) => std.u64.MAX
+        .Room(_) | .Query(_) | .Inquiry => std.u64.MAX
     }
 }
 
 /// Adds a row to a group. If it stops, do it again.
 fn Purse.count(mut p: Purse, s: store.Store, mut counter: expr.Counter, t: expr.Totals, mut group: Vec<types.Aggregate>, x: With, row: [types.Value]) fails { store.Stop, expr.Error } {
     loop {
+        if counter.is_inquiring(t) {
+            let v = p.inquiring.answer_to(mut counter, t)?
+            counter.give(t, v)
+        }
         let wants = counter.add(t, x.params, mut group, x.env, mut p.meter) { input, mut into => {
             let i = place_in(input, .None)
             if expr.heft(row[i]) > 0 { false } else {
@@ -245,10 +242,8 @@ fn Purse.count(mut p: Purse, s: store.Store, mut counter: expr.Counter, t: expr.
         match wants {
             .None => return
             .Some(.Room(n)) => p.lend(s, n)?
-            .Some(.Query(question)) => {
-                let .Some(v) = p.ask(s, question, counter.asked(t))? else { fail .Again }
-                counter.answer(t, move v)
-            }
+            .Some(.Inquiry) => ()
+            .Some(.Query(question)) => counter.answer(t, p.ask(s, question, counter.asked(t))? ?? fail .Again)
             .Some(input) => {
                 let v = row[place_in(input, .None)]
                 p.charge(s, expr.heft(v))?
@@ -258,28 +253,32 @@ fn Purse.count(mut p: Purse, s: store.Store, mut counter: expr.Counter, t: expr.
     }
 }
 
-/// The answer of a program that's run just this once.
+/// The answer of a program that's run just this once. If it stops, it must be the next one that's worked out: then it goes
+/// on from there.
 fn Purse.once(mut p: Purse, s: store.Store, q: expr.Program, x: With, row: [types.Value]) -> types.Value fails { store.Stop, expr.Error } {
-    p.answered(s, q, x, row)? ?? fail .Again
-}
-
-/// The same for a program that asks no queries.
-fn Purse.once_plain(mut p: Purse, s: store.Store, q: expr.Program, x: With, row: [types.Value]) -> types.Value fails { expr.Error } {
-    let v = p.answered(s, q, x, row)?
-    assert v.is_some()
-    v ?? .Null
-}
-
-priv fn Purse.answered(mut p: Purse, s: store.Store, q: expr.Program, x: With, row: [types.Value]) -> Option<types.Value> fails { expr.Error } {
     let before = p.meter.used
-    let m = expr.Machine.new(q, x.params)
-    if !p.advance(s, mut m, q, x, row, .None)? {
-        p.meter.used = before
-        return .None
+    let m = std.mem.take(mut p.inquiring.lone) ?? expr.Machine.new(q, x.params)
+    p.work(s, mut m, q, x, row, .None) catch {
+        expr.Error { code, message, detail, hint, position, context, about } => fail expr.Error { code, message, detail, hint, position, context, about }
+        stop => {
+            p.inquiring.lone = .Some(m)
+            fail stop
+        }
     }
     let v = m.value(q)
     p.meter.used = before + expr.heft(v)
-    .Some(v)
+    v
+}
+
+/// The same for one that asks nothing but queries whose answers last. If it stops, it can be done again with others in between.
+fn Purse.again(mut p: Purse, s: store.Store, q: expr.Program, x: With) -> types.Value fails { store.Stop, expr.Error } {
+    let before = p.meter.used
+    errdefer { p.meter.used = before }
+    let m = expr.Machine.new(q, x.params)
+    p.work(s, mut m, q, x, [], .None)?
+    let v = m.value(q)
+    p.meter.used = before + expr.heft(v)
+    v
 }
 
 /// Makes sure that a value can go into a key.

@@ -34,7 +34,13 @@ pub struct Notice {
     pub context: str = ""
 }
 
-priv struct Definition { options: str, columns: Vec<Column>, rules: Vec<Rule>, notices: Vec<Notice> }
+priv struct Definition { options: str, columns: Vec<Column>, rules: Vec<Rule>, sequences: Vec<Made>, notices: Vec<Notice> }
+
+/// A sequence for one of the table's columns, which doesn't have its number yet.
+priv struct Made { column: u64, always: Option<bool>, sequence: Sequence, start: Position }
+
+/// The options of an identity column, or none for a `serial` one.
+priv struct Numbered { column: u64, always: Option<bool>, options: sql.List<sql.SequenceOption>, at: u32 }
 
 /// A primary key or unique constraint as asked for.
 priv struct Key { name: Option<str>, primary: bool, columns: Vec<str>, nulls_distinct: bool, options: sql.List<sql.Setting>, at: u32 }
@@ -51,6 +57,10 @@ priv struct Defining {
     keys: Vec<Key>
     checks: Vec<sql.Constraint>
     not_nulls: Vec<NotNull>
+    numbered: Vec<Numbered>
+    sequences: Vec<Made>
+    /// The names of relations this statement makes.
+    made: std.BTreeSet<str>
     warnings: Vec<str>
     /// The columns by name, and the names of the constraints so far.
     places: std.BTreeMap<str, u64>
@@ -70,7 +80,7 @@ priv fn is_system_column(name: str) -> bool {
 priv fn define(ast: sql.Ast, c: sql.CreateTable, session: Session, schema: str, table: str, most: u64, mut facts: Facts) -> Definition fails { expr.Error } {
     let session = session.clone()
     session.env.most = most
-    let d = Defining { ast, session, schema: schema.clone(), table: table.clone(), columns: [], defaults: [], keys: [], checks: [], not_nulls: [], warnings: [], places: std.BTreeMap.new<str, u64>(), names: std.BTreeSet.new<str>(), passes: std.BTreeMap.new<str, u64>() }
+    let d = Defining { ast, session, schema: schema.clone(), table: table.clone(), columns: [], defaults: [], keys: [], checks: [], not_nulls: [], numbered: [], sequences: [], made: std.BTreeSet.new<str>(), warnings: [], places: std.BTreeMap.new<str, u64>(), names: std.BTreeSet.new<str>(), passes: std.BTreeMap.new<str, u64>() }
     // Columns and constraints in the order they were written.
     let (i, k) = (0u32, 0u32)
     while i < c.columns.len || k < c.constraints.len {
@@ -84,6 +94,8 @@ priv fn define(ast: sql.Ast, c: sql.CreateTable, session: Session, schema: str, 
         }
     }
     d.check_keys()?
+    let _ = d.made.insert(table.clone())
+    d.make_sequences(mut facts)?
     let options = read_options(ast, c.options, false)?
     d.check_columns()?
     if facts.has_relation(table) { fail refused("42P07", "relation \"$table\" already exists") }
@@ -98,21 +110,26 @@ priv fn define(ast: sql.Ast, c: sql.CreateTable, session: Session, schema: str, 
     let notices: Vec<Notice> = []
     // Postgres looks each type up twice, and so warns twice.
     for _ in 0..2 { for w in d.warnings { notices.push(Notice { warning: true, code: "22023", message: w.clone() }) } }
-    Definition { options, columns: d.columns, rules, notices }
+    Definition { options, columns: d.columns, rules, sequences: d.sequences, notices }
 }
 
 // ---- columns ----
 
 priv fn Defining.add_column(mut d: Defining, c: sql.Column) fails { expr.Error } {
     let name = d.ast.text(c.name).to_owned()
-    let t = expr.type_named(d.ast, c.type_name, d.session.env)?
+    let serial = serial_type(d.ast, d.ast.type_name(c.type_name))?
+    let t = if serial is .Some(of) { expr.TypeOf { of, typmod: types.NO_TYPMOD } } else { expr.type_named(d.ast, c.type_name, d.session.env)? }
     if t.warning is .Some(w) { d.warnings.push(w.clone()) }
     let collation = if c.collation is .Some(names) { d.collation(names, t.of, d.ast.position(c.collation_at))? } else { d.session.env.collation.clone() }
     let conflict = "conflicting NULL/NOT NULL declarations for column \"$name\" of table \"${d.table}\""
     let not_null: Option<bool> = .None
+    let null_at: u32 = 0
     let named: Option<u64> = .None
     let is_key = false
     let default: Option<sql.Constraint> = .None
+    let numbered: Option<Numbered> = .None
+    let generated: Option<sql.Constraint> = .None
+    let two_ways = "for column \"$name\" of table \"${d.table}\""
     for i in 0..c.constraints.len {
         let r = d.ast.constraint(d.ast.item(c.constraints, i))
         let at = d.ast.position(r.at)
@@ -121,6 +138,7 @@ priv fn Defining.add_column(mut d: Defining, c: sql.Column) fails { expr.Error }
             .Null => {
                 if not_null == .Some(true) || is_key { fail refused_at("42601", conflict, at) }
                 not_null = .Some(false)
+                null_at = at
             }
             .NotNull { .. } => {
                 if not_null == .Some(false) { fail refused_at("42601", conflict, at) }
@@ -145,15 +163,86 @@ priv fn Defining.add_column(mut d: Defining, c: sql.Column) fails { expr.Error }
                 is_key = true
                 d.keys.push(Key { name: given, primary: true, columns: [name.clone()], nulls_distinct: true, options, at })
             }
+            .Identity { always, options } => {
+                if numbered.is_some() { fail refused_at("42601", "multiple identity specifications $two_ways", at) }
+                if not_null == .Some(false) { fail refused_at("42601", conflict, at) }
+                is_key = true
+                numbered = .Some(Numbered { column: d.columns.len(), always: .Some(always), options, at })
+            }
+            .Generated { stored, .. } => {
+                if generated.is_some() { fail refused_at("42601", "multiple generation clauses specified $two_ways", at) }
+                if !stored { fail unsupported("virtual generated columns, only STORED ones", at) }
+                generated = .Some(r)
+            }
         }
+        if numbered.is_some() && default.is_some() { fail refused_at("42601", "both default and identity specified $two_ways", at) }
+        if default.is_some() && generated.is_some() { fail refused_at("42601", "both default and generation expression specified $two_ways", at) }
+        if numbered.is_some() && generated.is_some() { fail refused_at("42601", "both identity and generation expression specified $two_ways", at) }
     }
+    if serial.is_some() {
+        if default.is_some() { fail refused("42601", "multiple default values specified $two_ways") }
+        if numbered.is_some() { fail refused("42601", "both default and identity specified $two_ways") }
+        if generated.is_some() { fail refused("42601", "both default and generation expression specified $two_ways") }
+        if not_null == .Some(false) { fail refused_at("42601", conflict, null_at) }
+        is_key = true
+        numbered = .Some(Numbered { column: d.columns.len(), always: .None, options: sql.List {}, at: 0 })
+    }
+    if numbered is .Some(x) { d.numbered.push(x) }
     if is_key && not_null.is_none() {
         not_null = .Some(true)
         d.not_nulls.push(NotNull { name: .None, column: name.clone() })
     }
     if !d.places.contains(name) { d.places.insert(name.clone(), d.columns.len()) }
     d.columns.push(Column { name, of: t.of, typmod: t.typmod, not_null: not_null == .Some(true), collation, default: .None })
-    d.defaults.push(default)
+    d.defaults.push(if generated.is_some() { generated } else { default })
+}
+
+/// What a column of type `serial` is really of.
+priv fn serial_type(ast: sql.Ast, t: sql.TypeName) -> Option<types.Type> fails { expr.Error } {
+    let .Named(names) = t.base else { return .None }
+    if names.len != 1 || t.mods.len > 0 || t.set_of { return .None }
+    let of: types.Type = match ast.name(names, 0).to_owned() {
+        "smallserial" | "serial2" => .Int2
+        "serial" | "serial4" => .Int4
+        "bigserial" | "serial8" => .Int8
+        _ => return .None
+    }
+    if t.dimensions > 0 { fail refused_at("0A000", "array of serial is not implemented", ast.position(t.at)) }
+    .Some(of)
+}
+
+/// Defines the sequences of identity and serial columns.
+priv fn Defining.make_sequences(mut d: Defining, mut facts: Facts) fails { expr.Error } {
+    let all = d.numbered.clone()
+    for n in all {
+        let c = d.columns[n.column].clone()
+        let o = read_sequence_options(d.ast, n.options, d.session.env, .Some(c.of))?
+        if o.owned_by is .Some((_, at)) { fail refused_at("42601", "conflicting or redundant options", at) }
+        let name = if o.name is .Some((names, at)) { d.own_name(names, at)? } else { d.pick_sequence_name(c.name, mut facts) }
+        let (sequence, start) = new_sequence(o, name, true)?
+        if d.made.contains(name) || facts.has_relation(name) { fail refused("42P07", "relation \"$name\" already exists") }
+        let _ = d.made.insert(name.clone())
+        if n.always is .Some(always) { d.columns[n.column].identity = .Some(Identity { sequence: 0, always }) } else {
+            let env = d.session.env
+            d.columns[n.column].default = .Some(Box.new(Written { text: "nextval(${sql.quoted_text(sql.quoted(name))}::regclass)", now: env.now, zone: env.zone.name.clone(), order: env.order, sequences: [0] }))
+        }
+        d.sequences.push(Made { column: n.column, always: n.always, sequence, start })
+    }
+}
+
+/// SEQUENCE NAME of an identity column.
+priv fn Defining.own_name(d: Defining, names: sql.Names, at: u32) -> str fails { expr.Error } {
+    if names.len > 1 && d.ast.name(names, names.len - 2) != d.schema { fail refused_at("55000", "sequence must be in same schema as table it is linked to", at) }
+    d.ast.name(names, names.len - 1).to_owned()
+}
+
+priv fn Defining.pick_sequence_name(d: Defining, column: str, mut facts: Facts) -> str {
+    let pass: u64 = 0
+    loop {
+        let name = made_name(d.table, column, if pass == 0 { "seq" } else { "seq$pass" })
+        if !d.made.contains(name) && !facts.has_relation(name) { return name }
+        pass += 1
+    }
 }
 
 priv fn Defining.collation(d: Defining, names: sql.Names, of: types.Type, at: u32) -> types.Collation fails { expr.Error } {
@@ -172,7 +261,7 @@ priv fn Defining.add_rule(mut d: Defining, r: sql.Constraint) {
         .NotNull { columns } => d.not_nulls.push(NotNull { name: given, column: d.ast.name(columns, 0).to_owned() })
         .Unique { columns, nulls_distinct, options } => d.keys.push(Key { name: given, primary: false, columns: d.names(columns), nulls_distinct, options, at })
         .PrimaryKey { columns, options } => d.keys.push(Key { name: given, primary: true, columns: d.names(columns), nulls_distinct: true, options, at })
-        .Null | .Default { .. } => ()
+        .Null | .Default { .. } | .Identity { .. } | .Generated { .. } => ()
     }
 }
 
@@ -231,15 +320,22 @@ priv fn Defining.check_columns(d: Defining) fails { expr.Error } {
 
 // ---- expressions ----
 
-priv fn Defining.written(d: Defining, r: sql.Constraint) -> Option<Written> {
+priv fn Defining.written(d: Defining, source: sql.Text) -> Written fails { expr.Error } {
     let env = d.session.env
-    .Some(Written { text: d.ast.text(r.source).trim(), now: env.now, zone: env.zone.name.clone(), order: env.order })
+    let w = Written { text: d.ast.text(source).trim(), now: env.now, zone: env.zone.name.clone(), order: env.order }
+    if env.sequences.is_empty() { return w }
+    for name in w.parse()?.sequence_names() { for (known, id) in env.sequences { if known == name { w.sequences.push(id) } } }
+    w
 }
 
 priv fn Defining.add_defaults(mut d: Defining) fails { expr.Error } {
     let scope = expr.Scope {}
     for i in 0..d.columns.len() {
         let .Some(r) = d.defaults[i] else { continue }
+        if r.rule is .Generated { value, source, .. } {
+            d.add_generated(i, value, source)?
+            continue
+        }
         let .Default { value } = r.rule else { continue }
         let b = expr.Binder.new(d.ast, scope, expr.Params.none(), d.session.env)
         let _ = b.assign(value, d.columns[i].named(), .Default)?
@@ -247,13 +343,31 @@ priv fn Defining.add_defaults(mut d: Defining) fails { expr.Error } {
         let _ = (move b).finish()?
         d.warnings.append_move(move warned)
         let is_null = d.ast.expr(value) is .Const { value: .Null, .. } && d.columns[i].typmod == types.NO_TYPMOD
-        if !is_null { d.columns[i].default = d.written(r) }
+        if !is_null { d.columns[i].default = .Some(Box.new(d.written(r.source)?)) }
     }
+}
+
+priv fn Defining.scope(d: Defining) -> expr.Scope { expr.Scope { tables: [expr.Table { schema: d.schema.clone(), name: d.table.clone(), columns: named_columns(d.columns) }] } }
+
+priv fn Defining.add_generated(mut d: Defining, i: u64, value: sql.Id<sql.Expr>, source: sql.Text) fails { expr.Error } {
+    let scope = d.scope()
+    let b = expr.Binder.new(d.ast, scope, expr.Params.none(), d.session.env)
+    let _ = b.assign(value, d.columns[i].named(), .Generated)?
+    let warned = b.warnings.clone()
+    let tree = (move b).finish()?
+    for p in tree.columns() {
+        if d.defaults[p.column.to_u64()] is .Some(r) && r.rule is .Generated { .. } {
+            fail detailed(refused("42P17", "cannot use generated column \"${d.columns[p.column].name}\" in column generation expression"), "A generated column cannot reference another generated column.")
+        }
+    }
+    if !tree.is_immutable() { fail refused("42P17", "generation expression is not immutable") }
+    d.warnings.append_move(move warned)
+    d.columns[i].generated = .Some(Box.new(d.written(source)?))
 }
 
 priv fn Defining.add_checks(mut d: Defining, mut rules: Vec<Rule>, mut facts: Facts) fails { expr.Error } {
     if d.checks.is_empty() { return }
-    let scope = expr.Scope { tables: [expr.Table { schema: d.schema.clone(), name: d.table.clone(), columns: named_columns(d.columns) }] }
+    let scope = d.scope()
     let checks = d.checks.clone()
     for r in checks {
         let .Check { condition } = r.rule else { continue }
@@ -261,7 +375,9 @@ priv fn Defining.add_checks(mut d: Defining, mut rules: Vec<Rule>, mut facts: Fa
         let _ = b.condition(condition, .Check)?
         let warned = b.warnings.clone()
         let columns: Vec<u32> = []
-        for p in (move b).finish()?.columns() { columns.push(p.column) }
+        let tree = (move b).finish()?
+        if tree.inquires() { fail unsupported("sequences in constraints", d.ast.position(r.at)) }
+        for p in tree.columns() { columns.push(p.column) }
         d.warnings.append_move(move warned)
         let name = if r.name is .Some(n) {
             let given = d.ast.text(n).to_owned()
@@ -269,7 +385,7 @@ priv fn Defining.add_checks(mut d: Defining, mut rules: Vec<Rule>, mut facts: Fa
             given
         } else { d.pick_rule_name(if columns.len() == 1 { d.columns[columns[0]].name.clone() } else { "" }, "check", mut facts) }
         let _ = d.names.insert(name.clone())
-        rules.push(Rule { name, kind: .Check, columns, condition: d.written(r) })
+        rules.push(Rule { name, kind: .Check, columns, condition: .Some(d.written(r.source)?) })
     }
 }
 
@@ -310,9 +426,6 @@ priv fn Defining.add_not_nulls(mut d: Defining, mut rules: Vec<Rule>, mut facts:
 // ---- keys ----
 
 priv fn Defining.add_keys(mut d: Defining, mut rules: Vec<Rule>, mut facts: Facts) fails { expr.Error } {
-    // The names of relations this statement makes.
-    let made = std.BTreeSet.new<str>()
-    let _ = made.insert(d.table.clone())
     let keys = d.keys.clone()
     for k in keys {
         if k.columns.len() > row.MAX_KEY_COLUMNS { fail refused("54011", "cannot use more than ${row.MAX_KEY_COLUMNS} columns in an index") }
@@ -327,13 +440,13 @@ priv fn Defining.add_keys(mut d: Defining, mut rules: Vec<Rule>, mut facts: Fact
         }
         let name = if k.name is .Some(given) { given.clone() } else {
             let on = if k.primary { "" } else { joined(k.columns) }
-            d.pick_index_name(on, if k.primary { "pkey" } else { "key" }, made, mut facts)
+            d.pick_index_name(on, if k.primary { "pkey" } else { "key" }, mut facts)
         }
         let options = read_options(d.ast, k.options, true)?
-        if made.contains(name) || facts.has_relation(name) { fail refused("42P07", "relation \"$name\" already exists") }
+        if d.made.contains(name) || facts.has_relation(name) { fail refused("42P07", "relation \"$name\" already exists") }
         if d.names.contains(name) { fail refused("42710", "constraint \"$name\" for relation \"${d.table}\" already exists") }
         let _ = d.names.insert(name.clone())
-        let _ = made.insert(name.clone())
+        let _ = d.made.insert(name.clone())
         rules.push(Rule { name, kind: if k.primary { .PrimaryKey } else { .Unique }, columns, nulls_distinct: k.nulls_distinct, options })
     }
 }
@@ -389,14 +502,13 @@ priv fn Defining.pick_rule_name(mut d: Defining, column: str, label: str, mut fa
     }
 }
 
-/// `made` has the names of the relations this statement makes.
-priv fn Defining.pick_index_name(mut d: Defining, on: str, label: str, made: std.BTreeSet<str>, mut facts: Facts) -> str {
+priv fn Defining.pick_index_name(mut d: Defining, on: str, label: str, mut facts: Facts) -> str {
     let plain = made_name(d.table, on, label)
     let pass = d.passes.get_cloned(plain) ?? 0
     loop {
         let name = if pass == 0 { plain.clone() } else { made_name(d.table, on, "$label$pass") }
         pass += 1
-        if !made.contains(name) && !d.names.contains(name) && !facts.has_relation(name) && !facts.has_rule(name) {
+        if !d.made.contains(name) && !d.names.contains(name) && !facts.has_relation(name) && !facts.has_rule(name) {
             d.passes.insert(plain, pass)
             return name
         }

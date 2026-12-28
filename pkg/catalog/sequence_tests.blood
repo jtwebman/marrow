@@ -1,0 +1,368 @@
+namespace catalog
+
+priv fn told_with(s: store.Store, mut c: Client, mut pw: store.PageWriter, counters: Counters, query: str) -> str needs { std.sys.Fs } fails { Unready } {
+    let ast = asked(query)?
+    let change = Change.new(ast, ast.statements[0].stmt, c.t)
+    loop {
+        match change.step(s, mut c.w, mut c.t, ast, someone(), counters, std.u64.MAX) {
+            .Done => {
+                let out = "ok"
+                for n in change.notices { out.push("; ${n.message}${if n.detail.is_empty() { "" } else { ": ${n.detail}" }}") }
+                return out
+            }
+            .Refused { error } => return "${error.code} ${error.message}${if error.detail.is_empty() { "" } else { ": ${error.detail}" }}"
+            .Stopped { stop: .Wait { .. } } => {
+                change.close(s)
+                s.stop_waiting(mut c.t)
+                return "waits"
+            }
+            .Stopped { stop } => clear(s, mut c.w, mut pw, stop)?
+        }
+    }
+}
+
+/// The next `many` numbers of a sequence, or what's wrong.
+priv fn numbers(s: store.Store, mut c: Client, mut pw: store.PageWriter, counters: Counters, name: str, many: u64) -> str needs { std.sys.Fs } fails { Unready } {
+    let out: Vec<str> = []
+    while out.len() < many {
+        let v = view_now(s, c)
+        let got = try next_once(s, mut c, v, name, counters)
+        s.let_go(v.at)
+        match got {
+            .Ok(x) => out.push(x.clone())
+            .Err(.Again) => ()
+            .Err(.Wait { .. }) => {
+                s.stop_waiting(mut c.t)
+                return "waits"
+            }
+            .Err(stop) => clear(s, mut c.w, mut pw, stop)?
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn next_once(s: store.Store, mut c: Client, v: store.View, name: str, counters: Counters) -> str fails { store.Stop } {
+    match number_once(s, mut c, v, name, counters)? { .Some((_, n)) => "$n", .None => "none" }
+}
+
+priv fn commit_now(s: store.Store, mut c: Client, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } { finish(s, mut c, mut pw)? }
+
+priv fn roll_back_now(s: store.Store, mut c: Client, mut pw: store.PageWriter) needs { std.sys.Fs } fails { Unready } {
+    while (try s.roll_back(mut c.w, mut c.t)) is .Err(stop) { clear(s, mut c.w, mut pw, stop)? }
+}
+
+test "options are checked, and what isn't said comes from the rest" {
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        let counters = Counters.new()
+        defer counters.free()
+        let c = client()
+        prepare(s, mut pw)?
+        for (options, want, first) in [
+            ("", "ok", "1 2 3")
+            ("increment 5 start 10", "ok", "10 15 20")
+            ("increment -1", "ok", "-1 -2 -3")
+            ("as smallint start 32766", "ok", "32766 32767 none")
+            ("as smallint increment by -1 start -32767", "ok", "-32767 -32768 none")
+            ("minvalue 5 maxvalue 6 cycle", "ok", "5 6 5")
+            ("minvalue 5 maxvalue 7 increment -2 cycle", "ok", "7 5 7")
+            ("start 9223372036854775806 increment 1", "ok", "9223372036854775806 9223372036854775807 none")
+            ("minvalue -9223372036854775808 increment 9223372036854775807", "ok", "-9223372036854775808 -1 9223372036854775806")
+            ("increment -9223372036854775808 maxvalue 9223372036854775807 minvalue -9223372036854775808", "ok", "9223372036854775807 -1 none")
+            ("increment 0", "22023 INCREMENT must not be zero", "")
+            ("as text", "22023 sequence type must be smallint, integer, or bigint", "")
+            ("as smallint maxvalue 40000", "22023 MAXVALUE (40000) is out of range for sequence data type smallint", "")
+            ("minvalue 5 maxvalue 5", "22023 MINVALUE (5) must be less than MAXVALUE (5)", "")
+            ("start 0", "22023 START value (0) cannot be less than MINVALUE (1)", "")
+            ("maxvalue 5 start 6", "22023 START value (6) cannot be greater than MAXVALUE (5)", "")
+            ("cache 0", "22023 CACHE (0) must be greater than zero", "")
+            ("cycle no cycle", "42601 conflicting or redundant options", "")
+            ("maxvalue 99999999999999999999", "22003 value \"99999999999999999999\" is out of range for type bigint", "")
+            ("sequence name x", "42601 invalid sequence option SEQUENCE NAME", "")
+            ("owned by x", "42601 invalid OWNED BY option", "")
+            ("owned by x.y", "42P01 relation \"x\" does not exist", "")
+        ] {
+            let got = told_with(s, mut c, mut pw, counters, "create sequence q $options")?
+            std.test.assert_eq("$options: $got", got, want)
+            if want == "ok" {
+                let given = numbers(s, mut c, mut pw, counters, "q", 3)?
+                std.test.assert_eq("$options gives $given", given, first)
+                assert told_with(s, mut c, mut pw, counters, "drop sequence q")? == "ok"
+            }
+            commit_now(s, mut c, mut pw)?
+        }
+    }
+}
+
+test "numbers don't come back with a rollback, and nobody waits for them" {
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        let counters = Counters.new()
+        defer counters.free()
+        let a = client()
+        prepare(s, mut pw)?
+        assert told_with(s, mut a, mut pw, counters, "create sequence q")? == "ok"
+        commit_now(s, mut a, mut pw)?
+        let b = client()
+        assert numbers(s, mut a, mut pw, counters, "q", 2)? == "1 2"
+        assert numbers(s, mut b, mut pw, counters, "q", 2)? == "3 4"
+        assert numbers(s, mut a, mut pw, counters, "q", 1)? == "5"
+        roll_back_now(s, mut a, mut pw)?
+        assert numbers(s, mut a, mut pw, counters, "q", 1)? == "6"
+        // Someone holds it.
+        assert told_with(s, mut a, mut pw, counters, "drop sequence q")? == "waits"
+        commit_now(s, mut b, mut pw)?
+        roll_back_now(s, mut a, mut pw)?
+        assert told_with(s, mut a, mut pw, counters, "alter sequence q increment 10")? == "ok"
+        assert numbers(s, mut b, mut pw, counters, "q", 1)? == "waits"
+        assert numbers(s, mut a, mut pw, counters, "q", 2)? == "16 26"
+        roll_back_now(s, mut a, mut pw)?
+        roll_back_now(s, mut b, mut pw)?
+        assert numbers(s, mut b, mut pw, counters, "q", 1)? == "7"
+        commit_now(s, mut b, mut pw)?
+        for (how, next) in [("restart", "1"), ("restart 40 increment 2", "40"), ("maxvalue 41", "none"), ("maxvalue 50", "42"), ("no maxvalue as integer", "44"), ("start 9", "46"), ("restart", "9"), ("owned by none", "11")] {
+            assert told_with(s, mut a, mut pw, counters, "alter sequence q $how")? == "ok"
+            commit_now(s, mut a, mut pw)?
+            let got = numbers(s, mut a, mut pw, counters, "q", 1)?
+            std.test.assert_eq("after $how: $got", got, next)
+        }
+        assert told_with(s, mut a, mut pw, counters, "alter sequence q maxvalue 10")? == "22023 RESTART value (11) cannot be greater than MAXVALUE (10)"
+        assert told_with(s, mut a, mut pw, counters, "alter sequence if exists nope restart")? == "ok; relation \"nope\" does not exist, skipping"
+        commit_now(s, mut a, mut pw)?
+        roll_back_now(s, mut b, mut pw)?
+    }
+}
+
+test "a database that's closed goes on exactly where it was" {
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        let ended = try fill_many(s, open, "")
+        s.close()
+        ended?
+        for wants in ["41", "42", "43"] {
+            let again: Option<store.PageWriter> = .None
+            let next = opened(mut again)?
+            let how = try fill_many(next, again, wants)
+            next.close()
+            how?
+        }
+    }
+}
+
+/// More sequences than are remembered at once.
+priv fn fill_many(s: store.Store, open: Option<store.PageWriter>, wants: str) needs { std.sys.Fs } fails { Unready } {
+    let .Some(pw) = open else { fail .Damaged { why: "no writer" } }
+    let counters = Counters.new()
+    defer counters.free()
+    let c = client()
+    prepare(s, mut pw)?
+    if wants.is_empty() {
+        for i in 0u64..100 { expect("a new one", told_with(s, mut c, mut pw, counters, "create sequence q$i")?, "ok")? }
+        for i in 0u64..100 { let _ = numbers(s, mut c, mut pw, counters, "q$i", 40)? }
+    } else { for i in 0u64..100 { expect("q$i", numbers(s, mut c, mut pw, counters, "q$i", 1)?, wants)? } }
+    commit_now(s, mut c, mut pw)?
+    while (try counters.settle(s, mut c.w)) is .Err(stop) { clear(s, mut c.w, mut pw, stop)? }
+    if (try s.flush()) is .Err(error) { fail .Store { error: error.clone() } }
+}
+
+test "what a sequence belongs to and what needs it" {
+    provide { std.sys.MemFs } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        let counters = Counters.new()
+        defer counters.free()
+        let c = client()
+        prepare(s, mut pw)?
+        let uses = "2BP01 cannot drop sequence q because other objects depend on it: default value for column b of table t depends on sequence q"
+        for (query, want) in [
+            ("create sequence q", "ok")
+            ("create table t (a serial, b int default nextval('q'), c int default nextval('Q') + nextval('public.q'), i int generated always as identity (start 5))", "ok")
+            ("create table u (a int default nextval('t_a_seq'))", "ok")
+            ("create table v (a int default nextval('nope'))", "42P01 relation \"nope\" does not exist")
+            ("create table v (a int default nextval('t'))", "42809 \"t\" is not a sequence")
+            ("create table v (a int check (nextval('q') > 0))", "0A000 not supported yet: sequences in constraints")
+            ("create table v (a text generated always as identity)", "22023 identity column type must be smallint, integer, or bigint")
+            ("create table v (a serial default 5)", "42601 multiple default values specified for column \"a\" of table \"v\"")
+            ("create table v (a serial generated by default as identity)", "42601 both default and identity specified for column \"a\" of table \"v\"")
+            ("create table v (a int generated always as (b + 1) stored, b int generated always as (3) stored)", "42P17 cannot use generated column \"b\" in column generation expression: A generated column cannot reference another generated column.")
+            ("create table v (a text generated always as (now()) stored)", "42P17 generation expression is not immutable")
+            ("create table v (a text generated always as (b) stored, b int)", "ok")
+            ("drop table v", "ok")
+            ("create sequence q", "42P07 relation \"q\" already exists")
+            ("create sequence if not exists q", "ok; relation \"q\" already exists, skipping")
+            ("create sequence t", "42P07 relation \"t\" already exists")
+            ("drop sequence q", "$uses\ndefault value for column c of table t depends on sequence q")
+            ("drop sequence t_i_seq", "2BP01 cannot drop sequence t_i_seq because column i of table t requires it")
+            ("alter sequence t_i_seq owned by none", "0A000 cannot change ownership of identity sequence: Sequence \"t_i_seq\" is linked to table \"t\".")
+            ("drop sequence t", "42809 \"t\" is not a sequence")
+            ("drop table q", "42809 \"q\" is not a table")
+            ("drop sequence nope", "42P01 sequence \"nope\" does not exist")
+            ("drop table t", "2BP01 cannot drop table t because other objects depend on it: default value for column a of table u depends on sequence t_a_seq")
+            ("drop table t cascade", "ok; drop cascades to default value for column a of table u")
+            ("create sequence t_a_seq", "ok")
+            ("drop sequence t_a_seq, q", "ok")
+            ("create table t (a int)", "ok")
+            ("create sequence q owned by t.b", "42703 column \"b\" of relation \"t\" does not exist")
+            ("create sequence q owned by t.a", "ok")
+            ("create schema x", "ok")
+            ("create sequence x.q", "ok")
+            ("alter sequence x.q owned by public.t.a", "55000 sequence must be in same schema as table it is linked to")
+            ("create table w (a int default nextval('x.q'))", "ok")
+            ("drop schema x", "2BP01 cannot drop schema x because other objects depend on it: sequence x.q depends on schema x\ndefault value for column a of table w depends on sequence x.q")
+            ("drop schema x cascade", "ok; drop cascades to 2 other objects: drop cascades to sequence x.q\ndrop cascades to default value for column a of table w")
+            ("drop table t", "ok")
+            ("create sequence q", "ok")
+            ("drop sequence q", "ok")
+            ("drop table u, w", "ok")
+        ] {
+            let got = told_with(s, mut c, mut pw, counters, query)?
+            std.test.assert_eq("$query: $got", got, want)
+            if got.starts_with("ok") { commit_now(s, mut c, mut pw)? } else { roll_back_now(s, mut c, mut pw)? }
+            let v = view_now(s, c)
+            let r = Reader.new()
+            let counts: Vec<u32> = []
+            let all = loop { match try sequences_once(s, mut c.w, v, mut r, mut counts) { .Ok(x) => break x, .Err(stop) => clear(s, mut c.w, mut pw, stop)? } }
+            s.let_go(v.at)
+            // Anything that's wrong is told with a blank.
+            std.test.assert_eq("after $query: $all", all.any { x => x.contains(" ") }, false)
+        }
+        for _ in 0u64..3 {
+            assert (try s.flush()).is_ok()
+            let cleaner = store.Cleaner.new()
+            while (try s.clean(mut c.w, mut cleaner)) is .Err(stop) { clear(s, mut c.w, mut pw, stop)? }
+            s.drop_history()
+        }
+        assert audit(s, mut pw, World { schemas: ["public"], tables: Map.new<str, Kept>(), sequences: [] }, .None)? == .None
+    }
+}
+
+test "names given as text" {
+    for (text, want) in [("a", "a"), (" A . \"B c\" ", "a|B c"), ("\"x\"\"y\"", "x\"y"), ("a.b.c", "a|b|c"), ("", "-"), ("a.", "-"), (".a", "-"), ("a b", "-"), ("\"a", "-"), ("\"\"", "-"), ("a\"b", "a\"b")] {
+        let got = if parts_of(text) is .Some(parts) { std.text.join(parts, "|") } else { "-" }
+        std.test.assert_eq("$text is $got", got, want)
+    }
+}
+
+test "any text is a name or isn't, and never stops the process" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let pieces: [str; 9] = ["\"", ".", " ", "a", "B", "é", "\t", "xx", "9"]
+    let names = 0u64
+    for _ in 0..500 {
+        let text = ""
+        for _ in 0..r.below(9) { text.push(pieces[r.below(9)]) }
+        if parts_of(text) is .Some(parts) {
+            names += 1
+            for p in parts { assert !p.is_empty() }
+        }
+    }
+    assert names > 0
+}
+
+// ---- crashes ----
+
+/// Numbers that might come at all, however the story goes.
+priv const HIGHEST: u64 = 3000
+
+/// What the ledger confirms here are the numbers that someone was given.
+priv layer Counted: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } { if (try count_run(script)).is_err() { fail faultdisk.Stopped { why: "the sequence gave up" } } }
+    fn reopen(script: u64) -> faultdisk.Found {
+        match try count_read() { .Ok(found) => found, .Err(.Damaged { why }) => .Broken { why: why.clone() }, .Err(_) => .Refused { why: "the database wouldn't open" } }
+    }
+}
+
+priv fn count_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Unready } {
+    let r = std.rand.seeded(script)
+    for n in 1..=HIGHEST { faultdisk.Ledger.started(n) }
+    let open: Option<store.PageWriter> = .None
+    let s = created(mut open)?
+    let made = try count_first(s, open)
+    s.close()
+    made?
+    for _ in 0u64..2 {
+        let again: Option<store.PageWriter> = .None
+        let next = opened(mut again)?
+        let how = try count_on(next, again, mut r)
+        next.close()
+        how?
+    }
+}
+
+priv fn count_first(s: store.Store, open: Option<store.PageWriter>) needs { std.sys.Fs } fails { Unready } {
+    let .Some(found) = open else { return }
+    let pw = found.clone()
+    let counters = Counters.new()
+    defer counters.free()
+    let c = client()
+    prepare(s, mut pw)?
+    expect("a new one", told_with(s, mut c, mut pw, counters, "create sequence q")?, "ok")?
+    commit_now(s, mut c, mut pw)?
+}
+
+priv fn count_on(s: store.Store, open: Option<store.PageWriter>, mut r: std.rand.Rng) needs { std.sys.Fs, faultdisk.Ledger } fails { Unready } {
+    let .Some(pw) = open else { return }
+    let counters = Counters.new()
+    defer counters.free()
+    prepare(s, mut pw)?
+    let hands: Vec<Client> = [client(), client()]
+    for _ in 0..8 {
+        let k = r.below(2)
+        match r.below(9) {
+            0 => roll_back_now(s, mut hands[k], mut pw)?
+            1 => commit_now(s, mut hands[k], mut pw)?
+            2 => save_all(s, mut pw)?
+            // Goes on from the same place with another count.
+            3 => if told_with(s, mut hands[k], mut pw, counters, "alter sequence q cache ${1 + r.below(9)}")? == "ok" { commit_now(s, mut hands[k], mut pw)? }
+            _ => {
+                for _ in 0..1 + r.below(40) {
+                    let got = numbers(s, mut hands[k], mut pw, counters, "q", 1)?
+                    if got == "waits" { break }
+                    let n = std.num.parse_u64(got) ?? 0
+                    if n == 0 { fail .Damaged { why: "$got isn't a number" } }
+                    faultdisk.Ledger.confirmed(n)
+                }
+            }
+        }
+    }
+    if r.below(2) == 0 { return }
+    while (try counters.settle(s, mut hands[0].w)) is .Err(stop) { clear(s, mut hands[0].w, mut pw, stop)? }
+    save_all(s, mut pw)?
+}
+
+/// Everything before the next number counts as given.
+priv fn count_read() -> faultdisk.Found needs { std.sys.Fs } fails { Unready } {
+    let .Ok(there) = try std.sys.Fs.exists(PATH) else { return .Refused { why: "can't look" } }
+    if !there { return .Shows { commits: [] } }
+    let open: Option<store.PageWriter> = .None
+    let s = opened(mut open)?
+    defer s.close()
+    let .Some(pw) = open else { return .Refused { why: "no writer" } }
+    let counters = Counters.new()
+    defer counters.free()
+    let c = client()
+    prepare(s, mut pw)?
+    let next = std.num.parse_u64(numbers(s, mut c, mut pw, counters, "q", 1)?) ?? 1
+    roll_back_now(s, mut c, mut pw)?
+    if next > HIGHEST { return .Broken { why: "$next is too far" } }
+    let shown: Vec<u64> = []
+    for n in 1..next { shown.push(n) }
+    .Shows { commits: shown }
+}
+
+test "no crash or disk fault anywhere brings a number a second time" {
+    provide { faultdisk.Disk, std.sys.SimFs, Counted } { faultdisk.sweep(faultdisk.Plan { script: 3, seeds: 1 }).expect_passed() }
+}
+
+test "no random crash or fault brings a number a second time" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, Counted } { faultdisk.random(seed, 4, 20).expect_passed() }
+}

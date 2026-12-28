@@ -53,7 +53,7 @@ Only programs on the same computer can connect, because there are no passwords y
 
 ## What works today
 
-- **Tables** with primary keys, unique and check rules and defaults.
+- **Tables** with primary keys, unique and check rules, defaults, numbers that count up (`serial`, identity, sequences) and generated columns.
 - **`SELECT`** with every kind of join, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY` and `LIMIT`, and subqueries in `FROM` (also `LATERAL`), `WHERE`, `IN`, `EXISTS`, `ANY` and anywhere else a value goes; `INSERT`, `UPDATE`, `DELETE` and `RETURNING`.
 - **Types:** numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, and arrays of all of them, with about 350 of Postgres's functions, and their operators.
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
@@ -61,7 +61,7 @@ Only programs on the same computer can connect, because there are no passwords y
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** `WITH`, subqueries in `UPDATE` and `DELETE`, numbers that count up by themselves (`serial`), foreign keys, ordinary indexes, regular expressions, `ALTER TABLE`, views, passwords, and the system tables that ORMs and `\d` read. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** `WITH`, subqueries in `UPDATE` and `DELETE`, foreign keys, ordinary indexes, regular expressions, `ALTER TABLE`, views, passwords, and the system tables that ORMs and `\d` read. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 

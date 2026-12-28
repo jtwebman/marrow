@@ -9,7 +9,13 @@ namespace run
 struct Ask { question: expr.Question, query: Query, given: Handed }
 
 /// The steps of a plan, and what their programs ask.
-struct Steps { all: Vec<Step>, asks: Vec<Ask> }
+struct Steps {
+    all: Vec<Step>
+    asks: Vec<Ask>
+    /// How many rows they hand on at once. It's one if they count on a sequence or the like, or a LIMIT further on would come
+    /// too late.
+    at_once: u64
+}
 
 /// What a query has for parameters: the first `count` that the one around it has, which are the statement's own, and
 /// then those at `more`.
@@ -34,6 +40,7 @@ fn Query.questions(q: Query) -> Vec<expr.Question> {
     if q.totals is .Some(t) { add_questions(t.inputs(), mut out) }
     questions_of(q.having, mut out)
     for p in q.values { add_questions(p.inputs(), mut out) }
+    for (_, p) in q.late { add_questions(p.inputs(), mut out) }
     for k in q.sort { if k.by is .Value { program } { add_questions(program.inputs(), mut out) } }
     questions_of(q.limit, mut out)
     questions_of(q.offset, mut out)
@@ -81,7 +88,27 @@ fn compile_asks(all: [expr.Question], mut t: expr.Tree, set: Setting) -> Vec<Ask
 fn Steps.of(move all: Vec<Step>, mut t: expr.Tree, set: Setting) -> Steps fails { expr.Error } {
     let questions: Vec<expr.Question> = []
     for x in all { x.questions(mut questions) }
-    Steps { asks: compile_asks(questions, mut t, set)?, all }
+    let asks = compile_asks(questions, mut t, set)?
+    let inquires = false
+    for a in asks { inquires = inquires || a.query.inquires() }
+    for x in all { inquires = inquires || x.inquires() }
+    Steps { asks, all, at_once: if inquires { 1 } else { ENOUGH_ROWS } }
+}
+
+priv fn does_inquire(p: Option<expr.Program>) -> bool { p is .Some(q) && q.inquires() }
+
+/// Whether its next row may ask for something. What a group adds up was all read before its first.
+priv fn Step.inquires(x: Step) -> bool {
+    match x {
+        .Nothing | .Merge { .. } => false
+        .One { filter } => does_inquire(filter)
+        .Table { pick } => does_inquire(pick.filter)
+        .Join { join } => does_inquire(join.filter) || does_inquire(join.after) || join.reach is .Some(r) && does_inquire(r.filter)
+        .Sift { sift } => sift.filter.inquires()
+        .Beside { beside } => does_inquire(beside.filter) || does_inquire(beside.after)
+        .Group { group } => does_inquire(group.having)
+        .Derived { derived } => does_inquire(derived.filter) || derived.query.view_of()[0].inquires()
+    }
 }
 
 /// Changing rows can't ask yet: a query in there must not see what the statement has changed.
@@ -123,12 +150,14 @@ struct Asking {
     ended: bool
     items: Vec<types.Items>
     answer: types.Value
+    /// The answer isn't good any more, whatever it's given.
+    is_stale: bool
 }
 
 priv fn Asking.new(question: expr.Question) -> Asking {
     // Two rows are too many for a value, and one is enough to know that there are some.
     let rows = if question.gives is .List { ENOUGH_ROWS } else { 1 }
-    Asking { question, stage: .New, args: [], x: [], reader: Reader.new(), inner: Purse.new(0), purse: Purse.new(0), batch: Batch.of(rows, batch_size(0)), spare: Batch.of(1, 1), ended: false, items: [], answer: .Null }
+    Asking { question, stage: .New, args: [], x: [], reader: Reader.new(), inner: Purse.new(0), purse: Purse.new(0), batch: Batch.of(rows, batch_size(0)), spare: Batch.of(1, 1), ended: false, items: [], answer: .Null, is_stale: false }
 }
 
 /// Whether two values are the very same. 1.0 equals 1.00, but doesn't look like it.
@@ -157,10 +186,12 @@ priv fn Asking.turn_to(mut a: Asking, s: store.Store, args: [types.Value]) fails
     a.reader.close(s, mut a.inner)
     a.reader = Reader.new()
     a.inner.rest(s)
+    for i in 0..a.inner.asks.len() { if a.inner.asks[i].question.lasts is .Run { a.inner.asks[i].is_stale = true } }
     a.batch.clear(s)
     a.spare.clear(s)
     a.items.clear()
     a.answer = .Null
+    a.is_stale = false
     a.ended = false
     a.purse.end_row()
     a.args.clear()
@@ -255,9 +286,10 @@ fn Purse.ask(mut p: Purse, s: store.Store, q: expr.Question, args: [types.Value]
     if at == p.asks.len() {
         p.asks.push(Asking.new(q))
         p.asks[at].turn_to(s, args)?
-    } else if !p.asks[at].is_for(args) {
+    } else if p.asks[at].is_stale || !p.asks[at].is_for(args) {
         p.asks[at].turn_to(s, args)?
     } else if p.asks[at].stage is .Known {
+        p.asks[at].is_stale = q.lasts is .Row
         p.charge(s, expr.heft(p.asks[at].answer))?
         return .Some(p.asks[at].answer.clone())
     }
