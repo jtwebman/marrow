@@ -1,4 +1,5 @@
-"""Scripts about DECLARE, FETCH, MOVE and CLOSE, for scripts/sql_diff.py."""
+"""Scripts about DECLARE, FETCH, MOVE and CLOSE, for scripts/sql_diff.py. Rows of BINARY cursors are compared by
+pipeline_diff.py, because text is all that this one reads."""
 
 import group_scripts
 import join_scripts
@@ -36,7 +37,7 @@ CHOSEN = [
     T + ["begin", "declare c scroll cursor with hold for " + Q, "fetch 5 c", "commit", "fetch prior c", "fetch backward all c", "fetch all c", "@2 select count(*) from pg_cursors", "@2 fetch c", "discard all", "fetch c"],
     T + ["create table u (a int unique deferrable initially deferred)", "begin", "declare c cursor with hold for " + Q, "insert into u values (1), (1)", "commit", "fetch c", "begin", "declare c cursor with hold for select count(*) from t", "commit and chain", "fetch c", "commit", "fetch c"],
     # it sees the session as it was
-    T + ["begin", "declare c cursor for select a, '2020-01-01 00:00+00'::timestamptz from t order by a", "fetch c", "set timezone = 'Asia/Tokyo'", "fetch c", "commit", "reset timezone", "begin", "declare c binary cursor for select a, b, c, null, '2020-01-01'::date from t order by a", "fetch 2 c", "commit"],
+    T + ["begin", "declare c cursor for select a, '2020-01-01 00:00+00'::timestamptz from t order by a", "fetch c", "set timezone = 'Asia/Tokyo'", "fetch c", "commit", "reset timezone"],
     ["create type mood as enum ('sad', 'ok')", "create table m (a mood)", "insert into m values ('ok'), ('sad')", "begin", "declare c cursor for select a from m order by a", "fetch c", "select 1", "fetch c", "close c", "commit"],
     # functions, sequences and other queries
     ["create sequence q", "begin", "declare c no scroll cursor for select nextval('q') from generate_series(1, 5)", "fetch 2 c", "select currval('q')", "fetch c", "select currval('q')", "move 1 c", "select currval('q')", "commit", "select nextval('q')"],
@@ -83,7 +84,7 @@ def script(r):
         if kind < 0.2:
             scroll = r.choice(["scroll", "scroll", "no scroll"])
             scrolls[name] = scroll == "scroll"
-            out.append("declare %s %s%s cursor%s for %s" % (name, r.choice(["", "", "", "binary "]), scroll, r.choice(["", "", " with hold", " without hold"]), r.choice(QUERIES)))
+            out.append("declare %s %s cursor%s for %s" % (name, scroll, r.choice(["", "", " with hold", " without hold"]), r.choice(QUERIES)))
         elif kind < 0.72:
             out.append("%s %s %s" % (r.choice(["fetch", "fetch", "fetch", "move"]), move(r, scrolls.get(name) or r.random() < 0.05), name))
         elif kind < 0.77:

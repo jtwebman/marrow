@@ -208,6 +208,51 @@ with psycopg.connect(where) as conn:
     failing(conn.execute, "delete from people")
     conn.rollback()
 
+with psycopg.connect(where) as conn:
+    step("named cursors")
+    for binary in (False, True):
+        with conn.cursor("some", binary=binary) as cur:
+            cur.itersize = 7
+            cur.execute("select id, name, score from people where id < %s order by id", [30])
+            print([(c.name, c.type_code) for c in cur.description], cur.rowcount)
+            print(cur.fetchone(), cur.fetchmany(3), cur.rownumber)
+            conn.execute("update people set name = name || '!' where id < 10")
+            print([r[0] for r in cur], cur.fetchone())
+    with conn.cursor("back", scrollable=True, row_factory=dict_row) as cur:
+        cur.execute("select id, name from people order by id")
+        print(cur.fetchmany(2))
+        cur.scroll(10)
+        print(cur.fetchone())
+        cur.scroll(-5)
+        print(cur.fetchone())
+        cur.scroll(0, mode="absolute")
+        print(cur.fetchmany(2), len(cur.fetchall()))
+    with conn.cursor("onward", scrollable=False) as cur:
+        cur.execute("select id from people order by id")
+        failing(cur.scroll, -1)
+    conn.rollback()
+    held = conn.cursor("held", withhold=True)
+    held.execute("select id from people order by id")
+    print(held.fetchmany(3))
+    conn.commit()
+    conn.execute("delete from people where id > 100")
+    print(held.fetchmany(3), len(held.fetchall()))
+    print(conn.execute("select name, is_holdable, is_scrollable from pg_cursors order by name").fetchall())
+    held.close()
+    print(conn.execute("select count(*) from pg_cursors").fetchone())
+    conn.rollback()
+    failing(conn.cursor("wrong").execute, "select nope from people")
+    conn.rollback()
+    gone = conn.cursor("gone")
+    gone.execute("select id from people")
+    conn.commit()
+    failing(gone.fetchone)
+    conn.rollback()
+    with conn.transaction():
+        with conn.cursor("odd name; \"quoted\"") as cur:
+            cur.execute("select 1")
+            print(cur.fetchall())
+
 with psycopg.connect(where, autocommit=True) as conn:
     step("COPY")
     conn.execute("drop table if exists loads")
