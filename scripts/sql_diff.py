@@ -625,6 +625,8 @@ def allowed(statement, a, b):
         return b.split("\t")[2]
     if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
         return "a mistake without its place"
+    if a.startswith("err\tXX000\tcould not open relation with OID") and b.startswith("err\t42P01"):
+        return "stock looks before it waits for a DROP"
     if a == "waits" and statement.startswith("select"):
         return "queries don't wait for TRUNCATE"
     if b.startswith("err\t428C9") and a.startswith("err\t42P01"):
