@@ -6,6 +6,14 @@
 
 Finding one field must not need the rest of the document: a long value is spread over many pages, and only the pages that are needed should be read. Most documents are under 200 bytes, so the layout must also be small.
 
+## In SQL
+
+`json`, `jsonb` and arrays of them work in columns, parameters, casts and `COPY`, with the operators `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-` and `#-`, places in brackets such as `doc['tags'][0]`, and the functions that build, change and measure documents. `jsonb` can be compared, sorted and a primary key; `json` can't, as in Postgres.
+
+A key for sorting holds the whole document in the order of Postgres: an empty array first, then `null`, text, numbers, `false`, `true`, arrays and objects by their size, then what's in them. Numbers that are equal but look different, such as 1 and 1.0, have the same key, and how they look is kept behind it.
+
+Not there yet: `json_agg` and its kin, functions that give rows (`jsonb_each`, `jsonb_array_elements`), `UPDATE .. SET doc['a'] = ..`, `jsonpath`, the syntax of the SQL standard (`JSON_VALUE`, `IS JSON`, `JSON_OBJECT('a': 1)`), an index for `@>`, and reading only a part of a long value.
+
 ## The layout
 
 Every value starts with one byte. **A value inside a document is a whole document by itself**, so `->` gives a range of the bytes and copies nothing.
@@ -81,4 +89,4 @@ Readers check every place before they use it, and a value inside another is alwa
 - The errors for too much nesting and too long a text have other details, as those talk about Postgres's stack and buffers.
 - Strings compare by bytes, as in stock with the `C` collation.
 - `json` keeps stock's oddities: with equal keys the last one counts, but a path can still go through an earlier one, and a place counted from an array's end is worked out once, from the first array at that level that is long enough. `'{"x":[1,2,3],"a":[4,5]}'::json #> '{a,-1}'` is null there and here. `jsonb` has none of that.
-- `jsonpath` isn't there yet.
+- In `count(x)`, stock doesn't work out an `x` it can prove is never null, and so misses a mistake in it. We report it.

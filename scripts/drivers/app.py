@@ -9,6 +9,7 @@ import uuid
 from decimal import Decimal
 
 import psycopg
+from psycopg.types.json import Json, Jsonb
 from psycopg import sql
 from psycopg.rows import class_row, dict_row, namedtuple_row
 
@@ -62,6 +63,9 @@ VALUES = {
     "date[]": [[dt.date(2026, 12, 27), None]],
     "interval[]": [[dt.timedelta(days=1), dt.timedelta(hours=-1)]],
     "bytea[]": [[b"a\x00", None, b""]],
+    "json": [Json({"a": [1, 2.5, None, True], "caf\u00e9": {"b": "\U0001f600"}}), Json([]), Json("x")],
+    "jsonb": [Jsonb({"bb": 1, "a": [1, 2.5, None], "c": {}}), Jsonb(None), Jsonb([{"x": "y" * 70000}])],
+    "jsonb[]": [[Jsonb({"a": 1}), None]],
 }
 
 with psycopg.connect(where, autocommit=True) as conn:

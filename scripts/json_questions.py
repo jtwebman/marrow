@@ -130,5 +130,6 @@ def questions(r, count):
         elif k < 0.93:
             out.append(("all", "select id, jsonb_build_object('v', %s) -> 'v' from t where to_jsonb(%s) %s %s" % (r.choice(VALUES), r.choice(["i4", "txt", "num", "b"]), r.choice(["<>", "<=", ">="]), quoted(r.choice(SCALARS)))))
         else:
-            out.append(("all", "select count(%s), %s from t" % (j.value(), r.choice(["min(i4)", "max(id)", "count(*)", "max(to_jsonb(i4))"]))))
+            # Stock doesn't work out what it counts if it can prove that it's never null, and then misses its mistakes.
+            out.append(("all", "select count(case when id > 0 then %s end), %s from t" % (j.value(), r.choice(["min(i4)", "max(id)", "count(*)", "max(to_jsonb(i4))"]))))
     return out
