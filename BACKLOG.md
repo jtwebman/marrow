@@ -10,7 +10,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
-**Before anything else, the user's order (2026-12-27):** no workarounds for Blood, so S0-G, S0-C, then S0-B.
+**Before anything else, the user's order (2026-12-27):** no workarounds for Blood, so S0-G, S0-C (both done), then S0-B.
 
 **Then, the user's call (2026-12-27):** S6-2 `GROUP BY`, and the system tables that tools read to find out which tables exist (S4-3c, then S6-14, with the subqueries of S6-3 that their questions use). S4-2d collects what each tool asks. Then S6-20b, `marrow schema`, which is small and helps everyone who builds with an AI.
 
@@ -377,7 +377,7 @@ None right now.
 - done when: `types-diff.sh`, `expr-diff.sh` and `sql-diff.sh` find no difference with them among the types.
 
 ### S0-C Build with our own fixes to Blood
-- status: doing
+- status: done
 - deps: none
 - note: the user would rather fix Blood than work around it (2026-12-27).
 - do: a branch of the user's fork that is the release we're pinned to plus our fixes, one commit each, and a script that builds and installs it beside the release on Windows, in the Docker image and on the Mac. Moving to a new release puts the fixes on top of it and drops the ones it has.
