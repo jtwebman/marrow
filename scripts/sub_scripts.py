@@ -1,4 +1,6 @@
-"""Chosen scripts about queries inside queries for sql_diff.py. Random ones come from join_scripts.py."""
+"""Scripts about queries inside queries and UNION for sql_diff.py. The other random ones come from join_scripts.py."""
+
+from join_scripts import Made, set_query
 
 ROWS = [
     "create table t (id int primary key, a int, b text, c numeric)", "create table u (x int, y int, z text collate \"C\", primary key (x, y))",
@@ -34,4 +36,27 @@ CHOSEN = [
         # UPDATE and DELETE
         "update t set b = q.z from (select x, min(z) as z from u group by x) q where q.x = t.id returning t.id, t.b, q.z", "update t set a = n from (values (1, 100), (2, 200)) v (i, n) where i = id returning id, a, v.n", "delete from t using (select x from u where x > 2) q where q.x = t.id returning t.*", "update t set a = q.id from (select t.id) q", "select * from t order by id",
     ],
+    ROWS + [
+        # UNION, INTERSECT and EXCEPT: names, types and how they group
+        "select 1 union select 2 order by 1", "select 1 as a union select 2 as b order by a", "select 1 as a union select 2 as b order by b", "select 1 union all select 1", "select 1 union select 1", "select 1 union distinct select 1", "select null union select null", "select null union all select 1", "select 1 union all select null order by 1", "select 'a' union select 1", "select '1' union select 1", "select null union select 'x' order by 1", "select 1 union select 2.5 order by 1", "select 1 union select 'x'", "select a from t union select b from t", "select 1, 2 union select 1", "select from t union select from t", "select 1::int union select 2::bigint order by 1", "select 'x'::char(3) union all select 'y'::char(3)", "select 'x'::char(3) union all select 'yy'::char(5)", "select 'x'::varchar(3) union all select 'y'::text",
+        "select 1 union all select 2 intersect select 2 order by 1", "(select 1 union all select 2) intersect select 2", "select 1 union all select 2 except select 1", "select 1 except select 1 union all select 3", "select 1 except (select 1 union all select 3)", "select 1 union all select 2 union select 1 order by 1", "select 1 union (select 1 union all select 1)", "select 1 union all (select 1 union select 1) order by 1", "select null union select null union select 1 order by 1", "select null union all (select null union all select 1) order by 1", "select 1 union select 2 union select 3 union select 1 union select 5 order by 1 desc",
+        "select a from t intersect all select y from u order by 1", "select a from t except all select y from u order by 1", "select a from t except select y from u order by 1", "select y from u intersect select a from t", "select a from t intersect select null", "select 1 where false except select 1", "select a, b from t union select x, z from u order by 1, 2", "select a, b from t except select x, z from u",
+        # order and limits
+        "select id from t union all select x from u order by id desc limit 3", "select id from t union all select x from u order by id + 1", "select id from t union all select x from u order by 2", "select id from t union all select x from u order by nope", "select id from t union all select x from u order by t.id", "select id from t order by id union select 1", "(select id from t order by id desc limit 1) union all (select x from u order by x limit 1) order by 1", "(select id from t order by id limit 2) order by id desc", "select id from t union all select x from u limit 0", "select id from t union select x from u order by 1 offset 2", "select id from t union select x from u order by count(*)", "select id from t union all select 7 limit 1 offset 4", "select id from t union select x from u for update",
+        # text, and equal values that look different
+        "select b from t union select z from u order by 1", "select b from t union all select z from u", "select b from t union all select z from u order by 1", "select z from u union select z from u order by 1", "select z from u union select 'b' order by 1", "select b from t union select z collate \"und-x-icu\" from u order by 1", "select b collate \"C\" from t union select z from u order by 1", "select count(*) from (select 1.0 union select 1.00) q", "select count(*) from (select 1.0 intersect all select 1.00) q", "select count(*) from (select 0.0::float8 union select '-0.0') q", "select 'nan'::float8 union select 'nan'", "select '{\"a\": 1}'::jsonb union select '{\"a\":1}'", "select '{\"a\": 1}'::json union select '{\"a\":1}'", "select '{\"a\": 1}'::json union all select '{\"a\":1}'", "select '1'::xid union select '2'", "select '1'::xid union all select '2'", "select array[1, 2] union select array[1, 2] union select '{}' order by 1", "select array[1] union select 1",
+        # inside others
+        "select * from (select id from t union select x from u) q order by id", "select n from (select id, b from t union select x, z from u) q (n) order by n", "select n from (select id, b from t union all select x, z from u) q (n) order by n", "select count(*) from (select id, b from t union select x, z from u) q", "select id from (select id, 1 / 0 as bad from t union all select 1, 2) q order by id", "select id from (select id, 1 / 0 as bad from t union select 1, 2) q order by id", "select id from (select id from t union all select x from u) q where id = 3", "select q.id, t.b from (select id from t union select x from u) q left join t on t.id = q.id order by 1", "select id, count(*) from (select id from t union all select x from u) q group by id order by id", "select 1 as bad union all select 1 / 0 limit 1", "select max(n) from (select 1 as n union select 5 union all values (3), (9)) q",
+        "insert into u select 100, 1, 'p' union all select 101, 1, null returning *", "insert into u select 110, 1, 'p' union select 111, 2, 'q'", "insert into u (x, y) select 120, 1 union all values (121, null)", "select * from u order by x, y", "values (1), (2) union select 2 order by 1", "values (1), (2) union all table t", "table u union table u order by 1, 2",
+    ],
 ]
+
+
+def script(r):
+    """Tables, and UNIONs of what's in them."""
+    tables = [Made(r, n) for n in "tuv"[: r.randint(1, 3)]]
+    out = [t.create for t in tables]
+    for t in tables:
+        for _ in range(r.choice([1, 2])):
+            out += t.rows(r)
+    return out + [set_query(r, tables, 0)[0] for _ in range(r.randint(8, 14))]

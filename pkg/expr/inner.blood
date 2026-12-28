@@ -24,6 +24,7 @@ priv struct Outer {
     of: Option<types.Type>
     typmod: i32
     collation: Option<types.Collation>
+    undecided: bool
 }
 
 /// Starts on a query inside this one.
@@ -40,19 +41,20 @@ priv fn Binder.leave(mut b: Binder) -> Tree fails { Error } {
 }
 
 /// Checks a query inside this one, and answers with its place in `inner`. It can use the names of this one only if it `sees` them.
-fn Binder.inner_query(mut b: Binder, id: sql.Id<sql.Select>, sees: bool) -> u64 fails { Error } {
+fn Binder.inner_query(mut b: Binder, id: sql.Id<sql.Select>, sees: bool, settled: bool) -> u64 fails { Error } {
     let was_closed = b.now.is_closed
     b.now.is_closed = !sees
     b.enter()
-    let q = b.query(id, true)?
-    let tree = b.leave()?
+    let q = b.query(id, settled)?
+    let at = b.leave_with(move q)?
     b.now.is_closed = was_closed
-    let columns: Vec<Column> = []
-    for i in 0..q.targets.values.len() {
-        let x = q.targets.values[i]
-        columns.push(Column { name: q.targets.names[i].clone(), of: x.of ?? .Text, typmod: x.typmod, collation: tree.collation_of(x)? })
-    }
-    if q.lists is .Some(lists) { for i in 0..columns.len() { columns[i].collation = tree.common_collation(column_of_lists(lists, i))? } }
+    at
+}
+
+/// Goes back to the query around it, which gets this one as part of it.
+priv fn Binder.leave_with(mut b: Binder, move q: Checked) -> u64 fails { Error } {
+    let tree = b.leave()?
+    let columns = tree.columns_of(q)?
     b.now.inner.push(Inner { query: q, tree, columns })
     b.now.inner.len() - 1
 }
@@ -67,16 +69,21 @@ priv fn column_of_lists(lists: [Vec<Bound>], at: u64) -> Vec<Bound> {
 pub fn Binder.query(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -> Checked fails { Error } {
     let s = b.ast.select(id)
     b.refuse_parts(s)?
-    match s.body {
-        .Query { sources, .. } => {
-            let f = Froms.new()
-            b.read_from(mut f, sources)?
-            let c = b.check_rest(id, settled)?
-            c.froms = .Some(f)
-            c
-        }
-        .Values { rows } => if s.order_by.len == 0 && s.limit.is_none() && s.offset.is_none() { b.check_lists(rows)? } else { b.check_sorted_lists(id, rows)? }
-        .SetOp { .. } => fail b.cannot("this query", sql.NOWHERE)
+    if s.body is .Query { sources, .. } {
+        let f = Froms.new()
+        b.read_from(mut f, sources)?
+        let c = b.check_rest(id, settled)?
+        c.froms = .Some(f)
+        return c
+    }
+    if s.order_by.len == 0 && s.limit.is_none() && s.offset.is_none() { b.check_body(s.body)? } else { b.check_sorted(s)? }
+}
+
+priv fn Binder.check_body(mut b: Binder, body: sql.Body) -> Checked fails { Error } {
+    match body {
+        .Values { rows } => b.check_lists(rows)?
+        .SetOp { op, all, left, right } => b.check_set(op, all, left, right)?
+        .Query { .. } => fail b.cannot("this query", sql.NOWHERE)
     }
 }
 
@@ -106,37 +113,41 @@ pub fn Binder.check_lists(mut b: Binder, rows: sql.List<sql.Row>) -> Checked fai
     c
 }
 
-/// `VALUES .. ORDER BY ..` is a query on the rows.
-priv fn Binder.check_sorted_lists(mut b: Binder, id: sql.Id<sql.Select>, rows: sql.List<sql.Row>) -> Checked fails { Error } {
+/// VALUES or UNION with an ORDER BY or LIMIT is a query on its rows.
+priv fn Binder.check_sorted(mut b: Binder, s: sql.Select) -> Checked fails { Error } {
+    let is_set = s.body is .SetOp { .. }
+    if is_set { for i in 0..s.order_by.len { b.check_set_sort(b.ast.sort(b.ast.item(s.order_by, i)).expr)? } }
     b.enter()
-    let q = b.check_lists(rows)?
-    let tree = b.leave()?
-    let columns: Vec<Column> = []
+    let q = b.check_body(s.body)?
+    let at = b.leave_with(move q)?
+    let columns = b.now.inner[at].columns.clone()
     let c = Checked.new(Targets.new())
-    for j in 0..q.targets.values.len() {
-        let x = q.targets.values[j]
-        let collation: Option<types.Collation> = if q.lists is .Some(lists) { tree.common_collation(column_of_lists(lists, j))? } else { .None }
-        columns.push(Column { name: values_name(j), of: x.of ?? .Text, typmod: x.typmod, collation })
-    }
-    b.now.inner.push(Inner { query: q, tree, columns: columns.clone() })
-    let item = b.add_table(Table { schema: "", name: "*VALUES*", columns, origin: .Query { at: (b.now.inner.len() - 1).to_u32() } })
+    for x in columns { c.targets.names.push(x.name.clone()) }
+    let item = b.add_table(Table { schema: "", name: "*VALUES*", columns, nameless: is_set, origin: .Query { at: at.to_u32() } })
     let f = Froms.new()
     let part = f.add(.Table { at: item.tables[0] }, item.tables)
     f.tops.push(part)
-    b.see(item)?
-    let width = b.now.scope.tables[item.tables[0]].columns.len()
-    for j in 0..width {
-        c.targets.names.push(values_name(j))
+    if !is_set { b.see(item)? }
+    for j in 0..c.targets.names.len() {
         c.targets.values.push(b.column(Place { table: item.tables[0], column: j.to_u32() }, sql.NOWHERE))
         c.targets.origins.push((0, 0))
     }
-    let s = b.ast.select(id)
     c.sort = b.check_sort(s.order_by, c.targets.names, mut c.targets.values)?
     for k in c.sort { if k.value.has_aggregates { fail unsupported("aggregates over VALUES", 0) } }
     b.check_limits(s, mut c)?
     c.froms = .Some(f)
     c
 }
+
+/// What sorts a UNION must be one of its columns.
+priv fn Binder.check_set_sort(b: Binder, id: sql.Id<sql.Expr>) fails { Error } {
+    if b.ast.expr(id) is .Const { .. } | .Column { names: _, star: false } { return }
+    let e = b.error("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", b.ast.start(id))
+    fail hinted(detailed(move e, "Only result column names can be used, not expressions or functions."), "Add the expression/function to every SELECT, or move the UNION into a FROM clause.")
+}
+
+/// Whether it reads anything of the queries around it.
+pub fn Tree.is_given_any(t: Tree) -> bool { !t.outers.is_empty() }
 
 // ---- names from further out ----
 
@@ -167,7 +178,7 @@ priv fn Binder.named_here(mut b: Binder, names: sql.Names, at: u32) -> Option<u3
 
 priv fn Level.value_of(l: Level, id: u32) -> Outer {
     let n = l.all.nodes[id]
-    Outer { arg: id, of: n.of, typmod: n.typmod, collation: l.plain_collation(id) }
+    Outer { arg: id, of: n.of, typmod: n.typmod, collation: l.plain_collation(id), undecided: l.is_undecided(n.kind) }
 }
 
 /// The node for a value of the query around it.
@@ -186,6 +197,16 @@ fn Level.given_collation(l: Level, k: Kind) -> Option<types.Collation> {
         .Outer { index } => l.outers[index].collation.clone()
         .Query { at, gives: .Value | .List, .. } => l.inner[at].columns[0].collation.clone()
         _ => .None
+    }
+}
+
+/// Whether it's a value that several collations claim where it's from.
+fn Level.is_undecided(l: Level, k: Kind) -> bool {
+    match k {
+        .Column { place, .. } => column_at(l.scope, place).undecided
+        .Outer { index } => l.outers[index].undecided
+        .Query { at, gives: .Value | .List, .. } => l.inner[at].columns[0].undecided
+        _ => false
     }
 }
 
@@ -215,19 +236,19 @@ priv fn Binder.only_column(b: Binder, at: u64, message: str, position: u32) -> C
 }
 
 fn Binder.exists(mut b: Binder, select: sql.Id<sql.Select>, at: u32) -> u32 fails { Error } {
-    let q = b.inner_query(select, true)?
+    let q = b.inner_query(select, true, true)?
     b.put_query(q, .Exists, .Bool, types.NO_TYPMOD, at)
 }
 
 fn Binder.scalar(mut b: Binder, select: sql.Id<sql.Select>, at: u32) -> u32 fails { Error } {
-    let q = b.inner_query(select, true)?
+    let q = b.inner_query(select, true, true)?
     let c = b.only_column(q, "subquery must return only one column", at)?
     b.put_query(q, .Value, c.of, c.typmod, at)
 }
 
 /// `ARRAY(SELECT ..)`
 fn Binder.array_of(mut b: Binder, select: sql.Id<sql.Select>, at: u32) -> u32 fails { Error } {
-    let q = b.inner_query(select, true)?
+    let q = b.inner_query(select, true, true)?
     let c = b.only_column(q, "subquery must return only one column", at)?
     if c.of is .Array(_) { fail b.cannot("ARRAY of a query that gives arrays", at) }
     let .Some(of) = c.of.array() else { fail b.error("42704", "could not find array type for data type ${c.of.name()}", at) }
@@ -237,7 +258,7 @@ fn Binder.array_of(mut b: Binder, select: sql.Id<sql.Select>, at: u32) -> u32 fa
 /// `a IN (SELECT ..)` and `a < ALL (SELECT ..)`. The answer for all rows is that of an operator with an array of them.
 fn Binder.compare_query(mut b: Binder, arg: sql.Id<sql.Expr>, op: Option<sql.Names>, every: bool, select: sql.Id<sql.Select>, at: u32) -> u32 fails { Error } {
     if b.ast.expr(arg) is .Row { .. } { fail b.cannot("row values", at) }
-    let q = b.inner_query(select, true)?
+    let q = b.inner_query(select, true, true)?
     let left = b.expr(arg)?
     if b.now.inner[q].columns.is_empty() { fail b.error("42601", "subquery has too few columns", at) }
     let c = b.only_column(q, "subquery has too many columns", at)?
@@ -263,8 +284,33 @@ fn Tree.settle(mut t: Tree, params: [types.Type]) {
     for i in 0..t.inner.len() { t.inner[i].tree.settle(params) }
 }
 
+/// The outputs of a query, as the columns of a table.
+pub fn Tree.columns_of(t: Tree, q: Checked) -> Vec<Column> fails { Error } {
+    let out: Vec<Column> = []
+    for i in 0..q.targets.values.len() {
+        let x = q.targets.values[i]
+        let c = Column { name: q.targets.names[i].clone(), of: x.of ?? .Text, typmod: x.typmod }
+        if q.lists is .Some(lists) {
+            c.collation = t.common_collation(column_of_lists(lists, i))?
+        } else if q.set is .Some(s) {
+            c.collation = s.collations[i].clone()
+            c.undecided = s.undecided[i]
+        } else if is_collated(x.of) {
+            c.undecided = t.is_disputed(x.node)
+            c.collation = if c.undecided { .None } else { t.collation_of(x) }
+        }
+        out.push(c)
+    }
+    out
+}
+
 /// How a checked expression sorts, if not as the database does.
-priv fn Tree.collation_of(t: Tree, x: Bound) -> Option<types.Collation> fails { Error } {
-    if !is_collated(x.of) || t.all.nodes[x.node].collation == 0 { return .None }
+priv fn Tree.collation_of(t: Tree, x: Bound) -> Option<types.Collation> {
+    if t.all.nodes[x.node].collation == 0 { return .None }
     .Some(t.all.collations[t.all.nodes[x.node].collation].clone())
+}
+
+/// Whether a COLLATE says how this output sorts. From VALUES or UNION it's a column, which nothing is said about any more.
+fn Inner.is_explicit(i: Inner, at: u64) -> bool {
+    i.query.lists.is_none() && i.query.set.is_none() && at < i.query.targets.values.len() && i.tree.all.explicit.contains(i.query.targets.values[at].node)
 }

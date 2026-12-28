@@ -69,10 +69,53 @@ def values_list(r):
     return "values " + ", ".join(rows), [("column%d" % (i + 1), t) for i, t in enumerate(types)]
 
 
+# Equal values of these can look different, so it isn't certain which one is shown.
+LOOK_ALIKE = ("numeric", "float8", "real", "char(3)", "bpchar")
+
+
+def same_types(r, tables, types, depth):
+    """A query whose columns go with these types."""
+    k = r.random()
+    if k < 0.2:
+        return "values " + ", ".join("(%s)" % ", ".join(r.choice(TYPES[t]) for t in types) for _ in range(r.choice([1, 2, 4])))
+    if k < 0.3 and depth < 3:
+        return "(%s)" % set_query(r, tables, depth + 1, types)[0]
+    item, parts = sources(r, tables, 1, [], depth + 1)
+    outputs = []
+    for t in types:
+        fits = [c for c in (column(r, item) for _ in range(12)) if c[1] == t or kin(c[1], t) and r.random() < 0.3]
+        outputs.append(fits[0][0] if fits else r.choice(TYPES[t]) if r.random() < 0.5 else "null")
+    if r.random() < 0.01:
+        outputs.append("1")
+    return "select %s from %s%s" % (", ".join(outputs), item.text, conditions(r, item, parts))
+
+
+def set_query(r, tables, depth, types=None):
+    """UNION and the like, and the columns it gives."""
+    item, parts = sources(r, tables, 1, [], depth + 1)
+    if types is None:
+        first = [column(r, item) for _ in range(r.choice([1, 1, 2, 2, 3]))]
+        types = [t for _, t in first]
+    else:
+        first = [("%s::%s" % (r.choice(TYPES[t]), t), t) for t in types]
+    names = r.sample("abcdefgh", len(first))
+    text = "select %s from %s%s" % (", ".join("%s as %s" % (x, n) for (x, _), n in zip(first, names)), item.text, conditions(r, item, parts))
+    for _ in range(r.choice([1, 1, 1, 2, 3])):
+        plain = all(t not in LOOK_ALIKE for t in types)
+        op = r.choice(["union", "union all", "union distinct", "intersect", "intersect all", "except", "except all"]) if plain else "union all"
+        text += " %s %s" % (op, same_types(r, tables, types, depth))
+    k = r.random()
+    if k < 0.45 and "xid" not in types:
+        text += " order by " + ", ".join(r.choice([str(i + 1), names[i]]) + r.choice(["", " desc", " nulls first"]) for i in r.sample(range(len(names)), len(names))) + r.choice(["", "", " limit 3", " limit 2 offset 1", " offset 2"])
+    return text, list(zip(names, types))
+
+
 def query(r, tables, depth):
     """A query with a name for each output, and what those are."""
     if r.random() < 0.12:
         return values_list(r)
+    if r.random() < 0.15:
+        return set_query(r, tables, depth)
     item, parts = sources(r, tables, r.choice([1, 1, 1, 2]), [], depth + 1)
     outputs = [column(r, item) for _ in range(r.choice([1, 2, 2, 3, 4]))]
     k = r.random()
@@ -89,7 +132,7 @@ def query(r, tables, depth):
     columns = [(n, t) for n, (_, t) in zip(names, outputs)]
     if r.random() < 0.1:
         shown.append("1 / 0 as bad")
-    text = "select %s%s from %s%s" % ("distinct " if k < 0.34 and "1 / 0" not in shown[-1] and not any(t in ("xid", "numeric", "float8", "real", "char(3)", "bpchar") for _, t in columns) else "", ", ".join(shown), item.text, conditions(r, item, parts))
+    text = "select %s%s from %s%s" % ("distinct " if k < 0.34 and "1 / 0" not in shown[-1] and not any(t == "xid" or t in LOOK_ALIKE for _, t in columns) else "", ", ".join(shown), item.text, conditions(r, item, parts))
     if k > 0.75:
         order = [str(i + 1) if t != "xid" else "%s::text" % outputs[i][0] for i, (_, t) in enumerate(columns)]
         text += " order by " + ", ".join(x + r.choice(["", " desc"]) for x in order) + r.choice(["", " limit 2", " limit 3 offset 1", " offset 1"])
