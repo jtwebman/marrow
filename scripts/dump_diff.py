@@ -6,6 +6,7 @@ dump_diff.py SEED COUNT MARROW
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 
@@ -64,6 +65,27 @@ DEFAULTS = {
     "date": ["current_date", "'02/01/2026'", "'2026-02-01'"], "text": ["'a' || 'b'", "upper('x')", "'-- x'", "null", "current_user"], "int": ["1 + 2", "(3)", "'7'", "-5", "case when true then 4 end -- four\n"],
     "timestamptz[]": ["array['02/01/2026 12:00'::timestamptz]"],
 }
+
+
+# Expressions for indexes.
+FORMS = {
+    "int": ["(%s + 1)", "abs(%s)", "((%s))"], "text": ["lower(%s)", "(%s || E'\\\\''')", "length(%s)"], "timestamptz": ["(%s > '02/01/1999 01:30')"], "date": ["(%s - '03/02/1950'::date)"],
+    "json": ["(%s->>'a')", "(%s #>> '{a,b}')"], "jsonb": ["(%s->>'a')", "((%s->'b')::text)", "(%s ? 'it''s')"],
+}
+
+
+def index(r, table, columns):
+    keys = []
+    for c, of in r.sample(columns, min(len(columns), r.choice([1, 1, 2, 3]))):
+        c, is_text = quoted(c), of.startswith(("text", "varchar", "char(")) and not of.endswith("]")
+        key = r.choice(["%s", "%s", "(%s is null)"] + FORMS.get(of, [])).replace("%s", c)
+        if is_text and not key.startswith("length") and not key.endswith("is null)"):
+            key += r.choice(["", "", " collate " + quoted(r.choice(COLLATIONS))]) + (r.choice(["", "", " text_pattern_ops", " text_ops"]) if of == "text" else "")
+        keys.append(key + r.choice(["", "", " desc", " nulls first", " desc nulls last", " asc nulls last"]))
+    c, of = r.choice(columns)
+    out = "create %sindex %son %s (%s)" % (r.choice(["", "", "", "unique "]), r.choice(["", "", quoted(r.choice(NAMES) + "?") + " "]), table, ", ".join(keys))
+    out += r.choice(["", "", "", " include (%s)" % quoted(c)]) + r.choice(["", "", "", " nulls not distinct"]) + r.choice(["", "", "", " with (fillfactor=80)"])
+    return out + r.choice(["", "", " where " + r.choice(CHECKS.get(of, ["%s is not null"])).replace("%%", "%").replace("%s", quoted(c))])
 
 
 WHOLE = ["int", "int8", "int2"]
@@ -140,6 +162,8 @@ def database(r):
         if fit and r.random() < 0.3:
             items.append("unique %s(%s)" % (r.choice(["", "nulls not distinct "]), ", ".join(map(quoted, r.sample(fit, 1)))))
         out.append("create table %s (%s)%s" % (full, ", ".join(items), r.choice(["", "", " with (fillfactor=60)"])))
+        for _ in range(r.choice([0, 0, 1, 2, 3]) if columns else 0):
+            out.append(index(r, full, columns))
         for _ in range(r.choice([0, 1, 5, 20]) if columns else 0):
             out.append("insert into %s values (%s)" % (full, ", ".join("default" if of == "own" else "null" if r.random() < 0.15 else VALUES[of](r) for of in given)))
         for (c, _), of in zip(columns, given):
@@ -160,6 +184,7 @@ LOOKS = [
        where c.relkind = 'r' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, a.attnum""",
     """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), coalesce((select reloptions::text from pg_class x where x.oid = c.conindid), '')
        from pg_constraint c join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
+    "select schemaname, tablename, indexname, indexdef from pg_indexes where schemaname !~ '^pg_' and schemaname <> 'information_schema' order by 1, 2, 3",
     """select n.nspname, c.relname, format_type(s.seqtypid, null), s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle,
          (select n.nspname || '.' || t.relname || '.' || a.attname || d.deptype::text from pg_depend d join pg_class t on t.oid = d.refobjid join pg_namespace n on n.oid = t.relnamespace join pg_attribute a on a.attrelid = t.oid and a.attnum = d.refobjsubid
            where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i'))
@@ -178,9 +203,10 @@ def same(cur, x, y):
     """A default that's the same value, written in another way, is as good."""
     if x == y:
         return True
-    if "nextval" in (x[6] or ""):
-        return False
-    if len(x) != 7 or x[:6] != y[:6] or None in (x[6], y[6]):
+    # A condition that's always true leaves no row out, so it isn't kept.
+    if len(x) == 4 and x[:3] == y[:3] and re.sub(r" WHERE \(.* OR true\)$", "", x[3]) == y[3]:
+        return True
+    if len(x) != 7 or x[:6] != y[:6] or None in (x[6], y[6]) or "nextval" in x[6]:
         return False
     return cur.execute("select (%s) is not distinct from (%s)" % (x[6], y[6])).fetchone()[0]
 
@@ -210,7 +236,7 @@ def main():
     seed, count, marrow = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
     first = psycopg.connect("host=127.0.0.1 user=postgres dbname=first options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
     second = psycopg.connect("host=127.0.0.1 user=postgres dbname=second options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
-    wrong = tables = lines = counts = refused = unsupported = 0
+    wrong = tables = indexes = lines = counts = refused = unsupported = 0
     folder = "/tmp/dumps"
     os.makedirs(folder, exist_ok=True)
     for i in range(count):
@@ -260,8 +286,9 @@ def main():
                 tables, lines = tables + 1, lines + len(a) - 1
                 if a != b:
                     faults.append("rows of %s: %r" % (name, [x for x in zip(a, b) if x[0] != x[1]][:3]))
+            indexes += sum(s.startswith("create") and " index " in s[:20] for s in kept)
             # Changing a sequence with CACHE makes stock leave out what its session had set aside.
-            for s, t in [(x[0], x[1]) for x in first.execute(LOOKS[3]).fetchall() if x[7] == 1]:
+            for s, t in [(x[0], x[1]) for x in first.execute(LOOKS[4]).fetchall() if x[7] == 1]:
                 a, b = (state(cur, quoted(s) + "." + quoted(t)) for cur in (first, second))
                 counts += 1
                 if a != b:
@@ -269,8 +296,8 @@ def main():
         if faults:
             wrong += 1
             print("--- %d\n%s" % (i, "\n".join(faults)))
-    print("%d databases with %d tables, %d rows and %d sequences: %d differ, %d refused, %d use what we don't support yet" % (count, tables, lines, counts, wrong, refused, unsupported))
-    sys.exit(1 if wrong or refused or lines < count or counts < count // 4 or unsupported * 10 > count else 0)
+    print("%d databases with %d tables, %d indexes, %d rows and %d sequences: %d differ, %d refused, %d use what we don't support yet" % (count, tables, indexes, lines, counts, wrong, refused, unsupported))
+    sys.exit(1 if wrong or refused or lines < count or indexes < count or counts < count // 4 or unsupported * 10 > count else 0)
 
 
 main()

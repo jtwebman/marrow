@@ -1,0 +1,401 @@
+/// What a query's conditions say about an index: which of its keys they limit, and whether it has every row they let
+/// through. No is always a safe answer.
+namespace expr
+
+/// An expression by itself, or conditions that must all hold, to be compared with those of a query. Its only table is 0.
+pub struct Alone {
+    priv nodes: Nodes
+    priv roots: Vec<u32>
+    /// They can't all hold.
+    priv is_never: bool
+    pub of: types.Type
+    priv orders: TextOrders = TextOrders {}
+}
+
+/// The nodes of `f` with the collations that they speak of.
+priv fn nodes_of(f: Folder) -> Nodes { Nodes { collations: f.from.all.collations.clone(), ..f.out.clone() } }
+
+pub fn Tree.alone(t: Tree, x: Bound) -> Alone fails { Error } {
+    let f = Folder.new(t)
+    let root = f.fold(x.node)?
+    check_big(f.spent, heft_of(f.out.consts), t.most)?
+    Alone { of: f.node(root).of ?? .Text, nodes: nodes_of(f), roots: [root], is_never: false, orders: t.orders.clone() }
+}
+
+pub fn Tree.conditions_alone(t: Tree, x: Bound) -> Alone fails { Error } {
+    let f = Folder.new(t)
+    let all = f.conditions(x.node)?
+    let roots: Vec<u32> = []
+    if all is .Some(list) { for c in list { roots.push(c.id) } }
+    check_big(f.spent, heft_of(f.out.consts), t.most)?
+    Alone { of: .Bool, is_never: all.is_none(), nodes: nodes_of(f), roots, orders: t.orders.clone() }
+}
+
+/// A column of the table by itself.
+pub fn column_alone(c: Column, column: u32) -> Alone {
+    let nodes = new_nodes(c.collation ?? types.default_collation(""))
+    let root = put(mut nodes, Node { kind: .Column { place: Place { table: 0, column }, nulled: false }, of: .Some(c.of), typmod: c.typmod, start: 0 })
+    Alone { nodes, roots: [root], is_never: false, of: c.of }
+}
+
+/// For the place of one that was taken away.
+pub fn Alone.nothing() -> Alone { Alone { nodes: new_nodes(types.default_collation("")), roots: [], is_never: false, of: .Text } }
+
+/// About how much memory it takes.
+pub fn Alone.weight(a: Alone) -> u64 {
+    let sum = std.mem.size_of<Alone>() + a.nodes.nodes.len() * std.mem.size_of<Node>() + 4 * a.roots.len()
+    for v in a.nodes.consts { sum += v.weight() }
+    for o in a.orders.made { sum += o.weight() }
+    sum
+}
+
+/// Whether the conditions hold for every row.
+pub fn Alone.is_always(a: Alone) -> bool { a.roots.is_empty() && !a.is_never }
+
+/// Whether the conditions leave only rows that have a certain value somewhere.
+pub fn Alone.is_exact(a: Alone) -> bool {
+    for id in a.roots { if a.nodes.nodes[id].kind is .Compare { op: .Eq, .. } | .IsNull { negated: false, .. } | .Column { .. } | .Not { .. } | .In { negated: false, .. } { return true } }
+    false
+}
+
+/// The columns it's made of.
+pub fn Alone.columns(a: Alone) -> Vec<u32> {
+    let out: Vec<u32> = []
+    a.walk { k => if k is .Column { place, .. } && !out.contains(place.column) { out.push(place.column) } }
+    out
+}
+
+/// Whether it always gives the same for the same row, whoever asks and whenever.
+pub fn Alone.is_fixed(a: Alone) -> bool {
+    for id in a.reached() { if a.nodes.nodes[id].kind is .Param { .. } || depends_on_session(a.nodes, a.nodes.nodes[id]) { return false } }
+    true
+}
+
+priv fn Alone.walk(a: Alone, look: (Kind) -> ()) { for id in a.reached() { look(a.nodes.nodes[id].kind) } }
+
+/// The nodes that matter: folding leaves others behind.
+priv fn Alone.reached(a: Alone) -> Vec<u32> {
+    let seen: Vec<bool> = Vec.filled(a.nodes.nodes.len(), false)
+    let left = a.roots.clone()
+    let out: Vec<u32> = []
+    while (try left.pop()).ok() is .Some(id) {
+        if seen[id] { continue }
+        seen[id] = true
+        out.push(id)
+        let k = a.nodes.nodes[id].kind
+        if k is .Let { value, .. } { left.push(value) }
+        for x in arguments(a.nodes, k) { left.push(x) }
+    }
+    out
+}
+
+/// True of every row that a query's conditions let through.
+pub struct Test {
+    /// Which of the keys it's about.
+    pub key: u32
+    pub how: How
+    /// The value depends on a row of the tables that are known.
+    pub needs_row: bool
+}
+
+pub enum How {
+    /// `key op value`. The value needs no column, or only those of known tables.
+    Is { op: Comparison, value: Program }
+    Null
+    NotNull
+}
+
+/// What its program takes.
+pub fn Test.weight(t: Test) -> u64 { if t.how is .Is { value, .. } { value.weight() } else { 0 } }
+
+pub fn weight_of_tests(all: [Test]) -> u64 {
+    let sum: u64 = 0
+    for t in all { sum += t.weight() }
+    sum
+}
+
+pub fn Test.is_exact(t: Test) -> bool { t.how is .Is { op: .Eq, .. } | .Null }
+
+pub struct Matcher {
+    priv f: Folder
+    priv all: Vec<u32>
+    priv is_never: bool
+    /// The query's number for the table.
+    priv table: u32
+    /// Tables of which one row is at hand each time.
+    priv known: TableSet
+    /// What expressions of the query became, by their nodes. Each index asks for the same ones again.
+    priv folded: Vec<(u32, u32)>
+}
+
+pub fn Tree.matcher(t: Tree, filter: Option<Bound>, table: u32) -> Matcher from { t } fails { Error } {
+    let m = Matcher { f: Folder.new(t), all: [], is_never: false, table, known: TableSet {}, folded: [] }
+    let .Some(x) = filter else { return m }
+    // One that asks for something each time is no use for finding rows.
+    if m.f.conditions(x.node)? is .Some(list) { for c in list { if !m.f.inquires(c.id) { m.all.push(c.id) } } } else { m.is_never = true }
+    m
+}
+
+/// What the statement has spent by now.
+pub fn Matcher.spent(m: Matcher) -> u64 { m.f.spent }
+
+/// How much more it may spend.
+pub fn Matcher.room(m: Matcher) -> u64 { m.f.from.most.saturating_sub(m.f.spent) }
+
+/// Fails if so many bytes more would be too much, though it's only for a moment.
+pub fn Matcher.brace(m: Matcher, bytes: u64) fails { Error } { check_big(m.f.spent, bytes, m.f.from.most)? }
+
+pub fn Matcher.spend(mut m: Matcher, bytes: u64) fails { Error } { count_big(mut m.f.spent, bytes, m.f.from.most)? }
+
+/// Some of it is free again.
+pub fn Matcher.unspend(mut m: Matcher, bytes: u64) { m.f.spent -= bytes }
+
+priv fn Matcher.fold(mut m: Matcher, node: u32) -> u32 fails { Error } {
+    for x in m.folded { if x.0 == node { return x.1 } }
+    let id = m.f.fold(node)?
+    m.folded.push((node, id))
+    id
+}
+
+/// Which of `keys` an expression of the query is the same as. `.None` if it's the same for every row, or for all
+/// that go with one row of the known tables.
+pub fn Matcher.keys_like(mut m: Matcher, x: Bound, keys: [Alone]) -> Option<Vec<u32>> fails { Error } {
+    let id = m.fold(x.node)?
+    if m.is_at_hand(id) { return .None }
+    let out: Vec<u32> = []
+    for i in 0..keys.len() { if m.same(id, keys[i], keys[i].roots[0]) { out.push(i.to_u32()) } }
+    .Some(out)
+}
+
+/// How an expression of the query sorts, if it's text.
+pub fn Matcher.collation(m: Matcher, x: Bound) -> Option<types.Collation> { m.f.from.collation(x) }
+
+/// The query's conditions on single keys, as far as an index that sorts them by the collations `by` can use them.
+pub fn Matcher.tests(mut m: Matcher, keys: [Alone], by: [types.Collation]) -> Vec<Test> fails { Error } {
+    let out: Vec<Test> = []
+    let all = m.all.clone()
+    for id in all {
+        for i in 0..keys.len() {
+            let key = i.to_u32()
+            match m.f.bare(id) {
+                .Compare { op, left, right } if !(op is .Ne) && m.f.compares_like(id, left, op, by[i]) => {
+                    if m.test(key, left, op, right, keys[i])? is .Some(t) { out.push(t) }
+                    if m.test(key, right, mirrored(op), left, keys[i])? is .Some(t) { out.push(t) }
+                }
+                .IsNull { arg, negated } => if m.same(arg, keys[i], keys[i].roots[0]) { out.push(Test { key, how: if negated { .NotNull } else { .Null }, needs_row: false }) }
+                .Not { arg } => if m.same(arg, keys[i], keys[i].roots[0]) { out.push(Test { key, how: .Is { op: .Eq, value: m.truth(false)? }, needs_row: false }) }
+                _ => {}
+            }
+            if m.same(id, keys[i], keys[i].roots[0]) { out.push(Test { key, how: .Is { op: .Eq, value: m.truth(true)? }, needs_row: false }) }
+        }
+    }
+    out
+}
+
+priv fn Matcher.truth(mut m: Matcher, yes: bool) -> Program fails { Error } {
+    let id = m.f.put_bool(yes, 0)
+    m.program(id)?
+}
+
+priv fn Matcher.program(mut m: Matcher, id: u32) -> Program fails { Error } { m.f.built([id], false, m.f.whole(id))? }
+
+/// What a slot stands for. BETWEEN works its left side out once.
+priv fn Matcher.meant(m: Matcher, id: u32) -> u32 { if m.f.node(id).kind is .Slot { slot, .. } { m.f.slots[slot] ?? id } else { id } }
+
+priv fn Matcher.has_slot(m: Matcher, id: u32) -> bool {
+    let left: Vec<u32> = [id]
+    while (try left.pop()).ok() is .Some(next) {
+        let k = m.f.node(next).kind
+        if k is .Slot { .. } { return true }
+        for x in arguments(m.f.out, k) { left.push(x) }
+    }
+    false
+}
+
+/// Whether a value is the same for every row of the table.
+priv fn Matcher.is_at_hand(m: Matcher, id: u32) -> bool {
+    if !m.f.varies[id] { return true }
+    let used = tables_in(m.f, id)
+    !used.is_empty() && m.known.covers(used)
+}
+
+priv fn Matcher.test(mut m: Matcher, key: u32, id: u32, op: Comparison, given: u32, a: Alone) -> Option<Test> fails { Error } {
+    let value = m.meant(given)
+    // In a zone that skips an hour, the two kinds of timestamp don't sort alike.
+    if !m.is_at_hand(value) || is_zoned_pair(m.f.node(id).of, m.f.node(value).of) || !m.same(id, a, a.roots[0]) || m.has_slot(value) { return .None }
+    .Some(Test { key, how: .Is { op, value: m.program(value)? }, needs_row: m.f.varies[value] })
+}
+
+/// Whether a node of the query is written like one of `a`'s.
+priv fn Matcher.same(m: Matcher, id: u32, a: Alone, other: u32) -> bool {
+    let left: Vec<(u32, u32)> = [(id, other)]
+    while (try left.pop()).ok() is .Some(next) {
+        let (n, k) = (m.f.node(m.meant(next.0)), a.nodes.nodes[next.1])
+        if !is_same_type(n.of, k.of) { return false }
+        // Only a cast does something with it.
+        if n.kind is .Cast { .. } && n.typmod != k.typmod { return false }
+        match (n.kind, k.kind) {
+            (.Column { place: x, .. }, .Column { place: y, .. }) => {
+                if x.table != m.table || x.column != y.column { return false }
+                continue
+            }
+            (.Const { value: x }, .Const { value: y }) => {
+                if !is_exactly(m.f.out.consts[x], a.nodes.consts[y]) { return false }
+                continue
+            }
+            // A slot's number means something else in each query.
+            (.Slot { .. } | .Let { .. } | .Param { .. } | .Aggregate { .. }, _) => return false
+            _ => {}
+        }
+        if outline(n.kind) != outline(k.kind) { return false }
+        // An order's number, too.
+        if (n.order == 0) != (k.order == 0) || n.order != 0 && !m.f.from.all.collations[n.collation].sorts_like(a.nodes.collations[k.collation]) { return false }
+        let under = arguments(m.f.out, n.kind)
+        let others = arguments(a.nodes, k.kind)
+        if under.len() != others.len() { return false }
+        for i in 0..under.len() { left.push((under[i], others[i])) }
+    }
+    true
+}
+
+/// `text` and `varchar` are the same bytes, sorted the same way.
+priv fn is_same_type(a: Option<types.Type>, b: Option<types.Type>) -> bool { a == b || a is .Some(.Text | .Varchar) && b is .Some(.Text | .Varchar) }
+
+// ---- what follows from what ----
+
+/// How many pairs to compare before giving up.
+priv const MOST_STEPS: u64 = 10_000
+
+/// Whether the query only wants rows for which all of `a` holds.
+pub fn Matcher.implies(m: Matcher, a: Alone) -> bool {
+    if m.is_never { return true }
+    if a.is_never { return false }
+    let left = MOST_STEPS
+    for root in a.roots { if !m.any_implies(a, root, mut left) { return false } }
+    true
+}
+
+priv fn Matcher.any_implies(m: Matcher, a: Alone, p: u32, mut left: u64) -> bool {
+    for q in m.all { if m.one_implies(q, a, p, mut left) { return true } }
+    // Another condition may imply each part.
+    match a.nodes.nodes[p].kind {
+        .And { args } => {
+            for x in listed(a.nodes, args) { if !m.any_implies(a, x, mut left) { return false } }
+            true
+        }
+        .Or { args } => {
+            for x in listed(a.nodes, args) { if m.any_implies(a, x, mut left) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether `p` is true wherever `q` is.
+priv fn Matcher.one_implies(m: Matcher, given: u32, a: Alone, p: u32, mut left: u64) -> bool {
+    if left == 0 { return false }
+    left -= 1
+    let q = m.f.bare_id(given)
+    if m.same(q, a, p) { return true }
+    if m.f.node(q).kind is .Or { args } {
+        for x in listed(m.f.out, args) { if !m.one_implies(x, a, p, mut left) { return false } }
+        return true
+    }
+    if m.f.node(q).kind is .And { args } { for x in listed(m.f.out, args) { if m.one_implies(x, a, p, mut left) { return true } } }
+    match a.nodes.nodes[p].kind {
+        .And { args } => {
+            for x in listed(a.nodes, args) { if !m.one_implies(q, a, x, mut left) { return false } }
+            true
+        }
+        .Or { args } => {
+            for x in listed(a.nodes, args) { if m.one_implies(q, a, x, mut left) { return true } }
+            false
+        }
+        .IsNull { arg, negated: true } => m.needs(q, a, arg)
+        _ => m.limits(q, a, p)
+    }
+}
+
+/// Whether `q` can only be true, or have a value, if `x` isn't null.
+priv fn Matcher.needs(m: Matcher, q: u32, a: Alone, x: u32) -> bool {
+    let left: Vec<u32> = [q]
+    while (try left.pop()).ok() is .Some(next) {
+        let id = m.meant(m.f.bare_id(next))
+        if m.same(id, a, x) { return true }
+        match m.f.node(id).kind {
+            .Compare { .. } | .Arith { .. } | .Concat { .. } | .Like { .. } | .Escape { .. } | .Cast { .. } | .Same { .. } | .Negate { .. } | .Not { .. } => for under in arguments(m.f.out, m.f.node(id).kind) { left.push(under) }
+            .In { arg, .. } => left.push(arg)
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `subject op one of values`, which are constants.
+priv struct Limit { subject: u32, op: Comparison, values: Vec<u32> }
+
+/// Whether an index that sorts by `by` can use a comparison.
+priv fn Folder.compares_like(f: Folder, id: u32, subject: u32, op: Comparison, by: types.Collation) -> bool {
+    !is_collated(f.node(subject).of) || suits(f.from.all.collations[f.node(id).collation], op, by)
+}
+
+priv fn limit_of(t: Nodes, id: u32) -> Option<Limit> {
+    match t.nodes[id].kind {
+        .Compare { op, left, right } => {
+            if t.nodes[right].kind is .Const { value } { return .Some(Limit { subject: left, op, values: [value] }) }
+            if t.nodes[left].kind is .Const { value } { return .Some(Limit { subject: right, op: mirrored(op), values: [value] }) }
+            .None
+        }
+        .In { arg, items, negated: false } => {
+            let values: Vec<u32> = []
+            for x in listed(t, items) { if t.nodes[x].kind is .Const { value } { values.push(value) } else { return .None } }
+            .Some(Limit { subject: arg, op: .Eq, values })
+        }
+        _ => .None
+    }
+}
+
+/// `x > 5` implies `x > 3`, and `x IN (1, 2)` implies `x < 3`.
+priv fn Matcher.limits(m: Matcher, q: u32, a: Alone, p: u32) -> bool {
+    let .Some(have) = limit_of(m.f.out, q) else { return false }
+    let .Some(want) = limit_of(a.nodes, p) else { return false }
+    if !m.same(have.subject, a, want.subject) { return false }
+    let (n, k) = (m.f.node(q), a.nodes.nodes[p])
+    let own = m.f.from.all.collations[n.collation]
+    let other = a.nodes.collations[k.collation]
+    // One certain text can be tried in any order. For the rest, both must sort alike.
+    let is_certain = have.op is .Eq && own.exact
+    if !is_certain && !own.sorts_like(other) { return false }
+    let by = if is_certain { a.orders.at(k.order) } else { m.f.order_of(n) }
+    for i in have.values {
+        let x = m.f.out.consts[i]
+        // A null in the list lets nothing more through.
+        if x.is_null() { continue }
+        let any = false
+        for j in want.values {
+            let y = a.nodes.consts[j]
+            // Without room to compare them, we don't know.
+            if (try m.brace(room_to_compare(by, x, y))).is_err() { return false }
+            any = any || fits_in(have.op, x, want.op, y, by)
+        }
+        if !any { return false }
+    }
+    true
+}
+
+/// Whether everything that's `op` of `x` is `other` of `y`.
+priv fn fits_in(op: Comparison, x: types.Value, other: Comparison, y: types.Value, by: types.TextOrder) -> bool {
+    if y.is_null() || !(x.type_of() == y.type_of() || is_whole(x) && is_whole(y)) { return false }
+    let .Ok(.Some(o)) = try x.compare(y, by) else { return false }
+    match (op, other) {
+        (.Eq, _) => holds(other, o)
+        (.Ne, .Ne) => o is .Equal
+        (.Lt, .Lt | .Le | .Ne) | (.Le, .Le) => !(o is .Greater)
+        (.Le, .Lt | .Ne) => o is .Less
+        (.Gt, .Gt | .Ge | .Ne) | (.Ge, .Ge) => !(o is .Less)
+        (.Ge, .Gt | .Ne) => o is .Greater
+        _ => false
+    }
+}
+
+priv fn is_whole(v: types.Value) -> bool { v is .Int2(_) | .Int4(_) | .Int8(_) }

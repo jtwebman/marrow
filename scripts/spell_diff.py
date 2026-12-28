@@ -536,8 +536,14 @@ CHOSEN = [
 ]
 
 
+CLASSES = ["create index i1 on t (txt text_pattern_ops, vc varchar_pattern_ops, vn varchar_ops, vc text_ops, bp bpchar_ops, bp bpchar_pattern_ops desc, i4 int4_ops, num numeric_ops)", "create index i2 on t (i4 desc, i8 nulls first, nn desc nulls last, i2 asc nulls last)", "create unique index i3 on t (i4) include (txt, \"select\") nulls not distinct with (fillfactor = 70) where i4 > 0 and txt is not null",
+           "create index \"I 4\" on t (\"select\", \"Odd \"\"one\") where b", "create index i5 on t (txt collate \"C\", vc collate \"default\", (lower(txt collate \"C\")), (lower(txt)) collate \"POSIX\", (txt || 'a') collate \"C\" desc)", "create index i6 on t (((txt)) collate \"C\" text_pattern_ops)", "create index i7 on t (lower(txt), i4)", "create index i8 on t (i4) where i4 in (1, 2)",
+           "create index i9 on t (i4) where case when b then i4 > 1 end", "create index i10 on t (i4) where true", "create index i11 on t (('x'))", "create index i12 on t (i4) where 't'"]
+
+
 def chosen():
     out = list(CHOSEN)
+    out.append(["create table t (%s)" % COLUMNS] + CLASSES + ["\\s"])
     for of, values in DEFAULTS:
         out.append(["create table d%d (a %s default %s)" % (i, of, v) for i, v in enumerate(values)] + ["\\s"])
     for i in range(0, len(CHECKS), 20):
@@ -577,6 +583,13 @@ def one(r, name):
     return "create table %s (%s, x %s generated always as (%s) stored)" % (name, columns(x), to, x)
 
 
+def index(r, j):
+    maker = Maker(r, T)
+    maker.wrong = 0
+    keys = ", ".join("(%s)%s%s%s" % (maker.make(r.choice(TYPES), r.choice([1, 2, 2, 3])), r.choice(["", "", ' collate "C"']), r.choice(["", "", " desc"]), r.choice(["", "", " nulls first", " nulls last"])) for _ in range(r.choice([1, 1, 2])))
+    return "create index i%d on t (%s)%s" % (j, keys, " where i4 is not null and " + maker.wrap(maker.make("bool", 2)) if r.random() < 0.4 else "")
+
+
 def bare(r, others):
     if r.random() < 0.6 and others:
         return "\\c " + others.pop()
@@ -591,6 +604,9 @@ def make(seed, count):
     others = other_makers(r, seed, count // 2)
     scripts = chosen()
     for i in range(0, count, 20):
+        if r.random() < 0.2:
+            scripts.append(["create table t (%s)" % COLUMNS] + [index(r, j) for j in range(20)] + ["\\s"])
+            continue
         scripts.append(["create table t (%s)" % COLUMNS] + [bare(r, others) for _ in range(20)] if r.random() < 0.6 else [one(r, "t%d" % j) for j in range(20)] + ["\\s"])
     # A sequence's name means something only in a statement that looks it up first.
     scripts = [[s for s in script if not re.match(r"\\\\[ic].*(nextval|currval|setval)", s, re.S)] for script in scripts]
@@ -671,12 +687,14 @@ def main():
     refused = {}
     saved = []
     for script in scripts:
-        asked, kept = {}, []
+        asked, kept, gone = {}, [], set()
         for s in script:
             a, b = stock[at], ours[at]
             at += 1
             if s.startswith("\\s"):
                 left, right = by_table(a), by_table(b)
+                for name in left:
+                    left[name] = [x for x in left[name] if not any(x.startswith("%s index %s: " % (name, g)) for g in gone)]
                 for name in asked:
                     compared += 1
                     if left.get(name) != right.get(name):
@@ -701,6 +719,8 @@ def main():
                     asked[m[1].strip('"')] = s
             elif a.startswith("ok"):
                 refused[b[:9]] = refused.get(b[:9], 0) + 1
+                if s.startswith(("create index", "create unique")) and "t" in asked:
+                    gone.add(re.match(r'create (?:unique )?index ("[^"]*"|\w+)', s)[1].strip('"'))
                 not_yet += 1
                 if "-v" in sys.argv:
                     print("REFUSED", s[-150:], b)

@@ -11,6 +11,7 @@ computer. One that's made with `"C"` sorts by bytes.
   ICU's options (`und-u-kn` sorts `file2` before `file10`). A database keeps what it was made with, and doesn't open if it's asked for
   another.
 - **A column:** `name text COLLATE "sv-x-icu"`. Its keys sort that way too.
+- **A key of an index:** `CREATE INDEX ON t (name COLLATE "C")`. Without a COLLATE it sorts like the column or expression, and with `text_pattern_ops` by bytes.
 - **A place in a query:** `ORDER BY name COLLATE "C"`.
 - **The names are Postgres's:** `C`, `POSIX`, `ucs_basic`, `pg_c_utf8`, `unicode`, `default`, and one like `de-AT-x-icu` for each place that CLDR
   has. `pg_unicode_fast` is `0A000`.
@@ -76,4 +77,11 @@ either a dump, as any new format does until 1.0, or a way to rebuild indexes.
 ## Joins
 
 Two texts are equal only if their bytes are, so joins match rows by their bytes in every collation: those keys are shorter and quicker
-to make. A table's own key finds the rows for `=` whatever its collation is, but for `<` and the like only if both sort alike.
+to make.
+
+## Indexes
+
+- **A key of a table or an index finds the rows for `=` whatever its collation is,** as long as `=` compares bytes. For `<` and the like, and for
+  `ORDER BY`, both must sort alike.
+- **A partial index's condition follows from a query's** only if both compare in the same order. `name = 'x'` says all there is to know about
+  `name`, so there the order of the index's condition is the one that counts.

@@ -3,10 +3,10 @@
 What's done and what's next. How to work through it: `AGENTS.md`. Why we're doing it: `plan.md`.
 Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
 
-## Current state (2026-12-27)
-- Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins and grouping, no subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
+## Current state (2026-12-28)
+- Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, grouping, queries in queries, `UNION`, `WITH` and `WITH RECURSIVE`), numbers that count up, generated columns, text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql` and the drivers and ORMs under `compat/` can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac. The Mac's Docker is off, so ARM Linux wasn't in the last runs.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S6-3c (`WITH`), S6-8 (sequences) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 (queries in queries, `UNION`) and S4-2c and S4-2d (drivers and ORMs).
+- 0.0.1 is out. For 0.0.2 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. Also S6-4 (indexes). On branches: S4-3c (system tables), the rest of S6-2, S6-3b, and S4-3i (regular expressions).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
@@ -489,10 +489,10 @@ None right now.
 ### S4-3c1 Definitions as text, as tools read them
 - status: doing
 - deps: S3-4d
-- do: defaults, checks, generated columns, constraints and the indexes of keys as the text that `pg_get_expr`, `pg_get_constraintdef` and `pg_get_indexdef` show, because tools compare it with their own schema.
+- do: defaults, checks, generated columns, constraints and indexes as the text that `pg_get_expr`, `pg_get_constraintdef` and `pg_get_indexdef` show, because tools compare it with their own schema.
 - done when: random tables have the same text as stock, and it's in the full set.
-- note: all of it is written and the same as stock (`scripts/spell-diff.sh`); only the full set hasn't run yet. `Table.default_text`, `condition_text`, `rule_text` and `index_text` (`pkg/catalog/spelled.blood`) are what the SQL functions call. `expr.Spelling` has the reader's zone, the schemas they needn't name, the sequences' names as SQL writes them, and the budget. A default that's only null has no text, and stock has no row in `pg_attrdef` for it.
-- note: for S6-4, `Tree.spelled_as_key` gives an indexed expression with or without parentheses, and `Table.index_text` gets a second form for indexes that aren't a key's. For S6-7, `rule_text` gets one more case.
+- note: all of it is written and the same as stock (`scripts/spell-diff.sh`); only the full set hasn't run yet. `Table.default_text`, `condition_text`, `rule_text`, `rule_index_text`, `index_text`, `key_text` and `index_condition_text` (`pkg/catalog/spelled.blood`) are what the SQL functions call. `expr.Spelling` has the reader's zone, the schemas they needn't name, the sequences' names as SQL writes them, and the budget. A default that's only null has no text, and stock has no row in `pg_attrdef` for it.
+- note: for S6-7, `rule_text` gets one more case.
 - note: the text comes from the checked tree and from notes that the binder keeps only after `keep_spelling` (`pkg/expr/spelled.blood`). A new kind of node for an operator needs its name in `operator_name`, and a new kind of expression a case in `Tree.pieces`: without one it's `0A000`, never a wrong text. Then add it to `CHECKS` in `scripts/spell_diff.py`.
 
 ### S4-3d `ALTER TABLE .. ADD PRIMARY KEY`
@@ -585,7 +585,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: a series of a billion takes no more memory than one of ten, and random calls give the same rows as stock.
 
 ### S6-4 Indexes that aren't unique
-- status: doing
+- status: done
+- landed 2026-12-28: `CREATE INDEX` and `DROP INDEX` with all of the above. How a way to the rows is chosen: `docs/queries.md` and `pkg/run/choice.blood`. Not yet: `CONCURRENTLY`, and merging or `BitmapAnd` of several indexes.
 - deps: S3-4d
 - do: `CREATE INDEX`, `DROP INDEX`, several columns, `DESC`, expressions, `WHERE`, `INCLUDE`. The planner uses them for equality, ranges and order.
 - done when: the storage tests with crashes and random changes run with such indexes, every index has exactly its table's rows, and each query gives the same rows with and without them.
