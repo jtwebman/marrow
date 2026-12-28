@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R39** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R39**, **R41** and **R42** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -104,7 +104,7 @@ A **write** to the data file or history that fails because the disk is full stop
 - **Commit list:** which transactions are unfinished, and where in the log the others committed. Kept in memory only. After a restart, everything still in the tables is committed, so the list starts empty.
 - **Reading:** take the row if its transaction is ours or committed before our snapshot. Otherwise follow history back until one is. The transaction is looked up while the row's page is locked: if it's rolling back, it could otherwise undo the row and end in between, and look committed.
 - **Our own changes always show,** also those the same statement just made. So a statement that reads what it changes must work out all its new rows first, and an open cursor must be read to its end before its table is changed.
-- **Writing:** if the row's last change isn't finished and isn't ours, wait for that transaction, and for its flush once it commits (R3). If it committed after our snapshot, read committed takes hold of the row (`Write.Lock`) and looks at the new version again, and repeatable read fails with `40001`.
+- **Writing:** if the row's last change isn't finished and isn't ours, wait for that transaction, and for its flush once it commits (R3). If it committed after our snapshot, read committed finds out what became of the row (below) and looks at it again, and repeatable read fails with `40001`.
 - **Row locks** are the unfinished change itself. Locks without a change (`FOR UPDATE`) are kept in memory only, since a crash ends every transaction anyway.
 - **Deadlocks:** a transaction waits for one other at a time, so before waiting we follow the chain. If it leads back to us, fail with `40P01`. Going back to a savepoint gives rows back, so everyone who waits for that transaction then looks again; otherwise they'd wait for nothing, and could look like part of a deadlock.
 - **Rollback and savepoints:** walk the transaction's history backwards, undoing each change and logging the undo.
@@ -130,6 +130,16 @@ Under the leaf's lock: check who changed the row last, work out where the next o
 - **History's order follows the log's:** the old version is in memory before its record enters the log. So "flush the history up to LSN x" means: read the log's end, then write out every block with unfinished changes. A page with a later LSN waits for the next flush (R4).
 - **Every record names the change before it,** and an undo record names the next one to undo. So replay knows how far each transaction got from the log alone, even if the checkpoint's list of transactions is newer than the place replay starts.
 - **A deleted row leaves a marker** in the leaf: just its last change. It's removed when nobody can see the row any more.
+
+### Rows that move to another key
+
+An update that changes a row's primary key deletes it under the old key and inserts it under the new one. Whoever waited for the row, or still sees the old version, must be able to follow it, as Postgres does.
+
+- **R41. The marker of a moved row holds the key it went to** (`Write.Move`). It's an ordinary part of the row, so the log, replay, history, undo and backups carry it like any other, and it goes when the marker goes. An ordinary delete leaves no key.
+- **R42. The insert under the new key is the transaction's very next change after the move.** So its history record names the marker's as the change before it. That tells it from other rows that came through the same key, also in the same transaction. Long values are therefore stored before the row leaves its old key.
+- **Following a row** (`Store.trace`, `pkg/store/trail.blood`) takes two snapshots: one that shows the row under the key we know, and a new one. It goes back through the key's versions from the newest one, passing over whatever the new snapshot doesn't show, until it meets the version we know. The last thing it saw before that is what happened first: nothing or a change (the row is still here), a delete, or a move. After a move it goes on under the new key in the same way, down to the version that this move brought. Another row that has taken the old key is therefore never mistaken for ours.
+- **Nothing it needs can be gone,** because the first snapshot is still held (R13), and everything it reads is newer than that. It keeps its place when it has to stop.
+- **It costs one look into history for each change since the first snapshot,** and only for rows that someone changed under us. A row that went back and forth between two keys many times in between makes it read the same versions again for every move.
 
 ### Cleaning up after a commit
 
@@ -296,7 +306,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 | All or nothing, even across a power cut | R4, R17, R20, R37, recovery's undo, one commit record |
 | Creating and changing tables too | The catalog is ordinary rows, and whole trees are made and dropped with the transaction (R29 to R31) |
 | A commit that breaks a rule changes nothing | Checked before the commit record; rollback uses history |
-| Read committed and repeatable read | Snapshots, history, R3, R13, R14 |
+| Read committed and repeatable read | Snapshots, history, R3, R13, R14, R41, R42 |
 | Refuse levels we don't have | Not storage's job: S2-7 and S3-4 |
 | Confirmed means on disk | R1, R2, R10 |
 | A failed flush stops writes | "What a failed flush does" |

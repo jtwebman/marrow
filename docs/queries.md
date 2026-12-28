@@ -49,9 +49,11 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 ## Changing rows
 
 - **A statement never sees its own changes.** `INSERT .. SELECT` from the same table collects its rows first, and an `UPDATE` that changes the key finds all its rows first.
-- **Read committed:** each statement has its own snapshot. If someone changed a row after it, the statement waits for them, takes the row as it is now, checks `WHERE` again and works out the new values again.
+- **Read committed:** each statement has its own snapshot. If someone changed a row after it, the statement waits for them, takes the row as it is now, checks `WHERE` again and works out the new values again. If they gave it another key, it's followed there, however often it moved (R41 and R42 in `storage.md`). A row that was deleted is gone, even if another one has its key by now.
+- **Each row is changed once, though our own changes always show.** A row that the statement puts under a key further on could be met there again, or hide the row that its snapshot shows there. So a statement that changes keys finds all its rows first. Any other goes through the table as it changes it, until it has to follow a row to another key: then it finds the rest first too. Keys that it takes from a row someone else moved away or deleted are remembered, and that row, if it was found, is followed from there.
+- **`FOR UPDATE` and `ON CONFLICT` aren't there yet.** `FOR UPDATE` and its kin will need the same: lock, and on `Changed` follow the row with `Store.trace`, check the condition again and lock it under its new key. `Write.Lock` makes the row ours, so it shows under the new key too, and has to be minded as above. `ON CONFLICT DO UPDATE` finds its row by the key that clashed, and Postgres doesn't follow it: if it has moved by the time the lock is free, it starts again with the insert.
 - **Repeatable read:** one snapshot for the whole transaction, taken by its first query. A row that changed since gives `40001`.
-- **A row is its key.** If a row is deleted and another is put under the same key, that's the same row, changed.
+- **A row stays the same one when its key changes.** If a row is deleted and another is put under the same key, that's another row.
 - **Errors undo the statement.** Outside a transaction block that's everything. Inside one, the block can only be rolled back, or go back to a savepoint.
 - **`RETURNING`** tells about each row as soon as it's changed. It can name the row before and after the change as `old` and `new`, as in Postgres 18 and later. When the client's batch is full the statement pauses, and changes the rest once there's room.
 - **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`.
@@ -110,11 +112,9 @@ A statement that comes again with the same text isn't parsed or planned again.
 | When | Postgres | Marrow |
 |---|---|---|
 | Repeatable read: a key that was deleted after the snapshot is used again | Works, and the transaction may then see two rows with one primary key | `40001` |
-| Read committed: a row is deleted and put back under its key while an `UPDATE` waits for it | Changes nothing | Changes the row that's there now |
-| Read committed: the key of a row changes while an `UPDATE` or `DELETE` waits for it | Follows the row, and changes it if it still fits | It's another row now, so it's left alone |
 | A unique value is taken, and another transaction is changing other columns of that row | Waits, then `23505` | `23505` at once |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
-| Repeatable read: a row's key changed | "concurrent update" | "concurrent delete", with the same `40001` |
+| Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |
 | A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | Skips the row, if it uses the index | The same, but it may choose another index |
 | A partial index's condition has several parts, and one fails for a new row that another part rules out | Fails, if the failing part was written first | Works out the cheapest part first, so the row may go in |
 | Conditions contradict each other, as in `a * 2 = 0 and a * 2 = 29`, and working them out fails for some row | May notice, and read no rows | Reads them, and fails with `22003` |
