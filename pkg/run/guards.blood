@@ -1,0 +1,114 @@
+/// Who sees to it that a statement, and a function that asks the session, does only what its user may.
+///
+/// These name every kind there is, so a new one doesn't compile before somebody has said how it's guarded.
+namespace run
+
+@derive(Copy, Eq, Show)
+enum Guard {
+    /// Its plan has needs, and `check_needs` looks at them each time that it runs.
+    Plan
+    /// `catalog.Change` refuses whatever asked nothing.
+    Catalog
+    /// It asks by itself.
+    Itself
+    /// It reads and changes nothing that anyone owns, or leads to a statement that has a guard of its own.
+    Open
+    /// Nobody has seen to it yet, so it's only for superusers.
+    Shut
+}
+
+fn guard_of(x: sql.Stmt) -> Guard {
+    match x {
+        .Select { .. } | .Insert { .. } | .Update(_) | .Delete(_) | .Copy(_) => .Plan
+        .CreateTable(_) | .CreateIndex { .. } | .CreateSchema { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .CreateEnum { .. } | .AddLabel { .. } | .RenameLabel { .. } => .Catalog
+        .Alter { .. } | .Rename { .. } | .SetSchema { .. } | .SetOwner { .. } | .SetTypeOwner { .. } | .Comment(_) | .Drop { .. } | .Truncate { .. } | .LockTable { .. } => .Catalog
+        .CreateRole { .. } | .AlterRole { .. } | .RenameRole { .. } | .DropRole { .. } | .Grant { .. } | .DefaultRights { .. } | .ReassignOwned { .. } | .DropOwned { .. } => .Catalog
+        .Vacuum { .. } | .Analyze { .. } | .Set { .. } => .Itself
+        .Begin { .. } | .Commit { .. } | .Rollback { .. } | .Savepoint { .. } | .Release { .. } | .RollbackTo { .. } | .SetTransaction { .. } | .SetConstraints { .. } => .Open
+        .Prepare { .. } | .Execute { .. } | .Deallocate { .. } | .Discard { .. } | .Declare { .. } | .Fetch { .. } | .Close { .. } => .Open
+        .Listen { .. } | .Unlisten { .. } | .Notify { .. } | .Reset { .. } | .Show { .. } => .Open
+        .SetForRole { .. } | .Checkpoint { .. } | .Explain { .. } => .Shut
+    }
+}
+
+/// What someone must be allowed to do to get an answer.
+@derive(Copy, Eq, Show)
+enum Fee {
+    /// Everyone may ask, as in Postgres.
+    None
+    /// One of these rights on the sequence.
+    Sequence(u32)
+    /// One of these rights on the database.
+    Database(u32)
+    /// To become a role takes being a member of it.
+    Role
+}
+
+fn fee_of(a: calls.Asks) -> Fee {
+    match a {
+        .NextValue => .Sequence(catalog.MAY_USE | catalog.MAY_UPDATE)
+        .CurrentValue | .LastValue => .Sequence(catalog.MAY_USE | catalog.MAY_SELECT)
+        .SetValue => .Sequence(catalog.MAY_UPDATE)
+        .Size(.Database) => .Database(catalog.MAY_CONNECT)
+        .Configure => .Role
+        .Size(_) | .SerialSequence | .Name(_) | .Find(_) | .IsVisible(_) | .TypeName | .UserName | .Definition(_) | .Comment(_) | .IndexProperty | .Outline { .. } => .None
+        .Setting | .About(_) | .Process | .Since | .Transaction { .. } | .May(_) | .RowRules | .Clock(_) | .Draw(_) | .Sleep | .Label => .None
+        .Advise { .. } | .Unadvise { .. } | .UnadviseAll | .Notify | .ChannelNames | .NoticesUsed => .None
+    }
+}
+
+/// Whose rights count in what's running now: what follows from a foreign key is done by the owner of the table that has it.
+priv fn Client.actor(mut c: Client, s: store.Store, mut w: store.Worker, v: store.View) -> u32 fails { store.Stop, expr.Error } {
+    if c.doing is .Bond && c.bonds.changing() is .Some(table) { c.clerk.reader.owner_of(s, mut w, v, table)? } else { c.session.role }
+}
+
+/// What the one who acts may do with something, as things are now.
+priv fn Client.now_allowed(mut c: Client, s: store.Store, mut w: store.Worker, kind: sql.Granted, id: u32) -> u32 fails { store.Stop, expr.Error } {
+    let v = store.View { at: c.clerk.look(s, c.until), txn: c.txn.id }
+    let who = c.actor(s, mut w, v)?
+    let .Some(role) = c.clerk.reader.role_at(s, mut w, v, c.session, who)? else { return 0 }
+    let me = c.clerk.reader.kin(s, mut w, v, role.who())?
+    c.clerk.reader.rights_on(s, mut w, v, me, kind, id)?
+}
+
+/// How many sequences' rights it remembers during a statement.
+priv const MOST_RIGHTS: u64 = 64
+
+/// Fails unless they may use the sequence in one of these ways.
+fn Client.pay_for_sequence(mut c: Client, s: store.Store, mut w: store.Worker, fee: Fee, id: u32, name: str) fails { store.Stop, expr.Error } {
+    let one_of = if fee is .Sequence(bits) { bits } else { 0 }
+    let at = c.clerk.look(s, c.until)
+    let who = c.actor(s, mut w, store.View { at, txn: c.txn.id })?
+    let may: Option<u32> = .None
+    for (whose, of, bits) in c.clerk.rights { if whose == who && of == id { may = .Some(bits) } }
+    let bits = if may is .Some(known) { known } else { c.now_allowed(s, mut w, .Sequence, id)? }
+    if may.is_none() {
+        if c.clerk.rights.len() == MOST_RIGHTS { c.clerk.rights.clear() }
+        c.clerk.rights.push((who, id, bits))
+    }
+    if bits & one_of == 0 { fail catalog.denied("sequence", name) }
+}
+
+fn Client.pay_for_database(mut c: Client, s: store.Store, mut w: store.Worker, fee: Fee) fails { store.Stop, expr.Error } {
+    let one_of = if fee is .Database(bits) { bits } else { 0 }
+    let may = c.now_allowed(s, mut w, .Database, catalog.DATABASE)?
+    c.clerk.look_away(s)
+    if may & one_of == 0 { fail catalog.denied("database", c.session.database) }
+}
+
+/// Whether they may clean this up. An index or a sequence takes its owner.
+fn Client.may_tidy(mut c: Client, s: store.Store, mut w: store.Worker, x: catalog.Named) -> bool fails { store.Stop, expr.Error } {
+    let (kind, id): (sql.Granted, u32) = match x {
+        .Table { table } => (.Table, table.id)
+        .Index { table, .. } => (.Table, table)
+        .Sequence { id, .. } => (.Sequence, id)
+        .System { .. } => (.Table, 0)
+    }
+    let v = store.View { at: c.clerk.look(s, c.until), txn: c.txn.id }
+    let .Some(role) = c.clerk.reader.role_at(s, mut w, v, c.session, c.session.role)? else { return false }
+    let me = c.clerk.reader.kin(s, mut w, v, role.who())?
+    if me.is_super { return true }
+    if x is .System { .. } { return false }
+    if me.has(c.clerk.reader.owner_of(s, mut w, v, id)?) || me.has(c.clerk.reader.owner_of(s, mut w, v, catalog.DATABASE)?) { return true }
+    x is .Table { .. } && c.clerk.reader.rights_on(s, mut w, v, me, kind, id)? & catalog.MAY_MAINTAIN != 0
+}
