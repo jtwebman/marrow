@@ -111,6 +111,40 @@ copy t from stdin;
 2
 \.
 ====
+create table p (a int primary key, up int references p);
+create table k (i int primary key, a int references p on delete cascade);
+copy p from stdin;
+1	2
+2	3
+3	\N
+\.
+copy k from stdin;
+1	1
+2	3
+3	\N
+\.
+update p set up = null;
+delete from p where a = 3;
+select * from k order by i;
+begin;
+copy k (a, i) from stdin (format csv);
+2,4
+,5
+\.
+commit;
+select * from k order by i;
+copy k from stdin;
+6	1
+7	9
+8	8
+\.
+====
+create table p (a int primary key, up int references p);
+copy p from stdin;
+1	2
+2	3
+\.
+====
 copy nope from stdin;
 ====
 create table t (a int); copy t (b) from stdin;
