@@ -816,7 +816,8 @@ Before step 5, because everything should work before we test connections and spe
 - status: doing
 - landed 2026-12-28: `OVER`, `WINDOW`, every frame, the ranking functions, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and aggregates over windows. How: `docs/queries.md`, "Window functions".
 - landed 2026-12-28: rows that leave a frame are taken out of `count`, `sum`, `avg`, `min`, `max` and the like.
-- left: `IGNORE NULLS` (`0A000` until then; it's written on the branch `changes-nulls` and waits for Blood issue 2264, types nested more than 64 deep), `row_number() <= n` without sorting everything, and `max` of a moving frame whose rows come in falling order.
+- landed 2026-12-28: `row_number()`, `rank()` or `dense_rank()` `<= n` around a window query, and `LIMIT`, keep only the first rows while sorting (`pkg/run/heads.blood`).
+- left: `IGNORE NULLS` (`0A000` until then; it's written on the branch `changes-nulls` and waits for Blood issue 2264, types nested more than 64 deep), and `max` of a moving frame whose rows come in falling order.
 - deps: S6-2
 - do: `OVER`, `WINDOW`, every frame, and the built-in functions.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with partitions that don't fit in memory.
