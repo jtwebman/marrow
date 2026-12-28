@@ -310,6 +310,10 @@ def expr(n):
         out = group("case", expr(n["arg"]) if n["arg"] else "", *whens, otherwise)
     elif kind == "COALESCEEXPR":
         out = group("coalesce", *exprs(n["args"]))
+    elif kind == "GROUPINGFUNC":
+        out = group("grouping", *exprs(n["args"]))
+    elif kind == "GROUPINGSET":
+        out = group({0: "set", 2: "rollup", 3: "cube", 4: "sets"}[int(n["kind"])], *exprs(n["content"]))
     elif kind == "MINMAXEXPR":
         out = group(["greatest", "least"][int(n["op"])], *exprs(n["args"]))
     elif kind == "TYPECAST":
@@ -387,8 +391,8 @@ def source(n):
         return table(n)
     if kind == "RANGESUBSELECT":
         return group("from-lateral" if n["lateral"] == "true" else "from-select", select(n["subquery"]), alias(n["alias"]))
-    if kind == "RANGEFUNCTION" and n["ordinality"] == n["is_rowsfrom"] == "false" and not n["coldeflist"]:
-        return group("from-function", expr(n["functions"][0][0]), alias(n["alias"]))
+    if kind == "RANGEFUNCTION" and not n["coldeflist"] and not any(f[1] for f in n["functions"]):
+        return group("from-function", *[expr(f[0]) for f in n["functions"]], flag(n["ordinality"], "ordinality"), alias(n["alias"]))
     if kind == "JOINEXPR":
         how = ["join", "left-join", "full-join", "right-join"][int(n["jointype"])]
         using = ""
@@ -440,7 +444,7 @@ def select(n):
         if distinct is not None:
             distinct = ":distinct" if distinct == [None] else ":distinct-on (" + " ".join(exprs(distinct)) + ")"
         body = [distinct, targets("targets", n["targetList"]), sources("from", n["fromClause"]), optional("where", n["whereClause"]),
-                labelled("group", "(" + " ".join(exprs(n["groupClause"])) + ")" if n["groupClause"] else ""),
+                labelled("group-distinct" if n["groupDistinct"] == "true" else "group", "(" + " ".join(exprs(n["groupClause"])) + ")" if n["groupClause"] else ""),
                 optional("having", n["havingClause"])]
     return group("select", withs(n), *body, sorts(n["sortClause"]), optional("offset", n["limitOffset"]), optional("limit", n["limitCount"]),
                  ":with-ties" if n["limitOption"] == "1" else "", *locks)
@@ -496,11 +500,31 @@ def sequence_options(items):
     return out
 
 
+ACTIONS = {"a": "", "r": "restrict", "c": "cascade", "n": "set-null", "d": "set-default"}
+
+
+def foreign_key(c):
+    if c["fk_with_period"] == "true" or c["pk_with_period"] == "true" or c["is_enforced"] == "false":
+        raise Unknown("constraint")
+    columns = lambda k: name_list(c[k]) if c[k] else ""
+    action = lambda k: ACTIONS[c[k] if c[k] in ACTIONS else chr(int(c[k]))]
+    out = "foreign" + columns("fk_attrs") + " " + table(c["pktable"]) + columns("pk_attrs")
+    if c["fk_matchtype"] in ("f", "102"):
+        out += " :full"
+    for label, k in (("on-update", "fk_upd_action"), ("on-delete", "fk_del_action")):
+        out += f" :{label} {action(k)}" if action(k) else ""
+    out += columns("fk_del_set_cols")
+    for label, k in (("deferrable", "deferrable"), ("deferred", "initdeferred"), ("not-valid", "skip_validation")):
+        out += f" :{label}" if c[k] == "true" else ""
+    return out
+
+
 def constraint(c):
     kind = int(c["contype"])
     keys = name_list(c["keys"]) if c["keys"] else ""
-    plain = {"deferrable": "false", "initdeferred": "false", "skip_validation": "false", "is_no_inherit": "false",
-             "without_overlaps": "false", "including": None, "indexname": None, "indexspace": None}
+    plain = {"is_no_inherit": "false", "without_overlaps": "false", "including": None, "indexname": None, "indexspace": None}
+    if kind != 9:
+        plain |= {"deferrable": "false", "initdeferred": "false", "skip_validation": "false"}
     if any(c[k] != v for k, v in plain.items()) or (kind == 5 and c["is_enforced"] == "false"):
         raise Unknown("constraint")
     if kind == 0:
@@ -520,6 +544,10 @@ def constraint(c):
         return group("constraint", ":name " + word(c["conname"]) if c["conname"] is not None else "", rule) + at(c)
     elif kind == 4:
         rule = "generated " + (":stored " if c["generated_kind"] in ("s", "115") else "") + expr(c["raw_expr"])
+    elif kind == 9:
+        rule = foreign_key(c)
+    elif 10 <= kind <= 13:
+        rule = ["deferrable", "not-deferrable", "initially-deferred", "initially-immediate"][kind - 10]
     else:
         raise Unknown("constraint")
     return group("constraint", ":name " + word(c["conname"]) if c["conname"] is not None else "", rule,

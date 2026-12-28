@@ -538,13 +538,13 @@ Before step 5, because everything should work before we test connections and spe
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), joins of up to 5 tables run within the memory budget with inputs that don't fit in it, and nobody starts over after a stop.
 
 ### S6-2 Grouping
-- status: doing
+- status: done
 - deps: S6-1
 - do: `GROUP BY`, `HAVING`, `DISTINCT`, aggregates with `DISTINCT`, `FILTER` and `ORDER BY`, `ROLLUP`, `CUBE` and `GROUPING SETS`.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with more groups than fit in memory.
 - how: the rows go through `Sorter` by the grouping columns, which already goes to disk past its share of memory, and the reader sums up one group at a time as they come out. If a key gives that order, nothing is sorted. `DISTINCT` is the same without totals. Groups in memory by hash come after that, where measuring shows that they're faster.
 - order of work: 1. `GROUP BY` with columns, positions, output names and expressions, `HAVING`, and columns that a grouped primary key settles. 2. `SELECT DISTINCT` and `DISTINCT ON`. 3. `DISTINCT` and `ORDER BY` inside aggregates, `array_agg` and `string_agg`. 4. `ROLLUP`, `CUBE`, `GROUPING SETS`. Each with random comparisons.
-- note: 1 to 3 are done (2026-12-28): also `json_agg`, `jsonb_agg` and those that make objects, with `_strict`. Then `bool_and`, `bool_or`, `every`, `bit_and`, `bit_or`, `bit_xor`, `any_value`, the variances and deviations, and those over pairs (`corr`, `regr_slope` ..). `_unique` is `0A000`. `KIND=aggregates scripts/sql-diff.sh SEED COUNT` compares random ones (`scripts/aggregate_scripts.py`). Not run on Linux or the Mac as a full set. 4 is next.
+- note: 1 to 4 are done (2026-12-28): also `json_agg`, `jsonb_agg` and those that make objects, with `_strict`. Then `bool_and`, `bool_or`, `every`, `bit_and`, `bit_or`, `bit_xor`, `any_value`, the variances and deviations, and those over pairs (`corr`, `regr_slope` ..). `_unique` is `0A000`. `KIND=aggregates scripts/sql-diff.sh SEED COUNT` compares random ones (`scripts/aggregate_scripts.py`). Not run on Linux or the Mac as a full set. Left, all `0A000`: `_unique`, aggregates and `GROUPING` of the query around (`(SELECT grouping(a))`), aggregates in the `ORDER BY` of `VALUES`, and `ORDER BY .. USING`. Sets that are the start of one another, as in `ROLLUP`, could share one sort: that's for when speed is measured.
 - note: `FEW_TAPES` in `pkg/run/sorter.blood` keeps 17 KB for tapes, so a share below about 5 blocks makes a tape of each row. Real blocks are 8 KB or more, so it only shows in tests. Lowering it makes merging many tapes much slower.
 
 ### S6-3 Subqueries and set operations
@@ -580,7 +580,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
-- status: todo
+- status: doing
+- landed 2026-12-28: `unnest` (also of several arrays), `generate_series`, `generate_subscripts`, `string_to_table`, `json(b)_array_elements(_text)`, `json(b)_each(_text)` and `json(b)_object_keys`, in `FROM` with `WITH ORDINALITY` and `ROWS FROM`, and among the outputs. `VARIADIC` in calls. How it works: `docs/queries.md`. `scripts/sql-diff.sh SEED COUNT rows` asks random ones.
+- left: an array of 2.2 MB in a table takes 8.4 MB to take apart among the outputs and 12.6 MB in `FROM` (reading it alone: 4.2 MB), so it's copied on the way. No test yet that shows `53200` for one that's too long. `scripts/sql-diff.sh 1 80` differs in one statement, for which stock is to blame: in the whole run it misses a deadlock (`create index` against a waiting `delete`) that it does find when the script runs alone. So the saved answers are from seed 2. `json_each` among the outputs needs whole rows as values. The tools in `docs/compat.md` that wait for 3b weren't run again.
+- to know: a new one needs a line in `ROW_SOURCES`, and `regexp_matches` and `regexp_split_to_table` come with S4-3i.
 - deps: S6-1, S4-3g
 - do: `generate_series` for numbers and times, `unnest`, `generate_subscripts` and `regexp_matches` in `FROM`, with `WITH ORDINALITY`, and among the outputs. Apps fill the gaps in a report with the first, and insert many rows at once with `INSERT .. SELECT unnest($1), unnest($2)`.
 - do: `VARIADIC` in calls too, such as `concat(VARIADIC names)`.
@@ -605,11 +608,17 @@ Before step 5, because everything should work before we test connections and spe
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
 
-### S6-6 `ON CONFLICT` and `MERGE`
-- status: todo
+### S6-6 `ON CONFLICT`
+- status: doing
 - deps: S6-1
-- do: `DO NOTHING`, `DO UPDATE` with a target or constraint, and `MERGE`.
-- done when: many threads that insert the same keys lose nothing and never get `23505` from it.
+- do: `DO NOTHING`, `DO UPDATE` with a target or constraint, `excluded`, `WHERE` and `RETURNING`.
+- done when: many threads that insert the same keys lose nothing and never get `23505` from it, and random statements give the same as stock.
+
+### S6-6b `MERGE`
+- status: todo
+- deps: S6-6
+- do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
+- done when: random statements give the same as stock, also while others change the same rows.
 
 ### S6-6b `LISTEN` and `NOTIFY`
 - status: todo

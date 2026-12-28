@@ -157,7 +157,13 @@ def derived(r, tables, used, depth):
     return Item(text, {alias: columns}, columns)
 
 
+# Makes a function that gives rows, while a script is made that is to have some.
+CALLS = None
+
+
 def leaf(r, tables, used, depth=0):
+    if CALLS and r.random() < 0.4:
+        return CALLS(used)
     if r.random() < 0.15 and depth < 3:
         return derived(r, tables, used, depth)
     t = r.choice(tables)

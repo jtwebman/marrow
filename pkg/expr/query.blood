@@ -102,7 +102,10 @@ priv fn Binder.read_item(mut b: Binder, mut f: Froms, id: sql.Id<sql.From>) -> (
             let (item, condition) = b.join(x, y, kind, on, from.alias)?
             (f.add(.Join { kind, left: l, right: r, on: condition }, item.tables), item)
         }
-        .Function { .. } => fail b.cannot("functions in FROM", from.at)
+        .Function { calls: list, ordinality } => {
+            let item = b.add_table(b.rows_table(from, list, ordinality)?)
+            (f.add(.Table { at: item.tables[0] }, item.tables), item)
+        }
         .Table { .. } => {
             let t = if b.ast.with_named(id) is .Some(w) { renamed(b.ast, id, b.table_with(w, id)?)? } else { b.named_table(id)? }
             let item = b.add_table(move t)
@@ -155,7 +158,11 @@ priv fn Binder.view_query(mut b: Binder, view: u32) -> u64 fails { Error } {
 
 /// Gives a table the alias it has in a FROM.
 pub fn renamed(ast: sql.Ast, id: sql.Id<sql.From>, move t: Table) -> Table fails { Error } {
-    let .Some(a) = ast.from(id).alias else { return t }
+    with_alias(ast, move t, ast.from(id).alias)?
+}
+
+fn with_alias(ast: sql.Ast, move t: Table, given: Option<sql.Alias>) -> Table fails { Error } {
+    let .Some(a) = given else { return t }
     let alias: str = ast.text(a.name).to_owned()
     if a.columns.len.to_u64() > t.columns.len() {
         fail broken("42P10", "table \"$alias\" has ${t.columns.len()} columns available but ${a.columns.len} columns specified", 0)
@@ -169,18 +176,7 @@ pub fn renamed(ast: sql.Ast, id: sql.Id<sql.From>, move t: Table) -> Table fails
 priv fn Binder.derived_table(mut b: Binder, select: sql.Id<sql.Select>, lateral: bool, from: sql.From) -> Table fails { Error } {
     let inner = if lateral { b.lateral_query(select)? } else { b.inner_query(select, false, true)? }
     let columns: Vec<Column> = b.now.inner[inner].columns.clone()
-    let t = Table { schema: "", name: "unnamed_subquery", columns, origin: .Query { at: inner.to_u32() } }
-    let .Some(a) = from.alias else {
-        t.nameless = true
-        return t
-    }
-    let alias: str = b.ast.text(a.name).to_owned()
-    if a.columns.len.to_u64() > t.columns.len() {
-        fail broken("42P10", "table \"$alias\" has ${t.columns.len()} columns available but ${a.columns.len} columns specified", 0)
-    }
-    for i in 0..a.columns.len { t.columns[i].name = b.ast.name(a.columns, i).to_owned() }
-    t.alias = .Some(alias)
-    t
+    with_alias(b.ast, Table { schema: "", name: "unnamed_subquery", columns, nameless: from.alias.is_none(), origin: .Query { at: inner.to_u32() } }, from.alias)?
 }
 
 // ---- the rest of a SELECT ----
@@ -195,6 +191,13 @@ pub struct Targets {
 
 pub fn Targets.new() -> Targets { Targets { names: [], values: [], origins: [] } }
 
+/// Adds an output that isn't a column of any table.
+pub fn Targets.add(mut t: Targets, name: str, x: Bound) {
+    t.names.push(name.clone())
+    t.values.push(x)
+    t.origins.push((0, 0))
+}
+
 /// What to sort by, and which output that is, if any.
 @derive(Copy)
 pub struct SortItem { pub at: Option<u64>, pub value: Bound, pub order: types.SortOrder }
@@ -208,6 +211,10 @@ pub struct Checked {
     pub lists: Option<Vec<Vec<Bound>>>
     /// For UNION and the like.
     pub set: Option<SetOf>
+    /// For functions that give rows, whose columns are the scope's first table.
+    pub rows: Option<RowsFrom>
+    /// The nodes of all functions that give rows, for `Tree.rows_among`. They count even if nobody reads their outputs.
+    pub sets: Vec<u32>
     pub filter: Option<Bound>
     pub having: Option<Bound>
     /// Without a GROUP BY there are none, though there may be aggregates.
@@ -222,7 +229,7 @@ pub struct Checked {
 }
 
 pub fn Checked.new(move targets: Targets) -> Checked {
-    Checked { targets, froms: .None, lists: .None, set: .None, filter: .None, having: .None, groups: .None, is_total: false, sort: [], shared: 0, limit: .None, offset: .None }
+    Checked { targets, froms: .None, lists: .None, set: .None, rows: .None, sets: [], filter: .None, having: .None, groups: .None, is_total: false, sort: [], shared: 0, limit: .None, offset: .None }
 }
 
 /// Whether every output counts, even one that nobody reads: rows are told apart by all of them.
@@ -292,14 +299,14 @@ pub fn Binder.refuse_parts(b: Binder, s: sql.Select) fails { Error } {
 /// Checks everything after the FROM. Outputs that nothing gave a type become text if they're `settled`.
 pub fn Binder.check_rest(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -> Checked fails { Error } {
     let s = b.ast.select(id)
-    let .Query { targets, filter, having, group_by, .. } = s.body else { fail unsupported("this query", 0) }
+    let .Query { targets, filter, having, group_by, distinct_groups, .. } = s.body else { fail unsupported("this query", 0) }
     let c = Checked.new(b.check_targets(targets, .Target)?)
     let names = c.targets.names.clone()
     let values = c.targets.values.clone()
     if filter is .Some(f) { c.filter = .Some(b.condition(f, .Where)?) }
     if having is .Some(h) { c.having = .Some(b.condition(h, .Having)?) }
     c.sort = b.check_sort(s.order_by, names, mut values)?
-    let keys = b.check_groups(group_by, names, mut values)?
+    let (keys, sets) = b.check_groups(group_by, names, mut values)?
     c.shared = b.check_distinct(id, names, mut values, mut c.sort)?
     b.check_limits(s, mut c)?
     if settled { for i in 0..values.len() { values[i] = b.settle(values[i])? } }
@@ -310,10 +317,11 @@ pub fn Binder.check_rest(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -
         let all = values.clone()
         for k in c.sort { if k.at is .None { all.push(k.value) } }
         if c.having is .Some(h) { all.push(h) }
-        let g = b.group(keys, all)?
-        if group_by.len > 0 { c.groups = .Some(g) }
+        let g = b.group(keys, sets, distinct_groups, all)?
+        if !g.by.is_empty() || !g.sets.is_empty() { c.groups = .Some(g) }
     }
     c.is_total = total || group_by.len > 0
+    c.sets = b.find_rows(values, c.sort)
     b.refuse_aggregates_in_round()?
     let width = values.len()
     for k in c.sort { if k.at is .None { width += 1 } }
@@ -362,11 +370,22 @@ priv fn Binder.sorted_value(mut b: Binder, id: sql.Id<sql.Expr>, names: [str], m
     (at, x)
 }
 
-/// The values that rows of one group have in common.
-priv fn Binder.check_groups(mut b: Binder, items: sql.List<sql.Expr>, names: [str], mut values: Vec<Bound>) -> Vec<Bound> fails { Error } {
-    let out: Vec<Bound> = []
+/// The values that rows of one group have in common, and for each grouping set which of them.
+priv fn Binder.check_groups(mut b: Binder, items: sql.List<sql.Expr>, names: [str], mut values: Vec<Bound>) -> (Vec<Bound>, Vec<Vec<u32>>) fails { Error } {
+    let keys: Vec<Bound> = []
+    let sets: Vec<Vec<u32>> = [[]]
+    for i in 0..items.len {
+        let more = b.sets_of(b.ast.item(items, i), names, mut values, mut keys)?
+        sets = b.crossed(move sets, more)?
+    }
+    (keys, sets)
+}
+
+/// Adds the values that an item stands for to `keys`, and answers where they are.
+fn Binder.keys_in(mut b: Binder, item: sql.Id<sql.Expr>, names: [str], mut values: Vec<Bound>, mut keys: Vec<Bound>) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
     let all: Vec<sql.Id<sql.Expr>> = []
-    for i in 0..items.len { add_group_items(b.ast, b.ast.item(items, i), mut all) }
+    add_group_items(b.ast, item, mut all)
     for id in all {
         let is_column = b.ast.expr(id) is .Column { names: path, star: false } && path.len == 1 && b.is_input(b.ast.name(path, 0), id)?
         let at: Option<u64> = if is_column { .None } else { b.output_meant(id, names, values, "GROUP BY")? }
@@ -375,7 +394,8 @@ priv fn Binder.check_groups(mut b: Binder, items: sql.List<sql.Expr>, names: [st
         let x = b.settle(bound)?
         if at is .Some(n) { values[n] = x }
         if x.of is .Some(of) && !of.has_equality() { fail b.error("42883", "could not identify an equality operator for type ${of.name()}", b.ast.start(id)) }
-        out.push(x)
+        out.push(keys.len().to_u32())
+        keys.push(x)
     }
     out
 }
