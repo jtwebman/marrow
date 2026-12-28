@@ -60,18 +60,18 @@ def main():
     code[0] = 255
     assert sorted(c for oid, c in code.items() if oid) == list(range(len(code) - 1))
     out = [NOTICE + "namespace expr", ""]
-    out += ["/// Our own types come first, in the order of `types.ALL`, then the arrays of them. A code is a place in this table.", "priv const ARRAYS: u8 = %d" % (len(OURS) // 2), "priv const UNKNOWN: u8 = %d" % OURS.index("unknown")]
+    out += ["/// Our own types come first, in the order of `types.ALL`, then the arrays of them. A code is a place in this table.", "priv const ARRAYS: u32 = %d" % (len(OURS) // 2), "priv const UNKNOWN: u32 = %d" % OURS.index("unknown")]
     for t in ("any", "anyarray", "anyelement", "anynonarray", "anyenum", "anyrange", "anymultirange", "anycompatible", "anycompatiblearray",
               "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange", "record"):
         found = [c for oid, c in code.items() if oid and types[oid][0] == t]
         if found:
-            out.append(f"priv const {t.upper()}: u8 = {found[0]}")
+            out.append(f"priv const {t.upper()}: u32 = {found[0]}")
     rows = sorted((c, *types[oid]) for oid, c in code.items() if oid)
     out += ["", f"priv const KINDS: [TypeInfo; {len(rows)}] = ["]
     out += [f"""    TypeInfo {{ name: "{shown.replace('"', chr(92) + '"')}", category: '{cat}', preferred: {str(best).lower()} }},""" for _, _, shown, cat, best in rows]
     out += ["]", "", "/// Casts from a type of ours that happen without being written."]
     pairs = [(code[a], code[b]) for a, b in casts if a in code and b in code and code[a] < OURS.index("unknown")]
-    out += [f"priv const IMPLICIT: [(u8, u8); {len(pairs)}] = ["]
+    out += [f"priv const IMPLICIT: [(u32, u32); {len(pairs)}] = ["]
     out += ["    " + " ".join(f"({a}, {b})," for a, b in pairs[i:i + 12]) for i in range(0, len(pairs), 12)] + ["]", ""]
     first = {}
     for i, row in enumerate(operators):
