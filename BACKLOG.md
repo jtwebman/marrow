@@ -486,6 +486,15 @@ None right now.
 - do: a way to read tables that are made up as they're read from our own catalog, and never stored (`plan.md`), with `pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_index` and `pg_constraint` on it, and `regclass`. `pgbench -i` asks `pg_class` for the `relkind` of each table it fills and stops if it gets no answer. Joins come with S6.
 - done when: queries of one of them give the same as stock for the same tables, apart from numbers that differ by nature.
 
+### S4-3c1 Definitions as text, as tools read them
+- status: doing
+- deps: S3-4d
+- do: defaults, checks, generated columns, constraints and indexes as the text that `pg_get_expr`, `pg_get_constraintdef` and `pg_get_indexdef` show, because tools compare it with their own schema.
+- done when: random tables have the same text as stock, and it's in the full set.
+- note: all of it is written and the same as stock (`scripts/spell-diff.sh`); only the full set hasn't run yet. `Table.default_text`, `condition_text`, `rule_text`, `rule_index_text`, `index_text`, `key_text` and `index_condition_text` (`pkg/catalog/spelled.blood`) are what the SQL functions call. `expr.Spelling` has the reader's zone, the schemas they needn't name, the sequences' names as SQL writes them, and the budget. A default that's only null has no text, and stock has no row in `pg_attrdef` for it.
+- note: for S6-7, `rule_text` gets one more case.
+- note: the text comes from the checked tree and from notes that the binder keeps only after `keep_spelling` (`pkg/expr/spelled.blood`). A new kind of node for an operator needs its name in `operator_name`, and a new kind of expression a case in `Tree.pieces`: without one it's `0A000`, never a wrong text. Then add it to `CHECKS` in `scripts/spell_diff.py`.
+
 ### S4-3d `ALTER TABLE .. ADD PRIMARY KEY`
 - status: todo
 - deps: S3-4d, S4-2
