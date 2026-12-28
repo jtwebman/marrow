@@ -458,6 +458,61 @@ txt = 'a\\b'
 txt = 'O''Neil'
 txt = $$x$$
 txt = U&'\\0061'
+array_length('1 2'::int2vector, 1) = 2
+1 = any ('1 2'::int2vector)
+'1 2'::int2vector = '1 2'
+array_append('1 2'::oidvector, 3::oid) is null
+array_remove('1 2'::oidvector, 3::oid) is null
+array_position('1 2'::oidvector, 3::oid) is null
+array_cat('1 2'::oidvector, '1 2'::oidvector) is null
+array_ndims('1 2'::oidvector) is null
+cardinality('1 2'::int2vector) is null
+trim_array('1 2'::int2vector, 1) is null
+array_to_string('1 2'::int2vector, ',') is null
+'1 2'::int2vector @> array[1::int2]
+'1 2'::oidvector && '1 2'::oidvector
+'1 2'::oidvector || 1::oid is null
+('1 2'::oidvector)[0] = 1
+'1 2'::oidvector < '1 3'
+b and (b and b) and b
+(b or b) or (b or b)
+((b and b) and b) and b
+b and (b or b and b) or b
+(i4 between 1 and 2) and b
+(i4 between 1 and 2 and b) and i8 > 0
+not (i4 between symmetric 1 and 2)
+(i4 in (1, i8)) or b
+(i4 not in (1, i8)) and b
+(b and (case when b then case i4 when 1 then b else (case when b then b end) end else b and case when b then b end end))
+case when case when case when case when case when case when case when case when case when case when case when case when b then b end then b end then b end then b end then b end then b end then b end then b end then b end then b end then b end then b end
+case when b then array[case when b then 1 end] end = ai
+coalesce(case when b then 1 end, 2) > 0
+(case when b then ai end)[1] = 1
+(case when b then ai end)[case when b then 1 end] = 1
+upper(txt)::varchar(5) = 'x'
+(ai::text)::varchar(20) = 'x'
+(vc || 'a')::varchar(20) = 'x'
+i4::numeric(10,2)::text = 'x'
+cast(ts as date) = dt
+ts::timestamp(0) = ts
+tz::timestamptz(0) = tz
+tm::time(0) = tm
+iv::interval(0) = iv
+iv::interval day = iv
+(interval '1 day 2 s' day)::interval = iv
+(interval '1 day 2 s' day)::interval hour = iv
+interval '1 day 2 s' day = iv
+array[interval '1 day' day, iv] is null
+null::interval day = iv
+ch::char(2) = 'x'
+bp::char(4) = 'x'
+('x'::char(3))::char(5) = bp
+('x'::char(3))::bpchar = bp
+('x'::varchar(3))::varchar = vc
+('x'::varchar(3))::text = vc
+1.5::numeric(5,2) = num
+(1.5::numeric(5,2))::numeric = num
+(1.5::numeric(5,2))::numeric(5,3) = num
 """.strip("\n").split("\n")
 
 INDEXES = ["i4", "i4 + 1", "lower(txt)", "lower(vc)", "coalesce(i4, 1)", "nullif(i4, 1)", "greatest(i4, 1)", "case when b then 1 end", "i4::text", "txt::varchar(5)", "text(i4)", "txt collate \"C\"", "lower(txt) collate \"C\"", "ai[1]", "array[i4]", "jb ->> 'a'", "(jb ->> 'a')::int", "jb['a']", "i4 is null", "i4 > 0", "i4 in (1, 2)", "ts at time zone 'UTC'", "extract(year from ts)", "date_trunc('day', ts)", "substring(txt from 1)",
@@ -609,7 +664,7 @@ def main():
                     compared += 1
                     if left.get(name) != right.get(name):
                         wrong += 1
-                        if wrong <= 40:
+                        if wrong <= 80:
                             pairs = [(x, y) for x, y in zip(left.get(name) or [None], right.get(name) or [None]) if x != y]
                             print("%s\n  stock: %s\n  ours:  %s\n" % (asked[name], *(pairs or [(left.get(name), right.get(name))])[0]))
                 kept.append((s, "\t".join(["spelled"] + [esc(x) for n in left for x in left[n] if n in asked])))
@@ -621,7 +676,7 @@ def main():
                 kept.append((s, a))
                 if a != b:
                     wrong += 1
-                    if wrong <= 40:
+                    if wrong <= 80:
                         print("%s\n  stock: %s\n  ours:  %s\n" % (s, a, b))
             elif a.startswith("ok") and b.startswith("ok"):
                 kept.append((s, "ok"))
