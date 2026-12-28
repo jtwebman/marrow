@@ -357,7 +357,8 @@ None right now.
 - done when: psycopg and node-postgres pass a test program using parameters, transactions and every step 3 type.
 
 ### S3-4f Half-read queries that must be held
-- status: todo
+- status: done
+- note: done with S4-2b, in another way: they aren't held at all, but go on with the old rows (`docs/cursors.md`). Only `SCROLL`, `WITH HOLD` and statements that can't stop halfway keep rows, in a `Rack` that goes on in the temporary file (`pkg/run/stand.blood`).
 - deps: S3-4d
 - do: when other work of the same connection has to wait for a query that's half read, its rows are kept in memory and fail with `53200` when there are many (`Host.keep_rows`, `docs/server.md`). Keep them in a `Spool`.
 - done when: a huge query that's read in pieces between other statements arrives whole, within the memory limit.
@@ -378,10 +379,17 @@ None right now.
 - done when: every step of every app gives the same as with stock. Until then this stays `doing` and is run again after each task that it waits for.
 
 ### S4-2b `PREPARE`, `DECLARE` and `DISCARD`
-- status: todo
+- status: done
+- note: `docs/prepared.md` and `docs/cursors.md`; `pkg/run/prepared.blood` and `cursors.blood`. `run.Client` keeps prepared statements, cursors and portals for the library and the server, so `Host` doesn't any more. An open query doesn't see later changes of its own transaction (`Run.pin`), so nothing is read ahead of them. `KIND=prepared` and `KIND=cursors scripts/sql-diff.sh` compare them, and `scripts/serve-diff.sh` mixes them with the protocol's.
 - deps: S4-2, S3-4d
 - do: `PREPARE` and `EXECUTE` as SQL on what `Parse` made, `DECLARE`, `FETCH`, `MOVE` and `CLOSE` on portals (psycopg's named cursors, `pg_dump`), and `DISCARD ALL`, which pools send. Rows that a half-read query must hold go to the temporary file.
 - done when: psycopg's named cursors and random scripts with these statements give the same as stock.
+
+### S4-2e `WHERE CURRENT OF`
+- status: todo
+- deps: S4-2b
+- do: `UPDATE` and `DELETE .. WHERE CURRENT OF` a cursor, for simple queries on one table. The cursor must know which row it's at, and the row must still be the one that it showed, or nothing is changed. It's `0A000` until then. Few programs use it: PL/pgSQL does most.
+- done when: random scripts give the same as stock.
 
 ### S4-3a `char(n)`
 - status: done

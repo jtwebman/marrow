@@ -48,6 +48,10 @@ pub enum Reply {
     Wants
     /// Call `step` again once the reason is gone, or `refuse` if it can't go.
     Stopped { stop: store.Stop }
+    /// It's a PREPARE or DECLARE: call `prepare`, then `step` again.
+    Prepares
+    /// Read that statement and call `execute`, then `step` again.
+    Executes { of: Prepared }
     /// Call `step` again once that's done.
     End { how: Ending }
     /// The transaction is undone already as far as it has to be.
@@ -94,16 +98,31 @@ pub struct Client {
     reads_ahead: bool
     /// A COMMIT waits for deferred checks, and says whether another transaction follows.
     ends: Option<bool>
-    /// The session has the prepared statement that's to go.
-    may_deallocate: bool
-    /// What was begun this deep in the transaction, or deeper, is over.
-    undone: Option<u64>
+    pub prepared: Statements
+    pub cursors: Vec<Cursor>
+    /// What becomes of the running query instead of giving its rows, and which rows of a cursor are being fetched.
+    opens: Option<Opening>
+    trip: Option<Trip>
+    /// What the client wants the columns of a FETCH as, all as text if it's empty.
+    pub fetched_as: Vec<i16>
+    /// Rows that aren't for the client, how many of them are kept already, and how many more the cursor's query may give.
+    pending: Batch
+    stowed: u64
+    wanted: u64
+    /// The portal that keeps what the running statement gives.
+    keeps_for: Option<u64>
+    naming: Option<Naming>
+    prepares: Option<Kind>
+    calling: Option<Calling>
+    /// Names of types that a view of the session shows.
+    naming_types: Vec<(u32, str)>
     most_memory: u64
     /// The memory that the running statement's plan has, what the client knows about tables, and its transaction block.
     paid: u64
     paid_tables: u64
     paid_block: u64
     paid_settings: u64
+    paid_args: u64
     /// What a statement whose plan was too big to stay turned out to give.
     outline: Option<Promise>
     most_looks: Option<u64>
@@ -164,7 +183,7 @@ priv enum Copied { No, Begun, Going }
 priv enum Answer { Tag { tag: str }, Error { error: expr.Error } }
 
 @derive(Copy)
-priv enum Phase { Start, Meet, Show, Look, Tidy, Defer, Run, Bond, Change, Finish, Say }
+priv enum Phase { Start, Meet, Show, Look, Keep, Call, Fill, Fetch, Tidy, Defer, Run, Bond, Change, Finish, Say }
 
 /// After so many rows found by key, a join reads the whole table instead. It goes by the table's size otherwise.
 pub fn Client.limit_looks(mut c: Client, n: u64) { c.most_looks = .Some(n) }
@@ -176,7 +195,7 @@ pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     all.at_login("transaction_timeout", "0")
     Client {
         session, settings: all, settles: .None, shown: .None, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: Usual { modes, limits: Limits { statement: 0, lock: 0, transaction: 0, idle_in: 0, idle: 0 } }, keeps_time: false, ended: 0, kept: .None, savepoints: [], cache: catalog.Cache.of(most_memory / 256), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
-        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, ends: .None, may_deallocate: false, undone: .None, known: .None, most_memory, most_looks: .None, paid: 0, paid_tables: 0, paid_block: 0, paid_settings: 0, outline: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, sources: Sources {}, unsure: [], must_check: false, planned: .None, bonds: Bonds.new(), may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], built: [], found: [], change: [], toil: [], thoughts: [], clerk: Clerk.new(), drawn: Drawn.nothing(), visitor: [], grips: Grips.nothing(), chance: [], time: 0, has_let_go: false, answer: .None
+        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, ends: .None, prepared: Statements.nothing(), cursors: [], opens: .None, trip: .None, fetched_as: [], pending: Batch.new(), stowed: 0, wanted: 0, keeps_for: .None, naming: .None, prepares: .None, calling: .None, naming_types: [], known: .None, most_memory, most_looks: .None, paid: 0, paid_tables: 0, paid_block: 0, paid_settings: 0, paid_args: 0, outline: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, sources: Sources {}, unsure: [], must_check: false, planned: .None, bonds: Bonds.new(), may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], built: [], found: [], change: [], toil: [], thoughts: [], clerk: Clerk.new(), drawn: Drawn.nothing(), visitor: [], grips: Grips.nothing(), chance: [], time: 0, has_let_go: false, answer: .None
     }
 }
 
@@ -191,10 +210,9 @@ pub struct Promise {
     pub checked_at: u64
 }
 
-/// A query that has given some of its rows, set aside so that others can run.
+/// A query that's ready to give rows, or has given some, put away so that others can run.
 pub struct Aside { own: Option<store.Snapshot>, clerk: Clerk, planned: Option<Planned>, run: Option<Run>, until: u64, paid: u64 }
 
-/// All that a session keeps between transactions.
 /// Who a session's user is.
 pub struct Visitor {
     /// There are no roles, so everyone is the owner.
@@ -203,13 +221,18 @@ pub struct Visitor {
     pub role: Option<catalog.Role>
 }
 
-pub struct Habits { pub session: catalog.Session, settings: settings.Settings, usual: Usual, drawn: Drawn, grips: Grips, chance: Vec<calls.Chance>, paid: u64 }
+/// All that a session keeps between transactions.
+pub struct Habits { pub session: catalog.Session, settings: settings.Settings, usual: Usual, drawn: Drawn, grips: Grips, chance: Vec<calls.Chance>, prepared: Statements, cursors: Vec<Cursor>, paid: u64 }
 
 /// Pays for the settings, before anyone uses them. False if there's no memory for them.
 pub fn Habits.pay(mut h: Habits, s: store.Store) -> bool { pay(s, mut h.paid, h.settings.weight() + h.drawn.weight() + chance_weight(h.chance)) }
 
 /// Gives back what they have, before they're dropped.
-pub fn Habits.free(mut h: Habits, s: store.Store) { let _ = pay(s, mut h.paid, 0) }
+pub fn Habits.free(mut h: Habits, s: store.Store) {
+    h.prepared.clear(s)
+    close_cursors(mut h.cursors, s)
+    let _ = pay(s, mut h.paid, 0)
+}
 
 /// Lets go of the advisory locks that it has. Whether there were any: then those that wait for the session must be told.
 pub fn Habits.let_go(mut h: Habits, s: store.Store) -> bool { h.grips.release(s, h.session.number) }
@@ -218,7 +241,7 @@ pub fn Habits.limits(h: Habits) -> Limits { h.usual.limits }
 
 pub fn Habits.new(move session: catalog.Session, move all: settings.Settings) -> Habits {
     let usual = put_to_use(mut session, all)
-    Habits { session, settings: all, usual, drawn: Drawn.nothing(), grips: Grips.nothing(), chance: [], paid: 0 }
+    Habits { session, settings: all, usual, drawn: Drawn.nothing(), grips: Grips.nothing(), chance: [], prepared: Statements.nothing(), cursors: [], paid: 0 }
 }
 
 pub fn Client.limits(c: Client) -> Limits { c.usual.limits }
@@ -228,7 +251,7 @@ pub fn Client.is_idle(c: Client) -> bool { c.state is .Idle && !c.in_batch && !c
 
 /// Goes on as another session, and gives back what's to be kept of this one.
 pub fn Client.become(mut c: Client, move other: Habits) -> Habits requires c.is_idle() {
-    let was = Habits { session: std.mem.replace(mut c.session, other.session), settings: std.mem.replace(mut c.settings, other.settings), usual: c.usual, drawn: std.mem.replace(mut c.drawn, other.drawn), grips: std.mem.replace(mut c.grips, other.grips), chance: std.mem.replace(mut c.chance, other.chance), paid: std.mem.replace(mut c.paid_settings, other.paid) }
+    let was = Habits { session: std.mem.replace(mut c.session, other.session), settings: std.mem.replace(mut c.settings, other.settings), usual: c.usual, drawn: std.mem.replace(mut c.drawn, other.drawn), prepared: std.mem.replace(mut c.prepared, other.prepared), cursors: std.mem.replace(mut c.cursors, other.cursors), grips: std.mem.replace(mut c.grips, other.grips), chance: std.mem.replace(mut c.chance, other.chance), paid: std.mem.replace(mut c.paid_settings, other.paid) }
     c.usual = other.usual
     was
 }
@@ -237,9 +260,9 @@ pub fn Client.become(mut c: Client, move other: Habits) -> Habits requires c.is_
 pub fn Client.state(c: Client) -> State { c.state }
 
 /// The columns of the rows, once there are some or the statement is done.
-pub fn Client.outputs(c: Client) -> Vec<Output> { if c.shown is .Some(x) { [Output { name: x.0.clone(), of: .Text, typmod: -1 }] } else if c.planned is .Some(p) { p.plan.view().outputs() } else if c.outline is .Some(x) { x.outputs.clone() } else { [] } }
+pub fn Client.outputs(c: Client) -> Vec<Output> { if c.trip is .Some(t) { if !t.moves && c.outline is .Some(x) { x.outputs.clone() } else { [] } } else if c.shown is .Some(x) { [Output { name: x.0.clone(), of: .Text, typmod: -1 }] } else if c.planned is .Some(p) { p.plan.view().outputs() } else if c.outline is .Some(x) { x.outputs.clone() } else { [] } }
 
-pub fn Client.gives_rows(c: Client) -> bool { if c.shown is .Some(_) { true } else if c.copying is .Some(_) { false } else if c.planned is .Some(p) { p.plan.view().gives_rows() } else if c.outline is .Some(x) { x.gives_rows } else { false } }
+pub fn Client.gives_rows(c: Client) -> bool { if c.trip is .Some(t) { !t.moves } else if c.shown is .Some(_) { true } else if c.copying is .Some(_) { false } else if c.planned is .Some(p) { p.plan.view().gives_rows() } else if c.outline is .Some(x) { x.gives_rows } else { false } }
 
 /// `Plan.way` of the last statement that ran.
 pub fn Client.way(c: Client) -> str { if c.planned is .Some(p) { p.plan.view().way() } else { "" } }
@@ -286,7 +309,12 @@ pub fn Client.start(mut c: Client, stmt: sql.Id<sql.Stmt>, now: i64, until: u64,
     c.holds = false
     c.describes = false
     c.reads_ahead = false
-    c.may_deallocate = false
+    c.naming = .None
+    c.calling = .None
+    c.opens = .None
+    c.trip = .None
+    c.fetched_as = []
+    c.keeps_for = .None
     c.promise = .None
     c.known = .None
     c.params.clear()
@@ -315,53 +343,6 @@ pub fn Client.open(mut c: Client, now: i64) {
     c.modes = c.usual.modes
     c.is_open = true
 }
-
-/// Puts the running query away, which must have just given rows. Its transaction goes on.
-pub fn Client.set_aside(mut c: Client) -> Aside {
-    if c.is_open { c.in_batch = true }
-    c.doing = .Say
-    c.answer = .None
-    Aside { own: std.mem.take(mut c.own), clerk: std.mem.replace(mut c.clerk, Clerk.new()), planned: std.mem.take(mut c.planned), run: std.mem.take(mut c.run), until: c.until, paid: std.mem.replace(mut c.paid, 0) }
-}
-
-/// Goes on with a query that was set aside in the same transaction.
-pub fn Client.take_up(mut c: Client, move a: Aside) {
-    let Aside { own, clerk, planned, run, until, paid } = a
-    c.paid += paid
-    c.outline = .None
-    c.notices.clear()
-    c.holds = true
-    c.describes = false
-    c.reads_ahead = false
-    c.until = until
-    c.own = own
-    c.clerk = clerk
-    // The transaction may have let go of them, by going back to a savepoint.
-    c.clerk.known.clear()
-    c.run = run
-    // It belongs to another text than the one that was read last.
-    c.planned = if planned is .Some(p) { .Some(Planned { lasts: false, ..p }) } else { .None }
-    c.doing = .Run
-}
-
-/// Nobody wants the rest.
-pub fn Aside.close(move a: Aside, s: store.Store) {
-    let Aside { own, clerk, run, paid, .. } = a
-    clerk.close(s)
-    if paid > 0 { s.give_memory(paid) }
-    if std.mem.take(mut run) is .Some(r) { r.close(s) }
-    if own is .Some(at) { s.let_go(at) }
-}
-
-/// Whether what's running reads for later. Then if it fails, only it does.
-pub fn Client.read_ahead(mut c: Client, does: bool) { c.reads_ahead = does }
-
-/// Whoever keeps the prepared statements says that there is one like the started DEALLOCATE names, and drops it once
-/// that's done.
-pub fn Client.let_deallocate(mut c: Client) { c.may_deallocate = true }
-
-/// How deep a query must have begun to be over since the last call: by going back to a savepoint, or by a VACUUM.
-pub fn Client.take_undone(mut c: Client) -> Option<u64> { std.mem.take(mut c.undone) }
 
 pub fn Client.depth(c: Client) -> u64 { c.savepoints.len() }
 
@@ -444,6 +425,7 @@ pub fn Client.end_failed(mut c: Client, move error: expr.Error) {
 /// no savepoints to go back to.
 pub fn Client.lose_block(mut c: Client, s: store.Store) {
     c.forget_block(s)
+    c.end_cursors(s, 0, true)
     c.settles = .Some(.Undo { to: 0 })
     c.state = .Failed
 }
@@ -451,6 +433,7 @@ pub fn Client.lose_block(mut c: Client, s: store.Store) {
 /// Nobody is there any more: gives up whatever runs. Then roll `txn` back.
 pub fn Client.leave(mut c: Client, s: store.Store) {
     c.close_work(s)
+    c.end_cursors(s, 0, false)
     c.bonds.free(s)
     c.forget_block(s)
     c.settings.undo_to(0)
@@ -463,12 +446,14 @@ pub fn Client.leave(mut c: Client, s: store.Store) {
     c.answer = .None
 }
 
-priv fn Client.close_work(mut c: Client, s: store.Store) {
+fn Client.close_work(mut c: Client, s: store.Store) {
     if std.mem.take(mut c.run) is .Some(run) { run.close(s) }
     if (try c.change.pop()) is .Ok(change) { change.close(s) }
     if (try c.toil.pop()) is .Ok(toil) { toil.close(s) }
     if (try c.thoughts.pop()) is .Ok(x) { x.close(s) }
     c.bonds.close(s)
+    c.pending.clear(s)
+    c.stowed = 0
     if std.mem.take(mut c.own) is .Some(at) { s.let_go(at) }
     c.clerk.close(s)
     c.reader = catalog.Reader.new()
@@ -477,6 +462,7 @@ priv fn Client.close_work(mut c: Client, s: store.Store) {
     c.sources = Sources {}
     c.must_check = false
     if c.paid_tables > 0 { let _ = c.pay_for_tables(s, 0) }
+    if c.paid_args > 0 { let _ = pay(s, mut c.paid_args, 0) }
     if c.paid == 0 { return }
     // The plan stays for when the same statement comes again, but not a big one: the client may do nothing for hours.
     let weight: u64 = if c.planned is .Some(p) { p.weight } else { 0 }
@@ -509,7 +495,13 @@ fn Client.lasting(c: Client) -> u64 { c.settings.weight() + c.drawn.weight() + c
 priv fn chance_weight(all: Vec<calls.Chance>) -> u64 { all.cap() * std.mem.size_of<calls.Chance>() }
 
 /// What it has paid for.
-pub fn Client.held(c: Client) -> u64 { c.paid + c.paid_tables + c.paid_block + c.paid_settings + c.bonds.held() }
+pub fn Client.held(c: Client) -> u64 { c.paid + c.paid_tables + c.paid_block + c.paid_settings + c.paid_args + c.prepared.held + c.bonds.held() + c.held_by_cursors() + c.pending.paid }
+
+priv fn Client.held_by_cursors(c: Client) -> u64 {
+    let sum: u64 = 0
+    for x in c.cursors { sum += x.held() }
+    sum
+}
 
 /// Gives back what it holds, before it's dropped.
 pub fn Client.free(mut c: Client, s: store.Store) {
@@ -517,6 +509,8 @@ pub fn Client.free(mut c: Client, s: store.Store) {
     c.planned = .None
     c.close_work(s)
     c.bonds.free(s)
+    c.prepared.clear(s)
+    close_cursors(mut c.cursors, s)
     let _ = pay(s, mut c.paid_settings, 0)
     if c.paid > 0 { let _ = pay(s, mut c.paid, 0) }
     c.forget_block(s)
@@ -545,9 +539,35 @@ pub fn Client.step(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.
 }
 
 priv fn Client.go(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast, numbers: RowNumbers, mut out: Batch) -> Reply {
+    if c.keeps_for is .Some(i) { return c.go_for_portal(s, mut w, ast, numbers, i) }
     loop {
         match try c.advance(s, mut w, ast, numbers, mut out) {
             .Ok(.None) => ()
+            .Ok(.Some(reply)) => return reply.clone()
+            .Err(stop) => return .Stopped { stop }
+        }
+    }
+}
+
+/// The same, but what the statement gives is kept for a portal.
+priv fn Client.go_for_portal(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast, numbers: RowNumbers, i: u64) -> Reply {
+    loop {
+        if c.pending.rows > 0 {
+            match try c.attempt_stow(s, i) {
+                .Ok(.None) => ()
+                .Ok(.Some(e)) => {
+                    c.pending.clear(s)
+                    c.stowed = 0
+                    c.refuse(e.clone())
+                }
+                .Err(stop) => return .Stopped { stop }
+            }
+        }
+        let batch = std.mem.replace(mut c.pending, Batch.new())
+        let next = try c.advance(s, mut w, ast, numbers, mut batch)
+        c.pending = batch
+        match next {
+            .Ok(.None | .Some(.Rows)) => ()
             .Ok(.Some(reply)) => return reply.clone()
             .Err(stop) => return .Stopped { stop }
         }
@@ -576,6 +596,32 @@ priv fn Client.advance(mut c: Client, s: store.Store, mut w: store.Worker, ast: 
             if failed is .Some(error) { c.refuse(error.clone()) }
             .None
         }
+        .Fill => {
+            let failed = try { c.fill_views(s, mut w)?; Option<expr.Error>.None } catch {
+                e: expr.Error => .Some(e)
+                e => fail e
+            }
+            if failed is .Some(error) { c.refuse(error.clone()) }
+            .None
+        }
+        .Keep => {
+            if c.opens is .Some(.Portal { .. }) {
+                c.finish_opening(s, "")
+                return .None
+            }
+            .Some(.Prepares)
+        }
+        .Fetch => {
+            let went: Option<Reply> = c.go_on_fetching(s, mut out) catch {
+                e: expr.Error => {
+                    c.refuse(e)
+                    Option<Reply>.None
+                }
+                e => fail e
+            }
+            went
+        }
+        .Call => if c.calling is .Some(x) { .Some(.Executes { of: x.of.clone() }) } else { .None }
         .Tidy => {
             let failed = c.attempt_tidy(s, mut w, ast)?
             if failed is .Some(error) { c.refuse(error.clone()) }
@@ -590,7 +636,7 @@ priv fn Client.advance(mut c: Client, s: store.Store, mut w: store.Worker, ast: 
         .Bond => c.go_on_bonding(s, mut w, numbers)
         .Change => if std.mem.take(mut c.clerk.inquiry) is .Some(q) { c.pass_answer(s, mut w, numbers, move q)? } else if !c.toil.is_empty() { c.go_on_toiling(s, mut w)? } else if !c.thoughts.is_empty() { c.go_on_thinking(s)? } else { c.go_on_changing(s, mut w, numbers, ast) }
         // Rows that can't be handed over must fail the statement, and once it commits that's too late.
-        .Finish => if out.rows > 0 && c.txn.last is .Some(_) && c.state is .Idle && !c.more && !c.holds && c.answer is .Some(.Tag { .. }) { .Some(.Rows) } else { c.finish(s) }
+        .Finish => if out.rows > 0 && (c.txn.last is .Some(_) || c.next_to_hold() is .Some(_)) && c.state is .Idle && !c.more && !c.holds && c.answer is .Some(.Tag { .. }) { .Some(.Rows) } else { c.finish(s) }
         .Say => {
             c.doing = .Say
             c.settle(s)
@@ -608,14 +654,14 @@ priv fn Client.advance(mut c: Client, s: store.Store, mut w: store.Worker, ast: 
 
 // ---- transactions ----
 
-priv fn Client.say(mut c: Client, tag: str) -> Option<Reply> {
+fn Client.say(mut c: Client, tag: str) -> Option<Reply> {
     c.answer = .Some(.Tag { tag: tag.clone() })
     c.doing = .Say
     .None
 }
 
 /// The tag to give once the statement has ended.
-priv fn Client.finish_with(mut c: Client, tag: str) {
+fn Client.finish_with(mut c: Client, tag: str) {
     c.answer = .Some(.Tag { tag: tag.clone() })
     c.doing = .Finish
 }
@@ -665,11 +711,11 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, numbers: RowNumber
     if c.describes {
         match stmt {
             .Select { .. } | .Insert { .. } | .Update(_) | .Delete(_) => c.doing = .Look
-            .Show { .. } => ()
+            .Show { .. } | .Execute { .. } | .Declare { .. } | .Fetch { .. } => ()
             .Checkpoint { .. } | .Explain { .. } => c.refuse(unsupported("this statement", 0))
             _ => return c.say("")
         }
-        if !(stmt is .Show { .. }) { return .None }
+        if !(stmt is .Show { .. } | .Execute { .. } | .Declare { .. } | .Fetch { .. }) { return .None }
     }
     match stmt {
         .Select { .. } | .Insert { .. } | .Update(_) | .Delete(_) | .Copy(_) => c.doing = .Look
@@ -692,6 +738,8 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, numbers: RowNumber
                 let done: Result<(), expr.Error> = try c.reset_setting(.None)
                 c.drawn = Drawn.nothing()
                 c.unadvise_all(s)
+                c.prepared.drop_named(s)
+                close_cursors(mut c.cursors, s)
                 if done is .Err(e) { c.refuse(e.clone()) } else { c.finish_with("DISCARD ALL") }
                 return .None
             }
@@ -747,6 +795,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, numbers: RowNumber
             c.modes = Modes { read_only: c.savepoints[i].read_only, ..c.modes }
             c.savepoints.truncate(i)
             for k in 0..c.fresh.len() { c.fresh[k].1 = std.num.min(c.fresh[k].1, i) }
+            for k in 0..c.cursors.len() { c.cursors[k].depth = std.num.min(c.cursors[k].depth, i) }
             return c.say("RELEASE")
         }
         .RollbackTo { name } => {
@@ -759,7 +808,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, numbers: RowNumber
             }
             c.savepoints.truncate(i + 1)
             c.fresh = c.fresh.filter { x => x.1 <= i }
-            c.undone = .Some(i + 1)
+            c.end_cursors(s, i + 1, false)
             c.state = .Open
             let at = c.savepoints[i].at
             c.modes = Modes { read_only: c.savepoints[i].read_only, ..c.modes }
@@ -771,13 +820,35 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, numbers: RowNumber
             if c.state is .Idle && !c.in_batch { c.warn("25P01", "SET CONSTRAINTS can only be used in transaction blocks") }
             c.doing = .Defer
         }
+        .Prepare { name, types, stmt, .. } => {
+            c.prepares = .Some(kind_of(ast, stmt))
+            c.begin_preparing(ast, name, types, stmt)
+        }
+        .Execute { name, args } => c.begin_calling(ast, name, args)
+        .Declare { name, options, query } => c.begin_declaring(ast, name, options, query)
+        .Fetch { name, way, count, moves } => c.begin_fetching(s, ast.text(name).to_owned(), way, count, moves)
+        .Close { name } => {
+            if name is .Some(x) {
+                if !c.close_cursor(s, ast.text(x).to_owned()) {
+                    c.refuse(no_cursor(ast.text(x).to_owned()))
+                    return .None
+                }
+                c.finish_with("CLOSE CURSOR")
+            } else {
+                close_cursors(mut c.cursors, s)
+                c.finish_with("CLOSE CURSOR ALL")
+            }
+        }
         .Deallocate { name } => {
             c.keep_snapshot(s)
             let tag = "DEALLOCATE ALL"
             if name is .Some(x) {
-                if !c.may_deallocate { return c.fail_with("26000", "prepared statement \"${ast.text(x)}\" does not exist") }
+                if !c.prepared.drop(s, ast.text(x).to_owned()) {
+                    c.refuse(no_statement(ast.text(x).to_owned()))
+                    return .None
+                }
                 tag = "DEALLOCATE"
-            }
+            } else { c.prepared.drop_named(s) }
             c.answer = .Some(.Tag { tag })
             c.doing = .Finish
         }
@@ -861,7 +932,7 @@ priv fn Client.end_block(mut c: Client, s: store.Store, commits: bool, chain: bo
     }
     let good = commits && !(was is .Failed)
     if c.savepoints.len() > 0 { c.modes = Modes { read_only: c.savepoints[0].read_only, ..c.modes } }
-    if good && c.bonds.is_due(.None) {
+    if good && (c.bonds.is_due(.None) || c.next_to_hold() is .Some(_)) {
         // From here on it's like a transaction of one statement: a check that fails undoes all of it.
         c.ends = .Some(chain)
         c.savepoints.clear()
@@ -872,6 +943,7 @@ priv fn Client.end_block(mut c: Client, s: store.Store, commits: bool, chain: bo
         return .None
     }
     c.ended += 1
+    c.end_cursors(s, 0, false)
     c.forget_block(s)
     c.has_read = false
     c.in_batch = false
@@ -889,6 +961,10 @@ priv fn Client.finish(mut c: Client, s: store.Store) -> Option<Reply> {
     c.doing = .Say
     if c.reads_ahead { return .None }
     let failed = c.answer is .Some(.Error { .. })
+    if failed && c.trip is .Some(t) && !t.is_over {
+        c.cursors[t.i].end(s)
+        c.cursors[t.i].stage = .Dead
+    }
     if c.state is .Idle {
         if !failed && (c.more || c.holds) { return .None }
         if !failed && c.bonds.is_due(.None) {
@@ -896,10 +972,16 @@ priv fn Client.finish(mut c: Client, s: store.Store) -> Option<Reply> {
             c.doing = .Bond
             return .None
         }
+        if !failed && c.next_to_hold() is .Some(i) {
+            c.doing = .Finish
+            if (try c.begin_holding(s, i)) is .Err(e) { c.refuse(e.clone()) }
+            return .None
+        }
         if std.mem.take(mut c.ends) is .Some(chain) {
             c.ended += 1
             if chain && !failed { c.state = .Open }
         }
+        c.end_cursors(s, 0, false)
         c.forget_block(s)
         c.has_read = false
         c.in_batch = false
@@ -911,6 +993,7 @@ priv fn Client.finish(mut c: Client, s: store.Store) -> Option<Reply> {
     c.state = .Failed
     let deepest = c.savepoints.len()
     c.settles = .Some(.Undo { to: if deepest > 0 { c.savepoints[deepest - 1].mark } else { 0 } })
+    c.end_cursors(s, deepest, true)
     if deepest > 0 { return .Some(.End { how: .UndoTo { at: c.savepoints[deepest - 1].at } }) }
     c.forget_block(s)
     .Some(.End { how: .RollBack })
@@ -928,6 +1011,16 @@ priv fn Client.keep_snapshot(mut c: Client, s: store.Store) {
 priv fn Client.attempt(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast) -> Option<expr.Error> fails { store.Stop } {
     try {
         c.look(s, mut w, ast)?
+        .None
+    } catch {
+        e: expr.Error => .Some(e)
+        _ => ?
+    }
+}
+
+priv fn Client.attempt_stow(mut c: Client, s: store.Store, i: u64) -> Option<expr.Error> fails { store.Stop } {
+    try {
+        c.stow(s, i)?
         .None
     } catch {
         e: expr.Error => .Some(e)
@@ -1014,7 +1107,7 @@ priv fn Client.tidy(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
     for n in said { c.tell(n.clone()) }
     if done is .Err(e) { fail e.clone() }
     // It has transactions of its own.
-    if x.vacuums { c.undone = .Some(0) }
+    if x.vacuums { c.end_cursors(s, 0, false) }
     c.answer = .Some(.Tag { tag: if x.vacuums { "VACUUM" } else { "ANALYZE" } })
     c.doing = .Finish
 }
@@ -1074,6 +1167,10 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
     let env = c.session.env.clone()
     if asks { env.asker.push(c.asker(s, mut w, at, ast)?) }
     env.sequences = c.reader.sequences_named(s, mut w, store.View { at, txn: c.txn.id }, c.session, ast)?
+    if c.naming is .Some(x) {
+        if x.types.len > 0 { c.reader.know_types(s, mut w, store.View { at, txn: c.txn.id }, c.session, ast, mut env)? }
+        c.known = .Some(types_given(ast, x.types, env)?)
+    }
     c.know_types(s, mut w, at, ast, mut env)?
     if ast.stmt(c.stmt) is .Copy(x) {
         let (p, how) = c.make_copy(s, ast, x, env)?
@@ -1169,6 +1266,7 @@ priv fn Client.make_copy(mut c: Client, s: store.Store, ast: sql.Ast, x: sql.Cop
 
 /// The plan, and whether anyone else who sends this text would get the same.
 priv fn Client.plan_within(c: Client, ast: sql.Ast, usual: types.Env, most: u64) -> (Plan, bool) fails { expr.Error } {
+    if c.calling is .Some(x) { return (plan_args(ast, x.args, x.of.said.params, types.Env { most, ..usual.clone() })?, false) }
     let given = if c.known is .Some(known) { expr.Params.of(known) } else { expr.Params.none() }
     let env = types.Env { most, ..usual.clone() }
     let .Some(said) = c.promise else { return (plan(ast, c.stmt, c.target, c.sources, given, env, c.built)?, true) }
@@ -1189,8 +1287,13 @@ priv fn Client.run_plan(mut c: Client, s: store.Store, ast: sql.Ast) fails { exp
         if !pay(s, mut c.paid, p.weight) { fail expr.out_of_memory() }
         c.session.env.enums = p.enums.clone()
     }
-    if c.copying is .None && c.promise is .Some(said) && c.planned is .Some(p) && !is_alike(said.outputs, p.plan.view().outputs()) { fail refused("0A000", "cached plan must not change result type") }
+    if c.copying is .None && !(c.opens is .Some(.Declare { .. })) && c.promise is .Some(said) && c.planned is .Some(p) && !is_alike(said.outputs, p.plan.view().outputs()) { fail refused("0A000", "cached plan must not change result type") }
+    if c.naming is .Some(_) {
+        c.doing = .Keep
+        return
+    }
     if c.describes {
+        if c.opens is .Some(_) { c.outline = .Some(Promise { outputs: [], gives_rows: false, ..c.promised() }) }
         c.answer = .Some(.Tag { tag: "" })
         c.doing = .Finish
         return
@@ -1205,9 +1308,11 @@ priv fn Client.run_plan(mut c: Client, s: store.Store, ast: sql.Ast) fails { exp
     if c.copying is .Some(how) && how.view().is_in() { run.read_from(how.view().intake(c.most_memory)) }
     c.bonds.begin(c.most_memory)
     c.run = .Some(run)
+    c.doing = if shows_session(planned.sources) { .Fill } else { c.after_filling() }
     c.planned = .Some(planned)
-    c.doing = .Run
 }
+
+fn Client.after_filling(c: Client) -> Phase { if c.opens is .Some(_) { .Keep } else { .Run } }
 
 /// The statement that changes rows, which a COPY can have inside.
 priv fn changing(ast: sql.Ast, id: sql.Id<sql.Stmt>) -> sql.Stmt {
@@ -1277,6 +1382,7 @@ priv fn Client.go_on(mut c: Client, s: store.Store, mut w: store.Worker, numbers
             .Ok(.Ok(v)) => if std.mem.take(mut c.run) is .Some(run) {
                 run.answer(v)
                 c.run = .Some(run)
+                if c.trip is .Some(t) && q.asks.can_change() { c.cursors[t.i].can_change = true }
             }
             .Ok(.Err(e)) => {
                 c.refuse(e.clone())
@@ -1288,6 +1394,7 @@ priv fn Client.go_on(mut c: Client, s: store.Store, mut w: store.Worker, numbers
             }
         }
     }
+    if c.trip is .Some(t) { return c.go_on_for(s, mut w, numbers, t, p, mut out) }
     let .Some(run) = std.mem.take(mut c.run) else { return .None }
     let .Some(at) = if c.kept is .Some(_) { c.kept } else if c.own is .Some(_) { c.own } else { c.loose } else { return .None }
     let sight = Sight { at, is_kept: c.kept.is_some(), until: c.until }
@@ -1295,12 +1402,17 @@ priv fn Client.go_on(mut c: Client, s: store.Store, mut w: store.Worker, numbers
     if c.copying is .Some(_) { c.remark(mut run, got is .Done { .. }) }
     c.run = .Some(run)
     match got {
-        .Rows => return .Some(.Rows)
+        // Those of an EXECUTE are for itself.
+        .Rows => if c.calling is .None { return .Some(.Rows) }
         .Wants => return .Some(.Wants)
         .Inquires { inquiry } => c.clerk.inquiry = .Some(inquiry.clone())
         .Stopped { stop } => return .Some(.Stopped { stop })
         .Refused { error } => c.refuse(error.clone())
         .Done { count } => {
+            if c.calling is .Some(_) {
+                c.take_args(s, mut out)
+                return .None
+            }
             c.answer = .Some(.Tag { tag: if c.copying is .Some(_) { "COPY $count" } else { match p { .Query(_) => "SELECT $count", .Insert(_) => "INSERT 0 $count", .Edit(e) => "${if e.deletes { "DELETE" } else { "UPDATE" }} $count" } } })
             c.doing = if c.bonds.has_work() { .Bond } else { .Finish }
         }

@@ -6,7 +6,14 @@ pub struct Talk {
     priv errand: desk.Errand
     /// The query that's running, or ran last.
     priv query: run.Kept
-    /// The memory that it has, if it's a big one.
+    /// Which of its statements that is.
+    priv at: u64
+    /// The prepared statement that an EXECUTE in it ran last, and whether that's what runs or ran last.
+    priv inner: Vec<run.Kept>
+    priv is_inner: bool
+    /// What runs once the portals are open that must be by then.
+    priv waiting: Option<Start>
+    /// The memory that they have, if they're big.
     priv paid: u64
     priv is_busy: bool
     priv ending: Option<Ending>
@@ -19,6 +26,15 @@ pub struct Talk {
     priv asked: i64
 }
 
+priv struct Start { now: i64, until: u64, does: Does }
+
+priv enum Does {
+    Statement { i: u64 }
+    Describe { known: Vec<Option<types.Type>>, peeks: bool }
+    Execute { known: Vec<Option<types.Type>>, said: run.Promise, params: Vec<types.Value>, keeps: Option<str> }
+    Fetch { portal: str, most: u64 }
+}
+
 /// A transaction, or a part of one, that's being ended.
 priv struct Ending {
     how: run.Ending
@@ -26,21 +42,6 @@ priv struct Ending {
     end: Option<u64>
     /// Why it's rolled back instead.
     failed: Option<expr.Error>
-}
-
-@derive(Copy, Eq)
-pub enum Kind {
-    Reads
-    /// It reads, and may hold rows with FOR UPDATE or the like.
-    Locks
-    /// It changes rows.
-    Changes
-    /// It changes tables or anything else that lasts.
-    Defines
-    /// Ends a transaction or goes back in it, so it runs in one that failed too.
-    Leaves
-    /// Only about the transaction or the session itself.
-    Minds
 }
 
 pub enum Step {
@@ -62,7 +63,7 @@ pub enum Step {
 pub fn Talk.new(who: desk.Who, move session: catalog.Session, most_memory: u64) -> Talk fails { expr.Error } {
     let nothing = (try sql.parse("")).ok() ?? fail refused("XX000", "can't read nothing")
     let query = run.Kept.new("", [], session, move nothing)
-    Talk { client: run.Client.new(session, most_memory), errand: desk.Errand.new(who), query, paid: 0, is_busy: false, ending: .None, for_row: false, times: 0, is_leaving: false, asked: 0 }
+    Talk { client: run.Client.new(session, most_memory), errand: desk.Errand.new(who), query, at: 0, inner: [], is_inner: false, waiting: .None, paid: 0, is_busy: false, ending: .None, for_row: false, times: 0, is_leaving: false, asked: 0 }
 }
 
 /// Whether another session could use it: nothing runs, and no transaction is open.
@@ -86,7 +87,7 @@ pub fn Talk.wait_number(t: Talk) -> u64 { if t.for_row { t.times } else { 0 } }
 /// types of its parameters, as far as the client gave them. The plan of the last query is put away for when it comes
 /// again.
 pub fn Talk.ask(mut t: Talk, h: House, mut plans: run.Plans, text: str, known: [Option<types.Type>]) -> u64 requires !t.is_busy {
-    if t.query.ast.statements.len() == 1 { t.query.planned = t.client.take_plan() }
+    if t.is_inner { t.leave_inner() } else if t.query.ast.statements.len() == 1 { t.query.planned = t.client.take_plan() }
     if t.query.is_for(text, known, t.client.session) { return t.query.ast.statements.len() }
     if plans.take(text, known, t.client.session) is .Some(kept) {
         plans.keep(std.mem.replace(mut t.query, kept))
@@ -95,7 +96,7 @@ pub fn Talk.ask(mut t: Talk, h: House, mut plans: run.Plans, text: str, known: [
     }
     // A big one goes before there's another.
     if t.paid > 0 { t.forget(h.store) }
-    match try t.read(h.store, text) {
+    match try t.read(h.store, text, 0) {
         .Ok(ast) => {
             plans.keep(std.mem.replace(mut t.query, run.Kept.new(text, known, t.client.session, move ast)))
             t.settle(h.store)
@@ -109,26 +110,58 @@ pub fn Talk.ask(mut t: Talk, h: House, mut plans: run.Plans, text: str, known: [
     }
 }
 
+/// Puts the plan of what an EXECUTE ran away.
+priv fn Talk.leave_inner(mut t: Talk) {
+    if !t.is_inner { return }
+    t.is_inner = false
+    t.inner[0].planned = t.client.take_plan()
+}
+
+/// Goes on with the prepared statement that an EXECUTE names.
+priv fn Talk.enter_inner(mut t: Talk, h: House, mut plans: run.Plans, of: run.Prepared) {
+    let text = of.text()
+    if t.inner.is_empty() || !t.inner[0].is_for(text, of.known, t.client.session) {
+        if (try t.inner.pop()) is .Ok(old) { plans.keep(old) }
+        let found = plans.take(text, of.known, t.client.session) ?? {
+            let read = t.read(h.store, text, t.query.extra()) catch {
+                e => {
+                    t.settle(h.store)
+                    t.client.refuse(expr.Error { code: e.code.sqlstate(), message: e.message.clone() })
+                    return
+                }
+            }
+            run.Kept.new(text, of.known, t.client.session, move read)
+        }
+        t.inner.push(found)
+        t.settle(h.store)
+    }
+    t.is_inner = true
+    let planned = std.mem.take(mut t.inner[0].planned)
+    t.client.execute(t.inner[0].ast, planned)
+}
+
 /// Pays for the last query what it really takes besides the place that every session has for one. That's never more than what was asked for before.
-priv fn Talk.settle(mut t: Talk, s: store.Store) { let _ = run.pay(s, mut t.paid, t.query.extra()) }
+priv fn Talk.settle(mut t: Talk, s: store.Store) { let _ = run.pay(s, mut t.paid, t.query.extra() + (if t.inner.is_empty() { 0 } else { t.inner[0].extra() })) }
 
 /// Drops the last query.
 priv fn Talk.forget(mut t: Talk, s: store.Store) {
+    t.inner.clear()
     if (try sql.parse("")) is .Ok(nothing) { t.query = run.Kept.new("", [], t.client.session, nothing) }
     t.settle(s)
 }
 
 /// Reads a query. A long one, or one with a big tree, gets memory for that first: twice for the text, and some for the
 /// tree, which has to be guessed. If there isn't that much it begins with less, because one long literal needs next to nothing.
-priv fn Talk.read(mut t: Talk, s: store.Store, text: str) -> sql.Ast fails { sql.Error } {
+/// `has` is what it pays for already.
+priv fn Talk.read(mut t: Talk, s: store.Store, text: str, has: u64) -> sql.Ast fails { sql.Error } {
     let least = 8 * run.FREE
-    let most = if text.len() <= run.FREE { least } else { run.pay_to_try(s, mut t.paid, 2 * text.len(), std.num.max(least, 8 * text.len()), least) ?? fail too_big() }
+    let most = if text.len() <= run.FREE { least } else { run.pay_to_try(s, mut t.paid, has + 2 * text.len(), std.num.max(least, 8 * text.len()), least) ?? fail too_big() }
     loop {
         match try sql.parse_within(text, most) {
             .Ok(ast) => return ast
             .Err(e) => if !(e.code is .TooBig) { fail e }
         }
-        most = (run.pay_more(s, mut t.paid, 2 * text.len() + most) ?? fail too_big()) - 2 * text.len()
+        most = (run.pay_more(s, mut t.paid, has + 2 * text.len() + most) ?? fail too_big()) - has - 2 * text.len()
     }
 }
 
@@ -148,6 +181,7 @@ pub fn Talk.free(mut t: Talk, h: House) requires !t.is_busy {
 
 /// Lets the next steps fail with this, as if a statement had. A transaction block fails with it.
 pub fn Talk.refuse(mut t: Talk, move e: expr.Error) requires !t.is_busy {
+    t.leave_inner()
     t.client.refuse(e)
     t.is_busy = true
 }
@@ -155,11 +189,8 @@ pub fn Talk.refuse(mut t: Talk, move e: expr.Error) requires !t.is_busy {
 /// Starts statement `i` of the query. `now` is the time as a timestamptz, and `until` when its snapshot is too old, by
 /// the clock that the snapshots are cut off by.
 pub fn Talk.begin(mut t: Talk, i: u64, now: i64, until: u64) requires !t.is_busy && i < t.query.ast.statements.len() {
-    let all = t.query.ast.statements.len()
     if i == 0 { t.asked = now }
-    t.client.start(t.query.ast.statements[i].stmt, t.asked, until, i + 1 < all, all > 1)
-    if all == 1 { t.client.reuse(std.mem.take(mut t.query.planned)) }
-    t.is_busy = true
+    t.set_out(Start { now, until, does: .Statement { i } })
 }
 
 /// Finds out who the session's user is, for `client.visitor`.
@@ -171,57 +202,78 @@ pub fn Talk.meet(mut t: Talk, until: u64) requires t.is_free() {
 /// Only finds out what the query's one statement takes and gives: `client.promised` tells once it's done. The transaction
 /// stays open until `end_batch`.
 pub fn Talk.describe(mut t: Talk, known: [Option<types.Type>], peeks: bool, now: i64, until: u64) requires !t.is_busy && t.query.ast.statements.len() == 1 {
-    t.begin(0, now, until)
-    t.client.hold()
-    t.client.describe(known.to_vec(), peeks)
+    t.asked = now
+    t.set_out(Start { now, until, does: .Describe { known: known.to_vec(), peeks } })
 }
 
 /// Starts the query's one statement as it was described, with a value for each parameter. The transaction stays open
-/// until `end_batch`.
-pub fn Talk.execute(mut t: Talk, known: [Option<types.Type>], move said: run.Promise, move params: Vec<types.Value>, now: i64, until: u64) requires !t.is_busy && t.query.ast.statements.len() == 1 {
-    t.begin(0, now, until)
-    t.client.hold()
-    t.client.give(known.to_vec(), params)
-    t.client.keep_to(said)
+/// until `end_batch`. If there's a portal that `keeps` what it gives, that only comes out with `give_rows`.
+pub fn Talk.execute(mut t: Talk, known: [Option<types.Type>], move said: run.Promise, move params: Vec<types.Value>, move keeps: Option<str>, now: i64, until: u64) requires !t.is_busy && t.query.ast.statements.len() == 1 {
+    t.asked = now
+    t.set_out(Start { now, until, does: .Execute { known: known.to_vec(), said, params, keeps } })
+}
+
+/// Gives the next rows of a portal, up to `most`.
+pub fn Talk.give_rows(mut t: Talk, portal: str, most: u64, now: i64, until: u64) requires !t.is_busy { t.set_out(Start { now, until, does: .Fetch { portal: portal.clone(), most } }) }
+
+/// Starts something, or first the query of a portal that it would change or wants.
+priv fn Talk.set_out(mut t: Talk, move x: Start) {
+    t.leave_inner()
+    t.is_busy = true
+    t.waiting = .Some(x)
+    if t.client.cursors.is_empty() || !t.open_next() { t.launch() }
+}
+
+/// Opens the next portal that must be open before what waits. False if there's none.
+priv fn Talk.open_next(mut t: Talk) -> bool {
+    let .Some(x) = t.waiting else { return false }
+    let (kind, wants): (run.Kind, Option<str>) = match x.does {
+        .Statement { i } => (t.kind(i), t.wants_portal(i))
+        .Execute { .. } => (t.kind(0), t.wants_portal(0))
+        .Describe { .. } => return false
+        .Fetch { portal, .. } => (.Minds, .Some(portal.clone()))
+    }
+    let .Some(i) = t.client.portal_to_open(kind, wants) else { return false }
+    t.client.open_portal(i, x.now, x.until)
+    true
+}
+
+/// The name of the cursor that a FETCH or MOVE is about.
+priv fn Talk.wants_portal(t: Talk, i: u64) -> Option<str> { if t.query.ast.stmt(t.query.ast.statements[i].stmt) is .Fetch { name, .. } { .Some(t.query.ast.text(name).to_owned()) } else { .None } }
+
+priv fn Talk.launch(mut t: Talk) {
+    let .Some(x) = std.mem.take(mut t.waiting) else { return }
+    let all = t.query.ast.statements.len()
+    let Start { now, until, does } = x
+    let i: u64 = if does is .Statement { i: at } { at } else { 0 }
+    if does is .Fetch { portal, most } { return t.client.start_portal(portal, most, now, until) }
+    t.at = i
+    t.client.start(t.query.ast.statements[i].stmt, t.asked, until, i + 1 < all, all > 1)
+    if all == 1 { t.client.reuse(std.mem.take(mut t.query.planned)) }
+    match does {
+        .Describe { known, peeks } => {
+            t.client.hold()
+            t.client.describe(known, peeks)
+        }
+        .Execute { known, said, params, keeps } => {
+            t.client.hold()
+            t.client.give(known, params)
+            t.client.keep_to(said)
+            if keeps is .Some(name) { t.client.keep_for(name) }
+        }
+        _ => ()
+    }
 }
 
 /// Begins a transaction that `end_batch` ends, if there's none.
 pub fn Talk.open(mut t: Talk, now: i64) requires !t.is_busy { t.client.open(now) }
 
-/// Puts away the query that runs, which must have just given rows, so that others can run in its transaction.
-pub fn Talk.set_aside(mut t: Talk) -> run.Aside requires t.is_busy {
-    t.is_busy = false
-    t.client.set_aside()
-}
-
-pub fn Talk.take_up(mut t: Talk, move a: run.Aside) requires !t.is_busy {
-    t.client.take_up(a)
-    t.is_busy = true
-}
-
 /// What statement `i` of the query is about.
-pub fn Talk.kind(t: Talk, i: u64) -> Kind requires i < t.query.ast.statements.len() {
-    match t.query.ast.stmt(t.query.ast.statements[i].stmt) {
-        .Select { .. } => if !t.query.ast.targets_in_with(t.query.ast.statements[i].stmt).is_empty() { .Changes } else if t.query.ast.first_lock().is_some() { .Locks } else { .Reads }
-        .Insert { .. } | .Update(_) | .Delete(_) | .Copy(_) => .Changes
-        .Commit { .. } | .Rollback { .. } | .RollbackTo { .. } => .Leaves
-        .Begin { .. } | .Savepoint { .. } | .Release { .. } | .SetTransaction { .. } | .Deallocate { .. } | .Discard { .. } | .Set { .. } | .Reset { .. } | .Show { .. } | .Vacuum { .. } | .Analyze { .. } | .LockTable { .. } => .Minds
-        _ => .Defines
-    }
-}
+pub fn Talk.kind(t: Talk, i: u64) -> run.Kind requires i < t.query.ast.statements.len() { run.kind_of(t.query.ast, t.query.ast.statements[i].stmt) }
 
 /// Whether statement `i` is a COPY that takes data from the client, or one that gives it.
 pub fn Talk.copies(t: Talk, i: u64) -> Option<bool> requires i < t.query.ast.statements.len() {
     if t.query.ast.stmt(t.query.ast.statements[i].stmt) is .Copy(c) { .Some(c.into) } else { .None }
-}
-
-/// The prepared statement that statement `i` drops, with no name for all of them.
-pub fn Talk.drops(t: Talk, i: u64) -> Option<Option<str>> requires i < t.query.ast.statements.len() {
-    match t.query.ast.stmt(t.query.ast.statements[i].stmt) {
-        .Deallocate { name } => .Some(if name is .Some(x) { .Some(t.query.ast.text(x).to_owned()) } else { .None })
-        .Discard { what } => if what is .All { .Some(.None) } else { .None }
-        _ => .None
-    }
 }
 
 /// Commits what `describe` and `execute` did outside of a block. The next steps tell how that went.
@@ -232,7 +284,7 @@ pub fn Talk.end_batch(mut t: Talk) requires !t.is_busy && t.client.needs_end() {
 
 /// Goes on with the statement until it has something to tell or must wait. `w` may be shared with others who take turns.
 /// Say `client.tell_time` before, or a statement that needs to know never goes on.
-pub fn Talk.step<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut w: store.Worker, mut out: run.Batch) -> Step requires t.is_busy {
+pub fn Talk.step<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut plans: run.Plans, mut w: store.Worker, mut out: run.Batch) -> Step requires t.is_busy {
     loop {
         if t.client.nap() is .Some(_) { return .Wait }
         match t.errand.resume(h.desk, h.store, mut w, t.client.snapshot()) {
@@ -252,7 +304,7 @@ pub fn Talk.step<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut w: st
             }
             continue
         }
-        let reply = t.client.step(h.store, mut w, t.query.ast, h.numbers, mut out)
+        let reply = if t.is_inner { t.client.step(h.store, mut w, t.inner[0].ast, h.numbers, mut out) } else { t.client.step(h.store, mut w, t.query.ast, h.numbers, mut out) }
         if t.client.take_let_go() { h.desk.let_go_by(b, t.client.session.number, t.client.txn.id) }
         match reply {
             .Rows => if out.rows > 0 { return .Rows }
@@ -263,17 +315,47 @@ pub fn Talk.step<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut w: st
                 t.stopped(h, b, mut w, stop)
                 if stop is .Again { return if out.rows > 0 { .Rows } else { .Slice } }
             }
+            .Prepares => {
+                let (written, from) = t.query.statement(t.at)
+                t.client.prepare(h.store, written, from)
+            }
+            .Executes { of } => t.enter_inner(h, mut plans, of)
             .End { how } => t.ending = .Some(Ending { how, end: .None, failed: .None })
             .Done { tag } => {
+                if t.waiting is .Some(_) {
+                    t.go_on_opening()
+                    continue
+                }
                 t.is_busy = false
                 return .Done { tag: tag.clone() }
             }
             .Refused { error } => {
+                if t.waiting is .Some(_) {
+                    if error.code == CANCELED {
+                        // Meant for what comes next, not for the portal.
+                        t.waiting = .None
+                        t.leave_inner()
+                        t.client.stop_opening()
+                        t.client.refuse(error.clone())
+                        continue
+                    }
+                    t.client.opening_failed(error)
+                    t.go_on_opening()
+                    continue
+                }
                 t.is_busy = false
-                return .Failed { error: error.clone() }
+                // A place in another text than the client sent.
+                return .Failed { error: if t.is_inner { expr.Error { position: 0, ..error.clone() } } else { error.clone() } }
             }
         }
     }
+}
+
+priv const CANCELED: str = "57014"
+
+priv fn Talk.go_on_opening(mut t: Talk) {
+    t.leave_inner()
+    if !t.open_next() { t.launch() }
 }
 
 priv fn Talk.stopped<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut w: store.Worker, stop: store.Stop) {
@@ -363,6 +445,7 @@ pub fn Talk.leave(mut t: Talk, h: House) {
     t.errand.cancel(h.desk)
     if t.for_row { h.store.stop_waiting(mut t.client.txn) }
     t.for_row = false
+    t.waiting = .None
     t.client.leave(h.store)
     t.ending = .Some(Ending { how: .RollBack, end: .None, failed: .None })
     t.is_busy = true

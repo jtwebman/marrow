@@ -597,6 +597,7 @@ def role(r):
 
 
 # Numbers of `ObjectType` and `AlterTableType`
+LOCK_MODES = "access-share", "row-share", "row-exclusive", "share-update-exclusive", "share", "share-row-exclusive", "exclusive", "access-exclusive"
 KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence", "50": "type"}
 PLAIN_ACTIONS = {"4": "drop-not-null", "5": "set-not-null", "7": "drop-expression", "13": "drop-column", "20": "validate", "22": "drop-constraint", "64": "drop-identity"}
 
@@ -791,8 +792,7 @@ def statement(n):
         return group("truncate", sources("tables", n["relations"]), flag(n["restart_seqs"], "restart-identity"),
                      ":cascade" if n["behavior"] == "1" else "")
     if kind == "LOCKSTMT":
-        strengths = ["access-share", "row-share", "row-exclusive", "share-update-exclusive", "share", "share-row-exclusive", "exclusive", "access-exclusive"]
-        return group("lock-table", sources("tables", n["relations"]), strengths[int(n["mode"]) - 1], flag(n["nowait"], "nowait"))
+        return group("lock-table", sources("tables", n["relations"]), LOCK_MODES[int(n["mode"]) - 1], flag(n["nowait"], "nowait"))
     if kind == "TRANSACTIONSTMT":
         chain = flag(n["chain"], "chain")
         how = int(n["kind"])
@@ -803,6 +803,18 @@ def statement(n):
         if how in (4, 5, 6):
             return group(["savepoint", "release", "rollback-to"][how - 4], word(n["savepoint_name"]))
         raise Unknown("two-phase")
+    if kind == "PREPARESTMT":
+        return group("prepare", word(n["name"]), *map(type_name, n["argtypes"] or []), statement(n["query"]))
+    if kind == "EXECUTESTMT":
+        return group("execute", word(n["name"]), *exprs(n["params"]))
+    if kind == "DECLARECURSORSTMT":
+        options = [":" + x for i, x in enumerate(("binary", "scroll", "no-scroll", "insensitive", "asensitive", "hold")) if int(n["options"]) >> i & 1]
+        return group("declare", word(n["portalname"]), *options, statement(n["query"]))
+    if kind == "FETCHSTMT":
+        way = (":forward", ":backward", ":absolute", ":relative")[int(n["direction"])]
+        return group("move" if n["ismove"] == "true" else "fetch", word(n["portalname"]), way, ":all" if n["howMany"] == str(2**63 - 1) else n["howMany"])
+    if kind == "CLOSEPORTALSTMT":
+        return "(close-all)" if n["portalname"] is None else group("close", word(n["portalname"]))
     if kind == "DEALLOCATESTMT":
         return "(deallocate-all)" if n["isall"] == "true" else group("deallocate", word(n["name"]))
     if kind == "DISCARDSTMT":
