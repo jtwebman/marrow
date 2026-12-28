@@ -771,13 +771,26 @@ Before step 5, because everything should work before we test connections and spe
 - done when: many threads never get the same one twice, each thread's go up, and the functions match stock.
 
 ### S6-9 Views
-- status: todo
+- status: doing
 - deps: S6-3
-- do: `CREATE VIEW`, simple ones that can be changed through, and what depends on what for `DROP .. CASCADE`.
+- do: `CREATE VIEW`, and what depends on what for `DROP .. CASCADE`. `docs/views.md` tells how.
 - how (2026-12-28): a view is a `catalog.Table` with a query, as the system views are. It keeps the query as a `Written` (its text, and what literals, sequences and types in it meant then), and for every table it names, in the order of the text, that table's number with the name and number of each column it saw. Whoever reads the view finds tables and columns by those numbers. So a rename changes nothing in it, a column added later doesn't show in its `*`, and whatever it uses can't be dropped without `CASCADE`. While the binder is in a view, `env` is the view's own.
 - how: `marrow dump` and `pg_get_viewdef` write the text with today's names: `*` spelled out, each table as `schema.name AS alias`, with a list of column names if one was renamed.
-- steps: 1. make, read, replace, drop, rename, comment. 2. What depends on what, `CASCADE`, `pg_depend` and `pg_rewrite`. 3. `pg_views`, `pg_get_viewdef`, dump and `marrow schema`. 4. Changing rows through simple ones, with `WITH CHECK OPTION`.
+- steps: 1. make, read, replace, drop, rename, comment. 2. What depends on what, `CASCADE`, `pg_depend` and `pg_rewrite`. 3. `pg_views`, `pg_get_viewdef`, dump and `marrow schema`.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), through views too.
+
+### S6-9b Changing rows through a view
+- status: todo
+- deps: S6-9
+- do: `INSERT`, `UPDATE`, `DELETE`, `ON CONFLICT` and `COPY .. FROM` through simple views, `WITH CHECK OPTION`, defaults of a view's columns, `pg_relation_is_updatable` and `is_updatable`.
+- how: the statement changes the table below. The view's columns are names for expressions over its row, as a join's merged columns are (`names.blood`, `Columns.Join`), and the view's `WHERE` is added to the statement's.
+- done when: random changes through views give the same rows and errors as stock (`KIND=views`).
+
+### S6-9c Names of objects as constants in a view
+- status: todo
+- deps: S6-9
+- do: `'people'::regclass` and the like in a view's query, a default and a check. They're `0A000` in a view, because the name would mean another object once that's renamed. Keep the object's number, write today's name in dumps, and let the object need the view.
+- done when: `KIND=views` has them, with renames, and nothing differs from stock.
 
 ### S6-10 Dates, times, intervals and bytes
 - status: done

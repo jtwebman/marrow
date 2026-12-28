@@ -66,6 +66,7 @@ Only programs on the same computer can connect until someone has a password. [Ho
 
 - **Tables** with primary keys, foreign keys (every `ON DELETE` and `ON UPDATE` action), unique and check rules, defaults, numbers that count up (`serial`, identity, sequences) and generated columns.
 - **Changing tables:** `ALTER TABLE` adds, drops and renames columns, changes defaults and `NOT NULL`, adds, validates and drops foreign keys, check and unique rules, and moves tables between schemas. Others go on reading meanwhile. `COMMENT ON` works too.
+- **[Views](docs/views.md)** that go on meaning the same when tables and columns are renamed or added.
 - **Indexes** on columns and expressions, unique, partial and with `INCLUDE`. Queries, joins and changes pick the one that helps most. Paging with `(created_at, id) < ($1, $2)` starts right at the page.
 - **`SELECT`** with every kind of join, `WHERE`, `GROUP BY` (also `ROLLUP`, `CUBE` and `GROUPING SETS`), `HAVING`, `DISTINCT`, aggregates such as `count(DISTINCT ..)`, `string_agg(.. ORDER BY ..)`, `array_agg`, `json_agg`, `bool_or` and `stddev`, `UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY` and `LIMIT`, `WITH` (also `RECURSIVE`), and subqueries in `FROM` (also `LATERAL`), `WHERE`, `IN`, `EXISTS`, `ANY` and anywhere else a value goes, also in statements that change rows, statements in `WITH` that change rows (`WITH gone AS (DELETE .. RETURNING ..) INSERT ..`), rows compared as in `(a, b) IN ((1, 2), (3, 4))`, whole rows as values (`json_agg(t)`, `row_to_json(t)`, `(t).name`), functions that give rows (`unnest`, `generate_series`, `jsonb_array_elements` ..); `INSERT` (also `ON CONFLICT`), `UPDATE`, `DELETE` and `RETURNING`.
 - **Types:** numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, enums that you make with `CREATE TYPE` and change with `ALTER TYPE` ([how they work](docs/types.md)), and arrays of all of them, with about 450 of Postgres's functions, and their operators.
@@ -78,7 +79,7 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **Passwords:** `CREATE USER .. SUPERUSER PASSWORD ..`, with SCRAM as in Postgres. Everyone who gets in may do everything for now: `GRANT` isn't there yet, and neither is TLS.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** changing a column's type, domains, views, `GRANT`, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** changing a column's type, domains, changing rows through a view, `GRANT`, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 
