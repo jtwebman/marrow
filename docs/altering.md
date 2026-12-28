@@ -60,7 +60,7 @@ A table's rows stand in the order of its primary key, and its indexes find them 
 
 `marrow dump` writes tables first, then rows and indexes, then what refers to other tables, what isn't valid and comments. So tables can refer to each other in a circle, and rows that break a constraint that isn't valid load again.
 
-A default or check means what it did in the session that wrote it (`'02/01/2026'` is January or February). If a table has some from different sessions, those that would mean something else are added by a statement of their own, after a `SET` of what they need. A generated column can't be, until there's `SET EXPRESSION`: that dump is refused.
+A default or check means what it did in the session that wrote it (`'02/01/2026'` is January or February). If a table has some from different sessions, those that would mean something else are added by a statement of their own, after a `SET` of what they need. A generated column is made with `(null)` then, and gets its expression by `SET EXPRESSION` before any row comes.
 
 ## Writing every row
 
@@ -83,6 +83,8 @@ Adding or dropping a primary key, and the columns above. The rows go from the ol
 - An identity column's sequence gets the new type. A `serial`'s keeps its own, as in Postgres.
 - A column that a generated one is made from can't change (`0A000`), as in Postgres.
 - Another collation only gives new trees to the indexes that sort by it.
+
+`SET EXPRESSION` works out a generated column for every row again. Constraints on it are proven again, and so are foreign keys that refer to it. It can use columns that the same statement adds.
 
 ## In the catalog
 
