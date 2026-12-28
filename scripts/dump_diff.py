@@ -3,6 +3,7 @@ Then all three must have the same tables, rules and rows. Run it through scripts
 
 dump_diff.py SEED COUNT MARROW
 """
+import collections
 import json
 import os
 import random
@@ -171,7 +172,7 @@ def alterations(r, tables, keyed):
         elif kind < 0.87:
             new = r.choice([t for t in DEFAULTS if t in VALUES])
             # Stock and Marrow each fill it themselves, so it has to be the same whenever that is.
-            fixed = [x for x in DEFAULTS[new] if not re.search(r"now|random|uuid|timestamp", x)] + [VALUES[new](r)]
+            fixed = [x for x in DEFAULTS[new] if not re.search(r"now|random|uuid|timestamp|current_user", x)] + [VALUES[new](r)]
             how = r.choice(["default %s", "default (case when random() < 2 then %s end)", "generated always as (%s) stored"]) % r.choice(fixed)
             out.append("alter table %s add column %s %s %s" % (full, quoted("filled %d" % i), new, how))
             # Rows get their numbers by key, but in stock by their place on disk.
@@ -317,6 +318,7 @@ def main():
     first = psycopg.connect("host=127.0.0.1 user=postgres dbname=first options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
     second = psycopg.connect("host=127.0.0.1 user=postgres dbname=second options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
     wrong = tables = indexes = lines = counts = refused = unsupported = 0
+    missing = collections.Counter()
     folder = "/tmp/dumps"
     os.makedirs(folder, exist_ok=True)
     for i in range(count):
@@ -341,6 +343,7 @@ def main():
         status, _, err = run(marrow, "--collation", r.choice(["unicode", "C", "sv", "und-u-kn"]), "load", old, script + ".in")
         if status != 0 and "not supported yet" in err:
             unsupported += 1
+            missing[err.strip().split("\n")[0][-150:]] += 1
             continue
         if status != 0:
             refused += 1
@@ -378,7 +381,7 @@ def main():
         if faults:
             wrong += 1
             print("--- %d\n%s" % (i, "\n".join(faults)))
-    print("%d databases with %d tables, %d indexes, %d rows and %d sequences: %d differ, %d refused, %d use what we don't support yet" % (count, tables, indexes, lines, counts, wrong, refused, unsupported))
+    print("%d databases with %d tables, %d indexes, %d rows and %d sequences: %d differ, %d refused, %d use what we don't support yet %s" % (count, tables, indexes, lines, counts, wrong, refused, unsupported, dict(missing.most_common(5)) or ""))
     sys.exit(1 if wrong or refused or lines < count or indexes < count or counts < count // 4 or unsupported * 10 > count else 0)
 
 
