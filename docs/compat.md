@@ -48,7 +48,7 @@ The numbers mean the same. EF Core and Npgsql first ask for every type there is,
 | subqueries | 3 | 3 | 3 | - |
 | enum | 10c | 3, 10c, S | 10c, S | 3, 10c, S |
 | cancelling | yes | yes | - | yes |
-| only in some | `FOR UPDATE`: L | related rows in a second query: yes | `FOR UPDATE`: L; `diesel setup`: 2, 3, 3b, S and functions in PL/pgSQL | insert from arrays: 3b; `listen`: 6b; `inet`; `query!`, which checks queries while compiling: 2, 3b, 10c, S6-11 window functions, S |
+| only in some | `FOR UPDATE`: yes | related rows in a second query: yes | `FOR UPDATE`: yes; `diesel setup`: 2, 3, 3b, S and functions in PL/pgSQL | insert from arrays: 3b; `listen`: 6b; `inet`; `query!`, which checks queries while compiling: 2, 3b, 10c, S6-11 window functions, S |
 
 The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest as with Postgres: prepared statements in every mode, batches and pipelines, `COPY` in both directions, transactions, cancelling, pools, connections that the server closed, and all the fields of an error. What they still miss is `LISTEN` (**6b**), serializable transactions (S6-12), `inet`, `pg_sleep` (**F**) and, in Npgsql, `"char"` when it doesn't load types. When `LISTEN` is refused, lib/pq connects again and tries once more, without end, so set a time limit.
 
@@ -56,14 +56,14 @@ The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest
 
 - **2** S6-2 `GROUP BY` and `DISTINCT`
 - **3** S6-3 subqueries, `WITH`, `UNION`, `LATERAL`; **3b** S6-3b functions in `FROM`
-- **4** S6-4 indexes
-- **5** S4-3d and S6-5 `ALTER TABLE`
+- **4** S6-4 indexes, which work since
+- **5** S4-3d and S6-5 `ALTER TABLE`: new columns with a default, changing a type, and primary keys. The rest works since
 - **6** S6-6 `ON CONFLICT`; **6b** S6-6b `LISTEN`
-- **7** S6-7 foreign keys that are added by `ALTER TABLE`
+- **7** S6-7 foreign keys that are added by `ALTER TABLE`, which work since
 - **10c** S6-10c enums
 - **S** S4-3c and S6-14 system tables, which say what tables there are
-- **L** S2-10 row locks, `LOCK TABLE`. Advisory locks work since
-- **F** functions that do something while a query runs. `set_config`, `pg_sleep` and advisory locks work since
+- **L** S2-10d `LOCK TABLE`. `FOR UPDATE` and advisory locks work since
+- **F** functions that do something while a query runs. `set_config`, `pg_sleep`, advisory locks, UUIDs, `random()` and `clock_timestamp()` work since
 - **`DO`** a block of PL/pgSQL, with which EF Core makes its own table on every run. That isn't planned.
 
 Until then a step fails with an error that names what's missing, with one exception: PDO's `getColumnMeta` hides the error and leaves out the table's name, and the type's if it's one that PDO doesn't know.

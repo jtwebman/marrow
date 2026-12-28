@@ -1,0 +1,108 @@
+/// Many threads whose changes ask queries, and what such statements do in a program.
+namespace marrow
+
+const JOBS: i64 = 200
+
+/// Takes jobs until there are none left, and puts each in the list of those that are done.
+fn take_jobs(db: Db, who: u64, seed: u64) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed * 100 + who))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let mine: i64 = 0
+    loop {
+        match try c.query("update jobs set who = $1 where id = (select id from jobs where who is null order by id limit 1) and who is null returning id, (select count(*) from jobs where who is null)", [.Int4(who.to_i32())]) {
+            .Err(e) => return .Err("take: ${e.code} ${e.message}")
+            .Ok(got) => {
+                if got.rows.is_empty() {
+                    // Somebody else was faster, or that was the last one.
+                    match try c.query("select count(*) from jobs where who is null", []) {
+                        .Err(e) => return .Err("look: ${e.code} ${e.message}")
+                        .Ok(left) => if number(left, 0, 0) == 0 { return .Ok(mine) }
+                    }
+                    continue
+                }
+                if got.rows.len() != 1 || number(got, 0, 1) < 1 { return .Err("it saw its own change") }
+                mine += 1
+                let more: types.Value = .Int4(1 + r.below(3).to_i32())
+                // Counts on the row as it is now, and asks about it again if somebody else was first.
+                if (try c.query("update sums set n = n + (select s.step from steps s where s.k = $1), seen = (select max(step) from steps where step > n - n) where k = 1", [more])) is .Err(e) { return .Err("sum: ${e.code} ${e.message}") }
+                if (try c.query("insert into done select id, $1 from jobs where id = $2 on conflict (id) do update set who = (select -count(*) from jobs)", [.Int4(who.to_i32()), got.rows[0][0].clone()])) is .Err(e) { return .Err("done: ${e.code} ${e.message}") }
+            }
+        }
+    }
+}
+
+test "threads that take jobs with UPDATE .. WHERE id = (SELECT ..) get each just once" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 13, most_connections: THREADS + 1, lock_wait_ms: 60_000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table jobs (id int primary key, who int); create index on jobs (id) where who is null; insert into jobs select g from generate_series(1, $JOBS) g; create table done (id int primary key, who int); create table sums (k int primary key, n int, seen int); insert into sums values (1, 0, 0); create table steps (k int primary key, step int); insert into steps values (1, 1), (2, 1), (3, 1)")?
+        let all = crew.Crew.new(THREADS)
+        let ends = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+            all.gather()
+            take_jobs(db, who, seed)
+        })
+        let sum: i64 = 0
+        for i in 0..THREADS { match ends[i] { .Ok(n) => sum += n, .Err(why) => std.test.assert_eq("thread $i: $why", "wrong", "") } }
+        std.test.assert_eq("each just once", sum, JOBS)
+        std.test.assert_eq("as the tables have it", asked(mut c, "select count(*), min(d.who) >= 0 from done d join jobs using (id, who)"), "$JOBS|t")
+        std.test.assert_eq("and nothing is lost", asked(mut c, "select n, seen from sums"), "$JOBS|1")
+    }
+}
+
+test "queries in changes take parameters, also when the plan is kept, and see what others did since" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, b text, n bigint default 0); create table u (a int primary key, b text); insert into t values (1, 'x'), (2, 'y'); insert into u values (1, 'one')")?
+        let change = "update t set (b, n) = (select u.b || $1, n + $2 from u where u.a = t.a) where a in (select a from u where a < $3) returning a, b, n, (select count(*) + $4 from u)"
+        for i in 1i64..8 {
+            let got = c.query(change, [.Text("!$i"), .Int8(i), .Int4(9), .Int8(10)])?
+            let n = i * (i + 1) / 2
+            std.test.assert_eq("round $i: ${shown(got)}", shown(got), if i < 4 { "1|one!$i|$n|11" } else { "1|one!$i|$n|12/2|two!$i|${n - 6}|12" })
+            if i == 3 { let _ = c.run("insert into u values (2, 'two')")? }
+        }
+        let first = "with q as (select a, b from u where a <= $1) update t set b = q.b || (select count(*) from q x) from q where q.a = t.a and t.a in (select a from q) returning t.b"
+        for (most, want) in [(1i32, "one1"), (2, "one2/two2"), (0, ""), (2, "one2/two2")] { std.test.assert_eq("with $most", shown(c.query(first, [.Int4(most)])?), want) }
+        let upsert = "insert into t values ($1, $2) on conflict (a) do update set n = (select count(*) from t) + $3 returning n, (select max(a) from t)"
+        for (a, want) in [(1i32, "102|2"), (3, "0|2"), (3, "103|3"), (4, "0|3"), (1, "104|4")] { std.test.assert_eq("upsert $a", shown(c.query(upsert, [.Int4(a), .Text("q"), .Int8(100)])?), want) }
+        for (query, code) in [
+            ("update t set b = (select b from u)", "21000"), ("update t set (a, b) = (select a from u)", "42601"), ("delete from t where a = (select a, b from u)", "42601"), ("update t set a = (select 1 / 0)", "22012")
+            ("delete from t returning (select b from u)", "21000"), ("insert into t values (9) returning (select b from u)", "21000"), ("update t set a = (select 5)", "23505"), ("delete from t where a in (select zz from u)", "42703")
+        ] {
+            let got = try c.query(query, [])
+            std.test.assert_eq(query, match got { .Ok(_) => "it went through", .Err(e) => e.code.clone() }, code)
+        }
+        std.test.assert_eq("nothing of those is left", asked(mut c, "select count(*), sum(a) from t"), "4|10")
+    }
+}
+
+test "answers too big for the memory are refused where rows change too" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, b text); insert into t values (1, 'x')")?
+        let refused: u64 = 0
+        for size in [1000u64, 100_000, 1_000_000, 2_000_000, 5_000_000, 9_000_000] {
+            for text in [
+                "update t set b = (select repeat('y', $size) where t.a > 0)", "update t set (b, a) = (select repeat('y', $size) || b, a from t)", "update t set a = 1 where b <> (select repeat('y', $size))"
+                "update t set a = 1 where b = any (select repeat('y', $size / 100) || g from generate_series(1, 100) g)", "delete from t where b = (select repeat('y', $size)) returning (select repeat('y', $size))"
+                "insert into t values (1) on conflict (a) do update set b = (select repeat('y', $size) || t.b) returning (select repeat('z', $size) || new.b) is null"
+            ] {
+                let got = try c.query(text, [])
+                if got is .Err(e) {
+                    refused += 1
+                    std.test.assert_eq("$size: $text: ${e.message}", e.code, "53200")
+                }
+            }
+            std.test.assert_eq("it goes on", asked(mut c, "update t set b = (select 'x') returning b"), "x")
+        }
+        std.test.assert_eq("some fit and some don't: $refused", refused > 3 && refused < 30, true)
+    }
+}

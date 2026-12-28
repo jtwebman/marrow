@@ -429,7 +429,7 @@ None right now.
 - note: there was no task for these. Arrays, JSON, dates and system tables all need the way to call them.
 - do: one way to call a built-in function: any number of arguments, `VARIADIC`, defaults, strict ones, and whether an answer may be worked out while planning. All of stock's `pg_proc` is in the catalog, with the name of each one's source, so that choosing one and its mistakes are as in stock also for those we lack, and aliases and operators share one implementation. Each function says how much memory it needs before it runs (S4-1f). Then the functions on text (`length`, `lower`, `substring`, `position`, `replace`, `split_part`, `lpad`, `trim`, `format`, ..), numbers (`abs`, `round`, `trunc`, `power`, `sqrt`, `mod`, `random`, ..), `md5`, `version`, `current_schema` and such, and the operators that are still missing (`^`, `@`, `&`, `|`, `<<`, ..). `pg_typeof` waits for `regtype` (S4-3c).
 - done when: `scripts/expr-diff.sh` makes random calls of every function we have and finds no difference, and each function we lack still says so with `0A000`.
-- note: about 215 sources work (`pkg/calls`: `named`, `call`, `room`). `scripts/expr-diff.sh SEED COUNT functions` calls them all; the last 200,000 calls showed no difference, but for last digits of what isn't exact. `VARIADIC` waits for S4-3g, `random` and the UUID functions for S6-8b, `version`, `current_schema` and such for S4-3c, functions on dates for S6-10. `calls.room` says how much memory an answer can take: S4-1f's `need_of` must use it, and `Value.text_room` for casts of numbers to text, because `1e131000` is short as a number and long as text.
+- note: about 215 sources work (`pkg/calls`: `named`, `call`, `room`). `scripts/expr-diff.sh SEED COUNT functions` calls them all; the last 200,000 calls showed no difference, but for last digits of what isn't exact. `VARIADIC` waits for S4-3g, `version`, `current_schema` and such for S4-3c, functions on dates for S6-10. `calls.room` says how much memory an answer can take: S4-1f's `need_of` must use it, and `Value.text_room` for casts of numbers to text, because `1e131000` is short as a number and long as text.
 
 ### S4-3i Regular expressions
 - status: doing
@@ -571,7 +571,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: walking such a graph with 64 MB gives what a walk in a program does, and random ones give the same as stock.
 
 ### S6-3d Queries in statements that change rows
-- status: todo
+- status: doing
+- landed 2026-12-28, part 1: queries anywhere in `UPDATE`, `DELETE`, `ON CONFLICT DO UPDATE` and `RETURNING`, and `SET (a, b) = (SELECT ..)`. Such a statement has a step of its own, and its queries hide what it did in it (`Sight.before`). `scripts/change_scripts.py` makes the random ones. Part 2, the same day: `WITH` in front of `UPDATE` and `DELETE`. Left: statements that change rows inside `WITH`.
 - deps: S6-3c
 - do: Subqueries in `UPDATE`, `DELETE` and `RETURNING`, `WITH` in front of `UPDATE` and `DELETE`, and `WITH x AS (DELETE .. RETURNING ..)`. All parts of a statement see the rows as they were before it, so the storage must tell a statement's own changes apart.
 - done when: random ones give the same rows as stock, with several clients at once and after a conflict too.
@@ -635,7 +636,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-5 `ALTER TABLE` and `COMMENT`
 - status: doing
-- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE` and `VALIDATE CONSTRAINT` (`docs/altering.md`). Left: foreign keys, defaults of new columns, types, primary keys.
+- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. Left: defaults of new columns, types, primary keys.
 - deps: S4-3d
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
@@ -647,7 +648,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: many threads that insert the same keys lose nothing and never get `23505` from it, and random statements give the same as stock.
 - note: what's there is in `docs/queries.md` under "ON CONFLICT", in `pkg/run/conflict.blood` and `rival.blood`. File format 4: a row's last change can name a step of its transaction (`Txn.next_step`), which `MERGE` and `FOR UPDATE` can use too. `Store.holder` says who has a key now, and `row.change_len` what a change adds to a row: count that before writing one.
 - note: it hasn't been through the full set (Linux, the Mac, fuzzing, long crash runs), nor `scripts/compat.sh`, so `docs/compat.md` still says 6 for upserts.
-- note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ends both.
+- note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ended both.
 
 ### S6-6c `ON CONFLICT DO SELECT`
 - status: todo
@@ -668,10 +669,24 @@ Before step 5, because everything should work before we test connections and spe
 - done when: psycopg's and node-postgres's own examples work, and with random transactions and crashes every listener hears of exactly the commits it should.
 
 ### S2-10 Row locks without a change
-- status: todo
+- status: doing
 - deps: S3-4d
+- note: `FOR UPDATE`, `FOR NO KEY UPDATE` and `FOR SHARE` work, with `OF`, `NOWAIT` and `SKIP LOCKED`, in joins, subqueries and `WITH` ("`FOR UPDATE` and its kin" in `docs/queries.md`, "Rows held without a change" in `docs/storage.md`). `Write.Lock` is gone: `UPDATE` and `ON CONFLICT` hold rows with `Store.hold_row` too, so a row that was only held gives nobody `40001`. `KIND=locks scripts/sql-diff.sh` compares three sessions with stock.
+- next: `FOR KEY SHARE` (`0A000` now). It must go on beside an open or newer change that leaves every unique key alone, so it has to look at older versions as `Store.keep_key` does. For that an `UPDATE` that changes a unique column must hold the row as `.Update`. And `FOR UPDATE` on a row that others refer to by a unique key other than the primary one must hold that key's entry too: today a new row can refer to it meanwhile.
 - do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), kept in memory with a limit as the advisory locks are. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
+
+### S2-10c Where `FOR UPDATE` can't reach yet
+- status: todo
+- deps: S2-10
+- do: `FOR UPDATE` that reaches into a query in `FROM` that reads tables (Postgres passes it on, also through views, so it's needed once views are there), and on system tables. Both are `0A000`.
+- done when: the scripts of `KIND=locks` have both, and agree with stock.
+
+### S2-10d `LOCK TABLE`
+- status: todo
+- deps: S2-10b
+- do: `LOCK TABLE` in its eight modes with `NOWAIT`. We have two ways to hold a table, so decide which modes share one, and say in the docs who waits longer than in Postgres. **L** in `docs/compat.md` says who may need it: check those first, since that mark also stood for row locks.
+- done when: schedules of three sessions agree with stock, but for what the docs say.
 
 ### S6-8e Functions that do something
 - status: done
@@ -696,7 +711,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-7 Foreign keys
 - status: doing
-- note: `CREATE TABLE` makes them with every action, and rows are kept by them (`pkg/catalog/foreign.blood`, `pkg/run/bonds.blood`, `pkg/store/keeps.blood`, "Foreign keys" in `docs/queries.md`). It needed only the keeping of keys from S2-10, whose `FOR KEY SHARE` can use `Store.keep_key`. `DEFERRABLE` and `SET CONSTRAINTS` work too (`pkg/run/late.blood`): a check that waits is a record in a queue of the transaction, so whoever adds another kind of check that waits (`UNIQUE DEFERRABLE`, still `0A000`) can use the same one. Still to come, with S6-5: `ALTER TABLE .. ADD CONSTRAINT .. FOREIGN KEY`, `NOT VALID`, `VALIDATE`, `DROP CONSTRAINT`; and dumps, which need `ALTER TABLE` because tables can refer to each other. Until then a dump of a database with foreign keys is refused.
+- note: `CREATE TABLE` makes them with every action, and rows are kept by them (`pkg/catalog/foreign.blood`, `pkg/run/bonds.blood`, `pkg/store/keeps.blood`, "Foreign keys" in `docs/queries.md`). It needed only the keeping of keys from S2-10, whose `FOR KEY SHARE` can use `Store.keep_key`. `DEFERRABLE` and `SET CONSTRAINTS` work too (`pkg/run/late.blood`): a check that waits is a record in a queue of the transaction, so whoever adds another kind of check that waits (`UNIQUE DEFERRABLE`, still `0A000`) can use the same one. `ALTER TABLE` adds, validates and drops them on tables that are there (`pkg/run/proof.blood`), and a dump has them.
 - deps: S6-4
 - do: Every action, `DEFERRABLE`, self-references and `NOT VALID`.
 - done when: random changes on several threads never leave a row without its parent, and errors match stock.
@@ -715,10 +730,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: scripts with them give the same as stock.
 
 ### S6-8b UUIDs
-- status: todo
+- status: done
 - deps: S4-3f
 - note: the user's call (2026-12-27), see `plan.md`.
-- how: `pkg/calls/chance.blood` has the numbers and UUIDs, tested, but no expression can reach it, because a `Machine` only sees an `Env` that doesn't change. Let these functions be a kind of `Input` that `Machine.run` asks its caller for, as it does for a column in another page: it stops with the arguments in its registers, and one function in `pkg/run` answers with the session's `Chance`, the clock or a sequence, which may have to wait. S6-8 has built that for `nextval` (`expr.Inquiry`, `pkg/run/clerk.blood`), also in queries inside queries (`Tree.inquires`, `expr.Lasts`). Such a call is never folded, never moved out of a row, and never makes a pin. It waits until S4-1f, S4-1g and S6-4 are merged, because it goes through all of `pkg/run`.
+- landed 2026-12-28: everything under "do", also as defaults. See "UUIDs, random numbers and the clock" in `docs/queries.md`. `KIND=chance scripts/sql-diff.sh SEED COUNT` compares only these with stock. In `CHECK` they're still `0A000`, like `nextval` (S6-8f).
+- to know: they are `calls.Asks.Draw` and `calls.Asks.Clock`, which `pkg/run/chance.blood` answers. Each opened database has one secret and one `Ticks` for version 7 (`run.RowNumbers.new(secret)`), and each session makes its own `Chance` from it the first time it needs one. Whoever runs a `Client` tells it the time before each step (`tell_time`), because `needs { Clock }` can't get there; a query that asks for `clock_timestamp()` stops with `.Again`, and goes on with the time it's told next. An answer from the session is counted in the purse when it arrives (`Purse.answer_for`).
 - do: `random()` and its kin, `setseed`, `clock_timestamp()` and `statement_timestamp()`. Stock's functions: `uuidv7()` with its shift, `uuidv4()`, `gen_random_uuid()`, `uuid_extract_version` and `uuid_extract_timestamp`. Those of version 7 made by one server never go backwards, also when the clock does.
 - done when: many threads never get the same one twice, each thread's go up, and the functions match stock.
 
