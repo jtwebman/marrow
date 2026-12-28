@@ -15,6 +15,17 @@ static class Queries
 
     public static async Task Run()
     {
+        var loads = false;
+        await Db("connect", async db =>
+        {
+            await db.Database.OpenConnectionAsync();
+            loads = true;
+        });
+        if (!loads)
+        {
+            Blog.LoadTypes = false;
+            await Db("connect without loading types", db => db.Database.OpenConnectionAsync());
+        }
         await Db("insert", async db =>
         {
             var user = new User { Email = "eve@example.com", Name = "Eve" };

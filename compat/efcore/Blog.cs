@@ -93,8 +93,16 @@ public class Blog : DbContext
         SslMode = SslMode.Disable,
     }.ConnectionString;
 
+    /// False: go on without Npgsql's list of the server's types, by its own option for servers that lack the system tables.
+    public static bool LoadTypes = true;
+
     protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-        options.UseNpgsql(Where(), o => o.MapEnum<TicketState>("ticket_state")).UseSnakeCaseNamingConvention();
+        options.UseNpgsql(Where(), o =>
+        {
+            o.MapEnum<TicketState>("ticket_state");
+            if (!LoadTypes)
+                o.ConfigureDataSource(source => source.ConfigureTypeLoading(x => x.EnableTypeLoading(false)));
+        }).UseSnakeCaseNamingConvention();
 
     protected override void OnModelCreating(ModelBuilder model)
     {
