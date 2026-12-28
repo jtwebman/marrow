@@ -306,7 +306,7 @@ func app(ctx context.Context) {
 	if err != nil {
 		panic(err)
 	}
-	throughSQL("database/sql: ", db, func(x any) any { return x })
+	throughSQL("database/sql, ", db, func(x any) any { return x })
 }
 
 type lines []byte

@@ -13,7 +13,7 @@ pub async fn ask() {
     let c = connect().await.expect("connect");
     c.batch_execute(include_str!("../../shared/own-types.sql")).await.expect("types");
     for column in ["state", "states", "home", "many", "length"] {
-        step(&format!("a column with a type of its own: {column}"), async {
+        step(&format!("a column with a type of its own, {column}"), async {
             let c = connect().await?;
             let made = c.prepare(&format!("select {column} from owned")).await?;
             Ok(vec![format!("{} {:?}", made.columns()[0].type_().name(), made.columns()[0].type_().kind())])

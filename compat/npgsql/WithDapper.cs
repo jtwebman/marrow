@@ -13,7 +13,7 @@ static class WithDapper
         public User? By { get; init; }
     }
 
-    static Task On(NpgsqlDataSource source, string name, Func<NpgsqlConnection, Task> work) => Step($"dapper: {name}", async () =>
+    static Task On(NpgsqlDataSource source, string name, Func<NpgsqlConnection, Task> work) => Step($"dapper, {name}", async () =>
     {
         await using var c = await source.OpenConnectionAsync();
         await work(c);

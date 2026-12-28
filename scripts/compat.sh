@@ -1,8 +1,10 @@
 #!/bin/bash
 # Runs small apps, each made with a library that people use, against stock Postgres 19 and Marrow and compares what they
 # print. docs/compat.md says what they do and how to add one.
-# Usage: scripts/compat.sh [NAME..]       default: every folder of compat/ that has a Dockerfile
+# Usage: scripts/compat.sh [NAME..]         default: every folder of compat/ that has a Dockerfile, one after another
+#        scripts/compat.sh --remember       the same, then puts the steps that are fine in compat/fine.txt (for a release)
 #        scripts/compat.sh --schema NAME..  writes down what the library's tools ask stock about its tables
+# Ends with a table, and with 1 if a step in compat/fine.txt isn't fine any more. It runs before a release, not in check.sh.
 # What they printed and the SQL they sent is in build/compat/NAME/{stock,marrow}.{txt,sql,err}.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -10,8 +12,8 @@ export MSYS_NO_PATHCONV=1
 here=$(pwd -W 2>/dev/null || pwd)
 me=$(basename "$PWD")
 box=marrow-compat-$me-$$
-only_schema=
-[ "${1:-}" != --schema ] || { only_schema=1; shift; }
+only_schema= remember=
+case ${1:-} in --schema) only_schema=1; shift ;; --remember) remember=1; shift ;; esac
 names=("$@")
 [ $# -gt 0 ] || for f in compat/*/Dockerfile; do names+=("$(basename "$(dirname "$f")")"); done
 
@@ -62,12 +64,28 @@ for name in "${names[@]}"; do
     made=$(docker exec -i "$box" bash /scripts/box.sh rows $server < "$tables") || { echo "$name: no tables in $server"; failed=1; continue; }
     [ "$made" = own ] || echo "$name | tables of $server | made by $tables, because the migration didn't"
     run "$name" $server app
+    run "$name" $server tools
     docker exec "$box" cat /tmp/$server.log > "$out/$server.log"
   done
   docker exec "$box" bash /scripts/box.sh alive || failed=1
-  docker cp -q "$PWD/$out" "$box:/tmp/out" 2>/dev/null || docker cp "$here/$out" "$box:/tmp/out" >/dev/null
+  docker cp "$here/$out" "$box:/tmp/out" >/dev/null 2>&1
   docker exec "$box" python3 /scripts/report.py "$name" /tmp/out | tee "$out/report.txt" || failed=1
-  for server in stock marrow; do docker exec "$box" cat /tmp/out/$server.sql > "$out/$server.sql"; done
+  for f in stock.sql marrow.sql same others; do docker exec "$box" cat /tmp/out/$f > "$out/$f"; done
   docker exec "$box" rm -rf /tmp/out
 done
+[ -z "$only_schema" ] || exit $failed
+
+printf '\n%-22s %14s  %s\n' library 'same as stock' "not the same"
+for name in "${names[@]}"; do
+  out=build/compat/$name
+  [ -f "$out/same" ] || { printf '%-22s %14s\n' "$name" "didn't run"; failed=1; continue; }
+  printf '%-22s %14s  %s\n' "$name" "$(wc -l < "$out/same")" "$(cut -d'|' -f2 "$out/others" | sed 's/^ //' | paste -sd, | sed 's/,/, /g')"
+  while read -r step; do
+    grep -qxF "$step" "$out/same" || { echo "  it was fine at the last release: $step"; failed=1; }
+  done < <(grep "^$name | " compat/fine.txt || true)
+done
+if [ -n "$remember" ]; then
+  for name in "${names[@]}"; do cat "build/compat/$name/same"; done | sort | cat - <(grep -vE "^($(IFS='|'; echo "${names[*]}")) \\| " compat/fine.txt || true) | LC_ALL=C sort > build/compat/fine.txt
+  cp build/compat/fine.txt compat/fine.txt
+fi
 exit $failed

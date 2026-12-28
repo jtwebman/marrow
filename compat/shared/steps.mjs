@@ -4,6 +4,8 @@ import { spawnSync } from 'node:child_process';
 
 let lines = [];
 
+process.on('unhandledRejection', (e) => console.error('nobody waited for:', e));
+
 const plain = (_, v) => (typeof v === 'bigint' ? `${v}n` : Buffer.isBuffer(v) || v?.type === 'Buffer' ? `\\x${Buffer.from(v).toString('hex')}` : v);
 
 /** What the step found, printed after its name. */
@@ -47,18 +49,15 @@ export async function refused(work) {
   show('not refused');
 }
 
-/** Runs a command-line tool. Its own words go to stderr, because they hold times and versions. */
+/** Runs a command-line tool. Its own words go to stderr, because they hold times and versions. The report shows the SQL that failed. */
 export function tool(command, ...args) {
   const done = spawnSync(command, args, { encoding: 'utf8', timeout: 60_000, input: '' });
   console.error(`$ ${command} ${args.join(' ')}\n${done.stdout}\n${done.stderr}`);
   if (done.status === 0) return done.stdout;
-  const said = `${done.stdout}\n${done.stderr}`;
-  const state = said.match(/code: '([0-9A-Z]{5})'|SqlState\(E?([0-9A-Z]{5})\)|Database error code: ([0-9A-Z]{5})/);
-  const message = said.match(/(?:\b[eE]rror|ERROR): (.+)/)?.[1] ?? said.trim().split('\n').at(-1);
-  throw Object.assign(new Error(message ?? 'failed'), { code: state?.slice(1).find(Boolean) ?? `exit ${done.status ?? done.signal}` });
+  throw Object.assign(new Error(`${command} ${args.join(' ')}`), { code: `exit ${done.status ?? done.signal}` });
 }
 
 export const main = async (does) => {
-  await does[process.argv[2]]();
+  await does[process.argv[2]]?.();
   process.exit(0);
 };

@@ -140,8 +140,8 @@ for name in sys.argv[2:]:
             print(f"{path} query {number}: {e}", file=sys.stderr)
 
 by = lambda who: ", ".join(sorted(who))
-print("# What the libraries ask the system tables\n")
-print("Made by `scripts/compat/needs.py` from the queries in `compat/*/schema-queries.sql`, which stock Postgres 19 answered.\n")
+print("# What all the libraries ask the system tables\n")
+print("Made by `scripts/compat/needs.py` from the queries in `compat/*/schema-queries.sql`, which stock Postgres 19 answered. `schema-needs.md` says what that means for the tools in Node and PHP.\n")
 print("## Tables and their columns\n")
 print("| Table | Asked by | Columns |\n|---|---|---|")
 for table, columns in sorted(tables.items(), key=lambda x: (-len({w for c in x[1].values() for w in c}), x[0])):
