@@ -1147,6 +1147,10 @@ def allowed(statement, a, b, before, script):
         return "the order of rows that are sorted alike"
     if a.startswith("ok\tALTER TABLE") and b.startswith("err\t40001") and "not null" in statement:
         return "NOT NULL while the transaction still sees a null"
+    if "primary key" in statement and {x.split("\t")[1] for x in (a, b) if x.startswith("err")} == {"23502", "23505"}:
+        return "the first of two mistakes"
+    if all(x.startswith("err\t23505\tduplicate key") for x in (a, b)) and a.split("\t")[3] == b.split("\t")[3]:
+        return "either of two constraints on the same columns"
     if statement.startswith("alter table") and a.startswith("err") and b.startswith("err") and a.split("\t")[1:3] != b.split("\t")[1:3] and several_actions(statement):
         return "the first of two mistakes"
     if "\tKey ((" in a and a.lower() == b.lower():

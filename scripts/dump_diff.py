@@ -167,6 +167,13 @@ def alterations(r, tables, keyed):
             out.append("alter table %s add constraint %s check (%s)%s" % (full, quoted("c %d" % i), r.choice(CHECKS[of]).replace("%%", "%").replace("%s", name), doubt))
         elif kind < 0.75:
             out.append("alter table %s %s" % (full, r.choice(["alter %s set not null" % name, "add constraint %s not null %s not valid" % (quoted("n %d" % i), name)])))
+        elif kind < 0.79:
+            # Its name goes by the table's, or it's `k`.
+            own = quoted(full.rsplit(".", 1)[1].strip('"').replace('""', '"') + "_pkey")
+            gone = ", ".join("drop constraint if exists %s" % x for x in [own, "k"])
+            also = ", add %sprimary key (%s)" % (r.choice(["", "constraint k "]), name) if r.random() < 0.7 else ""
+            keyed.add(full)
+            out.append("alter table %s %s%s" % (full, gone, also))
         elif kind < 0.83:
             out.append("alter table %s drop column %s" % (full, name))
         elif kind < 0.87:
