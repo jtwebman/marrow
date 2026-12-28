@@ -65,7 +65,7 @@ Only programs on the same computer can connect, because there are no passwords y
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL, which stock Postgres can load too.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** `WITH` in front of `UPDATE` and `DELETE`, primary keys in `ALTER TABLE`, a new column with a default, changing a column's type, views, passwords, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** statements inside `WITH` that change rows, primary keys in `ALTER TABLE`, a new column with a default, changing a column's type, views, passwords, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 
