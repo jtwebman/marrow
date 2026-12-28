@@ -12,7 +12,7 @@ NOTICE = """// Postgres's operators, implicit casts, functions, and names: read 
 """
 
 # In the order of `types.ALL`, so that a type's place is its code.
-OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid int2vector oidvector date time interval bytea json jsonb regclass regtype regnamespace regproc pg_node_tree".split()
+OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid int2vector oidvector date time interval bytea json jsonb regclass regtype regnamespace regproc pg_node_tree void".split()
 # Then the arrays of them, in the same order, and `unknown`.
 OURS += ["_" + x for x in OURS] + ["unknown"]
 
@@ -55,8 +55,9 @@ def main():
         code.setdefault(oid, len(code))
     code[0] = 255
     # The one type without an array still has a place for it.
-    types[-1] = ["_pg_node_tree", "pg_node_tree[]", "A", False]
-    code[-1] = OURS.index("_pg_node_tree")
+    for i, name in enumerate(["pg_node_tree", "void"]):
+        types[-1 - i] = ["_" + name, name + "[]", "A", False]
+        code[-1 - i] = OURS.index("_" + name)
     out = [NOTICE + "namespace expr", ""]
     out += ["/// Our own types come first, in the order of `types.ALL`, then the arrays of them. A code is a place in this table.", "priv const ARRAYS: u8 = %d" % (len(OURS) // 2), "priv const UNKNOWN: u8 = %d" % OURS.index("unknown")]
     for t in ("any", "anyarray", "anyelement", "anynonarray", "anyenum", "anyrange", "anymultirange", "anycompatible", "anycompatiblearray",

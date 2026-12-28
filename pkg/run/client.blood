@@ -21,7 +21,7 @@ struct Modes { keeps_snapshot: bool, read_only: bool }
 struct Usual { modes: Modes, limits: Limits }
 
 /// Read-only mode that began after it ends with it.
-struct Savepoint { name: str, last: Option<row.Past>, mark: u64, read_only: bool }
+struct Savepoint { name: str, at: store.Mark, mark: u64, read_only: bool }
 
 /// What becomes of the settings when the transaction, or a part of it, has ended.
 @derive(Copy)
@@ -33,7 +33,8 @@ pub enum Ending {
     /// With `Store.commit`. It isn't over before the log is flushed up to there.
     Commit
     RollBack
-    UndoTo { last: Option<row.Past> }
+    /// With `Store.go_back`.
+    UndoTo { at: store.Mark }
 }
 
 pub enum Reply {
@@ -137,6 +138,8 @@ pub struct Client {
     build: Vec<Build>
     clerk: Clerk
     drawn: Drawn
+    grips: Grips
+    has_let_go: bool
     answer: Option<Answer>
 }
 
@@ -158,7 +161,7 @@ pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     all.at_login("transaction_timeout", "0")
     Client {
         session, settings: all, settles: .None, shown: .None, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: Usual { modes, limits: Limits { statement: 0, lock: 0, transaction: 0, idle_in: 0, idle: 0 } }, keeps_time: false, ended: 0, kept: .None, savepoints: [], cache: catalog.Cache.of(most_memory / 256), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
-        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, most_looks: .None, paid: 0, paid_tables: 0, paid_block: 0, paid_settings: 0, outline: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, sources: Sources {}, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], built: [], found: [], change: .None, build: [], clerk: Clerk.new(), drawn: Drawn.nothing(), answer: .None
+        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, most_looks: .None, paid: 0, paid_tables: 0, paid_block: 0, paid_settings: 0, outline: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, sources: Sources {}, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], built: [], found: [], change: .None, build: [], clerk: Clerk.new(), drawn: Drawn.nothing(), grips: Grips.nothing(), has_let_go: false, answer: .None
     }
 }
 
@@ -177,7 +180,7 @@ pub struct Promise {
 pub struct Aside { own: Option<store.Snapshot>, clerk: Clerk, planned: Option<Planned>, run: Option<Run>, until: u64, paid: u64 }
 
 /// All that a session keeps between transactions.
-pub struct Habits { pub session: catalog.Session, settings: settings.Settings, usual: Usual, drawn: Drawn, paid: u64 }
+pub struct Habits { pub session: catalog.Session, settings: settings.Settings, usual: Usual, drawn: Drawn, grips: Grips, paid: u64 }
 
 /// Pays for the settings, before anyone uses them. False if there's no memory for them.
 pub fn Habits.pay(mut h: Habits, s: store.Store) -> bool { pay(s, mut h.paid, h.settings.weight() + h.drawn.weight()) }
@@ -185,11 +188,14 @@ pub fn Habits.pay(mut h: Habits, s: store.Store) -> bool { pay(s, mut h.paid, h.
 /// Gives back what they have, before they're dropped.
 pub fn Habits.free(mut h: Habits, s: store.Store) { let _ = pay(s, mut h.paid, 0) }
 
+/// Lets go of the advisory locks that it has. Whether there were any: then those that wait for the session must be told.
+pub fn Habits.let_go(mut h: Habits, s: store.Store) -> bool { h.grips.release(s, h.session.number) }
+
 pub fn Habits.limits(h: Habits) -> Limits { h.usual.limits }
 
 pub fn Habits.new(move session: catalog.Session, move all: settings.Settings) -> Habits {
     let usual = put_to_use(mut session, all)
-    Habits { session, settings: all, usual, drawn: Drawn.nothing(), paid: 0 }
+    Habits { session, settings: all, usual, drawn: Drawn.nothing(), grips: Grips.nothing(), paid: 0 }
 }
 
 pub fn Client.limits(c: Client) -> Limits { c.usual.limits }
@@ -199,7 +205,7 @@ pub fn Client.is_idle(c: Client) -> bool { c.state is .Idle && !c.in_batch && !c
 
 /// Goes on as another session, and gives back what's to be kept of this one.
 pub fn Client.become(mut c: Client, move other: Habits) -> Habits requires c.is_idle() {
-    let was = Habits { session: std.mem.replace(mut c.session, other.session), settings: std.mem.replace(mut c.settings, other.settings), usual: c.usual, drawn: std.mem.replace(mut c.drawn, other.drawn), paid: std.mem.replace(mut c.paid_settings, other.paid) }
+    let was = Habits { session: std.mem.replace(mut c.session, other.session), settings: std.mem.replace(mut c.settings, other.settings), usual: c.usual, drawn: std.mem.replace(mut c.drawn, other.drawn), grips: std.mem.replace(mut c.grips, other.grips), paid: std.mem.replace(mut c.paid_settings, other.paid) }
     c.usual = other.usual
     was
 }
@@ -492,7 +498,11 @@ pub fn Client.step(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.
         match try c.advance(s, mut w, ast, numbers, mut out) {
             .Ok(.None) => ()
             .Ok(.Some(reply)) => return reply.clone()
-            .Err(stop) => return .Stopped { stop }
+            .Err(stop) => {
+                // Others may wait for a lock that the session has, whatever this waits for.
+                if stop is .Wait { .. } && !c.grips.is_empty() { c.txn.session = c.session.number }
+                return .Stopped { stop }
+            }
         }
     }
 }
@@ -613,6 +623,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
                 if c.state is .Open || c.in_batch { return c.fail_with("25001", "DISCARD ALL cannot run inside a transaction block") }
                 let done: Result<(), expr.Error> = try c.reset_setting(.None)
                 c.drawn = Drawn.nothing()
+                c.unadvise_all(s)
                 if done is .Err(e) { c.refuse(e.clone()) } else { c.finish_with("DISCARD ALL") }
                 return .None
             }
@@ -653,7 +664,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
             if !(c.state is .Open) { return c.fail_with("25P01", "SAVEPOINT can only be used in transaction blocks") }
             if !s.take_memory(SAVEPOINT_COST, .Ordinary) { return c.fail_with("53200", "out of memory") }
             c.paid_block += SAVEPOINT_COST
-            c.savepoints.push(Savepoint { name: ast.text(name).to_owned(), last: c.txn.last, mark: c.settings.mark(), read_only: c.modes.read_only })
+            c.savepoints.push(Savepoint { name: ast.text(name).to_owned(), at: c.txn.mark(), mark: c.settings.mark(), read_only: c.modes.read_only })
             return c.say("SAVEPOINT")
         }
         .Release { name } => {
@@ -671,11 +682,11 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
             c.fresh = c.fresh.filter { x => x.1 <= i }
             c.undone = .Some(i + 1)
             c.state = .Open
-            let last = c.savepoints[i].last
+            let at = c.savepoints[i].at
             c.modes = Modes { read_only: c.savepoints[i].read_only, ..c.modes }
             c.settles = .Some(.Undo { to: c.savepoints[i].mark })
             let _ = c.say("ROLLBACK")
-            return .Some(.End { how: .UndoTo { last } })
+            return .Some(.End { how: .UndoTo { at } })
         }
         .Deallocate { name } => {
             c.keep_snapshot(s)
@@ -788,7 +799,7 @@ priv fn Client.finish(mut c: Client, s: store.Store) -> Option<Reply> {
     c.state = .Failed
     let deepest = c.savepoints.len()
     c.settles = .Some(.Undo { to: if deepest > 0 { c.savepoints[deepest - 1].mark } else { 0 } })
-    if deepest > 0 { return .Some(.End { how: .UndoTo { last: c.savepoints[deepest - 1].last } }) }
+    if deepest > 0 { return .Some(.End { how: .UndoTo { at: c.savepoints[deepest - 1].at } }) }
     c.forget_block(s)
     .Some(.End { how: .RollBack })
 }

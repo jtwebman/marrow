@@ -1,0 +1,110 @@
+/// Advisory locks and naps: functions that keep others, or the session itself, waiting.
+namespace run
+
+/// The advisory locks that a session has until it lets go, in order, and how often it took each.
+pub struct Grips { priv all: Vec<(store.Advice, bool, u64)> }
+
+fn Grips.nothing() -> Grips { Grips { all: [] } }
+
+priv fn Grips.place(g: Grips, of: store.Advice, shared: bool) -> (u64, bool) {
+    let key = (of.pair, of.number, shared)
+    let (lo, hi) = (0u64, g.all.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = g.all[mid]
+        if (x.0.pair, x.0.number, x.1) < key { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < g.all.len() && g.all[lo].0 == of && g.all[lo].1 == shared)
+}
+
+priv fn Grips.note(mut g: Grips, of: store.Advice, shared: bool) {
+    let (i, is_there) = g.place(of, shared)
+    if is_there { g.all[i].2 += 1 } else { let _ = try g.all.insert(i, (of, shared, 1)) }
+}
+
+fn Grips.is_empty(g: Grips) -> bool { g.all.is_empty() }
+
+/// Counts one less. Nothing if there's none, and true if that was the last.
+priv fn Grips.drop_one(mut g: Grips, of: store.Advice, shared: bool) -> Option<bool> {
+    let (i, is_there) = g.place(of, shared)
+    if !is_there { return .None }
+    g.all[i].2 -= 1
+    if g.all[i].2 > 0 { return .Some(false) }
+    let _ = try g.all.remove(i)
+    .Some(true)
+}
+
+/// Lets go of all. Whether there were any.
+fn Grips.release(mut g: Grips, s: store.Store, session: u64) -> bool {
+    let all = std.mem.take(mut g.all)
+    for (of, shared, _) in all { s.unadvise(session, of, shared) }
+    !all.is_empty()
+}
+
+/// How long a statement does nothing.
+@derive(Copy)
+pub enum Nap {
+    For { micros: i64 }
+    /// A `timestamptz`.
+    Until { at: i64 }
+}
+
+@derive(Copy)
+priv enum Napping { No, Asleep { nap: Nap }, Over }
+
+/// What the running statement waits for that isn't in the database: call `wake` once that's over.
+pub fn Client.nap(c: Client) -> Option<Nap> { if c.clerk.napping is .Asleep { nap } { .Some(nap) } else { .None } }
+
+pub fn Client.wake(mut c: Client) { if c.clerk.napping is .Asleep { .. } { c.clerk.napping = .Over } }
+
+fn Client.sleep(mut c: Client, arg: types.Value) -> types.Value fails { store.Stop } {
+    if std.mem.replace(mut c.clerk.napping, .No) is .Over { return .Text("") }
+    let nap: Nap = match arg {
+        .Timestamptz(at) => .Until { at }
+        .Interval(i) => .For { micros: i.micros.saturating_add((i.days.to_i64() + 30 * i.months.to_i64()).saturating_mul(DAY)) }
+        .Float8(x) => .For { micros: if x > LONGEST_NAP { std.i64.MAX } else if x > 0.0 { (x * 1e6).ceil().to_i64() } else { 0 } }
+        _ => .For { micros: 0 }
+    }
+    if nap is .For { micros } && micros <= 0 { return .Text("") }
+    c.clerk.napping = .Asleep { nap }
+    fail .Again
+}
+
+priv const DAY: i64 = 86_400_000_000
+/// In seconds, some 30,000 years.
+priv const LONGEST_NAP: f64 = 1e12
+
+priv fn low_half(n: i32) -> u64 { (n.to_i64() & 0xffff_ffff).to_u64() }
+
+priv fn same_bits(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { std.u64.MAX - (-(n + 1)).to_u64() } }
+
+priv fn advice_in(args: [types.Value]) -> store.Advice {
+    if args.len() == 2 && args[0] is .Int4(a) && args[1] is .Int4(b) { return store.Advice { pair: true, number: low_half(a) << 32 | low_half(b) } }
+    store.Advice { pair: false, number: if args[0] is .Int8(n) { same_bits(n) } else { 0 } }
+}
+
+fn Client.advise(mut c: Client, s: store.Store, how: store.Taking, args: [types.Value]) -> types.Value fails { store.Stop } {
+    let of = advice_in(args)
+    let got = s.advise(mut c.txn, c.session.number, of, how)?
+    if got && !how.for_txn { c.grips.note(of, how.shared) }
+    if how.waits { .Text("") } else { .Bool(got) }
+}
+
+fn Client.unadvise(mut c: Client, s: store.Store, shared: bool, args: [types.Value]) -> types.Value {
+    let of = advice_in(args)
+    let .Some(was_last) = c.grips.drop_one(of, shared) else {
+        c.warn("01000", "you don't own a lock of type ${if shared { "ShareLock" } else { "ExclusiveLock" }}")
+        return .Bool(false)
+    }
+    if was_last {
+        s.unadvise(c.session.number, of, shared)
+        c.has_let_go = true
+    }
+    .Bool(true)
+}
+
+/// Lets go of every advisory lock that the session has for itself.
+pub fn Client.unadvise_all(mut c: Client, s: store.Store) { if c.grips.release(s, c.session.number) { c.has_let_go = true } }
+
+/// Whether it let go of something since this was asked last. Whoever waits for the session must be told then.
+pub fn Client.take_let_go(mut c: Client) -> bool { std.mem.replace(mut c.has_let_go, false) }
