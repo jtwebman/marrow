@@ -2,6 +2,8 @@
 
 `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')` makes a type for a column that takes one of a few words. Most ORMs make them. This is how they work inside, and where they differ from Postgres.
 
+**What works:** `CREATE TYPE .. AS ENUM` and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. **Not yet:** `ALTER TYPE`, `DROP TYPE .. CASCADE` while something uses the type, other kinds of types, and domains. They get `0A000`.
+
 ## What a value is
 
 A value of an enum is stored as a **place**: a few bytes that say where its label stands among the others. Sorting by those bytes is sorting by the enum's order. The label itself is only in the catalog.
@@ -26,7 +28,7 @@ A place is a number between 0 and 1, written in base 126 without zeros at its en
 What the number stands for is an `EnumType`: its name, and each label with its place and OID. Whatever turns a value into text or back needs it, and finds it in `types.Env`, beside the time zone. It gets there with the tables:
 
 - A `catalog.Table` holds the enums of its columns and expressions.
-- `Reader.types_named` looks up those that a statement names, as in `'ok'::mood`, before it's planned.
+- `Reader.know_types` looks up those that a statement names, as in `'ok'::mood`, before it's planned.
 - A plan is made anew when one of its types changed, as it is when a table changed.
 
 ## Names that change
@@ -35,10 +37,13 @@ A default is kept as its author wrote it: `'ok'::mood`. Both words may be rename
 
 ## What depends on a type
 
-The catalog has a row for each column of the type, or of an array of it, and one for each table with an expression that names it. `DROP TYPE` finds them there. Without `CASCADE` it lists them and refuses. With it, columns go, and so do the defaults, checks and indexes that name the type.
+The catalog has a row for each column of the type, or of an array of it, and one for each table with an expression that names it. `DROP TYPE` finds them there. Without `CASCADE` it lists them and refuses. With it, columns will go, and so will the defaults, checks and indexes that name the type.
 
 A table with a column of the type holds a lock on it while it's made, and `ALTER TYPE` and `DROP TYPE` hold it alone.
 
 ## Where it differs from Postgres
 
+- **Labels take at most 1 MB for each type.** Whoever uses a table with such a column keeps all of them in memory. That's some 10,000 labels of 60 letters.
+- **`pg_enum.enumsortorder`** counts 1, 2, 3 and so on. In Postgres a label that's added between two others has a number between theirs.
+- **Two types whose array types would have the same name** (`w` and `_w`, which leaves nothing for an array of `w`) both have an array called `_w`. Postgres calls the second one `__w`.
 - **A new label can be used at once,** in the transaction that added it. Postgres gives `55P04`. It can't take the label out of an index again if the transaction fails, and we undo every change.
