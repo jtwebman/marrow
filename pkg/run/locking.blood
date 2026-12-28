@@ -1,0 +1,272 @@
+/// FOR UPDATE and the like in a running query.
+///
+/// The rest of the query finds the rows and puts them in order. Each then has the columns that are still needed, with the
+/// key of every row that's to be locked. One after another they're locked here, and only then do OFFSET and LIMIT count
+/// them, so that no more are locked than are handed out. If one of its rows was changed meanwhile, the row is made again
+/// from what it is now and the conditions are checked once more, as Postgres does. Its place in the order stays.
+namespace run
+
+/// A table whose rows are locked.
+struct Marked {
+    at: u32
+    shape: Shape
+    how: store.Strength
+    wait: sql.Lock.Wait
+    /// Where the row that's read has its key, or its number.
+    key: Vec<u64>
+    /// Where that has columns of the table, and which.
+    places: Vec<u64>
+    columns: Vec<u32>
+}
+
+struct Locking {
+    marks: Vec<Marked>
+    /// What the rows are made from, with the condition of every join, and the table of every column that they have.
+    froms: expr.Froms
+    ons: Vec<Option<expr.Program>>
+    filter: Option<expr.Program>
+    tables: Vec<u32>
+}
+
+fn strength_of(how: sql.Lock.Strength) -> store.Strength { match how { .KeyShare => .KeyShare, .Share => .Share, .NoKeyUpdate => .NoKeyUpdate, .Update => .Update } }
+
+/// Makes a query that locks rows.
+fn compile_locking(c: expr.Checked, move f: expr.Froms, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
+    let q = Query.empty()
+    q.outputs = outputs_of(c.targets)
+    q.params = t.params.clone()
+    for i in 0..c.targets.values.len() { q.late.push((i, t.compile(c.targets.values[i], .Value)?)) }
+    for k in c.sort { q.sort.push(SortKey { by: .Value { program: t.compile(k.value, .Value)? }, order: k.order, text: t.text_order(k.value)? }) }
+    if c.offset is .Some(o) { q.offset = .Some(t.compile(o, .Value)?) }
+    if c.limit is .Some(l) { q.limit = .Some(t.compile(l, .Value)?) }
+    let filter: Option<expr.Program> = .None
+    if c.filter is .Some(x) { filter = .Some(t.compile(x, .Filter)?) }
+    let ons: Vec<Option<expr.Program>> = []
+    for part in f.parts { ons.push(if part is .Join { on: .Some(on), .. } { .Some(t.compile(on, .Filter)?) } else { .None }) }
+    let columns: Vec<expr.Place> = []
+    let marks: Vec<Marked> = []
+    for x in f.locks {
+        if x.strength is .KeyShare { fail unsupported("FOR KEY SHARE", 0) }
+        let .Some(shape) = set.shape(t.origins[x.at]) else { fail unsupported("${expr.lock_clause(x.strength)} for a system table", 0) }
+        t.spend(shape.weight())?
+        let own: Vec<expr.Place> = []
+        for column in shape.key { own.push(expr.Place { table: x.at, column }) }
+        if own.is_empty() { own.push(expr.Place { table: x.at, column: ROW_NUMBER }) }
+        let key: Vec<u64> = []
+        for place in own {
+            if !columns.contains(place) { columns.push(place) }
+            key.push(found_at(columns, place).column.to_u64())
+        }
+        marks.push(Marked { at: x.at, shape, how: strength_of(x.strength), wait: x.wait, key, places: [], columns: [] })
+    }
+    for (_, p) in q.late { p.add_columns(mut columns) }
+    for k in q.sort { if k.by is .Value { program } { program.add_columns(mut columns) } }
+    if filter is .Some(p) { p.add_columns(mut columns) }
+    for on in ons { if on is .Some(p) { p.add_columns(mut columns) } }
+    for m in 0..marks.len() {
+        for i in 0..columns.len() {
+            if columns[i].table != marks[m].at || columns[i].column == ROW_NUMBER { continue }
+            marks[m].places.push(i)
+            marks[m].columns.push(columns[i].column)
+        }
+    }
+    let tables: Vec<u32> = []
+    for x in columns {
+        tables.push(x.table)
+        q.values.push(expr.Program.carried(x))
+    }
+    let sort: Vec<(expr.Bound, types.SortOrder)> = []
+    if c.limit.is_some() { for k in c.sort { sort.push((k.value, k.order)) } }
+    let (steps, gives_order) = steps_of(mut t, f.clone(), c.filter, set, columns, sort)?
+    if gives_order { q.sort = [] }
+    q.read_steps(Steps.of(move steps, mut t, set)?)
+    for i in 0..q.late.len() { q.late[i].1.move_columns { x => found_at(columns, x) } }
+    if std.mem.take(mut filter) is .Some(p) { filter = .Some(moved(move p) { x => found_at(columns, x) }) }
+    for i in 0..ons.len() { if std.mem.take(mut ons[i]) is .Some(p) { ons[i] = .Some(moved(move p) { x => found_at(columns, x) }) } }
+    q.locking = .Some(Box.new(Locking { marks, froms: f, ons, filter, tables }))
+    q
+}
+
+/// Fails if an outer join could leave out a row that's to be locked: there would be none.
+fn Planner.refuse_locks(p: Planner) fails { expr.Error } {
+    for x in p.f.locks {
+        for i in 0..p.f.parts.len() {
+            let .Join { left, right, .. } = p.f.parts[i] else { continue }
+            if p.kinds[i] is .Left | .Full && p.f.tables[right].has(x.at) || p.kinds[i] is .Right | .Full && p.f.tables[left].has(x.at) {
+                fail refused("0A000", "${expr.lock_clause(x.strength)} cannot be applied to the nullable side of an outer join")
+            }
+        }
+    }
+}
+
+// ---- at work ----
+
+/// A row that was changed since the statement's snapshot, as it is now. `at` shows it.
+priv struct News { mark: u64, key: Vec<u8>, body: Vec<u8>, at: store.Snapshot }
+
+/// How far the current row has come.
+struct Gate {
+    /// The table whose row is locked next.
+    next: u64
+    news: Vec<News>
+    /// How many of those are in the row already.
+    told: u64
+    /// For the parts of the FROM so far: whether there's a row, and whether it's a new one.
+    parts: Vec<(bool, bool)>
+    /// All is locked, and it's still a row of the query.
+    is_through: bool
+    ons: Vec<expr.Machine>
+    filter: expr.Machine
+}
+
+fn Gate.new() -> Gate { Gate { next: 0, news: [], told: 0, parts: [], is_through: false, ons: [], filter: expr.Machine.idle() } }
+
+/// Gets ready for the next row.
+fn Gate.close(mut g: Gate, s: store.Store) {
+    for n in g.news { s.let_go(n.at) }
+    g.news.clear()
+    g.next = 0
+    g.told = 0
+    g.parts.clear()
+    g.is_through = false
+    g.filter.shed()
+    for i in 0..g.ons.len() { g.ons[i].shed() }
+}
+
+/// Locks what's to be locked for the row. False if it isn't one any more, or someone has it and nobody waits.
+fn Gate.lets_in(mut g: Gate, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, l: Locking, x: With, mut row: Vec<types.Value>, mut c: Current, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
+    while g.next < l.marks.len() {
+        let m = l.marks[g.next]
+        let .Some(claim) = std.mem.take(mut h.claim) else {
+            h.claim = .Some(Claim.new(m.shape.table.tree, m.shape.table.name, m.how, m.wait, m.key_in(s, row, mut p)?))
+            fail .Again
+        }
+        let done = claim
+        match done.end {
+            .None => {
+                h.claim = .Some(done)
+                fail .Again
+            }
+            .Some(.Gone | .Skipped) => {
+                done.close(s)
+                return false
+            }
+            .Some(.Held) => ()
+            .Some(.Renewed) => if std.mem.take(mut done.fresh) is .Some(at) { g.news.push(News { mark: g.next, key: std.mem.take(mut done.key), body: std.mem.take(mut done.body), at }) }
+        }
+        done.close(s)
+        g.next += 1
+    }
+    if g.news.is_empty() { return true }
+    while g.told < g.news.len() {
+        g.tell(s, v, l, mut row, mut c, mut p)?
+        g.told += 1
+    }
+    g.still_fits(s, l, x, mut row, mut p)?
+}
+
+priv fn Marked.key_in(m: Marked, s: store.Store, row: [types.Value], mut p: Purse) -> Vec<u8> fails { expr.Error } {
+    if m.shape.key.is_empty() {
+        let .Int8(n) = row[m.key[0]] else { fail damaged(m.shape.table) }
+        return number_key(n.to_u64())
+    }
+    let key: Vec<u8> = []
+    for i in 0..m.key.len() { p.push_key(s, mut key, row[m.key[i]], types.ASC, m.shape.by[i])? }
+    key
+}
+
+/// Puts what a row is now in the place of what it was.
+priv fn Gate.tell(mut g: Gate, s: store.Store, v: Look, l: Locking, mut row: Vec<types.Value>, mut c: Current, mut p: Purse) fails { store.Stop, expr.Error } {
+    let n: view News = g.news[g.told]
+    let m = l.marks[n.mark]
+    c.turn_to(m.shape, n.key, true)?
+    let values = c.values(s, store.View { at: n.at, txn: v.at.txn }, m.shape, n.body, m.columns, mut p)?
+    for i in 0..values.len() { row[m.places[i]] = std.mem.replace(mut values[i], .Null) }
+}
+
+/// Checks the conditions once more. If it stops, do it again.
+priv fn Gate.still_fits(mut g: Gate, s: store.Store, l: Locking, x: With, mut row: Vec<types.Value>, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
+    if g.ons.is_empty() {
+        for on in l.ons { g.ons.push(if on is .Some(q) { expr.Machine.new(q, x.params) } else { expr.Machine.idle() }) }
+        if l.filter is .Some(q) { g.filter = expr.Machine.new(q, x.params) }
+    }
+    while g.parts.len() < l.froms.parts.len() {
+        let i = g.parts.len()
+        g.parts.push(g.remake(s, l, x, i, mut row, mut p)?)
+    }
+    for top in l.froms.tops { if !g.parts[top].0 { return false } }
+    let .Some(q) = l.filter else { return true }
+    p.work(s, mut g.filter, q, x, row, .None)?
+    g.filter.is_true(q)
+}
+
+/// Whether a part of the FROM still has a row, and whether that's a new one. An outer join fills up with nulls.
+priv fn Gate.remake(mut g: Gate, s: store.Store, l: Locking, x: With, i: u64, mut row: Vec<types.Value>, mut p: Purse) -> (bool, bool) fails { store.Stop, expr.Error } {
+    let (kind, left, right) = match l.froms.parts[i] {
+        .Table { at } => {
+            for n in g.news { if l.marks[n.mark].at == at { return (true, true) } }
+            return (true, false)
+        }
+        .Join { kind, left, right, .. } => (kind, left, right)
+    }
+    let (a, b) = (g.parts[left], g.parts[right])
+    if !a.1 && !b.1 { return (true, false) }
+    let matches = a.0 && b.0
+    if matches && l.ons[i] is .Some(q) {
+        p.work(s, mut g.ons[i], q, x, row, .None)?
+        matches = g.ons[i].is_true(q)
+    }
+    if matches { return (true, true) }
+    // A full join would make two rows of this one. The conditions further up drop the one without what's locked.
+    let keeps_left = kind is .Left || kind is .Full && a.1
+    if kind is .Inner || !(if keeps_left { a.0 } else { b.0 }) { return (false, true) }
+    let gone = if keeps_left { right } else { left }
+    for k in 0..row.len() { if l.froms.tables[gone].has(l.tables[k]) { row[k] = .Null } }
+    (true, true)
+}
+
+/// Locks the rows that come out, in their order, and hands them on. If it stops, do it again.
+fn Reader.hand_out_locked(mut r: Reader, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, q: Query, l: Locking, x: With, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    let skipped: u64 = 0
+    while r.is_at_late || r.left != .Some(0) {
+        if !r.is_at_late {
+            if out.is_full() { return true }
+            if skipped == SKIPS || p.is_tired() { fail .Again }
+            // Whoever asked may have enough without another one.
+            if out.rows > 0 && r.is_at_batch_end(q) { return true }
+            if !r.next_to_lock(s, mut w, v, mut h, q, x, mut p)? { return false }
+            r.is_at_late = true
+        }
+        if !r.gate.is_through {
+            if !r.gate.lets_in(s, mut w, v, mut h, l, x, mut r.job.row, mut r.job.c, mut p)? {
+                r.end_locked(s, mut p)
+                skipped += 1
+                continue
+            }
+            r.gate.is_through = true
+        }
+        for i in r.late.len()..q.late.len() {
+            p.work(s, mut r.job.late[i], q.late[i].1, x, r.job.row, .None)?
+            r.late.push(r.job.late[i].value(q.late[i].1))
+        }
+        if r.lets_through() { p.hand_over(mut out, mut r.late) } else { skipped += 1 }
+        r.late.clear()
+        r.end_locked(s, mut p)
+    }
+    false
+}
+
+/// Gets the next row into `job.row`. False if there's none.
+priv fn Reader.next_to_lock(mut r: Reader, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, q: Query, x: With, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
+    if !r.job.sorts { return r.read_one(s, mut w, v, mut h, q, x, mut p)? }
+    if !r.job.sorter.next(s)? { return false }
+    r.job.sorter.take(s, mut p, mut r.job.row)?
+    true
+}
+
+priv fn Reader.end_locked(mut r: Reader, s: store.Store, mut p: Purse) {
+    r.gate.close(s)
+    r.job.row.clear()
+    r.job.end_row(mut p)
+    r.is_at_late = false
+}

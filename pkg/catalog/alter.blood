@@ -22,6 +22,8 @@ struct Altering {
     /// As it is so far, except that its columns are in `Defining`.
     table: Table
     owned: Vec<Owned>
+    /// New foreign keys.
+    foreign: Vec<AskedForeign>
     drops: Vec<Dropped>
     /// The sequences, constraints and indexes that go, and the places of such columns.
     sequences: Vec<u32>
@@ -37,13 +39,13 @@ struct Altering {
 }
 
 /// What it comes to.
-struct Altered { a: Altering, foreign: Vec<AskedForeign>, made: Vec<Made> }
+struct Altered { a: Altering, made: Vec<Made> }
 
 /// Actions in one statement go in this order, and those of the same kind as they're written.
 @derive(Copy, Eq)
-priv enum Pass { Drop, SetType, AddColumn, Check, NotNull, Key, Other }
+priv enum Pass { Drop, SetType, AddColumn, Check, NotNull, Key, Foreign, Other }
 
-priv const PASSES: [Pass; 7] = [.Drop, .SetType, .AddColumn, .Check, .NotNull, .Key, .Other]
+priv const PASSES: [Pass; 8] = [.Drop, .SetType, .AddColumn, .Check, .NotNull, .Key, .Foreign, .Other]
 
 priv fn pass_of(ast: sql.Ast, a: sql.Action) -> Pass {
     match a {
@@ -53,7 +55,7 @@ priv fn pass_of(ast: sql.Ast, a: sql.Action) -> Pass {
         .SetNotNull { .. } => .NotNull
         .AddConstraint { constraint } => match ast.constraint(constraint).rule {
             .Unique { .. } | .PrimaryKey { .. } => .Key
-            .Foreign { .. } => .Other
+            .Foreign { .. } => .Foreign
             _ => .Check
         }
         _ => .Other
@@ -72,7 +74,7 @@ priv fn alter(ast: sql.Ast, actions: sql.List<sql.Action>, session: Session, tab
         if !c.is_dropped { d.places.insert(c.name.clone(), i) }
     }
     for r in table.rules { let _ = d.names.insert(r.name.clone()) }
-    let a = Altering { table: table.clone(), owned: owned.clone(), drops: [], sequences: [], gone: [], columns: [], untold: [], numbering: [], first_new: table.columns.len(), notices: [] }
+    let a = Altering { table: table.clone(), owned: owned.clone(), foreign: [], drops: [], sequences: [], gone: [], columns: [], untold: [], numbering: [], first_new: table.columns.len(), notices: [] }
     let passes: [Pass] = PASSES
     for pass in passes {
         for i in 0..actions.len {
@@ -80,7 +82,7 @@ priv fn alter(ast: sql.Ast, actions: sql.List<sql.Action>, session: Session, tab
             if pass_of(ast, action) != pass { continue }
             a.apply(mut d, action, mut facts)?
             // It'll be refused, and what comes after would only find that something is missing.
-            if a.drops.len() > 0 && !a.drops[a.drops.len() - 1].cascade && !a.drops[a.drops.len() - 1].dependents.is_empty() { return Altered { a, foreign: [], made: [] } }
+            if a.drops.len() > 0 && !a.drops[a.drops.len() - 1].cascade && !a.drops[a.drops.len() - 1].dependents.is_empty() { return Altered { a, made: [] } }
         }
         match pass {
             .Check => {
@@ -95,13 +97,13 @@ priv fn alter(ast: sql.Ast, actions: sql.List<sql.Action>, session: Session, tab
                 d.add_keys(mut rules, mut facts)?
                 for r in move rules { a.table.rules.push(move r) }
             }
+            .Foreign => a.foreign = d.name_foreign(mut facts)?
             _ => ()
         }
     }
-    let foreign = d.name_foreign(mut facts)?
     for w in d.warned() { a.notices.push(w.clone()) }
     a.table.columns = std.mem.take(mut d.columns)
-    Altered { a, foreign, made: std.mem.take(mut d.sequences) }
+    Altered { a, made: std.mem.take(mut d.sequences) }
 }
 
 priv fn no_column_of(table: str, name: str) -> expr.Error { refused("42703", "column \"$name\" of relation \"$table\" does not exist") }
@@ -174,10 +176,16 @@ fn Altering.apply(mut a: Altering, mut d: Defining, action: sql.Action, mut fact
             if !if_exists { fail refused("55000", message) }
             a.note("00000", "$message, skipping")
         }
-        .AddConstraint { constraint } => a.add_constraint(mut d, ast.constraint(constraint))?
+        .AddConstraint { constraint } => a.add_constraint(mut d, ast.constraint(constraint), mut facts)?
         .DropConstraint { name, if_exists, cascade } => a.drop_constraint(mut d, ast.text(name).to_owned(), if_exists, cascade, mut facts)?
         .ValidateConstraint { name } => {
             let given = ast.text(name).to_owned()
+            for i in 0..a.foreign.len() {
+                if a.foreign[i].name == given {
+                    a.foreign[i].valid = true
+                    return
+                }
+            }
             let i = a.rule_named(given) ?? fail refused("42704", "constraint \"$given\" of relation \"${d.table}\" does not exist")
             if a.table.rules[i].kind is .PrimaryKey | .Unique { fail refused("42809", "cannot validate constraint \"$given\" of relation \"${d.table}\"") }
             a.validate(mut d, i)
@@ -228,6 +236,7 @@ fn Altering.add_column(mut a: Altering, mut d: Defining, c: sql.Column, if_not_e
     d.check_keys()?
     keys.append_move(std.mem.take(mut d.keys))
     d.keys = keys
+    a.check_one_primary(d, d.ast.position(c.at))?
     let i = d.columns.len() - 1
     d.make_sequences(mut facts)?
     d.numbered.clear()
@@ -386,17 +395,67 @@ fn Altering.check_may_be_null(a: Altering, d: Defining, column: u64) fails { exp
     for r in a.table.rules { if r.kind is .PrimaryKey && r.columns.contains(column.to_u32()) { fail refused("42P16", "column \"${d.columns[column].name}\" is in a primary key") } }
 }
 
-fn Altering.add_constraint(mut a: Altering, mut d: Defining, r: sql.Constraint) fails { expr.Error } {
-    if r.rule is .Unique { index: .Some(_), .. } | .PrimaryKey { index: .Some(_), .. } { fail unsupported("constraints that use an existing index", d.ast.position(r.at)) }
+fn Altering.add_constraint(mut a: Altering, mut d: Defining, r: sql.Constraint, mut facts: Facts) fails { expr.Error } {
+    if r.rule is .PrimaryKey { index: .Some(_), .. } { fail unsupported("a primary key that uses an index", d.ast.position(r.at)) }
+    if r.rule is .Unique { index: .Some(name), .. } { return a.take_index(mut d, r, d.ast.text(name).to_owned(), mut facts)? }
     let keys = std.mem.take(mut d.keys)
     d.add_rule(r)?
     d.check_keys()?
     keys.append_move(std.mem.take(mut d.keys))
     d.keys = keys
+    a.check_one_primary(d, d.ast.position(r.at))?
+}
+
+priv fn Altering.check_one_primary(a: Altering, d: Defining, at: u32) fails { expr.Error } {
     let primary: u64 = 0
     for k in d.keys { if k.primary { primary += 1 } }
     for x in a.table.rules { if x.kind is .PrimaryKey { primary += 1 } }
-    if primary > 1 { fail refused_at("42P16", "multiple primary keys for table \"${d.table}\" are not allowed", d.ast.position(r.at)) }
+    if primary > 1 { fail refused_at("42P16", "multiple primary keys for table \"${d.table}\" are not allowed", at) }
+}
+
+/// Makes a unique index the index of a constraint. It keeps its tree, because the keys there are the same.
+fn Altering.take_index(mut a: Altering, mut d: Defining, r: sql.Constraint, index: str, mut facts: Facts) fails { expr.Error } {
+    let at = d.ast.position(r.at)
+    let .Some(i) = a.index_named(index) else {
+        for x in a.table.rules { if x.index != 0 && x.name == index { fail refused_at("55000", "index \"$index\" is already associated with a constraint", at) } }
+        fail if facts.has_relation(index) { refused_at("55000", "index \"$index\" does not belong to table \"${d.table}\"", at) } else { refused_at("42704", "index \"$index\" does not exist", at) }
+    }
+    let ix = a.table.indexes[i].clone()
+    let columns = key_columns(d.columns, ix, at)?
+    if ix.include.len() > 0 { fail unsupported("INCLUDE in a constraint", at) }
+    let name = if r.name is .Some(given) { d.ast.text(given).to_owned() } else { index.clone() }
+    if name != index {
+        if d.made.contains(name) || facts.has_relation(name) { fail refused("42P07", "relation \"$name\" already exists") }
+        a.note("00000", "ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"$index\" to \"$name\"")
+        facts.relations.insert(index.clone(), false)
+        let _ = d.made.insert(name.clone())
+    }
+    if d.names.contains(name) { fail refused("42710", "constraint \"$name\" for relation \"${d.table}\" already exists") }
+    let _ = d.names.insert(name.clone())
+    let _ = try a.table.indexes.remove(i)
+    a.table.rules.push(Rule { name, kind: .Unique, columns, nulls_distinct: ix.nulls_distinct, index: ix.id, tree: .Some(ix.tree), options: ix.options.clone() })
+}
+
+fn Altering.index_named(a: Altering, name: str) -> Option<u64> {
+    for i in 0..a.table.indexes.len() { if a.table.indexes[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The columns of an index that can be a constraint's.
+priv fn key_columns(columns: Vec<Column>, ix: Index, at: u32) -> Vec<u32> fails { expr.Error } {
+    let why = "Cannot create a primary key or unique constraint using such an index."
+    if !ix.is_unique { fail detailed(refused_at("42809", "\"${ix.name}\" is not a unique index", at), why) }
+    let out: Vec<u32> = []
+    for k in ix.keys {
+        let .Column(c) = k.of else { fail detailed(refused_at("42809", "index \"${ix.name}\" contains expressions", at), why) }
+        out.push(c)
+    }
+    if ix.condition.is_some() { fail detailed(refused_at("42809", "\"${ix.name}\" is a partial index", at), why) }
+    for i in 0..out.len() {
+        let (k, c) = (ix.keys[i].clone(), columns[out[i]].clone())
+        if k.order != types.ASC || k.class.ends_with("_pattern_ops") || k.collation != c.collation { fail detailed(refused_at("42809", "index \"${ix.name}\" column number ${i + 1} does not have default sorting behavior", at), why) }
+    }
+    out
 }
 
 /// NOT NULL for a column that has it already asks for nothing new, unless it's not sure of all rows yet.

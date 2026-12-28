@@ -516,7 +516,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Chances, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Rules, Passwords, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Queue, Chances, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Rules, Passwords, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -664,6 +664,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Rules => names_rules(f, mut t)?
         .Cancels => cancels(f, mut t)?
         .Naps => naps(f, mut t)?
+        .Queue => queue(f, mut t)?
         .Chances => chances(f, mut t)?
         .Limits => limits(f, mut t)?
         .Stops => {
@@ -1818,6 +1819,93 @@ priv fn half_changed(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std
     hang_up(c.fd)
 }
 
+/// Clients that take jobs from a table, and that wait for each other's rows.
+priv fn queue(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let (a, b, c) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    assert t.answer(f, mut a, "create table jobs (id int primary key, done bool default false); insert into jobs select i from generate_series(1, 1000) i")?.codes.is_empty()
+    let next = "select id from jobs where not done order by id limit 1 for update"
+    // Outside of a transaction it's over at once.
+    assert t.answer(f, mut a, next)?.rows == ["1"] && t.answer(f, mut b, "$next nowait")?.rows == ["1"]
+    // Both wait for the same one. The first finds it done and takes the next, but holds what it waited for all the same.
+    assert t.answer(f, mut a, "begin; $next; update jobs set done = true where id = 1")?.rows == ["1"]
+    b.ask("begin; $next")
+    t.pass(f, mut b, 500)?
+    c.ask("begin; select id from jobs where id = 1 for share")
+    t.pass(f, mut c, 500)?
+    assert b.waits && c.waits && t.answer(f, mut a, "commit")?.tags == ["COMMIT"]
+    let x = t.answer(f, mut b, "")?
+    std.test.assert_eq("the job is done: ${x.rows} ${x.codes}", x.rows == ["2"], true)
+    t.pass(f, mut c, 500)?
+    assert c.waits && t.answer(f, mut b, "rollback")?.status == 'I'
+    assert t.answer(f, mut c, "")?.rows == ["1"] && t.answer(f, mut c, "rollback")?.status == 'I'
+    // Whoever holds the row lets go in every way there is.
+    for how in ["commit", "rollback", "rollback to a", "leaves"] {
+        let d = visitor(mut t, f, 0, ME)?
+        assert t.answer(f, mut d, "begin; savepoint a; select id from jobs where id = 2 for update")?.rows == ["2"]
+        b.ask("select id from jobs where id = 2 for no key update")
+        t.pass(f, mut b, 500)?
+        std.test.assert_eq("waits until $how", b.waits && t.answer(f, mut c, "$next skip locked")?.rows == ["3"] && t.answer(f, mut c, "$next nowait")?.codes == ["55P03"], true)
+        if how == "leaves" { hang_up(d.fd) } else { assert t.answer(f, mut d, how)?.codes.is_empty() }
+        std.test.assert_eq(how, t.answer(f, mut b, "")?.rows == ["2"], true)
+        if how != "leaves" { hang_up(d.fd) }
+    }
+    // Those that wait can give up, by a limit or when they're told to, and one of those in a circle is told.
+    assert t.answer(f, mut a, "begin; select id from jobs where id = 2 for share")?.status == 'T'
+    assert t.answer(f, mut b, "set lock_timeout to 200")?.tags == ["SET"]
+    assert t.answer(f, mut b, next)?.codes == ["55P03"] && t.answer(f, mut b, "set lock_timeout to 0")?.tags == ["SET"]
+    b.ask(next)
+    t.pass(f, mut b, 500)?
+    ask_to_cancel(b, true)
+    assert t.answer(f, mut b, "")?.codes == ["57014"]
+    assert t.answer(f, mut b, "begin; select id from jobs where id = 2 for share")?.rows == ["2"]
+    a.ask("update jobs set done = false where id = 2")
+    t.pass(f, mut a, 500)?
+    assert a.waits && t.answer(f, mut b, "select id from jobs where id = 2 for update")?.codes == ["40P01"]
+    assert t.answer(f, mut b, "rollback")?.status == 'I' && t.answer(f, mut a, "")?.tags == ["UPDATE 1"] && t.answer(f, mut a, "rollback")?.status == 'I'
+    // Whoever reads a few at a time holds only those, whatever it does with them meanwhile.
+    assert t.answer(f, mut a, "begin")?.status == 'T'
+    a.prepare("", "select id from jobs where not done order by id for update skip locked")
+    a.bind("p", "")
+    push_execute(mut a.says, "p", 2)
+    a.sync()
+    assert t.answer(f, mut a, "")?.rows == ["2", "3"]
+    let free = "select id from jobs where not done order by id limit 2 for update skip locked"
+    std.test.assert_eq("the next ones are free", t.answer(f, mut b, free)?.rows == ["4", "5"], true)
+    a.prepare("", "update jobs set done = true where id in (2, 3, 5)")
+    a.bind("", "")
+    push_execute(mut a.says, "", 0)
+    a.sync()
+    assert t.answer(f, mut a, "")?.tags == ["UPDATE 3"]
+    std.test.assert_eq("also after a change", t.answer(f, mut b, free)?.rows == ["4", "6"], true)
+    push_execute(mut a.says, "p", 2)
+    a.sync()
+    let x = t.answer(f, mut a, "")?
+    std.test.assert_eq("without one that it changed itself: ${x.rows}", x.rows == ["4", "6"], true)
+    std.test.assert_eq("and those are taken", t.answer(f, mut b, free)?.rows == ["7", "8"], true)
+    // Another table needn't stay as it is, so the rest is read before.
+    a.prepare("", "alter table jobs add n int")
+    a.bind("", "")
+    push_execute(mut a.says, "", 0)
+    push_execute(mut a.says, "p", 0)
+    a.sync()
+    let x = t.answer(f, mut a, "")?
+    std.test.assert_eq("the rest: ${x.rows.len()} ${x.codes}", x.rows.len() == 994 && x.rows[0] == "7" && x.rows[993] == "1000", true)
+    assert t.answer(f, mut a, "commit")?.status == 'I'
+    std.test.assert_eq("all are free", t.answer(f, mut b, free)?.rows == ["4", "6"], true)
+    // A thousand at once, given back with the rest each time.
+    let used: Vec<u64> = []
+    for _ in 0u64..20 {
+        assert t.answer(f, mut a, "begin; select count(*) from (select id from jobs for update offset 0) x")?.rows == ["1000"]
+        assert t.answer(f, mut b, free)?.rows.is_empty() && t.answer(f, mut a, "rollback")?.status == 'I' && t.answer(f, mut b, free)?.rows.len() == 2
+        t.settle(f)?
+        used.push(f.house.store.memory_used())
+    }
+    std.test.assert_eq("memory: $used", used[19] <= used[1], true)
+    hang_up(a.fd)
+    hang_up(b.fd)
+    hang_up(c.fd)
+}
+
 /// Queries that are half read stay right when others change what they read, and what they hold is given back.
 priv fn portals(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     fill(f, mut t)?
@@ -2775,6 +2863,10 @@ test "a statement can be cancelled while it waits, and only with the right key" 
 
 test "whoever sleeps or waits for an advisory lock holds nobody up, and can always be stopped" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Naps)? }
+}
+
+test "whoever waits for a row that FOR UPDATE holds goes on once it's free, and no more rows are held than were asked for" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Queue)? }
 }
 
 test "random numbers, UUIDs and the time come to every client, however it asks" {

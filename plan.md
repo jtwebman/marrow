@@ -57,6 +57,8 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **Checks that wait** (`DEFERRABLE`, S6-7) are kept in the temporary file when there are many, where Postgres keeps them in memory. If the file is full, that transaction can't commit any more (`53400`), because a check would be missing. `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY` stays `0A000`: ORMs don't make them, and they need an index that can hold a key twice for a while.
 - **The catalog has format 6.** Older files need a dump and load.
 - **`ALTER TABLE` doesn't wait for those who only read,** as `DROP` doesn't: they go on seeing the table as it was. Postgres waits for them, and everyone who comes later queues behind it, which is how a small change stops a busy site.
+- **`SET NOT NULL` at repeatable read gives `40001`** if a row that the transaction still sees has a null, though somebody has filled it since. Postgres lets it through, but queries leave out `IS NULL` for such a column, so they'd miss that row.
+- **A row that gets another key is checked against foreign keys that aren't valid yet**, which Postgres doesn't do. `VALIDATE CONSTRAINT` lets others write while it reads, so a bad row could otherwise move past it, and the constraint would count as valid with a row that breaks it.
 - **A column that's dropped keeps its place, and its old values keep their room** until their rows are written again, as in Postgres. So it's instant. Tools find `attisdropped`, and dropped columns count towards the 1600.
 - **Renaming a schema gives each of its tables a new version,** because sessions remember tables with their schemas' names. It locks them for a moment.
 - **Comments of one object take at most 1 MB together** (`54000`), and `COMMENT ON DATABASE` is refused.

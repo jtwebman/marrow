@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R47** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R55** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -111,7 +111,7 @@ A **write** that fails because the disk is full stops nothing for good. In the d
 - **Reading:** take the row if its transaction is ours or committed before our snapshot. Otherwise follow history back until one is. The transaction is looked up while the row's page is locked: if it's rolling back, it could otherwise undo the row and end in between, and look committed.
 - **Our own changes always show,** also those the same statement just made. So a statement that reads what it changes must work out all its new rows first, and an open cursor must be read to its end before its table is changed.
 - **Writing:** if the row's last change isn't finished and isn't ours, wait for that transaction, and for its flush once it commits (R3). If it committed after our snapshot, read committed finds out what became of the row (below) and looks at it again, and repeatable read fails with `40001`.
-- **Row locks** are the unfinished change itself. Locks without a change (`FOR UPDATE`) are kept in memory only, since a crash ends every transaction anyway.
+- **Row locks** are the unfinished change itself. Rows that are held without a change (`FOR UPDATE`) are noted in memory only (R52 to R55).
 - **Deadlocks:** for a row or a table a transaction waits for one other at a time, and for an advisory lock for everyone who has it, so before waiting we follow all of them (`pkg/store/waits.blood`). If it leads back to us, fail with `40P01`. Going back to a savepoint gives rows back, so everyone who waits for that transaction then looks again; otherwise they'd wait for nothing, and could look like part of a deadlock.
 - **Rollback and savepoints:** walk the transaction's history backwards, undoing each change and logging the undo.
 - **A snapshot is one number:** how far the log was flushed when it was taken. A commit is visible if its record is before that, which is R3 without any extra bookkeeping. The commit record enters the log, and its place enters the commit list, under one lock; otherwise a reader could look in between and see the same commit both ways.
@@ -135,7 +135,7 @@ Under the leaf's lock: check who changed the row last, work out where the next o
 - **R22. Replay puts an old version back in the very place it had.** The log names it, and replay finds the row exactly as it was, so the bytes are the same too. Rows, old versions and undo records can then point at history without anything having to be translated. This replaces the earlier plan to use new places after a crash.
 - **History's order follows the log's:** the old version is in memory before its record enters the log. So "flush the history up to LSN x" means: read the log's end, then write out every block with unfinished changes. A page with a later LSN waits for the next flush (R4).
 - **Every record names the change before it,** and an undo record names the next one to undo. So replay knows how far each transaction got from the log alone, even if the checkpoint's list of transactions is newer than the place replay starts.
-- **A row can say which step of its transaction changed it** (`Txn.next_step`, `Change.step`). A statement that must not change a row twice asks for a step of its own, and then knows its own changes from earlier ones. The first step of a transaction takes no room, and later ones four bytes in each row. A row that's only locked says so in the same place. So does the marker of a deleted row, which lets a reader leave out what its own transaction did from some step on (`store.View.step`): each part of a statement must see the rows as they were before all of it. Steps never go back, also when a savepoint does.
+- **A row can say which step of its transaction changed it** (`Txn.next_step`, `Change.step`). A statement that must not change a row twice asks for a step of its own, and then knows its own changes from earlier ones. The first step of a transaction takes no room, and later ones four bytes in each row.  So does the marker of a deleted row, which lets a reader leave out what its own transaction did from some step on (`store.View.step`): each part of a statement must see the rows as they were before all of it. Steps never go back, also when a savepoint does.
 - **A deleted row leaves a marker** in the leaf: just its last change. It's removed when nobody can see the row any more.
 
 ### Rows that move to another key
@@ -158,6 +158,24 @@ A foreign key needs the row that it refers to until the transaction ends, but no
 - **R49. A keeper that commits counts until its commit is flushed.** Before that no snapshot shows the row that needs the key, so whoever deletes the other one couldn't find it.
 - **R50. A key is kept until the transaction ends or goes back to before the change that needed it.** Undoing a change gives up what was kept right after it. If all keys of a tree are kept instead (R51), that goes with the first of them.
 - **R51. The number of keys is limited** by memory: 64 to 16,384 for each transaction. Past that it keeps every key of the tree where it has the most, and then nobody else can delete anything there until it ends.
+
+### Rows held without a change
+
+`FOR UPDATE` and its kin hold a row without changing it (`Store.hold_row`). So does an `UPDATE` or `ON CONFLICT DO UPDATE` that must look at a row once more before it changes it. Postgres writes such a lock into the row. We don't: writing means a new version, a log record and a page to write out for each row that's only looked at, others would take the row for a changed one (`40001` for whoever keeps to an older snapshot), and it couldn't be shared. We note it in memory beside the kept keys, which are the weakest of the four ways to hold a row. A crash ends every transaction, so nothing is lost with it.
+
+| Holds the row | goes together with |
+|---|---|
+| `.KeyShare`: a kept key | all but `.Update` |
+| `.Share` | `.KeyShare`, `.Share` |
+| `.NoKeyUpdate`, and a change that leaves the row under its key | `.KeyShare` |
+| `.Update`, a delete and a move | nothing |
+
+- **R52. A row is held in the same step that sees it, with its leaf locked, and whoever changes it asks for holders with the leaf locked too.** So one of the two always comes first, and what the holder saw is still true when it has it.
+- **R53. Holding a row changes nothing that a snapshot shows.** `hold_row` says `.Changed` only if someone's commit since the given snapshot changed or deleted the row.
+- **R54. A row is held until its transaction ends or goes back to before that.** `Txn.mark` and `Store.go_back` count what was held as well as what was changed, and whoever waits then looks again. A statement gives a row up earlier (`let_go_rows`) only once its own change keeps the others out.
+- **R55. Each place counts against the memory budget before it's taken** (`KEEP_COST`, 160 bytes, once for each transaction and row). If there's no room it's `53200` for that statement, and the server goes on. Unlike with kept keys (R51), it never turns into holding the whole table, because then two workers with `SKIP LOCKED` could find nothing to do.
+- **Waiting:** a transaction waits for everyone who is in its way at that moment (`Waits`), so one that shares a row with two others is found in a circle through either. Whoever ends or goes back has `Desk` wake those that wait, and they look again. Nobody lines up: a row that's shared all the time can keep someone from changing it for long, as in Postgres.
+- Rows are noted by a hash of the tree and the key. Two with the same hash only make someone wait, or skip a row, for nothing: with 64 bits that's one chance in 10 to the 13 for a row among a million.
 
 ### Changes that belong to no transaction
 
@@ -398,6 +416,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 | A commit that breaks a rule changes nothing | Checked before the commit record; rollback uses history |
 | Read committed and repeatable read | Snapshots, history, R3, R13, R14, R41, R42 |
 | No row refers to one that isn't there | R48, R49, `pkg/run/bonds.blood` |
+| A row that's held stays as it is | R52, R54 |
 | Refuse levels we don't have | Not storage's job: S2-7 and S3-4 |
 | Confirmed means on disk | R1, R2, R10 |
 | A number from a sequence never comes twice | R46, R47 |
