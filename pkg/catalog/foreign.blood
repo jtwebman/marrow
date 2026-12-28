@@ -17,8 +17,6 @@ pub struct Foreign {
     pub sets: Vec<u32> = []
     pub deferrable: bool = false
     pub deferred: bool = false
-    /// False after NOT VALID: rows from before may refer to nothing.
-    pub valid: bool = true
 }
 
 /// A foreign key elsewhere, or here, that refers to this table.
@@ -32,7 +30,7 @@ pub struct Referrer {
 }
 
 /// A foreign key as asked for. Its own columns are given by name.
-priv struct AskedForeign { name: str, columns: Vec<str>, key: sql.ForeignKey }
+priv struct AskedForeign { name: str, columns: Vec<str>, key: sql.ForeignKey, valid: bool }
 
 fn Foreign.weight(f: Foreign) -> u64 { std.mem.size_of<Foreign>() + 4 * (f.columns.len() + f.sets.len()) }
 
@@ -109,7 +107,7 @@ priv fn Table.new_foreign(t: Table, ast: sql.Ast, asked: AskedForeign, to: Table
         fail detailed(refused("42804", "foreign key constraint \"${asked.name}\" cannot be implemented"), "Key columns \"${a.name}\" of the referencing table and \"${b.name}\" of the referenced table are of incompatible types: ${a.of.name()} and ${b.of.name()}.")
     }
     let foreign = Foreign { table: to.id, columns: others, key, full: k.full, on_update: k.on_update, on_delete: k.on_delete, sets, deferrable: k.deferrable, deferred: k.deferred }
-    Rule { name: asked.name.clone(), kind: .ForeignKey, columns, foreign: .Some(Box.new(foreign)) }
+    Rule { name: asked.name.clone(), kind: .ForeignKey, columns, valid: asked.valid, foreign: .Some(Box.new(foreign)) }
 }
 
 priv fn generated_action(when: str) -> expr.Error { refused("42601", "invalid ON $when action for foreign key constraint containing generated column") }
@@ -215,7 +213,7 @@ fn Change.leave_with(mut c: Change, s: store.Store, mut w: store.Worker, v: stor
     }
 }
 
-priv fn Change.shown_rule(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, t: Table, rule: u32) -> str fails { store.Stop, expr.Error } {
+fn Change.shown_rule(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, t: Table, rule: u32) -> str fails { store.Stop, expr.Error } {
     let name = t.rule_name(rule)?
     "constraint ${sql.quoted(name)} on table ${c.shown(s, mut w, v, x, t.id, t.schema, t.name)?}"
 }
@@ -235,11 +233,12 @@ fn Change.plan_leaving(mut c: Change, s: store.Store, mut w: store.Worker, mut t
     for (id, _) in leaving.rules.entries_cloned() { c.lock(s, mut t, id, .Alone)? }
     for (id, _) in leaving.told.entries_cloned() { c.lock(s, mut t, id, .Alone)? }
     if c.stale { return }
+    for (_, rules) in leaving.rules.entries_cloned() { for rule in rules { c.forget_comments(s, mut w, v, rule)? } }
     for (id, rules) in leaving.rules.entries_cloned() { c.tasks.push(.DropRules { id, schema: c.schema_of(s, mut w, v, id)?, rules: rules.clone() }) }
     for (id, rules) in leaving.told.entries_cloned() { c.tasks.push(.Unrefer { id, schema: c.schema_of(s, mut w, v, id)?, rules: rules.clone() }) }
 }
 
-priv fn Change.schema_of(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, table: u32) -> str fails { store.Stop, expr.Error } {
+fn Change.schema_of(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, table: u32) -> str fails { store.Stop, expr.Error } {
     let t = c.reader.item(s, mut w, v, table_key(table))? ?? fail damaged("table $table is missing")
     c.reader.schema_name(s, mut w, v, t.number(0)?)?
 }
@@ -269,17 +268,25 @@ fn Change.follow_referrers(mut c: Change, s: store.Store, mut w: store.Worker, m
 
 // ---- rows ----
 
+/// Places are given out in the order the constraints are made, until they run out.
 fn Table.next_rule_place(t: Table) -> u32 {
     let next: u32 = 0
     for r in t.rules { next = std.num.max(next, r.place + 1) }
+    if next < std.u16.MAX.to_u32() { return next }
+    let taken = Set.new<u32>()
+    for r in t.rules { let _ = taken.insert(r.place) }
+    next = 0
+    while taken.contains(next) { next += 1 }
     next
 }
 
 fn referrer_row(table: u32, r: Referrer) -> Put { Put { key: referrer_key(table, r.rule), part: .Referrer, values: [number(r.table), text(places_text(r.columns)), number(r.key)], is_new: true } }
 
-fn push_foreign(mut out: Vec<types.Value>, foreign: Option<Box<Foreign>>) {
+/// `valid` comes last, for other constraints too, which had none of this before.
+fn push_foreign(mut out: Vec<types.Value>, foreign: Option<Box<Foreign>>, valid: bool) {
     let .Some(boxed) = foreign else {
-        for _ in 0..10 { out.push(.Null) }
+        for _ in 0..9 { out.push(.Null) }
+        out.push(if valid { .Null } else { .Bool(false) })
         return
     }
     let f = boxed.view()
@@ -292,7 +299,7 @@ fn push_foreign(mut out: Vec<types.Value>, foreign: Option<Box<Foreign>>) {
     out.push(text(places_text(f.sets)))
     out.push(.Bool(f.deferrable))
     out.push(.Bool(f.deferred))
-    out.push(.Bool(f.valid))
+    out.push(.Bool(valid))
 }
 
 priv const ACTIONS: [sql.KeyAction; 5] = [.NoAction, .Restrict, .Cascade, .SetNull, .SetDefault]
@@ -316,7 +323,7 @@ fn foreign_from(x: Item, at: u64, own: Vec<u32>, columns: u64) -> Option<Box<For
     for i in sets { if !own.contains(i) { fail damaged("a foreign key that sets another column") } }
     .Some(Box.new(Foreign {
         table: x.number(at)?, columns: others, key: x.number(at + 2)?, full: x.flag(at + 3), on_update: action_with(x.small(at + 4))?, on_delete: action_with(x.small(at + 5))?, sets
-        deferrable: x.flag(at + 7), deferred: x.flag(at + 8), valid: x.flag(at + 9)
+        deferrable: x.flag(at + 7), deferred: x.flag(at + 8)
     }))
 }
 
@@ -341,7 +348,6 @@ fn Table.foreign_text(t: Table, r: Rule, f: Foreign, other: str) -> str {
     if f.sets.len() > 0 { out.push(" (${t.names_of(f.sets)})") }
     if f.deferrable { out.push(" DEFERRABLE") }
     if f.deferred { out.push(" INITIALLY DEFERRED") }
-    if !f.valid { out.push(" NOT VALID") }
     out
 }
 

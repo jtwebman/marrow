@@ -429,11 +429,14 @@ None right now.
 - note: there was no task for these. Arrays, JSON, dates and system tables all need the way to call them.
 - do: one way to call a built-in function: any number of arguments, `VARIADIC`, defaults, strict ones, and whether an answer may be worked out while planning. All of stock's `pg_proc` is in the catalog, with the name of each one's source, so that choosing one and its mistakes are as in stock also for those we lack, and aliases and operators share one implementation. Each function says how much memory it needs before it runs (S4-1f). Then the functions on text (`length`, `lower`, `substring`, `position`, `replace`, `split_part`, `lpad`, `trim`, `format`, ..), numbers (`abs`, `round`, `trunc`, `power`, `sqrt`, `mod`, `random`, ..), `md5`, `version`, `current_schema` and such, and the operators that are still missing (`^`, `@`, `&`, `|`, `<<`, ..). `pg_typeof` waits for `regtype` (S4-3c).
 - done when: `scripts/expr-diff.sh` makes random calls of every function we have and finds no difference, and each function we lack still says so with `0A000`.
-- note: about 215 sources work (`pkg/calls`: `named`, `call`, `room`). `scripts/expr-diff.sh SEED COUNT functions` calls them all; the last 200,000 calls showed no difference, but for last digits of what isn't exact. `VARIADIC` waits for S4-3g, `random` and the UUID functions for S6-8b, `version`, `current_schema` and such for S4-3c, functions on dates for S6-10. `calls.room` says how much memory an answer can take: S4-1f's `need_of` must use it, and `Value.text_room` for casts of numbers to text, because `1e131000` is short as a number and long as text.
+- note: about 215 sources work (`pkg/calls`: `named`, `call`, `room`). `scripts/expr-diff.sh SEED COUNT functions` calls them all; the last 200,000 calls showed no difference, but for last digits of what isn't exact. `VARIADIC` waits for S4-3g, `version`, `current_schema` and such for S4-3c, functions on dates for S6-10. `calls.room` says how much memory an answer can take: S4-1f's `need_of` must use it, and `Value.text_room` for casts of numbers to text, because `1e131000` is short as a number and long as text.
 
 ### S4-3i Regular expressions
 - status: doing
 - deps: S4-3h
+- landed 2026-12-28: everything under "do", and `regexp_matches` and `regexp_split_to_table`. Memory is asked for first, and a slow pattern stops in between and can be cancelled. How it works: `docs/regex.md`. `KIND=regex scripts/sql-diff.sh SEED COUNT` asks random ones in SQL.
+- left: long fuzzing, the Mac and ARM. An index for `~ '^abc'` and `LIKE 'abc%'` is S6-4c.
+- to know: `calls.Searcher` works all of them out, in steps. A function that searches has a `.Regex` in `calls.SOURCES`, with a twin whose name ends in `/C`. `expr.Input.Turn` means that others should have a turn: whoever runs a program stops with `store.Stop.Again`, keeps the machine and calls `run` again. `Purse.once` and `Purse.again` do that.
 - do: an engine of our own in `pkg/are` with Postgres's rules (its manual, 9.7.3): advanced, extended and basic ones, longest and shortest matches as it decides them, back references, lookaround, classes, embedded options, and its error messages. Blood's `pkg/regex` chooses matches differently, so it can only be read for ideas. Time and memory are limited for hostile patterns, and a statement can be cancelled while one runs. Then `~`, `~*`, `!~`, `SIMILAR TO`, `substring .. from`, and the `regexp_` functions.
 - done when: random patterns and texts match stock, stock's own regression patterns pass, and the parser and the matcher have fuzz tests.
 
@@ -586,7 +589,7 @@ Before step 5, because everything should work before we test connections and spe
 - left: the tools in `docs/compat.md` that wait for 3b weren't run again. Column definitions and `json_each` among the outputs are S6-3g and S6-3h, joins that hand on long values S6-3i.
 - left: renew the saved answers with `scripts/sql-diff.sh 2 80 save` once Blood's `MemFs` is fixed. Each close goes through every handle that was ever opened, so with the newest scripts `answers don't depend on how little memory there is` runs out of time on seed 6 (a cube of 12 columns, sorted with 3,000 bytes of memory). Until then they're without the newest scripts, which `scripts/sql-diff.sh` does compare.
 - to know: the saved answers are from `scripts/sql-diff.sh 2 80 save`. Seed 1 differs in one statement: in the whole run, stock misses a deadlock (`create index` against a waiting `delete`) that it finds when the script runs alone. Its `deadlock_timeout` is 1 ms there, so that isn't why; the cause isn't known.
-- to know: a new one needs a line in `ROW_SOURCES`, and `regexp_matches` and `regexp_split_to_table` come with S4-3i.
+- to know: a new one needs a line in `ROW_SOURCES`. `regexp_matches` and `regexp_split_to_table` came with S4-3i.
 - deps: S6-1, S4-3g
 - do: `generate_series` for numbers and times, `unnest`, `generate_subscripts` and `regexp_matches` in `FROM`, with `WITH ORDINALITY`, and among the outputs. Apps fill the gaps in a report with the first, and insert many rows at once with `INSERT .. SELECT unnest($1), unnest($2)`.
 - do: `VARIADIC` in calls too, such as `concat(VARIADIC names)`.
@@ -624,6 +627,12 @@ Before step 5, because everything should work before we test connections and spe
 - do: 1. A condition outside a query in a FROM picks an index inside it: `select * from (select a, b from t) x where b = 5` reads the whole table now, and ORMs write such queries. 2. `b in (select ..)` and `b = any(array(select ..))` use an index on `b`. 3. An INSERT of several rows that fails on `currval` has taken an identity number already, and stock hasn't. 4. "random big values leave nothing behind" fails on extra seeds (the `starved` branch of its helper): find out why. 5. Keys over 512 bytes with pages of 8 KB in the random SQL scripts.
 - done when: each has a test that failed before.
 
+### S6-4c An index for text that begins with something
+- status: todo
+- deps: S6-4, S4-3i
+- do: `name LIKE 'abc%'`, `name ~ '^abc'` and `starts_with(name, 'abc')` read only that part of an index whose order allows it (the "C" collation). `are.Regex.fixed_prefix` gives the text for a pattern. Decide what happens with other collations: Postgres needs an index with `text_pattern_ops` there.
+- done when: the same random queries give the same rows with and without such an index, and a search for a prefix in a big table reads only a few pages.
+
 ### S6-5 `ALTER TABLE` and `COMMENT`
 - status: todo
 - deps: S4-3d
@@ -635,6 +644,15 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-1
 - do: `DO NOTHING`, `DO UPDATE` with a target or constraint, `excluded`, `WHERE` and `RETURNING`.
 - done when: many threads that insert the same keys lose nothing and never get `23505` from it, and random statements give the same as stock.
+- note: what's there is in `docs/queries.md` under "ON CONFLICT", in `pkg/run/conflict.blood` and `rival.blood`. File format 4: a row's last change can name a step of its transaction (`Txn.next_step`), which `MERGE` and `FOR UPDATE` can use too. `Store.holder` says who has a key now, and `row.change_len` what a change adds to a row: count that before writing one.
+- note: it hasn't been through the full set (Linux, the Mac, fuzzing, long crash runs), nor `scripts/compat.sh`, so `docs/compat.md` still says 6 for upserts.
+- note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ends both.
+
+### S6-6c `ON CONFLICT DO SELECT`
+- status: todo
+- deps: S6-6, S2-10
+- do: new in Postgres 19: gives back the row that's in the way, with `FOR UPDATE` and its kin if asked, and `WHERE`. It's refused with `0A000` until then.
+- done when: random statements give the same as stock, also while others change the same rows.
 
 ### S6-6b `MERGE`
 - status: todo
@@ -696,10 +714,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: scripts with them give the same as stock.
 
 ### S6-8b UUIDs
-- status: todo
+- status: done
 - deps: S4-3f
 - note: the user's call (2026-12-27), see `plan.md`.
-- how: `pkg/calls/chance.blood` has the numbers and UUIDs, tested, but no expression can reach it, because a `Machine` only sees an `Env` that doesn't change. Let these functions be a kind of `Input` that `Machine.run` asks its caller for, as it does for a column in another page: it stops with the arguments in its registers, and one function in `pkg/run` answers with the session's `Chance`, the clock or a sequence, which may have to wait. S6-8 has built that for `nextval` (`expr.Inquiry`, `pkg/run/clerk.blood`), also in queries inside queries (`Tree.inquires`, `expr.Lasts`). Such a call is never folded, never moved out of a row, and never makes a pin. It waits until S4-1f, S4-1g and S6-4 are merged, because it goes through all of `pkg/run`.
+- landed 2026-12-28: everything under "do", also as defaults. See "UUIDs, random numbers and the clock" in `docs/queries.md`. `KIND=chance scripts/sql-diff.sh SEED COUNT` compares only these with stock. In `CHECK` they're still `0A000`, like `nextval` (S6-8f).
+- to know: they are `calls.Asks.Draw` and `calls.Asks.Clock`, which `pkg/run/chance.blood` answers. Each opened database has one secret and one `Ticks` for version 7 (`run.RowNumbers.new(secret)`), and each session makes its own `Chance` from it the first time it needs one. Whoever runs a `Client` tells it the time before each step (`tell_time`), because `needs { Clock }` can't get there; a query that asks for `clock_timestamp()` stops with `.Again`, and goes on with the time it's told next. An answer from the session is counted in the purse when it arrives (`Purse.answer_for`).
 - do: `random()` and its kin, `setseed`, `clock_timestamp()` and `statement_timestamp()`. Stock's functions: `uuidv7()` with its shift, `uuidv4()`, `gen_random_uuid()`, `uuid_extract_version` and `uuid_extract_timestamp`. Those of version 7 made by one server never go backwards, also when the clock does.
 - done when: many threads never get the same one twice, each thread's go up, and the functions match stock.
 

@@ -12,6 +12,11 @@ priv enum Stage {
     Generate { next: u64 }
     Check { next: u64 }
     Number
+    /// For ON CONFLICT, see `Rival`: looks for a row that's in the way, and deals with it.
+    Probe { next: u64 }
+    Seize
+    Settle
+    Retreat
     Row
     Entries { next: u64, is_filed: bool }
     /// Looks after its foreign keys.
@@ -19,7 +24,7 @@ priv enum Stage {
     Return { next: u64 }
 }
 
-priv fn Stage.is_making(x: Stage) -> bool { !(x is .Number | .Row | .Entries { .. } | .Refer { .. } | .Return { .. }) }
+priv fn Stage.is_making(x: Stage) -> bool { x is .Work | .Default { .. } | .Fill { .. } | .Filter | .Generate { .. } | .Check { .. } }
 
 /// How many rows to change before others have a turn.
 const A_TURN: u64 = 128
@@ -49,11 +54,12 @@ struct Inserter {
     told: Vec<types.Value>
     key: Vec<u8>
     stowed: Stowed
+    rival: Rival
     done: u64
 }
 
 fn Inserter.idle() -> Inserter {
-    Inserter { reader: Reader.new(), intake: [], is_hungry: false, filter: expr.Machine.idle(), batch: Batch.new(), next: 0, more: true, spool: Spool.new(), is_gathered: false, defaults: [], generated: [], checks: [], returning: [], filings: [], stage: .Work, values: [], told: [], key: [], stowed: Stowed.new(), done: 0 }
+    Inserter { reader: Reader.new(), intake: [], is_hungry: false, filter: expr.Machine.idle(), batch: Batch.new(), next: 0, more: true, spool: Spool.new(), is_gathered: false, defaults: [], generated: [], checks: [], returning: [], filings: [], stage: .Work, values: [], told: [], key: [], stowed: Stowed.new(), rival: Rival.new(), done: 0 }
 }
 
 fn Inserter.new(i: Insert, x: With) -> Inserter {
@@ -73,6 +79,7 @@ fn Inserter.new(i: Insert, x: With) -> Inserter {
 
 fn Inserter.close(mut r: Inserter, s: store.Store, mut p: Purse) {
     r.stowed.close(s)
+    r.rival.close(s, mut p)
     r.batch.clear(s)
     r.spool.close(s, mut p)
     r.reader.close(s, mut p)
@@ -162,8 +169,16 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
             }
             r.stage = .Number
         }
-        if !(r.stage is .Return { .. }) {
-            r.add_row(s, mut w, mut t, sight, i, x, numbers, mut b, mut p) catch {
+        if i.conflict is .Some(c) {
+            if !r.upsert(s, mut w, mut t, sight, i, c.view(), x, numbers, mut b, mut p, mut out)? {
+                r.end_row(mut p)
+                r.stage = .Work
+                r.next += 1
+                turns += 1
+                continue
+            }
+        } else if !(r.stage is .Return { .. }) {
+            r.put_in(s, mut w, mut t, sight, i, x, numbers, mut b, mut p) catch {
                 e: expr.Error => fail r.blame(e, false)
                 _ => ?
             }
@@ -181,6 +196,7 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
 priv fn Inserter.end_row(mut r: Inserter, mut p: Purse) {
     // Those that came from the batch are still paid for there.
     r.values.clear()
+    r.rival.leave()
     if !p.is_loaded() { return }
     r.key = []
     r.filter.shed()
@@ -189,6 +205,7 @@ priv fn Inserter.end_row(mut r: Inserter, mut p: Purse) {
     for k in 0..r.checks.len() { r.checks[k].shed() }
     for k in 0..r.returning.len() { r.returning[k].shed() }
     for k in 0..r.filings.len() { r.filings[k].shed() }
+    r.rival.shed()
     p.end_row()
 }
 
@@ -218,21 +235,37 @@ fn Inserter.blame(r: Inserter, move e: expr.Error, has_line: bool) -> expr.Error
     if has_line { r.intake[0].blame_row(e) } else { r.intake[0].blame_line(e) }
 }
 
-priv fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, i: Insert, x: With, numbers: RowNumbers, mut b: Bonds, mut p: Purse) fails { store.Stop, expr.Error } {
+priv fn Inserter.put_in(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, i: Insert, x: With, numbers: RowNumbers, mut b: Bonds, mut p: Purse) fails { store.Stop, expr.Error } {
+    if r.stage is .Number { r.make_key(s, mut w, i, numbers, mut p)? }
+    if r.add_row(s, mut w, mut t, sight, i, x, numbers, mut b, mut p)? is .Some(k) { fail r.duplicate_of(i, k, x) }
+}
+
+fn Inserter.make_key(mut r: Inserter, s: store.Store, mut w: store.Worker, i: Insert, numbers: RowNumbers, mut p: Purse) fails { store.Stop, expr.Error } {
+    let shape = i.target.shape
+    r.key.clear()
+    if shape.key.is_empty() { r.key = number_key(numbers.take(s, mut w, shape.table.tree)?) } else {
+        for k in 0..shape.key.len() { p.push_key(s, mut r.key, r.values[shape.key[k]], types.ASC, shape.by[k])? }
+        check_key(s, i.target.indexes[0].name, r.key)?
+    }
+    r.stage = if i.conflict.is_some() { .Probe { next: 0 } } else { .Row }
+}
+
+/// What a unique index says when it has the new row's key already.
+fn Inserter.duplicate_of(r: Inserter, i: Insert, at: u64, x: With) -> expr.Error {
+    let ix = i.target.indexes[at]
+    if ix.tree.is_some() { return duplicate(ix, r.filings[at].e.values, x.env) }
+    let key: Vec<types.Value> = []
+    for c in i.target.shape.key { key.push(r.values[c].clone()) }
+    duplicate(ix, key, x.env)
+}
+
+/// Puts the row in the table and then in its indexes, and looks after its foreign keys. If one of the indexes has its key
+/// already, it says which.
+fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, i: Insert, x: With, numbers: RowNumbers, mut b: Bonds, mut p: Purse) -> Option<u64> fails { store.Stop, expr.Error } {
     let target = i.target
     let tree = target.shape.table.tree
     let has_key = target.shape.key.len() > 0
     let kept = sight.kept()
-    if r.stage is .Number {
-        r.key.clear()
-        if has_key {
-            for i in 0..target.shape.key.len() { p.push_key(s, mut r.key, r.values[target.shape.key[i]], types.ASC, target.shape.by[i])? }
-            check_key(s, target.indexes[0].name, r.key)?
-        } else {
-            r.key = number_key(numbers.take(s, mut w, tree)?)
-        }
-        r.stage = .Row
-    }
     while r.stage is .Row {
         let sources: Vec<row.Source> = []
         for v in r.values { sources.push(.Set(v)) }
@@ -240,15 +273,12 @@ priv fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, m
         let wrote = try s.write(mut w, mut t, tree, r.key, .Insert { body }, kept)
         if !has_key && wrote is .Ok(.Exists) | .Err(.Wait { .. }) {
             r.key = number_key(numbers.take(s, mut w, tree)?)
+            r.rival.filed.clear()
             continue
         }
         let how = wrote?
         if how is .Changed { fail lost_to("delete") }
-        if !(how is .Done) {
-            let key: Vec<types.Value> = []
-            for c in target.shape.key { key.push(r.values[c].clone()) }
-            fail duplicate(target.indexes[0], key, x.env)
-        }
+        if !(how is .Done) { return .Some(0) }
         r.stowed.outside.clear()
         r.stage = .Entries { next: 0, is_filed: false }
     }
@@ -259,14 +289,14 @@ priv fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, m
             let ix = target.indexes[k]
             let .Some(index) = ix.tree else { continue }
             r.stage = .Entries { next: k, is_filed }
-            if !is_filed { r.filings[k].work_on(s, target.shape, ix, r.values, r.key, x, mut p)? }
+            if !is_filed && !r.rival.filed.contains(k) { r.filings[k].work_on(s, target.shape, ix, r.values, r.key, x, mut p)? }
             r.stage = .Entries { next: k, is_filed: true }
             let e = r.filings[k].e
             if !e.is_in { continue }
             match s.write(mut w, mut t, index, e.key, .Insert { body: e.body }, if ix.is_unique { kept } else { .None })? {
                 .Done => ()
                 .Changed => fail lost_to("delete")
-                _ => fail duplicate(ix, e.values, x.env)
+                _ => return .Some(k)
             }
         }
         r.stage = .Refer { next: 0 }
@@ -280,6 +310,7 @@ priv fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, m
         }
     }
     r.stage = .Return { next: 0 }
+    .None
 }
 
 /// Adds what RETURNING wants to know of the new row. There's no old one. If it stops, do it again.
@@ -333,7 +364,7 @@ priv fn Inserter.work_out(mut r: Inserter, s: store.Store, i: Insert, x: With, m
             memory.work(s, mut r.generated[k], p, x, r.values, .None)?
             r.values[column] = r.generated[k].value(p)
         }
-        for c in 0..t.columns.len() { if t.columns[c].not_null && r.values[c].is_null() { fail failing_row(null_in(t, c.to_u32()), r.values, x.env) } }
+        for c in 0..t.columns.len() { if t.columns[c].not_null && r.values[c].is_null() { fail failing_row(t, null_in(t, c.to_u32()), r.values, x.env) } }
         if i.target.bad_check is .Some(e) { fail e.clone() }
         r.stage = .Check { next: 0 }
     }
@@ -342,7 +373,7 @@ priv fn Inserter.work_out(mut r: Inserter, s: store.Store, i: Insert, x: With, m
             r.stage = .Check { next: k }
             let p = i.target.checks[k].program
             memory.work(s, mut r.checks[k], p, x, r.values, .None)?
-            if r.checks[k].value(p) is .Bool(false) { fail failing_row(check_failed(t, i.target.checks[k]), r.values, x.env) }
+            if r.checks[k].value(p) is .Bool(false) { fail failing_row(t, check_failed(t, i.target.checks[k]), r.values, x.env) }
         }
     }
     true

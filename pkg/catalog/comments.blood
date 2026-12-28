@@ -1,0 +1,96 @@
+/// COMMENT ON, and finding what it left.
+namespace catalog
+
+/// What a comment is on: an object, in which of the system tables that is, and its column from 1, or 0.
+priv struct Noted { object: u32, class: u32, column: u32 }
+
+fn Change.plan_comment(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, comment: sql.Comment, x: Session) fails { store.Stop, expr.Error } {
+    let .Some(on) = c.commented(s, mut w, mut t, v, ast, comment.on, x)? else { return }
+    if c.stale { return }
+    let text: str = if comment.text is .Some(given) { ast.text(given).to_owned() } else { "" }
+    let key = comment_key(on.object, on.column)
+    let (is_there, others) = (false, 0u64)
+    for i in c.reader.kept_items(s, mut w, v, comments_of(on.object))? { if i.key == key { is_there = true } else { others += i.text(0).len() } }
+    if text.is_empty() {
+        if is_there { c.tasks.push(.Cut { key }) }
+        return
+    }
+    if others + text.len() > MOST_DEFINED { fail refused("54000", "the comments on one object take more than ${MOST_DEFINED >> 20} MB") }
+    c.tasks.push(.Put(Put { key, part: .Comment, values: [.Text(text), number(on.class)], is_new: !is_there }))
+}
+
+/// Finds what a comment is for, and holds it so that it doesn't go meanwhile.
+fn Change.commented(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, on: sql.Commented, x: Session) -> Option<Noted> fails { store.Stop, expr.Error } {
+    match on {
+        .Object { kind: .Schema, name } => {
+            let .Table { name: parts, .. } = ast.from(name).source else { fail damaged("a schema without a name") }
+            let schema = ast.name(parts, 0).to_owned()
+            if is_system_schema(schema) { fail unsupported("comments on Postgres's own schemas", 0) }
+            let id = schema_id(mut c.reader, s, mut w, v, schema)? ?? fail refused("3F000", "schema \"$schema\" does not exist")
+            c.lock(s, mut t, id, .Alone)?
+            .Some(Noted { object: id, class: PG_NAMESPACE, column: 0 })
+        }
+        .Object { kind, name } => {
+            let n = name_of(ast, name, x, true)?
+            let what: str = match kind { .Table => "a table", .Index => "an index", _ => "a sequence" }
+            let (object, held, is_it) = match look_up(mut c.reader, s, mut w, v, x, n)? {
+                .Table { id, .. } => (id, id, kind is .Table)
+                .Index { id, table, .. } => (id, table, kind is .Index)
+                .Sequence { id, .. } => (id, id, kind is .Sequence)
+                .System { schema, .. } => fail system_table(schema, n.name)
+                .NoSchema => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
+                .Nothing => fail refused("42P01", "relation \"${n.shown()}\" does not exist")
+            }
+            if !is_it { fail refused("42809", "\"${n.name}\" is not $what") }
+            c.lock(s, mut t, held, .Alone)?
+            .Some(Noted { object, class: PG_CLASS, column: 0 })
+        }
+        .Column { name: parts } => {
+            if parts.len == 1 { fail refused("42601", "column name must be qualified") }
+            let n = Name { schema: if parts.len > 2 { .Some(ast.name(parts, parts.len - 3).to_owned()) } else { .None }, name: ast.name(parts, parts.len - 2).to_owned(), at: 0 }
+            let column = ast.name(parts, parts.len - 1).to_owned()
+            let (id, schema) = c.table_for(s, mut w, v, x, n, "cannot set comment on relation \"${n.name}\"")?
+            c.lock(s, mut t, id, .Alone)?
+            if c.stale { return .None }
+            let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+            let i = table.column(column) ?? fail no_column_of(table.name, column)
+            .Some(Noted { object: id, class: PG_CLASS, column: i + 1 })
+        }
+        .Constraint { name, table: on } => {
+            let given = ast.text(name).to_owned()
+            let n = name_of(ast, on, x, true)?
+            let (id, schema) = c.table_for(s, mut w, v, x, n, "cannot open relation \"${n.name}\"")?
+            c.lock(s, mut t, id, .Alone)?
+            if c.stale { return .None }
+            let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+            for r in table.rules { if r.name == given { return .Some(Noted { object: r.id, class: PG_CONSTRAINT, column: 0 }) } }
+            fail refused("42704", "constraint \"$given\" for table \"${table.name}\" does not exist")
+        }
+    }
+}
+
+/// The comments on an object that goes, and on its columns, go too.
+fn Change.forget_comments(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, object: u32) fails { store.Stop, expr.Error } {
+    for i in c.reader.kept_items(s, mut w, v, comments_of(object))? { c.tasks.push(.Clear { key: i.key.clone() }) }
+}
+
+/// A comment with the number of the system table that its object is in. `column` counts from 1, and 0 is the object.
+struct Remark { class: u32, column: u32, text: str }
+
+fn Reader.remarks(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, object: u32) -> Vec<Remark> fails { store.Stop, expr.Error } {
+    let out: Vec<Remark> = []
+    for i in r.kept_items(s, mut w, v, comments_of(object))? {
+        if i.key.len() != 7 { fail damaged("a row with half a key") }
+        out.push(Remark { class: i.number(1)?, column: std.bytes.load_u16_be(i.key, 5).to_u32(), text: i.text(0) })
+    }
+    out
+}
+
+/// The comment on an object, if it's in the system table of this name, or on a column. Without a name any does.
+pub fn Reader.comment(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, object: u32, class: Option<str>, column: i32) -> Option<str> fails { store.Stop, expr.Error } {
+    for x in r.remarks(s, mut w, v, object)? {
+        if x.column.to_i64() != column.to_i64() { continue }
+        if class is .None || stock_table(x.class) is .Some(known) && class == .Some(known.name.clone()) { return .Some(x.text.clone()) }
+    }
+    .None
+}

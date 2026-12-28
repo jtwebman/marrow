@@ -1,0 +1,66 @@
+/// Finding out who has a key, before anyone else tries to take it.
+namespace store
+
+@derive(Copy, Eq, Show)
+pub enum Holder {
+    Nobody
+    /// A row that's committed or our own. `is_newer` if someone else changed it since the snapshot.
+    Row { is_newer: bool }
+}
+
+@derive(Copy)
+priv enum HolderIn { Lost, Broken, Blocked { txn: u64 }, Unflushed, TimedOut, Found { holder: Holder } }
+
+/// Says which row has the key now, whatever a snapshot shows, and copies it into `into`. While someone else's change to it
+/// isn't over, it stops with `.Wait`, as `write` with an `.Insert` would. A row that's only locked is told at once, but
+/// not with a snapshot, because only what it was before the lock says how new it is.
+pub fn Store.holder(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], seen: Option<Snapshot>, mut into: Vec<u8>) -> Holder fails { Stop } {
+    s.ready()?
+    s.stop_waiting(mut t)
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let tries: u64 = 0
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        match (frames[at.frame].body.with { mut b => try s.holder_in(b, at.page, tree, key, seen, t.id, mut into) }) {
+            .Ok(.Lost) => s.lost(tree, .At(key), mut tries)?
+            .Ok(.Found { holder }) => {
+                s.pager.cache.touch(at.frame)
+                return holder
+            }
+            .Ok(.Blocked { txn }) => {
+                // Whoever waits needs a number, to be found in a deadlock.
+                s.begin(mut t, .Ordinary)?
+                fail .Wait { txn }
+            }
+            .Ok(.Unflushed) => fail .Unflushed
+            .Ok(.TimedOut) => fail .TimedOut
+            .Ok(.Broken) | .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
+        }
+    }
+}
+
+/// Runs with the leaf locked.
+priv fn Store.holder_in(s: Store, b: Body, page: u64, tree: Tree, key: [u8], seen: Option<Snapshot>, own: u64, mut into: Vec<u8>) -> HolderIn fails { node.Fault } {
+    if !b.is_in(page, tree, 0) { return .Lost }
+    // A cut-off snapshot can't tell any more what's newer.
+    if seen is .Some(x) && !s.snapshots.holds(x) { return .TimedOut }
+    match row_in(b.bytes, key)? {
+        .Outside => .Lost
+        .None => .Found { holder: .Nobody }
+        .Elsewhere | .Broken => .Broken
+        .Row { body, change } => {
+            let is_newer = false
+            if change is .Some(c) && c.txn != own {
+                match s.stands(c.txn) {
+                    .Open => if c.step != row.ONLY_LOCKED || seen.is_some() { return .Blocked { txn: c.txn } }
+                    .Unflushed => return .Unflushed
+                    .Since { at } => if seen is .Some(x) { is_newer = at >= x.at || c.txn >= x.next }
+                }
+            }
+            if change is .Some(c) && c.deleted { return .Found { holder: .Nobody } }
+            into.clear()
+            into.push_bytes(body)
+            .Found { holder: .Row { is_newer } }
+        }
+    }
+}

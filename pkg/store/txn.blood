@@ -7,6 +7,8 @@ pub struct Txn {
     pub id: u64
     /// Its last change. Keep a copy as a savepoint, for `undo_to`.
     pub last: Option<row.Past>
+    /// What its changes are marked with: see `next_step`.
+    pub step: u32
     /// Whether it's in the list of those that wait.
     priv waits: bool
     priv cleans: bool
@@ -30,7 +32,16 @@ pub struct Txn {
 /// Whether it holds a table, or anything else that `Store.lock` gives.
 pub fn Txn.holds_any(t: Txn) -> bool { !t.locks.is_empty() }
 
-pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, waits: false, cleans: false, drops_trees: false, changes_tables: false, blocks: [], locks: [], wants: .None, session: 0, asked: .None, advice: [], keeps: [], whole: [] } }
+pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, step: 0, waits: false, cleans: false, drops_trees: false, changes_tables: false, blocks: [], locks: [], wants: .None, session: 0, asked: .None, advice: [], keeps: [], whole: [] } }
+
+/// Lets whoever asks for this tell its own changes from those that the transaction made before: a row that it changed
+/// says `step` from now on. The first step is free, and later ones cost each row four bytes. False if there were too many.
+pub fn Txn.next_step(mut t: Txn) -> bool {
+    if t.last.is_none() { return true }
+    if t.step + 1 == row.ONLY_LOCKED { return false }
+    t.step += 1
+    true
+}
 
 /// What to do to a row. The rows are settled ones, as `row` makes them.
 @derive(Copy)
@@ -75,6 +86,8 @@ pub fn Draft.new(page_size: u64) -> Draft {
 priv const NO_ROW: [u8; 2] = [0, 0]
 
 priv fn Write.deletes(w: Write) -> bool { w is .Delete | .Move { .. } }
+
+priv fn Write.step(w: Write, t: Txn) -> u32 { match w { .Delete | .Move { .. } => 0, .Lock => row.ONLY_LOCKED, .Insert { .. } | .Update { .. } => t.step } }
 
 @derive(Copy)
 priv enum Did {
@@ -159,12 +172,13 @@ priv fn Store.write_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], 
             if seen is .Some(x) && !s.snapshots.holds(x) { return .TimedOut }
             let .Insert { body } = what else { return .Not { why: .Missing } }
             is_new = true
-            len = 8 + body.len()
+            len = body.len()
         }
         .Row { body: old, change } => {
             if change is .Some(c) && c.txn != t.id {
                 match s.stands(c.txn) {
-                    .Open => return .Blocked { txn: c.txn }
+                    // Whoever only locks a row can't have changed who has its key.
+                    .Open => if !(what is .Insert { .. } && c.step == row.ONLY_LOCKED) { return .Blocked { txn: c.txn } }
                     .Unflushed => return .Unflushed
                     .Since { at } => if seen is .Some(x) && (at >= x.at || c.txn >= x.next) && (c.deleted || !(what is .Insert { .. })) { return .Not { why: .Changed } }
                 }
@@ -174,10 +188,11 @@ priv fn Store.write_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], 
             if is_there == (what is .Insert { .. }) { return .Not { why: if is_there { .Exists } else { .Missing } } }
             if what is .Lock && change is .Some(c) && c.txn == t.id { return .Done }
             if what.deletes() && s.kept_from(tree.id, key, t.id) is .Some(why) { return why }
-            len = row.MAX_CHANGE + (match what { .Insert { body } | .Update { body } => body.len(), .Delete => NO_ROW.len(), .Move { to } => NO_ROW.len() + to.len(), .Lock => old.len() })
+            len = match what { .Insert { body } | .Update { body } => body.len(), .Delete => NO_ROW.len(), .Move { to } => NO_ROW.len() + to.len(), .Lock => old.len() }
         }
         .Broken => return .Broken
     }
+    len += row.change_len(!is_new, what.step(t))
     match node.fits(b.bytes, key, len)? {
         .Full => return .Full { lsn: b.lsn, len }
         .TooBig => return .TooBig
@@ -186,7 +201,7 @@ priv fn Store.write_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], 
     let .Some(cleans) = d.draw_old(b.bytes, tree, key, what, t)? else { return .Broken }
     let .Some(at) = d.keep_old(s, mut t, if what is .Delete { .Delete } else { .Ordinary }) else { return .NoHistory }
     let past: Option<row.Past> = if is_new { .None } else { .Some(at) }
-    if !d.draw_new(b.bytes, key, what, row.Change { txn: t.id, past, deleted: what.deletes() })? { return .Broken }
+    if !d.draw_new(b.bytes, key, what, row.Change { txn: t.id, past, deleted: what.deletes(), step: what.step(t) })? { return .Broken }
     let value: node.Value = .Here(d.body)
     let done = if is_new { node.insert(mut b.bytes, mut d.scratch, key, value)? } else { node.replace(mut b.bytes, mut d.scratch, key, value)? }
     assert done is .Done
@@ -378,7 +393,7 @@ pub fn Store.commit(s: Store, mut w: Worker, mut t: Txn) -> Option<u64> fails { 
         if was.id != 0 { s.txns.set(was.id, .None) }
         if was.changes_tables { s.changed_tables(0) }
         s.locks.let_go(was.locks, was.id, 0)
-        s.give_back_advice(was.advice, Holder { session: was.session, txn: was.id }, 0)
+        s.give_back_advice(was.advice, Bearer { session: was.session, txn: was.id }, 0)
         s.keeps.let_go(was.keeps, was.id)
         return .None
     }
@@ -387,7 +402,7 @@ pub fn Store.commit(s: Store, mut w: Worker, mut t: Txn) -> Option<u64> fails { 
     if was.changes_tables { s.changed_tables(end + 1) }
     // Only now, so that whoever drops a tree next is cleaned up after later than this.
     s.locks.let_go(was.locks, was.id, end + 1)
-    s.give_back_advice(was.advice, Holder { session: was.session, txn: was.id }, end + 1)
+    s.give_back_advice(was.advice, Bearer { session: was.session, txn: was.id }, end + 1)
     .Some(end)
 }
 
@@ -409,7 +424,7 @@ pub fn Txn.mark(t: Txn) -> Mark { Mark { last: t.last, advice: t.advice.len() } 
 pub fn Store.go_back(s: Store, mut w: Worker, mut t: Txn, to: Mark) fails { Stop } {
     s.undo_to(mut w, mut t, to.last)?
     if t.advice.len() <= to.advice { return }
-    s.give_back_advice(t.advice[to.advice..], Holder { session: t.session, txn: t.id }, 0)
+    s.give_back_advice(t.advice[to.advice..], Bearer { session: t.session, txn: t.id }, 0)
     t.advice.truncate(to.advice)
 }
 
@@ -430,7 +445,7 @@ pub fn Store.roll_back(s: Store, mut w: Worker, mut t: Txn) fails { Stop } {
         s.txns.add_ended(Ended { txn: was.id, end, committed: false, last: .None, cleans: false, drops_trees: false, blocks: was.blocks, keeps: [] })
     }
     s.locks.let_go(was.locks, was.id, 0)
-    s.give_back_advice(was.advice, Holder { session: was.session, txn: was.id }, 0)
+    s.give_back_advice(was.advice, Bearer { session: was.session, txn: was.id }, 0)
 }
 
 fn Store.undo_one(s: Store, mut w: Worker, mut t: Txn, at: row.Past) fails { Stop } {
