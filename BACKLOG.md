@@ -6,7 +6,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-28)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, grouping, queries in queries, `UNION`, `WITH` and `WITH RECURSIVE`), numbers that count up, generated columns, text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql` and the drivers and ORMs under `compat/` can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac. The Mac's Docker is off, so ARM Linux wasn't in the last runs.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. For 0.0.2 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. Also S6-4 (indexes). On branches: S4-3c (system tables), the rest of S6-2, S6-3b, and S4-3i (regular expressions).
+- 0.0.1 is out. For 0.0.2 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. Also S6-4 (indexes). Also S4-3c (system tables). On branches: the rest of S6-2, S6-3b, and S4-3i (regular expressions).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
@@ -481,7 +481,8 @@ None right now.
 - done when: random texts and rules give the same as stock with ICU, apart from differences between Unicode versions.
 
 ### S4-3c The first system tables
-- status: todo
+- status: done
+- landed 2026-12-28: 43 tables of `pg_catalog`, made as they're read (`docs/system-tables.md`). `scripts/sql-diff.sh` with `KIND=system` asks stock the same. 53 of the 129 questions that the tools of `compat/` ask have an answer now; the views and `information_schema` (S6-14) are most of the rest.
 - deps: S4-3g, S3-4d
 - do: a way to read tables that are made up as they're read from our own catalog, and never stored (`plan.md`), with `pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_index` and `pg_constraint` on it, and `regclass`. `pgbench -i` asks `pg_class` for the `relkind` of each table it fills and stops if it gets no answer. Joins come with S6.
 - done when: queries of one of them give the same as stock for the same tables, apart from numbers that differ by nature.
@@ -543,7 +544,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with more groups than fit in memory.
 - how: the rows go through `Sorter` by the grouping columns, which already goes to disk past its share of memory, and the reader sums up one group at a time as they come out. If a key gives that order, nothing is sorted. `DISTINCT` is the same without totals. Groups in memory by hash come after that, where measuring shows that they're faster.
 - order of work: 1. `GROUP BY` with columns, positions, output names and expressions, `HAVING`, and columns that a grouped primary key settles. 2. `SELECT DISTINCT` and `DISTINCT ON`. 3. `DISTINCT` and `ORDER BY` inside aggregates, `array_agg` and `string_agg`. 4. `ROLLUP`, `CUBE`, `GROUPING SETS`. Each with random comparisons.
-- note: 1 to 3 are done (2026-12-28): also `json_agg`, `jsonb_agg` and those that make objects, with `_strict`. `_unique` is `0A000`, and so are `bool_and`, `every` and the statistical ones. `KIND=aggregates scripts/sql-diff.sh SEED COUNT` compares random ones (`scripts/aggregate_scripts.py`). Not run on Linux or the Mac as a full set. 4 is next.
+- note: 1 to 3 are done (2026-12-28): also `json_agg`, `jsonb_agg` and those that make objects, with `_strict`. Then `bool_and`, `bool_or`, `every`, `bit_and`, `bit_or`, `bit_xor`, `any_value`, the variances and deviations, and those over pairs (`corr`, `regr_slope` ..). `_unique` is `0A000`. `KIND=aggregates scripts/sql-diff.sh SEED COUNT` compares random ones (`scripts/aggregate_scripts.py`). Not run on Linux or the Mac as a full set. 4 is next.
 - note: `FEW_TAPES` in `pkg/run/sorter.blood` keeps 17 KB for tapes, so a share below about 5 blocks makes a tape of each row. Real blocks are 8 KB or more, so it only shows in tests. Lowering it makes merging many tapes much slower.
 
 ### S6-3 Subqueries and set operations
@@ -730,6 +731,18 @@ Before step 5, because everything should work before we test connections and spe
 - do: a user id, a trace id and any labels, which belong to one transaction and are gone after it, so that a connection from a pool never carries one user's over to the next. Set by `SET LOCAL app.user_id`, by connection parameters, and by comments as OpenTelemetry's libraries write them (sqlcommenter, W3C `traceparent`), without another trip to the server. Comments aren't part of the key of a kept plan. Shown in the slow query log, in errors in the log, in `pg_stat_activity` and with who waits for whom. Rules read it with `current_setting`. A comment counts only for logs, never for security: who can add to the SQL can add a comment. Look at a signed token that the database checks itself and that holds until the transaction ends, so that even an SQL injection can't become someone else. Limits for its size, and what's in it is cleaned before it's logged.
 - then: spans for OpenTelemetry (waiting, reading, committing), if they cost nothing when nobody asks; and an audit trail of who changed which row, without triggers.
 - done when: psycopg, node-postgres and an ORM with OpenTelemetry show up in the log with their users and traces, with no change to the program but its settings; a random mix of users over few connections never sees another's context; and it's measured that queries without one are as fast as before.
+
+### S4-3c2 `pg_get_constraintdef` and `pg_get_indexdef` in SQL
+- status: doing
+- deps: S4-3c, S4-3c1
+- do: the functions that give definitions, answered by the clerk with the statement's own snapshot, as names are. `col_description`, `obj_description` and the like say null until there's `COMMENT`.
+- done when: they give the same as stock for random tables, also in a query over all of `pg_index`.
+
+### S4-3c3 System tables looked up for each row
+- status: todo
+- deps: S4-3c
+- do: a join with `pg_attribute` or `pg_class` by number, or a subquery that depends on the row outside, reads the whole system table once, or once for each row. With thousands of tables, look the object up by its number, and find `relname = '..'` by name.
+- done when: `\d` of one table takes as long with 10,000 tables as with 10.
 
 ### S6-14 System tables for ORMs and `\d`, `EXPLAIN`
 - status: todo

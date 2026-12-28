@@ -1,0 +1,27 @@
+# System tables
+
+Tools find out what tables there are by asking Postgres's own tables: `pg_class`, `pg_attribute`, `pg_index` and so on. Marrow has them too, but stores none of them. Each row is made from Marrow's own catalog when a query reads it, so they can't disagree with the tables they describe, and they show what the transaction asking would see.
+
+## What's there
+
+- About the database's own objects: `pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_sequence`, `pg_depend`, `pg_namespace`, `pg_database`, `pg_authid` and `pg_collation`.
+- The same in every database: `pg_type`, `pg_proc`, `pg_am`, `pg_opclass` and others. They only list what Marrow has.
+- Always empty, because Marrow has no such things yet: `pg_enum`, `pg_trigger`, `pg_policy`, `pg_inherits` and others.
+- Not yet: views on them such as `pg_tables` and `pg_roles`, and `information_schema`. They get `0A000`.
+
+## How it works
+
+- `scripts/system-tables.sh` writes `pkg/catalog/stock_tables.blood` from stock Postgres: the columns of each table, and the rows that never change.
+- `catalog.SystemScan` (`pkg/catalog/system_scan.blood`) goes through the catalog one object at a time and makes its rows (`system_rows.blood`). It keeps its place, so when it has to wait for a page or an old version, it goes on from there.
+- To the rest of a query, a system table is like a query in `FROM`: a step that gives rows, which are then filtered, joined and sorted as always.
+- `WHERE attrelid = 'users'::regclass` and its like read just that one table (`Table.numbered`). A join on such a number reads the system table once, and not once for each row.
+- Memory is counted before it's used, also what it takes to write out a default or a condition.
+
+## What differs from Postgres
+
+- Nobody can change them. `INSERT`, `UPDATE` and `DELETE` get `42501`, where Postgres lets a superuser break the database.
+- Numbers of objects differ. Those of Postgres's own tables, types and functions are the same.
+- Columns for things that Marrow doesn't have are 0, null or false: sizes in pages, access rights, toast tables, `relfrozenxid`, and the type that each table has in Postgres (`reltype`). `reltuples` is -1, "not counted".
+- `adbin`, `conbin`, `indexprs` and `indpred` hold the expression as SQL, and not Postgres's inner form. `pg_get_expr` gives the same text as in Postgres.
+- `ctid`, `xmin` and the other hidden columns aren't there.
+- `pg_depend` has what belongs to tables, indexes, constraints, defaults and sequences, and not what an expression needs.

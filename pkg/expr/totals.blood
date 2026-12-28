@@ -5,6 +5,7 @@ namespace expr
 priv enum Way {
     /// Its state stays small, or as big as a value.
     Sum(types.AggregateKind)
+    Pair(types.PairKind)
     /// It keeps something of every row.
     Collect(calls.Collecting)
 }
@@ -27,14 +28,14 @@ struct Total {
     to: u64
     /// Of `Totals.orders`.
     order: u32
-    /// Which of `Sums.plain` or `Sums.lists` is its state.
+    /// Which of `Sums.plain`, `Sums.pairs` or `Sums.lists` is its state.
     place: u64
 }
 
 priv fn Total.arg(a: Total) -> u64 { a.from + if a.is_filtered { 1 } else { 0 } }
 
 /// Whether a row without a value changes nothing.
-priv fn Total.skips_nulls(a: Total) -> bool { match a.way { .Sum(kind) => kind != .CountRows, .Collect(how) => how.skips_nulls() } }
+priv fn Total.skips_nulls(a: Total) -> bool { match a.way { .Sum(kind) => kind != .CountRows, .Pair(_) => true, .Collect(how) => how.skips_nulls() } }
 
 /// An aggregate with ORDER BY or DISTINCT. A row that `Counter.lets_in` has the values of `args`, and goes in the order of
 /// `keys`. In the end `Totals.add_row` takes all of them, or with DISTINCT the first of those whose keys are the same.
@@ -67,9 +68,9 @@ pub struct Counter {
 }
 
 /// The aggregates of one group so far.
-pub struct Sums { priv plain: Vec<types.Aggregate>, priv lists: Vec<calls.Collector> }
+pub struct Sums { priv plain: Vec<types.Aggregate>, priv pairs: Vec<types.Pairs>, priv lists: Vec<calls.Collector> }
 
-pub fn Sums.none() -> Sums { Sums { plain: [], lists: [] } }
+pub fn Sums.none() -> Sums { Sums { plain: [], pairs: [], lists: [] } }
 
 /// What the big values that a group keeps take, which are still counted after `shed`.
 pub fn Sums.heft(g: Sums) -> u64 {
@@ -79,10 +80,10 @@ pub fn Sums.heft(g: Sums) -> u64 {
     sum
 }
 
-/// What `Totals.results` takes for a moment. Adding up a long number takes two more copies.
+/// What `Totals.results` takes for a moment.
 pub fn Sums.finishing_room(g: Sums) -> u64 {
     let sum: u64 = 0
-    for a in g.plain { sum += 3 * a.heft() }
+    for a in g.plain { sum += a.finishing_room() }
     for a in g.lists { if a.heft() > 0 { sum += a.finishing_room() } }
     sum
 }
@@ -99,14 +100,14 @@ pub fn Tree.totals_for(mut t: Tree, inputs: [Input]) -> Totals fails { Error } {
     let used: Vec<bool> = Vec.filled(t.calls.len(), false)
     for input in inputs { if input is .Aggregate(i) { used[i] = true } }
     let out = Totals { all: [], programs: [], orders: TextOrders {}, sorted: [] }
-    let (plain, lists): (u64, u64) = (0, 0)
+    let (plain, pairs, lists): (u64, u64, u64) = (0, 0, 0)
     for i in 0..t.calls.len() {
         let c = t.calls[i]
         let a = Total { way: c.way, of: c.of, is_used: used[i], is_filtered: c.filter.is_some(), is_sorted: c.keys.len > 0, from: out.programs.len(), args: out.programs.len(), to: out.programs.len(), order: c.order, place: 0 }
         if a.is_used {
             if c.order == NO_ORDER { fail no_order(.Aggregate(i.to_u32())) }
-            a.place = if a.way is .Sum(_) { plain } else { lists }
-            if a.way is .Sum(_) { plain += 1 } else { lists += 1 }
+            a.place = match a.way { .Sum(_) => plain, .Pair(_) => pairs, .Collect(_) => lists }
+            match a.way { .Sum(_) => plain += 1, .Pair(_) => pairs += 1, .Collect(_) => lists += 1 }
             if c.filter is .Some(id) { out.programs.push(t.compile(whole_node(t, id), .Value)?) }
             for k in 0..c.args.len { out.programs.push(t.compile(whole_node(t, item(t.all, c.args, k)), .Value)?) }
             a.args = out.programs.len()
@@ -156,6 +157,7 @@ pub fn Totals.group(t: Totals) -> Sums fails { Error } {
         if !a.is_used { continue }
         match a.way {
             .Sum(kind) => g.plain.push(try { types.Aggregate.new(kind, a.of)? } catch { e => fail value_error(e) })
+            .Pair(kind) => g.pairs.push(types.Pairs.new(kind))
             .Collect(how) => g.lists.push(calls.Collector.new(how, a.of))
         }
     }
@@ -225,9 +227,13 @@ pub fn Totals.add_row(t: Totals, at: u64, row: [types.Value], mut group: Sums, e
 @inline
 priv fn Totals.add_values(t: Totals, a: Total, x: types.Value, y: types.Value, mut group: Sums, env: types.Env, mut memory: Meter) -> u64 fails { Error } {
     if a.way is .Collect(_) { return add_to_list(mut group.lists[a.place], x, y, env, mut memory)? }
+    if a.way is .Pair(_) {
+        try { group.pairs[a.place].add(x, y)? } catch { e => fail value_error(e) }
+        return 0
+    }
     let before = group.plain[a.place].heft()
     let by = t.orders.at(a.order)
-    let missing = memory.lacks(by.reading_room(before + heft(x)))
+    let missing = memory.lacks(by.reading_room(before + heft(x)) + group.plain[a.place].adding_room(heft(x)))
     if missing > 0 { return missing }
     try { group.plain[a.place].add(x, by)? } catch { e => fail value_error(e) }
     let after = group.plain[a.place].heft()
@@ -277,6 +283,7 @@ pub fn Totals.results(t: Totals, mut group: Sums) -> Vec<types.Value> fails { Er
         }
         out.push(match a.way {
             .Sum(_) => try { group.plain[a.place].result()? } catch { e => fail value_error(e) }
+            .Pair(_) => group.pairs[a.place].result()
             .Collect(_) => try { group.lists[a.place].finish()? } catch { e => fail call_error(e) }
         })
     }
