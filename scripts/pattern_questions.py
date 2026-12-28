@@ -146,7 +146,8 @@ def parts():
         for v in values:
             for unit in UNITS:
                 value = "%s::%s" % (lit(v), kind)
-                out.append("select extract(%s from %s), date_part(%s, %s) from t" % (lit(unit), value, lit(unit), value))
+                out.append("select extract(%s from %s) from t" % (lit(unit), value))
+                out.append("select date_part(%s, %s) from t" % (lit(unit), value))
                 out.append("select date_trunc(%s, %s) from t" % (lit(unit), value))
                 if kind == "timestamptz":
                     out.append("select date_trunc(%s, %s, 'EST5EDT4,M3.2.0,M11.1.0') from t" % (lit(unit), value))

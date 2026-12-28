@@ -319,7 +319,8 @@ class Maker:
 
 
 # What isn't exact: stock takes these from the C library, and ours may differ in the last digits.
-ROUGH = ("sin cos tan cot asin acos atan sinh cosh tanh asinh acosh atanh atan2 sind cosd tand cotd asind acosd atand atan2d exp ln log log10 pow power dexp dpow dlog1 dlog10 "
+# `date_part` of an interval adds up floats in stock, and gives the nearest one here.
+ROUGH = ("date_part sin cos tan cot asin acos atan sinh cosh tanh asinh acosh atanh atan2 sind cosd tand cotd asind acosd atand atan2d exp ln log log10 pow power dexp dpow dlog1 dlog10 "
          "cbrt dcbrt erf erfc degrees radians ^ ||/").split()
 SPECIAL = {
     "format": ["%s", "%s %s", "%I", "%L", "%-5s|", "%5s|", "%2$s %1$s", "%*s|", "%1$*2$s", "%%", "%", "%x", "%5", "%0$s", "%-*s|", "%3$s", "%é", "%*1s", "%99999999999s", "a%sb%Ic"],
