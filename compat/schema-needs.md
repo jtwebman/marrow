@@ -46,7 +46,7 @@ d is Drizzle, k Kysely, l Laravel, p Prisma.
 ## Functions
 
 - **About tables:** `format_type` dlp, `pg_get_expr` dlp, `pg_get_constraintdef` dp, `pg_get_indexdef(oid, column, pretty)` d, `pg_get_serial_sequence` dk, `col_description` klp, `obj_description(oid, name)` lp, `has_schema_privilege(name, text)` k, `pg_total_relation_size` l, `pg_get_functiondef` p (never reached without functions).
-- **Others:** `version()` p, `current_setting` p, `current_schema()` l, `set_config` k, `quote_ident` k, `format('%I.%I')` l, `pg_advisory_lock` kp, `pg_advisory_unlock` k, `string_agg(.. ORDER BY ..)` l, `unnest` dlp, `generate_subscripts` dp.
+- **Others** (we have `version()`, `current_setting` and `current_schema()`): `version()` p, `current_setting` p, `current_schema()` l, `set_config` k, `quote_ident` k, `format('%I.%I')` l, `pg_advisory_lock` kp, `pg_advisory_unlock` k, `string_agg(.. ORDER BY ..)` l, `unnest` dlp, `generate_subscripts` dp.
 
 ## Casts and SQL
 
