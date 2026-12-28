@@ -1,0 +1,113 @@
+/// DECLARE, FETCH, MOVE and CLOSE.
+namespace marrow
+
+const NUMBERS: str = "create table t (a int primary key, b text); insert into t select i, 'row ' || i from generate_series(1, 10) i"
+
+test "cursors" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        expect_each(mut c, [
+            (NUMBERS, "CREATE TABLE; INSERT 0 10")
+            ("declare c cursor for select 1", "25P01 DECLARE CURSOR can only be used in transaction blocks")
+            ("fetch c", "34000 cursor \"c\" does not exist")
+            ("begin; declare c cursor for select a from t order by a", "BEGIN; DECLARE CURSOR")
+            ("fetch c; fetch 2 from c; fetch next c; fetch relative 2 in c; fetch 0 c", "1; 2/3; 4; 6; 6")
+            ("move 2 in c; fetch c; fetch all c; fetch c", "MOVE 2; 9; 10; ")
+            ("declare c cursor for select 2", "42P03 cursor \"c\" already exists")
+            ("rollback; fetch c", "34000 cursor \"c\" does not exist")
+            ("begin; declare c scroll cursor for select a from t order by a", "BEGIN; DECLARE CURSOR")
+            ("fetch last c; fetch prior c; fetch backward 3 c; fetch first c; fetch prior c; fetch c", "10; 9; 8/7/6; 1; ; 1")
+            ("fetch absolute 5 c; fetch absolute -2 c; fetch relative -3 c; fetch relative 0 c; fetch backward 0 c", "5; 9; 6; 6; 6")
+            ("move absolute 3 c; move backward all c; move all c; move backward all c", "MOVE 1; MOVE 2; MOVE 10; MOVE 10")
+            ("fetch all c; fetch backward all c", "1/2/3/4/5/6/7/8/9/10; 10/9/8/7/6/5/4/3/2/1")
+            ("fetch -1 c; fetch 2 c; fetch backward -2 c; fetch -2 c; fetch absolute 0 c; fetch forward all c", "; 1/2; 3/4; 3/2; ; 1/2/3/4/5/6/7/8/9/10")
+            ("close c; close c", "34000 cursor \"c\" does not exist")
+            ("rollback", "ROLLBACK")
+            ("begin; declare c no scroll cursor for select a from t order by a; fetch 3 c", "BEGIN; DECLARE CURSOR; 1/2/3")
+            ("fetch prior c", "55000 cursor can only scan forward")
+            ("rollback", "ROLLBACK")
+            // Nobody said whether it can go back, so its query runs again.
+            ("begin; declare c cursor for select a from t order by a; fetch 3 c; delete from t where a = 2; fetch prior c", "BEGIN; DECLARE CURSOR; 1/2/3; DELETE 1; 2")
+            ("fetch backward all c; fetch all c; rollback", "1; 1/2/3/4/5/6/7/8/9/10; ROLLBACK")
+            ("begin; declare c cursor for select random() < 2 from t; fetch c; fetch backward c", "55000 cursor can only scan forward")
+            ("rollback", "ROLLBACK")
+            ("declare c scroll no scroll cursor for select 1", "42P11 cannot specify both SCROLL and NO SCROLL")
+            ("declare c cursor for select nothing", "42703 column \"nothing\" does not exist at 29")
+        ])
+    }
+}
+
+test "cursors that outlive their transaction" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        expect_each(mut c, [
+            (NUMBERS, "CREATE TABLE; INSERT 0 10")
+            ("begin; declare c cursor with hold for select a from t order by a; fetch 2 c; commit; fetch 2 c", "BEGIN; DECLARE CURSOR; 1/2; COMMIT; 3/4")
+            ("drop table t; fetch prior c; fetch backward all c; fetch all c", "DROP TABLE; 3; 2/1; 1/2/3/4/5/6/7/8/9/10")
+            ("select name, is_holdable from pg_cursors", "c|t")
+            ("begin; close c; rollback; fetch c", "34000 cursor \"c\" does not exist")
+            (NUMBERS, "CREATE TABLE; INSERT 0 10")
+            ("declare c no scroll cursor with hold for select a from t order by a; fetch 2 c; fetch 2 c", "DECLARE CURSOR; 1/2; 3/4")
+            ("close c; begin; declare c cursor with hold for select 1 / (a - 5) from t order by a; fetch c; insert into t values (50)", "CLOSE CURSOR; BEGIN; DECLARE CURSOR; 0; INSERT 0 1")
+            ("commit", "22012 division by zero")
+            ("select count(*) from t; fetch c", "34000 cursor \"c\" does not exist")
+            ("declare c cursor with hold for select count(*) from t", "DECLARE CURSOR")
+            ("begin", "BEGIN")
+            ("fetch c", "10")
+            ("select 1 / 0", "22012 division by zero")
+            ("rollback; fetch prior c", "ROLLBACK; ")
+            ("discard all", "DISCARD ALL")
+            ("fetch c", "34000 cursor \"c\" does not exist")
+        ])
+    }
+}
+
+priv const BIG: i32 = 60_000
+
+/// The first column of all rows, one after the other.
+priv fn numbers_of(mut c: Connection, query: str) -> Vec<i32> needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let out: Vec<i32> = []
+    for row in c.query(query, [])?.rows { if row[0] is .Int4(n) { out.push(n) } }
+    out
+}
+
+test "a huge query that's read in pieces arrives whole, with little memory" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table big (a int primary key, b text); insert into big select n, repeat('x', 500) || n from generate_series(1, $BIG) n")?
+        for (options, order, is_kept) in [("no scroll", "", false), ("scroll", "", true), ("no scroll cursor with hold", "", true), ("", "order by b, a desc", false)] {
+            let word = if options.contains("cursor") { "" } else { "cursor" }
+            let _ = c.run("begin; declare c $options $word for select a, b from big $order; update big set b = 'new' where a % 100 = 7")?
+            let seen: u64 = 0
+            let sum: i64 = 0
+            let most: u64 = 0
+            let round: u64 = 0
+            loop {
+                let got = numbers_of(mut c, "fetch 5000 from c")?
+                for n in got { sum += n.to_i64() }
+                seen += got.len()
+                most = std.num.max(most, db.house.store.temp_used().0)
+                if got.len() < 5000 { break }
+                round += 1
+                if round == 3 { let _ = c.run(if options.contains("hold") { "commit; begin; drop table if exists none" } else { "delete from big where a > 50000; drop table if exists none" })? }
+            }
+            std.test.assert_eq("$options $order: $seen rows, $sum", (seen, sum), (BIG.to_u64(), BIG.to_i64() * (BIG.to_i64() + 1) / 2))
+            std.test.assert_eq("$options $order: $most blocks in the file", most > 0, is_kept || !order.is_empty())
+            if options == "scroll" {
+                std.test.assert_eq("far back", numbers_of(mut c, "fetch absolute -59990 c")?.len(), 1u64)
+                std.test.assert_eq("a bit more", numbers_of(mut c, "fetch backward 5 c")?.len(), 5u64)
+            }
+            let _ = c.run("rollback; close all")?
+            std.test.assert_eq("blocks and calls", db.house.store.temp_used(), (0u64, 0u64))
+        }
+    }
+}

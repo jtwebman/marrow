@@ -1,0 +1,610 @@
+/// Queries that give their rows bit by bit: the cursors of SQL and the portals of the protocol, which share their names.
+///
+/// A row is only read once someone asks for it, but always as it was when the cursor was opened: neither the transaction's
+/// own later changes show nor those of others. Rows are kept only for cursors that can go back, for those that outlive
+/// their transaction, and for statements that can't stop halfway.
+namespace run
+
+pub struct Cursor {
+    pub name: str
+    /// The statement, what it gives, and for a portal the types of its parameters.
+    pub of: Prepared
+    /// Their values, until it's opened.
+    params: Vec<types.Value>
+    /// What the client wants each column as: 0 for text and 1 for binary, or nothing if it's all text.
+    pub formats: Vec<i16>
+    made: i64
+    /// Whether it can go back, or nothing if that wasn't said.
+    scrolls: Option<bool>
+    holds: bool
+    /// It was made in a transaction that's over.
+    outlives: bool
+    pub stage: CursorStage
+    /// Its query, while there may be more rows, or while it could start again.
+    aside: Option<Aside>
+    /// Whether the same query could give other rows if it ran again.
+    can_change: bool
+    stand: Vec<Stand>
+    /// How many rows its query gave, and whether that's all.
+    read: u64
+    is_read: bool
+    /// It is, but some of them aren't kept yet.
+    is_done: bool
+    /// The row that it's at. 0 is before the first, and it can be past the last.
+    at: u64
+    pub is_over: bool
+    /// What a portal says at the end. If it ends with a space, the count of its rows follows.
+    pub tag: str
+    /// How many savepoints there were.
+    depth: u64
+    cost: u64
+}
+
+pub enum CursorStage {
+    /// Its query didn't start yet.
+    Ready
+    Open
+    /// It couldn't start, which is told once someone wants its rows.
+    Failed { error: expr.Error }
+    /// Something went wrong halfway, or its transaction failed.
+    Dead
+}
+
+/// Whether it gives its rows bit by bit. Others run to their end first.
+pub fn Cursor.can_pause(c: Cursor) -> bool { c.of.kind is .Some(.Reads | .Locks) }
+
+/// The weight of `params`, and of whatever else the client gave, is `more`.
+pub fn Client.add_portal(mut c: Client, s: store.Store, name: str, move of: Prepared, move params: Vec<types.Value>, more: u64, move formats: Vec<i16>, now: i64) fails { expr.Error } {
+    let x = Cursor { name: name.clone(), of, params, formats, made: now, scrolls: .Some(false), holds: false, outlives: false, stage: .Ready, aside: .None, can_change: false, stand: [], read: 0, is_read: false, is_done: false, at: 0, is_over: false, tag: "SELECT ", depth: c.savepoints.len(), cost: 0 }
+    c.add_cursor(s, x, more)?
+}
+
+priv fn Client.add_cursor(mut c: Client, s: store.Store, move x: Cursor, more: u64) fails { expr.Error } {
+    if c.cursor_named(x.name) is .Some(_) { fail refused("42P03", "cursor \"${x.name}\" already exists") }
+    x.cost = std.mem.size_of<Cursor>() + x.name.len() + x.of.cost() + more
+    if !s.take_memory(x.cost, s.need_for(x.cost)) { fail expr.Error { hint: "Close cursors that aren't needed any more.", ..expr.out_of_memory() } }
+    c.cursors.push(x)
+}
+
+pub fn Client.cursor_named(c: Client, name: str) -> Option<u64> {
+    for i in 0..c.cursors.len() { if c.cursors[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn no_cursor(name: str) -> expr.Error { refused("34000", "cursor \"$name\" does not exist") }
+
+/// What a cursor has paid for.
+fn Cursor.held(x: Cursor) -> u64 {
+    let sum = x.cost
+    if x.aside is .Some(a) { sum += a.paid }
+    for z in x.stand { sum += z.purse.held }
+    sum
+}
+
+/// Lets go of all that its rows come from.
+fn Cursor.end(mut x: Cursor, s: store.Store) {
+    if std.mem.take(mut x.aside) is .Some(a) { a.close(s) }
+    if (try x.stand.pop()) is .Ok(z) { z.close(s) }
+}
+
+fn close_cursors(mut all: Vec<Cursor>, s: store.Store) { while (try all.pop()) is .Ok(x) { x.close(s) } }
+
+priv fn Cursor.close(move x: Cursor, s: store.Store) {
+    x.end(s)
+    s.give_memory(x.cost)
+}
+
+pub fn Client.close_cursor(mut c: Client, s: store.Store, name: str) -> bool { close_named(mut c.cursors, s, name) }
+pub fn Habits.close_cursor(mut h: Habits, s: store.Store, name: str) -> bool { close_named(mut h.cursors, s, name) }
+
+priv fn close_named(mut all: Vec<Cursor>, s: store.Store, name: str) -> bool {
+    for i in 0..all.len() {
+        if all[i].name != name { continue }
+        let gone = try all.remove(i)
+        if (move gone).ok() is .Some(x) { x.close(s) }
+        return true
+    }
+    false
+}
+
+/// Closes those that were made in this transaction when there were at least so many savepoints. With `rows_only` they
+/// stay, but are of no use any more.
+fn Client.end_cursors(mut c: Client, s: store.Store, depth: u64, rows_only: bool) {
+    let i = c.cursors.len()
+    while i > 0 {
+        i -= 1
+        if c.cursors[i].outlives || c.cursors[i].depth < depth { continue }
+        if rows_only {
+            c.cursors[i].end(s)
+            c.cursors[i].stage = .Dead
+            continue
+        }
+        let gone = try c.cursors.remove(i)
+        if (move gone).ok() is .Some(x) { x.close(s) }
+    }
+}
+
+// ---- opening ----
+
+/// What's done with the running query once it's ready to give rows.
+enum Opening {
+    Declare { name: str, scrolls: Option<bool>, holds: bool, binary: bool, refusal: Option<expr.Error> }
+    Portal { i: u64 }
+}
+
+/// Checks what DECLARE asks for, as far as that goes without looking at tables.
+priv fn check_options(o: sql.CursorOptions, ast: sql.Ast, query: sql.Id<sql.Stmt>) fails { expr.Error } {
+    if o.scroll && o.no_scroll { fail refused("42P11", "cannot specify both SCROLL and NO SCROLL") }
+    if o.asensitive && o.insensitive { fail refused("42P11", "cannot specify both ASENSITIVE and INSENSITIVE") }
+    if !ast.targets_in_with(query).is_empty() { fail refused("0A000", "DECLARE CURSOR must not contain data-modifying statements in WITH") }
+    if ast.tables_locked(query).is_empty() { return }
+    let how = expr.lock_clause(ast.first_lock() ?? .Update)
+    if o.hold { fail expr.Error { detail: "Holdable cursors must be READ ONLY.", ..refused("0A000", "DECLARE CURSOR WITH HOLD ... $how is not supported") } }
+    if o.scroll { fail expr.Error { detail: "Scrollable cursors must be READ ONLY.", ..refused("0A000", "DECLARE SCROLL CURSOR ... $how is not supported") } }
+    if o.insensitive { fail expr.Error { detail: "Insensitive cursors must be READ ONLY.", ..refused("42P11", "DECLARE INSENSITIVE CURSOR ... $how is not valid") } }
+}
+
+fn Client.begin_declaring(mut c: Client, ast: sql.Ast, name: sql.Text, options: sql.CursorOptions, query: sql.Id<sql.Stmt>) {
+    let called: str = ast.text(name).to_owned()
+    let is_outside = !options.hold && c.state is .Idle && !c.in_batch && !c.more
+    let checked: Result<(), expr.Error> = try check_options(options, ast, query)
+    if checked is .Err(e) { return c.refuse(e.clone()) }
+    // Mistakes in the query come first.
+    let refusal: Option<expr.Error> = if called.is_empty() { .Some(refused("34000", "invalid cursor name: must not be empty")) } else if is_outside { .Some(refused("25P01", "DECLARE CURSOR can only be used in transaction blocks")) } else { .None }
+    let scrolls: Option<bool> = if options.scroll { .Some(true) } else if options.no_scroll || !ast.tables_locked(query).is_empty() { .Some(false) } else { .None }
+    c.opens = .Some(.Declare { name: called, scrolls, holds: options.hold, binary: options.binary, refusal })
+    c.stmt = query
+    c.doing = .Look
+}
+
+/// The first portal that must be opened before `next` runs, which would change what it shows, or which wants its rows.
+pub fn Client.portal_to_open(c: Client, next: Kind, wants: Option<str>) -> Option<u64> {
+    for i in 0..c.cursors.len() {
+        if !(c.cursors[i].stage is .Ready) || !c.cursors[i].can_pause() { continue }
+        if next is .Changes | .Runs | .Defines || wants is .Some(name) && c.cursors[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Opens a portal in the transaction that it's in, without reading a row. Then call `step`, which asks for its statement
+/// with `.Executes`. If it can't be opened, only the portal knows.
+pub fn Client.open_portal(mut c: Client, i: u64, now: i64, until: u64) {
+    let last = c.stmt
+    c.start(last, now, until, false, false)
+    c.hold()
+    c.reads_ahead = true
+    c.opens = .Some(.Portal { i })
+    c.calling = .Some(Calling { of: c.cursors[i].of.clone(), args: sql.List {}, values: .Some(std.mem.take(mut c.cursors[i].params)), outputs: .None })
+    c.doing = .Call
+}
+
+/// Gives up on that. Then call `refuse`.
+pub fn Client.stop_opening(mut c: Client) {
+    c.reads_ahead = false
+    c.opens = .None
+    c.calling = .None
+}
+
+/// Notes why the portal that was being opened couldn't be.
+pub fn Client.opening_failed(mut c: Client, error: expr.Error) { if c.opens is .Some(.Portal { i }) { c.cursors[i].stage = .Failed { error: error.clone() } } }
+
+/// The query that a cursor is for is ready to give rows. `written` is what the client sent for it, from `from` on.
+fn Client.finish_opening(mut c: Client, s: store.Store, written: str) {
+    let .Some(opening) = std.mem.take(mut c.opens) else { return }
+    let is_pinned = if std.mem.take(mut c.run) is .Some(run) {
+        let done = run.pin(mut c.txn)
+        c.run = .Some(run)
+        done
+    } else { false }
+    if !is_pinned { return c.refuse(refused("54000", "too many statements in one transaction")) }
+    match opening {
+        .Portal { i } => {
+            c.cursors[i].aside = .Some(c.put_away())
+            c.cursors[i].stage = .Open
+            c.finish_with("")
+        }
+        .Declare { name, scrolls, holds, binary, refusal } => {
+            if refusal is .Some(e) { return c.refuse(e.clone()) }
+            let said = Promise { params: [], ..c.promised() }
+            let formats: Vec<i16> = if binary { Vec.filled<i16>(std.num.max(said.outputs.len(), 1), 1) } else { [] }
+            let of = Prepared { written: written.clone(), from: 0, known: [], said, kind: .Some(if c.run is .Some(r) && r.locks_rows { .Locks } else { .Reads }), made: c.clerk.began, by_sql: true, ran: 0 }
+            let x = Cursor { name, of, params: [], formats, made: c.clerk.began, scrolls, holds, outlives: false, stage: .Open, aside: .None, can_change: false, stand: [], read: 0, is_read: false, is_done: false, at: 0, is_over: false, tag: "SELECT ", depth: c.savepoints.len(), cost: 0 }
+            if scrolls is .Some(true) { x.stand.push(Stand.new(c.most_memory, 0, true)) }
+            let added: Result<(), expr.Error> = try c.add_cursor(s, x, 0)
+            if added is .Err(e) { return c.refuse(e.clone()) }
+            let last = c.cursors.len() - 1
+            c.cursors[last].aside = .Some(c.put_away())
+            c.finish_with("DECLARE CURSOR")
+        }
+    }
+}
+
+/// Takes out the query that runs, with all that it holds.
+priv fn Client.put_away(mut c: Client) -> Aside {
+    Aside { own: std.mem.take(mut c.own), clerk: std.mem.replace(mut c.clerk, Clerk.new()), planned: std.mem.take(mut c.planned), run: std.mem.take(mut c.run), until: c.until, paid: std.mem.replace(mut c.paid, 0) }
+}
+
+/// Goes on with one that was put away.
+priv fn Client.take_back(mut c: Client, s: store.Store, move a: Aside) {
+    // What it pays for is the plan of the last statement, which is gone.
+    if c.paid > 0 { let _ = pay(s, mut c.paid, 0) }
+    c.clerk.close(s)
+    let Aside { own, clerk, planned, run, until, paid } = a
+    c.paid = paid
+    c.until = until
+    c.own = own
+    c.clerk = clerk
+    // The transaction may have let go of them, by going back to a savepoint.
+    c.clerk.known.clear()
+    c.run = run
+    if planned is .Some(p) {
+        c.session.env.enums = p.enums.clone()
+        // It belongs to another text than the one that was read last.
+        c.planned = .Some(Planned { lasts: false, ..p })
+    }
+}
+
+/// Nobody wants the rest.
+pub fn Aside.close(move a: Aside, s: store.Store) {
+    let Aside { own, clerk, run, paid, .. } = a
+    clerk.close(s)
+    if paid > 0 { s.give_memory(paid) }
+    if std.mem.take(mut run) is .Some(r) { r.close(s) }
+    if own is .Some(at) { s.let_go(at) }
+}
+
+// ---- FETCH ----
+
+/// How a cursor moves: to `goal`, and from there on until it has `left` rows.
+@derive(Copy)
+struct Trip {
+    i: u64
+    goal: Goal
+    left: u64
+    is_down: bool
+    /// Whether that means to go back, which not every cursor can.
+    goes_back: bool
+    /// Only counts the rows.
+    moves: bool
+    given: u64
+    /// What the client said, rather than COMMIT, which keeps the rest of the rows.
+    is_asked: bool
+    is_sql: bool
+    is_over: bool
+    /// What becomes of the rows that the query gives next.
+    what: Use
+}
+
+@derive(Copy)
+enum Goal {
+    Row { n: u64 }
+    /// The first is the last row.
+    FromEnd { n: u64 }
+}
+
+@derive(Copy, Eq)
+enum Use { Give, Count, Drop, Keep }
+
+priv const NO_END: u64 = std.u64.MAX
+
+/// `count` is nothing for ALL.
+fn Cursor.trip(c: Cursor, i: u64, way: sql.Way, count: Option<i32>, moves: bool) -> Trip {
+    // Past the last row is like being at one more.
+    let here = if c.is_over { c.at + 1 } else { c.at }
+    let t = Trip { i, goal: .Row { n: here }, left: 0, is_down: false, goes_back: false, moves, given: 0, is_asked: true, is_sql: true, is_over: false, what: .Give }
+    let is_on_row = here > 0 && !c.is_over
+    let by = if count is .Some(n) { n.unsigned_abs().to_u64() } else { NO_END }
+    let is_negative = count is .Some(n) && n < 0
+    if by == 0 && !(way is .Absolute) {
+        // The same row again.
+        return Trip { left: if is_on_row { 1 } else { 0 }, goes_back: is_on_row && !moves, ..t }
+    }
+    match way {
+        .Forward | .Backward => {
+            if way is .Backward == is_negative { return if c.is_over { t } else { Trip { goal: .Row { n: here + 1 }, left: by, ..t } } }
+            Trip { goal: .Row { n: here.saturating_sub(1) }, left: by, is_down: true, goes_back: true, ..t }
+        }
+        .Absolute => if is_negative { Trip { goal: .FromEnd { n: by }, left: 1, goes_back: true, ..t } } else { Trip { goal: .Row { n: by }, left: 1, goes_back: by <= here && here > 0, ..t } }
+        .Relative => {
+            if is_negative { return Trip { goal: .Row { n: here.saturating_sub(by) }, left: 1, is_down: true, goes_back: true, ..t } }
+            if c.is_over { t } else { Trip { goal: .Row { n: here + by }, left: 1, ..t } }
+        }
+    }
+}
+
+fn Client.begin_fetching(mut c: Client, s: store.Store, name: str, way: sql.Way, count: Option<i32>, moves: bool) {
+    let found = c.cursor_named(name)
+    if c.describes {
+        if found is .Some(i) && !moves {
+            let said = c.cursors[i].of.said.clone()
+            c.outline = .Some(Promise { params: [], ..said })
+        }
+        let _ = c.say("")
+        return
+    }
+    let .Some(i) = found else { return c.refuse(no_cursor(name)) }
+    let t = c.cursors[i].trip(i, way, count, moves)
+    c.set_out(t)
+    if c.cursors[i].of.by_sql { c.fetched_as = c.cursors[i].formats.clone() }
+    if !t.goes_back || !(c.doing is .Fetch) { return }
+    let can: Result<bool, expr.Error> = try c.can_go_back(s, i)
+    if can is .Err(e) { return c.refuse(e.clone()) }
+    if can is .Ok(false) { c.refuse(expr.Error { hint: "Declare it with SCROLL option to enable backward scan.", ..refused("55000", "cursor can only scan forward") }) }
+}
+
+/// Gives the next rows of a portal, up to `most`. If its query didn't start yet, it must be opened first.
+pub fn Client.start_portal(mut c: Client, name: str, most: u64, now: i64, until: u64) {
+    let last = c.stmt
+    c.start(last, now, until, false, false)
+    c.hold()
+    let .Some(i) = c.cursor_named(name) else { return c.refuse(no_cursor(name)) }
+    let t = c.cursors[i].trip(i, .Forward, .None, false)
+    c.set_out(Trip { left: std.num.min(t.left, most), is_sql: false, ..t })
+}
+
+priv fn Client.set_out(mut c: Client, t: Trip) {
+    match c.cursors[t.i].stage {
+        .Failed { error } => return c.refuse(error.clone())
+        .Ready | .Dead => return c.refuse(refused("55000", "portal \"${c.cursors[t.i].name}\" cannot be run"))
+        .Open => ()
+    }
+    let said = c.cursors[t.i].of.said.clone()
+    c.outline = .Some(Promise { params: [], ..said })
+    c.trip = .Some(t)
+    c.doing = .Fetch
+}
+
+/// Whether a cursor can go back. If nobody said that it must, its query runs a second time for that.
+priv fn Client.can_go_back(mut c: Client, s: store.Store, i: u64) -> bool fails { expr.Error } {
+    if c.cursors[i].scrolls is .Some(does) { return does }
+    c.cursors[i].start_over(s, c.most_memory)?
+}
+
+/// Lets the query begin again and keeps its rows from then on. False if they could be other ones.
+priv fn Cursor.start_over(mut x: Cursor, s: store.Store, most_memory: u64) -> bool fails { expr.Error } {
+    if x.can_change || x.outlives { return false }
+    let .Some(a) = std.mem.take(mut x.aside) else { return false }
+    a.start_over(s) catch {
+        e => {
+            a.close(s)
+            fail e
+        }
+    }
+    x.aside = .Some(a)
+    x.stand.push(Stand.new(most_memory, 0, true))
+    x.read = 0
+    x.is_read = false
+    x.is_done = false
+    x.scrolls = .Some(true)
+    true
+}
+
+priv fn Aside.start_over(mut a: Aside, s: store.Store) fails { expr.Error } {
+    let .Some(p) = a.planned else { return }
+    if std.mem.take(mut a.run) is .Some(old) {
+        let next: Result<Run, expr.Error> = try old.again(p.plan.view())
+        old.close(s)
+        match next {
+            .Ok(r) => { a.run = .Some(move r) }
+            .Err(e) => fail e.clone()
+        }
+    }
+}
+
+/// Goes on with the trip.
+fn Client.go_on_fetching(mut c: Client, s: store.Store, mut out: Batch) -> Option<Reply> fails { store.Stop, expr.Error } {
+    let .Some(t) = c.trip else { return .None }
+    if t.what is .Keep { c.keep_rows(s, t.i)? }
+    c.pending.clear(s)
+    c.stowed = 0
+    let Cursor { read, is_read, .. } = c.cursors[t.i]
+    match t.goal {
+        .FromEnd { n } => if is_read { t.goal = .Row { n: read.saturating_sub(n - 1) } } else { return c.read_on(s, t, .Keep, NO_END) }
+        .Row { n } => {
+            if t.left == 0 { return c.arrive(s)? }
+            if n == 0 {
+                c.cursors[t.i].at = 0
+                c.cursors[t.i].is_over = false
+                t.left = 0
+            } else if n > read {
+                if is_read {
+                    c.cursors[t.i].at = read
+                    c.cursors[t.i].is_over = true
+                    t.left = 0
+                } else if c.cursors[t.i].stand.len() > 0 { return c.read_on(s, t, .Keep, (n - 1 - read).saturating_add(t.left)) } else if n > read + 1 { return c.read_on(s, t, .Drop, n - 1 - read) } else { return c.read_on(s, t, if t.moves { .Count } else { .Give }, t.left) }
+            } else { return c.give_kept(s, t, n, mut out)? }
+        }
+    }
+    c.trip = .Some(t)
+    .None
+}
+
+/// Lets the cursor's query give up to `most` more rows, which are for `what`.
+priv fn Client.read_on(mut c: Client, s: store.Store, t: Trip, what: Use, most: u64) -> Option<Reply> {
+    c.trip = .Some(Trip { what, ..t })
+    c.wanted = most
+    if c.run.is_none() && std.mem.take(mut c.cursors[t.i].aside) is .Some(a) { c.take_back(s, a) }
+    c.doing = .Run
+    .None
+}
+
+/// Lets the cursor's query go on.
+fn Client.go_on_for(mut c: Client, s: store.Store, mut w: store.Worker, numbers: RowNumbers, t: Trip, p: Plan, mut out: Batch) -> Option<Reply> {
+    let .Some(run) = std.mem.take(mut c.run) else { return .None }
+    let .Some(at) = if c.kept is .Some(_) { c.kept } else { c.own } else { return .None }
+    let sight = Sight { at, is_kept: c.kept.is_some(), until: c.until }
+    let batch = if t.what is .Give { std.mem.replace(mut out, Batch.new()) } else { std.mem.replace(mut c.pending, Batch.new()) }
+    let before = batch.rows
+    batch.take_at_most(.Some(before.saturating_add(c.wanted)))
+    let got = run.step(s, mut w, mut c.txn, sight, p, numbers, mut c.bonds, mut batch)
+    batch.take_at_most(.None)
+    let more = batch.rows - before
+    if t.what is .Give { out = batch } else { c.pending = batch }
+    c.run = .Some(run)
+    c.wanted -= std.num.min(more, c.wanted)
+    if !(got is .Refused { .. }) { c.note_rows(more, got is .Done { .. }) }
+    match got {
+        .Rows => if t.what is .Give { return .Some(.Rows) }
+        .Inquires { inquiry } => {
+            c.clerk.inquiry = .Some(inquiry.clone())
+            c.doing = .Run
+        }
+        .Stopped { stop } => {
+            c.doing = .Run
+            return .Some(.Stopped { stop })
+        }
+        .Refused { error } => c.refuse(error.clone())
+        .Done { .. } | .Wants => ()
+    }
+    .None
+}
+
+/// Notes what a step of the query gave, which is in `out` or in `pending`.
+priv fn Client.note_rows(mut c: Client, more: u64, is_done: bool) {
+    let .Some(t) = c.trip else { return }
+    if !(t.what is .Keep) {
+        c.cursors[t.i].read += more
+        c.cursors[t.i].at = c.cursors[t.i].read
+    }
+    if is_done {
+        c.cursors[t.i].is_done = true
+        if !(t.what is .Keep) { c.cursors[t.i].is_read = true }
+    }
+    if t.what is .Give | .Count {
+        t.given += more
+        t.left -= std.num.min(more, t.left)
+        t.goal = .Row { n: c.cursors[t.i].read + 1 }
+        c.trip = .Some(t)
+    }
+    c.doing = .Fetch
+}
+
+/// Adds the rows that wait to those that the cursor keeps.
+priv fn Client.keep_rows(mut c: Client, s: store.Store, i: u64) fails { store.Stop, expr.Error } {
+    while c.stowed < c.pending.rows {
+        c.cursors[i].stand[0].add(s, c.pending.row(c.stowed))?
+        c.stowed += 1
+        c.cursors[i].read += 1
+    }
+    if c.cursors[i].is_done { c.cursors[i].is_read = true }
+}
+
+/// Gives rows that are kept, from the `n`th on.
+priv fn Client.give_kept(mut c: Client, s: store.Store, from: Trip, n: u64, mut out: Batch) -> Option<Reply> fails { store.Stop, expr.Error } {
+    let t = from
+    let i = t.i
+    if t.moves {
+        let some = std.num.min(t.left, if t.is_down { n } else { c.cursors[i].read - n + 1 })
+        c.cursors[i].at = if t.is_down { n + 1 - some } else { n + some - 1 }
+        t.given += some
+        t.left -= some
+    } else {
+        c.cursors[i].stand[0].seek(s, n)?
+        c.cursors[i].stand[0].give(s, mut out)?
+        c.cursors[i].at = n
+        t.given += 1
+        t.left -= 1
+    }
+    c.cursors[i].is_over = false
+    let at = c.cursors[i].at
+    t.goal = .Row { n: if t.is_down { at - 1 } else { at + 1 } }
+    c.trip = .Some(t)
+    if out.is_full() { .Some(.Rows) } else { .None }
+}
+
+/// The trip is over.
+priv fn Client.arrive(mut c: Client, s: store.Store) -> Option<Reply> fails { expr.Error } {
+    let .Some(t) = c.trip else { return .None }
+    if !t.is_asked { c.cursors[t.i].outlives = true }
+    c.leave_query(s, t.i)?
+    if !t.is_asked {
+        c.trip = .None
+        c.doing = .Finish
+        return .None
+    }
+    c.trip = .Some(Trip { is_over: true, ..t })
+    let word = if !t.is_sql { c.cursors[t.i].tag.clone() } else if t.moves { "MOVE " } else { "FETCH " }
+    c.finish_with(if word.ends_with(" ") { "$word${t.given}" } else { word })
+    .None
+}
+
+/// Puts the cursor's query away again, or lets go of it if nobody needs it any more.
+priv fn Client.leave_query(mut c: Client, s: store.Store, i: u64) fails { expr.Error } {
+    if c.run is .Some(_) { c.cursors[i].aside = .Some(c.put_away()) }
+    if c.cursors[i].is_read && std.mem.take(mut c.cursors[i].aside) is .Some(a) {
+        if c.cursors[i].scrolls is .None && !c.cursors[i].can_change && !c.cursors[i].outlives {
+            a.start_over(s) catch {
+                e => {
+                    a.close(s)
+                    fail e
+                }
+            }
+            c.cursors[i].aside = .Some(a)
+        } else { a.close(s) }
+    }
+    for k in 0..c.cursors[i].stand.len() { c.cursors[i].stand[k].purse.settle(s) }
+}
+
+// ---- statements that can't stop halfway ----
+
+/// Lets the statement that was started keep its rows for a portal, which then gives them bit by bit.
+pub fn Client.keep_for(mut c: Client, name: str) { c.keeps_for = c.cursor_named(name) }
+
+/// The values that a portal's statement runs with to its end.
+pub fn Client.run_whole(mut c: Client, i: u64) -> Vec<types.Value> {
+    c.cursors[i].stage = .Open
+    c.cursors[i].is_read = true
+    c.cursors[i].is_over = true
+    std.mem.take(mut c.cursors[i].params)
+}
+
+/// Whether a cursor isn't known to be at its end.
+pub fn Client.has_more(c: Client, name: str) -> bool { if c.cursor_named(name) is .Some(i) { !c.cursors[i].is_over } else { false } }
+
+/// The statement of a portal ran to its end and said this.
+pub fn Client.portal_ran(mut c: Client, name: str, tag: str) {
+    let .Some(i) = c.cursor_named(name) else { return }
+    let end = tag.len()
+    // The count is that of the rows that were asked for last.
+    if c.cursors[i].of.said.gives_rows { while end > 0 && tag.byte(end - 1) >= '0' && tag.byte(end - 1) <= '9' { end -= 1 } }
+    c.cursors[i].tag = tag[..end].clone()
+    c.cursors[i].is_over = c.cursors[i].stand.is_empty()
+}
+
+/// Takes what a statement gave for a portal.
+fn Client.stow(mut c: Client, s: store.Store, i: u64) fails { store.Stop, expr.Error } {
+    if c.cursors[i].stand.is_empty() { c.cursors[i].stand.push(Stand.new(c.most_memory, 0, false)) }
+    c.keep_rows(s, i)?
+    c.pending.clear(s)
+    c.stowed = 0
+}
+
+// ---- WITH HOLD ----
+
+/// The next cursor that's to outlive the transaction and still needs it.
+fn Client.next_to_hold(c: Client) -> Option<u64> {
+    for i in 0..c.cursors.len() { if c.cursors[i].holds && !c.cursors[i].outlives && c.cursors[i].stage is .Open { return .Some(i) } }
+    .None
+}
+
+/// Keeps the rest of its rows, now that the transaction commits.
+fn Client.begin_holding(mut c: Client, s: store.Store, i: u64) fails { expr.Error } {
+    if c.cursors[i].is_read && (c.cursors[i].scrolls is .Some(_) || c.cursors[i].can_change) {
+        c.cursors[i].outlives = true
+        return
+    }
+    if c.cursors[i].stand.is_empty() {
+        let is_new = c.cursors[i].read == 0 && !(c.cursors[i].scrolls is .Some(_))
+        if is_new { c.cursors[i].scrolls = .Some(true) }
+        if !(c.cursors[i].scrolls is .None && c.cursors[i].start_over(s, c.most_memory)?) {
+            if c.cursors[i].is_read {
+                c.cursors[i].outlives = true
+                return
+            }
+            c.cursors[i].stand.push(Stand.new(c.most_memory, c.cursors[i].read, is_new))
+            if c.cursors[i].scrolls is .None { c.cursors[i].scrolls = .Some(false) }
+        }
+    }
+    c.trip = .Some(Trip { i, goal: .FromEnd { n: 1 }, left: 0, is_down: false, goes_back: false, moves: true, given: 0, is_asked: false, is_sql: false, is_over: false, what: .Drop })
+    c.doing = .Fetch
+}

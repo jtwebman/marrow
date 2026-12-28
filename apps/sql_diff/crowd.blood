@@ -48,18 +48,18 @@ fn clear(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, stop: st
 }
 
 /// A client and what it's doing.
-struct Talk { c: run.Client, query: run.Kept, keeps_plans: bool, reused: u64, rows: str, out: run.Batch, busy: bool, waits: bool, turn: u64 }
+struct Talk { c: run.Client, query: run.Kept, inner: Option<run.Kept>, keeps_plans: bool, reused: u64, rows: str, out: run.Batch, busy: bool, waits: bool, turn: u64 }
 
 fn Talk.new(move env: types.Env, hurried: bool, most_memory: u64, number: u64 = 1) -> Talk fails { Bug } {
     let ast = sql.parse("") ?? fail Bug { what: "can't read nothing" }
     let c = run.Client.new(catalog.Session { process: 1, number, ..catalog.Session.new("postgres", "postgres", env) }, most_memory)
     let query = run.Kept.new("", [], c.session, ast)
-    Talk { c, query, keeps_plans: true, reused: 0, rows: "", out: if hurried { run.Batch.of(2, 100) } else { run.Batch.new() }, busy: false, waits: false, turn: 0 }
+    Talk { c, query, inner: .None, keeps_plans: true, reused: 0, rows: "", out: if hurried { run.Batch.of(2, 100) } else { run.Batch.new() }, busy: false, waits: false, turn: 0 }
 }
 
 /// One step, with its rows noted.
 fn Talk.step(mut t: Talk, s: store.Store, mut w: store.Worker, numbers: run.RowNumbers) -> run.Reply {
-    let reply = t.c.step(s, mut w, t.query.ast, numbers, mut t.out)
+    let reply = if t.inner is .Some(x) { t.c.step(s, mut w, x.ast, numbers, mut t.out) } else { t.c.step(s, mut w, t.query.ast, numbers, mut t.out) }
     show_rows(t.c, t.out, mut t.rows)
     t.out.clear(s)
     reply
@@ -71,7 +71,10 @@ fn Talk.start(mut t: Talk, mut plans: run.Plans, line: str) {
     t.rows = ""
     t.busy = true
     if t.c.reused { t.reused += 1 }
-    t.query.planned = if t.keeps_plans && t.query.ast.statements.len() == 1 { t.c.take_plan() } else { .None }
+    if std.mem.take(mut t.inner) is .Some(x) {
+        x.planned = t.c.take_plan()
+        if t.keeps_plans { plans.keep(x) }
+    } else if t.keeps_plans && t.query.ast.statements.len() == 1 { t.query.planned = t.c.take_plan() }
     if plans.take(line, [], t.c.session) is .Some(kept) {
         plans.keep(std.mem.replace(mut t.query, kept))
         t.go()
@@ -87,6 +90,15 @@ fn Talk.start(mut t: Talk, mut plans: run.Plans, line: str) {
             t.c.refuse(expr.Error { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), position: e.position })
         }
     }
+}
+
+/// Goes on with what an EXECUTE names.
+fn Talk.enter(mut t: Talk, mut plans: run.Plans, of: run.Prepared) {
+    let text = of.text()
+    let found = plans.take(text, of.known, t.c.session) ?? run.Kept.new(text, of.known, t.c.session, (try sql.parse(text)).ok() ?? t.query.ast.clone())
+    let planned = std.mem.take(mut found.planned)
+    t.c.execute(found.ast, planned)
+    t.inner = .Some(found)
 }
 
 priv fn Talk.go(mut t: Talk) {
@@ -206,6 +218,11 @@ fn Crowd.go_on(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, numbers: 
         match reply {
             .Rows => c.shake(s, mut pw)?
             .Copies | .Wants => c.all[i].c.refuse(expr.Error { code: "0A000", message: "not supported yet: COPY here" })
+            .Prepares => {
+                let (written, from) = c.all[i].query.statement(0)
+                c.all[i].c.prepare(s, written, from)
+            }
+            .Executes { of } => c.all[i].enter(mut c.plans, of)
             .Stopped { stop: .Wait { txn } } => {
                 if (try s.wait_for(mut c.all[i].c.txn, txn)).is_ok() {
                     c.all[i].waits = true
@@ -225,7 +242,7 @@ fn Crowd.go_on(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, numbers: 
             }
             .Refused { error } => {
                 c.all[i].busy = false
-                return .Some("${error_line(error)}${c.all[i].notices()}")
+                return .Some("${error_line(if c.all[i].inner is .Some(_) { expr.Error { position: 0, ..error.clone() } } else { error.clone() })}${c.all[i].notices()}")
             }
         }
     }
