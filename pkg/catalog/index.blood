@@ -1,0 +1,151 @@
+/// Indexes from CREATE INDEX, and working out what's in one.
+namespace catalog
+
+pub struct Index {
+    /// Its object number. A later index has a higher one.
+    pub id: u32
+    pub name: str
+    pub tree: store.Tree
+    pub is_unique: bool
+    pub nulls_distinct: bool
+    pub keys: Vec<IndexKey>
+    /// Columns it only carries along.
+    pub include: Vec<u32>
+    /// It has only the rows for which this is true.
+    pub condition: Option<Written>
+    pub options: str
+}
+
+pub struct IndexKey {
+    pub of: IndexKey.Of
+    pub order: types.SortOrder
+    /// As given, or its column's or expression's own.
+    pub collation: types.Collation
+    /// The operator class as given, or "".
+    pub class: str
+}
+
+pub enum IndexKey.Of { Column(u32), Expr(Written) }
+
+fn Index.weight(ix: Index) -> u64 {
+    let sum = std.mem.size_of<Index>() + ix.name.len() + ix.options.len() + 4 * ix.include.len() + (if ix.condition is .Some(w) { w.weight() } else { 0 })
+    for k in ix.keys { sum += std.mem.size_of<IndexKey>() + k.class.len() + collation_weight(k.collation) + (if k.of is .Expr(w) { w.weight() } else { 0 }) }
+    sum
+}
+
+/// What its texts are sorted by.
+pub fn IndexKey.sorts_by(k: IndexKey, of: types.Type) -> types.Collation {
+    if (of.element() ?? of) is .Name || k.class.ends_with("_pattern_ops") { types.default_collation("") } else { k.collation.clone() }
+}
+
+/// An expression of an index: to run it on a row, and to compare it with a query's.
+pub struct Worked {
+    pub program: expr.Program
+    pub alone: expr.Alone
+    /// How it sorts by itself.
+    pub collation: types.Collation
+    /// As error messages show it.
+    pub shown: str
+}
+
+/// About how many bytes it takes.
+pub fn Worked.weight(w: Worked) -> u64 { w.program.weight() + w.alone.weight() + collation_weight(w.collation) + w.shown.len() }
+
+/// What gives a row's value for a key that's an expression. The inputs are the table's columns. It fails if making it
+/// takes more than `most` bytes.
+pub fn Table.key_work(t: Table, w: Written, most: u64 = std.u64.MAX) -> Worked fails { expr.Error } {
+    let env = w.env(t.usual)?
+    env.most = most
+    t.key_in(w, env)?
+}
+
+fn Table.key_in(t: Table, w: Written, env: types.Env) -> Worked fails { expr.Error } {
+    let ast = w.parse()?
+    let scope = expr.Scope { tables: [t.named(.None)] }
+    let b = expr.Binder.new(ast, scope, expr.Params.none(), env)
+    let x = b.value(expression_in(ast)?, .IndexKey)?
+    let tree = (move b).finish()?
+    let shown = if is_call(ast, expression_in(ast)?) { w.text.clone() } else { "(${w.text})" }
+    Worked { program: tree.compile(x, .Value)?, alone: tree.alone(x)?, collation: tree.collation(x) ?? t.usual.clone(), shown }
+}
+
+/// What says whether a row is in the index: it is if the answer is true. `most` is as for `key_work`.
+pub fn Table.condition_work(t: Table, ix: Index, most: u64 = std.u64.MAX) -> Option<Worked> fails { expr.Error } {
+    let .Some(w) = ix.condition else { return .None }
+    let env = w.env(t.usual)?
+    env.most = most
+    .Some(t.condition_in(w, env)?)
+}
+
+fn Table.condition_in(t: Table, w: Written, env: types.Env) -> Worked fails { expr.Error } {
+    let ast = w.parse()?
+    let scope = expr.Scope { tables: [t.named(.None)] }
+    let b = expr.Binder.new(ast, scope, expr.Params.none(), env)
+    let x = b.condition(expression_in(ast)?, .IndexWhere)?
+    let tree = (move b).finish()?
+    Worked { program: tree.compile(x, .Filter)?, alone: tree.conditions_alone(x)?, collation: t.usual.clone(), shown: w.text.clone() }
+}
+
+priv fn is_call(ast: sql.Ast, id: sql.Id<sql.Expr>) -> bool { ast.expr(id) is .Call { .. } | .Builtin { .. } | .Coalesce { .. } | .NullIf { .. } | .Greatest { .. } | .Least { .. } }
+
+/// Which index of a table has this object number.
+pub fn Table.index(t: Table, id: u32) -> Option<u64> {
+    for i in 0..t.indexes.len() { if t.indexes[i].id == id { return .Some(i) } }
+    .None
+}
+
+// ---- rows ----
+
+priv fn places_text(columns: [u32]) -> str {
+    let out: str = ""
+    for c in columns {
+        if !out.is_empty() { out.push(",") }
+        out.push("$c")
+    }
+    out
+}
+
+fn Table.own_index_row(t: Table, i: u64, is_new: bool) -> Put {
+    let ix = t.indexes[i]
+    let values: Vec<types.Value> = [text(ix.name), .Bool(ix.is_unique), .Bool(ix.nulls_distinct), number(ix.tree.id), root_of(ix.tree), text(ix.options), text(places_text(ix.include))]
+    push_written(mut values, ix.condition)
+    Put { key: index_key(t.id, ix.id), part: .Index, values, is_new }
+}
+
+fn Table.index_key_row(t: Table, i: u64, k: u64) -> Put {
+    let ix = t.indexes[i]
+    let key = ix.keys[k]
+    let values: Vec<types.Value> = [if key.of is .Column(c) { .Int4(c.to_i32()) } else { .Null }, .Bool(key.order.descending), .Bool(key.order.nulls_first), text(if key.collation.is_default() { "" } else { key.collation.kept() }), text(key.class)]
+    push_written(mut values, if key.of is .Expr(w) { .Some(w.clone()) } else { .None })
+    Put { key: index_part_key(t.id, ix.id, k), part: .IndexKey, values, is_new: true }
+}
+
+/// The keys of all its rows but its name's.
+fn Table.index_rows(t: Table, i: u64) -> Vec<Vec<u8>> {
+    let ix = t.indexes[i]
+    let out: Vec<Vec<u8>> = [index_key(t.id, ix.id)]
+    for k in 0..ix.keys.len() { out.push(index_part_key(t.id, ix.id, k)) }
+    out
+}
+
+priv fn index_from(x: Item, t: Table) -> Index fails { expr.Error } {
+    if x.key.len() != 11 { fail damaged("an index of table ${t.id} has a bad key") }
+    let id = std.bytes.load_u32_be(x.key, 6)
+    Index {
+        id, name: x.text(0), tree: x.tree(3)?, is_unique: x.flag(1), nulls_distinct: x.flag(2), keys: []
+        include: places_in(x.text(6), t.columns.len())?, condition: x.written(7), options: x.text(5)
+    }
+}
+
+priv fn add_key(x: Item, mut t: Table) fails { expr.Error } {
+    let last = t.indexes.len()
+    if last == 0 || x.key != index_part_key(t.id, t.indexes[last - 1].id, t.indexes[last - 1].keys.len()) { fail damaged("a key of an index of table ${t.id} is missing") }
+    let of: IndexKey.Of = if x.written(5) is .Some(w) { .Expr(w) } else {
+        let c = x.small(0)
+        if x.values[0] is .Null || c < 0 || c.to_u64() >= t.columns.len() { fail damaged("an index on a column that isn't there") }
+        .Column(c.to_u32())
+    }
+    let kept = x.text(3)
+    let collation = if kept.is_empty() { t.usual.clone() } else { types.kept_collation(kept) ?? fail damaged("a collation of an index of table ${t.id} is unknown") }
+    t.indexes[last - 1].keys.push(IndexKey { of, order: types.SortOrder { descending: x.flag(1), nulls_first: x.flag(2) }, collation, class: x.text(4) })
+}
