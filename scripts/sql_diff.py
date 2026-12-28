@@ -958,6 +958,16 @@ def allowed(statement, a, b, before, script):
         return "stock looks before it waits for a DROP"
     if a.startswith("err\t0A000\tcould not implement GROUP BY") and b.startswith("ok"):
         return "groups of a type without an order"
+    if a.startswith("err\t42601\timproper") and b.startswith("err\t42601\timproper"):
+        return "other words for a name with too many parts"
+    if a.startswith("err\t42804\tcollations are not supported by type public.") and a.replace("public.", "") == b:
+        return "a type's name with its schema"
+    if re.match(r"insert into \w+ values \(.*::text::[kl]\b", statement) and a.startswith("err\t23") and b.startswith("err\t22P02\tinvalid input value for enum"):
+        return "the first of two mistakes"
+    if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t(UPDATE|DELETE|SELECT) 0(\t[^|]*)?$", b) and "::text::" in statement:
+        return "a value that no row asked for"
+    if "referenced type was concurrently dropped" in a and "err\t42704" in b:
+        return "a type that's gone by then"
     if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):
         return "a column that isn't there yet"
     if b in ("waits", "busy") and "ok\tSAVEPOINT" in before and re.search(r"(?m)^(@\d )?truncate ", script):

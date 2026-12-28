@@ -1,0 +1,168 @@
+/// Enums as programs use them: values that outlive their statement, parameters, prepared statements and other sessions.
+namespace marrow
+
+/// Rows as text, shown by the connection that asked, or the SQLSTATE and message.
+priv fn told(mut c: Connection, query: str, params: [types.Value]) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match try c.query(query, params) {
+        .Ok(r) => {
+            if r.columns.is_empty() { return r.tag.clone() }
+            let rows: Vec<str> = []
+            for row in r.rows {
+                let values: Vec<str> = []
+                for v in row { values.push(if v.is_null() { "null" } else { c.show(v) }) }
+                rows.push(std.text.join(values, "|"))
+            }
+            std.text.join(rows, "/")
+        }
+        .Err(e) => "${e.code} ${e.message}"
+    }
+}
+
+priv fn says(mut c: Connection, query: str, want: str) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    let got = told(mut c, query, [])
+    let short = if query.len() > 200 { "a long statement" } else { query.clone() }
+    std.test.assert_eq("$short: $got", got == want, true)
+}
+
+const MOODS: str = "create type mood as enum ('sad', 'ok', 'happy')"
+
+test "an enum is there after closing and opening again, in tables, indexes, defaults and checks" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        {
+            let db = open("app.db", FEW)?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            says(mut c, MOODS, "CREATE TYPE")
+            says(mut c, "create schema s", "CREATE SCHEMA")
+            says(mut c, "create type s.\"Big one\" as enum ('a b', '')", "CREATE TYPE")
+            says(mut c, "create table t (id int primary key, m mood not null default 'ok', all_of mood[], b s.\"Big one\" default '', check (m <> 'sad'), check ('happy' <> all(all_of)))", "CREATE TABLE")
+            says(mut c, "create index on t (m, id)", "CREATE INDEX")
+            says(mut c, "create index on t (id) where m = 'happy'", "CREATE INDEX")
+            says(mut c, "insert into t values (2, 'happy', '{sad,ok}', 'a b')", "INSERT 0 1")
+            says(mut c, "insert into t values (1)", "INSERT 0 1")
+            says(mut c, "drop type mood", "2BP01 cannot drop type mood because other objects depend on it")
+        }
+        let db = open("app.db", Options { create: false, ..FEW })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        says(mut c, "select * from t order by m desc", "2|happy|{sad,ok}|a b/1|ok|null|")
+        says(mut c, "insert into t values (3) returning m, b", "ok|")
+        says(mut c, "insert into t values (4, 'sad')", "23514 new row for relation \"t\" violates check constraint \"t_m_check\"")
+        says(mut c, "insert into t values (4, 'ok', '{happy}')", "23514 new row for relation \"t\" violates check constraint \"t_all_of_check\"")
+        says(mut c, "insert into t values (4, 'glad')", "22P02 invalid input value for enum mood: \"glad\"")
+        says(mut c, "select id from t where m = 'happy'", "2")
+        says(mut c, "drop table t", "DROP TABLE")
+        says(mut c, "drop type mood, s.\"Big one\"", "DROP TYPE")
+        says(mut c, "select count(*) from pg_enum", "0")
+        says(mut c, "select count(*) from pg_type where typtype = 'e'", "0")
+    }
+}
+
+test "values keep their labels after other statements, and can be given back as parameters" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        says(mut c, MOODS, "CREATE TYPE")
+        says(mut c, "create table t (m mood, a mood[])", "CREATE TABLE")
+        says(mut c, "insert into t values ('ok', '{happy,null}')", "INSERT 0 1")
+        let r = c.query("select m, a from t", [])?
+        let (one, many) = (r.rows[0][0].clone(), r.rows[0][1].clone())
+        says(mut c, "select 1", "1")
+        std.test.assert_eq("after another", "${c.show(one)} ${c.show(many)}", "ok {happy,NULL}")
+        std.test.assert_eq("as parameters", told(mut c, "select $1 = 'ok', $1 = m, $2 = a, $1, $2 from t", [one.clone(), many]), "t|t|t|ok|{happy,NULL}")
+        std.test.assert_eq("stored", told(mut c, "insert into t values ($1, array[$1, 'sad']) returning a", [one.clone()]), "{ok,sad}")
+        std.test.assert_eq("as text", told(mut c, "select count(*) from t where m = $1::mood", [.Text("ok")]), "2")
+        std.test.assert_eq("as text that's none", told(mut c, "select count(*) from t where m = $1::mood", [.Text("okay")]), "22P02 invalid input value for enum mood: \"okay\"")
+        std.test.assert_eq("text is another type", told(mut c, "select count(*) from t where m = $1", [.Text("ok")]), "42883 operator does not exist: mood = text")
+        // Another type of the same name isn't the same type.
+        says(mut c, "drop table t", "DROP TABLE")
+        says(mut c, "drop type mood", "DROP TYPE")
+        says(mut c, "create type mood as enum ('ok')", "CREATE TYPE")
+        assert told(mut c, "select $1", [one.clone()]).starts_with("42704 ")
+        std.test.assert_eq("still shown", c.show(one), "ok")
+    }
+}
+
+test "what sessions remember of an enum ends with it, also within a transaction" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let (a, b) = (db.connect()?, db.connect()?)
+        defer a.close()
+        defer b.close()
+        for turn in 0u64..3 {
+            let labels = if turn % 2 == 0 { "'x', 'y'" } else { "'y', 'x'" }
+            says(mut a, "create type k as enum ($labels)", "CREATE TYPE")
+            says(mut a, "create table t (v k default 'x', check (v <= 'y'))", "CREATE TABLE")
+            // The same text each time, so plans that are kept meet other types.
+            for _ in 0u64..3 {
+                says(mut b, "select 'x'::k < 'y'::k", if turn % 2 == 0 { "t" } else { "f" })
+                says(mut b, "insert into t values (default)", if turn % 2 == 0 { "INSERT 0 1" } else { "23514 new row for relation \"t\" violates check constraint \"t_v_check\"" })
+                says(mut b, "select max(v) from t", if turn % 2 == 0 { "x" } else { "null" })
+            }
+            says(mut a, "begin", "BEGIN")
+            says(mut a, "drop table t", "DROP TABLE")
+            says(mut a, "drop type k", "DROP TYPE")
+            says(mut a, "select 'x'::k", "42704 type \"k\" does not exist")
+            if turn == 1 {
+                says(mut a, "rollback", "ROLLBACK")
+                says(mut a, "select 'x'::k", "x")
+                says(mut a, "drop table t", "DROP TABLE")
+                says(mut a, "drop type k", "DROP TYPE")
+            } else {
+                says(mut a, "rollback", "ROLLBACK")
+                says(mut a, "begin", "BEGIN")
+                says(mut a, "drop table t", "DROP TABLE")
+                says(mut a, "drop type k", "DROP TYPE")
+                says(mut b, "select 'x'::k", "x")
+                says(mut a, "commit", "COMMIT")
+            }
+            says(mut b, "select 'x'::k", "42704 type \"k\" does not exist")
+        }
+    }
+}
+
+priv fn many_labels(n: u64) -> str {
+    let out: Vec<str> = []
+    for i in 0..n { out.push("'another $i ${std.text.repeat("x", 40)}'") }
+    std.text.join(out, ", ")
+}
+
+test "an enum has only as many labels as everyone who uses it can keep" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 256, ..FEW })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let few = many_labels(4000)
+        says(mut c, "create type big as enum ($few)", "CREATE TYPE")
+        says(mut c, "select 'another 3999 ${std.text.repeat("x", 40)}'::big > 'another 1 ${std.text.repeat("x", 40)}'", "t")
+        let more = many_labels(20_000)
+        says(mut c, "create type bigger as enum ($more)", "54000 the labels of type \"bigger\" take more than 1 MB")
+        says(mut c, "select count(*) from pg_enum", "4000")
+        says(mut c, "drop type big", "DROP TYPE")
+    }
+}
+
+test "labels that take more memory than there is are refused, and nothing of them is left" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let labels: Vec<str> = []
+        for i in 0u64..1000 { labels.push("'label number $i'") }
+        let all = std.text.join(labels, ", ")
+        says(mut c, "create type big as enum ($all)", "CREATE TYPE")
+        says(mut c, "select 'label number 999'::big > 'label number 9', enum_last(null::big), array_length(enum_range(null::big), 1)", "t|label number 999|1000")
+        let more = many_labels(9000)
+        says(mut c, "create type bigger as enum ($more)", "53200 out of memory")
+        says(mut c, "select count(*) from pg_enum", "1000")
+        says(mut c, "drop type big", "DROP TYPE")
+        says(mut c, "select count(*) from pg_enum", "0")
+    }
+}
