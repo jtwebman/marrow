@@ -969,6 +969,10 @@ def someone_is_halfway(before, script):
     return any(re.match("update|delete", without_with(x)) or has_parts(x) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
 
 
+def changes_or_has_parts(statement):
+    return bool(re.match("update|delete", without_with(statement))) or has_parts(statement)
+
+
 def two_were_let_go(before, script):
     """Whether two sessions that waited went on at once, and one of them changed rows in its WITH, which its answer doesn't tell."""
     lines = script.split("\n")
@@ -988,7 +992,7 @@ def holds_what_it_passed_over(before, script):
     for line, said in zip(lines[:-1], before.split("\n")):
         who, text = session(line), line[3:] if line.startswith("@") else line
         for x in re.findall(r"\t(@\d)\tok\t", said):
-            if x in open_ones and re.match("update|delete", without_with(waiting.pop(x, ""))):
+            if x in open_ones and changes_or_has_parts(waiting.pop(x, "")):
                 held.add(x)
         if said == "waits":
             waiting[who] = text
@@ -1025,6 +1029,9 @@ def for_those_who_waited(a, b, before, script):
             reasons.add("a row that changed meanwhile is looked for among all rows of a query")
         elif " on conflict do nothing" in statement and all(z.startswith("ok\tINSERT 0 ") for z in (x, y)) and has_waited_with_others(before, script, who):
             reasons.add("either of two that waited may go first")
+        elif re.match(r"insert into .* select .* on conflict do nothing", without_with(statement)) and all(z.startswith("ok\tINSERT 0 ") for z in (x, y)):
+            # Whoever it waited for could go on to delete the rows that it hadn't come to yet.
+            reasons.add("goes by the order of rows")
         elif " on conflict" in statement and x.startswith("err\t23505") and y == "waits":
             reasons.add("after a wait, the keys that ON CONFLICT is about are asked for first")
         else:
