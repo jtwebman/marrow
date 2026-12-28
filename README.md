@@ -49,6 +49,17 @@ with psycopg.connect("host=127.0.0.1 dbname=app user=me") as db:
     print(db.execute("select body from notes where id = %s", [1]).fetchone())
 ```
 
+For whoever has to learn a database, also an AI that writes code for it, one command tells what's there in a few words:
+
+```
+$ marrow schema app.db
+-- Made by marrow 0.0.1. ?: may be null, pk: primary key, ->: refers to, =: default, auto: numbers itself
+notes: id integer pk, author bigint -> people, body text, tags text[]?, at timestamptz? = now()
+people: id bigint pk auto, email text unique
+```
+
+`marrow schema app.db notes` tells all about a table, `--find mail` looks for names, `--json` is for programs, and `--port 5432` asks a server that has the file open. [More](docs/library.md#marrow-schema)
+
 Only programs on the same computer can connect, because there are no passwords yet. There's also a [library](docs/library.md) for programs written in Blood.
 
 ## What works today

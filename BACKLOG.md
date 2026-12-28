@@ -874,7 +874,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: each rule has tests for what it finds and what it must leave alone, `--fix` never changes an answer in random tests, and it exits 1 only for what's surely wrong unless asked to be strict.
 
 ### S6-20b `marrow schema`, for people and for AI
-- status: todo
+- status: doing (all works, tested on Windows; it waits for the full set)
+- landed: `marrow_schema()`, `marrow_find()` and their `_json` forms in `pkg/catalog/outline.blood` do the work, a few tables at a time, and the command only asks them, so a file, a server and any driver get the same. `scripts/schema-same.sh` checks that. New kinds of things (views, enums, domains) must be added to `Outline`, `Subject` and the JSON. `marrow guide` will be named in the first line once it's there (S6-20).
 - deps: S0-E
 - note: the user's wish (2026-12-27): an AI that writes code for a database should learn its tables with one command, not with a series of queries. It reads our own catalog, so it needn't wait for the system tables. `S6-20` builds on it.
 - do: `marrow schema FILE` lists every table in a few words each: columns, types, keys, what's unique, checks, defaults and what refers to what. `marrow schema FILE users posts` says all about those, and `--find email` finds tables and columns by a part of their name. Short text by default, since an AI pays for each word, and `--json` for programs. It never shows rows unless asked with `--sample N`, because they may be private. It changes nothing in the file.
