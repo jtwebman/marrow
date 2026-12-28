@@ -1182,6 +1182,8 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes"
     if a.startswith("err\t55006\tcannot TRUNCATE") and b.startswith("err\t0A000\tcannot truncate a table referenced"):
         return "the first of two mistakes"
+    if statement.startswith("alter table") and " using " in statement and a.startswith("err\t42703\t") and b.startswith("err\t42703\t"):
+        return "the first of two mistakes"
     if a.startswith("err\t42P09\ttable reference") and b.startswith("err\t42712"):
         return "the first of two mistakes"
     if b.startswith("err\t54000\tindex row size"):

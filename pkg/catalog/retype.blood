@@ -19,7 +19,6 @@ fn Altering.set_type(mut a: Altering, mut d: Defining, action: sql.Action) fails
     if !t.of.is_for_tables() { fail unsupported("columns of type $shown", ast.position(ast.type_name(to).at)) }
     if t.warning is .Some(w) { d.warnings.push(w.clone()) }
     let by = if collation is .Some(names) { collation_for(ast, names, t.of, shown, d.session.env.collation, ast.position(collation_at))? } else { d.session.env.collation.clone() }
-    a.check_may_change(d, i)?
 
     let before = Table { columns: d.columns.clone(), ..a.table.clone() }
     d.columns[i].of = t.of
@@ -29,21 +28,25 @@ fn Altering.set_type(mut a: Altering, mut d: Defining, action: sql.Action) fails
     let is_wider = was.of.widens_to(was.typmod, t.of, t.typmod)
     let value = using
     if using is .Some(e) && is_wider && names_only(d, e, was, t)? { value = .None }
+    // The last action counts, as in stock.
+    a.fills.retain { f => f.0 != i.to_u32() }
     if value.is_some() || !is_wider {
         a.remakes = true
-        let fill = if was.generated.is_some() { Fill.Generated } else { a.conversion(d, was, new, value, source)? }
-        a.fills.push((i.to_u32(), fill))
+        let fill = a.conversion(d, was, new, value, source)?
+        a.fills.push((i.to_u32(), if was.generated.is_some() { .Generated } else { fill }))
     }
+    a.check_may_change(d, i, was)?
     a.retyped.push(Retyped { column: i.to_u32(), is_new: value.is_some() || !is_wider })
     d.columns[i].missing = was.missing.clone()
     a.convert_default(mut d, before, i)?
     if was.identity is .Some(x) { a.renumber(Renumbering { sequence: x.sequence, options: [], of: .Some(t.of) }) }
 }
 
-/// All that keeps a column from getting another type.
-fn Altering.check_may_change(a: Altering, d: Defining, i: u64) fails { expr.Error } {
+/// All that keeps a column from getting another type. `was` is what it was before this action, if not before the statement.
+fn Altering.check_may_change(a: Altering, d: Defining, i: u64, was: Column) fails { expr.Error } {
     let name = d.columns[i].name
-    if a.retyped.any({ x => x.column == i.to_u32() }) { fail refused("0A000", "cannot alter type of column \"$name\" twice") }
+    let first = a.old.columns[i].clone()
+    if was.of != first.of || was.typmod != first.typmod { fail refused("0A000", "cannot alter type of column \"$name\" twice") }
     let t = Table { columns: d.columns.clone(), ..a.table.clone() }
     for (column, uses) in t.uses()?.generated {
         if column == i.to_u32() || !uses.contains(i.to_u32()) { continue }
@@ -65,7 +68,7 @@ priv fn names_only(d: Defining, e: sql.Id<sql.Expr>, was: Column, to: expr.TypeO
 
 /// What gives the rows that are there their new values.
 priv fn Altering.conversion(a: Altering, d: Defining, was: Column, new: Column, using: Option<sql.Id<sql.Expr>>, source: sql.Text) -> Fill fails { expr.Error } {
-    let to = d.session.env.full_name_of(new.of, new.typmod)
+    let to = d.session.env.name_of(new.of)
     let known = a.old.enums.clone()
     for e in d.session.env.enums { if !known.any({ x => x.id == e.id }) { known.push(e.clone()) } }
     if using is .Some(e) {
@@ -83,7 +86,11 @@ priv fn Altering.conversion(a: Altering, d: Defining, was: Column, new: Column, 
     let w = Written { text: name.clone(), now: env.now, zone: env.zone.name.clone(), order: env.order }
     let asked = Table { enums: known.clone(), ..a.old.clone() }
     let _ = asked.conversion_in(w, asked.env_of(w)?, new) catch {
-        e => fail if e.code == "42804" { hinted(refused("42804", "column \"${was.name}\" cannot be cast automatically to type $to"), "You might need to specify \"USING $name::$to\".") } else { e }
+        e => {
+            if e.code != "42804" { fail e }
+            let why = refused("42804", "column \"${was.name}\" cannot be cast automatically to type $to")
+            fail if was.generated.is_some() { why } else { hinted(why, "You might need to specify \"USING $name::${d.session.env.full_name_of(new.of, new.typmod)}\".") }
+        }
     }
     .Using { value: w, enums: known }
 }
@@ -104,8 +111,12 @@ priv fn Altering.convert_default(a: Altering, mut d: Defining, before: Table, i:
     let is_generated = c.generated.is_some()
     let .Some(boxed) = if is_generated { c.generated } else { c.default } else { return }
     let w = boxed.view().to_owned()
+    let .Some(text) = before.default_text(i, before.wording())? else {
+        // It's a null, which any type has.
+        d.columns[i].default = .None
+        return
+    }
     if before.is_bare(w, is_generated)? {
-        let .Some(text) = before.default_text(i, before.wording())? else { return }
         w = before.reworded(if is_generated { "($text)" } else { text })?
         if is_generated { d.columns[i].generated = .Some(Box.new(w.clone())) } else { d.columns[i].default = .Some(Box.new(w.clone())) }
     }
@@ -115,7 +126,7 @@ priv fn Altering.convert_default(a: Altering, mut d: Defining, before: Table, i:
     let made = if is_generated { try after.generated_in(i, w, env, false) } else { try after.columns[i].default_in(w, env, false) }
     if move made is .Err(e) {
         if e.code != "42804" { fail expr.Error { position: 0, ..e } }
-        fail refused("42804", "${if is_generated { "generation expression" } else { "default" }} for column \"${c.name}\" cannot be cast automatically to type ${d.session.env.full_name_of(d.columns[i].of, d.columns[i].typmod)}")
+        fail refused("42804", "${if is_generated { "generation expression" } else { "default" }} for column \"${c.name}\" cannot be cast automatically to type ${d.session.env.name_of(d.columns[i].of)}")
     }
 }
 
