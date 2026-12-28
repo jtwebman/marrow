@@ -24,6 +24,7 @@ import sub_scripts
 import with_scripts
 import join_scripts
 import rows_scripts
+import grant_scripts
 import lock_scripts
 import moved_scripts
 import prepared_scripts
@@ -625,6 +626,7 @@ KINDS = {
     "enums": (enum_scripts, 2),
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
+    "grants": (grant_scripts, 2),
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
@@ -653,7 +655,7 @@ class Client:
 
     def start_over(self):
         """The settings that every script begins with."""
-        self.conn.execute("reset all")
+        self.conn.execute("reset session authorization; reset all")
         # Only to be told of deadlocks sooner. Marrow sees them at once.
         self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
 
@@ -753,6 +755,10 @@ def ask(scripts):
             c.conn.execute("deallocate all")
         for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
             first.execute('drop schema "%s" cascade' % schema)
+        left = ", ".join('"%s"' % name for (name,) in first.execute("select rolname from pg_authid where oid >= 16384").fetchall())
+        if left:
+            first.execute("drop owned by %s cascade" % left)
+            first.execute("drop role %s" % left)
         first.execute("create schema public")
         for s in script:
             who = 0
@@ -1336,6 +1342,8 @@ def allowed(statement, a, b, before, script):
         return "either of two that waited may go first"
     if a.startswith("ok") and b.startswith("ok") and meets_its_own_parts(statement):
         return "which part of a statement comes to a row first goes by the order of rows"
+    if grant_scripts.is_known(statement, a, b, script):
+        return "corners of roles"
     return "goes by the order of rows" if goes_by_order(statement, a, b) else ""
 
 

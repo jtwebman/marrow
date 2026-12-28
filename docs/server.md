@@ -35,8 +35,12 @@ psql "host=192.168.1.20 dbname=app user=ann"
 - **The first statement about users writes down the owner** too, by the name that you're connected with. From then on, names that don't exist are refused.
 - **Passwords go through SCRAM-SHA-256,** as in Postgres: neither the network nor the file has the password itself. A wrong password, a name that doesn't exist, a user without a password and one that's expired all look the same from outside (`28P01`). A login may take a minute.
 - **The connection isn't encrypted.** Everything but the password can be read, and changed, on the way. Between computers, put it in a private network, a tunnel (SSH, WireGuard) or behind a proxy that does TLS.
-- **Not yet, `0A000`:** passwords with letters beyond ASCII, those that are already scrambled with MD5, users in groups, and settings of a user (`ALTER ROLE .. SET`).
-- **`marrow dump` leaves out users**, as `pg_dump` does.
+- **Not yet, `0A000`:** passwords with letters beyond ASCII, those that are already scrambled with MD5, rights on objects (`GRANT SELECT ..`), and settings of a user (`ALTER ROLE .. SET`).
+- **`marrow dump` leaves out users**, as `pg_dump` does, and also who owns what. It warns of that.
+- **Whoever makes a table, sequence, schema or type owns it.** `OWNER TO`, `REASSIGN OWNED` and `DROP OWNED` work as in Postgres, and a user who still owns something can't be dropped (`2BP01`).
+- **`SET ROLE`, `SET SESSION AUTHORIZATION`** and their `RESET`, `SET LOCAL` and `set_config` work too, and end with the transaction or savepoint as other settings do. `current_user` changes with the next statement, not within the one that calls `set_config`.
+- **Users can be members of others** (`GRANT ann TO bob`, `CREATE ROLE .. IN ROLE`), with `ADMIN`, `INHERIT` and `SET` as in Postgres 19. `pg_has_role` and `pg_auth_members` tell. Two sessions that do this at once wait for each other, so they can't make a circle, which they can in Postgres.
+- **`scripts/grant_scripts.py`** compares all of that with stock Postgres 19: `KIND=grants scripts/sql-diff.sh 1 1500`.
 - **`scripts/login-check.sh`** logs in with `psql` and psycopg, with right and wrong passwords.
 
 ## What doesn't yet

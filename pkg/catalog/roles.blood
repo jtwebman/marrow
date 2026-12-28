@@ -33,6 +33,8 @@ pub struct Gate {
 
 priv fn owner(name: str) -> Role { Role { id: OWNER, name: name.clone(), is_super: true, makes_roles: true, makes_databases: true, may_log_in: true, replicates: true, sees_all_rows: true } }
 
+pub fn Role.who(r: Role) -> Who { Who { id: r.id, name: r.name.clone(), is_super: r.is_super } }
+
 /// About how many bytes it takes.
 pub fn Role.weight(r: Role) -> u64 { std.mem.size_of<Role>() + r.name.len() + (r.secret ?? "").len() }
 
@@ -81,11 +83,8 @@ priv fn check_role_name(name: str) fails { expr.Error } {
     if name.starts_with("pg_") { fail detailed(refused("42939", "role name \"$name\" is reserved"), "Role names starting with \"pg_\" are reserved.") }
 }
 
-/// The name that a role is given in a statement.
-priv fn name_of_role(ast: sql.Ast, r: sql.Role, x: Session) -> str { match r { .Named(t) => ast.text(t).to_owned(), .Public => "public", _ => x.user.clone() } }
-
 /// Whoever changes roles waits for others who do, so the owner's row is right about all of them.
-priv fn Change.hold_roles(mut c: Change, s: store.Store, mut t: store.Txn) -> bool fails { store.Stop } {
+fn Change.hold_roles(mut c: Change, s: store.Store, mut t: store.Txn) -> bool fails { store.Stop } {
     c.lock(s, mut t, OWNER, .Alone)?
     !c.stale
 }
@@ -123,7 +122,24 @@ fn Change.plan_create_role(mut c: Change, s: store.Store, mut w: store.Worker, m
     refuse_ordinary(new)?
     new.id = c.id(s, 0)?
     c.tasks.push(.Put(new.name_row()))
-    c.put_roles(s, mut w, v, x, .Some(new), true, [])?
+    c.put_roles(s, mut w, v, x, .Some(new.clone()), true, [])?
+    c.set_members(s, mut w, v, ast, new, options, x)?
+}
+
+/// Puts the roles that the options of a statement name in the role, or the other way round.
+priv fn Change.set_members(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, role: Role, options: sql.List<sql.RoleOption>, x: Session) fails { store.Stop, expr.Error } {
+    // The first number is the role's own.
+    let used: u64 = 1
+    for i in 0..options.len {
+        let .Members { how, roles } = ast.role_option(ast.item(options, i)).kind else { continue }
+        let others = c.roles_meant(s, mut w, v, ast, roles, x)?
+        match how {
+            .In => for other in others { c.add_members(s, mut w, v, x, other, [role.clone()], BondOptions {}, .None, mut used)? }
+            .Member => c.add_members(s, mut w, v, x, role, others, BondOptions {}, .None, mut used)?
+            .Admin => c.add_members(s, mut w, v, x, role, others, BondOptions { admin: .Some(true) }, .None, mut used)?
+            .Leaves => c.remove_members(s, mut w, v, x, role, others, BondOptions {}, .None, false)?
+        }
+    }
 }
 
 /// Whoever may not do everything has to wait until there are rights to give.
@@ -133,18 +149,19 @@ priv fn refuse_ordinary(r: Role) fails { expr.Error } {
 
 fn Change.plan_alter_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, who: sql.Role, options: sql.List<sql.RoleOption>, x: Session) fails { store.Stop, expr.Error } {
     if !c.hold_roles(s, mut t)? { return }
-    let name = name_of_role(ast, who, x)
-    let role = c.reader.role_named(s, mut w, v, x, name)? ?? fail no_role(name)
+    let role = c.role_meant(s, mut w, v, ast, who, x)?
     c.set_options(ast, mut role, options, x)?
     if role.id == OWNER && !role.is_super { fail detailed(refused("0A000", "permission denied to alter role"), "The bootstrap superuser must have the SUPERUSER attribute.") }
     refuse_ordinary(role)?
-    c.put_roles(s, mut w, v, x, .Some(role), false, [])?
+    c.put_roles(s, mut w, v, x, .Some(role.clone()), false, [])?
+    c.set_members(s, mut w, v, ast, role, options, x)?
 }
 
 fn Change.plan_rename_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, name: str, to: str, x: Session) fails { store.Stop, expr.Error } {
     if !c.hold_roles(s, mut t)? { return }
     let role = c.reader.role_named(s, mut w, v, x, name)? ?? fail no_role(name)
-    if name == x.user { fail refused("0A000", "session user cannot be renamed") }
+    if role.id == x.speaker.id { fail refused("0A000", "session user cannot be renamed") }
+    if role.id == x.role { fail refused("0A000", "current user cannot be renamed") }
     check_role_name(to)?
     if c.reader.role_named(s, mut w, v, x, to)?.is_some() { fail role_exists(to) }
     c.tasks.push(.Cut { key: role_name_key(name) })
@@ -155,7 +172,7 @@ fn Change.plan_rename_role(mut c: Change, s: store.Store, mut w: store.Worker, m
 
 fn Change.plan_drop_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, roles: sql.List<sql.Role>, if_exists: bool, x: Session) fails { store.Stop, expr.Error } {
     if !c.hold_roles(s, mut t)? { return }
-    let gone: Vec<u32> = []
+    let (gone, names): (Vec<u32>, Vec<str>) = ([], [])
     for i in 0..roles.len {
         let .Named(given) = ast.role(ast.item(roles, i)) else { fail refused("22023", "cannot use special role specifier in DROP ROLE") }
         let name = ast.text(given).to_owned()
@@ -164,14 +181,20 @@ fn Change.plan_drop_role(mut c: Change, s: store.Store, mut w: store.Worker, mut
             c.note("00000", "role \"$name\" does not exist, skipping", "")
             continue
         }
-        if name == x.user { fail refused("55006", "current user cannot be dropped") }
+        if role.id == x.role { fail refused("55006", "current user cannot be dropped") }
+        if role.id == x.speaker.id { fail refused("55006", "session user cannot be dropped") }
         if role.id == OWNER { fail refused("2BP01", "cannot drop role $name because it is required by the database system") }
         if gone.contains(role.id) { continue }
         gone.push(role.id)
+        names.push(name.clone())
+        c.lock(s, mut t, role.id, .Alone)?
         c.tasks.push(.Cut { key: role_name_key(name) })
         c.tasks.push(.Cut { key: role_key(role.id) })
     }
-    if !gone.is_empty() { c.put_roles(s, mut w, v, x, .None, false, gone)? }
+    if c.stale || gone.is_empty() { return }
+    for i in 0..gone.len() { c.refuse_owners(s, mut w, v, x, names[i], gone[i], gone)? }
+    for b in c.reader.all_bonds(s, mut w, v)? { if gone.contains(b.member) || gone.contains(b.role) { c.tasks.push(.Cut { key: bond_key(b.member, b.role, b.grantor) }) } }
+    c.put_roles(s, mut w, v, x, .None, false, gone)?
 }
 
 // ---- options ----
@@ -179,10 +202,10 @@ fn Change.plan_drop_role(mut c: Change, s: store.Store, mut w: store.Worker, mut
 priv fn flag_place(f: sql.RoleFlag) -> u64 { match f { .Superuser => 0, .Inherit => 1, .CreateRole => 2, .CreateDb => 3, .Login => 4, .Replication => 5, .BypassRls => 6 } }
 
 priv fn Change.set_options(mut c: Change, ast: sql.Ast, mut role: Role, options: sql.List<sql.RoleOption>, x: Session) fails { expr.Error } {
-    let seen: [bool; 10] = [false; 10]
+    let seen: [bool; 14] = [false; 14]
     for i in 0..options.len {
         let o = ast.role_option(ast.item(options, i))
-        let place: u64 = match o.kind { .Flag { flag, .. } => flag_place(flag), .Password(_) => 7, .Connections(_) => 8, .ValidUntil(_) => 9, .Members { .. } => fail unsupported("roles in roles", o.at), .Sysid => {
+        let place: u64 = match o.kind { .Flag { flag, .. } => flag_place(flag), .Password(_) => 7, .Connections(_) => 8, .ValidUntil(_) => 9, .Members { how, .. } => match how { .In => 10, .Admin => 11, _ => 12 }, .Sysid => {
             c.note("00000", "SYSID can no longer be specified", "")
             continue
         } }
@@ -207,7 +230,7 @@ priv fn Change.set_options(mut c: Change, ast: sql.Ast, mut role: Role, options:
                 let at = types.Value.parse(.Timestamptz, ast.text(t), types.NO_TYPMOD, x.env) catch { e => fail expr.value_error(e) }
                 if at is .Timestamptz(n) { role.until = .Some(n) }
             }
-            .Sysid => ()
+            .Members { .. } | .Sysid => ()
         }
     }
 }
