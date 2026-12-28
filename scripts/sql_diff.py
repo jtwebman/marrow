@@ -1063,6 +1063,18 @@ def for_those_who_waited(a, b, before, script):
     return ", ".join(sorted(reasons))
 
 
+def spelled_out(line, answer, named):
+    """What an EXECUTE runs, in its place. `named` is what the sessions have prepared, and `answer` what stock said."""
+    who, text = (line[:3], line[3:]) if line.startswith("@") else ("", line)
+    m = re.match(r"execute (\w+)", text)
+    if m:
+        return who + named.get((session(line), m[1]), text)
+    m = re.match(r"prepare (\w+)(?: \([^()]*(?:\([^()]*\)[^()]*)*\))? as (.*)", text, re.S)
+    if m and answer.startswith("ok"):
+        named[session(line), m[1]] = m[2]
+    return line
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
@@ -1076,6 +1088,8 @@ def allowed(statement, a, b, before, script):
         return "stock looks before it waits for a DROP"
     if a.startswith("err\t0A000\tcould not implement GROUP BY") and b.startswith("ok"):
         return "groups of a type without an order"
+    if re.match(r"err\t55000\tcannot (insert into|update|delete from) view", a) and b.startswith("err\t42501"):
+        return "other words for a view of the system's"
     if a.startswith("err\t42601\timproper") and b.startswith("err\t42601\timproper"):
         return "other words for a name with too many parts"
     if a.startswith("err\t42804\tcollations are not supported by type public.") and a.replace("public.", "") == b:
@@ -1084,7 +1098,7 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes"
     if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t(UPDATE|DELETE|SELECT) 0(\t[^|]*)?$", b) and "::text::" in statement:
         return "a value that no row asked for"
-    if "referenced type was concurrently dropped" in a and "err\t42704" in b:
+    if ("referenced type was concurrently dropped" in a or "cache lookup failed for type" in a) and "err\t42704" in b:
         return "a type that's gone by then"
     if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):
         return "a column that isn't there yet"
@@ -1308,20 +1322,20 @@ def main():
     stock, ours = read(args[1]), read(args[2])
     assert len(stock) == len(ours) == len(statements), (len(stock), len(ours), len(statements))
     wrong, i, skipped, counts = 0, 0, Counter(), Counter()
-    script, skip, said = [], False, ""
+    script, skip, said, named = [], False, "", {}
     for x in lines:
         if x == "---":
-            script, skip, said = [], False, ""
+            script, skip, said, named = [], False, "", {}
             continue
-        script.append(x)
         a, b = stock[i], ours[i]
+        script.append(esc(spelled_out(unesc(x), a, named)))
         said += a + "\n"
         i += 1
         if skip:
             counts["after a difference that's allowed"] += 1
             continue
         counts["same error" if a.startswith("err") else "same answer"] += 1
-        statement = unesc(x)
+        statement = unesc(script[-1])
         if statement.startswith("@"):
             statement = statement[3:]
         if alike(statement, a, b):
