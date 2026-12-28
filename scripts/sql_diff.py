@@ -1,6 +1,6 @@
 """Compares whole SQL scripts on pkg/run and stock Postgres. Run it through scripts/sql-diff.sh.
 
-sql_diff.py make SEED COUNT CASES     write the chosen scripts and COUNT random ones, one statement a line
+sql_diff.py make SEED COUNT CASES [sequences]   write the chosen scripts and COUNT random ones, one statement a line
 sql_diff.py ask CASES ANSWERS         answer them with stock
 sql_diff.py compare CASES STOCK OURS  report every difference
 """
@@ -13,6 +13,7 @@ from collections import Counter
 import group_scripts
 import join_scripts
 import moved_scripts
+import sequence_scripts
 import types_diff
 from types_diff import read, write
 
@@ -443,8 +444,10 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [moved_scripts.script]
-    return CHOSEN + RETURNING + join_scripts.CHOSEN + group_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    if len(sys.argv) > 5 and sys.argv[5] == "sequences":
+        return sequence_scripts.CHOSEN + [sequence_scripts.script(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script]
+    return CHOSEN + RETURNING + join_scripts.CHOSEN + group_scripts.CHOSEN + sequence_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
