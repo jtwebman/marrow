@@ -820,7 +820,18 @@ def meets_its_own_parts(statement):
     changed = r"(?:update|delete from|insert into) (\w+)"
     parts = re.findall(r"\b(\w+) as \(" + changed, statement)
     own = re.match(changed, main)
-    return bool(own) and own[1] in [x for _, x in parts] and any(re.search(r"\(select [^()]*(\(\*\))?[^()]* from %s\b" % x, main) for x, _ in parts)
+    if not own or own[1] not in [x for _, x in parts]:
+        return False
+    names = {x for x, _ in parts}
+    # Queries of the WITH that read one do too.
+    for name, query in re.findall(r"\b(\w+) as \((select [^()]*)\)", statement):
+        if any(re.search(r"\bfrom %s\b" % x, query) for x in names):
+            names.add(name)
+    return any(re.search(r"\(select [^()]*(\(\*\))?[^()]* from %s\b" % x, main) for x in names)
+
+
+def has_parts(statement):
+    return statement.startswith("with ") and bool(re.search(r"\bas \((update|delete from|insert into) ", statement))
 
 
 def alike(statement, a, b):
@@ -953,7 +964,38 @@ def has_waited_with_others(before, script, who):
 
 def someone_is_halfway(before, script):
     """Whether another session's UPDATE or DELETE waits. Which rows it has changed by then goes by the order it met them in."""
-    return any(re.match("update|delete", without_with(x)) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
+    return any(re.match("update|delete", without_with(x)) or has_parts(x) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
+
+
+def two_were_let_go(before, script):
+    """Whether two sessions that waited went on at once, and one of them changed rows in its WITH, which its answer doesn't tell."""
+    lines = script.split("\n")
+    for n, said in enumerate(before.split("\n")[:len(lines) - 1]):
+        gone = [x for x in re.findall(r"\t(@\d)\tok\t", said)]
+        if len(gone) > 1:
+            waiting = who_waits("\n".join(before.split("\n")[:n]), "\n".join(lines[:n + 1]))
+            if any(has_parts(waiting.get(x, "")) for x in gone):
+                return True
+    return False
+
+
+def holds_what_it_passed_over(before, script):
+    """Whether another session is in a transaction whose UPDATE or DELETE had waited. Stock then has a lock on the row, even
+    if that no longer fitted."""
+    lines, waiting, open_ones, held = script.split("\n"), {}, set(), set()
+    for line, said in zip(lines[:-1], before.split("\n")):
+        who, text = session(line), line[3:] if line.startswith("@") else line
+        for x in re.findall(r"\t(@\d)\tok\t", said):
+            if x in open_ones and re.match("update|delete", without_with(waiting.pop(x, ""))):
+                held.add(x)
+        if said == "waits":
+            waiting[who] = text
+        elif said != "busy" and text.startswith("begin"):
+            open_ones.add(who)
+        elif said != "busy" and re.match("commit|rollback$", text):
+            open_ones.discard(who)
+            held.discard(who)
+    return bool(held - {session(lines[-1])})
 
 
 def keeps_its_snapshot(script, who=None):
@@ -1008,8 +1050,10 @@ def allowed(statement, a, b, before, script):
     # Two that change many rows of a table meet in the order in which each goes through them.
     if b.startswith("err\t40P01") and a.startswith("ok") and re.match(r"update|delete", statement) and " = " not in statement.partition(" where ")[2] and re.search(r"(?m)^@\d (update|delete)[^\n]*(<|>|[a-z] *$)", script):
         return "rows are taken in another order"
-    if a.startswith("err\t40P01") and b.startswith("ok") and re.match(r"update .* from |delete .* using ", without_with(statement)) and someone_is_halfway(before, script):
+    if a.startswith("err\t40P01") and b.startswith("ok") and (re.match(r"update .* from |delete .* using ", without_with(statement)) or has_parts(statement)) and someone_is_halfway(before, script):
         return "rows are taken in another order"
+    if a == "waits" and b.startswith("ok") and (re.match("update|delete", without_with(statement)) or has_parts(statement)) and holds_what_it_passed_over(before, script):
+        return "a row that no longer fitted after a wait stays locked"
     if a.startswith("err\t23") and b == "waits" and without_with(statement).startswith("update") and "(select " in statement:
         return "goes by the order of rows"
     if a == "waits" and statement.startswith("select"):
@@ -1171,6 +1215,8 @@ def allowed(statement, a, b, before, script):
     # Two that waited may have changed the same row by turns, or one copied what the other changed, and only now it shows.
     changed = r"\t@\d\tok\t(?:UPDATE [1-9].*\t@\d\tok\t(?:UPDATE|INSERT 0)|INSERT 0 [1-9].*\t@\d\tok\tUPDATE) [1-9]"
     if statement.startswith("select") and b.startswith("ok") and re.search(changed, before) and a.count("|") == b.count("|"):
+        return "either of two that waited may go first"
+    if statement.startswith("select") and a.startswith("ok") and b.startswith("ok") and two_were_let_go(before, script):
         return "either of two that waited may go first"
     if a.startswith("ok") and b.startswith("ok") and meets_its_own_parts(statement):
         return "which part of a statement comes to a row first goes by the order of rows"

@@ -266,6 +266,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | A row waited for someone who changed its `b`, and the condition is `b IN (SELECT ..)`, `NOT IN` or a correlated `EXISTS` | May look for the new `b` only among the rows that matched the old one, depending on its plan. So it can leave a row out, or with `NOT` change one that no longer fits | Looks at all rows of the query |
 | `WITH x AS (INSERT ..) SELECT .. FROM x LIMIT 1`, and a later row of `x` can't be stored | Gives rows until it meets that one, so a client that reads few at a time gets some before the error | All of `x` runs before its first row is read, so there's only the error |
 | `ON CONFLICT DO UPDATE` meets a row that another part of the statement has changed | `21000` | The same, also if it's a query in its own `SET` that had the other part run |
+| An `UPDATE` or `DELETE` waited for a row, which then no longer fits, and its transaction goes on | Keeps the row locked until the transaction ends | Doesn't lock it |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
 
 | A column of a query in `WITH` that nobody reads, and that fails (`1 / 0`) | Isn't worked out if the query is read only once | The same, but only if it's read in the `FROM` right beside the `WITH`. Otherwise the query fails |
