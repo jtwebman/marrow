@@ -40,6 +40,17 @@ priv fn without(all: [sql.Id<sql.From>], one: sql.Id<sql.From>) -> Vec<sql.Id<sq
 /// A table that a statement reads, as it was found.
 pub struct Found { pub at: sql.Id<sql.From>, pub table: Result<catalog.Table, expr.Error> }
 
+/// The tables that a statement reads, in the order they're written.
+pub struct Sources {
+    pub all: Vec<Found> = []
+    priv weight: u64 = 0
+}
+
+fn Sources.add(mut x: Sources, at: sql.Id<sql.From>, move table: Result<catalog.Table, expr.Error>) {
+    if table is .Ok(t) { x.weight += t.weight() }
+    x.all.push(Found { at, table: move table })
+}
+
 /// What a statement is checked with.
 struct Setting {
     params: expr.Params
@@ -51,9 +62,12 @@ struct Setting {
     target: Option<Shape>
 }
 
-fn Setting.new(sources: [Found], params: expr.Params, env: types.Env) -> Setting {
+fn Setting.new(sources: Sources, params: expr.Params, env: types.Env) -> Setting fails { expr.Error } {
     let set = Setting { params: params.clone(), env: env.clone(), named: [], shapes: [], target: .None }
-    for x in sources {
+    // Names for the binder and shapes for the steps, twice each.
+    if 4 * sources.weight > env.most { fail expr.out_of_memory() }
+    set.spend(4 * sources.weight)
+    for x in sources.all {
         let shape: Result<Shape, expr.Error> = match x.table { .Ok(t) => try Shape.new(t), .Err(e) => .Err(e.clone()) }
         match shape {
             .Ok(found) => {
@@ -69,7 +83,15 @@ fn Setting.new(sources: [Found], params: expr.Params, env: types.Env) -> Setting
     set
 }
 
-fn Setting.with_target(set: Setting, target: Shape) -> Setting { Setting { target: .Some(target.clone()), ..set.clone() } }
+/// Planning may take that much less from now on.
+fn Setting.spend(mut set: Setting, bytes: u64) { set.env.most = set.env.most.saturating_sub(bytes) }
+
+/// What gives a column its default.
+fn Setting.default_of(mut set: Setting, t: catalog.Table, column: u64) -> Option<expr.Program> fails { expr.Error } {
+    let p = t.default_program(column, set.env.most)?
+    if p is .Some(x) { set.spend(x.weight()) }
+    p
+}
 
 fn Setting.binder(set: Setting, ast: sql.Ast, scope: expr.Scope) -> expr.Binder {
     let b = expr.Binder.new(ast, scope, set.params, set.env)
@@ -96,15 +118,16 @@ pub fn check_target(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: catalog.Table)
 }
 
 /// Checks a statement. `target` and `sources` are the tables that `names_in` told about.
-pub fn plan(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: Option<catalog.Table>, sources: [Found], params: expr.Params, env: types.Env) -> Plan fails { expr.Error } {
-    let set = Setting.new(sources, params, env)
-    if ast.stmt(stmt) is .Select { select } { return .Query(plan_query(ast, select, set, .None)?) }
+pub fn plan(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: Option<catalog.Table>, sources: Sources, params: expr.Params, env: types.Env) -> Plan fails { expr.Error } {
+    let set = Setting.new(sources, params, env)?
+    if ast.stmt(stmt) is .Select { select } { return .Query(plan_query(ast, select, mut set, .None)?) }
     let .Some(t) = target else { fail unsupported("this statement", 0) }
     let shape = Shape.new(t)?
+    if ast.stmt(stmt) is .Update(_) | .Delete(_) { set.target = .Some(shape.clone()) }
     match ast.stmt(stmt) {
-        .Insert(i) => .Insert(plan_insert(ast, i, shape, sources, set)?)
-        .Update(u) => .Edit(plan_update(ast, u, shape, set.with_target(shape))?)
-        .Delete(d) => .Edit(plan_delete(ast, d, shape, set.with_target(shape))?)
+        .Insert(i) => .Insert(plan_insert(ast, i, shape, sources, mut set)?)
+        .Update(u) => .Edit(plan_update(ast, u, shape, mut set)?)
+        .Delete(d) => .Edit(plan_delete(ast, d, shape, mut set)?)
         _ => fail unsupported("this statement", 0)
     }
 }
@@ -124,6 +147,9 @@ pub fn Plan.warnings(p: Plan) -> [str] {
         .Edit(e) => e.warnings
     }
 }
+
+/// What a plan may take while it's made, without asking: only one is made at a time.
+const TO_PLAN: u64 = 32 << 10
 
 /// The columns of its rows, if it gives any.
 pub fn Plan.outputs(p: Plan) -> Vec<Output> {
@@ -176,6 +202,11 @@ pub fn Run.new(p: Plan, move x: With) -> Run fails { expr.Error } {
 pub fn Run.step(mut r: Run, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, p: Plan, numbers: RowNumbers, mut out: Batch) -> Outcome {
     let got = try r.attempt(s, mut w, mut t, sight, p, numbers, mut out)
     if got is .Err(stop) { return if stop is .TooBig { .Refused { error: r.blame(refused("54000", "a key is too long for an index"), false) } } else { .Stopped { stop } } }
+    // While it waits for its client, others can have what it doesn't use.
+    if got is .Ok(.Rows | .Wants) {
+        r.purse.settle(s)
+        for i in 0..r.reader.len() { r.reader[i].settle(s) }
+    }
     (move got).ok() ?? .Stopped { stop: .Again }
 }
 
@@ -236,5 +267,5 @@ pub fn Run.close(mut r: Run, s: store.Store) {
     for i in 0..r.reader.len() { r.reader[i].close(s, mut r.purse) }
     for i in 0..r.inserter.len() { r.inserter[i].close(s, mut r.purse) }
     for i in 0..r.editor.len() { r.editor[i].close(s, mut r.purse) }
-    r.purse.settle(s)
+    r.purse.close(s)
 }

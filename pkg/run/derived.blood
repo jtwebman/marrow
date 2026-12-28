@@ -13,51 +13,89 @@ struct Derived {
     out: Option<Vec<u32>>
 }
 
-fn Derived.new(at: u32, columns: Vec<u32>, query: Query) -> Derived { Derived { at, query: query.clone(), columns: columns.clone(), filter: .None, out: .None } }
+fn Derived.new(at: u32, columns: Vec<u32>, move query: Query) -> Derived { Derived { at, query, columns: columns.clone(), filter: .None, out: .None } }
 
-/// Makes a query that gives only some of its outputs, so that the others can't fail either.
-fn compile_inner(i: expr.Inner, columns: [u32], set: Setting) -> Query fails { expr.Error } {
-    let c = i.query.clone()
+/// Makes one of the queries in `t`, with only some of its outputs, so that the others can't fail either.
+fn compile_inner(mut t: expr.Tree, at: u32, columns: [u32], set: Setting) -> Query fails { expr.Error } {
+    let c = t.inner[at].query.clone()
     c.keep(columns)
-    compile_query(c, i.tree, set)?
+    t.inner[at].tree.spent = t.spent
+    let q = compile_query(c, mut t.inner[at].tree, set)?
+    t.spent = t.inner[at].tree.spent
+    q
 }
 
 /// Such a query at work.
-struct Deriver { reader: Reader, x: With, purse: Purse, filter: expr.Machine, batch: Batch, next: u64, ended: bool, row: Vec<types.Value> }
-
-fn Deriver.new(p: Derived, x: With, share: u64) -> Deriver {
-    let filter = if p.filter is .Some(f) { expr.Machine.new(f, x.params) } else { expr.Machine.idle() }
-    Deriver { reader: Reader.new(), x: With { most_memory: share, ..x.clone() }, purse: Purse.new(share), filter, batch: Batch.new(), next: 0, ended: false, row: [] }
+struct Deriver {
+    reader: Reader
+    /// The memory of the query's rows, and of the row that's checked here.
+    inner: Purse
+    purse: Purse
+    filter: expr.Machine
+    batch: Batch
+    next: u64
+    ended: bool
+    row: Vec<types.Value>
 }
 
-fn Deriver.step(mut d: Deriver, s: store.Store, mut w: store.Worker, v: store.View, p: Derived, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
-    if p.filter.is_none() && p.out.is_none() { return d.reader.step(s, mut w, v, p.query, d.x, mut d.purse, mut out)? }
+fn Deriver.new(p: Derived, x: With, share: u64) -> Deriver {
+    let bytes = batch_size(share)
+    let most = share.saturating_sub(bytes)
+    Deriver {
+        reader: Reader { most: .Some(most), ..Reader.new() }, inner: Purse.new(most), purse: Purse.new(share), filter: if p.filter is .Some(f) { expr.Machine.new(f, x.params) } else { expr.Machine.idle() }
+        batch: Batch.of(ENOUGH_ROWS, bytes), next: 0, ended: false, row: []
+    }
+}
+
+fn Deriver.step(mut d: Deriver, s: store.Store, mut w: store.Worker, v: store.View, p: Derived, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if p.filter.is_none() && p.out.is_none() { return d.reader.step(s, mut w, v, p.query, x, mut d.inner, mut out)? }
     while !out.is_full() {
         if d.next == d.batch.rows {
             if d.ended { return false }
-            d.batch.clear()
-            d.next = 0
-            d.ended = !d.reader.step(s, mut w, v, p.query, d.x, mut d.purse, mut d.batch)?
+            d.fill(s, mut w, v, p.query, x)?
             continue
         }
-        let row = d.batch.row(d.next)
-        if d.passes(p)? {
-            if p.out is .Some(some) { for i in some { d.row.push(row[i].clone()) } } else { for x in row { d.row.push(x.clone()) } }
-            out.add(mut d.row)
+        if d.purse.is_tired() { fail .Again }
+        if d.passes(s, p, x)? {
+            let row = d.batch.row(d.next)
+            if p.out is .Some(some) { for i in some { d.purse.push(s, mut d.row, row[i])? } } else { for v in row { d.purse.push(s, mut d.row, v)? } }
+            d.purse.hand_over(mut out, mut d.row)
         }
         d.next += 1
+        if d.purse.is_loaded() {
+            d.filter.shed()
+            d.purse.end_row()
+        }
     }
     true
 }
 
-priv fn Deriver.passes(mut d: Deriver, p: Derived) -> bool fails { expr.Error } {
+priv fn Deriver.fill(mut d: Deriver, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With) fails { store.Stop, expr.Error } {
+    d.batch.clear(s)
+    d.next = 0
+    errdefer { let _ = pay_rest(s, mut d.batch) }
+    d.ended = !d.reader.step(s, mut w, v, q, x, mut d.inner, mut d.batch)?
+    if !pay_rest(s, mut d.batch) { fail expr.out_of_memory() }
+}
+
+priv fn Deriver.passes(mut d: Deriver, s: store.Store, p: Derived, x: With) -> bool fails { expr.Error } {
     let .Some(f) = p.filter else { return true }
-    let row = d.batch.row(d.next)
-    let _ = d.filter.run(f, d.x.env) { input, mut into => load_from(row, input, mut into) }?
+    d.purse.work(s, mut d.filter, f, x, d.batch.row(d.next), .None)?
     d.filter.is_true(f)
 }
 
-fn Deriver.close(mut d: Deriver, s: store.Store) {
-    d.reader.close(s, mut d.purse)
+fn Deriver.settle(mut d: Deriver, s: store.Store) {
+    d.reader.settle(s)
+    d.inner.settle(s)
     d.purse.settle(s)
+}
+
+fn Deriver.close(mut d: Deriver, s: store.Store) {
+    d.reader.close(s, mut d.inner)
+    d.reader = Reader.new()
+    d.inner.close(s)
+    d.batch.clear(s)
+    d.filter.shed()
+    d.row.clear()
+    d.purse.close(s)
 }

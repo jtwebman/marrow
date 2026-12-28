@@ -60,7 +60,7 @@ fn Picker.turn_to(mut k: Picker, p: Pick, span: Span) {
 }
 
 /// Puts what's wanted of the next row in `row`. False if there is none. If it stops, do it again.
-fn Picker.next(mut k: Picker, s: store.Store, mut w: store.Worker, v: store.View, p: Pick, x: With) -> bool fails { store.Stop, expr.Error } {
+fn Picker.next(mut k: Picker, s: store.Store, mut w: store.Worker, v: store.View, p: Pick, x: With, mut memory: Purse) -> bool fails { store.Stop, expr.Error } {
     while k.scan.ready(s, mut w, v)? {
         let .Some(body) = k.scan.body() else { fail damaged(p.shape.table) }
         if !k.is_turned {
@@ -69,26 +69,32 @@ fn Picker.next(mut k: Picker, s: store.Store, mut w: store.Worker, v: store.View
             k.is_wanted = p.filter.is_none()
         }
         if !k.is_wanted && p.filter is .Some(f) {
-            k.c.work_out(s, v, p.shape, body, f, mut k.filter, x.env)?
+            k.c.work_out(s, v, p.shape, body, f, mut k.filter, x, mut memory)?
             k.is_wanted = k.filter.is_true(f)
         }
         if k.is_wanted {
-            k.row = k.c.values(s, v, p.shape, body, p.columns)?
+            k.row = k.c.values(s, v, p.shape, body, p.columns, mut memory)?
             if p.number_at is .Some(i) { let _ = try k.row.insert(i, .Int8((read_number(k.scan.key()) ?? fail damaged(p.shape.table)).to_i64())) }
         }
         k.scan.next += 1
         k.is_turned = false
+        if memory.is_loaded() {
+            k.c.let_go()
+            k.filter.shed()
+            memory.forget_but(if k.is_wanted { expr.heft_of(k.row) } else { 0 })
+        }
         if k.is_wanted { return true }
+        if memory.is_tired() { fail .Again }
     }
     false
 }
 
 /// A step at work, with those it reads from. Which of these it has depends on the plan.
-struct Work { begun: bool, table: Vec<Picker>, join: Vec<Joiner>, group: Vec<Grouper>, derived: Vec<Deriver>, merge: Vec<Merger> }
+struct Work { begun: bool, table: Vec<Picker>, join: Vec<Joiner>, group: Vec<Grouper>, derived: Vec<Deriver>, merge: Vec<Merger>, purse: Purse }
 
 /// `share` is the memory that each step may use for the rows it holds.
 fn Work.new(steps: [Step], i: u64, x: With, share: u64) -> Work {
-    let k = Work { begun: false, table: [], join: [], group: [], derived: [], merge: [] }
+    let k = Work { begun: false, table: [], join: [], group: [], derived: [], merge: [], purse: Purse.new(share) }
     match steps[i] {
         .Nothing | .One { .. } => ()
         .Table { pick } => k.table.push(Picker.new(pick, x))
@@ -103,27 +109,38 @@ fn Work.new(steps: [Step], i: u64, x: With, share: u64) -> Work {
 /// Adds rows to `out` until it's full, or none are left: then it returns false. If it stops, do it again; the rows that
 /// are in `out` by then are good.
 fn Work.step(mut k: Work, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], i: u64, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    // If there's no memory for a batch that was cut short, whoever asks next is told.
+    errdefer { let _ = pay_rest(s, mut out) }
+    let more = k.go_on(s, mut w, v, steps, i, x, mut out)?
+    if !pay_rest(s, mut out) { fail expr.out_of_memory() }
+    more
+}
+
+priv fn Work.go_on(mut k: Work, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], i: u64, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
     match steps[i] {
         .Nothing => false
         .One { filter } => {
             let row: Vec<types.Value> = []
-            if !(filter is .Some(f) && !(f.once(x.params, x.env)? is .Bool(true))) { out.add(mut row) }
+            if !(filter is .Some(f) && !(k.purse.once(s, f, x, [])? is .Bool(true))) { out.add(mut row) }
+            k.purse.end_row()
             false
         }
         .Table { pick } => {
             if !k.begun {
-                k.table[0].turn_to(pick, span_of(pick.shape, pick.pins, x.params, x.env))
+                k.table[0].turn_to(pick, span_of(pick.shape, pick.pins, s, mut k.purse, x))
+                k.purse.end_row()
                 k.begun = true
             }
             while !out.is_full() {
-                if !k.table[0].next(s, mut w, v, pick, x)? { return false }
-                out.add(mut k.table[0].row)
+                if !k.table[0].next(s, mut w, v, pick, x, mut k.purse)? { return false }
+                k.purse.hand_over(mut out, mut k.table[0].row)
+                k.purse.end_row()
             }
             true
         }
         .Join { join } => k.join[0].step(s, mut w, v, steps, join, x, mut out)?
         .Group { group } => k.group[0].step(s, mut w, v, steps, group, x, mut out)?
-        .Derived { derived } => k.derived[0].step(s, mut w, v, derived, mut out)?
+        .Derived { derived } => k.derived[0].step(s, mut w, v, derived, x, mut out)?
         .Merge { merge } => k.merge[0].step(s, mut w, v, steps, merge, x, mut out)?
     }
 }
@@ -133,6 +150,17 @@ fn Work.close(mut k: Work, s: store.Store) {
     for i in 0..k.group.len() { k.group[i].close(s) }
     for i in 0..k.derived.len() { k.derived[i].close(s) }
     for i in 0..k.merge.len() { k.merge[i].close(s) }
+    k.table = []
+    k.purse.close(s)
+}
+
+/// Gives back what isn't used, while the statement waits for its client.
+fn Work.settle(mut k: Work, s: store.Store) {
+    for i in 0..k.join.len() { k.join[i].settle(s) }
+    for i in 0..k.group.len() { k.group[i].settle(s) }
+    for i in 0..k.derived.len() { k.derived[i].settle(s) }
+    for i in 0..k.merge.len() { k.merge[i].settle(s) }
+    k.purse.settle(s)
 }
 
 /// How many steps hold rows.

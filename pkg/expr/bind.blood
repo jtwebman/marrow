@@ -107,6 +107,9 @@ pub struct Tree {
     /// What it takes from the query around it. Those are its parameters after `params`.
     priv outers: Vec<Outer>
     priv uses: Vec<u32>
+    /// The bytes of the big values that planning has made so far, and how many it may make: `Env.most`.
+    pub spent: u64
+    priv most: u64
 }
 
 /// Checks the expressions of one query, in the order Postgres does: the first mistake is the one reported.
@@ -115,6 +118,8 @@ pub struct Binder {
     /// For literals such as 'now' and '2020-01-01 00:00' as a timestamptz.
     env: view types.Env
     params: Params
+    /// The bytes of the big values that were made so far.
+    spent: u64
     /// Warnings for the client, SQLSTATE 22023.
     pub warnings: Vec<str>
     /// The tables that the statement names.
@@ -158,7 +163,7 @@ pub struct Level {
 }
 
 pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) -> Binder {
-    Binder { ast, env, params: params.clone(), warnings: [], named: [], now: Level.new(scope, env), outside: [] }
+    Binder { ast, env, params: params.clone(), spent: 0, warnings: [], named: [], now: Level.new(scope, env), outside: [] }
 }
 
 fn Level.new(scope: Scope, env: types.Env) -> Level {
@@ -315,9 +320,12 @@ fn Binder.make_tree(mut b: Binder) -> Tree fails { Error } {
     }
     Tree {
         all: std.mem.replace(mut b.now.all, new_nodes(b.env.collation)), calls: std.mem.take(mut b.now.calls), slots: b.now.slots, params: [], orders, not_null, origins
-        uses: std.mem.take(mut b.now.uses), outers: std.mem.take(mut b.now.outers), inner: std.mem.take(mut b.now.inner)
+        uses: std.mem.take(mut b.now.uses), outers: std.mem.take(mut b.now.outers), inner: std.mem.take(mut b.now.inner), spent: b.spent, most: b.env.most
     }
 }
+
+/// Counts what else planning makes.
+pub fn Tree.spend(mut t: Tree, bytes: u64) fails { Error } { count_big(mut t.spent, bytes, t.most)? }
 
 /// The column that it is, whatever its collation.
 pub fn Tree.place(t: Tree, x: Bound) -> Option<Place> {
@@ -421,7 +429,11 @@ priv fn Binder.literal(mut b: Binder, value: sql.Value, negated: bool, at: u32) 
         .Null => put_const(mut b.now.all, .Null, .None, at)
         .Bool(x) => put_const(mut b.now.all, .Bool(x), .Some(.Bool), at)
         .Int(x) => put_const(mut b.now.all, .Int4(if negated { -x } else { x }), .Some(.Int4), at)
-        .String(text) => put_const(mut b.now.all, .Text(b.ast.text(text).to_owned()), .None, at)
+        .String(text) => {
+            let len = b.ast.text(text).len()
+            b.count(len)?
+            put_const(mut b.now.all, .Text(b.ast.text(text).to_owned()), .None, at)
+        }
         .Number(text) => b.number(b.ast.text(text).to_owned(), negated, at)?
         .Bits(_) | .Hex(_) => fail b.cannot("bit strings", at)
     }
@@ -434,6 +446,7 @@ priv fn Binder.number(mut b: Binder, digits: str, negated: bool, at: u32) -> u32
         let small = x.to_i32()
         return if small.to_i64() == x { put_const(mut b.now.all, .Int4(small), .Some(.Int4), at) } else { put_const(mut b.now.all, .Int8(x), .Some(.Int8), at) }
     }
+    b.count(text.len())?
     let v = try { types.Value.parse(.Numeric, text, types.NO_TYPMOD, b.env)? } catch { e => fail b.value_error(e, at) }
     put_const(mut b.now.all, move v, .Some(.Numeric), at)
 }
@@ -813,13 +826,21 @@ fn Binder.add_cast(mut b: Binder, arg: u32, to: types.Type, typmod: i32, explici
 priv fn Binder.type_literal(mut b: Binder, id: u32, to: types.Type, typmod: i32) -> u32 fails { Error } {
     let n = b.node(id)
     let .Const { value } = n.kind else { return id }
+    b.count(heft(b.now.all.consts[value]))?
     let v: types.Value = if b.now.all.consts[value] is .Text(s) {
+        if to.is_large_to_read() && s.len() >= SHORT_ARRAY { check_big(b.spent, types.reading_room(to, s, false), b.env.most)? }
         try { types.Value.parse(to, s, if to is .Interval { typmod } else { types.NO_TYPMOD }, b.env)? } catch { e => fail b.value_error(e, n.start) }
     } else {
         .Null
     }
+    if v is .Array(_) | .Json(_) | .Jsonb(_) { b.count(heft(v))? }
     put_const(mut b.now.all, move v, .Some(to), n.start)
 }
+
+/// Text that's shorter doesn't make a big array.
+priv const SHORT_ARRAY: u64 = 64
+
+priv fn Binder.count(mut b: Binder, bytes: u64) fails { Error } { if bytes >= BIG { count_big(mut b.spent, bytes, b.env.most)? } }
 
 /// The first use of a parameter without a type decides it.
 priv fn Binder.type_param(mut b: Binder, id: u32, number: u32, to: types.Type, at: u32) -> u32 fails { Error } {

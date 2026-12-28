@@ -20,11 +20,12 @@ struct MergeSide {
 }
 
 /// The steps for such a query.
-fn compile_set(c: expr.SetOf, t: expr.Tree, set: Setting) -> Vec<Step> fails { expr.Error } {
+fn compile_set(c: expr.SetOf, mut t: expr.Tree, set: Setting) -> Vec<Step> fails { expr.Error } {
     let steps: Vec<Step> = []
     let m = Merge { op: c.op, all: c.all, sides: [], by: [] }
-    for k in 0..2 { m.add_side(mut steps, c, t, k.to_u32(), set)? }
+    for k in 0..2 { m.add_side(mut steps, c, mut t, k.to_u32(), set)? }
     if !m.appends() { for i in 0..c.sides[0].len() { m.by.push(t.set_order(c, i)?) } }
+    t.spend(steps_weight(steps))?
     steps.push(.Merge { merge: m })
     steps
 }
@@ -37,23 +38,25 @@ priv fn is_plain(values: [expr.Bound], t: expr.Tree, side: u32) -> bool {
     true
 }
 
-priv fn Merge.add_side(mut m: Merge, mut steps: Vec<Step>, c: expr.SetOf, t: expr.Tree, k: u32, set: Setting) fails { expr.Error } {
-    let inner = t.inner[k]
-    let plain = is_plain(c.sides[k], t, k) && inner.columns.len() == c.sides[k].len()
+priv fn Merge.add_side(mut m: Merge, mut steps: Vec<Step>, c: expr.SetOf, mut t: expr.Tree, k: u32, set: Setting) fails { expr.Error } {
+    let width = t.inner[k].columns.len()
+    let plain = is_plain(c.sides[k], t, k) && width == c.sides[k].len()
     // `a UNION b UNION c` is one step for three sides.
-    if inner.query.set is .Some(x) && plain && m.op is .Union && x.op is .Union && (x.all || !m.all && x.collations == c.collations) && !inner.tree.is_given_any() {
-        for i in 0..2 { m.add_side(mut steps, x, inner.tree, i.to_u32(), set)? }
+    if t.inner[k].query.set.clone() is .Some(x) && plain && m.op is .Union && x.op is .Union && (x.all || !m.all && x.collations == c.collations) && !t.inner[k].tree.is_given_any() {
+        t.inner[k].tree.spent = t.spent
+        for i in 0..2 { m.add_side(mut steps, x, mut t.inner[k].tree, i.to_u32(), set)? }
+        t.spent = t.inner[k].tree.spent
         return
     }
     let values: Vec<expr.Program> = []
     if !plain { for x in c.sides[k] { values.push(t.compile(x, .Value)?) } }
     let read: Vec<expr.Place> = []
-    for i in 0..inner.columns.len() { if plain || inner.query.needs_all() { read.push(expr.Place { table: k, column: i.to_u32() }) } }
+    for i in 0..width { if plain || t.inner[k].query.needs_all() { read.push(expr.Place { table: k, column: i.to_u32() }) } }
     for p in values { p.add_columns(mut read) }
     for i in 0..values.len() { values[i].move_columns { x => found_at(read, x) } }
     let columns: Vec<u32> = []
     for x in read { columns.push(x.column) }
-    steps.push(.Derived { derived: Derived.new(k, columns, compile_inner(inner, columns, set)?) })
+    steps.push(.Derived { derived: Derived.new(k, columns, compile_inner(mut t, k, columns, set)?) })
     m.sides.push(MergeSide { from: steps.len() - 1, values })
 }
 
@@ -87,8 +90,9 @@ struct Merger {
 }
 
 fn Merger.new(m: Merge, share: u64) -> Merger {
+    let bytes = batch_size(share)
     let k = Merger {
-        input: [], side: 0, values: [], batch: Batch.new(), at: 0, ended: false, share, purse: Purse.new(share), stage: .Gathering, sorter: Sorter.new(.None), key: [], row: [], is_due: false
+        input: [], side: 0, values: [], batch: Batch.of(ENOUGH_ROWS, bytes), at: 0, ended: false, share, purse: Purse.new(share.saturating_sub(bytes)), stage: .Gathering, sorter: Sorter.new(.None), key: [], row: [], is_due: false
         now: .None, next: [], counts: (0, 0), shown: [], more: 0, turns: 0
     }
     if m.op is .Union { k.sorter.drop_repeats() }
@@ -99,7 +103,33 @@ fn Merger.close(mut k: Merger, s: store.Store) {
     k.close_side(s)
     k.sorter.close(s, mut k.purse)
     k.sorter = Sorter.new(.None)
+    k.batch.clear(s)
+    k.values.clear()
+    k.key = []
+    k.row.clear()
+    k.now = .None
+    k.next.clear()
+    k.shown.clear()
+    k.purse.close(s)
+}
+
+fn Merger.settle(mut k: Merger, s: store.Store) {
+    for i in 0..k.input.len() { k.input[i].settle(s) }
     k.purse.settle(s)
+}
+
+/// Drops the big values of a row that's done with, but for those that are given out later.
+@inline
+priv fn Merger.end_row(mut k: Merger) { if k.purse.is_loaded() { k.drop_row() } }
+
+@inline(never)
+priv fn Merger.drop_row(mut k: Merger) {
+    for i in 0..k.values.len() { k.values[i].shed() }
+    k.row.clear()
+    k.key = []
+    let kept = expr.heft_of(k.next) + expr.heft_of(k.shown)
+    if k.now is .Some(key) && key.len() >= expr.BIG { kept += key.len() }
+    k.purse.let_go(kept)
 }
 
 priv fn Merger.close_side(mut k: Merger, s: store.Store) {
@@ -116,13 +146,14 @@ fn Merger.step(mut k: Merger, s: store.Store, mut w: store.Worker, v: store.View
     while !(k.stage is .Over) || k.more > 0 {
         if out.is_full() { return true }
         if k.more > 0 {
-            let row = k.shown.clone()
-            out.add(mut row)
             k.more -= 1
+            if k.more > 0 { for v in k.shown { k.purse.push(s, mut k.row, v)? } } else { k.row = std.mem.take(mut k.shown) }
+            k.purse.hand_over(mut out, mut k.row)
+            k.end_row()
             continue
         }
         k.turns += 1
-        if k.turns >= A_LOT {
+        if k.turns >= A_LOT || k.purse.is_tired() {
             k.turns = 0
             fail .Again
         }
@@ -130,7 +161,8 @@ fn Merger.step(mut k: Merger, s: store.Store, mut w: store.Worker, v: store.View
             k.stage = .Over
             k.count(m)
         } else {
-            k.take(m)?
+            k.take(s, m)?
+            k.end_row()
         }
     }
     false
@@ -159,9 +191,11 @@ priv fn Merger.append(mut k: Merger, s: store.Store, mut w: store.Worker, v: sto
         if side.values.is_empty() {
             k.ended = !k.input[0].step(s, mut w, v, steps, side.from, x, mut out)?
         } else if k.fill(s, mut w, v, steps, side, x)? {
-            k.read_row(side, x)?
-            out.add(mut k.row)
+            if k.purse.is_tired() { fail .Again }
+            k.read_row(s, side, x)?
+            k.purse.hand_over(mut out, mut k.row)
             k.at += 1
+            k.end_row()
         }
     }
     true
@@ -171,19 +205,19 @@ priv fn Merger.append(mut k: Merger, s: store.Store, mut w: store.Worker, v: sto
 priv fn Merger.fill(mut k: Merger, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], side: MergeSide, x: With) -> bool fails { store.Stop, expr.Error } {
     while k.at == k.batch.rows {
         if k.ended { return false }
-        k.batch.clear()
+        k.batch.clear(s)
         k.at = 0
         k.ended = !k.input[0].step(s, mut w, v, steps, side.from, x, mut k.batch)?
     }
     true
 }
 
-priv fn Merger.read_row(mut k: Merger, side: MergeSide, x: With) fails { expr.Error } {
+priv fn Merger.read_row(mut k: Merger, s: store.Store, side: MergeSide, x: With) fails { expr.Error } {
     k.row.clear()
     let row = k.batch.row(k.at)
-    if side.values.is_empty() { for v in row { k.row.push(v.clone()) } }
+    if side.values.is_empty() { for v in row { k.purse.push(s, mut k.row, v)? } }
     for i in 0..side.values.len() {
-        let _ = k.values[i].run(side.values[i], x.env) { input, mut into => load_from(row, input, mut into) }?
+        k.purse.work(s, mut k.values[i], side.values[i], x, row, .None)?
         k.row.push(k.values[i].value(side.values[i]))
     }
 }
@@ -195,21 +229,23 @@ priv fn Merger.gather(mut k: Merger, s: store.Store, mut w: store.Worker, v: sto
             if k.at == k.batch.rows && !k.open_side(s, steps, m, x) { return k.sorter.finish(s, mut k.purse)? }
             let side = m.sides[k.side]
             if !k.fill(s, mut w, v, steps, side, x)? { continue }
-            k.read_row(side, x)?
+            if k.purse.is_tired() { fail .Again }
+            k.read_row(s, side, x)?
             k.at += 1
             k.key.clear()
-            for i in 0..k.row.len() { k.row[i].push_key(mut k.key, types.ASC, m.by[i]) }
+            for i in 0..k.row.len() { k.purse.push_key(s, mut k.key, k.row[i], types.ASC, m.by[i])? }
             if m.op is .Union { end_shared(mut k.key, k.key.len()) } else { k.row.push(.Bool(k.side == 0)) }
             k.is_due = true
         }
         k.sorter.add(s, mut k.purse, mut k.key, mut k.row)?
         k.is_due = false
+        k.end_row()
     }
 }
 
 /// Counts the sorter's row. If it isn't like the ones before it, those are done.
-priv fn Merger.take(mut k: Merger, m: Merge) fails { expr.Error } {
-    if !k.sorter.take(mut k.row) { fail damaged_file() }
+priv fn Merger.take(mut k: Merger, s: store.Store, m: Merge) fails { expr.Error } {
+    k.sorter.take(s, mut k.purse, mut k.row)?
     if m.op is .Union {
         k.shown = std.mem.take(mut k.row)
         k.more = 1
@@ -218,7 +254,9 @@ priv fn Merger.take(mut k: Merger, m: Merge) fails { expr.Error } {
     let is_left = (try k.row.pop()).ok() is .Some(.Bool(true))
     if !(k.now is .Some(key) && std.bytes.eq(key, k.sorter.key())) {
         k.count(m)
-        k.now = .Some(k.sorter.key().to_vec())
+        let key = k.sorter.key().to_vec()
+        if key.len() >= expr.BIG { k.purse.charge(s, key.len())? }
+        k.now = .Some(key)
         k.next = std.mem.take(mut k.row)
     }
     if is_left { k.counts.0 += 1 } else { k.counts.1 += 1 }

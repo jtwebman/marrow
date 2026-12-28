@@ -46,7 +46,7 @@ fn Query.empty() -> Query {
 }
 
 /// Checks a query. With `into` it's the source of an INSERT.
-fn plan_query(ast: sql.Ast, id: sql.Id<sql.Select>, set: Setting, into: Option<Into>) -> Query fails { expr.Error } {
+fn plan_query(ast: sql.Ast, id: sql.Id<sql.Select>, mut set: Setting, into: Option<Into>) -> Query fails { expr.Error } {
     let scope = expr.Scope {}
     if into is .Some(x) { scope.returning = x.sees.clone() }
     let b = set.binder(ast, scope)
@@ -57,14 +57,15 @@ fn plan_query(ast: sql.Ast, id: sql.Id<sql.Select>, set: Setting, into: Option<I
     let warnings = b.warnings.clone()
     let base = b.now.scope.tables.len()
     let t = (move b).finish()?
-    let q = compile_query(c, t, set)?
-    q.returned = compile_returning(t, base, returned)?
+    let q = compile_query(c, mut t, set)?
+    q.returned = compile_returning(mut t, base, returned)?
     q.warnings = warnings
+    set.spend(t.spent)
     q
 }
 
 /// Columns of a table as they are.
-fn plan_table(ast: sql.Ast, shape: Shape, columns: [u32], set: Setting) -> Query fails { expr.Error } {
+fn plan_table(ast: sql.Ast, shape: Shape, columns: [u32], mut set: Setting) -> Query fails { expr.Error } {
     let b = expr.Binder.new(ast, expr.Scope {}, set.params, set.env)
     let f = expr.Froms.new()
     let _ = b.add_target(mut f, shape.table.named(.None))
@@ -77,7 +78,8 @@ fn plan_table(ast: sql.Ast, shape: Shape, columns: [u32], set: Setting) -> Query
     let c = expr.Checked.new(targets)
     c.froms = .Some(f)
     let t = (move b).finish()?
-    compile_query(c, t, set.with_target(shape))?
+    set.target = .Some(shape.clone())
+    compile_query(c, mut t, set)?
 }
 
 fn outputs_of(t: expr.Targets) -> Vec<Output> {
@@ -94,7 +96,7 @@ priv fn fit_into(mut c: expr.Checked, mut b: expr.Binder, ast: sql.Ast, into: In
 }
 
 /// Makes a query that can run. In the order in which Postgres works out what's constant, since that can fail.
-fn compile_query(c: expr.Checked, t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
+fn compile_query(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
     let q = Query.empty()
     q.outputs = outputs_of(c.targets)
     q.params = t.params.clone()
@@ -110,7 +112,7 @@ fn compile_query(c: expr.Checked, t: expr.Tree, set: Setting) -> Query fails { e
         return q
     }
     if c.set is .Some(x) {
-        q.source = .Steps { steps: compile_set(x, t, set)? }
+        q.source = .Steps { steps: compile_set(x, mut t, set)? }
         for i in 0..c.targets.values.len() { q.values.push(expr.Program.column(expr.Place { table: 0, column: i.to_u32() }, c.targets.values[i])) }
         return q
     }
@@ -120,34 +122,31 @@ fn compile_query(c: expr.Checked, t: expr.Tree, set: Setting) -> Query fails { e
     let froms: expr.Froms = if c.froms is .Some(f) { f.clone() } else { expr.Froms.new() }
     let only: Option<Only> = if c.groups.is_none() { set.only_table(t, froms) } else { .None }
     let is_plain = only.is_some() || c.groups.is_none() && froms.tops.is_empty()
-    let planner: Option<Planner> = .None
-    if !is_plain {
-        let p = Planner.new(t, froms, set)?
-        p.take_filter(c.filter)?
-        planner = .Some(p)
-    } else if c.filter is .Some(f) { q.filter = .Some(t.compile(f, .Filter)?) }
+    if is_plain && c.filter is .Some(f) { q.filter = .Some(t.compile(f, .Filter)?) }
     if c.having is .Some(h) { q.having = .Some(t.compile(h, .Filter)?) }
     if c.offset is .Some(o) { q.offset = .Some(t.compile(o, .Value)?) }
     if c.limit is .Some(l) { q.limit = .Some(t.compile(l, .Value)?) }
     let total = c.is_total
     if total {
-        let users = q.values.clone()
-        for k in q.sort { if k.by is .Value { program } { users.push(program.clone()) } }
-        if q.having is .Some(h) { users.push(h.clone()) }
-        q.totals = .Some(t.totals(users)?)
+        let inputs: Vec<expr.Input> = []
+        for p in q.values { inputs.append_move(p.inputs().to_vec()) }
+        for k in q.sort { if k.by is .Value { program } { inputs.append_move(program.inputs().to_vec()) } }
+        if q.having is .Some(h) { inputs.append_move(h.inputs().to_vec()) }
+        q.totals = .Some(t.totals_for(inputs)?)
     }
-    if planner is .Some(p) {
+    if !is_plain {
         if c.groups is .Some(g) {
-            q.read_groups(t, g, move p, set)?
+            q.read_groups(mut t, g, move froms, c.filter, set)?
             return q
         }
-        let steps = (move p).finish(t, set, q.columns())?
+        let steps = steps_of(mut t, move froms, c.filter, set, q.columns())?
         q.read_steps(move steps)
         return q
     }
     let .Some(x) = only else { return q }
+    t.spend(x.shape.weight())?
     q.source = .Table { shape: x.shape.clone() }
-    if c.filter is .Some(f) && x.shape.key.len() > 0 { q.pins = x.shape.pins(t, f)? }
+    if c.filter is .Some(f) && x.shape.key.len() > 0 { q.pins = x.shape.pins(mut t, f)? }
     if !total && key_order(x, c, t) is .Some(order) {
         q.order = order
         q.sort = []
@@ -171,13 +170,17 @@ priv fn Setting.only_table(set: Setting, t: expr.Tree, f: expr.Froms) -> Option<
 /// Makes everything that reads a row find its columns elsewhere.
 priv fn Query.move_columns(mut q: Query, to: (expr.Place) -> expr.Place) {
     for i in 0..q.values.len() { q.values[i].move_columns { x => to(x) } }
-    for i in 0..q.sort.len() { if q.sort[i].by is .Value { program } { q.sort[i].by = .Value { program: moved(program) { x => to(x) } } } }
-    if q.filter is .Some(f) { q.filter = .Some(moved(f) { x => to(x) }) }
-    if q.having is .Some(h) { q.having = .Some(moved(h) { x => to(x) }) }
-    if q.totals is .Some(t) {
-        let u = t.clone()
-        u.move_columns { x => to(x) }
-        q.totals = .Some(u)
+    for i in 0..q.sort.len() {
+        q.sort[i].by = match std.mem.replace(mut q.sort[i].by, .Output { at: 0 }) {
+            .Value { program } => .Value { program: moved(move program) { x => to(x) } }
+            .Output { at } => .Output { at }
+        }
+    }
+    if std.mem.take(mut q.filter) is .Some(f) { q.filter = .Some(moved(move f) { x => to(x) }) }
+    if std.mem.take(mut q.having) is .Some(h) { q.having = .Some(moved(move h) { x => to(x) }) }
+    if std.mem.take(mut q.totals) is .Some(t) {
+        t.move_columns { x => to(x) }
+        q.totals = .Some(t)
     }
     for i in 0..q.pins.len() { q.pins[i].column = to(q.pins[i].column) }
 }
@@ -200,7 +203,7 @@ priv fn Query.read_steps(mut q: Query, move steps: Vec<Step>) {
 }
 
 /// Makes it read the rows of a step that puts them in groups.
-priv fn Query.read_groups(mut q: Query, t: expr.Tree, g: expr.Grouping, move p: Planner, set: Setting) fails { expr.Error } {
+priv fn Query.read_groups(mut q: Query, mut t: expr.Tree, g: expr.Grouping, move f: expr.Froms, filter: Option<expr.Bound>, set: Setting) fails { expr.Error } {
     let .Some(totals) = std.mem.take(mut q.totals) else { return }
     let by: Vec<GroupKey> = []
     for x in g.by { by.push(GroupKey { value: t.compile(x, .Value)?, text: t.text_order(x)? }) }
@@ -209,7 +212,7 @@ priv fn Query.read_groups(mut q: Query, t: expr.Tree, g: expr.Grouping, move p: 
     let wanted = summed.clone()
     for k in by { k.value.add_columns(mut wanted) }
     for x in g.carried { if !wanted.contains(x) { wanted.push(x) } }
-    let steps = (move p).finish(t, set, wanted)?
+    let steps = steps_of(mut t, move f, filter, set, wanted)?
     for i in 0..by.len() { by[i].value.move_columns { x => found_at(wanted, x) } }
     let carried: Vec<u32> = []
     for x in g.carried { carried.push(found_at(wanted, x).column) }

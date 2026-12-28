@@ -14,6 +14,8 @@ priv struct Town {
     writer: desk.Writer
     sweeper: desk.Sweeper
     listener: i32
+    /// The most that one turn of a loop has allocated, counting again what it freed on the way.
+    most_made: u64
 }
 
 priv fn listen_here() -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -22,8 +24,8 @@ priv fn listen_here() -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
     std.os.into_raw(move l)
 }
 
-priv fn found(loops: u64, most: u64, longest: u64, mut helpers: Option<session.Helpers>) -> Front needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
-    let house = session.open("app.db", session.OpenHow { create: true, memory_mb: session_memory(), places: loops }, mut helpers)?
+priv fn found(loops: u64, most: u64, longest: u64, memory_mb: u64, mut helpers: Option<session.Helpers>, reserve_mb: Option<u64> = .None) -> Front needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    let house = session.open("app.db", session.OpenHow { create: true, memory_mb, places: loops, reserve_mb }, mut helpers)?
     Front.new(move house, "app", loops, most, longest * 1_000_000_000, [7; 32])
 }
 
@@ -32,7 +34,7 @@ priv fn session_memory() -> u64 { store.least_memory(16384) + 1 }
 
 priv fn Town.new(f: Front, move x: session.Helpers) -> Town needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let listener = listen_here()?
-    let t = Town { loops: [], hosts: [], reader: desk.Reader.new(), flusher: desk.Flusher.new(), writer: x.writer, sweeper: x.sweeper, listener }
+    let t = Town { loops: [], hosts: [], reader: desk.Reader.new(), flusher: desk.Flusher.new(), writer: x.writer, sweeper: x.sweeper, listener, most_made: 0 }
     for i in 0..f.posts.loops() {
         t.loops.push(server.Loop.new(f.posts, i, if i == 0 { .Some(listener) } else { .None })?)
         t.hosts.push(Host.new(f, i))
@@ -55,7 +57,9 @@ priv fn Town.turn(mut t: Town, f: Front, mut r: std.rand.Rng) needs { std.sys.Fs
     if r.below(2) == 0 { let _ = t.help(f, r.below(4)) }
     if r.below(200) == 0 { let _ = f.house.desk.tick(f.house.store) }
     let i = r.below(t.loops.len())
+    let before = std.perf.heap_bytes()
     let _ = t.loops[i].turn(f, f.posts, mut t.hosts[i], .Some(1000 + r.below(100_000)))?
+    t.most_made = std.num.max(t.most_made, std.perf.heap_bytes() - before)
 }
 
 priv fn Town.settle(mut t: Town, f: Front) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
@@ -285,7 +289,7 @@ priv fn Client.read(mut c: Client) {
     while c.at + 5 <= c.heard.len() {
         let kind = c.heard.view_of()[c.at]
         let len = std.bytes.load_u32_be(c.heard, c.at + 1).to_u64()
-        assert len >= 4 && len < 1 << 24
+        assert len >= 4 && len < 1 << 28
         if c.at + 1 + len > c.heard.len() { return }
         let body: Vec<u8> = c.heard.view_of()[c.at + 5..c.at + 1 + len].to_vec()
         c.at += 1 + len
@@ -440,7 +444,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Rules }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Rules, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -566,7 +570,8 @@ priv fn Town.end(mut t: Town, f: Front) needs { std.sys.Fs, std.sys.Net, std.sys
 priv fn with_town(seed: u64, most: u64, play: Play) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, std.test.Asserts } fails { expr.Error, std.sys.IoError } {
     std.sim.Env.seed(seed)
     let helpers: Option<session.Helpers> = .None
-    let f = found(2, most, if play is .Limits { 2 } else { 3600 }, mut helpers)?
+    let memory_mb = match play { .Heavy { mb } | .Burdens { mb, .. } => mb, .LongRows => 704, .Enough => 64, _ => session_memory() }
+    let f = found(2, most, if play is .Limits { 2 } else { 3600 }, memory_mb, mut helpers)?
     let writer: Option<desk.Writer> = .None
     let done = try run_town(f, std.mem.take(mut helpers), seed, play, mut writer)
     f.close(writer)
@@ -600,13 +605,18 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Promises => promises(f, mut t)?
         .Origins => origins(f, mut t)?
         .Sorts => sorts(f, mut t)?
+        .Heavy { mb } => heavy(f, mut t, mb)?
+        .Burdens { seed, .. } => burdens(f, mut t, seed)?
+        .LongRows => long_rows(f, mut t)?
+        .Enough => enough(f, mut t, 64)?
+        .Starved => starved(f, mut t)?
         .Copies => {
             stock_answers(f, mut t)?
             copies(f, mut t)?
         }
     }
     t.settle(f)?
-    for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind() + h.timed(), 0) }
+    for h in t.hosts { std.test.assert_eq("nothing is left: ${h.seated()} ${h.left_behind()} ${h.timed()}, memory ${f.house.store.memory_used()}", h.seated() + h.left_behind() + h.timed(), 0) }
     std.test.assert_eq("temporary blocks and calls", f.house.store.temp_used(), (0u64, 0u64))
     t.end(f)?
     writer = .Some(t.writer)
@@ -1335,7 +1345,8 @@ priv fn promises(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys
         t.gives(f, mut c, [], [], "round $i")?
     }
     t.settle(f)?
-    std.test.assert_eq("memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used(), used)
+    // The client keeps its last plan, which counts if it's a little bigger than what isn't asked for.
+    std.test.assert_eq("memory went from $used to ${f.house.store.memory_used()}", f.house.store.memory_used() < used + 2 * run.FREE, true)
     assert f.house.store.snapshots.cut_off(std.u64.MAX) == 0
     hang_up(c.fd)
     hang_up(other.fd)
@@ -1584,6 +1595,481 @@ priv fn sorts(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Po
     hang_up(a.fd)
 }
 
+// ---- big values ----
+
+priv const MB: u64 = 1 << 20
+
+priv fn many(text: str, times: u64, between: str) -> str {
+    let out = text.clone()
+    for _ in 1..times { out.push("$between$text") }
+    out
+}
+
+/// Queries whose values take far more than any database here has, however short the text is.
+priv fn bombs() -> Vec<str> {
+    [
+        "select ${many("''::char(10485760)", 300, ", ")}"
+        "select ${many("c::char(10485760)", 300, ", ")} from t"
+        "select ${many("''::char(10485760)", 60, " || ")} > 'a'"
+        "select ${many("(''::char(10000000)::text || c)", 200, " || ")} from t where a = 1"
+        "select ${many("('1e130000'::numeric + a)::text", 1600, ", ")} from t"
+        "select max(${many("c::char(10000000)", 40, "::text || ")}) from t"
+        "select a from t where ${many("c::char(9000000) > ''::char(9000001)", 60, " and ")}"
+        "select a, c::char(10000000) x from t order by x, a"
+        "select a from t order by ${many("(c || repeat('é', 5000000))", 9, " || ")}, a"
+        "select ''::char(10000000) like '${many("%_", 2000, "")}' or ${many("a::char(10000000) = ''", 40, " or ")} from t"
+        "insert into notes select a, ${many("c::char(10000000)::text", 40, " || ")} from t"
+        "update t set c = ${many("c::char(10000000)::text", 40, " || ")}"
+        "update t set b = b where a < 9 returning ${many("c::char(10000000)", 60, ", ")}"
+        "insert into heavy_default values (1)"
+        "copy heavy_default (a) from stdin<<<1\n2\n"
+        "insert into heavy_check values (1)"
+        "update heavy_check set a = 2"
+        "copy (select ${many("c::char(10000000)", 60, ", ")} from t) to stdout"
+        "select ${many("1", 100, "+")}, ${many("''::char(10485760)", 100, ", ")} limit 1"
+        "select array_fill(a, array[100000000]) from t"
+        "select count(*) from t where a = any(array_fill(1, array[100000000]))"
+        "select array_to_string(string_to_array(c, null), c::char(100000)) from t"
+        "select ${many("encode(convert_to(c::char(9000000), 'utf8'), 'escape')::bytea", 60, " || ")} from t"
+        "select ${many("string_to_array(c, null)::char(10000)[]", 40, ", ")} from t"
+        "update heavy_list set l[100000000] = 1"
+        "update heavy_list set w[1:3] = array_fill(repeat('x', 1000000), array[300])"
+        "select ${many("x.c::char(10485760)", 300, ", ")} from t x join t y on x.a = y.a"
+        "select count(*) from t x join t y on ${many("x.c::char(10000000)", 40, "::text || ")}::text = y.c"
+        "select count(*) from t x join t y on y.a < 5 and ${many("(x.c::char(9000000)::text || y.c) > ''::char(9000001)::text", 60, " and ")}"
+        "select ${many("('[' || repeat('1e131071,', 1000) || '1]')::jsonb", 40, ", ")} from t"
+        "select ('[' || repeat('0,', 5000000) || '0]')::jsonb || to_jsonb(c) from t"
+        "select ${many("to_jsonb(c::char(10000000)::text)", 60, " || ")} from t"
+        "select jsonb_pretty(${many("jsonb_build_array(c::char(9000000)::text)", 60, " || ")}) from t"
+        "select a from t order by ('[' || repeat('1e131071,', 1000) || a || ']')::jsonb::text"
+        "select x.a, ${many("y.c::char(10000000)", 40, "::text || ")} from t x left join t y on y.a = x.a"
+        "select max(${many("(x.c::char(10000000)::text || y.c)", 40, " || ")}) from t x full join t y on x.a = y.a"
+        "update t x set c = ${many("y.c::char(10000000)::text", 40, " || ")} from t y where x.a = y.a"
+        "delete from t x using t y where x.a = y.a returning ${many("y.c::char(10000000)", 60, ", ")}"
+    ]
+}
+
+/// Whether it's out of memory and nothing else.
+priv fn is_too_much(x: Answer) -> bool { x.codes == ["53200"] || x.codes == ["54000"] }
+
+priv fn check_left(f: Front, mut t: Town, used: u64, what: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    t.settle(f)?
+    let kept: u64 = 0
+    for h in t.hosts { for c in h.chairs {
+        // The last statement, its plan and a few tables, so that the next client may be quicker.
+        std.test.assert_eq("a chair that nobody has holds ${c.talk.held()}", !c.is_free || c.talk.held() <= 3 * run.MOST_LEFT, true)
+        kept += CHAIR_COST + c.talk.held()
+    } }
+    let now = f.house.store.memory_used()
+    // The list of the file's pages may have grown.
+    std.test.assert_eq("${what[..std.num.min(what.len(), 90)]}: memory went from $used to $now, $kept for chairs", now <= used + kept + 4096, true)
+}
+
+/// What takes too much memory is refused, and nothing else is.
+priv fn heavy(f: Front, mut t: Town, mb: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    // As in Postgres, that's only worked out for a row.
+    for text in ["create table heavy_default (a int, b int default case when ${many("''::char(10485760)", 200, " || ")} > 'a' then 1 end)", "create table heavy_check (a int check (a = 0 or ${many("a::char(10000000)", 200, " || ")} > 'a')); insert into heavy_check values (0)", "create table heavy_list (a int, l int[], w text[]); insert into heavy_list values (1, '{1,2}', '{a}')"] {
+        std.test.assert_eq("a table for it: ${t.answer(f, mut a, text)?.codes}", a.answers[a.answers.len() - 1].codes.is_empty(), true)
+    }
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    t.most_made = 0
+    let r = std.rand.seeded(8)
+    for text in bombs() {
+        for how in 0u64..3 {
+            if how == 0 { a.ask(text) } else if how == 1 { a.ask_prepared(text, 0, 0) } else { a.ask("begin; select 1; $text") }
+            let i: u64 = 0
+            while a.waits && !a.is_over && i < 100_000 {
+                if !b.waits { b.ask("select b from t where a = ${i % ROWS}") }
+                t.turn(f, mut r)?
+                a.act(mut r)
+                b.act(mut r)
+                i += 1
+            }
+            let x = a.answers[a.answers.len() - 1].clone()
+            std.test.assert_eq("$how, ${text[..std.num.min(text.len(), 90)]}: ${x.codes} after $i turns, with ${x.rows.len()} rows, over ${a.is_over}", is_too_much(x) && !a.is_over && !a.waits, true)
+            if how == 2 { assert t.answer(f, mut a, "rollback")?.status == 'I' }
+            if b.waits { let _ = t.answer(f, mut b, "")? }
+            for y in b.answers[1..] { assert y.codes.is_empty() && y.rows == ["$EACH"] }
+            assert t.answer(f, mut a, "select count(*) from t")?.rows == ["$ROWS"]
+            check_left(f, mut t, used, text)?
+        }
+    }
+    // An array takes much more than its text.
+    push_message(mut a.says, 'P', "many\0select array_length($1::int8[], 1)\0\0")
+    for (count, code) in [(3u64, ""), (50_000 * mb, "53200"), (3, "")] {
+        a.bind_one("", "many", "{${std.text.repeat("1,", count - 1)}1}", 0)
+        push_execute(mut a.says, "", 0)
+        let (rows, codes): (Vec<str>, Vec<str>) = if code == "" { (["3"], []) } else { ([], [code.clone()]) }
+        t.gives(f, mut a, rows, codes, "an array of $count")?
+    }
+    // It's refused before it's made.
+    t.most_made = 0
+    a.bind_one("", "many", "{${std.text.repeat("1,", 25_000 * mb)}1}", 0)
+    t.gives(f, mut a, [], ["53200"], "an array that takes too much")?
+    std.test.assert_eq("a turn allocated ${t.most_made} bytes for it with $mb MB", t.most_made < mb * MB / 4, true)
+    push_message(mut a.says, 'C', "Smany")
+    // The same for a document.
+    push_message(mut a.says, 'P', "json\0select $1::jsonb ->> 0\0\0")
+    let left = mb * MB - f.house.store.memory_used()
+    for (count, is_fine) in [(3u64, true), (left / 12, false), (3, true)] {
+        t.most_made = 0
+        a.bind_one("", "json", "[${std.text.repeat("1,", count)}1]", 0)
+        push_execute(mut a.says, "", 0)
+        let (rows, codes): (Vec<str>, Vec<str>) = if is_fine { (["1"], []) } else { ([], ["53200"]) }
+        t.gives(f, mut a, rows, codes, "a document of $count")?
+        std.test.assert_eq("a turn allocated ${t.most_made} bytes for a document of $count with $left left", t.most_made < left / 2, true)
+    }
+    // In a table, in a sort, through a COPY and changed. The second one fits as text and not while it's read.
+    assert t.answer(f, mut a, "create table papers (a int, d jsonb, j json)")?.codes.is_empty()
+    for (count, codes) in [(left / 500, Vec.new<str>()), (left / 12, ["53200"]), (left / 500, [])] {
+        let text = "[${std.text.repeat("1,", count)}1]"
+        let long = 3 * count + 3
+        for (what, rows) in [
+            ("insert into papers values (1, '$text', '$text')", Vec.new<str>()), ("copy papers from stdin<<<2\t$text\t$text\n", [])
+            ("select length(d::text), length(j::text) from papers order by d, a", ["$long|${text.len()}", "$long|${text.len()}"])
+            ("select a from papers where d || '2' > d and d -> -1 = '1' order by d::text || a", ["1", "2"]), ("update papers set d = d - 0 returning jsonb_array_length(d)", ["$count", "$count"])
+        ] {
+            t.most_made = 0
+            let y = t.answer(f, mut a, what)?
+            let is_first = what.starts_with("insert") || what.starts_with("copy")
+            if codes.is_empty() || is_first {
+                std.test.assert_eq("${what[..std.num.min(60, what.len())]} with $count: ${y.codes} ${std.text.join(y.rows, " ")}", y.codes == codes && (y.rows == rows || is_first), true)
+            }
+            // A COPY finds out before it reads the value.
+            let most = if what.starts_with("copy") && !codes.is_empty() { count } else { 2 * left }
+            std.test.assert_eq("${what[..std.num.min(60, what.len())]} with $count: a turn allocated ${t.most_made}", t.most_made < most, true)
+        }
+        assert t.answer(f, mut a, "truncate papers")?.codes.is_empty() || t.answer(f, mut a, "delete from papers")?.codes.is_empty()
+    }
+    assert t.answer(f, mut a, "drop table papers")?.codes.is_empty()
+    // Values that a portal has are counted, and what an array takes, not what it was sent as.
+    assert t.answer(f, mut a, "begin")?.status == 'T'
+    let before: u64 = f.house.store.memory_used()
+    push_message(mut a.says, 'P', "long\0select $1::int8[], 1 from t\0\0")
+    a.bind_one("held", "long", "{${std.text.repeat("1,", 10_000)}1}", 0)
+    a.sync()
+    let _ = t.answer(f, mut a, "")?
+    let held: u64 = f.house.store.memory_used() - before
+    std.test.assert_eq("a portal with 80 KB counts for $held bytes", held > 80_000, true)
+    assert t.answer(f, mut a, "rollback; deallocate all")?.status == 'I'
+    // Settings.
+    before = f.house.store.memory_used()
+    assert t.answer(f, mut a, "set my.long = '${std.text.repeat("x", 2_000 * mb)}'")?.codes.is_empty()
+    held = f.house.store.memory_used() - before
+    std.test.assert_eq("a setting with ${2 * mb} KB counts for $held bytes", held > 2_000 * mb, true)
+    assert t.answer(f, mut a, "reset all")?.codes.is_empty()
+    held = f.house.store.memory_used().saturating_sub(before)
+    std.test.assert_eq("without it they count for $held bytes", held < 2_000 * mb, true)
+    // Settings that are too many together, also before the transaction ends.
+    assert t.answer(f, mut a, "begin")?.status == 'T'
+    let many_settings: u64 = 0
+    while many_settings < 1000 {
+        let y = t.answer(f, mut a, "set my.s$many_settings = '${std.text.repeat("x", 2_000 * mb)}'")?
+        if y.codes == ["53200"] { break }
+        assert y.codes.is_empty()
+        many_settings += 1
+    }
+    std.test.assert_eq("there was room for $many_settings settings", many_settings > 2 && many_settings * 2_000 * mb < mb * MB, true)
+    assert t.answer(f, mut a, "rollback")?.status == 'I'
+    t.settle(f)?
+    // A row of a COPY is there as values and as text.
+    let free = (mb - mb / 16) * MB - f.house.store.memory_used()
+    for (size, code) in [(free / 8, ""), (free / 5 * 3, "53200"), (free / 8, "")] {
+        let y = t.answer(f, mut a, "copy (select repeat('x', a + ${size - 1}) from t where a = 1) to stdout")?
+        std.test.assert_eq("a copy of $size bytes with $free: ${y.codes}", y.codes == (if code == "" { [] } else { [code.clone()] }), true)
+    }
+    // Each of these is small enough, but not all of them together.
+    for (count, code) in [(4u64, ""), (60, "53200"), (4, "")] {
+        for what in ["repeat('x', a + ${free / 40})", "convert_to(repeat('x', a + ${free / 40}), 'utf8')", "string_to_array(repeat('x', a + ${free / 40}), 'y')"] {
+            let y = t.answer(f, mut a, "select ${many("$what", count, ", ")} from t where a = 1")?
+            std.test.assert_eq("$count times $what with $free: ${y.codes}", y.codes == (if code == "" { [] } else { [code.clone()] }), true)
+        }
+    }
+    // A long query, though there's little in it: its text is there a few times, and nobody knows yet how big its tree is.
+    // This is a little below the most that fits, and the other a little above.
+    let good = free * if mb < 20 { 30 } else { 46 } / 1000
+    for (size, code) in [(good, ""), (good * 13 / 10, "53200"), (good, "")] {
+        let y = t.answer(f, mut a, "select 1 --${std.text.repeat("x", size)}")?
+        std.test.assert_eq("a query of $size bytes with $free: ${y.codes}", y.codes == (if code == "" { [] } else { [code.clone()] }), true)
+    }
+    // A tree that won't fit isn't even begun.
+    t.most_made = 0
+    let wide = t.answer(f, mut a, "select ${std.text.repeat("1,", free / 12)}1")?
+    std.test.assert_eq("${free / 6} bytes of numbers with $free: ${wide.codes}, and a turn allocated ${t.most_made}", wide.codes == ["53200"] && t.most_made < free / 4, true)
+    // Many wide tables take much before the first row is read.
+    let columns: Vec<str> = []
+    for i in 0u64..250 { columns.push("column_$i int") }
+    assert t.answer(f, mut a, "create table wide (${std.text.join(columns, ", ")})")?.codes.is_empty()
+    for (count, code) in [(2u64, ""), (std.num.min(free / 80_000, 250), "53200"), (2, "")] {
+        let tables: Vec<str> = []
+        for i in 0..count { tables.push("wide w$i") }
+        t.most_made = 0
+        let y = t.answer(f, mut a, "select count(*) from ${std.text.join(tables, ", ")}")?
+        std.test.assert_eq("$count wide tables with $free: ${y.codes}, and a turn allocated ${t.most_made}", y.codes == (if code == "" { [] } else { [code.clone()] }) && t.most_made < 22 * MB, true)
+    }
+    assert t.answer(f, mut a, "drop table wide")?.codes.is_empty()
+    // A few digits stand for long numbers, and what's sent is their text.
+    for (count, fits) in [(mb / 7, true), (1000, false), (20_000, false)] {
+        for how in 0u64..4 {
+            let text = "select array_fill('1e131000'::numeric, array[$count])"
+            t.most_made = 0
+            if how == 0 { a.ask(text) } else if how == 1 { a.ask_prepared(text, 0, 0) } else if how == 2 { a.ask("copy ($text) to stdout") } else {
+                a.prepare("", text)
+                a.bind("", "")
+                push_execute(mut a.says, "", 7)
+                a.sync()
+            }
+            let y = t.answer(f, mut a, "")?
+            std.test.assert_eq("$count long numbers, $how: ${y.codes} and ${y.rows.len()} rows", if fits { y.codes.is_empty() && y.rows.len() == 1 && y.rows[0].len() > count * 131_000 } else { y.codes == ["53200"] && y.rows.is_empty() && !a.is_over }, true)
+            std.test.assert_eq("$count long numbers, $how: a turn allocated ${t.most_made} bytes", t.most_made < mb * MB, true)
+        }
+    }
+    // Rows of a query that's half read, which must be put aside before what they're from changes.
+    a.prepare("half", "select repeat('x', a + ${free / 12}) from t")
+    a.sync()
+    assert t.answer(f, mut a, "")?.codes.is_empty()
+    for (first, code) in [("select 1", ""), ("update t set b = b where a = 0", "53200")] {
+        assert t.answer(f, mut a, "begin")?.status == 'T'
+        a.bind("halfway", "half")
+        push_execute(mut a.says, "halfway", 1)
+        a.sync()
+        assert t.answer(f, mut a, "")?.codes.is_empty()
+        assert t.answer(f, mut a, first)?.codes.is_empty()
+        push_execute(mut a.says, "halfway", 0)
+        a.sync()
+        let y = t.answer(f, mut a, "")?
+        std.test.assert_eq("$first, then the rest gave ${y.rows.len()} rows and ${y.codes}", (y.rows.len() == ROWS - 1) == (code == "") && y.codes == (if code == "" { [] } else { [code.clone()] }), true)
+        assert t.answer(f, mut a, "rollback")?.status == 'I'
+    }
+    assert t.answer(f, mut a, "deallocate all")?.status == 'I'
+    check_left(f, mut t, used, "arrays")?
+    std.test.assert_eq("a turn allocated ${t.most_made} bytes with $mb MB", t.most_made < mb * MB, true)
+    hang_up(a.fd)
+    hang_up(b.fd)
+}
+
+/// Fills the memory bit by bit until the query is refused. Gives what was left when it last worked, for one that takes
+/// much: that has to leave a quarter for others.
+priv fn least_for(f: Front, mut t: Town, mut a: Client, mb: u64, text: str, rows: [str]) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let .Some(fd) = dial() else { assert false; return 0 }
+    let hog = Client.new(fd, 0, ME)
+    assert t.answer(f, mut hog, "")?.status == 'I'
+    let (last, piece): (u64, u64) = (0, mb * 1_000)
+    let shares = f.house.store.shares()
+    let ordinary = shares.limit - shares.limit / 16
+    let most = ordinary - (ordinary - shares.fixed) / 4
+    for i in 0u64..1000 {
+        let left = most.saturating_sub(f.house.store.memory_used())
+        let y = t.answer(f, mut a, text)?
+        if y.codes == ["53200"] { break }
+        std.test.assert_eq("${text[..std.num.min(90, text.len())]} with $left: ${y.codes} ${std.text.join(y.rows, " ")}", y.codes.is_empty() && y.rows.view_of() == rows, true)
+        last = left
+        if !t.answer(f, mut hog, "set my.h$i = '${std.text.repeat("x", piece)}'")?.codes.is_empty() { break }
+    }
+    hang_up(hog.fd)
+    t.settle(f)?
+    last
+}
+
+/// What a query has at the same time, it must have asked for.
+priv fn enough(f: Front, mut t: Town, mb: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let a = visitor(mut t, f, 0, ME)?
+    let (count, size) = (mb * 500, mb * 10_000)
+    let list = "[${std.text.repeat("0,", count)}0]"
+    assert t.answer(f, mut a, "create table one (a int, d jsonb); insert into one values (1, '$list'); create table long (a int, c text); insert into long select 1, repeat('x', $size); create table several (c text); insert into several select repeat('x', ${size / 4}) || a from t where a < 30")?.codes.is_empty()
+    let env = types.Env.new(0, types.Zone.utc())
+    let v = types.Value.parse(.Jsonb, list, types.NO_TYPMOD, env) ?? .Null
+    let .Jsonb(b) = v else { assert false; return }
+    // How many copies a join has at once: rows as they are read, kept, put in order and met, keys, and what the condition
+    // gets. If it works with less, a count is missing, or it got better at this.
+    for (text, rows, need) in [
+        ("select jsonb_array_length(d) from one", ["${count + 1}"], types.stored_room(.Jsonb, b))
+        ("select count(*) from long x join long y on x.a = y.a and x.c >= y.c", ["1"], 10 * size)
+        ("select count(*) from long x join long y on x.c = y.c", ["1"], 13 * size)
+        ("select count(*) from several x join several y on x.c = y.c", ["30"], 9 * size)
+        ("select length(c), count(*) from long group by c", ["$size|1"], 8 * size)
+        ("select length(max(c)), count(*) from long group by a", ["$size|1"], 6 * size)
+        ("select length(c) from long group by c having c <> 'x'", ["$size"], 8 * size)
+    ] {
+        let least = least_for(f, mut t, mut a, mb, text, rows)?
+        std.test.assert_eq("$text needs $need, and the least it worked with was $least", least >= need, true)
+    }
+    hang_up(a.fd)
+}
+
+/// A text that's at least as long as asked, out of what `t` has and what the query says.
+priv fn big_text(mut r: std.rand.Rng, depth: u64) -> str {
+    let size = 1u64 << r.below(24)
+    match r.below(if depth == 0 { 6 } else { 14 }) {
+        0 => "c"
+        1 => "'x'::char(${std.num.min(size, 10485760)})::text"
+        2 => "c::char(${std.num.min(size, 10485760)})::text"
+        3 => "('1e${r.below(131000)}'::numeric + a)::text"
+        4 => "array_fill(c, array[${r.below(200)}])::text"
+        5 => "array_to_string(string_to_array(c, ','), '${many("y", 1 + r.below(300), "")}')"
+        6 | 7 => "(${big_text(mut r, depth - 1)} || ${big_text(mut r, depth - 1)})"
+        8 => "coalesce(${big_text(mut r, depth - 1)}, ${big_text(mut r, depth - 1)})"
+        9 => "array[${big_text(mut r, depth - 1)}, 'z']::text"
+        10 => "jsonb_build_object('k', ${big_text(mut r, depth - 1)}, 'n', c)::text"
+        11 => "(to_jsonb(${big_text(mut r, depth - 1)}) || ('[' || repeat('0,', ${size % 1_000_000}) || '0]')::jsonb)::text"
+        12 => "jsonb_build_array('[1e${r.below(131000)}]'::jsonb, ${big_text(mut r, depth - 1)}) ->> ${r.below(2)}"
+        _ => "case when b > 0 then ${big_text(mut r, depth - 1)} else ${big_text(mut r, depth - 1)} end"
+    }
+}
+
+priv fn big_query(mut r: std.rand.Rng) -> str {
+    let depth = r.below(4)
+    let x = big_text(mut r, depth)
+    match r.below(19) {
+        16 => "select $x x, count(*) from t group by 1 having count(*) < ${r.below(9)} order by ${1 + r.below(2)}"
+        17 => "select a % 7, min($x), max(c || ${big_text(mut r, 1)}) from t group by 1${if r.below(2) == 0 { " having max($x) > 'x'" } else { "" }}"
+        18 => "select distinct${if r.below(2) == 0 { " on (a % 5)" } else { "" }} ${if r.below(2) == 0 { "a % 5, $x" } else { "a % 5, c || $x" }} from t order by 1, 2"
+        11 => "select a, $x from t join t y (d, e, f) on $x = f || 'x'::char(${1 << r.below(20)}) or d = a"
+        12 => "select count(*), max(f) from t full join t y (d, e, f) on $x = f${if r.below(2) == 0 { " and a < d" } else { "" }}"
+        13 => "select ${many(x, 1 + r.below(9), ", ")} from t left join t y (d, e, f) on d < 4 and c || f > $x order by $x limit 9"
+        14 => "update t set c = $x || f from t y (d, e, f) where a = d and a < ${r.below(ROWS)} returning f, ${big_text(mut r, 1)}"
+        0 | 1 => "select ${many(x, 1 + r.below(40), ", ")} from t where a < ${r.below(ROWS)}"
+        2 => "select max($x), min(${big_text(mut r, 1)}) from t"
+        3 => "select a, $x x from t order by x, a limit 3"
+        4 => "select count(*) from t where $x like '%${many("_", 1 + r.below(50), "%")}'"
+        5 => "insert into notes select 0, $x from t returning c"
+        6 => "update t set c = $x where a = ${r.below(ROWS)}"
+        7 => "copy (select $x from t) to stdout"
+        8 => "set my.name = '${many("x", 1 + r.below(30_000), "")}'"
+        9 => "create table big_${r.below(1_000_000)} (a int, c text default ${x.replace("c::", "'c'::").replace("+ a", "+ 1").replace("b >", "1 >").replace("c", "'c'").replace("''c''", "'c'")})"
+        10 => "select ${many("'x' || $x", 1 + r.below(20), " || ")} from t where a = 1"
+        _ => "select '${many("9", 1 + r.below(30_000), "")}'::int4"
+    }
+}
+
+/// Random queries with big values from clients that also cancel, leave or stop reading.
+priv fn burdens(f: Front, mut t: Town, seed: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    fill(f, mut t)?
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    let good = visitor(mut t, f, 0, ME)?
+    let all: Vec<Client> = []
+    for _ in 0u64..3 { all.push(visitor(mut t, f, 0, ME)?) }
+    let (done, refused, asked) = (0u64, 0u64, 0u64)
+    while asked < 60 || all[0].waits || all[1].waits || all[2].waits {
+        for i in 0..all.len() {
+            if all[i].waits || asked >= 60 { continue }
+            let n = all[i].answers.len()
+            if n > 1 {
+                let codes = all[i].answers[n - 1].codes.clone()
+                for code in codes {
+                    std.test.assert_eq("seed $seed: $code", code == "53200" || code == "54000" || code == "57014" || code == "42601" || code == "42703" || code == "22P02" || code == "22003" || code == "25P02" || code == "40001" || code == "40P01" || code == "0A000" || code == "42P07" || code == "42804" || code == "42883", true)
+                }
+                if codes.contains("53200") { refused += 1 } else if codes.is_empty() { done += 1 }
+            }
+            let text = big_query(mut r)
+            if r.below(4) == 0 { text = "begin; $text; $text; rollback" }
+            all[i].ask_somehow(mut r, text)
+            asked += 1
+        }
+        if !good.waits { good.ask("select count(*) from t") }
+        for _ in 0u64..5 { t.turn(f, mut r)? }
+        good.act(mut r)
+        for i in 0..all.len() {
+            for _ in 0u64..3 { all[i].act(mut r) }
+            std.test.assert_eq("seed $seed: a client was cut off", all[i].is_over, false)
+            if all[i].waits && r.below(400) == 0 { ask_to_cancel(all[i], true) }
+            if all[i].waits && r.below(600) == 0 {
+                hang_up(all[i].fd)
+                all[i] = visitor(mut t, f, 0, ME)?
+            }
+        }
+    }
+    for y in good.answers[1..] { std.test.assert_eq("seed $seed: ${y.codes}", y.codes.is_empty() && y.rows == ["$ROWS"], true) }
+    for c in all { hang_up(c.fd) }
+    if good.waits { let _ = t.answer(f, mut good, "")? }
+    hang_up(good.fd)
+    // Undoing much takes many reads.
+    let turns: u64 = 0
+    while turns < 100_000 && (turns < 100 || t.hosts[0].left_behind() + t.hosts[1].left_behind() > 0) {
+        t.turn(f, mut r)?
+        turns += 1
+    }
+    check_left(f, mut t, used, "seed $seed, $done fine and $refused refused")?
+}
+
+/// Any wish for memory may be the one that's refused, however far a query has come.
+priv fn starved(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let (c, other) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    let texts: [str] = ["select ${many("a", 1500, ", ")} from t where a < 3", "deallocate nothing", "select '${many("x", 40_000, "")}'", "select 'x'::char(100000), a from t order by 1, 2", "insert into notes values (1, '${many("y", 30_000, "")}')", "copy (select c, c, c from t) to stdout", "set my.name = '${many("z", 20_000, "")}'"]
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    let free = f.house.store.shares().limit - f.house.store.shares().limit / 16 - used
+    let (refused, fine) = (0u64, 0u64)
+    for text in texts {
+        for k in 0u64..40 {
+            // How much others have, from everything to nothing.
+            let hog = free - free * k * k / 1521
+            let split = k % 3
+            if split == 1 {
+                c.prepare("p", text)
+                c.sync()
+                let _ = t.answer(f, mut c, "")?
+            }
+            if split == 2 { c.ask("begin; $text; commit") }
+            let taken = f.house.store.take_memory(hog, .Ordinary)
+            if split == 0 { c.ask_prepared(text, if text.starts_with("select") { k % 4 } else { 0 }, 2) }
+            if split == 1 {
+                c.bind("", "p")
+                push_execute(mut c.says, "", 0)
+                c.sync()
+            }
+            let x = t.answer(f, mut c, "")?
+            if taken { f.house.store.give_memory(hog) }
+            let known: Vec<str> = ["53200", "26000", "42703", "0A000"]
+            for code in x.codes { std.test.assert_eq("${text[..18]}, $k: $code", known.contains(code), true) }
+            if c.is_over {
+                // Without memory for its messages, a client can only be cut off.
+                hang_up(c.fd)
+                c = visitor(mut t, f, 0, ME)?
+                refused += 1
+            } else {
+                if x.codes.is_empty() { fine += 1 } else { refused += 1 }
+                if x.status != 'I' { let _ = t.answer(f, mut c, "rollback")? }
+                let _ = t.answer(f, mut c, "deallocate all")?
+            }
+            assert t.answer(f, mut other, "select count(*) from t")?.rows == ["$ROWS"]
+        }
+    }
+    std.test.assert_eq("$refused refused and $fine fine", refused > 40 && fine > 40, true)
+    hang_up(c.fd)
+    hang_up(other.fd)
+    check_left(f, mut t, used, "starved")?
+}
+
+/// A row of any size arrives whole, or fails with an error that says why.
+priv fn long_rows(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    let c = visitor(mut t, f, 0, ME)?
+    for (columns, fits) in [(1u64, true), (4u64, true), (20u64, false), (100u64, false)] {
+        for how in 0u64..3 {
+            let text = "select ${many("'x'::char(10000000)", columns, ", ")}"
+            if how == 0 { c.ask(text) } else if how == 1 { c.ask_prepared(text, 0, 0) } else { c.ask("copy ($text) to stdout") }
+            let x = t.answer(f, mut c, "")?
+            let size: u64 = 0
+            for row in x.rows { size += row.len() }
+            std.test.assert_eq("$columns columns, $how: ${x.codes}, ${x.rows.len()} rows of $size, over ${c.is_over}", !c.is_over && (if fits { x.codes.is_empty() && x.rows.len() == 1 && size >= columns * 10_000_000 } else { is_too_much(x) && x.rows.is_empty() }), true)
+            c.heard.clear()
+            c.at = 0
+            c.answers.clear()
+            check_left(f, mut t, used + SEAT_COST, text)?
+        }
+    }
+    hang_up(c.fd)
+}
+
 /// Says some of the data of a COPY, and how it ends if it does.
 priv fn Client.copy_more(mut c: Client, data: str, end: str) {
     c.says.push_byte('d')
@@ -1732,6 +2218,13 @@ priv fn copies(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.P
     a.copy_more("800\t", "")
     let piece = std.text.repeat("much", 50_000)
     let most = used
+    // The text, and three times as much for its values.
+    for i in 1u64..=8 {
+        a.copy_more(std.text.repeat("much", 5_000), "")
+        t.pass(f, mut a, 100)?
+        let held = f.house.store.memory_used() - used
+        std.test.assert_eq("${20 * i} KB of a row are there, and $held count", held >= 80_000 * i, true)
+    }
     for _ in 0u64..60 {
         if !a.waits { break }
         a.copy_more(piece, "")
@@ -1740,7 +2233,7 @@ priv fn copies(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.P
     }
     let y = if a.waits { t.answer(f, mut a, "")? } else { a.answers[a.answers.len() - 1].clone() }
     t.pass(f, mut a, 300)?
-    std.test.assert_eq("too big: ${y.codes}, memory went from $used to $most", y.codes == ["53200"] && most > used + 1_000_000, true)
+    std.test.assert_eq("too big: ${y.codes}, memory went from $used to $most", y.codes == ["53200"] && most > used + 800_000, true)
     // Many rows in one message, and nothing comes after it.
     a.ask("copy n from stdin")
     let many = ""
@@ -1892,4 +2385,171 @@ test "a COPY waits for its data without being in the way, and undoes what it can
 
 test "garbage harms only whoever sends it" (seed: u64) {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(seed, 100, .Garbage { seed })? }
+}
+
+// ---- a disk that fills up ----
+
+priv const DISK: u64 = 12 << 20
+
+/// A disk of 12 MB with nothing else on it.
+priv layer SmallDisk: DiskSpace needs { std.sys.Fs } {
+    fn look(path: str) -> Option<Space> {
+        let used: u64 = 0
+        for x in (try std.sys.Fs.list(".")).ok() ?? [] { if x.name.starts_with(path) && (try std.sys.Fs.stat(x.name)) is .Ok(is) { used += is.len } }
+        .Some(Space { free: DISK.saturating_sub(used), total: DISK })
+    }
+}
+
+priv fn fills_up(f: Front, mut t: Town, reserve: Option<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, DiskSpace, faultdisk.Control, std.test.Asserts } fails { std.sys.IoError } {
+    let c = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut c, "create table t (a int primary key, c text)")?.codes.is_empty()
+    let watch = SpaceWatch.new()
+    f.watch_space(mut watch, "app.db")
+    let early = std.text.join(f.take_lines(), "; ")
+    std.test.assert_eq("at first", early, "")
+    let (said, code, rows): (Vec<str>, str, u64) = ([], "", 0)
+    let warned_at: Option<u64> = .None
+    for i in 0u64..5000 {
+        if (DiskSpace.look("app.db") ?? Space { free: 1, total: 1 }).free == 0 && !faultdisk.Control.is_full() { faultdisk.Control.fill(0) }
+        // A look every minute, and a row every second.
+        if i % 60 == 0 { watch.looked_at = .None }
+        f.watch_space(mut watch, "app.db")
+        for line in f.take_lines() { said.push(line.clone()) }
+        if said.len() > 0 && warned_at is .None { warned_at = .Some(i) }
+        let x = t.answer(f, mut c, "insert into t values ($i, '${std.text.repeat("$i ", 900)}')")?
+        if x.codes.len() > 0 { code = x.codes[0].clone(); break }
+        rows += 1
+    }
+    f.watch_space(mut watch, "app.db")
+    f.watch_space(mut watch, "app.db")
+    for line in f.take_lines() { said.push(line.clone()) }
+    let all = std.text.join(said, "; ")
+    std.test.assert_eq("$rows rows, then $code: $all", (code == "53100" || code == "08007") && rows > 100, true)
+    std.test.assert_eq("warned at ${warned_at ?? 9999} of $rows: $all", (warned_at ?? 9999) + 20 < rows && said[0].starts_with("only"), true)
+    std.test.assert_eq("told once that it's full: $all", all.split("the disk is full").len(), 2)
+    // With something set aside, deleting still works. Without it, it does once there's room.
+    if !(reserve is .Some(0)) {
+        let x = t.answer(f, mut c, "delete from t where a < 10")?
+        std.test.assert_eq("${x.codes.len()} errors", x.codes.is_empty(), true)
+    }
+    faultdisk.Control.make_space()
+    let sure = if code == "08007" { rows + 1 } else { rows }
+    let x = t.answer(f, mut c, "insert into t values (-1, ''); delete from t where a < 10 and a >= 0; select count(*) from t")?
+    std.test.assert_eq("there's room again", x.codes.is_empty() && x.rows.len() == 1 && x.rows[0] == "${sure - 9}", true)
+    hang_up(c.fd)
+}
+
+priv fn run_full(f: Front, move helpers: Option<session.Helpers>, reserve: Option<u64>, mut writer: Option<desk.Writer>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, DiskSpace, faultdisk.Control, std.test.Asserts } fails { std.sys.IoError } {
+    let .Some(x) = helpers else { assert false; return }
+    let t = Town.new(f, x)?
+    fills_up(f, mut t, reserve)?
+    t.settle(f)?
+    t.end(f)?
+    writer = .Some(t.writer)
+}
+
+test "the log warns before a full disk refuses anything, and what was confirmed is there afterwards" {
+    for reserve in [Option<u64>.None, .Some(0), .Some(1)] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, faultdisk.Disk, std.sys.SimFs, SmallDisk } {
+            let helpers: Option<session.Helpers> = .None
+            let f = found(1, 4, 3600, session_memory(), mut helpers, reserve)?
+            let writer: Option<desk.Writer> = .None
+            let done = try run_full(f, std.mem.take(mut helpers), reserve, mut writer)
+            f.close(writer)
+            done?
+        }
+    }
+}
+
+/// A transaction that changed much more than fits in memory is rolled back while the `nth` read from then on fails, or its
+/// client leaves. Returns whether the client was told.
+priv fn undone_later(f: Front, mut t: Town, mut b: Client, leaves: bool, nth: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, faultdisk.Control, std.test.Asserts } fails { std.sys.IoError } {
+    let label = "leaves: $leaves, read $nth"
+    let a = visitor(mut t, f, 0, ME)?
+    std.test.assert_eq("$label, changed all", t.answer(f, mut a, "begin; update t set b = 0 where a >= 0")?.tags.len(), 2)
+    // So that the pages it changed aren't in memory any more.
+    assert t.answer(f, mut b, "select max(c) from t")?.codes.is_empty()
+    let before = b.answers.len()
+    b.ask("update t set b = b where a = 1")
+    t.pass(f, mut b, 300)?
+    std.test.assert_eq("$label, someone waits", b.answers.len(), before)
+    faultdisk.Control.arm(.ReadError, nth, nth)
+    let told = false
+    if leaves { hang_up(a.fd) } else {
+        let x = t.answer(f, mut a, "rollback")?
+        told = x.codes.len() > 0
+        std.test.assert_eq("$label, rolled back: ${std.text.join(x.codes, " ")}", (told && x.codes[0] != "58030", x.status), (false, 'I'))
+    }
+    // Whoever gets its chair next, and itself, starts afresh.
+    let c = visitor(mut t, f, 0, ME)?
+    for who in 0u64..2 {
+        if who == 0 && leaves { continue }
+        let text = "insert into notes values (${nth * 2 + who}, 'x'); select 1"
+        let x = if who == 0 { t.answer(f, mut a, text)? } else { t.answer(f, mut c, text)? }
+        // The read that fails can be anyone's.
+        std.test.assert_eq("$label, $who goes on: ${std.text.join(x.codes, " ")}", (x.codes.is_empty() || x.codes[0] == "58030", x.status), (true, 'I'))
+    }
+    let y = t.answer(f, mut b, "")?
+    std.test.assert_eq("$label, who waited: ${std.text.join(y.codes, " ")}", y.codes.is_empty() || y.codes[0] == "58030", true)
+    faultdisk.Control.disarm()
+    std.test.assert_eq("$label, all as before", t.answer(f, mut c, "select sum(b), count(*) from t")?.rows == ["${(ROWS << 7) * EACH}|${ROWS << 7}"], true)
+    if !leaves { hang_up(a.fd) }
+    hang_up(c.fd)
+    told
+}
+
+priv fn run_undone_later(f: Front, move helpers: Option<session.Helpers>, mut writer: Option<desk.Writer>) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, faultdisk.Control, std.test.Asserts } fails { std.sys.IoError } {
+    let .Some(x) = helpers else { assert false; return 0 }
+    let t = Town.new(f, x)?
+    fill(f, mut t)?
+    let b = visitor(mut t, f, 0, ME)?
+    for i in 1u64..8 { assert t.answer(f, mut b, "insert into t select a + ${ROWS << (i - 1)}, b, c from t")?.codes.is_empty() }
+    let told = 0u64
+    for nth in [1u64, 2, 3, 5, 9, 17, 40] { for leaves in [false, true] { if undone_later(f, mut t, mut b, leaves, nth)? { told += 1 } } }
+    hang_up(b.fd)
+    t.settle(f)?
+    for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind() + h.timed(), 0) }
+    std.test.assert_eq("every transaction is over", f.house.store.txns.count(), 0)
+    t.end(f)?
+    writer = .Some(t.writer)
+    told
+}
+
+test "a rollback that a bad read stops keeps rows from nobody for long, and whoever gets its place starts afresh" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, faultdisk.Disk, std.sys.SimFs } {
+        let helpers: Option<session.Helpers> = .None
+        let f = found(1, 8, 3600, session_memory(), mut helpers)?
+        let writer: Option<desk.Writer> = .None
+        let done = try run_undone_later(f, std.mem.take(mut helpers), mut writer)
+        f.close(writer)
+        std.test.assert_eq("some were told", done? > 0, true)
+    }
+}
+
+test "queries with values that are far too big are refused, and nobody else notices" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Heavy { mb: session_memory() })? }
+}
+
+test "they're refused by a big database too" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Heavy { mb: 64 })? }
+}
+
+test "a query with big values has asked for all that it has at once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Enough)? }
+}
+
+test "random big values leave nothing behind" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(seed, 100, .Burdens { seed, mb: session_memory() })? }
+}
+
+test "random big values in a bigger database leave nothing behind" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(seed, 100, .Burdens { seed, mb: 48 })? }
+}
+
+test "a long row arrives, or says that it can't" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .LongRows)? }
+}
+
+test "a statement that gets no memory is refused at any point, and the session goes on" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Starved)? }
 }

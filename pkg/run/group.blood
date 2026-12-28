@@ -48,9 +48,10 @@ struct Grouper {
 }
 
 fn Grouper.new(steps: [Step], p: Group, x: With, share: u64) -> Grouper {
+    let bytes = batch_size(share)
     let k = Grouper {
-        input: [Work.new(steps, p.from, x, share)], batch: Batch.new(), at: 0, ended: false, by: [], having: if p.having is .Some(h) { expr.Machine.new(h, x.params) } else { expr.Machine.idle() }
-        counter: expr.Counter.new(p.totals, x.params), purse: Purse.new(share), sorter: Sorter.new(.None), key: [], row: [], is_due: false, is_sorted: false, now: .None, shared: [], sums: [], is_over: false, turns: 0
+        input: [Work.new(steps, p.from, x, share)], batch: Batch.of(ENOUGH_ROWS, bytes), at: 0, ended: false, by: [], having: if p.having is .Some(h) { expr.Machine.new(h, x.params) } else { expr.Machine.idle() }
+        counter: expr.Counter.new(p.totals, x.params), purse: Purse.new(share.saturating_sub(bytes)), sorter: Sorter.new(.None), key: [], row: [], is_due: false, is_sorted: false, now: .None, shared: [], sums: [], is_over: false, turns: 0
     }
     for g in p.by { k.by.push(expr.Machine.new(g.value, x.params)) }
     k
@@ -58,13 +59,41 @@ fn Grouper.new(steps: [Step], p: Group, x: With, share: u64) -> Grouper {
 
 fn Grouper.close(mut k: Grouper, s: store.Store) {
     k.input[0].close(s)
+    k.batch.clear(s)
     k.let_go(s)
+}
+
+fn Grouper.settle(mut k: Grouper, s: store.Store) {
+    k.input[0].settle(s)
+    k.purse.settle(s)
 }
 
 priv fn Grouper.let_go(mut k: Grouper, s: store.Store) {
     k.sorter.close(s, mut k.purse)
     k.sorter = Sorter.new(.None)
-    k.purse.settle(s)
+    k.by = []
+    k.having = expr.Machine.idle()
+    k.counter.shed()
+    k.now = .None
+    k.shared = []
+    k.sums = []
+    k.purse.close(s)
+}
+
+/// Drops the big values of a row that's done with, but for what the group keeps.
+@inline
+priv fn Grouper.end_row(mut k: Grouper) { if k.purse.is_loaded() { k.drop_row() } }
+
+@inline(never)
+priv fn Grouper.drop_row(mut k: Grouper) {
+    for i in 0..k.by.len() { k.by[i].shed() }
+    k.having.shed()
+    k.counter.shed()
+    k.row.clear()
+    k.key = []
+    let kept = expr.group_heft(k.sums) + expr.heft_of(k.shared)
+    if k.now is .Some(key) && key.len() >= expr.BIG { kept += key.len() }
+    k.purse.let_go(kept)
 }
 
 fn Grouper.step(mut k: Grouper, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], p: Group, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
@@ -75,16 +104,17 @@ fn Grouper.step(mut k: Grouper, s: store.Store, mut w: store.Worker, v: store.Vi
     while !k.is_over {
         if out.is_full() { return true }
         k.turns += 1
-        if k.turns >= A_LOT {
+        if k.turns >= A_LOT || k.purse.is_tired() {
             k.turns = 0
             fail .Again
         }
         if !k.sorter.next(s)? {
             k.is_over = true
-            k.tell(p, x, mut out)?
+            k.tell(s, p, x, mut out)?
             k.let_go(s)
         } else {
-            k.take(p, x, mut out)?
+            k.take(s, p, x, mut out)?
+            k.end_row()
         }
     }
     false
@@ -96,54 +126,67 @@ priv fn Grouper.sort(mut k: Grouper, s: store.Store, mut w: store.Worker, v: sto
         if !k.is_due {
             while k.at == k.batch.rows {
                 if k.ended { return k.sorter.finish(s, mut k.purse)? }
-                k.batch.clear()
+                k.batch.clear(s)
                 k.at = 0
                 k.ended = !k.input[0].step(s, mut w, v, steps, p.from, x, mut k.batch)?
             }
-            k.read_row(p, x)?
+            if k.purse.is_tired() { fail .Again }
+            k.read_row(s, p, x)?
             k.at += 1
             k.is_due = true
         }
         k.sorter.add(s, mut k.purse, mut k.key, mut k.row)?
         k.is_due = false
+        k.end_row()
     }
 }
 
-priv fn Grouper.read_row(mut k: Grouper, p: Group, x: With) fails { expr.Error } {
+priv fn Grouper.read_row(mut k: Grouper, s: store.Store, p: Group, x: With) fails { expr.Error } {
     k.key.clear()
     k.row.clear()
     let row = k.batch.row(k.at)
     for i in 0..p.by.len() {
-        let _ = k.by[i].run(p.by[i].value, x.env) { input, mut into => load_from(row, input, mut into) }?
+        k.purse.work(s, mut k.by[i], p.by[i].value, x, row, .None)?
         let value = k.by[i].value(p.by[i].value)
-        value.push_key(mut k.key, types.ASC, p.by[i].text)
+        k.purse.push_key(s, mut k.key, value, types.ASC, p.by[i].text)?
         k.row.push(move value)
     }
-    for c in p.carried { k.row.push(row[c].clone()) }
-    for c in p.read { k.row.push(row[c].clone()) }
+    for from in [p.carried.view_of(), p.read.view_of()] {
+        for c in from { k.purse.push(s, mut k.row, row[c])? }
+    }
 }
 
 /// Adds the sorter's row to its group. If that's a new one, the last one is done.
-priv fn Grouper.take(mut k: Grouper, p: Group, x: With, mut out: Batch) fails { expr.Error } {
+priv fn Grouper.take(mut k: Grouper, s: store.Store, p: Group, x: With, mut out: Batch) fails { expr.Error } {
     if !(k.now is .Some(key) && std.bytes.eq(key, k.sorter.key())) {
-        k.tell(p, x, mut out)?
-        k.now = .Some(k.sorter.key().to_vec())
+        k.tell(s, p, x, mut out)?
+        let key = k.sorter.key().to_vec()
+        if key.len() >= expr.BIG { k.purse.charge(s, key.len())? }
+        k.now = .Some(key)
         k.sums = p.totals.group()?
     }
-    if !k.sorter.take(mut k.row) { fail damaged_file() }
-    let row = k.row.view_of()
-    let _ = k.counter.add(p.totals, mut k.sums, x.env) { input, mut into => load_from(row, input, mut into) }?
+    k.sorter.take(s, mut k.purse, mut k.row)?
+    k.purse.count(s, mut k.counter, p.totals, mut k.sums, x, k.row)?
     if k.shared.is_empty() { for i in 0..p.width() { k.shared.push(std.mem.replace(mut k.row[i], .Null)) } }
 }
 
 /// Gives out the group that all rows were added to, if it's wanted.
-priv fn Grouper.tell(mut k: Grouper, p: Group, x: With, mut out: Batch) fails { expr.Error } {
-    if k.now.is_none() { return }
+priv fn Grouper.tell(mut k: Grouper, s: store.Store, p: Group, x: With, mut out: Batch) fails { expr.Error } {
+    if std.mem.take(mut k.now) is .None { return }
+    // Adding up a long number takes two more copies.
+    k.purse.brace(s, 3 * expr.group_heft(k.sums))?
+    let sums = p.totals.results(k.sums)?
+    k.purse.charge(s, expr.heft_of(sums))?
     let row = std.mem.take(mut k.shared)
-    for sum in p.totals.results(k.sums)? { row.push(sum.clone()) }
+    row.append_move(sums)
+    k.sums = []
     if p.having is .Some(h) {
-        let _ = k.having.run(h, x.env) { input, mut into => load_from(row, input, mut into) }?
-        if !k.having.is_true(h) { return }
+        k.purse.work(s, mut k.having, h, x, row, .None)?
+        if !k.having.is_true(h) {
+            row.clear()
+            return k.end_row()
+        }
     }
-    out.add(mut row)
+    k.purse.hand_over(mut out, mut row)
+    k.end_row()
 }

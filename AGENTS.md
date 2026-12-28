@@ -133,6 +133,14 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - Two `scripts/linux.sh` runs from one checkout cancel each other too. Copy the sources to a folder of their own for each.
 - `str.clear()` in code that a `std.Tape` test reaches makes Blood refuse the test. Assign `""`.
 - `a ?? b is .X` reads as `a ?? (b is .X)`. Write `(a ?? b) is .X`.
+- `faultdisk.Control.arm` counts from the moment it's armed, and `.ReadError` also hits plain opens and flushes of a folder.
+- `for x in move xs` hands over the elements.
+- `std.perf.heap_bytes` is all that was ever allocated, not what's in use.
+- `std.text.reserve` before every append makes it quadratic.
+- A test that only looks for `53200` doesn't show that the memory was counted before it was taken. Check what was allocated too.
+- An unoptimised build gives every branch of a function its own place on the stack, so split functions that call themselves for each level of a query.
+- Time things in Docker with a monotonic clock. The wall clock there jumps by seconds.
+- Two containers from one checkout cancel each other's tests, and stopping `linux.sh` leaves its container running.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
 ### Useful facts, checked on 0.0.25

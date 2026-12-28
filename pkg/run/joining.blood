@@ -41,6 +41,29 @@ fn Planner.new(t: expr.Tree, move f: expr.Froms, set: Setting) -> Planner fails 
     p
 }
 
+/// The steps for a FROM and a WHERE that give these columns.
+fn steps_of(mut t: expr.Tree, move f: expr.Froms, filter: Option<expr.Bound>, set: Setting, wanted: [expr.Place]) -> Vec<Step> fails { expr.Error } {
+    let (steps, spent) = planned(t, move f, filter, set, wanted)?
+    t.spent = spent
+    for i in 0..steps.len() {
+        if !(steps[i] is .Derived { .. }) { continue }
+        steps[i] = match std.mem.replace(mut steps[i], .Nothing) {
+            .Derived { derived } => {
+                let query = compile_inner(mut t, derived.at, derived.columns, set)?
+                .Derived { derived: Derived { query, ..derived } }
+            }
+            x => x
+        }
+    }
+    steps
+}
+
+priv fn planned(t: expr.Tree, move f: expr.Froms, filter: Option<expr.Bound>, set: Setting, wanted: [expr.Place]) -> (Vec<Step>, u64) fails { expr.Error } {
+    let p = Planner.new(t, move f, set)?
+    p.take_filter(filter)?
+    (move p).finish(wanted)?
+}
+
 /// The same for the WHERE, which comes next.
 fn Planner.take_filter(mut p: Planner, filter: Option<expr.Bound>) fails { expr.Error } { p.filter = rules_of(mut p.c, filter)? }
 
@@ -49,16 +72,15 @@ priv fn rules_of(mut c: expr.Clauses, x: Option<expr.Bound>) -> Rules fails { ex
     if c.take(condition)? is .Some(all) { Rules { all, never: false } } else { Rules { all: [], never: true } }
 }
 
-/// The steps whose last one gives these columns, each of which must be there once.
-fn Planner.finish(move p: Planner, t: expr.Tree, set: Setting, wanted: [expr.Place]) -> Vec<Step> fails { expr.Error } {
+/// The steps whose last one gives these columns, each of which must be there once, and what the statement has spent.
+fn Planner.finish(move p: Planner, wanted: [expr.Place]) -> (Vec<Step>, u64) fails { expr.Error } {
     let k = p
     let tops = k.f.tops.clone()
     let (all, never) = (k.filter.all.clone(), k.filter.never)
     for part in tops { k.simplify(part, all) }
     let _ = k.plan_group(tops, Rules { all, never }, wanted)?
-    let steps = std.mem.take(mut k.steps)
-    for i in 0..steps.len() { if steps[i] is .Derived { derived } { steps[i] = .Derived { derived: Derived { query: compile_inner(t.inner[derived.at], derived.columns, set)?, ..derived.clone() } } } }
-    steps
+    let spent = k.c.spent()
+    (k.steps, spent)
 }
 
 priv fn Planner.any_drops(p: Planner, rules: [u32], tables: expr.TableSet) -> bool {
@@ -103,7 +125,9 @@ priv fn Planner.simplify(mut p: Planner, part: u32, above: [u32]) {
     }
 }
 
-priv fn Planner.add_step(mut p: Planner, move step: Step, move slots: Vec<expr.Place>) -> u64 {
+priv fn Planner.add_step(mut p: Planner, move step: Step, move slots: Vec<expr.Place>) -> u64 fails { expr.Error } {
+    // Programs are counted already, but not the rest.
+    p.c.spend(step.weight() + 8 * slots.len())?
     p.steps.push(move step)
     p.slots.push(move slots)
     p.steps.len() - 1
@@ -139,19 +163,21 @@ priv fn Planner.plan_part(mut p: Planner, part: u32, move rules: Vec<u32>, wante
 }
 
 priv fn Planner.plan_table(mut p: Planner, at: u32, rules: [u32], wanted: [expr.Place]) -> u64 fails { expr.Error } {
-    let filter = p.c.filter(rules)?
-    if filter is .Some(f) { filter = .Some(moved(f) { x => expr.Place { table: 0, column: x.column } }) }
-    let .Some(shape) = p.shapes[at].clone() else { return p.plan_derived(at, filter, wanted) }
+    let filter: Option<expr.Program> = match p.c.filter(rules)? {
+        .Some(f) => .Some(moved(move f) { x => expr.Place { table: 0, column: x.column } })
+        .None => .None
+    }
+    let .Some(shape) = p.shapes[at].clone() else { return p.plan_derived(at, move filter, wanted)? }
     let pins = p.c.pins(rules, at, shape.collations(), expr.TableSet.of([]))?
     for i in 0..pins.len() { pins[i].column.table = 0 }
     let columns: Vec<u32> = []
     for x in wanted { columns.push(x.column) }
-    p.add_step(.Table { pick: Pick.new(shape, pins, filter, columns) }, wanted.to_vec())
+    p.add_step(.Table { pick: Pick.new(shape, pins, filter, columns) }, wanted.to_vec())?
 }
 
 /// Reads a query.
-priv fn Planner.plan_derived(mut p: Planner, at: u32, filter: Option<expr.Program>, wanted: [expr.Place]) -> u64 {
-    let .Query { at: inner } = p.origins[at] else { return p.add_step(.Nothing, wanted.to_vec()) }
+priv fn Planner.plan_derived(mut p: Planner, at: u32, move filter: Option<expr.Program>, wanted: [expr.Place]) -> u64 fails { expr.Error } {
+    let .Query { at: inner } = p.origins[at] else { return p.add_step(.Nothing, wanted.to_vec())? }
     // First what's handed on, then what only the filter needs, unless the query must have all of its columns anyway.
     let all: Vec<expr.Place> = []
     if p.whole[at] is .Some(width) { for i in 0..width { all.push(expr.Place { table: 0, column: i }) } }
@@ -162,9 +188,9 @@ priv fn Planner.plan_derived(mut p: Planner, at: u32, filter: Option<expr.Progra
         out.push(found_at(all, own).column)
     }
     let own: Option<expr.Program> = .None
-    if filter is .Some(f) {
+    if (move filter) is .Some(f) {
         f.add_columns(mut all)
-        own = .Some(moved(f) { x => found_at(all, x) })
+        own = .Some(moved(move f) { x => found_at(all, x) })
     }
     let columns: Vec<u32> = []
     let is_all = out.len() == all.len()
@@ -172,11 +198,11 @@ priv fn Planner.plan_derived(mut p: Planner, at: u32, filter: Option<expr.Progra
         columns.push(all[i].column)
         is_all = is_all && out[i] == i.to_u32()
     }
-    p.add_step(.Derived { derived: Derived { filter: own, out: if is_all { .None } else { .Some(out) }, ..Derived.new(inner, columns, Query.empty()) } }, wanted.to_vec())
+    p.add_step(.Derived { derived: Derived { filter: own, out: if is_all { .None } else { .Some(out) }, ..Derived.new(inner, columns, Query.empty()) } }, wanted.to_vec())?
 }
 
-fn moved(p: expr.Program, to: (expr.Place) -> expr.Place) -> expr.Program {
-    let q = p.clone()
+fn moved(move p: expr.Program, to: (expr.Place) -> expr.Place) -> expr.Program {
+    let q = p
     q.move_columns { x => to(x) }
     q
 }
@@ -190,7 +216,7 @@ priv fn Planner.plan_outer(mut p: Planner, left: u32, right: u32, kind: JoinKind
     let inside = p.with_columns(p.with_columns(wanted, between), after)
     let l = p.plan_part(left, to_left, of_tables(inside, in_left))?
     let want_right = of_tables(inside, in_right)
-    let r = if on.never && kind is .Left { p.add_step(.Nothing, want_right) } else { p.plan_part(right, to_right.clone(), want_right)? }
+    let r = if on.never && kind is .Left { p.add_step(.Nothing, want_right)? } else { p.plan_part(right, to_right.clone(), want_right)? }
     p.plan_join(kind, l, r, in_left, right, between, on.never, to_right, after, wanted)?
 }
 
@@ -205,25 +231,26 @@ priv fn Planner.plan_join(mut p: Planner, kind: JoinKind, l: u64, r: u64, in_lef
             others.push(i)
             continue
         }
-        keys.push(expr.Equality { left: moved(e.left) { x => place_in(left, right, x) }, right: moved(e.right) { x => place_in(left, right, x) }, of: e.of })
+        let expr.Equality { left: x, right: y, of } = e
+        keys.push(expr.Equality { left: moved(move x) { x => side_of(left, right, x) }, right: moved(move y) { x => side_of(left, right, x) }, of })
     }
     let filter: Option<expr.Program> = if never && !(kind is .Left) { .Some(expr.Program.never()) } else { p.joined_filter(others, left, right)? }
     let reach: Option<Reach> = if kind is .Full { .None } else { p.reach(r, part, own, between, keys.len() > 0, in_left, left, right)? }
     let out: Vec<expr.Place> = []
-    for x in wanted { out.push(place_in(left, right, x)) }
-    p.add_step(.Join { join: Join { kind, left: l, right: r, reach, keys, filter, after: p.joined_filter(after, left, right)?, out } }, wanted.to_vec())
+    for x in wanted { out.push(side_of(left, right, x)) }
+    p.add_step(.Join { join: Join { kind, left: l, right: r, reach, keys, filter, after: p.joined_filter(after, left, right)?, out } }, wanted.to_vec())?
 }
 
-priv fn place_in(left: [expr.Place], right: [expr.Place], x: expr.Place) -> expr.Place {
+priv fn side_of(left: [expr.Place], right: [expr.Place], x: expr.Place) -> expr.Place {
     for i in 0..left.len { if left[i] == x { return expr.Place { table: 0, column: i.to_u32() } } }
     for i in 0..right.len { if right[i] == x { return expr.Place { table: 1, column: i.to_u32() } } }
     assert false
     x
 }
 
-priv fn Planner.joined_filter(p: Planner, rules: [u32], left: [expr.Place], right: [expr.Place]) -> Option<expr.Program> fails { expr.Error } {
+priv fn Planner.joined_filter(mut p: Planner, rules: [u32], left: [expr.Place], right: [expr.Place]) -> Option<expr.Program> fails { expr.Error } {
     let .Some(f) = p.c.filter(rules)? else { return .None }
-    .Some(moved(f) { x => place_in(left, right, x) })
+    .Some(moved(move f) { x => side_of(left, right, x) })
 }
 
 /// How many columns of a key are known.
@@ -247,7 +274,7 @@ priv fn Planner.reach(mut p: Planner, r: u64, part: u32, own: [u32], between: [u
     let has_range = !has_keys && with < key.len() && new.contains((key[with], false))
     if with == before && !has_range { return .None }
     let pins = p.c.pins(own, at, by, expr.TableSet.of([]))?
-    for x in p.c.pins(between, at, by, in_left)? { pins.push(expr.Pin { column: x.column, op: x.op, value: moved(x.value) { y => place_in(left, right, y) }, collation: x.collation.clone() }) }
+    for x in p.c.pins(between, at, by, in_left)? { pins.push(expr.Pin { column: x.column, op: x.op, value: moved(x.value.clone()) { y => side_of(left, right, y) }, collation: x.collation.clone() }) }
     for i in 0..pins.len() { pins[i].column.table = 0 }
     .Some(Reach { pins, filter: p.joined_filter(between, left, right)? })
 }
@@ -270,8 +297,8 @@ priv fn Planner.plan_group(mut p: Planner, parts: [u32], move rules: Rules, want
     let units: Vec<u32> = []
     let all = rules
     for part in parts { p.flatten(part, mut units, mut all) }
-    if all.never { return p.add_step(.Nothing, wanted.to_vec()) }
-    if units.is_empty() { return p.add_step(.One { filter: p.c.filter(all.all)? }, []) }
+    if all.never { return p.add_step(.Nothing, wanted.to_vec())? }
+    if units.is_empty() { return p.add_step(.One { filter: p.c.filter(all.all)? }, [])? }
     // What each unit can check on its own, and what it takes several for.
     let own: Vec<Vec<u32>> = []
     for _ in units { own.push([]) }
