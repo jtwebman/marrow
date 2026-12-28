@@ -61,7 +61,7 @@ Only programs on the same computer can connect, because there are no passwords y
 - **UUIDs:** `uuidv7()`, which sort by time, `uuidv4()` and `gen_random_uuid()`, also as a column's default. [How they're made](docs/queries.md#uuids-random-numbers-and-the-clock).
 - **[Regular expressions](docs/regex.md)** as in Postgres: `~`, `~*`, `SIMILAR TO` and the `regexp_` functions.
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
-- **Transactions** with savepoints, read committed and repeatable read, many writers at once, `SELECT .. FOR UPDATE`, `FOR SHARE` and the two others, with `NOWAIT` and `SKIP LOCKED` ([job queues](docs/queries.md#for-update-and-its-kin)), and advisory locks (`pg_advisory_lock`).
+- **Transactions** with savepoints, read committed and repeatable read, many writers at once, `SELECT .. FOR UPDATE`, `FOR SHARE` and the two others, with `NOWAIT` and `SKIP LOCKED` ([job queues](docs/queries.md#for-update-and-its-kin)), `LOCK TABLE`, and advisory locks (`pg_advisory_lock`).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL, which stock Postgres can load too.
 - **Drivers:** psycopg and node-postgres are tested.
 
