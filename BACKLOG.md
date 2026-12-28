@@ -581,7 +581,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3e Fast subqueries
 - status: todo
 - deps: S6-3
-- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`, also into those that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). `Tree.merge` (`pkg/expr/merge.blood`) makes one query of two, so far only for `FOR UPDATE`. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. Then `(a, b) IN (..)` and aggregates of the query around.
+- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`, also into those that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). `Tree.merge` (`pkg/expr/merge.blood`) makes one query of two, so far only for `FOR UPDATE`. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. `(a, b) IN (SELECT ..)` compares each row with every row of the query (`Kind.Each` with `others`), even if the query needs nothing from outside: 10,000 with 10,000 are 100 million comparisons. Then aggregates of the query around.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
@@ -604,9 +604,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random documents and column definitions give the same rows as stock, and hostile documents are fuzzed.
 
 ### S6-3h Whole rows as values
-- status: todo
+- status: doing
+- landed 2026-12-28, part 1: rows compared field by field (`pkg/expr/bind_row.blood`): `=`, `<`, `IN`, `BETWEEN`, `IS NULL`, `IS DISTINCT FROM`, and with a query's rows. `(a, b) < ($1, $2)` is a range of an index on `(a, b)`: a `Test` that `follows` narrows the one before it (`pkg/run/span.blood`). `KIND=composite scripts/sql-diff.sh` asks random ones. A row beside something that isn't written as a row is still refused, and so are rows in rows.
 - deps: S6-3b
-- do: a type for rows: `SELECT json_each(d)`, `(json_each(d)).key`, `SELECT t FROM t`, `row_to_json(t)`, `ROW(1, 2)`, comparing them (`(a, b) IN ..`), and how they're written as text and in binary.
+- do: a type for rows: `SELECT json_each(d)`, `(json_each(d)).key`, `SELECT t FROM t`, `row_to_json(t)`, `json_agg(t)`, `count(t)`, `ROW(1, 2)`, comparing them, and how they're written as text and in binary.
 - done when: random queries with them give the same as stock.
 
 ### S6-3i Long values that a join hands on
