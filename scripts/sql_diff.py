@@ -813,6 +813,33 @@ def without_with(statement):
     return statement
 
 
+def changes_several(statement):
+    """Whether it changes rows one by one that come in no particular order, itself or in its WITH."""
+    main = without_with(statement)
+    return main.startswith("update") or main.startswith("insert") and " select " in main or statement.startswith("with ") and bool(re.search(r"\bas \((update|insert into \w+ *(\([^()]*\))? *select) ", statement))
+
+
+def meets_its_own_parts(statement):
+    """Whether it changes a table that a part of its WITH changes too, and asks for a part's rows on the way. How far it
+    got by then goes by the order of rows, and a row that's changed already is passed over."""
+    main = without_with(statement)
+    changed = r"(?:update|delete from|insert into) (\w+)"
+    parts = re.findall(r"\b(\w+) as \(" + changed, statement)
+    own = re.match(changed, main)
+    if not own or own[1] not in [x for _, x in parts]:
+        return False
+    names = {x for x, _ in parts}
+    # Queries of the WITH that read one do too.
+    for name, query in re.findall(r"\b(\w+) as \((select [^()]*)\)", statement):
+        if any(re.search(r"\bfrom %s\b" % x, query) for x in names):
+            names.add(name)
+    return any(re.search(r"\(select [^()]*(\(\*\))?[^()]* from %s\b" % x, main) for x in names)
+
+
+def has_parts(statement):
+    return statement.startswith("with ") and bool(re.search(r"\bas \((update|delete from|insert into) ", statement))
+
+
 def alike(statement, a, b):
     """Whether two answers say the same, as far as a statement settles it."""
     if "\t@" in a or "\t@" in b:
@@ -827,20 +854,17 @@ def alike(statement, a, b):
         return True
     # Of several rows that can't be stored, each may meet another one first.
     x, y = a.split("\t"), b.split("\t")
-    statement = without_with(statement)
-    several = statement.startswith("update") or statement.startswith("insert") and " select " in statement
-    return several and x[0] == y[0] == "err" and x[1:3] == y[1:3]
+    return changes_several(statement) and x[0] == y[0] == "err" and x[1:3] == y[1:3]
 
 
 def goes_by_order(statement, a, b):
     """Changing keys row by row works out or not depending on which row comes first, and so does which mistake is met."""
-    statement = without_with(statement)
-    if not (statement.startswith("update") or statement.startswith("insert") and " select " in statement):
+    if not changes_several(statement):
         return False
     codes = {x.split("\t")[1] for x in (a, b) if x.startswith("err")}
     # Of several bad rows, each may meet another one first, which the message tells.
     both = a.startswith("err") and b.startswith("err")
-    return "23505" in codes or (len(codes) == 2 or both) and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"}
+    return "23505" in codes or (len(codes) == 2 or both) and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"} or both and codes == {"21000", "23502"} and without_with(statement).startswith("update")
 
 
 COMPARED = re.compile(r"\(*([a-z][a-z0-9_ *+-]*?)\)* (=|<>|<=|>=|<|>) (-?\d+)\)*")
@@ -938,9 +962,66 @@ def who_waits(before, script):
     return waiting
 
 
+def has_waited_with_others(before, script, who):
+    """Whether it waited at the same time as another session. When both are let go, either may be first."""
+    lines, waited = script.split("\n"), range(1, len(script.split("\n")) + 1)
+    return any(who in x and len(x) > 1 for x in (who_waits(before, "\n".join(lines[:n])) for n in waited))
+
+
 def someone_is_halfway(before, script):
     """Whether another session's UPDATE or DELETE waits. Which rows it has changed by then goes by the order it met them in."""
-    return any(re.match("update|delete", without_with(x)) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
+    return any(re.match("update|delete", without_with(x)) or has_parts(x) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
+
+
+def changes_or_has_parts(statement):
+    return bool(re.match("update|delete", without_with(statement))) or has_parts(statement)
+
+
+def two_were_let_go(before, script):
+    """Whether two sessions that waited went on at once, and one of them changed rows in its WITH, which its answer doesn't tell."""
+    lines = script.split("\n")
+    for n, said in enumerate(before.split("\n")[:len(lines) - 1]):
+        gone = [x for x in re.findall(r"\t(@\d)\tok\t", said)]
+        if len(gone) > 1:
+            waiting = who_waits("\n".join(before.split("\n")[:n]), "\n".join(lines[:n + 1]))
+            if any(has_parts(waiting.get(x, "")) for x in gone):
+                return True
+    return False
+
+
+def holds_what_it_passed_over(before, script):
+    """Whether another session is in a transaction whose UPDATE or DELETE had waited. Stock then has a lock on the row, even
+    if that no longer fitted."""
+    lines, waiting, open_ones, held = script.split("\n"), {}, set(), set()
+    for line, said in zip(lines[:-1], before.split("\n")):
+        who, text = session(line), line[3:] if line.startswith("@") else line
+        for x in re.findall(r"\t(@\d)\tok\t", said):
+            if x in open_ones and changes_or_has_parts(waiting.pop(x, "")):
+                held.add(x)
+        if said == "waits":
+            waiting[who] = text
+        elif said != "busy" and text.startswith("begin"):
+            open_ones.add(who)
+        elif said != "busy" and re.match("commit|rollback$", text):
+            open_ones.discard(who)
+            held.discard(who)
+    return bool(held - {session(lines[-1])})
+
+
+def key_share_met_a_commit(a, b, before, script):
+    """Whether a FOR KEY SHARE that waited has other rows, and someone it didn't wait for has changed some since it began."""
+    lines = script.split("\n")
+    ends = session(lines[-1])
+    for who, x in who_waits(before, script).items():
+        if not re.search(r"\bfor key share\b", x):
+            continue
+        mine = [re.search(r"\t%s\t(ok\t.*?)(?=\t@\d\t|$)" % who, y) for y in (a, b)]
+        if not all(mine) or mine[0][1] == mine[1][1] or a.replace(mine[0][1], "") != b.replace(mine[1][1], ""):
+            continue
+        began = max(i for i, y in enumerate(lines) if session(y) == who)
+        if any(re.match(r"(@\d )?update ", y) and session(y) not in (who, ends) for y in lines[began + 1:]):
+            return True
+    return False
 
 
 def keeps_its_snapshot(script, who=None):
@@ -966,6 +1047,11 @@ def for_those_who_waited(a, b, before, script):
         elif re.match("update|delete", without_with(statement)) and x.startswith("ok") and y.startswith("ok") and (
                 changed_rows(x) < changed_rows(y) and re.search(r"\b(in|any|exists) \(select", statement) or changed_rows(x) > changed_rows(y) and re.search(r"\b(not in|all|not exists) \(select", statement)):
             reasons.add("a row that changed meanwhile is looked for among all rows of a query")
+        elif " on conflict do nothing" in statement and all(z.startswith("ok\tINSERT 0 ") for z in (x, y)) and has_waited_with_others(before, script, who):
+            reasons.add("either of two that waited may go first")
+        elif re.match(r"insert into .* select .* on conflict do nothing", without_with(statement)) and all(z.startswith("ok\tINSERT 0 ") for z in (x, y)):
+            # Whoever it waited for could go on to delete the rows that it hadn't come to yet.
+            reasons.add("goes by the order of rows")
         elif " on conflict" in statement and x.startswith("err\t23505") and y == "waits":
             reasons.add("after a wait, the keys that ON CONFLICT is about are asked for first")
         else:
@@ -976,6 +1062,8 @@ def for_those_who_waited(a, b, before, script):
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
+    if b.startswith("err\tXX"):
+        return None
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
     if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5] and a.rstrip("\t").split("\t")[6:] == b.rstrip("\t").split("\t")[6:]:
@@ -1002,16 +1090,28 @@ def allowed(statement, a, b, before, script):
     # Two that change many rows of a table meet in the order in which each goes through them.
     if b.startswith("err\t40P01") and a.startswith("ok") and re.match(r"update|delete", statement) and " = " not in statement.partition(" where ")[2] and re.search(r"(?m)^@\d (update|delete)[^\n]*(<|>|[a-z] *$)", script):
         return "rows are taken in another order"
-    if a.startswith("err\t40P01") and b.startswith("ok") and re.match(r"update .* from |delete .* using ", without_with(statement)) and someone_is_halfway(before, script):
+    if a.startswith("err\t40P01") and b.startswith("ok") and (re.match(r"update .* from |delete .* using ", without_with(statement)) or has_parts(statement)) and someone_is_halfway(before, script):
         return "rows are taken in another order"
+    if a == "waits" and b.startswith("ok") and (re.match("update|delete", without_with(statement)) or has_parts(statement)) and holds_what_it_passed_over(before, script):
+        return "a row that no longer fitted after a wait stays locked"
     if a.startswith("err\t23") and b == "waits" and without_with(statement).startswith("update") and "(select " in statement:
         return "goes by the order of rows"
     if a == "waits" and statement.startswith("select") and not re.search(r"\bfor (update|no key update|share|key share)\b", statement):
         return "queries don't wait for TRUNCATE"
     if a == "waits" and b.startswith("err\t40P01") and re.search(r"\bfor share\b", script) and who_waits(before, script):
         return "a deadlock with one of several that share a row is told at once"
+    if any(x.startswith("err\t40P01") and re.search(r"\t@\d\terr\t40P01", y) for x, y in ((a, b), (b, a))):
+        return "either of those that wait for each other is told"
+    if "nullable side of an outer join" in b and a.startswith("ok") and re.search(r"\bwhere\b.*\bexists \(", statement):
+        return "an outer join that only an EXISTS makes a plain one"
+    if "nullable side of an outer join" in a and b.startswith("ok\tSELECT 0"):
+        return "a query that can't give rows isn't looked at any further"
+    if key_share_met_a_commit(a, b, before, script):
+        return "FOR KEY SHARE gives the newest row, though it didn't have to wait for it"
+    if a.startswith("err") and b.startswith("err") and any(re.match(r"err\t0A000\tFOR [A-Z ]+ (is not allowed with|cannot be applied to) ", x) for x in (a, b)):
+        return "another mistake than that it can't lock"
     # heap_lock_updated_tuple goes on to the row's newer versions and waits there, whatever the clause says.
-    if a == "waits" and re.search(r"\bfor key share( of [a-z, ]+)? (nowait|skip locked)", statement) and re.search(r"(?m)^(@\d )?update ", script) and re.search(r"\bfor update\b", script):
+    if a == "waits" and re.search(r"\bfor key share( of [a-z, ]+)? (nowait|skip locked)", statement) and re.search(r"(?m)^(@\d )?update ", script) and re.search(r"\bfor update\b|\bdelete from ", script):
         return "stock waits for a row that was changed and then locked, even with NOWAIT and SKIP LOCKED"
     if a.startswith("err") and b.startswith("err") and a.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
         return "a mistake that stock doesn't say the place of"
@@ -1062,10 +1162,6 @@ def allowed(statement, a, b, before, script):
         # Stock takes a second kind of lock on the table, behind others who queue for it.
         if a.startswith("err\t40P01") and b.startswith(("ok", "err\t23505")):
             return "whoever holds a table needs nothing more"
-        if b.startswith("err\t40P01") and "\t@" in a:
-            return "stock lets others go first who wait for a table"
-        if a.startswith("err\t40P01") and b == "waits":
-            return "a deadlock that shows once others are gone"
         if "pg_class_relname_nsp_index" in a and "err\t42P07" in b:
             return "a name that was taken meanwhile"
         if a.startswith("err\t22003") and b.startswith("ok") and re.match("insert|update", statement) and re.search(r"create .*index .* where .* and ", script):
@@ -1124,7 +1220,7 @@ def allowed(statement, a, b, before, script):
             return "a table that's called excluded itself"
     if a.startswith("err\t40P01") and b.startswith("err\t23505"):
         return "a taken key is told at once"
-    if (b.startswith("err\t40P01") or a == "waits" and b.startswith("ok\tUPDATE") or a.startswith("ok") and b == "waits" and re.match("update|delete", statement) or statement.endswith(("skip locked", "nowait"))) and someone_is_halfway(before, script):
+    if (b.startswith("err\t40P01") or a == "waits" and b.startswith(("ok\tUPDATE", "ok\tDELETE")) or a.startswith("ok") and b == "waits" and re.match("update|delete", statement) or re.search(r"\b(skip locked|nowait)\b", statement)) and someone_is_halfway(before, script):
         return "goes by what a waiting statement has changed already"
     if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"} | ({"21000"} if " on conflict" in statement else set()):
         return "the first of several rows that can't be"
@@ -1169,6 +1265,10 @@ def allowed(statement, a, b, before, script):
     changed = r"\t@\d\tok\t(?:UPDATE [1-9].*\t@\d\tok\t(?:UPDATE|INSERT 0)|INSERT 0 [1-9].*\t@\d\tok\tUPDATE) [1-9]"
     if statement.startswith("select") and b.startswith("ok") and re.search(changed, before) and a.count("|") == b.count("|"):
         return "either of two that waited may go first"
+    if statement.startswith("select") and a.startswith("ok") and b.startswith("ok") and two_were_let_go(before, script):
+        return "either of two that waited may go first"
+    if a.startswith("ok") and b.startswith("ok") and meets_its_own_parts(statement):
+        return "which part of a statement comes to a row first goes by the order of rows"
     return "goes by the order of rows" if goes_by_order(statement, a, b) else ""
 
 

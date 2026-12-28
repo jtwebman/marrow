@@ -73,11 +73,80 @@ test "queries in changes take parameters, also when the plan is kept, and see wh
         for (query, code) in [
             ("update t set b = (select b from u)", "21000"), ("update t set (a, b) = (select a from u)", "42601"), ("delete from t where a = (select a, b from u)", "42601"), ("update t set a = (select 1 / 0)", "22012")
             ("delete from t returning (select b from u)", "21000"), ("insert into t values (9) returning (select b from u)", "21000"), ("update t set a = (select 5)", "23505"), ("delete from t where a in (select zz from u)", "42703")
+            ("insert into t values (8, 'x'), (9, (select b from u)) returning a", "21000"), ("insert into t select a + 10, case when a > 1 then (select 'x' || 1 / (a - a)) end from u returning (select 1)", "22012")
         ] {
             let got = try c.query(query, [])
             std.test.assert_eq(query, match got { .Ok(_) => "it went through", .Err(e) => e.code.clone() }, code)
         }
         std.test.assert_eq("nothing of those is left", asked(mut c, "select count(*), sum(a) from t"), "4|10")
+    }
+}
+
+/// Moves rows until there are none left, a few at a time, and gives how many.
+fn move_rows(db: Db, who: u64) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let mine: i64 = 0
+    loop {
+        let from = (mine * 7 + who.to_i64()) % 50
+        match try c.query("with gone as (delete from inbox where id in (select id from inbox where id >= $1 or (select min(id) from inbox) >= $1 order by id limit 3) returning id, body), said as (insert into log (who) select $2 from gone returning n) insert into archive select id, body, (select count(*) from said) from gone returning seen", [.Int4(from.to_i32()), .Int4(who.to_i32())]) {
+            .Err(e) => return .Err("move: ${e.code} ${e.message}")
+            .Ok(got) => {
+                for x in got.rows { if x[0] is .Int8(n) && n == got.rows.len().to_i64() { continue } else { return .Err("a part saw something else") } }
+                mine += got.rows.len().to_i64()
+            }
+        }
+        match try c.query("select count(*) from inbox", []) {
+            .Err(e) => return .Err("look: ${e.code} ${e.message}")
+            .Ok(left) => if number(left, 0, 0) == 0 { return .Ok(mine) }
+        }
+    }
+}
+
+test "threads that move rows with WITH .. DELETE .. INSERT move each just once" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 16, most_connections: THREADS + 1, lock_wait_ms: 60_000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table inbox (id int primary key, body text); insert into inbox select g, 'm' || g from generate_series(1, $JOBS) g; create table archive (id int primary key, body text, seen bigint); create table log (n serial primary key, who int)")?
+        let before = db.house.store.memory_used()
+        let all = crew.Crew.new(THREADS)
+        let ends = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+            all.gather()
+            move_rows(db, who + seed)
+        })
+        let sum: i64 = 0
+        for i in 0..THREADS { match ends[i] { .Ok(n) => sum += n, .Err(why) => std.test.assert_eq("thread $i: $why", "wrong", "") } }
+        std.test.assert_eq("each just once", sum, JOBS)
+        std.test.assert_eq("all there", asked(mut c, "select count(*), count(*) filter (where body = 'm' || id), (select count(*) from log), (select count(*) from inbox) from archive"), "$JOBS|$JOBS|$JOBS|0")
+        std.test.assert_eq("its memory is given back", db.house.store.memory_used() <= before + (64 << 10), true)
+    }
+}
+
+test "statements in WITH that change rows take parameters, also when the plan is kept" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let (c, d) = (db.connect()?, db.connect()?)
+        defer c.close()
+        defer d.close()
+        let _ = c.run("create table t (a int primary key, b text); create table u (a int primary key, b text); insert into t select g, 'x' || g from generate_series(1, 20) g")?
+        let change = "with gone as (delete from t where a <= $1 returning a, b), kept as (insert into u select a + $2, b || $3 from gone returning a, b) select a, b, (select count(*) from t), (select count(*) from u) from kept order by a"
+        for i in 1i32..6 {
+            let got = c.query(change, [.Int4(i), .Int4(100), .Text("!")])?
+            std.test.assert_eq("round $i", shown(got), "${100 + i}|x$i!|${21 - i}|${i - 1}")
+        }
+        // The plan goes when any of its tables changes.
+        let _ = d.run("alter table u add column c int; insert into u values (106, 'taken', 1)")?
+        std.test.assert_eq("a key that's taken", match try c.query(change, [.Int4(6), .Int4(100), .Text("!")]) { .Ok(_) => "it went through", .Err(e) => e.code.clone() }, "23505")
+        std.test.assert_eq("it was taken back", asked(mut c, "select count(*), min(a) from t"), "15|6")
+        let _ = d.run("drop table u; create table u (b text, a text)")?
+        std.test.assert_eq("another type", match try c.query(change, [.Int4(6), .Int4(100), .Text("!")]) { .Ok(_) => "it went through", .Err(e) => e.code.clone() }, "it went through")
+        std.test.assert_eq("it's there", asked(mut c, "select a, b from u"), "x6!|106")
+        let _ = d.run("drop table u")?
+        std.test.assert_eq("no table", match try c.query(change, [.Int4(7), .Int4(100), .Text("!")]) { .Ok(_) => "it went through", .Err(e) => e.code.clone() }, "42P01")
+        std.test.assert_eq("nothing went", asked(mut c, "select count(*), min(a) from t"), "14|7")
     }
 }
 
