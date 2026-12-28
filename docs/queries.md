@@ -347,6 +347,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `ON CONFLICT DO UPDATE` meets a row that another part of the statement has changed | `21000` | The same, also if it's a query in its own `SET` that had the other part run |
 | An `UPDATE` or `DELETE` waited for a row, which then no longer fits, and its transaction goes on | Keeps the row locked until the transaction ends | Doesn't lock it |
 | A `MERGE` gives rows other keys, or adds some that others give up | In the order of its join | Rows that are there first, in the order of their key, then new ones. So either may meet a key that's still in use (`23505`) where the other doesn't |
+| `MERGE .. WHEN NOT MATCHED BY SOURCE` with a row that met a source row until someone else changed it | `RETURNING` still shows that source row | `RETURNING` shows nulls for it, as for every row without a source |
 | `MERGE .. ON` something that isn't a boolean | Takes it for one, whatever it holds | `42804` |
 | `MERGE INTO` a system table with only `DO NOTHING` | Works | `42501` |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |

@@ -887,6 +887,18 @@ def alike(statement, a, b):
     return changes_several(statement) and x[0] == y[0] == "err" and x[1:3] == y[1:3]
 
 
+def loses_its_source(a, b):
+    """Whether they have the same rows, but for cells that are null in b."""
+    left = sorted(a.split("\t|\t"))
+    for row in sorted(b.split("\t|\t"), key=lambda x: x.count("\\N")):
+        cells = row.split("\t")
+        fits = [x for x in left if len(x.split("\t")) == len(cells) and all(p == q or q == "\\N" for p, q in zip(x.split("\t"), cells))]
+        if not fits:
+            return False
+        left.remove(row if row in fits else fits[0])
+    return not left
+
+
 def goes_by_order(statement, a, b):
     """Changing keys row by row works out or not depending on which row comes first, and so does which mistake is met."""
     if not changes_several(statement):
@@ -1135,6 +1147,8 @@ def allowed(statement, a, b, before, script):
         return b.split("\t")[2]
     if b.startswith("err\t42804\targument of JOIN/ON") and without_with(statement).startswith("merge "):
         return "stock takes the ON of a MERGE for a boolean, whatever it is"
+    if "\tok\tMERGE " in a and " not matched by source " in script and loses_its_source(a, b):
+        return "RETURNING of a row that has no source any more"
     if a.startswith("err\t42P01") and b.startswith("err\t42P01") and without_with(statement).startswith("merge "):
         return "other words for a name that isn't there"
     if statement.startswith("drop ") and what_goes_along(a) == what_goes_along(b):
@@ -1353,7 +1367,7 @@ def allowed(statement, a, b, before, script):
     if own[0] == own[1] and (went[0] or went[1]) and (reason := for_those_who_waited(a, b, before, script)):
         return reason
     # Two that waited may have changed the same row by turns, or one copied what the other changed, and only now it shows.
-    changed = r"\t@\d\tok\t(?:UPDATE [1-9].*\t@\d\tok\t(?:UPDATE|INSERT 0)|INSERT 0 [1-9].*\t@\d\tok\tUPDATE) [1-9]"
+    changed = r"\t@\d\tok\t(?:(?:UPDATE|MERGE) [1-9].*\t@\d\tok\t(?:UPDATE|MERGE|INSERT 0)|INSERT 0 [1-9].*\t@\d\tok\t(?:UPDATE|MERGE)) [1-9]"
     if statement.startswith("select") and b.startswith("ok") and re.search(changed, before) and a.count("|") == b.count("|"):
         return "either of two that waited may go first"
     if statement.startswith("select") and a.startswith("ok") and b.startswith("ok") and two_were_let_go(before, script):
