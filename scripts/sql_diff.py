@@ -800,6 +800,8 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes in subscripts"
     if statement.startswith("update") and a.startswith("ok") and b.startswith("err\t2202E\tupper bound"):
         return "a slice that ends before it starts"
+    if statement.startswith("insert") and " select " in statement and a.startswith("err\t23") and b.startswith("err\t22"):
+        return "the first of two mistakes, as all rows are read before any is stored"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
