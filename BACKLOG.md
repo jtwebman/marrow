@@ -610,6 +610,15 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-1
 - do: `DO NOTHING`, `DO UPDATE` with a target or constraint, `excluded`, `WHERE` and `RETURNING`.
 - done when: many threads that insert the same keys lose nothing and never get `23505` from it, and random statements give the same as stock.
+- note: what's there is in `docs/queries.md` under "ON CONFLICT", in `pkg/run/conflict.blood` and `rival.blood`. File format 4: a row's last change can name a step of its transaction (`Txn.next_step`), which `MERGE` and `FOR UPDATE` can use too. `Store.holder` says who has a key now, and `row.change_len` what a change adds to a row: count that before writing one.
+- note: it hasn't been through the full set (Linux, the Mac, fuzzing, long crash runs), nor `scripts/compat.sh`, so `docs/compat.md` still says 6 for upserts.
+- note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock.
+
+### S6-6c `ON CONFLICT DO SELECT`
+- status: todo
+- deps: S6-6, S2-10
+- do: new in Postgres 19: gives back the row that's in the way, with `FOR UPDATE` and its kin if asked, and `WHERE`. It's refused with `0A000` until then.
+- done when: random statements give the same as stock, also while others change the same rows.
 
 ### S6-6b `MERGE`
 - status: todo
