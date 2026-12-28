@@ -4,11 +4,18 @@
 /// Every step may stop. Do it again then, with the same row: it goes on from there.
 namespace run
 
-priv struct Slab { bytes: Vec<u8>, size: u64 }
+priv struct Slab {
+    bytes: Vec<u8>
+    size: u64
+    /// How many rows came before it.
+    first: u64 = 0
+}
 
 struct Rack {
     /// The first rows. Nothing is added to these any more once something is on the tape.
     slabs: Vec<Slab>
+    /// How many slabs there were before these, whose rows nobody wants any more.
+    gone: u64
     recorder: Recorder
     /// The record that goes on the tape, how much room it has, and whether it's there.
     record: Vec<u8>
@@ -17,7 +24,7 @@ struct Rack {
     count: u64
 }
 
-fn Rack.new() -> Rack { Rack { slabs: [], recorder: Recorder.idle(), record: [], room: 0, is_packed: false, count: 0 } }
+fn Rack.new() -> Rack { Rack { slabs: [], gone: 0, recorder: Recorder.idle(), record: [], room: 0, is_packed: false, count: 0 } }
 
 fn Rack.add(mut x: Rack, s: store.Store, mut p: Purse, key: [u8], row: [types.Value]) fails { store.Stop, expr.Error } {
     if !x.is_packed {
@@ -56,8 +63,26 @@ priv fn Rack.has_slab(mut x: Rack, s: store.Store, mut p: Purse, len: u64) -> bo
     let block = s.temp_block()
     let size = std.num.max(std.num.clamp(sum, block / 8, 4 * block), len)
     if !p.take(s, size, if x.slabs.is_empty() { 0 } else { 2 * block }) { return false }
-    x.slabs.push(Slab { bytes: Vec.with_capacity(size), size })
+    x.slabs.push(Slab { bytes: Vec.with_capacity(size), size, first: x.count })
     true
+}
+
+/// Lets go of rows before this one, if they fill a slab.
+fn Rack.drop_before(mut x: Rack, mut p: Purse, row: u64) {
+    while x.slabs.len() > 1 && x.slabs[1].first <= row {
+        if (try x.slabs.remove(0)) is .Ok(b) { p.give(b.size) }
+        x.gone += 1
+    }
+}
+
+/// Lets go of all rows, for others that are of the same kind. Its readers must be closed.
+fn Rack.start_over(mut x: Rack, s: store.Store, mut p: Purse) {
+    if x.recorder.is_open() || x.slabs.is_empty() { return x.close(s, mut p) }
+    while x.slabs.len() > 1 { if (try x.slabs.pop()) is .Ok(b) { p.give(b.size) } }
+    x.slabs[0].bytes.clear()
+    x.slabs[0].first = 0
+    x.gone = 0
+    x.count = 0
 }
 
 fn Rack.drop_record(mut x: Rack, mut p: Purse) {
@@ -109,6 +134,27 @@ fn Place.from_spot(x: Spot) -> Place { Place { done: x.done, slab: x.slab, block
 
 fn Place.new() -> Place { Place { done: 0, slab: 0, block: 0, at: 0, len: 0, buf: std.bytes.Bytes.new(), is_loaded: false, has_room: false, call: .None, whole: [], room: 0 } }
 
+/// Goes to another place, whose rows are all there still. It keeps the block that it has read if that's where it goes.
+fn Place.turn_to(mut r: Place, to: Spot) requires r.call.is_none() {
+    if r.slab != to.slab || r.block != to.block { r.is_loaded = false }
+    r.done = to.done
+    r.slab = to.slab
+    r.block = to.block
+    r.at = to.at
+    r.len = 0
+    r.whole.clear()
+}
+
+/// Where the slab starts that has a row, or the last one before it.
+fn Rack.slab_with(x: Rack, row: u64) -> Option<Spot> {
+    let i = x.slabs.len()
+    while i > 0 {
+        i -= 1
+        if x.slabs[i].first <= row { return .Some(Spot { done: x.slabs[i].first, slab: x.gone + i, block: 0, at: 0 }) }
+    }
+    .None
+}
+
 /// Moves on to the next row. False if there's none yet. If it stops, do it again.
 fn Rack.next(mut x: Rack, s: store.Store, mut r: Place, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
     if r.done == x.count { return false }
@@ -117,14 +163,15 @@ fn Rack.next(mut x: Rack, s: store.Store, mut r: Place, mut p: Purse) -> bool fa
         r.len = 0
         r.whole.clear()
     }
-    while r.slab < x.slabs.len() {
-        if r.at < x.slabs[r.slab].bytes.len() {
-            r.len = record_len(x.slabs[r.slab].bytes.view_of()[r.at..])
+    let end = x.gone + x.slabs.len()
+    while r.slab < end {
+        if r.at < x.slabs[r.slab - x.gone].bytes.len() {
+            r.len = record_len(x.slabs[r.slab - x.gone].bytes.view_of()[r.at..])
             r.done += 1
             return true
         }
         r.slab += 1
-        r.at = if r.slab == x.slabs.len() { store.TEMP_HEAD } else { 0 }
+        r.at = if r.slab == end { store.TEMP_HEAD } else { 0 }
     }
     if r.at == 0 { r.at = store.TEMP_HEAD }
     x.next_on_tape(s, mut r, mut p)?
@@ -187,7 +234,7 @@ priv fn Rack.load(mut x: Rack, s: store.Store, mut r: Place, mut p: Purse) fails
 /// The reader's row.
 @inline fn Rack.record(x: Rack, r: Place) -> [u8] from { x, r } {
     if r.len == 0 { return r.whole.view_of() }
-    let bytes: [u8] = if r.slab < x.slabs.len() { x.slabs[r.slab].bytes } else if r.block < x.recorder.tape.blocks.len() { r.buf } else { x.recorder.out }
+    let bytes: [u8] = if r.slab < x.gone + x.slabs.len() { x.slabs[r.slab - x.gone].bytes } else if r.block < x.recorder.tape.blocks.len() { r.buf } else { x.recorder.out }
     bytes[r.at..r.at + r.len]
 }
 

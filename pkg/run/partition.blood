@@ -1,0 +1,175 @@
+/// The rows that a window function sees: one partition after another, whose rows come in sorted.
+///
+/// They go on a reel only as far as somebody asks, and leave it once nobody can want them any more. So a running total or a
+/// moving average takes little memory, however long a partition is, and what needs all of it goes through the temporary
+/// file.
+namespace run
+
+struct Partition {
+    input: Vec<Work>
+    batch: Batch
+    at: u64
+    ended: bool
+    reel: Reel
+    /// What pays for the keys.
+    purse: Purse
+    /// The next row's keys: what tells partitions apart, and what tells peers apart with the end of each of its values. Then
+    /// the numbers that go on the reel with it.
+    key: Vec<u8>
+    order: Vec<u8>
+    ends: Vec<u64>
+    marks: Vec<u8>
+    is_keyed: bool
+    is_marked: bool
+    /// The same keys of the last row on the reel.
+    last_key: Vec<u8>
+    last_order: Vec<u8>
+    last_ends: Vec<u64>
+    /// Its peers, for each of `Windowing.peers`.
+    last: Vec<Peers>
+    /// It has no more rows than those on the reel.
+    is_whole: bool
+}
+
+/// The rows that are alike in what a window sorts by: where they start, and how many such groups were before them.
+@derive(Copy)
+struct Peers { start: u64, group: u64 }
+
+fn Partition.new(steps: Steps, p: Windowing, x: With, share: u64) -> Partition {
+    let bytes = batch_size(share)
+    let rest = share.saturating_sub(bytes)
+    Partition {
+        input: [Work.new(steps, p.from, x, share)], batch: Batch.of(steps.at_once, bytes), at: 0, ended: false, reel: Reel.new(Purse.new(rest / 4 * 3), p.jumps()), purse: Purse.new(rest / 8)
+        key: [], order: [], ends: [], marks: [], is_keyed: false, is_marked: false, last_key: [], last_order: [], last_ends: [], last: Vec.filled(p.peers.len(), Peers { start: 0, group: 0 }), is_whole: false
+    }
+}
+
+fn Partition.close(mut k: Partition, s: store.Store) {
+    k.input[0].close(s)
+    k.batch.clear(s)
+    k.reel.close(s)
+    k.key = []
+    k.order = []
+    k.last_key = []
+    k.last_order = []
+    k.purse.close(s)
+}
+
+fn Partition.settle(mut k: Partition, s: store.Store) {
+    k.input[0].settle(s)
+    k.reel.purse.settle(s)
+    k.purse.settle(s)
+}
+
+/// Whether there's nothing after it.
+fn Partition.is_last(k: Partition) -> bool { k.ended && !k.is_keyed }
+
+/// Turns to the next one. The reel's readers must be closed.
+fn Partition.start_over(mut k: Partition, s: store.Store) {
+    k.is_whole = false
+    k.reel.start_over(s)
+}
+
+/// Whether it has a row with this number. Reads on until that's known. If it stops, do it again.
+fn Partition.has_row(mut k: Partition, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With, row: u64) -> bool fails { store.Stop, expr.Error } {
+    while k.reel.count() <= row {
+        if k.is_whole || !k.read_one(s, mut w, v, mut h, steps, p, x)? { return false }
+        k.reel.rest()?
+    }
+    true
+}
+
+/// How many rows it has.
+fn Partition.count(mut k: Partition, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With) -> u64 fails { store.Stop, expr.Error } {
+    let _ = k.has_row(s, mut w, v, mut h, steps, p, x, std.u64.MAX)?
+    k.reel.count()
+}
+
+/// Puts another row on the reel. False if there's none that belongs there.
+priv fn Partition.read_one(mut k: Partition, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With) -> bool fails { store.Stop, expr.Error } {
+    while !k.is_keyed {
+        if k.at < k.batch.rows {
+            k.read_keys(s, p)?
+            k.is_keyed = true
+            break
+        }
+        if k.ended {
+            k.is_whole = true
+            return false
+        }
+        k.batch.clear(s)
+        k.at = 0
+        k.ended = !k.input[0].step(s, mut w, v, mut h, steps, p.from, x, mut k.batch)?
+    }
+    if !k.is_marked {
+        if k.reel.count() > 0 && k.key != k.last_key {
+            k.is_whole = true
+            return false
+        }
+        k.mark(p)
+        k.is_marked = true
+    }
+    k.reel.rack.add(s, mut k.reel.purse, k.marks, k.batch.row(k.at))?
+    k.at += 1
+    k.is_keyed = false
+    k.is_marked = false
+    true
+}
+
+/// Puts what the next row goes by in `key` and `order`.
+priv fn Partition.read_keys(mut k: Partition, s: store.Store, p: Windowing) fails { expr.Error } {
+    k.key.clear()
+    k.order.clear()
+    k.ends.clear()
+    if k.purse.is_loaded() { k.purse.let_go(long(k.last_key) + long(k.last_order)) }
+    let row = k.batch.row(k.at)
+    for c in p.partition { k.purse.push_key(s, mut k.key, row[c.column], c.order, c.text)? }
+    for c in p.order {
+        k.purse.push_key(s, mut k.order, row[c.column], c.order, c.text)?
+        k.ends.push(k.order.len())
+    }
+}
+
+/// What a key takes that's kept, if it's a big one.
+priv fn long(key: Vec<u8>) -> u64 { if key.len() < expr.BIG { 0 } else { key.len() } }
+
+/// Works out who the row's peers are, and puts that in `marks`.
+priv fn Partition.mark(mut k: Partition, p: Windowing) {
+    let number = k.reel.count()
+    k.marks.clear()
+    for i in 0..p.peers.len() {
+        let count = p.peers[i]
+        if number == 0 { k.last[i] = Peers { start: 0, group: 0 } } else if count > 0 {
+            if !std.bytes.eq(k.order[..k.ends[count - 1]], k.last_order[..k.last_ends[count - 1]]) { k.last[i] = Peers { start: number, group: k.last[i].group + 1 } }
+        }
+        k.marks.push_u64_le(k.last[i].start)
+        k.marks.push_u64_le(k.last[i].group)
+    }
+    if number == 0 { std.mem.swap(mut k.key, mut k.last_key) }
+    std.mem.swap(mut k.order, mut k.last_order)
+    std.mem.swap(mut k.ends, mut k.last_ends)
+}
+
+/// Of the reader's row, by the place in `Windowing.peers`.
+fn Reel.peers(x: Reel, c: Cursor, i: u64) -> Peers { Peers { start: x.mark(c, 2 * i), group: x.mark(c, 2 * i + 1) } }
+
+// ---- looking for a row ----
+
+/// Looks for the first row that's past something. It never has to go back while the current row moves on.
+struct Scout { cursor: Cursor, at: u64 }
+
+fn Scout.new() -> Scout { Scout { cursor: Cursor.new(), at: 0 } }
+
+fn Scout.close(mut x: Scout, s: store.Store, mut reel: Reel) {
+    x.cursor.close(s, mut reel)
+    x.at = 0
+}
+
+/// Finds the first row from where it is whose group has at least this number, or the end.
+fn Partition.find_group(mut k: Partition, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Windowing, x: With, mut scout: Scout, peers: u64, group: u64) fails { store.Stop, expr.Error } {
+    while k.has_row(s, mut w, v, mut h, steps, p, x, scout.at)? {
+        k.reel.go_to(s, mut scout.cursor, scout.at)?
+        if k.reel.peers(scout.cursor, peers).group >= group { return }
+        scout.at += 1
+    }
+}

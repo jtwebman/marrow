@@ -31,6 +31,7 @@ import advice_scripts
 import chance_scripts
 import composite_scripts
 import whole_scripts
+import window_scripts
 import enum_scripts
 import system_scripts
 import types_diff
@@ -626,6 +627,7 @@ KINDS = {
     "locks": (lock_scripts, 2),
     "composite": (composite_scripts, 2),
     "whole": (whole_scripts, 2),
+    "windows": (window_scripts, 3),
 }
 
 
