@@ -7,6 +7,7 @@ import random
 import socket
 import struct
 import sys
+import time
 from collections import Counter
 
 INT2, INT4, INT8, FLOAT8, NUMERIC, TEXT, VARCHAR, BPCHAR, BOOL, TS, TSTZ, UUID = 21, 23, 20, 701, 1700, 25, 1043, 1042, 16, 1114, 1184, 2950
@@ -233,7 +234,15 @@ def main():
             all, show = batch(r, known)
             shown += show
             sent += len(all)
-            a, b = stock.ask(all), ours.ask(all)
+            try:
+                a = stock.ask(all)
+            except (EOFError, ConnectionResetError):
+                print("stock hung up after:", *shown[-20:], "", sep="\n")
+                time.sleep(3)
+                stock, ours = (Side(int(p)) for p in sys.argv[3:5])
+                reasons["stock hung up"] += 1
+                break
+            b = ours.ask(all)
             if a == b:
                 kinds.update(x[0] for x in a)
                 continue

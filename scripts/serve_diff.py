@@ -103,10 +103,10 @@ def main():
                     s = statements[min(k, len(statements) - 1)]
                     # In binary, 1.50 and 1.5 can't be told to be equal here, so which came first is left to the text runs.
                     if not alike(s, x, y) and not (how and rows_sorted(x) == rows_sorted(y)):
-                        why[allowed(s, x, y, said, sent)] += 1
+                        why[allowed(s, x, y, said, sent) or ""] += 1
             else:
                 last = [z for z in b if z.startswith("err")]
-                why[allowed(text, "", last[-1], said, sent) if last else ""] += 1
+                why[allowed(text, "", last[-1], said, sent) or "" if last else ""] += 1
             if not why:
                 continue
             if "" not in why:

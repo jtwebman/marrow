@@ -777,6 +777,14 @@ def statement(n):
         return group("prepare", word(n["name"]), *map(type_name, n["argtypes"] or []), statement(n["query"]))
     if kind == "EXECUTESTMT":
         return group("execute", word(n["name"]), *exprs(n["params"]))
+    if kind == "DECLARECURSORSTMT":
+        options = [":" + x for i, x in enumerate(("binary", "scroll", "no-scroll", "insensitive", "asensitive", "hold")) if int(n["options"]) >> i & 1]
+        return group("declare", word(n["portalname"]), *options, statement(n["query"]))
+    if kind == "FETCHSTMT":
+        way = (":forward", ":backward", ":absolute", ":relative")[int(n["direction"])]
+        return group("move" if n["ismove"] == "true" else "fetch", word(n["portalname"]), way, ":all" if n["howMany"] == str(2**63 - 1) else n["howMany"])
+    if kind == "CLOSEPORTALSTMT":
+        return "(close-all)" if n["portalname"] is None else group("close", word(n["portalname"]))
     if kind == "DEALLOCATESTMT":
         return "(deallocate-all)" if n["isall"] == "true" else group("deallocate", word(n["name"]))
     if kind == "DISCARDSTMT":
