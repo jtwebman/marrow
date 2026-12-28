@@ -1,0 +1,172 @@
+/// UPDATE .. FROM and DELETE .. USING: which rows to change, and with which rows of the other tables.
+///
+/// The whole join is done first, under the statement's snapshot. Its rows are put in order by the changed table's key, so
+/// that the matches of each row are together. A row is changed with the first of its matches that's still one when its
+/// turn comes, and the others don't count.
+namespace run
+
+/// How a change reads other tables. The last step gives the `key` values that make up the changed row's key, and then those of the other tables' columns that the change needs.
+struct Joined { steps: Vec<Step>, key: u64, has_number: bool }
+
+/// The places of the other tables' values, in the change's own programs.
+const OTHERS: u32 = 4
+
+@derive(Copy)
+priv enum Finding { Joining, Sorting, Handing }
+
+/// The matches at work.
+struct Matches {
+    now: Finding
+    work: Work
+    batch: Batch
+    next: u64
+    ended: bool
+    /// The match that's on its way to the sorter, if `is_held`.
+    key: Vec<u8>
+    row: Vec<types.Value>
+    is_held: bool
+    sorter: Sorter
+    /// The current match hasn't been used yet, and its values are in `row`.
+    has_next: bool
+    /// The row was changed, or is gone: its other matches don't count.
+    is_settled: bool
+    has_row: bool
+}
+
+fn Matches.new(j: Joined, x: With, mut p: Purse) -> Matches {
+    let share = x.most_memory / (holders(j.steps) + 2)
+    p.most = share
+    Matches {
+        now: .Joining, work: Work.new(j.steps, j.steps.len() - 1, x, share), batch: Batch.new(), next: 0, ended: false, key: [], row: [], is_held: false
+        sorter: Sorter.new(.None), has_next: false, is_settled: false, has_row: false
+    }
+}
+
+fn Matches.close(mut m: Matches, s: store.Store, mut p: Purse) {
+    m.work.close(s)
+    m.sorter.close(s, mut p)
+}
+
+/// Gathers all matches. If it stops, do it again.
+priv fn Matches.gather(mut m: Matches, s: store.Store, mut w: store.Worker, v: store.View, j: Joined, x: With, mut p: Purse) fails { store.Stop, expr.Error } {
+    while m.now is .Joining {
+        if !m.is_held {
+            if m.next == m.batch.rows {
+                if m.ended {
+                    m.work.close(s)
+                    m.now = .Sorting
+                    break
+                }
+                m.batch.clear()
+                m.next = 0
+                m.ended = !m.work.step(s, mut w, v, j.steps, j.steps.len() - 1, x, mut m.batch)?
+                continue
+            }
+            m.key.clear()
+            m.row.clear()
+            let values: [types.Value] = m.batch.row(m.next)
+            if j.has_number && values[0] is .Int8(n) { m.key = number_key(n.to_u64()) } else { for i in 0..j.key { values[i].push_key(mut m.key, types.ASC) } }
+            for i in j.key..values.len { m.row.push(values[i].clone()) }
+            m.next += 1
+            m.is_held = true
+        }
+        m.sorter.add(s, mut p, mut m.key, mut m.row)?
+        m.is_held = false
+    }
+    if m.now is .Sorting {
+        m.sorter.finish(s, mut p)?
+        m.now = .Handing
+    }
+}
+
+/// Moves on to the next match that may count: its values are in `row`, and `key` tells for which row. False if there is
+/// none. If it stops, do it again.
+fn Matches.advance(mut m: Matches, s: store.Store, mut w: store.Worker, v: store.View, j: Joined, x: With, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
+    m.gather(s, mut w, v, j, x, mut p)?
+    let turns: u64 = 0
+    while !m.has_next {
+        if turns == A_LOT { fail .Again }
+        turns += 1
+        if !m.sorter.next(s)? { return false }
+        if m.has_row && m.is_settled && m.sorter.key() == m.key { continue }
+        m.batch.clear()
+        if !m.sorter.hand_out(mut m.batch) { fail damaged_file() }
+        m.batch.take(0, mut m.row)
+        m.has_next = true
+    }
+    true
+}
+
+/// Whether the current match is for the same row as the one before.
+fn Matches.is_same(m: Matches) -> bool { m.has_row && m.sorter.key() == m.key }
+
+/// Turns to the row of the current match.
+fn Matches.turn(mut m: Matches) {
+    m.key = m.sorter.key().to_vec()
+    m.has_row = true
+    m.is_settled = false
+}
+
+/// Checks a FROM or USING, the WHERE and RETURNING.
+fn check_edit(mut b: expr.Binder, ast: sql.Ast, id: sql.Id<sql.From>, list: sql.List<sql.From>, target: Shape, sources: Sources, filter: Option<sql.Id<sql.Expr>>, returning: Option<sql.Returning>) -> (Froms, Option<expr.Bound>, Option<Targets>) fails { expr.Error } {
+    let f = Froms.new()
+    let item = f.add_target(mut b, target, named(ast, id, target)?)
+    b.see(item)?
+    f.read(mut b, ast, list, sources)?
+    let condition: Option<expr.Bound> = if filter is .Some(x) { .Some(b.condition(x, .Where)?) } else { .None }
+    if returning is .Some(r) {
+        for i in 0..r.names.len {
+            let x = ast.row_name(ast.item(r.names, i))
+            let name = ast.text(x.name).to_owned()
+            if b.has_named(name) { fail refused_at("42712", "table name \"$name\" specified more than once", ast.position(x.at)) }
+        }
+    }
+    b.scope.returning = returning_tables(ast, id, target, returning)?
+    b.see_returned(item)
+    let returned = check_returning(mut b, ast, returning)?
+    (f, condition, returned)
+}
+
+/// Makes the change read the other tables. `base` is how many tables there are beside those of RETURNING.
+fn Edit.join(mut e: Edit, t: expr.Tree, move f: Froms, filter: Option<expr.Bound>, base: u64) fails { expr.Error } {
+    let p = Planner.new(t, move f)?
+    p.take_filter(filter)?
+    if filter is .Some(x) { e.filter = .Some(t.compile(x, .Filter)?) }
+    let all: Vec<expr.Place> = []
+    for (_, q) in e.set { q.add_columns(mut all) }
+    if e.filter is .Some(q) { q.add_columns(mut all) }
+    if e.returned is .Some(r) { for q in r.values { q.add_columns(mut all) } }
+    let others: Vec<expr.Place> = []
+    for x in all { if x.table > 0 && x.table.to_u64() < base { others.push(x) } }
+    let shape = e.target.shape
+    let wanted: Vec<expr.Place> = []
+    for column in shape.key { wanted.push(expr.Place { table: 0, column }) }
+    if wanted.is_empty() { wanted.push(expr.Place { table: 0, column: ROW_NUMBER }) }
+    let key = wanted.len()
+    for x in others { wanted.push(x) }
+    let steps = (move p).finish(wanted)?
+    for i in 0..e.set.len() {
+        let (column, q) = e.set[i].clone()
+        q.move_columns { x => place_in_edit(others, x, base) }
+        e.set[i] = (column, q)
+    }
+    if e.filter is .Some(x) {
+        let q = x.clone()
+        q.move_columns { y => place_in_edit(others, y, base) }
+        e.filter = .Some(q)
+    }
+    if e.returned is .Some(x) {
+        let r = x.clone()
+        for i in 0..r.values.len() { r.values[i].move_columns { y => place_in_edit(others, y, base) } }
+        r.base = 1
+        e.returned = .Some(r)
+    }
+    e.joined = .Some(Joined { steps: move steps, key, has_number: shape.key.is_empty() })
+}
+
+/// Changes without other tables have their own columns as table 0, and those of RETURNING from 1 on.
+priv fn place_in_edit(others: [expr.Place], x: expr.Place, base: u64) -> expr.Place {
+    if x.table == 0 { return x }
+    if x.table.to_u64() < base { return expr.Place { table: OTHERS, column: found_at(others, x).column } }
+    expr.Place { table: x.table - base.to_u32() + 1, column: x.column }
+}

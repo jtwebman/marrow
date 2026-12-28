@@ -98,7 +98,13 @@ pub struct Tree {
 /// Checks the expressions of one query, in the order Postgres does: the first mistake is the one reported.
 pub struct Binder {
     ast: view sql.Ast
-    scope: view Scope
+    pub scope: Scope
+    /// The rest of this is for queries with joins: every table and join so far, those that expressions can name now and
+    /// in RETURNING, and which tables may be missing from a row.
+    entries: Vec<Entry>
+    sees: Vec<Visible>
+    returns: Vec<Visible>
+    nulled: Vec<bool>
     /// For literals such as 'now' and '2020-01-01 00:00' as a timestamptz.
     env: view types.Env
     all: Nodes
@@ -123,7 +129,7 @@ pub struct Binder {
 
 pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) -> Binder {
     Binder {
-        ast, scope, env, all: Nodes {}, calls: [], slots: 0, params: params.clone(), uses: [], part: .Target, within: 0
+        ast, scope: scope.clone(), entries: [], sees: [], returns: [], nulled: [], env, all: Nodes {}, calls: [], slots: 0, params: params.clone(), uses: [], part: .Target, within: 0
         aggregate_at: .None, column: .None, columns: 0, plain: Map.new(), warnings: []
     }
 }
@@ -211,7 +217,7 @@ pub fn Binder.column(mut b: Binder, place: Place, at: u32) -> Bound {
 /// The table that a value is read from as it is, and the column's number in it from 1. Both are 0 for anything else.
 pub fn Binder.origin(b: Binder, v: Bound) -> (u32, u32) {
     match b.node(v.node).kind {
-        .Column(place) => {
+        .Column { place, .. } => {
             let id = b.scope.table(place.table.to_u64()).id
             if id == 0 { (0, 0) } else { (id, place.column + 1) }
         }
@@ -244,7 +250,7 @@ pub fn Binder.same(b: Binder, x: Bound, y: Bound) -> bool {
 /// In a query with aggregates and no GROUP BY, refuses columns outside of them. Give the outputs first, then HAVING.
 pub fn Binder.check_grouping(b: Binder, xs: [Bound]) fails { Error } {
     for x in xs {
-        if x.column is .Some(node) && b.node(node).kind is .Column { place } {
+        if x.column is .Some(node) && b.node(node).kind is .Column { place, .. } {
             let name = qualified_name(b.scope, place)
             fail b.error("42803", "column \"$name\" must appear in the GROUP BY clause or be used in an aggregate function", b.at(node))
         }
@@ -274,12 +280,12 @@ pub fn Binder.finish(move b: Binder) -> Tree fails { Error } {
 }
 
 /// The column that the whole expression is, if it's nothing more.
-pub fn Tree.place(t: Tree, x: Bound) -> Option<Place> { if t.all.nodes[x.node].kind is .Column { place } { .Some(place) } else { .None } }
+pub fn Tree.place(t: Tree, x: Bound) -> Option<Place> { if t.all.nodes[x.node].kind is .Column { place, .. } { .Some(place) } else { .None } }
 
 /// Every column that was named, once each.
 pub fn Tree.columns(t: Tree) -> Vec<Place> {
     let out: Vec<Place> = []
-    for n in t.all.nodes { if n.kind is .Column { place } && !out.contains(place) { out.push(place) } }
+    for n in t.all.nodes { if n.kind is .Column { place, .. } && !out.contains(place) { out.push(place) } }
     out
 }
 
@@ -306,7 +312,7 @@ fn Binder.error(b: Binder, code: str, message: str, at: u32) -> Error { broken(c
 
 fn Binder.cannot(b: Binder, feature: str, at: u32) -> Error { unsupported(feature, b.ast.position(at)) }
 
-priv fn Binder.moved_to(b: Binder, e: Error, at: u32) -> Error { Error { position: b.ast.position(at), ..e.clone() } }
+fn Binder.moved_to(b: Binder, e: Error, at: u32) -> Error { Error { position: b.ast.position(at), ..e.clone() } }
 
 priv fn Binder.value_error(b: Binder, e: types.Error, at: u32) -> Error { placed(e, b.ast.position(at)) }
 
@@ -341,6 +347,7 @@ fn Binder.expr(mut b: Binder, id: sql.Id<sql.Expr>) -> u32 fails { Error } {
         .Array { items } => b.array(items, .None, types.NO_TYPMOD, n.at)?
         .Access { base, steps } => b.access(base, steps, n.at)?
         .AnyArray { arg, op, all, array } => b.any_array(arg, op, all, array, n.at)?
+        .Builtin { function, args } if !(function is .SystemUser | .PgCollationFor) => b.builtin(function, args, n.at)?
         _ => b.refuse(n)?
     }
 }
@@ -394,13 +401,14 @@ priv fn Binder.column_ref(mut b: Binder, names: sql.Names, star: bool, at: u32) 
     if star { fail b.cannot("whole rows as a value", at) }
     if names.len > 3 { fail b.cannot("names with more than three parts", at) }
     // Finding the character takes a walk through the query, so only for an error.
+    if !b.visible(b.part).is_empty() { return try { b.find_joined(names, at)? } catch { e => fail b.moved_to(e, at) } }
     let place = try { b.find(names)? } catch { e => fail b.moved_to(e, at) }
     b.column_node(place, at)
 }
 
 fn Binder.column_node(mut b: Binder, place: Place, at: u32) -> u32 {
     let c = column_at(b.scope, place)
-    let id = put(mut b.all, Node { kind: .Column(place), of: .Some(c.of), typmod: c.typmod, start: at })
+    let id = put(mut b.all, Node { kind: .Column { place, nulled: b.nulled.get_cloned(place.table.to_u64()) ?? false }, of: .Some(c.of), typmod: c.typmod, start: at })
     if b.within == 0 && b.column is .None { b.column = .Some(id) }
     b.columns += 1
     id
@@ -440,7 +448,7 @@ priv fn Binder.logic(mut b: Binder, raw: sql.List<sql.Expr>, every: bool, at: u3
 }
 
 /// AND or OR of conditions that are already boolean.
-priv fn Binder.joined(mut b: Binder, args: [u32], every: bool, at: u32) -> u32 {
+fn Binder.joined(mut b: Binder, args: [u32], every: bool, at: u32) -> u32 {
     let list = put_ids(mut b.all, args)
     b.add(if every { .And(list) } else { .Or(list) }, .Bool, leftmost(at, b.at(args[0])))
 }
@@ -614,7 +622,7 @@ priv fn Binder.like(mut b: Binder, kind: sql.Like, arg: sql.Id<sql.Expr>, raw: s
 
 priv fn Binder.like_escape(mut b: Binder, pattern: u32, escape: u32, at: u32) -> u32 fails { Error } {
     let args = [pattern, escape]
-    let s = b.function("like_escape", "pg_catalog.like_escape", args, at)?
+    let s = b.function("like_escape", "pg_catalog.like_escape", args, [], at)?
     b.plain_call(s, args, "like_escape", at)?
 }
 
@@ -623,9 +631,9 @@ priv fn Binder.session(mut b: Binder, value: sql.SessionValue, precision: i32, a
     let (of, name): (types.Type, str) = match value {
         .CurrentTimestamp => (.Timestamptz, "")
         .LocalTimestamp => (.Timestamp, "")
-        .CurrentDate => (.Text, "CURRENT_DATE")
+        .CurrentDate => (.Date, "")
         .CurrentTime => (.Text, "CURRENT_TIME")
-        .LocalTime => (.Text, "LOCALTIME")
+        .LocalTime => (.Time, "")
         .CurrentRole => (.Text, "CURRENT_ROLE")
         .CurrentUser => (.Text, "CURRENT_USER")
         .SessionUser => (.Text, "SESSION_USER")
@@ -675,7 +683,7 @@ fn Binder.coerce(mut b: Binder, id: u32, to: types.Type, typmod: i32, context: t
     let n = b.node(id)
     let explicit = context is .Explicit
     let .Some(from) = n.of else {
-        let typed = if n.kind is .Param { number } { b.type_param(id, number, to, at)? } else { b.type_literal(id, to)? }
+        let typed = if n.kind is .Param { number } { b.type_param(id, number, to, at)? } else { b.type_literal(id, to, typmod)? }
         return .Some(if typmod == types.NO_TYPMOD { typed } else { b.add_cast(typed, to, typmod, explicit, at) })
     }
     // A written cast to `varchar` takes the length off a `varchar(5)`.
@@ -686,16 +694,16 @@ fn Binder.coerce(mut b: Binder, id: u32, to: types.Type, typmod: i32, context: t
     .Some(b.add_cast(id, to, typmod, explicit, at))
 }
 
-priv fn Binder.add_cast(mut b: Binder, arg: u32, to: types.Type, typmod: i32, explicit: bool, at: u32) -> u32 {
+fn Binder.add_cast(mut b: Binder, arg: u32, to: types.Type, typmod: i32, explicit: bool, at: u32) -> u32 {
     put(mut b.all, Node { kind: .Cast { arg, explicit }, of: .Some(to), typmod, start: leftmost(at, b.at(arg)) })
 }
 
-/// An untyped literal is read as the type wanted, right away.
-priv fn Binder.type_literal(mut b: Binder, id: u32, to: types.Type) -> u32 fails { Error } {
+/// An untyped literal is read as the type wanted, right away. Only an interval needs its modifier for that: `interval '1' day`.
+priv fn Binder.type_literal(mut b: Binder, id: u32, to: types.Type, typmod: i32) -> u32 fails { Error } {
     let n = b.node(id)
     let .Const { value } = n.kind else { return id }
     let v: types.Value = if b.all.consts[value] is .Text(s) {
-        try { types.Value.parse(to, s, types.NO_TYPMOD, b.env)? } catch { e => fail b.value_error(e, n.start) }
+        try { types.Value.parse(to, s, if to is .Interval { typmod } else { types.NO_TYPMOD }, b.env)? } catch { e => fail b.value_error(e, n.start) }
     } else {
         .Null
     }
@@ -718,7 +726,7 @@ priv fn Binder.wrong_argument(b: Binder, what: str, want: types.Type, id: u32) -
     b.error("42804", "argument of $what must be type ${want.name()}, not type ${shown_type(b.node(id).of)}", b.at(id))
 }
 
-priv fn Binder.to_bool(mut b: Binder, id: u32, what: str) -> u32 fails { Error } {
+fn Binder.to_bool(mut b: Binder, id: u32, what: str) -> u32 fails { Error } {
     if b.node(id).of is .Some(.Bool) { return id }
     b.coerce(id, .Bool, types.NO_TYPMOD, .Assignment, sql.NOWHERE)? ?? fail b.wrong_argument(what, .Bool, id)
 }
@@ -872,18 +880,18 @@ priv fn Binder.other_operator(mut b: Binder, name: str, s: Signature, left: Opti
     let list = put_ids(mut b.all, args)
     // Next to a null, `||` leaves an array as it is.
     let strict = !(sources[s.source] is "array_append" | "array_prepend" | "array_cat")
-    b.add(.Call { function, args: list, strict, fixed: true }, of, start)
+    b.add(.Call { function, args: list, strict, fixed: !(of is .Timestamptz) }, of, start)
 }
 
 /// What an operator does as a node of its own, or `.None` when it has none.
 priv fn kind_of_operator(name: str, s: Signature, left: u8) -> Option<Kind> {
     if type_of(s.result) is .None || type_of(s.args[1]) is .None { return .None }
-    if left == NO_ARG { return match name { "-" => .Some(.Negate(0)), "+" => .Some(.Same(0)), _ => .None } }
+    if left == NO_ARG { return match name { "-" if !(type_of(s.result) is .Some(.Interval)) => .Some(.Negate(0)), "+" => .Some(.Same(0)), _ => .None } }
     if type_of(s.args[0]) is .None { return .None }
     let compare: Option<Comparison> = match name { "=" => .Some(.Eq), "<>" => .Some(.Ne), "<" => .Some(.Lt), "<=" => .Some(.Le), ">" => .Some(.Gt), ">=" => .Some(.Ge), _ => .None }
     if compare is .Some(op) { return .Some(.Compare { op, left: 0, right: 0 }) }
     let arith: Option<types.Op> = match name { "+" => .Some(.Add), "-" => .Some(.Sub), "*" => .Some(.Mul), "/" => .Some(.Div), "%" => .Some(.Rem), _ => .None }
-    if arith is .Some(op) { return .Some(.Arith { op, left: 0, right: 0 }) }
+    if arith is .Some(op) && type_of(s.result) is .Some(.Int2 | .Int4 | .Int8 | .Float4 | .Float8 | .Numeric) && !(type_of(s.args[1]) is .Some(.Date)) { return .Some(.Arith { op, left: 0, right: 0 }) }
     match name {
         "||" if type_of(s.result) is .Some(.Text) => .Some(.Concat { left: 0, right: 0 })
         "~~" => .Some(.Like { fold: .Exact, negated: false, text: 0, pattern: 0 })
@@ -945,17 +953,23 @@ priv fn read_type(ast: sql.Ast, t: sql.TypeName, env: types.Env) -> TypeOf fails
         .Char | .AnyChar => .Some(.Bpchar)
         .Timestamp => .Some(.Timestamp)
         .TimestampTz => .Some(.Timestamptz)
+        .Time => .Some(.Time)
+        .Interval { .. } => .Some(.Interval)
         .Named(names) => named_type(ast, names, t.dimensions > 0)?
         _ => .None
     }
     let .Some(of) = known else { fail unsupported("type ${base_name(ast, t.base)}", 0) }
     if t.set_of { fail unsupported("SETOF", 0) }
+    if t.base is .Interval { fields, precision } {
+        let m = types.Modifier.of_interval(fields, precision) catch { e => fail value_error(e) }
+        return TypeOf { of: arrayed(of, t), typmod: m.typmod, warning: m.warning.clone() }
+    }
     if t.mods.len == 0 {
         // `char` is `char(1)`. In front of a literal it's `.AnyChar`, which has no limit.
         let m = types.Modifier.of(of, if t.base is .Char { [1] } else { [] }) catch { e => fail value_error(e) }
         return TypeOf { of: arrayed(of, t), typmod: m.typmod }
     }
-    if !(of is .Numeric | .Varchar | .Bpchar | .Timestamp | .Timestamptz) { fail value_error(.NoModifier { of }) }
+    if !(of is .Numeric | .Varchar | .Bpchar | .Timestamp | .Timestamptz | .Time) { fail value_error(.NoModifier { of }) }
     let mods: Vec<i32> = []
     for i in 0..t.mods.len {
         let text: str = match ast.expr(ast.item(t.mods, i)) {
@@ -1002,31 +1016,40 @@ priv fn base_name(ast: sql.Ast, base: sql.BaseType) -> str {
         .Json => "json"
         .Bit | .AnyBit => "bit"
         .Varbit => "bit varying"
-        .Time => "time without time zone"
-        .TimeTz => "time with time zone"
-        _ => "interval"
+        _ => "time with time zone"
     }
 }
 
 // ---- functions ----
 
-/// Picks the function to call, or says why there's none. `shown` is its name as written.
-priv fn Binder.function(b: Binder, name: str, shown: str, args: [u32], at: u32) -> Shape fails { Error } {
+/// `EXTRACT(year FROM x)`, `x AT TIME ZONE y` and others with a syntax of their own.
+priv fn Binder.builtin(mut b: Binder, function: sql.Builtin, raw: sql.List<sql.Expr>, at: u32) -> u32 fails { Error } {
+    let args: Vec<u32> = []
+    for i in 0..raw.len { args.push(b.expr(b.ast.item(raw, i))?) }
+    let name = function.name()
+    let s = b.function(name, "pg_catalog.$name", args, [], at)?
+    b.plain_call(s, args, name, at)?
+}
+
+/// Picks the function to call, or says why there's none. `shown` is its name as written. The last arguments may have names.
+priv fn Binder.function(b: Binder, name: str, shown: str, args: [u32], names: [str], at: u32) -> Shape fails { Error } {
     let codes: Vec<u8> = []
     let list: str = ""
-    for id in args {
-        if !codes.is_empty() { list.push(", ") }
-        codes.push(code_of(b.node(id).of))
-        list.push(shown_type(b.node(id).of))
+    for i in 0..args.len() {
+        if i > 0 { list.push(", ") }
+        if i + names.len() >= args.len() { list.push("${names[i + names.len() - args.len()]} => ") }
+        codes.push(code_of(b.node(args[i]).of))
+        list.push(shown_type(b.node(args[i]).of))
     }
     let missing = "function $shown($list) does not exist"
-    match choose_function(name, codes) {
+    match choose_function(name, codes, names) {
         .Found(s) => s
         .Ambiguous => {
             let e = b.error("42725", "function $shown($list) is not unique", at)
             fail hinted(detailed(move e, "Could not choose a best candidate function."), "You might need to add explicit type casts.")
         }
         .NoCount => fail detailed(b.error("42883", missing, at), "No function of that name accepts the given number of arguments.")
+        .NoArguments => fail detailed(b.error("42883", missing, at), "No function of that name accepts the given argument names.")
         .NoTypes => {
             let e = b.error("42883", missing, at)
             fail hinted(detailed(move e, "No function of that name accepts the given argument types."), "You might need to add explicit type casts.")
@@ -1054,7 +1077,19 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
     b.aggregate_at = .None
     if kind.is_some() { b.within += 1 }
     let args: Vec<u32> = []
-    for i in 0..c.args.len { args.push(b.expr(b.ast.item(c.args, i))?) }
+    let names: Vec<str> = []
+    for i in 0..c.args.len {
+        let n = b.ast.node(b.ast.item(c.args, i))
+        if n.expr is .Named { name: raw, arg } {
+            let given: str = b.ast.text(raw).to_owned()
+            if names.contains(given) { fail b.error("42601", "argument name \"$given\" used more than once", n.at) }
+            names.push(given)
+            args.push(b.expr(arg)?)
+            continue
+        }
+        if !names.is_empty() { fail b.error("42601", "positional argument cannot follow named argument", n.at) }
+        args.push(b.expr(b.ast.item(c.args, i))?)
+    }
     if args.len() > MOST_ARGUMENTS { fail b.error("54023", "cannot pass more than $MOST_ARGUMENTS arguments to a function", at) }
     let filter: Option<u32> = .None
     if c.filter is .Some(raw) {
@@ -1068,11 +1103,11 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
         name = ""
     }
     if c.variadic { fail b.cannot("VARIADIC", at) }
-    if kind.is_none() && args.len() == 1 && b.as_cast(name, args[0], at)? is .Some(id) {
+    if kind.is_none() && args.len() == 1 && names.is_empty() && b.as_cast(name, args[0], at)? is .Some(id) {
         if outer.is_some() { b.aggregate_at = outer }
         return id
     }
-    let s = b.function(name, shown, args, at)?
+    let s = b.function(name, shown, args, names, at)?
     if kind is .Some(k) {
         b.within -= 1
         if k is .Min | .Max && !args.is_empty() && b.node(args[0]).of is .Some(t) && t is .Array(_) && !t.has_order() {
@@ -1124,10 +1159,29 @@ priv fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], shown: str, at: 
     if s.source == "cast" { return b.add_cast(ready[0], of, types.NO_TYPMOD, true, at) }
     let plain = s.source is "lower" | "upper" | "initcap" && is_plain_text(b.all, ready[0], mut b.plain)
     let .Some(function) = calls.named(if plain { "${s.source}/C" } else { s.source.clone() }) else { fail b.cannot(missing, at) }
-    if s.missing > 0 { fail b.cannot("$missing with its defaults", at) }
+    if s.missing > 0 || !s.places.is_empty() { ready = b.with_defaults(s, ready, at)? }
     if s.source is "quote_literal/1" | "quote_nullable/1" { ready[0] = b.to_text(ready[0]) }
     let list = put_ids(mut b.all, ready)
-    b.add(.Call { function, args: list, strict: s.strict, fixed: s.volatility == 'i' }, of, start)
+    // Postgres's tables call `age` of two instants immutable, though the answer depends on the session's zone.
+    let fixed = s.volatility == 'i' && s.source != "timestamptz_age"
+    b.add(.Call { function, args: list, strict: s.strict, fixed }, of, start)
+}
+
+/// Puts a call's arguments where the function wants them, and defaults in what's left.
+priv fn Binder.with_defaults(mut b: Binder, s: Shape, given: [u32], at: u32) -> Vec<u32> fails { Error } {
+    let all: Vec<u32> = []
+    for place in 0..s.declared.len() {
+        let from: Option<u64> = if s.places.is_empty() && place < given.len() { .Some(place) } else { .None }
+        for i in 0..s.places.len() { if s.places[i] == place { from = .Some(i) } }
+        if from is .Some(i) {
+            all.push(given[i])
+            continue
+        }
+        let value: types.Value = if default_of(s, place) is .Some(text) { .Text(text) } else { .Null }
+        let id = put_const(mut b.all, value, .None, at)
+        all.push(b.argument(id, s.declared[place])?)
+    }
+    all
 }
 
 priv fn Binder.aggregate(mut b: Binder, kind: types.AggregateKind, shown: str, c: sql.Call, args: [u32], s: Shape, filter: Option<u32>, at: u32) -> u32 fails { Error } {

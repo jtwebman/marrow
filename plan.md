@@ -22,6 +22,10 @@
 - **Changing case knows every letter** (decided 2026-12-27), as Postgres's built-in `C.UTF-8` does: `lower('É')` is `é` and `ILIKE` finds it. Blood's Unicode is 18 and Postgres 19's is 17, which only differ in letters that are new.
 - **Big sorts may use 10 GB of temporary files** (`temp_mb`, decided 2026-12-27). Postgres has no limit, but one bad query that fills the disk would stop everyone's commits.
 
+## Versions
+- **Until 1.0 nothing is promised to stay, the file format least of all** (the user's call, 2026-12-27, as Blood does it). A Marrow opens only databases of its own format and stops with a clear error at any other. No code converts old files; people move with `marrow dump` and an import.
+- **Marrow can only be as stable as Blood,** and says so wherever it says what to expect (the user, 2026-12-27). No 1.0 before Blood has a stable release.
+
 ## Decided without asking
 The user wants to hear of each of these when it's made, and can change any of them. They've seen those up to 2026-12-27 and are fine with them.
 - **A running backup is cancelled** when the disk is full and a change needs the room it holds.
@@ -32,6 +36,7 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **One file is one database,** and other names are refused.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.
 - **The library starts no threads.**
+- **`time with time zone` is left out for now.** Postgres's own manual advises against it, and hardly any app uses it. It's `0A000`, and so is `CURRENT_TIME`, which gives one; `LOCALTIME` works.
 - **How much disk is set aside** grows with the database, and belongs to the kind of storage. The user asked for a small start.
 
 ## Where it runs

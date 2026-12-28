@@ -1,0 +1,558 @@
+/// `interval`: months, days and microseconds, each kept as given. Follows PostgreSQL's rules; see licenses/postgresql.txt.
+namespace types
+
+@derive(Copy)
+pub struct Interval {
+    pub micros: i64
+    pub days: i32
+    pub months: i32
+}
+
+pub const FOREVER: Interval = Interval { micros: std.i64.MAX, days: std.i32.MAX, months: std.i32.MAX }
+pub const MINUS_FOREVER: Interval = Interval { micros: std.i64.MIN, days: std.i32.MIN, months: std.i32.MIN }
+
+priv const DAYS_PER_MONTH: i64 = 30
+priv const USECS_PER_HOUR: i64 = 3_600_000_000
+priv const USECS_PER_MINUTE: i64 = 60_000_000
+
+pub fn Interval.is_finite(x: Interval) -> bool { !x.same(FOREVER) && !x.same(MINUS_FOREVER) }
+
+/// The same months, days and microseconds. `==` also takes 30 days for a month.
+pub fn Interval.same(x: Interval, y: Interval) -> bool { x.micros == y.micros && x.days == y.days && x.months == y.months }
+
+/// Whole days, counting 30 for a month, and what's left of a day.
+fn Interval.span(x: Interval) -> (i64, i64) {
+    (x.months.to_i64() * DAYS_PER_MONTH + x.days.to_i64() + x.micros.div_floor(USECS_PER_DAY), x.micros.rem_floor(USECS_PER_DAY))
+}
+
+pub fn Interval.cmp(x: Interval, y: Interval) -> std.Ordering {
+    let (a, b) = (x.span(), y.span())
+    if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+}
+
+impl std.Eq for Interval {
+    fn eq(x: Interval, y: Interval) -> bool { x.cmp(y) is .Equal }
+}
+
+priv fn clamped(x: i64) -> i64 { std.num.clamp(x, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()) }
+
+/// The interval of this span that a sort key stands for, before its rest is put back.
+fn Interval.of_span(days: i64, micros: i64) -> Option<Interval> {
+    if micros < 0 || micros >= USECS_PER_DAY { return .None }
+    // Only the two infinities are this far away.
+    for x in [FOREVER, MINUS_FOREVER] { if x.span() == (days, micros) { return .Some(x) } }
+    // What days can't hold goes into the months, and what those can't into the microseconds.
+    let months: i64 = if days == clamped(days) { 0 } else { clamped(days / DAYS_PER_MONTH) }
+    let left = clamped(days - months * DAYS_PER_MONTH)
+    split_span(days, micros, left.to_i32(), months.to_i32())
+}
+
+/// The interval equal to this one with so many days and months.
+fn Interval.split_as(x: Interval, days: i32, months: i32) -> Option<Interval> { split_span(x.span().0, x.span().1, days, months) }
+
+priv fn split_span(whole: i64, part: i64, days: i32, months: i32) -> Option<Interval> {
+    let left = whole - months.to_i64() * DAYS_PER_MONTH - days.to_i64()
+    // Counting down from the next day keeps the longest negative time in reach.
+    let (left, part) = if left < 0 && part > 0 { (left + 1, part - USECS_PER_DAY) } else { (left, part) }
+    let micros = try { left.checked_mul(USECS_PER_DAY)?.checked_add(part)? } catch { std.Overflow { .. } => return .None }
+    .Some(Interval { micros, days, months })
+}
+
+// ---- text ----
+
+/// `1 year 2 mons -3 days +04:05:06.7`
+priv fn push_interval(mut out: str, x: Interval) {
+    if !x.is_finite() {
+        out.push(if x.months > 0 { "infinity" } else { "-infinity" })
+        return
+    }
+    let empty = true
+    let before = false
+    for (value, unit) in [(x.months / 12, "year"), (x.months % 12, "mon"), (x.days, "day")] {
+        if value == 0 { continue }
+        if !empty { out.push(" ") }
+        if before && value > 0 { out.push("+") }
+        std.text.push_i64(mut out, value.to_i64())
+        out.push(" ")
+        out.push(unit)
+        if value != 1 { out.push("s") }
+        before = value < 0
+        empty = false
+    }
+    if !empty && x.micros == 0 { return }
+    if !empty { out.push(" ") }
+    if x.micros < 0 { out.push("-") } else if before { out.push("+") }
+    push_clock(mut out, x.micros.unsigned_abs())
+}
+
+/// `04:05:06.789`. An interval can have any number of hours.
+priv fn push_clock(mut out: str, micros: u64) {
+    let seconds = micros / 1_000_000
+    let hours = seconds / 3600
+    push_padded(mut out, hours, std.num.max(decimal_len(hours), 2))
+    out.push(":")
+    push_padded(mut out, seconds / 60 % 60, 2)
+    out.push(":")
+    push_padded(mut out, seconds % 60, 2)
+    let rest = micros % 1_000_000
+    if rest != 0 {
+        let (digits, last) = trim_zeros(rest, -6)
+        out.push(".")
+        push_padded(mut out, digits, -last)
+    }
+}
+
+// ---- its `(...)` ----
+
+/// Postgres's bits for the fields of `INTERVAL DAY TO SECOND(3)`.
+priv const YEARS: i32 = 4
+priv const MONTHS_ONLY: i32 = 2
+priv const DAYS: i32 = 8
+priv const HOURS: i32 = 1024
+priv const MINUTES: i32 = 2048
+priv const SECONDS: i32 = 4096
+priv const ALL_PARTS: i32 = 0x7fff
+priv const ANY_PRECISION: i32 = 0xffff
+
+/// Every set of fields that can be written, with its name.
+priv const PARTS: [(i32, str); 13] = [
+    (YEARS, "year"), (MONTHS_ONLY, "month"), (DAYS, "day"), (HOURS, "hour"), (MINUTES, "minute"), (SECONDS, "second")
+    (YEARS | MONTHS_ONLY, "year to month"), (DAYS | HOURS, "day to hour"), (DAYS | HOURS | MINUTES, "day to minute")
+    (DAYS | HOURS | MINUTES | SECONDS, "day to second"), (HOURS | MINUTES, "hour to minute"), (HOURS | MINUTES | SECONDS, "hour to second")
+    (MINUTES | SECONDS, "minute to second")
+]
+
+priv fn parts_of(typmod: i32) -> i32 { if typmod == NO_TYPMOD { ALL_PARTS } else { (typmod >> 16) & 0x7fff } }
+
+priv fn precision_of(typmod: i32) -> i32 { if typmod == NO_TYPMOD { ANY_PRECISION } else { typmod & 0xffff } }
+
+/// The modifier of `INTERVAL fields(precision)`: no fields are 0, no precision is -1.
+pub fn Modifier.of_interval(fields: i32, precision: i32) -> Modifier fails { Error } {
+    let parts = if fields == 0 { ALL_PARTS } else { fields }
+    if precision < 0 { return Modifier { typmod: if parts == ALL_PARTS { NO_TYPMOD } else { (parts << 16) | ANY_PRECISION }, warning: .None } }
+    let warning: Option<str> = if precision > MAX_TIME_DIGITS { .Some("INTERVAL($precision) precision reduced to maximum allowed, $MAX_TIME_DIGITS") } else { .None }
+    Modifier { typmod: (parts << 16) | std.num.min(precision, MAX_TIME_DIGITS), warning }
+}
+
+priv fn takes_interval_typmod(typmod: i32) -> bool {
+    let (parts, precision) = (parts_of(typmod), precision_of(typmod))
+    if typmod < 0 || precision != ANY_PRECISION && precision > MAX_TIME_DIGITS { return false }
+    if parts == ALL_PARTS { return precision != ANY_PRECISION }
+    let all: [(i32, str)] = PARTS
+    for (known, _) in all { if known == parts { return true } }
+    false
+}
+
+/// `interval day to second(3)`
+priv fn interval_name(typmod: i32) -> str {
+    let out: str = "interval"
+    let all: [(i32, str)] = PARTS
+    for (known, name) in all {
+        if known == parts_of(typmod) {
+            out.push(" ")
+            out.push(name)
+        }
+    }
+    if precision_of(typmod) != ANY_PRECISION { out.push("(${precision_of(typmod)})") }
+    out
+}
+
+/// Drops the parts a column doesn't keep and rounds its seconds.
+priv fn fit_interval(x: Interval, typmod: i32) -> Interval fails { Error } {
+    if typmod == NO_TYPMOD || !x.is_finite() { return x }
+    let parts = parts_of(typmod)
+    let r = x
+    if parts != ALL_PARTS && parts & SECONDS == 0 {
+        if parts == YEARS { r.months = r.months / 12 * 12 }
+        if parts & (DAYS | HOURS | MINUTES) == 0 { r.days = 0 }
+        r.micros = if parts & MINUTES != 0 { r.micros / USECS_PER_MINUTE * USECS_PER_MINUTE } else if parts & HOURS != 0 { r.micros / USECS_PER_HOUR * USECS_PER_HOUR } else { 0 }
+    }
+    let precision = precision_of(typmod)
+    if precision < MAX_TIME_DIGITS {
+        let unit = pow10((MAX_TIME_DIGITS - precision).to_i64()).to_i64()
+        r.micros = rounded_to(r.micros, unit) ?? fail .Range { of: .Interval }
+    }
+    r
+}
+
+/// Half away from zero.
+priv fn rounded_to(t: i64, unit: i64) -> i64 fails { std.Overflow } {
+    if t >= 0 { t.checked_add(unit / 2)? / unit * unit } else { t.checked_sub(unit / 2)? / unit * unit }
+}
+
+// ---- reading ----
+
+@derive(Copy, Eq)
+priv enum Part { Micros, Millis, Second, Minute, Hour, Day, Week, Month, Year, Decade, Century, Millennium }
+
+/// What the text has given so far.
+priv struct Span { years: i32, months: i32, days: i32, micros: i64 }
+
+priv fn small(x: i64) -> i32 fails { TimeError } { if x == x.to_i32().to_i64() { x.to_i32() } else { fail .Field } }
+
+fn Span.add_years(mut s: Span, count: i64, scale: i64, part: f64) fails { TimeError } {
+    s.years = small(s.years.to_i64() + small(count)?.to_i64() * scale)?
+    s.months = small(s.months.to_i64() + (part * scale.to_f64() * 12.0).round_ties_even().to_i64())?
+}
+
+fn Span.add_months(mut s: Span, count: i64, part: f64) fails { TimeError } {
+    s.months = small(s.months.to_i64() + small(count)?.to_i64())?
+    s.add_part_days(part, 30.0)?
+}
+
+fn Span.add_days(mut s: Span, count: i64, scale: i64) fails { TimeError } { s.days = small(s.days.to_i64() + small(count)?.to_i64() * scale)? }
+
+fn Span.add_part_days(mut s: Span, part: f64, scale: f64) fails { TimeError } {
+    if part == 0.0 { return }
+    let days = part * scale
+    let whole = days.trunc()
+    s.days = small(s.days.to_i64() + whole.to_i64())?
+    s.add_micros(0, days - whole, USECS_PER_DAY)?
+}
+
+fn Span.add_micros(mut s: Span, count: i64, part: f64, scale: i64) fails { TimeError } {
+    s.micros = try { s.micros.checked_add(count.checked_mul(scale)?)? } catch { std.Overflow { .. } => fail .Field }
+    if part == 0.0 { return }
+    let more = part * scale.to_f64()
+    let whole = more.trunc()
+    let left = more - whole
+    let step: i64 = if left > 0.5 { 1 } else if left < -0.5 { -1 } else { 0 }
+    s.micros = try { s.micros.checked_add(whole.to_i64() + step)? } catch { std.Overflow { .. } => fail .Field }
+}
+
+fn Span.add(mut s: Span, unit: Part, count: i64, part: f64) fails { TimeError } {
+    match unit {
+        .Micros => s.add_micros(count, part, 1)?
+        .Millis => s.add_micros(count, part, 1000)?
+        .Second => s.add_micros(count, part, USECS_PER_SEC)?
+        .Minute => s.add_micros(count, part, USECS_PER_MINUTE)?
+        .Hour => s.add_micros(count, part, USECS_PER_HOUR)?
+        .Day => {
+            s.add_days(count, 1)?
+            s.add_micros(0, part, USECS_PER_DAY)?
+        }
+        .Week => {
+            s.add_days(count, 7)?
+            s.add_part_days(part, 7.0)?
+        }
+        .Month => s.add_months(count, part)?
+        .Year => s.add_years(count, 1, part)?
+        .Decade => s.add_years(count, 10, part)?
+        .Century => s.add_years(count, 100, part)?
+        .Millennium => s.add_years(count, 1000, part)?
+    }
+}
+
+/// What a unit fills, so that none is given twice.
+priv fn Part.mark(p: Part, part: f64) -> u32 {
+    match p {
+        .Micros => 1
+        .Millis => 2
+        .Second => if part == 0.0 { 4 } else { 7 }
+        .Minute => 8
+        .Hour => 16
+        .Day => 32
+        .Week => 64
+        .Month => 128
+        .Year => 256
+        .Decade => 512
+        .Century => 1024
+        .Millennium => 2048
+    }
+}
+
+/// A clock gives everything up to hours.
+priv const CLOCK: u32 = 1 | 2 | 4 | 8 | 16
+
+priv enum UnitWord { Unit(Part), Ago, Skip, Forever(bool), Other }
+
+priv fn unit_word(w: str) -> UnitWord {
+    let part: Part = match w {
+        "us" | "usec" | "usecs" | "usecond" | "useconds" => .Micros
+        "ms" | "msec" | "msecs" | "msecond" | "mseconds" => .Millis
+        "s" | "sec" | "secs" | "second" | "seconds" => .Second
+        "m" | "min" | "mins" | "minute" | "minutes" => .Minute
+        "h" | "hr" | "hrs" | "hour" | "hours" => .Hour
+        "d" | "day" | "days" => .Day
+        "w" | "week" | "weeks" => .Week
+        "mon" | "mons" | "month" | "months" => .Month
+        "y" | "yr" | "yrs" | "year" | "years" => .Year
+        "dec" | "decs" | "decade" | "decades" => .Decade
+        "c" | "cent" | "century" | "centuries" => .Century
+        "mil" | "mils" | "millennia" | "millennium" => .Millennium
+        "ago" => return .Ago
+        "at" | "on" => return .Skip
+        "infinity" | "+infinity" => return .Forever(true)
+        "-infinity" => return .Forever(false)
+        // Postgres only looks at the first ten letters.
+        _ => if w.starts_with("microsecon") { .Micros } else if w.starts_with("millisecon") { .Millis } else { return .Other }
+    }
+    .Unit(part)
+}
+
+/// Reads `1 day 02:03`, `1-2`, `P1DT2H` and the like. `typmod` says what a number without a unit counts.
+priv fn parse_interval(text: str, typmod: i32) -> Interval fails { Error } {
+    let r = try { read_interval(split_fields(text)?, parts_of(typmod))? } catch {
+        TimeError.Format => try { read_iso_interval(text)? } catch {
+            TimeError.Format => fail .BadText { of: .Interval, text: text.clone() }
+            _ => fail .TextRange { of: .Interval, text: text.clone() }
+        }
+        _ => fail .TextRange { of: .Interval, text: text.clone() }
+    }
+    fit_interval(r?, typmod)?
+}
+
+/// Whether what was read fits is only known after its form was fine.
+fn Span.whole(s: Span) -> Result<Interval, Error> {
+    let months = s.years.to_i64() * 12 + s.months.to_i64()
+    if months != months.to_i32().to_i64() { return .Err(.Range { of: .Interval }) }
+    let r = Interval { micros: s.micros, days: s.days, months: months.to_i32() }
+    .Ok(r)
+}
+
+/// From the end, because a unit comes after its number.
+priv fn read_interval(fields: Vec<Field>, parts: i32) -> Result<Interval, Error> fails { TimeError } {
+    let s = Span { years: 0, months: 0, days: 0, micros: 0 }
+    let given: u32 = 0
+    let unit: Option<Part> = .None
+    let waiting = false
+    let ago = false
+    // Just before `ago` a number needs its unit.
+    let bare = true
+    let forever: Option<bool> = .None
+    let i = fields.len()
+    while i > 0 {
+        i -= 1
+        let f = fields[i]
+        let mark: u32 = 0
+        match f.kind {
+            .Word | .Signed => {
+                if waiting { fail .Format }
+                match unit_word(f.text) {
+                    .Unit(p) => {
+                        unit = .Some(p)
+                        waiting = true
+                    }
+                    .Ago => {
+                        if i + 1 != fields.len() { fail .Format }
+                        ago = true
+                        bare = false
+                    }
+                    .Forever(up) => {
+                        if i + 1 != fields.len() { fail .Format }
+                        forever = .Some(up)
+                        mark = std.u32.MAX
+                    }
+                    .Skip => {
+                        unit = .None
+                        bare = true
+                    }
+                    .Other => fail .Format
+                }
+            }
+            _ => {
+                waiting = false
+                let clock: Option<i64> = if f.kind is .Time { .Some(span_clock(f.text, false, parts)?) } else if f.kind is .Zone && f.text.contains(":") { (try span_clock(f.text[1..].clone(), at(f.text, 0) == '-', parts)).ok() } else { .None }
+                if clock is .Some(micros) {
+                    s.add_micros(micros, 0.0, 1)?
+                    unit = .Some(.Day)
+                    mark = CLOCK
+                } else {
+                    let (count, part, is_pair) = span_number(f.text)?
+                    if unit is .None && !bare && !is_pair { fail .Format }
+                    let p = unit ?? last_part(parts)
+                    if is_pair { p = .Month }
+                    s.add(p, count, part)?
+                    // A day comes before hours: `1 2:03`.
+                    unit = .Some(if p is .Hour { .Day } else { p })
+                    mark = p.mark(part)
+                }
+            }
+        }
+        if given & mark != 0 { fail .Format }
+        given = given | mark
+    }
+    if given == 0 || waiting { fail .Format }
+    if forever is .Some(up) { return .Ok(if up { FOREVER } else { MINUS_FOREVER }) }
+    if ago {
+        if s.micros == std.i64.MIN || s.days == std.i32.MIN || s.months == std.i32.MIN || s.years == std.i32.MIN { fail .Field }
+        s = Span { years: -s.years, months: -s.months, days: -s.days, micros: -s.micros }
+    }
+    s.whole()
+}
+
+/// What the last number of an `INTERVAL HOUR TO MINUTE` counts.
+priv fn last_part(parts: i32) -> Part {
+    if parts == ALL_PARTS || parts & SECONDS != 0 { return .Second }
+    if parts & MINUTES != 0 { return .Minute }
+    if parts & HOURS != 0 { return .Hour }
+    if parts & DAYS != 0 { return .Day }
+    if parts & MONTHS_ONLY != 0 { .Month } else { .Year }
+}
+
+/// `1`, `-1.5`, or years and months, `1-2`.
+priv fn span_number(s: str) -> (i64, f64, bool) fails { TimeError } {
+    let n = read_long(s, 0)
+    if !n.fits { fail .Field }
+    let neg = at(s, 0) == '-'
+    if at(s, n.end) == '-' {
+        let months = read_int(s, n.end + 1)
+        if !months.fits || months.value < 0 || months.value >= 12 { fail .Field }
+        if months.end != s.len() { fail .Format }
+        let years = try { n.value.checked_mul(12)? } catch { std.Overflow { .. } => fail .Field }
+        let more = if neg { -months.value } else { months.value }
+        return (try { years.checked_add(more.to_i64())? } catch { std.Overflow { .. } => fail .Field }, 0.0, true)
+    }
+    if n.end == s.len() { return (n.value, 0.0, false) }
+    if at(s, n.end) != '.' { fail .Format }
+    let part = read_fraction(s, n.end)?
+    (n.value, if neg { -part } else { part }, false)
+}
+
+@derive(Copy)
+priv struct Long { value: i64, end: u64, fits: bool }
+
+/// As `read_int`, up to 64 bits.
+priv fn read_long(s: str, from: u64) -> Long {
+    let neg = at(s, from) == '-'
+    let i = if neg || at(s, from) == '+' { from + 1 } else { from }
+    // `.5` is no digits and a fraction.
+    if !is_digit(at(s, i)) { return Long { value: 0, end: if at(s, i) == '.' { i } else { from }, fits: true } }
+    let value: i64 = 0
+    let fits = true
+    while is_digit(at(s, i)) {
+        let d = (at(s, i) - '0').to_i64()
+        value = try { value.checked_mul(10)?.checked_add(if neg { -d } else { d })? } catch {
+            std.Overflow { .. } => {
+                fits = false
+                0
+            }
+        }
+        i += 1
+    }
+    Long { value, end: i, fits }
+}
+
+/// `2:03`, `2:03:04.5`, or `3:04.5`, which is minutes and seconds.
+priv fn span_clock(s: str, neg: bool, parts: i32) -> i64 fails { TimeError } {
+    let first = read_long(s, 0)
+    if !first.fits { fail .Field }
+    if at(s, first.end) != ':' { fail .Format }
+    let second = read_int(s, first.end + 1)
+    if !second.fits { fail .Field }
+    let seconds: i64 = 0
+    let micros: i64 = 0
+    if second.end == s.len() {
+        if parts == MINUTES | SECONDS { return clock_micros(neg, 0, first.value, second.value.to_i64(), 0)? }
+    } else if at(s, second.end) == '.' {
+        return clock_micros(neg, 0, first.value, second.value.to_i64(), read_micros(s, second.end)?.to_i64())?
+    } else if at(s, second.end) == ':' {
+        let third = read_int(s, second.end + 1)
+        if !third.fits { fail .Field }
+        seconds = third.value.to_i64()
+        if at(s, third.end) == '.' { micros = read_micros(s, third.end)?.to_i64() } else if third.end != s.len() { fail .Format }
+    } else {
+        fail .Format
+    }
+    clock_micros(neg, first.value, second.value.to_i64(), seconds, micros)?
+}
+
+priv fn clock_micros(neg: bool, hours: i64, minutes: i64, seconds: i64, micros: i64) -> i64 fails { TimeError } {
+    if hours < 0 || minutes < 0 || minutes > 59 || seconds < 0 || seconds > 60 || micros > USECS_PER_SEC { fail .Field }
+    let whole = try { hours.checked_mul(USECS_PER_HOUR)?.checked_add((minutes * 60 + seconds) * USECS_PER_SEC + micros)? } catch {
+        std.Overflow { .. } => fail .Field
+    }
+    if neg { -whole } else { whole }
+}
+
+// ---- ISO 8601 ----
+
+priv struct IsoNumber { count: i64, part: f64, digits: u64, end: u64 }
+
+priv fn iso_number(s: str, from: u64) -> IsoNumber fails { TimeError } {
+    let i = if at(s, from) == '-' { from + 1 } else { from }
+    let start = i
+    while is_digit(at(s, i)) { i += 1 }
+    let digits = i - start
+    if at(s, i) == '.' {
+        i += 1
+        while is_digit(at(s, i)) { i += 1 }
+    }
+    if i - start == 0 || digits == 0 && i - start == 1 { fail .Format }
+    if at(s, i) == 'e' || at(s, i) == 'E' {
+        let k = if at(s, i + 1) == '-' || at(s, i + 1) == '+' { i + 2 } else { i + 1 }
+        if is_digit(at(s, k)) {
+            while is_digit(at(s, k)) { k += 1 }
+            i = k
+        }
+    }
+    let x = try { std.num.parse_f64_bytes(std.bytes.of_str(s)[from..i])? } catch { std.Malformed { .. } => fail .Format }
+    if !(x >= -1.0e15 && x <= 1.0e15) { fail .Field }
+    let whole = x.trunc()
+    IsoNumber { count: whole.to_i64(), part: x - whole, digits, end: i }
+}
+
+/// `P1Y2M3DT4H5M6S`, `P0001-02-03T04:05:06` or `P00010203T040506`.
+priv fn read_iso_interval(s: str) -> Result<Interval, Error> fails { TimeError } {
+    if s.len() < 2 || at(s, 0) != 'P' { fail .Format }
+    let span = Span { years: 0, months: 0, days: 0, micros: 0 }
+    let i: u64 = 1
+    let in_date = true
+    let had = false
+    while i < s.len() {
+        if at(s, i) == 'T' {
+            in_date = false
+            had = false
+            i += 1
+            continue
+        }
+        let n = iso_number(s, i)?
+        let unit = at(s, n.end)
+        let part: Option<Part> = if in_date { match unit { 'Y' => .Some(.Year), 'M' => .Some(.Month), 'W' => .Some(.Week), 'D' => .Some(.Day), _ => .None } } else { match unit { 'H' => .Some(.Hour), 'M' => .Some(.Minute), 'S' => .Some(.Second), _ => .None } }
+        if part is .Some(p) {
+            span.add(p, n.count, n.part)?
+            had = true
+            i = n.end + 1
+            continue
+        }
+        if had { fail .Format }
+        let ends = n.end == s.len()
+        if in_date {
+            if !(ends || unit == 'T' || unit == '-') { fail .Format }
+            if n.digits == 8 && unit != '-' {
+                span.add_years(n.count / 10000, 1, 0.0)?
+                span.add_months(n.count / 100 % 100, 0.0)?
+                span.add(.Day, n.count % 100, n.part)?
+                i = n.end
+            } else {
+                i = iso_run(s, mut span, n, '-', [.Year, .Month, .Day])?
+            }
+            if i < s.len() && at(s, i) != 'T' { fail .Format }
+        } else {
+            if !(ends || unit == ':') { fail .Format }
+            if n.digits == 6 && ends {
+                span.add_micros(n.count / 10000, 0.0, USECS_PER_HOUR)?
+                span.add_micros(n.count / 100 % 100, 0.0, USECS_PER_MINUTE)?
+                span.add_micros(n.count % 100, 0.0, USECS_PER_SEC)?
+                // Postgres counts what's behind the point as microseconds here.
+                span.add_micros(0, n.part, 1)?
+                i = n.end
+            } else {
+                i = iso_run(s, mut span, n, ':', [.Hour, .Minute, .Second])?
+            }
+            if i < s.len() { fail .Format }
+        }
+    }
+    span.whole()
+}
+
+/// `1-2-3` or `4:05:06`, from its first number on. Gives where it ends.
+priv fn iso_run(s: str, mut span: Span, first: IsoNumber, between: u8, parts: [Part; 3]) -> u64 fails { TimeError } {
+    let n = first
+    for k in 0..3 {
+        span.add(parts[k], n.count, n.part)?
+        if k == 2 || at(s, n.end) != between { return n.end }
+        n = iso_number(s, n.end + 1)?
+    }
+    n.end
+}

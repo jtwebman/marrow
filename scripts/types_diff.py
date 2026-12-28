@@ -2,6 +2,7 @@
 
 types_diff.py ask CASES ANSWERS        answer the questions in CASES with stock
 types_diff.py make SEED COUNT CASES    write random and edge-case questions
+types_diff.py zones SEED COUNT CASES    write questions about COUNT times in every time zone, most of them near a change
 types_diff.py compare CASES STOCK OURS report every difference
 types_diff.py sample COUNT CASES STOCK OURS
                                        print at most COUNT questions of each sort with stock's answers, for the repo
@@ -10,14 +11,21 @@ import random
 import struct
 import sys
 from collections import Counter
+from datetime import datetime, timedelta
 
-TYPES = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid".split()
+TYPES = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid date time interval bytea".split()
 NUMBERS = "int2 int4 int8 numeric float8 float4".split()
 TEXTS = ("text", "varchar", "bpchar")
 OID = dict(bool=16, int2=21, int4=23, int8=20, float8=701, numeric=1700, text=25, varchar=1043, bpchar=1042,
-           timestamp=1114, timestamptz=1184, uuid=2950, float4=700, oid=26, name=19, char=18, xid=28)
+           timestamp=1114, timestamptz=1184, uuid=2950, float4=700, oid=26, name=19, char=18, xid=28,
+           date=1082, time=1083, interval=1186, bytea=17)
 ARRAY_OID = dict(_bool=1000, _int2=1005, _int4=1007, _int8=1016, _float8=1022, _numeric=1231, _text=1009, _varchar=1015, _bpchar=1014,
-                 _timestamp=1115, _timestamptz=1185, _uuid=2951, _float4=1021, _oid=1028, _name=1003, _char=1002, _xid=1011)
+                 _timestamp=1115, _timestamptz=1185, _uuid=2951, _float4=1021, _oid=1028, _name=1003, _char=1002, _xid=1011,
+                 _date=1182, _time=1183, _interval=1187, _bytea=1001)
+# Arithmetic with the others is compared by expr_diff.py.
+PLAIN = [t for t in TYPES if t[:4] not in ("date", "time", "inte")]
+TIMES = {("date", "timestamp"), ("date", "timestamptz"), ("timestamp", "date"), ("timestamptz", "date"), ("timestamp", "time"), ("timestamptz", "time"), ("time", "interval"), ("interval", "time"),
+         ("time", "time"), ("interval", "interval")}
 ZONES = ["UTC", "EST5EDT4,M3.2.0,M11.1.0", "<+0530>-5:30", "-3", "AAA-10BBB,M10.1.0,M4.1.0/3", "XXX3YYY2,J60/0,300",
          "QQQ-1RRR", "7.25"]
 
@@ -96,8 +104,33 @@ EDGES["timestamp"] = [
     "2020-01-31 at 04:05", "on 2020-01-31", "2020-01-31 t 040506", "2020-01-31 t04:05", "2020-at-31", "sept 5 2020", "5 sep 20", "5 sept 1920 BC",
     "2020-01-31 now", "now epoch", "2020-01-31 04:05 99999999999:00", "2020-03-08 02:30", "2020-11-01 01:30", "2020-03-08 02:30 EDT", "2020-11-01 01:30 EST"]
 EDGES["timestamptz"] = EDGES["timestamp"]
+EDGES["date"] = EDGES["timestamp"] + ["5874897-12-31", "5881580-07-11", "5881580-07-12", "4714-11-24 BC", "4714-11-23 BC", "J0", "J2147483647", "J2147483648", "294277-01-01 BC"]
+EDGES["time"] = EDGES["timestamp"] + [
+    "04:05", "24:00", "24:00:00.000001", "23:59:60", "23:59:59.9999999", "040506", "0405", "04", "4", "04:05:06.789", "04:05 PM", "4 pm", "12 am", "13 pm", "04:05:06 PST", "04:05:06-08",
+    "04:05:06 America/New_York", "04:05:06 EST5EDT4,M3.2.0,M11.1.0", "2020-01-31 04:05:06 EST5EDT4,M3.2.0,M11.1.0", "allballs", "T040506", "t 04:05", "T04:05:06.5Z", "040506.789",
+    "0405-08", "040506+05:30", "04:05 dst", "04:05 utc+3", "J2451187 04:05", "04:05 J2451187", "-04:05", "04:05:06 2020-01-31", "1.5", "04.5", "0405.5", "040506.5 am", "04:05 BC", "25:00", "04:60"]
+EDGES["interval"] = [
+    "", " ", "0", "1", "-1", "1.5", "-1.5", ".5", "-.5", "5.", "1 day", "1 days", "1.5 days", "-1.5 days", "1 day -1 hour", "1 mon", "1.5 mon", "-1.5 months", "1 year", "1.5 years", "1.04 years", "1.05 years",
+    "1 week", "1.5 weeks", "1 decade", "1.55 decades", "1 century", "1 millennium", "1.5 millennia", "1 us", "1.5 us", "2.5 us", "1.4 us", "1 ms", "1.0005 ms", "1.0005001 ms", "1 microsecond", "1 microseconds",
+    "1 microsecondxyz", "1 millisecon", "1 msecs", "1 sec", "59.9999999 secs", "1 s", "1 m", "1 h", "1 d", "1 w", "1 y", "1 c", "1 mil", "1 dec", "1 q", "1 qtr", "1 quarter", "1 month 2 months", "1 day 2 days",
+    "1 day ago", "ago", "ago 1 day", "1 day ago ago", "1 day 2 hours ago", "-1 day ago", "1 day 02:03", "1 day 02:03:04.5", "1 day -02:03", "-1 day 02:03", "+1 day", "02:03", "2:3", "02:03:04", "02:03:04.123456789", "02:03.5",
+    "02:03:", "02:", ":03", "-02:03", "+02:03", "- 02:03", "02:60", "02:59:60", "02:59:61", "999999:00", "2562047788:00:54.775807", "2562047788:00:54.775808", "-2562047788:00:54.775808", "-2562047788:00:54.775807",
+    "2562047789:00", "1 2:03", "1 2:03:04", "1 day 2", "1 2 hours", "1 2 3", "1-2", "-1-2", "+1-2", "1-12", "1-11", "1--2", "1-2 3 4:05:06", "-1-2 +3 -4:05:06", "1-2 year", "1-2 mon", "1-2 day", "1.2-3", "@ 1 day", "@1 day",
+    "@ 1 minute ago", "1day", "1day2hours", "1hour30min", "1h30m", "1y2mon3d4h5m6s", "1 at 2 hours", "1 day on", "infinity", "-infinity", "+infinity", "inf", "infinity ago", "-infinity ago", "infinity 1 day", "1 day infinity",
+    "infinity infinity", "P1Y", "P1Y2M3DT4H5M6S", "P1.5Y", "P1.5M", "P1.5D", "P1W", "P1W2D", "PT1.5H", "PT1.5S", "PT0.0000015S", "P-1Y-2M3DT-4H-5M-6S", "P0001-02-03T04:05:06", "P0001-02-03", "P00010203T040506", "P00010203", "PT040506",
+    "PT040506.7", "PT04:05:06.7", "PT04:05", "PT04", "P1", "P", "PT", "P1YT", "P1T", "PY", "P1Y1", "P1H", "PT1D", "PT1Y", "P1Y2M3DT4H5M6S ago", "p1y", "P 1Y", " P1Y", "P1Y ", "P.5Y", "P1.Y", "P-.5D", "P1e1Y", "P1e-1D", "PT1e3S", "P+1Y", "P1-2",
+    "P1-2-3-4", "P1-2-3T", "PT1:2:3:4", "PT1:2:3", "P2147483647Y", "P2147483648M", "P2147483647M", "PT9223372036854.775807S", "P1e15Y", "P1e16D",
+    "178956970 years 7 mons", "178956970 years 8 mons", "-178956970 years -8 mons", "-178956970 years -9 mons", "178956971 years", "2147483647 days", "2147483648 days", "-2147483648 days", "-2147483649 days",
+    "2147483647 mons 2147483647 days 9223372036854775807 us", "-2147483648 mons -2147483648 days -9223372036854775808 us", "2147483647 mons 2147483647 days 9223372036854775806 us", "9223372036854775807 us", "9223372036854775808 us",
+    "-9223372036854775808 us", "-9223372036854775808 us ago", "2147483647 mons 1 mon", "2147483647 years", "2147483648 years", "99999999999999999999 us", "2147483647.5 days", "0.1 us 0.1 ms", "1.0 s 1 ms", "1.5 s 1 ms", "1 s 1 us", "1 ms 1 us", "1 ms 1 sec",
+    "1 decade 1 century 1 year 1 millennium", "1 week 1 day", "0 days", "-0 days", "-0.5 mons", "1 day 25:00", "3000000 months", "1/2 day", "1,2 days", "1 day, 2 hours", "one day", "1 dayz", "jan", "2020-01-01", "1 year 2020-01-01", "12:00 am", "1 pm",
+    "monday", "1 utc", "1 day 02:03+01", "02:03:04-05", "1 +2:03", "1 +2", "-2:03 days", "02:03 hours", "1.5:03", "02:03.5:06", "1e3 us", "0x10 days", "1" * 60, "1 day " * 13, "9" * 30 + " days", "1.999999999 s", "0.9999995 s", "0.99999949 s", "-0.9999995 s",
+    "1.3 years 1.3 mons", "0.7 weeks", "0.123456789 days", "0.33 mon", "6.4 weeks", "1 day 0.5", "1 mon 0.5", "\u00e9", "1 \u00e9", "1 day\x01"]
+EDGES["bytea"] = ["", " ", "abc", "\\x", "\\x0", "\\x00", "\\x0aFf", "\\X0a", "\\x0g", "\\xg0", "\\x 0a 0b ", "\\x0 a", "\\x0a\n0b\t", "\\x0a\v0b", "\\x\u00e9", "\\x0\u00e9", "\\", "\\\\", "\\\\\\", "\\0", "\\00", "\\000", "\\001", "\\377", "\\400", "\\378", "\\387",
+                  "a\\101b", "\\1234", "\u00e9", "a\\", "a\\b", "\\x" + "ab" * 40, " \\x00", "x00", "\x01\x7f", "'\"", "\\xx"]
 LETTERS = {"bool": "truefalsyno10 ", "uuid": "0123456789abcdefABCDEF-{} g", "text": "ab é'\\\t", "varchar": "ab é日", "bpchar": "ab é日 ",
-           "timestamp": "0123456789-/.: +TZapmbcjJdBC", "timestamptz": "0123456789-/.: +TZapmbcjJdBC"}
+           "timestamp": "0123456789-/.: +TZapmbcjJdBC", "timestamptz": "0123456789-/.: +TZapmbcjJdBC",
+           "date": "0123456789-/.: +TZapmbcjJdBC", "time": "0123456789-.: +TZapmst", "interval": "0123456789-.: +PTYMDHSWdayshmonw@", "bytea": "\\x0123789abfg "}
 
 
 def digits(r, n):
@@ -170,6 +203,35 @@ def time_text(r):
     return text
 
 
+UNITS = ("us usec microsecond microseconds ms msecs millisecond milliseconds s sec secs second seconds m min mins minute minutes h hr hrs hour hours d day days w week weeks mon mons month "
+         "months y yr yrs year years dec decs decade decades c cent century centuries mil mils millennium millennia").split()
+
+
+def interval_text(r):
+    def num():
+        s = str(r.choice([r.randint(0, 9), r.randint(0, 100), r.randint(0, 40000), r.randint(0, 2 ** 31), r.randint(0, 2 ** 63)] if r.random() < 0.2 else [r.randint(0, 9), r.randint(0, 100)]))
+        return r.choice(["", "", "", "-", "+"]) + s + (r.choice(["", "." + digits(r, r.randint(0, 10))]) if r.random() < 0.4 else "")
+    kind = r.random()
+    if kind < 0.15:
+        some = lambda units: "".join(num().replace("+", "") + u for u in units if r.random() < 0.6)
+        clock = some("HMS")
+        return "P" + some("YMWD") + ("T" + clock if clock else "")
+    if kind < 0.2:
+        return "P%04d-%02d-%02d" % (r.randint(0, 99), r.randint(0, 14), r.randint(0, 40)) + r.choice(["", "T%02d:%02d:%02d" % (r.randint(0, 99), r.randint(0, 99), r.randint(0, 99)), "T%06d" % r.randint(0, 999999)])
+    parts = [num() + r.choice(["", " ", " "]) + r.choice(UNITS) for _ in range(r.choice([0, 1, 1, 2, 3, 4]))]
+    if r.random() < 0.1:
+        parts.insert(0, "%s%d-%d" % (r.choice(["", "-"]), r.randint(0, 200), r.randint(0, 13)))
+    if r.random() < 0.4:
+        s = r.randint(0, 60)
+        parts.append(r.choice(["", "", "-", "+"]) + r.choice(["%d:%02d" % (r.randint(0, 30), r.randint(0, 60)), "%d:%02d:%02d" % (r.randint(0, 3000), r.randint(0, 60), s),
+                                                             "%d:%02d:%02d.%s" % (r.randint(0, 30), r.randint(0, 59), s, digits(r, r.randint(0, 9))), "%d:%02d.%s" % (r.randint(0, 59), s, digits(r, 3)), num()]))
+    if r.random() < 0.1:
+        parts.append("ago")
+    if r.random() < 0.05:
+        parts.append(r.choice(UNITS + ["infinity", "at", "on"]))
+    return " ".join(parts)
+
+
 def value_text(r, t, clean=False):
     """A text for the type; `clean` ones are mostly valid."""
     if r.random() < (0.05 if clean else 0.2):
@@ -180,6 +242,15 @@ def value_text(r, t, clean=False):
             s = digits(r, r.randint(1, 3000)) + "." + digits(r, r.randint(0, 3000))
     elif t in ("timestamp", "timestamptz"):
         s = time_text(r)
+    elif t == "date":
+        s = time_text(r) if r.random() < 0.4 else r.choice(["%04d-%02d-%02d" % (r.choice([r.randint(1900, 2100), r.randint(1, 5881580)]), r.randint(1, 12), r.randint(1, 28)), "J%d" % r.randint(0, 2 ** 31)]) + r.choice(["", "", " BC"])
+    elif t == "time":
+        s = time_text(r) if r.random() < 0.3 else r.choice(["%02d:%02d:%02d.%s" % (r.randint(0, 23), r.randint(0, 59), r.randint(0, 60), digits(r, r.randint(0, 8))), time_text(r).split(" ")[-1]])
+    elif t == "interval":
+        s = interval_text(r)
+    elif t == "bytea" and r.random() < 0.7:
+        b = r.randbytes(r.randint(0, 9))
+        s = "\\x" + b.hex() if r.random() < 0.6 else "".join(r.choice(["\\%03o" % x, "\\%03o" % x, "\\\\", "a", "\u00e9"]) for x in b)
     elif t == "uuid":
         s = "%032x" % r.getrandbits(128)
         s = "-".join([s[:8], s[8:12], s[12:16], s[16:20], s[20:]])
@@ -204,6 +275,12 @@ def value_text(r, t, clean=False):
     return s
 
 
+# Postgres's bits for what an interval keeps, as in `interval day to second`.
+PARTS = {4: "year", 2: "month", 8: "day", 1024: "hour", 2048: "minute", 4096: "second", 6: "year to month", 1032: "day to hour", 3080: "day to minute", 7176: "day to second",
+         3072: "hour to minute", 7168: "hour to second", 6144: "minute to second", 0x7FFF: ""}
+FIELDS = list(PARTS)
+
+
 def typmod(r, t):
     if r.random() < 0.5:
         return -1
@@ -212,15 +289,26 @@ def typmod(r, t):
         return ((p << 16) | (r.choice([0, 1, 2, p, -2, min(p + 3, 1000), -5]) & 0x7FF)) + 4
     if t in ("varchar", "bpchar"):
         return r.choice([1, 2, 5, 10]) + 4
-    if t in ("timestamp", "timestamptz"):
+    if t in ("timestamp", "timestamptz", "time"):
         return r.randint(0, 6)
+    if t == "interval":
+        fields, precision = r.choice(FIELDS), r.choice([0xFFFF, 0xFFFF, r.randint(0, 6)])
+        if fields != 0x7FFF and not fields & 4096:
+            precision = 0xFFFF
+        return -1 if (fields, precision) == (0x7FFF, 0xFFFF) else fields << 16 | precision
     return -1
 
 
 def binary(r, t):
-    size = dict(bool=1, int2=2, int4=4, int8=8, float8=8, timestamp=8, timestamptz=8, uuid=16, float4=4, oid=4, xid=4, char=1).get(t)
+    size = dict(bool=1, int2=2, int4=4, int8=8, float8=8, timestamp=8, timestamptz=8, uuid=16, float4=4, oid=4, xid=4, char=1, date=4, time=8, interval=16).get(t)
     if size:
-        if t.startswith("time") and r.random() < 0.7:
+        if t == "date" and r.random() < 0.7:
+            b = struct.pack(">i", r.choice([r.randint(-2451545 - 3, -2451545 + 3), r.randint(2145031949 - 3, 2145031949 + 3), 2 ** 31 - 1, -(2 ** 31), r.randint(-10 ** 6, 10 ** 6)]))
+        elif t == "time" and r.random() < 0.7:
+            b = struct.pack(">q", r.choice([r.randint(-3, 3), 86400000000 + r.randint(-3, 3), r.randint(0, 86400000000)]))
+        elif t == "interval" and r.random() < 0.7:
+            b = struct.pack(">qii", r.choice([2 ** 63 - 1, -(2 ** 63), r.randint(-10 ** 13, 10 ** 13), 0]), r.choice([2 ** 31 - 1, -(2 ** 31), r.randint(-99, 99), 0]), r.choice([2 ** 31 - 1, -(2 ** 31), r.randint(-99, 99), 0]))
+        elif t.startswith("timestamp") and r.random() < 0.7:
             b = struct.pack(">q", r.choice([r.randint(-211813488000000000 - 5, -211813488000000000 + 5), r.randint(9223371331200000000 - 5, 9223371331200000000 + 5),
                                             2 ** 63 - 1, -(2 ** 63), r.randint(-(10 ** 17), 10 ** 17)]))
         else:
@@ -253,7 +341,7 @@ def make(seed, count):
             for to in TYPES:
                 if to != t and r.random() < 0.3:
                     ask("cast", t, to, typmod(r, to), 1, e)
-    for t in ("timestamp", "timestamptz"):
+    for t in ("timestamp", "timestamptz", "date", "time"):
         for order in ("DMY", "YMD", "MDY"):
             ask("order", order)
             for z in ZONES[1:5]:
@@ -270,6 +358,11 @@ def make(seed, count):
     for t in TYPES:
         for to in TYPES:
             ask("context", t, to)
+        if t == "interval":
+            for fields in FIELDS:
+                for precision in [0xFFFF, 0, 3, 6, 7] if fields & 4096 else [0xFFFF]:
+                    ask("mod", t, fields, precision)
+            continue
         for args in [(3,), (0,), (-1,), (5, 2), (5, -2), (1001,), (1000, 1001), (6,), (7,), (1, 2, 3), (10485760,), (10485761,), (5, 5000)]:
             ask("mod", t, *args)
     for _ in range(count):
@@ -284,13 +377,14 @@ def make(seed, count):
             ask("bin", t, -1, binary(r, t).hex())
         elif kind < 0.68:
             to = r.choice(TYPES)
-            stores = (to in TEXTS + ("name",) or t in NUMBERS and to in NUMBERS or t[:4] == to[:4] == "time" or t[:3] == "int" and to == "oid"
+            stores = (to in TEXTS + ("name",) or t in NUMBERS and to in NUMBERS or (t, to) in TIMES or t[:9] == to[:9] == "timestamp" or t in ("int2", "int4", "int8") and to == "oid"
                       or t == "oid" and to in ("int4", "int8") or t in TEXTS and to == "char")
             ask("cast", t, to, typmod(r, to), 0 if stores and r.random() < 0.5 else 1, value_text(r, t if r.random() < 0.7 or t not in TEXTS else to, True))
         elif kind < 0.85:
-            a, b = (r.choice(NUMBERS), r.choice(NUMBERS)) if r.random() < 0.95 else (r.choice(TYPES), r.choice(TYPES))
+            a, b = (r.choice(NUMBERS), r.choice(NUMBERS)) if r.random() < 0.95 else (r.choice(PLAIN), r.choice(PLAIN))
             ask("op", r.choice("+-*/%"), a, b, value_text(r, a, True), value_text(r, b, True))
         elif kind < 0.87:
+            t = "int4" if t in ("interval", "time") else t
             ask("neg", t, value_text(r, t, True))
         elif kind < 0.95:
             a = t
@@ -303,8 +397,59 @@ def make(seed, count):
             how = r.choice(["count", "sum", "avg", "min", "max"])
             if t in ("name", "char") and how in ("min", "max"):
                 t = "text"  # as the binder casts it
+            if t == "time" and how in ("sum", "avg"):
+                t = "interval"
             values = [value_text(r, t, True) if r.random() < 0.9 else "<null>" for _ in range(r.randint(0, 6))]
             ask("agg", how, t, *values)
+    return out
+
+
+def spelled(seconds, zone=""):
+    """A time since 1970 as text, also far from the years Python knows."""
+    turns, rest = divmod(seconds, 146097 * 86400)
+    t = datetime(1970, 1, 1) + timedelta(seconds=rest)
+    return "%04d%s%s" % (t.year + 400 * turns, t.strftime("-%m-%d %H:%M:%S"), zone)
+
+
+def zones(seed, count):
+    import pathlib
+    import re
+    from zone_tables import read as history
+    r = random.Random(seed)
+    root = pathlib.Path("/usr/share/zoneinfo")
+    files = {p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_file()}
+    names = sorted(n for n, p in files.items() if p.read_bytes()[:4] == b"TZif" and n not in ("localtime", "posixrules"))
+    known = [w.split()[0] for w in pathlib.Path("/usr/share/postgresql/19/timezonesets/Default").read_text(encoding="utf-8").splitlines() if re.match(r"\s*[A-Z]", w)]
+    out = []
+    ask = lambda *a: out.append("\t".join(str(x) for x in a))
+    for name in names:
+        when, _, _, words, _ = history(files[name])
+        words = [w.decode() for w in words.split(b"\0") if w and w.isalpha()]
+        ask("zone", r.choice([name, name, name.lower(), name.upper()]))
+        near = [r.choice(when) for _ in range(count // 2)] if when else []
+        near += [r.randint(-(10**10), 10**10) for _ in range(count - len(near))]
+        for t in near:
+            if r.random() < 0.3:
+                # Near one of the changes that the rule for later years makes.
+                t = r.randint(2027, 2600) * 31556952 - 1970 * 31556952 + r.randint(0, 31556952)
+            for u in (t - 1, t, t + r.randint(-9000, 9000)):
+                ask("in", "timestamptz", -1, spelled(u, "+00"))
+            local = t + r.choice([-18000, -14400, 3600, 7200, r.randint(-50400, 50400)])
+            for u in (local - r.randint(0, 7200), local, local + r.randint(0, 7200)):
+                ask("in", "timestamptz", -1, spelled(u))
+            word = r.choice(words) if words and r.random() < 0.6 else r.choice(known)
+            other = r.choice(names)
+            ask("in", "timestamptz", -1, spelled(local, " " + r.choice([word, word.lower()])))
+            ask("in", "timestamptz", -1, spelled(local, " " + r.choice([other, other.lower(), other + "x"])))
+            kind = r.random()
+            if kind < 0.1:
+                ask("in", "time", -1, spelled(local)[-8:] + " " + r.choice([word, other]))
+            elif kind < 0.2:
+                ask("in", r.choice(["date", "timestamp", "time"]), -1, spelled(local, " " + r.choice([word, other])))
+            elif kind < 0.3:
+                ask("cast", *r.choice([("timestamp", "timestamptz"), ("date", "timestamptz")]), -1, 1, spelled(local))
+            elif kind < 0.4:
+                ask("cast", "timestamptz", r.choice(["timestamp", "date", "time"]), -1, 1, spelled(t, "+00"))
     return out
 
 
@@ -312,10 +457,11 @@ def make(seed, count):
 
 INPUT = dict(bool="boolin(%s)", int2="int2in(%s)", int4="int4in(%s)", int8="int8in(%s)", float8="float8in(%s)", numeric="numeric_in(%s,0,%d)",
              text="textin(%s)", varchar="varcharin(%s,0,%d)", bpchar="bpcharin(%s,0,%d)", timestamp="timestamp_in(%s,0,%d)", timestamptz="timestamptz_in(%s,0,%d)", uuid="uuid_in(%s)",
-             float4="float4in(%s)", oid="oidin(%s)", name="namein(%s)", char="charin(%s)", xid="xidin(%s)")
+             float4="float4in(%s)", oid="oidin(%s)", name="namein(%s)", char="charin(%s)", xid="xidin(%s)", date="date_in(%s)", time="time_in(%s,0,%d)",
+             interval="interval_in(%s,0,%d)", bytea="byteain(%s)")
 SEND = dict(bool="boolsend", int2="int2send", int4="int4send", int8="int8send", float8="float8send", numeric="numeric_send", text="textsend",
             varchar="varcharsend", bpchar="bpcharsend", timestamp="timestamp_send", timestamptz="timestamptz_send", uuid="uuid_send", float4="float4send", oid="oidsend", name="namesend",
-            char="charsend", xid="xidsend")
+            char="charsend", xid="xidsend", date="date_send", time="time_send", interval="interval_send", bytea="byteasend")
 
 
 def lit(s):
@@ -328,6 +474,9 @@ def with_mod(t, mod):
     if t == "numeric":
         s = ((mod - 4 & 0x7FF) ^ 1024) - 1024
         return "numeric(%d,%d)" % (mod - 4 >> 16, s)
+    if t == "interval":
+        precision = "" if mod & 0xFFFF == 0xFFFF else "(%d)" % (mod & 0xFFFF)
+        return ("interval " + PARTS[mod >> 16]).strip() + precision
     return "%s(%d)" % (t, mod - 4 if t in TEXTS else mod)
 
 
@@ -389,6 +538,8 @@ class Stock:
             self.run("create temp table t (v %s)" % with_mod(f[2], int(f[3])))
             r = self.run("insert into t select %s::%s returning v, encode(%s(v),'hex')" % (lit(f[5]), named(f[1]), SEND[f[2]]))
             self.run("rollback")
+            if not isinstance(r, str) and r[0] is None:
+                return "ok\tnull"
             return r if isinstance(r, str) else "ok\t%s\t%s\t%s" % ("text" if f[2] == "varchar" else f[2], esc(r[0].decode()), r[1].decode())
         if k == "cast":
             return self.shown("(%s::%s)::%s" % (lit(f[5]), named(f[1]), with_mod(f[2], int(f[3]))))
@@ -407,8 +558,8 @@ class Stock:
             return self.shown("(select %s(v::%s%s) from (%s) t(v))" % (f[1], named(f[2]), collate, rows))
         if k == "mod":
             t = f[1]
-            if t in ("numeric", "varchar", "bpchar", "timestamp", "timestamptz"):
-                r = self.run("select %stypmodin('{%s}'::cstring[])" % (t, ",".join(f[2:])))
+            if t in ("numeric", "varchar", "bpchar", "timestamp", "timestamptz", "time", "interval"):
+                r = self.run("select %stypmodin('{%s}'::cstring[])" % (t, ",".join(x for x in f[2:] if x != "65535")))
                 if isinstance(r, str):
                     return r
                 return "ok\t%s\t%s" % (r[0].decode(), self.run("select format_type(%d, %s)" % (OID[t], r[0].decode()))[0].decode())
@@ -442,6 +593,12 @@ def compare(cases, stock, ours):
             refused[name] += 1
             reasons.add(o.split("\t")[2][:80])
         elif s != o and not any(s.startswith(x) and o.startswith(x) for x in ("ok\tfloat8\tNaN\t", "ok\tfloat4\tNaN\t")):
+            # Which of several mistakes in a `time` is told first.
+            if s.startswith("err\t220") and o.startswith("err\t220") and "\ttime\t" in q:
+                continue
+            # Stock can't read the abbreviation of Guam, because it isn't all in upper case.
+            if q.lower().endswith(" chst") and s.startswith("err\t22007") and o.startswith("ok"):
+                continue
             bad.append("%s\n  zone  %s %s\n  stock %s\n  ours  %s" % (q[:300], zone, order, s[:400], o[:400]))
     for b in bad[:60]:
         print(b)
@@ -481,6 +638,8 @@ def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "make":
         write(args[2], make(int(args[0]), int(args[1])))
+    elif cmd == "zones":
+        write(args[2], zones(int(args[0]), int(args[1])))
     elif cmd == "ask":
         stock = Stock()
         now = stock.run("select (extract(epoch from now()) * 1000000)::int8 - 946684800000000")[0].decode()

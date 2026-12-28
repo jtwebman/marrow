@@ -1,0 +1,198 @@
+/// What `random()` and the UUID functions draw from.
+namespace calls
+
+/// One session's. `random()` follows Postgres's generator, xoroshiro128**, so `setseed` gives the same numbers. UUIDs
+/// can be secrets, so their bits come from ChaCha20 with a key that nobody else knows and that's replaced after each use.
+pub struct Chance {
+    priv a: u64
+    priv b: u64
+    priv key: [u8; 32]
+    /// What's left of the last block, taken from the end.
+    priv spare: [u8; 32]
+    priv left: u64
+    /// The time in the last UUID of version 7, in nanoseconds since 1970.
+    priv last: i64
+}
+
+/// `seed` must come from the system's own source of randomness.
+pub fn Chance.new(seed: [u8; 32]) -> Chance {
+    let c = Chance { a: 0, b: 0, key: seed, spare: [0; 32], left: 0, last: 0 }
+    let (x, y) = c.secret_pair()
+    c.a = x
+    c.b = y | 1
+    c
+}
+
+priv fn Chance.secret(mut c: Chance) -> u64 {
+    if c.left == 0 {
+        let block: [u8; 64] = [0; 64]
+        std.crypto.chacha20_block(c.key, 0, [0; 12], mut block)
+        for i in 0..32 {
+            c.key[i] = block[i]
+            c.spare[i] = block[32 + i]
+        }
+        c.left = 32
+    }
+    c.left -= 8
+    let x = std.bytes.load_u64_le(c.spare, c.left)
+    for i in c.left..c.left + 8 { c.spare[i] = 0 }
+    x
+}
+
+priv fn Chance.secret_pair(mut c: Chance) -> (u64, u64) {
+    let x = c.secret()
+    (x, c.secret())
+}
+
+// ---- random() ----
+
+priv fn rotated(x: u64, by: u64) -> u64 { (x << by) | (x >> (64 - by)) }
+
+priv fn Chance.draw(mut c: Chance) -> u64 {
+    let mixed = c.a ^ c.b
+    let out = rotated(c.a.wrapping_mul(5), 7).wrapping_mul(9)
+    c.a = rotated(c.a, 24) ^ mixed ^ (mixed << 16)
+    c.b = rotated(mixed, 37)
+    out
+}
+
+priv fn split_mix(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    let x = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    let y = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    y ^ (y >> 31)
+}
+
+pub fn Chance.set_seed(mut c: Chance, x: f64) fails { Failure } {
+    if !(x >= -1.0 && x <= 1.0) {
+        let shown = types.Value.Float8(x).to_text(types.Env.new(0, types.Zone.utc()))
+        fail failed("22023", "setseed parameter $shown is out of allowed range [-1,1]")
+    }
+    let state = (x * 4503599627370495.0).to_i64().cast_unsigned()
+    c.a = split_mix(mut state)
+    c.b = split_mix(mut state)
+}
+
+/// At least 0 and less than 1.
+pub fn Chance.double(mut c: Chance) -> f64 { (c.draw() >> 12).to_f64() / 4503599627370496.0 }
+
+/// Both ends count.
+pub fn Chance.whole(mut c: Chance, low: i64, high: i64) -> i64 fails { Failure } {
+    if low > high { fail wrong_way_round() }
+    if low == high { return low }
+    let most = high.cast_unsigned().wrapping_sub(low.cast_unsigned())
+    low.cast_unsigned().wrapping_add(c.up_to(most)).cast_signed()
+}
+
+priv fn wrong_way_round() -> Failure { failed("22023", "lower bound must be less than or equal to upper bound") }
+
+priv fn Chance.up_to(mut c: Chance, most: u64) -> u64 requires most > 0 {
+    let spare = most.leading_zeros()
+    loop {
+        let x = c.draw() >> spare
+        if x <= most { return x }
+    }
+}
+
+pub fn Chance.normal(mut c: Chance, mean: f64, deviation: f64) -> f64 {
+    let x = 1.0 - c.double()
+    let y = 1.0 - c.double()
+    deviation * (std.f64.sqrt(-2.0 * std.f64.ln(x)) * std.f64.sin(2.0 * 3.141592653589793 * y)) + mean
+}
+
+/// Every number with as many decimals as the longer bound is as likely.
+pub fn Chance.numeric(mut c: Chance, low: types.Numeric, high: types.Numeric) -> types.Numeric fails { Failure } {
+    for (x, name) in [(low.clone(), "lower"), (high.clone(), "upper")] {
+        if x.is_nan() { fail failed("22023", "$name bound cannot be NaN") }
+        if !x.is_finite() { fail failed("22023", "$name bound cannot be infinity") }
+    }
+    if low.cmp(high) is .Greater { fail wrong_way_round() }
+    let scale = std.num.max(low.display_scale(), high.display_scale())
+    let width = try { high.sub(low)?.round(scale)? } catch { e => fail of_value(e) }
+    let most = width.to_text().replace(".", "")
+    loop {
+        let digits = c.digits_like(most)
+        if digits > most { continue }
+        let point = digits.len() - scale.to_u64()
+        let text = if scale > 0 { "${digits[..point]}.${digits[point..]}" } else { digits }
+        return try { low.add(types.Numeric.parse(text, types.NO_TYPMOD)?)? } catch { e => fail of_value(e) }
+    }
+}
+
+/// As many digits, of which the first few aren't more than the first few of `most`.
+priv fn Chance.digits_like(mut c: Chance, most: str) -> str {
+    let first = std.num.min(most.len(), 18)
+    let top = std.num.parse_u64(most[..first]) ?? 0
+    let out = padded(if top == 0 { 0 } else { c.up_to(top) }, first)
+    while out.len() < most.len() {
+        let n = std.num.min(most.len() - out.len(), 18)
+        let span: u64 = 1
+        for _ in 0..n { span *= 10 }
+        out.push(padded(c.up_to(span - 1), n))
+    }
+    out
+}
+
+priv fn padded(x: u64, digits: u64) -> str {
+    let s = "$x"
+    let out = ""
+    for _ in s.len()..digits { out.push("0") }
+    out.push(s)
+    out
+}
+
+// ---- UUIDs ----
+
+priv const NS_PER_MS: i64 = 1_000_000
+/// The least that counts in the 12 bits that a UUID has for parts of a millisecond.
+priv const LEAST_STEP: i64 = NS_PER_MS / 4096 + 1
+/// The last millisecond that fits.
+priv const LAST_MS: i64 = (1 << 48) - 1
+priv const VARIANT: u64 = 0x8000_0000_0000_0000
+priv const EPOCH_GAP_US: i64 = 946_684_800_000_000
+
+pub fn Chance.uuid4(mut c: Chance) -> types.Uuid {
+    let (hi, lo) = c.secret_pair()
+    types.Uuid { hi: (hi & ~0xF000) | 0x4000, lo: (lo & 0x3FFF_FFFF_FFFF_FFFF) | VARIANT }
+}
+
+/// `now` is in nanoseconds since 1970. Each is greater than the session's last one, also if the clock went back.
+/// `shift` moves the time it carries.
+pub fn Chance.uuid7(mut c: Chance, now: i64, shift: Option<types.Interval>, env: types.Env) -> types.Uuid fails { Failure } {
+    if shift is .Some(by) && !by.is_finite() { fail Failure { code: "22008", message: "interval out of range for UUID version 7", detail: "UUID version 7 does not support infinite intervals." } }
+    c.last = std.num.max(now, c.last + LEAST_STEP)
+    let at = c.last
+    if shift is .Some(by) {
+        let from: types.Value = .Timestamptz(at / 1000 - EPOCH_GAP_US)
+        let moved = try { types.time_call(.Add, .Timestamptz, [from, .Interval(by)], env)? } catch { e => fail of_value(e) }
+        let us = if moved is .Timestamptz(t) { t + EPOCH_GAP_US } else { 0 }
+        if us < 0 || us / 1000 > LAST_MS {
+            fail Failure { code: "22008", message: "timestamp out of range for UUID version 7", detail: "UUID version 7 supports timestamps from 1970-01-01 to approximately year 10889." }
+        }
+        return c.uuid7_at(us / 1000, us % 1000 * 1000 + at % 1000)
+    }
+    c.uuid7_at(at / NS_PER_MS, at % NS_PER_MS)
+}
+
+priv fn Chance.uuid7_at(mut c: Chance, ms: i64, ns: i64) -> types.Uuid {
+    let part = (ns * 4096 / NS_PER_MS).to_u64()
+    types.Uuid { hi: (ms.to_u64() << 16) | 0x7000 | part, lo: (c.secret() & 0x3FFF_FFFF_FFFF_FFFF) | VARIANT }
+}
+
+priv fn is_standard(u: types.Uuid) -> bool { u.lo >> 62 == 2 }
+
+priv fn uuid_version(u: types.Uuid) -> types.Value { if is_standard(u) { .Int2((u.hi >> 12 & 15).to_i16()) } else { .Null } }
+
+/// Only versions 1 and 7 carry a time.
+priv fn uuid_time(u: types.Uuid) -> types.Value {
+    if !is_standard(u) { return .Null }
+    match u.hi >> 12 & 15 {
+        1 => {
+            // In units of 100 ns since the Gregorian calendar began.
+            let ticks = ((u.hi & 0xFFF) << 48) | ((u.hi >> 16 & 0xFFFF) << 32) | (u.hi >> 32)
+            .Timestamptz(ticks.to_i64() / 10 - 12_219_292_800_000_000 - EPOCH_GAP_US)
+        }
+        7 => .Timestamptz((u.hi >> 16).to_i64() * 1000 - EPOCH_GAP_US)
+        _ => .Null
+    }
+}

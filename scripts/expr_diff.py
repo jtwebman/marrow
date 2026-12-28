@@ -19,20 +19,20 @@ from types_diff import ARRAY_OID, OID, esc, lit, named, read, unesc, write
 
 T = [("id", "int4"), ("i2", "int2"), ("i4", "int4"), ("i8", "int8"), ("f8", "float8"), ("num", "numeric"), ("txt", "text"), ("vc", "varchar"),
      ("b", "bool"), ("ts", "timestamp"), ("tz", "timestamptz"), ("u", "uuid"), ("ch", "bpchar"), ("bp", "bpchar"), ("r4", "float4"), ("ob", "oid"),
-     ("nm", "name"), ("qc", "char"), ("xd", "xid"), ("nn", "int4")]
+     ("nm", "name"), ("qc", "char"), ("xd", "xid"), ("dt", "date"), ("tm", "time"), ("iv", "interval"), ("by", "bytea"), ("nn", "int4")]
 O = [("id", "int4"), ("k", "text"), ("flag", "bool")]
 NULL = "<null>"
 ROWS = [
-    ["1", "0", "0", "0", "0", "0", "", "", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "00000000-0000-0000-0000-000000000000", "    ", "", "0", "0", "", "z", "0", "0"],
-    ["2", "1", "1", "1", "1", "1.0", "a", "a", "t", "2020-02-29 12:34:56.789", "2020-02-29 12:34:56.789+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a   ", "a", "1", "1", "a", "a", "1", "1"],
-    ["3"] + [NULL] * 18 + ["2"],
-    ["4", "-1", "-1", "-1", "-1.5", "-1.50", "abc", "abc", "t", "1999-12-31 23:59:59.999999", "2000-01-01 00:00:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "abc ", "abc", "-1.5", "4294967295", "abc", "-", "3", "-1"],
-    ["5", "32767", "2147483647", "9223372036854775807", "Infinity", "NaN", "a%b_c\\d", "A%_\\", "f", "infinity", "-infinity", "ffffffff-ffff-ffff-ffff-ffffffffffff", "a%  ", "a%b_c\\d ", "Infinity", "2147483648", "a%b_c\\d", "%", "4294967295", "2147483647"],
-    ["6", "-32768", "-2147483648", "-9223372036854775808", "-Infinity", "-Infinity", "42", "42", NULL, "-infinity", "infinity", NULL, "42  ", "42    ", "-Infinity", "42", "42", "4", NULL, "-2147483648"],
-    ["7", "2", NULL, "2147483648", "1e308", "12345678901234567890.123456789", "héllo", "日本", "t", "294276-12-31 23:59:59", "294276-12-31 23:59:59+00", NULL, "日本  ", "abc  ", "3.4028235e+38", "2147483647", "héllo", "\\101", "7", "3"],
-    ["8", NULL, "2", "32768", "0.1", "0.00", "ABC", " a ", "f", "2020-03-08 02:30:00", "2020-03-08 07:30:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12", " a  ", " a ", "0.1", "7", NULL, " ", "2", "2"],
-    ["9", "3", "32768", NULL, "NaN", "2.5", "true", "t", NULL, NULL, "2020-01-01 10:00:00+00", NULL, "t   ", "true ", "NaN", "3", "true", "t", "3", "0"],
-    ["10", "7", "7", "7", "2.5", NULL, NULL, "x", "t", "2020-01-01 00:00:00", NULL, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a\t  ", NULL, NULL, NULL, "x", NULL, "7", "7"],
+    ["1", "0", "0", "0", "0", "0", "", "", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "00000000-0000-0000-0000-000000000000", "    ", "", "0", "0", "", "z", "0", "2000-01-01", "00:00:00", "00:00:00", "", "0"],
+    ["2", "1", "1", "1", "1", "1.0", "a", "a", "t", "2020-02-29 12:34:56.789", "2020-02-29 12:34:56.789+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a   ", "a", "1", "1", "a", "a", "1", "2020-02-29", "12:34:56.789", "1 day", "a", "1"],
+    ["3"] + [NULL] * 22 + ["2"],
+    ["4", "-1", "-1", "-1", "-1.5", "-1.50", "abc", "abc", "t", "1999-12-31 23:59:59.999999", "2000-01-01 00:00:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "abc ", "abc", "-1.5", "4294967295", "abc", "-", "3", "1999-12-31", "23:59:59.999999", "-1 mon +2 days -03:04:05.6", "\\x00ff", "-1"],
+    ["5", "32767", "2147483647", "9223372036854775807", "Infinity", "NaN", "a%b_c\\d", "A%_\\", "f", "infinity", "-infinity", "ffffffff-ffff-ffff-ffff-ffffffffffff", "a%  ", "a%b_c\\d ", "Infinity", "2147483648", "a%b_c\\d", "%", "4294967295", "infinity", "24:00:00", "infinity", "\\xdeadbeef00", "2147483647"],
+    ["6", "-32768", "-2147483648", "-9223372036854775808", "-Infinity", "-Infinity", "42", "42", NULL, "-infinity", "infinity", NULL, "42  ", "42    ", "-Infinity", "42", "42", "4", NULL, "-infinity", "01:02:03", "-infinity", "42", "-2147483648"],
+    ["7", "2", NULL, "2147483648", "1e308", "12345678901234567890.123456789", "héllo", "日本", "t", "294276-12-31 23:59:59", "294276-12-31 23:59:59+00", NULL, "日本  ", "abc  ", "3.4028235e+38", "2147483647", "héllo", "\\101", "7", "5874897-12-31", "10:00:00", "1 year 2 mons 3 days 04:05:06", "\\xe6", "3"],
+    ["8", NULL, "2", "32768", "0.1", "0.00", "ABC", " a ", "f", "2020-03-08 02:30:00", "2020-03-08 07:30:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12", " a  ", " a ", "0.1", "7", NULL, " ", "2", "2020-03-08", "02:30:00", "30 days", "abc", "2"],
+    ["9", "3", "32768", NULL, "NaN", "2.5", "true", "t", NULL, NULL, "2020-01-01 10:00:00+00", NULL, "t   ", "true ", "NaN", "3", "true", "t", "3", "2020-01-01", NULL, "1 mon", NULL, "0"],
+    ["10", "7", "7", "7", "2.5", NULL, NULL, "x", "t", "2020-01-01 00:00:00", NULL, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a\t  ", NULL, NULL, NULL, "x", NULL, "7", NULL, "10:00:00", "24:00:00", "\\x616263", "7"],
 ]
 OTHERS = [["7", "abc", "t"]]
 SAMPLES = {
@@ -41,7 +41,8 @@ SAMPLES = {
     "text": ["", "a", "abc", "a%", "42", NULL], "varchar": ["a", "abc", NULL], "bpchar": ["a", "a  ", "abc ", "42 ", "", NULL], "timestamp": ["2020-01-01 00:00:00", "infinity", NULL],
     "timestamptz": ["2020-01-01 00:00:00+00", "-infinity", NULL], "uuid": ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", NULL],
     "float4": ["0", "1.5", "0.1", "NaN", "3e38", NULL], "oid": ["0", "1", "2147483648", "4294967295", NULL], "name": ["", "a", "abc", "42", NULL], "char": ["a", "4", NULL],
-    "xid": ["0", "1", "4294967295", NULL],
+    "xid": ["0", "1", "4294967295", NULL], "date": ["2020-01-01", "infinity", "2020-02-29", NULL], "time": ["00:00:00", "12:34:56.789", "24:00:00", NULL],
+    "interval": ["00:00:00", "1 mon", "-1 days +02:00:00", "infinity", NULL], "bytea": ["", "\\x00ff", "abc", NULL],
 }
 # No empty "char": stock makes a zero byte of it when it's cast to bpchar, and types_diff.py covers it.
 LITERALS = {
@@ -53,18 +54,23 @@ LITERALS = {
     "uuid": ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "x"],
     "float4": "0 1.5 -1 0.1 16777217 1e38 NaN inf 1e39 x".split(), "oid": "0 1 7 010 0x1F -1 2147483648 4294967295 4294967296 x".split(), "xid": "0 1 7 4294967295 4294967296 x".split(),
     "name": ["", "a", "abc", "a%", "42", "true", "a" * 70, "x" * 62 + "é"], "char": ["a", "abc", "4", "\\101", "%", " "],
+    "date": ["2020-01-01", "2020-02-29", "1999-12-31", "0044-03-15 BC", "infinity", "-infinity", "20200131", "Jan 5, 2021", "J2451545", "5874897-12-31", "2020-02-30", "x"],
+    "time": ["00:00", "12:34:56.789", "24:00:00", "23:59:59.999999", "04:05 PM", "010203", "2020-01-01 10:20", "25:00", "x"],
+    "interval": ["1 day", "1 mon", "1 year 2 mons 3 days 04:05:06.789", "-1 day +02:00", "P1Y2M3DT4H5M6S", "1-2", "3 4:05", "90 minutes", "1.5 months", "2 weeks ago", "30 days", "24:00", "infinity", "-infinity", "0", "178956970 years", "x"],
+    "bytea": ["", "a", "abc", "\\x00ff", "\\xdeadbeef", "\\000\\377a", "a%", "\\x616263", "\\x0g", "\\9"],
 }
 NAMES = dict(bool=["bool", "boolean"], int2=["int2", "smallint"], int4=["int", "int4", "integer"], int8=["bigint", "int8"], float8=["float8", "double precision", "float"],
              numeric=["numeric", "numeric(5,2)", "numeric(3)", "decimal(38,10)", "numeric(4,-2)"], text=["text"], varchar=["varchar", "varchar(3)", "varchar(5)", "character varying"],
              bpchar=["bpchar", "char(4)", "char(2)", "char", "character(3)", "character", "pg_catalog.bpchar"], timestamp=["timestamp", "timestamp(0)", "timestamp(3)", "timestamp without time zone"], timestamptz=["timestamptz", "timestamptz(0)", "timestamp with time zone"], uuid=["uuid"],
-             float4=["float4", "real", "float(1)", "float(24)"], oid=["oid", "pg_catalog.oid"], name=["name"], char=['"char"', "pg_catalog.char"], xid=["xid"])
+             float4=["float4", "real", "float(1)", "float(24)"], oid=["oid", "pg_catalog.oid"], name=["name"], char=['"char"', "pg_catalog.char"], xid=["xid"], date=["date"], time=["time", "time(0)", "time(3)", "time without time zone"],
+             interval=["interval", "interval(0)", "interval day", "interval year to month", "interval hour to second(2)", "interval minute"], bytea=["bytea"])
 TYPES = list(NAMES)
 WHOLE = ["int2", "int4", "int8"]
 NUMBERS = WHOLE + ["numeric", "float8", "float4"]
-TIMES = ["timestamp", "timestamptz"]
+TIMES = ["timestamp", "timestamptz", "date"]
 TEXTS = ["text", "varchar", "bpchar", "name"]
-OTHERWISE = {"oid": ["oid", "oid", "int4", "int8", "int2"], "char": ["char", "char", "text"], "xid": ["xid", "xid", "int4"]}
-KINDS = ["double precision", "timestamp with(?:out)? time zone", "character varying", "character", "integer", "bigint", "smallint", "numeric", "text", "boolean", "uuid", "unknown", r"\breal\b", r"\boid\b", r"\bname\b", r"\bxid\b"]
+OTHERWISE = {"oid": ["oid", "oid", "int4", "int8", "int2"], "char": ["char", "char", "text"], "xid": ["xid", "xid", "int4"], "time": ["time", "time", "time", "interval"], "interval": ["interval", "interval", "interval", "time"]}
+KINDS = ["double precision", "timestamp with(?:out)? time zone", "time without time zone", "interval", "bytea", r"\bdate\b", "character varying", "character", "integer", "bigint", "smallint", "numeric", "text", "boolean", "uuid", "unknown", r"\breal\b", r"\boid\b", r"\bname\b", r"\bxid\b"]
 COMPARE = ["=", "<>", "!=", "<", "<=", ">", ">="]
 
 
@@ -312,6 +318,20 @@ SPECIAL = {
     "format": ["%s", "%s %s", "%I", "%L", "%-5s|", "%5s|", "%2$s %1$s", "%*s|", "%1$*2$s", "%%", "%", "%x", "%5", "%0$s", "%-*s|", "%3$s", "%é", "%*1s", "%99999999999s", "a%sb%Ic"],
     "unistr": ["\\0061b", "\\+000061", "\\u0061", "\\U00000061", "\\\\", "\\", "\\zz", "\\d83d\\de00", "\\d83d", "\\0000", "\\u12", "é\\00e9"],
 }
+PARTS = ["year", "month", "day", "hour", "minute", "second", "epoch", "dow", "doy", "week", "quarter", "isoyear", "isodow", "century", "decade", "millennium", "millisecond", "microseconds", "julian", "timezone", "timezone_hour", "timezone_minute", "YEARS", "mons", "min", "h", "", "x"]
+ZONES = ["UTC", "+05:30", "-3", "EST5EDT,M3.2.0,M11.1.0", "<+0530>-5:30", "15", "-08:00:30", "nowhere/x", "Europe/Paris", "america/New_York", "MSK", "Europe/Moscow", "Australia/Lord_Howe", "LMT", "Africa/Casablanca"]
+SPECIAL.update({n: PARTS for n in ("date_part", "date_trunc", "extract")})
+SPECIAL.update(timezone=ZONES)
+SPECIAL_AT = {("encode", 1): ["hex", "base64", "escape", "HEX", "base64url", "base32hex", "x", ""], ("decode", 1): ["hex", "base64", "escape", "Base64", "base64url", "base32hex", "x"],
+              ("decode", 0): ["", "00ff", "0g", "YWJj", "YWI=", "YQ==", "YQ", "a b\n", "\\000abc", "\\\\", "DEADbeef", "123", "-_-_", "CPNMU===", "cpnmu", "!"], ("date_trunc", 2): ZONES, ("date_add", 2): ZONES, ("date_subtract", 2): ZONES,
+              ("convert_from", 1): ["UTF8", "utf-8", "LATIN1", "SQL_ASCII", "x"], ("convert_to", 1): ["UTF8", "latin1", "iso88591", "x"], ("convert", 1): ["UTF8", "LATIN1"], ("convert", 2): ["UTF8", "LATIN1", "x"]}
+YEARS = [2020, 2021, 1999, 1, 0, -1, -44, 4713, -4714, 5874897, 5874898, 294276, 294277, 2147483647]
+# Calls with a syntax of their own, or with named arguments.
+WRITTEN = ["extract(PART from TIMEISH)", "extract('PART' from TIMEISH)", "TIMEISH at time zone ZONE", "TIMEISH at time zone INTERVAL", "TIMEISH at local", "(DATE, DATE) overlaps (DATE, INTERVAL)", "(TIMEISH, INTERVAL) overlaps (TIMEISH, TIMEISH)", "(TIME, TIME) overlaps (TIME, INTERVAL)",
+           "make_interval(days => INT)", "make_interval(INT, INT, hours => INT, secs => FLOAT)", "make_interval(weeks => INT, mins => INT)", "make_interval(day => INT)", "make_interval(years => INT, INT)", "make_interval(years => INT, years => INT)", "make_interval(INT, years => INT)", "make_interval()",
+           "make_interval(INT, INT, INT, INT, INT, INT, FLOAT)", "abs(x => INT)", "substring(BYTEA from INT for INT)", "substring(BYTEA from INT)", "position(BYTEA in BYTEA)", "overlay(BYTEA placing BYTEA from INT for INT)", "overlay(BYTEA placing BYTEA from INT)", "trim(both BYTEA from BYTEA)", "trim(leading BYTEA from BYTEA)",
+           "TIMEISH + INTERVAL", "TIMEISH - INTERVAL", "TIMEISH - TIMEISH", "INTERVAL + TIMEISH", "DATE + INT", "DATE - INT", "DATE + TIME", "DATE - DATE", "TIME - TIME", "INTERVAL * FLOAT", "FLOAT * INTERVAL", "INTERVAL / FLOAT", "- INTERVAL", "INTERVAL * INT", "BYTEA || BYTEA", "BYTEA like BYTEA", "BYTEA not like BYTEA",
+           "current_date is null", "localtime is null", "current_date - current_date", "current_date = now()::date", "localtime(0) = localtime(0)", "pg_typeof(current_date)::text", "TIMEISH + 'TEXTISH'", "'TEXTISH' + TIMEISH", "TIMEISH - 'TEXTISH'", "TIME + DATE", "date_trunc('PART', TIMEISH)", "date_bin(INTERVAL, TIMEISH, TIMEISH)", "age(TIMEISH, TIMEISH)"]
 SHAPES = ["", "a", "abc", "ABC abc", "héllo wörld", "日本語", "  a b  ", "abcabcabc", "a,b,,c", "ǅ ß ŉ İ", "O'Neil", "a\\b", "%s", "MiXed_Case-3rd o'clock", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "😀a", "\t x \n", "bc", ",", "b", "xyz", "select", "é", "ΑΣ ας Σ", "ǆ ﬁ", "ÀÉÎ x"]
 COUNTS = [0, 1, 2, 3, 4, 5, 7, 10, 31, 32, 63, 64, 65, 100, 1000, -1, -2, -3, -5, -100, 97, 233, 26085, 55296, 57344, 1114111, 1114112, 2147483647, -2147483648]
 WIDE = [2147483648, 4294967296, 9223372036854775807, -9223372036854775808, 9223372036854775806, 1000000007, -6700417, 48, 18]
@@ -330,13 +350,18 @@ def ours():
     named_code = lambda c: codes[int(c)] if int(c) < len(codes) else kinds[int(c)] if int(c) < len(kinds) else ""
     functions = []
     for line in re.search(r'const FUNCTIONS: str = """\n(.*?)\n    """', text, re.S)[1].splitlines():
-        name, flags, result, args, variadic, _, source = line.split()
+        name, flags, result, args, variadic, _, _, source = line.split()
         if source in have and flags[0] == "f":
             takes = [] if args == "-" else [named_code(a) for a in args.split(",")]
             functions.append((name, takes, named_code(result), variadic != "-"))
     names = [(m[0], int(m[1])) for m in re.findall(r'Named \{ name: "((?:[^"\\]|\\.)*)", first: (\d+) \}', text)]
     operators = [(name, None, None, None) for name, _ in names if name not in ("||", "~~", "~~*", "!~~", "!~~*")]
     return functions, operators
+
+
+def is_todays(f):
+    """`age(x)` counts from today, and the two sides have different clocks."""
+    return f[0] == "age" and len(f[1]) == 1
 
 
 def argument(r, m, t, name, place):
@@ -352,7 +377,11 @@ def argument(r, m, t, name, place):
     if k < 0.25:
         return m.column(t)
     bare = r.random() < 0.3
-    if t in TEXTS:
+    if (name, place) in SPECIAL_AT:
+        s = lit(r.choice(SPECIAL_AT[name, place]))
+    elif name.startswith("make_") and place == 0 and t == "int4":
+        return "(%d)" % r.choice(YEARS)
+    elif t in TEXTS:
         s = lit(r.choice(SPECIAL[name]) if name in SPECIAL and place == 0 else r.choice(SHAPES))
     elif t in ("int2", "int4", "int8"):
         n = r.choice(COUNTS + (WIDE * 3 if t == "int8" else []))
@@ -368,25 +397,36 @@ def argument(r, m, t, name, place):
     return s if bare else "%s::%s" % (s, named(t))
 
 
+def written(r, m):
+    small = lambda: str(r.choice([0, 1, 2, 3, 12, 29, 31, 59, 60, 100, 2147483647])) if r.random() < 0.8 else "(-%d)" % r.choice([1, 2, 30, 2147483648])
+    makes = {"PART": lambda: r.choice([p for p in PARTS if p]), "TIMEISH": lambda: argument(r, m, r.choice(["timestamp", "timestamptz", "date", "date", "time", "interval"]), "", 0), "TIME": lambda: argument(r, m, "time", "", 0),
+             "DATE": lambda: argument(r, m, "date", "", 0), "INTERVAL": lambda: argument(r, m, "interval", "", 0), "ZONE": lambda: lit(r.choice(ZONES)), "INT": small, "FLOAT": lambda: argument(r, m, "float8", "", 0),
+             "BYTEA": lambda: argument(r, m, "bytea", "", 0), "TEXTISH": lambda: r.choice(LITERALS["interval"] + LITERALS["date"])}
+    return re.sub(r"[A-Z]{3,}", lambda x: makes[x[0]](), r.choice(WRITTEN))
+
+
 EXACT = {}
 
 
 def find_exact():
     for f in ours()[0]:
-        if f[0] not in ROUGH:
+        if f[0] not in ROUGH and not is_todays(f):
             EXACT.setdefault(f[2], []).append(f)
 
 
 def make_calls(seed, count):
     r = random.Random(seed)
     functions, operators = ours()
+    functions = [f for f in functions if not is_todays(f)]
     names = sorted({f[0] for f in functions})
     out = [q for q in make(0, 0) if not q.startswith("q\t")]
     for i in range(count):
         m = Maker(r, T)
         m.wrong = 0
         row = r.randrange(len(ROWS))
-        if r.random() < 0.2:
+        if r.random() < 0.25:
+            call = written(r, m)
+        elif r.random() < 0.2:
             op = r.choice(operators)[0]
             t = r.choice(NUMBERS + ["text", r.choice(TYPES)])
             left = argument(r, m, t, op, 1) + " " if r.random() < 0.75 else ""

@@ -1,0 +1,627 @@
+/// Arithmetic and functions of dates and times. Follows PostgreSQL's rules; see licenses/postgresql.txt.
+namespace types
+
+@derive(Copy, Eq)
+pub enum TimeOp {
+    Add, Sub, Times, Over, Negate
+    /// `EXTRACT(x FROM y)` when the answer is `numeric`, and `date_part` when it's a float.
+    Part
+    Trunc, Bin, Age
+    JustifyDays, JustifyHours, Justify
+    IsFinite
+    MakeDate, MakeTime, MakeTimestamp, MakeInterval
+    /// `to_timestamp(1700000000)`
+    FromEpoch
+    /// `x AT TIME ZONE y`, with the zone first, and `x AT LOCAL`.
+    AtZone, AtLocal
+    Overlaps
+}
+
+/// `of` is the type of the answer. The caller has checked the types, and only gives `Overlaps` nulls.
+pub fn time_call(op: TimeOp, of: Type, args: [Value], env: Env) -> Value fails { Error } {
+    match op {
+        .Add | .Sub => {
+            // `date_add(x, y, 'Europe/Paris')`
+            if args.len() == 3 { return plus(args[0], args[1], op is .Sub, zone_for(args[2], env, false)?)? }
+            if op is .Sub { minus(args[0], args[1], env.zone)? } else { plus_either(args[0], args[1], of, env)? }
+        }
+        .Times | .Over => match (args[0], args[1]) {
+            (.Interval(x), .Float8(by)) | (.Float8(by), .Interval(x)) => .Interval(x.scaled(by, op is .Over)?)
+            _ => wrong_kind()
+        }
+        .Negate => if args[0] is .Interval(x) { .Interval(x.negated()?) } else { wrong_kind() }
+        .Part => if args[1] is .Date(d) && of is .Float8 { part_of(args[0], .Timestamp(date_to_timestamp(d)?), false, env.zone)? } else { part_of(args[0], args[1], of is .Numeric, env.zone)? }
+        .Trunc => truncated(args[0], args[1], if args.len() > 2 { zone_for(args[2], env, false)? } else { env.zone.clone() })?
+        .Bin => binned(args)?
+        .Age => {
+            let from = if args.len() > 1 { args[0].clone() } else { midnight(env, of_time(args[0]))? }
+            age(from, args[args.len() - 1], env.zone)?
+        }
+        .JustifyDays | .JustifyHours | .Justify => {
+            let .Interval(x) = args[0] else { return wrong_kind() }
+            .Interval(match op { .JustifyDays => x.justify_days()?, .JustifyHours => x.justify_hours()?, _ => x.justified()? })
+        }
+        .IsFinite => .Bool(is_finite_time(args[0]))
+        .MakeDate => .Date(make_date(int_at(args, 0), int_at(args, 1), int_at(args, 2))?)
+        .MakeTime => .Time(make_time(int_at(args, 0), int_at(args, 1), float_at(args, 2))?)
+        .MakeTimestamp => make_timestamp(args, of, env)?
+        .MakeInterval => .Interval(make_interval(args)?)
+        .FromEpoch => .Timestamptz(from_epoch(float_at(args, 0))?)
+        .AtZone => at_zone(args[0], args[1], env)?
+        .AtLocal => args[0].clone().cast(of, NO_TYPMOD, true, env)?
+        .Overlaps => overlaps(args, env)?
+    }
+}
+
+/// Only a mistake in Marrow gives a function types that it isn't for.
+priv fn wrong_kind() -> Value {
+    assert false
+    .Null
+}
+
+priv fn int_at(args: [Value], i: u64) -> i32 { if args[i] is .Int4(x) { x } else { 0 } }
+
+priv fn count_at(args: [Value], i: u64) -> i64 { int_at(args, i).to_i64() }
+
+priv fn float_at(args: [Value], i: u64) -> f64 { if args[i] is .Float8(x) { x } else { 0.0 } }
+
+priv fn of_time(v: Value) -> Type { v.type_of() ?? .Timestamp }
+
+priv fn out_of_range(message: str) -> Error { .Undefined { code: "22008", message: message.clone() } }
+
+priv fn is_finite_time(v: Value) -> bool {
+    match v {
+        .Timestamp(t) | .Timestamptz(t) => !is_infinite(t)
+        .Date(d) => !is_infinite_date(d)
+        .Interval(x) => x.is_finite()
+        _ => true
+    }
+}
+
+// ---- adding and subtracting ----
+
+/// `+` takes its two sides in either order.
+priv fn plus_either(a: Value, b: Value, of: Type, env: Env) -> Value fails { Error } {
+    match (a, b) {
+        (.Interval(_), .Interval(_)) => plus(a, b, false, env.zone)?
+        (.Interval(_) | .Int4(_), _) | (.Time(_), .Date(_)) => plus_either(b, a, of, env)?
+        (.Date(d), .Time(t)) => {
+            let start = date_to_timestamp(d)?
+            let whole: Value = .Timestamp(if is_infinite(start) { start } else { check_timestamp(start + t)? })
+            whole.cast(of, NO_TYPMOD, true, env)?
+        }
+        _ => plus(a, b, false, env.zone)?
+    }
+}
+
+priv fn plus(a: Value, b: Value, minus: bool, zone: Zone) -> Value fails { Error } {
+    match (a, b) {
+        (.Interval(x), .Interval(y)) => .Interval(if minus { x.sub(y)? } else { x.add(y)? })
+        (.Date(d), .Int4(n)) => {
+            if is_infinite_date(d) { return a.clone() }
+            .Date(check_date(if minus { d.to_i64() - n.to_i64() } else { d.to_i64() + n.to_i64() })?)
+        }
+        (.Time(t), .Interval(x)) => {
+            if !x.is_finite() { fail out_of_range(if minus { "cannot subtract infinite interval from time" } else { "cannot add infinite interval to time" }) }
+            let step = x.micros.rem_floor(USECS_PER_DAY)
+            .Time((if minus { t - step } else { t + step }).rem_floor(USECS_PER_DAY))
+        }
+        (_, .Interval(x)) => {
+            let y = if minus { x.negated()? } else { x }
+            match a {
+                .Date(d) => .Timestamp(moved(date_to_timestamp(d)?, y, Zone.utc())?)
+                .Timestamp(t) => .Timestamp(moved(t, y, Zone.utc())?)
+                .Timestamptz(t) => .Timestamptz(moved(t, y, zone)?)
+                _ => wrong_kind()
+            }
+        }
+        _ => wrong_kind()
+    }
+}
+
+priv fn minus(a: Value, b: Value, zone: Zone) -> Value fails { Error } {
+    match (a, b) {
+        (.Date(x), .Date(y)) => {
+            if is_infinite_date(x) || is_infinite_date(y) { fail out_of_range("cannot subtract infinite dates") }
+            .Int4((x.to_i64() - y.to_i64()).to_i32())
+        }
+        (.Time(x), .Time(y)) => .Interval(Interval { micros: x - y, days: 0, months: 0 })
+        (.Timestamp(x), .Timestamp(y)) | (.Timestamptz(x), .Timestamptz(y)) => .Interval(between(x, y)?)
+        _ => plus(a, b, true, zone)?
+    }
+}
+
+/// What's from one time to another when either is infinite.
+priv fn endless(x: i64, y: i64) -> Option<Interval> fails { Error } {
+    if !is_infinite(x) && !is_infinite(y) { return .None }
+    if x == y { fail interval_overflow() }
+    .Some(if x == PLUS_INFINITY || y == MINUS_INFINITY { FOREVER } else { MINUS_FOREVER })
+}
+
+priv fn between(x: i64, y: i64) -> Interval fails { Error } {
+    if endless(x, y)? is .Some(r) { return r }
+    let micros = try { x.checked_sub(y)? } catch { _ => fail interval_overflow() }
+    Interval { micros, days: 0, months: 0 }.justify_hours()?
+}
+
+/// Months first, then days, both on the calendar of the zone, then the time.
+priv fn moved(t: i64, by: Interval, zone: Zone) -> i64 fails { Error } {
+    let too_far: Error = .Range { of: .Timestamp }
+    if !by.is_finite() {
+        let end = if by.months > 0 { PLUS_INFINITY } else { MINUS_INFINITY }
+        return if is_infinite(t) && t != end { fail too_far } else { end }
+    }
+    if is_infinite(t) { return t }
+    let r = t
+    if by.months != 0 {
+        let m = to_moment(r, offset_at(zone, r))
+        let months = m.year.to_i64() * 12 + (m.month - 1).to_i64() + by.months.to_i64()
+        let year = months.div_floor(12)
+        if year != clamped(year) { fail too_far }
+        m.year = year.to_i32()
+        m.month = months.rem_floor(12).to_i32() + 1
+        m.day = std.num.min(m.day, month_days(m.year, m.month))
+        r = to_timestamp(m, offset_for(zone, m))?
+    }
+    if by.days != 0 {
+        let m = to_moment(r, offset_at(zone, r))
+        let day = day_number(m.year, m.month, m.day).to_i64() + by.days.to_i64()
+        if day < 0 || day != clamped(day) { fail too_far }
+        let (year, month, date) = date_of(day.to_i32())
+        let to = Moment { year, month, day: date, ..m }
+        r = to_timestamp(to, offset_for(zone, to))?
+    }
+    check_timestamp(try { r.checked_add(by.micros)? } catch { _ => fail too_far })?
+}
+
+/// Years, months, days and time from one to the other, as people count them.
+priv fn age(a: Value, b: Value, zone: Zone) -> Value fails { Error } {
+    let (x, y, own) = match (a, b) {
+        (.Timestamp(x), .Timestamp(y)) => (x, y, Zone.utc())
+        (.Timestamptz(x), .Timestamptz(y)) => (x, y, zone.clone())
+        _ => return wrong_kind()
+    }
+    if endless(x, y)? is .Some(r) { return .Interval(r) }
+    let (late, early) = if x < y { (y, x) } else { (x, y) }
+    let to = to_moment(late, offset_at(own, late))
+    let from = to_moment(early, offset_at(own, early))
+    let micros = to.clock() - from.clock()
+    let days = to.day - from.day
+    let months = (to.year - from.year) * 12 + to.month - from.month
+    if micros < 0 {
+        micros += USECS_PER_DAY
+        days -= 1
+    }
+    // A summer and a winter offset can put the later time earlier on the calendar.
+    while days < 0 {
+        days += month_days(from.year, from.month)
+        months -= 1
+    }
+    let r = Interval { micros, days, months }
+    .Interval(if x < y { r.negated()? } else { r })
+}
+
+priv fn midnight(env: Env, of: Type) -> Value fails { Error } {
+    let today = Value.Timestamptz(env.now).cast(.Date, NO_TYPMOD, true, env)?
+    today.cast(of, NO_TYPMOD, true, env)?
+}
+
+/// Counted from another time in steps of an interval: `date_bin('15 minutes', at, from)`.
+priv fn binned(args: [Value]) -> Value fails { Error } {
+    let .Interval(step) = args[0] else { return wrong_kind() }
+    let (t, from) = match (args[1], args[2]) {
+        (.Timestamp(t), .Timestamp(from)) | (.Timestamptz(t), .Timestamptz(from)) => (t, from)
+        _ => return wrong_kind()
+    }
+    if is_infinite(t) { return args[1].clone() }
+    if is_infinite(from) { fail out_of_range("origin out of range") }
+    if !step.is_finite() { fail out_of_range("timestamps cannot be binned into infinite intervals") }
+    if step.months != 0 { fail .Undefined { code: "0A000", message: "timestamps cannot be binned into intervals containing months or years" } }
+    let r = try {
+        let size = step.days.to_i64().checked_mul(USECS_PER_DAY)?.checked_add(step.micros)?
+        if size <= 0 { fail out_of_range("stride must be greater than zero") }
+        let gap = t.checked_sub(from)?
+        let back = gap % size
+        let whole = gap - back
+        from.checked_add(if back < 0 { whole.checked_sub(size)? } else { whole })?
+    } catch {
+        std.Overflow { .. } => fail interval_overflow()
+        e => fail e
+    }
+    check_timestamp(r)?
+    if args[1] is .Timestamptz(_) { .Timestamptz(r) } else { .Timestamp(r) }
+}
+
+// ---- parts ----
+
+@derive(Copy, Eq)
+priv enum TimeField { Unit(Part), Quarter, Dow, Isodow, Doy, Isoyear, Julian, Epoch, Zone, ZoneHour, ZoneMinute }
+
+/// A part of a time: a whole number, or millionths or thousandths with as many digits behind the point.
+priv enum Amount { Whole(i64), Split { value: i64, digits: i64 }, Exact(Numeric) }
+
+/// `unit "x" not supported for type date`. Only some units don't exist at all.
+priv fn bad_unit(name: str, of: Type, known: bool) -> Error {
+    if known { .Undefined { code: "0A000", message: "unit \"$name\" not supported for type ${of.name()}" } } else { .Undefined { code: "22023", message: "unit \"$name\" not recognized for type ${of.name()}" } }
+}
+
+priv fn field_named(w: str, sorts: bool) -> Option<TimeField> {
+    match unit_word(w) { .Unit(p) => return .Some(.Unit(p)), _ => {} }
+    if w.starts_with("timezone_h") { return .Some(.ZoneHour) }
+    if w.starts_with("timezone_m") { return .Some(.ZoneMinute) }
+    match w {
+        "quarter" | "qtr" => .Some(.Quarter)
+        "timezone" => .Some(.Zone)
+        "dow" if sorts => .Some(.Dow)
+        "isodow" if sorts => .Some(.Isodow)
+        "doy" if sorts => .Some(.Doy)
+        "isoyear" if sorts => .Some(.Isoyear)
+        "julian" | "jd" | "j" if sorts => .Some(.Julian)
+        "epoch" if sorts => .Some(.Epoch)
+        _ => .None
+    }
+}
+
+priv fn unit_text(v: Value) -> str { if v is .Text(s) { std.text.lower(s) } else { "" } }
+
+/// Keeps growing for as long as time goes on, so that it's infinite for an infinite time. The others are null.
+priv fn grows(f: TimeField, span: bool) -> bool {
+    match f {
+        .Unit(.Year | .Decade | .Century | .Millennium) | .Epoch => true
+        .Unit(.Hour | .Day) => span
+        .Isoyear | .Julian => !span
+        _ => false
+    }
+}
+
+priv fn part_of(unit: Value, from: Value, exact: bool, zone: Zone) -> Value fails { Error } {
+    let name = unit_text(unit)
+    let of = of_time(from)
+    let f = field_named(name, true) ?? fail bad_unit(name, of, false)
+    let amount: Option<Amount> = match from {
+        .Interval(x) => span_part(x, f)
+        .Time(t) => time_part(t, f)
+        .Date(d) => match f {
+            .Unit(.Micros | .Millis | .Second | .Minute | .Hour) => .None
+            .Epoch => .Some(.Whole((d.to_i64() + POSTGRES_EPOCH.to_i64() - UNIX_EPOCH.to_i64()) * SECS_PER_DAY))
+            .Julian => .Some(.Whole(d.to_i64() + POSTGRES_EPOCH.to_i64()))
+            _ => if is_infinite_date(d) { moment_part(to_moment(0, 0), f)? } else { day_part(d, f) }
+        }
+        .Timestamp(t) => if f is .Epoch { .Some(epoch_of(t)?) } else { moment_part(to_moment(if is_infinite(t) { 0 } else { t }, 0), f)? }
+        .Timestamptz(t) => {
+            let known = if is_infinite(t) { 0 } else { t }
+            let east = offset_at(zone, known)
+            match f {
+                .Epoch => .Some(epoch_of(known)?)
+                .Zone => .Some(.Whole(east))
+                .ZoneHour => .Some(.Whole(east / 3600))
+                .ZoneMinute => .Some(.Whole(east / 60 % 60))
+                _ => moment_part(to_moment(known, east), f)?
+            }
+        }
+        _ => return wrong_kind()
+    }
+    let .Some(a) = amount else { fail bad_unit(name, of, true) }
+    if !is_finite_time(from) {
+        if !grows(f, of is .Interval) { return .Null }
+        let up = match from { .Interval(x) => x.months > 0, .Date(d) => d > 0, .Timestamp(t) | .Timestamptz(t) => t > 0, _ => true }
+        if exact { return .Numeric(if up { Numeric.infinity() } else { Numeric.neg_infinity() }) }
+        return .Float8(if up { std.f64.INFINITY } else { -std.f64.INFINITY })
+    }
+    if exact { .Numeric(as_exact(a)) } else { .Float8(as_float(a)?) }
+}
+
+priv fn as_exact(a: Amount) -> Numeric {
+    match a {
+        .Whole(x) => Numeric.from_i64(x)
+        .Split { value, digits } => behind_point(value, digits)
+        .Exact(n) => n.clone()
+    }
+}
+
+priv fn as_float(a: Amount) -> f64 fails { Error } {
+    match a {
+        .Whole(x) => x.to_f64()
+        .Split { value, digits } => value.to_f64() / pow10(digits).to_f64()
+        .Exact(n) => numeric_to_float8(n)?
+    }
+}
+
+/// `value` with its last `digits` digits, at most eight, behind the point.
+priv fn behind_point(value: i64, digits: i64) -> Numeric {
+    let unit = pow10(digits)
+    let size = value.unsigned_abs()
+    let n = Numeric.from_u64(size / unit)
+    let behind = size % unit * pow10(8 - digits)
+    let all = n.digits.clone()
+    all.push((behind / BASE).to_u16())
+    all.push((behind % BASE).to_u16())
+    normal(value < 0, all.len().to_i64() - 3, digits, move all)
+}
+
+priv fn time_part(t: i64, f: TimeField) -> Option<Amount> {
+    match f {
+        .Epoch => .Some(.Split { value: t, digits: 6 })
+        .Unit(p) => clock_part(with_clock(0, 0, 0, t), p)
+        _ => .None
+    }
+}
+
+priv fn epoch_of(t: i64) -> Amount fails { Error } { .Exact(behind_point(t, 6).add(Numeric.from_i64(EPOCH_GAP))?) }
+
+priv fn clock_part(m: Moment, p: Part) -> Option<Amount> {
+    let micros = m.second.to_i64() * USECS_PER_SEC + m.micros.to_i64()
+    match p {
+        .Micros => .Some(.Whole(micros))
+        .Millis => .Some(.Split { value: micros, digits: 3 })
+        .Second => .Some(.Split { value: micros, digits: 6 })
+        .Minute => .Some(.Whole(m.minute.to_i64()))
+        .Hour => .Some(.Whole(m.hour.to_i64()))
+        _ => .None
+    }
+}
+
+/// How many spans of so many years a year is in, counted from 1. There's no year 0, so 1 BC is in span -1.
+priv fn span_of_years(year: i32, size: i32) -> i64 { (if year > 0 { (year + size - 1) / size } else { -((size - year) / size) }).to_i64() }
+
+priv fn day_part(d: i32, f: TimeField) -> Option<Amount> {
+    let (year, month, day) = date_of(d + POSTGRES_EPOCH)
+    let number = d.to_i64() + POSTGRES_EPOCH.to_i64()
+    .Some(.Whole(match f {
+        .Unit(.Day) => day.to_i64()
+        .Unit(.Week) => {
+            let thursday = number - number % 7 + 3
+            (thursday - day_number(iso_year(number), 1, 1).to_i64()) / 7 + 1
+        }
+        .Unit(.Month) => month.to_i64()
+        .Quarter => ((month - 1) / 3 + 1).to_i64()
+        .Unit(.Year) => (if year > 0 { year } else { year - 1 }).to_i64()
+        .Unit(.Decade) => (if year >= 0 { year / 10 } else { -((9 - year) / 10) }).to_i64()
+        .Unit(.Century) => span_of_years(year, 100)
+        .Unit(.Millennium) => span_of_years(year, 1000)
+        .Isoyear => {
+            let y = iso_year(number)
+            (if y > 0 { y } else { y - 1 }).to_i64()
+        }
+        .Dow => (number + 1) % 7
+        .Isodow => number % 7 + 1
+        .Doy => number - day_number(year, 1, 1).to_i64() + 1
+        _ => return .None
+    }))
+}
+
+/// A week belongs to the year its Thursday is in.
+priv fn iso_year(number: i64) -> i32 { date_of((number - number % 7 + 3).to_i32()).0 }
+
+priv fn moment_part(m: Moment, f: TimeField) -> Option<Amount> fails { Error } {
+    if f is .Unit(p) && clock_part(m, p) is .Some(a) { return .Some(a) }
+    let number = day_number(m.year, m.month, m.day)
+    if f is .Julian {
+        let day = Numeric.from_i64(m.clock()).div(Numeric.from_i64(USECS_PER_DAY))?
+        return .Some(.Exact(Numeric.from_i64(number.to_i64()).add(day)?))
+    }
+    day_part(number - POSTGRES_EPOCH, f)
+}
+
+priv fn span_part(x: Interval, f: TimeField) -> Option<Amount> {
+    let (years, months) = ((x.months / 12).to_i64(), (x.months % 12).to_i64())
+    let below = x.micros % USECS_PER_MINUTE
+    .Some(match f {
+        .Unit(p) => match p {
+            .Micros => .Whole(below)
+            .Millis => .Split { value: below, digits: 3 }
+            .Second => .Split { value: below, digits: 6 }
+            .Minute => .Whole(x.micros % USECS_PER_HOUR / USECS_PER_MINUTE)
+            .Hour => .Whole(x.micros / USECS_PER_HOUR)
+            .Day => .Whole(x.days.to_i64())
+            .Week => .Whole((x.days / 7).to_i64())
+            .Month => .Whole(months)
+            .Year => .Whole(years)
+            .Decade => .Whole(years / 10)
+            .Century => .Whole(years / 100)
+            .Millennium => .Whole(years / 1000)
+        }
+        .Quarter => .Whole(if x.months >= 0 { months / 3 + 1 } else { -(-months / 3 + 1) })
+        .Epoch => {
+            // A year is 365 and a quarter days here.
+            let days = years * 1461 + months * 120 + x.days.to_i64() * 4
+            let seconds = Numeric.from_i64(days * (SECS_PER_DAY / 4))
+            .Exact(behind_point(x.micros, 6).add(seconds) ?? seconds)
+        }
+        _ => return .None
+    })
+}
+
+// ---- cutting off ----
+
+priv fn truncated(unit: Value, from: Value, zone: Zone) -> Value fails { Error } {
+    let name = unit_text(unit)
+    let of = of_time(from)
+    let f = field_named(name, false) ?? fail bad_unit(name, of, false)
+    if f is .Zone | .ZoneHour | .ZoneMinute { fail bad_unit(name, of, true) }
+    match from {
+        .Interval(x) => {
+            if f is .Unit(.Week) { fail .Array { code: "0A000", message: "unit \"$name\" not supported for type interval", detail: "Months usually have fractional weeks." } }
+            .Interval(if x.is_finite() { cut_span(x, f) } else { x })
+        }
+        .Timestamp(t) => .Timestamp(if is_infinite(t) { t } else { cut_time(t, f, Zone.utc())? })
+        .Timestamptz(t) => .Timestamptz(if is_infinite(t) { t } else { cut_time(t, f, zone)? })
+        _ => wrong_kind()
+    }
+}
+
+priv fn cut_span(x: Interval, f: TimeField) -> Interval {
+    let unit: i64 = match f {
+        .Unit(.Micros) => 1
+        .Unit(.Millis) => 1000
+        .Unit(.Second) => USECS_PER_SEC
+        .Unit(.Minute) => USECS_PER_MINUTE
+        .Unit(.Hour) => USECS_PER_HOUR
+        .Unit(.Day) => return Interval { micros: 0, ..x }
+        _ => {
+            let months: i32 = match f { .Quarter => 3, .Unit(.Year) => 12, .Unit(.Decade) => 120, .Unit(.Century) => 1200, .Unit(.Millennium) => 12000, _ => 1 }
+            return Interval { micros: 0, days: 0, months: x.months / months * months }
+        }
+    }
+    Interval { micros: x.micros / unit * unit, ..x }
+}
+
+/// The first year of the span of `size` years that a year is in.
+priv fn first_year(year: i32, size: i32) -> i32 { (span_of_years(year, size) * size.to_i64()).to_i32() + if year > 0 { 1 - size } else { 1 } }
+
+priv fn cut_time(t: i64, f: TimeField, zone: Zone) -> i64 fails { Error } {
+    let east = offset_at(zone, t)
+    let m = to_moment(t, east)
+    let clock = m.clock()
+    let unit: i64 = match f { .Unit(.Micros) => 1, .Unit(.Millis) => 1000, .Unit(.Second) => USECS_PER_SEC, .Unit(.Minute) => USECS_PER_MINUTE, .Unit(.Hour) => USECS_PER_HOUR, _ => 0 }
+    if unit != 0 { return check_timestamp(t - clock % unit)? }
+    let day = Moment { hour: 0, minute: 0, second: 0, micros: 0, ..m }
+    match f {
+        .Unit(.Day) => {}
+        .Unit(.Week) => {
+            let number = day_number(m.year, m.month, m.day)
+            let (year, month, date) = date_of(number - number % 7)
+            day = Moment { year, month, day: date, ..day }
+        }
+        _ => {
+            day.day = 1
+            match f {
+                .Unit(.Month) => {}
+                .Quarter => day.month = (m.month - 1) / 3 * 3 + 1
+                _ => {
+                    day.month = 1
+                    day.year = match f {
+                        .Unit(.Decade) => (m.year.to_i64().div_floor(10) * 10).to_i32()
+                        .Unit(.Century) => first_year(m.year, 100)
+                        .Unit(.Millennium) => first_year(m.year, 1000)
+                        _ => m.year
+                    }
+                }
+            }
+        }
+    }
+    to_timestamp(day, offset_for(zone, day))?
+}
+
+// ---- making ----
+
+priv fn make_date(y: i32, month: i32, day: i32) -> i32 fails { Error } {
+    let shown = "$y-${two(month)}-${two(day)}"
+    // Year -1 is 1 BC, and there's no year 0.
+    let year = if y < 0 { y + 1 } else { y }
+    if y == 0 || month < 1 || month > 12 || day < 1 || day > month_days(year, month) { fail out_of_range("date field value out of range: $shown") }
+    if !has_day_number(year, month) { fail out_of_range("date out of range: $shown") }
+    try { check_date(day_number(year, month, day).to_i64() - POSTGRES_EPOCH.to_i64())? } catch { _ => fail out_of_range("date out of range: $shown") }
+}
+
+/// `%02d`
+priv fn two(x: i32) -> str { if x >= 0 && x < 10 { "0$x" } else { "$x" } }
+
+/// `%02g`
+priv fn two_or_more(x: f64) -> str {
+    let s = Value.Float4(x.to_f32()).to_text(Env.new(0, Zone.utc()))
+    if s.len() == 1 { "0$s" } else { s }
+}
+
+priv fn make_time(hour: i32, minute: i32, second: f64) -> i64 fails { Error } {
+    let bad = "time field value out of range: $hour:${two(minute)}:${two_or_more(second)}"
+    if hour < 0 || hour > 24 || minute < 0 || minute > 59 || !(second >= 0.0 && second <= 60.0) { fail out_of_range(bad) }
+    let t = (hour.to_i64() * 60 + minute.to_i64()) * USECS_PER_MINUTE + (second * 1000000.0).round_ties_even().to_i64()
+    if t > USECS_PER_DAY { fail out_of_range(bad) }
+    t
+}
+
+priv fn make_timestamp(args: [Value], of: Type, env: Env) -> Value fails { Error } {
+    let (year, month, day) = (int_at(args, 0), int_at(args, 1), int_at(args, 2))
+    let d = make_date(year, month, day)?
+    let clock = make_time(int_at(args, 3), int_at(args, 4), float_at(args, 5))?
+    let local = d.to_i64() * USECS_PER_DAY + clock
+    if d.to_i64() >= END_TIMESTAMP / USECS_PER_DAY || local < MIN_TIMESTAMP {
+        fail out_of_range("timestamp out of range: $year-${two(month)}-${two(day)} ${int_at(args, 3)}:${two(int_at(args, 4))}:${two_or_more(float_at(args, 5))}")
+    }
+    if of is .Timestamp { return .Timestamp(check_timestamp(local)?) }
+    .Timestamptz(add_zone(local, if args.len() > 6 { zone_of_text(args[6], env, true)? } else { env.zone.clone() })?)
+}
+
+priv fn make_interval(args: [Value]) -> Interval fails { Error } {
+    let seconds = float_at(args, 6)
+    if !seconds.is_finite() { fail interval_overflow() }
+    let months = count_at(args, 0) * 12 + count_at(args, 1)
+    let days = count_at(args, 2) * 7 + count_at(args, 3)
+    let part = (seconds * 1000000.0).round_ties_even()
+    if months != clamped(months) || days != clamped(days) { fail interval_overflow() }
+    if part.is_infinite() { fail .FloatOverflow }
+    if !(part >= -HIGH_64 && part < HIGH_64) { fail interval_overflow() }
+    let micros = try { (count_at(args, 4) * USECS_PER_HOUR).checked_add(count_at(args, 5) * USECS_PER_MINUTE)?.checked_add(part.to_i64())? } catch { _ => fail interval_overflow() }
+    finite(Interval { micros, days: days.to_i32(), months: months.to_i32() })?
+}
+
+priv fn from_epoch(seconds: f64) -> i64 fails { Error } {
+    if seconds.is_nan() { fail out_of_range("timestamp cannot be NaN") }
+    if seconds.is_infinite() { return if seconds > 0.0 { PLUS_INFINITY } else { MINUS_INFINITY } }
+    let micros = ((seconds - EPOCH_GAP.to_f64()) * 1000000.0).round_ties_even()
+    if !(micros >= MIN_TIMESTAMP.to_f64() && micros < END_TIMESTAMP.to_f64()) { fail out_of_range("timestamp out of range: \"${short_float(seconds)}\"") }
+    micros.to_i64()
+}
+
+/// `%g`: six digits.
+priv fn short_float(x: f64) -> str { Value.Float4(x.to_f32()).to_text(Env.new(0, Zone.utc())) }
+
+// ---- zones ----
+
+/// The zone `AT TIME ZONE` names: an abbreviation, a name, or an interval. An abbreviation that meant several things is
+/// the whole zone unless `keep_word`.
+priv fn zone_for(v: Value, env: Env, keep_word: bool) -> Zone fails { Error } {
+    let .Interval(x) = v else { return zone_of_text(v, env, keep_word)? }
+    let shown = v.to_text(Env.new(0, Zone.utc()))
+    let bad = if !x.is_finite() { "be finite" } else if x.months != 0 || x.days != 0 { "not include months or days" } else { "" }
+    if !bad.is_empty() { fail .Undefined { code: "22023", message: "interval time zone \"$shown\" must $bad" } }
+    Zone.fixed(x.micros / USECS_PER_SEC)
+}
+
+priv fn zone_of_text(v: Value, env: Env, keep_word: bool) -> Zone fails { Error } {
+    let .Text(name) = v else { return Zone.utc() }
+    let word = std.text.ascii_lower_str(name)
+    match abbreviation(word, env.zone) {
+        .Some(.Fixed { east, .. }) => Zone.fixed(east)
+        .Some(.Moving(zone)) => if keep_word { zone } else { Zone { word: "", ..zone } }
+        .None => find_zone(name)?
+    }
+}
+
+priv fn at_zone(zone: Value, v: Value, env: Env) -> Value fails { Error } {
+    if v is .Timestamp(t) && is_infinite(t) { return .Timestamptz(t) }
+    if v is .Timestamptz(t) && is_infinite(t) { return .Timestamp(t) }
+    let z = zone_for(zone, env, true)?
+    match v {
+        .Timestamp(t) => .Timestamptz(add_zone(t, z)?)
+        .Timestamptz(t) => .Timestamp(drop_zone(t, z)?)
+        _ => wrong_kind()
+    }
+}
+
+// ---- OVERLAPS ----
+
+/// Whether two spans of time share some. An end can be an interval, and an end that's null may not matter.
+priv fn overlaps(args: [Value], env: Env) -> Value fails { Error } {
+    let (from, to) = span_ends(args[0], args[1], env)?
+    let (other_from, other_to) = span_ends(args[2], args[3], env)?
+    let .Some(order) = from.compare(other_from)? else { return .Null }
+    let (end, begin, other_end) = match order {
+        .Equal => return if to.is_null() || other_to.is_null() { .Null } else { .Bool(true) }
+        .Greater => (other_to, from, to)
+        .Less => (to, other_from, other_to)
+    }
+    match begin.compare(end)? {
+        .None => .Null
+        .Some(.Less) => .Bool(true)
+        _ => if other_end.is_null() { .Null } else { .Bool(false) }
+    }
+}
+
+/// The earlier end first, and one that's null last.
+priv fn span_ends(a: Value, b: Value, env: Env) -> (Value, Value) fails { Error } {
+    let end = if b is .Interval(_) { if a.is_null() { Value.Null } else { plus(a, b, false, env.zone)? } } else { b.clone() }
+    let turned = a.is_null() || a.compare(end)? is .Some(.Greater)
+    if turned { (end, a.clone()) } else { (a.clone(), end) }
+}

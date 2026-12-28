@@ -83,6 +83,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - A `Waker` mustn't be used while holding a lock. Take a `share()` of it inside, and wake outside.
 - Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
 - `blood test` remembers what passed. `BLOOD_NO_VERDICT_CACHE=1` runs it again anyway.
+- `s.clear()` on a `str` makes every `std.Tape` test that reaches it `refused` ("host effects require native execution"), so it tests nothing (Blood issue 9142). Write `s = ""`. `refused` is never fine: read that count too.
 - `blood lint` exits 1 for a warning, which fails the full set. Advice doesn't.
 - `"$CONST"` in a string isn't bound: write `"${CONST}"`. `??` binds looser than `==`, so write `(a ?? b) == c`.
 - A `str` parameter's `.clone()` counts as borrowed when the caller passes a view: copy it with `push` into a new `str` (`calls.owned`).
@@ -122,6 +123,9 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - `faultdisk`'s `.DiskFull` lasts until the file is reopened, even after `disarm`.
 - A random test that also checks it tried enough should run until it has. A fixed number of rounds fails on rare seeds.
 - To compare small costs on a busy machine, build with `--release --symbols` and count instructions with Callgrind, minus a run of one statement.
+- `dbg` prints nothing in `blood test --release`. Use `std.test.fail_msg`.
+- A slice of a `str` inside an interpolated string that's passed to a call can be refused (`view_escapes`). `.clone()` it into a `let` first.
+- A struct with `priv` fields can't be built with a literal outside its package.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
 ### Useful facts, checked on 0.0.25

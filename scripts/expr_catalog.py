@@ -12,7 +12,7 @@ NOTICE = """// Postgres's operators, implicit casts, functions, and names: read 
 """
 
 # In the order of `types.ALL`, so that a type's place is its code.
-OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid int2vector oidvector".split()
+OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid int2vector oidvector date time interval bytea".split()
 # Then the arrays of them, in the same order, and `unknown`.
 OURS += ["_" + x for x in OURS] + ["unknown"]
 
@@ -40,6 +40,7 @@ def main():
             on p.oid = oprcode order by oprname collate "C", o.oid""")
         functions = ask("""select proname::text, prokind::text || provolatile::text || case when proisstrict then 's' else '-' end || case when proretset then 'r' else '-' end,
                 prorettype::int4, string_to_array(proargtypes::text, ' ')::int4[], provariadic::int4, pronargdefaults, pg_get_expr(proargdefaults, 0), prosrc,
+                case when proargmodes is null then proargnames else array(select n from unnest(proargnames, proargmodes) as a (n, m) where m in ('i', 'b', 'v')) end,
                 exists (select from pg_cast where castfunc = p.oid and pronargs = 1)
             from pg_proc p where pronamespace = 'pg_catalog'::regnamespace order by proname collate "C", oid""")
         casts = ask("select castsource::int4, casttarget::int4 from pg_cast where castcontext = 'i' and castsource <> casttarget order by oid")
@@ -54,7 +55,7 @@ def main():
         code.setdefault(oid, len(code))
     code[0] = 255
     out = [NOTICE + "namespace expr", ""]
-    out += ["/// Our own types come first, in the order of `types.ALL`, then the arrays of them. A code is a place in this table.", "priv const UNKNOWN: u8 = %d" % OURS.index("unknown")]
+    out += ["/// Our own types come first, in the order of `types.ALL`, then the arrays of them. A code is a place in this table.", "priv const ARRAYS: u8 = %d" % (len(OURS) // 2), "priv const UNKNOWN: u8 = %d" % OURS.index("unknown")]
     for t in ("any", "anyarray", "anyelement", "anynonarray", "anyenum", "anyrange", "anymultirange", "anycompatible", "anycompatiblearray",
               "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange", "record"):
         found = [c for oid, c in code.items() if oid and types[oid][0] == t]
@@ -83,11 +84,11 @@ def main():
     out += ["/// What does an operator's work, in Postgres's source."] + [f"priv const SOURCES: [str; {len(sources)}] = ["]
     out += textwrap.wrap(" ".join(f'"{x}",' for x in sources), 150, initial_indent="    ", subsequent_indent="    ") + ["]", ""]
     out += ["/// One function a line, sorted by name: its name; a letter each for its kind, its volatility, `s` if it's null for a null, and `r` if it",
-            "/// returns a set; its result; its arguments; what the last one repeats, if it's variadic; how many have defaults; and what does its work.",
+            "/// returns a set; its result; its arguments; what the last one repeats, if it's variadic; how many have defaults; their names; and what does its work.",
             'priv const FUNCTIONS: str = """']
-    for name, flags, result, args, variadic, defaults, _, src, is_cast in functions:
+    for name, flags, result, args, variadic, defaults, _, src, arg_names, is_cast in functions:
         shown = ",".join(str(code[a]) for a in args or []) or "-"
-        out.append(f"    {name} {flags} {code[result]} {shown} {code[variadic] if variadic else '-'} {defaults} {source(name, len(args or []), src, is_cast)}")
+        out.append(f"    {name} {flags} {code[result]} {shown} {code[variadic] if variadic else '-'} {defaults} {','.join(arg_names) if arg_names and any(arg_names) else '-'} {source(name, len(args or []), src, is_cast)}")
     out += ['    """', ""]
     out += ["/// The defaults of the last arguments, for functions that have them.", 'priv const DEFAULTS: str = """']
     for name, _, _, args, _, defaults, text, *_ in functions:

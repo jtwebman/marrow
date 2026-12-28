@@ -3,18 +3,69 @@
 An experimental database written in [Blood](https://github.com/anomalyco/blood). It aims to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
 
 > [!WARNING]
-> **Not ready for real use.** There's a shell, a library and a server that run basic SQL on one table at a time, and Blood itself is pre-alpha. The file format will still change. Don't trust it with data you care about.
+> **For trying out, not for data you care about.** Marrow is brand new.
+>
+> **Anything may change until version 1.0, the file format too.** We don't promise that a newer Marrow opens a database made by an older one. If it can't, it says so and leaves the file alone. To move your data, export it with the old version and import it with the new one.
+>
+> **Marrow can only be as stable as Blood.** The language it's written in is pre-alpha and changes almost daily, and its own authors say that its safety checks have gaps and its cryptography hasn't been audited. Marrow won't reach 1.0 before Blood is stable and has a stable release.
 
-## What works today
+## Install
+
+**Mac (Apple chip, macOS 15 or newer) and Linux:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jtwebman/marrow/main/installer/install.sh | sh
+```
+
+**Windows 10 or 11,** in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/jtwebman/marrow/main/installer/install.ps1 | iex
+```
+
+Both install one program for your user only, without administrator rights, and check the download first. On Intel and AMD it needs a processor with AVX2 (2013 or newer).
+
+## Try it
+
+As a shell, which makes the file if it isn't there:
 
 ```
 $ marrow app.db
-app=> create table t (a int primary key, b text);
+app=> create table notes (id int primary key, body text not null, at timestamptz default now());
 CREATE TABLE
-app=> insert into t values (1, 'one'), (2, 'two') returning a;
+app=> insert into notes (id, body) values (1, 'milk'), (2, 'bread') returning id;
 ```
 
-Tables with primary keys, unique and check rules, `SELECT` from one table with `WHERE`, `ORDER BY`, `LIMIT` and simple totals, `INSERT`, `UPDATE`, `DELETE`, `RETURNING`, and transactions with savepoints at both isolation levels. Columns can be arrays. Also `COPY`, `SET` and, in the server, time limits. Joins, `GROUP BY`, foreign keys and indexes that aren't unique aren't there yet. `marrow serve app.db` lets programs on the same computer use the database with `psql` or an ordinary Postgres driver. psycopg and node-postgres are tested. You build it from source: `blood build marrow_app.main -o marrow`.
+As a server, for `psql` or the Postgres driver you already use:
+
+```sh
+marrow serve app.db
+psql -h 127.0.0.1 app
+```
+
+```python
+import psycopg
+with psycopg.connect("host=127.0.0.1 dbname=app user=me") as db:
+    print(db.execute("select body from notes where id = %s", [1]).fetchone())
+```
+
+Only programs on the same computer can connect, because there are no passwords yet. There's also a [library](docs/library.md) for programs written in Blood.
+
+## What works today
+
+- **Tables** with primary keys, unique and check rules and defaults.
+- **`SELECT`** from one table with `WHERE`, `ORDER BY`, `LIMIT` and simple totals; `INSERT`, `UPDATE`, `DELETE` and `RETURNING`.
+- **Transactions** with savepoints, read committed and repeatable read, many writers at once.
+- **`COPY`** in and out, `SET`, time limits, cancelling.
+- **Drivers:** psycopg and node-postgres are tested.
+
+**Not yet:** joins, `GROUP BY`, subqueries, foreign keys, ordinary indexes, `ALTER TABLE`, views, passwords, and the system tables that ORMs and `\d` read. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+
+## Tell us what breaks
+
+[Open an issue](https://github.com/jtwebman/marrow/issues): a wrong answer, a crash, a file that won't open, or something your app needs. What people try to build decides what comes next. We don't take pull requests, but a good report is worth as much.
+
+To build it yourself, see [docs/building.md](docs/building.md).
 
 ## The plan in short
 

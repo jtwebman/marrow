@@ -30,11 +30,36 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 - **`RETURNING`** tells about each row as soon as it's changed. It can name the row before and after the change as `old` and `new`, as in Postgres 18 and later. When the client's batch is full the statement pauses, and changes the rest once there's room.
 - **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`.
 
+## Plans of several steps
+
+A query on one table goes straight from the table to its answer. Everything else is a list of **steps** (`pkg/run/steps.blood`), each a place in the list, and the last one gives the rows that the query's outputs, totals and sorting work on.
+
+- **Every step does one thing: put rows in a batch until it's full, or say that there are no more.** It asks the steps it reads from for batches in the same way, so a new kind of step (grouping, `UNION`, a subquery) needs nothing from the others.
+- **The plan and what's going on in it are apart.** Plans are kept and shared. Each run has its own state for every step.
+- **A stop goes through all steps up to the caller.** Each keeps its place, and rows that are in a batch by then count. The next call finds its way down again, and only the step that stopped goes on.
+- **Rows between steps have only the columns that a later step needs.** Expressions are compiled for the places these have in their step's input.
+- **Each step that holds rows has a share of the statement's memory,** and goes to the temporary file past it, as sorting does.
+
+### Joins
+
+- **Names:** `pkg/expr/names.blood` works out what a `FROM` lets be named, in Postgres's order, so the first mistake is the same one.
+- **Conditions run as early as they can.** `WHERE` and `ON` are split at each `AND`. A part goes to the first step that has all its tables, but never into the side of an outer join that may be filled with nulls. An outer join becomes an inner one if a later condition can't hold for the nulls it adds.
+- **Order:** within a list of inner joins, first the table with the most said about its key, then whichever table can be reached by key, then one that shares an equality, and anything else last. Outer joins stay where they're written.
+- **By key:** if the rows so far say what the other table's key is, or how it begins, each looks up its matches.
+- **By hash:** otherwise both sides are read in turns, and the first that ends while everything still fits is held and the other one goes past it. So the small side is held without anyone knowing sizes.
+- **By merging:** if neither side fits, both are sorted by the join's columns through the temporary file, and rows with the same key meet. If even one key has more rows than fit, they come in several lots, and the other side's rows with that key are read again for each. A join without an equality is this with one key for all.
+- **Looking up many rows one by one can cost more than reading the whole table.** So a join by key guesses how big the table is, and changes to a hash join once the lookups have cost as much as reading it all would. At worst that takes twice as long as the better way.
+- **Keys** are the bytes that sorting uses, after both sides became one type, so `1.0` meets `1.00` and `'a'` meets `'a '` as a `char(n)`. The hash has a secret seed.
+
+### Changes that read other tables
+
+`UPDATE .. FROM` and `DELETE .. USING` first run the whole join, with the changed table's key as one more column, and sort what comes out by that key (`pkg/run/matching.blood`). Then each row is changed once, for the first of its matches that works. If someone changed the row since, the conditions are checked again with the row as it is now and the same rows of the other tables, as Postgres does.
+
 ## Rows that must be held
 
 A sort, an `INSERT` that reads its own table and an `UPDATE` or `DELETE` that may move rows have to hold rows before they can go on. Each statement has a share of memory for them. What's over goes to `app.db-temp` (see `docs/storage.md`).
 
-- **Sorting:** rows are packed into chunks with their sort key in front, and each full chunk is sorted. If all of them fit, they're merged as rows are asked for. If not, whatever is in memory becomes a sorted run in the file each time memory is full, and in the end the runs are merged. If there isn't memory to read all runs at once, some are merged into longer ones first.
+- **Sorting:** rows are packed into chunks with their sort key in front, and each full chunk is sorted. If all of them fit, they're merged as rows are asked for. If not, whatever is in memory becomes a sorted run in the file each time memory is full, and in the end the runs are merged. If there isn't memory to read all runs at once, some are merged into longer ones first. The same happens as soon as remembering the runs would take more than an eighth of the memory.
 - **Only neighbouring runs are merged,** so rows that sort alike keep the order they came in.
 - **`LIMIT`** (with `OFFSET`) keeps only the rows that can still be among the first. Later rows that can't be are dropped as soon as their key is known, and runs end at the limit. What `SELECT` asks for is still worked out for every row, so a mistake in a row past the limit is an error here, where Postgres sometimes stops before it.
 - **Up to 256 rows, or one block, stay as they are.** Packing pays off only for more, and most sorts are small.
@@ -66,7 +91,10 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Several rows can't be stored | Complains about the first in its order | Complains about the first in ours |
 | Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
 | Two transactions make a table or schema of the same name | The second gets `23505` about an index of the catalog, even with `IF NOT EXISTS` | The second gets what it would get later: `42P07`, or the notice that it exists |
-| Rows without `ORDER BY` | In its order | In the order of the key |
+| Rows without `ORDER BY` | In its order | In the order of the key, and after a join in whatever order it was done |
+| A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
+| `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
+| `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
 
 Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is still in use at that moment, so it too depends on the order.
 
@@ -79,7 +107,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- Joins, `GROUP BY`, `DISTINCT`, subqueries and serializable transactions.
+- `GROUP BY`, `DISTINCT`, subqueries, functions in `FROM` and serializable transactions.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
@@ -87,5 +115,6 @@ These get `0A000`:
 - **Against stock Postgres:** columns, types, rows, tags, notices and errors with their positions. The random scripts insert, change, delete and read through all the types, with transactions and savepoints.
 - **With little memory:** the same scripts must give the same answers with 64 pages of memory, two rows at a time, with no share for held rows and blocks of 100 bytes in the temporary file, and with spills, checkpoints and cleaning thrown in at random. Afterwards no block and no memory may be left.
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
+- **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.
 - **After every script** each index matches its table, each row keeps the table's rules, and every page belongs to something.

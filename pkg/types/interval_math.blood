@@ -1,0 +1,116 @@
+/// Arithmetic with intervals. Follows PostgreSQL's rules; see licenses/postgresql.txt.
+namespace types
+
+priv fn interval_overflow() -> Error { .Range { of: .Interval } }
+
+/// The two infinities have only their own sum: together they're an error.
+priv fn sum_of_infinities(x: Interval, y: Interval) -> Option<Interval> fails { Error } {
+    if x.is_finite() && y.is_finite() { return .None }
+    if !x.is_finite() && !y.is_finite() && !x.same(y) { fail interval_overflow() }
+    .Some(if x.is_finite() { y } else { x })
+}
+
+pub fn Interval.add(x: Interval, y: Interval) -> Interval fails { Error } {
+    if sum_of_infinities(x, y)? is .Some(r) { return r }
+    finite(try {
+        Interval { micros: x.micros.checked_add(y.micros)?, days: x.days.checked_add(y.days)?, months: x.months.checked_add(y.months)? }
+    } catch { std.Overflow { .. } => fail interval_overflow() })?
+}
+
+pub fn Interval.sub(x: Interval, y: Interval) -> Interval fails { Error } {
+    if !x.is_finite() || !y.is_finite() { return x.add(if y.same(FOREVER) { MINUS_FOREVER } else if y.same(MINUS_FOREVER) { FOREVER } else { Interval { micros: 0, days: 0, months: 0 } })? }
+    finite(try {
+        Interval { micros: x.micros.checked_sub(y.micros)?, days: x.days.checked_sub(y.days)?, months: x.months.checked_sub(y.months)? }
+    } catch { std.Overflow { .. } => fail interval_overflow() })?
+}
+
+pub fn Interval.negated(x: Interval) -> Interval fails { Error } { Interval { micros: 0, days: 0, months: 0 }.sub(x)? }
+
+priv fn finite(x: Interval) -> Interval fails { Error } { if x.is_finite() { x } else { fail interval_overflow() } }
+
+priv const LOW_32: f64 = -2147483648.0
+priv const HIGH_32: f64 = 2147483648.0
+priv const HIGH_64: f64 = 9223372036854775808.0
+
+priv fn to_micros(x: f64) -> f64 { (x * 1000000.0).round_ties_even() / 1000000.0 }
+
+priv fn whole_32(x: f64) -> i32 fails { Error } { if x >= LOW_32 && x < HIGH_32 { x.to_i32() } else { fail interval_overflow() } }
+
+priv fn scale(x: f64, by: f64, divide: bool) -> f64 { if divide { x / by } else { x * by } }
+
+/// Parts of a month become days, and parts of a day time, as Postgres carries them down.
+pub fn Interval.scaled(x: Interval, by: f64, divide: bool) -> Interval fails { Error } {
+    if divide && by == 0.0 { fail .DivideByZero }
+    if by.is_nan() { fail interval_overflow() }
+    if !x.is_finite() {
+        if by == 0.0 || divide && by.is_infinite() { fail interval_overflow() }
+        return if by < 0.0 { x.negated()? } else { x }
+    }
+    if by.is_infinite() && !divide {
+        let sign = x.cmp(Interval { micros: 0, days: 0, months: 0 })
+        if sign is .Equal { fail interval_overflow() }
+        return if (sign is .Greater) == (by > 0.0) { FOREVER } else { MINUS_FOREVER }
+    }
+    let (all_months, all_days) = (scale(x.months.to_f64(), by, divide), scale(x.days.to_f64(), by, divide))
+    let months = whole_32(all_months)?
+    let days = whole_32(all_days)?
+    let more_days = to_micros((all_months - months.to_f64()) * 30.0)
+    let seconds = to_micros((all_days - days.to_f64() + more_days - more_days.trunc()) * 86400.0)
+    let carried: i64 = 0
+    if seconds.abs() >= 86400.0 {
+        carried = (seconds / 86400.0).trunc().to_i64()
+        seconds -= carried.to_f64() * 86400.0
+    }
+    let sum = days.to_i64() + carried + more_days.trunc().to_i64()
+    if sum != clamped(sum) { fail interval_overflow() }
+    let micros = (scale(x.micros.to_f64(), by, divide) + seconds * 1000000.0).round_ties_even()
+    if !(micros >= -HIGH_64 && micros < HIGH_64) { fail interval_overflow() }
+    finite(Interval { micros: micros.to_i64(), days: sum.to_i32(), months })?
+}
+
+/// Makes days of every 24 hours.
+pub fn Interval.justify_hours(x: Interval) -> Interval fails { Error } {
+    if !x.is_finite() { return x }
+    let days = x.days.to_i64() + x.micros / USECS_PER_DAY
+    let micros = x.micros % USECS_PER_DAY
+    if days > 0 && micros < 0 { days -= 1; micros += USECS_PER_DAY } else if days < 0 && micros > 0 { days += 1; micros -= USECS_PER_DAY }
+    if days != clamped(days) { fail interval_overflow() }
+    Interval { micros, days: days.to_i32(), months: x.months }
+}
+
+/// Makes months of every 30 days.
+pub fn Interval.justify_days(x: Interval) -> Interval fails { Error } {
+    if !x.is_finite() { return x }
+    let months = x.months.to_i64() + x.days.to_i64() / DAYS_PER_MONTH
+    let days = x.days.to_i64() % DAYS_PER_MONTH
+    if months > 0 && days < 0 { months -= 1; days += DAYS_PER_MONTH } else if months < 0 && days > 0 { months += 1; days -= DAYS_PER_MONTH }
+    if months != clamped(months) { fail interval_overflow() }
+    Interval { micros: x.micros, days: days.to_i32(), months: months.to_i32() }
+}
+
+/// Both, and every part with the same sign.
+pub fn Interval.justified(x: Interval) -> Interval fails { Error } {
+    if !x.is_finite() { return x }
+    let days = x.days.to_i64() + x.micros / USECS_PER_DAY
+    let micros = x.micros % USECS_PER_DAY
+    let months = x.months.to_i64() + days / DAYS_PER_MONTH
+    days = days % DAYS_PER_MONTH
+    if months > 0 && (days < 0 || days == 0 && micros < 0) { months -= 1; days += DAYS_PER_MONTH } else if months < 0 && (days > 0 || days == 0 && micros > 0) { months += 1; days -= DAYS_PER_MONTH }
+    if days > 0 && micros < 0 { days -= 1; micros += USECS_PER_DAY } else if days < 0 && micros > 0 { days += 1; micros -= USECS_PER_DAY }
+    if months != clamped(months) { fail interval_overflow() }
+    Interval { micros, days: days.to_i32(), months: months.to_i32() }
+}
+
+/// A sum of intervals. Infinite ones are only counted, so that the order doesn't matter.
+struct IntervalSum { finite: Interval, up: bool, down: bool }
+
+fn IntervalSum.new() -> IntervalSum { IntervalSum { finite: Interval { micros: 0, days: 0, months: 0 }, up: false, down: false } }
+
+fn IntervalSum.add(mut s: IntervalSum, x: Interval) fails { Error } {
+    if x.same(FOREVER) { s.up = true } else if x.same(MINUS_FOREVER) { s.down = true } else { s.finite = s.finite.add(x)? }
+}
+
+fn IntervalSum.total(s: IntervalSum) -> Interval fails { Error } {
+    if s.up && s.down { fail interval_overflow() }
+    if s.up { FOREVER } else if s.down { MINUS_FOREVER } else { s.finite }
+}
