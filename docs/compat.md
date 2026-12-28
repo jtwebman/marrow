@@ -56,10 +56,10 @@ The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest
 
 - **2** S6-2 `GROUP BY` and `DISTINCT`
 - **3** S6-3 subqueries, `WITH`, `UNION`, `LATERAL`; **3b** S6-3b functions in `FROM`
-- **4** S6-4 indexes
-- **5** S4-3d and S6-5 `ALTER TABLE`
+- **4** S6-4 indexes, which work since
+- **5** S4-3d and S6-5 `ALTER TABLE`: new columns with a default, changing a type, and primary keys. The rest works since
 - **6** S6-6 `ON CONFLICT`; **6b** S6-6b `LISTEN`
-- **7** S6-7 foreign keys that are added by `ALTER TABLE`
+- **7** S6-7 foreign keys that are added by `ALTER TABLE`, which work since
 - **10c** S6-10c enums
 - **S** S4-3c and S6-14 system tables, which say what tables there are
 - **L** S2-10 row locks, `LOCK TABLE`. Advisory locks work since

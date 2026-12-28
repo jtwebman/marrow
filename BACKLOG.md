@@ -635,7 +635,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-5 `ALTER TABLE` and `COMMENT`
 - status: doing
-- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE` and `VALIDATE CONSTRAINT` (`docs/altering.md`). Left: foreign keys, defaults of new columns, types, primary keys.
+- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. Left: defaults of new columns, types, primary keys.
 - deps: S4-3d
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
@@ -696,7 +696,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-7 Foreign keys
 - status: doing
-- note: `CREATE TABLE` makes them with every action, and rows are kept by them (`pkg/catalog/foreign.blood`, `pkg/run/bonds.blood`, `pkg/store/keeps.blood`, "Foreign keys" in `docs/queries.md`). It needed only the keeping of keys from S2-10, whose `FOR KEY SHARE` can use `Store.keep_key`. `DEFERRABLE` and `SET CONSTRAINTS` work too (`pkg/run/late.blood`): a check that waits is a record in a queue of the transaction, so whoever adds another kind of check that waits (`UNIQUE DEFERRABLE`, still `0A000`) can use the same one. Still to come, with S6-5: `ALTER TABLE .. ADD CONSTRAINT .. FOREIGN KEY`, `NOT VALID`, `VALIDATE`, `DROP CONSTRAINT`; and dumps, which need `ALTER TABLE` because tables can refer to each other. Until then a dump of a database with foreign keys is refused.
+- note: `CREATE TABLE` makes them with every action, and rows are kept by them (`pkg/catalog/foreign.blood`, `pkg/run/bonds.blood`, `pkg/store/keeps.blood`, "Foreign keys" in `docs/queries.md`). It needed only the keeping of keys from S2-10, whose `FOR KEY SHARE` can use `Store.keep_key`. `DEFERRABLE` and `SET CONSTRAINTS` work too (`pkg/run/late.blood`): a check that waits is a record in a queue of the transaction, so whoever adds another kind of check that waits (`UNIQUE DEFERRABLE`, still `0A000`) can use the same one. `ALTER TABLE` adds, validates and drops them on tables that are there (`pkg/run/proof.blood`), and a dump has them.
 - deps: S6-4
 - do: Every action, `DEFERRABLE`, self-references and `NOT VALID`.
 - done when: random changes on several threads never leave a row without its parent, and errors match stock.
