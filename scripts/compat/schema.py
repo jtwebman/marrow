@@ -13,7 +13,15 @@ asks = re.compile(
 )
 print(f"-- What the tools of {sys.argv[1]} ask about the tables, with the answers of stock Postgres 19 for the blog app.")
 print(f"-- Written by: scripts/compat.sh --schema {sys.argv[1]}")
-seen, step = {}, None
+seen, shapes, step, again = {}, {}, None, []
+
+
+def repeated():
+    if again:
+        print(f"-- again: {', '.join(map(str, again))}")
+        again.clear()
+
+
 for line in sys.stdin:
     one = json.loads(line)
     sql = one.get("sql", "")
@@ -22,14 +30,23 @@ for line in sys.stdin:
     if one["how"] == "parse" and "error" not in one:
         continue
     if one["step"] != step:
+        repeated()
         step = one["step"]
         print(f"\n-- ======== {step}")
     key = (sql, json.dumps(one.get("params")))
     if key in seen:
-        print(f"-- query {seen[key]} again")
+        again.append(seen[key])
         continue
+    repeated()
     seen[key] = len(seen) + 1
-    print(f"\n-- ---- query {seen[key]}, {one['how']}\n{sql.strip()};")
+    literals = re.findall(r"'[^']*'", sql)
+    shape = re.sub(r"'[^']*'", "''", sql)
+    like, before = shapes.setdefault(shape, (seen[key], literals))
+    if like == seen[key]:
+        print(f"\n-- ---- query {like}, {one['how']}\n{sql.strip().rstrip(';')};")
+    else:
+        others = [f"{b} for {a}" for a, b in dict(zip(before, literals)).items() if a != b]
+        print(f"\n-- ---- query {seen[key]}: query {like}" + (f" with {', '.join(others)}" if others else ""))
     if one.get("params"):
         print(f"-- with {json.dumps(one['params'], ensure_ascii=False)}")
     if "error" in one:
@@ -40,3 +57,4 @@ for line in sys.stdin:
             print("--   " + " | ".join("null" if v is None else " ".join(v.split()) for v in row))
         if r["count"] > MOST:
             print(f"--   and {r['count'] - MOST} more")
+repeated()

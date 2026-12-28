@@ -38,6 +38,12 @@ def value(raw, binary, oid):
         return str(struct.unpack(numbers[oid], raw)[0])
     if oid in (18, 19, 25, 1043, 1042, 114, 705):
         return text(raw)
+    if oid in (1000, 1002, 1003, 1005, 1007, 1009, 1015, 1016, 1028):
+        many, _, inner = struct.unpack("!iiI", raw[:12])
+        r, parts = Reader(raw[12 + 8 * many :]), []
+        while many and r.at < len(r.raw):
+            parts.append("NULL" if (one := value(r.field(), True, inner)) is None else one)
+        return "{" + ",".join(parts) + "}"
     if oid == 0:
         try:
             shown = raw.decode("utf-8")
@@ -201,6 +207,8 @@ class Talk:
             return
         elif kind == "1" and first["kind"] == "P" or kind == "2" and first["kind"] == "B" or kind == "3":
             self.waiting.pop(0)
+        elif kind == "t" and first["kind"] == "D":
+            first["of"]["types"] = [r.number("I") for _ in range(r.number("h"))]
         elif kind in "Tn":
             if kind == "T":
                 columns = []
