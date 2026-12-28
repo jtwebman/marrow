@@ -12,7 +12,7 @@ mkdir -p out
 here=$(pwd -W 2>/dev/null || pwd)
 
 # In a copy, whose `out` may hold packages of an older build.
-make_one() { echo "rm -rf out && mkdir -p out bin && blood build marrow_app.main --target $2 -o bin/marrow && installer/package.sh $1 bin/marrow out && rm -r out/marrow-$version-$1"; }
+make_one() { echo "rm -rf out && mkdir -p out bin && blood pkg fetch && blood build marrow_app.main --target $2 -o bin/marrow && installer/package.sh $1 bin/marrow out && rm -r out/marrow-$version-$1"; }
 
 build_linux() { DOCKER_ARGS="-v $here/out:/back" scripts/linux.sh bash -c "$(make_one linux-x86_64 x86_64-unknown-linux-musl) && cp out/* /back/"; }
 build_arm() { MARROW_MAC_COPY=release-arm ARM_OUT=out scripts/arm.sh bash -c "$(make_one linux-arm64 aarch64-unknown-linux-musl)"; }
@@ -23,6 +23,7 @@ build_mac() {
 }
 build_windows() {
   mkdir -p bin
+  blood pkg fetch
   blood build marrow_app.main --target windows-x64 -o bin/marrow.exe
   installer/package.sh windows-x86_64 bin/marrow.exe out
   # The program needs this one file of Microsoft's C runtime, which a new Windows doesn't have.
