@@ -6,7 +6,13 @@
 namespace run
 
 /// A query that the programs of a plan ask.
-struct Ask { question: expr.Question, query: Query, given: Handed }
+struct Ask {
+    question: expr.Question
+    query: Query
+    given: Handed
+    /// The shelves that it reads. If one of them gets other rows, the last answer isn't good any more.
+    reads: Vec<u32>
+}
 
 /// The steps of a plan, and what their programs ask.
 struct Steps { all: Vec<Step>, asks: Vec<Ask> }
@@ -64,6 +70,10 @@ priv fn Step.questions(x: Step, mut out: Vec<expr.Question>) {
         }
         .Derived { derived } => questions_of(derived.filter, mut out)
         .Merge { merge } => for side in merge.sides { for p in side.values { add_questions(p.inputs(), mut out) } }
+        .Rounds { rounds } => {
+            for p in rounds.first.values { add_questions(p.inputs(), mut out) }
+            for p in rounds.again.values { add_questions(p.inputs(), mut out) }
+        }
     }
 }
 
@@ -72,7 +82,10 @@ fn compile_asks(all: [expr.Question], mut t: expr.Tree, set: Setting) -> Vec<Ask
     for question in all {
         let columns: Vec<u32> = if question.gives is .Exists { [] } else { [0] }
         t.spend(std.mem.size_of<Ask>())?
-        out.push(Ask { question, query: compile_inner(mut t, question.at, columns, set)?, given: Handed { count: t.params.len(), more: [] } })
+        let query = compile_inner(mut t, question.at, columns, set)?
+        let reads: Vec<u32> = []
+        if t.shelf_count > 0 { query.add_reads(mut reads) }
+        out.push(Ask { question, query, given: Handed { count: t.params.len(), more: [] }, reads })
     }
     out
 }
@@ -184,22 +197,22 @@ priv fn Asking.begin(mut a: Asking, s: store.Store, p: Ask, x: With, share: u64)
     a.stage = .Reading
 }
 
-priv fn Asking.work(mut a: Asking, s: store.Store, mut w: store.Worker, v: store.View, p: Ask, x: With, share: u64) fails { store.Stop, expr.Error } {
+priv fn Asking.work(mut a: Asking, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, p: Ask, x: With, share: u64) fails { store.Stop, expr.Error } {
     if a.stage is .New { a.begin(s, p, x, share)? }
     if a.stage is .Known { return }
     match a.question.gives {
         .Exists => {
-            while a.batch.rows == 0 && a.more(s, mut w, v, p)? {}
+            while a.batch.rows == 0 && a.more(s, mut w, v, mut h, p)? {}
             a.answer = .Bool(a.batch.rows > 0)
         }
         .Value => {
-            while a.batch.rows == 0 && a.more(s, mut w, v, p)? {}
-            while !a.ended && a.spare.rows == 0 { a.ended = !a.reader.step(s, mut w, v, p.query, a.x[0], mut a.inner, mut a.spare)? }
+            while a.batch.rows == 0 && a.more(s, mut w, v, mut h, p)? {}
+            while !a.ended && a.spare.rows == 0 { a.ended = !a.reader.step(s, mut w, v, mut h, p.query, a.x[0], mut a.inner, mut a.spare)? }
             if a.spare.rows > 0 { fail refused("21000", "more than one row returned by a subquery used as an expression") }
             // Its memory stays with the batch.
             a.answer = if a.batch.rows > 0 { std.mem.replace(mut a.batch.values[0], .Null) } else { .Null }
         }
-        .List => a.gather(s, mut w, v, p)?
+        .List => a.gather(s, mut w, v, mut h, p)?
     }
     a.reader.close(s, mut a.inner)
     a.reader = Reader.new()
@@ -208,16 +221,16 @@ priv fn Asking.work(mut a: Asking, s: store.Store, mut w: store.Worker, v: store
 }
 
 /// Reads more rows. False if there are none.
-priv fn Asking.more(mut a: Asking, s: store.Store, mut w: store.Worker, v: store.View, p: Ask) -> bool fails { store.Stop, expr.Error } {
+priv fn Asking.more(mut a: Asking, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, p: Ask) -> bool fails { store.Stop, expr.Error } {
     if a.ended { return false }
-    a.ended = !a.reader.step(s, mut w, v, p.query, a.x[0], mut a.inner, mut a.batch)?
+    a.ended = !a.reader.step(s, mut w, v, mut h, p.query, a.x[0], mut a.inner, mut a.batch)?
     true
 }
 
 /// Puts the values of all rows in an array.
-priv fn Asking.gather(mut a: Asking, s: store.Store, mut w: store.Worker, v: store.View, p: Ask) fails { store.Stop, expr.Error } {
+priv fn Asking.gather(mut a: Asking, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, p: Ask) fails { store.Stop, expr.Error } {
     if a.items.is_empty() { a.items.push(types.Items.new(a.question.of)) }
-    while a.more(s, mut w, v, p)? {
+    while a.more(s, mut w, v, mut h, p)? {
         let before = a.items[0].weight()
         for i in 0..a.batch.rows { try { a.items[0].push(a.batch.values[i])? } catch { e => fail expr.value_error(e) } }
         a.batch.clear(s)
@@ -228,6 +241,20 @@ priv fn Asking.gather(mut a: Asking, s: store.Store, mut w: store.Worker, v: sto
     a.purse.charge(s, all.weight())?
     a.answer = .Array((move all).finish_plain())
     a.purse.forget_but(expr.heft_of(a.x[0].params[p.given.count..]) + expr.heft(a.answer))
+}
+
+/// Forgets the answers that the rows on these shelves had a part in.
+fn Purse.forget_readers(mut p: Purse, s: store.Store, asks: [Ask], own: [(u32, Handed)]) {
+    for a in asks {
+        let is_stale = false
+        for (number, _) in own { is_stale = is_stale || a.reads.contains(number) }
+        if !is_stale { continue }
+        for i in 0..p.asks.len() {
+            if p.asks[i].question != a.question { continue }
+            p.asks[i].close(s)
+            p.asks[i] = Asking.new(a.question)
+        }
+    }
 }
 
 fn Asking.close(mut a: Asking, s: store.Store) {
@@ -266,11 +293,11 @@ fn Purse.ask(mut p: Purse, s: store.Store, q: expr.Question, args: [types.Value]
 }
 
 /// Works out the answer that a row waits for, if one does. If it stops, do it again.
-fn Purse.reply(mut p: Purse, s: store.Store, mut w: store.Worker, v: store.View, asks: [Ask], x: With) fails { store.Stop, expr.Error } {
+fn Purse.reply(mut p: Purse, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, asks: [Ask], x: With) fails { store.Stop, expr.Error } {
     let .Some(at) = p.waits_for else { return }
     for a in asks {
         if a.question != p.asks[at].question { continue }
-        p.asks[at].work(s, mut w, v, a, x, p.most)?
+        p.asks[at].work(s, mut w, v, mut h, a, x, p.most)?
         p.waits_for = .None
         return
     }

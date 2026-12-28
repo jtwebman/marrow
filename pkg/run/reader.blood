@@ -115,6 +115,8 @@ pub struct With {
 
 /// A query that's running. It changes nothing.
 struct Reader {
+    /// The queries of its WITH are ready to be read.
+    has_shelves: bool
     begun: bool
     scan: Scan
     /// The next list of VALUES.
@@ -161,7 +163,7 @@ fn Reader.new() -> Reader {
         at: .Start, needs_key: false, c: Current.new(), row: [], key: [], shared: 0, filter: expr.Machine.idle(), values: [], sort: []
         counter: expr.Counter.idle(), group: [], sorts: false, sorter: Sorter.new(.None)
     }
-    Reader { begun: false, scan: Scan.nothing(), next: 0, ended: false, most: .None, work: [], joined: Batch.new(), job, is_sorted: false, skip: 0, left: .None, given: 0 }
+    Reader { has_shelves: false, begun: false, scan: Scan.nothing(), next: 0, ended: false, most: .None, work: [], joined: Batch.new(), job, is_sorted: false, skip: 0, left: .None, given: 0 }
 }
 
 /// Whether a program with these inputs needs a column of the key.
@@ -209,11 +211,11 @@ priv fn Reader.begin(mut r: Reader, s: store.Store, q: Query, x: With, mut p: Pu
 
 /// Adds rows to `out` until it's full, or none are left: then it returns false. If it stops, do it again; the rows that
 /// are in `out` by then are good.
-fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
-    if q.asks.is_empty() { return r.go_on(s, mut w, v, q, x, mut p, mut out)? }
+fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, q: Query, x: With, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if q.asks.is_empty() { return r.go_on(s, mut w, v, mut h, q, x, mut p, mut out)? }
     loop {
-        p.reply(s, mut w, v, q.asks, x)?
-        let more: Option<bool> = try { .Some(r.go_on(s, mut w, v, q, x, mut p, mut out)?) } catch {
+        p.reply(s, mut w, v, mut h, q.asks, x)?
+        let more: Option<bool> = try { .Some(r.go_on(s, mut w, v, mut h, q, x, mut p, mut out)?) } catch {
             store.Stop.Again if p.waits_for.is_some() => .None
             e => fail e
         }
@@ -221,7 +223,12 @@ fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View
     }
 }
 
-priv fn Reader.go_on(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+priv fn Reader.go_on(mut r: Reader, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, q: Query, x: With, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if !r.has_shelves {
+        p.forget_readers(s, q.asks, q.own)
+        for (number, given) in q.own { h.start(s, number, given.with(x))? }
+        r.has_shelves = true
+    }
     if !r.begun {
         let share = (r.most ?? x.most_memory) / if q.asks.is_empty() { 1 } else { 2 }
         if !q.asks.is_empty() { p.most = share }
@@ -229,7 +236,7 @@ priv fn Reader.go_on(mut r: Reader, s: store.Store, mut w: store.Worker, v: stor
         if q.source is .Steps { steps } {
             share /= holders(steps) + if r.job.sorts { 1 } else { 0 } + 1
             p.most = share
-            r.joined = Batch.of(ENOUGH_ROWS, batch_size(share))
+            r.joined = Batch.of(r.enough(q), batch_size(share))
             r.work.push(Work.new(steps, steps.all.len() - 1, x, share))
         }
     }
@@ -237,7 +244,9 @@ priv fn Reader.go_on(mut r: Reader, s: store.Store, mut w: store.Worker, v: stor
         if r.left == .Some(0) { return false }
         if out.is_full() { return true }
         if p.is_tired() { fail .Again }
-        if r.read_one(s, mut w, v, q, x, mut p)? {
+        // The next row may take a lot of work. Whoever asked may have enough without it.
+        if out.rows > 0 && r.is_at_batch_end(q) { return true }
+        if r.read_one(s, mut w, v, mut h, q, x, mut p)? {
             if q.totals.is_none() && !r.job.sorts { r.hand_out(mut p, mut out) }
             r.job.end_row(mut p)
         } else if r.job.sorts {
@@ -263,8 +272,19 @@ fn Reader.close(mut r: Reader, s: store.Store, mut p: Purse) {
 /// Gives back what isn't used, while the statement waits for its client.
 fn Reader.settle(mut r: Reader, s: store.Store) { for i in 0..r.work.len() { r.work[i].settle(s) } }
 
+/// Whether the rows that its steps gave last are used up, and there may be more.
+@inline
+priv fn Reader.is_at_batch_end(r: Reader, q: Query) -> bool { q.source is .Steps { .. } && !r.ended && r.next == r.joined.rows && !(r.job.at is .Keep) }
+
+/// How many rows of its steps to ask for at once: no more than LIMIT wants, if each of them is one of the query's own.
+priv fn Reader.enough(r: Reader, q: Query) -> u64 {
+    if r.job.sorts || q.totals.is_some() { return ENOUGH_ROWS }
+    let .Some(n) = r.left else { return ENOUGH_ROWS }
+    std.num.clamp(n.saturating_add(r.skip), 1, ENOUGH_ROWS)
+}
+
 /// Reads one row and works it out: into `row`, the aggregates or the sorter. False at the end.
-priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
+priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, q: Query, x: With, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
     match q.source {
         .Nothing => {
             if r.ended { return false }
@@ -292,7 +312,7 @@ priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: s
                     if r.ended { return false }
                     r.joined.clear(s)
                     r.next = 0
-                    r.ended = !r.work[0].step(s, mut w, v, steps, steps.all.len() - 1, x, mut r.joined)?
+                    r.ended = !r.work[0].step(s, mut w, v, mut h, steps, steps.all.len() - 1, x, mut r.joined)?
                 }
                 r.job.work_joined(s, q, x, mut p, r.joined.row(r.next))?
                 r.next += 1
@@ -303,9 +323,9 @@ priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: s
             true
         }
         .Table { shape } => {
-            while r.scan.ready(s, mut w, v)? {
+            while r.scan.ready(s, mut w, v.at)? {
                 let .Some(body) = r.scan.body() else { fail damaged(shape.table) }
-                let wanted = r.job.work(s, v, q, shape, x, mut p, r.scan.key(), body)?
+                let wanted = r.job.work(s, v.at, q, shape, x, mut p, r.scan.key(), body)?
                 r.scan.next += 1
                 r.job.at = .Start
                 if wanted { return true }
