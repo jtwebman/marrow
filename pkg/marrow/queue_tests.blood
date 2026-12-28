@@ -170,6 +170,9 @@ test "a row that changed while someone waited for it has its new values, also a 
             ("update t set v = repeat('ab', 40000) where id = 1", "select id, length(v), right(v, 1) from t where length(v) > 0 order by id for update", "1|80000|b/2|5|t")
             ("update t set v = repeat('cd', 40000), k = 11 where id = 1", "select id, k, length(v), right(v, 1) from t where v like '%d' or id = 2 or k = 10 order by id for key share", "1|11|80000|d/2|20|5|t")
             ("update t set v = 'x' where id = 1", "select id, k, length(v), right(v, 1) from t order by id for key share", "1|11|80000|d/2|20|5|t")
+            // Whoever holds it FOR UPDATE too makes the others wait, and then it's the new one, if it's still wanted.
+            ("select from t where id = 1 for update; update t set v = 'new' where id = 1", "select id, v from t order by id for key share", "1|new/2|short")
+            ("select from t where id = 1 for update; update t set v = 'other' where id = 1", "select id, v from t where v <> 'other' order by id for key share", "2|short")
         ] {
             let all = crew.Crew.new(2)
             let ends = std.tasks.for_n_bounded(2, 2, { who => if who == 0 { change_and_wait(db, all, change) } else { ask_after(db, all, query) } })
@@ -259,6 +262,61 @@ test "LOCK TABLE lasts for the block, and changes after an older snapshot fail i
             let got = try b.run("update t set v = v + 1 where id = 1")
             std.test.assert_eq("$first; $meanwhile", match got { .Ok(_) => "", .Err(e) => e.code.clone() }, code)
             let _ = b.run("rollback")?
+        }
+    }
+}
+
+test "FOR UPDATE locks the rows that come out of a query in FROM, and no others if that's a plain one" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { lock_wait_ms: 1 })?
+        defer db.close()
+        let (a, b) = (db.connect()?, db.connect()?)
+        defer a.close()
+        defer b.close()
+        let _ = a.run("create table t (id int primary key, k int unique, v text); insert into t select i, i * 10, 'v' || i from generate_series(1, 6) i; create table r (k int references t (k))")?
+        let free = "select id from t order by id for update skip locked"
+        for (query, given, answer, left) in [
+            ("select id, w from (select id, v || $1::text as w from t where id > $2::int) x where w <> 'v4' order by id limit 1 for update", 3i32, "5|v5", "1/2/3/4/6")
+            ("select id, w from (select id, v || $1::text as w from t where id > $2::int order by id limit 2) x order by id limit 1 for update", 3, "4|v4", "1/2/3/6")
+            ("select id, $1::text || w from (select id, case when id > $2::int then v || v else v end as w from (select * from t where id < 3) y) x where w || w <> w order by w desc limit 1 for update", 1, "2|v2v2", "1/3/4/5/6")
+            ("select x.id, z.id from (select id, $2::int + 1 as n from t where id < 3) x, lateral (select id, $1::text from t where id > x.n + x.id order by id limit 1) z order by x.id limit 1 for update of x", 1, "1|4", "2/3/4/5/6")
+        ] {
+            let _ = a.run("begin")?
+            let got = shown(a.query(query, [.Text(""), .Int4(given)])?)
+            std.test.assert_eq("$query: $got", got, answer)
+            let rest = shown(b.query(free, [])?)
+            std.test.assert_eq("$query leaves $rest", rest, left)
+            let _ = a.run("rollback")?
+        }
+        // Whoever refers to it by its other key is kept out too.
+        let _ = a.run("begin; select from (select v from t where id = 2) x for update")?
+        let got = try b.run("insert into r values (20)")
+        assert got is .Err(e) && e.code == "55P03"
+        let _ = b.run("insert into r values (30)")?
+        let _ = a.run("rollback")?
+    }
+}
+
+test "FOR UPDATE into many queries inside each other gives the same rows, however deep and however often they repeat a value" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { lock_wait_ms: 1 })?
+        defer db.close()
+        let (a, b) = (db.connect()?, db.connect()?)
+        defer a.close()
+        defer b.close()
+        let _ = a.run("create table t (id int primary key, k int); insert into t select i, i from generate_series(1, 6) i")?
+        let long = "k"
+        for _ in 0u64..60 { long = "($long + 1)" }
+        // How deep, what each makes of the one in it, and what's left for others: all that isn't given, as long as it's one query.
+        for (depth, value, last, is_one) in [(3u64, "k + 1", 6u64, true), (60, "k + 1", 63, true), (40, "k - k + k", 3, false), (12, long, 723, false)] {
+            let from = "t"
+            for i in 0..depth { from = "(select id, $value as k from $from where id > 1) x$i" }
+            let _ = a.run("begin")?
+            let got = match try a.query("select id, k from $from where id > 2 order by id limit 1 for update", []) { .Ok(x) => shown(x), .Err(e) => "${e.code} ${e.message}" }
+            std.test.assert_eq("$depth deep: $got", got, "3|$last")
+            let rest = shown(b.query("select id from t order by id for update skip locked", [])?)
+            std.test.assert_eq("$depth deep leaves $rest", rest, if is_one { "1/2/4/5/6" } else { "1" })
+            let _ = a.run("rollback")?
         }
     }
 }

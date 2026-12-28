@@ -1008,6 +1008,22 @@ def holds_what_it_passed_over(before, script):
     return bool(held - {session(lines[-1])})
 
 
+def key_share_met_a_commit(a, b, before, script):
+    """Whether a FOR KEY SHARE that waited has other rows, and someone it didn't wait for has changed some since it began."""
+    lines = script.split("\n")
+    ends = session(lines[-1])
+    for who, x in who_waits(before, script).items():
+        if not re.search(r"\bfor key share\b", x):
+            continue
+        mine = [re.search(r"\t%s\t(ok\t.*?)(?=\t@\d\t|$)" % who, y) for y in (a, b)]
+        if not all(mine) or mine[0][1] == mine[1][1] or a.replace(mine[0][1], "") != b.replace(mine[1][1], ""):
+            continue
+        began = max(i for i, y in enumerate(lines) if session(y) == who)
+        if any(re.match(r"(@\d )?update ", y) and session(y) not in (who, ends) for y in lines[began + 1:]):
+            return True
+    return False
+
+
 def keeps_its_snapshot(script, who=None):
     lines = script.split("\n")
     begun = [x for x in lines if session(x) == (who or session(lines[-1])) and re.match(r"(@\d )?begin", x)]
@@ -1084,8 +1100,18 @@ def allowed(statement, a, b, before, script):
         return "queries don't wait for TRUNCATE"
     if a == "waits" and b.startswith("err\t40P01") and re.search(r"\bfor share\b", script) and who_waits(before, script):
         return "a deadlock with one of several that share a row is told at once"
+    if any(x.startswith("err\t40P01") and re.search(r"\t@\d\terr\t40P01", y) for x, y in ((a, b), (b, a))):
+        return "either of those that wait for each other is told"
+    if "nullable side of an outer join" in b and a.startswith("ok") and re.search(r"\bwhere\b.*\bexists \(", statement):
+        return "an outer join that only an EXISTS makes a plain one"
+    if "nullable side of an outer join" in a and b.startswith("ok\tSELECT 0"):
+        return "a query that can't give rows isn't looked at any further"
+    if key_share_met_a_commit(a, b, before, script):
+        return "FOR KEY SHARE gives the newest row, though it didn't have to wait for it"
+    if a.startswith("err") and b.startswith("err") and any(re.match(r"err\t0A000\tFOR [A-Z ]+ (is not allowed with|cannot be applied to) ", x) for x in (a, b)):
+        return "another mistake than that it can't lock"
     # heap_lock_updated_tuple goes on to the row's newer versions and waits there, whatever the clause says.
-    if a == "waits" and re.search(r"\bfor key share( of [a-z, ]+)? (nowait|skip locked)", statement) and re.search(r"(?m)^(@\d )?update ", script) and re.search(r"\bfor update\b", script):
+    if a == "waits" and re.search(r"\bfor key share( of [a-z, ]+)? (nowait|skip locked)", statement) and re.search(r"(?m)^(@\d )?update ", script) and re.search(r"\bfor update\b|\bdelete from ", script):
         return "stock waits for a row that was changed and then locked, even with NOWAIT and SKIP LOCKED"
     if a.startswith("err") and b.startswith("err") and a.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
         return "a mistake that stock doesn't say the place of"
@@ -1136,10 +1162,6 @@ def allowed(statement, a, b, before, script):
         # Stock takes a second kind of lock on the table, behind others who queue for it.
         if a.startswith("err\t40P01") and b.startswith(("ok", "err\t23505")):
             return "whoever holds a table needs nothing more"
-        if b.startswith("err\t40P01") and "\t@" in a:
-            return "stock lets others go first who wait for a table"
-        if a.startswith("err\t40P01") and b == "waits":
-            return "a deadlock that shows once others are gone"
         if "pg_class_relname_nsp_index" in a and "err\t42P07" in b:
             return "a name that was taken meanwhile"
         if a.startswith("err\t22003") and b.startswith("ok") and re.match("insert|update", statement) and re.search(r"create .*index .* where .* and ", script):
@@ -1198,7 +1220,7 @@ def allowed(statement, a, b, before, script):
             return "a table that's called excluded itself"
     if a.startswith("err\t40P01") and b.startswith("err\t23505"):
         return "a taken key is told at once"
-    if (b.startswith("err\t40P01") or a == "waits" and b.startswith(("ok\tUPDATE", "ok\tDELETE")) or a.startswith("ok") and b == "waits" and re.match("update|delete", statement) or statement.endswith(("skip locked", "nowait"))) and someone_is_halfway(before, script):
+    if (b.startswith("err\t40P01") or a == "waits" and b.startswith(("ok\tUPDATE", "ok\tDELETE")) or a.startswith("ok") and b == "waits" and re.match("update|delete", statement) or re.search(r"\b(skip locked|nowait)\b", statement)) and someone_is_halfway(before, script):
         return "goes by what a waiting statement has changed already"
     if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"} | ({"21000"} if " on conflict" in statement else set()):
         return "the first of several rows that can't be"
