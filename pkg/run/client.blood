@@ -103,6 +103,7 @@ pub struct Client {
     paid_settings: u64
     /// What a statement whose plan was too big to stay turned out to give.
     outline: Option<Promise>
+    most_looks: Option<u64>
     until: u64
     /// The parameters, with the types that the client gave. Without any, `$1` is a mistake.
     known: Option<Vec<Option<types.Type>>>
@@ -111,6 +112,7 @@ pub struct Client {
     own: Option<store.Snapshot>
     reader: catalog.Reader
     target: Option<catalog.Table>
+    sources: Sources
     /// The target was only just held, so it may have changed since the snapshot.
     must_check: bool
     planned: Option<Planned>
@@ -140,6 +142,9 @@ priv enum Answer { Tag { tag: str }, Error { error: expr.Error } }
 @derive(Copy)
 priv enum Phase { Start, Show, Look, Tidy, Run, Change, Finish, Say }
 
+/// After so many rows found by key, a join reads the whole table instead. It goes by the table's size otherwise.
+pub fn Client.limit_looks(mut c: Client, n: u64) { c.most_looks = .Some(n) }
+
 pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     let modes = Modes { keeps_snapshot: false, read_only: false }
     // Until someone keeps the time for it.
@@ -147,7 +152,7 @@ pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     all.at_login("transaction_timeout", "0")
     Client {
         session, settings: all, settles: .None, shown: .None, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: Usual { modes, limits: Limits { statement: 0, lock: 0, transaction: 0, idle_in: 0, idle: 0 } }, keeps_time: false, ended: 0, kept: .None, savepoints: [], cache: catalog.Cache.of(most_memory / 256), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
-        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, paid: 0, paid_tables: 0, paid_block: 0, paid_settings: 0, outline: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], found: [], change: .None, answer: .None
+        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, most_looks: .None, paid: 0, paid_tables: 0, paid_block: 0, paid_settings: 0, outline: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, sources: Sources {}, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], found: [], change: .None, answer: .None
     }
 }
 
@@ -401,8 +406,9 @@ priv fn Client.close_work(mut c: Client, s: store.Store) {
     c.reader = catalog.Reader.new()
     c.found.clear()
     c.target = .None
+    c.sources = Sources {}
     c.must_check = false
-    if c.paid_tables > 0 { let _ = c.pay_for_tables(s) }
+    if c.paid_tables > 0 { let _ = c.pay_for_tables(s, 0) }
     if c.paid == 0 { return }
     // The plan stays for when the same statement comes again, but not a big one: the client may do nothing for hours.
     let weight: u64 = if c.planned is .Some(p) { p.weight } else { 0 }
@@ -415,10 +421,10 @@ priv fn Client.close_work(mut c: Client, s: store.Store) {
 }
 
 /// Pays for what it knows about tables. If there's no memory for that, it forgets those it doesn't need now.
-priv fn Client.pay_for_tables(mut c: Client, s: store.Store) -> bool {
-    if pay(s, mut c.paid_tables, c.reader.weight() + c.cache.weight()) { return true }
+priv fn Client.pay_for_tables(mut c: Client, s: store.Store, more: u64) -> bool {
+    if pay(s, mut c.paid_tables, c.reader.weight() + c.cache.weight() + c.sources.weight + more) { return true }
     c.cache.forget()
-    pay(s, mut c.paid_tables, c.reader.weight())
+    pay(s, mut c.paid_tables, c.reader.weight() + c.sources.weight + more)
 }
 
 /// Pays for what was set since `mark`, or undoes it.
@@ -826,21 +832,30 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
         }
         c.target = .Some(t)
     }
-    let source: Option<catalog.Table> = if names.source is .Some(id) { .Some(c.find(s, mut w, at, ast, id)?) } else { .None }
-    let (target, read) = (stamped(c.target), stamped(source))
+    while c.sources.missing.is_none() && c.sources.tables.len() < names.sources.len() {
+        let found: Option<catalog.Table> = try { .Some(c.find(s, mut w, at, ast, names.sources[c.sources.tables.len()])?) } catch {
+            expr.Error { code, message, detail, hint, position, context } => {
+                c.sources.missing = .Some(expr.Error { code, message, detail, hint, position, context })
+                .None
+            }
+            e => fail e
+        }
+        if found is .Some(t) { c.sources.add(t) }
+    }
+    let (target, read) = (stamped(c.target), stamped_all(c.sources.tables))
     if ast.stmt(c.stmt) is .Copy(x) {
-        let (p, how) = c.make_copy(s, ast, x, source)?
+        let (p, how) = c.make_copy(s, ast, x)?
         c.copying = .Some(how)
-        c.planned = .Some(Planned { weight: p.weight(), plan: p, target, source: read, checked_at: at.at, lasts: false })
+        c.planned = .Some(Planned { weight: p.weight(), plan: p, target, sources: read, checked_at: at.at, lasts: false })
         return c.run_plan(s, ast)?
     }
-    let still_good = if c.planned is .Some(p) { p.target == target && p.source == read && c.suits(p.plan) } else { false }
+    let still_good = if c.planned is .Some(p) { p.target == target && p.sources == read && c.suits(p.plan) } else { false }
     if still_good && std.mem.take(mut c.planned) is .Some(p) {
         c.planned = .Some(Planned { checked_at: std.num.max(p.checked_at, at.at), lasts: !c.txn.has_changed_tables(), ..p })
         return c.run_plan(s, ast)?
     }
-    let (p, is_usual) = c.make_plan(s, ast, source)?
-    c.planned = .Some(Planned { weight: p.weight(), plan: p, target, source: read, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !goes_by_clock(ast) })
+    let (p, is_usual) = c.make_plan(s, ast)?
+    c.planned = .Some(Planned { weight: p.weight(), plan: p, target, sources: read, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !goes_by_clock(ast) })
     c.run_plan(s, ast)?
 }
 
@@ -850,7 +865,7 @@ priv fn Client.find(mut c: Client, s: store.Store, mut w: store.Worker, at: stor
         expr.Error { code, message, detail, hint, position, context } => fail expr.Error { code, message, detail, hint, context, position: if ast.stmt(c.stmt) is .Copy(x) && x.query is .None { 0 } else { position } }
         e => fail e
     }
-    if !c.pay_for_tables(s) { fail expr.out_of_memory() }
+    if !c.pay_for_tables(s, t.weight()) { fail expr.out_of_memory() }
     t
 }
 
@@ -868,24 +883,24 @@ priv fn Client.allow(mut c: Client, s: store.Store, ast: sql.Ast, last: u64) -> 
     pay_more(s, mut c.paid, last) ?? fail expr.out_of_memory()
 }
 
-priv fn Client.make_plan(mut c: Client, s: store.Store, ast: sql.Ast, source: Option<catalog.Table>) -> (Plan, bool) fails { expr.Error } {
+priv fn Client.make_plan(mut c: Client, s: store.Store, ast: sql.Ast) -> (Plan, bool) fails { expr.Error } {
     let most: u64 = 0
     loop {
         most = c.allow(s, ast, most)?
-        match try c.plan_within(ast, source, most) {
+        match try c.plan_within(ast, most) {
             .Ok(x) => return x
             .Err(e) => if e.code != "53200" { fail e }
         }
     }
 }
 
-priv fn Client.make_copy(mut c: Client, s: store.Store, ast: sql.Ast, x: sql.Copy, source: Option<catalog.Table>) -> (Plan, Copying) fails { expr.Error } {
+priv fn Client.make_copy(mut c: Client, s: store.Store, ast: sql.Ast, x: sql.Copy) -> (Plan, Copying) fails { expr.Error } {
     let most: u64 = 0
     loop {
         most = c.allow(s, ast, most)?
         let env = c.session.env.clone()
         env.most = most
-        match try plan_copy(ast, x, c.target, source, env, c.modes.read_only) {
+        match try plan_copy(ast, x, c.target, c.sources, env, c.modes.read_only) {
             .Ok(x) => return x
             .Err(e) => if e.code != "53200" { fail e }
         }
@@ -893,20 +908,20 @@ priv fn Client.make_copy(mut c: Client, s: store.Store, ast: sql.Ast, x: sql.Cop
 }
 
 /// The plan, and whether anyone else who sends this text would get the same.
-priv fn Client.plan_within(c: Client, ast: sql.Ast, source: Option<catalog.Table>, most: u64) -> (Plan, bool) fails { expr.Error } {
+priv fn Client.plan_within(c: Client, ast: sql.Ast, most: u64) -> (Plan, bool) fails { expr.Error } {
     let given = if c.known is .Some(known) { expr.Params.of(known) } else { expr.Params.none() }
     let env = c.session.env.clone()
     env.most = most
-    let .Some(said) = c.promise else { return (plan(ast, c.stmt, c.target, source, given, env)?, true) }
+    let .Some(said) = c.promise else { return (plan(ast, c.stmt, c.target, c.sources, given, env)?, true) }
     env.now = said.now
-    match try plan(ast, c.stmt, c.target, source, given, env) {
+    match try plan(ast, c.stmt, c.target, c.sources, given, env) {
         .Ok(p) => if c.suits(p) { return (move p, true) }
         .Err(e) => if e.code == "53200" { fail e }
     }
     // The tables changed so much that its parameters would have other types now.
     let known: Vec<Option<types.Type>> = []
     for t in said.params { known.push(.Some(t)) }
-    (plan(ast, c.stmt, c.target, source, expr.Params.of(known), env)?, false)
+    (plan(ast, c.stmt, c.target, c.sources, expr.Params.of(known), env)?, false)
 }
 
 priv fn Client.run_plan(mut c: Client, s: store.Store, ast: sql.Ast) fails { expr.Error } {
@@ -922,7 +937,7 @@ priv fn Client.run_plan(mut c: Client, s: store.Store, ast: sql.Ast) fails { exp
     let p = planned.plan
     if c.modes.read_only && !(p is .Query(_)) { fail refused("25006", "cannot execute ${word_for(changing(ast, c.stmt))} in a read-only transaction") }
     for message in p.warnings() { c.warn("22023", message) }
-    let run = Run.new(p, With { params: std.mem.take(mut c.params), env: c.session.env.clone(), most_memory: c.most_memory })?
+    let run = Run.new(p, With { params: std.mem.take(mut c.params), env: c.session.env.clone(), most_memory: c.most_memory, most_looks: c.most_looks })?
     if c.copying is .Some(how) && how.is_in() { run.read_from(how.intake(c.most_memory)) }
     c.run = .Some(run)
     c.planned = .Some(planned)
@@ -939,6 +954,7 @@ priv fn changing(ast: sql.Ast, id: sql.Id<sql.Stmt>) -> sql.Stmt {
 priv fn Client.look_again(mut c: Client, s: store.Store) {
     if std.mem.take(mut c.own) is .Some(at) { s.let_go(at) }
     c.reader = catalog.Reader.new()
+    c.sources = Sources {}
 }
 
 priv fn Client.check_kept(c: Client, s: store.Store, mut w: store.Worker, t: catalog.Table) fails { store.Stop, expr.Error } {

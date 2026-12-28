@@ -10,6 +10,7 @@ import sys
 import time
 from collections import Counter
 
+import join_scripts
 import types_diff
 from types_diff import read, write
 
@@ -86,7 +87,7 @@ CHOSEN = [
      *("select tm from t where tm %s %s order by tm" % (op, x) for op in ("=", "<", ">=") for x in ("'10:00'", "'24:00'", "interval '10 hours'", "'10:00:00.2'")), *("select iv from t where iv %s %s order by iv" % (op, x) for op in ("=", "<", ">=") for x in ("'30 days'", "'720:00'", "'infinity'", "time '10:00'", "'1 mon'")),
      *("select b from t where b %s %s order by b" % (op, x) for op in ("=", "<", ">=", "like") for x in ("'a'", "'\\x00ff'", "''", "'a%'")), "select d from t where d between '2020-01-01' and '2020-12-31' order by d desc", "select d from t where d in ('2020-01-01', '2020-02-29'::timestamp) order by d", "select d + 1, d - 1, d - date '2020-01-01', d + interval '1 mon' from t where d < '3000-01-01' order by d",
      "select extract(year from d), extract(epoch from tm), extract(day from iv), length(b), encode(b, 'hex') from t order by d", "select min(d), max(d), min(tm), max(tm), min(iv), max(iv), sum(tm), min(b), max(b) from t", "select sum(iv), avg(iv) from t where iv < 'infinity'", "select sum(d) from t", "select avg(d) from t", "update t set d = d + 1, tm = tm + interval '1 hour', iv = iv * 2, b = b || '!' where d = '2020-01-01' returning *", "update t set d = 1", "update t set d = now()", "update t set tm = iv where d = '2020-02-29' returning tm", "update t set iv = tm where d = '2020-02-29' returning iv", "select * from t order by d"],
-    ["create table t (a date default current_date, b time(0) default '10:00:00.7', c interval day to second(1) default '1 mon 2 days 03:04:05.678', d interval year default '14 mons', e bytea default '\\xff' check (length(e) < 3), f timestamptz default '2020-01-01' check (f at time zone 'UTC' < '2030-01-01'))", "insert into t default values returning a = current_date, b, c, d, e, f", "insert into t (a, e) values ('2020-01-01', 'abc')", "insert into t (a, f) values ('2020-01-01', '2031-01-01')", "insert into t (d) values ('1 year 11 mons'), ('x')", "insert into t (d) values ('1 year 11 mons') returning d", "insert into t (d) values ('7'), ('7'::text::interval), (interval '7' month) returning d", "insert into t (c) values ('7'), ('7:08'), (interval '7:08' minute to second) returning c", "select interval '5' year, interval '5' second, '5'::interval hour, cast('5' as interval month), interval '1 2' day to hour, '5'::text::interval day", "create table u (a time(9), b interval(9))", "insert into u values ('10:00:00.1234567', '1.1234567 s') returning *", "create table v (a date(3))", "create table v (a bytea(3))", "create table v (a interval day to month)"],
+    ["create table t (a date default current_date, b time(0) default '10:00:00.7', c interval day to second(1) default '1 mon 2 days 03:04:05.678', d interval year default '14 mons', e bytea default '\\xff' check (length(e) < 3), f timestamptz default '2020-01-01' check (f at time zone 'UTC' < '2030-01-01'))", "insert into t default values returning a = current_date, b, c, d, e, f", "insert into t (a, e) values ('2020-01-01', 'abc')", "insert into t (a, f) values ('2020-01-01', '2031-01-01')", "insert into t (d) values ('1 year 11 mons'), ('x')", "insert into t (d) values ('1 year 11 mons') returning d", "insert into t (d) values ('7'), ('7'::text::interval), (interval '7' month) returning d", "insert into t (c) values ('7'), ('7:08'), (interval '7:08' minute to second) returning c", "set time zone interval '-08:30' hour to minute", "show timezone", "set time zone interval '1 day'", "set time zone interval '1' month", "set time zone interval 'x'", "set timezone = 'america/new_york'", "show timezone", "select '2020-07-01 12:00'::timestamptz, '2020-01-01 12:00 CET'::timestamptz, '1880-01-01'::timestamptz", "create table z (at timestamptz default '2020-07-01 12:00 Europe/Paris', day date default ('2020-07-01 23:30 America/New_York'::timestamptz at time zone 'Asia/Tokyo')::date)", "insert into z default values returning *", "set time zone 'Asia/Kolkata'", "insert into z default values returning *", "set timezone = 'nowhere/x'", "set time zone 'UTC'", "select interval '5' year, interval '5' second, '5'::interval hour, cast('5' as interval month), interval '1 2' day to hour, '5'::text::interval day", "create table u (a time(9), b interval(9))", "insert into u values ('10:00:00.1234567', '1.1234567 s') returning *", "create table v (a date(3))", "create table v (a bytea(3))", "create table v (a interval day to month)"],
     ["select make_interval(days => 3), make_interval(1, hours => 2)", "select make_interval(nope => 3)", "select make_interval(days => 3, 4)", "select make_date(year => 2020, month => 2, day => 29)", "select date '2020-01-31' + interval '1 mon', extract(isoyear from date '2021-01-01'), date_trunc('week', timestamp '2021-01-01 10:00'), (date '2020-01-01', date '2020-02-01') overlaps (date '2020-01-31', interval '1 day')", "select timestamp '2020-01-01' at time zone '+02' at time zone 'UTC', to_timestamp(0) at time zone 'UTC'", "select now() - interval '1 day' < now(), current_date::timestamptz <= now()", "select interval '1' day, interval '1:30' hour to minute, interval '2-3' year to month, interval(2) '1.239 s'",
      "select decode('00ff', 'hex') || 'a', encode('\\x00ff', 'base64'), sha256('a'), md5('a'::bytea), get_byte('ab', 1), set_byte('ab', 0, 0), 'abc'::bytea like 'a%', trim('a'::bytea from 'aba'::bytea), substring('abcd'::bytea from 2 for 2), convert_from('\\xc3a9', 'UTF8')", "values (date '2020-01-01'), (timestamp '2020-01-02 10:00')", "values (time '10:00'), (interval '1 day')", "values (date '2020-01-01'), (1)", "select '1 day' + date '2020-01-01'", "select date '2020-01-01' + '1 day'", "select date '2020-01-01' - '2019-12-31'", "select date '2020-01-01' + 1.5"],
     # UPDATE
@@ -338,12 +339,19 @@ def crowd_statement(r, table):
     k = r.random()
     if k < 0.3:
         change = r.choice(["b = b + 1", "b = b * 2", "b = %d" % r.randint(0, 9), "c = c + 1", "c = %d" % r.randint(1, 9), "a = a + 1", "a = %d" % r.randint(1, 7), "b = b + 1, d = d || 'x'", "d = " + LONG])
+        if r.random() < 0.25:
+            # one match for each row
+            other, change = r.choice([table] * 3 + ["t"] * 4 + ["u"]), r.choice([change, "b = %s.b + x.b" % table, "d = x.d", "c = %s.c + x.a" % table])
+            change = re.sub(r"= ([abcd]) ", r"= %s.\1 " % table, change)
+            return "update %s set %s from %s x where %s.a = %d and x.a = %s%s" % (table, change, other, table, key, r.choice([table + ".b", table + ".c", str(r.randint(1, 5))]), r.choice(["", " and x.b >= %s.b" % table]))
         also = r.choice(["", "", "", " and b > %d" % r.randint(0, 9), " and c <> %d" % r.randint(0, 9), " and b < 5 and d is not null"])
         return "update %s set %s where a = %d%s" % (table, change, key, also)
     if k < 0.36:
         # Of several rows, another client may have changed one, and then it matters which comes first.
         return "update %s set b = b + 100 where c = %d and a >= %d" % (table, r.randint(0, 9), r.randint(1, 4))
     if k < 0.46:
+        if r.random() < 0.3:
+            return "delete from %s using %s x where %s.a = %d and x.%s = %s.%s" % (table, r.choice([table] * 3 + ["t"] * 4 + ["u"]), table, key, r.choice("abc"), table, r.choice("abc"))
         return "delete from %s where a = %d" % (table, key)
     if k < 0.66:
         return "insert into %s values (%d, %d, %d, 'n')" % (table, r.randint(1, 7), r.randint(0, 9), r.randint(1, 9))
@@ -407,7 +415,8 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    return CHOSEN + RETURNING + CROWDS + [crowd_script(r) if r.random() < 0.4 else random_script(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3
+    return CHOSEN + RETURNING + join_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -573,6 +582,11 @@ def goes_by_order(statement, a, b):
     return "23505" in codes or (len(codes) == 2 or both) and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"}
 
 
+def reads_several(statement):
+    """Whether it joins tables, which each may do in another order."""
+    return bool(re.search(r"\bjoin\b|\b(from|using) [^()]*,", statement))
+
+
 def allowed(statement, a, b):
     """Why a difference is all right, if it is (docs/queries.md)."""
     if b.startswith("err\t0A000\tnot supported yet"):
@@ -595,6 +609,11 @@ def allowed(statement, a, b):
         return "waits before it's refused"
     if statement.startswith("select") and " order by " in statement and " limit " in statement and (a[:3], b[:3]) in (("ok\t", "err"), ("err", "ok\t")) and "\t22" in (a if a[:3] == "err" else b)[:6]:
         return "a mistake in a row past the limit"
+    if reads_several(statement):
+        if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith(("ok", "err\t22")):
+            return "a full join without an equality"
+        if any(x.startswith("err\t22") for x in (a, b)) and all(x.startswith(("ok", "err\t22")) for x in (a, b)):
+            return "a mistake in rows that needn't be compared"
     won = [sorted(re.findall(r"\t@\d\t(ok|err\t\d+)", x)) for x in (a, b)]
     own = [re.split(r"\t@\d\t", x)[0] for x in (a, b)]
     if own[0] == own[1] and max(len(won[0]), len(won[1])) > 1:
@@ -647,7 +666,8 @@ def main():
         reason = allowed(statement, a, b)
         if reason:
             skipped[reason] += 1
-            skip = not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script)
+            reads = statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script)
+            skip = not reads and (not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script))
             continue
         skip = True
         wrong += 1

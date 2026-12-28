@@ -30,7 +30,7 @@ def text(r, depth):
 def ask(c, r):
     """One thing that may take much, and how it's named in the counts."""
     x, size = text(r, r.randrange(4)), r.choice([1000, 100_000, MB, 10 * MB, 40 * MB])
-    pick = r.randrange(22)
+    pick = r.randrange(26)
     if pick == 0: return "300 columns", lambda: c.execute(f"select {many(chr(39) * 2 + '::char(10485760)', 300)}").fetchall()
     if pick == 1:
         n = r.choice([2, 10, 100, 300])
@@ -53,6 +53,10 @@ def ask(c, r):
     if pick == 18: return "an array read from text", lambda: c.execute("select array_length(%s::int8[], 1)", ("{" + "1," * (size // 2) + "1}",)).fetchall()
     if pick == 19: return "long numbers", lambda: c.execute(f"select array_fill('1e131000'::numeric, array[{size // 100}]) from t where a < 3").fetchall()
     if pick == 20: return "bytes", lambda: c.execute(f"select convert_to({x}, 'utf8'), encode(convert_to({x}, 'utf8'), 'escape') from t where a < 5").fetchall()
+    if pick == 22: return "a join by big keys", lambda: c.execute(f"select a, d from t join t y (d, e, f) on {x} = f || 'x'::char({size % 9_999_999 + 1})").fetchall()
+    if pick == 23: return "a join of all pairs", lambda: c.execute(f"select a, {x} from t join t y (d, e, f) on d < 9 and {x} > f").fetchall()
+    if pick == 24: return "a join with big rows", lambda: c.execute(f"select {many(x, r.randrange(1, 9))}, f from t full join t y (d, e, f) on a = e + d order by f limit 50").fetchall()
+    if pick == 25: return "an update with a join", lambda: c.execute(f"update t set c = left({x} || f, 20000) from t y (d, e, f) where a = d and a < 9 returning f, {x}").fetchall()
     if pick == 14: return "clear", lambda: c.execute("delete from kept")
     return "an update", lambda: c.execute(f"update t set c = left({x}, 20000) where a = {r.randrange(400)}" if r.randrange(2) else f"update kept set c = {x.replace('b >', 'a >')}")
 

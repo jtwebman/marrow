@@ -54,7 +54,7 @@ pub fn Batch.row(b: Batch, i: u64) -> [types.Value] {
     all[i * b.width..(i + 1) * b.width]
 }
 
-priv const ENOUGH_ROWS: u64 = 256
+const ENOUGH_ROWS: u64 = 256
 priv const ENOUGH_BYTES: u64 = 65_536
 
 fn weigh(row: [types.Value]) -> u64 {
@@ -62,6 +62,20 @@ fn weigh(row: [types.Value]) -> u64 {
     for v in row { sum += v.weight() }
     sum
 }
+
+/// How much a step gathers for the next one, out of its share.
+fn batch_size(share: u64) -> u64 { std.num.clamp(share / 8, 4 << 10, ENOUGH_BYTES) }
+
+/// Rows between two steps are counted together, small values and all: a long chain of steps has many such batches.
+fn pay_rest(s: store.Store, mut b: Batch) -> bool {
+    let all = b.weight()
+    if all < b.paid + A_FEW { return true }
+    if !s.take_memory(all - b.paid, .Ordinary) { return false }
+    b.paid = all
+    true
+}
+
+priv const A_FEW: u64 = 4 << 10
 
 fn Batch.is_full(b: Batch) -> bool { b.rows >= b.most.0 || b.bytes >= b.most.1 }
 
@@ -71,6 +85,12 @@ fn Batch.add(mut b: Batch, mut row: Vec<types.Value>) {
     b.width = row.len()
     for i in 0..row.len() { b.values.push(std.mem.replace(mut row[i], .Null)) }
     row.clear()
+}
+
+/// Moves a row's values out. It can't be read again.
+fn Batch.take(mut b: Batch, i: u64, mut into: Vec<types.Value>) {
+    into.clear()
+    for j in i * b.width..(i + 1) * b.width { into.push(std.mem.replace(mut b.values[j], .Null)) }
 }
 
 /// Adds the row of a record. False if that makes no sense.
@@ -89,6 +109,8 @@ pub struct With {
     pub env: types.Env
     /// How much memory it may use for rows that it must have all together. The rest goes to the temporary file.
     pub most_memory: u64
+    /// After so many rows found by key, a join reads the whole table instead. Without this it goes by the table's size.
+    pub most_looks: Option<u64> = .None
 }
 
 /// A query that's running. It changes nothing.
@@ -98,6 +120,9 @@ struct Reader {
     /// The next list of VALUES.
     next: u64
     ended: bool
+    /// What gives the rows if it takes several steps, and those it gave last.
+    work: Vec<Work>
+    joined: Batch
     job: Job
     /// All rows were read, and come from the sorter now.
     is_sorted: bool
@@ -132,7 +157,7 @@ fn Reader.new() -> Reader {
         at: .Start, needs_key: false, c: Current.new(), row: [], key: [], filter: expr.Machine.idle(), values: [], sort: []
         counter: expr.Counter.idle(), group: [], sorts: false, sorter: Sorter.new(.None)
     }
-    Reader { begun: false, scan: Scan.nothing(), next: 0, ended: false, job, is_sorted: false, skip: 0, left: .None, given: 0 }
+    Reader { begun: false, scan: Scan.nothing(), next: 0, ended: false, work: [], joined: Batch.new(), job, is_sorted: false, skip: 0, left: .None, given: 0 }
 }
 
 /// Whether a program with these inputs needs a column of the key.
@@ -179,7 +204,15 @@ priv fn Reader.begin(mut r: Reader, s: store.Store, q: Query, x: With, mut p: Pu
 /// Adds rows to `out` until it's full, or none are left: then it returns false. If it stops, do it again; the rows that
 /// are in `out` by then are good.
 fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
-    if !r.begun { r.begin(s, q, x, mut p)? }
+    if !r.begun {
+        r.begin(s, q, x, mut p)?
+        if q.source is .Steps { steps } {
+            let share = x.most_memory / (holders(steps) + if r.job.sorts { 1 } else { 0 } + 1)
+            p.most = share
+            r.joined = Batch.of(ENOUGH_ROWS, batch_size(share))
+            r.work.push(Work.new(steps, steps.len() - 1, x, share))
+        }
+    }
     while !r.is_sorted {
         if r.left == .Some(0) { return false }
         if out.is_full() { return true }
@@ -201,7 +234,14 @@ fn Reader.step(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View
     r.hand_out_sorted(s, mut p, mut out)?
 }
 
-fn Reader.close(mut r: Reader, s: store.Store, mut p: Purse) { r.job.sorter.close(s, mut p) }
+fn Reader.close(mut r: Reader, s: store.Store, mut p: Purse) {
+    r.job.sorter.close(s, mut p)
+    r.joined.clear(s)
+    for i in 0..r.work.len() { r.work[i].close(s) }
+}
+
+/// Gives back what isn't used, while the statement waits for its client.
+fn Reader.settle(mut r: Reader, s: store.Store) { for i in 0..r.work.len() { r.work[i].settle(s) } }
 
 /// Reads one row and works it out: into `row`, the aggregates or the sorter. False at the end.
 priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut p: Purse) -> bool fails { store.Stop, expr.Error } {
@@ -218,6 +258,22 @@ priv fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: s
                 for program in rows[r.next] { r.job.row.push(p.once(s, program, x, [])?) }
                 r.next += 1
                 r.job.work_listed(s, q, x, mut p)?
+                r.job.at = .Keep
+            }
+            if r.job.sorts { r.job.sorter.add(s, mut p, mut r.job.key, mut r.job.row)? }
+            r.job.at = .Start
+            true
+        }
+        .Steps { steps } => {
+            if !(r.job.at is .Keep) {
+                while r.next == r.joined.rows {
+                    if r.ended { return false }
+                    r.joined.clear(s)
+                    r.next = 0
+                    r.ended = !r.work[0].step(s, mut w, v, steps, steps.len() - 1, x, mut r.joined)?
+                }
+                r.job.work_joined(s, q, x, mut p, r.joined.row(r.next))?
+                r.next += 1
                 r.job.at = .Keep
             }
             if r.job.sorts { r.job.sorter.add(s, mut p, mut r.job.key, mut r.job.row)? }
@@ -290,6 +346,49 @@ priv fn Job.work_listed(mut j: Job, s: store.Store, q: Query, x: With, mut purse
         j.row = row
     } else {
         for p in q.values { j.row.push(purse.once(s, p, x, row)?) }
+    }
+}
+
+/// Works out a row that came from other steps.
+priv fn Job.work_joined(mut j: Job, s: store.Store, q: Query, x: With, mut purse: Purse, row: [types.Value]) fails { expr.Error } {
+    if q.totals is .Some(t) { return j.count_joined(s, t, x, mut purse, row)? }
+    j.row.clear()
+    j.key.clear()
+    for i in 0..q.values.len() {
+        purse.work(s, mut j.values[i], q.values[i], x, row, .None)?
+        j.row.push(j.values[i].value(q.values[i]))
+    }
+    if !j.sorts { return }
+    for i in 0..q.sort.len() {
+        match q.sort[i].by {
+            .Output { at } => purse.push_key(s, mut j.key, j.row[at], q.sort[i].order)?
+            .Value { program } => {
+                purse.work(s, mut j.sort[i], program, x, row, .None)?
+                let v = j.sort[i].value(program)
+                purse.push_key(s, mut j.key, v, q.sort[i].order)?
+            }
+        }
+    }
+}
+
+priv fn Job.count_joined(mut j: Job, s: store.Store, t: expr.Totals, x: With, mut purse: Purse, row: [types.Value]) fails { expr.Error } {
+    loop {
+        let wants = j.counter.add(t, x.params, mut j.group, x.env, mut purse.meter) { input, mut into => {
+            let i = place_in(input, .None)
+            if expr.heft(row[i]) > 0 { false } else {
+                into = row[i].clone()
+                true
+            }
+        } }?
+        match wants {
+            .None => return
+            .Some(.Room(n)) => purse.lend(s, n)?
+            .Some(input) => {
+                let v = row[place_in(input, .None)]
+                purse.charge(s, expr.heft(v))?
+                j.counter.give(t, v.clone())
+            }
+        }
     }
 }
 
