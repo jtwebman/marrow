@@ -1,0 +1,225 @@
+/// A sequence's definition, and what the options of CREATE and ALTER SEQUENCE make of it.
+namespace catalog
+
+/// A sequence as some snapshot shows it. How far it came is in the row that `count` names.
+pub struct Sequence {
+    pub id: u32
+    pub schema_id: u32
+    pub name: str
+    /// Another one each time the sequence is changed or started over, so that what a transaction makes of it is only seen
+    /// once it commits.
+    pub count: u32
+    pub of: types.Type
+    pub start: i64
+    pub step: i64
+    pub least: i64
+    pub most: i64
+    /// How many numbers a session of Postgres takes at once. We always hand out one at a time.
+    pub cache: i64
+    pub cycles: bool
+    pub owner: Option<Owner>
+}
+
+/// The column that a sequence goes with.
+@derive(Copy, Eq, Show)
+pub struct Owner { pub table: u32, pub column: u32, pub is_identity: bool }
+
+/// The options of a statement, once each.
+priv struct Options {
+    of: Option<types.Type>
+    step: Option<i64>
+    least: Option<Option<i64>>
+    most: Option<Option<i64>>
+    start: Option<i64>
+    restart: Option<Option<i64>>
+    cache: Option<i64>
+    cycles: Option<bool>
+    owned_by: Option<(sql.Names, u32)>
+    name: Option<(sql.Names, u32)>
+}
+
+priv fn read_sequence_options(ast: sql.Ast, list: sql.List<sql.SequenceOption>, env: types.Env, identity: Option<types.Type>) -> Options fails { expr.Error } {
+    let o = Options { of: identity, step: .None, least: .None, most: .None, start: .None, restart: .None, cache: .None, cycles: .None, owned_by: .None, name: .None }
+    for i in 0..list.len {
+        let x = ast.sequence_option(ast.item(list, i))
+        let at = ast.position(x.at)
+        let twice = match x.kind {
+            .As(t) => {
+                let was = o.of
+                o.of = .Some(expr.type_named(ast, t, env)?.of)
+                was.is_some()
+            }
+            .Increment(n) => {
+                let was = o.step
+                o.step = .Some(whole_number(ast, n)?)
+                was.is_some()
+            }
+            .Least(n) => {
+                let was = o.least.is_some()
+                o.least = .Some(limit(ast, n)?)
+                was
+            }
+            .Most(n) => {
+                let was = o.most.is_some()
+                o.most = .Some(limit(ast, n)?)
+                was
+            }
+            .Start(n) => {
+                let was = o.start
+                o.start = .Some(whole_number(ast, n)?)
+                was.is_some()
+            }
+            .Restart(n) => {
+                let was = o.restart.is_some()
+                o.restart = .Some(limit(ast, n)?)
+                was
+            }
+            .Cache(n) => {
+                let was = o.cache
+                o.cache = .Some(whole_number(ast, n)?)
+                was.is_some()
+            }
+            .Cycle(yes) => {
+                let was = o.cycles
+                o.cycles = .Some(yes)
+                was.is_some()
+            }
+            .OwnedBy(names) => {
+                let was = o.owned_by
+                o.owned_by = .Some((names, at))
+                was.is_some()
+            }
+            .Name(names) => {
+                if identity.is_none() { fail refused_at("42601", "invalid sequence option SEQUENCE NAME", at) }
+                let was = o.name
+                o.name = .Some((names, at))
+                was.is_some()
+            }
+        }
+        if twice { fail refused_at("42601", "conflicting or redundant options", at) }
+    }
+    o
+}
+
+priv fn limit(ast: sql.Ast, n: Option<sql.Id<sql.Expr>>) -> Option<i64> fails { expr.Error } { if n is .Some(x) { .Some(whole_number(ast, x)?) } else { .None } }
+
+priv fn whole_number(ast: sql.Ast, n: sql.Id<sql.Expr>) -> i64 fails { expr.Error } {
+    let .Const { value, negated, .. } = ast.expr(n) else { fail damaged("an option without a number") }
+    let text = match value { .Int(x) => "$x", .Number(t) => ast.text(t).to_owned(), _ => "" }
+    if negated { text = "-$text" }
+    let v = types.Value.parse(.Int8, text, types.NO_TYPMOD, types.Env.new(0, types.Zone.utc())) catch { e => fail expr.value_error(e) }
+    if v is .Int8(x) { x } else { fail damaged("an option without a number") }
+}
+
+/// The least and the most a type can hold.
+priv fn bounds_of(t: types.Type) -> (i64, i64) {
+    match t {
+        .Int2 => (std.i16.MIN.to_i64(), std.i16.MAX.to_i64())
+        .Int4 => (std.i32.MIN.to_i64(), std.i32.MAX.to_i64())
+        _ => (std.i64.MIN, std.i64.MAX)
+    }
+}
+
+/// A sequence that nobody has numbered yet.
+priv fn new_sequence(o: Options, name: str, is_identity: bool) -> (Sequence, Position) fails { expr.Error } {
+    let q = Sequence { id: 0, schema_id: 0, name: name.clone(), count: 0, of: .Int8, start: 0, step: 1, least: 0, most: 0, cache: 1, cycles: false, owner: .None }
+    let to = q.apply(o, .None, is_identity)?
+    (q, to)
+}
+
+/// Changes it as the options say. `at` is how far it came, or nothing if it's new. Returns where it goes on.
+fn Sequence.apply(mut q: Sequence, o: Options, at: Option<Position>, is_identity: bool) -> Position fails { expr.Error } {
+    let is_new = at.is_none()
+    // The old type's own bounds become the new type's.
+    let (new_least, new_most) = (false, false)
+    if o.of is .Some(of) {
+        if !(of is .Int2 | .Int4 | .Int8) {
+            fail refused("22023", if is_identity { "identity column type must be smallint, integer, or bigint" } else { "sequence type must be smallint, integer, or bigint" })
+        }
+        if !is_new {
+            let old = bounds_of(q.of)
+            new_least = q.least == old.0
+            new_most = q.most == old.1
+        }
+        q.of = of
+    }
+    let bounds = bounds_of(q.of)
+    let named = q.of.name()
+    if o.step is .Some(n) {
+        if n == 0 { fail refused("22023", "INCREMENT must not be zero") }
+        q.step = n
+    }
+    if o.cycles is .Some(yes) { q.cycles = yes }
+    if o.most is .Some(.Some(n)) { q.most = n } else if is_new || o.most.is_some() || new_most { q.most = if q.step > 0 || new_most { bounds.1 } else { -1 } }
+    if q.most < bounds.0 || q.most > bounds.1 { fail refused("22023", "MAXVALUE (${q.most}) is out of range for sequence data type $named") }
+    if o.least is .Some(.Some(n)) { q.least = n } else if is_new || o.least.is_some() || new_least { q.least = if q.step < 0 || new_least { bounds.0 } else { 1 } }
+    if q.least < bounds.0 || q.least > bounds.1 { fail refused("22023", "MINVALUE (${q.least}) is out of range for sequence data type $named") }
+    if q.least >= q.most { fail refused("22023", "MINVALUE (${q.least}) must be less than MAXVALUE (${q.most})") }
+    if o.start is .Some(n) { q.start = n } else if is_new { q.start = if q.step > 0 { q.least } else { q.most } }
+    q.check_within("START", q.start)?
+    let to = at ?? Position { last: q.start, is_called: false }
+    if o.restart is .Some(n) { to = Position { last: n ?? q.start, is_called: false } }
+    q.check_within("RESTART", to.last)?
+    if o.cache is .Some(n) {
+        if n <= 0 { fail refused("22023", "CACHE ($n) must be greater than zero") }
+        q.cache = n
+    }
+    to
+}
+
+priv fn Sequence.check_within(q: Sequence, what: str, n: i64) fails { expr.Error } {
+    if n < q.least { fail refused("22023", "$what value ($n) cannot be less than MINVALUE (${q.least})") }
+    if n > q.most { fail refused("22023", "$what value ($n) cannot be greater than MAXVALUE (${q.most})") }
+}
+
+// ---- rows ----
+
+fn Sequence.name_row(q: Sequence) -> Put { Put { key: relation_key(q.schema_id, q.name), part: .Relation, values: [number(q.id), .Bool(false), .Null, .Null], is_new: true } }
+
+fn Sequence.own_row(q: Sequence, is_new: bool) -> Put {
+    let owner = q.owner ?? Owner { table: 0, column: 0, is_identity: false }
+    let values: Vec<types.Value> = [
+        number(q.schema_id), text(q.name), number(q.count), number(q.of.oid()), .Int8(q.start), .Int8(q.step), .Int8(q.least), .Int8(q.most), .Int8(q.cache), .Bool(q.cycles)
+        if q.owner.is_some() { number(owner.table) } else { .Null }, .Int4(owner.column.to_i32()), .Bool(owner.is_identity)
+    ]
+    Put { key: sequence_key(q.id), part: .Sequence, values, is_new }
+}
+
+priv fn count_row(count: u32, at: Position) -> Put { Put { key: count_key(count), part: .Count, values: position_values(at), is_new: true } }
+
+priv fn need_row(object: u32, other: u32, column: u32, need: Need) -> Put {
+    Put { key: need_key(object, other, column), part: .Need, values: [.Int2(match need { .Owner => 0, .Default => 1 })], is_new: true }
+}
+
+/// The sequence with this object number.
+pub fn Reader.sequence(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Sequence> fails { store.Stop, expr.Error } {
+    let .Some(x) = r.item(s, mut w, v, sequence_key(id))? else { return .None }
+    let .Some(of) = types.Type.from_oid(x.number(3)?) else { fail damaged("a type of sequence $id is unknown") }
+    let q = Sequence {
+        id, schema_id: x.number(0)?, name: x.text(1), count: x.number(2)?, of, start: x.small(4), step: x.small(5), least: x.small(6), most: x.small(7), cache: x.small(8), cycles: x.flag(9)
+        owner: if x.values[10] is .Null { .None } else { .Some(Owner { table: x.number(10)?, column: x.small(11).to_u32(), is_identity: x.flag(12) }) }
+    }
+    if q.step == 0 || q.least >= q.most { fail damaged("sequence $id has no numbers") }
+    .Some(q)
+}
+
+/// The numbers and names of a schema's sequences, by name.
+pub fn Reader.sequences(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, schema: u32) -> Vec<(u32, str)> fails { store.Stop, expr.Error } {
+    let out: Vec<(u32, str)> = []
+    for x in r.kept_items(s, mut w, v, relations_of(schema))? { if x.is_sequence() { out.push((x.number(0)?, x.name(5)?)) } }
+    out
+}
+
+/// Whether a relation's row is a sequence's.
+fn Item.is_sequence(i: Item) -> bool { !i.flag(1) && i.values[2] is .Null }
+
+/// What needs the object, in the order it was made: the other's number, its column, and how.
+fn Reader.needs(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, object: u32) -> Vec<(u32, u32, Need)> fails { store.Stop, expr.Error } {
+    let out: Vec<(u32, u32, Need)> = []
+    for x in r.kept_items(s, mut w, v, needs_of(object))? {
+        if x.key.len() != 11 { fail damaged("a row with half a key") }
+        let need: Need = match x.small(0) { 0 => .Owner, 1 => .Default, _ => fail damaged("a need of an unknown kind") }
+        out.push((std.bytes.load_u32_be(x.key, 5), std.bytes.load_u16_be(x.key, 9).to_u32() - 1, need))
+    }
+    out
+}

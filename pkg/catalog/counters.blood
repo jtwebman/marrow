@@ -1,0 +1,192 @@
+/// Handing out the numbers of sequences.
+///
+/// A sequence has one row that says how far it may have come. It belongs to no transaction, so nobody waits for anybody
+/// and nothing brings a number back. Numbers are taken a batch at a time: the row moves on past all of a batch, and only
+/// once that's flushed does the first of them go out. So after a crash the sequence goes on behind every number that
+/// anyone may have seen (R45). The next batch is taken when one is begun, and the commits meanwhile flush it, so
+/// hardly anyone has to wait.
+namespace catalog
+
+/// Every sequence that's in use, for all threads. There may be only one of these for a database.
+pub struct Counters { priv shelves: Vec<std.sync.Mutex<Map<u32, Counter>>> }
+
+/// The last number of a sequence, or the first one to give if none went out.
+@derive(Copy, Eq, Show)
+pub struct Position { pub last: i64, pub is_called: bool }
+
+/// Numbers in a row that may go out once the log is flushed past `after`.
+@derive(Copy)
+priv struct Batch { next: i64, left: u64, after: u64 }
+
+priv struct Counter {
+    at: Position
+    /// At most two: the one in use, and the next.
+    batches: Vec<Batch>
+    /// How many numbers to take at once. Whoever had to wait for a batch makes the next one bigger.
+    size: u64
+    waited: bool
+}
+
+pub enum Next {
+    Number(i64)
+    /// There are no more, up or down.
+    Over
+}
+
+priv const SHELVES: u64 = 16
+priv const MOST_ON_SHELF: u64 = 256
+priv const SMALLEST: u64 = 32
+priv const LARGEST: u64 = 1024
+
+pub fn Counters.new() -> Counters {
+    let shelves: Vec<std.sync.Mutex<Map<u32, Counter>>> = []
+    for _ in 0..SHELVES { shelves.push_linear(std.sync.Mutex.new<Map<u32, Counter>>(Map.new<u32, Counter>())) }
+    Counters { shelves }
+}
+
+pub fn Counters.free(move c: Counters) {
+    let Counters { shelves } = move c
+    std.Vec.drain_with(move shelves) { move one => let _ = one.into_inner() }
+}
+
+/// The next number. The transaction must hold the sequence, and `v` must show it as it is now.
+pub fn Counters.next(c: Counters, s: store.Store, mut w: store.Worker, v: store.View, q: Sequence) -> Next fails { store.Stop, expr.Error } {
+    let shelves: [std.sync.Mutex<Map<u32, Counter>>] = c.shelves.view_linear()
+    let got: Result<Option<Next>, store.Stop> = shelves[q.count % SHELVES.to_u32()].with { mut m => try next_on(mut m, s, mut w, v, q) }
+    got? ?? fail damaged("sequence ${q.id} doesn't say how far it came")
+}
+
+/// How far it came: exactly, as long as nobody takes numbers.
+pub fn Counters.position(c: Counters, s: store.Store, mut w: store.Worker, v: store.View, q: Sequence) -> Position fails { store.Stop, expr.Error } {
+    let shelves: [std.sync.Mutex<Map<u32, Counter>>] = c.shelves.view_linear()
+    let known: Option<Position> = shelves[q.count % SHELVES.to_u32()].with { mut m => if m.lookup(q.count) is .Some(k) { .Some(k.at) } else { .None } }
+    if known is .Some(at) { return at }
+    row_position(s, mut w, v, q.count)? ?? fail damaged("sequence ${q.id} doesn't say how far it came")
+}
+
+/// Goes on from `to`, for everyone and at once, whatever becomes of the transaction. That's safe from a crash once the log
+/// is flushed past what this returns.
+pub fn Counters.set(c: Counters, s: store.Store, mut w: store.Worker, q: Sequence, to: Position) -> u64 fails { store.Stop, expr.Error } {
+    let shelves: [std.sync.Mutex<Map<u32, Counter>>] = c.shelves.view_linear()
+    let end: Result<Option<u64>, store.Stop> = shelves[q.count % SHELVES.to_u32()].with { mut m => try set_on(mut m, s, mut w, q.count, to) }
+    end? ?? fail damaged("sequence ${q.id} doesn't say how far it came")
+}
+
+/// Before the last checkpoint: gives back what's left of the batches. If it stops, do it again. Nobody else may be at work.
+pub fn Counters.settle(c: Counters, s: store.Store, mut w: store.Worker) fails { store.Stop } {
+    let shelves: [std.sync.Mutex<Map<u32, Counter>>] = c.shelves.view_linear()
+    for i in 0..shelves.len() { (shelves[i].with { mut m => try clear_shelf(mut m, s, mut w) })? }
+}
+
+// ---- with the shelf locked ----
+
+priv fn next_on(mut m: Map<u32, Counter>, s: store.Store, mut w: store.Worker, v: store.View, q: Sequence) -> Option<Next> fails { store.Stop } {
+    let taken = m.remove(q.count)
+    let k = taken ?? Counter { at: row_or_none(s, mut w, v, q.count)? ?? return .None, batches: [], size: SMALLEST, waited: false }
+    let got = try k.next(s, mut w, q)
+    // What goes wrong here comes to light with the next number.
+    if m.len() >= MOST_ON_SHELF { let _ = try clear_shelf(mut m, s, mut w) }
+    m.insert(q.count, move k)
+    got?
+}
+
+priv fn row_or_none(s: store.Store, mut w: store.Worker, v: store.View, count: u32) -> Option<Position> fails { store.Stop } {
+    try { row_position(s, mut w, v, count)? } catch {
+        expr.Error { .. } => .None
+        e => fail e
+    }
+}
+
+/// `.None` if the sequence has no row.
+priv fn Counter.next(mut k: Counter, s: store.Store, mut w: store.Worker, q: Sequence) -> Option<Next> fails { store.Stop } {
+    if k.batches.is_empty() {
+        match k.take_batch(s, mut w, q)? {
+            .Taken => ()
+            .Over => return .Some(.Over)
+            .NoRow => return .None
+        }
+    }
+    let b = k.batches[0]
+    if s.wal.log.flushed() <= b.after {
+        k.waited = true
+        fail .Unflushed
+    }
+    let number = b.next
+    k.at = Position { last: number, is_called: true }
+    if b.left > 1 { k.batches[0] = Batch { next: number.wrapping_add(q.step), left: b.left - 1, after: b.after } } else { let _ = k.batches.remove(0) catch { NotFound { .. } => b } }
+    // If that can't be done now, it's done with one of the next numbers.
+    if k.batches.len() < 2 { let _ = try k.take_batch(s, mut w, q) }
+    .Some(.Number(number))
+}
+
+@derive(Copy)
+priv enum Took { Taken, Over, NoRow }
+
+/// Moves the row on past more numbers.
+priv fn Counter.take_batch(mut k: Counter, s: store.Store, mut w: store.Worker, q: Sequence) -> Took fails { store.Stop } {
+    let from = k.at
+    if k.batches.len() > 0 {
+        let b = k.batches[k.batches.len() - 1]
+        from = Position { last: q.after(b.next, b.left - 1), is_called: true }
+    }
+    let .Some(first) = q.following(from) else { return .Over }
+    let size = if k.waited { std.num.min(k.size * 2, LARGEST) } else { k.size }
+    let left = std.num.min(size, q.count_from(first))
+    let .Some(end) = s.overwrite(mut w, TREE, count_key(q.count), position_body(Position { last: q.after(first, left - 1), is_called: true }))? else { return .NoRow }
+    k.batches.push(Batch { next: first, left, after: end })
+    k.size = size
+    k.waited = false
+    .Taken
+}
+
+priv fn set_on(mut m: Map<u32, Counter>, s: store.Store, mut w: store.Worker, count: u32, to: Position) -> Option<u64> fails { store.Stop } {
+    let end = s.overwrite(mut w, TREE, count_key(count), position_body(to))?
+    let _ = m.remove(count)
+    end
+}
+
+/// Forgets the sequences, whose rows then say exactly how far they came. A row is gone if its sequence is.
+priv fn clear_shelf(mut m: Map<u32, Counter>, s: store.Store, mut w: store.Worker) fails { store.Stop } {
+    for (count, k) in m.entries() {
+        if k.batches.len() > 0 { let _ = s.overwrite(mut w, TREE, count_key(count), position_body(k.at))? }
+        let _ = m.remove(count)
+    }
+}
+
+// ---- which numbers there are ----
+
+/// The number that's `steps` further.
+priv fn Sequence.after(q: Sequence, number: i64, steps: u64) -> i64 { number.wrapping_add(q.step.wrapping_mul(steps.to_i64())) }
+
+/// The one that comes next, or nothing at the end.
+priv fn Sequence.following(q: Sequence, at: Position) -> Option<i64> {
+    if !at.is_called { return .Some(at.last) }
+    if q.count_from(at.last) > 1 { return .Some(at.last.wrapping_add(q.step)) }
+    if !q.cycles { return .None }
+    .Some(if q.step > 0 { q.least } else { q.most })
+}
+
+/// How many there are from `number` to the end, with it.
+priv fn Sequence.count_from(q: Sequence, number: i64) -> u64 {
+    // As unsigned numbers, differences and steps of any size fit.
+    let room = if q.step > 0 { q.most.wrapping_sub(number) } else { number.wrapping_sub(q.least) }
+    (room.cast_unsigned() / q.step.unsigned_abs()).saturating_add(1)
+}
+
+// ---- the row ----
+
+priv fn position_values(p: Position) -> Vec<types.Value> { [.Int8(p.last), .Bool(p.is_called)] }
+
+priv fn position_body(p: Position) -> Vec<u8> {
+    let sources: Vec<row.Source> = []
+    for x in position_values(p) { sources.push(.Set(x)) }
+    let body: Vec<u8> = []
+    let wrote = try row.write(layout_of(.Count), sources, .None, mut body)
+    assert wrote.is_ok()
+    body
+}
+
+priv fn row_position(s: store.Store, mut w: store.Worker, v: store.View, count: u32) -> Option<Position> fails { store.Stop, expr.Error } {
+    let .Some(x) = item_at(s, mut w, v, count_key(count))? else { return .None }
+    .Some(Position { last: x.small(0), is_called: x.flag(1) })
+}
