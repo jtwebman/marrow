@@ -18,7 +18,7 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 - **A unique constraint is a tree of its own.** Its key is the columns, and its body is the row's key. If a column is null and nulls may repeat, the row's key is added, so the entries can't clash.
 - **Long values** go into pages of their own before the row is written. `UPDATE` takes hold of the row first, so nobody else can change it while they're stored.
 - **An index from `CREATE INDEX` is a tree too.** Its key is the indexed values, each with its own order, and then the row's key, so equal values can stand beside each other and come in the order of the table. A unique index has the row's key there only if a value is null. The body has whatever part of that is needed to find the row, and `INCLUDE`'s columns.
-- **Limit:** a key can take about an eighth of a page, or 1,014 bytes with the usual 8 KB pages, and in an index that includes the row's key. Longer ones get `54000`. Postgres allows about 2,700 bytes.
+- **Limit:** a key can take about an eighth of a page, or 1,014 bytes with the usual 8 KB pages, and in an index that includes the row's key. Longer ones get `54000`. Postgres allows about 2,700 bytes. Text in the order of a language takes more of that (`docs/collations.md`).
 - **`fillfactor` is taken and does nothing.** It's a hint about free space for new versions of a row, and rows here change in place. It's kept with the table, for tools that ask.
 
 ## Making an index

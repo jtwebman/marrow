@@ -19,7 +19,7 @@ struct Path {
 
 struct Through { name: str, tree: store.Tree, entry: row.Layout, uses: Vec<u32> }
 
-struct Path.Key { of: types.Type, order: types.SortOrder }
+struct Path.Key { of: types.Type, order: types.SortOrder, by: types.TextOrder }
 
 /// What a statement wants from a table.
 struct Wanted {
@@ -77,6 +77,8 @@ fn whole_table() -> Path { Path { index: .None, keys: [], tests: [], is_unique: 
 /// A path that could be taken, and what's good about it.
 priv struct Candidate {
     path: Path
+    /// What the path's keys sort by, which is only opened for the path that's taken.
+    by: Vec<types.Collation>
     gives_order: bool
     /// Whether it does what `Wanted.by` asks for.
     fits: bool
@@ -100,7 +102,9 @@ fn choose(shape: Shape, mut m: expr.Matcher, want: Wanted, blind: Vec<u32>) -> O
         let c = shape.path_of_rule(mut m, r, want)?
         if c.is_better(best) { best = c }
     }
-    if best.fits { .Some((best.path, best.gives_order)) } else { .None }
+    if !best.fits { return .None }
+    for i in 0..best.by.len() { best.path.keys[i].by = order_by(shape.table, best.path.keys[i].of, best.by[i])? }
+    .Some((best.path, best.gives_order))
 }
 
 priv fn Candidate.is_better(a: Candidate, b: Candidate) -> bool {
@@ -114,11 +118,12 @@ priv fn Candidate.is_better(a: Candidate, b: Candidate) -> bool {
 priv enum Slice { Whole, Exact, Some }
 
 /// A key that rows are sorted by.
-priv struct Sorted { alone: expr.Alone, order: types.SortOrder, never_null: bool }
+priv struct Sorted { alone: expr.Alone, order: types.SortOrder, by: types.Collation, never_null: bool }
 
 priv fn Shape.sorted_column(shape: Shape, column: u32, order: types.SortOrder) -> Sorted {
     let c = shape.table.columns[column]
-    Sorted { alone: expr.column_alone(shape.table.named(.None).columns[column], column), order, never_null: c.not_null }
+    let by = if (c.of.element() ?? c.of) is .Name { types.default_collation("") } else { c.collation.clone() }
+    Sorted { alone: expr.column_alone(shape.table.named(.None).columns[column], column), order, by, never_null: c.not_null }
 }
 
 priv fn Shape.own_path(shape: Shape, mut m: expr.Matcher, want: Wanted) -> Candidate fails { expr.Error } {
@@ -152,13 +157,13 @@ priv fn Shape.path_through(shape: Shape, mut m: expr.Matcher, ix: catalog.Index,
     for k in ix.keys {
         match k.of {
             .Column(c) => {
-                keys.push(shape.sorted_column(c, k.order))
+                keys.push(Sorted { by: k.sorts_by(t.columns[c].of), ..shape.sorted_column(c, k.order) })
                 through.uses.push(c)
             }
             .Expr(w) => {
                 let x = t.key_work(w)?
                 for c in x.alone.columns() { through.uses.push(c) }
-                keys.push(Sorted { alone: x.alone.clone(), order: k.order, never_null: false })
+                keys.push(Sorted { alone: x.alone.clone(), order: k.order, by: k.sorts_by(x.alone.of), never_null: false })
             }
         }
     }
@@ -171,8 +176,12 @@ priv fn Shape.path_through(shape: Shape, mut m: expr.Matcher, ix: catalog.Index,
 /// `count` of the keys are the path's own.
 priv fn judge(mut m: expr.Matcher, move path: Path, keys: Vec<Sorted>, count: u64, is_unique: bool, part: Slice, has_key: bool, want: Wanted) -> Candidate fails { expr.Error } {
     let alone: Vec<expr.Alone> = []
-    for k in keys { alone.push(k.alone.clone()) }
-    let tests = m.tests(alone)?
+    let by: Vec<types.Collation> = []
+    for k in keys {
+        alone.push(k.alone.clone())
+        by.push(k.by.clone())
+    }
+    let tests = m.tests(alone, by)?
     let exact: Vec<bool> = Vec.filled(keys.len(), false)
     let never_null: Vec<bool> = []
     for k in keys { never_null.push(k.never_null) }
@@ -207,7 +216,8 @@ priv fn judge(mut m: expr.Matcher, move path: Path, keys: Vec<Sorted>, count: u6
         fits = ranges && given < count && ranges_by_row[given]
         for i in 0..given { fits = fits || by_row[i] }
     }
-    for i in 0..count { path.keys.push(Path.Key { of: keys[i].alone.of, order: keys[i].order }) }
+    for i in 0..count { path.keys.push(Path.Key { of: keys[i].alone.of, order: keys[i].order, by: .Bytes }) }
+    by.truncate(count)
     for x in tests { if x.key.to_u64() < count { path.tests.push(x.clone()) } }
     let gives_order = order is .Some(_)
     let merits: [u64; 7] = [
@@ -221,7 +231,7 @@ priv fn judge(mut m: expr.Matcher, move path: Path, keys: Vec<Sorted>, count: u6
         // With less to read.
         100 - std.num.min(count, 100)
     ]
-    Candidate { path, gives_order, fits, merits }
+    Candidate { path, by, gives_order, fits, merits }
 }
 
 /// Which way to read the keys to get what ORDER BY wants, if either will do. No two rows are alike in the first `enough`.
@@ -233,9 +243,12 @@ priv fn order_of(mut m: expr.Matcher, keys: Vec<Sorted>, alone: [expr.Alone], ex
         while next < keys.len() && exact[next] { next += 1 }
         if enough is .Some(n) && next >= n { break }
         let .Some(same) = m.keys_like(x, alone)? else { continue }
+        let own = m.collation(x)
         let says_nothing = false
-        for k in same { if exact[k] || k.to_u64() < next { says_nothing = true } }
+        // What's equal for a key can still differ if its collation isn't exact.
+        for k in same { if (exact[k] || k.to_u64() < next) && (keys[k].by.exact || own is .Some(c) && c.sorts_like(keys[k].by)) { says_nothing = true } }
         if says_nothing { continue }
+        if own is .Some(c) && next < keys.len() && !c.sorts_like(keys[next].by) { return .None }
         if !same.contains(next.to_u32()) { return .None }
         let k = keys[next].order
         let way: store.Order = if k.descending == wanted.descending { .Up } else { .Down }

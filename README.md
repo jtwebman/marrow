@@ -3,7 +3,11 @@
 An experimental database written in [Blood](https://github.com/anomalyco/blood). It aims to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
 
 > [!WARNING]
-> **For trying out, not for data you care about.** Marrow is brand new, Blood itself is pre-alpha, and the file format still changes, so a newer Marrow may not open an older file.
+> **For trying out, not for data you care about.** Marrow is brand new.
+>
+> **Anything may change until version 1.0, the file format too.** We don't promise that a newer Marrow opens a database made by an older one. If it can't, it says so and leaves the file alone. To move your data, run `marrow dump` with the old version and `marrow load` with the new one ([how](docs/library.md#moving-a-database-to-another-version)).
+>
+> **Marrow can only be as stable as Blood.** The language it's written in is pre-alpha and changes almost daily, and its own authors say that its safety checks have gaps and its cryptography hasn't been audited. Marrow won't reach 1.0 before Blood is stable and has a stable release.
 
 ## Install
 
@@ -51,6 +55,7 @@ Only programs on the same computer can connect, because there are no passwords y
 
 - **Tables** with primary keys, unique and check rules and defaults.
 - **`SELECT`** from one table with `WHERE`, `ORDER BY`, `LIMIT` and simple totals; `INSERT`, `UPDATE`, `DELETE` and `RETURNING`.
+- **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
 - **Transactions** with savepoints, read committed and repeatable read, many writers at once.
 - **`COPY`** in and out, `SET`, time limits, cancelling.
 - **Drivers:** psycopg and node-postgres are tested.
@@ -61,16 +66,7 @@ Only programs on the same computer can connect, because there are no passwords y
 
 [Open an issue](https://github.com/jtwebman/marrow/issues): a wrong answer, a crash, a file that won't open, or something your app needs. What people try to build decides what comes next. We don't take pull requests, but a good report is worth as much.
 
-### Build it yourself
-
-You need [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16 or newer. On Windows that also means the Visual Studio C++ build tools.
-
-```sh
-git clone https://github.com/jtwebman/marrow
-cd marrow
-blood pkg fetch
-blood build marrow_app.main -o marrow      # marrow.exe on Windows
-```
+To build it yourself, see [docs/building.md](docs/building.md).
 
 ## The plan in short
 

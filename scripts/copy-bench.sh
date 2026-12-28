@@ -10,7 +10,7 @@ exec scripts/linux.sh bash -c '
   mkdir -p build /tmp/db
   blood pkg fetch
   blood build marrow_app.main -o build/marrow
-  build/marrow serve /tmp/db/app.db --port 5433 2> /tmp/serve.log &
+  build/marrow serve /tmp/db/app.db --port 5433 --collation C 2> /tmp/serve.log &
   for _ in $(seq 100); do (echo > /dev/tcp/127.0.0.1/5433) 2>/dev/null && break; sleep 0.1; done
   awk -v n="$1" "BEGIN { pad = sprintf(\"%84s\", \"\"); for (i = 1; i <= n; i++) printf \"%d\t%d\t0\t%s\n\", i, i / 100000 + 1, pad }" > /tmp/rows
   ls -l /tmp/rows | awk "{ print \$5 / 1e6 \" MB\" }"

@@ -16,7 +16,7 @@ exec scripts/linux.sh bash -c '
     psql -qX -U postgres -c "drop schema public cascade; create schema public" >/dev/null 2>&1
     rm -f /tmp/db/*
     printf "%s" "$script" | psql -X -v ON_ERROR_STOP=1 -U postgres 2>&1 | sed "s/^psql:<stdin>:[0-9]*: //" > /tmp/stock || true
-    printf "%s" "$script" | build/marrow /tmp/db/app.db > /tmp/ours 2>&1 || true
+    printf "%s" "$script" | build/marrow --collation C /tmp/db/app.db > /tmp/ours 2>&1 || true
     if ! diff /tmp/stock /tmp/ours > /tmp/diff; then
       wrong=$((wrong + 1)); printf "%s\n" "---" "$script"; cat -A /tmp/diff
     fi

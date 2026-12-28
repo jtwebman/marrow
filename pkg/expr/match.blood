@@ -9,12 +9,16 @@ pub struct Alone {
     /// They can't all hold.
     priv is_never: bool
     pub of: types.Type
+    priv orders: TextOrders = TextOrders {}
 }
+
+/// The nodes of `f` with the collations that they speak of.
+priv fn nodes_of(f: Folder) -> Nodes { Nodes { collations: f.from.all.collations.clone(), ..f.out.clone() } }
 
 pub fn Tree.alone(t: Tree, x: Bound) -> Alone fails { Error } {
     let f = Folder.new(t)
     let root = f.fold(x.node)?
-    Alone { of: f.node(root).of ?? .Text, nodes: f.out, roots: [root], is_never: false }
+    Alone { of: f.node(root).of ?? .Text, nodes: nodes_of(f), roots: [root], is_never: false, orders: t.orders.clone() }
 }
 
 pub fn Tree.conditions_alone(t: Tree, x: Bound) -> Alone fails { Error } {
@@ -22,12 +26,12 @@ pub fn Tree.conditions_alone(t: Tree, x: Bound) -> Alone fails { Error } {
     let all = f.conditions(x.node)?
     let roots: Vec<u32> = []
     if all is .Some(list) { for c in list { roots.push(c.id) } }
-    Alone { of: .Bool, is_never: all.is_none(), nodes: f.out, roots }
+    Alone { of: .Bool, is_never: all.is_none(), nodes: nodes_of(f), roots, orders: t.orders.clone() }
 }
 
 /// A column of the table by itself.
 pub fn column_alone(c: Column, column: u32) -> Alone {
-    let nodes = Nodes {}
+    let nodes = new_nodes(c.collation ?? types.default_collation(""))
     let root = put(mut nodes, Node { kind: .Column { place: Place { table: 0, column }, nulled: false }, of: .Some(c.of), typmod: c.typmod, start: 0 })
     Alone { nodes, roots: [root], is_never: false, of: c.of }
 }
@@ -133,15 +137,18 @@ pub fn Matcher.keys_like(mut m: Matcher, x: Bound, keys: [Alone]) -> Option<Vec<
     .Some(out)
 }
 
-/// The query's conditions on single keys.
-pub fn Matcher.tests(mut m: Matcher, keys: [Alone]) -> Vec<Test> fails { Error } {
+/// How an expression of the query sorts, if it's text.
+pub fn Matcher.collation(m: Matcher, x: Bound) -> Option<types.Collation> { m.f.from.collation(x) }
+
+/// The query's conditions on single keys, as far as an index that sorts them by the collations `by` can use them.
+pub fn Matcher.tests(mut m: Matcher, keys: [Alone], by: [types.Collation]) -> Vec<Test> fails { Error } {
     let out: Vec<Test> = []
     let all = m.all.clone()
     for id in all {
         for i in 0..keys.len() {
             let key = i.to_u32()
             match m.f.bare(id) {
-                .Compare { op, left, right } if !(op is .Ne) => {
+                .Compare { op, left, right } if !(op is .Ne) && m.f.compares_like(id, left, op, by[i]) => {
                     if m.test(key, left, op, right, keys[i])? is .Some(t) { out.push(t) }
                     if m.test(key, right, mirrored(op), left, keys[i])? is .Some(t) { out.push(t) }
                 }
@@ -214,6 +221,8 @@ priv fn Matcher.same(m: Matcher, id: u32, a: Alone, other: u32) -> bool {
             _ => {}
         }
         if outline(n.kind) != outline(k.kind) { return false }
+        // An order's number, too.
+        if (n.order == 0) != (k.order == 0) || n.order != 0 && !m.f.from.all.collations[n.collation].sorts_like(a.nodes.collations[k.collation]) { return false }
         let under = arguments(m.f.out, n.kind)
         let others = arguments(a.nodes, k.kind)
         if under.len() != others.len() { return false }
@@ -298,6 +307,11 @@ priv fn Matcher.needs(m: Matcher, q: u32, a: Alone, x: u32) -> bool {
 /// `subject op one of values`
 priv struct Limit { subject: u32, op: Comparison, values: Vec<types.Value> }
 
+/// Whether an index that sorts by `by` can use a comparison.
+priv fn Folder.compares_like(f: Folder, id: u32, subject: u32, op: Comparison, by: types.Collation) -> bool {
+    !is_collated(f.node(subject).of) || suits(f.from.all.collations[f.node(id).collation], op, by)
+}
+
 priv fn limit_of(t: Nodes, id: u32) -> Option<Limit> {
     match t.nodes[id].kind {
         .Compare { op, left, right } => {
@@ -319,20 +333,27 @@ priv fn Matcher.limits(m: Matcher, q: u32, a: Alone, p: u32) -> bool {
     let .Some(have) = limit_of(m.f.out, q) else { return false }
     let .Some(want) = limit_of(a.nodes, p) else { return false }
     if !m.same(have.subject, a, want.subject) { return false }
+    let (n, k) = (m.f.node(q), a.nodes.nodes[p])
+    let own = m.f.from.all.collations[n.collation]
+    let other = a.nodes.collations[k.collation]
+    // One certain text can be tried in any order. For the rest, both must sort alike.
+    let is_certain = have.op is .Eq && own.exact
+    if !is_certain && !own.sorts_like(other) { return false }
+    let by = if is_certain { a.orders.at(k.order) } else { m.f.order_of(n) }
     for x in have.values {
         // A null in the list lets nothing more through.
         if x.is_null() { continue }
         let any = false
-        for y in want.values { any = any || fits_in(have.op, x, want.op, y) }
+        for y in want.values { any = any || fits_in(have.op, x, want.op, y, by) }
         if !any { return false }
     }
     true
 }
 
 /// Whether everything that's `op` of `x` is `other` of `y`.
-priv fn fits_in(op: Comparison, x: types.Value, other: Comparison, y: types.Value) -> bool {
+priv fn fits_in(op: Comparison, x: types.Value, other: Comparison, y: types.Value, by: types.TextOrder) -> bool {
     if y.is_null() || !(x.type_of() == y.type_of() || is_whole(x) && is_whole(y)) { return false }
-    let .Ok(.Some(o)) = try x.compare(y) else { return false }
+    let .Ok(.Some(o)) = try x.compare(y, by) else { return false }
     match (op, other) {
         (.Eq, _) => holds(other, o)
         (.Ne, .Ne) => o is .Equal

@@ -79,6 +79,6 @@ Readers check every place before they use it, and a value inside another is alwa
 - Text may be nested 16,000 deep. Stock stops at about 14,490 with its default stack, and at 8,148 for `@>`. Stored values can be nested 100,000 deep.
 - A string, array or object takes at most 268,435,455 bytes, as in Postgres. We count the table too, and ours has other sizes, so the exact spot differs.
 - The errors for too much nesting and too long a text have other details, as those talk about Postgres's stack and buffers.
-- Strings compare by bytes, as in stock with the `C` collation.
+- Strings compare by bytes, as in stock with the `C` collation, whatever the database's own collation is.
 - `json` keeps stock's oddities: with equal keys the last one counts, but a path can still go through an earlier one, and a place counted from an array's end is worked out once, from the first array at that level that is long enough. `'{"x":[1,2,3],"a":[4,5]}'::json #> '{a,-1}'` is null there and here. `jsonb` has none of that.
 - `jsonpath` isn't there yet.

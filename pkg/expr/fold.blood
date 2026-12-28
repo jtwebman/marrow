@@ -17,10 +17,12 @@ struct Folder {
 }
 
 fn Folder.new(t: Tree) -> Folder {
-    Folder { from: t, env: types.Env.new(0, types.Zone.utc()), out: Nodes {}, varies: [], never_null: [], flipped: Map.new(), slots: Vec.filled(t.slots.to_u64(), .None), slot_costs: Vec.filled(t.slots.to_u64(), .None) }
+    Folder { from: t, env: types.Env.new(0, types.Zone.utc()), out: new_nodes(t.all.collations[0]), varies: [], never_null: [], flipped: Map.new(), slots: Vec.filled(t.slots.to_u64(), .None), slot_costs: Vec.filled(t.slots.to_u64(), .None) }
 }
 
 fn Folder.node(f: Folder, id: u32) -> Node { f.out.nodes[id] }
+
+fn Folder.order_of(f: Folder, n: Node) -> view types.TextOrder { f.from.orders.at(n.order) }
 
 priv fn Folder.put(mut f: Folder, n: Node) -> u32 {
     let varies = match n.kind {
@@ -50,6 +52,7 @@ priv fn arguments(t: Nodes, k: Kind) -> Vec<u32> {
     match k {
         .Const { .. } | .Param { .. } | .Column { .. } | .Aggregate { .. } | .Now | .Slot { .. } => []
         .Let { body, .. } => [body]
+        .Collate { arg, .. } => [arg]
         .Cast { arg, .. } | .Same { arg } | .Negate { arg } | .Not { arg } | .IsNull { arg, .. } | .IsTruth { arg, .. } => [arg]
         .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } | .Distinct { left, right, .. } | .NullIf { left, right } => [left, right]
         .Like { text, pattern, .. } => [text, pattern]
@@ -118,7 +121,9 @@ priv fn Folder.find_never_null(f: Folder, n: Node) -> bool {
 
 fn Folder.fold(mut f: Folder, id: u32) -> u32 fails { Error } {
     let n = f.from.all.nodes[id]
+    if n.order == NO_ORDER { fail no_order(n.kind) }
     match n.kind {
+        .Collate { arg, .. } => f.fold(arg)?
         .Const { .. } | .Param { .. } | .Column { .. } | .Now | .Slot { .. } => f.leaf(n)
         .Aggregate { index } => f.aggregate(n, index)?
         .Let { slot, value, body } => {
@@ -174,7 +179,7 @@ priv fn Folder.one(mut f: Folder, n: Node, raw: u32) -> u32 fails { Error } {
     }
     if f.is_const(arg) {
         let session = n.kind is .Cast { .. } && is_session_cast(f.node(arg).of ?? .Text, n.of ?? .Text)
-        if !session || f.is_null(arg) { return f.put_const(apply(n, f.const_value(arg), .Null, f.env)?, n) }
+        if !session || f.is_null(arg) { return f.put_const(apply(n, f.const_value(arg), .Null, f.env, .Bytes)?, n) }
     }
     if n.kind is .Cast { .. } && f.node(arg).of is .Some(from) && changes_nothing(from, n.of ?? .Text, n.typmod) {
         return f.stand_in(arg, n)
@@ -202,7 +207,7 @@ priv fn Folder.two(mut f: Folder, n: Node, raw_left: u32, raw_right: u32) -> u32
     if n.kind is .NullIf { .. } && nulls { return left }
     let session = !nulls && is_zoned_pair(f.node(left).of, f.node(right).of)
     if f.is_const(left) && f.is_const(right) && !session {
-        return f.put_const(apply(n, f.const_value(left), f.const_value(right), f.env)?, n)
+        return f.put_const(apply(n, f.const_value(left), f.const_value(right), f.env, f.order_of(n))?, n)
     }
     if n.kind is .Distinct { negated, .. } {
         if f.is_null(right) { return f.null_test(left, !negated, n.start) }
@@ -242,7 +247,7 @@ priv fn Folder.call(mut f: Folder, n: Node, raw: Ids) -> u32 fails { Error } {
     if known && fixed {
         let values: Vec<types.Value> = []
         for id in ids { values.push(f.const_value(id)) }
-        let v = try { calls.call(function, n.of ?? .Text, values, f.env)? } catch { e => fail call_error(e) }
+        let v = try { calls.call(function, n.of ?? .Text, values, f.env, f.order_of(n))? } catch { e => fail call_error(e) }
         return f.put_const(move v, n)
     }
     let args = put_ids(mut f.out, ids)
@@ -260,7 +265,7 @@ priv fn Folder.each(mut f: Folder, n: Node, slot: u32, raw_array: u32, raw_body:
             let element = f.node(right)
             let items: Vec<u32> = []
             for i in 0..a.len() { items.push(f.put_const(a.get(i), element)) }
-            return f.finish_in(n, left, move items, every)?
+            return f.finish_in(Node { order: f.node(body).order, collation: f.node(body).collation, ..n }, left, move items, every)?
         }
     }
     f.put(Node { kind: .Each { slot, array, body, every }, ..n })
@@ -354,7 +359,7 @@ priv fn Folder.best(mut f: Folder, n: Node, raw: Ids) -> u32 fails { Error } {
     if !fixed { return f.put(Node { kind: .Best { args: put_ids(mut f.out, kept), greatest }, typmod: f.shared_typmod(kept), ..n }) }
     check_order(n.of)?
     let best: types.Value = .Null
-    for id in kept { keep_better(mut best, f.const_value(id), greatest)? }
+    for id in kept { keep_better(mut best, f.const_value(id), greatest, f.order_of(n))? }
     f.put_const(move best, n)
 }
 
@@ -364,9 +369,9 @@ priv fn check_order(of: Option<types.Type>) fails { Error } {
 }
 
 /// Of two equal values the first one stays, which shows for 1.0 and 1.00.
-priv fn keep_better(mut best: types.Value, move x: types.Value, greatest: bool) fails { Error } {
+priv fn keep_better(mut best: types.Value, move x: types.Value, greatest: bool, by: types.TextOrder) fails { Error } {
     if x.is_null() { return }
-    let better = match try { x.compare(best)? } catch { e => fail value_error(e) } {
+    let better = match try { x.compare(best, by)? } catch { e => fail value_error(e) } {
         .None => true
         .Some(o) => if greatest { o is .Greater } else { o is .Less }
     }
@@ -414,7 +419,7 @@ priv fn Folder.finish_in(mut f: Folder, n: Node, arg: u32, move kept: Vec<u32>, 
     let v = f.const_value(arg)
     let answer: Option<bool> = .Some(false)
     for id in kept {
-        match compare(v, f.const_value(id), f.env)? {
+        match compare(v, f.const_value(id), f.env, f.order_of(n))? {
             .Some(.Equal) => {
                 answer = .Some(true)
                 break
@@ -628,7 +633,7 @@ priv fn Folder.is_same(f: Folder, a: u32, b: u32) -> bool {
         let (x, y) = next
         if x == y { continue }
         let (n, m) = (f.node(x), f.node(y))
-        if n.of != m.of || n.typmod != m.typmod || outline(n.kind) != outline(m.kind) { return false }
+        if n.of != m.of || n.typmod != m.typmod || n.order != m.order || n.collation != m.collation || outline(n.kind) != outline(m.kind) { return false }
         if n.kind is .Const { .. } && !is_same_value(f.const_value(x), f.const_value(y), f.env) { return false }
         let under = arguments(f.out, n.kind)
         let others = arguments(f.out, m.kind)
@@ -674,6 +679,7 @@ priv fn outline(k: Kind) -> (u32, u32, u32) {
         .In { negated, .. } => (25, flag(negated), 0)
         .Call { function, .. } => (26, function, 0)
         .Each { slot, every, .. } => (27, slot, flag(every))
+        .Collate { collation, .. } => (28, collation, 0)
     }
 }
 
