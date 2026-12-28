@@ -623,6 +623,8 @@ def allowed(statement, a, b):
     """Why a difference is all right, if it is (docs/queries.md)."""
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
+    if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
+        return "a mistake without its place"
     if b.startswith("err\t54000\tindex row size"):
         return "a key that's too long"
     if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith(("ok", "err\t2202E")):
