@@ -95,7 +95,8 @@ A query on one table goes straight from the table to its answer. Everything else
 - **`GROUP BY`** is a step (`pkg/run/group.blood`). It sorts its rows by the values they're grouped by, through the temporary file if there are many, and sums up one group at a time. So memory doesn't depend on how many groups there are.
 - **Aggregates that keep their rows** (`array_agg`, `string_agg`, `json_agg` and the like, `pkg/calls/collect.blood`) count their memory before they take it. An answer that's too big is `53200`. Rows come in the order they were read in.
 - **`ORDER BY` and `DISTINCT` in an aggregate:** each such aggregate has a sorter and a share of the memory of its own, so none can starve another, and starts over with every group. A small group never touches the temporary file, and a big one needs little memory. Without `GROUP BY`, such a query is one group that's always there.
-- **What a group may show** is decided while checking (`pkg/expr/grouping.blood`): the same expressions as in `GROUP BY`, aggregates, and any column of a table whose whole primary key is among them.
+- **`ROLLUP`, `CUBE` and `GROUPING SETS`** turn into a list of sets, 4096 at most. Each row goes into the sort once for each set, by the set's number and only that set's values, and has nulls for the rest. So it's one pass over the table however many sets there are, but the sort has that many times the rows. `GROUPING(..)` is a small number beside a group's values, known while planning. A set without values gives a row even if the query reads none.
+- **What a group may show** is decided while checking (`pkg/expr/grouping.blood`): the same expressions as in `GROUP BY`, aggregates, and any column of a table whose whole primary key is among them, in every set if there are several.
 - **`DISTINCT` is sorting too** (`pkg/run/distinct.blood`). The outputs that `ORDER BY` doesn't name are added to the sort, repeats then come one after the other, and the sorter drops them wherever it meets them: when it keeps only the first rows for a `LIMIT`, writes to the temporary file, merges, or hands out. `DISTINCT ON` is the same with only the start of the key deciding what a repeat is. An index or the table itself gives the order instead only if no two rows can be alike, because their primary key is among the outputs. `GROUP BY` always sorts.
 - If the rows come in the order of a key that tells them all apart, nothing is sorted.
 
@@ -208,7 +209,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `ROLLUP`, `CUBE` and `GROUPING SETS`, `bool_and` and the statistical aggregates, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
+- Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), functions in `FROM` and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.
@@ -221,6 +222,7 @@ These get `0A000`:
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
+- **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.
 - **With and without indexes** (`apps/sql_diff/index_tests.blood`): the same random statements in two databases, one with indexes that come and go. Every query must give the same rows, in the same order if it asks for one.

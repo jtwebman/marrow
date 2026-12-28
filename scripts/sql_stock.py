@@ -310,6 +310,10 @@ def expr(n):
         out = group("case", expr(n["arg"]) if n["arg"] else "", *whens, otherwise)
     elif kind == "COALESCEEXPR":
         out = group("coalesce", *exprs(n["args"]))
+    elif kind == "GROUPINGFUNC":
+        out = group("grouping", *exprs(n["args"]))
+    elif kind == "GROUPINGSET":
+        out = group({0: "set", 2: "rollup", 3: "cube", 4: "sets"}[int(n["kind"])], *exprs(n["content"]))
     elif kind == "MINMAXEXPR":
         out = group(["greatest", "least"][int(n["op"])], *exprs(n["args"]))
     elif kind == "TYPECAST":

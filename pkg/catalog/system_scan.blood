@@ -1,0 +1,224 @@
+/// Reads the system tables: each row is made from the catalog's own rows, for one object after the other.
+namespace catalog
+
+/// What gives rows.
+priv enum Thing {
+    /// A row that every database has, by where it starts and ends in the table's text.
+    Fixed { from: u64, to: u64 }
+    /// One of Postgres's own tables.
+    Stock { place: u64 }
+    Schema { id: u32, name: str }
+    /// `is_ready` once defaults that are only null are gone, which stock has no rows for.
+    Table { table: Table, how: expr.Spelling, is_ready: bool }
+    Sequence { sequence: Sequence }
+    Collation { id: u32, collation: types.Collation }
+    /// The database itself, and the one role.
+    Itself
+}
+
+priv enum Stage {
+    /// Where the next line starts.
+    Fixed { from: u64 }
+    Stock { next: u64 }
+    Schemas { next: u64 }
+    Tables { after: u32 }
+    Sequences { after: u32 }
+    Collations { next: u64 }
+    Itself
+    /// The only object that's asked for.
+    One { id: u32 }
+    Over
+}
+
+/// Where the search for the next object is, after a stop.
+priv struct Seeking { kind: u8, after: u32, range: store.Range, rows: store.Rows }
+
+pub struct SystemScan {
+    priv table: str
+    priv who: Session
+    priv stages: Vec<Stage>
+    priv reader: Reader
+    /// The table's place in `STOCK_TABLES`.
+    priv place: u64
+    priv facts: SystemFacts
+    priv seeking: Option<Seeking>
+    /// What gives rows now, and how many it gave.
+    priv thing: Option<Thing>
+    priv count: u64
+    priv given: u64
+    /// The number of the object that's being read.
+    priv reading: Option<u32>
+    /// What showing an expression may take.
+    priv room: u64
+}
+
+pub enum Scanned {
+    Row { values: Vec<types.Value> }
+    /// It needs what `weight` says now. Call it again once that's there.
+    Heavier
+    Over
+}
+
+/// `only` is the number of the one object that rows are wanted of.
+pub fn SystemScan.new(id: u32, who: Session, only: Option<u32>) -> SystemScan {
+    let all: [StockTable] = STOCK_TABLES
+    let place: u64 = 0
+    while place + 1 < all.len() && all[place].id != id { place += 1 }
+    let table: str = all[place].name.clone()
+    let stages: Vec<Stage> = if only is .Some(one) { [.One { id: one }] } else {
+        match table {
+            "pg_class" | "pg_attribute" => [.Sequences { after: 0 }, .Tables { after: 0 }, .Stock { next: 0 }]
+            "pg_index" | "pg_constraint" | "pg_attrdef" => [.Tables { after: 0 }]
+            "pg_depend" => [.Sequences { after: 0 }, .Tables { after: 0 }]
+            "pg_sequence" => [.Sequences { after: 0 }]
+            "pg_namespace" => [.Schemas { next: 0 }]
+            "pg_collation" => [.Collations { next: 0 }]
+            "pg_database" | "pg_authid" => [.Itself]
+            _ => [.Fixed { from: 0 }]
+        }
+    }
+    SystemScan { facts: SystemFacts.of(table), table, who: who.clone(), stages, reader: Reader.new(), place, seeking: .None, thing: .None, count: 0, given: 0, reading: .None, room: LITTLE_ROOM }
+}
+
+priv const LITTLE_ROOM: u64 = 32 << 10
+priv const MOST_ROOM: u64 = 1 << 30
+
+/// What a new one takes at most.
+pub const SCAN_ROOM: u64 = 64 << 10
+
+/// About how many bytes it takes beside the row.
+pub fn SystemScan.weight(x: SystemScan) -> u64 { SCAN_ROOM + x.reader.weight() + match x.thing { .Some(.Table { table, .. }) => table.weight() + x.room, _ => 0 } }
+
+/// The next row. If it stops, call it again: it goes on from there.
+pub fn SystemScan.next(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View) -> Scanned fails { store.Stop, expr.Error } {
+    loop {
+        if x.thing is .None {
+            if x.stages.is_empty() { return .Over }
+            x.turn(s, mut w, v)?
+            x.count = 0
+            x.given = 0
+            x.room = LITTLE_ROOM
+            if x.thing is .Some(.Table { .. }) { return .Heavier }
+            if x.thing is .Some(thing) { x.count = x.facts.count(x.place, thing) }
+            continue
+        }
+        match try x.prepared() {
+            .Ok(.Some(values)) => return .Row { values }
+            .Ok(.None) => x.thing = .None
+            .Err(e) => {
+                if e.code != "53200" || x.room >= MOST_ROOM { fail e.clone() }
+                x.room *= 2
+                return .Heavier
+            }
+        }
+    }
+}
+
+/// The next row of what gives them now.
+priv fn SystemScan.prepared(mut x: SystemScan) -> Option<Vec<types.Value>> fails { expr.Error } {
+    if x.thing is .Some(.Table { table, how, is_ready }) && (!is_ready || how.most != x.room) {
+        let (t, h) = (table.clone(), expr.Spelling { most: x.room, ..how.clone() })
+        if !is_ready { t.drop_null_defaults(h)? }
+        let ready: Thing = .Table { table: t, how: h, is_ready: true }
+        x.count = x.facts.count(x.place, ready)
+        x.thing = .Some(ready)
+    }
+    if x.given == x.count { return .None }
+    let .Some(thing) = x.thing else { return .None }
+    let values = x.facts.row(x.place, thing, x.given, x.who)?
+    x.given += 1
+    .Some(values)
+}
+
+priv fn Table.drop_null_defaults(mut t: Table, how: expr.Spelling) fails { expr.Error } {
+    for i in 0..t.columns.len() { if t.columns[i].default_id != 0 && t.default_text(i, how)?.is_none() { t.columns[i].default_id = 0 } }
+}
+
+/// Turns to the next object, if this stage has one.
+priv fn SystemScan.turn(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View) fails { store.Stop, expr.Error } {
+    let last = x.stages.len() - 1
+    let (thing, stage): (Option<Thing>, Stage) = match x.stages[last] {
+        .Fixed { from } => {
+            let all: [StockTable] = STOCK_TABLES
+            let text: [u8] = all[x.place].rows
+            let at = from
+            while at < text.len() && text[at] <= ' ' { at += 1 }
+            let to = at
+            while to < text.len() && text[to] != '\n' { to += 1 }
+            if at < to { (.Some(.Fixed { from: at, to }), .Fixed { from: to }) } else { (.None, .Over) }
+        }
+        .Stock { next } => if next < STOCK_TABLES.len() { (.Some(.Stock { place: next }), .Stock { next: next + 1 }) } else { (.None, .Over) }
+        .Schemas { next } => {
+            let all = x.reader.schemas(s, mut w, v)?
+            // Two of Postgres's own come first.
+            if next == 0 { (.Some(.Schema { id: PG_CATALOG, name: "pg_catalog" }), .Schemas { next: 1 }) }
+            else if next == 1 { (.Some(.Schema { id: INFORMATION_SCHEMA, name: "information_schema" }), .Schemas { next: 2 }) }
+            else if next - 2 < all.len() { (.Some(.Schema { id: all[next - 2].0, name: all[next - 2].1.clone() }), .Schemas { next: next + 1 }) }
+            else { (.None, .Over) }
+        }
+        .Tables { after } => if x.reading_next(s, mut w, v, 3, after)? is .Some(id) { (x.table_thing(s, mut w, v, id)?, .Tables { after: id }) } else { (.None, .Over) }
+        .Sequences { after } => if x.reading_next(s, mut w, v, 5, after)? is .Some(id) { (x.sequence_thing(s, mut w, v, id)?, .Sequences { after: id }) } else { (.None, .Over) }
+        .Collations { next } => if collation_at(next) is .Some((id, collation)) { (.Some(.Collation { id, collation }), .Collations { next: next + 1 }) } else { (.None, .Over) }
+        .Itself => (.Some(.Itself), .Over)
+        .One { id } => (x.find(s, mut w, v, id)?, .Over)
+        .Over => (.None, .Over)
+    }
+    x.thing = thing
+    x.reading = .None
+    // What the reader remembers was only for this one.
+    x.reader.view = .None
+    if stage is .Over { x.stages.truncate(last) } else { x.stages[last] = stage }
+}
+
+/// Everything that the reader finds here stays with it until the object is complete, so it never starts over.
+priv fn SystemScan.table_thing(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Thing> fails { store.Stop, expr.Error } {
+    // The schema's name plays no part in any row.
+    let .Some(table) = x.reader.kept_table(s, mut w, v, id, "")? else { return .None }
+    let how = expr.Spelling { env: x.who.env.clone(), path: x.who.schemas() }
+    for c in table.columns {
+        let .Some(d) = c.default else { continue }
+        for q in d.view().sequences { how.sequences.push((q, x.reader.name_at(s, mut w, v, x.who, .Regclass, q)?)) }
+    }
+    .Some(.Table { table, how, is_ready: false })
+}
+
+priv fn SystemScan.sequence_thing(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Thing> fails { store.Stop, expr.Error } {
+    if x.reader.sequence(s, mut w, v, id)? is .Some(sequence) { .Some(.Sequence { sequence }) } else { .None }
+}
+
+/// The object that has the rows about this number: for an index or a constraint, its table.
+priv fn SystemScan.find(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Thing> fails { store.Stop, expr.Error } {
+    let all: [StockTable] = STOCK_TABLES
+    for i in 0..all.len() { if all[i].id == id { return .Some(.Stock { place: i }) } }
+    if x.reader.item(s, mut w, v, sequence_key(id))?.is_some() { return x.sequence_thing(s, mut w, v, id)? }
+    let table = if x.reader.item(s, mut w, v, home_key(id))? is .Some(home) { home.number(0)? } else { id }
+    x.table_thing(s, mut w, v, table)?
+}
+
+/// The object to read after `after`. It stays the same until it's complete.
+priv fn SystemScan.reading_next(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, kind: u8, after: u32) -> Option<u32> fails { store.Stop, expr.Error } {
+    if x.reading is .None { x.reading = x.next_object(s, mut w, v, kind, after)? }
+    x.reading
+}
+
+/// The number of the next table or sequence after this one, by the first byte of their keys.
+priv fn SystemScan.next_object(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, kind: u8, after: u32) -> Option<u32> fails { store.Stop, expr.Error } {
+    let same = x.seeking is .Some(old) && old.kind == kind && old.after == after
+    let taken = std.mem.take(mut x.seeking)
+    let g = if same && taken is .Some(old) { old } else {
+        Seeking { kind, after, range: store.Range.new(end_of(numbered(kind, after)), .Some([kind + 1]), .Up), rows: store.Rows.new() }
+    }
+    let got: Result<bool, store.Stop> = try s.scan_seen(mut w, v, TREE, mut g.range, mut g.rows, 1)
+    match got {
+        .Ok(more) => {
+            if !more || g.rows.len() == 0 { return .None }
+            let key = g.rows.key(0)
+            if key.len < 5 { fail damaged("a row with a short key") }
+            .Some(std.bytes.load_u32_be(key, 1))
+        }
+        .Err(stop) => {
+            x.seeking = .Some(g)
+            fail stop
+        }
+    }
+}

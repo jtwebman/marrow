@@ -1,0 +1,463 @@
+/// The rows of the system tables, from what the catalog knows of an object. Their columns are in the order of
+/// `STOCK_TABLES`.
+namespace catalog
+
+priv const TABLE_KIND: u8 = 'r'
+priv const HEAP: u32 = 2
+priv const BTREE: u32 = 403
+/// The tables' own numbers, for `pg_depend`.
+priv const PG_CLASS: u32 = 1259
+priv const PG_CONSTRAINT: u32 = 2606
+priv const PG_ATTRDEF: u32 = 2604
+priv const PG_NAMESPACE: u32 = 2615
+/// The one database.
+priv const DATABASE: u32 = 5
+priv const DEFAULT_COLLATION: u32 = 100
+
+/// What `pg_type` says of a type's values.
+priv struct Look { len: i16, by_value: bool, align: u8, storage: u8, collation: u32 }
+
+/// An operator class for B-tree indexes.
+priv struct Class { id: u32, name: str, of: u32, is_default: bool }
+
+/// What the rows of a table need of the rows that every database has.
+struct SystemFacts {
+    looks: std.BTreeMap<u32, Look>
+    classes: Vec<Class>
+    functions: std.BTreeMap<str, u32>
+}
+
+priv fn number_of(text: str) -> u32 { (std.num.parse_u64(text) ?? 0).to_u32() }
+
+priv fn first_byte(text: str) -> u8 { if text.is_empty() { 0 } else { text.byte(0) } }
+
+fn SystemFacts.of(table: str) -> SystemFacts {
+    let f = SystemFacts { looks: std.BTreeMap.new<u32, Look>(), classes: [], functions: std.BTreeMap.new<str, u32>() }
+    if table is "pg_attribute" | "pg_index" {
+        for line in "${STOCK_TYPE}".lines() {
+            let v = line.trim().split("|")
+            if v.len() < 29 { continue }
+            f.looks.insert(number_of(v[0]), Look { len: (std.num.parse_i64(v[4]) ?? 0).to_i16(), by_value: v[5] == "true", align: first_byte(v[22]), storage: first_byte(v[23]), collation: number_of(v[28]) })
+        }
+    }
+    if table == "pg_index" {
+        for line in "${STOCK_OPCLASS}".lines() {
+            let v = line.trim().split("|")
+            if v.len() > 7 { f.classes.push(Class { id: number_of(v[0]), name: v[2].clone(), of: number_of(v[6]), is_default: v[7] == "true" }) }
+        }
+    }
+    if table is "pg_type" | "pg_am" {
+        for line in "${STOCK_PROC}".lines() {
+            let v = line.trim().split("|")
+            if v.len() > 1 { f.functions.insert(v[1].clone(), number_of(v[0])) }
+        }
+    }
+    f
+}
+
+// ---- how many ----
+
+/// How many rows of a system table an object has.
+fn SystemFacts.count(f: SystemFacts, place: u64, x: Thing) -> u64 {
+    let table = STOCK_TABLES[place].name
+    match x {
+        .Stock { place: at } => if table == "pg_attribute" { stock_columns(at).len() } else if table == "pg_class" { 1 } else { 0 }
+        .Table { table: t, .. } => match table {
+            "pg_class" => 1 + t.index_list().len()
+            "pg_attribute" => {
+                let sum = t.columns.len()
+                for ix in t.index_list() { sum += t.index_width(ix) }
+                sum
+            }
+            "pg_index" => t.index_list().len()
+            "pg_constraint" => t.rules.len()
+            "pg_attrdef" => {
+                let sum: u64 = 0
+                for c in t.columns { if c.default_id != 0 { sum += 1 } }
+                sum
+            }
+            "pg_depend" => t.needs().len()
+            _ => 0
+        }
+        .Sequence { sequence } => match table {
+            "pg_attribute" => 3
+            "pg_depend" => if sequence.owner.is_some() { 2 } else { 1 }
+            "pg_class" | "pg_sequence" => 1
+            _ => 0
+        }
+        _ => 1
+    }
+}
+
+priv fn stock_columns(place: u64) -> Vec<str> { STOCK_TABLES[place].columns.split(", ") }
+
+/// The indexes of a table, also those of its keys.
+@derive(Copy)
+priv enum Listed_index { OfRule(u64), Own(u64) }
+
+priv fn Table.index_list(t: Table) -> Vec<Listed_index> {
+    let out: Vec<Listed_index> = []
+    for i in 0..t.rules.len() { if t.rules[i].index != 0 { out.push(.OfRule(i)) } }
+    for i in 0..t.indexes.len() { out.push(.Own(i)) }
+    out
+}
+
+priv fn Table.index_width(t: Table, x: Listed_index) -> u64 {
+    match x {
+        .OfRule(i) => t.rules[i].columns.len()
+        .Own(i) => t.indexes[i].keys.len() + t.indexes[i].include.len()
+    }
+}
+
+priv fn Table.index_number(t: Table, x: Listed_index) -> u32 { match x { .OfRule(i) => t.rules[i].index, .Own(i) => t.indexes[i].id } }
+
+// ---- rows ----
+
+fn SystemFacts.row(f: SystemFacts, place: u64, x: Thing, i: u64, who: Session) -> Vec<types.Value> fails { expr.Error } {
+    let every: [StockTable] = STOCK_TABLES
+    let table = every[place].name
+    match x {
+        .Fixed { from, to } => f.fixed_row(every[place], from, to, who.env.collation)?
+        .Stock { place: at } => {
+            let all = every
+            if table == "pg_class" { return Relation { id: all[at].id, name: all[at].name.clone(), schema: PG_CATALOG, kind: TABLE_KIND, columns: stock_columns(at).len(), estimate: -1.0, identity: 'n' }.row() }
+            let words = stock_columns(at)[i].split(" ")
+            let not_null = words[1].ends_with("!")
+            let of = type_called(if not_null { words[1][..words[1].len() - 1].clone() } else { words[1].clone() }) ?? .Text
+            f.attribute(Attribute { of: all[at].id, name: words[0].clone(), type_id: of, at: i, not_null, collation: 950 })
+        }
+        .Schema { id, name } => [.Oid(id), .Name(name.clone()), .Oid(OWNER), .Null]
+        .Table { table: t, how, .. } => f.table_row(table, t, i, how)?
+        .Sequence { sequence } => f.sequence_row(table, sequence, i)
+        .Collation { id, collation } => collation_row(id, collation)
+        .Itself => if table == "pg_authid" {
+            [.Oid(OWNER), .Name(who.user.clone()), .Bool(true), .Bool(true), .Bool(true), .Bool(true), .Bool(true), .Bool(true), .Bool(true), .Int4(-1), .Null, .Null]
+        } else { database_row(who.database, who.env.collation) }
+    }
+}
+
+/// A row that's the same in every database.
+priv fn SystemFacts.fixed_row(f: SystemFacts, x: StockTable, from: u64, to: u64, usual: types.Collation) -> Vec<types.Value> fails { expr.Error } {
+    let t = system_table_at(x.id, usual)?
+    let table = x.name
+    let env = types.Env.new(0, types.Zone.utc())
+    let parts = x.rows[from..to].split("|")
+    if parts.len() != t.columns.len() { fail damaged("a row of $table has ${parts.len()} values") }
+    let out: Vec<types.Value> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let text = parts[i].clone()
+        let of = t.columns[i].of
+        out.push(if text == "~" { .Null } else if of is .Regproc { types.Value.named(.Regproc, f.functions.get_cloned(text) ?? 0, text) } else {
+            (try types.Value.parse(of, text, types.NO_TYPMOD, env)).ok() ?? fail damaged("a row of $table can't be read")
+        })
+    }
+    out
+}
+
+priv struct Relation {
+    id: u32
+    name: str
+    schema: u32
+    kind: u8
+    columns: u64
+    checks: u64 = 0
+    has_index: bool = false
+    /// How many rows it has, or -1 if nobody counted.
+    estimate: f32 = 0.0
+    identity: u8 = 'd'
+    options: str = ""
+}
+
+priv fn Relation.row(r: Relation) -> Vec<types.Value> {
+    [
+        .Oid(r.id), .Name(r.name.clone()), .Oid(r.schema), .Oid(0), .Oid(0), .Oid(OWNER), .Oid(match r.kind { 'r' => HEAP, 'i' => BTREE, _ => 0 }), .Oid(r.id), .Oid(0)
+        .Int4(0), .Float4(r.estimate), .Int4(0), .Int4(0), .Oid(0), .Bool(r.has_index), .Bool(false), .Char('p'), .Char(r.kind), .Int2(r.columns.to_i16()), .Int2(r.checks.to_i16())
+        .Bool(false), .Bool(false), .Bool(false), .Bool(false), .Bool(false), .Bool(true), .Char(r.identity), .Bool(false), .Oid(0), .Xid(0), .Xid(0), .Null, option_list(r.options), .Null
+    ]
+}
+
+/// `fillfactor=70,..` as an array.
+priv fn option_list(text: str) -> types.Value {
+    if text.is_empty() { return .Null }
+    let all: Vec<types.Value> = []
+    for part in text.split(",") { all.push(.Text(part.clone())) }
+    array_of(.Text, all)
+}
+
+priv fn array_of(of: types.Type, all: Vec<types.Value>) -> types.Value {
+    let items = types.Items.new(of.array() ?? of)
+    for v in all { if (try items.push(v)).is_err() { return .Null } }
+    .Array(items.finish_plain())
+}
+
+priv fn vector_of(of: types.Type, all: Vec<types.Value>) -> types.Value {
+    let items = types.Items.new(of)
+    for v in all { if (try items.push(v)).is_err() { return .Null } }
+    let len = all.len().to_u32()
+    .Array(items.finish([types.Dim { len, low: 0 }]))
+}
+
+priv struct Attribute {
+    /// The table or index.
+    of: u32
+    name: str
+    type_id: types.Type
+    /// Its place, from 0.
+    at: u64
+    typmod: i32 = -1
+    not_null: bool = false
+    collation: u32 = 0
+    has_default: bool = false
+    identity: u8 = 0
+    generated: u8 = 0
+}
+
+priv fn SystemFacts.attribute(f: SystemFacts, a: Attribute) -> Vec<types.Value> {
+    let id = a.type_id.oid()
+    let look = f.looks.get_cloned(id) ?? Look { len: -1, by_value: false, align: 'i', storage: 'x', collation: 0 }
+    [
+        .Oid(a.of), .Name(a.name.clone()), .Oid(id), .Int2(look.len), .Int2((a.at + 1).to_i16()), .Int4(a.typmod), .Int2(if a.type_id is .Array(_) { 1 } else { 0 }), .Bool(look.by_value), .Char(look.align)
+        .Char(look.storage), .Char(0), .Bool(a.not_null), .Bool(a.has_default), .Bool(false), .Char(a.identity), .Char(a.generated), .Bool(false), .Bool(true), .Int2(0)
+        .Oid(if look.collation == 0 { 0 } else { a.collation }), .Null, .Null, .Null, .Null, .Null
+    ]
+}
+
+/// The number of a column's collation, if its type has any.
+priv fn SystemFacts.collation_of(f: SystemFacts, of: types.Type, c: types.Collation) -> u32 {
+    let own = if f.looks.get_cloned(of.oid()) is .Some(look) { look.collation } else { 0 }
+    if own == DEFAULT_COLLATION { collation_number(c) } else { own }
+}
+
+priv fn SystemFacts.table_row(f: SystemFacts, table: str, t: Table, i: u64, how: expr.Spelling) -> Vec<types.Value> fails { expr.Error } {
+    match table {
+        "pg_class" => {
+            if i == 0 {
+                let checks: u64 = 0
+                for r in t.rules { if r.kind is .Check { checks += 1 } }
+                return Relation { id: t.id, name: t.name.clone(), schema: t.schema_id, kind: TABLE_KIND, columns: t.columns.len(), checks, has_index: !t.index_list().is_empty(), estimate: -1.0, options: t.options.clone() }.row()
+            }
+            let x = t.index_list()[i - 1]
+            let (name, options) = match x { .OfRule(k) => (t.rules[k].name.clone(), t.rules[k].options.clone()), .Own(k) => (t.indexes[k].name.clone(), t.indexes[k].options.clone()) }
+            Relation { id: t.index_number(x), name, schema: t.schema_id, kind: 'i', columns: t.index_width(x), identity: 'n', options }.row()
+        }
+        "pg_attribute" => {
+            if i < t.columns.len() {
+                let c = t.columns[i]
+                let identity: u8 = if c.identity is .Some(x) { if x.always { 'a' } else { 'd' } } else { 0 }
+                return f.attribute(Attribute {
+                    of: t.id, name: c.name.clone(), type_id: c.of, at: i, typmod: c.typmod, not_null: c.not_null, collation: f.collation_of(c.of, c.collation), has_default: c.default_id != 0
+                    identity, generated: if c.generated.is_some() { 's' } else { 0 }
+                })
+            }
+            let k = i - t.columns.len()
+            for x in t.index_list() {
+                if k < t.index_width(x) { return f.index_attribute(t, x, k)? }
+                k -= t.index_width(x)
+            }
+            fail damaged("an index with too few columns")
+        }
+        "pg_index" => f.index_row(t, t.index_list()[i], how)?
+        "pg_constraint" => constraint_row(t, t.rules[i], how)?
+        "pg_attrdef" => {
+            let k = i
+            for at in 0..t.columns.len() {
+                let c = t.columns[at]
+                if c.default_id == 0 { continue }
+                if k > 0 {
+                    k -= 1
+                    continue
+                }
+let w = t.default_text(at, how)? ?? ""
+                return [.Oid(c.default_id), .Oid(t.id), .Int2((at + 1).to_i16()), .Text(w)]
+            }
+            fail damaged("a table with too few defaults")
+        }
+        _ => t.needs()[i].row()
+    }
+}
+
+/// The column of an index at a place, or nothing if it's an expression.
+priv fn Table.index_column(t: Table, x: Listed_index, k: u64) -> Option<u32> {
+    match x {
+        .OfRule(i) => .Some(t.rules[i].columns[k])
+        .Own(i) => {
+            let ix = t.indexes[i]
+            if k >= ix.keys.len() { return .Some(ix.include[k - ix.keys.len()]) }
+            if ix.keys[k].of is .Column(c) { .Some(c) } else { .None }
+        }
+    }
+}
+
+priv fn SystemFacts.index_attribute(f: SystemFacts, t: Table, x: Listed_index, k: u64) -> Vec<types.Value> fails { expr.Error } {
+    let name = t.index_column_name(x, k)?
+    if t.index_column(x, k) is .Some(c) {
+        let own = t.columns[c]
+        let sorts: types.Collation = if x is .Own(i) && k < t.indexes[i].keys.len() { t.indexes[i].keys[k].collation.clone() } else { own.collation.clone() }
+        return f.attribute(Attribute { of: t.index_number(x), name, type_id: own.of, at: k, typmod: own.typmod, collation: f.collation_of(own.of, sorts) })
+    }
+    let .Own(i) = x else { fail damaged("a key of an expression") }
+    let .Expr(w) = t.indexes[i].keys[k].of else { fail damaged("a key of nothing") }
+    let work = t.key_work(w)?
+    f.attribute(Attribute { of: t.index_number(x), name, type_id: work.alone.of, at: k, typmod: work.program.typmod, collation: f.collation_of(work.alone.of, t.indexes[i].keys[k].collation) })
+}
+
+/// What Postgres calls a column of an index: like the table's, or like a query's output. A number makes it another one.
+priv fn Table.index_column_name(t: Table, x: Listed_index, k: u64) -> str fails { expr.Error } {
+    let taken: Vec<str> = []
+    for at in 0..=k {
+        let plain: str = if t.index_column(x, at) is .Some(c) { t.columns[c].name.clone() } else {
+            let .Own(i) = x else { fail damaged("a key of an expression") }
+            let .Expr(w) = t.indexes[i].keys[at].of else { fail damaged("a key of nothing") }
+            let ast = w.parse()?
+            expr.own_name(ast, expression_in(ast)?) ?? "expr"
+        }
+        let name = plain.clone()
+        let n: u64 = 0
+        while taken.contains(name) {
+            n += 1
+            name = "${plain[..plain.floor_char_boundary(std.num.min(plain.len(), 63 - "$n".len()))]}$n"
+        }
+        taken.push(name)
+    }
+    taken[k].clone()
+}
+
+priv fn SystemFacts.class_number(f: SystemFacts, of: types.Type, given: str) -> u32 {
+    let id: u32 = match of { .Varchar => types.Type.Text.oid(), .Array(_) => 2277, _ => of.oid() }
+    for c in f.classes { if if given.is_empty() { c.is_default && c.of == id } else { c.name == given } { return c.id } }
+    0
+}
+
+priv fn SystemFacts.index_row(f: SystemFacts, t: Table, x: Listed_index, how: expr.Spelling) -> Vec<types.Value> fails { expr.Error } {
+    let (columns, collations, classes, options): (Vec<types.Value>, Vec<types.Value>, Vec<types.Value>, Vec<types.Value>) = ([], [], [], [])
+    let expressions: Vec<str> = []
+    let width = t.index_width(x)
+    let keys = if x is .Own(i) { t.indexes[i].keys.len() } else { width }
+    for k in 0..width {
+        columns.push(.Int2(if t.index_column(x, k) is .Some(c) { (c + 1).to_i16() } else { 0 }))
+        if k >= keys { continue }
+        match x {
+            .OfRule(i) => {
+                let c = t.columns[t.rules[i].columns[k]]
+                collations.push(.Oid(f.collation_of(c.of, c.collation)))
+                classes.push(.Oid(f.class_number(c.of, "")))
+                options.push(.Int2(0))
+            }
+            .Own(i) => {
+                let key = t.indexes[i].keys[k]
+                let of: types.Type = match key.of {
+                    .Column(c) => t.columns[c].of
+                    .Expr(w) => {
+                        expressions.push(t.key_text(key, how)?)
+                        t.key_work(w)?.alone.of
+                    }
+                }
+                collations.push(.Oid(f.collation_of(of, key.collation)))
+                classes.push(.Oid(f.class_number(of, key.class)))
+                options.push(.Int2((if key.order.descending { 1i16 } else { 0 }) + (if key.order.nulls_first { 2i16 } else { 0 })))
+            }
+        }
+    }
+    let (unique, nulls_distinct, is_primary) = match x { .OfRule(i) => (true, t.rules[i].nulls_distinct, t.rules[i].kind is .PrimaryKey), .Own(i) => (t.indexes[i].is_unique, t.indexes[i].nulls_distinct, false) }
+    let condition: types.Value = if x is .Own(i) && t.index_condition_text(t.indexes[i], how)? is .Some(text) { .Text(text) } else { .Null }
+    [
+        .Oid(t.index_number(x)), .Oid(t.id), .Int2(width.to_i16()), .Int2(keys.to_i16()), .Bool(unique), .Bool(!nulls_distinct), .Bool(is_primary), .Bool(false), .Bool(true), .Bool(false), .Bool(true)
+        .Bool(false), .Bool(true), .Bool(true), .Bool(false), vector_of(.Int2vector, columns), vector_of(.Oidvector, collations), vector_of(.Oidvector, classes), vector_of(.Int2vector, options)
+        if expressions.is_empty() { .Null } else { .Text(std.text.join(expressions, ", ")) }, condition
+    ]
+}
+
+priv fn constraint_row(t: Table, r: Rule, how: expr.Spelling) -> Vec<types.Value> fails { expr.Error } {
+    let kind: u8 = match r.kind { .NotNull => 'n', .Check => 'c', .PrimaryKey => 'p', .Unique => 'u' }
+    let columns: Vec<types.Value> = []
+    for c in r.columns { columns.push(.Int2((c + 1).to_i16())) }
+    let is_key = r.kind is .PrimaryKey | .Unique
+    [
+        .Oid(r.id), .Name(r.name.clone()), .Oid(t.schema_id), .Char(kind), .Bool(false), .Bool(false), .Bool(true), .Bool(true), .Oid(t.id), .Oid(0), .Oid(r.index), .Oid(0), .Oid(0), .Char(' '), .Char(' '), .Char(' ')
+        .Bool(true), .Int2(0), .Bool(is_key), .Bool(false), if columns.is_empty() { .Null } else { array_of(.Int2, columns) }, .Null, .Null, .Null, .Null, .Null, .Null
+        if r.kind is .Check && t.condition_text(r, how)? is .Some(text) { .Text(text) } else { .Null }
+    ]
+}
+
+priv fn SystemFacts.sequence_row(f: SystemFacts, table: str, q: Sequence, i: u64) -> Vec<types.Value> {
+    match table {
+        "pg_class" => Relation { id: q.id, name: q.name.clone(), schema: q.schema_id, kind: 'S', columns: 3, estimate: 1.0, identity: 'n' }.row()
+        "pg_attribute" => {
+            let (name, of): (str, types.Type) = match i { 0 => ("last_value", .Int8), 1 => ("log_cnt", .Int8), _ => ("is_called", .Bool) }
+            f.attribute(Attribute { of: q.id, name, type_id: of, at: i, not_null: true })
+        }
+        "pg_sequence" => [.Oid(q.id), .Oid(q.of.oid()), .Int8(q.start), .Int8(q.step), .Int8(q.most), .Int8(q.least), .Int8(q.cache), .Bool(q.cycles)]
+        _ => {
+            if i == 1 && q.owner is .Some(o) { return Dependence { class: PG_CLASS, id: q.id, on_class: PG_CLASS, on: o.table, column: o.column + 1, how: if o.is_identity { 'i' } else { 'a' } }.row() }
+            Dependence { class: PG_CLASS, id: q.id, on_class: PG_NAMESPACE, on: q.schema_id, how: 'n' }.row()
+        }
+    }
+}
+
+/// One object that goes with another (`a`, `i`), or keeps it from going (`n`).
+priv struct Dependence { class: u32, id: u32, on_class: u32, on: u32, column: u32 = 0, how: u8 }
+
+priv fn Dependence.row(d: Dependence) -> Vec<types.Value> { [.Oid(d.class), .Oid(d.id), .Int4(0), .Oid(d.on_class), .Oid(d.on), .Int4(d.column.to_i32()), .Char(d.how)] }
+
+priv fn Table.needs(t: Table) -> Vec<Dependence> {
+    let out: Vec<Dependence> = [Dependence { class: PG_CLASS, id: t.id, on_class: PG_NAMESPACE, on: t.schema_id, how: 'n' }]
+    for i in 0..t.columns.len() {
+        let c = t.columns[i]
+        if c.default_id == 0 { continue }
+        out.push(Dependence { class: PG_ATTRDEF, id: c.default_id, on_class: PG_CLASS, on: t.id, column: (i + 1).to_u32(), how: if c.generated.is_some() { 'i' } else { 'a' } })
+        if c.default is .Some(w) { for q in w.view().sequences { out.push(Dependence { class: PG_ATTRDEF, id: c.default_id, on_class: PG_CLASS, on: q, how: 'n' }) } }
+    }
+    for r in t.rules {
+        for c in r.columns { out.push(Dependence { class: PG_CONSTRAINT, id: r.id, on_class: PG_CLASS, on: t.id, column: c + 1, how: 'a' }) }
+        if r.index != 0 { out.push(Dependence { class: PG_CLASS, id: r.index, on_class: PG_CONSTRAINT, on: r.id, how: 'i' }) }
+    }
+    for ix in t.indexes {
+        let columns: Vec<u32> = ix.include.clone()
+        for k in ix.keys { if k.of is .Column(c) { columns.push(c) } }
+        columns.sort()
+        for i in 0..columns.len() { if i == 0 || columns[i] != columns[i - 1] { out.push(Dependence { class: PG_CLASS, id: ix.id, on_class: PG_CLASS, on: t.id, column: columns[i] + 1, how: 'a' }) } }
+    }
+    out
+}
+
+// ---- collations ----
+
+/// Below the first number that a database gives out itself. Which one a language has is nowhere kept.
+priv const FIRST_LANGUAGE: u32 = 12_000
+
+priv const COLLATIONS: [(str, u32); 6] = [("default", 100), ("C", 950), ("POSIX", 951), ("ucs_basic", 962), ("unicode", 963), ("pg_c_utf8", 811)]
+
+priv fn collation_at(i: u64) -> Option<(u32, types.Collation)> {
+    let fixed: [(str, u32)] = COLLATIONS
+    if i == 0 { return .Some((fixed[0].1, types.default_collation(""))) }
+    if i < fixed.len() { return if types.known_collation(fixed[i].0) is .Some(c) { .Some((fixed[i].1, c)) } else { .None } }
+    let .Some(c) = types.language_collation(i - fixed.len()) else { return .None }
+    .Some((FIRST_LANGUAGE + (i - fixed.len()).to_u32(), c))
+}
+
+priv fn collation_number(c: types.Collation) -> u32 {
+    let fixed: [(str, u32)] = COLLATIONS
+    for (name, id) in fixed { if c.name == name { return id } }
+    if types.language_place(c.name) is .Some(i) { FIRST_LANGUAGE + i.to_u32() } else { 0 }
+}
+
+priv fn collation_row(id: u32, c: types.Collation) -> Vec<types.Value> {
+    let (provider, encoding, plain, locale): (u8, i32, Option<str>, Option<str>) = match c.name {
+        "default" => ('d', -1, .None, .None)
+        "C" | "POSIX" => ('c', -1, .Some(c.name.clone()), .None)
+        "ucs_basic" => ('b', 6, .None, .Some("C"))
+        "pg_c_utf8" => ('b', 6, .None, .Some("C.UTF-8"))
+        _ => ('i', -1, .None, .Some(c.locale.clone()))
+    }
+    let shown: types.Value = if plain is .Some(x) { .Text(x.clone()) } else { .Null }
+    [.Oid(id), .Name(c.name.clone()), .Oid(PG_CATALOG), .Oid(OWNER), .Char(provider), .Bool(c.exact), .Int4(encoding), shown.clone(), shown, if locale is .Some(x) { .Text(x.clone()) } else { .Null }, .Null, .Null]
+}
+
+/// The one row of `pg_database`.
+priv fn database_row(name: str, usual: types.Collation) -> Vec<types.Value> {
+    let by_language = !usual.locale.is_empty()
+    [
+        .Oid(DATABASE), .Name(name.clone()), .Oid(OWNER), .Int4(6), .Char(if by_language { 'i' } else { 'c' }), .Bool(false), .Bool(true), .Bool(false), .Int4(-1), .Xid(0), .Xid(0), .Oid(1663)
+        .Text("C"), .Text("C"), if by_language { .Text(usual.locale.clone()) } else { .Null }, .Null, .Null, .Null
+    ]
+}
