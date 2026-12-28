@@ -88,17 +88,64 @@ def index(r, table, columns):
     return out + r.choice(["", "", " where " + r.choice(CHECKS.get(of, ["%s is not null"])).replace("%%", "%").replace("%s", quoted(c))])
 
 
+WHOLE = ["int", "int8", "int2"]
+WORKED_OUT = {"int": ["%s + 1", "coalesce(%s, 0) %% 7"], "text": ["upper(%s)", "%s || '-- x'"], "int8": ["%s / 2"], "date": ["%s + 1"], "bool": ["not %s"], "numeric": ["%s"]}
+
+
+def sequence_options(r):
+    start = r.randint(1, 9)
+    return " ".join(x for x in ["increment %d" % r.choice([1, 2, 7, -1, -3]) if r.random() < 0.4 else "", "minvalue -50" if r.random() < 0.3 else "minvalue 1", "maxvalue 90" if r.random() < 0.3 else "",
+                                "start %d" % start if r.random() < 0.6 else "start 1", "cache %d" % r.randint(2, 9) if r.random() < 0.2 else "", "cycle" if r.random() < 0.3 else ""] if x)
+
+
+def sequences(r, schemas):
+    out = []
+    for schema, name in sorted({(r.choice(schemas), r.choice(NAMES) + " seq") for _ in range(r.choice([0, 0, 1, 2]))}):
+        full = quoted(schema) + "." + quoted(name)
+        out.append((full, "create sequence %s%s %s" % (full, r.choice(["", " as int", " as smallint"]), sequence_options(r))))
+    return out
+
+
+def use(r, full):
+    """What moves a sequence on, or leaves it as it is."""
+    text = literal(full)
+    return r.choice([[], ["select nextval(%s)" % text] * r.randint(1, 4), ["select setval(%s, %d)" % (text, r.randint(1, 60))], ["select setval(%s, %d, false)" % (text, r.randint(1, 60))],
+                     ["alter sequence %s restart with %d" % (full, r.randint(1, 60))], ["alter sequence %s increment 4" % full, "select nextval(%s)" % text]])
+
+
 def database(r):
     out = ["set timezone = '%s'" % r.choice(ZONES), "set datestyle = '%s'" % r.choice(ORDERS)]
     schemas = ["public"] + r.sample(["s", "Other one", "ünï"], r.choice([0, 0, 1, 2]))
     out += ["create schema " + quoted(s) for s in schemas[1:]]
+    made = sequences(r, schemas)
+    out += [s for _, s in made]
     tables = {(r.choice(schemas), r.choice(NAMES + ["t"])) for _ in range(r.choice([1, 2, 3]))}
     for schema, name in sorted(tables):
         full = quoted(schema) + "." + quoted(name)
         columns = [(c, r.choice(sorted(VALUES))) for c in r.sample(NAMES, r.choice([0, 1, 2, 3, 5, 8]))]
-        items = []
+        items, given = [], []
+        plain = set()
         for c, of in columns:
             item = quoted(c) + " " + of
+            special = r.random()
+            if of in WHOLE and special < 0.4:
+                kind = r.choice(["serial", "identity", "always", "nextval"])
+                if kind == "serial":
+                    item = quoted(c) + " " + {"int": "serial", "int8": "bigserial", "int2": "smallserial"}[of]
+                elif kind == "nextval":
+                    item += " default nextval(%s)" % literal(r.choice(made)[0]) if made else ""
+                else:
+                    item += " generated %s as identity (%s)" % ("always" if kind == "always" else "by default", sequence_options(r))
+                items.append(item)
+                given.append("own")
+                continue
+            sources = [x for x, t in columns if t == of and x in plain]
+            if of in WORKED_OUT and special < 0.5 and sources:
+                items.append("%s generated always as (%s) stored" % (item, r.choice(WORKED_OUT[of]).replace("%%", "%").replace("%s", quoted(r.choice(sources)))))
+                given.append("own")
+                continue
+            plain.add(c)
+            given.append(of)
             if of.startswith(("text", "varchar", "char(")) and r.random() < 0.3:
                 item += " collate " + quoted(r.choice(COLLATIONS))
             if r.random() < 0.3:
@@ -118,18 +165,30 @@ def database(r):
         for _ in range(r.choice([0, 0, 1, 2, 3]) if columns else 0):
             out.append(index(r, full, columns))
         for _ in range(r.choice([0, 1, 5, 20]) if columns else 0):
-            out.append("insert into %s values (%s)" % (full, ", ".join("null" if r.random() < 0.15 else VALUES[of](r) for _, of in columns)))
+            out.append("insert into %s values (%s)" % (full, ", ".join("default" if of == "own" else "null" if r.random() < 0.15 else VALUES[of](r) for of in given)))
+        for (c, _), of in zip(columns, given):
+            if of == "own" and r.random() < 0.3:
+                out.append("select setval(pg_get_serial_sequence(%s, %s), %d)" % (literal(full), literal(c), r.randint(1, 60)))
+    for full, _ in made:
+        out += use(r, full)
+        if tables and r.random() < 0.3:
+            schema, name = r.choice(sorted(tables))
+            out.append("alter sequence %s owned by %s.%s.%s" % (full, quoted(schema), quoted(name), quoted(r.choice(NAMES))))
     return out
 
 
 LOOKS = [
     "select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema' order by 1",
-    """select n.nspname, c.relname, coalesce(c.reloptions::text, ''), a.attname, format_type(a.atttypid, a.atttypmod) || coalesce(' ' || a.attcollation::regcollation::text, ''), a.attnotnull, pg_get_expr(d.adbin, d.adrelid)
+    """select n.nspname, c.relname, coalesce(c.reloptions::text, ''), a.attname, format_type(a.atttypid, a.atttypmod) || coalesce(' ' || a.attcollation::regcollation::text, '') || a.attidentity::text || a.attgenerated::text, a.attnotnull, pg_get_expr(d.adbin, d.adrelid)
        from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 left join pg_attrdef d on d.adrelid = c.oid and d.adnum = a.attnum
        where c.relkind = 'r' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, a.attnum""",
     """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), coalesce((select reloptions::text from pg_class x where x.oid = c.conindid), '')
        from pg_constraint c join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
     "select schemaname, tablename, indexname, indexdef from pg_indexes where schemaname !~ '^pg_' and schemaname <> 'information_schema' order by 1, 2, 3",
+    """select n.nspname, c.relname, format_type(s.seqtypid, null), s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle,
+         (select n.nspname || '.' || t.relname || '.' || a.attname || d.deptype::text from pg_depend d join pg_class t on t.oid = d.refobjid join pg_namespace n on n.oid = t.relnamespace join pg_attribute a on a.attrelid = t.oid and a.attnum = d.refobjsubid
+           where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i'))
+       from pg_sequence s join pg_class c on c.oid = s.seqrelid join pg_namespace n on n.oid = c.relnamespace order by 1, 2""",
 ]
 
 
@@ -147,7 +206,7 @@ def same(cur, x, y):
     # A condition that's always true leaves no row out, so it isn't kept.
     if len(x) == 4 and x[:3] == y[:3] and re.sub(r" WHERE \(.* OR true\)$", "", x[3]) == y[3]:
         return True
-    if len(x) != 7 or x[:6] != y[:6] or None in (x[6], y[6]):
+    if len(x) != 7 or x[:6] != y[:6] or None in (x[6], y[6]) or "nextval" in x[6]:
         return False
     return cur.execute("select (%s) is not distinct from (%s)" % (x[6], y[6])).fetchone()[0]
 
@@ -155,6 +214,17 @@ def same(cur, x, y):
 def rows(cur, table):
     with cur.copy("copy %s to stdout" % table) as c:
         return sorted(b"".join(bytes(x) for x in c).split(b"\n"))
+
+
+def state(cur, name):
+    """The next two numbers, or that there's none."""
+    out = []
+    for _ in range(2):
+        try:
+            out.append(cur.execute("select nextval(%s)", [name]).fetchone()[0])
+        except psycopg.errors.SequenceGeneratorLimitExceeded:
+            out.append("none")
+    return out
 
 
 def run(*args):
@@ -166,7 +236,7 @@ def main():
     seed, count, marrow = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
     first = psycopg.connect("host=127.0.0.1 user=postgres dbname=first options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
     second = psycopg.connect("host=127.0.0.1 user=postgres dbname=second options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
-    wrong = tables = indexes = lines = refused = unsupported = 0
+    wrong = tables = indexes = lines = counts = refused = unsupported = 0
     folder = "/tmp/dumps"
     os.makedirs(folder, exist_ok=True)
     for i in range(count):
@@ -179,6 +249,10 @@ def main():
                 kept.append(s)
             except psycopg.Error:
                 pass
+        # What was refused has used up numbers, so once more without it.
+        clear(first)
+        for s in kept:
+            first.execute(s)
         first.execute("set timezone = 'UTC'; set datestyle = 'ISO, MDY'")
         old, new, script, again = ("%s/%d-%s" % (folder, i, x) for x in ["old.db", "new.db", "a.sql", "b.sql"])
         with open(script + ".in", "w", encoding="utf-8", newline="") as f:
@@ -213,11 +287,17 @@ def main():
                 if a != b:
                     faults.append("rows of %s: %r" % (name, [x for x in zip(a, b) if x[0] != x[1]][:3]))
             indexes += sum(s.startswith("create") and " index " in s[:20] for s in kept)
+            # Changing a sequence with CACHE makes stock leave out what its session had set aside.
+            for s, t in [(x[0], x[1]) for x in first.execute(LOOKS[4]).fetchall() if x[7] == 1]:
+                a, b = (state(cur, quoted(s) + "." + quoted(t)) for cur in (first, second))
+                counts += 1
+                if a != b:
+                    faults.append("the next number of %s.%s: stock %r, the dump %r" % (s, t, a, b))
         if faults:
             wrong += 1
             print("--- %d\n%s" % (i, "\n".join(faults)))
-    print("%d databases with %d tables, %d indexes and %d rows: %d differ, %d refused, %d use what we don't support yet" % (count, tables, indexes, lines, wrong, refused, unsupported))
-    sys.exit(1 if wrong or refused or lines < count or indexes < count or unsupported * 10 > count else 0)
+    print("%d databases with %d tables, %d indexes, %d rows and %d sequences: %d differ, %d refused, %d use what we don't support yet" % (count, tables, indexes, lines, counts, wrong, refused, unsupported))
+    sys.exit(1 if wrong or refused or lines < count or indexes < count or counts < count // 4 or unsupported * 10 > count else 0)
 
 
 main()

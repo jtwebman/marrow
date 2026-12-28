@@ -17,6 +17,7 @@ pub enum Part {
     Returning
     Check
     Default
+    Generated
     /// COPY .. WHERE
     CopyWhere
     /// What an index is on, and its own WHERE.
@@ -40,6 +41,7 @@ priv fn no_aggregates(p: Part) -> str {
         .Returning => "aggregate functions are not allowed in RETURNING"
         .Check => "aggregate functions are not allowed in check constraints"
         .Default => "aggregate functions are not allowed in DEFAULT expressions"
+        .Generated => "aggregate functions are not allowed in column generation expressions"
         .CopyWhere => "aggregate functions are not allowed in COPY FROM WHERE conditions"
         .IndexKey => "aggregate functions are not allowed in index expressions"
         .IndexWhere => "aggregate functions are not allowed in index predicates"
@@ -228,9 +230,9 @@ pub fn Binder.fit(mut b: Binder, x: Bound, column: Column, part: Part) -> Bound 
 
 priv fn Binder.fit_node(mut b: Binder, node: u32, column: Column, part: Part) -> Bound fails { Error } {
     let .Some(fit) = b.coerce(node, column.of, column.typmod, .Assignment, sql.NOWHERE)? else {
-        let what = if part is .Default { "default expression" } else { "expression" }
+        let what = if part is .Default | .Generated { "default expression" } else { "expression" }
         let message = "column \"${column.name}\" is of type ${column.of.name()} but $what is of type ${shown_type(b.node(node).of)}"
-        let e = b.error("42804", message, if part is .Default { sql.NOWHERE } else { b.at(node) })
+        let e = b.error("42804", message, if part is .Default | .Generated { sql.NOWHERE } else { b.at(node) })
         fail hinted(move e, "You will need to rewrite or cast the expression.")
     }
     b.close(fit)
@@ -1217,7 +1219,11 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
     if kind.is_some() { b.now.within += 1 }
     let args: Vec<u32> = []
     let names: Vec<str> = []
-    for i in 0..c.args.len {
+    let has_sequence = sql.takes_sequence(name) && (c.function.len == 1 || b.ast.name(c.function, 0) == "pg_catalog")
+    if has_sequence && c.args.len > 0 && b.sequence(b.ast.item(c.args, 0))? is .Some(id) { args.push(id) }
+    let is_named = !args.is_empty()
+    if has_sequence && !is_named && c.args.len > 0 && b.ast.under_regclass(b.ast.item(c.args, 0)) is .Some(arg) { args.push(b.expr(arg)?) }
+    for i in args.len().to_u32()..c.args.len {
         let n = b.ast.node(b.ast.item(c.args, i))
         if n.expr is .Named { name: raw, arg } {
             let given: str = b.ast.text(raw).to_owned()
@@ -1246,6 +1252,11 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
         if outer.is_some() { b.now.aggregate_at = outer }
         return id
     }
+    let is_plain = !c.star && !c.distinct && c.order_by.len == 0 && filter.is_none() && names.is_empty()
+    if has_sequence && is_plain && b.about_sequence(name, args, is_named, at)? is .Some(id) {
+        if outer.is_some() { b.now.aggregate_at = outer }
+        return id
+    }
     let s = b.function(name, shown, args, names, at)?
     if kind is .Some(k) {
         b.now.within -= 1
@@ -1264,6 +1275,41 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
     if c.order_by.len > 0 { fail b.error("42809", "ORDER BY specified, $not_one", at) }
     if filter.is_some() { fail b.error("42809", "FILTER specified, $not_one", at) }
     b.plain_call(s, args, shown, at)?
+}
+
+/// The sequence that's named in so many words, or nothing if only its text can say what it is.
+priv fn Binder.sequence(mut b: Binder, arg: sql.Id<sql.Expr>) -> Option<u32> fails { Error } {
+    let .Some(text) = b.ast.sequence_named(arg) else { return .None }
+    let name: str = b.ast.text(text).to_owned()
+    let at = b.ast.start(arg)
+    for (known, id) in b.env.sequences {
+        if known != name { continue }
+        if id == types.NO_SEQUENCE { fail b.error("42P01", "relation \"$name\" does not exist", at) }
+        if id == types.NOT_A_SEQUENCE { fail b.error("42809", "\"$name\" is not a sequence", sql.NOWHERE) }
+        return .Some(put_const(mut b.now.all, .Int8(id.to_i64()), .Some(.Int8), at))
+    }
+    .Some(put_const(mut b.now.all, .Text(name), .Some(.Text), at))
+}
+
+/// `nextval`, `currval` or `setval`. Nothing if they don't take such arguments.
+priv fn Binder.about_sequence(mut b: Binder, name: str, args: [u32], is_named: bool, at: u32) -> Option<u32> fails { Error } {
+    let source = match (name, args.len()) { ("nextval", 1) => "nextval_oid", ("currval", 1) => "currval_oid", ("setval", 2) => "setval_oid", ("setval", 3) => "setval3_oid", _ => return .None }
+    let .Some(function) = calls.named(source) else { return .None }
+    let ready: Vec<u32> = [args[0]]
+    if !is_named {
+        let of = b.node(args[0]).of
+        if of is .Some(.Int2 | .Int4 | .Int8) { fail b.cannot("a sequence's number as an argument", b.at(args[0])) }
+        if of is .Some(t) && !(t is .Text | .Varchar | .Bpchar) { return .None }
+        ready[0] = if of is .None { b.argument(args[0], code_of(.Some(.Text)))? } else { b.to_text(args[0]) }
+    }
+    for i in 1..args.len() {
+        let wanted: types.Type = if i == 1 { .Int8 } else { .Bool }
+        let of = b.node(args[i]).of
+        if !(of is .None || of == .Some(wanted) || i == 1 && of is .Some(.Int2 | .Int4)) { return .None }
+        ready.push(b.argument(args[i], code_of(.Some(wanted)))?)
+    }
+    let list = put_ids(mut b.now.all, ready)
+    .Some(b.add(.Call { function, args: list, strict: true, fixed: false }, .Int8, at))
 }
 
 /// `int4(x)` is a cast when no function takes just that type.

@@ -6,7 +6,7 @@ pub struct Insert {
     pub warnings: Vec<str>
     target: Target
     source: Query
-    /// Which column of the table each output of `source` is for.
+    /// Which column of the table each output of `source` is for, or `NOBODYS`.
     columns: Vec<u32>
     /// For columns that get nothing from `source`.
     defaults: Vec<(u32, expr.Program)>
@@ -18,6 +18,9 @@ pub struct Insert {
     reads_itself: bool
     returned: Option<Returned>
 }
+
+/// The place of a value that OVERRIDING USER VALUE leaves out.
+const NOBODYS: u32 = std.u32.MAX
 
 /// An UPDATE or DELETE.
 pub struct Edit {
@@ -31,6 +34,10 @@ pub struct Edit {
     filter: Option<expr.Program>
     /// In the table's order of columns.
     set: Vec<(u32, expr.Program)>
+    /// Those that are worked out again from what the row has then.
+    generated: Vec<(u32, expr.Program)>
+    /// The columns of both, in order.
+    changed: Vec<u32>
     /// Rows can get another key.
     moves: bool
     /// A row could be met again where the change puts it, so all are found first.
@@ -82,6 +89,29 @@ fn check_count(b: expr.Binder, ast: sql.Ast, xs: [expr.Bound], into: Into) fails
     if into.is_named && xs.len() < want { fail refused_at("42601", "INSERT has more target columns than expressions", ast.position(into.columns[xs.len()].at)) }
 }
 
+/// Which of the given values don't count, because the column gets its default all the same. Refuses those that a column
+/// can't take. `is_default` says where nothing but DEFAULT was given.
+priv fn overridden(t: catalog.Table, columns: [Named], is_default: [bool], how: Option<sql.Overriding>) -> Vec<bool> fails { expr.Error } {
+    let out: Vec<bool> = Vec.filled(is_default.len, false)
+    let order: Vec<u64> = []
+    for j in 0..is_default.len { order.push(j) }
+    order.sort_by { a, b => columns[a].column.cmp(columns[b].column) }
+    for j in order {
+        let c = t.columns[columns[j].column]
+        if c.identity.is_some() && how is .Some(.User) {
+            out[j] = true
+            continue
+        }
+        if is_default[j] { continue }
+        let is_always = c.identity is .Some(x) && x.always && !(how is .Some(.System))
+        if !is_always && c.generated.is_none() { continue }
+        let e = refuse_value(t, columns[j].column, "cannot insert a non-DEFAULT value into column \"${c.name}\"")
+        if is_always { e.hint = "Use OVERRIDING SYSTEM VALUE to override." }
+        fail e
+    }
+    out
+}
+
 fn plan_insert(ast: sql.Ast, i: sql.Insert, target: Shape, sources: Sources, mut set: Setting) -> Insert fails { expr.Error } {
     let into = Into { table: expr.Table { hidden: true, ..target.table.named(.None) }, columns: insert_columns(ast, i, target.table)?, is_named: i.columns.len > 0, returning: i.returning, sees: returning_tables(ast, i.into, target, i.returning)? }
     let out = Insert { params: [], warnings: [], target: Target.new(target.table, mut set)?, source: Query.empty(), columns: [], defaults: [], on_demand: [], filter: .None, reads_itself: false, returned: .None }
@@ -100,11 +130,14 @@ fn plan_insert(ast: sql.Ast, i: sql.Insert, target: Shape, sources: Sources, mut
     }
     let s = ast.select(from)
     if s.body is .Values { rows } && s.order_by.len == 0 && s.limit.is_none() && s.offset.is_none() && s.locks.len == 0 {
-        return plan_insert_values(ast, rows, move out, into, sources, mut set)?
+        return plan_insert_values(ast, rows, move out, into, i.overriding, sources, mut set)?
     }
     for c in into.columns { out.columns.push(c.column) }
+    let named = into.columns.clone()
     out.source = plan_query(ast, from, mut set, .Some(into))?
-    out.columns.truncate(out.source.values.len())
+    out.columns.truncate(out.source.outputs.len())
+    let is_ignored = overridden(target.table, named, Vec.filled(out.columns.len(), false), i.overriding)?
+    for j in 0..is_ignored.len() { if is_ignored[j] { out.columns[j] = NOBODYS } }
     out.add_defaults(mut set)?
     out.returned = std.mem.take(mut out.source.returned)
     out.params = out.source.params.clone()
@@ -142,7 +175,7 @@ priv fn Insert.in_one_row(move i: Insert) -> Insert {
     i
 }
 
-priv fn plan_insert_values(ast: sql.Ast, rows: sql.List<sql.Row>, move out: Insert, into: Into, sources: Sources, mut set: Setting) -> Insert fails { expr.Error } {
+priv fn plan_insert_values(ast: sql.Ast, rows: sql.List<sql.Row>, move out: Insert, into: Into, how: Option<sql.Overriding>, sources: Sources, mut set: Setting) -> Insert fails { expr.Error } {
     let t = out.target.shape.table
     let scope = expr.Scope { tables: [into.table.clone()], returning: into.sees.clone() }
     let b = set.binder(ast, scope)
@@ -164,6 +197,10 @@ priv fn plan_insert_values(ast: sql.Ast, rows: sql.List<sql.Row>, move out: Inse
         for j in 0..list.len() { if list[j] is .Some(x) { list[j] = .Some(b.fit(x, t.columns[into.columns[j].column].named(), .Values)?) } }
         lists.push(list)
     }
+    let is_default: Vec<bool> = Vec.filled(lists[0].len(), true)
+    for l in lists { for j in 0..l.len() { is_default[j] = is_default[j] && l[j].is_none() } }
+    let is_ignored = overridden(t, into.columns, is_default, how)?
+    for i in 0..lists.len() { for j in 0..is_ignored.len() { if is_ignored[j] { lists[i][j] = .None } } }
     let returned = check_returning(mut b, ast, into.returning)?
     let warnings = b.warnings.clone()
     let tree = (move b).finish()?
@@ -227,9 +264,26 @@ fn plan_delete(ast: sql.Ast, d: sql.Delete, target: Shape, mut set: Setting) -> 
     let base = b.now.scope.tables.len()
     let warnings = b.warnings.clone()
     let t = (move b).finish()?
-    let out = Edit { params: t.params.clone(), warnings, deletes: true, target: Target.new(target.table, mut set)?, joined: .None, path: whole_table(), filter: .None, set: [], moves: false, finds_first: false, returned: compile_returning(mut t, base, returned)? }
+    let out = Edit { params: t.params.clone(), warnings, deletes: true, target: Target.new(target.table, mut set)?, joined: .None, path: whole_table(), filter: .None, set: [], generated: [], changed: [], moves: false, finds_first: false, returned: compile_returning(mut t, base, returned)? }
     if (move froms) is .Some(x) { out.join(mut t, move x, filter, base, set)? } else { out.find(mut t, filter, target, set.blind)? }
     out
+}
+
+/// Finds the generated columns that what's set has a say in.
+priv fn Edit.add_generated(mut e: Edit) {
+    let given = std.mem.take(mut e.changed)
+    let all = given.clone()
+    for (column, p) in e.target.generated {
+        let read: Vec<expr.Place> = []
+        p.add_columns(mut read)
+        let is_touched = given.contains(column)
+        for x in read { is_touched = is_touched || given.contains(x.column) }
+        if !is_touched { continue }
+        e.generated.push((column, p.clone()))
+        if !given.contains(column) { all.push(column) }
+    }
+    all.sort()
+    e.changed = all
 }
 
 /// `a = 1`, `a[1] = 1`, or one column of `(a, b) = (1, 2)`. Without a value it's DEFAULT.
@@ -290,14 +344,20 @@ fn plan_update(ast: sql.Ast, u: sql.Update, target: Shape, mut set: Setting) -> 
     let warnings = b.warnings.clone()
     let base = b.now.scope.tables.len()
     let t = (move b).finish()?
-    let out = Edit { params: t.params.clone(), warnings, deletes: false, target: Target.new(target.table, mut set)?, joined: .None, path: whole_table(), filter: .None, set: [], moves: false, finds_first: false, returned: compile_returning(mut t, base, returned)? }
+    let out = Edit { params: t.params.clone(), warnings, deletes: false, target: Target.new(target.table, mut set)?, joined: .None, path: whole_table(), filter: .None, set: [], generated: [], changed: [], moves: false, finds_first: false, returned: compile_returning(mut t, base, returned)? }
     all.sort_by { x, y => x.column.cmp(y.column) }
     for i in 0..all.len() {
         let (column, value) = (all[i].column, all[i].value)
         if i > 0 && all[i - 1].column == column { fail refused("42601", "multiple assignments to same column \"${target.table.columns[column].name}\"") }
+        out.changed.push(column)
+        let c = target.table.columns[column]
+        let is_always = c.identity is .Some(x) && x.always
+        if value.is_some() && (is_always || c.generated.is_some()) { fail refuse_value(target.table, column, "column \"${c.name}\" can only be updated to DEFAULT") }
+        if c.generated.is_some() { continue }
         out.set.push((column, if value is .Some(v) { t.compile(v, .Value)? } else { set.default_of(target.table, column.to_u64())? ?? expr.Program.null() }))
-        if target.place_in_key(column).is_some() { out.moves = true }
     }
+    out.add_generated()
+    for column in out.changed { if target.place_in_key(column).is_some() { out.moves = true } }
     if (move froms) is .Some(x) { out.join(mut t, move x, filter, base, set)? } else { out.find(mut t, filter, target, set.blind)? }
     out
 }

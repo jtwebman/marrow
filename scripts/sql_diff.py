@@ -1,6 +1,6 @@
 """Compares whole SQL scripts on pkg/run and stock Postgres. Run it through scripts/sql-diff.sh.
 
-sql_diff.py make SEED COUNT CASES     write the chosen scripts and COUNT random ones, one statement a line
+sql_diff.py make SEED COUNT CASES [sequences]   write the chosen scripts and COUNT random ones, one statement a line
 sql_diff.py ask CASES ANSWERS         answer them with stock
 sql_diff.py compare CASES STOCK OURS  report every difference
 """
@@ -10,12 +10,14 @@ import re
 import sys
 import time
 from collections import Counter
+from decimal import Decimal
 
 import ask_scripts
 import group_scripts
 import sub_scripts
 import join_scripts
 import moved_scripts
+import sequence_scripts
 import types_diff
 from types_diff import read, write
 
@@ -571,13 +573,15 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [moved_scripts.script]
-    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    if len(sys.argv) > 5 and sys.argv[5] == "sequences":
+        return sequence_scripts.CHOSEN + [sequence_scripts.script(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script]
+    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + sequence_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
     def __init__(self, psycopg, name):
-        self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True)
+        self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True, prepare_threshold=None)
         # Only to be told of deadlocks sooner. Marrow sees them at once.
         self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
         self.pid = self.conn.info.backend_pid
@@ -705,11 +709,22 @@ def plain(answer):
     return re.sub(r"(?<=\t)-0(?=\t|$)", "0", re.sub(r"(\.\d*?)0+(?=\t|$)", lambda m: m.group(1) if m.group(1) != "." else "", answer))
 
 
+def length_of(interval):
+    """In seconds, with months of 30 days, as intervals are compared. Anything else stays as it is."""
+    m = re.fullmatch(r"(?:([-+]?\d+) years? ?)?(?:([-+]?\d+) mons? ?)?(?:([-+]?\d+) days? ?)?(?:([-+]?)(\d+):(\d+):(\d+(?:\.\d+)?))?", interval)
+    if not m or not interval:
+        return interval
+    years, months, days, sign, h, mins, secs = m.groups()
+    time = (int(h) * 3600 + int(mins) * 60 + Decimal(secs)) if h else 0
+    return str(((int(years or 0) * 12 + int(months or 0)) * 30 + int(days or 0)) * 86400 + (-time if sign == "-" else time) + Decimal(0))
+
+
 def loose(answer):
-    """Without the spaces at the end of a `bpchar`, which don't count when rows are put in order."""
+    """What counts when rows are put in order: not the spaces at the end of a `bpchar`, nor whether it's a month or 30 days."""
     head, *rows = plain(answer).split("\t|\t")
-    spaced = [bool(re.search(r":bpchar$|:1042:-1:", x)) for x in head.split("\t")[2 + ("\trows\t" in head):]]
-    return [head] + ["\t".join(v.rstrip(" ") if i < len(spaced) and spaced[i] else v for i, v in enumerate(x.split("\t"))) for x in rows]
+    heads = head.split("\t")[2 + ("\trows\t" in head):]
+    counts = [(lambda v: v.rstrip(" ")) if re.search(r":bpchar$|:1042:-1:", x) else length_of if re.search(r":interval$|:1186:", x) else (lambda v: v) for x in heads]
+    return [head] + ["\t".join(counts[i](v) if i < len(counts) else v for i, v in enumerate(x.split("\t"))) for x in rows]
 
 
 def outermost(statement):
@@ -730,7 +745,7 @@ def alike(statement, a, b):
         return True
     if "order by" not in outermost(statement) and rows_sorted(a) == rows_sorted(b) or plain(a) == plain(b):
         return True
-    # 'a' and 'a ' are equal, so either may come first, be cut off by a limit, or be the lowest.
+    # 'a' and 'a ' are equal, and so are a month and 30 days, so either may come first, be cut off by a limit, or be the lowest.
     if a.startswith("ok") and b.startswith("ok") and loose(a) == loose(b) and (rows_sorted(a) == rows_sorted(b) or re.search(r"\b(limit|offset|min|max)\b", statement)):
         return True
     # Of several rows that can't be stored, each may meet another one first.
@@ -808,6 +823,18 @@ def allowed(statement, a, b, before, script):
     what it was asked."""
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
+    if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
+        return "a mistake without its place"
+    if a.startswith("err\tXX000\tcould not open relation with OID") and b.startswith("err\t42P01"):
+        return "stock looks before it waits for a DROP"
+    if a == "waits" and statement.startswith("select"):
+        return "queries don't wait for TRUNCATE"
+    if a == "waits" and statement.startswith("drop"):
+        return "a DROP doesn't wait for those who only read"
+    if b.startswith("err\t428C9") and a.startswith("err\t42P01"):
+        return "the first of two mistakes"
+    if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
+        return "what's generated from a null that can't be"
     if b.startswith("err\t54000\tindex row size"):
         return "a key that's too long"
     if equal_intervals(statement, a, b):

@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R45** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R47** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -147,6 +147,19 @@ An update that changes a row's primary key deletes it under the old key and inse
 - **Only tables have such markers.** An entry of an index is deleted and inserted without a trace, so whoever found a row through an index follows it in the table, and never looks for its new entry.
 - **Nothing it needs can be gone,** because the first snapshot is still held (R13), and everything it reads is newer than that. It keeps its place when it has to stop.
 - **It costs one look into history for each change since the first snapshot,** and only for rows that someone changed under us. A row that went back and forth between two keys many times in between makes it read the same versions again for every move.
+
+### Changes that belong to no transaction
+
+A sequence's next number must move on at once for everybody, and rolling back mustn't bring it back. So `Store.overwrite` gives a row another body outside any transaction.
+
+- **R46. An overwritten row keeps the mark of the transaction that last changed it, and no old version is kept.** Whoever could see the row sees the new body, and whoever couldn't still can't, so a sequence made in a transaction that rolls back goes with it. The change is logged like any other to a page, but it names no transaction, so nothing undoes it. It's safe once the log is flushed past the LSN that `overwrite` returns. Rolling back a delete would bring back an older body, so nobody may delete the row and overwrite it at the same time: whoever overwrites holds the object together with others, and whoever drops it holds it alone (R31).
+
+`pkg/catalog/counters.blood` hands out the numbers with it. A sequence has a row that says what it's like, which changes like the rest of the catalog, and one that says how far it may have come, which only `overwrite` moves.
+
+- **R47. A number goes out only once a row that's past it is on disk.** So a crash can leave numbers out but never brings one back, also if the transaction that took it never committed. The same goes for `setval`: it answers once its row is flushed.
+- **Numbers are taken in batches,** 32 at first and up to 1,024 when somebody had to wait for one, and the next batch is begun as soon as one is in use. Commits flush it in passing, so a statement hardly ever waits for a flush of its own, and never for another transaction.
+- **A clean stop gives the rest of the batches back** just before the last checkpoint. Only a crash leaves a gap.
+- **What a transaction changes about a sequence comes with a row of its own for the count.** `ALTER SEQUENCE` with options, `RESTART` and `TRUNCATE .. RESTART IDENTITY` give the sequence another count number and start that row where the old one stood. So all of it goes away if the transaction rolls back, and nobody else sees the new count before it commits. They hold the sequence alone; those who take numbers hold it together.
 
 ### Cleaning up after a commit
 
@@ -375,6 +388,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 | Read committed and repeatable read | Snapshots, history, R3, R13, R14, R41, R42 |
 | Refuse levels we don't have | Not storage's job: S2-7 and S3-4 |
 | Confirmed means on disk | R1, R2, R10 |
+| A number from a sequence never comes twice | R46, R47 |
 | A failed flush stops writes | "What a failed flush does" |
 | A crash can't leave a half-written tree | R5 to R8 |
 | A full disk loses nothing | R16, R32 to R36, R38 to R40 |

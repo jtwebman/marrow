@@ -43,6 +43,7 @@ pub struct Ast {
     priv indexes: Vec<CreateIndex> = []
     priv constraints: Vec<Constraint> = []
     priv settings: Vec<Setting> = []
+    priv sequence_options: Vec<SequenceOption> = []
     priv row_names: Vec<RowName> = []
     priv stmts: Vec<Stmt> = []
     /// How many of `froms` there were when each statement ended.
@@ -57,7 +58,7 @@ pub fn Ast.weight(a: Ast) -> u64 {
     n += a.sorts.len() * std.mem.size_of<Sort>() + a.rows.len() * std.mem.size_of<Row>() + a.selects.len() * std.mem.size_of<Select>()
     n += a.froms.len() * std.mem.size_of<From>() + a.locks.len() * std.mem.size_of<Lock>() + a.assigns.len() * std.mem.size_of<Assign>()
     n += a.places.len() * std.mem.size_of<Place>() + a.columns.len() * std.mem.size_of<Column>() + a.constraints.len() * std.mem.size_of<Constraint>()
-    n += a.keys.len() * std.mem.size_of<Key>() + a.indexes.len() * std.mem.size_of<CreateIndex>()
+    n += a.keys.len() * std.mem.size_of<Key>() + a.indexes.len() * std.mem.size_of<CreateIndex>() + a.sequence_options.len() * std.mem.size_of<SequenceOption>()
     n += a.row_names.len() * std.mem.size_of<RowName>() + a.settings.len() * std.mem.size_of<Setting>()
     n += a.stmts.len() * std.mem.size_of<Stmt>() + a.stmt_ends.len() * 4 + a.statements.len() * std.mem.size_of<Statement>() + a.notices.len() * 128
     for x in a.notices { n += x.message.len() }
@@ -397,6 +398,8 @@ pub enum Stmt {
     CreateTable(CreateTable)
     CreateIndex { index: Id<CreateIndex> }
     CreateSchema { name: Option<Text>, owner: Option<Role>, if_not_exists: bool }
+    CreateSequence { name: Id<From>, if_not_exists: bool, options: List<SequenceOption> }
+    AlterSequence { name: Id<From>, if_exists: bool, options: List<SequenceOption> }
     /// `names` holds one `Source.Table` for each.
     Drop { kind: DropKind, names: List<From>, if_exists: bool, cascade: bool }
     Truncate { tables: List<From>, restart_identity: bool, cascade: bool }
@@ -429,6 +432,8 @@ pub enum Stmt {
 pub struct Insert {
     pub into: Id<From>
     pub columns: List<Place>
+    /// What OVERRIDING says is to count for identity columns: the values given, or those of their sequences.
+    pub overriding: Option<Overriding> = .None
     /// `.None` is DEFAULT VALUES.
     pub source: Option<Id<Select>>
     pub returning: Option<Returning>
@@ -479,7 +484,10 @@ pub enum Place {
 pub enum Discarded { All, Plans, Sequences, Temp }
 
 @derive(Copy, Eq, Show)
-pub enum DropKind { Table, Index, Schema }
+pub enum DropKind { Table, Index, Schema, Sequence }
+
+@derive(Copy, Eq, Show)
+pub enum Overriding { System, User }
 
 @derive(Copy)
 pub enum Role {
@@ -549,6 +557,31 @@ pub enum Rule {
     Check { condition: Id<Expr> }
     Unique { columns: Names, nulls_distinct: bool, options: List<Setting> }
     PrimaryKey { columns: Names, options: List<Setting> }
+    /// GENERATED .. AS IDENTITY, `always` or by default
+    Identity { always: bool, options: List<SequenceOption> }
+    /// GENERATED ALWAYS AS (..). Without a word for it it's VIRTUAL.
+    Generated { value: Id<Expr>, source: Text, stored: bool }
+}
+
+@derive(Copy)
+pub struct SequenceOption { pub kind: SequenceSetting, pub at: u32 }
+
+/// Numbers are `Const`s.
+@derive(Copy)
+pub enum SequenceSetting {
+    As(Id<TypeName>)
+    Increment(Id<Expr>)
+    /// `.None` for NO MINVALUE and NO MAXVALUE.
+    Least(Option<Id<Expr>>)
+    Most(Option<Id<Expr>>)
+    Start(Id<Expr>)
+    Restart(Option<Id<Expr>>)
+    Cache(Id<Expr>)
+    Cycle(bool)
+    /// A column with its table, or just the word `none`.
+    OwnedBy(Names)
+    /// SEQUENCE NAME
+    Name(Names)
 }
 
 @derive(Copy)
@@ -640,6 +673,50 @@ pub fn Ast.strings(a: Ast) -> Vec<Text> {
     out
 }
 
+/// The sequence that an argument names in so many words: `'a.b'` or `'a.b'::regclass`.
+pub fn Ast.sequence_named(a: Ast, id: Id<Expr>) -> Option<Text> {
+    match a.expr(id) {
+        .Const { value: .String(text), .. } => .Some(text)
+        .Cast { arg, to } => {
+            if a.expr(arg) is .Const { value: .String(text), .. } && a.type_name(to).is_regclass(a) { .Some(text) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// What's turned into a `regclass`, if anything is.
+pub fn Ast.under_regclass(a: Ast, id: Id<Expr>) -> Option<Id<Expr>> {
+    let .Cast { arg, to } = a.expr(id) else { return .None }
+    if a.type_name(to).is_regclass(a) { .Some(arg) } else { .None }
+}
+
+priv fn TypeName.is_regclass(t: TypeName, a: Ast) -> bool {
+    let .Named(names) = t.base else { return false }
+    a.name(names, names.len - 1) == "regclass" && (names.len == 1 || names.len == 2 && a.name(names, 0) == "pg_catalog") && t.dimensions == 0 && !t.set_of
+}
+
+/// Whether a function takes a sequence as its first argument.
+pub fn takes_sequence(function: str) -> bool { function is "nextval" | "currval" | "setval" }
+
+/// The names of all sequences that such functions are given in so many words, once each, in the order they're written.
+pub fn Ast.sequence_names(a: Ast) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, _) in a.places_of_sequences() { if !out.contains(name) { out.push(name.clone()) } }
+    out
+}
+
+/// Every place where one is written: the name, and where its literal starts.
+pub fn Ast.places_of_sequences(a: Ast) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for c in a.calls {
+        if c.args.len == 0 || !takes_sequence(a.name(c.function, c.function.len - 1).to_owned()) { continue }
+        let id = a.item(c.args, 0)
+        let .Some(text) = a.sequence_named(id) else { continue }
+        out.push((a.text(text).to_owned(), if a.expr(id) is .Cast { arg, .. } { a.node(arg).at } else { a.node(id).at }))
+    }
+    out
+}
+
 /// Does it ask who or where the session is, or for a setting?
 pub fn Ast.asks_about_session(a: Ast) -> bool {
     for n in a.exprs { if n.expr is .Session { value: .CurrentRole | .CurrentUser | .SessionUser | .User | .CurrentCatalog | .CurrentSchema, .. } { return true } }
@@ -673,6 +750,7 @@ pub fn Ast.key(a: Ast, id: Id<Key>) -> Key { a.keys[id.at] }
 pub fn Ast.constraint(a: Ast, id: Id<Constraint>) -> Constraint { a.constraints[id.at] }
 pub fn Ast.row_name(a: Ast, id: Id<RowName>) -> RowName { a.row_names[id.at] }
 pub fn Ast.setting(a: Ast, id: Id<Setting>) -> Setting { a.settings[id.at] }
+pub fn Ast.sequence_option(a: Ast, id: Id<SequenceOption>) -> SequenceOption { a.sequence_options[id.at] }
 pub fn Ast.stmt(a: Ast, id: Id<Stmt>) -> Stmt { a.stmts[id.at] }
 
 /// Every table that a statement names, in the order they're written, also inside its queries.
