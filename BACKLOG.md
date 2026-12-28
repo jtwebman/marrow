@@ -10,7 +10,9 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
-**First of all, the user's call (2026-12-27):** S6-2 `GROUP BY`, and the system tables that tools read to find out which tables exist (S4-3c, then S6-14, with the subqueries of S6-3 that their questions use). S4-2d collects what each tool asks. Then S6-20b, `marrow schema`, which is small and helps everyone who builds with an AI.
+**Before anything else, the user's order (2026-12-27):** no workarounds for Blood, so S0-D, S0-C, then S0-B.
+
+**Then, the user's call (2026-12-27):** S6-2 `GROUP BY`, and the system tables that tools read to find out which tables exist (S4-3c, then S6-14, with the subqueries of S6-3 that their questions use). S4-2d collects what each tool asks. Then S6-20b, `marrow schema`, which is small and helps everyone who builds with an AI.
 
 1. **Text people read:** S6-8c, sorting in the order of a language, straight from an index.
 2. **Questions over several tables:** S6-1 joins, S6-4 indexes, S6-2 grouping, S6-3 subqueries, S4-3g arrays with S3-6c (`id = ANY ($1)`, how ORMs load related rows).
@@ -382,10 +384,16 @@ None right now.
 - done when: the full set passes on all three with a Blood we built, and `README.md` says how others get it.
 - note: our branch `marrow` of the fork is 0.0.25 with one fix (anomalyco/blood#9609, a `const` array copied whole by the tests' native code). To build: in the fork `blood load --stage-only .`, `blood build blood.drive.main -o DIR/blood`, then `DIR/blood build --std-store DIR/std-store`, about 80 s on the Mac. Left: `scripts/blood.sh`, and using it in the check scripts.
 
+### S0-D Blood refuses a step that calls back into `Work.step`
+- status: doing
+- deps: none
+- do: with a second way round the recursion (`Work.step`, `Grouper.step`, `Work.step`), Blood 0.0.25 refuses the caller, `Client.go_on`, with `cannot_mutate_immutable_borrow` on a `mut` local that nothing else borrows. Find out why, fix it in the fork with a test, open an issue, and go back to groups that fetch their own rows if that's the better design.
+- done when: the code that was refused compiles with our Blood, Blood's own tests pass, and the issue links to the diff.
+
 ### S0-B Fix what we worked around in Blood
 - status: todo
 - deps: S0-C
-- note: how is in `AGENTS.md` under "Bugs in Blood". Do it beside other work: nothing here waits for it.
+- note: how is in `AGENTS.md` under "Bugs in Blood". Every workaround we have goes, on the user's order (2026-12-27).
 - do: go through "Things that already bit us" and pick out what is a bug and not a design. First candidates: whole `f32`s from 2^24 up print more digits than needed, `blood check` accepts code that `blood test` refuses with `BorrowedDef`, an interpolated string inside `fail ..` is refused as `BorrowedReturn`, and indexing a big `const` array copies all of it. Known already: `s.clone()` of a `str` parameter counts as borrowed when the caller passes a view (anomalyco/blood#1610 and #9347, said to be fixed on their `dev`); when a release has it, `calls.owned` can go. `BorrowedReturn` in `fail ..` is their #518, with a fix waiting in #724; for `BorrowedDef` see #1342, #787 and #3566. The digits of `f32` are fixed.
 - done when: each one has a small program that shows it on the newest release, and is either fixed and reported with the diff, with our workaround taken out, or struck off with the reason.
 
