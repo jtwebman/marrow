@@ -274,7 +274,8 @@ Three things, and each has a least that one change needs, whatever the size of t
 | History for deletes | 2 blocks (128 KB) | an eighth of the database, up to 2 MB |
 
 - **Why the least is enough at any size:** a page, a region and a block are all counted in pages of this database, and so is the biggest change. It dirties three pages, logs one record of a page and a half at most, and saves one old version, which fits in a block several times. None of that depends on how many rows there are. So R32 to R34 hold for a new database as they do for a big one, and what grows is only how much can be done before the next checkpoint, and how much one transaction can delete on a full disk.
-- **Why 5 regions:** one is in use, and one is next. Both may have to be copied when the database is opened after a crash, and one more is left if that opening is cut short too. With fewer, a change near the end of a region could wait for ever, because a checkpoint sets free only the regions before the one in use.
+- **Why 5 regions:** one is in use, and one is next. Both may have to be copied when the database is opened after a crash, and one more is left if that opening is cut short too. The number itself promises nothing: every change asks for what R33 says, and the file grows if that isn't there. Five is what R33 comes to in a small database, so a new one starts with them.
+- **What stays of history after closing:** closing deletes every old version, because nobody is left to read it. Of the room it had, a quarter of the database's size stays, or the least if that's more, up to 64 MB. With `Bytes` it's the blocks for deletes and one more, and with `Nothing` none.
 - **Many threads at once** each count as if they needed room, also those that are about to be refused. Someone who would have room alone is never told that the disk is full. They try again.
 - **Undoing never needs more than was there:** rolling back needs a record and up to three pages for each row, and gets them from what ordinary changes and deletes leave (R32). It doesn't save old versions, so it needs no history.
 
@@ -314,7 +315,7 @@ All files of a database together, with 8 KB pages, after closing it:
 | | Before | Now |
 |---|---|---|
 | new | 9.1 MB | 1.2 MB |
-| one small table | 11.1 MB | 1.3 MB |
+| one small table | 11.1 MB | 1.2 MB |
 | and one change | 11.1 MB | 1.4 MB |
 | 10 MB of rows | 37 MB | 22 MB |
 | 100 MB of rows | 144 MB | 115 MB |
