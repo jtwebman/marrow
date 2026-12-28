@@ -40,6 +40,47 @@ QUESTIONS = [
 CHANGES = ["drop table pg_class", "create index on pg_class (relname)", "truncate pg_class", "select nope from pg_class", "select * from pg_catalog.nope", "select relname from public.pg_class"]
 LOOK = f"select relname, relkind from pg_class where {OWN} order by 1, 2"
 
+# What the system views show. The database's and the owner's names differ from stock's, and so do numbers of objects.
+TYPED = """create table every (a smallint, b int, c bigint, d real, e float8, f numeric, g numeric(7), h numeric(9, 4), j varchar, k varchar(9), l char(4), m text, n name, o date, p time, q time(2), r timetz(1), s timestamp(0),
+    t timestamptz, u interval, ab bytea, ac bool, ad uuid, ae json, af int[], ag varchar(3)[], ah text collate "C", aj oid, ak "char")"""
+LINKED = [
+    "create table child (x int references t, y varchar(5), z int, w uuid references app.t on delete cascade on update set null, foreign key (y) references t (b) match full on delete restrict on update set default)",
+    "create table pair (p int, q int, primary key (q, p), unique (p, q))", "create table other (r int, s int, constraint two foreign key (r, s) references pair (p, q))", "create type mood as enum ('sad', 'ok')", "create table moody (m mood default 'ok', ms mood[])", "select nextval('s')",
+]
+SHOWN = {
+    "pg_indexes": "schemaname, tablename, indexname, tablespace, indexdef", "pg_tables": "schemaname, tablename, tablespace, hasindexes, hasrules, hastriggers, rowsecurity", "pg_sequences": "schemaname, sequencename, data_type, start_value, min_value, max_value, increment_by, cycle, cache_size, last_value",
+    "pg_matviews": "schemaname, matviewname", "pg_policies": "schemaname, policyname", "pg_views": "schemaname, viewname, definition", "pg_stat_user_tables": "schemaname, relname, last_vacuum, vacuum_count", "pg_stat_all_indexes": "schemaname, relname, indexrelname, last_idx_scan",
+    "information_schema.tables": "table_schema, table_name, table_type, self_referencing_column_name, reference_generation, user_defined_type_name, is_insertable_into, is_typed, commit_action",
+    "information_schema.columns": "table_schema, table_name, column_name, ordinal_position, column_default, is_nullable, data_type, character_maximum_length, character_octet_length, numeric_precision, numeric_precision_radix, numeric_scale, datetime_precision, interval_type, interval_precision, "
+        "character_set_name, collation_schema, collation_name, domain_name, udt_schema, udt_name, maximum_cardinality, dtd_identifier, is_self_referencing, is_identity, identity_generation, identity_start, identity_increment, identity_maximum, identity_minimum, identity_cycle, is_generated, generation_expression, is_updatable",
+    "information_schema.check_constraints": "constraint_schema, constraint_name, check_clause", "information_schema.table_constraints": "constraint_schema, constraint_name, table_schema, table_name, constraint_type, is_deferrable, initially_deferred, enforced, nulls_distinct",
+    "information_schema.key_column_usage": "constraint_schema, constraint_name, table_schema, table_name, column_name, ordinal_position, position_in_unique_constraint", "information_schema.constraint_column_usage": "table_schema, table_name, column_name, constraint_schema, constraint_name",
+    "information_schema.constraint_table_usage": "table_schema, table_name, constraint_schema, constraint_name", "information_schema.referential_constraints": "constraint_schema, constraint_name, unique_constraint_schema, unique_constraint_name, match_option, update_rule, delete_rule",
+    "information_schema.sequences": "sequence_schema, sequence_name, data_type, numeric_precision, numeric_precision_radix, numeric_scale, start_value, minimum_value, maximum_value, increment, cycle_option", "information_schema.schemata": "schema_name, default_character_set_name, sql_path",
+    "information_schema.element_types": "object_schema, object_name, object_type, collection_type_identifier, data_type, collation_name, udt_schema, udt_name, dtd_identifier", "information_schema.views": "table_schema, table_name, view_definition", "information_schema.table_privileges": "table_schema, table_name, privilege_type, is_grantable, with_hierarchy",
+    "information_schema.column_privileges": "table_schema, table_name, column_name, privilege_type, is_grantable", "information_schema.triggers": "trigger_schema, trigger_name", "information_schema.routines": "routine_schema, routine_name", "information_schema.domains": "domain_schema, domain_name",
+}
+SEEN = [f"select {names} from {view} where {names.split(', ')[0]} in ('public', 'app') order by {', '.join(str(i + 1) for i in range(len(names.split(', '))))}" for view, names in SHOWN.items()]
+VIEWS = [
+    "select count(*) from pg_group where groname = 'nope'", "select rolsuper, rolinherit, rolcanlogin, rolconnlimit, rolpassword from pg_roles where rolname = current_user", "select usesuper, passwd, usesysid = (select oid from pg_roles where rolname = current_user) from pg_user where usename = current_user",
+    "select catalog_name = current_database() from information_schema.information_schema_catalog_name", "select collation_schema, collation_name, pad_attribute from information_schema.collations where collation_name in ('C', 'default', 'ucs_basic') order by 2",
+    # one table, and joined with each other, with tables and with themselves
+    "select column_name, data_type from information_schema.columns where table_name = 't' and table_schema = 'public' order by ordinal_position", "select column_name from information_schema.columns where table_schema = current_schema() and table_name = 'nope'",
+    "select t.table_name, count(c.column_name) from information_schema.tables t left join information_schema.columns c using (table_schema, table_name) where t.table_schema = 'public' group by 1 order by 1",
+    "select tc.constraint_name, k.column_name, u.table_name, u.column_name from information_schema.table_constraints tc join information_schema.key_column_usage k using (constraint_schema, constraint_name) join information_schema.constraint_column_usage u using (constraint_schema, constraint_name) where tc.constraint_type = 'FOREIGN KEY' order by 1, 2, 3, 4",
+    "select a.tablename, b.tablename from pg_tables a join pg_tables b on a.tablename < b.tablename where a.schemaname = 'public' and b.schemaname = 'public' order by 1, 2", "select tablename from pg_tables where schemaname = 'app' union select table_name from information_schema.tables where table_schema = 'app' order by 1",
+    "select c.relname, (select count(*) from pg_indexes i where i.schemaname = 'public' and i.tablename = c.relname) from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' order by 1", "select exists (select 1 from information_schema.tables where table_schema = 'public' and table_name = 't'), exists (select from pg_tables where tablename = 'nope')",
+    "with x as (select * from pg_tables where schemaname = 'public') select tablename from x order by tablename desc limit 2", "with pg_tables as (select 1 as x) select * from pg_tables", "with pg_class as (select 1 as x) select tablename from pg_tables where schemaname = 'app'",
+    "select x.* from (select tablename, hasindexes from pg_tables where schemaname = 'app') x", "select t.tablename, i.n from pg_tables t, lateral (select count(*) as n from pg_indexes i where i.tablename = t.tablename) i where t.schemaname = 'public' order by 1",
+    # what a client learns of their columns
+    "select pg_typeof(table_name), pg_typeof(ordinal_position), pg_typeof(is_nullable) = pg_typeof(table_name), pg_typeof(udt_name) from information_schema.columns limit 1", "select pg_typeof(tablename), pg_typeof(hasindexes) from pg_tables limit 1", "select max(length(table_name)) > 0, min(table_name || '!') is not null from information_schema.tables",
+    # what they are, and what can't be done with them
+    "select 'pg_tables'::regclass, 'information_schema.columns'::regclass, to_regclass('pg_tables') is null", "select relkind, relnatts, relhasrules, relnamespace::regnamespace from pg_class where oid = 'pg_tables'::regclass", "select attname, format_type(atttypid, atttypmod), attnotnull from pg_attribute where attrelid = 'pg_tables'::regclass order by attnum",
+    "select count(*) from pg_class where relkind = 'v' and relname in ('pg_tables', 'pg_roles', 'columns', 'tables', 'pg_views')", "select table_type from information_schema.tables where table_schema = 'information_schema' and table_name = 'tables'",
+    "insert into pg_tables (tablename) values ('x')", "update information_schema.tables set table_name = 'x'", "delete from pg_tables", "drop view pg_tables", "drop table pg_tables", "truncate pg_tables", "create index on pg_tables (tablename)", "copy pg_tables to stdout", "select tablename from pg_tables for update", "select nope from pg_tables", "select * from information_schema.nope", "select oid from pg_tables",
+    "begin", "create table fresh (x int primary key)", "select indexname from pg_indexes where tablename = 'fresh'", "@2 select count(*) from pg_tables where tablename = 'fresh'", "rollback", "select count(*) from pg_tables where tablename = 'fresh'",
+]
+
 SETTINGS = [
     "select set_config('app.x', '1', false), current_setting('app.x')", "select current_setting('app.x', true), set_config('app.x', '2', false), current_setting('app.x')", "show app.x",
     "select set_config('app.x', i::text, false), current_setting('app.x') from generate_series(1, 3) i", "select set_config('app.y', '1', true)", "select current_setting('app.y', true)",
@@ -85,6 +126,7 @@ ACCESS = [
 CHOSEN = [
     SETTINGS, SIZES, ACCESS,
     MADE + QUESTIONS,
+    MADE + [TYPED] + LINKED + SEEN + VIEWS,
     MADE[:6] + CHANGES,
     # each transaction sees its own tables, and others only once it's committed
     ["create table a (x int)", LOOK, "begin", "create table b (y int primary key)", LOOK, "@2 " + LOOK, "drop table a", LOOK, "@2 " + LOOK, "rollback", LOOK, "begin", "create index ax on a (x)", "commit", "@2 " + LOOK, "begin isolation level repeatable read", LOOK, "@2 create table c (z int)", LOOK, "select attname from pg_attribute where attrelid = 'a'::regclass and attnum > 0", "commit", LOOK, "drop table a, c", LOOK],
