@@ -259,6 +259,7 @@ Three things, and each has a least that one change needs, whatever the size of t
 
 - **Why the least is enough at any size:** a page, a region and a block are all counted in pages of this database, and so is the biggest change. It dirties three pages, logs one record of a page and a half at most, and saves one old version, which fits in a block several times. None of that depends on how many rows there are. So R32 to R34 hold for a new database as they do for a big one, and what grows is only how much can be done before the next checkpoint, and how much one transaction can delete on a full disk.
 - **Why 5 regions:** one is in use, and one is next. Both may have to be copied when the database is opened after a crash, and one more is left if that opening is cut short too. With fewer, a change near the end of a region could wait for ever, because a checkpoint sets free only the regions before the one in use.
+- **Many threads at once** each count as if they needed room, also those that are about to be refused. Someone who would have room alone is never told that the disk is full. They try again.
 - **Undoing never needs more than was there:** rolling back needs a record and up to three pages for each row, and gets them from what ordinary changes and deletes leave (R32). It doesn't save old versions, so it needs no history.
 
 **How much belongs to the kind of storage, not to the engine,** so whoever opens a database says it:
