@@ -667,6 +667,8 @@ def ask(scripts):
     names = {}
 
     def type_name(oid, mod):
+        if oid >= 16384:
+            return "own"
         if (oid, mod) not in names:
             names[oid, mod] = other.execute("select format_type(%s, %s)", (oid, mod)).fetchone()[0]
         return names[oid, mod]
