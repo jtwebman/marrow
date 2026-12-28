@@ -88,13 +88,28 @@ pub struct Bound {
 
 /// `count(a) FILTER (WHERE b)`
 @derive(Copy)
-priv struct Call {
-    kind: types.AggregateKind
-    arg: Option<u32>
+struct Call {
+    way: Way
+    args: Ids
+    /// The type of what it adds up, or for one that collects its rows, what it gives.
     of: types.Type
     filter: Option<u32>
     /// As a node has it.
     order: u32 = 0
+    /// What puts its rows in order, and how: `BACKWARDS` and `NULLS_FIRST`.
+    keys: Ids
+    ways: Ids
+    distinct: bool
+}
+
+const BACKWARDS: u32 = 1
+const NULLS_FIRST: u32 = 2
+
+/// The values that it takes from each row.
+fn Call.arguments(c: Call, all: Nodes) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..c.args.len { out.push(item(all, c.args, i)) }
+    out
 }
 
 /// Everything a query's expressions turned into.
@@ -1268,16 +1283,18 @@ priv fn aggregate_named(name: str) -> Option<types.AggregateKind> {
     match name { "count" => .Some(.Count), "sum" => .Some(.Sum), "avg" => .Some(.Avg), "min" => .Some(.Min), "max" => .Some(.Max), _ => .None }
 }
 
+priv fn is_aggregate(name: str) -> bool { aggregate_named(name).is_some() || calls.collecting(name, .None).is_some() }
+
 priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 fails { Error } {
     let c = b.ast.call(raw_call)
     if c.function.len > 2 { fail b.cannot("names with more than two parts", at) }
     let name: str = b.ast.name(c.function, c.function.len - 1).to_owned()
     let shown = b.dotted(c.function)
-    let kind = aggregate_named(name)
+    let sums_up = is_aggregate(name)
     let outer = b.now.aggregate_at
     let (own, others) = (b.now.columns, b.now.outer_columns)
     b.now.aggregate_at = .None
-    if kind.is_some() { b.now.within += 1 }
+    if sums_up { b.now.within += 1 }
     let args: Vec<u32> = []
     let names: Vec<str> = []
     let has_sequence = sql.takes_sequence(name) && (c.function.len == 1 || b.ast.name(c.function, 0) == "pg_catalog")
@@ -1304,12 +1321,14 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
         filter = .Some(b.to_bool(b.expr(raw)?, "FILTER")?)
         b.now.part = part
     }
+    let keys: Vec<u32> = []
+    if sums_up { for i in 0..c.order_by.len { keys.push(b.expr(b.ast.sort(b.ast.item(c.order_by, i)).expr)?) } }
     if c.function.len == 2 && b.ast.name(c.function, 0) != "pg_catalog" {
         b.check_schema(c.function, at)?
         name = ""
     }
     if c.variadic { fail b.cannot("VARIADIC", at) }
-    if kind.is_none() && args.len() == 1 && names.is_empty() && b.as_cast(name, args[0], at)? is .Some(id) {
+    if !sums_up && args.len() == 1 && names.is_empty() && b.as_cast(name, args[0], at)? is .Some(id) {
         if outer.is_some() { b.now.aggregate_at = outer }
         return id
     }
@@ -1319,18 +1338,19 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
         return id
     }
     let s = b.function(name, shown, args, names, at)?
-    if kind is .Some(k) {
+    if sums_up {
         b.now.within -= 1
         if b.now.columns == own && b.now.outer_columns > others { fail b.cannot("aggregates of the query around this one", at) }
-        if k is .Min | .Max && !args.is_empty() && b.node(args[0]).of is .Some(t) && t is .Array(_) && !t.has_order() {
+        if name is "min" | "max" && !args.is_empty() && b.node(args[0]).of is .Some(t) && t is .Array(_) && !t.has_order() {
             fail b.error("42883", "could not identify a comparison function for type ${(t.element() ?? t).name()}", at)
         }
-        let id = b.aggregate(k, shown, c, args, s, filter, at)?
+        let id = b.aggregate(name, shown, c, args, keys, s, filter, at)?
         b.now.aggregate_at = .Some(outer ?? at)
         b.now.first_aggregate = .Some(b.now.first_aggregate ?? at)
         return id
     }
     if outer.is_some() { b.now.aggregate_at = outer }
+    if s.kind == 'a' { fail b.cannot("aggregate $shown", at) }
     let not_one = "but $shown is not an aggregate function"
     if c.star { fail b.error("42809", "$shown(*) specified, $not_one", at) }
     if c.distinct { fail b.error("42809", "DISTINCT specified, $not_one", at) }
@@ -1395,7 +1415,6 @@ priv fn Binder.as_cast(mut b: Binder, name: str, arg: u32, at: u32) -> Option<u3
 
 /// The last of the arguments may have names.
 priv fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], names: [str], shown: str, at: u32) -> u32 fails { Error } {
-    if s.kind == 'a' { fail b.cannot("aggregate $shown", at) }
     if s.kind == 'w' { fail b.error("42809", "window function $shown requires an OVER clause", at) }
     if s.set { fail b.cannot("set-returning function $shown", at) }
     if s.args.contains(UNSETTLED) || s.result == UNSETTLED {
@@ -1459,32 +1478,88 @@ priv fn Binder.with_defaults(mut b: Binder, s: Shape, given: [u32], at: u32) -> 
     all
 }
 
-priv fn Binder.aggregate(mut b: Binder, kind: types.AggregateKind, shown: str, c: sql.Call, args: [u32], s: Shape, filter: Option<u32>, at: u32) -> u32 fails { Error } {
-    let takes: u8 = if s.args.is_empty() { NO_ARG } else { s.args[0] }
+priv fn Binder.aggregate(mut b: Binder, name: str, shown: str, c: sql.Call, args: [u32], keys: [u32], s: Shape, filter: Option<u32>, at: u32) -> u32 fails { Error } {
     if args.is_empty() && !c.star { fail b.error("42809", "$shown(*) must be used to call a parameterless aggregate function", at) }
-    if type_of(takes) is .None && takes != ANY && takes != NO_ARG { fail b.cannot("$shown of ${shown_code(takes)}", at) }
-    let arg: Option<u32> = if args.is_empty() { .None } else { .Some(b.argument(args[0], takes)?) }
+    if s.args.contains(UNSETTLED) || s.result == UNSETTLED {
+        fail b.error("42804", "could not determine polymorphic type because input has type unknown", sql.NOWHERE)
+    }
+    let given: Vec<u32> = []
+    for i in 0..args.len() {
+        if type_of(s.args[i]) is .None && s.args[i] != ANY { fail b.cannot("$shown of ${shown_code(s.args[i])}", at) }
+        given.push(b.argument(args[i], s.args[i])?)
+    }
+    let .Some(gives) = type_of(s.result) else { fail b.cannot("$shown of ${shown_code(s.args[0])}", at) }
     if b.now.aggregate_at is .Some(inner) { fail b.error("42803", "aggregate function calls cannot be nested", inner) }
     let refusal = no_aggregates(b.now.part)
     if !refusal.is_empty() { fail b.error("42803", refusal, at) }
-    if c.distinct { fail b.cannot("DISTINCT in an aggregate", at) }
-    if c.order_by.len > 0 { fail b.cannot("ORDER BY in an aggregate", at) }
-    let of: types.Type = if arg is .Some(x) { b.node(x).of ?? .Text } else { .Int8 }
-    let call = Call { kind: if args.is_empty() { .CountRows } else { kind }, arg, of, filter }
+    let (by, ways) = b.keys_of(c, keys, args, given)?
+    let taken: Option<types.Type> = if given.is_empty() { .None } else { b.node(given[0]).of }
+    let way: Way = if calls.collecting(name, taken) is .Some(how) { .Collect(how) } else if given.is_empty() { .Sum(.CountRows) } else { .Sum(aggregate_named(name) ?? .Count) }
+    let of: types.Type = if way is .Collect(_) { gives } else if given.is_empty() { .Int8 } else { taken ?? .Text }
+    let call = Call { way, args: put_ids(mut b.now.all, given), of, filter, keys: put_ids(mut b.now.all, by), ways: put_ids(mut b.now.all, ways), distinct: c.distinct }
     let index = b.same_call(call) ?? {
         b.now.calls.push(call)
         b.now.calls.len() - 1
     }
-    b.add(.Aggregate(index.to_u32()), type_of(s.result) ?? .Text, at)
+    b.add(.Aggregate(index.to_u32()), gives, at)
 }
+
+/// What an aggregate's rows are sorted by, and how. `given` are its arguments `args`, once they have the types that it takes.
+priv fn Binder.keys_of(mut b: Binder, c: sql.Call, keys: [u32], args: [u32], given: [u32]) -> (Vec<u32>, Vec<u32>) fails { Error } {
+    let (by, ways): (Vec<u32>, Vec<u32>) = ([], [])
+    for i in 0..keys.len() {
+        let k = b.ast.sort(b.ast.item(c.order_by, i.to_u32()))
+        let start = b.ast.start(k.expr)
+        let key: Option<u32> = .None
+        // It's the argument, even if that's cast to what the function takes.
+        for j in 0..args.len() { if key.is_none() && b.node(keys[i]).of.is_some() && is_same(b.now.all, keys[i], args[j]) { key = .Some(given[j]) } }
+        if c.distinct && key.is_none() { fail b.error("42P10", "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list", start) }
+        let node = key ?? b.settled(keys[i])?
+        if b.node(node).of is .Some(of) && !of.has_order() { fail b.unsorted(of, start) }
+        let backwards = b.is_backwards(k)?
+        let nulls_first = match k.nulls { .Default => backwards, .First => true, .Last => false }
+        if by.view_of().any({ x => is_same(b.now.all, x, node) }) { continue }
+        by.push(node)
+        ways.push((if backwards { BACKWARDS } else { 0 }) | if nulls_first { NULLS_FIRST } else { 0 })
+    }
+    if !c.distinct { return (by, ways) }
+    for j in 0..given.len() {
+        let node = b.settled(given[j])?
+        let of = b.node(node).of ?? .Text
+        if !of.has_equality() { fail b.error("42883", "could not identify an equality operator for type ${of.name()}", b.at(args[j])) }
+        if !of.has_order() {
+            fail detailed(b.error("42883", "could not identify an ordering operator for type ${of.name()}", b.at(args[j])), "Aggregates with DISTINCT must be able to sort their inputs.")
+        }
+        if by.view_of().any({ x => is_same(b.now.all, x, node) }) { continue }
+        by.push(node)
+        ways.push(0)
+    }
+    (by, ways)
+}
+
+priv fn Binder.settled(mut b: Binder, id: u32) -> u32 fails { Error } { b.settle(b.close(id))?.node }
 
 /// The same aggregate written twice is worked out once, unless its answer can differ.
 priv fn Binder.same_call(b: Binder, x: Call) -> Option<u64> {
     for i in 0..b.now.calls.len() {
         let y = b.now.calls[i]
-        if x.kind == y.kind && x.of == y.of && b.is_repeated(x.arg, y.arg) && b.is_repeated(x.filter, y.filter) { return .Some(i) }
+        if x.way == y.way && x.of == y.of && x.distinct == y.distinct && b.sorts_alike(x, y) && b.are_repeated(x.arguments(b.now.all), y.arguments(b.now.all)) && b.is_repeated(x.filter, y.filter) { return .Some(i) }
     }
     .None
+}
+
+priv fn Binder.sorts_alike(b: Binder, x: Call, y: Call) -> bool {
+    if x.keys.len != y.keys.len { return false }
+    for i in 0..x.keys.len {
+        if item(b.now.all, x.ways, i) != item(b.now.all, y.ways, i) || !b.is_repeated(.Some(item(b.now.all, x.keys, i)), .Some(item(b.now.all, y.keys, i))) { return false }
+    }
+    true
+}
+
+priv fn Binder.are_repeated(b: Binder, xs: [u32], ys: [u32]) -> bool {
+    if xs.len() != ys.len() { return false }
+    for i in 0..xs.len() { if !b.is_repeated(.Some(xs[i]), .Some(ys[i])) { return false } }
+    true
 }
 
 priv fn Binder.is_repeated(b: Binder, x: Option<u32>, y: Option<u32>) -> bool {
