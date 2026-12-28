@@ -128,6 +128,8 @@ CHOSEN = [
     MADE + QUESTIONS,
     MADE + [TYPED] + LINKED + SEEN + VIEWS,
     MADE[:6] + CHANGES,
+    # a view means its own tables, whatever else has their names
+    ["create schema app", "create table app.pg_class (oid int, relname text)", "create table app.pg_tables (x int)", "set search_path to app, pg_catalog", "select count(*) from pg_catalog.pg_tables where schemaname = 'app'", "select count(*) from pg_tables", "with pg_class as (select 1 as x) select count(*) from pg_catalog.pg_tables where schemaname = 'app'"],
     # each transaction sees its own tables, and others only once it's committed
     ["create table a (x int)", LOOK, "begin", "create table b (y int primary key)", LOOK, "@2 " + LOOK, "drop table a", LOOK, "@2 " + LOOK, "rollback", LOOK, "begin", "create index ax on a (x)", "commit", "@2 " + LOOK, "begin isolation level repeatable read", LOOK, "@2 create table c (z int)", LOOK, "select attname from pg_attribute where attrelid = 'a'::regclass and attnum > 0", "commit", LOOK, "drop table a, c", LOOK],
 ]
