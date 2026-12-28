@@ -337,6 +337,8 @@ def expr(n):
         out = group("named", word(n["name"]), expr(n["arg"]))
     elif kind == "SQLVALUEFUNCTION":
         out = SESSION[int(n["op"])] + (f"({n['typmod']})" if n["typmod"] != "-1" else "")
+    elif kind == "MERGESUPPORTFUNC":
+        out = "merge-action"
     elif kind == "SETTODEFAULT":
         out = "default"
     elif kind == "FUNCCALL":
@@ -734,6 +736,18 @@ def on_conflict(n):
     return group("on-conflict", *target, *action) + at(n)
 
 
+def merge_when(w):
+    kind = ["matched", "not-matched-by-source", "not-matched-by-target"][int(w["matchKind"])]
+    action = {"2": ":update", "3": ":insert", "4": ":delete", "7": ":do-nothing"}[w["commandType"]]
+    inside = []
+    if action == ":update":
+        inside = assigned(w["targetList"])
+    elif action == ":insert":
+        inside = [column_places(w["targetList"]) if w["targetList"] else "", ["", ":overriding-user", ":overriding-system"][int(w["override"])],
+                  group("values", *exprs(w["values"])) if w["values"] else ""]
+    return group(kind, optional("and", w["condition"]), action, *inside)
+
+
 def statement(n):
     kind = n["node"]
     if kind == "SELECTSTMT":
@@ -748,6 +762,9 @@ def statement(n):
     if kind == "DELETESTMT":
         return group("delete", withs(n), table(n["relation"]), sources("from", n["usingClause"]),
                      optional("where", n["whereClause"]), returning(n["returningClause"]))
+    if kind == "MERGESTMT":
+        return group("merge", withs(n), table(n["relation"]), source(n["sourceRelation"]), labelled("on", expr(n["joinCondition"])),
+                     *[merge_when(w) for w in n["mergeWhenClauses"]], returning(n["returningClause"]))
     if kind == "CREATESTMT":
         return create_table(n)
     if kind == "INDEXSTMT":
