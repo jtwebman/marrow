@@ -955,6 +955,8 @@ def allowed(statement, a, b, before, script):
         return "a taken key is told at once"
     if own[0] == own[1] and (max(len(won[0]), len(won[1])) > 1 or went[0] and went[1] and went[0] != went[1]):
         return "either of two that waited may go first"
+    if re.search("advisory_unlock.* pg_(try_)?advisory", statement) and "\t@" in a:
+        return "who lets go of a lock and wants it back may have it before those that wait"
     # Two that waited may have changed the same row by turns, or one copied what the other changed, and only now it shows.
     changed = r"\t@\d\tok\t(?:UPDATE [1-9].*\t@\d\tok\t(?:UPDATE|INSERT 0)|INSERT 0 [1-9].*\t@\d\tok\tUPDATE) [1-9]"
     if statement.startswith("select") and b.startswith("ok") and re.search(changed, before) and a.count("|") == b.count("|"):
