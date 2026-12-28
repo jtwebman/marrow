@@ -63,7 +63,7 @@ SIZES = [
     "select pg_size_pretty(x) from (values (0.3), (10240.5), (1e30), (-20971519.9), ('NaN'::numeric), ('inf'), ('-inf'), (null)) v (x)",
     "select x, pg_size_bytes(x) from (values ('1 kB'), ('1.5MB'), (' 3e2 '), ('-1 tb'), ('2PB'), ('7 bytes'), ('7 b'), ('.5 gb'), ('1.4'), ('5.'), ('1e2kb'), ('+1E-1 gb')) v (x)",
 ] + [f"select pg_size_bytes('{x}')" for x in ["1 xb", "x", "1e", "1 kb x", "", ".", "-", "9000 PB", "1 EB", "1ee", "1 e2"]] + [
-    "copy pg_am (oid, amname) to stdout", "copy (select 1) to stdout", "copy pg_class (relkind) from stdin",
+    "create index on pg_am (amname)",
 ]
 ACCESS = [
     "create table t (id int primary key, a text)", "create index ix on t (a desc) include (id)", "create sequence s", "create schema app",
