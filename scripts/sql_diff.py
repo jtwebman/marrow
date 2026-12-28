@@ -15,6 +15,7 @@ from decimal import Decimal
 import aggregate_scripts
 import alter_scripts
 import ask_scripts
+import change_scripts
 import conflict_scripts
 import foreign_scripts
 import group_scripts
@@ -610,6 +611,7 @@ KINDS = {
     "system": (system_scripts, 0),
     "regex": (regex_scripts, 2),
     "conflicts": (conflict_scripts, 3),
+    "changes": (change_scripts, 3),
     "foreign": (foreign_scripts, 3),
     "alter": (alter_scripts, 3),
     "advice": (advice_scripts, 1),
@@ -1001,6 +1003,8 @@ def allowed(statement, a, b, before, script):
         return "a slice that ends before it starts"
     if statement.startswith("insert") and " select " in statement and a.startswith("err\t23") and b.startswith("err\t22"):
         return "the first of two mistakes, as all rows are read before any is stored"
+    if statement.startswith("insert") and "(select " in statement and a.startswith(("waits", "err\t23", "err\t40", "err\t21000\tON CONFLICT")) and b.startswith("err\t21000\tmore than one row returned by a subquery"):
+        return "the first of two mistakes, as all rows are read before any is stored"
     if re.match(r"insert .*\bvalues\b.*\),? \(", statement) and x[0] == y[0] == "err" and x[1][:2] == y[1][:2] == "22":
         return "the first of two mistakes in several rows"
     if x[0] == "err" and x[:3] == y[:3] and x[1] in ("42P10", "42803", "42846") and x[-1] != y[-1]:
@@ -1041,7 +1045,7 @@ def allowed(statement, a, b, before, script):
             return "a table that's called excluded itself"
     if a.startswith("err\t40P01") and b.startswith("err\t23505"):
         return "a taken key is told at once"
-    if (b.startswith("err\t40P01") or a == "waits" and b.startswith("ok\tUPDATE")) and someone_is_halfway(before, script):
+    if (b.startswith("err\t40P01") or a == "waits" and b.startswith("ok\tUPDATE") or a.startswith("ok") and b == "waits" and re.match("update|delete", statement)) and someone_is_halfway(before, script):
         return "goes by what a waiting statement has changed already"
     if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"} | ({"21000"} if " on conflict" in statement else set()):
         return "the first of several rows that can't be"
