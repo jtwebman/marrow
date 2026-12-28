@@ -173,6 +173,11 @@ A query on one table goes straight from the table to its answer. Everything else
 - **Among the outputs** the query without them becomes a step below, and theirs hands on a row for each that they give, with nulls after the shorter ones. `LIMIT` stops them.
 - **Nothing is made beforehand:** a series of a billion rows takes the memory of a short one, and lets others have a turn like any long query. An array or document in a parameter is read where it is. One that comes from a table isn't copied on the way either, unless something else in the query needs it too.
 
+**JSON as rows** (`pkg/calls/records.blood`, `pkg/types/from_json.blood`): `INSERT INTO people SELECT * FROM jsonb_to_recordset($1) AS x(id int, name text)` adds many rows with one parameter.
+- **Two ways to say the columns:** `json_to_record`, `json_to_recordset` and their `jsonb` twins need column definitions, also in `ROWS FROM`. `json_populate_record(null::people, $1)` and its kin take a table's columns.
+- **Values** become any type we have, arrays too, by Postgres's rules. A missing key gives null, and the last of several equal ones counts. Each record is gone through once, however many columns there are.
+- **`0A000` so far:** starting from a row that isn't null (`json_populate_record(p, ..)`), the type of a table's rows anywhere else, these functions among the outputs, and columns of type `regclass` or `regtype`.
+
 ### Groups and repeats
 
 - **`GROUP BY`** is a step (`pkg/run/group.blood`). It sorts its rows by the values they're grouped by, through the temporary file if there are many, and sums up one group at a time. So memory doesn't depend on how many groups there are.
@@ -276,6 +281,8 @@ A statement that comes again with the same text isn't parsed or planned again.
 | An insert with `ON CONFLICT` waited because of another unique key, and meanwhile someone took the key that the clause is about | Goes on where it was: `23505` for the other key | Asks for the clause's key first, and waits for that |
 | `ON CONFLICT (a) WHERE b` with a `b` that isn't a boolean, or a table with the alias `excluded` | Works | `42804` and `42712` |
 | `DISTINCT ON (2)` where output 2 is there twice, and `ORDER BY` names it by what it is | `42P10`, because it takes the first of them for `ORDER BY` | Works |
+| `json_to_recordset('[{"a": 1}, {"a": "x"}]') AS x(a int) LIMIT 1`: a mistake in a record that isn't asked for | Told, because it makes all rows first | Not told |
+| A prepared `json_populate_record(null::people, $1)`, and then a column of `people` gets another name or type, is added or dropped | May go on with the old columns, and if the table is gone, it's `XX000` | `0A000`, `cached plan must not change result type`, as for `SELECT *`, and `42704` |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
 | `SELECT .. FROM (SELECT .. FOR UPDATE) x WHERE ..`, or a query in `FROM` with an `ORDER BY` or `WITH`: which rows are held | Those that meet the outer `WHERE` too, if there's no `LIMIT` inside | All that the inner query gives |
 | `FOR UPDATE` and the like of a table that an outer join may fill with nulls, if only an `EXISTS` in the `WHERE` drops those rows | Works | `0A000`, as without the `EXISTS` |
@@ -333,7 +340,7 @@ These get `0A000`:
 - `FOR UPDATE` on system tables.
 - `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`.
 - In `ALTER TABLE`: `ALTER CONSTRAINT`. `docs/altering.md` tells how the rest works.
-- Aggregates and `GROUPING` that belong to the query around the one they're in, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, rows as values (`SELECT t FROM t`, `ROW(1, 2)`, `row_to_json(t)`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
+- Aggregates and `GROUPING` that belong to the query around the one they're in, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, rows as values (`SELECT t FROM t`, `ROW(1, 2)`, `row_to_json(t)`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Random numbers, UUIDs, the clock, sequences and `current_user` in `CHECK` (all work in `DEFAULT`), reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.
@@ -347,6 +354,7 @@ These get `0A000`:
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
 - **Functions that give rows** (`pkg/calls/rows_tests.blood`, `apps/sql_diff/rows_tests.blood`): against counting, lookups and what does the same in one piece, with the memory a row said it needs, little memory, series of a billion and functions nested deep.
+- **JSON as rows** (`KIND=records scripts/sql-diff.sh`, `pkg/calls/records_tests.blood`, `apps/sql_diff/record_tests.blood`): chosen and random documents and columns against stock. Random records against looking up each key, broken documents, the memory a record said it needs, long values with little memory, and lists of 20,000 records in a parameter.
 - **Regular expressions** (`pkg/expr/search_tests.blood`, `pkg/marrow/library_tests.blood`, `KIND=regex scripts/sql-diff.sh`): slow ones in every place an expression can stand, hostile ones with little memory, one that's cancelled through the server while others get their answers, and random ones against stock. The engine's own tests are in `docs/regex.md`.
 - **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
