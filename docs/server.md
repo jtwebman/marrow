@@ -10,7 +10,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 ## What works
 
 - **Simple queries:** what `psql` sends, with any number of statements in one message. They're one transaction, as in Postgres.
-- **Prepared queries,** which most drivers use: named or not, with parameters and results as text or binary, results fetched in parts, and pipelines. `DEALLOCATE` works; `PREPARE` and `EXECUTE` as SQL don't yet.
+- **Prepared queries,** which most drivers use: named or not, with parameters and results as text or binary, results fetched in parts, and pipelines. `DEALLOCATE` and `DISCARD` work; `PREPARE` and `EXECUTE` as SQL don't yet.
 - **`COPY`** between a table or a query and the client, as text, CSV, binary or JSON (out only), with all of Postgres 19's options. `\copy` in `psql` and `copy()` in psycopg use it.
 - **Ctrl-C** (`57014`), also while a statement waits for a row.
 - **`scripts/serve-diff.sh`** asks this server and stock Postgres 19 the same random things and compares all that a client hears: rows, column names, types and sizes, tags, notices, whether a transaction is open, and errors with their code, message, detail, hint and position. Then it sends both random pipelines of prepared queries and compares every message, and random `COPY`s with good and damaged data.
@@ -21,7 +21,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 - **`COPY` with files or programs on the server:** `42501`, as for a Postgres user without special rights. Encodings other than UTF-8 are `0A000`.
 - **Cursors** made with `DECLARE`: `0A000`.
 - **Parameters of types we don't have,** such as `inet`: `0A000`.
-- **`SET`, `SHOW` and `RESET`** work as in Postgres, with `SET LOCAL`, savepoints and rollback, and clients are told of changes. `pkg/settings/known.blood` lists every setting. These do something: `application_name`, `client_min_messages`, `DateStyle` (ISO only), `TimeZone`, `search_path`, `extra_float_digits` (1 to 3) and the `default_transaction_` ones. Hints for the planner, `work_mem` and `synchronous_commit` are taken and change nothing: commits are always flushed. The timeouts are below. Those that would change an answer or a promise, such as `client_encoding` and `bytea_output`, only take the value they have, and anything else is `0A000`. `SHOW ALL` and `options` at login aren't there yet.
+- **`SET`, `SHOW` and `RESET`** work as in Postgres, with `SET LOCAL`, savepoints and rollback, and clients are told of changes. A client can also give them at its login, in `options=-c name=value` (libpq's `PGOPTIONS`). `pkg/settings/known.blood` lists every setting. These do something: `application_name`, `client_min_messages`, `DateStyle` (ISO only), `TimeZone`, `search_path`, `extra_float_digits` (1 to 3) and the `default_transaction_` ones. Hints for the planner, `work_mem` and `synchronous_commit` are taken and change nothing: commits are always flushed. The timeouts are below. Those that would change an answer or a promise, such as `client_encoding` and `bytea_output`, only take the value they have, and anything else is `0A000`. `SHOW ALL` isn't there yet.
 - **`\d` in `psql`**, which needs Postgres's catalog tables.
 
 ## Good to know
