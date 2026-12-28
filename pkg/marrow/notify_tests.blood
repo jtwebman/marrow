@@ -1,0 +1,127 @@
+namespace marrow
+
+fn next_heard(mut c: Connection, wait_ms: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match try c.heard(wait_ms) {
+        .Ok(.Some(n)) => "${n.channel}=${n.text}"
+        .Ok(.None) => "-"
+        .Err(e) => e.code.clone()
+    }
+}
+
+test "a program hears what its connections say to each other" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let (a, b) = (db.connect()?, db.connect()?)
+        defer a.close()
+        defer b.close()
+        std.test.assert_eq("listen", asked(mut a, "listen jobs"), "LISTEN")
+        std.test.assert_eq("nothing yet", next_heard(mut a, 1), "-")
+        let _ = b.run("create table t (a int); insert into t values (1); notify jobs, 'made'; select pg_notify('jobs', a::text) from t")?
+        std.test.assert_eq("first", next_heard(mut a, 0), "jobs=made")
+        std.test.assert_eq("begin", asked(mut a, "begin"), "BEGIN")
+        std.test.assert_eq("within a transaction", next_heard(mut a, 0), "25001")
+        std.test.assert_eq("commit", asked(mut a, "commit"), "COMMIT")
+        std.test.assert_eq("second", next_heard(mut a, 0), "jobs=1")
+        std.test.assert_eq("no more", next_heard(mut a, 0), "-")
+        std.test.assert_eq("who doesn't listen", next_heard(mut b, 0), "-")
+
+        // Too much for one that never asks.
+        while db.house.store.channels_of(a.talk.client.session.number).len() > 0 { let _ = b.query("select pg_notify('jobs', n || repeat('x', 5000)) from generate_series(1, 10) n", [])? }
+        std.test.assert_eq("too slow", next_heard(mut a, 0), "53200")
+        std.test.assert_eq("then nothing", next_heard(mut a, 0), "-")
+        std.test.assert_eq("again", asked(mut a, "listen jobs"), "LISTEN")
+        std.test.assert_eq("notify", asked(mut a, "notify jobs, 'back'"), "NOTIFY")
+        std.test.assert_eq("its own", next_heard(mut a, 0), "jobs=back")
+    }
+}
+
+// ---- threads ----
+
+priv const SPEAKERS: u64 = 3
+priv const LISTENERS: u64 = 2
+priv const EACH_SAYS: u64 = 40
+
+/// Every commit takes the next number and says it, so the numbers must come in order. Returns what went wrong.
+priv fn speak(db: Db, who: u64, seed: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let r = std.rand.seeded(std.hash.mix64(seed * 100 + who))
+    let c = db.connect()?
+    defer c.close()
+    let done: u64 = 0
+    while done < EACH_SAYS {
+        let commits = r.below(4) > 0
+        let _ = c.run("begin; with x as (update n set v = v + 1 returning v) select pg_notify('n', v::text) from x; savepoint s; notify n, 'never'; rollback to s; ${if commits { "commit" } else { "rollback" }}")?
+        if commits { done += 1 }
+    }
+    ""
+}
+
+priv fn listen_to_all(db: Db, all: crew.Crew) -> str needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let c = db.connect()?
+    defer c.close()
+    let _ = c.run("listen n")?
+    all.gather()
+    for i in 1..=SPEAKERS * EACH_SAYS {
+        let got = next_heard(mut c, 20_000)
+        if got != "n=$i" { return "it heard $got and not $i" }
+        // The change must be there by now.
+        let v = c.query("select v from n", [])?
+        if number(v, 0, 0) < i.to_i64() { return "it heard $i, and only ${number(v, 0, 0)} is there" }
+    }
+    next_heard(mut c, 0)
+}
+
+test "threads hear of every commit once, in order, and see what it changed" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let everyone = SPEAKERS + LISTENERS
+        let db = open("app.db", Options { memory_mb: 16, most_connections: everyone, lock_wait_ms: 60_000 })?
+        defer db.close()
+        {
+            let c = db.connect()?
+            defer c.close()
+            let _ = c.run("create table n (v int); insert into n values (0)")?
+        }
+        let all = crew.Crew.new(everyone)
+        let said = std.tasks.for_n_bounded(everyone, everyone, { who =>
+            let end = if who < LISTENERS { try listen_to_all(db, all) } else {
+                all.gather()
+                try speak(db, who, seed)
+            }
+            match end { .Ok(x) => x, .Err(e) => "${e.code} ${e.message}" }
+        })
+        for i in 0..everyone { std.test.assert_eq("thread $i", said[i], if i < LISTENERS { "-" } else { "" }) }
+        assert db.house.store.notices_used() == 0.0
+    }
+}
+
+// ---- crashes ----
+
+/// The same steps as in `Embedded`, but one counts as confirmed when someone heard of it, and not when it returned.
+priv layer Overheard: faultdisk.Scenario needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } { if (try overhear(script)) is .Err(e) { fail faultdisk.Stopped { why: "${e.code} ${e.message}" } } }
+    fn reopen(script: u64) -> faultdisk.Found { match try check(script) { .Ok(found) => found, .Err(e) => .Refused { why: "${e.code} ${e.message}" } } }
+}
+
+priv fn overhear(script: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } fails { expr.Error } {
+    let db = open("app.db", Options { memory_mb: 13 })?
+    defer db.close()
+    let (c, a) = (db.connect()?, db.connect()?)
+    defer c.close()
+    defer a.close()
+    let _ = a.run("listen steps")?
+    for step in 0..STEPS {
+        faultdisk.Ledger.started(step + 1)
+        let _ = c.run("begin")?
+        act(mut c, script, step)?
+        let _ = c.run("notify steps, '${step + 1}'")?
+        let done = try c.run("commit")
+        // Also if it failed: then nothing may have been said.
+        while (try a.heard(0)) is .Ok(.Some(n)) { faultdisk.Ledger.confirmed(std.num.parse_u64(n.text) ?? 0) }
+        let _ = done?
+    }
+}
+
+test "nobody hears of a commit that isn't there after a crash" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live, Overheard } { faultdisk.random(seed, 1, 12).expect_passed() }
+}

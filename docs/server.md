@@ -11,6 +11,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 
 - **Simple queries:** what `psql` sends, with any number of statements in one message. They're one transaction, as in Postgres.
 - **Prepared queries,** which most drivers use: named or not, with parameters and results as text or binary, results fetched in parts, and pipelines. `PREPARE`, `EXECUTE`, `DEALLOCATE` and `DISCARD` work as SQL too (`docs/prepared.md`).
+- **`LISTEN` and `NOTIFY`,** so that sessions can tell each other that something changed. A listener that's too slow is cut off, and never holds up others (`docs/notify.md`).
 - **Cursors:** `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `WITH HOLD` (`docs/cursors.md`).
 - **`COPY`** between a table or a query and the client, as text, CSV, binary or JSON (out only), with all of Postgres 19's options. `\copy` in `psql` and `copy()` in psycopg use it.
 - **Ctrl-C** (`57014`), also while a statement waits for a row.
