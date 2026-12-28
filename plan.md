@@ -40,6 +40,12 @@ The user wants to hear of each of these when it's made, and can change any of th
   - Until `GRANT` works, users can only be made as `SUPERUSER`, because one that's said to have few rights and has all is worse than an error.
   - From outside, a wrong password can't be told from a name that doesn't exist. Only SCRAM, no MD5: Postgres is giving that up too.
   - A dump leaves out users, as `pg_dump` does.
+- **Owners and grants** (2026-12-28, S6-13d).
+  - Sessions, owners and grants go by a user's number, never by the name, so a rename or a new user of the same name changes nobody's rights.
+  - Only what's unusual is written down: an object without a row belongs to the database's owner and has a new one's rights. Old files need no change, and a database with one user pays nothing.
+  - Changes of users and memberships wait for each other. Stock lets two at once make a circle.
+  - A dump leaves out owners and grants and warns of it, since the users aren't in it either and a new file has none.
+  - Postgres's own schemas and tables, `public` aside, can't change owner (`0A000`), and `public` belongs to the database's owner, not to the made-up role `pg_database_owner`.
 - **`VACUUM` does nothing and `VACUUM FULL` is refused.**
 - **One file is one database,** and other names are refused.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.

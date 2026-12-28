@@ -835,10 +835,11 @@ Before step 5, because everything should work before we test connections and spe
 - note: `pkg/scram`, `pkg/catalog/roles.blood`, `pkg/front/password.blood`, `docs/server.md`. `scripts/login-check.sh` uses real clients. `\du` needs the view `pg_roles`, which waits for S4-3c. `CONNECTION LIMIT` is kept but not followed.
 
 ### S6-13d Owners, `GRANT` and `REVOKE`
-- status: todo
+- status: doing
 - deps: S6-13
 - do: owners of tables, schemas and sequences (`OWNER TO`, `ALTER DEFAULT PRIVILEGES`), `GRANT` and `REVOKE` of rights and of roles, `SET ROLE`, roles in roles, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and users that aren't superusers. `has_table_privilege` and its like answer for real. Rights are checked when a statement is planned, and kept plans are checked again when rights change.
 - done when: with random users, rights and statements, each gets what stock gives them, `42501` at the same places, and nobody reads or changes what they may not, also through `COPY`, `RETURNING`, error messages, kept plans and foreign keys.
+- note: the first piece landed: owners, `OWNER TO`, `REASSIGN OWNED`, `DROP OWNED`, `SET ROLE`, `SET SESSION AUTHORIZATION`, roles in roles (`pkg/catalog/deeds.blood`, `bonds.blood`, `Session.act_as`). The parser reads all of `GRANT`. **Users without `SUPERUSER` stay refused (`refuse_ordinary`) until every way to read or change something checks rights.** Left: rights on objects and their defaults, `has_*_privilege`, the checks, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and `FORMAT` must go up before the first limited user can exist.
 
 ### S6-13e TLS
 - status: todo
