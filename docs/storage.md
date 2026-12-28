@@ -149,6 +149,16 @@ An update that changes a row's primary key deletes it under the old key and inse
 - **Nothing it needs can be gone,** because the first snapshot is still held (R13), and everything it reads is newer than that. It keeps its place when it has to stop.
 - **It costs one look into history for each change since the first snapshot,** and only for rows that someone changed under us. A row that went back and forth between two keys many times in between makes it read the same versions again for every move.
 
+### Keys that others need
+
+A foreign key needs the row that it refers to until the transaction ends, but not the rest of that row (`pkg/store/keeps.blood`). So a transaction can **keep a key**: any number of them can keep the same one, others can change the row's other columns, and whoever wants to delete the row or move it waits.
+
+- It's in memory only, as a hash of the tree and the key, because a crash ends every transaction. Two keys with one hash only make someone wait for nothing.
+- **R48. A key is kept in the same step that sees the row, with its leaf locked, and a delete or a move asks for keepers with the leaf locked too.** So one of the two always comes first. A row that an open transaction added isn't there yet, and one that it deleted makes the keeper wait.
+- **R49. A keeper that commits counts until its commit is flushed.** Before that no snapshot shows the row that needs the key, so whoever deletes the other one couldn't find it.
+- **R50. A key is kept until the transaction ends or goes back to before the change that needed it.** Undoing a change gives up what was kept right after it. If all keys of a tree are kept instead (R51), that goes with the first of them.
+- **R51. The number of keys is limited** by memory: 64 to 16,384 for each transaction. Past that it keeps every key of the tree where it has the most, and then nobody else can delete anything there until it ends.
+
 ### Changes that belong to no transaction
 
 A sequence's next number must move on at once for everybody, and rolling back mustn't bring it back. So `Store.overwrite` gives a row another body outside any transaction.
@@ -387,6 +397,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 | Creating and changing tables too | The catalog is ordinary rows, and whole trees are made and dropped with the transaction (R29 to R31) |
 | A commit that breaks a rule changes nothing | Checked before the commit record; rollback uses history |
 | Read committed and repeatable read | Snapshots, history, R3, R13, R14, R41, R42 |
+| No row refers to one that isn't there | R48, R49, `pkg/run/bonds.blood` |
 | Refuse levels we don't have | Not storage's job: S2-7 and S3-4 |
 | Confirmed means on disk | R1, R2, R10 |
 | A number from a sequence never comes twice | R46, R47 |

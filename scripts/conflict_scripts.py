@@ -1,5 +1,10 @@
 """Scripts with INSERT .. ON CONFLICT for sql_diff.py: some chosen ones, and random ones, also with clients that wait for each other."""
 
+import re
+
+import foreign_scripts
+from foreign_scripts import SEE, kid
+
 T = "create table t (a int primary key, b int unique, c text, d int default 7)"
 ROWS = "insert into t values (1, 10, 'x'), (2, 20, 'y'), (3, null, 'z')"
 ALL = "select * from t order by a"
@@ -148,7 +153,48 @@ def statement(r, targets):
     return out + (r.choice([" returning *", " returning old.*, new.*", " returning a, b"]) if r.random() < 0.5 else "")
 
 
+FOREIGN = [
+    # what's looked after is the row as it went in, or was changed; one that's left out needs nothing
+    kid("") + ["insert into k values (1, 9) on conflict do nothing", "insert into k values (5, 9) on conflict do nothing", "insert into k values (1, 9) on conflict (i) do update set a = 3", "insert into k values (1, 3) on conflict (i) do update set a = 9", "insert into k values (1, 9) on conflict (i) do update set a = excluded.a where k.a is null", "insert into k values (4, 9) on conflict (i) do update set a = excluded.a where k.a is null", "insert into k values (5, 3), (1, 3), (6, 9) on conflict (i) do update set a = excluded.a"] + SEE,
+    kid("") + ["insert into p values (1, 11, 'new') on conflict (a) do update set b = excluded.b, c = excluded.c", "insert into p values (1) on conflict (a) do update set a = 7", "insert into p values (3) on conflict (a) do update set a = 7", "insert into p values (1) on conflict (a) do update set a = p.a returning old.a, new.a"] + SEE,
+    kid(" on update restrict") + ["insert into p values (1) on conflict (a) do update set a = 7", "insert into p values (3) on conflict (a) do update set a = 7"] + SEE,
+    kid(" on update cascade") + ["insert into p values (1), (3), (9) on conflict (a) do update set a = p.a + 10 returning *", "insert into p values (2, 5), (5, 6) on conflict (a) do update set a = excluded.b", "insert into p values (5) on conflict (a) do update set a = 2"] + SEE,
+    kid(" on update set null") + ["insert into p values (1), (2) on conflict (a) do update set a = p.a + 10"] + SEE,
+    kid(" on update cascade") + ["begin", "savepoint x", "insert into p values (1) on conflict (a) do update set a = 7", "insert into k values (1, 7) on conflict (i) do update set a = 2", "rollback to x", "insert into k values (8, 1), (3, 3) on conflict (i) do update set a = excluded.a", "commit"] + SEE,
+    ["create table t (a int primary key, up int references t on update cascade)", "insert into t values (1, 1), (2, 1), (3, 2)", "insert into t values (4, 5), (5, 4), (1, 5) on conflict (a) do update set up = excluded.up", "insert into t values (2, 3) on conflict (a) do update set a = 20, up = 20", "insert into t values (6, 7), (1, 1) on conflict (a) do update set a = 7", "insert into t values (1) on conflict (a) do update set up = 99", ALL],
+    # with others at work
+    kid("") + ["begin", "insert into k values (1, 3) on conflict (i) do update set a = excluded.a", "@2 insert into p values (3) on conflict (a) do update set c = 'other'", "@2 insert into p values (3) on conflict (a) do update set a = 33", "commit"] + SEE,
+    kid("") + ["begin", "insert into k values (5, 3)", "@2 insert into p values (3) on conflict (a) do update set a = 33", "rollback"] + SEE,
+    kid(" on update cascade") + ["begin", "insert into k values (5, 3)", "@2 insert into p values (3) on conflict (a) do update set a = 33, c = 'q' returning *", "commit"] + SEE,
+    kid(" on update cascade") + ["begin", "insert into p values (2) on conflict (a) do update set a = 22", "@2 insert into k values (3, 1) on conflict (i) do update set i = 33", "@3 insert into k values (9, 22) on conflict do nothing", "commit"] + SEE,
+    kid("") + ["begin", "delete from p where a = 3", "@2 insert into k values (5, 3) on conflict do nothing", "@3 insert into k values (5, 1) on conflict (i) do update set a = 2", "commit"] + SEE,
+    kid("") + ["begin", "delete from p where a = 3", "@2 insert into k values (5, 3) on conflict (i) do update set a = 2", "@3 insert into k values (5, 1) on conflict do nothing", "rollback"] + SEE,
+    kid("") + ["begin", "insert into p values (8)", "@2 insert into p values (8) on conflict do nothing", "commit", "@2 insert into k values (8, 8) on conflict do nothing"] + SEE,
+    kid("") + ["begin", "insert into p values (1) on conflict (a) do update set c = 'q' where false", "@2 insert into k values (8, 1) on conflict do nothing", "@2 delete from p where a = 1", "commit"] + SEE,
+    kid("") + ["begin isolation level repeatable read", "select count(*) from k", "@2 insert into k values (5, 3)", "insert into p values (3) on conflict (a) do update set a = 33", "rollback"] + SEE,
+    kid("") + ["begin isolation level repeatable read", "select count(*) from k", "@2 delete from p where a = 3", "insert into k values (5, 3) on conflict do nothing", "rollback"] + SEE,
+]
+
+
+def related(r):
+    """Tables that refer to each other, where what's inserted may be there."""
+    def upsert(m):
+        t = m[2]
+        k = r.random()
+        if k < 0.2:
+            return m[0]
+        if k < 0.35:
+            return m[0] + " on conflict do nothing"
+        change = r.choice(["b = excluded.b", "x = excluded.x, y = excluded.y", "a = %s.a + 6" % t, "a = %d" % r.randint(1, 9), "x = %s.y, y = %s.x" % (t, t), "a = excluded.x", "x = excluded.a", "b = %s.b" % t, "x = default", "a = %s.a, x = excluded.y" % t])
+        return m[0] + " on conflict (%s) do %s" % (r.choice("aaaab"), r.choice(["nothing", *["update set " + change] * 5, "update set %s where %s.b is null" % (change, t)]))
+    return [re.sub(r"^((?:@\d )?insert into (\w) values .*)$", upsert, x) for x in foreign_scripts.script(r)]
+
+
 def script(r):
+    return related(r) if r.random() < 0.3 else upserts(r)
+
+
+def upserts(r):
     table, targets = r.choice(TABLES)
     out, targets = [table], list(targets)
     for on_what, named in r.sample(INDEXES, r.choice([0, 0, 1, 1, 2]) if targets else r.choice([1, 2, 3])):
@@ -182,3 +228,6 @@ def script(r):
         else:
             out.append("@%d %s" % (who, statement(r, targets)))
     return out + ["@%d commit" % i for i in (1, 2, 3, 1, 2, 3)] + [all_of_it]
+
+
+CHOSEN += FOREIGN

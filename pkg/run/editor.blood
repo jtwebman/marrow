@@ -27,11 +27,16 @@ priv enum Doing {
     /// Makes sure nobody else changes the row while its long values are stored.
     Lock
     Row
+    /// The row mustn't be there. That's only sure if nobody is about to delete it.
+    Refuse
     /// Takes the row from its old key.
     Leave
     /// Stores it under the new one, which must be the very next change (R42).
     Move
     Entries { next: u64, step: Upkeep }
+    /// Looks after the foreign keys that refer to it, and then those that it has. A row that refers to itself can be put
+    /// right by the first.
+    Refer { next: u64 }
     Return { next: u64 }
 }
 
@@ -69,6 +74,8 @@ struct Editor {
     /// The one before that, while the row is looked for.
     before: Option<store.Snapshot>
     trail: store.Trail
+    /// How far keeping the key of a row has come that mustn't be there.
+    vow: Option<store.Keeping>
     /// Keys under which the statement put a row that isn't the one its snapshot shows there.
     taken: std.BTreeMap<Vec<u8>, bool>
     taken_size: u64
@@ -87,18 +94,28 @@ struct Editor {
 
 /// How a statement sees the database: its snapshot, and whether the whole transaction keeps to that one.
 @derive(Copy)
-pub struct Sight { pub at: store.Snapshot, pub is_kept: bool, pub until: u64 }
+pub struct Sight {
+    pub at: store.Snapshot
+    pub is_kept: bool
+    pub until: u64
+    /// For what a foreign key does in a transaction that keeps to one snapshot: that one. `at` is a newer one, because it
+    /// has to find every row, and one that the transaction doesn't see can't be changed.
+    pub base: Option<store.Snapshot> = .None
+}
+
+/// The snapshot that must show a row as it is for it to be changed.
+priv fn Sight.judge(x: Sight, seen: store.Snapshot) -> Option<store.Snapshot> { .Some(x.base ?? seen) }
 
 /// What a new key is judged by. One that was given up since that snapshot can't be taken: the transaction would see two
 /// rows with it, as it does in Postgres.
-fn Sight.kept(x: Sight) -> Option<store.Snapshot> { if x.is_kept { .Some(x.at) } else { .None } }
+fn Sight.kept(x: Sight) -> Option<store.Snapshot> { if x.is_kept { .Some(x.base ?? x.at) } else { .None } }
 
 fn lost_to(what: str) -> expr.Error { refused("40001", "could not serialize access due to concurrent $what") }
 
 fn Editor.idle() -> Editor {
     Editor {
         begun: false, is_told: false, scan: Scan.nothing(), by_key: false, finding: false, found: Spool.new(), has_key: false, matches: [], is_sure: false, doing: .Find, key: [], body: [], c: Current.new()
-        new_key: [], new_body: [], fresh: .None, before: .None, trail: store.Trail.new([]), taken: std.BTreeMap.new<Vec<u8>, bool>(), taken_size: 0, stowed: Stowed.new(), filter: expr.Machine.idle(), set: [], generated: [], checks: [], returning: [], old: [], new: [], row: [], done: 0
+        new_key: [], new_body: [], fresh: .None, before: .None, trail: store.Trail.new([]), vow: .None, taken: std.BTreeMap.new<Vec<u8>, bool>(), taken_size: 0, stowed: Stowed.new(), filter: expr.Machine.idle(), set: [], generated: [], checks: [], returning: [], old: [], new: [], row: [], done: 0
     }
 }
 
@@ -131,7 +148,7 @@ priv fn Editor.let_go(mut g: Editor, s: store.Store) {
 
 /// Changes rows until there are none left, or `out` is full: then it returns true. If it stops, do it again: it goes on
 /// from there.
-fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, e: Edit, x: With, mut memory: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, e: Edit, x: With, mut b: Bonds, mut memory: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
     let shape = e.target.shape
     if !g.begun {
         g.scan = Scan.along(e.path, shape.table.tree, s, mut memory, x)?
@@ -182,7 +199,7 @@ fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.
                 if std.mem.take(mut g.before) is .Some(at) { s.let_go(at) }
                 if g.trail.is_held() { g.doing = .Hold } else { g.turn(shape)? }
             }
-            .Hold => match try s.write(mut w, mut t, shape.table.tree, g.key, .Lock, .Some(v.at)) {
+            .Hold => match try s.write(mut w, mut t, shape.table.tree, g.key, .Lock, sight.judge(v.at)) {
                 .Ok(.Done) => g.turn(shape)?
                 .Ok(.Changed) => g.doing = .Look
                 .Ok(_) => fail damaged(shape.table)
@@ -206,7 +223,8 @@ fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.
                         continue
                     }
                 }
-                g.doing = if g.finding { .Keep } else if e.deletes { .Row } else { .Set { next: 0 } }
+                if e.errand is .Refuses { g.vow = .Some(store.Keeping.new()) }
+                g.doing = if e.errand is .Refuses { .Refuse } else if g.finding { .Keep } else if e.deletes { .Row } else { .Set { next: 0 } }
             }
             .Keep => {
                 g.found.add(s, mut memory, g.key, [])?
@@ -241,7 +259,7 @@ fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.
                 g.doing = if plan.move_out.is_empty() { .Row } else { .Lock }
             }
             .Lock => {
-                let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, .Lock, .Some(v.at))
+                let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, .Lock, sight.judge(v.at))
                 if g.is_mine(wrote, sight, shape)? { g.doing = .Row }
             }
             .Row => {
@@ -253,15 +271,19 @@ fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.
                     }
                 }
                 let what: store.Write = if e.deletes { .Delete } else { .Update { body: g.new_body } }
-                let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, what, .Some(v.at))
+                let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, what, sight.judge(v.at))
                 if g.is_mine(wrote, sight, shape)? { g.doing = .Entries { next: 0, step: .Old } }
             }
+            .Refuse => if g.is_there_to_stay(s, mut w, mut t, sight, v, shape)? {
+                g.done = 1
+                return false
+            }
             .Leave => {
-                let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, .Move { to: g.new_key }, .Some(v.at))
+                let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, .Move { to: g.new_key }, sight.judge(v.at))
                 if g.is_mine(wrote, sight, shape)? { g.doing = .Move }
             }
             .Move => {
-                let seen: Option<store.Snapshot> = if g.taken.contains(g.new_key) { .None } else { .Some(sight.at) }
+                let seen: Option<store.Snapshot> = if g.taken.contains(g.new_key) { .None } else { sight.judge(sight.at) }
                 match s.write(mut w, mut t, shape.table.tree, g.new_key, .Insert { body: g.new_body }, seen)? {
                     .Done => ()
                     .Changed => {
@@ -275,14 +297,18 @@ fn Editor.step(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.
                 g.doing = .Entries { next: 0, step: .Old }
             }
             .Entries { next, step } => {
-                if next == e.target.indexes.len() {
-                    g.row.clear()
-                    if e.deletes { for i in 0..g.c.changed.len() { g.c.changed[i] = .Some(.Null) } }
-                    g.c.shows_changed = !e.deletes
-                    g.doing = .Return { next: 0 }
-                } else {
-                    g.change_entry(s, mut w, mut t, v, sight.kept(), next, step, e, x, mut memory)?
+                if next == e.target.indexes.len() { g.doing = .Refer { next: 0 } } else { g.change_entry(s, mut w, mut t, v, sight.kept(), next, step, e, x, mut memory)? }
+            }
+            .Refer { next } => {
+                let others = shape.table.referrers.len()
+                for i in next..others + e.target.foreign.len() {
+                    g.doing = .Refer { next: i }
+                    if i < others { g.lose(s, v, shape.table.referrers[i], e, mut b, mut memory)? } else { g.refer(s, mut w, mut t, v, sight, e.target.foreign[i - others], e, x, mut b, mut memory)? }
                 }
+                g.row.clear()
+                if e.deletes { for i in 0..g.c.changed.len() { g.c.changed[i] = .Some(.Null) } }
+                g.c.shows_changed = !e.deletes
+                g.doing = .Return { next: 0 }
             }
             .Return { next } => {
                 if e.returned is .Some(y) {
@@ -423,9 +449,10 @@ priv fn Editor.finish_row(mut g: Editor, s: store.Store) {
 /// Whether the row was still as the snapshot shows it. If not, it has to be looked at again.
 ///
 /// Also if someone is changing what's under its key, before waiting for them: the row may have left, and the one that's
-/// there now is none of our business.
+/// there now is none of our business. If it was looked at just now, it's a row that refers to it that keeps it from going,
+/// and that's all there can be if it was locked before (`give`).
 priv fn Editor.is_mine(mut g: Editor, got: Result<store.Wrote, store.Stop>, sight: Sight, shape: Shape) -> bool fails { store.Stop, expr.Error } {
-    let is_free = !(got is .Err(.Wait { .. })) || sight.is_kept
+    let is_free = !(got is .Err(.Wait { .. })) || sight.is_kept || g.is_told || g.fresh.is_some()
     if is_free {
         match got? {
             .Done => return true
@@ -434,6 +461,33 @@ priv fn Editor.is_mine(mut g: Editor, got: Result<store.Wrote, store.Stop>, sigh
         }
     }
     g.doing = .Look
+    false
+}
+
+/// Keeps the row's key, and then looks at the row once more. True if it's still the same. It doesn't matter whether others
+/// are changing the rest of it: a statement that fails needn't wait for them.
+priv fn Editor.is_there_to_stay(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, v: store.View, shape: Shape) -> bool fails { store.Stop, expr.Error } {
+    if g.vow is .Some(vow) {
+        let k = vow
+        let kept = try s.keep_key(mut w, mut t, shape.table.tree, g.key, v.at, mut k)
+        if kept is .Err(_) { g.vow = .Some(k) }
+        if !kept? {
+            g.finish_row(s)
+            return false
+        }
+        g.vow = .None
+    }
+    let now = s.snapshot(sight.until)
+    let body: Vec<u8> = []
+    let is_there = try s.read(mut w, store.View { at: now, txn: t.id }, shape.table.tree, g.key, mut body)
+    if !(is_there is .Ok(true)) || body == g.body { s.let_go(now) }
+    if !is_there? { fail damaged(shape.table) }
+    if body == g.body { return true }
+    // Someone else's change was committed in between.
+    g.let_go(s)
+    g.fresh = .Some(now)
+    std.mem.swap(mut g.body, mut body)
+    g.turn(shape)?
     false
 }
 
@@ -522,6 +576,48 @@ priv fn Editor.change_entry(mut g: Editor, s: store.Store, mut w: store.Worker, 
             g.doing = after
         }
     }
+}
+
+/// What some columns had, or will have.
+priv fn Editor.version(mut g: Editor, s: store.Store, v: store.View, shape: Shape, columns: [u32], is_new: bool, mut memory: Purse) -> Vec<types.Value> fails { store.Stop, expr.Error } {
+    g.c.shows_changed = is_new
+    g.c.values(s, v, shape, g.body, columns, mut memory)?
+}
+
+/// Looks after one of the row's own foreign keys.
+priv fn Editor.refer(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, sight: Sight, rule: u64, e: Edit, x: With, mut b: Bonds, mut memory: Purse) fails { store.Stop, expr.Error } {
+    if e.deletes { return }
+    let shape = e.target.shape
+    let columns = shape.table.rules[rule].columns
+    let differs = e.errand is .Refers
+    if e.sets_any(columns) {
+        let new = g.version(s, v, shape, columns, true, mut memory)?
+        if !differs {
+            let old = g.version(s, v, shape, columns, false, mut memory)?
+            for i in 0..old.len() { differs = differs || b.differs(s, old[i], new[i])? }
+        }
+        if differs {
+            b.refer(s, mut w, mut t, shape.table, rule, new, g.new_key, sight, x.env)?
+            return
+        }
+    }
+    if g.new_key != g.key && b.unsure > 0 { b.follow(s, shape.table, rule, g.new_key)? }
+}
+
+/// Looks after a foreign key that refers to the row.
+priv fn Editor.lose(mut g: Editor, s: store.Store, v: store.View, r: catalog.Referrer, e: Edit, mut b: Bonds, mut memory: Purse) fails { store.Stop, expr.Error } {
+    if !e.deletes && !e.sets_any(r.columns) { return }
+    let shape = e.target.shape
+    let values = g.version(s, v, shape, r.columns, false, mut memory)?
+    for x in values { if x.is_null() { return } }
+    if !e.deletes {
+        let new = g.version(s, v, shape, r.columns, true, mut memory)?
+        let differs = false
+        for i in 0..new.len() { differs = differs || b.differs(s, values[i], new[i])? }
+        if !differs { return }
+        for x in new { values.push(x.clone()) }
+    }
+    b.lose(s, shape.table.id, r.rule, values, e.deletes)?
 }
 
 fn Edit.sets_any(e: Edit, columns: Vec<u32>) -> bool {

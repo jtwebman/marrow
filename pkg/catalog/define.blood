@@ -34,7 +34,7 @@ pub struct Notice {
     pub context: str = ""
 }
 
-priv struct Definition { options: str, columns: Vec<Column>, rules: Vec<Rule>, sequences: Vec<Made>, notices: Vec<Notice> }
+priv struct Definition { options: str, columns: Vec<Column>, rules: Vec<Rule>, foreign: Vec<AskedForeign>, sequences: Vec<Made>, notices: Vec<Notice> }
 
 /// A sequence for one of the table's columns, which doesn't have its number yet.
 priv struct Made { column: u64, always: Option<bool>, sequence: Sequence, start: Position }
@@ -44,6 +44,8 @@ priv struct Numbered { column: u64, always: Option<bool>, options: sql.List<sql.
 
 /// A primary key or unique constraint as asked for.
 priv struct Key { name: Option<str>, primary: bool, columns: Vec<str>, nulls_distinct: bool, options: sql.List<sql.Setting>, at: u32 }
+
+priv struct Reference { name: Option<str>, columns: Vec<str>, key: sql.ForeignKey }
 
 priv struct NotNull { name: Option<str>, column: str }
 
@@ -57,6 +59,7 @@ priv struct Defining {
     keys: Vec<Key>
     checks: Vec<sql.Constraint>
     not_nulls: Vec<NotNull>
+    foreign: Vec<Reference>
     numbered: Vec<Numbered>
     sequences: Vec<Made>
     /// The names of relations this statement makes.
@@ -77,7 +80,7 @@ priv fn is_system_column(name: str) -> bool { SYSTEM_COLUMNS.contains(name) }
 priv fn define(ast: sql.Ast, c: sql.CreateTable, session: Session, schema: str, table: str, most: u64, mut facts: Facts) -> Definition fails { expr.Error } {
     let session = session.clone()
     session.env.most = most
-    let d = Defining { ast, session, schema: schema.clone(), table: table.clone(), columns: [], defaults: [], keys: [], checks: [], not_nulls: [], numbered: [], sequences: [], made: std.BTreeSet.new<str>(), warnings: [], places: std.BTreeMap.new<str, u64>(), names: std.BTreeSet.new<str>(), passes: std.BTreeMap.new<str, u64>() }
+    let d = Defining { ast, session, schema: schema.clone(), table: table.clone(), columns: [], defaults: [], keys: [], checks: [], not_nulls: [], foreign: [], numbered: [], sequences: [], made: std.BTreeSet.new<str>(), warnings: [], places: std.BTreeMap.new<str, u64>(), names: std.BTreeSet.new<str>(), passes: std.BTreeMap.new<str, u64>() }
     // Columns and constraints in the order they were written.
     let (i, k) = (0u32, 0u32)
     while i < c.columns.len || k < c.constraints.len {
@@ -104,10 +107,11 @@ priv fn define(ast: sql.Ast, c: sql.CreateTable, session: Session, schema: str, 
     d.add_checks(mut rules, mut facts)?
     d.add_not_nulls(mut rules, mut facts)?
     d.add_keys(mut rules, mut facts)?
+    let foreign = d.name_foreign(mut facts)?
     let notices: Vec<Notice> = []
     // Postgres looks each type up twice, and so warns twice.
     for _ in 0..2 { for w in d.warnings { notices.push(Notice { warning: true, code: "22023", message: w.clone() }) } }
-    Definition { options, columns: d.columns, rules, sequences: d.sequences, notices }
+    Definition { options, columns: d.columns, rules, foreign, sequences: d.sequences, notices }
 }
 
 // ---- columns ----
@@ -127,11 +131,13 @@ priv fn Defining.add_column(mut d: Defining, c: sql.Column) fails { expr.Error }
     let default: Option<sql.Constraint> = .None
     let numbered: Option<Numbered> = .None
     let generated: Option<sql.Constraint> = .None
+    let about = Attributed {}
     let two_ways = "for column \"$name\" of table \"${d.table}\""
     for i in 0..c.constraints.len {
         let r = d.ast.constraint(d.ast.item(c.constraints, i))
         let at = d.ast.position(r.at)
         let given: Option<str> = given_name(d.ast, r)
+        if !(r.rule is .Attribute(_)) { about = Attributed { is_foreign: r.rule is .Foreign { .. }, is_key: r.rule is .Unique { .. } | .PrimaryKey { .. } } }
         match r.rule {
             .Null => {
                 if not_null == .Some(true) || is_key { fail refused_at("42601", conflict, at) }
@@ -172,7 +178,8 @@ priv fn Defining.add_column(mut d: Defining, c: sql.Column) fails { expr.Error }
                 if !stored { fail unsupported("virtual generated columns, only STORED ones", at) }
                 generated = .Some(r)
             }
-            .Foreign { .. } | .Attribute(_) => fail unsupported("foreign keys", at)
+            .Foreign { key } => d.foreign.push(Reference { name: given, columns: [name.clone()], key: d.ast.foreign_key(key) })
+            .Attribute(a) => d.set_attribute(a, mut about, at)?
         }
         if numbered.is_some() && default.is_some() { fail refused_at("42601", "both default and identity specified $two_ways", at) }
         if default.is_some() && generated.is_some() { fail refused_at("42601", "both default and generation expression specified $two_ways", at) }
@@ -262,7 +269,11 @@ priv fn Defining.add_rule(mut d: Defining, r: sql.Constraint) fails { expr.Error
         .Unique { columns, nulls_distinct, options } => d.keys.push(Key { name: given, primary: false, columns: d.names(columns), nulls_distinct, options, at })
         .PrimaryKey { columns, options } => d.keys.push(Key { name: given, primary: true, columns: d.names(columns), nulls_distinct: true, options, at })
         .Null | .Default { .. } | .Identity { .. } | .Generated { .. } => ()
-        .Foreign { .. } | .Attribute(_) => fail unsupported("foreign keys", at)
+        .Foreign { key } => {
+            let k = d.ast.foreign_key(key)
+            d.foreign.push(Reference { name: given, columns: d.names(k.columns), key: k })
+        }
+        .Attribute(_) => fail refused_at("42601", "misplaced DEFERRABLE clause", at)
     }
 }
 
@@ -463,6 +474,49 @@ priv fn joined(columns: Vec<str>) -> str {
 
 priv fn no_class(of: str) -> expr.Error {
     hinted(refused("42704", "data type $of has no default operator class for access method \"btree\""), "You must specify an operator class for the index or define a default operator class for the data type.")
+}
+
+// ---- foreign keys ----
+
+/// What DEFERRABLE and the like have said so far of the constraint they follow.
+@derive(Copy)
+priv struct Attributed { is_foreign: bool = false, is_key: bool = false, deferrable: Option<bool> = .None, deferred: Option<bool> = .None }
+
+priv fn Defining.set_attribute(mut d: Defining, a: sql.Attribute, mut about: Attributed, at: u32) fails { expr.Error } {
+    let says_when = a is .InitiallyDeferred | .InitiallyImmediate
+    if !about.is_foreign && !about.is_key {
+        fail refused_at("42601", "misplaced ${match a { .Deferrable => "DEFERRABLE", .NotDeferrable => "NOT DEFERRABLE", .InitiallyDeferred => "INITIALLY DEFERRED", .InitiallyImmediate => "INITIALLY IMMEDIATE" }} clause", at)
+    }
+    if says_when {
+        if about.deferred.is_some() { fail refused_at("42601", "multiple INITIALLY IMMEDIATE/DEFERRED clauses not allowed", at) }
+        about.deferred = .Some(a is .InitiallyDeferred)
+    } else {
+        if about.deferrable.is_some() { fail refused_at("42601", "multiple DEFERRABLE/NOT DEFERRABLE clauses not allowed", at) }
+        about.deferrable = .Some(a is .Deferrable)
+    }
+    let deferred = about.deferred ?? false
+    if deferred && about.deferrable == .Some(false) { fail refused_at("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE", at) }
+    if !deferred && about.deferrable != .Some(true) { return }
+    if about.is_key { fail unsupported("deferrable unique constraints and primary keys", at) }
+    let last = d.foreign.len() - 1
+    d.foreign[last].key.deferrable = true
+    d.foreign[last].key.deferred = deferred
+}
+
+/// Postgres makes these once all the rest is there, so only now do they get their names.
+priv fn Defining.name_foreign(mut d: Defining, mut facts: Facts) -> Vec<AskedForeign> fails { expr.Error } {
+    let out: Vec<AskedForeign> = []
+    let all = d.foreign.clone()
+    for r in all {
+        if r.key.deferrable { fail unsupported("deferrable foreign keys", 0) }
+        let name = if r.name is .Some(given) {
+            if d.names.contains(given) { fail refused("42710", "constraint \"$given\" for relation \"${d.table}\" already exists") }
+            given.clone()
+        } else { d.pick_rule_name(joined(r.columns), "fkey", mut facts) }
+        let _ = d.names.insert(name.clone())
+        out.push(AskedForeign { name, columns: r.columns.clone(), key: r.key })
+    }
+    out
 }
 
 // ---- names nobody gave ----

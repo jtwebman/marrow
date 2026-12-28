@@ -15,6 +15,7 @@ from decimal import Decimal
 import aggregate_scripts
 import ask_scripts
 import conflict_scripts
+import foreign_scripts
 import group_scripts
 import sub_scripts
 import with_scripts
@@ -595,11 +596,11 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "rows": rows_scripts, "conflicts": conflict_scripts}.get("".join(sys.argv[5:6]))
+    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "foreign": foreign_scripts, "rows": rows_scripts, "conflicts": conflict_scripts}.get("".join(sys.argv[5:6]))
     if only:
         return only.CHOSEN + getattr(only, "CROWDS", []) + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script] + [conflict_scripts.script] * 3
-    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + conflict_scripts.CHOSEN + system_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + conflict_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script] + [conflict_scripts.script] * 3 + [foreign_scripts.script] * 3
+    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + conflict_scripts.CHOSEN + system_scripts.CHOSEN + foreign_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + conflict_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -970,6 +971,8 @@ def allowed(statement, a, b, before, script):
         return "a taken key is told at once"
     if (b.startswith("err\t40P01") or a == "waits" and b.startswith("ok\tUPDATE")) and someone_is_halfway(before, script):
         return "goes by what a waiting statement has changed already"
+    if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"}:
+        return "the first of several rows that can't be"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
