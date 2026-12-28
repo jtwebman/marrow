@@ -294,7 +294,17 @@ No zeros are written ahead of a change. A full disk may stop every change, delet
 
 ### What this costs
 
-COSTS
+All files of a database together, with 8 KB pages, after closing it:
+
+| | Before | Now |
+|---|---|---|
+| new | 9.1 MB | 1.2 MB |
+| one small table | 11.1 MB | 1.3 MB |
+| and one change | 11.1 MB | 1.4 MB |
+| 10 MB of rows | 37 MB | 34 MB |
+| 100 MB of rows | 144 MB | 131 MB |
+
+With nothing set aside, the new one takes 0.2 MB, and 0.4 MB with a table and a row. Most of what 10 MB of rows take beyond themselves is the log, which grows until the first checkpoint, after 16 MB.
 
 **What it doesn't cover:**
 
