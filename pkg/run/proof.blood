@@ -1,0 +1,153 @@
+/// Making sure that the rows a table has already keep to what ALTER TABLE asks of them from now on.
+///
+/// The table is held until the transaction ends, so a row that was looked at stays as it was.
+namespace run
+
+struct Proof {
+    shape: Shape
+    /// The columns that mustn't be null.
+    nulls: Vec<u32>
+    checks: Vec<Check>
+    machines: Vec<expr.Machine>
+    sweep: Sweep
+    /// To look at the rows as they were in this snapshot instead. A mistake there is another transaction's doing.
+    kept: Option<store.Snapshot>
+    c: Current
+    /// Whether `c` has turned to the sweep's row, and how many of `checks` that row passed.
+    turned: bool
+    passed: u64
+    purse: Purse
+    /// What the programs take.
+    weight: u64
+}
+
+/// `nulls` are columns, and `checks` the places of constraints.
+fn Proof.new(s: store.Store, t: catalog.Table, nulls: Vec<u32>, checks: Vec<u64>, kept: Option<store.Snapshot>, most_memory: u64) -> Proof fails { expr.Error } {
+    let x = Proof { shape: Shape.new(t)?, nulls: nulls.clone(), checks: [], machines: [], sweep: Sweep.new(t.tree), kept, c: Current.new(), turned: false, passed: 0, purse: Purse.new(most_memory), weight: 0 }
+    if (try x.prepare(s, t, checks)) is .Err(e) {
+        x.close(s)
+        fail e
+    }
+    x
+}
+
+priv fn Proof.prepare(mut x: Proof, s: store.Store, t: catalog.Table, checks: [u64]) fails { expr.Error } {
+    for i in checks {
+        let program = paid_check(s, t, t.rules[i], mut x.purse)?
+        x.weight += program.weight()
+        x.machines.push(expr.Machine.new(program, []))
+        x.checks.push(Check { name: t.rules[i].name.clone(), program: move program, holds: true })
+    }
+}
+
+/// Makes a check's program with memory that's asked for first. It has to be guessed: if it's too little, try again with
+/// more.
+priv fn paid_check(s: store.Store, t: catalog.Table, r: catalog.Rule, mut p: Purse) -> expr.Program fails { expr.Error } {
+    let most = TO_PLAN
+    loop {
+        p.must(s, most)?
+        let got = try t.check_program(r, most)
+        p.give(most)
+        match move got {
+            .Ok(.Some(x)) => {
+                p.must(s, x.weight())?
+                return move x
+            }
+            .Ok(.None) => fail damaged(t)
+            .Err(e) => if e.code != "53200" { fail e }
+        }
+        most *= 4
+    }
+}
+
+/// Goes on until all rows were seen, or says which rule one breaks. If it stops, do it again.
+fn Proof.attempt(mut x: Proof, s: store.Store, mut w: store.Worker, txn: u64, until: u64, env: types.Env) -> Option<expr.Error> fails { store.Stop } {
+    try {
+        while !x.look(s, mut w, txn, until, With { params: [], env: env.clone(), most_memory: 0 })? {}
+        .None
+    } catch {
+        e: expr.Error => .Some(e)
+        _ => ?
+    }
+}
+
+/// False after it had to begin a row again.
+priv fn Proof.look(mut x: Proof, s: store.Store, mut w: store.Worker, txn: u64, until: u64, how: With) -> bool fails { store.Stop, expr.Error } {
+    if x.kept is .Some(at) {
+        x.read_rows(s, mut w, store.View { at, txn }, how)?
+        return true
+    }
+    let v = x.sweep.view(s, txn, until)
+    x.read_rows(s, mut w, v, how) catch {
+        store.Stop.TimedOut => {
+            x.sweep.renew(s)
+            x.end_row()
+            return false
+        }
+        store.Stop.Again => {
+            x.sweep.let_go(s)
+            fail store.Stop.Again
+        }
+        e => fail e
+    }
+    x.sweep.let_go(s)
+    true
+}
+
+priv fn Proof.end_row(mut x: Proof) {
+    x.turned = false
+    x.passed = 0
+    x.c.let_go()
+    x.purse.end_row()
+}
+
+priv fn Proof.read_rows(mut x: Proof, s: store.Store, mut w: store.Worker, v: store.View, how: With) fails { store.Stop, expr.Error } {
+    while x.sweep.scan.ready(s, mut w, v)? {
+        let .Some(body) = x.sweep.scan.body() else { fail damaged(x.shape.table) }
+        if !x.turned {
+            let empty = x.shape.first_null(body, x.nulls)?
+            if empty is .Some(column) { fail if x.kept is .Some(_) { lost_to("update") } else { nulls_in(x.shape.table, column) } }
+            x.c.turn_to(x.shape, x.sweep.scan.key(), x.checks.len() > 0 && x.shape.key.len() > 0)?
+            x.turned = true
+        }
+        while x.passed < x.checks.len() {
+            let i = x.passed
+            x.c.work_out(s, v, x.shape, body, x.checks[i].program, mut x.machines[i], how, mut x.purse)?
+            if x.machines[i].value(x.checks[i].program) is .Bool(false) { fail broken_by_some(x.shape.table, x.checks[i]) }
+            x.passed += 1
+        }
+        x.end_row()
+        x.sweep.pass()
+        if x.purse.is_tired() { fail .Again }
+    }
+}
+
+/// The first of these columns that has a null in this row.
+fn Shape.first_null(shape: Shape, body: [u8], columns: [u32]) -> Option<u32> fails { expr.Error } {
+    if columns.is_empty() { return .None }
+    let r = (try row.Row.open(shape.layout, body)).ok() ?? fail damaged(shape.table)
+    for column in columns {
+        let field = (try r.field(column.to_u64())).ok() ?? fail damaged(shape.table)
+        if field is .Null || field is .Missing && shape.table.columns[column].missing.is_none() { return .Some(column) }
+    }
+    .None
+}
+
+priv fn nulls_in(t: catalog.Table, column: u32) -> expr.Error {
+    let name = t.columns[column].name.clone()
+    let e = refused("23502", "column \"$name\" of relation \"${t.name}\" contains null values")
+    e.about = [expr.About { schema: t.schema.clone(), table: t.name.clone(), column: name }]
+    e
+}
+
+priv fn broken_by_some(t: catalog.Table, c: Check) -> expr.Error {
+    let e = refused("23514", "check constraint \"${c.name}\" of relation \"${t.name}\" is violated by some row")
+    e.about = [expr.About { schema: t.schema.clone(), table: t.name.clone(), constraint: c.name.clone() }]
+    e
+}
+
+fn Proof.close(mut x: Proof, s: store.Store) {
+    x.sweep.let_go(s)
+    x.purse.give(std.mem.replace(mut x.weight, 0))
+    x.purse.close(s)
+}
