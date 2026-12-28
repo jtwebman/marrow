@@ -1,6 +1,7 @@
 namespace store
 
 priv const LOG_PATH: str = "app.db-wal"
+priv const LOG_OF: LogOf = LogOf { database: 99, page_size: 65536 }
 
 /// Part `part` of `parts` of commit `commit`: its numbers, then bytes worked out from them.
 priv fn log_record(commit: u64, part: u64, parts: u64, len: u64) -> Vec<u8> {
@@ -57,16 +58,16 @@ priv fn append_commit(l: Log, script: u64, commit: u64) {
 
 priv linear struct Both { file: DbFile, writer: Writer, log: Log, log_writer: LogWriter, replay: Replay }
 
-priv fn open_both(random: u32) -> Both needs { std.sys.Fs } fails { Error } {
+priv fn open_both(random: u32, bare: bool) -> Both needs { std.sys.Fs } fails { Error } {
     let Opened { file, writer } = open_file(PATH)?
     errdefer file.close()
     let h = writer.header()
-    let OpenLog { log, writer: log_writer, replay } = open_log(LOG_PATH, h.database, LogStart { from: h.replay_from, epoch: h.epoch }, random)?
+    let OpenLog { log, writer: log_writer, replay } = open_log(LOG_PATH, LogOf { bare, ..LOG_OF }, LogStart { from: h.replay_from, epoch: h.epoch }, random)?
     Both { file: move file, writer, log: move log, log_writer, replay }
 }
 
-priv fn create_both(random: u32) needs { std.sys.Fs } fails { Error } {
-    let OpenLog { log, writer: _, replay: _ } = create_log_of(1, LOG_PATH, 99, random)?
+priv fn create_both(random: u32, bare: bool) needs { std.sys.Fs } fails { Error } {
+    let OpenLog { log, writer: _, replay: _ } = create_log_of(1, LOG_PATH, LogOf { bare, ..LOG_OF }, random)?
     let epoch = log.epoch
     log.close()
     create_file(PATH, NewFile { page_size: 4096, database: 99, log: LogStart { from: FIRST_LSN, epoch } })?.close()
@@ -75,7 +76,7 @@ priv fn create_both(random: u32) needs { std.sys.Fs } fails { Error } {
 /// Commits, with one flush for one to three of them, and checkpoints that let the log be reused. Returns the last commit.
 priv fn log_session(script: u64, session: u64, commits: u64) -> u64 needs { std.sys.Fs, faultdisk.Ledger } fails { Error } {
     let r = std.rand.seeded(std.hash.mix64(script + 1) ^ session)
-    let Both { file, writer, log, log_writer, replay } = open_both(r.next().to_u32())?
+    let Both { file, writer, log, log_writer, replay } = open_both(r.next().to_u32(), is_bare(script, session))?
     defer file.close()
     defer log.close()
     let .Some(last) = read_commits(log, mut replay, writer.header().next_txn - 1)? else {
@@ -96,6 +97,18 @@ priv fn log_session(script: u64, session: u64, commits: u64) -> u64 needs { std.
             faultdisk.Ledger.confirmed(last)
         }
         if r.below(4) == 0 { checkpoint_log(file, mut writer, log, mut log_writer, last)? }
+    }
+    if script & CUTS != 0 {
+        if r.below(4) > 0 { checkpoint_log(file, mut writer, log, mut log_writer, last)? }
+        // So that the next opening needs what's in the regions that are moved.
+        for _ in 0..r.below(3) {
+            last += 1
+            faultdisk.Ledger.started(last)
+            append_commit(log, script, last)
+            let _ = log_writer.flush(log)?
+            faultdisk.Ledger.confirmed(last)
+        }
+        let _ = log_writer.cut_file(log.fd, 99, 1 + r.below(2))?
     }
     last
 }
@@ -120,14 +133,20 @@ priv layer Logged: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
 }
 
 priv fn logged_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error } {
-    create_both(5)?
-    let per = 3 + script / 4 % 4
+    create_both(5, is_bare(script, 0))?
+    let per = 3 + (script >> 8 & 3)
     for session in 1u64..=2 { let _ = log_session(script, session, session * per)? }
 }
 
+/// With this in a script, each session cuts the file at its end.
+priv const CUTS: u64 = 1024
+
+/// From script 4 on, some openings set room aside and some don't.
+priv fn is_bare(script: u64, session: u64) -> bool { script >> (2 + session) & 1 == 1 }
+
 priv fn logged_read(script: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Error } {
     if !io("look", try std.sys.Fs.exists(PATH))? { return .Shows { commits: [] } }
-    let Both { file, writer, log, log_writer: _, replay } = open_both(77)?
+    let Both { file, writer, log, log_writer: _, replay } = open_both(77, is_bare(script, 3))?
     defer file.close()
     defer log.close()
     let .Some(last) = read_commits(log, mut replay, writer.header().next_txn - 1)? else { return .Broken { why: "the log is out of order" } }
@@ -142,6 +161,192 @@ test "every crash and disk fault keeps confirmed records, with records that cros
     provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2, seeds: 1 }).expect_passed() }
 }
 
+/// One of every three kinds of fault, so that the sweeps can run beside each other.
+priv fn third_of_faults(which: u64) -> Vec<faultdisk.Fault> {
+    let some: Vec<faultdisk.Fault> = []
+    let i: u64 = 0
+    for f in faultdisk.Fault.all() {
+        if i % 3 == which { some.push(f) }
+        i += 1
+    }
+    some
+}
+
+test "every crash and disk fault keeps confirmed records with nothing set aside (1 of 3)" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2 + (15 << 2), seeds: 1, faults: third_of_faults(0) }).expect_passed() }
+}
+
+test "every crash and disk fault keeps confirmed records with nothing set aside (2 of 3)" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2 + (15 << 2), seeds: 1, faults: third_of_faults(1) }).expect_passed() }
+}
+
+test "every crash and disk fault keeps confirmed records with nothing set aside (3 of 3)" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2 + (15 << 2), seeds: 1, faults: third_of_faults(2) }).expect_passed() }
+}
+
+test "every crash and disk fault keeps confirmed records when room is set aside only now and then (1 of 3)" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2 + (5 << 2), seeds: 1, faults: third_of_faults(0) }).expect_passed() }
+}
+
+test "every crash and disk fault keeps confirmed records when room is set aside only now and then (2 of 3)" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2 + (5 << 2), seeds: 1, faults: third_of_faults(1) }).expect_passed() }
+}
+
+test "every crash and disk fault keeps confirmed records when room is set aside only now and then (3 of 3)" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2 + (5 << 2), seeds: 1, faults: third_of_faults(2) }).expect_passed() }
+}
+
+test "every crash and disk fault keeps confirmed records when closing cuts the file (1 of 3)" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2 + CUTS, seeds: 1, faults: third_of_faults(0) }).expect_passed() }
+}
+
+test "every crash and disk fault keeps confirmed records when closing cuts the file (2 of 3)" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2 + CUTS, seeds: 1, faults: third_of_faults(1) }).expect_passed() }
+}
+
+test "every crash and disk fault keeps confirmed records when closing cuts the file (3 of 3)" {
+    provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.sweep(faultdisk.Plan { script: 2 + CUTS, seeds: 1, faults: third_of_faults(2) }).expect_passed() }
+}
+
+/// How many regions the file had, how many were moved, and the last commit.
+priv fn cut_after(seed: u64, bare: bool, keep: u64) -> (u64, u64, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let (before, moved, last) = (0u64, 0u64, 0u64)
+    create_both(5, bare)?
+    let r = std.rand.seeded(seed)
+    for session in 0u64..3 {
+        let Both { file, writer, log, log_writer, replay } = open_both(r.next().to_u32(), bare)?
+        defer file.close()
+        defer log.close()
+        assert read_commits(log, mut replay, writer.header().next_txn - 1)? == .Some(last)
+        for _ in 0..8 + r.below(8) {
+            last += 1
+            append_commit(log, 2, last)
+            let _ = log_writer.flush(log)?
+        }
+        checkpoint_log(file, mut writer, log, mut log_writer, last)?
+        last += 1
+        append_commit(log, 2, last)
+        let _ = log_writer.flush(log)?
+        let size = io("measure", try std.sys.Fs.size(log.fd))? >> 20
+        before = std.num.max(before, size)
+        moved += log_writer.cut_file(log.fd, 99, keep)?
+        let needed = log_writer.held.len()
+        std.test.assert_eq("seed $seed, session $session: needs $needed of $size", io("measure", try std.sys.Fs.size(log.fd))? >> 20, std.num.min(std.num.max(needed, keep), size))
+    }
+    (before, moved, last)
+}
+
+test "closing cuts the file down to what the log needs, wherever that was" (seed: u64) {
+    for (bare, keep) in [(false, 1u64), (true, 1), (false, 5)] {
+        provide { std.sys.MemFs } {
+            let (before, moved, last) = cut_after(seed, bare, keep)?
+            std.test.assert_eq("bare: $bare, it had $before regions and $moved were moved", before > 5 && moved > 0, true)
+            let Both { file, writer, log, log_writer: _, replay } = open_both(9, false)?
+            defer file.close()
+            defer log.close()
+            assert read_commits(log, mut replay, writer.header().next_txn - 1)? == .Some(last)
+        }
+    }
+}
+
+/// Leaves a log whose last commits are in regions that cutting moves, and returns the last one.
+priv fn ready_to_cut(bare: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    create_both(5, bare)?
+    let Both { file, writer, log, log_writer, replay: _ } = open_both(6, bare)?
+    defer file.close()
+    defer log.close()
+    for c in 1u64..=16 {
+        append_commit(log, 2, c)
+        let _ = log_writer.flush(log)?
+        if c == 12 { checkpoint_log(file, mut writer, log, mut log_writer, c)? }
+    }
+    16
+}
+
+/// Opens the log and cuts it. With a crash at `at`, unless that's 0. Returns how many regions were moved.
+priv fn cut_with_crash(bare: bool, at: u64, seed: u64, last: u64) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error } {
+    let Both { file, writer, log, log_writer, replay } = open_both(7, bare)?
+    defer file.close()
+    defer log.close()
+    assert read_commits(log, mut replay, writer.header().next_txn - 1)? == .Some(last)
+    if at > 0 { faultdisk.Control.arm(.CutBefore, at, seed) }
+    (try log_writer.cut_file(log.fd, 99, 1)).ok() ?? 0
+}
+
+/// Opens the log, looks whether it ends with commit `last`, and adds another.
+priv fn reads_all(bare: bool, last: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let Both { file, writer, log, log_writer, replay } = open_both(8 + last.to_u32(), bare)?
+    defer file.close()
+    defer log.close()
+    if read_commits(log, mut replay, writer.header().next_txn - 1)? != .Some(last) { return false }
+    // A crash can leave a region there twice, but one place is enough to keep.
+    let kept: Vec<(u64, u64)> = []
+    for h in log_writer.held {
+        if kept.contains((h.head.epoch, h.head.number)) { return false }
+        kept.push((h.head.epoch, h.head.number))
+    }
+    append_commit(log, 2, last + 1)
+    let _ = log_writer.flush(log)?
+    true
+}
+
+test "a power cut at any step of cutting the file loses nothing" {
+    for bare in [false, true] {
+        let steps: u64 = 0
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let last = ready_to_cut(bare)?
+            faultdisk.Control.trace(true)
+            let moved = cut_with_crash(bare, std.u64.MAX, 0, last)?
+            steps = faultdisk.Control.counts().changes
+            // A copy fills its new place, so that it has room for all of it.
+            let whole = faultdisk.Control.ops().filter { o => o.what is .Write && o.len == (1 << 20) - 2 * SECTOR }.len()
+            std.test.assert_eq("bare: $bare, copied whole", (moved > 0, whole), (true, moved))
+        }
+        for at in 1..=steps + 1 {
+            // The new length can also be there without what was written before it, but that's rare.
+            for seed in 0u64..if at > steps { 80 } else { 12 } {
+                provide { faultdisk.Disk, std.sys.SimFs } {
+                    let last = ready_to_cut(bare)?
+                    let _ = cut_with_crash(bare, at, seed, last)?
+                    faultdisk.Control.power_off(seed)
+                    // Twice, because the first opening may use a region again that the second needs.
+                    for turn in 0u64..2 {
+                        let got = (try reads_all(bare, last + turn)).ok() ?? false
+                        std.test.assert_eq("bare: $bare, cut at $at, seed $seed, opening $turn", got, true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "closing keeps as many regions with room behind them as it's told to, wherever those were" {
+    provide { std.sys.MemFs } {
+        create_both(5, true)?
+        let last: u64 = 0
+        for (bare, commits) in [(true, 8u64), (false, 8), (false, 0)] {
+            let Both { file, writer, log, log_writer, replay } = open_both(6, bare)?
+            defer file.close()
+            defer log.close()
+            assert read_commits(log, mut replay, writer.header().next_txn - 1)? == .Some(last)
+            if commits == 0 {
+                std.test.assert_eq("regions with room", (log_writer.places, log_writer.unmade.len()), (4u64, 0u64))
+                return
+            }
+            for _ in 0..commits {
+                last += 1
+                append_commit(log, 2, last)
+                let _ = log_writer.flush(log)?
+            }
+            if bare { continue }
+            checkpoint_log(file, mut writer, log, mut log_writer, last)?
+            let thin = log_writer.unmade.filter { x => x < 4 }
+            std.test.assert_eq("${log_writer.places} regions, ${thin.len()} of the first without room", thin.len() > 1 && log_writer.places > 6, true)
+            let _ = log_writer.cut_file(log.fd, 99, 4)?
+        }
+    }
+}
+
 test "random crashes and faults keep confirmed records" (seed: u64) {
     provide { faultdisk.Disk, std.sys.SimFs, Logged } { faultdisk.random(seed, 4, 16).expect_passed() }
 }
@@ -150,10 +355,10 @@ test "random crashes and faults keep confirmed records" (seed: u64) {
 
 /// Nine commits, each with its own flush, in two epochs. Returns where the log starts.
 priv fn nine_commits(script: u64) -> LogStart needs { std.sys.Fs } fails { Error } {
-    let made = create_log_of(1, LOG_PATH, 99, 5)?
+    let made = create_log_of(1, LOG_PATH, LOG_OF, 5)?
     let start = LogStart { from: FIRST_LSN, epoch: made.log.epoch }
     flush_commits(move made, script, 1, 4)?
-    flush_commits(open_log(LOG_PATH, 99, start, 6)?, script, 5, 9)?
+    flush_commits(open_log(LOG_PATH, LOG_OF, start, 6)?, script, 5, 9)?
     start
 }
 
@@ -167,7 +372,7 @@ priv fn flush_commits(move o: OpenLog, script: u64, from: u64, to: u64) needs { 
 }
 
 priv fn is_missing(start: LogStart) -> bool needs { std.sys.Fs } {
-    match try open_log(LOG_PATH, 99, start, 7) {
+    match try open_log(LOG_PATH, LOG_OF, start, 7) {
         .Ok(o) => {
             let OpenLog { log, writer: _, replay: _ } = move o
             log.close()
@@ -180,7 +385,7 @@ priv fn is_missing(start: LogStart) -> bool needs { std.sys.Fs } {
 /// The last commit the log still has, or `.None` if it wouldn't open.
 priv fn last_after(start: LogStart, bytes: Vec<u8>) -> Option<u64> needs { std.sys.Fs } fails { Error } {
     io("write", try std.sys.Fs.write(LOG_PATH, bytes))?
-    match try open_log(LOG_PATH, 99, start, 7) {
+    match try open_log(LOG_PATH, LOG_OF, start, 7) {
         .Ok(o) => {
             let OpenLog { log, writer: _, replay } = move o
             defer log.close()
@@ -226,10 +431,10 @@ test "losing one copy of a region's header changes nothing, and losing both is r
     provide { std.sys.MemFs } {
         let start = nine_commits(0)?
         let good = std.sys.Fs.read(LOG_PATH)?
-        assert good.len() == 2 * REGION
+        assert good.len() == 2 << 20
         let blank: Vec<u8> = Vec.zeroed_u8(SECTOR)
         for place in 0u64..2 {
-            let ends: [u64; 2] = [place * REGION, place * REGION + REGION - SECTOR]
+            let ends: [u64; 2] = [place << 20, (place + 1 << 20) - SECTOR]
             let both = good.clone()
             for at in ends {
                 let one = good.clone()
@@ -242,7 +447,7 @@ test "losing one copy of a region's header changes nothing, and losing both is r
         assert last_after(start, [])?.is_none()
         std.sys.Fs.remove(LOG_PATH)?
         assert is_missing(start)
-        let OpenLog { log, writer: _, replay: _ } = create_log_of(1, LOG_PATH, 98, 5)?
+        let OpenLog { log, writer: _, replay: _ } = create_log_of(1, LOG_PATH, LogOf { database: 98, ..LOG_OF }, 5)?
         log.close()
         assert is_missing(start)
     }
@@ -253,10 +458,10 @@ test "losing one copy of a region's header changes nothing, and losing both is r
 test "the file stops growing once checkpoints let regions go, and reads back after every restart" (seed: u64) {
     let r = std.rand.seeded(seed)
     provide { std.sys.MemFs } {
-        create_both(5)?
+        create_both(5, false)?
         let last: u64 = 0
         for _ in 0..6 {
-            let Both { file, writer, log, log_writer, replay } = open_both(r.next().to_u32())?
+            let Both { file, writer, log, log_writer, replay } = open_both(r.next().to_u32(), r.below(2) == 0)?
             defer file.close()
             defer log.close()
             assert read_commits(log, mut replay, writer.header().next_txn - 1)? == .Some(last)
@@ -272,7 +477,7 @@ test "the file stops growing once checkpoints let regions go, and reads back aft
             let _ = log_writer.flush(log)?
             assert log.waiting() == 0 && log.flushed() == log.end()
         }
-        assert std.sys.Fs.read(LOG_PATH)?.len() <= 24 * REGION
+        assert std.sys.Fs.read(LOG_PATH)?.len() <= 24 << 20
     }
 }
 
@@ -291,7 +496,7 @@ priv fn add_many(l: Log, writer: u64, count: u64) -> bool {
 
 test "records added by many threads all arrive, each thread's in order" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let OpenLog { log, writer, replay: _ } = create_log_of(1, LOG_PATH, 99, 5)?
+        let OpenLog { log, writer, replay: _ } = create_log_of(1, LOG_PATH, LOG_OF, 5)?
         defer log.close()
         for round in 0u64..5 {
             let writers: Vec<u64> = []
@@ -302,7 +507,7 @@ test "records added by many threads all arrive, each thread's in order" {
         let start = LogStart { from: FIRST_LSN, epoch: log.epoch }
         let next: Vec<u64> = Vec.filled<u64>(20, 0)
         let record = std.bytes.Bytes.new()
-        let replay = survey(log.fd, 99, start)?.replay
+        let replay = survey(log.fd, 99, log.grid, start)?.replay
         replay.segment = 0
         replay.at = FIRST_LSN
         replay.sum = .None

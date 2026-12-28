@@ -80,6 +80,13 @@ A query on one table goes straight from the table to its answer. Everything else
 - **Looking up many rows one by one can cost more than reading the whole table.** So a join by key guesses how big the table is, and changes to a hash join once the lookups have cost as much as reading it all would. A row fetched through an index counts as a lookup too. At worst that takes twice as long as the better way.
 - **Keys** are the bytes that sorting uses, after both sides became one type, so `1.0` meets `1.00` and `'a'` meets `'a '` as a `char(n)`. The hash has a secret seed.
 
+### Groups and repeats
+
+- **`GROUP BY`** is a step (`pkg/run/group.blood`). It sorts its rows by the values they're grouped by, through the temporary file if there are many, and sums up one group at a time. So memory doesn't depend on how many groups there are.
+- **What a group may show** is decided while checking (`pkg/expr/grouping.blood`): the same expressions as in `GROUP BY`, aggregates, and any column of a table whose whole primary key is among them.
+- **`DISTINCT` is sorting too** (`pkg/run/distinct.blood`). The outputs that `ORDER BY` doesn't name are added to the sort, repeats then come one after the other, and the sorter drops them wherever it meets them: when it keeps only the first rows for a `LIMIT`, writes to the temporary file, merges, or hands out. `DISTINCT ON` is the same with only the start of the key deciding what a repeat is. An index or the table itself gives the order instead only if no two rows can be alike, because their primary key is among the outputs. `GROUP BY` always sorts.
+- If the rows come in the order of a key that tells them all apart, nothing is sorted.
+
 ### Changes that read other tables
 
 `UPDATE .. FROM` and `DELETE .. USING` first run the whole join, with the changed table's key as one more column, and sort what comes out by that key (`pkg/run/matching.blood`). Then each row is changed once, for the first of its matches that works. If someone changed the row since, the conditions are checked again with the row as it is now and the same rows of the other tables, as Postgres does.
@@ -95,6 +102,27 @@ A sort, an `INSERT` that reads its own table and an `UPDATE` or `DELETE` that ma
 - **Memory:** everything held counts in the database's budget. Once three quarters of it are taken, big sorts use the file, so small statements still get memory. However small a share is, a statement may have four blocks, because merging takes two to read and one to write. If the database can't even spare that, it's `53200`.
 - **One block at a time:** a statement asks for one read or write and stops until it's done. In between it also stops after every 4,096 rows it moves in memory, so others on its thread get their turn.
 - **Errors hurt only that statement:** a full disk is `53100`, the file's limit `53400` as with Postgres's `temp_file_limit`, a failed read or write `58030`, and a damaged block `XX001`. Its blocks and memory are given back on every way out.
+
+## Big values
+
+Blood can't recover from running out of memory: the whole process would end. So whatever a client can make big is asked for from the database's budget **before** it's made. If there isn't that much, that statement fails with `53200` and nothing else happens.
+
+- **Small values cost nothing.** Only text and numbers of 512 bytes or more are counted. The rest is covered by what every session sets aside.
+- **A step says what it needs.** Before `||`, a cast, `repeat` and so on, the machine that runs an expression compares an upper estimate with what the row has left (`expr.Meter`). If it's too little, it stops with `Input.Room`, the statement's purse borrows more, and the step is done then. Estimates are simple and may be too high.
+- **A row borrows 64 KB or more at a time,** less if the statement's share is small, and gives it back when it's over. A row that's handed on, to a sort, a portal or the client, takes the memory for its values along.
+- **Constants while planning** count the same way. A statement starts with 32 KB for its tree and as much for its plan. If that's too little, it asks for four times as much and plans again.
+- **Also counted:** parameters, the parser's tree (before it's built, by the number of tokens), kept plans, definitions of tables, settings, savepoints and messages.
+- **Whoever has more than 1 MB** (or a 256th of a bigger budget) must leave a quarter of what's free for others, and whoever has more than 128 KB a tenth.
+- **Indexes** count the same way: the programs of their expressions and conditions, the entry that's being worked out with its keys, and what a build sorts. A table's definition, its indexes included, may take 1 MB, because whoever uses the table reads all of it. More gets `54000`.
+- **Arrays ask for three times what they hold,** because they're built from a list of values. An array given to `= ANY ($1)` takes about 64 bytes for each element.
+- **JSON** asks for up to 24 times a text's size to read it as `jsonb`, and for less if it has few values. Reading a stored one takes nearly as much, because it's made once more to see whether it's sound. Finding a field asks only for what was found (`pkg/types/json_room.blood`).
+- **Big values are work, too:** after 8 MB of them a statement lets others have a turn. It can't stop in the middle of one expression.
+
+Joins do the same between their steps. Each has a purse of its own for the rows it holds and the two at hand. A row that's taken past many others stays paid for until its turn is over, and so does a key that a whole group shares. A batch between two steps pays for all its rows, small ones too, because a long chain has many of them. It gathers an eighth of the step's share, 4 to 64 KB. Planning a join pays for four copies of what's known about its tables before it begins.
+
+A new function whose answer can be long needs a line in `calls.room`. A new kind of step needs one in `need_of`. Whoever holds rows or values between two steps must have them in a `Batch`, or pay with `run.pay`, and give that back on every way out.
+
+`scripts/memory.sh` lets clients ask a real server for far too much, in a container with little more memory than the server was given.
 
 ## Plans that are kept
 
@@ -113,6 +141,8 @@ A statement that comes again with the same text isn't parsed or planned again.
 |---|---|---|
 | Repeatable read: a key that was deleted after the snapshot is used again | Works, and the transaction may then see two rows with one primary key | `40001` |
 | A unique value is taken, and another transaction is changing other columns of that row | Waits, then `23505` | `23505` at once |
+| `DISTINCT ON (2)` where output 2 is there twice, and `ORDER BY` names it by what it is | `42P10`, because it takes the first of them for `ORDER BY` | Works |
+| Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |
 | A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | Skips the row, if it uses the index | The same, but it may choose another index |
@@ -129,6 +159,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | A transaction that made or dropped an index changes the table, while others queue for it | Takes another lock behind them, and may get `40P01` | Has all it needs, and goes on |
 | Someone waits for a table that several others hold, and one of those waits for them | `40P01` at once | `40P01` as soon as the holders that aren't part of the circle are done, because it waits for one at a time |
 | Going back to a savepoint after making an index | Lets go of the table | Holds the table until the transaction ends |
+| `GROUP BY` or `DISTINCT` where equal values look different, such as `1.0` and `1.00` | Shows any of them | So do we, but it may be another |
 | A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
@@ -144,7 +175,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `GROUP BY`, `DISTINCT`, subqueries, functions in `FROM` and serializable transactions.
+- `ROLLUP`, `CUBE` and `GROUPING SETS`, `DISTINCT` and `ORDER BY` inside an aggregate, subqueries, functions in `FROM` and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
@@ -154,6 +185,7 @@ These get `0A000`:
 - **With little memory:** the same scripts must give the same answers with 64 pages of memory, two rows at a time, with no share for held rows and blocks of 100 bytes in the temporary file, and with spills, checkpoints and cleaning thrown in at random. Afterwards no block and no memory may be left.
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
+- **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.
 - **With and without indexes** (`apps/sql_diff/index_tests.blood`): the same random statements in two databases, one with indexes that come and go. Every query must give the same rows, in the same order if it asks for one.
 - **Building indexes** (`apps/sql_diff/build_tests.blood`): a table that doesn't fit in memory gets its indexes while others commit and snapshots are cut off, and must still get an entry for every row.

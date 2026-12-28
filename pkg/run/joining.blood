@@ -6,6 +6,18 @@ pub struct Sources {
     pub tables: Vec<catalog.Table> = []
     /// Why there are no more. It counts once everything before that table was checked.
     pub missing: Option<expr.Error> = .None
+    priv weight: u64 = 0
+}
+
+fn Sources.add(mut x: Sources, t: catalog.Table) {
+    x.weight += t.weight()
+    x.tables.push(t.clone())
+}
+
+/// What planning a join takes for its tables: names for the binder, shapes for the steps.
+fn Sources.count(x: Sources, mut set: Setting) fails { expr.Error } {
+    if 4 * x.weight > set.env.most { fail expr.out_of_memory() }
+    set.spend(4 * x.weight)
 }
 
 /// More of them would take too much stack.
@@ -57,6 +69,16 @@ priv fn Froms.add(mut f: Froms, move part: FromPart, tables: [u32]) -> u32 {
     f.parts.push(move part)
     f.tables.push(expr.TableSet.of(tables))
     (f.parts.len() - 1).to_u32()
+}
+
+/// Just one table, or none.
+fn Froms.plain(shape: Option<Shape>) -> Froms {
+    let f = Froms.new()
+    if shape is .Some(s) {
+        f.shapes.push((0, s.clone()))
+        f.tops.push(f.add(.Table { at: 0 }, [0]))
+    }
+    f
 }
 
 /// A table that's named before the FROM: the one that's changed.
@@ -139,6 +161,13 @@ fn Planner.new(t: expr.Tree, move f: Froms, blind: Vec<u32>) -> Planner fails { 
     p
 }
 
+/// The steps for a FROM and a WHERE that give these columns: see `finish`.
+fn steps_of(t: expr.Tree, move f: Froms, filter: Option<expr.Bound>, wanted: [expr.Place], sort: Vec<(expr.Bound, types.SortOrder)>, blind: Vec<u32>) -> (Vec<Step>, bool, u64) fails { expr.Error } {
+    let p = Planner.new(t, move f, blind)?
+    p.take_filter(filter)?
+    (move p).finish(wanted, sort)?
+}
+
 /// The same for the WHERE, which comes next.
 fn Planner.take_filter(mut p: Planner, filter: Option<expr.Bound>) fails { expr.Error } { p.filter = rules_of(mut p.c, filter)? }
 
@@ -148,8 +177,8 @@ priv fn rules_of(mut c: expr.Clauses, x: Option<expr.Bound>) -> Rules fails { ex
 }
 
 /// The steps whose last one gives these columns, each of which must be there once, and whether the rows come in the
-/// order of `sort`. Give that only if there's a LIMIT: without one, sorting them at the end costs less.
-fn Planner.finish(move p: Planner, wanted: [expr.Place], sort: Vec<(expr.Bound, types.SortOrder)>) -> (Vec<Step>, bool) fails { expr.Error } {
+/// order of `sort`, and what the statement has spent. Give that only if there's a LIMIT: without one, sorting them at the end costs less.
+fn Planner.finish(move p: Planner, wanted: [expr.Place], sort: Vec<(expr.Bound, types.SortOrder)>) -> (Vec<Step>, bool, u64) fails { expr.Error } {
     let k = p
     let tops = k.f.tops.clone()
     let (all, never) = (k.filter.all.clone(), k.filter.never)
@@ -157,7 +186,7 @@ fn Planner.finish(move p: Planner, wanted: [expr.Place], sort: Vec<(expr.Bound, 
     if sort.len() > 0 { k.first = k.c.only_table(sort[0].0)? }
     let last = k.plan_group(tops, Rules { all: all.clone(), never }, wanted)?
     if k.first is .Some(_) {
-        if k.give_order(last, sort, false)? { return (k.steps, true) }
+        if k.give_order(last, sort, false)? { return (move k).result(true) }
         if k.is_forced {
             k.first = .None
             k.steps = []
@@ -166,7 +195,13 @@ fn Planner.finish(move p: Planner, wanted: [expr.Place], sort: Vec<(expr.Bound, 
             let _ = k.plan_group(tops, Rules { all, never }, wanted)?
         }
     }
-    (k.steps, false)
+    (move k).result(false)
+}
+
+priv fn Planner.result(move p: Planner, gives_order: bool) -> (Vec<Step>, bool, u64) {
+    let k = p
+    let spent = k.c.spent()
+    (std.mem.take(mut k.steps), gives_order, spent)
 }
 
 /// Makes a step give its rows in the order of `sort`, if its joins can stay as they are. With `repeats` each of its rows
@@ -174,35 +209,37 @@ fn Planner.finish(move p: Planner, wanted: [expr.Place], sort: Vec<(expr.Bound, 
 priv fn Planner.give_order(mut p: Planner, i: u64, sort: Vec<(expr.Bound, types.SortOrder)>, repeats: bool) -> bool fails { expr.Error } {
     let ask = p.asked[i].clone()
     let want = Wanted { sort: sort.clone(), is_limited: true, repeats, by: ask.by }
-    let new: Step = match p.steps[i] {
-        .Nothing => return false
-        .Table { pick } => {
-            let changed = pick.clone()
-            let .Some((path, true)) = p.path_to(ask, want)? else { return false }
-            changed.path = path
-            .Table { pick: move changed }
-        }
+    let (left, is_one): (Option<u64>, bool) = match p.steps[i] {
+        .Nothing | .One { .. } | .Group { .. } => return false
+        .Table { .. } => (.None, false)
         .Join { join } => {
-            let changed = join.clone()
             let .Some(r) = join.reach else { return false }
-            let filter = r.filter.clone()
-            let is_one = r.path.is_one
-            if p.gives_one(changed.left) {
-                let .Some((path, true)) = p.path_to(ask, want)? else { return false }
-                changed.reach = .Some(Reach { path, filter })
-            } else if !p.give_order(changed.left, sort, repeats || !is_one)? { return false }
-            changed.keeps_order = true
-            .Join { join: move changed }
+            (if p.gives_one(join.left) { .None } else { .Some(join.left) }, r.path.is_one)
         }
     }
-    p.steps[i] = move new
+    let path: Option<Path> = .None
+    if left is .Some(n) { if !p.give_order(n, sort, repeats || !is_one)? { return false } } else {
+        let .Some((found, true)) = p.path_to(ask, want)? else { return false }
+        path = .Some(found)
+    }
+    p.steps[i] = match std.mem.replace(mut p.steps[i], .Nothing) {
+        .Table { pick } => .Table { pick: Pick { path: path ?? whole_table(), ..pick } }
+        .Join { join } => {
+            let changed = join
+            if (move path) is .Some(x) && std.mem.take(mut changed.reach) is .Some(r) { changed.reach = .Some(Reach { path: x, filter: r.filter }) }
+            changed.keeps_order = true
+            .Join { join: changed }
+        }
+        other => other
+    }
     true
 }
 
 /// Is there never more than one row?
 priv fn Planner.gives_one(p: Planner, i: u64) -> bool {
     match p.steps[i] {
-        .Nothing => true
+        .Nothing | .One { .. } => true
+        .Group { .. } => false
         .Table { pick } => pick.path.is_one
         .Join { join } => join.reach is .Some(r) && r.path.is_one && p.gives_one(join.left)
     }
@@ -250,7 +287,9 @@ priv fn Planner.simplify(mut p: Planner, part: u32, above: [u32]) {
     }
 }
 
-priv fn Planner.add_step(mut p: Planner, move step: Step, move slots: Vec<expr.Place>) -> u64 {
+priv fn Planner.add_step(mut p: Planner, move step: Step, move slots: Vec<expr.Place>) -> u64 fails { expr.Error } {
+    // Programs are counted already, but not the rest.
+    p.c.spend(step.weight() + 8 * slots.len())?
     p.steps.push(move step)
     p.slots.push(move slots)
     p.asked.push(Asked {})
@@ -288,13 +327,15 @@ priv fn Planner.plan_part(mut p: Planner, part: u32, move rules: Vec<u32>, wante
 
 priv fn Planner.plan_table(mut p: Planner, at: u32, rules: [u32], wanted: [expr.Place]) -> u64 fails { expr.Error } {
     let shape = p.shape(at)
-    let filter = p.c.filter(rules)?
-    if filter is .Some(f) { filter = .Some(moved(f) { x => expr.Place { table: 0, column: x.column } }) }
+    let filter: Option<expr.Program> = match p.c.filter(rules)? {
+        .Some(f) => .Some(moved(move f) { x => expr.Place { table: 0, column: x.column } })
+        .None => .None
+    }
     let ask = Asked { at, rules: rules.to_vec() }
-    let path = if p.path_to(ask, anything())? is .Some(x) { x.0.clone() } else { whole_table() }
+    let (path, _) = p.path_to(ask, anything())? ?? (whole_table(), false)
     let columns: Vec<u32> = []
     for x in wanted { columns.push(x.column) }
-    let step = p.add_step(.Table { pick: Pick.new(shape, path, filter, columns) }, wanted.to_vec())
+    let step = p.add_step(.Table { pick: Pick.new(shape, path, filter, columns) }, wanted.to_vec())?
     p.asked[step] = ask
     step
 }
@@ -303,11 +344,13 @@ priv fn Planner.plan_table(mut p: Planner, at: u32, rules: [u32], wanted: [expr.
 priv fn Planner.path_to(mut p: Planner, ask: Asked, want: Wanted) -> Option<(Path, bool)> fails { expr.Error } {
     let shape = p.shape(ask.at)
     p.c.look_at(ask.rules, ask.at, ask.known)
-    let .Some((found, gives_order)) = choose(shape, mut p.c.m, want, p.blind)? else { return .None }
-    let path = found.clone()
+    let .Some((path, gives_order)) = choose(shape, mut p.c.m, want, p.blind)? else { return .None }
     for i in 0..path.tests.len() {
-        let t = path.tests[i].clone()
-        if t.needs_row && t.how is .Is { op, value } { path.tests[i] = expr.Test { how: .Is { op, value: moved(value) { x => place_in(ask.left, ask.right, x) } }, ..t } }
+        if !path.tests[i].needs_row { continue }
+        path.tests[i].how = match std.mem.replace(mut path.tests[i].how, .Null) {
+            .Is { op, value } => .Is { op, value: moved(move value) { x => side_of(ask.left, ask.right, x) } }
+            other => other
+        }
     }
     .Some((path, gives_order))
 }
@@ -318,8 +361,8 @@ priv fn Planner.shape(p: Planner, at: u32) -> Shape {
     p.f.shapes[0].1.clone()
 }
 
-priv fn moved(p: expr.Program, to: (expr.Place) -> expr.Place) -> expr.Program {
-    let q = p.clone()
+priv fn moved(move p: expr.Program, to: (expr.Place) -> expr.Place) -> expr.Program {
+    let q = p
     q.move_columns { x => to(x) }
     q
 }
@@ -333,7 +376,7 @@ priv fn Planner.plan_outer(mut p: Planner, left: u32, right: u32, kind: JoinKind
     let inside = p.with_columns(p.with_columns(wanted, between), after)
     let l = p.plan_part(left, to_left, of_tables(inside, in_left))?
     let want_right = of_tables(inside, in_right)
-    let r = if on.never && kind is .Left { p.add_step(.Nothing, want_right) } else { p.plan_part(right, to_right.clone(), want_right)? }
+    let r = if on.never && kind is .Left { p.add_step(.Nothing, want_right)? } else { p.plan_part(right, to_right.clone(), want_right)? }
     p.plan_join(kind, l, r, in_left, right, between, on.never, to_right, after, wanted)?
 }
 
@@ -348,29 +391,30 @@ priv fn Planner.plan_join(mut p: Planner, kind: JoinKind, l: u64, r: u64, in_lef
             others.push(i)
             continue
         }
-        keys.push(expr.Equality { left: moved(e.left) { x => place_in(left, right, x) }, right: moved(e.right) { x => place_in(left, right, x) }, of: e.of })
+        let expr.Equality { left: x, right: y, of } = e
+        keys.push(expr.Equality { left: moved(move x) { x => side_of(left, right, x) }, right: moved(move y) { x => side_of(left, right, x) }, of })
     }
     let filter: Option<expr.Program> = if never && !(kind is .Left) { .Some(expr.Program.never()) } else { p.joined_filter(others, left, right)? }
     let ask = Asked { at: if p.f.parts[part] is .Table { at } { at } else { 0 }, rules: own.to_vec(), known: in_left.clone(), left: left.clone(), right: right.clone(), by: .Row { ranges: keys.is_empty() } }
     for i in between { ask.rules.push(i) }
     let reach: Option<Reach> = if kind is .Full { .None } else { p.reach(r, ask, between)? }
     let out: Vec<expr.Place> = []
-    for x in wanted { out.push(place_in(left, right, x)) }
-    let step = p.add_step(.Join { join: Join { kind, left: l, right: r, reach, keys, filter, after: p.joined_filter(after, left, right)?, out, keeps_order: false } }, wanted.to_vec())
+    for x in wanted { out.push(side_of(left, right, x)) }
+    let step = p.add_step(.Join { join: Join { kind, left: l, right: r, reach, keys, filter, after: p.joined_filter(after, left, right)?, out, keeps_order: false } }, wanted.to_vec())?
     p.asked[step] = ask
     step
 }
 
-priv fn place_in(left: [expr.Place], right: [expr.Place], x: expr.Place) -> expr.Place {
+priv fn side_of(left: [expr.Place], right: [expr.Place], x: expr.Place) -> expr.Place {
     for i in 0..left.len { if left[i] == x { return expr.Place { table: 0, column: i.to_u32() } } }
     for i in 0..right.len { if right[i] == x { return expr.Place { table: 1, column: i.to_u32() } } }
     assert false
     x
 }
 
-priv fn Planner.joined_filter(p: Planner, rules: [u32], left: [expr.Place], right: [expr.Place]) -> Option<expr.Program> fails { expr.Error } {
+priv fn Planner.joined_filter(mut p: Planner, rules: [u32], left: [expr.Place], right: [expr.Place]) -> Option<expr.Program> fails { expr.Error } {
     let .Some(f) = p.c.filter(rules)? else { return .None }
-    .Some(moved(f) { x => place_in(left, right, x) })
+    .Some(moved(move f) { x => side_of(left, right, x) })
 }
 
 /// How to look the right step's rows up, if a row of the left ones helps to find them.
@@ -379,7 +423,10 @@ priv fn Planner.reach(mut p: Planner, r: u64, ask: Asked, between: [u32]) -> Opt
     if pick.path.is_one { return .None }
     let given = pick.path.given
     let .Some((path, _)) = p.path_to(ask, Wanted { by: ask.by, ..anything() })? else { return .None }
-    if path.given < given && !path.is_one { return .None }
+    if path.given < given && !path.is_one {
+        p.c.m.unspend(expr.weight_of_tests(path.tests))
+        return .None
+    }
     .Some(Reach { path, filter: p.joined_filter(between, ask.left, ask.right)? })
 }
 
@@ -401,7 +448,8 @@ priv fn Planner.plan_group(mut p: Planner, parts: [u32], move rules: Rules, want
     let units: Vec<u32> = []
     let all = rules
     for part in parts { p.flatten(part, mut units, mut all) }
-    if all.never { return p.add_step(.Nothing, wanted.to_vec()) }
+    if all.never { return p.add_step(.Nothing, wanted.to_vec())? }
+    if units.is_empty() { return p.add_step(.One { filter: p.c.filter(all.all)? }, [])? }
     // What each unit can check on its own, and what it takes several for.
     let own: Vec<Vec<u32>> = []
     for _ in units { own.push([]) }
@@ -463,6 +511,7 @@ priv fn Planner.rank(mut p: Planner, part: u32, own: [u32], now: [u32], joined: 
         for i in now { ask.rules.push(i) }
         p.c.look_at(ask.rules, at, joined)
         if choose(p.shape(at), mut p.c.m, anything(), p.blind)? is .Some((path, _)) {
+            p.c.m.unspend(expr.weight_of_tests(path.tests))
             if path.is_one { return 0 }
             if path.given > 0 { return 1 }
         }

@@ -6,6 +6,8 @@ pub struct Talk {
     priv errand: desk.Errand
     /// The query that's running, or ran last.
     priv query: run.Kept
+    /// The memory that it has, if it's a big one.
+    priv paid: u64
     priv is_busy: bool
     priv ending: Option<Ending>
     /// It waits for another transaction to be done with a row.
@@ -53,7 +55,7 @@ pub enum Step {
 pub fn Talk.new(who: desk.Who, move session: catalog.Session, most_memory: u64) -> Talk fails { expr.Error } {
     let nothing = (try sql.parse("")).ok() ?? fail refused("XX000", "can't read nothing")
     let query = run.Kept.new("", [], session, move nothing)
-    Talk { client: run.Client.new(session, most_memory), errand: desk.Errand.new(who), query, is_busy: false, ending: .None, for_row: false, times: 0, is_leaving: false }
+    Talk { client: run.Client.new(session, most_memory), errand: desk.Errand.new(who), query, paid: 0, is_busy: false, ending: .None, for_row: false, times: 0, is_leaving: false }
 }
 
 /// Whether another session could use it: nothing runs, and no transaction is open.
@@ -76,23 +78,65 @@ pub fn Talk.wait_number(t: Talk) -> u64 { if t.for_row { t.times } else { 0 } }
 /// Reads a query, and returns how many statements it has. If it can't be read, the next steps tell why. `known` are the
 /// types of its parameters, as far as the client gave them. The plan of the last query is put away for when it comes
 /// again.
-pub fn Talk.ask(mut t: Talk, mut plans: run.Plans, text: str, known: [Option<types.Type>]) -> u64 requires !t.is_busy {
+pub fn Talk.ask(mut t: Talk, h: House, mut plans: run.Plans, text: str, known: [Option<types.Type>]) -> u64 requires !t.is_busy {
     if t.query.ast.statements.len() == 1 { t.query.planned = t.client.take_plan() }
     if t.query.is_for(text, known, t.client.session) { return t.query.ast.statements.len() }
     if plans.take(text, known, t.client.session) is .Some(kept) {
         plans.keep(std.mem.replace(mut t.query, kept))
+        t.settle(h.store)
         return t.query.ast.statements.len()
     }
-    match try sql.parse(text) {
+    // A big one goes before there's another.
+    if t.paid > 0 { t.forget(h.store) }
+    match try t.read(h.store, text) {
         .Ok(ast) => {
             plans.keep(std.mem.replace(mut t.query, run.Kept.new(text, known, t.client.session, move ast)))
+            t.settle(h.store)
             t.query.ast.statements.len()
         }
         .Err(e) => {
+            t.settle(h.store)
             t.refuse(expr.Error { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), position: e.position })
             0
         }
     }
+}
+
+/// Pays for the last query what it really takes besides the place that every session has for one. That's never more than what was asked for before.
+priv fn Talk.settle(mut t: Talk, s: store.Store) { let _ = run.pay(s, mut t.paid, t.query.extra()) }
+
+/// Drops the last query.
+priv fn Talk.forget(mut t: Talk, s: store.Store) {
+    if (try sql.parse("")) is .Ok(nothing) { t.query = run.Kept.new("", [], t.client.session, nothing) }
+    t.settle(s)
+}
+
+/// Reads a query. A long one, or one with a big tree, gets memory for that first: twice for the text, and some for the
+/// tree, which has to be guessed.
+priv fn Talk.read(mut t: Talk, s: store.Store, text: str) -> sql.Ast fails { sql.Error } {
+    let most = std.num.max(8 * run.FREE, 8 * text.len())
+    if text.len() > run.FREE && !run.pay(s, mut t.paid, 2 * text.len() + most) { fail too_big() }
+    loop {
+        match try sql.parse_within(text, most) {
+            .Ok(ast) => return ast
+            .Err(e) => if !(e.code is .TooBig) { fail e }
+        }
+        most = (run.pay_more(s, mut t.paid, 2 * text.len() + most) ?? fail too_big()) - 2 * text.len()
+    }
+}
+
+/// Drops the last query if it's a big one, because nobody will ask for it again soon.
+pub fn Talk.rest(mut t: Talk, h: House) requires !t.is_busy { if t.paid > run.MOST_LEFT { t.forget(h.store) } }
+
+priv fn too_big() -> sql.Error { sql.Error { code: .TooBig, message: "out of memory", position: 0 } }
+
+/// What it holds on to, beyond what every session has.
+pub fn Talk.held(t: Talk) -> u64 { t.paid + t.client.held() }
+
+/// Gives back what it holds on to, before it's dropped.
+pub fn Talk.free(mut t: Talk, h: House) requires !t.is_busy {
+    if t.paid > 0 { t.forget(h.store) }
+    t.client.free(h.store)
 }
 
 /// Lets the next steps fail with this, as if a statement had. A transaction block fails with it.
@@ -146,7 +190,7 @@ pub fn Talk.kind(t: Talk, i: u64) -> Kind requires i < t.query.ast.statements.le
     match t.query.ast.stmt(t.query.ast.statements[i].stmt) {
         .Select { .. } => .Reads
         .Commit { .. } | .Rollback { .. } | .RollbackTo { .. } => .Leaves
-        .Begin { .. } | .Savepoint { .. } | .Release { .. } | .SetTransaction { .. } | .Deallocate { .. } | .Set { .. } | .Reset { .. } | .Show { .. } | .Vacuum { .. } | .Analyze { .. } => .Minds
+        .Begin { .. } | .Savepoint { .. } | .Release { .. } | .SetTransaction { .. } | .Deallocate { .. } | .Discard { .. } | .Set { .. } | .Reset { .. } | .Show { .. } | .Vacuum { .. } | .Analyze { .. } => .Minds
         _ => .Changes
     }
 }
@@ -158,8 +202,11 @@ pub fn Talk.copies(t: Talk, i: u64) -> Option<bool> requires i < t.query.ast.sta
 
 /// The prepared statement that statement `i` drops, with no name for all of them.
 pub fn Talk.drops(t: Talk, i: u64) -> Option<Option<str>> requires i < t.query.ast.statements.len() {
-    let .Deallocate { name } = t.query.ast.stmt(t.query.ast.statements[i].stmt) else { return .None }
-    .Some(if name is .Some(x) { .Some(t.query.ast.text(x).to_owned()) } else { .None })
+    match t.query.ast.stmt(t.query.ast.statements[i].stmt) {
+        .Deallocate { name } => .Some(if name is .Some(x) { .Some(t.query.ast.text(x).to_owned()) } else { .None })
+        .Discard { what } => if what is .All { .Some(.None) } else { .None }
+        _ => .None
+    }
 }
 
 /// Commits what `describe` and `execute` did outside of a block. The next steps tell how that went.
@@ -225,7 +272,7 @@ priv fn Talk.went_wrong(mut t: Talk, h: House, move e: expr.Error) {
     }
     // Nobody knows about a commit that couldn't be flushed.
     if x.end is .Some(_) {
-        t.client.end_failed(e)
+        t.client.end_failed(if e.code == DISK_FULL && !h.store.wal.is_stopped() { unsure() } else { e })
         return
     }
     if x.failed is .None && x.how is .Commit {

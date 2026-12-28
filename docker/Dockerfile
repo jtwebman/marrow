@@ -9,7 +9,10 @@ RUN cd /tmp && base=https://github.com/anomalyco/blood/releases/download/v$BLOOD
  && grep "$file" SHA256SUMS.txt | sha256sum -c - \
  && mkdir -p /opt/blood && tar xzf $file -C /opt/blood \
  && rm blood-* SHA256SUMS.txt
-ENV PATH="/opt/blood:${PATH}"
+# Ours, built by the release: see scripts/blood.sh.
+COPY blood.sh blood.pin /opt/marrow-blood/
+RUN export MARROW_BLOOD=/opt/marrow-blood && ln -s "$(bash /opt/marrow-blood/blood.sh)" /opt/marrow-blood/bin && rm -rf /root/.cache/blood
+ENV MARROW_BLOOD=/opt/marrow-blood PATH="/opt/marrow-blood/bin:${PATH}"
 # For `blood test --tsan` and `--asan`.
 RUN apt-get update && apt-get install -y --no-install-recommends libclang-rt-19-dev && rm -rf /var/lib/apt/lists/*
 # For `blood profile --sample`, and to count instructions.

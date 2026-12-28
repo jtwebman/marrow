@@ -60,8 +60,11 @@ pub linear struct DbFile {
 pub struct Writer {
     priv header: Header
     priv next_copy: u64
+    /// How many slots from the first on are really on disk.
     priv room: u64
     priv stopped: bool
+    /// Nothing is set aside: pages may be written right after the end of the file.
+    priv bare: bool
 }
 
 pub linear struct Opened { pub file: DbFile, pub writer: Writer }
@@ -171,7 +174,7 @@ pub fn find_file(path: str) -> Opened needs { std.sys.Fs } fails { Error } {
 
 priv fn opened(move fd: std.os.Fd, move header: Header, next_copy: u64, room: u64) -> Opened {
     let file = DbFile { fd: move fd, page_size: header.page_size, database: header.database, stamp: header.stamp.clone() }
-    Opened { file: move file, writer: Writer { header, next_copy, room, stopped: false } }
+    Opened { file: move file, writer: Writer { header, next_copy, room, stopped: false, bare: false } }
 }
 
 /// Makes sure that both header copies are on disk, before anything can be reused (R19).
@@ -240,11 +243,27 @@ pub fn Writer.grow(mut w: Writer, f: DbFile, slots: u64) needs { std.sys.Fs } fa
     if at < slots && why is .Some(error) { fail .Io { doing: "make the database bigger", error } }
 }
 
+/// Fills what lies between the end of the file and slot `slots` with zeros, so that the file has no holes (R39).
+fn Writer.close_gap(mut w: Writer, f: DbFile, slots: u64) needs { std.sys.Fs } fails { Error } {
+    if slots <= w.room { return }
+    let zeros: Vec<u8> = Vec.zeroed_u8(f.page_size)
+    while w.room < slots {
+        w.write_slot(f, w.room, zeros)?
+        w.room += 1
+    }
+}
+
 /// Writes a sealed page to a slot nothing points to.
 pub fn Writer.write_page(mut w: Writer, f: DbFile, slot: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error }
-    requires slot < w.room && bytes.len() == f.page_size
+    requires (slot < w.room || w.bare) && bytes.len() == f.page_size
 {
     if w.stopped { fail .WritesStopped }
+    w.close_gap(f, slot)?
+    w.write_slot(f, slot, bytes)?
+    w.room = std.num.max(w.room, slot + 1)
+}
+
+priv fn Writer.write_slot(mut w: Writer, f: DbFile, slot: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
     let got = try std.sys.Fs.write_at(f.fd, f.slot_at(slot), bytes)
     // Some file systems need new room even to replace what's there. Nothing points to the slot, so that can wait.
     let must_stop = got is .Err(e) && !is_full(e)
@@ -258,11 +277,16 @@ pub fn DbFile.read_slots(f: DbFile, first: u64, count: u64, mut into: std.bytes.
     let _ = io("read pages", try std.sys.Fs.read_at(f.fd, f.slot_at(first), count * f.page_size, mut into))?
 }
 
+priv const READING: str = "read a page"
+
+/// Whether only one page can't be read. The rest of the database may be fine.
+fn Error.is_bad_page(e: Error) -> bool { e is .PageDamaged { .. } || e is .Io { doing, .. } && doing == READING }
+
 /// Reads a page into `into`, replacing what's there, and checks it against the page map's `spot`.
 pub fn DbFile.read_page(f: DbFile, page: u64, spot: Spot, mut into: std.bytes.Bytes) -> PageInfo needs { std.sys.Fs } fails { Error } {
     into.clear()
     if spot.slot > MAX_PAGE { fail .PageDamaged { page, slot: spot.slot, fault: .WrongLength { len: 0 } } }
-    let _ = io("read a page", try std.sys.Fs.read_at(f.fd, f.slot_at(spot.slot), f.page_size, mut into))?
+    let _ = io(READING, try std.sys.Fs.read_at(f.fd, f.slot_at(spot.slot), f.page_size, mut into))?
     if into.len() != f.page_size { fail .PageDamaged { page, slot: spot.slot, fault: .WrongLength { len: into.len() } } }
     match try check_page(into, page, f.database, spot.checksum) {
         .Ok(info) => info

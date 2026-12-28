@@ -38,7 +38,7 @@ fn ready(expr: str, part: Part, params: Params) -> Ready fails { Error } {
 }
 
 fn loaded(row: Vec<types.Value>, input: Input, mut into: types.Value) -> bool {
-    into = match input { .Column(p) => row[p.column].clone(), .Aggregate(_) => .Null }
+    into = match input { .Column(p) => row[p.column].clone(), _ => .Null }
     true
 }
 
@@ -47,7 +47,8 @@ fn worked_out(expr: str, params: [types.Value]) -> types.Value fails { Error } {
     let p = r.tree.compile(r.bound, .Value)?
     let m = Machine.new(p, params)
     let row = test_row()
-    let missing = m.run(p, test_env()) { input, mut into => loaded(row, input, mut into) }?
+    let memory = Meter.endless()
+    let missing = m.run(p, params, test_env(), mut memory) { input, mut into => loaded(row, input, mut into) }?
     assert missing is .None
     m.value(p)
 }
@@ -129,7 +130,8 @@ test "a column is asked for once, and only when it's needed" {
     let row = test_row()
     let loads: u64 = 0
     let m = Machine.new(p, [])
-    let _ = m.run(p, test_env()) { input, mut into => {
+    let memory = Meter.endless()
+    let _ = m.run(p, [], test_env(), mut memory) { input, mut into => {
         loads += 1
         loaded(row, input, mut into)
     } }?
@@ -137,7 +139,8 @@ test "a column is asked for once, and only when it's needed" {
     row[7] = .Bool(false)
     row[1] = .Int4(3)
     loads = 0
-    let _ = m.run(p, test_env()) { input, mut into => {
+    let memory = Meter.endless()
+    let _ = m.run(p, [], test_env(), mut memory) { input, mut into => {
         loads += 1
         loaded(row, input, mut into)
     } }?
@@ -173,7 +176,8 @@ test "a caller can hand values over later" {
     for word in ["a", "b"] {
         let asked: u64 = 0
         loop {
-            let missing = m.run(p, test_env()) { _, _ => false }?
+            let memory = Meter.endless()
+            let missing = m.run(p, [], test_env(), mut memory) { _, _ => false }?
             let .Some(input) = missing else { break }
             assert input is .Column(Place { column, .. }) && column == 5 + asked.to_u32()
             asked += 1
@@ -193,7 +197,8 @@ test "an error leaves the machine ready for the next row" {
     for (a, want) in tries {
         row[1] = .Int4(a)
         let fine = true
-        let _ = m.run(p, test_env()) { input, mut into => loaded(row, input, mut into) } catch { Error { .. } => {
+        let memory = Meter.endless()
+        let _ = m.run(p, [], test_env(), mut memory) { input, mut into => loaded(row, input, mut into) } catch { Error { .. } => {
             fine = false
             .None
         } }
@@ -475,20 +480,37 @@ test "each place has its own rules" {
     assert type_as("default", .Target) == "42601 DEFAULT is not allowed in this context"
 }
 
-fn grouping(expr: str) -> str fails { Error } {
-    let ast = parsed(expr)?
+/// What an expression of a query with these groups reads, or why it can't.
+fn grouping(expr: str, by: str) -> str fails { Error } {
+    let ast = parsed(if by.is_empty() { expr } else { "$expr group by $by" })?
     let (scope, env) = (test_scope(), test_env())
+    scope.tables[0].key = [0, 1]
     let b = Binder.new(ast, scope, Params.none(), env)
     let x = b.value(first_target(ast), .Target)?
-    b.check_grouping([x]) catch { Error { code, message, position, .. } => { return "$code $message $position" } }
-    if x.has_aggregates { "grouped" } else { "fine" }
+    let keys: Vec<Bound> = []
+    if ast.stmt(ast.statements[0].stmt) is .Select { select } && ast.select(select).body is .Query { group_by, .. } {
+        for i in 0..group_by.len { keys.push(b.value(ast.item(group_by, i), .GroupBy)?) }
+    }
+    let g = b.group(keys, [x]) catch { Error { code, message, position, .. } => { return "$code $message $position" } }
+    let t = (move b).finish()?
+    let p = t.compile(x, .Value)?.grouped(g.by.len() + g.carried.len())
+    let out: str = "${g.by.len()}+${g.carried.len()}"
+    for input in p.inputs { if input is .Column(place) { out.push(" ${place.column}") } }
+    out
 }
 
-test "columns outside of an aggregate are found" {
-    std.test.assert_eq("a column", grouping("count(a) + b")?, "42803 column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function 19")
-    assert grouping("count(a) + 1")? == "grouped"
-    assert grouping("sum(a + b) filter (where ok)")? == "grouped"
-    assert grouping("1")? == "fine"
+test "columns outside of an aggregate must be the same in the whole group" {
+    let refused = "42803 column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function"
+    let cases: Vec<(str, str, str)> = [
+        ("count(a) + b", "", "$refused 19"), ("count(a) + 1", "", "0+0 0"), ("sum(a + b) filter (where ok)", "", "0+0 0"), ("1", "", "0+0")
+        ("a", "a", "1+0 0"), ("a + b", "a", "$refused 12"), ("b + a", "b, a", "2+0 1 0"), ("a + b", "a + b", "1+0 0"), ("b + a", "a + b", "$refused 8")
+        ("(a + b) * 2 + a", "a + b, a", "2+0 1 0"), ("count(b) + a", "a", "1+0 0 1"), ("a", "a, a, b, a", "2+0 0")
+        ("a between 1 and big", "a between 1 and big", "1+0 0"), ("(a + 1) between 1 and big", "(a + 1) between 1 and big", "1+0 0"), ("(a + 1) between 1 and big", "a + 1, big", "2+0 1 0")
+        ("(a + 1) between 1 and b", "(a + 2) between 1 and b", "42803 column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function 9")
+        ("big = any (array[a, 2])", "big = any (array[a, 2])", "1+0 0"), ("case when a = 1 then b end", "a", "$refused 29"), ("s", "s collate \"C\"", "42803 column \"t.s\" must appear in the GROUP BY clause or be used in an aggregate function 8")
+        ("b + small", "id, a", "2+2 3 2"), ("b + b", "a, id, s", "3+1 3"), ("b", "id, a + 0", "$refused 8"), ("b", "id", "$refused 8")
+    ]
+    for (expr, by, want) in cases { std.test.assert_eq("$expr by $by", grouping(expr, by)?, want) }
 }
 
 test "values of a list get one type" {
@@ -507,12 +529,14 @@ test "values of a list get one type" {
 
 fn with_results(p: Program, results: Vec<types.Value>) -> str fails { Error } {
     let m = Machine.new(p, [])
-    let missing = m.run(p, test_env()) { input, mut into => {
+    let memory = Meter.endless()
+    let missing = m.run(p, [], test_env(), mut memory) { input, mut into => {
         into = if input is .Aggregate(i) { results[i].clone() } else { .Null }
         true
     } }?
     assert missing is .None
-    if m.value(p).is_null() { "null" } else { m.value(p).to_text(test_env()) }
+    let v = m.value(p)
+    if v.is_null() { "null" } else { v.to_text(test_env()) }
 }
 
 test "rows are added up" {
@@ -527,15 +551,16 @@ test "rows are added up" {
     let first = totals.group()?
     let second = totals.group()?
     let row = test_row()
+    let memory = Meter.endless()
     for i in 0..6 {
         row[1] = .Int4(i.to_i32())
         row[5] = .Text(if i % 2 == 0 { "abc" } else { "abd" })
         loop {
             // Hands over every other value itself.
             let missing = if i < 5 {
-                counter.add(totals, mut first, env) { input, mut into => input is .Column(Place { column, .. }) && column % 2 == 0 && loaded(row, input, mut into) }?
+                counter.add(totals, [], mut first, env, mut memory) { input, mut into => input is .Column(Place { column, .. }) && column % 2 == 0 && loaded(row, input, mut into) }?
             } else {
-                counter.add(totals, mut second, env) { input, mut into => loaded(row, input, mut into) }?
+                counter.add(totals, [], mut second, env, mut memory) { input, mut into => loaded(row, input, mut into) }?
             }
             let .Some(input) = missing else { break }
             let v: types.Value = .Null
@@ -558,7 +583,8 @@ test "an aggregate nothing asks for isn't worked out" {
     let group = totals.group()?
     let row = test_row()
     let counter = Counter.new(totals, [])
-    let missing = counter.add(totals, mut group, env) { input, mut into => loaded(row, input, mut into) }?
+    let memory = Meter.endless()
+    let missing = counter.add(totals, [], mut group, env, mut memory) { input, mut into => loaded(row, input, mut into) }?
     assert missing is .None
     assert totals.results(group)?[0].is_null()
 }
@@ -576,7 +602,8 @@ test "a text can't outgrow a gigabyte" {
 fn run_quietly(mut m: Machine, p: Program, env: types.Env, a: i32, b: i64) -> u64 fails { Error } {
     let hits: u64 = 0
     for i in 0..1000 {
-        let missing = m.run(p, env) { input, mut into => {
+        let memory = Meter.endless()
+        let missing = m.run(p, [.Int4(7)], env, mut memory) { input, mut into => {
             if input is .Column(place) { into = if place.column == 3 { .Int8(b + i.to_i64()) } else { .Int4(a + i.to_i32()) } }
             true
         } }?

@@ -26,6 +26,8 @@ struct Build {
     filing: Filing
     sorter: Sorter
     purse: Purse
+    /// What the programs take.
+    weight: u64
     /// An entry's key and its bytes.
     key: Vec<u8>
     body: Vec<u8>
@@ -33,12 +35,34 @@ struct Build {
 }
 
 /// For the index at `place` in the table's list.
-fn Build.new(t: catalog.Table, place: u64, most_memory: u64) -> Build fails { expr.Error } {
-    let ix = Index.of_index(t, t.indexes[place])?
+fn Build.new(s: store.Store, t: catalog.Table, place: u64, most_memory: u64) -> Build fails { expr.Error } {
     let shape = Shape.new(t)?
+    let purse = Purse.new(most_memory)
+    errdefer purse.settle(s)
+    let ix = paid_index(s, t, t.indexes[place], mut purse)?
+    let weight = ix.weight()
     Build {
-        filing: Filing.new(ix), ix, tree: t.indexes[place].tree, phase: .Read, at: .None, scan: Scan.along(whole_table(), t.tree, [], types.Env.new(0, types.Zone.utc())), last: [], shape
-        c: Current.new(), turned: false, is_filed: false, sorter: Sorter.new(.None), purse: Purse.new(most_memory), key: [], body: [], stored: 0
+        filing: Filing.new(ix), ix, tree: t.indexes[place].tree, phase: .Read, at: .None, scan: everything(t.tree), last: [], shape
+        c: Current.new(), turned: false, is_filed: false, sorter: Sorter.new(.None), purse, weight, key: [], body: [], stored: 0
+    }
+}
+
+/// Makes the programs of an index with memory that's asked for first. It has to be guessed: if it's too little, try again
+/// with more.
+priv fn paid_index(s: store.Store, t: catalog.Table, ix: catalog.Index, mut p: Purse) -> Index fails { expr.Error } {
+    let most = TO_PLAN
+    loop {
+        p.must(s, most)?
+        let got = try Index.of_index(t, ix, most)
+        p.give(most)
+        match move got {
+            .Ok(x) => {
+                p.must(s, x.weight())?
+                return x
+            }
+            .Err(e) => if e.code != "53200" { fail e }
+        }
+        most *= 4
     }
 }
 
@@ -48,18 +72,18 @@ priv const STORES: u64 = 512
 /// Goes on until the index has everything, or says why it can't. If it stops, do it again.
 fn Build.attempt(mut b: Build, s: store.Store, mut w: store.Worker, mut t: store.Txn, until: u64, env: types.Env) -> Option<expr.Error> fails { store.Stop } {
     try {
-        b.step(s, mut w, mut t, until, env)?
+        b.step(s, mut w, mut t, until, With { params: [], env: env.clone(), most_memory: 0 })?
         .None
     } catch {
-        expr.Error { code, message, detail, hint, position, context } => .Some(expr.Error { code, message, detail, hint, position, context })
+        expr.Error { code, message, detail, hint, position, context, about } => .Some(expr.Error { code, message, detail, hint, position, context, about })
         e => fail e
     }
 }
 
-priv fn Build.step(mut b: Build, s: store.Store, mut w: store.Worker, mut t: store.Txn, until: u64, env: types.Env) fails { store.Stop, expr.Error } {
+priv fn Build.step(mut b: Build, s: store.Store, mut w: store.Worker, mut t: store.Txn, until: u64, x: With) fails { store.Stop, expr.Error } {
     loop {
         match b.phase {
-            .Read => if b.gather(s, mut w, t.id, until, env)? { b.phase = .Sort }
+            .Read => if b.gather(s, mut w, t.id, until, x)? { b.phase = .Sort }
             .Sort => {
                 b.sorter.finish(s, mut b.purse)?
                 b.phase = .Move
@@ -82,7 +106,7 @@ priv fn Build.step(mut b: Build, s: store.Store, mut w: store.Worker, mut t: sto
                 b.stored += 1
                 if b.stored % STORES == 0 { fail .Again }
             }
-            .Refuse => b.refuse(s, mut w, b.view(s, t.id, until), env) catch {
+            .Refuse => b.refuse(s, mut w, b.view(s, t.id, until), x) catch {
                 store.Stop.TimedOut => b.renew(s)
                 e => fail e
             }
@@ -91,9 +115,9 @@ priv fn Build.step(mut b: Build, s: store.Store, mut w: store.Worker, mut t: sto
 }
 
 /// Reads the table and gives the sorter each row's entry. False after it had to begin a row again.
-priv fn Build.gather(mut b: Build, s: store.Store, mut w: store.Worker, txn: u64, until: u64, env: types.Env) -> bool fails { store.Stop, expr.Error } {
+priv fn Build.gather(mut b: Build, s: store.Store, mut w: store.Worker, txn: u64, until: u64, x: With) -> bool fails { store.Stop, expr.Error } {
     let v = b.view(s, txn, until)
-    b.read_rows(s, mut w, v, env) catch {
+    b.read_rows(s, mut w, v, x) catch {
         store.Stop.TimedOut => {
             b.renew(s)
             b.scan.go_back_to(b.last)
@@ -118,22 +142,29 @@ priv fn Build.view(mut b: Build, s: store.Store, txn: u64, until: u64) -> store.
 /// The snapshot was cut off, and what was read with it doesn't count.
 priv fn Build.renew(mut b: Build, s: store.Store) {
     b.let_go(s)
+    b.end_row()
+}
+
+priv fn Build.end_row(mut b: Build) {
     b.turned = false
+    b.is_filed = false
+    b.filing.shed()
+    b.c.let_go()
+    b.purse.end_row()
 }
 
 priv fn Build.let_go(mut b: Build, s: store.Store) { if std.mem.take(mut b.at) is .Some(at) { s.let_go(at) } }
 
-priv fn Build.read_rows(mut b: Build, s: store.Store, mut w: store.Worker, v: store.View, env: types.Env) fails { store.Stop, expr.Error } {
+priv fn Build.read_rows(mut b: Build, s: store.Store, mut w: store.Worker, v: store.View, x: With) fails { store.Stop, expr.Error } {
     loop {
         if !b.is_filed {
             if !b.scan.ready(s, mut w, v)? { return }
             let .Some(body) = b.scan.body() else { fail damaged(b.shape.table) }
             if !b.turned {
                 b.c.turn_to(b.shape, b.scan.key(), b.shape.key.len() > 0)?
-                b.filing = Filing.new(b.ix)
                 b.turned = true
             }
-            b.filing.work(s, v, b.shape, b.ix, body, mut b.c, b.scan.key(), env)?
+            b.filing.work(s, v, b.shape, b.ix, body, mut b.c, b.scan.key(), x, mut b.purse)?
             if b.filing.e.is_in { b.put_together() }
             b.is_filed = true
         }
@@ -141,13 +172,13 @@ priv fn Build.read_rows(mut b: Build, s: store.Store, mut w: store.Worker, v: st
             let nothing: Vec<types.Value> = []
             b.sorter.add(s, mut b.purse, mut b.key, mut nothing)?
         }
-        b.is_filed = false
-        b.turned = false
+        b.end_row()
         if b.scan.is_last() {
             b.last.clear()
             b.last.push_bytes(b.scan.key())
         }
         b.scan.pass()
+        if b.purse.is_tired() { fail .Again }
     }
 }
 
@@ -172,23 +203,24 @@ priv fn Build.take_apart(mut b: Build, all: [u8]) -> bool {
 }
 
 /// Two rows have the same key. Reads one of them again, because a key doesn't have all that there is to show.
-priv fn Build.refuse(mut b: Build, s: store.Store, mut w: store.Worker, v: store.View, env: types.Env) fails { store.Stop, expr.Error } {
+priv fn Build.refuse(mut b: Build, s: store.Store, mut w: store.Worker, v: store.View, x: With) fails { store.Stop, expr.Error } {
     let row_key: Vec<u8> = []
     let body: Vec<u8> = []
     if !push_row_key(b.ix.entry, b.key, b.body, mut row_key) || !s.read(mut w, v, b.shape.table.tree, row_key, mut body)? { fail damaged(b.shape.table) }
     if !b.turned {
         b.c.turn_to(b.shape, row_key, b.shape.key.len() > 0)?
-        b.filing = Filing.new(b.ix)
         b.turned = true
     }
-    b.filing.work(s, v, b.shape, b.ix, body, mut b.c, row_key, env)?
+    b.filing.work(s, v, b.shape, b.ix, body, mut b.c, row_key, x, mut b.purse)?
     let e = refused("23505", "could not create unique index \"${b.ix.name}\"")
-    e.detail = "Key ${shown_key(b.ix, b.filing.e.values, env)} is duplicated."
+    e.detail = "Key ${shown_key(b.ix, b.filing.e.values, x.env)} is duplicated."
+    e.about = [expr.About { schema: b.shape.table.schema.clone(), table: b.shape.table.name.clone(), constraint: b.ix.name.clone() }]
     fail e
 }
 
 fn Build.close(mut b: Build, s: store.Store) {
     b.let_go(s)
     b.sorter.close(s, mut b.purse)
-    b.purse.settle(s)
+    b.purse.give(std.mem.replace(mut b.weight, 0))
+    b.purse.close(s)
 }

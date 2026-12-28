@@ -2,7 +2,7 @@ namespace server
 
 /// Messages are a kind, a little-endian u32 and that many bytes, except that `B`'s number is how much to answer.
 @derive(Copy)
-priv struct Doing { priv is_open: bool, priv turn: u32, priv left: u64, priv is_waiting: bool, priv is_extra: bool }
+priv struct Doing { priv is_open: bool, priv turn: u32, priv left: u64, priv is_waiting: bool, priv is_extra: bool, priv skips: u64 }
 
 priv struct Toy {
     priv at: u64
@@ -22,9 +22,11 @@ priv struct Toy {
     priv is_late: Vec<ConnId>
     /// It doesn't care that the server stops.
     priv stays: bool
+    /// It can go on after a message that there's no room for.
+    priv can_skip: bool
 }
 
-priv fn Toy.new(at: u64) -> Toy { Toy { at, doing: [], held: 0, most_held: std.u64.MAX, opened: 0, closed: 0, waiting: [], is_real: false, late: [], told: [], dues: [], is_late: [], stays: false } }
+priv fn Toy.new(at: u64) -> Toy { Toy { at, doing: [], held: 0, most_held: std.u64.MAX, opened: 0, closed: 0, waiting: [], is_real: false, late: [], told: [], dues: [], is_late: [], stays: false, can_skip: false } }
 
 priv fn is_in(all: Vec<(u64, ConnId)>, at: u64, id: ConnId) -> bool {
     for x in all { if x.0 == at && x.1 == id { return true } }
@@ -47,9 +49,9 @@ priv fn Desk.free(move d: Desk) {
 
 impl Engine<Desk> for Toy {
     fn opened(mut e: Self, _w: Desk, id: ConnId, is_extra: bool) {
-        while e.doing.len() <= id.at.to_u64() { e.doing.push(Doing { is_open: false, turn: 0, left: 0, is_waiting: false, is_extra: false }) }
+        while e.doing.len() <= id.at.to_u64() { e.doing.push(Doing { is_open: false, turn: 0, left: 0, is_waiting: false, is_extra: false, skips: 0 }) }
         assert !e.doing[id.at.to_u64()].is_open
-        e.doing[id.at.to_u64()] = Doing { is_open: true, turn: id.turn, left: 0, is_waiting: false, is_extra }
+        e.doing[id.at.to_u64()] = Doing { is_open: true, turn: id.turn, left: 0, is_waiting: false, is_extra, skips: 0 }
         e.opened += 1
     }
 
@@ -79,6 +81,11 @@ impl Engine<Desk> for Toy {
             for i in 0..n { out.push_byte(((d.left - i) % 251).to_u8()) }
             e.doing[id.at.to_u64()].left = d.left - n
             return Took { used: 0, next: .More }
+        }
+        if d.skips > 0 {
+            let n = std.num.min(d.skips, input.len())
+            e.doing[id.at.to_u64()].skips -= n
+            return Took { used: n, next: if input.len() > n { .More } else { .Read { need: 1 } } }
         }
         if input.len() < 5 { return Took { used: 0, next: .Read { need: 5 } } }
         let n = std.bytes.load_u32_le(input, 1).to_u64()
@@ -152,6 +159,13 @@ impl Engine<Desk> for Toy {
     }
 
     fn let_go(mut e: Self, _w: Desk, bytes: u64) { e.held -= bytes }
+
+    fn no_room(mut e: Self, _w: Desk, id: ConnId, _at: Moment, input: [u8], mut out: std.bytes.Bytes) -> Took {
+        if !e.can_skip { return Took { used: 0, next: .Read { need: 1 } } }
+        out.push_str("no room")
+        e.doing[id.at.to_u64()].skips = 5 + std.bytes.load_u32_le(input, 1).to_u64() - input.len()
+        Took { used: input.len(), next: .Read { need: 1 } }
+    }
 }
 
 priv fn message(kind: u8, n: u64, body: [u8]) -> Vec<u8> {
@@ -552,13 +566,8 @@ test "without memory for its message a connection is closed, and one that waits 
         say(greedy, message('E', 1_000_000, []))
         say(patient, message('W', 0, []))
         for _ in 0u64..4 { assert l.turn(d, posts, mut toy, .Some(1000))? }
-        assert l.open() == 2 && toy.waiting.len() == 1
-        let some: Vec<u8> = Vec.filled<u8>(50_000, 0)
-        for _ in 0u64..8 {
-            say(greedy, some)
-            for _ in 0u64..4 { assert l.turn(d, posts, mut toy, .Some(1000))? }
-        }
-        assert l.open() == 1 && toy.held == 0
+        // Its length alone is too much.
+        assert l.open() == 1 && toy.waiting.len() == 1 && toy.held == 0
         // Sixty echoes, all sent while the first one still waits.
         let echo = message('E', 10_000, Vec.filled<u8>(10_000, 7))
         for _ in 0u64..60 {
@@ -590,6 +599,43 @@ test "without memory for its message a connection is closed, and one that waits 
         posts.wake(0, waits)
         for _ in 0u64..3 { assert l.turn(d, posts, mut toy, .Some(1000))? }
         assert hear(next) == "w"
+        posts.stop()
+        assert !l.turn(d, posts, mut toy, .None)?
+    }
+}
+
+test "a message that there's no memory for can be skipped, and others notice nothing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet } {
+        let posts = Posts.new(1, 10)
+        defer posts.free()
+        let d = Desk.new()
+        defer d.free()
+        let listener = listen_here(PORT)?
+        let l = Loop.new(posts, 0, .Some(listener))?
+        let toy = Toy.new(0)
+        toy.most_held = 300_000
+        toy.can_skip = true
+        let (.Some(greedy), .Some(other)) = (dial(PORT), dial(PORT)) else { assert false; return }
+        for size in [1_000_000u64, 299_996, 299_995, 290_000] {
+            let whole = message('E', size, Vec.filled<u8>(size, 'x'))
+            whole.push_bytes(message('E', 5, "after"))
+            let heard = std.bytes.Bytes.new()
+            let at: u64 = 0
+            while at < whole.len() {
+                let to = std.num.min(at + 40_000, whole.len())
+                say(greedy, whole[at..to].to_vec())
+                at = to
+                say(other, message('E', 2, "hi"))
+                for _ in 0u64..4 { assert l.turn(d, posts, mut toy, .Some(1000))? }
+                assert hear(other) == "hi" && toy.held <= 300_000
+                heard.push_str(hear(greedy))
+            }
+            for _ in 0u64..9 { assert l.turn(d, posts, mut toy, .Some(1000))? }
+            heard.push_str(hear(greedy))
+            // An answer that isn't gone yet needs memory too, but this client takes it all at once.
+            std.test.assert_eq("$size", heard.to_str()?, if size > 299_995 { "no roomafter" } else { "${std.text.repeat("x", size)}after" })
+            assert toy.held == 0
+        }
         posts.stop()
         assert !l.turn(d, posts, mut toy, .None)?
     }

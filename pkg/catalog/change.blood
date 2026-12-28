@@ -16,6 +16,8 @@ pub struct Change {
     /// A lock was taken after the snapshot.
     stale: bool
     look_again: bool
+    /// How much memory the constants in new expressions may take.
+    most: u64
     planned: bool
     /// The next one is last.
     tasks: Vec<Task>
@@ -42,6 +44,9 @@ pub enum Outcome {
 }
 
 pub struct Put { key: Vec<u8>, part: Part, values: Vec<types.Value>, is_new: bool }
+
+/// Whoever uses a table reads all of its definition, so it can't be of any size.
+priv const MOST_DEFINED: u64 = 1 << 20
 
 priv enum Task {
     Put(Put)
@@ -74,7 +79,7 @@ pub fn Change.new(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, t: store.Txn) -> Change 
 
 priv fn blank(stmt: sql.Id<sql.Stmt>) -> Change {
     Change {
-        stmt, notices: [], before: .None, view: .None, stale: false, look_again: false, planned: false, tasks: [], reader: Reader.new()
+        stmt, notices: [], before: .None, view: .None, stale: false, look_again: false, most: 64 << 10, planned: false, tasks: [], reader: Reader.new()
         facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], to_build: .None
     }
 }
@@ -137,7 +142,7 @@ priv fn Change.go(mut c: Change, s: store.Store, mut w: store.Worker, mut t: sto
             if c.work(s, mut w, mut t, v)? { return .None }
         }
     } catch {
-        expr.Error { code, message, detail, hint, position, context } => .Some(expr.Error { code, message, detail, hint, position, context })
+        expr.Error { code, message, detail, hint, position, context, about } => .Some(expr.Error { code, message, detail, hint, position, context, about })
         e => fail e
     }
 }
@@ -211,6 +216,16 @@ priv fn Change.learn(mut c: Change, s: store.Store, mut w: store.Worker, v: stor
     }
 }
 
+/// Memory for checking expressions. If it's too little, plan again with more.
+priv fn Change.take_room(c: Change, s: store.Store) fails { expr.Error } { if !s.take_memory(c.most, .Ordinary) { fail expr.out_of_memory() } }
+
+priv fn Change.ask_for_more(mut c: Change) {
+    c.most *= 4
+    c.stale = true
+}
+
+priv fn check_size(t: Table) fails { expr.Error } { if t.weight() > MOST_DEFINED { fail refused("54000", "the definition of table \"${t.name}\" takes more than ${MOST_DEFINED >> 20} MB") } }
+
 priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, create: sql.CreateTable, x: Session) fails { store.Stop, expr.Error } {
     let n = name_of(ast, create.name, x, true)?
     let (schema, schema_id) = schema_for(mut c.reader, s, mut w, v, n, x)?
@@ -230,7 +245,10 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
         }
     }
     let d = loop {
-        let got = try define(ast, create, x, schema, n.name, mut c.facts)
+        c.take_room(s)?
+        let got = try define(ast, create, x, schema, n.name, c.most, mut c.facts)
+        s.give_memory(c.most)
+        if got is .Err(e) && e.code == "53200" { return c.ask_for_more() }
         if c.facts.more_relations.is_empty() && c.facts.more_rules.is_empty() { break got? }
         c.learn(s, mut w, v, schema_id)?
     }
@@ -238,6 +256,7 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     let Definition { options, columns, rules, notices } = move d
     c.notices.append_move(move notices)
     let table = Table { id: c.id(s, 0)?, stamp: c.id(s, 1)?, schema_id: home, schema, name: n.name.clone(), usual: x.env.collation.clone(), tree: store.Tree { id: c.id(s, 2)?, root: 0 }, options, columns, rules }
+    check_size(table)?
     let used: u64 = 3
     c.tasks.push(.Put(table.name_row(true)))
     let makes: Vec<Task> = [.Make { which: .Rows }]
@@ -334,7 +353,10 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
     if c.stale { return }
     let table = c.reader.load_kept(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
     let d = loop {
-        let got = try define_index(ast, create, x, table, mut c.facts)
+        c.take_room(s)?
+        let got = try define_index(ast, create, x, table, c.most, mut c.facts)
+        s.give_memory(c.most)
+        if got is .Err(e) && e.code == "53200" { return c.ask_for_more() }
         if c.facts.more_relations.is_empty() { break got? }
         c.learn(s, mut w, v, .Some(table.schema_id))?
     }
@@ -347,6 +369,7 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
     let i = table.indexes.len()
     c.tasks.push(.Put(table.index_name_row(index.name, index.id)))
     table.indexes.push(index)
+    check_size(table)?
     c.tasks.push(.Put(table.name_row(false)))
     c.tasks.push(.Make { which: .Index(i) })
     c.tasks.push(.FillIndex { index: i })

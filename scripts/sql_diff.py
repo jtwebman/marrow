@@ -11,6 +11,7 @@ import sys
 import time
 from collections import Counter
 
+import group_scripts
 import join_scripts
 import moved_scripts
 import types_diff
@@ -67,6 +68,13 @@ INDEXES = [
     + ["select * from t where a = 1 order by b, c limit 2", "select * from t where a = 1 order by b desc, c desc limit 2", "select * from t where a = 1 order by a, b desc, c desc limit 2", "select * from t where a is null order by b nulls first, c limit 1", "select * from t where b is not null order by b desc, c limit 3", "select * from t where b > 0 order by b desc nulls first, c limit 3", "select * from t where a > 1 order by a, b, c limit 2", "select * from t where a >= 1 and a < 3 order by a desc, b desc, c desc limit 3 offset 1", "select * from t where a = 1 and b = 1 order by c desc limit 1", "select * from t order by a, a, b, 1, c limit 4", "select * from t order by 1 + 1, c limit 2", "select * from t where a in (1, 2) and b = 1 order by c"],
     # one that's dropped while an old snapshot reads by it
     ["create table t (a int primary key, b int)", "insert into t values (1, 1), (2, 2), (3, 2), (4, 3)", "create index i on t (b)", "@2 begin isolation level repeatable read", "@2 select * from t where b = 2 order by a", "update t set b = 5 where a = 2", "drop index i", "create index j on t (b desc)", "@2 select * from t where b = 2 order by a", "@2 select * from t where b > 0 order by b, a limit 3", "delete from t where a = 3", "@2 select * from t where b = 2 order by a", "@2 commit", "@2 select * from t where b = 2", "@2 select * from t where b = 5"],
+    # what tells rows apart, with an index in that order or another
+    ["create table t (a int primary key, b int, c text)", "insert into t values (1, 5, 'x'), (2, 5, 'x'), (3, null, 'y'), (4, 7, null), (5, null, null), (6, 7, null), (7, 5, 'y')", "create index on t (b)", "create index on t (c desc, b)", "select distinct b from t order by b limit 2", "select distinct b from t order by b desc limit 2", "select distinct b from t where b > 4",
+     "select distinct b, a from t order by b, a limit 4", "select distinct a, b from t order by b desc, a desc limit 3", "select distinct c, b from t order by c desc, b limit 3", "select distinct on (b) b, a from t order by b, a limit 2", "select distinct on (b) b, a from t order by b, a desc", "select distinct on (a, b) c from t order by b, a limit 3", "select distinct b + 0 from t where c = 'x'",
+     "select b, count(*) from t group by b order by b", "select b, max(a) from t where b = 5 group by b", "select c, b, count(*) from t group by c, b order by c desc, b limit 3", "select b from t group by b having count(*) > 1 order by b limit 1", "select count(distinct b), min(b) from t where b > 0",
+     "select distinct x.b from t x join t y on y.b = x.b order by x.b limit 1", "select x.b, count(*) from t x join t y on y.b = x.b where x.a < 5 group by x.b order by 1", "update t set b = 7 where b = 5", "select distinct b from t order by b", "select b, count(*) from t group by b order by b"],
+    # documents have text in them too
+    ["create table t (a int, d jsonb[], e jsonb)", "insert into t values (1, array['\"b\"'::jsonb], '\"b\"'), (2, array['\"ä\"'::jsonb, '1'], '\"ä\"'), (3, array['\"B\"'::jsonb], '\"B\"')", "select min(d), max(d) from t", "select a from t order by d", "select a from t order by e desc", "select distinct d from t order by d", "create index on t (d)", "select a from t where d > array['\"b\"'::jsonb]", "select a from t where e < '\"b\"' order by e limit 2", "select greatest(d, array['\"b\"'::jsonb]) from t order by a"],
     # changing what the index is read by
     ["create table t (a int, b int)", "insert into t select 1, 1"] + ["insert into t select a + %d, b + %d from t" % (n, n) for n in (1, 2, 4, 8, 16, 32, 64, 128)]
     + ["create index on t (b)", "update t set b = b + 1000 where b > 100", "select count(*), min(b), max(b) from t where b > 100", "update t set b = b - 1 where b > 0 and b < 5000", "select count(*), sum(a - b) from t where b >= 0", "delete from t where b < 50", "select count(*) from t where b < 100", "update t set b = 7", "select count(*) from t where b = 7", "update t set b = 8 where b = 7 and a % 2 = 0", "select count(*), sum(a) from t where b = 7", "delete from t where b = 7", "select count(*) from t", "create index on t (b desc)", "drop index t_b_idx", "select count(*) from t where b = 8", "select a from t where b = 8 order by a limit 3"],
@@ -561,8 +569,8 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [moved_scripts.script]
-    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [moved_scripts.script]
+    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -760,6 +768,30 @@ def equal_intervals(statement, a, b):
     return a.startswith("ok") and b.startswith("ok") and rows[0] == rows[1]
 
 
+def items(text):
+    """The items of a list, up to its end or whatever closes it, and what's left of the text."""
+    out, start, deep, i, quoted = [], 0, 0, 0, False
+    while i < len(text) and not (deep == 0 and not quoted and (text[i] == ")" or text.startswith(" from ", i))):
+        quoted ^= text[i] == "'"
+        if not quoted:
+            deep += (text[i] in "([") - (text[i] in ")]")
+            if text[i] == "," and deep == 0:
+                out.append(text[start:i].strip())
+                start = i + 1
+        i += 1
+    return out + [text[start:i].strip()], text[i + 1:]
+
+
+def names_one_of_twins(statement):
+    """Whether DISTINCT ON gives the number of an output that's there twice. Stock may not see then that ORDER BY has it."""
+    _, found, rest = statement.partition("select distinct on (")
+    if not found:
+        return False
+    on, rest = items(rest)
+    outputs = [re.sub(r"\b[a-z]\w*\.", "", x) for x in items(rest)[0]]
+    return any(x.isdigit() and 0 < int(x) <= len(outputs) and outputs.count(outputs[int(x) - 1]) > 1 for x in on)
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
@@ -802,6 +834,16 @@ def allowed(statement, a, b, before, script):
         return "a slice that ends before it starts"
     if statement.startswith("insert") and " select " in statement and a.startswith("err\t23") and b.startswith("err\t22"):
         return "the first of two mistakes, as all rows are read before any is stored"
+    if re.match(r"insert .*\bvalues\b.*\),? \(", statement) and x[0] == y[0] == "err" and x[1][:2] == y[1][:2] == "22":
+        return "the first of two mistakes in several rows"
+    if x[0] == "err" and x[:3] == y[:3] and x[1] in ("42P10", "42803") and x[-1] != y[-1]:
+        return "where in a query a mistake is"
+    if a.startswith("ok") and b.startswith("err\t42P22"):
+        return "a comparison without a collation, though no row gets there"
+    if a.startswith("err\t42P17") and b.startswith("err\t42P07") and re.match("create .*index", statement):
+        return "the first of two mistakes in an index"
+    if a.startswith("err\t42P10\tSELECT DISTINCT ON") and b.startswith("ok") and names_one_of_twins(statement):
+        return "DISTINCT ON the number of an output that's there twice"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
@@ -822,6 +864,9 @@ def allowed(statement, a, b, before, script):
     won = [sorted(re.findall(r"\t@\d\t(ok|err\t\d+)", x)) for x in (a, b)]
     own = [re.split(r"\t@\d\t", x)[0] for x in (a, b)]
     went = [re.findall(r"\t@(\d)\t", x) for x in (a, b)]
+    told = re.findall(r"\t@(\d)\terr\t23505", b)
+    if own[0] == own[1] and told and not any("\t@%s\t" % n in a for n in told):
+        return "a taken key is told at once"
     if own[0] == own[1] and (max(len(won[0]), len(won[1])) > 1 or went[0] and went[1] and went[0] != went[1]):
         return "either of two that waited may go first"
     # Two that waited may have changed the same row by turns, and only now it shows.

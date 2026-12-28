@@ -76,7 +76,9 @@ For bytes that are all there, use `find`, `to_text`, `contains` and the others. 
 
 The table comes before the values and its width depends on their size, so a value can't be written front to back in one go. The parser goes through the text once and makes a flat list of 8-byte words, one for each value and two for each key, that point into the text. Then all sizes are known, and the bytes are written once, in order. Operators like `||` do the same with words that point into the old value, so what doesn't change is copied as one piece.
 
-**Memory:** everything that is allocated to read a text adds up to at most 24 times its size, and 1.5 MB for the nesting. That's the worst we found, objects with two tiny fields; plain numbers take 18 and long strings under 3. What's in use at one time is less. The stored value takes at most 3 times the text (`0,` becomes 5 bytes in a very large array). Only printing can grow more, as in Postgres: `1e131071` has 131,072 digits, and `jsonb_pretty` indents. `Printer` gives such text in pieces.
+**Memory:** everything that is allocated to read a text adds up to at most 24 times its size, and 1.5 MB for the nesting, or 5 MB when 16,000 levels are closed again. That's the worst we found, objects with two tiny fields; plain numbers take 18 and long strings under 3. What's in use at one time is less. The stored value takes at most 3 times the text (`0,` becomes 5 bytes in a very large array). Only printing can grow more, as in Postgres: `1e131071` has 131,072 digits, and `jsonb_pretty` indents. `Printer` gives such text in pieces.
+
+A statement asks for that memory first (`json_room.blood`, measured by its tests). To say how much, a document of 512 bytes or more is gone through once, and a smaller one only if a number in it could be very long.
 
 ## Damaged bytes
 

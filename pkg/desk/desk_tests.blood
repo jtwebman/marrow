@@ -58,12 +58,16 @@ priv struct Guest {
     /// How often the disk was too full.
     priv refused: u64
     priv is_broken: bool
+    /// As a session does it: what it can't undo at once is left to the sweeper.
+    priv hands_over: bool
+    priv handed: u64
 }
 
 priv fn Guest.new(who: Who, t: store.Tree, seed: u64, turns: u64) -> Guest {
     Guest {
         errand: Errand.new(who), r: std.rand.seeded(std.hash.mix64(seed ^ (who.id + 1) << 40)), t, act: .Begin, left: turns, steps: 0, number: 0
         x: store.Txn.new(), repeatable: false, snap: .None, now: .None, mark: .None, changes: [], diary: diary.Diary.new(), told: 0, lost: 0, refused: 0, is_broken: false
+        hands_over: false, handed: 0
     }
 }
 
@@ -177,12 +181,22 @@ priv fn Guest.go<B: ?Discard + Bell>(mut g: Guest, d: Desk, s: store.Store, b: B
             g.over(d, s)
         }
         .Leave => {
-            d.roll_back(s, b, mut w, mut g.x)?
-            g.over(d, s)
+            // Now and then with nothing undone, and now and then with a part of it.
+            if g.hands_over && g.r.below(8) == 0 { g.hand_over(d, s); return true }
+            match try d.roll_back(s, b, mut w, mut g.x) {
+                .Ok(_) => g.over(d, s)
+                .Err(stop) => if g.hands_over && g.r.below(8) == 0 { g.hand_over(d, s) } else { fail stop }
+            }
         }
         .Gone => ()
     }
     true
+}
+
+priv fn Guest.hand_over(mut g: Guest, d: Desk, s: store.Store) {
+    d.hand_over(s, mut g.x)
+    g.handed += 1
+    g.over(d, s)
 }
 
 priv fn Guest.over(mut g: Guest, d: Desk, s: store.Store) {
@@ -233,6 +247,7 @@ priv fn Guest.turn(mut g: Guest, s: store.Store, mut w: store.Worker, key: u64, 
 /// It can't have what it asked for.
 priv fn Guest.lose(mut g: Guest, d: Desk, s: store.Store, why: Trouble) {
     g.drop_now(d, s)
+    if g.hands_over && g.act is .Leave | .Back && !s.wal.is_stopped() { g.hand_over(d, s); return }
     match why {
         .Stopped { stop: .Deadlock | .TimedOut } | .NoMemory => {
             assert !(g.act is .Commit | .Flush { .. } | .Leave)
@@ -320,7 +335,7 @@ priv fn take_rung(b: Rung, mut ready: Vec<u64>) {
 
 /// What a life of all guests together was like.
 @derive(Show)
-priv struct Outcome { priv told: u64, priv lost: u64, priv refused: u64, priv broken: u64, priv stuck: u64, priv wrong: Option<str>, priv cancelled: u64, priv troubles: u64 }
+priv struct Outcome { priv told: u64, priv lost: u64, priv refused: u64, priv broken: u64, priv stuck: u64, priv wrong: Option<str>, priv cancelled: u64, priv troubles: u64, priv rescues: u64 }
 
 /// Everyone takes turns in one thread, in random order. A guest that waits gets a turn only once it's rung, so if every
 /// helper is idle and nobody is ready, whoever isn't gone would have waited for ever.
@@ -331,8 +346,8 @@ priv fn live(s: store.Store, move pw: store.PageWriter, t: store.Tree, seed: u64
 }
 
 /// As `live`, and gives the one who writes pages back. `diaries` are from the lives before this one.
-priv fn live_with(s: store.Store, mut hand: Option<store.PageWriter>, t: store.Tree, seed: u64, turns: u64, mut diaries: Vec<diary.Diary>) -> Outcome needs { std.sys.Fs } {
-    let .Some(pw) = std.mem.take(mut hand) else { assert false; return Outcome { told: 0, lost: 0, refused: 0, broken: 0, stuck: 0, wrong: .None, cancelled: 0, troubles: 0 } }
+priv fn live_with(s: store.Store, mut hand: Option<store.PageWriter>, t: store.Tree, seed: u64, turns: u64, mut diaries: Vec<diary.Diary>, held_back: bool = false) -> Outcome needs { std.sys.Fs } {
+    let .Some(pw) = std.mem.take(mut hand) else { assert false; return Outcome { told: 0, lost: 0, refused: 0, broken: 0, stuck: 0, wrong: .None, cancelled: 0, troubles: 0, rescues: 0 } }
     let r = std.rand.seeded(seed)
     let d = Desk.new(PLACES, 200_000)
     defer d.free()
@@ -349,14 +364,19 @@ priv fn live_with(s: store.Store, mut hand: Option<store.PageWriter>, t: store.T
         guests.push(Guest { number: diaries.len() * 1000, ..Guest.new(Who { at: id % PLACES, id }, t, seed, turns) })
         ready.push(id)
     }
-    let (clock, cancelled) = (0u64, 0u64)
+    let (clock, cancelled, rescues) = (0u64, 0u64, 0u64)
     loop {
         clock += 1
         take_rung(b, mut ready)
         if ready.is_empty() {
             let any = false
-            for which in 0u64..4 { if h.turn(d, s, b, which) { any = true } }
+            for which in 0u64..4 { if !(held_back && which == 2) && h.turn(d, s, b, which) { any = true } }
             take_rung(b, mut ready)
+            if held_back && !any && ready.is_empty() && h.turn(d, s, b, 2) {
+                any = true
+                rescues += 1
+                take_rung(b, mut ready)
+            }
             if !any && ready.is_empty() && !d.tick(s) { break }
             continue
         }
@@ -374,14 +394,14 @@ priv fn live_with(s: store.Store, mut hand: Option<store.PageWriter>, t: store.T
                     ready.push(id)
                 }
             }
-            n => if n < 16 { let _ = h.turn(d, s, b, n % 4) } else {
+            n => if n < 16 { if !(held_back && n % 4 == 2) { let _ = h.turn(d, s, b, n % 4) } } else {
                 let at = r.below(ready.len())
                 let id = ready[at]
                 if !guests[id].step(d, s, b, mut workers[id % PLACES], clock) || guests[id].act is .Gone { let _ = ready.try_remove(at) }
             }
         }
     }
-    let out = Outcome { told: 0, lost: 0, refused: 0, broken: 0, stuck: 0, wrong: .None, cancelled, troubles: 0 }
+    let out = Outcome { told: 0, lost: 0, refused: 0, broken: 0, stuck: 0, wrong: .None, cancelled, troubles: 0, rescues }
     for g in guests {
         out.told += g.told
         out.lost += g.lost
@@ -469,6 +489,21 @@ priv fn cram(s: store.Store, mut pw: store.PageWriter, t: store.Tree) -> u64 nee
     }
 }
 
+test "while the writer has no turn everyone waits, however little was set aside, and nobody hears of a full disk" (seed: u64) {
+    for reserve in [store.Reserve.Share, .Bytes { bytes: 0 }, .Nothing] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let t = furnish()?
+            let writer: Option<store.PageWriter> = .None
+            let s = store.open_store_with(PATH, store.Means { memory: .Frames { frames: store.MIN_FRAMES }, reserve }, 8)?.take(mut writer)
+            defer s.close()
+            let diaries: Vec<diary.Diary> = []
+            let got = live_with(s, mut writer, t, seed, 25, mut diaries, true)
+            let fine = got.wrong.is_none() && got.stuck == 0 && got.broken == 0 && got.troubles == 0 && got.told > 0 && got.refused == 0 && got.rescues > 0
+            std.test.assert_eq("seed $seed: ${if fine { "" } else { "$got" }}", fine, true)
+        }
+    }
+}
+
 test "on a full disk whoever adds something is told, everyone else goes on, and so do all once there's room" (seed: u64) {
     provide { faultdisk.Disk, std.sys.SimFs } {
         let t = furnish()?
@@ -488,7 +523,7 @@ test "on a full disk whoever adds something is told, everyone else goes on, and 
         // The room of what's undone is used again, so it can take a while until someone needs more than there is.
         let refused: u64 = 0
         while refused == 0 && lives.len() < 10 {
-            let full = live_with(s, mut writer, t, seed + lives.len() * 1000, 25, mut diaries)
+            let full = live_with(s, mut writer, t, seed + lives.len() * 1000, 25, mut diaries, seed % 2 == 1)
             refused = full.refused
             lives.push(full)
         }
@@ -608,15 +643,15 @@ priv fn Halls.free(move h: Halls) {
 }
 
 /// What everyone in one place did.
-priv struct Tale { priv diaries: Vec<diary.Diary>, priv told: u64, priv lost: u64, priv broken: u64 }
+priv struct Tale { priv diaries: Vec<diary.Diary>, priv told: u64, priv lost: u64, priv broken: u64, priv handed: u64 = 0 }
 
 /// Like an event loop: it only sleeps when none of its guests can go on.
-priv fn host(d: Desk, s: store.Store, b: Halls, t: store.Tree, place: u64, seed: u64, clock: std.sync.Atomic<u64>) -> Tale needs { std.sys.Fs } {
+priv fn host(d: Desk, s: store.Store, b: Halls, t: store.Tree, place: u64, seed: u64, clock: std.sync.Atomic<u64>, hands_over: bool = false) -> Tale needs { std.sys.Fs } {
     let w = store.Worker.new(4096, 6)
     let guests: Vec<Guest> = []
     let ready: Vec<u64> = []
     for id in 0u64..5 {
-        guests.push(Guest.new(Who { at: place, id: id }, t, seed ^ (place + 1) << 20, 40))
+        guests.push(Guest { hands_over, ..Guest.new(Who { at: place, id: id }, t, seed ^ (place + 1) << 20, 40) })
         ready.push(id)
     }
     let r = std.rand.seeded(seed ^ place)
@@ -643,10 +678,92 @@ priv fn host(d: Desk, s: store.Store, b: Halls, t: store.Tree, place: u64, seed:
     for g in guests {
         tale.told += g.told
         tale.lost += g.lost
+        tale.handed += g.handed
         if g.is_broken { tale.broken += 1 }
         tale.diaries.push(g.diary.clone())
     }
     tale
+}
+
+/// One of the helpers, until the desk is closed.
+priv fn help_until_over(d: Desk, s: store.Store, b: Halls, which: u64, pages: std.sync.Mutex<Option<store.PageWriter>>) needs { std.sys.Fs } {
+    match which {
+        0 => {
+            let f = Flusher.new()
+            while !(d.flush_turn(s, b, mut f, true) is .Over) {}
+        }
+        1 => if pages.with({ mut p => std.mem.take(mut p) }) is .Some(pw) {
+            let w = Writer.new(d, pw)
+            while !(d.write_turn(s, b, mut w, true) is .Over) {}
+        }
+        2 => {
+            let w = Sweeper.new(s, store.Cleaner.new())
+            while !(d.sweep_turn(s, b, mut w, true) is .Over) {}
+        }
+        _ => {
+            let r = Reader.new()
+            while !(d.read_turn(s, b, mut r, true) is .Over) {}
+        }
+    }
+}
+
+/// Lets a read fail every now and then until all guests are gone, and waits for what they left. Returns whether all of it
+/// was undone.
+priv fn spoil_reads(d: Desk, s: store.Store, here: std.sync.Atomic<u64>, seed: u64) -> bool needs { faultdisk.Control, std.tasks.Tasks } {
+    let r = std.rand.seeded(seed)
+    while here.load(.Acquire) > 0 {
+        faultdisk.Control.arm(.ReadError, 1 + r.below(40), r.next())
+        let _ = d.tick(s)
+        let _ = try std.tasks.sleep(std.time.nanos(200_000 + r.below(800_000)))
+    }
+    faultdisk.Control.disarm()
+    for _ in 0u64..20_000 {
+        if d.left_count.load(.Acquire) == 0 { return true }
+        let _ = d.tick(s)
+        let _ = try std.tasks.sleep(std.time.nanos(1_000_000))
+    }
+    false
+}
+
+test "what sessions can't undo is undone by a sweeper in a thread of its own, while reads fail and others wait for the rows" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let t = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+        defer s.close()
+        let d = Desk.new(PLACES, 200_000)
+        defer d.free()
+        let b = Halls.new()
+        defer b.free()
+        let pages = std.sync.Mutex.new<Option<store.PageWriter>>(std.mem.take(mut writer))
+        let (clock, here) = (std.sync.Atomic.new<u64>(1), std.sync.Atomic.new<u64>(PLACES))
+        let undone = std.sync.Atomic.new<u64>(0)
+        let all_of_them = crew.Crew.new(PLACES + 6)
+        let tales = std.tasks.for_n_bounded(PLACES + 6, PLACES + 6, { job =>
+            all_of_them.gather()
+            if job < PLACES {
+                let tale = host(d, s, b, t, job, seed, clock, true)
+                let _ = here.fetch_sub(1, .AcqRel)
+                return tale
+            }
+            if job == PLACES + 5 {
+                if spoil_reads(d, s, here, seed) { undone.store(1, .Release) }
+                d.close()
+            } else { help_until_over(d, s, b, job - PLACES, pages) }
+            Tale { diaries: [], told: 0, lost: 0, broken: 0 }
+        })
+        let _ = std.sync.Mutex.into_inner(move pages)
+        let (diaries, told, broken, handed) = (Vec.new<diary.Diary>(), 0u64, 0u64, 0u64)
+        for tale in tales {
+            told += tale.told
+            broken += tale.broken
+            handed += tale.handed
+            for one in tale.diaries { diaries.push(one.clone()) }
+        }
+        assert diary.what_is_wrong(ROWS, diaries) == .None
+        std.test.assert_eq("told $told, handed over $handed, broken $broken, waiting ${d.open()}", told > 0 && handed > 0 && broken == 0 && d.open() == 0, true)
+        std.test.assert_eq("all undone", (undone.load(.Acquire), s.wal.is_stopped()), (1u64, false))
+    }
 }
 
 test "with every helper in a thread of its own, nobody waits for ever, and all that's read is right" (seed: u64) {
@@ -669,24 +786,7 @@ test "with every helper in a thread of its own, nobody waits for ever, and all t
                 if here.fetch_sub(1, .AcqRel) == 1 { d.close() }
                 return tale
             }
-            match job - PLACES {
-                0 => {
-                    let f = Flusher.new()
-                    while !(d.flush_turn(s, b, mut f, true) is .Over) {}
-                }
-                1 => if pages.with({ mut p => std.mem.take(mut p) }) is .Some(pw) {
-                    let w = Writer.new(d, pw)
-                    while !(d.write_turn(s, b, mut w, true) is .Over) {}
-                }
-                2 => {
-                    let w = Sweeper.new(s, store.Cleaner.new())
-                    while !(d.sweep_turn(s, b, mut w, true) is .Over) {}
-                }
-                _ => {
-                    let r = Reader.new()
-                    while !(d.read_turn(s, b, mut r, true) is .Over) {}
-                }
-            }
+            help_until_over(d, s, b, job - PLACES, pages)
             Tale { diaries: [], told: 0, lost: 0, broken: 0 }
         })
         let _ = std.sync.Mutex.into_inner(move pages)
@@ -954,6 +1054,162 @@ test "cleaning keeps its place when another transaction is left to the sweeper, 
     }
 }
 
+/// What the committed rows must be, one by one.
+priv fn seen_rows(s: store.Store, mut pw: store.PageWriter, t: store.Tree, keys: [u64]) -> Vec<u64> needs { std.sys.Fs } fails { store.Error } {
+    let (w, snap, out) = (store.Worker.new(4096, 4), s.snapshot(std.u64.MAX), Vec.new<u64>())
+    for key in keys {
+        let into: Vec<u8> = []
+        loop {
+            match try s.read(mut w, store.View { at: snap, txn: 0 }, t, key_bytes(key), mut into) {
+                .Ok(there) => { out.push(if there { number_of(into) } else { 0 }); break }
+                .Err(.Old { at }) => s.fetch_old(mut w, at)?
+                .Err(stop) => help_out(s, mut pw, stop)?
+            }
+        }
+    }
+    s.snapshots.let_go(snap)
+    out
+}
+
+/// Whether a change to this row would have to wait for another transaction.
+priv fn is_locked(s: store.Store, mut pw: store.PageWriter, t: store.Tree, key: u64) -> bool needs { std.sys.Fs } fails { store.Error } {
+    let (w, x) = (store.Worker.new(4096, 4), store.Txn.new())
+    let locked = false
+    loop {
+        match try s.write(mut w, mut x, t, key_bytes(key), .Update { body: body_of(7) }, .None) {
+            .Ok(_) => break
+            .Err(.Wait { .. }) => { locked = true; break }
+            .Err(stop) => help_out(s, mut pw, stop)?
+        }
+    }
+    s.stop_waiting(mut x)
+    while (try s.roll_back(mut w, mut x)) is .Err(stop) { help_out(s, mut pw, stop)? }
+    s.retire(mut w)
+    locked
+}
+
+test "when opening can't undo a transaction because of a bad page, only its rows stay locked, until the page can be read" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let t = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let apart = store.Tree { id: 0, root: 0 }
+        let good: Vec<u8> = []
+        {
+            let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+            defer s.close()
+            let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+            let pw = taken
+            let (w, bad, other) = (store.Worker.new(4096, 4), store.Txn.new(), store.Txn.new())
+            apart = s.create_tree(8)?
+            put(s, mut pw, mut w, mut bad, t, ROWS + 1, .Update { body: body_of(1) })?
+            put(s, mut pw, mut w, mut bad, apart, 1, .Insert { body: body_of(0xbad_bad_bad) })?
+            put(s, mut pw, mut w, mut bad, t, ROWS + 100, .Update { body: body_of(2) })?
+            put(s, mut pw, mut w, mut other, t, ROWS + 200, .Update { body: body_of(3) })?
+            s.retire(mut w)
+            s.flush()?
+            loop { match try s.checkpoint(mut pw) { .Ok(_) => break, .Err(.Busy) => (), .Err(e) => fail e } }
+        }
+        faultdisk.Control.power_off(1)
+        good = std.sys.Fs.read(PATH)?.view_of().to_vec()
+        let mark: Vec<u8> = []
+        mark.push_u64_le(0xbad_bad_bad)
+        assert damage_all_with(mark)? > 0
+        let damaged = std.sys.Fs.read(PATH)?.view_of().to_vec()
+        let keys: Vec<u64> = [ROWS + 1, ROWS + 100, ROWS + 200, ROWS + 300]
+
+        // However often it's opened, with or without a checkpoint and a crash in between.
+        for turn in 0u64..4 {
+            let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+            defer s.close()
+            let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+            let pw = taken
+            assert seen_rows(s, mut pw, t, keys)? == keys
+            let locked: Vec<bool> = []
+            for key in keys { locked.push(is_locked(s, mut pw, t, key)?) }
+            std.test.assert_eq("opened $turn times before: locked", locked == [true, false, false, false], true)
+            assert s.unfinished().len() == 1
+            assert (try s.begin_backup(mut pw)) is .Err(.PageDamaged { .. })
+            if turn % 2 == 1 {
+                let (w, x) = (store.Worker.new(4096, 4), store.Txn.new())
+                put(s, mut pw, mut w, mut x, t, 1 + turn, .Insert { body: body_of(turn) })?
+                let _ = s.commit(mut w, mut x)?
+                s.retire(mut w)
+                s.flush()?
+                if turn == 1 { loop { match try s.checkpoint(mut pw) { .Ok(_) => break, .Err(.Busy) => (), .Err(e) => fail e } } }
+            }
+        }
+
+        // While it's open, the sweeper keeps trying.
+        {
+            let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+            defer s.close()
+            let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+            let pw = taken
+            let d = Desk.new(1, 1 << 30)
+            defer d.free()
+            let b = Rung.new()
+            defer b.free()
+            for x in move s.unfinished() {
+                let one = x
+                d.hand_over(s, mut one)
+            }
+            let (reader, flusher, sweeper) = (Reader.new(), Flusher.new(), Sweeper.new(s, store.Cleaner.new()))
+            for heals in [false, true] {
+                if heals { repair(damaged, good) }
+                for _ in 0u64..5 {
+                    let _ = d.tick(s)
+                    for _ in 0u64..10 {
+                        let _ = d.sweep_turn(s, b, mut sweeper, false)
+                        let _ = d.read_turn(s, b, mut reader, false)
+                        let _ = d.flush_turn(s, b, mut flusher, false)
+                    }
+                }
+                std.test.assert_eq("heals: $heals, left", d.left_count.load(.Acquire), if heals { 0 } else { 1 })
+                assert is_locked(s, mut pw, t, ROWS + 1)? != heals
+            }
+            assert seen_rows(s, mut pw, t, keys)? == keys
+            // What was undone must be safe before a backup can do without the old versions.
+            assert (try s.begin_backup(mut pw)) is .Err(.PageDamaged { .. })
+            s.flush()?
+            let b = s.begin_backup(mut pw)?
+            s.end_backup(b.id)
+            repair(good, damaged)
+        }
+        // That wasn't saved by a checkpoint, so the next opening finds it in the log, and needs the page.
+        assert is_refused_for_a_page()
+        repair(damaged, good)
+        let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+        defer s.close()
+        let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+        let pw = taken
+        for key in keys { assert !is_locked(s, mut pw, t, key)? }
+        assert seen_rows(s, mut pw, t, keys)? == keys && seen_rows(s, mut pw, t, [2, 4])? == [1, 3] && seen_rows(s, mut pw, apart, [1])? == [0]
+        assert s.unfinished().is_empty()
+        let b = s.begin_backup(mut pw)?
+        s.end_backup(b.id)
+    }
+}
+
+priv fn is_refused_for_a_page() -> bool needs { std.sys.Fs } {
+    let writer: Option<store.PageWriter> = .None
+    match try open_it(.Frames { frames: store.MIN_FRAMES }, mut writer) {
+        .Ok(s) => {
+            s.close()
+            false
+        }
+        .Err(e) => e is .PageDamaged { .. }
+    }
+}
+
+/// Puts the sectors of `to` in place where it differs from `from`.
+priv fn repair(from: Vec<u8>, to: Vec<u8>) needs { faultdisk.Control } {
+    let (a, b): ([u8], [u8]) = (from, to)
+    for i in 0..a.len() / 512 {
+        let at = i * 512
+        if a[at..at + 512] != b[at..at + 512] { faultdisk.Control.overwrite(PATH, at, b[at..at + 512]) }
+    }
+}
+
 test "one that can never be undone holds up neither the others nor cleaning" {
     for bad_first in [false, true] {
         provide { faultdisk.Disk, std.sys.SimFs } {
@@ -1079,6 +1335,88 @@ priv fn Desk.stop_waiting_for<B: ?Discard + Bell>(d: Desk, b: B, who: Who, move 
     d.answer(b, Ticket { who, number }, move answer)
 }
 
+test "a file for old versions that can't be made or renamed just now stops nothing" {
+    let refused: Vec<(bool, u64)> = []
+    for reuses in [false, true] { for reading in [false, true] { for nth in 1u64..8 {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let t = furnish()?
+            let writer: Option<store.PageWriter> = .None
+            let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+            defer s.close()
+            let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+            let pw = taken
+            if reuses {
+                let (w, x) = (store.Worker.new(4096, 8), store.Txn.new())
+                for n in 0u64..2000 { put(s, mut pw, mut w, mut x, t, ROWS + n % FILLER, .Update { body: body_of(n) })? }
+                let _ = s.commit(mut w, mut x)?
+                s.retire(mut w)
+                s.drop_all_history()?
+            }
+            s.history.fit(64 << 20)
+            // Making a file is a change that comes first. Later ones may be flushes, which do stop everything.
+            if reading { faultdisk.Control.arm(.ReadError, nth, nth) } else { faultdisk.Control.arm(.Error, 1, nth) }
+            if (try s.history.make_ready()).is_err() { refused.push((reuses, nth)) }
+            faultdisk.Control.disarm()
+            std.test.assert_eq("reuses: $reuses, reading: $reading, call $nth", s.history.is_stopped(), false)
+            s.history.make_ready()?
+            assert s.history.is_ready(.Delete) && s.history.is_ready(.Ordinary)
+        }
+    } } }
+    assert refused.any({ x => x.0 }) && refused.any({ x => !x.0 })
+}
+
+priv fn open_with(reserve: store.Reserve, mut writer: Option<store.PageWriter>) -> store.Store needs { std.sys.Fs } fails { store.Error } {
+    store.open_store_with(PATH, store.Means { memory: .Frames { frames: store.MIN_FRAMES }, reserve }, 8)?.take(mut writer)
+}
+
+test "a file or folder that can't be opened just now stops nothing, and what goes to it is written the next time" {
+    let refused = 0u64
+    for reserve in [store.Reserve.Share, .Nothing] { for nth in 1u64..60 {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let t = furnish()?
+            let writer: Option<store.PageWriter> = .None
+            let x = store.Txn.new()
+            {
+                let s = open_with(reserve, mut writer)?
+                defer s.close()
+                let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+                let pw = taken
+                let w = store.Worker.new(4096, 4)
+                // The old versions fill more than a block.
+                for turn in 0u64..3 { for key in ROWS..ROWS + 200 { put(s, mut pw, mut w, mut x, t, key, .Update { body: body_of(turn) })? } }
+                s.retire(mut w)
+                faultdisk.Control.arm(.ReadError, nth, nth)
+                let first = try s.history.spill()
+                // A bigger database keeps more for deletes, so new files are made as well.
+                s.history.fit(64 << 20)
+                let more = try s.history.make_ready()
+                let second = try s.write_some(mut pw, std.u64.MAX)
+                faultdisk.Control.disarm()
+                if first.is_err() || second.is_err() || more.is_err() { refused += 1 }
+                assert !s.history.is_stopped() && !pw.is_stopped() && !s.wal.is_stopped()
+                let _ = s.history.spill()?
+                s.flush()?
+                loop { match try s.checkpoint(mut pw) { .Ok(_) => break, .Err(.Busy) => (), .Err(e) => fail e } }
+            }
+            faultdisk.Control.power_off(nth)
+            // Undoing needs every old version.
+            let s = open_with(reserve, mut writer)?
+            defer s.close()
+            let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+            let pw = taken
+            let w = store.Worker.new(4096, 4)
+            let snap = s.snapshot(std.u64.MAX)
+            for key in ROWS..ROWS + 200 {
+                let into: Vec<u8> = []
+                loop { match try s.read(mut w, store.View { at: snap, txn: 0 }, t, key_bytes(key), mut into) { .Ok(_) => break, .Err(stop) => help_out(s, mut pw, stop)? } }
+                std.test.assert_eq("read $nth, row $key", number_of(into), key)
+            }
+            s.snapshots.let_go(snap)
+        }
+    } }
+    assert refused > 0
+}
+
 test "whichever file can't be flushed, nothing may be changed after that" {
     let (data, old) = (0u64, 0u64)
     for at in 1u64..120 {
@@ -1151,4 +1489,60 @@ test "what was kept for a snapshot is cleaned up, whenever that's let go" {
             assert d.kept_by.load(.SeqCst) == 0
         }
     }
+}
+
+test "a full disk is told of before anyone is refused, and once for each time" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let _ = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+        defer s.close()
+        let .Some(pw) = std.mem.take(mut writer) else { assert false; return }
+        let d = Desk.new(1, 1 << 30)
+        defer d.free()
+        let b = Rung.new()
+        defer b.free()
+        let w = Writer.new(d, pw)
+        let _ = s.grow_ahead(mut w.pages)?
+        faultdisk.Control.fill(0)
+        let started: u64 = 0
+        while !s.is_short() {
+            s.start(.Ordinary)?
+            started += 1
+        }
+        assert started > 0 && !d.take_full()
+        d.room.nudge()
+        assert d.write_turn(s, b, mut w, false) is .Did
+        assert d.take_full() && !d.take_full() && d.take_troubles().is_empty()
+        s.start(.Ordinary)?
+        for _ in 0..=started { s.done() }
+    }
+}
+
+test "closing lets go of the old versions of the last change, though nobody has swept them up yet" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let t = furnish()?
+        let writer: Option<store.PageWriter> = .None
+        let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+        defer s.close()
+        let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+        let pw = taken
+        let (w, x) = (store.Worker.new(4096, 8), store.Txn.new())
+        for n in 0u64..20 * FILLER { put(s, mut pw, mut w, mut x, t, ROWS + n % FILLER, .Update { body: body_of(n) })? }
+        let _ = s.commit(mut w, mut x)?
+        s.retire(mut w)
+        let before = old_bytes()?
+        let d = Desk.new(1, 1 << 30)
+        defer d.free()
+        let last = Writer.new(d, pw)
+        last.finish(s)?
+        let after = old_bytes()?
+        std.test.assert_eq("$before bytes, then $after", before > 1 << 20 && after <= std.sys.Fs.stat(PATH)?.len / 4, true)
+    }
+}
+
+priv fn old_bytes() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: u64 = 0
+    for x in std.sys.Fs.list(".")? { if x.name.contains("-history-") { all += std.sys.Fs.stat(x.name)?.len } }
+    all
 }

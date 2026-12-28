@@ -9,14 +9,14 @@
 # After `write`, move the output into place: redirecting it straight over FILE empties FILE first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-docker image inspect marrow-dev >/dev/null 2>&1 || docker build -t marrow-dev docker >&2
+box=$(scripts/box.sh)
 here=$(pwd -W 2>/dev/null || pwd)
 command=${1:-compare}; [ $# -eq 0 ] || shift
 options=()
 if [ "$command" = fuzz ]; then options=("${1:?SECONDS}" "${2:?SEED}"); shift 2; fi
 [ $# -gt 0 ] || set -- pkg/sql/testdata/*.tsv
 tar cf - "$@" | MSYS_NO_PATHCONV=1 docker run -i --rm -e SHOW -v "$here:/src:ro" -v "marrow-blood-cache-$(basename "$PWD"):/root/.cache/blood" \
-  --entrypoint bash marrow-dev -c '
+  --entrypoint bash "$box" -c '
   set -euo pipefail
   mkdir -p /work/queries; tar xf - -C /work/queries
   cd /src && tar c --exclude=./.git --exclude=./.blood --exclude=./build --exclude=./.claude . | tar x -C /work

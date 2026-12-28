@@ -206,7 +206,7 @@ class Side:
     def show(self, kind, body):
         if kind in "EN":
             # Not where in stock's own code it was. What failed is told by the message too.
-            return kind + " " + " | ".join(x.decode() for x in body.split(b"\0") if x and x[:1] not in b"FLRSVstcdn")
+            return kind + " " + " | ".join(x.decode() for x in body.split(b"\0") if x and x[:1] not in b"FLRSV")
         if kind == "T":
             out, at = [], 2
             while at < len(body):

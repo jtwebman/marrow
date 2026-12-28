@@ -33,7 +33,9 @@ fn Index.of_rule(t: catalog.Table, r: catalog.Rule) -> Index fails { expr.Error 
     out
 }
 
-fn Index.of_index(t: catalog.Table, ix: catalog.Index) -> Index fails { expr.Error } {
+/// It fails if making its programs takes more than `most` bytes.
+fn Index.of_index(t: catalog.Table, ix: catalog.Index, most: u64) -> Index fails { expr.Error } {
+    let left = most
     let out = Index { name: ix.name.clone(), is_unique: ix.is_unique, nulls_distinct: ix.nulls_distinct, keys: [], include: ix.include.clone(), condition: .None, tree: .Some(ix.tree), entry: entry_layout(t, ix)?, is_rule: false, uses: ix.include.clone() }
     for k in ix.keys {
         match k.of {
@@ -42,13 +44,14 @@ fn Index.of_index(t: catalog.Table, ix: catalog.Index) -> Index fails { expr.Err
                 out.keys.push(column_part(t, c, k.order, k.sorts_by(t.columns[c].of))?)
             }
             .Expr(w) => {
-                let x = t.key_work(w)?
+                let x = t.key_work(w, left)?
+                left = left.saturating_sub(x.weight())
                 for c in x.alone.columns() { out.use(c) }
                 out.keys.push(Part { of: x.alone.of, order: k.order, by: order_by(t, x.alone.of, k.sorts_by(x.alone.of))?, from: .Program(x.program.clone()), shown: x.shown.clone() })
             }
         }
     }
-    if t.condition_work(ix)? is .Some(x) {
+    if t.condition_work(ix, left)? is .Some(x) {
         for c in x.alone.columns() { out.use(c) }
         out.condition = .Some(x.program.clone())
     }
@@ -59,6 +62,13 @@ fn entry_layout(t: catalog.Table, ix: catalog.Index) -> row.Layout fails { expr.
     let columns: Vec<row.Column> = [row.Column { of: .Text, key: false }, row.Column { of: .Int2, key: false }]
     for c in ix.include { columns.push(row.Column { of: t.columns[c].of, key: false }) }
     (try row.Layout.new(columns)).ok() ?? fail damaged(t)
+}
+
+/// What it takes beside its table's.
+fn Index.weight(ix: Index) -> u64 {
+    let sum = std.mem.size_of<Index>() + ix.name.len() + 4 * (ix.include.len() + ix.uses.len()) + (if ix.condition is .Some(p) { p.weight() } else { 0 })
+    for k in ix.keys { sum += std.mem.size_of<Part>() + k.shown.len() + k.by.weight() + (if k.from is .Program(p) { p.weight() } else { 0 }) }
+    sum
 }
 
 priv fn Index.use(mut ix: Index, column: u32) { if !ix.uses.contains(column) { ix.uses.push(column) } }
@@ -121,6 +131,15 @@ fn filings(t: Target) -> Vec<Filing> {
     out
 }
 
+/// Lets go of every big value. What's there of an entry doesn't count any more.
+fn Filing.shed(mut f: Filing) {
+    f.is_done = true
+    f.condition.restart()
+    for i in 0..f.keys.len() { f.keys[i].restart() }
+    f.e.values.clear()
+    f.extra.clear()
+}
+
 priv fn Filing.begin(mut f: Filing) {
     if !f.is_done { return }
     f.is_done = false
@@ -134,12 +153,12 @@ priv fn Filing.begin(mut f: Filing) {
 }
 
 /// Works out the entry of the row that `c` has turned to. If it stops, do it again: it goes on from there.
-fn Filing.work(mut f: Filing, s: store.Store, v: store.View, shape: Shape, ix: Index, body: [u8], mut c: Current, row_key: [u8], env: types.Env) fails { store.Stop, expr.Error } {
+fn Filing.work(mut f: Filing, s: store.Store, v: store.View, shape: Shape, ix: Index, body: [u8], mut c: Current, row_key: [u8], x: With, mut p: Purse) fails { store.Stop, expr.Error } {
     f.begin()
     if f.next == 0 {
-        if ix.condition is .Some(p) {
-            c.work_out(s, v, shape, body, p, mut f.condition, env)?
-            f.e.is_in = f.condition.is_true(p)
+        if ix.condition is .Some(q) {
+            c.work_out(s, v, shape, body, q, mut f.condition, x, mut p)?
+            f.e.is_in = f.condition.is_true(q)
         }
         f.next = 1
     }
@@ -150,50 +169,51 @@ fn Filing.work(mut f: Filing, s: store.Store, v: store.View, shape: Shape, ix: I
     while f.next <= ix.keys.len() {
         let i = f.next - 1
         match ix.keys[i].from {
-            .Column(column) => f.add_key(ix.keys[i], c.values(s, v, shape, body, [column])?[0].clone())
-            .Program(p) => {
-                c.work_out(s, v, shape, body, p, mut f.keys[i], env)?
-                f.add_key(ix.keys[i], f.keys[i].value(p))
+            .Column(column) => {
+                let value = c.value(s, v, shape, body, column, mut p)?
+                f.add_key(s, mut p, ix.keys[i], move value)?
+            }
+            .Program(q) => {
+                c.work_out(s, v, shape, body, q, mut f.keys[i], x, mut p)?
+                f.add_key(s, mut p, ix.keys[i], f.keys[i].value(q))?
             }
         }
         f.next += 1
     }
     while f.next <= ix.keys.len() + ix.include.len() {
-        f.extra.push(c.values(s, v, shape, body, [ix.include[f.next - 1 - ix.keys.len()]])?[0].clone())
+        f.extra.push(c.value(s, v, shape, body, ix.include[f.next - 1 - ix.keys.len()], mut p)?)
         f.next += 1
     }
     f.finish(s, shape, ix, row_key)?
 }
 
 /// The same for a row whose values are all there.
-fn Filing.work_on(mut f: Filing, s: store.Store, shape: Shape, ix: Index, values: [types.Value], row_key: [u8], env: types.Env) fails { expr.Error } {
+fn Filing.work_on(mut f: Filing, s: store.Store, shape: Shape, ix: Index, values: [types.Value], row_key: [u8], x: With, mut p: Purse) fails { expr.Error } {
     f.is_done = true
     f.begin()
-    if ix.condition is .Some(p) {
-        let _ = f.condition.run(p, env) { input, mut into => give_column(values, input, mut into) }?
-        f.e.is_in = f.condition.is_true(p)
+    if ix.condition is .Some(q) {
+        p.work(s, mut f.condition, q, x, values, .None)?
+        f.e.is_in = f.condition.is_true(q)
     }
     if !f.e.is_in { return }
     for i in 0..ix.keys.len() {
         match ix.keys[i].from {
-            .Column(column) => f.add_key(ix.keys[i], values[column].clone())
-            .Program(p) => {
-                let _ = f.keys[i].run(p, env) { input, mut into => give_column(values, input, mut into) }?
-                f.add_key(ix.keys[i], f.keys[i].value(p))
+            .Column(column) => {
+                let value = p.copy_of(s, values[column])?
+                f.add_key(s, mut p, ix.keys[i], move value)?
+            }
+            .Program(q) => {
+                p.work(s, mut f.keys[i], q, x, values, .None)?
+                f.add_key(s, mut p, ix.keys[i], f.keys[i].value(q))?
             }
         }
     }
-    for column in ix.include { f.extra.push(values[column].clone()) }
+    for column in ix.include { f.extra.push(p.copy_of(s, values[column])?) }
     f.finish(s, shape, ix, row_key)?
 }
 
-priv fn give_column(values: [types.Value], input: expr.Input, mut into: types.Value) -> bool {
-    if input is .Column(place) { into = values[place.column].clone() }
-    true
-}
-
-priv fn Filing.add_key(mut f: Filing, k: Part, move v: types.Value) {
-    v.push_key(mut f.e.key, k.order, k.by)
+priv fn Filing.add_key(mut f: Filing, s: store.Store, mut p: Purse, k: Part, move v: types.Value) fails { expr.Error } {
+    p.push_key(s, mut f.e.key, v, k.order, k.by)?
     f.has_null = f.has_null || v.is_null()
     f.e.values.push(v)
 }

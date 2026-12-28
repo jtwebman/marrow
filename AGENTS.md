@@ -16,6 +16,7 @@ Report to the user in plain words: what works now, what you measured, what's nex
 
 ## Rules that don't bend
 - **No shortcuts.** Do it the correct, best way even when that takes much longer. Weeks of tests, fuzzing and fixing are expected. No stubs passed off as done, no weakened or skipped tests, no "good enough for now" in a design. A task whose tests are thin isn't done.
+- **NO WORKAROUNDS FOR BLOOD. FIX BLOOD.** (The user's order, said twice, 2026-12-27.) When Blood refuses right code, compiles it wrongly, crashes, is slow or lacks something, stop and fix that in our fork first, as under **Bugs in Blood** below. Never reshape Marrow's code, design or tests to get past it, not even "for now", and never just write a note or a task about it. This goes for sub-agents too: put it in every brief.
 - **ACID first.** Never trade it for speed. "Committed" is sent only after the data is flushed. Benchmarks run with full durability on.
 - **Think of who builds with it** (the user's test, 2026-12-27): why have a database, what's built with it, and what would most software engineers expect? That decides what comes first and what a default should be. Sorting is the example: people want it right for their language, and an app can't do it without fetching every row.
 - **Like Postgres, not a copy of it** (the user's call, 2026-12-27). What must match: what drivers, ORMs and the usual tools rely on, right answers, and SQLSTATEs. What needn't: exact words, which of two mistakes is told first, odd corners. Don't spend time or speed on those: teach the comparison to pass over them, and note in the docs what a user could notice. A "done when" that says "the same as stock" means this.
@@ -28,12 +29,12 @@ Report to the user in plain words: what works now, what you measured, what's nex
 - **Git:** commit to `main` and push after each finished task. The repo (`jtwebman/marrow`) is **public**, so never commit secrets, personal details or anything from another private project. Don't publish a release or force-push unless the user asks. Keep `README.md` honest about what works. License is MIT; only take code from sources that allow that, and keep their notices.
 
 ## Blood
-Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of it is probably wrong. Load the `blood` skill in `.claude/skills/blood/SKILL.md` before writing any Blood, and use `blood guide [topic]` (language, ownership, effects, testing, concurrency, traps, perf, packages) and `blood map --sig std/bytes.blood` for exact signatures.
+Pinned to **0.0.25 with our own fixes** (`scripts/blood.pin`). It's pre-alpha and changes almost daily, so your memory of it is probably wrong. Load the `blood` skill in `.claude/skills/blood/SKILL.md` before writing any Blood, and use `blood guide [topic]` (language, ownership, effects, testing, concurrency, traps, perf, packages) and `blood map --sig std/bytes.blood` for exact signatures.
 
 - **Loop:** `blood check`, `blood test`, then `blood lint` at the end. Fuzz with `blood test --fuzz 30s TARGET`. Profile with `blood profile`.
-- **Testing rhythm** (the user's call, 2026-12-27): don't run everything for every small change. While working, run only the tests that reach what you changed. After about 30 minutes of work, merge the finished branches and run the full set once: all three machines, fuzzing, long random crash runs. Fix what it finds, then commit and push. Run long fuzzing in the background while you write the next piece. Nothing is `done` until it has been through the full set.
-- **Upgrading:** check daily with `gh release list -R anomalyco/blood -L 5`, because it often releases several times a day. If there's a newer release, move to the latest and fix whatever breaks, in its own commit. Read every skipped release's `UPGRADE.md`, change the pin everywhere (`git grep` the old number, including `docker/Dockerfile`), replace `.claude/skills/blood/` with the copy from the new install, and rerun every test on Windows and Linux. Recheck "Things that already bit us" below. If a release has a bug that stops us, fix it as under **Bugs in Blood**, and stay put only until that's done.
-- **Bugs in Blood: fix Blood, don't work around it** (the user's call, 2026-12-27). Find the cause and fix it, on a branch of the user's fork (`jtwebman/blood`) in a clone of its own, never in `../blood`. Then open an issue at `anomalyco/blood` with a small program that shows the bug and a link to the diff. **No pull requests:** they don't take them from outside. First search their issues and the newest release, in case it's known or fixed. Marrow builds with the newest release plus our fixes until a release has them (S0-C). When one does, drop ours.
+- **Testing rhythm** (the user's call, 2026-12-27): don't run everything for every small change. While working, run only the tests that reach what you changed. After about 30 minutes of work, merge the finished branches and run the full set once: all three machines, fuzzing, long random crash runs. Fix what it finds, then commit and push. Run long fuzzing in the background while you write the next piece. Nothing is `done` until it has been through the full set. The tests with other people's libraries (`scripts/drivers.sh`, `scripts/compat.sh`) aren't part of it: they run before each release, and while working on what one of them needs.
+- **Upgrading:** check daily with `gh release list -R anomalyco/blood -L 5`, because it often releases several times a day. If there's a newer release, move to the latest and fix whatever breaks, in its own commit. Read every skipped release's `UPGRADE.md`, change the pin everywhere (`git grep` the old number, including `docker/Dockerfile`), replace `.claude/skills/blood/` with the copy from the new install, and move the fork's `marrow` branch to the new release with those of our fixes that it lacks, put its commit in `scripts/blood.pin`, and rerun every test on Windows and Linux. Recheck "Things that already bit us" below. If a release has a bug that stops us, fix it as under **Bugs in Blood**, and stay put only until that's done.
+- **Bugs in Blood: fix them, no workarounds.** As soon as one shows up, before going on with what hit it: 1. keep the code that shows it as it is. 2. Make a small program that shows it on the newest release. 3. Find the cause and fix it, with a test in Blood's own suite, on a branch of the user's fork (`jtwebman/blood`) in a clone of its own, never in `../blood`. 4. Open an issue at `anomalyco/blood` with the small program and a link to the diff. 5. Put the fix on the fork's `marrow` branch, build Marrow with that, and go on with the code as it was first written. If it turns out that Blood is right and our code is wrong, say so and why. **No pull requests:** they don't take them from outside. First search their issues and the newest release, in case it's known or fixed. Marrow builds with the newest release plus our fixes until a release has them (S0-C). When one does, drop ours.
 - **Compiler source and docs:** `../blood`. That checkout is newer than our pin, so read files with `git show v0.0.25:path`.
 
 ### Write it the Blood way
@@ -44,6 +45,8 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Tests sit beside the code in `*_tests.blood`. Prefer `verify.property` and `verify.spec` models for storage and transactions.
 
 ### Things that already bit us
+What's here is how Blood is meant to work, or a bug that S0-B still has to fix. Don't add a way round a bug to this list: fix the bug.
+
 - Fields in `package.blood` are separated by newlines or commas, never spaces.
 - `std.os.Fd` is `linear`: it must be closed or handed over on every path, including when `?` fails.
 - Closures: `{ x => .. }` straight into a call. Stored closures can't capture. Callback types can't have `needs`. Parenthesised parameters need `-> R`.
@@ -130,6 +133,14 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Two `scripts/linux.sh` runs from one checkout cancel each other too. Copy the sources to a folder of their own for each.
 - `str.clear()` in code that a `std.Tape` test reaches makes Blood refuse the test. Assign `""`.
 - `a ?? b is .X` reads as `a ?? (b is .X)`. Write `(a ?? b) is .X`.
+- `faultdisk.Control.arm` counts from the moment it's armed, and `.ReadError` also hits plain opens and flushes of a folder.
+- `for x in move xs` hands over the elements.
+- `std.perf.heap_bytes` is all that was ever allocated, not what's in use.
+- `std.text.reserve` before every append makes it quadratic.
+- A test that only looks for `53200` doesn't show that the memory was counted before it was taken. Check what was allocated too.
+- An unoptimised build gives every branch of a function its own place on the stack, so split functions that call themselves for each level of a query.
+- Time things in Docker with a monotonic clock. The wall clock there jumps by seconds.
+- Two containers from one checkout cancel each other's tests, and stopping `linux.sh` leaves its container running.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
 ### Useful facts, checked on 0.0.25
@@ -142,7 +153,8 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 ## This computer
 - Windows 11, 4 CPUs in Docker. Blood on Windows is experimental: use it for quick checks and tests, but **judge speed and durability on Linux**.
 - Git Bash may not find Blood: `export PATH="$PATH:$(cygpath "$LOCALAPPDATA")/Programs/Blood/bin"`.
-- Linux box: `docker build -t marrow-dev docker`. It has Blood, Clang, stock Postgres 19, `psql`, `pgbench` and psycopg.
+- **Blood with our fixes:** `export PATH="$(scripts/blood.sh):$PATH"`. It builds the first time. `scripts/blood.pin` says which commit of the fork.
+- Linux box: `scripts/box.sh` builds it, also as `marrow-dev`. It has our Blood, Clang, stock Postgres 19, `psql`, `pgbench` and psycopg.
 - Mac (ARM): `scripts/mac.sh [command..]` runs the checks there over SSH. `scripts/arm.sh` runs them on ARM Linux, in Docker there. The full set is `scripts/check.sh`, `scripts/linux.sh`, `scripts/mac.sh` and, before a release, `scripts/arm.sh`. Nothing runs on GitHub (the user's call). If the Mac is asleep or away, say so and carry on.
 - Mounting a folder from Git Bash: `MSYS_NO_PATHCONV=1 docker run --rm -v "C:/Users/jtweb/projects/marrow:/src:ro" marrow-dev ..`. Copy sources off the mount before building, because it's slow.
 - One benchmark at a time, with nothing else running. Give scripts a way to run one part, so each piece takes about a minute. Stop only containers and processes you started.

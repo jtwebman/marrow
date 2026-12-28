@@ -3,10 +3,10 @@
 # Usage: scripts/wire_stock.sh > /tmp/stock.txt && mv /tmp/stock.txt pkg/wire/testdata/stock.txt
 set -euo pipefail
 cd "$(dirname "$0")/.."
-docker image inspect marrow-dev >/dev/null 2>&1 || docker build -t marrow-dev docker >&2
+box=$(scripts/box.sh)
 here=$(pwd -W 2>/dev/null || pwd)
 # Only a Unix socket: over TCP this build of Postgres offers GSS encryption, which we don't have.
-MSYS_NO_PATHCONV=1 docker run --rm -v "$here/scripts:/scripts:ro" --entrypoint bash marrow-dev -c '
+MSYS_NO_PATHCONV=1 docker run --rm -v "$here/scripts:/scripts:ro" --entrypoint bash "$box" -c '
   set -euo pipefail
   bin=/usr/lib/postgresql/19/bin; mkdir /pg && chown postgres /pg
   su postgres -c "$bin/initdb -D /pg -A trust -E UTF8 --locale=C.UTF-8 >/dev/null"
