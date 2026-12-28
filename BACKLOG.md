@@ -6,7 +6,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins and grouping, no subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S6-3 (subqueries), S6-8 (sequences) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`) and S4-2c and S4-2d (drivers and ORMs).
+- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S6-3c (`WITH`), S6-8 (sequences) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 (queries in queries, `UNION`) and S4-2c and S4-2d (drivers and ORMs).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
@@ -537,13 +537,14 @@ Before step 5, because everything should work before we test connections and spe
 - note: 1 and 2 are done. 3 waits for S4-1f, since those answers grow with their rows and must be counted.
 
 ### S6-3 Subqueries and set operations
-- status: doing
+- status: done
 - deps: S6-1
 - do: Subqueries in expressions and in `FROM`, correlated ones too, `EXISTS`, `IN`, `ANY`, `ALL`, `LATERAL`, `UNION`, `INTERSECT`, `EXCEPT` and `VALUES` anywhere in a query.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), with several levels of nesting.
+- landed 2026-12-28: all of it, also in what `INSERT` reads. A program that needs an answer stops its row, the query runs, and the row goes on (`pkg/run/asking.blood`). The same answer isn't worked out twice for the same values, so once there are functions such as `random()` and `nextval`, a query with one mustn't be remembered. How it works: `docs/queries.md`, "Queries in queries". Subqueries in `UPDATE`, `DELETE` and `RETURNING` are S6-3d. Not run on ARM Linux yet.
 
 ### S6-3c `WITH`
-- status: todo
+- status: doing
 - deps: S6-3
 - do: `WITH` in queries and in front of `INSERT`, `UPDATE` and `DELETE`, also `RECURSIVE`. Each is worked out once and only as far as it's read, so that a `LIMIT` ends an endless one. What's read once, right there, runs like a query in `FROM`. Those that change rows come with S6-3d. Then `SEARCH` and `CYCLE`.
 - done when: random ones, nested, read several times and recursive, give the same rows as stock, also with little memory and in the temporary file.
