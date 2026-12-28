@@ -10,7 +10,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 ## What works
 
 - **Simple queries:** what `psql` sends, with any number of statements in one message. They're one transaction, as in Postgres.
-- **Prepared queries,** which most drivers use: named or not, with parameters and results as text or binary, results fetched in parts, and pipelines. `DEALLOCATE` and `DISCARD` work; `PREPARE` and `EXECUTE` as SQL don't yet.
+- **Prepared queries,** which most drivers use: named or not, with parameters and results as text or binary, results fetched in parts, and pipelines. `PREPARE`, `EXECUTE`, `DEALLOCATE` and `DISCARD` work as SQL too (`docs/prepared.md`).
 - **`COPY`** between a table or a query and the client, as text, CSV, binary or JSON (out only), with all of Postgres 19's options. `\copy` in `psql` and `copy()` in psycopg use it.
 - **Ctrl-C** (`57014`), also while a statement waits for a row.
 - **`scripts/serve-diff.sh`** asks this server and stock Postgres 19 the same random things and compares all that a client hears: rows, column names, types and sizes, tags, notices, whether a transaction is open, and errors with their code, message, detail, hint and position. Then it sends both random pipelines of prepared queries and compares every message, and random `COPY`s with good and damaged data.

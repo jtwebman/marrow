@@ -378,7 +378,8 @@ None right now.
 - done when: every step of every app gives the same as with stock. Until then this stays `doing` and is run again after each task that it waits for.
 
 ### S4-2b `PREPARE`, `DECLARE` and `DISCARD`
-- status: todo
+- status: doing
+- note: `PREPARE`, `EXECUTE`, `DEALLOCATE`, `DISCARD ALL` and `pg_prepared_statements` work (`docs/prepared.md`, `pkg/run/prepared.blood`). `run.Client` keeps prepared statements for the library and the server, so `Host` doesn't any more. `KIND=prepared scripts/sql-diff.sh` compares them. Cursors are next.
 - deps: S4-2, S3-4d
 - do: `PREPARE` and `EXECUTE` as SQL on what `Parse` made, `DECLARE`, `FETCH`, `MOVE` and `CLOSE` on portals (psycopg's named cursors, `pg_dump`), and `DISCARD ALL`, which pools send. Rows that a half-read query must hold go to the temporary file.
 - done when: psycopg's named cursors and random scripts with these statements give the same as stock.

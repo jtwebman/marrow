@@ -770,6 +770,10 @@ def statement(n):
         if how in (4, 5, 6):
             return group(["savepoint", "release", "rollback-to"][how - 4], word(n["savepoint_name"]))
         raise Unknown("two-phase")
+    if kind == "PREPARESTMT":
+        return group("prepare", word(n["name"]), *map(type_name, n["argtypes"] or []), statement(n["query"]))
+    if kind == "EXECUTESTMT":
+        return group("execute", word(n["name"]), *exprs(n["params"]))
     if kind == "DEALLOCATESTMT":
         return "(deallocate-all)" if n["isall"] == "true" else group("deallocate", word(n["name"]))
     if kind == "DISCARDSTMT":
