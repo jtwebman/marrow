@@ -638,7 +638,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `types-diff.sh` and `expr-diff.sh` find no difference with them among the types.
 
 ### S6-7 Foreign keys
-- status: todo
+- status: doing
 - deps: S6-4, S2-10
 - do: Every action, `DEFERRABLE`, self-references and `NOT VALID`.
 - done when: random changes on several threads never leave a row without its parent, and errors match stock.
