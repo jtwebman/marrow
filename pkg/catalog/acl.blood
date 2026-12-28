@@ -1,0 +1,309 @@
+/// Lists of who may do what, by the rules of Postgres. Nothing here reads the catalog.
+namespace catalog
+
+pub const MAY_INSERT: u32 = 1
+pub const MAY_SELECT: u32 = 2
+pub const MAY_UPDATE: u32 = 4
+pub const MAY_DELETE: u32 = 8
+pub const MAY_TRUNCATE: u32 = 16
+pub const MAY_REFER: u32 = 32
+pub const MAY_TRIGGER: u32 = 64
+pub const MAY_EXECUTE: u32 = 128
+pub const MAY_USE: u32 = 256
+pub const MAY_CREATE: u32 = 512
+pub const MAY_TEMP: u32 = 1024
+pub const MAY_CONNECT: u32 = 2048
+pub const MAY_MAINTAIN: u32 = 4096
+
+/// In the order that Postgres shows them in.
+priv const RIGHTS: [(str, u8, u32); 13] = [
+    ("insert", 'a', 1), ("select", 'r', 2), ("update", 'w', 4), ("delete", 'd', 8), ("truncate", 'D', 16), ("references", 'x', 32), ("trigger", 't', 64)
+    ("execute", 'X', 128), ("usage", 'U', 256), ("create", 'C', 512), ("temporary", 'T', 1024), ("connect", 'c', 2048), ("maintain", 'm', 4096)
+]
+
+/// Those that a column can have of its own.
+const COLUMN_RIGHTS: u32 = 39
+
+/// Everyone, in the place of a role.
+pub const EVERYONE: u32 = 0
+
+/// By its name in lower case, as SQL has it.
+pub fn right_named(name: str) -> Option<u32> {
+    if name == "temp" { return .Some(MAY_TEMP) }
+    for (word, _, bit) in RIGHTS { if word == name { return .Some(bit) } }
+    .None
+}
+
+/// Of the first of them, in capitals.
+fn word_of_right(bits: u32) -> str {
+    for (word, _, bit) in RIGHTS { if bits & bit != 0 { return word.upper() } }
+    ""
+}
+
+/// All that there is to do with such a thing.
+pub fn rights_with(kind: sql.Granted) -> u32 {
+    match kind {
+        .Table => MAY_INSERT | MAY_SELECT | MAY_UPDATE | MAY_DELETE | MAY_TRUNCATE | MAY_REFER | MAY_TRIGGER | MAY_MAINTAIN
+        .Sequence => MAY_SELECT | MAY_UPDATE | MAY_USE
+        .Schema => MAY_USE | MAY_CREATE
+        .Database => MAY_CREATE | MAY_TEMP | MAY_CONNECT
+        .Type => MAY_USE
+        .Function => MAY_EXECUTE
+    }
+}
+
+/// What a role may do, and may let others do, thanks to another one.
+@derive(Copy, Eq, Show)
+pub struct Share {
+    pub to: u32
+    pub by: u32
+    pub may: u32
+    pub gives: u32
+}
+
+/// What a new object of someone's lets others do, and them.
+pub fn usual_acl(kind: sql.Granted, owner: u32) -> Vec<Share> {
+    let everyone: u32 = match kind { .Database => MAY_TEMP | MAY_CONNECT, .Type => MAY_USE, .Function => MAY_EXECUTE, _ => 0 }
+    let out: Vec<Share> = []
+    if everyone != 0 { out.push(Share { to: EVERYONE, by: owner, may: everyone, gives: 0 }) }
+    out.push(Share { to: owner, by: owner, may: rights_with(kind), gives: 0 })
+    out
+}
+
+/// What everyone may do with an object of Postgres's own besides what's usual for its kind: use its schemas and `public`, and
+/// read its tables but for those that keep secrets.
+fn own_rights(kind: sql.Granted, id: u32) -> Vec<Share> {
+    let may: u32 = match kind {
+        .Schema => if id == PG_CATALOG || id == INFORMATION_SCHEMA || id == PUBLIC { MAY_USE } else { 0 }
+        .Table => if stock_table(id).is_some() && !SECRET.contains(id) { MAY_SELECT } else { 0 }
+        _ => 0
+    }
+    if may == 0 { [] } else { [Share { to: EVERYONE, by: OWNER, may, gives: 0 }] }
+}
+
+/// `pg_authid`, `pg_user_mapping`, `pg_subscription`
+priv const SECRET: [u32; 3] = [1260, 1418, 6100]
+
+/// Who may do what with an object of which nothing is written down.
+fn first_acl(kind: sql.Granted, id: u32, owner: u32) -> Vec<Share> {
+    let out = usual_acl(kind, owner)
+    for x in own_rights(kind, id) { out.push(Share { by: owner, ..x }) }
+    out
+}
+
+// ---- as text ----
+
+priv fn letters(x: Share) -> str {
+    let out: str = ""
+    for (_, letter, bit) in RIGHTS {
+        if (x.may | x.gives) & bit == 0 { continue }
+        out.push_byte(letter & 127)
+        if x.gives & bit != 0 { out.push("*") }
+    }
+    out
+}
+
+/// `17=ar*/10` for each, with commas between.
+fn acl_text(all: [Share]) -> str {
+    let out: Vec<str> = []
+    for x in all { out.push("${x.to}=${letters(x)}/${x.by}") }
+    std.text.join(out, ",")
+}
+
+priv fn role_in_text(t: str) -> u32 fails { expr.Error } {
+    let n = std.num.parse_u64(t) ?? fail damaged("a right without a role")
+    if n > std.u32.MAX.to_u64() { fail damaged("a right without a role") }
+    n.to_u32()
+}
+
+fn acl_from(given: str) -> Vec<Share> fails { expr.Error } {
+    let out: Vec<Share> = []
+    if given.is_empty() { return out }
+    for part in given.split(",") {
+        let from = part.find("=") catch { NotFound => fail damaged("a right for nobody") }
+        let to = part.find("/") catch { NotFound => fail damaged("a right from nobody") }
+        if to < from { fail damaged("a right from nobody") }
+        let x = Share { to: role_in_text(part[..from].clone())?, by: role_in_text(part[to + 1..].clone())?, may: 0, gives: 0 }
+        let last: u32 = 0
+        for b in std.bytes.of_str(part[from + 1..to]) {
+            if b == '*' {
+                x.gives |= last
+                continue
+            }
+            last = 0
+            for (_, letter, bit) in RIGHTS { if letter == b { last = bit } }
+            if last == 0 { fail damaged("a right that isn't known") }
+            x.may |= last
+        }
+        out.push(x)
+    }
+    out
+}
+
+// ---- who has what ----
+
+/// A role with all those whose rights it has.
+pub struct Kin { pub id: u32, pub is_super: bool, all: Vec<u32> }
+
+fn Kin.has(k: Kin, role: u32) -> bool { k.is_super || k.all.contains(role) }
+
+/// What someone may do by a list, and what they may let others do. The owner may always do the latter.
+fn mask(acl: [Share], owner: u32, who: Kin) -> (u32, u32) {
+    let (may, gives): (u32, u32) = (0, if who.has(owner) { std.u32.MAX } else { 0 })
+    for x in acl {
+        if x.to != EVERYONE && !who.has(x.to) { continue }
+        may |= x.may
+        gives |= x.gives
+    }
+    (may, gives)
+}
+
+/// What a role may let others do by itself, and not because it's a member of another one.
+priv fn gives_itself(acl: [Share], owner: u32, role: u32) -> u32 {
+    if role == owner { return std.u32.MAX }
+    let out: u32 = 0
+    for x in acl { if x.to == role { out |= x.gives } }
+    out
+}
+
+/// The one among those that someone can act for who may give the most of `wanted`, and which of it.
+priv fn best_giver(acl: [Share], owner: u32, who: Kin, wanted: u32) -> (u32, u32) {
+    if who.has(owner) { return (owner, wanted) }
+    let (best, most) = (who.id, 0u32)
+    for role in who.all {
+        let got = gives_itself(acl, owner, role) & wanted
+        if got == wanted { return (role, got) }
+        if got.popcount() > most.popcount() {
+            best = role
+            most = got
+        }
+    }
+    (best, most)
+}
+
+// ---- giving and taking ----
+
+/// All roles, for what one of them has thanks to the others.
+struct Family { bonds: Vec<Bond>, supers: std.BTreeSet<u32> }
+
+fn Family.kin(f: Family, id: u32) -> Kin {
+    let (all, seen): (Vec<u32>, std.BTreeSet<u32>) = ([id], std.BTreeSet.new<u32>())
+    let _ = seen.insert(id)
+    let at: u64 = 0
+    while at < all.len() {
+        for b in f.bonds { if b.member == all[at] && b.inherits && seen.insert(b.role) { all.push(b.role) } }
+        at += 1
+    }
+    Kin { id, is_super: f.supers.contains(id), all }
+}
+
+priv fn still_there() -> expr.Error { hinted(refused("2BP01", "dependent privileges exist"), "Use CASCADE to revoke them too.") }
+
+/// Takes what rests on rights to give that someone lost. Those that have several givers keep what they have from the others.
+priv fn take_along(mut acl: Vec<Share>, owner: u32, f: Family, from: u32, lost: u32, cascade: bool) fails { expr.Error } {
+    let left: Vec<(u32, u32)> = [(from, lost)]
+    let is_new = true
+    while !left.is_empty() {
+        let (role, gone) = left[left.len() - 1]
+        if is_new {
+            // The owner can always give, and someone else may have let this one too.
+            let still = mask(acl, owner, f.kin(role)).1
+            gone &= ~still
+            left[left.len() - 1] = (role, gone)
+            is_new = false
+        }
+        let found: Option<u64> = .None
+        for i in 0..acl.len() { if found.is_none() && acl[i].by == role && acl[i].may & gone != 0 { found = .Some(i) } }
+        let .Some(i) = found else {
+            left.truncate(left.len() - 1)
+            continue
+        }
+        if !cascade { fail still_there() }
+        let was = acl[i]
+        cut_share(mut acl, i, gone, gone)
+        let more = was.gives & gone
+        if more != 0 {
+            left.push((was.to, more))
+            is_new = true
+        }
+    }
+}
+
+/// Postgres puts the last one in the place of one that goes.
+priv fn cut_share(mut acl: Vec<Share>, i: u64, may: u32, gives: u32) {
+    let x = acl[i]
+    let now = Share { may: x.may & ~may, gives: x.gives & ~gives, ..x }
+    if now.may == 0 && now.gives == 0 {
+        acl[i] = acl[acl.len() - 1]
+        acl.truncate(acl.len() - 1)
+    } else { acl[i] = now }
+}
+
+/// Nobody may give a right to give back to whom they have it from.
+priv fn check_no_circle(acl: [Share], owner: u32, f: Family, to: u32, by: u32, gives: u32) fails { expr.Error } {
+    if by == owner { return }
+    let rest: Vec<Share> = acl.to_vec()
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..rest.len() { if found.is_none() && rest[i].to == to && rest[i].gives != 0 { found = .Some(i) } }
+        let .Some(i) = found else { break }
+        let lost = rest[i].gives
+        cut_share(mut rest, i, 0, lost)
+        take_along(mut rest, owner, f, to, lost, true)?
+    }
+    if gives & ~mask(rest, owner, f.kin(by)).1 != 0 { fail refused("0LP01", "grant options cannot be granted back to your own grantor") }
+}
+
+/// What a statement says about an object, once names are numbers.
+struct Wish { is_grant: bool, option: bool, cascade: bool, to: Vec<u32> }
+
+/// The list as it is once `by` gave or took `rights`.
+fn granted(old: [Share], owner: u32, f: Family, wish: Wish, by: u32, rights: u32) -> Vec<Share> fails { expr.Error } {
+    let acl: Vec<Share> = old.to_vec()
+    for to in wish.to {
+        if wish.is_grant && wish.option && to == EVERYONE { fail refused("0LP01", "grant options can only be granted to roles") }
+        let may = if wish.is_grant || !wish.option { rights } else { 0 }
+        let gives = if !wish.is_grant || wish.option { rights } else { 0 }
+        let at: Option<u64> = .None
+        for i in 0..acl.len() { if acl[i].to == to && acl[i].by == by { at = .Some(i) } }
+        if wish.is_grant {
+            if gives != 0 { check_no_circle(acl, owner, f, to, by, gives)? }
+            if at is .Some(i) { acl[i] = Share { may: acl[i].may | may, gives: acl[i].gives | gives, ..acl[i] } } else if may | gives != 0 { acl.push(Share { to, by, may, gives }) }
+            continue
+        }
+        let .Some(i) = at else { continue }
+        let lost = acl[i].gives & gives
+        cut_share(mut acl, i, may, gives)
+        if lost != 0 { take_along(mut acl, owner, f, to, lost, wish.cascade)? }
+    }
+    acl
+}
+
+/// The same list with a new owner in the place of the old one. Who has something from one role twice then has it once.
+fn with_owner(acl: [Share], from: u32, to: u32) -> Vec<Share> {
+    let out: Vec<Share> = []
+    for x in acl {
+        let now = Share { to: if x.to == from { to } else { x.to }, by: if x.by == from { to } else { x.by }, ..x }
+        let is_there = false
+        for i in 0..out.len() {
+            if out[i].to != now.to || out[i].by != now.by { continue }
+            out[i] = Share { may: out[i].may | now.may, gives: out[i].gives | now.gives, ..now }
+            is_there = true
+        }
+        if !is_there { out.push(now) }
+    }
+    out
+}
+
+/// Two lists as one.
+fn joined_acl(a: [Share], b: [Share]) -> Vec<Share> {
+    let out: Vec<Share> = a.to_vec()
+    for x in b { out.push(x) }
+    with_owner(out, EVERYONE, EVERYONE)
+}
+
+/// Whether both say the same, in whatever order.
+fn same_acl(a: [Share], b: [Share]) -> bool { a.len() == b.len() && a.all({ x => b.contains(x) }) }
+
+/// Whether a role gave something or has something, besides the owner.
+fn is_in_acl(acl: [Share], role: u32) -> bool { acl.any({ x => x.to == role || x.by == role }) }
