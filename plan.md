@@ -46,6 +46,7 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **The numbers of a sequence belong to no transaction** (S6-8). They're taken in batches of 32 to 1,024 and only go out once a row that's past them is on disk. That way nobody waits for another transaction, hardly anyone waits for the disk, and no number comes twice. The price is a gap of at most two batches after a crash; Postgres leaves out up to 32.
 - **`CACHE` of a sequence does nothing.** Sessions of Postgres set numbers aside with it, so that they needn't share one place. Here all share one in memory, and skipping numbers would only surprise people.
 - **A generated column must say `STORED`.** Postgres takes one without a word as `VIRTUAL` since 18. Quietly storing it would be something else, for example for a program that reads what the database says about it, so it's refused until we have both.
+- **System tables are never stored** (S4-3c). Each row of `pg_class` and its like is made from our own catalog when it's read, so they can't disagree. Nobody can change them by hand, not even a superuser: that only breaks databases in Postgres. `adbin` and its like hold SQL, not Postgres's inner form, because no program outside Postgres can read that.
 - **The catalog has format 6.** Older files need a dump and load.
 
 ## Where it runs
