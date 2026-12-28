@@ -11,15 +11,27 @@ pub enum RowsOf {
     Series
     /// `generate_subscripts`
     Subscripts
+    /// `json_array_elements` and `jsonb_array_elements`
+    Elements { as_text: bool }
+    /// `json_each` and `jsonb_each`, which have two columns
+    Each { as_text: bool }
+    /// `json_object_keys` and `jsonb_object_keys`
+    Keys
+    /// `string_to_table`
+    Texts
 }
 
 /// By Postgres's names for what does the work.
-priv const ROW_SOURCES: [(str, RowsOf); 12] = [
+priv const ROW_SOURCES: [(str, RowsOf); 24] = [
     ("array_unnest", .Unnest),
     ("generate_series_int4", .Series), ("generate_series_step_int4", .Series), ("generate_series_int8", .Series), ("generate_series_step_int8", .Series),
     ("generate_series_numeric", .Series), ("generate_series_step_numeric", .Series), ("generate_series_timestamp", .Series),
     ("generate_series_timestamptz", .Series), ("generate_series_timestamptz_at_zone", .Series),
     ("generate_subscripts", .Subscripts), ("generate_subscripts_nodir", .Subscripts),
+    ("json_array_elements", .Elements { as_text: false }), ("json_array_elements_text", .Elements { as_text: true }),
+    ("jsonb_array_elements", .Elements { as_text: false }), ("jsonb_array_elements_text", .Elements { as_text: true }),
+    ("json_each", .Each { as_text: false }), ("json_each_text", .Each { as_text: true }), ("jsonb_each", .Each { as_text: false }), ("jsonb_each_text", .Each { as_text: true }),
+    ("json_object_keys", .Keys), ("jsonb_object_keys", .Keys), ("text_to_table", .Texts), ("text_to_table_null", .Texts),
 ]
 
 pub fn rows_of(source: str) -> Option<RowsOf> {
@@ -31,22 +43,34 @@ pub fn rows_of(source: str) -> Option<RowsOf> {
 /// How far one of them has got.
 pub struct Rows {
     does: RowsOf
-    /// What's next: the place of an element, or a subscript.
+    /// What's next: the place of an element or of the rest of a text, or a subscript.
     at: i64
     /// How many more rows there are, or whether there's one for a series.
     left: u64
     /// What a series gives next.
     value: types.Value
+    entries: Entries
+    /// An entry of a document that `room` found and `next` gives.
+    found: Option<types.jsonb.JsonSpans>
 }
+
+priv enum Entries { None, Text { from: types.jsonb.JsonEntries }, Binary { from: types.jsonb.Walk } }
+
+/// How much memory `Rows.new` takes for a moment: escapes in the names or values are checked to the end first.
+pub fn starting_room(does: RowsOf, args: [types.Value]) -> u64 {
+    if does is .Elements { .. } | .Each { .. } | .Keys && args[0] is .Json(s) && s.len() >= LONG { 2 * s.len() + 4 * types.jsonb.MAX_DEPTH } else { 0 }
+}
+
+priv const LONG: u64 = 512
 
 /// Starts it for these arguments, which every call of `next` must have too.
 pub fn Rows.new(does: RowsOf, args: [types.Value], env: types.Env) -> Rows fails { Failure } {
-    let r = Rows { does, at: 0, left: 0, value: .Null }
+    let r = Rows { does, at: 0, left: 0, value: .Null, entries: .None, found: .None }
     if does is .Once {
         r.left = 1
         return r
     }
-    for v in args { if v.is_null() { return r } }
+    if args[0].is_null() || !(does is .Texts) && args.any({ v => v.is_null() }) { return r }
     match does {
         .Unnest => if args[0] is .Array(a) { r.left = a.len() }
         .Series => {
@@ -62,20 +86,107 @@ pub fn Rows.new(does: RowsOf, args: [types.Value], env: types.Env) -> Rows fails
             r.left = d.len.to_u64()
             r.at = d.low.to_i64() + if is_true(args, 2) { d.len.to_i64() - 1 } else { 0 }
         }
+        .Texts => r.left = if args[0] is .Text(s) && !s.is_empty() { 1 } else { 0 }
+        .Elements { as_text } => r.entries = open_document(args[0], "array_elements${if as_text { "_text" } else { "" }}")?
+        .Each { as_text } => r.entries = open_document(args[0], "each${if as_text { "_text" } else { "" }}")?
+        .Keys => r.entries = open_document(args[0], "object_keys")?
         .Once => ()
     }
+    if !(r.entries is .None) { r.left = 1 }
     r
 }
 
+priv fn open_document(v: types.Value, name: str) -> Entries fails { Failure } {
+    match v {
+        .Json(s) => {
+            let whole = "json_$name"
+            .Text { from: try { types.jsonb.JsonEntries.new(s, whole)? } catch { e => fail of_json(e) } }
+        }
+        .Jsonb(b) => {
+            let whole = "jsonb_$name"
+            let walk = types.jsonb.Walk.shallow(b.len())
+            try {
+                types.jsonb.check_kind(types.jsonb.kind(b)?, whole)?
+                let _ = walk.next_of(b)?
+            } catch { e => fail of_json(e) }
+            .Binary { from: move walk }
+        }
+        _ => .None
+    }
+}
+
+/// Finds the next entry of a document, unless it's found already.
+priv fn Rows.look(mut r: Rows, v: types.Value) fails { Failure } {
+    if r.found.is_some() || r.left == 0 { return }
+    let entries = std.mem.replace(mut r.entries, .None)
+    match entries {
+        .Text { from } => {
+            let at = from
+            if v is .Json(s) { r.found = try { at.find(s)? } catch { e => fail of_json(e) } }
+            r.entries = .Text { from: move at }
+        }
+        .Binary { from } => {
+            let walk = from
+            if v is .Jsonb(b) { r.found = try { next_of_walk(mut walk, b)? } catch { e => fail of_json(e) } }
+            r.entries = .Binary { from: move walk }
+        }
+        .None => ()
+    }
+    if r.found.is_none() { r.left = 0 }
+}
+
+priv fn next_of_walk(mut w: types.jsonb.Walk, b: [u8]) -> Option<types.jsonb.JsonSpans> fails { types.jsonb.Error } {
+    let key = types.jsonb.Span { from: 0, to: 0 }
+    loop {
+        match w.next_of(b)? {
+            .Key(at) => key = at
+            .Value(value) => return .Some(types.jsonb.JsonSpans { key, value })
+            .Open { .. } => ()
+            .Close { .. } | .End => return .None
+        }
+    }
+}
+
+priv fn entry_room(v: types.Value, at: types.jsonb.JsonSpans, as_text: bool) -> u64 {
+    let key = at.key.to - at.key.from
+    match v {
+        .Json(_) => {
+            let bytes = key + at.value.to - at.value.from
+            if bytes < LONG { 0 } else { 4 * bytes }
+        }
+        .Jsonb(b) => 2 * key + types.jsonb_copying_room(b[at.value.from..at.value.to], as_text)
+        _ => 0
+    }
+}
+
 /// How much memory the next row takes, before it's made.
-pub fn Rows.room(r: Rows, args: [types.Value]) -> u64 {
+pub fn Rows.room(mut r: Rows, args: [types.Value]) -> u64 fails { Failure } {
+    if !(r.entries is .None) { r.look(args[0])? }
     if r.left == 0 { return 0 }
     match r.does {
         .Once => args[0].weight()
         .Unnest => if args[0] is .Array(a) { a.item_room(r.at.to_u64()) } else { 0 }
         .Series => if r.value is .Numeric(_) { 2 * r.value.weight() + all_weight(args) } else { 0 }
         .Subscripts => 0
+        .Texts => 2 * (text_end(args, r.at.to_u64()).0 - r.at.to_u64())
+        .Elements { as_text } | .Each { as_text } => entry_room(args[0], r.found ?? return 0, as_text)
+        .Keys => {
+            let at = r.found ?? return 0
+            2 * (at.key.to - at.key.from)
+        }
     }
+}
+
+/// Where the piece of a text ends that starts at `from`, and where the next one starts, if there's one.
+priv fn text_end(args: [types.Value], from: u64) -> (u64, Option<u64>) {
+    let .Text(s) = args[0] else { return (from, .None) }
+    if args[1] is .Text(between) {
+        if between.is_empty() { return (s.len(), .None) }
+        return if (try s.find_from(between, from)) is .Ok(at) { (at, .Some(at + between.len())) } else { (s.len(), .None) }
+    }
+    let to = std.num.min(from + 1, s.len())
+    while to < s.len() && !s.is_char_boundary(to) { to += 1 }
+    (to, if to < s.len() { .Some(to) } else { .None })
 }
 
 priv fn all_weight(args: [types.Value]) -> u64 {
@@ -86,6 +197,7 @@ priv fn all_weight(args: [types.Value]) -> u64 {
 
 /// Adds the values of the next row to `out`. False if there's none.
 pub fn Rows.next(mut r: Rows, args: [types.Value], env: types.Env, mut out: Vec<types.Value>) -> bool fails { Failure } {
+    if !(r.entries is .None) { return r.next_entry(args[0], mut out)? }
     if r.left == 0 { return false }
     r.left -= 1
     match r.does {
@@ -104,8 +216,48 @@ pub fn Rows.next(mut r: Rows, args: [types.Value], env: types.Env, mut out: Vec<
             out.push(.Int4(r.at.to_i32()))
             r.at += if is_true(args, 2) { -1 } else { 1 }
         }
+        .Texts => {
+            let from = r.at.to_u64()
+            let (to, next) = text_end(args, from)
+            if next is .Some(at) {
+                r.at = at.to_i64()
+                r.left = 1
+            }
+            let piece: str = if args[0] is .Text(s) { s[from..to].clone() } else { "" }
+            out.push(if args.len > 2 && args[2] is .Text(null) && null == piece { .Null } else { .Text(piece) })
+        }
+        .Elements { .. } | .Each { .. } | .Keys => ()
     }
     true
+}
+
+priv fn Rows.next_entry(mut r: Rows, v: types.Value, mut out: Vec<types.Value>) -> bool fails { Failure } {
+    r.look(v)?
+    let at = r.found ?? return false
+    r.found = .None
+    let (key, value) = try { taken(r.entries, v, at, r.does)? } catch { e => fail of_json(e) }
+    if r.does is .Each { .. } | .Keys { out.push(.Text(move key)) }
+    if !(r.does is .Keys) { out.push(move value) }
+    true
+}
+
+priv fn taken(entries: Entries, v: types.Value, at: types.jsonb.JsonSpans, does: RowsOf) -> (str, types.Value) fails { types.jsonb.Error } {
+    let as_text = does is .Elements { as_text: true } | .Each { as_text: true }
+    match v {
+        .Json(s) => {
+            let .Text { from } = entries else { fail .Damaged }
+            let e = from.entry(s, at)?
+            let value: types.Value = if e.value is .Some(x) { if as_text { .Text(x.clone()) } else { .Json(x.clone()) } } else { .Null }
+            (e.key.clone(), value)
+        }
+        .Jsonb(b) => {
+            let key = std.bytes.to_str(b[at.key.from..at.key.to]) ?? fail .Damaged
+            let found = b[at.value.from..at.value.to]
+            if does is .Keys { return (key.clone(), .Null) }
+            (key.clone(), if as_text { if types.jsonb.unquoted(found)? is .Some(x) { .Text(x) } else { .Null } } else { .Jsonb(found.to_vec()) })
+        }
+        _ => fail .Damaged
+    }
 }
 
 // ---- series ----

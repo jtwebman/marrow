@@ -12,6 +12,8 @@ pub enum Part {
     Limit
     Offset
     Values
+    /// The only row of an INSERT's VALUES, which is as good as a SELECT.
+    ValuesRow
     /// A function in a FROM.
     FromFunction
     /// The right side of UPDATE's SET.
@@ -35,7 +37,7 @@ priv fn no_aggregates(p: Part) -> str {
         .GroupBy => "aggregate functions are not allowed in GROUP BY"
         .Limit => "aggregate functions are not allowed in LIMIT"
         .Offset => "aggregate functions are not allowed in OFFSET"
-        .Values => "aggregate functions are not allowed in VALUES"
+        .Values | .ValuesRow => "aggregate functions are not allowed in VALUES"
         .FromFunction => "aggregate functions are not allowed in functions in FROM"
         .Set => "aggregate functions are not allowed in UPDATE"
         .Returning => "aggregate functions are not allowed in RETURNING"
@@ -166,8 +168,9 @@ pub struct Level {
     aggregate_at: Option<u32>
     /// Where the query's first one is.
     first_aggregate: Option<u32>
-    /// Where the last function that gives rows is.
+    /// Where the last function that gives rows is, and how many there are.
     rows_at: Option<u32>
+    rows: u32
     /// The first column outside of any aggregate, and how many columns were read at all.
     column: Option<u32>
     columns: u64
@@ -193,7 +196,7 @@ pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) ->
 fn Level.new(scope: Scope, env: types.Env) -> Level {
     Level {
         scope: scope.clone(), entries: [], sees: [], beside: [], returns: [], nulled: [], all: new_nodes(env.collation), calls: [], slots: 0, grouped: Map.new(), uses: [], part: .Target, within: 0
-        aggregate_at: .None, first_aggregate: .None, rows_at: .None, column: .None, columns: 0, is_closed: false, outers: [], outer_columns: 0, inner: [], asked: [], shelves: [], reads_round: false
+        aggregate_at: .None, first_aggregate: .None, rows_at: .None, rows: 0, column: .None, columns: 0, is_closed: false, outers: [], outer_columns: 0, inner: [], asked: [], shelves: [], reads_round: false
     }
 }
 
@@ -493,7 +496,7 @@ priv fn Binder.column_ref(mut b: Binder, names: sql.Names, star: bool, at: u32) 
     if star { fail b.cannot("whole rows as a value", at) }
     if names.len > 3 { fail b.cannot("names with more than three parts", at) }
     if !b.outside.is_empty() {
-        let found = try { if b.has_named_column(names)? { Option<u32>.None } else { b.from_outside(names, at)? } } catch { e => fail b.moved_to(e, at) }
+        let found = try { if b.has_named_column(names)? { Option<u32>.None } else { b.any_outside(names, at)? } } catch { e => fail b.moved_to(e, at) }
         if found is .Some(id) { return id }
     }
     try { b.own_column(names, at)? } catch { e => fail b.moved_to(if names.len > 1 { b.no_table_outside(b.ast.name(names, names.len - 2).to_owned(), e) } else { e }, at) }
@@ -520,7 +523,10 @@ priv fn Binder.find(b: Binder, names: sql.Names) -> Place fails { Error } {
     if names.len == 1 {
         if find_column(seen, name)? is .Some(place) { return place }
         if is_system_column(name) { fail unsupported("system column $name", 0) }
-        if find_table(seen, "", name).is_some() { fail unsupported("whole rows as a value", 0) }
+        if find_table(seen, "", name) is .Some(t) {
+            if b.now.scope.table(t).is_value { return Place { table: t.to_u32(), column: 0 } }
+            fail unsupported("whole rows as a value", 0)
+        }
         fail no_column(seen, .None, name)
     }
     let table: str = b.ast.name(names, names.len - 2).to_owned()
@@ -590,7 +596,9 @@ priv fn Binder.null_if(mut b: Binder, left: sql.Id<sql.Expr>, right: sql.Id<sql.
 priv fn Binder.several(mut b: Binder, raw: sql.List<sql.Expr>, greatest: Option<bool>, at: u32) -> u32 fails { Error } {
     let what = if greatest is .Some(g) { if g { "GREATEST" } else { "LEAST" } } else { "COALESCE" }
     let args: Vec<u32> = []
+    let before = b.now.rows_at
     for i in 0..raw.len { args.push(b.expr(b.ast.item(raw, i))?) }
+    if greatest is .None { b.refuse_rows(before, what)? }
     let of = b.common_type(args, what)? ?? .Text
     for i in 0..args.len() { args[i] = b.to_common(args[i], of, what)? }
     let list = put_ids(mut b.now.all, args)
@@ -600,6 +608,7 @@ priv fn Binder.several(mut b: Binder, raw: sql.List<sql.Expr>, greatest: Option<
 
 priv fn Binder.case_of(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, whens: sql.List<sql.When>, otherwise: Option<sql.Id<sql.Expr>>, at: u32) -> u32 fails { Error } {
     let kept: Option<Kept> = .None
+    let before = b.now.rows_at
     if raw is .Some(e) {
         let given = b.expr(e)?
         let arg = if b.node(given).of is .None { b.to_common(given, .Text, "CASE")? } else { given }
@@ -616,6 +625,7 @@ priv fn Binder.case_of(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, whens: sql.
         results.push(b.expr(w.result)?)
     }
     results[0] = if otherwise is .Some(e) { b.expr(e)? } else { put_const(mut b.now.all, .Null, .None, sql.NOWHERE) }
+    b.refuse_rows(before, "CASE")?
     let of = b.common_type(results, "CASE")? ?? .Text
     let arms: Vec<u32> = []
     for i in 0..results.len() {
@@ -633,7 +643,8 @@ priv fn Binder.case_of(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, whens: sql.
 /// `a BETWEEN b AND c` is `a >= b AND a <= c`, and errors come in that order.
 priv fn Binder.between(mut b: Binder, arg: sql.Id<sql.Expr>, low: sql.Id<sql.Expr>, high: sql.Id<sql.Expr>, symmetric: bool, negated: bool, at: u32) -> u32 fails { Error } {
     let (over, under) = if negated { ("<", ">") } else { (">=", "<=") }
-    let x = b.keep(b.expr(arg)?)
+    let given = b.expr(arg)?
+    let x = b.keep(given)
     // Only the symmetric form uses the bounds twice, and it always needs both.
     let lo = b.expr(low)?
     let low_kept = if symmetric { b.keep(lo) } else { Kept { node: lo, slot: .None } }
@@ -641,6 +652,7 @@ priv fn Binder.between(mut b: Binder, arg: sql.Id<sql.Expr>, low: sql.Id<sql.Exp
     let hi = b.expr(high)?
     let high_kept = if symmetric { b.keep(hi) } else { Kept { node: hi, slot: .None } }
     let second = b.operator(under, under, .Some(b.reuse(x)), b.reuse(high_kept), at)?
+    if b.gives_rows(given) || b.gives_rows(lo) || b.gives_rows(hi) { fail b.error("42804", "argument of ${if negated { "OR" } else { "AND" }} must not return a set", b.at(first)) }
     let all = b.joined([first, second], !negated, at)
     if symmetric {
         let third = b.operator(over, over, .Some(b.reuse(x)), b.reuse(high_kept), at)?
@@ -680,6 +692,7 @@ priv fn Binder.in_list(mut b: Binder, arg: sql.Id<sql.Expr>, raw: sql.List<sql.E
         let l = if again && of is .None && plain.kind is .Param { .. } && plain.of is .None { b.param_again(plain) } else { b.reuse(k) }
         parts.push(b.operator(op, op, .Some(l), x, at)?)
     }
+    if !varying.is_empty() && (b.gives_rows(left) || parts.view_of().any({ x => b.gives_rows(x) })) { fail b.error("42804", "argument of IN must not return a set", b.at(parts[0])) }
     let id = if parts.len() == 1 { parts[0] } else { b.joined(parts, negated, at) }
     b.release(k, id)
 }
@@ -886,6 +899,7 @@ priv fn Binder.wrong_argument(b: Binder, what: str, want: types.Type, id: u32) -
 }
 
 fn Binder.to_bool(mut b: Binder, id: u32, what: str) -> u32 fails { Error } {
+    if b.gives_rows(id) { fail b.error("42804", "argument of $what must not return a set", b.at(id)) }
     if b.node(id).of is .Some(.Bool) { return id }
     b.coerce(id, .Bool, types.NO_TYPMOD, .Assignment, sql.NOWHERE)? ?? fail b.wrong_argument(what, .Bool, id)
 }
@@ -1349,13 +1363,14 @@ fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], shown: str, at: u32) 
     let takes: str = ""
     for i in 0..s.args.len() { takes.push("${if i == 0 { "" } else { ", " }}${shown_code(s.args[i])}") }
     let missing = "function $shown($takes)"
-    let .Some(of) = type_of(s.result) else { fail b.cannot(if s.set { "set-returning function $shown" } else { missing }, at) }
+    if s.set && calls.rows_of(s.source).is_none() { fail b.cannot("set-returning function $shown", at) }
     let ready: Vec<u32> = []
     for i in 0..args.len() {
         if type_of(s.args[i]) is .None && s.args[i] != ANY { fail b.cannot(missing, at) }
         ready.push(b.argument(args[i], s.args[i])?)
     }
     if s.set { return b.rows_call(s, ready, shown, at)? }
+    let .Some(of) = type_of(s.result) else { fail b.cannot(missing, at) }
     let start = if ready.is_empty() { at } else { leftmost(at, b.at(ready[0])) }
     if s.source == "now" { return b.add(.Now, of, at) }
     if b.about_session(s.source, ready, of, at)? is .Some(id) { return id }
@@ -1394,6 +1409,7 @@ priv fn Binder.aggregate(mut b: Binder, kind: types.AggregateKind, shown: str, c
     if type_of(takes) is .None && takes != ANY && takes != NO_ARG { fail b.cannot("$shown of ${shown_code(takes)}", at) }
     let arg: Option<u32> = if args.is_empty() { .None } else { .Some(b.argument(args[0], takes)?) }
     if b.now.aggregate_at is .Some(inner) { fail b.error("42803", "aggregate function calls cannot be nested", inner) }
+    if arg is .Some(x) && b.gives_rows(x) { fail hinted(b.error("0A000", "aggregate function calls cannot contain set-returning function calls", b.now.rows_at ?? at), MOVE_ROWS) }
     let refusal = no_aggregates(b.now.part)
     if !refusal.is_empty() { fail b.error("42803", refusal, at) }
     if c.distinct { fail b.cannot("DISTINCT in an aggregate", at) }

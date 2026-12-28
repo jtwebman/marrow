@@ -662,6 +662,8 @@ def allowed(statement, a, b):
         return "the first of two mistakes"
     if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
         return "what's generated from a null that can't be"
+    if a.startswith("err\t42P09\ttable reference") and b.startswith("err\t42712"):
+        return "the first of two mistakes"
     if b.startswith("err\t54000\tindex row size"):
         return "a key that's too long"
     if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith(("ok", "err\t2202E")):

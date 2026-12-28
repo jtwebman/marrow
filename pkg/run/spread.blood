@@ -1,96 +1,311 @@
-/// `FROM unnest(a, b) WITH ORDINALITY`: functions that give rows, side by side.
+/// Functions that give rows, side by side: in a FROM, such as `FROM unnest(a, b) WITH ORDINALITY`, or among the outputs of a
+/// SELECT, for each of its rows.
 namespace run
 
 struct Spread {
+    /// The step for whose rows it's done, unless it's a FROM.
+    from: Option<u64>
+    /// They find their columns in such a row.
     all: Vec<SpreadCall>
-    /// Which columns its rows have, of those of the functions. The one after them is the number of the row.
+    /// Which columns its rows have: these of such a row, then these of the functions'. The one after them is the number of
+    /// the row.
+    kept: Vec<u32>
     columns: Vec<u32>
 }
 
 struct SpreadCall { does: calls.RowsOf, args: Vec<expr.Program>, width: u64 }
 
+priv fn compile_call(x: expr.RowsCall, mut t: expr.Tree) -> SpreadCall fails { expr.Error } {
+    let args: Vec<expr.Program> = []
+    for a in x.args { args.push(t.compile(a, .Value)?) }
+    SpreadCall { does: x.does, args, width: x.width }
+}
+
+/// Those of a FROM.
 fn compile_rows(r: expr.RowsFrom, targets: expr.Targets, mut t: expr.Tree, set: Setting) -> Steps fails { expr.Error } {
-    let p = Spread { all: [], columns: [] }
-    for x in r.all {
-        let args: Vec<expr.Program> = []
-        for a in x.args { args.push(t.compile(a, .Value)?) }
-        p.all.push(SpreadCall { does: x.does, args, width: x.width })
-    }
+    let p = Spread { from: .None, all: [], kept: [], columns: [] }
+    for x in r.all { p.all.push(compile_call(x, mut t)?) }
     for v in targets.values { if t.place(v) is .Some(at) { p.columns.push(at.column) } }
     let step = Step.Spread { spread: p }
     t.spend(step.weight())?
     Steps.of([step], mut t, set)?
 }
 
-/// Such a step at work. What the functions are given is worked out once, and stays until the last row.
+// ---- among outputs ----
+
+/// Such functions that are worked out together, and the column that each becomes.
+struct Layer { all: Vec<SpreadCall>, places: Vec<expr.Place> }
+
+/// These functions, by their nodes.
+fn compile_layers(mut t: expr.Tree, sets: [u32]) -> Vec<Layer> fails { expr.Error } {
+    let out: Vec<Layer> = []
+    t.spend(sets.len * (std.mem.size_of<expr.RowsCall>() + std.mem.size_of<SpreadCall>()))?
+    for level in t.rows_among(sets) {
+        let l = Layer { all: [], places: [] }
+        for (column, x) in level {
+            l.all.push(compile_call(x, mut t)?)
+            l.places.push(expr.Place { table: expr.ROWS_TABLE, column })
+        }
+        out.push(l)
+    }
+    out
+}
+
+/// Adds the columns that they're given of the query's rows.
+fn add_read(layers: [Layer], mut to: Vec<expr.Place>) { for l in layers { for c in l.all { for p in c.args { for i in p.inputs() { if i is .Column(x) && x.table != expr.ROWS_TABLE && !to.contains(x) { to.push(x) } } } } } }
+
+/// Adds a step for each layer after the last one, whose rows have the columns `now`. Tells what the rows have in the end:
+/// at least what's `wanted`.
+fn spread_over(mut steps: Vec<Step>, move layers: Vec<Layer>, move now: Vec<expr.Place>, wanted: [expr.Place]) -> Vec<expr.Place> {
+    let columns = now
+    for i in 0..layers.len() {
+        let needed = wanted.to_vec()
+        for l in layers[i + 1..] { for c in l.all { for p in c.args { p.add_columns(mut needed) } } }
+        let p = Spread { from: .Some(steps.len() - 1), all: std.mem.take(mut layers[i].all), kept: [], columns: [] }
+        for c in 0..p.all.len() { for a in 0..p.all[c].args.len() { p.all[c].args[a].move_columns { x => found_at(columns, x) } } }
+        let next: Vec<expr.Place> = []
+        for at in 0..columns.len() {
+            if !needed.contains(columns[at]) { continue }
+            p.kept.push(at.to_u32())
+            next.push(columns[at])
+        }
+        for at in 0..layers[i].places.len() {
+            if !needed.contains(layers[i].places[at]) { continue }
+            p.columns.push(at.to_u32())
+            next.push(layers[i].places[at])
+        }
+        steps.push(.Spread { spread: p })
+        columns = next
+    }
+    columns
+}
+
+/// A query with such functions among its outputs. What it is without them is a query of its own, with everything that
+/// they and the outputs need. That one also sorts its rows, unless what it sorts by comes from the functions.
+fn compile_spread(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
+    let layers = compile_layers(mut t, c.sets)?
+    let is_sorted = c.shared > 0 || c.sort.view_of().any({ k => t.gives_rows(k.value) })
+    let under = c.clone()
+    under.sets = []
+    under.limit = .None
+    under.offset = .None
+    under.targets = expr.Targets.new()
+    let q = Query.empty()
+    q.outputs = outputs_of(c.targets)
+    q.params = t.params.clone()
+    let inputs: Vec<expr.Input> = []
+    let is_key: Vec<bool> = Vec.filled(c.targets.values.len(), false)
+    if is_sorted {
+        under.sort = []
+        under.shared = 0
+        for k in c.sort { q.sort.push(SortKey { by: if k.at is .Some(at) { .Output { at } } else { .Value { program: t.compile(k.value, .Value)? } }, order: k.order, text: t.text_order(k.value)? }) }
+        for k in q.sort { if k.by is .Value { program } { add_leaves(program, mut inputs) } }
+        q.shared = c.shared
+    } else {
+        // An output that it sorts by is worked out there, and just once.
+        for i in 0..under.sort.len() {
+            let .Some(at) = under.sort[i].at else { continue }
+            under.sort[i].at = .None
+            if is_key[at] { continue }
+            is_key[at] = true
+        }
+    }
+    for i in 0..c.targets.values.len() {
+        let p = if is_key[i] { expr.Program.null() } else { t.compile(c.targets.values[i], .Value)? }
+        add_leaves(p, mut inputs)
+        q.values.push(p)
+    }
+    for l in layers { for x in l.all { for p in x.args { add_leaves(p, mut inputs) } } }
+    for x in inputs { if t.bind_input(x) is .Some(b) { under.targets.add("", b) } }
+    for i in 0..is_key.len() {
+        if !is_key[i] { continue }
+        for k in 0..c.sort.len() { if c.sort[k].at == .Some(i) { under.sort[k].at = .Some(under.targets.values.len()) } }
+        q.values[i] = expr.Program.column(expr.Place { table: 0, column: under.targets.values.len().to_u32() }, c.targets.values[i])
+        under.targets.add("", c.targets.values[i])
+    }
+    if c.offset is .Some(o) { q.offset = .Some(t.compile(o, .Value)?) }
+    if c.limit is .Some(l) { q.limit = .Some(t.compile(l, .Value)?) }
+
+    for i in 0..layers.len() { for x in 0..layers[i].all.len() { for a in 0..layers[i].all[x].args.len() { layers[i].all[x].args[a].read_from { y => leaf_at(inputs, y) } } } }
+    for i in 0..q.values.len() { if !is_key[i] { q.values[i].read_from { y => leaf_at(inputs, y) } } }
+    for i in 0..q.sort.len() { q.sort[i].by = match std.mem.replace(mut q.sort[i].by, .Output { at: 0 }) {
+        .Value { program } => .Value { program: read_leaves(move program, inputs) }
+        by => by
+    } }
+    let now: Vec<expr.Place> = []
+    let columns: Vec<u32> = []
+    for i in 0..under.targets.values.len() {
+        now.push(expr.Place { table: 0, column: i.to_u32() })
+        columns.push(i.to_u32())
+    }
+    t.spend(std.mem.size_of<Query>())?
+    let query = compile_on_shelves(under, mut t, set)?
+    let steps: Vec<Step> = [.Derived { derived: Derived.new(.Query { at: 0, query: Box.new(query) }, columns, Handed { count: t.params.len(), more: [] }) }]
+    let got = spread_over(mut steps, move layers, move now, q.columns())
+    q.move_columns { x => found_at(got, x) }
+    q.source = .Steps { steps: Steps.of(move steps, mut t, set)? }
+    q
+}
+
+/// Adds what a program reads of a row, but for what functions give.
+priv fn add_leaves(p: expr.Program, mut to: Vec<expr.Input>) {
+    for x in p.inputs() {
+        let is_leaf = match x {
+            .Column(place) => place.table != expr.ROWS_TABLE
+            .Aggregate(_) | .Grouped(_) => true
+            _ => false
+        }
+        if is_leaf && !to.contains(x) { to.push(x) }
+    }
+}
+
+priv fn leaf_at(inputs: [expr.Input], x: expr.Input) -> expr.Place {
+    for i in 0..inputs.len { if inputs[i] == x { return expr.Place { table: 0, column: i.to_u32() } } }
+    match x { .Column(place) => place, _ => expr.Place { table: 0, column: 0 } }
+}
+
+priv fn read_leaves(move p: expr.Program, inputs: [expr.Input]) -> expr.Program {
+    let q = p
+    q.read_from { y => leaf_at(inputs, y) }
+    q
+}
+
+// ---- at work ----
+
+/// Such a step at work. What the functions are given is worked out once for each row it reads.
 struct Spreader {
+    input: Vec<Work>
+    batch: Batch
+    at: u64
+    ended: bool
+    args: Vec<Vec<expr.Machine>>
     given: Vec<Vec<types.Value>>
+    /// Empty between two rows of `batch`.
     all: Vec<calls.Rows>
     /// How many rows there were so far.
     done: i64
-    /// The next row, whole and as it's handed on.
+    /// What the functions give next, and the whole row.
     whole: Vec<types.Value>
     row: Vec<types.Value>
     purse: Purse
     turns: u64
 }
 
-fn Spreader.new(share: u64) -> Spreader { Spreader { given: [], all: [], done: 0, whole: [], row: [], purse: Purse.new(share), turns: 0 } }
+fn Spreader.new(steps: Steps, p: Spread, x: With, share: u64) -> Spreader {
+    let bytes = if p.from.is_some() { batch_size(share) } else { 0 }
+    let k = Spreader { input: [], batch: Batch.of(steps.at_once, bytes), at: 0, ended: false, args: [], given: [], all: [], done: 0, whole: [], row: [], purse: Purse.new(share.saturating_sub(bytes)), turns: 0 }
+    if p.from is .Some(from) { k.input.push(Work.new(steps, from, x, share)) }
+    for c in p.all {
+        let own: Vec<expr.Machine> = []
+        for q in c.args { own.push(expr.Machine.new(q, x.params)) }
+        k.args.push(move own)
+        k.given.push([])
+    }
+    k
+}
 
-/// What a call is given. A lone parameter isn't copied: it can be long.
-priv fn given_at(all: [Vec<types.Value>], p: SpreadCall, x: With, i: u64) -> [types.Value] from { all, x } { if lone_parameter(p) is .Some(n) { x.params[n..n + 1] } else { all[i][..] } }
+/// What a call is given. A lone parameter or column isn't copied: it can be long.
+priv fn given_at(all: [Vec<types.Value>], row: [types.Value], p: SpreadCall, x: With, i: u64) -> [types.Value] from { all, row, x } {
+    if p.args.len() == 1 && p.args[0].parameter() is .Some(n) { return x.params[n.to_u64()..n.to_u64() + 1] }
+    if p.args.len() == 1 && p.args[0].only_column() is .Some(c) { return row[c.column.to_u64()..c.column.to_u64() + 1] }
+    all[i][..]
+}
 
-priv fn lone_parameter(p: SpreadCall) -> Option<u64> { if p.args.len() == 1 && p.args[0].parameter() is .Some(n) { .Some(n.to_u64()) } else { .None } }
+priv fn SpreadCall.is_there(c: SpreadCall) -> bool { c.args.len() == 1 && (c.args[0].parameter().is_some() || c.args[0].only_column().is_some()) }
 
-fn Spreader.step(mut k: Spreader, s: store.Store, p: Spread, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
-    if k.all.len() < p.all.len() { k.begin(s, p, x)? }
+fn Spreader.step(mut k: Spreader, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Spread, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
     while !out.is_full() {
         k.turns += 1
         if k.turns >= A_LOT || k.purse.is_tired() {
             k.turns = 0
             fail .Again
         }
-        if !k.turn(s, p, x)? { return false }
-        k.done += 1
-        for i in p.columns { k.row.push(if i.to_u64() < k.whole.len() { std.mem.replace(mut k.whole[i], .Null) } else { .Int8(k.done) }) }
-        k.purse.hand_over(mut out, mut k.row)
-        k.whole.clear()
-        if k.purse.is_loaded() { k.purse.end_row() }
+        if k.all.is_empty() {
+            if p.from is .Some(from) && k.at == k.batch.rows {
+                if k.ended { return false }
+                if out.rows > 0 { return true }
+                k.batch.clear(s)
+                k.at = 0
+                k.ended = !k.input[0].step(s, mut w, v, mut h, steps, from, x, mut k.batch)?
+                continue
+            }
+            k.begin(s, p, x)?
+        }
+        if k.turn(s, p, x)? {
+            k.hand_on(s, p, mut out)?
+        } else {
+            if p.from.is_none() { return false }
+            k.at += 1
+            k.all.clear()
+            for i in 0..k.given.len() { k.given[i].clear() }
+            k.purse.let_go(0)
+        }
     }
     true
 }
 
 /// Works out what the functions are given, in order. If it stops, it goes on from there.
 priv fn Spreader.begin(mut k: Spreader, s: store.Store, p: Spread, x: With) fails { store.Stop, expr.Error } {
-    if k.given.is_empty() { for _ in p.all { k.given.push([]) } }
+    let row: [types.Value] = if p.from.is_some() { k.batch.row(k.at) } else { [] }
     for i in 0..p.all.len() {
-        if lone_parameter(p.all[i]).is_some() { continue }
+        if p.all[i].is_there() { continue }
         while k.given[i].len() < p.all[i].args.len() {
-            let v = k.purse.once(s, p.all[i].args[k.given[i].len()], x, [])?
-            k.given[i].push(move v)
+            let a = k.given[i].len()
+            let q = p.all[i].args[a]
+            k.purse.work(s, mut k.args[i][a], q, x, row, .None)?
+            k.given[i].push(k.args[i][a].value(q))
         }
     }
-    k.purse.hold_on()
-    for i in 0..p.all.len() { k.all.push(try { calls.Rows.new(p.all[i].does, given_at(k.given, p.all[i], x, i), x.env)? } catch { e => fail expr.call_error(e) }) }
+    let kept: u64 = 0
+    for i in 0..p.all.len() {
+        for a in 0..k.args[i].len() { k.args[i][a].shed() }
+        kept += expr.heft_of(k.given[i])
+    }
+    k.purse.let_go(kept)
+    for i in 0..p.all.len() {
+        k.purse.brace(s, calls.starting_room(p.all[i].does, given_at(k.given, row, p.all[i], x, i)))?
+        k.all.push(try { calls.Rows.new(p.all[i].does, given_at(k.given, row, p.all[i], x, i), x.env)? } catch { e => fail expr.call_error(e) })
+    }
 }
 
-/// Puts the next row in `whole`, with nulls for those that have ended. False if all have.
+/// Puts what the functions give next in `whole`, with nulls for those that have ended. False if all have.
 priv fn Spreader.turn(mut k: Spreader, s: store.Store, p: Spread, x: With) -> bool fails { expr.Error } {
     let any = false
+    k.whole.clear()
+    let row: [types.Value] = if p.from.is_some() { k.batch.row(k.at) } else { [] }
     for i in 0..p.all.len() {
-        let args = given_at(k.given, p.all[i], x, i)
+        let args = given_at(k.given, row, p.all[i], x, i)
         let before = k.whole.len()
-        k.purse.brace(s, k.all[i].room(args))?
+        k.purse.brace(s, try { k.all[i].room(args)? } catch { e => fail expr.call_error(e) })?
         if try { k.all[i].next(args, x.env, mut k.whole)? } catch { e => fail expr.call_error(e) } { any = true } else { for _ in 0..p.all[i].width { k.whole.push(.Null) } }
         k.purse.charge(s, expr.heft_of(k.whole[before..]))?
     }
     any
 }
 
+priv fn Spreader.hand_on(mut k: Spreader, s: store.Store, p: Spread, mut out: Batch) fails { expr.Error } {
+    k.done += 1
+    if p.from.is_some() { for i in p.kept { k.purse.push(s, mut k.row, k.batch.row(k.at)[i])? } }
+    for i in p.columns { k.row.push(if i.to_u64() < k.whole.len() { std.mem.replace(mut k.whole[i], .Null) } else { .Int8(k.done) }) }
+    k.purse.hand_over(mut out, mut k.row)
+    if k.purse.is_loaded() {
+        k.whole.clear()
+        k.purse.end_row()
+    }
+}
+
 fn Spreader.close(mut k: Spreader, s: store.Store) {
+    for i in 0..k.input.len() { k.input[i].close(s) }
+    k.batch.clear(s)
+    k.args.clear()
     k.given.clear()
     k.all.clear()
     k.whole.clear()
     k.row.clear()
     k.purse.close(s)
+}
+
+fn Spreader.settle(mut k: Spreader, s: store.Store) {
+    for i in 0..k.input.len() { k.input[i].settle(s) }
+    k.purse.settle(s)
 }

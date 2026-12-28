@@ -5,6 +5,7 @@ import group_scripts
 import join_scripts
 from join_scripts import TYPES, Item, Made, column, conditions, kin, query, sources
 
+SMALL = ["create table t (id int primary key, a int[], c int)", "insert into t values (1,'{1,2}',3),(2,'{5}',4),(3,'{}',3)"]
 LISTS = ["create table t (id int primary key, a int[], b text[], c int)", "insert into t values (1, '{1,2,3}', '{x,y}', 2), (2, '{}', null, 3), (3, null, '{z}', 0), (4, '{4,null}', '{p,q,r}', 1), (5, '{{7,8},{9,10}}', '{y}', 2)"]
 
 CHOSEN = [
@@ -34,6 +35,14 @@ CHOSEN = [
         "select * from count(1)", "select * from t, max(t.id)", "select * from generate_series(1, generate_series(1, 2))", "select * from abs(generate_series(1, 2))", "select * from coalesce(generate_series(1, 2), 1)", "select * from generate_series(1, id)", "select * from t, generate_series(1, t.nope)", "select * from t right join generate_series(1, t.id) on true", "select * from t, (select * from generate_series(1, t.id)) x", "select * from t, lateral (select * from generate_series(1, t.id)) x order by 1, 5", "select * from t where id in (select * from generate_series(1, 2)) order by 1", "select * from generate_series(1, 2) as g (a int)", "select * from generate_series(1, 2) for update", "select * from t, generate_series(1, 2) for update of generate_series",
         "select * from generate_series(1, count(*))", "select id, count(*) from t group by id having exists (select from generate_series(1, count(*)::int)) order by 1", "select count(*), (select sum(g) from generate_series(1, count(*)::int) g) from t", "select max(id), (select max(id) from generate_series(1, 2)) from t", "select id, (select max(t.id) from generate_series(1, 2)) from t group by id order by 1",
     ],
+    SMALL + [
+        # among the outputs
+        "select generate_series(1,2) in (1,2)", "select generate_series(1,2) in (1)", "select 1 in (generate_series(1,2), 3)", "select 1 in (generate_series(1,2))", "select id in (generate_series(1,2), id) from t", "select generate_series(1,2) = any(array[1,2])", "select 1 = any(array[generate_series(1,2)])", "select generate_series(1,2) between 1 and 1", "select generate_series(1,2) = 1 is true", "select (generate_series(1,2) = 1) is unknown", "select generate_series(1,2) is null", "select nullif(generate_series(1,2), 1)", "select greatest(generate_series(1,2), 1)", "select case when generate_series(1,2) = 1 then 1 end", "select case generate_series(1,2) when 1 then 1 end", "select case when true then generate_series(1,2) end", "select generate_series(1,2) is distinct from 1", "select generate_series(1,2) || 'a' like '1%'", "select count(generate_series(1,2))", "select count(*) filter (where generate_series(1,2) = 1)", "select sum(id), generate_series(1,2) from t", "select sum(id), generate_series(1,sum(id)::int) from t", "select generate_series(1,2) as g, count(*) from t group by g", "select (array[1,2])[generate_series(1,2)]", "select id, (select generate_series(1, id)) from t where id = 1",
+        "select exists (select generate_series(1,2)), 1 in (select generate_series(1,2))", "select generate_series(1,2) where false", "select generate_series(1,2) for update", "select id, generate_series(1,2) from t for update", "select distinct on (generate_series(1,2)) generate_series(1,2), id from t order by 1, 2", "select id from t order by generate_series(1,2), id", "select id from t group by generate_series(1,2), id", "select id from t group by id order by generate_series(1,2), id", "select id from t limit generate_series(1,2)", "select id from t having generate_series(1,2) = 1", "select generate_series(1,2) limit 1", "select generate_series(1,2) union select 2 order by 1", "select generate_series(1,2) union select 2 order by generate_series(1,2)", "select a, unnest(a) from t order by c, unnest", "select not (generate_series(1,2) = 1)", "select row(generate_series(1,2), 3)", "select array(select generate_series(1,2))", "select generate_series(1,2) + generate_series(1,3)", "select extract(day from generate_series(timestamp '2020-01-01', '2020-01-02', '1 day'))", "select generate_series(1,2), * from t", "values (generate_series(1,2))", "select a, unnest(a) from t order by id", "select id, unnest(a) u, generate_series(1, id) g from t order by id", "select id, unnest(a) u from t order by u desc, id", "select id, unnest(a) + 1, id + unnest(a) from t order by id desc limit 2",
+        "select distinct unnest(a) from t order by 1", "select distinct on (c) c, unnest(a) from t order by c, 2 desc", "select unnest(a), count(*) from t group by unnest(a) order by 1", "select unnest(a) x, count(*), generate_series(1, 2) from t group by x order by 1, 3", "select c, unnest(array[c, 7]), count(*) from t group by c order by 1, 2", "select c, count(*), generate_series(1, count(*)::int) from t group by c order by c, 3", "select a, id, unnest(a) from t group by id order by id, 3", "select c, unnest(a) from t group by c", "select generate_series(1,2) a, generate_series(1, generate_series(1,2)) b, generate_series(10,12) c", "select generate_series(1, generate_series(1, generate_series(1, 3)))", "select id, generate_series(1, unnest(a)) from t order by id, 2", "select unnest(a), count(*) from t group by 1 having count(*) > 0 order by 2, 1", "select sum(x) from (select unnest(a) x from t) y", "select count(*) from (select id, unnest(a) from t) y", "select id from (select id, unnest(a) from t) y order by id", "select exists (select unnest(a) from t where id = 3), exists (select unnest(a) from t where id = 1)", "select id, (select sum(x) from (select unnest(t.a) x) y) from t order by id", "select id, array(select unnest(t.a) order by 1 desc) from t order by id", "select id, x from t, lateral (select unnest(t.a) x) y order by 1, 2", "select id, (select unnest(a) from t u where u.id = t.id) from t where id = 2", "select 1 as x union all select generate_series(5, 6) order by x", "with q as (select id, unnest(a) u from t) select x.id, y.u from q x join q y on x.id = y.id order by 1, 2", "with q as (select generate_series(1, 3) n) select n, (select count(*) from q) from q order by 1", "with q as (select 3 n) select generate_series(1, (select n from q)), (select n from q)", "select generate_series(1, 3) limit 2 offset 1",
+        "select generate_series(1, 3) offset 1", "select generate_series(1, 3), 1 / (id - id) from t", "select generate_series(1, 3), 1 where false", "select coalesce(generate_series(1, 2), 1)", "select unnest(a, b) from t", "select unnest(array['a','b']) || 'x', unnest(array[1])", "select generate_series('2020-01-01'::timestamp, '2020-01-03', '1 day')::date d", "select id, generate_subscripts(a, 1) s, unnest(a) from t where id < 4 order by 1, 2", "select a[generate_subscripts(a, 1)] from t where id = 1", "select unnest(null::int[]), 1", "select unnest(array[1,2]) order by unnest desc", "select unnest(array['b','a','B']) x order by x collate \"de-x-icu\"", "select id from t order by unnest(a), id", "select max(id) from t order by generate_series(1, 2)", "select unnest(array_agg) from (select array[1,2] array_agg) x", "select 5 + generate_series(1, 2) order by 1 desc", "select not exists (select generate_series(1, 0))", "select * from (select generate_series(1, 3) g, generate_series(1, 2) h) x where h is null", "select t.*, unnest(a) from t where id = 1", "select generate_series(1, 2) from t group by id order by 1", "select id, c, unnest(array[c, id]) x from t where id < 4 group by id having max(c) > 3 order by x",
+    ],
+    SMALL + ["insert into t values (generate_series(10,11)) returning *", "insert into t values (generate_series(10,11)), (12)", "insert into t (id, c) values (generate_series(20,21), default) returning *", "update t set id = generate_series(1,2)", "delete from t where id = generate_series(1,2)", "insert into t values (30) returning generate_series(1,2)", "insert into t (id, c) select generate_series(100, 102), 9 returning id, c", "insert into t (id, a) select id + 200, array[unnest(a) , 1] from t where id = 2 returning id, a", "insert into t select unnest(array[301,302]), unnest(array['{1}','{2}'])::int[], unnest(array[5]) returning *", "select * from t order by id"],
 ]
 
 
@@ -111,6 +120,63 @@ def beside(r, tables):
     return item, parts
 
 
+def spread(r, tables):
+    """A query with such functions among its outputs, and what those are."""
+    one = r.random() < 0.6
+    t = r.choice(tables)
+    item, parts = (Item(t.name, {t.name: t.columns}, t.columns), 1) if one else sources(r, tables, 2)
+    seen = [("%s.%s" % (n, c), u) for n, cs in item.named.items() for c, u in cs]
+    out = []
+    for _ in range(r.choice([1, 1, 2, 3])):
+        text, types = call(r, seen)
+        while len(types) > 1 or text.startswith("coalesce"):
+            text, types = call(r, seen)
+        if r.random() < 0.12:
+            text = "generate_series(1, least(generate_series(1, %s), 3))" % small(r, seen)
+            types = ["int"]
+        k = r.random()
+        if k < 0.1:
+            text, types = "%s is null" % text, ["bool"]
+        elif k < 0.2:
+            text, types = "(%s)::text || 'x'" % text, ["text"]
+        elif k < 0.25 and types == ["int"]:
+            # Stock drops the function if it sees that this gives null anyway.
+            text = "%s + %s" % (text, small(r, seen).replace("null::int", "7"))
+        out.append((text, types[0]))
+    out += [column(r, item) for _ in range(r.choice([0, 1, 1, 2]))]
+    r.shuffle(out)
+    where = conditions(r, item, parts)
+    look_alike = any(t in join_scripts.LOOK_ALIKE for _, t in out)
+    k = r.random()
+    if k < 0.2:
+        by = [x for x, _ in out if r.random() < 0.8] or [out[0][0]]
+        shown = [group_scripts.shown(x, t) for x, t in out if x in by]
+        return "select %s, count(*) from %s%s group by %s" % (", ".join(shown), item.text, where, ", ".join(by)), None
+    if k < 0.3 and not look_alike:
+        return "select distinct %s from %s%s" % (", ".join(x for x, _ in out), item.text, where), None
+    names = r.sample("abcdefgh", len(out))
+    text = "select %s from %s%s" % (", ".join("%s as %s" % (x, n) for (x, _), n in zip(out, names)), item.text, where)
+    columns = [(n, t) for n, (_, t) in zip(names, out)]
+    if one and t.key and k < 0.55:
+        return text + " order by " + ", ".join("%s.%s%s" % (t.name, n, r.choice(["", " desc"])) for n in t.key) + r.choice(["", " limit 3", " limit 5 offset 1", " offset 2"]), columns
+    if k < 0.75 and not look_alike and "xid" not in [t for _, t in out]:
+        return text + " order by " + ", ".join(str(i + 1) + r.choice(["", " desc"]) for i in r.sample(range(len(out)), len(out))) + r.choice(["", " limit 3", " offset 2"]), columns
+    return text, columns
+
+
+def in_from(r, tables):
+    """The same as a table, some of whose columns are read, or none."""
+    text, columns = spread(r, tables)
+    if not columns:
+        return text
+    if r.random() < 0.3:
+        return "select count(*) from (%s) s0" % text
+    item = Item("(%s) s0" % text, {"s0": columns}, columns)
+    if r.random() < 0.4:
+        item = join_scripts.join(r, item, join_scripts.leaf(r, tables, ["s0"]))
+    return "select %s from %s%s" % (", ".join(column(r, item)[0] for _ in range(r.randint(1, 3))), item.text, conditions(r, item, 1))
+
+
 def script(r):
     tables = [Made(r, n) for n in "tuv"[: r.randint(1, 3)]]
     out = [t.create for t in tables]
@@ -119,7 +185,9 @@ def script(r):
     join_scripts.CALLS = lambda used: function(r, used, [])
     for _ in range(r.randint(8, 14)):
         k = r.random()
-        if k < 0.5:
+        if r.random() < 0.45:
+            out.append(spread(r, tables)[0] if r.random() < 0.7 else in_from(r, tables))
+        elif k < 0.5:
             item, parts = beside(r, tables)
             if r.random() < 0.3:
                 out.append(group_scripts.grouped(r, tables, item, 1))
