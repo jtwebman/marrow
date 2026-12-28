@@ -32,6 +32,7 @@ import sequence_scripts
 import advice_scripts
 import chance_scripts
 import composite_scripts
+import domain_scripts
 import enum_scripts
 import system_scripts
 import types_diff
@@ -623,6 +624,7 @@ KINDS = {
     "advice": (advice_scripts, 1),
     "chance": (chance_scripts, 1),
     "enums": (enum_scripts, 2),
+    "domains": (domain_scripts, 2),
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
     "prepared": (prepared_scripts, 2),
