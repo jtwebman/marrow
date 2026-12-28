@@ -131,6 +131,8 @@ pub struct Client {
     /// What VACUUM or ANALYZE found under its names so far.
     found: Vec<catalog.Named>
     change: Option<catalog.Change>
+    clerk: Clerk
+    drawn: Drawn
     answer: Option<Answer>
 }
 
@@ -152,7 +154,7 @@ pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
     all.at_login("transaction_timeout", "0")
     Client {
         session, settings: all, settles: .None, shown: .None, txn: store.Txn.new(), notices: [], state: .Idle, modes, has_read: false, usual: Usual { modes, limits: Limits { statement: 0, lock: 0, transaction: 0, idle_in: 0, idle: 0 } }, keeps_time: false, ended: 0, kept: .None, savepoints: [], cache: catalog.Cache.of(most_memory / 256), doing: .Say, stmt: sql.Id<sql.Stmt> { at: 0 }
-        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, most_looks: .None, paid: 0, paid_tables: 0, paid_block: 0, paid_settings: 0, outline: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, sources: Sources {}, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], found: [], change: .None, answer: .None
+        in_batch: false, more: false, holds: false, is_open: false, describes: false, peeks: false, promise: .None, reads_ahead: false, may_deallocate: false, undone: .None, known: .None, most_memory, most_looks: .None, paid: 0, paid_tables: 0, paid_block: 0, paid_settings: 0, outline: .None, until: std.u64.MAX, params: [], own: .None, reader: catalog.Reader.new(), target: .None, sources: Sources {}, must_check: false, planned: .None, may_reuse: false, reused: false, run: .None, copying: .None, copied: .No, loose: .None, fresh: [], found: [], change: .None, clerk: Clerk.new(), drawn: Drawn.nothing(), answer: .None
     }
 }
 
@@ -168,13 +170,13 @@ pub struct Promise {
 }
 
 /// A query that has given some of its rows, set aside so that others can run.
-pub struct Aside { own: Option<store.Snapshot>, planned: Option<Planned>, run: Option<Run>, until: u64, paid: u64 }
+pub struct Aside { own: Option<store.Snapshot>, clerk: Clerk, planned: Option<Planned>, run: Option<Run>, until: u64, paid: u64 }
 
 /// All that a session keeps between transactions.
-pub struct Habits { pub session: catalog.Session, settings: settings.Settings, usual: Usual, paid: u64 }
+pub struct Habits { pub session: catalog.Session, settings: settings.Settings, usual: Usual, drawn: Drawn, paid: u64 }
 
 /// Pays for the settings, before anyone uses them. False if there's no memory for them.
-pub fn Habits.pay(mut h: Habits, s: store.Store) -> bool { pay(s, mut h.paid, h.settings.weight()) }
+pub fn Habits.pay(mut h: Habits, s: store.Store) -> bool { pay(s, mut h.paid, h.settings.weight() + h.drawn.weight()) }
 
 /// Gives back what they have, before they're dropped.
 pub fn Habits.free(mut h: Habits, s: store.Store) { let _ = pay(s, mut h.paid, 0) }
@@ -183,7 +185,7 @@ pub fn Habits.limits(h: Habits) -> Limits { h.usual.limits }
 
 pub fn Habits.new(move session: catalog.Session, move all: settings.Settings) -> Habits {
     let usual = put_to_use(mut session, all)
-    Habits { session, settings: all, usual, paid: 0 }
+    Habits { session, settings: all, usual, drawn: Drawn.nothing(), paid: 0 }
 }
 
 pub fn Client.limits(c: Client) -> Limits { c.usual.limits }
@@ -193,7 +195,7 @@ pub fn Client.is_idle(c: Client) -> bool { c.state is .Idle && !c.in_batch && !c
 
 /// Goes on as another session, and gives back what's to be kept of this one.
 pub fn Client.become(mut c: Client, move other: Habits) -> Habits requires c.is_idle() {
-    let was = Habits { session: std.mem.replace(mut c.session, other.session), settings: std.mem.replace(mut c.settings, other.settings), usual: c.usual, paid: std.mem.replace(mut c.paid_settings, other.paid) }
+    let was = Habits { session: std.mem.replace(mut c.session, other.session), settings: std.mem.replace(mut c.settings, other.settings), usual: c.usual, drawn: std.mem.replace(mut c.drawn, other.drawn), paid: std.mem.replace(mut c.paid_settings, other.paid) }
     c.usual = other.usual
     was
 }
@@ -281,12 +283,12 @@ pub fn Client.set_aside(mut c: Client) -> Aside {
     if c.is_open { c.in_batch = true }
     c.doing = .Say
     c.answer = .None
-    Aside { own: std.mem.take(mut c.own), planned: std.mem.take(mut c.planned), run: std.mem.take(mut c.run), until: c.until, paid: std.mem.replace(mut c.paid, 0) }
+    Aside { own: std.mem.take(mut c.own), clerk: std.mem.replace(mut c.clerk, Clerk.new()), planned: std.mem.take(mut c.planned), run: std.mem.take(mut c.run), until: c.until, paid: std.mem.replace(mut c.paid, 0) }
 }
 
 /// Goes on with a query that was set aside in the same transaction.
 pub fn Client.take_up(mut c: Client, move a: Aside) {
-    let Aside { own, planned, run, until, paid } = a
+    let Aside { own, clerk, planned, run, until, paid } = a
     c.paid += paid
     c.outline = .None
     c.notices.clear()
@@ -295,6 +297,9 @@ pub fn Client.take_up(mut c: Client, move a: Aside) {
     c.reads_ahead = false
     c.until = until
     c.own = own
+    c.clerk = clerk
+    // The transaction may have let go of them, by going back to a savepoint.
+    c.clerk.known.clear()
     c.run = run
     // It belongs to another text than the one that was read last.
     c.planned = if planned is .Some(p) { .Some(Planned { lasts: false, ..p }) } else { .None }
@@ -303,7 +308,8 @@ pub fn Client.take_up(mut c: Client, move a: Aside) {
 
 /// Nobody wants the rest.
 pub fn Aside.close(move a: Aside, s: store.Store) {
-    let Aside { own, run, paid, .. } = a
+    let Aside { own, clerk, run, paid, .. } = a
+    clerk.close(s)
     if paid > 0 { s.give_memory(paid) }
     if std.mem.take(mut run) is .Some(r) { r.close(s) }
     if own is .Some(at) { s.let_go(at) }
@@ -398,7 +404,7 @@ pub fn Client.leave(mut c: Client, s: store.Store) {
     c.close_work(s)
     c.forget_block(s)
     c.settings.undo_to(0)
-    let _ = pay(s, mut c.paid_settings, c.settings.weight())
+    let _ = pay(s, mut c.paid_settings, c.lasting())
     c.settles = .None
     c.state = .Idle
     c.has_read = false
@@ -411,6 +417,7 @@ priv fn Client.close_work(mut c: Client, s: store.Store) {
     if std.mem.take(mut c.run) is .Some(run) { run.close(s) }
     if std.mem.take(mut c.change) is .Some(change) { change.close(s) }
     if std.mem.take(mut c.own) is .Some(at) { s.let_go(at) }
+    c.clerk.close(s)
     c.reader = catalog.Reader.new()
     c.found.clear()
     c.target = .None
@@ -437,11 +444,14 @@ priv fn Client.pay_for_tables(mut c: Client, s: store.Store, more: u64) -> bool 
 
 /// Pays for what was set since `mark`, or undoes it.
 priv fn Client.pay_for_settings(mut c: Client, s: store.Store, mark: u64) fails { expr.Error } {
-    if pay(s, mut c.paid_settings, c.settings.weight()) { return }
+    if pay(s, mut c.paid_settings, c.lasting()) { return }
     c.settings.undo_to(mark)
     c.usual = put_to_use(mut c.session, c.settings)
     fail expr.out_of_memory()
 }
+
+/// What stays with the session.
+fn Client.lasting(c: Client) -> u64 { c.settings.weight() + c.drawn.weight() }
 
 /// What it has paid for.
 pub fn Client.held(c: Client) -> u64 { c.paid + c.paid_tables + c.paid_block + c.paid_settings }
@@ -551,7 +561,9 @@ priv fn word_for(stmt: sql.Stmt) -> str {
         .Delete(_) => "DELETE"
         .CreateTable(_) => "CREATE TABLE"
         .CreateSchema { .. } => "CREATE SCHEMA"
-        .Drop { kind, .. } => if kind is .Table { "DROP TABLE" } else { "DROP SCHEMA" }
+        .CreateSequence { .. } => "CREATE SEQUENCE"
+        .AlterSequence { .. } => "ALTER SEQUENCE"
+        .Drop { kind, .. } => match kind { .Table => "DROP TABLE", .Sequence => "DROP SEQUENCE", _ => "DROP SCHEMA" }
         .Truncate { .. } => "TRUNCATE TABLE"
         _ => "SELECT"
     }
@@ -590,10 +602,12 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
             if what is .All {
                 if c.state is .Open || c.in_batch { return c.fail_with("25001", "DISCARD ALL cannot run inside a transaction block") }
                 let done: Result<(), expr.Error> = try c.reset_setting(.None)
+                c.drawn = Drawn.nothing()
                 if done is .Err(e) { c.refuse(e.clone()) } else { c.finish_with("DISCARD ALL") }
                 return .None
             }
             c.keep_snapshot(s)
+            if what is .Sequences { c.drawn = Drawn.nothing() }
             // Plans find out by themselves that they don't fit any more.
             c.finish_with(match what { .Plans => "DISCARD PLANS", .Sequences => "DISCARD SEQUENCES", _ => "DISCARD TEMP" })
         }
@@ -608,7 +622,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, ast: sql.Ast) -> O
                 .Err(e) => c.refuse(e.clone())
             }
         }
-        .CreateTable(_) | .CreateSchema { .. } | .Drop { .. } | .Truncate { .. } => {
+        .CreateTable(_) | .CreateSchema { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .Drop { .. } | .Truncate { .. } => {
             if c.modes.read_only { return c.fail_with("25006", "cannot execute ${word_for(stmt)} in a read-only transaction") }
             c.keep_snapshot(s)
             c.change = .Some(catalog.Change.new(ast, c.stmt, c.txn))
@@ -865,19 +879,20 @@ priv fn Client.look(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql
     let asks = ast.asks_about_session()
     let env = c.session.env.clone()
     if asks { env.asker.push(c.asker(s, mut w, at, ast)?) }
+    env.sequences = c.reader.sequences_named(s, mut w, store.View { at, txn: c.txn.id }, c.session, ast)?
     if ast.stmt(c.stmt) is .Copy(x) {
         let (p, how) = c.make_copy(s, ast, x, env)?
         c.copying = .Some(how)
-        c.planned = .Some(Planned { weight: p.weight(), plan: p, target, sources: read, checked_at: at.at, lasts: false })
+        c.planned = .Some(Planned { weight: p.weight(), plan: p, target, sources: read, sequences: env.sequences, checked_at: at.at, lasts: false })
         return c.run_plan(s, ast)?
     }
-    let still_good = if c.planned is .Some(p) { p.target == target && p.sources == read && c.suits(p.plan) } else { false }
+    let still_good = if c.planned is .Some(p) { p.target == target && p.sources == read && p.sequences == env.sequences && c.suits(p.plan) } else { false }
     if still_good && std.mem.take(mut c.planned) is .Some(p) {
         c.planned = .Some(Planned { checked_at: std.num.max(p.checked_at, at.at), lasts: !c.txn.has_changed_tables(), ..p })
         return c.run_plan(s, ast)?
     }
     let (p, is_usual) = c.make_plan(s, ast, env)?
-    c.planned = .Some(Planned { weight: p.weight(), plan: p, target, sources: read, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !asks && !goes_by_clock(ast) })
+    c.planned = .Some(Planned { weight: p.weight(), plan: p, target, sources: read, sequences: env.sequences, checked_at: at.at, lasts: is_usual && !c.txn.has_changed_tables() && !asks && !goes_by_clock(ast) })
     c.run_plan(s, ast)?
 }
 
@@ -1026,6 +1041,13 @@ priv fn Client.remark(mut c: Client, mut run: Run, is_done: bool) {
     if is_done && run.inserter[0].intake[0].summary() is .Some(x) { c.tell(catalog.Notice { code: "00000", message: x }) }
 }
 
+priv fn Client.answered(mut c: Client, s: store.Store, mut w: store.Worker, numbers: RowNumbers, q: expr.Question) -> Result<types.Value, expr.Error> fails { store.Stop } {
+    try { .Ok(c.answer_question(s, mut w, numbers, q)?) } catch {
+        expr.Error { code, message, detail, hint, position, context, about } => .Err(expr.Error { code, message, detail, hint, position, context, about })
+        e => fail e
+    }
+}
+
 priv fn Client.go_on(mut c: Client, s: store.Store, mut w: store.Worker, numbers: RowNumbers, mut out: Batch) -> Option<Reply> {
     if c.copying is .Some(how) && !(c.copied is .Going) {
         let reply = c.go_on_copying(s, how)
@@ -1033,6 +1055,22 @@ priv fn Client.go_on(mut c: Client, s: store.Store, mut w: store.Worker, numbers
     }
     let .Some(planned) = c.planned else { return .None }
     let p = planned.plan
+    if std.mem.take(mut c.clerk.question) is .Some(q) {
+        match try c.answered(s, mut w, numbers, q) {
+            .Ok(.Ok(v)) => if std.mem.take(mut c.run) is .Some(run) {
+                run.answer(v)
+                c.run = .Some(run)
+            }
+            .Ok(.Err(e)) => {
+                c.refuse(e.clone())
+                return .None
+            }
+            .Err(stop) => {
+                c.clerk.question = .Some(q)
+                return .Some(.Stopped { stop })
+            }
+        }
+    }
     let .Some(run) = std.mem.take(mut c.run) else { return .None }
     let .Some(at) = if c.kept is .Some(_) { c.kept } else if c.own is .Some(_) { c.own } else { c.loose } else { return .None }
     let sight = Sight { at, is_kept: c.kept.is_some(), until: c.until }
@@ -1042,6 +1080,7 @@ priv fn Client.go_on(mut c: Client, s: store.Store, mut w: store.Worker, numbers
     match got {
         .Rows => return .Some(.Rows)
         .Wants => return .Some(.Wants)
+        .Asks { question } => c.clerk.question = .Some(question.clone())
         .Stopped { stop } => return .Some(.Stopped { stop })
         .Refused { error } => c.refuse(error.clone())
         .Done { count } => {
