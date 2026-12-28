@@ -1,0 +1,241 @@
+/// Which order of text counts where, by Postgres's rules: https://www.postgresql.org/docs/current/collation.html
+///
+/// It's worked out once everything has a type, in one walk over the nodes, since each comes after the ones under it. A
+/// comparison then knows the number of its order, so nothing is looked up for a row.
+namespace expr
+
+/// Of `Nodes.collations`. The second is "C", also where a COLLATE says so.
+priv const DEFAULT: u32 = 0
+priv const BY_NAME: u32 = 1
+
+/// In place of an order, where two columns disagree about it.
+const NO_ORDER: u32 = 0xFFFF_FFFF
+
+/// What decided on a collation. The later ones win.
+@derive(Copy, Eq)
+priv enum Reason { None, Implicit, Conflict, Explicit }
+
+/// `other` is what it doesn't agree with.
+@derive(Copy)
+priv struct Derived { reason: Reason, collation: u32, other: u32 = 0 }
+
+fn is_collated(of: Option<types.Type>) -> bool {
+    let .Some(t) = of else { return true }
+    (t.element() ?? t) is .Text | .Varchar | .Bpchar | .Name
+}
+
+priv fn is_name(of: Option<types.Type>) -> bool { of is .Some(t) && (t.element() ?? t) is .Name }
+
+/// Orders that aren't by bytes.
+struct TextOrders { none: types.TextOrder = .Bytes, made: Vec<types.TextOrder> = [] }
+
+/// `order` is what a node or a step has: 0 for by bytes, or a place and 1.
+fn TextOrders.at(o: TextOrders, order: u32) -> view types.TextOrder { if order == 0 { o.none } else { o.made[order - 1] } }
+
+/// The collation that a COLLATE names. `made` are those that aren't in every database. Errors have no position yet.
+pub fn collation_named(ast: sql.Ast, names: sql.Names, usual: types.Collation, made: [types.Collation]) -> types.Collation fails { Error } {
+    if names.len > 2 { fail unsupported("names with more than two parts", 0) }
+    let name: str = ast.name(names, names.len - 1).to_owned()
+    let schema: str = if names.len == 2 { ast.name(names, 0).to_owned() } else { "" }
+    if schema is "" | "pg_catalog" {
+        if name == "default" { return usual.clone() }
+        if types.known_collation(name) is .Some(c) { return c.clone() }
+        if name == "pg_unicode_fast" { fail unsupported("collation \"$name\"", 0) }
+    }
+    for c in made { if c.name == name && (schema.is_empty() || c.schema == schema) { return c.clone() } }
+    if !schema.is_empty() && schema != "pg_catalog" { check_schema(schema)? }
+    fail broken("42704", "collation \"${if schema.is_empty() { name } else { "$schema.$name" }}\" for encoding \"UTF8\" does not exist", 0)
+}
+
+fn collation_id(mut t: Nodes, c: types.Collation) -> u32 {
+    for i in 0..t.collations.len() { if t.collations[i] == c { return i.to_u32() } }
+    t.collations.push(c.clone())
+    (t.collations.len() - 1).to_u32()
+}
+
+/// A name always goes by its bytes, so COLLATE makes it text first.
+fn Binder.collate(mut b: Binder, raw: sql.Id<sql.Expr>, names: sql.Names, at: u32) -> u32 fails { Error } {
+    let arg = b.expr(raw)?
+    let n = b.node(arg)
+    if !is_collated(n.of) { fail b.error("42804", "collations are not supported by type ${shown_type(n.of)}", at) }
+    let c = try { collation_named(b.ast, names, b.env.collation, b.scope.collations)? } catch { e => fail b.moved_to(e, at) }
+    if n.of == .Some(.Name) && !c.locale.is_empty() { arg = b.coerce(arg, .Text, types.NO_TYPMOD, .Implicit, at)? ?? arg }
+    put(mut b.all, Node { kind: .Collate { arg, collation: collation_id(mut b.all, c) }, start: leftmost(at, n.start), ..b.node(arg) })
+}
+
+/// A cast goes under a COLLATE, which has no meaning around a type that isn't text.
+fn Binder.recollate(mut b: Binder, node: u32, collation: u32) -> u32 {
+    let n = b.node(node)
+    if is_collated(n.of) { put(mut b.all, Node { kind: .Collate { arg: node, collation }, ..n }) } else { node }
+}
+
+/// What's known so far, and the node that each slot stands for.
+priv struct Deriving { all: Vec<Derived>, slots: Vec<u32> }
+
+/// Gives every node its collation and every comparison its order.
+fn Binder.derive_collations(mut b: Binder) -> TextOrders fails { Error } {
+    let d = Deriving { all: Vec.with_capacity(b.all.nodes.len()), slots: Vec.filled(b.slots.to_u64(), 0) }
+    for n in b.all.nodes {
+        if n.kind is .Let { slot, value, .. } { d.slots[slot] = value }
+        if n.kind is .Each { slot, array, .. } { d.slots[slot] = array }
+    }
+    let orders = Orders { all: TextOrders {}, of: [] }
+    for i in 0..b.all.nodes.len() {
+        let n = b.all.nodes[i]
+        let under = b.under(d, n)?
+        let own = Derived { reason: .None, collation: DEFAULT }
+        if is_collated(n.of) { own = if under.reason is .None || (under.reason is .Implicit && is_name(n.of)) { b.usual_of(n) } else { under } }
+        if n.kind is .Collate { collation, .. } { own = Derived { reason: .Explicit, collation } }
+        d.all.push(own)
+        let used = if is_collated(n.of) { own } else { under }
+        if used.reason is .None { continue }
+        n.collation = used.collation
+        if used.reason is .Conflict { b.all.conflicts.insert(i.to_u32(), (used.collation, used.other)) }
+        b.put_to_use(mut n, used, mut orders)?
+        if n.order != 0 && n.order != NO_ORDER && b.compares_names(n) { fail unsupported("names in the order of a language", b.ast.position(n.start)) }
+        b.all.nodes[i] = n
+    }
+    for i in 0..b.calls.len() {
+        let c = b.calls[i]
+        if !(c.kind is .Min | .Max) || c.arg is .None { continue }
+        let arg = d.all[c.arg ?? 0]
+        if arg.reason is .None { continue }
+        b.calls[i].order = orders.order_for(b.all.collations[arg.collation], arg, true)?
+    }
+    orders.all
+}
+
+/// `pkg/types` compares two names by their bytes, whatever it's told.
+priv fn Binder.compares_names(b: Binder, n: Node) -> bool {
+    for id in arguments(b.all, n.kind) { if !is_name(b.node(id).of) { return false } }
+    true
+}
+
+/// What a node has when nothing under it says anything.
+priv fn Binder.usual_of(mut b: Binder, n: Node) -> Derived {
+    if is_name(n.of) { return Derived { reason: .Implicit, collation: BY_NAME } }
+    if n.kind is .Column { place } && column_at(b.scope, place).collation is .Some(c) { return Derived { reason: .Implicit, collation: collation_id(mut b.all, c) } }
+    Derived { reason: .Implicit, collation: DEFAULT }
+}
+
+/// What the nodes that count for this one have together.
+priv fn Binder.under(b: Binder, d: Deriving, n: Node) -> Derived fails { Error } {
+    let all = Derived { reason: .None, collation: DEFAULT }
+    let from: Vec<u32> = match n.kind {
+        .Slot { slot, .. } => [d.slots[slot]]
+        .Aggregate { index } => if b.calls[index].arg is .Some(arg) { [arg] } else { [] }
+        // Conditions decide between the results, and have nothing to do with how those compare.
+        .Case { whens, otherwise } => {
+            let results: Vec<u32> = [otherwise]
+            for i in 0..whens.len { if i % 2 == 1 { results.push(item(b.all, whens, i)) } }
+            results
+        }
+        k => arguments(b.all, k)
+    }
+    for id in from {
+        let x = d.all[id]
+        if x.reason is .None { continue }
+        if b.outranks(x, all) { all = x } else if !b.outranks(all, x) && x.collation != all.collation {
+            if x.reason is .Explicit {
+                let (one, two) = (b.all.collations[all.collation].name.clone(), b.all.collations[x.collation].name.clone())
+                fail b.error("42P21", "collation mismatch between explicit collations \"$one\" and \"$two\"", b.at(id))
+            }
+            all = Derived { reason: .Conflict, collation: all.collation, other: x.collation }
+        }
+    }
+    all
+}
+
+/// A column that has the database's own collation gives way to one that has another.
+priv fn Binder.outranks(b: Binder, x: Derived, y: Derived) -> bool {
+    if x.reason != y.reason { return rank(x.reason) > rank(y.reason) }
+    x.reason is .Implicit && x.collation != DEFAULT && y.collation == DEFAULT
+}
+
+priv fn rank(r: Reason) -> u8 { match r { .None => 0, .Implicit => 1, .Conflict => 2, .Explicit => 3 } }
+
+/// The orders that a query compares by, once each, and which collations they're of.
+priv struct Orders { all: TextOrders, of: Vec<u32> }
+
+/// 0 for by bytes, and otherwise its place and 1. Texts that are equal only if their bytes are can be compared for that by bytes.
+priv fn Orders.order_for(mut o: Orders, c: types.Collation, used: Derived, sorts: bool) -> u32 fails { Error } {
+    if used.reason is .Conflict { return NO_ORDER }
+    if c.locale.is_empty() || (c.exact && !sorts) { return 0 }
+    for i in 0..o.of.len() { if o.of[i] == used.collation { return (i + 1).to_u32() } }
+    o.all.made.push(try { c.open()? } catch { e => fail value_error(e) })
+    o.of.push(used.collation)
+    o.all.made.len().to_u32()
+}
+
+priv fn Binder.put_to_use(b: Binder, mut n: Node, used: Derived, mut orders: Orders) fails { Error } {
+    let c = b.all.collations[used.collation]
+    match n.kind {
+        .Compare { op, .. } => n.order = orders.order_for(c, used, !(op is .Eq | .Ne))?
+        .Best { .. } => n.order = orders.order_for(c, used, true)?
+        .Distinct { .. } | .NullIf { .. } | .In { .. } => n.order = orders.order_for(c, used, false)?
+        .Like { fold, negated, text, pattern } => {
+            n.order = orders.order_for(c, used, false)?
+            if n.order != 0 && n.order != NO_ORDER {
+                fail unsupported("${if fold is .Exact { "LIKE" } else { "ILIKE" }} with a collation that isn't deterministic", b.ast.position(n.start))
+            }
+            if fold is .Any && c.has_ascii_case() { n.kind = .Like { fold: .Ascii, negated, text, pattern } }
+        }
+        .Call { function, args, strict, fixed } => match calls.text_need(function) {
+            .Nothing => ()
+            .Case => {
+                n.order = orders.order_for(c, used, false)?
+                if n.order != NO_ORDER { n.order = 0 }
+                if c.has_ascii_case() { n.kind = .Call { function: calls.ascii_twin(function), args, strict, fixed } }
+            }
+            .Order => n.order = orders.order_for(c, used, true)?
+            .Sameness => n.order = orders.order_for(c, used, false)?
+            .Search => {
+                n.order = orders.order_for(c, used, false)?
+                if n.order != 0 && n.order != NO_ORDER { fail unsupported("looking for text with a collation that isn't deterministic", b.ast.position(n.start)) }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// What a node that must compare texts says when nothing tells how.
+fn no_order(k: Kind) -> Error {
+    let what: str = match k {
+        .Like { fold, .. } => if fold is .Exact { "LIKE" } else { "ILIKE" }
+        .Call { function, .. } if calls.text_need(function) is .Case => "${calls.source_of(function)}() function"
+        _ => "string comparison"
+    }
+    hinted(broken("42P22", "could not determine which collation to use for $what", 0), "Use the COLLATE clause to set the collation explicitly.")
+}
+
+/// How to sort by an expression.
+pub fn Tree.text_order(t: Tree, x: Bound) -> types.TextOrder fails { Error } {
+    let n = t.all.nodes[x.node]
+    if !is_collated(n.of) { return .Bytes }
+    if t.all.conflicts.lookup(x.node) is .Some((one, two)) {
+        let (a, c) = (t.all.collations[one].name.clone(), t.all.collations[two].name.clone())
+        let e = broken("42P21", "collation mismatch between implicit collations \"$a\" and \"$c\"", 0)
+        fail hinted(move e, "You can choose the collation by applying the COLLATE clause to one or both expressions.")
+    }
+    try { t.all.collations[n.collation].open()? } catch { e => fail value_error(e) }
+}
+
+/// The collation of a column of VALUES, or `.None` for the usual one. Its rows see no columns, so another one comes from a COLLATE or a name.
+pub fn Tree.common_collation(t: Tree, rows: [Bound]) -> Option<types.Collation> fails { Error } {
+    let found = DEFAULT
+    for x in rows {
+        let c = t.all.nodes[x.node].collation
+        if !is_collated(x.of) || c == DEFAULT || c == found { continue }
+        if found != DEFAULT { fail broken("42P21", "collation mismatch between explicit collations \"${t.all.collations[found].name}\" and \"${t.all.collations[c].name}\"", 0) }
+        found = c
+    }
+    if found == DEFAULT { .None } else { .Some(t.all.collations[found].clone()) }
+}
+
+/// The collation of an expression, if it has one and everything in it agrees.
+pub fn Tree.collation(t: Tree, x: Bound) -> Option<types.Collation> {
+    let n = t.all.nodes[x.node]
+    if !is_collated(n.of) || t.all.conflicts.contains(x.node) { return .None }
+    .Some(t.all.collations[n.collation].clone())
+}
+

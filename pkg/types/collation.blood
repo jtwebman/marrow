@@ -1,0 +1,156 @@
+/// How texts compare: by their bytes, or in the order of a language.
+namespace types
+
+/// An order of text by its name, as columns and expressions know it. `open` makes what compares.
+@derive(Eq)
+pub struct Collation {
+    pub schema: str = "pg_catalog"
+    pub name: str
+    /// What pkg/collate calls it: `de-u-ks-level2`. By bytes if it's "".
+    pub locale: str = ""
+    /// Texts are equal only if their bytes are. If not, those are that the locale takes for the same.
+    pub exact: bool = true
+}
+
+/// What sorts and compares texts. Make one for each query or index that needs it, not for each comparison.
+pub enum TextOrder {
+    Bytes
+    Language(Box<Language>)
+}
+
+pub struct Language { order: collate.Collation, exact: bool, alphabet: collate.Alphabet }
+
+/// Of the tables that say how languages sort. A database only opens with the ones its indexes were made with.
+pub const LANGUAGES: i32 = 1
+
+priv const ICU_NAME: str = "-x-icu"
+
+/// The order for everything that doesn't say another one.
+pub fn default_collation(locale: str) -> Collation { Collation { name: "default", locale: locale.clone() } }
+
+/// The one that every database has under this name.
+pub fn known_collation(name: str) -> Option<Collation> {
+    if name is "C" | "POSIX" | "ucs_basic" | "pg_c_utf8" { return .Some(Collation { name: name.clone() }) }
+    if name == "unicode" { return .Some(Collation { name: name.clone(), locale: "und" }) }
+    if !name.ends_with(ICU_NAME) { return .None }
+    let place = name[0..name.len() - ICU_NAME.len()].clone()
+    if collate.is_place(place) { .Some(Collation { name: name.clone(), locale: place }) } else { .None }
+}
+
+/// The order that a new database has if it's given this name: one that every database has, or what ICU calls a language, `de-AT` or
+/// `und-u-kn`.
+pub fn collation_for_all(name: str) -> Option<Collation> {
+    if known_collation(name) is .Some(c) { return .Some(default_collation(c.locale)) }
+    if name.is_empty() || (try collate.open(name)) is .Err(_) { .None } else { .Some(default_collation(name)) }
+}
+
+pub fn Collation.is_default(c: Collation) -> bool { c.name == "default" && c.schema == "pg_catalog" }
+
+/// Whether a value of this type in a key tells what it was. Others must be kept beside it.
+pub fn Collation.can_read(c: Collation, of: Type) -> bool { c.exact || !(of.element() ?? of).is_text() || (of.element() ?? of) is .Name }
+
+/// Only ASCII letters have two cases for it.
+pub fn Collation.has_ascii_case(c: Collation) -> bool { c.schema == "pg_catalog" && c.name is "C" | "POSIX" | "ucs_basic" }
+
+/// Whether both give the same order.
+pub fn Collation.sorts_like(c: Collation, other: Collation) -> bool { c.locale == other.locale && c.exact == other.exact }
+
+pub fn Collation.open(c: Collation) -> TextOrder fails { Error } {
+    if c.locale.is_empty() { return .Bytes }
+    let .Ok(order) = try collate.open(c.locale) else { fail .Damaged { of: .Text } }
+    .Language(Box.new(Language { alphabet: order.alphabet(), order, exact: c.exact }))
+}
+
+/// As the catalog keeps it: the name of one that every database has, or all that makes up another.
+pub fn Collation.kept(c: Collation) -> str {
+    if c.schema == "pg_catalog" { return c.name.clone() }
+    "${if c.exact { "=" } else { "~" }}${c.locale} ${c.schema.len()} ${c.schema}${c.name}"
+}
+
+/// What `kept` gave, or `.None` if this version can't have made it.
+pub fn kept_collation(text: str) -> Option<Collation> {
+    if !text.starts_with("=") && !text.starts_with("~") { return known_collation(text) }
+    let parts: Vec<str> = text.split(" ")
+    if parts.len() < 3 { return .None }
+    let head = parts[0].len() + parts[1].len() + 2
+    let of: Option<u64> = try std.num.parse_u64(parts[1])
+    let rest = text[head..text.len()].clone()
+    let .Some(cut) = of else { return .None }
+    if cut == 0 || cut >= rest.len() || rest.floor_char_boundary(cut) != cut { return .None }
+    let locale = parts[0][1..parts[0].len()].clone()
+    if !locale.is_empty() && (try collate.open(locale)) is .Err(_) { return .None }
+    .Some(Collation { schema: rest[0..cut].clone(), name: rest[cut..rest.len()].clone(), locale, exact: text.starts_with("=") })
+}
+
+/// Whether two texts can be equal without being the same.
+pub fn TextOrder.is_exact(o: TextOrder) -> bool { match o { .Bytes => true, .Language(l) => l.view().exact } }
+
+/// Of texts that a language takes for the same, plain ones come first and then it goes by bytes.
+pub fn TextOrder.compare(o: TextOrder, a: [u8], b: [u8]) -> std.Ordering {
+    match o {
+        .Bytes => a.cmp(b)
+        .Language(boxed) => {
+            let l = boxed.view()
+            let c = l.order.compare(a, b)
+            if !(c is .Equal) || !l.exact || std.bytes.eq(a, b) { return c }
+            if l.order.is_plain(a) { return .Less }
+            if l.order.is_plain(b) { return .Greater }
+            a.cmp(b)
+        }
+    }
+}
+
+/// Like `Collation.can_read`.
+pub fn TextOrder.can_read(o: TextOrder, of: Type) -> bool { o.is_exact() || !(of.element() ?? of).is_text() || (of.element() ?? of) is .Name }
+
+/// Bytes that sort like the texts, with 0 at the end and nowhere else. For a language they're the weights. If the text can't be
+/// read back from those, 1 and the text follow, and after the 0 how long that is.
+fn TextOrder.push_key(o: TextOrder, mut out: Vec<u8>, s: [u8]) {
+    let .Language(boxed) = o else {
+        push_text_key(mut out, s)
+        return
+    }
+    let l = boxed.view()
+    l.order.push_key(mut out, s)
+    if !l.exact || l.order.is_plain(s) {
+        out.push_byte(0)
+        return
+    }
+    out.push_byte(1)
+    let start = out.len()
+    push_text_key(mut out, s)
+    let len = out.len() - start
+    while len >= 0x80 {
+        out.push_byte((len & 0x7F | 0x80).to_u8())
+        len = len >> 7
+    }
+    out.push_byte(len.to_u8())
+}
+
+/// Reads what `push_key` wrote. A text that's not in there comes back empty.
+fn KeyReader.text_by(mut r: KeyReader, t: Type, flip: u64, by: TextOrder) -> str fails { Error } {
+    let .Language(boxed) = by else { return r.text(t, flip)? }
+    let l = boxed.view()
+    let key: Vec<u8> = Vec.new()
+    loop {
+        let b = r.take(t, 1, flip)?.to_u8()
+        if b == 0 { break }
+        key.push_byte(b)
+    }
+    if !l.exact { return "" }
+    if l.alphabet.read(key) is .Some(plain) { return plain }
+    let (len, shift): (u64, u64) = (0, 0)
+    loop {
+        let b = r.take(t, 1, flip)?
+        if shift > 28 { fail .Damaged { of: t } }
+        len |= (b & 0x7F) << shift
+        shift += 7
+        if b < 0x80 { break }
+    }
+    // The 0 counts too, and before the text comes 1.
+    if len == 0 || len > key.len() || key[key.len() - len] != 1 { fail .Damaged { of: t } }
+    let own = key[key.len() + 1 - len..].to_vec()
+    own.push_byte(0)
+    let r = KeyReader.new(move own)
+    r.text(t, 0)?
+}
