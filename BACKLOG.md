@@ -730,10 +730,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: psycopg, node-postgres and an ORM with OpenTelemetry show up in the log with their users and traces, with no change to the program but its settings; a random mix of users over few connections never sees another's context; and it's measured that queries without one are as fast as before.
 
 ### S4-3c2 `pg_get_constraintdef` and `pg_get_indexdef` in SQL
-- status: doing
+- status: done
 - deps: S4-3c, S4-3c1
 - do: the functions that give definitions, answered by the clerk with the statement's own snapshot, as names are. `col_description`, `obj_description` and the like say null until there's `COMMENT`.
 - done when: they give the same as stock for random tables, also in a query over all of `pg_index`.
+- note: `Reader.definition` (`pkg/catalog/objects.blood`), asked by `Client.define`, which takes more memory as a text needs it. `pg_get_functiondef` is null for a number that's no function and `0A000` for ours, which have no SQL.
 
 ### S4-3c3 System tables looked up for each row
 - status: todo
