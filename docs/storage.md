@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R37** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R37** and **R41** to **R43** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -69,15 +69,18 @@ SQLite's 2010 to 2026 corruption bug was a checkpoint and a writer disagreeing a
 
 A new database makes its log first, then `app.db-new`, flushed and renamed, so a crash leaves a whole database or none. A log without a database is taken over only if it holds no changes.
 
-Every start is the same, crash or not:
+Every start is the same, crash or not. **R43. Whatever is refused stays as it was, byte for byte,** with every file beside it: first come all the checks, and only then the first write. So `find_store` does steps 1 to 4 and changes nothing, and `begin` does the rest. In between, whoever uses the store looks at its **stamp**, up to 1 KB in the header that's given when the database is made and never changes. It can't be kept in a table, because after a crash that may be only in the log. A backup is checked the same way before it's unpacked, except for its pages.
+
 
 1. Lock `app.db`. If someone has it, fail with "in use".
-2. Read both header copies and take the valid one written last. Then write both again, flushing after each, before anything may be reused, because after a failed flush what we just read may exist only in the system's memory. **R19. If only one copy is valid, rewrite the damaged one first;** otherwise start with the one written last, since the other is surely on disk. The model found this: rewriting the only good copy first lets a second power cut destroy both.
+2. Read both header copies and take the valid one written last. Read the checkpoint's lists. Once all checks have passed, write both copies again, flushing after each, before anything may be reused, because after a failed flush what we just read may exist only in the system's memory. **R19. If only one copy is valid, rewrite the damaged one first;** otherwise start with the one written last, since the other is surely on disk. The model found this: rewriting the only good copy first lets a second power cut destroy both.
 3. Follow the log from `B`. Stop at the first batch that isn't valid or doesn't chain to the one before.
 4. **R9. Tell a torn end from damage.** Batches and epoch starts say how much was already flushed. If any of them proves more than we can read, confirmed data is damaged: refuse to open and say so, and never quietly cut the log short. The limit: if the very last batch is damaged and nothing later vouches for it, it looks the same as a torn write.
 5. **R10. Don't trust the log's end until it's really on disk.** After a killed process, or a failed flush, we may be reading the system's memory, not the disk. Only ordinary batches prove what was flushed, because they're written only once an opening has fully finished. An epoch start doesn't: it may itself be only in memory. Every batch past the proven point is copied, never rewritten where it is.
-6. **R11. Start a new epoch, in two flushes.** Write the copies in a new region and flush. Then write the epoch start, which says which LSN it continues from and where the copies end, and flush again before accepting work. With one flush for both, a power cut could keep the start and lose the copies. Leftover batches from before have an old epoch, so they can never join the log later. That includes leftovers of an opening that was itself cut short: the next one may not see it and pick the same count, but its random bits differ. The checkpoint header names its epoch, so an old epoch start can be reused with the rest of the log before `B`.
+6. The first writes: the headers, as step 2 says. **R11. Then start a new epoch, in two flushes.** Write the copies in a new region and flush. Then write the epoch start, which says which LSN it continues from and where the copies end, and flush again before accepting work. With one flush for both, a power cut could keep the start and lose the copies. Leftover batches from before have an old epoch, so they can never join the log later. That includes leftovers of an opening that was itself cut short: the next one may not see it and pick the same count, but its random bits differ. The checkpoint header names its epoch, so an old epoch start can be reused with the rest of the log before `B`.
 7. Replay. Old versions that replay makes again keep the same place (R22). Then undo every transaction with no commit or finished rollback, using its history, and finish the cleaning of those that committed. **R36. This isn't logged as far back as replay went, and is safe with the checkpoint after it.** If it's cut short, the next opening replays the same log and does it again, so opening needs no room for more log on a full disk. What a transaction did before the checkpoint is undone after that new one, and logged, so another crash partway carries on where it stopped. **R20. An undo record holds the restored row itself,** because its history may be gone by the time it's replayed. **R37. Replay never needs an old version that it didn't make again itself, unless the transaction is unfinished at the end of the log.** The checkpoint may have saved one page before a transaction's change and the next after it, so replay makes only some of its old versions again. Those it doesn't are on disk only if the transaction was unfinished when that checkpoint was written (R4). So replay notes where there's a gap between two it made, and doesn't look the missing ones up to find its way.
+
+Damage in a page or an old version that replay needs shows only in step 7, after the first writes. Those keep the checkpoint and the log, so nothing is lost, and the next try finds the same damage.
 
 **R12. A missing or foreign log is an error,** and so is a missing history file that undo needs. Copying `app.db` without its log would silently lose commits, so opening fails with a clear message. A separate salvage command can open what's there.
 
@@ -104,7 +107,7 @@ A **write** to the data file or history that fails because the disk is full stop
 - **Commit list:** which transactions are unfinished, and where in the log the others committed. Kept in memory only. After a restart, everything still in the tables is committed, so the list starts empty.
 - **Reading:** take the row if its transaction is ours or committed before our snapshot. Otherwise follow history back until one is. The transaction is looked up while the row's page is locked: if it's rolling back, it could otherwise undo the row and end in between, and look committed.
 - **Our own changes always show,** also those the same statement just made. So a statement that reads what it changes must work out all its new rows first, and an open cursor must be read to its end before its table is changed.
-- **Writing:** if the row's last change isn't finished and isn't ours, wait for that transaction, and for its flush once it commits (R3). If it committed after our snapshot, read committed takes hold of the row (`Write.Lock`) and looks at the new version again, and repeatable read fails with `40001`.
+- **Writing:** if the row's last change isn't finished and isn't ours, wait for that transaction, and for its flush once it commits (R3). If it committed after our snapshot, read committed finds out what became of the row (below) and looks at it again, and repeatable read fails with `40001`.
 - **Row locks** are the unfinished change itself. Locks without a change (`FOR UPDATE`) are kept in memory only, since a crash ends every transaction anyway.
 - **Deadlocks:** a transaction waits for one other at a time, so before waiting we follow the chain. If it leads back to us, fail with `40P01`. Going back to a savepoint gives rows back, so everyone who waits for that transaction then looks again; otherwise they'd wait for nothing, and could look like part of a deadlock.
 - **Rollback and savepoints:** walk the transaction's history backwards, undoing each change and logging the undo.
@@ -121,6 +124,16 @@ Under the leaf's lock: check who changed the row last, work out where the next o
 - **History's order follows the log's:** the old version is in memory before its record enters the log. So "flush the history up to LSN x" means: read the log's end, then write out every block with unfinished changes. A page with a later LSN waits for the next flush (R4).
 - **Every record names the change before it,** and an undo record names the next one to undo. So replay knows how far each transaction got from the log alone, even if the checkpoint's list of transactions is newer than the place replay starts.
 - **A deleted row leaves a marker** in the leaf: just its last change. It's removed when nobody can see the row any more.
+
+### Rows that move to another key
+
+An update that changes a row's primary key deletes it under the old key and inserts it under the new one. Whoever waited for the row, or still sees the old version, must be able to follow it, as Postgres does.
+
+- **R41. The marker of a moved row holds the key it went to** (`Write.Move`). It's an ordinary part of the row, so the log, replay, history, undo and backups carry it like any other, and it goes when the marker goes. An ordinary delete leaves no key.
+- **R42. The insert under the new key is the transaction's very next change after the move.** So its history record names the marker's as the change before it. That tells it from other rows that came through the same key, also in the same transaction. Long values are therefore stored before the row leaves its old key.
+- **Following a row** (`Store.trace`, `pkg/store/trail.blood`) takes two snapshots: one that shows the row under the key we know, and a new one. It goes back through the key's versions from the newest one, passing over whatever the new snapshot doesn't show, until it meets the version we know. The last thing it saw before that is what happened first: nothing or a change (the row is still here), a delete, or a move. After a move it goes on under the new key in the same way, down to the version that this move brought. Another row that has taken the old key is therefore never mistaken for ours.
+- **Nothing it needs can be gone,** because the first snapshot is still held (R13), and everything it reads is newer than that. It keeps its place when it has to stop.
+- **It costs one look into history for each change since the first snapshot,** and only for rows that someone changed under us. A row that went back and forth between two keys many times in between makes it read the same versions again for every move.
 
 ### Cleaning up after a commit
 
@@ -196,8 +209,8 @@ The caller sets the query aside and tries the same step again when told to. Help
 `pkg/catalog` keeps schemas and tables as rows in a tree of their own, so making and changing them is transactional like everything else.
 
 - **It's the first tree of every database:** tree 1, whose root is page 0. The first opening makes it in one transaction, with the schema `public`. A crash in the middle leaves an empty database, and the next opening does it again.
-- **One tree holds everything,** and the start of a key says what kind of row it is: the format, schemas by name, tables and indexes by schema and name, everything about one table together, and the names of constraints. `pkg/catalog/layout.blood` lists them.
-- **Versions:** later versions can add columns to the end of a row and new kinds of rows without changing the format. Anything else raises the format number. **Until version 1.0 only a database of the very same format is opened,** and there's no code that converts older ones: any other is refused before anything in it changes (`0A000`), and people move their data with a dump. The file's header has a format number of its own, with the same rule.
+- **One tree holds everything,** and the start of a key says what kind of row it is: schemas by name, tables and indexes by schema and name, everything about one table together, and the names of constraints. `pkg/catalog/layout.blood` lists them.
+- **Versions:** later versions can add columns to the end of a row and new kinds of rows without changing the format. Anything else raises the format number. **Until version 1.0 only a database of the very same format is opened,** and there's no code that converts older ones: any other is refused before anything in it changes (`0A000`, R43), and people move their data with a dump. The catalog's format, the version of the tables that say how languages sort, and the default collation are in the stamp in the file's header. The file has a format number of its own beside it, with the same rule.
 - **Defaults and checks are kept as their author wrote them,** together with the time, time zone and date order their literals were read with, so `'now'` or `'01/02/2026'` keep meaning what they did. The rules of a time zone with a name come from the Marrow that opens the file, though: if a country changes its clocks, a default such as `'2030-07-01 12:00 Europe/Paris'` follows once Marrow knows. Stored times never change, because they're kept in UTC.
 - **A table's stamp** is a new object number each time anything about it changes, kept beside its name. A cached definition counts only if its stamp is what the snapshot shows, so nobody ever uses a wrong one.
 - **Statements that change tables look at what there is now,** not at what the transaction's snapshot shows, as in Postgres. They lock what they find, and look again with a new snapshot if a lock was new. Creating a table holds its schema together with others; dropping a schema holds it and its tables alone.
@@ -253,7 +266,8 @@ What this costs: a new, empty database takes about 9 MB: 5 for the log, 3 for hi
 **What it doesn't cover:**
 
 - **File systems that never write in place** (btrfs, ZFS, APFS) and some quotas can refuse to write over our own zeros. For pages and history that's an ordinary full disk: the checkpoint fails and is tried again. In the log it stops writes until the database is opened again. Nothing is lost.
-- **A rollback can need more pages than it gives back,** if others have filled the room its rows left. When even the last of the reserve is gone it fails with `53100` and can be tried again once there's room. Nothing is lost, and its rows stay locked until then.
+- **A rollback can need more pages than it gives back,** if others have filled the room its rows left. When even the last of the reserve is gone the statement fails with `53100`. Nothing is lost.
+- **A rollback that can't go on,** for want of room or because a page or an old version can't be read, isn't the session's any more: `Desk.hand_over` gives the transaction to the cleaner, which goes on with it as soon as it can, and tries again about once a second. One that can't be undone holds up neither the others nor cleaning. The session gets a new transaction at once, or its next statement would commit what's half undone. After a failed `ROLLBACK TO` the whole block has failed. The rows stay locked until they're undone. If nothing may be written any more, that's when the database is opened again.
 - **The deletes' own history is 2 MB.** A transaction that deletes more than that at once is refused, so delete in smaller parts. If long transactions keep it all in use, deletes have to wait for one of them to end.
 - **One block that's still needed keeps the room of its whole history file,** up to 64 MB, because a place is never used twice (R18).
 - **Every crash while opening** on a full disk uses up a little of the log. There's surely room for one, and usually for several.
@@ -287,7 +301,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 | All or nothing, even across a power cut | R4, R17, R20, R37, recovery's undo, one commit record |
 | Creating and changing tables too | The catalog is ordinary rows, and whole trees are made and dropped with the transaction (R29 to R31) |
 | A commit that breaks a rule changes nothing | Checked before the commit record; rollback uses history |
-| Read committed and repeatable read | Snapshots, history, R3, R13, R14 |
+| Read committed and repeatable read | Snapshots, history, R3, R13, R14, R41, R42 |
 | Refuse levels we don't have | Not storage's job: S2-7 and S3-4 |
 | Confirmed means on disk | R1, R2, R10 |
 | A failed flush stops writes | "What a failed flush does" |

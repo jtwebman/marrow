@@ -318,3 +318,69 @@ test "queries together may only take as much disk space as the options say" {
         std.test.assert_eq("the first ones", asked(mut c, "select a from wide order by b, a desc limit 2"), "4095/4094")
     }
 }
+
+/// A rollback whose `nth` read fails, or a connection that closes then. Returns whether it was told.
+priv fn undo_badly(closes: bool, nth: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Control, std.test.Asserts } fails { expr.Error } {
+    let label = "closes: $closes, read $nth"
+    let code = ""
+    {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        fill_wide(mut c)?
+        let _ = c.run("create table t (a int primary key, b int); insert into t values (0, 100), (1, 100)")?
+        {
+            let other = db.connect()?
+            defer other.close()
+            let _ = other.run("begin; update t set b = b - 1000 where a = 0; update wide set b = b || a")?
+            let _ = c.run("select a, b from wide order by b")?
+            faultdisk.Control.arm(.ReadError, nth, 1)
+            if !closes { code = asked(mut other, "rollback") }
+            if !closes { std.test.assert_eq("$label: next", asked(mut other, "insert into t values (${10 + nth}, 0)"), "INSERT 0 1") }
+        }
+        faultdisk.Control.disarm()
+        std.test.assert_eq("$label: rows are free", asked(mut c, "update t set b = b where a = 0"), "UPDATE 1")
+        std.test.assert_eq("$label, told '$code'", asked(mut c, "select sum(b) from t"), "200")
+    }
+    let db = open("app.db", FEW)?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    std.test.assert_eq("$label, told '$code', opened again", asked(mut c, "select sum(b) from t"), "200")
+    std.test.assert_eq("$label, told '$code', wide", asked(mut c, "select count(*) from wide where b like '%wide '"), "4096")
+    code == "58030"
+}
+
+test "a connection that can't roll back leaves nothing half undone, and no rows locked" {
+    let told = 0u64
+    for closes in [false, true] {
+        for nth in [1u64, 2, 20, 200] {
+            provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } { if undo_badly(closes, nth)? { told += 1 } }
+        }
+    }
+    std.test.assert_eq("$told were told", told >= 2, true)
+}
+
+test "who waits for a row tries to undo what holds it, even if that failed before" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { lock_wait_ms: 60_000, ..FEW })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        fill_wide(mut c)?
+        let _ = c.run("create table t (a int primary key, b int); insert into t values (0, 100), (1, 100)")?
+        let other = db.connect()?
+        defer other.close()
+        let _ = other.run("begin; update t set b = b - 1000 where a = 0; update wide set b = b || a")?
+        let _ = c.run("select a, b from wide order by b; select * from t")?
+        let _ = db.house.desk.take_troubles()
+        // The next tick isn't due when it starts to wait, so it has to wake up for that.
+        let _ = db.tick(std.sys.Clock.now() + SECOND)
+        db.house.desk.hand_over(db.house.store, mut other.line.talk.client.txn)
+        faultdisk.Control.arm(.ReadError, 1, 1)
+        std.test.assert_eq("changes it", asked(mut c, "update t set b = b where a = 0"), "UPDATE 1")
+        std.test.assert_eq("the cleaner failed first", db.house.desk.take_troubles().len(), 1)
+        std.test.assert_eq("sum", asked(mut c, "select sum(b) from t"), "200")
+    }
+}

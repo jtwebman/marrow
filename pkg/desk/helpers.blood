@@ -179,10 +179,16 @@ pub struct Sweeper {
     priv due: Vec<Ticket>
     priv new: Vec<Ticket>
     priv progress: Option<store.Progress>
+    /// The transaction it's undoing, which a session had to leave.
+    priv left: Option<store.Txn>
+    /// Those it couldn't undo either. They hold up neither the others nor cleaning, which may be what makes room for them.
+    priv stuck: Vec<store.Txn>
+    /// It's done with undoing for now.
+    priv is_cleaning: bool
 }
 
 pub fn Sweeper.new(s: store.Store, move cleaner: store.Cleaner) -> Sweeper {
-    Sweeper { worker: store.Worker.new(s.page_size(), 16), cleaner, due: [], new: [], progress: .None }
+    Sweeper { worker: store.Worker.new(s.page_size(), 16), cleaner, due: [], new: [], progress: .None, left: .None, stuck: [], is_cleaning: false }
 }
 
 pub fn Desk.sweep_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper, waits: bool) -> Turn needs { std.sys.Fs } {
@@ -192,9 +198,19 @@ pub fn Desk.sweep_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w:
     match d.look(CLEANER) {
         // It asked for something itself, and will be nudged.
         .Wait => return .Did
-        .Not { why } => { let _ = d.give_up(s, b, mut w, why) }
+        .Not { why } => {
+            let _ = d.give_up(s, b, mut w, why)
+            w.progress = .None
+            w.is_cleaning = false
+            if std.mem.take(mut w.left) is .Some(t) {
+                w.stuck.push(t)
+                if !d.sweep(s, b, mut w) { return .Did }
+            }
+        }
         .Go | .Old { .. } => {
-            if std.mem.take(mut w.progress) is .Some(p) { w.worker.go_on(p) }
+            if std.mem.take(mut w.progress) is .Some(p) { w.worker.go_on(p) } else if d.may_retry.swap(0, .AcqRel) != 0 {
+                while (try w.stuck.pop()) is .Ok(t) { d.left.with { mut all => all.push(t) } }
+            }
             if !d.sweep(s, b, mut w) { return .Did }
         }
     }
@@ -202,8 +218,40 @@ pub fn Desk.sweep_turn<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w:
     .Did
 }
 
+/// Rolls back what sessions had to leave. False if it waits for something.
+priv fn Desk.undo_left<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper) -> bool needs { std.sys.Fs } {
+    loop {
+        if w.left.is_none() { w.left = d.left.with { mut all => (try all.pop()).ok() } }
+        let .Some(taken) = std.mem.take(mut w.left) else { return true }
+        let t = taken
+        match try d.roll_back(s, b, mut w.worker, mut t) {
+            .Ok(_) => { let _ = d.left_count.fetch_sub(1, .AcqRel) }
+            .Err(stop) => {
+                w.left = .Some(t)
+                match d.help_sweeper(s, b, mut w, stop) {
+                    .Go => ()
+                    .Wait => return false
+                    .Not { .. } => if std.mem.take(mut w.left) is .Some(x) { w.stuck.push(x) }
+                }
+            }
+        }
+    }
+}
+
 /// False if it waits for something.
 priv fn Desk.sweep<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper) -> bool needs { std.sys.Fs } {
+    loop {
+        if !w.is_cleaning && !d.undo_left(s, b, mut w) { return false }
+        w.is_cleaning = true
+        if !d.clean_up(s, b, mut w) { return false }
+        w.is_cleaning = false
+        // More may have come while it waited.
+        if d.left.with({ mut all => all.is_empty() }) { return true }
+    }
+}
+
+/// False if it waits for something.
+priv fn Desk.clean_up<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper) -> bool needs { std.sys.Fs } {
     loop {
         let oldest = s.unread()
         match try s.clean(mut w.worker, mut w.cleaner) {
@@ -268,9 +316,9 @@ priv fn Desk.wait_for_room(d: Desk, mut w: Sweeper, rank: Option<store.Rank>) ->
     .Wait
 }
 
-/// Tries again after the next nudge.
+/// Tries again after the next nudge. Those who need memory only hear of it if cleaning is what failed.
 priv fn Desk.give_up<B: ?Discard + Bell>(d: Desk, s: store.Store, b: B, mut w: Sweeper, why: Trouble) -> After {
-    for t in std.mem.take(mut w.due) { d.answer(b, t, .Not { why: why.clone() }) }
+    if w.left.is_none() { for t in std.mem.take(mut w.due) { d.answer(b, t, .Not { why: why.clone() }) } }
     d.trouble(s, b, why)
     .Not { why: why.clone() }
 }

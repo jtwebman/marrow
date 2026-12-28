@@ -11,6 +11,7 @@ import time
 from collections import Counter
 
 import join_scripts
+import moved_scripts
 import types_diff
 from types_diff import read, write
 
@@ -441,8 +442,8 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3
-    return CHOSEN + RETURNING + join_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [moved_scripts.script]
+    return CHOSEN + RETURNING + join_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -584,7 +585,8 @@ def loose(answer):
 def alike(statement, a, b):
     """Whether two answers say the same, as far as a statement settles it."""
     if "\t@" in a or "\t@" in b:
-        return a == b
+        # Whoever waited changed its rows in its own order.
+        return [rows_sorted(x) for x in re.split(r"(?=\t@\d\t)", a)] == [rows_sorted(x) for x in re.split(r"(?=\t@\d\t)", b)]
     if a == b:
         return True
     if "order by" not in statement and rows_sorted(a) == rows_sorted(b) or plain(a) == plain(b):
@@ -619,7 +621,7 @@ def allowed(statement, a, b):
         return b.split("\t")[2]
     if b.startswith("err\t54000\tindex row size"):
         return "a key that's too long"
-    if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith("ok"):
+    if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith(("ok", "err\t2202E")):
         return "arrays of two kinds of text"
     if a.startswith("err\t2202E") and b.startswith("err\t2202E"):
         return "the first of two mistakes in subscripts"
@@ -644,8 +646,6 @@ def allowed(statement, a, b):
     own = [re.split(r"\t@\d\t", x)[0] for x in (a, b)]
     if own[0] == own[1] and max(len(won[0]), len(won[1])) > 1:
         return "either of two that waited may go first"
-    if re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", a) == re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", b):
-        return "a row that was put back is still the same row"
     return "goes by the order of rows" if goes_by_order(statement, a, b) else ""
 
 

@@ -1,0 +1,141 @@
+/// Finding out what became of a row that others have changed since a snapshot, also if they moved it to another key.
+namespace store
+
+/// How far the search for one row has come.
+pub struct Trail {
+    /// Where the row is, or was last.
+    pub key: Vec<u8>
+    /// Its bytes, once it's found.
+    pub row: Vec<u8>
+    /// The move that brought it to `key`, as the version that it left. Nothing for the key where the search began.
+    priv came: Option<Behind>
+    /// The version to look at next, if it isn't the newest.
+    priv behind: Option<Behind>
+    /// The transaction whose changes to the row are passed over. It may have been undone meanwhile.
+    priv hidden: u64
+    priv fate: Fate
+}
+
+/// What became of the row, going by the versions seen so far.
+priv enum Fate { Open, Here, Gone, Left { to: Vec<u8>, by: Behind } }
+
+@derive(Copy)
+priv enum Clue { Elsewhere, Broken, Found, Back { behind: Behind } }
+
+/// How many versions to look at before others get a turn.
+priv const VERSIONS: u64 = 256
+
+pub fn Trail.new(key: [u8]) -> Trail { Trail { key: key.to_vec(), row: [], came: .None, behind: .None, hidden: 0, fate: .Open } }
+
+/// Whether someone has changed the row, once it's found, in a way that `now` doesn't show.
+pub fn Trail.is_held(z: Trail) -> bool { z.hidden != 0 }
+
+/// Finds the row that `was` shows under the trail's key as `now` shows it, and says whether it's still there. Changes of
+/// transactions that aren't over don't count, not even the caller's own. If it stops, do it again with the same trail.
+///
+/// Both snapshots must be held: then no version in between is gone.
+pub fn Store.trace(s: Store, mut w: Worker, was: Snapshot, now: Snapshot, tree: Tree, mut z: Trail) -> bool fails { Stop } {
+    let got = try s.trace_on(mut w, View { at: was, txn: 0 }, View { at: now, txn: 0 }, tree, mut z)
+    if got is .Err(stop) { fail s.or_late(was, stop) }
+    s.still_holds(was)?
+    got?
+}
+
+priv fn Store.trace_on(s: Store, mut w: Worker, was: View, now: View, tree: Tree, mut z: Trail) -> bool fails { Stop } {
+    for _ in 0..VERSIONS {
+        let look = if z.behind is .Some(b) { s.look_back(mut w, was, now, tree, b, mut z)? } else { s.look_first(mut w, was, now, tree, mut z)? }
+        if look is .Back { behind } {
+            z.behind = .Some(behind)
+            continue
+        }
+        match std.mem.replace(mut z.fate, .Open) {
+            .Here => return true
+            .Gone => return false
+            .Left { to, by } => {
+                z.key = move to
+                z.came = .Some(by)
+                z.behind = .None
+                z.hidden = 0
+            }
+            // `now` shows who moved the row, so it shows the row too.
+            .Open => fail .HistoryLost { at: (z.came ?? by_nobody()).at }
+        }
+    }
+    fail .Again
+}
+
+priv fn by_nobody() -> Behind { Behind { at: row.Past { file: 0, offset: 0 }, txn: 0 } }
+
+/// Looks at the newest version, in the leaf.
+priv fn Store.look_first(s: Store, mut w: Worker, was: View, now: View, tree: Tree, mut z: Trail) -> Clue fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let tries: u64 = 0
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(z.key), 0, mut tries)? else { fail .Again }
+        match (frames[at.frame].body.with { mut b => try s.look_first_in(b, at.page, was, now, tree, mut z) }) {
+            .Ok(.Elsewhere) => s.lost(tree, .At(z.key), mut tries)?
+            .Ok(.Broken) | .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
+            .Ok(look) => {
+                s.pager.cache.touch(at.frame)
+                return look
+            }
+        }
+    }
+}
+
+priv fn Store.look_first_in(s: Store, b: Body, page: u64, was: View, now: View, tree: Tree, mut z: Trail) -> Clue fails { node.Fault } {
+    if !b.is_in(page, tree, 0) { return .Elsewhere }
+    match row_in(b.bytes, z.key)? {
+        .Outside => .Elsewhere
+        .Row { body, .. } => s.judge(was, now, mut z, body)
+        .None | .Elsewhere | .Broken => .Broken
+    }
+}
+
+/// Looks at an older version, in history.
+priv fn Store.look_back(s: Store, mut w: Worker, was: View, now: View, tree: Tree, behind: Behind, mut z: Trail) -> Clue fails { Stop } {
+    let bytes = s.read_old(mut w, behind.at)?
+    let look = s.look_back_in(was, now, tree, behind, bytes, mut z)
+    w.draft.old = bytes
+    w.draft.old_at = .Some(behind.at)
+    if look is .Broken { fail .HistoryLost { at: behind.at } }
+    look
+}
+
+priv fn Store.look_back_in(s: Store, was: View, now: View, tree: Tree, behind: Behind, bytes: [u8], mut z: Trail) -> Clue {
+    let .Some(o) = Old.read(bytes, behind.at, s.pager.file.database) else { return .Broken }
+    let .Row { tree: t, key, body, .. } = o.what else { return .Broken }
+    if o.txn != behind.txn || t.id != tree.id || key != z.key.view_of() { return .Broken }
+    // Made right after the row left its last key: the change that brought it here (R42).
+    if z.came is .Some(c) && c.txn == o.txn && o.prev == .Some(c.at) { return .Found }
+    s.judge(was, now, mut z, body)
+}
+
+/// Takes one version into account. `.Found` if the search needn't go back any further.
+priv fn Store.judge(s: Store, was: View, now: View, mut z: Trail, body: [u8]) -> Clue {
+    let .Ok(change) = try row.change_of(body) else { return .Broken }
+    let .Some(c) = change else {
+        if z.came.is_some() { return .Broken }
+        z.stays(body)
+        return .Found
+    }
+    let is_shown = c.txn != z.hidden && s.sees(now, c.txn)
+    if !is_shown { z.hidden = c.txn } else if c.deleted {
+        let .Some(at) = c.past else { return .Broken }
+        let .Ok(to) = try row.moved_to(body) else { return .Broken }
+        z.fate = if to is .Some(key) { .Left { to: key.to_vec(), by: Behind { at, txn: c.txn } } } else { .Gone }
+    } else { z.stays(body) }
+    if z.came is .Some(m) {
+        // The first change to a key that had nothing.
+        if c.txn == m.txn && c.past.is_none() { return .Found }
+    } else if is_shown && s.sees(was, c.txn) { return .Found }
+    let .Some(at) = c.past else { return .Broken }
+    .Back { behind: Behind { at, txn: c.txn } }
+}
+
+/// A row that's there, unless a newer version says that it's gone or that another one is.
+priv fn Trail.stays(mut z: Trail, body: [u8]) {
+    if !(z.fate is .Open) { return }
+    z.fate = .Here
+    z.row = body.to_vec()
+}
