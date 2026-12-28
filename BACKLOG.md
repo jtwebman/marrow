@@ -797,7 +797,9 @@ Before step 5, because everything should work before we test connections and spe
 - done when: each gives the same as stock for random documents, and reading one field of a 10 MB document reads only the pages it needs.
 
 ### S6-11 Window functions
-- status: todo
+- status: doing
+- landed 2026-12-28: `OVER`, `WINDOW`, every frame, the ranking functions, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and aggregates over windows. How: `docs/queries.md`, "Window functions".
+- left: `IGNORE NULLS` (`0A000` until then), taking rows out of `sum`, `count` and `avg` when a frame moves on, `min` and `max` of moving frames without adding up again, and `row_number() <= n` without sorting everything.
 - deps: S6-2
 - do: `OVER`, `WINDOW`, every frame, and the built-in functions.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with partitions that don't fit in memory.

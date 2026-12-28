@@ -1,0 +1,158 @@
+/// Window functions beside the simplest way to work them out, in little memory, and over partitions that don't fit in it.
+namespace sql_diff
+
+/// A window by what it says. The ends are so many rows, groups or values away from the current one.
+priv struct Framed { by_key: bool, order: Ordering, unit: str, start: Option<i64>, end: Option<i64>, without: str }
+
+@derive(Copy, Eq)
+priv enum Ordering { Tied, Whole, Number }
+
+/// A row in its partition, and how many groups of peers are before its own.
+priv struct Seat { row: Row, group: i64 }
+
+priv fn end_text(x: Option<i64>, is_start: bool) -> str {
+    let .Some(n) = x else { return if is_start { "unbounded preceding" } else { "unbounded following" } }
+    if n < 0 { "${-n} preceding" } else if n == 0 { "current row" } else { "$n following" }
+}
+
+priv fn Ordering.text(o: Ordering) -> str { match o { .Tied => "x", .Whole => "x desc, id", .Number => "id" } }
+
+priv fn order_of_rows(o: Ordering, a: Row, b: Row) -> std.Ordering {
+    match o {
+        .Tied => a.x.cmp(b.x)
+        .Whole => if a.x != b.x { b.x.cmp(a.x) } else { a.id.cmp(b.id) }
+        .Number => a.id.cmp(b.id)
+    }
+}
+
+priv fn seats_of(f: Framed, rows: [Row]) -> Vec<Vec<Seat>> {
+    let parts: Vec<Vec<Row>> = if f.by_key { by_key(rows) } else if rows.len == 0 { [] } else { [rows.to_vec()] }
+    let out: Vec<Vec<Seat>> = []
+    for part in parts {
+        let sorted = part.clone()
+        sorted.sort_by { a, b => order_of_rows(f.order, a, b) }
+        let seats: Vec<Seat> = []
+        for row in sorted {
+            let group = if seats.is_empty() { 0i64 } else {
+                let last = seats[seats.len() - 1]
+                last.group + (if order_of_rows(f.order, last.row, row) is .Equal { 0i64 } else { 1i64 })
+            }
+            seats.push(Seat { row, group })
+        }
+        out.push(move seats)
+    }
+    out
+}
+
+/// The rows in the frame of row `i`, by what the frame says of each of them.
+priv fn frame_of(f: Framed, all: [Seat], i: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for j in 0..all.len {
+        let far = match f.unit {
+            "rows" => j.to_i64() - i.to_i64()
+            "groups" => all[j].group - all[i].group
+            _ => if f.order is .Number { all[j].row.id - all[i].row.id } else { all[j].row.x - all[i].row.x }
+        }
+        let is_in = far >= (f.start ?? std.i64.MIN) && far <= (f.end ?? std.i64.MAX)
+        let is_out = match f.without {
+            "current row" => i == j
+            "group" => all[i].group == all[j].group
+            "ties" => all[i].group == all[j].group && i != j
+            _ => false
+        }
+        if is_in && !is_out { out.push(all[j].row.clone()) }
+    }
+    out
+}
+
+priv fn id_at(all: [Row], i: i64) -> str { if i >= 0 && i < all.len.to_i64() { "${all[i.to_u64()].id}" } else { "\\N" } }
+
+priv fn framed(f: Framed, rows: [Row]) -> Asked {
+    let want: Vec<str> = []
+    for all in seats_of(f, rows) {
+        let sorted: Vec<Row> = []
+        for x in all { sorted.push(x.row.clone()) }
+        for i in 0..all.len() {
+            let own = frame_of(f, all, i)
+            let (sum, low): (i64, Option<i64>) = (0, .None)
+            for y in own { sum += y.id; low = .Some(std.num.min(low ?? y.x, y.x)) }
+            let first_peer = 0u64
+            while all[first_peer].group != all[i].group { first_peer += 1 }
+            let line = "\t${all[i].row.id}\t${if own.is_empty() { "\\N" } else { "$sum" }}\t${own.len()}\t${key_text(low)}\t${first_peer + 1}\t${all[i].group + 1}"
+            if !(f.order is .Tied) {
+                let ids: Vec<str> = []
+                for y in own { ids.push("${y.id}") }
+                let list: str = if own.is_empty() { "\\N" } else { "{${std.text.join(ids, ",")}}" }
+                let ahead: str = if i + 3 < sorted.len() { "${sorted[i + 3].id}" } else { "-1" }
+                line.push("\t$list\t${id_at(own, 0)}\t${id_at(own, own.len().to_i64() - 1)}\t${id_at(own, 1)}\t${id_at(sorted, i.to_i64() - 2)}\t$ahead\t${id_at(sorted, i.to_i64() + 1 - all[i].row.x)}\t${i + 1}")
+            }
+            want.push(line)
+        }
+    }
+    let inside = "${if f.by_key { "partition by k " } else { "" }}order by ${f.order.text()} ${f.unit} between ${end_text(f.start, true)} and ${end_text(f.end, false)}${if f.without.is_empty() { "" } else { " exclude ${f.without}" }}"
+    let more = if f.order is .Tied { "" } else { ", array_agg(id) over w, first_value(id) over w, last_value(id) over w, nth_value(id, 2) over w, lag(id, 2) over w, lead(id, 3, -1) over w, lag(id, x - 1) over w, row_number() over w" }
+    Asked { query: "select id, sum(id) over w, count(w) over w, min(x) over w, rank() over w, dense_rank() over w$more from l window w as ($inside)", want, is_ordered: false }
+}
+
+priv fn sign_of(x: Option<i64>, none: i64) -> i64 { if x is .Some(n) { std.num.clamp(n, -1, 1) } else { none } }
+
+priv fn some_frame(mut r: std.rand.Rng) -> Framed {
+    let order = [Ordering.Tied, .Whole, .Number][r.below(3)]
+    let unit: str = match order { .Tied => ["range", "groups"][r.below(2)], .Whole => ["rows", "groups"][r.below(2)], .Number => ["range", "groups", "rows"][r.below(3)] }
+    loop {
+        let start: Option<i64> = if r.below(3) == 0 { .None } else { .Some(r.below(9).to_i64() - 5) }
+        let end: Option<i64> = if r.below(3) == 0 { .None } else { .Some(r.below(9).to_i64() - 3) }
+        if sign_of(start, -2) > sign_of(end, 2) { continue }
+        let without: str = ["", "", "", "current row", "group", "ties"][r.below(6)]
+        return Framed { by_key: r.below(2) == 0, order, unit: unit.clone(), start, end, without: without.clone() }
+    }
+}
+
+priv fn frame_randomly(seed: u64, mut spilled: u64) needs { std.test.Asserts } fails { Bug } {
+    let r = std.rand.seeded(std.hash.mix64(seed + 99))
+    let rows = rows_for(mut r, [0u64, 1, 60, 150][r.below(4)], [1u64, 5, 50][r.below(3)])
+    let say: Vec<str> = []
+    fill_table(mut say, "l", mut rows, r.below(2) == 0, [0u64, 10, 300][r.below(3)])
+    let all: Vec<Asked> = []
+    for _ in 0..8 { all.push(framed(some_frame(mut r), rows)) }
+    ask_all(seed, mut r, say, all, mut spilled)?
+}
+
+test "window functions give what the simplest way finds, however little memory there is" (seed: u64) {
+    let spilled: u64 = 0
+    for n in seed * 10..seed * 10 + 10 { frame_randomly(n, mut spilled)? }
+    assert spilled > 5
+}
+
+test "a partition that doesn't fit in memory is worked on within it" {
+    let half = ROWS / 2
+    let sum = ROWS * (ROWS - 1) / 2
+    let queries = [
+        ("select count(*), sum(n), min(length(w)) from (select ntile(2) over (order by w) n, w from a) q", "\t|\t$ROWS\t${half + 2 * half}\t301")
+        ("select sum(p * ${ROWS - 1}), sum(c) from (select percent_rank() over (order by id) p, count(w) over () c from a) q", "\t|\t$sum\t${ROWS * ROWS}")
+        ("select count(*) from (select id, lag(id, id % 700) over (order by id) l, w from a) q where l = id - id % 700 and w > 'w'", "\t|\t$ROWS")
+        ("select count(*), max(l) from (select last_value(id) over (order by id rows between unbounded preceding and unbounded following) l, w from a) q where w > 'w'", "\t|\t$ROWS\t${ROWS - 1}")
+    ]
+    for (query, want) in queries {
+        provide { std.sys.MemFs, NoOne } {
+            let (said, most, spilled) = join_big(query, .Some(0))?
+            std.test.assert_eq("$query: $said", said, want)
+            std.test.assert_eq("memory: $most", most <= SHARE + SHARE / 10, true)
+            std.test.assert_eq("tapes: $spilled", spilled >= 2, true)
+        }
+    }
+}
+
+test "what only looks at rows nearby takes little memory, however long the partition is" {
+    let sum = ROWS * (ROWS - 1) / 2
+    let queries = [
+        "sum(k) over (order by k)", "count(w) over (order by k rows 3 preceding)", "max(w) over (order by k rows between 2 preceding and 2 following)", "lag(w, 5) over (order by k)", "lead(w, 5) over (order by k)", "first_value(w) over (order by k)", "row_number() over (order by k)", "last_value(w) over (order by k)", "count(w) over (order by k range between 5 preceding and 5 following)", "nth_value(w, 3) over (order by k groups between 1 following and 9 following)"
+    ]
+    for f in queries {
+        provide { std.sys.MemFs, NoOne } {
+            let (said, most, spilled) = join_big("select count(*), sum(k) from (select k, $f as x, w from a) q where length(x::text) + length(w) > 0 or x is null", .Some(0), 2 * SHARE)?
+            std.test.assert_eq("$f: $said", said, "\t|\t$ROWS\t$sum")
+            std.test.assert_eq("$f, tapes: $spilled, memory: $most", spilled == 0 && most < SHARE / 2, true)
+        }
+    }
+}

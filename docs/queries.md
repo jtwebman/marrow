@@ -194,6 +194,18 @@ A query on one table goes straight from the table to its answer. Everything else
 - **`DISTINCT` is sorting too** (`pkg/run/distinct.blood`). The outputs that `ORDER BY` doesn't name are added to the sort, repeats then come one after the other, and the sorter drops them wherever it meets them: when it keeps only the first rows for a `LIMIT`, writes to the temporary file, merges, or hands out. `DISTINCT ON` is the same with only the start of the key deciding what a repeat is. An index or the table itself gives the order instead only if no two rows can be alike, because their primary key is among the outputs. `GROUP BY` always sorts.
 - If the rows come in the order of a key that tells them all apart, nothing is sorted.
 
+### Window functions
+
+`OVER`, `WINDOW` and every frame there is (`ROWS`, `RANGE`, `GROUPS`, `EXCLUDE`), with `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value` and every aggregate that takes no order of its own.
+
+- **A window is a step** (`pkg/run/windowing.blood` plans it, `windower.blood` runs it) over a query that sorts its rows. Windows with the same `PARTITION BY` share a step and a sort if the order of one begins with that of the other. Any other gets a step of its own, on top. If the last one leaves the rows as `ORDER BY` wants them, they aren't sorted again.
+- **Rows are read only as far as the current one needs,** and forgotten once no later one can want them (`partition.blood`, `reel.blood`). So numbering rows, running totals, `lag` and frames that move along take little memory, however long the partition is.
+- **What needs all of the partition** (`ntile`, `percent_rank`, `cume_dist`, a frame up to `UNBOUNDED FOLLOWING`) keeps it, in the temporary file if it doesn't fit.
+- **Looking back at any row:** a `lag` whose distance differs from row to row, `nth_value` likewise, and `first_value` and its kin with `EXCLUDE` keep the partition too, with a list of at most 1,024 places in it to start reading from.
+- **The ends of a frame only move forward,** so each is looked for from where the last row's was.
+- **Aggregates go on adding while the frame's start stays where it is.** If it moves, they add up the whole frame again, so a frame of the last 1,000 rows costs 1,000 additions for each row.
+- **Slow so far:** that, and `WHERE n <= 3` around a `row_number()`, which numbers all rows and then drops most.
+
 ### Changes that read other tables
 
 `UPDATE .. FROM` and `DELETE .. USING` first run the whole join, with the changed table's key as one more column, and sort what comes out by that key (`pkg/run/matching.blood`). Then each row is changed once, for the first of its matches that works. If someone changed the row since, the conditions are checked again with the row as it is now and the same rows of the other tables, as Postgres does.
@@ -355,6 +367,7 @@ These get `0A000`:
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Random numbers, UUIDs, the clock and sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.
+- `IGNORE NULLS` in window functions, and `OVER` with aggregates that have an order of their own (`percentile_cont`), which Postgres refuses too.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
@@ -364,6 +377,7 @@ These get `0A000`:
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
+- **Window functions** (`KIND=windows scripts/sql-diff.sh`, `apps/sql_diff/window_tests.blood`, `pkg/run/reel_tests.blood`): chosen and random queries against stock, with every frame, function and type. Random frames against the simplest way there is, with little memory. A partition that doesn't fit in memory must stay within it, and what only looks at rows nearby may not use the temporary file for it.
 - **Functions that give rows** (`pkg/calls/rows_tests.blood`, `apps/sql_diff/rows_tests.blood`): against counting, lookups and what does the same in one piece, with the memory a row said it needs, little memory, series of a billion and functions nested deep.
 - **Rows as values** (`KIND=whole scripts/sql-diff.sh`, `pkg/types/rows_tests.blood`, `pkg/expr/whole_tests.blood`): chosen and random queries with whole rows, their fields, JSON made of them, and outer joins that miss some, against stock. Random rows must come back from their bytes as they were, sort like their keys and fit in the room that was counted for them.
 - **Regular expressions** (`pkg/expr/search_tests.blood`, `pkg/marrow/library_tests.blood`, `KIND=regex scripts/sql-diff.sh`): slow ones in every place an expression can stand, hostile ones with little memory, one that's cancelled through the server while others get their answers, and random ones against stock. The engine's own tests are in `docs/regex.md`.
