@@ -454,7 +454,7 @@ class Client:
     def __init__(self, psycopg, name):
         self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True)
         # Only to be told of deadlocks sooner. Marrow sees them at once.
-        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'")
+        self.conn.execute("set timezone = 'UTC'; set deadlock_timeout = '1ms'; set statement_timeout = '1s'")
         self.pid = self.conn.info.backend_pid
         self.said = []
         self.busy = False
@@ -696,7 +696,17 @@ def main():
                 scripts.append([])
             else:
                 scripts[-1].append(unesc(x))
-        write(args[1], ask(scripts))
+        answers = ask(scripts)
+        # Random joins can give any number of rows. What takes stock a second is left out.
+        slow = {i for i, a in enumerate(answers) if a.startswith("err\t57014\t")}
+        write(args[1], [a for i, a in enumerate(answers) if i not in slow])
+        at, kept = 0, []
+        for x in lines:
+            if x == "---" or at not in slow:
+                kept.append(x)
+            at += x != "---"
+        write(args[0], kept)
+        print("%d statements took too long" % len(slow), file=sys.stderr)
         return
     stock, ours = read(args[1]), read(args[2])
     assert len(stock) == len(ours) == len(statements), (len(stock), len(ours), len(statements))
