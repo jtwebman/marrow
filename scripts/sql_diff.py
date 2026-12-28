@@ -27,6 +27,7 @@ import regex_scripts
 import sequence_scripts
 import advice_scripts
 import chance_scripts
+import enum_scripts
 import system_scripts
 import types_diff
 from types_diff import read, write
@@ -615,6 +616,7 @@ KINDS = {
     "alter": (alter_scripts, 3),
     "advice": (advice_scripts, 1),
     "chance": (chance_scripts, 1),
+    "enums": (enum_scripts, 2),
     "moved": (moved_scripts, 1),
 }
 
