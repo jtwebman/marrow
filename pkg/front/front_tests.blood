@@ -22,8 +22,8 @@ priv fn listen_here() -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
     std.os.into_raw(move l)
 }
 
-priv fn found(loops: u64, most: u64, longest: u64, mut helpers: Option<session.Helpers>) -> Front needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
-    let house = session.open("app.db", session.OpenHow { create: true, memory_mb: session_memory(), places: loops }, mut helpers)?
+priv fn found(loops: u64, most: u64, longest: u64, mut helpers: Option<session.Helpers>, reserve_mb: Option<u64> = .None) -> Front needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    let house = session.open("app.db", session.OpenHow { create: true, memory_mb: session_memory(), places: loops, reserve_mb }, mut helpers)?
     Front.new(move house, "app", loops, most, longest * 1_000_000_000, [7; 32])
 }
 
@@ -1892,4 +1892,143 @@ test "a COPY waits for its data without being in the way, and undoes what it can
 
 test "garbage harms only whoever sends it" (seed: u64) {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(seed, 100, .Garbage { seed })? }
+}
+
+// ---- a disk that fills up ----
+
+priv const DISK: u64 = 12 << 20
+
+/// A disk of 12 MB with nothing else on it.
+priv layer SmallDisk: DiskSpace needs { std.sys.Fs } {
+    fn look(path: str) -> Option<Space> {
+        let used: u64 = 0
+        for x in (try std.sys.Fs.list(".")).ok() ?? [] { if x.name.starts_with(path) && (try std.sys.Fs.stat(x.name)) is .Ok(is) { used += is.len } }
+        .Some(Space { free: DISK.saturating_sub(used), total: DISK })
+    }
+}
+
+priv fn fills_up(f: Front, mut t: Town, reserve: Option<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, DiskSpace, faultdisk.Control, std.test.Asserts } fails { std.sys.IoError } {
+    let c = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut c, "create table t (a int primary key, c text)")?.codes.is_empty()
+    let watch = SpaceWatch.new()
+    f.watch_space(mut watch, "app.db")
+    let early = std.text.join(f.take_lines(), "; ")
+    std.test.assert_eq("at first", early, "")
+    let (said, code, rows): (Vec<str>, str, u64) = ([], "", 0)
+    let warned_at: Option<u64> = .None
+    for i in 0u64..5000 {
+        if (DiskSpace.look("app.db") ?? Space { free: 1, total: 1 }).free == 0 && !faultdisk.Control.is_full() { faultdisk.Control.fill(0) }
+        // A look every minute, and a row every second.
+        if i % 60 == 0 { watch.looked_at = .None }
+        f.watch_space(mut watch, "app.db")
+        for line in f.take_lines() { said.push(line.clone()) }
+        if said.len() > 0 && warned_at is .None { warned_at = .Some(i) }
+        let x = t.answer(f, mut c, "insert into t values ($i, '${std.text.repeat("$i ", 900)}')")?
+        if x.codes.len() > 0 { code = x.codes[0].clone(); break }
+        rows += 1
+    }
+    f.watch_space(mut watch, "app.db")
+    f.watch_space(mut watch, "app.db")
+    for line in f.take_lines() { said.push(line.clone()) }
+    let all = std.text.join(said, "; ")
+    std.test.assert_eq("$rows rows, then $code: $all", (code == "53100" || code == "08007") && rows > 100, true)
+    std.test.assert_eq("warned at ${warned_at ?? 9999} of $rows: $all", (warned_at ?? 9999) + 20 < rows && said[0].starts_with("only"), true)
+    std.test.assert_eq("told once that it's full: $all", all.split("the disk is full").len(), 2)
+    // With something set aside, deleting still works. Without it, it does once there's room.
+    if !(reserve is .Some(0)) {
+        let x = t.answer(f, mut c, "delete from t where a < 10")?
+        std.test.assert_eq("${x.codes.len()} errors", x.codes.is_empty(), true)
+    }
+    faultdisk.Control.make_space()
+    let sure = if code == "08007" { rows + 1 } else { rows }
+    let x = t.answer(f, mut c, "insert into t values (-1, ''); delete from t where a < 10 and a >= 0; select count(*) from t")?
+    std.test.assert_eq("there's room again", x.codes.is_empty() && x.rows.len() == 1 && x.rows[0] == "${sure - 9}", true)
+    hang_up(c.fd)
+}
+
+priv fn run_full(f: Front, move helpers: Option<session.Helpers>, reserve: Option<u64>, mut writer: Option<desk.Writer>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, DiskSpace, faultdisk.Control, std.test.Asserts } fails { std.sys.IoError } {
+    let .Some(x) = helpers else { assert false; return }
+    let t = Town.new(f, x)?
+    fills_up(f, mut t, reserve)?
+    t.settle(f)?
+    t.end(f)?
+    writer = .Some(t.writer)
+}
+
+test "the log warns before a full disk refuses anything, and what was confirmed is there afterwards" {
+    for reserve in [Option<u64>.None, .Some(0), .Some(1)] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, faultdisk.Disk, std.sys.SimFs, SmallDisk } {
+            let helpers: Option<session.Helpers> = .None
+            let f = found(1, 4, 3600, mut helpers, reserve)?
+            let writer: Option<desk.Writer> = .None
+            let done = try run_full(f, std.mem.take(mut helpers), reserve, mut writer)
+            f.close(writer)
+            done?
+        }
+    }
+}
+
+/// A transaction that changed much more than fits in memory is rolled back while the `nth` read from then on fails, or its
+/// client leaves. Returns whether the client was told.
+priv fn undone_later(f: Front, mut t: Town, mut b: Client, leaves: bool, nth: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, faultdisk.Control, std.test.Asserts } fails { std.sys.IoError } {
+    let label = "leaves: $leaves, read $nth"
+    let a = visitor(mut t, f, 0, ME)?
+    std.test.assert_eq("$label, changed all", t.answer(f, mut a, "begin; update t set b = 0 where a >= 0")?.tags.len(), 2)
+    // So that the pages it changed aren't in memory any more.
+    assert t.answer(f, mut b, "select max(c) from t")?.codes.is_empty()
+    let before = b.answers.len()
+    b.ask("update t set b = b where a = 1")
+    t.pass(f, mut b, 300)?
+    std.test.assert_eq("$label, someone waits", b.answers.len(), before)
+    faultdisk.Control.arm(.ReadError, nth, nth)
+    let told = false
+    if leaves { hang_up(a.fd) } else {
+        let x = t.answer(f, mut a, "rollback")?
+        told = x.codes.len() > 0
+        std.test.assert_eq("$label, rolled back: ${std.text.join(x.codes, " ")}", (told && x.codes[0] != "58030", x.status), (false, 'I'))
+    }
+    // Whoever gets its chair next, and itself, starts afresh.
+    let c = visitor(mut t, f, 0, ME)?
+    for who in 0u64..2 {
+        if who == 0 && leaves { continue }
+        let text = "insert into notes values (${nth * 2 + who}, 'x'); select 1"
+        let x = if who == 0 { t.answer(f, mut a, text)? } else { t.answer(f, mut c, text)? }
+        // The read that fails can be anyone's.
+        std.test.assert_eq("$label, $who goes on: ${std.text.join(x.codes, " ")}", (x.codes.is_empty() || x.codes[0] == "58030", x.status), (true, 'I'))
+    }
+    let y = t.answer(f, mut b, "")?
+    std.test.assert_eq("$label, who waited: ${std.text.join(y.codes, " ")}", y.codes.is_empty() || y.codes[0] == "58030", true)
+    faultdisk.Control.disarm()
+    std.test.assert_eq("$label, all as before", t.answer(f, mut c, "select sum(b), count(*) from t")?.rows == ["${(ROWS << 7) * EACH}|${ROWS << 7}"], true)
+    if !leaves { hang_up(a.fd) }
+    hang_up(c.fd)
+    told
+}
+
+priv fn run_undone_later(f: Front, move helpers: Option<session.Helpers>, mut writer: Option<desk.Writer>) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, faultdisk.Control, std.test.Asserts } fails { std.sys.IoError } {
+    let .Some(x) = helpers else { assert false; return 0 }
+    let t = Town.new(f, x)?
+    fill(f, mut t)?
+    let b = visitor(mut t, f, 0, ME)?
+    for i in 1u64..8 { assert t.answer(f, mut b, "insert into t select a + ${ROWS << (i - 1)}, b, c from t")?.codes.is_empty() }
+    let told = 0u64
+    for nth in [1u64, 2, 3, 5, 9, 17, 40] { for leaves in [false, true] { if undone_later(f, mut t, mut b, leaves, nth)? { told += 1 } } }
+    hang_up(b.fd)
+    t.settle(f)?
+    for h in t.hosts { std.test.assert_eq("nothing is left", h.seated() + h.left_behind() + h.timed(), 0) }
+    std.test.assert_eq("every transaction is over", f.house.store.txns.count(), 0)
+    t.end(f)?
+    writer = .Some(t.writer)
+    told
+}
+
+test "a rollback that a bad read stops keeps rows from nobody for long, and whoever gets its place starts afresh" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, faultdisk.Disk, std.sys.SimFs } {
+        let helpers: Option<session.Helpers> = .None
+        let f = found(1, 8, 3600, mut helpers)?
+        let writer: Option<desk.Writer> = .None
+        let done = try run_undone_later(f, std.mem.take(mut helpers), mut writer)
+        f.close(writer)
+        std.test.assert_eq("some were told", done? > 0, true)
+    }
 }
