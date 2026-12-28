@@ -191,6 +191,13 @@ def alterations(r, tables, keyed):
             sort = " collate %s" % quoted(r.choice(COLLATIONS)) if to in ("text", "varchar(9)") and r.random() < 0.4 else ""
             out.append("alter table %s %salter %s type %s%s%s" % (full, r.choice(["", "", "alter %s drop default, " % name]), name, to, sort, how))
             columns[columns.index((c, of))] = (c, to)
+        elif r.random() < 0.1 and of in ("int", "text", "date", "timestamptz", "timestamp"):
+            # What a constant means depends on the session, and the column isn't one.
+            made = quoted("worked %d" % i)
+            ways = {"int": ["%s + 1", "nullif(%s, 7)"], "text": ["%s || '02/01/2026'", "upper(%s)"]}.get(of, ["coalesce(%s, '02/01/2026')", "greatest(%s, '03/02/1950')", "%s"])
+            out.append("alter table %s add column %s %s generated always as (%s) stored%s" % (full, made, of, r.choice(ways).replace("%s", name), r.choice(["", "", " not null"])))
+            out += r.choice([[], ["set timezone = '%s'" % r.choice(ZONES), "set datestyle = '%s'" % r.choice(ORDERS)]])
+            out.append("alter table %s alter %s set expression as (%s)" % (full, made, r.choice(ways).replace("%s", name)))
         elif kind < 0.35:
             other, theirs = r.choice(tables)
             fit = [x for x, t in theirs if t == of]
