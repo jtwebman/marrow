@@ -12,6 +12,9 @@ struct Path {
     is_unique: bool
     nulls_distinct: bool
     order: store.Order
+    /// How many keys in front are given, and whether that leaves one row at most.
+    given: u64
+    is_one: bool
 }
 
 struct Through { name: str, tree: store.Tree, entry: row.Layout, uses: Vec<u32> }
@@ -20,11 +23,19 @@ struct Path.Key { of: types.Type, order: types.SortOrder }
 
 /// What a statement wants from a table.
 struct Wanted {
-    filter: Option<expr.Bound>
     sort: Vec<(expr.Bound, types.SortOrder)>
     /// It stops after some rows.
     is_limited: bool
+    /// Each row may come out several times, because it's joined with several others.
+    repeats: bool
+    by: Wanted.By
 }
+
+/// What must limit the rows: the statement alone, or a row of another table too, by the value of a key or by a range.
+@derive(Copy)
+enum Wanted.By { Any, Row { ranges: bool } }
+
+fn anything() -> Wanted { Wanted { sort: [], is_limited: false, repeats: false, by: .Any } }
 
 /// Which way it goes, for tests.
 priv fn Path.shown(p: Path) -> str { "${if p.index is .Some(x) { x.name.clone() } else { "table" }}${if p.order is .Down { " backwards" } else { "" }}" }
@@ -33,29 +44,52 @@ priv fn Path.shown(p: Path) -> str { "${if p.index is .Some(x) { x.name.clone() 
 /// if the rows still have to be put in order. Nothing if it reads no table.
 pub fn Plan.way(p: Plan) -> str {
     match p {
-        .Query(q) => if q.source is .Table { .. } { "${q.path.shown()}${if q.sort.is_empty() || q.totals is .Some(_) { "" } else { " sorts" }}" } else { "" }
-        .Insert(i) => if i.source.source is .Table { .. } { i.source.path.shown() } else { "" }
-        .Edit(e) => e.path.shown()
+        .Query(q) => q.way()
+        .Insert(i) => i.source.way()
+        .Edit(e) => if e.joined is .Some(j) { way_of_step(j.steps, j.steps.len() - 1) } else { e.path.shown() }
     }
 }
 
-fn whole_table() -> Path { Path { index: .None, keys: [], tests: [], is_unique: false, nulls_distinct: true, order: .Up } }
+priv fn Query.way(q: Query) -> str {
+    let sorts = if q.sort.is_empty() || q.totals is .Some(_) { "" } else { " sorts" }
+    match q.source {
+        .Table { .. } => "${q.path.shown()}$sorts"
+        .Steps { steps } => "${way_of_step(steps, steps.len() - 1)}$sorts"
+        _ => ""
+    }
+}
+
+/// `u by table, p by each i`: `each` if it's looked up for every row of what's before it.
+priv fn way_of_step(steps: [Step], i: u64) -> str {
+    match steps[i] {
+        .Nothing => "nothing"
+        .Table { pick } => "${pick.shape.table.name} by ${pick.path.shown()}"
+        .Join { join } => {
+            let left = way_of_step(steps, join.left)
+            if join.reach is .Some(r) && steps[join.right] is .Table { pick } { return "$left, ${pick.shape.table.name} by each ${r.path.shown()}" }
+            "$left, ${way_of_step(steps, join.right)}"
+        }
+    }
+}
+
+fn whole_table() -> Path { Path { index: .None, keys: [], tests: [], is_unique: false, nulls_distinct: true, order: .Up, given: 0, is_one: false } }
 
 /// A path that could be taken, and what's good about it.
 priv struct Candidate {
     path: Path
     gives_order: bool
+    /// Whether it does what `Wanted.by` asks for.
+    fits: bool
     /// Compared from the first on. More is better.
     merits: [u64; 7]
 }
 
-/// Picks a way to the rows of `table`, the number that the statement has for it, and says whether it gives them in the
-/// order wanted. Indexes in `blind` can't be read.
+/// Picks a way to the rows of the table that `m` is about, and says whether it gives them in the order wanted. Indexes in
+/// `blind` can't be read. `.None` if no way does what `want.by` asks for.
 ///
 /// We don't count rows yet, so this goes by what the conditions look like: one row is best, then the way with the most
 /// keys that are given, then one with a range. A way that's only good for its order is worth it if there's a LIMIT.
-fn choose(shape: Shape, t: expr.Tree, table: u32, want: Wanted, blind: Vec<u32>) -> (Path, bool) fails { expr.Error } {
-    let m = t.matcher(want.filter, table)?
+fn choose(shape: Shape, mut m: expr.Matcher, want: Wanted, blind: Vec<u32>) -> Option<(Path, bool)> fails { expr.Error } {
     let best = shape.own_path(mut m, want)?
     for ix in shape.table.indexes {
         if blind.contains(ix.id) { continue }
@@ -66,10 +100,11 @@ fn choose(shape: Shape, t: expr.Tree, table: u32, want: Wanted, blind: Vec<u32>)
         let c = shape.path_of_rule(mut m, r, want)?
         if c.is_better(best) { best = c }
     }
-    (best.path, best.gives_order)
+    if best.fits { .Some((best.path, best.gives_order)) } else { .None }
 }
 
 priv fn Candidate.is_better(a: Candidate, b: Candidate) -> bool {
+    if a.fits != b.fits { return a.fits }
     for i in 0..7 { if a.merits[i] != b.merits[i] { return a.merits[i] > b.merits[i] } }
     false
 }
@@ -141,9 +176,14 @@ priv fn judge(mut m: expr.Matcher, move path: Path, keys: Vec<Sorted>, count: u6
     let exact: Vec<bool> = Vec.filled(keys.len(), false)
     let never_null: Vec<bool> = []
     for k in keys { never_null.push(k.never_null) }
+    // Keys that only a row of another table says something about.
+    let (by_row, ranges_by_row) = (Vec.filled<bool>(keys.len(), false), Vec.filled<bool>(keys.len(), false))
     let (has_low, has_high) = (Vec.filled<bool>(keys.len(), false), Vec.filled<bool>(keys.len(), false))
     for x in tests {
-        if x.is_exact() { exact[x.key] = true }
+        if x.is_exact() {
+            by_row[x.key] = x.needs_row && (by_row[x.key] || !exact[x.key])
+            exact[x.key] = true
+        } else if x.needs_row { ranges_by_row[x.key] = true }
         if !(x.how is .Null) { never_null[x.key] = true }
         if x.how is .Is { op: .Gt | .Ge, .. } { has_low[x.key] = true }
         if x.how is .Is { op: .Lt | .Le, .. } { has_high[x.key] = true }
@@ -156,15 +196,22 @@ priv fn judge(mut m: expr.Matcher, move path: Path, keys: Vec<Sorted>, count: u6
     let range: u64 = 0
     if given < count { for has in [has_low[given], has_high[given]] { if has { range += 1 } } }
     if part is .Some { range += 1 }
-    let enough: Option<u64> = if is_sure { .Some(count) } else if has_key { .Some(keys.len()) } else { .None }
+    let enough: Option<u64> = if want.repeats { .None } else if is_sure { .Some(count) } else if has_key { .Some(keys.len()) } else { .None }
     let order = order_of(mut m, keys, alone, exact, never_null, enough, want.sort)?
     if order is .Some(o) { path.order = o }
     path.is_unique = is_unique
+    path.given = given
+    path.is_one = is_sure && given == count
+    let fits = true
+    if want.by is .Row { ranges } {
+        fits = ranges && given < count && ranges_by_row[given]
+        for i in 0..given { fits = fits || by_row[i] }
+    }
     for i in 0..count { path.keys.push(Path.Key { of: keys[i].alone.of, order: keys[i].order }) }
     for x in tests { if x.key.to_u64() < count { path.tests.push(x.clone()) } }
     let gives_order = order is .Some(_)
     let merits: [u64; 7] = [
-        if is_sure && given == count { 1 } else { 0 }
+        if path.is_one { 1 } else { 0 }
         // An index of only such rows is as good as one that has the value in front.
         if part is .Exact { given + 1 } else { given }
         range
@@ -174,7 +221,7 @@ priv fn judge(mut m: expr.Matcher, move path: Path, keys: Vec<Sorted>, count: u6
         // With less to read.
         100 - std.num.min(count, 100)
     ]
-    Candidate { path, gives_order, merits }
+    Candidate { path, gives_order, fits, merits }
 }
 
 /// Which way to read the keys to get what ORDER BY wants, if either will do. No two rows are alike in the first `enough`.
