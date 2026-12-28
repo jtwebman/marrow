@@ -1,0 +1,206 @@
+/// Rows that are too big to be put into one buffer. They go to the client piece by piece as it takes them, so that a big
+/// value is never there twice.
+namespace front
+
+struct Sending {
+    batch: run.Batch
+    /// Which columns go as binary. Empty if none do.
+    binary: Vec<bool>
+    env: types.Env
+    row: u64
+    /// The value that's next, once the row has begun, and how much of it is gone.
+    column: Option<u64>
+    from: u64
+    /// What was written for a value that isn't text, or for a whole row of a COPY, and the memory it has.
+    piece: std.bytes.Bytes
+    sent: u64
+    paid: u64
+    /// The text of a long value that isn't text itself, or its binary form, and the memory for that.
+    scratch: str
+    bytes: Vec<u8>
+    lent: u64
+    /// How the step that gave these rows ended. That's for when they're gone.
+    after: session.Step
+}
+
+/// From how many bytes on rows go in pieces.
+const LONG: u64 = 2 * server.CHUNK
+
+/// Which columns the client wants as binary. Empty if none.
+fn binary_of(formats: [i16]) -> Vec<bool> fails { wire.Error } {
+    let out: Vec<bool> = []
+    let any = false
+    for x in formats {
+        let is_binary = wire.Format.from_code(x)? is .Binary
+        any = any || is_binary
+        out.push(is_binary)
+    }
+    if any { out } else { [] }
+}
+
+fn Sending.new(move batch: run.Batch, move binary: Vec<bool>, move env: types.Env, move after: session.Step) -> Sending {
+    Sending { batch, binary, env, row: 0, column: .None, from: 0, piece: std.bytes.Bytes.new(), sent: 0, paid: 0, scratch: "", bytes: [], lent: 0, after }
+}
+
+/// Whether the client has only a part of a row, so that nothing else can be told now.
+fn Sending.is_within(x: Sending) -> bool { x.column.is_some() || x.sent < x.piece.len() && x.sent > 0 }
+
+fn Sending.close(mut x: Sending, s: store.Store) {
+    x.batch.clear(s)
+    x.drop_piece(s)
+    x.drop_long(s)
+}
+
+priv fn Sending.drop_long(mut x: Sending, s: store.Store) {
+    if x.lent == 0 { return }
+    x.scratch = ""
+    x.bytes = []
+    s.give_memory(std.mem.replace(mut x.lent, 0))
+}
+
+priv fn Sending.drop_piece(mut x: Sending, s: store.Store) {
+    if x.piece.len() > LONG { x.piece = std.bytes.Bytes.new() } else { x.piece.clear() }
+    x.sent = 0
+    s.give_memory(std.mem.replace(mut x.paid, 0))
+}
+
+/// Writes about a chunk. True once all rows are written. A row that can't be sent fails before any of it is.
+fn Sending.push(mut x: Sending, s: store.Store, mut writer: Vec<copy.Writer>, mut out: std.bytes.Bytes) -> bool fails { wire.Error } {
+    loop {
+        if x.sent < x.piece.len() {
+            if out.len() >= server.CHUNK { return false }
+            let end = std.num.min(x.piece.len(), x.sent + server.CHUNK - out.len())
+            out.push_bytes(x.piece.view_of()[x.sent..end])
+            x.sent = end
+            if end < x.piece.len() { return false }
+        }
+        if !x.piece.is_empty() { x.drop_piece(s) }
+        if out.len() >= server.CHUNK { return false }
+        match x.column {
+            .None => {
+                if x.row == x.batch.rows { return true }
+                if writer.is_empty() { x.begin_row(s, mut out)? } else { x.write_copied(s, mut writer[0])? }
+            }
+            .Some(k) => if k == x.batch.width { x.end_row(s) } else { x.push_value(k, mut out) }
+        }
+    }
+}
+
+priv fn Sending.end_row(mut x: Sending, s: store.Store) {
+    x.batch.drop_row(s, x.row)
+    x.drop_long(s)
+    x.row += 1
+    x.column = .None
+}
+
+priv fn Sending.begin_row(mut x: Sending, s: store.Store, mut out: std.bytes.Bytes) fails { wire.Error } {
+    // They're written once to know how long the row is, and again when it's their turn.
+    let most = (if x.binary.is_empty() { 2 } else { 3 }) * types.widest(x.batch.row(x.row))
+    if most > LONG {
+        if !s.take_memory(most, s.need_for(most)) { fail wire_error(expr.out_of_memory()) }
+        x.lent = most
+    }
+    let bytes = row_size(x.batch.row(x.row), x.binary, x.env, mut x.scratch)
+    wire.begin_long_row(mut out, bytes, x.batch.width)?
+    x.column = .Some(0)
+    x.from = 0
+}
+
+priv fn Sending.push_value(mut x: Sending, k: u64, mut out: std.bytes.Bytes) {
+    let row = x.batch.row(x.row)
+    match row[k] {
+        .Text(t) | .Bpchar(t) | .Name(t) | .Json(t) => if !push_piece(mut out, t, mut x.from) { return }
+        v => if x.lent == 0 || v.width() <= server.CHUNK { push_value(mut out, v, is_binary(x.binary, k), x.env, mut x.scratch) } else {
+            let is_sent = false
+            if is_binary(x.binary, k) {
+                if x.from == 0 {
+                    x.bytes = Vec.with_capacity(v.width())
+                    v.push_binary(mut x.bytes)
+                }
+                is_sent = push_piece(mut out, x.bytes, mut x.from)
+            } else {
+                if x.from == 0 { write_text(mut x.scratch, v, x.env) }
+                is_sent = push_piece(mut out, x.scratch, mut x.from)
+            }
+            if !is_sent { return }
+        }
+    }
+    x.from = 0
+    x.column = .Some(k + 1)
+}
+
+/// Writes a chunk of a value, after its length if it's the first. True if it's the last.
+priv fn push_piece(mut out: std.bytes.Bytes, all: [u8], mut from: u64) -> bool {
+    if from == 0 { out.push_u32_be(all.len().to_u32()) }
+    let end = std.num.min(all.len(), from + server.CHUNK)
+    out.push_bytes(all[from..end])
+    from = end
+    end == all.len()
+}
+
+/// `out` moves when it grows, so it gets all it needs at once.
+priv fn write_text(mut out: str, v: types.Value, env: types.Env) {
+    out.clear()
+    let room = v.width()
+    if room > 0 { std.text.reserve(mut out, room) }
+    v.push_text(mut out, env)
+}
+
+/// A row of a COPY has to be written before anyone knows how long it is.
+priv fn Sending.write_copied(mut x: Sending, s: store.Store, mut w: copy.Writer) fails { wire.Error } {
+    let room = w.room_for(x.batch.row(x.row)) + 64
+    if !s.take_memory(room, s.need_for(room)) { fail wire_error(expr.out_of_memory()) }
+    x.paid = room
+    x.piece = std.bytes.Bytes.with_capacity(room)
+    let at = wire.begin_copy_data(mut x.piece)
+    w.push_row(mut x.piece, x.batch.row(x.row), x.env)
+    x.end_row(s)
+    if (try wire.finish_copy_data(mut x.piece, at)) is .Err(e) {
+        x.drop_piece(s)
+        fail e
+    }
+}
+
+fn is_binary(binary: [bool], k: u64) -> bool { k < binary.len() && binary[k] }
+
+/// How long a row's values are in a message, with their lengths.
+fn row_size(row: [types.Value], binary: [bool], env: types.Env, mut scratch: str) -> u64 {
+    let sum: u64 = 0
+    let bytes: Vec<u8> = []
+    for k in 0..row.len() {
+        sum += 4 + match row[k] {
+            .Null => 0
+            .Text(t) | .Bpchar(t) | .Name(t) | .Json(t) => t.len()
+            v => if is_binary(binary, k) {
+                bytes.clear()
+                bytes.reserve(v.width())
+                v.push_binary(mut bytes)
+                bytes.len()
+            } else {
+                write_text(mut scratch, v, env)
+                scratch.len()
+            }
+        }
+    }
+    sum
+}
+
+/// A value after its length.
+fn push_value(mut out: std.bytes.Bytes, v: types.Value, binary: bool, env: types.Env, mut scratch: str) {
+    if v is .Null { return out.push_u32_be(std.u32.MAX) }
+    if v is .Text(t) | .Bpchar(t) | .Name(t) | .Json(t) {
+        out.push_u32_be(t.len().to_u32())
+        out.push_str(t)
+        return
+    }
+    if binary {
+        let bytes: Vec<u8> = Vec.with_capacity(v.width())
+        v.push_binary(mut bytes)
+        out.push_u32_be(bytes.len().to_u32())
+        out.push_bytes(bytes)
+        return
+    }
+    write_text(mut scratch, v, env)
+    out.push_u32_be(scratch.len().to_u32())
+    out.push_str(scratch)
+}

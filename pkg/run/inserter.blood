@@ -6,6 +6,8 @@ priv enum Stage { Work, Number, Row, Entries { next: u64 }, Return }
 
 /// How many rows to change before others have a turn.
 const A_TURN: u64 = 128
+/// How many of them the client hears of at once, if values of a COPY are left out.
+priv const MANY_REMARKS: u64 = 64
 
 struct Inserter {
     reader: Reader
@@ -46,6 +48,7 @@ fn Inserter.new(i: Insert, x: With) -> Inserter {
 
 fn Inserter.close(mut r: Inserter, s: store.Store, mut p: Purse) {
     r.stowed.close(s)
+    r.batch.clear(s)
     r.spool.close(s, mut p)
     r.reader.close(s, mut p)
 }
@@ -69,11 +72,11 @@ priv fn Inserter.put_away(mut r: Inserter, s: store.Store, mut p: Purse) fails {
         r.spool.add(s, mut p, [], r.batch.row(r.next))?
         r.next += 1
     }
-    r.empty_batch()
+    r.empty_batch(s)
 }
 
-priv fn Inserter.empty_batch(mut r: Inserter) {
-    r.batch.clear()
+priv fn Inserter.empty_batch(mut r: Inserter, s: store.Store) {
+    r.batch.clear(s)
     r.next = 0
 }
 
@@ -82,7 +85,7 @@ priv fn Inserter.refill(mut r: Inserter, s: store.Store, mut w: store.Worker, v:
     if r.spool.count == 0 { return r.reader.step(s, mut w, v, i.source, x, mut p, mut r.batch)? }
     while !r.batch.is_full() {
         if !r.spool.next(s, mut p)? { return false }
-        if !r.batch.add_packed(r.spool.record()) { fail damaged_file() }
+        p.unpack(s, mut r.batch, r.spool.record())?
     }
     true
 }
@@ -94,11 +97,11 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
     let turns: u64 = 0
     loop {
         if out.is_full() { return true }
-        if turns == A_TURN { fail .Again }
+        if turns == A_TURN || p.is_tired() || !r.intake.is_empty() && r.intake[0].remarks.len() >= MANY_REMARKS { fail .Again }
         let v = store.View { at, txn: t.id }
         if !r.is_gathered { r.gather(s, mut w, v, i, x, mut p)? }
         if r.next == r.batch.rows && !r.intake.is_empty() {
-            match r.take_in(x)? {
+            match r.take_in(s, x, mut p)? {
                 .More => {
                     r.is_hungry = true
                     return true
@@ -106,13 +109,14 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
                 .End => return false
                 .Skipped => {
                     turns += 1
+                    p.end_row()
                     continue
                 }
                 .Row => ()
             }
         } else if r.next == r.batch.rows {
             if !r.more { return false }
-            if r.next > 0 { r.empty_batch() }
+            if r.next > 0 { r.empty_batch(s) }
             r.more = r.refill(s, mut w, v, i, x, mut p)?
         }
         if r.next == r.batch.rows {
@@ -120,18 +124,20 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
             return false
         }
         if r.stage is .Work {
-            if !(r.work_out(i, x) catch { e => fail r.blame(e, true) }) {
+            if !(r.work_out(s, i, x, mut p) catch { e => fail r.blame(e, true) }) {
+                r.end_row(mut p)
                 r.next += 1
                 turns += 1
                 continue
             }
             r.stage = .Number
         }
-        r.add_row(s, mut w, mut t, sight.kept(), i, x, numbers) catch {
+        r.add_row(s, mut w, mut t, sight.kept(), i, x, numbers, mut p) catch {
             expr.Error { code, message, detail, hint, position, context } => fail r.blame(expr.Error { code, message, detail, hint, position, context }, false)
             e => fail e
         }
-        if i.returned is .Some(y) { r.hand_out(y, x, mut out)? }
+        if i.returned is .Some(y) { r.hand_out(s, y, x, mut p, mut out)? }
+        r.end_row(mut p)
         r.stage = .Work
         r.next += 1
         r.done += 1
@@ -139,11 +145,28 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
     }
 }
 
+/// Drops the big values of a row that's done with.
+priv fn Inserter.end_row(mut r: Inserter, mut p: Purse) {
+    // Those that came from the batch are still paid for there.
+    r.values.clear()
+    if !p.is_loaded() { return }
+    r.key = []
+    r.filter.shed()
+    for k in 0..r.defaults.len() { r.defaults[k].shed() }
+    for k in 0..r.checks.len() { r.checks[k].shed() }
+    for k in 0..r.returning.len() { r.returning[k].shed() }
+    p.end_row()
+}
+
 /// Reads the next row of a COPY into the batch.
-priv fn Inserter.take_in(mut r: Inserter, x: With) -> copy.Got fails { expr.Error } {
-    r.empty_batch()
+priv fn Inserter.take_in(mut r: Inserter, s: store.Store, x: With, mut p: Purse) -> copy.Got fails { expr.Error } {
+    r.empty_batch(s)
+    if r.intake[0].held() >= A_LOAN / 5 { p.brace(s, r.intake[0].next_room())? }
     let got = r.intake[0].next(x.env)?
-    if got is .Row { r.batch.add(mut r.intake[0].row) }
+    if got is .Row {
+        p.charge(s, expr.heft_of(r.intake[0].row))?
+        p.hand_over(mut r.batch, mut r.intake[0].row)
+    }
     got
 }
 
@@ -161,14 +184,14 @@ fn Inserter.blame(r: Inserter, move e: expr.Error, has_line: bool) -> expr.Error
     if has_line { r.intake[0].blame_row(e) } else { r.intake[0].blame_line(e) }
 }
 
-priv fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: store.Txn, kept: Option<store.Snapshot>, i: Insert, x: With, numbers: RowNumbers) fails { store.Stop, expr.Error } {
+priv fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: store.Txn, kept: Option<store.Snapshot>, i: Insert, x: With, numbers: RowNumbers, mut p: Purse) fails { store.Stop, expr.Error } {
     let target = i.target
     let tree = target.shape.table.tree
     let has_key = target.shape.key.len() > 0
     if r.stage is .Number {
         r.key.clear()
         if has_key {
-            for i in 0..target.shape.key.len() { r.values[target.shape.key[i]].push_key(mut r.key, types.ASC, target.shape.by[i]) }
+            for i in 0..target.shape.key.len() { p.push_key(s, mut r.key, r.values[target.shape.key[i]], types.ASC, target.shape.by[i])? }
             check_key(s, target.uniques[0].name, r.key)?
         } else {
             r.key = number_key(numbers.take(s, mut w, tree)?)
@@ -200,8 +223,11 @@ priv fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, m
             let u = target.uniques[k]
             let .Some(index) = u.tree else { continue }
             let values: Vec<types.Value> = []
-            for c in u.columns { values.push(r.values[c].clone()) }
-            let key = entry_key(u, values, r.key)
+            for c in u.columns {
+                p.charge(s, expr.heft(r.values[c]))?
+                values.push(r.values[c].clone())
+            }
+            let key = entry_key(u, values, r.key, s, mut p)?
             check_key(s, u.name, key)?
             let body = entry_row(target, r.key)?
             match s.write(mut w, mut t, index, key, .Insert { body }, kept)? {
@@ -215,56 +241,44 @@ priv fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, m
 }
 
 /// Adds what RETURNING wants to know of the new row. There's no old one.
-priv fn Inserter.hand_out(mut r: Inserter, y: Returned, x: With, mut out: Batch) fails { expr.Error } {
+priv fn Inserter.hand_out(mut r: Inserter, s: store.Store, y: Returned, x: With, mut p: Purse, mut out: Batch) fails { expr.Error } {
     let row: Vec<types.Value> = []
-    let values: [types.Value] = r.values
     for k in 0..y.values.len() {
-        let _ = r.returning[k].run(y.values[k], x.env) { input, mut into => {
-            if input is .Column(place) { into = if place.table == y.base + 1 { .Null } else { values[place.column].clone() } }
-            true
-        } }?
+        p.work(s, mut r.returning[k], y.values[k], x, r.values, .Some(y.base + 1))?
         row.push(r.returning[k].value(y.values[k]))
     }
-    out.add(mut row)
+    p.hand_over(mut out, mut row)
 }
 
 /// Puts in the defaults that a COPY's data asks for.
-priv fn Inserter.fill_in(mut r: Inserter, i: Insert, x: With) fails { expr.Error } {
+priv fn Inserter.fill_in(mut r: Inserter, s: store.Store, i: Insert, x: With, mut memory: Purse) fails { expr.Error } {
     if r.intake.is_empty() { return }
     for k in 0..i.columns.len() {
-        if r.intake[0].defaulted[k] && i.on_demand[k] is .Some(p) { r.values[i.columns[k]] = p.once(x.params, x.env) catch { e => fail r.intake[0].blame_column(k, e) } }
+        if r.intake[0].defaulted[k] && i.on_demand[k] is .Some(p) { r.values[i.columns[k]] = memory.once(s, p, x, []) catch { e => fail r.intake[0].blame_column(k, e) } }
     }
 }
 
 /// Makes the new row's values, and checks what must hold for them. False if a COPY leaves it out.
-priv fn Inserter.work_out(mut r: Inserter, i: Insert, x: With) -> bool fails { expr.Error } {
+priv fn Inserter.work_out(mut r: Inserter, s: store.Store, i: Insert, x: With, mut memory: Purse) -> bool fails { expr.Error } {
     let t = i.target.shape.table
     r.values.clear()
     for _ in 0..t.columns.len() { r.values.push(.Null) }
     for k in 0..i.columns.len() { r.values[i.columns[k]] = std.mem.replace(mut r.batch.values[r.next * r.batch.width + k], .Null) }
     for k in 0..i.defaults.len() {
         let (column, p) = i.defaults[k]
-        let _ = r.defaults[k].run(p, x.env) { _, _ => false }?
+        memory.work(s, mut r.defaults[k], p, x, [], .None)?
         r.values[column] = r.defaults[k].value(p)
     }
-    r.fill_in(i, x)?
+    r.fill_in(s, i, x, mut memory)?
     if i.filter is .Some(p) {
-        let row: [types.Value] = r.values
-        let _ = r.filter.run(p, x.env) { input, mut into => {
-            if input is .Column(place) { into = row[place.column].clone() }
-            true
-        } }?
+        memory.work(s, mut r.filter, p, x, r.values, .None)?
         if !r.filter.is_true(p) { return false }
     }
     for c in 0..t.columns.len() { if t.columns[c].not_null && r.values[c].is_null() { fail failing_row(null_in(t, c.to_u32()), r.values, x.env) } }
     if i.target.bad_check is .Some(e) { fail e.clone() }
-    let values: [types.Value] = r.values
     for k in 0..i.target.checks.len() {
         let p = i.target.checks[k].program
-        let _ = r.checks[k].run(p, x.env) { input, mut into => {
-            if input is .Column(place) { into = values[place.column].clone() }
-            true
-        } }?
+        memory.work(s, mut r.checks[k], p, x, r.values, .None)?
         if r.checks[k].value(p) is .Bool(false) { fail failing_row(check_failed(t, i.target.checks[k]), r.values, x.env) }
     }
     true
