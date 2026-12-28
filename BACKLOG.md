@@ -15,7 +15,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 3. **The values apps store:** S6-10 dates and `bytea`, S6-10c enums, S6-10a time zones, S6-10b JSON, S6-8 numbers that count up, S6-8b UUIDs.
 4. **Data that stays right:** S6-6 `ON CONFLICT`, S2-10 row locks and waiting jobs, S6-7 foreign keys.
 5. **Living with an app for years:** S4-3d and S6-5 `ALTER TABLE`, S4-3c and S6-14 what ORMs and migration tools read, S6-13 passwords and TLS, S6-13b who sees which rows and columns, S6-13c which user and trace a query is for, S2-8c small files.
-6. **Then:** S6-3b, S6-6b, S6-11 window functions, S4-3j formatting, S6-9 views, search (S6-15 to S6-17), and tables made for a job (S6-21, S6-22).
+6. **Then:** S6-3b, S6-6b, S6-11 window functions, S4-3j formatting, S6-9 views, search (S6-15 to S6-17), and tables made for a job (S6-21, S6-22), and Marrow inside programs in other languages (S6-23).
 
 ### S0-D Release 0.0.1
 - status: doing
@@ -624,6 +624,14 @@ Before step 5, because everything should work before we test connections and spe
 - note: the user's idea (2026-12-27), see `plan.md`. `std.sys.MemFs` won't do: it copies the whole file on every write.
 - do: a layer for `std.sys.Fs` that keeps files as blocks in memory and counts them in the budget. `:memory:` for the library, the shell and `marrow serve`; each `open` gets its own. The docs explain how a Blood program puts in storage of its own.
 - done when: the library's and server's tests also run on it, a full one gives `53100` or `53200` and goes on, and closing it gives all of its memory back.
+
+### S6-23 `mlib`: Marrow inside programs in other languages
+- status: todo
+- deps: S0-D, S6-18b, S4-3c
+- note: the user's idea (2026-12-27), "a mlib like pglib to do the same thing". Today only Blood programs can use Marrow without a server. PGlite does this for Postgres in JavaScript, and bloodgres aims at it too.
+- do: a small C interface (open, close, query with values, prepare, step, cancel, the last error with its SQLSTATE) in a package of its own, built with `blood build --emit cdylib` and `staticlib` and a generated header. A second entry takes and gives Postgres's wire messages, as PGlite does, so that existing drivers and ORMs run on it without a socket. Then packages: npm (Node first, the browser with the WebAssembly work under "Later") and Python. Ours has what PGlite doesn't: many connections at once, and no Postgres inside.
+- rule: `@export` counts as FFI. The engine's packages stay without it; only this one has it, and no `std.Unsafe` where Blood lets us do without. A mistake inside must come back as an error, not end the caller's process: Blood's libraries return zero after a trap, so test that with a program that makes one happen.
+- done when: the same tests as the Blood library's pass from C, Node and Python on all three systems, memory is given back on close (address sanitizer), and wrong use (null, a closed handle, two threads) gets an error.
 
 ### S6-19 `marrow lint`
 - status: todo
