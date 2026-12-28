@@ -1,0 +1,274 @@
+/// Keys that must stay: rows elsewhere refer to them. Any number of transactions may keep the same one, and until all of
+/// them are over nobody else can delete its row or move it. Its other columns may change meanwhile.
+///
+/// Nobody has to keep a key for themselves alone: a delete leaves a marker on the row, and that does it.
+namespace store
+
+/// Shared by every thread. Nothing in it needs to survive a crash: recovery ends every transaction.
+///
+/// It has only a hash of each key. If two are alike, someone waits who needn't.
+pub struct Keeps {
+    priv shards: Vec<std.sync.Mutex<Map<u64, Keepers>>>
+    /// How many there are, each once for every transaction that has it.
+    priv places: std.sync.Atomic<u64>
+    /// A transaction with more than this keeps whole trees instead.
+    most: u64
+}
+
+/// Few keys have more than one.
+priv struct Keepers { first: u64, others: Vec<u64> }
+
+/// One that a transaction has.
+@derive(Copy)
+pub struct Keep { priv tree: u32, priv hash: u64 }
+
+priv const KEEP_SHARDS: u64 = 16
+
+priv const MOST_KEPT: u64 = 16_384
+
+/// `limit` is how much memory the database may take.
+pub fn Keeps.new(limit: u64) -> Keeps {
+    let shards = Vec.new_linear<std.sync.Mutex<Map<u64, Keepers>>>()
+    for _ in 0..KEEP_SHARDS { shards.push_linear(std.sync.Mutex.new<Map<u64, Keepers>>(Map.new<u64, Keepers>())) }
+    Keeps { shards: move shards, places: std.sync.Atomic.new<u64>(0), most: std.num.clamp(limit / 64 / KEEP_COST, 64, MOST_KEPT) }
+}
+
+pub fn Keeps.free(move k: Keeps) {
+    let Keeps { shards, places: _, most: _ } = move k
+    std.Vec.drain_with(move shards) { move x => let _ = std.sync.Mutex.into_inner(move x) }
+}
+
+pub fn Keeps.places(k: Keeps) -> u64 { k.places.load(.Acquire) }
+
+/// False if the transaction has it already.
+priv fn Keeps.add(k: Keeps, hash: u64, txn: u64) -> bool {
+    let shards: [std.sync.Mutex<Map<u64, Keepers>>] = k.shards.view_linear()
+    // Whoever deletes looks at the number first, with the row's page locked, as it is now.
+    let _ = k.places.fetch_add(1, .AcqRel)
+    let is_new = shards[hash % KEEP_SHARDS].with { mut m => add_keeper(mut m, hash, txn) }
+    if !is_new { let _ = k.places.fetch_sub(1, .AcqRel) }
+    is_new
+}
+
+priv fn add_keeper(mut m: Map<u64, Keepers>, hash: u64, txn: u64) -> bool {
+    let .Some(taken) = m.remove(hash) else {
+        m.insert(hash, Keepers { first: txn, others: [] })
+        return true
+    }
+    let who = taken
+    let is_new = who.first != txn && !who.others.contains(txn)
+    if is_new { who.others.push(txn) }
+    m.insert(hash, who)
+    is_new
+}
+
+fn Keeps.let_go(k: Keeps, all: [Keep], txn: u64) {
+    let shards: [std.sync.Mutex<Map<u64, Keepers>>] = k.shards.view_linear()
+    for x in all { shards[x.hash % KEEP_SHARDS].with { mut m => remove_keeper(mut m, x.hash, txn) } }
+    let _ = k.places.fetch_sub(all.len(), .AcqRel)
+}
+
+priv fn remove_keeper(mut m: Map<u64, Keepers>, hash: u64, txn: u64) {
+    let .Some(taken) = m.remove(hash) else { return }
+    let who = taken
+    if who.first == txn {
+        let .Ok(next) = try who.others.pop() else {
+            // It never gives back room by itself.
+            if m.capacity() > 1024 && m.len() < m.capacity() / 16 { m = fewer(m) }
+            return
+        }
+        who.first = next
+    } else { who.others = who.others.filter { x => x != txn } }
+    m.insert(hash, who)
+}
+
+priv fn fewer(m: Map<u64, Keepers>) -> Map<u64, Keepers> {
+    let out: Map<u64, Keepers> = Map.with_capacity<u64, Keepers>(2 * m.len())
+    m.for_each { hash, who => out.insert(hash, who.clone()) }
+    out
+}
+
+/// Who has it, apart from `txn`.
+priv fn Keeps.others(k: Keeps, hash: u64, txn: u64) -> Vec<u64> {
+    let shards: [std.sync.Mutex<Map<u64, Keepers>>] = k.shards.view_linear()
+    shards[hash % KEEP_SHARDS].with { mut m =>
+        let out: Vec<u64> = []
+        if m.get_view(hash) is .Some(who) {
+            if who.first != txn { out.push(who.first) }
+            for x in who.others { if x != txn { out.push(x) } }
+        }
+        out
+    }
+}
+
+priv fn Store.hash_of(s: Store, tree: u32, key: [u8]) -> u64 { std.hash.xxh64(key, s.pager.file.database ^ (tree.to_u64() << 32)) }
+
+/// Stands for every key of the tree.
+priv fn Store.hash_of_tree(s: Store, tree: u32) -> u64 { std.hash.xxh64(b"", s.pager.file.database ^ ~tree.to_u64()) }
+
+/// What keeps `txn` from deleting the row, if anything does. Ask it with the row's page locked: `keep_key` looks at the
+/// row and keeps its key in one step too.
+fn Store.kept_from(s: Store, tree: u32, key: [u8], txn: u64) -> Option<Did> {
+    if s.keeps.places() == 0 { return .None }
+    for hash in [s.hash_of(tree, key), s.hash_of_tree(tree)] {
+        for other in s.keeps.others(hash, txn) {
+            match s.stands(other) {
+                .Open => return .Some(.Blocked { txn: other })
+                // No snapshot shows yet what it did, so nobody could find the row that needs this one.
+                .Unflushed => return .Some(.Unflushed)
+                .Since { .. } => ()
+            }
+        }
+    }
+    .None
+}
+
+/// How far `keep_key` has come with one key. Use a new one for each.
+pub struct Keeping {
+    /// The version to look at next, of a row that another transaction isn't done with.
+    priv behind: Option<Behind>
+    /// The transaction didn't keep the key before.
+    priv is_new: bool
+}
+
+pub fn Keeping.new() -> Keeping { Keeping { behind: .None, is_new: false } }
+
+@derive(Copy)
+priv enum Standing { Lost, Broken, There, Missing, Blocked { txn: u64 }, Unflushed, Behind { behind: Behind } }
+
+/// Makes sure that nobody else deletes or moves the row with this key before `t` ends. False if there's none, or none yet:
+/// another transaction may be adding it. `at` is any snapshot that's held, taken before this. If it stops, do it again
+/// with the same `k`.
+pub fn Store.keep_key(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], at: Snapshot, mut k: Keeping) -> bool fails { Stop } {
+    let got = try s.keep_on(mut w, mut t, tree, key, mut k)
+    if got is .Err(stop) { fail s.or_late(at, stop) }
+    s.still_holds(at)?
+    got?
+}
+
+priv fn Store.keep_on(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], mut k: Keeping) -> bool fails { Stop } {
+    let hash = s.hash_of(tree.id, key)
+    if k.behind is .None {
+        s.ready()?
+        s.begin(mut t, .Ordinary)?
+        s.stop_waiting(mut t)
+        if !t.whole.contains(tree.id) { s.make_room_to_keep(mut t, tree.id)? }
+        match s.keep_newest(mut w, mut t, tree, key, hash, mut k)? {
+            .There => return true
+            .Missing => return false
+            .Blocked { txn } => fail .Wait { txn }
+            .Behind { behind } => k.behind = .Some(behind)
+            .Unflushed | .Lost | .Broken => fail .Unflushed
+        }
+    }
+    let .Some(first) = k.behind else { return false }
+    let behind = first
+    for _ in 0..VERSIONS {
+        let bytes = s.read_old(mut w, behind.at)?
+        let look = s.look_before(tree.id, key, behind, bytes)
+        w.draft.old = bytes
+        w.draft.old_at = .Some(behind.at)
+        match look {
+            .Behind { behind: b } => {
+                behind = b
+                k.behind = .Some(b)
+                continue
+            }
+            .There => return true
+            .Broken | .Lost => fail .HistoryLost { at: behind.at }
+            .Missing | .Blocked { .. } | .Unflushed => ()
+        }
+        // Keeping it while waiting for the other one would look like a deadlock.
+        s.unkeep(mut t, tree.id, hash, mut k)
+        k.behind = .None
+        if !(s.stands(behind.txn) is .Open) { fail .Unflushed }
+        if look is .Missing { return false }
+        fail .Wait { txn: behind.txn }
+    }
+    fail .Again
+}
+
+/// Looks at the row as it is now, and keeps its key in the same step if it's there.
+priv fn Store.keep_newest(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], hash: u64, mut k: Keeping) -> Standing fails { Stop } {
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let tries: u64 = 0
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        match (frames[at.frame].body.with { mut b => try s.keep_newest_in(b, at.page, tree, key, hash, mut t, mut k) }) {
+            .Ok(.Lost) => s.lost(tree, .At(key), mut tries)?
+            .Ok(.Broken) | .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
+            .Ok(look) => {
+                s.pager.cache.touch(at.frame)
+                return look
+            }
+        }
+    }
+}
+
+/// Runs with the leaf locked.
+priv fn Store.keep_newest_in(s: Store, b: Body, page: u64, tree: Tree, key: [u8], hash: u64, mut t: Txn, mut k: Keeping) -> Standing fails { node.Fault } {
+    if !b.is_in(page, tree, 0) { return .Lost }
+    let look: Standing = match row_in(b.bytes, key)? {
+        .Outside => return .Lost
+        .Elsewhere | .Broken => return .Broken
+        .None => return .Missing
+        .Row { change: .None, .. } => .There
+        .Row { change: .Some(c), .. } => {
+            let stands: Stands = if c.txn == t.id { .Since { at: 0 } } else { s.stands(c.txn) }
+            if c.deleted {
+                return match stands { .Open => .Blocked { txn: c.txn }, .Unflushed => .Unflushed, .Since { .. } => .Missing }
+            }
+            if stands is .Since { .. } { .There } else if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn } } } else {
+                return if stands is .Open { .Missing } else { .Unflushed }
+            }
+        }
+    }
+    if !t.whole.contains(tree.id) && s.keeps.add(hash, t.id) {
+        t.keeps.push(Keep { tree: tree.id, hash })
+        k.is_new = true
+    }
+    look
+}
+
+/// What the row was before a change of a transaction that may still be taken back. That one may have deleted it and added
+/// it again: if only the second is undone, it's gone.
+priv fn Store.look_before(s: Store, tree: u32, key: [u8], behind: Behind, bytes: [u8]) -> Standing {
+    let .Some(o) = Old.read(bytes, behind.at, s.pager.file.database) else { return .Broken }
+    let .Row { tree: of, key: own, body, .. } = o.what else { return .Broken }
+    if o.txn != behind.txn || of.id != tree || own != key { return .Broken }
+    let .Ok(change) = try row.change_of(body) else { return .Broken }
+    let .Some(c) = change else { return .There }
+    if c.txn != behind.txn { return if c.deleted { .Missing } else { .There } }
+    if c.deleted { return .Blocked { txn: c.txn } }
+    if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn } } } else { .Missing }
+}
+
+priv fn Store.unkeep(s: Store, mut t: Txn, tree: u32, hash: u64, mut k: Keeping) {
+    if !k.is_new { return }
+    k.is_new = false
+    t.keeps = t.keeps.filter { x => x.hash != hash || x.tree != tree }
+    s.keeps.let_go([Keep { tree, hash }], t.id)
+}
+
+/// Makes sure that the transaction can keep one key more. If it has too many, it keeps all of a tree instead of each: then
+/// others wait until it ends whatever they delete there.
+priv fn Store.make_room_to_keep(s: Store, mut t: Txn, tree: u32) fails { Stop } {
+    if t.keeps.len() < s.keeps.most && s.has_room_to_keep() { return }
+    let counts: Map<u32, u64> = Map.new<u32, u64>()
+    for x in t.keeps { counts.insert(x.tree, (counts.lookup(x.tree) ?? 0) + 1) }
+    let (most, which) = (counts.lookup(tree) ?? 0, tree)
+    for x in counts.keys_view() {
+        let n = counts.lookup(x) ?? 0
+        if n <= most { continue }
+        most = n
+        which = x
+    }
+    // Without one to give up there's no memory to win.
+    if most < 2 { fail .OverBudget }
+    let whole = Keep { tree: which, hash: s.hash_of_tree(which) }
+    if s.keeps.add(whole.hash, t.id) { t.keeps.push(whole) }
+    t.whole.push(which)
+    let single = t.keeps.filter { x => x.tree == which && x.hash != whole.hash }
+    t.keeps = t.keeps.filter { x => x.tree != which || x.hash == whole.hash }
+    s.keeps.let_go(single, t.id)
+}
