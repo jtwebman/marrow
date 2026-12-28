@@ -4,6 +4,19 @@ A new database sorts text the way people expect: `apple`, `Banana`, `cherry`, `�
 Unicode's order with CLDR's changes, which suits nearly every language, and it's built in: `pkg/collate` makes the same order on every
 computer. A database made before this keeps sorting by bytes, and so does one that's made with `"C"`.
 
+## What can be asked for
+
+- **The whole database,** when it's made: `marrow.Options { collation: "sv" }`, `marrow --collation sv app.db` or
+  `marrow serve app.db --collation sv`. It takes `unicode` (the default), `C`, a language as ICU names it (`de`, `de-AT`, `zh-Hant`), and
+  ICU's options (`und-u-kn` sorts `file2` before `file10`). A database keeps what it was made with, and doesn't open if it's asked for
+  another.
+- **A column:** `name text COLLATE "sv-x-icu"`. Its keys sort that way too.
+- **A place in a query:** `ORDER BY name COLLATE "C"`.
+- **The names are Postgres's:** `C`, `POSIX`, `ucs_basic`, `pg_c_utf8`, `unicode`, `default`, and one like `de-AT-x-icu` for each place that CLDR
+  has. `pg_unicode_fast` is `0A000`.
+- **`name` columns** sort by bytes, as in Postgres. COLLATE makes a name text first.
+- `CREATE COLLATION` isn't there yet.
+
 ## From the catalog to a comparison
 
 | What | Where | When |
@@ -44,9 +57,9 @@ A key's bytes sort like its values. For a text in the order of a language that's
 | `日本語` | 11 | 25 |
 
 These are bytes with the one that says it isn't null. So plain text takes 4 bytes more, and other text about twice as much. A key can
-have at most an eighth of a page, some 2,000 bytes, so in the order of a language the longest text in an index is about 2,000 plain
-characters if few are capitals, and some 700 bytes of other text. It was about 2,000 bytes. Longer text gets the same error as ever,
-`54000`, and `COLLATE "C"` on the column gives the old limit back.
+have at most an eighth of a page, 1,014 bytes with the usual 8 KB pages. The longest text that fits in an index is then
+about 1,000 characters of ordinary English, 600 bytes of Russian or Japanese, and 400 bytes if every letter has an accent. By bytes it's 1,000
+bytes of anything. Longer text gets `54000` as ever, and `COLLATE "C"` on the column gives the old limit back.
 
 A key that only had weights would be smaller, but then an index would have to read the row to show a name, or to check that it's the
 right one. `SELECT name .. ORDER BY name LIMIT 20` would read 20 more pages. A key that always had the text would be simpler, and make the
