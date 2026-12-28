@@ -96,7 +96,7 @@ A query on one table goes straight from the table to its answer. Everything else
 
 - **In `FROM`** they may read what's to their left, with or without `LATERAL`. `WITH ORDINALITY`, names for the columns, `ROWS FROM (..)` and ordinary functions work too.
 - **Among the outputs** the query without them becomes a step below, and theirs hands on a row for each that they give, with nulls after the shorter ones. `LIMIT` stops them.
-- **Nothing is made beforehand:** a series of a billion rows takes the memory of a short one, and lets others have a turn like any long query. An array or document in a parameter is read where it is. One that comes from a table is still copied on the way, once among the outputs and twice in `FROM`. Those copies are counted.
+- **Nothing is made beforehand:** a series of a billion rows takes the memory of a short one, and lets others have a turn like any long query. An array or document in a parameter is read where it is. One that comes from a table isn't copied on the way either, unless something else in the query needs it too.
 
 ### Groups and repeats
 
