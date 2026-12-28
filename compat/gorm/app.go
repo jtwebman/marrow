@@ -104,7 +104,7 @@ func app(db *gorm.DB) {
 		}
 		return err
 	})
-	Step("many to many, add and take away", func() error {
+	Step("add and take away tags", func() error {
 		post := Post{ID: 1005}
 		err := First(
 			db.Model(&post).Association("Tags").Append(&Tag{ID: 1001, Name: "news"}),
