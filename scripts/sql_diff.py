@@ -862,6 +862,8 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes"
     if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
         return "what's generated from a null that can't be"
+    if statement.startswith("with ") and all(x.startswith("err\t42703\t") for x in (a, b)) and a.split("\t")[5] != b.split("\t")[5] and a.split("\t")[2] != b.split("\t")[2]:
+        return "the first of two mistakes"
     if a.startswith("err\t42P09\ttable reference") and b.startswith("err\t42712"):
         return "the first of two mistakes"
     if b.startswith("err\t54000\tindex row size"):
