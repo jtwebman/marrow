@@ -4,6 +4,7 @@ expr_diff.py make SEED COUNT CASES     write random queries over a few rows
 expr_diff.py functions SEED COUNT CASES  write random calls of every function and operator we have
 expr_diff.py arrays SEED COUNT CASES   write random queries with arrays
 expr_diff.py json SEED COUNT CASES     write random queries with json and jsonb
+expr_diff.py patterns SEED COUNT CASES  write random calls of to_char, to_number, to_timestamp and to_date
 expr_diff.py ask CASES ANSWERS         answer them with stock
 expr_diff.py compare CASES STOCK OURS  report every difference
 expr_diff.py sample COUNT CASES STOCK OURS
@@ -16,6 +17,7 @@ import sys
 from collections import Counter
 
 import json_questions
+import pattern_questions
 from array_questions import questions
 from types_diff import ARRAY_OID, OID, esc, lit, named, read, unesc, write
 
@@ -752,6 +754,13 @@ if __name__ == "__main__":
     elif command == "json":
         asked = json_questions.questions(random.Random(int(args[0])), int(args[1]))
         write(args[2], [q for q in make(0, 0) if not q.startswith("q\t")] + ["\t".join(["q", rows, esc(q)]) for rows, q in asked])
+    elif command == "patterns":
+        asked, zone = [q for q in make(0, 0) if not q.startswith("q\t")], None
+        for z, q in pattern_questions.questions(random.Random(int(args[0])), int(args[1])):
+            asked += [] if z == zone else ["zone\t" + z]
+            asked.append("\t".join(["q", "0", esc(q)]))
+            zone = z
+        write(args[2], asked)
     elif command == "ask":
         s = Stock()
         write(args[1], [s.answer(q) for q in read(args[0])])
