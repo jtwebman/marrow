@@ -2,7 +2,22 @@
 namespace run
 
 @derive(Copy)
-priv enum Stage { Work, Number, Row, Entries { next: u64 }, Return }
+priv enum Stage {
+    /// Making the new row's values, in this order.
+    Work
+    Default { next: u64 }
+    /// The defaults that a COPY's data asks for.
+    Fill { next: u64 }
+    Filter
+    Generate { next: u64 }
+    Check { next: u64 }
+    Number
+    Row
+    Entries { next: u64 }
+    Return { next: u64 }
+}
+
+priv fn Stage.is_making(x: Stage) -> bool { !(x is .Number | .Row | .Entries { .. } | .Return { .. }) }
 
 /// How many rows to change before others have a turn.
 const A_TURN: u64 = 128
@@ -22,17 +37,20 @@ struct Inserter {
     spool: Spool
     is_gathered: bool
     defaults: Vec<expr.Machine>
+    generated: Vec<expr.Machine>
     checks: Vec<expr.Machine>
     returning: Vec<expr.Machine>
     stage: Stage
     values: Vec<types.Value>
+    /// What RETURNING gives of it so far.
+    told: Vec<types.Value>
     key: Vec<u8>
     stowed: Stowed
     done: u64
 }
 
 fn Inserter.idle() -> Inserter {
-    Inserter { reader: Reader.new(), intake: [], is_hungry: false, filter: expr.Machine.idle(), batch: Batch.new(), next: 0, more: true, spool: Spool.new(), is_gathered: false, defaults: [], checks: [], returning: [], stage: .Work, values: [], key: [], stowed: Stowed.new(), done: 0 }
+    Inserter { reader: Reader.new(), intake: [], is_hungry: false, filter: expr.Machine.idle(), batch: Batch.new(), next: 0, more: true, spool: Spool.new(), is_gathered: false, defaults: [], generated: [], checks: [], returning: [], stage: .Work, values: [], told: [], key: [], stowed: Stowed.new(), done: 0 }
 }
 
 fn Inserter.new(i: Insert, x: With) -> Inserter {
@@ -40,9 +58,12 @@ fn Inserter.new(i: Insert, x: With) -> Inserter {
     // A query that sorts or counts has read everything before it gives its first row.
     r.is_gathered = !i.reads_itself || i.source.sort.len() > 0 || i.source.totals.is_some()
     for (_, p) in i.defaults { r.defaults.push(expr.Machine.new(p, x.params)) }
+    for (_, p) in i.target.generated { r.generated.push(expr.Machine.new(p, x.params)) }
     for c in i.target.checks { r.checks.push(expr.Machine.new(c.program, x.params)) }
     r.returning = machines_for(i.returned, x)
     if i.filter is .Some(p) { r.filter = expr.Machine.new(p, x.params) }
+    // What a row asks for comes before what the next one does: its defaults may tell with `currval` what it got.
+    if i.source.inquires() { r.batch = Batch.of(1, 1) }
     r
 }
 
@@ -56,7 +77,7 @@ fn Inserter.close(mut r: Inserter, s: store.Store, mut p: Purse) {
 /// Reads all rows of the query. If it stops, do it again. Few rows stay in the batch.
 priv fn Inserter.gather(mut r: Inserter, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, i: Insert, x: With, mut p: Purse) fails { store.Stop, expr.Error } {
     while r.more {
-        if r.batch.is_full() { r.put_away(s, mut p)? }
+        if r.batch.rows > 0 { r.put_away(s, mut p)? }
         r.more = r.reader.step(s, mut w, v, mut h, i.source, x, mut p, mut r.batch)?
     }
     if r.spool.count() > 0 {
@@ -123,18 +144,25 @@ fn Inserter.step(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t: st
             if r.more { continue }
             return false
         }
-        if r.stage is .Work {
-            if !(r.work_out(s, i, x, mut p) catch { e => fail r.blame(e, true) }) {
+        if r.stage.is_making() {
+            let is_wanted = r.work_out(s, i, x, mut p) catch {
+                expr.Error { code, message, detail, hint, position, context, about } => fail r.blame(expr.Error { code, message, detail, hint, position, context, about }, true)
+                e => fail e
+            }
+            if !is_wanted {
                 r.end_row(mut p)
+                r.stage = .Work
                 r.next += 1
                 turns += 1
                 continue
             }
             r.stage = .Number
         }
-        r.add_row(s, mut w, mut t, sight.kept(), i, x, numbers, mut p) catch {
-            expr.Error { code, message, detail, hint, position, context, about } => fail r.blame(expr.Error { code, message, detail, hint, position, context, about }, false)
-            e => fail e
+        if !(r.stage is .Return { .. }) {
+            r.add_row(s, mut w, mut t, sight.kept(), i, x, numbers, mut p) catch {
+                expr.Error { code, message, detail, hint, position, context, about } => fail r.blame(expr.Error { code, message, detail, hint, position, context, about }, false)
+                e => fail e
+            }
         }
         if i.returned is .Some(y) { r.hand_out(s, y, x, mut p, mut out)? }
         r.end_row(mut p)
@@ -153,6 +181,7 @@ priv fn Inserter.end_row(mut r: Inserter, mut p: Purse) {
     r.key = []
     r.filter.shed()
     for k in 0..r.defaults.len() { r.defaults[k].shed() }
+    for k in 0..r.generated.len() { r.generated[k].shed() }
     for k in 0..r.checks.len() { r.checks[k].shed() }
     for k in 0..r.returning.len() { r.returning[k].shed() }
     p.end_row()
@@ -237,49 +266,79 @@ priv fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, m
             }
         }
     }
-    r.stage = .Return
+    r.stage = .Return { next: 0 }
 }
 
-/// Adds what RETURNING wants to know of the new row. There's no old one.
-priv fn Inserter.hand_out(mut r: Inserter, s: store.Store, y: Returned, x: With, mut p: Purse, mut out: Batch) fails { expr.Error } {
-    let row: Vec<types.Value> = []
-    for k in 0..y.values.len() {
-        p.work_plain(s, mut r.returning[k], y.values[k], x, r.values, .Some(y.base + 1))?
-        row.push(r.returning[k].value(y.values[k]))
+/// Adds what RETURNING wants to know of the new row. There's no old one. If it stops, do it again.
+priv fn Inserter.hand_out(mut r: Inserter, s: store.Store, y: Returned, x: With, mut p: Purse, mut out: Batch) fails { store.Stop, expr.Error } {
+    if r.stage is .Return { next } {
+        for k in next..y.values.len() {
+            r.stage = .Return { next: k }
+            p.work(s, mut r.returning[k], y.values[k], x, r.values, .Some(y.base + 1))?
+            r.told.push(r.returning[k].value(y.values[k]))
+        }
     }
-    p.hand_over(mut out, mut row)
+    p.hand_over(mut out, mut r.told)
 }
 
-/// Puts in the defaults that a COPY's data asks for.
-priv fn Inserter.fill_in(mut r: Inserter, s: store.Store, i: Insert, x: With, mut memory: Purse) fails { expr.Error } {
-    if r.intake.is_empty() { return }
-    for k in 0..i.columns.len() {
-        if r.intake[0].defaulted[k] && i.on_demand[k] is .Some(p) { r.values[i.columns[k]] = memory.once_plain(s, p, x, []) catch { e => fail r.intake[0].blame_column(k, e) } }
-    }
-}
-
-/// Makes the new row's values, and checks what must hold for them. False if a COPY leaves it out.
-priv fn Inserter.work_out(mut r: Inserter, s: store.Store, i: Insert, x: With, mut memory: Purse) -> bool fails { expr.Error } {
+/// Makes the new row's values, and checks what must hold for them. False if a COPY leaves it out. If it stops, do it again.
+priv fn Inserter.work_out(mut r: Inserter, s: store.Store, i: Insert, x: With, mut memory: Purse) -> bool fails { store.Stop, expr.Error } {
     let t = i.target.shape.table
-    r.values.clear()
-    for _ in 0..t.columns.len() { r.values.push(.Null) }
-    for k in 0..i.columns.len() { r.values[i.columns[k]] = std.mem.replace(mut r.batch.values[r.next * r.batch.width + k], .Null) }
-    for k in 0..i.defaults.len() {
-        let (column, p) = i.defaults[k]
-        memory.work_plain(s, mut r.defaults[k], p, x, [], .None)?
-        r.values[column] = r.defaults[k].value(p)
+    if r.stage is .Work {
+        r.values.clear()
+        for _ in 0..t.columns.len() { r.values.push(.Null) }
+        for k in 0..i.columns.len() { if i.columns[k] != NOBODYS { r.values[i.columns[k]] = std.mem.replace(mut r.batch.values[r.next * r.batch.width + k], .Null) } }
+        r.stage = .Default { next: 0 }
     }
-    r.fill_in(s, i, x, mut memory)?
-    if i.filter is .Some(p) {
-        memory.work_plain(s, mut r.filter, p, x, r.values, .None)?
-        if !r.filter.is_true(p) { return false }
+    if r.stage is .Default { next } {
+        for k in next..i.defaults.len() {
+            r.stage = .Default { next: k }
+            let (column, p) = i.defaults[k]
+            memory.work(s, mut r.defaults[k], p, x, [], .None)?
+            r.values[column] = r.defaults[k].value(p)
+        }
+        r.stage = .Fill { next: 0 }
     }
-    for c in 0..t.columns.len() { if t.columns[c].not_null && r.values[c].is_null() { fail failing_row(null_in(t, c.to_u32()), r.values, x.env) } }
-    if i.target.bad_check is .Some(e) { fail e.clone() }
-    for k in 0..i.target.checks.len() {
-        let p = i.target.checks[k].program
-        memory.work_plain(s, mut r.checks[k], p, x, r.values, .None)?
-        if r.checks[k].value(p) is .Bool(false) { fail failing_row(check_failed(t, i.target.checks[k]), r.values, x.env) }
+    if r.stage is .Fill { next } {
+        for k in next..i.on_demand.len() {
+            r.stage = .Fill { next: k }
+            if i.on_demand[k] is .Some(p) && r.intake[0].defaulted[k] { r.values[i.columns[k]] = r.demanded(s, k, p, x, mut memory)? }
+        }
+        r.stage = .Filter
+    }
+    if r.stage is .Filter {
+        if i.filter is .Some(p) {
+            memory.work(s, mut r.filter, p, x, r.values, .None)?
+            if !r.filter.is_true(p) { return false }
+        }
+        r.stage = .Generate { next: 0 }
+    }
+    if r.stage is .Generate { next } {
+        for k in next..i.target.generated.len() {
+            r.stage = .Generate { next: k }
+            let (column, p) = i.target.generated[k]
+            memory.work(s, mut r.generated[k], p, x, r.values, .None)?
+            r.values[column] = r.generated[k].value(p)
+        }
+        for c in 0..t.columns.len() { if t.columns[c].not_null && r.values[c].is_null() { fail failing_row(null_in(t, c.to_u32()), r.values, x.env) } }
+        if i.target.bad_check is .Some(e) { fail e.clone() }
+        r.stage = .Check { next: 0 }
+    }
+    if r.stage is .Check { next } {
+        for k in next..i.target.checks.len() {
+            r.stage = .Check { next: k }
+            let p = i.target.checks[k].program
+            memory.work(s, mut r.checks[k], p, x, r.values, .None)?
+            if r.checks[k].value(p) is .Bool(false) { fail failing_row(check_failed(t, i.target.checks[k]), r.values, x.env) }
+        }
     }
     true
+}
+
+/// The default that a COPY's data asks for in its column `k`.
+priv fn Inserter.demanded(r: Inserter, s: store.Store, k: u64, p: expr.Program, x: With, mut memory: Purse) -> types.Value fails { store.Stop, expr.Error } {
+    memory.once(s, p, x, []) catch {
+        expr.Error { code, message, detail, hint, position, context, about } => fail r.intake[0].blame_column(k, expr.Error { code, message, detail, hint, position, context, about })
+        e => fail e
+    }
 }

@@ -40,6 +40,8 @@ case $1 in
     # /tables.sql: the library's own if it has one, else shared/tables.sql.
     if ! psql -d app -p "$(port "$2")" -c 'select users.id, posts.id, tags.id, post_tags.tag_id, comments.id, samples.id from users, posts, tags, post_tags, comments, samples limit 0' > /dev/null 2>&1; then
       made=ours
+      # A migration that stopped halfway may have left some of them, without what its later steps add.
+      psql -q -d app -p "$(port "$2")" -c 'drop table if exists users, posts, tags, post_tags, comments, samples cascade' > /dev/null 2>&1
       psql -d app -p "$(port "$2")" -f - > /dev/null
     fi
     psql -d app -p "$(port "$2")" -f /shared/rows.sql > /dev/null

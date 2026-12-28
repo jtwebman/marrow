@@ -45,9 +45,13 @@ priv fn Test.shed(mut t: Test) { t.machine.shed() }
 
 priv fn Test.new(p: Option<expr.Program>, x: With) -> Test { Test { machine: if p is .Some(q) { expr.Machine.new(q, x.params) } else { expr.Machine.idle() } } }
 
-/// A side that isn't there is all null.
+/// A side that isn't there is all null. If it stops, do it again.
 priv fn run_on(s: store.Store, p: expr.Program, mut m: expr.Machine, rows: [Vec<types.Value>], there: (bool, bool), x: With, mut memory: Purse) fails { store.Stop, expr.Error } {
     loop {
+        if m.is_inquiring(p) {
+            let v = memory.inquiring.answer_for(mut m, p)?
+            m.give(p, v)
+        }
         let wants = m.run(p, x.params, x.env, mut memory.meter) { input, mut into => {
             if input is .Column(place) && is_there(there, place.table) {
                 if expr.heft(rows[place.table][place.column]) > 0 { return false }
@@ -63,6 +67,7 @@ priv fn run_on(s: store.Store, p: expr.Program, mut m: expr.Machine, rows: [Vec<
                 memory.charge(s, expr.heft(rows[place.table][place.column]))?
                 m.give(p, rows[place.table][place.column].clone())
             }
+            .Some(.Inquiry) => ()
             .Some(.Aggregate(_) | .Grouped(_)) => return
         }
     }
@@ -103,8 +108,19 @@ priv enum Meeting {
     Done
 }
 
+/// What's left to do for the rows in `rows`.
+@derive(Copy)
+priv enum Pending {
+    No
+    /// Whether they match, and then to give them out. `held` is the place of the one that's held, if one is.
+    Match { held: Option<u64> }
+    /// Giving them out, or one with nulls for the side that isn't there.
+    Tell { left: bool, right: bool }
+}
+
 struct Joiner {
     now: Meeting
+    trial: Pending
     inputs: Vec<Work>
     feeds: Vec<Feed>
     /// The rows that are being compared, left and right.
@@ -141,8 +157,6 @@ struct Joiner {
     entry: u64
     /// There's a row to take past, and the next one to compare it with.
     is_turned: bool
-    /// Both rows are there and weren't compared yet.
-    is_met: bool
     matched: bool
     candidate: Option<u64>
     rest: u64
@@ -167,12 +181,12 @@ struct Joiner {
 fn Joiner.new(steps: Steps, p: Join, x: With, share: u64) -> Joiner {
     let bytes = batch_size(share)
     let k = Joiner {
-        now: .Gathering, inputs: [Work.new(steps, p.left, x, share), Work.new(steps, p.right, x, share)], feeds: [], rows: [[], []], key: [], keys: [[], []], filter: Test.new(p.filter, x), after: Test.new(p.after, x), made: []
+        now: .Gathering, trial: .No, inputs: [Work.new(steps, p.left, x, share), Work.new(steps, p.right, x, share)], feeds: [], rows: [[], []], key: [], keys: [[], []], filter: Test.new(p.filter, x), after: Test.new(p.after, x), made: []
         purse: Purse.new(share.saturating_sub(2 * bytes)), is_grouped: false, group: 0, seed: .None, turns: 0, picker: [], pins: [], reach: Test.new(.None, x), looks: 0, enough: x.most_looks, sides: [Side.new(), Side.new()], held: 0, chunk: 0, entry: 0
-        is_turned: false, is_met: false, matched: false, candidate: .None, rest: 0, sorters: [], purses: [], due: .None, is_sorted: [false, false], has_record: [false, false], is_over: [false, false], is_last: false, is_first: true
+        is_turned: false, matched: false, candidate: .None, rest: 0, sorters: [], purses: [], due: .None, is_sorted: [false, false], has_record: [false, false], is_over: [false, false], is_last: false, is_first: true
         again: Spool.new(), later: Spool.new(), is_kept: false
     }
-    for _ in 0..2 { k.feeds.push(Feed { batch: Batch.of(ENOUGH_ROWS, bytes), at: 0, ended: false }) }
+    for _ in 0..2 { k.feeds.push(Feed { batch: Batch.of(steps.at_once, bytes), at: 0, ended: false }) }
     for e in p.keys {
         k.keys[0].push(expr.Machine.new(e.left, x.params))
         k.keys[1].push(expr.Machine.new(e.right, x.params))
@@ -187,6 +201,10 @@ fn Joiner.new(steps: Steps, p: Join, x: With, share: u64) -> Joiner {
 }
 
 fn Joiner.step(mut k: Joiner, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Join, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if !(k.trial is .No) {
+        k.finish_trial(s, p, x, mut out)?
+        if k.now is .Looking { k.end_match(1) }
+    }
     loop {
         if out.is_full() { return true }
         match k.now {
@@ -342,6 +360,27 @@ priv fn Joiner.make_key(mut k: Joiner, s: store.Store, side: u64, p: Join, x: Wi
     true
 }
 
+/// Does what `trial` says. A condition can ask for something and stop. Then `step` comes back here first, so whoever sets
+/// a trial must have done everything else for these rows.
+priv fn Joiner.finish_trial(mut k: Joiner, s: store.Store, p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
+    if k.trial is .Match { held } {
+        let is_match = if held is .Some(_) { k.filter.passes(s, p.filter, k.rows, (true, true), x, mut k.purse)? } else {
+            k.reach.passes(s, if p.reach is .Some(r) { r.filter.clone() } else { .None }, k.rows, (true, true), x, mut k.purse)?
+        }
+        if !is_match {
+            k.trial = .No
+            return
+        }
+        k.matched = true
+        if held is .Some(i) { k.sides[k.held].matched[i] = true }
+        k.trial = .Tell { left: true, right: true }
+    }
+    if k.trial is .Tell { left, right } {
+        k.tell(s, p, (left, right), x, mut out)?
+        k.trial = .No
+    }
+}
+
 /// Gives out the rows as they are now, or nulls for a side that isn't there.
 priv fn Joiner.tell(mut k: Joiner, s: store.Store, p: Join, there: (bool, bool), x: With, mut out: Batch) fails { store.Stop, expr.Error } {
     if !k.after.passes(s, p.after, k.rows, there, x, mut k.purse)? { return }
@@ -357,7 +396,11 @@ priv fn Joiner.tell(mut k: Joiner, s: store.Store, p: Join, there: (bool, bool),
     k.purse.hand_over(mut out, mut k.made)
 }
 
-priv fn Joiner.tell_alone(mut k: Joiner, s: store.Store, side: u64, p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } { if p.kind.keeps(side) { k.tell(s, p, (side == 0, side == 1), x, mut out)? } }
+priv fn Joiner.tell_alone(mut k: Joiner, s: store.Store, side: u64, p: Join, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
+    if !p.kind.keeps(side) { return }
+    k.trial = .Tell { left: side == 0, right: side == 1 }
+    k.finish_trial(s, p, x, mut out)?
+}
 
 // ---- finding by key ----
 
@@ -404,14 +447,10 @@ priv fn Joiner.look(mut k: Joiner, s: store.Store, mut w: store.Worker, v: Look,
             k.matched = false
             k.looks += 1
         }
-        if k.is_met || k.picker[0].next(s, mut w, v.at, pick, x, mut k.purse)? {
-            if !k.is_met { k.rows[1] = std.mem.take(mut k.picker[0].row) }
-            k.is_met = true
-            if k.reach.passes(s, r.filter, k.rows, (true, true), x, mut k.purse)? {
-                k.matched = true
-                k.tell(s, p, (true, true), x, mut out)?
-            }
-            k.is_met = false
+        if k.picker[0].next(s, mut w, v.at, pick, x, mut k.purse)? {
+            k.rows[1] = std.mem.take(mut k.picker[0].row)
+            k.trial = .Match { held: .None }
+            k.finish_trial(s, p, x, mut out)?
             k.end_match(1)
             continue
         }
@@ -497,23 +536,15 @@ priv fn Joiner.pass(mut k: Joiner, s: store.Store, mut w: store.Worker, v: Look,
 /// Compares the current row with the held ones that are left. False if `out` is full before it's through.
 priv fn Joiner.go_past(mut k: Joiner, s: store.Store, p: Join, by_key: bool, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
     while k.candidate is .Some(i) {
-        if !k.is_met {
-            if out.is_full() { return false }
-            k.end_match(k.held)
-            k.take_turn()?
-            let record = k.sides[k.held].record(i)
-            if !by_key || key_in(record) == k.key.view_of() {
-                k.purse.read(s, record, mut k.rows[k.held])?
-                k.is_met = true
-            }
-        }
-        if k.is_met && k.filter.passes(s, p.filter, k.rows, (true, true), x, mut k.purse)? {
-            k.matched = true
-            k.sides[k.held].matched[i] = true
-            k.tell(s, p, (true, true), x, mut out)?
-        }
-        k.is_met = false
+        if out.is_full() { return false }
+        k.end_match(k.held)
+        k.take_turn()?
         k.candidate = if by_key { k.sides[k.held].after(i) } else { k.sides[k.held].following(i) }
+        let record = k.sides[k.held].record(i)
+        if by_key && key_in(record) != k.key.view_of() { continue }
+        k.purse.read(s, record, mut k.rows[k.held])?
+        k.trial = .Match { held: .Some(i) }
+        k.finish_trial(s, p, x, mut out)?
     }
     true
 }

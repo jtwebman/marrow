@@ -23,6 +23,9 @@ struct GroupKey { value: expr.Program, text: types.TextOrder }
 /// Everything a group has beside its aggregates.
 priv fn Group.width(p: Group) -> u64 { p.by.len() + p.carried.len() }
 
+@derive(Copy)
+priv enum Taking { Next, Tell, Count }
+
 struct Grouper {
     input: Vec<Work>
     batch: Batch
@@ -38,15 +41,18 @@ struct Grouper {
     /// `key` and `row` aren't in the sorter yet.
     is_due: bool
     is_sorted: bool
-    /// The sorter's row isn't in its group yet, and whether it's already in `row`.
-    has_next: bool
-    is_taken: bool
-    /// A group that's over, while it isn't known whether it's wanted.
-    told: Option<Vec<types.Value>>
+    /// How many values of the key `row` has already, if working out the next one stopped.
+    keyed: u64
+    /// How far it is with the row that comes from the sorter.
+    phase: Taking
     /// The group whose rows are coming: its key, what all of them have, and its aggregates so far.
     now: Option<Vec<u8>>
     shared: Vec<types.Value>
     sums: Vec<types.Aggregate>
+    /// The row of the last group, while it's found out whether it's wanted.
+    done: Option<Vec<types.Value>>
+    /// The sorter has no more rows.
+    is_last: bool
     is_over: bool
     /// Rows since others last had a turn.
     turns: u64
@@ -55,8 +61,8 @@ struct Grouper {
 fn Grouper.new(steps: Steps, p: Group, x: With, share: u64) -> Grouper {
     let bytes = batch_size(share)
     let k = Grouper {
-        input: [Work.new(steps, p.from, x, share)], batch: Batch.of(ENOUGH_ROWS, bytes), at: 0, ended: false, by: [], having: if p.having is .Some(h) { expr.Machine.new(h, x.params) } else { expr.Machine.idle() }
-        counter: expr.Counter.new(p.totals, x.params), purse: Purse.new(share.saturating_sub(bytes)), sorter: Sorter.new(.None), key: [], row: [], is_due: false, is_sorted: false, has_next: false, is_taken: false, told: .None, now: .None, shared: [], sums: [], is_over: false, turns: 0
+        input: [Work.new(steps, p.from, x, share)], batch: Batch.of(steps.at_once, bytes), at: 0, ended: false, by: [], having: if p.having is .Some(h) { expr.Machine.new(h, x.params) } else { expr.Machine.idle() }
+        counter: expr.Counter.new(p.totals, x.params), purse: Purse.new(share.saturating_sub(bytes)), sorter: Sorter.new(.None), key: [], row: [], is_due: false, is_sorted: false, keyed: 0, phase: .Next, now: .None, shared: [], sums: [], done: .None, is_last: false, is_over: false, turns: 0
     }
     for g in p.by { k.by.push(expr.Machine.new(g.value, x.params)) }
     k
@@ -80,9 +86,9 @@ priv fn Grouper.let_go(mut k: Grouper, s: store.Store) {
     k.having = expr.Machine.idle()
     k.counter.shed()
     k.now = .None
-    k.told = .None
     k.shared = []
     k.sums = []
+    k.done = .None
     k.purse.close(s)
 }
 
@@ -108,21 +114,24 @@ fn Grouper.step(mut k: Grouper, s: store.Store, mut w: store.Worker, v: Look, mu
         k.is_sorted = true
     }
     while !k.is_over {
-        if out.is_full() { return true }
-        k.turns += 1
-        if k.turns >= A_LOT || k.purse.is_tired() {
-            k.turns = 0
-            fail .Again
+        if k.phase is .Next {
+            if out.is_full() { return true }
+            k.turns += 1
+            if k.turns >= A_LOT || k.purse.is_tired() {
+                k.turns = 0
+                fail .Again
+            }
+            k.is_last = !k.sorter.next(s)?
+            k.phase = .Tell
         }
-        if !k.has_next && !k.sorter.next(s)? {
+        if k.is_last {
             k.tell(s, p, x, mut out)?
             k.is_over = true
             k.let_go(s)
         } else {
-            k.has_next = true
             k.take(s, p, x, mut out)?
-            k.has_next = false
             k.end_row()
+            k.phase = .Next
         }
     }
     false
@@ -149,71 +158,59 @@ priv fn Grouper.sort(mut k: Grouper, s: store.Store, mut w: store.Worker, v: Loo
     }
 }
 
+/// Puts the row's key in `key`, and what's wanted of it in `row`. If it stops, do it again.
 priv fn Grouper.read_row(mut k: Grouper, s: store.Store, p: Group, x: With) fails { store.Stop, expr.Error } {
-    errdefer k.drop_row()
-    k.key.clear()
-    k.row.clear()
+    if k.keyed == 0 {
+        k.key.clear()
+        k.row.clear()
+    }
     let row = k.batch.row(k.at)
-    for i in 0..p.by.len() {
+    for i in k.keyed..p.by.len() {
+        k.keyed = i
         k.purse.work(s, mut k.by[i], p.by[i].value, x, row, .None)?
         let value = k.by[i].value(p.by[i].value)
         k.purse.push_key(s, mut k.key, value, types.ASC, p.by[i].text)?
         k.row.push(move value)
     }
+    k.keyed = 0
     for from in [p.carried.view_of(), p.read.view_of()] {
         for c in from { k.purse.push(s, mut k.row, row[c])? }
     }
 }
 
-/// Adds the sorter's row to its group. If that's a new one, the last one is done.
+/// Adds the sorter's row to its group. If that's a new one, the last one is done. If it stops, do it again.
 priv fn Grouper.take(mut k: Grouper, s: store.Store, p: Group, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
-    if !k.is_taken {
-        k.turn_to_group(s, p, x, mut out)?
+    if k.phase is .Tell {
+        if !(k.now is .Some(key) && std.bytes.eq(key, k.sorter.key())) {
+            k.tell(s, p, x, mut out)?
+            let key = k.sorter.key().to_vec()
+            if key.len() >= expr.BIG { k.purse.charge(s, key.len())? }
+            k.now = .Some(key)
+            k.sums = p.totals.group()?
+        }
         k.sorter.take(s, mut k.purse, mut k.row)?
-        k.is_taken = true
+        k.phase = .Count
     }
     k.purse.count(s, mut k.counter, p.totals, mut k.sums, x, k.row)?
-    k.is_taken = false
     if k.shared.is_empty() { for i in 0..p.width() { k.shared.push(std.mem.replace(mut k.row[i], .Null)) } }
 }
 
-priv fn Grouper.turn_to_group(mut k: Grouper, s: store.Store, p: Group, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
-    if k.told.is_some() || !(k.now is .Some(key) && std.bytes.eq(key, k.sorter.key())) {
-        k.tell(s, p, x, mut out)?
-        let key = k.sorter.key().to_vec()
-        if key.len() >= expr.BIG { k.purse.charge(s, key.len())? }
-        k.now = .Some(key)
-        k.sums = p.totals.group()?
-    }
-}
-
-/// Gives out the group that all rows were added to, if it's wanted.
+/// Gives out the group that all rows were added to, if it's wanted. If it stops, do it again.
 priv fn Grouper.tell(mut k: Grouper, s: store.Store, p: Group, x: With, mut out: Batch) fails { store.Stop, expr.Error } {
-    if k.told.is_none() { k.sum_up(s, p)? }
-    let .Some(row) = std.mem.take(mut k.told) else { return }
-    if p.having is .Some(h) {
-        let _ = try { k.purse.work(s, mut k.having, h, x, row, .None)? } catch { e => {
-            k.told = .Some(row)
-            fail e
-        } }
-        if !k.having.is_true(h) {
-            row.clear()
-            return k.end_row()
-        }
+    if std.mem.take(mut k.now) is .Some(_) {
+        // Adding up a long number takes two more copies.
+        k.purse.brace(s, 3 * expr.group_heft(k.sums))?
+        let sums = p.totals.results(k.sums)?
+        k.purse.charge(s, expr.heft_of(sums))?
+        let row = std.mem.take(mut k.shared)
+        row.append_move(sums)
+        k.sums = []
+        k.done = .Some(row)
     }
-    k.purse.hand_over(mut out, mut row)
+    if k.done is .Some(row) && p.having is .Some(h) {
+        k.purse.work(s, mut k.having, h, x, row, .None)?
+        if !k.having.is_true(h) { k.done = .None }
+    }
+    if std.mem.take(mut k.done) is .Some(row) { k.purse.hand_over(mut out, mut row) }
     k.end_row()
-}
-
-/// Puts everything that's known of the group in `told`.
-priv fn Grouper.sum_up(mut k: Grouper, s: store.Store, p: Group) fails { expr.Error } {
-    if std.mem.take(mut k.now) is .None { return }
-    // Adding up a long number takes two more copies.
-    k.purse.brace(s, 3 * expr.group_heft(k.sums))?
-    let sums = p.totals.results(k.sums)?
-    k.purse.charge(s, expr.heft_of(sums))?
-    let row = std.mem.take(mut k.shared)
-    row.append_move(sums)
-    k.sums = []
-    k.told = .Some(row)
 }
