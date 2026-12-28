@@ -51,12 +51,25 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 - **A statement never sees its own changes.** `INSERT .. SELECT` from the same table collects its rows first, and an `UPDATE` that changes the key finds all its rows first.
 - **Read committed:** each statement has its own snapshot. If someone changed a row after it, the statement waits for them, takes the row as it is now, checks `WHERE` again and works out the new values again. If they gave it another key, it's followed there, however often it moved (R41 and R42 in `storage.md`). A row that was deleted is gone, even if another one has its key by now.
 - **Each row is changed once, though our own changes always show.** A row that the statement puts under a key further on could be met there again, or hide the row that its snapshot shows there. So a statement that changes keys finds all its rows first. The same goes for one that changes what the index it goes by holds. Any other goes through the table as it changes it, until it has to follow a row to another key: then it finds the rest first too. Keys that it takes from a row someone else moved away or deleted are remembered, and that row, if it was found, is followed from there.
-- **`FOR UPDATE` and `ON CONFLICT` aren't there yet.** `FOR UPDATE` and its kin will need the same: lock, and on `Changed` follow the row with `Store.trace`, check the condition again and lock it under its new key. `Write.Lock` makes the row ours, so it shows under the new key too, and has to be minded as above. `ON CONFLICT DO UPDATE` finds its row by the key that clashed, and Postgres doesn't follow it: if it has moved by the time the lock is free, it starts again with the insert.
+- **`FOR UPDATE` isn't there yet.** It and its kin will need the same: lock, and on `Changed` follow the row with `Store.trace`, check the condition again and lock it under its new key. `Write.Lock` makes the row ours, so it shows under the new key too, and has to be minded as above.
 - **Repeatable read:** one snapshot for the whole transaction, taken by its first query. A row that changed since gives `40001`.
 - **A row stays the same one when its key changes.** If a row is deleted and another is put under the same key, that's another row.
 - **Errors undo the statement.** Outside a transaction block that's everything. Inside one, the block can only be rolled back, or go back to a savepoint.
 - **`RETURNING`** tells about each row as soon as it's changed. It can name the row before and after the change as `old` and `new`, as in Postgres 18 and later. When the client's batch is full the statement pauses, and changes the rest once there's room.
 - **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`.
+
+### `ON CONFLICT`
+
+`pkg/run/conflict.blood` finds the indexes that the clause is about, `pkg/run/rival.blood` adds the rows, and the `Editor` of an `UPDATE` does what `DO UPDATE` says.
+
+1. **First the indexes are asked who has the row's key** (`Store.holder`), as it is now and not as the snapshot shows it. A row that someone is still changing is waited for. We have nothing in the table for this row meanwhile, so two statements that add the same single row can't block each other.
+2. **If nobody has it, the row goes in as always.** Someone else may have been faster by then. Then the row is taken out again (`undo_to` where it began), and it starts over with the question. The same goes if *another* unique index has a key of the row: only if nobody is in the way at the second look is that a `23505`.
+3. **`DO NOTHING`** leaves the row out.
+4. **`DO UPDATE`** locks the row that's in the way, looks whether the index still leads to it, and changes it as it is then. If it's gone meanwhile, or moved to another key, it starts over with the question. A row for which `WHERE` isn't true stays locked, as in Postgres.
+
+- **A row can be changed only once** (`21000`). Each row says which step of its transaction changed it last (`docs/storage.md`), so nothing has to be remembered, however many rows there are.
+- **Repeatable read:** a row in the way that's newer than the snapshot gives `40001`, also with `DO NOTHING`.
+- **Several rows in one statement** can still block each other, if two statements have the same ones in another order: `40P01` for one of them. Sorting them by key avoids that, in Postgres too.
 
 ## Advisory locks and `pg_sleep`
 
@@ -204,6 +217,12 @@ A statement that comes again with the same text isn't parsed or planned again.
 |---|---|---|
 | Repeatable read: a key that was deleted after the snapshot is used again | Works, and the transaction may then see two rows with one primary key | `40001` |
 | A unique value is taken, and another transaction is changing other columns of that row | Waits, then `23505` | `23505` at once |
+| `ON CONFLICT (b) DO NOTHING`, and another transaction is changing other columns of the row that's in the way | Waits | Leaves the new row out at once, unless `b` is the primary key |
+| Repeatable read: another transaction locked the row with a `DO UPDATE .. WHERE` that isn't true for it, after the snapshot | `DO NOTHING` goes on, and the row can be changed once it's unlocked | `DO NOTHING` waits, and changing the row gives `40001` (S2-10 changes both) |
+| A row that others can refer to by `a` or by `b` gets another `a`, and before that's committed someone adds a row that refers to its `b` | Waits | Goes on, because `b` stays the same |
+| `ON CONFLICT (a) DO UPDATE SET a = 4` on the row whose `a` is 4, while another transaction adds a row that refers to it | Waits, because the key is among the columns to set | Goes on, because the key stays the same |
+| An insert with `ON CONFLICT` waited because of another unique key, and meanwhile someone took the key that the clause is about | Goes on where it was: `23505` for the other key | Asks for the clause's key first, and waits for that |
+| `ON CONFLICT (a) WHERE b` with a `b` that isn't a boolean, or a table with the alias `excluded` | Works | `42804` and `42712` |
 | `DISTINCT ON (2)` where output 2 is there twice, and `ORDER BY` names it by what it is | `42P10`, because it takes the first of them for `ORDER BY` | Works |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
@@ -226,7 +245,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | A transaction that made or dropped an index changes the table, while others queue for it | Takes another lock behind them, and may get `40P01` | Has all it needs, and goes on |
 | Someone waits for a table that several others hold, and one of those waits for them | `40P01` at once | `40P01` as soon as the holders that aren't part of the circle are done, because it waits for one at a time |
 | `DROP INDEX` waits for a table, and someone who uses the table already needs a row of a third one who queues behind it | Lets the third one go first | `40P01` for one of them |
-| Going back to a savepoint after making an index, TRUNCATE or DROP TABLE | Lets go of the table | Holds the table until the transaction ends |
+| Going back to a savepoint, or a mistake after one, when a table was changed, emptied, dropped or got an index since | Lets go of the table | Holds the table until the transaction ends |
 | `GROUP BY` or `DISTINCT` where equal values look different, such as `1.0` and `1.00` | Shows any of them | So do we, but it may be another |
 | A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
@@ -253,7 +272,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 
 These get `0A000`:
 - `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`, foreign keys that are added by `ALTER TABLE`, and a dump of a database that has foreign keys.
-- Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE` and `RETURNING`, `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
+- Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` in front of `UPDATE` and `DELETE` or with a statement in it that changes rows, subqueries in `UPDATE`, `DELETE`, `ON CONFLICT DO UPDATE` and `RETURNING`, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.
@@ -269,7 +288,8 @@ These get `0A000`:
 - **Functions that give rows** (`pkg/calls/rows_tests.blood`, `apps/sql_diff/rows_tests.blood`): against counting, lookups and what does the same in one piece, with the memory a row said it needs, little memory, series of a billion and functions nested deep.
 - **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
-- **Foreign keys** (`KIND=foreign scripts/sql-diff.sh`, `pkg/marrow/foreign_tests.blood`): random tables that refer to each other and themselves with every action, changed by one or three clients, against stock. Then six threads change them at both isolation levels, and no snapshot may ever show a row that refers to nothing. After a crash or a disk fault no cascade may be there by half.
+- **`ON CONFLICT`** (`KIND=conflicts scripts/sql-diff.sh`, `pkg/marrow/upsert_tests.blood`, `apps/sql_diff/conflict_tests.blood`): chosen and random scripts against stock, with three clients. Six threads add the same few keys while others delete them and move them: nothing may be lost, and nobody may be told of a duplicate.
+- **Foreign keys** (`KIND=foreign scripts/sql-diff.sh`, `pkg/marrow/foreign_tests.blood`): random tables that refer to each other and themselves with every action, changed by one or three clients, against stock. Then six threads change them at both isolation levels, some of it with `ON CONFLICT`, and no snapshot may ever show a row that refers to nothing, except to a repeatable read transaction that deleted the other row itself (it still sees rows that others have pointed elsewhere, as in Postgres). After a crash or a disk fault no cascade may be there by half.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.
 - **With and without indexes** (`apps/sql_diff/index_tests.blood`): the same random statements in two databases, one with indexes that come and go. Every query must give the same rows, in the same order if it asks for one.
 - **Building indexes** (`apps/sql_diff/build_tests.blood`): a table that doesn't fit in memory gets its indexes while others commit and snapshots are cut off, and must still get an entry for every row.

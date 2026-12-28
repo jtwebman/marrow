@@ -669,26 +669,41 @@ def set_or_reset(n):
     return group("set-local" if n["is_local"] == "true" else "set", word(name), *to)
 
 
+def assigned(items):
+    sets, i = [], 0
+    while i < len(items):
+        value, many = items[i]["val"], 1
+        if value["node"] == "MULTIASSIGNREF":
+            many = int(value["ncolumns"])
+            value = value["source"]
+        sets.append(group("set", column_places(items[i:i + many]), expr(value)))
+        i += many
+    return sets
+
+
+def on_conflict(n):
+    if not n:
+        return ""
+    if n["action"] == "3":
+        raise Unknown("on conflict do select")
+    target = []
+    if n["infer"]:
+        x = n["infer"]
+        target = [":constraint " + word(x["conname"])] if x["conname"] is not None else [keys("keys", x["indexElems"]), optional("where", x["whereClause"])]
+    action = [":do-update", *assigned(n["targetList"]), optional("where", n["whereClause"])] if n["action"] == "2" else [":do-nothing"]
+    return group("on-conflict", *target, *action) + at(n)
+
+
 def statement(n):
     kind = n["node"]
     if kind == "SELECTSTMT":
         return select(n)
     if kind == "INSERTSTMT":
-        if n["onConflictClause"]:
-            raise Unknown("on conflict")
         return group("insert", withs(n), table(n["relation"]), column_places(n["cols"]) if n["cols"] else "",
                      ["", ":overriding-user", ":overriding-system"][int(n["override"])],
-                     select(n["selectStmt"]) if n["selectStmt"] else "", returning(n["returningClause"]))
+                     select(n["selectStmt"]) if n["selectStmt"] else "", on_conflict(n["onConflictClause"]), returning(n["returningClause"]))
     if kind == "UPDATESTMT":
-        sets, i, items = [], 0, n["targetList"]
-        while i < len(items):
-            value, many = items[i]["val"], 1
-            if value["node"] == "MULTIASSIGNREF":
-                many = int(value["ncolumns"])
-                value = value["source"]
-            sets.append(group("set", column_places(items[i:i + many]), expr(value)))
-            i += many
-        return group("update", withs(n), table(n["relation"]), *sets, sources("from", n["fromClause"]),
+        return group("update", withs(n), table(n["relation"]), *assigned(n["targetList"]), sources("from", n["fromClause"]),
                      optional("where", n["whereClause"]), returning(n["returningClause"]))
     if kind == "DELETESTMT":
         return group("delete", withs(n), table(n["relation"]), sources("from", n["usingClause"]),
