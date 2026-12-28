@@ -10,6 +10,7 @@ import sys
 import time
 from collections import Counter
 
+import ask_scripts
 import group_scripts
 import sub_scripts
 import join_scripts
@@ -444,8 +445,8 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [sub_scripts.script] * 2 + [moved_scripts.script]
-    return CHOSEN + RETURNING + join_scripts.CHOSEN + group_scripts.CHOSEN + sub_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [moved_scripts.script]
+    return CHOSEN + RETURNING + join_scripts.CHOSEN + group_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -644,6 +645,9 @@ def allowed(statement, a, b):
             return "DISTINCT ON a column that's listed twice"
     if re.match(r"delete from \S+ (as \S+ |\w+ )?using ", statement) and a.startswith("ok") and b.startswith("ok") and a.count("\t|") == b.count("\t|"):
         return "a deleted row may be joined to any that match"
+    bare = lambda x: [re.sub(r":character(?: varying)?\(\d+\)|:bpchar", ":", x.split("\t|")[0])] + rows_sorted(x)[1:]
+    if " union all " in statement and "order by" not in outermost(statement) and bare(a) == bare(b):
+        return "the length of a type if only one side of a UNION ALL is left"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):

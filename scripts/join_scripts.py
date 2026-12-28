@@ -121,7 +121,7 @@ def query(r, tables, depth):
     k = r.random()
     if k < 0.12 and parts == 1 and len(set(n for n, _ in item.columns)) == len(item.columns):
         return "select * from " + item.text + conditions(r, item, parts), item.columns
-    if k < 0.24:
+    if k < 0.24 and not any(t in LOOK_ALIKE for _, t in outputs[:-1]):
         by, over = outputs[:-1], outputs[-1][0]
         text = "select %s from %s%s%s" % (", ".join([x for x, _ in by] + ["count(%s)" % over]), item.text, conditions(r, item, parts), " group by " + ", ".join(x for x, _ in by) if by else "")
         names = ["g%d" % i for i in range(len(by))] + ["count"]
@@ -189,7 +189,13 @@ def pair(r, left, right):
     return x, y, t
 
 
+# Makes a condition with a query in it, while a script is made that is to have some.
+ASK = None
+
+
 def test(r, item):
+    if ASK and r.random() < 0.3:
+        return ASK(item)
     x, t = column(r, item)
     k = r.random()
     if k < 0.45:
