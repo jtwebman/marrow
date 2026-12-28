@@ -23,6 +23,8 @@ priv enum Doing {
     Set { next: u64 }
     Generate { next: u64 }
     Check { next: u64 }
+    /// Passes over the row if another part of the statement had it first.
+    Claim
     Plan
     /// Makes sure nobody else changes the row while its long values are stored.
     Lock
@@ -107,7 +109,12 @@ pub struct Sight {
     pub base: Option<store.Snapshot> = .None
     /// The step at which the statement began, if it tells its own changes from earlier ones.
     before: u32 = store.EVERY_STEP
+    /// Other statements in its WITH change rows too.
+    shares: bool = false
 }
+
+/// Whether the statement itself made the last change to a row, given that one.
+fn Sight.is_spent(x: Sight, last: Option<row.Change>, t: store.Txn) -> bool { last is .Some(c) && c.txn == t.id && c.step >= x.before }
 
 /// What the statement's queries see: nothing that it changed itself.
 fn Sight.view(x: Sight, t: store.Txn) -> store.View { store.View { at: x.at, txn: t.id, step: x.before } }
@@ -185,7 +192,7 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
     }
     let turns: u64 = 0
     loop {
-        let v = store.View { at: g.fresh ?? sight.at, txn: t.id }
+        let v = store.View { at: g.fresh ?? sight.at, ..sight.view(t) }
         match g.doing {
             .Find => {
                 if g.is_told { return false }
@@ -194,7 +201,7 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
                 turns += 1
                 g.end_row(mut memory)
                 if e.joined is .Some(j) {
-                    if !g.find_match(s, mut w, store.View { at: sight.at, txn: t.id }, Look { at: sight.view(t), plans }, mut h, shape, j, x, mut memory)? { return false }
+                    if !g.find_match(s, mut w, Look { at: sight.view(t), plans }, mut h, shape, j, x, mut memory)? { return false }
                     continue
                 }
                 if !g.find(s, mut w, v, shape, mut memory)? { return false }
@@ -210,7 +217,7 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
             .Again => {
                 let is_there = s.trace(mut w, g.before ?? sight.at, v.at, shape.table.tree, mut g.trail)?
                 if sight.is_kept { fail lost_to(if is_there { "update" } else { "delete" }) }
-                if !is_there {
+                if !is_there || sight.shares && sight.is_spent(s.last_change(mut w, shape.table.tree, g.trail.key)?, t) {
                     g.finish_row(s)
                     continue
                 }
@@ -258,7 +265,7 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
                     }
                 }
                 if e.errand is .Refuses { g.vow = .Some(store.Keeping.new()) }
-                g.doing = if e.errand is .Refuses { .Refuse } else if g.finding { .Keep } else if e.deletes { .Row } else { .Set { next: 0 } }
+                g.doing = if e.errand is .Refuses { .Refuse } else if g.finding { .Keep } else if e.deletes { .Claim } else { .Set { next: 0 } }
             }
             .Keep => {
                 g.found.add(s, mut memory, g.key, [])?
@@ -285,7 +292,18 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
             }
             .Check { next } => {
                 g.check(s, v, next, e, x, mut memory)?
-                g.doing = .Plan
+                g.doing = .Claim
+            }
+            .Claim => {
+                if sight.shares && sight.is_spent(s.last_change(mut w, shape.table.tree, g.key)?, t) {
+                    if g.is_told { fail second_time() }
+                    let .Ok(change) = try row.change_of(g.body) else { fail damaged(shape.table) }
+                    // It's this row that was changed, if nobody else can have done that since we saw it. Otherwise that row
+                    // may have gone and made room for another one.
+                    if sight.is_kept || change is .Some(c) && c.txn == t.id { g.finish_row(s) } else { g.doing = .Look }
+                    continue
+                }
+                g.doing = if e.deletes { .Row } else { .Plan }
             }
             .Plan => {
                 g.make_new_key(s, v, e, mut memory)?
@@ -432,7 +450,7 @@ priv fn Editor.take_key(mut g: Editor, s: store.Store, mut p: Purse, move key: V
 }
 
 /// Finds the next row that a match says to change, or another match for a row that others have changed meanwhile.
-priv fn Editor.find_match(mut g: Editor, s: store.Store, mut w: store.Worker, v: store.View, look: Look, mut h: Shelves, shape: Shape, j: Joined, x: With, mut memory: Purse) -> bool fails { store.Stop, expr.Error } {
+priv fn Editor.find_match(mut g: Editor, s: store.Store, mut w: store.Worker, look: Look, mut h: Shelves, shape: Shape, j: Joined, x: With, mut memory: Purse) -> bool fails { store.Stop, expr.Error } {
     g.c.others.clear()
     if !g.matches[0].advance(s, mut w, look, mut h, j, x, mut memory)? {
         g.let_go(s)
@@ -444,7 +462,7 @@ priv fn Editor.find_match(mut g: Editor, s: store.Store, mut w: store.Worker, v:
         g.let_go(s)
         g.key = g.matches[0].sorter.key().to_vec()
         is_hidden = g.taken.contains(g.key)
-        if !is_hidden && !s.read(mut w, v, shape.table.tree, g.key, mut g.body)? { fail damaged(shape.table) }
+        if !is_hidden && !s.read(mut w, look.at, shape.table.tree, g.key, mut g.body)? { fail damaged(shape.table) }
         g.matches[0].turn()
     }
     if is_hidden { g.doing = .Look } else {

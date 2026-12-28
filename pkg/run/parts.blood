@@ -1,0 +1,182 @@
+/// The statements in a WITH that change rows, `WITH gone AS (DELETE .. RETURNING ..) INSERT ..`. The rest of this package
+/// calls them the parts of a statement.
+///
+/// A part puts what it returns on a shelf, as a query of a WITH does. It runs to its end as soon as anyone wants one of its
+/// rows, so what the others find doesn't go by how many rows there are. Parts that nobody asked run last, the later ones first.
+///
+/// All parts and the statement itself see the tables as they were before it (`Sight.before`). If two would change the same
+/// row, the first to come to it does, and the other passes over it (`Editor.is_spent`).
+namespace run
+
+/// A statement whose names are known, but which isn't made yet.
+enum CheckedStatement { Query { query: expr.Checked }, Insert { insert: Box<CheckedInsert> }, Edit { edit: Box<CheckedEdit> } }
+
+struct CheckedPart { shelved: expr.Shelved, statement: CheckedStatement }
+
+/// Checks a WITH in front of the whole statement, and answers with its parts.
+fn check_parts(mut b: expr.Binder, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, sources: Sources, mut set: Setting) -> Vec<CheckedPart> fails { expr.Error } {
+    let out: Vec<CheckedPart> = []
+    for id in b.withs_in_order(ast.with_of(stmt))? {
+        match ast.with(id).query {
+            .Select { select } => b.check_with(id, select)?
+            .Change { stmt: part } => {
+                let number = b.begin_change(id)?
+                b.check_withs(ast.with_of(part))?
+                let t = sources.target_of(ast, part)?
+                check_target(ast, part, t)?
+                let statement = check_change(mut b, ast, part, Shape.new(t)?, mut set)?
+                let shelved = b.end_change(id, number, statement.returned())?
+                out.push(CheckedPart { shelved, statement })
+            }
+        }
+    }
+    out
+}
+
+/// The table that one of the parts changes.
+priv fn Sources.target_of(x: Sources, ast: sql.Ast, part: sql.Id<sql.Stmt>) -> catalog.Table fails { expr.Error } {
+    let .Some(target) = ast.target_of(part) else { fail unsupported("this statement in WITH", 0) }
+    for y in x.all {
+        if y.at.at != target.at { continue }
+        match y.table {
+            .Ok(t) => return t.clone()
+            .Err(e) => fail e.clone()
+        }
+    }
+    fail unsupported("this statement in WITH", 0)
+}
+
+/// Checks a statement that changes rows. The binder is at a level of its own, where only the queries of its WITH are known.
+fn check_change(mut b: expr.Binder, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: Shape, mut set: Setting) -> CheckedStatement fails { expr.Error } {
+    match ast.stmt(stmt) {
+        .Insert { insert } => .Insert { insert: Box.new(check_insert(mut b, ast, ast.insert(insert), target, mut set)?) }
+        .Update(u) => .Edit { edit: Box.new(check_update(mut b, ast, u, target)?) }
+        .Delete(d) => .Edit { edit: Box.new(check_delete(mut b, ast, d, target)?) }
+        _ => fail unsupported("this statement", 0)
+    }
+}
+
+priv fn CheckedStatement.returned(c: CheckedStatement) -> Option<expr.Targets> {
+    match c {
+        .Query { .. } => .None
+        .Insert { insert } => insert.view().returned.clone()
+        .Edit { edit } => edit.view().returned.clone()
+    }
+}
+
+/// Makes it ready to run. `t` is the tree of its level.
+fn CheckedStatement.compile(move c: CheckedStatement, mut t: expr.Tree, ast: sql.Ast, sources: Sources, mut set: Setting) -> Plan fails { expr.Error } {
+    match c {
+        .Query { query } => .Query(compile_query(query, mut t, set)?)
+        .Insert { insert } => {
+            let own = move insert
+            .Insert(own.take().compile(mut t, ast, sources, mut set)?)
+        }
+        .Edit { edit } => {
+            let own = move edit
+            .Edit(own.take().compile(mut t, mut set)?)
+        }
+    }
+}
+
+/// Makes the parts ready to run, and takes them out of the tree, so that whoever makes the statement itself doesn't meet them.
+fn compile_parts(move parts: Vec<CheckedPart>, mut t: expr.Tree, ast: sql.Ast, sources: Sources, mut set: Setting) -> Vec<Shelved> fails { expr.Error } {
+    let out: Vec<Shelved> = []
+    if parts.is_empty() { return out }
+    for p in move parts {
+        let at = p.shelved.at.to_u64()
+        t.inner[at].tree.spent = t.spent
+        let change = (move p.statement).compile(mut t.inner[at].tree, ast, sources, mut set)?
+        t.spent = t.inner[at].tree.spent
+        t.spend(std.mem.size_of<Shelved>() + std.mem.size_of<Plan>())?
+        // Only a client can want fewer rows, and that doesn't see this one.
+        out.push(Shelved { number: p.shelved.number, query: Query.empty(), at_once: ENOUGH_ROWS, change: .Some(Box.new(change)), given: .Some(Handed { count: t.params.len(), more: [] }) })
+    }
+    let left: Vec<expr.Shelved> = []
+    for x in t.shelves {
+        let is_part = false
+        for y in out { is_part = is_part || y.number == x.number }
+        if !is_part { left.push(x) }
+    }
+    t.shelves = left
+    out
+}
+
+// ---- plans ----
+
+/// Takes the queries of all WITHs out of a plan and what's in it, and puts each at the place of its number, along with the
+/// statement's parts. There are `count`.
+fn Plan.collect_shelves(mut p: Plan, move parts: Vec<Shelved>, count: u64) {
+    let all = parts
+    let begins = !all.is_empty()
+    p.give_shelves(mut all)
+    if count == 0 { return }
+    let shelves = by_number(move all, count)
+    // A part may want them before the statement itself begins.
+    if begins { for (number, given) in p.take_own() { shelves[number].given = .Some(Handed { count: given.count, more: given.more.clone() }) } }
+    p = match std.mem.replace(mut p, .Query(Query.empty())) {
+        .Query(q) => .Query(Query { shelves, ..q })
+        .Insert(i) => .Insert(Insert { source: Query { shelves, ..i.source }, ..i })
+        .Edit(e) => .Edit(Edit { shelves, ..e })
+    }
+}
+
+fn Plan.give_shelves(mut p: Plan, mut to: Vec<Shelved>) {
+    p = match std.mem.replace(mut p, .Query(Query.empty())) {
+        .Query(q) => {
+            let x = q
+            x.give_shelves(mut to)
+            .Query(x)
+        }
+        .Insert(i) => {
+            let x = i
+            x.source.give_shelves(mut to)
+            x.take_ends()
+            .Insert(x)
+        }
+        .Edit(e) => {
+            let x = e
+            x.give_shelves(mut to)
+            .Edit(x)
+        }
+    }
+}
+
+priv fn Plan.take_own(mut p: Plan) -> Vec<(u32, Handed)> {
+    let own: Vec<(u32, Handed)> = []
+    p = match std.mem.replace(mut p, .Query(Query.empty())) {
+        .Query(q) => {
+            let x = q
+            own = std.mem.take(mut x.own)
+            .Query(x)
+        }
+        .Insert(i) => {
+            let x = i
+            own = std.mem.take(mut x.source.own)
+            .Insert(x)
+        }
+        .Edit(e) => {
+            let x = e
+            own = std.mem.take(mut x.own)
+            .Edit(x)
+        }
+    }
+    own
+}
+
+/// All queries of its WITHs, each at the place of its number.
+fn Plan.shelves(p: Plan) -> [Shelved] {
+    match p {
+        .Query(q) => q.shelves
+        .Insert(i) => i.source.shelves
+        .Edit(e) => e.shelves
+    }
+}
+
+fn Plan.has_parts(p: Plan) -> bool {
+    for x in p.shelves() { if x.change.is_some() { return true } }
+    false
+}
+
+/// Whether running it can change rows.
+pub fn Plan.changes(p: Plan) -> bool { !(p is .Query(_)) || p.has_parts() }
