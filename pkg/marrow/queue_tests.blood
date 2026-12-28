@@ -1,0 +1,141 @@
+/// Threads that hand out jobs with FOR UPDATE, and that lock rows before they work out what to put in them.
+namespace marrow
+
+const CHORES: u64 = 150
+const PURSES: u64 = 4
+
+/// Takes a job in one of the ways apps do. Its number, or none if there was none to be had.
+fn take_job(mut c: Connection, mut r: std.rand.Rng, who: u64) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let me: types.Value = .Int4(who.to_i32())
+    let how = r.below(5)
+    if how == 0 {
+        let got = c.query("update jobs set done = true, who = $1 where id = (select id from jobs where not done order by id limit 1 for update skip locked) returning id", [me])?
+        return if got.rows.is_empty() { .None } else { .Some(number(got, 0, 0)) }
+    }
+    let _ = c.run(if how == 1 { "begin isolation level repeatable read" } else { "begin" })?
+    let query = match how {
+        1 | 2 => "select id from jobs where not done order by id limit 1 for update skip locked"
+        3 => "select j.id from jobs j join kinds k on k.id = j.kind where not j.done order by k.rank, j.id limit 1 for no key update of j skip locked"
+        // This one waits, and may then find that the job is done.
+        _ => "select id from jobs where not done order by id limit 1 for update"
+    }
+    let got = c.query(query, [])?
+    if got.rows.is_empty() {
+        let _ = c.run("commit")?
+        return .None
+    }
+    let id = number(got, 0, 0)
+    // Another try is needed for some.
+    if r.below(6) == 0 {
+        let _ = c.run("rollback")?
+        return .Some(-1)
+    }
+    let done = c.query("update jobs set done = true, who = $1, times = times + 1 where id = $2", [me, .Int4(id.to_i32())])?
+    assert done.tag == "UPDATE 1"
+    let _ = c.run("commit")?
+    .Some(id)
+}
+
+/// Moves something from one purse to another, by the amounts it read before.
+fn move_money(mut c: Connection, mut r: std.rand.Rng) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let a = r.below(PURSES)
+    let b = (a + 1 + r.below(PURSES - 1)) % PURSES
+    let _ = c.run("begin")?
+    let held: Vec<i64> = []
+    if r.below(2) == 0 {
+        for at in [a, b] { held.push(number(c.query("select n from purses where id = $1 for update", [.Int4(at.to_i32())])?, 0, 0)) }
+    } else {
+        let got = c.query("select id, n from purses where id in ($1, $2) order by id for update", [.Int4(a.to_i32()), .Int4(b.to_i32())])?
+        assert got.rows.len() == 2
+        let first = if number(got, 0, 0) == a.to_i64() { 0u64 } else { 1 }
+        held.push(number(got, first, 1))
+        held.push(number(got, 1 - first, 1))
+    }
+    let much = 1 + r.below(5).to_i64()
+    let _ = c.query("update purses set n = $1, moves = moves + 1 where id = $2", [.Int8(held[0] - much), .Int4(a.to_i32())])?
+    let _ = c.query("update purses set n = $1, moves = moves + 1 where id = $2", [.Int8(held[1] + much), .Int4(b.to_i32())])?
+    let _ = c.run("commit")?
+}
+
+struct Shift { jobs: Vec<i64>, moves: i64 }
+
+fn work_a_shift(db: Db, who: u64, seed: u64) -> Result<Shift, str> needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed * 100 + who))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let codes: Vec<str> = ["40P01", "40001"]
+    let did = Shift { jobs: [], moves: 0 }
+    let idle: u64 = 0
+    while idle < 3 {
+        match try take_job(mut c, mut r, who) {
+            .Ok(.Some(id)) => {
+                idle = 0
+                if id >= 0 { did.jobs.push(id) }
+            }
+            .Ok(.None) => idle += 1
+            .Err(e) => {
+                if !codes.contains(e.code) { return .Err("job: ${e.code} ${e.message}") }
+                if (try c.run("rollback")).is_err() { return .Err("no way back") }
+            }
+        }
+        if r.below(3) > 0 { continue }
+        match try move_money(mut c, mut r) {
+            .Ok(_) => did.moves += 1
+            .Err(e) => {
+                if e.code != "40P01" { return .Err("money: ${e.code} ${e.message}") }
+                if (try c.run("rollback")).is_err() { return .Err("no way back") }
+            }
+        }
+    }
+    .Ok(did)
+}
+
+test "threads that take jobs with FOR UPDATE do each of them once, and what's locked before it's changed is never lost" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Whoever waited this long would have waited for ever.
+        let db = open("app.db", Options { memory_mb: 13, most_connections: THREADS + 1, lock_wait_ms: 60_000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table kinds (id int primary key, rank int); insert into kinds values (0, 2), (1, 1), (2, 3); create table jobs (id int primary key, kind int references kinds, done bool not null default false, who int, times int default 0); insert into jobs select i, i % 3 from generate_series(1, $CHORES) i; create table purses (id int primary key, n int not null, moves int default 0); insert into purses select i, 100 from generate_series(0, ${PURSES - 1}) i")?
+        let all = crew.Crew.new(THREADS)
+        let ends = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+            all.gather()
+            work_a_shift(db, who, seed)
+        })
+        let taken: Set<i64> = Set.new<i64>()
+        let moves: i64 = 0
+        for i in 0..THREADS {
+            match ends[i] {
+                .Ok(x) => {
+                    for id in x.jobs { std.test.assert_eq("job $id is done once", taken.insert(id), true) }
+                    moves += x.moves
+                    std.test.assert_eq("and says who did it", asked(mut c, "select count(*) from jobs where who = $i"), "${x.jobs.len()}")
+                }
+                .Err(why) => std.test.assert_eq("thread $i: $why", "wrong", "")
+            }
+        }
+        std.test.assert_eq("every job is done", asked(mut c, "select count(*), bool_and(done), max(times) < 2 from jobs"), "$CHORES|t|t")
+        std.test.assert_eq("by those that say so", taken.len(), CHORES)
+        std.test.assert_eq("no change is lost", asked(mut c, "select sum(n), sum(moves) from purses"), "${100 * PURSES}|${2 * moves}")
+    }
+}
+
+test "holding more rows than the memory allows is refused, and all of them are free again" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key); insert into t select i from generate_series(1, 60000) i")?
+        for how in ["for update", "for share"] {
+            let _ = c.run("begin")?
+            let got = try c.query("select count(*) from (select a from t $how offset 0) x", [])
+            std.test.assert_eq(how, match got { .Ok(x) => shown(x), .Err(e) => e.code.clone() }, "53200")
+            let _ = c.run("rollback")?
+            std.test.assert_eq("some still can", asked(mut c, "select count(*) from (select a from t where a <= 1000 $how offset 0) x"), "1000")
+        }
+        // A change takes no such place.
+        std.test.assert_eq("all are free", c.query("update t set a = a where a > 0", [])?.tag, "UPDATE 60000")
+    }
+}
