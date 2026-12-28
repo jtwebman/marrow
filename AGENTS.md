@@ -145,7 +145,8 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 ## This computer
 - Windows 11, 4 CPUs in Docker. Blood on Windows is experimental: use it for quick checks and tests, but **judge speed and durability on Linux**.
 - Git Bash may not find Blood: `export PATH="$PATH:$(cygpath "$LOCALAPPDATA")/Programs/Blood/bin"`.
-- Linux box: `docker build -t marrow-dev docker`. It has Blood, Clang, stock Postgres 19, `psql`, `pgbench` and psycopg.
+- **Blood with our fixes:** `export PATH="$(scripts/blood.sh):$PATH"`. It builds the first time. `scripts/blood.pin` says which commit of the fork.
+- Linux box: `scripts/box.sh` builds it, also as `marrow-dev`. It has our Blood, Clang, stock Postgres 19, `psql`, `pgbench` and psycopg.
 - Mac (ARM): `scripts/mac.sh [command..]` runs the checks there over SSH. `scripts/arm.sh` runs them on ARM Linux, in Docker there. The full set is `scripts/check.sh`, `scripts/linux.sh`, `scripts/mac.sh` and, before a release, `scripts/arm.sh`. Nothing runs on GitHub (the user's call). If the Mac is asleep or away, say so and carry on.
 - Mounting a folder from Git Bash: `MSYS_NO_PATHCONV=1 docker run --rm -v "C:/Users/jtweb/projects/marrow:/src:ro" marrow-dev ..`. Copy sources off the mount before building, because it's slow.
 - One benchmark at a time, with nothing else running. Give scripts a way to run one part, so each piece takes about a minute. Stop only containers and processes you started.

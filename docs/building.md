@@ -3,11 +3,13 @@
 You need:
 
 - **[Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)**, exactly that version.
+- **Git**, to fetch our fixes to it. When we find a bug in Blood we fix it and tell its makers, and build with the fix until a release has it. `scripts/blood.sh` builds that Blood beside the release, which takes 2 to 15 minutes the first time.
 - **Clang 16 or newer.** On Windows also the Visual Studio C++ build tools and the Windows SDK.
 
 ```sh
 git clone https://github.com/jtwebman/marrow
 cd marrow
+export PATH="$(scripts/blood.sh):$PATH"    # in Git Bash on Windows
 blood pkg fetch
 blood build marrow_app.main -o marrow      # marrow.exe on Windows
 ./marrow --version

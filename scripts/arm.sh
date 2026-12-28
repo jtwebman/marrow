@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 host=${MARROW_MAC:-mac}
 to=.cache/marrow-${MARROW_MAC_COPY:-arm}
 # Over SSH, Docker can't reach the logins in the Mac's keychain. Public images need none, so it gets settings without any.
-box="export DOCKER_HOST=\$(docker context inspect --format '{{.Endpoints.docker.Host}}') && export DOCKER_CONFIG=\$PWD/docker-config && mkdir -p back docker-config && docker build -q -t marrow-dev docker >/dev/null && docker run --rm -v \"\$PWD:/src:ro\" -v \"\$PWD/back:/back\" -v marrow-blood-cache-${to##*/marrow-}-arm:/root/.cache/blood --entrypoint bash marrow-dev -c \
+box="export DOCKER_HOST=\$(docker context inspect --format '{{.Endpoints.docker.Host}}') && export DOCKER_CONFIG=\$PWD/docker-config && mkdir -p back docker-config && box=\$(scripts/box.sh) && docker run --rm -v \"\$PWD:/src:ro\" -v \"\$PWD/back:/back\" -v marrow-blood-cache-${to##*/marrow-}-arm:/root/.cache/blood --entrypoint bash \"\$box\" -c \
 'mkdir -p /work && cd /src && tar c --exclude=./back --exclude=./docker-config . | tar x -C /work && cd /work && \"\$@\" && if [ -d out ]; then cp -r out/. /back/; fi' _"
 run="rm -rf ~/$to && mkdir -p ~/$to && cd ~/$to && tar xf - && export PATH=\"\$PATH:/usr/local/bin:/opt/homebrew/bin\" && $box $(printf '%q ' "$@")"
 over=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=20 "$host")

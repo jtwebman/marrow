@@ -4,13 +4,13 @@ What's done and what's next. How to work through it: `AGENTS.md`. Why we're doin
 Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
 
 ## Current state (2026-12-27)
-- Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, no grouping or subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
+- Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins and grouping, no subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
 - 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S4-1f (memory of computed values), S2-8c (small files) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S6-2 (`GROUP BY`) and S4-2c and S4-2d (drivers and ORMs).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
-**Before anything else, the user's order (2026-12-27):** no workarounds for Blood, so S0-D, S0-C, then S0-B.
+**Before anything else, the user's order (2026-12-27):** no workarounds for Blood, so S0-G, S0-C, then S0-B.
 
 **Then, the user's call (2026-12-27):** S6-2 `GROUP BY`, and the system tables that tools read to find out which tables exist (S4-3c, then S6-14, with the subqueries of S6-3 that their questions use). S4-2d collects what each tool asks. Then S6-20b, `marrow schema`, which is small and helps everyone who builds with an AI.
 
@@ -382,13 +382,12 @@ None right now.
 - note: the user would rather fix Blood than work around it (2026-12-27).
 - do: a branch of the user's fork that is the release we're pinned to plus our fixes, one commit each, and a script that builds and installs it beside the release on Windows, in the Docker image and on the Mac. Moving to a new release puts the fixes on top of it and drops the ones it has.
 - done when: the full set passes on all three with a Blood we built, and `README.md` says how others get it.
-- note: our branch `marrow` of the fork is 0.0.25 with one fix (anomalyco/blood#9609, a `const` array copied whole by the tests' native code). To build: in the fork `blood load --stage-only .`, `blood build blood.drive.main -o DIR/blood`, then `DIR/blood build --std-store DIR/std-store`, about 80 s on the Mac. Left: `scripts/blood.sh`, and using it in the check scripts.
+- note: `scripts/blood.pin` names a commit of the fork's branch `marrow`, and `scripts/blood.sh` prints the folder of that Blood, after building it with the release the first time (1 to 2 minutes on the Mac, about 13 on this PC and in Docker). `check.sh`, `mac.sh` and the Linux box (`scripts/box.sh`) use it. In it so far: #9609 (a `const` array copied whole by the tests' native code; their own fix is in PR #10463) and #8553.
 
-### S0-D Blood refuses a step that calls back into `Work.step`
-- status: doing
+### S0-G Blood refuses a step that calls back into `Work.step`
+- status: done
 - deps: none
-- do: with a second way round the recursion (`Work.step`, `Grouper.step`, `Work.step`), Blood 0.0.25 refuses the caller, `Client.go_on`, with `cannot_mutate_immutable_borrow` on a `mut` local that nothing else borrows. Find out why, fix it in the fork with a test, open an issue, and go back to groups that fetch their own rows if that's the better design.
-- done when: the code that was refused compiles with our Blood, Blood's own tests pass, and the issue links to the diff.
+- note: a recursion that changes more than 256 places has them cut short, and Blood then took a value that owns all it holds for something borrowed. Fixed in our fork with a test (`own-truncated-owned-writes`), and told on anomalyco/blood#8553, where someone else had met it. Groups fetch their own rows again, as first written.
 
 ### S0-B Fix what we worked around in Blood
 - status: todo
@@ -508,6 +507,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with more groups than fit in memory.
 - how: the rows go through `Sorter` by the grouping columns, which already goes to disk past its share of memory, and the reader sums up one group at a time as they come out. If a key gives that order, nothing is sorted. `DISTINCT` is the same without totals. Groups in memory by hash come after that, where measuring shows that they're faster.
 - order of work: 1. `GROUP BY` with columns, positions, output names and expressions, `HAVING`, and columns that a grouped primary key settles. 2. `SELECT DISTINCT` and `DISTINCT ON`. 3. `DISTINCT` and `ORDER BY` inside aggregates, `array_agg` and `string_agg`. 4. `ROLLUP`, `CUBE`, `GROUPING SETS`. Each with random comparisons.
+- note: 1 and 2 are done. 3 waits for S4-1f, since those answers grow with their rows and must be counted.
 
 ### S6-3 Subqueries, `WITH` and set operations
 - status: todo
@@ -551,6 +551,20 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S3-4d
 - do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), and `pg_advisory_lock` and its kind (how migration tools keep each other out), kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
+
+### S6-8e Functions that do something
+- status: todo
+- deps: S4-3c
+- note: found by the ORMs. Diesel sends `select set_config('search_path', $1, false)` after every migration, so none of its migrations work without it.
+- do: functions that change something while a query runs: `set_config`, `pg_sleep` (it stops like a wait, and can be cancelled), the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once), and later `pg_notify` (S6-6b) and `nextval` (S6-8).
+- done when: they do what stock's do, in the order the rows come, also when the statement fails or is undone.
+
+### S6-10e `inet`, `cidr` and `macaddr`
+- status: todo
+- deps: S6-10
+- note: pgx and sqlx have types for them, and apps that log requests use `inet`.
+- do: the types with their text, binary and stored forms, order, operators and functions.
+- done when: `types-diff.sh` and `expr-diff.sh` find no difference with them among the types.
 
 ### S6-7 Foreign keys
 - status: todo

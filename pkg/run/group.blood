@@ -1,0 +1,149 @@
+/// Making one row of all that have the same key.
+///
+/// Rows are sorted by the key, through the temporary file if there are many, so that each group's rows come together. Only
+/// one group is worked on at a time, however many there are.
+namespace run
+
+/// The columns of what comes in are those of the step it reads from.
+struct Group {
+    from: u64
+    by: Vec<GroupKey>
+    /// Columns that are the same in the whole group.
+    carried: Vec<u32>
+    /// Columns that only the aggregates read.
+    read: Vec<u32>
+    /// They find their columns in a row with the key's values, then `carried`, then `read`.
+    totals: expr.Totals
+    /// Which groups are wanted, by what comes out: the key's values, then `carried`, then the aggregates.
+    having: Option<expr.Program>
+}
+
+struct GroupKey { value: expr.Program, text: types.TextOrder }
+
+/// Everything a group has beside its aggregates.
+priv fn Group.width(p: Group) -> u64 { p.by.len() + p.carried.len() }
+
+struct Grouper {
+    input: Vec<Work>
+    batch: Batch
+    at: u64
+    ended: bool
+    by: Vec<expr.Machine>
+    having: expr.Machine
+    counter: expr.Counter
+    purse: Purse
+    sorter: Sorter
+    key: Vec<u8>
+    row: Vec<types.Value>
+    /// `key` and `row` aren't in the sorter yet.
+    is_due: bool
+    is_sorted: bool
+    /// The group whose rows are coming: its key, what all of them have, and its aggregates so far.
+    now: Option<Vec<u8>>
+    shared: Vec<types.Value>
+    sums: Vec<types.Aggregate>
+    is_over: bool
+    /// Rows since others last had a turn.
+    turns: u64
+}
+
+fn Grouper.new(steps: [Step], p: Group, x: With, share: u64) -> Grouper {
+    let k = Grouper {
+        input: [Work.new(steps, p.from, x, share)], batch: Batch.new(), at: 0, ended: false, by: [], having: if p.having is .Some(h) { expr.Machine.new(h, x.params) } else { expr.Machine.idle() }
+        counter: expr.Counter.new(p.totals, x.params), purse: Purse.new(share), sorter: Sorter.new(.None), key: [], row: [], is_due: false, is_sorted: false, now: .None, shared: [], sums: [], is_over: false, turns: 0
+    }
+    for g in p.by { k.by.push(expr.Machine.new(g.value, x.params)) }
+    k
+}
+
+fn Grouper.close(mut k: Grouper, s: store.Store) {
+    k.input[0].close(s)
+    k.let_go(s)
+}
+
+priv fn Grouper.let_go(mut k: Grouper, s: store.Store) {
+    k.sorter.close(s, mut k.purse)
+    k.sorter = Sorter.new(.None)
+    k.purse.settle(s)
+}
+
+fn Grouper.step(mut k: Grouper, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], p: Group, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if !k.is_sorted {
+        k.sort(s, mut w, v, steps, p, x)?
+        k.is_sorted = true
+    }
+    while !k.is_over {
+        if out.is_full() { return true }
+        k.turns += 1
+        if k.turns >= A_LOT {
+            k.turns = 0
+            fail .Again
+        }
+        if !k.sorter.next(s)? {
+            k.is_over = true
+            k.tell(p, x, mut out)?
+            k.let_go(s)
+        } else {
+            k.take(p, x, mut out)?
+        }
+    }
+    false
+}
+
+/// Puts every row in the sorter.
+priv fn Grouper.sort(mut k: Grouper, s: store.Store, mut w: store.Worker, v: store.View, steps: [Step], p: Group, x: With) fails { store.Stop, expr.Error } {
+    loop {
+        if !k.is_due {
+            while k.at == k.batch.rows {
+                if k.ended { return k.sorter.finish(s, mut k.purse)? }
+                k.batch.clear()
+                k.at = 0
+                k.ended = !k.input[0].step(s, mut w, v, steps, p.from, x, mut k.batch)?
+            }
+            k.read_row(p, x)?
+            k.at += 1
+            k.is_due = true
+        }
+        k.sorter.add(s, mut k.purse, mut k.key, mut k.row)?
+        k.is_due = false
+    }
+}
+
+priv fn Grouper.read_row(mut k: Grouper, p: Group, x: With) fails { expr.Error } {
+    k.key.clear()
+    k.row.clear()
+    let row = k.batch.row(k.at)
+    for i in 0..p.by.len() {
+        let _ = k.by[i].run(p.by[i].value, x.env) { input, mut into => load_from(row, input, mut into) }?
+        let value = k.by[i].value(p.by[i].value)
+        value.push_key(mut k.key, types.ASC, p.by[i].text)
+        k.row.push(move value)
+    }
+    for c in p.carried { k.row.push(row[c].clone()) }
+    for c in p.read { k.row.push(row[c].clone()) }
+}
+
+/// Adds the sorter's row to its group. If that's a new one, the last one is done.
+priv fn Grouper.take(mut k: Grouper, p: Group, x: With, mut out: Batch) fails { expr.Error } {
+    if !(k.now is .Some(key) && std.bytes.eq(key, k.sorter.key())) {
+        k.tell(p, x, mut out)?
+        k.now = .Some(k.sorter.key().to_vec())
+        k.sums = p.totals.group()?
+    }
+    if !k.sorter.take(mut k.row) { fail damaged_file() }
+    let row = k.row.view_of()
+    let _ = k.counter.add(p.totals, mut k.sums, x.env) { input, mut into => load_from(row, input, mut into) }?
+    if k.shared.is_empty() { for i in 0..p.width() { k.shared.push(std.mem.replace(mut k.row[i], .Null)) } }
+}
+
+/// Gives out the group that all rows were added to, if it's wanted.
+priv fn Grouper.tell(mut k: Grouper, p: Group, x: With, mut out: Batch) fails { expr.Error } {
+    if k.now.is_none() { return }
+    let row = std.mem.take(mut k.shared)
+    for sum in p.totals.results(k.sums)? { row.push(sum.clone()) }
+    if p.having is .Some(h) {
+        let _ = k.having.run(h, x.env) { input, mut into => load_from(row, input, mut into) }?
+        if !k.having.is_true(h) { return }
+    }
+    out.add(mut row)
+}
