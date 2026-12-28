@@ -34,7 +34,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 - **Some mistakes are told a little later:** stock works out `1 / 0` when a query is bound, we do when it runs. If it needs no parameter for that, we tell when the query is parsed. That a prepared query now gives other columns is told when it's described or run.
 - **A full disk** stops only what needs more room (`53100`). Some room is set aside for deletes, commits and rollbacks, in proportion to the database, and it's used only then. `--reserve` sets about how many MB that is. With 0 nothing is set aside, and a full disk stops all changes until there's room. Whatever the setting, nothing committed is lost, reading goes on, and so does everything else once there's room.
 - **A commit that meets a full disk** can fail with `08007`: it isn't known yet whether it will last. It will as soon as there's room, unless the server ends before that. So look before you do it again.
-- **The log says that the disk is full** before the first change is refused, and then at most every 10 minutes. A warning while there's still plenty of time is built in too, but waits for a way to ask how much of the disk is free, which Blood doesn't have yet.
+- **The log says that the disk is full** before the first change is refused (with `--reserve 0` when it is), and then at most every 10 minutes. A warning while there's still plenty of time is built in too, but waits for a way to ask how much of the disk is free, which Blood doesn't have yet.
 - **Past the limit** a client gets `53300`, and if memory runs out, `53200`.
 
 ### Time limits

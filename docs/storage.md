@@ -290,7 +290,7 @@ No zeros are written ahead of a change. A full disk may stop every change, delet
 
 - **Once a minute at most, and only if something was written since,** the server looks at how much of the disk is free. It warns in its log when less than a tenth is left (10 GB on a big disk), or when the disk would be full within half an hour if it goes on like this. It warns again each time what's left has halved, and says so when there's room again.
 - **Blood has no way to ask how much is free yet,** so that part sits behind a service of our own, `front.DiskSpace`, whose only real layer says that it doesn't know.
-- **What works without it:** as soon as a file can't be made longer ahead of need, the log says that the disk is full and only what was set aside is left. That's before the first change is refused.
+- **What works without it:** as soon as a file can't be made longer ahead of need, the log says that the disk is full and only what was set aside is left. That's before the first change is refused. With nothing set aside it says so when that happens. It repeats it every 10 minutes at most.
 
 ### What this costs
 
