@@ -1,0 +1,359 @@
+namespace store
+
+/// One of a few transactions that a single thread runs in turn.
+priv struct Keeper { w: Worker, x: Txn }
+
+priv fn Keeper.new() -> Keeper { Keeper { w: Worker.new(4096, 6), x: Txn.new() } }
+
+/// What a step came to, with nobody to wait for.
+priv fn sorted_out(s: Store, mut pw: PageWriter, stop: Stop, mut waits: u64) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    if stop is .Wait { txn } { return .Some("waits for $txn") }
+    if stop is .OverBudget { return .Some("no memory") }
+    if stop is .NoRoom { rank } { s.make_room(mut pw, rank)? } else { wait_out(s, stop, mut waits)? }
+    .None
+}
+
+priv fn Keeper.does(mut h: Keeper, s: Store, mut pw: PageWriter, t: Tree, key: u64, what: Write) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let waits: u64 = 0
+    loop {
+        match try s.write(mut h.w, mut h.x, t, story_key(key), what, .None) {
+            .Ok(how) => return match how { .Done => "Done", .Exists => "Exists", .Missing => "Missing", .Changed => "Changed" }
+            .Err(stop) => if sorted_out(s, mut pw, stop, mut waits)? is .Some(why) { return why }
+        }
+    }
+}
+
+priv fn Keeper.keeps(mut h: Keeper, s: Store, mut pw: PageWriter, t: Tree, key: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let (k, waits) = (Keeping.new(), 0u64)
+    let at = s.snapshot(std.u64.MAX)
+    defer s.let_go(at)
+    loop {
+        match try s.keep_key(mut h.w, mut h.x, t, story_key(key), at, mut k) {
+            .Ok(is_there) => return if is_there { "there" } else { "missing" }
+            .Err(stop) => if sorted_out(s, mut pw, stop, mut waits)? is .Some(why) { return why }
+        }
+    }
+}
+
+priv fn Keeper.ends(mut h: Keeper, s: Store, mut pw: PageWriter, commits: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let waits: u64 = 0
+    loop {
+        let got: Result<(), Stop> = try { if commits { let _ = s.commit(mut h.w, mut h.x)? } else { s.roll_back(mut h.w, mut h.x)? } }
+        match got { .Ok(_) => return, .Err(stop) => { let _ = sorted_out(s, mut pw, stop, mut waits)? } }
+    }
+}
+
+priv fn expect_word(what: str, got: str, wanted: str) needs { std.test.Asserts } { std.test.assert_eq("$what: $got, not $wanted", got == wanted, true) }
+
+test "a key that's kept can't be deleted or moved by others until its keepers are done, but its row can change" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: given } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+        defer s.close()
+        let pw = given
+        let (a, b, c) = (Keeper.new(), Keeper.new(), Keeper.new())
+        let (one, two) = (number_body(1), number_body(2))
+        for key in 1u64..=6 { expect_word("adding $key", a.does(s, mut pw, t, key, .Insert { body: one })?, "Done") }
+        expect_word("one that isn't committed", b.keeps(s, mut pw, t, 1)?, "missing")
+        a.ends(s, mut pw, true)?
+
+        expect_word("a row", b.keeps(s, mut pw, t, 1)?, "there")
+        expect_word("again", b.keeps(s, mut pw, t, 1)?, "there")
+        expect_word("another one's", c.keeps(s, mut pw, t, 1)?, "there")
+        expect_word("nothing", b.keeps(s, mut pw, t, 99)?, "missing")
+        expect_word("changing it", a.does(s, mut pw, t, 1, .Update { body: two })?, "Done")
+        expect_word("while it's being changed", b.keeps(s, mut pw, t, 1)?, "there")
+        expect_word("deleting it", a.does(s, mut pw, t, 1, .Delete)?, "waits for ${b.x.id}")
+        expect_word("moving it", a.does(s, mut pw, t, 1, .Move { to: story_key(50) })?, "waits for ${b.x.id}")
+        expect_word("deleting another", a.does(s, mut pw, t, 2, .Delete)?, "Done")
+        expect_word("keeping what's being deleted", b.keeps(s, mut pw, t, 2)?, "waits for ${a.x.id}")
+        b.ends(s, mut pw, true)?
+        expect_word("with one keeper left", a.does(s, mut pw, t, 1, .Delete)?, "waits for ${c.x.id}")
+        c.ends(s, mut pw, false)?
+        expect_word("with none", a.does(s, mut pw, t, 1, .Delete)?, "Done")
+        a.ends(s, mut pw, true)?
+        expect_word("once it's gone", b.keeps(s, mut pw, t, 1)?, "missing")
+
+        // A row that was only changed since is there, whether the change stays or not.
+        expect_word("changing 3", a.does(s, mut pw, t, 3, .Update { body: two })?, "Done")
+        expect_word("and once more", a.does(s, mut pw, t, 3, .Update { body: one })?, "Done")
+        expect_word("while it's changed", b.keeps(s, mut pw, t, 3)?, "there")
+        a.ends(s, mut pw, false)?
+        expect_word("after that", a.does(s, mut pw, t, 3, .Delete)?, "waits for ${b.x.id}")
+
+        // One that was deleted and added again is gone if only the second is undone.
+        expect_word("deleting 4", a.does(s, mut pw, t, 4, .Delete)?, "Done")
+        let mark = a.x.last
+        expect_word("adding it again", a.does(s, mut pw, t, 4, .Insert { body: two })?, "Done")
+        expect_word("changing it", a.does(s, mut pw, t, 4, .Update { body: one })?, "Done")
+        expect_word("what may still go", b.keeps(s, mut pw, t, 4)?, "waits for ${a.x.id}")
+        s.undo_to(mut a.w, mut a.x, mark)?
+        expect_word("what went", b.keeps(s, mut pw, t, 4)?, "waits for ${a.x.id}")
+        expect_word("deleting nothing", a.does(s, mut pw, t, 4, .Delete)?, "Missing")
+        a.ends(s, mut pw, true)?
+        expect_word("what's gone", b.keeps(s, mut pw, t, 4)?, "missing")
+
+        // The same, but nobody keeps it any more after having waited in vain.
+        expect_word("deleting 5", a.does(s, mut pw, t, 5, .Delete)?, "Done")
+        expect_word("adding it again", a.does(s, mut pw, t, 5, .Insert { body: two })?, "Done")
+        expect_word("what may still go", b.keeps(s, mut pw, t, 5)?, "waits for ${a.x.id}")
+        expect_word("deleting it again", a.does(s, mut pw, t, 5, .Delete)?, "Done")
+        a.ends(s, mut pw, true)?
+        b.ends(s, mut pw, true)?
+
+        // Its own delete is no reason to wait.
+        expect_word("keeping 6", b.keeps(s, mut pw, t, 6)?, "there")
+        expect_word("and deleting it", b.does(s, mut pw, t, 6, .Delete)?, "Done")
+        expect_word("what it deleted", b.keeps(s, mut pw, t, 6)?, "missing")
+        b.ends(s, mut pw, true)?
+        s.flush()?
+        s.settle_ended()
+        std.test.assert_eq("nothing is left", s.keeps.places(), 0)
+    }
+}
+
+test "going back to a savepoint gives up the keys that were kept for what's undone, and no others" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: given } = open_store_in(TREE_PATH, .Bytes { bytes: 16 << 20 }, 8)?
+        defer s.close()
+        let pw = given
+        let (a, b) = (Keeper.new(), Keeper.new())
+        let (body, most) = (number_body(1), s.keeps.most)
+        for key in 0..most + 10 {
+            expect_word("adding $key", a.does(s, mut pw, t, key, .Insert { body })?, "Done")
+            if key % 100 == 99 { a.ends(s, mut pw, true)? }
+        }
+        a.ends(s, mut pw, true)?
+        for (round, more) in [(0u64, 3u64), (1, most + 2)] {
+            expect_word("a change", b.does(s, mut pw, t, 9000, .Insert { body })?, "Done")
+            expect_word("keeping 1", b.keeps(s, mut pw, t, 1)?, "there")
+            let mark = b.x.last
+            for key in 2..more {
+                if key < 5 { expect_word("another change", b.does(s, mut pw, t, 9000 + key, .Insert { body })?, "Done") }
+                expect_word("keeping $key", b.keeps(s, mut pw, t, key)?, "there")
+            }
+            expect_word("keeping 1 again", b.keeps(s, mut pw, t, 1)?, "there")
+            expect_word("what's kept", a.does(s, mut pw, t, 2, .Delete)?, "waits for ${b.x.id}")
+            s.undo_to(mut b.w, mut b.x, mark)?
+            expect_word("what's still kept", a.does(s, mut pw, t, 1, .Delete)?, "waits for ${b.x.id}")
+            // All of the tree stands for the first of its keys.
+            expect_word("what was given up", a.does(s, mut pw, t, 2, .Delete)?, if round == 0 { "Done" } else { "waits for ${b.x.id}" })
+            a.ends(s, mut pw, false)?
+            s.undo_to(mut b.w, mut b.x, .None)?
+            std.test.assert_eq("nothing is kept", s.keeps.places(), 0)
+            expect_word("keeping it once more", b.keeps(s, mut pw, t, 1)?, "there")
+            expect_word("then it counts", a.does(s, mut pw, t, 1, .Delete)?, "waits for ${b.x.id}")
+            b.ends(s, mut pw, false)?
+            a.ends(s, mut pw, false)?
+        }
+        std.test.assert_eq("nothing is left", s.keeps.places(), 0)
+    }
+}
+
+test "a transaction that keeps very many keys keeps the whole tree, and the memory is counted" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: given } = open_store_in(TREE_PATH, .Bytes { bytes: 16 << 20 }, 8)?
+        defer s.close()
+        let pw = given
+        let (a, b) = (Keeper.new(), Keeper.new())
+        let (body, most) = (number_body(1), s.keeps.most)
+        assert most < 5000
+        for key in 0..most + 10 {
+            expect_word("adding $key", a.does(s, mut pw, t, key, .Insert { body })?, "Done")
+            if key % 100 == 99 {
+                a.ends(s, mut pw, true)?
+            }
+        }
+        a.ends(s, mut pw, true)?
+        for key in 0..most { expect_word("keeping $key", b.keeps(s, mut pw, t, key)?, "there") }
+        let before = s.memory_used()
+        std.test.assert_eq("each has its place", s.keeps.places(), most)
+        expect_word("one that isn't kept", a.does(s, mut pw, t, most + 3, .Delete)?, "Done")
+        a.ends(s, mut pw, true)?
+        expect_word("one more", b.keeps(s, mut pw, t, most)?, "there")
+        std.test.assert_eq("now it's one", s.keeps.places(), 1)
+        assert s.memory_used() < before
+        expect_word("another", b.keeps(s, mut pw, t, most + 1)?, "there")
+        for key in [0u64, most, most + 4] { expect_word("deleting $key", a.does(s, mut pw, t, key, .Delete)?, "waits for ${b.x.id}") }
+        expect_word("changing one", a.does(s, mut pw, t, 5, .Update { body: number_body(2) })?, "Done")
+        a.ends(s, mut pw, true)?
+        b.ends(s, mut pw, false)?
+        expect_word("afterwards", a.does(s, mut pw, t, 0, .Delete)?, "Done")
+        a.ends(s, mut pw, true)?
+        s.flush()?
+        s.settle_ended()
+        std.test.assert_eq("nothing is left", s.keeps.places(), 0)
+    }
+}
+
+// ---- threads ----
+
+priv const PARENTS: u64 = 5
+priv const CHILDREN: u64 = 12
+priv const FIRST_CHILD: u64 = 100
+
+/// One thread's.
+priv struct Family { t: Tree, w: Worker, x: Txn, r: std.rand.Rng, cleaner: Cleaner, tries: u64, slept: u64 }
+
+priv struct Trouble { waits: u64 = 0, deadlocks: u64 = 0 }
+
+priv enum Reason { Deadlock, Orphan { child: u64, of: u64 }, Broken { stop: Stop }, Failed { e: Error } }
+
+priv const FAMILIES: u64 = 4
+
+priv fn Family.wait(mut l: Family, s: Store, stop: Stop, mut d: Trouble) needs { std.sys.Fs, std.tasks.Tasks } fails { Reason } {
+    match stop {
+        .Wait { txn } => {
+            d.waits += 1
+            if (try s.wait_for(mut l.x, txn)).is_err() { fail .Deadlock }
+            while !s.may_go(l.x) {
+                l.slept += 1
+                assert l.slept < 400_000
+                let _ = try std.tasks.sleep(std.time.nanos(50_000))
+            }
+        }
+        .Old { at } => if (try s.fetch_old(mut l.w, at)) is .Err(e) { fail .Failed { e } }
+        _ => {
+            let done: Option<()> = try wait_out(s, stop, mut l.tries)
+            if done.is_none() { fail .Broken { stop } }
+        }
+    }
+}
+
+priv fn Family.write(mut l: Family, s: Store, key: u64, what: Write, mut d: Trouble) -> Wrote needs { std.sys.Fs, std.tasks.Tasks } fails { Reason } {
+    let bytes = story_key(key)
+    loop { match try s.write(mut l.w, mut l.x, l.t, bytes, what, .None) { .Ok(how) => return how, .Err(stop) => l.wait(s, stop, mut d)? } }
+}
+
+/// Every child's number and its parent's, and every parent's, as `v` shows them.
+priv fn Family.members(mut l: Family, s: Store, v: View, mut d: Trouble) -> (Vec<(u64, u64)>, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Reason } {
+    let (children, parents): (Vec<(u64, u64)>, Vec<u64>) = ([], [])
+    let (range, rows) = (Range.new([], .None, .Up), Rows.new())
+    loop {
+        match try s.scan_seen(mut l.w, v, l.t, mut range, mut rows, 7) {
+            .Ok(more) => {
+                if !more { return (children, parents) }
+                for i in 0..rows.len() {
+                    let key = std.bytes.load_u64_be(rows.key(i), 0)
+                    let .Here(body) = rows.value(i) else { continue }
+                    if key >= FIRST_CHILD { children.push((key, number_in(body))) } else { parents.push(key) }
+                }
+            }
+            .Err(stop) => l.wait(s, stop, mut d)?
+        }
+    }
+}
+
+priv fn Family.keep(mut l: Family, s: Store, parent: u64, mut d: Trouble) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Reason } {
+    let (k, bytes) = (Keeping.new(), story_key(parent))
+    let at = s.snapshot(std.u64.MAX)
+    defer s.let_go(at)
+    loop { match try s.keep_key(mut l.w, mut l.x, l.t, bytes, at, mut k) { .Ok(is_there) => return is_there, .Err(stop) => l.wait(s, stop, mut d)? } }
+}
+
+priv fn Family.go_back(mut l: Family, s: Store, to: Option<row.Past>, mut d: Trouble) needs { std.sys.Fs, std.tasks.Tasks } fails { Reason } { while (try s.undo_to(mut l.w, mut l.x, to)) is .Err(stop) { l.wait(s, stop, mut d)? } }
+
+/// Takes a parent away with its children, or not at all if it has some.
+priv fn Family.drop_parent(mut l: Family, s: Store, parent: u64, mut d: Trouble) needs { std.sys.Fs, std.tasks.Tasks } fails { Reason } {
+    let (mark, cascades) = (l.x.last, l.r.below(2) == 0)
+    if !(l.write(s, parent, .Delete, mut d)? is .Done) { return }
+    let now = s.snapshot(std.u64.MAX)
+    let got: Result<(Vec<(u64, u64)>, Vec<u64>), Reason> = try l.members(s, View { at: now, txn: l.x.id }, mut d)
+    s.let_go(now)
+    let (children, _) = got?
+    for (child, of) in children {
+        if of != parent { continue }
+        if !cascades { return l.go_back(s, mark, mut d)? }
+        // Another one may have deleted it, or given it to another parent.
+        let _ = l.write(s, child, .Delete, mut d)?
+    }
+}
+
+priv fn Family.live(mut l: Family, s: Store, mut d: Trouble) needs { std.sys.Fs, std.tasks.Tasks } fails { Reason } {
+    let mark: Option<Option<row.Past>> = .None
+    for _ in 0..1 + l.r.below(5) {
+        let (parent, child) = (l.r.below(PARENTS), FIRST_CHILD + l.r.below(CHILDREN))
+        match l.r.below(9) {
+            0 | 1 | 2 => if l.keep(s, parent, mut d)? {
+                let body = number_body(parent)
+                if !(l.write(s, child, .Insert { body }, mut d)? is .Done) { let _ = l.write(s, child, .Update { body }, mut d)? }
+            }
+            3 => { let _ = l.write(s, parent, .Update { body: number_body(l.r.next()) }, mut d)? }
+            4 | 5 => { let _ = l.write(s, parent, .Insert { body: number_body(0) }, mut d)? }
+            6 => mark = .Some(l.x.last)
+            7 => if mark is .Some(to) { l.go_back(s, to, mut d)? }
+            _ => l.drop_parent(s, parent, mut d)?
+        }
+    }
+}
+
+priv fn Family.live_on(mut l: Family, s: Store, me: u64, mut d: Trouble) needs { std.sys.Fs, std.tasks.Tasks } fails { Reason, Error } {
+    for n in 0u64..150 {
+        let got: Result<(), Reason> = try l.live(s, mut d)
+        let commits = got.is_ok() && l.r.below(8) > 0
+        match got {
+            .Ok(_) => ()
+            .Err(.Deadlock) => d.deadlocks += 1
+            .Err(other) => fail other
+        }
+        if commits { while (try s.commit(mut l.w, mut l.x)) is .Err(stop) { l.wait(s, stop, mut d)? } } else {
+            while (try s.roll_back(mut l.w, mut l.x)) is .Err(stop) { l.wait(s, stop, mut d)? }
+        }
+        let now = s.snapshot(std.u64.MAX)
+        let got: Result<(Vec<(u64, u64)>, Vec<u64>), Reason> = try l.members(s, View { at: now, txn: 0 }, mut d)
+        s.let_go(now)
+        let (children, parents) = got?
+        for (child, of) in children { if !parents.contains(of) { fail .Orphan { child, of } } }
+        if l.r.below(3) == 0 { s.flush()? }
+        if n % FAMILIES == me {
+            while (try s.clean(mut l.w, mut l.cleaner)) is .Err(stop) { l.wait(s, stop, mut d)? }
+            s.drop_history()
+        }
+        if l.r.below(20) == 0 {
+            s.retire(mut l.w)
+            let _ = s.history.spill()?
+        }
+    }
+}
+
+priv fn live_together(t: Tree, seed: u64) -> (Vec<Trouble>, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
+    defer s.close()
+    let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+    let working = std.sync.Atomic.new<u64>(FAMILIES)
+    let all_of_them = crew.Crew.new(FAMILIES + 1)
+    let done = std.tasks.for_n_bounded(FAMILIES + 1, FAMILIES + 1, { job =>
+        all_of_them.gather()
+        let d = Trouble {}
+        if job == FAMILIES {
+            if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                let mine = given
+                let _ = try busy_writer(s, mut mine, working)
+            }
+        } else {
+            let l = Family { t, w: Worker.new(4096, 6), x: Txn.new(), r: std.rand.seeded(std.hash.mix64(seed ^ (job << 40))), cleaner: Cleaner.new(), tries: 0, slept: 0 }
+            let finished: Option<()> = try l.live_on(s, job, mut d)
+            assert finished.is_some()
+            let _ = working.fetch_sub(1, .AcqRel)
+        }
+        d
+    })
+    let _ = std.sync.Mutex.into_inner(move hand_over)
+    s.flush()?
+    s.settle_ended()
+    let out: Vec<Trouble> = []
+    for d in done { out.push(Trouble { waits: d.waits, deadlocks: d.deadlocks }) }
+    (out, s.keeps.places())
+}
+
+test "threads give children to parents that others delete, and no child is ever without one" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let (done, left) = live_together(first_tree(4096)?, seed)?
+        let waited: u64 = 0
+        for d in done { waited += d.waits }
+        assert waited > 0
+        std.test.assert_eq("nothing is left", left, 0)
+    }
+}

@@ -1,0 +1,320 @@
+/// Functions that give any number of rows. Each comes when it's asked for, so a long series takes no more memory than a
+/// short one, and what's taken apart stays with the caller.
+namespace calls
+
+@derive(Copy, Eq, Show)
+pub enum RowsOf {
+    /// The value of any other expression, once.
+    Once
+    Unnest
+    /// `generate_series`
+    Series
+    /// `generate_subscripts`
+    Subscripts
+    /// `json_array_elements` and `jsonb_array_elements`
+    Elements { as_text: bool }
+    /// `json_each` and `jsonb_each`, which have two columns
+    Each { as_text: bool }
+    /// `json_object_keys` and `jsonb_object_keys`
+    Keys
+    /// `string_to_table`
+    Texts
+}
+
+/// By Postgres's names for what does the work.
+priv const ROW_SOURCES: [(str, RowsOf); 24] = [
+    ("array_unnest", .Unnest),
+    ("generate_series_int4", .Series), ("generate_series_step_int4", .Series), ("generate_series_int8", .Series), ("generate_series_step_int8", .Series),
+    ("generate_series_numeric", .Series), ("generate_series_step_numeric", .Series), ("generate_series_timestamp", .Series),
+    ("generate_series_timestamptz", .Series), ("generate_series_timestamptz_at_zone", .Series),
+    ("generate_subscripts", .Subscripts), ("generate_subscripts_nodir", .Subscripts),
+    ("json_array_elements", .Elements { as_text: false }), ("json_array_elements_text", .Elements { as_text: true }),
+    ("jsonb_array_elements", .Elements { as_text: false }), ("jsonb_array_elements_text", .Elements { as_text: true }),
+    ("json_each", .Each { as_text: false }), ("json_each_text", .Each { as_text: true }), ("jsonb_each", .Each { as_text: false }), ("jsonb_each_text", .Each { as_text: true }),
+    ("json_object_keys", .Keys), ("jsonb_object_keys", .Keys), ("text_to_table", .Texts), ("text_to_table_null", .Texts),
+]
+
+pub fn rows_of(source: str) -> Option<RowsOf> {
+    let all: [(str, RowsOf)] = ROW_SOURCES
+    for x in all { if x.0 == source { return .Some(x.1) } }
+    .None
+}
+
+/// How far one of them has got.
+pub struct Rows {
+    does: RowsOf
+    /// What's next: the place of an element or of the rest of a text, or a subscript.
+    at: i64
+    /// How many more rows there are, or whether there's one for a series.
+    left: u64
+    /// What a series gives next.
+    value: types.Value
+    entries: Entries
+    /// An entry of a document that `room` found and `next` gives.
+    found: Option<types.jsonb.JsonSpans>
+}
+
+priv enum Entries { None, Text { from: types.jsonb.JsonEntries }, Binary { from: types.jsonb.Walk } }
+
+/// How much memory `Rows.new` takes for a moment: escapes in the names or values are checked to the end first.
+pub fn starting_room(does: RowsOf, whole: types.Value) -> u64 {
+    if does is .Elements { .. } | .Each { .. } | .Keys && whole is .Json(s) { types.jsonb.JsonEntries.room(s) } else { 0 }
+}
+
+priv const LONG: u64 = 512
+
+/// Starts it for these arguments, which every call of `next` must have too. Only the first can be long, and isn't copied.
+pub fn Rows.new(does: RowsOf, whole: types.Value, rest: [types.Value], env: types.Env) -> Rows fails { Failure } {
+    let r = Rows { does, at: 0, left: 0, value: .Null, entries: .None, found: .None }
+    if does is .Once {
+        r.left = 1
+        return r
+    }
+    if whole.is_null() || !(does is .Texts) && rest.any({ v => v.is_null() }) { return r }
+    match does {
+        .Unnest => if whole is .Array(a) { r.left = a.len() }
+        .Series => {
+            check_series(whole, rest)?
+            r.value = whole.clone()
+            r.left = if reaches(r.value, rest)? { 1 } else { 0 }
+        }
+        .Subscripts => {
+            let .Array(a) = whole else { return r }
+            let .Int4(dim) = rest[0] else { return r }
+            if dim < 1 || dim.to_u64() > a.dim_count() { return r }
+            let d = a.dim((dim - 1).to_u64())
+            r.left = d.len.to_u64()
+            r.at = d.low.to_i64() + if is_true(rest, 1) { d.len.to_i64() - 1 } else { 0 }
+        }
+        .Texts => r.left = if whole is .Text(s) && !s.is_empty() { 1 } else { 0 }
+        .Elements { as_text } => r.entries = open_document(whole, "array_elements${if as_text { "_text" } else { "" }}")?
+        .Each { as_text } => r.entries = open_document(whole, "each${if as_text { "_text" } else { "" }}")?
+        .Keys => r.entries = open_document(whole, "object_keys")?
+        .Once => ()
+    }
+    if !(r.entries is .None) { r.left = 1 }
+    r
+}
+
+priv fn open_document(v: types.Value, name: str) -> Entries fails { Failure } {
+    match v {
+        .Json(s) => {
+            let whole = "json_$name"
+            .Text { from: try { types.jsonb.JsonEntries.new(s, whole)? } catch { e => fail of_json(e) } }
+        }
+        .Jsonb(b) => {
+            let whole = "jsonb_$name"
+            let walk = types.jsonb.Walk.shallow(b.len())
+            try {
+                types.jsonb.check_kind(types.jsonb.kind(b)?, whole)?
+                let _ = walk.next_of(b)?
+            } catch { e => fail of_json(e) }
+            .Binary { from: move walk }
+        }
+        _ => .None
+    }
+}
+
+/// Finds the next entry of a document, unless it's found already.
+priv fn Rows.look(mut r: Rows, v: types.Value) fails { Failure } {
+    if r.found.is_some() || r.left == 0 { return }
+    let entries = std.mem.replace(mut r.entries, .None)
+    match entries {
+        .Text { from } => {
+            let at = from
+            if v is .Json(s) { r.found = try { at.find(s)? } catch { e => fail of_json(e) } }
+            r.entries = .Text { from: move at }
+        }
+        .Binary { from } => {
+            let walk = from
+            if v is .Jsonb(b) { r.found = try { next_of_walk(mut walk, b)? } catch { e => fail of_json(e) } }
+            r.entries = .Binary { from: move walk }
+        }
+        .None => ()
+    }
+    if r.found.is_none() { r.left = 0 }
+}
+
+priv fn next_of_walk(mut w: types.jsonb.Walk, b: [u8]) -> Option<types.jsonb.JsonSpans> fails { types.jsonb.Error } {
+    let key = types.jsonb.Span { from: 0, to: 0 }
+    loop {
+        match w.next_of(b)? {
+            .Key(at) => key = at
+            .Value(value) => return .Some(types.jsonb.JsonSpans { key, value })
+            .Open { .. } => ()
+            .Close { .. } | .End => return .None
+        }
+    }
+}
+
+priv fn entry_room(v: types.Value, at: types.jsonb.JsonSpans, as_text: bool) -> u64 {
+    let key = at.key.to - at.key.from
+    match v {
+        .Json(_) => {
+            let bytes = key + at.value.to - at.value.from
+            if bytes < LONG { 0 } else { 4 * bytes }
+        }
+        .Jsonb(b) => 2 * key + types.jsonb_copying_room(b[at.value.from..at.value.to], as_text)
+        _ => 0
+    }
+}
+
+/// How much memory the next row takes, before it's made.
+pub fn Rows.room(mut r: Rows, whole: types.Value, rest: [types.Value]) -> u64 fails { Failure } {
+    if !(r.entries is .None) { r.look(whole)? }
+    if r.left == 0 { return 0 }
+    match r.does {
+        .Once => whole.weight()
+        .Unnest => if whole is .Array(a) { a.item_room(r.at.to_u64()) } else { 0 }
+        .Series => if r.value is .Numeric(_) { 2 * r.value.weight() + all_weight(whole, rest) } else { 0 }
+        .Subscripts => 0
+        .Texts => 2 * (text_end(whole, rest, r.at.to_u64()).0 - r.at.to_u64())
+        .Elements { as_text } | .Each { as_text } => entry_room(whole, r.found ?? return 0, as_text)
+        .Keys => {
+            let at = r.found ?? return 0
+            2 * (at.key.to - at.key.from)
+        }
+    }
+}
+
+/// Where the piece of a text ends that starts at `from`, and where the next one starts, if there's one.
+priv fn text_end(whole: types.Value, rest: [types.Value], from: u64) -> (u64, Option<u64>) {
+    let .Text(s) = whole else { return (from, .None) }
+    if rest[0] is .Text(between) {
+        if between.is_empty() { return (s.len(), .None) }
+        return if (try s.find_from(between, from)) is .Ok(at) { (at, .Some(at + between.len())) } else { (s.len(), .None) }
+    }
+    let to = std.num.min(from + 1, s.len())
+    while to < s.len() && !s.is_char_boundary(to) { to += 1 }
+    (to, if to < s.len() { .Some(to) } else { .None })
+}
+
+priv fn all_weight(whole: types.Value, rest: [types.Value]) -> u64 {
+    let n = whole.weight()
+    for v in rest { n += v.weight() }
+    n
+}
+
+/// Adds the values of the next row to `out`. False if there's none.
+pub fn Rows.next(mut r: Rows, whole: types.Value, rest: [types.Value], env: types.Env, mut out: Vec<types.Value>) -> bool fails { Failure } {
+    if !(r.entries is .None) { return r.next_entry(whole, mut out)? }
+    if r.left == 0 { return false }
+    r.left -= 1
+    match r.does {
+        .Once => out.push(whole.clone())
+        .Unnest => {
+            out.push(if whole is .Array(a) { a.get(r.at.to_u64()) } else { .Null })
+            r.at += 1
+        }
+        .Series => {
+            // As in stock, a mistake in the row after this one is told now.
+            let after = if series_step(r.value, rest, env)? is .Some(v) { v } else { types.Value.Null }
+            r.left = if !after.is_null() && reaches(after, rest)? { 1 } else { 0 }
+            out.push(std.mem.replace(mut r.value, after))
+        }
+        .Subscripts => {
+            out.push(.Int4(r.at.to_i32()))
+            r.at += if is_true(rest, 1) { -1 } else { 1 }
+        }
+        .Texts => {
+            let from = r.at.to_u64()
+            let (to, next) = text_end(whole, rest, from)
+            if next is .Some(at) {
+                r.at = at.to_i64()
+                r.left = 1
+            }
+            let piece: str = if whole is .Text(s) { s[from..to].clone() } else { "" }
+            out.push(if rest.len > 1 && rest[1] is .Text(null) && null == piece { .Null } else { .Text(piece) })
+        }
+        .Elements { .. } | .Each { .. } | .Keys => ()
+    }
+    true
+}
+
+priv fn Rows.next_entry(mut r: Rows, v: types.Value, mut out: Vec<types.Value>) -> bool fails { Failure } {
+    r.look(v)?
+    let at = r.found ?? return false
+    r.found = .None
+    let (key, value) = try { taken(r.entries, v, at, r.does)? } catch { e => fail of_json(e) }
+    if r.does is .Each { .. } | .Keys { out.push(.Text(move key)) }
+    if !(r.does is .Keys) { out.push(move value) }
+    true
+}
+
+priv fn taken(entries: Entries, v: types.Value, at: types.jsonb.JsonSpans, does: RowsOf) -> (str, types.Value) fails { types.jsonb.Error } {
+    let as_text = does is .Elements { as_text: true } | .Each { as_text: true }
+    match v {
+        .Json(s) => {
+            let .Text { from } = entries else { fail .Damaged }
+            let e = from.entry(s, at)?
+            let value: types.Value = if e.value is .Some(x) { if as_text { .Text(x.clone()) } else { .Json(x.clone()) } } else { .Null }
+            (e.key.clone(), value)
+        }
+        .Jsonb(b) => {
+            let key = std.bytes.to_str(b[at.key.from..at.key.to]) ?? fail .Damaged
+            let found = b[at.value.from..at.value.to]
+            if does is .Keys { return (key.clone(), .Null) }
+            (key.clone(), if as_text { if types.jsonb.unquoted(found)? is .Some(x) { .Text(x) } else { .Null } } else { .Jsonb(found.to_vec()) })
+        }
+        _ => fail .Damaged
+    }
+}
+
+// ---- series ----
+
+priv const NO_STEP: str = "step size cannot equal zero"
+
+priv fn check_series(whole: types.Value, rest: [types.Value]) fails { Failure } {
+    let what: [str] = ["start value", "stop value", "step size"]
+    for i in 0..rest.len + 1 {
+        let v = if i == 0 { whole } else { rest[i - 1] }
+        if v is .Numeric(x) && !x.is_finite() { fail failed("22023", "${what[i]} cannot be ${if x.is_nan() { "NaN" } else { "infinity" }}") }
+    }
+    if rest.len < 2 { return }
+    if step_sign(rest) == 0 { fail failed("22023", NO_STEP) }
+    if rest[1] is .Interval(x) && !x.is_finite() { fail failed("22023", "step size cannot be infinite") }
+}
+
+/// Whether the steps go up, down or nowhere.
+priv fn step_sign(rest: [types.Value]) -> i64 {
+    if rest.len < 2 { return 1 }
+    match rest[1] {
+        .Int4(x) => sign_of(x.cmp(0))
+        .Int8(x) => sign_of(x.cmp(0))
+        .Numeric(x) => x.sign()
+        .Interval(x) => sign_of(x.cmp(types.Interval { micros: 0, days: 0, months: 0 }))
+        _ => 0
+    }
+}
+
+priv fn sign_of(o: std.Ordering) -> i64 { match o { .Less => -1, .Equal => 0, .Greater => 1 } }
+
+/// Whether a value isn't beyond the end.
+priv fn reaches(v: types.Value, rest: [types.Value]) -> bool fails { Failure } {
+    let .Some(o) = try { v.compare(rest[0], .Bytes)? } catch { e => fail of_value(e) } else { return false }
+    if step_sign(rest) > 0 { !(o is .Greater) } else { !(o is .Less) }
+}
+
+/// The value after `v`, or nothing if whole numbers don't go that far.
+priv fn series_step(v: types.Value, rest: [types.Value], env: types.Env) -> Option<types.Value> fails { Failure } {
+    match v {
+        .Int4(x) => {
+            let step: i32 = if rest.len > 1 && rest[1] is .Int4(y) { y } else { 1 }
+            if (try x.checked_add(step)) is .Ok(sum) { .Some(.Int4(sum)) } else { .None }
+        }
+        .Int8(x) => {
+            let step: i64 = if rest.len > 1 && rest[1] is .Int8(y) { y } else { 1 }
+            if (try x.checked_add(step)) is .Ok(sum) { .Some(.Int8(sum)) } else { .None }
+        }
+        .Numeric(x) => {
+            let step = if rest.len > 1 && rest[1] is .Numeric(y) { y.clone() } else { types.Numeric.from_i64(1) }
+            .Some(.Numeric(try { x.add(step)? } catch { e => fail of_value(e) }))
+        }
+        _ => {
+            let parts: Vec<types.Value> = [v.clone(), rest[1].clone()]
+            if rest.len > 2 { parts.push(rest[2].clone()) }
+            let of: types.Type = if v is .Timestamp(_) { .Timestamp } else { .Timestamptz }
+            .Some(try { types.time_call(.Add, of, parts, env)? } catch { e => fail of_value(e) })
+        }
+    }
+}

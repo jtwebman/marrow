@@ -68,6 +68,10 @@ priv enum Task {
     /// Takes away the defaults of some columns.
     Undefault { id: u32, schema: str, columns: Vec<u32> }
     DropTree { tree: store.Tree }
+    /// Drops some of a table's foreign keys. Whom they refer to must hear of it by `Unrefer`, or go too.
+    DropRules { id: u32, schema: str, rules: Vec<u32> }
+    /// Forgets some of the foreign keys that refer to a table.
+    Unrefer { id: u32, schema: str, rules: Vec<u32> }
 }
 
 @derive(Copy)
@@ -176,14 +180,14 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
         .CreateTable(create) => c.plan_table(s, mut w, mut t, v, ast, create, x)?
         .CreateSchema { name, owner, if_not_exists } => c.plan_schema(s, mut w, v, ast, name, owner, if_not_exists, x)?
         .CreateIndex { index } => c.plan_index(s, mut w, mut t, v, ast, ast.index(index), x)?
-        .Drop { kind: .Index, names, if_exists, .. } => c.plan_drop_index(s, mut w, mut t, v, ast, names, if_exists, x)?
+        .Drop { kind: .Index, names, if_exists, cascade } => c.plan_drop_index(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .CreateSequence { name, if_not_exists, options } => c.plan_create_sequence(s, mut w, mut t, v, ast, name, if_not_exists, options, x)?
         .AlterSequence { name, if_exists, options } => c.plan_alter_sequence(s, mut w, mut t, v, ast, name, if_exists, options, x, counters)?
         .Drop { kind: .Table, names, if_exists, cascade } => c.plan_drop(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Drop { kind: .Sequence, names, if_exists, cascade } => c.plan_drop_sequences(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Drop { kind: .Schema, names, if_exists, cascade } => c.plan_drop_schemas(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
-        .Truncate { tables, restart_identity, .. } => {
-            c.plan_truncate(s, mut w, mut t, v, ast, tables, x)?
+        .Truncate { tables, restart_identity, cascade } => {
+            c.plan_truncate(s, mut w, mut t, v, ast, tables, cascade, x)?
             let emptied = c.emptied.clone()
             if restart_identity && !c.stale { c.plan_restart(s, mut w, mut t, v, emptied)? }
         }
@@ -267,7 +271,7 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
         c.learn(s, mut w, v, schema_id)?
     }
     let .Some(home) = schema_id else { fail damaged("a table without a schema") }
-    let Definition { options, columns, rules, sequences, notices } = move d
+    let Definition { options, columns, rules, foreign, sequences, notices } = move d
     c.notices.append_move(move notices)
     let table = Table { id: c.id(s, 0)?, stamp: c.id(s, 1)?, schema_id: home, schema, name: n.name.clone(), usual: x.env.collation.clone(), tree: store.Tree { id: c.id(s, 2)?, root: 0 }, options, columns, rules }
     check_size(table)?
@@ -304,6 +308,7 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     let makes: Vec<Task> = [.Make { which: .Rows }]
     for i in 0..table.rules.len() {
         table.rules[i].id = c.id(s, used)?
+        table.rules[i].place = i.to_u32()
         used += 1
         if !(table.rules[i].kind is .PrimaryKey | .Unique) { continue }
         table.rules[i].index = c.id(s, used)?
@@ -315,6 +320,9 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
             makes.push(.Make { which: .Rule(i) })
         }
     }
+    c.add_foreign_keys(s, mut w, mut t, v, ast, x, mut table, foreign, true, used)?
+    if c.stale { return }
+    check_size(table)?
     c.tasks.append_move(move makes)
     c.tasks.push(.Fill)
     c.emptied.push(table.id)
@@ -423,7 +431,7 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
     c.table = .Some(table)
 }
 
-priv fn Change.plan_drop_index(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, if_exists: bool, x: Session) fails { store.Stop, expr.Error } {
+priv fn Change.plan_drop_index(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, if_exists: bool, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
     let all = c.find_all(s, mut w, v, ast, names, x)?
     // Tables, with those of their indexes that go.
     let drops: Vec<(u32, str, Vec<u32>)> = []
@@ -449,6 +457,8 @@ priv fn Change.plan_drop_index(mut c: Change, s: store.Store, mut w: store.Worke
     }
     check_rest(ast, names, all.len(), x)?
     if c.stale { return }
+    let (leaving, also, last): (Leaving, Vec<Listed>, str) = (Leaving.new(), [], "")
+    let total: u64 = 0
     for (id, schema, indexes) in drops {
         let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
         for r in table.rules {
@@ -458,8 +468,15 @@ priv fn Change.plan_drop_index(mut c: Change, s: store.Store, mut w: store.Worke
             let on = c.shown(s, mut w, v, x, id, schema, table.name)?
             fail hinted(refused("2BP01", "cannot drop index $index because constraint $rule on table $on requires it"), "You can drop constraint $rule on table $on instead.")
         }
+        for i in indexes {
+            total += 1
+            last = c.shown(s, mut w, v, x, i, schema, table.index_name(i) ?? "")?
+        }
+        c.leave_with(s, mut w, v, x, table, .Some(indexes.clone()), Set.new<u32>(), mut leaving, mut also)?
         c.tasks.push(.DropIndexes { id, schema: schema.clone(), indexes: indexes.clone() })
     }
+    c.tell_cascade(also, if total == 1 { "index $last" } else { "" }, cascade)?
+    c.plan_leaving(s, mut w, mut t, v, leaving)?
 }
 
 priv fn not_an_index(name: str) -> expr.Error { hinted(refused("42809", "\"$name\" is not an index"), "Use DROP TABLE to remove a table.") }
@@ -468,7 +485,7 @@ priv fn system_table(schema: str, name: str) -> expr.Error {
     if schema == "pg_catalog" { refused("42501", "permission denied: \"$name\" is a system catalog") } else { unsupported("tables in $schema", 0) }
 }
 
-priv fn Change.plan_truncate(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, x: Session) fails { store.Stop, expr.Error } {
+priv fn Change.plan_truncate(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
     let all = c.find_all(s, mut w, v, ast, names, x)?
     let ids: Set<u32> = Set.new<u32>()
     for (n, it) in all {
@@ -492,6 +509,7 @@ priv fn Change.plan_truncate(mut c: Change, s: store.Store, mut w: store.Worker,
         }
     }
     check_rest(ast, names, all.len(), x)?
+    if !c.stale { c.follow_referrers(s, mut w, mut t, v, mut ids, cascade)? }
 }
 
 priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, if_exists: bool, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
@@ -610,7 +628,7 @@ pub fn Table.column_row(t: Table, i: u64, is_new: bool) -> Put {
 
 pub fn Table.rule_row(t: Table, i: u64, is_new: bool) -> Put {
     let r = t.rules[i]
-    let kind: i16 = match r.kind { .NotNull => 0, .Check => 1, .PrimaryKey => 2, .Unique => 3 }
+    let kind: i16 = match r.kind { .NotNull => 0, .Check => 1, .PrimaryKey => 2, .Unique => 3, .ForeignKey => 4 }
     let values: Vec<types.Value> = [text(r.name), .Int2(kind), text(places_text(r.columns)), .Bool(r.nulls_distinct), number(r.index)]
     if r.tree is .Some(tree) {
         values.push(number(tree.id))
@@ -619,7 +637,8 @@ pub fn Table.rule_row(t: Table, i: u64, is_new: bool) -> Put {
     values.push(text(r.options))
     push_written(mut values, r.condition)
     values.push(number(r.id))
-    Put { key: rule_key(t.id, i), part: .Rule, values, is_new }
+    push_foreign(mut values, r.foreign)
+    Put { key: rule_key(t.id, r.place.to_u64()), part: .Rule, values, is_new }
 }
 
 // ---- doing ----
@@ -671,6 +690,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
                 c.tasks.push(.Put(table.home_row(table.rules[i].id)))
                 if table.rules[i].index != 0 { c.tasks.push(.Put(table.home_row(table.rules[i].index))) }
             }
+            for r in table.referrers { c.tasks.push(.Put(referrer_row(table.id, r))) }
             for i in 0..table.columns.len() { c.tasks.push(.Put(table.column_row(i, true))) }
             c.tasks.push(.Put(table.own_row(true)))
         }
@@ -739,6 +759,24 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
                 c.tasks.push(.Put(table.column_row(i.to_u64(), false)))
             }
         }
+        .DropRules { id, schema, rules } => {
+            let table = c.load(s, mut w, v, id, schema)? ?? return .None
+            let taken: u64 = 0
+            table.stamp = c.next_id(s, mut taken)? ?? return .None
+            c.ids.clear()
+            c.tasks.push(.Put(table.name_row(false)))
+            c.tasks.push(.Put(table.own_row(false)))
+            for r in table.rules { if rules.contains(r.id) { c.drop_rule_rows(table, r) } }
+        }
+        .Unrefer { id, schema, rules } => {
+            let table = c.load(s, mut w, v, id, schema)? ?? return .None
+            let taken: u64 = 0
+            table.stamp = c.next_id(s, mut taken)? ?? return .None
+            c.ids.clear()
+            c.tasks.push(.Put(table.name_row(false)))
+            c.tasks.push(.Put(table.own_row(false)))
+            for rule in rules { c.tasks.push(.Cut { key: referrer_key(id, rule) }) }
+        }
         .DropTable { id, schema } => {
             let table = c.load(s, mut w, v, id, schema)? ?? return .None
             for i in 0..table.columns.len() {
@@ -749,19 +787,24 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             for i in 0..table.columns.len() { c.tasks.push(.Cut { key: column_key(id, i) }) }
             for i in 0..table.rules.len() {
                 let r = table.rules[i]
-                c.tasks.push(.Cut { key: rule_key(id, i) })
-                c.tasks.push(.Cut { key: rule_name_key(table.schema_id, r.name, id) })
-                c.tasks.push(.Cut { key: home_key(r.id) })
+                c.drop_rule_rows(table, r)
                 if r.index != 0 {
                     c.tasks.push(.Cut { key: relation_key(table.schema_id, r.name) })
                     c.tasks.push(.Cut { key: home_key(r.index) })
                 }
             }
             for i in 0..table.indexes.len() { c.drop_index_rows(table, i) }
+            for r in table.referrers { c.tasks.push(.Cut { key: referrer_key(id, r.rule) }) }
             c.tasks.push(.Cut { key: relation_key(table.schema_id, table.name) })
         }
     }
     .Some(true)
+}
+
+priv fn Change.drop_rule_rows(mut c: Change, table: Table, r: Rule) {
+    c.tasks.push(.Cut { key: rule_key(table.id, r.place.to_u64()) })
+    c.tasks.push(.Cut { key: rule_name_key(table.schema_id, r.name, table.id) })
+    c.tasks.push(.Cut { key: home_key(r.id) })
 }
 
 priv fn Change.drop_index_rows(mut c: Change, table: Table, i: u64) {

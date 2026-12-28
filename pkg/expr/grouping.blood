@@ -1,25 +1,52 @@
 /// What the parts of a query mean once its rows are in groups.
 namespace expr
 
-/// What a query with groups or aggregates keeps of each group beside its aggregates. `Input.Grouped` is a place in both, one after the other.
+/// What a query with groups or aggregates keeps of each group beside its aggregates. `Input.Grouped` is a place in `by`, then `asks`, then `carried`.
 pub struct Grouping {
     /// Rows with the same values of these are one group.
     pub by: Vec<Bound>
+    /// Every row goes in one group for each of these, by just those of `by` that are named. None if that's all of them, once.
+    pub sets: Vec<Vec<u32>>
+    /// `GROUPING(..)`: each argument's place in `by`.
+    pub asks: Vec<Vec<u32>>
     /// Columns that are the same in a whole group, because it has the table's key.
     pub carried: Vec<Place>
+    /// The functions among `by` that give rows.
+    pub spreads: Vec<u32>
 }
 
 /// Turns whatever `users` have of the groups' values into just that, and refuses other columns outside of aggregates.
-/// Give the outputs first, then HAVING.
-pub fn Binder.group(mut b: Binder, by: [Bound], users: [Bound]) -> Grouping fails { Error } {
-    let g = Grouping { by: [], carried: [] }
+/// Give the outputs first, then HAVING. `sets` name the places in `by` that each of them groups by.
+pub fn Binder.group(mut b: Binder, by: [Bound], sets: [Vec<u32>], distinct: bool, users: [Bound]) -> Grouping fails { Error } {
+    let g = Grouping { by: [], sets: [], asks: [], carried: [], spreads: [] }
+    let places: Vec<u32> = []
     for x in by {
-        if b.has_same(g.by, x.node).is_some() { continue }
+        if b.has_same(g.by, x.node) is .Some(at) {
+            places.push(at)
+            continue
+        }
+        places.push(g.by.len().to_u32())
         // An output may be the same expression, and turns into the group's value.
         let node = put(mut b.now.all, b.node(x.node))
         g.by.push(Bound { node, ..x })
     }
-    let settled = b.settled_tables(g.by)
+    g.sets = sets_with(sets, places, distinct)
+    for args in b.now.groupings {
+        let ask: Vec<u32> = []
+        for i in 0..args.len {
+            let id = item(b.now.all, args, i)
+            let .Some(at) = b.has_same(g.by, id) else { fail b.error("42803", "arguments to GROUPING must be grouping expressions of the associated query level", b.at(id)) }
+            ask.push(at)
+        }
+        g.asks.push(ask)
+    }
+    let uses = Vec.filled<u64>(g.by.len(), 0)
+    for set in g.sets { for i in set { uses[i] += 1 } }
+    let always: Vec<Bound> = []
+    for i in 0..uses.len() { if uses[i] == g.sets.len() { always.push(g.by[i]) } }
+    let settled = b.settled_tables(always)
+    if g.sets.len() == 1 { g.sets = [] }
+    g.spreads = b.find_rows(g.by, [])
     let left: Vec<u32> = []
     let i = users.len
     while i > 0 {
@@ -37,7 +64,11 @@ pub fn Binder.group(mut b: Binder, by: [Bound], users: [Bound]) -> Grouping fail
         let kind = b.node(id).kind
         if kind is .Column { place, .. } {
             if !settled.contains(place.table) { fail b.ungrouped(place, id) }
-            b.now.grouped.insert(id, (g.by.len() + place_among(mut g.carried, place)).to_u32())
+            b.now.grouped.insert(id, (g.by.len() + b.now.groupings.len() + place_among(mut g.carried, place)).to_u32())
+            continue
+        }
+        if kind is .Grouping { index } {
+            b.now.grouped.insert(id, g.by.len().to_u32() + index)
             continue
         }
         let under = arguments(b.now.all, kind)
@@ -49,7 +80,127 @@ pub fn Binder.group(mut b: Binder, by: [Bound], users: [Bound]) -> Grouping fail
         // It's read before the rest.
         if kind is .Let { value, .. } { left.push(value) }
     }
+    // Whoever runs it keeps what each says for each set.
+    count_big(mut b.spent, g.sets.len() * g.asks.len() * std.mem.size_of<types.Value>(), b.env.most)?
     g
+}
+
+/// The sets with each value once, in order, and with `distinct` each set once.
+priv fn sets_with(sets: [Vec<u32>], places: [u32], distinct: bool) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for set in sets {
+        let x: Vec<u32> = []
+        for i in set { x.push(places[i]) }
+        x.sort()
+        x.dedup()
+        out.push(x)
+    }
+    if distinct {
+        out.sort()
+        out.dedup()
+    }
+    out
+}
+
+/// What `GROUPING(..)` says about a group of `set`: a bit for each argument that it isn't grouped by, the last one's the lowest.
+pub fn marks_of(ask: [u32], set: Vec<u32>) -> i32 {
+    let out: i32 = 0
+    for at in ask { out = out << 1 | if (try set.binary_search(at)).is_ok() { 0 } else { 1 } }
+    out
+}
+
+const MOST_SETS: u64 = 4096
+const WIDEST_CUBE: u32 = 12
+
+/// The sets that an item of GROUP BY stands for: there's always one. Its values are added to `keys`.
+fn Binder.sets_of(mut b: Binder, id: sql.Id<sql.Expr>, names: [str], mut values: Vec<Bound>, mut keys: Vec<Bound>) -> Vec<Vec<u32>> fails { Error } {
+    let .Sets { kind, items } = b.ast.expr(id) else { return [b.keys_in(id, names, mut values, mut keys)?] }
+    let out: Vec<Vec<u32>> = []
+    match kind {
+        .Empty => out.push([])
+        .All => {
+            for i in 0..items.len {
+                out.append_move(b.sets_of(b.ast.item(items, i), names, mut values, mut keys)?)
+                check_sets(out.len())?
+            }
+        }
+        .Rollup => {
+            check_sets(items.len.to_u64() + 1)?
+            let whole: Vec<u32> = []
+            out.push([])
+            for i in 0..items.len {
+                whole.append_move(b.keys_in(b.ast.item(items, i), names, mut values, mut keys)?)
+                b.count_set(whole.len())?
+                out.push(whole.clone())
+            }
+        }
+        .Cube => {
+            if items.len > WIDEST_CUBE { fail b.error("54011", "CUBE is limited to $WIDEST_CUBE elements", b.ast.node(id).at) }
+            out.push([])
+            for i in 0..items.len {
+                let more: Vec<Vec<u32>> = [[], b.keys_in(b.ast.item(items, i), names, mut values, mut keys)?]
+                out = b.crossed(move out, more)?
+            }
+        }
+    }
+    out
+}
+
+/// Every one of `all` with every one of `more`.
+fn Binder.crossed(mut b: Binder, move all: Vec<Vec<u32>>, more: [Vec<u32>]) -> Vec<Vec<u32>> fails { Error } {
+    if more.len == 1 {
+        for i in 0..all.len() {
+            b.count_set(more[0].len())?
+            all[i].append_move(more[0].clone())
+        }
+        return all
+    }
+    check_sets(all.len() * more.len)?
+    let out: Vec<Vec<u32>> = []
+    for x in all {
+        for y in more {
+            b.count_set(x.len() + y.len())?
+            let both = x.clone()
+            both.append_move(y.clone())
+            out.push(both)
+        }
+    }
+    out
+}
+
+priv fn check_sets(count: u64) fails { Error } { if count > MOST_SETS { fail broken("54001", "too many grouping sets present (maximum $MOST_SETS)", 0) } }
+
+/// Thousands of sets can name thousands of values each.
+priv fn Binder.count_set(mut b: Binder, len: u64) fails { Error } { count_big(mut b.spent, 24 + 4 * len, b.env.most)? }
+
+/// `GROUPING(..)`. What its arguments are in GROUP BY is found out in `group`.
+fn Binder.grouping(mut b: Binder, raw: sql.List<sql.Expr>, at: u32) -> u32 fails { Error } {
+    if raw.len >= 32 { fail b.error("54023", "GROUPING must have fewer than 32 arguments", at) }
+    let outer = b.now.aggregate_at
+    let (own, others) = (b.now.columns, b.now.outer_columns)
+    b.now.aggregate_at = .None
+    b.now.within += 1
+    let args: Vec<u32> = []
+    for i in 0..raw.len {
+        let id = b.expr(b.ast.item(raw, i))?
+        args.push(b.settled(id)?)
+    }
+    b.now.within -= 1
+    if b.now.columns == own && b.now.outer_columns > others { fail b.cannot("GROUPING of the query around this one", at) }
+    if b.now.aggregate_at is .Some(inner) { fail b.error("42803", "aggregate function calls cannot be nested", inner) }
+    if args.any({ x => b.gives_rows(x) }) { fail hinted(b.error("0A000", "aggregate function calls cannot contain set-returning function calls", b.now.rows_at ?? at), MOVE_ROWS) }
+    let refusal = no_aggregates(b.now.part)
+    if !refusal.is_empty() { fail b.error("42803", refusal.replace("aggregate functions", "grouping operations"), at) }
+    b.now.aggregate_at = .Some(outer ?? at)
+    b.now.first_aggregate = .Some(b.now.first_aggregate ?? at)
+    let index: Option<u64> = .None
+    for i in 0..b.now.groupings.len() { if index.is_none() && b.are_repeated(listed(b.now.all, b.now.groupings[i]), args) { index = .Some(i) } }
+    if index.is_none() {
+        index = .Some(b.now.groupings.len())
+        let list = put_ids(mut b.now.all, args)
+        b.now.groupings.push(list)
+    }
+    b.add(.Grouping { index: (index ?? 0).to_u32() }, .Int4, at)
 }
 
 priv fn place_among(mut all: Vec<Place>, x: Place) -> u64 {

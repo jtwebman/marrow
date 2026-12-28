@@ -55,14 +55,14 @@ Only programs on the same computer can connect, because there are no passwords y
 
 - **Tables** with primary keys, unique and check rules, defaults, numbers that count up (`serial`, identity, sequences) and generated columns.
 - **Indexes** on columns and expressions, unique, partial and with `INCLUDE`. Queries, joins and changes pick the one that helps most.
-- **`SELECT`** with every kind of join, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates such as `count(DISTINCT ..)`, `string_agg(.. ORDER BY ..)`, `array_agg`, `json_agg`, `bool_or` and `stddev`, `UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY` and `LIMIT`, `WITH` (also `RECURSIVE`), and subqueries in `FROM` (also `LATERAL`), `WHERE`, `IN`, `EXISTS`, `ANY` and anywhere else a value goes; `INSERT`, `UPDATE`, `DELETE` and `RETURNING`.
+- **`SELECT`** with every kind of join, `WHERE`, `GROUP BY` (also `ROLLUP`, `CUBE` and `GROUPING SETS`), `HAVING`, `DISTINCT`, aggregates such as `count(DISTINCT ..)`, `string_agg(.. ORDER BY ..)`, `array_agg`, `json_agg`, `bool_or` and `stddev`, `UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY` and `LIMIT`, `WITH` (also `RECURSIVE`), and subqueries in `FROM` (also `LATERAL`), `WHERE`, `IN`, `EXISTS`, `ANY` and anywhere else a value goes, functions that give rows (`unnest`, `generate_series`, `jsonb_array_elements` ..); `INSERT`, `UPDATE`, `DELETE` and `RETURNING`.
 - **Types:** numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, and arrays of all of them, with about 350 of Postgres's functions, and their operators.
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
 - **Transactions** with savepoints, read committed and repeatable read, many writers at once.
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** subqueries in `UPDATE` and `DELETE`, foreign keys, regular expressions, `ALTER TABLE`, views, passwords, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** subqueries in `UPDATE` and `DELETE`, foreign keys in `ALTER TABLE` and deferrable ones, regular expressions, `ALTER TABLE`, views, passwords, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 

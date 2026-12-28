@@ -64,7 +64,7 @@ priv fn Parser.select_part(mut p: Parser) -> Id<Select> fails { Error } {
             let sources = p.list_of(table)
             let star = p.add(.Column { names: Names {}, star: true }, NOWHERE)?
             let targets = p.list_of(append(mut p.ast.targets, Target { expr: star, name: .None, at: NOWHERE }))
-            p.add_select(Select { body: .Query { distinct: .No, targets, sources, filter: .None, group_by: List {}, having: .None } })?
+            p.add_select(Select { body: .Query { distinct: .No, targets, sources, filter: .None, group_by: List {}, distinct_groups: false, having: .None } })?
         }
         _ => fail p.unexpected()
     }
@@ -166,7 +166,7 @@ priv fn Parser.query(mut p: Parser) -> Id<Select> fails { Error } {
     }
     let sources: List<From> = if p.eat(.From) { p.from_list()? } else { List {} }
     let filter = p.where_clause()?
-    let group_by: List<Expr> = if p.eat(.Group) { p.group_by()? } else { List {} }
+    let (group_by, distinct_groups) = if p.eat(.Group) { p.group_by()? } else { (List<Expr> {}, false) }
     let having: Option<Id<Expr>> = if p.eat(.Having) { .Some(p.expr()?) } else { .None }
     if p.tok() is .Window {
         p.cannot("window functions", p.at())
@@ -178,7 +178,7 @@ priv fn Parser.query(mut p: Parser) -> Id<Select> fails { Error } {
             if !p.eat(.Comma) { break }
         }
     }
-    p.add_select(Select { body: .Query { distinct, targets, sources, filter, group_by, having } })?
+    p.add_select(Select { body: .Query { distinct, targets, sources, filter, group_by, distinct_groups, having } })?
 }
 
 pub fn Parser.where_clause(mut p: Parser) -> Option<Id<Expr>> fails { Error } { if p.eat(.Where) { .Some(p.expr()?) } else { .None } }
@@ -216,11 +216,11 @@ priv fn Parser.into_table(mut p: Parser) fails { Error } {
     let _ = p.qualified_name()?
 }
 
-priv fn Parser.group_by(mut p: Parser) -> List<Expr> fails { Error } {
+priv fn Parser.group_by(mut p: Parser) -> (List<Expr>, bool) fails { Error } {
     let _ = p.expect(.By)?
-    // They matter only to grouping sets.
-    if p.tok() is .All | .Distinct { let _ = p.skip() }
-    p.group_items()?
+    let distinct = p.eat(.Distinct)
+    if !distinct { let _ = p.eat(.All) }
+    (p.group_items()?, distinct)
 }
 
 priv fn Parser.group_items(mut p: Parser) -> List<Expr> fails { Error } {
@@ -231,20 +231,23 @@ priv fn Parser.group_items(mut p: Parser) -> List<Expr> fails { Error } {
         let next = p.peek()
         let tok = p.tok()
         if tok is .LParen && next is .RParen {
-            p.cannot("grouping sets", at)
             let _ = p.skip()
             let _ = p.skip()
+            let e = p.add(.Sets { kind: .Empty, items: List {} }, at)?
+            p.push(e)
         } else if tok is .Cube | .Rollup && next is .LParen {
-            p.cannot("grouping sets", at)
             let _ = p.skip()
-            let _ = p.exprs_in_parens()?
+            let items = p.exprs_in_parens()?
+            let e = p.add(.Sets { kind: if tok is .Cube { .Cube } else { .Rollup }, items }, at)?
+            p.push(e)
         } else if tok is .Grouping && next is .Sets {
-            p.cannot("grouping sets", at)
             let _ = p.skip()
             let _ = p.skip()
             let _ = p.expect(.LParen)?
-            let _ = p.group_items()?
+            let items = p.group_items()?
             let _ = p.expect(.RParen)?
+            let e = p.add(.Sets { kind: .All, items }, at)?
+            p.push(e)
         } else {
             let e = p.expr()?
             p.push(e)
@@ -575,7 +578,7 @@ priv fn Parser.table_or_function(mut p: Parser) -> Id<From> fails { Error } {
     if p.tok() is .LParen {
         if path.names.len == 1 && !t.is_function_name() || path.star || path.steps.len > 0 { fail p.unexpected() }
         let (call, _) = p.call_args(path.names)?
-        return p.function_source(p.add_call(call, t.from)?, t.from)?
+        return p.function_source(p.list_of(p.add_call(call, t.from)?), t.from)?
     }
     let table = p.table_of(path, t.from, false)?
     let _ = p.eat(.Star)
@@ -591,44 +594,32 @@ priv fn Parser.from_function(mut p: Parser) -> Id<From> fails { Error } {
         fail p.cannot_parse(if t.tok is .Xmltable { "XMLTABLE()" } else { "JSON_TABLE()" }, t.from)
     }
     let call = p.bare_call()?
-    p.function_source(call, t.from)?
+    p.function_source(p.list_of(call), t.from)?
 }
 
-priv fn Parser.function_source(mut p: Parser, call: Id<Expr>, at: u32) -> Id<From> fails { Error } {
-    let item = p.add_from(.Function { call }, at)?
-    p.ordinality()
+priv fn Parser.function_source(mut p: Parser, calls: List<Expr>, at: u32) -> Id<From> fails { Error } {
+    let ordinality = p.eat(.WithLa)
+    if ordinality { let _ = p.expect(.Ordinality)? }
+    let item = p.add_from(.Function { calls, ordinality }, at)?
     p.function_alias(item)?
     item
 }
 
-priv fn Parser.ordinality(mut p: Parser) {
-    if p.tok() is .WithLa && p.peek() is .Ordinality {
-        p.cannot("WITH ORDINALITY", p.at())
-        let _ = p.skip()
-        let _ = p.skip()
-    }
-}
-
-/// ROWS FROM (f(1), g(2) AS (a int)), which we can't do yet.
+/// ROWS FROM (f(1), g(2) AS (a int))
 priv fn Parser.rows_from(mut p: Parser) -> Id<From> fails { Error } {
     let at = p.skip()
-    p.cannot("ROWS FROM", at)
     let _ = p.skip()
     let _ = p.expect(.LParen)?
-    let call = NO_EXPR
+    let mark = p.mark()
     loop {
-        call = p.bare_call()?
+        let call = p.bare_call()?
+        p.push(call)
         if p.eat(.As) { p.column_types()? }
         if !p.eat(.Comma) { break }
     }
     let _ = p.expect(.RParen)?
-    let item = p.add_from(.Function { call }, at)?
-    p.ordinality()
-    p.function_alias(item)?
-    item
+    p.function_source(p.list_since(mark), at)?
 }
-
-const NO_EXPR: Id<Expr> = Id<Expr> { at: 0 }
 
 /// A function call that can't have OVER or FILTER.
 pub fn Parser.bare_call(mut p: Parser) -> Id<Expr> fails { Error } {
