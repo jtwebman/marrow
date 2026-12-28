@@ -403,7 +403,7 @@ def same(cur, x, y):
         return True
     if len(x) != 7 or x[:6] != y[:6] or None in (x[6], y[6]) or "nextval" in x[6]:
         return False
-    return cur.execute("select (%s) is not distinct from (%s)" % (x[6], y[6])).fetchone()[0]
+    return cur.execute("select (%s)::text is not distinct from (%s)::text" % (x[6], y[6])).fetchone()[0]
 
 
 def rows(cur, table):
