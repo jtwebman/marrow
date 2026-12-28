@@ -1,5 +1,5 @@
 #!/bin/bash
-# Asks pkg/jsonb and stock Postgres 19 the same random questions about JSON and reports every difference.
+# Asks pkg/types/jsonb and stock Postgres 19 the same random questions about JSON and reports every difference.
 # Usage: scripts/json-diff.sh [SEED [COUNT]]
 #        scripts/json-diff.sh SEED COUNT save > apps/json_diff/stock.txt    renews the answers the normal tests use
 set -euo pipefail

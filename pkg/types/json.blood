@@ -1,0 +1,262 @@
+/// What ties `types.jsonb` to values: text, numbers and sort keys.
+namespace types
+
+priv fn json_of(text: str) -> Value fails { Error } {
+    try { jsonb.check_json(text)? } catch { e => fail .Json(e) }
+    .Json(text.clone())
+}
+
+priv fn jsonb_of(text: str) -> Value fails { Error } { .Jsonb(try { jsonb.parse(text)? } catch { e => fail .Json(e) }) }
+
+priv fn json_from_wire(t: Type, bytes: [u8]) -> Value fails { Error } {
+    try { if t is .Json { Value.Json(jsonb.json_from_binary(bytes)?) } else { Value.Jsonb(jsonb.from_binary(bytes)?) } } catch { e => fail .Json(e) }
+}
+
+priv fn stored_json(text: str) -> Value fails { Error } { json_of(text) ?? fail .Damaged { of: .Json } }
+
+priv fn stored_jsonb(bytes: [u8]) -> Value fails { Error } {
+    try { jsonb.check(bytes)? } catch { _ => fail .Damaged { of: .Jsonb } }
+    .Jsonb(bytes.to_vec())
+}
+
+/// Only fails for text of more than a gigabyte, which `Value.text_room` tells beforehand.
+priv fn jsonb_text(value: [u8]) -> str {
+    let text = try jsonb.to_text(value)
+    assert text.is_ok()
+    text.ok() ?? ""
+}
+
+priv fn compare_jsonb(a: [u8], b: [u8]) -> std.Ordering {
+    let order = try jsonb.compare(a, b)
+    assert order.is_ok()
+    order.ok() ?? .Equal
+}
+
+/// To a number or a boolean. JSON's null becomes SQL's.
+priv fn jsonb_to(value: [u8], to: Type, typmod: i32, env: Env) -> Value fails { Error } {
+    let kind = try { jsonb.kind(value)? } catch { e => fail .Json(e) }
+    if kind is .Null { return .Null }
+    if to is .Bool {
+        if try { jsonb.bool(value)? } catch { e => fail .Json(e) } is .Some(x) { return .Bool(x) }
+    } else if try { jsonb.number(value)? } catch { e => fail .Json(e) } is .Some(n) {
+        return Value.Numeric(n).cast(to, typmod, true, env)?
+    }
+    fail .Undefined { code: "22023", message: "cannot cast jsonb ${kind.name()} to type ${to.name()}" }
+}
+
+// ---- sort keys ----
+
+/// In the order of `jsonb.compare`. An empty array that isn't inside anything comes before all.
+priv const JSON_NOTHING: u8 = 1
+priv const JSON_NULL: u8 = 2
+priv const JSON_STRING: u8 = 3
+priv const JSON_NUMBER: u8 = 4
+priv const JSON_FALSE: u8 = 5
+priv const JSON_TRUE: u8 = 6
+priv const JSON_ARRAY: u8 = 7
+priv const JSON_OBJECT: u8 = 8
+
+priv fn kind_of(value: [u8]) -> jsonb.Kind { jsonb.kind(value) ?? .Null }
+
+/// The next item of a value that's known to be sound.
+priv fn next_item(mut w: jsonb.Walk, value: [u8]) -> jsonb.Item {
+    let item = try { w.next(jsonb.Part.whole(value))? } catch { _ => jsonb.Item.End }
+    assert !(item is .End) || w.at_end()
+    item
+}
+
+priv fn number_in(value: [u8]) -> Numeric {
+    let n = try jsonb.number(value)
+    assert n.is_ok()
+    (n.ok() ?? .None) ?? Numeric.zero()
+}
+
+/// Everything in the order it's compared: what it is, then how many values are in it, then them.
+priv fn push_jsonb_key(mut out: Vec<u8>, value: [u8]) {
+    if value.len() == 1 && kind_of(value) is .Array {
+        out.push_byte(JSON_NOTHING)
+        return
+    }
+    let w = jsonb.Walk.new(value.len())
+    loop {
+        match next_item(mut w, value) {
+            .Open { object, count } => {
+                out.push_byte(if object { JSON_OBJECT } else { JSON_ARRAY })
+                out.push_u32_be(count.to_u32())
+            }
+            .Key(at) => push_text_key(mut out, value[at.from..at.to])
+            .Value(at) => {
+                let v = value[at.from..at.to]
+                match kind_of(v) {
+                    .String => {
+                        out.push_byte(JSON_STRING)
+                        push_text_key(mut out, v[1..])
+                    }
+                    .Number => {
+                        out.push_byte(JSON_NUMBER)
+                        push_numeric_key(mut out, number_in(v))
+                    }
+                    .Bool => out.push_byte(if (jsonb.bool(v) ?? .None) ?? false { JSON_TRUE } else { JSON_FALSE })
+                    _ => out.push_byte(JSON_NULL)
+                }
+            }
+            .Close { .. } => {}
+            .End => return
+        }
+    }
+}
+
+/// For each number that shows more zeros than it needs: how many numbers were passed over since the last one, and its scale.
+priv fn push_jsonb_rest(mut out: Vec<u8>, value: [u8]) {
+    let w = jsonb.Walk.new(value.len())
+    let since: u64 = 0
+    loop {
+        match next_item(mut w, value) {
+            .Value(at) => {
+                let v = value[at.from..at.to]
+                if !(kind_of(v) is .Number) { continue }
+                let n = number_in(v)
+                if n.scale == least_scale(n) {
+                    since += 1
+                } else {
+                    out.push_u32_le(since.to_u32())
+                    out.push_u16_le(n.scale.to_u16())
+                    since = 0
+                }
+            }
+            .End => return
+            _ => {}
+        }
+    }
+}
+
+priv fn jsonb_with_rest(value: [u8], rest: [u8]) -> Vec<u8> fails { Error } {
+    if rest.len() % 6 != 0 { fail .Damaged { of: .Jsonb } }
+    let b = jsonb.Builder.new()
+    let w = jsonb.Walk.new(value.len())
+    let at: u64 = 0
+    let passed: u64 = 0
+    loop {
+        match next_item(mut w, value) {
+            .Open { object, .. } => if object { b.begin_object() } else { b.begin_array() }
+            .Close { .. } => try { b.end()? } catch { _ => fail .Damaged { of: .Jsonb } }
+            .Key(k) => {
+                let name = stored_text(value[k.from..k.to], .Jsonb)?
+                try { b.key(name)? } catch { _ => fail .Damaged { of: .Jsonb } }
+            }
+            .Value(k) => {
+                let v = value[k.from..k.to]
+                if at < rest.len() && kind_of(v) is .Number {
+                    if passed == std.bytes.load_u32_le(rest, at).to_u64() {
+                        let n = number_in(v)
+                        let scale = std.bytes.load_u16_le(rest, at + 4).to_i64()
+                        if scale > MAX_SCALE || scale <= n.scale { fail .Damaged { of: .Jsonb } }
+                        n.scale = scale
+                        try { b.number(n)? } catch { _ => fail .Damaged { of: .Jsonb } }
+                        at += 6
+                        passed = 0
+                        continue
+                    }
+                    passed += 1
+                }
+                try { b.stored(v)? } catch { _ => fail .Damaged { of: .Jsonb } }
+            }
+            .End => break
+        }
+    }
+    if at < rest.len() { fail .Damaged { of: .Jsonb } }
+    b.finish()
+}
+
+priv fn jsonb_room(value: [u8]) -> u64 {
+    let room = try jsonb.text_room(value)
+    assert room.is_ok()
+    room.ok() ?? 0
+}
+
+// ---- any value as JSON ----
+
+/// As `to_json` writes it. A null is JSON's null.
+pub fn Value.push_json(v: Value, mut out: std.bytes.Bytes, env: Env) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(x) => out.push_str(if x { "true" } else { "false" })
+        .Array(a) => a.push_json(mut out, ",", env)
+        .Json(s) => out.push_str(s)
+        .Text(s) | .Bpchar(s) | .Name(s) => push_json_text(mut out, std.bytes.of_str(s))
+        _ => {
+            let text: str = ""
+            v.push_text(mut text, env)
+            match v {
+                .Int2(_) | .Int4(_) | .Int8(_) | .Jsonb(_) => out.push_str(text)
+                .Float8(_) | .Float4(_) | .Numeric(_) => if text.contains("N") || text.contains("I") { push_json_text(mut out, std.bytes.of_str(text)) } else { out.push_str(text) }
+                .Timestamp(_) | .Timestamptz(_) => push_json_time(mut out, std.bytes.of_str(text), v is .Timestamptz(_))
+                _ => push_json_text(mut out, std.bytes.of_str(text))
+            }
+        }
+    }
+}
+
+/// An array in each other for every dimension, with `between` after each value of the outermost. Where the subscripts start is lost.
+pub fn Array.push_json(a: Array, mut out: std.bytes.Bytes, between: str, env: Env) {
+    // How many elements are in one bracket, for each dimension.
+    let widths: Vec<u64> = []
+    let width: u64 = 1
+    let outer: u64 = 1
+    for k in 0..a.dim_count() {
+        outer = width
+        width = width * a.dim(a.dim_count() - 1 - k).len.to_u64()
+        widths.push(width)
+    }
+    if a.is_empty() { out.push_str("[]") }
+    for i in 0..a.len() {
+        if i > 0 { out.push_str(if i % outer == 0 { between } else { "," }) }
+        for x in widths { if i % x == 0 { out.push_byte('[') } }
+        a.get(i).push_json(mut out, env)
+        for x in widths { if (i + 1) % x == 0 { out.push_byte(']') } }
+    }
+}
+
+/// `2026-01-02 03:04:05+00` as `"2026-01-02T03:04:05+00:00"`.
+priv fn push_json_time(mut out: std.bytes.Bytes, text: [u8], has_zone: bool) {
+    out.push_byte('"')
+    let space = std.bytes.find_byte(text, 0, text.len(), ' ')
+    if space == text.len() {
+        // Infinity
+        out.push_bytes(text)
+        out.push_byte('"')
+        return
+    }
+    let end = std.bytes.find_byte(text, space + 1, text.len(), ' ')
+    out.push_bytes(text[..space])
+    out.push_byte('T')
+    out.push_bytes(text[space + 1..end])
+    if has_zone && (text[end - 3] == '+' || text[end - 3] == '-') { out.push_str(":00") }
+    out.push_bytes(text[end..])
+    out.push_byte('"')
+}
+
+/// With its quotes.
+pub fn push_json_text(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('"')
+    for c in text {
+        match c {
+            '"' | '\\' => {
+                out.push_byte('\\')
+                out.push_byte(c)
+            }
+            8 => out.push_str("\\b")
+            9 => out.push_str("\\t")
+            10 => out.push_str("\\n")
+            12 => out.push_str("\\f")
+            13 => out.push_str("\\r")
+            _ => if c < 32 {
+                out.push_str("\\u00")
+                out.push_hex(c.to_u64(), 2, .Lower)
+            } else {
+                out.push_byte(c)
+            }
+        }
+    }
+    out.push_byte('"')
+}

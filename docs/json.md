@@ -1,6 +1,6 @@
 # JSON
 
-`pkg/jsonb` has all of `json` and `jsonb` that doesn't need SQL: reading, printing, operators and functions. `json` is text that was checked and kept as it is. `jsonb` is stored in our own layout, described here. The tests in `layout_tests.blood` pin its bytes.
+`pkg/types/jsonb` has all of `json` and `jsonb` that doesn't need SQL: reading, printing, operators and functions. `json` is text that was checked and kept as it is. `jsonb` is stored in our own layout, described here. The tests in `layout_tests.blood` pin its bytes.
 
 ## What it's for
 

@@ -1,4 +1,4 @@
-"""Compares pkg/jsonb with stock Postgres. Run it through scripts/json-diff.sh.
+"""Compares pkg/types/jsonb with stock Postgres. Run it through scripts/json-diff.sh.
 
 json_diff.py make SEED COUNT CASES    write random and edge-case questions
 json_diff.py ask CASES ANSWERS        answer the questions in CASES with stock
