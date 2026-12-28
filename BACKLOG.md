@@ -449,7 +449,7 @@ None right now.
 ### S4-3c The first system tables
 - status: todo
 - deps: S4-3g, S3-4d
-- do: a way to read tables that are made up as they're read, with `pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_index` and `pg_constraint` on it, and `regclass`. `pgbench -i` asks `pg_class` for the `relkind` of each table it fills and stops if it gets no answer. Joins come with S6.
+- do: a way to read tables that are made up as they're read from our own catalog, and never stored (`plan.md`), with `pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_index` and `pg_constraint` on it, and `regclass`. `pgbench -i` asks `pg_class` for the `relkind` of each table it fills and stops if it gets no answer. Joins come with S6.
 - done when: queries of one of them give the same as stock for the same tables, apart from numbers that differ by nature.
 
 ### S4-3d `ALTER TABLE .. ADD PRIMARY KEY`
