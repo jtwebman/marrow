@@ -17,7 +17,7 @@
 - **Like Postgres, not a copy of it** (the user's call, 2026-12-27). Drivers, ORMs and the usual tools must work without changes, answers must be right, and an error needs the right code. Beyond that, differ wherever it's simpler or faster: the words of an error, which of two mistakes comes first, odd corners nobody relies on. Never make common queries slower just to match. Differences that a user could notice go in the docs.
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
 - **One file is one database,** named like the file. A client that names no database asks for one named after its user, and is let in too, so that `psql` works without options. Any other name is refused, so nobody ends up in the wrong database.
-- **Safe defaults:** listens only on this computer until password login works. TLS goes in front, because Blood's own is unaudited.
+- **Safe defaults:** listens only on this computer until someone has a password, and `--listen` says where else. TLS goes in front, because Blood's own is unaudited.
 - **Text sorts as people expect** (the user's call, 2026-12-27): Unicode's own order by default, languages that differ from it on top, and `COLLATE "C"` for whoever wants bytes. It's built in, so an order never changes with the operating system. Until S6-8c is done, text sorts by its bytes.
 - **Changing case knows every letter** (decided 2026-12-27), as Postgres's built-in `C.UTF-8` does: `lower('É')` is `é` and `ILIKE` finds it. Blood's Unicode is 18 and Postgres 19's is 17, which only differ in letters that are new.
 - **Big sorts may use 10 GB of temporary files** (`temp_mb`, decided 2026-12-27). Postgres has no limit, but one bad query that fills the disk would stop everyone's commits.
@@ -33,6 +33,12 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **Sorts may take 10 GB of temporary files,** then the query fails.
 - **Defaults:** 8 KB pages, 256 MB of memory, 10,000 connections, 4 event loops.
 - **A backup shows the moment it started.**
+- **Users and passwords** (2026-12-28). Reasons: it must start without any setup, as SQLite does, and never be open to a network by accident.
+  - A new database has no users, and programs on the same computer get in by any name. As soon as one user has a password, everybody who connects needs one. The server doesn't listen beyond this computer before that.
+  - Opening the file never asks for a password: whoever can read the file has the data anyway.
+  - Until `GRANT` works, users can only be made as `SUPERUSER`, because one that's said to have few rights and has all is worse than an error.
+  - From outside, a wrong password can't be told from a name that doesn't exist. Only SCRAM, no MD5: Postgres is giving that up too.
+  - A dump leaves out users, as `pg_dump` does.
 - **`VACUUM` does nothing and `VACUUM FULL` is refused.**
 - **One file is one database,** and other names are refused.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.

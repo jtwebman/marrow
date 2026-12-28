@@ -40,6 +40,6 @@ P
   echo -n "from outside: ";            ask "postgresql://ann:s3%20cret%2C%3D%25@$out" -c "select current_user"
   echo -n "outside, wrong: ";          ask "postgresql://ann:nope@$out" -c "select 1"
   kill -INT $pid; wait $pid
-  echo -n "by the file: ";             build/marrow /tmp/x/app.db -c "select current_user, count(*) from pg_authid" 2>&1 | tr "\n" "~"; echo
+  echo -n "by the file: ";             build/marrow /tmp/x/app.db "select current_user, count(*) from pg_authid" 2>&1 | tr "\n" "~"; echo
   cat /tmp/x/log /tmp/x/log2
 '

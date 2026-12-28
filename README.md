@@ -49,7 +49,7 @@ with psycopg.connect("host=127.0.0.1 dbname=app user=me") as db:
     print(db.execute("select body from notes where id = %s", [1]).fetchone())
 ```
 
-Only programs on the same computer can connect, because there are no passwords yet. There's also a [library](docs/library.md) for programs written in Blood.
+Only programs on the same computer can connect until someone has a password. [How to let others in](docs/server.md#passwords). There's also a [library](docs/library.md) for programs written in Blood.
 
 ## What works today
 
@@ -63,9 +63,10 @@ Only programs on the same computer can connect, because there are no passwords y
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
 - **Transactions** with savepoints, read committed and repeatable read, many writers at once, and advisory locks (`pg_advisory_lock`).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL.
+- **Passwords:** `CREATE USER .. SUPERUSER PASSWORD ..`, with SCRAM as in Postgres. Everyone who gets in may do everything for now: `GRANT` isn't there yet, and neither is TLS.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** `WITH` in front of `UPDATE` and `DELETE`, foreign keys and primary keys in `ALTER TABLE`, a new column with a default, changing a column's type, views, passwords, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** `WITH` in front of `UPDATE` and `DELETE`, foreign keys and primary keys in `ALTER TABLE`, a new column with a default, changing a column's type, views, `GRANT`, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 
