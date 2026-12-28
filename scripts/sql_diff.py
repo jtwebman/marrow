@@ -746,7 +746,7 @@ def contradicts_itself(statement):
 
 def reads_several(statement):
     """Whether it joins tables, which each may do in another order."""
-    return bool(re.search(r"\bjoin\b|\b(from|using) [^()]*,", statement))
+    return bool(re.search(r"\bjoin\b|\b(from|using) [^()]*,|^update .*(?<!distinct) from \w|^delete .* using \w", statement))
 
 
 MONTH = re.compile(r"(?<=\t)(1 mon|30 days|720:00:00)(?=\t|$)")
