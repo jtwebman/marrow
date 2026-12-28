@@ -3,10 +3,10 @@
 What's done and what's next. How to work through it: `AGENTS.md`. Why we're doing it: `plan.md`.
 Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
 
-## Current state (2026-12-27)
-- Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins and grouping, no subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
+## Current state (2026-12-28)
+- Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, grouping, queries in queries, `UNION`, `WITH` and `WITH RECURSIVE`), numbers that count up, generated columns, text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql` and the drivers and ORMs under `compat/` can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac. The Mac's Docker is off, so ARM Linux wasn't in the last runs.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S6-3c (`WITH`), S6-8 (sequences) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 (queries in queries, `UNION`) and S4-2c and S4-2d (drivers and ORMs).
+- 0.0.1 is out. For 0.0.2 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. On branches: S6-4 (indexes), S4-3c (system tables), the rest of S6-2, S6-3b, and S4-3i (regular expressions).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
