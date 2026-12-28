@@ -2,7 +2,50 @@
 
 Small apps made with the libraries people use, run against stock Postgres 19 and Marrow. Each has the same blog tables (users, posts, tags, comments) and the same steps, so you can see whether your stack works.
 
+Marrow is young: with every library below you can read, change and delete rows in tables that are already there, and insert rows whose ids you choose, but no library can make its own tables yet. That's what comes first now.
+
+## What works
+
+**The same as Postgres with all of them:** finding rows by id, filtering, searching text, one-to-many and many-to-many relations, updating, deleting, transactions with rollback, the error for a duplicate, and dates, JSON, arrays and other types. Savepoints and connection pools too, where the app uses them.
+
+The rest is in the table: "yes", or the tasks in [`BACKLOG.md`](../BACKLOG.md) that it still waits for. "-" means that the app doesn't do it. Drizzle was tested on node-postgres and on postgres.js.
+
+| | postgres.js 4.4 | Kysely 0.29 | Drizzle 0.45 | Prisma 7.10 | Laravel 13 | PHP PDO |
+|---|---|---|---|---|---|---|
+| make the tables (its own migrations) | 4, 7, 8, 10c | 3, 4, 7, 8, 10c, S, L | 4, 5, 7, 10c | 3, 4, 5, 7, 10c, S, L | 3, 4, 5, 7, S | 4, 7, 8, 10c |
+| change a table later | 4, 5 | 3, 4, 5, S, L | 4, 5 | 3, 4, 5, S, L | 3, 4, 5, S | 4, 5 |
+| insert, with ids from the database | 8 | 8 | 8 | 8 | 8 | 8 |
+| order and page | yes | yes | yes | 3 | yes | yes |
+| count | yes | yes | yes | 3 | yes | yes |
+| related rows in one query, as JSON | 2, 3 | 2, 3 | 2, 3 | - | - | - |
+| count related rows | - | - | - | 2, 3 | 3 | - |
+| totals by group | 2 | 2 | 2 | 2 | 2 | 2 |
+| distinct | - | - | - | yes | 2 | - |
+| upsert | 6 | 6 | 6 | 6 | 6 | 6 |
+| delete a row with its children | 7 | 7 | 7 | 7 | 7 | - |
+| `exists` | 3 | 3 | 3 | 3 | 3 | - |
+| subqueries | 3 | 3 | 3 | - | - | - |
+| enum | 10c, S | 10c | 10c | 10c | yes | 10c |
+| only in some | insert from arrays: 3b; `listen`: 6b; cursors, `copy` and cancelling: yes | look at the tables: S | `drizzle-kit push`: 2, 3, 3b, 5, 8, S; `pull`: 2, 3, 3b, 8, S | `migrate status`: 3, S; `db push` and `db pull`: 3, 3b, S; `migrate dev`: all of these and `CREATE DATABASE` | `update or create` and reading in pieces: yes; `lockForUpdate`: L; `migrate:status`, `db:show`: 3, S; `migrate:rollback`: 4, 5; `migrate:fresh`: 3, 4, 5, 7, S; looking at columns: 3, S, at indexes and foreign keys: 2, 3, 3b, S | `copy`: yes; scrolling cursors: S4-2b; types of columns: S |
+
+- **2** S6-2 `GROUP BY` and `DISTINCT`
+- **3** S6-3 subqueries, `WITH`, `UNION`, `LATERAL`; **3b** S6-3b functions in `FROM`
+- **4** S6-4 indexes
+- **5** S4-3d and S6-5 `ALTER TABLE`
+- **6** S6-6 `ON CONFLICT`; **6b** S6-6b `LISTEN`
+- **7** S6-7 foreign keys
+- **8** S6-8 `serial` and identity columns
+- **10c** S6-10c enums
+- **S** S4-3c and S6-14 system tables, which say what tables there are
+- **L** S2-10 row and advisory locks
+
+Until then a step fails with an error that names what's missing, with two exceptions. Without foreign keys nothing refuses a delete or passes it on, so the children stay. And PDO's `getColumnMeta` hides the error and leaves out the names of the table and the type.
+
+`prisma migrate dev` makes a second database to try migrations in, and a Marrow server has only one.
+
 ## How it's tested
+
+These tests run before each release, not with every commit. `scripts/compat.sh` runs all of the apps, one after the other, and ends with a short table. It fails if a step that was fine at the last release isn't any more. Those steps are in `compat/fine.txt`, and `scripts/compat.sh --remember` writes it anew.
 
 `scripts/compat.sh NAME` builds the app in `compat/NAME`, runs it against both servers and compares what it prints, step by step. The SQL that was sent, with its answers, is in `build/compat/NAME/{stock,marrow}.sql`. Everything runs in containers without a network.
 
