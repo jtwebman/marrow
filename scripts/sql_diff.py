@@ -1014,7 +1014,7 @@ def main():
         reason = allowed(statement, a, b, said, "\n".join(script))
         if reason:
             skipped[reason] += 1
-            reads = statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script)
+            reads = reason == "a mistake without its place" or statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script)
             skip = not reads and (not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script))
             continue
         skip = True
