@@ -207,7 +207,7 @@ def alterations(r, tables, keyed):
         elif kind < 0.87:
             new = r.choice([t for t in DEFAULTS if t in VALUES])
             # Stock and Marrow each fill it themselves, so it has to be the same whenever that is.
-            fixed = [x for x in DEFAULTS[new] if not re.search(r"now|random|uuid|timestamp|current_user", x)] + [VALUES[new](r)]
+            fixed = [x for x in DEFAULTS[new] if not re.search(r"now|random|uuid|timestamp", x)] + [VALUES[new](r)]
             how = r.choice(["default %s", "default (case when random() < 2 then %s end)", "generated always as (%s) stored"]) % r.choice(fixed)
             out.append("alter table %s add column %s %s %s" % (full, quoted("filled %d" % i), new, how))
             # Rows get their numbers by key, but in stock by their place on disk.
