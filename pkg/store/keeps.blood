@@ -1,7 +1,5 @@
-/// Keys that must stay: rows elsewhere refer to them. Any number of transactions may keep the same one, and until all of
-/// them are over nobody else can delete its row or move it. Its other columns may change meanwhile.
-///
-/// Nobody has to keep a key for themselves alone: a delete leaves a marker on the row, and that does it.
+/// Rows that are held without being changed (`Store.hold_row`), and keys that must stay because rows elsewhere refer to
+/// them (`Store.keep_key`). A key is kept as a row is held with `.KeyShare`.
 namespace store
 
 /// Shared by every thread. Nothing in it needs to survive a crash: recovery ends every transaction.
@@ -15,12 +13,41 @@ pub struct Keeps {
     most: u64
 }
 
-/// Few keys have more than one.
-priv struct Keepers { first: u64, others: Vec<u64> }
+/// How a row is held, as in Postgres. Each keeps out all that the ones before it do, and more.
+@derive(Copy, Eq, Show)
+pub enum Strength {
+    /// Only against whoever deletes the row or changes its key.
+    KeyShare
+    /// Against every change.
+    Share
+    /// As a change that leaves the key alone: it goes together with `.KeyShare`.
+    NoKeyUpdate
+    Update
+}
 
-/// One that a transaction has, and its last change before that. Going back to before that change gives it up.
+priv fn Strength.bit(h: Strength) -> u8 { match h { .KeyShare => 1, .Share => 2, .NoKeyUpdate => 4, .Update => 8 } }
+
+/// The bits of those that others can't have beside it.
+priv fn Strength.bars(h: Strength) -> u8 { match h { .KeyShare => 8, .Share => 12, .NoKeyUpdate => 14, .Update => 15 } }
+
+/// A transaction, and how it holds the row: a bit for each strength, so that it can give up just the last.
 @derive(Copy)
-pub struct Keep { priv tree: u32, priv hash: u64, priv after: Option<row.Past> }
+priv struct RowHolder { txn: u64, has: u8 }
+
+/// Few rows have more than one.
+priv struct Keepers { first: RowHolder, others: Vec<RowHolder> }
+
+/// One of the places that a transaction has.
+@derive(Copy)
+pub struct RowGrip { priv hash: u64, priv how: Strength }
+
+/// A key that a transaction keeps, and its last change before that. Going back to before that change gives it up.
+@derive(Copy)
+pub struct Keep { priv tree: u32, priv held: RowGrip, priv after: Option<row.Past> }
+
+/// What a transaction wants with a row that others hold. `whole` stands for all of the tree's keys.
+@derive(Copy)
+struct RowWish { hash: u64, whole: u64, how: Strength }
 
 priv const KEEP_SHARDS: u64 = 16
 
@@ -40,46 +67,87 @@ pub fn Keeps.free(move k: Keeps) {
 
 pub fn Keeps.places(k: Keeps) -> u64 { k.places.load(.Acquire) }
 
-/// False if the transaction has it already.
-priv fn Keeps.add(k: Keeps, hash: u64, txn: u64) -> bool {
+/// False if the transaction has that already, or more.
+priv fn Keeps.add(k: Keeps, x: RowGrip, txn: u64) -> bool {
     let shards: [std.sync.Mutex<Map<u64, Keepers>>] = k.shards.view_linear()
     // Whoever deletes looks at the number first, with the row's page locked, as it is now.
     let _ = k.places.fetch_add(1, .AcqRel)
-    let is_new = shards[hash % KEEP_SHARDS].with { mut m => add_keeper(mut m, hash, txn) }
+    let is_new = shards[x.hash % KEEP_SHARDS].with { mut m => add_keeper(mut m, x, txn) }
     if !is_new { let _ = k.places.fetch_sub(1, .AcqRel) }
     is_new
 }
 
-priv fn add_keeper(mut m: Map<u64, Keepers>, hash: u64, txn: u64) -> bool {
-    let .Some(taken) = m.remove(hash) else {
-        m.insert(hash, Keepers { first: txn, others: [] })
+priv fn add_keeper(mut m: Map<u64, Keepers>, x: RowGrip, txn: u64) -> bool {
+    let .Some(taken) = m.remove(x.hash) else {
+        m.insert(x.hash, Keepers { first: RowHolder { txn, has: x.how.bit() }, others: [] })
         return true
     }
     let who = taken
-    let is_new = who.first != txn && !who.others.contains(txn)
-    if is_new { who.others.push(txn) }
-    m.insert(hash, who)
+    let is_new = who.add(x.how, txn)
+    m.insert(x.hash, who)
     is_new
 }
 
-fn Keeps.let_go(k: Keeps, all: [Keep], txn: u64) {
+priv fn Keepers.add(mut who: Keepers, how: Strength, txn: u64) -> bool {
+    let bit = how.bit()
+    if who.first.txn == txn {
+        // A higher bit has all that the lower ones have.
+        if who.first.has >= bit { return false }
+        who.first.has = who.first.has | bit
+        return true
+    }
+    for i in 0..who.others.len() {
+        if who.others[i].txn != txn { continue }
+        if who.others[i].has >= bit { return false }
+        who.others[i].has = who.others[i].has | bit
+        return true
+    }
+    who.others.push(RowHolder { txn, has: bit })
+    true
+}
+
+/// Whether the transaction has that already, or more.
+priv fn Keeps.has(k: Keeps, x: RowGrip, txn: u64) -> bool {
     let shards: [std.sync.Mutex<Map<u64, Keepers>>] = k.shards.view_linear()
-    for x in all { shards[x.hash % KEEP_SHARDS].with { mut m => remove_keeper(mut m, x.hash, txn) } }
+    shards[x.hash % KEEP_SHARDS].with { mut m => has_keeper(m, x, txn) }
+}
+
+priv fn has_keeper(m: Map<u64, Keepers>, x: RowGrip, txn: u64) -> bool {
+    let .Some(who) = m.get_view(x.hash) else { return false }
+    if who.first.txn == txn { return who.first.has >= x.how.bit() }
+    for o in who.others { if o.txn == txn { return o.has >= x.how.bit() } }
+    false
+}
+
+fn Keeps.let_go(k: Keeps, all: [RowGrip], txn: u64) {
+    if all.is_empty() { return }
+    let shards: [std.sync.Mutex<Map<u64, Keepers>>] = k.shards.view_linear()
+    for x in all { shards[x.hash % KEEP_SHARDS].with { mut m => remove_keeper(mut m, x, txn) } }
     let _ = k.places.fetch_sub(all.len(), .AcqRel)
 }
 
-priv fn remove_keeper(mut m: Map<u64, Keepers>, hash: u64, txn: u64) {
-    let .Some(taken) = m.remove(hash) else { return }
+priv fn remove_keeper(mut m: Map<u64, Keepers>, x: RowGrip, txn: u64) {
+    let .Some(taken) = m.remove(x.hash) else { return }
     let who = taken
-    if who.first == txn {
-        let .Ok(next) = try who.others.pop() else {
-            // It never gives back room by itself.
-            if m.capacity() > 1024 && m.len() < m.capacity() / 16 { m = fewer(m) }
-            return
-        }
+    if who.remove(x.how, txn) { m.insert(x.hash, who) } else if m.capacity() > 1024 && m.len() < m.capacity() / 16 {
+        // It never gives back room by itself.
+        m = fewer(m)
+    }
+}
+
+/// False if nobody is left.
+priv fn Keepers.remove(mut who: Keepers, how: Strength, txn: u64) -> bool {
+    let rest = ~how.bit()
+    if who.first.txn == txn {
+        who.first.has = who.first.has & rest
+        if who.first.has != 0 { return true }
+        let .Ok(next) = try who.others.pop() else { return false }
         who.first = next
-    } else { who.others = who.others.filter { x => x != txn } }
-    m.insert(hash, who)
+        return true
+    }
+    for i in 0..who.others.len() { if who.others[i].txn == txn { who.others[i].has = who.others[i].has & rest } }
+    who.others = who.others.filter { o => o.has != 0 }
+    true
 }
 
 priv fn fewer(m: Map<u64, Keepers>) -> Map<u64, Keepers> {
@@ -88,17 +156,26 @@ priv fn fewer(m: Map<u64, Keepers>) -> Map<u64, Keepers> {
     out
 }
 
-/// Who has it, apart from `txn`.
-priv fn Keeps.others(k: Keeps, hash: u64, txn: u64) -> Vec<u64> {
+/// Who has it in a way that keeps `txn` from having it as `how`.
+priv fn Keeps.others(k: Keeps, hash: u64, how: Strength, txn: u64) -> Vec<u64> {
     let shards: [std.sync.Mutex<Map<u64, Keepers>>] = k.shards.view_linear()
-    shards[hash % KEEP_SHARDS].with { mut m =>
-        let out: Vec<u64> = []
-        if m.get_view(hash) is .Some(who) {
-            if who.first != txn { out.push(who.first) }
-            for x in who.others { if x != txn { out.push(x) } }
-        }
-        out
-    }
+    shards[hash % KEEP_SHARDS].with { mut m => keepers_against(m, hash, how.bars(), txn) }
+}
+
+priv fn keepers_against(m: Map<u64, Keepers>, hash: u64, bars: u8, txn: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(who) = m.get_view(hash) else { return out }
+    if who.first.txn != txn && who.first.has & bars != 0 { out.push(who.first.txn) }
+    for o in who.others { if o.txn != txn && o.has & bars != 0 { out.push(o.txn) } }
+    out
+}
+
+/// Everyone who is in the way of a wish now.
+fn Keeps.in_the_way(k: Keeps, x: RowWish, txn: u64) -> Vec<u64> {
+    let out = k.others(x.hash, x.how, txn)
+    // Whole trees are only kept with `.KeyShare`.
+    if x.how is .Update { for other in k.others(x.whole, x.how, txn) { if !out.contains(other) { out.push(other) } } }
+    out
 }
 
 priv fn Store.hash_of(s: Store, tree: u32, key: [u8]) -> u64 { std.hash.xxh64(key, s.pager.file.database ^ (tree.to_u64() << 32)) }
@@ -106,22 +183,96 @@ priv fn Store.hash_of(s: Store, tree: u32, key: [u8]) -> u64 { std.hash.xxh64(ke
 /// Stands for every key of the tree.
 priv fn Store.hash_of_tree(s: Store, tree: u32) -> u64 { std.hash.xxh64(b"", s.pager.file.database ^ ~tree.to_u64()) }
 
-/// What keeps `txn` from deleting the row, if anything does. Ask it with the row's page locked: `keep_key` looks at the
-/// row and keeps its key in one step too.
-fn Store.kept_from(s: Store, tree: u32, key: [u8], txn: u64) -> Option<Did> {
+/// Who keeps `txn` from doing something to the row that takes `how`, if anyone does. Ask it with the row's page locked:
+/// whoever holds a row or keeps its key looks at it and does so in one step too.
+fn Store.kept_from(s: Store, tree: u32, key: [u8], how: Strength, txn: u64) -> Option<Did> {
     if s.keeps.places() == 0 { return .None }
-    for hash in [s.hash_of(tree, key), s.hash_of_tree(tree)] {
-        for other in s.keeps.others(hash, txn) {
-            match s.stands(other) {
-                .Open => return .Some(.Blocked { txn: other })
-                // No snapshot shows yet what it did, so nobody could find the row that needs this one.
-                .Unflushed => return .Some(.Unflushed)
-                .Since { .. } => ()
+    let wish = RowWish { hash: s.hash_of(tree, key), whole: s.hash_of_tree(tree), how }
+    let is_unflushed = false
+    for other in s.keeps.in_the_way(wish, txn) {
+        match s.stands(other) {
+            .Open => return .Some(.Blocked { txn: other, wish: .Some(wish) })
+            // No snapshot shows yet what it did, such as adding a row that needs this one.
+            .Unflushed => is_unflushed = true
+            .Since { .. } => ()
+        }
+    }
+    if is_unflushed { .Some(.Unflushed) } else { .None }
+}
+
+// ---- holding rows ----
+
+/// Holds a row until the transaction ends, or goes back to before this, without changing it. It answers as `write` does:
+/// with a snapshot, a row that it doesn't show as it is now is `.Changed`. If it stops, nothing is held.
+pub fn Store.hold_row(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], how: Strength, seen: Option<Snapshot>) -> Wrote fails { Stop } {
+    s.ready()?
+    s.begin(mut t, .Ordinary)?
+    s.stop_waiting(mut t)
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let (tries, splits): (u64, u64) = (0, 0)
+    loop {
+        let .There(at) = s.find(mut w, tree, .At(key), 0, mut tries)? else { fail .Again }
+        match (frames[at.frame].body.with { mut b => try s.hold_row_in(b, at.page, tree, key, how, seen, mut t) }).ok() ?? .Broken {
+            .Done => {
+                s.pager.cache.touch(at.frame)
+                return .Done
+            }
+            .Not { why } => return why
+            got => {
+                if got is .Blocked { wish, .. } { t.wish = wish }
+                s.get_past(mut w, got, tree, key, at.page, mut tries, mut splits)?
             }
         }
     }
-    .None
 }
+
+/// Runs with the leaf locked.
+priv fn Store.hold_row_in(s: Store, b: Body, page: u64, tree: Tree, key: [u8], how: Strength, seen: Option<Snapshot>, mut t: Txn) -> Did fails { node.Fault } {
+    if !b.is_in(page, tree, 0) { return .Lost }
+    let is_own = false
+    let is_there = false
+    match row_in(b.bytes, key)? {
+        .Outside => return .Lost
+        .Elsewhere | .Broken => return .Broken
+        .None => ()
+        .Row { change, .. } => {
+            is_there = !(change is .Some(c) && c.deleted)
+            is_own = change is .Some(c) && c.txn == t.id
+            if !is_own && change is .Some(c) {
+                match s.stands(c.txn) {
+                    .Open => return .Blocked { txn: c.txn, wish: .None }
+                    .Unflushed => return .Unflushed
+                    .Since { at } => if seen is .Some(x) && (at >= x.at || c.txn >= x.next) { return .Not { why: .Changed } }
+                }
+            }
+        }
+    }
+    if seen is .Some(x) && !s.snapshots.holds(x) { return .TimedOut }
+    if !is_there { return .Not { why: .Missing } }
+    if s.kept_from(tree.id, key, how, t.id) is .Some(why) { return why }
+    // Its own change does all but keep out those who only need the key.
+    if is_own && !(how is .Update) { return .Done }
+    let x = RowGrip { hash: s.hash_of(tree.id, key), how }
+    if s.keeps.has(x, t.id) { return .Done }
+    // Whoever holds much leaves something for others.
+    if !s.has_room_to_keep(s.need_for((t.held.len() + 1) * KEEP_COST)) { return .OverBudget }
+    let _ = s.keeps.add(x, t.id)
+    t.held.push(x)
+    .Done
+}
+
+/// How many rows it holds. Keep that for `let_go_rows`.
+pub fn Txn.count_held(t: Txn) -> u64 { t.held.len() }
+
+/// Gives up the rows that it held after the first `count`. Whoever waits for one isn't told, so only do this once a change
+/// of its own keeps them out.
+pub fn Store.let_go_rows(s: Store, mut t: Txn, count: u64) {
+    if t.held.len() <= count { return }
+    s.keeps.let_go(t.held[count..], t.id)
+    t.held.truncate(count)
+}
+
+// ---- keeping keys ----
 
 /// How far `keep_key` has come with one key. Use a new one for each.
 pub struct Keeping {
@@ -136,7 +287,7 @@ pub struct Keeping {
 pub fn Keeping.new() -> Keeping { Keeping { behind: .None, is_deleted: false, is_new: false } }
 
 @derive(Copy)
-priv enum Standing { Lost, Broken, There, Missing, Blocked { txn: u64 }, Unflushed, Behind { behind: Behind, deleted: bool } }
+priv enum Standing { Lost, Broken, There, Missing, Blocked { txn: u64, wish: Option<RowWish> }, Unflushed, Behind { behind: Behind, deleted: bool } }
 
 /// Makes sure that nobody else deletes or moves the row with this key before `t` ends. False if there's none, or none yet:
 /// another transaction may be adding it. `at` is any snapshot that's held, taken before this. If it stops, do it again
@@ -158,7 +309,10 @@ priv fn Store.keep_on(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8]
         match s.keep_newest(mut w, mut t, tree, key, hash, mut k)? {
             .There => return true
             .Missing => return false
-            .Blocked { txn } => fail .Wait { txn }
+            .Blocked { txn, wish } => {
+                t.wish = wish
+                fail .Wait { txn }
+            }
             .Behind { behind, deleted } => {
                 k.behind = .Some(behind)
                 k.is_deleted = deleted
@@ -223,15 +377,17 @@ priv fn Store.keep_newest_in(s: Store, b: Body, page: u64, tree: Tree, key: [u8]
             let stands: Stands = if c.txn == t.id { .Since { at: 0 } } else { s.stands(c.txn) }
             if c.deleted {
                 // It may have been added by the same transaction. Then it was never there for others.
-                return match stands { .Open => if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn }, deleted: true } } else { .Blocked { txn: c.txn } }, .Unflushed => .Unflushed, .Since { .. } => .Missing }
+                return match stands { .Open => if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn }, deleted: true } } else { .Blocked { txn: c.txn, wish: .None } }, .Unflushed => .Unflushed, .Since { .. } => .Missing }
             }
             if stands is .Since { .. } { .There } else if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn }, deleted: false } } else {
                 return if stands is .Open { .Missing } else { .Unflushed }
             }
         }
     }
-    if !t.whole.contains(tree.id) && s.keeps.add(hash, t.id) {
-        t.keeps.push(Keep { tree: tree.id, hash, after: t.last })
+    if s.kept_from(tree.id, key, .KeyShare, t.id) is .Some(why) { return if why is .Blocked { txn, wish } { .Blocked { txn, wish } } else { .Unflushed } }
+    let held = RowGrip { hash, how: .KeyShare }
+    if !t.whole.contains(tree.id) && s.keeps.add(held, t.id) {
+        t.keeps.push(Keep { tree: tree.id, held, after: t.last })
         k.is_new = true
     }
     look
@@ -246,20 +402,20 @@ priv fn Store.look_before(s: Store, tree: u32, key: [u8], behind: Behind, bytes:
     let .Ok(change) = try row.change_of(body) else { return .Broken }
     let .Some(c) = change else { return .There }
     if c.txn != behind.txn { return if c.deleted { .Missing } else { .There } }
-    if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn }, deleted: c.deleted } } else if c.deleted { .Blocked { txn: c.txn } } else { .Missing }
+    if c.past is .Some(at) { .Behind { behind: Behind { at, txn: c.txn }, deleted: c.deleted } } else if c.deleted { .Blocked { txn: c.txn, wish: .None } } else { .Missing }
 }
 
 priv fn Store.unkeep(s: Store, mut t: Txn, tree: u32, hash: u64, mut k: Keeping) {
     if !k.is_new { return }
     k.is_new = false
-    t.keeps = t.keeps.filter { x => x.hash != hash || x.tree != tree }
-    s.keeps.let_go([Keep { tree, hash, after: .None }], t.id)
+    t.keeps = t.keeps.filter { x => x.held.hash != hash || x.tree != tree }
+    s.keeps.let_go([RowGrip { hash, how: .KeyShare }], t.id)
 }
 
 /// Makes sure that the transaction can keep one key more. If it has too many, it keeps all of a tree instead of each: then
 /// others wait until it ends whatever they delete there.
 priv fn Store.make_room_to_keep(s: Store, mut t: Txn, tree: u32) fails { Stop } {
-    if t.keeps.len() < s.keeps.most && s.has_room_to_keep() { return }
+    if t.keeps.len() < s.keeps.most && s.has_room_to_keep(.Ordinary) { return }
     let counts: Map<u32, u64> = Map.new<u32, u64>()
     for x in t.keeps { counts.insert(x.tree, (counts.lookup(x.tree) ?? 0) + 1) }
     let (most, which) = (counts.lookup(tree) ?? 0, tree)
@@ -271,18 +427,21 @@ priv fn Store.make_room_to_keep(s: Store, mut t: Txn, tree: u32) fails { Stop } 
     }
     // Without one to give up there's no memory to win.
     if most < 2 { fail .OverBudget }
-    let hash = s.hash_of_tree(which)
-    let _ = s.keeps.add(hash, t.id)
+    let held = RowGrip { hash: s.hash_of_tree(which), how: .KeyShare }
+    let _ = s.keeps.add(held, t.id)
     t.whole.push(which)
-    let single = t.keeps.filter { x => x.tree == which }
+    let single: Vec<RowGrip> = []
     // It stands for the first of them, so it stays as long as that one would have.
     let kept: Vec<Keep> = []
     let is_in = false
     for x in t.keeps {
-        if x.tree != which { kept.push(x) } else if !is_in {
-            kept.push(Keep { hash, ..x })
-            is_in = true
+        if x.tree != which {
+            kept.push(x)
+            continue
         }
+        single.push(x.held)
+        if !is_in { kept.push(Keep { held, ..x }) }
+        is_in = true
     }
     t.keeps = kept
     s.keeps.let_go(single, t.id)
@@ -293,8 +452,11 @@ fn Store.unkeep_after(s: Store, mut t: Txn, at: row.Past) {
     let n = t.keeps.len()
     while n > 0 && t.keeps[n - 1].after == .Some(at) { n -= 1 }
     if n == t.keeps.len() { return }
-    let gone = t.keeps.slice(n, t.keeps.len())
+    let gone: Vec<RowGrip> = []
+    for x in t.keeps[n..] {
+        gone.push(x.held)
+        if x.held.hash == s.hash_of_tree(x.tree) { t.whole = t.whole.filter { y => y != x.tree } }
+    }
     t.keeps.truncate(n)
-    for x in gone { if x.hash == s.hash_of_tree(x.tree) { t.whole = t.whole.filter { y => y != x.tree } } }
     s.keeps.let_go(gone, t.id)
 }

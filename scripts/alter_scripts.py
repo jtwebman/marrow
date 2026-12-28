@@ -104,6 +104,7 @@ CHOSEN = [
     T + ["begin", "alter table t add d int default 1", "update t set d = 2 where a = 1", "savepoint x", "alter table t add e serial"] + SEE + ["rollback to x"] + SEE + ["alter table t add e int default random() * 0", "insert into t (a) values (4)", "delete from t where a = 2"] + SEE + ["commit"] + SEE + ["insert into t (a) values (5)"] + SEE,
     T + ["begin", "alter table t add d float default random() * 0", "@2 select * from t order by a", "@3 insert into t values (4)", "rollback"] + SEE + ["@2 begin isolation level repeatable read", "@2 select * from t order by a", "alter table t add e float default random() * 0", "@2 select * from t order by a", "@2 commit"] + SEE,
     T + ["begin isolation level repeatable read"] + SEE + ["alter table t add d int default 5"] + SEE + ["alter table t add e float default random() * 0"] + SEE + ["update t set b = 1"] + SEE + ["commit"] + SEE,
+    T + ["alter table t add d int primary key", "alter table t add constraint k primary key (b)"] + SEE,
 ]
 
 # How far we are: 1 for what touches no row, 2 for what looks at all rows, 3 for what changes them.
