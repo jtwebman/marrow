@@ -820,6 +820,12 @@ def statement(n):
         return group("move" if n["ismove"] == "true" else "fetch", word(n["portalname"]), way, ":all" if n["howMany"] == str(2**63 - 1) else n["howMany"])
     if kind == "CLOSEPORTALSTMT":
         return "(close-all)" if n["portalname"] is None else group("close", word(n["portalname"]))
+    if kind == "LISTENSTMT":
+        return group("listen", word(n["conditionname"]))
+    if kind == "UNLISTENSTMT":
+        return "(unlisten-all)" if n["conditionname"] is None else group("unlisten", word(n["conditionname"]))
+    if kind == "NOTIFYSTMT":
+        return group("notify", word(n["conditionname"]), *([] if n["payload"] is None else [quote(n["payload"])]))
     if kind == "DEALLOCATESTMT":
         return "(deallocate-all)" if n["isall"] == "true" else group("deallocate", word(n["name"]))
     if kind == "DISCARDSTMT":

@@ -683,8 +683,9 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random statements give the same as stock, also while others change the same rows.
 
 ### S6-6b `LISTEN` and `NOTIFY`
-- status: todo
+- status: doing
 - deps: S4-2
+- note: they work in the server, the library (`Connection.heard`) and `marrow shell`: `docs/notify.md`. What waits is shared by all listeners (`pkg/store/notices.blood`), and the one furthest behind is cut off with `53200` when there's no room, so nobody holds up a `NOTIFY`. Sessions that talk to each other hear the same as with stock: `scripts/serve-diff.sh SEED COUNT notices`. `pg_typeof` works its argument out now, which it didn't. Still to do: the full set, on Linux and the Mac too.
 - do: `LISTEN`, `UNLISTEN`, `NOTIFY` and `pg_notify`, sent once the transaction is flushed, in that order, and never for one that was undone. Apps use it to wake up workers and to tell browsers. What waits for a slow client counts in the memory budget, and an idle listener costs what any idle connection does.
 - done when: psycopg's and node-postgres's own examples work, and with random transactions and crashes every listener hears of exactly the commits it should.
 
@@ -729,6 +730,13 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-8e
 - note: `Waits` sees who holds a table and who's in the line for it as it is at the moment (`Lacks.Table`, `pkg/store/waits.blood`), as for advisory locks. Someone who waits only for their turn, and because of that in a circle, goes out of turn (`Store.lock`). It also finds a deadlock at once with any of several holders.
 - done when: schedules of three sessions that change a table and its rows give no deadlock that stock doesn't.
+
+### S3-4g Rows of a `UNION ALL` that are held twice
+- status: todo
+- deps: S4-2b
+- note: measured with 2 loops and 14 MB: one query may use about 13.62 MB of that, and row 18 of a `UNION ALL` of growing rows took 870 KB, counted once in its part and once in the whole query. So the biggest row that fits is half as big as without the `UNION ALL`. It's no leak: both are given back with the row. `docs/server.md` says so.
+- do: hand a part's batch on to the whole query as it is, instead of copying each row, where the part's columns have the types of the whole and nothing else is worked out.
+- done when: a test shows that a `UNION ALL` sends rows as long as its part alone can, and `KIND=ask` and `KIND=rows` agree with stock.
 
 ### S2-10e A fair line for advisory locks
 - status: todo
