@@ -144,6 +144,13 @@ A sequence's next number must move on at once for everybody, and rolling back mu
 
 - **R46. An overwritten row keeps the mark of the transaction that last changed it, and no old version is kept.** Whoever could see the row sees the new body, and whoever couldn't still can't, so a sequence made in a transaction that rolls back goes with it. The change is logged like any other to a page, but it names no transaction, so nothing undoes it. It's safe once the log is flushed past the LSN that `overwrite` returns. Rolling back a delete would bring back an older body, so nobody may delete the row and overwrite it at the same time: whoever overwrites holds the object together with others, and whoever drops it holds it alone (R31).
 
+`pkg/catalog/counters.blood` hands out the numbers with it. A sequence has a row that says what it's like, which changes like the rest of the catalog, and one that says how far it may have come, which only `overwrite` moves.
+
+- **R47. A number goes out only once a row that's past it is on disk.** So a crash can leave numbers out but never brings one back, also if the transaction that took it never committed. The same goes for `setval`: it answers once its row is flushed.
+- **Numbers are taken in batches,** 32 at first and up to 1,024 when somebody had to wait for one, and the next batch is begun as soon as one is in use. Commits flush it in passing, so a statement hardly ever waits for a flush of its own, and never for another transaction.
+- **A clean stop gives the rest of the batches back** just before the last checkpoint. Only a crash leaves a gap.
+- **What a transaction changes about a sequence comes with a row of its own for the count.** `ALTER SEQUENCE` with options, `RESTART` and `TRUNCATE .. RESTART IDENTITY` give the sequence another count number and start that row where the old one stood. So all of it goes away if the transaction rolls back, and nobody else sees the new count before it commits. They hold the sequence alone; those who take numbers hold it together.
+
 ### Cleaning up after a commit
 
 Some old versions leave work behind when nobody can see them any more: a deleted row's marker, and big values the new row no longer uses. The history record says which, and only transactions that have such records are cleaned.
@@ -369,6 +376,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 | Read committed and repeatable read | Snapshots, history, R3, R13, R14, R41, R42 |
 | Refuse levels we don't have | Not storage's job: S2-7 and S3-4 |
 | Confirmed means on disk | R1, R2, R10 |
+| A number from a sequence never comes twice | R46, R47 |
 | A failed flush stops writes | "What a failed flush does" |
 | A crash can't leave a half-written tree | R5 to R8 |
 | A full disk loses nothing | R16, R32 to R36, R38 to R40 |

@@ -96,6 +96,15 @@ A new function whose answer can be long needs a line in `calls.room`. A new kind
 
 `scripts/memory.sh` lets clients ask a real server for far too much, in a container with little more memory than the server was given.
 
+## Numbers, identity and generated columns
+
+- **`nextval`, `currval`, `setval`, `lastval` and `pg_get_serial_sequence` ask the session.** An expression is worked out by a small program that knows nothing but its values. One that reaches such a call stops there and hands over the question, the step ends with `Asks`, `pkg/run/clerk.blood` answers, and the program goes on behind the call. Nothing is asked twice, so every step that can hold such a program keeps its place in the row: filters, joins, groups, `HAVING`, `VALUES`, outputs and defaults.
+- **Such a call is never worked out while planning,** nor moved to where it would be asked more or less often. In a query with `ORDER BY`, outputs that ask are worked out after the sort, in its order, as in Postgres.
+- **An `INSERT` whose values ask takes one row at a time,** so `currval` in a row's default or in `RETURNING` is that row's number.
+- **Rows that fail take their numbers with them,** as in Postgres: they're gaps.
+- **A row is made in this order:** the given values, defaults and identity, generated columns, then the rules and the indexes. An `UPDATE` works out only the generated columns whose sources it changes.
+- **What depends on what** is kept with the table: `serial` and identity sequences go with their column, and one that a default names can only be dropped with `CASCADE`.
+
 ## Plans that are kept
 
 A statement that comes again with the same text isn't parsed or planned again.
@@ -125,6 +134,12 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
 
+| `CACHE` with more than 1 | Each session sets that many numbers aside, and leaves out those it doesn't use | It's kept and shown, but every session gets the next number. Memory holds more than that for all of them anyway |
+| A crash | May leave out up to 32 numbers of a sequence | May leave out up to 2,048 |
+| `OVERRIDING USER VALUE` with several rows of `VALUES` | Works out the values that it then throws away | Doesn't, so a mistake in them isn't told |
+| A default names something that isn't a sequence, as in `nextval('some_table')` | Told with the first row | Told when the table is made |
+| A generated value would be worked out from a null that the row isn't allowed to have | The message shows the row with it or without it | It may be the other |
+
 Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is still in use at that moment, so it too depends on the order.
 
 **Arrays**
@@ -137,6 +152,8 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 
 These get `0A000`:
 - `ROLLUP`, `CUBE` and `GROUPING SETS`, `DISTINCT` and `ORDER BY` inside an aggregate, subqueries, functions in `FROM` and serializable transactions.
+- `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
+- Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
@@ -146,5 +163,6 @@ These get `0A000`:
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
+- **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
 - **With crashes:** after a crash or a disk fault anywhere, exactly the confirmed commits are there.
 - **After every script** each index matches its table, each row keeps the table's rules, and every page belongs to something.

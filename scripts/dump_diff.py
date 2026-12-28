@@ -260,7 +260,8 @@ def main():
                 tables, lines = tables + 1, lines + len(a) - 1
                 if a != b:
                     faults.append("rows of %s: %r" % (name, [x for x in zip(a, b) if x[0] != x[1]][:3]))
-            for s, t in [(x[0], x[1]) for x in first.execute(LOOKS[3]).fetchall()]:
+            # Changing a sequence with CACHE makes stock leave out what its session had set aside.
+            for s, t in [(x[0], x[1]) for x in first.execute(LOOKS[3]).fetchall() if x[7] == 1]:
                 a, b = (state(cur, quoted(s) + "." + quoted(t)) for cur in (first, second))
                 counts += 1
                 if a != b:
