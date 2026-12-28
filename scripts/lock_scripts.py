@@ -3,6 +3,8 @@
 JOBS = ["create table jobs (id int primary key, done bool not null default false, who text)", "insert into jobs (id) select i from generate_series(1, 6) i"]
 PAIR = ["create table a (id int primary key, b int, n int)", "create table b (id int primary key, t text)", "insert into b values (1, 'one'), (2, 'two'), (3, 'three')", "insert into a values (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, null, 40)"]
 KEYS = ["create table k (id int primary key, e int unique, n int, p int)", "create unique index on k (p) where p > 0", "create unique index on k ((n + 100))", "insert into k values (1, 10, 1, 1), (2, 20, 2, 2), (3, null, 3, 3)"]
+TWO = ["create table g (a int primary key, b int)", "create table h (a int primary key, b int)", "insert into g values (1, 1), (2, 2)", "insert into h values (1, 1), (2, 2)"]
+MODES = ["access share", "row share", "row exclusive", "share update exclusive", "share", "share row exclusive", "exclusive", "access exclusive"]
 REFERS = KEYS + ["create table r (id int primary key, e int references k (e))"]
 LOOSE = ["create table l (x int, y text)", "insert into l values (1, 'a'), (2, 'b'), (2, 'b')"]
 
@@ -87,6 +89,28 @@ CHOSEN = [
     REFERS + ["begin", "select id from k where id = 1 for update", "@2 insert into r values (1, 10)", "commit", "begin", "select id from k where id = 1 for no key update", "@2 insert into r values (2, 10)", "@2 insert into r values (3, 20)", "commit", "begin", "@2 begin", "@2 insert into r values (4, 20)", "select id from k order by id for update skip locked", "select id from k where id = 2 for no key update nowait", "select id from k where id = 2 for key share nowait", "select id from k where id = 2 for update nowait", "rollback", "@2 rollback"],
     REFERS + ["begin", "insert into r values (1, 10)", "@2 select id, n from k where id = 1 for update", "update k set n = n + 1 where id = 1", "commit", "select * from r"],
     REFERS + ["begin", "select id from k where id = 1 for update", "@2 insert into r values (1, 10)", "update k set e = 15 where id = 1", "commit", "begin", "savepoint s", "select id from k for update", "@2 insert into r values (2, 20)", "rollback to s", "commit", "select * from r order by id"],
+    # LOCK TABLE: every mode against every other one, and against what statements take
+    TWO + ["begin", "@2 begin"] + [x for a in MODES for x in ["lock table g in %s mode" % a] + [y for b in MODES for y in ("@2 lock g in %s mode nowait" % b, "@2 rollback", "@2 begin")] + ["rollback", "begin"]] + ["rollback", "@2 rollback"],
+] + [
+    TWO + ["begin", "lock g in %s mode" % a, "@2 select a from g where a = 1 for update", "commit", "begin", "lock g in %s mode" % a, "@2 update g set b = 5 where a = 1", "commit", "begin", "lock g in %s mode" % a, "@2 insert into g values (3, 3)", "@3 delete from g where a = 2", "commit", "select * from g order by a"] for a in MODES
+] + [
+    TWO + ["begin", "update g set b = 4 where a = 1", "@2 begin", "@2 lock g in %s mode" % a, "commit", "@2 update g set b = b + 1", "@2 commit", "select * from g order by a"] for a in MODES
+] + [
+    TWO + ["lock g", "lock table g in share mode", "begin", "lock", "rollback", "begin", "lock nothing", "rollback", "begin", "lock g_pkey", "rollback", "create sequence q", "begin", "lock table q in share mode", "rollback", "begin", "lock g, nothing nowait", "rollback", "begin", "lock table only g, public.h in exclusive mode", "lock g in row share mode", "@2 lock h", "@2 select * from h order by a", "commit", "begin read only", "lock g", "commit"],
+    # its order is that of the names, and the last one to close a circle hears of it
+    TWO + ["begin", "@2 begin", "lock g in share row exclusive mode", "@2 lock h, g in share row exclusive mode", "lock h in share row exclusive mode", "rollback", "@2 rollback"],
+    TWO + ["begin", "@2 begin", "lock g in share mode", "@2 lock g in share mode", "update g set b = 3 where a = 1", "@2 update g set b = 4 where a = 2", "rollback", "@2 rollback", "select * from g order by a"],
+    TWO + ["begin", "@2 begin", "update g set b = 3 where a = 1", "@2 update g set b = 4 where a = 2", "lock g in share row exclusive mode", "@2 commit", "select * from g order by a", "commit"],
+    # whoever keeps to one snapshot locks first
+    TWO + ["begin", "update g set b = 9 where a = 1", "@2 begin isolation level repeatable read", "@2 lock g in exclusive mode", "commit", "@2 select * from g order by a", "@2 update g set b = b + 1 where a = 1", "@2 commit", "select * from g order by a"],
+    TWO + ["begin isolation level repeatable read", "lock g in share mode", "set transaction isolation level read committed", "@2 update g set b = 7 where a = 1", "select b from g where a = 1", "commit", "select b from g where a = 1"],
+    TWO + ["begin isolation level repeatable read", "select * from g order by a", "@2 update g set b = 8 where a = 1", "lock g in exclusive mode", "select * from g order by a", "update g set b = 9 where a = 2", "update g set b = 9 where a = 1", "rollback"],
+    # a table that someone drops, renames or changes meanwhile
+    TWO + ["begin", "drop table g", "@2 begin", "@2 lock g", "commit", "@2 rollback"],
+    TWO + ["begin", "alter table g rename to i", "alter table h rename to g", "@2 begin", "@2 lock g in share mode", "commit", "@3 update i set b = 0 where a = 1", "@3 update g set b = 0 where a = 1", "@2 commit"],
+    TWO + ["begin", "alter table g add column c int", "@2 begin", "@2 lock table g in share row exclusive mode", "commit", "@2 insert into g values (5, 5, 5)", "@2 commit", "select * from g order by a"],
+    # new rows that refer to a table only share it
+    TWO + ["create table f (x int references g)", "begin", "lock g in share row exclusive mode", "@2 insert into f values (1)", "commit", "begin", "lock g in exclusive mode", "@2 insert into f values (2)", "commit", "begin", "lock f in share mode", "@2 delete from g where a = 2", "@3 delete from g where a = 7", "commit", "select * from f order by x"],
     LOOSE + ["begin", "select * from l where x = 2 limit 1 for update", "@2 select * from l order by x for update skip locked", "@2 update l set y = 'c' where x = 1", "commit", "select * from l order by x"],
 ]
 
@@ -159,6 +183,8 @@ def script(r):
             s = query(r)
         elif k < 0.66:
             s = change(r)
+        elif k < 0.69:
+            s = "lock %s in %s mode%s" % (r.choice(["t", "u", "v", "t, v", "v, t"]), r.choice(MODES), r.choice(["", "", " nowait"]))
         elif k < 0.8:
             s = r.choice(["begin", "begin", "begin", "begin isolation level repeatable read"])
         elif k < 0.85:

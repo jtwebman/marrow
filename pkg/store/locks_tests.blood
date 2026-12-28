@@ -1,0 +1,90 @@
+namespace store
+
+priv const EVERY_HOLD: [Hold; 8] = [.AccessShare, .RowShare, .Together, .ShareUpdateExclusive, .Share, .ShareRowExclusive, .Exclusive, .Alone]
+
+/// The table of conflicts in Postgres's documentation, line by line.
+priv fn keeps_out(a: Hold, b: Hold) -> bool {
+    match a {
+        .AccessShare => b is .Alone
+        .RowShare => b is .Exclusive | .Alone
+        .Together => b is .Share | .ShareRowExclusive | .Exclusive | .Alone
+        .ShareUpdateExclusive => b is .ShareUpdateExclusive | .Share | .ShareRowExclusive | .Exclusive | .Alone
+        .Share => b is .Together | .ShareUpdateExclusive | .ShareRowExclusive | .Exclusive | .Alone
+        .ShareRowExclusive => !(b is .AccessShare | .RowShare)
+        .Exclusive => !(b is .AccessShare)
+        .Alone => true
+    }
+}
+
+@derive(Copy)
+priv struct TableHold { txn: u64, how: Hold }
+
+test "a table is held in every mode just as Postgres's table of conflicts has it, and later ones line up" (seed: u64) {
+    let (l, r) = (Locks.new(), std.rand.seeded(seed ^ 77))
+    defer l.free()
+    let id: u32 = 9
+    let held: Vec<TableHold> = []
+    // Who waits first for a strong mode, and for which.
+    let first: Option<TableHold> = .None
+    let (end, waits, raised, lined): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for _ in 0u64..3000 {
+        let txn = 1 + r.below(5)
+        if r.below(4) == 0 {
+            if first is .Some(x) && x.txn == txn {
+                l.stop_wanting(id, txn)
+                first = .None
+            }
+            if held.any({ h => h.txn == txn }) {
+                end += 1
+                l.let_go([id], txn, end)
+            }
+            held = held.filter { h => h.txn != txn }
+            continue
+        }
+        let how = EVERY_HOLD[r.below(8)]
+        let mine = held.filter { h => h.txn == txn }
+        let in_the_way = held.filter { h => h.txn != txn && keeps_out(how, h.how) }
+        let has_it = !(EVERY_HOLD[..].any { x => keeps_out(how, x) && !(mine.any { m => keeps_out(m.how, x) }) })
+        let is_behind = mine.is_empty() && first is .Some(x) && x.txn != txn && keeps_out(how, x.how)
+        match l.take(id, txn, how, std.u64.MAX) {
+            .HadIt => assert has_it
+            .Held { by } => {
+                assert !has_it
+                waits += 1
+                if in_the_way.is_empty() {
+                    lined += 1
+                    assert is_behind && first is .Some(x) && x.txn == by
+                } else {
+                    assert in_the_way.any { h => h.txn == by }
+                    if how.has_line() && first is .None { first = .Some(TableHold { txn, how }) }
+                }
+            }
+            got => {
+                assert !has_it && in_the_way.is_empty() && !is_behind && got == (if mine.is_empty() { Took.Took } else { .Raised })
+                if !mine.is_empty() { raised += 1 }
+                held.push(TableHold { txn, how })
+                if first is .Some(x) && x.txn == txn { first = .None }
+            }
+        }
+    }
+    assert waits > 300 && raised > 30 && lined > 30
+    for txn in 1u64..=5 {
+        l.stop_wanting(id, txn)
+        l.let_go([id], txn, 0)
+    }
+    l.tidy(std.u64.MAX)
+    assert l.len() == 0 && l.places() == 0
+}
+
+test "a mode isn't given before the commit that it had to wait for is safe" {
+    for (was, wants, waits) in [
+        (Hold.Together, Hold.Together, false), (.Together, .RowShare, false), (.Together, .Share, true), (.Together, .Alone, true), (.Share, .Together, true), (.ShareRowExclusive, .AccessShare, true), (.Exclusive, .RowShare, true), (.Alone, .AccessShare, true)
+    ] {
+        let l = Locks.new()
+        assert l.take(1, 7, was, 100) is .Took
+        l.let_go([1], 7, 150)
+        std.test.assert_eq("$wants after $was", l.take(1, 8, wants, 100) is .Unflushed, waits)
+        assert l.take(1, 8, wants, 150) is .Took | .HadIt
+        l.free()
+    }
+}

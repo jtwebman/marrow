@@ -2,18 +2,48 @@
 /// they read (R31).
 namespace store
 
+/// The eight modes of LOCK TABLE, from the weakest. Statements themselves take only three of them.
 @derive(Copy, Eq, Show)
 pub enum Hold {
-    /// Changing rows. Any number of transactions may.
+    /// Only against `.Alone`. Queries don't take it, because their snapshot is enough.
+    AccessShare
+    /// Holding rows without changing them.
+    RowShare
+    /// ROW EXCLUSIVE: changing rows. Any number of transactions may.
     Together
-    /// Changing or dropping the object itself.
+    ShareUpdateExclusive
+    /// Against every change. Several can have it.
+    Share
+    ShareRowExclusive
+    /// Against all but `.AccessShare`.
+    Exclusive
+    /// ACCESS EXCLUSIVE: changing or dropping the object itself.
     Alone
 }
+
+priv fn Hold.bit(h: Hold) -> u8 { match h { .AccessShare => 1, .RowShare => 2, .Together => 4, .ShareUpdateExclusive => 8, .Share => 16, .ShareRowExclusive => 32, .Exclusive => 64, .Alone => 128 } }
+
+/// The bits of those that others can't have beside it.
+priv fn Hold.bars(h: Hold) -> u8 { match h { .AccessShare => 128, .RowShare => 192, .Together => 240, .ShareUpdateExclusive => 248, .Share => 236, .ShareRowExclusive => 252, .Exclusive => 254, .Alone => 255 } }
+
+/// The same for all that a transaction has.
+priv fn bars_of(has: u8) -> u8 {
+    let out: u8 = 0
+    for h in [Hold.AccessShare, .RowShare, .Together, .ShareUpdateExclusive, .Share, .ShareRowExclusive, .Exclusive, .Alone] { if has & h.bit() != 0 { out = out | h.bars() } }
+    out
+}
+
+/// Whether new holders line up behind someone who waits for this. The weaker ones wait only for a strong one, and there's
+/// never more than a few of those.
+fn Hold.has_line(h: Hold) -> bool { h.bit() >= 8 }
+
+/// Those that a changer of rows can't have beside it.
+priv const STRONG: u8 = 240
 
 @derive(Copy, Eq, Show)
 pub enum Took {
     Took
-    /// It had it together with others, and now alone.
+    /// It had it in a weaker way.
     Raised
     HadIt
     Held { by: u64 }
@@ -31,14 +61,20 @@ pub struct Locks {
 /// `let_go` counts the holders that left since it was last tidied, `held` those there are.
 priv struct LockList { by_id: Map<u32, Lock>, let_go: u64, held: u64 }
 
+/// A bit for each mode.
+@derive(Copy)
+priv struct LockHolder { txn: u64, has: u8 }
+
+@derive(Copy)
+priv struct Wanted { txn: u64, how: Hold }
+
 priv struct Lock {
-    holders: Vec<u64>
-    alone: bool = false
-    /// Waits to have it alone. New holders line up behind it, or it might wait forever.
-    wants: Option<u64> = .None
-    /// Where the last commit of a holder ends in the log, and of one that held it alone.
+    holders: Vec<LockHolder>
+    /// Waits for a strong mode. New holders that would be in its way line up behind it, or it might wait forever.
+    wants: Option<Wanted> = .None
+    /// Where the last commit of a holder ends in the log, and of one that had a strong mode.
     end: u64 = 0
-    end_alone: u64 = 0
+    end_strong: u64 = 0
 }
 
 pub fn Locks.new() -> Locks { Locks { all: std.sync.Mutex.new<LockList>(LockList { by_id: Map.new<u32, Lock>(), let_go: 0, held: 0 }), places: std.sync.Atomic.new<u64>(0) } }
@@ -69,32 +105,35 @@ priv fn LockList.take(mut a: LockList, id: u32, txn: u64, how: Hold, flushed: u6
     got
 }
 
+priv fn Lock.has(l: Lock, txn: u64) -> u8 {
+    for h in l.holders { if h.txn == txn { return h.has } }
+    0
+}
+
 priv fn Lock.take(mut l: Lock, txn: u64, how: Hold, flushed: u64) -> Took {
-    let has = l.holders.contains(txn)
-    if has && (l.alone || how is .Together) { return .HadIt }
-    if l.alone || how is .Alone {
-        for other in l.holders {
-            if other == txn { continue }
-            if how is .Alone && l.wants.is_none() { l.wants = .Some(txn) }
-            return .Held { by: other }
-        }
+    let has = l.has(txn)
+    if how.bars() & ~bars_of(has) == 0 { return .HadIt }
+    for h in l.holders {
+        if h.txn == txn || h.has & how.bars() == 0 { continue }
+        if how.has_line() && l.wants.is_none() { l.wants = .Some(Wanted { txn, how }) }
+        return .Held { by: h.txn }
     }
-    if l.wants is .Some(other) && other != txn && !has { return .Held { by: other } }
-    if (if how is .Alone { l.end } else { l.end_alone }) > flushed { return .Unflushed }
-    if how is .Alone {
-        l.alone = true
-        l.wants = .None
+    if has == 0 && l.wants is .Some(x) && x.txn != txn && x.how.bit() & how.bars() != 0 { return .Held { by: x.txn } }
+    if (if how.has_line() { l.end } else { l.end_strong }) > flushed { return .Unflushed }
+    if l.wants is .Some(x) && x.txn == txn { l.wants = .None }
+    if has == 0 {
+        l.holders.push(LockHolder { txn, has: how.bit() })
+        return .Took
     }
-    if has { return .Raised }
-    l.holders.push(txn)
-    .Took
+    for i in 0..l.holders.len() { if l.holders[i].txn == txn { l.holders[i].has = has | how.bit() } }
+    .Raised
 }
 
 pub fn Locks.stop_wanting(l: Locks, id: u32, txn: u64) {
     l.all.with { mut a =>
         let .Some(taken) = a.by_id.remove(id) else { return }
         let lock = taken
-        if lock.wants == .Some(txn) { lock.wants = .None }
+        if lock.wants is .Some(x) && x.txn == txn { lock.wants = .None }
         if !lock.is_idle(0) { a.by_id.insert(id, lock) }
         l.count(a)
     }
@@ -112,12 +151,11 @@ pub fn Locks.let_go(l: Locks, ids: [u32], txn: u64, end: u64) {
 priv fn LockList.let_go_of(mut a: LockList, id: u32, txn: u64, end: u64) {
     let .Some(taken) = a.by_id.remove(id) else { return }
     let lock = taken
-    let before = lock.holders.len()
-    lock.holders = lock.holders.filter { x => x != txn }
+    let (before, has) = (lock.holders.len(), lock.has(txn))
+    lock.holders = lock.holders.filter { x => x.txn != txn }
     a.held -= before - lock.holders.len()
     lock.end = std.num.max(lock.end, end)
-    if lock.alone { lock.end_alone = std.num.max(lock.end_alone, end) }
-    lock.alone = false
+    if has & STRONG != 0 { lock.end_strong = std.num.max(lock.end_strong, end) }
     a.by_id.insert(id, lock)
     a.let_go += 1
 }

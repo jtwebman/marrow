@@ -94,6 +94,14 @@ UPDATE jobs SET state = 'taken' WHERE id =
 - **It holds its tables together with others,** as a change does, so nobody drops or alters them meanwhile. In a read-only transaction it's refused (`25006`).
 - **Memory:** each row takes 160 bytes until the transaction ends. With `FOR KEY SHARE` it's as much again for every other unique key of the table, and with `FOR UPDATE` for every one that a foreign key refers to. If there's no room it's `53200` (R55 in `storage.md`).
 
+## `LOCK TABLE`
+
+`LOCK TABLE t IN .. MODE` with all eight modes, `NOWAIT` and several tables, until the transaction ends. EF Core's migrations use it, and apps do to keep others from adding rows while they check something. The modes keep each other out as in Postgres, with one difference: **a query takes no lock,** because its snapshot is enough. So `ACCESS EXCLUSIVE` keeps out everyone who changes or locks something in the table, but not those who only read it, and doesn't wait for them either. If readers must wait too, have them take `LOCK TABLE t IN ACCESS SHARE MODE` first.
+
+- **A transaction that keeps to one snapshot should lock first,** as in Postgres: `LOCK TABLE` doesn't take the snapshot, so the next query sees all that was committed before the lock. If it reads first and the table's definition changes before it's locked, changing its rows gives `40001`.
+- **`CREATE INDEX`, `ALTER TABLE` and `TRUNCATE`** take `ACCESS EXCLUSIVE`, also where Postgres takes less.
+- System tables can't be locked (`42501`).
+
 ## Advisory locks and `pg_sleep`
 
 `pg_advisory_lock` and its kin (`pkg/store/advisory.blood`, `pkg/run/advice.blood`) are locks that apps give a number of their own, for jobs that only one should do at a time. They work as in Postgres: alone or shared, one number or two, until the session lets go or its transaction ends. They're only in memory, and count against its limit.
@@ -281,7 +289,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | A transaction that made or dropped an index changes the table, while others queue for it | Takes another lock behind them, and may get `40P01` | Has all it needs, and goes on |
 | Someone waits for a table that several others hold, and one of those waits for them | `40P01` at once | `40P01` as soon as the holders that aren't part of the circle are done, because it waits for one at a time |
 | `DROP INDEX` waits for a table, and someone who uses the table already needs a row of a third one who queues behind it | Lets the third one go first | `40P01` for one of them |
-| Going back to a savepoint, or a mistake after one, when a table was changed, emptied, dropped or got an index since | Lets go of the table | Holds the table until the transaction ends |
+| Going back to a savepoint, or a mistake after one, when a table was locked, changed, emptied, dropped or got an index since | Lets go of the table | Holds the table until the transaction ends |
 | `GROUP BY` or `DISTINCT` where equal values look different, such as `1.0` and `1.00` | Shows any of them | So do we, but it may be another |
 | A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
