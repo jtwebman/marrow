@@ -126,6 +126,9 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - `dbg` prints nothing in `blood test --release`. Use `std.test.fail_msg`.
 - A slice of a `str` inside an interpolated string that's passed to a call can be refused (`view_escapes`). `.clone()` it into a `let` first.
 - A struct with `priv` fields can't be built with a literal outside its package.
+- Two `scripts/linux.sh` runs from one checkout cancel each other too. Copy the sources to a folder of their own for each.
+- `str.clear()` in code that a `std.Tape` test reaches makes Blood refuse the test. Assign `""`.
+- `a ?? b is .X` reads as `a ?? (b is .X)`. Write `(a ?? b) is .X`.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
 ### Useful facts, checked on 0.0.25
