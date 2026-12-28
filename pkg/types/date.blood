@@ -1,0 +1,149 @@
+/// `date` and `time`. Follows PostgreSQL's rules; see NOTICE.
+namespace types
+
+/// Days from 2000-01-01: the first and the one after the last.
+priv const MIN_DATE: i32 = -2_451_545
+priv const END_DATE: i32 = 2_145_031_949
+priv const EARLIEST: i32 = std.i32.MIN
+priv const LATEST: i32 = std.i32.MAX
+
+priv fn is_infinite_date(d: i32) -> bool { d == EARLIEST || d == LATEST }
+
+priv fn check_date(d: i64) -> i32 fails { Error } {
+    if d >= MIN_DATE.to_i64() && d < END_DATE.to_i64() { d.to_i32() } else { fail .Range { of: .Date } }
+}
+
+priv fn parse_date(text: str, env: Env) -> i32 fails { Error } {
+    let when = try { read_moment(split_fields(text)?, env, false)? } catch { e => fail time_error(e, .Date, text) }
+    if when.fixed is .Some(t) { return if t == PLUS_INFINITY { LATEST } else if t == MINUS_INFINITY { EARLIEST } else { UNIX_EPOCH - POSTGRES_EPOCH } }
+    if !has_day_number(when.m.year, when.m.month) { fail .TextRange { of: .Date, text: text.clone() } }
+    let d = day_number(when.m.year, when.m.month, when.m.day).to_i64() - POSTGRES_EPOCH.to_i64()
+    try { check_date(d)? } catch { _ => fail .TextRange { of: .Date, text: text.clone() } }
+}
+
+/// `2020-01-31`, or `0044-03-15 BC`.
+priv fn push_date(mut out: str, d: i32) {
+    if d == LATEST { out.push("infinity"); return }
+    if d == EARLIEST { out.push("-infinity"); return }
+    let (year, month, day) = date_of(d + POSTGRES_EPOCH)
+    push_day(mut out, year, month, day)
+    if year <= 0 { out.push(" BC") }
+}
+
+priv fn push_day(mut out: str, year: i32, month: i32, day: i32) {
+    let shown = (if year > 0 { year } else { 1 - year }).to_u64()
+    push_padded(mut out, shown, std.num.max(decimal_len(shown), 4))
+    out.push("-")
+    push_padded(mut out, month.to_u64(), 2)
+    out.push("-")
+    push_padded(mut out, day.to_u64(), 2)
+}
+
+/// Midnight of the day. Dates reach further than timestamps.
+priv fn date_to_timestamp(d: i32) -> i64 fails { Error } {
+    if d == LATEST { return PLUS_INFINITY }
+    if d == EARLIEST { return MINUS_INFINITY }
+    if d.to_i64() >= END_TIMESTAMP / USECS_PER_DAY { fail .Undefined { code: "22008", message: "date out of range for timestamp" } }
+    d.to_i64() * USECS_PER_DAY
+}
+
+/// Midnight of the day for comparing: a day past the last timestamp is after all of them, but not after infinity.
+pub fn date_as_timestamp(d: i32) -> i64 { date_to_timestamp(d) ?? PLUS_INFINITY - 1 }
+
+/// The day a timestamp is in, and whether it's the start of it.
+pub fn day_of(t: i64) -> (i32, bool) {
+    if t == PLUS_INFINITY { return (LATEST, true) }
+    if t == MINUS_INFINITY { return (EARLIEST, true) }
+    let day = t.div_floor(USECS_PER_DAY)
+    (day.to_i32(), day * USECS_PER_DAY == t)
+}
+
+priv fn timestamp_to_date(t: i64) -> i32 fails { Error } {
+    if t == PLUS_INFINITY { return LATEST }
+    if t == MINUS_INFINITY { return EARLIEST }
+    check_date(t.div_floor(USECS_PER_DAY))?
+}
+
+// ---- time ----
+
+/// Reads a time of day. A date or a time zone may be there too, and count for nothing.
+priv fn parse_time(text: str, env: Env) -> i64 fails { Error } {
+    try { read_clock(split_fields(text)?, env)? } catch { e => fail time_error(e, .Time, text) }
+}
+
+priv fn read_clock(fields: Vec<Field>, env: Env) -> i64 fails { TimeError } {
+    let r = Reader.new(env)
+    let last = fields.len()
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let given = match f.kind {
+            .Date => {
+                if i == 0 && last >= 2 && (fields[last - 1].kind is .Date || fields[1].kind is .Time) {
+                    r.date_parts(f.text)?
+                } else if is_digit(at(f.text, 0)) {
+                    r.expect_time()?
+                    if r.given & TIME != 0 { fail .Format }
+                    let end = f.text.find("-") ?? { fail .Format }
+                    r.zone = .Fixed(read_offset(f.text, end)?)
+                    r.run_together(f.text[..end].clone(), r.given | DATE)? | ZONE
+                } else {
+                    r.zone = named_zone(f.text, true)?
+                    ZONE
+                }
+            }
+            .Time => r.time_field(f.text)?
+            .Zone => {
+                r.zone = .Fixed(read_offset(f.text, 0)?)
+                ZONE
+            }
+            .Number => r.clock_number(f.text, i == 0 && last >= 2 && fields[last - 1].kind is .Date)?
+            .Word | .Signed => {
+                let word: Option<Word> = if abbreviation(f.text, env.zone) is .Some(_) { .None } else { find_word(f.text) }
+                match word {
+                    .None | .Some(.Skip | .Now | .Midnight | .Am | .Pm | .Ad | .Bc | .Summer | .Julian | .Unit) => match r.word_field(f.text, env)? {
+                        .Some(g) => g
+                        .None => continue
+                    }
+                    .Some(.TimeMark) => {
+                        if r.label is .Some(_) || i + 1 >= last || !(fields[i + 1].kind is .Number | .Time | .Date) { fail .Format }
+                        r.label = word
+                        0
+                    }
+                    _ => fail .Format
+                }
+            }
+        }
+        if given & r.given != 0 { fail .Format }
+        r.given = r.given | given
+    }
+    if r.label is .Some(_) { fail .Format }
+    r.check_date()?
+    r.settle_half_day()?
+    if r.given & TIME != TIME || r.given & (SUMMER | ZONE) == SUMMER { fail .Format }
+    if r.m.minute > 59 || r.m.second > 60 || r.m.clock() > USECS_PER_DAY { fail .Field }
+    // Without a date nobody knows what a zone with summer time means.
+    if r.zone is .Missing(_) && r.given & DATE != DATE { fail .Format }
+    r.m.clock()
+}
+
+priv fn Reader.clock_number(mut r: Reader, s: str, may_be_date: bool) -> u32 fails { TimeError } {
+    if r.label is .Some(_) { return r.number_field(s)? }
+    if s.contains(".") {
+        if may_be_date { return r.date_parts(s)? }
+        if (s.find(".") ?? 0) <= 2 { fail .Format }
+    }
+    r.run_together(s, r.given | DATE)?
+}
+
+/// Rounds to the `time(p)` of a column.
+priv fn fit_time(t: i64, typmod: i32) -> i64 {
+    if typmod < 0 || typmod >= MAX_TIME_DIGITS { return t }
+    let unit = pow10((MAX_TIME_DIGITS - typmod).to_i64()).to_i64()
+    (t + unit / 2) / unit * unit
+}
+
+/// The time of day of an interval, which may go back past midnight.
+priv fn interval_to_time(x: Interval) -> i64 fails { Error } {
+    if !x.is_finite() { fail .Undefined { code: "22008", message: "cannot convert infinite interval to time" } }
+    x.micros.rem_floor(USECS_PER_DAY)
+}
