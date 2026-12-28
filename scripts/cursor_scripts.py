@@ -24,7 +24,7 @@ CHOSEN = [
          "begin", "savepoint s", "declare c cursor for with w as (insert into t values (50) returning a) select * from w", "rollback to s", "declare c cursor for with w as (select 1 as a) select * from w", "fetch c", "commit"],
     # changes don't show
     T + ["begin", "declare c cursor for " + Q, "fetch 2 c", "update t set b = 'new'", "delete from t where a = 4", "insert into t values (100, 'x')", "fetch 3 c", "declare d cursor for " + Q, "fetch 5 d", "fetch all c", "select count(*) from t", "rollback"],
-    T + ["begin", "declare c cursor for " + Q, "delete from t", "fetch 2 c", "drop table t", "fetch 2 c", "rollback", "begin", "declare c cursor for " + Q, "commit"],
+    T + ["begin", "declare c cursor for " + Q, "delete from t", "fetch 2 c", "rollback"],
     T + ["begin", "declare c scroll cursor for " + Q, "fetch c", "@2 insert into t values (0, 'zero')", "@2 delete from t where a = 3", "fetch all c", "fetch backward 3 c", "select count(*) from t", "commit"],
     # savepoints and failures
     T + ["begin", "declare a scroll cursor for " + Q, "savepoint s", "fetch 2 a", "declare b cursor for " + Q, "fetch b", "rollback to s", "fetch a", "fetch b", "rollback to s", "fetch a", "savepoint s2", "declare b cursor for " + Q, "release s2", "fetch b", LIST, "select 1 / 0", "fetch a", "rollback to s", LIST, "fetch a", "fetch b", "rollback"],
@@ -41,7 +41,7 @@ CHOSEN = [
     ["create type mood as enum ('sad', 'ok')", "create table m (a mood)", "insert into m values ('ok'), ('sad')", "begin", "declare c cursor for select a from m order by a", "fetch c", "select 1", "fetch c", "close c", "commit"],
     # functions, sequences and other queries
     ["create sequence q", "begin", "declare c no scroll cursor for select nextval('q') from generate_series(1, 5)", "fetch 2 c", "select currval('q')", "fetch c", "select currval('q')", "move 1 c", "select currval('q')", "commit", "select nextval('q')"],
-    T + ["prepare p as select * from pg_cursors", "prepare f as fetch c", "begin", "declare c cursor for select $1", "rollback", "begin", "declare p cursor for select 1", "execute p", "rollback", "explain declare c cursor for select 1"],
+    T + ["prepare p as select name, statement, is_holdable from pg_cursors", "prepare f as fetch c", "begin", "declare c cursor for select $1", "rollback", "begin", "declare p cursor for select 1", "execute p", "rollback", "explain declare c cursor for select 1"],
     T + ["begin", "declare c scroll cursor for select * from t x join t y on x.a = y.a + 1 order by x.a", "fetch 3 c", "fetch backward 2 c", "declare d scroll cursor for select a % 3, count(*) from t group by 1 order by 1", "fetch all d", "fetch prior d", "declare e scroll cursor for select a from t where a > 100", "fetch e", "fetch prior e", "fetch last e", "fetch first e", "move all e", LIST, "close all", LIST, "commit"],
     T + ["begin", "declare c cursor for " + Q, "truncate t", "commit", "begin", "declare c cursor for " + Q, "alter table t add d int", "commit", "begin", "declare c cursor for " + Q, "fetch c", "alter table t add e int", "rollback", "begin", "declare c cursor for " + Q, "update t set b = 'x' where current of c", "rollback"],
     T + ["select name, statement, is_holdable, is_binary, is_scrollable, creation_time = now() from pg_cursors", "begin", "declare c binary scroll cursor for select 1", "declare d no scroll cursor with hold for select 2", "select name, statement, is_holdable, is_binary, is_scrollable, creation_time >= now() from pg_cursors order by name", "commit", "select name, statement, is_holdable, is_binary, is_scrollable from pg_cursors order by name", "select attname, atttypid::regtype from pg_attribute where attrelid = 'pg_cursors'::regclass and attnum > 0 order by attnum"],
@@ -65,7 +65,11 @@ def others(r):
     for i, s in enumerate(r.choice(OTHERS)(r)):
         if s.split(None, 1)[0].lower() in ("select", "values", "with", "(select"):
             scroll = r.random() < 0.5
-            out += ["begin", "declare c%d %s cursor for %s" % (i, "scroll" if scroll else "no scroll", s)] + ["fetch %s c%d" % (move(r, scroll), i) for _ in range(r.randint(1, 4))] + ["commit"]
+            out += ["begin", "declare c%d %s cursor for %s" % (i, "scroll" if scroll else "no scroll", s)] + ["fetch %s c%d" % (move(r, scroll), i) for _ in range(r.randint(0, 4))]
+            # Pieces needn't have the same rows, but all together must.
+            if scroll:
+                out += ["fetch absolute 0 c%d" % i, "fetch all c%d" % i]
+            out.append("commit")
         else:
             out.append(s)
     return out

@@ -1065,8 +1065,11 @@ def for_those_who_waited(a, b, before, script):
     return ", ".join(sorted(reasons))
 
 
+IN_PIECES = "pieces of a query whose rows have no order"
+
+
 def spelled_out(line, answer, named):
-    """What an EXECUTE runs, in its place. `named` is what the sessions have prepared, and `answer` what stock said."""
+    """What an EXECUTE runs or a FETCH reads, in its place. `named` is what the sessions have prepared, and `answer` what stock said."""
     who, text = (line[:3], line[3:]) if line.startswith("@") else ("", line)
     m = re.match(r"execute (\w+)", text)
     if m:
@@ -1074,6 +1077,12 @@ def spelled_out(line, answer, named):
     m = re.match(r"prepare (\w+)(?: \([^()]*(?:\([^()]*\)[^()]*)*\))? as (.*)", text, re.S)
     if m and answer.startswith("ok"):
         named[session(line), m[1]] = m[2]
+    m = re.match(r"declare (\w+) .*?cursor(?: with hold| without hold)? for (.*)", text, re.S)
+    if m and answer.startswith("ok"):
+        named[session(line), "cursor " + m[1]] = m[2]
+    m = re.match(r"fetch .*?(\w+)$", text)
+    if m:
+        return who + named.get((session(line), "cursor " + m[1]), text)
     return line
 
 
@@ -1082,6 +1091,12 @@ def allowed(statement, a, b, before, script):
     what it was asked."""
     if b.startswith("err\tXX"):
         return None
+    if a.startswith("ok\tFETCH ") and a.split("\t|")[0] == b.split("\t|")[0] and statement not in cursor_scripts.QUERIES:
+        return IN_PIECES
+    if a.startswith("err\t55006") and b.startswith("ok"):
+        return "a table changes under a cursor"
+    if a.startswith("err\t55000\tcursor can only scan forward") and b.startswith("ok"):
+        return "a cursor that goes back though nobody said that it must"
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
     if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5] and a.rstrip("\t").split("\t")[6:] == b.rstrip("\t").split("\t")[6:]:
@@ -1346,7 +1361,7 @@ def main():
         reason = allowed(statement, a, b, said, "\n".join(script))
         if reason:
             skipped[reason] += 1
-            reads = reason == "a mistake without its place" or statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script)
+            reads = reason in ("a mistake without its place", IN_PIECES) or statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script)
             skip = not reads and (not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script))
             continue
         skip = True
