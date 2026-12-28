@@ -33,6 +33,10 @@ Checks, defaults, generated columns and indexes keep their expressions as text, 
 
 `SET NOT NULL`, `ADD CHECK`, `VALIDATE CONSTRAINT`, and constraints on a new column. The table is read once with a snapshot that's renewed now and then, as when an index is made, and each row must pass everything. A new `UNIQUE` is an index that's made as `CREATE INDEX` does. A foreign key asks for each row whether what it refers to is there.
 
+All of it happens after the catalog has changed, in the same transaction, one piece of work after another (`pkg/run/toil.blood`). If a row breaks a rule, the statement fails and its changes are undone.
+
+A repeatable read transaction may still see rows from before others changed them. So it doesn't read the indexes that it made itself, which don't have those. And if one of its rows has a null where it asks for `NOT NULL`, that's `40001`: queries leave out `IS NULL` for such a column, so they'd miss the row. Postgres lets it through, and may then give a wrong answer.
+
 `NOT VALID` skips it: the catalog says that older rows may break the rule, and `VALIDATE CONSTRAINT` looks at them later.
 
 ## Writing every row

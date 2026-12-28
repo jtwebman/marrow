@@ -83,6 +83,16 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 - **A nap** (`pg_sleep`, `pg_sleep_for`, `pg_sleep_until`) keeps no thread busy, so thousands can sleep. `statement_timeout`, a cancel and a lost connection end it.
 - **What's different:** a session that lets go of a lock and takes it again in the same query may have it before one that waited to share it. `pg_locks` doesn't show these locks yet (S6-14).
 
+## UUIDs, random numbers and the clock
+
+**Use `uuidv7()` for keys:** `id uuid PRIMARY KEY DEFAULT uuidv7()`. They sort by the time they were made, so new rows go to the end of the table instead of all over it. `uuidv4()` and `gen_random_uuid()` are random all through, and `uuid_extract_timestamp` and `uuid_extract_version` read them. The code is `pkg/calls/chance.blood` and `pkg/run/chance.blood`.
+
+- **`uuidv7()` goes up across the whole server,** in every connection and thread, also when the clock is set back while it runs. That's the order they're made in: a query may make a few rows ahead of when its client asks for them. Postgres promises that only within one connection. Two servers, or a clock that was set back before a restart, can still give out times that overlap. The rest of each UUID is random, so they don't clash.
+- **Nobody can guess the next one.** The operating system gives 32 random bytes when the database is opened, and each connection gets a ChaCha20 key made from those, which is replaced as it's used. So a UUID or a `random()` asks the operating system for nothing. A copy of a running machine, memory and all, gives out the same ones as the original until both are started again.
+- **`setseed` gives the numbers that Postgres gives,** for `random()`, `random(1, 6)`, `random_normal()` and the others. Which row gets which number depends on the order in which rows are read, and that can differ. UUIDs don't follow `setseed`, as in Postgres.
+- **The clock:** `now()` is when the transaction began, `statement_timestamp()` when the client's message came, and `clock_timestamp()` goes on while a query runs.
+- **Each row gets its own,** also as a column's default, with `COPY` and in a query inside a query.
+
 ## Plans of several steps
 
 A query on one table goes straight from the table to its answer. Everything else is a list of **steps** (`pkg/run/steps.blood`), each a place in the list, and the last one gives the rows that the query's outputs, totals and sorting work on.
@@ -238,6 +248,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `nextval` in a query in `FROM`, with a `WHERE` around it on its other columns | May drop rows first, and so take fewer numbers | Takes a number for each row |
 | Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
 | Two transactions make a table or schema of the same name | The second gets `23505` about an index of the catalog, even with `IF NOT EXISTS` | The second gets what it would get later: `42P07`, or the notice that it exists |
+| `random() BETWEEN 0.2 AND 0.4` | Takes two numbers, one for each side | Takes one, so it's true for a fifth of the rows |
 | Rows without `ORDER BY` | In its order | In the order of the key or of the index it uses, and after a join in whatever order it was done |
 | Two rows clash in a new unique index | Shows either of them | So does this, but it may be the other |
 | An error shows the key of an index on an expression | In its own words: `(a IS NULL)` | As it was written: `(a is null)` |
@@ -273,11 +284,12 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`, foreign keys that are added by `ALTER TABLE`, and a dump of a database that has foreign keys.
+- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`, and a dump of a database that has foreign keys.
+- In `ALTER TABLE`: adding a foreign key or a primary key, dropping a primary key, `ADD COLUMN` with a default, `serial`, identity or `GENERATED`, `ALTER COLUMN .. TYPE`, `SET EXPRESSION`, and `ADD CONSTRAINT .. USING INDEX`. `docs/altering.md` tells how the rest works.
 - Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` with a statement in it that changes rows, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
-- Sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), temporary and unlogged ones, and `ALTER SEQUENCE .. RENAME`, `SET SCHEMA` and `OWNER TO`.
+- Random numbers, UUIDs, the clock and sequences in `CHECK`, reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
@@ -291,6 +303,7 @@ These get `0A000`:
 - **Regular expressions** (`pkg/expr/search_tests.blood`, `pkg/marrow/library_tests.blood`, `KIND=regex scripts/sql-diff.sh`): slow ones in every place an expression can stand, hostile ones with little memory, one that's cancelled through the server while others get their answers, and random ones against stock. The engine's own tests are in `docs/regex.md`.
 - **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
+- **UUIDs, random numbers and the clock** (`KIND=chance scripts/sql-diff.sh`, `pkg/calls/chance_tests.blood`, `pkg/marrow/chance_tests.blood`): against stock, with `setseed` for the numbers. Six threads make UUIDs at once: none may come twice, and each thread's must go up. They must also go up when the clock goes back. Several clients ask by turns, a few rows at a time.
 - **`ON CONFLICT`** (`KIND=conflicts scripts/sql-diff.sh`, `pkg/marrow/upsert_tests.blood`, `apps/sql_diff/conflict_tests.blood`): chosen and random scripts against stock, with three clients. Six threads add the same few keys while others delete them and move them: nothing may be lost, and nobody may be told of a duplicate.
 - **Queries in changes** (`KIND=changes scripts/sql-diff.sh`, `pkg/marrow/asking_tests.blood`, `apps/sql_diff/change_tests.blood`): chosen and random `UPDATE`, `DELETE` and `INSERT` with queries in every place, with one and three clients, against stock. Six threads take jobs from one queue, and each job may be taken only once. 3,000 rows that each ask something must change in the memory of one, and after a crash or a disk fault a commit is there whole or not at all.
 - **Foreign keys** (`KIND=foreign scripts/sql-diff.sh`, `pkg/marrow/foreign_tests.blood`): random tables that refer to each other and themselves with every action, changed by one or three clients, against stock. Then six threads change them at both isolation levels, some of it with `ON CONFLICT`, and no snapshot may ever show a row that refers to nothing, except to a repeatable read transaction that deleted the other row itself (it still sees rows that others have pointed elsewhere, as in Postgres). After a crash or a disk fault no cascade may be there by half.

@@ -27,6 +27,7 @@ import moved_scripts
 import regex_scripts
 import sequence_scripts
 import advice_scripts
+import chance_scripts
 import system_scripts
 import types_diff
 from types_diff import read, write
@@ -615,6 +616,7 @@ KINDS = {
     "foreign": (foreign_scripts, 3),
     "alter": (alter_scripts, 3),
     "advice": (advice_scripts, 1),
+    "chance": (chance_scripts, 1),
     "moved": (moved_scripts, 1),
 }
 
@@ -843,6 +845,29 @@ def reads_several(statement):
 MONTH = re.compile(r"(?<=\t)(1 mon|30 days|720:00:00)(?=\t|$)")
 
 
+def same_but_for_ties(statement, a, b):
+    """Whether `select * from t order by ..` has the same rows, and those that differ in place are alike in what it sorts by."""
+    m = re.fullmatch(r"select \* from t order by ([a-z]+(?:, [a-z]+)*)", statement)
+    x, y = [z.split("\t|\t") for z in (a, b)]
+    if not m or x[0] != y[0] or sorted(x[1:]) != sorted(y[1:]):
+        return False
+    names = [z.split(":")[0] for z in x[0].split("\t")[2:]]
+    if any(n not in names for n in m[1].split(", ")):
+        return False
+    keys = [names.index(n) for n in m[1].split(", ")]
+    return all([p.split("\t")[k] for k in keys] == [q.split("\t")[k] for k in keys] for p, q in zip(x[1:], y[1:]))
+
+
+def several_actions(statement):
+    """Whether there's a comma outside of brackets and quotes."""
+    depth = 0
+    for x in re.findall(r"'(?:[^']|'')*'|\"[^\"]*\"|[(),]", statement):
+        depth += {"(": 1, ")": -1}.get(x, 0)
+        if x == "," and depth == 0:
+            return True
+    return False
+
+
 def equal_intervals(statement, a, b):
     """Whether they only differ in which of several equal intervals comes first, or before the limit."""
     if " order by " not in statement or not MONTH.search(a):
@@ -968,6 +993,14 @@ def allowed(statement, a, b, before, script):
         return "either of two equal intervals"
     if a.startswith("err\t42P17") and b.startswith("ok\tCREATE INDEX") and re.search(r" where .* and .*\bnull\b", statement):
         return "an index whose condition never holds"
+    if statement.startswith("alter") and a.startswith("err") and a.split("\t")[:6] == b.split("\t")[:6]:
+        return "what the actions before the mistake told"
+    if same_but_for_ties(statement, a, b):
+        return "the order of rows that are sorted alike"
+    if a.startswith("ok\tALTER TABLE") and b.startswith("err\t40001") and "not null" in statement:
+        return "NOT NULL while the transaction still sees a null"
+    if statement.startswith("alter table") and a.startswith("err") and b.startswith("err") and a.split("\t")[1] != b.split("\t")[1] and several_actions(statement):
+        return "the first of two mistakes"
     if "\tKey ((" in a and a.lower() == b.lower():
         return "an index's expression as it was written"
     x, y = a.split("\t"), b.split("\t")

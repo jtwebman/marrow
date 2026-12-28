@@ -69,6 +69,7 @@ OWN = [
 COUNTED = [
     ["create sequence s", *on("update t set b = (select nextval('s'))", "select * from t order by a", "update t set b = (select nextval('s') where t.a > 0)", "select count(distinct b), max(b) from t", "update t set (b, d) = (select nextval('s'), nextval('s') where t.a > 0)", "select count(distinct b), max(b), min(d - b), max(d - b) from t",
                              "update t set (b, d) = (select nextval('s'), nextval('s'))", "select count(distinct b), max(b) from t", "insert into t values (11), (12) returning (select nextval('s')), (select nextval('s') + t.a * 0)", "delete from t where a > 10 returning (select nextval('s') where t.a > 0)")],
+    on("update t set c = (select gen_random_uuid()::text)", "select count(distinct c) from t", "update t set c = (select gen_random_uuid()::text where t.a > 0)", "select count(distinct c) from t", "with q as (select random() r) update t set d = (select r * 1000 from q)", "select count(distinct d) from t", "update t set (b, d) = (select x, x from (select (random() * 1000000)::int x) y where t.a > 0)", "select count(*) from t where b <> d"),
 ]
 # With foreign keys, checks, defaults, generated columns and indexes.
 RULES = [
