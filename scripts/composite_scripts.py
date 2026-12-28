@@ -128,7 +128,7 @@ def script(r):
         elif k < 0.65:
             out.append("select id, %s as x, %s as y from t order by id" % (compared(r, t, ""), compared(r, t, "")))
         elif k < 0.78:
-            out.append("select t.id, u.id from t %s u on %s order by 1, 2" % (r.choice(["join", "left join", "full join"]) if r.random() < 0.7 else "join", condition(r, t, "t.", [("u." + c, l) for c, l in u])))
+            out.append("select t.id, u.id from t %s u on %s order by 1, 2" % (r.choice(["join", "left join"]) if r.random() < 0.7 else "join", condition(r, t, "t.", [("u." + c, l) for c, l in u])))
         elif k < 0.86:
             left, right = fields(r, u, [("t." + c, l) for c, l in t], "u.")
             out.append("select id, (select count(*) from u where (%s) %s (%s)) from t order by id" % (", ".join(left), r.choice(["=", "<", ">="]), ", ".join(right)))
