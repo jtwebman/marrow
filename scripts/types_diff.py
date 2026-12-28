@@ -2,6 +2,7 @@
 
 types_diff.py ask CASES ANSWERS        answer the questions in CASES with stock
 types_diff.py make SEED COUNT CASES    write random and edge-case questions
+types_diff.py zones SEED COUNT CASES    write questions about COUNT times in every time zone, most of them near a change
 types_diff.py compare CASES STOCK OURS report every difference
 types_diff.py sample COUNT CASES STOCK OURS
                                        print at most COUNT questions of each sort with stock's answers, for the repo
@@ -10,6 +11,7 @@ import random
 import struct
 import sys
 from collections import Counter
+from datetime import datetime, timedelta
 
 TYPES = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid date time interval bytea".split()
 NUMBERS = "int2 int4 int8 numeric float8 float4".split()
@@ -402,6 +404,55 @@ def make(seed, count):
     return out
 
 
+def spelled(seconds, zone=""):
+    """A time since 1970 as text, also far from the years Python knows."""
+    turns, rest = divmod(seconds, 146097 * 86400)
+    t = datetime(1970, 1, 1) + timedelta(seconds=rest)
+    return "%04d%s%s" % (t.year + 400 * turns, t.strftime("-%m-%d %H:%M:%S"), zone)
+
+
+def zones(seed, count):
+    import pathlib
+    import re
+    from zone_tables import read as history
+    r = random.Random(seed)
+    root = pathlib.Path("/usr/share/zoneinfo")
+    files = {p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_file()}
+    names = sorted(n for n, p in files.items() if p.read_bytes()[:4] == b"TZif" and n not in ("localtime", "posixrules"))
+    known = [w.split()[0] for w in pathlib.Path("/usr/share/postgresql/19/timezonesets/Default").read_text(encoding="utf-8").splitlines() if re.match(r"\s*[A-Z]", w)]
+    out = []
+    ask = lambda *a: out.append("\t".join(str(x) for x in a))
+    for name in names:
+        when, _, _, words, _ = history(files[name])
+        words = [w.decode() for w in words.split(b"\0") if w and w.isalpha()]
+        ask("zone", r.choice([name, name, name.lower(), name.upper()]))
+        near = [r.choice(when) for _ in range(count // 2)] if when else []
+        near += [r.randint(-(10**10), 10**10) for _ in range(count - len(near))]
+        for t in near:
+            if r.random() < 0.3:
+                # Near one of the changes that the rule for later years makes.
+                t = r.randint(2027, 2600) * 31556952 - 1970 * 31556952 + r.randint(0, 31556952)
+            for u in (t - 1, t, t + r.randint(-9000, 9000)):
+                ask("in", "timestamptz", -1, spelled(u, "+00"))
+            local = t + r.choice([-18000, -14400, 3600, 7200, r.randint(-50400, 50400)])
+            for u in (local - r.randint(0, 7200), local, local + r.randint(0, 7200)):
+                ask("in", "timestamptz", -1, spelled(u))
+            word = r.choice(words) if words and r.random() < 0.6 else r.choice(known)
+            other = r.choice(names)
+            ask("in", "timestamptz", -1, spelled(local, " " + r.choice([word, word.lower()])))
+            ask("in", "timestamptz", -1, spelled(local, " " + r.choice([other, other.lower(), other + "x"])))
+            kind = r.random()
+            if kind < 0.1:
+                ask("in", "time", -1, spelled(local)[-8:] + " " + r.choice([word, other]))
+            elif kind < 0.2:
+                ask("in", r.choice(["date", "timestamp", "time"]), -1, spelled(local, " " + r.choice([word, other])))
+            elif kind < 0.3:
+                ask("cast", *r.choice([("timestamp", "timestamptz"), ("date", "timestamptz")]), -1, 1, spelled(local))
+            elif kind < 0.4:
+                ask("cast", "timestamptz", r.choice(["timestamp", "date", "time"]), -1, 1, spelled(t, "+00"))
+    return out
+
+
 # ---- stock's answers ----
 
 INPUT = dict(bool="boolin(%s)", int2="int2in(%s)", int4="int4in(%s)", int8="int8in(%s)", float8="float8in(%s)", numeric="numeric_in(%s,0,%d)",
@@ -545,6 +596,9 @@ def compare(cases, stock, ours):
             # Which of several mistakes in a `time` is told first.
             if s.startswith("err\t220") and o.startswith("err\t220") and "\ttime\t" in q:
                 continue
+            # Stock can't read the abbreviation of Guam, because it isn't all in upper case.
+            if q.lower().endswith(" chst") and s.startswith("err\t22007") and o.startswith("ok"):
+                continue
             bad.append("%s\n  zone  %s %s\n  stock %s\n  ours  %s" % (q[:300], zone, order, s[:400], o[:400]))
     for b in bad[:60]:
         print(b)
@@ -584,6 +638,8 @@ def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "make":
         write(args[2], make(int(args[0]), int(args[1])))
+    elif cmd == "zones":
+        write(args[2], zones(int(args[0]), int(args[1])))
     elif cmd == "ask":
         stock = Stock()
         now = stock.run("select (extract(epoch from now()) * 1000000)::int8 - 946684800000000")[0].decode()

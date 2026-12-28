@@ -319,7 +319,7 @@ SPECIAL = {
     "unistr": ["\\0061b", "\\+000061", "\\u0061", "\\U00000061", "\\\\", "\\", "\\zz", "\\d83d\\de00", "\\d83d", "\\0000", "\\u12", "é\\00e9"],
 }
 PARTS = ["year", "month", "day", "hour", "minute", "second", "epoch", "dow", "doy", "week", "quarter", "isoyear", "isodow", "century", "decade", "millennium", "millisecond", "microseconds", "julian", "timezone", "timezone_hour", "timezone_minute", "YEARS", "mons", "min", "h", "", "x"]
-ZONES = ["UTC", "+05:30", "-3", "EST5EDT,M3.2.0,M11.1.0", "<+0530>-5:30", "15", "-08:00:30", "nowhere/x"]
+ZONES = ["UTC", "+05:30", "-3", "EST5EDT,M3.2.0,M11.1.0", "<+0530>-5:30", "15", "-08:00:30", "nowhere/x", "Europe/Paris", "america/New_York", "MSK", "Europe/Moscow", "Australia/Lord_Howe", "LMT", "Africa/Casablanca"]
 SPECIAL.update({n: PARTS for n in ("date_part", "date_trunc", "extract")})
 SPECIAL.update(timezone=ZONES)
 SPECIAL_AT = {("encode", 1): ["hex", "base64", "escape", "HEX", "base64url", "base32hex", "x", ""], ("decode", 1): ["hex", "base64", "escape", "Base64", "base64url", "base32hex", "x"],
