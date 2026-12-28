@@ -487,7 +487,7 @@ None right now.
 - done when: queries of one of them give the same as stock for the same tables, apart from numbers that differ by nature.
 
 ### S4-3c1 Definitions as text, as tools read them
-- status: doing
+- status: done
 - deps: S3-4d
 - do: defaults, checks, generated columns, constraints and indexes as the text that `pg_get_expr`, `pg_get_constraintdef` and `pg_get_indexdef` show, because tools compare it with their own schema.
 - done when: random tables have the same text as stock, and it's in the full set.
