@@ -30,6 +30,7 @@ import sequence_scripts
 import advice_scripts
 import chance_scripts
 import composite_scripts
+import whole_scripts
 import enum_scripts
 import system_scripts
 import types_diff
@@ -624,6 +625,7 @@ KINDS = {
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
     "composite": (composite_scripts, 2),
+    "whole": (whole_scripts, 2),
 }
 
 
@@ -676,7 +678,9 @@ def ask(scripts):
 
     def type_name(oid, mod):
         if oid >= 16384:
-            return "own"
+            # We call every row a record. One that isn't committed yet can't be looked up.
+            found = other.execute("select t.typtype, e.typtype from pg_type t left join pg_type e on e.oid = t.typelem where t.oid = %s", (oid,)).fetchone()
+            return {("c", None): "record", ("b", "c"): "record[]"}.get(found, "own")
         if (oid, mod) not in names:
             names[oid, mod] = other.execute("select format_type(%s, %s)", (oid, mod)).fetchone()[0]
         return names[oid, mod]
