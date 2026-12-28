@@ -1,0 +1,110 @@
+/// Writes a table's definition as the statement that makes it.
+namespace catalog
+
+/// What to run to get the same table again, in a session with time zone UTC and date style "ISO, MDY".
+pub struct Script {
+    pub sql: str
+    /// What won't mean the same as it did.
+    pub warnings: Vec<str>
+}
+
+/// What such a session has, in a database that sorts text the same.
+priv fn Table.neutral(t: Table, now: i64) -> types.Env { types.Env { order: .Mdy, collation: t.usual.clone(), ..types.Env.new(now, types.Zone.utc()) } }
+
+/// Whether the constraint's name is one that nobody gave, and that it would get again.
+pub fn Table.is_made_name(t: Table, r: Rule) -> bool { r.kind is .NotNull && r.columns.len() == 1 && r.name == made_name(t.name, t.columns[r.columns[0]].name, "not_null") }
+
+/// `shared` are names that several constraints of the schema have. One that's made up could come out differently then,
+/// so they're all written.
+pub fn Table.script(t: Table, shared: std.BTreeSet<str>) -> Script fails { expr.Error } {
+    let w = Writing { warnings: [], home: .None, lines: [] }
+    for i in 0..t.columns.len() {
+        let c = t.columns[i]
+        let line = "${sql.quoted(c.name)} ${c.of.full_name(c.typmod)}"
+        if !c.collation.is_default() { line.push(" collate ${if c.collation.schema == "pg_catalog" { "" } else { "${sql.quoted(c.collation.schema)}." }}${sql.quoted(c.collation.name)}") }
+        if c.default is .Some(x) {
+            let source: Source = .Default(i)
+            line.push(" default ${w.expression(t, x, source, "default of column \"${c.name}\"")?}")
+        }
+        for r in t.rules {
+            if !(r.kind is .NotNull) || r.columns.len() != 1 || r.columns[0].to_u64() != i { continue }
+            if !t.is_made_name(r) || shared.contains(r.name) { line.push(" constraint ${sql.quoted(r.name)}") }
+            line.push(" not null")
+        }
+        w.lines.push(line)
+    }
+    for i in 0..t.rules.len() {
+        let r = t.rules[i]
+        let what = match r.kind {
+            .NotNull => continue
+            .Check => {
+                let .Some(x) = r.condition else { fail damaged("a check of nothing") }
+                "check ${w.expression(t, x, .Check(i), "constraint \"${r.name}\"")?}"
+            }
+            .PrimaryKey => "primary key (${t.names_of(r.columns)})"
+            .Unique => "unique ${if r.nulls_distinct { "" } else { "nulls not distinct " }}(${t.names_of(r.columns)})"
+        }
+        w.lines.push("constraint ${sql.quoted(r.name)} $what${if r.options.is_empty() { "" } else { " with (${r.options})" }}")
+    }
+    let body = if w.lines.is_empty() { "()" } else { "(\n    ${std.text.join(w.lines, ",\n    ")}\n)" }
+    let make = "create table ${sql.quoted(t.schema)}.${sql.quoted(t.name)} $body${if t.options.is_empty() { "" } else { " with (${t.options})" }};\n"
+    let .Some(home) = w.home else { return Script { sql: make, warnings: w.warnings } }
+    let order = match home.order { .Mdy => "MDY", .Dmy => "DMY", .Ymd => "YMD" }
+    Script { sql: "set timezone = ${sql.quoted_text(home.zone)};\nset datestyle = 'ISO, $order';\n${make}set timezone = 'UTC';\nset datestyle = 'ISO, MDY';\n", warnings: w.warnings }
+}
+
+priv fn Table.names_of(t: Table, columns: [u32]) -> str {
+    let out: Vec<str> = []
+    for p in columns { out.push(sql.quoted(t.columns[p].name)) }
+    std.text.join(out, ", ")
+}
+
+@derive(Copy)
+priv enum Source {
+    Default(u64)
+    Check(u64)
+}
+
+priv struct Writing {
+    warnings: Vec<str>
+    /// The session that the table was made in, if its words need that one. All of a table's come from one statement.
+    home: Option<Written>
+    lines: Vec<str>
+}
+
+/// The words as they are, if they mean the same in any session at any time. If not, the value they had, or the settings
+/// they need.
+priv fn Writing.expression(mut w: Writing, t: Table, x: Written, source: Source, what: str) -> str fails { expr.Error } {
+    let own = x.env(t.usual)?
+    let .Some(meant) = t.program(x, own, source)? else { return x.closed() }
+    let later = x.env(t.usual)?
+    // Far enough for another hour, day, month and year.
+    later.now = x.now + 400 * 86_400_000_000 + 3_723_000_001
+    let depends_on_time = !t.means(x, later, source, meant)
+    let depends_on_session = !t.means(x, t.neutral(x.now), source, meant)
+    if !depends_on_time && !depends_on_session { return x.closed() }
+    if meant.constant() is .Some(v) && meant.of is .Some(of) {
+        if v.is_null() { return "null" }
+        return "${sql.quoted_text(v.to_text(t.neutral(x.now)))}::${of.full_name(meant.typmod)}"
+    }
+    if depends_on_session { w.home = .Some(x.clone()) }
+    if depends_on_time { w.warnings.push("the $what of table \"${t.schema}\".\"${t.name}\" depends on when the table is made: ${x.text}") }
+    x.closed()
+}
+
+priv fn Table.program(t: Table, x: Written, env: types.Env, source: Source) -> Option<expr.Program> fails { expr.Error } {
+    match source {
+        .Default(i) => t.columns[i].default_in(x, env)?
+        .Check(_) => .Some(t.check_in(x, env)?)
+    }
+}
+
+priv fn Table.means(t: Table, x: Written, env: types.Env, source: Source, meant: expr.Program) -> bool {
+    match try t.program(x, env, source) {
+        .Ok(.Some(p)) => p.is_same(meant)
+        _ => false
+    }
+}
+
+/// So that a comment at its end doesn't swallow what follows.
+priv fn Written.closed(x: Written) -> str { if x.text.contains("--") { "${x.text}\n" } else { x.text.clone() } }

@@ -1,0 +1,184 @@
+"""Makes random databases with Marrow, dumps them, and loads each dump into a new Marrow database and into stock Postgres.
+Then all three must have the same tables, rules and rows. Run it through scripts/dump-diff.sh.
+
+dump_diff.py SEED COUNT MARROW
+"""
+import os
+import random
+import subprocess
+import sys
+
+import psycopg
+
+NAMES = ["a", "b", "Id", "select", "a b", 'q"q', "ünï", "x'y", "back\\slash", "value", "1st", "user"]
+TEXTS = ["", "x", "it's", "back\\slash", "tab\there", "line\nbreak", "\\.", "\\N", "é漢😀", "a\r", '"q"', "-- no", "$$", "\x01", ", "]
+ZONES = ["UTC", "America/New_York", "Asia/Kolkata", "-03", "Europe/Paris", "+05:45"]
+COLLATIONS = ["C", "POSIX", "unicode", "pg_c_utf8", "de-x-icu", "sv-SE-x-icu", "default"]
+ORDERS = ["ISO, MDY", "ISO, DMY", "ISO, YMD"]
+CHECKS = {
+    "int": ["%s > -100", "%s is null or %s <> 7", "%s between -1000 and 1000", "%s in (1, 2, null) or true"],
+    "text": ["%s <> 'it''s'", "length(%s) < 50", "%s like '%%' -- all\n", "%s is distinct from E'\\\\'"],
+    "timestamptz": ["%s > '02/01/1999 01:30'", "%s is null or %s < 'infinity'"],
+    "date": ["%s >= '03/02/1950'"],
+}
+
+
+def literal(s):
+    return ("E'" if "\\" in s else "'") + s.replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+def quoted(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def moment(r):
+    return "%04d-%02d-%02d %02d:%02d:%02d.%06d" % (r.randint(1950, 2090), r.randint(1, 12), r.randint(1, 28), r.randint(0, 23), r.randint(0, 59), r.randint(0, 59), r.choice([0, 500000, 123456]))
+
+
+def number(r):
+    return r.choice(["0", "1", "-1", "7", "0.5", "-12.34", "1e3", str(r.randint(-999, 999))])
+
+
+VALUES = {
+    "int": lambda r: str(r.randint(-900, 900)), "int8": lambda r: str(r.randint(-2**63 + 1, 2**63 - 1)), "int2": lambda r: str(r.randint(-32000, 32000)),
+    "text": lambda r: literal(r.choice(TEXTS)), "varchar(9)": lambda r: literal(r.choice(TEXTS)[:9]), "char(4)": lambda r: literal(r.choice(["", "ab", "é", "a\\"])),
+    "numeric": lambda r: r.choice([number(r), "'nan'", "'infinity'", "1.10", "123456789012345678901234567890.5"]), "numeric(6,2)": number,
+    "float8": lambda r: r.choice([number(r), "'nan'", "'-infinity'", "1e-300", "0.1"]), "float4": lambda r: r.choice([number(r), "3.4e38", "0.1"]), "bool": lambda r: r.choice(["true", "false"]),
+    "timestamptz": lambda r: r.choice(["'%s'" % moment(r), "'%s+03'" % moment(r), "'infinity'"]), "timestamp": lambda r: "'%s'" % moment(r), "timestamp(1)": lambda r: "'%s'" % moment(r),
+    "date": lambda r: r.choice(["'%s'" % moment(r)[:10], "'0044-03-15 BC'"]), "time": lambda r: "'%s'" % moment(r)[11:], "interval": lambda r: "'%d mons %d days %d.5 s'" % (r.randint(-30, 30), r.randint(-40, 40), r.randint(-99999, 99999)),
+    "interval day to second(2)": lambda r: "'%d days 1.236 s'" % r.randint(-9, 9), "uuid": lambda r: "'%032x'" % r.getrandbits(128), "bytea": lambda r: "'\\x%s'" % bytes(r.getrandbits(8) for _ in range(r.randint(0, 6))).hex(),
+    "int[]": lambda r: r.choice(["'{}'", "'{1,null,-3}'", "'{{1,2},{3,4}}'", "'[0:1]={5,6}'"]), "text[]": lambda r: "array[%s]" % ", ".join(literal(r.choice(TEXTS)) for _ in range(r.randint(1, 3))),
+    "varchar(3)[]": lambda r: "'{ab,\"c d\"}'", "timestamptz[]": lambda r: "array['%s'::timestamptz]" % moment(r), '"char"': lambda r: "'x'", "name": lambda r: "'some name'",
+}
+DEFAULTS = {
+    "timestamptz": ["now()", "current_timestamp", "'02/01/2026 12:00'", "'03/02/2026'::date", "now() + interval '1 day'", "'2026-07-01 12:00+02'"], "timestamp": ["localtimestamp", "'02/01/2026 12:00'"],
+    "date": ["current_date", "'02/01/2026'", "'2026-02-01'"], "text": ["'a' || 'b'", "upper('x')", "'-- x'", "null", "current_user"], "int": ["1 + 2", "(3)", "'7'", "-5", "case when true then 4 end -- four\n"],
+    "timestamptz[]": ["array['02/01/2026 12:00'::timestamptz]"],
+}
+
+
+def database(r):
+    out = ["set timezone = '%s'" % r.choice(ZONES), "set datestyle = '%s'" % r.choice(ORDERS)]
+    schemas = ["public"] + r.sample(["s", "Other one", "ünï"], r.choice([0, 0, 1, 2]))
+    out += ["create schema " + quoted(s) for s in schemas[1:]]
+    tables = {(r.choice(schemas), r.choice(NAMES + ["t"])) for _ in range(r.choice([1, 2, 3]))}
+    for schema, name in sorted(tables):
+        full = quoted(schema) + "." + quoted(name)
+        columns = [(c, r.choice(sorted(VALUES))) for c in r.sample(NAMES, r.choice([0, 1, 2, 3, 5, 8]))]
+        items = []
+        for c, of in columns:
+            item = quoted(c) + " " + of
+            if of.startswith(("text", "varchar", "char(")) and r.random() < 0.3:
+                item += " collate " + quoted(r.choice(COLLATIONS))
+            if r.random() < 0.3:
+                item += " default " + r.choice(DEFAULTS.get(of, []) + [VALUES[of](r)])
+            if r.random() < 0.2:
+                item += r.choice([" not null", " constraint %s not null" % quoted(r.choice(NAMES)), " unique"])
+            if of in CHECKS and r.random() < 0.4:
+                item += r.choice(["", " constraint " + quoted(r.choice(NAMES) + "!")]) + " check (" + r.choice(CHECKS[of]).replace("%%", "%").replace("%s", quoted(c)) + ")"
+            items.append(item)
+        if columns and r.random() < 0.5:
+            key = r.sample([c for c, _ in columns], r.randint(1, min(3, len(columns))))
+            items.append(r.choice(["", "constraint k "]) + "primary key (%s)" % ", ".join(map(quoted, key)) + r.choice(["", " with (fillfactor=80)"]))
+        if columns and r.random() < 0.3:
+            items.append("unique %s(%s)" % (r.choice(["", "nulls not distinct "]), ", ".join(map(quoted, r.sample([c for c, _ in columns], 1)))))
+        out.append("create table %s (%s)%s" % (full, ", ".join(items), r.choice(["", "", " with (fillfactor=60)"])))
+        for _ in range(r.choice([0, 1, 5, 20]) if columns else 0):
+            out.append("insert into %s values (%s)" % (full, ", ".join("null" if r.random() < 0.15 else VALUES[of](r) for _, of in columns)))
+    return out
+
+
+LOOKS = [
+    "select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema' order by 1",
+    """select n.nspname, c.relname, coalesce(c.reloptions::text, ''), a.attname, format_type(a.atttypid, a.atttypmod) || coalesce(' ' || a.attcollation::regcollation::text, ''), a.attnotnull, pg_get_expr(d.adbin, d.adrelid)
+       from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 left join pg_attrdef d on d.adrelid = c.oid and d.adnum = a.attnum
+       where c.relkind = 'r' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, a.attnum""",
+    """select n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid), coalesce((select reloptions::text from pg_class x where x.oid = c.conindid), '')
+       from pg_constraint c join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
+]
+
+
+def clear(cur):
+    cur.execute("reset timezone; reset datestyle")
+    for (s,) in cur.execute(LOOKS[0]).fetchall():
+        cur.execute("drop schema %s cascade" % quoted(s))
+    cur.execute("create schema public")
+
+
+def same(cur, x, y):
+    """A default that's the same value, written in another way, is as good."""
+    if x == y:
+        return True
+    if len(x) != 7 or x[:6] != y[:6] or None in (x[6], y[6]):
+        return False
+    return cur.execute("select (%s) is not distinct from (%s)" % (x[6], y[6])).fetchone()[0]
+
+
+def rows(cur, table):
+    with cur.copy("copy %s to stdout" % table) as c:
+        return sorted(b"".join(bytes(x) for x in c).split(b"\n"))
+
+
+def run(*args):
+    p = subprocess.run(args, capture_output=True)
+    return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
+
+
+def main():
+    seed, count, marrow = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+    first = psycopg.connect("host=127.0.0.1 user=postgres dbname=first options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
+    second = psycopg.connect("host=127.0.0.1 user=postgres dbname=second options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
+    wrong = tables = lines = refused = unsupported = 0
+    folder = "/tmp/dumps"
+    os.makedirs(folder, exist_ok=True)
+    for i in range(count):
+        r = random.Random("%d %d" % (seed, i))
+        clear(first), clear(second)
+        kept = []
+        for s in database(r):
+            try:
+                first.execute(s)
+                kept.append(s)
+            except psycopg.Error:
+                pass
+        first.execute("set timezone = 'UTC'; set datestyle = 'ISO, MDY'")
+        old, new, script, again = ("%s/%d-%s" % (folder, i, x) for x in ["old.db", "new.db", "a.sql", "b.sql"])
+        with open(script + ".in", "w", encoding="utf-8", newline="") as f:
+            f.write(";\n".join(kept) + ";\n")
+        faults = []
+        status, _, err = run(marrow, "--collation", r.choice(["unicode", "C", "sv", "und-u-kn"]), "load", old, script + ".in")
+        if status != 0 and "not supported yet" in err:
+            unsupported += 1
+            continue
+        if status != 0:
+            refused += 1
+            print("--- %d: Marrow refused what stock took: %s" % (i, err.strip()))
+            continue
+        for what in [("dump", old, script), ("load", new, script), ("dump", new, again)]:
+            status, _, err = run(marrow, *what)
+            if status != 0 or err:
+                faults.append("%s: %s" % (what[0], err.strip()))
+        if not faults and open(script, "rb").read() != open(again, "rb").read():
+            faults.append("dumped again, it's different")
+        if not faults:
+            status, _, err = run("psql", "-qX", "-h", "127.0.0.1", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-f", script, "second")
+            if status != 0 or err:
+                faults.append("psql: " + err.strip())
+        if not faults:
+            for q in LOOKS:
+                a, b = first.execute(q).fetchall(), second.execute(q).fetchall()
+                faults += ["stock has %r\n  the dump %r" % (x, y) for x, y in zip(a, b) if not same(first, x, y)] + (["%d and %d rows" % (len(a), len(b))] if len(a) != len(b) else [])
+            for s, t in sorted({(x[0], x[1]) for x in first.execute(LOOKS[1]).fetchall()}):
+                name = quoted(s) + "." + quoted(t)
+                a, b = rows(first, name), rows(second, name)
+                tables, lines = tables + 1, lines + len(a) - 1
+                if a != b:
+                    faults.append("rows of %s: %r" % (name, [x for x in zip(a, b) if x[0] != x[1]][:3]))
+        if faults:
+            wrong += 1
+            print("--- %d\n%s" % (i, "\n".join(faults)))
+    print("%d databases with %d tables and %d rows: %d differ, %d refused, %d use what we don't support yet" % (count, tables, lines, wrong, refused, unsupported))
+    sys.exit(1 if wrong or refused or lines < count or unsupported * 10 > count else 0)
+
+
+main()
