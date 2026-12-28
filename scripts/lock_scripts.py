@@ -2,6 +2,8 @@
 
 JOBS = ["create table jobs (id int primary key, done bool not null default false, who text)", "insert into jobs (id) select i from generate_series(1, 6) i"]
 PAIR = ["create table a (id int primary key, b int, n int)", "create table b (id int primary key, t text)", "insert into b values (1, 'one'), (2, 'two'), (3, 'three')", "insert into a values (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, null, 40)"]
+KEYS = ["create table k (id int primary key, e int unique, n int, p int)", "create unique index on k (p) where p > 0", "create unique index on k ((n + 100))", "insert into k values (1, 10, 1, 1), (2, 20, 2, 2), (3, null, 3, 3)"]
+REFERS = KEYS + ["create table r (id int primary key, e int references k (e))"]
 LOOSE = ["create table l (x int, y text)", "insert into l values (1, 'a'), (2, 'b'), (2, 'b')"]
 
 CHOSEN = [
@@ -69,10 +71,26 @@ CHOSEN = [
     # rows that refer to one that's locked
     ["create table p (id int primary key, x int)", "create table c (id int primary key, p int references p on delete cascade)", "insert into p values (1, 1), (2, 2)", "begin", "select id from p where id = 1 for update", "@2 insert into c values (1, 2)", "@2 insert into c values (2, 1)", "commit", "begin", "select id from p where id = 1 for no key update", "@2 insert into c values (3, 1)", "commit",
      "begin", "@2 begin", "@2 insert into c values (4, 1)", "select id from p where id = 1 for no key update nowait", "select id from p where id = 1 for update nowait", "rollback", "select id from p where id = 1 for update", "@2 commit", "select count(*) from c"],
+    # FOR KEY SHARE goes on beside a change that leaves the keys alone, and sees what was there before
+    KEYS + ["begin", "update k set n = 11, p = 0 where id = 1", "update k set n = n + 1 where id = 1", "@2 begin", "@2 select * from k order by id for key share", "@2 select * from k order by id for key share nowait", "@2 select id from k order by id for share skip locked", "commit", "@2 select * from k order by id for key share", "@3 update k set n = 5 where id = 2", "@3 update k set e = 21 where id = 2", "@2 commit", "select * from k order by id"],
+    KEYS + ["begin", "update k set e = 11 where id = 1", "@2 select * from k order by id for key share", "commit", "begin", "update k set e = 12 where id = 1", "@2 select * from k order by id for key share", "rollback", "begin", "update k set e = 13 where id = 1", "@2 select id from k order by id for key share skip locked", "@2 select id from k where id = 1 for key share nowait", "update k set e = 11 where id = 1", "@2 select id from k where id = 1 for key share nowait", "commit"],
+    KEYS + ["begin", "update k set e = e where id = 1", "@2 select * from k where id = 1 for key share nowait", "update k set e = 30 where id = 3", "@2 select * from k where id = 3 for key share", "commit", "begin", "update k set e = null where id = 3", "@2 select * from k where e = 30 for key share", "commit"],
+    KEYS + ["begin", "update k set id = 7 where id = 1", "@2 select * from k where n = 1 for key share", "commit", "begin", "delete from k where id = 7", "@2 select * from k where n = 1 for key share", "rollback", "begin", "delete from k where id = 7", "insert into k values (7, 10, 1, 1)", "@2 select * from k where n = 1 for key share", "commit"],
+    KEYS + ["begin", "select id from k where id = 1 for key share", "@2 delete from k where id = 1", "rollback", "begin", "select id from k where id = 2 for key share", "@2 update k set id = 8 where id = 2", "rollback", "begin", "select id from k where id = 3 for key share", "@2 update k set e = 1 where id = 3", "@3 select id from k where id = 3 for update nowait", "rollback"],
+    KEYS + ["begin", "select id from k where id = 1 for update", "@2 select id from k where id = 1 for key share", "commit", "begin", "select id from k where id = 1 for key share", "@2 select id from k where id = 1 for no key update nowait", "@2 select id from k where id = 1 for update nowait", "@2 select id from k where id = 1 for update", "commit"],
+    # one snapshot: what's changed since doesn't matter to FOR KEY SHARE unless it's a key
+    KEYS + ["begin isolation level repeatable read", "select * from k order by id", "@2 update k set n = 12 where id = 1", "@2 update k set n = 13 where id = 1", "@3 begin", "@3 update k set n = 14 where id = 1", "select * from k where id = 1 for key share", "@3 commit", "select * from k where id = 1 for key share", "@2 update k set e = 21 where id = 2", "select * from k where id = 2 for key share", "rollback",
+     "begin isolation level repeatable read", "select count(*) from k", "@2 delete from k where id = 3", "select * from k where id = 3 for key share", "rollback", "begin isolation level repeatable read", "select count(*) from k", "@2 update k set n = 0 where id = 1", "select * from k where id = 1 for key share", "select * from k where id = 1 for share", "rollback"],
+    # a savepoint gives up the entries too
+    KEYS + ["begin", "savepoint s", "select id from k where id = 1 for key share", "@2 update k set e = 11 where id = 1", "rollback to s", "@2 update k set e = 10 where id = 1", "commit", "begin", "select id from k order by id for key share skip locked", "@2 begin", "@2 update k set n = n + 1", "@2 update k set e = e + 1 where id = 2", "commit", "@2 commit", "select * from k order by id"],
+    # rows that refer by another key than the primary one
+    REFERS + ["begin", "select id from k where id = 1 for update", "@2 insert into r values (1, 10)", "commit", "begin", "select id from k where id = 1 for no key update", "@2 insert into r values (2, 10)", "@2 insert into r values (3, 20)", "commit", "begin", "@2 begin", "@2 insert into r values (4, 20)", "select id from k order by id for update skip locked", "select id from k where id = 2 for no key update nowait", "select id from k where id = 2 for key share nowait", "select id from k where id = 2 for update nowait", "rollback", "@2 rollback"],
+    REFERS + ["begin", "insert into r values (1, 10)", "@2 select id, n from k where id = 1 for update", "update k set n = n + 1 where id = 1", "commit", "select * from r"],
+    REFERS + ["begin", "select id from k where id = 1 for update", "@2 insert into r values (1, 10)", "update k set e = 15 where id = 1", "commit", "begin", "savepoint s", "select id from k for update", "@2 insert into r values (2, 20)", "rollback to s", "commit", "select * from r order by id"],
     LOOSE + ["begin", "select * from l where x = 2 limit 1 for update", "@2 select * from l order by x for update skip locked", "@2 update l set y = 'c' where x = 1", "commit", "select * from l order by x"],
 ]
 
-LOCKS = ["for update"] * 4 + ["for no key update"] * 2 + ["for share"] * 3
+LOCKS = ["for update"] * 4 + ["for no key update"] * 2 + ["for share"] * 3 + ["for key share"] * 3
 
 
 def lock(r, of=()):
@@ -121,16 +139,20 @@ def change(r):
         return "update t set b = b + 5 where a = (select a from t where %s order by a limit 1 %s) returning a, b" % (where, lock(r))
     if k < 0.8:
         return "insert into t values (%d, %d, 'x') on conflict (a) do %s" % (r.randint(1, 5), r.randint(1, 5), r.choice(["nothing", "update set b = excluded.b", "update set b = excluded.b where t.b > 2"]))
-    if k < 0.9:
+    if k < 0.86:
         return "update v set d = d + 1 where a = %d" % r.randint(1, 5)
+    if k < 0.9:
+        return "update v set e = %s where a = %d" % (r.choice(["e + 100", "e - 100", "e", "null"]), r.randint(1, 5))
+    if k < 0.95:
+        return "insert into f values (%d)" % (r.randint(1, 5) * 10)
     return "update u set y = y + 1 where x = %d" % r.randint(1, 3)
 
 
 def script(r):
-    out = ["create table t (a int primary key, b int, c text)", "create table u (x int, y int)", "create table v (a int primary key, d int)"]
+    out = ["create table t (a int primary key, b int, c text)", "create table u (x int, y int)", "create table v (a int primary key, d int, e int unique)", "create table f (x int references v (e))"]
     if r.random() < 0.3:
         out.append("create index on t (b)")
-    out += ["insert into t select i, i % 4 + 1, case when i % 2 = 0 then 'x' else 'y' end from generate_series(1, 5) i", "insert into u values (1, 1), (2, 2), (3, 3)", "insert into v select i, i from generate_series(1, 5) i"]
+    out += ["insert into t select i, i % 4 + 1, case when i % 2 = 0 then 'x' else 'y' end from generate_series(1, 5) i", "insert into u values (1, 1), (2, 2), (3, 3)", "insert into v select i, i, i * 10 from generate_series(1, 5) i"]
     for _ in range(r.randint(8, 25)):
         k = r.random()
         if k < 0.5:
@@ -148,4 +170,4 @@ def script(r):
         out.append("@%d %s" % (r.randint(1, 3), s))
     # Whoever still waits is let go one by one.
     out += ["@%d rollback" % i for _ in range(3) for i in (1, 2, 3)]
-    return out + ["select * from t order by a", "select * from u order by x, y"]
+    return out + ["select * from t order by a", "select * from u order by x, y", "select * from v order by a", "select * from f order by x"]
