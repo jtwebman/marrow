@@ -29,6 +29,7 @@ import merge_scripts
 import moved_scripts
 import prepared_scripts
 import regex_scripts
+import select_scripts
 import sequence_scripts
 import advice_scripts
 import chance_scripts
@@ -620,6 +621,7 @@ KINDS = {
     "system": (system_scripts, 0),
     "regex": (regex_scripts, 2),
     "conflicts": (conflict_scripts, 3),
+    "selects": (select_scripts, 3),
     "changes": (change_scripts, 3),
     "merge": (merge_scripts, 3),
     "foreign": (foreign_scripts, 3),

@@ -457,7 +457,7 @@ def select(n):
         raise Unknown("select")
     locks = []
     for lock in n["lockingClause"] or []:
-        strength = ["", "key-share", "share", "no-key-update", "update"][int(lock["strength"])]
+        strength = STRENGTHS[int(lock["strength"])]
         locks.append(":lock " + group(strength, sources("of", lock["lockedRels"]), ["", ":skip", ":nowait"][int(lock["waitPolicy"])]))
     op = int(n["op"])
     if op:
@@ -723,16 +723,18 @@ def assigned(items):
     return sets
 
 
+STRENGTHS = ["", "key-share", "share", "no-key-update", "update"]
+
+
 def on_conflict(n):
     if not n:
         return ""
-    if n["action"] == "3":
-        raise Unknown("on conflict do select")
     target = []
     if n["infer"]:
         x = n["infer"]
         target = [":constraint " + word(x["conname"])] if x["conname"] is not None else [keys("keys", x["indexElems"]), optional("where", x["whereClause"])]
-    action = [":do-update", *assigned(n["targetList"]), optional("where", n["whereClause"])] if n["action"] == "2" else [":do-nothing"]
+    action = [["", ":do-nothing", ":do-update", ":do-select"][int(n["action"])], *assigned(n["targetList"] or []), STRENGTHS[int(n["lockStrength"])]]
+    action.append(optional("where", n["whereClause"]))
     return group("on-conflict", *target, *action) + at(n)
 
 
