@@ -1145,6 +1145,8 @@ def allowed(statement, a, b, before, script):
         return "a constant that doesn't fit is told at PREPARE"
     if statement.startswith("prepare ") and a.startswith("err\t42704") and b.startswith("err\t42P01"):
         return "the first of two mistakes"
+    if a.startswith(("err\t23514\tvalue for domain", "err\t23502\tdomain")) and b.replace("domain public.", "domain ") == a:
+        return "a type's name with its schema"
     if a.startswith("err\t23514\tvalue for domain") and b.startswith("err\t40001") and re.search(r"(?m)^(@\d )?alter domain", script):
         return "a domain that others changed after the snapshot"
     if statement.startswith("alter domain") and a.startswith("err") and re.sub(r'column "[^"]*"( of table "[^"]*")?', "", a) == re.sub(r'column "[^"]*"( of table "[^"]*")?', "", b):

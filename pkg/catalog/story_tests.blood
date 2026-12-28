@@ -47,8 +47,11 @@ priv enum Ruled { No, Unproven, Yes }
 /// The sequences are those that belong to no table, and `marks` tells which one of that name it is.
 priv struct World { schemas: Vec<str>, tables: Map<str, Kept>, sequences: Vec<str>, marks: Map<str, u64>, types: Vec<Kind> = [] }
 
-/// An enum, and the mark that it keeps under any name.
-priv struct Kind { name: str, mark: u64, labels: Vec<str> }
+/// An enum, or a domain over the enum with the mark `over`. The mark is its own under any name.
+priv struct Kind { name: str, mark: u64, labels: Vec<str> = [], over: u64 = 0, ruled: bool = false }
+
+/// As `types_once` tells it.
+priv fn Kind.text(k: Kind) -> str { if k.over == 0 { "${k.name}(${std.text.join(k.labels, " ")})" } else { "${k.name}(${if k.ruled { "n_check r" } else { "n_check" }})" } }
 
 priv fn new_world() -> World { World { schemas: ["public"], tables: Map.new<str, Kept>(), sequences: [], marks: Map.new<str, u64>() } }
 
@@ -75,6 +78,10 @@ priv enum Ddl {
     DropType { schema: str, maybe: bool, cascade: bool }
     AddLabel { schema: str, label: str, maybe: bool }
     RenameLabel { schema: str, from: str, to: str }
+    NewDomain { schema: str, mark: u64 }
+    DropDomain { schema: str, maybe: bool, cascade: bool }
+    /// Puts a rule on it, or takes it away.
+    RuleDomain { schema: str, on: bool }
     AddRules { schema: str, name: str }
     ProveRules { schema: str, name: str }
     DropRules { schema: str, name: str }
@@ -99,6 +106,7 @@ priv fn shape_text(shape: u64) -> str {
         4 => "(a int primary key, b text, c serial)"
         5 => "(a int primary key, b text, c int default nextval('s.q'))"
         7 => "(a int primary key, b text, c s.m default 'x', d s.m[] not null, unique (c, a), check (c <> 'y' or a > -9), check ('x'::s.m::text <> b))"
+        11 => "(a int primary key, b text, c s.n)"
         9 => "(a int, b text, c s.m default 'x', d s.m[], primary key (a, c))"
         _ => "(a int primary key, b text collate \"sv-x-icu\" default '${long_text(3)}', unique (b), unique (b, a))"
     }
@@ -137,6 +145,9 @@ priv fn Ddl.text(d: Ddl) -> str {
         .DropType { schema, maybe, cascade } => "drop type ${if maybe { "if exists " } else { "" }}$schema.m${if cascade { " cascade" } else { "" }}"
         .AddLabel { schema, label, maybe } => "alter type $schema.m add value ${if maybe { "if not exists " } else { "" }}'$label' before 'y'"
         .RenameLabel { schema, from, to } => "alter type $schema.m rename value '$from' to '$to'"
+        .NewDomain { schema, .. } => "create domain $schema.n as s.m default 'x' check (value <> 'y')"
+        .DropDomain { schema, maybe, cascade } => "drop domain ${if maybe { "if exists " } else { "" }}$schema.n${if cascade { " cascade" } else { "" }}"
+        .RuleDomain { schema, on } => "alter domain $schema.n ${if on { "add constraint r check (value is not null) not valid" } else { "drop constraint r" }}"
         .Comment { schema, name, column, text } => "comment on ${if column == "" { "table $schema.$name" } else { "column $schema.$name.$column" }} is '$text'"
         .NewIndex { schema, table, name, kind, maybe } => "create ${if kind == 2 { "unique " } else { "" }}index ${if maybe { "if not exists " } else { "" }}$name on $schema.$table ${index_text(kind)}"
         .DropIndex { schema, name, maybe } => "drop index ${if maybe { "if exists " } else { "" }}$schema.$name"
@@ -180,7 +191,10 @@ priv const OF_TYPE: u64 = 7
 /// The same with the type in the primary key, which goes along.
 priv const KEY_OF_TYPE: u64 = 9
 priv const WITHOUT_KEY: u64 = 10
-/// The kind of index that only such a table can have.
+/// A table with a column of a domain, and what it becomes when that goes.
+priv const OF_DOMAIN: u64 = 11
+priv const WITHOUT_DOMAIN: u64 = 12
+/// The kind of index that only tables with a type's values can have.
 priv const OF_TYPE_ONLY: u64 = 3
 
 priv fn World.type_at(w: World, name: str) -> Option<u64> {
@@ -188,9 +202,13 @@ priv fn World.type_at(w: World, name: str) -> Option<u64> {
     .None
 }
 
-/// Drops a type. False if a table needs it.
+/// Drops a type. False if a table or a domain needs it.
 priv fn World.drop_type(mut w: World, i: u64, cascade: bool) -> bool {
     let mark = w.types[i].mark
+    let over: Vec<u64> = []
+    for x in w.types { if x.over == mark { over.push(x.mark) } }
+    if !over.is_empty() && !cascade { return false }
+    for m in over { if w.types.find_index({ x => x.mark == m }) is .Some(at) { let _ = w.drop_type(at, true) } }
     for name in w.tables.keys_view().to_vec() {
         let .Some(t) = w.tables.get_cloned(name) else { continue }
         if t.kind != mark { continue }
@@ -199,7 +217,7 @@ priv fn World.drop_type(mut w: World, i: u64, cascade: bool) -> bool {
             t.rekeyed = .Some(false)
             for k in 0..t.given.len() { t.given[k] = .None }
         }
-        w.tables.insert(name.clone(), Kept { shape: if t.shape == OF_TYPE { WITHOUT_TYPE } else { WITHOUT_KEY }, kind: 0, indexes: t.indexes.filter { x => x.1 != OF_TYPE_ONLY }, ..t })
+        w.tables.insert(name.clone(), Kept { shape: match t.shape { OF_TYPE => WITHOUT_TYPE, OF_DOMAIN => WITHOUT_DOMAIN, _ => WITHOUT_KEY }, kind: 0, indexes: t.indexes.filter { x => x.1 != OF_TYPE_ONLY }, ..t })
     }
     w.types = w.types.filter { x => x.mark != mark }
     true
@@ -230,9 +248,11 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
                 if !cascade { return "2BP01" }
                 let _ = w.drop_sequence("$name.q", true)
             }
-            if w.type_at("$name.m") is .Some(i) {
-                if !cascade { return "2BP01" }
-                let _ = w.drop_type(i, true)
+            for x in ["$name.m", "$name.n"] {
+                if w.type_at(x) is .Some(i) {
+                    if !cascade { return "2BP01" }
+                    let _ = w.drop_type(i, true)
+                }
             }
             w.schemas = w.schemas.filter { x => x != name }
         }
@@ -240,9 +260,10 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
             if !w.schemas.contains(schema) { return "3F000" }
             if maybe && w.tables.contains("$schema.$name") { return "ok" }
             if shape is 7 | 9 && w.type_at("s.m").is_none() { return if w.schemas.contains("s") { "42704" } else { "3F000" } }
+            if shape == OF_DOMAIN && w.type_at("s.n").is_none() { return if w.schemas.contains("s") { "42704" } else { "3F000" } }
             if w.tables.contains("$schema.$name") { return "42P07" }
             if shape == 5 && !w.sequences.contains("s.q") { return "42P01" }
-            w.tables.insert("$schema.$name", Kept { shape, rows: Map.new<u64, RowText>(), takes: if shape == 5 { "s.q" } else { "" }, kind: if shape is 7 | 9 && w.type_at("s.m") is .Some(i) { w.types[i].mark } else { 0 } })
+            w.tables.insert("$schema.$name", Kept { shape, rows: Map.new<u64, RowText>(), takes: if shape == 5 { "s.q" } else { "" }, kind: if shape is 7 | 9 | OF_DOMAIN && w.type_at(if shape == OF_DOMAIN { "s.n" } else { "s.m" }) is .Some(i) { w.types[i].mark } else { 0 } })
         }
         .AddColumn { schema, name, maybe, given } => {
             let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
@@ -291,7 +312,7 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
             for name in w.tables.keys_view().to_vec() { if w.tables.get_cloned(name) is .Some(t) && t.takes == "$from.q" { w.tables.insert(name.clone(), Kept { takes: "$to.q", ..t }) } }
             for i in 0..w.sequences.len() { if w.sequences[i] == "$from.q" { w.sequences[i] = "$to.q" } }
             if w.marks.remove("$from.q") is .Some(mark) { w.marks.insert("$to.q", mark) }
-            if w.type_at("$from.m") is .Some(i) { w.types[i].name = "$to.m" }
+            for x in ["m", "n"] { if w.type_at("$from.$x") is .Some(i) { w.types[i].name = "$to.$x" } }
         }
         .AddRules { schema, name } => {
             let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
@@ -348,7 +369,7 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
         .NewIndex { schema, table, name, kind, maybe } => {
             if !w.schemas.contains(schema) { return "3F000" }
             let .Some(t) = w.tables.get_cloned("$schema.$table") else { return "42P01" }
-            if kind == OF_TYPE_ONLY && !(t.shape is 7 | 9) { return if t.shape is 0 | 2 | 3 | 8 | 10 { "42703" } else { "22P02" } }
+            if kind == OF_TYPE_ONLY && !(t.shape is 7 | 9 | OF_DOMAIN) { return if t.shape is 0 | 2 | 3 | 8 | 10 | WITHOUT_DOMAIN { "42703" } else { "22P02" } }
             if w.table_of(schema, name).is_some() { return if maybe { "ok" } else { "42P07" } }
             t.indexes.push((name.clone(), kind))
             w.tables.insert("$schema.$table", t)
@@ -380,6 +401,23 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
             if !w.schemas.contains(schema) { return if maybe { "ok" } else { "3F000" } }
             let .Some(i) = w.type_at("$schema.m") else { return if maybe { "ok" } else { "42704" } }
             if !w.drop_type(i, cascade) { return "2BP01" }
+        }
+        .NewDomain { schema, mark } => {
+            if !w.schemas.contains(schema) { return "3F000" }
+            let .Some(i) = w.type_at("s.m") else { return if w.schemas.contains("s") { "42704" } else { "3F000" } }
+            if w.type_at("$schema.n").is_some() { return "42710" }
+            w.types.push(Kind { name: "$schema.n", mark, over: w.types[i].mark })
+        }
+        .DropDomain { schema, maybe, cascade } => {
+            if !w.schemas.contains(schema) { return if maybe { "ok" } else { "3F000" } }
+            let .Some(i) = w.type_at("$schema.n") else { return if maybe { "ok" } else { "42704" } }
+            if !w.drop_type(i, cascade) { return "2BP01" }
+        }
+        .RuleDomain { schema, on } => {
+            if !w.schemas.contains(schema) { return "3F000" }
+            let .Some(i) = w.type_at("$schema.n") else { return "42704" }
+            if w.types[i].ruled == on { return if on { "42710" } else { "42704" } }
+            w.types[i].ruled = on
         }
         .AddLabel { schema, label, maybe } => {
             if !w.schemas.contains(schema) { return "3F000" }
@@ -625,13 +663,17 @@ pub fn Story.choose(mut st: Story) -> Ddl {
     let maybe = st.r.below(4) == 0
     let own = HOMES[1 + st.r.below(2)].clone()
     let index = INDEXES[st.r.below(2)].clone()
-    match st.r.below(52) {
+    match st.r.below(62) {
         38 | 39 | 40 | 41 => .NewType { schema: if st.r.below(3) > 0 { "s" } else { schema }, mark: st.r.next() | 1 }
         42 | 43 => .DropType { schema: if st.r.below(2) == 0 { "s" } else { schema }, maybe, cascade: st.r.below(3) > 0 }
         44 => .AddLabel { schema, label: ["n", "o"][st.r.below(2)].clone(), maybe }
         45 => if st.r.below(2) == 0 { .RenameLabel { schema, from: "w", to: "v" } } else { .RenameLabel { schema, from: "v", to: "w" } }
         46 | 47 => .NewTable { schema, name, shape: if st.r.below(2) == 0 { OF_TYPE } else { KEY_OF_TYPE }, maybe }
         48 | 49 => .DropKey { schema, name }
+        52 | 53 | 54 => .NewDomain { schema: if st.r.below(3) > 0 { "s" } else { schema }, mark: st.r.next() | 1 }
+        55 => .DropDomain { schema: if st.r.below(2) == 0 { "s" } else { schema }, maybe, cascade: st.r.below(3) > 0 }
+        56 | 57 => .RuleDomain { schema, on: st.r.below(3) > 0 }
+        58 | 59 | 60 | 61 => .NewTable { schema, name, shape: OF_DOMAIN, maybe }
         50 | 51 => .AddKey { schema, name }
         32 | 33 | 34 => .AddRules { schema, name }
         35 | 36 => .ProveRules { schema, name }
@@ -738,7 +780,7 @@ pub fn Story.go_on(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWrit
                 st.count("ok")
                 if job.ddl is .AddColumn { .. } | .DropColumn { .. } | .RenameColumn { .. } | .Move { .. } | .RenameSchema { .. } | .Comment { .. } { st.count("altered") }
                 if job.ddl is .AddRules { .. } | .ProveRules { .. } | .DropRules { .. } { st.count("ruled") }
-                if job.ddl is .DropType { cascade: true, .. } { for x in see.tables.keys_view() { if see.tables.get_cloned(x) is .Some(t) && t.shape is 8 | 10 { st.count("lost") } } }
+                if job.ddl is .DropType { cascade: true, .. } | .DropDomain { cascade: true, .. } { for x in see.tables.keys_view() { if see.tables.get_cloned(x) is .Some(t) && t.shape is 8 | 10 | WITHOUT_DOMAIN { st.count("lost") } } }
                 return
             }
             .Refused { error } => {
@@ -974,19 +1016,21 @@ priv fn is_shape(t: Table, shape: u64, added: [str], given: [Option<str>], rules
         4 => ["${n}_a_not_null", "${n}_c_not_null"]
         7 => ["${n}_check", "${n}_b_check", "${n}_a_not_null", "${n}_d_not_null", "${n}_c_a_key"]
         9 => ["${n}_a_not_null", "${n}_c_not_null"]
-        5 | 6 | 8 | 10 => ["${n}_a_not_null"]
+        5 | 6 | 8 | 10 | OF_DOMAIN | WITHOUT_DOMAIN => ["${n}_a_not_null"]
         _ => ["${n}_a_not_null", "${n}_b_key", "${n}_b_a_key"]
     }
     let base: u64 = match shape { 0 | 2 | 3 => 2, 7 | 8 | 9 | 10 => 4, _ => 3 }
     if shape is 8 | 10 && !(t.columns[2].is_dropped && t.columns[3].is_dropped && t.enums.is_empty()) { return false }
+    if shape == OF_DOMAIN && !(t.columns[2].of is .Enum(_) && t.columns[2].domain != 0 && t.enums.len() == 1 && t.domains.len() == 1) { return false }
+    if shape == WITHOUT_DOMAIN && !(t.columns[2].is_dropped && t.enums.is_empty() && t.domains.is_empty()) { return false }
     if shape is 7 | 9 && !(t.columns[2].of is .Enum(_) && t.columns[3].of is .Array(_) && t.enums.len() == 1) { return false }
     if t.columns.len() != base + added.len() { return false }
     for i in 0..added.len() { if t.columns[base + i].name != added[i] || t.columns[base + i].is_dropped != (added[i] == "") || !(added[i] == "") && t.columns[base + i].missing != given[i].clone().map({ move x => types.Value.Text(x) }) { return false } }
     let text = if shape == 2 { if t.rules[0].condition is .Some(w) { w.text.clone() } else { "" } } else if t.columns[if shape is 7 | 9 { 2u64 } else { base - 1 }].default is .Some(w) { w.view().text.clone() } else { "" }
-    let wanted: str = match shape { 0 | 6 | 8 | 10 => "", 7 | 9 => "'x'", 1 => "7", 4 => "nextval('${n}_c_seq'::regclass)", 5 => "nextval('s.q')", 2 => "(b <> '${long_text(2)}')", _ => "'${long_text(3)}'" }
+    let wanted: str = match shape { 0 | 6 | 8 | 10 | OF_DOMAIN | WITHOUT_DOMAIN => "", 7 | 9 => "'x'", 1 => "7", 4 => "nextval('${n}_c_seq'::regclass)", 5 => "nextval('s.q')", 2 => "(b <> '${long_text(2)}')", _ => "'${long_text(3)}'" }
     let sorts: str = match shape { 1 => "C", 3 => "sv-x-icu", _ => "default" }
     if t.columns[1].collation.name != sorts || t.columns[0].collation != types.default_collation("de") { return false }
-    names == want && text == wanted && t.columns[0].not_null && t.key().is_some() == keyed && t.trees().len() == [1u64, 2, 2, 3, 1, 1, 1, 2, 1, 1, 1][shape] + t.indexes.len() + (if rules == .No { 0 } else { 1 })
+    names == want && text == wanted && t.columns[0].not_null && t.key().is_some() == keyed && t.trees().len() == [1u64, 2, 2, 3, 1, 1, 1, 2, 1, 1, 1, 1, 1][shape] + t.indexes.len() + (if rules == .No { 0 } else { 1 })
 }
 
 /// That `v` sees exactly this world, however its tables are found.
@@ -1026,7 +1070,7 @@ priv fn assert_shows(s: store.Store, mut w: store.Worker, mut pw: store.PageWrit
     for (full, t) in world.tables.entries() { if t.shape == 4 { sequences.push("${full}_c_seq") } }
     sequences.sort()
     let kinds: Vec<str> = []
-    for x in world.types { kinds.push("${x.name}(${std.text.join(x.labels, " ")})") }
+    for x in world.types { kinds.push(x.text()) }
     kinds.sort()
     let known = loop { match try types_once(s, mut w, v, mut r) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
     expect("the types", std.text.join(known, " "), std.text.join(kinds, " "))?
@@ -1089,21 +1133,40 @@ priv fn types_once(s: store.Store, mut w: store.Worker, v: store.View, mut r: Re
         let (rows, users, uses): (u64, u64, u64) = (0, 0, 0)
         for (schema, home) in r.schemas(s, mut w, v)? {
             for (id, name) in r.types_in(s, mut w, v, schema)? {
-                let .Some(e) = r.enum_with(s, mut w, v, id)? else { return ["$name has no row"] }
-                if e.name != name || e.schema != home { return ["$name is another one"] }
-                let labels: Vec<str> = []
-                for l in e.labels { labels.push(l.name.clone()) }
-                rows += 1 + labels.len()
-                for (table, _, need) in r.needs(s, mut w, v, id)? {
-                    let .Some(t) = r.table_at(s, mut w, v, table)? else { return ["$name is used by nothing"] }
-                    if !(need is .Type) || !t.enum_ids().contains(id) { return ["$name isn't used as it says"] }
+                let .Some(own) = r.own_type(s, mut w, v, id)? else { return ["$name has no row"] }
+                if own.name() != name || own.schema() != home { return ["$name is another one"] }
+                let parts: Vec<str> = []
+                match own.of {
+                    .Enum(e) => for l in e.labels { parts.push(l.name.clone()) }
+                    .Domain(d) => {
+                        for x in d.rules {
+                            parts.push(x.name.clone())
+                            if r.item(s, mut w, v, rule_name_key(schema, x.name, id))?.is_none() { return ["$name's ${x.name} isn't found by its name"] }
+                            let .Some(back) = r.item(s, mut w, v, home_key(x.id))? else { return ["$name's ${x.name} isn't found by its number"] }
+                            if back.number(0)? != id { return ["$name's ${x.name} is said to be another's"] }
+                        }
+                        if d.default is .None { return ["$name lost its default"] }
+                        rows += 1
+                        uses += types_under(d).len()
+                    }
+                }
+                rows += 1 + parts.len()
+                for (user, _, need) in r.needs(s, mut w, v, id)? {
+                    let of = if need is .Domain {
+                        let .Some(OwnType { of: .Domain(d), .. }) = r.own_type(s, mut w, v, user)? else { return ["$name is used by no domain"] }
+                        types_under(d)
+                    } else {
+                        let .Some(t) = r.table_at(s, mut w, v, user)? else { return ["$name is used by nothing"] }
+                        t.type_ids()
+                    }
+                    if !(need is .Type | .Domain) || !of.contains(id) { return ["$name isn't used as it says"] }
                     users += 1
                 }
-                out.push("$home.$name(${std.text.join(labels, " ")})")
+                out.push("$home.$name(${std.text.join(parts, " ")})")
             }
             for (table, _) in r.tables(s, mut w, v, schema)? {
                 let .Some(t) = r.table_at(s, mut w, v, table)? else { return ["a table without a row"] }
-                uses += t.enum_ids().len()
+                uses += t.type_ids().len()
             }
         }
         let (all, names) = (r.kept_items(s, mut w, v, [10u8])?.len(), r.kept_items(s, mut w, v, [11u8])?.len())

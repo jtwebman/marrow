@@ -117,6 +117,77 @@ def own_types(r, schemas):
     return out
 
 
+RULES = {
+    "int": ["VALUE <> 77", "VALUE > -1000 or VALUE is null", "VALUE::text <> 'x''y'"], "text": ["VALUE <> 'no'", "length(VALUE) < 5000", "VALUE is distinct from E'a\\nb'"], "date": ["VALUE > '02/01/1066'", "VALUE <> '2026-05-06'::date"],
+    "timestamptz": ["VALUE <> '02/01/1999 01:30'", "VALUE > '1066-02-01 12:00+02'"], "numeric": ["VALUE <> 0.5"], "int[]": ["cardinality(VALUE) < 9", "VALUE[1] is distinct from 78"],
+}
+
+
+def domains(r, schemas, made):
+    """Statements that make a few domains, which can be over each other, or over one of the enums that were `made`."""
+    for kinds in (VALUES, DEFAULTS, CHECKS, FORMS, WORKED_OUT):
+        for of in [x for x in kinds if '"Dom ' in x]:
+            del kinds[of]
+    out = []
+    for i in range(r.choice([0, 0, 1, 2, 4])):
+        name = quoted(r.choice(schemas)) + "." + quoted("Dom %d" % i)
+        under = r.choice([x for x in list(RULES) + [m for m in VALUES if '"Mood ' in m and "[]" not in m] * 2])
+        said = "create domain %s as %s" % (name, under)
+        if under == "text" and r.random() < 0.5:
+            said += " collate " + quoted(r.choice(COLLATIONS))
+        if r.random() < 0.4:
+            said += " default " + r.choice(DEFAULTS.get(under, []) + [VALUES[under](r)])
+        rules = RULES.get(under) or ["VALUE is null or VALUE = VALUE::text::" + under]
+        for j in range(r.choice([0, 1, 1, 2])):
+            said += r.choice([" ", " constraint %s " % quoted("rule %d of it" % j)]) + "check (%s)" % r.choice(rules)
+        out.append(said + r.choice(["", "", "", " not null", " constraint \"it's there\" not null"]))
+        if r.random() < 0.3:
+            out.append("comment on domain %s is %s" % (name, literal(r.choice(TEXTS[1:]))))
+        value = VALUES[under]
+        many = lambda r, value=value, name=name: r.choice(["array[%s]::%s[]" % (value(r), name), "array[]::%s[]" % name])
+        RULES[name] = rules
+        VALUES.update({name: value, name + "[]": many})
+        DEFAULTS.update({name: ["%s::%s" % (value(r), name), "null"], name + "[]": ["array[%s::%s]" % (value(r), name)]})
+        CHECKS.update({name: ["%s is distinct from " + name.replace("%", "%%") + "'x' or true" if under == "text" else "(%s)::text <> 'x'"], name + "[]": ["cardinality(%s) < 90"]})
+        FORMS[name] = ["(%s is null)"]
+        WORKED_OUT[name] = ["%s"]
+    for of in [x for x in RULES if '"Dom ' in x]:
+        del RULES[of]
+    return out
+
+
+def altered_domains(r, schemas, made, sequences):
+    """Rules, defaults and other names, in between the changes to the tables that have the domains."""
+    out = []
+    for statement in made:
+        got = re.match(r"create domain (.*?\"Dom \d\") as (int|text|date|timestamptz|numeric|int\[\])\b", statement, re.S)
+        if not got:
+            continue
+        name, of = got[1], got[2]
+        for i in range(r.choice([0, 0, 1, 3])):
+            kind = r.random()
+            rule = "check (%s)" % r.choice(RULES[of])
+            if kind < 0.35:
+                out.append("alter domain %s add constraint %s %s%s" % (name, quoted("later %d" % i), rule, r.choice(["", " not valid", " not valid"])))
+                if r.random() < 0.3:
+                    out.append("comment on constraint %s on domain %s is 'it''s a rule'" % (quoted("later %d" % i), name))
+            elif kind < 0.5:
+                out.append("alter domain %s validate constraint %s" % (name, quoted("later %d" % (i - 1))))
+            elif kind < 0.7:
+                number = ["nextval(%s)" % literal(r.choice(sequences)[0])] * 2 if of == "int" and sequences else []
+                out.append("alter domain %s set default %s" % (name, r.choice(DEFAULTS.get(of, []) + number + [VALUES[of](r)])))
+            elif kind < 0.8:
+                out.append("alter domain %s %s" % (name, r.choice(["set not null", "drop not null", "drop default"])))
+            elif kind < 0.9:
+                out.append("alter domain %s rename to %s" % (name, quoted("Dom %s %d" % (len(out), i))))
+                name = name.rsplit(".", 1)[0] + "." + quoted("Dom %s %d" % (len(out) - 1, i))
+            else:
+                to = r.choice(schemas)
+                out.append("alter domain %s set schema %s" % (name, quoted(to)))
+                name = quoted(to) + "." + name.split('.', 1)[1]
+    return out
+
+
 def altered_types(r, schemas, made):
     """More labels, and other names for labels and types, in between the changes to the tables that have them."""
     out = []
@@ -225,6 +296,7 @@ def database(r):
     out = ["set timezone = '%s'" % r.choice(ZONES), "set datestyle = '%s'" % r.choice(ORDERS)]
     schemas = ["public"] + r.sample(["s", "Other one", "ünï"], r.choice([0, 0, 1, 2]))
     types = own_types(r, schemas)
+    types += domains(r, schemas, types)
     out += ["create schema " + quoted(s) for s in schemas[1:]] + types
     made = sequences(r, schemas)
     out += [s for _, s in made]
@@ -281,6 +353,7 @@ def database(r):
             if of == "own" and r.random() < 0.3:
                 out.append("select setval(pg_get_serial_sequence(%s, %s), %d)" % (literal(full), literal(c), r.randint(1, 60)))
         known.append((full, columns))
+    out += altered_domains(r, schemas, types, made)
     out += alterations(r, known, keyed) if known else []
     out += altered_types(r, schemas, types)
     for full, _ in made:
@@ -307,6 +380,10 @@ LOOKS = [
        where d.classoid = 'pg_class'::regclass and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by 1, 2, 3""",
     """select n.nspname, t.typname, (select array_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid), obj_description(t.oid, 'pg_type')
        from pg_type t join pg_namespace n on n.oid = t.typnamespace where t.typtype = 'e' order by 1, 2""",
+    """select n.nspname, t.typname, format_type(t.typbasetype, t.typtypmod), t.typnotnull, t.typcollation::regcollation::text, obj_description(t.oid, 'pg_type'), t.typdefault
+       from pg_type t join pg_namespace n on n.oid = t.typnamespace where t.typtype = 'd' and n.nspname <> 'information_schema' order by 1, 2""",
+    """select n.nspname, t.typname, c.conname, c.convalidated, pg_get_constraintdef(c.oid), obj_description(c.oid, 'pg_constraint')
+       from pg_constraint c join pg_type t on t.oid = c.contypid join pg_namespace n on n.oid = t.typnamespace where n.nspname <> 'information_schema' order by 1, 2, 3""",
 ]
 
 
