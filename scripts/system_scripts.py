@@ -40,7 +40,50 @@ QUESTIONS = [
 CHANGES = ["drop table pg_class", "create index on pg_class (relname)", "truncate pg_class", "select nope from pg_class", "select * from pg_catalog.nope", "select relname from public.pg_class"]
 LOOK = f"select relname, relkind from pg_class where {OWN} order by 1, 2"
 
+SETTINGS = [
+    "select set_config('app.x', '1', false), current_setting('app.x')", "select current_setting('app.x', true), set_config('app.x', '2', false), current_setting('app.x')", "show app.x",
+    "select set_config('app.x', i::text, false), current_setting('app.x') from generate_series(1, 3) i", "select set_config('app.y', '1', true)", "select current_setting('app.y', true)",
+    "begin", "select set_config('app.y', '1', true)", "select current_setting('app.y')", "savepoint a", "select set_config('app.y', '2', false), set_config('app.z', '5', true)", "select current_setting('app.y'), current_setting('app.z')",
+    "rollback to a", "show app.y", "select current_setting('app.z', true)", "commit", "show app.y", "begin", "select set_config('app.x', 'gone', false)", "rollback", "show app.x",
+    "select set_config('app.x', 'kept', false), 1 / (x - 1) from (values (1)) v (x)", "show app.x",
+    "select set_config(null, '1', false)", "select set_config('app.x', null, false)", "select set_config('app.x', '3', null)", "select set_config('nope', '1', false)", "select set_config('App.Foo', '1', false), current_setting('app.foo')",
+    "select set_config('search_path', 'public, \"A b\"', false)", "show search_path", "select set_config('search_path', 'a,,b', false)", "select set_config('search_path', '\"a', false)", "select set_config('search_path', 'a b', false)",
+    "select set_config('search_path', ' a , \"b\"\"c\" ', false)", "select set_config('search_path', 'a,', false)", "create schema app", "select set_config('search_path', 'app', false)", "create table t (x int)", "select 't'::regclass, 'app.t'::regclass",
+    "select set_config('search_path', '', false)", "select current_schema()", "select 'app.t'::regclass", "select set_config('search_path', null, false)", "select 'app.t'::regclass",
+    "select set_config('server_version', '1', false)", "select set_config('transaction_read_only', 'on', false)", "select set_config('role', 'none', false)", "select set_config('datestyle', 'x', false)",
+    "select current_setting(n) from (values ('app.x'), ('search_path')) v (n)", "select current_setting(n, true) from (values ('app.x'), ('nope.nope')) v (n)", "select current_setting(n) from (values ('nope.nope')) v (n)",
+]
+SIZES = [
+    "create table t (id int primary key, a text)", "create index ix on t (a desc nulls last) include (id)", "create index iy on t (a)", "create sequence s", "insert into t select i, repeat('x', 90) from generate_series(1, 2000) i",
+    "select pg_relation_size('t') > 0, pg_table_size('t') >= pg_relation_size('t'), pg_total_relation_size('t') = pg_table_size('t') + pg_indexes_size('t'), pg_relation_size('ix') > 0",
+    "select pg_relation_size(99999), pg_table_size(99999), pg_indexes_size(99999), pg_total_relation_size(99999), pg_relation_size(99999, 'fsm')", "select pg_relation_size('t', 'main') = pg_relation_size('t'), pg_relation_size('t', 'init')",
+    "select pg_relation_size('t', 'foo')", "select pg_relation_size('nope')", "select pg_indexes_size('ix')", "select relname, pg_total_relation_size(oid) > 0 from pg_class where relname in ('t', 'ix') order by 1",
+    "select pg_database_size(current_database()) > 100000", "select pg_database_size('nope')", "select pg_database_size(99999::oid)", "select pg_size_pretty(pg_database_size(datname)) like '%B' from pg_database where datname = current_database()",
+    "select x, pg_size_pretty(x), pg_size_pretty(-x), pg_size_pretty(x::numeric) from (values (0::bigint), (1), (10239), (10240), (10751), (10752), (20479), (20480), (20969472), (20971520), (1e12::bigint), (9223372036854775807)) v (x)",
+    "select pg_size_pretty(x) from (values (0.3), (10240.5), (1e30), (-20971519.9), ('NaN'::numeric), ('inf'), ('-inf'), (null)) v (x)",
+    "select x, pg_size_bytes(x) from (values ('1 kB'), ('1.5MB'), (' 3e2 '), ('-1 tb'), ('2PB'), ('7 bytes'), ('7 b'), ('.5 gb'), ('1.4'), ('5.'), ('1e2kb'), ('+1E-1 gb')) v (x)",
+] + [f"select pg_size_bytes('{x}')" for x in ["1 xb", "x", "1e", "1 kb x", "", ".", "-", "9000 PB", "1 EB", "1ee", "1 e2"]] + [
+    "copy pg_am (oid, amname) to stdout", "copy (select 1) to stdout", "copy pg_class (relkind) from stdin",
+]
+ACCESS = [
+    "create table t (id int primary key, a text)", "create index ix on t (a desc) include (id)", "create sequence s", "create schema app",
+    "select has_table_privilege('t', 'select'), has_table_privilege('T', 'SELECT, insert with grant option'), has_table_privilege('s', 'select'), has_table_privilege('ix', 'update'), has_table_privilege('pg_class', 'select')",
+    "select has_table_privilege(99999::oid, 'select'), has_table_privilege(oid, 'delete') from pg_class where relname = 't'", "select has_table_privilege(current_user, 't', 'select'), has_table_privilege('public', 't', 'select'), has_table_privilege(99999::oid, 't', 'select')",
+    "select has_table_privilege('nope', 'select')", "select has_table_privilege('t', 'selec')", "select has_table_privilege('t', 'select,')", "select has_table_privilege('t', '')", "select has_table_privilege('nobody', 't', 'select')", "select has_table_privilege(null, 'select')",
+    "select nspname, has_schema_privilege(nspname, 'USAGE'), has_schema_privilege(oid, 'create, usage with grant option') from pg_namespace where nspname in ('public', 'app', 'pg_catalog') order by 1", "select has_schema_privilege('public', 'public', 'usage'), has_schema_privilege('public', 'app', 'usage'), has_schema_privilege('public', 'public', 'create')",
+    "select has_schema_privilege('nope', 'usage')", "select has_schema_privilege('public', 'select')", "select has_database_privilege(current_database(), x) from (values ('connect'), ('temp'), ('TEMPORARY'), ('create')) v (x)", "select has_database_privilege('nope', 'connect')",
+    "select has_sequence_privilege('s', 'usage'), has_sequence_privilege(99999::oid, 'usage')", "select has_sequence_privilege('t', 'usage')", "select has_sequence_privilege('t'::regclass, 'usage')", "select has_sequence_privilege('nope', 'usage')",
+    "select has_column_privilege('t', 'a', 'select'), has_column_privilege('t', 1::int2, 'update'), has_column_privilege('t', 9::int2, 'select'), has_column_privilege('t', 0::int2, 'select'), has_column_privilege(99999::oid, 'a', 'select')", "select has_column_privilege('t', 'zz', 'select')",
+    "select has_column_privilege('t', 'a', 'delete')", "select has_any_column_privilege('t', 'select, insert')", "select has_type_privilege('int4', 'usage'), has_type_privilege('public', 'text', 'usage')", "select has_type_privilege('nope', 'usage')", "select has_function_privilege('now'::regproc, 'execute')",
+    "select pg_has_role(current_user, 'usage'), pg_has_role(current_user, current_user, 'member')", "select pg_has_role('nope', 'usage')", "select pg_has_role(current_user, 'foo')", "select pg_has_role(10, 'usage with admin option')", "select row_security_active('t'), row_security_active('t'::regclass)", "select row_security_active('nope')",
+    "select k, p, pg_indexam_has_property(k, p) from (values (403::oid), (405), (783), (2742), (3580), (4000), (2), (99)) a (k), unnest(array['can_order', 'can_unique', 'can_multi_col', 'can_exclude', 'can_include', 'CAN_ORDER', 'foo', 'asc']) p order by 1, 2",
+    "select p, pg_index_has_property('ix', p), pg_index_has_property('t', p), pg_index_has_property('t_pkey', p) from unnest(array['clusterable', 'index_scan', 'bitmap_scan', 'backward_scan', 'can_order', 'asc']) p",
+    "select p, c, pg_index_column_has_property('ix', c, p), pg_index_column_has_property('t_pkey', c, p) from unnest(array['asc', 'desc', 'nulls_first', 'nulls_last', 'orderable', 'distance_orderable', 'returnable', 'search_array', 'search_nulls', 'foo']) p, generate_series(-1, 3) c order by 1, 2",
+    "select pg_backend_pid() > 0, pg_postmaster_start_time() < now(), pg_conf_load_time() <= now(), txid_current_if_assigned()", "begin", "select txid_current() = txid_current()", "select txid_current_if_assigned() = txid_current()", "commit",
+]
+
 CHOSEN = [
+    SETTINGS, SIZES, ACCESS,
     MADE + QUESTIONS,
     MADE[:6] + CHANGES,
     # each transaction sees its own tables, and others only once it's committed
