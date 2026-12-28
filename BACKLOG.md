@@ -6,10 +6,12 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, no grouping or subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S4-1f (memory of computed values), S2-8c (small files) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood).
+- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S4-1f (memory of computed values), S2-8c (small files) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood). Since then also S6-2 (`GROUP BY`) and S4-2c and S4-2d (drivers and ORMs).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
+**First of all, the user's call (2026-12-27):** S6-2 `GROUP BY`, and the system tables that tools read to find out which tables exist (S4-3c, then S6-14, with the subqueries of S6-3 that their questions use). S4-2d collects what each tool asks.
+
 1. **Text people read:** S6-8c, sorting in the order of a language, straight from an index.
 2. **Questions over several tables:** S6-1 joins, S6-4 indexes, S6-2 grouping, S6-3 subqueries, S4-3g arrays with S3-6c (`id = ANY ($1)`, how ORMs load related rows).
 3. **The values apps store:** S6-10 dates and `bytea`, S6-10c enums, S6-10a time zones, S6-10b JSON, S6-8 numbers that count up, S6-8b UUIDs.
@@ -492,7 +494,7 @@ Before step 5, because everything should work before we test connections and spe
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), joins of up to 5 tables run within the memory budget with inputs that don't fit in it, and nobody starts over after a stop.
 
 ### S6-2 Grouping
-- status: todo
+- status: doing
 - deps: S6-1
 - do: `GROUP BY`, `HAVING`, `DISTINCT`, aggregates with `DISTINCT`, `FILTER` and `ORDER BY`, `ROLLUP`, `CUBE` and `GROUPING SETS`.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with more groups than fit in memory.
