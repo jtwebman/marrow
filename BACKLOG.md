@@ -512,7 +512,8 @@ Before step 5, because everything should work before we test connections and spe
 - status: todo
 - deps: S4-3f
 - note: the user's call (2026-12-27), see `plan.md`.
-- do: stock's functions: `uuidv7()` with its shift, `uuidv4()`, `gen_random_uuid()`, `uuid_extract_version` and `uuid_extract_timestamp`. Those of version 7 made by one server never go backwards, also when the clock does.
+- how: `pkg/calls/chance.blood` has the numbers and UUIDs, tested, but no expression can reach it, because a `Machine` only sees an `Env` that doesn't change. Let these functions be a kind of `Input` that `Machine.run` asks its caller for, as it does for a column in another page: it stops with the arguments in its registers, and one function in `pkg/run` answers with the session's `Chance`, the clock or a sequence, which may have to wait. S6-8 needs the same for `nextval`. Such a call is never folded, never moved out of a row, and never makes a pin. It waits until S4-1f, S4-1g and S6-4 are merged, because it goes through all of `pkg/run`.
+- do: `random()` and its kin, `setseed`, `clock_timestamp()` and `statement_timestamp()`. Stock's functions: `uuidv7()` with its shift, `uuidv4()`, `gen_random_uuid()`, `uuid_extract_version` and `uuid_extract_timestamp`. Those of version 7 made by one server never go backwards, also when the clock does.
 - done when: many threads never get the same one twice, each thread's go up, and the functions match stock.
 
 ### S6-9 Views
