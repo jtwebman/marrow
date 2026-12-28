@@ -21,7 +21,7 @@ try_arm() {
   for image in debian:12 almalinux:8; do echo "== $image"; box linux/arm64 "$image" "SYSTEM=linux-arm64; $unpacked"; done
 }
 
-try_mac() { scripts/mac.sh bash -c 'MARROW_DOWNLOAD_URL="file://$PWD/out" MARROW_INSTALL_DIR="$PWD/here" sh installer/install.sh && sh installer/try.sh "$PWD/here/marrow"'; }
+try_mac() { MARROW_MAC_COPY=try scripts/mac.sh bash -c 'MARROW_DOWNLOAD_URL="file://$PWD/out" MARROW_INSTALL_DIR="$PWD/here" sh installer/install.sh && sh installer/try.sh "$PWD/here/marrow"'; }
 
 path_now() { powershell -NoProfile -Command "(Get-Item HKCU:/Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames')"; }
 
