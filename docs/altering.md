@@ -31,7 +31,7 @@ Checks, defaults, generated columns and indexes keep their expressions as text, 
 
 ## Looking at every row
 
-`SET NOT NULL`, `ADD CHECK`, `VALIDATE CONSTRAINT`, and constraints on a new column. The table is read once with a snapshot that's renewed now and then, as when an index is made, and each row must pass everything. A new `UNIQUE` is an index that's made as `CREATE INDEX` does. A foreign key asks for each row whether what it refers to is there.
+`SET NOT NULL`, `ADD CHECK`, `VALIDATE CONSTRAINT`, and constraints on a new column. The table is read once with a snapshot that's renewed now and then, as when an index is made, and each row must pass everything. A new `UNIQUE` is an index that's made as `CREATE INDEX` does. With `USING INDEX` it takes over the tree of an index that's there, at once, because the keys in it are the same. A foreign key asks for each row whether what it refers to is there.
 
 All of it happens after the catalog has changed, in the same transaction, one piece of work after another (`pkg/run/toil.blood`). If a row breaks a rule, the statement fails and its changes are undone.
 
