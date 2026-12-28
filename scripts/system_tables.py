@@ -32,8 +32,7 @@ FIXED = {
     "pg_am": "amname in ('heap', 'btree')",
     "pg_language": "lanname = 'internal'",
     "pg_tablespace": "true",
-    "pg_opclass": f"""opcmethod = 403 and opcintype in (select oid from pg_type where typname::text = any (array{TYPES}) or typname = 'anyarray')
-        and opcdefault""",
+    "pg_opclass": f"""opcmethod = 403 and opcintype in (select oid from pg_type where typname::text = any (array{TYPES}) or typname = 'anyarray')""",
 }
 # What takes the place of types we don't have, in columns that are null.
 STAND_INS = {"_aclitem": "_text", "anyarray": "text", "pg_lsn": "text"}
