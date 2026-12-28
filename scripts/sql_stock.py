@@ -347,8 +347,8 @@ def expr(n):
 
 
 def call(n):
-    if n["over"] or n["ignore_nulls"] != "0" or n["agg_within_group"] == "true":
-        raise Unknown("window")
+    if n["agg_within_group"] == "true":
+        raise Unknown("within group")
     name = n["funcname"]
     args = exprs(n["args"])
     if name == ["pg_catalog", "json_object"]:
@@ -360,7 +360,22 @@ def call(n):
         name = name[1:]  # Always that one in stock. We have no others.
     return group("call", names(name), *args, flag(n["agg_star"], "star"), flag(n["agg_distinct"], "distinct"),
                  flag(n["func_variadic"], "variadic"), sorts(n["agg_order"]),
-                 labelled("filter", expr(n["agg_filter"])) if n["agg_filter"] else "")
+                 labelled("filter", expr(n["agg_filter"])) if n["agg_filter"] else "", ["", ":ignore-nulls", ":respect-nulls"][int(n["ignore_nulls"])],
+                 labelled("over", window(n["over"])) if n["over"] else "")
+
+
+def window(n):
+    """Of OVER or WINDOW. The options of its frame are bits: see `parsenodes.h`."""
+    how = int(n["frameOptions"])
+    frame = ""
+    if how & 1:
+        unit = "range" if how & 2 else "rows" if how & 4 else "groups"
+        start = "first" if how & 0x20 else "last" if how & 0x80 else "current" if how & 0x200 else labelled("before" if how & 0x800 else "after", expr(n["startOffset"]))
+        end = "first" if how & 0x40 else "last" if how & 0x100 else "current" if how & 0x400 else labelled("before" if how & 0x1000 else "after", expr(n["endOffset"]))
+        without = "current" if how & 0x8000 else "group" if how & 0x10000 else "ties" if how & 0x20000 else ""
+        frame = f":{unit} {start} {end}" + (f" :without-{without}" if without else "")
+    return group("window", word(n["name"]) if n["name"] else "", ":base " + word(n["refname"]) if n["refname"] else "",
+                 ":partition (" + " ".join(exprs(n["partitionClause"])) + ")" if n["partitionClause"] else "", sorts(n["orderClause"]), frame) + at(n)
 
 
 def sorts(items):
@@ -436,7 +451,7 @@ def withs(n):
 
 
 def select(n):
-    if n["node"] != "SELECTSTMT" or n["intoClause"] or n["windowClause"]:
+    if n["node"] != "SELECTSTMT" or n["intoClause"]:
         raise Unknown("select")
     locks = []
     for lock in n["lockingClause"] or []:
@@ -454,7 +469,7 @@ def select(n):
             distinct = ":distinct" if distinct == [None] else ":distinct-on (" + " ".join(exprs(distinct)) + ")"
         body = [distinct, targets("targets", n["targetList"]), sources("from", n["fromClause"]), optional("where", n["whereClause"]),
                 labelled("group-distinct" if n["groupDistinct"] == "true" else "group", "(" + " ".join(exprs(n["groupClause"])) + ")" if n["groupClause"] else ""),
-                optional("having", n["havingClause"])]
+                optional("having", n["havingClause"]), labelled("windows", "(" + " ".join(map(window, n["windowClause"])) + ")" if n["windowClause"] else "")]
     return group("select", withs(n), *body, sorts(n["sortClause"]), optional("offset", n["limitOffset"]), optional("limit", n["limitCount"]),
                  ":with-ties" if n["limitOption"] == "1" else "", *locks)
 
