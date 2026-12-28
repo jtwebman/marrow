@@ -645,6 +645,14 @@ def allowed(statement, a, b):
             return "DISTINCT ON a column that's listed twice"
     if re.match(r"delete from \S+ (as \S+ |\w+ )?using ", statement) and a.startswith("ok") and b.startswith("ok") and a.count("\t|") == b.count("\t|"):
         return "a deleted row may be joined to any that match"
+    if a.startswith(("err\t42703", "err\t42P01")) and a.split("\t")[:3] == b.split("\t")[:3] and "it cannot be referenced" in a + b:
+        return "a hint about a name that can't be used there"
+    if a.startswith("err\t42803\tsubquery uses ungrouped column") and b.startswith("err\t42803"):
+        return "other words for a column that isn't grouped"
+    if a.startswith("err\t42804\tUNION types") and "null" in statement and " values " in statement:
+        return "a null in VALUES can be of any type"
+    if a.startswith("err\t42P10\tSELECT DISTINCT ON") and a.split("\t")[:3] == b.split("\t")[:3]:
+        return "which expression of DISTINCT ON is to blame"
     bare = lambda x: [re.sub(r":character(?: varying)?\(\d+\)|:bpchar", ":", x.split("\t|")[0])] + rows_sorted(x)[1:]
     if " union all " in statement and "order by" not in outermost(statement) and bare(a) == bare(b):
         return "the length of a type if only one side of a UNION ALL is left"
