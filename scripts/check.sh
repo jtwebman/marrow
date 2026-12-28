@@ -8,7 +8,7 @@ mkdir -p build
 blood pkg fetch
 blood check
 # The crash sweeps take up to three minutes each on a busy machine.
-# Only on Linux, because on a Mac this build copies a big table for each look into it (anomalyco/blood#9609).
+# Only on Linux, because of the time: 13 minutes on the Mac, against 4 as a release is built.
 if [ "$(uname)" = Linux ]; then blood test --timeout 400; fi
 # Built as a release is. Blood leaves out the tests that need its interpreter, so those run after it.
 log=build/tests.log
