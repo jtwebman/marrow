@@ -69,9 +69,11 @@ pub struct Desk {
     priv closing: std.sync.Atomic<u64>
     /// What went wrong while no session waited for it.
     priv troubles: std.sync.Mutex<Vec<Trouble>>
-    /// Transactions whose sessions couldn't roll them back for lack of room, and how many aren't undone yet.
+    /// Transactions that their sessions couldn't roll back, and how many aren't undone yet.
     priv left: std.sync.Mutex<Vec<store.Txn>>
     priv left_count: std.sync.Atomic<u64>
+    /// Those that couldn't be undone either may be tried again.
+    priv may_retry: std.sync.Atomic<u64>
     /// How far the log was on disk when the sweeper last finished.
     priv swept: std.sync.Atomic<u64>
     /// Someone has run into a full disk.
@@ -90,13 +92,14 @@ pub fn Desk.new(places: u64, most_log: u64) -> Desk requires places > 0 {
         jobs: Tray.new<Job>(), flushes: Tray.new<Ticket>(), room: Tray.new<Wanted>(), budget: Tray.new<Ticket>()
         next_checkpoint: std.sync.Atomic.new<u64>(std.u64.MAX), most_log, kept_by: std.sync.Atomic.new<u64>(0)
         closing: std.sync.Atomic.new<u64>(0), troubles: std.sync.Mutex.new<Vec<Trouble>>([])
-        left: std.sync.Mutex.new<Vec<store.Txn>>([]), left_count: std.sync.Atomic.new<u64>(0), swept: std.sync.Atomic.new<u64>(0), met_full: std.sync.Atomic.new<u64>(0)
+        left: std.sync.Mutex.new<Vec<store.Txn>>([]), left_count: std.sync.Atomic.new<u64>(0), may_retry: std.sync.Atomic.new<u64>(0)
+        swept: std.sync.Atomic.new<u64>(0), met_full: std.sync.Atomic.new<u64>(0)
     }
 }
 
 /// Call it once every helper has ended.
 pub fn Desk.free(move d: Desk) {
-    let Desk { asked, numbers: _, rows, pages, spills, jobs, flushes, room, budget, next_checkpoint: _, most_log: _, kept_by: _, closing: _, troubles, left, left_count: _, swept: _, met_full: _ } = move d
+    let Desk { asked, numbers: _, rows, pages, spills, jobs, flushes, room, budget, next_checkpoint: _, most_log: _, kept_by: _, closing: _, troubles, left, left_count: _, may_retry: _, swept: _, met_full: _ } = move d
     std.Vec.drain_with(move asked) { move m => let _ = std.sync.Mutex.into_inner(move m) }
     let _ = std.sync.Mutex.into_inner(move rows)
     let _ = std.sync.Mutex.into_inner(move pages)
@@ -130,12 +133,13 @@ pub fn Desk.take_troubles(d: Desk) -> Vec<Trouble> { d.troubles.with { mut t => 
 pub fn Desk.take_full(d: Desk) -> bool { d.met_full.swap(0, .AcqRel) != 0 }
 
 /// Takes over a transaction that its session can't roll back now, and leaves it a new one. The sweeper undoes it once it
-/// can. Until then others wait for its rows.
+/// can, and until then others wait for its rows. If nothing may be written at all, that's when the database is opened again.
 pub fn Desk.hand_over(d: Desk, s: store.Store, mut t: store.Txn) {
-    if s.wal.is_stopped() || t.id == 0 && !t.holds_any() { return }
+    if t.id == 0 && !t.holds_any() { return }
     s.stop_waiting(mut t)
-    let _ = d.left_count.fetch_add(1, .AcqRel)
     let mine = std.mem.replace(mut t, store.Txn.new())
+    if s.wal.is_stopped() { return }
+    let _ = d.left_count.fetch_add(1, .AcqRel)
     d.left.with { mut all => all.push(mine) }
     d.budget.nudge()
 }
@@ -146,6 +150,7 @@ pub fn Desk.hand_over(d: Desk, s: store.Store, mut t: store.Txn) {
 pub fn Desk.tick(d: Desk, s: store.Store) -> bool {
     let trims = d.tidy(s)
     if s.wal.is_stopped() { return trims }
+    if d.left_count.load(.Acquire) > 0 { d.may_retry.store(1, .Release) }
     // Others flush the log too, and cleaning may have found the disk full.
     if d.left_count.load(.Acquire) > 0 || s.wal.log.flushed() > d.swept.load(.Acquire) {
         d.budget.nudge()

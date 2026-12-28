@@ -1,0 +1,254 @@
+namespace store
+
+// ---- rows with a name of their own, whatever key they have ----
+
+priv const TRAIL_KEYS: u64 = 12
+priv const MOVERS: u64 = 3
+
+@derive(Copy, Eq, Show)
+priv struct Spotted { key: u64, seed: u64 }
+
+/// How a name or a key was before a change.
+@derive(Copy)
+priv enum Undone { Key { key: u64, name: Option<u64> }, Name { name: u64, was: Option<Spotted> } }
+
+priv struct Mover { x: Txn, done: Vec<Undone>, mark: Option<(Option<row.Past>, u64)>, touched: Vec<u64> }
+
+priv struct Herd {
+    r: std.rand.Rng
+    /// With the changes of open transactions.
+    names: Map<u64, u64>
+    spots: Map<u64, Spotted>
+    /// Who has changed what's under a key and isn't finished.
+    held: Map<u64, u64>
+    movers: Vec<Mover>
+    /// Without them.
+    safe: Map<u64, Spotted>
+    next: u64
+}
+
+priv fn Herd.new(seed: u64) -> Herd {
+    let h = Herd { r: std.rand.seeded(seed), names: Map.new<u64, u64>(), spots: Map.new<u64, Spotted>(), held: Map.new<u64, u64>(), movers: [], safe: Map.new<u64, Spotted>(), next: 0 }
+    for _ in 0..MOVERS { h.movers.push(Mover { x: Txn.new(), done: [], mark: .None, touched: [] }) }
+    h
+}
+
+priv fn herd_body(seed: u64) -> Vec<u8> { row_bytes(Cell { seed, len: seed * 37 % 300, big: [] }, []) }
+
+priv fn Herd.set_key(mut h: Herd, me: u64, key: u64, name: Option<u64>) {
+    h.movers[me].done.push(.Key { key, name: h.names.lookup(key) })
+    h.held.insert(key, me)
+    if name is .Some(n) { h.names.insert(key, n) } else { let _ = h.names.remove(key) }
+}
+
+priv fn Herd.set_spot(mut h: Herd, me: u64, name: u64, spot: Option<Spotted>) {
+    h.movers[me].done.push(.Name { name, was: h.spots.lookup(name) })
+    h.movers[me].touched.push(name)
+    if spot is .Some(x) { h.spots.insert(name, x) } else { let _ = h.spots.remove(name) }
+}
+
+priv fn Herd.back(mut h: Herd, me: u64, to: u64) {
+    while h.movers[me].done.len() > to {
+        match h.movers[me].done[h.movers[me].done.len() - 1] {
+            .Key { key, name } => if name is .Some(n) { h.names.insert(key, n) } else { let _ = h.names.remove(key) }
+            .Name { name, was } => if was is .Some(x) { h.spots.insert(name, x) } else { let _ = h.spots.remove(name) }
+        }
+        h.movers[me].done.truncate(h.movers[me].done.len() - 1)
+    }
+}
+
+priv fn Herd.over(mut h: Herd, me: u64) {
+    let mine: Vec<u64> = []
+    for key in h.held.keys_view() { if h.held.lookup(key) == .Some(me) { mine.push(key) } }
+    for key in mine { let _ = h.held.remove(key) }
+    h.movers[me].done.clear()
+    h.movers[me].touched.clear()
+    h.movers[me].mark = .None
+}
+
+priv fn Herd.free_key(mut h: Herd, me: u64) -> Option<u64> {
+    let key = h.r.below(TRAIL_KEYS)
+    if h.names.contains(key) || (h.held.lookup(key) ?? me) != me { .None } else { .Some(key) }
+}
+
+/// One change, or the end of a transaction. Returns where a commit is in the log.
+priv fn Herd.step(mut h: Herd, s: Store, mut pw: PageWriter, mut w: Worker, t: Tree) -> Option<u64> needs { std.sys.Fs } fails { Error, Stop } {
+    let me = h.r.below(MOVERS)
+    let pick = h.r.below(100)
+    if pick < 6 {
+        while (try s.roll_back(mut w, mut h.movers[me].x)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+        h.back(me, 0)
+        h.over(me)
+        return .None
+    }
+    if pick < 16 {
+        let end = loop { match try s.commit(mut w, mut h.movers[me].x) { .Ok(at) => break at, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+        for name in h.movers[me].touched { if h.spots.lookup(name) is .Some(x) { h.safe.insert(name, x) } else { let _ = h.safe.remove(name) } }
+        h.over(me)
+        return end
+    }
+    if pick < 22 {
+        h.movers[me].mark = .Some((h.movers[me].x.last, h.movers[me].done.len()))
+        return .None
+    }
+    if pick < 27 {
+        let .Some((at, len)) = h.movers[me].mark else { return .None }
+        while (try s.undo_to(mut w, mut h.movers[me].x, at)) is .Err(stop) { settle_with(s, mut pw, mut w, stop)? }
+        h.back(me, len)
+        return .None
+    }
+    let key = h.r.below(TRAIL_KEYS)
+    if (h.held.lookup(key) ?? me) != me { return .None }
+    h.next += 1
+    let body = herd_body(h.next)
+    let .Some(name) = h.names.lookup(key) else {
+        assert do_write(s, mut pw, mut w, mut h.movers[me].x, t, key, .Insert { body })? is .Done
+        h.set_key(me, key, .Some(h.next))
+        h.set_spot(me, h.next, .Some(Spotted { key, seed: h.next }))
+        return .None
+    }
+    let how = h.r.below(10)
+    if how < 5 {
+        let .Some(to) = h.free_key(me) else { return .None }
+        assert do_write(s, mut pw, mut w, mut h.movers[me].x, t, key, .Move { to: story_key(to) })? is .Done
+        assert do_write(s, mut pw, mut w, mut h.movers[me].x, t, to, .Insert { body })? is .Done
+        h.set_key(me, key, .None)
+        h.set_key(me, to, .Some(name))
+        h.set_spot(me, name, .Some(Spotted { key: to, seed: h.next }))
+    } else if how < 7 {
+        assert do_write(s, mut pw, mut w, mut h.movers[me].x, t, key, .Update { body })? is .Done
+        h.set_key(me, key, .Some(name))
+        h.set_spot(me, name, .Some(Spotted { key, seed: h.next }))
+    } else if how == 7 {
+        assert do_write(s, mut pw, mut w, mut h.movers[me].x, t, key, .Lock)? is .Done
+        h.set_key(me, key, .Some(name))
+    } else {
+        assert do_write(s, mut pw, mut w, mut h.movers[me].x, t, key, .Delete)? is .Done
+        h.set_key(me, key, .None)
+        h.set_spot(me, name, .None)
+    }
+    .None
+}
+
+/// Where the row is that `was` shows under `key`.
+priv fn traced(s: Store, mut pw: PageWriter, mut w: Worker, was: Snapshot, now: Snapshot, t: Tree, key: u64) -> Option<Spotted> needs { std.sys.Fs } fails { Error, Stop } {
+    let z = Trail.new(story_key(key))
+    let there = loop { match try s.trace(mut w, was, now, t, mut z) { .Ok(x) => break x, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+    if !there { return .None }
+    let settled: Vec<u8> = []
+    assert (try row.push_with_change(z.row, .None, mut settled)).is_ok()
+    let seed = std.bytes.load_u64_le(settled, 2)
+    assert settled == herd_body(seed)
+    .Some(Spotted { key: std.bytes.load_u64_be(z.key, 0), seed })
+}
+
+priv struct Sighting { snap: Snapshot, spots: Map<u64, Spotted> }
+
+test "a row is found again wherever others moved it, or found to be gone, and never taken for another" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let h = Herd.new(seed ^ 41)
+        let (w, reader, helper, c) = (Worker.new(4096, 4), Worker.new(4096, 4), Worker.new(4096, 4), Cleaner.new())
+        let looks: Vec<Sighting> = []
+        let (moved, gone) = (0u64, 0u64)
+        for step in 0u64..900 {
+            if h.step(s, mut pw, mut w, t)? is .Some(_) { s.flush()? }
+            if step % 40 == 7 { looks.push(Sighting { snap: s.snapshot(std.u64.MAX), spots: h.safe.clone() }) }
+            if step % 90 == 50 {
+                s.retire(mut w)
+                s.flush()?
+                let _ = s.history.spill()?
+                while (try s.clean(mut helper, mut c)) is .Err(stop) { settle_with(s, mut pw, mut helper, stop)? }
+                s.drop_history()
+                save(s, mut pw)?
+            }
+            if step % 9 != 0 || looks.len() == 0 { continue }
+            let now = s.snapshot(std.u64.MAX)
+            let one = h.r.below(looks.len())
+            let was: Map<u64, Spotted> = looks[one].spots.clone()
+            for name in was.keys_view() {
+                let .Some(x) = was.lookup(name) else { continue }
+                let found = traced(s, mut pw, mut reader, looks[one].snap, now, t, x.key)?
+                std.test.assert_eq("step $step: row $name, last seen at $x", found, h.safe.lookup(name))
+                if found is .Some(y) { if y.key != x.key { moved += 1 } } else { gone += 1 }
+            }
+            s.let_go(now)
+            if looks.len() > 5 {
+                s.let_go(looks[one].snap)
+                looks[one] = looks[looks.len() - 1].clone()
+                looks.truncate(looks.len() - 1)
+            }
+        }
+        assert moved > 20 && gone > 20
+        for l in looks { s.let_go(l.snap) }
+        // Whoever was cut off is told.
+        let (was, now) = (s.snapshot(1), s.snapshot(std.u64.MAX))
+        let _ = s.snapshots.cut_off(2)
+        assert (try s.trace(mut reader, was, now, t, mut Trail.new(story_key(1)))) is .Err(.TimedOut)
+        s.let_go(now)
+    }
+}
+
+test "a row that went to and fro more often than one step looks at is found too, with every old version on disk" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x) = (Worker.new(4096, 4), Txn.new())
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: herd_body(1) })? is .Done
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        let was = s.snapshot(std.u64.MAX)
+        for i in 0u64..151 {
+            assert do_write(s, mut pw, mut w, mut x, t, 1 + i % 2, .Move { to: story_key(2 - i % 2) })? is .Done
+            assert do_write(s, mut pw, mut w, mut x, t, 2 - i % 2, .Insert { body: herd_body(i) })? is .Done
+        }
+        let _ = s.commit(mut w, mut x)?
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: herd_body(7) })? is .Done
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        s.retire(mut w)
+        let _ = s.history.spill()?
+        let now = s.snapshot(std.u64.MAX)
+        assert traced(s, mut pw, mut w, was, now, t, 1)? == .Some(Spotted { key: 2, seed: 150 })
+        s.let_go(was)
+        s.let_go(now)
+    }
+}
+
+test "whoever follows a row isn't fooled by a rollback that ends meanwhile" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, reader, x) = (Worker.new(4096, 4), Worker.new(4096, 4), Txn.new())
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: herd_body(1) })? is .Done
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        let was = s.snapshot(std.u64.MAX)
+        for i in 2u64..5 { assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body: herd_body(i) })? is .Done }
+        s.retire(mut w)
+        s.flush()?
+        let _ = s.history.spill()?
+        let now = s.snapshot(std.u64.MAX)
+        let z = Trail.new(story_key(1))
+        let stop = loop {
+            match try s.trace(mut reader, was, now, t, mut z) {
+                .Ok(_) => { assert false; return }
+                .Err(.Old { at }) => break at
+                .Err(stop) => settle_with(s, mut pw, mut reader, stop)?
+            }
+        }
+        while (try s.roll_back(mut w, mut x)) is .Err(e) { settle_with(s, mut pw, mut w, e)? }
+        drop_all_unread(s, mut pw, mut w)?
+        s.fetch_old(mut reader, stop)?
+        let there = loop { match try s.trace(mut reader, was, now, t, mut z) { .Ok(b) => break b, .Err(e) => settle_with(s, mut pw, mut reader, e)? } }
+        let settled: Vec<u8> = []
+        row.push_with_change(z.row, .None, mut settled)?
+        assert there && settled == herd_body(1) && z.is_held()
+        s.let_go(was)
+        s.let_go(now)
+    }
+}

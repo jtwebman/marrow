@@ -81,6 +81,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - `blood test --seeds START:COUNT` runs only seeded tests and skips the others. With it, the time limit must name the test: `--timeout "store.the test's name=300"`; a bare number is refused, so read the output, not just the exit code of a pipe.
 - A second `blood test` in the same checkout cancels the first (`superseded`), and the first can still exit 0. Run long ones in a clone of their own.
 - A `Waker` mustn't be used while holding a lock. Take a `share()` of it inside, and wake outside.
+- `scripts/check.sh` runs the tests as a release is built (`blood test --release`), which takes minutes, and then those that need the interpreter. On Linux it also runs the unoptimised build.
 - Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
 - `blood test` remembers what passed. `BLOOD_NO_VERDICT_CACHE=1` runs it again anyway.
 - `s.clear()` on a `str` makes every `std.Tape` test that reaches it `refused` ("host effects require native execution"), so it tests nothing (Blood issue 9142). Write `s = ""`. `refused` is never fine: read that count too.
@@ -142,7 +143,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - Windows 11, 4 CPUs in Docker. Blood on Windows is experimental: use it for quick checks and tests, but **judge speed and durability on Linux**.
 - Git Bash may not find Blood: `export PATH="$PATH:$(cygpath "$LOCALAPPDATA")/Programs/Blood/bin"`.
 - Linux box: `docker build -t marrow-dev docker`. It has Blood, Clang, stock Postgres 19, `psql`, `pgbench` and psycopg.
-- Mac (ARM): `scripts/mac.sh [command..]` runs the checks there over SSH. The full set is `scripts/check.sh`, `scripts/linux.sh` and `scripts/mac.sh`, all at once. If the Mac is asleep or away, say so and carry on.
+- Mac (ARM): `scripts/mac.sh [command..]` runs the checks there over SSH. `scripts/arm.sh` runs them on ARM Linux, in Docker there. The full set is `scripts/check.sh`, `scripts/linux.sh`, `scripts/mac.sh` and, before a release, `scripts/arm.sh`. Nothing runs on GitHub (the user's call). If the Mac is asleep or away, say so and carry on.
 - Mounting a folder from Git Bash: `MSYS_NO_PATHCONV=1 docker run --rm -v "C:/Users/jtweb/projects/marrow:/src:ro" marrow-dev ..`. Copy sources off the mount before building, because it's slow.
 - One benchmark at a time, with nothing else running. Give scripts a way to run one part, so each piece takes about a minute. Stop only containers and processes you started.
 

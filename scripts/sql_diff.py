@@ -11,6 +11,7 @@ import time
 from collections import Counter
 
 import join_scripts
+import moved_scripts
 import types_diff
 from types_diff import read, write
 
@@ -149,8 +150,13 @@ TYPES = {
     "date[]": ["'{}'", "'{2020-01-01,infinity}'", "array[date '2020-01-02']", "'{NULL}'", "null"],
     "bytea[]": ["'{}'", "'{a,b}'", "array['\\x00'::bytea]", "null"],
     "bool[]": ["'{}'", "'{t,f}'", "array[true]", "'{t,NULL}'", "null"],
+    "json": ["'{\"a\" : 1, \"b\":[1,2]}'", "'[1, \"x\"]'", "'\"b\"'", "'null'", "null", "'1.0'", "'{\"a\":'", "to_json('a'::text)", "'{\"a\":{\"b\":\"é\"}}'"],
+    "jsonb": ["'{\"a\" : 1, \"b\":[1,2]}'", "'{\"b\":[1,2.0],\"a\":1.0}'", "'[]'", "'{}'", "'[\"B\"]'", "'\"b\"'", "'\"ä\"'", "'\"B\"'", "'\"z\"'", "'\"Z\"'", "'null'", "null", "'1.0'", "'1'", "'true'", "to_jsonb('é'::text)", "'{\"ä\":1}'", "'{\"z\":0}'",
+              "'{\"a\":\"Z\"}'", "'{\"a\":\"é\"}'", "'[1,[2,\"x\"]]'", "'[1'", "to_jsonb(repeat('long ', 1500))"],
+    "jsonb[]": ["'{}'", "'{1,NULL}'", "array['\"b\"'::jsonb]", "array['\"ä\"'::jsonb,'\"B\"']", "'{\"{\\\"a\\\":1}\"}'", "null"],
 }
-LISTS = {"int[]": "1", "text[]": "'a'::text", "varchar(4)[]": "'b'::varchar", "numeric(6,2)[]": "1.5", "bool[]": "true", "timestamptz[]": "'2020-01-01'::timestamptz", "date[]": "date '2020-01-01'", "bytea[]": "'a'::bytea"}
+LISTS = {"int[]": "1", "text[]": "'a'::text", "varchar(4)[]": "'b'::varchar", "numeric(6,2)[]": "1.5", "bool[]": "true", "timestamptz[]": "'2020-01-01'::timestamptz", "date[]": "date '2020-01-01'", "bytea[]": "'a'::bytea", "jsonb[]": "'\"b\"'::jsonb"}
+DOCUMENTS = ("json", "jsonb")
 NUMBERS = ("int", "smallint", "bigint", "numeric(6,2)", "numeric", "float8", "real")
 WORDS = ("text", "varchar(4)", "char(4)", "char", "bpchar", "name")
 SORTED = WORDS[:-1] + ("text[]", "varchar(4)[]")
@@ -169,7 +175,7 @@ class Table:
         self.key = []
         self.unique = []
         if r.random() < 0.7:
-            fit = [n for n, t in self.columns if t != "xid" or r.random() < 0.05]
+            fit = [n for n, t in self.columns if t not in ("xid", "json") or r.random() < 0.05]
             self.key = r.sample(fit, min(r.choice([1, 1, 1, 2]), len(fit)))
         parts = []
         for n, t in self.columns:
@@ -182,7 +188,7 @@ class Table:
                 part += " check (%s %s %s)" % (n, r.choice(["<", ">", "<>", ">="]), r.choice(["-2", "0", "4", "50"]))
             if r.random() < 0.12 and t in WORDS:
                 part += " check (%s %s %s)" % (n, r.choice(["<", ">", "<>", ">="]), r.choice(["'a '", "'b'", "''", "'a '::text"]))
-            if r.random() < (0.01 if t == "xid" else 0.2):
+            if r.random() < (0.01 if t in ("xid", "json") else 0.2):
                 part += " unique" + r.choice(["", "", " nulls not distinct"])
                 self.unique.append(n)
             parts.append(part)
@@ -221,7 +227,13 @@ def value(r, t, table):
         n = table.of(r, WORDS)
         if n:
             return r.choice(["%s", "%s || 'x'", "coalesce(%s, 'none')", "'<' || %s"]) % n
-    n = table.of(r, (t,))
+    n = table.of(r, DOCUMENTS if t in DOCUMENTS else (t,))
+    if n and t in DOCUMENTS:
+        k = dict(table.columns)[n]
+        some = ["%s", "%s -> 'a'", "%s -> 0", "to_KIND(%s ->> 'b')", "KIND_build_object('a', %s)", "%s #> '{b,0}'", "coalesce(%s, '{}')", "KIND_build_array(%s, 1)"]
+        if k == "jsonb":
+            some += ["%s || '{\"a\":\"z\"}'", "%s || '[1]'", "%s - 'a'", "jsonb_set(%s, '{a}', '\"ö\"')", "%s['b'][1]", "%s #- '{b,0}'"]
+        return "(%s)::%s" % (r.choice(some).replace("%s", n).replace("KIND", k), t)
     if n and t in LISTS:
         one = LISTS[t]
         return r.choice(["%s", "%s || " + one, one + " || %s", "%s || %s", "array_remove(%s, " + one + ")", "(%s)[2:]", "coalesce(%s, '{}')", "array_append(%s, null)"]).replace("%s", n)
@@ -234,7 +246,12 @@ def condition(r, table):
         n = r.choice(table.key)
         t = dict(table.columns)[n]
     k = r.random()
-    if t in LISTS and r.random() < 0.5:
+    if t in DOCUMENTS and r.random() < (0.95 if t == "json" else 0.5):
+        some = ["%s ->> 'a' = '1'", "(%s -> 'a')::text <> '1'", "%s ->> 0 is null", "KIND_typeof(%s) = 'object'", "length(%s::text) > 5", "%s ->> 'a' > 'b'"]
+        if t == "jsonb":
+            some += ["%s @> '{\"a\":1}'", "%s ? 'a'", "%s -> 'a' > '\"b\"'", "%s ?| '{a,b}'", "%s <@ '[1,2,\"B\"]'", "%s < '\"b\"'", "%s >= '\"ä\"'"]
+        out = r.choice(some).replace("%s", n).replace("KIND", t)
+    elif t in LISTS and r.random() < 0.5:
         out = r.choice(["%s = any (%s)" % (LISTS[t], n), "%s <> all (%s)" % (LISTS[t], n), "%s @> %s" % (n, literal(r, t)), "%s && %s" % (n, literal(r, t)), "%s[1] = %s" % (n, LISTS[t]), "cardinality(%s) > 1" % n])
     elif t + "[]" in LISTS and r.random() < 0.25:
         out = "%s = any (%s)" % (n, literal(r, t + "[]"))
@@ -302,17 +319,19 @@ def select(r, tables):
     k = r.random()
     if k < 0.2:
         n = table.of(r, NUMBERS)
-        parts = ["count(*)"] + (["sum(%s)" % n, "avg(%s)" % n] if n and dict(table.columns)[n] not in ("float8", "real") else []) + ["%s(%s)" % (r.choice(["min", "max", "count"]), r.choice([c for c, t in table.columns if t not in ("bool", "uuid", "xid")] or ["1"]))]
+        parts = ["count(*)"] + (["sum(%s)" % n, "avg(%s)" % n] if n and dict(table.columns)[n] not in ("float8", "real") else []) + ["%s(%s)" % (r.choice(["min", "max", "count"]), r.choice([c for c, t in table.columns if t not in ("bool", "uuid", "xid", "json", "jsonb")] or ["1"]))]
         return "select %s from %s%s%s" % (", ".join(parts), table.name, where(r, table), r.choice(["", "", " having count(*) > 1"]))
     if k < 0.45:
         outputs, count = "*", len(table.columns)
     else:
-        outputs = [value(r, t, table) for _, t in table.columns] + r.choice([[], ["1"], ["'x' as b"]])
+        outputs = [value(r, t, table) if t != "json" else n for n, t in table.columns] + r.choice([[], ["1"], ["'x' as b"]])
         count, outputs = len(outputs), ", ".join(outputs)
-    # Every output in the end, so that only equal rows can change places.
-    order = [r.choice(["%d", "%d desc", "%d nulls first", "%d desc nulls last"]) % (i + 1) for i in r.sample(range(count), count)]
+    # Every output in the end, so that only equal rows can change places. Nobody can sort by `json`, but by its text.
+    places = [str(i + 1) if i >= len(table.columns) or table.columns[i][1] != "json" else table.columns[i][0] + "::text" for i in range(count)]
+    order = [r.choice(["%s", "%s desc", "%s nulls first", "%s desc nulls last"]) % places[i] for i in r.sample(range(count), count)]
     if r.random() < 0.3:
         n, t = r.choice(table.columns)
+        n += "::text" if t == "json" and r.random() < 0.95 else ""
         order.insert(0, value(r, r.choice(["int", "text"]), table) + " + 0" if r.random() < 0.1 else n + collate(r, t, 0.4) + r.choice(["", " desc"]))
     if table.key and outputs == "*" and r.random() < 0.6:
         order = [n + collate(r, dict(table.columns)[n], 0.2) + (" desc" if r.random() < 0.5 else "") for n in table.key]
@@ -423,8 +442,8 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3
-    return CHOSEN + RETURNING + join_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [moved_scripts.script]
+    return CHOSEN + RETURNING + join_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -566,7 +585,8 @@ def loose(answer):
 def alike(statement, a, b):
     """Whether two answers say the same, as far as a statement settles it."""
     if "\t@" in a or "\t@" in b:
-        return a == b
+        # Whoever waited changed its rows in its own order.
+        return [rows_sorted(x) for x in re.split(r"(?=\t@\d\t)", a)] == [rows_sorted(x) for x in re.split(r"(?=\t@\d\t)", b)]
     if a == b:
         return True
     if "order by" not in statement and rows_sorted(a) == rows_sorted(b) or plain(a) == plain(b):
@@ -601,7 +621,7 @@ def allowed(statement, a, b):
         return b.split("\t")[2]
     if b.startswith("err\t54000\tindex row size"):
         return "a key that's too long"
-    if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith("ok"):
+    if a.startswith("err\t42883\toperator does not exist: character varying[] = text[]") and b.startswith(("ok", "err\t2202E")):
         return "arrays of two kinds of text"
     if a.startswith("err\t2202E") and b.startswith("err\t2202E"):
         return "the first of two mistakes in subscripts"
@@ -626,8 +646,6 @@ def allowed(statement, a, b):
     own = [re.split(r"\t@\d\t", x)[0] for x in (a, b)]
     if own[0] == own[1] and max(len(won[0]), len(won[1])) > 1:
         return "either of two that waited may go first"
-    if re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", a) == re.sub(r"\t(UPDATE|DELETE) 0", r"\t\1 1", b):
-        return "a row that was put back is still the same row"
     return "goes by the order of rows" if goes_by_order(statement, a, b) else ""
 
 
