@@ -97,6 +97,13 @@ CROWDS = [
     on("begin", "update t set b = 5 where a = 1", "@2 insert into t values (1, 1) on conflict (a) do update set b = t.b + (select b from t x where x.a = excluded.a) returning b, (select b from t x where x.a = 1)", "commit"),
     on("begin", "insert into t values (5, 5)", "@2 insert into t values (5, 6) on conflict (a) do update set b = t.b + (select count(*) from t) returning b, (select count(*) from t)", "commit"),
     on("begin", "delete from t where a = 1", "@2 update t set b = (select sum(b) from t) returning a, (select count(*) from t)", "commit"),
+    # statements in WITH that wait
+    on("begin", "update t set b = 11 where a = 1", "@2 with x as (delete from t where a <= 2 returning a, b) insert into u select a + 10, b from x returning *", "commit"),
+    on("begin", "delete from t where a = 1", "@2 with x as (update t set b = 0 where a <= 2 returning a) select count(*), (select count(*) from t) from x", "commit"),
+    on("begin", "update t set b = 11 where a = 1", "@2 with x as (update t set c = 'x' where a = 2 returning a) update t set c = 'y' where a <= 2 returning a, b, c", "commit"),
+    on("begin", "update t set b = 11 where a = 1", "@2 " + RR, "@2 with x as (delete from t where a = 1 returning a) select * from x", "commit", "@2 rollback"),
+    on("begin", "insert into u values (9, 9)", "@2 with x as (insert into u values (9, 1) on conflict (a) do update set b = u.b + 1 returning b) select * from x", "commit"),
+    on("begin", "update t set b = 11 where a = 1", "@2 with x as (delete from u where a = 5), y as (delete from t where a = 1) select 1", "rollback"),
     # many rows, so that each statement stops and goes on
     ["create table t /* big */ (a int primary key, b int)", "insert into t select g, g % 7 from generate_series(1, 2000) g", "update t set b = (select count(*) from t x where x.a < 5) + b where a in (select a from t where b < 5)", "select count(*), sum(b) from t",
      "update t set (a, b) = (select a + 5000, max(x.b) from t x where x.a = t.b) where a % 50 = 0", "select count(*), min(a), max(a), sum(b) from t", "delete from t where b in (select b from t group by b having count(*) > 300) returning (select count(*) from t) = 2000", "delete from t where b in (select b from t group by b having count(*) > 300)", "select count(*), sum(b) from t",
@@ -112,7 +119,35 @@ WITHS = [
     each("with q as (select a from u) delete from t using q where q.a = t.a returning t.a, q.a", "with q as (select a from t) delete from t where a in (select a + 1 from q) or a in (select a from q x where x.a > 2) returning *, (select count(*) from q)", "with q as (select t.b) delete from t using u where u.a = t.a", "with q as (select 1) delete from t where z = 1",
          "with q as (select a from u) delete from t where exists (select 1 from q where q.a = t.a) returning (select max(a) from q)", "with q as (select a from u) delete from t where a = q.a", "with t as (select 1 as a) delete from t returning *", "with q as (select a from u) delete from t using q x, q y where x.a = t.a and y.a = x.a + 1 returning *"),
 ]
-CHOSEN = UPDATES + WITHS + DELETES + ENDS + OWN + COUNTED + RULES
+# Statements in WITH that change rows.
+PARTS = [
+    each("with gone as (delete from t where a <= 2 returning *) insert into u (a, b, c) select a + 10, b, c from gone returning *", "with x as (insert into u values (9, 9, 'new') returning a, b) select x.*, (select count(*) from u) from x", "with x as (delete from t) select count(*) from t",
+         "with x as (update t set b = 1 where a = 3) select * from x", "with recursive x as (delete from t where a in (select a from x) returning a) select * from x", "select * from (with x as (delete from t returning a) select * from x) y", "insert into u with x as (delete from t returning a, b, c) select * from x",
+         "with x as (delete from t where a = 4 returning *) insert into t select a, 0, 'again' from x", "with x(p, q) as (delete from t where a = 2 returning a, b) select p + q from x", "with x(p, q, r) as (delete from t returning a, b) select 1", "with x as (delete from t returning a), x as (select 1) select 1",
+         "with x as (update t set b = 0 returning old.b as was, new.b as now, a) select sum(was), sum(now) from x where a < 3", "with x as (select max(a) m from t), y as (insert into t select m + 1, m from x returning a) select a, m from x, y", "with x as (delete from t returning a), y as (select a from x where a > 1) insert into u select a + 20 from y",
+         "with recursive n (i) as (select 1 union all select i + 1 from n where i < 3), x as (delete from t where a in (select i from n) returning a) select sum(a) from x", "with x as (delete from t where a = 1 returning a) update u set b = x.a from x where u.a = x.a returning *", "with x as (insert into u values (1, 1) returning a) select 1",
+         "with x as (delete from t returning a) delete from u using x where x.a = u.a returning u.a, (select count(*) from x), (select count(*) from u)", "with x as (update nosuch set a = 1) select 1", "with x as (update t set nosuch = 1) select 1", "with x as (insert into t values (9) returning a) select a from x union all select a from x"),
+    # all of it runs, however little is read
+    each("with x as (delete from t returning a) select 1", "with x as (delete from t returning a) select a from x order by a limit 1", "with x as (delete from t returning a) select count(*) from x limit 0", "with x as (delete from t returning a) insert into u select a from x where false", "with x as (insert into u select a + 30, b from t returning a) select 1 where exists (select 1 from x)",
+         "with x as (update t set b = 5 where a = 1), y as (delete from u where a = 1), z as (insert into u values (77)) select (select count(*) from t), (select count(*) from u)", "with x as (delete from t returning a), y as (select 1 / 0 from x) select 1", "with x as (update t set b = 1 / (a - 2)) select 1", "with x as (delete from t returning a) select 1 / 0"),
+    # two parts and one row
+    each("with x as (delete from t where a = 3 returning a), y as (update t set b = 0 where a = 3 returning a) select 'x', a from x union all select 'y', a from y", "with y as (update t set b = 0 where a = 3 returning a), x as (delete from t where a = 3 returning a) select (select count(*) from x), (select count(*) from y)",
+         "with x as (update t set c = 'one' where a = 2 returning a) update t set c = 'two' where a in (select a from x) returning a, c", "with x as (update t set c = 'one' where a = 2) update t set c = 'two' where a <= 2 returning a, c", "with x as (update t set c = 'one' where a = 2) delete from t where a <= 2 returning a, c",
+         "with x as (delete from t where a = 2) update t set c = 'two' where a <= 2 returning a, c", "with x as (update t set b = b + 1 where a = 1 returning b), y as (update t set b = b + 10 where a = 1 returning b) select x.b, (select count(*) from y) from x", "with x as (update t set a = 50 where a = 1 returning a) update t set b = 1 where a = 1 or a = 50 or a in (select a from x)",
+         "with x as (insert into u values (1, 1, 'z') on conflict (a) do update set c = 'upd' returning a, c), y as (insert into u values (1, 1, 'z') on conflict (a) do update set c = 'upd2' returning a, c) select * from x, y", "with x as (insert into u values (50, 1, 'z') returning a), y as (insert into u values (50, 1, 'z') on conflict do nothing returning a) select (select count(*) from x), (select count(*) from y)",
+         "with x as (delete from t where a = 1 returning a) insert into t select a, 5 from x on conflict (a) do update set b = 6 returning b", "with x as (insert into t values (8, 8) returning a) update t set b = 9 where a in (select a from x) returning *", "with x as (insert into t values (8, 8) returning a) delete from t where a in (select a from x) returning *"),
+    each("with x as (delete from t where b = (select max(b) from t) returning a) insert into t select x.a, (select count(*) from t) from x returning *", "with x as (update t set b = (select sum(b) from t) returning a, b) select sum(b), (select sum(b) from t) from x", "with x as (delete from t where a = 1 returning a) insert into t values (1, 1)",
+         first=["update t set b = coalesce(b, 0) + 1", "delete from t where a = 2", "insert into t values (7, 70)", "update t set a = 8 where a = 4"]),
+    on("begin", "with x as (delete from t where a = 1 returning *) insert into u select a + 10, b, c from x", "savepoint s", "with x as (delete from t returning *) insert into u select a, b, c from x", "rollback to s", "with x as (delete from t where a = 3 returning *), y as (insert into u values (3)) select 1", "rollback to s", "with x as (update t set b = 1 returning a) select count(*) from x", "commit"),
+    ["create table log (n serial primary key, a int, what text default 'none')", *on("with x as (insert into log (a, what) select a, 'x' from t returning n), y as (insert into log (a) select a from t returning n) select (select count(*) from x), (select sum(n) from y)", "select count(*), count(distinct n), min(what) from log",
+     "with x as (update t set b = b + 1 where a = 1 returning old.b as was, b) insert into log (a, what) select was, 'to ' || b from x returning n, a, what", "with x as (insert into log (a) values (1) returning n) select currval('log_n_seq') = n from x")],
+    ["create table p (a int primary key, b int check (b < 50))", "create table k (i int primary key, a int references p, g int generated always as (i * 2) stored)", "insert into p values (1, 1), (2, 2)", "insert into k values (1, 1)",
+     "with x as (insert into p values (5, 5) returning a) insert into k select 5, a from x returning *", "with x as (insert into k values (6, 6)) insert into p values (6, 6)", "with x as (insert into k values (7, 7)) insert into p values (8, 8)", "with x as (delete from p where a = 1) delete from k where a = 1", "with x as (delete from p where a = 6) select 1",
+     "with x as (insert into p values (9, 90) returning a) select 1", "with x as (insert into k (i, g) values (1, 1)) select 1", "with x as (delete from k returning i, g) select sum(i), sum(g) from x", "select * from p order by a", "select * from k order by i"],
+    ["create table t /* big */ (a int primary key, b int)", "create table u (a int primary key, b int)", "insert into t select g, g % 7 from generate_series(1, 2000) g", "with x as (delete from t where b < 3 returning a, b) insert into u select a, b from x where b > 0", "select count(*), sum(a) from t", "select count(*), sum(a) from u",
+     "with x as (update t set b = b + 1 returning a, b), y as (delete from u returning a) select (select sum(b) from x), (select count(*) from y), (select sum(b) from t), count(*) from u", "select count(*), sum(b) from t", "with x as (delete from t returning a, b) select a from x order by a limit 2", "select count(*) from t", "select count(*) from u"],
+]
+CHOSEN = UPDATES + WITHS + PARTS + DELETES + ENDS + OWN + COUNTED + RULES
 
 VALUES = ["max(b)", "min(a)", "count(*)", "sum(b)", "max(d)", "count(b)"]
 
@@ -187,12 +222,39 @@ def sets(r, row):
 
 def statement(r):
     """Mostly one of `plain`, and sometimes a WITH in front that takes the place of `u`."""
+    if r.random() < 0.2:
+        return parts(r)
     out = plain(r)
     if not re.match("update|delete from t", out) or r.random() < 0.7:
         return out
     rows = r.choice(["select * from u", "select a, b, c from t", "select a + 1 as a, b, c from u where b is not null", "select * from u where a in (select b / 10 from t)", "select x.a, y.b, x.c from u x join t y on x.a = y.a"])
     out = re.sub(r"\b(from|using) u\b", r"\1 w1 as u" if r.random() < 0.5 else r"\1 w2 as u", out).replace("as u x", "x").replace("as u o", "o")
     return "with w1 as %s(%s), w2 as (%s) %s" % (r.choice(["", "materialized ", "not materialized "]), rows, r.choice([rows, "select * from w1 where a < 4", "select x.* from w1 x, w1 y where x.a = y.a"]), out)
+
+
+def part(r):
+    k = r.random()
+    if k < 0.35:
+        return "delete from %s where a %s %d" % (r.choice("ttu"), r.choice(["=", "<", ">"]), r.randint(1, 6))
+    if k < 0.7:
+        return "update %s set %s where a %s %d" % (r.choice("ttu"), r.choice(["b = " + number(r, None, 0, True), "c = 'part'", "b = b + 1"]), r.choice(["=", "<", ">"]), r.randint(1, 6))
+    end = r.choice(["", " on conflict do nothing", " on conflict (a) do update set b = excluded.b"])
+    if k < 0.85:
+        return "insert into %s (a, b, c) values (%d, %s, 'part')%s" % (r.choice("tu"), r.randint(1, 30), number(r, None, 0, True), end)
+    return "insert into %s (a, b, c) select a + %d, b, c from %s%s" % (r.choice("tu"), r.choice([10, 20, 30]), r.choice("tu"), end)
+
+
+def parts(r):
+    """Statements in WITH that change rows, which others there and the one behind them read, or not."""
+    count, made = r.choice([1, 1, 2, 3]), []
+    for i in range(count):
+        made.append("p%d as (%s returning a, b, c)" % (i, part(r)) if i == 0 or r.random() < 0.7 else "p%d as (select a, b, c from p%d where b is not null)" % (i, i - 1))
+    p = "p%d" % r.randrange(count)
+    end = r.choice([
+        "select count(*), sum(a), max(b) from %s" % p, "select * from %s order by a, b, c" % p, "select (select count(*) from t), (select count(*) from u)", "select x.a, t.b from %s x join t on t.a = x.a order by 1, 2" % p, "select a from %s order by a limit 1" % p,
+        "insert into %s (a, b, c) select a + %d, b, c from %s%s returning a, b" % (r.choice("tu"), r.choice([0, 0, 10, 40]), p, r.choice(["", " on conflict do nothing", " on conflict (a) do update set c = 'end'"])),
+        "delete from %s where a in (select a from %s) returning a" % (r.choice("tu"), p), "update t set b = x.b from %s x where x.a = t.a returning t.a, t.b" % p, "update t set c = 'end' where a < %d returning a, (select count(*) from %s)" % (r.randint(1, 6), p), plain(r)])
+    return "with %s %s" % (", ".join(made), end)
 
 
 def plain(r):
