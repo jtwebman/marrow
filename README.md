@@ -58,7 +58,7 @@ Only programs on the same computer can connect, because there are no passwords y
 - **`SELECT`** with every kind of join, `WHERE`, `GROUP BY` (also `ROLLUP`, `CUBE` and `GROUPING SETS`), `HAVING`, `DISTINCT`, aggregates such as `count(DISTINCT ..)`, `string_agg(.. ORDER BY ..)`, `array_agg`, `json_agg`, `bool_or` and `stddev`, `UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY` and `LIMIT`, `WITH` (also `RECURSIVE`), and subqueries in `FROM` (also `LATERAL`), `WHERE`, `IN`, `EXISTS`, `ANY` and anywhere else a value goes, functions that give rows (`unnest`, `generate_series`, `jsonb_array_elements` ..); `INSERT`, `UPDATE`, `DELETE` and `RETURNING`.
 - **Types:** numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, and arrays of all of them, with about 350 of Postgres's functions, and their operators, also regular expressions.
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
-- **Transactions** with savepoints, read committed and repeatable read, many writers at once.
+- **Transactions** with savepoints, read committed and repeatable read, many writers at once, and advisory locks (`pg_advisory_lock`).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL.
 - **Drivers:** psycopg and node-postgres are tested.
 

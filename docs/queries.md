@@ -58,6 +58,17 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 - **`RETURNING`** tells about each row as soon as it's changed. It can name the row before and after the change as `old` and `new`, as in Postgres 18 and later. When the client's batch is full the statement pauses, and changes the rest once there's room.
 - **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`.
 
+## Advisory locks and `pg_sleep`
+
+`pg_advisory_lock` and its kin (`pkg/store/advisory.blood`, `pkg/run/advice.blood`) are locks that apps give a number of their own, for jobs that only one should do at a time. They work as in Postgres: alone or shared, one number or two, until the session lets go or its transaction ends. They're only in memory, and count against its limit.
+
+- **A session's lock outlives its transactions,** also those that fail. It goes with `pg_advisory_unlock`, `DISCARD ALL`, or when the connection ends, however it ends. Pools that hand a connection on without `DISCARD ALL` hand on its locks too, as with Postgres.
+- **Whoever gets a transaction's lock sees what that transaction committed.** The lock is free only once the commit is flushed.
+- **Lining up:** one that wants a lock alone has those that share it line up behind it, or it might wait for ever. If the line itself would be a deadlock, the one that shares goes first, as in Postgres.
+- **Deadlocks** are found across advisory locks, rows and tables, and whoever is in the way counts at that moment, with every one of those that share a lock.
+- **A nap** (`pg_sleep`, `pg_sleep_for`, `pg_sleep_until`) keeps no thread busy, so thousands can sleep. `statement_timeout`, a cancel and a lost connection end it.
+- **What's different:** a session that lets go of a lock and takes it again in the same query may have it before one that waited to share it. `pg_locks` doesn't show these locks yet (S6-14).
+
 ## Plans of several steps
 
 A query on one table goes straight from the table to its answer. Everything else is a list of **steps** (`pkg/run/steps.blood`), each a place in the list, and the last one gives the rows that the query's outputs, totals and sorting work on.

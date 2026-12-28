@@ -1,0 +1,219 @@
+/// Locks that apps give a number of their own, and that mean something only to them.
+namespace store
+
+/// `pair`: it came as two numbers. Those are other locks than the ones with one number.
+@derive(Copy, Eq, Show)
+pub struct Advice { pub pair: bool, pub number: u64 }
+
+/// A session holds a lock until it lets go, and a transaction (`txn` isn't 0 then) until it's over. What belongs to one
+/// session never keeps itself out.
+@derive(Copy, Eq, Show)
+pub struct Holder { pub session: u64, pub txn: u64 }
+
+/// Sessions are in `Waits` too, by numbers that no transaction has.
+priv const SESSION: u64 = 1 << 63
+
+pub fn name_of_session(session: u64) -> u64 { SESSION | session }
+
+priv fn Holder.name(o: Holder) -> u64 { if o.txn != 0 { o.txn } else { name_of_session(o.session) } }
+
+/// What a transaction asked for and didn't get yet.
+@derive(Copy, Eq, Show)
+struct Asked { of: Advice, session: u64, shared: bool }
+
+/// Shared by every thread. Nothing in it needs to survive a crash.
+pub struct Advisory {
+    priv all: std.sync.Mutex<AdvisoryList>
+    /// Locks and holders together, for the memory budget.
+    priv places: std.sync.Atomic<u64>
+}
+
+/// Clients choose the numbers, so they're in a tree and not hashed. `spent` has locks that nobody holds, but that wait
+/// until the log is flushed up to there.
+priv struct AdvisoryList { by_key: std.BTreeMap<(bool, u64), AdvisoryLock>, spent: std.VecDeque<(u64, Advice)>, held: u64 }
+
+priv struct AdvisoryLock {
+    holders: Vec<(Holder, bool)>
+    /// The transaction that waits to have it alone. Others line up behind it, or it might wait for ever.
+    wants: Option<u64> = .None
+    /// Where the last commit of a holder ends in the log, and of one that held it alone.
+    end: u64 = 0
+    end_alone: u64 = 0
+}
+
+pub fn Advisory.new() -> Advisory {
+    Advisory { all: std.sync.Mutex.new<AdvisoryList>(AdvisoryList { by_key: std.BTreeMap.new<(bool, u64), AdvisoryLock>(), spent: std.VecDeque.new<(u64, Advice)>(), held: 0 }), places: std.sync.Atomic.new<u64>(0) }
+}
+
+pub fn Advisory.free(move l: Advisory) {
+    let Advisory { all, places: _ } = move l
+    let _ = std.sync.Mutex.into_inner(move all)
+}
+
+pub fn Advisory.places(l: Advisory) -> u64 { l.places.load(.Relaxed) }
+
+fn Advisory.count(l: Advisory, a: AdvisoryList) { l.places.store(a.by_key.len() + a.held, .Relaxed) }
+
+/// `waiter` is the transaction that waits if it can't be had, or 0 if nobody will. With `in_turn` it lines up.
+fn Advisory.take(l: Advisory, of: Advice, who: Holder, shared: bool, waiter: u64, in_turn: bool, flushed: u64) -> Took {
+    l.all.with { mut a =>
+        let got = a.take(of, who, shared, waiter, in_turn, flushed)
+        l.count(a)
+        got
+    }
+}
+
+fn Advisory.let_go(l: Advisory, of: Advice, who: Holder, shared: bool, end: u64, flushed: u64) {
+    l.all.with { mut a =>
+        a.let_go(of, who, shared, end, flushed)
+        l.count(a)
+    }
+}
+
+fn Advisory.stop_wanting(l: Advisory, of: Advice, txn: u64) {
+    l.all.with { mut a =>
+        a.stop_wanting(of, txn)
+        l.count(a)
+    }
+}
+
+/// Who is in the way now. If it isn't the one that `txn` waits for, it must ask again, or it would wait for someone who's done.
+fn Advisory.in_the_way(l: Advisory, x: Asked, txn: u64) -> Option<u64> { l.all.with { mut a => a.in_the_way(x, txn) } }
+
+/// Everyone who is in the way, with `line` also who's before `txn` in the line.
+fn Advisory.all_in_the_way(l: Advisory, x: Asked, txn: u64, line: bool) -> Vec<u64> { l.all.with { mut a => a.all_in_the_way(x, txn, line) } }
+
+/// Whether nobody who has it is in the way, only who's before `txn` in the line.
+fn Advisory.waits_for_its_turn(l: Advisory, x: Asked, txn: u64) -> bool {
+    l.all.with { mut a => a.all_in_the_way(x, txn, false).is_empty() && a.in_the_way(x, txn).is_some() }
+}
+
+priv fn AdvisoryList.all_in_the_way(a: AdvisoryList, x: Asked, txn: u64, line: bool) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let .Some(lock) = a.by_key.get_view((x.of.pair, x.of.number)) else { return all }
+    let mine = false
+    for (who, is_shared) in lock.holders {
+        if who.session == x.session { mine = true } else if !(x.shared && is_shared) { all.push(who.name()) }
+    }
+    if line && !mine && lock.wants is .Some(other) && other != txn { all.push(other) }
+    all
+}
+
+priv fn AdvisoryList.take(mut a: AdvisoryList, of: Advice, who: Holder, shared: bool, waiter: u64, in_turn: bool, flushed: u64) -> Took {
+    a.sweep(flushed)
+    let lock = a.by_key.remove((of.pair, of.number)) ?? AdvisoryLock { holders: [] }
+    let got = lock.take(who, shared, waiter, in_turn, flushed)
+    if got is .Took { a.held += 1 }
+    a.put_back(of, lock)
+    got
+}
+
+priv fn AdvisoryList.put_back(mut a: AdvisoryList, of: Advice, move lock: AdvisoryLock) {
+    if lock.holders.is_empty() && lock.wants.is_none() {
+        if lock.end == 0 { return }
+        a.spent.push_back((lock.end, of))
+    }
+    a.by_key.insert((of.pair, of.number), lock)
+}
+
+/// Forgets those that aren't held and whose last commit is safe by now.
+priv fn AdvisoryList.sweep(mut a: AdvisoryList, flushed: u64) {
+    while a.spent.front() is .Some(first) && first.0 <= flushed {
+        let .Some(x) = a.spent.pop_front() else { return }
+        let key = (x.1.pair, x.1.number)
+        let is_idle = a.by_key.get_view(key) is .Some(lock) && lock.holders.is_empty() && lock.wants.is_none() && lock.end <= flushed
+        if is_idle { let _ = a.by_key.remove(key) }
+    }
+}
+
+priv fn AdvisoryList.let_go(mut a: AdvisoryList, of: Advice, who: Holder, shared: bool, end: u64, flushed: u64) {
+    a.sweep(flushed)
+    let .Some(taken) = a.by_key.remove((of.pair, of.number)) else { return }
+    let lock = taken
+    let before = lock.holders.len()
+    lock.holders = lock.holders.filter { x => x != (who, shared) }
+    a.held -= before - lock.holders.len()
+    lock.end = std.num.max(lock.end, end)
+    if !shared { lock.end_alone = std.num.max(lock.end_alone, end) }
+    a.put_back(of, lock)
+}
+
+priv fn AdvisoryList.stop_wanting(mut a: AdvisoryList, of: Advice, txn: u64) {
+    let .Some(taken) = a.by_key.remove((of.pair, of.number)) else { return }
+    let lock = taken
+    if lock.wants == .Some(txn) { lock.wants = .None }
+    a.put_back(of, lock)
+}
+
+priv fn AdvisoryList.in_the_way(a: AdvisoryList, x: Asked, txn: u64) -> Option<u64> {
+    let .Some(lock) = a.by_key.get_view((x.of.pair, x.of.number)) else { return .None }
+    lock.in_the_way(x.session, x.shared, txn, true)
+}
+
+/// Who keeps `session` from having it.
+priv fn AdvisoryLock.in_the_way(l: AdvisoryLock, session: u64, shared: bool, txn: u64, in_turn: bool) -> Option<u64> {
+    let mine = false
+    for (who, is_shared) in l.holders {
+        if who.session == session { mine = true } else if !(shared && is_shared) { return .Some(who.name()) }
+    }
+    if in_turn && !mine && l.wants is .Some(other) && other != txn { .Some(other) } else { .None }
+}
+
+priv fn AdvisoryLock.take(mut l: AdvisoryLock, who: Holder, shared: bool, waiter: u64, in_turn: bool, flushed: u64) -> Took {
+    if l.holders.contains((who, shared)) { return .HadIt }
+    if l.in_the_way(who.session, shared, waiter, in_turn) is .Some(by) {
+        if !shared && waiter != 0 && l.wants.is_none() { l.wants = .Some(waiter) }
+        return .Held { by }
+    }
+    if (if shared { l.end_alone } else { l.end }) > flushed { return .Unflushed }
+    if waiter != 0 && l.wants == .Some(waiter) { l.wants = .None }
+    l.holders.push((who, shared))
+    .Took
+}
+
+// ---- for sessions ----
+
+/// How to have a lock.
+@derive(Copy, Eq, Show)
+pub struct Taking {
+    pub shared: bool
+    /// Only until the transaction ends.
+    pub for_txn: bool
+    /// Or it says no.
+    pub waits: bool
+}
+
+/// Takes a lock for `session`, or for its transaction `t`. False if someone else has it and this shouldn't wait.
+pub fn Store.advise(s: Store, mut t: Txn, session: u64, of: Advice, how: Taking) -> bool fails { Stop } {
+    // Whoever holds one, or waits, has a number that others can wait for.
+    if how.waits || how.for_txn { s.begin(mut t, .Ordinary)? }
+    if !s.has_room_for_lock(.Ordinary) { fail .OverBudget }
+    let asked = Asked { of, session, shared: how.shared }
+    if t.asked != .Some(asked) { s.stop_waiting(mut t) }
+    t.session = session
+    let (who, waiter) = (Holder { session, txn: if how.for_txn { t.id } else { 0 } }, if how.waits { t.id } else { 0 })
+    let got = s.advisory.take(of, who, how.shared, waiter, true, s.wal.log.flushed())
+    if how.waits && got is .Held { .. } && s.waits.is_stuck_in_line(s.advisory, t.id, asked) { got = s.advisory.take(of, who, how.shared, waiter, false, s.wal.log.flushed()) }
+    match got {
+        .Took | .Raised => if how.for_txn { t.advice.push((of, how.shared)) }
+        .HadIt => ()
+        .Unflushed => fail .Unflushed
+        .Held { by } => {
+            if !how.waits { return false }
+            t.asked = .Some(asked)
+            fail .Wait { txn: by }
+        }
+    }
+    s.stop_waiting(mut t)
+    true
+}
+
+/// Lets go of a lock that `session` holds. Then ring for `name_of_session(session)` and for its transaction.
+pub fn Store.unadvise(s: Store, session: u64, of: Advice, shared: bool) {
+    s.advisory.let_go(of, Holder { session, txn: 0 }, shared, 0, s.wal.log.flushed())
+}
+
+/// Gives back some of what a transaction took, once a commit that ends at `end` is safe.
+fn Store.give_back_advice(s: Store, all: [(Advice, bool)], who: Holder, end: u64) {
+    for (of, shared) in all { s.advisory.let_go(of, who, shared, end, s.wal.log.flushed()) }
+}

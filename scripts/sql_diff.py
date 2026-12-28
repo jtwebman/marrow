@@ -23,6 +23,7 @@ import rows_scripts
 import moved_scripts
 import regex_scripts
 import sequence_scripts
+import advice_scripts
 import system_scripts
 import types_diff
 from types_diff import read, write
@@ -596,11 +597,11 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "regex": regex_scripts, "foreign": foreign_scripts, "rows": rows_scripts}.get("".join(sys.argv[5:6]))
+    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "regex": regex_scripts, "foreign": foreign_scripts, "rows": rows_scripts, "advice": advice_scripts}.get("".join(sys.argv[5:6]))
     if only:
         return only.CHOSEN + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [regex_scripts.script] * 2 + [moved_scripts.script] + [foreign_scripts.script] * 3
-    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + regex_scripts.CHOSEN + foreign_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [regex_scripts.script] * 2 + [moved_scripts.script, advice_scripts.script] + [foreign_scripts.script] * 3
+    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + regex_scripts.CHOSEN + foreign_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + advice_scripts.CHOSEN + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -697,8 +698,11 @@ def ask(scripts):
     out = []
     for script in scripts:
         first = clients[0].conn
+        # Random joins can give any number of rows. Whoever waits for another client isn't slow, though.
+        limit = "30s" if any(s.startswith("@") for s in script) else "1s"
         for c in clients:
-            c.conn.execute("set session characteristics as transaction isolation level read committed, read write")
+            c.conn.execute("set session characteristics as transaction isolation level read committed, read write; set statement_timeout = '%s'" % limit)
+            c.conn.execute("select pg_advisory_unlock_all()")
         for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
             first.execute('drop schema "%s" cascade' % schema)
         first.execute("create schema public")
@@ -891,7 +895,7 @@ def allowed(statement, a, b, before, script):
             return "an index's expression as it was written"
     if "ok\tCREATE INDEX" in before or "ok\tDROP INDEX" in before or re.match(r"(create|drop) .*index", statement):
         # What a savepoint took is held until the transaction ends.
-        if "ok\tSAVEPOINT" in before and (b == "waits" or "\t@" in a and "\t@" not in b):
+        if "ok\tSAVEPOINT" in before and (b in ("waits", "busy") or "\t@" in a and "\t@" not in b):
             return "a table is held for longer"
         if "err\t40001" in b:
             return "a table that others changed"
@@ -968,6 +972,10 @@ def allowed(statement, a, b, before, script):
         return "a taken key is told at once"
     if own[0] == own[1] and (max(len(won[0]), len(won[1])) > 1 or went[0] and went[1] and went[0] != went[1]):
         return "either of two that waited may go first"
+    if re.search(r"group by.*\b(cube|rollup|grouping sets)\b.*\bcoalesce\(.*order by", statement) and rows_sorted(a) == rows_sorted(b):
+        return "stock takes coalesce(x, ..) for x if x can't be null, also where a grouping set leaves it out"
+    if re.search("advisory_unlock.* pg_(try_)?advisory", statement) and "\t@" in a:
+        return "who lets go of a lock and wants it back may have it before those that wait"
     # Two that waited may have changed the same row by turns, or one copied what the other changed, and only now it shows.
     changed = r"\t@\d\tok\t(?:UPDATE [1-9].*\t@\d\tok\t(?:UPDATE|INSERT 0)|INSERT 0 [1-9].*\t@\d\tok\tUPDATE) [1-9]"
     if statement.startswith("select") and b.startswith("ok") and re.search(changed, before) and a.count("|") == b.count("|"):

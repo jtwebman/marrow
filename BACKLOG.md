@@ -651,15 +651,22 @@ Before step 5, because everything should work before we test connections and spe
 ### S2-10 Row locks without a change
 - status: todo
 - deps: S3-4d
-- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), and `pg_advisory_lock` and its kind (how migration tools keep each other out), kept in memory with a limit. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
+- do: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `NOWAIT` and `SKIP LOCKED` (how apps hand out waiting jobs), kept in memory with a limit as the advisory locks are. `Write.Lock` writes the row again instead, so it can't be shared, and a repeatable read transaction then fails with `40001` where Postgres goes on. Foreign keys need the shared ones.
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ### S6-8e Functions that do something
-- status: doing
+- status: done
 - deps: S4-3c
 - note: `set_config` works, and `current_setting` of a name that's only known while the query runs. With them came what tools ask of a schema: sizes (`pkg/store/measure.blood` samples big trees), `has_.._privilege`, `pg_has_role`, `pg_index_has_property` and its like, `pg_backend_pid`, `txid_current`, `pg_postmaster_start_time` (`pkg/run/facts.blood`). `KIND=system scripts/sql-diff.sh` compares them all with stock. `COPY pg_class TO STDOUT` never ended; it works now.
-- do: what's left are functions that wait: `pg_sleep` (it can be cancelled) and the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once). Both need the type `void`. A session can hold such a lock with no transaction open, so waiting for one needs more than `Store.wait_for`, and deadlocks have to be found across both kinds. Then `pg_notify` (S6-6b).
+- note: naps and advisory locks work ("Advisory locks and `pg_sleep`" in `docs/queries.md`). `KIND=advice scripts/sql-diff.sh` has three sessions take, line up for and let go of them, with rows, savepoints and deadlocks: 1,513 scripts agree with stock but for who gets a freed lock first. `Waits` looks at who is in the way at that moment, which S2-10 can use for shared row locks. `pg_notify` comes with S6-6b.
+- do: `set_config`, `pg_sleep`, the advisory locks and the facts that tools ask for.
 - done when: they do what stock's do, in the order the rows come, also when the statement fails or is undone.
+
+### S2-10b Tables: lining up without a deadlock
+- status: todo
+- deps: S6-8e
+- do: a statement that lines up behind a `DROP`, `CREATE INDEX` or `TRUNCATE` that waits can be in a circle only because of the line, and one of them gets `40P01`. Postgres lets it go first. `Waits` does that for advisory locks (`is_stuck_in_line`); let `Locks` use it too.
+- done when: schedules of three sessions that change a table and its rows give no deadlock that stock doesn't.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
 - status: todo
