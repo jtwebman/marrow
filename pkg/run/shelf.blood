@@ -1,10 +1,18 @@
 /// The queries of a WITH that others share the rows of. Each puts its rows on a shelf, where any number of readers find them.
 /// It goes on only when a reader wants a row that isn't there yet, so one that would never end is fine if nobody wants
-/// everything.
+/// everything. The statements there that change rows are different: see `parts.blood`.
 namespace run
 
 /// Such a query in the plan of its statement, which has them all in one list, each at the place of its number.
-struct Shelved { number: u32, query: Query, at_once: u64 }
+struct Shelved {
+    number: u32
+    query: Query
+    at_once: u64
+    /// It's a statement that changes rows. Then `query` is empty.
+    change: Option<Box<Plan>>
+    /// What it's given, if it's ready to be read as soon as the statement begins. Otherwise the query that has it sees to that.
+    given: Option<Handed>
+}
 
 /// What every step is told: which rows it sees, and the queries of the statement's WITHs.
 struct Look { at: store.View, plans: [Shelved] }
@@ -29,6 +37,9 @@ struct Shelves {
 /// Gives a shelf its rows.
 struct Filler {
     reader: Reader
+    /// Instead of the reader, for a statement that changes rows: just one of the two.
+    inserter: Vec<Inserter>
+    editor: Vec<Editor>
     x: With
     inner: Purse
     batch: Batch
@@ -52,7 +63,17 @@ fn Shelves.start(mut h: Shelves, s: store.Store, v: Look, number: u32, move x: W
     h.all[n].purse.most = share
     h.all[n].purse.charge(s, expr.heft_of(x.params))?
     h.all[n].purse.hold_on()
-    h.all[n].source.push(Filler { reader: Reader { most: .Some(share), ..Reader.new() }, x: move x, inner: Purse.new(share), batch: Batch.of(v.plans[n].at_once, batch_size(share)), next: 0, ended: false })
+    let f = Filler { reader: Reader { most: .Some(share), ..Reader.new() }, inserter: [], editor: [], x: move x, inner: Purse.new(share), batch: Batch.of(v.plans[n].at_once, batch_size(share)), next: 0, ended: false }
+    if v.plans[n].change is .Some(c) {
+        // What its queries give has the other half.
+        if c.view().asks_while_changing() { f.inner.most /= 2 }
+        match c.view() {
+            .Query(_) => ()
+            .Insert(i) => f.inserter.push(Inserter.new(i, f.x, f.inner.most))
+            .Edit(e) => f.editor.push(Editor.new(e, f.x, mut f.inner))
+        }
+    }
+    h.all[n].source.push(move f)
 }
 
 /// What a reader stops with that needs another row from here.
@@ -61,41 +82,69 @@ fn Shelves.wait_for(mut h: Shelves, number: u32) -> store.Stop {
     .Again
 }
 
-/// Gets readers the rows that they wait for.
-fn Shelves.serve(mut h: Shelves, s: store.Store, mut w: store.Worker, v: Look) fails { store.Stop, expr.Error } {
+/// Gets readers the rows that they wait for. `is_over` says that the statement itself has all it wants, so what comes up at
+/// the bottom of `wanted` only has to run.
+fn Shelves.serve(mut h: Shelves, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, plans: [Shelved], numbers: RowNumbers, mut b: Bonds, is_over: bool) fails { store.Stop, expr.Error } {
     while h.wanted.len() > 0 {
         let waiting = h.wanted.len()
-        h.fill(s, mut w, v, h.wanted[waiting - 1]) catch {
+        let is_served = h.fill(s, mut w, mut t, sight, plans, h.wanted[waiting - 1], numbers, mut b, !(is_over && waiting == 1)) catch {
             store.Stop.Again if h.wanted.len() > waiting => continue
             e => fail e
         }
-        h.wanted.truncate(waiting - 1)
+        if is_served { h.wanted.truncate(waiting - 1) }
     }
 }
 
-/// Puts more rows on a shelf, or finds that there won't be any.
-priv fn Shelves.fill(mut h: Shelves, s: store.Store, mut w: store.Worker, v: Look, number: u32) fails { store.Stop, expr.Error } {
+/// Puts more rows on a shelf, or finds that there won't be any. True once a reader can go on: with a statement that changes
+/// rows, that's when it's done.
+priv fn Shelves.fill(mut h: Shelves, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, plans: [Shelved], number: u32, numbers: RowNumbers, mut b: Bonds, keeps: bool) -> bool fails { store.Stop, expr.Error } {
     let n = number.to_u64()
-    let .Ok(f) = try h.all[n].source.pop() else { return }
-    let has_more = try { f.work(s, mut w, v, mut h, v.plans[n].query)? } catch {
+    let .Ok(f) = try h.all[n].source.pop() else { return true }
+    let has_more = try { f.work(s, mut w, mut t, sight, plans, mut h, plans[n], numbers, mut b)? } catch {
         e => {
             h.all[n].source.push(move f)
             fail e
         }
     }
     h.all[n].source.push(move f)
-    if has_more { h.all[n].take_rows(s)? } else { h.all[n].end_source(s) }
+    if !has_more { h.all[n].end_source(s) } else if keeps { h.all[n].take_rows(s)? } else { h.all[n].source[0].next = h.all[n].source[0].batch.rows }
+    !has_more || plans[n].change.is_none()
+}
+
+/// The last statement in the WITH that changes rows and isn't done.
+fn Shelves.last_part(h: Shelves, plans: [Shelved]) -> Option<u32> {
+    let k = plans.len
+    while k > 0 {
+        k -= 1
+        if plans[k].change.is_some() && !h.all[k].source.is_empty() { return .Some(k.to_u32()) }
+    }
+    .None
 }
 
 /// Sees to it that there are rows in the batch. False if there are none left.
-priv fn Filler.work(mut f: Filler, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, q: Query) -> bool fails { store.Stop, expr.Error } {
+priv fn Filler.work(mut f: Filler, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, plans: [Shelved], mut h: Shelves, p: Shelved, numbers: RowNumbers, mut b: Bonds) -> bool fails { store.Stop, expr.Error } {
     while f.next == f.batch.rows {
         if f.ended { return false }
         f.batch.clear(s)
         f.next = 0
-        f.ended = !f.reader.step(s, mut w, v, mut h, q, f.x, mut f.inner, mut f.batch)?
+        f.ended = if p.change is .Some(c) { !f.change(s, mut w, mut t, sight, plans, mut h, c.view(), numbers, mut b)? } else { !f.reader.step(s, mut w, Look { at: sight.view(t), plans }, mut h, p.query, f.x, mut f.inner, mut f.batch)? }
     }
     true
+}
+
+/// Changes more rows. False if there are none left.
+priv fn Filler.change(mut f: Filler, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, plans: [Shelved], mut h: Shelves, p: Plan, numbers: RowNumbers, mut b: Bonds) -> bool fails { store.Stop, expr.Error } {
+    let more = try {
+        match p {
+            .Query(_) => false
+            .Insert(i) => f.inserter[0].step(s, mut w, mut t, sight, plans, mut h, i, f.x, numbers, mut b, mut f.inner, mut f.batch)?
+            .Edit(e) => f.editor[0].step(s, mut w, mut t, sight, plans, mut h, e, f.x, mut b, mut f.inner, mut f.batch)?
+        }
+    } catch {
+        e: expr.Error => fail expr.Error { about: about_table(p, e.about), ..e }
+        e => fail e
+    }
+    more
 }
 
 priv fn Shelf.end_source(mut x: Shelf, s: store.Store) {
@@ -111,6 +160,8 @@ priv fn Shelf.take_rows(mut x: Shelf, s: store.Store) fails { store.Stop, expr.E
 }
 
 priv fn Filler.close(mut f: Filler, s: store.Store) {
+    for i in 0..f.inserter.len() { f.inserter[i].close(s, mut f.inner) }
+    for i in 0..f.editor.len() { f.editor[i].close(s, mut f.inner) }
     f.reader.close(s, mut f.inner)
     f.batch.clear(s)
     f.inner.close(s)
@@ -137,34 +188,23 @@ fn Shelves.close(mut h: Shelves, s: store.Store) { for i in 0..h.all.len() { h.a
 
 // ---- plans ----
 
-/// Takes the queries of all WITHs out of a query and those in it, and puts each at the place of its number. There are `count`.
-fn Query.collect_shelves(mut q: Query, count: u64) {
-    if count == 0 { return }
-    let all: Vec<Shelved> = []
-    q.give_shelves(mut all)
-    q.shelves = by_number(move all, count)
-}
-
-/// The same for an UPDATE or DELETE.
-fn Edit.collect_shelves(mut e: Edit, count: u64) {
-    if count == 0 { return }
-    let all: Vec<Shelved> = []
-    e.give_shelves(mut all)
-    e.shelves = by_number(move all, count)
-}
-
-/// These and those in them.
-priv fn by_number(move from: Vec<Shelved>, count: u64) -> Vec<Shelved> {
+/// These and those in them, each at the place of its number.
+fn by_number(move from: Vec<Shelved>, count: u64) -> Vec<Shelved> {
     let all = from
     let next: u64 = 0
     while next < all.len() {
         let inner = std.mem.replace(mut all[next].query, Query.empty())
         inner.give_shelves(mut all)
         all[next].query = move inner
+        if std.mem.take(mut all[next].change) is .Some(c) {
+            let part = c.take()
+            part.give_shelves(mut all)
+            all[next].change = .Some(Box.new(move part))
+        }
         next += 1
     }
     let out: Vec<Shelved> = []
-    for i in 0..count { out.push(Shelved { number: i.to_u32(), query: Query.empty(), at_once: 1 }) }
+    for i in 0..count { out.push(Shelved { number: i.to_u32(), query: Query.empty(), at_once: 1, change: .None, given: .None }) }
     for x in move all {
         let at = x.number.to_u64()
         out[at] = x
@@ -174,7 +214,7 @@ priv fn by_number(move from: Vec<Shelved>, count: u64) -> Vec<Shelved> {
 
 priv fn take_shelves_of(mut asks: Vec<Ask>, mut to: Vec<Shelved>) { for i in 0..asks.len() { asks[i].query.give_shelves(mut to) } }
 
-priv fn Query.give_shelves(mut q: Query, mut to: Vec<Shelved>) {
+fn Query.give_shelves(mut q: Query, mut to: Vec<Shelved>) {
     to.append_move(std.mem.take(mut q.shelves))
     take_shelves_of(mut q.asks, mut to)
     if std.mem.take(mut q.returned) is .Some(r) {
@@ -195,7 +235,7 @@ priv fn Query.give_shelves(mut q: Query, mut to: Vec<Shelved>) {
     }
 }
 
-priv fn Edit.give_shelves(mut e: Edit, mut to: Vec<Shelved>) {
+fn Edit.give_shelves(mut e: Edit, mut to: Vec<Shelved>) {
     to.append_move(std.mem.take(mut e.shelves))
     take_shelves_of(mut e.asks, mut to)
     if std.mem.take(mut e.joined) is .Some(j) { e.joined = .Some(Joined { steps: without_shelves(j.steps, mut to), ..j }) }
