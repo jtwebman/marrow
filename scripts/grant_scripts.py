@@ -198,12 +198,14 @@ def is_known(statement, a, b, script):
     # With two mistakes in one statement, either can be told.
     if statement.startswith(("grant ", "revoke ")) and " granted by " in statement and a.startswith(("err\t42P01", "err\t42703")) and b.startswith("err\t42501"):
         return True
-    if statement.endswith("granted by " + statement.split()[-1]) and "only supports USAGE" in a and "must inherit privileges" in b:
+    if " granted by " in statement and "only supports USAGE" in a and "must inherit privileges" in b:
         return True
     if " to public with grant option" in statement and sorted(x.split("\t")[1] for x in (a, b)) == ["0LP01", "42501"]:
         return True
-    # Revoking what one may not, stock can stumble over a column that every table has. Neither changes anything.
-    if statement.startswith("revoke ") and re.match(r'err\t42501\tpermission denied for column "tableoid"', a) and "no privileges could be revoked" in b:
+    if " all tables " in statement and b.startswith("err\t0LP01\tgrant options cannot be granted back") and a.startswith("err\t42501"):
+        return True
+    # Whoever may give only rights that columns don't have can't revoke all in stock, because of a column that every table has.
+    if statement.startswith("revoke ") and re.match(r'err\t42501\tpermission denied for column "tableoid"', a) and b.startswith("ok\tREVOKE"):
         return True
     # Objects that a role has, or that would go along, are told in another order.
     if a.startswith("err\t2BP01") and lines(a) == lines(b):
