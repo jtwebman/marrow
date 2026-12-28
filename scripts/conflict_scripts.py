@@ -47,6 +47,8 @@ CHOSEN = [
     # big values, on both sides
     ["create table t (a int primary key, b text, c text unique)", "insert into t values (1, repeat('0123456789abcdef', 2000), 'x')", "insert into t values (1, repeat('fedcba9876543210', 3000), 'y') on conflict (a) do update set b = excluded.b || t.b returning length(b), left(b, 20), c", "insert into t values (1, repeat('q', 30000), 'z') on conflict do nothing", "insert into t values (2, repeat('q', 30000), 'x') on conflict (c) do update set c = 'w' where length(excluded.b) > length(t.b) returning a",
      "insert into t values (2, repeat('q', 90000), 'x') on conflict (c) do update set c = 'w', a = 3 where length(excluded.b) > length(t.b) returning a, length(b)", "insert into t values (2, repeat('q', 90000), 'w') on conflict (a) do update set c = 'v'", "select a, length(b), c from t order by a"],
+    # a null is never in the way, though the same row may be there
+    ["create table t (a int primary key, b int unique, c text)", "insert into t values (4, null, 'x')", "insert into t values (4, null, 'y') on conflict (b) do update set c = 'z'", "insert into t values (4, null, 'y') on conflict (b) do nothing", "insert into t values (4, null, 'y') on conflict (a) do update set c = 'z' returning *", "insert into t values (4, null, 'y') on conflict do nothing", ALL],
     # nothing but one index can be what it's about, and others still count
     on("insert into t values (1, 20, 'q') on conflict (a) do update set b = excluded.b", "insert into t values (1, 20, 'q') on conflict (a) do update set c = excluded.c returning *", "insert into t values (5, 20, 'q') on conflict (a) do update set c = excluded.c returning *", "insert into t values (1, 20, 'q') on conflict do nothing returning *", "insert into t values (1, 20, 'q') on conflict (b) do update set a = 1", "insert into t values (1, 20, 'q') on conflict (b) do update set a = 5, b = 1 returning *"),
     ["create table t (a int, b text collate \"C\", unique (b, a))", "create unique index i on t (a, b text_pattern_ops)", "insert into t values (1, 'x') on conflict (a, b) do nothing", "insert into t values (1, 'x') on conflict (b, a) do nothing", "insert into t values (1, 'x') on conflict (a, b collate \"C\") do nothing", "insert into t values (1, 'x') on conflict (a, b collate \"POSIX\") do nothing", "insert into t values (1, 'x') on conflict (a, b collate \"nope\") do nothing", "insert into t values (1, 'x') on conflict (a, b text_ops) do nothing",
@@ -80,6 +82,11 @@ CROWDS = [waits(change % clause, *others, end=end) for clause in ["do nothing", 
     [T, "begin", "@2 begin", "insert into t values (1, 1) on conflict (a) do update set d = t.d + 1", "@2 insert into t values (1, 1) on conflict (a) do update set d = t.d + 1", "commit", "@2 commit", ALL],
     [T, "begin", "@2 begin", "insert into t values (1, 1) on conflict (a) do update set d = t.d + 1", "@2 insert into t values (2, 2) on conflict (a) do update set d = t.d + 1", "@2 insert into t values (1, 1) on conflict (a) do update set d = t.d + 1", "@3 insert into t values (1, 1) on conflict (a) do nothing", "commit", "@2 commit", ALL],
     [T, "begin", "@2 begin", "insert into t values (1, 1)", "@2 insert into t values (2, 2)", "@2 insert into t values (3, 1) on conflict (a) do nothing", "rollback", "@2 commit", ALL],
+    # while someone waits for the row that an index led to, it gets another key there
+    *[[T, ROWS, "@2 begin", "@2 update t set d = 9 where a = 1", "insert into t values (8, 10, 'new') on conflict (b) do update set d = t.d + 1, c = t.c || excluded.a returning *", *["@2 " + x for x in more], "@2 " + end, ALL]
+      for end in ["commit", "rollback"] for more in [["update t set b = 11 where a = 1"], ["update t set b = 11 where a = 1", "update t set b = 10 where a = 2"], ["update t set b = 11 where a = 1", "insert into t values (6, 10)"], ["update t set a = 9 where a = 1"], ["update t set a = 9 where a = 1", "insert into t values (1, 12)"], ["delete from t where a = 1", "insert into t values (1, 12)"]]],
+    # rows that are only locked
+    [T, ROWS, "@2 begin", "@2 insert into t values (1, 1), (2, 2) on conflict (a) do update set d = 0 where false", "insert into t values (1, 5), (3, 20) on conflict do nothing", "insert into t values (2, 20) on conflict (a) do update set d = t.d + 1 returning *", "@2 commit", ALL],
     # what only shows after the snapshot
     [T, ROWS, "@2 begin", "@2 update t set d = 1 where a = 1", "@3 begin", "@3 update t set d = 1 where a = 2", "insert into t values (1, 1), (2, 2), (5, 5) on conflict (a) do update set d = t.d + 1 returning *", "@3 insert into t values (5, 500)", "@2 commit", "@3 commit", ALL],
 ] + [
@@ -119,7 +126,7 @@ def source(r):
 def statement(r, targets):
     x = r.random()
     if x < 0.12:
-        return "update t set %s where %s" % (r.choice(["d = d + 1", "a = a + 1", "b = b + 1", "c = lower(c)", "a = b, b = a"]), r.choice(["a = %s", "b = %s", "d > %s"]) % r.randint(1, 6))
+        return "update t set %s where %s" % (*r.choice([("d = d + 1", "d > %d" % r.randint(1, 6)), ("a = a + 1", "b = %d" % r.randint(1, 6)), ("b = b + 1", "a = %d" % r.randint(1, 6)), ("c = lower(c)", "a = %d" % r.randint(1, 6)), ("a = b, b = a", "a = %d" % r.randint(1, 6))]))
     if x < 0.24:
         return "delete from t where " + r.choice(["a = %s", "b = %s", "b > %s and a > 3"]) % r.randint(1, 6)
     out = "insert into t " + source(r)

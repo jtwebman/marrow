@@ -926,6 +926,12 @@ def allowed(statement, a, b, before, script):
             return "other words for a name that isn't there"
         if a == "waits" and b.startswith("ok") and " do nothing" in statement:
             return "a row that's in the way is enough, though others change its other columns"
+        if a.startswith("ok") and b.startswith("err\t42804\targument of WHERE") and " do " in statement.split(" where ")[1]:
+            return "a condition for the index that isn't one"
+        if a.startswith("ok") and b.startswith("err\t42712") and "into t as excluded" in statement:
+            return "a table that's called excluded itself"
+    if a.startswith("err\t40P01") and b.startswith("err\t23505"):
+        return "a taken key is told at once"
     if a == "waits" and b.startswith("err\t23505"):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
