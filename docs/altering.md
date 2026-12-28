@@ -46,6 +46,16 @@ A repeatable read transaction may still see rows from before others changed them
 
 This makes the way to add a foreign key to a big table that's in use: `ADD CONSTRAINT .. NOT VALID` takes a moment, and `VALIDATE CONSTRAINT` takes its time without holding up anyone.
 
+## Primary keys
+
+A table's rows stand in the order of its primary key, and its indexes find them by it. So adding, changing or dropping the key writes the whole table again, with its indexes (next but one section).
+
+- **Dropping one** is where that shows most: Postgres only drops an index, which takes a moment, and here each row gets a hidden number instead of its key. They keep the order they had. The columns stay `NOT NULL`, as in Postgres.
+- **To change a key, say it in one statement:** `ALTER TABLE t DROP CONSTRAINT t_pkey, ADD PRIMARY KEY (b)` writes the table once, and two statements write it twice. The same goes for a new column: `ADD COLUMN id bigserial PRIMARY KEY`.
+- **`PRIMARY KEY USING INDEX`** saves nothing here, because the rows have to be sorted anyway. It works because tools use it. The index's tree goes, and foreign keys that rely on the index stay with the key.
+- Nulls and doubles are found while the rows are sorted and stored: `23502` and `23505`. If there are both, either may be told.
+- What refers to the key holds it: dropping it needs `CASCADE`, which drops those foreign keys too.
+
 ## In a dump
 
 `marrow dump` writes tables first, then rows and indexes, then what refers to other tables, what isn't valid and comments. So tables can refer to each other in a circle, and rows that break a constraint that isn't valid load again.
@@ -54,7 +64,7 @@ A default or check means what it did in the session that wrote it (`'02/01/2026'
 
 ## Writing every row
 
-`ALTER COLUMN .. TYPE`, adding or dropping a primary key, and the columns above. The rows go from the old tree to a new one that only this transaction knows, and the indexes are made anew.
+Adding or dropping a primary key, and the columns above. The rows go from the old tree to a new one that only this transaction knows, and the indexes are made anew.
 
 - If the key stays the same, they're copied in order. If not, they're sorted by the new key first, on disk if there are many.
 - Long values are copied to pages of the new tree.
