@@ -15,6 +15,7 @@ from decimal import Decimal
 import aggregate_scripts
 import alter_scripts
 import ask_scripts
+import box_scripts
 import change_scripts
 import conflict_scripts
 import cursor_scripts
@@ -632,6 +633,7 @@ KINDS = {
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
+    "boxes": (box_scripts, 2),
 }
 
 

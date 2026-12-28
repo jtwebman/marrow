@@ -16,6 +16,13 @@ struct Scan {
     /// There's nothing after `rows`.
     ended: bool
     single: bool
+    /// The other parts to go through after this one, the last one first, and what they take.
+    left: Vec<Span>
+    paid: u64
+    order: store.Order
+    /// How many parts in a row had nothing. After some, it looks where the next row is, and leaves out those before it.
+    misses: u64
+    is_looking: bool
     fetches: u64
     /// If `tree` is an index, how its entries look and where the rows are.
     index: Option<(row.Layout, store.Tree)>
@@ -28,12 +35,12 @@ struct Scan {
 
 fn Scan.new(tree: store.Tree, span: Span, order: store.Order) -> Scan {
     let range = if span.to is .Some(end) { store.Range.new(span.from, .Some(end), order) } else { store.Range.new(span.from, .None, order) }
-    Scan { tree, range, rows: store.Rows.new(), next: 0, len: 0, ended: false, single: span.single, fetches: 0, index: .None, has_row: false, row_key: [], row: [], is_bad: false }
+    Scan { tree, range, rows: store.Rows.new(), next: 0, len: 0, ended: false, single: span.single, left: [], paid: 0, order, misses: 0, is_looking: false, fetches: 0, index: .None, has_row: false, row_key: [], row: [], is_bad: false }
 }
 
 fn Scan.along(p: Path, table: store.Tree, s: store.Store, mut purse: Purse, x: With) -> Scan fails { store.Stop } {
     let c = Scan.beside(p, table)
-    c.turn_to(span_of(p, s, mut purse, x)?, p.order)
+    c.go_through(spans_of(p, s, mut purse, x)?, p.order, mut purse)
     c
 }
 
@@ -58,27 +65,90 @@ fn Scan.turn_to(mut c: Scan, span: Span, order: store.Order) {
     c.ended = false
     c.single = span.single
     c.has_row = false
+    c.is_looking = false
+    c.order = order
+}
+
+/// The same for one part after the other.
+fn Scan.go_through(mut c: Scan, move spans: Spans, order: store.Order, mut purse: Purse) {
+    purse.give(c.paid)
+    let Spans { left, paid } = spans
+    c.left = left
+    c.paid = paid
+    c.misses = 0
+    c.turn_to((try c.left.pop()).ok() ?? nothing(), order)
+}
+
+/// It's over, and so are the parts that are left.
+fn Scan.close(mut c: Scan, mut purse: Purse) {
+    purse.give(c.paid)
+    c.paid = 0
+    c.left = []
+    c.ended = true
+}
+
+/// So many parts may have nothing before it looks for the next row.
+priv const FEW_MISSES: u64 = 8
+
+/// Goes on to the next part. False if that was the last.
+priv fn Scan.go_on(mut c: Scan) -> bool {
+    let order = c.order
+    if c.is_looking { c.leave_out() } else if c.len == 0 { c.misses += 1 } else { c.misses = 0 }
+    let n = c.left.len()
+    if n == 0 {
+        c.next = 0
+        c.len = 0
+        return false
+    }
+    if c.misses < FEW_MISSES || n == 1 {
+        c.turn_to((try c.left.pop()).ok() ?? nothing(), order)
+        return true
+    }
+    let (last, next) = if order is .Up { (0u64, n - 1) } else { (n - 1, 0u64) }
+    let rest = Span { from: c.left[next].from.clone(), to: c.left[last].to.clone(), single: false }
+    c.turn_to(rest, order)
+    c.misses = 0
+    c.is_looking = true
+    true
+}
+
+/// Leaves out the parts before the row that it found.
+priv fn Scan.leave_out(mut c: Scan) {
+    c.is_looking = false
+    if c.len == 0 {
+        c.left.clear()
+        return
+    }
+    let key = c.rows.key(0)
+    while c.left.len() > 0 {
+        let x = c.left[c.left.len() - 1]
+        let is_past = if c.order is .Up { x.to is .Some(end) && !(std.bytes.cmp(key, end) is .Less) } else { std.bytes.cmp(key, x.from) is .Less }
+        if !is_past { return }
+        c.left.truncate(c.left.len() - 1)
+    }
 }
 
 /// Makes sure there's a row to look at. False once there are none left. Now and then it stops with `.Again`, so that a
 /// long scan doesn't keep others waiting.
 fn Scan.ready(mut c: Scan, s: store.Store, mut w: store.Worker, v: store.View) -> bool fails { store.Stop } {
-    if c.next < c.len {
+    if c.next < c.len && !c.is_looking {
         c.read_row(s, mut w, v)?
         return true
     }
-    if c.ended { return false }
-    c.next = 0
-    c.len = 0
-    if c.fetches == FETCHES {
-        c.fetches = 0
-        fail .Again
+    loop {
+        if c.ended && !c.go_on() { return false }
+        c.next = 0
+        c.len = 0
+        if c.fetches == FETCHES {
+            c.fetches = 0
+            fail .Again
+        }
+        let more = s.scan_seen(mut w, v, c.tree, mut c.range, mut c.rows, if c.is_looking { 1 } else { AT_ONCE })?
+        c.fetches += 1
+        c.len = c.rows.len()
+        c.ended = !more || c.single || c.is_looking
+        if c.len > 0 && !c.is_looking { break }
     }
-    let more = s.scan_seen(mut w, v, c.tree, mut c.range, mut c.rows, AT_ONCE)?
-    c.fetches += 1
-    c.len = c.rows.len()
-    c.ended = !more || c.single
-    if c.len == 0 { return false }
     c.read_row(s, mut w, v)?
     true
 }
