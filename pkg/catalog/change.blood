@@ -33,6 +33,10 @@ pub struct Change {
     pub emptied: Vec<u32>
     /// The tables whose rows the transaction still has to check.
     pub awaited: Vec<u32>
+    /// The tables that LOCK TABLE holds now.
+    pub locked: Vec<u32>
+    /// Those that it took, and how they were held before.
+    took: Vec<(u32, store.HeldAs)>
     /// What's left to do with the table's rows. Only then does the new definition hold.
     pub chores: Option<Chores>
     /// The other tables that new foreign keys refer to, and what old rows get, for `chores`.
@@ -127,13 +131,13 @@ pub fn Change.new(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, t: store.Txn) -> Change 
 priv fn blank(stmt: sql.Id<sql.Stmt>) -> Change {
     Change {
         stmt, notices: [], before: .None, view: .None, stale: false, look_again: false, most: 64 << 10, planned: false, tasks: [], reader: Reader.new()
-        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: .None, parents: [], fills: [], answers: [], wants: .None, awaited: []
+        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: .None, parents: [], fills: [], answers: [], wants: .None, awaited: [], locked: [], took: []
     }
 }
 
 /// Goes on until it's done or can't. `ast` and `x` must stay the same. `until` is for `Store.snapshot`.
 pub fn Change.step(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, ast: sql.Ast, x: Session, counters: Counters, until: u64) -> Outcome {
-    s.will_change_tables(mut t)
+    if !(ast.stmt(c.stmt) is .LockTable { .. }) { s.will_change_tables(mut t) }
     match try c.go(s, mut w, mut t, ast, x, counters, until) {
         .Ok(.None) => {
             c.close(s)
@@ -232,6 +236,7 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
     c.tasks.clear()
     c.ids.clear()
     c.emptied.clear()
+    c.locked.clear()
     c.chores = .None
     c.parents.clear()
     c.fills.clear()
@@ -246,12 +251,15 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
         .AlterSequence { name, if_exists, options } => c.plan_alter_sequence(s, mut w, mut t, v, ast, name, if_exists, options, x, counters)?
         .Drop { kind: .Table, names, if_exists, cascade } => c.plan_drop(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Drop { kind: .Sequence, names, if_exists, cascade } => c.plan_drop_sequences(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
+        .CreateEnum { name, labels } => c.plan_create_enum(s, mut w, mut t, v, ast, name, labels, x)?
+        .Drop { kind: .Type, names, if_exists, cascade } => c.plan_drop_types(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Drop { kind: .Schema, names, if_exists, cascade } => c.plan_drop_schemas(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .Truncate { tables, restart_identity, cascade } => {
             c.plan_truncate(s, mut w, mut t, v, ast, tables, cascade, x)?
             let emptied = c.emptied.clone()
             if restart_identity && !c.stale { c.plan_restart(s, mut w, mut t, v, emptied)? }
         }
+        .LockTable { tables, mode, nowait } => c.plan_lock(s, mut w, mut t, v, ast, tables, hold_for(mode), nowait, x)?
         .Alter { kind, name, if_exists, actions } => c.plan_alter(s, mut w, mut t, v, ast, kind, name, if_exists, actions, x, counters)?
         .Rename { what, name, if_exists, to } => c.plan_rename(s, mut w, mut t, v, ast, what, name, if_exists, ast.text(to).to_owned(), x)?
         .SetSchema { kind, name, if_exists, schema } => c.plan_set_schema(s, mut w, mut t, v, ast, kind, name, if_exists, ast.text(schema).to_owned(), x)?
@@ -306,7 +314,7 @@ fn Change.ask_for_more(mut c: Change) {
     c.stale = true
 }
 
-priv fn check_size(t: Table) fails { expr.Error } { if t.weight() > MOST_DEFINED { fail refused("54000", "the definition of table \"${t.name}\" takes more than ${MOST_DEFINED >> 20} MB") } }
+priv fn check_size(t: Table) fails { expr.Error } { if t.own_weight() > MOST_DEFINED { fail refused("54000", "the definition of table \"${t.name}\" takes more than ${MOST_DEFINED >> 20} MB") } }
 
 priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, create: sql.CreateTable, x: Session) fails { store.Stop, expr.Error } {
     let n = name_of(ast, create.name, x, true)?
@@ -327,7 +335,8 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
         }
     }
     let who = x.clone()
-    who.env.sequences = c.reader.sequences_named(s, mut w, v, x, ast)?
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    if schema_id is .Some(id) { c.facts.has_type = c.reader.type_id(s, mut w, v, id, n.name)?.is_some() }
     let d = loop {
         c.take_room(s)?
         let got = try define(ast, create, who, schema, n.name, c.most, mut c.facts)
@@ -341,8 +350,11 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     c.notices.append_move(move notices)
     let table = Table { id: c.id(s, 0)?, stamp: c.id(s, 1)?, schema_id: home, schema, name: n.name.clone(), usual: x.env.collation.clone(), tree: store.Tree { id: c.id(s, 2)?, root: 0 }, options, columns, rules }
     check_size(table)?
+    table.take_enums(who.env)?
+    table.date_expressions(table.stamp)
     let used: u64 = 3
     c.tasks.push(.Put(table.name_row(true)))
+    for need in table.type_need_rows() { c.tasks.push(.Put(need.clone())) }
     for made in sequences {
         let q = made.sequence.clone()
         q.id = c.id(s, used)?
@@ -474,9 +486,13 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
     if c.stale { return }
     if c.awaited.contains(id) { fail c.awaiting(s, mut w, v, id, "CREATE INDEX")? }
     let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+    let who = x.clone()
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    c.reader.show_enums(s, mut w, v, x, mut table.enums)?
+    know_enums(mut who.env, table)
     let d = loop {
         c.take_room(s)?
-        let got = try define_index(ast, create, x, table, c.most, mut c.facts)
+        let got = try define_index(ast, create, who, table, c.most, mut c.facts)
         s.give_memory(c.most)
         if got is .Err(e) && e.code == "53200" { return c.ask_for_more() }
         if c.facts.more_relations.is_empty() { break got? }
@@ -490,7 +506,11 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
     table.stamp = c.id(s, 2)?
     let i = table.indexes.len()
     c.tasks.push(.Put(table.index_name_row(index.name, index.id)))
+    let had = table.enum_ids()
     table.indexes.push(index)
+    table.take_enums(who.env)?
+    table.date_expressions(table.stamp)
+    for need in table.type_need_rows() { if !had.contains(std.bytes.load_u32_be(need.key, 1)) { c.tasks.push(.Put(need.clone())) } }
     check_size(table)?
     c.tasks.push(.Put(table.name_row(false)))
     c.tasks.push(.Make { which: .Index(i) })
@@ -553,6 +573,42 @@ priv fn system_table(schema: str, name: str) -> expr.Error {
     if schema == "pg_catalog" { refused("42501", "permission denied: \"$name\" is a system catalog") } else { unsupported("tables in $schema", 0) }
 }
 
+priv fn hold_for(mode: sql.TableLock) -> store.Hold {
+    match mode { .AccessShare => .AccessShare, .RowShare => .RowShare, .RowExclusive => .Together, .ShareUpdateExclusive => .ShareUpdateExclusive, .Share => .Share, .ShareRowExclusive => .ShareRowExclusive, .Exclusive => .Exclusive, .AccessExclusive => .Alone }
+}
+
+priv fn names_table(all: [(Name, Found)], id: u32) -> bool { all.any { a => a.1 is .Table { id: own, .. } && own == id } }
+
+/// LOCK TABLE takes one table after another. If a name means another table once it has the lock, it gives back the first.
+priv fn Change.plan_lock(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, how: store.Hold, nowait: bool, x: Session) fails { store.Stop, expr.Error } {
+    let all = c.find_all(s, mut w, v, ast, names, x)?
+    for (id, was) in c.took { if !names_table(all, id) { s.hold_less(mut t, id, was) } }
+    c.took.retain { x => names_table(all, x.0) }
+    for (n, it) in all {
+        let name = n.name.clone()
+        match it.clone() {
+            .Table { id, .. } => {
+                if !(c.took.any { a => a.0 == id }) { c.took.push((id, s.held_as(t, id))) }
+                match try s.lock(mut t, id, how) {
+                    .Ok(is_new) => if is_new { c.stale = true }
+                    .Err(.Wait { .. }) if nowait => {
+                        s.stop_waiting(mut t)
+                        fail refused("55P03", "could not obtain lock on relation \"$name\"")
+                    }
+                    .Err(stop) => fail stop
+                }
+                c.locked.push(id)
+            }
+            .Index { .. } => fail detailed(refused("42809", "cannot lock relation \"$name\""), "This operation is not supported for indexes.")
+            .Sequence { .. } => fail detailed(refused("42809", "cannot lock relation \"$name\""), "This operation is not supported for sequences.")
+            .System { schema, .. } => fail system_table(schema, name)
+            .NoSchema => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
+            .Nothing => fail refused("42P01", "relation \"${if n.schema is .Some(q) { "$q.$name" } else { name }}\" does not exist")
+        }
+    }
+    check_rest(ast, names, all.len(), x)?
+}
+
 priv fn Change.plan_truncate(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
     let all = c.find_all(s, mut w, v, ast, names, x)?
     let ids: Set<u32> = Set.new<u32>()
@@ -601,11 +657,12 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
         if ids.insert(id) { schemas.push((id, name)) }
     }
     if c.stale { return }
-    let own: Vec<Vec<(u32, str, bool)>> = []
+    let own: Vec<Vec<(u32, str, Held)>> = []
     for (id, _) in schemas {
-        let list: Vec<(u32, str, bool)> = []
-        for (table, name) in c.reader.tables(s, mut w, v, id)? { list.push((table, name.clone(), true)) }
-        for (sequence, name) in c.reader.sequences(s, mut w, v, id)? { list.push((sequence, name.clone(), false)) }
+        let list: Vec<(u32, str, Held)> = []
+        for (table, name) in c.reader.tables(s, mut w, v, id)? { list.push((table, name.clone(), .Table)) }
+        for (sequence, name) in c.reader.sequences(s, mut w, v, id)? { list.push((sequence, name.clone(), .Sequence)) }
+        for (of, name) in c.reader.types_in(s, mut w, v, id)? { list.push((of, name.clone(), .Type)) }
         for (object, _, _) in list { c.lock(s, mut t, object, .Alone)? }
         own.push(list)
     }
@@ -613,32 +670,53 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
 
     // Postgres takes the schemas from last to first, and what's in each in the order it was made.
     let listed: Vec<Listed> = []
+    let gone: Set<u32> = Set.new<u32>()
     let tables: Vec<(u32, str)> = []
     let sequences: Vec<u32> = []
+    let kinds: Vec<u32> = []
+    for list in own { for (id, _, kind) in list { if kind is .Table { let _ = gone.insert(id) } } }
+    let has_users = false
     for back in 0..schemas.len() {
         let i = schemas.len() - 1 - back
         let schema = schemas[i].1.clone()
         let list = own[i].clone()
         list.sort_by { a, b => a.0.cmp(b.0) }
-        for (id, name, is_table) in list {
-            if is_table { tables.push((id, schema.clone())) } else {
-                sequences.push(id)
-                // One that belongs to a table goes with that.
-                if c.sequence(s, mut w, v, id)?.owner.is_some() { continue }
+        for (id, name, kind) in list {
+            match kind {
+                .Table => tables.push((id, schema.clone()))
+                .Sequence => {
+                    sequences.push(id)
+                    // One that belongs to a table goes with that.
+                    if c.sequence(s, mut w, v, id)?.owner.is_some() { continue }
+                }
+                .Type => {
+                    kinds.push(id)
+                    listed.push(Listed { what: "type ${c.type_named(s, mut w, v, x, id)?}", on: "schema $schema" })
+                    let had = listed.len()
+                    c.list_users(s, mut w, v, x, id, gone, mut listed)?
+                    has_users = has_users || listed.len() > had
+                    continue
+                }
             }
             // Only this many are shown.
             let shown = if listed.len() < MOST_LISTED { c.shown(s, mut w, v, x, id, schema, name)? } else { "" }
-            listed.push(Listed { what: "${if is_table { "table" } else { "sequence" }} $shown", on: "schema $schema" })
+            listed.push(Listed { what: "${if kind is .Table { "table" } else { "sequence" }} $shown", on: "schema $schema" })
         }
     }
     let subject = if asked == 1 { "schema ${schemas[0].1}" } else { "" }
     c.plan_gone(s, mut w, mut t, v, tables, sequences, listed, subject, cascade, x)?
     if c.stale { return }
+    if has_users { fail in_use() }
+    for id in kinds { c.drop_type(s, mut w, v, id)? }
     for (id, name) in schemas {
         c.tasks.push(.Cut { key: schema_key(name) })
         c.forget_comments(s, mut w, v, id)?
     }
 }
+
+/// What a schema has.
+@derive(Copy)
+priv enum Held { Table, Sequence, Type }
 
 priv fn more_of(n: u64) -> str {
     if n == 0 { return "" }
@@ -665,6 +743,15 @@ priv fn push_written(mut out: Vec<types.Value>, w: Option<Written>) {
     } else { for _ in 0..5 { out.push(.Null) } }
 }
 
+/// When it was written, and the types it names. Nothing if it has nothing to do with types of users.
+priv fn names_text(w: Option<Written>) -> types.Value {
+    let .Some(x) = w else { return .Null }
+    if x.as_of == std.u32.MAX { return .Null }
+    let ids: Vec<str> = ["${x.as_of}"]
+    for id in x.types { ids.push("$id") }
+    .Text(std.text.join(ids, ","))
+}
+
 priv fn schema_row(name: str, id: u32) -> Put { Put { key: schema_key(name), part: .Schema, values: [number(id)], is_new: true } }
 
 pub fn Table.name_row(t: Table, is_new: bool) -> Put {
@@ -684,8 +771,9 @@ pub fn Table.own_row(t: Table, is_new: bool) -> Put {
 pub fn Table.column_row(t: Table, i: u64, is_new: bool) -> Put {
     let c = t.columns[i]
     let values: Vec<types.Value> = [text(c.name), number(c.of.oid()), .Int4(c.typmod), .Bool(c.not_null), text(if c.collation.is_default() { "" } else { c.collation.kept() })]
-    let own = if c.generated.is_some() { c.generated } else { c.default }
-    push_written(mut values, if own is .Some(w) { .Some(w.view().to_owned()) } else { .None })
+    let boxed = if c.generated.is_some() { c.generated } else { c.default }
+    let own: Option<Written> = if boxed is .Some(w) { .Some(w.view().to_owned()) } else { .None }
+    push_written(mut values, own)
     if c.identity is .Some(x) {
         values.push(.Int2(if x.always { 1 } else { 2 }))
         values.push(number(x.sequence))
@@ -696,6 +784,7 @@ pub fn Table.column_row(t: Table, i: u64, is_new: bool) -> Put {
     values.push(if c.default_id == 0 { .Null } else { number(c.default_id) })
     values.push(if c.is_dropped { .Bool(true) } else { .Null })
     values.push(if c.missing is .Some(v) { .Bytea(as_stored(v)) } else { .Null })
+    values.push(names_text(own))
     Put { key: column_key(t.id, i), part: .Column, values, is_new }
 }
 
@@ -717,6 +806,7 @@ pub fn Table.rule_row(t: Table, i: u64, is_new: bool) -> Put {
     push_written(mut values, r.condition)
     values.push(number(r.id))
     push_foreign(mut values, r.foreign, r.valid)
+    values.push(names_text(r.condition))
     Put { key: rule_key(t.id, r.place.to_u64()), part: .Rule, values, is_new }
 }
 
@@ -796,6 +886,9 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
                 c.drop_index_rows(table, i)
                 c.tasks.push(.DropTree { tree: table.indexes[i].tree })
             }
+            let had = table.enum_ids()
+            table.indexes = table.indexes.filter { ix => !indexes.contains(ix.id) }
+            c.drop_type_needs(table, had)
             c.tasks.push(.Put(table.own_row(false)))
             c.tasks.push(.Put(table.name_row(false)))
         }
@@ -844,6 +937,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             c.ids.clear()
             c.tasks.push(.Put(table.name_row(false)))
             c.tasks.push(.Put(table.own_row(false)))
+            let had = table.enum_ids()
             for i in columns {
                 let .Some(w) = table.columns[i].default else { return .None }
                 for q in w.view().sequences { c.tasks.push(.Clear { key: need_key(q, id, i) }) }
@@ -851,6 +945,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
                 table.columns[i].default_id = 0
                 c.tasks.push(.Put(table.column_row(i.to_u64(), false)))
             }
+            c.drop_type_needs(table, had)
         }
         .DropRules { id, schema, rules } => {
             let table = c.load(s, mut w, v, id, schema)? ?? return .None
@@ -875,6 +970,7 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             for i in 0..table.columns.len() {
                 if table.columns[i].default is .Some(w) { for q in w.view().sequences { c.tasks.push(.Clear { key: need_key(q, id, i.to_u32()) }) } }
             }
+            for need in table.type_need_rows() { c.tasks.push(.Clear { key: need.key.clone() }) }
             for tree in table.trees() { c.tasks.push(.DropTree { tree }) }
             c.tasks.push(.Cut { key: table_key(id) })
             for i in 0..table.columns.len() { c.tasks.push(.Cut { key: column_key(id, i) }) }
@@ -892,6 +988,12 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
         }
     }
     .Some(true)
+}
+
+/// Of the types that a table had and has no more.
+priv fn Change.drop_type_needs(mut c: Change, table: Table, had: Vec<u32>) {
+    let still = table.enum_ids()
+    for id in had { if !still.contains(id) { c.tasks.push(.Clear { key: need_key(id, table.id, 0) }) } }
 }
 
 priv fn Change.drop_rule_rows(mut c: Change, table: Table, r: Rule) {

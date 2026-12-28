@@ -26,7 +26,7 @@ The rest is in the table: "yes", or the tasks in [`BACKLOG.md`](../BACKLOG.md) t
 | `exists` | 3 | 3 | 3 | 3 | 3 | - |
 | subqueries | 3 | 3 | 3 | - | - | - |
 | enum | 10c, S | 10c | 10c | 10c | yes | 10c |
-| only in some | insert from arrays: 3b; `listen`: 6b; cursors, `copy` and cancelling: yes | look at the tables: S | `drizzle-kit push`: 2, 3, 3b, 5, S; `pull`: 2, 3, 3b, S | `migrate status`: 3, S; `db push` and `db pull`: 3, 3b, S; `migrate dev`: all of these and `CREATE DATABASE` | `update or create` and reading in pieces: yes; `lockForUpdate`: L; `migrate:status`, `db:show`: 3, S; `migrate:rollback`: 4, 5; `migrate:fresh`: 3, 4, 5, 7, S; looking at columns: 3, S, at indexes and foreign keys: 2, 3, 3b, S | `copy`: yes; scrolling cursors: S4-2b; types of columns: S |
+| only in some | insert from arrays: 3b; `listen`: 6b; cursors, `copy` and cancelling: yes | look at the tables: S | `drizzle-kit push`: 2, 3, 3b, 5, S; `pull`: 2, 3, 3b, S | `migrate status`: 3, S; `db push` and `db pull`: 3, 3b, S; `migrate dev`: all of these and `CREATE DATABASE` | `update or create` and reading in pieces: yes; `lockForUpdate`: yes; `migrate:status`, `db:show`: 3, S; `migrate:rollback`: 4, 5; `migrate:fresh`: 3, 4, 5, 7, S; looking at columns: 3, S, at indexes and foreign keys: 2, 3, 3b, S | `copy`: yes; scrolling cursors: S4-2b; types of columns: S |
 
 ### Go, Rust and C#
 
@@ -62,7 +62,7 @@ The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest
 - **7** S6-7 foreign keys that are added by `ALTER TABLE`, which work since
 - **10c** S6-10c enums
 - **S** S4-3c and S6-14 system tables, which say what tables there are
-- **L** S2-10d `LOCK TABLE`. `FOR UPDATE` and advisory locks work since
+- **L** S2-10d `LOCK TABLE`, `FOR UPDATE` and advisory locks, which all work since
 - **F** functions that do something while a query runs. `set_config`, `pg_sleep`, advisory locks, UUIDs, `random()` and `clock_timestamp()` work since
 - **`DO`** a block of PL/pgSQL, with which EF Core makes its own table on every run. That isn't planned.
 
