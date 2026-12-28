@@ -856,10 +856,11 @@ test "what can't be undone yet doesn't keep the sweeper from cleaning, which may
             defer d.free()
             let b = Rung.new()
             defer b.free()
-            let (gone, left) = (store.Txn.new(), store.Txn.new())
+            let (gone, left, late) = (store.Txn.new(), store.Txn.new(), store.Txn.new())
             let w = store.Worker.new(4096, 4)
             let c = Sweeper.new(s, store.Cleaner.new())
             for key in 0u64..20 { put(s, mut pw, mut w, mut left, t, key, .Delete)? }
+            put(s, mut pw, mut w, mut late, t, 30, .Insert { body: body_of(30) })?
             for key in ROWS..ROWS + many { put(s, mut pw, mut w, mut gone, t, key, .Delete)? }
             let _ = s.commit(mut w, mut gone)?
             s.flush()?
@@ -873,14 +874,102 @@ test "what can't be undone yet doesn't keep the sweeper from cleaning, which may
             let _ = d.ticket(CLEANER, .None)
             d.stop_waiting_for(b, CLEANER, .Not { why: .NoMemory })
             let before = s.txns.count()
-            while (s.txns.count() == before || d.open() > 0) && d.sweep_turn(s, b, mut c, false) is .Did { let _ = d.write_turn(s, b, mut h, false) }
+            while (s.txns.count() == before || d.open() > 0) && d.sweep_turn(s, b, mut c, false) is .Did {
+                // Another one comes while it waits to go on cleaning.
+                if d.open() > 0 && late.id != 0 {
+                    d.hand_over(s, mut late)
+                    assert d.sweep_turn(s, b, mut c, false) is .Did
+                }
+                let _ = d.write_turn(s, b, mut h, false)
+            }
+            assert (late.id == 0) == (many == FILLER)
             let (open, undone) = (s.txns.count(), d.left_count.load(.Acquire) == 0)
             std.test.assert_eq("cleaned up all the same: $open open, undone: $undone", (open, undone), (before - 1, false))
-            assert c.progress is .None && c.left is .Some(_)
+            std.test.assert_eq("only one is left", d.left_count.load(.Acquire), 1)
+            assert c.progress is .None && c.left is .None && c.stuck.len() == 1
             // The next nudge is for both again.
             assert d.tick(s)
             while d.sweep_turn(s, b, mut c, false) is .Did { let _ = d.write_turn(s, b, mut h, false) }
-            assert d.left_count.load(.Acquire) == 0 && c.left is .None && d.open() == 0
+            assert d.left_count.load(.Acquire) == 0 && c.stuck.is_empty() && d.open() == 0
+        }
+    }
+}
+
+/// Damages every page on disk that has this in it. Returns how many.
+priv fn damage_all_with(bytes: [u8]) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { std.sys.IoError } {
+    let all = std.sys.Fs.read(PATH)?.view_of().to_vec()
+    let (found, at) = (0u64, 0u64)
+    while at + 4096 <= all.len() {
+        let is_in = false
+        for i in at..at + 4096 - bytes.len() { if all[i] == bytes[0] && all[i..i + bytes.len()] == bytes { is_in = true } }
+        if is_in {
+            faultdisk.Control.overwrite(PATH, at, b"nothing that was ever a page")
+            found += 1
+        }
+        at += 4096
+    }
+    found
+}
+
+test "one that can never be undone holds up neither the others nor cleaning" {
+    for bad_first in [false, true] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let t = furnish()?
+            let writer: Option<store.PageWriter> = .None
+            let s = open_it(.Frames { frames: store.MIN_FRAMES }, mut writer)?
+            defer s.close()
+            let .Some(taken) = std.mem.take(mut writer) else { assert false; return }
+            let pw = taken
+            let d = Desk.new(1, 1 << 30)
+            defer d.free()
+            let b = Rung.new()
+            defer b.free()
+            let w = store.Worker.new(4096, 4)
+            let (bad, good, later, mine) = (store.Txn.new(), store.Txn.new(), store.Txn.new(), store.Txn.new())
+            // Alone in its page, once the rows around it are gone from there.
+            let apart = s.create_tree(8)?
+            put(s, mut pw, mut w, mut bad, apart, 1, .Insert { body: body_of(0xbad_bad_bad) })?
+            for key in 0u64..5 { put(s, mut pw, mut w, mut good, t, key, .Insert { body: body_of(key) })? }
+            put(s, mut pw, mut w, mut later, t, 6, .Insert { body: body_of(6) })?
+            s.flush()?
+            loop { match try s.checkpoint(mut pw) { .Ok(_) => break, .Err(.Busy) => (), .Err(e) => fail e } }
+            // Reads more than fits in memory, so that no page stays.
+            let snap = s.snapshot(std.u64.MAX)
+            for key in ROWS..ROWS + FILLER {
+                let into: Vec<u8> = []
+                while (try s.read(mut w, store.View { at: snap, txn: 0 }, t, key_bytes(key), mut into)) is .Err(stop) { help_out(s, mut pw, stop)? }
+            }
+            d.let_go(s, snap)
+            let mark: Vec<u8> = []
+            mark.push_u64_le(0xbad_bad_bad)
+            assert damage_all_with(mark)? > 0
+            let h = Staff { reader: Reader.new(), flusher: Flusher.new(), writer: Writer.new(d, pw), sweeper: Sweeper.new(s, store.Cleaner.new()) }
+            let (who, holder, third) = (Who { at: 0, id: 5 }, good.id, later.id)
+            assert d.ask(s, who, mut mine, .Wait { txn: holder }) is .Wait
+            if bad_first {
+                d.hand_over(s, mut bad)
+                d.hand_over(s, mut good)
+            } else {
+                d.hand_over(s, mut good)
+                d.hand_over(s, mut bad)
+            }
+            // Neither is a query that needs memory refused because of it.
+            let hungry = Who { at: 0, id: 6 }
+            assert d.ask(s, hungry, mut mine, .OverBudget) is .Wait
+            for _ in 0u64..20 { for which in 0u64..4 { let _ = h.turn(d, s, b, which) } }
+            assert d.look(who) is .Go && d.look(hungry) is .Go
+            std.test.assert_eq("bad first: $bad_first, one is left", (d.left_count.load(.Acquire), h.sweeper.stuck.len()), (1u64, 1u64))
+            // One that comes later doesn't wait for it either, however often it's tried.
+            for _ in 0u64..3 {
+                assert d.tick(s)
+                for which in 0u64..4 { let _ = h.turn(d, s, b, which) }
+            }
+            assert d.ask(s, who, mut mine, .Wait { txn: third }) is .Wait
+            d.hand_over(s, mut later)
+            for _ in 0u64..20 { for which in 0u64..4 { let _ = h.turn(d, s, b, which) } }
+            assert d.look(who) is .Go && d.open() == 0
+            std.test.assert_eq("bad first: $bad_first, still one is left", d.left_count.load(.Acquire), 1)
+            assert d.take_troubles().len() >= 4 && !s.wal.is_stopped()
         }
     }
 }
