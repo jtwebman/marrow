@@ -1,0 +1,159 @@
+/// Queries in a FROM.
+namespace run
+
+struct Derived {
+    /// Its place among the queries that the tree has.
+    at: u32
+    /// In a place of its own, or every step of every plan would be as big.
+    query: Box<Query>
+    /// Which of its outputs its rows have.
+    columns: Vec<u32>
+    /// Finds its columns in such a row.
+    filter: Option<expr.Program>
+    /// Which values of such a row are handed on, unless it's all of them.
+    out: Option<Vec<u32>>
+    given: Handed
+}
+
+fn Derived.new(at: u32, columns: Vec<u32>, move query: Query, given: Handed) -> Derived { Derived { at, query: Box.new(query), columns: columns.clone(), filter: .None, out: .None, given: given.clone() } }
+
+/// What a query in a FROM is given: what the one around it was given itself, or something of the rows beside it, for
+/// which `gifts` has the numbers.
+fn given_to(t: expr.Tree, at: u32, gifts: [Gift]) -> Handed {
+    let more: Vec<u32> = []
+    let own = gifts.to_vec()
+    own.retain { x => x.query == at }
+    let next: u64 = 0
+    for x in t.handed(at) {
+        more.push(match x {
+            .Param { number } => number
+            .Row { .. } => {
+                next += 1
+                own[next - 1].number
+            }
+        })
+    }
+    Handed { count: t.params.len(), more }
+}
+
+/// Something of a row that a LATERAL query is given.
+struct Gift {
+    query: u32
+    /// Of the query, among the scope's tables.
+    table: u32
+    /// The parameter that it becomes, after all others.
+    number: u32
+    value: expr.Program
+    columns: Vec<expr.Place>
+    tables: expr.TableSet
+    /// Whether a step gives it already.
+    is_given: bool
+}
+
+fn gifts_of(mut t: expr.Tree) -> Vec<Gift> fails { expr.Error } {
+    let out: Vec<Gift> = []
+    for table in 0..t.origins.len() {
+        let .Query { at } = t.origins[table] else { continue }
+        for x in t.handed(at) {
+            let .Row { value } = x else { continue }
+            let p = t.compile(value, .Value)?
+            let (columns, tables): (Vec<expr.Place>, expr.TableSet) = ([], expr.TableSet.of([]))
+            p.add_columns(mut columns)
+            for c in columns { tables.add(c.table) }
+            out.push(Gift { query: at, table: table.to_u32(), number: (t.count_params() + out.len()).to_u32(), value: p, columns, tables, is_given: false })
+        }
+    }
+    out
+}
+
+/// Makes one of the queries in `t`, with only some of its outputs, so that the others can't fail either.
+fn compile_inner(mut t: expr.Tree, at: u32, columns: [u32], set: Setting) -> Query fails { expr.Error } {
+    let c = t.inner[at].query.clone()
+    c.keep(columns)
+    t.inner[at].tree.spent = t.spent
+    let q = compile_query(c, mut t.inner[at].tree, set)?
+    t.spent = t.inner[at].tree.spent
+    q
+}
+
+/// Such a query at work.
+struct Deriver {
+    reader: Reader
+    /// Its parameters, if they aren't those of the query around it.
+    x: Option<With>
+    /// The memory of the query's rows, and of the row that's checked here.
+    inner: Purse
+    purse: Purse
+    filter: expr.Machine
+    batch: Batch
+    next: u64
+    ended: bool
+    row: Vec<types.Value>
+}
+
+fn Deriver.new(p: Derived, x: With, share: u64) -> Deriver {
+    let bytes = batch_size(share)
+    let most = share.saturating_sub(bytes)
+    Deriver {
+        reader: Reader { most: .Some(most), ..Reader.new() }, x: if p.given.more.is_empty() { .None } else { .Some(p.given.with(x)) }, inner: Purse.new(most), purse: Purse.new(share), filter: if p.filter is .Some(f) { expr.Machine.new(f, x.params) } else { expr.Machine.idle() }
+        batch: Batch.of(ENOUGH_ROWS, bytes), next: 0, ended: false, row: []
+    }
+}
+
+fn Deriver.step(mut d: Deriver, s: store.Store, mut w: store.Worker, v: store.View, p: Derived, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if p.filter.is_none() && p.out.is_none() { return d.read(s, mut w, v, p.query.view_of()[0], x, mut out)? }
+    while !out.is_full() {
+        if d.next == d.batch.rows {
+            if d.ended { return false }
+            d.fill(s, mut w, v, p.query.view_of()[0], x)?
+            continue
+        }
+        if d.purse.is_tired() { fail .Again }
+        if d.passes(s, p, x)? {
+            let row = d.batch.row(d.next)
+            if p.out is .Some(some) { for i in some { d.purse.push(s, mut d.row, row[i])? } } else { for v in row { d.purse.push(s, mut d.row, v)? } }
+            d.purse.hand_over(mut out, mut d.row)
+        }
+        d.next += 1
+        if d.purse.is_loaded() {
+            d.filter.shed()
+            d.purse.end_row()
+        }
+    }
+    true
+}
+
+priv fn Deriver.read(mut d: Deriver, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if d.x is .Some(own) { d.reader.step(s, mut w, v, q, own, mut d.inner, mut out)? } else { d.reader.step(s, mut w, v, q, x, mut d.inner, mut out)? }
+}
+
+priv fn Deriver.fill(mut d: Deriver, s: store.Store, mut w: store.Worker, v: store.View, q: Query, x: With) fails { store.Stop, expr.Error } {
+    d.batch.clear(s)
+    d.next = 0
+    errdefer { let _ = pay_rest(s, mut d.batch) }
+    let more = if d.x is .Some(own) { d.reader.step(s, mut w, v, q, own, mut d.inner, mut d.batch)? } else { d.reader.step(s, mut w, v, q, x, mut d.inner, mut d.batch)? }
+    d.ended = !more
+    if !pay_rest(s, mut d.batch) { fail expr.out_of_memory() }
+}
+
+priv fn Deriver.passes(mut d: Deriver, s: store.Store, p: Derived, x: With) -> bool fails { store.Stop, expr.Error } {
+    let .Some(f) = p.filter else { return true }
+    d.purse.work(s, mut d.filter, f, x, d.batch.row(d.next), .None)?
+    d.filter.is_true(f)
+}
+
+fn Deriver.settle(mut d: Deriver, s: store.Store) {
+    d.reader.settle(s)
+    d.inner.settle(s)
+    d.purse.settle(s)
+}
+
+fn Deriver.close(mut d: Deriver, s: store.Store) {
+    d.reader.close(s, mut d.inner)
+    d.reader = Reader.new()
+    d.inner.close(s)
+    d.batch.clear(s)
+    d.filter.shed()
+    d.row.clear()
+    d.purse.close(s)
+}

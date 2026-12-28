@@ -67,7 +67,99 @@ class Item:
         self.text, self.named, self.columns = text, named, columns
 
 
-def leaf(r, tables, used):
+def values_list(r):
+    """VALUES, whose first row says what the types are."""
+    types = [r.choice(OFTEN) for _ in range(r.randint(1, 3))]
+    cast = lambda t, first: ("%s::" + t if first else "%s") % r.choice(TYPES[t])
+    rows = ["(%s)" % ", ".join(cast(t, i == 0) for t in types) for i in range(r.choice([1, 2, 3, 5]))]
+    return "values " + ", ".join(rows), [("column%d" % (i + 1), t) for i, t in enumerate(types)]
+
+
+# Equal values of these can look different, so it isn't certain which one is shown.
+LOOK_ALIKE = ("numeric", "float8", "real", "char(3)", "bpchar")
+
+
+def same_types(r, tables, types, depth):
+    """A query whose columns go with these types."""
+    k = r.random()
+    if k < 0.2:
+        return "values " + ", ".join("(%s)" % ", ".join(r.choice(TYPES[t]) for t in types) for _ in range(r.choice([1, 2, 4])))
+    if k < 0.3 and depth < 3:
+        return "(%s)" % set_query(r, tables, depth + 1, types)[0]
+    item, parts = sources(r, tables, 1, [], depth + 1)
+    outputs = []
+    for t in types:
+        fits = [c for c in (column(r, item) for _ in range(12)) if c[1] == t or kin(c[1], t) and r.random() < 0.3]
+        outputs.append(fits[0][0] if fits else r.choice(TYPES[t]) if r.random() < 0.5 else "null")
+    if r.random() < 0.01:
+        outputs.append("1")
+    return "select %s from %s%s" % (", ".join(outputs), item.text, conditions(r, item, parts))
+
+
+def set_query(r, tables, depth, types=None):
+    """UNION and the like, and the columns it gives."""
+    item, parts = sources(r, tables, 1, [], depth + 1)
+    if types is None:
+        first = [column(r, item) for _ in range(r.choice([1, 1, 2, 2, 3]))]
+        types = [t for _, t in first]
+    else:
+        first = [("%s::%s" % (r.choice(TYPES[t]), t), t) for t in types]
+    names = r.sample("abcdefgh", len(first))
+    text = "select %s from %s%s" % (", ".join("%s as %s" % (x, n) for (x, _), n in zip(first, names)), item.text, conditions(r, item, parts))
+    for _ in range(r.choice([1, 1, 1, 2, 3])):
+        plain = all(t not in LOOK_ALIKE for t in types)
+        op = r.choice(["union", "union all", "union distinct", "intersect", "intersect all", "except", "except all"]) if plain else "union all"
+        text += " %s %s" % (op, same_types(r, tables, types, depth))
+    k = r.random()
+    if k < 0.45 and "xid" not in types:
+        text += " order by " + ", ".join(r.choice([str(i + 1), names[i]]) + r.choice(["", " desc", " nulls first"]) for i in r.sample(range(len(names)), len(names))) + r.choice(["", "", " limit 3", " limit 2 offset 1", " offset 2"])
+    return text, list(zip(names, types))
+
+
+def query(r, tables, depth):
+    """A query with a name for each output, and what those are."""
+    if r.random() < 0.12:
+        return values_list(r)
+    if r.random() < 0.15:
+        return set_query(r, tables, depth)
+    item, parts = sources(r, tables, r.choice([1, 1, 1, 2]), [], depth + 1)
+    outputs = [column(r, item) for _ in range(r.choice([1, 2, 2, 3, 4]))]
+    k = r.random()
+    if k < 0.12 and parts == 1 and len(set(n for n, _ in item.columns)) == len(item.columns):
+        return "select * from " + item.text + conditions(r, item, parts), item.columns
+    if k < 0.24 and not any(t in LOOK_ALIKE for _, t in outputs[:-1]):
+        by, over = outputs[:-1], outputs[-1][0]
+        text = "select %s from %s%s%s" % (", ".join([x for x, _ in by] + ["count(%s)" % over]), item.text, conditions(r, item, parts), " group by " + ", ".join(x for x, _ in by) if by else "")
+        names = ["g%d" % i for i in range(len(by))] + ["count"]
+        text = text.replace("select ", "select " + ", ".join(["%s as %s" % (x, n) for (x, _), n in zip(by, names)] + [""]), 1).replace(", ".join([x for x, _ in by] + ["count("]), "count(", 1) if by else text
+        return text, [(n, t) for n, (_, t) in zip(names, by)] + [("count", "bigint")]
+    names = r.sample("abcdefgh", len(outputs))
+    shown = ["%s as %s" % (x, n) for (x, _), n in zip(outputs, names)]
+    columns = [(n, t) for n, (_, t) in zip(names, outputs)]
+    if r.random() < 0.1:
+        shown.append("1 / 0 as bad")
+    text = "select %s%s from %s%s" % ("distinct " if k < 0.34 and "1 / 0" not in shown[-1] and not any(t == "xid" or t in LOOK_ALIKE for _, t in columns) else "", ", ".join(shown), item.text, conditions(r, item, parts))
+    if k > 0.75:
+        order = [str(i + 1) if t != "xid" else "%s::text" % outputs[i][0] for i, (_, t) in enumerate(columns)]
+        text += " order by " + ", ".join(x + r.choice(["", " desc"]) for x in order) + r.choice(["", " limit 2", " limit 3 offset 1", " offset 1"])
+    return text, columns
+
+
+def derived(r, tables, used, depth):
+    text, columns = query(r, tables, depth)
+    alias = "q%d" % len(used)
+    used.append(alias)
+    text = "(%s) %s" % (text, alias)
+    if r.random() < 0.2:
+        names = r.sample("abcdefg", r.randint(1, len(columns)))
+        text += " (%s)" % ", ".join(names)
+        columns = [(names[i] if i < len(names) else n, t) for i, (n, t) in enumerate(columns)]
+    return Item(text, {alias: columns}, columns)
+
+
+def leaf(r, tables, used, depth=0):
+    if r.random() < 0.15 and depth < 3:
+        return derived(r, tables, used, depth)
     t = r.choice(tables)
     alias, columns, text = t.name, list(t.columns), t.name
     if t.name in used and r.random() < 0.97 or r.random() < 0.3:
@@ -103,7 +195,13 @@ def pair(r, left, right):
     return x, y, t
 
 
+# Makes a condition with a query in it, while a script is made that is to have some.
+ASK = None
+
+
 def test(r, item):
+    if ASK and r.random() < 0.3:
+        return ASK(item)
     x, t = column(r, item)
     k = r.random()
     if k < 0.45:
@@ -160,12 +258,12 @@ def join(r, left, right):
     return Item("%s %s %s on %s" % (left.text, kind, right.text, on(r, left, right)), named, left.columns + right.columns)
 
 
-def from_item(r, tables, used, count):
+def from_item(r, tables, used, count, depth=0):
     if count == 1:
-        return leaf(r, tables, used)
+        return leaf(r, tables, used, depth)
     first = r.randint(1, count - 1) if r.random() < 0.4 else count - 1
-    left = from_item(r, tables, used, first)
-    right = from_item(r, tables, used, count - first)
+    left = from_item(r, tables, used, first, depth)
+    right = from_item(r, tables, used, count - first, depth)
     if count - first > 1 or first > 1 and r.random() < 0.2:
         right.text = "(%s)" % right.text if count - first > 1 else right.text
     out = join(r, left, right)
@@ -183,14 +281,14 @@ def from_item(r, tables, used, count):
     return out
 
 
-def sources(r, tables, most=5, used=None):
+def sources(r, tables, most=5, used=None, depth=0):
     """What follows FROM, as one item that has all its names."""
     used = [] if used is None else used
     count = r.choice([n for n in (2, 2, 2, 3, 3, 4, 5) if n <= most] or [1])
     parts = []
     while count > 0:
         n = r.randint(1, count) if r.random() < 0.3 else count
-        parts.append(from_item(r, tables, used, n))
+        parts.append(from_item(r, tables, used, n, depth))
         count -= n
     named, columns = {}, []
     for p in parts:

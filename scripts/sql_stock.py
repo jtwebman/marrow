@@ -340,6 +340,8 @@ def call(n):
     args = exprs(n["args"])
     if n["funcformat"] == "3" and name[0] == "pg_catalog":
         return group("sql", name[1], *args)
+    if name == ["pg_catalog", "json_object"]:
+        name = name[1:]  # Always that one in stock. We have no others.
     return group("call", names(name), *args, flag(n["agg_star"], "star"), flag(n["agg_distinct"], "distinct"),
                  flag(n["func_variadic"], "variadic"), sorts(n["agg_order"]),
                  labelled("filter", expr(n["agg_filter"])) if n["agg_filter"] else "")
@@ -380,9 +382,9 @@ def source(n):
     kind = n["node"]
     if kind == "RANGEVAR":
         return table(n)
-    if kind == "RANGESUBSELECT" and n["lateral"] == "false":
-        return group("from-select", select(n["subquery"]), alias(n["alias"]))
-    if kind == "RANGEFUNCTION" and n["lateral"] == n["ordinality"] == n["is_rowsfrom"] == "false" and not n["coldeflist"]:
+    if kind == "RANGESUBSELECT":
+        return group("from-lateral" if n["lateral"] == "true" else "from-select", select(n["subquery"]), alias(n["alias"]))
+    if kind == "RANGEFUNCTION" and n["ordinality"] == n["is_rowsfrom"] == "false" and not n["coldeflist"]:
         return group("from-function", expr(n["functions"][0][0]), alias(n["alias"]))
     if kind == "JOINEXPR":
         how = ["join", "left-join", "full-join", "right-join"][int(n["jointype"])]
@@ -405,7 +407,7 @@ def optional(label, e):
 
 
 def select(n):
-    if n["node"] != "SELECTSTMT" or n["withClause"] or n["intoClause"] or n["windowClause"] or n["groupDistinct"] == "true":
+    if n["node"] != "SELECTSTMT" or n["withClause"] or n["intoClause"] or n["windowClause"]:
         raise Unknown("select")
     locks = []
     for lock in n["lockingClause"] or []:

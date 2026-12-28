@@ -105,6 +105,13 @@ pub struct Tree {
     /// What texts are compared by, where that isn't by bytes.
     priv orders: TextOrders
     priv not_null: Vec<Vec<bool>>
+    /// Where each of the scope's tables comes from.
+    pub origins: Vec<Origin>
+    /// The queries in it.
+    pub inner: Vec<Inner>
+    /// What it takes from the query around it. Those are its parameters after `params`.
+    priv outers: Vec<Outer>
+    priv uses: Vec<u32>
     /// The bytes of the big values that planning has made so far, and how many it may make: `Env.most`.
     pub spent: u64
     priv most: u64
@@ -113,19 +120,34 @@ pub struct Tree {
 /// Checks the expressions of one query, in the order Postgres does: the first mistake is the one reported.
 pub struct Binder {
     ast: view sql.Ast
+    /// For literals such as 'now' and '2020-01-01 00:00' as a timestamptz.
+    env: view types.Env
+    params: Params
+    /// The bytes of the big values that were made so far.
+    spent: u64
+    /// Warnings for the client, SQLSTATE 22023.
+    pub warnings: Vec<str>
+    /// The tables that the statement names.
+    named: Vec<NamedTable>
+    /// The query that's being checked, and those around it, the outermost first.
+    pub now: Level
+    outside: Vec<Level>
+}
+
+/// What's known of one query, without those inside and around it.
+pub struct Level {
     pub scope: Scope
     /// The rest of this is for queries with joins: every table and join so far, those that expressions can name now and
     /// in RETURNING, and which tables may be missing from a row.
     entries: Vec<Entry>
     sees: Vec<Visible>
+    /// The left sides of the joins that are being read, for LATERAL queries on the right.
+    beside: Vec<Visible>
     returns: Vec<Visible>
     nulled: Vec<bool>
-    /// For literals such as 'now' and '2020-01-01 00:00' as a timestamptz.
-    env: view types.Env
     all: Nodes
     calls: Vec<Call>
     slots: u32
-    params: Params
     /// Nodes that stand for a value of the group, and which one.
     grouped: Map<u32, u32>
     /// The node of every parameter, in the order they were read.
@@ -138,17 +160,30 @@ pub struct Binder {
     /// The first column outside of any aggregate, and how many columns were read at all.
     column: Option<u32>
     columns: u64
-    spent: u64
-    /// Warnings for the client, SQLSTATE 22023.
-    pub warnings: Vec<str>
+    /// Its names are hidden from the query inside it that's being checked.
+    is_closed: bool
+    /// What it takes from the query around it, and how often it did.
+    outers: Vec<Outer>
+    outer_columns: u64
+    /// The queries in it that were checked.
+    inner: Vec<Inner>
+    /// Those in expressions: where in `inner`, and where they were written.
+    asked: Vec<(u64, sql.Id<sql.Select>)>
 }
 
 pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) -> Binder {
-    Binder {
-        ast, scope: scope.clone(), entries: [], sees: [], returns: [], nulled: [], env, all: new_nodes(env.collation), calls: [], slots: 0, params: params.clone(), grouped: Map.new(), uses: [], part: .Target, within: 0
-        aggregate_at: .None, column: .None, columns: 0, spent: 0, warnings: []
+    Binder { ast, env, params: params.clone(), spent: 0, warnings: [], named: [], now: Level.new(scope, env), outside: [] }
+}
+
+fn Level.new(scope: Scope, env: types.Env) -> Level {
+    Level {
+        scope: scope.clone(), entries: [], sees: [], beside: [], returns: [], nulled: [], all: new_nodes(env.collation), calls: [], slots: 0, grouped: Map.new(), uses: [], part: .Target, within: 0
+        aggregate_at: .None, column: .None, columns: 0, is_closed: false, outers: [], outer_columns: 0, inner: [], asked: []
     }
 }
+
+/// Tells it what the tables that the statement names are.
+pub fn Binder.know(mut b: Binder, move named: Vec<NamedTable>) { b.named = named }
 
 // ---- one expression ----
 
@@ -174,7 +209,7 @@ pub fn Binder.row_count(mut b: Binder, id: sql.Id<sql.Expr>, part: Part) -> Boun
     let .Some(whole) = b.coerce(node, .Int8, types.NO_TYPMOD, .Assignment, sql.NOWHERE)? else {
         fail b.wrong_argument(clause(part), .Int8, node)
     }
-    if b.column is .Some(column) { fail b.error("42P10", "argument of ${clause(part)} must not contain variables", b.at(column)) }
+    if b.now.column is .Some(column) { fail b.error("42P10", "argument of ${clause(part)} must not contain variables", b.at(column)) }
     b.close(whole)
 }
 
@@ -233,8 +268,9 @@ pub fn Binder.column(mut b: Binder, place: Place, at: u32) -> Bound {
 pub fn Binder.origin(b: Binder, v: Bound) -> (u32, u32) {
     match b.node(v.node).kind {
         .Column { place, .. } => {
-            let id = b.scope.table(place.table.to_u64()).id
-            if id == 0 { (0, 0) } else { (id, place.column + 1) }
+            let t = b.now.scope.table(place.table.to_u64())
+            if t.origin is .Query { at } { return b.now.inner[at].query.targets.origins[place.column] }
+            if t.id == 0 { (0, 0) } else { (t.id, place.column + 1) }
         }
         _ => (0, 0)
     }
@@ -242,7 +278,7 @@ pub fn Binder.origin(b: Binder, v: Bound) -> (u32, u32) {
 
 /// A null that stands for a DEFAULT written there.
 pub fn Binder.null(mut b: Binder, at: u32) -> Bound {
-    let node = put_const(mut b.all, .Null, .None, at)
+    let node = put_const(mut b.now.all, .Null, .None, at)
     b.close(node)
 }
 
@@ -250,36 +286,56 @@ pub fn Binder.null(mut b: Binder, at: u32) -> Bound {
 pub fn Binder.position(b: Binder, x: Bound) -> u32 { b.ast.position(b.at(x.node)) }
 
 /// Whether two expressions are the same but for where they're written.
-pub fn Binder.same(b: Binder, x: Bound, y: Bound) -> bool { is_same(b.all, x.node, y.node) }
+pub fn Binder.same(b: Binder, x: Bound, y: Bound) -> bool { is_same(b.now.all, x.node, y.node) }
 
 /// Checks that every parameter got a type, and hands over what was bound.
 pub fn Binder.finish(move b: Binder) -> Tree fails { Error } {
-    for id in b.uses {
-        if b.node(id).kind is .Param { number } && b.node(id).of != b.params.types[number] {
-            fail b.error("42P08", "could not determine data type of parameter $$${number + 1}", b.at(id))
+    let t = b.make_tree()?
+    let params: Vec<types.Type> = []
+    b.check_params(t)?
+    for i in 0..b.params.types.len() {
+        let .Some(of) = b.params.types[i] else { fail broken("42P18", "could not determine data type of parameter $$${i + 1}", 0) }
+        params.push(of)
+    }
+    t.settle(params)
+    t
+}
+
+/// Every use of a parameter must have the type it got in the end.
+priv fn Binder.check_params(b: Binder, t: Tree) fails { Error } {
+    for id in t.uses {
+        let n = t.all.nodes[id]
+        if n.kind is .Param { number } && n.of != b.params.types[number] {
+            fail b.error("42P08", "could not determine data type of parameter $$${number + 1}", n.start)
         }
     }
-    let params: Vec<types.Type> = []
-    for i in 0..b.params.types.len() {
-        let .Some(t) = b.params.types[i] else { fail broken("42P18", "could not determine data type of parameter $$${i + 1}", 0) }
-        params.push(t)
-    }
+    for x in t.inner { b.check_params(x.tree)? }
+}
+
+/// Takes out what was bound of the query that the binder is at.
+fn Binder.make_tree(mut b: Binder) -> Tree fails { Error } {
     let orders = b.derive_collations()?
     // Only now, because these have the collations of what they stand for.
-    let grouped = std.mem.replace(mut b.grouped, Map.new())
-    for id in grouped.keys_view() { b.all.nodes[id] = Node { kind: .Grouped(grouped.lookup(id) ?? 0), order: 0, ..b.node(id) } }
+    let grouped = std.mem.replace(mut b.now.grouped, Map.new())
+    for id in grouped.keys_view() { b.now.all.nodes[id] = Node { kind: .Grouped(grouped.lookup(id) ?? 0), order: 0, ..b.node(id) } }
     let not_null: Vec<Vec<bool>> = []
-    for i in 0..b.scope.tables.len() + b.scope.returning.len() {
-        let t = b.scope.table(i)
+    let origins: Vec<Origin> = []
+    for i in 0..b.now.scope.tables.len() + b.now.scope.returning.len() {
+        let t = b.now.scope.table(i)
         let columns: Vec<bool> = []
         for c in t.columns { columns.push(c.not_null) }
         not_null.push(move columns)
+        origins.push(t.origin)
     }
-    let usual = b.all.collations[0].clone()
-    Tree { all: std.mem.replace(mut b.all, new_nodes(usual)), calls: b.calls.clone(), slots: b.slots, params, orders, not_null, spent: b.spent, most: b.env.most }
+    Tree {
+        all: std.mem.replace(mut b.now.all, new_nodes(b.env.collation)), calls: std.mem.take(mut b.now.calls), slots: b.now.slots, params: [], orders, not_null, origins
+        uses: std.mem.take(mut b.now.uses), outers: std.mem.take(mut b.now.outers), inner: std.mem.take(mut b.now.inner), spent: b.spent, most: b.env.most
+    }
 }
 
-/// The column that the whole expression is, if it's nothing more.
+/// Counts what else planning makes.
+pub fn Tree.spend(mut t: Tree, bytes: u64) fails { Error } { count_big(mut t.spent, bytes, t.most)? }
+
 /// The column that it is, whatever its collation.
 pub fn Tree.place(t: Tree, x: Bound) -> Option<Place> {
     let at = x.node
@@ -295,23 +351,23 @@ pub fn Tree.columns(t: Tree) -> Vec<Place> {
 }
 
 fn Binder.open(mut b: Binder, part: Part) {
-    b.part = part
-    b.column = .None
-    b.aggregate_at = .None
+    b.now.part = part
+    b.now.column = .None
+    b.now.aggregate_at = .None
 }
 
 fn Binder.close(b: Binder, node: u32) -> Bound {
     let n = b.node(node)
-    Bound { node, of: n.of, typmod: n.typmod, has_aggregates: b.aggregate_at.is_some() }
+    Bound { node, of: n.of, typmod: n.typmod, has_aggregates: b.now.aggregate_at.is_some() }
 }
 
 // ---- nodes ----
 
-fn Binder.node(b: Binder, id: u32) -> Node { b.all.nodes[id] }
+fn Binder.node(b: Binder, id: u32) -> Node { b.now.all.nodes[id] }
 
-fn Binder.at(b: Binder, id: u32) -> u32 { b.all.nodes[id].start }
+fn Binder.at(b: Binder, id: u32) -> u32 { b.now.all.nodes[id].start }
 
-fn Binder.add(mut b: Binder, kind: Kind, of: types.Type, start: u32) -> u32 { put(mut b.all, Node { kind, of: .Some(of), start }) }
+fn Binder.add(mut b: Binder, kind: Kind, of: types.Type, start: u32) -> u32 { put(mut b.now.all, Node { kind, of: .Some(of), start }) }
 
 fn Binder.error(b: Binder, code: str, message: str, at: u32) -> Error { broken(code, message, b.ast.position(at)) }
 
@@ -353,6 +409,14 @@ fn Binder.expr(mut b: Binder, id: sql.Id<sql.Expr>) -> u32 fails { Error } {
         .Access { base, steps } => b.access(base, steps, n.at)?
         .Collate { arg, collation } => b.collate(arg, collation, n.at)?
         .AnyArray { arg, op, all, array } => b.any_array(arg, op, all, array, n.at)?
+        .Exists { select } => b.exists(select, n.at)?
+        .Scalar { select } => b.scalar(select, n.at)?
+        .ArraySelect { select } => b.array_of(select, n.at)?
+        .AnySelect { arg, op, all, select } => b.compare_query(arg, .Some(op), all, select, n.at)?
+        .InSelect { arg, select, negated } => {
+            let found = b.compare_query(arg, .None, false, select, n.at)?
+            if negated { b.add(.Not(found), .Bool, b.at(found)) } else { found }
+        }
         .Builtin { function, args } if !(function is .SystemUser | .PgCollationFor) => b.builtin(function, args, n.at)?
         _ => b.refuse(n)?
     }
@@ -364,24 +428,20 @@ priv fn Binder.refuse(b: Binder, n: sql.Node) -> u32 fails { Error } {
         .Row { .. } => "row values"
         .Named { .. } => "named arguments"
         .Builtin { function, .. } => "function ${function.name()}"
-        _ => {
-            if b.part is .IndexKey { fail b.error("0A000", "cannot use subquery in index expression", n.at) }
-            if b.part is .IndexWhere { fail b.error("0A000", "cannot use subquery in index predicate", n.at) }
-            "subqueries"
-        }
+        _ => "this expression"
     }
     fail b.cannot(feature, n.at)
 }
 
 priv fn Binder.literal(mut b: Binder, value: sql.Value, negated: bool, at: u32) -> u32 fails { Error } {
     match value {
-        .Null => put_const(mut b.all, .Null, .None, at)
-        .Bool(x) => put_const(mut b.all, .Bool(x), .Some(.Bool), at)
-        .Int(x) => put_const(mut b.all, .Int4(if negated { -x } else { x }), .Some(.Int4), at)
+        .Null => put_const(mut b.now.all, .Null, .None, at)
+        .Bool(x) => put_const(mut b.now.all, .Bool(x), .Some(.Bool), at)
+        .Int(x) => put_const(mut b.now.all, .Int4(if negated { -x } else { x }), .Some(.Int4), at)
         .String(text) => {
             let len = b.ast.text(text).len()
             b.count(len)?
-            put_const(mut b.all, .Text(b.ast.text(text).to_owned()), .None, at)
+            put_const(mut b.now.all, .Text(b.ast.text(text).to_owned()), .None, at)
         }
         .Number(text) => b.number(b.ast.text(text).to_owned(), negated, at)?
         .Bits(_) | .Hex(_) => fail b.cannot("bit strings", at)
@@ -393,11 +453,11 @@ priv fn Binder.number(mut b: Binder, digits: str, negated: bool, at: u32) -> u32
     let text = if negated { "-$digits" } else { digits.clone() }
     if (types.Value.parse(.Int8, text, types.NO_TYPMOD, b.env) ?? .Null) is .Int8(x) {
         let small = x.to_i32()
-        return if small.to_i64() == x { put_const(mut b.all, .Int4(small), .Some(.Int4), at) } else { put_const(mut b.all, .Int8(x), .Some(.Int8), at) }
+        return if small.to_i64() == x { put_const(mut b.now.all, .Int4(small), .Some(.Int4), at) } else { put_const(mut b.now.all, .Int8(x), .Some(.Int8), at) }
     }
     b.count(text.len())?
     let v = try { types.Value.parse(.Numeric, text, types.NO_TYPMOD, b.env)? } catch { e => fail b.value_error(e, at) }
-    put_const(mut b.all, move v, .Some(.Numeric), at)
+    put_const(mut b.now.all, move v, .Some(.Numeric), at)
 }
 
 priv fn Binder.param(mut b: Binder, number: i32, at: u32) -> u32 fails { Error } {
@@ -405,33 +465,40 @@ priv fn Binder.param(mut b: Binder, number: i32, at: u32) -> u32 fails { Error }
     let i = (number - 1).to_u32()
     b.params.types.reserve(number.to_u64() - std.num.min(number.to_u64(), b.params.types.len()))
     while b.params.types.len() <= i { b.params.types.push(.None) }
-    let id = put(mut b.all, Node { kind: .Param(i), of: b.params.types[i], start: at })
-    b.uses.push(id)
+    let id = put(mut b.now.all, Node { kind: .Param(i), of: b.params.types[i], start: at })
+    b.now.uses.push(id)
     id
 }
 
 priv fn Binder.column_ref(mut b: Binder, names: sql.Names, star: bool, at: u32) -> u32 fails { Error } {
-    if b.part is .Default { fail b.error("0A000", "cannot use column reference in DEFAULT expression", at) }
+    if b.now.part is .Default { fail b.error("0A000", "cannot use column reference in DEFAULT expression", at) }
     if star { fail b.cannot("whole rows as a value", at) }
     if names.len > 3 { fail b.cannot("names with more than three parts", at) }
-    // Finding the character takes a walk through the query, so only for an error.
-    if !b.visible(b.part).is_empty() { return try { b.find_joined(names, at)? } catch { e => fail b.moved_to(e, at) } }
-    let place = try { b.find(names)? } catch { e => fail b.moved_to(e, at) }
-    b.column_node(place, at)
+    if !b.outside.is_empty() {
+        let found = try { if b.has_named_column(names)? { Option<u32>.None } else { b.from_outside(names, at)? } } catch { e => fail b.moved_to(e, at) }
+        if found is .Some(id) { return id }
+    }
+    try { b.own_column(names, at)? } catch { e => fail b.moved_to(if names.len > 1 { b.no_table_outside(b.ast.name(names, names.len - 2).to_owned(), e) } else { e }, at) }
+}
+
+/// A column of this query. Errors have no position yet, since finding the character takes a walk through the query.
+fn Binder.own_column(mut b: Binder, names: sql.Names, at: u32) -> u32 fails { Error } {
+    if !b.visible(b.now.part).is_empty() { return b.find_joined(names, at)? }
+    b.column_node(b.find(names)?, at)
 }
 
 fn Binder.column_node(mut b: Binder, place: Place, at: u32) -> u32 {
-    let c = column_at(b.scope, place)
-    let id = put(mut b.all, Node { kind: .Column { place, nulled: b.nulled.get_cloned(place.table.to_u64()) ?? false }, of: .Some(c.of), typmod: c.typmod, start: at })
-    if b.within == 0 && b.column is .None { b.column = .Some(id) }
-    b.columns += 1
+    let c = column_at(b.now.scope, place)
+    let id = put(mut b.now.all, Node { kind: .Column { place, nulled: b.now.nulled.get_cloned(place.table.to_u64()) ?? false }, of: .Some(c.of), typmod: c.typmod, start: at })
+    if b.now.within == 0 && b.now.column is .None { b.now.column = .Some(id) }
+    b.now.columns += 1
     id
 }
 
 /// The column a name means. Errors have no position yet.
 priv fn Binder.find(b: Binder, names: sql.Names) -> Place fails { Error } {
     let name: str = b.ast.name(names, names.len - 1).to_owned()
-    let seen = b.scope.seen(b.part)
+    let seen = b.now.scope.seen(b.now.part)
     if names.len == 1 {
         if find_column(seen, name)? is .Some(place) { return place }
         if is_system_column(name) { fail unsupported("system column $name", 0) }
@@ -441,7 +508,7 @@ priv fn Binder.find(b: Binder, names: sql.Names) -> Place fails { Error } {
     let table: str = b.ast.name(names, names.len - 2).to_owned()
     let schema: str = if names.len == 3 { b.ast.name(names, 0).to_owned() } else { "" }
     let .Some(t) = find_table(seen, schema, table) else { fail no_table(seen, schema, table) }
-    if column_named(b.scope.table(t), name)? is .Some(column) { return Place { table: t.to_u32(), column } }
+    if column_named(b.now.scope.table(t), name)? is .Some(column) { return Place { table: t.to_u32(), column } }
     if is_system_column(name) { fail unsupported("system column $name", 0) }
     fail no_column(seen, .Some(table), name)
 }
@@ -463,7 +530,7 @@ priv fn Binder.logic(mut b: Binder, raw: sql.List<sql.Expr>, every: bool, at: u3
 
 /// AND or OR of conditions that are already boolean.
 fn Binder.joined(mut b: Binder, args: [u32], every: bool, at: u32) -> u32 {
-    let list = put_ids(mut b.all, args)
+    let list = put_ids(mut b.now.all, args)
     b.add(if every { .And(list) } else { .Or(list) }, .Bool, leftmost(at, b.at(args[0])))
 }
 
@@ -498,7 +565,7 @@ priv fn Binder.null_if(mut b: Binder, left: sql.Id<sql.Expr>, right: sql.Id<sql.
     let same = b.operator("=", "=", .Some(x), y, at)?
     let .Compare { left: l, right: r, .. } = b.node(same).kind else { fail b.cannot("NULLIF", at) }
     let n = b.node(l)
-    put(mut b.all, Node { kind: .NullIf { left: l, right: r }, of: n.of, typmod: n.typmod, start: b.at(same) })
+    put(mut b.now.all, Node { kind: .NullIf { left: l, right: r }, of: n.of, typmod: n.typmod, start: b.at(same) })
 }
 
 /// COALESCE, or GREATEST and LEAST.
@@ -508,9 +575,9 @@ priv fn Binder.several(mut b: Binder, raw: sql.List<sql.Expr>, greatest: Option<
     for i in 0..raw.len { args.push(b.expr(b.ast.item(raw, i))?) }
     let of = b.common_type(args, what)? ?? .Text
     for i in 0..args.len() { args[i] = b.to_common(args[i], of, what)? }
-    let list = put_ids(mut b.all, args)
+    let list = put_ids(mut b.now.all, args)
     let kind: Kind = if greatest is .Some(g) { .Best { args: list, greatest: g } } else { .Coalesce(list) }
-    put(mut b.all, Node { kind, of: .Some(of), typmod: b.common_typmod(args), start: at })
+    put(mut b.now.all, Node { kind, of: .Some(of), typmod: b.common_typmod(args), start: at })
 }
 
 priv fn Binder.case_of(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, whens: sql.List<sql.When>, otherwise: Option<sql.Id<sql.Expr>>, at: u32) -> u32 fails { Error } {
@@ -530,7 +597,7 @@ priv fn Binder.case_of(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, whens: sql.
         conditions.push(b.to_bool(condition, "CASE/WHEN")?)
         results.push(b.expr(w.result)?)
     }
-    results[0] = if otherwise is .Some(e) { b.expr(e)? } else { put_const(mut b.all, .Null, .None, sql.NOWHERE) }
+    results[0] = if otherwise is .Some(e) { b.expr(e)? } else { put_const(mut b.now.all, .Null, .None, sql.NOWHERE) }
     let of = b.common_type(results, "CASE")? ?? .Text
     let arms: Vec<u32> = []
     for i in 0..results.len() {
@@ -540,8 +607,8 @@ priv fn Binder.case_of(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, whens: sql.
             arms.push(results[i])
         }
     }
-    let kind = Kind.Case { whens: put_ids(mut b.all, arms), otherwise: results[0] }
-    let id = put(mut b.all, Node { kind, of: .Some(of), typmod: b.common_typmod(results), start: at })
+    let kind = Kind.Case { whens: put_ids(mut b.now.all, arms), otherwise: results[0] }
+    let id = put(mut b.now.all, Node { kind, of: .Some(of), typmod: b.common_typmod(results), start: at })
     if kept is .Some(k) { b.release(k, id) } else { id }
 }
 
@@ -573,10 +640,10 @@ priv fn Binder.in_list(mut b: Binder, arg: sql.Id<sql.Expr>, raw: sql.List<sql.E
     let fixed: Vec<u32> = [left]
     let varying: Vec<u32> = []
     for i in 0..raw.len {
-        let before = b.columns
+        let before = b.now.columns
         let x = b.expr(b.ast.item(raw, i))?
         every.push(x)
-        if b.columns == before { fixed.push(x) } else { varying.push(x) }
+        if b.now.columns == before { fixed.push(x) } else { varying.push(x) }
     }
     let of: Option<types.Type> = if fixed.len() > 2 { b.common_type(fixed, "")? } else { .None }
     // Types of one kind don't all go together: `oid` and `numeric`.
@@ -604,9 +671,9 @@ priv fn Binder.all_become(b: Binder, ids: [u32], to: types.Type) -> bool {
     true
 }
 
-priv fn Binder.param_again(mut b: Binder, n: Node) -> u32 {
-    let id = put(mut b.all, n)
-    b.uses.push(id)
+fn Binder.param_again(mut b: Binder, n: Node) -> u32 {
+    let id = put(mut b.now.all, n)
+    b.now.uses.push(id)
     id
 }
 
@@ -621,7 +688,7 @@ priv fn Binder.in_array(mut b: Binder, left: u32, raw: [u32], of: types.Type, ne
         items[0] = right
         for i in 1..items.len() { items[i] = b.to_common(items[i], want, "IN")? }
     }
-    let list = put_ids(mut b.all, items)
+    let list = put_ids(mut b.now.all, items)
     b.add(.In { arg: l, items: list, negated }, .Bool, leftmost(at, b.at(l)))
 }
 
@@ -666,7 +733,7 @@ priv fn Binder.session(mut b: Binder, value: sql.SessionValue, precision: i32, a
         typmod = m.typmod
         if m.warning is .Some(w) { b.warnings.push(w.clone()) }
     }
-    put(mut b.all, Node { kind: .Now, of: .Some(of), typmod, start: at })
+    put(mut b.now.all, Node { kind: .Now, of: .Some(of), typmod, start: at })
 }
 
 /// What the session says of itself is settled when the statement is planned, and such a plan is used once.
@@ -679,7 +746,7 @@ priv fn Binder.about_session(mut b: Binder, source: str, args: [u32], of: types.
         "current_database" => .Name(who.database.clone())
         "current_schema" => if who.schemas.is_empty() { .Null } else { .Name(who.schemas[0].clone()) }
         "current_schemas" => {
-            if b.has_null(args) { return .Some(put_const(mut b.all, .Null, .Some(of), at)) }
+            if b.has_null(args) { return .Some(put_const(mut b.now.all, .Null, .Some(of), at)) }
             let .Some(.Bool(with_hidden)) = b.known(args[0]) else { return .None }
             let names: Vec<types.Value> = []
             if with_hidden && !who.schemas.contains("pg_catalog") { names.push(.Name("pg_catalog")) }
@@ -687,7 +754,7 @@ priv fn Binder.about_session(mut b: Binder, source: str, args: [u32], of: types.
             types.array_call(.Make, of, names, b.env, .Bytes) catch { e => fail b.value_error(e, at) }
         }
         "show_config_by_name" | "show_config_by_name_missing_ok" => {
-            if b.has_null(args) { return .Some(put_const(mut b.all, .Null, .Some(of), at)) }
+            if b.has_null(args) { return .Some(put_const(mut b.now.all, .Null, .Some(of), at)) }
             let .Some(.Text(name)) = b.known(args[0]) else { return .None }
             let may_miss = if args.len() < 2 { false } else if b.known(args[1]) is .Some(.Bool(yes)) { yes } else { return .None }
             if setting_of(who, name) is .Some(value) { .Text(value) } else if may_miss || who.only_describes { .Null } else {
@@ -696,7 +763,7 @@ priv fn Binder.about_session(mut b: Binder, source: str, args: [u32], of: types.
         }
         _ => return .None
     }
-    .Some(put_const(mut b.all, move value, .Some(of), at))
+    .Some(put_const(mut b.now.all, move value, .Some(of), at))
 }
 
 priv fn setting_of(who: types.Asker, name: str) -> Option<str> {
@@ -706,7 +773,7 @@ priv fn setting_of(who: types.Asker, name: str) -> Option<str> {
 }
 
 /// The value of a node that's a constant.
-priv fn Binder.known(b: Binder, id: u32) -> Option<types.Value> { if b.node(id).kind is .Const(i) { .Some(b.all.consts[i].clone()) } else { .None } }
+priv fn Binder.known(b: Binder, id: u32) -> Option<types.Value> { if b.node(id).kind is .Const(i) { .Some(b.now.all.consts[i].clone()) } else { .None } }
 
 priv fn Binder.has_null(b: Binder, args: [u32]) -> bool {
     for id in args { if b.known(id) is .Some(.Null) { return true } }
@@ -721,8 +788,8 @@ struct Kept { node: u32, slot: Option<u32> }
 
 fn Binder.keep(mut b: Binder, node: u32) -> Kept {
     if is_leaf(b.node(node).kind) { return Kept { node, slot: .None } }
-    b.slots += 1
-    Kept { node, slot: .Some(b.slots - 1) }
+    b.now.slots += 1
+    Kept { node, slot: .Some(b.now.slots - 1) }
 }
 
 fn Binder.reuse(mut b: Binder, k: Kept) -> u32 { b.reuse_as(k, true) }
@@ -730,12 +797,12 @@ fn Binder.reuse(mut b: Binder, k: Kept) -> u32 { b.reuse_as(k, true) }
 /// `counted` is where Postgres would work the value out: every place, unless it keeps the value too.
 priv fn Binder.reuse_as(mut b: Binder, k: Kept, counted: bool) -> u32 {
     let .Some(slot) = k.slot else { return k.node }
-    put(mut b.all, Node { kind: .Slot { slot, counted }, ..b.node(k.node) })
+    put(mut b.now.all, Node { kind: .Slot { slot, counted }, ..b.node(k.node) })
 }
 
 fn Binder.release(mut b: Binder, k: Kept, body: u32) -> u32 {
     let .Some(slot) = k.slot else { return body }
-    put(mut b.all, Node { kind: .Let { slot, value: k.node, body }, ..b.node(body) })
+    put(mut b.now.all, Node { kind: .Let { slot, value: k.node, body }, ..b.node(body) })
 }
 
 // ---- casts ----
@@ -761,22 +828,22 @@ fn Binder.coerce(mut b: Binder, id: u32, to: types.Type, typmod: i32, context: t
 }
 
 fn Binder.add_cast(mut b: Binder, arg: u32, to: types.Type, typmod: i32, explicit: bool, at: u32) -> u32 {
-    put(mut b.all, Node { kind: .Cast { arg, explicit }, of: .Some(to), typmod, start: leftmost(at, b.at(arg)) })
+    put(mut b.now.all, Node { kind: .Cast { arg, explicit }, of: .Some(to), typmod, start: leftmost(at, b.at(arg)) })
 }
 
 /// An untyped literal is read as the type wanted, right away. Only an interval needs its modifier for that: `interval '1' day`.
 priv fn Binder.type_literal(mut b: Binder, id: u32, to: types.Type, typmod: i32) -> u32 fails { Error } {
     let n = b.node(id)
     let .Const { value } = n.kind else { return id }
-    b.count(heft(b.all.consts[value]))?
-    let v: types.Value = if b.all.consts[value] is .Text(s) {
+    b.count(heft(b.now.all.consts[value]))?
+    let v: types.Value = if b.now.all.consts[value] is .Text(s) {
         if to.is_large_to_read() && s.len() >= SHORT_ARRAY { check_big(b.spent, types.reading_room(to, s, false), b.env.most)? }
         try { types.Value.parse(to, s, if to is .Interval { typmod } else { types.NO_TYPMOD }, b.env)? } catch { e => fail b.value_error(e, n.start) }
     } else {
         .Null
     }
     if v is .Array(_) | .Json(_) | .Jsonb(_) { b.count(heft(v))? }
-    put_const(mut b.all, move v, .Some(to), n.start)
+    put_const(mut b.now.all, move v, .Some(to), n.start)
 }
 
 /// Text that's shorter doesn't make a big array.
@@ -791,8 +858,8 @@ priv fn Binder.type_param(mut b: Binder, id: u32, number: u32, to: types.Type, a
         fail detailed(move e, "${t.name()} versus ${to.name()}")
     }
     b.params.types[number] = .Some(to)
-    b.all.nodes[id].of = .Some(to)
-    b.all.nodes[id].start = leftmost(at, b.at(id))
+    b.now.all.nodes[id].of = .Some(to)
+    b.now.all.nodes[id].start = leftmost(at, b.at(id))
     id
 }
 
@@ -948,7 +1015,7 @@ priv fn Binder.other_operator(mut b: Binder, name: str, s: Signature, left: Opti
     if left is .Some(x) { args.push(b.argument(x, s.args[0])?) }
     args.push(b.argument(right, s.args[1])?)
     let start = leftmost(at, b.at(args[0]))
-    let list = put_ids(mut b.all, args)
+    let list = put_ids(mut b.now.all, args)
     // Next to a null, `||` leaves an array as it is.
     let strict = !(sources[s.source] is "array_append" | "array_prepend" | "array_cat")
     b.add(.Call { function, args: list, strict, fixed: !(of is .Timestamptz) }, of, start)
@@ -1144,9 +1211,10 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
     let name: str = b.ast.name(c.function, c.function.len - 1).to_owned()
     let shown = b.dotted(c.function)
     let kind = aggregate_named(name)
-    let outer = b.aggregate_at
-    b.aggregate_at = .None
-    if kind.is_some() { b.within += 1 }
+    let outer = b.now.aggregate_at
+    let (own, others) = (b.now.columns, b.now.outer_columns)
+    b.now.aggregate_at = .None
+    if kind.is_some() { b.now.within += 1 }
     let args: Vec<u32> = []
     let names: Vec<str> = []
     for i in 0..c.args.len {
@@ -1164,10 +1232,10 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
     if args.len() > MOST_ARGUMENTS { fail b.error("54023", "cannot pass more than $MOST_ARGUMENTS arguments to a function", at) }
     let filter: Option<u32> = .None
     if c.filter is .Some(raw) {
-        let part = b.part
-        b.part = .Filter
+        let part = b.now.part
+        b.now.part = .Filter
         filter = .Some(b.to_bool(b.expr(raw)?, "FILTER")?)
-        b.part = part
+        b.now.part = part
     }
     if c.function.len == 2 && b.ast.name(c.function, 0) != "pg_catalog" {
         b.check_schema(c.function, at)?
@@ -1175,20 +1243,21 @@ priv fn Binder.call(mut b: Binder, raw_call: sql.Id<sql.Call>, at: u32) -> u32 f
     }
     if c.variadic { fail b.cannot("VARIADIC", at) }
     if kind.is_none() && args.len() == 1 && names.is_empty() && b.as_cast(name, args[0], at)? is .Some(id) {
-        if outer.is_some() { b.aggregate_at = outer }
+        if outer.is_some() { b.now.aggregate_at = outer }
         return id
     }
     let s = b.function(name, shown, args, names, at)?
     if kind is .Some(k) {
-        b.within -= 1
+        b.now.within -= 1
+        if b.now.columns == own && b.now.outer_columns > others { fail b.cannot("aggregates of the query around this one", at) }
         if k is .Min | .Max && !args.is_empty() && b.node(args[0]).of is .Some(t) && t is .Array(_) && !t.has_order() {
             fail b.error("42883", "could not identify a comparison function for type ${(t.element() ?? t).name()}", at)
         }
         let id = b.aggregate(k, shown, c, args, s, filter, at)?
-        b.aggregate_at = .Some(outer ?? at)
+        b.now.aggregate_at = .Some(outer ?? at)
         return id
     }
-    if outer.is_some() { b.aggregate_at = outer }
+    if outer.is_some() { b.now.aggregate_at = outer }
     let not_one = "but $shown is not an aggregate function"
     if c.star { fail b.error("42809", "$shown(*) specified, $not_one", at) }
     if c.distinct { fail b.error("42809", "DISTINCT specified, $not_one", at) }
@@ -1232,7 +1301,7 @@ priv fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], shown: str, at: 
     let .Some(function) = calls.named(s.source) else { fail b.cannot(missing, at) }
     if s.missing > 0 || !s.places.is_empty() { ready = b.with_defaults(s, ready, at)? }
     if s.source is "quote_literal/1" | "quote_nullable/1" { ready[0] = b.to_text(ready[0]) }
-    let list = put_ids(mut b.all, ready)
+    let list = put_ids(mut b.now.all, ready)
     // Postgres's tables call `age` of two instants immutable, though the answer depends on the session's zone.
     let fixed = s.volatility == 'i' && s.source != "timestamptz_age"
     // A null among the names to delete doesn't count.
@@ -1250,7 +1319,7 @@ priv fn Binder.with_defaults(mut b: Binder, s: Shape, given: [u32], at: u32) -> 
             continue
         }
         let value: types.Value = if default_of(s, place) is .Some(text) { .Text(text) } else { .Null }
-        let id = put_const(mut b.all, value, .None, at)
+        let id = put_const(mut b.now.all, value, .None, at)
         all.push(b.argument(id, s.declared[place])?)
     }
     all
@@ -1261,24 +1330,24 @@ priv fn Binder.aggregate(mut b: Binder, kind: types.AggregateKind, shown: str, c
     if args.is_empty() && !c.star { fail b.error("42809", "$shown(*) must be used to call a parameterless aggregate function", at) }
     if type_of(takes) is .None && takes != ANY && takes != NO_ARG { fail b.cannot("$shown of ${shown_code(takes)}", at) }
     let arg: Option<u32> = if args.is_empty() { .None } else { .Some(b.argument(args[0], takes)?) }
-    if b.aggregate_at is .Some(inner) { fail b.error("42803", "aggregate function calls cannot be nested", inner) }
-    let refusal = no_aggregates(b.part)
+    if b.now.aggregate_at is .Some(inner) { fail b.error("42803", "aggregate function calls cannot be nested", inner) }
+    let refusal = no_aggregates(b.now.part)
     if !refusal.is_empty() { fail b.error("42803", refusal, at) }
     if c.distinct { fail b.cannot("DISTINCT in an aggregate", at) }
     if c.order_by.len > 0 { fail b.cannot("ORDER BY in an aggregate", at) }
     let of: types.Type = if arg is .Some(x) { b.node(x).of ?? .Text } else { .Int8 }
     let call = Call { kind: if args.is_empty() { .CountRows } else { kind }, arg, of, filter }
     let index = b.same_call(call) ?? {
-        b.calls.push(call)
-        b.calls.len() - 1
+        b.now.calls.push(call)
+        b.now.calls.len() - 1
     }
     b.add(.Aggregate(index.to_u32()), type_of(s.result) ?? .Text, at)
 }
 
 /// The same aggregate written twice is worked out once, unless its answer can differ.
 priv fn Binder.same_call(b: Binder, x: Call) -> Option<u64> {
-    for i in 0..b.calls.len() {
-        let y = b.calls[i]
+    for i in 0..b.now.calls.len() {
+        let y = b.now.calls[i]
         if x.kind == y.kind && x.of == y.of && b.is_repeated(x.arg, y.arg) && b.is_repeated(x.filter, y.filter) { return .Some(i) }
     }
     .None
@@ -1287,7 +1356,7 @@ priv fn Binder.same_call(b: Binder, x: Call) -> Option<u64> {
 priv fn Binder.is_repeated(b: Binder, x: Option<u32>, y: Option<u32>) -> bool {
     match (x, y) {
         (.None, .None) => true
-        (.Some(i), .Some(j)) => is_same(b.all, i, j) && !b.may_differ(i)
+        (.Some(i), .Some(j)) => is_same(b.now.all, i, j) && !b.may_differ(i)
         _ => false
     }
 }
@@ -1295,6 +1364,6 @@ priv fn Binder.is_repeated(b: Binder, x: Option<u32>, y: Option<u32>) -> bool {
 priv fn Binder.may_differ(b: Binder, id: u32) -> bool {
     let kind = b.node(id).kind
     if kind is .Call { fixed: false, .. } || kind is .Let { value, .. } && b.may_differ(value) { return true }
-    for a in arguments(b.all, kind) { if b.may_differ(a) { return true } }
+    for a in arguments(b.now.all, kind) { if b.may_differ(a) { return true } }
     false
 }

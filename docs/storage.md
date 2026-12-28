@@ -237,6 +237,8 @@ The caller sets the query aside and tries the same step again when told to. Help
 - **At most three quarters of the cache, and never the last 16 frames, may hold changes that aren't on disk.** Without that limit, a step that needs several pages at once could keep pushing out the one it had just read.
 - Unused pages leave the cache first; changed ones are written to a free slot, and then leave.
 
+- **What each client has is on its tab** (`pkg/store/tab.blood`). A thread works for one client at a time, so whatever it takes and gives back between `begin_turn` and `end_turn` is that client's. `take_shared` is for what belongs to nobody, such as connections and the state that they pass on.
+- **Messages have the last sixteenth to themselves** (`take_buffer`), so they don't make queries fail. Beyond that they count like everything else.
 - **Work that can use the disk instead** asks as `Need.Elastic`, and is refused once three quarters of what isn't set aside are taken, so big sorts don't take the last memory from small transactions.
 
 ## The temporary file (`app.db-temp`)
