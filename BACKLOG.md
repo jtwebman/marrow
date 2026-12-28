@@ -682,10 +682,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random statements give the same as stock, also while others change the same rows.
 
 ### S6-6d `MERGE`
-- status: todo
+- status: doing
 - deps: S6-6
 - do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
 - done when: random statements give the same as stock, also while others change the same rows.
+- note: `pkg/expr/combined.blood` reads it, `pkg/run/combine.blood` plans it and `pkg/run/combiner.blood` runs it, with the `Editor` and `Inserter` of the other changes. Whole rows of `old` and `new` in `RETURNING` are still `0A000`, as everywhere. `docs/queries.md` has the rest under "`MERGE`".
 
 ### S6-6b `LISTEN` and `NOTIFY`
 - status: todo
