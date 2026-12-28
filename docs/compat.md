@@ -63,7 +63,7 @@ The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest
 - **10c** S6-10c enums
 - **S** S4-3c and S6-14 system tables, which say what tables there are
 - **L** S2-10 row and advisory locks, `LOCK TABLE`
-- **F** functions that do something while a query runs, such as `set_config` and `pg_sleep`
+- **F** functions that do something while a query runs. `set_config` works since; `pg_sleep` and advisory locks are missing
 - **`DO`** a block of PL/pgSQL, with which EF Core makes its own table on every run. That isn't planned.
 
 Until then a step fails with an error that names what's missing, with two exceptions. Without foreign keys nothing refuses a delete or passes it on, so the children stay. And PDO's `getColumnMeta` hides the error and leaves out the table's name, and the type's if it's one that PDO doesn't know.

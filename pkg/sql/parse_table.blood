@@ -260,7 +260,10 @@ priv fn Parser.column(mut p: Parser) -> Id<Column> fails { Error } {
             } else if second_at == NOWHERE { second_at = start }
             continue
         }
-        if p.constraint_attribute()? { continue }
+        if p.constraint_attribute()? is .Some(x) {
+            if x is .Some(rule) { p.push(append(mut p.ast.constraints, Constraint { name: .None, rule: .Attribute(rule), at: start })) }
+            continue
+        }
         let constraint_name: Option<Text> = if p.eat(.Constraint) { .Some(p.name()?) } else { .None }
         let from = p.cur.to
         let .Some(rule) = p.column_rule()? else {
@@ -273,26 +276,35 @@ priv fn Parser.column(mut p: Parser) -> Id<Column> fails { Error } {
     append(mut p.ast.columns, Column { name, type_name, collation, collation_at, constraints: p.list_since(mark), at })
 }
 
-/// DEFERRABLE and the like after a column's constraint
-priv fn Parser.constraint_attribute(mut p: Parser) -> bool fails { Error } {
+/// DEFERRABLE and the like after a column's constraint. ENFORCED is there but nothing we can do yet.
+priv fn Parser.constraint_attribute(mut p: Parser) -> Option<Option<Attribute>> fails { Error } {
     let at = p.at()
     match p.tok() {
-        .Deferrable | .Enforced => {
+        .Deferrable => {
             let _ = p.skip()
+            .Some(.Some(.Deferrable))
+        }
+        .Enforced => {
+            p.cannot("constraint attributes", p.skip())
+            .Some(.None)
         }
         .Not => {
-            if !(p.peek() is .Deferrable | .Enforced) { return false }
+            let is_enforced = p.peek() is .Enforced
+            if !is_enforced && !(p.peek() is .Deferrable) { return .None }
             let _ = p.skip()
             let _ = p.skip()
+            if !is_enforced { return .Some(.Some(.NotDeferrable)) }
+            p.cannot("constraint attributes", at)
+            .Some(.None)
         }
         .Initially => {
             let _ = p.skip()
-            if !p.eat(.Deferred) { let _ = p.expect(.Immediate)? }
+            if p.eat(.Deferred) { return .Some(.Some(.InitiallyDeferred)) }
+            let _ = p.expect(.Immediate)?
+            .Some(.Some(.InitiallyImmediate))
         }
-        _ => { return false }
+        _ => .None
     }
-    p.cannot("constraint attributes", at)
-    true
 }
 
 /// One constraint of a column, if there is one.
@@ -357,11 +369,11 @@ priv fn Parser.column_rule(mut p: Parser) -> Option<Rule> fails { Error } {
             .Some(.Generated { value, source, stored })
         }
         .References => {
-            p.cannot("foreign keys", p.skip())
-            let _ = p.qualified_name()?
-            let _ = p.optional_names()?
-            p.key_actions()?
-            .Some(.Null)
+            let _ = p.skip()
+            let table = p.qualified_name()?
+            let k = ForeignKey { columns: Names {}, table, others: p.optional_names()? }
+            p.key_actions(mut k)?
+            .Some(.Foreign { key: append(mut p.ast.foreign_keys, k) })
         }
         _ => .None
     }
@@ -394,11 +406,12 @@ priv fn Parser.index_options(mut p: Parser) -> List<Setting> fails { Error } {
 }
 
 /// MATCH, ON DELETE and ON UPDATE
-priv fn Parser.key_actions(mut p: Parser) fails { Error } {
+priv fn Parser.key_actions(mut p: Parser, mut k: ForeignKey) fails { Error } {
     let at = p.at()
     if p.eat(.Match) {
         if p.tok() is .Partial { fail p.refusal(.Unsupported, "MATCH PARTIAL not yet implemented", at) }
-        if !p.eat(.Full) { let _ = p.expect(.Simple)? }
+        k.full = p.eat(.Full)
+        if !k.full { let _ = p.expect(.Simple)? }
     }
     let updated = false
     let deleted = false
@@ -406,28 +419,34 @@ priv fn Parser.key_actions(mut p: Parser) fails { Error } {
         let on_at = p.skip()
         if !updated && p.eat(.Update) {
             updated = true
-            p.key_action(true, on_at)?
+            k.on_update = p.key_action(true, on_at)?.0
         } else if !deleted && p.eat(.Delete) {
             deleted = true
-            p.key_action(false, on_at)?
+            let (action, sets) = p.key_action(false, on_at)?
+            k.on_delete = action
+            k.sets = sets
         } else {
             fail p.unexpected()
         }
     }
 }
 
-priv fn Parser.key_action(mut p: Parser, update: bool, at: u32) fails { Error } {
-    if p.eat(.Restrict) || p.eat(.Cascade) { return }
+/// What to do, and to which columns.
+priv fn Parser.key_action(mut p: Parser, update: bool, at: u32) -> (KeyAction, Names) fails { Error } {
+    if p.eat(.Restrict) { return (.Restrict, Names {}) }
+    if p.eat(.Cascade) { return (.Cascade, Names {}) }
     if p.eat(.No) {
         let _ = p.expect(.Action)?
-        return
+        return (.NoAction, Names {})
     }
     let _ = p.expect(.Set)?
     let null = p.eat(.Null)
     if !null { let _ = p.expect(.Default)? }
-    if p.optional_names()?.len > 0 && update {
+    let columns = p.optional_names()?
+    if columns.len > 0 && update {
         fail p.early_refusal(.Unsupported, if null { "a column list with SET NULL is only supported for ON DELETE actions" } else { "a column list with SET DEFAULT is only supported for ON DELETE actions" }, at)
     }
+    (if null { .SetNull } else { .SetDefault }, columns)
 }
 
 // Table constraints
@@ -459,7 +478,7 @@ priv fn Parser.table_constraint(mut p: Parser) -> Id<Constraint> fails { Error }
             let _ = p.skip()
             let condition = p.expr_in_parens()?
             source = Text { at: from, len: p.at() - from }
-            p.constraint_attributes("CHECK", NOT_VALID | NO_INHERIT | NOT_ENFORCED | ENFORCED)?
+            p.usual_attributes("CHECK", NOT_VALID | NO_INHERIT | NOT_ENFORCED | ENFORCED)?
             .Check { condition }
         }
         .Not => {
@@ -467,7 +486,7 @@ priv fn Parser.table_constraint(mut p: Parser) -> Id<Constraint> fails { Error }
             let _ = p.expect(.Null)?
             let column = p.name()?
             let columns = p.one_name(column)
-            p.constraint_attributes("NOT NULL", NOT_VALID | NO_INHERIT)?
+            p.usual_attributes("NOT NULL", NOT_VALID | NO_INHERIT)?
             .NotNull { columns }
         }
         .Unique => {
@@ -479,7 +498,7 @@ priv fn Parser.table_constraint(mut p: Parser) -> Id<Constraint> fails { Error }
             }
             let columns = p.key_columns()?
             let options = p.index_options()?
-            p.constraint_attributes("UNIQUE", DEFERRABLE | INITIALLY_DEFERRED)?
+            p.usual_attributes("UNIQUE", DEFERRABLE | INITIALLY_DEFERRED)?
             .Unique { columns, nulls_distinct, options }
         }
         .Primary => {
@@ -487,19 +506,22 @@ priv fn Parser.table_constraint(mut p: Parser) -> Id<Constraint> fails { Error }
             let _ = p.expect(.Key)?
             let columns = p.key_columns()?
             let options = p.index_options()?
-            p.constraint_attributes("PRIMARY KEY", DEFERRABLE | INITIALLY_DEFERRED)?
+            p.usual_attributes("PRIMARY KEY", DEFERRABLE | INITIALLY_DEFERRED)?
             .PrimaryKey { columns, options }
         }
         .Foreign => {
-            p.cannot("foreign keys", p.skip())
+            let _ = p.skip()
             let _ = p.expect(.Key)?
-            p.foreign_columns()?
+            let columns = p.foreign_columns()?
             let _ = p.expect(.References)?
-            let _ = p.qualified_name()?
-            if p.tok() is .LParen { p.foreign_columns()? }
-            p.key_actions()?
-            p.constraint_attributes("FOREIGN KEY", DEFERRABLE | INITIALLY_DEFERRED | NOT_VALID | NOT_ENFORCED | ENFORCED)?
-            .Null
+            let table = p.qualified_name()?
+            let k = ForeignKey { columns, table, others: if p.tok() is .LParen { p.foreign_columns()? } else { Names {} } }
+            p.key_actions(mut k)?
+            let bits = p.constraint_attributes("FOREIGN KEY", DEFERRABLE | INITIALLY_DEFERRED | NOT_VALID | NOT_ENFORCED | ENFORCED)?
+            k.deferrable = (bits & (DEFERRABLE | INITIALLY_DEFERRED)) != 0
+            k.deferred = (bits & INITIALLY_DEFERRED) != 0
+            k.not_valid = (bits & NOT_VALID) != 0
+            .Foreign { key: append(mut p.ast.foreign_keys, k) }
         }
         .Exclude => fail p.cannot_parse("exclusion constraints", p.at())
         _ => fail p.unexpected()
@@ -530,25 +552,35 @@ priv fn Parser.key_columns(mut p: Parser) -> Names fails { Error } {
 }
 
 /// `(a, b, PERIOD c)`
-priv fn Parser.foreign_columns(mut p: Parser) fails { Error } {
+priv fn Parser.foreign_columns(mut p: Parser) -> Names fails { Error } {
     let _ = p.expect(.LParen)?
-    let _ = p.name()?
+    let mark = p.names_mark()
+    let first = p.name()?
+    p.push_name(first)
     while p.eat(.Comma) {
         if p.tok() is .Period {
             let _ = p.peek()
             if p.ahead is .Some(t) && t.is_column_name() {
-                let _ = p.skip()
+                p.cannot("PERIOD", p.skip())
                 let _ = p.skip()
                 break
             }
         }
-        let _ = p.name()?
+        let name = p.name()?
+        p.push_name(name)
     }
     let _ = p.expect(.RParen)?
+    p.names_since(mark)
 }
 
-/// What follows a table's constraint. Only what's the default anyway can be done.
-priv fn Parser.constraint_attributes(mut p: Parser, what: str, allowed: u32) fails { Error } {
+/// What follows a constraint that can only have what's the default anyway.
+priv fn Parser.usual_attributes(mut p: Parser, what: str, allowed: u32) fails { Error } {
+    let at = p.at()
+    if (p.constraint_attributes(what, allowed)? & (DEFERRABLE | INITIALLY_DEFERRED | NOT_VALID)) != 0 { p.cannot("constraint attributes", at) }
+}
+
+/// What follows a table's constraint.
+priv fn Parser.constraint_attributes(mut p: Parser, what: str, allowed: u32) -> u32 fails { Error } {
     let bits: u32 = 0
     let first = NOWHERE
     loop {
@@ -583,7 +615,8 @@ priv fn Parser.constraint_attributes(mut p: Parser, what: str, allowed: u32) fai
         let message = "$what constraints cannot be marked $name"
         fail p.refusal(.Unsupported, message, first)
     }
-    if (bits & (DEFERRABLE | INITIALLY_DEFERRED | NOT_VALID | NO_INHERIT | NOT_ENFORCED)) != 0 { p.cannot("constraint attributes", first) }
+    if (bits & (NO_INHERIT | NOT_ENFORCED)) != 0 { p.cannot("constraint attributes", first) }
+    bits
 }
 
 priv fn has_both(bits: u32, a: u32, b: u32) -> bool { (bits & (a | b)) == (a | b) }

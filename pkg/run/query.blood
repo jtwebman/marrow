@@ -107,21 +107,20 @@ fn Query.inquires(q: Query) -> bool {
 }
 
 /// Columns of a table as they are.
-fn plan_table(ast: sql.Ast, shape: Shape, columns: [u32], mut set: Setting) -> Query fails { expr.Error } {
+fn plan_table(ast: sql.Ast, t: catalog.Table, columns: [u32], mut set: Setting) -> Query fails { expr.Error } {
     let b = expr.Binder.new(ast, expr.Scope {}, set.params, set.env)
     let f = expr.Froms.new()
-    let _ = b.add_target(mut f, shape.table.named(.None))
+    let _ = b.add_target(mut f, expr.Table { origin: .Stored { at: 0 }, ..t.named(.None) })
     let targets = expr.Targets.new()
     for column in columns {
         targets.values.push(b.column(expr.Place { table: 0, column }, sql.NOWHERE))
-        targets.names.push(shape.table.columns[column].name.clone())
+        targets.names.push(t.columns[column].name.clone())
         targets.origins.push((0, 0))
     }
     let c = expr.Checked.new(targets)
     c.froms = .Some(f)
-    let t = (move b).finish()?
-    set.target = .Some(shape.clone())
-    compile_query(c, mut t, set)?
+    let tree = (move b).finish()?
+    compile_query(c, mut tree, set)?
 }
 
 fn outputs_of(t: expr.Targets) -> Vec<Output> {
@@ -139,10 +138,16 @@ priv fn fit_into(mut c: expr.Checked, mut b: expr.Binder, ast: sql.Ast, into: In
 
 /// Makes a query that can run.
 fn compile_query(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
+    let q = compile_on_shelves(c, mut t, set)?
+    q.make_shelves(mut t, set)?
+    q
+}
+
+/// The same without the queries of its WITH.
+fn compile_on_shelves(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
     let q = compile_alone(c, mut t, set)?
     q.put_off()
     q.asks = compile_asks(q.questions(), mut t, set)?
-    q.make_shelves(mut t, set)?
     q
 }
 
@@ -180,6 +185,12 @@ priv fn compile_alone(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query 
         for i in 0..c.targets.values.len() { q.values.push(expr.Program.column(expr.Place { table: 0, column: i.to_u32() }, c.targets.values[i])) }
         return q
     }
+    if c.rows is .Some(r) {
+        q.source = .Steps { steps: compile_rows(r, c.targets, mut t, set)? }
+        for i in 0..c.targets.values.len() { q.values.push(expr.Program.column(expr.Place { table: 0, column: i.to_u32() }, c.targets.values[i])) }
+        return q
+    }
+    if !c.sets.is_empty() { return compile_spread(c, mut t, set)? }
     for v in c.targets.values { q.values.push(t.compile(v, .Value)?) }
     for k in c.sort { q.sort.push(SortKey { by: if k.at is .Some(at) { .Output { at } } else { .Value { program: t.compile(k.value, .Value)? } }, order: k.order, text: t.text_order(k.value)? }) }
     q.shared = c.shared
@@ -200,7 +211,7 @@ priv fn compile_alone(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query 
     }
     let puts_in_order = q.totals is .Some(x) && !x.sorted.is_empty()
     if c.groups.is_some() || puts_in_order {
-        let whole = expr.Grouping { by: [], sets: [], asks: [], carried: [] }
+        let whole = expr.Grouping { by: [], sets: [], asks: [], carried: [], spreads: [] }
         q.filter = .None
         q.read_groups(mut t, if c.groups is .Some(g) { g } else { whole }, move froms, c.filter, set)?
         return q
@@ -239,7 +250,7 @@ priv fn Setting.only_table(set: Setting, t: expr.Tree, f: expr.Froms) -> Option<
 }
 
 /// Makes everything that reads a row find its columns elsewhere.
-priv fn Query.move_columns(mut q: Query, to: (expr.Place) -> expr.Place) {
+fn Query.move_columns(mut q: Query, to: (expr.Place) -> expr.Place) {
     for i in 0..q.values.len() { q.values[i].move_columns { x => to(x) } }
     for i in 0..q.sort.len() {
         q.sort[i].by = match std.mem.replace(mut q.sort[i].by, .Output { at: 0 }) {
@@ -256,7 +267,7 @@ priv fn Query.move_columns(mut q: Query, to: (expr.Place) -> expr.Place) {
 }
 
 /// Every column that its programs read, once each.
-priv fn Query.columns(q: Query) -> Vec<expr.Place> {
+fn Query.columns(q: Query) -> Vec<expr.Place> {
     let out: Vec<expr.Place> = []
     for p in q.values { p.add_columns(mut out) }
     for k in q.sort { if k.by is .Value { program } { program.add_columns(mut out) } }
@@ -275,6 +286,7 @@ priv fn Query.read_steps(mut q: Query, move steps: Steps) {
 /// Makes it read the rows of a step that puts them in groups.
 priv fn Query.read_groups(mut q: Query, mut t: expr.Tree, g: expr.Grouping, move f: expr.Froms, filter: Option<expr.Bound>, set: Setting) fails { expr.Error } {
     let .Some(totals) = std.mem.take(mut q.totals) else { return }
+    let layers = compile_layers(mut t, g.spreads)?
     let by: Vec<GroupKey> = []
     for x in g.by { by.push(GroupKey { value: t.compile(x, .Value)?, text: t.text_order(x)? }) }
     let summed: Vec<expr.Place> = []
@@ -282,7 +294,11 @@ priv fn Query.read_groups(mut q: Query, mut t: expr.Tree, g: expr.Grouping, move
     let wanted = summed.clone()
     for k in by { k.value.add_columns(mut wanted) }
     for x in g.carried { if !wanted.contains(x) { wanted.push(x) } }
-    let (steps, _) = steps_of(mut t, move f, filter, set, wanted, [])?
+    let read: Vec<expr.Place> = []
+    for x in wanted { if x.table != expr.ROWS_TABLE { read.push(x) } }
+    add_read(layers, mut read)
+    let (steps, _) = steps_of(mut t, move f, filter, set, read, [])?
+    wanted = spread_over(mut steps, move layers, move read, wanted)
     for i in 0..by.len() { by[i].value.move_columns { x => found_at(wanted, x) } }
     let carried: Vec<u32> = []
     for x in g.carried { carried.push(found_at(wanted, x).column) }

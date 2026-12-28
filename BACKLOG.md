@@ -580,7 +580,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
-- status: todo
+- status: doing
+- landed 2026-12-28: `unnest` (also of several arrays), `generate_series`, `generate_subscripts`, `string_to_table`, `json(b)_array_elements(_text)`, `json(b)_each(_text)` and `json(b)_object_keys`, in `FROM` with `WITH ORDINALITY` and `ROWS FROM`, and among the outputs. `VARIADIC` in calls. How it works: `docs/queries.md`. `scripts/sql-diff.sh SEED COUNT rows` asks random ones.
+- left: an array of 2.2 MB in a table takes 8.4 MB to take apart among the outputs and 12.6 MB in `FROM` (reading it alone: 4.2 MB), so it's copied on the way. No test yet that shows `53200` for one that's too long. `scripts/sql-diff.sh 1 80` differs in one statement, for which stock is to blame: in the whole run it misses a deadlock (`create index` against a waiting `delete`) that it does find when the script runs alone. So the saved answers are from seed 2. `json_each` among the outputs needs whole rows as values. The tools in `docs/compat.md` that wait for 3b weren't run again.
+- to know: a new one needs a line in `ROW_SOURCES`, and `regexp_matches` and `regexp_split_to_table` come with S4-3i.
 - deps: S6-1, S4-3g
 - do: `generate_series` for numbers and times, `unnest`, `generate_subscripts` and `regexp_matches` in `FROM`, with `WITH ORDINALITY`, and among the outputs. Apps fill the gaps in a report with the first, and insert many rows at once with `INSERT .. SELECT unnest($1), unnest($2)`.
 - do: `VARIADIC` in calls too, such as `concat(VARIADIC names)`.
@@ -639,10 +642,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: the same schedules of two and three sessions end the same way in Marrow and stock Postgres.
 
 ### S6-8e Functions that do something
-- status: todo
+- status: doing
 - deps: S4-3c
-- note: found by the ORMs. Diesel sends `select set_config('search_path', $1, false)` after every migration, so none of its migrations work without it.
-- do: functions that change something while a query runs: `set_config`, `pg_sleep` (it stops like a wait, and can be cancelled), the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once), and later `pg_notify` (S6-6b). They go the way of `nextval` (S6-8): a `Question` that `pkg/run/clerk.blood` answers.
+- note: `set_config` works, and `current_setting` of a name that's only known while the query runs. With them came what tools ask of a schema: sizes (`pkg/store/measure.blood` samples big trees), `has_.._privilege`, `pg_has_role`, `pg_index_has_property` and its like, `pg_backend_pid`, `txid_current`, `pg_postmaster_start_time` (`pkg/run/facts.blood`). `KIND=system scripts/sql-diff.sh` compares them all with stock. `COPY pg_class TO STDOUT` never ended; it works now.
+- do: what's left are functions that wait: `pg_sleep` (it can be cancelled) and the advisory locks (`pg_advisory_lock` and its kin, which migration tools use so that two don't run at once). Both need the type `void`. A session can hold such a lock with no transaction open, so waiting for one needs more than `Store.wait_for`, and deadlocks have to be found across both kinds. Then `pg_notify` (S6-6b).
 - done when: they do what stock's do, in the order the rows come, also when the statement fails or is undone.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
