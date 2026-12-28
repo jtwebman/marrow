@@ -24,6 +24,7 @@ import moved_scripts
 import regex_scripts
 import sequence_scripts
 import advice_scripts
+import chance_scripts
 import system_scripts
 import types_diff
 from types_diff import read, write
@@ -597,11 +598,11 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "regex": regex_scripts, "foreign": foreign_scripts, "rows": rows_scripts, "advice": advice_scripts}.get("".join(sys.argv[5:6]))
+    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "regex": regex_scripts, "foreign": foreign_scripts, "rows": rows_scripts, "advice": advice_scripts, "chance": chance_scripts}.get("".join(sys.argv[5:6]))
     if only:
         return only.CHOSEN + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [regex_scripts.script] * 2 + [moved_scripts.script, advice_scripts.script] + [foreign_scripts.script] * 3
-    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + regex_scripts.CHOSEN + foreign_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + advice_scripts.CHOSEN + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [regex_scripts.script] * 2 + [moved_scripts.script, advice_scripts.script, chance_scripts.script] + [foreign_scripts.script] * 3
+    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + regex_scripts.CHOSEN + foreign_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + advice_scripts.CHOSEN + chance_scripts.CHOSEN + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
