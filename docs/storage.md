@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R43** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R45** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -33,6 +33,7 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 
 - **LSN:** a byte position in the log that only ever grows.
 - **Regions:** the file is made of regions, reused in any order. Each is as big as 16 pages: 128 KB with pages of 8 KB, so that a small database has a small log. Region `n` holds the LSNs from `n` times that. Its header has the database ID, `n`, and an **epoch**: how many times the database has been opened for writing, with random bits below that count. The header is stored at both ends of the region, because losing the one that starts an epoch would hide everything after it. If a checkpoint is slow, the log adds regions, which are filled with zeros and flushed first (R33).
+- **R44. Closing cuts the file,** or it would stay as big as the busiest moment made it. After the last checkpoint only the region at the end is still needed, and any that a session wrote since. Those that lie too far back are copied to the front first: the bytes and a flush, then the headers and another flush, and only then the cut. After a crash in between, a region can be there twice, with the same bytes, and the first is used. As many regions stay as a new database has, or as `Bytes` asks for, all with room behind them, so that a full disk doesn't matter at the next opening. While a backup reads from the log, or once writing has stopped, nothing is cut. If cutting fails, the file is only longer than it has to be.
 - **Batches:** records are written in batches. A batch has its length, start LSN, epoch, where the previous batch ended and its checksum, the LSN known to be flushed when it was written, and its own checksum.
 - **R1. Flushed sectors are never written again** until their region is reused. Batches start on a 4 KB boundary, so a torn write can only hurt data nobody was promised.
 - **R2. A commit is confirmed only after a flush that covers its commit record.** One flush covers every batch written before it started, so many commits share it.
@@ -80,7 +81,9 @@ Every start is the same, crash or not. **R43. Whatever is refused stays as it wa
 6. The first writes: the headers, as step 2 says. **R11. Then start a new epoch, in two flushes.** Write the copies in a new region and flush. Then write the epoch start, which says which LSN it continues from and where the copies end, and flush again before accepting work. With one flush for both, a power cut could keep the start and lose the copies. Leftover batches from before have an old epoch, so they can never join the log later. That includes leftovers of an opening that was itself cut short: the next one may not see it and pick the same count, but its random bits differ. The checkpoint header names its epoch, so an old epoch start can be reused with the rest of the log before `B`.
 7. Replay. Old versions that replay makes again keep the same place (R22). Then undo every transaction with no commit or finished rollback, using its history, and finish the cleaning of those that committed. **R36. This isn't logged as far back as replay went, and is safe with the checkpoint after it.** If it's cut short, the next opening replays the same log and does it again, so opening needs no room for more log on a full disk. What a transaction did before the checkpoint is undone after that new one, and logged, so another crash partway carries on where it stopped. **R20. An undo record holds the restored row itself,** because its history may be gone by the time it's replayed. **R37. Replay never needs an old version that it didn't make again itself, unless the transaction is unfinished at the end of the log.** The checkpoint may have saved one page before a transaction's change and the next after it, so replay makes only some of its old versions again. Those it doesn't are on disk only if the transaction was unfinished when that checkpoint was written (R4). So replay notes where there's a gap between two it made, and doesn't look the missing ones up to find its way.
 
-Damage in a page or an old version that replay needs shows only in step 7, after the first writes. Those keep the checkpoint and the log, so nothing is lost, and the next try finds the same damage.
+**R45. A transaction that didn't commit, and needs a page that can't be read, is left as it is.** That goes for damage and for a disk that fails to read. Only what such a transaction did before the checkpoint is left, because its old versions are on disk since then. The database opens, the rows that aren't undone yet stay locked, and everyone reads them as they were before. `session.open` hands the transaction to the cleaner, which tries again about once a second, and so does each opening. Until it's undone, the history files it may need stay, and a backup is refused with the page's error, because it would lack those old versions. Cleaning up after a commit is left the same way, but only an opening tries that again, and until then it only costs room.
+
+**What the log brings back is another matter: if replay needs a page that can't be read, the database doesn't open.** The log is then the only place that still has the last confirmed changes to that page. Going on would make a checkpoint, let go of that log, and lose them for good, even if the page can be read again tomorrow. The same goes for undoing what replay itself did (R36), because its old versions are nowhere but in the log. This shows only in step 7, after the first writes. Those keep the checkpoint and the log, so nothing is lost, and the next try finds the same damage. To go on without the page, open a backup.
 
 **R12. A missing or foreign log is an error,** and so is a missing history file that undo needs. Copying `app.db` without its log would silently lose commits, so opening fails with a clear message. A separate salvage command can open what's there.
 
@@ -313,10 +316,10 @@ All files of a database together, with 8 KB pages, after closing it:
 | new | 9.1 MB | 1.2 MB |
 | one small table | 11.1 MB | 1.3 MB |
 | and one change | 11.1 MB | 1.4 MB |
-| 10 MB of rows | 37 MB | 34 MB |
-| 100 MB of rows | 144 MB | 131 MB |
+| 10 MB of rows | 37 MB | 22 MB |
+| 100 MB of rows | 144 MB | 115 MB |
 
-With nothing set aside, the new one takes 0.2 MB, and 0.4 MB with a table and a row. Most of what 10 MB of rows take beyond themselves is the log, which grows until the first checkpoint, after 16 MB.
+With nothing set aside, the new one takes 0.2 MB, and 0.4 MB with a table and a row. While a database is open its log can be much bigger, because checkpoints come after 16 MB of it at the earliest. Closing cuts it (R44), and a crash leaves it as it was until the next closing.
 
 **What it doesn't cover:**
 
@@ -353,7 +356,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 
 | Promise in `plan.md` | Kept by |
 |---|---|
-| All or nothing, even across a power cut | R4, R17, R20, R37, recovery's undo, one commit record |
+| All or nothing, even across a power cut | R4, R17, R20, R37, R45, recovery's undo, one commit record |
 | Creating and changing tables too | The catalog is ordinary rows, and whole trees are made and dropped with the transaction (R29 to R31) |
 | A commit that breaks a rule changes nothing | Checked before the commit record; rollback uses history |
 | Read committed and repeatable read | Snapshots, history, R3, R13, R14, R41, R42 |
@@ -362,7 +365,7 @@ Front to back, so it can go down a pipe: a note where a database has its header,
 | A failed flush stops writes | "What a failed flush does" |
 | A crash can't leave a half-written tree | R5 to R8 |
 | A full disk loses nothing | R16, R32 to R36, R38 to R40 |
-| Damage is spotted and never overwritten | Checks in the page map, both header copies, R9, R12 |
+| Damage is spotted and never overwritten | Checks in the page map, both header copies, R9, R12, R45 |
 | Stopping is the same as being killed | There's one way to open: recovery |
 
 ## What we decided against
