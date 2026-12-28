@@ -19,6 +19,7 @@ import group_scripts
 import sub_scripts
 import with_scripts
 import join_scripts
+import rows_scripts
 import moved_scripts
 import sequence_scripts
 import system_scripts
@@ -594,11 +595,11 @@ CROWDS = [
 
 def make(seed, count):
     r = random.Random(seed)
-    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "foreign": foreign_scripts}.get("".join(sys.argv[5:6]))
+    only = {"sequences": sequence_scripts, "aggregates": aggregate_scripts, "system": system_scripts, "foreign": foreign_scripts, "rows": rows_scripts}.get("".join(sys.argv[5:6]))
     if only:
         return only.CHOSEN + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
-    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script] + [foreign_scripts.script] * 3
-    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + foreign_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
+    kinds = [crowd_script] * 3 + [random_script] * 4 + [join_scripts.script] * 3 + [group_scripts.script] * 3 + [aggregate_scripts.script] * 2 + [sub_scripts.script] * 2 + [ask_scripts.script] * 3 + [with_scripts.script] * 3 + [rows_scripts.script] * 3 + [sequence_scripts.script] * 3 + [moved_scripts.script] + [foreign_scripts.script] * 3
+    return CHOSEN + RETURNING + INDEXES + join_scripts.CHOSEN + group_scripts.CHOSEN + aggregate_scripts.CHOSEN + sub_scripts.CHOSEN + ask_scripts.CHOSEN + with_scripts.CHOSEN + rows_scripts.CHOSEN + sequence_scripts.CHOSEN + system_scripts.CHOSEN + foreign_scripts.CHOSEN + join_scripts.CROWDS + CROWDS + moved_scripts.CROWDS + [r.choice(kinds)(r) for _ in range(count)]
 
 
 class Client:
@@ -801,8 +802,11 @@ def contradicts_itself(statement):
 
 
 def reads_several(statement):
-    """Whether it joins tables, which each may do in another order, or has a WITH, whose columns are worked out if anybody reads one."""
-    return bool(re.search(r"\bjoin\b|\b(from|using) [^()]*,|^update .*(?<!distinct) from \w|^delete .* using \w|\bwith (recursive )?\w+ .*\bas ", statement))
+    """Whether it joins tables, which each may do in another order, looks for some rows of a query in its FROM, or has a WITH, whose columns are worked out if anybody reads one."""
+    flat = statement
+    while (less := re.sub(r"\([^()]*\)", "", flat)) != flat:
+        flat = less
+    return any(re.search(r"\bjoin\b|\b(from|using) [^()]*,|^update .*(?<!distinct) from \w|^delete .* using \w|\bwith (recursive )?\w+ .*\bas |\bfrom \(select .*\bwhere\b", x) for x in (statement, flat))
 
 
 MONTH = re.compile(r"(?<=\t)(1 mon|30 days|720:00:00)(?=\t|$)")
@@ -859,6 +863,10 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes"
     if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
         return "what's generated from a null that can't be"
+    if statement.startswith("with ") and all(x.startswith("err\t42703\t") for x in (a, b)) and a.split("\t")[5] != b.split("\t")[5] and a.split("\t")[2] != b.split("\t")[2]:
+        return "the first of two mistakes"
+    if a.startswith("err\t42P09\ttable reference") and b.startswith("err\t42712"):
+        return "the first of two mistakes"
     if b.startswith("err\t54000\tindex row size"):
         return "a key that's too long"
     if "Perhaps you misplaced ORDER BY" in a and a.split("\t")[:3] == b.split("\t")[:3]:

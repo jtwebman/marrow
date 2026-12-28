@@ -391,8 +391,8 @@ def source(n):
         return table(n)
     if kind == "RANGESUBSELECT":
         return group("from-lateral" if n["lateral"] == "true" else "from-select", select(n["subquery"]), alias(n["alias"]))
-    if kind == "RANGEFUNCTION" and n["ordinality"] == n["is_rowsfrom"] == "false" and not n["coldeflist"]:
-        return group("from-function", expr(n["functions"][0][0]), alias(n["alias"]))
+    if kind == "RANGEFUNCTION" and not n["coldeflist"] and not any(f[1] for f in n["functions"]):
+        return group("from-function", *[expr(f[0]) for f in n["functions"]], flag(n["ordinality"], "ordinality"), alias(n["alias"]))
     if kind == "JOINEXPR":
         how = ["join", "left-join", "full-join", "right-join"][int(n["jointype"])]
         using = ""
