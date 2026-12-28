@@ -1,12 +1,16 @@
 namespace sql_diff
 
-/// An answer, and what it took: the most memory, how often others had a turn, and how much was written to temporary files.
-priv struct Took { said: str, memory: u64, turns: u64, tapes: u64 }
+/// An answer, and what it took: the most memory, how often others had a turn, how much was written to temporary files, and
+/// all that was ever allocated.
+priv struct Took { said: str, memory: u64, turns: u64, tapes: u64, heap: u64 }
 
 /// Asks a client that may use `share`, with parameters.
-priv fn ask_rows(before: [str], query: str, share: u64, params: Vec<(types.Type, types.Value)>) -> Took needs { std.sys.Fs, Listener, std.test.Asserts } fails { Bug } {
+priv fn ask_rows(before: [str], query: str, share: u64, params: Vec<(types.Type, types.Value)>) -> Took needs { std.sys.Fs, Listener, std.test.Asserts } fails { Bug } { ask_beside(.Frames { frames: 64 }, .None, before, query, share, params)? }
+
+/// The same in a database with so much memory, when others leave no more than `room` of it for something big.
+priv fn ask_beside(memory: store.Memory, room: Option<u64>, before: [str], query: str, share: u64, params: Vec<(types.Type, types.Value)>) -> Took needs { std.sys.Fs, Listener, std.test.Asserts } fails { Bug } {
     let open: Option<store.PageWriter> = .None
-    let s = created(64, mut open)?
+    let s = created_in(memory, mut open)?
     defer s.close()
     let .Some(pw) = open else { fail Bug { what: "no writer" } }
     prepare(s, mut pw)?
@@ -28,8 +32,15 @@ priv fn ask_rows(before: [str], query: str, share: u64, params: Vec<(types.Type,
         values.push(v.clone())
     }
     if !values.is_empty() { c.all[1].c.give(known, values) }
-    let (first, tapes) = (s.memory_used(), s.new_tape())
-    let took = Took { said: "", memory: 0, turns: 0, tapes: 0 }
+    let taken: u64 = 0
+    if room is .Some(n) {
+        // As much as big things must leave to others: a sixteenth, and a quarter of what isn't set aside.
+        let most = s.shares().limit / 16 * 15
+        taken = (most - (most - s.shares().fixed) / 4 - s.memory_used()).saturating_sub(n)
+        std.test.assert_eq("others have the rest", s.take_shared(taken), true)
+    }
+    let (first, tapes, heap) = (s.memory_used(), s.new_tape(), std.perf.heap_bytes())
+    let took = Took { said: "", memory: 0, turns: 0, tapes: 0, heap: 0 }
     loop {
         match c.all[1].step(s, mut c.w, numbers) {
             .Rows => ()
@@ -45,6 +56,8 @@ priv fn ask_rows(before: [str], query: str, share: u64, params: Vec<(types.Type,
         }
         took.memory = std.num.max(took.memory, s.memory_used() - std.num.min(first, s.memory_used()))
     }
+    took.heap = std.perf.heap_bytes() - heap
+    s.give_shared(taken)
     if took.said.is_empty() { took.said = c.all[1].rows.clone() }
     c.all[1].busy = false
     took.tapes = s.new_tape() - tapes - 1
@@ -130,6 +143,51 @@ test "a long array or document in a parameter isn't copied when it comes apart" 
     }
 }
 
+priv fn many_texts(count: u64) -> str { "array(select repeat('w', 94) || g from generate_series(100000, ${99_999 + count}) g)" }
+
+test "an array of a table's row is held once when it comes apart" {
+    let before: [str] = ["create table t (id int, a text[])", "insert into t select 1, ${many_texts(20_000)}"]
+    let alone: u64 = provide { std.sys.MemFs, NoOne } { ask_rows(before, "select cardinality(a) from t", 100_000, [])?.memory }
+    let last = "\t|\t1\t${std.text.repeat("w", 94)}119999"
+    for query in [
+        "select id, x from t, unnest(a) x offset 19999", "select id, unnest(a) from t offset 19999"
+        "select id, x from t join lateral (select x from unnest(t.a) x) s on true offset 19999"
+        "select id, x from (select id, a from t) s left join unnest(a) x on true offset 19999"
+    ] {
+        provide { std.sys.MemFs, NoOne } {
+            let took = ask_rows(before, query, 100_000, [])?
+            std.test.assert_eq("$query: ${took.said[..std.num.min(took.said.len(), 300)]}", only_rows(took.said), last)
+            std.test.assert_eq("$query took ${took.memory}, and reading it $alone", took.memory < alone + 200_000, true)
+        }
+    }
+}
+
+test "an array that there's no memory for is refused before it's taken" {
+    let count: u64 = 20_000
+    let long = count * 104
+    let before: [str] = ["create table t (id int, a text[])", "insert into t select 1, ${many_texts(count)}"]
+    for (query, is_stored) in [
+        ("select count(x) from t, unnest(a) x", true), ("select count(x) from (select unnest(a) x from t) q", true), ("select count(x) from unnest(${many_texts(count)}) x", false)
+        ("select count(x) from (select unnest(${many_texts(count)}) x) q", false), ("select count(x) from t, unnest(a || a[1:0]) x", true)
+        ("select count(x) from t, jsonb_array_elements(to_jsonb(a)) x", true), ("select count(x) from t, string_to_table(array_to_string(a, ','), ',') x", true)
+    ] {
+        let (right, refused) = (0u64, 0u64)
+        for room in [0u64, 500_000, 1_500_000, 3_000_000, 5_000_000, 8_000_000, 50_000_000] {
+            provide { std.sys.MemFs, NoOne } {
+                let took = ask_beside(.Bytes { bytes: 256 << 20 }, .Some(room), before, query, 100_000, [])?
+                if took.said.starts_with("err\t53200") {
+                    refused += 1
+                    std.test.assert_eq("$query with $room allocated ${took.heap}", !is_stored || room >= long || took.heap < long, true)
+                } else {
+                    right += 1
+                    std.test.assert_eq("$query with $room", only_rows(took.said), "\t|\t$count")
+                }
+            }
+        }
+        std.test.assert_eq("$query: $right right and $refused refused", right > 0 && refused >= 3, true)
+    }
+}
+
 test "rows are right however little memory there is" (seed: u64) {
     let r = std.rand.seeded(std.hash.mix64(seed + 41))
     for _ in 0u64..60 {
@@ -154,6 +212,17 @@ test "rows are right however little memory there is" (seed: u64) {
         provide { std.sys.MemFs, NoOne } {
             let took = ask_rows(["create table t (id int primary key, a text[], n int)", line], query, share, [])?
             std.test.assert_eq("$query with $share", only_rows(took.said), std.text.join(want, ""))
+        }
+    }
+}
+
+test "without rows on the left, INTERSECT and EXCEPT don't look at the right" {
+    for op in ["intersect", "intersect all", "except", "except all"] {
+        for (left, want) in [("where i < 0", ""), ("", "err\t22012")] {
+            provide { std.sys.MemFs, NoOne } {
+                let took = ask_rows([], "select i from generate_series(1, 3) i $left $op select 1 / (i - 2) from generate_series(1, 3) i", 100_000, [])?
+                std.test.assert_eq("$op $left: ${took.said}", if want.is_empty() { only_rows(took.said).is_empty() } else { took.said.starts_with(want) }, true)
+            }
         }
     }
 }
