@@ -203,8 +203,8 @@ A query on one table goes straight from the table to its answer. Everything else
 - **What needs all of the partition** (`ntile`, `percent_rank`, `cume_dist`, a frame up to `UNBOUNDED FOLLOWING`) keeps it, in the temporary file if it doesn't fit.
 - **Looking back at any row:** a `lag` whose distance differs from row to row, `nth_value` likewise, and `first_value` and its kin with `EXCLUDE` keep the partition too, with a list of at most 1,024 places in it to start reading from.
 - **The ends of a frame only move forward,** so each is looked for from where the last row's was.
-- **Aggregates go on adding while the frame's start stays where it is.** If it moves, they add up the whole frame again, so a frame of the last 1,000 rows costs 1,000 additions for each row.
-- **Slow so far:** that, and `WHERE n <= 3` around a `row_number()`, which numbers all rows and then drops most.
+- **Rows that leave a frame are taken out of its aggregates again** (`Aggregate.take_back`), so the work for each row doesn't grow with the frame. That goes for `count`, `sum`, `avg`, `variance` and its kin over whole numbers, `numeric` and intervals, for `min`, `max`, `bool_and`, `bool_or` and `bit_xor`. Sometimes the frame is added up anew: for a `min` or `max` when the last value that equals it leaves, and for a `numeric` when nobody knows any more how many digits to show.
+- **Slow so far:** all other aggregates add up the whole frame for each row if its start moves or it has an `EXCLUDE`: those of `float8` and `real`, whose rounding would show what was there before (a sum of `float8` over the last 5,000 rows, for 30,000 rows, took about 19 seconds on a busy PC, and one of whole numbers under 0.2), `array_agg` and the like. So does `max` over rows that come in falling order. And `WHERE n <= 3` around a `row_number()`, which numbers all rows and then drops most.
 
 ### Changes that read other tables
 
@@ -376,6 +376,7 @@ These get `0A000`:
 - **With little memory:** the same scripts must give the same answers with 64 pages of memory, two rows at a time, with no share for held rows and blocks of 100 bytes in the temporary file, and with spills, checkpoints and cleaning thrown in at random. Afterwards no block and no memory may be left.
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
+- **Aggregates that forget values** (`pkg/types/aggregate_tests.blood`): random values come and go, and the answer must be that of the values that are left, added up anew.
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
 - **Window functions** (`KIND=windows scripts/sql-diff.sh`, `apps/sql_diff/window_tests.blood`, `pkg/run/reel_tests.blood`): chosen and random queries against stock, with every frame, function and type. Random frames against the simplest way there is, with little memory. A partition that doesn't fit in memory must stay within it, and what only looks at rows nearby may not use the temporary file for it.
 - **Functions that give rows** (`pkg/calls/rows_tests.blood`, `apps/sql_diff/rows_tests.blood`): against counting, lookups and what does the same in one piece, with the memory a row said it needs, little memory, series of a billion and functions nested deep.
