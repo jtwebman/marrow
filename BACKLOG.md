@@ -6,7 +6,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-27)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, no grouping or subqueries yet), text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql`, psycopg and node-postgres can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- In progress: S0-D (the first release). Then for 0.0.2: S6-4 (indexes), S4-1f (memory of computed values), S2-8c (small files) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood).
+- 0.0.1 is out. In progress for 0.0.2: S6-4 (indexes), S4-1f (memory of computed values), S2-8c (small files) and S4-3i (regular expressions), all on branches, and S0-C (our own Blood).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
@@ -18,12 +18,20 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 6. **Then:** S6-3b, S6-6b, S6-11 window functions, S4-3j formatting, S6-9 views, search (S6-15 to S6-17), and tables made for a job (S6-21, S6-22), and Marrow inside programs in other languages (S6-23).
 
 ### S0-D Release 0.0.1
-- status: doing
+- status: done
 - deps: S0-E, S2-8d, S4-1g, S4-1h, S6-1, S6-8c, S6-10, S6-10a, S6-10b
 - note: the user's call (2026-12-27): a first release that people can install and try in development. A pre-release, because the file format still changes.
 - scope (2026-12-27): S2-8c (small files), S4-1f (memory of computed values), S6-4 (indexes) and S4-3i (regular expressions) go into 0.0.2, so that people can start trying it. The release notes say what that means for them.
 - do: programs for Windows (x86-64), Macs (ARM) and Linux (x86-64), built and tested on our own machines (the user's call, 2026-12-27: nothing runs on GitHub for now), with checksums. `curl .. | sh` for Macs and Linux, `irm .. | iex` for Windows, without administrator rights. The README says how to start, what works, what doesn't, and how to report a problem.
 - done when: the full set passes on all four systems, both installers are tried on a clean system, and `psql` works against what they install.
+- note: released on 2026-12-27: https://github.com/jtwebman/marrow/releases/tag/v0.0.1. `docs/building.md` says how. All 792 tests passed on Windows, Linux (x86-64 and ARM) and a Mac, and the published files were installed and used on each.
+
+### S0-F The Windows installer waits for other programs
+- status: todo
+- deps: S0-D
+- found (2026-12-27): removing Marrow took 78 seconds on a PC with many programs open. Probably `SetEnvironmentVariable`, which tells every window that the PATH changed and waits for those that are slow to answer.
+- do: find out where the time goes. If that's it, tell the others without waiting for them. Also try the installer with PowerShell 7, which this PC doesn't have, now that GitHub doesn't.
+- done when: installing and removing take a few seconds on the same PC, and a new terminal finds `marrow`.
 
 ### S4-1h A rollback that can't go on
 - status: done
@@ -162,10 +170,11 @@ None right now.
 - note: works; `docs/storage.md`, "Disk space" (R16, R32 to R36), and `room.blood`. A change calls `Store.start(rank)` first and `done` after. `Stop.NoRoom { rank }` means `make_room` on the writer thread, `HistoryFull { rank }` means `spill(rank)` on a helper; if those fail with a full disk it's `53100`. A new database takes 9 MB, and 11 after its first change (it was 1). One transaction can't delete more than 2 MB of old rows on a full disk. The crash sweeps take two to three times as long, because every opening writes zeros. Passed on Windows and Linux; waits for the Mac.
 
 ### S2-8d Replay looked for old versions that were gone
-- status: doing
+- status: done
 - deps: S2-8b
 - do: after a crash or from a backup, under load, the database sometimes couldn't be opened (`HistoryLost`): 1 of 232 backups made while threads worked, 1 of 40 power cuts. Replay read old versions of transactions that had ended, which nothing keeps (R37). In `main` since the disk reserve (`96122bf`); the part about cleaning up is older.
 - done when: a test that changes rows between any two pages of a checkpoint fails without the fix and passes with it, and the threaded tests of backups and power cuts pass under load for as long as it took to see them fail ten times.
+- note: 2,300 backups made while threads worked and 2,300 power cuts, with half the processors kept busy, on ARM Linux before 0.0.1: none failed.
 
 ### S2-9 Backup
 - status: done
