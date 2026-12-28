@@ -161,18 +161,20 @@ A foreign key needs the row that it refers to until the transaction ends, but no
 
 ### Rows held without a change
 
-`FOR UPDATE` and its kin hold a row without changing it (`Store.hold_row`). So does an `UPDATE` or `ON CONFLICT DO UPDATE` that must look at a row once more before it changes it. Postgres writes such a lock into the row. We don't: writing means a new version, a log record and a page to write out for each row that's only looked at, others would take the row for a changed one (`40001` for whoever keeps to an older snapshot), and it couldn't be shared. We note it in memory beside the kept keys, which are the weakest of the four ways to hold a row. A crash ends every transaction, so nothing is lost with it.
+`FOR UPDATE` and its kin hold a row without changing it (`Store.hold_row`, and `Store.hold_key` for `FOR KEY SHARE`). So does an `UPDATE` or `ON CONFLICT DO UPDATE` that must look at a row once more before it changes it. Postgres writes such a lock into the row. We don't: writing means a new version, a log record and a page to write out for each row that's only looked at, others would take the row for a changed one (`40001` for whoever keeps to an older snapshot), and it couldn't be shared. We note it in memory beside the kept keys, which are the weakest of the four ways to hold a row. A crash ends every transaction, so nothing is lost with it.
 
 | Holds the row | goes together with |
 |---|---|
-| `.KeyShare`: a kept key | all but `.Update` |
+| `.KeyShare`: `FOR KEY SHARE`, and a kept key | all but `.Update` |
 | `.Share` | `.KeyShare`, `.Share` |
 | `.NoKeyUpdate`, and a change that leaves the row under its key | `.KeyShare` |
 | `.Update`, a delete and a move | nothing |
 
 - **R52. A row is held in the same step that sees it, with its leaf locked, and whoever changes it asks for holders with the leaf locked too.** So one of the two always comes first, and what the holder saw is still true when it has it.
 - **R53. Holding a row changes nothing that a snapshot shows.** `hold_row` says `.Changed` only if someone's commit since the given snapshot changed or deleted the row.
-- **R54. A row is held until its transaction ends or goes back to before that.** `Txn.mark` and `Store.go_back` count what was held as well as what was changed, and whoever waits then looks again. A statement gives a row up earlier (`let_go_rows`) only once its own change keeps the others out.
+- **`.KeyShare` goes on beside a change that isn't over** if that leaves the row under its key. The row as it was before that change must then be as the snapshot shows it, so `hold_key` goes back through the versions of that transaction, as `keep_key` does. If the row was deleted on the way, even if it's there again, it waits.
+- **Other unique keys are held as entries of their index.** The table's tree only knows the primary key, so `FOR KEY SHARE` holds the row and also its entry in every unique index that a foreign key could rely on. An `UPDATE` that changes such a key deletes the entry, which needs `.Update`, so it pays nothing extra for this. `FOR UPDATE` holds the entries by which other tables refer to the row, against rows that would. Whoever must wait for an entry first gives the row back (`free_rows`): otherwise the one who has the entry couldn't change the row any more, and that would be a deadlock.
+- **R54. A row is held until its transaction ends or goes back to before that.** `Txn.mark` and `Store.go_back` count what was held as well as what was changed, and whoever waits then looks again. A statement gives a row up earlier (`let_go_rows`) only once its own change keeps the others out, or else tells whoever waits (`free_rows`).
 - **R55. Each place counts against the memory budget before it's taken** (`KEEP_COST`, 160 bytes, once for each transaction and row). If there's no room it's `53200` for that statement, and the server goes on. Unlike with kept keys (R51), it never turns into holding the whole table, because then two workers with `SKIP LOCKED` could find nothing to do.
 - **Waiting:** a transaction waits for everyone who is in its way at that moment (`Waits`), so one that shares a row with two others is found in a circle through either. Whoever ends or goes back has `Desk` wake those that wait, and they look again. Nobody lines up: a row that's shared all the time can keep someone from changing it for long, as in Postgres.
 - Rows are noted by a hash of the tree and the key. Two with the same hash only make someone wait, or skip a row, for nothing: with 64 bits that's one chance in 10 to the 13 for a row among a million.

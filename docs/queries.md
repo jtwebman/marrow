@@ -73,7 +73,7 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 
 ## `FOR UPDATE` and its kin
 
-`FOR UPDATE`, `FOR NO KEY UPDATE` and `FOR SHARE` hold the rows that a query gives until the transaction ends, so that nobody changes them meanwhile. With `SKIP LOCKED` they hand out jobs: each goes to one worker, and nobody waits.
+`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE` hold the rows that a query gives until the transaction ends, so that nobody changes them meanwhile. With `SKIP LOCKED` they hand out jobs: each goes to one worker, and nobody waits.
 
 ```sql
 UPDATE jobs SET state = 'taken' WHERE id =
@@ -86,11 +86,13 @@ UPDATE jobs SET state = 'taken' WHERE id =
 4. **Repeatable read:** a row that was changed or deleted since the snapshot gives `40001`. One that was only held doesn't.
 5. **`NOWAIT`** gives `55P03`. If one table has several clauses, the strongest counts, and `NOWAIT` goes before `SKIP LOCKED`, which goes before waiting.
 
+- **`FOR KEY SHARE` only needs the row's unique keys to stay.** It goes on beside someone's change of other columns and gives the row as it was, under repeatable read too. If a unique key was changed or the row deleted, it waits, and then gives the row as it is now (or `40001`).
+- **`FOR UPDATE` keeps out rows that would refer to this one,** by whichever unique key. The others don't.
 - **`OF` names tables** as `FROM` calls them. Without it, all tables there are held, also those in its joins. Not those of a query in `WITH`, whose own `FOR UPDATE` counts.
 - **A row that the same statement has changed is left out**, as in Postgres.
 - **Portals:** whoever fetches a few rows at a time holds only those. An `INSERT`, `UPDATE` or `DELETE` in between doesn't make the rest be read, unlike with other queries, because that would hold it too. The query tells later changes from what it saw by the transaction's steps. A statement that changes tables does make it read the rest.
 - **It holds its tables together with others,** as a change does, so nobody drops or alters them meanwhile. In a read-only transaction it's refused (`25006`).
-- **Memory:** each row takes 160 bytes until the transaction ends. If there's no room it's `53200` (R55 in `storage.md`).
+- **Memory:** each row takes 160 bytes until the transaction ends. With `FOR KEY SHARE` it's as much again for every other unique key of the table, and with `FOR UPDATE` for every one that a foreign key refers to. If there's no room it's `53200` (R55 in `storage.md`).
 
 ## Advisory locks and `pg_sleep`
 
@@ -251,7 +253,6 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `ON CONFLICT (b) DO NOTHING`, and another transaction is changing other columns of the row that's in the way | Waits | Leaves the new row out at once, unless `b` is the primary key |
 | A row that others can refer to by `a` or by `b` gets another `a`, and before that's committed someone adds a row that refers to its `b` | Waits | Goes on, because `b` stays the same |
 | A deadlock with one of several transactions that share a row | Told once the others have ended, because it waits for one at a time | Told at once |
-| `FOR UPDATE` on a row, while another transaction adds one that refers to it by a unique key other than the primary one | The other one waits | It goes on (S2-10) |
 | `ON CONFLICT (a) DO UPDATE SET a = 4` on the row whose `a` is 4, while another transaction adds a row that refers to it | Waits, because the key is among the columns to set | Goes on, because the key stays the same |
 | An insert with `ON CONFLICT` waited because of another unique key, and meanwhile someone took the key that the clause is about | Goes on where it was: `23505` for the other key | Asks for the clause's key first, and waits for that |
 | `ON CONFLICT (a) WHERE b` with a `b` that isn't a boolean, or a table with the alias `excluded` | Works | `42804` and `42712` |
@@ -305,7 +306,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 ## Not yet
 
 These get `0A000`:
-- `FOR KEY SHARE`, `FOR UPDATE` on system tables, and `FOR UPDATE` that reaches into a query in `FROM` that reads tables: put it in that query, or name the other tables with `OF`.
+- `FOR UPDATE` on system tables, and `FOR UPDATE` that reaches into a query in `FROM` that reads tables: put it in that query, or name the other tables with `OF`.
 - `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`, and a dump of a database that has foreign keys.
 - In `ALTER TABLE`: adding a foreign key or a primary key, dropping a primary key, `ADD COLUMN` with a default, `serial`, identity or `GENERATED`, `ALTER COLUMN .. TYPE`, `SET EXPRESSION`, and `ADD CONSTRAINT .. USING INDEX`. `docs/altering.md` tells how the rest works.
 - Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` with a statement in it that changes rows, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
