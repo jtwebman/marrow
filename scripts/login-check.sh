@@ -25,7 +25,7 @@ exec scripts/linux.sh bash -c '
   echo -n "the owner has none: ";      ask "postgresql://anyone:nope@$local" -c "select 1"
   echo -n "how it is kept: ";          ask "postgresql://ann:s3%20cret%2C%3D%25@$local" -c "select rolname, left(rolpassword, 19) from pg_authid order by 1"
   echo -n "\\\\password: ";            printf "new\nnew\n" | PGPASSWORD="s3 cret,=%" setsid psql -X -At -h 127.0.0.1 -p 5599 -U ann app -c "\\password" 2>&1 | tr "\n" "~"; echo
-  echo -n "\\\\du: ";                  ask "postgresql://ann:s3%20cret%2C%3D%25@$local" -c "\\du"
+  echo -n "\\\\du: ";                  ask "postgresql://ann:new@$local" -c "\\du"
   python3 - <<P
 import psycopg
 for pw in ("s3 cret,=%", "new", "wrong"):
@@ -37,7 +37,7 @@ P
   build/marrow serve /tmp/x/app.db --listen 0.0.0.0 --port 5599 2>/tmp/x/log2 & pid=$!
   sleep 1
   out=$(hostname -i | cut -d" " -f1):5599/app
-  echo -n "from outside: ";            ask "postgresql://ann:s3%20cret%2C%3D%25@$out" -c "select current_user"
+  echo -n "from outside: ";            ask "postgresql://ann:new@$out" -c "select current_user"
   echo -n "outside, wrong: ";          ask "postgresql://ann:nope@$out" -c "select 1"
   kill -INT $pid; wait $pid
   echo -n "by the file: ";             build/marrow /tmp/x/app.db "select current_user, count(*) from pg_authid" 2>&1 | tr "\n" "~"; echo
