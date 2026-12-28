@@ -15,7 +15,7 @@ here=$(pwd -W 2>/dev/null || pwd)
 make_one() { echo "rm -rf out && mkdir -p out bin && blood build marrow_app.main --target $2 -o bin/marrow && installer/package.sh $1 bin/marrow out && rm -r out/marrow-$version-$1"; }
 
 build_linux() { DOCKER_ARGS="-v $here/out:/back" scripts/linux.sh bash -c "$(make_one linux-x86_64 x86_64-unknown-linux-musl) && cp out/* /back/"; }
-build_arm() { ARM_OUT=out scripts/arm.sh bash -c "$(make_one linux-arm64 aarch64-unknown-linux-musl)"; }
+build_arm() { MARROW_MAC_COPY=release-arm ARM_OUT=out scripts/arm.sh bash -c "$(make_one linux-arm64 aarch64-unknown-linux-musl)"; }
 build_mac() {
   MARROW_MAC_COPY=release scripts/mac.sh bash -c "$(make_one macos-arm64 macos-arm64)"
   local over=(ssh -o BatchMode=yes "${MARROW_MAC:-mac}"); [ "${OS:-}" = Windows_NT ] && over=(wsl.exe -e "${over[@]}")
