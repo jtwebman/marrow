@@ -1,6 +1,8 @@
 """Scripts for sql_diff.py whose statements change rows and have queries in them: some chosen ones, and random ones, also
 with clients that wait for each other."""
 
+import re
+
 T = "create table t (a int primary key, b int, c text, d int default 7)"
 U = "create table u (a int primary key, b int, c text)"
 ROWS = "insert into t values (1, 10, 'x'), (2, 20, 'y'), (3, null, 'z'), (4, 40, null)"
@@ -99,13 +101,24 @@ CROWDS = [
      "update t set (a, b) = (select a + 5000, max(x.b) from t x where x.a = t.b) where a % 50 = 0", "select count(*), min(a), max(a), sum(b) from t", "delete from t where b in (select b from t group by b having count(*) > 300) returning (select count(*) from t) = 2000", "delete from t where b in (select b from t group by b having count(*) > 300)", "select count(*), sum(b) from t",
      "insert into t select a, b + 1 from t on conflict (a) do update set b = excluded.b + (select min(a) from t)", "select count(*), sum(b) from t"],
 ]
-CHOSEN = UPDATES + DELETES + ENDS + OWN + COUNTED + RULES
+# WITH in front.
+WITHS = [
+    each("with q as (select max(b) m from u) update t set b = (select m from q)", "with q as (select a, b from u) update t set b = q.b from q where q.a = t.a returning *", "with q as (select a, b from u) update t set b = q.b + (select count(*) from q) from q where q.a = t.a returning *, (select max(b) from q)",
+         "with q as (select t.b) update t set b = 1", "with t as (select 5 as a) update t set b = t.a", "with t as (select 5 as a) update t set b = x.a from t x returning t.a, t.b", "with q as (select a from t) update t set a = a + 10 where a in (select a from q) returning (select count(*) from q)",
+         "with recursive q (n) as (select 1 union all select n + 1 from q where n < 3) update t set b = (select sum(n) from q) where a in (select n from q) returning a, b", "with recursive q (n) as (select 1 union all select n + 1 from q) update t set b = (select n from q limit 1)",
+         "with q as (select 1), q as (select 2) update t set b = 1", "with q as (select 1 / 0 as z) update t set b = 1", "with q as (select 1 / 0 as z) update t set b = (select z from q)", "with q as (select $$5$$) update t set b = (select * from q)", "with p as (select a from u), q as (select a + 1 as a from p) update t set (b, d) = (select max(q.a), count(*) from q, p) where a in (select a from q)",
+         "with q (x, y) as materialized (select a, b from u) update t as o set b = (with r as (select * from q where x <= o.a) select sum(r.y) + max(s.y) from r, r s) returning *", "with q as (select 1) update q set a = 1"),
+    each("with q as (select a from u) delete from t using q where q.a = t.a returning t.a, q.a", "with q as (select a from t) delete from t where a in (select a + 1 from q) or a in (select a from q x where x.a > 2) returning *, (select count(*) from q)", "with q as (select t.b) delete from t using u where u.a = t.a", "with q as (select 1) delete from t where z = 1",
+         "with q as (select a from u) delete from t where exists (select 1 from q where q.a = t.a) returning (select max(a) from q)", "with q as (select a from u) delete from t where a = q.a", "with t as (select 1 as a) delete from t returning *", "with q as (select a from u) delete from t using q x, q y where x.a = t.a and y.a = x.a + 1 returning *"),
+]
+CHOSEN = UPDATES + WITHS + DELETES + ENDS + OWN + COUNTED + RULES
 
 VALUES = ["max(b)", "min(a)", "count(*)", "sum(b)", "max(d)", "count(b)"]
 
 
-def number(r, row, depth=0):
-    """Something that's a number, mostly with a query in it. `row` is the name of the row around it, if there's one."""
+def number(r, row, depth=0, is_safe=False):
+    """Something that's a number, mostly with a query in it. `row` is the name of the row around it, if there's one. A safe
+    one gives a row at most: which of several conditions is asked first is open, so there no query may fail."""
     k = r.random()
     table = r.choice("tu")
     if k < 0.25:
@@ -116,12 +129,12 @@ def number(r, row, depth=0):
         return "(select x.%s from %s x where x.a = %s)" % (r.choice("ab"), table, r.choice([row + ".a", row + ".b", str(r.randint(1, 8))]) if row else r.randint(1, 8))
     if k < 0.62:
         return "(select x.b from %s x where %s order by x.a limit 1)" % (table, about(r, "x", row))
-    if k < 0.66:
+    if k < 0.66 and not is_safe:
         return "(select x.b from %s x where %s)" % (table, about(r, "x", row))
     if k < 0.72:
         return "(with w as (select * from %s) select max(w.a) + count(*) from w, w v where w.a = v.b)" % table
     if k < 0.76 and depth < 2:
-        return "(select max(x.b) + %s from %s x)" % (number(r, None, depth + 1), table)
+        return "(select max(x.b) + %s from %s x)" % (number(r, None, depth + 1, is_safe), table)
     if k < 0.9 and row:
         return "%s.%s + %d" % (row, r.choice("aab"), r.randint(0, 3))
     return str(r.randint(0, 30))
@@ -140,7 +153,7 @@ def condition(r, row):
     if k < 0.45:
         return "%sexists (select 1 from %s x where %s)" % (r.choice(["", "", "not "]), table, about(r, "x", row))
     if k < 0.65:
-        return "%s.%s %s %s" % (row, r.choice("ab"), r.choice(["=", "<", ">=", "<>"]), number(r, row))
+        return "%s.%s %s %s" % (row, r.choice("ab"), r.choice(["=", "<", ">=", "<>"]), number(r, row, is_safe=True))
     if k < 0.75:
         return "(%s or %s)" % (condition(r, row), condition(r, row))
     return "%s.a %s %d" % (row, r.choice(["=", "=", "<", ">"]), r.randint(1, 8))
@@ -172,6 +185,16 @@ def sets(r, row):
 
 
 def statement(r):
+    """Mostly one of `plain`, and sometimes a WITH in front that takes the place of `u`."""
+    out = plain(r)
+    if not re.match("update|delete from t", out) or r.random() < 0.7:
+        return out
+    rows = r.choice(["select * from u", "select a, b, c from t", "select a + 1 as a, b, c from u where b is not null", "select * from u where a in (select b / 10 from t)", "select x.a, y.b, x.c from u x join t y on x.a = y.a"])
+    out = re.sub(r"\b(from|using) u\b", r"\1 w1 as u" if r.random() < 0.5 else r"\1 w2 as u", out).replace("as u x", "x").replace("as u o", "o")
+    return "with w1 as %s(%s), w2 as (%s) %s" % (r.choice(["", "materialized ", "not materialized "]), rows, r.choice([rows, "select * from w1 where a < 4", "select x.* from w1 x, w1 y where x.a = y.a"]), out)
+
+
+def plain(r):
     k = r.random()
     row = r.choice(["t", "t", "o"])
     name = "t" if row == "t" else "t as o"

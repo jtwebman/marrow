@@ -901,6 +901,10 @@ def keeps_its_snapshot(script, who=None):
     return bool(begun) and "repeatable read" in begun[-1]
 
 
+def changed_rows(answer):
+    return int(re.search(r"^ok\t(?:UPDATE|DELETE) (\d+)", answer).group(1))
+
+
 def for_those_who_waited(a, b, before, script):
     """Why what others are told differs, now that they needn't wait any longer."""
     waiting, reasons = who_waits(before, script), set()
@@ -911,6 +915,8 @@ def for_those_who_waited(a, b, before, script):
             continue
         if goes_by_order(statement, x, y):
             reasons.add("goes by the order of rows")
+        elif re.match("update|delete", statement) and re.search(r"\b(in|any|exists) \(select", statement) and x.startswith("ok") and y.startswith("ok") and changed_rows(x) < changed_rows(y):
+            reasons.add("a row that changed meanwhile is looked for among all rows of a query")
         elif " on conflict" in statement and x.startswith("err\t23505") and y == "waits":
             reasons.add("after a wait, the keys that ON CONFLICT is about are asked for first")
         elif " do update " in script and keeps_its_snapshot(script, who) and x.startswith("ok") and y.startswith("err\t40001"):
