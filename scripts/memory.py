@@ -30,7 +30,7 @@ def text(r, depth):
 def ask(c, r):
     """One thing that may take much, and how it's named in the counts."""
     x, size = text(r, r.randrange(4)), r.choice([1000, 100_000, MB, 10 * MB, 40 * MB])
-    pick = r.randrange(20)
+    pick = r.randrange(22)
     if pick == 0: return "300 columns", lambda: c.execute(f"select {many(chr(39) * 2 + '::char(10485760)', 300)}").fetchall()
     if pick == 1:
         n = r.choice([2, 10, 100, 300])
@@ -51,6 +51,8 @@ def ask(c, r):
     if pick == 16: return "an array of nulls", lambda: c.execute(f"select array_length(array_fill(a, array[{size}]), 1) from t where a < 9").fetchall()
     if pick == 17: return "text taken apart", lambda: c.execute(f"select array_length(string_to_array({x}, null), 1), array_to_string(string_to_array({x}, ','), c) from t where a < 5").fetchall()
     if pick == 18: return "an array read from text", lambda: c.execute("select array_length(%s::int8[], 1)", ("{" + "1," * (size // 2) + "1}",)).fetchall()
+    if pick == 19: return "long numbers", lambda: c.execute(f"select array_fill('1e131000'::numeric, array[{size // 100}]) from t where a < 3").fetchall()
+    if pick == 20: return "bytes", lambda: c.execute(f"select convert_to({x}, 'utf8'), encode(convert_to({x}, 'utf8'), 'escape') from t where a < 5").fetchall()
     if pick == 14: return "clear", lambda: c.execute("delete from kept")
     return "an update", lambda: c.execute(f"update t set c = left({x}, 20000) where a = {r.randrange(400)}" if r.randrange(2) else f"update kept set c = {x.replace('b >', 'a >')}")
 
