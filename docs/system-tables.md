@@ -5,7 +5,7 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 ## What's there
 
 - About the database's own objects: `pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_sequence`, `pg_enum`, `pg_depend`, `pg_namespace`, `pg_database`, `pg_authid` and `pg_collation`.
-- The same in every database: `pg_proc`, `pg_am`, `pg_opclass` and others. They only list what Marrow has. `pg_type` has the enums too, and the array of each.
+- The same in every database: `pg_proc`, `pg_am`, `pg_opclass` and others. They only list what Marrow has. `pg_type` has the enums and domains too, and the array of each.
 - Always empty, because Marrow has no such things yet: `pg_trigger`, `pg_policy`, `pg_inherits` and others.
 - Not yet: views on them such as `pg_tables` and `pg_roles`, and `information_schema`. They get `0A000`.
 
