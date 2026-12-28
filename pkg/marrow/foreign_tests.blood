@@ -3,8 +3,19 @@ namespace marrow
 
 const FAMILY: str = "create table homes (id int primary key, code int unique, pad text); create table people (id int primary key, home int references homes on delete cascade on update cascade, code int references homes (code) on delete set null on update cascade, boss int references people on delete set null); create table pets (id int primary key, home int references homes, owner int references people on delete cascade on update cascade); create index on people (home); create index on pets (owner)"
 
+/// The same with checks that can wait for the end of the transaction, or do so by themselves.
+const LATE_FAMILY: str = "create table homes (id int primary key, code int unique, pad text); create table people (id int primary key, home int references homes on update cascade deferrable initially deferred, code int references homes (code) on delete set null on update cascade deferrable, boss int references people deferrable initially deferred); create table pets (id int primary key, home int references homes deferrable, owner int references people on delete cascade deferrable initially deferred); create index on people (home); create index on pets (owner)"
+
+fn family_of(seed: u64) -> str { if seed % 2 == 0 { FAMILY } else { LATE_FAMILY } }
+
 /// Counts the rows that refer to one that isn't there. It's one statement, so it sees one moment.
 const ORPHANS: str = "select (select count(*) from people x left join homes h on h.id = x.home where x.home is not null and h.id is null) + (select count(*) from people x left join homes h on h.code = x.code where x.code is not null and h.id is null) + (select count(*) from people x left join people b on b.id = x.boss where x.boss is not null and b.id is null) + (select count(*) from pets x left join homes h on h.id = x.home where x.home is not null and h.id is null) + (select count(*) from pets x left join people b on b.id = x.owner where x.owner is not null and b.id is null)"
+
+/// What a transaction may say about checks that can wait.
+fn set_when(mut r: std.rand.Rng) -> str {
+    let which = ["all", "people_home_fkey", "people_code_fkey, pets_home_fkey", "pets_owner_fkey"][r.below(4)]
+    "set constraints $which ${if r.below(3) == 0 { "immediate" } else { "deferred" }}"
+}
 
 /// Changes a row or a few, any of which others may need.
 fn stir(mut r: std.rand.Rng) -> str {
@@ -23,8 +34,10 @@ fn stir(mut r: std.rand.Rng) -> str {
     }
 }
 
+fn is_usual(code: str) -> bool { code == "23505" || code == "23503" || code == "40001" || code == "40P01" || code == "55P03" }
+
 /// How many statements worked, or what went wrong.
-fn crowd_on(db: Db, seed: u64) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+fn crowd_on(db: Db, seed: u64, is_late: bool) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
     let r = std.rand.seeded(std.hash.mix64(seed))
     let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
     defer c.close()
@@ -34,20 +47,20 @@ fn crowd_on(db: Db, seed: u64) -> Result<u64, str> needs { std.sys.Fs, std.sys.C
         if is_block && (try c.run(if r.below(2) == 0 { "begin" } else { "begin isolation level repeatable read" })).is_err() { return .Err("no block") }
         let steps = if is_block { 1 + r.below(4) } else { 1 }
         for _ in 0..steps {
-            let line = if r.below(8) == 0 { ORPHANS } else { stir(mut r) }
+            // While checks wait, a transaction can see its own orphans.
+            let line = if !is_block && r.below(8) == 0 { ORPHANS } else if is_block && is_late && r.below(5) == 0 { set_when(mut r) } else { stir(mut r) }
             match try c.query(line, []) {
                 .Ok(rows) => {
                     good += 1
                     if line == ORPHANS && number(rows, 0, 0) != 0 { return .Err("${number(rows, 0, 0)} orphans") }
                 }
                 .Err(e) => {
-                    let codes: Vec<str> = ["23505", "23503", "40001", "40P01", "55P03"]
-                    if !codes.contains(e.code) { return .Err("$line: ${e.code} ${e.message}") }
+                    if !is_usual(e.code) { return .Err("$line: ${e.code} ${e.message}") }
                     break
                 }
             }
         }
-        if is_block && (try c.run(if r.below(5) == 0 { "rollback" } else { "commit" })).is_err() { return .Err("no end") }
+        if is_block && (try c.run(if r.below(5) == 0 { "rollback" } else { "commit" })) is .Err(e) && !is_usual(e.code) { return .Err("no end: ${e.code} ${e.message}") }
     }
     .Ok(good)
 }
@@ -58,11 +71,11 @@ test "whatever threads do to them at once, no row ever refers to one that isn't 
         defer db.close()
         let c = db.connect()?
         defer c.close()
-        let _ = c.run(FAMILY)?
+        let _ = c.run(family_of(seed))?
         let all = crew.Crew.new(THREADS)
         let went = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
             all.gather()
-            crowd_on(db, seed * 100 + who)
+            crowd_on(db, seed * 100 + who, seed % 2 == 1)
         })
         let good: u64 = 0
         for x in went {
@@ -90,20 +103,24 @@ const SHOWS_ALL: str = "select 1, id, code, 0, 0 from homes union all select 2, 
 /// A step fails by itself in the same way each time, or for a reason that ends the script.
 fn relate_step(mut c: Connection, script: u64, step: u64) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
     if step == 0 {
-        let _ = c.run("$FAMILY; create table steps (n int); insert into steps values (0); insert into homes select x, x, '' from (values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11)) v (x); insert into people select id, id / 2, id / 3, id / 2 from homes; insert into pets select id, id / 2 + 6, id from homes")?
+        let _ = c.run("${family_of(script)}; create table steps (n int); insert into steps values (0); insert into homes select x, x, '' from (values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11)) v (x); insert into people select id, id / 2, id / 3, id / 2 from homes; insert into pets select id, id / 2 + 6, id from homes")?
         return
     }
     let r = std.rand.seeded(std.hash.mix64(script ^ step << 40))
     let _ = c.run("begin")?
     for i in 0u64..4 {
         let _ = c.run("savepoint s")?
-        let line = stir(mut r)
+        let line = if script % 2 == 1 && r.below(5) == 0 { set_when(mut r) } else { stir(mut r) }
         if (try c.run(line)) is .Err(e) {
             if !e.code.starts_with("23") { fail e.clone() }
             let _ = c.run("rollback to s")?
         }
     }
-    let _ = c.run("update steps set n = $step; commit")?
+    let _ = c.run("update steps set n = $step")?
+    if (try c.run("commit")) is .Err(e) {
+        if e.code != "23503" { fail e.clone() }
+        let _ = c.run("update steps set n = $step")?
+    }
 }
 
 fn relate(script: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } fails { expr.Error } {
@@ -151,4 +168,66 @@ fn check_related(script: u64) -> faultdisk.Found needs { std.sys.Fs, std.sys.Clo
 
 test "a crash or disk fault leaves nothing half cascaded" (seed: u64) {
     provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live, Related } { faultdisk.random(seed, 1, 12).expect_passed() }
+}
+
+// ---- checks that wait ----
+
+const WAITING: str = "create table p (a int primary key); create table k (i int primary key, a int references p deferrable initially deferred)"
+
+const MANY: u64 = 60_000
+
+/// Rows `from` to `from + count - 1`, each with its own number as `a`, or as its key only.
+fn numbers(table: str, from: u64, count: u64) -> str { "insert into $table select ${if table == "k" { "n, n" } else { "n" }} from generate_series($from, ${from + count - 1}) g (n)" }
+
+test "very many checks can wait with little memory, and going back to a savepoint takes its own along" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run(WAITING)?
+        for is_whole in [true, false] {
+            let _ = c.run("begin")?
+            let _ = c.run(numbers("k", 1, MANY))?
+            let (blocks, _) = db.house.store.temp_used()
+            std.test.assert_eq("blocks in the file: $blocks", blocks > 0, true)
+            let _ = c.run("savepoint x")?
+            let _ = c.run(numbers("k", MANY + 1, 1000))?
+            let _ = c.run("rollback to x")?
+            let _ = c.run(numbers("p", 1, if is_whole { MANY } else { MANY - 1 }))?
+            let said = if (try c.run("commit")) is .Err(e) { "${e.code} ${e.message}" } else { "" }
+            std.test.assert_eq("whole: $is_whole: $said", said.starts_with("23503") != is_whole && said.is_empty() == is_whole, true)
+            std.test.assert_eq("rows of p", asked(mut c, "select count(*) from p"), if is_whole { "$MANY" } else { "0" })
+            std.test.assert_eq("rows of k", asked(mut c, "select count(*) from k"), if is_whole { "$MANY" } else { "0" })
+            std.test.assert_eq("blocks and calls", db.house.store.temp_used(), (0u64, 0u64))
+            let _ = c.run("truncate p, k")?
+        }
+    }
+}
+
+test "if there's no place left for checks that wait, the transaction can't commit" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 13, temp_mb: 1 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run(WAITING)?
+        let _ = c.run("begin; savepoint x")?
+        let at: u64 = 1
+        let code: str = ""
+        while code == "" && at < 1_000_000 {
+            let _ = c.run("savepoint y")?
+            code = code_of(try c.run(numbers("k", at, 10_000)))
+            at += 10_000
+        }
+        std.test.assert_eq("it stopped at $at with $code", code, "53400")
+        // Those from before are lost too, so nothing but the end of the transaction helps.
+        let _ = c.run("rollback to y")?
+        let _ = c.run(numbers("p", 1, at))?
+        std.test.assert_eq("the end", code_of(try c.run("commit")), "53400")
+        std.test.assert_eq("rows", asked(mut c, "select (select count(*) from p) + (select count(*) from k)"), "0")
+        std.test.assert_eq("blocks and calls", db.house.store.temp_used(), (0u64, 0u64))
+        let _ = c.run("begin; insert into k values (1, 1); insert into p values (1); commit")?
+        std.test.assert_eq("after that", asked(mut c, "select count(*) from k"), "1")
+    }
 }

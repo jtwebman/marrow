@@ -870,6 +870,8 @@ def allowed(statement, a, b, before, script):
         return "what's generated from a null that can't be"
     if statement.startswith("with ") and all(x.startswith("err\t42703\t") for x in (a, b)) and a.split("\t")[5] != b.split("\t")[5] and a.split("\t")[2] != b.split("\t")[2]:
         return "the first of two mistakes"
+    if a.startswith("err\t55006\tcannot TRUNCATE") and b.startswith("err\t0A000\tcannot truncate a table referenced"):
+        return "the first of two mistakes"
     if a.startswith("err\t42P09\ttable reference") and b.startswith("err\t42712"):
         return "the first of two mistakes"
     if b.startswith("err\t54000\tindex row size"):
@@ -895,6 +897,8 @@ def allowed(statement, a, b, before, script):
         # Stock takes a second kind of lock on the table, behind others who queue for it.
         if a.startswith("err\t40P01") and b.startswith(("ok", "err\t23505")):
             return "whoever holds a table needs nothing more"
+        if b.startswith("err\t40P01") and "\t@" in a:
+            return "stock lets others go first who wait for a table"
         if a.startswith("err\t40P01") and b == "waits":
             return "a deadlock that shows once others are gone"
         if "pg_class_relname_nsp_index" in a and "err\t42P07" in b:
