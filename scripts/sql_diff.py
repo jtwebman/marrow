@@ -847,9 +847,9 @@ def allowed(statement, a, b, before, script):
         return "stock looks before it waits for a DROP"
     if a == "waits" and statement.startswith("select"):
         return "queries don't wait for TRUNCATE"
-    if a == "waits" and statement.startswith("drop"):
-        return "a DROP doesn't wait for those who only read"
-    if b.startswith("err\t428C9") and a.startswith("err\t42P01"):
+    if a == "waits" and statement.startswith(("drop", "truncate")):
+        return "a DROP or TRUNCATE doesn't wait for those who only read"
+    if b.startswith("err\t428C9") and a.startswith("err\t42P01") or b.startswith("err\t42712") and a.startswith("err\t42P09"):
         return "the first of two mistakes"
     if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
         return "what's generated from a null that can't be"
