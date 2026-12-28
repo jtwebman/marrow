@@ -16,6 +16,13 @@ from types_diff import esc, read, unesc, write
 WIDE = {"ch": "char(4)", "vc": "varchar(20)", "qc": '"char"', "num": "numeric(30,9)", "iv": "interval", "ts": "timestamp(3)"}
 COLUMNS = ", ".join("%s %s" % (n, WIDE.get(n, of)) for n, of in T) + ", ai int[], at text[], av varchar(5)[], js json, jb jsonb, \"select\" int, \"Odd \"\"one\" text, vn varchar"
 
+
+
+def columns(x):
+    """Those that an expression uses."""
+    return ", ".join(c for c in COLUMNS.split(", ") if re.search(r"(?<!\w)%s(?!\w)" % re.escape(re.match(r'"(?:[^"]|"")*"|\w+', c)[0].strip('"')), x)) or "id int"
+
+
 # Defaults, each with its column's type.
 DEFAULTS = [
     ("text", ["'x'", "'it''s'", "'a\\b'", "'x'::varchar", "'x'::varchar(5)", "'x' || 'y'", "5", "''", "current_user", "session_user", "current_role", "user", "current_catalog", "current_schema", "current_user::text", "current_database()", "current_setting('x.y', true)", "version()", "null::text", "upper('x')", "now()", "now()::text", "current_date",
@@ -515,6 +522,8 @@ bp::char(4) = 'x'
 (1.5::numeric(5,2))::numeric(5,3) = num
 """.strip("\n").split("\n")
 
+LATER = ["random()", "current_role", "current_user", "user", "session_user", "current_catalog", "current_schema", "current_timestamp", "current_timestamp(3)", "localtimestamp", "localtimestamp(0)", "localtime", "localtime(2)", "current_date", "current_user::text || 'a'", "substring(txt similar 'a' escape '#')", "substring(vc from vn)", "txt is not nfkd normalized", "vc is normalized", "normalize(vc, nfd)", "uuidv7()",
+         "current_setting('a', true)", "clock_timestamp() - now()", "to_char(tz, 'YYYY')", "pg_typeof(vc)", "current_database()", "case when current_user = 'x' then random() end", "coalesce(current_user, 'x')", "gen_random_uuid()::text", "regexp_replace(vc, 'a', 'b')", "split_part(vc, 'a', 1)", "extract(day from current_date)", "greatest(current_date, now())"]
 INDEXES = ["i4", "i4 + 1", "lower(txt)", "lower(vc)", "coalesce(i4, 1)", "nullif(i4, 1)", "greatest(i4, 1)", "case when b then 1 end", "i4::text", "txt::varchar(5)", "text(i4)", "txt collate \"C\"", "lower(txt) collate \"C\"", "ai[1]", "array[i4]", "jb ->> 'a'", "(jb ->> 'a')::int", "jb['a']", "i4 is null", "i4 > 0", "i4 in (1, 2)", "ts at time zone 'UTC'", "extract(year from ts)", "date_trunc('day', ts)", "substring(txt from 1)",
            "position('a' in txt)", "trim(txt)", "(ts, ts) overlaps (ts, ts)", "txt is normalized", "normalize(txt)", "not b", "b and b", "- i4", "txt || 'a'", "txt like 'a'", "md5(txt)", "txt like 'a' escape 'b'", "int4(i8)", "abs(i4)", "overlay(txt placing 'a' from 1)", "'a'", "1", "array_append(ai, 1)", "make_interval(days => i4)", "num_nulls(i4, i8)", "jsonb_extract_path(jb, 'a')", "ai[1:2]", "\"select\"", "i4 between 1 and 2", "vc::text", "\"Odd \"\"one\"", "least(i4, 1)", "left(txt, 1)"]
 
@@ -532,10 +541,10 @@ def chosen():
     for of, values in DEFAULTS:
         out.append(["create table d%d (a %s default %s)" % (i, of, v) for i, v in enumerate(values)] + ["\\s"])
     for i in range(0, len(CHECKS), 20):
-        out.append(["create table c%d (%s, check (%s))" % (j, COLUMNS, c) for j, c in enumerate(CHECKS[i:i + 20])] + ["\\s"])
-        # A cast that nobody wrote shows up in some places only.
-        out.append(["create table n%d (%s, check ((%s) is not null))" % (j, COLUMNS, c) for j, c in enumerate(CHECKS[i:i + 20])] + ["\\s"])
+        out.append(["create table c%d (%s, check (%s))" % (j, columns(c), c) for j, c in enumerate(CHECKS[i:i + 20])] + ["\\s"])
     out.append(["create table t (%s)" % COLUMNS] + ["\\i " + x for x in INDEXES])
+    # A cast that nobody wrote shows up in some places only. What isn't supported in a table yet has its text already.
+    out.append(["create table t (%s)" % COLUMNS] + ["\\c " + x for x in CHECKS + LATER])
     return out
 
 
@@ -552,22 +561,28 @@ def other_makers(r, seed, count):
     return out
 
 
-def one(r, name, others):
+def one(r, name):
     k, depth = r.random(), r.choice([1, 1, 2, 2, 3, 4])
     maker = Maker(r, T)
     maker.wrong = 0
     of = r.choice(TYPES)
-    if k < 0.35 and others:
-        return "create table %s (%s, check ((%s) is not null))" % (name, COLUMNS, others.pop())
-    if k < 0.6:
-        return "create table %s (%s, check (%s))" % (name, COLUMNS, maker.make("bool", depth))
-    if k < 0.75:
-        return "create table %s (%s, check ((%s) is null))" % (name, COLUMNS, maker.make(of, depth))
+    if k < 0.4:
+        x = maker.make("bool", depth)
+        return "create table %s (%s, check (%s))" % (name, columns(x), x)
     to = r.choice(NAMES[of])
-    if k < 0.9:
+    if k < 0.75:
         maker.columns = []
         return "create table %s (%s %s default (%s))" % (name, "x", to, maker.make(of, depth) if r.random() < 0.9 else written(r, maker))
-    return "create table %s (%s, x %s generated always as (%s) stored)" % (name, COLUMNS, to, maker.make(of, depth))
+    x = maker.make(of, depth)
+    return "create table %s (%s, x %s generated always as (%s) stored)" % (name, columns(x), to, x)
+
+
+def bare(r, others):
+    if r.random() < 0.6 and others:
+        return "\\c " + others.pop()
+    maker = Maker(r, T)
+    maker.wrong = 0
+    return r.choice(["\\i ", "\\c ", "\\c "]) + maker.make(r.choice(TYPES), r.choice([1, 2, 2, 3, 4]))
 
 
 def make(seed, count):
@@ -576,12 +591,9 @@ def make(seed, count):
     others = other_makers(r, seed, count // 2)
     scripts = chosen()
     for i in range(0, count, 20):
-        if r.random() < 0.15:
-            maker = Maker(r, T)
-            maker.wrong = 0
-            scripts.append(["create table t (%s)" % COLUMNS] + ["\\i " + maker.make(r.choice(TYPES), r.choice([1, 2, 3])).replace("\n", " ") for _ in range(20)])
-        else:
-            scripts.append([one(r, "t%d" % j, others) for j in range(20)] + ["\\s"])
+        scripts.append(["create table t (%s)" % COLUMNS] + [bare(r, others) for _ in range(20)] if r.random() < 0.6 else [one(r, "t%d" % j) for j in range(20)] + ["\\s"])
+    # A sequence's name means something only in a statement that looks it up first.
+    scripts = [[s for s in script if not re.match(r"\\\\[ic].*(nextval|currval|setval)", s, re.S)] for script in scripts]
     # A comment would swallow what stands behind it, and today is another day for each of the two.
     return [[s for s in script if "--" not in s and "\0" not in s and not re.search(r"'(now|today|tomorrow|yesterday)", s)] for script in scripts]
 
@@ -595,6 +607,11 @@ def shown(cur, statement):
     if statement == "\\s":
         rows = cur.execute(SHOW).fetchall()
         return "\t".join(["spelled"] + sorted(esc("%s %s" % (r[0], r[3])) for r in rows))
+    if statement.startswith("\\c "):
+        cur.execute("alter table t add constraint c check ((%s) is not null)" % statement[3:], prepare=False)
+        text = cur.execute("select pg_get_constraintdef(oid) from pg_constraint where conname = 'c'").fetchone()[0]
+        cur.execute("alter table t drop constraint c")
+        return "check\t" + esc(text[len("CHECK (("):-len(" IS NOT NULL))")])
     cur.execute("create index i on t ((%s))" % statement[3:], prepare=False)
     text = cur.execute("select pg_get_indexdef('i'::regclass)").fetchone()[0]
     cur.execute("drop index i")
@@ -667,8 +684,8 @@ def main():
                         if wrong <= 80:
                             pairs = [(x, y) for x, y in zip(left.get(name) or [None], right.get(name) or [None]) if x != y]
                             print("%s\n  stock: %s\n  ours:  %s\n" % (asked[name], *(pairs or [(left.get(name), right.get(name))])[0]))
-                kept.append((s, "\t".join(["spelled"] + [esc(x) for n in left for x in left[n] if n in asked])))
-            elif s.startswith("\\i"):
+                kept.append((s, "\t".join(["spelled"] + sorted(esc(x) for n in left for x in left[n] if n in asked))))
+            elif s.startswith("\\"):
                 if a.startswith("err") or b.startswith("err"):
                     refused[b[:9] if not a.startswith("err") else "both"] = refused.get(b[:9] if not a.startswith("err") else "both", 0) + 1
                     continue
@@ -694,8 +711,7 @@ def main():
             print("---")
             for s, a in kept:
                 print(esc(s))
-                if s.startswith("\\"):
-                    print(a)
+                print(a)
         return
     print("%d compared, %d differ; only stock takes %d: %s" % (compared, wrong, not_yet, refused))
     sys.exit(1 if wrong else 0)

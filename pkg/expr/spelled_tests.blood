@@ -1,0 +1,122 @@
+/// Small checks that don't need stock's answers. `apps/ddl_diff/spelled.txt` has those.
+namespace expr
+
+fn names_of(scope: Scope) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in scope.tables[0].columns { out.push(c.name.clone()) }
+    out
+}
+
+fn spelled_with(text: str, how: Spelling, sequences: Vec<(str, u32)>, part: Part = .Check) -> str fails { Error } {
+    let ast = parsed(text)?
+    let scope = test_scope()
+    let b = Binder.new(ast, scope, Params.none(), types.Env { sequences: sequences.clone(), ..test_env() })
+    b.keep_spelling()
+    let x = b.settle(b.value(first_target(ast), part)?)?
+    let t = b.finish()?
+    t.spelled(x, names_of(scope), how)?
+}
+
+fn spelled(text: str) -> str { spelled_with(text, Spelling { env: test_env() }, []) catch { Error { code, message, .. } => "$code $message" } }
+
+test "names have their schema only where they need it" {
+    let some: Vec<(str, u32)> = [("s", 7), ("t", 8)]
+    let how = Spelling { env: test_env(), sequences: [(7, "s"), (8, "other.\"My t\"")] }
+    assert spelled_with("nextval('s') + nextval('t'::regclass)", how, some.clone(), .Default)? == "(nextval('s'::regclass) + nextval('other.\"My t\"'::regclass))"
+    let gone = Spelling { env: test_env() }
+    assert spelled_with("nextval('s')", gone, some, .Default)? == "nextval('7'::regclass)"
+}
+
+test "constants are written with the reader's settings" {
+    let how = Spelling { env: types.Env { zone: types.Zone.parse("<+02>-2") ?? types.Zone.utc(), ..test_env() } }
+    std.test.assert_eq("zone", spelled_with("timestamptz '2020-01-31 00:00+00'", how, [])?, "'2020-01-31 02:00:00+02'::timestamp with time zone")
+}
+
+test "the text has a budget" {
+    let long = std.text.repeat("x", 100_000)
+    let many = "coalesce(${std.text.repeat("1 + 1, ", 20_000)}1)"
+    // Its value is there twice for each level.
+    let doubled: str = "a"
+    for _ in 0..40 { doubled = "case when ($doubled) between symmetric 1 and 2 then 1 end" }
+    let numbers = "array[${std.text.repeat("-1.5, ", 20_000)}1]"
+    let documents = "'[${std.text.repeat("1,", 50_000)}1]'::json"
+    for x in ["'$long'", many.clone(), numbers, documents, "s = '$long'", doubled] {
+        let before = std.perf.heap_bytes()
+        std.test.assert_eq(x[..20], spelled_within(x, 300_000), "53200 out of memory")
+        // Most of it is the parser's and the binder's, which count for themselves.
+        std.test.assert_eq("${x[..20]} made ${std.perf.heap_bytes() - before}", std.perf.heap_bytes() - before < 60_000_000, true)
+    }
+    assert spelled_within("'$long'", 2_000_000).len() == 100_008
+    assert spelled_within(many, 40_000_000).len() == 180_011
+}
+
+fn spelled_within(text: str, most: u64) -> str { spelled_with(text, Spelling { env: test_env(), most }, []) catch { Error { code, message, .. } => "$code $message" } }
+
+test "twice as long takes twice the work" {
+    let item: [(str, str, str)] = [
+        ("coalesce(", "a + 1, ", "1)"), ("", "ok and ", "ok"), ("", "(a in (1, b)) or ", "ok"), ("a in (", "b, ", "1)"), ("a in (", "2, ", "1)"), ("case a ", "when 1 then 2 ", "end")
+        ("array[", "a, ", "b]"), ("array[", "case when ok then 1 end, ", "b]")
+    ]
+    for (before, middle, after) in item {
+        let took: Vec<u64> = []
+        for n in [2000u64, 4000] {
+            let r = ready_to_spell("$before${std.text.repeat(middle, n)}$after")?
+            let start = std.perf.heap_bytes()
+            let _ = r.tree.spelled(r.bound, names_of(test_scope()), Spelling { env: test_env() })?
+            took.push(std.perf.heap_bytes() - start)
+        }
+        std.test.assert_eq("$middle ${took[0]} ${took[1]}", took[1] < took[0] * 5 / 2, true)
+    }
+}
+
+fn ready_to_spell(text: str) -> Ready fails { Error } {
+    let ast = parsed(text)?
+    let b = Binder.new(ast, test_scope(), Params.none(), test_env())
+    b.keep_spelling()
+    let bound = b.settle(b.value(first_target(ast), .Check)?)?
+    Ready { bound, tree: b.finish()? }
+}
+
+/// The deepest nesting that the parser takes needs no more stack than binding it does, and its text means the same.
+fn spell_everything() {
+    let shorter = 0u64
+    for n in nestings() {
+        for depth in [495u64, 330, 247, 165, 120, 60] {
+            let query = nested(n, depth)
+            if (try { sql.parse("select $query")? }).is_err() { continue }
+            let first = spelled_within(query, 4_000_000)
+            // Aggregates and queries can't be in a table's definition, and what's there twice for each level gets too long.
+            if !first.starts_with("0A000 ") && !first.starts_with("42803 ") && !first.starts_with("53200 ") { shorter += 1 }
+            break
+        }
+    }
+    assert shorter > 25
+}
+
+test "deep expressions are spelled in three quarters of a worker's stack" {
+    provide { std.sys.Threads.Live } {
+        let options = std.sys.Thread.Options { stack_bytes: .Some(6 * 1024 * 1024) }
+        match std.sys.Thread.spawn(0u64, options, { move n =>
+            spell_everything()
+            n + 1
+        }) {
+            .Ok(t) => assert t.join() == 1
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "the text means the same" {
+    let done = 0u64
+    for n in nestings() {
+        let query = nested(n, 3)
+        let first = spelled(query)
+        if first.starts_with("0A000 ") || first.starts_with("42803 ") { continue }
+        std.test.assert_eq(first, answer(first), answer(query))
+        // `(a OR b) OR c` is one list when it's read, so IN can change once.
+        let second = spelled(first)
+        std.test.assert_eq(second, spelled(second), second)
+        done += 1
+    }
+    assert done > 25
+}
