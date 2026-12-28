@@ -2,12 +2,12 @@
 namespace catalog
 
 /// Whose session it is.
-pub struct Who { pub user: str = "", pub database: str = "" }
+pub struct Who { pub user: str = "", pub database: str = "", pub usual: types.Collation = types.default_collation("") }
 
 /// What gives rows.
 priv enum Thing {
-    /// A row that every database has.
-    Fixed { line: str }
+    /// A row that every database has, by where it starts and ends in the table's text.
+    Fixed { from: u64, to: u64 }
     /// One of Postgres's own tables.
     Stock { place: u64 }
     Schema { id: u32, name: str }
@@ -19,7 +19,8 @@ priv enum Thing {
 }
 
 priv enum Stage {
-    Fixed { next: u64 }
+    /// Where the next line starts.
+    Fixed { from: u64 }
     Stock { next: u64 }
     Schemas { next: u64 }
     Tables { after: u32 }
@@ -31,13 +32,18 @@ priv enum Stage {
     Over
 }
 
+/// Where the search for the next object is, after a stop.
+priv struct Seeking { kind: u8, after: u32, range: store.Range, rows: store.Rows }
+
 pub struct SystemScan {
     priv table: str
     priv who: Who
     priv stages: Vec<Stage>
     priv reader: Reader
-    priv lines: Vec<str>
-    priv facts: Facts
+    /// The table's place in `STOCK_TABLES`.
+    priv place: u64
+    priv facts: SystemFacts
+    priv seeking: Option<Seeking>
     /// What gives rows now, and how many it gave.
     priv thing: Option<Thing>
     priv count: u64
@@ -46,31 +52,30 @@ pub struct SystemScan {
 
 /// `only` is the number of the one object that rows are wanted of.
 pub fn SystemScan.new(id: u32, who: Who, only: Option<u32>) -> SystemScan {
-    let table: str = if stock_table(id) is .Some(x) { x.name.clone() } else { "" }
+    let all: [StockTable] = STOCK_TABLES
+    let place: u64 = 0
+    while place + 1 < all.len() && all[place].id != id { place += 1 }
+    let table: str = all[place].name.clone()
     let stages: Vec<Stage> = if only is .Some(one) { [.One { id: one }] } else {
         match table {
-            "pg_class" | "pg_attribute" => [.Stock { next: 0 }, .Tables { after: 0 }, .Sequences { after: 0 }]
+            "pg_class" | "pg_attribute" => [.Sequences { after: 0 }, .Tables { after: 0 }, .Stock { next: 0 }]
             "pg_index" | "pg_constraint" | "pg_attrdef" => [.Tables { after: 0 }]
-            "pg_depend" => [.Tables { after: 0 }, .Sequences { after: 0 }]
+            "pg_depend" => [.Sequences { after: 0 }, .Tables { after: 0 }]
             "pg_sequence" => [.Sequences { after: 0 }]
             "pg_namespace" => [.Schemas { next: 0 }]
             "pg_collation" => [.Collations { next: 0 }]
             "pg_database" | "pg_authid" => [.Itself]
-            _ => [.Fixed { next: 0 }]
+            _ => [.Fixed { from: 0 }]
         }
     }
-    let lines: Vec<str> = []
-    if stages[0] is .Fixed { .. } && stock_table(id) is .Some(x) { for line in x.rows.lines() { if !line.trim().is_empty() { lines.push(line.trim().to_owned()) } } }
-    stages.reverse()
-    SystemScan { facts: Facts.of(table), table, who: who.clone(), stages, reader: Reader.new(), lines, thing: .None, count: 0, given: 0 }
+    SystemScan { facts: SystemFacts.of(table), table, who: who.clone(), stages, reader: Reader.new(), place, seeking: .None, thing: .None, count: 0, given: 0 }
 }
 
+/// What a new one takes at most.
+pub const SCAN_ROOM: u64 = 64 << 10
+
 /// About how many bytes it takes beside the row.
-pub fn SystemScan.weight(x: SystemScan) -> u64 {
-    let sum = x.reader.weight() + x.facts.weight()
-    for line in x.lines { sum += 24 + line.len() }
-    sum + match x.thing { .Some(.Table { table }) => table.weight(), _ => 0 }
-}
+pub fn SystemScan.weight(x: SystemScan) -> u64 { SCAN_ROOM + x.reader.weight() + match x.thing { .Some(.Table { table }) => table.weight(), _ => 0 } }
 
 /// The next row, or nothing after the last one. If it stops, call it again: it goes on from there.
 pub fn SystemScan.next(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View) -> Option<Vec<types.Value>> fails { store.Stop, expr.Error } {
@@ -78,7 +83,7 @@ pub fn SystemScan.next(mut x: SystemScan, s: store.Store, mut w: store.Worker, v
         if x.thing is .Some(thing) {
             if x.given < x.count {
                 x.given += 1
-                return .Some(x.facts.row(x.table, thing, x.given - 1, x.who)?)
+                return .Some(x.facts.row(x.place, thing, x.given - 1, x.who)?)
             }
             x.thing = .None
         }
@@ -95,7 +100,15 @@ pub fn SystemScan.next(mut x: SystemScan, s: store.Store, mut w: store.Worker, v
 priv fn SystemScan.turn(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View) fails { store.Stop, expr.Error } {
     let last = x.stages.len() - 1
     let (thing, stage): (Option<Thing>, Stage) = match x.stages[last] {
-        .Fixed { next } => if next < x.lines.len() { (.Some(.Fixed { line: x.lines[next].clone() }), .Fixed { next: next + 1 }) } else { (.None, .Over) }
+        .Fixed { from } => {
+            let all: [StockTable] = STOCK_TABLES
+            let text: [u8] = all[x.place].rows
+            let at = from
+            while at < text.len() && text[at] <= ' ' { at += 1 }
+            let to = at
+            while to < text.len() && text[to] != '\n' { to += 1 }
+            if at < to { (.Some(.Fixed { from: at, to }), .Fixed { from: to }) } else { (.None, .Over) }
+        }
         .Stock { next } => if next < STOCK_TABLES.len() { (.Some(.Stock { place: next }), .Stock { next: next + 1 }) } else { (.None, .Over) }
         .Schemas { next } => {
             let all = x.reader.schemas(s, mut w, v)?
@@ -105,8 +118,8 @@ priv fn SystemScan.turn(mut x: SystemScan, s: store.Store, mut w: store.Worker, 
             else if next - 2 < all.len() { (.Some(.Schema { id: all[next - 2].0, name: all[next - 2].1.clone() }), .Schemas { next: next + 1 }) }
             else { (.None, .Over) }
         }
-        .Tables { after } => if x.reader.next_object(s, mut w, v, 3, after)? is .Some(id) { (x.table_thing(s, mut w, v, id)?, .Tables { after: id }) } else { (.None, .Over) }
-        .Sequences { after } => if x.reader.next_object(s, mut w, v, 5, after)? is .Some(id) { (x.sequence_thing(s, mut w, v, id)?, .Sequences { after: id }) } else { (.None, .Over) }
+        .Tables { after } => if x.next_object(s, mut w, v, 3, after)? is .Some(id) { (x.table_thing(s, mut w, v, id)?, .Tables { after: id }) } else { (.None, .Over) }
+        .Sequences { after } => if x.next_object(s, mut w, v, 5, after)? is .Some(id) { (x.sequence_thing(s, mut w, v, id)?, .Sequences { after: id }) } else { (.None, .Over) }
         .Collations { next } => if collation_at(next) is .Some((id, collation)) { (.Some(.Collation { id, collation }), .Collations { next: next + 1 }) } else { (.None, .Over) }
         .Itself => (.Some(.Itself), .Over)
         .One { id } => (x.find(s, mut w, v, id)?, .Over)
@@ -122,8 +135,9 @@ priv fn SystemScan.table_thing(mut x: SystemScan, s: store.Store, mut w: store.W
 }
 
 priv fn SystemScan.sequence_thing(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Thing> fails { store.Stop, expr.Error } {
-    x.reader.found.clear()
-    if x.reader.sequence(s, mut w, v, id)? is .Some(sequence) { .Some(.Sequence { sequence }) } else { .None }
+    let found = x.reader.sequence(s, mut w, v, id)?
+    x.reader.view = .None
+    if found is .Some(sequence) { .Some(.Sequence { sequence }) } else { .None }
 }
 
 /// The object that has the rows about this number: for an index or a constraint, its table.
@@ -136,10 +150,9 @@ priv fn SystemScan.find(mut x: SystemScan, s: store.Store, mut w: store.Worker, 
 }
 
 /// The number of the next table or sequence after this one, by the first byte of their keys.
-priv fn Reader.next_object(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, kind: u8, after: u32) -> Option<u32> fails { store.Stop, expr.Error } {
-    r.look_through(v)
-    let same = r.seeking is .Some(old) && old.kind == kind && old.after == after
-    let taken = std.mem.take(mut r.seeking)
+priv fn SystemScan.next_object(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, kind: u8, after: u32) -> Option<u32> fails { store.Stop, expr.Error } {
+    let same = x.seeking is .Some(old) && old.kind == kind && old.after == after
+    let taken = std.mem.take(mut x.seeking)
     let g = if same && taken is .Some(old) { old } else {
         Seeking { kind, after, range: store.Range.new(end_of(numbered(kind, after)), .Some([kind + 1]), .Up), rows: store.Rows.new() }
     }
@@ -152,7 +165,7 @@ priv fn Reader.next_object(mut r: Reader, s: store.Store, mut w: store.Worker, v
             .Some(std.bytes.load_u32_be(key, 1))
         }
         .Err(stop) => {
-            r.seeking = .Some(g)
+            x.seeking = .Some(g)
             fail stop
         }
     }

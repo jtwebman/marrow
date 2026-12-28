@@ -17,7 +17,13 @@ enum DerivedFrom {
     /// step of every plan would be as big.
     Query { at: u32, query: Box<Query> }
     Shelf { number: u32 }
+    System { of: Box<SystemSource> }
 }
+
+/// A system table. `object` gives the number of the one object that rows are wanted of.
+struct SystemSource { table: u32, who: catalog.Who, object: Option<expr.Program> }
+
+fn SystemSource.weight(x: SystemSource) -> u64 { std.mem.size_of<SystemSource>() + x.who.user.len() + x.who.database.len() + if x.object is .Some(p) { p.weight() } else { 0 } }
 
 fn Derived.new(move from: DerivedFrom, columns: Vec<u32>, given: Handed) -> Derived { Derived { from: move from, columns: columns.clone(), filter: .None, out: .None, given: given.clone() } }
 
@@ -80,13 +86,16 @@ fn compile_inner(mut t: expr.Tree, at: u32, columns: [u32], set: Setting) -> Que
     q
 }
 
-/// Gets the rows of a query or shelf.
+/// Gets the rows of a query, a shelf or a system table.
 struct Fetcher {
     reader: Reader
     /// The query's parameters, if they aren't those of the query around it.
     x: Option<With>
     /// Its place on the shelf, and a row from there.
     place: Place
+    /// The scan of a system table, once it began, and what of the purse is for that.
+    scan: Vec<catalog.SystemScan>
+    paid: u64
     whole: Vec<types.Value>
     row: Vec<types.Value>
     purse: Purse
@@ -99,6 +108,7 @@ priv fn Fetcher.step(mut f: Fetcher, s: store.Store, mut w: store.Worker, v: Loo
             if f.x is .Some(own) { f.reader.step(s, mut w, v, mut h, q[0], own, mut f.purse, mut out)? } else { f.reader.step(s, mut w, v, mut h, q[0], x, mut f.purse, mut out)? }
         }
         .Shelf { number } => f.take(s, mut w, v, mut h, number, p.columns, mut out)?
+        .System { of } => f.scan_system(s, mut w, v.at, of.view_of()[0], p.columns, x, mut out)?
     }
 }
 
@@ -123,10 +133,46 @@ priv fn Fetcher.take(mut f: Fetcher, s: store.Store, mut w: store.Worker, v: Loo
     }
 }
 
+/// Pays for what a scan takes now.
+priv fn Fetcher.pay_scan(mut f: Fetcher, s: store.Store, now: u64) fails { expr.Error } {
+    if now > f.paid { f.purse.stretch(s, now - f.paid)? } else { f.purse.give(f.paid - now) }
+    f.paid = now
+}
+
+priv fn Fetcher.end_scan(mut f: Fetcher) {
+    f.scan.clear()
+    f.purse.give(f.paid)
+    f.paid = 0
+}
+
+priv fn Fetcher.scan_system(mut f: Fetcher, s: store.Store, mut w: store.Worker, v: store.View, t: SystemSource, columns: [u32], x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if f.scan.is_empty() {
+        let only: Option<u32> = .None
+        if t.object is .Some(p) {
+            // Null, or what no object can have, is nobody's number.
+            only = f.purse.again(s, p, x)?.object_number()
+            f.purse.forget()
+        }
+        f.pay_scan(s, catalog.SCAN_ROOM)?
+        f.scan.push(catalog.SystemScan.new(t.table, t.who, only))
+    }
+    while !out.is_full() {
+        if f.purse.is_tired() { fail .Again }
+        let got = f.scan[0].next(s, mut w, v)?
+        f.pay_scan(s, f.scan[0].weight())?
+        let .Some(row) = got else { return false }
+        for i in columns { f.purse.push(s, mut f.row, row[i])? }
+        f.purse.hand_over(mut out, mut f.row)
+        if f.purse.is_loaded() { f.purse.end_row() }
+    }
+    true
+}
+
 priv fn Fetcher.close(mut f: Fetcher, s: store.Store) {
     f.reader.close(s, mut f.purse)
     f.reader = Reader.new()
     f.place.close(s, mut f.purse)
+    f.end_scan()
     f.whole.clear()
     f.purse.close(s)
 }
@@ -146,7 +192,7 @@ struct Deriver {
 fn Deriver.new(p: Derived, x: With, share: u64, at_once: u64) -> Deriver {
     let bytes = batch_size(share)
     let most = share.saturating_sub(bytes)
-    let fetcher = Fetcher { reader: Reader { most: .Some(most), ..Reader.new() }, x: if p.given.more.is_empty() { .None } else { .Some(p.given.with(x)) }, place: Place.new(), whole: [], row: [], purse: Purse.new(most) }
+    let fetcher = Fetcher { reader: Reader { most: .Some(most), ..Reader.new() }, x: if p.given.more.is_empty() { .None } else { .Some(p.given.with(x)) }, place: Place.new(), scan: [], paid: 0, whole: [], row: [], purse: Purse.new(most) }
     Deriver { fetcher, purse: Purse.new(share), filter: machine_of(p.filter, x), batch: Batch.of(at_once, bytes), next: 0, ended: false, row: [] }
 }
 
@@ -154,6 +200,7 @@ fn Deriver.new(p: Derived, x: With, share: u64, at_once: u64) -> Deriver {
 fn Deriver.again(mut d: Deriver, s: store.Store) {
     d.fetcher.reader.close(s, mut d.fetcher.purse)
     d.fetcher.reader = Reader { most: d.fetcher.reader.most, ..Reader.new() }
+    d.fetcher.end_scan()
     d.fetcher.purse.rest(s)
     d.batch.clear(s)
     d.next = 0
