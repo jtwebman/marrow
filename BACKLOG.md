@@ -571,7 +571,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: walking such a graph with 64 MB gives what a walk in a program does, and random ones give the same as stock.
 
 ### S6-3d Queries in statements that change rows
-- status: todo
+- status: doing
+- landed 2026-12-28, part 1: queries anywhere in `UPDATE`, `DELETE`, `ON CONFLICT DO UPDATE` and `RETURNING`, and `SET (a, b) = (SELECT ..)`. Such a statement has a step of its own, and its queries hide what it did in it (`Sight.before`). `scripts/change_scripts.py` makes the random ones. Left: `WITH` in front of `UPDATE` and `DELETE`, then statements that change rows inside `WITH`.
 - deps: S6-3c
 - do: Subqueries in `UPDATE`, `DELETE` and `RETURNING`, `WITH` in front of `UPDATE` and `DELETE`, and `WITH x AS (DELETE .. RETURNING ..)`. All parts of a statement see the rows as they were before it, so the storage must tell a statement's own changes apart.
 - done when: random ones give the same rows as stock, with several clients at once and after a conflict too.
