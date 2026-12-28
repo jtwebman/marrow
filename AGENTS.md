@@ -81,6 +81,7 @@ Pinned to **0.0.25**. It's pre-alpha and changes almost daily, so your memory of
 - `blood test --seeds START:COUNT` runs only seeded tests and skips the others. With it, the time limit must name the test: `--timeout "store.the test's name=300"`; a bare number is refused, so read the output, not just the exit code of a pipe.
 - A second `blood test` in the same checkout cancels the first (`superseded`), and the first can still exit 0. Run long ones in a clone of their own.
 - A `Waker` mustn't be used while holding a lock. Take a `share()` of it inside, and wake outside.
+- `scripts/check.sh` runs the tests as a release is built (`blood test --release`), which takes minutes, and then those that need the interpreter. On Linux it also runs the unoptimised build.
 - Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
 - `blood test` remembers what passed. `BLOOD_NO_VERDICT_CACHE=1` runs it again anyway.
 - `s.clear()` on a `str` makes every `std.Tape` test that reaches it `refused` ("host effects require native execution"), so it tests nothing (Blood issue 9142). Write `s = ""`. `refused` is never fine: read that count too.
