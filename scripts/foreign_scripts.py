@@ -67,6 +67,9 @@ CHOSEN = [
     kid("") + ["begin", "delete from p where a = 3", "@2 insert into k values (5, 3)", "rollback"] + SEE,
     kid("") + ["begin", "update p set c = 'other' where a = 3", "@2 insert into k values (5, 3)", "commit"] + SEE,
     kid("") + ["begin", "insert into p values (8)", "@2 insert into k values (5, 8)", "commit", "@2 insert into k values (5, 8)"] + SEE,
+    kid("") + ["begin", "insert into p values (8)", "delete from p where a = 8", "@2 insert into k values (5, 8)", "commit"] + SEE,
+    kid("") + ["begin", "delete from p where a = 3", "insert into p values (3)", "delete from p where a = 3", "@2 insert into k values (5, 3)", "rollback"] + SEE,
+    kid("") + ["begin", "insert into p values (8)", "savepoint x", "delete from p where a = 8", "rollback to x", "@2 insert into k values (5, 8)", "commit"] + SEE,
     kid("") + ["begin", "update p set a = 8 where a = 3", "@2 insert into k values (5, 3)", "@3 insert into k values (6, 8)", "commit"] + SEE,
     # children that are about to go, or to refer to something else
     kid("") + ["begin", "delete from k where a = 2", "@2 delete from p where a = 2", "commit"] + SEE,

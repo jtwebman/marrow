@@ -903,6 +903,11 @@ def allowed(statement, a, b, before, script):
         return "stock looks before it waits for a DROP"
     if a.startswith("err\t0A000\tcould not implement GROUP BY") and b.startswith("ok"):
         return "groups of a type without an order"
+    if b == "waits" and "ok\tSAVEPOINT" in before and re.search(r"(?m)^(@\d )?truncate ", script) and re.search(r"(?m)^(@\d )?rollback to ", script):
+        return "a table is held for longer"
+    # Two that change many rows of a table meet in the order in which each goes through them.
+    if b.startswith("err\t40P01") and a.startswith("ok") and re.match(r"update|delete", statement) and " = " not in statement.partition(" where ")[2] and re.search(r"(?m)^@\d (update|delete)[^\n]*(<|>|[a-z] *$)", script):
+        return "rows are taken in another order"
     if a == "waits" and statement.startswith("select"):
         return "queries don't wait for TRUNCATE"
     if a == "waits" and statement.startswith(("drop", "truncate")):
