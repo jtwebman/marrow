@@ -186,6 +186,7 @@ A query on one table goes straight from the table to its answer. Everything else
 - **Give the referring columns an index** if rows of the other table are ever deleted or get another key. As in Postgres nobody makes one for you, and without it each such key reads the whole table.
 - **The queue** holds one record for each such row and key. What doesn't fit in the statement's memory goes to the temporary file.
 - **Both tables are held** as long as the transaction changes rows that matter to the constraint, so neither can be dropped, emptied or altered meanwhile. `CREATE TABLE .. REFERENCES` waits for those who change the other table.
+- **One that isn't valid** (`NOT VALID`) holds for every row that's added, and for those whose referring columns or key change. `docs/altering.md` tells how `VALIDATE CONSTRAINT` goes through the rest.
 - **Repeatable read:** a row can only refer to one that the transaction's snapshot shows (`23503`), and one that was deleted since is `40001`. `CASCADE` and the others look for rows with a new snapshot, and stop with `40001` if one of them was added or changed since the transaction's own.
 
 ## Rows that must be held
@@ -306,8 +307,8 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 
 These get `0A000`:
 - `FOR KEY SHARE`, `FOR UPDATE` on system tables, and `FOR UPDATE` that reaches into a query in `FROM` that reads tables: put it in that query, or name the other tables with `OF`.
-- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`, and a dump of a database that has foreign keys.
-- In `ALTER TABLE`: adding a foreign key or a primary key, dropping a primary key, `ADD COLUMN` with a default, `serial`, identity or `GENERATED`, `ALTER COLUMN .. TYPE`, `SET EXPRESSION`, and `ADD CONSTRAINT .. USING INDEX`. `docs/altering.md` tells how the rest works.
+- `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`.
+- In `ALTER TABLE`: adding or dropping a primary key, `ADD COLUMN` with a default, `serial`, identity or `GENERATED`, `ALTER COLUMN .. TYPE`, and `SET EXPRESSION`. `docs/altering.md` tells how the rest works.
 - Aggregates and `GROUPING` that belong to the query around the one they're in, `WITH` with a statement in it that changes rows, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, comparing rows (`(a, b) IN ..`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`), column definitions (`FROM f() AS x (a int)`) and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
