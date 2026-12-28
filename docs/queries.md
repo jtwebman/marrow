@@ -17,7 +17,7 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 - **A table is a tree under its primary key.** Without one, rows get a hidden number that only goes up, and come out in the order they went in.
 - **A unique constraint is a tree of its own.** Its key is the columns, and its body is the row's key. If a column is null and nulls may repeat, the row's key is added, so the entries can't clash.
 - **Long values** go into pages of their own before the row is written. `UPDATE` takes hold of the row first, so nobody else can change it while they're stored.
-- **Limit:** a key can take about an eighth of a page, or 1,014 bytes with the usual 8 KB pages. Longer ones get `54000`. Postgres allows about 2,700 bytes.
+- **Limit:** a key can take about an eighth of a page, or 1,014 bytes with the usual 8 KB pages. Longer ones get `54000`. Postgres allows about 2,700 bytes. Text in the order of a language takes more of that (`docs/collations.md`).
 - **`fillfactor` is taken and does nothing.** It's a hint about free space for new versions of a row, and rows here change in place. It's kept with the table, for tools that ask.
 
 ## Changing rows
