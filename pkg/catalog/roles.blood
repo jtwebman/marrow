@@ -20,6 +20,15 @@ pub struct Role {
     pub secret: Option<str> = .None
     /// As a timestamptz, when the password is no longer good.
     pub until: Option<i64> = .None
+    /// Only the owner's: what every login goes by.
+    pub gate: Gate = Gate {}
+}
+
+pub struct Gate {
+    /// Somebody has a password, so nobody gets in without one.
+    pub is_shut: bool = false
+    /// Random, and secret: how names that aren't there pretend to have a password.
+    pub mask: str = ""
 }
 
 priv fn owner(name: str) -> Role { Role { id: OWNER, name: name.clone(), is_super: true, makes_roles: true, makes_databases: true, may_log_in: true, replicates: true, sees_all_rows: true } }
@@ -31,6 +40,7 @@ priv fn role_from(x: Item, id: u32) -> Role fails { expr.Error } {
     Role {
         id, name: x.text(0), is_super: x.flag(1), inherits: x.flag(2), makes_roles: x.flag(3), makes_databases: x.flag(4), may_log_in: x.flag(5), replicates: x.flag(6), sees_all_rows: x.flag(7)
         connections: x.small(8).to_i32(), secret: if x.values[9] is .Text(t) { .Some(t.clone()) } else { .None }, until: if x.values[10] is .Timestamptz(at) { .Some(at) } else { .None }
+        gate: Gate { is_shut: x.flag(11), mask: x.text(12) }
     }
 }
 
@@ -39,7 +49,7 @@ priv fn Role.row(r: Role, is_new: bool) -> Put {
         key: role_key(r.id), part: .Role, is_new
         values: [
             text(r.name), .Bool(r.is_super), .Bool(r.inherits), .Bool(r.makes_roles), .Bool(r.makes_databases), .Bool(r.may_log_in), .Bool(r.replicates), .Bool(r.sees_all_rows), .Int4(r.connections)
-            if r.secret is .Some(t) { .Text(t.clone()) } else { .Null }, if r.until is .Some(at) { .Timestamptz(at) } else { .Null }
+            if r.secret is .Some(t) { .Text(t.clone()) } else { .Null }, if r.until is .Some(at) { .Timestamptz(at) } else { .Null }, .Bool(r.gate.is_shut), text(r.gate.mask)
         ]
     }
 }
@@ -74,24 +84,46 @@ priv fn check_role_name(name: str) fails { expr.Error } {
 /// The name that a role is given in a statement.
 priv fn name_of_role(ast: sql.Ast, r: sql.Role, x: Session) -> str { match r { .Named(t) => ast.text(t).to_owned(), .Public => "public", _ => x.user.clone() } }
 
-/// Writes down the owner if nobody did yet.
-priv fn Change.keep_owner(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session) fails { store.Stop, expr.Error } {
-    if c.reader.has_roles(s, mut w, v)? { return }
-    let me = owner(x.user)
-    c.tasks.push(.Put(me.name_row()))
-    c.tasks.push(.Put(me.row(true)))
+/// Whoever changes roles waits for others who do, so the owner's row is right about all of them.
+priv fn Change.hold_roles(mut c: Change, s: store.Store, mut t: store.Txn) -> bool fails { store.Stop } {
+    c.lock(s, mut t, OWNER, .Alone)?
+    !c.stale
 }
 
-fn Change.plan_create_role(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, word: sql.RoleWord, name: str, options: sql.List<sql.RoleOption>, x: Session) fails { store.Stop, expr.Error } {
+/// Writes a role, or leaves some out, and with that who the owner is and whether logins need a password.
+priv fn Change.put_roles(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, changed: Option<Role>, is_new: bool, gone: [u32]) fails { store.Stop, expr.Error } {
+    let is_kept = c.reader.has_roles(s, mut w, v)?
+    let me = c.reader.role_at(s, mut w, v, x, OWNER)? ?? fail damaged("there's no owner")
+    let was = me.gate.clone()
+    let is_mine = changed is .Some(r) && r.id == OWNER
+    if is_mine && changed is .Some(r) { me = Role { gate: was.clone(), ..r.clone() } }
+    let is_shut = me.secret is .Some(_) || changed is .Some(r) && r.secret is .Some(_)
+    for item in c.reader.kept_items(s, mut w, v, [12])? {
+        let id = std.bytes.load_u32_be(item.key, 1)
+        let counts = id != OWNER && !gone.contains(id) && !(changed is .Some(r) && r.id == id)
+        if counts && item.values[9] is .Text(_) { is_shut = true }
+    }
+    if !is_kept {
+        me.gate.mask = std.enc.hex_str(c.random[16..])
+        c.tasks.push(.Put(me.name_row()))
+    }
+    me.gate.is_shut = is_shut
+    if !is_kept || is_mine || is_shut != was.is_shut { c.tasks.push(.Put(me.row(!is_kept))) }
+    if !is_mine && changed is .Some(r) { c.tasks.push(.Put(r.row(is_new))) }
+    if is_shut && !was.is_shut { c.note("00000", "from now on, whoever connects to this database's server needs a password", "") }
+    if was.is_shut && !is_shut { c.note("00000", "no role has a password any more, so nobody who connects from this computer needs one", "") }
+}
+
+fn Change.plan_create_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, word: sql.RoleWord, name: str, options: sql.List<sql.RoleOption>, x: Session) fails { store.Stop, expr.Error } {
+    if !c.hold_roles(s, mut t)? { return }
     let new = Role { id: 0, name: name.clone(), may_log_in: word is .User }
-    c.set_options(ast, mut new, options, x)?
     check_role_name(name)?
     if c.reader.role_named(s, mut w, v, x, name)?.is_some() { fail role_exists(name) }
+    c.set_options(ast, mut new, options, x)?
     refuse_ordinary(new)?
     new.id = c.id(s, 0)?
-    c.keep_owner(s, mut w, v, x)?
     c.tasks.push(.Put(new.name_row()))
-    c.tasks.push(.Put(new.row(true)))
+    c.put_roles(s, mut w, v, x, .Some(new), true, [])?
 }
 
 /// Whoever may not do everything has to wait until there are rights to give.
@@ -100,38 +132,30 @@ priv fn refuse_ordinary(r: Role) fails { expr.Error } {
 }
 
 fn Change.plan_alter_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, who: sql.Role, options: sql.List<sql.RoleOption>, x: Session) fails { store.Stop, expr.Error } {
+    if !c.hold_roles(s, mut t)? { return }
     let name = name_of_role(ast, who, x)
     let role = c.reader.role_named(s, mut w, v, x, name)? ?? fail no_role(name)
     c.set_options(ast, mut role, options, x)?
     if role.id == OWNER && !role.is_super { fail detailed(refused("0A000", "permission denied to alter role"), "The bootstrap superuser must have the SUPERUSER attribute.") }
     refuse_ordinary(role)?
-    c.lock(s, mut t, role.id, .Alone)?
-    if c.stale { return }
-    c.put_role(s, mut w, v, role, x)?
-}
-
-/// Puts a role that's there in the place of what's kept of it.
-priv fn Change.put_role(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, role: Role, x: Session) fails { store.Stop, expr.Error } {
-    let is_kept = c.reader.has_roles(s, mut w, v)?
-    if !is_kept { c.tasks.push(.Put(owner(x.user).name_row())) }
-    c.tasks.push(.Put(role.row(!is_kept)))
+    c.put_roles(s, mut w, v, x, .Some(role), false, [])?
 }
 
 fn Change.plan_rename_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, name: str, to: str, x: Session) fails { store.Stop, expr.Error } {
+    if !c.hold_roles(s, mut t)? { return }
     let role = c.reader.role_named(s, mut w, v, x, name)? ?? fail no_role(name)
     if name == x.user { fail refused("0A000", "session user cannot be renamed") }
     check_role_name(to)?
     if c.reader.role_named(s, mut w, v, x, to)?.is_some() { fail role_exists(to) }
-    c.lock(s, mut t, role.id, .Alone)?
-    if c.stale { return }
     c.tasks.push(.Cut { key: role_name_key(name) })
     role.name = to.clone()
     c.tasks.push(.Put(role.name_row()))
-    c.tasks.push(.Put(role.row(false)))
+    c.put_roles(s, mut w, v, x, .Some(role), false, [])?
 }
 
 fn Change.plan_drop_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, roles: sql.List<sql.Role>, if_exists: bool, x: Session) fails { store.Stop, expr.Error } {
-    let gone: Vec<(u32, str)> = []
+    if !c.hold_roles(s, mut t)? { return }
+    let gone: Vec<u32> = []
     for i in 0..roles.len {
         let .Named(given) = ast.role(ast.item(roles, i)) else { fail refused("22023", "cannot use special role specifier in DROP ROLE") }
         let name = ast.text(given).to_owned()
@@ -142,17 +166,12 @@ fn Change.plan_drop_role(mut c: Change, s: store.Store, mut w: store.Worker, mut
         }
         if name == x.user { fail refused("55006", "current user cannot be dropped") }
         if role.id == OWNER { fail refused("2BP01", "cannot drop role $name because it is required by the database system") }
-        let is_known = false
-        for g in gone { is_known = is_known || g.0 == role.id }
-        if is_known { continue }
-        c.lock(s, mut t, role.id, .Alone)?
-        gone.push((role.id, name))
-    }
-    if c.stale { return }
-    for (id, name) in gone {
+        if gone.contains(role.id) { continue }
+        gone.push(role.id)
         c.tasks.push(.Cut { key: role_name_key(name) })
-        c.tasks.push(.Cut { key: role_key(id) })
+        c.tasks.push(.Cut { key: role_key(role.id) })
     }
+    if !gone.is_empty() { c.put_roles(s, mut w, v, x, .None, false, gone)? }
 }
 
 // ---- options ----
@@ -192,18 +211,46 @@ priv fn Change.set_options(mut c: Change, ast: sql.Ast, mut role: Role, options:
 
 /// What's kept of a password. One that's a secret already, as `\password` in psql sends it, is kept as it is.
 priv fn Change.secret_of(mut c: Change, password: str) -> Option<str> fails { expr.Error } {
-    if password.is_empty() {
+    let given = scram.Secret.read(password)
+    if given is .Some(x) && x.rounds > scram.MOST_ROUNDS { fail refused("22023", "a password's secret can't take more than ${scram.MOST_ROUNDS} iterations") }
+    if password.is_empty() || given is .Some(x) && x.is_empty() {
         c.note("00000", "empty string is not a valid password, clearing password", "")
         return .None
     }
-    if scram.Secret.read(password) is .Some(kept) { return .Some(kept.text()) }
+    if given is .Some(x) { return .Some(x.text()) }
     if is_md5(password) { fail hinted(unsupported("MD5 passwords", 0), "Give the password itself, or a SCRAM-SHA-256 secret.") }
     for b in std.bytes.of_str(password) { if b >= 128 { fail unsupported("passwords with letters beyond ASCII", 0) } }
-    .Some(scram.Secret.of(password, c.salt, scram.ROUNDS).text())
+    .Some(scram.Secret.of(password, c.random[..scram.SALT], scram.ROUNDS).text())
 }
 
 priv fn is_md5(password: str) -> bool {
     if password.len() != 35 || !password.starts_with("md5") { return false }
     for b in std.bytes.of_str(password[3..]) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
     true
+}
+
+priv fn Reader.look_for_owner(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View) -> Result<Option<Role>, expr.Error> fails { store.Stop } {
+    let nobody = Session.new("", "", types.Env.new(0, types.Zone.utc()))
+    try { .Ok(if r.has_roles(s, mut w, v)? { r.role_at(s, mut w, v, nobody, OWNER)? } else { .None }) } catch {
+        e: expr.Error => .Err(e)
+        _ => ?
+    }
+}
+
+/// Reads who the owner is, when nobody else uses the database yet.
+pub fn owner_now(s: store.Store, mut pw: store.PageWriter) -> Option<Role> needs { std.sys.Fs } fails { Unready } {
+    let w = store.Worker.new(s.page_size(), 4)
+    let r = Reader.new()
+    let v = store.View { at: s.snapshot(std.u64.MAX), txn: store.Txn.new().id }
+    let found = loop {
+        match try r.look_for_owner(s, mut w, v) {
+            .Ok(x) => break x
+            .Err(stop) => clear(s, mut w, mut pw, stop)?
+        }
+    }
+    s.retire(mut w)
+    match found {
+        .Ok(role) => role
+        .Err(e) => fail .Damaged { why: e.message.clone() }
+    }
 }
