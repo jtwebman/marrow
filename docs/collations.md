@@ -14,7 +14,8 @@ computer. A database made before this keeps sorting by bytes, and so does one th
 - **A place in a query:** `ORDER BY name COLLATE "C"`.
 - **The names are Postgres's:** `C`, `POSIX`, `ucs_basic`, `pg_c_utf8`, `unicode`, `default`, and one like `de-AT-x-icu` for each place that CLDR
   has. `pg_unicode_fast` is `0A000`.
-- **`name` columns** sort by bytes, as in Postgres. COLLATE makes a name text first.
+- **The type `name`** always sorts by bytes, as `name` columns do in Postgres. COLLATE makes a name text first. (Text that's cast to `name`
+  keeps its collation in Postgres.)
 - `CREATE COLLATION` isn't there yet.
 
 ## From the catalog to a comparison
