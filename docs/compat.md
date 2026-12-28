@@ -62,7 +62,7 @@ The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest
 - **7** S6-7 foreign keys that are added by `ALTER TABLE`
 - **10c** S6-10c enums
 - **S** S4-3c and S6-14 system tables, which say what tables there are
-- **L** `LOCK TABLE`. `FOR UPDATE` and advisory locks work since
+- **L** S2-10d `LOCK TABLE`. `FOR UPDATE` and advisory locks work since
 - **F** functions that do something while a query runs. `set_config`, `pg_sleep`, advisory locks, UUIDs, `random()` and `clock_timestamp()` work since
 - **`DO`** a block of PL/pgSQL, with which EF Core makes its own table on every run. That isn't planned.
 
