@@ -969,7 +969,7 @@ def allowed(statement, a, b, before, script):
         return "a mistake that stock doesn't say the place of"
     if a == "waits" and statement.startswith(("drop", "truncate", "alter")):
         return "a DROP, TRUNCATE or ALTER doesn't wait for those who only read"
-    if b.startswith("err\t428C9") and a.startswith("err\t42P01") or b.startswith("err\t42712") and a.startswith("err\t42P09"):
+    if b.startswith("err\t428C9") and a.startswith("err\t42P01") or b.startswith("err\t42712") and a.startswith("err\t42P09") or b.startswith(("err\t42702", "err\t42703")) and a.startswith("err\t42P19"):
         return "the first of two mistakes"
     if a.startswith("err\t23502") and a.split("\t")[:3] == b.split("\t")[:3] and "\tFailing row contains" in a:
         return "what's generated from a null that can't be"
