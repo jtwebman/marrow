@@ -12,6 +12,7 @@ priv const PG_CONSTRAINT: u32 = 2606
 priv const PG_ATTRDEF: u32 = 2604
 priv const PG_NAMESPACE: u32 = 2615
 priv const PG_TYPE: u32 = 1247
+priv const PG_REWRITE: u32 = 2618
 /// The one database.
 pub const DATABASE: u32 = 5
 priv const DEFAULT_COLLATION: u32 = 100
@@ -79,6 +80,7 @@ fn SystemFacts.count(f: SystemFacts, place: u64, x: Thing) -> u64 {
                 sum
             }
             "pg_depend" => t.needs().len()
+            "pg_rewrite" => if t.query.is_some() { 1 } else { 0 }
             _ => 0
         }
         .Sequence { sequence } => match table {
@@ -189,7 +191,7 @@ priv struct Relation {
 
 priv fn Relation.row(r: Relation) -> Vec<types.Value> {
     [
-        .Oid(r.id), .Name(r.name.clone()), .Oid(r.schema), .Oid(0), .Oid(0), .Oid(OWNER), .Oid(match r.kind { 'r' => HEAP, 'i' => BTREE, _ => 0 }), .Oid(r.id), .Oid(0)
+        .Oid(r.id), .Name(r.name.clone()), .Oid(r.schema), .Oid(0), .Oid(0), .Oid(OWNER), .Oid(match r.kind { 'r' => HEAP, 'i' => BTREE, _ => 0 }), .Oid(if r.kind == VIEW_KIND { 0 } else { r.id }), .Oid(0)
         .Int4(0), .Float4(r.estimate), .Int4(0), .Int4(0), .Oid(0), .Bool(r.has_index), .Bool(false), .Char('p'), .Char(r.kind), .Int2(r.columns.to_i16()), .Int2(r.checks.to_i16())
         .Bool(r.kind == VIEW_KIND), .Bool(r.has_triggers), .Bool(false), .Bool(false), .Bool(false), .Bool(true), .Char(r.identity), .Bool(false), .Oid(0), .Xid(0), .Xid(0), .Null, option_list(r.options), .Null
     ]
@@ -268,6 +270,7 @@ priv fn SystemFacts.table_row(f: SystemFacts, table: str, t: Table, i: u64, how:
     match table {
         "pg_class" => {
             if i == 0 {
+                if t.query.is_some() { return Relation { id: t.id, name: t.name.clone(), schema: t.schema_id, kind: VIEW_KIND, columns: t.columns.len(), estimate: -1.0, identity: 'n', options: t.options.clone() }.row() }
                 let checks: u64 = 0
                 let has_triggers = !t.referrers.is_empty()
                 for r in t.rules { if r.kind is .Check { checks += 1 } else if r.kind is .ForeignKey { has_triggers = true } }
@@ -305,10 +308,15 @@ priv fn SystemFacts.table_row(f: SystemFacts, table: str, t: Table, i: u64, how:
                     k -= 1
                     continue
                 }
-let w = t.default_text(at, how)? ?? ""
+                let w = t.default_text(at, how)? ?? ""
                 return [.Oid(c.default_id), .Oid(t.id), .Int2((at + 1).to_i16()), .Text(w)]
             }
             fail damaged("a table with too few defaults")
+        }
+        "pg_rewrite" => {
+            let .Some(body) = t.query else { fail damaged("a rule of a table") }
+            // Stock has its query as a tree in both texts. "<>" is one of nothing.
+            [.Oid(body.view().rule), .Name("_RETURN"), .Oid(t.id), .Char('1'), .Char('O'), .Bool(true), .Text("<>"), .Text(body.view().query.text.clone())]
         }
         _ => t.needs()[i].row()
     }
@@ -445,6 +453,20 @@ priv struct Dependence { class: u32, id: u32, part: u32 = 0, on_class: u32, on: 
 
 priv fn Dependence.row(d: Dependence) -> Vec<types.Value> { [.Oid(d.class), .Oid(d.id), .Int4(d.part.to_i32()), .Oid(d.on_class), .Oid(d.on), .Int4(d.column.to_i32()), .Char(d.how)] }
 
+/// What a view needs is said of its rule.
+priv fn ViewBody.needs(x: ViewBody, view: u32, mut out: Vec<Dependence>) {
+    out.push(Dependence { class: PG_REWRITE, id: x.rule, on_class: PG_CLASS, on: view, how: 'i' })
+    let seen = std.BTreeSet.new<(u32, u32)>()
+    for u in x.uses {
+        if u.read.is_empty() && seen.insert((u.table, 0)) { out.push(Dependence { class: PG_REWRITE, id: x.rule, on_class: PG_CLASS, on: u.table, how: 'n' }) }
+        for p in u.read { if seen.insert((u.table, p + 1)) { out.push(Dependence { class: PG_REWRITE, id: x.rule, on_class: PG_CLASS, on: u.table, column: p + 1, how: 'n' }) } }
+    }
+    for q in x.query.sequences { out.push(Dependence { class: PG_REWRITE, id: x.rule, on_class: PG_CLASS, on: q, how: 'n' }) }
+    let kinds = std.BTreeSet.new<u32>()
+    for of in x.query.types { if of != 0 && kinds.insert(of) { out.push(Dependence { class: PG_REWRITE, id: x.rule, on_class: PG_TYPE, on: of, how: 'n' }) } }
+    for k in x.keys { out.push(Dependence { class: PG_REWRITE, id: x.rule, on_class: PG_CONSTRAINT, on: k, how: 'n' }) }
+}
+
 priv fn Table.needs(t: Table) -> Vec<Dependence> {
     let out: Vec<Dependence> = [Dependence { class: PG_CLASS, id: t.id, on_class: PG_NAMESPACE, on: t.schema_id, how: 'n' }]
     for i in 0..t.columns.len() {
@@ -454,6 +476,7 @@ priv fn Table.needs(t: Table) -> Vec<Dependence> {
         out.push(Dependence { class: PG_ATTRDEF, id: c.default_id, on_class: PG_CLASS, on: t.id, column: (i + 1).to_u32(), how: if c.generated.is_some() { 'i' } else { 'a' } })
         if c.default is .Some(w) { for q in w.view().sequences { out.push(Dependence { class: PG_ATTRDEF, id: c.default_id, on_class: PG_CLASS, on: q, how: 'n' }) } }
     }
+    if t.query is .Some(body) { body.view().needs(t.id, mut out) }
     for r in t.rules {
         for c in r.columns { out.push(Dependence { class: PG_CONSTRAINT, id: r.id, on_class: PG_CLASS, on: t.id, column: c + 1, how: 'a' }) }
         if r.index != 0 { out.push(Dependence { class: PG_CLASS, id: r.index, on_class: PG_CONSTRAINT, on: r.id, how: 'i' }) }
