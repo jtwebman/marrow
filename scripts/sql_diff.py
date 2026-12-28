@@ -24,6 +24,7 @@ import sub_scripts
 import with_scripts
 import join_scripts
 import rows_scripts
+import record_scripts
 import grant_scripts
 import lock_scripts
 import moved_scripts
@@ -614,6 +615,7 @@ KINDS = {
     "ask": (ask_scripts, 3),
     "with": (with_scripts, 3),
     "rows": (rows_scripts, 3),
+    "records": (record_scripts, 2),
     "sequences": (sequence_scripts, 3),
     "system": (system_scripts, 0),
     "regex": (regex_scripts, 2),
@@ -1315,6 +1317,14 @@ def allowed(statement, a, b, before, script):
     if b == "waits" and a.startswith("err\t40001"):
         return "waits before it's refused"
     if statement.startswith("select") and " order by " in statement and " limit " in statement and (a[:3], b[:3]) in (("ok\t", "err"), ("err", "ok\t")) and "\t22" in (a if a[:3] == "err" else b)[:6]:
+        return "a mistake in a row past the limit"
+    if "_populate_record" in statement and "\nalter table " in script and b.startswith("err\t0A000\tcached plan must not change"):
+        return "a prepared statement about a table's row type that isn't the same any more"
+    if "_populate_record" in statement and "\ndrop table " in script and a.startswith("err\tXX000\tfunction in FROM has") and b.startswith("err\t42704"):
+        return "a prepared statement about the row type of a table that's gone"
+    if "_to_record" in statement and "int2vector" in statement and a.startswith("ok") and b.startswith("err\t42804\tarray is not a valid int2vector"):
+        return "an array that's no int2vector is refused though nobody prints it"
+    if statement.startswith("select") and "_recordset(" in statement and " limit " in statement and a.startswith("err\t22") and b.startswith("ok"):
         return "a mistake in a row past the limit"
     if a.startswith("ok") and b.startswith("err\t22003") and contradicts_itself(statement):
         return "conditions that contradict each other"
