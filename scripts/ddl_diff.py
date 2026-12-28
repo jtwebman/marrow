@@ -120,6 +120,43 @@ CHOSEN = [
     ["begin", "create sequence s", "create table t (a serial)", "rollback", "\\d", "create table t (a serial)", "begin", "alter sequence t_a_seq increment 5 owned by none", "drop table t", "\\d", "rollback", "\\d", "begin", "drop sequence t_a_seq cascade", "create sequence t_a_seq cycle", "commit", "\\d"],
 ]
 
+CHOSEN += [
+    # columns that come and go
+    ["create table t (a int)", "alter table t add b int", "alter table t add column c text collate \"C\", add d varchar(3) null", "alter table t add a int", "alter table t add if not exists a text, add column if not exists e numeric(5,2)", "alter table t add ctid int", "alter table t add f nope", "alter table t add g int, add g int", "alter table t add if not exists ctid int", "\\d"],
+    ["create table t (a int, b int, c int, d int)", "alter table t drop b", "\\d", "alter table t drop b", "alter table t drop if exists b, drop column if exists nope", "alter table t add b text", "\\d", "alter table t drop ctid", "alter table t drop a, drop c, drop d, drop b", "\\d", "alter table t add a int", "\\d"],
+    ["create table t (a int, b int, c int, unique (a, b), check (a > b), check (c > 0), check (a > 0 or c > 0), unique (c))", "create index i on t (a) where b > 0", "create index on t ((a + c))", "create index on t (c) include (a)", "create index j on t (c)", "alter table t drop a", "\\d", "alter table t drop c", "\\d", "alter table t drop b", "\\d"],
+    ["create table t (a int, b int generated always as (a + 1) stored, c int)", "alter table t drop a", "alter table t drop a, drop b", "alter table t drop b, drop a", "\\d", "create table u (a int, b int generated always as (a + 1) stored, c int check (c > b), check (b > 0))", "create index on u (b)", "alter table u drop a cascade", "\\d"],
+    ["create table t (a serial, b int, c int)", "alter table t alter b set default nextval('t_a_seq')", "create table u (x int default nextval('t_a_seq'))", "alter table t drop a", "alter table t drop a cascade", "\\d", "create table v (a serial, b int)", "alter table v drop a", "\\d", "create table w (a int generated always as identity, b int)", "alter table w drop a", "\\d"],
+    ["create table t (a int unique, b int, c int)", "create table u (x int references t (a), y int)", "alter table t drop a", "alter table t drop constraint t_a_key", "alter table t drop constraint t_a_key cascade", "\\d", "create table v (x int unique, y int references v (x))", "alter table v drop x", "alter table v drop x cascade", "\\d", "drop table t, u, v"],
+    ["create table t (a int unique, b int)", "create table u (x int references t (a), y int check (x > y))", "alter table u drop x", "\\d", "alter table t drop a", "\\d"],
+    # new names
+    ["create table t (a int primary key, b int unique, c int default 1, check (a > 0), check (t.b > public.t.c), d int generated always as (a + b) stored)", "create index on t ((a + c)) where t.c > 0", "alter table t rename to u", "\\d", "alter table u rename a to z", "alter table u rename column b to a", "\\d", "alter table u rename to u", "alter table u rename to t_pkey", "alter table u rename nope to x", "alter table u rename z to a", "alter table u rename ctid to x", "alter table u rename z to ctid", "alter table nope rename to x", "alter table if exists nope rename to x", "alter table if exists nope.x rename to x", "alter table nope.x rename to x", "alter table u rename to t", "\\d"],
+    ["create table t (a int primary key, b int constraint x unique, check (a > 0), c int not null)", "alter table t rename constraint x to y", "alter table t rename constraint t_a_check to y", "alter table t rename constraint t_a_check to z", "alter table t rename constraint nope to w", "alter table t rename constraint t_pkey to t", "alter table t rename constraint t_c_not_null to n", "\\d", "alter index y rename to x", "alter index t_pkey rename to p", "alter index x rename to z", "\\d", "alter table x rename to xx", "alter index t rename to tt", "alter index nope rename to q", "alter index if exists nope rename to q", "\\d"],
+    ["create table t (a int)", "create index i on t (a)", "create sequence s", "alter index i rename to j", "alter sequence s rename to r", "alter table r rename to s", "alter table j rename to i", "alter sequence t rename to x", "alter sequence i rename to x", "alter sequence s rename to t", "alter index s rename to x", "\\d", "alter table s rename x to y", "alter table i rename a to y", "alter table i rename constraint a to b", "alter table s rename constraint a to b"],
+    # defaults and not null
+    ["create table t (a int default 1, b int, c int generated always as (a) stored, d int generated always as identity)", "alter table t alter a drop default, alter b set default 5", "\\d", "alter table t alter a drop default", "alter table t alter b set default null", "alter table t alter column b set default 'x'", "alter table t alter b set default a", "alter table t alter c set default 1", "alter table t alter c drop default", "alter table t alter d set default 1", "alter table t alter d drop default", "alter table t alter nope drop default", "alter table t alter ctid set default 1", "alter table t alter b set default 1, alter b set default 2", "\\d"],
+    ["create table t (a int not null, b int primary key, c int generated always as identity, d int constraint n not null, e int)", "alter table t alter a drop not null, alter d drop not null, alter e drop not null", "\\d", "alter table t alter b drop not null", "alter table t alter c drop not null", "alter table t alter nope drop not null", "alter table t alter ctid drop not null", "alter table t drop constraint t_b_not_null", "\\d"],
+    # identity
+    ["create table t (a int not null, b int, c int not null default 1)", "alter table t alter a add generated always as identity", "\\d", "alter table t alter a add generated by default as identity", "alter table t alter b add generated always as identity", "alter table t alter c add generated always as identity", "alter table t alter a set generated by default set increment 5 restart", "\\d", "alter table t alter a set generated always set generated always", "alter table t alter b set generated always", "alter table t alter b drop identity", "alter table t alter b drop identity if exists", "alter table t alter a drop identity", "\\d", "alter table t alter a drop expression", "alter table t alter a drop expression if exists"],
+    ["create table t (a int, b int generated always as (a) stored)", "alter table t alter b drop expression", "\\d", "alter table t alter b drop expression", "alter table t alter a drop expression if exists", "alter table t alter nope drop expression if exists", "\\d"],
+    # constraints that go
+    ["create table t (a int primary key, b int unique, c int not null check (c > 0) references t (b))", "alter table t drop constraint nope", "alter table t drop constraint if exists nope", "alter table t drop constraint t_c_check, drop constraint t_c_fkey, drop constraint t_b_key", "\\d", "alter table t drop constraint t_c_not_null", "\\d", "alter table t drop constraint t_c_not_null, drop constraint t_c_not_null"],
+    ["create table t (a int unique)", "create table u (a int references t (a), b int references t (a))", "alter table t drop constraint t_a_key", "drop index t_a_key", "alter table u drop constraint u_a_fkey", "alter table t drop constraint t_a_key cascade", "\\d"],
+    # schemas
+    ["create schema s", "create table t (a serial primary key, b int unique, check (public.t.b > 0))", "create index i on t (b)", "alter table t set schema s", "\\d", "alter table s.t set schema s", "alter table s.t set schema nope", "create table i (a int)", "alter table s.t set schema public", "alter index s.i set schema public", "alter sequence s.t_a_seq set schema public", "create sequence q", "alter sequence q set schema s", "\\d", "alter table if exists nope set schema s", "alter table nope set schema s", "alter table s.q set schema public", "alter sequence q set schema s", "\\d"],
+    ["create schema s", "create table s.t (a serial, b int check (s.t.b > 0))", "alter schema s rename to r", "\\d", "alter table r.t add c int", "alter schema r rename to public", "alter schema nope rename to x", "alter schema r rename to pg_x", "drop schema r", "drop schema r cascade", "alter schema public rename to p", "create table t (a int)", "\\d", "alter schema p rename to public", "create table t (a int)", "\\d", "alter schema public owner to postgres", "alter schema public owner to nope", "alter schema nope owner to postgres", "alter schema public owner to current_user"],
+    # options and owners
+    ["create table t (a int primary key) with (fillfactor = 70)", "create index i on t (a) with (fillfactor = 50)", "alter table t set (fillfactor = 80)", "alter index i set (fillfactor = 60)", "alter index t_pkey set (fillfactor = 60)", "\\d", "alter table t reset (fillfactor)", "alter index i reset (fillfactor)", "\\d", "alter table t set (nope = 1)", "alter table t set (fillfactor = 5)", "alter index i set (fillfactor = 5)", "alter table t owner to postgres", "alter table t owner to nope", "alter index i owner to postgres", "alter sequence t owner to postgres"],
+    ["create table t (a int)", "create index i on t (a)", "create sequence s", "alter table i add b int", "alter table s add b int", "alter table s drop a", "alter table i alter a set default 1", "alter table pg_class add a int", "alter table pg_class rename to x", "alter table nope add a int", "alter table if exists nope add a int", "alter table if exists nope.x add a int", "alter table nope.x add a int", "alter table a.b.c add a int", "\\d"],
+    # several at once
+    ["create table t (a int, b int, c int)", "alter table t drop a, add a text, add d int check (d > 0), alter b set default 7", "\\d", "alter table t add x int, drop x", "alter table t drop b, alter b set default 1", "alter table t drop b, drop b", "alter table t rename b to q", "alter table t add e int default 'x', drop a", "\\d", "alter table t alter q drop default, drop q", "\\d"],
+    ["begin", "create table t (a int unique, b int)", "alter table t add c int, drop a", "alter table t rename to u", "alter table u rename b to z", "\\d", "commit", "\\d", "begin", "alter table u drop z", "alter table u add z text", "\\d", "rollback", "\\d"],
+    # comments
+    ["create table t (a int primary key, b serial check (b > 0))", "create index i on t (b)", "create schema s", "comment on table t is 'one'", "comment on column t.a is 'two'", "comment on column public.t.b is 'é'", "comment on constraint t_b_check on t is 'three'", "comment on index i is 'four'", "comment on sequence t_b_seq is 'five'", "comment on schema s is 'six'", "comment on index t_pkey is 'seven'", "\\d", "comment on table t is 'eight'", "comment on column t.a is null", "comment on table t is ''", "\\d", "alter table t drop b", "\\d", "drop schema s", "drop table t", "\\d", "create table t (a int primary key, b int)", "\\d"],
+    ["create table t (a int)", "create index i on t (a)", "create sequence s", "comment on table nope is 'x'", "comment on table nope.t is 'x'", "comment on table i is 'x'", "comment on index t is 'x'", "comment on sequence t is 'x'", "comment on column t.nope is 'x'", "comment on column a is 'x'", "comment on column i.a is 'x'", "comment on column s.last_value is 'x'", "comment on constraint nope on t is 'x'", "comment on schema nope is 'x'", "comment on column nope.a is 'x'", "comment on constraint a on nope is 'x'", "comment on table t is null", "\\d"],
+    ["create schema s", "create table s.t (a int unique, b serial)", "create index i on s.t (b)", "comment on table s.t is '1'", "comment on index s.i is '2'", "comment on constraint t_a_key on s.t is '3'", "comment on sequence s.t_b_seq is '4'", "comment on column s.t.b is '5'", "comment on schema s is '6'", "comment on index s.t_a_key is '7'", "\\d", "drop index s.i", "alter table s.t drop constraint t_a_key", "alter table s.t rename to u", "\\d", "drop schema s cascade", "\\d"],
+]
+
 COLUMNS = ["a", "b", "c", "d"]
 TYPES = ["int", "int", "int", "text", "bigint", "numeric(5,2)", "varchar(5)", "bool", "timestamp", "uuid", "char(5)", "bpchar", "nope", "timestamptz(3)", "serial", "bigserial", "smallserial"]
 VALUES = ["1", "'1'", "null", "true", "'x'", "1.5", "now()", "a", "'2020-01-01'", "1 + 1", "'t'", "nextval('q')", "nextval('s.q') * 2"]
@@ -185,7 +222,44 @@ def create_table(r):
     return "create table %s%s (%s)" % ("if not exists " if r.random() < 0.15 else "", table(r), ", ".join(items))
 
 
+def action(r):
+    c, maybe, tail = r.choice(COLUMNS), r.choice(["", "", "", "if exists "]), r.choice(["", "", " cascade"])
+    k = r.random()
+    if k < 0.25:
+        return "add %s%s" % (r.choice(["", "", "if not exists "]), column(r, []))
+    if k < 0.45:
+        return "drop %s%s%s" % (maybe, c, tail)
+    if k < 0.55:
+        return "drop constraint %s%s%s" % (maybe, r.choice(["t_pkey", "t_a_key", "t_a_check", "t_b_check", "x", "y", "t_%s_not_null" % c, "t_a_b_key"]), tail)
+    if k < 0.65:
+        return "alter %s set default %s" % (c, r.choice(VALUES))
+    return "alter %s %s" % (c, r.choice(["drop default", "drop not null", "drop not null", "drop identity", "drop identity if exists", "drop expression", "add generated always as identity", "set generated by default"]))
+
+
+def alter(r):
+    k = r.random()
+    maybe = "if exists " if r.random() < 0.2 else ""
+    if k < 0.6:
+        return "alter table %s%s %s" % (maybe, table(r), ", ".join(action(r) for _ in range(r.choice([1, 1, 1, 2, 3]))))
+    if k < 0.7:
+        return "alter table %s%s rename %s to %s" % (maybe, table(r), r.choice(COLUMNS), r.choice(COLUMNS))
+    if k < 0.76:
+        return "alter table %s%s rename to %s" % (maybe, table(r), r.choice(["t", "u", "t_pkey"]))
+    if k < 0.8:
+        return "alter table %s rename constraint %s to %s" % (table(r), r.choice(["t_pkey", "t_a_key", "t_a_check", "x"]), r.choice(["x", "y", "t"]))
+    if k < 0.84:
+        return "alter table %s%s set schema %s" % (maybe, table(r), r.choice(["s", "r", "public"]))
+    if k < 0.88:
+        return "alter index %s%s rename to %s" % (maybe, index_name(r), r.choice(["i", "x", "t_pkey"]))
+    if k < 0.9:
+        return "alter schema %s rename to %s" % (r.choice(["s", "r"]), r.choice(["s", "r", "public"]))
+    text = r.choice(["'x'", "'y'", "null"])
+    return "comment on %s is %s" % (r.choice(["table " + table(r), "column %s.%s" % (table(r), r.choice(COLUMNS)), "index " + index_name(r), "constraint %s on %s" % (r.choice(["t_pkey", "t_a_check", "t_a_key", "x"]), table(r)), "schema " + r.choice(["s", "r"]), "sequence " + sequence(r)]), text)
+
+
 def statement(r):
+    if r.random() < 0.35:
+        return alter(r)
     if r.random() < 0.3:
         return create_index(r) if r.random() < 0.75 else "drop index %s%s" % ("if exists " if r.random() < 0.3 else "", ", ".join(index_name(r) for _ in range(r.choice([1, 1, 2]))))
     kind = r.random()
@@ -223,7 +297,48 @@ def index_name(r):
     return r.choice(["", "", "public.", "s."]) + r.choice(["i", "i", "t_a_idx", "t_b_idx", "t_expr_idx", "u_a_idx", "t_pkey", "t"])
 
 
+def good_table(r, name, others):
+    """One that stock takes, with much on its columns."""
+    items = []
+    for c in COLUMNS:
+        k = r.random()
+        of = r.choice(["int", "int", "int", "bigint", "text", "numeric(5,2)"])
+        extra = r.choice(["", "", "", " not null", " unique", " unique", " default null", " check (%s is not null)" % c, " constraint x%s not null" % c])
+        if k < 0.1 and c != "a":
+            of, extra = "int", " generated always as (a::int + 1) stored" if c == "b" or r.random() < 0.6 else " generated always as identity"
+        elif k < 0.2:
+            of, extra = "serial", ""
+        elif k < 0.3 and others:
+            of, extra = "int", " references %s (%s)" % (r.choice(others), r.choice("abcd"))
+        items.append("%s %s%s" % (c, of, extra))
+    if r.random() < 0.5:
+        items.append("%s (%s)" % (r.choice(["primary key", "unique", "constraint k unique", "constraint k primary key"]), ", ".join(r.sample(COLUMNS, r.choice([1, 1, 2])))))
+    if r.random() < 0.5:
+        items.append("%scheck (%s is null or %s is not null)" % (r.choice(["", "constraint x "]), *r.sample(COLUMNS, 2)))
+    if r.random() < 0.3:
+        items.append("foreign key (%s) references %s (%s)" % (r.choice("abcd"), name, r.choice("abcd")))
+    return "create table %s (%s)" % (name, ", ".join(items))
+
+
+def alter_script(r):
+    out = ["create schema s"] if r.random() < 0.4 else []
+    for name in ("t", "u"):
+        for _ in range(3):
+            out.append(good_table(r, name, ["t", "u"] if name == "u" else []))
+    for _ in range(r.choice([0, 1, 2])):
+        keys = r.sample(["a", "b", "c", "d", "(a is null)", "(c is not null and b is null)", "(a::text)"], r.choice([1, 1, 2]))
+        out.append("create %sindex %son %s (%s)%s%s" % (r.choice(["", "", "unique "]), r.choice(["", "", "i "]), r.choice("tu"), ", ".join(keys), r.choice(["", "", " include (d)"]), r.choice(["", "", " where b is null", " where c is not null"])))
+    for _ in range(r.randint(3, 9)):
+        s = alter(r) if r.random() < 0.9 else statement(r)
+        out.append(s if r.random() < 0.3 else s.replace("s.t", "t").replace("r.", "").replace("t_pkey", "t"))
+        if r.random() < 0.2:
+            out.append("\\d")
+    return out + ["\\d"]
+
+
 def random_script(r):
+    if r.random() < 0.5:
+        return alter_script(r)
     return [statement(r) for _ in range(r.randint(4, 14))] + ["\\d"]
 
 
@@ -235,7 +350,7 @@ def make(seed, count):
 SHOW = [
     "select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema' order by nspname collate \"C\"",
     """select n.nspname || '.' || c.relname, coalesce(array_to_string(c.reloptions, ','), ''), coalesce((select string_agg(a.attnum || ':' || a.attname || ':' || format_type(a.atttypid, a.atttypmod)
-         || case when a.attnotnull then ':not null' else '' end || case when a.attgenerated <> '' then ':generated' when a.atthasdef then ':default' when a.attidentity = 'a' then ':always' when a.attidentity = 'd' then ':by default' else '' end, ' ' order by a.attnum)
+         || case when a.attnotnull then ':not null' else '' end || case when a.attgenerated <> '' then ':generated' when a.atthasdef then ':default' when a.attisdropped then '' when a.attidentity = 'a' then ':always' when a.attidentity = 'd' then ':by default' else '' end, ' ' order by a.attnum)
        from pg_attribute a where a.attrelid = c.oid and a.attnum > 0), '')
        from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind = 'r' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' order by n.nspname collate "C", c.relname collate "C" """,
     """select n.nspname || '.' || t.relname, c.conname, c.contype::text, coalesce(array_to_string(c.conkey, ','), ''), coalesce((select i.indnullsnotdistinct from pg_index i where i.indexrelid = c.conindid), false)::text,
@@ -249,12 +364,18 @@ SHOW = [
          coalesce((select t.relname || '.' || a.attname || case when d.deptype = 'i' then ' identity' else '' end from pg_depend d join pg_class t on t.oid = d.refobjid join pg_attribute a on a.attrelid = t.oid and a.attnum = d.refobjsubid
            where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i')), '-')
        from pg_sequence s join pg_class c on c.oid = s.seqrelid join pg_namespace n on n.oid = c.relnamespace order by n.nspname collate "C", c.relname collate "C" """,
+    # A new public has none here, and the first one's isn't ours to show.
+    """select what, d.objsubid::text, d.description from pg_description d join (
+         select 'pg_class'::regclass as class, c.oid as object, n.nspname || '.' || c.relname as what from pg_class c join pg_namespace n on n.oid = c.relnamespace
+         union all select 'pg_constraint'::regclass, c.oid, n.nspname || '.' || t.relname || '.' || c.conname from pg_constraint c join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace
+         union all select 'pg_namespace'::regclass, oid, nspname from pg_namespace) x on x.class = d.classoid and x.object = d.objoid
+       where d.objoid >= 16384 order by what collate "C", d.objsubid, d.description collate "C" """,
 ]
 
 
 def show(cur):
     parts = []
-    for query, tag in zip(SHOW, ("schema", "table", "constraint", "index", "sequence")):
+    for query, tag in zip(SHOW, ("schema", "table", "constraint", "index", "sequence", "comment")):
         for row in cur.execute(query).fetchall():
             parts.append(tag + " " + " | ".join(row))
     return "\t".join(["state"] + [esc(p) for p in parts])
@@ -327,14 +448,29 @@ def main():
         if "\t23505\t" in a and "pg_constraint" in a and b.startswith("err\t42710"):
             continue
         # Stock looks for an expression's columns in an index before it says that indexes can't have indexes.
-        if a.startswith("err\t42") and script[-1].startswith("create") and "\tcannot open relation" in b:
+        if a.startswith("err\t42") and script[-1].startswith("create") and ("\tcannot open relation" in b or "\tcannot create index on relation" in b):
             continue
         # We look at each default when the table is made, and at a sequence's owner before the sequence is there.
         if a.startswith("ok") and b.startswith("err\t42809\t") and "is not a sequence" in b and "nextval" in x:
             continue
         if "owned by" in x and a.startswith(("err\t42P01", "err\t42809")) and b.startswith(("err\t42601", "err\t42P01")):
             continue
+        # Which action it was, and what other actions said before the one that failed.
+        if "\tALTER action " in a and "\tALTER action " in b or script[-1].startswith("alter") and a.startswith("err") and a.split("\t")[:6] == b.split("\t")[:6]:
+            continue
+        # The second of several mistakes.
+        if script[-1].startswith("alter") and a.startswith("err") and b.startswith("err") and (", " in script[-1] or a.startswith("err\t22023")):
+            continue
+        # A column is looked for in an index too, and may be told with its schema.
+        if "comment on column" in script[-1] and a.startswith("err\t42703") and b.startswith(("err\t42809", "err\t42703")):
+            continue
+        # A constraint is looked for in an index too.
+        if "rename constraint" in script[-1] and a.startswith("err\t42704") and b.startswith("err\t42704"):
+            continue
         if a.startswith("err\t42P17") and b == "\t".join(a.split("\t")[:5] + ["0"]):
+            continue
+        # Stock doesn't always say where the name is.
+        if script[-1].startswith(("alter", "comment")) and a.startswith("err") and a.endswith("\t0") and a.split("\t")[:5] == b.split("\t")[:5]:
             continue
         # The second of two mistakes.
         if a.startswith("err\t42P17") and b.startswith("err\t42804") or a.startswith("err\t42601\tconflicting NULL") and b.startswith("err\t42601"):

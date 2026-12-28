@@ -14,10 +14,23 @@ priv const LONG: u64 = 1500
 priv struct RowText { seed: u64, len: u64 }
 
 /// A table: which of the definitions it was made from, its rows, and its indexes' names and definitions in the order they were made.
-priv struct Kept { shape: u64, rows: Map<u64, RowText>, indexes: Vec<(str, u64)> = [] }
+priv struct Kept {
+    shape: u64
+    rows: Map<u64, RowText>
+    indexes: Vec<(str, u64)> = []
+    /// The columns that were added later, "" if they're gone again.
+    added: Vec<str> = []
+    /// The sequence that its default takes numbers from, as it's called now.
+    takes: str = ""
+    comment: str = ""
+    /// Those of the columns that were added.
+    notes: Vec<str> = []
+}
 
-/// The sequences are those that belong to no table.
-priv struct World { schemas: Vec<str>, tables: Map<str, Kept>, sequences: Vec<str> }
+/// The sequences are those that belong to no table, and `marks` tells which one of that name it is.
+priv struct World { schemas: Vec<str>, tables: Map<str, Kept>, sequences: Vec<str>, marks: Map<str, u64> }
+
+priv fn new_world() -> World { World { schemas: ["public"], tables: Map.new<str, Kept>(), sequences: [], marks: Map.new<str, u64>() } }
 
 priv enum Ddl {
     NewSchema { name: str, maybe: bool }
@@ -27,14 +40,23 @@ priv enum Ddl {
     Empty { schema: str, name: str }
     NewIndex { schema: str, table: str, name: str, kind: u64, maybe: bool }
     DropIndex { schema: str, name: str, maybe: bool }
-    NewSequence { schema: str, maybe: bool }
+    NewSequence { schema: str, maybe: bool, mark: u64 }
     DropSequence { schema: str, maybe: bool, cascade: bool }
     /// ALTER SEQUENCE
     Alter { schema: str, how: str }
+    AddColumn { schema: str, name: str, maybe: bool }
+    /// Drops the last column that was added and is still there, or fails to find one.
+    DropColumn { schema: str, name: str, column: str, maybe: bool }
+    RenameColumn { schema: str, name: str, from: str, to: str }
+    Move { schema: str, name: str, to: str }
+    RenameSchema { from: str, to: str }
+    Comment { schema: str, name: str, column: str, text: str }
 }
 
 priv enum Deed {
     Ddl(Ddl)
+    /// A sequence was dropped. Its schema may have another name by the time that it's committed.
+    Gone { mark: u64, cascade: bool }
     Row { table: str, key: u64, text: Option<RowText> }
 }
 
@@ -66,12 +88,25 @@ priv fn Ddl.text(d: Ddl) -> str {
         .NewTable { schema, name, shape, maybe } => "create table ${if maybe { "if not exists " } else { "" }}$schema.$name ${shape_text(shape)}"
         .DropTable { schema, name, maybe } => "drop table ${if maybe { "if exists " } else { "" }}$schema.$name"
         .Empty { schema, name } => "truncate $schema.$name${if name == "u" { " restart identity" } else { "" }}"
-        .NewSequence { schema, maybe } => "create sequence ${if maybe { "if not exists " } else { "" }}$schema.q"
+        .NewSequence { schema, maybe, .. } => "create sequence ${if maybe { "if not exists " } else { "" }}$schema.q"
         .DropSequence { schema, maybe, cascade } => "drop sequence ${if maybe { "if exists " } else { "" }}$schema.q${if cascade { " cascade" } else { "" }}"
         .Alter { schema, how } => "alter sequence $schema.q $how"
+        .AddColumn { schema, name, maybe } => "alter table $schema.$name add column ${if maybe { "if not exists " } else { "" }}z text collate \"C\", alter a set default 4, alter a drop default"
+        .DropColumn { schema, name, column, maybe } => "alter table $schema.$name drop column ${if maybe { "if exists " } else { "" }}$column"
+        .RenameColumn { schema, name, from, to } => "alter table $schema.$name rename $from to $to"
+        .Move { schema, name, to } => "alter table $schema.$name set schema $to"
+        .RenameSchema { from, to } => "alter schema $from rename to $to"
+        .Comment { schema, name, column, text } => "comment on ${if column == "" { "table $schema.$name" } else { "column $schema.$name.$column" }} is '$text'"
         .NewIndex { schema, table, name, kind, maybe } => "create ${if kind == 2 { "unique " } else { "" }}index ${if maybe { "if not exists " } else { "" }}$name on $schema.$table ${index_text(kind)}"
         .DropIndex { schema, name, maybe } => "drop index ${if maybe { "if exists " } else { "" }}$schema.$name"
     }
+}
+
+/// Its comments as `remarks_once` finds them, if it has this many columns.
+priv fn Kept.remarks(t: Kept, columns: u64) -> str {
+    let out: str = if t.comment == "" { "" } else { "0 ${t.comment};" }
+    for i in 0..t.notes.len() { if t.notes[i] != "" { out.push("${columns - t.notes.len() + i + 1} ${t.notes[i]};") } }
+    out
 }
 
 /// The table with this index.
@@ -89,12 +124,19 @@ priv const WITHOUT_DEFAULT: u64 = 6
 /// Drops a sequence that has a name of its own. False if something needs it.
 priv fn World.drop_sequence(mut w: World, full: str, cascade: bool) -> bool {
     for (name, t) in w.tables.entries() {
-        if full != "s.q" || t.shape != 5 { continue }
+        if full != t.takes { continue }
         if !cascade { return false }
-        w.tables.insert(name.clone(), Kept { shape: WITHOUT_DEFAULT, ..t.clone() })
+        w.tables.insert(name.clone(), Kept { shape: WITHOUT_DEFAULT, takes: "", ..t.clone() })
     }
     w.sequences = w.sequences.filter { x => x != full }
+    let _ = w.marks.remove(full)
     true
+}
+
+/// The table that's changed, or why there is none.
+priv fn World.altered(w: World, schema: str, name: str) -> Result<Kept, str> {
+    if !w.schemas.contains(schema) { return .Err("3F000") }
+    if w.tables.get_cloned("$schema.$name") is .Some(t) { .Ok(t) } else { .Err("42P01") }
 }
 
 /// Does what a statement should, and returns "ok" or the SQLSTATE.
@@ -122,7 +164,58 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
             if !w.schemas.contains(schema) { return "3F000" }
             if w.tables.contains("$schema.$name") { return if maybe { "ok" } else { "42P07" } }
             if shape == 5 && !w.sequences.contains("s.q") { return "42P01" }
-            w.tables.insert("$schema.$name", Kept { shape, rows: Map.new<u64, RowText>() })
+            w.tables.insert("$schema.$name", Kept { shape, rows: Map.new<u64, RowText>(), takes: if shape == 5 { "s.q" } else { "" } })
+        }
+        .AddColumn { schema, name, maybe } => {
+            let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
+            if t.added.contains("z") { return if maybe { "ok" } else { "42701" } }
+            t.added.push("z")
+            t.notes.push("")
+            w.tables.insert("$schema.$name", t)
+        }
+        .DropColumn { schema, name, column, maybe } => {
+            let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
+            if !t.added.contains(column) { return if maybe { "ok" } else { "42703" } }
+            for i in 0..t.added.len() {
+                if t.added[i] != column { continue }
+                t.added[i] = ""
+                t.notes[i] = ""
+            }
+            w.tables.insert("$schema.$name", t)
+        }
+        .RenameColumn { schema, name, from, to } => {
+            let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
+            if !t.added.contains(from) { return "42703" }
+            if t.added.contains(to) { return "42701" }
+            for i in 0..t.added.len() { if t.added[i] == from { t.added[i] = to.clone() } }
+            w.tables.insert("$schema.$name", t)
+        }
+        .Move { schema, name, to } => {
+            let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
+            if !w.schemas.contains(to) { return "3F000" }
+            if to == schema { return "ok" }
+            if w.tables.contains("$to.$name") { return "42P07" }
+            for (index, _) in t.indexes { if w.table_of(to, index).is_some() { return "42P07" } }
+            let _ = w.tables.remove("$schema.$name")
+            w.tables.insert("$to.$name", t)
+        }
+        .RenameSchema { from, to } => {
+            if !w.schemas.contains(from) { return "3F000" }
+            if w.schemas.contains(to) { return "42P06" }
+            w.schemas = w.schemas.filter { x => x != from }
+            w.schemas.push(to.clone())
+            for title in TITLES { if w.tables.remove("$from.$title") is .Some(t) { w.tables.insert("$to.$title", t.clone()) } }
+            for name in w.tables.keys_view().to_vec() { if w.tables.get_cloned(name) is .Some(t) && t.takes == "$from.q" { w.tables.insert(name.clone(), Kept { takes: "$to.q", ..t }) } }
+            for i in 0..w.sequences.len() { if w.sequences[i] == "$from.q" { w.sequences[i] = "$to.q" } }
+            if w.marks.remove("$from.q") is .Some(mark) { w.marks.insert("$to.q", mark) }
+        }
+        .Comment { schema, name, column, text } => {
+            let t = match w.altered(schema, name) { .Ok(x) => x.clone(), .Err(code) => return code.clone() }
+            if column == "" { t.comment = text.clone() } else {
+                if !t.added.contains(column) { return "42703" }
+                for i in 0..t.added.len() { if t.added[i] == column { t.notes[i] = text.clone() } }
+            }
+            w.tables.insert("$schema.$name", t)
         }
         .DropTable { schema, name, maybe } => {
             if !w.schemas.contains(schema) { return if maybe { "ok" } else { "3F000" } }
@@ -147,10 +240,11 @@ priv fn World.run(mut w: World, d: Ddl) -> str {
             t.indexes = t.indexes.filter { x => x.0 != name }
             w.tables.insert(full, t)
         }
-        .NewSequence { schema, maybe } => {
+        .NewSequence { schema, maybe, mark } => {
             if !w.schemas.contains(schema) { return "3F000" }
             if w.sequences.contains("$schema.q") { return if maybe { "ok" } else { "42P07" } }
             w.sequences.push("$schema.q")
+            w.marks.insert("$schema.q", mark)
         }
         .DropSequence { schema, maybe, cascade } => {
             if !w.schemas.contains(schema) { return if maybe { "ok" } else { "3F000" } }
@@ -177,6 +271,7 @@ priv fn World.with_deeds(w: World, deeds: Vec<Deed>) -> World {
     for d in deeds {
         match d {
             .Ddl(x) => { let _ = out.run(x) }
+            .Gone { mark, cascade } => for name in out.sequences.clone() { if out.marks.get_cloned(name) == .Some(mark) { let _ = out.drop_sequence(name, cascade) } }
             .Row { table, key, text } => {
                 let .Some(t) = out.tables.get_cloned(table) else { continue }
                 if text is .Some(x) { t.rows.insert(key, x.clone()) } else { let _ = t.rows.remove(key) }
@@ -261,7 +356,7 @@ pub struct Story {
 
 pub fn Story.new(seed: u64) -> Story {
     let s = Story {
-        r: std.rand.seeded(seed), world: World { schemas: ["public"], tables: Map.new<str, Kept>(), sequences: [] }, clients: [], watchers: [], cache: Cache.new()
+        r: std.rand.seeded(seed), world: new_world(), clients: [], watchers: [], cache: Cache.new()
         cleaner: store.Cleaner.new(), commits: 0, counter: TREE, numbers: Map.new<u32, i64>(), done: Map.new<str, u64>()
     }
     s.start_over()
@@ -376,13 +471,19 @@ pub fn Story.choose(mut st: Story) -> Ddl {
     let maybe = st.r.below(4) == 0
     let own = HOMES[1 + st.r.below(2)].clone()
     let index = INDEXES[st.r.below(2)].clone()
-    match st.r.below(22) {
+    match st.r.below(32) {
+        22 | 23 => .AddColumn { schema, name, maybe }
+        24 | 25 => .DropColumn { schema, name, column: if st.r.below(3) == 0 { "y" } else { "z" }, maybe }
+        26 => if st.r.below(2) == 0 { .RenameColumn { schema, name, from: "z", to: "y" } } else { .RenameColumn { schema, name, from: "y", to: "z" } }
+        27 | 28 => .Move { schema, name, to: HOMES[st.r.below(3)].clone() }
+        29 => .RenameSchema { from: own, to: HOMES[1 + st.r.below(2)].clone() }
+        30 | 31 => .Comment { schema, name, column: ["", "", "z", "y"][st.r.below(4)].clone(), text: if st.r.below(4) == 0 { "" } else { "note ${st.r.below(1000)}" } }
         0 | 1 | 2 => .NewSchema { name: own, maybe }
         3 => .DropSchema { name: own, cascade: st.r.below(2) == 0 }
         4 | 5 | 6 | 7 => .NewTable { schema, name, shape: st.r.below(6), maybe }
         8 | 9 => .DropTable { schema, name, maybe }
         10 | 11 => .Empty { schema, name }
-        12 | 13 | 14 => .NewSequence { schema: if st.r.below(2) == 0 { "s" } else { schema }, maybe }
+        12 | 13 | 14 => .NewSequence { schema: if st.r.below(2) == 0 { "s" } else { schema }, maybe, mark: st.r.next() }
         15 | 16 => .DropSequence { schema: if st.r.below(2) == 0 { "s" } else { schema }, maybe, cascade: st.r.below(2) == 0 }
         17 | 18 | 19 => .NewIndex { schema, table: name, name: index, kind: st.r.below(3), maybe }
         20 => .DropIndex { schema, name: index, maybe }
@@ -450,9 +551,10 @@ pub fn Story.go_on(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWrit
             .Done => {
                 let see = st.world.with_deeds(st.clients[k].deeds)
                 let was = see.things()
+                let mark: Option<u64> = if job.ddl is .DropSequence { schema, .. } { see.marks.get_cloned("$schema.q") } else { .None }
                 expect("${job.ddl.text()} worked", see.run(job.ddl), "ok")?
                 // With nothing to do, nothing is held either, so another client may change what was there.
-                if job.ddl is .Empty { .. } || see.things() != was { st.clients[k].deeds.push(.Ddl(job.ddl.clone())) }
+                if mark is .Some(m) { st.clients[k].deeds.push(.Gone { mark: m, cascade: job.ddl is .DropSequence { cascade: true, .. } }) } else if job.ddl is .Empty { .. } | .AddColumn { .. } | .DropColumn { .. } | .RenameColumn { .. } | .Move { .. } | .RenameSchema { .. } | .Comment { .. } || see.things() != was { st.clients[k].deeds.push(.Ddl(job.ddl.clone())) }
                 if job.change.to_build is .Some((table, i)) {
                     st.count("index")
                     st.build(k, s, mut pw, table.indexes[i].tree, see.tables.get_cloned("${table.schema}.${table.name}"))?
@@ -631,7 +733,7 @@ pub fn Story.look(mut st: Story, k: u64, s: store.Store, mut pw: store.PageWrite
 /// All of a table's definition, places included.
 priv fn all_of(t: Table) -> str {
     let out: str = "${t.id} ${t.stamp} ${t.schema}.${t.name} ${t.tree} ${t.options}"
-    for c in t.columns { out.push(" | ${c.name} ${c.of.full_name(c.typmod)} ${c.not_null} ${c.collation.kept()} ${if c.default is .Some(w) { w.view().text } else { "-" }}") }
+    for c in t.columns { out.push(" | ${c.name} ${c.is_dropped} ${c.is_unsure} ${c.of.full_name(c.typmod)} ${c.not_null} ${c.collation.kept()} ${if c.default is .Some(w) { w.view().text } else { "-" }}") }
     for r in t.rules { out.push(" | ${r.name} ${r.kind} ${r.columns} ${r.index} ${r.tree} ${if r.condition is .Some(w) { w.text } else { "-" }}") }
     for ix in t.indexes {
         out.push(" | ${ix.id} ${ix.name} ${ix.tree} ${ix.is_unique} ${ix.nulls_distinct} ${ix.include} ${ix.options} ${if ix.condition is .Some(w) { w.text } else { "-" }}")
@@ -664,7 +766,7 @@ priv fn has_indexes(t: Table, want: Vec<(str, u64)>) -> bool {
 }
 
 /// Whether it's what `shape_text` says.
-priv fn is_shape(t: Table, shape: u64) -> bool {
+priv fn is_shape(t: Table, shape: u64, added: [str]) -> bool {
     let names: Vec<str> = []
     for r in t.rules { names.push(r.name.clone()) }
     let n = t.name
@@ -676,15 +778,19 @@ priv fn is_shape(t: Table, shape: u64) -> bool {
         5 | 6 => ["${n}_a_not_null", "${n}_pkey"]
         _ => ["${n}_a_not_null", "${n}_pkey", "${n}_b_key", "${n}_b_a_key"]
     }
-    let text = if shape == 2 { if t.rules[0].condition is .Some(w) { w.text.clone() } else { "" } } else if t.columns[t.columns.len() - 1].default is .Some(w) { w.view().text.clone() } else { "" }
+    let base: u64 = if shape == 1 || shape > 3 { 3 } else { 2 }
+    if t.columns.len() != base + added.len() { return false }
+    for i in 0..added.len() { if t.columns[base + i].name != added[i] || t.columns[base + i].is_dropped != (added[i] == "") { return false } }
+    let text = if shape == 2 { if t.rules[0].condition is .Some(w) { w.text.clone() } else { "" } } else if t.columns[base - 1].default is .Some(w) { w.view().text.clone() } else { "" }
     let wanted: str = match shape { 0 | 6 => "", 1 => "7", 4 => "nextval('${n}_c_seq'::regclass)", 5 => "nextval('s.q')", 2 => "(b <> '${long_text(2)}')", _ => "'${long_text(3)}'" }
     let sorts: str = match shape { 1 => "C", 3 => "sv-x-icu", _ => "default" }
     if t.columns[1].collation.name != sorts || t.columns[0].collation != types.default_collation("de") { return false }
-    names == want && text == wanted && t.columns.len() == (if shape == 1 || shape > 3 { 3 } else { 2 }) && t.columns[0].not_null && t.key().is_some() == (shape != 2) && t.trees().len() == [1u64, 2, 2, 3, 1, 1, 1][shape] + t.indexes.len()
+    names == want && text == wanted && t.columns[0].not_null && t.key().is_some() == (shape != 2) && t.trees().len() == [1u64, 2, 2, 3, 1, 1, 1][shape] + t.indexes.len()
 }
 
 /// That `v` sees exactly this world, however its tables are found.
 priv fn assert_shows(s: store.Store, mut w: store.Worker, mut pw: store.PageWriter, v: store.View, world: World, mut cache: Cache) needs { std.sys.Fs } fails { Unready } {
+    let comments: u64 = 0
     for home in HOMES {
         for title in TITLES {
             let full = "$home.$title"
@@ -700,8 +806,12 @@ priv fn assert_shows(s: store.Store, mut w: store.Worker, mut pw: store.PageWrit
                 fail .Damaged { why: "$full isn't found: $codes" }
             }
             expect("the cached one", all_of(t), all_of(fresh))?
-            assert is_shape(t, kept.shape) && has_indexes(t, kept.indexes)
+            assert is_shape(t, kept.shape, kept.added) && has_indexes(t, kept.indexes)
             assert rows_seen(s, mut w, mut pw, v, t, kept.rows)?
+            let remarks = loop { match try remarks_once(s, mut w, v, t.id) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+            expect("the comments", remarks, kept.remarks(t.columns.len()))?
+            if kept.comment != "" { comments += 1 }
+            for x in kept.notes { if x != "" { comments += 1 } }
         }
     }
     let schemas: Vec<str> = []
@@ -715,7 +825,23 @@ priv fn assert_shows(s: store.Store, mut w: store.Worker, mut pw: store.PageWrit
     sequences.sort()
     let counts: Vec<u32> = []
     let there = loop { match try sequences_once(s, mut w, v, mut r, mut counts) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+    let all = loop { match try all_remarks(s, mut w, v) { .Ok(x) => break x, .Err(stop) => clear(s, mut w, mut pw, stop)? } }
+    if all != comments { fail .Damaged { why: "$all comments for $comments" } }
     expect("the sequences", std.text.join(there, " "), std.text.join(sequences, " "))?
+}
+
+priv fn remarks_once(s: store.Store, mut w: store.Worker, v: store.View, table: u32) -> str fails { store.Stop } {
+    try {
+        let r = Reader.new()
+        let out: str = ""
+        for x in r.remarks(s, mut w, v, table)? { out.push("${x.column} ${x.text};") }
+        out
+    } catch { expr.Error { message, .. } => message, e => fail e }
+}
+
+priv fn all_remarks(s: store.Store, mut w: store.Worker, v: store.View) -> u64 fails { store.Stop } {
+    let r = Reader.new()
+    try { r.kept_items(s, mut w, v, [9u8])?.len() } catch { expr.Error { .. } => std.u64.MAX, e => fail e }
 }
 
 /// The names of all sequences. `counts` has the positions that were read before it stopped. If one can't be read, or rows about them are too many or too few, that comes instead.
@@ -963,7 +1089,7 @@ priv fn crash_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Un
 
 /// The story as it was after `commits`, told again where nothing goes wrong.
 priv fn retold(script: u64, commits: u64) -> World fails { Unready } {
-    let out = World { schemas: ["public"], tables: Map.new<str, Kept>(), sequences: [] }
+    let out = new_world()
     provide { std.sys.MemFs } {
         let open: Option<store.PageWriter> = .None
         let s = created(mut open, "de")?

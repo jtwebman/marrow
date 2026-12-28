@@ -15,8 +15,8 @@ priv enum Dependent {
     Column { place: u32 }
 }
 
-/// Something that an action drops: `column a of`, or `constraint c on`, and then the table.
-struct Dropped { what: str, cascade: bool, dependents: Vec<Dependent> }
+/// Something that an action drops: `column a of`, or `constraint c on`, and then the table. `index` is the constraint's.
+struct Dropped { what: str, index: str = "", cascade: bool, dependents: Vec<Dependent> }
 
 struct Altering {
     /// As it is so far, except that its columns are in `Defining`.
@@ -81,6 +81,8 @@ priv fn alter(ast: sql.Ast, actions: sql.List<sql.Action>, session: Session, tab
             let action = ast.action(ast.item(actions, i))
             if pass_of(ast, action) != pass { continue }
             a.apply(mut d, action, mut facts)?
+            // It'll be refused, and what comes after would only find that something is missing.
+            if a.drops.len() > 0 && !a.drops[a.drops.len() - 1].cascade && !a.drops[a.drops.len() - 1].dependents.is_empty() { return Altered { a, foreign: [], made: [] } }
         }
         match pass {
             .Check => {
@@ -265,12 +267,10 @@ fn Altering.drop_column(mut a: Altering, mut d: Defining, name: str, if_exists: 
             going.push(column)
             drop.dependents.push(.Column { place: column })
         }
-        for i in 0..a.table.rules.len() {
-            let k = a.table.rules.len() - 1 - i
-            if k < a.table.rules.len() && a.table.rules[k].columns.contains(c) { a.drop_rule(mut d, k, mut drop, mut facts) }
-        }
-        for (index, uses) in used.indexes { if uses.contains(c) && a.table.index(index) is .Some(k) { a.drop_index(mut d, k, mut drop, mut facts) } }
     }
+    // One constraint can take others with it, so they're looked up again each time.
+    while a.rule_on(going) is .Some(k) { a.drop_rule(mut d, k, mut drop, mut facts) }
+    for (index, uses) in used.indexes { if uses.any({ c => going.contains(c) }) && a.table.index(index) is .Some(k) { a.drop_index(mut d, k, mut drop, mut facts) } }
     for c in going { a.drop_sequences_of(mut d, c, .None, going, mut drop) }
     for c in going {
         let was = d.columns[c].clone()
@@ -302,23 +302,28 @@ fn Column.takes_from(c: Column, sequence: u32) -> bool { c.default is .Some(w) &
 /// The columns that expressions use: of generated columns by their places, and of indexes, with their other columns, by number.
 struct Uses { generated: Vec<(u32, Vec<u32>)>, indexes: Vec<(u32, Vec<u32>)> }
 
+/// By their names, because what's worked out leaves out what makes no difference.
+fn Table.columns_in(t: Table, w: Written) -> Vec<u32> fails { expr.Error } {
+    let out: Vec<u32> = []
+    for name in w.parse()?.columns_named() { if t.column(name) is .Some(c) { out.push(c) } }
+    out
+}
+
 fn Table.uses(t: Table) -> Uses fails { expr.Error } {
     let out = Uses { generated: [], indexes: [] }
     for i in 0..t.columns.len() {
         let .Some(w) = t.columns[i].generated else { continue }
-        let columns: Vec<u32> = []
-        for p in t.generated_in(i, w.view(), w.view().env(t.usual)?, false)?.tree.columns() { columns.push(p.column) }
-        out.generated.push((i.to_u32(), columns))
+        out.generated.push((i.to_u32(), t.columns_in(w.view())?))
     }
     for ix in t.indexes {
         let columns = ix.include.clone()
         for k in ix.keys {
             match k.of {
                 .Column(c) => columns.push(c)
-                .Expr(w) => for c in t.key_work(w)?.alone.columns() { columns.push(c) }
+                .Expr(w) => columns.append_move(t.columns_in(w)?)
             }
         }
-        if t.condition_work(ix)? is .Some(x) { for c in x.alone.columns() { columns.push(c) } }
+        if ix.condition is .Some(w) { columns.append_move(t.columns_in(w)?) }
         out.indexes.push((ix.id, columns))
     }
     out
@@ -341,8 +346,11 @@ fn Altering.add_identity(mut a: Altering, mut d: Defining, i: u64, r: sql.Constr
 fn Altering.set_identity(mut a: Altering, mut d: Defining, i: u64, options: sql.List<sql.SequenceOption>) fails { expr.Error } {
     let c = d.columns[i].clone()
     let .Some(x) = c.identity else { fail refused("55000", "column \"${c.name}\" of relation \"${d.table}\" is not an identity column") }
+    let chosen = false
     for k in 0..options.len {
         let .Generated { always } = d.ast.sequence_option(d.ast.item(options, k)).kind else { continue }
+        if chosen { fail refused("42601", "conflicting or redundant options") }
+        chosen = true
         d.columns[i].identity = .Some(Identity { always, ..x })
     }
     if x.sequence == 0 { fail unsupported("adding an identity and changing it in the same statement", 0) }
@@ -354,6 +362,18 @@ fn Altering.set_identity(mut a: Altering, mut d: Defining, i: u64, options: sql.
 fn Altering.rule_named(a: Altering, name: str) -> Option<u64> {
     for i in 0..a.table.rules.len() { if a.table.rules[i].name == name { return .Some(i) } }
     .None
+}
+
+/// A constraint on any of these columns. Foreign keys come first, because they may refer to the table itself, and then
+/// nobody else needs that key.
+fn Altering.rule_on(a: Altering, columns: [u32]) -> Option<u64> {
+    let other: Option<u64> = .None
+    for i in 0..a.table.rules.len() {
+        if !a.table.rules[i].columns.any({ c => columns.contains(c) }) { continue }
+        if a.table.rules[i].kind is .ForeignKey { return .Some(i) }
+        other = .Some(i)
+    }
+    other
 }
 
 fn Altering.not_null_rule(a: Altering, column: u64) -> Option<u64> {
@@ -421,7 +441,7 @@ fn Altering.drop_constraint(mut a: Altering, mut d: Defining, name: str, if_exis
             if d.columns[c].identity.is_some() { fail refused("42601", "column \"${d.columns[c].name}\" of relation \"${d.table}\" is an identity column") }
         }
     }
-    let drop = Dropped { what: "constraint ${sql.quoted(name)} on", cascade, dependents: [] }
+    let drop = Dropped { what: "constraint ${sql.quoted(name)} on", index: if r.index == 0 { "" } else { name.clone() }, cascade, dependents: [] }
     a.drop_rule(mut d, i, mut drop, mut facts)
     a.drops.push(drop)
 }

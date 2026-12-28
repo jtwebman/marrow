@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs the same CREATE, DROP and TRUNCATE statements with pkg/catalog and stock Postgres 19, and reports every difference.
+# Runs the same CREATE, ALTER, DROP, TRUNCATE and COMMENT statements with pkg/catalog and stock Postgres 19, and reports every difference.
 # Usage: scripts/ddl-diff.sh [SEED [COUNT]]
 #        scripts/ddl-diff.sh SEED COUNT save    prints the scripts with stock's answers for the normal tests: apps/ddl_diff/stock.txt (1 60)
 # Move saved output into place afterwards: redirecting it straight over a file empties that file first.
