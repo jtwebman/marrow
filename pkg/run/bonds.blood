@@ -1,0 +1,579 @@
+/// Keeps foreign keys while a statement changes rows.
+///
+/// A row that refers to another keeps that one's key (`Store.keep_key`), so nobody else can take it away before the
+/// transaction ends. That's done as soon as the row is there. If the other one isn't there yet, and for each key that goes
+/// or changes, something is added to the queue. Once the statement's own rows are done, that's worked off in the order it
+/// came: what it changes in turn (ON DELETE CASCADE) joins the end, so nothing here is deeper than one statement.
+namespace run
+
+/// A table that a foreign key leads to. It's held until the transaction ends.
+priv struct Kin {
+    shape: Shape
+    /// It was like this in a snapshot taken there.
+    checked_at: u64
+    /// Whether the running statement has made sure of that.
+    is_sure: bool
+    /// Nobody else may see it like this yet.
+    is_own: bool
+}
+
+/// Where to look for the row that a foreign key refers to.
+priv struct Tie {
+    /// The constraint, and its table's stamp when this was made.
+    rule: u32
+    stamp: u32
+    parent: u32
+    tree: store.Tree
+    /// The parts of the index's key, and which of the constraint's columns each is.
+    keys: Vec<Part>
+    order: Vec<u64>
+    /// Keys that this statement has found and kept.
+    seen: std.BTreeSet<Vec<u8>>
+}
+
+/// How many keys to remember, and how long they may be.
+priv const MOST_SEEN: u64 = 1024
+priv const LONGEST_SEEN: u64 = 128
+priv const SEEN_COST: u64 = 2 * LONGEST_SEEN
+
+/// A definition that's being looked up.
+priv struct Glance { at: store.Snapshot, reader: catalog.Reader }
+
+/// A key that's being kept.
+priv struct Keep { key: Vec<u8>, at: store.Snapshot, how: store.Keeping, is_kept: bool }
+
+@derive(Copy, Eq)
+priv enum Sort { Referring, Deleted, Changed }
+
+/// Something to look after once the statement's rows are done.
+priv struct Event {
+    sort: Sort
+    /// For a row that refers, its table and key. For a key that went, the table that had it.
+    table: u32
+    rule: u32
+    key: Vec<u8>
+    /// What the referenced columns had, and then what they have now.
+    values: Vec<types.Value>
+}
+
+priv const EVENT_HEAD: u64 = 9
+
+/// The statement that follows from a key's end, ready to run for one key after another.
+priv struct Sequel { rule: u32, sort: Sort, plan: Plan, takes_new: bool, weight: u64 }
+
+@derive(Copy)
+priv enum Bonding { Next, Check, Mind, Run }
+
+pub struct Bonds {
+    purse: Purse
+    /// For what it knows about tables between statements.
+    paid: u64
+    kin: Vec<Kin>
+    ties: Vec<Tie>
+    glance: Option<Glance>
+    keep: Option<Keep>
+    queue: Rack
+    place: Place
+    /// How many events about rows that refer are in the queue.
+    unsure: u64
+    doing: Bonding
+    event: Event
+    fresh: Option<store.Snapshot>
+    c: Current
+    body: Vec<u8>
+    is_turned: bool
+    sequels: Vec<Sequel>
+    sequel: u64
+    running: Vec<Run>
+}
+
+/// What the whole transaction keeps to, if it does.
+priv struct Ground { kept: Option<store.Snapshot>, until: u64 }
+
+fn Bonds.new() -> Bonds {
+    Bonds {
+        purse: Purse.new(0), paid: 0, kin: [], ties: [], glance: .None, keep: .None, queue: Rack.new(), place: Place.new(), unsure: 0, doing: .Next
+        event: Event { sort: .Referring, table: 0, rule: 0, key: [], values: [] }, fresh: .None, c: Current.new(), body: [], is_turned: false, sequels: [], sequel: 0, running: []
+    }
+}
+
+/// Before a statement that changes rows.
+fn Bonds.begin(mut b: Bonds, most_memory: u64) { b.purse.most = most_memory }
+
+fn Bonds.has_work(b: Bonds) -> bool { b.queue.count > b.place.done || !(b.doing is .Next) }
+
+/// The statement is over, however it went. What it knows about tables stays, if that isn't much.
+fn Bonds.close(mut b: Bonds, s: store.Store) {
+    if (try b.running.pop()) is .Ok(r) { r.close(s) }
+    if std.mem.take(mut b.glance) is .Some(g) { s.let_go(g.at) }
+    if std.mem.take(mut b.keep) is .Some(k) { s.let_go(k.at) }
+    b.let_go(s)
+    b.place.close(s, mut b.purse)
+    b.queue.close(s, mut b.purse)
+    b.purse.close(s)
+    b.purse = Purse.new(0)
+    b.sequels.clear()
+    b.unsure = 0
+    b.doing = .Next
+    b.c = Current.new()
+    b.body = []
+    b.event = Event { sort: .Referring, table: 0, rule: 0, key: [], values: [] }
+    let has_own = b.kin.any { k => k.is_own }
+    if has_own || b.weight() > MOST_KIN || !pay(s, mut b.paid, b.weight()) { b.forget(s) }
+    for i in 0..b.kin.len() { b.kin[i].is_sure = false }
+    for i in 0..b.ties.len() { b.ties[i].seen.clear() }
+}
+
+/// The most that stays with a session, which may do nothing for hours.
+priv const MOST_KIN: u64 = 16 << 10
+
+/// What it knows about tables, which stays with the session.
+fn Bonds.weight(b: Bonds) -> u64 {
+    let sum: u64 = 0
+    for k in b.kin { sum += k.shape.weight() }
+    for t in b.ties { sum += t.weight() }
+    sum
+}
+
+priv fn Tie.weight(t: Tie) -> u64 {
+    let sum = std.mem.size_of<Tie>() + 8 * t.order.len()
+    for k in t.keys { sum += std.mem.size_of<Part>() + k.shown.len() + k.by.weight() }
+    sum
+}
+
+priv fn Bonds.forget(mut b: Bonds, s: store.Store) {
+    b.kin = []
+    b.ties = []
+    let _ = pay(s, mut b.paid, 0)
+}
+
+/// The session is over, or somebody else's.
+fn Bonds.free(mut b: Bonds, s: store.Store) {
+    b.close(s)
+    b.forget(s)
+}
+
+priv fn Bonds.let_go(mut b: Bonds, s: store.Store) { if std.mem.take(mut b.fresh) is .Some(at) { s.let_go(at) } }
+
+// ---- the tables ----
+
+/// Holds a table and finds out what it's like now. Returns its place in `kin`. If it stops, do it again.
+priv fn Bonds.meet(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, id: u32, until: u64) -> u64 fails { store.Stop, expr.Error } {
+    let at: Option<u64> = .None
+    for i in 0..b.kin.len() { if b.kin[i].shape.table.id == id { at = .Some(i) } }
+    if at is .Some(i) && b.kin[i].is_sure { return i }
+    let _ = catalog.hold(s, mut t, id)?
+    if b.glance is .None { b.glance = .Some(Glance { at: s.snapshot(until), reader: catalog.Reader.new() }) }
+    let .Some(g) = std.mem.take(mut b.glance) else { fail .Again }
+    if at is .Some(i) && s.same_tables(b.kin[i].checked_at, g.at.at) && !t.has_changed_tables() {
+        b.kin[i].is_sure = true
+        s.let_go(g.at)
+        return i
+    }
+    let found = g.reader.table_at(s, mut w, store.View { at: g.at, txn: t.id }, id) catch {
+        e: expr.Error => {
+            s.let_go(g.at)
+            fail e
+        }
+        stop => {
+            b.glance = .Some(g)
+            fail stop
+        }
+    }
+    s.let_go(g.at)
+    let .Some(table) = found else { fail refused("XX001", "a foreign key leads to table $id, which is missing") }
+    b.purse.must(s, 3 * table.weight())?
+    let kin = Kin { shape: Shape.new(table)?, checked_at: g.at.at, is_sure: true, is_own: t.has_changed_tables() }
+    b.ties = b.ties.filter { x => x.parent != id }
+    if at is .Some(i) {
+        b.kin[i] = kin
+        return i
+    }
+    b.kin.push(kin)
+    b.kin.len() - 1
+}
+
+/// Finds out where the constraint at `rule` of a table looks for rows. Returns its place in `ties`.
+priv fn Bonds.tie(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, child: catalog.Table, rule: u64, until: u64) -> u64 fails { store.Stop, expr.Error } {
+    let r = child.rules[rule]
+    let .Some(f) = r.foreign else { fail damaged(child) }
+    let parent = b.meet(s, mut w, mut t, f.view().table, until)?
+    for i in 0..b.ties.len() { if b.ties[i].rule == r.id && b.ties[i].stamp == child.stamp { return i }
+    }
+    let made = tie_to(b.kin[parent].shape.table, r, f.view(), child.stamp)?
+    b.ties = b.ties.filter { x => x.rule != r.id }
+    b.ties.push(made)
+    b.ties.len() - 1
+}
+
+priv fn tie_to(parent: catalog.Table, r: catalog.Rule, f: catalog.Foreign, stamp: u32) -> Tie fails { expr.Error } {
+    let index: Option<Index> = .None
+    for x in parent.rules { if x.index == f.key && x.kind is .PrimaryKey | .Unique { index = .Some(Index.of_rule(parent, x)?) } }
+    for x in parent.indexes { if x.id == f.key { index = .Some(Index.of_index(parent, x, 0)?) } }
+    let .Some(ix) = index else { fail damaged(parent) }
+    let order: Vec<u64> = []
+    for k in ix.keys {
+        let .Column(c) = k.from else { fail damaged(parent) }
+        let had = order.len()
+        for i in 0..f.columns.len() { if f.columns[i] == c && order.len() == had { order.push(i) } }
+        if order.len() == had { fail damaged(parent) }
+    }
+    Tie { rule: r.id, stamp, parent: parent.id, tree: ix.tree ?? parent.tree, keys: ix.keys.clone(), order, seen: std.BTreeSet.new<Vec<u8>>() }
+}
+
+// ---- rows that refer ----
+
+/// The value of a key's column that equals this one, if its type has such a value.
+priv fn referred_value(v: types.Value, of: types.Type, env: types.Env) -> Option<types.Value> {
+    match expr.key_for(.Eq, v.clone(), of) {
+        .At { value, .. } => return .Some(value)
+        .Nothing => return .None
+        .Everything => ()
+    }
+    let .Some(from) = v.type_of() else { return .None }
+    let .Ok(there) = try v.cast(of, -1, false, env) else { return .None }
+    // These are compared as they are, and the one can say more than the other.
+    if from is .Date | .Timestamp | .Timestamptz && of is .Date | .Timestamp | .Timestamptz {
+        let .Ok(back) = try there.cast(from, -1, true, env) else { return .None }
+        if back != v { return .None }
+    }
+    .Some(there)
+}
+
+/// Whether these values, with a null among them, need no other row.
+priv fn refers_to_none(r: catalog.Rule, values: [types.Value]) -> bool {
+    let nulls: u64 = 0
+    for v in values { if v.is_null() { nulls += 1 } }
+    nulls > 0 && (nulls == values.len || !(r.foreign is .Some(f) && f.view().full))
+}
+
+/// Whether the row that these values refer to is there, and if so keeps its key. If it stops, do it again with the same
+/// values.
+priv fn Bonds.finds(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, tie: u64, values: [types.Value], g: Ground, env: types.Env) -> bool fails { store.Stop, expr.Error } {
+    let tree = b.ties[tie].tree
+    if b.keep is .None {
+        for v in values { if v.is_null() { return false } }
+        let key: Vec<u8> = []
+        for i in 0..b.ties[tie].keys.len() {
+            let k = b.ties[tie].keys[i].clone()
+            let v = values[b.ties[tie].order[i]]
+            let room = expr.heft(v)
+            if room > 0 { b.purse.charge(s, 2 * room)? }
+            let .Some(there) = referred_value(v, k.of, env) else { return false }
+            b.purse.push_key(s, mut key, there, k.order, k.by)?
+        }
+        b.purse.end_row()
+        if key.len() > store.node.max_key(s.page_size()) { return false }
+        if b.ties[tie].seen.contains(key) { return true }
+        b.keep = .Some(Keep { key, at: s.snapshot(g.until), how: store.Keeping.new(), is_kept: false })
+    }
+    let .Some(k) = std.mem.take(mut b.keep) else { fail .Again }
+    let is_there = k.find(s, mut w, mut t, tree, g) catch {
+        e: expr.Error => {
+            s.let_go(k.at)
+            fail e
+        }
+        stop => {
+            b.keep = .Some(k)
+            fail stop
+        }
+    }
+    s.let_go(k.at)
+    if is_there && k.key.len() <= LONGEST_SEEN {
+        if b.ties[tie].seen.len() >= MOST_SEEN { b.forget_seen() }
+        b.purse.must(s, SEEN_COST)?
+        let _ = b.ties[tie].seen.insert(k.key)
+    }
+    is_there
+}
+
+priv fn Bonds.forget_seen(mut b: Bonds) {
+    for i in 0..b.ties.len() {
+        b.purse.give(SEEN_COST * b.ties[i].seen.len())
+        b.ties[i].seen.clear()
+    }
+}
+
+/// A transaction that keeps to one snapshot must see the row there too: it can't refer to what it doesn't see, and what it
+/// sees may be gone.
+priv fn Keep.find(mut k: Keep, s: store.Store, mut w: store.Worker, mut t: store.Txn, tree: store.Tree, g: Ground) -> bool fails { store.Stop, expr.Error } {
+    if !k.is_kept {
+        let is_there = s.keep_key(mut w, mut t, tree, k.key, k.at, mut k.how)?
+        if g.kept is .None { return is_there }
+        k.is_kept = is_there
+    }
+    let .Some(kept) = g.kept else { return k.is_kept }
+    let body: Vec<u8> = []
+    let is_seen = s.read(mut w, store.View { at: kept, txn: t.id }, tree, k.key, mut body)?
+    if is_seen && !k.is_kept { fail lost_to("delete") }
+    is_seen
+}
+
+/// Looks after a new row, or one whose columns of the constraint changed. If it stops, do it again with the same one.
+fn Bonds.refer(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, child: catalog.Table, rule: u64, values: [types.Value], row_key: [u8], sight: Sight, env: types.Env) fails { store.Stop, expr.Error } {
+    if refers_to_none(child.rules[rule], values) { return }
+    let i = b.tie(s, mut w, mut t, child, rule, sight.until)?
+    if b.finds(s, mut w, mut t, i, values, Ground { kept: sight.kept(), until: sight.until }, env)? { return }
+    // Nothing that follows from this statement can bring the other row.
+    if b.doing is .Next && child.referrers.is_empty() {
+        let parent = b.meet(s, mut w, mut t, b.ties[i].parent, sight.until)?
+        fail refers_to_nothing(child, child.rules[rule], b.kin[parent].shape.table, values, env)
+    }
+    b.add(s, .Referring, child.id, child.rules[rule].id, row_key, [])?
+    b.unsure += 1
+}
+
+/// A row has another key now, and what's in the queue may only know the old one.
+fn Bonds.follow(mut b: Bonds, s: store.Store, child: catalog.Table, rule: u64, row_key: [u8]) fails { store.Stop, expr.Error } {
+    b.add(s, .Referring, child.id, child.rules[rule].id, row_key, [])?
+    b.unsure += 1
+}
+
+// ---- keys that go ----
+
+/// Rows may refer to a key that's no longer there: `values` are what its columns had, and what they have now unless the
+/// row was deleted. If it stops, do it again with the same ones.
+fn Bonds.lose(mut b: Bonds, s: store.Store, parent: u32, rule: u32, values: [types.Value], deleted: bool) fails { store.Stop, expr.Error } {
+    b.forget_seen()
+    b.add(s, if deleted { .Deleted } else { .Changed }, parent, rule, [], values)?
+}
+
+priv fn Bonds.add(mut b: Bonds, s: store.Store, sort: Sort, table: u32, rule: u32, key: [u8], values: [types.Value]) fails { store.Stop, expr.Error } {
+    let head: Vec<u8> = [match sort { .Referring => 0u8, .Deleted => 1, .Changed => 2 }]
+    head.push_u32_le(table)
+    head.push_u32_le(rule)
+    head.push_bytes(key)
+    b.queue.add(s, mut b.purse, head, values)?
+}
+
+/// Whether a value was replaced by one that looks different, even if it's equal: `1.0` and `1.00`.
+fn Bonds.differs(mut b: Bonds, s: store.Store, old: types.Value, new: types.Value) -> bool fails { expr.Error } {
+    if old != new { return true }
+    if !(old is .Numeric(_) | .Float4(_) | .Float8(_) | .Bpchar(_) | .Interval(_) | .Array(_) | .Jsonb(_)) { return false }
+    b.purse.brace(s, old.stored_len() + new.stored_len())?
+    let (x, y): (Vec<u8>, Vec<u8>) = ([], [])
+    old.push_stored(mut x)
+    new.push_stored(mut y)
+    x != y
+}
+
+// ---- once the statement's own rows are done ----
+
+/// Brings the answer to what `.Inquires` told.
+fn Bonds.answer(mut b: Bonds, v: types.Value) { if b.running.len() > 0 { b.running[0].answer(v) } }
+
+/// Works off the queue. It gives no rows.
+fn Bonds.step(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, kept: Option<store.Snapshot>, until: u64, numbers: RowNumbers, env: types.Env) -> Outcome {
+    try { b.work_off(s, mut w, mut t, Ground { kept, until }, numbers, env)? } catch {
+        e: expr.Error => .Refused { error: e }
+        stop => .Stopped { stop }
+    }
+}
+
+priv fn Bonds.work_off(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, g: Ground, numbers: RowNumbers, env: types.Env) -> Outcome fails { store.Stop, expr.Error } {
+    let turns: u64 = 0
+    loop {
+        match b.doing {
+            .Next => {
+                if turns == A_TURN || b.purse.is_tired() { fail .Again }
+                turns += 1
+                b.let_go(s)
+                b.purse.end_row()
+                if !b.turn_to_next(s)? { return .Done { count: 0 } }
+                b.doing = if b.event.sort is .Referring { .Check } else { .Mind }
+            }
+            .Check => {
+                b.check(s, mut w, mut t, g, env)?
+                b.unsure -= 1
+                b.doing = .Next
+            }
+            .Mind => b.doing = if b.mind(s, mut w, mut t, g, env)? { .Run } else { .Next }
+            .Run => {
+                let out = b.go_on(s, mut w, mut t, g, numbers)
+                let .Done { count } = out else { return out }
+                if b.sequels[b.sequel].plan is .Edit(e) && e.errand is .Refuses && count > 0 { fail b.still_referred(s, mut w, mut t, g, env)? }
+                b.doing = .Next
+            }
+        }
+    }
+}
+
+priv fn Bonds.turn_to_next(mut b: Bonds, s: store.Store) -> bool fails { store.Stop, expr.Error } {
+    if !b.queue.next(s, mut b.place, mut b.purse)? { return false }
+    let record = b.queue.record(b.place)
+    let head = key_in(record)
+    b.event.sort = match head[0] { 0 => .Referring, 1 => .Deleted, _ => .Changed }
+    b.event.table = std.bytes.load_u32_le(head, 1)
+    b.event.rule = std.bytes.load_u32_le(head, 5)
+    b.event.key.clear()
+    b.event.key.push_bytes(head[EVENT_HEAD..])
+    b.purse.read(s, record, mut b.event.values)?
+    b.is_turned = false
+    true
+}
+
+/// A row that referred to nothing: it may be gone, refer to something else, or the other row has come.
+priv fn Bonds.check(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, g: Ground, env: types.Env) fails { store.Stop, expr.Error } {
+    let at = b.meet(s, mut w, mut t, b.event.table, g.until)?
+    let shape = b.kin[at].shape.clone()
+    let rule = place_of_rule(shape.table, b.event.rule)?
+    if b.fresh is .None { b.fresh = .Some(s.snapshot(g.until)) }
+    let .Some(fresh) = b.fresh else { fail .Again }
+    let v = store.View { at: fresh, txn: t.id }
+    if !b.is_turned {
+        if !s.read(mut w, v, shape.table.tree, b.event.key, mut b.body)? { return }
+        b.c.turn_to(shape, b.event.key, shape.key.len() > 0)?
+        b.is_turned = true
+        b.event.values = b.c.values(s, v, shape, b.body, shape.table.rules[rule].columns, mut b.purse) catch {
+            e => {
+                b.is_turned = false
+                fail e
+            }
+        }
+    }
+    let values = b.event.values.clone()
+    if refers_to_none(shape.table.rules[rule], values) { return }
+    let tie = b.tie(s, mut w, mut t, shape.table, rule, g.until)?
+    if b.finds(s, mut w, mut t, tie, values, g, env)? { return }
+    let parent = b.meet(s, mut w, mut t, b.ties[tie].parent, g.until)?
+    fail refers_to_nothing(shape.table, shape.table.rules[rule], b.kin[parent].shape.table, values, env)
+}
+
+priv fn place_of_rule(t: catalog.Table, id: u32) -> u64 fails { expr.Error } {
+    for i in 0..t.rules.len() { if t.rules[i].id == id { return i } }
+    fail damaged(t)
+}
+
+/// A key is gone. Gets the statement ready that looks after the rows that refer to it. False if there's no need.
+priv fn Bonds.mind(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, g: Ground, env: types.Env) -> bool fails { store.Stop, expr.Error } {
+    let (rule, sort) = (b.event.rule, b.event.sort)
+    let parent = b.meet(s, mut w, mut t, b.event.table, g.until)?
+    let table: Option<u32> = .None
+    for r in b.kin[parent].shape.table.referrers { if r.rule == rule { table = .Some(r.table) } }
+    let .Some(other) = table else { fail damaged(b.kin[parent].shape.table) }
+    let at = b.meet(s, mut w, mut t, other, g.until)?
+    let child = b.kin[at].shape.table.clone()
+    let place = place_of_rule(child, rule)?
+    let .Some(f) = child.rules[place].foreign else { fail damaged(child) }
+    let how = if sort is .Deleted { f.view().on_delete } else { f.view().on_update }
+    let old = b.event.values[..f.view().columns.len()].to_vec()
+    // Another row may have the key now.
+    if how is .NoAction {
+        let tie = b.tie(s, mut w, mut t, child, place, g.until)?
+        if b.finds(s, mut w, mut t, tie, old, Ground { kept: .None, until: g.until }, env)? { return false }
+    }
+    let i = b.sequel_for(s, child, place, b.kin[parent].shape.table.clone(), sort, env)?
+    b.sequel = i
+    b.fresh = .Some(s.snapshot(g.until))
+    let params = if b.sequels[i].takes_new { b.event.values.clone() } else { old }
+    b.running.push(Run.new(b.sequels[i].plan, With { params, env: env.clone(), most_memory: b.purse.most })?)
+    true
+}
+
+priv fn Bonds.go_on(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, g: Ground, numbers: RowNumbers) -> Outcome {
+    let (.Ok(run), .Some(at)) = (try b.running.pop(), b.fresh) else { return .Done { count: 0 } }
+    let sight = Sight { at, is_kept: g.kept.is_some(), until: g.until, base: g.kept }
+    let sequels = std.mem.take(mut b.sequels)
+    let none = Batch.new()
+    let out = run.step(s, mut w, mut t, sight, sequels[b.sequel].plan, numbers, mut b, mut none)
+    b.sequels = sequels
+    if out is .Done { .. } { run.close(s) } else { b.running.push(run) }
+    out
+}
+
+priv fn Bonds.still_referred(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, g: Ground, env: types.Env) -> expr.Error fails { store.Stop, expr.Error } {
+    let parent = b.meet(s, mut w, mut t, b.event.table, g.until)?
+    let of = b.kin[parent].shape.table.clone()
+    for r in of.referrers {
+        if r.rule != b.event.rule { continue }
+        let at = b.meet(s, mut w, mut t, r.table, g.until)?
+        let child = b.kin[at].shape.table
+        return referred_to(of, r.columns, child, child.rules[place_of_rule(child, r.rule)?], b.event.sort, b.event.values[..r.columns.len()], env)
+    }
+    damaged(of)
+}
+
+// ---- the statements that follow ----
+
+/// Finds or makes the plan for what a constraint does. Returns its place in `sequels`.
+priv fn Bonds.sequel_for(mut b: Bonds, s: store.Store, child: catalog.Table, rule: u64, parent: catalog.Table, sort: Sort, env: types.Env) -> u64 fails { expr.Error } {
+    let id = child.rules[rule].id
+    for i in 0..b.sequels.len() { if b.sequels[i].rule == id && b.sequels[i].sort == sort { return i } }
+    let (most, had): (u64, u64) = (TO_PLAN, 0)
+    loop {
+        b.purse.must(s, most - had)?
+        match try make_sequel(child, rule, parent, sort, types.Env { most, ..env.clone() }) {
+            .Ok(x) => {
+                b.purse.give(most - std.num.min(most, x.weight))
+                b.sequels.push(x)
+                return b.sequels.len() - 1
+            }
+            .Err(e) => if e.code != "53200" { fail e }
+        }
+        had = most
+        most *= 4
+    }
+}
+
+priv fn make_sequel(child: catalog.Table, rule: u64, parent: catalog.Table, sort: Sort, env: types.Env) -> Sequel fails { expr.Error } {
+    let r = child.rules[rule]
+    let .Some(f) = r.foreign else { fail damaged(child) }
+    let how = if sort is .Deleted { f.view().on_delete } else { f.view().on_update }
+    let takes_new = how is .Cascade && sort is .Changed
+    let known: Vec<Option<types.Type>> = []
+    for c in f.view().columns { known.push(.Some(parent.columns[c].of)) }
+    if takes_new { for c in f.view().columns { known.push(.Some(parent.columns[c].of)) } }
+    let text = sequel_text(child, r, f.view(), parent, how, takes_new)
+    let ast = try { sql.parse(text)? } catch { sql.Error { message, .. } => fail refused("XX000", "a foreign key's own statement: $message") }
+    let .Edit(e) = plan(ast, ast.statements[0].stmt, .Some(child.clone()), Sources {}, expr.Params.of(known), env, [])? else { fail damaged(child) }
+    e.errand = match how { .NoAction | .Restrict => .Refuses, .SetDefault => .Refers, _ => .None }
+    let p: Plan = .Edit(e)
+    Sequel { rule: r.id, sort, takes_new, weight: p.weight(), plan: p }
+}
+
+/// `$1` and so on are what the referenced columns had, and after those come what they have now.
+priv fn sequel_text(child: catalog.Table, r: catalog.Rule, f: catalog.Foreign, parent: catalog.Table, how: sql.KeyAction, takes_new: bool) -> str {
+    let name = sql.quoted(child.name)
+    let sets: Vec<str> = []
+    for i in 0..r.columns.len() {
+        if f.sets.len() > 0 && !takes_new && !f.sets.contains(r.columns[i]) { continue }
+        let column = sql.quoted(child.columns[r.columns[i]].name)
+        sets.push(match how { .SetNull => "$column = null", .SetDefault => "$column = default", _ => "$column = $$${r.columns.len() + i + 1}" })
+    }
+    let tests: Vec<str> = []
+    for i in 0..r.columns.len() {
+        let c = child.columns[r.columns[i]]
+        let to = parent.columns[f.columns[i]].of
+        // Text and `bpchar` would be compared as text.
+        let column = if to is .Bpchar && !(c.of is .Bpchar) { "${sql.quoted(c.name)}::bpchar" } else { sql.quoted(c.name) }
+        tests.push("$column = $$${i + 1}")
+    }
+    let which = std.text.join(tests, " and ")
+    if how is .Cascade && takes_new || how is .SetNull | .SetDefault { "update $name set ${std.text.join(sets, ", ")} where $which" } else { "delete from $name where $which" }
+}
+
+// ---- what to say ----
+
+priv fn shown_columns(t: catalog.Table, columns: [u32], values: [types.Value], env: types.Env) -> str {
+    let (names, texts): (Vec<str>, Vec<str>) = ([], [])
+    for c in columns { names.push(t.columns[c].name.clone()) }
+    for v in values { texts.push(if v.is_null() { "null" } else { v.to_text(env) }) }
+    "(${std.text.join(names, ", ")})=(${std.text.join(texts, ", ")})"
+}
+
+priv fn refers_to_nothing(child: catalog.Table, r: catalog.Rule, parent: catalog.Table, values: [types.Value], env: types.Env) -> expr.Error {
+    let e = refused("23503", "insert or update on table \"${child.name}\" violates foreign key constraint \"${r.name}\"")
+    let has_null = false
+    for v in values { has_null = has_null || v.is_null() }
+    e.detail = if has_null { "MATCH FULL does not allow mixing of null and nonnull key values." } else { "Key ${shown_columns(child, r.columns, values, env)} is not present in table \"${parent.name}\"." }
+    e.about = [expr.About { schema: child.schema.clone(), table: child.name.clone(), constraint: r.name.clone() }]
+    e
+}
+
+priv fn referred_to(parent: catalog.Table, columns: [u32], child: catalog.Table, r: catalog.Rule, sort: Sort, values: [types.Value], env: types.Env) -> expr.Error {
+    let restricts = r.foreign is .Some(f) && (if sort is .Deleted { f.view().on_delete } else { f.view().on_update }) is .Restrict
+    let e = refused(if restricts { "23001" } else { "23503" }, "update or delete on table \"${parent.name}\" violates ${if restricts { "RESTRICT setting of " } else { "" }}foreign key constraint \"${r.name}\" on table \"${child.name}\"")
+    e.detail = "Key ${shown_columns(parent, columns, values, env)} is ${if restricts { "" } else { "still " }}referenced from table \"${child.name}\"."
+    e.about = [expr.About { schema: child.schema.clone(), table: child.name.clone(), constraint: r.name.clone() }]
+    e
+}
