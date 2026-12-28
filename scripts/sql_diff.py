@@ -1026,6 +1026,12 @@ def allowed(statement, a, b, before, script):
         return "queries don't wait for TRUNCATE"
     if a == "waits" and b.startswith("err\t40P01") and re.search(r"\bfor share\b", script) and who_waits(before, script):
         return "a deadlock with one of several that share a row is told at once"
+    if any(x.startswith("err\t40P01") and re.search(r"\t@\d\terr\t40P01", y) for x, y in ((a, b), (b, a))):
+        return "either of those that wait for each other is told"
+    if "nullable side of an outer join" in b and a.startswith("ok") and re.search(r"\bwhere\b.*\bexists \(", statement):
+        return "an outer join that only an EXISTS makes a plain one"
+    if "nullable side of an outer join" in a and b.startswith("ok\tSELECT 0"):
+        return "a query that can't give rows isn't looked at any further"
     if key_share_met_a_commit(a, b, before, script):
         return "FOR KEY SHARE gives the newest row, though it didn't have to wait for it"
     if a.startswith("err") and b.startswith("err") and any(re.match(r"err\t0A000\tFOR [A-Z ]+ (is not allowed with|cannot be applied to) ", x) for x in (a, b)):
@@ -1082,10 +1088,6 @@ def allowed(statement, a, b, before, script):
         # Stock takes a second kind of lock on the table, behind others who queue for it.
         if a.startswith("err\t40P01") and b.startswith(("ok", "err\t23505")):
             return "whoever holds a table needs nothing more"
-        if b.startswith("err\t40P01") and "\t@" in a:
-            return "stock lets others go first who wait for a table"
-        if a.startswith("err\t40P01") and b == "waits":
-            return "a deadlock that shows once others are gone"
         if "pg_class_relname_nsp_index" in a and "err\t42P07" in b:
             return "a name that was taken meanwhile"
         if a.startswith("err\t22003") and b.startswith("ok") and re.match("insert|update", statement) and re.search(r"create .*index .* where .* and ", script):

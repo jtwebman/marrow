@@ -56,7 +56,7 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 - **A row stays the same one when its key changes.** If a row is deleted and another is put under the same key, that's another row.
 - **Errors undo the statement.** Outside a transaction block that's everything. Inside one, the block can only be rolled back, or go back to a savepoint.
 - **`RETURNING`** tells about each row as soon as it's changed. It can name the row before and after the change as `old` and `new`, as in Postgres 18 and later. When the client's batch is full the statement pauses, and changes the rest once there's room.
-- **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`.
+- **Deadlocks** are found the moment the circle closes, and the one that closed it gets `40P01`. If there's only a circle because someone lines up for a table behind another who waits for it, that one goes first instead, as in Postgres.
 
 ### `ON CONFLICT`
 
@@ -271,6 +271,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `DISTINCT ON (2)` where output 2 is there twice, and `ORDER BY` names it by what it is | `42P10`, because it takes the first of them for `ORDER BY` | Works |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
 | `SELECT .. FROM (SELECT .. FOR UPDATE) x WHERE ..`, or a query in `FROM` with an `ORDER BY` or `WITH`: which rows are held | Those that meet the outer `WHERE` too, if there's no `LIMIT` inside | All that the inner query gives |
+| `FOR UPDATE` and the like of a table that an outer join may fill with nulls, if only an `EXISTS` in the `WHERE` drops those rows | Works | `0A000`, as without the `EXISTS` |
 | `FOR KEY SHARE`, read committed: a row's other columns were changed, and that was committed after the statement began | Gives the new row if it had to wait for it, and otherwise the one before | Always the new one |
 | `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` or deleted it | Waits all the same | Fails or skips it |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
@@ -292,8 +293,6 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Repeatable read: another transaction made or dropped an index of a table after the snapshot, and this one changes the table | Works | `40001` |
 | `DROP INDEX` while another transaction has read the table | Waits for it | Drops it. The other goes on with its snapshot |
 | A transaction that made or dropped an index changes the table, while others queue for it | Takes another lock behind them, and may get `40P01` | Has all it needs, and goes on |
-| Someone waits for a table that several others hold, and one of those waits for them | `40P01` at once | `40P01` as soon as the holders that aren't part of the circle are done, because it waits for one at a time |
-| `DROP INDEX` waits for a table, and someone who uses the table already needs a row of a third one who queues behind it | Lets the third one go first | `40P01` for one of them |
 | Going back to a savepoint, or a mistake after one, when a table was locked, changed, emptied, dropped or got an index since | Lets go of the table | Holds the table until the transaction ends |
 | `GROUP BY` or `DISTINCT` where equal values look different, such as `1.0` and `1.00` | Shows any of them | So do we, but it may be another |
 | A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours, but not on memory, unless something like `LIMIT` or `EXISTS` stops a join early: one that sorts has read both sides by then. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |

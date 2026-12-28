@@ -580,7 +580,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3e Fast subqueries
 - status: todo
 - deps: S6-3
-- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`, also into those that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). `Tree.merge` (`pkg/expr/merge.blood`) makes one query of two, so far only for `FOR UPDATE`. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. Then `(a, b) IN (..)` and aggregates of the query around.
+- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`, also into those that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). `Tree.merge` (`pkg/expr/merge.blood`) makes one query of two, so far only for `FOR UPDATE`. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. Then `(a, b) IN (..)` and aggregates of the query around.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
@@ -705,9 +705,9 @@ Before step 5, because everything should work before we test connections and spe
 - done when: they do what stock's do, in the order the rows come, also when the statement fails or is undone.
 
 ### S2-10b Tables: lining up without a deadlock
-- status: todo
+- status: done
 - deps: S6-8e
-- do: a statement that lines up behind a `DROP`, `CREATE INDEX` or `TRUNCATE` that waits can be in a circle only because of the line, and one of them gets `40P01`. Postgres lets it go first. `Waits` does that for advisory locks (`is_stuck_in_line`); let `Locks` use it too.
+- note: `Waits` sees who holds a table and who's in the line for it as it is at the moment (`Lacks.Table`, `pkg/store/waits.blood`), as for advisory locks. Someone who waits only for their turn, and because of that in a circle, goes out of turn (`Store.lock`). It also finds a deadlock at once with any of several holders.
 - done when: schedules of three sessions that change a table and its rows give no deadlock that stock doesn't.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
