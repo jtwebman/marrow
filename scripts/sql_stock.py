@@ -70,7 +70,7 @@ KINDS = ["", "any", "all", "distinct", "not-distinct", "nullif", "in", "like", "
          "between", "not-between", "between-symmetric", "not-between-symmetric"]
 TAGS = ["ANY", "ALL", "DISTINCT", "NOT_DISTINCT", "NULLIF", "IN", "LIKE", "ILIKE", "SIMILAR",
         "BETWEEN", "NOT_BETWEEN", "BETWEEN_SYM", "NOT_BETWEEN_SYM"]
-DROPPED = {"42": "drop-table", "37": "drop-schema"}
+DROPPED = {"42": "drop-table", "37": "drop-schema", "38": "drop-sequence"}
 SESSION = ["current_date", "current_time", "current_time", "current_timestamp", "current_timestamp",
            "localtime", "localtime", "localtimestamp", "localtimestamp", "current_role", "current_user",
            "user", "session_user", "current_catalog", "current_schema"]
@@ -462,6 +462,22 @@ def settings(label, items):
     return labelled(label, "(" + " ".join(out) + ")" if out else "")
 
 
+def sequence_options(items):
+    out = []
+    for d in items or []:
+        name, arg = d["defname"], d["arg"]
+        if name == "cycle":
+            name, arg = "cycle" if arg == "true" else "no-cycle", ""
+        elif name in ("logged", "unlogged"):
+            raise Unknown(name)
+        elif isinstance(arg, dict):
+            arg = type_name(arg)
+        elif isinstance(arg, list):
+            arg = names(arg)
+        out.append(group(name, arg) + at(d))
+    return out
+
+
 def constraint(c):
     kind = int(c["contype"])
     keys = name_list(c["keys"]) if c["keys"] else ""
@@ -481,6 +497,11 @@ def constraint(c):
         rule = "primary-key" + keys
     elif kind == 7:
         rule = "unique" + keys + (" :nulls-not-distinct" if c["nulls_not_distinct"] == "true" else "")
+    elif kind == 3:
+        rule = " ".join(["identity", ":always"][: 2 if c["generated_when"] in ("a", "97") else 1] + sequence_options(c["options"]))
+        return group("constraint", ":name " + word(c["conname"]) if c["conname"] is not None else "", rule) + at(c)
+    elif kind == 4:
+        rule = "generated " + (":stored " if c["generated_kind"] in ("s", "115") else "") + expr(c["raw_expr"])
     else:
         raise Unknown("constraint")
     return group("constraint", ":name " + word(c["conname"]) if c["conname"] is not None else "", rule,
@@ -543,9 +564,10 @@ def statement(n):
     if kind == "SELECTSTMT":
         return select(n)
     if kind == "INSERTSTMT":
-        if n["onConflictClause"] or n["override"] != "0":
+        if n["onConflictClause"]:
             raise Unknown("on conflict")
         return group("insert", table(n["relation"]), column_places(n["cols"]) if n["cols"] else "",
+                     ["", ":overriding-user", ":overriding-system"][int(n["override"])],
                      select(n["selectStmt"]) if n["selectStmt"] else "", returning(n["returningClause"]))
     if kind == "UPDATESTMT":
         sets, i, items = [], 0, n["targetList"]
@@ -569,6 +591,12 @@ def statement(n):
             how = int(role["roletype"])
             role = ":owner " + (word(role["rolename"]) if how == 0 else ["", "CURRENT_ROLE", "CURRENT_USER", "SESSION_USER", "PUBLIC"][how])
         return group("create-schema", word(n["schemaname"]) if n["schemaname"] is not None else "", role, flag(n["if_not_exists"], "if-not-exists"))
+    if kind == "CREATESEQSTMT":
+        if n["ownerId"] != "0" or n["for_identity"] != "false":
+            raise Unknown("sequence")
+        return group("create-sequence", table(n["sequence"]), flag(n["if_not_exists"], "if-not-exists"), *sequence_options(n["options"]))
+    if kind == "ALTERSEQSTMT":
+        return group("alter-sequence", table(n["sequence"]), flag(n["missing_ok"], "if-exists"), *sequence_options(n["options"]))
     if kind == "DROPSTMT":
         what = DROPPED.get(n["removeType"])
         if not what:
