@@ -3,6 +3,7 @@
 app.py CONNECTION_STRING
 """
 import datetime as dt
+import enum
 import sys
 import threading
 import uuid
@@ -12,6 +13,7 @@ import psycopg
 from psycopg.types.json import Json, Jsonb
 from psycopg import sql
 from psycopg.rows import class_row, dict_row, namedtuple_row
+from psycopg.types.enum import EnumInfo, register_enum
 
 UTC = dt.timezone.utc
 where = sys.argv[1]
@@ -28,6 +30,12 @@ def failing(f, *args, **more):
     except psycopg.Error as e:
         d = e.diag
         print(type(e).__name__, d.sqlstate, d.message_primary, d.message_detail, d.message_hint, d.statement_position, d.context if "COPY" in (d.context or "") else None)
+
+
+class Mood(enum.Enum):
+    SAD = "sad"
+    OK = "so so"
+    HAPPY = "it's \u00fcber, {good}"
 
 
 VALUES = {
@@ -122,6 +130,51 @@ with psycopg.connect(where, autocommit=True) as conn:
     failing(conn.execute, "insert into posts values (4, null)")
     conn.execute("drop table posts")
 
+    step("an enum")
+    conn.execute("drop table if exists days")
+    conn.execute("drop type if exists mood")
+    conn.execute(sql.SQL("create type mood as enum ({})").format(sql.SQL(", ").join(sql.Literal(m.value) for m in Mood)))
+    conn.execute("create table days (id int primary key, felt mood not null default 'so so', all_day mood[], check (felt <> 'sad' or id < 100))")
+    print(conn.execute("insert into days values (1, %s, %s), (2, default, null) returning felt, all_day", ["sad", ["sad", None, "it's \u00fcber, {good}"]]).fetchall())
+    info = EnumInfo.fetch(conn, "mood")
+    print(info.name, info.labels, info.oid > 0, info.array_oid > 0, info.regtype)
+    register_enum(info, conn, Mood, mapping={m: m.value for m in Mood})
+    for binary in (False, True):
+        mark = "%b" if binary else "%s"
+        ask = lambda q, *a: print(q, conn.execute(q, a, binary=binary).fetchall())
+        for m in Mood:
+            ask("insert into days values ((select max(id) + 1 from days), " + mark + ", " + mark + ") returning felt, all_day", m, [Mood.HAPPY, m])
+        ask("select id, felt from days where felt > %s order by felt desc, id", Mood.SAD)
+        ask("select id from days where felt = any (%s) order by id", [Mood.SAD, Mood.OK])
+        ask("select id from days where %s = any (all_day) order by id", Mood.OK)
+        ask("select felt, count(*), max(all_day) from days group by felt order by felt")
+        ask("select enum_range(null::mood), max(felt), felt::text from days group by felt order by felt limit 1")
+        ask("update days set felt = %s, all_day = all_day || %s where id = 2 returning old.felt, new.felt, all_day", Mood.HAPPY, Mood.SAD)
+        ask("select %s::mood < %s::mood", Mood.HAPPY, Mood.OK)
+    for i in range(8):
+        print(conn.execute("select felt from days where id = %s", [i], prepare=True).fetchall(), end=" ")
+    print()
+    failing(conn.execute, "insert into days values (50, %s)", ["glad"])
+    failing(conn.execute, "insert into days values (200, %s)", [Mood.SAD])
+    failing(conn.execute, "select id from days where felt = %s::text", ["sad"])
+    for binary in ("", " (format binary)"):
+        with conn.cursor() as cur:
+            with cur.copy("copy days (id, felt) from stdin" + binary) as copy:
+                copy.set_types(["int4", "mood"])
+                for i, m in enumerate(Mood):
+                    copy.write_row((20 + i, m))
+            with cur.copy("copy (select id, felt, all_day from days order by id desc limit 5) to stdout" + binary) as copy:
+                copy.set_types(["int4", "mood", "mood[]"])
+                print(list(copy.rows()))
+        conn.execute("delete from days where id >= 20")
+    conn.execute("alter type mood add value 'glad' before 'so so'")
+    conn.execute("alter type mood rename value 'sad' to 'blue'")
+    print(EnumInfo.fetch(conn, "mood").labels, conn.execute("insert into days values (60, 'glad'), (61, 'blue') returning felt::text").fetchall())
+    failing(conn.execute, "drop type mood")
+    conn.execute("drop type mood cascade")
+    print(conn.execute("select * from days order by id limit 2").fetchall(), EnumInfo.fetch(conn, "mood"))
+    conn.execute("drop table days")
+
     step("xid only takes its own")
     conn.execute("create table marks (x xid)")
     failing(conn.execute, "insert into marks values (%s)", [7])
@@ -207,6 +260,51 @@ with psycopg.connect(where) as conn:
     print(conn.execute("select count(*) from people").fetchone())
     failing(conn.execute, "delete from people")
     conn.rollback()
+
+with psycopg.connect(where) as conn:
+    step("named cursors")
+    for binary in (False, True):
+        with conn.cursor("some", binary=binary) as cur:
+            cur.itersize = 7
+            cur.execute("select id, name, score from people where id < %s order by id", [30])
+            print([(c.name, c.type_code) for c in cur.description], cur.rowcount)
+            print(cur.fetchone(), cur.fetchmany(3), cur.rownumber)
+            conn.execute("update people set name = name || '!' where id < 10")
+            print([r[0] for r in cur], cur.fetchone())
+    with conn.cursor("back", scrollable=True, row_factory=dict_row) as cur:
+        cur.execute("select id, name from people order by id")
+        print(cur.fetchmany(2))
+        cur.scroll(10)
+        print(cur.fetchone())
+        cur.scroll(-5)
+        print(cur.fetchone())
+        cur.scroll(0, mode="absolute")
+        print(cur.fetchmany(2), len(cur.fetchall()))
+    with conn.cursor("onward", scrollable=False) as cur:
+        cur.execute("select id from people order by id")
+        failing(cur.scroll, -1)
+    conn.rollback()
+    held = conn.cursor("held", withhold=True)
+    held.execute("select id from people order by id")
+    print(held.fetchmany(3))
+    conn.commit()
+    conn.execute("delete from people where id > 100")
+    print(held.fetchmany(3), len(held.fetchall()))
+    print(conn.execute("select name, is_holdable, is_scrollable from pg_cursors order by name").fetchall())
+    held.close()
+    print(conn.execute("select count(*) from pg_cursors").fetchone())
+    conn.rollback()
+    failing(conn.cursor("wrong").execute, "select nope from people")
+    conn.rollback()
+    gone = conn.cursor("gone")
+    gone.execute("select id from people")
+    conn.commit()
+    failing(gone.fetchone)
+    conn.rollback()
+    with conn.transaction():
+        with conn.cursor("odd name; \"quoted\"") as cur:
+            cur.execute("select 1")
+            print(cur.fetchall())
 
 with psycopg.connect(where, autocommit=True) as conn:
     step("COPY")

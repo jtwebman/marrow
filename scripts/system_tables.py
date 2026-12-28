@@ -22,6 +22,8 @@ OWN = """pg_class pg_attribute pg_namespace pg_index pg_constraint pg_attrdef pg
     pg_extension pg_foreign_table pg_foreign_server pg_foreign_data_wrapper pg_user_mapping pg_partitioned_table
     pg_statistic_ext pg_publication pg_publication_rel pg_publication_namespace pg_subscription pg_event_trigger
     pg_seclabel pg_shseclabel pg_default_acl pg_init_privs pg_db_role_setting""".split()
+# Views about the session itself, whose rows it makes when they're read.
+VIEWS = ["pg_prepared_statements", "pg_cursors"]
 # Tables with the same rows in every database, and which of them.
 FIXED = {
     "pg_type": f"typname::text = any (array{TYPES + PSEUDO}) and typnamespace = 11",
@@ -47,29 +49,30 @@ def main():
     with psycopg.connect("host=127.0.0.1 user=postgres dbname=postgres") as conn:
         ask = lambda sql: conn.execute(sql).fetchall()
         out = [NOTICE + "namespace catalog", "",
-               "/// A table of `pg_catalog`: its columns as `name type`, with `!` behind those that are never null, and its rows, one a",
-               "/// line, with `|` between values and `~` for null.",
-               "priv struct StockTable { name: str, id: u32, columns: str, rows: str }", ""]
+               "/// A table of `pg_catalog`: its columns as `name type`, with `!` behind those that are never null and `~` behind",
+               "/// those that sort by language, and its rows, one a",
+               "/// line, with `|` between values and `~` for null. A view shows something of the session that reads it.",
+               "priv struct StockTable { name: str, id: u32, columns: str, rows: str, is_view: bool }", ""]
         tables = []
-        for name in sorted(OWN + list(FIXED)):
+        for name in sorted(OWN + VIEWS + list(FIXED)):
             [(oid,)] = ask(f"select '{name}'::regclass::oid::int4")
-            columns = ask(f"""select attname::text, typname::text, attnotnull from pg_attribute join pg_type t on t.oid = atttypid
+            columns = ask(f"""select attname::text, typname::text, attnotnull, attcollation = 100 from pg_attribute join pg_type t on t.oid = atttypid
                 where attrelid = {oid} and attnum > 0 order by attnum""")
             shown = []
-            for column, of, not_null in columns:
+            for column, of, not_null, by_language in columns:
                 of = STAND_INS.get(of, of)
                 assert of in TYPES, (name, column, of)
-                shown.append(f"{column} {of}{'!' if not_null else ''}")
+                shown.append(f"{column} {of}{'!' if not_null else '~' if by_language else ''}")
             rows = []
             if name in FIXED:
-                values = ", ".join('null::text' if of == "_aclitem" else f'"{column}"::text' for column, of, _ in columns)
+                values = ", ".join('null::text' if of == "_aclitem" else f'"{column}"::text' for column, of, _, _ in columns)
                 for row in ask(f"select {values} from {name} where {FIXED[name]} order by oid"):
                     assert not any(v is not None and (set("|\n") & set(v) or v == "~") for v in row), row
                     rows.append("|".join("~" if v is None else v for v in row))
             tables.append((name, oid, ", ".join(shown), rows))
         out.append(f"priv const STOCK_TABLES: [StockTable; {len(tables)}] = [")
         for name, oid, columns, rows in tables:
-            out.append(f"    StockTable {{ name: \"{name}\", id: {oid}, columns: {quoted(columns)}, rows: {'STOCK_' + name[3:].upper() if rows else quoted('')} }}")
+            out.append(f"    StockTable {{ name: \"{name}\", id: {oid}, columns: {quoted(columns)}, rows: {'STOCK_' + name[3:].upper() if rows else quoted('')}, is_view: {'true' if name in VIEWS else 'false'} }}")
         out += ["]", ""]
         for name, _, _, rows in tables:
             if rows:

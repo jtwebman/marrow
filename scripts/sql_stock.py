@@ -597,6 +597,7 @@ def role(r):
 
 
 # Numbers of `ObjectType` and `AlterTableType`
+LOCK_MODES = "access-share", "row-share", "row-exclusive", "share-update-exclusive", "share", "share-row-exclusive", "exclusive", "access-exclusive"
 KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence", "50": "type"}
 PLAIN_ACTIONS = {"4": "drop-not-null", "5": "set-not-null", "7": "drop-expression", "13": "drop-column", "20": "validate", "22": "drop-constraint", "64": "drop-identity"}
 
@@ -605,6 +606,11 @@ def kind_of(n):
     if n not in KIND:
         raise Unknown("kind")
     return KIND[n]
+
+
+def subject(n):
+    """A table or the like has a node of its own, and a type only a name."""
+    return names(n["object"]) if n["relation"] is None else table(n["relation"])
 
 
 def action(c):
@@ -759,12 +765,19 @@ def statement(n):
         what = {"6": "column-of-" + KIND.get(n["relationType"], "?"), "41": "constraint"}.get(n["renameType"]) or kind_of(n["renameType"])
         if what == "schema":
             return group("rename-schema", word(n["subname"]), ":to " + word(n["newname"]))
-        return group("rename-" + what, table(n["relation"]), flag(n["missing_ok"], "if-exists"),
+        return group("rename-" + what, subject(n), flag(n["missing_ok"], "if-exists"),
                      word(n["subname"]) if n["subname"] is not None else "", ":to " + word(n["newname"]))
     if kind == "ALTEROBJECTSCHEMASTMT":
-        return group("set-schema-of-" + kind_of(n["objectType"]), table(n["relation"]), flag(n["missing_ok"], "if-exists"), ":to " + word(n["newschema"]))
+        return group("set-schema-of-" + kind_of(n["objectType"]), subject(n), flag(n["missing_ok"], "if-exists"), ":to " + word(n["newschema"]))
     if kind == "ALTEROWNERSTMT" and n["objectType"] == "37":
         return group("set-owner-of-schema", word(n["object"]), ":to " + role(n["newowner"]))
+    if kind == "ALTEROWNERSTMT" and n["objectType"] == "50":
+        return group("set-owner-of-type", names(n["object"]), ":to " + role(n["newowner"]))
+    if kind == "ALTERENUMSTMT" and n["oldVal"] is not None:
+        return group("rename-label", names(n["typeName"]), quote(n["oldVal"]), ":to " + quote(n["newVal"]))
+    if kind == "ALTERENUMSTMT":
+        where = "" if n["newValNeighbor"] is None else (":after " if n["newValIsAfter"] == "true" else ":before ") + quote(n["newValNeighbor"])
+        return group("add-label", names(n["typeName"]), flag(n["skipIfNewValExists"], "if-not-exists"), quote(n["newVal"]), where)
     if kind == "CREATEENUMSTMT":
         return group("create-enum", names(n["typeName"]), *[quote(v) for v in n["vals"] or []])
     if kind == "COMMENTSTMT":
@@ -778,6 +791,8 @@ def statement(n):
     if kind == "TRUNCATESTMT":
         return group("truncate", sources("tables", n["relations"]), flag(n["restart_seqs"], "restart-identity"),
                      ":cascade" if n["behavior"] == "1" else "")
+    if kind == "LOCKSTMT":
+        return group("lock-table", sources("tables", n["relations"]), LOCK_MODES[int(n["mode"]) - 1], flag(n["nowait"], "nowait"))
     if kind == "TRANSACTIONSTMT":
         chain = flag(n["chain"], "chain")
         how = int(n["kind"])
@@ -788,6 +803,18 @@ def statement(n):
         if how in (4, 5, 6):
             return group(["savepoint", "release", "rollback-to"][how - 4], word(n["savepoint_name"]))
         raise Unknown("two-phase")
+    if kind == "PREPARESTMT":
+        return group("prepare", word(n["name"]), *map(type_name, n["argtypes"] or []), statement(n["query"]))
+    if kind == "EXECUTESTMT":
+        return group("execute", word(n["name"]), *exprs(n["params"]))
+    if kind == "DECLARECURSORSTMT":
+        options = [":" + x for i, x in enumerate(("binary", "scroll", "no-scroll", "insensitive", "asensitive", "hold")) if int(n["options"]) >> i & 1]
+        return group("declare", word(n["portalname"]), *options, statement(n["query"]))
+    if kind == "FETCHSTMT":
+        way = (":forward", ":backward", ":absolute", ":relative")[int(n["direction"])]
+        return group("move" if n["ismove"] == "true" else "fetch", word(n["portalname"]), way, ":all" if n["howMany"] == str(2**63 - 1) else n["howMany"])
+    if kind == "CLOSEPORTALSTMT":
+        return "(close-all)" if n["portalname"] is None else group("close", word(n["portalname"]))
     if kind == "DEALLOCATESTMT":
         return "(deallocate-all)" if n["isall"] == "true" else group("deallocate", word(n["name"]))
     if kind == "DISCARDSTMT":

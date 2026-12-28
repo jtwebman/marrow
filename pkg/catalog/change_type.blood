@@ -1,4 +1,4 @@
-/// CREATE TYPE and DROP TYPE.
+/// CREATE, ALTER and DROP TYPE.
 namespace catalog
 
 fn type_has_name(name: str) -> expr.Error {
@@ -16,13 +16,14 @@ fn Change.know_names(mut c: Change, s: store.Store, mut w: store.Worker, mut t: 
     !c.stale
 }
 
+priv fn no_numbers() -> expr.Error { refused("54000", "the database has no object numbers left") }
+
 /// A number that 4 divides, with the next one for the array. Those before it are nobody's.
 priv fn new_type_id(s: store.Store) -> u32 fails { store.Stop, expr.Error } {
-    let none = refused("54000", "the database has no object numbers left")
     loop {
-        let id = s.new_id()? ?? fail none
+        let id = s.new_id()? ?? fail no_numbers()
         if id % types.TYPE_STEP != 0 { continue }
-        if (s.new_id()? ?? fail none) == id + 1 { return id }
+        if (s.new_id()? ?? fail no_numbers()) == id + 1 { return id }
     }
 }
 
@@ -32,11 +33,14 @@ fn Change.plan_create_enum(mut c: Change, s: store.Store, mut w: store.Worker, m
     let .Some(schema_id) = home else { fail refused("42501", "permission denied for schema $schema") }
     c.lock(s, mut t, schema_id, .Together)?
     if c.stale { return }
-    let is_there = c.reader.type_id(s, mut w, v, schema_id, n.name)?.is_some()
-    if is_there || c.reader.item(s, mut w, v, relation_key(schema_id, n.name))? is .Some(other) && !other.flag(1) && !other.is_sequence() { fail refused("42710", "type \"${n.name}\" already exists") }
+    let taken: Vec<str> = [n.name.clone()]
+    let is_there = refused("42710", "type \"${n.name}\" already exists")
+    if c.is_table(s, mut w, v, schema_id, n.name)? { fail is_there }
+    let first = c.free_type_name(s, mut w, mut t, v, schema_id, n.name, mut taken)? ?? fail is_there
+    if c.stale { return }
     let places = types.places_for(labels.len.to_u64())
     let seen = std.BTreeSet.new<str>()
-    let e = types.EnumType { id: 0, stamp: 0, schema, name: n.name.clone(), shown: "", labels: [] }
+    let e = types.EnumType { id: 0, stamp: 0, schema, name: n.name.clone(), array: c.pick_array_name(s, mut w, v, schema_id, n.name, 0, taken)?, shown: "", labels: [] }
     for i in 0..labels.len {
         let label: str = ast.name(labels, i).to_owned()
         check_label(label)?
@@ -46,7 +50,8 @@ fn Change.plan_create_enum(mut c: Change, s: store.Store, mut w: store.Worker, m
     check_enum_size(e)?
     e.id = new_type_id(s)?
     e.stamp = e.id
-    c.tasks.push(.Put(type_name_row(schema_id, n.name, e.id)))
+    c.tasks.append_move(move first)
+    for row in names_of_type(e, schema_id) { c.tasks.push(.Put(row.clone())) }
     c.tasks.push(.Put(enum_row(e, schema_id, true)))
     for i in 0..e.labels.len() {
         e.labels[i].id = c.id(s, i)?
@@ -61,9 +66,48 @@ priv fn check_label(label: str) fails { expr.Error } {
 /// Whoever uses a table with such a column reads all of its labels.
 priv fn check_enum_size(e: types.EnumType) fails { expr.Error } { if e.weight() > MOST_DEFINED { fail refused("54000", "the labels of type \"${e.name}\" take more than ${MOST_DEFINED >> 20} MB") } }
 
-/// Refuses a name for a table or sequence that a type of the schema has.
-fn Change.check_no_type(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, schema: u32, name: str) fails { store.Stop, expr.Error } {
-    if c.reader.type_id(s, mut w, v, schema, name)?.is_some() { fail type_has_name(name) }
+/// Refuses a name for a table or sequence that a type of the schema has. An array gives way.
+fn Change.check_no_type(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, schema: u32, name: str) fails { store.Stop, expr.Error } {
+    c.tasks.append_move(c.free_type_name(s, mut w, mut t, v, schema, name, mut [name.clone()])? ?? fail type_has_name(name))
+}
+
+priv fn Change.is_table(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, schema: u32, name: str) -> bool fails { store.Stop, expr.Error } {
+    if c.reader.item(s, mut w, v, relation_key(schema, name))? is .Some(x) { !x.flag(1) && !x.is_sequence() } else { false }
+}
+
+priv fn names_of_type(e: types.EnumType, schema: u32) -> Vec<Put> { [type_name_row(schema, e.name, e.id), type_name_row(schema, e.array, e.id + 1)] }
+
+/// What to call the arrays of a type with this name: that after a `_`, and with a number at the end if that's taken already. What
+/// type `own` has now is free.
+priv fn Change.pick_array_name(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, schema: u32, name: str, own: u32, taken: [str]) -> str fails { store.Stop, expr.Error } {
+    let pass: u64 = 0
+    loop {
+        let made = if pass == 0 { types.clip_name("_$name") } else { made_name("", name, "$pass") }
+        pass += 1
+        let holder = c.reader.type_id(s, mut w, v, schema, made)?
+        let is_free = if holder is .Some(id) { id == own || id == own + 1 } else { true }
+        if is_free && !taken.any({ x => x == made }) && !c.is_table(s, mut w, v, schema, made)? { return made }
+    }
+}
+
+/// If the arrays of another type are called this, they get another name, as in stock. Gives what to do for that, before the
+/// name is used, or nothing if a type has it. `taken` has the names that this statement gives.
+fn Change.free_type_name(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, schema: u32, name: str, mut taken: Vec<str>) -> Option<Vec<Task>> fails { store.Stop, expr.Error } {
+    let .Some(id) = c.reader.type_id(s, mut w, v, schema, name)? else { return .Some([]) }
+    if id % types.TYPE_STEP == 0 { return .None }
+    let of = id - 1
+    c.lock(s, mut t, of, .Alone)?
+    if c.stale { return .Some([]) }
+    let e = c.owned_type(s, mut w, v, of)?.of
+    let array = c.pick_array_name(s, mut w, v, schema, name, of, taken)?
+    taken.push(array.clone())
+    let row = type_name_row(schema, array, id)
+    let renamed = types.EnumType { array, stamp: s.new_id()? ?? fail no_numbers(), ..e }
+    .Some([.Cut { key: type_name_key(schema, name) }, .Put(row), .Put(enum_row(renamed, schema, false))])
+}
+
+priv fn Change.owned_type(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> OwnType fails { store.Stop, expr.Error } {
+    c.reader.own_type(s, mut w, v, id)? ?? fail damaged("type $id is missing")
 }
 
 fn Change.plan_drop_types(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, names: sql.List<sql.From>, if_exists: bool, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
@@ -98,14 +142,15 @@ fn Change.plan_drop_types(mut c: Change, s: store.Store, mut w: store.Worker, mu
         }
     }
     if c.stale { return }
-    let also: Vec<Listed> = []
-    for id in ids { c.list_users(s, mut w, v, x, id, Set.new<u32>(), mut also)? }
-    c.tell_cascade(also, if asked == 1 { "type ${c.type_named(s, mut w, v, x, ids[0])?}" } else { "" }, cascade)?
-    if !also.is_empty() { fail in_use() }
+    let k = Cascade.new(Set.new<u32>())
+    c.find_losses(s, mut w, mut t, v, ids, cascade, mut k)?
+    if c.stale { return }
+    for id in ids { c.follow_type(s, mut w, v, id, mut k)? }
+    let subject = if asked == 1 { "type ${c.type_named(s, mut w, v, x, ids[0])?}" } else { "" }
+    c.plan_gone(s, mut w, mut t, v, [], [], k, subject, cascade, x)?
+    if c.stale { return }
     for id in ids { c.drop_type(s, mut w, v, id)? }
 }
-
-fn in_use() -> expr.Error { unsupported("dropping a type that something uses", 0) }
 
 priv fn Change.no_such_type(mut c: Change, n: Name, if_exists: bool) fails { expr.Error } {
     let message = "type \"${n.shown()}\" does not exist"
@@ -120,65 +165,12 @@ fn Change.type_named(mut c: Change, s: store.Store, mut w: store.Worker, v: stor
 
 /// Plans the end of a type that's locked and that nothing uses any more.
 fn Change.drop_type(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32) fails { store.Stop, expr.Error } {
-    let own = c.reader.own_type(s, mut w, v, id)? ?? fail damaged("type $id is missing")
-    c.tasks.push(.Cut { key: type_name_key(own.schema_id, own.of.name) })
+    let own = c.owned_type(s, mut w, v, id)?
+    for row in names_of_type(own.of, own.schema_id) { c.tasks.push(.Cut { key: row.key.clone() }) }
     c.tasks.push(.Cut { key: type_key(id) })
     for l in own.of.labels { c.tasks.push(.Cut { key: label_key(id, l.id) }) }
     for (table, column, _) in c.reader.needs(s, mut w, v, id)? { c.tasks.push(.Clear { key: need_key(id, table, column) }) }
     c.forget_comments(s, mut w, v, id)?
-}
-
-/// What uses a type, but for tables that go anyway. What goes with one of the columns isn't listed on its own.
-fn Change.list_users(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, id: u32, gone: Set<u32>, mut also: Vec<Listed>) fails { store.Stop, expr.Error } {
-    let shown = c.type_named(s, mut w, v, x, id)?
-    let tables: Vec<Table> = []
-    for (table, _, need) in c.reader.needs(s, mut w, v, id)? {
-        if need is .Type && !gone.contains(table) { tables.push(c.reader.table_at(s, mut w, v, table)? ?? fail damaged("table $table uses type $id and is missing")) }
-    }
-    for of in [types.array_of_enum(id), types.Type.Enum(id)] {
-        for t in tables {
-            for column in t.columns { if column.of == of && !column.is_dropped { also.push(Listed { what: "column ${sql.quoted(column.name)} of table ${c.shown(s, mut w, v, x, t.id, t.schema, t.name)?}", on: "type $shown${if of is .Enum(_) { "" } else { "[]" }}" }) } }
-        }
-    }
-    for t in tables {
-        let on = c.shown(s, mut w, v, x, t.id, t.schema, t.name)?
-        for what in t.users_of(id) { also.push(Listed { what: "$what table $on", on: "type $shown" }) }
-        for ix in t.indexes { if t.index_uses(ix, id) { also.push(Listed { what: "index ${c.shown(s, mut w, v, x, ix.id, t.schema, ix.name)?}", on: "type $shown" }) } }
-    }
-}
-
-priv fn Written.names_type(w: Written, id: u32) -> bool { w.types.contains(id) || w.types.contains(id + 1) }
-
-priv fn Table.columns_of(t: Table, id: u32) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for i in 0..t.columns.len() { if !t.columns[i].is_dropped && enum_in(t.columns[i].of) == .Some(id) { out.push(i.to_u32()) } }
-    out
-}
-
-/// The defaults and checks that name a type and use none of its columns.
-priv fn Table.users_of(t: Table, id: u32) -> Vec<str> {
-    let out: Vec<str> = []
-    let going = t.columns_of(id)
-    for i in 0..t.columns.len() {
-        if going.contains(i.to_u32()) { continue }
-        let c = t.columns[i]
-        if c.default is .Some(w) && w.view().names_type(id) || c.generated is .Some(g) && g.view().names_type(id) { out.push("default value for column ${sql.quoted(c.name)} of") }
-    }
-    for r in t.rules { if r.condition is .Some(w) && w.names_type(id) && !r.columns.any({ c => going.contains(c) }) { out.push("constraint ${sql.quoted(r.name)} on") } }
-    out
-}
-
-/// The same for an index.
-priv fn Table.index_uses(t: Table, ix: Index, id: u32) -> bool {
-    let going = t.columns_of(id)
-    let uses = ix.condition is .Some(w) && w.names_type(id)
-    for k in ix.keys {
-        match k.of {
-            .Expr(w) => uses = uses || w.names_type(id)
-            .Column(c) => if going.contains(c) { return false }
-        }
-    }
-    uses
 }
 
 /// The type that a statement is about.
@@ -194,3 +186,136 @@ fn Change.type_named_by(mut c: Change, s: store.Store, mut w: store.Worker, v: s
         }
     }
 }
+
+// ---- ALTER TYPE ----
+
+/// The type that ALTER TYPE names. What only enums have is refused for others in other words.
+priv fn Change.type_to_alter(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, x: Session, only_enums: bool) -> u32 fails { store.Stop, expr.Error } {
+    let n = name_of(ast, name, x, false)?
+    let none = refused("42704", "type \"${n.shown()}\" does not exist")
+    match c.reader.type_meant(s, mut w, v, x, n.schema ?? "", n.name)? {
+        .Some(.Is(.Enum(id))) => id
+        .Some(.Is(of)) => {
+            let shown = c.type_named(s, mut w, v, x, enum_in(of) ?? fail none)?
+            if only_enums { fail refused("42809", "$shown[] is not an enum") }
+            fail hinted(refused("42809", "cannot alter array type $shown[]"), "You can alter type $shown, which will alter the array type as well.")
+        }
+        .Some(.NoSchema) => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
+        .Some(.Nothing) => {
+            let .Table { id, schema, .. } = look_up(mut c.reader, s, mut w, v, x, n)? else { fail none }
+            let shown = c.shown(s, mut w, v, x, id, schema, n.name)?
+            if only_enums { fail refused("42809", "$shown is not an enum") }
+            fail hinted(refused("42809", "$shown is a table's row type"), "Use ALTER TABLE instead.")
+        }
+        .None => {
+            if !expr.is_type(n.name) { fail none }
+            let .Ok(of) = try expr.type_from_text(n.name, x.env) else { fail none }
+            if only_enums { fail refused("42809", "${of.name()} is not an enum") }
+            fail unsupported("changing Postgres's own types", 0)
+        }
+    }
+}
+
+fn Change.plan_add_label(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, label: str, if_not_exists: bool, place: sql.LabelPlace, x: Session) fails { store.Stop, expr.Error } {
+    let id = c.type_to_alter(s, mut w, v, ast, name, x, true)?
+    // Nobody who uses the type has to wait: what they know of it stays right.
+    c.lock(s, mut t, id, .ShareUpdateExclusive)?
+    if c.stale { return }
+    let own = c.owned_type(s, mut w, v, id)?
+    let e = own.of
+    check_label(label)?
+    if e.label(label).is_some() {
+        if !if_not_exists { fail refused("42710", "enum label \"$label\" already exists") }
+        c.note("42710", "enum label \"$label\" already exists, skipping", "")
+        return
+    }
+    let at = match place {
+        .Last => e.labels.len()
+        .Before(other) => e.label_or_fail(ast.text(other))?
+        .After(other) => e.label_or_fail(ast.text(other))? + 1
+    }
+    let lower: Option<str> = if at > 0 { .Some(e.labels[at - 1].place.clone()) } else { .None }
+    let upper: Option<str> = if at < e.labels.len() { .Some(e.labels[at].place.clone()) } else { .None }
+    let made = types.Label { id: c.id(s, 0)?, name: label.clone(), place: types.place_between(lower, upper), since: c.id(s, 0)? }
+    c.tasks.push(.Put(label_row(id, made, true)))
+    e.labels.push(made)
+    check_enum_size(e)?
+    e.stamp = c.id(s, 1)?
+    c.tasks.push(.Put(enum_row(e, own.schema_id, false)))
+}
+
+/// Expressions that are kept as text go by the names that labels had when they were written, so those stay known.
+fn Change.plan_rename_label(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, from: str, to: str, x: Session) fails { store.Stop, expr.Error } {
+    let id = c.type_to_alter(s, mut w, v, ast, name, x, true)?
+    // Whoever writes an expression with a label holds the type until it's committed.
+    c.lock(s, mut t, id, .Alone)?
+    if c.stale { return }
+    let own = c.owned_type(s, mut w, v, id)?
+    let e = own.of
+    check_label(to)?
+    let at = e.label_or_fail(from)?
+    if e.label(to).is_some() { fail refused("42710", "enum label \"$to\" already exists") }
+    let now = c.id(s, 0)?
+    e.labels[at].before.push((from.clone(), now))
+    e.labels[at].name = to.clone()
+    let dates: Vec<u32> = []
+    for (table, _, need) in c.reader.needs(s, mut w, v, id)? {
+        if !(need is .Type) { continue }
+        let used = c.reader.table_at(s, mut w, v, table)? ?? fail damaged("table $table uses type $id and is missing")
+        for written in used.expressions() { if !dates.contains(written.as_of) { dates.push(written.as_of) } }
+    }
+    e.labels[at].forget_names(dates)
+    check_enum_size(e)?
+    e.stamp = now
+    c.tasks.push(.Put(label_row(id, e.labels[at], false)))
+    c.tasks.push(.Put(enum_row(e, own.schema_id, false)))
+}
+
+/// Gives a type another name or schema.
+priv fn Change.move_type(mut c: Change, s: store.Store, own: OwnType, schema: u32, name: str, array: str) fails { store.Stop, expr.Error } {
+    let new = types.EnumType { name: name.clone(), array: array.clone(), stamp: c.id(s, 0)?, ..own.of.clone() }
+    for row in names_of_type(own.of, own.schema_id) { c.tasks.push(.Cut { key: row.key.clone() }) }
+    for row in names_of_type(new, schema) { c.tasks.push(.Put(row.clone())) }
+    c.tasks.push(.Put(enum_row(new, schema, false)))
+}
+
+fn Change.rename_type(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, to: str, x: Session) fails { store.Stop, expr.Error } {
+    let id = c.type_to_alter(s, mut w, v, ast, name, x, false)?
+    c.lock(s, mut t, id, .Alone)?
+    if c.stale { return }
+    let own = c.owned_type(s, mut w, v, id)?
+    let taken: Vec<str> = [to.clone()]
+    let is_there = refused("42710", "type \"$to\" already exists")
+    if c.is_table(s, mut w, v, own.schema_id, to)? { fail is_there }
+    let first: Vec<Task> = if to == own.of.array { [] } else { c.free_type_name(s, mut w, mut t, v, own.schema_id, to, mut taken)? ?? fail is_there }
+    if c.stale { return }
+    let array = c.pick_array_name(s, mut w, v, own.schema_id, to, id, taken)?
+    c.tasks.append_move(move first)
+    c.move_type(s, own, own.schema_id, to, array)?
+}
+
+fn Change.set_type_schema(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, schema: str, x: Session) fails { store.Stop, expr.Error } {
+    let id = c.type_to_alter(s, mut w, v, ast, name, x, false)?
+    c.lock(s, mut t, id, .Alone)?
+    if c.stale { return }
+    if is_system_schema(schema) { fail refused("0A000", "cannot move objects into or out of schema $schema") }
+    let to = schema_id(mut c.reader, s, mut w, v, schema)? ?? fail refused("3F000", "schema \"$schema\" does not exist")
+    c.lock(s, mut t, to, .Together)?
+    if c.stale { return }
+    let own = c.owned_type(s, mut w, v, id)?
+    if own.schema_id == to { return }
+    for one in [own.of.name.clone(), own.of.array.clone()] {
+        if c.is_table(s, mut w, v, to, one)? || c.reader.type_id(s, mut w, v, to, one)?.is_some() { fail refused("42710", "type \"$one\" already exists in schema \"$schema\"") }
+    }
+    c.move_type(s, own, to, own.of.name, own.of.array)?
+}
+
+fn Change.plan_set_type_owner(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, owner: sql.Role, x: Session) fails { store.Stop, expr.Error } {
+    check_role(ast, owner, x.user)?
+    let _ = c.type_to_alter(s, mut w, v, ast, name, x, false)?
+}
+
+/// Holds a table's enums, so that no label gets another name while an expression with it is on its way.
+fn Change.hold_enums(mut c: Change, s: store.Store, mut t: store.Txn, of: Table) fails { store.Stop } { for id in of.enum_ids() { c.lock(s, mut t, id, .Together)? } }
+
+priv fn types.EnumType.label_or_fail(e: types.EnumType, name: str) -> u64 fails { expr.Error } { e.label(name) ?? fail refused("22023", "\"$name\" is not an existing enum label") }

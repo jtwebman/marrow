@@ -68,16 +68,17 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **Changing tables:** `ALTER TABLE` adds, drops and renames columns, changes defaults and `NOT NULL`, adds, validates and drops foreign keys, check and unique rules, and moves tables between schemas. Others go on reading meanwhile. `COMMENT ON` works too.
 - **Indexes** on columns and expressions, unique, partial and with `INCLUDE`. Queries, joins and changes pick the one that helps most. Paging with `(created_at, id) < ($1, $2)` starts right at the page.
 - **`SELECT`** with every kind of join, `WHERE`, `GROUP BY` (also `ROLLUP`, `CUBE` and `GROUPING SETS`), `HAVING`, `DISTINCT`, aggregates such as `count(DISTINCT ..)`, `string_agg(.. ORDER BY ..)`, `array_agg`, `json_agg`, `bool_or` and `stddev`, `UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY` and `LIMIT`, `WITH` (also `RECURSIVE`), and subqueries in `FROM` (also `LATERAL`), `WHERE`, `IN`, `EXISTS`, `ANY` and anywhere else a value goes, also in statements that change rows, statements in `WITH` that change rows (`WITH gone AS (DELETE .. RETURNING ..) INSERT ..`), rows compared as in `(a, b) IN ((1, 2), (3, 4))`, functions that give rows (`unnest`, `generate_series`, `jsonb_array_elements` ..); `INSERT` (also `ON CONFLICT`), `UPDATE`, `DELETE` and `RETURNING`.
-- **Types:** numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, enums that you make with `CREATE TYPE` ([how they work](docs/types.md)), and arrays of all of them, with about 450 of Postgres's functions, and their operators.
+- **Types:** numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, enums that you make with `CREATE TYPE` and change with `ALTER TYPE` ([how they work](docs/types.md)), and arrays of all of them, with about 450 of Postgres's functions, and their operators.
 - **UUIDs:** `uuidv7()`, which sort by time, `uuidv4()` and `gen_random_uuid()`, also as a column's default. [How they're made](docs/queries.md#uuids-random-numbers-and-the-clock).
 - **[Regular expressions](docs/regex.md)** as in Postgres: `~`, `~*`, `SIMILAR TO` and the `regexp_` functions.
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
 - **Transactions** with savepoints, read committed and repeatable read, many writers at once, `SELECT .. FOR UPDATE`, `FOR SHARE` and the two others, with `NOWAIT` and `SKIP LOCKED` ([job queues](docs/queries.md#for-update-and-its-kin)), `LOCK TABLE`, and advisory locks (`pg_advisory_lock`).
+- **Prepared statements,** as drivers make them and with `PREPARE` and `EXECUTE` ([how they work](docs/prepared.md)), and **cursors** for results that are too big to hold: `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `SCROLL` and `WITH HOLD` ([more](docs/cursors.md)).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL, which stock Postgres can load too.
 - **Passwords:** `CREATE USER .. SUPERUSER PASSWORD ..`, with SCRAM as in Postgres. Everyone who gets in may do everything for now: `GRANT` isn't there yet, and neither is TLS.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** primary keys in `ALTER TABLE`, changing a column's type, `ALTER TYPE` and domains, views, `GRANT`, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** changing a column's type, domains, views, `GRANT`, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 
@@ -113,6 +114,8 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 - **[The backlog](BACKLOG.md):** every task, what's done and what's next
 - **[Storage design](docs/storage.md):** how data stays safe through crashes
 - **[Running queries](docs/queries.md):** how SQL runs on it, and where it differs from Postgres on purpose
+- **[Prepared statements](docs/prepared.md)**
+- **[Cursors](docs/cursors.md)**
 - **[The server](docs/server.md):** what it can do, and how it works
 - **[The library and the shell](docs/library.md):** how to use them
 - **[Measurements](docs/speed.md):** what we've timed so far, against stock Postgres
