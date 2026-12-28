@@ -758,10 +758,13 @@ def ask(scripts):
         for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
             first.execute('drop schema "%s" cascade' % schema)
         left = ", ".join('"%s"' % name for (name,) in first.execute("select rolname from pg_authid where oid >= 16384").fetchall())
+        # Stock can stumble over these when it drops who has them ("could not find tuple for default ACL").
+        first.execute("set allow_system_table_mods = on; delete from pg_default_acl; delete from pg_depend where classid = 826; delete from pg_shdepend where classid = 826; reset allow_system_table_mods")
         if left:
             first.execute("drop owned by %s cascade" % left)
             first.execute("drop role %s" % left)
         first.execute("create schema public")
+        first.execute("grant usage on schema public to public")
         for s in script:
             who = 0
             if s.startswith("@"):
