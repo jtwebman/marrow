@@ -3,6 +3,6 @@ WORKDIR /app
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 COPY npgsql/App.csproj npgsql/packages.lock.json ./
 RUN dotnet restore --locked-mode
-COPY shared/Steps.cs shared/tables.sql shared/own-types.sql npgsql/*.cs ./
+COPY shared/Steps.cs shared/tables.sql shared/own-types.sql shared/own-shapes.sql npgsql/*.cs ./
 RUN dotnet build --no-restore -c Release -o /out
 ENTRYPOINT ["dotnet", "/out/App.dll"]

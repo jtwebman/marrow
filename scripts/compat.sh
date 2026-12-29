@@ -33,13 +33,13 @@ docker run -d --rm --name "$box" --network none -v "$bin:/marrow:ro" -v "$box:/s
   -v "$here/compat/shared:/shared:ro" --entrypoint sleep marrow-dev infinity >/dev/null
 docker exec "$box" bash /scripts/box.sh start
 
-run() { # NAME SERVER COMMAND
-  local port=5442
+run() { # NAME SERVER COMMAND [PART]
+  local port=5442 to=build/compat/$1/$2${4:+.$4}
   [ "$2" = stock ] || port=5443
   timeout "${COMPAT_TIMEOUT:-300}" docker run --rm --name "$box-app" --network "container:$box" -v "$box:/step" \
     -e PGHOST=127.0.0.1 -e PGPORT=$port -e PGUSER=postgres -e PGPASSWORD=postgres -e PGDATABASE=app \
     -e DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$port/app" -e STEP_FILE=/step/now -e TZ=UTC \
-    "marrow-compat-$1" "$3" >> "build/compat/$1/$2.txt" 2>> "build/compat/$1/$2.err" ||
+    "marrow-compat-$1" "$3" >> "$to.txt" 2>> "$to.err" ||
     { echo "$1 with $2, $3: exit $?"; docker rm -f "$box-app" >/dev/null 2>&1 || true; }
 }
 
@@ -66,6 +66,13 @@ for name in "${names[@]}"; do
     run "$name" $server app
     run "$name" $server tools
     docker exec "$box" cat /tmp/$server.log > "$out/$server.log"
+  done
+  docker exec "$box" bash /scripts/box.sh alive || failed=1
+  # The library's tools, each step from what the one before it left.
+  docker exec "$box" bash /scripts/box.sh fresh
+  for server in stock marrow; do
+    run "$name" $server schema tables
+    docker exec "$box" cat /tmp/$server.log > "$out/$server.tables.log"
   done
   docker exec "$box" bash /scripts/box.sh alive || failed=1
   docker cp "$here/$out" "$box:/tmp/out" >/dev/null 2>&1

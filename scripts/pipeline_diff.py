@@ -297,15 +297,22 @@ def reason(a, b, show):
         return "a BEGIN that's given a parameter, which counts as a query"
     # We say that there's no such type.
     missing = re.match(r"E CXX000 \| Mcache lookup failed for type (\d+)$", x)
-    if missing and y == f"E C42704 | Mtype with OID {missing[1]} does not exist":
+    if missing and y == f"E C42704 | Mtype with OID {missing[1]} does not exist" or x.startswith(("1 ", "E ")) and re.match(r"E C42704 \| Mtype with OID \d+ does not exist$", y):
         return "a type that isn't there"
     # These end their transaction at once, though others of the pipeline follow.
-    if at and any(m.startswith(("C b'DISCARD ALL", "C b'VACUUM")) for m in a[:at]):
-        gone = ("n ", "E C34000 | Mportal", "E C55000 | Mportal")
-        if x.startswith(gone) and y.startswith(gone):
-            return "a portal that DISCARD ALL or VACUUM ended"
-        if x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL"):
-            return "a second DISCARD ALL in a pipeline"
+    if any(m.startswith("C b'VACUUM") for m in a[:at]) and (x.startswith(("n ", "E C55000 | Mportal")) and y.startswith("E C34000 | Mportal") or x.startswith("E C42P03")):
+        return "a portal that VACUUM ended"
+    if x.startswith("D ") and y.startswith("E C55000 | Mportal") and any("returning" in s for s in show) and any("fetch" in s for s in show):
+        return "a FETCH from a portal that changes rows and has not run"
+    if any(m.startswith("C b'DISCARD ALL") for m in a[:at]) and (x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL") or x.startswith("C b'VACUUM") and y.startswith("E C25001 | MVACUUM")):
+        return "DISCARD ALL or VACUUM after DISCARD ALL in a pipeline"
+    if x.startswith("E C55000 | Mportal") and y.startswith("E C25P02"):
+        return "a portal that a failure left behind"
+    if x.startswith("E C34000 | Mcursor") and y.startswith("n ") and any("fetch" in s or "move" in s for s in show):
+        return "what a prepared FETCH gives whose cursor is gone"
+    # Stock read the statement while the table was there, and looks for it by its number once it runs.
+    if x.startswith("E CXX000 | Mcould not open relation with OID") and y.startswith("E C42P01 | Mrelation"):
+        return "a table that was dropped before the statement ran"
     others = [[m for m in side if not m.startswith("D ")] for side in (a, b)]
     if x[:2] == y[:2] == "D " and others[0] == others[1] and any("returning" in s for s in show):
         return "the first rows of a change, in no order that was asked for"

@@ -15,13 +15,25 @@ require __DIR__.'/vendor/autoload.php';
 require __DIR__.'/steps.php';
 (require __DIR__.'/bootstrap/app.php')->make(Kernel::class)->bootstrap();
 
-function artisan(string ...$args): void
+function artisan(string ...$args): array
 {
     $command = 'php artisan '.implode(' ', array_map('escapeshellarg', $args)).' --no-ansi --no-interaction 2>&1';
     exec($command, $said, $exit);
     fwrite(STDERR, "$ $command\n".implode("\n", $said)."\n");
     if ($exit !== 0) {
         throw new RuntimeException('artisan '.implode(' ', $args));
+    }
+
+    return $said;
+}
+
+/** What a command says about the tables, without the server's version, its connections and how big things are. */
+function shown(string ...$args): void
+{
+    foreach (artisan(...$args) as $line) {
+        if (trim($line) !== '' && ! preg_match('/^\s*(PostgreSQL|Open Connections|Port|Total Size)\b/', $line)) {
+            show(preg_replace('/\s*\.{2,}\s*/', ' .. ', preg_replace('/[\d,.]+ (B|KB|MB)\b/', 'SIZE', $line)));
+        }
     }
 }
 
@@ -198,8 +210,8 @@ $does = [
     },
 
     'tools' => function () {
-        step('artisan migrate:status', fn () => artisan('migrate:status'));
-        step('artisan db:show', fn () => artisan('db:show', '--counts'));
+        step('artisan migrate:status', fn () => shown('migrate:status'));
+        step('artisan db:show', fn () => shown('db:show', '--counts'));
         step('Schema::getColumns', fn () => show(Schema::getColumns('posts')));
         step('Schema::getIndexes', fn () => show(Schema::getIndexes('posts')));
         step('Schema::getForeignKeys', fn () => show(Schema::getForeignKeys('posts')));
@@ -211,12 +223,12 @@ $does = [
         step('artisan migrate, the first', fn () => artisan('migrate', '--path=database/migrations/2026_01_01_000000_blog.php'));
         step('artisan migrate, one more', fn () => artisan('migrate'));
         step('artisan migrate, nothing to do', fn () => artisan('migrate'));
-        step('artisan migrate:status', fn () => artisan('migrate:status'));
-        step('artisan db:show', fn () => artisan('db:show', '--counts', '--views', '--types'));
-        step('artisan db:table', fn () => artisan('db:table', 'posts'));
+        step('artisan migrate:status', fn () => shown('migrate:status'));
+        step('artisan db:show', fn () => shown('db:show', '--counts', '--views', '--types'));
+        step('artisan db:table', fn () => shown('db:table', 'posts'));
         step('Schema::hasTable', fn () => show(Schema::hasTable('users'), Schema::hasTable('nope')));
         step('Schema::hasColumn', fn () => show(Schema::hasColumn('users', 'email')));
-        step('Schema::getTables', fn () => Schema::getTables());
+        step('Schema::getTables', fn () => show(array_map(fn ($t) => array_diff_key($t, ['size' => 0]), Schema::getTables())));
         step('Schema::getTableListing', fn () => show(Schema::getTableListing()));
         step('Schema::getViews', fn () => show(Schema::getViews()));
         step('Schema::getColumns', fn () => show(Schema::getColumns('posts')));

@@ -11,6 +11,9 @@ const plain = (_, v) => (typeof v === 'bigint' ? `${v}n` : Buffer.isBuffer(v) ||
 /** What the step found, printed after its name. */
 export const show = (...found) => lines.push('  ' + found.map((x) => (typeof x === 'string' ? x : JSON.stringify(x, plain))).join(' '));
 
+/** The same for a text of many lines, such as a file that a tool wrote. */
+export const showText = (text) => text.trimEnd().split('\n').forEach((line) => show(line.trimEnd()));
+
 /** The SQLSTATE of an error, however deep the library hides it. */
 export function code(e) {
   for (let at = e, i = 0; at && i < 8; i++) {

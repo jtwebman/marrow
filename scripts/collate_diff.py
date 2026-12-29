@@ -119,7 +119,7 @@ def place_of(name):
     return '_'.join([parts[0]] + [p.title() if len(p) == 4 else p.upper() for p in parts[1:]])
 
 
-def stock(seed, count, program, rules, save):
+def stock(seed, count, program, rules, save, same):
     rng = random.Random(seed)
     bad = 0
     for place, kind, own in samples():
@@ -131,7 +131,7 @@ def stock(seed, count, program, rules, save):
             name += "".join("-" + x for x in more.split("-") if x)
             texts = texts_for(rng, own, count)
             # A search takes l and a middle dot for two since CLDR-19476, which stock's ICU is too old for.
-            if kind.startswith("search") and not save:
+            if kind.startswith("search") and not same:
                 texts = [t for t in texts if not set(t) & set("\u00b7\u0387\u013f\u0140")]
             rule = ", rules='[normalization on]" + given.replace("'", "''") + "'" if given else ""
             script = f"set client_min_messages=error; set icu_validation_level=disabled; drop collation if exists x; create collation x (provider=icu, locale='{'und-u-kk-true' if given else name}'{rule}, deterministic=false);\n"
@@ -180,4 +180,4 @@ if __name__ == "__main__":
     if sys.argv[1] == "sample":
         sys.exit(sample(sys.argv[2]))
     known = json.load(open(sys.argv[5], encoding="utf-8"))
-    sys.exit(stock(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], known, sys.argv[1] == "save") > 0)
+    sys.exit(stock(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], known, sys.argv[1] == "save", sys.argv[1] == "same") > 0)
