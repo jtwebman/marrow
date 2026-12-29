@@ -604,6 +604,74 @@ CHOSEN = [
     ],
 ]
 
+# What views, policies and MERGE do with columns of domains.
+VIEWED = "select c.relname, a.attname, format_type(a.atttypid, a.atttypmod) from pg_attribute a join pg_class c on c.oid = a.attrelid where c.relkind = 'v' and c.relnamespace = 'public'::regnamespace and a.attnum > 0 order by 1, a.attnum"
+LEANING = """select c.relname, d.refclassid::regclass, case d.refclassid when 'pg_class'::regclass then d.refobjid::regclass::text when 'pg_type'::regclass then d.refobjid::regtype::text end, d.refobjsubid, d.deptype
+from pg_depend d join pg_rewrite r on r.oid = d.objid and d.classid = 'pg_rewrite'::regclass join pg_class c on c.oid = r.ev_class where r.rulename = '_RETURN' and c.oid >= 16384 order by 1, 2, 3, 4, 5"""
+KEPT = """select c.relname, d.refobjid::regtype::text, d.refobjsubid, d.deptype from pg_depend d join pg_class c on c.oid = d.objid and d.classid = 'pg_class'::regclass
+where d.refclassid = 'pg_type'::regclass and c.relkind = 'v' and c.relnamespace = 'public'::regnamespace order by 1, d.refobjid::regtype::text"""
+DECLARED = "select table_name, column_name, data_type, domain_schema, domain_name, udt_name from information_schema.columns where table_schema = 'public' order by table_name, ordinal_position"
+KNOWN = [
+    "select domain_schema, domain_name, data_type, character_maximum_length, numeric_precision, numeric_scale, domain_default, udt_schema, udt_name, dtd_identifier from information_schema.domains where domain_schema = 'public' order by 2",
+    "select constraint_name, domain_name, is_deferrable, initially_deferred from information_schema.domain_constraints where domain_schema = 'public' order by 1, 2",
+    "select constraint_name, check_clause from information_schema.check_constraints where constraint_schema = 'public' order by 1, 2",
+    "select domain_name, table_name, column_name from information_schema.column_domain_usage where domain_schema = 'public' order by 1, 2, 3",
+    "select udt_name, table_name, column_name from information_schema.column_udt_usage where udt_schema = 'public' order by 1, 2, 3",
+    "select domain_name, udt_schema, udt_name from information_schema.domain_udt_usage where domain_schema = 'public' order by 1",
+    "select typname, typtype, typcategory, typbasetype::regtype, typtypmod, typnotnull, typdefault, typndims, typarray::regtype from pg_type where typnamespace = 'public'::regnamespace and typtype in ('d', 'e') order by 1",
+]
+POS = [
+    "create domain pos as int check (value > 0)", "create domain small as pos default 3 check (value < 100)", "create domain word as varchar(5) not null check (value <> 'bad')",
+    "create table t (id int primary key, a pos, b small, c word default 'w', d pos[])", "insert into t values (1, 10, 20, 'one', '{1,2}'), (2, 30, 40, 'two', null), (3, null, null, 'three', '{}')",
+]
+CHOSEN += [
+    # what columns of views are
+    POS + [
+        "create view v as select * from t", "create view w (x, y) as select a + 1, coalesce(a, 5) from t", "create view u as select a::small as m, 5::pos as n, d[1] as o, array[a] as p, null::word as q from t where id < 2", "create view n as select a, b from v union select b, a from v",
+        "create view m as select max(a) as a, min(c) as c, count(*) from t", "create view k as select a from t union all select 1", "create view s as select case when id = 1 then a end as a, case when id = 1 then a else 7 end as b, (select a from t where id = 1) as c from t", VIEWED, KEPT, LEANING, DECLARED, *KNOWN,
+        "select pg_typeof(a), pg_typeof(b), pg_typeof(d) from v where id = 1", "select pg_typeof(x), pg_typeof(y) from w limit 1", "select pg_typeof(m), pg_typeof(n), pg_typeof(o), pg_typeof(p) from u", "select * from u", "select * from v order by id", "select * from n order by 1, 2", "select pg_typeof(a) from n limit 1", "select * from s",
+        "select pg_typeof(first_value(a) over (order by id)), pg_typeof(lag(a, 1, 5) over (order by id)), pg_typeof(max(a) over ()), pg_typeof(array_agg(a) over ()), pg_typeof(nth_value(d, 1) over ()) from v limit 1", "select pg_typeof((x).a), pg_typeof((x).d), (x).a from (select v as x from v) z order by 3", "select pg_typeof((r).f1) from (select row(5::pos) as r) q",
+        "create or replace view v as select id, a::int as a, b, c, d from t", "create or replace view v as select id, a::small as a, b, c, d from t", "create or replace view v as select *, a::small as e from t", VIEWED,
+        "alter domain small rename to little", "select * from u", "create schema s", "alter domain little set schema s", "select * from u", VIEWED,
+    ],
+    # changing rows through them
+    POS + [
+        "create view v as select id, a, b, c from t where a > 5 or a is null", "create view w as select id, a as x, c from v where id < 50 with check option", "create view z as select id, a as x, c from v where id < 50 with local check option", "insert into v (id, a, c) values (10, 11, 'ten') returning *", "insert into v values (11, 0, 1, 'x')", "insert into v values (11, 7, 0, 'x')",
+        "insert into v values (11, 7, 200, 'x')", "insert into v values (11, 7, 2, null)", "insert into v values (11, 7, 2, 'bad')", "insert into v values (11, 7, 2, 'toolong')", "insert into v (id) values (12) returning id, a, b, c", "insert into v (id, a, b) values (13, default, default) returning *",
+        "insert into w values (14, 6, 'x') returning *", "insert into w values (15, 3, 'x')", "insert into w values (15, 0, 'x')", "insert into w values (60, 0, 'x')", "insert into w values (60, 9, 'bad')", "insert into w values (60, 9, null)", "insert into w values (60, 9, 'x')", "insert into z values (16, 3, 'x')", "insert into z values (70, 3, 'x')", "insert into z values (70, -3, 'x')",
+        "update v set a = 0 where id = 1", "update v set a = a - 100", "update v set c = null where id = 1", "update v set b = default, a = default where id = 10 returning *", "update w set x = 0 where id = 1", "update w set x = 2 where id = 1", "update w set x = x - 20 where id = 2", "update w set id = 90 where id = 2", "update z set x = 2 where id = 1", "update w set c = 'bad'", "select * from t order by id",
+        "alter view v alter column a set default 50", "insert into v (id, c) values (20, 'v') returning *", "alter view v alter column a set default 0", "insert into v (id, c) values (21, 'v') returning *", "alter view v alter column a drop default", "alter view v alter column c set default 'bad'", "insert into v (id) values (22)", "insert into v (id, a, c) values (1, 5, 'x') on conflict (id) do update set a = excluded.a - 5",
+        "insert into v (id, a, c) values (1, 9, 'x') on conflict (id) do update set a = excluded.a + 5, c = 'up' returning *", "insert into w (id, x, c) values (2, 1, 'x') on conflict (id) do update set x = 1", "delete from v where a = 14::pos returning *", "select * from t order by id",
+    ],
+    # what goes, and what's said of it
+    POS + [
+        "create view v as select a from t", "create view w as select id, b from t where a > 5", "create view x as select 5::pos as p", "create view y as select id from t where d[1]::int > 0", "create view z as select * from x", "create view o as select id from t where a::small > 3", "create view e as select 5::pos::int as p", KEPT, LEANING,
+        "drop domain pos", "drop domain small", "drop domain word", "drop domain small cascade", "select relname from pg_class where relkind = 'v' and relnamespace = 'public'::regnamespace order by 1", "drop domain pos cascade", "select relname from pg_class where relkind = 'v' and relnamespace = 'public'::regnamespace order by 1", "select * from t order by id",
+        "create view last as select c from t", "drop table t", "drop domain word cascade", "select * from last", "select * from t order by id",
+    ],
+    [
+        "create domain base as int", "create domain two as base", "create domain three as two", "create table t (id int, a two, b base, c three)", "create view va as select a from t", "create view vb as select b from t", "create view vc as select c, a from t", "create view vn as select 1::three as n", "create view vi as select c from vc", KEPT, LEANING,
+        "drop domain base", "drop domain two", "drop domain three", "alter table t drop c", "alter table t alter a type int", "alter table t alter c type two", "drop schema public", "drop domain two cascade", "select * from t", "select relname from pg_class where relkind = 'v' and relnamespace = 'public'::regnamespace order by 1", "drop view vb", "drop domain base", "drop domain base cascade", "select * from t",
+    ],
+    # rules of a domain that views read
+    POS + [
+        "create view v as select a, b from t", "alter domain pos add constraint less check (value < 25)", "alter domain pos add constraint less check (value < 35)", "insert into v values (36)", "alter domain pos add check ((select 1) = 1)", "alter domain pos drop constraint less", "insert into t values (4, 36)", "select a from v where a > 35",
+        "alter domain pos set default 9", "insert into v (b) values (5)", "alter table t alter id drop not null", "alter domain pos set not null", "update t set a = 1 where a is null", "alter domain pos set not null", "select * from v order by 1, 2", "alter type pos rename to positive", "select pg_typeof(a) from v limit 1",
+        "create sequence s", "create domain num as int default nextval('s')", "create table g (n num, k int)", "create view gv as select n, k from g", "insert into gv (k) values (1), (2) returning *", "insert into gv values (default, 3) returning *", "drop sequence s", "drop sequence s cascade", "select relname from pg_class where relkind = 'v' and relnamespace = 'public'::regnamespace order by 1",
+    ],
+    # which types somebody may name in a view or a policy, and MERGE and views under policies
+    POS + [
+        "create role ann", "create role bob", "grant create, usage on schema public to ann, bob", "revoke usage on type pos, small, word from public", "grant select, insert, update, delete on t to ann", "alter table t enable row level security", "create policy sees on t for all to ann using (a::int > 5 or a is null) with check (a < 50)", "set role ann",
+        "create view mine as select a from t", "create view mine as select id from t where a > 5", "create view named as select 5::pos::int as x", "create table own (a int)", "create policy p on own using (a::pos > 5)", "create policy p on own using (a > 5)", "alter policy p on own using (a > 5::small)", "reset role", "grant usage on type pos to ann", "set role ann", "create view again as select a from t",
+        "create policy q on own using (a::pos > 5)", "alter policy p on own using (a > 5::small)", "insert into t values (30, 60, 1, 'x')", "insert into t values (30, 0, 1, 'x')", "insert into t values (30, 60, 1, 'bad')", "insert into t values (30, 40, 1, 'x') returning *", "insert into t values (31, 3, 1, 'x')", "select id, a from again, (select 1 as id) o",
+        "merge into t using (values (1, 0), (2, 45), (40, 41)) s (i, n) on t.id = s.i when matched then update set a = s.n when not matched then insert (id, a, c) values (s.i, s.n, 'new')", "merge into t using (values (1, 60), (2, 45)) s (i, n) on t.id = s.i when matched then update set a = s.n", "merge into t using (values (41, 60)) s (i, n) on t.id = s.i when not matched then insert (id, a, c) values (s.i, s.n, 'new')",
+        "merge into t using (values (41, 0)) s (i, n) on t.id = s.i when not matched then insert (id, a, c) values (s.i, s.n, 'new')", "merge into t using (values (41, 42)) s (i, n) on t.id = s.i when not matched then insert (id, a, c) values (s.i, s.n, null)", "merge into t using (values (41, 42)) s (i, n) on t.id = s.i when not matched then insert (id, a) values (s.i, s.n) returning merge_action(), t.*",
+        "merge into t using (values (1, 9), (2, 45), (40, 44)) s (i, n) on t.id = s.i when matched and a > 20 then update set a = s.n, c = 'upd' when matched then delete returning merge_action(), old.a, new.a, pg_typeof(new.a)", "select * from t order by id", "reset role", "select * from t order by id",
+        "create view tv as select id, a, c from t where a < 45 with check option", "merge into tv using (values (2, 44), (50, 46)) s (i, n) on tv.id = s.i when matched then update set a = s.n when not matched then insert values (s.i, s.n, 'x')", "merge into tv using (values (2, 0)) s (i, n) on tv.id = s.i when matched then update set a = s.n",
+        "merge into tv using (values (50, 0)) s (i, n) on tv.id = s.i when not matched then insert values (s.i, s.n, 'x')", "merge into tv using (values (50, 9)) s (i, n) on tv.id = s.i when not matched then insert values (s.i, s.n, 'x') returning *", "drop owned by ann, bob cascade", "drop role ann, bob",
+    ],
+]
+
 CROWDS = [
     [
         "create domain pos as int check (value > 0)",

@@ -25,6 +25,8 @@ MORE = [
     "create table child (x int references t, y varchar(5), z int, w uuid references app.t on delete cascade on update set null, foreign key (y) references t (b) match full on delete restrict on update set default)",
     "create table pair (p int, q int, primary key (q, p), unique (p, q) deferrable initially deferred)", "create table other (r int, s int, constraint two foreign key (r, s) references pair (p, q), constraint turned foreign key (s, r) references pair (q, p) not enforced)",
     "select nextval('s')",
+    "create domain pos as int not null default 3 constraint more check (value > 0)", "create domain small as pos check (value < 100)", "create domain word as varchar(5) collate \"C\" not null", "create domain price as numeric(9, 4)", "create domain spans as interval second(2)", "create domain at as timestamp(3)[]", "create domain bits as bit(7)",
+    "create type mood as enum ('sad', 'ok')", "create domain feeling as mood default 'ok'", "create domain app.own as text[] collate \"C\"", "create domain words as text", "create table typed (a pos, b small not null, c word, d price, e spans, f at, g bits, h feeling, i app.own, j words, k pos[], l char(3), m mood)",
 ]
 OWN = "('public', 'app')"
 SCHEMA_OF = {"schemaname", "table_schema", "constraint_schema", "sequence_schema", "object_schema", "schema_name", "domain_schema", "specific_schema"}
