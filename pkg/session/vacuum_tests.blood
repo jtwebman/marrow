@@ -1,0 +1,155 @@
+/// VACUUM beside others, one step at a time, in a database many times bigger than its memory.
+namespace session
+
+/// Enough that a rollback of them leaves more nearly empty pages than anyone remembers.
+priv const MANY: u64 = 9000
+
+priv struct Party { hands: Hands, guests: Vec<Guest>, w: store.Worker, plans: run.Plans, out: run.Batch }
+
+priv fn three_guests() -> Vec<Guest> fails { expr.Error } { [Guest.new(2)?, Guest.new(5)?, Guest.new(8)?] }
+
+/// One turn of whoever is awake and has something to do.
+priv fn Party.turn(mut p: Party, h: House, b: Rings) needs { std.sys.Fs } {
+    for id in b.rung.with({ mut all => std.mem.take(mut all) }) { for i in 0..p.guests.len() { if 2 + 3 * i == id { p.guests[i].is_asleep = false } } }
+    for i in 0..p.guests.len() { if p.guests[i].talk.is_busy() && !p.guests[i].is_asleep { p.guests[i].step(h, b, mut p.plans, mut p.w, mut p.out) } }
+    for which in 0u64..4 { let _ = help(h, b, mut p.hands, which) }
+}
+
+/// Lets guest `i` say it, and goes on until that's over. Everyone else goes on too.
+priv fn Party.ask(mut p: Party, h: House, b: Rings, i: u64, text: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    p.guests[i].say(h, mut p.plans, text)
+    p.finish(h, b, i, text)
+}
+
+priv fn Party.finish(mut p: Party, h: House, b: Rings, i: u64, text: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    for n in 0u64..200_000 {
+        if !p.guests[i].talk.is_busy() { return p.guests[i].code.clone() }
+        p.turn(h, b)
+        if n % 100 == 99 { let _ = h.desk.tick(h.store) }
+    }
+    std.test.fail_msg("it never ends: $text")
+    ""
+}
+
+priv fn Party.must(mut p: Party, h: House, b: Rings, i: u64, text: str) needs { std.sys.Fs, std.test.Asserts } { std.test.assert_eq(text, p.ask(h, b, i, text), "") }
+
+/// Makes table `t` with 50 rows, and leaves nearly empty pages in it and its index.
+priv fn Party.hollow(mut p: Party, h: House, b: Rings) needs { std.sys.Fs, std.test.Asserts } {
+    p.must(h, b, 0, "create table t (id text primary key, n int, v text)")
+    p.must(h, b, 0, "create index on t (v)")
+    p.must(h, b, 0, "insert into t select md5(i::text), i, repeat(md5((i * 7)::text), 8) from generate_series(1, 50) i")
+    p.must(h, b, 0, "begin")
+    p.must(h, b, 0, "insert into t select md5(i::text), i, repeat(md5((i * 7)::text), 8) from generate_series(100, ${100 + MANY}) i")
+    p.must(h, b, 0, "rollback")
+    for _ in 0u64..2000 { p.turn(h, b) }
+}
+
+priv const CHECK: str = "select concat_ws(' ', count(*), sum(n), count(distinct v), (select count(*) from t where v > '')) from t"
+
+/// What the table has, as text.
+priv fn Party.seen(mut p: Party, h: House, b: Rings, i: u64) -> str needs { std.sys.Fs, std.test.Asserts } {
+    p.must(h, b, i, CHECK)
+    if p.guests[i].rows[0][0] is .Text(seen) { seen.clone() } else { "" }
+}
+
+/// Starts VACUUM and stops once it has given back some pages.
+priv fn Party.begin_vacuum(mut p: Party, h: House, b: Rings, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let before = h.store.pages()
+    p.guests[0].say(h, mut p.plans, text)
+    for _ in 0u64..5000 { if p.guests[0].talk.is_busy() && h.store.pages() + 50 > before { p.turn(h, b) } }
+    std.test.assert_eq("$text still goes on", p.guests[0].talk.is_busy(), true)
+}
+
+@derive(Copy, Show)
+priv enum Play { Alone, Whole, Nothing, Alters, Drops, Empties, Cancels, Leaves, Locked }
+
+priv fn act(h: House, b: Rings, mut p: Party, play: Play) needs { std.sys.Fs, std.test.Asserts } {
+    p.hollow(h, b)
+    let had = p.seen(h, b, 0)
+    let before = h.store.pages()
+    std.test.assert_eq("$play: $before pages, enough to give back", before > 700, true)
+    match play {
+        .Alone | .Whole => {
+            let memory = h.store.memory_used()
+            p.must(h, b, 0, if play is .Alone { "vacuum t" } else { "vacuum (analyze)" })
+            std.test.assert_eq("$play: its tag", p.guests[0].tag, "VACUUM")
+            std.test.assert_eq("$play: memory", h.store.memory_used() <= memory, true)
+        }
+        .Nothing => {
+            for text in ["vacuum (process_main false) t", "vacuum (only_database_stats)", "analyze t"] { p.must(h, b, 0, text) }
+            std.test.assert_eq("pages", h.store.pages(), before)
+            return
+        }
+        .Alters => {
+            p.begin_vacuum(h, b, "vacuum t")
+            p.guests[1].say(h, mut p.plans, "alter table t add column z int")
+            p.turn(h, b)
+            // It lines up behind the other, which waits for VACUUM.
+            p.must(h, b, 2, "insert into t values ('x', 1000, 'y')")
+            std.test.assert_eq("altered while VACUUM goes on", p.finish(h, b, 1, "alter"), "")
+            std.test.assert_eq("VACUUM is still at it", p.guests[0].talk.is_busy(), true)
+            std.test.assert_eq("VACUUM", p.finish(h, b, 0, "vacuum"), "")
+            p.must(h, b, 2, "delete from t where id = 'x'")
+        }
+        .Drops | .Empties => {
+            p.begin_vacuum(h, b, "vacuum")
+            p.must(h, b, 1, if play is .Drops { "drop table t" } else { "truncate t" })
+            std.test.assert_eq("VACUUM", p.finish(h, b, 0, "vacuum"), "")
+            for _ in 0u64..3000 { p.turn(h, b) }
+            std.test.assert_eq("$play: ${h.store.pages()} pages", h.store.pages() < 100, true)
+            return
+        }
+        .Cancels | .Leaves => {
+            p.begin_vacuum(h, b, "vacuum t")
+            if play is .Cancels {
+                assert p.guests[0].talk.cancel(h, refused("57014", "canceling statement due to user request"))
+                std.test.assert_eq("cancelled", p.finish(h, b, 0, "vacuum"), "57014")
+            } else {
+                p.guests[0].talk.leave(h)
+                let _ = p.finish(h, b, 0, "leaving")
+            }
+            std.test.assert_eq("some pages are back, not all", h.store.pages() < before && h.store.pages() > 300, true)
+            p.must(h, b, 1, "alter table t add column z int")
+            std.test.assert_eq("the rest", p.ask(h, b, 1, "vacuum t"), "")
+        }
+        .Locked => {
+            p.must(h, b, 1, "begin")
+            p.must(h, b, 1, "lock table t in share mode")
+            p.must(h, b, 0, "vacuum (skip_locked) t")
+            std.test.assert_eq("skipped", h.store.pages(), before)
+            std.test.assert_eq("told", p.guests[0].talk.client.notices.any({ n => n.code == "55P03" }), true)
+            p.guests[0].say(h, mut p.plans, "vacuum t")
+            for _ in 0u64..500 { p.turn(h, b) }
+            std.test.assert_eq("it waits", p.guests[0].talk.is_busy() && h.store.pages() == before, true)
+            // Meanwhile it keeps nobody from cleaning up.
+            p.must(h, b, 1, "commit")
+            std.test.assert_eq("VACUUM", p.finish(h, b, 0, "vacuum"), "")
+        }
+    }
+    std.test.assert_eq("$play: the rows", p.seen(h, b, 2), had)
+    std.test.assert_eq("$play: ${h.store.pages()} of $before pages are left", h.store.pages() < 150, true)
+}
+
+priv fn play_once(play: Play) needs { std.test.Asserts } fails { store.Error } {
+    provide { std.sys.MemFs } {
+        let hands: Option<Hands> = .None
+        let h = small_house(mut hands)?
+        let b = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
+        let guests = (try three_guests()).ok() ?? []
+        let came = guests.len()
+        if came == 3 && std.mem.take(mut hands) is .Some(taken) {
+            let made = Party { hands: taken, guests, w: store.Worker.new(h.store.page_size(), 4), plans: run.Plans.new(4, 1, 1 << 20), out: run.Batch.new() }
+            act(h, b, mut made, play)
+            let Party { hands: left, guests: _, w: _, plans: _, out: _ } = made
+            hands = .Some(left)
+        }
+        pull_down(move h, move hands, move b)
+        assert came == 3
+    }
+}
+
+test "VACUUM gives back pages that stayed nearly empty, of one table or of all" { for play in [Play.Alone, .Whole, .Nothing] { play_once(play)? } }
+
+test "VACUUM holds up nobody who changes the table, or its rows, or drops it" { for play in [Play.Alters, .Drops, .Empties] { play_once(play)? } }
+
+test "VACUUM can be cancelled and left, waits for whoever locked the table, and skips it if it's told to" { for play in [Play.Cancels, .Leaves, .Locked] { play_once(play)? } }

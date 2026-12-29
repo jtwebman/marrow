@@ -393,6 +393,7 @@ priv fn queued_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { E
         if h.deal(s, mut q, CRASH_ROWS)? is .Some(n) { faultdisk.Ledger.confirmed(n) }
         h.clean(s)?
         if (script + deals) % 7 == 0 { save(s, mut h.pw)? }
+        if (script + deals) % 9 == 0 { h.go_round(s, 5)? }
     }
 }
 
@@ -574,4 +575,102 @@ test "on several threads, pages are given back while others fill and empty the s
         let q = Intake { rows: kept, ..Intake.new(0) }
         assert reopened_wrong(2 * MIN_FRAMES, q)? == .None
     }
+}
+
+// ---- open transactions, and a whole tree ----
+
+priv fn Hands.change_many(mut h: Hands, s: Store, mut x: Txn, keys: Vec<u64>, adds: bool) needs { std.sys.Fs } fails { Error, Stop } {
+    for key in keys { assert h.put(s, mut x, key, if adds { .Insert { body: row_of(key, QUEUE_ROW) } } else { .Delete })? }
+}
+
+priv fn Hands.go_round(mut h: Hands, s: Store, most: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let x = Round.new()
+    loop {
+        match try s.go_round(mut h.w, TREE, mut x, most) {
+            .Ok(more) => if !more { return }
+            .Err(stop) => settle_with(s, mut h.pw, mut h.w, stop)?
+        }
+    }
+}
+
+test "pages whose rows an open transaction deleted stay, so that a rollback has room on a full disk" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES, .Share)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        let count: u64 = 3000
+        let (even, odd): (Vec<u64>, Vec<u64>) = ([], [])
+        for key in 0..count { if key % 2 == 0 { even.push(key) } else { odd.push(key) } }
+        for start in 0..count / 100 {
+            let x = Txn.new()
+            for key in start * 100..start * 100 + 100 { assert h.put(s, mut x, key, .Insert { body: row_of(key, QUEUE_ROW) })? }
+            h.commit(s, mut x)?
+        }
+        h.clean(s)?
+        let full = s.pages()
+        let (open, over) = (Txn.new(), Txn.new())
+        h.change_many(s, mut open, even, false)?
+        h.change_many(s, mut over, odd, false)?
+        h.commit(s, mut over)?
+        for _ in 0u64..3 {
+            s.flush()?
+            h.clean(s)?
+            h.go_round(s, 7)?
+            save(s, mut h.pw)?
+        }
+        // Next to nothing is left in them.
+        assert s.pages() == full
+        faultdisk.Control.fill(0)
+        let _ = h.fill_up(s, 100_000)?
+        h.roll_back(s, mut open)?
+        save(s, mut h.pw)?
+        faultdisk.Control.make_space()
+        let pairs = all_pairs(s, mut h.w, mut h.pw, TREE, .Up)?
+        for i in 0..even.len() { assert pairs[i].key == story_key(even[i]) }
+        assert audit_rows(s, mut h.pw, TREE, pairs)?.pages.len() == s.pages()
+    }
+}
+
+/// Empties most of a tree and goes round it: once has to be enough.
+priv fn empty_and_go_round(seed: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let r = std.rand.seeded(seed)
+    let q = Intake.new(seed)
+    {
+        let OpenStore { store: s, writer: pw } = with_tree(MIN_FRAMES, .Share)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        while q.rows.len() < 4000 { let _ = h.deal(s, mut q, 4000)? }
+        let x = Txn.new()
+        let (left, gone): (Vec<u64>, Vec<u64>) = ([], [])
+        for key in q.rows { if r.below(30) == 0 { left.push(key) } else { gone.push(key) } }
+        h.change_many(s, mut x, gone, false)?
+        h.commit(s, mut x)?
+        q.rows = left
+        while (try s.clean(mut h.w, mut h.c)) is .Err(stop) { settle_with(s, mut h.pw, mut h.w, stop)? }
+        // As after a crash: nobody remembers which pages they were.
+        while s.sparse.next(s.txns) is .Some(entry) { s.forget_sparse(entry.page) }
+        save(s, mut h.pw)?
+        let before = s.pages()
+        h.go_round(s, 1 + r.below(20))?
+        // Until that's written, merged pages count too.
+        save(s, mut h.pw)?
+        let few = s.pages()
+        assert before > 2 * few
+        // Two neighbours that are left never fit on one page together, or neither is nearly empty.
+        assert few < q.rows.len() * QUEUE_ROW / 4096 * 4 + 4
+        h.go_round(s, 50)?
+        save(s, mut h.pw)?
+        assert s.pages() == few
+        assert queue_wrong(s, mut h.pw, q)? == .None
+    }
+    assert reopened_wrong(MIN_FRAMES, q)? == .None
+}
+
+test "going round a tree merges whatever is nearly empty at every level, a few pages at a time" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs } { empty_and_go_round(seed)? }
+}
+
+test "pages that became neighbours when the branches above them were merged are merged too" {
+    // With each of these seeds one such page is nearly empty.
+    for seed in [900011u64, 910017] { provide { faultdisk.Disk, std.sys.SimFs } { empty_and_go_round(seed)? } }
 }

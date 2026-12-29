@@ -1,0 +1,114 @@
+/// What VACUUM does beyond the cleaning that goes on all the time: it gives back pages that stayed nearly empty.
+namespace run
+
+struct Rounds {
+    /// The tables still to do, last first. 0 is the catalog.
+    priv left: Vec<u32>
+    /// How the transaction had the first of them before, if it holds it now.
+    priv was: Option<store.HeldAs> = .None
+    /// The trees of that table still to do, once it's held.
+    priv trees: Vec<store.Tree> = []
+    priv done: Vec<u32> = []
+    /// How far it is in the last of `trees`.
+    priv at: store.Round
+    priv skips_locked: bool
+    priv paid: u64 = 0
+}
+
+/// Then others get a turn.
+priv const PAGES_AT_ONCE: u64 = 64
+
+fn Rounds.new(s: store.Store, ids: Vec<u32>, skips_locked: bool) -> Rounds fails { expr.Error } {
+    let left = ids.clone()
+    left.reverse()
+    let r = Rounds { left, at: store.Round.new(), skips_locked }
+    if !pay(s, mut r.paid, r.left.cap() * 4) { fail expr.out_of_memory() }
+    r
+}
+
+fn Rounds.close(mut r: Rounds, s: store.Store) { let _ = pay(s, mut r.paid, 0) }
+
+priv fn Rounds.next_table(mut r: Rounds) {
+    let _ = try r.left.pop()
+    r.was = .None
+    r.trees = []
+    r.done = []
+    r.at = store.Round.new()
+}
+
+/// Goes on with it. False once every table is done.
+fn Client.go_round(mut c: Client, s: store.Store, mut w: store.Worker, mut r: Rounds) -> bool fails { store.Stop, expr.Error } {
+    if r.left.is_empty() { return false }
+    let id = r.left[r.left.len() - 1]
+    if r.was is .Some(was) {
+        // Whoever wants to change the table keeps writers out while waiting, so it mustn't wait long.
+        if id != 0 && s.is_wanted(id, .Together) {
+            s.hold_less(mut c.txn, id, was)
+            r.was = .None
+            r.trees = []
+            return true
+        }
+    } else if !c.takes_table(s, mut w, id, mut r)? {
+        r.next_table()
+        return true
+    }
+    if r.trees.is_empty() && !c.finds_trees(s, mut w, id, mut r)? {
+        if r.was is .Some(was) && id != 0 { s.hold_less(mut c.txn, id, was) }
+        r.next_table()
+        return true
+    }
+    let tree = r.trees[r.trees.len() - 1]
+    if !s.go_round(mut w, tree, mut r.at, PAGES_AT_ONCE)? {
+        let _ = try r.trees.pop()
+        r.done.push(tree.id)
+        r.at = store.Round.new()
+    }
+    true
+}
+
+/// Holds the table as a write does. False if it isn't there any more, or isn't for this one.
+priv fn Client.takes_table(mut c: Client, s: store.Store, mut w: store.Worker, id: u32, mut r: Rounds) -> bool fails { store.Stop, expr.Error } {
+    if id == 0 {
+        r.was = .Some(s.held_as(c.txn, 0))
+        return true
+    }
+    let at = c.clerk.look(s, c.until)
+    let found = c.clerk.reader.table_at(s, mut w, store.View { at, txn: c.txn.id }, id)?
+    let name = if found is .Some(t) { t.name.clone() } else { "" }
+    let may = if found is .Some(table) { c.may_tidy(s, mut w, .Table { table })? } else { false }
+    // No snapshot while it waits, or nothing could be cleaned up.
+    c.clerk.look_away(s)
+    if !may { return false }
+    let was = s.held_as(c.txn, id)
+    match try catalog.hold_as(s, mut c.txn, id, .Together) {
+        .Ok(_) => ()
+        .Err(.Wait { .. }) if r.skips_locked => {
+            s.stop_waiting(mut c.txn)
+            c.tell(catalog.Notice { code: "55P03", message: "skipping vacuum of \"$name\" --- lock not available", warning: true })
+            return false
+        }
+        .Err(stop) => fail stop
+    }
+    r.was = .Some(was)
+    true
+}
+
+/// The trees that are left of it, as they are now. False if there are none.
+priv fn Client.finds_trees(mut c: Client, s: store.Store, mut w: store.Worker, id: u32, mut r: Rounds) -> bool fails { store.Stop, expr.Error } {
+    let all: Vec<store.Tree> = [catalog.TREE]
+    if id != 0 {
+        let at = c.clerk.look(s, c.until)
+        all = c.clerk.reader.trees_of(s, mut w, store.View { at, txn: c.txn.id }, id, .Total)? ?? []
+        c.clerk.look_away(s)
+    }
+    r.trees = all.filter { t => t.id != 0 && !r.done.contains(t.id) }
+    !r.trees.is_empty()
+}
+
+/// All tables, for a VACUUM that names none.
+fn Client.every_table(mut c: Client, s: store.Store, mut w: store.Worker, v: store.View) -> Vec<u32> fails { store.Stop, expr.Error } {
+    let out: Vec<u32> = []
+    if c.may_tidy(s, mut w, .System { name: "", is_view: false })? { out.push(0) }
+    for (schema, _) in c.reader.schemas(s, mut w, v)? { for (id, _) in c.reader.tables(s, mut w, v, schema)? { out.push(id) } }
+    out
+}
