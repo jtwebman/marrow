@@ -29,7 +29,9 @@ pub struct Plan {
     pub script: u64 = 0
     /// How many seeds to try at each place.
     pub seeds: u64 = 16
-    pub faults: Vec<Fault> = Fault.all()
+    /// The first of them, so that a long sweep can be split.
+    pub first: u64 = 0
+    pub faults: Vec<Fault> = Fault.usual()
 }
 
 pub struct Failure {
@@ -70,6 +72,10 @@ pub fn Report.expect_passed(r: Report) needs { std.test.Asserts } {
 
 priv const START: u64 = 0
 priv const AFTER_RUN: u64 = 1
+priv const BEFORE_OPENING: u64 = 2
+
+/// How many openings in a row can go wrong.
+priv const MOST_OPENINGS: u64 = 3
 
 /// What the run and the first reopening do on a healthy disk.
 priv struct Healthy {
@@ -83,7 +89,9 @@ pub fn sweep(plan: Plan) -> Report needs { Scenario, Control } {
     let report = Report {}
     let .Some(healthy) = begin(plan.script, mut report) else { return report }
     for fault in plan.faults {
-        if fault.on_reopen() { sweep_reopen(plan, fault, healthy, mut report) }
+        if fault == .Several { sweep_several(plan, healthy, mut report) }
+        else if fault == .Twice { sweep_twice(plan, healthy, mut report) }
+        else if fault.on_reopen() { sweep_reopen(plan, fault, healthy, mut report) }
         else { sweep_run(plan, fault, healthy, mut report) }
     }
     report
@@ -127,8 +135,10 @@ pub fn random_from(mut t: std.Tape) -> Report needs { Scenario, Control } {
 priv fn draw(script: u64, healthy: Healthy, choose: u64 -> u64) -> Case {
     let all = Fault.all()
     let fault = all[choose(all.len())]
-    let places = if fault == .ReadError { healthy.reads } else if fault.on_reopen() { 12 } else { healthy.ops.len() }
-    Case { script, fault, at: choose(places + 1), seed: choose(std.u32.MAX.to_u64()) }
+    let at = if fault == .Several { 1 + choose(MOST_OPENINGS) }
+        else if fault == .Twice { both_places(1 + choose(healthy.ops.len()), 1 + choose(24)) }
+        else { choose(1 + if fault == .ReadError { healthy.reads } else if fault.on_reopen() { 12 } else { healthy.ops.len() }) }
+    Case { script, fault, at, seed: choose(std.u32.MAX.to_u64()) }
 }
 
 /// Sets up the start, then checks that the scenario works at all: a full run, and reopening after it.
@@ -183,7 +193,7 @@ priv fn sweep_run(plan: Plan, fault: Fault, healthy: Healthy, mut report: Report
     let places = if fault == .ReadError { healthy.reads } else { healthy.ops.len() }
     for at in 0..places + 1 {
         if if fault == .ReadError { at == 0 } else { !applies(fault, at, healthy.ops) } { continue }
-        for seed in 0..plan.seeds {
+        for seed in plan.first..plan.first + plan.seeds {
             let case = Case { script: plan.script, fault, at, seed }
             if seed == 0 || !seed_waits(fault) {
                 start(case, fault, at)
@@ -198,7 +208,7 @@ priv fn sweep_run(plan: Plan, fault: Fault, healthy: Healthy, mut report: Report
 }
 
 priv fn sweep_reopen(plan: Plan, fault: Fault, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
-    for seed in 0..plan.seeds {
+    for seed in plan.first..plan.first + plan.seeds {
         let case = Case { script: plan.script, fault, at: 0, seed }
         crash_somewhere(case, healthy)
         Control.save(AFTER_RUN)
@@ -214,7 +224,86 @@ priv fn sweep_reopen(plan: Plan, fault: Fault, healthy: Healthy, mut report: Rep
     }
 }
 
+/// There are far too many ways to try all.
+priv const SEVERAL: u64 = 24
+
+priv fn sweep_several(plan: Plan, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
+    for seed in plan.first * SEVERAL..(plan.first + plan.seeds) * SEVERAL {
+        finish_several(Case { script: plan.script, fault: .Several, at: 1 + seed % MOST_OPENINGS, seed }, healthy, mut report)
+        if report.caught(.Several) { return }
+    }
+}
+
+priv fn finish_several(case: Case, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
+    report.scenarios += 1
+    let r = rng(case.seed)
+    let first = [Fault.CutBefore, .CutAfter, .Kill, .Error, .Error][pick(mut r, 5)]
+    start(Case { seed: next(mut r), ..case }, first, 1 + pick(mut r, healthy.ops.len()))
+    for _ in 0..case.at {
+        if pick(mut r, 3) == 0 { Control.power_off(next(mut r)) } else { Control.kill() }
+        Control.save(BEFORE_OPENING)
+        let _ = Scenario.reopen(case.script)
+        let seen = Control.counts()
+        let _ = Control.restore(BEFORE_OPENING)
+        let fault = [Fault.ReopenCut, .ReopenError, .ReopenError, .ReopenReadError][pick(mut r, 4)]
+        let places = if fault == .ReopenReadError { seen.reads } else { seen.changes }
+        // Past the last place, so that a third of the openings work.
+        Control.arm(fault, 1 + pick(mut r, places + places / 2 + 1), next(mut r))
+        let found = Scenario.reopen(case.script)
+        if !(found is .Refused) && judge_and_trust(found, false) is .Some(why) { return report.add(case, healthy, why) }
+    }
+    Control.power_off(next(mut r))
+    if judge_reopened(case, false) is .Some(why) { report.add(case, healthy, "after the last one, $why") }
+}
+
+/// Six seeds try every pair of faults.
+priv fn first_of_two(seed: u64) -> Fault { [Fault.Kill, .Error, .Error][seed % 3] }
+
+priv fn second_of_two(seed: u64) -> Fault { [Fault.ReopenCut, .ReopenError][seed / 3 % 2] }
+
+priv fn sweep_twice(plan: Plan, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
+    for place in 1..=healthy.ops.len() {
+        for seed in plan.first..plan.first + plan.seeds {
+            start_twice(Case { script: plan.script, fault: .Twice, at: both_places(place, 0), seed })
+            Control.save(AFTER_RUN)
+            let _ = Scenario.reopen(plan.script)
+            let changes = Control.counts().changes
+            for opening in 1..=changes + 1 {
+                let _ = Control.restore(AFTER_RUN)
+                finish_twice(Case { script: plan.script, fault: .Twice, at: both_places(place, opening), seed }, healthy, mut report)
+                if report.caught(.Twice) { return }
+            }
+        }
+    }
+}
+
+priv fn start_twice(case: Case) needs { Scenario, Control } {
+    start(case, first_of_two(case.seed), case.at / OPENING_PLACES)
+    Control.kill()
+}
+
+priv fn finish_twice(case: Case, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
+    report.scenarios += 1
+    let r = rng(case.seed ^ std.hash.mix64(case.at))
+    Control.arm(second_of_two(case.seed), case.at % OPENING_PLACES, next(mut r))
+    let found = Scenario.reopen(case.script)
+    if !(found is .Refused) && judge_and_trust(found, false) is .Some(why) { return report.add(case, healthy, why) }
+    if pick(mut r, 2) == 0 {
+        Control.kill()
+        Control.arm(.ReopenError, 1 + pick(mut r, 24), next(mut r))
+        let again = Scenario.reopen(case.script)
+        if !(again is .Refused) && judge_and_trust(again, false) is .Some(why) { return report.add(case, healthy, why) }
+    }
+    Control.power_off(next(mut r))
+    if judge_reopened(case, false) is .Some(why) { report.add(case, healthy, "after the last one, $why") }
+}
+
 priv fn run_case(case: Case, healthy: Healthy, mut report: Report) needs { Scenario, Control } {
+    if case.fault == .Twice {
+        start_twice(case)
+        return finish_twice(case, healthy, mut report)
+    }
+    if case.fault == .Several { return finish_several(case, healthy, mut report) }
     if case.fault.on_reopen() {
         crash_somewhere(case, healthy)
         finish_reopen(case, healthy, mut report)
@@ -288,7 +377,13 @@ priv fn judge_and_trust(found: Found, lies: bool) -> Option<str> needs { Control
 priv fn wrong_so_far() -> Option<str> needs { Control } { Control.promises().wrong.get_cloned(0) }
 
 priv fn Report.add(mut r: Report, case: Case, healthy: Healthy, why: str) needs { Control } {
-    let place = if case.fault is .ReadError | .ReopenReadError { "read ${case.at}" }
+    let place = if case.fault == .Several { "${case.at} openings" }
+        else if case.fault == .Twice {
+            let run = case.at / OPENING_PLACES
+            let what = if healthy.ops.get_view(run.wrapping_sub(1)) is .Some(op) { op.describe() } else { "nothing" }
+            "change $run, a $what, and change ${case.at % OPENING_PLACES} while reopening"
+        }
+        else if case.fault is .ReadError | .ReopenReadError { "read ${case.at}" }
         else if case.fault.on_reopen() { "change ${case.at} while reopening" }
         else if healthy.ops.get_view(case.at.wrapping_sub(1)) is .Some(op) { "change ${case.at}, a ${op.describe()}" }
         else { "the end of the run" }

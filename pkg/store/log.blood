@@ -540,6 +540,8 @@ priv struct Survey {
     priv places: u64
     /// Those that surely have room on disk: they were marked, or used after that.
     priv made: Set<u64>
+    /// Those that are there twice, because a crash or a failed flush stopped the cutting of the file (R44).
+    priv doubled: Vec<Region>
     priv end: u64
     priv last_sum: u64
     priv proven: u64
@@ -578,32 +580,68 @@ pub fn FoundLog.begin(move f: FoundLog, random: u32) -> OpenLog needs { std.sys.
     let replaced: Vec<Held> = []
     let heads: Vec<Option<RegionHead>> = Vec.filled<Option<RegionHead>>(s.places, .None)
     for x in s.replay.regions { heads[x.place] = .Some(x.head) }
+    let unsure: Vec<u64> = []
     for place in 0..s.places {
-        let until: u64 = 0
-        let needed: Option<RegionHead> = .None
-        if heads[place] is .Some(head) {
-            for part in old {
-                let number = head.number
-                if head.epoch != part.epoch || number < g.region(part.from) || g.start(number) >= part.to { continue }
-                needed = .Some(head)
-                until = std.num.max(until, std.num.min(g.end(number) + 1, std.num.min(part.to, s.proven)))
+        let head = heads[place]
+        match needed_until(g, old, head, s.proven) {
+            .Some(until) => {
+                let head = head ?? continue
+                if until > start.from { w.held.push(Held { place, until, head }) } else { replaced.push(Held { place, until: 0, head }) }
             }
+            .None => if could_be_read(g, start, head) { unsure.push(place) } else { w.spare(place, s.made) }
         }
-        let .Some(head) = needed else {
-            if s.made.contains(place) { w.free.push(place) } else { w.unmade.push(place) }
-            continue
-        }
-        if until > start.from { w.held.push(Held { place, until, head }) } else { replaced.push(Held { place, until: 0, head }) }
+    }
+    // What can be read may be in memory only, so nothing that it stands for is used again before it's surely on disk.
+    for x in s.doubled {
+        if needed_until(g, old, .Some(x.head), s.proven).is_some() { confirm_heads(fd, x, of.database, g)? }
+    }
+    let ready = w.free.len() + if w.bare { w.unmade.len() } else { 0 }
+    if !unsure.is_empty() && ready < g.region(s.end) + 1 - g.region(s.proven) {
+        for x in s.replay.regions { if x.head.epoch == old[old.len() - 1].epoch && x.head.start.is_some() { confirm_heads(fd, x, of.database, g)? } }
+        for place in unsure { w.spare(place, s.made) }
+        unsure.clear()
     }
     let opened = copy_unproven(fd, of.database, mut s, mut w, epoch)?
     // Only now does nothing need the batches that were copied.
     for h in replaced { w.held.push(h) }
+    for place in unsure { w.spare(place, s.made) }
     w.free_regions()
     let segments: Vec<Segment> = []
     for g in old { if g.from < s.proven { segments.push(Segment { from: g.from, to: std.num.min(g.to, s.proven), epoch: g.epoch }) } }
     segments.push(Segment { from: s.proven, to: std.u64.MAX, epoch })
     for r in s.replay.regions { opened.push(r) }
     OpenLog { log: new_log(move fd, of.database, epoch, s.end, s.proven, w), writer: w, replay: new_replay(g, opened, segments, s.end) }
+}
+
+/// How far replay needs the region with this header, if at all.
+priv fn needed_until(g: Grid, parts: [Segment], head: Option<RegionHead>, proven: u64) -> Option<u64> {
+    let .Some(h) = head else { return .None }
+    let until: Option<u64> = .None
+    for part in parts {
+        if h.epoch != part.epoch || h.number < g.region(part.from) || g.start(h.number) >= part.to { continue }
+        until = .Some(std.num.max(until ?? 0, std.num.min(g.end(h.number) + 1, std.num.min(part.to, proven))))
+    }
+    until
+}
+
+/// Whether the disk may be such that replay needs the region with this header, whatever we read: the starts of any number of
+/// epochs may never have reached it. That's over once a newer epoch's start is surely on disk (R56).
+priv fn could_be_read(g: Grid, start: LogStart, head: Option<RegionHead>) -> bool {
+    if head is .Some(h) { h.epoch >= start.epoch && h.number >= g.region(start.from) } else { false }
+}
+
+priv fn LogWriter.spare(mut w: LogWriter, place: u64, made: Set<u64>) { if made.contains(place) { w.free.push(place) } else { w.unmade.push(place) } }
+
+/// Writes a region's headers again, one at a time, so that a power cut can't take both.
+priv fn confirm_heads(fd: std.os.Fd, x: Region, database: u64, g: Grid) needs { std.sys.Fs } fails { Error } {
+    let (front, back) = (x.place * g.size, x.place * g.size + g.size - SECTOR)
+    let b = std.bytes.Bytes.new()
+    let _ = io("read the log", try std.sys.Fs.read_at(fd, back, SECTOR, mut b))?
+    let both: [u64] = if RegionHead.decode(b, database) == .Some(x.head) { [front, back] } else { [back, front] }
+    for at in both {
+        let _ = io("write the log", try std.sys.Fs.write_at(fd, at, x.head.encode(database)))?
+        io("flush the log", try std.sys.Fs.sync(fd, .Stable))?
+    }
 }
 
 /// Copies every batch that might not really be on disk to the new epoch, flushes, and only then starts the epoch
@@ -646,6 +684,7 @@ priv fn survey(fd: std.os.Fd, database: u64, g: Grid, start: LogStart) -> Survey
     let places = (size + g.size - 1) / g.size
     let regions: Vec<Region> = []
     let made: Set<u64> = Set.new<u64>()
+    let doubled: Vec<Region> = []
     let top_epoch = start.epoch
     for place in 0..places {
         let best: Option<RegionHead> = .None
@@ -659,8 +698,10 @@ priv fn survey(fd: std.os.Fd, database: u64, g: Grid, start: LogStart) -> Survey
         }
         if best is .Some(head) {
             if (place + 1) * g.size <= size && !head.hollow { let _ = made.insert(place) }
-            // The same one twice was left by a crash while the file was cut (R44).
-            if !regions.any({ x => x.head.number == head.number && x.head.epoch == head.epoch }) { regions.push(Region { place, head }) }
+            match regions.find({ x => x.head.number == head.number && x.head.epoch == head.epoch }) {
+                .Some(first) => doubled.push(first)
+                .None => regions.push(Region { place, head })
+            }
             top_epoch = std.num.max(top_epoch, head.epoch)
         }
     }
@@ -700,7 +741,7 @@ priv fn survey(fd: std.os.Fd, database: u64, g: Grid, start: LogStart) -> Survey
             if h.epoch > newest.epoch || h.epoch == newest.epoch && h.flushed > end { fail .LogDamaged { at: end } }
         }
     }
-    Survey { last_sum: replay.sum ?? 0, replay, places, made, end, proven, top_epoch, marks }
+    Survey { last_sum: replay.sum ?? 0, replay, places, made, doubled, end, proven, top_epoch, marks }
 }
 
 /// Which epoch each part of the log is read from: a newer epoch replaces older ones from where it starts.

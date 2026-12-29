@@ -1249,6 +1249,13 @@ After step 6. No benchmarks and no connection tests before it.
 - done when: a sort of 18 MB with little memory takes about as long on Windows as on Linux, files are deleted and cut as before on Windows and Linux, also while a helper writes and when the database closes, and the tests with crashes and full disks pass.
 - note: measured 2026-12-29 on this PC. A `GROUP BY` on 864 rows with texts of 9,000 characters takes 4.2 s, of which the processor works 0.8 s; on Linux 0.17 s, stock Postgres there 0.08 s. Without Marrow, 18 MB in blocks of 64 KB: 1.2 to 1.5 s when the file is opened for each, 0.01 s with one handle.
 
+### S2-8m Open a database whose log lost a region's headers
+- status: todo (after 0.2.0)
+- deps: none
+- note: builds from `main` between 0.0.1 and 0.2.0 could lose both headers of the region where the log starts, by a kill or a failed flush while closing and then a power cut. No release can (R56 in `docs/storage.md`). The database is then refused with "the database's log is missing", though all batches are still there: shown for all 86 cases that the test "a region that was copied while the file was cut .." finds in the code before the fix (2026-12-29).
+- do: each batch says which place in the log it is, which epoch and which database, so a region without headers can be known by its batches. Do it only where it's sure: every batch from the checkpoint on is there, in one epoch, and nothing contradicts it. Otherwise refuse as now, but tell a log that's there without its start from one that's missing or another database's.
+- done when: those 86 cases open with every commit, a foreign, cut or older log is still refused, and the fuzz tests of opening cover it.
+
 ### S2-8k A long query beside many writers reads several old versions at once
 - status: todo (after 0.2.0)
 - deps: S2-8h

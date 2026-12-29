@@ -1,0 +1,292 @@
+/// Openings of the log that fail one after another. Each reads what the ones before it left, also what never reached the disk.
+namespace store
+
+priv const SMALL_PAGE: u64 = 4096
+
+/// How an opening ends early.
+@derive(Copy, Eq, Show)
+priv enum Ending { Killed, Failed { after: faultdisk.AfterFlush } }
+
+priv const ENDINGS: [Ending; 3] = [.Killed, .Failed { after: .LooksSaved }, .Failed { after: .Dropped }]
+
+@derive(Copy, Show)
+priv struct Ground { priv regions: u64, priv bare: bool, priv commits: u64 }
+
+priv fn small_record(commit: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.zeroed_u8(3000)
+    for i in 0..b.len() / 8 { b.put_u64_le(i * 8, commit + i) }
+    b
+}
+
+priv fn small_log(random: u32, bare: bool) -> Both needs { std.sys.Fs } fails { Error } {
+    let Opened { file, writer } = open_file(PATH)?
+    errdefer file.close()
+    let h = writer.header()
+    let OpenLog { log, writer: log_writer, replay } = open_log(LOG_PATH, LogOf { database: 99, page_size: SMALL_PAGE, bare }, LogStart { from: h.replay_from, epoch: h.epoch }, random)?
+    Both { file: move file, writer, log: move log, log_writer, replay }
+}
+
+/// One flush saves all commits, in several regions, so no batch says that they're safe.
+priv fn lay_out(g: Ground) needs { std.sys.Fs } fails { Error } {
+    let OpenLog { log: first, writer: _, replay: _ } = create_log_of(g.regions, LOG_PATH, LogOf { database: 99, page_size: SMALL_PAGE, bare: g.bare }, 5)?
+    let epoch = first.epoch
+    first.close()
+    create_file(PATH, NewFile { page_size: SMALL_PAGE, database: 99, log: LogStart { from: FIRST_LSN, epoch } })?.close()
+    let Both { file, writer: _, log, log_writer, replay: _ } = small_log(6, g.bare)?
+    defer file.close()
+    defer log.close()
+    for c in 1..=g.commits { let _ = log.append(small_record(c)) }
+    let _ = log_writer.flush(log)?
+}
+
+/// A checkpoint comes late, so all that's needed is far back in the file. Then `flushes` save `each` commits.
+priv fn lay_out_far(bare: bool, flushes: u64, each: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    lay_out(Ground { regions: 1, bare, commits: 0 })?
+    let Both { file, writer, log, log_writer, replay: _ } = small_log(7, bare)?
+    defer file.close()
+    defer log.close()
+    for c in 1u64..=75 {
+        let _ = log.append(small_record(c))
+        let _ = log_writer.flush(log)?
+    }
+    checkpoint_log(file, mut writer, log, mut log_writer, 75)?
+    for i in 0..flushes {
+        for c in 0..each { let _ = log.append(small_record(76 + i * each + c)) }
+        let _ = log_writer.flush(log)?
+    }
+    75 + flushes * each
+}
+
+/// Opens the log and says how many commits are there. With `more`, it adds one, and tells once that's safe.
+priv fn count_commits(random: u32, bare: bool, more: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let Both { file, writer, log, log_writer, replay } = small_log(random, bare)?
+    defer file.close()
+    defer log.close()
+    let record = std.bytes.Bytes.new()
+    let count = writer.header().next_txn - 1
+    while replay.next(log, mut record)? is .Some(_) {
+        if record.view_of() != small_record(count + 1).view_of() { fail .LogDamaged { at: count } }
+        count += 1
+    }
+    if !more { return count }
+    let _ = log.append(small_record(count + 1))
+    // The opening worked, so what it found stays.
+    if (try log_writer.flush(log)).is_ok() { count + 1 } else { count }
+}
+
+priv fn found(random: u32, bare: bool, more: bool) -> Option<u64> needs { std.sys.Fs } { (try count_commits(random, bare, more)).ok() }
+
+/// How many changes to the disk the next opening makes. Leaves everything as it was.
+priv fn changes_of_opening(slot: u64, random: u32, bare: bool, more: bool) -> u64 needs { std.sys.Fs, faultdisk.Control } {
+    faultdisk.Control.save(slot)
+    faultdisk.Control.disarm()
+    let _ = found(random, bare, more)
+    let all = faultdisk.Control.counts().changes
+    let _ = faultdisk.Control.restore(slot)
+    all
+}
+
+/// The fault that makes the change at `at` end so, and its seed.
+priv fn ending_of(e: Ending, at: u64, seed: u64) -> (faultdisk.Fault, u64) {
+    let .Failed { after } = e else { return (.Kill, seed) }
+    let s = seed
+    while faultdisk.after_failed_flush(at, s) != after { s += 1 }
+    (.Error, s)
+}
+
+priv fn arm_ending(e: Ending, at: u64, seed: u64) needs { faultdisk.Control } {
+    let (fault, s) = ending_of(e, at, seed)
+    faultdisk.Control.arm(fault, at, s)
+}
+
+priv fn try_every_pair(g: Ground) needs { std.test.Asserts } fails { Error } {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        lay_out(g)?
+        faultdisk.Control.save(0)
+        let firsts = changes_of_opening(3, 8, g.bare, false)
+        for a in 1..=firsts {
+            for e in ENDINGS {
+                let _ = faultdisk.Control.restore(0)
+                arm_ending(e, a, a)
+                let one = found(8, g.bare, false)
+                faultdisk.Control.kill()
+                faultdisk.Control.save(1)
+                let seconds = changes_of_opening(3, 9, g.bare, false)
+                for b in 1..=seconds {
+                    for f in ENDINGS {
+                        let what = "$g, $e at $a of $firsts, $f at $b of $seconds"
+                        let _ = faultdisk.Control.restore(1)
+                        arm_ending(f, b, b)
+                        let two = found(9, g.bare, false)
+                        faultdisk.Control.kill()
+                        std.test.assert_eq("$what: before", (one ?? g.commits, two ?? g.commits), (g.commits, g.commits))
+                        faultdisk.Control.save(2)
+                        let thirds = changes_of_opening(3, 10, g.bare, false)
+                        for cut in 1..=thirds + 1 {
+                            let _ = faultdisk.Control.restore(2)
+                            faultdisk.Control.arm(.CutBefore, cut, cut)
+                            let _ = found(10, g.bare, false)
+                            faultdisk.Control.power_off(a + b + cut)
+                            std.test.assert_eq("$what, power cut at $cut of $thirds", found(11, g.bare, false), Option<u64>.Some(g.commits))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "two openings that fail anywhere, and a power cut anywhere in the third, lose nothing" { try_every_pair(Ground { regions: 7, bare: false, commits: 30 })? }
+
+test "two openings that fail anywhere, and a power cut anywhere in the third, lose nothing with nothing set aside" { try_every_pair(Ground { regions: 7, bare: true, commits: 30 })? }
+
+/// Up to five openings that may each fail, and then the power goes out.
+priv fn fail_several(seed: u64) needs { std.test.Asserts } fails { Error } {
+    let r = std.rand.seeded(seed)
+    let g = Ground { regions: 1 + r.below(16), bare: r.below(4) == 0, commits: 1 + r.below(90) }
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        lay_out(g)?
+        let (safe, written) = (g.commits, g.commits)
+        let what = "seed $seed, $g"
+        for i in 0..1 + r.below(5) {
+            let more = r.below(4) == 0
+            let random = (20 + i).to_u32()
+            let changes = changes_of_opening(3, random, g.bare, more)
+            // The last change is the flush that everything hangs on.
+            let at = if r.below(2) == 0 { changes } else { 1 + r.below(changes + 1) }
+            let e = ENDINGS[r.below(3)]
+            arm_ending(e, at, r.below(1000))
+            let got = found(random, g.bare, more)
+            faultdisk.Control.kill()
+            what.push("; $e at $at of $changes, found $got")
+            // One that was added but not flushed may be there or not.
+            if more { written += 1 }
+            if got is .Some(n) {
+                std.test.assert_eq("$what: $safe to $written", n >= safe && n <= written, true)
+                safe = n
+            }
+        }
+        let last = changes_of_opening(3, 40, g.bare, false)
+        let cut = 1 + r.below(last + 1)
+        faultdisk.Control.arm(.CutBefore, cut, seed)
+        let _ = found(40, g.bare, false)
+        faultdisk.Control.power_off(seed)
+        let end = found(41, g.bare, false) ?? 0
+        std.test.assert_eq("$what; power cut at $cut of $last; $safe were safe, and $end are there", end >= safe && end <= written, true)
+    }
+}
+
+test "up to five openings in a row that fail anywhere, and a power cut, lose nothing" (seed: u64) {
+    for i in 0u64..150 { fail_several(std.hash.mix64(seed) ^ i)? }
+}
+
+/// Linux may call saved what a failed flush didn't write, so the starts of both epochs are only in memory. The third opening
+/// reads the second one, and what was committed is only in the regions of an epoch that neither of them mentions.
+test "commits that two openings copied, but whose epochs never reached the disk, aren't written over" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        lay_out(Ground { regions: 7, bare: false, commits: 30 })?
+        for random in [8u32, 9] {
+            let last_flush = changes_of_opening(3, random, false, false)
+            arm_ending(.Failed { after: .LooksSaved }, last_flush, 1)
+            assert found(random, false, false) == .None
+            faultdisk.Control.kill()
+        }
+        let steps = changes_of_opening(3, 10, false, false)
+        faultdisk.Control.save(0)
+        for cut in 1..=steps {
+            for power in 0u64..8 {
+                let _ = faultdisk.Control.restore(0)
+                faultdisk.Control.arm(.CutBefore, cut, cut)
+                assert found(10, false, false) == .None
+                faultdisk.Control.power_off(power)
+                std.test.assert_eq("power cut $power at $cut of $steps", found(11, false, false), Option<u64>.Some(30))
+            }
+        }
+    }
+}
+
+/// Cuts the file as closing does, with a fault at `at`. Returns how many regions were moved, if it gets that far.
+priv fn cut_small(bare: bool, fault: faultdisk.Fault, at: u64, seed: u64) -> Option<u64> needs { std.sys.Fs, faultdisk.Control } fails { Error } {
+    let Both { file, writer: _, log, log_writer, replay: _ } = small_log(8, bare)?
+    defer file.close()
+    defer log.close()
+    faultdisk.Control.arm(fault, at, seed)
+    (try log_writer.cut_file(log.fd, 99, 1)).ok()
+}
+
+/// Linux may take what a failed flush didn't write for written. Then it can be read until the power goes out.
+test "a region that was copied while the file was cut counts only once it's on disk" {
+    for bare in [false, true] {
+        let steps: u64 = 0
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let _ = lay_out_far(bare, 25, 1)?
+            let moved = cut_small(bare, .CutBefore, std.u64.MAX, 0)? ?? 0
+            steps = faultdisk.Control.counts().changes
+            std.test.assert_eq("bare: $bare, regions moved", moved > 0, true)
+        }
+        for at in 1..=steps {
+            for e in ENDINGS {
+                for power in 0u64..4 {
+                    provide { faultdisk.Disk, std.sys.SimFs } {
+                        let last = lay_out_far(bare, 25, 1)?
+                        let (fault, seed) = ending_of(e, at, at)
+                        let _ = cut_small(bare, fault, at, seed)?
+                        faultdisk.Control.kill()
+                        faultdisk.Control.save(2)
+                        let opening = changes_of_opening(3, 9, bare, false)
+                        for cut in 1..=opening + 1 {
+                            let what = "bare: $bare, $e at $at of $steps, power cut $power at $cut of $opening"
+                            let _ = faultdisk.Control.restore(2)
+                            faultdisk.Control.arm(.CutBefore, cut, cut)
+                            std.test.assert_eq("$what: before", found(9, bare, false), if cut > opening { Option<u64>.Some(last) } else { .None })
+                            faultdisk.Control.power_off(power * 100 + cut)
+                            std.test.assert_eq("$what: after", found(10, bare, false), Option<u64>.Some(last))
+                            std.test.assert_eq("$what: after that", found(11, bare, false), Option<u64>.Some(last))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// So many openings work, the next is stopped anywhere, and the one after that is cut short at every step.
+priv fn stop_after(openings: u32) needs { std.test.Asserts } fails { Error } {
+    for bare in [false, true] {
+        for (flushes, each) in [(25u64, 1u64), (3, 20), (1, 40)] {
+            provide { faultdisk.Disk, std.sys.SimFs } {
+                let last = lay_out_far(bare, flushes, each)?
+                for i in 0..openings { assert found(20 + i, bare, false) == .Some(last) }
+                faultdisk.Control.save(0)
+                let steps = changes_of_opening(3, 8, bare, false)
+                for at in 1..=steps {
+                    for e in ENDINGS { stop_there("bare: $bare, $flushes flushes of $each commits, $openings openings, $e at $at of $steps", bare, e, at, last) }
+                }
+            }
+        }
+    }
+}
+
+priv fn stop_there(what: str, bare: bool, e: Ending, at: u64, last: u64) needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } {
+    for power in 0u64..4 {
+        let _ = faultdisk.Control.restore(0)
+        arm_ending(e, at, at)
+        let _ = found(8, bare, false)
+        faultdisk.Control.kill()
+        faultdisk.Control.save(2)
+        let opening = changes_of_opening(3, 9, bare, false)
+        for cut in 1..=opening + 1 {
+            let _ = faultdisk.Control.restore(2)
+            faultdisk.Control.arm(.CutBefore, cut, cut)
+            let _ = found(9, bare, false)
+            faultdisk.Control.power_off(power * 100 + cut)
+            std.test.assert_eq("$what, power cut $power at $cut of $opening", found(10, bare, false), Option<u64>.Some(last))
+        }
+    }
+}
+
+test "an epoch that an opening couldn't flush counts only once it's on disk" { stop_after(0)? }
+
+test "an epoch that the second opening couldn't flush counts only once it's on disk" { stop_after(1)? }
+
+test "an epoch that the third opening couldn't flush counts only once it's on disk" { stop_after(2)? }
