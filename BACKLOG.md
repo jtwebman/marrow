@@ -592,7 +592,7 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-3
 - do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM` that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). Into others they go since S6-4b. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. `(a, b) IN (SELECT ..)` compares each row with every row of the query (`Kind.Each` with `others`), even if the query needs nothing from outside: 10,000 with 10,000 are 100 million comparisons. Then aggregates of the query around.
 - landed: `EXISTS`, `IN`, `NOT IN` and the like in a `WHERE`, also of `UPDATE` and `DELETE`, are joins of their own kind (`pkg/expr/semi.blood`, `pkg/run/semi.blood`; how: "`EXISTS`, `IN` and their opposites as joins" in `docs/queries.md`). Two tables of a million rows without an index, on a busy machine: 5 to 7 seconds for the join, 7 to 10 for `EXISTS`, 5 to 7 for `NOT IN`; stock takes about 0.9 for each of them. An `EXISTS` or `IN` that drops an outer join's rows with nulls makes it a plain one, also for `FOR UPDATE`, through queries in `FROM` too. `(a, b) IN (SELECT ..)` is joined like one column, and `NOT IN` with columns that may be null takes up to three joins; where it can't be a join, the rows are looked up in order.
-- left: rows with big values (with S6-3i), conditions into queries that lock rows, aggregates of the query around. An `IN` below an `OR` or among the outputs keeps what the query gives in memory, and fails with `53200` if that's too much.
+- left: rows with big values, with S6-3i. The rest has tasks of its own: S6-3j, S6-3k and S6-3l.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
@@ -631,6 +631,25 @@ Before step 5, because everything should work before we test connections and spe
 - found (2026-12-28): `SELECT id, cardinality(a) FROM t, unnest(a) x` copies the whole array for each of its elements: 20,000 texts of 100 bytes didn't end within 30 seconds. Every join does that with a long value of either side that's asked for after it. The memory is counted and others get their turn, but it's slow.
 - do: hand on long values without a copy, or work out before the join what only needs one side.
 - done when: the query above takes about as long as without `cardinality(a)`, with the same memory.
+
+### S6-3j An `IN` that can't be a join, over many rows
+- status: todo
+- deps: S6-3e
+- found (2026-12-28): below an `OR`, or among the outputs, `x IN (SELECT ..)` keeps all that the query gives in memory, as an array that's put in order (`Machine.look_through` and `order_rows`, `pkg/expr/machine.blood`), and fails with `53200` if that's too much. In the Linux box with the settings it has by default, `SELECT count(*) FROM a WHERE id < 0 OR k IN (SELECT k FROM b)` failed for a million rows, and `(k, id) IN (SELECT k, id FROM b WHERE id < 200000)` for 200,000. It says so within half a second, and nothing is wrong afterwards, but stock answers. Rows of 300 bytes in the query take about 2 KB of memory each.
+- do: work the condition out in a join that keeps every left row and says whether it matched (a mark), with the nulls of `IN` and `NOT IN`, so that it's hashed and goes to the temporary file like any other. The `OR` then reads the mark. For outputs too. What's left in memory should take about what its values do.
+- done when: both queries above answer in about the time of the same `IN` without `OR`, within a join's memory, and random ones give the same rows as stock.
+
+### S6-3k Conditions into queries that lock rows
+- status: todo
+- deps: S6-3e
+- do: a condition around a query in `FROM` goes into it also if it locks rows, as in Postgres, which then locks only the rows that meet it (the table of differences in `docs/queries.md` has it). It can make an outer join in there a plain one too: today `FOR UPDATE` of a query over one with `ORDER BY` and a left join is refused with `0A000` where stock isn't (`KIND=locks scripts/sql-diff.sh 31 600`, the one that differs).
+- done when: random queries with several clients lock the same rows as stock, and its row in the table of differences is gone.
+
+### S6-3l Aggregates and the query around them
+- status: todo
+- deps: S6-3e
+- do: what S6-3e left over: queries in expressions whose aggregates belong to the query around them (`SELECT (SELECT sum(t.a)) FROM t`).
+- done when: random ones give the same as stock.
 
 ### S6-4 Indexes that aren't unique
 - status: done
