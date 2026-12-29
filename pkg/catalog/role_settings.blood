@@ -1,0 +1,82 @@
+/// ALTER ROLE .. SET and ALTER DATABASE .. SET: what settings are for a role that logs in.
+namespace catalog
+
+/// What becomes of a setting, once somebody has checked the value: `None` is as if it had never been set. All of them go
+/// if there's no name.
+pub struct NewHabit { pub name: Option<str>, pub value: Option<str> }
+
+/// The settings of a role in one database, or in any if `database` is 0. Role 0 is everyone.
+struct RoleHabits { role: u32, database: u32, all: Vec<(str, str)> }
+
+/// In bytes, for one role in one database. Every login reads them before it's known how much memory they take.
+priv const MOST_HABITS: u64 = 64 << 10
+
+priv fn habits_of(role: u32) -> Vec<u8> { numbered(17, role) }
+
+priv fn habits_in(role: u32, database: u32) -> Vec<u8> {
+    let out = habits_of(role)
+    out.push_u32_be(database)
+    out
+}
+
+priv fn habit_key(role: u32, database: u32, name: str) -> Vec<u8> {
+    let out = habits_in(role, database)
+    out.push_bytes(std.bytes.of_str(name))
+    out
+}
+
+/// By database, those for any first.
+fn Reader.role_habits(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, role: u32) -> Vec<RoleHabits> fails { store.Stop, expr.Error } {
+    let out: Vec<RoleHabits> = []
+    for i in r.kept_items(s, mut w, v, habits_of(role))? {
+        if i.key.len() < 9 { fail damaged("a row with half a key") }
+        let database = std.bytes.load_u32_be(i.key, 5)
+        let last = out.len()
+        if last == 0 || out[last - 1].database != database { out.push(RoleHabits { role, database, all: [] }) }
+        out[out.len() - 1].all.push((i.name(9)?, i.text(0)))
+    }
+    out
+}
+
+/// What settings a role begins with, by name. What's said for the role in this database counts most, then for the role,
+/// then for the database, and then for everyone.
+pub fn Reader.habits_at_login(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, role: u32) -> Vec<(str, str)> fails { store.Stop, expr.Error } {
+    let out = std.BTreeMap.new<str, str>()
+    let whose_all: Vec<u32> = [0, role]
+    for whose in whose_all { for h in r.role_habits(s, mut w, v, whose)? { for (name, value) in h.all { out.insert(name.clone(), value.clone()) } } }
+    out.entries_cloned()
+}
+
+fn Change.plan_role_setting(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, who: Option<sql.Role>, database: Option<sql.Text>, x: Session) fails { store.Stop, expr.Error } {
+    if !c.hold_roles(s, mut t)? { return }
+    let me = c.role_maker(s, mut w, v, x)?
+    let role: u32 = 0
+    if who is .Some(given) {
+        let r = c.role_meant(s, mut w, v, ast, given, x)?
+        if r.is_super && !me.is_super { fail detailed(not_to("alter role"), "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.") }
+        if r.id != me.id && !c.is_manager(s, mut w, v, me, r)? {
+            fail detailed(not_to("alter role"), "Only roles with the CREATEROLE attribute and the ADMIN option on role \"${r.name}\" may alter this role.")
+        }
+        role = r.id
+    }
+    let home: u32 = 0
+    if database is .Some(given) {
+        let name = ast.text(given).to_owned()
+        if name != x.database { fail refused("3D000", "database \"$name\" does not exist") }
+        if role == 0 { c.must_own(s, mut w, v, DATABASE, "database", name)? }
+        home = DATABASE
+    }
+    if role == 0 && home == 0 && !me.is_super { fail detailed(not_to("alter setting"), "Only roles with the SUPERUSER attribute may alter settings globally.") }
+    let new = match c.habit { .Some(.Ok(h)) => h.clone(), .Some(.Err(e)) => fail e.clone(), .None => fail damaged("nobody said which setting") }
+    let .Some(name) = new.name else {
+        for i in c.reader.kept_items(s, mut w, v, habits_in(role, home))? { c.tasks.push(.Clear { key: i.key.clone() }) }
+        return
+    }
+    let key = habit_key(role, home, name)
+    if new.value is .Some(value) {
+        let (is_new, room) = (true, name.len() + value.len())
+        for i in c.reader.kept_items(s, mut w, v, habits_in(role, home))? { if i.key == key { is_new = false } else { room += i.key.len() + i.text(0).len() } }
+        if room > MOST_HABITS { fail refused("54000", "settings that are kept together can't take more than ${MOST_HABITS >> 10} kB") }
+        c.tasks.push(.Put(Put { key, part: .Habit, values: [text(value)], is_new }))
+    } else { c.tasks.push(.Clear { key }) }
+}
