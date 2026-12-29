@@ -37,6 +37,8 @@ struct Clerk {
     inquiry: Option<expr.Inquiry>
     /// Sequences that the transaction holds, so that they stay as they are.
     known: Vec<catalog.Sequence>
+    /// What someone may do with a sequence: who, which one, and the rights.
+    rights: Vec<(u32, u32, u32)>
     /// Shows them.
     at: Option<store.Snapshot>
     reader: catalog.Reader
@@ -57,7 +59,7 @@ struct Clerk {
     began: i64
 }
 
-fn Clerk.new() -> Clerk { Clerk { inquiry: .None, known: [], at: .None, reader: catalog.Reader.new(), facts: catalog.Reader.new(), paid: 0, after: .None, sizing: .None, newest: .None, paid_labels: 0, outline: .None, told: 0, napping: .No, began: 0 } }
+fn Clerk.new() -> Clerk { Clerk { inquiry: .None, known: [], rights: [], at: .None, reader: catalog.Reader.new(), facts: catalog.Reader.new(), paid: 0, after: .None, sizing: .None, newest: .None, paid_labels: 0, outline: .None, told: 0, napping: .No, began: 0 } }
 
 fn Clerk.close(mut k: Clerk, s: store.Store) {
     if std.mem.take(mut k.at) is .Some(at) { s.let_go(at) }
@@ -65,6 +67,7 @@ fn Clerk.close(mut k: Clerk, s: store.Store) {
     let _ = pay(s, mut k.paid_labels, 0)
     k.inquiry = .None
     k.known = []
+    k.rights = []
     k.reader = catalog.Reader.new()
     k.facts = catalog.Reader.new()
     let _ = pay(s, mut k.paid, 0)
@@ -100,7 +103,8 @@ fn Client.answer_inquiry(mut c: Client, s: store.Store, mut w: store.Worker, num
         .Draw(what) => c.draw_lots(s, numbers.luck, what, q.args)?
         .NextValue => {
             c.refuse_to_read("nextval()")?
-            let i = c.sequence_for(s, mut w, q.args[0])?
+            let is_own = q.args.len() == 2
+            let i = c.sequence_for(s, mut w, if is_own { .None } else { .Some(fee_of(q.asks)) }, q.args[0])?
             let at = c.clerk.look(s, c.until)
             let id = c.clerk.known[i].id
             match numbers.counters.next(s, mut w, store.View { at, txn: c.txn.id }, c.clerk.known[i])? {
@@ -117,19 +121,25 @@ fn Client.answer_inquiry(mut c: Client, s: store.Store, mut w: store.Worker, num
             }
         }
         .CurrentValue => {
-            let i = c.sequence_for(s, mut w, q.args[0])?
+            let i = c.sequence_for(s, mut w, .Some(fee_of(q.asks)), q.args[0])?
             let .Some(n) = c.drawn.of(c.clerk.known[i].id) else { fail refused("55000", "currval of sequence \"${c.clerk.known[i].name}\" is not yet defined in this session") }
             .Int8(n)
         }
         .LastValue => {
             if c.drawn.last is .Some(id) {
-                if c.is_there(s, mut w, id)? && c.drawn.of(id) is .Some(n) { return .Int8(n) }
+                // Both look at the same moment, so whatever stops this, it goes on from there.
+                if c.name_of_sequence(s, mut w, id)? is .Some(name) && c.drawn.of(id) is .Some(n) {
+                    c.pay_for_sequence(s, mut w, fee_of(q.asks), id, name)?
+                    c.clerk.look_away(s)
+                    return .Int8(n)
+                }
+                c.clerk.look_away(s)
             }
             fail refused("55000", "lastval is not yet defined in this session")
         }
         .SetValue => {
             c.refuse_to_read("setval()")?
-            let i = c.sequence_for(s, mut w, q.args[0])?
+            let i = c.sequence_for(s, mut w, .Some(fee_of(q.asks)), q.args[0])?
             let .Int8(n) = q.args[1] else { fail damaged_file() }
             let is_called = q.args.len() < 3 || q.args[2] is .Bool(true)
             let k = c.clerk.known[i]
@@ -219,28 +229,31 @@ priv fn Client.draw(mut c: Client, s: store.Store, id: u32, number: i64) fails {
 }
 
 /// The snapshot that everything about sequences is read from, until there's a new one that this transaction holds.
-priv fn Clerk.look(mut k: Clerk, s: store.Store, until: u64) -> store.Snapshot {
+fn Clerk.look(mut k: Clerk, s: store.Store, until: u64) -> store.Snapshot {
     if k.at is .Some(at) { return at }
     let at = s.snapshot(until)
     k.at = .Some(at)
     at
 }
 
+/// Whether its snapshot was cut off.
+fn Clerk.is_late(k: Clerk, s: store.Store) -> bool { k.at is .Some(at) && (try s.still_holds(at)).is_err() }
+
 /// Forgets what the snapshot showed. A new one shows what others have done since.
-priv fn Clerk.look_away(mut k: Clerk, s: store.Store) {
+fn Clerk.look_away(mut k: Clerk, s: store.Store) {
     if std.mem.take(mut k.at) is .Some(at) { s.let_go(at) }
     k.reader = catalog.Reader.new()
 }
 
-priv fn Client.is_there(mut c: Client, s: store.Store, mut w: store.Worker, id: u32) -> bool fails { store.Stop, expr.Error } {
+priv fn Client.name_of_sequence(mut c: Client, s: store.Store, mut w: store.Worker, id: u32) -> Option<str> fails { store.Stop, expr.Error } {
     let at = c.clerk.look(s, c.until)
-    let is_there = c.clerk.reader.sequence(s, mut w, store.View { at, txn: c.txn.id }, id)?.is_some()
-    c.clerk.look_away(s)
-    is_there
+    let there = c.clerk.reader.sequence(s, mut w, store.View { at, txn: c.txn.id }, id)?
+    if there is .Some(q) { .Some(q.name.clone()) } else { .None }
 }
 
-/// Holds the sequence that an argument means, and gives its place in `known`.
-priv fn Client.sequence_for(mut c: Client, s: store.Store, mut w: store.Worker, arg: types.Value) -> u64 fails { store.Stop, expr.Error } {
+/// Holds the sequence that an argument means, sees whether it may be used like that, and gives its place in `known`. No
+/// fee is for an identity column's own number.
+priv fn Client.sequence_for(mut c: Client, s: store.Store, mut w: store.Worker, fee: Option<Fee>, arg: types.Value) -> u64 fails { store.Stop, expr.Error } {
     let name = if arg is .Text(text) { text.clone() } else { "" }
     let id: u32 = if arg is .Int8(n) { n.to_u32() } else if arg is .Named(x) {
         name = x.view_of()[0].name.clone()
@@ -255,13 +268,20 @@ priv fn Client.sequence_for(mut c: Client, s: store.Store, mut w: store.Worker, 
     }
     if id == types.NO_SEQUENCE { fail refused("42P01", "relation \"$name\" does not exist") }
     if id == types.NOT_A_SEQUENCE { fail refused("42809", "\"$name\" is not a sequence") }
-    for i in 0..c.clerk.known.len() { if c.clerk.known[i].id == id { return i } }
+    for i in 0..c.clerk.known.len() {
+        if c.clerk.known[i].id != id { continue }
+        let shown = c.clerk.known[i].name.clone()
+        if fee is .Some(f) { c.pay_for_sequence(s, mut w, f, id, shown)? }
+        return i
+    }
     // Whoever changed it before this may only show in a new snapshot.
     let was_held = catalog.hold(s, mut c.txn, id)?
     if !was_held { c.clerk.look_away(s) }
     let at = c.clerk.look(s, c.until)
     let .Some(k) = c.clerk.reader.sequence(s, mut w, store.View { at, txn: c.txn.id }, id)? else { fail refused("42P01", if name.is_empty() { "sequence $id does not exist any more" } else { "relation \"$name\" does not exist" }) }
     if c.clerk.known.len() == MOST_KNOWN { c.clerk.known.clear() }
+    let shown = k.name.clone()
     c.clerk.known.push(k)
+    if fee is .Some(f) { c.pay_for_sequence(s, mut w, f, id, shown)? }
     c.clerk.known.len() - 1
 }
