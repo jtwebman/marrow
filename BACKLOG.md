@@ -1249,6 +1249,13 @@ After step 6. No benchmarks and no connection tests before it.
 - do: a price for each kind of token, still held to the worst case by the tests in `pkg/sql/limits_tests.blood`; a comma can't add as much as a name. Measure what the finished plan takes for each element, which isn't known yet. Measure why a parameter takes about 20 µs, up to ten times as long as a literal.
 - done when: 65,535 parameters, the most that the protocol allows, work on an idle server with the default memory, and the notes say what they take.
 
+### S3-6d More memory asked for than there is
+- status: todo (after 0.2.0)
+- deps: none
+- note: found by giving every option its largest values (2026-12-29). With `--memory 65536` on a computer with 2 GB, Linux ends the server at the start (exit 137) and nothing says why. With 4096 it starts and is ended once it's used. Nothing committed is lost. The docs say to give it less. Blood has no way to ask how much memory there is, nor a container's limit (anomalyco/blood#5755).
+- do: ask for it in our fork's std on Linux (the container's limit too), macOS and Windows. Refuse to start with more than that, in `marrow serve` and in the library, and say both numbers.
+- done when: tests in a container with a limit, and one on each system, show the message instead of an end without a word.
+
 ### S3-6b Plans for queries with other literals
 - status: todo
 - deps: S3-6, S4-1, step 6
