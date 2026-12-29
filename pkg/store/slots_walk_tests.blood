@@ -1,0 +1,260 @@
+/// Whether every slot that counts as used has exactly one page, list or map page in it.
+namespace store
+
+/// A map page that isn't looked at yet, and where it's on disk.
+priv struct Unseen { level: u8, index: u64, spot: Option<Spot> }
+
+/// What has which slot.
+priv struct Tenants { by_slot: Map<u64, str>, wrong: Vec<str> }
+
+priv fn Tenants.add(mut t: Tenants, w: PageWriter, slot: u64, who: str) {
+    if t.by_slot.lookup(slot) is .Some(other) { t.wrong.push("slot $slot has $other and $who") }
+    if !w.slots.live.has(slot) { t.wrong.push("slot $slot of $who counts as free") }
+    t.by_slot.insert(slot, who.clone())
+}
+
+/// A map page as it is in memory, or `.None` if it isn't there. This doesn't touch the cache, so what's checked goes on as
+/// it would have.
+priv fn in_memory(p: Pager, number: u64) -> Option<Vec<u8>> {
+    let at = p.cache.seek(number, NO_PAGE)
+    if at == NO_PAGE { return .None }
+    let frames: [Frame] = p.cache.frames.view_linear()
+    frames[at].body.with { mut b => if b.has_page(number) { Option<Vec<u8>>.Some(b.bytes.clone()) } else { Option<Vec<u8>>.None } }
+}
+
+/// The highest map pages in memory that nothing points to yet. They may point to others.
+priv fn unplaced(p: Pager, seen: Set<u64>) -> Vec<Unseen> {
+    let out: Vec<Unseen> = []
+    let highest: u8 = 0
+    for frame in 0..p.cache.frames() {
+        let page = p.cache.page_in(frame)
+        if page == NO_PAGE || !is_map_page(page) || seen.contains(page) { continue }
+        let level = level_of(page)
+        if level < highest { continue }
+        if level > highest { out.clear() }
+        highest = level
+        out.push(Unseen { level, index: page & (1 << LEVEL_SHIFT) - 1, spot: .None })
+    }
+    out
+}
+
+/// What's wrong with the slots as the map has it right now, or nothing.
+fn slots_wrong(p: Pager, w: PageWriter) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let t = Tenants { by_slot: Map.new<u64, str>(), wrong: [] }
+    for slot in w.bits_slots { t.add(w, slot, "a list") }
+    let top = p.top()
+    if top.levels == 0 { return t.wrong.clone() }
+    let per = entries_per_page(p.file.page_size)
+    let left: Vec<Unseen> = [Unseen { level: top.levels - 1, index: 0, spot: top.spot }]
+    let seen: Set<u64> = Set.new<u64>()
+    loop {
+        // A new one gets its place in the map only when it's written.
+        if left.is_empty() { left = unplaced(p, seen) }
+        let .Ok(x) = try left.pop() else { break }
+        let number = map_page_number(x.level, x.index)
+        let _ = seen.insert(number)
+        if x.spot is .Some(spot) { t.add(w, spot.slot, "map page ${x.index} of level ${x.level}") }
+        let bytes: Vec<u8> = match in_memory(p, number) {
+            .Some(b) => b.clone()
+            .None => {
+                let .Some(spot) = x.spot else { continue }
+                let read = std.bytes.Bytes.with_capacity(p.file.page_size)
+                match try p.file.read_page(number, spot, mut read) {
+                    .Ok(_) => read.view_of().to_vec()
+                    .Err(_) => {
+                        t.wrong.push("map page ${x.index} of level ${x.level} can't be read from slot ${spot.slot}")
+                        continue
+                    }
+                }
+            }
+        }
+        for i in 0..per {
+            let e = (try read_entry(bytes, i)).ok() ?? .Unused
+            let index = x.index * per + i
+            if x.level > 0 {
+                let spot: Option<Spot> = if e is .Live { spot } { .Some(spot) } else { .None }
+                if spot.is_some() { left.push(Unseen { level: x.level - 1, index, spot }) }
+            } else if e is .Live { spot } { t.add(w, spot.slot, "page $index") }
+        }
+    }
+    if t.by_slot.len() != w.slots.live.used() { t.wrong.push("${w.slots.live.used()} slots count as used, but ${t.by_slot.len()} are") }
+    t.wrong.clone()
+}
+
+/// Whether each changed map page has a note of its frame, and no note is about anything else.
+fn notes_hold(p: Pager, w: PageWriter) -> bool {
+    let frames: [Frame] = p.cache.frames.view_linear()
+    let changed: u64 = 0
+    for i in 0..p.cache.frames() {
+        let page = p.cache.page_in(i)
+        if page == NO_PAGE || !is_map_page(page) || !(frames[i].body.with { mut b => b.changed_from.is_some() }) { continue }
+        changed += 1
+        if w.map_changes.lookup(page) != .Some(i) { return false }
+    }
+    changed == w.map_changes.len()
+}
+
+priv fn must_add_up(p: Pager, w: PageWriter, when: str) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let wrong = slots_wrong(p, w)?
+    if !wrong.is_empty() { std.test.fail_msg("$when: ${std.text.join(wrong, "; ")}") }
+}
+
+/// Pages this far apart each have a map page of their own.
+priv fn far_page(i: u64) -> u64 { i * entries_per_page(4096) }
+
+priv fn all_far(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..count { out.push(far_page(i)) }
+    out
+}
+
+priv fn save_far(p: Pager, mut w: PageWriter, at: u64) needs { std.sys.Fs } fails { Error } {
+    let used = Bits.new(10)
+    do_checkpoint(mut w, p, move Header { replay_from: at, ..w.writer.header() }, mut used)?
+}
+
+/// What a seed of the random test did: write out every frame, whatever is in it, while pages come and go.
+priv fn write_any_frame(count: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let OpenPager { pager: p, writer: w, header: _, pages: _, txns: _ } = open_pager(create_file(PATH, NewFile { page_size: 4096, database: 99 })?, MIN_FRAMES)?
+    defer p.close()
+    let held_back: u64 = 0
+    for i in 0..count {
+        put_new(p, mut w, far_page(i), i, i + 1)?
+        for frame in 0..p.cache.frames() {
+            let there = p.cache.page_in(frame)
+            let was_due = there != NO_PAGE && is_map_page(there) && w.map_changes.contains(there)
+            let _ = w.write_out(p, frame, std.u64.MAX)?
+            if was_due && w.map_changes.contains(there) { held_back += 1 }
+            assert notes_hold(p, w)
+        }
+        let old = far_page(i * 7 % (i + 1))
+        assert fetch(p, mut w, old)? is .Loaded
+        assert change(p, old, i, i + 1)
+        if i % 40 == 39 {
+            save_far(p, mut w, i + 2)?
+            assert w.map_changes.len() == 0
+            must_add_up(p, w, "after page $i")?
+        }
+    }
+    assert held_back > 0
+    save_far(p, mut w, count + 2)?
+}
+
+test "a map page waits for its turn even if the writer is asked for its frame, so no checkpoint points to a slot that others use" {
+    provide { std.sys.MemFs } {
+        write_any_frame(400)?
+        let OpenPager { pager: p, writer: w, header: _, pages: _, txns: _ } = open_pager(open_file(PATH)?, MIN_FRAMES)?
+        defer p.close()
+        must_add_up(p, w, "opened again")?
+        assert audit(p, w, all_far(400), [])?
+    }
+}
+
+/// How often a map page came into the very frame that was to be written, and how often
+/// writing the map pages before that one failed halfway.
+priv struct Turns { swapped: u64, failed: u64 }
+
+/// As the real callers do it: they look at the frame first, and go over all of them again after a failure.
+priv fn write_all_shaky(p: Pager, mut w: PageWriter, mut r: std.rand.Rng, mut t: Turns) needs { std.sys.Fs, faultdisk.Control } fails { Error } {
+    let done = false
+    while !done {
+        done = true
+        // The map is written after about 16 pages.
+        if r.below(3) > 0 { faultdisk.Control.fill(12 + r.below(24)) }
+        for frame in 0..p.cache.frames() {
+            let there = p.cache.page_in(frame)
+            if is_map_page(there) && there != NO_PAGE { continue }
+            let map_is_due = w.map_changes.len() >= p.cache.for_map / 2
+            let got = try w.write_out(p, frame, std.u64.MAX)
+            let now = p.cache.page_in(frame)
+            if now != NO_PAGE && is_map_page(now) { t.swapped += 1 }
+            assert notes_hold(p, w)
+            if got is .Err(e) {
+                assert !w.is_stopped()
+                if map_is_due && w.map_changes.len() > 0 { t.failed += 1 }
+                done = false
+                break
+            }
+        }
+        faultdisk.Control.make_space()
+    }
+}
+
+/// These have two map pages of their own each, so writing one map page often has to fetch another.
+priv fn lone_page(i: u64) -> u64 { far_page(far_page(i)) }
+
+/// Changes pages on a disk that's full now and then. Returns what version each has in the end.
+priv fn shaky_changes(mut r: std.rand.Rng) -> Vec<u64> needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } fails { Error } {
+    let OpenPager { pager: p, writer: w, header: _, pages: _, txns: _ } = open_pager(create_file(PATH, NewFile { page_size: 4096, database: 99 })?, MIN_FRAMES)?
+    defer p.close()
+    let t = Turns { swapped: 0, failed: 0 }
+    let versions: Vec<u64> = []
+    let round: u64 = 0
+    while t.swapped < 5 || t.failed < 3 || round < 60 {
+        round += 1
+        let before = t.failed
+        for _ in 0..1 + r.below(20) {
+            let i = r.below(versions.len() + 1)
+            if i == versions.len() || r.below(3) == 0 {
+                let i = versions.len()
+                write_all_shaky(p, mut w, mut r, mut t)?
+                put_new(p, mut w, lone_page(i), round, round)?
+                versions.push(round)
+            } else {
+                assert fetch(p, mut w, lone_page(i))? is .Loaded
+                assert change(p, lone_page(i), round, round)
+                versions[i] = round
+            }
+        }
+        write_all_shaky(p, mut w, mut r, mut t)?
+        if t.failed > before && r.below(2) == 0 || t.failed >= 3 && r.below(10) == 0 {
+            save_far(p, mut w, round + 1)?
+            must_add_up(p, w, "round $round")?
+        }
+    }
+    save_far(p, mut w, round + 2)?
+    versions
+}
+
+test "a map page that comes into the frame that's being written, or a write that fails on the way, leaves no changed map page forgotten" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let versions = shaky_changes(mut r)?
+        let OpenPager { pager: p, writer: w, header: _, pages: _, txns: _ } = open_pager(open_file(PATH)?, MIN_FRAMES)?
+        defer p.close()
+        let pages: Vec<u64> = []
+        for i in 0..versions.len() { pages.push(lone_page(i)) }
+        assert audit(p, w, pages, [])?
+        for i in 0..versions.len() {
+            assert fetch(p, mut w, lone_page(i))? is .Loaded
+            assert stamped(p, lone_page(i)) == .Some((lone_page(i), versions[i]))
+        }
+    }
+}
+
+priv fn mix_up_notes() needs { std.sys.Fs } fails { Error } {
+    let OpenPager { pager: p, writer: w, header: _, pages: _, txns: _ } = open_pager(create_file(PATH, NewFile { page_size: 4096, database: 99 })?, MIN_FRAMES)?
+    defer p.close()
+    put_new(p, mut w, 0, 1, 1)?
+    put_new(p, mut w, far_page(1), 1, 1)?
+    save_far(p, mut w, 2)?
+    assert change(p, 0, 2, 2) && change(p, far_page(1), 2, 2)
+    write_all(p, mut w)?
+    w.map_changes.insert(map_page_number(0, 0), p.cache.seek(map_page_number(0, 1), NO_PAGE))
+    let used = Bits.new(10)
+    let got = try do_checkpoint(mut w, p, move Header { replay_from: 3, ..w.writer.header() }, mut used)
+    assert got is .Err(.WritesStopped) && w.is_stopped()
+}
+
+test "if the writer finds another page where a changed map page should be, it stops, and the last checkpoint stays" {
+    provide { std.sys.MemFs } {
+        mix_up_notes()?
+        let OpenPager { pager: p, writer: w, header, pages: _, txns: _ } = open_pager(open_file(PATH)?, MIN_FRAMES)?
+        defer p.close()
+        assert header.replay_from == 2 && audit(p, w, [0, far_page(1)], [])?
+        for page in [0u64, far_page(1)] {
+            assert fetch(p, mut w, page)? is .Loaded
+            assert stamped(p, page) == .Some((page, 1))
+        }
+    }
+}
