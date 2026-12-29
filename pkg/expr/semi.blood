@@ -1,0 +1,357 @@
+/// Conditions that ask a query about every row, made ready to be joins: EXISTS and IN keep a row that has a match among
+/// the query's rows, and their opposites keep one that has none. The condition stays, so that whoever plans the query can
+/// still ask it instead.
+namespace expr
+
+/// A join for such a condition.
+@derive(Copy)
+pub struct Semi {
+    /// The condition as it was, how many queries it was merged through, and the semi join whose `on` it's part of.
+    pub asks: Bound
+    pub depth: u32
+    pub within: Option<u32>
+    /// What the query reads. That part belongs to none of the FROM's tops.
+    pub part: u32
+    /// Rows without a match are wanted, and not those with one.
+    pub is_anti: bool
+    /// The query's rows depend on the row that asks.
+    pub is_given: bool
+    /// What a match must do.
+    pub on: Option<Bound>
+    /// For NOT IN with nulls, one of these comes with it. `strict` is `x = y`, by which rows can be found, but then a null on
+    /// either side needs care: see `JoinKind.NotIn`. `loose` says that `x = y` isn't false, and nothing else is to know.
+    pub strict: Option<Bound>
+    pub loose: Option<Bound>
+}
+
+/// A condition that asks a query, taken apart.
+pub struct Probe {
+    /// The condition, its depth and the query's place in `inner`.
+    node: u32
+    depth: u32
+    pub at: u32
+    is_anti: bool
+    is_given: bool
+    /// It's in a query that's to be joined itself, so what that is given counts as well.
+    is_inside: bool
+    /// The comparison with each of its rows, which it's `Each` for, and what must be true of that for a match.
+    each: Option<u32>
+    wants: Wants
+    /// What the slots around the comparison stand for.
+    lets: Vec<(u32, u32)>
+}
+
+@derive(Copy)
+priv enum Wants { True, NotTrue, False, NotFalse }
+
+/// Which matches a join is to find. `NOT IN` with several columns that may be null takes one join for rows that are equal
+/// without any null, which finds them by all columns, and one for each side that has nulls, which are few or none.
+@derive(Copy, Eq)
+pub enum Matches { All, NullsInRow, NullsInQuery }
+
+/// The conditions of a WHERE that joins could take over. `f` is the FROM before it, and with
+/// `is_inside` they're those of a query that a join has taken over.
+pub fn Tree.probes(t: Tree, filter: Bound, f: Froms, is_inside: bool) -> Vec<Probe> {
+    let out: Vec<Probe> = []
+    let count = f.count
+    for (node, depth) in t.conjuncts(filter.node) {
+        let .Some(x) = t.query_behind(node, depth, is_inside) else { continue }
+        let own = t.inner[x.at].query.froms
+        let more = if own is .Some(g) { g.count } else { 1 }
+        if count + more > MOST_SOURCES || !t.can_join(x) { continue }
+        out.push(x)
+    }
+    out
+}
+
+/// The conditions that must all hold, each with its depth as `Folder.conditions` counts it.
+priv fn Tree.conjuncts(t: Tree, root: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let left: Vec<(u32, u32)> = [(root, 0)]
+    while (try left.pop()).ok() is .Some((id, around)) {
+        let depth = if t.all.ahead.contains(id) { around + 1 } else { around }
+        if t.all.nodes[id].kind is .And { args } { for i in 0..args.len { left.push((item(t.all, args, args.len - 1 - i), depth)) } } else { out.push((id, depth)) }
+    }
+    out
+}
+
+priv fn Tree.query_behind(t: Tree, node: u32, depth: u32, is_inside: bool) -> Option<Probe> {
+    let (id, negated) = (node, false)
+    let lets: Vec<(u32, u32)> = []
+    loop {
+        match t.all.nodes[id].kind {
+            .Not { arg } => {
+                negated = !negated
+                id = arg
+            }
+            .Let { slot, value, body } => {
+                lets.push((slot, value))
+                id = body
+            }
+            .Query { at, gives: .Exists, .. } => return .Some(Probe { node, depth, at, is_anti: negated, is_given: t.is_given(at, is_inside), is_inside, each: .None, wants: .True, lets })
+            .Each { array, every, .. } => {
+                let .Query { at, gives: .List | .Lists { .. }, .. } = t.all.nodes[array].kind else { return .None }
+                let wants: Wants = if every { if negated { .False } else { .NotTrue } } else if negated { .NotFalse } else { .True }
+                return .Some(Probe { node, depth, at, is_anti: negated != every, is_given: t.is_given(at, is_inside), is_inside, each: .Some(id), wants, lets })
+            }
+            _ => return .None
+        }
+    }
+}
+
+priv fn Tree.is_given(t: Tree, at: u32, is_inside: bool) -> bool {
+    for o in t.inner[at].tree.outers { if is_inside || t.is_of_row(o.arg) || o.beside.is_some() { return true } }
+    false
+}
+
+/// Whether a join gives the same, and isn't worse for certain.
+priv fn Tree.can_join(t: Tree, x: Probe) -> bool {
+    let inner = t.inner[x.at]
+    if !x.is_given && !t.is_of_row(x.node) || t.value_inquires(x.node) || inner.tree.inquires() || inner.tree.has_shelves() { return false }
+    // Asked once, its answer lasts for as long as nothing it's given changes. A join would read it for every row around.
+    if !x.is_given && !x.is_inside && t.is_given_any() { return false }
+    if x.each.is_none() { return x.is_given && inner.query.is_plain_for_exists() }
+    !x.is_given || inner.is_like_a_table()
+}
+
+priv fn Tree.has_shelves(t: Tree) -> bool {
+    if !t.shelves.is_empty() { return true }
+    for x in t.inner { if x.tree.has_shelves() { return true } }
+    false
+}
+
+/// Whether it has a row if and only if what it reads has one that its WHERE lets through.
+priv fn Checked.is_plain_for_exists(q: Checked) -> bool {
+    let is_grouped = q.groups is .Some(g) && g.sets.is_empty() && !g.by.is_empty()
+    q.lists.is_none() && q.set.is_none() && q.rows.is_none() && q.sets.is_empty() && q.having.is_none() && (is_grouped || !q.is_total) && q.offset.is_none()
+}
+
+/// Whether a LIMIT leaves at least one row, whatever the parameters are.
+priv fn Tree.lets_one_through(t: Tree, limit: Option<Bound>) -> bool {
+    let .Some(x) = limit else { return true }
+    let id = x.node
+    while t.all.nodes[id].kind is .Cast { arg, .. } | .Same { arg } { id = arg }
+    let .Const { value } = t.all.nodes[id].kind else { return false }
+    match t.all.consts[value] {
+        .Int8(n) => n > 0
+        .Int4(n) => n > 0
+        .Int2(n) => n > 0
+        _ => false
+    }
+}
+
+/// A copy of the query that a condition asks, without what makes no difference to the answer.
+pub fn Tree.copy_probed(mut t: Tree, x: Probe) -> Inner fails { Error } {
+    t.spend(t.inner[x.at].tree.weight_of_nodes())?
+    let out = t.inner[x.at].clone()
+    if x.each.is_none() && out.tree.lets_one_through(out.query.limit) {
+        out.query = Checked { froms: out.query.froms.clone(), filter: out.query.filter, ..Checked.new(Targets.new()) }
+        out.columns = []
+    }
+    out
+}
+
+priv fn Tree.weight_of_nodes(t: Tree) -> u64 {
+    let sum = t.all.nodes.len() * std.mem.size_of<Node>() + heft_of(t.all.consts)
+    for x in t.inner { sum += x.tree.weight_of_nodes() }
+    sum
+}
+
+/// Whether the copy, once it's as simple as it gets, can still be joined to the rows of `t`.
+pub fn Tree.can_take_in(t: Tree, x: Probe, inner: Inner) -> bool {
+    if !inner.is_like_a_table() { return x.each.is_some() && !x.is_given }
+    let .Some(g) = inner.query.froms else { return false }
+    if g.tops.is_empty() { return false }
+    let given: Vec<u32> = []
+    for i in 0..inner.tree.outers.len() { if x.is_inside || t.is_of_row(inner.tree.outers[i].arg) || inner.tree.outers[i].beside.is_some() { given.push((inner.tree.params.len() + i).to_u32()) } }
+    if inner.tree.is_given_in_join(g, given, true) { return false }
+    // A query in its FROM would have to be made again for every row.
+    for o in inner.tree.origins {
+        let .Query { at } = o else { continue }
+        for y in inner.tree.inner[at].tree.outers { if y.beside.is_some() || inner.tree.reads_any(y.arg, given) { return false } }
+    }
+    let (inside, outside) = (sizes_of(inner.tree.all), sizes_of(t.all))
+    let copied: u64 = 0
+    for n in inner.tree.all.nodes { if n.kind is .Param { number } && number.to_u64() >= t.params.len() { copied = copied.saturating_add(outside[inner.tree.outers[number.to_u64() - t.params.len()].arg].nodes) } }
+    copied <= MOST_COPIED && deepest(inside) + deepest(outside) + 2 <= sql.MAX_DEPTH
+}
+
+/// Whether the statement may read so many tables more, with all the copies that the condition may take. `beside` are those
+/// that aren't in `f`.
+pub fn Tree.has_room_for(t: Tree, x: Probe, inner: Inner, f: Froms, beside: u64) -> bool {
+    let own: u64 = if inner.is_like_a_table() && inner.query.froms is .Some(g) { g.count } else { 1 }
+    let times: u64 = if x.each is .Some(id) && t.all.nodes[id].kind is .Each { others, .. } && others.len > 0 && x.is_anti { 3 } else { 1 }
+    f.count + beside + times * own <= MOST_SOURCES
+}
+
+/// Adds the copy of a query to a FROM, as a part of its own, with what makes one of its rows a match. Gives what else there
+/// must be a join for, with another copy.
+pub fn Tree.join_query(mut t: Tree, mut f: Froms, x: Probe, move inner: Inner, which: Matches) -> Vec<Matches> fails { Error } {
+    let is_table = inner.is_like_a_table()
+    let copy = inner
+    let nobody = Inner { query: Checked.new(Targets.new()), tree: Tree.of(new_nodes(t.all.collations[0])), columns: [] }
+    let place = f.semis.len().to_u32()
+    let made = Semi { asks: condition_at(x.node), depth: x.depth, within: .None, part: 0, is_anti: x.is_anti, is_given: x.is_given, on: .None, strict: .None, loose: .None }
+    if !is_table {
+        let table = t.origins.len().to_u32()
+        let not_null: Vec<bool> = []
+        for c in copy.columns { not_null.push(c.not_null) }
+        t.origins.push(.Query { at: t.inner.len().to_u32() })
+        t.not_null.push(not_null)
+        t.inner.push(copy)
+        made.part = f.add(.Table { at: table }, [table])
+        let m = Move { from: nobody, inner: 0, tables: 0, orders: 0, given: [], slots: [], fills: [], nulls: false }
+        let more = t.add_comparison(mut m, x, .Some(table), which, mut made)?
+        f.semis.push(made)
+        return more
+    }
+    let .Some(own) = copy.query.froms.clone() else { return [] }
+    let m = t.move_in(move copy)?
+    if m.from.query.filter is .Some(c) { made.on = .Some(t.carry_condition(mut m, c)?) }
+    let first = f.parts.len().to_u32()
+    made.part = t.add_parts(mut m, own, mut f)?
+    let more = t.add_comparison(mut m, x, .None, which, mut made)?
+    f.semis.push(made)
+    for s in own.semis {
+        let on: Option<Bound> = if s.on is .Some(y) { .Some(t.carry_condition(mut m, y)?) } else { .None }
+        let strict: Option<Bound> = if s.strict is .Some(y) { .Some(t.carry_condition(mut m, y)?) } else { .None }
+        let loose: Option<Bound> = if s.loose is .Some(y) { .Some(t.carry_condition(mut m, y)?) } else { .None }
+        f.semis.push(Semi { asks: t.carry_condition(mut m, s.asks)?, within: .Some(if s.within is .Some(w) { place + 1 + w } else { place }), part: s.part + first, on, strict, loose, ..s })
+    }
+    more
+}
+
+/// Adds the comparison with the query's outputs, which are the columns of `table` if it has one.
+priv fn Tree.add_comparison(mut t: Tree, mut m: Move, x: Probe, table: Option<u32>, which: Matches, mut made: Semi) -> Vec<Matches> fails { Error } {
+    let .Some(id) = x.each else { return [] }
+    let .Each { slot, others, body, .. } = t.all.nodes[id].kind else { return [] }
+    for (own, value) in x.lets {
+        let copy = t.carry(mut m, value, true)?
+        m.fills.push((own, .Node { id: copy }))
+    }
+    for i in 0..others.len + 1 {
+        if table is .Some(at) {
+            m.fills.push((slot + i, .Column { place: Place { table: at, column: i } }))
+            continue
+        }
+        let output = t.carry(mut m, m.from.query.targets.values[i].node, false)?
+        m.fills.push((slot + i, .Node { id: output }))
+    }
+    let compared = t.carry(mut m, body, true)?
+    let start = t.all.nodes[compared].start
+    match x.wants {
+        .True => t.add_to(mut made.on, compared)
+        .False => t.add_to(mut made.on, put(mut t.all, Node { kind: .IsTruth { arg: compared, truth: .False, negated: false }, of: .Some(.Bool), start }))
+        .NotTrue | .NotFalse => {
+            let pairs = t.equal_pairs(compared, x.wants is .NotTrue)
+            if pairs.is_empty() {
+                t.add_to(mut made.on, put(mut t.all, Node { kind: .IsTruth { arg: compared, truth: if x.wants is .NotTrue { .True } else { .False }, negated: true }, of: .Some(.Bool), start }))
+                return []
+            }
+            if t.may_split(pairs, x) {
+                let more: Vec<Matches> = []
+                for (one, on_left) in [(Matches.NullsInRow, true), (Matches.NullsInQuery, false)] {
+                    let nulls: Vec<u32> = []
+                    for pair in pairs {
+                        let .Compare { left, right, .. } = t.all.nodes[pair].kind else { continue }
+                        let arg = if on_left { left } else { right }
+                        if !t.is_never_null(arg) { nulls.push(put(mut t.all, Node { kind: .IsNull { arg, negated: false }, of: .Some(.Bool), start })) }
+                    }
+                    if nulls.is_empty() { continue }
+                    if which == .All { more.push(one) } else if which == one { t.add_to(mut made.on, if nulls.len() == 1 { nulls[0] } else { put(mut t.all, Node { kind: .Or { args: put_ids(mut t.all, nulls) }, of: .Some(.Bool), start }) }) }
+                }
+                for pair in pairs { t.add_to(mut made.on, if which == .All { pair } else { put(mut t.all, Node { kind: .IsTruth { arg: pair, truth: .False, negated: true }, of: .Some(.Bool), start }) }) }
+                return more
+            }
+            for pair in pairs {
+                if t.is_never_unknown(pair) {
+                    t.add_to(mut made.on, pair)
+                    continue
+                }
+                let loose = put(mut t.all, Node { kind: .IsTruth { arg: pair, truth: .False, negated: true }, of: .Some(.Bool), start })
+                if pairs.len() == 1 && !x.is_given {
+                    made.strict = .Some(condition_at(pair))
+                    made.loose = .Some(condition_at(loose))
+                } else { t.add_to(mut made.on, loose) }
+            }
+        }
+    }
+    []
+}
+
+/// Whether several joins find the matches of a row faster than one does: none of the comparisons is there to find them by,
+/// and what's compared can be written more than once.
+priv fn Tree.may_split(t: Tree, pairs: [u32], x: Probe) -> bool {
+    if pairs.len < 2 || x.is_given { return false }
+    for pair in pairs {
+        if t.is_never_unknown(pair) { return false }
+        for i in t.within(pair) { if t.all.nodes[i].kind is .Let { .. } | .Slot { .. } | .Query { .. } { return false } }
+    }
+    true
+}
+
+priv fn condition_at(node: u32) -> Bound { Bound { node, of: .Some(.Bool), typmod: types.NO_TYPMOD, has_aggregates: false } }
+
+priv fn Tree.add_to(mut t: Tree, mut on: Option<Bound>, node: u32) {
+    let next = condition_at(node)
+    if on is .Some(before) {
+        t.all.ahead.insert(before.node)
+        on = .Some(t.both(before, .Some(next)))
+    } else { on = .Some(next) }
+}
+
+/// The comparisons that make `(a, b) = (c, d)`, also if what's given is `(a, b) <> (c, d)`. None if it's something else.
+priv fn Tree.equal_pairs(mut t: Tree, id: u32, is_opposite: bool) -> Vec<u32> {
+    let all: Vec<u32> = match t.all.nodes[id].kind {
+        .And { args } if !is_opposite => listed(t.all, args)
+        .Or { args } if is_opposite => listed(t.all, args)
+        _ => [id]
+    }
+    for i in 0..all.len() {
+        let n = t.all.nodes[all[i]]
+        let .Compare { op, left, right } = n.kind else { return [] }
+        if is_opposite && op is .Ne { all[i] = put(mut t.all, Node { kind: .Compare { op: .Eq, left, right }, ..n }) } else if is_opposite || !(op is .Eq) { return [] }
+    }
+    all
+}
+
+/// Whether neither side of a comparison can be null.
+priv fn Tree.is_never_unknown(t: Tree, id: u32) -> bool {
+    let .Compare { left, right, .. } = t.all.nodes[id].kind else { return false }
+    t.is_never_null(left) && t.is_never_null(right)
+}
+
+priv fn Tree.is_never_null(t: Tree, id: u32) -> bool {
+    match t.all.nodes[id].kind {
+        .Column { place, nulled } => !nulled && place.column.to_u64() < t.not_null[place.table].len() && t.not_null[place.table][place.column]
+        .Const { value } => !t.all.consts[value].is_null()
+        .Cast { arg, .. } => t.all.nodes[arg].of is .Some(from) && t.all.nodes[id].of is .Some(to) && (from == to || is_wider(from, to)) && t.is_never_null(arg)
+        .Same { arg } | .Collate { arg, .. } => t.is_never_null(arg)
+        _ => false
+    }
+}
+
+/// What's left of a WHERE without some of its conditions.
+pub fn Tree.without(mut t: Tree, filter: Bound, gone: [Probe]) -> Option<Bound> {
+    let taken: Vec<u32> = []
+    for x in gone { taken.push(x.node) }
+    if t.trimmed(filter.node, taken) is .Some(node) { .Some(Bound { node, ..filter }) } else { .None }
+}
+
+priv fn Tree.trimmed(mut t: Tree, id: u32, taken: [u32]) -> Option<u32> {
+    if taken.contains(id) { return .None }
+    let .And { args } = t.all.nodes[id].kind else { return .Some(id) }
+    let kept: Vec<u32> = []
+    let is_same = true
+    for i in 0..args.len {
+        let arg = item(t.all, args, i)
+        let left = t.trimmed(arg, taken)
+        is_same = is_same && left == .Some(arg)
+        if left is .Some(x) { kept.push(x) }
+    }
+    if is_same { return .Some(id) }
+    if kept.is_empty() { return .None }
+    let made = put(mut t.all, Node { kind: .And { args: put_ids(mut t.all, kept) }, ..t.all.nodes[id] })
+    if t.all.ahead.contains(id) { t.all.ahead.insert(made) }
+    .Some(made)
+}
