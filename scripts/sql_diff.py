@@ -1312,6 +1312,8 @@ def allowed(statement, a, b, before, script):
         return "goes by the order of rows"
     if a == "waits" and statement.startswith("select") and not re.search(r"\bfor (update|no key update|share|key share)\b", statement):
         return "queries don't wait for TRUNCATE"
+    if a.startswith("err\t40P01") and b.startswith("ok") and re.match(r"update|delete", statement) and any(re.match(r"(update|delete)[^\n]*(<|>|[a-z] *$)", x) for x in who_waits(before, script).values()):
+        return "rows are taken in another order"
     if a == "waits" and b.startswith("err\t40P01") and re.search(r"\bfor share\b", script) and who_waits(before, script):
         return "a deadlock with one of several that share a row is told at once"
     if any(x.startswith("err\t40P01") and re.search(r"\t@\d\terr\t40P01", y) for x, y in ((a, b), (b, a))):
