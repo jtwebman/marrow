@@ -711,6 +711,12 @@ def compare(cases, stock, ours):
                 seen["the first of two mistakes in an object's keys and values"] += 1
             elif s.startswith("err\t2201B\t") and o.startswith("ok") and re.search(r" (or|and|case|when) ", f[2]):
                 seen["a bad pattern that no row gets to, which stock reads for its plan"] += 1
+            elif s.startswith("err\t22") and o.startswith("err\t22") and re.search(r" (or|and) ", f[2]):
+                seen["the first of two mistakes in conditions"] += 1
+            elif s.startswith("ok") and o.startswith("err\t22008\ttimestamp out of range") and "overlaps(" in f[2] and " and " in f[2]:
+                seen["a mistake in a condition that stock checks last"] += 1
+            elif s.startswith("ok") and o.startswith("err\t22P02\tinvalid input syntax for type macaddr") and "macaddr" in f[2]:
+                seen["a card address that only C's sscanf takes"] += 1
             elif s != o and same_but_rounding(f[2], s, o):
                 seen["last digits differ"] += 1
             elif s != o and "\ufffd" not in s:
