@@ -1,0 +1,132 @@
+/// Whether every slot that counts as used has exactly one page, list or map page in it.
+namespace store
+
+/// A map page that isn't looked at yet, and where it's on disk.
+priv struct Unseen { level: u8, index: u64, spot: Option<Spot> }
+
+/// What has which slot.
+priv struct Tenants { by_slot: Map<u64, str>, wrong: Vec<str> }
+
+priv fn Tenants.add(mut t: Tenants, w: PageWriter, slot: u64, who: str) {
+    if t.by_slot.lookup(slot) is .Some(other) { t.wrong.push("slot $slot has $other and $who") }
+    if !w.slots.live.has(slot) { t.wrong.push("slot $slot of $who counts as free") }
+    t.by_slot.insert(slot, who.clone())
+}
+
+/// A map page as it is in memory, or `.None` if it isn't there. This doesn't touch the cache, so what's checked goes on as
+/// it would have.
+priv fn in_memory(p: Pager, number: u64) -> Option<Vec<u8>> {
+    let at = p.cache.seek(number, NO_PAGE)
+    if at == NO_PAGE { return .None }
+    let frames: [Frame] = p.cache.frames.view_linear()
+    frames[at].body.with { mut b => if b.has_page(number) { Option<Vec<u8>>.Some(b.bytes.clone()) } else { Option<Vec<u8>>.None } }
+}
+
+/// The highest map pages in memory that nothing points to yet. They may point to others.
+priv fn unplaced(p: Pager, seen: Set<u64>) -> Vec<Unseen> {
+    let out: Vec<Unseen> = []
+    let highest: u8 = 0
+    for frame in 0..p.cache.frames() {
+        let page = p.cache.page_in(frame)
+        if page == NO_PAGE || !is_map_page(page) || seen.contains(page) { continue }
+        let level = level_of(page)
+        if level < highest { continue }
+        if level > highest { out.clear() }
+        highest = level
+        out.push(Unseen { level, index: page & (1 << LEVEL_SHIFT) - 1, spot: .None })
+    }
+    out
+}
+
+/// What's wrong with the slots as the map has it right now, or nothing.
+fn slots_wrong(p: Pager, w: PageWriter) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let t = Tenants { by_slot: Map.new<u64, str>(), wrong: [] }
+    for slot in w.bits_slots { t.add(w, slot, "a list") }
+    let top = p.top()
+    if top.levels == 0 { return t.wrong.clone() }
+    let per = entries_per_page(p.file.page_size)
+    let left: Vec<Unseen> = [Unseen { level: top.levels - 1, index: 0, spot: top.spot }]
+    let seen: Set<u64> = Set.new<u64>()
+    loop {
+        // A new one gets its place in the map only when it's written.
+        if left.is_empty() { left = unplaced(p, seen) }
+        let .Ok(x) = try left.pop() else { break }
+        let number = map_page_number(x.level, x.index)
+        let _ = seen.insert(number)
+        if x.spot is .Some(spot) { t.add(w, spot.slot, "map page ${x.index} of level ${x.level}") }
+        let bytes: Vec<u8> = match in_memory(p, number) {
+            .Some(b) => b.clone()
+            .None => {
+                let .Some(spot) = x.spot else { continue }
+                let read = std.bytes.Bytes.with_capacity(p.file.page_size)
+                match try p.file.read_page(number, spot, mut read) {
+                    .Ok(_) => read.view_of().to_vec()
+                    .Err(.PageDamaged { page, slot, fault }) => fail .PageDamaged { page, slot, fault }
+                    .Err(e) => fail e
+                }
+            }
+        }
+        for i in 0..per {
+            let e = (try read_entry(bytes, i)).ok() ?? .Unused
+            let index = x.index * per + i
+            if x.level > 0 {
+                let spot: Option<Spot> = if e is .Live { spot } { .Some(spot) } else { .None }
+                if spot.is_some() { left.push(Unseen { level: x.level - 1, index, spot }) }
+            } else if e is .Live { spot } { t.add(w, spot.slot, "page $index") }
+        }
+    }
+    if t.by_slot.len() != w.slots.live.used() { t.wrong.push("${w.slots.live.used()} slots count as used, but ${t.by_slot.len()} are") }
+    t.wrong.clone()
+}
+
+/// As `map_page_entry`, without marking anything as used.
+priv fn entry_seen(p: Pager, level: u8, index: u64) -> Option<Entry> {
+    let top = p.top()
+    if level + 1 == top.levels { return .Some(if top.spot is .Some(spot) { .Live { spot } } else { .Unused }) }
+    let per = entries_per_page(p.file.page_size)
+    let .Some(b) = in_memory(p, map_page_number(level + 1, index / per)) else { return .None }
+    (try read_entry(b, index % per)).ok()
+}
+
+/// Map pages in memory that count as unchanged but aren't what's in their slot, and changed ones that nobody noted.
+fn unlike_disk(p: Pager, w: PageWriter) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    let frames: [Frame] = p.cache.frames.view_linear()
+    for i in 0..p.cache.frames() {
+        let page = p.cache.page_in(i)
+        if page == NO_PAGE || !is_map_page(page) { continue }
+        let index = page & (1 << LEVEL_SHIFT) - 1
+        let what = "map page $index of level ${level_of(page)} in frame $i"
+        // A client thread may have brought another page into the frame since.
+        let (same, changed, bytes) = frames[i].body.with { mut b => (b.has_page(page), b.changed_from.is_some(), b.bytes.clone()) }
+        if !same { continue }
+        if changed && !w.map_changes.contains(page) { out.push("$what is changed but not noted") }
+        if changed { continue }
+        let entry = entry_seen(p, level_of(page), index)
+        if entry.is_none() { continue }
+        let .Some(.Live { spot }) = entry else {
+            out.push("$what isn't changed, but its parent in memory doesn't point to it")
+            continue
+        }
+        let read = std.bytes.Bytes.with_capacity(p.file.page_size)
+        match try p.file.read_page(page, spot, mut read) {
+            .Ok(_) => if read.view_of()[PAGE_HEAD..] != bytes[PAGE_HEAD..] { out.push("$what isn't what's in slot ${spot.slot}") }
+            .Err(_) => ()
+        }
+    }
+    out
+}
+
+/// Traps if the slots don't add up. What can't be read for another reason is left to others.
+fn slots_must_add_up(p: Pager, w: PageWriter, is_saved: bool) needs { std.sys.Fs } {
+    if w.writer.is_stopped() { return }
+    match try slots_wrong(p, w) {
+        .Ok(wrong) => assert wrong.is_empty()
+        .Err(e) => assert !(e is .PageDamaged { .. })
+    }
+    match try unlike_disk(p, w) {
+        .Ok(odd) => assert odd.is_empty()
+        .Err(e) => assert !(e is .PageDamaged { .. })
+    }
+    if is_saved { assert w.map_changes.len() == 0 }
+}
