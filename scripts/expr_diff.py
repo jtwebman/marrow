@@ -726,7 +726,7 @@ def compare(cases, stock, ours):
                 seen["a card address that only C's sscanf takes"] += 1
             elif s.startswith("err\t22") and o.startswith("ok") and re.search(r"\[null\]|_extract_path(_text)?\(.*, null\b", f[2]):
                 seen["a mistake in a value that a null path or subscript is used on"] += 1
-            elif s.startswith("ok") and o.startswith("err\t22008\ttimestamp out of range") and re.search(r"\btz\b|timestamptz", f[2]) and re.search(r"\b(date|time)\b", f[2]):
+            elif s.startswith(("ok", "err\t22")) and o.startswith("err\t22008\ttimestamp out of range") and re.search(r"\btz\b|timestamptz", f[2]) and re.search(r"\b(date|time)\b", f[2]):
                 seen["the day of the first instants where it isn't one that a date can be"] += 1
             elif "input of anonymous composite types is not implemented" in s + o and s.startswith("err") and o.startswith("err"):
                 seen["the first of two mistakes with a record"] += 1
@@ -736,7 +736,7 @@ def compare(cases, stock, ours):
                 seen["refused before any row is read"] += 1
             elif s.startswith("err\t22") and o.startswith("err\t22") and "overlaps(" in f[2]:
                 seen["the first of two mistakes in an OVERLAPS"] += 1
-            elif s.startswith("err\t42P18") and o.startswith("err\t22P02"):
+            elif s.startswith(("err\t42P08", "err\t42P18")) and o.startswith("err\t22P02"):
                 seen["the first of two mistakes with a parameter"] += 1
             elif s.startswith("err\t22003\tinvalid octet value in \"macaddr\"") and o.startswith("err\t22P02\tinvalid input syntax for type macaddr"):
                 seen["a bad card address, for another reason"] += 1
