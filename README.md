@@ -88,7 +88,7 @@ Only programs on the same computer can connect until someone has a password. [Ho
 
 ## Built on Blood, with our own patches
 
-Blood is moving fast, and so are we. A database asks a lot of a young language, so we keep running into bugs that nobody has met yet. We don't work around them. We fix them in the compiler, report each one to Blood's makers with a small program that shows it and a link to the fix, and hope that saves the next project the trouble.
+Blood is moving fast, and so are we. A database asks a lot of a young language, so we keep running into bugs that nobody has met yet. We don't work around them. We fix them in the compiler and [tell Blood's makers](https://github.com/anomalyco/blood/issues?q=author%3Ajtwebman), with a small program that shows the bug and a link to our fix, so that the next project doesn't hit it too.
 
 **So Marrow doesn't build with an official Blood release right now.** It needs [our fork](https://github.com/jtwebman/blood/tree/marrow), which is Blood 0.0.25 with about 45 fixes on top. The build script fetches and builds the exact version for you. When a fix lands in Blood, we drop ours.
 
