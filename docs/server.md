@@ -74,7 +74,24 @@ A user that isn't a superuser may do with their own tables what they like, and w
 
 ### Rules about rows
 
-`CREATE`, `ALTER` and `DROP POLICY` work, and `pg_policy` shows them, but **they don't hold yet**: `ENABLE ROW LEVEL SECURITY` is refused (`0A000`) until every query goes by them. A rule can't have a query in it yet, nor a sequence or a name as `regclass`.
+A table can say which of its rows are there for whom. It's off until the table asks for it, and works as in Postgres 19:
+
+```sql
+CREATE POLICY own ON notes USING (tenant = current_setting('app.tenant')::int);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+```
+
+Then the app says for each request whose it is, with `SET LOCAL app.tenant = '7'` or `set_config('app.tenant', '7', true)` in its transaction, and every query finds and leaves behind only that tenant's rows. A rule finds its rows through an index like any other condition.
+
+- **The table's owner sees every row,** which surprises people. So an app shouldn't log in as the owner, or the table needs `ALTER TABLE notes FORCE ROW LEVEL SECURITY`. Superusers and roles with `BYPASSRLS` always see every row. The library, `marrow app.db` and `marrow dump` are superusers, unless they `SET ROLE`.
+- **Without a policy that lets a row through, it isn't there.** Policies are for all commands or one (`FOR SELECT`, `INSERT`, `UPDATE`, `DELETE`), for everyone or some roles (`TO`). One that fits is enough, but all that are `AS RESTRICTIVE` must hold as well. `USING` says which rows there are, and `WITH CHECK` which a command may leave behind (`42501`).
+- **Someone who can run any SQL can also set `app.tenant`.** Such a rule protects against mistakes in the app's queries, not against whoever logs in with its password. For that, give each their own role and use `current_user`.
+- **Nothing tells of rows that aren't there for you:** they're left out before any other condition is looked at, so `1 / x` can't fail because of them. Errors give no values from tables with rules.
+- **What can't be helped, as in Postgres:** unique keys and foreign keys count every row. So `23505` or `23503` can tell that a hidden row has a key, and `ON CONFLICT DO NOTHING` does nothing because of one. Use keys that can't be guessed, or have the tenant in the key. How long a query takes can tell how many rows were passed over. `TRUNCATE` and `REFERENCES` go by rights alone.
+- **`SET row_security = off`** makes it an error (`42501`) when a rule would leave rows out, for those who must be sure to get them all.
+- **`COPY .. TO` goes by the rules, `COPY .. FROM` is `0A000`** if there are any for you, as in Postgres. Use `INSERT`.
+- **A change of rules, roles or memberships counts at once,** also for prepared statements. In a transaction that keeps to an old snapshot (`REPEATABLE READ`), a table whose rules changed since gives `40001`. Postgres would put the new rules on the old rows.
+- **Not yet:** a query, a sequence or a name as `regclass` in a rule, and the view `pg_policies` (`pg_policy` is there).
 
 ### For whoever adds a feature
 
@@ -86,6 +103,7 @@ Forgetting a check should be a refusal and not a hole, so there are few places t
 - **A plan is checked each time that it runs,** unless nothing in the catalog has changed since the last time. Don't keep an answer about rights anywhere else.
 - **Changes to the catalog** ask in `pkg/catalog/guard.blood` before they lock anything. `Change.plan` refuses a statement of a user that isn't a superuser if it asked nothing.
 - **An error that shows a row's values** fills in `expr.Error.telling`, which says what one must be allowed to read for that.
+- **Whatever plans a way to a table's rows** calls `Setting.must_be_ruled` (`pkg/run/ruled.blood`), which fails if the table has rules that nobody added. New rows go by `Target.guards`. Then add statements to `SPYING` in `pkg/marrow/rows_tests.blood`, which runs each with and without hidden rows and wants the same answer, and to `scripts/rule_scripts.py`.
 - **Then add the statement to `WAYS_IN` or `OWNERS_ONLY`** in `pkg/marrow/rights_tests.blood`, which tries it without each of its rights, and to `scripts/grant_scripts.py`, which compares it with stock.
 
 ## What doesn't yet

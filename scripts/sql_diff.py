@@ -32,6 +32,7 @@ import lock_scripts
 import merge_scripts
 import moved_scripts
 import policy_scripts
+import rule_scripts
 import prepared_scripts
 import regex_scripts
 import select_scripts
@@ -639,6 +640,7 @@ KINDS = {
     "locks": (lock_scripts, 2),
     "grants": (grant_scripts, 2),
     "policies": (policy_scripts, 2),
+    "rules": (rule_scripts, 2),
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
