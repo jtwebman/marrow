@@ -24,7 +24,7 @@ DEALLOCATE by_id;
 - If the cursor of a prepared `FETCH`, or the statement of a prepared `EXECUTE`, came or changed between `Bind` and `Execute`, it's `0A000`, `cached plan must not change result type`. Postgres sends the new rows, whatever it said of their columns.
 - `Describe` of a prepared `FETCH` whose cursor is gone says that it gives no rows, and running it is `34000`. Postgres may say `34000` for both.
 - After `VACUUM` its portal is gone, also within the pipeline. In Postgres it's still there, but can't be run again.
-- `FETCH` from a portal of the protocol whose statement changes rows is `55000` until the protocol's own `Execute` has run it.
+- `FETCH` or `MOVE` in a portal of the protocol whose statement changes rows is `55000` until the protocol's own `Execute` has run it.
 - A parameter type that doesn't exist is told when the statement is prepared (`42704`), even if nothing uses that parameter.
 - `EXPLAIN EXECUTE` and `CREATE TABLE .. AS EXECUTE` don't work yet.
 

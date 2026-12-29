@@ -304,7 +304,7 @@ def reason(a, b, show):
     # These end their transaction at once, though others of the pipeline follow.
     if any(m.startswith("C b'VACUUM") for m in a[:at]) and (x.startswith(("n ", "E C55000 | Mportal")) and y.startswith("E C34000 | Mportal") or y.startswith("E C34000 | Mcursor") or x.startswith("E C42P03")):
         return "a portal that VACUUM ended"
-    if x.startswith("D ") and y.startswith("E C55000 | Mportal") and any("returning" in s for s in show) and any("fetch" in s for s in show):
+    if x.startswith(("D ", "C b'MOVE", "C b'FETCH")) and y.startswith("E C55000 | Mportal") and any("returning" in s for s in show) and any("fetch" in s or "move" in s for s in show):
         return "a FETCH from a portal that changes rows and has not run"
     if any(m.startswith("C b'DISCARD ALL") for m in a[:at]) and (x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL") or x.startswith("C b'VACUUM") and y.startswith("E C25001 | MVACUUM")):
         return "DISCARD ALL or VACUUM after DISCARD ALL in a pipeline"
