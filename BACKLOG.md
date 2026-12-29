@@ -1242,6 +1242,13 @@ After step 6. No benchmarks and no connection tests before it.
 - do: a speed limit for backups, because changes fell to 32 to 81% of their speed during one; measure what a plain `cp` does to them. A `marrow verify` command that reads every page of a database or backup and names the table a damaged page belongs to. A test of R27 with threads that are stopped at chosen places.
 - done when: the slowdown with and without the limit is in `docs/speed.md`, and R27's test fails without R27.
 
+### S3-6c Long lists take less memory
+- status: todo (after 0.2.0)
+- deps: none
+- note: measured on the Mac, optimised, idle, with the default memory (2026-12-29). `a IN ($1, ..)` with 32,767 parameters took 23 to 30 MB and 0.7 to 0.8 s, and with as many literals 24 to 38 MB and 0.03 to 0.2 s. 65,535 and 100,000 gave `53200`. `= ANY($1)` with 100,000 took 20 to 36 MB. The tree needs 40 bytes for each element, 80 with the room that its lists grow by, plus the text. But `parse_within` reckons `TOKEN_COST` (256 bytes) for each token before it reads, so 512 for an element and its comma. That's 33.5 MB for 65,535 elements, about all that one client may take there.
+- do: a price for each kind of token, still held to the worst case by the tests in `pkg/sql/limits_tests.blood`; a comma can't add as much as a name. Measure what the finished plan takes for each element, which isn't known yet. Measure why a parameter takes about 20 µs, up to ten times as long as a literal.
+- done when: 65,535 parameters, the most that the protocol allows, work on an idle server with the default memory, and the notes say what they take.
+
 ### S3-6b Plans for queries with other literals
 - status: todo
 - deps: S3-6, S4-1, step 6
