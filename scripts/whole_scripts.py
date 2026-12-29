@@ -15,13 +15,13 @@ CHOSEN = [
         "row(1.50, 'a'::char(3), 1.5::float4, '1 day'::interval, '\\x00'::bytea, 'x'::name)", "row(1, row(2, 3)), row(1, row(2, 'b c'))", "(t).id, (t).s from t order by 1", "(t).* from t order by 1", "(t).nope from t", "(1).x from t", "(t).a from t where (t).id = 1",
         "(x.r).id from (select t as r from t) x order by 1", "(x.r).* from (select t as r from t) x order by 1", "x from (select id, a from t) x order by id", "row_to_json(x) from (select id, a as b from t) x order by id", "(x).f2 from (select row(1, 'b'::text) x) y", "(x).f3 from (select row(1, 2) x) y",
         "((select t from t where id = 1)).s", "((select t from t where id = 1)).*", "((select row(1, 2))).f2", "(row(1, row(2, 3))).f2.f1", "((array[row(1, 2)])[1]).f1", "pg_typeof(t), pg_typeof(row(1)) from t limit 1", "t::text from t order by id", "'x' || t::text from t order by id", "concat(t, '|', row(1, 2)) from t where id = 1", "format('%s', t) from t where id = 1", "length(t::text) from t order by id", "'(1,2)'::record",
-        "row_to_json(x) from t x (i, k) order by i", "(x).i, (x).id, (x).k from t x (i, k) order by 1", "(x).* from t x (i, k) order by 1", "row(t.*, 1), (t.*, 2) from t order by 1", "row(t, 1) from t order by 1", "((row(t, 1)).f1).s from t order by 1", "t.t from t", "s(t.a) from t", "nope.* from t", "row(1, 2) + 1", "row(1, 2) || row(3, 4)", "sum(row(1, 2))", "upper(row(1, 2))",
+        "row_to_json(x) from t x (i, k) order by i", "(x).i, (x).id, (x).k from t x (i, k) order by 1", "(x).* from t x (i, k) order by 1", "(x).i, (x).s from t x (i, k) order by 1", "(x).id, (x).a from t x (a, id) order by 1", "(row(x.i)).i from t x (i, k)", "(row(x.i)).f1 from t x (i, k) order by 1", "(y.x).id from (select x from t x (i, k)) y order by 1", "(y.x).i from (select x from t x (i, k)) y", "row(t.*, 1), (t.*, 2) from t order by 1", "row(t, 1) from t order by 1", "((row(t, 1)).f1).s from t order by 1", "t.t from t", "s(t.a) from t", "nope.* from t", "row(1, 2) + 1", "row(1, 2) || row(3, 4)", "sum(row(1, 2))", "upper(row(1, 2))",
         "t from (values (1, 'a'), (2, 'b')) t (x, y) order by 1", "row_to_json(t) from (values (1, 'a'), (2, 'b')) t (x, y) order by (t).x", "g, row(g, g + 1) from generate_series(1, 3) g", "g from generate_series(1, 2) with ordinality g", "u from unnest(array[1, 2], array['a', 'b']) u",
     ]],
     # Null tests look into a row, and everything else at whether it's there.
     BOTH + ["select %s" % x for x in [
         "t is null, t is not null, not (t is null) from t order by id", "x.r is null, x.r is not null from (select t as r from t) x order by (x.r).id", "row(null, null) is null, row(null, null) is distinct from null", "x is null, x is not null, x is distinct from null from (select row(null, null) x) y", "id from t where t is not null order by id", "id from t where not t is null order by id", "id from (select null::int as id, null::text as b) t where t is null", "row(null, row(null, null)) is null", "row() is null, row() is not null", "coalesce(u, null) from u order by id", "case when id > 1 then t end from t order by id", "nullif(t, t) from t",
-        "t, u from t left join u on u.t_id = t.id order by t.id, u.id", "t, u from t full join u on u.t_id = t.id order by t.id, u.id", "count(u), count(*), count(u.w), count(distinct u) from t left join u on u.t_id = t.id", "t, x from t left join (select * from u where w is not null) x on x.t_id = t.id order by t.id, x.id", "t, x from t left join (select w, t_id from u limit 10) x on x.t_id = t.id order by t.id, x.w", "t.id, x, y from t left join (u x join u y on x.t_id = y.t_id and x.id < y.id) on x.t_id = t.id order by 1",
+        "t, u from t left join u on u.t_id = t.id order by t.id, u.id", "t, u from t full join u on u.t_id = t.id order by t.id, u.id", "count(u), count(*), count(u.w), count(distinct u) from t left join u on u.t_id = t.id", "t, x from t left join (select * from u where w is not null) x on x.t_id = t.id order by t.id, x.id", "t, x from t left join (select w, t_id from u limit 10) x on x.t_id = t.id order by t.id, x.w", "t.id, x, x is distinct from null, x::text, row_to_json(x), count(x) over () from t left join (select null::int as a, t_id from u) x on x.t_id = t.id order by 1", "t.id, x from t left join (select 1 as a from u where id = 1) x on t.id = 1 order by 1", "t.id, x from t left join (select * from (select w, t_id from u where id > 1) y) x on x.t_id = t.id order by 1", "t.id, x from t full join (select t_id, w from u where id > 1) x on x.t_id = t.id order by 1, x.t_id", "t.id, x, y from t left join (u x join u y on x.t_id = y.t_id and x.id < y.id) on x.t_id = t.id order by 1",
         "(x).id, x is null, x is not null, x is distinct from null from t left join u x on x.t_id = t.id order by t.id, 1", "z from (select t.id, u as r from t left join u on u.t_id = t.id) z order by z.id, (z.r).id", "z.r is distinct from null, (z.r).w from (select t.id, u as r from t left join u on u.t_id = t.id) z order by z.id, (z.r).id", "j from (t join u using (id)) j order by j.id", "j is null, j from (t join u using (id)) as j right join generate_series(1, 5) g on g = j.id order by g",
         "t.id, u from t left join u on u.t_id = t.id and u is null order by 1", "t.id from t left join u on u.t_id = t.id where u is null order by 1", "t.id, u.id from t left join u on u.t_id = t.id where u is not null order by 1, 2", "t.id, l.r from t left join lateral (select u as r from u where u.t_id = t.id order by u.id limit 1) l on true order by 1",
     ]],
@@ -83,10 +83,19 @@ def pair(r, a, b, columns):
     return make(a), make(b)
 
 
+def source(r, columns):
+    """Table u, or queries and views that stand for it."""
+    some = "select * from u where %s" % condition(r, columns)
+    k = r.random()
+    if k < 0.5:
+        return "u"
+    return r.choice(["(select * from u) u", "(%s) u" % some, "(%s) u" % some, "(select * from (%s) y) u" % some, "(select u.* from u join t z on z.id = u.id) u", "(select u.* from t z left join u on z.id = u.id) u", "(select %s from u) u" % ", ".join("coalesce(%s, null) as %s" % (c, c) for c in names(columns)), "(%s offset 0) u" % some, "seen u", "(select * from seen) u"])
+
+
 def script(r):
     t, out = make_table(r, "t")
     u, more = make_table(r, "u")
-    out += more
+    out += more + ["create view seen as select * from u where %s" % condition(r, u)]
     fk = r.choice([c for c, k in t if k in ("int", "bigint", "smallint")])
     on = lambda: "u.id = t.%s" % fk if r.random() < 0.7 else condition(r, t, "t.", [("u." + c, l) for c, l in u])
     for _ in range(r.randint(8, 16)):
@@ -94,13 +103,13 @@ def script(r):
         if k < 0.12:
             out.append("select %s, %s from t where %s order by id" % (shown(r, "t", t), shown(r, "t", t), condition(r, t)))
         elif k < 0.3:
-            out.append("select %s, %s from t %s join u on %s%s order by t.id, u.id" % (shown(r, "t", t), shown(r, "u", u), r.choice(["left", "left", "left", "right", "full", "inner"]), on(), r.choice(["", "", " where u is not null", " where u is null", " where t is distinct from null"])))
+            out.append("select %s, %s from t %s join %s on %s%s order by t.id, u.id" % (shown(r, "t", t), shown(r, "u", u), r.choice(["left", "left", "left", "right", "full", "inner"]), source(r, u), on(), r.choice(["", "", " where u is not null", " where u is null", " where t is distinct from null"])))
         elif k < 0.4:
             f = r.choice(names(u))
-            out.append("select x.id, %s, (x.r).%s from (select t.id, u as r from t left join u on %s%s) x order by 1, (x.r).id" % (r.choice(["x", "x.r", "x.r is null", "x.r is distinct from null", "row_to_json(x)", "coalesce(x.r, null)", "row_to_json(x.r)"]), f, on(), r.choice(["", "", " offset 0"])))
+            out.append("select x.id, %s, (x.r).%s from (select t.id, u as r from t left join %s on %s%s) x order by 1, (x.r).id" % (r.choice(["x", "x.r", "x.r is null", "x.r is distinct from null", "row_to_json(x)", "coalesce(x.r, null)", "row_to_json(x.r)"]), f, source(r, u), on(), r.choice(["", "", " offset 0"])))
         elif k < 0.52:
             what = [r.choice(["json_agg(u order by u.id)", "count(u)", "count(distinct u)", "array_agg(u order by u.id)", "max(row(u.id, 1))", "json_agg(u order by u.id) filter (where u is not null)", "jsonb_agg(row(u.id, t.id) order by u.id)", "min(u)", "count(*) filter (where u is null)"]) for _ in range(2)]
-            out.append("select t.id, %s from t left join u on %s group by t.id order by 1" % (", ".join(what), on()))
+            out.append("select t.id, %s from t left join %s on %s group by t.id order by 1" % (", ".join(what), source(r, u), on()))
         elif k < 0.6:
             x, y = pair(r, "a", "b", t)
             out.append("select a.id, b.id from t a %s join t b on %s %s %s order by 1, 2" % (r.choice(["", "left"]), x, r.choice(["=", "=", "<", ">=", "<>", "is not distinct from"]), y))
