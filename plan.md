@@ -63,6 +63,8 @@ The user wants to hear of each of these when it's made, and can change any of th
   - In a transaction that keeps to an old snapshot, a table whose rules changed since gives `40001`. Postgres puts the new rules on the old rows, but the old table may lack what they name, and the old rules would show what somebody may no longer see.
   - The catalog's format went up with this, or an older Marrow would open the file and show every row.
   - A plan is kept with what it asked of the session, such as `current_setting('app.tenant')`, and made again when that's another. So the setting is a plain value in the plan and finds an index.
+  - A row that a `MERGE` waited for, and that a rule hides by then, is left alone. Postgres goes on with it as one without a source row, so it can fail with `42501` or be changed, which tells of a row that isn't there for the user.
+  - A `MERGE` or `UPDATE` that names no column of its table goes by the rules for `UPDATE` and `DELETE` alone, as in Postgres: it reads nothing, so what a `SELECT` shows doesn't count.
   - A query in a rule, a sequence, and `'name'::regclass` are refused in rules for now. The first comes with views, which keep a query's tables by number: by name, somebody could put another table in its place.
   - `marrow dump` writes the rules with the names of their roles, warns which users must be there first, and has them after the rows. A rule for the database's owner is written as `current_user`.
 - **`VACUUM` does nothing and `VACUUM FULL` is refused.**
