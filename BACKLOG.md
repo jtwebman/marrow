@@ -34,7 +34,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - status: doing
 - deps: S0-D
 - note: the user's call (2026-12-28): get everything we have into `main`, then get all tests passing, then release 0.2.0. So no new features until it's out. TLS (S6-13e) and moving to Blood's `dev` branch come right after it.
-- do: 1. merge `next`, `systables`, `views`, `view-changes`, domains and what else is finished, with quick tests. 2. Then, on one commit of `main` and one Blood: the full set on Windows, Linux and the Mac (ARM Linux if its Docker is on), long fuzzing and crash runs, the data race check, every `KIND` of `scripts/sql-diff.sh` and the other comparisons, and every driver and ORM under `compat/`. 3. Fix what that finds, and run again what a fix touches. 4. Write `docs/releases/0.2.0.md`, the README and the site, and build as in `docs/building.md`.
+- do: 1. merge what's finished into `main` (all but domains, network addresses and rights in the system views is in). 2. Cut `release/0.2.0` from `main`. `main` goes on meanwhile. On that branch, with one Blood: the full set on Windows, Linux and the Mac (ARM Linux if its Docker is on), long fuzzing and crash runs, the data race check, every `KIND` of `scripts/sql-diff.sh` and the other comparisons, and every driver and ORM under `compat/`. 3. Fix what that finds there, run again what a fix touches, and merge the fixes back into `main`. 4. Write `docs/releases/0.2.0.md`, the README and the site, and build as in `docs/building.md`.
 - done when: all of that passes on the commit that's released, the installers are tried on clean systems, and the release says how many steps each driver and ORM passes.
 
 ### S0-H The Windows installer waits for other programs
