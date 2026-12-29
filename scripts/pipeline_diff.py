@@ -83,6 +83,12 @@ POOL = [
     ("", []), ("-- nothing", []), ("select 1; select 2", []), ("selec", []), ("select nope from t", []), ("select * from nope", []), ("select $2::int4", []), ("select $1", [TEXT]),
     ("vacuum t", []), ("vacuum analyze", []), ("analyze t (a)", []), ("truncate t", []), ("drop table t", []), (CREATE, []), ("create table u (a int primary key, b text)", []), ("insert into u values (1, 'one') on conflict do nothing", []), ("drop table if exists u", []), ("select * from u", []), ("create table if not exists t (a int)", []),
 ]
+# Cursors and prepared statements whose names are used again for other columns, and what was prepared to read them.
+LOOKALIKES = [(x, []) for x in [
+    "declare p1 cursor for select 7", "declare p1 cursor for select a, b, c, d from t order by a", "declare p1 cursor for select c from t order by a", "declare p2 binary cursor for select a, a::int8 from t order by a", "declare p2 cursor for select i8 from (values (1::int8), (2)) v (i8)",
+    "prepare s1 as select 7", "prepare s1 as select a, b, c, d from t order by a", "prepare s2 as select c from t order by a", "prepare s2 as select a::int8 from t order by a",
+    "close p1", "close p1", "close p2", "close all", "deallocate s1", "deallocate s2", "fetch p1", "fetch 2 p1", "fetch all p1", "fetch 3 p2", "move 1 p1", "move p2", "fetch 0 p1", "execute s1", "execute s2", "begin", "rollback", "commit"]]
+POOL += LOOKALIKES
 NAMES = ["", "", "", "s1", "s2", "s3"]
 PORTALS = ["", "", "", "p1", "p2"]
 
@@ -116,14 +122,14 @@ def value(r, of, binary):
         return struct.pack("!hhHhh", 1, 0, 0x4000 if n < 0 else 0, 0, abs(n) % 10000) if binary else ("%d.%d" % (n, abs(n) % 100)).encode()
 
 
-def batch(r, known):
+def batch(r, known, pool):
     """Messages up to a Sync or a simple query. `known` holds what's prepared, as far as that can be told from here."""
     out, show = [], []
     for _ in range(r.randint(1, 9)):
         k = r.random()
         name, portal = r.choice(NAMES), r.choice(PORTALS)
         if k < 0.4 or not known:
-            text, types = r.choice(POOL)
+            text, types = r.choice(pool)
             given = [r.choice([0, 0, t, 705]) for t in types][: r.randint(0, len(types))]
             if r.random() < 0.02:
                 given = [r.choice([INT8, TEXT, 600, 99999])]
@@ -232,8 +238,9 @@ def main():
         known, shown = {}, []
         for side in (stock, ours):
             side.ask([query("rollback"), query("close all"), query("drop table if exists t, u"), query(CREATE), query(FILL)] + [message("C", b"S" + z(x)) for x in set(NAMES)] + [SYNC])
+        pool = r.choice([POOL, POOL, LOOKALIKES])
         for _ in range(r.randint(1, 8)):
-            all, show = batch(r, known)
+            all, show = batch(r, known, pool)
             shown += show
             sent += len(all)
             try:
