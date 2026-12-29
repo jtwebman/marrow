@@ -1491,7 +1491,7 @@ def allowed(statement, a, b, before, script):
             return "a table that's called excluded itself"
     if a.startswith("err\t40P01") and b.startswith("err\t23505"):
         return "a taken key is told at once"
-    if (b.startswith("err\t40P01") or a == "waits" and (b.startswith(("ok\tUPDATE", "ok\tDELETE")) or b.startswith("ok\tINSERT") and " on conflict" in statement) or a.startswith("ok") and b == "waits" and (changes_or_has_parts(statement) or " on conflict" in statement) or re.search(r"\b(skip locked|nowait)\b", statement)) and someone_is_halfway(before, script):
+    if (b.startswith("err\t40P01") or a == "waits" and (b.startswith(("ok\tUPDATE", "ok\tDELETE")) or b.startswith("ok\tINSERT") and " on conflict" in statement) or a.startswith("ok") and b == "waits" and (changes_or_has_parts(statement) or " on conflict" in statement) or a.startswith("err\t23505") and b == "waits" or re.search(r"\b(skip locked|nowait)\b", statement)) and someone_is_halfway(before, script):
         return "goes by what a waiting statement has changed already"
     stuck = [z == "waits" or z.startswith("err\t40P01") for z in (a, b)]
     if stuck[0] != stuck[1] and someone_is_halfway(before, script) and any(z.startswith("merge ") for z in [without_with(statement), *map(without_with, who_waits(before, script).values())]):
