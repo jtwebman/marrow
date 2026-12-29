@@ -35,7 +35,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - deps: S0-D
 - note: the user's call (2026-12-28): get everything we have into `main`, then get all tests passing, then release 0.2.0. So no new features until it's out. S0-K comes right after it, then TLS (S6-13e) and moving to Blood's `dev` branch.
 - do: 1. merge what's finished into `main` (all but domains, network addresses and rights in the system views is in). 2. Cut `release/0.2.0` from `main`. `main` goes on meanwhile. On that branch, with one Blood: the full set on Windows, Linux and the Mac (ARM Linux if its Docker is on), long fuzzing and crash runs, the data race check, every `KIND` of `scripts/sql-diff.sh` and the other comparisons, and every driver and ORM under `compat/`. 3. Fix what that finds there, run again what a fix touches, and merge the fixes back into `main`. 4. Write `docs/releases/0.2.0.md`, the README and the site, and build as in `docs/building.md`.
-- done when: all of that passes on the commit that's released, the installers are tried on clean systems, and the release says how many steps each driver and ORM passes.
+- done when: all of that passes on the commit that's released, the installers are tried on clean systems, and the release says how many steps each driver and ORM passes. The notes and the top of `README.md` say that people can start building apps with it, but not run them in production yet, and why (the user's call, 2026-12-29): "Is it ready for my app?" in the notes has the words, and the ORMs' results go there too.
 
 ### S0-K Say how fast we are
 - status: todo
