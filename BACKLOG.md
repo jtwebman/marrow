@@ -523,6 +523,12 @@ None right now.
 - do: a way to read tables that are made up as they're read from our own catalog, and never stored (`plan.md`), with `pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_index` and `pg_constraint` on it, and `regclass`. `pgbench -i` asks `pg_class` for the `relkind` of each table it fills and stops if it gets no answer. Joins come with S6.
 - done when: queries of one of them give the same as stock for the same tables, apart from numbers that differ by nature.
 
+### S4-3c4 What tools ask at every start is quick
+- status: todo
+- deps: S4-3c
+- do: `information_schema.columns` takes about 33 ms with 40 tables and 40 views (21 before it asked who may see what), because it goes through every column of the system tables even if the query wants one schema, and asks for rights row by row. `column_privileges` allocates 48 MB for everything. ORMs ask both at every start. Look up the schema or table first, and work out a table's rights once.
+- done when: both are measured beside stock, `columns` of one schema doesn't read the others, and `KIND=system` still gives the same as stock for every kind of user.
+
 ### S4-3c1 Definitions as text, as tools read them
 - status: done
 - deps: S3-4d
