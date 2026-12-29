@@ -641,7 +641,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3m What's left of rows as values
 - status: todo
 - deps: S6-3h
-- do: whole rows of `old` and `new` in `RETURNING`, `name(t)` as another way to write `t.name`, `UNION` and `CASE` of rows whose fields have different types, sorting rows by another collation, and the whole row of a full join that's inside another outer join. Each gets `0A000` or, for `name(t)`, `42883` until then. Columns that hold rows need types that people make (`CREATE TYPE .. AS (..)`), so they aren't part of this.
+- do: whole rows of `old` and `new` in `RETURNING`, `name(t)` as another way to write `t.name`, `UNION` and `CASE` of rows whose fields have different types, sorting rows by another collation, rows made in definitions (`Part.is_kept`: their shapes must be numbered with the statement's, and dumps must write them), and the whole row of a full join that's inside another outer join. Each gets `0A000` or, for `name(t)`, `42883` until then. Columns that hold rows need types that people make (`CREATE TYPE .. AS (..)`), so they aren't part of this.
 - done when: `KIND=whole` asks for them too and gives the same as stock.
 
 ### S6-3i Long values that a join hands on

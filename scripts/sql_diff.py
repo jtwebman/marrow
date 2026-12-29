@@ -672,6 +672,7 @@ class Client:
     def __init__(self, psycopg, name):
         self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True, prepare_threshold=None)
         self.start_over()
+        self.copy_in = psycopg.pq.ExecStatus.COPY_IN
         self.pid = self.conn.info.backend_pid
         self.said = []
         self.busy = False
@@ -694,7 +695,12 @@ class Client:
         pg.consume_input()
         if pg.is_busy():
             return None
-        out = answer(pg.get_result())
+        res = pg.get_result()
+        if res.status == self.copy_in:
+            # Stock says what's wrong with the table once there's no more data.
+            pg.put_copy_end()
+            res = pg.get_result()
+        out = answer(res)
         while pg.get_result() is not None:
             pass
         self.busy = False
