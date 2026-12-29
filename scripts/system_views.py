@@ -51,6 +51,8 @@ def queries():
 def main():
     sys.stdout.reconfigure(newline="\n")
     with psycopg.connect("host=127.0.0.1 user=postgres dbname=postgres", autocommit=True) as conn:
+        # Stock shows its counts of scans after a second or so, and we have none.
+        conn.execute("set track_counts = off")
         for sql in MADE + MORE:
             conn.execute(sql)
         out = [NOTICE + "namespace catalog", "",
