@@ -159,7 +159,14 @@ PARTS = [
     ["create table t /* big */ (a int primary key, b int)", "create table u (a int primary key, b int)", "insert into t select g, g % 7 from generate_series(1, 2000) g", "with x as (delete from t where b < 3 returning a, b) insert into u select a, b from x where b > 0", "select count(*), sum(a) from t", "select count(*), sum(a) from u",
      "with x as (update t set b = b + 1 returning a, b), y as (delete from u returning a) select (select sum(b) from x), (select count(*) from y), (select sum(b) from t), count(*) from u", "select count(*), sum(b) from t", "with x as (delete from t returning a, b) select a from x order by a limit 2", "select count(*) from t", "select count(*) from u"],
 ]
-CHOSEN = UPDATES + WITHS + PARTS + DELETES + ENDS + OWN + COUNTED + RULES
+# What a UNION gives, in columns of other types.
+UNIONS = [
+    ["create table t (a serial, b int, v varchar(3), n numeric(4,1), f float4 default 1.5)", "create sequence s", "insert into t (b) select 1.6 union all select 2 returning *", "insert into t (b) select 5000000000 union all select 2", "insert into t (v) select 'abcdef' union all select 'x'", "insert into t (v) select 'abcdef'::text union select 'x'", "insert into t (v) select 'ab   '::text union select 'x' order by 1 returning v",
+     "insert into t (n) select 1.25 union all select 2 returning n", "insert into t (n, f) select b, b from t where b = 2 union select 2.33, 0.1 returning n, f", "insert into t (b) select 'x'::text union all select 'y'", "insert into t (b) select '1' union all select '2'", "insert into t (b) select null union all select null", "insert into t (b) select null union all select 1 returning b", "insert into t (b) select nextval('s') union all select 7 returning b",
+     "insert into t (b, n) (select 1::int8, 2) intersect select 1, 2 returning b, n", "insert into t (b, n) (select 1::int8, 2) except all select 3, 2 returning b, n", "insert into t (b) with q as (select 5::int8 as z) select z from q union all select z + 1 from q returning b", "insert into t (b) select 1::int8 union all select 1 / 0", "insert into t (b, v) select 1 union all select 2", "insert into t (b) select 1, 2 union all select 2, 3", "insert into t (v) select true union all select false", "select b, v, n, f from t order by 1, 2, 3, 4"],
+]
+
+CHOSEN = UNIONS + UPDATES + WITHS + PARTS + DELETES + ENDS + OWN + COUNTED + RULES
 
 VALUES = ["max(b)", "min(a)", "count(*)", "sum(b)", "max(d)", "count(b)"]
 
