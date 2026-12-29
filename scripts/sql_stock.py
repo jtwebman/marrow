@@ -70,7 +70,8 @@ KINDS = ["", "any", "all", "distinct", "not-distinct", "nullif", "in", "like", "
          "between", "not-between", "between-symmetric", "not-between-symmetric"]
 TAGS = ["ANY", "ALL", "DISTINCT", "NOT_DISTINCT", "NULLIF", "IN", "LIKE", "ILIKE", "SIMILAR",
         "BETWEEN", "NOT_BETWEEN", "BETWEEN_SYM", "NOT_BETWEEN_SYM"]
-DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence", "50": "drop-type", "12": "drop-domain"}
+DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence", "50": "drop-type", "12": "drop-domain", "28": "drop-policy", "52": "drop-view"}
+ROW_SECURITY = {"54": "enable-row-security", "55": "disable-row-security", "56": "force-row-security", "57": "no-force-row-security"}
 SESSION = ["current_date", "current_time", "current_time", "current_timestamp", "current_timestamp",
            "localtime", "localtime", "localtimestamp", "localtimestamp", "current_role", "current_user",
            "user", "session_user", "current_catalog", "current_schema"]
@@ -337,6 +338,8 @@ def expr(n):
         out = group("named", word(n["name"]), expr(n["arg"]))
     elif kind == "SQLVALUEFUNCTION":
         out = SESSION[int(n["op"])] + (f"({n['typmod']})" if n["typmod"] != "-1" else "")
+    elif kind == "MERGESUPPORTFUNC":
+        out = "merge-action"
     elif kind == "SETTODEFAULT":
         out = "default"
     elif kind == "FUNCCALL":
@@ -347,8 +350,8 @@ def expr(n):
 
 
 def call(n):
-    if n["over"] or n["ignore_nulls"] != "0" or n["agg_within_group"] == "true":
-        raise Unknown("window")
+    if n["agg_within_group"] == "true":
+        raise Unknown("within group")
     name = n["funcname"]
     args = exprs(n["args"])
     if name == ["pg_catalog", "json_object"]:
@@ -360,7 +363,22 @@ def call(n):
         name = name[1:]  # Always that one in stock. We have no others.
     return group("call", names(name), *args, flag(n["agg_star"], "star"), flag(n["agg_distinct"], "distinct"),
                  flag(n["func_variadic"], "variadic"), sorts(n["agg_order"]),
-                 labelled("filter", expr(n["agg_filter"])) if n["agg_filter"] else "")
+                 labelled("filter", expr(n["agg_filter"])) if n["agg_filter"] else "", ["", ":ignore-nulls", ":respect-nulls"][int(n["ignore_nulls"])],
+                 labelled("over", window(n["over"])) if n["over"] else "")
+
+
+def window(n):
+    """Of OVER or WINDOW. The options of its frame are bits: see `parsenodes.h`."""
+    how = int(n["frameOptions"])
+    frame = ""
+    if how & 1:
+        unit = "range" if how & 2 else "rows" if how & 4 else "groups"
+        start = "first" if how & 0x20 else "last" if how & 0x80 else "current" if how & 0x200 else labelled("before" if how & 0x800 else "after", expr(n["startOffset"]))
+        end = "first" if how & 0x40 else "last" if how & 0x100 else "current" if how & 0x400 else labelled("before" if how & 0x1000 else "after", expr(n["endOffset"]))
+        without = "current" if how & 0x8000 else "group" if how & 0x10000 else "ties" if how & 0x20000 else ""
+        frame = f":{unit} {start} {end}" + (f" :without-{without}" if without else "")
+    return group("window", word(n["name"]) if n["name"] else "", ":base " + word(n["refname"]) if n["refname"] else "",
+                 ":partition (" + " ".join(exprs(n["partitionClause"])) + ")" if n["partitionClause"] else "", sorts(n["orderClause"]), frame) + at(n)
 
 
 def sorts(items):
@@ -441,11 +459,11 @@ def withs(n):
 
 
 def select(n):
-    if n["node"] != "SELECTSTMT" or n["intoClause"] or n["windowClause"]:
+    if n["node"] != "SELECTSTMT" or n["intoClause"]:
         raise Unknown("select")
     locks = []
     for lock in n["lockingClause"] or []:
-        strength = ["", "key-share", "share", "no-key-update", "update"][int(lock["strength"])]
+        strength = STRENGTHS[int(lock["strength"])]
         locks.append(":lock " + group(strength, sources("of", lock["lockedRels"]), ["", ":skip", ":nowait"][int(lock["waitPolicy"])]))
     op = int(n["op"])
     if op:
@@ -459,7 +477,7 @@ def select(n):
             distinct = ":distinct" if distinct == [None] else ":distinct-on (" + " ".join(exprs(distinct)) + ")"
         body = [distinct, targets("targets", n["targetList"]), sources("from", n["fromClause"]), optional("where", n["whereClause"]),
                 labelled("group-distinct" if n["groupDistinct"] == "true" else "group", "(" + " ".join(exprs(n["groupClause"])) + ")" if n["groupClause"] else ""),
-                optional("having", n["havingClause"])]
+                optional("having", n["havingClause"]), labelled("windows", "(" + " ".join(map(window, n["windowClause"])) + ")" if n["windowClause"] else "")]
     return group("select", withs(n), *body, sorts(n["sortClause"]), optional("offset", n["limitOffset"]), optional("limit", n["limitCount"]),
                  ":with-ties" if n["limitOption"] == "1" else "", *locks)
 
@@ -627,7 +645,7 @@ def grant(n):
 
 # Numbers of `ObjectType` and `AlterTableType`
 LOCK_MODES = "access-share", "row-share", "row-exclusive", "share-update-exclusive", "share", "share-row-exclusive", "exclusive", "access-exclusive"
-KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence", "50": "type", "12": "domain", "13": "domain-constraint"}
+KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence", "50": "type", "12": "domain", "13": "domain-constraint", "52": "view"}
 PLAIN_ACTIONS = {"4": "drop-not-null", "5": "set-not-null", "7": "drop-expression", "13": "drop-column", "20": "validate", "22": "drop-constraint", "64": "drop-identity"}
 
 
@@ -662,11 +680,13 @@ def action(c):
         return group("owner", role(c["newowner"]))
     if kind in ("34", "35"):
         return group("set" if kind == "34" else "reset", settings("options", d))
+    if kind in ROW_SECURITY:
+        return group(ROW_SECURITY[kind])
     if kind == "62":
         return group("add-identity", name, constraint(d))
     if kind == "63":
         return group("set-identity", name, *sequence_options(d))
-    raise Unknown("action")
+    raise Unknown("action " + kind)
 
 
 def domain_action(n):
@@ -682,6 +702,8 @@ def domain_action(n):
 def commented(n):
     if n["objtype"] == "41":
         what = "constraint"
+    elif n["objtype"] == "28":
+        what = "policy"
     else:
         what = "column" if n["objtype"] == "6" else kind_of(n["objtype"])
     name = f"{named(n['object'][0])}.{word(n['object'][1])}" if n["objtype"] == "13" else named(n["object"])
@@ -745,17 +767,31 @@ def assigned(items):
     return sets
 
 
+STRENGTHS = ["", "key-share", "share", "no-key-update", "update"]
+
+
 def on_conflict(n):
     if not n:
         return ""
-    if n["action"] == "3":
-        raise Unknown("on conflict do select")
     target = []
     if n["infer"]:
         x = n["infer"]
         target = [":constraint " + word(x["conname"])] if x["conname"] is not None else [keys("keys", x["indexElems"]), optional("where", x["whereClause"])]
-    action = [":do-update", *assigned(n["targetList"]), optional("where", n["whereClause"])] if n["action"] == "2" else [":do-nothing"]
+    action = [["", ":do-nothing", ":do-update", ":do-select"][int(n["action"])], *assigned(n["targetList"] or []), STRENGTHS[int(n["lockStrength"])]]
+    action.append(optional("where", n["whereClause"]))
     return group("on-conflict", *target, *action) + at(n)
+
+
+def merge_when(w):
+    kind = ["matched", "not-matched-by-source", "not-matched-by-target"][int(w["matchKind"])]
+    action = {"2": ":update", "3": ":insert", "4": ":delete", "7": ":do-nothing"}[w["commandType"]]
+    inside = []
+    if action == ":update":
+        inside = assigned(w["targetList"])
+    elif action == ":insert":
+        inside = [column_places(w["targetList"]) if w["targetList"] else "", ["", ":overriding-user", ":overriding-system"][int(w["override"])],
+                  group("values", *exprs(w["values"])) if w["values"] else ""]
+    return group(kind, optional("and", w["condition"]), action, *inside)
 
 
 def statement(n):
@@ -772,8 +808,14 @@ def statement(n):
     if kind == "DELETESTMT":
         return group("delete", withs(n), table(n["relation"]), sources("from", n["usingClause"]),
                      optional("where", n["whereClause"]), returning(n["returningClause"]))
+    if kind == "MERGESTMT":
+        return group("merge", withs(n), table(n["relation"]), source(n["sourceRelation"]), labelled("on", expr(n["joinCondition"])),
+                     *[merge_when(w) for w in n["mergeWhenClauses"]], returning(n["returningClause"]))
     if kind == "CREATESTMT":
         return create_table(n)
+    if kind == "VIEWSTMT":
+        return group("create-view", table(n["view"]), flag(n["replace"], "or-replace"), name_list(n["aliases"]) if n["aliases"] else "", settings("options", n["options"]),
+                     statement(n["query"]), ["", ":check-local", ":check-cascaded"][int(n["withCheckOption"])])
     if kind == "INDEXSTMT":
         if n["concurrent"] == "true" or n["tableSpace"]:
             raise Unknown("index")
@@ -790,6 +832,8 @@ def statement(n):
         return group("alter-role", role(n["role"]), *[o.replace("(rolemembers", "(leaves") if n["action"] == "-1" else o for o in role_options(n["options"])])
     if kind == "ALTERROLESETSTMT":
         return group("set-for-role", role(n["role"]) if n["role"] else "ALL", ":in " + word(n["database"]) if n["database"] is not None else "", set_or_reset(n["setstmt"]))
+    if kind == "ALTERDATABASESETSTMT":
+        return group("set-for-database", "ALL", ":in " + word(n["dbname"]), set_or_reset(n["setstmt"]))
     if kind == "GRANTSTMT":
         return grant(n)
     if kind == "GRANTROLESTMT":
@@ -814,10 +858,15 @@ def statement(n):
         return group("create-sequence", table(n["sequence"]), flag(n["if_not_exists"], "if-not-exists"), *sequence_options(n["options"]))
     if kind == "ALTERSEQSTMT":
         return group("alter-sequence", table(n["sequence"]), flag(n["missing_ok"], "if-exists"), *sequence_options(n["options"]))
+    if kind in ("CREATEPOLICYSTMT", "ALTERPOLICYSTMT"):
+        new = kind == "CREATEPOLICYSTMT"
+        roles = "(to " + " ".join(map(role, n["roles"])) + ")" if n["roles"] and not (new and [r["roletype"] for r in n["roles"]] == ["4"]) else ""
+        return group("create-policy" if new else "alter-policy", word(n["policy_name"]), table(n["table"]), n["cmd_name"] if new else "",
+                     flag("true" if n["permissive"] == "false" else "", "restrictive") if new else "", roles, optional("using", n["qual"]), optional("check", n["with_check"]))
     if kind == "ALTERTABLESTMT":
         return group("alter-" + kind_of(n["objtype"]), table(n["relation"]), flag(n["missing_ok"], "if-exists"), *[action(c) for c in n["cmds"]])
     if kind == "RENAMESTMT":
-        what = {"6": "column-of-" + KIND.get(n["relationType"], "?"), "41": "constraint"}.get(n["renameType"]) or kind_of(n["renameType"])
+        what = {"6": "column-of-" + KIND.get(n["relationType"], "?"), "41": "constraint", "28": "policy"}.get(n["renameType"]) or kind_of(n["renameType"])
         if what == "schema":
             return group("rename-schema", word(n["subname"]), ":to " + word(n["newname"]))
         return group("rename-" + what, subject(n), flag(n["missing_ok"], "if-exists"),

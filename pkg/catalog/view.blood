@@ -1,0 +1,143 @@
+/// A view's query, and what it knew of the tables that it reads.
+///
+/// The query stays as it was written, so it says what things were called then. That's why each table's names are kept
+/// with it: whatever is renamed later, and whatever columns are added, the query goes on meaning the same.
+namespace catalog
+
+pub struct ViewBody {
+    pub query: types.Written
+    /// For each table that it names, in the order they're written. Views of the system have none: they name system tables
+    /// only, which never change.
+    pub uses: Vec<Use> = []
+    /// Whether rows can be changed through it, and which columns.
+    pub through: expr.Through = expr.Through { obstacle: .Some(.Sources), columns: [] }
+    /// The number of the rule that Postgres has for it in `pg_rewrite`.
+    pub rule: u32 = 0
+    /// The primary keys, by constraint, that it needs because it groups by them.
+    pub keys: Vec<u32> = []
+    /// The types of users that the columns it reads are of: its words may be labels of an enum.
+    pub kinds: Vec<u32> = []
+}
+
+/// A table as a view's query knew it.
+pub struct Use {
+    pub table: u32
+    pub schema: str
+    pub name: str
+    /// By place, and empty for one that had been dropped.
+    pub columns: Vec<str>
+    /// The places of those that the query reads.
+    pub read: Vec<u32>
+}
+
+fn ViewBody.weight(x: ViewBody) -> u64 {
+    let sum = whole_weight(x.query) + std.mem.size_of<ViewBody>() + 8 * x.through.columns.len()
+    for u in x.uses {
+        sum += std.mem.size_of<Use>() + u.schema.len() + u.name.len() + 4 * u.read.len()
+        for c in u.columns { sum += std.mem.size_of<str>() + c.len() }
+    }
+    sum
+}
+
+/// What the query's names mean, whoever reads the view.
+fn ViewBody.env_in(x: ViewBody, ast: sql.Ast, env: types.Env) -> types.Env fails { expr.Error } {
+    let .Ok(zone) = try types.Zone.parse(x.query.zone) else { fail damaged("time zone ${x.query.zone} can't be read") }
+    let own = types.Env { now: x.query.now, zone, order: x.query.order, as_of: x.query.as_of, sequences: [], types: [], ..env.clone() }
+    expr.names_known(x.query, ast, own)?
+}
+
+/// The table under the names that the view knows.
+pub fn Use.names(u: Use, move t: expr.Table) -> expr.Table {
+    let columns = std.mem.take(mut t.columns)
+    for i in 0..columns.len() { columns[i].name = if i < u.columns.len() && !columns[i].name.is_empty() { u.columns[i].clone() } else { "" } }
+    expr.Table { schema: u.schema.clone(), name: u.name.clone(), columns, ..t }
+}
+
+// ---- rows ----
+
+fn Table.view_rows(t: Table) -> Vec<Put> {
+    let out: Vec<Put> = []
+    let .Some(boxed) = t.query else { return out }
+    let x = boxed.view()
+    let values: Vec<types.Value> = []
+    push_written(mut values, .Some(x.query.clone()))
+    values.push(names_text(.Some(x.query.clone())))
+    values.push(.Int2(if x.through.obstacle is .Some(why) { obstacle_number(why) } else { 0 }))
+    values.push(number(x.rule))
+    values.push(text(places_text(x.keys)))
+    values.push(text(places_text(x.kinds)))
+    values.push(text(places_text(x.through.columns.map { c => if c is .Some(at) { at + 1 } else { 0 } })))
+    out.push(Put { key: view_key(t.id), part: .View, values, is_new: true })
+    for i in 0..x.uses.len() {
+        let u = x.uses[i]
+        out.push(Put { key: use_key(t.id, i), part: .Use, values: [number(u.table), text(u.schema), text(u.name), .Bytea(packed(u.columns)), text(places_text(u.read))], is_new: true })
+    }
+    out.append_move(x.need_rows(t.id))
+    out
+}
+
+/// That what it reads mustn't go without it. The system's own tables never do, and `type_need_rows` tells of types.
+priv fn ViewBody.need_rows(x: ViewBody, view: u32) -> Vec<Put> {
+    let columns = std.BTreeSet.new<(u32, u32)>()
+    for u in x.uses {
+        if u.table < types.FIRST_OWN { continue }
+        let _ = columns.insert((u.table, 0))
+        for place in u.read { let _ = columns.insert((u.table, place + 1)) }
+    }
+    for q in x.query.sequences { if q >= types.FIRST_OWN { let _ = columns.insert((q, 0)) } }
+    for rule in x.keys { let _ = columns.insert((rule, 0)) }
+    let out: Vec<Put> = []
+    for (object, column) in columns.to_vec_cloned() { out.push(need_row(object, view, column, .View)) }
+    out
+}
+
+priv const MOST_NUMBERS: u64 = 1 << 32
+
+priv fn packed(names: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in names {
+        out.push_u16_be(n.len().to_u16())
+        out.push_str(n)
+    }
+    out.into_vec()
+}
+
+priv fn unpacked(b: [u8]) -> Vec<str> fails { expr.Error } {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < b.len {
+        if b.len - at < 2 { fail damaged("a view with half a name") }
+        let len = std.bytes.load_u16_be(b, at).to_u64()
+        at += 2
+        if b.len - at < len || !std.bytes.is_valid_utf8(b[at..at + len]) { fail damaged("a view with half a name") }
+        out.push(std.text.from_utf8_lossy(b[at..at + len]))
+        at += len
+    }
+    out
+}
+
+priv const OBSTACLES: [expr.Obstacle; 11] = [.Distinct, .Grouped, .Having, .Combined, .With, .Limited, .Totals, .Windows, .Spreads, .Sources, .Columns]
+
+priv fn obstacle_number(o: expr.Obstacle) -> i16 {
+    match o { .Distinct => 1, .Grouped => 2, .Having => 3, .Combined => 4, .With => 5, .Limited => 6, .Totals => 7, .Windows => 8, .Spreads => 9, .Sources => 10, .Columns => 11 }
+}
+
+priv fn obstacle_in(number: i64) -> Option<expr.Obstacle> fails { expr.Error } {
+    if number == 0 { return .None }
+    if number < 0 || number.to_u64() > OBSTACLES.len { fail damaged("a view that can't be changed for an unknown reason") }
+    .Some(OBSTACLES[number.to_u64() - 1])
+}
+
+fn body_from(x: Item) -> ViewBody fails { expr.Error } {
+    let columns: Vec<Option<u32>> = []
+    for c in places_in(x.text(10), row.MAX_COLUMNS + 1)? { columns.push(if c == 0 { .None } else { .Some(c - 1) }) }
+    let through = expr.Through { obstacle: obstacle_in(x.small(6))?, columns }
+    ViewBody { query: x.written(0, 5) ?? fail damaged("a view without a query"), through, rule: x.number(7)?, keys: places_in(x.text(8), MOST_NUMBERS)?, kinds: places_in(x.text(9), MOST_NUMBERS)? }
+}
+
+fn use_from(x: Item) -> Use fails { expr.Error } {
+    let .Bytea(names) = x.values[3] else { fail damaged("a view without the names of its columns") }
+    let columns = unpacked(names)?
+    let read = places_in(x.text(4), columns.len())?
+    Use { table: x.number(0)?, schema: x.text(1), name: x.text(2), columns, read }
+}

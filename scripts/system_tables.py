@@ -50,22 +50,23 @@ def main():
     with psycopg.connect("host=127.0.0.1 user=postgres dbname=postgres") as conn:
         ask = lambda sql: conn.execute(sql).fetchall()
         out = [NOTICE + "namespace catalog", "",
-               "/// A table of `pg_catalog`: its columns as `name type`, with `!` behind those that are never null, and its rows, one a",
+               "/// A table of `pg_catalog`: its columns as `name type`, with `!` behind those that are never null and `~` behind",
+               "/// those that sort by language, and its rows, one a",
                "/// line, with `|` between values and `~` for null. A view shows something of the session that reads it.",
                "priv struct StockTable { name: str, id: u32, columns: str, rows: str, is_view: bool }", ""]
         tables = []
         for name in sorted(OWN + VIEWS + list(FIXED)):
             [(oid,)] = ask(f"select '{name}'::regclass::oid::int4")
-            columns = ask(f"""select attname::text, typname::text, attnotnull from pg_attribute join pg_type t on t.oid = atttypid
+            columns = ask(f"""select attname::text, typname::text, attnotnull, attcollation = 100 from pg_attribute join pg_type t on t.oid = atttypid
                 where attrelid = {oid} and attnum > 0 order by attnum""")
             shown = []
-            for column, of, not_null in columns:
+            for column, of, not_null, by_language in columns:
                 of = STAND_INS.get(of, of)
                 assert of in TYPES, (name, column, of)
-                shown.append(f"{column} {of}{'!' if not_null else ''}")
+                shown.append(f"{column} {of}{'!' if not_null else '~' if by_language else ''}")
             rows = []
             if name in FIXED:
-                values = ", ".join('null::text' if of == "_aclitem" else f'"{column}"::text' for column, of, _ in columns)
+                values = ", ".join('null::text' if of == "_aclitem" else f'"{column}"::text' for column, of, _, _ in columns)
                 for row in ask(f"select {values} from {name} where {FIXED[name]} order by oid"):
                     assert not any(v is not None and (set("|\n") & set(v) or v == "~") for v in row), row
                     rows.append("|".join("~" if v is None else v for v in row))

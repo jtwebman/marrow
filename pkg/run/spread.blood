@@ -97,6 +97,7 @@ fn compile_spread(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fail
     let is_sorted = c.shared > 0 || c.sort.view_of().any({ k => t.gives_rows(k.value) })
     let under = c.clone()
     under.sets = []
+    under.bars = []
     under.limit = .None
     under.offset = .None
     under.targets = expr.Targets.new()
@@ -109,7 +110,7 @@ fn compile_spread(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fail
         under.sort = []
         under.shared = 0
         for k in c.sort { q.sort.push(SortKey { by: if k.at is .Some(at) { .Output { at } } else { .Value { program: t.compile(k.value, .Value)? } }, order: k.order, text: t.text_order(k.value)? }) }
-        for k in q.sort { if k.by is .Value { program } { add_leaves(program, mut inputs) } }
+        for k in q.sort { if k.by is .Value { program } { add_leaves(program, expr.ROWS_TABLE, mut inputs) } }
         q.shared = c.shared
     } else {
         // An output that it sorts by is worked out there, and just once.
@@ -122,10 +123,10 @@ fn compile_spread(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fail
     }
     for i in 0..c.targets.values.len() {
         let p = if is_key[i] { expr.Program.null() } else { t.compile(c.targets.values[i], .Value)? }
-        add_leaves(p, mut inputs)
+        add_leaves(p, expr.ROWS_TABLE, mut inputs)
         q.values.push(p)
     }
-    for l in layers { for x in l.all { for p in x.args { add_leaves(p, mut inputs) } } }
+    for l in layers { for x in l.all { for p in x.args { add_leaves(p, expr.ROWS_TABLE, mut inputs) } } }
     for x in inputs { if t.bind_input(x) is .Some(b) { under.targets.add("", b) } }
     for i in 0..is_key.len() {
         if !is_key[i] { continue }
@@ -157,16 +158,16 @@ fn compile_spread(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fail
     q
 }
 
-/// Adds what a program reads of a row, but for what functions give.
-priv fn add_leaves(p: expr.Program, mut to: Vec<expr.Input>) {
-    for x in p.inputs() {
-        let is_leaf = match x {
-            .Column(place) => place.table != expr.ROWS_TABLE
-            .Aggregate(_) | .Grouped(_) => true
-            _ => false
-        }
-        if is_leaf && !to.contains(x) { to.push(x) }
+/// Adds what a program reads of a row, but for the columns of `other`, which functions give.
+fn add_leaves(p: expr.Program, other: u32, mut to: Vec<expr.Input>) { for x in p.inputs() { add_leaf(x, other, mut to) } }
+
+fn add_leaf(x: expr.Input, other: u32, mut to: Vec<expr.Input>) {
+    let is_leaf = match x {
+        .Column(place) => place.table != other
+        .Aggregate(_) | .Grouped(_) => true
+        _ => false
     }
+    if is_leaf && !to.contains(x) { to.push(x) }
 }
 
 priv fn leaf_at(inputs: [expr.Input], x: expr.Input) -> expr.Place {
@@ -188,6 +189,8 @@ struct Spreader {
     batch: Batch
     at: u64
     ended: bool
+    /// The last row of `batch` that was handed on since it was asked for more.
+    told: Option<u64>
     args: Vec<Vec<expr.Machine>>
     given: Vec<Vec<types.Value>>
     /// Empty between two rows of `batch`.
@@ -212,7 +215,7 @@ struct Spreader {
 
 fn Spreader.new(steps: Steps, p: Spread, x: With, share: u64) -> Spreader {
     let bytes = if p.from.is_some() { batch_size(share) } else { 0 }
-    let k = Spreader { input: [], batch: Batch.of(steps.at_once, bytes), at: 0, ended: false, args: [], given: [], all: [], searching: [], sure: [], given_by: 0, checked: .None, any: false, done: 0, whole: [], row: [], purse: Purse.new(share.saturating_sub(bytes)), turns: 0 }
+    let k = Spreader { input: [], batch: Batch.of(steps.at_once, bytes), at: 0, ended: false, told: .None, args: [], given: [], all: [], searching: [], sure: [], given_by: 0, checked: .None, any: false, done: 0, whole: [], row: [], purse: Purse.new(share.saturating_sub(bytes)), turns: 0 }
     if p.from is .Some(from) { k.input.push(Work.new(steps, from, x, share)) }
     for c in p.all {
         let own: Vec<expr.Machine> = []
@@ -237,7 +240,8 @@ priv fn first_at(all: [Vec<types.Value>], row: [types.Value], p: SpreadCall, x: 
 priv fn SpreadCall.is_there(c: SpreadCall) -> bool { c.args[0].parameter().is_some() || c.args[0].only_column().is_some() }
 
 fn Spreader.step(mut k: Spreader, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, steps: Steps, p: Spread, x: With, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
-    while !out.is_full() {
+    k.told = .None
+    while !k.is_full(p, out) {
         k.turns += 1
         if k.turns >= A_LOT || k.purse.is_tired() {
             k.turns = 0
@@ -247,6 +251,7 @@ fn Spreader.step(mut k: Spreader, s: store.Store, mut w: store.Worker, v: Look, 
             if p.from is .Some(from) && k.at == k.batch.rows {
                 if k.ended { return false }
                 if out.rows > 0 { return true }
+                k.told = .None
                 k.batch.clear(s)
                 k.at = 0
                 k.ended = !k.input[0].step(s, mut w, v, mut h, steps, from, x, mut k.batch)?
@@ -272,6 +277,7 @@ fn Spreader.step(mut k: Spreader, s: store.Store, mut w: store.Worker, v: Look, 
 
 /// Works out what the functions are given, in order. If it stops, it goes on from there.
 priv fn Spreader.begin(mut k: Spreader, s: store.Store, p: Spread, x: With) fails { store.Stop, expr.Error } {
+    k.batch.turn_to(k.at)
     let row: [types.Value] = if p.from.is_some() { k.batch.row(k.at) } else { [] }
     for i in 0..p.all.len() {
         if k.given[i].is_empty() && p.all[i].is_there() { k.given[i].push(.Null) }
@@ -343,6 +349,7 @@ priv fn Spreader.turn(mut k: Spreader, s: store.Store, p: Spread, x: With) -> bo
                 k.purse.charge(s, expr.heft_of(k.whole[before..]))?
                 continue
             }
+            k.make_row(before, p.all[i], x)
         } else { for _ in 0..p.all[i].width { k.whole.push(.Null) } }
         k.purse.charge(s, expr.heft_of(k.whole[before..]))?
         k.given_by += 1
@@ -364,18 +371,37 @@ priv fn Spreader.make_sure(mut k: Spreader, s: store.Store, c: SpreadCall, x: Wi
         k.sure[i][n].shed()
     }
     k.checked = .None
+    k.make_row(before, c, x)
     k.given_by += 1
+}
+
+/// Makes one value of what a function with several columns gave, if it stands among the outputs.
+priv fn Spreader.make_row(mut k: Spreader, from: u64, c: SpreadCall, x: With) {
+    let (.Record(shape), true) = (c.of, c.does is .Each { .. } && c.width == 1) else { return }
+    let fields = k.whole[from..].to_vec()
+    k.whole.truncate(from)
+    k.whole.push(types.Value.row(shape, x.env.shapes[shape].types(), move fields))
 }
 
 priv fn Spreader.hand_on(mut k: Spreader, s: store.Store, p: Spread, mut out: Batch) fails { expr.Error } {
     k.done += 1
-    if p.from.is_some() { for i in p.kept { k.purse.push(s, mut k.row, k.batch.row(k.at)[i])? } }
+    if p.from.is_some() {
+        for i in p.kept { k.purse.push_or_repeat(s, mut out, mut k.row, k.batch.row(k.at)[i], k.told is .Some(t) && k.batch.still_has(t, k.at, i.to_u64()))? }
+        k.told = .Some(k.at)
+    }
     for i in p.columns { k.row.push(if i.to_u64() < k.whole.len() { std.mem.replace(mut k.whole[i], .Null) } else { .Int8(k.done) }) }
     k.purse.hand_over(mut out, mut k.row)
     if k.purse.is_loaded() {
         k.whole.clear()
         k.purse.end_row()
     }
+}
+
+priv fn Spreader.is_full(k: Spreader, p: Spread, out: Batch) -> bool {
+    if !out.is_full() { return false }
+    let bytes: u64 = 0
+    if k.told is .Some(t) { for j in 0..p.kept.len() { if k.batch.still_has(t, k.at, p.kept[j].to_u64()) { bytes += out.last_bytes(j) } } }
+    out.is_full_beside(bytes)
 }
 
 fn Spreader.close(mut k: Spreader, s: store.Store) {

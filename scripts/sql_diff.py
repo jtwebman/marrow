@@ -29,14 +29,23 @@ import record_scripts
 import grant_scripts
 import key_scripts
 import lock_scripts
+import merge_scripts
 import moved_scripts
+import policy_scripts
+import rule_scripts
 import prepared_scripts
 import regex_scripts
+import select_scripts
 import sequence_scripts
+import semi_scripts
 import advice_scripts
 import chance_scripts
 import composite_scripts
 import domain_scripts
+import through_scripts
+import view_scripts
+import whole_scripts
+import window_scripts
 import enum_scripts
 import system_scripts
 import types_diff
@@ -616,6 +625,7 @@ KINDS = {
     "aggregates": (aggregate_scripts, 2),
     "subqueries": (sub_scripts, 2),
     "ask": (ask_scripts, 3),
+    "semis": (semi_scripts, 3),
     "with": (with_scripts, 3),
     "rows": (rows_scripts, 3),
     "records": (record_scripts, 2),
@@ -623,7 +633,9 @@ KINDS = {
     "system": (system_scripts, 0),
     "regex": (regex_scripts, 2),
     "conflicts": (conflict_scripts, 3),
+    "selects": (select_scripts, 3),
     "changes": (change_scripts, 3),
+    "merge": (merge_scripts, 3),
     "foreign": (foreign_scripts, 3),
     "alter": (alter_scripts, 3),
     "advice": (advice_scripts, 1),
@@ -633,9 +645,15 @@ KINDS = {
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
     "grants": (grant_scripts, 2),
+    "policies": (policy_scripts, 2),
+    "rules": (rule_scripts, 2),
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
+    "whole": (whole_scripts, 2),
+    "views": (view_scripts, 3),
+    "through": (through_scripts, 3),
+    "windows": (window_scripts, 3),
     "boxes": (box_scripts, 2),
     "keys": (key_scripts, 2),
 }
@@ -695,7 +713,9 @@ def ask(scripts):
 
     def type_name(oid, mod):
         if oid >= 16384:
-            return "own"
+            # We call every row a record. One that isn't committed yet can't be looked up.
+            found = other.execute("select t.typtype, e.typtype from pg_type t left join pg_type e on e.oid = t.typelem where t.oid = %s", (oid,)).fetchone()
+            return {("c", None): "record", ("b", "c"): "record[]"}.get(found, "own")
         if (oid, mod) not in names:
             names[oid, mod] = other.execute("select format_type(%s, %s)", (oid, mod)).fetchone()[0]
         return names[oid, mod]
@@ -802,6 +822,14 @@ def plain(answer):
     return re.sub(r"(?<=\t)-0(?=\t|$)", "0", re.sub(r"(\.\d*?)0+(?=\t|$)", lambda m: m.group(1) if m.group(1) != "." else "", answer))
 
 
+def level_records(answer):
+    """With 1.0 in a record as 1, as `plain` does for numbers of their own. None if it has no records."""
+    head = answer.split("\t|")[0]
+    if not re.search(r":record\b", head):
+        return None
+    return re.sub(r"(?<=[(,])(-?\d+)(\.\d*?)0+(?=[,)])", lambda m: m[1] + (m[2] if m[2] != "." else ""), plain(answer))
+
+
 def length_of(interval):
     """In seconds, with months of 30 days, as intervals are compared. Anything else stays as it is."""
     m = re.fullmatch(r"(?:([-+]?\d+) years? ?)?(?:([-+]?\d+) mons? ?)?(?:([-+]?\d+) days? ?)?(?:([-+]?)(\d+):(\d+):(\d+(?:\.\d+)?))?", interval)
@@ -834,7 +862,7 @@ def without_with(statement):
     if not statement.startswith("with "):
         return statement
     deep, quoted = 0, False
-    for m in re.finditer(r"['()]|\b(?:select|insert|update|delete|values)\b", statement):
+    for m in re.finditer(r"['()]|\b(?:select|insert|update|delete|merge|values)\b", statement):
         if m[0] == "'":
             quoted = not quoted
         elif not quoted and m[0] in "()":
@@ -847,7 +875,7 @@ def without_with(statement):
 def changes_several(statement):
     """Whether it changes rows one by one that come in no particular order, itself or in its WITH."""
     main = without_with(statement)
-    return main.startswith("update") or main.startswith("insert") and " select " in main or statement.startswith("with ") and bool(re.search(r"\bas \((update|insert into \w+ *(\([^()]*\))? *select) ", statement))
+    return main.startswith(("update", "merge")) or main.startswith("insert") and " select " in main or statement.startswith("with ") and bool(re.search(r"\bas \((update|merge|insert into \w+ *(\([^()]*\))? *select) ", statement))
 
 
 def meets_its_own_parts(statement):
@@ -868,7 +896,7 @@ def meets_its_own_parts(statement):
 
 
 def has_parts(statement):
-    return statement.startswith("with ") and bool(re.search(r"\bas \((update|delete from|insert into) ", statement))
+    return statement.startswith("with ") and bool(re.search(r"\bas \((update|delete from|insert into|merge into) ", statement))
 
 
 def alike(statement, a, b):
@@ -886,6 +914,18 @@ def alike(statement, a, b):
     # Of several rows that can't be stored, each may meet another one first.
     x, y = a.split("\t"), b.split("\t")
     return changes_several(statement) and x[0] == y[0] == "err" and x[1:3] == y[1:3]
+
+
+def loses_its_source(a, b):
+    """Whether they have the same rows, but for cells that are null in b."""
+    left = sorted(a.split("\t|\t"))
+    for row in sorted(b.split("\t|\t"), key=lambda x: x.count("\\N")):
+        cells = row.split("\t")
+        fits = [x for x in left if len(x.split("\t")) == len(cells) and all(p == q or q == "\\N" for p, q in zip(x.split("\t"), cells))]
+        if not fits:
+            return False
+        left.remove(row if row in fits else fits[0])
+    return not left
 
 
 def goes_by_order(statement, a, b):
@@ -948,7 +988,7 @@ def several_actions(statement):
 
 def equal_intervals(statement, a, b):
     """Whether they only differ in which of several equal intervals comes first, or before the limit."""
-    if " order by " not in statement or not MONTH.search(a):
+    if not re.search(r"\b(order by|group by|distinct|union|intersect|except)\b", statement) or not MONTH.search(a):
         return False
     rows = [sorted(MONTH.sub("a month", x).split("\t|\t")[1:]) for x in (a, b)]
     return a.startswith("ok") and b.startswith("ok") and rows[0] == rows[1]
@@ -1000,12 +1040,12 @@ def has_waited_with_others(before, script, who):
 
 
 def someone_is_halfway(before, script):
-    """Whether another session's UPDATE or DELETE waits. Which rows it has changed by then goes by the order it met them in."""
-    return any(re.match("update|delete", without_with(x)) or has_parts(x) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
+    """Whether another session's UPDATE, DELETE or MERGE waits. Which rows it has changed by then goes by the order it met them in."""
+    return any(re.match("update|delete|merge", without_with(x)) or has_parts(x) for who, x in who_waits(before, script).items() if who != session(script.split("\n")[-1]))
 
 
 def changes_or_has_parts(statement):
-    return bool(re.match("update|delete", without_with(statement))) or has_parts(statement)
+    return bool(re.match("update|delete|merge", without_with(statement))) or has_parts(statement)
 
 
 def two_were_let_go(before, script):
@@ -1021,7 +1061,7 @@ def two_were_let_go(before, script):
 
 
 def holds_what_it_passed_over(before, script):
-    """Whether another session is in a transaction whose UPDATE or DELETE had waited. Stock then has a lock on the row, even
+    """Whether another session is in a transaction whose UPDATE, DELETE or MERGE had waited. Stock then has a lock on the row, even
     if that no longer fitted."""
     lines, waiting, open_ones, held = script.split("\n"), {}, set(), set()
     for line, said in zip(lines[:-1], before.split("\n")):
@@ -1139,10 +1179,22 @@ def allowed(statement, a, b, before, script):
         return IN_PIECES
     if a.startswith("err\t55006") and b.startswith("ok"):
         return "a table changes under a cursor"
+    if a.startswith("err\t42809") and a.split("\t")[3] == "" and b.split("\t")[:3] == a.split("\t")[:3]:
+        return "a detail that stock doesn't give"
+    if a.startswith("err\t0A000\tcannot alter type of a column used in a policy definition") and a.split("\t")[:3] == b.split("\t")[:3]:
+        return "another of the policies that use the column"
+    if a.startswith("err\t2BP01\trole ") and a.split("\t")[:3] == b.split("\t")[:3] and set(a.split("\t")[3].split("\\n")) == set(b.split("\t")[3].split("\\n")):
+        return "what goes along in another order"
     if a.startswith("err\t55000\tcursor can only scan forward") and b.startswith("ok"):
         return "a cursor that goes back though nobody said that it must"
     if b.startswith("err\t0A000\tnot supported yet"):
         return b.split("\t")[2]
+    if b.startswith("err\t42804\targument of JOIN/ON") and without_with(statement).startswith("merge "):
+        return "stock takes the ON of a MERGE for a boolean, whatever it is"
+    if "\tok\tMERGE " in a and " not matched by source " in script and loses_its_source(a, b):
+        return "RETURNING of a row that has no source any more"
+    if a.startswith("err\t42P01") and b.startswith("err\t42P01") and without_with(statement).startswith("merge "):
+        return "other words for a name that isn't there"
     if statement.startswith("drop ") and what_goes_along(a) == what_goes_along(b):
         return "what goes along in another order"
     if a.startswith("err") and b.startswith("err") and b.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5] and a.rstrip("\t").split("\t")[6:] == b.rstrip("\t").split("\t")[6:]:
@@ -1203,8 +1255,6 @@ def allowed(statement, a, b, before, script):
         return "a deadlock with one of several that share a row is told at once"
     if any(x.startswith("err\t40P01") and re.search(r"\t@\d\terr\t40P01", y) for x, y in ((a, b), (b, a))):
         return "either of those that wait for each other is told"
-    if "nullable side of an outer join" in b and a.startswith("ok") and re.search(r"\bwhere\b.*\bexists \(", statement):
-        return "an outer join that only an EXISTS makes a plain one"
     if "nullable side of an outer join" in a and b.startswith("ok\tSELECT 0"):
         return "a query that can't give rows isn't looked at any further"
     if key_share_met_a_commit(a, b, before, script):
@@ -1217,6 +1267,10 @@ def allowed(statement, a, b, before, script):
     if a.startswith("err") and b.startswith("err") and a.split("\t")[5] == "0" and a.split("\t")[:5] == b.split("\t")[:5]:
         return "a mistake that stock doesn't say the place of"
     if a == "waits" and statement.startswith(("drop", "truncate", "alter")):
+        return "a DROP, TRUNCATE or ALTER doesn't wait for those who only read"
+    # Both waited for someone who changes the table, and stock waits on for someone who read it.
+    let_go = re.fullmatch(re.escape(a) + r"\t(@\d)\tok\t(?:DROP|TRUNCATE|ALTER)[A-Z ]+", b)
+    if let_go and who_waits(before, script).get(let_go[1], "").startswith(("drop", "truncate", "alter")):
         return "a DROP, TRUNCATE or ALTER doesn't wait for those who only read"
     if b.startswith("err\t428C9") and a.startswith("err\t42P01") or b.startswith("err\t42712") and a.startswith("err\t42P09") or b.startswith(("err\t42702", "err\t42703")) and a.startswith("err\t42P19"):
         return "the first of two mistakes"
@@ -1244,6 +1298,12 @@ def allowed(statement, a, b, before, script):
         return "either of two equal texts, one with more spaces"
     if re.match(r"err\t42703\tcolumn \w+\.count does not exist", b) and re.match(r"err\t42803\taggregate functions are not allowed", a):
         return "t.count as another way to write count(t)"
+    if a.startswith("ok") and re.search(r"\b(group by|distinct|union|intersect|except|min|max)\b", statement) and level_records(a) is not None and level_records(a) == level_records(b):
+        return "either of two equal rows"
+    if all(re.match(r"err\t42883\tcould not identify an? \w+ (operator|function) for type ", x) for x in (a, b)) and " for type record\t" in b:
+        return "a table's row type is called record"
+    if re.match(r"err\t42703\tcolumn \w+\.\w+ does not exist\t", a) and re.match(r'err\t42703\tcolumn "\w+" not found in data type ', b):
+        return "a field that a table's row doesn't have, in other words"
     if a.startswith("ok") and b.startswith("ok") and re.search(r"from \(select b, nextval\(.*\) x where b ", statement):
         return "numbers for rows that are left out later"
     if a.startswith("ok") and b.startswith("ok") and re.search(r"from \(select (distinct d|d, .* group by d)\b.*where d::text", statement):
@@ -1306,6 +1366,10 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes, as all rows are read before any is stored"
     if statement.startswith("insert") and "(select " in statement and a.startswith(("waits", "err\t23", "err\t40", "err\t21000\tON CONFLICT")) and b.startswith("err\t21000\tmore than one row returned by a subquery"):
         return "the first of two mistakes, as all rows are read before any is stored"
+    if statement.startswith("update") and "(select " in statement and a.startswith("err\t22") and b.startswith("err\t23"):
+        return "the first of two mistakes, as rows are changed while others are read"
+    if a.startswith("err\t42702") and b.startswith("err\t42703") and x[-1] == y[-1] and "(select " in statement:
+        return "a missing column that stock looks for elsewhere, where there are two"
     if re.match(r"insert .*\bvalues\b.*\),? \(", statement) and x[0] == y[0] == "err" and x[1][:2] == y[1][:2] == "22":
         return "the first of two mistakes in several rows"
     if x[0] == "err" and x[:3] == y[:3] and x[1] in ("42P10", "42803", "42846") and x[-1] != y[-1]:
@@ -1318,7 +1382,7 @@ def allowed(statement, a, b, before, script):
         return "DISTINCT ON the number of an output that's there twice"
     if re.match(r"delete from \S+ (as \S+ |\w+ )?using ", statement) and a.startswith("ok") and b.startswith("ok") and a.count("\t|") == b.count("\t|"):
         return "a deleted row may be joined to any that match"
-    if a.startswith(("err\t42703", "err\t42P01")) and a.split("\t")[:3] == b.split("\t")[:3] and "it cannot be referenced" in a + b:
+    if a.startswith(("err\t42703", "err\t42P01")) and a.split("\t")[:3] == b.split("\t")[:3] and ("cannot be referenced" in a + b or "(select " in statement and "Perhaps you meant" in b):
         return "a hint about a name that can't be used there"
     if a.startswith("err\t42803\tsubquery uses ungrouped column") and b.startswith("err\t42803"):
         return "other words for a column that isn't grouped"
@@ -1344,8 +1408,15 @@ def allowed(statement, a, b, before, script):
         return "a taken key is told at once"
     if (b.startswith("err\t40P01") or a == "waits" and b.startswith(("ok\tUPDATE", "ok\tDELETE")) or a.startswith("ok") and b == "waits" and re.match("update|delete", statement) or re.search(r"\b(skip locked|nowait)\b", statement)) and someone_is_halfway(before, script):
         return "goes by what a waiting statement has changed already"
+    stuck = [z == "waits" or z.startswith("err\t40P01") for z in (a, b)]
+    if stuck[0] != stuck[1] and someone_is_halfway(before, script) and any(z.startswith("merge ") for z in [without_with(statement), *map(without_with, who_waits(before, script).values())]):
+        return "goes by what a waiting statement has changed already"
     if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"} | ({"21000"} if " on conflict" in statement else set()):
         return "the first of several rows that can't be"
+    if "merge into " in statement and "create policy" in script and x[0] == y[0] == "err" and all(z[1] in ("23505", "21000") or z[1] == "42501" and " row violates row-level security policy" in z[2] for z in (x, y)):
+        return "the first of several rows that can't be"
+    if "merge into " in statement and "create policy" in script and "waits" in (a, b) and any(re.match(r"err\t42501\t\w+ row violates row-level security policy", z) for z in (a, b)) and re.search(r"(?m)^(@\d )?begin", script):
+        return "either a row that's waited for or one that can't be is first"
     if " references " in script and a.startswith("err\t23503") and b == "waits" and re.search(r"\n(@\d )?(create|drop) index", script):
         return "the first of two tables it refers to"
     if a == "waits" and b.startswith("ok") and statement.startswith(("insert", "update")) and re.search(r" references \w+ \(b\)", script) and re.search(r"(?m)^@\d update \w+ set a = ", script):
@@ -1397,7 +1468,7 @@ def allowed(statement, a, b, before, script):
     if own[0] == own[1] and (went[0] or went[1]) and (reason := for_those_who_waited(a, b, before, script)):
         return reason
     # Two that waited may have changed the same row by turns, or one copied what the other changed, and only now it shows.
-    changed = r"\t@\d\tok\t(?:UPDATE [1-9].*\t@\d\tok\t(?:UPDATE|INSERT 0)|INSERT 0 [1-9].*\t@\d\tok\tUPDATE) [1-9]"
+    changed = r"\t@\d\tok\t(?:(?:UPDATE|MERGE) [1-9].*\t@\d\tok\t(?:UPDATE|MERGE|INSERT 0)|INSERT 0 [1-9].*\t@\d\tok\t(?:UPDATE|MERGE)) [1-9]"
     if statement.startswith("select") and b.startswith("ok") and re.search(changed, before) and a.count("|") == b.count("|"):
         return "either of two that waited may go first"
     if statement.startswith("select") and a.startswith("ok") and b.startswith("ok") and two_were_let_go(before, script):

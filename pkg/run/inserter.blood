@@ -11,11 +11,15 @@ priv enum Stage {
     Enter { next: u64 }
     Filter
     Generate { next: u64 }
+    /// What the rules about rows say comes first.
+    Guard { next: u64 }
     Check { next: u64 }
     Number
     /// For ON CONFLICT, see `Rival`: looks for a row that's in the way, and deals with it.
     Probe { next: u64 }
     Seize
+    /// The same for DO SELECT.
+    Peek
     Settle
     Retreat
     Row
@@ -25,7 +29,7 @@ priv enum Stage {
     Return { next: u64 }
 }
 
-priv fn Stage.is_making(x: Stage) -> bool { x is .Work | .Default { .. } | .Fill { .. } | .Filter | .Generate { .. } | .Check { .. } }
+priv fn Stage.is_making(x: Stage) -> bool { x is .Work | .Default { .. } | .Fill { .. } | .Filter | .Generate { .. } | .Guard { .. } | .Check { .. } }
 
 /// How many rows to change before others have a turn.
 const A_TURN: u64 = 128
@@ -49,11 +53,16 @@ struct Inserter {
     is_gathered: bool
     defaults: Vec<expr.Machine>
     generated: Vec<expr.Machine>
+    guards: Vec<expr.Machine>
+    /// What a view says of the row, if that mustn't go in.
+    unseen: Option<expr.Error>
     checks: Vec<expr.Machine>
     returning: Vec<expr.Machine>
     filings: Vec<Filing>
     stage: Stage
     values: Vec<types.Value>
+    /// For a MERGE: what RETURNING reads after those.
+    others: Vec<types.Value>
     /// What RETURNING gives of it so far.
     told: Vec<types.Value>
     key: Vec<u8>
@@ -63,7 +72,7 @@ struct Inserter {
 }
 
 fn Inserter.idle() -> Inserter {
-    Inserter { reader: Reader.new(), intake: [], is_hungry: false, filter: expr.Machine.idle(), entrances: [], batch: Batch.new(), next: 0, is_filling: false, more: true, spool: Spool.new(), is_gathered: false, defaults: [], generated: [], checks: [], returning: [], filings: [], stage: .Work, values: [], told: [], key: [], stowed: Stowed.new(), rival: Rival.new(), done: 0 }
+    Inserter { reader: Reader.new(), intake: [], is_hungry: false, filter: expr.Machine.idle(), entrances: [], batch: Batch.new(), next: 0, is_filling: false, more: true, spool: Spool.new(), is_gathered: false, defaults: [], generated: [], guards: [], unseen: .None, checks: [], returning: [], filings: [], stage: .Work, values: [], others: [], told: [], key: [], stowed: Stowed.new(), rival: Rival.new(), done: 0 }
 }
 
 /// `most` is what its source may use for rows.
@@ -74,6 +83,7 @@ fn Inserter.new(i: Insert, x: With, most: u64) -> Inserter {
     r.is_gathered = !i.reads_itself || i.source.sort.len() > 0 || i.source.totals.is_some()
     for (_, p) in i.defaults { r.defaults.push(expr.Machine.new(p, x.params)) }
     for (_, p) in i.target.generated { r.generated.push(expr.Machine.new(p, x.params)) }
+    for g in i.target.guards { r.guards.push(expr.Machine.new(g.program, x.params)) }
     for c in i.target.checks { r.checks.push(expr.Machine.new(c.program, x.params)) }
     r.returning = machines_for(i.returned, x)
     r.filings = filings(i.target)
@@ -127,6 +137,15 @@ priv fn Inserter.refill(mut r: Inserter, s: store.Store, mut w: store.Worker, v:
         p.unpack(s, mut r.batch, r.spool.record())?
     }
     true
+}
+
+/// Tells it the only row to add next, and what RETURNING reads beside it.
+fn Inserter.give(mut r: Inserter, s: store.Store, mut p: Purse, mut row: Vec<types.Value>, mut others: Vec<types.Value>) {
+    r.empty_batch(s)
+    p.hand_over(mut r.batch, mut row)
+    std.mem.swap(mut r.others, mut others)
+    r.is_gathered = true
+    r.more = false
 }
 
 /// Adds rows until there are none left, or `out` is full: then it returns true. If it stops, do it again: it goes on
@@ -210,6 +229,7 @@ priv fn Inserter.end_row(mut r: Inserter, mut p: Purse) {
     r.filter.shed()
     for k in 0..r.defaults.len() { r.defaults[k].shed() }
     for k in 0..r.generated.len() { r.generated[k].shed() }
+    for k in 0..r.guards.len() { r.guards[k].shed() }
     for k in 0..r.checks.len() { r.checks[k].shed() }
     for k in 0..r.returning.len() { r.returning[k].shed() }
     for k in 0..r.filings.len() { r.filings[k].shed() }
@@ -274,6 +294,7 @@ fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t:
     let tree = target.shape.table.tree
     let has_key = target.shape.key.len() > 0
     let kept = sight.kept()
+    if r.stage is .Row && r.unseen is .Some(e) { fail e.clone() }
     while r.stage is .Row {
         let sources: Vec<row.Source> = []
         for v in r.values { sources.push(.Set(v)) }
@@ -323,11 +344,12 @@ fn Inserter.add_row(mut r: Inserter, s: store.Store, mut w: store.Worker, mut t:
 
 /// Adds what RETURNING wants to know of the new row. There's no old one. If it stops, do it again.
 priv fn Inserter.hand_out(mut r: Inserter, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, y: Returned, x: With, mut p: Purse, mut out: Batch) fails { store.Stop, expr.Error } {
+    if !r.others.is_empty() { r.values.append_move(std.mem.take(mut r.others)) }
     let is_told = false
     while !is_told {
         p.reply(s, mut w, v, mut h, y.asks, x)?
         is_told = try { r.tell(s, y, x, mut p)? } catch {
-            store.Stop.Again if p.waits_for.is_some() => false
+            store.Stop.Again if p.waits_for.is_some() && !y.asks.is_empty() => false
             e => fail e
         }
     }
@@ -353,6 +375,7 @@ priv fn Inserter.work_out(mut r: Inserter, s: store.Store, i: Insert, x: With, m
         r.values.clear()
         for _ in 0..t.columns.len() { r.values.push(.Null) }
         for k in 0..i.columns.len() { if i.columns[k] != NOBODYS { r.values[i.columns[k]] = std.mem.replace(mut r.batch.values[r.next * r.batch.width + k], .Null) } }
+        r.unseen = .None
         r.stage = .Default { next: 0 }
     }
     if r.stage is .Default { next } {
@@ -396,6 +419,19 @@ priv fn Inserter.work_out(mut r: Inserter, s: store.Store, i: Insert, x: With, m
             let (column, p) = i.target.generated[k]
             memory.work(s, mut r.generated[k], p, x, r.values, .None)?
             r.values[column] = r.generated[k].value(p)
+        }
+        r.stage = .Guard { next: 0 }
+    }
+    if r.stage is .Guard { next } {
+        for k in next..i.target.guards.len() {
+            r.stage = .Guard { next: k }
+            let g = i.target.guards[k]
+            memory.work(s, mut r.guards[k], g.program, x, r.values, .None)?
+            if r.guards[k].is_true(g.program) { continue }
+            if !(g.about is .Shown) { fail g.refusal(t) }
+            // It only counts if the row goes in.
+            if r.unseen.is_none() { r.unseen = .Some(failing_row(t, g.refusal(t), r.values, x.env)) }
+            if i.conflict.is_none() { break }
         }
         for c in 0..t.columns.len() { if t.columns[c].not_null && r.values[c].is_null() { fail failing_row(t, null_in(t, c.to_u32()), r.values, x.env) } }
         if i.target.bad_check is .Some(e) { fail e.clone() }

@@ -53,13 +53,29 @@ The user wants to hear of each of these when it's made, and can change any of th
   - A kind of statement or function that nobody has thought through is `0A000` for users that aren't superusers. The compiler or `Change.plan` finds the ones that were forgotten.
   - A right that's gone counts at once, also in a transaction that keeps to an old snapshot. Only `USAGE` on a schema goes by the snapshot there, because that's how names are found, and rights on the table itself still count.
   - A query in `WITH` that nobody reads takes its rights too, where Postgres doesn't look. Too strict is safe, and it's a query without use.
+  - Settings kept for a role or the database count for logins to the server, not for the library, `marrow shell` or `marrow dump`. Those open the file as its owner, and a `statement_timeout` or `role` meant for an app shouldn't change what they do.
+  - What's kept is the text as it was given, as in Postgres. It's checked when it's kept and again at each login, so one that a later version of Marrow doesn't take is a warning, not a login that fails.
+  - All that's kept for one role in one database takes at most 64 KB, because every login reads it before its memory is counted.
+- **Rules about rows** (S6-13b, 2026-12-28), with Postgres's `CREATE POLICY`.
+  - They're kept in the row of their table, as their own words, like a `CHECK`. So whatever changes a table changes its rules in the same step, and old snapshots see the old ones.
+  - A rule belongs to its table, whatever joins and queries are around it: it's checked where the rows are read, before every other condition, even one that needs no row. Postgres lets functions that it knows to tell nothing go first. We don't need that list, because an index only compares, and nothing else goes before a rule.
+  - Whoever plans a way to a table's rows asks whether its rules were added, and fails (`XX000`) if not. So a new kind of statement that forgets them is refused and not a hole.
+  - In a transaction that keeps to an old snapshot, a table whose rules changed since gives `40001`. Postgres puts the new rules on the old rows, but the old table may lack what they name, and the old rules would show what somebody may no longer see.
+  - The catalog's format went up with this, or an older Marrow would open the file and show every row.
+  - A plan is kept with what it asked of the session, such as `current_setting('app.tenant')`, and made again when that's another. So the setting is a plain value in the plan and finds an index.
+  - A row that a `MERGE` waited for, and that a rule hides by then, is left alone. Postgres goes on with it as one without a source row, so it can fail with `42501` or be changed, which tells of a row that isn't there for the user.
+  - A `MERGE` or `UPDATE` that names no column of its table goes by the rules for `UPDATE` and `DELETE` alone, as in Postgres: it reads nothing, so what a `SELECT` shows doesn't count.
+  - A query in a rule, a sequence, and `'name'::regclass` are refused in rules for now. The first comes with views, which keep a query's tables by number: by name, somebody could put another table in its place.
+  - `marrow dump` writes the rules with the names of their roles, warns which users must be there first, and has them after the rows. A rule for the database's owner is written as `current_user`.
 - **`VACUUM` does nothing and `VACUUM FULL` is refused.**
 - **One file is one database,** and other names are refused.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.
 - **The library starts no threads.**
 - **`time with time zone` is left out for now.** Postgres's own manual advises against it, and hardly any app uses it. It's `0A000`, and so is `CURRENT_TIME`, which gives one; `LOCALTIME` works.
 - **How much disk is set aside** grows with the database, and belongs to the kind of storage. The user asked for a small start.
-- **0.0.1 goes out without ordinary indexes, the memory limit for computed values, small new databases and regular expressions.** The user asked for a release once the bugs are fixed, and those four would hold it up. They come in 0.0.2.
+- **0.0.1 goes out without ordinary indexes, the memory limit for computed values, small new databases and regular expressions.** The user asked for a release once the bugs are fixed, and those four would hold it up. They come in the next one.
+- **The next release is 0.2.0,** with everything built so far, once all tests pass (the user's call, 2026-12-28). TLS comes after it.
+- **After 0.2.0 we follow Blood's `dev` branch,** not its releases (the user's idea, 2026-12-28): it moves by hundreds of commits a day and its tests nearly always pass. About once a day we take a commit whose tests passed, put our fixes on it and pin exactly that. While Marrow is being released the pin stays.
 - **`WITH RECURSIVE` with `UNION` tells repeated rows apart by 128 bits of a secret hash** instead of the rows themselves, so it needs 16 bytes a row however long the rows are. Among a billion rows, the odds of taking a new row for an old one are less than one in 10^20. It must fit in memory until S6-3f.
 - **New tables for how languages sort need a dump and load,** as a new file format does, until there's a way to rebuild indexes.
 
@@ -88,6 +104,9 @@ The user wants to hear of each of these when it's made, and can change any of th
   - The rows of a JSON document are checked as they're read, so a query that stops early (`LIMIT`) isn't told of a value that breaks a rule further on. Postgres reads all of them first.
   - `ALTER TABLE .. DROP COLUMN` of a `serial` column whose sequence a domain's default uses is refused (`0A000`) until the default is changed. The domain could be in any other table.
 - **`marrow schema` is a function in the database,** `marrow_schema()`, and the command only asks for it. So a file, a server and any driver tell the same, and an AI that's only connected through a driver can ask too.
+- **Views** (S6-9, `docs/views.md`). A view keeps the words it was written with, and beside them the number of every table and type it reads. Postgres keeps only a tree of numbers and prints it back in its own layout, so authors lose their comments and formatting.
+  - An object's name as a constant in a view, such as `'people'::regclass`, is refused until S6-9c. The name would silently mean another object after a rename.
+  - Changing rows through a view is a task of its own (S6-9b) and gets an error until then.
 
 ## Where it runs
 - **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.

@@ -1,0 +1,309 @@
+/// Running a MERGE.
+///
+/// The whole join is done first, under the statement's snapshot, and put in order by the key of the changed table: rows of the
+/// source that nothing matches come last. Each row then does what the first WHEN says that fits it.
+///
+/// If someone else changed the row since, a statement that keeps its snapshot fails. Another waits for them, and looks at the
+/// row as it is now. If it still matches, the WHENs are asked again from the first. If not, or if it's gone, it's as if the
+/// source's row had never had a match, and the other row neither.
+namespace run
+
+@derive(Copy)
+priv enum Combining {
+    Next
+    Read
+    Choose { next: u64 }
+    /// Holds the row, so that nobody else changes it, and then does the WHEN's change, unless the row must be looked at first.
+    Claim { at: u64 }
+    Hold { at: Option<u64> }
+    /// Takes a new snapshot to find out what became of the row.
+    Look
+    Trace
+    /// Asks whether the row as it is now is there for the user, and ON about it.
+    Match
+    Give { at: u64 }
+    Edit { at: u64 }
+    Value { at: u64, next: u64 }
+    Add { at: u64 }
+    /// The WHEN is done, or there was none.
+    Leave
+}
+
+struct Combiner {
+    has_shelves: bool
+    matches: Matches
+    doing: Combining
+    kind: sql.MergeWhen.Kind
+    key: Vec<u8>
+    body: Vec<u8>
+    c: Current
+    /// The row of the source whose match is no more. It's next, once the other row is done with.
+    parted: Option<Vec<types.Value>>
+    /// Shows the row as it is now, if the statement's snapshot doesn't.
+    fresh: Option<store.Snapshot>
+    /// The one before that, while the row is looked for.
+    before: Option<store.Snapshot>
+    trail: store.Trail
+    /// How many rows the transaction held before this one, if it's held, and how it was to be.
+    held: Option<u64>
+    how: store.Strength
+    on: expr.Machine
+    rule: expr.Machine
+    conditions: Vec<expr.Machine>
+    /// Those of each INSERT.
+    values: Vec<Vec<expr.Machine>>
+    row: Vec<types.Value>
+    /// At most one for each change, and none until there's something for it to do.
+    editors: Vec<Vec<Editor>>
+    inserters: Vec<Vec<Inserter>>
+    done: u64
+}
+
+fn Combiner.new(c: Combine, x: With, mut memory: Purse) -> Combiner {
+    let g = Combiner {
+        has_shelves: false, matches: Matches.new(c.joined, x, mut memory), doing: .Next, kind: .Matched, key: [], body: [], c: Current.new(), parted: .None, fresh: .None, before: .None, trail: store.Trail.new([]), held: .None, how: .NoKeyUpdate
+        on: expr.Machine.new(c.on, x.params), rule: if c.rule is .Some(q) { expr.Machine.new(q, x.params) } else { expr.Machine.idle() }, conditions: [], values: [], row: [], editors: [], inserters: [], done: 0
+    }
+    for w in c.whens { g.conditions.push(if w.condition is .Some(q) { expr.Machine.new(q, x.params) } else { expr.Machine.idle() }) }
+    for _ in c.edits { g.editors.push([]) }
+    for a in c.adds {
+        let all: Vec<expr.Machine> = []
+        for q in a.values { all.push(expr.Machine.new(q, x.params)) }
+        g.values.push(move all)
+        g.inserters.push([])
+    }
+    g
+}
+
+fn Combiner.close(mut g: Combiner, s: store.Store, mut p: Purse) {
+    g.matches.close(s, mut p)
+    g.let_go(s)
+    for i in 0..g.editors.len() { for k in 0..g.editors[i].len() { g.editors[i][k].close(s, mut p) } }
+    for i in 0..g.inserters.len() { for k in 0..g.inserters[i].len() { g.inserters[i][k].close(s, mut p) } }
+}
+
+priv fn Combiner.let_go(mut g: Combiner, s: store.Store) {
+    if std.mem.take(mut g.fresh) is .Some(at) { s.let_go(at) }
+    if std.mem.take(mut g.before) is .Some(at) { s.let_go(at) }
+}
+
+/// Changes rows until there are none left, or `out` is full: then it returns true. If it stops, do it again: it goes on
+/// from there.
+fn Combiner.step(mut g: Combiner, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, plans: [Shelved], mut h: Shelves, c: Combine, x: With, numbers: RowNumbers, mut b: Bonds, mut memory: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    if !g.has_shelves {
+        for (number, given) in c.own { h.start(s, Look { at: sight.view(t), plans }, number, given.with(x))? }
+        g.has_shelves = true
+    }
+    loop {
+        memory.reply(s, mut w, Look { at: sight.view(t), plans }, mut h, c.asks, x)?
+        let more: Option<bool> = try { .Some(g.go_on(s, mut w, mut t, sight, plans, mut h, c, x, numbers, mut b, mut memory, mut out)?) } catch {
+            store.Stop.Again if memory.waits_for.is_some() => .None
+            e => fail e
+        }
+        if more is .Some(y) { return y }
+    }
+}
+
+priv fn Combiner.go_on(mut g: Combiner, s: store.Store, mut w: store.Worker, mut t: store.Txn, sight: Sight, plans: [Shelved], mut h: Shelves, c: Combine, x: With, numbers: RowNumbers, mut b: Bonds, mut memory: Purse, mut out: Batch) -> bool fails { store.Stop, expr.Error } {
+    let shape = c.target.shape
+    let tree = shape.table.tree
+    let turns: u64 = 0
+    loop {
+        let v = store.View { at: g.fresh ?? sight.at, ..sight.view(t) }
+        match g.doing {
+            .Next => {
+                if out.is_full() { return true }
+                if turns == A_TURN || memory.is_tired() { fail .Again }
+                turns += 1
+                g.end_row(mut memory)
+                if !g.matches.advance(s, mut w, Look { at: sight.view(t), plans }, mut h, c.joined, x, mut memory)? { return false }
+                g.turn(c)
+            }
+            .Read => {
+                if !s.read(mut w, v, tree, g.key, mut g.body)? { fail damaged(shape.table) }
+                g.c.turn_to(shape, g.key, shape.key.len() > 0)?
+                g.doing = .Choose { next: 0 }
+            }
+            .Choose { next } => {
+                let at = g.choose(s, v, next, c, x, mut memory)?
+                g.doing = .Leave
+                if at is .Some(i) {
+                    match c.whens[i].does {
+                        .Nothing => ()
+                        .Edit { at: k } => g.doing = .Claim { at: k }
+                        .Add { at: k } => {
+                            g.row.clear()
+                            g.doing = .Value { at: k, next: 0 }
+                        }
+                    }
+                }
+            }
+            .Claim { at } => {
+                if sight.is_spent(s.last_change(mut w, tree, g.key)?, t) {
+                    let .Ok(change) = try row.change_of(g.body) else { fail damaged(shape.table) }
+                    // It's this row that was changed, if nobody else can have done that since we saw it. Otherwise that row may
+                    // have gone and made room for another one.
+                    if sight.is_kept || g.fresh.is_some() || change is .Some(last) && last.txn == t.id { fail merged_twice() }
+                    g.doing = .Look
+                    continue
+                }
+                g.how = c.edits[at].strength()
+                g.doing = .Hold { at: .Some(at) }
+            }
+            .Hold { at } => {
+                let held = t.count_held()
+                match hold_row(s, mut w, mut t, tree, g.key, g.how, sight.judge(v.at))? {
+                    .Ok(.Done) => {
+                        if g.held.is_none() { g.held = .Some(held) }
+                        g.doing = if at is .Some(k) { .Give { at: k } } else { .Match }
+                    }
+                    .Ok(.Changed) => g.doing = .Look
+                    .Ok(_) => fail damaged(shape.table)
+                    .Err(stop) => {
+                        if stop is .Wait { .. } { g.doing = .Look }
+                        fail stop
+                    }
+                }
+            }
+            .Look => {
+                g.before = std.mem.take(mut g.fresh)
+                g.fresh = .Some(s.snapshot(sight.until))
+                g.trail = store.Trail.new(g.key)
+                g.doing = .Trace
+            }
+            .Trace => {
+                let is_there = s.trace(mut w, g.before ?? sight.at, v.at, tree, mut g.trail)?
+                if sight.is_kept { fail lost_to(if is_there { "update" } else { "delete" }) }
+                if !is_there {
+                    g.lose_target()
+                    continue
+                }
+                if sight.is_spent(s.last_change(mut w, tree, g.trail.key)?, t) { fail merged_twice() }
+                if std.mem.take(mut g.before) is .Some(at) { s.let_go(at) }
+                g.key = g.trail.key.clone()
+                std.mem.swap(mut g.body, mut g.trail.row)
+                g.c.turn_to(shape, g.key, shape.key.len() > 0)?
+                // Someone may have it again. Whether it's still a match is only sure once they're done.
+                g.doing = if g.trail.is_held() { .Hold { at: .None } } else { .Match }
+            }
+            .Match => {
+                if c.rule is .Some(q) {
+                    g.c.work_out(s, v, shape, g.body, q, mut g.rule, x, mut memory)?
+                    if !g.rule.is_true(q) {
+                        g.lose_target()
+                        continue
+                    }
+                }
+                if g.kind is .Matched {
+                    g.c.work_out(s, v, shape, g.body, c.on, mut g.on, x, mut memory)?
+                    if !g.on.is_true(c.on) { g.part() }
+                }
+                g.doing = .Choose { next: 0 }
+            }
+            .Give { at } => {
+                if out.is_full() { return true }
+                g.c.others[0] = .Text(if c.edits[at].deletes { "DELETE" } else { "UPDATE" })
+                if g.editors[at].is_empty() { g.editors[at].push(Editor.new(c.edits[at], x, mut memory)) }
+                g.editors[at][0].give(shape, g.key, std.mem.take(mut g.body), std.mem.take(mut g.fresh), mut g.c.others)?
+                g.doing = .Edit { at }
+            }
+            .Edit { at } => {
+                let _ = g.editors[at][0].step(s, mut w, mut t, sight, plans, mut h, c.edits[at], x, mut b, mut memory, mut out)?
+                let changed = std.mem.take(mut g.editors[at][0].done)
+                // Its own change keeps others from the row now.
+                if changed > 0 && g.held is .Some(held) { s.let_go_rows(mut t, held) }
+                g.done += changed
+                std.mem.swap(mut g.c.others, mut g.editors[at][0].c.others)
+                g.editors[at][0].shed()
+                g.doing = .Leave
+            }
+            .Value { at, next } => {
+                for i in next..c.adds[at].values.len() {
+                    g.doing = .Value { at, next: i }
+                    let q = c.adds[at].values[i]
+                    memory.work(s, mut g.values[at][i], q, x, g.c.others, .None)?
+                    g.row.push(g.values[at][i].value(q))
+                }
+                g.doing = .Value { at, next: c.adds[at].values.len() }
+                if out.is_full() { return true }
+                g.c.others[0] = .Text("INSERT")
+                if g.inserters[at].is_empty() { g.inserters[at].push(Inserter.new(c.adds[at].insert, x, memory.most)) }
+                // It's the last to need them.
+                if c.outputs.is_none() { g.c.others.clear() }
+                g.inserters[at][0].give(s, mut memory, mut g.row, mut g.c.others)
+                g.doing = .Add { at }
+            }
+            .Add { at } => {
+                let has_room = !g.inserters[at][0].step(s, mut w, mut t, sight, plans, mut h, c.adds[at].insert, x, numbers, mut b, mut memory, mut out)?
+                g.done += std.mem.take(mut g.inserters[at][0].done)
+                if !has_room { return true }
+                g.doing = .Leave
+            }
+            .Leave => {
+                g.let_go(s)
+                // As in Postgres, a row stays held if it was waited for and then not changed.
+                g.held = .None
+                g.doing = .Next
+                if std.mem.take(mut g.parted) is .Some(others) {
+                    g.c.others = others
+                    g.kind = .ByTarget
+                    g.doing = .Choose { next: 0 }
+                }
+            }
+        }
+    }
+}
+
+/// Turns to the row that the join has next, unless there's no WHEN for its kind.
+priv fn Combiner.turn(mut g: Combiner, c: Combine) {
+    g.matches.has_next = false
+    let key = g.matches.sorter.key()
+    let has_target = key[0] == 0
+    g.key = key[1..].to_vec()
+    g.c.others.clear()
+    g.c.others.push(.Null)
+    g.c.others.append_move(std.mem.take(mut g.matches.row))
+    let has_source = false
+    for i in 1..=c.marks { has_source = has_source || !g.c.others[i].is_null() }
+    g.kind = if !has_target { .ByTarget } else if has_source { .Matched } else { .BySource }
+    if c.has(g.kind) { g.doing = if has_target { .Read } else { .Choose { next: 0 } } }
+}
+
+/// The row of the table is gone, or not there for the user any more. The source's row is still there, if it had one.
+priv fn Combiner.lose_target(mut g: Combiner) {
+    let is_alone = g.kind is .Matched
+    if is_alone { g.kind = .ByTarget }
+    g.doing = if is_alone { .Choose { next: 0 } } else { .Leave }
+}
+
+/// The row that it matched isn't like that any more, so there are two now without a match.
+priv fn Combiner.part(mut g: Combiner) {
+    let nothing: Vec<types.Value> = Vec.filled(g.c.others.len(), .Null)
+    g.parted = .Some(std.mem.replace(mut g.c.others, move nothing))
+    g.kind = .BySource
+}
+
+/// The first WHEN from `next` on that fits the row.
+priv fn Combiner.choose(mut g: Combiner, s: store.Store, v: store.View, next: u64, c: Combine, x: With, mut memory: Purse) -> Option<u64> fails { store.Stop, expr.Error } {
+    for i in next..c.whens.len() {
+        if c.whens[i].kind != g.kind { continue }
+        let .Some(q) = c.whens[i].condition else { return .Some(i) }
+        g.doing = .Choose { next: i }
+        if g.kind is .ByTarget { memory.work(s, mut g.conditions[i], q, x, g.c.others, .None)? } else { g.c.work_out(s, v, c.target.shape, g.body, q, mut g.conditions[i], x, mut memory)? }
+        if g.conditions[i].is_true(q) { return .Some(i) }
+    }
+    .None
+}
+
+/// Drops the big values of the last row.
+priv fn Combiner.end_row(mut g: Combiner, mut memory: Purse) {
+    if !memory.is_loaded() { return }
+    g.c.let_go()
+    g.c.others.clear()
+    g.row.clear()
+    g.on.shed()
+    g.rule.shed()
+    for i in 0..g.conditions.len() { g.conditions[i].shed() }
+    for k in 0..g.values.len() { for i in 0..g.values[k].len() { g.values[k][i].shed() } }
+    memory.end_row()
+}

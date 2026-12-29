@@ -1,0 +1,243 @@
+/// Changing rows through a view: the statement speaks of the view's columns, and the table below it changes.
+///
+/// While names are checked, all is about the view. Then each column that's read becomes what the views make of the table's
+/// row, and each that's set becomes the table's own. What's left is a change of the table that sees only the views' rows.
+namespace run
+
+/// What a statement changes.
+struct Aim {
+    shape: Shape
+    rows: catalog.Rows
+    /// The view that it names, if it isn't the table.
+    view: Option<Box<SeenAs>> = .None
+}
+
+struct SeenAs {
+    /// The view, whose columns know if only the database fills those of the table.
+    table: catalog.Table
+    /// As the binder knows it, and the place of its query.
+    named: expr.Table
+    query: u32 = 0
+    /// Each view on the way to the table, that one first.
+    levels: Vec<Level>
+    /// The places of those among the statement's sources, and at last the table's, if nothing else reads them.
+    alone: Vec<u64>
+}
+
+struct Level { view: catalog.Table, columns: Vec<Option<u32>>, check: sql.ViewCheck }
+
+/// What's wrong with a change, and what the statement would do.
+@derive(Copy)
+enum Act { Insert, Update, Delete, Merge }
+
+fn Act.with_view(d: Act) -> str {
+    match d { .Insert => "insert into view", .Update => "update view", .Delete => "delete from view", .Merge => "merge into view" }
+}
+
+fn Act.with_column(d: Act) -> str { match d { .Insert => "insert into", .Merge => "merge into", _ => "update" } }
+
+fn Aim.of(t: catalog.Table, rows: catalog.Rows) -> Aim fails { expr.Error } { Aim { shape: Shape.new(t)?, rows: rows.clone() } }
+
+/// What the statement names.
+fn Aim.table(g: Aim) -> view catalog.Table from { g } { if g.view is .Some(x) { x.view().table } else { g.shape.table } }
+
+fn Aim.named(g: Aim) -> expr.Table { if g.view is .Some(x) { x.view().named.clone() } else { g.shape.table.named(.None) } }
+
+/// Finds what a statement changes. `at` is where it names that, and `rows` those of `t` that are there for the user.
+fn aim_of(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, at: sql.Id<sql.From>, t: catalog.Table, rows: catalog.Rows, sources: catalog.Sources, mut set: Setting) -> Aim fails { expr.Error } {
+    if t.query.is_none() { return Aim.of(t, rows)? }
+    let chain = sources.below(at)
+    let levels: Vec<Level> = []
+    for i in chain {
+        let y = sources.all[i]
+        let below = match y.table { .Ok(x) => x, .Err(e) => fail e.clone() }
+        let .Some(boxed) = below.query else {
+            let g = Aim.of(below, y.rows)?
+            let shown = levels[0].view.clone()
+            for k in 0..shown.columns.len() {
+                let .Some(c) = place_below(levels, k.to_u32()) else { continue }
+                shown.columns[k].identity = below.columns[c].identity
+                shown.columns[k].generated = below.columns[c].generated.clone()
+            }
+            set.spend(shown.weight())
+            g.view = .Some(Box.new(SeenAs { named: shown.named(.None), table: shown, levels, alone: sources.only_for(chain) }))
+            return g
+        }
+        let through = boxed.view().through
+        if through.obstacle is .Some(why) {
+            for d in doings(ast, stmt) {
+                if why is .Columns && d is .Delete { continue }
+                fail expr.Error { detail: why.text(), ..refused("55000", "cannot ${d.with_view()} \"${below.name}\"") }
+            }
+        }
+        set.spend(below.weight())
+        levels.push(Level { view: below.clone(), columns: through.columns.clone(), check: below.view_check() })
+    }
+    fail refused("XX000", "the table below the view \"${t.name}\" is missing")
+}
+
+/// All that a statement may do to its table.
+priv fn doings(ast: sql.Ast, stmt: sql.Id<sql.Stmt>) -> Vec<Act> {
+    match ast.stmt(stmt) {
+        .Insert { .. } => [.Insert]
+        .Update(_) => [.Update]
+        .Delete(_) => [.Delete]
+        .Merge { merge } => {
+            let out: Vec<Act> = []
+            let m = ast.merge(merge)
+            for i in 0..m.whens.len { match ast.merge_when(ast.item(m.whens, i)).action { .Nothing => (), .Delete => out.push(.Delete), .Update { .. } => out.push(.Update), .Insert { .. } => out.push(.Insert) } }
+            out
+        }
+        _ => []
+    }
+}
+
+/// The table's column that a view's column is, through all levels.
+priv fn place_below(levels: [Level], column: u32) -> Option<u32> {
+    let now = column
+    for l in levels { now = l.columns[now] ?? return .None }
+    .Some(now)
+}
+
+/// The same, or an error that names the view where it's something else.
+priv fn SeenAs.place(x: SeenAs, column: u32, doing: Act) -> u32 fails { expr.Error } {
+    let now = column
+    for l in x.levels { now = l.place(now, doing)? }
+    now
+}
+
+priv fn Level.place(l: Level, column: u32, doing: Act) -> u32 fails { expr.Error } {
+    l.columns[column] ?? fail expr.Error {
+        detail: "View columns that are not columns of their base relation are not updatable."
+        ..refused("0A000", "cannot ${doing.with_column()} column \"${l.view.columns[column].name}\" of view \"${l.view.name}\"")
+    }
+}
+
+/// The column of the table that one of the view is, if it is one.
+fn Aim.place(g: Aim, column: u32) -> Option<u32> { if g.view is .Some(x) { place_below(x.view().levels, column) } else { .Some(column) } }
+
+/// Whether it's only to change its rows that the statement has this place among its sources.
+fn Aim.is_alone(g: Aim, source: u64) -> bool { g.view is .Some(x) && x.view().alone.contains(source) }
+
+/// Has the binder read the view's query. Call it at the level of the statement that changes it.
+fn Aim.know(mut g: Aim, mut b: expr.Binder, at: sql.Id<sql.From>) fails { expr.Error } {
+    let .Some(boxed) = std.mem.take(mut g.view) else { return }
+    let own = move boxed
+    let x = own.take()
+    let (named, query) = b.target_view(at)?
+    g.view = .Some(Box.new(SeenAs { named, query, ..x }))
+}
+
+/// Makes the tables of a statement's tree that are the view's rows the table's own, once its names are checked. `may_miss`
+/// says of each whether it can be without a row.
+fn Aim.open(g: Aim, mut t: expr.Tree, tables: [(u32, bool)]) -> Option<expr.Lens> fails { expr.Error } {
+    let .Some(x) = g.view else { return .None }
+    let lens = t.lens(x.view().query)?
+    for (table, may_miss) in tables { t.see_through(table, lens, may_miss)? }
+    .Some(lens)
+}
+
+/// The tables that RETURNING adds after `base`: the row, the old one and the new one.
+fn returned_rows(base: u64, is_there: bool) -> Vec<(u32, bool)> {
+    let first = base.to_u32()
+    if is_there { [(first, false), (first + 1, true), (first + 2, true)] } else { [] }
+}
+
+/// What a view says of a row that a statement leaves behind: those with a CHECK OPTION, and those below one that has it for
+/// all. The lowest comes first.
+fn Aim.checks(g: Aim, lens: Option<expr.Lens>, mut set: Setting) -> Vec<RowRule> fails { expr.Error } {
+    let .Some(x) = g.view else { return [] }
+    let .Some(l) = lens else { return [] }
+    let out: Vec<RowRule> = []
+    let is_for_all = false
+    let levels: [Level] = x.view().levels
+    for i in 0..levels.len {
+        let is_checked = is_for_all || !(levels[i].check is .None)
+        is_for_all = is_for_all || levels[i].check is .Cascaded
+        if !is_checked { continue }
+        if l.conditions[i] is .Some(r) { out.push(seen_rule(r.tree.clone(), r.x, levels[i].view.name, .Shown, mut set)?) }
+    }
+    out.reverse()
+    out
+}
+
+/// What must hold for the row that's in the way of an INSERT: that the view shows it.
+fn Aim.sight(g: Aim, lens: Option<expr.Lens>, mut set: Setting) -> Vec<RowRule> fails { expr.Error } {
+    let .Some(x) = g.view else { return [] }
+    let .Some(l) = lens else { return [] }
+    let .Some((tree, c)) = l.condition()? else { return [] }
+    [seen_rule(move tree, c, x.view().table.name, .Hidden, mut set)?]
+}
+
+priv fn seen_rule(move tree: expr.Tree, x: expr.Bound, name: str, about: RuledRow, mut set: Setting) -> RowRule fails { expr.Error } {
+    let program = compiled_rule(move tree, x)?
+    if program.inputs().any({ i => i is .Query(_) }) { fail unsupported("checking new rows by a view's condition that has a query", 0) }
+    set.spend(program.weight())
+    RowRule { name: .Some(name.clone()), program, about }
+}
+
+/// Which columns of the table an INSERT gives values, of those of the view that it names. Also finds out what the others get
+/// where a view has a default for them: that counts before the table's.
+fn Aim.place_columns(g: Aim, move given: Vec<Named>, doing: Act, mut set: Setting) -> Vec<Named> fails { expr.Error } {
+    set.presets.clear()
+    let .Some(boxed) = g.view else { return given }
+    let x = boxed.view()
+    let now: Vec<u32> = given.map { n => n.column }
+    for i in 0..x.levels.len() {
+        let l = x.levels[i]
+        // A default in a view is as if the statement had given it.
+        for c in 0..l.view.columns.len() { if l.view.columns[c].default.is_some() && !now.contains(c.to_u32()) { now.push(c.to_u32()) } }
+        let next: Vec<u32> = []
+        for c in now {
+            let below = l.place(c, doing)?
+            if next.contains(below) { fail refused("42601", "multiple assignments to same column \"${g.below(x, i).columns[below].name}\"") }
+            next.push(below)
+        }
+        now = next
+        for c in 0..l.view.columns.len() {
+            if l.view.columns[c].default.is_none() { continue }
+            let .Some(column) = place_below(x.levels[i..x.levels.len()], c.to_u32()) else { continue }
+            if set.presets.any({ p => p.0 == column }) { continue }
+            if l.view.default_program(c, set.env.most)? is .Some(p) {
+                set.spend(p.weight())
+                set.presets.push((column, p))
+            }
+        }
+    }
+    let out: Vec<Named> = []
+    for n in given { out.push(Named { column: x.place(n.column, doing)?, at: n.at }) }
+    out
+}
+
+/// What a level is a view of.
+priv fn Aim.below(g: Aim, x: SeenAs, level: u64) -> catalog.Table { if level + 1 < x.levels.len() { x.levels[level + 1].view.clone() } else { g.shape.table.clone() } }
+
+/// Turns what's set of the view's columns into what's set of the table's. DEFAULT is the view's own, or null.
+fn Aim.place_given(g: Aim, move all: Vec<Given>, doing: Act, mut set: Setting) -> Vec<Given> fails { expr.Error } {
+    let .Some(boxed) = g.view else { return all }
+    let x = boxed.view()
+    let out: Vec<Given> = []
+    for y in move all {
+        let column = x.place(y.column, doing)?
+        let preset: Option<expr.Program> = if y.value.is_some() || x.table.columns[y.column].generated.is_some() { .None } else { .Some(x.table.default_program(y.column.to_u64(), set.env.most)? ?? expr.Program.null()) }
+        if preset is .Some(p) { set.spend(p.weight()) }
+        out.push(Given { column, value: y.value, partly: y.partly, preset })
+    }
+    out
+}
+
+/// What the owner of each view needs of what's below it, for a statement that needs `n` of the view. `reads` is whether that
+/// reads any of its columns: then `needs_of` tells the rest.
+fn Aim.needs(g: Aim, move n: Need) -> Vec<Need> {
+    let out: Vec<Need> = [n]
+    let .Some(boxed) = g.view else { return out }
+    let levels: [Level] = boxed.view().levels
+    for i in 0..levels.len {
+        let above = out[i].clone()
+        let below = g.below(boxed.view(), i)
+        let next = Need { all: above.all, any: above.any & ~catalog.MAY_SELECT, reader: if levels[i].view.is_invoker() { .None } else { .Some(levels[i].view.id) }, ..Need.of(below) }
+        for (column, right) in above.columns { if right & catalog.MAY_SELECT == 0 && levels[i].columns[column] is .Some(c) { next.columns.push((c, right)) } }
+        out.push(next)
+    }
+    out
+}

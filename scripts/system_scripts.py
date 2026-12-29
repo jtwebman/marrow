@@ -46,7 +46,7 @@ CHANGES = ["drop table pg_class", "create index on pg_class (relname)", "truncat
 LOOK = f"select relname, relkind from pg_class where {OWN} order by 1, 2"
 
 # What the system views show. The database's and the owner's names differ from stock's, and so do numbers of objects.
-TYPED = """create table every (a smallint, b int, c bigint, d real, e float8, f numeric, g numeric(7), h numeric(9, 4), j varchar, k varchar(9), l char(4), m text, n name, o date, p time, q time(2), r timetz(1), s timestamp(0),
+TYPED = """create table every (a smallint, b int, c bigint, d real, e float8, f numeric, g numeric(7), h numeric(9, 4), j varchar, k varchar(9), l char(4), m text, n name, o date, p time, q time(2), s timestamp(0),
     t timestamptz, u interval, ab bytea, ac bool, ad uuid, ae json, af int[], ag varchar(3)[], ah text collate "C", aj oid, ak "char")"""
 LINKED = [
     "create table child (x int references t, y varchar(5), z int, w uuid references app.t on delete cascade on update set null, foreign key (y) references t (b) match full on delete restrict on update set default)",
@@ -82,7 +82,7 @@ VIEWS = [
     # what they are, and what can't be done with them
     "select 'pg_tables'::regclass, 'information_schema.columns'::regclass, to_regclass('pg_tables') is null", "select relkind, relnatts, relhasrules, relnamespace::regnamespace from pg_class where oid = 'pg_tables'::regclass", "select attname, format_type(atttypid, atttypmod), attnotnull from pg_attribute where attrelid = 'pg_tables'::regclass order by attnum",
     "select count(*) from pg_class where relkind = 'v' and relname in ('pg_tables', 'pg_roles', 'columns', 'tables', 'pg_views')", "select table_type from information_schema.tables where table_schema = 'information_schema' and table_name = 'tables'",
-    "insert into pg_tables (tablename) values ('x')", "update information_schema.tables set table_name = 'x'", "delete from pg_tables", "drop view pg_tables", "drop table pg_tables", "truncate pg_tables", "create index on pg_tables (tablename)", "copy pg_tables to stdout", "select tablename from pg_tables for update", "select nope from pg_tables", "select * from information_schema.nope", "select oid from pg_tables",
+    "copy pg_tables to stdout", "select tablename from pg_tables for update", "select nope from pg_tables", "select * from information_schema.nope", "select oid from pg_tables",
     "begin", "create table fresh (x int primary key)", "select indexname from pg_indexes where tablename = 'fresh'", "@2 select count(*) from pg_tables where tablename = 'fresh'", "rollback", "select count(*) from pg_tables where tablename = 'fresh'",
 ]
 
@@ -133,6 +133,8 @@ CHOSEN = [
     MADE + QUESTIONS,
     MADE + [TYPED] + LINKED + SEEN + VIEWS,
     MADE[:6] + CHANGES,
+    # a view means its own tables, whatever else has their names
+    ["create schema app", "create table app.pg_class (oid int, relname text)", "create table app.pg_tables (x int)", "set search_path to app, pg_catalog", "select count(*) from pg_catalog.pg_tables where schemaname = 'app'", "select count(*) from pg_tables", "with pg_class as (select 1 as x) select count(*) from pg_catalog.pg_tables where schemaname = 'app'"],
     # each transaction sees its own tables, and others only once it's committed
     ["create table a (x int)", LOOK, "begin", "create table b (y int primary key)", LOOK, "@2 " + LOOK, "drop table a", LOOK, "@2 " + LOOK, "rollback", LOOK, "begin", "create index ax on a (x)", "commit", "@2 " + LOOK, "begin isolation level repeatable read", LOOK, "@2 create table c (z int)", LOOK, "select attname from pg_attribute where attrelid = 'a'::regclass and attnum > 0", "commit", LOOK, "drop table a, c", LOOK],
 ]

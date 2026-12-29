@@ -1,0 +1,152 @@
+/// INSERT .. ON CONFLICT DO SELECT as an app uses it: to find a row or make it.
+namespace marrow
+
+const FINDS: u64 = 150
+const HOWS: [str; 5] = ["", " for key share", " for share", " for no key update", " for update"]
+const TAGS: str = "create table tags (id int generated always as identity primary key, word text, n int not null default 0); create unique index on tags (lower(word))"
+
+test "ON CONFLICT DO SELECT finds a row or makes it, with parameters, also when the plan is kept" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("$TAGS; insert into tags (word) values ('One')")?
+        for how in HOWS {
+            let find = "insert into tags (word) values ($1) on conflict (lower(word)) do select$how where tags.n < $2 returning id, word, $3 || word, old.id is null"
+            for _ in 0..4 {
+                let got = c.query(find, [.Text("ONE"), .Int4(5), .Text("the ")])?
+                std.test.assert_eq("found$how: ${shown(got)}", shown(got), "1|One|the One|f")
+                std.test.assert_eq("counted", got.tag, "INSERT 0 1")
+                let none = c.query(find, [.Text("oNe"), .Int4(0), .Null])?
+                std.test.assert_eq("left out$how: ${none.rows.len()}", none.tag, "INSERT 0 0")
+            }
+            let made = c.query(find, [.Text("made$how"), .Int4(5), .Null])?
+            std.test.assert_eq("made$how", made.rows[0][3] == .Bool(true) && made.rows[0][2].is_null(), true)
+            let again = c.query(find, [.Text("MADE$how"), .Int4(5), .Null])?
+            std.test.assert_eq("the same one$how", again.rows[0][0] == made.rows[0][0] && again.rows[0][3] == .Bool(false), true)
+        }
+        std.test.assert_eq("nothing else came of it", asked(mut c, "select count(*), sum(n) from tags"), "6|0")
+    }
+}
+
+test "ON CONFLICT DO SELECT of many rows takes the memory of a few, and gives back what it held" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, b text, n int unique); insert into t select g, repeat('t', 300) || g, -g from generate_series(1, 20000) g")?
+        let before = db.house.store.memory_used()
+        let half = "select count(*), count(*) filter (where is_new), sum(a), sum(length(b)) from x"
+        std.test.assert_eq("half are there", asked(mut c, "with x as (insert into t select g, 'new', g from generate_series(10001, 30000) g on conflict (a) do select returning a, b, old.a is null as is_new) $half"), "20000|10000|400010000|3080000")
+        std.test.assert_eq("by another index", asked(mut c, "with x as (insert into t select g + 50000, 'new', -g from generate_series(1, 10000) g on conflict (n) do select returning a) select count(*), sum(a) from x"), "10000|50005000")
+        for how in HOWS {
+            if how == "" { continue }
+            // Each row that stays locked needs memory until the transaction ends, as with FOR UPDATE.
+            let few = asked(mut c, "with x as (insert into t select g + 50000, 'new', -g from generate_series(1, 1000) g on conflict (n) do select$how returning a, b, old.a is null as is_new) $half")
+            std.test.assert_eq("a few$how: $few", few, "1000|0|500500|302893")
+            std.test.assert_eq("too many$how", asked(mut c, "insert into t select g, 'new', g from generate_series(1, 20000) g on conflict (a) do select$how where false returning a"), "53200")
+        }
+        std.test.assert_eq("its memory is given back", db.house.store.memory_used() <= before + (512 << 10), true)
+    }
+}
+
+test "values too big for the memory are refused in ON CONFLICT DO SELECT too, on either side" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, b text, n int unique); insert into t values (1, 'x', 1)")?
+        let refused: u64 = 0
+        for size in [1000u64, 100_000, 1_000_000, 2_000_000, 5_000_000, 9_000_000] {
+            for text in ["do select returning b", "do select for update where t.b <> excluded.b returning b || b", "do select for share where t.b || excluded.b <> 'x' returning a", "do select returning b || repeat('z', $size), old.b, new.b"] {
+                for key in [1u64, 2] {
+                    let got = try c.query("insert into t values ($key, repeat('y', $size), $key), ($key, repeat('y', $size), 3) on conflict (a) $text", [])
+                    if got is .Err(e) {
+                        refused += 1
+                        // One that locks doesn't give what it added itself.
+                        let is_own = key == 2 && e.code == "21000" && text.contains(" for ")
+                        std.test.assert_eq("$size: $key: $text: ${e.code} ${e.message}", e.code == "53200" || is_own, true)
+                    }
+                    let _ = c.run("delete from t where a = 2")?
+                }
+            }
+            std.test.assert_eq("it goes on", asked(mut c, "insert into t values (1, 'z', 1) on conflict (a) do select for update returning b"), "x")
+        }
+        std.test.assert_eq("some fit and some don't: $refused", refused > 12 && refused < 44, true)
+    }
+}
+
+fn wrong(why: str) -> expr.Error { expr.Error { code: "XXXXX", message: why.clone() } }
+
+/// Finds or makes a word, and counts in the row that it got. False if it took it back.
+fn find_and_count(mut c: Connection, word: str, how: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let _ = c.run("begin")?
+    let got = c.query("insert into tags (word) values ($1) on conflict (lower(word)) do select$how returning id, n, lower(word) = lower($1)", [.Text(word.clone())])?
+    if got.rows.len() != 1 || got.rows[0][2] != .Bool(true) { fail wrong("the row$how: ${shown(got)}") }
+    let (id, n) = (number(got, 0, 0), number(got, 0, 1))
+    if how == "" || how.ends_with(" share") {
+        // Whoever has only one row can share it, but not change it, without a deadlock.
+        let there = c.query("select lower(word) = lower($1) from tags where id = $2", [.Text(word.clone()), .Int8(id)])?
+        // An index on an expression isn't a key that others can refer to, so FOR KEY SHARE lets the word change.
+        let stays = if how == " for key share" { there.rows.len() == 1 } else { shown(there) == "t" }
+        if how != "" && !stays { fail wrong("it doesn't stay$how") }
+        let _ = c.run("commit")?
+        return false
+    }
+    // Nobody can have counted since.
+    let set = c.query("update tags set n = $2 where id = $1", [.Int8(id), .Int4((n + 1).to_i32())])?
+    if set.tag != "UPDATE 1" { fail wrong("it's gone$how") }
+    let is_kept = n % 5 != 4
+    let _ = c.run(if is_kept { "commit" } else { "rollback" })?
+    is_kept
+}
+
+fn find_all(db: Db, seed: u64) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let sum = 0i64
+    for _ in 0..FINDS {
+        let word = ["one", "ONE", "Two", "twO", "three"][r.below(5)].clone()
+        let k = r.below(10)
+        if k < 7 {
+            match try find_and_count(mut c, word, HOWS[r.below(5)]) {
+                .Ok(is_kept) => if is_kept { sum += 1 }
+                .Err(e) => return .Err("find: ${e.code} ${e.message}")
+            }
+            continue
+        }
+        let text = if k == 7 { "delete from tags where lower(word) = lower($1) returning n" } else if k == 8 { "update tags set id = default where lower(word) = lower($1) returning 0" } else { "update tags set word = 'was ' || id where lower(word) = lower($1) returning 0" }
+        match try c.query(text, [.Text(word.clone())]) {
+            .Ok(gone) => for i in 0..gone.rows.len() { sum -= number(gone, i, 0) }
+            .Err(e) => return .Err("$text: ${e.code} ${e.message}")
+        }
+    }
+    .Ok(sum)
+}
+
+test "threads that find or make the same rows with ON CONFLICT DO SELECT always get exactly one, and those that lock it lose nothing" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 13, most_connections: THREADS + 1, lock_wait_ms: 60_000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run(TAGS)?
+        let all = crew.Crew.new(THREADS)
+        let ends = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+            all.gather()
+            find_all(db, seed * 100 + who)
+        })
+        let sum = 0i64
+        for i in 0..THREADS {
+            match ends[i] {
+                .Ok(n) => sum += n
+                .Err(why) => std.test.assert_eq("thread $i: $why", "wrong", "")
+            }
+        }
+        std.test.assert_eq("every count is there", asked(mut c, "select coalesce(sum(n), 0) from tags"), "$sum")
+    }
+}

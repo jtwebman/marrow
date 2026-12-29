@@ -11,17 +11,20 @@ struct Loss {
     defaults: Vec<u32>
     rules: Vec<u32>
     indexes: Vec<u32>
+    policies: Vec<u32>
     /// Those of `indexes` that use none of the columns.
     apart: Vec<u32>
     /// All its indexes that go, also those of constraints.
     keys: Vec<u32>
 }
 
-fn Loss.none() -> Loss { Loss { columns: [], defaults: [], rules: [], indexes: [], apart: [], keys: [] } }
+fn Loss.none() -> Loss { Loss { columns: [], defaults: [], rules: [], indexes: [], policies: [], apart: [], keys: [] } }
 
 priv fn Loss.has_any(x: Loss, columns: [u32]) -> bool { columns.any { c => x.columns.contains(c) } }
 
 priv fn names_type(w: types.Written, types: [u32]) -> bool { w.types.any { t => types.contains(t) } }
+
+priv fn Policy.names_any(p: Policy, types: [u32]) -> bool { p.conditions().any { w => names_type(w, types) } }
 
 priv fn Index.names_any(ix: Index, types: [u32]) -> bool {
     if ix.condition is .Some(w) && names_type(w, types) { return true }
@@ -45,6 +48,7 @@ fn Table.loss(t: Table, types: [u32]) -> Loss fails { expr.Error } {
     for (index, columns) in used.indexes { if x.has_any(columns) { x.indexes.push(index) } }
     for ix in t.indexes { if !x.indexes.contains(ix.id) && ix.names_any(types) { x.apart.push(ix.id) } }
     x.indexes.append_move(x.apart.clone())
+    for p in t.policies { if p.names_any(types) || t.uses_any(p, x.columns)? { x.policies.push(p.id) } }
     x.keys = x.indexes.clone()
     for r in t.rules {
         if !x.has_any(r.columns) && !(r.condition is .Some(w) && names_type(w, types)) { continue }
@@ -66,8 +70,13 @@ fn Table.lose(mut t: Table, x: Loss) {
     }
     t.rules = t.rules.filter { r => !x.rules.contains(r.id) }
     t.indexes = t.indexes.filter { ix => !x.indexes.contains(ix.id) }
+    t.policies = t.policies.filter { p => !x.policies.contains(p.id) }
     let own = t.id
     t.referrers = t.referrers.filter { r => !x.keys.contains(r.key) && !(r.table == own && x.rules.contains(r.rule)) }
+    t.keep_used_types()
+}
+
+fn Table.keep_used_types(mut t: Table) {
     if (try t.take_types(types.Env.new(0, types.Zone.utc()))).is_err() { assert false }
 }
 
@@ -78,6 +87,7 @@ fn Table.lose(mut t: Table, x: Loss) {
 enum Entity {
     Schema(u32)
     Table(u32)
+    View(u32)
     Sequence(u32)
     Type(types.Type)
     Column { table: u32, place: u32 }
@@ -85,6 +95,7 @@ enum Entity {
     Rule { table: u32, rule: u32 }
     Index { table: u32, index: u32 }
     TypeRule { domain: u32, rule: u32 }
+    Policy { table: u32, policy: u32 }
 }
 
 /// All that types take with them.
@@ -99,13 +110,15 @@ struct Cascade {
     rules: std.BTreeMap<u32, Vec<u32>>
     /// By table, for those that stay.
     losses: std.BTreeMap<u32, Loss>
+    /// The views that go too, each after those that read it.
+    views: Vec<u32>
     /// What goes, each before what it depends on, which stands beside it. A message has them the other way round.
     found: Vec<(Entity, Entity)>
     /// The marks of what's in `found` or about to be.
     seen: Set<u64>
 }
 
-fn Cascade.new(gone: Set<u32>) -> Cascade { Cascade { gone: gone.clone(), kinds: [], rules: std.BTreeMap.new<u32, Vec<u32>>(), losses: std.BTreeMap.new<u32, Loss>(), found: [], seen: Set.new<u64>() } }
+fn Cascade.new(gone: Set<u32>) -> Cascade { Cascade { gone: gone.clone(), kinds: [], views: [], rules: std.BTreeMap.new<u32, Vec<u32>>(), losses: std.BTreeMap.new<u32, Loss>(), found: [], seen: Set.new<u64>() } }
 
 fn Cascade.loss(k: Cascade, table: u32) -> Loss { k.losses.get_cloned(table) ?? Loss.none() }
 
@@ -113,7 +126,7 @@ fn Cascade.loss(k: Cascade, table: u32) -> Loss { k.losses.get_cloned(table) ?? 
 priv fn Entity.mark(x: Entity) -> u64 {
     match x {
         .Column { table, place } | .Default { table, place } => (table.to_u64() << 32) + place.to_u64()
-        .Rule { rule: id, .. } | .TypeRule { rule: id, .. } | .Index { index: id, .. } | .Schema(id) | .Table(id) | .Sequence(id) => id.to_u64()
+        .Rule { rule: id, .. } | .TypeRule { rule: id, .. } | .Policy { policy: id, .. } | .Index { index: id, .. } | .Schema(id) | .Table(id) | .View(id) | .Sequence(id) => id.to_u64()
         .Type(of) => of.oid().to_u64()
     }
 }
@@ -221,6 +234,7 @@ fn Change.follow_type(mut c: Change, s: store.Store, mut w: store.Worker, v: sto
         work[last].at += 1
         match x {
             .Column { table, place } => c.follow_column(s, mut w, v, table, place, under, mut k)?
+            .View(view) => c.follow_view(s, mut w, v, view, under, mut k)?
             .Type(of) => {
                 let other = of.oid()
                 if k.seen.insert(other.to_u64()) { work.push(Followed { id: other, on: .Some(under), next: c.users_of(s, mut w, v, other, k)?, at: 0 }) }
@@ -246,6 +260,8 @@ priv fn Change.users_of(mut c: Change, s: store.Store, mut w: store.Worker, v: s
         }
         next.sort_by { a, b => b.0.cmp(a.0) }
         for (_, x) in next { out.push((x, .Type(of))) }
+        if number != id { continue }
+        for view in c.readers_of(s, mut w, v, id, .None)? { out.push((.View(view), .Type(of))) }
     }
     out
 }
@@ -262,6 +278,7 @@ priv fn Table.push_users(t: Table, of: types.Type, x: Loss, mut out: Vec<(u32, E
         if x.defaults.contains(place) && c.default is .Some(w) && names_type(w.view(), names) { out.push((c.default_id, .Default { table: t.id, place })) }
     }
     for r in t.rules { if r.condition is .Some(w) && names_type(w, names) && !x.has_any(r.columns) { out.push((r.id, .Rule { table: t.id, rule: r.id })) } }
+    for p in t.policies { if p.names_any(names) { out.push((p.id, .Policy { table: t.id, policy: p.id })) } }
     for ix in t.indexes { if ix.names_any(names) && x.apart.contains(ix.id) { out.push((ix.id, .Index { table: t.id, index: ix.id })) } }
 }
 
@@ -272,6 +289,7 @@ priv fn Change.follow_column(mut c: Change, s: store.Store, mut w: store.Worker,
     let t = c.user_table(s, mut w, v, table)?
     let next: Vec<(u32, Entity, Entity)> = []
     for (other, columns) in t.uses()?.generated { if columns.contains(place) { next.push((t.columns[other].default_id, .Column { table, place: other }, own)) } }
+    for i in t.policies_on(place)? { next.push((t.policies[i].id, .Policy { table, policy: t.policies[i].id }, own)) }
     for r in t.referrers {
         if !k.loss(table).keys.contains(r.key) || k.gone.contains(r.table) { continue }
         let on: Entity = if r.columns.contains(place) { own } else if t.carries(r.key, place) { .Index { table, index: r.key } } else { continue }
@@ -290,6 +308,7 @@ priv fn Change.follow_column(mut c: Change, s: store.Store, mut w: store.Worker,
         // Nothing depends on a generated column but what's told here too.
         if x is .Column { place: other, .. } { c.follow_column(s, mut w, v, table, other, needed, mut k)? } else { k.add(x, needed) }
     }
+    c.follow_views(s, mut w, v, table, .Some(place), own, mut k)?
     k.found.push((own, on))
 }
 
@@ -308,10 +327,11 @@ fn Change.list_found(mut c: Change, s: store.Store, mut w: store.Worker, v: stor
     out
 }
 
-priv fn Change.called(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, one: Entity) -> str fails { store.Stop, expr.Error } {
+fn Change.called(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, one: Entity) -> str fails { store.Stop, expr.Error } {
     match one {
         .Schema(id) => "schema ${c.reader.schema_name(s, mut w, v, id)?}"
         .Table(id) => "table ${c.table_called(s, mut w, v, x, id)?}"
+        .View(id) => "view ${c.table_called(s, mut w, v, x, id)?}"
         .Sequence(id) => {
             let q = c.sequence(s, mut w, v, id)?
             let home = c.reader.schema_name(s, mut w, v, q.schema_id)?
@@ -331,6 +351,7 @@ priv fn Change.called(mut c: Change, s: store.Store, mut w: store.Worker, v: sto
             for r in c.domain(s, mut w, v, domain)?.rules { if r.id == rule { return "constraint ${sql.quoted(r.name)}" } }
             fail damaged("a constraint of type $domain is missing")
         }
+        .Policy { table, policy } => "policy ${c.user_table(s, mut w, v, table)?.policy_name(policy)?} on table ${c.table_called(s, mut w, v, x, table)?}"
         .Index { table, index } => {
             let t = c.user_table(s, mut w, v, table)?
             "index ${c.shown(s, mut w, v, x, index, t.schema, t.index_name(index) ?? "")?}"
@@ -359,6 +380,7 @@ fn Change.plan_losses(mut c: Change, s: store.Store, mut w: store.Worker, v: sto
         for i in c.reader.kept_items(s, mut w, v, comments_of(id))? { for place in x.columns { if i.key == comment_key(id, place + 1) { c.tasks.push(.Clear { key: i.key.clone() }) } } }
         c.forget_column_deeds(s, mut w, v, id, x.columns)?
         for object in x.rules { c.forget_object(s, mut w, v, object)? }
+        for object in x.policies { c.forget_object(s, mut w, v, object)? }
         for object in x.keys { c.forget_object(s, mut w, v, object)? }
         c.tasks.push(.Lose { id, schema: t.schema.clone(), loss: x.clone() })
     }

@@ -1,0 +1,345 @@
+/// Window functions: what each step does that works some of them out.
+///
+/// A query with such functions is one without them, whose rows are sorted by what their windows go by, and a step on top of
+/// it. Windows that go by different things need a step each, with the rows sorted anew in between.
+namespace run
+
+struct Windowing {
+    from: u64
+    /// The rows of a partition are alike in these.
+    partition: Vec<WindowKey>
+    order: Vec<WindowKey>
+    /// Rows are peers if they're alike in so many of `order`. Windows with the same number share it.
+    peers: Vec<u64>
+    frames: Vec<FramePlan>
+    /// How far away the frames' ends are.
+    offsets: Vec<FrameOffset>
+    calls: Vec<WindowJob>
+    /// Which columns its rows have before what the functions give.
+    kept: Vec<u32>
+}
+
+struct WindowKey { column: u32, order: types.SortOrder, text: types.TextOrder }
+
+struct FramePlan {
+    unit: sql.Frame.Unit
+    start: EndPlan
+    end: EndPlan
+    without: sql.Frame.Without
+    /// The place of its peers in `Windowing.peers`.
+    peers: u64
+    totals: expr.Totals
+    has_totals: bool
+    /// Rows that leave it are taken out of its aggregates.
+    takes_back: bool
+}
+
+@derive(Copy)
+enum EndPlan { First, Before(u64), Current, After(u64), Last }
+
+struct FrameOffset { value: expr.Program, is_start: bool, is_range: bool }
+
+struct WindowJob { does: expr.WindowFunction, args: Vec<expr.Program>, peers: u64, frame: u64 }
+
+/// Whether it's the same for the whole statement.
+fn is_fixed(p: expr.Program) -> bool { p.constant().is_some() || p.parameter().is_some() }
+
+/// Whether readers may have to go back to any row.
+fn Windowing.jumps(p: Windowing) -> bool {
+    for c in p.calls {
+        match c.does {
+            .Lag | .Lead => if c.args.len() > 1 && !is_fixed(c.args[1]) { return true }
+            .First | .Last | .Nth => {
+                if !(p.frames[c.frame].without is .Nothing) { return true }
+                if c.does is .Nth && !is_fixed(c.args[1]) { return true }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+fn Windowing.programs_weight(p: Windowing) -> u64 {
+    let sum: u64 = 0
+    for f in p.frames { sum += f.totals.weight() }
+    for o in p.offsets { sum += o.value.weight() }
+    for c in p.calls { sum += weight_of_all(c.args) }
+    sum
+}
+
+fn Windowing.weight(p: Windowing) -> u64 {
+    4 * p.kept.len() + 8 * p.peers.len() + std.mem.size_of<WindowKey>() * (p.partition.len() + p.order.len()) + std.mem.size_of<FramePlan>() * p.frames.len()
+        + std.mem.size_of<FrameOffset>() * p.offsets.len() + std.mem.size_of<WindowJob>() * p.calls.len()
+}
+
+/// Everything that its programs may ask for.
+fn Windowing.inputs(p: Windowing) -> Vec<expr.Input> {
+    let out: Vec<expr.Input> = []
+    for f in p.frames { out.append_move(f.totals.inputs()) }
+    for o in p.offsets { out.append_move(o.value.inputs().to_vec()) }
+    for c in p.calls { for a in c.args { out.append_move(a.inputs().to_vec()) } }
+    out
+}
+
+fn Windowing.inquires(p: Windowing) -> bool {
+    for f in p.frames { if f.totals.inquires() { return true } }
+    for o in p.offsets { if o.value.inquires() { return true } }
+    for c in p.calls { for a in c.args { if a.inquires() { return true } } }
+    false
+}
+
+// ---- making the steps ----
+
+/// Windows whose rows can go by together.
+priv struct WindowStage { windows: Vec<u32>, partition: Vec<expr.Bound>, order: Vec<expr.WindowKey> }
+
+priv fn WindowStage.fits(x: WindowStage, t: expr.Tree, w: expr.Window) -> bool {
+    if x.partition.len() != w.partition.len() || w.order.len() > x.order.len() { return false }
+    for a in w.partition {
+        let is_there = false
+        for b in x.partition { is_there = is_there || t.is_same_value(a, b) }
+        if !is_there { return false }
+    }
+    for i in 0..w.order.len() { if w.order[i].order != x.order[i].order || !t.is_same_value(w.order[i].value, x.order[i].value) { return false } }
+    true
+}
+
+/// How the rows must be sorted for it.
+priv fn WindowStage.keys(x: WindowStage) -> Vec<expr.WindowKey> {
+    let out: Vec<expr.WindowKey> = []
+    for v in x.partition { out.push(expr.WindowKey { value: v, order: types.ASC }) }
+    out.append_move(x.order.clone())
+    out
+}
+
+/// Whether its rows come in the order that the query wants them in.
+priv fn WindowStage.gives(x: WindowStage, t: expr.Tree, sort: [expr.SortItem]) -> bool {
+    let keys = x.keys()
+    if sort.len > keys.len() { return false }
+    for i in 0..sort.len { if sort[i].order != keys[i].order || !t.is_same_value(sort[i].value, keys[i].value) { return false } }
+    true
+}
+
+priv fn stages_of(t: expr.Tree, calls: [expr.WindowCall], sort: [expr.SortItem]) -> Vec<WindowStage> {
+    let used: Vec<u32> = []
+    for c in calls { if !used.contains(c.window) { used.push(c.window) } }
+    used.sort_by { a, b => t.window(b).order.len().cmp(t.window(a).order.len()) }
+    let out: Vec<WindowStage> = []
+    for at in used {
+        let w = t.window(at)
+        let place: Option<u64> = .None
+        for i in 0..out.len() { if place.is_none() && out[i].fits(t, w) { place = .Some(i) } }
+        if place is .Some(i) { out[i].windows.push(at) } else { out.push(WindowStage { windows: [at], partition: w.partition.clone(), order: w.order.clone() }) }
+    }
+    for i in 0..out.len() {
+        if !out[i].gives(t, sort) { continue }
+        let last = out.len() - 1
+        out.swap(i, last)
+        break
+    }
+    out
+}
+
+/// A query with window functions. What it is without them is a query of its own, with everything that they and the outputs
+/// need.
+fn compile_windows(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
+    let roots = c.targets.values.clone()
+    for k in c.sort { roots.push(k.value) }
+    let numbers = t.windows_in(roots)
+    let under = c.clone()
+    under.has_windows = false
+    // Nobody may want them.
+    if numbers.is_empty() { return compile_reading(under, mut t, set)? }
+    let calls: Vec<expr.WindowCall> = []
+    for n in numbers { calls.push(t.window_call(n)) }
+    t.spend(calls.len() * (std.mem.size_of<expr.WindowCall>() + std.mem.size_of<WindowJob>()))?
+
+    let q = Query.empty()
+    q.outputs = outputs_of(c.targets, set.env)
+    q.params = t.params.clone()
+    q.shared = c.shared
+    for v in c.targets.values { q.values.push(t.compile(v, .Value)?) }
+    for k in c.sort { q.sort.push(SortKey { by: if k.at is .Some(at) { .Output { at } } else { .Value { program: t.compile(k.value, .Value)? } }, order: k.order, text: t.text_order(k.value)? }) }
+    if c.offset is .Some(o) { q.offset = .Some(t.compile(o, .Value)?) }
+    if c.limit is .Some(l) { q.limit = .Some(t.compile(l, .Value)?) }
+
+    // DISTINCT needs its own.
+    let wanted: Vec<expr.SortItem> = if c.shared == 0 { c.sort.clone() } else { [] }
+    let stages = stages_of(t, calls, wanted)
+    if !wanted.is_empty() && stages[stages.len() - 1].gives(t, wanted) { q.sort = [] }
+    let plans: Vec<Windowing> = []
+    // What each step's functions are, by their columns in `WINDOW_TABLE`.
+    let given: Vec<Vec<expr.Place>> = []
+    for x in stages {
+        let (p, own) = plan_of(mut t, x, numbers, calls)?
+        plans.push(p)
+        given.push(own)
+    }
+
+    let inputs: Vec<expr.Input> = []
+    for p in q.values { add_leaves(p, expr.WINDOW_TABLE, mut inputs) }
+    for k in q.sort { if k.by is .Value { program } { add_leaves(program, expr.WINDOW_TABLE, mut inputs) } }
+    for p in plans { for x in p.inputs() { add_leaf(x, expr.WINDOW_TABLE, mut inputs) } }
+    under.targets = expr.Targets.new()
+    under.sort = []
+    under.shared = 0
+    under.limit = .None
+    under.bars = []
+    under.offset = .None
+    for x in inputs { if t.bind_input(x) is .Some(b) { under.targets.add("", b) } }
+    for i in 0..stages.len() {
+        let keys = stages[i].keys()
+        for k in 0..keys.len() {
+            let at = target_for(t, mut under.targets, keys[k].value)
+            if i == 0 { under.sort.push(expr.SortItem { at: .Some(at), value: keys[k].value, order: keys[k].order }) }
+            let key = WindowKey { column: at.to_u32(), order: keys[k].order, text: t.text_order(keys[k].value)? }
+            if k < stages[i].partition.len() { plans[i].partition.push(key) } else { plans[i].order.push(key) }
+        }
+    }
+    q.read_leaves(inputs)
+    for i in 0..plans.len() { plans[i].read_leaves(inputs) }
+
+    let last = plans.len() - 1
+    let relief = relief_of(c, q, plans[last], t, numbers, calls, stages[last].windows)
+    under.is_cut = last == 0 && relief.enough.is_some()
+    t.spend(std.mem.size_of<Query>())?
+    let now: Vec<expr.Place> = []
+    for i in 0..under.targets.values.len() { now.push(expr.Place { table: 0, column: i.to_u32() }) }
+    let lowest = compile_on_shelves(under, mut t, set)?
+    if last == 0 { lowest.relieve(relief) }
+    let steps = derived_from(lowest, now.len(), t)
+    for i in 0..plans.len() {
+        let needed = q.columns()
+        for later in plans[i + 1..] { later.add_needed(mut needed) }
+        if i > 0 {
+            let sorted = Query.empty()
+            sorted.params = t.params.clone()
+            for x in 0..now.len() { sorted.values.push(expr.Program.carried(expr.Place { table: 0, column: x.to_u32() })) }
+            for keys in [plans[i].partition.view_of(), plans[i].order.view_of()] {
+                for k in keys {
+                    let at = found_at(now, expr.Place { table: 0, column: k.column }).column.to_u64()
+                    sorted.sort.push(SortKey { by: .Output { at }, order: k.order, text: k.text.clone() })
+                }
+            }
+            if i == last { sorted.relieve(relief) }
+            sorted.source = .Steps { steps: Steps.of(move steps, mut t, set)? }
+            t.spend(std.mem.size_of<Query>())?
+            steps = derived_from(sorted, now.len(), t)
+        }
+        plans[i].move_columns(now)
+        let next: Vec<expr.Place> = []
+        for at in 0..now.len() {
+            if !needed.contains(now[at]) { continue }
+            plans[i].kept.push(at.to_u32())
+            next.push(now[at])
+        }
+        next.append_move(std.mem.take(mut given[i]))
+        now = next
+        plans[i].from = steps.len() - 1
+        let step = Step.Window { window: plans[i].clone() }
+        t.spend(step.weight())?
+        steps.push(step)
+    }
+    q.move_columns { x => found_at(now, x) }
+    q.source = .Steps { steps: Steps.of(move steps, mut t, set)? }
+    q
+}
+
+/// The step that gives a query's rows as they are.
+priv fn derived_from(move q: Query, width: u64, t: expr.Tree) -> Vec<Step> {
+    let columns: Vec<u32> = []
+    for i in 0..width { columns.push(i.to_u32()) }
+    [.Derived { derived: Derived.new(.Query { at: 0, query: Box.new(q) }, columns, Handed { count: t.params.len(), more: [] }) }]
+}
+
+/// The place of a value among the outputs. Adds it if it isn't there.
+priv fn target_for(t: expr.Tree, mut to: expr.Targets, x: expr.Bound) -> u64 {
+    for i in 0..to.values.len() { if t.is_same_value(to.values[i], x) { return i } }
+    to.add("", x)
+    to.values.len() - 1
+}
+
+/// What a stage does, and the columns that its functions become. It has no keys yet.
+priv fn plan_of(mut t: expr.Tree, x: WindowStage, numbers: [u32], calls: [expr.WindowCall]) -> (Windowing, Vec<expr.Place>) fails { expr.Error } {
+    let p = Windowing { from: 0, partition: [], order: [], peers: [], frames: [], offsets: [], calls: [], kept: [] }
+    let own: Vec<expr.Place> = []
+    for at in x.windows {
+        let w = t.window(at)
+        let peers = p.peers_for(w.order.len())
+        // Aggregates that can take rows back and those that can't have a frame each, so that these don't hold up the others.
+        let slides = !(w.frame.start is .First) && w.frame.without is .Nothing
+        let (totals, others): (Vec<expr.Input>, Vec<expr.Input>) = ([], [])
+        let has_frame = false
+        for c in calls {
+            if c.window != at { continue }
+            has_frame = has_frame || c.does.has_frame()
+            if c.does is .Total(n) { if slides && !t.can_take_back(n) { others.push(.Aggregate(n)) } else { totals.push(.Aggregate(n)) } }
+        }
+        if totals.is_empty() { totals = std.mem.take(mut others) }
+        let (frame, other) = (p.frames.len(), p.frames.len() + 1)
+        if has_frame {
+            let is_range = w.frame.unit is .Range
+            let start = p.end_of(mut t, w.frame.start, true, is_range)?
+            let end = p.end_of(mut t, w.frame.end, false, is_range)?
+            for some in [totals.view_of(), others.view_of()] {
+                if some.len == 0 && p.frames.len() > frame { continue }
+                let all = t.totals_for(some)?
+                let takes_back = slides && some.len > 0 && all.can_take_back()
+                p.frames.push(FramePlan { unit: w.frame.unit, start, end, without: w.frame.without, peers, totals: all, has_totals: some.len > 0, takes_back })
+            }
+        }
+        for i in 0..calls.len {
+            if calls[i].window != at { continue }
+            let args: Vec<expr.Program> = []
+            if !(calls[i].does is .Total(_)) { for a in calls[i].args { args.push(t.compile(a, .Value)?) } }
+            let is_other = calls[i].does is .Total(n) && others.contains(.Aggregate(n))
+            p.calls.push(WindowJob { does: calls[i].does, args, peers, frame: if is_other { other } else { frame } })
+            own.push(expr.Place { table: expr.WINDOW_TABLE, column: numbers[i] })
+        }
+    }
+    (p, own)
+}
+
+priv fn Windowing.peers_for(mut p: Windowing, count: u64) -> u64 {
+    for i in 0..p.peers.len() { if p.peers[i] == count { return i } }
+    p.peers.push(count)
+    p.peers.len() - 1
+}
+
+priv fn Windowing.end_of(mut p: Windowing, mut t: expr.Tree, e: expr.FrameEnd, is_start: bool, is_range: bool) -> EndPlan fails { expr.Error } {
+    let at = p.offsets.len()
+    if e.offset() is .Some(x) { p.offsets.push(FrameOffset { value: t.compile(x, .Value)?, is_start, is_range }) }
+    match e { .First => .First, .Before(_) => .Before(at), .Current => .Current, .After(_) => .After(at), .Last => .Last }
+}
+
+priv fn Windowing.read_leaves(mut p: Windowing, inputs: [expr.Input]) {
+    for i in 0..p.frames.len() { p.frames[i].totals.read_from { y => leaf_at(inputs, y) } }
+    for i in 0..p.calls.len() { for a in 0..p.calls[i].args.len() { p.calls[i].args[a].read_from { y => leaf_at(inputs, y) } } }
+}
+
+priv fn Query.read_leaves(mut q: Query, inputs: [expr.Input]) {
+    for i in 0..q.values.len() { q.values[i].read_from { y => leaf_at(inputs, y) } }
+    for i in 0..q.sort.len() { q.sort[i].by = match std.mem.replace(mut q.sort[i].by, .Output { at: 0 }) {
+        .Value { program } => .Value { program: read_leaves(move program, inputs) }
+        by => by
+    } }
+}
+
+/// Adds every column that it reads.
+priv fn Windowing.add_needed(p: Windowing, mut to: Vec<expr.Place>) {
+    for f in p.frames { f.totals.add_columns(mut to) }
+    for c in p.calls { for a in c.args { a.add_columns(mut to) } }
+    for keys in [p.partition.view_of(), p.order.view_of()] {
+        for k in keys {
+            let place = expr.Place { table: 0, column: k.column }
+            if !to.contains(place) { to.push(place) }
+        }
+    }
+}
+
+priv fn Windowing.move_columns(mut p: Windowing, now: [expr.Place]) {
+    for i in 0..p.frames.len() { p.frames[i].totals.move_columns { x => found_at(now, x) } }
+    for i in 0..p.calls.len() { for a in 0..p.calls[i].args.len() { p.calls[i].args[a].move_columns { x => found_at(now, x) } } }
+    for i in 0..p.partition.len() { p.partition[i].column = found_at(now, expr.Place { table: 0, column: p.partition[i].column }).column }
+    for i in 0..p.order.len() { p.order[i].column = found_at(now, expr.Place { table: 0, column: p.order[i].column }).column }
+}

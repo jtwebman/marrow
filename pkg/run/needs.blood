@@ -9,8 +9,10 @@ namespace run
 pub struct Need {
     table: u32
     name: str
-    /// Whose rights count, if not those of whoever runs the statement.
-    whom: Option<u32> = .None
+    /// What messages call it.
+    what: str
+    /// The view that reads it, if its owner's rights count and not those of whoever runs the statement.
+    reader: Option<u32> = .None
     /// Rights on the whole table, and those that one of its columns is enough for.
     all: u32 = 0
     any: u32 = 0
@@ -26,7 +28,7 @@ fn weight_of_needs(all: [Need]) -> u64 {
     sum
 }
 
-fn Need.of(t: catalog.Table) -> Need { Need { table: t.id, name: t.name.clone() } }
+fn Need.of(t: catalog.Table) -> Need { Need { table: t.id, name: t.name.clone(), what: if t.query.is_some() { "view" } else { "table" } } }
 
 /// A right on these columns, or on any if there are none.
 fn Need.add(mut n: Need, right: u32, columns: [u32]) {
@@ -38,13 +40,40 @@ fn Need.add_read(mut n: Need, read: std.BTreeSet<expr.ReadColumn>, is_changed: b
     for x in read.range_cloned(.Included(expr.ReadColumn { is_changed, table, column: 0 }), .Included(expr.ReadColumn { is_changed, table, column: std.u32.MAX })) { n.add(catalog.MAY_SELECT, [x.column]) }
 }
 
-/// What a statement needs to change its table. Whoever adds a kind of statement says here what that needs.
-fn CheckedStatement.need(c: CheckedStatement) -> Option<Need> {
+/// What a statement changes, if it does.
+fn CheckedStatement.aim(c: CheckedStatement) -> Option<view Aim> from { c } {
+    match c {
+        .Query { .. } => .None
+        .Insert { insert } => .Some(insert.view().aim)
+        .Edit { edit } => .Some(edit.view().aim)
+        .Combine { combine } => .Some(combine.view().aim)
+    }
+}
+
+/// Adds what a statement needs to change its table, and the owners of the views on the way there. If it reads none of the
+/// columns, these views and tables aren't read either.
+fn CheckedStatement.add_needs(c: CheckedStatement, read: std.BTreeSet<expr.ReadColumn>, mut to: Vec<Need>, mut alone: Vec<u64>) {
+    let (.Some(g), .Some(n)) = (c.aim(), c.need()) else { return }
+    if g.view is .Some(x) {
+        let own = x.view().alone
+        let does_read = n.any & catalog.MAY_SELECT != 0 || reads_of(read, g.table().id)
+        // The view is there because it's changed, and nobody else names it.
+        alone.append_cloned(if does_read { own[..1].to_vec() } else { own })
+    }
+    to.append_move(g.needs(n))
+}
+
+fn reads_of(read: std.BTreeSet<expr.ReadColumn>, table: u32) -> bool {
+    !read.range_cloned(.Included(expr.ReadColumn { is_changed: true, table, column: 0 }), .Included(expr.ReadColumn { is_changed: true, table, column: std.u32.MAX })).is_empty()
+}
+
+/// What it needs of what it names. Whoever adds a kind of statement says here what that needs.
+priv fn CheckedStatement.need(c: CheckedStatement) -> Option<Need> {
     match c {
         .Query { .. } => .None
         .Insert { insert } => {
             let i = insert.view()
-            let n = Need.of(i.out.target.shape.table)
+            let n = Need.of(i.aim.table())
             let given: Vec<u32> = []
             for at in 0..std.num.min(i.rows.width(), i.into.columns.len()) { given.push(i.into.columns[at].column) }
             n.add(catalog.MAY_INSERT, given)
@@ -53,35 +82,62 @@ fn CheckedStatement.need(c: CheckedStatement) -> Option<Need> {
                 for k in x.keys { if k.column is .Some(at) { keys.push(at) } }
                 keys.append_cloned(x.rule)
                 if !keys.is_empty() { n.add(catalog.MAY_SELECT, keys) }
+                if x.selects { n.add(catalog.MAY_SELECT, []) }
+                if x.locks { n.add(catalog.MAY_UPDATE, []) }
                 if x.updates { n.add(catalog.MAY_UPDATE, x.set.map { g => g.column }) }
             }
             .Some(n)
         }
         .Edit { edit } => {
             let e = edit.view()
-            let n = Need.of(e.target.table)
+            let n = Need.of(e.aim.table())
             if e.deletes { n.all |= catalog.MAY_DELETE } else { n.add(catalog.MAY_UPDATE, e.set.map { g => g.column }) }
+            .Some(n)
+        }
+        .Combine { combine } => {
+            let m = combine.view()
+            let n = Need.of(m.aim.table())
+            for w in m.whens {
+                match w.does {
+                    .Nothing => ()
+                    .Delete => n.all |= catalog.MAY_DELETE
+                    .Update { set } => n.add(catalog.MAY_UPDATE, set.map { g => g.column })
+                    .Insert { into, values } => {
+                        let given: Vec<u32> = []
+                        if values is .Some(v) { for at in 0..std.num.min(v.len(), into.columns.len()) { given.push(into.columns[at].column) } }
+                        n.add(catalog.MAY_INSERT, given)
+                    }
+                }
+            }
             .Some(n)
         }
     }
 }
 
-/// All that a statement needs. `changes` are those of what it changes.
-fn needs_of(move changes: Vec<Need>, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, sources: Sources, read: std.BTreeSet<expr.ReadColumn>) -> Vec<Need> {
+/// All that a statement needs. `changes` are those of what it changes, and `alone` the places of sources that it has only to
+/// change their rows.
+fn needs_of(move changes: Vec<Need>, alone: [u64], ast: sql.Ast, stmt: sql.Id<sql.Stmt>, sources: catalog.Sources, read: std.BTreeSet<expr.ReadColumn>) -> Vec<Need> {
     let out = changes
     for i in 0..out.len() {
         let table = out[i].table
         out[i].add_read(read, true, table)
     }
     let (changed, locked) = (ast.targets_in_with(stmt), ast.tables_locked(stmt))
+    let in_views = sources.locked_in_views(locked)
     for i in 0..sources.all.len() {
         let x = sources.all[i]
-        if is_among(changed, x.at) { continue }
+        if alone.contains(i) || x.home == 0 && is_among(changed, x.at) { continue }
         let .Ok(t) = x.table else { continue }
         let n = Need.of(t)
+        if x.home != 0 {
+            let (view, is_invoker) = sources.reader_of(x.home)
+            // The system's own views may read everything.
+            if view < types.FIRST_OWN { continue }
+            if !is_invoker { n.reader = .Some(view) }
+        }
         n.add(catalog.MAY_SELECT, [])
         n.add_read(read, false, i.to_u32())
-        if is_among(locked, x.at) { n.add(catalog.MAY_UPDATE, []) }
+        if x.home == 0 && is_among(locked, x.at) || in_views.contains(i) { n.add(catalog.MAY_UPDATE, []) }
         out.push(n)
     }
     out
@@ -120,15 +176,17 @@ fn Client.may_tell(mut c: Client, s: store.Store, mut w: store.Worker, e: expr.E
     }
     let g = c.newest(s)
     let v = store.View { at: g.at, txn: c.txn.id }
-    let got: Result<(u32, Vec<(u32, u32)>), store.Stop> = try {
+    let got: Result<(u32, Vec<(u32, u32)>, bool), store.Stop> = try {
         let me = g.reader.kin(s, mut w, v, c.session.who(c.session.role))?
-        .Ok((g.reader.rights_on(s, mut w, v, me, .Table, x.table)?, g.reader.column_rights(s, mut w, v, me, x.table)?))
+        .Ok((g.reader.rights_on(s, mut w, v, me, .Table, x.table)?, g.reader.column_rights(s, mut w, v, me, x.table)?, g.reader.is_ruled(s, mut w, v, c.session, x.table)?))
     } catch {
-        e: expr.Error => .Ok((0, []))
+        e: expr.Error => .Ok((0, [], true))
         stop => .Err(stop)
     }
     c.rights = .Some(g)
-    let (may, some) = (move got)?
+    let (may, some, is_ruled) = (move got)?
+    // Not every row is there for them, and this may be one of the others.
+    if is_ruled { return hushed }
     if may & catalog.MAY_SELECT != 0 { return whole }
     let .Some(columns) = x.columns else { return hushed }
     let seen: Vec<u32> = []
@@ -146,18 +204,18 @@ fn Client.may_tell(mut c: Client, s: store.Store, mut w: store.Worker, e: expr.E
 
 priv fn all_allowed(mut r: catalog.Reader, s: store.Store, mut w: store.Worker, v: store.View, x: catalog.Session, needs: [Need]) fails { store.Stop, expr.Error } {
     for n in needs {
-        let who = if n.whom is .Some(id) { (r.role_at(s, mut w, v, x, id)? ?? fail catalog.denied("table", n.name)).who() } else { x.who(x.role) }
-        if who.is_super { continue }
-        let me = r.kin(s, mut w, v, who)?
+        let owner: Option<u32> = if n.reader is .Some(view) { .Some(r.owner_of(s, mut w, v, view)?) } else { .None }
+        let me = if owner is .Some(role) { r.kin_of(s, mut w, v, x, role)? } else { r.kin(s, mut w, v, x.who(x.role))? }
+        if me.is_super { continue }
         let may = r.rights_on(s, mut w, v, me, .Table, n.table)?
-        if n.all & ~may != 0 { fail catalog.denied("table", n.name) }
+        if n.all & ~may != 0 { fail catalog.denied(n.what, n.name) }
         if n.any & ~may == 0 { continue }
         let (some, sum) = (r.column_rights(s, mut w, v, me, n.table)?, may)
         for (_, bits) in some { sum |= bits }
-        if n.any & ~sum != 0 { fail catalog.denied("table", n.name) }
+        if n.any & ~sum != 0 { fail catalog.denied(n.what, n.name) }
         for (column, right) in n.columns {
             if may & right != 0 { continue }
-            if !some.any({ y => y.0 == column + 1 && y.1 & right != 0 }) { fail catalog.denied("table", n.name) }
+            if !some.any({ y => y.0 == column + 1 && y.1 & right != 0 }) { fail catalog.denied(n.what, n.name) }
         }
     }
 }

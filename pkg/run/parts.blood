@@ -9,12 +9,12 @@
 namespace run
 
 /// A statement whose names are known, but which isn't made yet.
-enum CheckedStatement { Query { query: expr.Checked }, Insert { insert: Box<CheckedInsert> }, Edit { edit: Box<CheckedEdit> } }
+enum CheckedStatement { Query { query: expr.Checked }, Insert { insert: Box<CheckedInsert> }, Edit { edit: Box<CheckedEdit> }, Combine { combine: Box<CheckedCombine> } }
 
 struct CheckedPart { shelved: expr.Shelved, statement: CheckedStatement }
 
 /// Checks a WITH in front of the whole statement, and answers with its parts.
-fn check_parts(mut b: expr.Binder, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, sources: Sources, mut set: Setting) -> Vec<CheckedPart> fails { expr.Error } {
+fn check_parts(mut b: expr.Binder, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, sources: catalog.Sources, mut set: Setting) -> Vec<CheckedPart> fails { expr.Error } {
     let out: Vec<CheckedPart> = []
     for id in b.withs_in_order(ast.with_of(stmt))? {
         match ast.with(id).query {
@@ -22,9 +22,9 @@ fn check_parts(mut b: expr.Binder, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, sources
             .Change { stmt: part } => {
                 let number = b.begin_change(id)?
                 b.check_withs(ast.with_of(part))?
-                let t = sources.target_of(ast, part)?
+                let (at, t, rows) = target_of(sources, ast, part)?
                 check_target(ast, part, t)?
-                let statement = check_change(mut b, ast, part, Shape.new(t)?, mut set)?
+                let statement = check_change(mut b, ast, part, aim_of(ast, part, at, t, rows, sources, mut set)?)?
                 let shelved = b.end_change(id, number, statement.returned())?
                 out.push(CheckedPart { shelved, statement })
             }
@@ -34,12 +34,12 @@ fn check_parts(mut b: expr.Binder, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, sources
 }
 
 /// The table that one of the parts changes.
-priv fn Sources.target_of(x: Sources, ast: sql.Ast, part: sql.Id<sql.Stmt>) -> catalog.Table fails { expr.Error } {
+priv fn target_of(x: catalog.Sources, ast: sql.Ast, part: sql.Id<sql.Stmt>) -> (sql.Id<sql.From>, catalog.Table, catalog.Rows) fails { expr.Error } {
     let .Some(target) = ast.target_of(part) else { fail unsupported("this statement in WITH", 0) }
     for y in x.all {
-        if y.at.at != target.at { continue }
+        if y.home != 0 || y.at.at != target.at { continue }
         match y.table {
-            .Ok(t) => return t.clone()
+            .Ok(t) => return (target, t.clone(), y.rows.clone())
             .Err(e) => fail e.clone()
         }
     }
@@ -47,12 +47,43 @@ priv fn Sources.target_of(x: Sources, ast: sql.Ast, part: sql.Id<sql.Stmt>) -> c
 }
 
 /// Checks a statement that changes rows. The binder is at a level of its own, where only the queries of its WITH are known.
-fn check_change(mut b: expr.Binder, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: Shape, mut set: Setting) -> CheckedStatement fails { expr.Error } {
+fn check_change(mut b: expr.Binder, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, move given: Aim) -> CheckedStatement fails { expr.Error } {
+    // What this one reads of its table, and not what another part does.
+    let before = std.mem.take(mut b.read)
+    let aim = given
+    if ast.target_of(stmt) is .Some(at) { aim.know(mut b, at)? }
+    let table = aim.table().id
+    let c = check_one(mut b, ast, stmt, move aim)?
+    let reads = reads_of(b.read, table)
+    for x in before.to_vec_cloned() { let _ = b.read.insert(x) }
+    c.reading(reads)
+}
+
+priv fn check_one(mut b: expr.Binder, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, move aim: Aim) -> CheckedStatement fails { expr.Error } {
     match ast.stmt(stmt) {
-        .Insert { insert } => .Insert { insert: Box.new(check_insert(mut b, ast, ast.insert(insert), target, mut set)?) }
-        .Update(u) => .Edit { edit: Box.new(check_update(mut b, ast, u, target)?) }
-        .Delete(d) => .Edit { edit: Box.new(check_delete(mut b, ast, d, target)?) }
+        .Insert { insert } => .Insert { insert: Box.new(check_insert(mut b, ast, ast.insert(insert), move aim)?) }
+        .Update(u) => .Edit { edit: Box.new(check_update(mut b, ast, u, move aim)?) }
+        .Delete(d) => .Edit { edit: Box.new(check_delete(mut b, ast, d, move aim)?) }
+        .Merge { merge } => .Combine { combine: Box.new(check_combine(mut b, ast, ast.merge(merge), move aim)?) }
         _ => fail unsupported("this statement", 0)
+    }
+}
+
+priv fn CheckedStatement.reading(move c: CheckedStatement, reads: bool) -> CheckedStatement {
+    match c {
+        .Query { query } => .Query { query }
+        .Insert { insert } => {
+            let own = move insert
+            .Insert { insert: Box.new(CheckedInsert { reads, ..own.take() }) }
+        }
+        .Edit { edit } => {
+            let own = move edit
+            .Edit { edit: Box.new(CheckedEdit { reads, ..own.take() }) }
+        }
+        .Combine { combine } => {
+            let own = move combine
+            .Combine { combine: Box.new(CheckedCombine { reads, ..own.take() }) }
+        }
     }
 }
 
@@ -61,11 +92,12 @@ priv fn CheckedStatement.returned(c: CheckedStatement) -> Option<expr.Targets> {
         .Query { .. } => .None
         .Insert { insert } => insert.view().returned.clone()
         .Edit { edit } => edit.view().returned.clone()
+        .Combine { combine } => combine.view().returned.clone()
     }
 }
 
 /// Makes it ready to run. `t` is the tree of its level.
-fn CheckedStatement.compile(move c: CheckedStatement, mut t: expr.Tree, ast: sql.Ast, sources: Sources, mut set: Setting) -> Plan fails { expr.Error } {
+fn CheckedStatement.compile(move c: CheckedStatement, mut t: expr.Tree, ast: sql.Ast, sources: catalog.Sources, mut set: Setting) -> Plan fails { expr.Error } {
     match c {
         .Query { query } => .Query(compile_query(query, mut t, set)?)
         .Insert { insert } => {
@@ -76,11 +108,15 @@ fn CheckedStatement.compile(move c: CheckedStatement, mut t: expr.Tree, ast: sql
             let own = move edit
             .Edit(own.take().compile(mut t, mut set)?)
         }
+        .Combine { combine } => {
+            let own = move combine
+            .Combine(own.take().compile(mut t, mut set)?)
+        }
     }
 }
 
 /// Makes the parts ready to run, and takes them out of the tree, so that whoever makes the statement itself doesn't meet them.
-fn compile_parts(move parts: Vec<CheckedPart>, mut t: expr.Tree, ast: sql.Ast, sources: Sources, mut set: Setting) -> Vec<Shelved> fails { expr.Error } {
+fn compile_parts(move parts: Vec<CheckedPart>, mut t: expr.Tree, ast: sql.Ast, sources: catalog.Sources, mut set: Setting) -> Vec<Shelved> fails { expr.Error } {
     let out: Vec<Shelved> = []
     if parts.is_empty() { return out }
     for p in move parts {
@@ -118,6 +154,7 @@ fn Plan.collect_shelves(mut p: Plan, move parts: Vec<Shelved>, count: u64) {
         .Query(q) => .Query(Query { shelves, ..q })
         .Insert(i) => .Insert(Insert { source: Query { shelves, ..i.source }, ..i })
         .Edit(e) => .Edit(Edit { shelves, ..e })
+        .Combine(c) => .Combine(Combine { shelves, ..c })
     }
 }
 
@@ -138,6 +175,11 @@ fn Plan.give_shelves(mut p: Plan, mut to: Vec<Shelved>) {
             let x = e
             x.give_shelves(mut to)
             .Edit(x)
+        }
+        .Combine(c) => {
+            let x = c
+            x.give_shelves(mut to)
+            .Combine(x)
         }
     }
 }
@@ -160,6 +202,11 @@ priv fn Plan.take_own(mut p: Plan) -> Vec<(u32, Handed)> {
             own = std.mem.take(mut x.own)
             .Edit(x)
         }
+        .Combine(c) => {
+            let x = c
+            own = std.mem.take(mut x.own)
+            .Combine(x)
+        }
     }
     own
 }
@@ -170,6 +217,7 @@ fn Plan.shelves(p: Plan) -> [Shelved] {
         .Query(q) => q.shelves
         .Insert(i) => i.source.shelves
         .Edit(e) => e.shelves
+        .Combine(c) => c.shelves
     }
 }
 

@@ -1,0 +1,147 @@
+/// MERGE through the library: with parameters, with little memory, and by many threads at once.
+namespace marrow
+
+test "MERGE takes parameters everywhere, with the type of what they're put beside, also when the plan is kept" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let (c, d) = (db.connect()?, db.connect()?)
+        defer c.close()
+        defer d.close()
+        let _ = c.run("create table t (a int primary key, b bigint default 5, c text); create table u (k int, v bigint); insert into t values (1, 10, 'x'), (2, 20, 'y')")?
+        let change = "merge into t using (select k, v from u union all select $1, $2::bigint) s on a = k and b > $3 when matched and v < $4 then delete when matched then update set b = $5 + v when not matched by source and c = $6 then update set c = $7 when not matched then insert values (k, $8, $9) returning merge_action(), old.b, t.*"
+        for i in 0i64..8 {
+            let got = c.query(change, [.Int4(1), .Int8(i), .Int8(5), .Int8(0), .Int8(100), .Text("y"), .Text("y"), .Int8(7), .Text("new")])?
+            std.test.assert_eq("round $i", shown(got), "UPDATE|${if i == 0 { 10 } else { 99 + i }}|1|${100 + i}|x/UPDATE|20|2|20|y")
+            std.test.assert_eq("tag $i", got.tag, "MERGE 2")
+            std.test.assert_eq("columns $i", std.text.join(got.columns.map { o => "${o.name} ${o.of.full_name(o.typmod)}" }, ", "), "merge_action text, b bigint, a integer, b bigint, c text")
+        }
+        let last: [types.Value] = [.Int4(3), .Int8(1), .Int8(5), .Int8(0), .Int8(100), .Text("x"), .Text("z"), .Int8(7), .Text("new")]
+        std.test.assert_eq("a new row", shown(c.query(change, last)?), "UPDATE|107|1|107|z/INSERT|-|3|7|new")
+        std.test.assert_eq("without RETURNING", asked(mut c, "merge into t using u on a = k when not matched by source and a > 1 then delete"), "MERGE 2")
+        // The plan goes when either table changes.
+        let _ = d.run("alter table t drop column c; alter table t add column c text default 'again'; insert into u values (9, 9)")?
+        std.test.assert_eq("a table changed", shown(c.query(change, last)?), "INSERT|-|9|7|new/INSERT|-|3|7|new")
+        let _ = d.run("drop table u")?
+        std.test.assert_eq("no source", match try c.query(change, last) { .Ok(_) => "it went through", .Err(e) => e.code.clone() }, "42P01")
+    }
+}
+
+test "MERGE finds out the types of its parameters and columns" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, b bigint, c varchar(9), d date)")?
+        let nothing: [types.Value] = [.Int4(1), .Null, .Null, .Null, .Null, .Null]
+        c.start("merge into t using (values ($1::int, 1.5)) s (k, v) on a = k when matched and d < $2 then update set b = $3, c = $4 when not matched by source and b > $3 then delete when not matched then insert (a, d) values (k, $5) returning merge_action(), t.*, v, $6 || c", nothing)?
+        std.test.assert_eq("a row", c.fetch()?, true)
+        let said = c.talk.client.promised()
+        std.test.assert_eq("parameters: ${std.text.join(said.params.map { x => x.full_name(-1) }, ", ")}", std.text.join(said.params.map { x => x.full_name(-1) }, ", "), "integer, date, bigint, character varying, date, text")
+        std.test.assert_eq("columns", std.text.join(said.outputs.map { o => "${o.name} ${o.of.full_name(o.typmod)}" }, ", "), "merge_action text, a integer, b bigint, c character varying(9), d date, v numeric, ?column? text")
+        c.cancel()
+    }
+}
+
+test "MERGE changes no system table, though stock lets it do nothing with one" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        for what in ["when matched then delete", "when matched then do nothing", "when not matched then insert default values"] { std.test.assert_eq(what, asked(mut c, "merge into pg_class using (values (1)) s (k) on relname = 'pg_class' $what"), "42501") }
+    }
+}
+
+test "MERGE of many rows takes the memory of a few" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, b text, n int default 0); create index on t (n); create table u (k int, v text); insert into t select g, repeat('t', 300) || g from generate_series(1, 20000) g; insert into u select g, repeat('u', 300) || g from generate_series(10001, 30000) g")?
+        let before = db.house.store.memory_used()
+        std.test.assert_eq("three ways", asked(mut c, "merge into t using u on a = k when matched and a % 2 = 0 then delete when matched then update set b = v, n = a when not matched by source and a % 2 = 1 then update set n = -a when not matched by source then delete when not matched then insert values (k, v, 1)"), "MERGE 30000")
+        std.test.assert_eq("what's there", asked(mut c, "select count(*), count(*) filter (where n = 1), count(*) filter (where n = -a), count(*) filter (where n = a), count(*) filter (where b = repeat('u', 300) || a), sum(a) from t"), "20000|10000|5000|5000|15000|350005000")
+        // Every row of the answer waits, with both sides in it.
+        std.test.assert_eq("rows that are given", asked(mut c, "with m as (merge into t using u on a = k when matched then update set b = v || '!' when not matched then insert values (k, v, 2) when not matched by source then delete returning merge_action() as w, old.b as x, new.b as y, u.v as z) select w, count(*), count(x), count(y), count(z) from m group by w order by w"), "DELETE|5000|5000|0|0/INSERT|5000|0|5000|5000/UPDATE|15000|15000|15000|15000")
+        std.test.assert_eq("a big transaction", asked(mut c, "merge into t using (select k, v from u order by v) s on a = k when matched then update set a = a + 100000"), "MERGE 20000")
+        std.test.assert_eq("its memory is given back", db.house.store.memory_used() <= before + (512 << 10), true)
+    }
+}
+
+test "values too big for the memory are refused in MERGE too, on either side" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 13 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, b text); insert into t values (1, 'x')")?
+        let refused: u64 = 0
+        for size in [1000u64, 100_000, 1_000_000, 2_000_000, 5_000_000, 9_000_000] {
+            for text in [
+                "using (select 1 as k, repeat('y', $size) as v) s on a = k when matched then update set b = v", "using (select 1 as k, repeat('y', $size) as v) s on a = k when matched then update set b = v || v returning old.b, new.b, v"
+                "using (select 2 as k, repeat('y', $size) as v) s on a = k when not matched then insert values (k, v || v) returning t.b || v, s", "using (select 1 as k, repeat('y', $size) as v) s on a = k when matched and v || b = 'x' then delete"
+                "using (select 2 as k) s on a = k when not matched by source and b <> repeat('y', $size) then update set b = repeat('z', $size) when not matched then insert values (k, repeat('y', $size))"
+            ] {
+                let got = try c.query("merge into t $text", [])
+                if got is .Err(e) {
+                    refused += 1
+                    std.test.assert_eq("$size: $text: ${e.message}", e.code, "53200")
+                }
+            }
+            std.test.assert_eq("it goes on", asked(mut c, "merge into t using (values (1), (2)) s (k) on a = k when matched and a = 1 then update set b = 'x' when matched then delete").starts_with("MERGE"), true)
+            std.test.assert_eq("as it was", asked(mut c, "select * from t"), "1|x")
+        }
+        std.test.assert_eq("some fit and some don't: $refused", refused > 3 && refused < 25, true)
+    }
+}
+
+const TILLS: u64 = 4
+const GOODS: u64 = 12
+
+/// Books amounts on goods, which appear with the first and go once nothing is left.
+fn book(db: Db, seed: u64) -> Result<(i64, u64), str> needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let (sum, done): (i64, u64) = (0, 0)
+    while done < 150 {
+        let (good, n) = (r.below(GOODS).to_i32(), r.below(9).to_i64() - 3)
+        let text = if r.below(4) == 0 {
+            "merge into stock t using (select $1::int as k, $2::bigint as v) s on t.a = s.k when matched and t.n + v = 0 then delete when matched then update set n = t.n + v when not matched and v <> 0 then insert values (k, v) returning coalesce(new.n, 0) - coalesce(old.n, 0)"
+        } else {
+            "merge into stock t using (select $1::int as k, $2::bigint as v) s on t.a = s.k when matched then update set n = t.n + v when not matched then insert values (k, v) returning coalesce(new.n, 0) - coalesce(old.n, 0)"
+        }
+        match try c.query(text, [.Int4(good), .Int8(n)]) {
+            .Ok(got) => {
+                if got.rows.len() > 1 { return .Err("${got.rows.len()} rows") }
+                if got.rows.len() == 1 && number(got, 0, 0) != n { return .Err("it says ${number(got, 0, 0)} for $n") }
+                sum += n
+                done += 1
+            }
+            // Someone else put the same goods there first.
+            .Err(e) => if e.code != "23505" { return .Err("${e.code} ${e.message}") }
+        }
+    }
+    .Ok((sum, done))
+}
+
+test "threads that book on the same rows with MERGE lose nothing" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 16, most_connections: TILLS + 1, lock_wait_ms: 60_000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table stock (a int primary key, n bigint not null)")?
+        let all = crew.Crew.new(TILLS)
+        let ends = std.tasks.for_n_bounded(TILLS, TILLS, { who =>
+            all.gather()
+            book(db, seed * 100 + who)
+        })
+        let sum: i64 = 0
+        for i in 0..TILLS { match ends[i] { .Ok(x) => sum += x.0, .Err(why) => std.test.assert_eq("thread $i: $why", "wrong", "") } }
+        std.test.assert_eq("all of it", asked(mut c, "select coalesce(sum(n), 0) from stock"), "$sum")
+    }
+}

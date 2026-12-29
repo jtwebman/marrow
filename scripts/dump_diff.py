@@ -309,6 +309,52 @@ def alterations(r, tables, keyed):
     return out
 
 
+def views(r, schemas, tables, types):
+    """Views of the tables, and of each other. What they read changes afterwards."""
+    out, known = [], [(t, [c for c, _ in columns]) for t, columns in tables if columns]
+    for i in range(r.choice([0, 1, 2, 4]) if known else 0):
+        full, columns = r.choice(known[-3:] + known)
+        some = r.sample(columns, r.randint(1, len(columns)))
+        alias = r.choice(["", " x", " as \"X y\""])
+        named = alias.replace(" as ", "").strip() or full.split(".", 1)[1]
+        k = r.random()
+        if k < 0.25:
+            text, names = "select * from %s%s" % (full, alias), columns
+        elif k < 0.45:
+            text, names = "select %s from %s%s where %s.%s is not null -- not all\n" % (", ".join("%s.%s" % (named, quoted(c)) for c in some), full, alias, named, quoted(columns[0])), some
+        elif k < 0.6:
+            text, names = "select %s from %s" % (", ".join("%s.%s" % (full, quoted(c)) for c in some), full), some
+        elif k < 0.7:
+            new = ["c%d" % j for j in range(r.randint(1, len(columns)))]
+            text, names = "select * from %s as x (%s)" % (full, ", ".join(new)), new + columns[len(new):]
+        elif k < 0.85:
+            other, theirs = r.choice(known)
+            both = [c for c in columns if c in theirs]
+            text = "select %s from %s a natural join %s b" % (", ".join(map(quoted, both)), full, other) if both and r.random() < 0.5 else "select x.*, (select count(*) from %s) as \"how Many\" from %s x" % (other, full)
+            names = both if "natural" in text else columns + ["how Many"]
+        else:
+            values = ["'01/02/2026'::date", "'2026-03-04 05:06'::timestamptz", "timestamp '05/06/2026'", "'{1 day,02:00}'::interval[]"]
+            text, names = "select %s as d, * from %s" % (r.choice(values), full), ["d"] + columns
+        if len(set(names)) != len(names):
+            names = ["n%d" % j for j in range(len(names))]
+            head = " (%s)" % ", ".join(names)
+        else:
+            head = ""
+            if r.random() < 0.2:
+                names = [r.choice("pqrs") + str(j) for j in range(len(names))]
+                head = " (%s)" % ", ".join(names)
+        name = quoted(r.choice(schemas)) + "." + quoted("view %d" % i if r.random() < 0.3 else "view%d" % i)
+        out.append("create view %s%s%s as %s" % (name, head, r.choice(["", "", " with (security_barrier)"]), text))
+        known.append((name, names))
+        if r.random() < 0.3:
+            out.append("comment on view %s is %s" % (name, literal(r.choice(NAMES))))
+    later = []
+    for full, columns in known:
+        if full not in [t for t, _ in tables] and r.random() < 0.3:
+            later.append("alter view %s rename column %s to %s" % (full, quoted(r.choice(columns)), quoted("new " + str(r.randint(1, 9)))))
+    return out, later
+
+
 def database(r):
     out = ["set timezone = '%s'" % r.choice(ZONES), "set datestyle = '%s'" % r.choice(ORDERS)]
     schemas = ["public"] + r.sample(["s", "Other one", "ünï"], r.choice([0, 0, 1, 2]))
@@ -371,7 +417,10 @@ def database(r):
                 out.append("select setval(pg_get_serial_sequence(%s, %s), %d)" % (literal(full), literal(c), r.randint(1, 60)))
         known.append((full, columns))
     out += altered_domains(r, schemas, types, made)
+    made_views, later = views(r, schemas, known, types)
+    out += made_views
     out += alterations(r, known, keyed) if known else []
+    out += later
     out += altered_types(r, schemas, types)
     for full, _ in made:
         out += use(r, full)
@@ -402,6 +451,10 @@ LOOKS = [
     """select n.nspname, t.typname, c.conname, c.convalidated, pg_get_constraintdef(c.oid), obj_description(c.oid, 'pg_constraint')
        from pg_constraint c join pg_type t on t.oid = c.contypid join pg_namespace n on n.oid = t.typnamespace where n.nspname <> 'information_schema' order by 1, 2, 3""",
 ]
+
+
+VIEWS = """select n.nspname, c.relname, coalesce(c.reloptions::text, ''), array_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod) order by a.attnum), obj_description(c.oid, 'pg_class') from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 where c.relkind = 'v' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' group by 1, 2, 3, c.oid order by 1, 2"""
 
 
 def clear(cur):
@@ -451,7 +504,7 @@ def main():
     seed, count, marrow = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
     first = psycopg.connect("host=127.0.0.1 user=postgres dbname=first options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
     second = psycopg.connect("host=127.0.0.1 user=postgres dbname=second options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
-    wrong = tables = indexes = lines = counts = refused = unsupported = 0
+    shown = wrong = tables = indexes = lines = counts = refused = unsupported = 0
     missing = collections.Counter()
     folder = "/tmp/dumps"
     os.makedirs(folder, exist_ok=True)
@@ -505,6 +558,13 @@ def main():
                 tables, lines = tables + 1, lines + len(a) - 1
                 if a != b:
                     faults.append("rows of %s: %r" % (name, [x for x in zip(a, b) if x[0] != x[1]][:3]))
+            seen, there = (cur.execute(VIEWS).fetchall() for cur in (first, second))
+            faults += ["the view here %r, there %r" % (x, y) for x, y in zip(seen, there) if x != y] + (["%d and %d views" % (len(seen), len(there))] if len(seen) != len(there) else [])
+            for x in seen if seen == there else []:
+                name = quoted(x[0]) + "." + quoted(x[1])
+                shown, a, b = shown + 1, rows(first, "(select * from %s)" % name), rows(second, "(select * from %s)" % name)
+                if a != b:
+                    faults.append("rows of the view %s: %r" % (name, [y for y in zip(a, b) if y[0] != y[1]][:3]))
             indexes += sum(s.startswith("create") and " index " in s[:20] for s in kept)
             # Changing a sequence with CACHE makes stock leave out what its session had set aside.
             for s, t in [(x[0], x[1]) for x in first.execute(LOOKS[4]).fetchall() if x[7] == 1]:
@@ -515,7 +575,7 @@ def main():
         if faults:
             wrong += 1
             print("--- %d\n%s" % (i, "\n".join(faults)))
-    print("%d databases with %d tables, %d indexes, %d rows and %d sequences: %d differ, %d refused, %d use what we don't support yet %s" % (count, tables, indexes, lines, counts, wrong, refused, unsupported, dict(missing.most_common(5)) or ""))
+    print("%d databases with %d tables, %d views, %d indexes, %d rows and %d sequences: %d differ, %d refused, %d use what we don't support yet %s" % (count, tables, shown, indexes, lines, counts, wrong, refused, unsupported, dict(missing.most_common(5)) or ""))
     sys.exit(1 if wrong or refused or lines < count or indexes < count or counts < count // 4 or unsupported * 10 > count else 0)
 
 
