@@ -1117,6 +1117,11 @@ def spelled_out(line, answer, named):
     return line
 
 
+def without_casts(text):
+    """What an expression says without the types that it names."""
+    return re.sub(r"::(double precision|character varying|\w+\.\w+|\w+)(\(\d+(,\d+)?\))?(\[\])?|[()]", "", text)
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
@@ -1152,6 +1157,10 @@ def allowed(statement, a, b, before, script):
         return "a value that no row asked for"
     if a.startswith(("err\t23514\tvalue for domain", "err\t23502\tdomain")) and re.sub(r"domain \S+ ", "", a) == re.sub(r"domain \S+ ", "", b) and " default " in script:
         return "a default of a domain is checked as a value of that domain, and not first of the one it's over"
+    if re.match(r"insert into \w+ \(", statement) and " default " in script and a.startswith(("err\t23514\tvalue for domain", "err\t23502\tdomain")) and b.startswith(("err\t22001", "err\t22003")):
+        return "the first of two mistakes"
+    if "pg_get_expr(adbin" in statement and "create domain" in script and a.startswith("ok") and without_casts(a) == without_casts(b):
+        return "a default that says the same with other casts"
     if statement.startswith("prepare ") and a == "ok\tPREPARE" and b.startswith("err\t22"):
         return "a constant that doesn't fit is told at PREPARE"
     if statement.startswith("prepare ") and a.startswith("err\t42704") and b.startswith("err\t42P01"):
