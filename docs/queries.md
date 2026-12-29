@@ -403,6 +403,9 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `SELECT nextval('s'), generate_series(1, 2)` | Takes three numbers and shows two | Takes two |
 | `CACHE` with more than 1 | Each session sets that many numbers aside, and leaves out those it doesn't use | It's kept and shown, but every session gets the next number. Memory holds more than that for all of them anyway |
 | A crash | May leave out up to 32 numbers of a sequence | May leave out up to 2,048 |
+| `(ARRAY[1 / a])[NULL]`, `json_extract_path(x, NULL)`: a constant null as a subscript or in a path, which makes the answer null | Works out the rest all the same, so a mistake in it is told | Doesn't, so it isn't told |
+| `x[1 / a]` where `x` is null | Doesn't look at the subscripts | Works them out, so a mistake in them is told |
+| `tz::date` and `tz::time` of the first instant of 4714 BC, in a time zone west of Greenwich | `4714-11-23 BC`, a date that it won't read back | `22008`, as for `tz::timestamp` |
 | `OVERRIDING USER VALUE` with several rows of `VALUES` | Works out the values that it then throws away | Doesn't, so a mistake in them isn't told |
 | A default names something that isn't a sequence, as in `nextval('some_table')` | Told with the first row | Told when the table is made |
 | A generated value would be worked out from a null that the row isn't allowed to have | The message shows the row with it or without it | It may be the other |

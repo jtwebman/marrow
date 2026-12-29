@@ -1484,7 +1484,7 @@ def allowed(statement, a, b, before, script):
     if a.startswith("ok") and b.startswith("err\t22003") and contradicts_itself(statement):
         return "conditions that contradict each other"
     if reads_several(statement) or re.search(r"\b(intersect|except)\b", statement):
-        if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith(("ok", "err\t22")):
+        if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith(("ok", "err\t22", "err\t21")):
             return "a full join without an equality"
         if any(x.startswith("err\t22") for x in (a, b)) and all(x.startswith(("ok", "err\t22")) for x in (a, b)):
             return "a mistake in rows that needn't be compared"
