@@ -830,7 +830,7 @@ Before step 5, because everything should work before we test connections and spe
 - status: doing
 - deps: S6-10
 - note: pgx and sqlx have types for them, and apps that log requests use `inet`.
-- note: written, and compared with stock on their own (`types-diff.sh`, `expr-diff.sh`, `KIND=networks scripts/sql-diff.sh`, "Network addresses" in `docs/queries.md`). Still to come before it's `done`: the full set. `inet_client_addr` needs `std.sys.Net.peer_addr`, which is a fix of ours in Blood.
+- note: written, and compared with stock on their own (`types-diff.sh`, `expr-diff.sh`, `KIND=networks scripts/sql-diff.sh`, "Network addresses" in `docs/queries.md`). Still to come before it's `done`: the full set. `inet_client_addr` and its kin work too, with `std.sys.Net.peer_addr`, a fix of ours in Blood.
 - do: the types with their text, binary and stored forms, order, operators and functions.
 - done when: `types-diff.sh` and `expr-diff.sh` find no difference with them among the types.
 
