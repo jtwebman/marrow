@@ -382,7 +382,9 @@ def is_known(statement, a, b, script):
     if " all tables " in statement and b.startswith("err\t0LP01\tgrant options cannot be granted back") and a.startswith("err\t42501"):
         return True
     # Whoever may give only rights that columns don't have can't revoke all in stock, because of a column that every table has.
-    if statement.startswith(("revoke ", "drop owned ")) and re.match(r'err\t42501\tpermission denied for column "tableoid"', a) and b.startswith(("ok\tREVOKE", "ok\tDROP OWNED")):
+    # With several tables, the next one may be refused here for a reason of its own.
+    of = re.match(r'err\t42501\tpermission denied for column "tableoid" of relation "(\w+)"', a)
+    if statement.startswith(("revoke ", "drop owned ")) and of and (b.startswith(("ok\tREVOKE", "ok\tDROP OWNED")) or re.match(rf'err\t42501\tpermission denied for table (?!{of[1]}\b)', b)):
         return True
     # Objects that a role has, or that would go along, are told in another order.
     if a.startswith("err\t2BP01") and lines(a) == lines(b):
