@@ -987,6 +987,12 @@ Before step 5, because everything should work before we test connections and spe
 - do: `OVER`, `WINDOW`, every frame, and the built-in functions.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with partitions that don't fit in memory.
 
+### S6-10h Composite types and ranges
+- status: todo
+- deps: S6-10
+- do: `CREATE TYPE .. AS (..)` as the type of columns, parameters and arrays, and the ranges, also with `CREATE TYPE .. AS RANGE`. Both are `0A000` until then. The type of a table's rows is in the system tables already, but has no array type of its own.
+- done when: the step "composite types and ranges" of `compat/pgx`, `npgsql`, `tokio-postgres` and `sqlx` gives the same as stock, and random values do too.
+
 ### S6-12 Serializable
 - status: todo
 - deps: S6-4
