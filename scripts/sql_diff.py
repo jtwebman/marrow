@@ -1208,6 +1208,8 @@ def changes_a_view(statement, a, b, script):
     twice, unset = "multiple assignments to same column", re.compile(r"cannot (insert into|update|merge into) column .* of view")
     if a.startswith("err") and " check option" in script and {"44000"} < {x[1], y[1]} <= {"44000", "23502", "23505", "23514"}:
         return "the first of two mistakes"
+    if a.startswith("err") and x[2].startswith(twice) and y[1][:2] in ("22", "23"):
+        return "the first of two mistakes"
     if a.startswith("err") and all(z[2].startswith(twice) or unset.match(z[2]) for z in (x, y)):
         return "the first of two mistakes"
     if y[2].startswith(twice) and "default" in statement:
@@ -1270,7 +1272,7 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes"
     if "pg_get_expr(adbin" in statement and "create domain" in script and a.startswith("ok") and without_casts(a) == without_casts(b):
         return "a default that says the same with other casts"
-    if statement.startswith("alter table") and a.startswith("err\t42") and b.startswith("err\t0A000\tcannot alter type of a column used by a view or rule"):
+    if statement.startswith("alter table") and a.startswith(("err\t42", "err\t22")) and b.startswith("err\t0A000\tcannot alter type of a column used by a view or rule"):
         return "the first of two mistakes"
     if statement.startswith("prepare ") and a == "ok\tPREPARE" and b.startswith("err\t22"):
         return "a constant that doesn't fit is told at PREPARE"
