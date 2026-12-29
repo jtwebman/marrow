@@ -641,8 +641,13 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3m What's left of rows as values
 - status: todo
 - deps: S6-3h
-- do: whole rows of `old` and `new` in `RETURNING`, `name(t)` as another way to write `t.name`, `UNION` and `CASE` of rows whose fields have different types, sorting rows by another collation, and the whole row of a full join that's inside another outer join. Each gets `0A000` or, for `name(t)`, `42883` until then. Columns that hold rows need types that people make (`CREATE TYPE .. AS (..)`), so they aren't part of this.
+- do: whole rows of `old` and `new` in `RETURNING`, `name(t)` as another way to write `t.name`, `UNION` and `CASE` of rows whose fields have different types, sorting rows by another collation, rows made in definitions (`Part.is_kept`: their shapes must be numbered with the statement's, and dumps must write them), and the whole row of a full join that's inside another outer join. Each gets `0A000` or, for `name(t)`, `42883` until then. Columns that hold rows need types that people make (`CREATE TYPE .. AS (..)`), so they aren't part of this.
 - done when: `KIND=whole` asks for them too and gives the same as stock.
+
+### S6-3n A query mustn't fail because there was more memory
+- status: todo
+- do: with 13 MB, `select table_name, column_name, is_updatable from information_schema.columns ..` after the statements of `THROUGH_CHANGED` (`pkg/marrow/through_tests.blood`) fails with `53200`, but works with 2 to 18 KB less. So something takes more where there's more, and doesn't give it back when the rest needs it. It needs about 1.8 MB beside 11.8 MB that are taken already. Find what takes it, and why a query about a few system tables needs that much.
+- done when: a test takes away a little more memory each time, and once a query fails it keeps failing.
 
 ### S6-3i Long values that a join hands on
 - status: doing
