@@ -6,10 +6,11 @@ ELEMENTS = {
     "bool": ["t", "f"], "int2": ["0", "1", "2", "-1", "32767"], "int4": ["0", "1", "2", "3", "7", "-1", "2147483647"], "int8": ["0", "1", "2", "3", "9223372036854775807"],
     "float8": ["0", "1", "1.5", "NaN", "1e308"], "float4": ["0", "1", "1.5", "NaN"], "numeric": ["0", "1", "1.0", "2.50", "NaN", "12345678901234567890.5"],
     "text": ["", "a", "abc", "b c", "null", "NULL", 'q"', "x,y", "{", "\\", "é", "a%"], "varchar": ["a", "abc", "b", ""], "bpchar": ["a", "a ", "abc", "b"], "name": ["a", "abc", "b"], "char": ["a", "b"],
+    "inet": ["1.2.3.4", "1.2.3.4/24", "::1"], "cidr": ["1.2.3.4/32", "1.2.3.0/24", "::/0"], "macaddr": ["08:00:2b:01:02:03", "00:00:00:00:00:00"], "macaddr8": ["08:00:2b:ff:fe:01:02:03", "01:02:03:04:05:06:07:08"],
     "timestamp": ["2020-01-01 00:00:00", "infinity"], "timestamptz": ["2020-01-01 00:00:00+00", "-infinity"], "uuid": ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "00000000-0000-0000-0000-000000000000"],
     "oid": ["0", "1", "4294967295"], "xid": ["0", "1"],
 }
-COLUMN = dict(int2="i2", int4="i4", int8="i8", float8="f8", numeric="num", text="txt", varchar="vc", bool="b", timestamp="ts", timestamptz="tz", uuid="u", bpchar="bp", float4="r4", oid="ob", name="nm", char="qc", xid="xd")
+COLUMN = dict(inet="ip", cidr="nt", macaddr="mc", macaddr8="m8", int2="i2", int4="i4", int8="i8", float8="f8", numeric="num", text="txt", varchar="vc", bool="b", timestamp="ts", timestamptz="tz", uuid="u", bpchar="bp", float4="r4", oid="ob", name="nm", char="qc", xid="xd")
 USUAL = ["int4"] * 6 + ["text"] * 5 + ["int8", "numeric", "varchar", "float8", "timestamptz", "uuid"]
 
 
