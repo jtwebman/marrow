@@ -1283,7 +1283,7 @@ def allowed(statement, a, b, before, script):
     # Two that change many rows of a table meet in the order in which each goes through them.
     if b.startswith("err\t40P01") and a.startswith("ok") and re.match(r"update|delete", statement) and " = " not in statement.partition(" where ")[2] and re.search(r"(?m)^@\d (update|delete)[^\n]*(<|>|[a-z] *$)", script):
         return "rows are taken in another order"
-    if a.startswith("err\t40P01") and b.startswith("ok") and (re.match(r"update .* from |delete .* using ", without_with(statement)) or has_parts(statement)) and someone_is_halfway(before, script):
+    if a.startswith("err\t40P01") and b.startswith("ok") and (re.match(r"update .* from |delete .* using ", without_with(statement)) or has_parts(statement) or re.search(r"\bfor (update|no key update|share|key share)\b", statement)) and someone_is_halfway(before, script):
         return "rows are taken in another order"
     if a == "waits" and b.startswith("ok") and (re.match("update|delete", without_with(statement)) or has_parts(statement)) and holds_what_it_passed_over(before, script):
         return "a row that no longer fitted after a wait stays locked"
