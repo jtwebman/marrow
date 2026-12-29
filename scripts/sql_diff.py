@@ -1010,6 +1010,19 @@ def equal_intervals(statement, a, b):
     return a.startswith("ok") and b.startswith("ok") and rows[0] == rows[1]
 
 
+def mixes_up_groups(statement, a, b):
+    """Whether they only differ in which cells are null, where a query has grouping sets of several COALESCEs of one column.
+    Stock makes the column itself of each if it can't be null."""
+    sets = re.search(r"\bgroup by .*\b(cube|rollup|grouping sets) *\(.*", statement)
+    if not sets or not (a.startswith("ok") and b.startswith("ok")):
+        return False
+    columns = re.findall(r"\bcoalesce\(([a-z0-9_.]+),", sets[0])
+    x, y = [z.split("\t|\t") for z in (a, b)]
+    if len(columns) == len(set(columns)) or x[0] != y[0] or len(x) != len(y):
+        return False
+    return all(p == q or "\\N" in (p, q) for r, s in zip(x[1:], y[1:]) for p, q in zip(r.split("\t"), s.split("\t")))
+
+
 def cuts_equal_numbers(statement, a, b):
     """Whether they only differ in how many zeros some numbers end with, where a limit leaves some of several that are equal."""
     if not re.search(r"\border by\b.*\b(limit|offset)\b", statement) or not (a.startswith("ok") and b.startswith("ok")):
@@ -1336,10 +1349,12 @@ def allowed(statement, a, b, before, script):
         return "a key that's too long"
     if "Perhaps you misplaced ORDER BY" in a and a.split("\t")[:3] == b.split("\t")[:3]:
         return "a hint about ORDER BY in an aggregate"
+    if mixes_up_groups(statement, a, b):
+        return "stock takes two COALESCEs of a column that's never null for one in grouping sets"
     if cuts_equal_numbers(statement, a, b):
         return "which of several equal numbers a limit leaves"
     # How a query in a WITH may read itself is checked before anything else there.
-    in_rounds = re.compile(r"err\t(42P19\trecursive reference|0A000\t(mutual recursion|\S.* in a recursive query is not implemented))")
+    in_rounds = re.compile(r"err\t(42P19\trecursive (reference|query)|0A000\t(mutual recursion|\S.* in a recursive query is not implemented))")
     if "with recursive " in statement and in_rounds.match(a) and b.startswith(("err\t42", "err\t0A000")):
         return "the first of two mistakes in a WITH"
     if re.match(r"err\t42P10\ttable \S+ has \d+ columns available", a) and b.startswith(("err\t42702", "err\t42703")):
