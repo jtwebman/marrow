@@ -66,7 +66,7 @@ Only programs on the same computer can connect until someone has a password. [Ho
 
 - **Tables** with primary keys, foreign keys (every `ON DELETE` and `ON UPDATE` action), unique and check rules, defaults, numbers that count up (`serial`, identity, sequences) and generated columns.
 - **Changing tables:** `ALTER TABLE` adds, drops and renames columns, changes their types, defaults and `NOT NULL`, adds, validates and drops foreign keys, check and unique rules, and moves tables between schemas. Others go on reading meanwhile. `COMMENT ON` works too.
-- **[Views](docs/views.md)** that go on meaning the same when tables and columns are renamed or added.
+- **[Views](docs/views.md)** that go on meaning the same when tables and columns are renamed or added. `INSERT`, `UPDATE`, `DELETE` and `MERGE` work through simple ones, also with `WITH CHECK OPTION`.
 - **Indexes** on columns and expressions, unique, partial and with `INCLUDE`. Queries, joins and changes pick the one that helps most. Paging with `(created_at, id) < ($1, $2)` starts right at the page.
 - **`SELECT`** with every kind of join, `WHERE`, `GROUP BY` (also `ROLLUP`, `CUBE` and `GROUPING SETS`), `HAVING`, `DISTINCT`, aggregates such as `count(DISTINCT ..)`, `string_agg(.. ORDER BY ..)`, `array_agg`, `json_agg`, `bool_or` and `stddev`, `UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY` and `LIMIT`, `WITH` (also `RECURSIVE`), and subqueries in `FROM` (also `LATERAL`), `WHERE`, `IN`, `EXISTS`, `ANY` and anywhere else a value goes, also in statements that change rows, statements in `WITH` that change rows (`WITH gone AS (DELETE .. RETURNING ..) INSERT ..`), rows compared as in `(a, b) IN ((1, 2), (3, 4))`, whole rows as values (`json_agg(t)`, `row_to_json(t)`, `(t).name`), window functions with every frame (`rank() OVER (PARTITION BY ..)`, `lag`, running totals), functions that give rows (`unnest`, `generate_series`, `jsonb_array_elements`, `jsonb_to_recordset` ..); `INSERT` (also `ON CONFLICT`, with `DO SELECT` too), `UPDATE`, `DELETE`, `MERGE` and `RETURNING`.
 - **Types:** numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, enums that you make with `CREATE TYPE` and change with `ALTER TYPE` ([how they work](docs/types.md)), and arrays of all of them, with about 450 of Postgres's functions, such as `to_char` with all its patterns, and their operators.
@@ -77,10 +77,10 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **`LISTEN` and `NOTIFY`,** sent once the change is on disk, in the order of the commits ([more](docs/notify.md)).
 - **Prepared statements,** as drivers make them and with `PREPARE` and `EXECUTE` ([how they work](docs/prepared.md)), and **cursors** for results that are too big to hold: `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `SCROLL` and `WITH HOLD` ([more](docs/cursors.md)).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL, which stock Postgres can load too.
-- **Users, passwords and rights:** `CREATE USER .. PASSWORD ..` with SCRAM, `GRANT` and `REVOKE` for tables, columns, sequences, schemas and types, and roles in roles, as in Postgres ([Rights](docs/server.md#rights)). Rules about rows (`CREATE POLICY`) let each customer of an app see only their own ([how](docs/server.md#rules-about-rows)). Views aren't there yet, and neither is TLS.
+- **Users, passwords and rights:** `CREATE USER .. PASSWORD ..` with SCRAM, `GRANT` and `REVOKE` for tables, columns, sequences, schemas and types, and roles in roles, as in Postgres ([Rights](docs/server.md#rights)). Rules about rows (`CREATE POLICY`) let each customer of an app see only their own ([how](docs/server.md#rules-about-rows)). TLS isn't there yet.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** `IGNORE NULLS` in window functions, domains, changing rows through a view, TLS, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** `IGNORE NULLS` in window functions, domains, materialized views, TLS, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 
