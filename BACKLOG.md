@@ -431,6 +431,12 @@ None right now.
 - deps: none
 - note: a recursion that changes more than 256 places has them cut short, and Blood then took a value that owns all it holds for something borrowed. Fixed in our fork with a test (`own-truncated-owned-writes`), and told on anomalyco/blood#8553, where someone else had met it. Groups fetch their own rows again, as first written.
 
+### S0-J Reading through what a call returned copies nothing
+- status: doing
+- deps: S0-C
+- do: in Blood, `rows(x)[i] == "y"`, `rows(x)[i].name.len()` and `whole(r).name.len()` each copied the whole text, and `.clone()` of one copied it twice, on 0.0.26 too. Our branch `lend-through-calls` lends them instead. Left: a list inside what the call returned (`whole(r).cells[0].len()`), where nothing proves yet that the list stays as it is between fetching the element and its use.
+- done when: none of these copies, reads that need their copy still have it, both are tested in Blood's suite, there's an issue with the diff, the fix is on the fork's `marrow` branch, and Marrow's queries are measured before and after.
+
 ### S0-B Fix what we worked around in Blood
 - status: todo
 - deps: S0-C
