@@ -1386,6 +1386,8 @@ def allowed(statement, a, b, before, script):
         return "the first of several rows that can't be"
     if "merge into " in statement and "create policy" in script and x[0] == y[0] == "err" and all(z[1] in ("23505", "21000") or z[1] == "42501" and " row violates row-level security policy" in z[2] for z in (x, y)):
         return "the first of several rows that can't be"
+    if "merge into " in statement and "create policy" in script and "waits" in (a, b) and any(re.match(r"err\t42501\t\w+ row violates row-level security policy", z) for z in (a, b)) and re.search(r"(?m)^(@\d )?begin", script):
+        return "either a row that's waited for or one that can't be is first"
     if " references " in script and a.startswith("err\t23503") and b == "waits" and re.search(r"\n(@\d )?(create|drop) index", script):
         return "the first of two tables it refers to"
     if a == "waits" and b.startswith("ok") and statement.startswith(("insert", "update")) and re.search(r" references \w+ \(b\)", script) and re.search(r"(?m)^@\d update \w+ set a = ", script):
