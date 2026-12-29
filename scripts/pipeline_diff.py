@@ -304,8 +304,12 @@ def reason(a, b, show):
         return "a portal that VACUUM ended"
     if x.startswith("D ") and y.startswith("E C55000 | Mportal") and any("returning" in s for s in show) and any("fetch" in s for s in show):
         return "a FETCH from a portal that changes rows and has not run"
-    if x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL"):
-        return "a second DISCARD ALL in a pipeline"
+    if any(m.startswith("C b'DISCARD ALL") for m in a[:at]) and (x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL") or x.startswith("C b'VACUUM") and y.startswith("E C25001 | MVACUUM")):
+        return "DISCARD ALL or VACUUM after DISCARD ALL in a pipeline"
+    if x.startswith("E C55000 | Mportal") and y.startswith("E C25P02"):
+        return "a portal that a failure left behind"
+    if x.startswith("E C34000 | Mcursor") and y.startswith("n ") and any("fetch" in s or "move" in s for s in show):
+        return "what a prepared FETCH gives whose cursor is gone"
     # Stock read the statement while the table was there, and looks for it by its number once it runs.
     if x.startswith("E CXX000 | Mcould not open relation with OID") and y.startswith("E C42P01 | Mrelation"):
         return "a table that was dropped before the statement ran"

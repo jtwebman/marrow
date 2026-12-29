@@ -1,7 +1,9 @@
 """Compares what a program printed with stock and with Marrow, step by step.
 
-report.py NAME FOLDER    FOLDER has {stock,marrow}.{txt,log}. Writes {stock,marrow}.sql there and prints a line per step.
-The steps that are the same go to `same` there, the rest to `others`.
+report.py NAME FOLDER    FOLDER has {stock,marrow}.{txt,log}, and {stock,marrow}.tables.{txt,log} of the tools that look at
+                         tables. Writes {stock,marrow}.sql there and prints a line per step.
+The steps that are the same go to `same` there, the rest to `others`. A step can be the same though the library was told
+something else, so it also prints which queries gave another number of rows.
 """
 import json
 import re
@@ -11,21 +13,30 @@ name, folder = sys.argv[1], sys.argv[2]
 HEAD = re.compile(r"step (.+?): (.*)")
 
 
+PARTS = {"": "", ".tables": "tables: "}
+
+
 def steps(server):
-    found, now = {}, None
-    with open(f"{folder}/{server}.txt", encoding="utf-8", errors="replace") as f:
-        for line in f.read().splitlines():
-            head = HEAD.fullmatch(line)
-            if head:
-                now = found.setdefault(head[1], [head[2]])
-            elif now is not None:
-                now.append(line)
+    found = {}
+    for part, title in PARTS.items():
+        now = None
+        with open(f"{folder}/{server}{part}.txt", encoding="utf-8", errors="replace") as f:
+            for line in f.read().splitlines():
+                head = HEAD.fullmatch(line)
+                if head:
+                    now = found[title + head[1]] = [head[2]]
+                elif now is not None:
+                    now.append(line)
     return found
 
 
 def statements(server):
-    with open(f"{folder}/{server}.log", encoding="utf-8") as f:
-        found = [json.loads(line) for line in f]
+    found = []
+    for part, title in PARTS.items():
+        with open(f"{folder}/{server}{part}.log", encoding="utf-8") as f:
+            for line in f:
+                one = json.loads(line)
+                found.append({**one, "step": title + one["step"]})
     with open(f"{folder}/{server}.sql", "w", encoding="utf-8", newline="\n") as out:
         last = None
         for one in found:
@@ -42,8 +53,17 @@ def statements(server):
     return found
 
 
+def counts(all):
+    """How many rows each query of a step gave first."""
+    found = {}
+    for one in all:
+        if "error" not in one:
+            found.setdefault((one["step"], one.get("sql"), json.dumps(one.get("params"))), [r["count"] for r in one.get("results", [])])
+    return found
+
+
 stock, marrow = steps("stock"), steps("marrow")
-statements("stock")
+wanted = counts(statements("stock"))
 said = statements("marrow")
 same = []
 for step, want in stock.items():
@@ -71,6 +91,9 @@ for step, want in stock.items():
             if line not in seen:
                 seen.add(line)
                 print(line)
+for key, n in counts(said).items():
+    if wanted.get(key, n) != n:
+        print(f"{name} | {key[0]} | ROWS stock {wanted[key]}, marrow {n}\n      {' '.join((key[1] or '').split())[:400]}")
 print(f"{name}: {len(same)} of {len(stock)} steps the same")
 with open(f"{folder}/same", "w", encoding="utf-8", newline="\n") as f:
     f.writelines(f"{name} | {step}\n" for step in same)

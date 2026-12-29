@@ -1,4 +1,4 @@
-import { cpSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { aliasedTable, and, arrayContains, asc, avg, between, count, desc, eq, exists, gt, gte, ilike, inArray, isNotNull, like, lt, max, or, sql, sum, TransactionRollbackError } from 'drizzle-orm';
 import { union } from 'drizzle-orm/pg-core';
 import postgres from 'postgres';
@@ -24,6 +24,18 @@ const kit = (command, env = {}, ...more) => {
   Object.assign(process.env, env);
   return tool('npx', 'drizzle-kit', command, ...more);
 };
+
+/**
+ * What the tool makes of the tables that are there, line by line in order of the alphabet, and names in lists too: it reads
+ * tables and the columns of keys without ORDER BY. The names of its files are made by chance.
+ */
+function pulled() {
+  kit('pull', { OUT: '/tmp/pulled' });
+  const inOrder = (line) => line.replace(/([({[])([^(){}[\]]*,[^(){}[\]]*)([)}\]])/g, (_, open, names, close) => open + names.split(',').map((n) => n.trim()).sort().join(', ') + close);
+  for (const kind of ['.ts', '.sql'])
+    for (const name of readdirSync('/tmp/pulled').filter((n) => n.endsWith(kind)).sort())
+      readFileSync(`/tmp/pulled/${name}`, 'utf8').split('\n').map((l) => inOrder(l).trim()).filter((l) => l).sort().forEach((l) => show(l));
+}
 
 /** The migrations up to number `last` in a folder of their own. */
 function upTo(last) {
@@ -203,7 +215,7 @@ main({
 
   async tools() {
     await step('drizzle-kit push', () => kit('push', { SCHEMA: './schema2.ts' }, '--force'));
-    await step('drizzle-kit pull', () => kit('pull', { OUT: '/tmp/pulled' }));
+    await step('drizzle-kit pull', pulled);
   },
 
   async schema() {
@@ -211,7 +223,7 @@ main({
     await step('drizzle-kit migrate', () => kit('migrate', { OUT: upTo(1) }));
     await step('drizzle-kit migrate, one more', () => kit('migrate', { OUT: upTo(2) }));
     await step('drizzle-kit migrate, nothing to do', () => kit('migrate'));
-    await step('drizzle-kit pull', () => kit('pull', { OUT: '/tmp/pulled' }));
+    await step('drizzle-kit pull', pulled);
     await step('drizzle-kit push, nothing to do', () => kit('push', { SCHEMA: './schema2.ts' }, '--force'));
     await emptied();
     await step('drizzle-kit push, into an empty database', () => kit('push', { SCHEMA: './schema.ts' }, '--force'));
