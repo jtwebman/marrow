@@ -1449,6 +1449,8 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes in several rows"
     if x[0] == "err" and x[:3] == y[:3] and x[1] in ("42P10", "42803", "42846") and x[-1] != y[-1]:
         return "where in a query a mistake is"
+    if re.match(r"err\t42883\toperator does not exist: [\w ]+\[\] = [\w ]+\[\]\t", a) and b.startswith("ok") and re.search(r"\bin \(", statement):
+        return "arrays of different types in an IN"
     if a.startswith("ok") and b.startswith("err\t42P22"):
         return "a comparison without a collation, though no row gets there"
     if a.startswith("err\t42P17") and b.startswith("err\t42P07") and re.match("create .*index", statement):
