@@ -130,6 +130,9 @@ def stock(seed, count, program, rules, save):
             name = place + "-u-" + ("" if kind == "standard" else f"co-{kind}-") + "kk-true"
             name += "".join("-" + x for x in more.split("-") if x)
             texts = texts_for(rng, own, count)
+            # A search takes l and a middle dot for two since CLDR-19476, which stock's ICU is too old for.
+            if kind.startswith("search") and not save:
+                texts = [t for t in texts if not set(t) & set("\u00b7\u0387\u013f\u0140")]
             rule = ", rules='[normalization on]" + given.replace("'", "''") + "'" if given else ""
             script = f"set client_min_messages=error; set icu_validation_level=disabled; drop collation if exists x; create collation x (provider=icu, locale='{'und-u-kk-true' if given else name}'{rule}, deterministic=false);\n"
             script += "create temp table t (i int, c text collate x);\ncopy t from stdin;\n"

@@ -195,6 +195,8 @@ None right now.
 - done when: with the disk full at any write, nothing traps or is lost, reads, commits, rollbacks and deletes still work, a restart works, and changes go on once there's room.
 - note: works; `docs/storage.md`, "Disk space" (R16, R32 to R36), and `room.blood`. A change calls `Store.start(rank)` first and `done` after. `Stop.NoRoom { rank }` means `make_room` on the writer thread, `HistoryFull { rank }` means `spill(rank)` on a helper; if those fail with a full disk it's `53100`. A new database takes 9 MB, and 11 after its first change (it was 1). One transaction can't delete more than 2 MB of old rows on a full disk. The crash sweeps take two to three times as long, because every opening writes zeros. Passed on Windows and Linux; waits for the Mac.
 
+- found 2026-12-29 by a random run (seed 700019): a new database whose disk was full before its files ever grew could refuse a delete with 30 slots free. The list of page numbers jumped to 1,024 with the first page, and that length says how many map pages a checkpoint may write. Now it's as long as the highest number ever used.
+
 ### S2-8d Replay looked for old versions that were gone
 - status: done
 - deps: S2-8b
@@ -1042,6 +1044,20 @@ Before step 5, because everything should work before we test connections and spe
 - do: What `psql`'s `\d` family, `pg_dump`, SQLAlchemy, Django and the apps of S4-2d ask for. `EXPLAIN` shows our own plans.
 - done when: each of those runs its own checks or migrations against Marrow.
 
+### S6-14c `EXPLAIN`, also of a prepared statement and as JSON
+- status: todo
+- deps: S6-14
+- do: `EXPLAIN` of our own plans as text and with `FORMAT JSON`, also `EXPLAIN .. EXECUTE name(..)`. About 4 to 6 days for a person. A plan is compiled programs and places of columns, so nothing keeps what a column is called or how an expression was written: each kind of step (`pkg/run/steps.blood`) and each statement that changes rows needs its output as text.
+- note: sqlx sends `EXPLAIN (VERBOSE, FORMAT JSON) EXECUTE sqlx_s_1(NULL, NULL)` for `query!`, `cargo sqlx prepare` and `describe`, and gives up when it fails. It reads `Join Type`, `Parent Relationship`, `Output` and `Plans`: a column of the top `Output` may be null if the same text is in the `Output` of a `Full` join or of the `Inner` child under a `Left` or `Right` one. An `Output` that's wrong or left out makes it say "never null" of a column that can be, so don't answer for some kinds of statements only.
+- done when: sqlx's steps "describe" and "queries checked while compiling" (`compat/sqlx`) give the same as stock, also for left, right and full joins, and random plans show each step's columns as they are.
+
+### S6-14d `DO` with PL/pgSQL
+- status: todo
+- deps: S6-14
+- do: anonymous blocks in PL/pgSQL, properly: variables, IF, loops, PERFORM, INTO, EXECUTE, RAISE, blocks with EXCEPTION, each a savepoint. Nothing that only knows one tool's text. Until then `DO` is `0A000`.
+- note: `dotnet ef database update` and `Migrate()` of Entity Framework Core (Npgsql) send one before the first migration, in a transaction that has begun with READ COMMITTED, so no migration of theirs runs without it: `DO $EFHistory$ BEGIN IF pg_catalog.to_regclass('"__EFMigrationsHistory"') IS NULL THEN BEGIN CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (migration_id character varying(150) NOT NULL, product_version character varying(32) NOT NULL, CONSTRAINT pk___ef_migrations_history PRIMARY KEY (migration_id)); EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL; END; PERFORM 1 FROM pg_catalog.pg_class LIMIT 1; END IF; END $EFHistory$`.
+- done when: `compat/efcore` gives the same as stock, and random blocks do too.
+
 ### S6-14b `ltree`: paths in a tree
 - status: todo
 - deps: S6-4, S4-3g
@@ -1145,6 +1161,14 @@ After step 6. No benchmarks and no connection tests before it.
 - deps: S0-B
 - do: `std.sys.Fs` can't tell how much room is left on a disk (anomalyco/blood#3692). Add it in our fork, and warn once less than a settable part is free.
 - done when: the server warns before a file can't grow, tested with a pretend disk that fills up, on Windows, Linux and the Mac.
+
+### S2-8f Pages that stay nearly empty
+- status: todo
+- deps: S2-8b
+- do: a page that's nearly empty is merged with the one beside it only if that one is in memory and changed pages have room just then (`Store.try_tidy`). Otherwise nobody tries again, and `VACUUM` does nothing. In a table four times the size of the cache, 26 rows of 2,535 were left after a delete, all cleaned up, and they kept 499 of 513 pages. With the whole table in memory the pages went. Nothing is lost, and new rows with keys in between use them, but the file doesn't get room for others.
+- why it matters: a job queue, a table of sessions or a log with a retention time adds rows at the end and deletes them at the front, all day. If such a table is larger than the cache and its pages don't come back, the file grows for ever though the table stays small. First measure exactly that, then remember which pages were passed over and merge them when there's time.
+- to see it: in `pkg/store/full_tests.blood`, "however many pages there are or were, a disk that gets full leaves room for deletes" has memory for the whole table (`40 * MIN_FRAMES`). With `2 * MIN_FRAMES` it fails at `s.pages() < most / 4`.
+- done when: deleting nearly all of a table many times the size of the cache frees nearly all its pages, on a full disk too, without slowing down who deletes.
 
 ### S4-1j Cleaning that meets a damaged page
 - status: todo
