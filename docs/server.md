@@ -72,6 +72,10 @@ A user that isn't a superuser may do with their own tables what they like, and w
 - **As long as nobody has a password, rights protect nothing** from programs on this computer, since they can log in by any name. The same goes for whoever can open the file: the library, `marrow app.db` and `marrow dump` are always the owner. They don't log in, so settings of a user or the database don't count there. A program that uses the library can hold itself back with `SET ROLE`.
 - **A bit stricter than Postgres:** a query in `WITH` that nobody reads takes its rights too. In a transaction that keeps to an old snapshot, `USAGE` on a schema goes by that snapshot, and all else by what's true now.
 
+### Rules about rows
+
+`CREATE`, `ALTER` and `DROP POLICY` work, and `pg_policy` shows them, but **they don't hold yet**: `ENABLE ROW LEVEL SECURITY` is refused (`0A000`) until every query goes by them. A rule can't have a query in it yet, nor a sequence or a name as `regclass`.
+
 ### For whoever adds a feature
 
 Forgetting a check should be a refusal and not a hole, so there are few places to ask:
