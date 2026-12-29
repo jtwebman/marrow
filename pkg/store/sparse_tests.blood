@@ -1,0 +1,577 @@
+/// Rows come at one end and go at the other, in a table that's bigger than memory. Its pages have to come back.
+namespace store
+
+/// A queue: which rows there are after each transaction, and what the next one does.
+priv struct Intake {
+    priv r: std.rand.Rng
+    /// Whether keys go up, as in a table with a counter. Otherwise they're all over the place, as in an index.
+    priv in_order: bool
+    /// The rows, oldest first.
+    priv rows: Vec<u64>
+    priv added: u64
+    priv commits: u64
+}
+
+priv struct Deal { priv adds: Vec<u64>, priv takes: Vec<u64>, priv commits: bool }
+
+priv const QUEUE_ROW: u64 = 600
+priv const INTAKE_BATCH: u64 = 30
+
+priv fn Intake.new(script: u64) -> Intake { Intake { r: std.rand.seeded(script), in_order: script % 2 == 0, rows: [], added: 0, commits: 0 } }
+
+priv fn Intake.new_key(mut q: Intake) -> u64 {
+    q.added += 1
+    let n = q.added
+    10_000 + if q.in_order { n } else { std.hash.mix64(n) >> 20 << 16 | n }
+}
+
+/// Adds rows until there are `full`. Then it's a queue: as many go as come, by turns or many at once.
+priv fn Intake.next_deal(mut q: Intake, full: u64) -> Deal {
+    let d = Deal { adds: [], takes: [], commits: true }
+    let kind = if q.rows.len() < full { 0 } else { 1 + q.r.below(6) }
+    let (adds, takes) = match kind {
+        0 | 1 => (INTAKE_BATCH, 0u64)
+        2 | 3 => (0u64, INTAKE_BATCH)
+        4 => (INTAKE_BATCH, q.rows.len() - INTAKE_BATCH)
+        _ => (2 * INTAKE_BATCH, 2 * INTAKE_BATCH)
+    }
+    d.commits = kind != 5
+    for _ in 0..adds { d.adds.push(q.new_key()) }
+    // Jobs end in about the order they came.
+    let left = q.rows.clone()
+    for _ in 0..takes { d.takes.push(left.remove(if kind == 3 { q.r.below(std.num.min(left.len(), 3 * INTAKE_BATCH)) } else { 0 }) ?? 0) }
+    if d.commits {
+        q.commits += 1
+        q.rows = left
+        for key in d.adds { q.rows.push(key) }
+    }
+    d
+}
+
+priv fn Intake.at(script: u64, commits: u64, full: u64) -> Intake {
+    let q = Intake.new(script)
+    while q.commits < commits { let _ = q.next_deal(full) }
+    q
+}
+
+/// Does what the queue says next. Returns its commit's number once that's safe.
+priv fn Hands.deal(mut h: Hands, s: Store, mut q: Intake, full: u64) -> Option<u64> needs { std.sys.Fs } fails { Error, Stop } {
+    let d = q.next_deal(full)
+    let x = Txn.new()
+    for key in d.adds { assert do_write(s, mut h.pw, mut h.w, mut x, TREE, key, .Insert { body: row_of(key, QUEUE_ROW) })? is .Done }
+    for key in d.takes { assert do_write(s, mut h.pw, mut h.w, mut x, TREE, key, .Delete)? is .Done }
+    if !d.commits {
+        h.roll_back(s, mut x)?
+        return .None
+    }
+    let count = row_of(q.commits, 16)
+    let what: Write = if q.commits == 1 { .Insert { body: count } } else { .Update { body: count } }
+    assert do_write(s, mut h.pw, mut h.w, mut x, TREE, COUNTER, what)? is .Done
+    h.commit(s, mut x)?
+    .Some(q.commits)
+}
+
+/// What's wrong with the store, whose transactions are all over and cleaned up after.
+priv fn queue_wrong(s: Store, mut pw: PageWriter, q: Intake) -> Option<str> needs { std.sys.Fs } fails { Error, Stop } {
+    let pairs = all_pairs(s, mut Worker.new(4096, 4), mut pw, TREE, .Up)?
+    let pages = audit_rows(s, mut pw, TREE, pairs)?.pages.len()
+    if pages != s.pages() { return .Some("${s.pages()} pages count as used, not $pages") }
+    let want: Vec<(Vec<u8>, Vec<u8>)> = []
+    for key in q.rows { want.push((story_key(key), row_of(key, QUEUE_ROW))) }
+    if q.commits > 0 { want.push((story_key(COUNTER), row_of(q.commits, 16))) }
+    want.sort_by { a, b => a.0.cmp(b.0) }
+    if want.len() != pairs.len() { return .Some("${pairs.len()} rows, not ${want.len()}") }
+    for i in 0..want.len() {
+        let settled: Vec<u8> = []
+        if pairs[i].key != want[i].0 || (try row.push_with_change(pairs[i].value, .None, mut settled)).is_err() || settled != want[i].1 { return .Some("row $i is another one") }
+    }
+    .None
+}
+
+/// Whether every slot has one owner, and each page in use has a slot. For right after opening what a checkpoint left.
+priv fn places_wrong(s: Store, pw: PageWriter) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let wrong = slots_wrong(s.pager, pw)?
+    if !wrong.is_empty() { return .Some(std.text.join(wrong, "; ")) }
+    if pw.slots.taken.used() != pw.slots.live.used() { return .Some("${pw.slots.taken.used()} slots are taken, but ${pw.slots.live.used()} are used") }
+    let per = entries_per_page(s.pager.file.page_size)
+    let pages: u64 = 0
+    for index in 0..s.numbers.with({ mut n => n.len() }) / per + 1 {
+        match s.pager.load_map_page(0, index)? {
+            .Loaded => ()
+            .NoSuchPage => continue
+            _ => return .Some("map page $index can't be read")
+        }
+        for i in 0..per { if s.pager.entry_in_memory(Place { map_page: map_page_number(0, index), entry: i })? is .Some(.Live { .. }) { pages += 1 } }
+    }
+    if pages != s.pages() { return .Some("$pages pages have a slot, but ${s.pages()} are in use") }
+    .None
+}
+
+/// Opens the store again and looks at everything, twice: as it was left, and after a checkpoint.
+priv fn reopened_wrong(frames: u64, q: Intake) -> Option<str> needs { std.sys.Fs } fails { Error, Stop } {
+    match try open_store(TREE_PATH, frames, 11) {
+        .Ok(o) => if still_wrong(move o, q)? is .Some(why) { return .Some("opened again: $why") }
+        .Err(_) => return .Some("the store wouldn't open again")
+    }
+    match try open_store(TREE_PATH, frames, 12) {
+        .Ok(o) => if saved_wrong(move o, q)? is .Some(why) { return .Some("after a checkpoint: $why") }
+        .Err(_) => return .Some("the store wouldn't open after a checkpoint")
+    }
+    .None
+}
+
+priv fn still_wrong(move o: OpenStore, q: Intake) -> Option<str> needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = move o
+    defer s.close()
+    let wrong = queue_wrong(s, mut pw, q)?
+    save(s, mut pw)?
+    wrong
+}
+
+priv fn saved_wrong(move o: OpenStore, q: Intake) -> Option<str> needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = move o
+    defer s.close()
+    if places_wrong(s, pw)? is .Some(why) { return .Some(why) }
+    queue_wrong(s, mut pw, q)?
+}
+
+// ---- without crashes ----
+
+/// Runs a queue of `full` rows for some time, and says how many pages it had at most from halfway on, and has at the end.
+priv fn queue_pages(script: u64, frames: u64, full: u64, deals: u64) -> (u64, u64, u64) needs { std.sys.Fs } fails { Error, Stop } {
+    let q = Intake.new(script)
+    let (most, last) = (0u64, 0u64)
+    {
+        let OpenStore { store: s, writer: pw } = with_tree(frames, .Share)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        while q.rows.len() < full { let _ = h.deal(s, mut q, full)? }
+        for i in 0..deals {
+            let _ = h.deal(s, mut q, full)?
+            h.clean(s)?
+            if q.r.below(20) == 0 { save(s, mut h.pw)? }
+            if i > deals / 2 { most = std.num.max(most, s.pages()) }
+        }
+        // Once for what only became safe with the last flush.
+        for _ in 0u64..3 {
+            s.flush()?
+            h.clean(s)?
+            save(s, mut h.pw)?
+        }
+        assert s.sparse.len() == 0
+        last = s.pages()
+        assert queue_wrong(s, mut h.pw, q)? == .None
+    }
+    assert reopened_wrong(frames, q)? == .None
+    (most, last, q.rows.len())
+}
+
+test "a table bigger than memory that gets and loses as many rows stays as big as its rows need" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        // Six rows fill a page.
+        let full: u64 = 6 * 4 * MIN_FRAMES
+        let (most, last, rows) = queue_pages(seed, MIN_FRAMES, full, 150)?
+        let need = std.num.max(rows, INTAKE_BATCH) / 6
+        // Pages split in the middle when keys come in any order, and one below a quarter only goes if there's room beside it.
+        if !(last <= 4 * need + 8) { std.test.fail_msg("$last pages for $rows rows, and $most at most") }
+        if !(most <= 3 * full / 6) { std.test.fail_msg("$most pages for at most ${full + 2 * INTAKE_BATCH} rows") }
+    }
+}
+
+test "a big rollback in a small memory gives most pages back, and the cleaner comes to an end" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: pw } = with_tree(MIN_FRAMES, .Share)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        // Keys that are all over the place.
+        let q = Intake.new(seed | 1)
+        while q.rows.len() < 300 { let _ = h.deal(s, mut q, 300)? }
+        h.clean(s)?
+        let before = s.pages()
+        let x = Txn.new()
+        for _ in 0u64..5000 {
+            let key = q.new_key()
+            assert do_write(s, mut h.pw, mut h.w, mut x, TREE, key, .Insert { body: row_of(key, QUEUE_ROW) })? is .Done
+        }
+        let most = s.pages()
+        while s.sparse.len() < 50 {
+            let .Some(at) = x.last else { break }
+            loop { match try s.undo_one(mut h.w, mut x, at) { .Ok(_) => break, .Err(stop) => settle_with(s, mut h.pw, mut h.w, stop)? } }
+        }
+        // None of them may be merged before the rollback is over.
+        assert s.sparse.len() > 0 && !s.has_sparse()
+        h.roll_back(s, mut x)?
+        assert s.has_sparse()
+        let listed = s.sparse.len()
+        for _ in 0u64..2 {
+            s.flush()?
+            h.clean(s)?
+            save(s, mut h.pw)?
+        }
+        assert s.sparse.len() == 0 && queue_wrong(s, mut h.pw, q)? == .None
+        if !(s.pages() < most - listed / 2) { std.test.fail_msg("$before pages, $most, then ${s.pages()} with $listed on the list") }
+    }
+}
+
+// ---- the list ----
+
+test "the list keeps what fits, half of it at most for rollbacks, and each page once" {
+    provide { std.sys.MemFs } {
+        let OpenStore { store: s, writer: _ } = with_tree(MIN_FRAMES, .Share)?
+        defer s.close()
+        let other = Tree { id: 8, root: 5 }
+        s.txns.set(77, .Some(open_at(.None)))
+        let key: Vec<u8> = Vec.filled<u8>(100, 7)
+        // Transaction 77 ends later.
+        let used = s.memory_used() - TXN_COST
+        for page in 1u64..10_000 { s.note_sparse(page, TREE, key, 77) }
+        let half = s.sparse.len()
+        assert half == SPARSE_BYTES / 2 / 196 && !s.has_sparse() && !s.sparse.is_full()
+        for page in 1u64..10_000 { s.note_sparse(page, TREE, key, 0) }
+        assert s.sparse.len() == SPARSE_BYTES / 196 && s.sparse.is_full() && s.has_sparse()
+        // Its own come first, and those of the rollback once that has ended.
+        let own: u64 = 0
+        while s.sparse.next(s.txns) is .Some(x) {
+            assert x.txn == 0 && x.page > half
+            s.forget_sparse(x.page)
+            own += 1
+        }
+        assert own == SPARSE_BYTES / 196 - half && s.sparse.len() == half
+        s.txns.set(77, .None)
+        assert s.has_sparse()
+        // A number that has gone to another tree.
+        s.note_sparse(3, other, key, 0)
+        assert s.sparse.len() == half
+        let seen: u64 = 0
+        while s.sparse.next(s.txns) is .Some(x) {
+            assert (x.page == 3) == (x.tree == other)
+            for n in 1u64..=8 { assert s.sparse.may_stop(x.page) == (n < 8) }
+            s.forget_sparse(x.page)
+            seen += 1
+        }
+        assert seen == half && s.sparse.len() == 0 && s.memory_used() == used
+        for page in 1u64..10_000 { s.note_sparse(page, TREE, key, 0) }
+        assert s.sparse.len() == SPARSE_BYTES / 196 && s.memory_used() == used + s.sparse.len() * 196
+        while s.sparse.next(s.txns) is .Some(x) { s.forget_sparse(x.page) }
+        // Without memory nothing goes on it.
+        let step: u64 = 1 << 62
+        while step > 0 { if !s.take_shared(step) { step /= 2 } }
+        s.note_sparse(5, TREE, key, 0)
+        assert s.sparse.len() == 0
+    }
+}
+
+/// Where a page is on disk.
+priv fn slot_of(s: Store, page: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let size = s.page_size()
+    assert s.pager.load_map_page(0, page / entries_per_page(size))? is .Loaded
+    match s.pager.entry_in_memory(map_place(page, 0, size))? {
+        .Some(.Live { spot }) => spot.slot
+        _ => 0
+    }
+}
+
+test "a page that can't be read keeps neither the cleaner nor the pages beside it" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        {
+            let OpenStore { store: s, writer: pw } = with_tree(MIN_FRAMES, .Share)?
+            defer s.close()
+            let h = Hands.new(move pw)
+            let x = Txn.new()
+            for key in 0u64..900 { assert h.put(s, mut x, key, .Insert { body: row_of(key, QUEUE_ROW) })? }
+            h.commit(s, mut x)?
+            h.clean(s)?
+            save(s, mut h.pw)?
+        }
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 9)?
+        defer s.close()
+        let h = Hands.new(move pw)
+        let bad = leaf_of(s, mut h, 450)?
+        // Other pages push it out of memory again.
+        for key in 0u64..200 { let _ = do_get(s, mut h.w, mut h.pw, TREE, story_key(key))? }
+        assert s.pager.cache.seek(bad, NO_PAGE) == NO_PAGE
+        {
+            let fd = std.sys.Fs.open(TREE_PATH, .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, SLOTS_AT + slot_of(s, bad)? * 4096 + 1000, b"not what was there")?
+        }
+        let (lower, upper) = (row_near(s, mut h, bad, 450, false)?, row_near(s, mut h, bad, 450, true)?)
+        for key in 0u64..900 {
+            if key >= lower && key < upper || key % 90 == 0 { continue }
+            let x = Txn.new()
+            assert h.put(s, mut x, key, .Delete)?
+            h.commit(s, mut x)?
+        }
+        let refused: u64 = 0
+        loop {
+            match try s.clean(mut h.w, mut h.c) {
+                .Ok(_) => break
+                .Err(.Read { page, .. }) if page == bad => {
+                    assert (try s.fetch(page, NO_PAGE)).is_err()
+                    refused += 1
+                    assert refused < 100
+                }
+                .Err(stop) => settle_with(s, mut h.pw, mut h.w, stop)?
+            }
+        }
+        while (try s.merge_left_over(mut h.w)) is .Err(stop) {
+            if stop is .Read { page, .. } && page == bad {
+                assert (try s.fetch(page, NO_PAGE)).is_err()
+                refused += 1
+                assert refused < 100
+            } else { settle_with(s, mut h.pw, mut h.w, stop)? }
+        }
+        assert refused > 0 && s.sparse.len() == 0 && s.pages() < 30
+    }
+}
+
+/// The leaf that a key belongs to, which must be readable.
+priv fn leaf_of(s: Store, mut h: Hands, key: u64) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    loop {
+        match try s.descend(mut h.w, TREE, .At(story_key(key)), 0, 2) {
+            .Ok(.There(x)) => return x.page
+            .Ok(_) => ()
+            .Err(stop) => settle(s, mut h.pw, stop)?
+        }
+    }
+}
+
+/// The first key of the page, or the first one after it, going by what the branch above says.
+priv fn row_near(s: Store, mut h: Hands, page: u64, from: u64, up: bool) -> u64 needs { std.sys.Fs } fails { Error, Stop } {
+    let key = from
+    loop {
+        let next = if up { key + 1 } else { key - 1 }
+        match try s.descend(mut h.w, TREE, .At(story_key(next)), 0, 2) {
+            .Ok(.There(x)) => if x.page != page { return if up { next } else { key } }
+            .Ok(_) => continue
+            .Err(.Read { page: p, .. }) if p == page => ()
+            .Err(stop) => {
+                settle(s, mut h.pw, stop)?
+                continue
+            }
+        }
+        key = next
+    }
+}
+
+// ---- crashes ----
+
+priv const CRASH_ROWS: u64 = 6 * 2 * MIN_FRAMES
+priv const CRASH_DEALS: u64 = 30
+
+priv layer Queued: faultdisk.Scenario needs { std.sys.Fs, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        let done: Option<()> = try queued_run(script)
+        if done.is_none() { fail faultdisk.Stopped { why: "the store gave up" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        match try open_store(TREE_PATH, MIN_FRAMES, 8) {
+            .Ok(o) => {
+                let OpenStore { store: s, writer: _ } = move o
+                s.close()
+                let found: Option<faultdisk.Found> = try queued_read(script)
+                found ?? .Refused { why: "it opened, and then something couldn't be read, or a check gave an error" }
+            }
+            .Err(_) => {
+                let there = (try std.sys.Fs.exists(TREE_PATH)).ok() ?? true
+                if there { .Refused { why: "the store wouldn't open" } } else { .Shows { commits: [] } }
+            }
+        }
+    }
+}
+
+priv fn queued_run(script: u64) needs { std.sys.Fs, faultdisk.Ledger } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = with_tree(MIN_FRAMES, .Share)?
+    defer s.close()
+    let h = Hands.new(move pw)
+    let q = Intake.new(script)
+    let deals: u64 = 0
+    while deals < CRASH_DEALS {
+        if q.rows.len() >= CRASH_ROWS { deals += 1 }
+        faultdisk.Ledger.started(q.commits + 1)
+        if h.deal(s, mut q, CRASH_ROWS)? is .Some(n) { faultdisk.Ledger.confirmed(n) }
+        h.clean(s)?
+        if (script + deals) % 7 == 0 { save(s, mut h.pw)? }
+    }
+}
+
+priv fn queued_read(script: u64) -> faultdisk.Found needs { std.sys.Fs } fails { Error, Stop } {
+    let .Ok(there) = try std.sys.Fs.exists(TREE_PATH) else { return .Refused { why: "can't look" } }
+    if !there { return .Shows { commits: [] } }
+    let commits: u64 = 0
+    for turn in 0u64..3 {
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        if s.pages() == 0 { return .Shows { commits: [] } }
+        if is_left(s) {
+            if turn == 2 { return .Refused { why: "a page can't be read" } }
+            continue
+        }
+        if do_get(s, mut Worker.new(4096, 4), mut pw, TREE, story_key(COUNTER))? is .Some(body) { commits = number_in(body) }
+        break
+    }
+    if reopened_wrong(MIN_FRAMES, Intake.at(script, commits, CRASH_ROWS))? is .Some(why) { return .Broken { why: "after commit $commits: $why" } }
+    let shown: Vec<u64> = []
+    for n in 1..=commits { shown.push(n) }
+    .Shows { commits: shown }
+}
+
+test "random crashes and faults while pages are given back lose no row, page or slot" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, Queued } { faultdisk.random(seed, 2, 20).expect_passed() }
+}
+
+test "the check of slots finds one that two pages have, and one taken for nothing" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        {
+            let OpenStore { store: s, writer: pw } = with_tree(MIN_FRAMES, .Share)?
+            defer s.close()
+            let h = Hands.new(move pw)
+            let q = Intake.new(4)
+            // More pages than one page of the map can hold, so there's a level above.
+            while q.rows.len() < 6 * 300 { let _ = h.deal(s, mut q, 6 * 300)? }
+            save(s, mut h.pw)?
+        }
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 9)?
+        defer s.close()
+        assert s.pager.top().levels == 2 && places_wrong(s, pw)? == .None
+        let slot = pw.slots.take() ?? 0
+        assert places_wrong(s, pw)? is .Some(why) && why.contains("slots count as used, but")
+        pw.slots.release(slot)
+        assert places_wrong(s, pw)? == .None
+        for (page, other) in [(20u64, 21u64), (280, 3)] {
+            let was = entry_of(s, page)?
+            set_entry(s, page, entry_of(s, other)?)?
+            assert places_wrong(s, pw)? is .Some(why) && why.contains("has page $other and page $page") || places_wrong(s, pw)? is .Some(why) && why.contains("has page $page and page $other")
+            set_entry(s, page, was)?
+            assert places_wrong(s, pw)? == .None
+        }
+    }
+}
+
+priv fn entry_of(s: Store, page: u64) -> Entry needs { std.sys.Fs } fails { Error } {
+    assert s.pager.load_map_page(0, page / entries_per_page(4096))? is .Loaded
+    s.pager.entry_in_memory(map_place(page, 0, 4096))? ?? .Unused
+}
+
+priv fn set_entry(s: Store, page: u64, e: Entry) needs { std.sys.Fs } fails { Error } {
+    assert s.pager.load_map_page(0, page / entries_per_page(4096))? is .Loaded
+    let at = map_place(page, 0, 4096)
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    frames[s.pager.cache.seek(at.map_page, NO_PAGE)].body.with { mut b => write_entry(mut b.bytes, at.entry, e) }
+}
+
+// ---- with threads ----
+
+priv const CLERKS: u64 = 3
+
+/// One of those who work on the same queue. Each has rows of its own, among everyone else's.
+priv struct Clerk {
+    priv w: Worker
+    priv waits: u64 = 0
+    priv rows: Vec<u64> = []
+    priv added: u64 = 0
+}
+
+priv fn Clerk.wait(mut c: Clerk, s: Store, stop: Stop) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    if stop is .Old { at } { s.fetch_old(mut c.w, at)? } else { wait_out(s, stop, mut c.waits)? }
+}
+
+priv fn Clerk.set(mut c: Clerk, s: Store, mut x: Txn, t: Tree, key: u64, what: Write) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let bytes = story_key(key)
+    loop { match try s.write(mut c.w, mut x, t, bytes, what, .None) { .Ok(how) => { assert how is .Done; return }, .Err(stop) => c.wait(s, stop)? } }
+}
+
+priv fn Clerk.end(mut c: Clerk, s: Store, mut x: Txn, commits: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    if commits { loop { match try s.commit(mut c.w, mut x) { .Ok(_) => return, .Err(stop) => c.wait(s, stop)? } } }
+    while (try s.roll_back(mut c.w, mut x)) is .Err(stop) { c.wait(s, stop)? }
+}
+
+/// Adds and takes many rows at once, takes back every third time, and makes tables that go again.
+priv fn Clerk.work(mut c: Clerk, s: Store, seed: u64, me: u64, turns: u64, ids: std.sync.Atomic<u32>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(seed ^ (me << 40)))
+    for turn in 0..turns {
+        let x = Txn.new()
+        let rows = c.rows.clone()
+        let commits = r.below(3) > 0
+        for _ in 0..40 + r.below(200) {
+            c.added += 1
+            let n = c.added * CLERKS + me
+            let key = if me == 0 { n } else { std.hash.mix64(n) >> 20 << 16 | n }
+            c.set(s, mut x, TREE, key, .Insert { body: row_of(key, QUEUE_ROW) })?
+            rows.push(key)
+        }
+        if turn % 4 == me {
+            let id = ids.fetch_add(1, .AcqRel)
+            let t = loop { match try s.make_tree(mut c.w, mut x, id) { .Ok(t) => break t, .Err(stop) => c.wait(s, stop)? } }
+            for n in 0..r.below(120) { c.set(s, mut x, t, n, .Insert { body: row_of(n, QUEUE_ROW) })? }
+            if commits { while (try s.drop_tree(mut c.w, mut x, t)) is .Err(stop) { c.wait(s, stop)? } }
+        }
+        while rows.len() > 60 {
+            let key = rows.remove(0) ?? 0
+            c.set(s, mut x, TREE, key, .Delete)?
+        }
+        c.end(s, mut x, commits)?
+        if commits { c.rows = rows }
+        s.flush()?
+    }
+    s.retire(mut c.w)
+}
+
+/// As the desk's sweeper does, for as long as there are clerks.
+priv fn Clerk.sweep(mut c: Clerk, s: Store, clerks: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let cleaner = Cleaner.new()
+    let left: u64 = 3
+    while left > 0 {
+        // Once more after the last one has gone, and again for what only became safe with that flush.
+        if clerks.load(.Acquire) == 0 { left -= 1 }
+        s.flush()?
+        while (try s.clean(mut c.w, mut cleaner)) is .Err(stop) { c.wait(s, stop)? }
+        while (try s.merge_left_over(mut c.w)) is .Err(stop) { c.wait(s, stop)? }
+        s.drop_history()
+    }
+}
+
+test "on several threads, pages are given back while others fill and empty the same table, and nothing is lost" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let kept: Vec<u64> = []
+        {
+            let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES, .Share)?
+            defer s.close()
+            let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+            let clerks = std.sync.Atomic.new<u64>(CLERKS)
+            let working = std.sync.Atomic.new<u64>(1)
+            let ids = std.sync.Atomic.new<u32>(1000)
+            let all_of_them = crew.Crew.new(CLERKS + 2)
+            let done = std.tasks.for_n_bounded(CLERKS + 2, CLERKS + 2, { job =>
+                all_of_them.gather()
+                let c = Clerk { w: Worker.new(4096, 6) }
+                let went = true
+                if job == CLERKS {
+                    if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                        let mine = given
+                        went = (try busy_writer(s, mut mine, working)).is_ok()
+                    }
+                } else if job > CLERKS {
+                    let ended: Option<()> = try c.sweep(s, clerks)
+                    went = ended.is_some()
+                    working.store(0, .Release)
+                } else {
+                    let ended: Option<()> = try c.work(s, seed, job, 12, ids)
+                    went = ended.is_some()
+                    let _ = clerks.fetch_sub(1, .AcqRel)
+                }
+                (went, c.rows)
+            })
+            let _ = std.sync.Mutex.into_inner(move hand_over)
+            for (went, rows) in done {
+                assert went
+                for key in rows { kept.push(key) }
+            }
+            assert s.sparse.len() == 0 && s.txns.all().is_empty()
+            s.flush()?
+        }
+        let q = Intake { rows: kept, ..Intake.new(0) }
+        assert reopened_wrong(2 * MIN_FRAMES, q)? == .None
+    }
+}

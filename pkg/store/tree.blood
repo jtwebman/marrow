@@ -122,7 +122,7 @@ priv fn step_down(copy: [u8], tree: Tree, target: node.Target, level: u8) -> Ste
 
 /// One way down to the page at level `want` that covers `target`. The first try trusts the copies and hints, the second
 /// only the copies, and later ones neither.
-priv fn Store.descend(s: Store, mut w: Worker, tree: Tree, target: node.Target, want: u8, tries: u64) -> Way fails { Stop } {
+fn Store.descend(s: Store, mut w: Worker, tree: Tree, target: node.Target, want: u8, tries: u64) -> Way fails { Stop } {
     let frames: [Frame] = s.pager.cache.frames.view_linear()
     let page = tree.root
     let parent = NO_PAGE
@@ -440,9 +440,22 @@ priv fn Store.remove_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8],
 }
 
 /// Bytes in use, fences included.
-priv fn in_use(n: node.Node, page_size: u64) -> u64 { page_size - node.NODE_HEAD - n.room() }
+fn in_use(n: node.Node, page_size: u64) -> u64 { page_size - node.NODE_HEAD - n.room() }
 
 priv fn is_sparse(n: node.Node, page_size: u64) -> bool { n.count() == 0 || in_use(n, page_size) < (page_size - node.NODE_HEAD) / 4 }
+
+/// Whether it's worth another try to merge a page that had `used` bytes in use: it's empty, or has fallen below a quarter, an
+/// eighth, a sixteenth and so on. A try for every row that goes would mostly be in vain.
+fn ran_low(used: u64, n: node.Node, page_size: u64) -> bool {
+    if n.count() == 0 { return true }
+    let now = in_use(n, page_size)
+    let limit = (page_size - node.NODE_HEAD) / 4
+    while limit > now {
+        if limit <= used { return true }
+        limit /= 2
+    }
+    false
+}
 
 // Splitting
 
@@ -579,25 +592,25 @@ pub fn Store.tidy(s: Store, mut w: Worker, tree: Tree, key: [u8]) fails { Stop }
     s.ready()?
     if s.pager.cache.is_crowded() { fail .Memory }
     let level: u8 = 0
-    while s.merge_at(mut w, tree, key, level)? { level += 1 }
+    while s.merge_at(mut w, tree, key, level)?.is_some() { level += 1 }
     s.shrink(mut w, tree)?
 }
 
-/// Returns false once `level` is the root's.
-priv fn Store.merge_at(s: Store, mut w: Worker, tree: Tree, key: [u8], level: u8) -> bool fails { Stop } {
+/// Whether two pages of this level became one, or nothing if `level` is the root's.
+fn Store.merge_at(s: Store, mut w: Worker, tree: Tree, key: [u8], level: u8) -> Option<bool> fails { Stop } {
     let frames: [Frame] = s.pager.cache.frames.view_linear()
     let tries: u64 = 0
     loop {
-        let .There(at) = s.find(mut w, tree, .At(key), level + 1, mut tries)? else { return false }
+        let .There(at) = s.find(mut w, tree, .At(key), level + 1, mut tries)? else { return .None }
         s.start(w.rank)?
         let how = frames[at.frame].body.with { mut a => try s.merge_child(mut a, at.page, tree, key, level) }
         s.done()
         match how {
             .Ok(.Done) => {
                 w.forget(at.page)
-                return true
+                return .Some(true)
             }
-            .Ok(.Nothing) => return true
+            .Ok(.Nothing) => return .Some(false)
             .Ok(.Changed) => s.lost(tree, .At(key), mut tries)?
             .Ok(.NeedChild { page }) => fail .Read { page, from: at.page }
             .Err(_) => fail .Damaged { tree: tree.id, page: at.page }
@@ -609,12 +622,42 @@ priv fn Store.merge_at(s: Store, mut w: Worker, tree: Tree, key: [u8], level: u8
 priv fn Store.merge_child(s: Store, mut a: Body, page: u64, tree: Tree, key: [u8], level: u8) -> Merge fails { node.Fault } {
     if !a.is_in(page, tree, level + 1) { return .Changed }
     let i = match step_down(a.bytes, tree, .At(key), level + 1)? { .Down { index, .. } => index, .Lost => return .Changed }
-    let last = node.Node.open(a.bytes)?.count()
-    if i < last {
-        let how = s.merge_pair(mut a, tree, level, i, true)?
-        if !(how is .Nothing) { return how }
+    let n = node.Node.open(a.bytes)?
+    let (own, last) = (n.child(i)?, n.count())
+    // Before anything is read for its sake.
+    match s.is_sparse_page(own, tree, level)? {
+        .Some(true) => ()
+        .Some(false) => return .Nothing
+        .None => return .NeedChild { page: own }
     }
-    if i > 0 { s.merge_pair(mut a, tree, level, i - 1, false)? } else { .Nothing }
+    let right: Merge = if i < last { s.merge_pair(mut a, tree, level, i, true)? } else { .Nothing }
+    if i == 0 || !(right is .Nothing | .NeedChild { .. }) { return right }
+    // The one on the left will do if only that is in memory.
+    let left = s.merge_pair(mut a, tree, level, i - 1, false)?
+    if left is .Nothing { right } else { left }
+}
+
+/// Whether it's nearly empty and will stay so. Nothing if it isn't in memory.
+fn Store.is_sparse_page(s: Store, page: u64, tree: Tree, level: u8) -> Option<bool> fails { node.Fault } {
+    let at = s.pager.cache.seek(page, NO_PAGE)
+    if at == NO_PAGE { return .None }
+    let frames: [Frame] = s.pager.cache.frames.view_linear()
+    let how = frames[at].body.with { mut b => try s.sparse_in(b, page, tree, level) }
+    how?
+}
+
+priv fn Store.sparse_in(s: Store, b: Body, page: u64, tree: Tree, level: u8) -> Option<bool> fails { node.Fault } {
+    if !b.has_page(page) { return .None }
+    if !b.is_in(page, tree, level) { fail .WrongKind }
+    let n = node.Node.open(b.bytes)?
+    .Some(is_sparse(n, b.bytes.len()) && !(n.is_leaf() && s.may_grow_back(n)?))
+}
+
+/// Whether an open transaction changed rows of this leaf. If it's undone, its deletes need their room again, which may
+/// be more than a full disk has.
+priv fn Store.may_grow_back(s: Store, n: node.Node) -> bool fails { node.Fault } {
+    for i in 0..n.count() { if n.value(i)? is .Here(body) && (try row.change_of(body)) is .Ok(.Some(c)) && s.txns.is_open(c.txn) { return true } }
+    false
 }
 
 /// Merges children `i` and `i + 1` if the one we came for is sparse.
