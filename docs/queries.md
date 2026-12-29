@@ -403,6 +403,7 @@ Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is s
 - In `ROW(1, 'a')` the `'a'` is a `text`. Postgres leaves its type open, and then fails with `XX000` or `42804` where it needs it.
 - `(ROW(1, 2)).f2` works, and so does `(x).a` for any row whose fields are known when the query is read. Postgres knows them less often.
 - In a `UNION`, `CASE`, `COALESCE` or array, all rows need the same types: `0A000` otherwise.
+- `CHECK`, defaults, generated columns, indexes, policies and `ALTER COLUMN .. USING` can't make a row (`0A000`). They can compare them, as in `(a, b) <> (1, 2)`.
 - Rows with a text whose collation isn't the database's can't be sorted (`0A000`). They can be told apart, unless the collation takes different texts for equal. Compare the columns instead.
 
 **Arrays**

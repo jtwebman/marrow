@@ -674,6 +674,7 @@ class Client:
     def __init__(self, psycopg, name):
         self.conn = psycopg.connect("host=/var/run/postgresql user=postgres dbname=postgres", autocommit=True, prepare_threshold=None)
         self.start_over()
+        self.copy_in = psycopg.pq.ExecStatus.COPY_IN
         self.pid = self.conn.info.backend_pid
         self.said = []
         self.busy = False
@@ -696,7 +697,12 @@ class Client:
         pg.consume_input()
         if pg.is_busy():
             return None
-        out = answer(pg.get_result())
+        res = pg.get_result()
+        if res.status == self.copy_in:
+            # Stock says what's wrong with the table once there's no more data.
+            pg.put_copy_end()
+            res = pg.get_result()
+        out = answer(res)
         while pg.get_result() is not None:
             pass
         self.busy = False
@@ -1302,7 +1308,7 @@ def allowed(statement, a, b, before, script):
         return "either of two equal rows"
     if all(re.match(r"err\t42883\tcould not identify an? \w+ (operator|function) for type ", x) for x in (a, b)) and " for type record\t" in b:
         return "a table's row type is called record"
-    if re.match(r"err\t42703\tcolumn \w+\.\w+ does not exist\t", a) and re.match(r'err\t42703\tcolumn "\w+" not found in data type ', b):
+    if re.match(r"err\t42703\tcolumn \w+\.\w+ does not exist\t", a) and re.match(r'err\t42703\tcolumn "\w+" (not found in data type |does not exist\t)', b):
         return "a field that a table's row doesn't have, in other words"
     if a.startswith("ok") and b.startswith("ok") and re.search(r"from \(select b, nextval\(.*\) x where b ", statement):
         return "numbers for rows that are left out later"
@@ -1384,6 +1390,8 @@ def allowed(statement, a, b, before, script):
         return "a deleted row may be joined to any that match"
     if a.startswith(("err\t42703", "err\t42P01")) and a.split("\t")[:3] == b.split("\t")[:3] and ("cannot be referenced" in a + b or "(select " in statement and "Perhaps you meant" in b):
         return "a hint about a name that can't be used there"
+    if a.startswith("err\t42703\tcould not identify column") and "in record data type" in a and b.startswith("ok") and "row(" in statement:
+        return "a field of a row whose fields stock doesn't know"
     if a.startswith("err\t42803\tsubquery uses ungrouped column") and b.startswith("err\t42803"):
         return "other words for a column that isn't grouped"
     head = lambda x: re.sub(r":character(?: varying)?\(\d+\)|:character varying(?=\t|$)|:bpchar", ":", x.split("\t|")[0])
@@ -1406,7 +1414,7 @@ def allowed(statement, a, b, before, script):
             return "a table that's called excluded itself"
     if a.startswith("err\t40P01") and b.startswith("err\t23505"):
         return "a taken key is told at once"
-    if (b.startswith("err\t40P01") or a == "waits" and b.startswith(("ok\tUPDATE", "ok\tDELETE")) or a.startswith("ok") and b == "waits" and re.match("update|delete", statement) or re.search(r"\b(skip locked|nowait)\b", statement)) and someone_is_halfway(before, script):
+    if (b.startswith("err\t40P01") or a == "waits" and (b.startswith(("ok\tUPDATE", "ok\tDELETE")) or b.startswith("ok\tINSERT") and " on conflict" in statement) or a.startswith("ok") and b == "waits" and re.match("update|delete", statement) or re.search(r"\b(skip locked|nowait)\b", statement)) and someone_is_halfway(before, script):
         return "goes by what a waiting statement has changed already"
     stuck = [z == "waits" or z.startswith("err\t40P01") for z in (a, b)]
     if stuck[0] != stuck[1] and someone_is_halfway(before, script) and any(z.startswith("merge ") for z in [without_with(statement), *map(without_with, who_waits(before, script).values())]):
@@ -1427,7 +1435,8 @@ def allowed(statement, a, b, before, script):
         return "a taken key is told at once"
     if b.startswith("err\t40001") and (a.startswith("err\t40001") or a == "waits"):
         return "another word for the same conflict"
-    if "concurrent delete" in b and a.startswith(("ok", "err\t23505")):
+    # Stock goes on with the key, and may stop at a later row.
+    if "concurrent delete" in b and a.startswith(("ok", "err\t23505", "err\t21000\tON CONFLICT")):
         return "a key that was given up after the snapshot"
     if b == "waits" and a.startswith("err\t40001"):
         return "waits before it's refused"
