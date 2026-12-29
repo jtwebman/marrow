@@ -1042,6 +1042,20 @@ Before step 5, because everything should work before we test connections and spe
 - do: What `psql`'s `\d` family, `pg_dump`, SQLAlchemy, Django and the apps of S4-2d ask for. `EXPLAIN` shows our own plans.
 - done when: each of those runs its own checks or migrations against Marrow.
 
+### S6-14c `EXPLAIN`, also of a prepared statement and as JSON
+- status: todo
+- deps: S6-14
+- do: `EXPLAIN` of our own plans as text and with `FORMAT JSON`, also `EXPLAIN .. EXECUTE name(..)`. About 4 to 6 days for a person. A plan is compiled programs and places of columns, so nothing keeps what a column is called or how an expression was written: each kind of step (`pkg/run/steps.blood`) and each statement that changes rows needs its output as text.
+- note: sqlx sends `EXPLAIN (VERBOSE, FORMAT JSON) EXECUTE sqlx_s_1(NULL, NULL)` for `query!`, `cargo sqlx prepare` and `describe`, and gives up when it fails. It reads `Join Type`, `Parent Relationship`, `Output` and `Plans`: a column of the top `Output` may be null if the same text is in the `Output` of a `Full` join or of the `Inner` child under a `Left` or `Right` one. An `Output` that's wrong or left out makes it say "never null" of a column that can be, so don't answer for some kinds of statements only.
+- done when: sqlx's steps "describe" and "queries checked while compiling" (`compat/sqlx`) give the same as stock, also for left, right and full joins, and random plans show each step's columns as they are.
+
+### S6-14d `DO` with PL/pgSQL
+- status: todo
+- deps: S6-14
+- do: anonymous blocks in PL/pgSQL, properly: variables, IF, loops, PERFORM, INTO, EXECUTE, RAISE, blocks with EXCEPTION, each a savepoint. Nothing that only knows one tool's text. Until then `DO` is `0A000`.
+- note: `dotnet ef database update` and `Migrate()` of Entity Framework Core (Npgsql) send one before the first migration, in a transaction that has begun with READ COMMITTED, so no migration of theirs runs without it: `DO $EFHistory$ BEGIN IF pg_catalog.to_regclass('"__EFMigrationsHistory"') IS NULL THEN BEGIN CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (migration_id character varying(150) NOT NULL, product_version character varying(32) NOT NULL, CONSTRAINT pk___ef_migrations_history PRIMARY KEY (migration_id)); EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL; END; PERFORM 1 FROM pg_catalog.pg_class LIMIT 1; END IF; END $EFHistory$`.
+- done when: `compat/efcore` gives the same as stock, and random blocks do too.
+
 ### S6-14b `ltree`: paths in a tree
 - status: todo
 - deps: S6-4, S4-3g
