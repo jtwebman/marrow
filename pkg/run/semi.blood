@@ -1,0 +1,223 @@
+/// Conditions that ask a query about every row, planned as joins with that query's rows: `EXISTS (SELECT ..)`,
+/// `a IN (SELECT ..)` and their opposites. See `docs/queries.md`.
+namespace run
+
+/// One of them, with the rules of the planner that it's made of.
+struct SemiRules {
+    /// The condition itself, which can still be asked instead.
+    rule: u32
+    part: u32
+    is_anti: bool
+    is_given: bool
+    on: Rules
+    strict: Option<u32>
+    loose: Rules
+    is_joined: bool
+}
+
+/// Turns the conditions of a WHERE that ask queries into joins that `f` offers for them.
+fn offer_joins(mut t: expr.Tree, mut f: expr.Froms, mut filter: Option<expr.Bound>, set: Setting) fails { expr.Error } {
+    let .Some(all) = filter else { return }
+    let taken: Vec<expr.Probe> = []
+    for x in t.probes(all, f) {
+        let copy = t.copy_probed(x)?
+        copy.tree.spent = t.spent
+        merge_queries(mut copy.query, mut copy.tree, set)?
+        if !t.can_take_in(x, copy, f) { continue }
+        if copy.is_like_a_table() && std.mem.take(mut copy.query.froms) is .Some(own) {
+            let inside = own
+            let condition = copy.query.filter
+            offer_joins(mut copy.tree, mut inside, mut condition, set)?
+            copy.query.filter = condition
+            copy.query.froms = .Some(inside)
+        }
+        t.spent = copy.tree.spent
+        t.join_query(mut f, x, move copy)?
+        taken.push(x.clone())
+    }
+    if !taken.is_empty() { filter = t.without(all, taken) }
+}
+
+/// Takes the rules of all of them, and settles which are joined.
+fn Planner.take_semis(mut p: Planner) fails { expr.Error } {
+    // By their places in `f.semis`.
+    let places: Vec<Option<u64>> = []
+    for x in p.f.semis.clone() {
+        places.push(.None)
+        let own = if p.c.take_at(x.asks, x.depth)? is .Some(all) { Rules { all, never: false } } else { Rules { all: [], never: true } }
+        let around: Option<u64> = if x.within is .Some(w) { places[w] } else { .None }
+        if x.within.is_some() && around.is_none() { continue }
+        if around is .Some(w) { p.semis[w].on.add(own) } else { p.filter.add(own) }
+        if own.all.len() != 1 || !p.c.asks(own.all[0]) { continue }
+        let strict: Option<u32> = .None
+        if x.strict is .Some(y) && p.c.take(y)? is .Some(all) && all.len() == 1 { strict = .Some(all[0]) }
+        places[places.len() - 1] = .Some(p.semis.len())
+        p.semis.push(SemiRules { rule: own.all[0], part: x.part, is_anti: x.is_anti, is_given: x.is_given, on: rules_of(mut p.c, x.on)?, strict, loose: rules_of(mut p.c, x.loose)?, is_joined: false })
+    }
+    for i in 0..places.len() {
+        let .Some(k) = places[i] else { continue }
+        let x = p.f.semis[i]
+        let around: Option<u64> = if x.within is .Some(w) { places[w] } else { .None }
+        // One that needs no row any more is asked only once.
+        if p.c.needs_only(p.semis[k].rule, expr.TableSet.of([])) { continue }
+        p.semis[k].is_joined = if around is .Some(w) { p.semis[w].is_joined && p.c.needs_only(p.semis[k].rule, p.f.tables[p.semis[w].part]) } else { p.is_worth_joining(k)? }
+        // What a match needs of the row alone, the row can be checked for at once.
+        if !p.semis[k].is_joined || p.semis[k].is_anti { continue }
+        let own = p.f.tables[p.semis[k].part].clone()
+        for r in p.semis[k].on.all.clone() { if !p.c.needs_any(r, own) { if around is .Some(w) { p.semis[w].on.all.push(r) } else { p.filter.all.push(r) } } }
+    }
+}
+
+/// Asking is better if few rows are left to ask for, and what's asked is found by key among several tables. A join would
+/// read all of these.
+priv fn Planner.is_worth_joining(mut p: Planner, k: u64) -> bool fails { expr.Error } {
+    let x = p.semis[k].clone()
+    if !x.is_given || p.f.parts[x.part] is .Table { .. } { return true }
+    let (nothing, around, inside) = (expr.TableSet.of([]), expr.TableSet.of([]), p.f.tables[x.part].clone())
+    for top in p.f.tops { around.add_all(p.f.tables[top]) }
+    let is_narrow = false
+    for i in 0..p.f.parts.len() {
+        let .Table { at } = p.f.parts[i] else { continue }
+        if !around.has(at) { continue }
+        let own: Vec<u32> = []
+        for r in p.filter.all { if !p.c.asks(r) && p.c.needs_only(r, p.f.tables[i]) { own.push(r) } }
+        is_narrow = is_narrow || p.rank(i.to_u32(), own, [], nothing)? < 2
+    }
+    if !is_narrow { return true }
+    for i in 0..p.f.parts.len() {
+        let .Table { at } = p.f.parts[i] else { continue }
+        if !inside.has(at) { continue }
+        let alone = expr.TableSet.of([at])
+        let both = around.clone()
+        both.add(at)
+        let rules: Vec<u32> = []
+        for r in x.on.all { if !p.c.asks(r) && p.c.needs_any(r, alone) && p.c.needs_only(r, both) { rules.push(r) } }
+        if p.leads_to(at, rules, around)? { return false }
+    }
+    true
+}
+
+/// Whether a row of the tables in `known` helps to find those of `at`.
+priv fn Planner.leads_to(mut p: Planner, at: u32, rules: [u32], known: expr.TableSet) -> bool fails { expr.Error } {
+    let .Some(shape) = p.shapes[at].clone() else { return false }
+    p.c.look_at(rules, at, known)
+    let .Some((path, _)) = choose(shape, mut p.c.m, Wanted { by: .Row { ranges: false }, ..anything() }, p.blind)? else { return false }
+    p.c.m.unspend(expr.weight_of_tests(path.tests))
+    true
+}
+
+/// The semi join that carries out a rule, if one does.
+fn Planner.semi_of(p: Planner, rule: u32) -> Option<u64> {
+    for i in 0..p.semis.len() { if p.semis[i].rule == rule && p.semis[i].is_joined { return .Some(i) } }
+    .None
+}
+
+/// Which of the rules are checked, and which are semi joins, by their places in `semis`.
+fn Planner.apart(p: Planner, rules: [u32]) -> (Vec<u32>, Vec<u64>) {
+    let (plain, semis): (Vec<u32>, Vec<u64>) = ([], [])
+    for i in rules { if p.semi_of(i) is .Some(k) { semis.push(k) } else { plain.push(i) } }
+    (plain, semis)
+}
+
+/// Adds the columns that these need of the rows they're about.
+fn Planner.with_semis(p: Planner, wanted: [expr.Place], semis: [u64]) -> Vec<expr.Place> {
+    let out = wanted.to_vec()
+    for k in semis {
+        let all: Vec<expr.Place> = []
+        let x: view SemiRules = p.semis[k]
+        for i in x.on.all { p.c.add_columns(i, mut all) }
+        for i in x.loose.all { p.c.add_columns(i, mut all) }
+        if x.strict is .Some(i) { p.c.add_columns(i, mut all) }
+        for place in all { if !p.f.tables[x.part].has(place.table) && !out.contains(place) { out.push(place) } }
+    }
+    out
+}
+
+/// Joins the rows of a step, which are of `tables` and keep to the rules `own`, with what each of these conditions asks.
+fn Planner.plan_semis(mut p: Planner, from: u64, semis: [u64], tables: expr.TableSet, own: [u32], wanted: [expr.Place]) -> u64 fails { expr.Error } {
+    let step = from
+    let left = semis.to_vec()
+    // By a key that one of them gives, the table's rows can be found, but only while nothing else was joined.
+    for i in 0..left.len() {
+        if i > 0 && p.finds_rows_of(from, left[i], own)? && !p.finds_rows_of(from, left[0], own)? { left.swap(0, i) }
+    }
+    while !left.is_empty() {
+        let k = left[0]
+        let _ = left.remove(0) catch { NotFound { .. } => 0 }
+        step = p.plan_semi(step, k, tables, own, p.with_semis(wanted, left))?
+    }
+    step
+}
+
+priv fn Planner.finds_rows_of(mut p: Planner, step: u64, k: u64, own: [u32]) -> bool fails { expr.Error } {
+    let .Table { .. } = p.steps[step] else { return false }
+    p.any_finds(p.asked[step].at, own, [k])?
+}
+
+/// Whether one of these finds rows of the table at `at` by key.
+fn Planner.any_finds(mut p: Planner, at: u32, own: [u32], semis: [u64]) -> bool fails { expr.Error } {
+    for k in semis {
+        if p.semis[k].is_anti { continue }
+        let rules = p.plain(own)
+        let inside = p.f.tables[p.semis[k].part].clone()
+        for i in p.semis[k].on.all.clone() { if p.c.is_equality(i, expr.TableSet.of([at]), inside) && !p.c.asks(i) { rules.push(i) } }
+        if p.leads_to(at, rules, inside)? { return true }
+    }
+    false
+}
+
+priv fn Planner.plan_semi(mut p: Planner, l: u64, k: u64, in_left: expr.TableSet, own: [u32], wanted: [expr.Place]) -> u64 fails { expr.Error } {
+    let x = p.semis[k].clone()
+    let in_right = p.f.tables[x.part].clone()
+    let strict: Option<u32> = if x.strict is .Some(i) && p.c.is_equality(i, in_left, in_right) { .Some(i) } else { .None }
+    let kind: JoinKind = if !x.is_anti { .Semi } else if strict.is_some() { .NotIn } else { .Anti }
+    let on = Rules { all: x.on.all.clone(), never: x.on.never }
+    if strict is .Some(i) { on.all.push(i) } else { on.add(x.loose) }
+    let (to_right, between): (Vec<u32>, Vec<u32>) = ([], [])
+    for i in on.all { if p.c.needs_only(i, in_right) { to_right.push(i) } else if x.is_anti || p.c.needs_any(i, in_right) { between.push(i) } }
+    if on.never { between = [] }
+    let want_right = of_tables(p.with_columns([], between), in_right)
+    let r = if on.never { p.add_step(.Nothing, want_right)? } else { p.plan_part(x.part, to_right.clone(), want_right)? }
+    let step = p.plan_join(kind, l, r, in_left, x.part, between, false, to_right, [], wanted)?
+    if kind is .Semi { p.look_back(step, own, between, in_left, in_right)? }
+    step
+}
+
+/// How to find the rows of the left table by those of the right side, if there's a way, and whether that comes first.
+priv fn Planner.look_back(mut p: Planner, step: u64, own: [u32], between: [u32], in_left: expr.TableSet, in_right: expr.TableSet) fails { expr.Error } {
+    let .Join { join } = p.steps[step] else { return }
+    let (l, r, has_keys, has_reach) = (join.left, join.right, !join.keys.is_empty(), join.reach.is_some())
+    let .Table { pick } = p.steps[l] else { return }
+    if pick.path.is_one || !has_keys { return }
+    let given = pick.path.given
+    let (from_left, from_right) = (p.rank_of(l), p.rank_of(r))
+    if has_reach && from_left < from_right { return }
+    let ask = Asked { at: p.asked[l].at, rules: p.plain(own), known: in_right.clone(), left: p.slots[l].clone(), right: p.slots[r].clone(), by: .Row { ranges: false } }
+    // One right row stands for all with its keys, so nothing else about it may count.
+    for i in between { if p.c.is_equality(i, in_left, in_right) { ask.rules.push(i) } }
+    let .Some((path, _)) = p.path_to(ask, Wanted { by: ask.by, ..anything() })? else { return }
+    if path.given < given && !path.is_one {
+        p.c.m.unspend(expr.weight_of_tests(path.tests))
+        return
+    }
+    p.steps[step] = match std.mem.replace(mut p.steps[step], .Nothing) {
+        .Join { join } => {
+            let changed = join
+            changed.back = .Some(path)
+            if from_right < from_left { changed.reach = .None }
+            .Join { join: changed }
+        }
+        other => other
+    }
+}
+
+/// How few rows a step has, as far as anyone can tell: like `rank`, for steps that are there.
+priv fn Planner.rank_of(p: Planner, i: u64) -> u64 {
+    match p.steps[i] {
+        .Nothing | .One { .. } => 0
+        .Table { pick } => if pick.path.is_one { 0 } else if pick.path.given > 0 { 1 } else if pick.filter.is_some() { 2 } else { 3 }
+        .Join { join } => p.rank_of(join.left)
+        .Sift { sift } => p.rank_of(sift.from)
+        _ => 3
+    }
+}
