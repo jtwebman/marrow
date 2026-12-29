@@ -1,0 +1,197 @@
+/// `to_char` for times and intervals. The rules are Postgres's; see licenses/postgresql.txt.
+namespace types
+
+/// A time or an interval in the parts that a pattern asks for. An interval's can all be negative.
+@derive(Copy)
+priv struct Shown {
+    year: i64
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    second: i64
+    micros: i64
+    is_span: bool
+    /// Seconds ahead of UTC, for a time that has a zone.
+    east: i64
+}
+
+priv const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+/// From Sunday.
+priv const DAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+priv const ROMAN_MONTHS: [str; 12] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"]
+
+/// `.Null` for an empty pattern and for an infinite time, as in Postgres.
+priv fn time_as(v: Value, pattern: str, zone: Zone) -> Value fails { Error } {
+    if pattern.is_empty() || !is_finite_time(v) { return .Null }
+    let called: str = ""
+    let shown = match v {
+        .Interval(x) => shown_span(x)
+        .Timestamp(t) => shown_moment(to_moment(t, 0), 0)
+        .Timestamptz(t) => {
+            let east = offset_at(zone, t)
+            called = zone.letters(t)
+            shown_moment(to_moment(t, east), east)
+        }
+        _ => return wrong_kind()
+    }
+    let out = std.bytes.Bytes.with_capacity(std.num.max(shown_room(pattern, zone), pattern.len() + 16))
+    let p = Pattern.of(pattern)
+    loop {
+        match p.next_time() {
+            .None => break
+            .Some(.Plain(c)) => out.push_bytes(p.bytes[c.from..c.to])
+            .Some(.Word(w)) => shown.push(mut out, w, called)?
+        }
+    }
+    .Text(try { out.into_str()? } catch { _ => fail .Damaged { of: .Text } })
+}
+
+priv fn shown_moment(m: Moment, east: i64) -> Shown {
+    Shown {
+        year: m.year.to_i64(), month: m.month.to_i64(), day: m.day.to_i64(), hour: m.hour.to_i64(), minute: m.minute.to_i64()
+        second: m.second.to_i64(), micros: m.micros.to_i64(), is_span: false, east
+    }
+}
+
+priv fn shown_span(x: Interval) -> Shown {
+    let seconds = x.micros / USECS_PER_SEC
+    Shown {
+        year: (x.months / 12).to_i64(), month: (x.months % 12).to_i64(), day: x.days.to_i64(), hour: seconds / 3600, minute: seconds / 60 % 60
+        second: seconds % 60, micros: x.micros % USECS_PER_SEC, is_span: true, east: 0
+    }
+}
+
+priv fn Shown.number(s: Shown) -> i32 { day_number(s.year.to_i32(), s.month.to_i32(), s.day.to_i32()) }
+
+/// The day of the year. A month of an interval has 30 days.
+priv fn Shown.year_day(s: Shown) -> i64 {
+    if s.is_span { (s.year * 12 + s.month) * 30 + s.day } else { s.number().to_i64() - day_number(s.year.to_i32(), 1, 1).to_i64() + 1 }
+}
+
+/// As people count: 1 for 1 BC.
+priv fn Shown.counted(s: Shown, year: i64) -> i64 { if s.is_span || year > 0 { year } else { 1 - year } }
+
+/// The Monday that the ISO year begins with, as a day number.
+priv fn iso_start(year: i32) -> i64 {
+    let fourth = day_number(year, 1, 4).to_i64()
+    fourth - fourth.rem_floor(7)
+}
+
+/// The ISO year and how many days of it are over. An interval's days can be far outside of its year.
+priv fn Shown.iso(s: Shown) -> (i32, i64) {
+    let day = s.number().to_i64()
+    let year = s.year.to_i32()
+    if day < iso_start(year) { year -= 1 } else if day >= iso_start(year.wrapping_add(1)) { year += 1 }
+    (year, day - iso_start(year))
+}
+
+/// `%0*d`: at least so many characters, the sign included.
+priv fn push_wide(mut out: std.bytes.Bytes, n: i64, width: i64) {
+    if n < 0 { out.push_byte('-') }
+    let size = n.unsigned_abs()
+    for _ in decimal_len(size) + (if n < 0 { 1 } else { 0 })..width { out.push_byte('0') }
+    out.push_u64(size)
+}
+
+priv fn push_cased(mut out: std.bytes.Bytes, word: str, w: TimeWord, width: u64) {
+    if w.casing is .Title { out.push_str(word) } else {
+        let letters: [u8] = word
+        for c in letters {
+            let small = lowered(c)
+            out.push_byte(if w.casing is .Upper && small >= 'a' && small <= 'z' { small - 32 } else { small })
+        }
+    }
+    if !w.bare && !w.local { for _ in word.len()..width { out.push_byte(' ') } }
+}
+
+priv fn Shown.push(s: Shown, mut out: std.bytes.Bytes, w: TimeWord, called: str) fails { Error } {
+    if s.is_span && w.name is .Era { .. } | .MonthName | .MonthShort | .DayName | .DayShort | .WeekDay | .IsoWeekDay | .Zone | .Offset | .ZoneHours | .ZoneMinutes {
+        fail .Pattern { code: "22007", message: "invalid format specification for an interval value", detail: "", hint: "Intervals are not tied to specific calendar dates." }
+    }
+    let start = out.len()
+    match w.name {
+        .Noon { dotted } => {
+            let late = s.hour % 24 >= 12
+            push_cased(mut out, if dotted { if late { "P.M." } else { "A.M." } } else { if late { "PM" } else { "AM" } }, w, 0)
+        }
+        .Era { dotted } => push_cased(mut out, if dotted { if s.year <= 0 { "B.C." } else { "A.D." } } else { if s.year <= 0 { "BC" } else { "AD" } }, w, 0)
+        .MonthName => push_cased(mut out, MONTH_NAMES[(s.month - 1).to_u64()], w, 9)
+        .MonthShort => push_cased(mut out, MONTH_NAMES[(s.month - 1).to_u64()][..3], w, 0)
+        .DayName => push_cased(mut out, DAY_NAMES[s.weekday()], w, 9)
+        .DayShort => push_cased(mut out, DAY_NAMES[s.weekday()][..3], w, 0)
+        .Roman => {
+            if s.month != 0 || s.year != 0 {
+                // Whole years count as December.
+                let at = if s.month == 0 { if s.year >= 0 { 11 } else { 0 } } else if s.month < 0 { 12 + s.month } else { s.month - 1 }
+                push_cased(mut out, ROMAN_MONTHS[at.to_u64()], TimeWord { local: false, ..w }, 4)
+            }
+        }
+        .Zone => push_cased(mut out, called, TimeWord { casing: if w.casing is .Upper { .Title } else { .Lower }, ..w }, 0)
+        .ZoneHours | .Offset => {
+            let away = s.east.unsigned_abs()
+            out.push_byte(if s.east >= 0 { '+' } else { '-' })
+            push_wide(mut out, (away / 3600).to_i64(), if w.bare && w.name is .Offset { 0 } else { 2 })
+            if w.name is .Offset && away % 3600 != 0 {
+                out.push_byte(':')
+                push_wide(mut out, (away % 3600 / 60).to_i64(), 2)
+            }
+        }
+        .ZoneMinutes => push_wide(mut out, (s.east.unsigned_abs() % 3600 / 60).to_i64(), 2)
+        .Exactly => {}
+        _ => {
+            s.push_number(mut out, w)
+            if !(w.ending is .Plain) && out.len() > start {
+                let digits = out.view_of()[start..].to_vec()
+                push_ending(mut out, digits, w.ending)?
+            }
+        }
+    }
+}
+
+priv fn Shown.weekday(s: Shown) -> u64 { (s.number().to_i64() + 1).rem_floor(7).to_u64() }
+
+priv fn Shown.push_number(s: Shown, mut out: std.bytes.Bytes, w: TimeWord) {
+    let (n, width): (i64, i64) = match w.name {
+        .Hour24 => (s.hour, 2)
+        .Hour12 => (if s.hour % 12 == 0 { 12 } else { s.hour % 12 }, 2)
+        .Minute => (s.minute, 2)
+        .Second => (s.second, 2)
+        .Month => (s.month, 2)
+        .Fraction(digits) => return push_wide(mut out, s.micros / pow10(6 - digits.to_i64()).to_i64(), digits.to_i64())
+        .Millis => return push_wide(mut out, s.micros / 1000, 3)
+        .Micros => return push_wide(mut out, s.micros, 6)
+        .DaySeconds => return push_wide(mut out, s.hour * 3600 + s.minute * 60 + s.second, 0)
+        .YearDay => return push_wide(mut out, s.year_day(), if w.bare { 0 } else { 3 })
+        .IsoYearDay => return push_wide(mut out, s.iso().1 + 1, if w.bare { 0 } else { 3 })
+        .MonthDay => return push_wide(mut out, s.day, if w.bare { 0 } else { 2 })
+        .WeekDay => (s.weekday().to_i64() + 1, 1)
+        .IsoWeekDay => (if s.weekday() == 0 { 7 } else { s.weekday().to_i64() }, 1)
+        .Week => return push_wide(mut out, (s.year_day() - 1) / 7 + 1, if w.bare { 0 } else { 2 })
+        .IsoWeek => return push_wide(mut out, s.iso().1 / 7 + 1, if w.bare { 0 } else { 2 })
+        .MonthWeek => return push_wide(mut out, (s.day - 1) / 7 + 1, 0)
+        .Quarter => {
+            if s.month == 0 { return }
+            return push_wide(mut out, (s.month - 1) / 3 + 1, 0)
+        }
+        .Julian => return push_wide(mut out, s.number().to_i64(), 0)
+        .Century => {
+            let n = if s.is_span { s.year / 100 } else if s.year > 0 { (s.year - 1) / 100 + 1 } else { s.year / 100 - 1 }
+            (n, if n > 99 || n < -99 { 0 } else { 2 })
+        }
+        .YearComma => {
+            let year = s.counted(s.year)
+            push_wide(mut out, year / 1000, 0)
+            out.push_byte(',')
+            return push_wide(mut out, year % 1000, 3)
+        }
+        .Year { digits, iso } => {
+            let year = s.counted(if iso { s.iso().0.to_i64() } else { s.year })
+            let shown = if digits == 4 { year } else { year % pow10(digits.to_i64()).to_i64() }
+            if digits == 1 { return push_wide(mut out, shown, 1) }
+            return push_wide(mut out, shown, if w.bare { 0 } else { digits.to_i64() + if s.counted(s.year) < 0 { 1 } else { 0 } })
+        }
+        _ => return
+    }
+    push_wide(mut out, n, if w.bare { 0 } else { width + if n < 0 { 1 } else { 0 } })
+}

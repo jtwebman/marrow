@@ -1,0 +1,443 @@
+/// `to_char` for numbers. The rules are Postgres's; see licenses/postgresql.txt.
+namespace types
+
+/// Where the sign of an `S` goes: before the first digit, or behind the last one.
+@derive(Copy, Eq)
+priv enum SignPlace { Nowhere, Before, After }
+
+/// What a pattern says of the number as a whole.
+@derive(Copy)
+struct NumberForm {
+    /// Digits before and after the point.
+    before: u64 = 0
+    after: u64 = 0
+    /// Digits behind `V`.
+    times: u64 = 0
+    shifts: bool = false
+    /// Where the first `0` is among the digits, and how many digits there are up to the last one.
+    zero_from: Option<u64> = .None
+    zero_to: u64 = 0
+    point: bool = false
+    sign: SignPlace = .Nowhere
+    /// How many digits an `S` follows.
+    sign_after: u64 = 0
+    minus: bool = false
+    plus: bool = false
+    angles: bool = false
+    blank: bool = false
+    bare: bool = false
+    roman: bool = false
+    exponent: bool = false
+}
+
+fn NumberForm.of(pattern: str) -> NumberForm fails { Error } {
+    let f = NumberForm {}
+    let p = Pattern.of(pattern)
+    while p.next_number() is .Some(piece) {
+        if piece is .Word { name, .. } { f.add(name)? }
+    }
+    f
+}
+
+priv fn NumberForm.add(mut f: NumberForm, name: NumberName) fails { Error } {
+    if f.exponent { fail bad_pattern(if name is .Exponent { "cannot use \"EEEE\" twice" } else { "\"EEEE\" must be the last pattern used" }) }
+    let has_sign = f.sign != .Nowhere
+    match name {
+        .Nine => {
+            if f.angles { fail bad_pattern("\"9\" must be ahead of \"PR\"") }
+            if f.shifts { f.times += 1 } else if f.point { f.after += 1 } else { f.before += 1 }
+        }
+        .Zero => {
+            if f.angles { fail bad_pattern("\"0\" must be ahead of \"PR\"") }
+            if f.zero_from.is_none() && !f.point { f.zero_from = .Some(f.before) }
+            if f.point { f.after += 1 } else { f.before += 1 }
+            f.zero_to = f.before + f.after
+        }
+        .Point | .LocalPoint => {
+            if f.point { fail bad_pattern("multiple decimal points") }
+            if f.shifts { fail bad_pattern("cannot use \"V\" and decimal point together") }
+            f.point = true
+        }
+        .Blank => if f.before == 0 && f.after == 0 && f.zero_from.is_none() { f.blank = true }
+        .Bare => f.bare = true
+        .Sign => {
+            if has_sign { fail bad_pattern("cannot use \"S\" twice") }
+            if f.plus || f.minus || f.angles { fail bad_pattern("cannot use \"S\" and \"PL\"/\"MI\"/\"SG\"/\"PR\" together") }
+            f.sign = if f.point { .After } else { .Before }
+            f.sign_after = f.before
+        }
+        .Minus => {
+            if has_sign { fail bad_pattern("cannot use \"S\" and \"MI\" together") }
+            f.minus = true
+        }
+        .Plus => {
+            if has_sign { fail bad_pattern("cannot use \"S\" and \"PL\" together") }
+            f.plus = true
+        }
+        .Either => {
+            if has_sign { fail bad_pattern("cannot use \"S\" and \"SG\" together") }
+            f.minus = true
+            f.plus = true
+        }
+        .Angles => {
+            if has_sign || f.plus || f.minus { fail bad_pattern("cannot use \"PR\" and \"S\"/\"PL\"/\"MI\"/\"SG\" together") }
+            f.angles = true
+        }
+        .Roman => {
+            if f.roman { fail bad_pattern("cannot use \"RN\" twice") }
+            f.roman = true
+        }
+        .Times => {
+            if f.point { fail bad_pattern("cannot use \"V\" and decimal point together") }
+            f.shifts = true
+        }
+        .Exponent => {
+            if f.blank || f.bare || f.sign != .Nowhere || f.angles || f.minus || f.plus || f.roman || f.shifts {
+                fail .Pattern { code: "42601", message: "\"EEEE\" is incompatible with other formats", detail: "\"EEEE\" may only be used together with digit and decimal point patterns.", hint: "" }
+            }
+            f.exponent = true
+        }
+        .Comma | .Group | .Currency | .Ending | .Nothing => {}
+    }
+    if f.roman && (f.zero_from is .Some(_) || f.point || f.sign != .Nowhere || f.minus || f.plus || f.angles || f.blank || f.shifts || f.exponent) {
+        fail .Pattern { code: "42601", message: "\"RN\" is incompatible with other formats", detail: "\"RN\" may only be used together with \"FM\".", hint: "" }
+    }
+}
+
+// ---- the digits ----
+
+/// A number as it's written before the pattern gives it its form.
+priv struct Digits { negative: bool, text: str }
+
+priv fn number_as(v: Value, pattern: str) -> Value fails { Error } {
+    if pattern.is_empty() { return .Text("") }
+    let f = NumberForm.of(pattern)?
+    if f.exponent { return .Text(scientific(v, f)) }
+    if f.roman { return .Text(formed(f, Digits { negative: false, text: roman_or_hashes(rounded_whole(v)) }, pattern)?) }
+    let d = digits_of(v, mut f)?
+    let before = d.text.find(".") ?? d.text.len()
+    if before > f.before { d.text = hashes(f.before, f.after) }
+    .Text(formed(f, d, pattern)?)
+}
+
+priv fn hashes(before: u64, after: u64) -> str {
+    let out = "#".repeat(before)
+    out.push(".")
+    out.push("#".repeat(after))
+    out
+}
+
+priv const FLOAT8_DIGITS: u64 = 15
+priv const FLOAT4_DIGITS: u64 = 6
+
+/// Rounded to the pattern's digits. A float has only so many, which then changes the pattern's too.
+priv fn digits_of(v: Value, mut f: NumberForm) -> Digits fails { Error } {
+    match v {
+        .Int4(_) | .Int8(_) => {
+            let n = as_i64(v)
+            let of = of_time(v)
+            if f.shifts {
+                f.before += f.times
+                if n != 0 {
+                    if f.times > 18 { fail .Range { of } }
+                    n = as_i64(int_value(of, n.checked_mul(pow10(f.times.to_i64()).to_i64()) ?? fail .Range { of })?)
+                }
+            }
+            let text: str = ""
+            std.text.push_u64(mut text, n.unsigned_abs())
+            if f.after > 0 {
+                text.push(".")
+                text.push("0".repeat(f.after))
+            }
+            Digits { negative: n < 0, text }
+        }
+        .Numeric(x) => {
+            let n = x.clone()
+            if f.shifts {
+                f.before += f.times
+                n = n.mul(within_limits(from_decimal(false, 1, f.times.to_i64()))?)?
+            }
+            digits_in(n.round(std.num.min(f.after, MAX_SCALE.to_u64()).to_i64())?.to_text())
+        }
+        .Float8(x) => {
+            f.before += f.times
+            float_digits(if f.shifts { x * std.f64.pow(10.0, f.times.to_f64()) } else { x }, FLOAT8_DIGITS, mut f)
+        }
+        .Float4(x) => {
+            f.before += f.times
+            float_digits((if f.shifts { x * std.f64.pow(10.0, f.times.to_f64()).to_f32() } else { x }).to_f64(), FLOAT4_DIGITS, mut f)
+        }
+        _ => {
+            assert false
+            Digits { negative: false, text: "" }
+        }
+    }
+}
+
+priv fn digits_in(text: str) -> Digits { if text.starts_with("-") { Digits { negative: true, text: text[1..].clone() } } else { Digits { negative: false, text: text.clone() } } }
+
+priv fn float_digits(x: f64, most: u64, mut f: NumberForm) -> Digits {
+    if x.is_nan() || x.is_infinite() {
+        let text = if x.is_nan() { "NaN" } else { "Infinity" }
+        f.after = std.num.min(f.after, most.saturating_sub(text.len()))
+        return Digits { negative: x < 0.0, text: text.clone() }
+    }
+    let n = exact(x.abs())
+    let whole = rounded_even(n, 0).to_text().len()
+    f.after = if whole >= most { 0 } else { std.num.min(f.after, most - whole) }
+    Digits { negative: x.to_bits() >> 63 == 1, text: rounded_even(n, f.after.to_i64()).to_text() }
+}
+
+/// All the digits of a finite float that isn't negative.
+priv fn exact(x: f64) -> Numeric {
+    let (m, e) = parts(x)
+    let n = Numeric.from_u64(m)
+    if e >= 0 { return product(n, times_itself(2, e)) }
+    // m / 2^k is m * 5^k / 10^k.
+    let r = product(n, times_itself(5, -e))
+    let tenths = from_decimal(false, 1, e)
+    product(r, tenths)
+}
+
+priv fn times_itself(base: u64, count: i64) -> Numeric {
+    let r = one()
+    let square = Numeric.from_u64(base)
+    let left = count
+    while left > 0 {
+        if left % 2 == 1 { r = product(r, square) }
+        left /= 2
+        if left > 0 { square = product(square, square) }
+    }
+    r
+}
+
+/// Rounded as C prints floats: exactly half goes to the even digit.
+priv fn rounded_even(n: Numeric, scale: i64) -> Numeric {
+    let below = cut(n.clone(), scale, false)
+    let above = cut(n.clone(), scale, true)
+    if cmp_abs(below, above) is .Equal { return above }
+    let twice = sum(above, below, false)
+    let is_half = cmp_abs(twice, sum(n, n, false)) is .Equal
+    if is_half && is_even_at(below, scale) { below } else { above }
+}
+
+priv fn is_even_at(n: Numeric, scale: i64) -> bool {
+    let place = -(scale + DIGIT_LEN - 1) / DIGIT_LEN
+    n.digit(place) / pow10((-scale).rem_floor(DIGIT_LEN)) % 2 == 0
+}
+
+// ---- 1.5e+01 and XV ----
+
+/// The digits from the first one that's no zero, and the power of ten of that one. Zero has a single one.
+priv fn leading_digits(n: Numeric) -> (Vec<u8>, i64) {
+    let text = n.to_text()
+    let point = text.find(".") ?? text.len()
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let first: Option<u64> = .None
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '-' || c == '.' || c == '0' && first.is_none() { continue }
+        if first.is_none() { first = .Some(i) }
+        out.push(c)
+    }
+    let .Some(at) = first else { return (['0'], 0) }
+    (out, if at < point { (point - at).to_i64() - 1 } else { point.to_i64() - at.to_i64() })
+}
+
+/// `EEEE`. A `numeric` and a `bigint` can get two digits before the point, `10.0e+00`, when 9.99 is rounded, as in Postgres.
+priv fn scientific(v: Value, f: NumberForm) -> str {
+    let (n, negative, is_float) = match v {
+        .Numeric(x) if x.is_finite() => (x.clone(), x.sign() < 0, false)
+        .Int8(x) => (Numeric.from_i64(x), x < 0, false)
+        .Int4(x) => (Numeric.from_i64(x.to_i64()), x < 0, true)
+        .Float8(x) if x.is_finite() => (exact(x.abs()), x.to_bits() >> 63 == 1, true)
+        .Float4(x) if x.is_finite() => (exact(x.to_f64().abs()), x.to_f64().to_bits() >> 63 == 1, true)
+        _ => return " ${hashes(f.before, f.after + 4)}"
+    }
+    let (digits, power) = leading_digits(n)
+    let up = f.after + 1 < digits.len() && {
+        let next = digits[f.after + 1]
+        let is_half = next == '5' && digits.view_of()[f.after + 2..].all { c => c == '0' }
+        next >= '5' && !(is_float && is_half && digits[f.after] % 2 == 0)
+    }
+    digits.truncate(std.num.min(digits.len(), f.after + 1))
+    let grew = up && add_one(mut digits)
+    if grew && is_float {
+        power += 1
+        digits.truncate(digits.len() - 1)
+    }
+    let out: str = if negative { "-" } else { " " }
+    let whole: u64 = if grew && !is_float { 2 } else { 1 }
+    for i in 0..whole + f.after {
+        if i == whole { out.push(".") }
+        out.push_byte((if i < digits.len() { digits[i] } else { '0' }) & 127)
+    }
+    let size = power.unsigned_abs()
+    out.push(if power < 0 { "e-" } else { "e+" })
+    if size < 10 { out.push("0") }
+    std.text.push_u64(mut out, size)
+    out
+}
+
+/// Adds one to the last digit. `true` when that made the number a digit longer.
+priv fn add_one(mut digits: Vec<u8>) -> bool {
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        if digits[i] < '9' {
+            digits[i] += 1
+            return false
+        }
+        digits[i] = '0'
+    }
+    // It was all nines.
+    digits[0] = '1'
+    digits.push('0')
+    true
+}
+
+/// As a whole number. One that's too big, or none, is told as 0, which has no Roman numeral either.
+priv fn rounded_whole(v: Value) -> i64 {
+    match v {
+        .Int4(_) | .Int8(_) => as_i64(v)
+        .Numeric(x) => if x.is_finite() { numeric_to_i64(x.clone().round_at(0)) ?? 0 } else { 0 }
+        .Float8(x) => if x.abs() < 1e6 { x.round_ties_even().to_i64() } else { 0 }
+        .Float4(x) => if x.to_f64().abs() < 1e6 { x.to_f64().round_ties_even().to_i64() } else { 0 }
+        _ => 0
+    }
+}
+
+priv const ROMAN_PARTS: [(i64, str); 13] = [
+    (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")
+]
+/// `MMMDCCCLXXXVIII`
+priv const LONGEST_ROMAN: u64 = 15
+
+priv fn to_roman(n: i64) -> str {
+    let out: str = ""
+    let left = n
+    for (value, word) in ROMAN_PARTS {
+        while left >= value {
+            out.push(word)
+            left -= value
+        }
+    }
+    out
+}
+
+priv fn roman_or_hashes(n: i64) -> str { if n < 1 || n > 3999 { "#".repeat(LONGEST_ROMAN) } else { to_roman(n) } }
+
+// ---- the form ----
+
+priv struct NumberWriter {
+    form: NumberForm
+    negative: bool
+    digits: str
+    /// How many places before the point the number leaves empty.
+    pad: u64
+    /// How many places were written, and the next of the digits.
+    place: u64
+    next: u64
+    /// With `FM`: the last digit behind the point that's no zero, or the point.
+    last: Option<u64>
+    signed: bool
+    /// Whether the last place had a digit.
+    inside: bool
+}
+
+priv fn formed(form: NumberForm, move d: Digits, pattern: str) -> str fails { Error } {
+    let f = form
+    let point = d.text.find(".") ?? d.text.len()
+    let w = NumberWriter { form: f, negative: d.negative, digits: d.text, pad: if f.before > point { f.before - point } else { 0 }, place: 0, next: 0, last: .None, signed: false, inside: false }
+    if f.plus || f.minus {
+        // `MI`, `PL` and `SG` write it, but `PL` alone has nothing for a minus.
+        w.signed = f.minus
+    } else {
+        if !d.negative && f.bare { w.form.angles = false }
+        w.signed = !d.negative && f.bare && f.sign is .Nowhere
+        if f.sign is .Before && f.before == f.sign_after { w.form.sign = .After }
+    }
+    if f.bare && f.point { w.last = w.last_that_counts(point) }
+    w.write(pattern)?
+}
+
+priv fn NumberWriter.last_that_counts(w: NumberWriter, point: u64) -> Option<u64> {
+    let n = w.digits.len()
+    if point == n { return .None }
+    let last = point
+    for i in point + 1..n { if w.digits.byte(i) != '0' { last = i } }
+    // A `0` in the pattern keeps its digit.
+    if w.form.zero_to > w.pad { last = std.num.max(last, std.num.min(n - 1, w.form.zero_to - w.pad)) }
+    .Some(last)
+}
+
+priv fn NumberWriter.write(mut w: NumberWriter, pattern: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() + 2 * LONGEST_ROMAN)
+    let f = w.form
+    let places = f.before + f.after + if !w.signed && w.pad == 0 { 1 } else { 0 } + if w.pad > 0 { 1 } else { 0 } + if f.point { 1 } else { 0 }
+    let p = Pattern.of(pattern)
+    while p.next_number() is .Some(piece) {
+        let .Word { name, casing } = piece else {
+            if piece is .Plain(c) { out.push_bytes(p.bytes[c.from..c.to]) }
+            continue
+        }
+        // With `FM` nothing stands for what isn't there.
+        let gap = if f.bare { "" } else { " " }
+        match name {
+            .Nine | .Zero | .Point | .LocalPoint => if !f.roman { w.put(mut out, name is .Zero, places) }
+            .Comma | .Group => out.push_str(if w.inside { "," } else { gap })
+            .Currency => out.push_byte(' ')
+            .Roman => {
+                if !f.bare { for _ in w.digits.len()..LONGEST_ROMAN { out.push_byte(' ') } }
+                out.push_str(if casing is .Lower { std.text.ascii_lower_str(w.digits) } else { w.digits.clone() })
+            }
+            .Ending => if !(f.roman || w.negative || f.point || w.digits.starts_with("#")) { push_ending(mut out, w.digits, if casing is .Lower { .Lower } else { .Upper })? }
+            .Minus => out.push_str(if w.negative { "-" } else { gap })
+            .Plus => out.push_str(if w.negative { gap } else { "+" })
+            .Either => out.push_byte(if w.negative { '-' } else { '+' })
+            .Blank | .Exponent | .Bare | .Sign | .Angles | .Times | .Nothing => {}
+        }
+    }
+    try { out.into_str()? } catch { _ => fail .Damaged { of: .Text } }
+}
+
+/// Whether it's the 0 before the point, for which there's only a blank.
+priv fn NumberWriter.is_lone_zero(w: NumberWriter) -> bool { w.form.zero_from.is_none() && w.next == 0 && w.digits.starts_with("0") && w.form.after != 0 }
+
+/// Whether nothing is behind the point.
+priv fn NumberWriter.ends_at_point(w: NumberWriter) -> bool { w.last is .Some(i) && w.digits.byte(i) == '.' }
+
+/// A digit, the point, or what stands for them, with the sign if it goes here. `places` is how many there are.
+priv fn NumberWriter.put(mut w: NumberWriter, mut out: std.bytes.Bytes, is_zero: bool, places: u64) {
+    w.inside = false
+    let bare = w.form.bare
+    let filled = w.form.zero_from is .Some(from) && w.place >= from
+    let begins = w.place >= w.pad || w.form.zero_from == .Some(w.place)
+    if !w.signed && begins && (!w.is_lone_zero() || w.ends_at_point()) {
+        if w.form.sign is .Nowhere {
+            if w.form.angles { out.push_byte(if w.negative { '<' } else { ' ' }) } else if w.negative { out.push_byte('-') } else if !bare { out.push_byte(' ') }
+            w.signed = true
+        } else if w.form.sign is .Before {
+            out.push_byte(if w.negative { '-' } else { '+' })
+            w.signed = true
+        }
+    }
+    if w.place < w.pad {
+        if filled {
+            out.push_byte('0')
+            w.inside = true
+        } else if !bare { out.push_byte(' ') }
+    } else if w.next < w.digits.len() {
+        let c = w.digits.byte(w.next)
+        if c == '.' { out.push_byte('.') } else if w.last is .Some(last) && w.next > last && !is_zero {} else if w.is_lone_zero() {
+            if !bare { out.push_byte(' ') } else if w.ends_at_point() { out.push_byte('0') }
+        } else {
+            out.push_byte(c)
+            w.inside = true
+        }
+        w.next += 1
+    }
+    w.place += 1
+    if w.place != places - 1 || w.last == .Some(w.next) { return }
+    if w.form.angles && w.signed { out.push_byte(if w.negative { '>' } else { ' ' }) } else if w.form.sign is .After { out.push_byte(if w.negative { '-' } else { '+' }) }
+}

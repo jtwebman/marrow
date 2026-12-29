@@ -1,0 +1,258 @@
+/// Reads the patterns of `to_char`, `to_number`, `to_timestamp` and `to_date`, one piece after another, so a long one
+/// takes no memory. The rules are Postgres's; see licenses/postgresql.txt.
+namespace types
+
+struct Pattern {
+    bytes: [u8]
+    at: u64 = 0
+    quoted: bool = false
+}
+
+/// A character that stands for itself.
+@derive(Copy, Eq)
+priv enum Mark { Blank, Separator, Other }
+
+@derive(Copy)
+priv struct Plain { from: u64, to: u64, mark: Mark }
+
+/// `TH` or `th` behind a number.
+@derive(Copy, Eq)
+priv enum Ending { Plain, Upper, Lower }
+
+@derive(Copy, Eq)
+priv enum Casing { Upper, Lower, Title }
+
+fn Pattern.of(text: str) -> Pattern { Pattern { bytes: text } }
+
+fn Pattern.done(p: Pattern) -> bool { p.at >= p.bytes.len() }
+
+/// The next byte, or 0 at the end. No text has a 0.
+priv fn Pattern.peek(p: Pattern, ahead: u64) -> u8 { byte_or_zero(p.bytes, p.at + ahead) }
+
+priv fn byte_or_zero(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+/// Whether `word`, which is in upper case, is next in upper or lower case. `Month` and the like can also begin with a capital.
+priv fn Pattern.casing(p: Pattern, word: str, titled: bool) -> Option<Casing> {
+    let n = word.len()
+    if p.bytes.len() - p.at < n { return .None }
+    let (upper, lower, title) = (true, true, titled)
+    for i in 0..n {
+        let c = p.bytes[p.at + i]
+        let big = word.byte(i)
+        let small = lowered(big)
+        upper = upper && c == big
+        lower = lower && c == small
+        title = title && c == if i == 0 { big } else { small }
+        if !(upper || lower || title) { return .None }
+    }
+    .Some(if upper { .Upper } else if title { .Title } else { .Lower })
+}
+
+priv fn Pattern.take(mut p: Pattern, word: str) -> bool {
+    let found = p.casing(word, false).is_some()
+    if found { p.at += word.len() }
+    found
+}
+
+priv fn Pattern.ending(mut p: Pattern) -> Ending {
+    let e: Ending = match p.casing("TH", false) { .Some(.Upper) => .Upper, .Some(_) => .Lower, .None => .Plain }
+    if !(e is .Plain) { p.at += 2 }
+    e
+}
+
+/// The next character for itself: after a `\`, inside quotes, or one that means nothing. `.None` for a quote.
+priv fn Pattern.plain(mut p: Pattern) -> Option<Plain> {
+    let c = p.peek(0)
+    if c == '"' {
+        p.quoted = !p.quoted
+        p.at += 1
+        return .None
+    }
+    let escapes = c == '\\' && if p.quoted { p.at + 1 < p.bytes.len() } else { p.peek(1) == '"' }
+    if escapes { p.at += 1 }
+    let from = p.at
+    p.at += char_size(p.bytes, from)
+    let first = p.bytes[from]
+    let mark: Mark = if p.quoted { .Other } else if is_blank(first) { .Blank } else if is_separator(first) { .Separator } else { .Other }
+    .Some(Plain { from, to: p.at, mark })
+}
+
+priv fn char_size(b: [u8], at: u64) -> u64 {
+    let c = b[at]
+    std.num.min(if c < 192 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }, b.len() - at)
+}
+
+/// ASCII that's no letter, digit or blank.
+priv fn is_separator(c: u8) -> bool { c > ' ' && c < 127 && !(c >= '0' && c <= '9') && !(lowered(c) >= 'a' && lowered(c) <= 'z') }
+
+priv fn lowered(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// `st`, `nd`, `rd` or `th` for a number that ends in these digits.
+priv fn push_ending(mut out: std.bytes.Bytes, digits: [u8], e: Ending) fails { Error } {
+    if e is .Plain { return }
+    let n = digits.len()
+    let last = if n == 0 { 0 } else { digits[n - 1] }
+    if last < '0' || last > '9' { fail .Undefined { code: "22P02", message: "\"${std.text.from_utf8_lossy(digits)}\" is not a number" } }
+    let is_teen = n > 1 && digits[n - 2] == '1'
+    let word = if is_teen { "th" } else { match last { '1' => "st", '2' => "nd", '3' => "rd", _ => "th" } }
+    out.push_str(if e is .Upper { std.text.ascii_upper_str(word) } else { word.clone() })
+}
+
+priv fn bad_pattern(message: str) -> Error { .Undefined { code: "42601", message: message.clone() } }
+
+/// How much memory `to_char` and its kin take, before they take it.
+pub fn pattern_room(op: TimeOp, args: [Value], zone: Zone) -> u64 {
+    let .Text(pattern) = args[1] else { return 0 }
+    let n = args[0].weight()
+    // A number is as long as its text at most, and is copied a few times.
+    if op is .Read { return 8 * std.num.min(pattern.len(), n) }
+    if args[0] is .Interval(_) | .Timestamp(_) | .Timestamptz(_) { shown_room(pattern, zone) } else { 4 * (pattern.len() + args[0].text_room()) }
+}
+
+/// Up to this size a pattern's answer grows as it's written.
+priv const LITTLE_PATTERN: u64 = 1024
+
+/// How long the answer for a time can be. A few letters can stand for many: `J` for 1721060.
+fn shown_room(pattern: str, zone: Zone) -> u64 {
+    // A zone's name can be as long as whoever set it wanted.
+    let name = std.num.max(zone.longest_letters(), 32)
+    if pattern.len() <= LITTLE_PATTERN && name == 32 { return 0 }
+    let n: u64 = 0
+    let p = Pattern.of(pattern)
+    while p.next_time() is .Some(piece) { n += match piece { .Plain(c) => c.to - c.from, .Word(w) => if w.name is .Zone { name } else { 16 } } }
+    n
+}
+
+// ---- times ----
+
+@derive(Copy, Eq)
+priv enum TimeName {
+    /// `A.M.` with `dotted`, and `A.D.` for an era.
+    Noon { dotted: bool }
+    Era { dotted: bool }
+    Century, Quarter, YearComma
+    /// The last `digits` of the year, or of the year that the ISO week belongs to.
+    Year { digits: u8, iso: bool }
+    Month, MonthName, MonthShort, Roman
+    /// Of the year, the ISO year, the month, the week from Sunday and from Monday.
+    YearDay, IsoYearDay, MonthDay, WeekDay, IsoWeekDay
+    DayName, DayShort, Julian
+    Week, IsoWeek, MonthWeek
+    Hour24, Hour12, Minute, Second, DaySeconds
+    Millis, Micros
+    Fraction(u8)
+    Zone, Offset, ZoneHours, ZoneMinutes
+    /// `FX`: what's read must have the pattern's form.
+    Exactly
+}
+
+/// By letter, and the longer ones first.
+priv const TIME_NAMES: [(str, TimeName); 54] = [
+    ("A.D.", .Era { dotted: true }), ("A.M.", .Noon { dotted: true }), ("AD", .Era { dotted: false }), ("AM", .Noon { dotted: false }),
+    ("B.C.", .Era { dotted: true }), ("BC", .Era { dotted: false }), ("CC", .Century),
+    ("DAY", .DayName), ("DDD", .YearDay), ("DD", .MonthDay), ("DY", .DayShort), ("D", .WeekDay),
+    ("FF1", .Fraction(1)), ("FF2", .Fraction(2)), ("FF3", .Fraction(3)), ("FF4", .Fraction(4)), ("FF5", .Fraction(5)), ("FF6", .Fraction(6)),
+    ("FX", .Exactly), ("HH24", .Hour24), ("HH12", .Hour12), ("HH", .Hour12),
+    ("IDDD", .IsoYearDay), ("ID", .IsoWeekDay), ("IW", .IsoWeek), ("IYYY", .Year { digits: 4, iso: true }), ("IYY", .Year { digits: 3, iso: true }),
+    ("IY", .Year { digits: 2, iso: true }), ("I", .Year { digits: 1, iso: true }), ("J", .Julian),
+    ("MI", .Minute), ("MM", .Month), ("MONTH", .MonthName), ("MON", .MonthShort), ("MS", .Millis),
+    ("OF", .Offset), ("P.M.", .Noon { dotted: true }), ("PM", .Noon { dotted: false }), ("Q", .Quarter), ("RM", .Roman),
+    ("SSSSS", .DaySeconds), ("SSSS", .DaySeconds), ("SS", .Second), ("TZH", .ZoneHours), ("TZM", .ZoneMinutes), ("TZ", .Zone), ("US", .Micros),
+    ("WW", .Week), ("W", .MonthWeek), ("Y,YYY", .YearComma), ("YYYY", .Year { digits: 4, iso: false }), ("YYY", .Year { digits: 3, iso: false }),
+    ("YY", .Year { digits: 2, iso: false }), ("Y", .Year { digits: 1, iso: false })
+]
+
+@derive(Copy)
+priv struct TimeWord {
+    name: TimeName
+    casing: Casing
+    /// `FM`: without what fills it up.
+    bare: bool
+    /// `TM`: a name in the language of the session, which is always English here. Nothing fills it up either.
+    local: bool
+    ending: Ending
+    /// Where it's written, for messages.
+    from: u64
+    to: u64
+}
+
+@derive(Copy)
+priv enum TimePiece { Word(TimeWord), Plain(Plain) }
+
+priv fn Pattern.time_name(p: Pattern) -> Option<(TimeName, Casing, u64)> {
+    let first = lowered(p.peek(0))
+    if first < 'a' || first > 'z' { return .None }
+    let all: [(str, TimeName)] = TIME_NAMES
+    for i in 0..all.len() {
+        if lowered(all[i].0.byte(0)) != first { continue }
+        let name = all[i].1
+        if p.casing(all[i].0, name is .MonthName | .MonthShort | .DayName | .DayShort) is .Some(c) { return .Some((name, c, all[i].0.len())) }
+    }
+    .None
+}
+
+fn Pattern.next_time(mut p: Pattern) -> Option<TimePiece> {
+    while !p.done() {
+        if !p.quoted {
+            let bare = p.take("FM")
+            let local = !bare && p.take("TM")
+            if p.time_name() is .Some((name, casing, len)) {
+                let from = p.at
+                p.at += len
+                let to = p.at
+                let ending = p.ending()
+                // `SP` would spell the number out, which Postgres doesn't do either.
+                if ending is .Plain && p.peek(0) == 'S' && p.peek(1) == 'P' { p.at += 2 }
+                return .Some(.Word(TimeWord { name, casing, bare, local, ending, from, to }))
+            }
+            if p.done() { break }
+        }
+        if p.plain() is .Some(c) { return .Some(.Plain(c)) }
+    }
+    .None
+}
+
+// ---- numbers ----
+
+@derive(Copy, Eq)
+priv enum NumberName {
+    Nine, Zero, Point, LocalPoint, Comma, Group
+    /// `B`: a zero is blank.
+    Blank
+    Exponent, Bare, Currency
+    Minus, Plus, Either, Sign
+    /// `PR`: `<5>` for -5.
+    Angles
+    Roman, Ending
+    /// `V`: the digits behind it count as before the point, so the number is that much larger.
+    Times
+    /// `C` and `SP`, which do nothing.
+    Nothing
+}
+
+priv const NUMBER_NAMES: [(str, NumberName); 20] = [
+    (",", .Comma), (".", .Point), ("0", .Zero), ("9", .Nine), ("B", .Blank), ("C", .Nothing), ("D", .LocalPoint), ("EEEE", .Exponent), ("FM", .Bare),
+    ("G", .Group), ("L", .Currency), ("MI", .Minus), ("PL", .Plus), ("PR", .Angles), ("RN", .Roman), ("SG", .Either), ("SP", .Nothing), ("S", .Sign),
+    ("TH", .Ending), ("V", .Times)
+]
+
+@derive(Copy)
+priv enum NumberPiece { Word { name: NumberName, casing: Casing }, Plain(Plain) }
+
+fn Pattern.next_number(mut p: Pattern) -> Option<NumberPiece> {
+    let all: [(str, NumberName)] = NUMBER_NAMES
+    while !p.done() {
+        if !p.quoted {
+            let first = lowered(p.peek(0))
+            for i in 0..all.len() {
+                if lowered(all[i].0.byte(0)) != first { continue }
+                if p.casing(all[i].0, false) is .Some(casing) {
+                    p.at += all[i].0.len()
+                    return .Some(.Word { name: all[i].1, casing })
+                }
+            }
+        }
+        if p.plain() is .Some(c) { return .Some(.Plain(c)) }
+    }
+    .None
+}

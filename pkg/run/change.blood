@@ -64,6 +64,10 @@ enum Errand {
     Refuses
     /// Looks after its rows' foreign keys even if their columns stay as they are, because the other row is what's gone.
     Refers
+    /// It's for a MERGE.
+    Merges
+    /// Changes nothing, and only gives the row that it's told. For ON CONFLICT DO SELECT.
+    Selects
 }
 
 /// A column that a statement names, and where.
@@ -74,14 +78,14 @@ fn no_such_column(t: catalog.Table, name: str, position: u32) -> expr.Error {
 }
 
 /// The columns an INSERT is for.
-fn insert_columns(ast: sql.Ast, i: sql.Insert, t: catalog.Table) -> Vec<Named> fails { expr.Error } {
+fn insert_columns(ast: sql.Ast, columns: sql.List<sql.Place>, t: catalog.Table) -> Vec<Named> fails { expr.Error } {
     let out: Vec<Named> = []
-    if i.columns.len == 0 {
+    if columns.len == 0 {
         for c in 0..t.columns.len() { if !t.columns[c].is_dropped { out.push(Named { column: c.to_u32(), at: sql.NOWHERE }) } }
         return out
     }
-    for k in 0..i.columns.len {
-        let sql.Place.Column { name: text, steps, at } = ast.place(ast.item(i.columns, k)) else { fail unsupported("this INSERT", 0) }
+    for k in 0..columns.len {
+        let sql.Place.Column { name: text, steps, at } = ast.place(ast.item(columns, k)) else { fail unsupported("this INSERT", 0) }
         let name: str = ast.text(text).to_owned()
         let .Some(column) = t.column(name) else { fail no_such_column(t, name, ast.position(at)) }
         if steps.len > 0 { fail unsupported("INSERT into a part of a value", ast.position(at)) }
@@ -112,7 +116,7 @@ fn check_count(b: expr.Binder, ast: sql.Ast, xs: [expr.Bound], into: Into) fails
 
 /// Which of the given values don't count, because the column gets its default all the same. Refuses those that a column
 /// can't take. `is_default` says where nothing but DEFAULT was given.
-priv fn overridden(t: catalog.Table, columns: [Named], is_default: [bool], how: Option<sql.Overriding>) -> Vec<bool> fails { expr.Error } {
+fn overridden(t: catalog.Table, columns: [Named], is_default: [bool], how: Option<sql.Overriding>) -> Vec<bool> fails { expr.Error } {
     let out: Vec<bool> = Vec.filled(is_default.len, false)
     let order: Vec<u64> = []
     for j in 0..is_default.len { order.push(j) }
@@ -148,15 +152,15 @@ priv enum CheckedRows {
     /// DEFAULT VALUES
     Defaults
     Query { query: expr.Checked, overriding: Option<sql.Overriding> }
-    /// `.None` is DEFAULT.
-    Lists { lists: Vec<Vec<Option<expr.Bound>>> }
+    /// `.None` is DEFAULT. The columns that are `later` get theirs once a row's other values are known.
+    Lists { lists: Vec<Vec<Option<expr.Bound>>>, later: Vec<bool> }
     /// The only row of VALUES, whose functions make several of it.
     Spread { query: expr.Checked, first: Vec<Option<expr.Bound>> }
 }
 
 /// Checks an INSERT. The binder is at a level of its own, where only the queries of its WITH are known.
 fn check_insert(mut b: expr.Binder, ast: sql.Ast, i: sql.Insert, target: Shape, mut set: Setting) -> CheckedInsert fails { expr.Error } {
-    let into = Into { table: expr.Table { hidden: true, ..target.table.named(.None) }, columns: insert_columns(ast, i, target.table)?, is_named: i.columns.len > 0, sees: returning_tables(ast, i.into, target, i.returning)?, conflict: .None }
+    let into = Into { table: expr.Table { hidden: true, ..target.table.named(.None) }, columns: insert_columns(ast, i.columns, target.table)?, is_named: i.columns.len > 0, sees: returning_tables(ast, i.into, target, i.returning)?, conflict: .None }
     let out = Insert { params: [], warnings: [], rows: [], target: Target.new(target.table, mut set)?, source: Query.empty(), columns: [], defaults: [], on_demand: [], filter: .None, reads_itself: false, conflict: .None, returned: .None }
     if i.conflict is .Some(id) {
         set.spend(out.target.weight())
@@ -176,7 +180,7 @@ priv fn check_source(mut b: expr.Binder, ast: sql.Ast, from: sql.Id<sql.Select>,
         return check_values(mut b, ast, rows, t, into, how)?
     }
     b.add_hidden(into.table.clone())
-    let query = b.query(from, false)?
+    let query = b.source_query(from)?
     fit_into(mut query, mut b, ast, into)?
     .Query { query, overriding: how }
 }
@@ -208,8 +212,8 @@ fn CheckedInsert.compile(move c: CheckedInsert, mut t: expr.Tree, ast: sql.Ast, 
             out.source.add_ends(mut t, ast, conflict, into, base, returned, mut set)?
             out.look_at(sources)
         }
-        .Lists { lists } => {
-            out.add_lists(lists, into, mut t, mut set)?
+        .Lists { lists, later } => {
+            out.add_lists(lists, later, into, mut t, mut set)?
             out.source.add_ends(mut t, ast, conflict, into, base, returned, mut set)?
             out.source.asks = compile_asks(out.source.questions(), mut t, set)?
             out.source.make_shelves(mut t, set)?
@@ -244,7 +248,7 @@ fn Insert.add_defaults(mut i: Insert, mut set: Setting) fails { expr.Error } {
 }
 
 /// Postgres works out a single row together with its defaults, in the table's order of columns.
-priv fn Insert.in_one_row(move i: Insert) -> Insert {
+fn Insert.in_one_row(move i: Insert) -> Insert {
     if !(i.source.source is .Lists { rows } && rows.len() == 1) { return i }
     let .Lists { rows } = std.mem.replace(mut i.source.source, .Nothing) else { return i }
     let all: Vec<(u32, expr.Program)> = std.mem.take(mut i.defaults)
@@ -260,41 +264,58 @@ priv fn Insert.in_one_row(move i: Insert) -> Insert {
     i
 }
 
+/// One row of values. Where DEFAULT is written there's a null in the first list, and nothing in the second.
+fn bind_row(mut b: expr.Binder, ast: sql.Ast, items: sql.List<sql.Expr>, part: expr.Part) -> (Vec<expr.Bound>, Vec<Option<expr.Bound>>) fails { expr.Error } {
+    let list: Vec<Option<expr.Bound>> = []
+    let bound: Vec<expr.Bound> = []
+    for j in 0..items.len {
+        let id = ast.item(items, j)
+        let is_default = ast.expr(id) is .Default
+        let x = if is_default { b.null(ast.node(id).at) } else { b.value(id, part)? }
+        bound.push(x)
+        list.push(if is_default { .None } else { .Some(x) })
+    }
+    (bound, list)
+}
+
+/// The same values in the types of the columns that they're for.
+fn fit_row(mut b: expr.Binder, list: [Option<expr.Bound>], into: Into, t: catalog.Table) -> Vec<Option<expr.Bound>> fails { expr.Error } {
+    let out: Vec<Option<expr.Bound>> = []
+    for j in 0..list.len { out.push(if list[j] is .Some(x) { .Some(b.fit(x, t.columns[into.columns[j].column].named(), .Values)?) } else { .None }) }
+    out
+}
+
 priv fn check_values(mut b: expr.Binder, ast: sql.Ast, rows: sql.List<sql.Row>, t: catalog.Table, into: Into, how: Option<sql.Overriding>) -> CheckedRows fails { expr.Error } {
     let lists: Vec<Vec<Option<expr.Bound>>> = []
     for i in 0..rows.len {
         let items = ast.row(ast.item(rows, i)).items
-        let list: Vec<Option<expr.Bound>> = []
-        let bound: Vec<expr.Bound> = []
-        for j in 0..items.len {
-            let id = ast.item(items, j)
-            let is_default = ast.expr(id) is .Default
-            let x = if is_default { b.null(ast.node(id).at) } else { b.value(id, if rows.len == 1 { .ValuesRow } else { .Values })? }
-            bound.push(x)
-            list.push(if is_default { .None } else { .Some(x) })
-        }
+        let (bound, list) = bind_row(mut b, ast, items, if rows.len == 1 { .ValuesRow } else { .Values })?
         if i > 0 && list.len() != lists[0].len() { fail refused_at("42601", "VALUES lists must all be the same length", ast.position(ast.start(ast.item(items, 0)))) }
         check_count(b, ast, bound, into)?
-        for j in 0..list.len() { if list[j] is .Some(x) { list[j] = .Some(b.fit(x, t.columns[into.columns[j].column].named(), .Values)?) } }
-        lists.push(list)
+        lists.push(fit_row(mut b, list, into, t)?)
     }
     let is_default: Vec<bool> = Vec.filled(lists[0].len(), true)
     for l in lists { for j in 0..l.len() { is_default[j] = is_default[j] && l[j].is_none() } }
     let is_ignored = overridden(t, into.columns, is_default, how)?
     for i in 0..lists.len() { for j in 0..is_ignored.len() { if is_ignored[j] { lists[i][j] = .None } } }
     if spread_of(b, lists) is .Some(query) { return .Spread { query, first: std.mem.take(mut lists[0]) } }
-    .Lists { lists }
+    // Postgres takes the numbers of several rows from outside VALUES if the statement can't have a say in them.
+    let later: Vec<bool> = Vec.filled(lists[0].len(), false)
+    if lists.len() > 1 {
+        for j in 0..later.len() { later[j] = is_ignored[j] || is_default[j] && !(how is .Some(.System)) && t.columns[into.columns[j].column].identity is .Some(x) && x.always }
+    }
+    .Lists { lists, later }
 }
 
 /// Makes the programs for the rows of VALUES.
-priv fn Insert.add_lists(mut out: Insert, lists: [Vec<Option<expr.Bound>>], into: Into, mut tree: expr.Tree, mut set: Setting) fails { expr.Error } {
+fn Insert.add_lists(mut out: Insert, lists: [Vec<Option<expr.Bound>>], later: [bool], into: Into, mut tree: expr.Tree, mut set: Setting) fails { expr.Error } {
     let t = out.target.shape.table.clone()
     let columns: Vec<u32> = []
     for j in 0..lists[0].len() { columns.push(into.columns[j].column) }
     let programs: Vec<Vec<expr.Program>> = []
     // Postgres works out a single row in the table's order of columns, constants included.
     let order: Vec<u64> = []
-    for j in 0..columns.len() { order.push(j) }
+    for j in 0..columns.len() { if !later[j] { order.push(j) } }
     if lists.len == 1 { order.sort_by { a, b => columns[a].cmp(columns[b]) } }
     for j in order { out.columns.push(columns[j]) }
     for l in lists {
@@ -367,10 +388,13 @@ fn check_delete(mut b: expr.Binder, ast: sql.Ast, d: sql.Delete, target: Shape) 
 /// Makes it ready to run. `t` is the tree of its level.
 fn CheckedEdit.compile(move c: CheckedEdit, mut t: expr.Tree, mut set: Setting) -> Edit fails { expr.Error } {
     let CheckedEdit { target, deletes, froms, filter, set: given, returned, base } = c
+    let added = Added { first: base.to_u32(), len: (t.origins.len() - base).to_u32() }
     set.target = .Some(target.clone())
+    let reads = expr.Checked { froms, filter, ..expr.Checked.new(expr.Targets.new()) }
+    merge_queries(mut reads, mut t, set)?
     let out = Edit { params: t.params.clone(), warnings: [], rows: [], deletes, target: Target.new(target.table, mut set)?, joined: .None, path: whole_table(), filter: .None, set: [], generated: [], changed: [], moves: false, finds_first: false, returned: compile_returning(mut t, base, returned)? }
     if !deletes { out.give(mut t, mut set, move given)? }
-    if (move froms) is .Some(x) { out.join(mut t, move x, filter, base, set)? } else { out.find(mut t, filter, target, set.blind)? }
+    if reads.froms.clone() is .Some(x) { out.join(mut t, move x, reads.filter, added, set)? } else { out.find(mut t, reads.filter, target, set.blind)? }
     out.add_queries(mut t, set)?
     out
 }

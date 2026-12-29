@@ -1,0 +1,486 @@
+/// `to_timestamp` and `to_date`: reads a text by a pattern. The rules are Postgres's; see licenses/postgresql.txt.
+namespace types
+
+/// What was read. A field that's 0 wasn't there, or had no say.
+priv struct Found {
+    year: i32 = 0
+    /// How many digits the pattern has for the year.
+    year_digits: u8 = 0
+    century: i32 = 0
+    christ: i32 = 0
+    month: i32 = 0
+    day: i32 = 0
+    year_day: i32 = 0
+    /// From 1 for Sunday, also in an ISO week.
+    weekday: i32 = 0
+    week: i32 = 0
+    month_week: i32 = 0
+    julian: i32 = 0
+    hour: i32 = 0
+    /// By a clock that goes to 12.
+    halved: bool = false
+    late: i32 = 0
+    minute: i32 = 0
+    second: i32 = 0
+    day_seconds: i32 = 0
+    millis: i32 = 0
+    micros: i32 = 0
+    /// Digits of `FF1` to `FF6`, to round to.
+    precision: Option<i32> = .None
+    /// Which calendar the fields so far are from.
+    iso: Option<bool> = .None
+    /// 1 for a zone east of UTC, -1 west of it.
+    side: i32 = 0
+    zone_hours: i32 = 0
+    zone_minutes: i32 = 0
+    zone: Option<Abbreviation> = .None
+}
+
+/// Reads `text` from `at` on. `skipped` is how many blanks and separators it has passed over that aren't in the pattern.
+priv struct TimeText {
+    text: [u8]
+    at: u64
+    skipped: i64
+    exact: bool
+}
+
+priv fn TimeText.done(r: TimeText) -> bool { r.at >= r.text.len() }
+
+priv fn TimeText.peek(r: TimeText) -> u8 { byte_or_zero(r.text, r.at) }
+
+/// Over one character, if there's one.
+priv fn TimeText.step(mut r: TimeText) { if !r.done() { r.at += char_size(r.text, r.at) } }
+
+priv fn TimeText.skip_blanks(mut r: TimeText) -> i64 {
+    let from = r.at
+    while !r.done() && is_blank(r.text[r.at]) { r.at += 1 }
+    (r.at - from).to_i64()
+}
+
+priv fn TimeText.rest(r: TimeText) -> str { std.text.from_utf8_lossy(r.text[r.at..std.num.min(r.text.len(), r.at + MOST_TOLD)]) }
+
+/// The name of a pattern's word, as it was written, for messages.
+priv fn word_shown(p: Pattern, w: TimeWord) -> str { std.text.from_utf8_lossy(p.bytes[w.from..w.to]) }
+
+priv const TOO_SHORT: str = "If your source string is not fixed-width, try using the \"FM\" modifier."
+
+priv fn unreadable(move message: str, move detail: str, hint: str) -> Error { .Pattern { code: "22007", message, detail, hint: hint.clone() } }
+
+/// Whether something that's no digit must follow, or nothing: then a number goes on for as long as it has digits.
+priv fn ends_by_itself(p: Pattern, w: TimeWord) -> bool {
+    if w.bare || !(w.ending is .Plain) { return true }
+    let ahead = Pattern { bytes: p.bytes, at: p.at, quoted: p.quoted }
+    match ahead.next_time() {
+        .None => true
+        .Some(.Plain(c)) => p.bytes[c.from] < '0' || p.bytes[c.from] > '9'
+        .Some(.Word(next)) => match next.name {
+            .Noon { .. } | .Era { .. } | .MonthName | .MonthShort | .DayName | .DayShort | .Roman | .Zone | .Offset | .Exactly | .ZoneHours => true
+            _ => false
+        }
+    }
+}
+
+/// The digits at `at` with their sign, but none from `end` on. Gives their value, if an `i32` holds it, and where they end.
+priv fn digits_at(b: [u8], at: u64, end: u64) -> (Option<i32>, u64) {
+    let i = at
+    let neg = i < end && b[i] == '-'
+    if i < end && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let first = i
+    let n: i64 = 0
+    while i < end && b[i] >= '0' && b[i] <= '9' {
+        n = std.num.min(n * 10 + (b[i] - '0').to_i64(), 1 << 40)
+        i += 1
+    }
+    if i == first { return (.Some(0), at) }
+    if neg { n = -n }
+    (if n == clamped(n) { .Some(n.to_i32()) } else { .None }, i)
+}
+
+/// A number of `len` digits, or of as many as there are if the pattern ends it. Gives the characters it took, too.
+priv fn TimeText.number(mut r: TimeText, p: Pattern, w: TimeWord, len: u64) -> (i32, u64) fails { Error } {
+    let start = r.at
+    let _ = r.skip_blanks()
+    let left = std.num.min(r.text.len() - r.at, len)
+    let free = ends_by_itself(p, w)
+    if !free && left < len {
+        fail unreadable("source string too short for \"${word_shown(p, w)}\" formatting field", "Field requires $len characters, but only $left remain.", TOO_SHORT)
+    }
+    let (value, end) = digits_at(r.text, r.at, if free { r.text.len() } else { r.at + len })
+    let used = end - r.at
+    if free && used == 0 { r.at = start }
+    if !free && used > 0 && used < len {
+        let shown = std.text.from_utf8_lossy(r.text[r.at..r.at + len])
+        fail unreadable("invalid value \"$shown\" for \"${word_shown(p, w)}\"", "Field requires $len characters, but only $used could be parsed.", TOO_SHORT)
+    }
+    r.at += used
+    if r.at == start { fail unreadable("invalid value \"${r.rest_word(len)}\" for \"${word_shown(p, w)}\"", "Value must be an integer.", "") }
+    let n = value ?? fail .Pattern { code: "22008", message: "value for \"${word_shown(p, w)}\" in source string is out of range", detail: "Value must be in the range ${std.i32.MIN} to ${std.i32.MAX}.", hint: "" }
+    let taken = r.at - start
+    if !(w.ending is .Plain || w.name is .Zone | .Offset | .ZoneHours | .ZoneMinutes) {
+        r.step()
+        r.step()
+    }
+    (n, taken)
+}
+
+priv fn TimeText.rest_word(r: TimeText, len: u64) -> str { std.text.from_utf8_lossy(r.text[r.at..std.num.min(r.text.len(), r.at + len)]) }
+
+/// The place of the first word in the list that's next, whatever its case.
+priv fn TimeText.word(mut r: TimeText, all: [str], short: bool) -> Option<u64> {
+    for i in 0..all.len() {
+        let len = if short { 3 } else { all[i].len() }
+        if r.text.len() - r.at < len { continue }
+        let same = true
+        for j in 0..len { same = same && lowered(r.text[r.at + j]) == lowered(all[i].byte(j)) }
+        if same {
+            r.at += len
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn TimeText.known_word(mut r: TimeText, all: [str], short: bool, p: Pattern, w: TimeWord) -> i32 fails { Error } {
+    if r.word(all, short) is .Some(i) { return i.to_i32() }
+    let end = r.at
+    while end < r.text.len() && !is_blank(r.text[end]) && end - r.at < MOST_TOLD { end += 1 }
+    fail unreadable("invalid value \"${std.text.from_utf8_lossy(r.text[r.at..end])}\" for \"${word_shown(p, w)}\"", "The given value did not match any of the allowed values for this field.", "")
+}
+
+/// Sets a field that may be given twice, but not differently.
+priv fn agree(mut field: i32, value: i32, p: Pattern, w: TimeWord) fails { Error } {
+    if field != 0 && field != value {
+        fail unreadable("conflicting values for \"${word_shown(p, w)}\" field in formatting string", "This value contradicts a previous setting for the same field type.", "")
+    }
+    field = value
+}
+
+/// A year with fewer than four digits is the one that's nearest to 2020.
+priv fn near_2020(year: i32) -> i32 {
+    if year < 70 { year.wrapping_add(2000) } else if year < 100 { year + 1900 } else if year < 520 { year + 2000 } else if year < 1000 { year + 1000 } else { year }
+}
+
+priv const NOON: [str; 2] = ["am", "pm"]
+priv const DOTTED_NOON: [str; 2] = ["a.m.", "p.m."]
+priv const ERAS: [str; 2] = ["ad", "bc"]
+priv const DOTTED_ERAS: [str; 2] = ["a.d.", "b.c."]
+/// The longer ones first where one begins another.
+priv const ROMAN_FROM_LAST: [str; 12] = ["XII", "XI", "X", "IX", "VIII", "VII", "VI", "V", "IV", "III", "II", "I"]
+
+/// Whether the word is of the ISO calendar or of the usual one. `.None` for those that go with both.
+priv fn is_iso_word(name: TimeName) -> Option<bool> {
+    match name {
+        .Year { iso, .. } => .Some(iso)
+        .IsoYearDay | .IsoWeekDay | .IsoWeek => .Some(true)
+        .YearComma | .Month | .MonthName | .MonthShort | .Roman | .YearDay | .MonthDay | .WeekDay | .Week | .MonthWeek => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn read_found(text: str, pattern: str, env: Env) -> Found fails { Error } {
+    let f = Found {}
+    let r = TimeText { text, at: 0, skipped: 0, exact: false }
+    let p = Pattern.of(pattern)
+    let is_first = true
+    while !r.done() {
+        let .Some(piece) = p.next_time() else { break }
+        let was_first = is_first
+        is_first = false
+        if !r.exact && (piece is .Word(_) || was_first) && !(piece is .Word(TimeWord { name: .Exactly, .. })) { r.skipped += r.skip_blanks() }
+        match piece {
+            .Plain(c) => r.pass(c)
+            .Word(w) => {
+                if w.name is .Exactly {
+                    r.exact = true
+                    continue
+                }
+                if is_iso_word(w.name) is .Some(iso) {
+                    if (f.iso ?? iso) != iso { fail unreadable("invalid combination of date conventions", "", "Do not mix Gregorian and ISO week date conventions in a formatting template.") }
+                    f.iso = .Some(iso)
+                }
+                f.read(mut r, p, w, env)?
+                if !r.exact { r.skipped = r.skip_blanks() }
+            }
+        }
+    }
+    f
+}
+
+/// Over what a character of the pattern stands for. Postgres doesn't mind which it is.
+priv fn TimeText.pass(mut r: TimeText, c: Plain) {
+    if r.exact { return r.step() }
+    if c.mark is .Other {
+        // What was skipped before may have been meant by this one.
+        if r.skipped > 0 { r.skipped -= 1 } else { r.step() }
+        return
+    }
+    r.skipped -= 1
+    if is_blank(r.peek()) || is_separator(r.peek()) {
+        r.at += 1
+        r.skipped += 1
+    }
+}
+
+priv fn Found.read(mut f: Found, mut r: TimeText, p: Pattern, w: TimeWord, env: Env) fails { Error } {
+    let written = w.to - w.from
+    match w.name {
+        .Noon { dotted } => {
+            let late = r.known_word(if dotted { DOTTED_NOON } else { NOON }, false, p, w)?
+            agree(mut f.late, late, p, w)?
+            f.halved = true
+        }
+        .Era { dotted } => {
+            let before = r.known_word(if dotted { DOTTED_ERAS } else { ERAS }, false, p, w)?
+            agree(mut f.christ, before, p, w)?
+        }
+        .Hour12 | .Hour24 => {
+            agree(mut f.hour, r.number(p, w, 2)?.0, p, w)?
+            if w.name is .Hour12 { f.halved = true }
+        }
+        .Minute => agree(mut f.minute, r.number(p, w, 2)?.0, p, w)?
+        .Second => agree(mut f.second, r.number(p, w, 2)?.0, p, w)?
+        .DaySeconds => agree(mut f.day_seconds, r.number(p, w, written)?.0, p, w)?
+        .Millis => f.set_part(mut r, p, w, 3)?
+        .Micros => f.set_part(mut r, p, w, 6)?
+        .Fraction(digits) => {
+            f.precision = .Some(digits.to_i32())
+            f.set_part(mut r, p, w, digits.to_u64())?
+        }
+        .Zone => if !f.read_zone(mut r, p, w, env)? { f.read_offset(mut r, p, w, true)? }
+        .Offset => f.read_offset(mut r, p, w, true)?
+        .ZoneHours => f.read_offset(mut r, p, w, false)?
+        .ZoneMinutes => {
+            if f.side == 0 { f.side = 1 }
+            agree(mut f.zone_minutes, r.number(p, w, 2)?.0, p, w)?
+        }
+        .MonthName => agree(mut f.month, r.known_word(MONTH_NAMES, false, p, w)? + 1, p, w)?
+        .MonthShort => agree(mut f.month, r.known_word(MONTH_NAMES, true, p, w)? + 1, p, w)?
+        .Month => agree(mut f.month, r.number(p, w, 2)?.0, p, w)?
+        .Roman => agree(mut f.month, 12 - r.known_word(ROMAN_FROM_LAST, false, p, w)?, p, w)?
+        .DayName | .DayShort => {
+            agree(mut f.weekday, r.known_word(DAY_NAMES, w.name is .DayShort, p, w)?, p, w)?
+            f.weekday += 1
+        }
+        .YearDay => agree(mut f.year_day, r.number(p, w, 3)?.0, p, w)?
+        .IsoYearDay => agree(mut f.year_day, r.number(p, w, 3)?.0, p, w)?
+        .MonthDay => agree(mut f.day, r.number(p, w, 2)?.0, p, w)?
+        .WeekDay => agree(mut f.weekday, r.number(p, w, 1)?.0, p, w)?
+        .IsoWeekDay => {
+            agree(mut f.weekday, r.number(p, w, 1)?.0, p, w)?
+            f.weekday = if f.weekday >= 7 { 1 } else { f.weekday + 1 }
+        }
+        .Week | .IsoWeek => agree(mut f.week, r.number(p, w, 2)?.0, p, w)?
+        .MonthWeek => agree(mut f.month_week, r.number(p, w, 1)?.0, p, w)?
+        // A quarter has no say, because it doesn't tell the day, and people write it beside a month.
+        .Quarter => { let _ = r.number(p, w, 1)? }
+        .Century => agree(mut f.century, r.number(p, w, 2)?.0, p, w)?
+        .Julian => agree(mut f.julian, r.number(p, w, 1)?.0, p, w)?
+        .YearComma => f.read_long_year(mut r, p, w)?
+        .Year { digits, .. } => {
+            let (n, used) = r.number(p, w, digits.to_u64())?
+            // A year that's given twice is compared as it's written: 24 is another one than 2024.
+            agree(mut f.year, n, p, w)?
+            if digits < 4 && used < 4 { f.year = near_2020(n) }
+            f.year_digits = digits
+        }
+        .Exactly => {}
+    }
+}
+
+/// Behind the point: `5` is 500 thousandths.
+priv fn Found.set_part(mut f: Found, mut r: TimeText, p: Pattern, w: TimeWord, digits: u64) fails { Error } {
+    let (n, used) = r.number(p, w, digits)?
+    let whole: u64 = if w.name is .Millis { 3 } else { 6 }
+    let full = if used >= whole { n } else { clamped(n.to_i64() * pow10((whole - used).to_i64()).to_i64()).to_i32() }
+    if w.name is .Millis {
+        agree(mut f.millis, n, p, w)?
+        f.millis = full
+    } else {
+        agree(mut f.micros, n, p, w)?
+        f.micros = full
+    }
+}
+
+/// `2,020`
+priv fn Found.read_long_year(mut f: Found, mut r: TimeText, p: Pattern, w: TimeWord) fails { Error } {
+    let _ = r.skip_blanks()
+    let (thousands, comma) = digits_at(r.text, r.at, r.text.len())
+    let from = comma + 1
+    while from < r.text.len() && is_blank(r.text[from]) { from += 1 }
+    let bad = comma == r.at || byte_or_zero(r.text, comma) != ','
+    let (below, end) = if bad { (Option.Some(0i32), from) } else { digits_at(r.text, from, std.num.min(from + 3, r.text.len())) }
+    if bad || end == from { fail unreadable("invalid value \"${r.rest()}\" for \"${word_shown(p, w)}\"", "", "") }
+    let year = (thousands ?? std.i32.MAX).to_i64() * 1000 + (below ?? 0).to_i64()
+    if year != clamped(year) { fail .Undefined { code: "22008", message: "value for \"${word_shown(p, w)}\" in source string is out of range" } }
+    r.at = end
+    agree(mut f.year, year.to_i32(), p, w)?
+    f.year_digits = 4
+    if !(w.ending is .Plain) {
+        r.step()
+        r.step()
+    }
+}
+
+priv const LONGEST_ABBREVIATION: u64 = 10
+
+/// The longest beginning of the word that's next which is an abbreviation of a zone.
+priv fn Found.read_zone(mut f: Found, mut r: TimeText, p: Pattern, w: TimeWord, env: Env) -> bool fails { Error } {
+    let word: str = ""
+    for c in r.text[r.at..std.num.min(r.text.len(), r.at + LONGEST_ABBREVIATION)] {
+        if lowered(c) < 'a' || lowered(c) > 'z' { break }
+        word.push_byte(lowered(c) & 127)
+    }
+    if word.is_empty() { return false }
+    while !word.is_empty() {
+        if abbreviation(word, env.zone) is .Some(a) {
+            f.zone = .Some(a)
+            f.side = 0
+            r.at += word.len()
+            return true
+        }
+        word = word[..word.len() - 1].clone()
+    }
+    fail unreadable("invalid value \"${r.rest()}\" for \"${word_shown(p, w)}\"", "Time zone abbreviation is not recognized.", "")
+}
+
+/// `+05`, and `+05:30` with `both`.
+priv fn Found.read_offset(mut f: Found, mut r: TimeText, p: Pattern, w: TimeWord, both: bool) fails { Error } {
+    let c = r.peek()
+    if c == '+' || c == '-' || c == ' ' {
+        f.side = if c == '-' { -1 } else { 1 }
+        r.at += 1
+    } else {
+        // The minus may have been taken for a separator.
+        f.side = if r.skipped > 0 && r.at > 0 && r.text[r.at - 1] == '-' { -1 } else { 1 }
+    }
+    agree(mut f.zone_hours, r.number(p, w, 2)?.0, p, w)?
+    if both && r.peek() == ':' {
+        r.at += 1
+        agree(mut f.zone_minutes, r.number(p, w, 2)?.0, p, w)?
+    }
+}
+
+// ---- putting it together ----
+
+/// How far ahead of UTC the text says it is.
+priv enum Away { NotSaid, Fixed(i64), Moving(Zone) }
+
+priv fn bad_fields(text: str) -> Error { .TimeField { text: told(text), order_hint: false } }
+
+/// The local time, and its zone.
+priv fn Found.moment(f: Found, text: str) -> (Moment, Away) fails { Error } {
+    let (hour, minute, second) = if f.day_seconds != 0 { (f.day_seconds / 3600, f.day_seconds / 60 % 60, f.day_seconds % 60) } else { (0i32, 0i32, 0i32) }
+    if f.second != 0 { second = f.second }
+    if f.minute != 0 { minute = f.minute }
+    if f.hour != 0 { hour = f.hour }
+    if f.halved {
+        if hour < 1 || hour > 12 { fail unreadable("hour \"$hour\" is invalid for the 12-hour clock", "", "Use the 24-hour clock, or give an hour between 1 and 12.") }
+        hour = hour % 12 + if f.late != 0 { 12 } else { 0 }
+    }
+    let year = f.whole_year()
+    if year != clamped(year) { fail bad_fields(text) }
+    let m = Moment { year: year.to_i32(), month: 1, day: 1, hour, minute, second, micros: 0 }
+    // The year, the month and the day.
+    let knows = [f.year != 0 || f.century != 0, false, false]
+    if f.julian != 0 {
+        m.set_day(f.julian)
+        knows = [true, true, true]
+    }
+    let year_day = f.year_day.to_i64()
+    if f.week != 0 {
+        if (f.iso ?? false) {
+            let first = iso_start(m.year) + (f.week.to_i64() - 1) * 7
+            let day = first + if f.weekday == 0 { 0 } else if f.weekday > 1 { (f.weekday - 2).to_i64() } else { 6 }
+            if day != clamped(day) { fail bad_fields(text) }
+            m.set_day(day.to_i32())
+            knows = [true, true, true]
+        } else { year_day = (f.week.to_i64() - 1) * 7 + 1 }
+    }
+    let day = if f.month_week != 0 { (f.month_week.to_i64() - 1) * 7 + 1 } else { f.day.to_i64() }
+    if day != clamped(day) || year_day != clamped(year_day) { fail bad_fields(text) }
+    if day != 0 {
+        m.day = day.to_i32()
+        knows[2] = true
+    }
+    if f.month != 0 {
+        m.month = f.month
+        knows[1] = true
+    }
+    if year_day != 0 && (m.month <= 1 || m.day <= 1) {
+        if m.year == 0 && f.christ == 0 { fail unreadable("cannot calculate day of year without year information", "", "") }
+        if f.iso ?? false {
+            let day = iso_start(m.year) - 1 + year_day
+            if day != clamped(day) { fail bad_fields(text) }
+            m.set_day(day.to_i32())
+            knows = [true, true, true]
+        } else {
+            let (month, before) = (1i32, 0i64)
+            while month < 13 && year_day > before + month_days(m.year, month).to_i64() {
+                before += month_days(m.year, month).to_i64()
+                month += 1
+            }
+            if m.month <= 1 { m.month = month }
+            if m.day <= 1 { m.day = (year_day - before).to_i32() }
+            knows = [knows[0], true, true]
+        }
+    }
+    let micros = f.millis.to_i64() * 1000 + f.micros.to_i64()
+    if knows[1] && (m.month < 1 || m.month > 12) || knows[2] && (m.day < 1 || m.day > 31) { fail bad_fields(text) }
+    if knows[0] && knows[1] && knows[2] && m.day > month_days(m.year, m.month) { fail bad_fields(text) }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 || micros < 0 || micros >= USECS_PER_SEC { fail bad_fields(text) }
+    m.micros = micros.to_i32()
+    (m, f.away(text)?)
+}
+
+priv fn Moment.set_day(mut m: Moment, number: i32) {
+    let (year, month, day) = date_of(number)
+    m = Moment { year, month, day, ..m }
+}
+
+/// 0 for 1 BC.
+priv fn Found.whole_year(f: Found) -> i64 {
+    let century = if f.christ != 0 { -f.century.to_i64() } else { f.century.to_i64() }
+    if f.year != 0 {
+        if f.century != 0 && f.year_digits <= 2 {
+            let within = (f.year % 100).to_i64()
+            return if within == 0 { century * 100 + if century >= 0 { 0 } else { 1 } } else if century >= 0 { within + (century - 1) * 100 } else { (century + 1) * 100 - within + 1 }
+        }
+        let year = if f.christ != 0 { -f.year.to_i64() } else { f.year.to_i64() }
+        return if year < 0 { year + 1 } else { year }
+    }
+    if century == 0 { 0 } else if century > 0 { (century - 1) * 100 + 1 } else { century * 100 + 1 }
+}
+
+priv fn Found.away(f: Found, text: str) -> Away fails { Error } {
+    if f.side != 0 {
+        if f.zone_hours < 0 || f.zone_hours > 15 || f.zone_minutes < 0 || f.zone_minutes > 59 { fail .ZoneOffset { text: told(text) } }
+        return .Fixed(f.side.to_i64() * (f.zone_hours.to_i64() * 3600 + f.zone_minutes.to_i64() * 60))
+    }
+    match f.zone {
+        .Some(.Fixed { east, .. }) => .Fixed(east)
+        .Some(.Moving(zone)) => .Moving(zone.clone())
+        .None => .NotSaid
+    }
+}
+
+/// `to_timestamp(text, pattern)`
+priv fn timestamp_by(text: str, pattern: str, env: Env) -> i64 fails { Error } {
+    let f = read_found(text, pattern, env)?
+    let (m, away) = f.moment(text)?
+    let east = match away {
+        .Fixed(east) => east
+        .Moving(zone) => offset_for(zone, m)
+        .NotSaid => offset_for(env.zone, m)
+    }
+    let t = to_timestamp(m, east)?
+    if f.precision is .Some(digits) { fit_timestamp(t, digits)? } else { t }
+}
+
+priv fn far_date(text: str) -> Error { .TextRange { of: .Date, text: told(text) } }
+
+/// `to_date(text, pattern)`
+priv fn date_by(text: str, pattern: str, env: Env) -> i32 fails { Error } {
+    let (m, _) = read_found(text, pattern, env)?.moment(text)?
+    if !has_day_number(m.year, m.month) { fail far_date(text) }
+    try { check_date(day_number(m.year, m.month, m.day).to_i64() - POSTGRES_EPOCH.to_i64())? } catch { _ => fail far_date(text) }
+}
