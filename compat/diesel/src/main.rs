@@ -48,9 +48,17 @@ fn schema() {
     step("migration redo", || tool("diesel", &["migration", "redo", "--all"]).map(|_| vec![]));
     step("print-schema", || Ok(tool("diesel", &["print-schema"])?.lines().map(String::from).collect()));
     step("print-schema with everything", || {
-        tool("diesel", &["print-schema", "--with-docs", "--column-sorting", "name", "--include-views"]).map(|_| vec![])
+        Ok(tool("diesel", &["print-schema", "--with-docs", "--column-sorting", "name", "--include-views"])?.lines().map(String::from).collect())
     });
-    step("migration generate from the schema", || tool("diesel", &["migration", "generate", "--diff-schema", "another"]).map(|_| vec![]));
+    step("migration generate from the schema", || {
+        tool("diesel", &["migration", "generate", "--diff-schema", "another"])?;
+        let made = std::fs::read_dir("migrations")?.filter_map(|d| d.ok()).map(|d| d.path()).find(|p| p.to_string_lossy().ends_with("_another")).ok_or("no migration")?;
+        let mut found = vec![];
+        for name in ["up.sql", "down.sql"] {
+            found.extend(std::fs::read_to_string(made.join(name))?.lines().map(String::from));
+        }
+        Ok(found)
+    });
     setup();
 }
 

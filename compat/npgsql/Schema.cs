@@ -49,10 +49,20 @@ static class Schema
                 return Task.CompletedTask;
             });
         }
+        await Step("composite types and ranges", async () =>
+        {
+            await using var made = new NpgsqlCommand(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "own-shapes.sql")), c);
+            await made.ExecuteNonQueryAsync();
+            await c.ReloadTypesAsync();
+            await using var ask = new NpgsqlCommand("select home, length from shaped", c);
+            await using var r = await ask.ExecuteReaderAsync();
+            Show(r.GetDataTypeName(0), r.GetDataTypeName(1));
+        });
         await Step("GetSchema for one table", async () =>
         {
             foreach (var (name, limits) in new (string, string?[])[] { ("Tables", [null, "public", "posts"]), ("Columns", [null, "public", "posts"]), ("Indexes", [null, "public", "users"]), ("IndexColumns", [null, "public", "users"]) })
-                Show(name, (await c.GetSchemaAsync(name, limits)).Rows.Count);
+                foreach (var row in (await c.GetSchemaAsync(name, limits)).Rows.Cast<DataRow>().Select(x => string.Join("|", x.ItemArray)).Order(StringComparer.Ordinal))
+                    Show(name, row);
         });
     }
 }
