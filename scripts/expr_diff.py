@@ -623,6 +623,10 @@ class Stock:
                 if given:
                     self.must('insert into "r%s".%s values %s' % (name, table, ", ".join(map(values, given))))
         self.must("analyze")
+        # A whole row of a table has the table's own type.
+        r = self.must("select t.oid, t.typarray from pg_type t join pg_class c on c.oid = t.typrelid where c.relkind = 'r' and c.relnamespace::regnamespace::text ~ '^\"?r'")
+        for i in range(r.ntuples):
+            self.names.update({r.get_value(i, 0).decode(): "record", r.get_value(i, 1).decode(): "_record"})
 
     rows = {"t": [], "o": []}
 
@@ -663,7 +667,7 @@ class Stock:
                 return self.failed(r)
             r = self.conn.describe_prepared(b"")
             types = [self.names.get(str(r.param_type(i)), "?") for i in range(r.nparams)]
-            some = lambda t, i: self.samples[t][i % len(self.samples[t])] if t != "?" else NULL
+            some = lambda t, i: self.samples[t][i % len(self.samples[t])] if t in self.samples else NULL
             values = [some(t, int(p.split(" ")[1])) for t, p in zip(types, given)]
             r = self.conn.exec_prepared(b"", [None if v == NULL else v.encode() for v in values])
             params = ",".join(types)
@@ -728,6 +732,16 @@ def compare(cases, stock, ours):
                 seen["the first of two mistakes with a record"] += 1
             elif s.startswith("err\t4") and o.startswith("err\t42883\tcould not identify a comparison function for type record"):
                 seen["the first of two mistakes with a record"] += 1
+            elif s.startswith("ok") and f[1] != "all" and o.startswith("err\t42883\tcould not identify a comparison function for type record"):
+                seen["refused before any row is read"] += 1
+            elif s.startswith("err\t22") and o.startswith("err\t22") and "overlaps(" in f[2]:
+                seen["the first of two mistakes in an OVERLAPS"] += 1
+            elif s.startswith("err\t42P18") and o.startswith("err\t22P02"):
+                seen["the first of two mistakes with a parameter"] += 1
+            elif s.startswith("err\t22003\tinvalid octet value in \"macaddr\"") and o.startswith("err\t22P02\tinvalid input syntax for type macaddr"):
+                seen["a bad card address, for another reason"] += 1
+            elif re.match(r'err\t22023\ttime zone ".*" not recognized', s) and o.startswith("err\t22008\tdate/time field value out of range"):
+                seen["a bad time, for another reason"] += 1
             elif s != o and same_but_rounding(f[2], s, o):
                 seen["last digits differ"] += 1
             elif s != o and "\ufffd" not in s:
