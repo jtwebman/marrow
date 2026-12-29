@@ -57,16 +57,22 @@ fn move_money(mut c: Connection, mut r: std.rand.Rng) needs { std.sys.Fs, std.sy
     let _ = c.run("commit")?
 }
 
-struct Shift { jobs: Vec<i64>, moves: i64 }
+/// `refusals` says how often there was too little memory just then.
+struct Shift { jobs: Vec<i64>, moves: i64, refusals: u64 }
+
+/// So many in one thread mean that it never gets on.
+const MOST_REFUSALS: u64 = 10_000
 
 fn work_a_shift(db: Db, who: u64, seed: u64) -> Result<Shift, str> needs { std.sys.Fs, std.sys.Clock } {
     let r = std.rand.seeded(std.hash.mix64(seed * 100 + who))
     let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
     defer c.close()
-    let codes: Vec<str> = ["40P01", "40001"]
-    let did = Shift { jobs: [], moves: 0 }
+    // With so little memory a change may be refused, or a snapshot given up. What it had done is undone then, as after a deadlock.
+    let memory: Vec<str> = ["53200", "72000"]
+    let did = Shift { jobs: [], moves: 0, refusals: 0 }
     let idle: u64 = 0
     while idle < 3 {
+        if did.refusals > MOST_REFUSALS { return .Err("it never gets the memory") }
         match try take_job(mut c, mut r, who) {
             .Ok(.Some(id)) => {
                 idle = 0
@@ -74,7 +80,7 @@ fn work_a_shift(db: Db, who: u64, seed: u64) -> Result<Shift, str> needs { std.s
             }
             .Ok(.None) => idle += 1
             .Err(e) => {
-                if !codes.contains(e.code) { return .Err("job: ${e.code} ${e.message}") }
+                if memory.contains(e.code) { did.refusals += 1 } else if e.code != "40P01" && e.code != "40001" { return .Err("job: ${e.code} ${e.message}") }
                 if (try c.run("rollback")).is_err() { return .Err("no way back") }
             }
         }
@@ -82,7 +88,7 @@ fn work_a_shift(db: Db, who: u64, seed: u64) -> Result<Shift, str> needs { std.s
         match try move_money(mut c, mut r) {
             .Ok(_) => did.moves += 1
             .Err(e) => {
-                if e.code != "40P01" { return .Err("money: ${e.code} ${e.message}") }
+                if memory.contains(e.code) { did.refusals += 1 } else if e.code != "40P01" { return .Err("money: ${e.code} ${e.message}") }
                 if (try c.run("rollback")).is_err() { return .Err("no way back") }
             }
         }
@@ -90,35 +96,57 @@ fn work_a_shift(db: Db, who: u64, seed: u64) -> Result<Shift, str> needs { std.s
     .Ok(did)
 }
 
-test "threads that take jobs with FOR UPDATE do each of them once, and what's locked before it's changed is never lost" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        // Whoever waited this long would have waited for ever.
-        let db = open("app.db", Options { memory_mb: 13, most_connections: THREADS + 1, lock_wait_ms: 60_000 })?
-        defer db.close()
-        let c = db.connect()?
-        defer c.close()
-        let _ = c.run("create table kinds (id int primary key, rank int); insert into kinds values (0, 2), (1, 1), (2, 3); create table jobs (id int primary key, kind int references kinds, done bool not null default false, who int, times int default 0); insert into jobs select i, i % 3 from generate_series(1, $CHORES) i; create table purses (id int primary key, n int not null, moves int default 0); insert into purses select i, 100 from generate_series(0, ${PURSES - 1}) i")?
-        let all = crew.Crew.new(THREADS)
-        let ends = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
-            all.gather()
-            work_a_shift(db, who, seed)
-        })
-        let taken: Set<i64> = Set.new<i64>()
-        let moves: i64 = 0
-        for i in 0..THREADS {
-            match ends[i] {
-                .Ok(x) => {
-                    for id in x.jobs { std.test.assert_eq("job $id is done once", taken.insert(id), true) }
-                    moves += x.moves
-                    std.test.assert_eq("and says who did it", asked(mut c, "select count(*) from jobs where who = $i"), "${x.jobs.len()}")
-                }
-                .Err(why) => std.test.assert_eq("thread $i: $why", "wrong", "")
-            }
-        }
-        std.test.assert_eq("every job is done", asked(mut c, "select count(*), bool_and(done), max(times) < 2 from jobs"), "$CHORES|t|t")
-        std.test.assert_eq("by those that say so", taken.len(), CHORES)
-        std.test.assert_eq("no change is lost", asked(mut c, "select sum(n), sum(moves) from purses"), "${100 * PURSES}|${2 * moves}")
+/// Lets threads do all the jobs, and checks them. Another transaction holds `held` rows, which takes memory from them.
+/// Returns how often there was too little.
+fn do_the_jobs(held: u64, seed: u64) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { expr.Error } {
+    // Whoever waited this long would have waited for ever.
+    let db = open("app.db", Options { memory_mb: 13, most_connections: THREADS + 2, lock_wait_ms: 60_000 })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let _ = c.run("create table kinds (id int primary key, rank int); insert into kinds values (0, 2), (1, 1), (2, 3); create table jobs (id int primary key, kind int references kinds, done bool not null default false, who int, times int default 0); insert into jobs select i, i % 3 from generate_series(1, $CHORES) i; create table purses (id int primary key, n int not null, moves int default 0); insert into purses select i, 100 from generate_series(0, ${PURSES - 1}) i")?
+    let other = db.connect()?
+    defer other.close()
+    if held > 0 {
+        let _ = other.run("create table held (a int primary key); insert into held select i from generate_series(1, $held) i; begin")?
+        let _ = other.query("select count(*) from (select a from held for update offset 0) x", [])?
     }
+    let all = crew.Crew.new(THREADS)
+    let ends = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+        all.gather()
+        work_a_shift(db, who, seed)
+    })
+    let taken: Set<i64> = Set.new<i64>()
+    let moves: i64 = 0
+    let refusals: u64 = 0
+    for i in 0..THREADS {
+        match ends[i] {
+            .Ok(x) => {
+                for id in x.jobs { std.test.assert_eq("job $id is done once", taken.insert(id), true) }
+                moves += x.moves
+                refusals += x.refusals
+                std.test.assert_eq("and says who did it", asked(mut c, "select count(*) from jobs where who = $i"), "${x.jobs.len()}")
+            }
+            .Err(why) => std.test.assert_eq("thread $i: $why", "wrong", "")
+        }
+    }
+    std.test.assert_eq("every job is done", asked(mut c, "select count(*), bool_and(done), max(times) < 2 from jobs"), "$CHORES|t|t")
+    std.test.assert_eq("by those that say so", taken.len(), CHORES)
+    std.test.assert_eq("no change is lost", asked(mut c, "select sum(n), sum(moves) from purses"), "${100 * PURSES}|${2 * moves}")
+    refusals
+}
+
+test "threads that take jobs with FOR UPDATE do each of them once, and what's locked before it's changed is never lost" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { let _ = do_the_jobs(0, seed)? }
+}
+
+test "jobs are done once and no change is lost when there's too little memory for some of them" (seed: u64) {
+    let (refusals, rounds): (u64, u64) = (0, 0)
+    while refusals < 30 && rounds < 50 {
+        provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { refusals += do_the_jobs(if rounds % 2 == 0 { 4000 } else { 2000 }, seed * 100 + rounds)? }
+        rounds += 1
+    }
+    std.test.assert_eq("it ran out often enough", refusals >= 30, true)
 }
 
 test "holding more rows than the memory allows is refused, and all of them are free again" {
