@@ -37,6 +37,7 @@ import prepared_scripts
 import regex_scripts
 import select_scripts
 import sequence_scripts
+import semi_scripts
 import advice_scripts
 import chance_scripts
 import composite_scripts
@@ -621,6 +622,7 @@ KINDS = {
     "aggregates": (aggregate_scripts, 2),
     "subqueries": (sub_scripts, 2),
     "ask": (ask_scripts, 3),
+    "semis": (semi_scripts, 3),
     "with": (with_scripts, 3),
     "rows": (rows_scripts, 3),
     "records": (record_scripts, 2),
@@ -1224,8 +1226,6 @@ def allowed(statement, a, b, before, script):
         return "a deadlock with one of several that share a row is told at once"
     if any(x.startswith("err\t40P01") and re.search(r"\t@\d\terr\t40P01", y) for x, y in ((a, b), (b, a))):
         return "either of those that wait for each other is told"
-    if "nullable side of an outer join" in b and a.startswith("ok") and re.search(r"\bwhere\b.*\bexists \(", statement):
-        return "an outer join that only an EXISTS makes a plain one"
     if "nullable side of an outer join" in a and b.startswith("ok\tSELECT 0"):
         return "a query that can't give rows isn't looked at any further"
     if key_share_met_a_commit(a, b, before, script):
@@ -1337,6 +1337,10 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes, as all rows are read before any is stored"
     if statement.startswith("insert") and "(select " in statement and a.startswith(("waits", "err\t23", "err\t40", "err\t21000\tON CONFLICT")) and b.startswith("err\t21000\tmore than one row returned by a subquery"):
         return "the first of two mistakes, as all rows are read before any is stored"
+    if statement.startswith("update") and "(select " in statement and a.startswith("err\t22") and b.startswith("err\t23"):
+        return "the first of two mistakes, as rows are changed while others are read"
+    if a.startswith("err\t42702") and b.startswith("err\t42703") and x[-1] == y[-1] and "(select " in statement:
+        return "a missing column that stock looks for elsewhere, where there are two"
     if re.match(r"insert .*\bvalues\b.*\),? \(", statement) and x[0] == y[0] == "err" and x[1][:2] == y[1][:2] == "22":
         return "the first of two mistakes in several rows"
     if x[0] == "err" and x[:3] == y[:3] and x[1] in ("42P10", "42803", "42846") and x[-1] != y[-1]:
@@ -1349,7 +1353,7 @@ def allowed(statement, a, b, before, script):
         return "DISTINCT ON the number of an output that's there twice"
     if re.match(r"delete from \S+ (as \S+ |\w+ )?using ", statement) and a.startswith("ok") and b.startswith("ok") and a.count("\t|") == b.count("\t|"):
         return "a deleted row may be joined to any that match"
-    if a.startswith(("err\t42703", "err\t42P01")) and a.split("\t")[:3] == b.split("\t")[:3] and "it cannot be referenced" in a + b:
+    if a.startswith(("err\t42703", "err\t42P01")) and a.split("\t")[:3] == b.split("\t")[:3] and ("cannot be referenced" in a + b or "(select " in statement and "Perhaps you meant" in b):
         return "a hint about a name that can't be used there"
     if a.startswith("err\t42803\tsubquery uses ungrouped column") and b.startswith("err\t42803"):
         return "other words for a column that isn't grouped"

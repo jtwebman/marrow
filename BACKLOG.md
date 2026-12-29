@@ -591,9 +591,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random ones give the same rows as stock, with several clients at once and after a conflict too.
 
 ### S6-3e Fast subqueries
-- status: todo
+- status: doing
 - deps: S6-3
 - do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM` that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). Into others they go since S6-4b. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. `(a, b) IN (SELECT ..)` compares each row with every row of the query (`Kind.Each` with `others`), even if the query needs nothing from outside: 10,000 with 10,000 are 100 million comparisons. Then aggregates of the query around.
+- landed: `EXISTS`, `IN`, `NOT IN` and the like in a `WHERE`, also of `UPDATE` and `DELETE`, are joins of their own kind (`pkg/expr/semi.blood`, `pkg/run/semi.blood`; how: "`EXISTS`, `IN` and their opposites as joins" in `docs/queries.md`). Two tables of a million rows without an index, on a busy machine: 5 to 7 seconds for the join, 7 to 10 for `EXISTS`, 5 to 7 for `NOT IN`; stock takes about 0.9 for each of them. An `EXISTS` or `IN` that drops an outer join's rows with nulls makes it a plain one, also for `FOR UPDATE`, through queries in `FROM` too. `(a, b) IN (SELECT ..)` is joined like one column, and `NOT IN` with columns that may be null takes up to three joins; where it can't be a join, the rows are looked up in order.
+- left: rows with big values (with S6-3i), conditions into queries that lock rows, aggregates of the query around. An `IN` below an `OR` or among the outputs keeps what the query gives in memory, and fails with `53200` if that's too much.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
