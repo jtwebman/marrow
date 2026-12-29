@@ -1193,12 +1193,12 @@ After step 6. No benchmarks and no connection tests before it.
 - deps: S2-8b
 - did: pages that ran nearly empty and couldn't be merged at once are remembered (`pkg/store/sparse.blood`), and the desk's sweeper goes back to them. `VACUUM` goes through every page of a table and its indexes (`Store.go_round`, `pkg/run/rounds.blood`) and finds what a crash or a very big rollback left. Cleaning reads old versions from disk a block at a time (`pkg/store/near.blood`): it opened the file for each one, so after a big delete it fell behind for good.
 - measured (2026-12-29, Windows, `--memory 14`, 80,000 rows of 230 bytes with two indexes, before and after): a queue after 20 rounds has 4,767 and 2,517 pages of 8 KB in its table (2,509 at the start). Deleting everything each night, the file has 157 MB and 84 MB after 4 nights. `VACUUM` of a table that the old code had left took 0.4 s, and a write beside it 4 ms at most. Deleting is as fast as before, with one client and with eight.
-- know: the list is only in memory and takes 64 KB. A page with changes of an open transaction isn't merged, so that a rollback on a full disk has room.
+- know: the list is only in memory and takes at most 64 KB, from the budget. A page with changes of an open transaction isn't merged, so that a rollback on a full disk has room.
 
-### S2-8g A big rollback reads the disk once for each row
+### S2-8h A big rollback reads the disk once for each row
 - status: todo
 - deps: S2-8f
-- do: once a transaction's old versions are only on disk, a session asks a reader for each one (`Desk.ask` with `.Old`), and that opens the file every time. Rolling back a delete of 80,000 rows with two indexes took 43 s with `--memory 14` and 1.6 s with 1000 (Windows, 2026-12-29). `Near` already does this for the sweeper. A reader could keep one too, but only read more than one row if whoever asks goes backwards through the file: readers of a snapshot need single rows from anywhere. Its memory is taken from the budget. S2-8i probably has the same cause: a file that's opened anew for each block or old version. Look at both together.
+- do: once a transaction's old versions are only on disk, a session asks a reader for each one (`Desk.ask` with `.Old`), and that opens the file every time. Rolling back a delete of 80,000 rows with two indexes took 60 s with the default memory and 1.6 s with 1000 MB on Windows, 3 to 5 s and 0.2 to 2 s on Linux (2026-12-29). `Near` already does this for the sweeper. A reader could keep one too, but only read more than one row if whoever asks goes backwards through the file: readers of a snapshot need single rows from anywhere. Its memory is taken from the budget. S2-8i probably has the same cause: a file that's opened anew for each block or old version. Look at both together.
 - done when: that rollback takes at most twice as long as with enough memory, and single old rows are read as fast as before.
 
 ### S4-1j Cleaning that meets a damaged page
