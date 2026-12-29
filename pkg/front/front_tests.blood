@@ -537,7 +537,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Queue, Chances, Choices, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Hears, Portals, Promises, Origins, Copies, Limits, Stops, Sorts, Fresh, Ends, Rules, Passwords, Habits, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved, FailedPortals }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Queue, Chances, Choices, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Hears, Portals, Promises, Lookalikes, Fetches { seed: u64 }, Origins, Copies, Limits, Stops, Sorts, Fresh, Ends, Rules, Passwords, Habits, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved, FailedPortals }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -713,6 +713,8 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Hears => hears(f, mut t)?
         .Portals => portals(f, mut t)?
         .Promises => promises(f, mut t)?
+        .Lookalikes => lookalikes(f, mut t)?
+        .Fetches { seed } => fetches(f, mut t, seed)?
         .Origins => origins(f, mut t)?
         .Sorts => sorts(f, mut t)?
         .Heavy { mb } => heavy(f, mut t, mb)?
@@ -1912,6 +1914,171 @@ priv fn promises(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys
     assert f.house.store.snapshots.cut_off(std.u64.MAX) == 0
     hang_up(c.fd)
     hang_up(other.fd)
+}
+
+/// Binds and asks for the columns in these formats: none, one for all, or one each.
+priv fn Client.bind_as(mut c: Client, portal: str, name: str, wanted: [u16]) {
+    let body = std.bytes.Bytes.new()
+    body.push_str("$portal\0$name\0\0\0\0\0")
+    body.push_u16_be(wanted.len().to_u16())
+    for x in wanted { body.push_u16_be(x) }
+    push_whole(mut c.says, 'B', body)
+}
+
+/// Queries whose columns differ in number, type or name.
+priv const SHAPES: [str; 6] = [
+    "select i as a from generate_series(1, 5) i"
+    "select i as a, i::int8 as b, 'c' || i as c from generate_series(1, 5) i"
+    "select i::int8 as a from generate_series(1, 5) i"
+    "select 'x' || i as a from generate_series(1, 5) i"
+    "select i as z from generate_series(1, 5) i"
+    "select 'y' || i as a, i as b from generate_series(1, 5) i"
+]
+
+/// Row `i` of the query `shape`, each column as a client asked for it.
+priv fn row_as(shape: u64, i: u64, wanted: [u16]) -> str {
+    let columns: Vec<str> = match shape {
+        0 | 4 => ["int"]
+        1 => ["int", "big", "c"]
+        2 => ["big"]
+        3 => ["x"]
+        _ => ["y", "int"]
+    }
+    let out: str = ""
+    for k in 0..columns.len() {
+        if k > 0 { out.push("|") }
+        let is_binary = wanted.len() == 1 && wanted[0] == 1 || k < wanted.len() && wanted[k] == 1
+        match (columns[k], is_binary) {
+            ("int", true) => {
+                out.push("\0\0\0")
+                out.push_byte(i.to_u8())
+            }
+            ("big", true) => {
+                out.push("\0\0\0\0\0\0\0")
+                out.push_byte(i.to_u8())
+            }
+            ("int" | "big", _) => out.push("$i")
+            (name, _) => out.push("$name$i")
+        }
+    }
+    out
+}
+
+priv fn width_of(shape: u64) -> u64 { if shape == 1 { 3 } else if shape == 5 { 2 } else { 1 } }
+
+/// A FETCH and an EXECUTE that were prepared for one cursor or statement, or for none, give what the next one of that name
+/// has, in the formats that are asked for.
+priv fn lookalikes(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let c = visitor(mut t, f, 0, ME)?
+    for (make, drop, ask, tag) in [("declare p cursor for ", "close p", "fetch 2 from p", "FETCH 2"), ("prepare p as ", "deallocate p", "execute p", "SELECT 5")] {
+        for first in 0..SHAPES.len() + 1 {
+            for then in 0..SHAPES.len() {
+                for wanted in [Vec.new<u16>(), [0u16], [1u16], Vec.filled<u16>(width_of(then), 1)] {
+                    let what = "$ask, prepared for $first and used for $then as $wanted"
+                    let begin = "begin${if first < SHAPES.len() { "; $make${SHAPES[first]}" } else { "" }}"
+                    assert t.answer(f, mut c, begin)?.codes.is_empty()
+                    c.prepare("f", ask)
+                    t.gives(f, mut c, [], [], what)?
+                    let anew = "${if first < SHAPES.len() { "$drop; " } else { "" }}$make${SHAPES[then]}"
+                    assert t.answer(f, mut c, anew)?.codes.is_empty()
+                    c.columns.clear()
+                    c.bind_as("", "f", wanted)
+                    push_message(mut c.says, 'D', "P")
+                    push_execute(mut c.says, "", 0)
+                    c.sync()
+                    let x = t.answer(f, mut c, "")?
+                    let rows: Vec<str> = []
+                    for i in 1..(if tag == "FETCH 2" { 3u64 } else { 6 }) { rows.push(row_as(then, i, wanted)) }
+                    std.test.assert_eq("$what: ${x.codes} ${std.text.join(x.rows, " ; ")}", x.codes.is_empty() && x.rows == rows && x.tags == [tag.clone()], true)
+                    std.test.assert_eq("$what: columns", c.columns.len(), width_of(then))
+                    if width_of(then) == 3 {
+                        c.bind_as("", "f", [1u16, 0])
+                        t.gives(f, mut c, [], ["08P01"], what)?
+                    }
+                    assert t.answer(f, mut c, "rollback; deallocate all")?.status == 'I'
+                }
+            }
+        }
+    }
+    hang_up(c.fd)
+}
+
+priv fn only(code: str) -> Vec<str> { if code == "" { [] } else { [code.clone()] } }
+
+/// Prepared FETCHes and MOVEs of a cursor that comes and goes, against a model of it.
+priv fn fetches(f: Front, mut t: Town, seed: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let c = visitor(mut t, f, 0, ME)?
+    c.prepare("f", "fetch 2 from p")
+    c.prepare("m", "move 1 from p")
+    t.gives(f, mut c, [], [], "preparing")?
+    assert t.answer(f, mut c, "begin")?.status == 'T'
+    // The cursor's query and how many rows were read, and what the FETCH was bound for.
+    let open: Option<(u64, u64)> = .None
+    let bound: Option<(Option<u64>, Vec<u16>)> = .None
+    let (read, refused): (u64, u64) = (0, 0)
+    for step in 0u64..5000 {
+        if step >= 120 && read >= 10 && refused >= 5 { break }
+        let what = "seed $seed, step $step"
+        // Without a cursor there's most often one next.
+        let code: str = match if open is .None && r.below(4) > 0 { 0 } else { r.below(5) } {
+            0 => if open is .Some(_) {
+                assert t.answer(f, mut c, "close p")?.codes.is_empty()
+                open = .None
+                ""
+            } else {
+                let shape = r.below(SHAPES.len())
+                assert t.answer(f, mut c, "declare p cursor for ${SHAPES[shape]}")?.codes.is_empty()
+                open = .Some((shape, 0))
+                ""
+            }
+            1 => {
+                let shape: Option<u64> = if open is .Some(x) { .Some(x.0) } else { .None }
+                let wanted: Vec<u16> = []
+                for _ in 0..(match r.below(3) { 0 => 0, 1 => 1, _ => width_of(shape ?? 0) }) { wanted.push(r.below(2).to_u16()) }
+                push_message(mut c.says, 'C', "Pb")
+                c.bind_as("b", "f", wanted)
+                push_message(mut c.says, 'D', "Pb")
+                t.gives(f, mut c, [], [], what)?
+                bound = .Some((shape, wanted))
+                ""
+            }
+            2 => {
+                c.bind("w", "m")
+                push_execute(mut c.says, "w", 0)
+                push_message(mut c.says, 'C', "Pw")
+                let wrong = if open is .Some(_) { "" } else { "34000" }
+                t.gives(f, mut c, [], only(wrong), what)?
+                if open is .Some(x) { open = .Some((x.0, std.num.min(x.1 + 1, 6))) }
+                wrong
+            }
+            _ => if bound is .Some(b) {
+                let (shape, wanted) = b
+                let rows: Vec<str> = []
+                let wrong = "34000"
+                if open is .Some(x) {
+                    wrong = if shape is .Some(n) && n == x.0 { "" } else { "0A000" }
+                    if wrong == "" {
+                        for i in x.1 + 1..std.num.min(x.1 + 3, 6) { rows.push(row_as(x.0, i, wanted)) }
+                        open = .Some((x.0, std.num.min(x.1 + 2, 6)))
+                        read += rows.len()
+                    }
+                }
+                push_execute(mut c.says, "b", 0)
+                t.gives(f, mut c, rows, only(wrong), "$what: bound for $shape as $wanted, but it is $open")?
+                bound = .None
+                wrong
+            } else { "" }
+        }
+        if code != "" {
+            refused += 1
+            assert t.answer(f, mut c, "rollback; begin")?.status == 'T'
+            open = .None
+            bound = .None
+        }
+    }
+    std.test.assert_eq("seed $seed: $read rows and $refused refused", read >= 10 && refused >= 5, true)
+    hang_up(c.fd)
 }
 
 priv fn Town.columns(mut t: Town, f: Front, mut c: Client, text: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
@@ -3356,6 +3523,14 @@ test "sorts that don't fit in memory are answered, cancelled and left behind, an
 
 test "what was said of a prepared query holds whatever happens around it" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Promises)? }
+}
+
+test "a prepared FETCH or EXECUTE gives what its cursor or statement has by then, in the formats asked for" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Lookalikes)? }
+}
+
+test "prepared FETCHes of a cursor that comes and goes give its rows or are refused" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(seed, 100, .Fetches { seed })? }
 }
 
 test "clients hear which table and column a value comes from, and of too many columns in time" {
