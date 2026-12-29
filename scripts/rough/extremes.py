@@ -225,6 +225,9 @@ def main():
                     c.log_in()
                     c.query("set statement_timeout = 3000")
                 errors = c.query(text)
+                if any(code == "25P02" for code, _ in errors):
+                    c.query("rollback")
+                    errors = c.query(text)
             except (Gone, OSError) as e:
                 time.sleep(0.3)
                 if not server.is_alive() or "time" in repr(e):
