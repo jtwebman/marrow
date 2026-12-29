@@ -252,7 +252,14 @@ Blood can't recover from running out of memory: the whole process would end. So 
 
 Joins do the same between their steps. Each has a purse of its own for the rows it holds and the two at hand. A row that's taken past many others stays paid for until its turn is over, and so does a key that a whole group shares. A batch between two steps pays for all its rows, small ones too, because a long chain has many of them. It gathers an eighth of the step's share, 4 to 64 KB. Planning a join pays for four copies of what's known about its tables before it begins.
 
-A new function whose answer can be long needs a line in `calls.room`. A new kind of step needs one in `need_of`. Whoever holds rows or values between two steps must have them in a `Batch`, or pay with `run.pay`, and give that back on every way out.
+**A long value isn't copied to be read, and a join hands it on once.** `SELECT id, cardinality(a) FROM t, unnest(a) x` has the array beside each of its elements.
+
+- **Reading:** a program finds the long values of its row, or of both rows of a pair, where they are (`Machine.lend`, `expr.AtHand`). Only what it gives out is a copy, and so is an argument of a function with several.
+- **Handing on:** if the row that a join, a function in `FROM` or `LATERAL` gives out has the same long value as the row before it, the batch only notes that (`Batch.repeat`, `pkg/run/batch.blood`). Whoever reads the batch goes through it with `turn_to`, which brings the value down from row to row. Such rows don't fill a batch either, so there's one copy for each batch of them, of up to 256 rows. This goes through any number of joins.
+- **Grouping:** what's the same in a whole group, `t.body` in `SELECT t.id, t.body, count(*) .. GROUP BY t.id`, is sorted with the group's first row only.
+- **Still copied for each row:** long values of the side that a join holds, if that has more than one row, those that aggregates read (`sum(length(t.body))`) on their way through the sort, and what a query in `FROM` that can't be merged gives out.
+
+A step that reads another's batch must call `turn_to` for each row, in order. A new function whose answer can be long needs a line in `calls.room`. A new kind of step needs one in `need_of`. Whoever holds rows or values between two steps must have them in a `Batch`, or pay with `run.pay`, and give that back on every way out.
 
 `scripts/memory.sh` lets clients ask a real server for far too much, in a container with little more memory than the server was given.
 
