@@ -529,17 +529,13 @@ priv fn Store.restore(s: Store, mut w: Worker, tree: Tree, key: [u8], txn: u64, 
                 return
             }
             .Sparse => {
-                s.try_tidy(mut w, tree, key)
+                // It only saves space, and nobody should wait for that.
+                if !s.wal.log.is_quiet() && (try s.tidy(mut w, tree, key)).is_err() { s.sparse.put(at.page, tree, key, txn) }
                 return
             }
             _ => s.get_past(mut w, how, tree, key, at.page, mut tries, mut splits)?
         }
     }
-}
-
-/// Only saves space, so it doesn't matter if it can't be done now.
-priv fn Store.try_tidy(s: Store, mut w: Worker, tree: Tree, key: [u8]) {
-    if s.wal.log.is_quiet() || (try s.tidy(mut w, tree, key)).is_err() { return }
 }
 
 /// Runs with the leaf locked.
@@ -556,7 +552,7 @@ priv fn Store.restore_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8]
         let .Ok(change) = try row.change_of(body) else { return .Broken }
         if change is .Some(c) && c.deleted && c.txn != txn && s.txns.is_settled(c.txn) { back = .None }
     }
-    let room = node.Node.open(b.bytes)?.room()
+    let used = in_use(node.Node.open(b.bytes)?, b.bytes.len())
     if back is .Some(body) {
         match node.replace(mut b.bytes, mut d.scratch, key, .Here(body))? {
             .Done => ()
@@ -570,7 +566,7 @@ priv fn Store.restore_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8]
     // While deleted rows come back, their pages still look sparse. Merged now, they'd be split again at once, and take more
     // room than before.
     let n = node.Node.open(b.bytes)?
-    if page != tree.root && n.room() > room && is_sparse(n, b.bytes.len()) { .Sparse } else { .Done }
+    if page != tree.root && ran_low(used, n, b.bytes.len()) { .Sparse } else { .Done }
 }
 
 // ---- waiting ----
@@ -754,7 +750,10 @@ pub fn Store.clean(s: Store, mut w: Worker, mut c: Cleaner) fails { Stop } {
     s.settle_ended()
     loop {
         if c.now is .None {
-            let .Some(e) = s.txns.take_seen(s.oldest_seen()) else { return }
+            let .Some(e) = s.txns.take_seen(s.oldest_seen()) else {
+                s.merge_sparse(mut w, false)?
+                return
+            }
             let done = Cleaned { at: e.last, drops: 0, pages: 0 }
             s.txns.set(e.txn, .Some(TxnInfo { state: .Cleaning, done }))
             c.now = .Some(Cleaning { txn: e.txn, done, blocks: e.blocks, freeing: .None, drops_trees: e.drops_trees, counted: true })
@@ -763,6 +762,7 @@ pub fn Store.clean(s: Store, mut w: Worker, mut c: Cleaner) fails { Stop } {
         let now = taken
         let how = try {
             s.clean_all(mut w, mut now)?
+            s.merge_sparse(mut w, false)?
             s.start_ending()?
         }
         if how is .Err(stop) {
@@ -807,7 +807,12 @@ pub fn Store.settle_ended(s: Store) {
     s.txns.forget(hidden)
 }
 
-priv fn Store.clean_all(s: Store, mut w: Worker, mut c: Cleaning) fails { Stop } { while c.done.at is .Some(at) { s.clean_one(mut w, mut c, at)? } }
+priv fn Store.clean_all(s: Store, mut w: Worker, mut c: Cleaning) fails { Stop } {
+    while c.done.at is .Some(at) {
+        if s.sparse.is_full() { s.merge_sparse(mut w, true)? }
+        s.clean_one(mut w, mut c, at)?
+    }
+}
 
 /// Cleans up after the change at `at`, where it is, and moves on to the one before.
 fn Store.clean_one(s: Store, mut w: Worker, mut c: Cleaning, at: row.Past) fails { Stop } {
@@ -871,7 +876,7 @@ priv fn Store.remove_marker(s: Store, mut w: Worker, tree: Tree, key: [u8], txn:
         match how {
             .Done | .Not { .. } => return
             .Sparse => {
-                s.try_tidy(mut w, tree, key)
+                s.sparse.put(at.page, tree, key, 0)
                 return
             }
             _ => s.get_past(mut w, how, tree, key, at.page, mut tries, mut splits)?
@@ -888,9 +893,10 @@ priv fn Store.remove_marker_in(s: Store, mut b: Body, page: u64, tree: Tree, key
         .Row { change, .. } => if !(change is .Some(c) && c.txn == txn && c.past == .Some(past) && c.deleted) { return .Not { why: .Exists } }
     }
     if !b.is_changed() && s.pager.cache.is_crowded() { return .Crowded }
+    let used = in_use(node.Node.open(b.bytes)?, b.bytes.len())
     if !(node.remove(mut b.bytes, key)? is .Done) { return .Broken }
     let end = s.log_end()
     s.pager.cache.will_change(mut b, end)
     b.lsn = s.record(.Remove { tree: tree.id, page, key }, mut d.record)
-    if page != tree.root && is_sparse(node.Node.open(b.bytes)?, b.bytes.len()) { .Sparse } else { .Done }
+    if page != tree.root && ran_low(used, node.Node.open(b.bytes)?, b.bytes.len()) { .Sparse } else { .Done }
 }

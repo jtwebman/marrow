@@ -1,0 +1,110 @@
+/// Pages that ran nearly empty and couldn't be merged at once, because the one beside them wasn't in memory for example.
+/// The cleaner goes back to them. The list is only in memory: what a crash or a full list loses stays until a page beside
+/// it runs empty.
+namespace store
+
+/// It's part of what `Shares.fixed` counts.
+const SPARSE_BYTES: u64 = 64 << 10
+/// What an entry takes beside its key.
+priv const SPARSE_COST: u64 = 96
+/// How often one page may make the cleaner stop.
+priv const MOST_STOPS: u64 = 8
+
+/// `key` is one that the page covers. `txn` is the rollback that left it, or 0: until that has ended it may free the tree.
+struct SparsePage { page: u64, tree: Tree, key: Vec<u8>, txn: u64, stops: u64 }
+
+priv struct SparseList { all: Vec<SparsePage>, bytes: u64 }
+
+linear struct Sparse { priv list: std.sync.Mutex<SparseList> }
+
+fn Sparse.new() -> Sparse { Sparse { list: std.sync.Mutex.new<SparseList>(SparseList { all: [], bytes: 0 }) } }
+
+fn Sparse.free(move x: Sparse) {
+    let Sparse { list } = move x
+    let _ = std.sync.Mutex.into_inner(move list)
+}
+
+priv fn SparsePage.cost(x: SparsePage) -> u64 { SPARSE_COST + x.key.len() }
+
+/// Rollbacks get only half of the list, so that the cleaner always has some of it.
+fn Sparse.put(x: Sparse, page: u64, tree: Tree, key: [u8], txn: u64) { x.list.with { mut l => l.put(page, tree, key, txn) } }
+
+priv fn SparseList.put(mut l: SparseList, page: u64, tree: Tree, key: [u8], txn: u64) {
+    if l.place_of(page) is .Some(i) {
+        if l.all[i].tree == tree { return }
+        // The number has gone to another tree since.
+        l.remove(i)
+    }
+    let new = SparsePage { page, tree, key: key.to_vec(), txn, stops: 0 }
+    let most = if txn == 0 { SPARSE_BYTES } else { SPARSE_BYTES / 2 }
+    if l.bytes + new.cost() > most { return }
+    l.bytes += new.cost()
+    l.all.push(new)
+}
+
+priv fn SparseList.place_of(l: SparseList, page: u64) -> Option<u64> {
+    for i in 0..l.all.len() { if l.all[i].page == page { return .Some(i) } }
+    .None
+}
+
+priv fn SparseList.remove(mut l: SparseList, i: u64) {
+    l.bytes -= l.all[i].cost()
+    let _ = try l.all.swap_remove(i)
+}
+
+/// One that may be merged now. It stays on the list.
+fn Sparse.next(x: Sparse, txns: Txns) -> Option<SparsePage> { x.list.with { mut l => l.next(txns) } }
+
+priv fn SparseList.next(l: SparseList, txns: Txns) -> Option<SparsePage> {
+    let i = l.all.len()
+    while i > 0 {
+        i -= 1
+        let txn = l.all[i].txn
+        if txn == 0 || !txns.is_open(txn) { return .Some(l.all[i].clone()) }
+    }
+    .None
+}
+
+fn Sparse.forget(x: Sparse, page: u64) { x.list.with { mut l => if l.place_of(page) is .Some(i) { l.remove(i) } } }
+
+/// Counts a stop for this page. False if there were so many that it's off the list now.
+fn Sparse.may_stop(x: Sparse, page: u64) -> bool { x.list.with { mut l => l.may_stop(page) } }
+
+priv fn SparseList.may_stop(mut l: SparseList, page: u64) -> bool {
+    let .Some(i) = l.place_of(page) else { return false }
+    l.all[i].stops += 1
+    if l.all[i].stops < MOST_STOPS { return true }
+    l.remove(i)
+    false
+}
+
+/// Whether the cleaner should merge some before it goes on, or soon there's no place for more.
+fn Sparse.is_full(x: Sparse) -> bool { x.list.with { mut l => l.bytes > SPARSE_BYTES / 4 * 3 } }
+
+fn Sparse.len(x: Sparse) -> u64 { x.list.with { mut l => l.all.len() } }
+
+/// Whether `clean` has pages left to merge.
+pub fn Store.has_sparse(s: Store) -> bool { !s.wal.is_stopped() && s.sparse.next(s.txns).is_some() }
+
+/// Merges the pages on the list. It only saves space, so unless it `waits`, whatever has no room now is left for later. If
+/// it stops, call it again to go on.
+fn Store.merge_sparse(s: Store, mut w: Worker, waits: bool) fails { Stop } {
+    if s.wal.is_stopped() || s.wal.log.is_quiet() { return }
+    w.rank = .Finish
+    while s.sparse.next(s.txns) is .Some(x) {
+        match try s.merge_listed(mut w, x) {
+            // Whoever needs that page will meet the damage and say so.
+            .Ok(_) | .Err(.Damaged { .. }) => s.sparse.forget(x.page)
+            .Err(.Memory | .NoRoom { .. }) if !waits => return
+            .Err(stop) => {
+                if (stop is .Read { .. } | .Again) && !s.sparse.may_stop(x.page) { continue }
+                fail stop
+            }
+        }
+    }
+}
+
+priv fn Store.merge_listed(s: Store, mut w: Worker, x: SparsePage) fails { Stop } {
+    if s.is_gone(x.tree)? { return }
+    s.tidy(mut w, x.tree, x.key)?
+}
