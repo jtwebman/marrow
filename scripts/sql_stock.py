@@ -70,7 +70,7 @@ KINDS = ["", "any", "all", "distinct", "not-distinct", "nullif", "in", "like", "
          "between", "not-between", "between-symmetric", "not-between-symmetric"]
 TAGS = ["ANY", "ALL", "DISTINCT", "NOT_DISTINCT", "NULLIF", "IN", "LIKE", "ILIKE", "SIMILAR",
         "BETWEEN", "NOT_BETWEEN", "BETWEEN_SYM", "NOT_BETWEEN_SYM"]
-DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence", "50": "drop-type", "28": "drop-policy", "52": "drop-view"}
+DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence", "50": "drop-type", "12": "drop-domain", "28": "drop-policy", "52": "drop-view"}
 ROW_SECURITY = {"54": "enable-row-security", "55": "disable-row-security", "56": "force-row-security", "57": "no-force-row-security"}
 SESSION = ["current_date", "current_time", "current_time", "current_timestamp", "current_timestamp",
            "localtime", "localtime", "localtimestamp", "localtimestamp", "current_role", "current_user",
@@ -645,7 +645,7 @@ def grant(n):
 
 # Numbers of `ObjectType` and `AlterTableType`
 LOCK_MODES = "access-share", "row-share", "row-exclusive", "share-update-exclusive", "share", "share-row-exclusive", "exclusive", "access-exclusive"
-KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence", "50": "type", "52": "view"}
+KIND = {"42": "table", "20": "index", "37": "schema", "38": "sequence", "50": "type", "12": "domain", "13": "domain-constraint", "52": "view"}
 PLAIN_ACTIONS = {"4": "drop-not-null", "5": "set-not-null", "7": "drop-expression", "13": "drop-column", "20": "validate", "22": "drop-constraint", "64": "drop-identity"}
 
 
@@ -689,6 +689,16 @@ def action(c):
     raise Unknown("action " + kind)
 
 
+def domain_action(n):
+    what, d, name = chr(int(n["subtype"])), n["def"], [] if n["name"] is None else [word(n["name"])]
+    if what == "C":
+        return group("add", constraint(d | {"keys": None}))
+    if what == "T" and d:
+        return group("set-default", expr(d))
+    plain = {"T": "drop-default", "N": "drop-not-null", "O": "set-not-null", "V": "validate", "X": "drop-constraint"}[what]
+    return group(plain, *name, flag(n["missing_ok"], "if-exists"), ":cascade" if n["behavior"] == "1" else "")
+
+
 def commented(n):
     if n["objtype"] == "41":
         what = "constraint"
@@ -696,7 +706,7 @@ def commented(n):
         what = "policy"
     else:
         what = "column" if n["objtype"] == "6" else kind_of(n["objtype"])
-    name = named(n["object"])
+    name = f"{named(n['object'][0])}.{word(n['object'][1])}" if n["objtype"] == "13" else named(n["object"])
     return group("comment", what, name, ":is " + quote(n["comment"]) if n["comment"] is not None else "")
 
 
@@ -874,6 +884,13 @@ def statement(n):
         return group("add-label", names(n["typeName"]), flag(n["skipIfNewValExists"], "if-not-exists"), quote(n["newVal"]), where)
     if kind == "CREATEENUMSTMT":
         return group("create-enum", names(n["typeName"]), *[quote(v) for v in n["vals"] or []])
+    if kind == "CREATEDOMAINSTMT":
+        collation = ":collate " + names(n["collClause"]["collname"]) if n["collClause"] else ""
+        return group("create-domain", names(n["domainname"]), type_name(n["typeName"]), collation, *[constraint(c) for c in n["constraints"] or []])
+    if kind == "ALTERDOMAINSTMT":
+        return group("alter-domain", names(n["typeName"]), domain_action(n))
+    if kind == "ALTEROWNERSTMT" and n["objectType"] == "12":
+        return group("alter-domain", names(n["object"]), "(owner " + role(n["newowner"]) + ")")
     if kind == "COMMENTSTMT":
         return commented(n)
     if kind == "DROPSTMT":

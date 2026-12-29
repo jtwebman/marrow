@@ -25,6 +25,8 @@ MORE = [
     "create table child (x int references t, y varchar(5), z int, w uuid references app.t on delete cascade on update set null, foreign key (y) references t (b) match full on delete restrict on update set default)",
     "create table pair (p int, q int, primary key (q, p), unique (p, q) deferrable initially deferred)", "create table other (r int, s int, constraint two foreign key (r, s) references pair (p, q), constraint turned foreign key (s, r) references pair (q, p) not enforced)",
     "select nextval('s')",
+    "create domain pos as int not null default 3 constraint more check (value > 0)", "create domain small as pos check (value < 100)", "create domain word as varchar(5) collate \"C\" not null", "create domain price as numeric(9, 4)", "create domain spans as interval second(2)", "create domain at as timestamp(3)[]", "create domain bits as bit(7)",
+    "create type mood as enum ('sad', 'ok')", "create domain feeling as mood default 'ok'", "create domain app.own as text[] collate \"C\"", "create domain words as text", "create table typed (a pos, b small not null, c word, d price, e spans, f at, g bits, h feeling, i app.own, j words, k pos[], l char(3), m mood)",
     "create view seen as select id, a as word from t where b is not null", "create view \"Above it\" as select s.id, p.p from seen s join pair p on p.q = s.id", "create view app.far as select id from app.t with check option",
     "create role ann", "create role \"B o\"\"b\"", "create role carl login", "grant ann to carl with admin option", "grant ann to \"B o\"\"b\"",
     "grant select on t, seen to ann", "grant select (id), update (id, a) on t to \"B o\"\"b\" with grant option", "grant insert, delete on seen to public", "grant all on bare to carl", "revoke select on bare from postgres", "alter table plain owner to carl",
@@ -49,6 +51,8 @@ def queries():
 def main():
     sys.stdout.reconfigure(newline="\n")
     with psycopg.connect("host=127.0.0.1 user=postgres dbname=postgres", autocommit=True) as conn:
+        # Stock shows its counts of scans after a second or so, and we have none.
+        conn.execute("set track_counts = off")
         for sql in MADE + MORE:
             conn.execute(sql)
         out = [NOTICE + "namespace catalog", "",

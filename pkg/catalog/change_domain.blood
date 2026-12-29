@@ -1,0 +1,368 @@
+/// CREATE and ALTER DOMAIN. DROP DOMAIN is with DROP TYPE.
+namespace catalog
+
+fn Change.plan_create_domain(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, asked: sql.Column, x: Session) fails { store.Stop, expr.Error } {
+    let n = Name { at: 0, ..name_of(ast, name, x, false)? }
+    let (schema, home) = schema_for(mut c.reader, s, mut w, v, n, x)?
+    let .Some(schema_id) = home else { fail denied("schema", schema) }
+    c.must_make_in(s, mut w, v, schema_id, schema)?
+    c.lock(s, mut t, schema_id, .Together)?
+    c.hold_role(s, mut w, mut t, v, x, x.role)?
+    if c.stale { return }
+    let who = x.clone()
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    let taken: Vec<str> = [n.name.clone()]
+    let is_there = refused("42710", "type \"${n.name}\" already exists")
+    if c.is_table(s, mut w, v, schema_id, n.name)? { fail is_there }
+    let first = c.free_type_name(s, mut w, mut t, v, schema_id, n.name, mut taken)? ?? fail is_there
+    if c.stale { return }
+    let d = loop {
+        c.take_room(s)?
+        let got = try domain_asked(ast, asked, who.env, schema, n.name, c.most, mut c.facts)
+        s.give_memory(c.most)
+        if got is .Err(e) && e.code == "53200" { return c.ask_for_more() }
+        if c.facts.more_rules.is_empty() { break got? }
+        c.learn(s, mut w, v, .Some(schema_id))?
+    }
+    c.must_use_in_domain(s, mut w, v, x, d, true)?
+    d.array = c.pick_array_name(s, mut w, v, schema_id, n.name, 0, taken)?
+    check_domain_size(d, who.env)?
+    d.id = new_type_id(s, types.DOMAIN_STEP)?
+    let used = c.number_rules(s, mut d, 0)?
+    d.stamp = c.id(s, used)?
+    date_domain(mut d)
+    c.lock_numbers(s, mut t, d)?
+    if c.stale { return }
+    c.tasks.append_move(move first)
+    for row in rows_of_domain(d, schema_id) { c.tasks.push(.Put(row.clone())) }
+    c.give(s, mut w, mut t, v, x, d.id, .Type, schema_id, x.role)?
+}
+
+/// Gives numbers to what has none, from the statement's `from`th on, and says which is the next one.
+priv fn Change.number_rules(mut c: Change, s: store.Store, mut d: types.DomainType, from: u64) -> u64 fails { store.Stop, expr.Error } {
+    let used = from
+    if d.default.is_some() && d.default_id == 0 {
+        d.default_id = c.id(s, used)?
+        used += 1
+    }
+    for i in 0..d.rules.len() {
+        if d.rules[i].id != 0 { continue }
+        d.rules[i].id = c.id(s, used)?
+        used += 1
+    }
+    used
+}
+
+/// The sequences that its default takes numbers from mustn't go meanwhile.
+priv fn Change.lock_numbers(mut c: Change, s: store.Store, mut t: store.Txn, d: types.DomainType) fails { store.Stop } { if d.default is .Some(w) { for q in w.sequences { c.lock(s, mut t, q, .Together)? } } }
+
+/// Says when its new expressions were written, as `Table.date_expressions` does.
+priv fn date_domain(mut d: types.DomainType) {
+    if d.default is .Some(w) { d.default = .Some(dated(w.clone(), d.stamp)) }
+    for i in 0..d.rules.len() { if d.rules[i].condition is .Some(w) { d.rules[i].condition = .Some(dated(w.clone(), d.stamp)) } }
+}
+
+/// Whoever uses it reads this too, and all that it's over.
+priv fn check_domain_size(d: types.DomainType, env: types.Env) fails { expr.Error } {
+    let sum = d.weight()
+    let (_, others) = pick_types(types_under(d), env.enums, env.domains)?
+    for x in others { sum += x.weight() }
+    if sum > MOST_DEFINED { fail refused("54000", "the definition of type \"${d.name}\" takes more than ${MOST_DEFINED >> 20} MB") }
+}
+
+/// What CREATE DOMAIN asks for, in the order that Postgres looks at it: first all but the constraints' expressions.
+priv fn domain_asked(ast: sql.Ast, asked: sql.Column, known: types.Env, schema: str, name: str, most: u64, mut facts: Facts) -> types.DomainType fails { expr.Error } {
+    let env = known.clone()
+    env.most = most
+    let of = expr.type_named(ast, asked.type_name, env)?
+    let over = of.declared()
+    if !of.of.is_for_tables() { fail refused_at("42804", "\"${env.name_of(over)}\" is not a valid base type for a domain", ast.position(asked.at)) }
+    let collation = if asked.collation is .Some(names) { collation_for(ast, names, of.of, env.name_of(over), env.collation, ast.position(asked.at))? } else { env.collation.clone() }
+    let d = types.DomainType { id: 0, stamp: 0, schema: schema.clone(), name: name.clone(), shown: "", over, base: of.of, typmod: of.typmod, collation }
+    if over is .Domain(id) && env.domain_with(id) is .Some(under) {
+        if asked.collation.is_none() { d.collation = under.collation.clone() }
+        d.default = under.default.clone()
+    }
+    let (null, has_default): (Option<bool>, bool) = (.None, false)
+    for i in 0..asked.constraints.len {
+        let r = ast.constraint(ast.item(asked.constraints, i))
+        let at = ast.position(r.at)
+        match r.rule {
+            .Default { value } => {
+                if has_default { fail refused_at("42601", "multiple default expressions", at) }
+                has_default = true
+                d.default = domain_default(ast, value, r.source, d, env)?
+            }
+            .NotNull { .. } => {
+                if null == .Some(true) { fail refused_at("42601", "conflicting NULL/NOT NULL constraints", at) }
+                if null == .Some(false) { fail refused_at("42P17", "redundant NOT NULL constraint definition", at) }
+                null = .Some(false)
+            }
+            .Null => {
+                if null == .Some(false) { fail refused_at("42601", "conflicting NULL/NOT NULL constraints", at) }
+                null = .Some(true)
+            }
+            .Check { .. } => ()
+            .Unique { .. } => fail refused_at("42601", "unique constraints not possible for domains", at)
+            .PrimaryKey { .. } => fail refused_at("42601", "primary key constraints not possible for domains", at)
+            .Foreign { .. } => fail refused_at("42601", "foreign key constraints not possible for domains", at)
+            .Attribute(_) => fail refused_at("0A000", "specifying constraint deferrability not supported for domains", at)
+            .Identity { .. } | .Generated { .. } => fail refused_at("0A000", "specifying GENERATED not supported for domains", at)
+        }
+    }
+    for i in 0..asked.constraints.len {
+        let r = ast.constraint(ast.item(asked.constraints, i))
+        if r.rule is .Check { .. } | .NotNull { .. } { add_domain_rule(mut d, ast, r, env, mut facts)? }
+    }
+    d
+}
+
+/// The default of a domain. Null is the same as none, unless there's one to take the place of.
+priv fn domain_default(ast: sql.Ast, value: sql.Id<sql.Expr>, source: sql.Text, d: types.DomainType, env: types.Env) -> Option<types.Written> fails { expr.Error } {
+    let b = expr.Binder.new(ast, expr.Scope {}, expr.Params.none(), env)
+    let domain = if d.over.domain().is_some() { d.over.oid() } else { 0 }
+    let _ = b.assign(value, expr.Column { name: d.name.clone(), of: d.base, typmod: d.typmod, domain }, .Default)?
+    let _ = (move b).finish()?
+    if ast.expr(value) is .Const { value: .Null, .. } && !(d.over is .Domain(_)) { return .None }
+    .Some(written_as(ast, source, env)?)
+}
+
+/// Adds `CHECK (..)` or NOT NULL.
+priv fn add_domain_rule(mut d: types.DomainType, ast: sql.Ast, r: sql.Constraint, env: types.Env, mut facts: Facts) fails { expr.Error } {
+    let given = given_name(ast, r)
+    if given is .Some(name) && d.rules.any({ x => x.name == name }) { fail refused("42710", "constraint \"$name\" for domain \"${d.name}\" already exists") }
+    let name = given ?? pick_domain_rule(d, if r.rule is .Check { .. } { "check" } else { "not_null" }, mut facts)
+    let .Check { condition } = r.rule else {
+        d.rules.push(types.DomainRule { id: 0, name, condition: .None })
+        return
+    }
+    let b = expr.Binder.new(ast, expr.Scope { tables: [expr.value_table(expr.value_column(env, d, d.id))] }, expr.Params.none(), env)
+    let _ = b.condition(condition, .Check)?
+    if (move b).finish()?.asks_database() { fail unsupported("asking the database in constraints", ast.position(r.at)) }
+    d.rules.push(types.DomainRule { id: 0, name, condition: .Some(written_as(ast, r.source, env)?), valid: !r.not_valid })
+}
+
+priv fn pick_domain_rule(d: types.DomainType, label: str, mut facts: Facts) -> str {
+    let pass: u64 = 0
+    loop {
+        let name = made_name(d.name, "", "$label${if pass == 0 { "" } else { "$pass" }}")
+        pass += 1
+        if !d.rules.any({ x => x.name == name }) && !facts.has_rule(name) { return name }
+    }
+}
+
+// ---- ALTER DOMAIN ----
+
+fn Change.plan_alter_domain(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, action: sql.Action, x: Session) fails { store.Stop, expr.Error } {
+    if action is .SetOwner { owner } { return c.plan_set_type_owner(s, mut w, mut t, v, ast, name, owner, .Domain, x)? }
+    let shown = name_of(ast, name, x, false)?.shown()
+    let id = c.type_to_alter(s, mut w, v, ast, name, x, .Domain)?
+    c.must_own_type(s, mut w, v, x, id)?
+    c.lock(s, mut t, id, .Alone)?
+    if c.stale { return }
+    let who = x.clone()
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    if c.reader.know_numbers(s, mut w, v, [id], mut who.env)? is .Some(missing) { fail damaged("type $missing is missing") }
+    c.reader.show_types(s, mut w, v, x, mut who.env.enums, mut who.env.domains)?
+    let own = c.owned_type(s, mut w, v, id)?
+    let .Domain(old) = own.of else { fail damaged("type $id isn't a domain") }
+    let new = loop {
+        c.take_room(s)?
+        let got = try altered_domain(ast, action, old, who.env, shown, c.most, mut c.facts)
+        s.give_memory(c.most)
+        if got is .Err(e) && e.code == "53200" { return c.ask_for_more() }
+        if c.facts.more_rules.is_empty() { break got? }
+        c.learn(s, mut w, v, .Some(own.schema_id))?
+    }
+    let .Some(d) = new else {
+        if action is .DropConstraint { name: given, .. } { c.note("00000", "constraint \"${ast.text(given)}\" of domain \"$shown\" does not exist, skipping", "") }
+        return
+    }
+    c.must_use_in_domain(s, mut w, v, x, d, false)?
+    let _ = c.number_rules(s, mut d, 0)?
+    for r in old.rules { if !d.rules.any({ x => x.id == r.id }) { c.forget_object(s, mut w, v, r.id)? } }
+    c.put_domain(s, own.schema_id, old, mut d)?
+    c.lock_numbers(s, mut t, d)?
+    if c.stale { return }
+    c.check_users(s, mut w, mut t, v, old, d, who.env, shown)?
+}
+
+/// Puts a domain in the place of what it was.
+fn Change.put_domain(mut c: Change, s: store.Store, schema: u32, old: types.DomainType, mut new: types.DomainType) fails { store.Stop, expr.Error } {
+    new.stamp = s.new_id()? ?? fail no_numbers()
+    date_domain(mut new)
+    c.tasks.append_move(changes(rows_of_domain(old, schema), rows_of_domain(new, schema), false))
+}
+
+/// What a domain is after the statement, or nothing if there's nothing to do.
+priv fn altered_domain(ast: sql.Ast, action: sql.Action, old: types.DomainType, known: types.Env, shown: str, most: u64, mut facts: Facts) -> Option<types.DomainType> fails { expr.Error } {
+    let env = known.clone()
+    env.most = most
+    let d = old.clone()
+    match action {
+        .SetDefault { rule, .. } => {
+            let r = ast.constraint(rule)
+            let .Default { value } = r.rule else { return .None }
+            d.default = domain_default(ast, value, r.source, d, env)?
+            d.default_id = 0
+        }
+        .DropDefault { .. } => {
+            if d.default.is_none() { return .None }
+            d.default = .None
+            d.default_id = 0
+        }
+        .SetNotNull { .. } => {
+            if not_null_of(d).is_some() { return .None }
+            d.rules.push(types.DomainRule { id: 0, name: pick_domain_rule(d, "not_null", mut facts), condition: .None })
+        }
+        .DropNotNull { .. } => {
+            let .Some(i) = not_null_of(d) else { return .None }
+            let _ = try d.rules.remove(i)
+        }
+        .AddConstraint { constraint } => {
+            let r = ast.constraint(constraint)
+            if r.rule is .NotNull { .. } && not_null_of(d).is_some() { return .None }
+            add_domain_rule(mut d, ast, r, env, mut facts)?
+        }
+        .DropConstraint { name, if_exists, .. } => {
+            let given = ast.text(name).to_owned()
+            let .Some(i) = d.rules.find_index({ x => x.name == given }) else {
+                if if_exists { return .None }
+                fail refused("42704", "constraint \"$given\" of domain \"$shown\" does not exist")
+            }
+            let _ = try d.rules.remove(i)
+        }
+        .ValidateConstraint { name } => {
+            let given = ast.text(name).to_owned()
+            let i = d.rules.find_index({ x => x.name == given }) ?? fail refused("42704", "constraint \"$given\" of domain \"$shown\" does not exist")
+            if d.rules[i].condition.is_none() { fail refused("42809", "constraint \"$given\" of domain \"$shown\" is not a check constraint") }
+            if d.rules[i].valid { return .None }
+            d.rules[i].valid = true
+        }
+        _ => fail unsupported("this for domains", 0)
+    }
+    .Some(d)
+}
+
+/// Where its NOT NULL is.
+priv fn not_null_of(d: types.DomainType) -> Option<u64> { d.rules.find_index({ r => r.condition.is_none() }) }
+
+/// If a domain has a new rule that holds for all values, finds those that are there in tables, for others to look at. Refuses
+/// what would get too big.
+priv fn Change.check_users(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, old: types.DomainType, new: types.DomainType, env: types.Env, shown: str) fails { store.Stop, expr.Error } {
+    let rules: Vec<u32> = []
+    for r in new.rules { if r.valid && !old.rules.any({ x => x.id == r.id && x.valid }) { rules.push(r.id) } }
+    // The domains whose values are its own too, and those whose arrays or the like have them inside.
+    let kin: Vec<DomainUse> = [DomainUse { id: old.id, name: shown.clone(), inside: false }]
+    let tables: Vec<u32> = []
+    let users: Vec<u32> = [old.id]
+    let i: u64 = 0
+    while i < users.len() {
+        let id = users[i]
+        i += 1
+        for (other, _, need) in c.reader.needs(s, mut w, v, id)? {
+            if need is .Type && !tables.contains(other) { tables.push(other) }
+            if !(need is .Domain) || users.contains(other) { continue }
+            users.push(other)
+        }
+    }
+    if new.weight() > old.weight() {
+        for id in users {
+            let known = env.clone()
+            if c.reader.know_numbers(s, mut w, v, [id], mut known)? is .Some(missing) { fail damaged("type $missing is missing") }
+            for k in 0..known.domains.len() { if known.domains[k].id == old.id { known.domains[k] = new.clone() } }
+            if id == old.id { check_domain_size(new, known)? } else { check_domain_size(c.domain(s, mut w, v, id)?, known)? }
+        }
+    }
+    if rules.is_empty() { return }
+    // A domain is made after what it's over, so one pass finds them all.
+    users.sort_by { a, b => a.cmp(b) }
+    for id in users {
+        if id <= old.id { continue }
+        let d = c.domain(s, mut w, v, id)?
+        let .Some(under) = d.over.domain() else { continue }
+        let .Some(x) = kin_with(kin, under) else { continue }
+        let inside = x.inside || !(d.over is .Domain(_))
+        kin.push(DomainUse { id, name: if inside { x.name.clone() } else { d.name.clone() }, inside })
+    }
+    tables.sort_by { a, b => a.cmp(b) }
+    for id in tables {
+        let table = c.user_table(s, mut w, v, id)?
+        let doubts: Vec<Doubt> = []
+        let key = table.key() ?? []
+        for i in 0..table.columns.len() {
+            let of = table.columns[i]
+            if of.is_dropped || of.domain == 0 { continue }
+            let number = of.declared()
+            let .Some(d) = number.domain() else { continue }
+            let .Some(x) = kin_with(kin, d) else { continue }
+            if number is .Domain(_) && !x.inside {
+                for r in new.rules { if rules.contains(r.id) && !(r.condition.is_none() && (key.contains(i.to_u32()) || of.is_never_null())) { doubts.push(Doubt { column: i.to_u32(), domain: old.id, rule: r.id }) } }
+            } else {
+                fail refused("0A000", "cannot alter type \"${x.name}\" because column \"${table.name}.${of.name}\" uses it")
+            }
+        }
+        if doubts.is_empty() { continue }
+        c.lock(s, mut t, id, .Share)?
+        if c.stale { return }
+        for k in 0..table.domains.len() { if table.domains[k].id == old.id { table.domains[k] = new.clone() } }
+        c.chores.push(Chores { table, nulls: [], checks: [], foreign: [], parents: [], domains: doubts, builds: [], remake: .None })
+    }
+}
+
+/// A domain whose values are, or have inside, those of the one that changes. `name` is the last whose values they are.
+priv struct DomainUse { id: u32, name: str, inside: bool }
+
+priv fn kin_with(all: [DomainUse], id: u32) -> Option<DomainUse> {
+    for x in all { if x.id == id { return .Some(x.clone()) } }
+    .None
+}
+
+/// What says whether a row keeps to what a domain asks of one of its columns: it does if the answer is true or null. Its
+/// inputs are the table's columns.
+pub fn Table.doubt_program(t: Table, x: Doubt, most: u64) -> expr.Program fails { expr.Error } {
+    let env = t.env_with(types.Env.new(0, types.Zone.utc()))
+    env.collation = t.usual.clone()
+    env.most = most
+    let none = damaged("domain ${x.domain} of table ${t.id} is missing")
+    let .Some(d) = env.domain_with(x.domain) else { fail none }
+    let columns: Vec<expr.Column> = []
+    for i in 0..t.columns.len() { columns.push(if i.to_u32() == x.column { expr.value_column(env, d, x.domain) } else { expr.Column { name: "", of: t.columns[i].of } }) }
+    for r in d.rules {
+        if r.id != x.rule { continue }
+        // NOT NULL is like any other condition here.
+        let w = r.condition ?? types.Written { text: "value is not null", now: 0, zone: "UTC", order: types.DateOrder.Mdy }
+        let ast = expr.parse_written(w, most)?
+        let b = expr.Binder.new(ast, expr.Scope { tables: [expr.Table { schema: "", name: "", columns, nameless: true }] }, expr.Params.none(), expr.rule_env(w, ast, env)?)
+        let bound = b.condition(expr.expression_in(ast)?, .Check)?
+        let tree = (move b).finish()?
+        return tree.compile(bound, .Value)?
+    }
+    fail none
+}
+
+/// The mistake that a value in a table shows.
+pub fn Table.broken_doubt(t: Table, x: Doubt) -> expr.Error {
+    let column = t.columns[x.column].name.clone()
+    let is_null = true
+    for d in t.domains { for r in d.rules { if r.id == x.rule { is_null = r.condition.is_none() } } }
+    let e = if is_null { refused("23502", "column \"$column\" of table \"${t.name}\" contains null values") } else { refused("23514", "column \"$column\" of table \"${t.name}\" contains values that violate the new constraint") }
+    e.about = [expr.About { schema: t.schema.clone(), table: t.name.clone(), column }]
+    e
+}
+
+/// ALTER DOMAIN .. RENAME CONSTRAINT
+fn Change.rename_domain_rule(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, from: str, to: str, x: Session) fails { store.Stop, expr.Error } {
+    let id = c.type_to_alter(s, mut w, v, ast, name, x, .Domain)?
+    c.must_own_type(s, mut w, v, x, id)?
+    c.lock(s, mut t, id, .Alone)?
+    if c.stale { return }
+    let own = c.owned_type(s, mut w, v, id)?
+    let .Domain(old) = own.of else { fail damaged("type $id isn't a domain") }
+    let shown = c.type_named(s, mut w, v, x, id)?
+    let new = old.clone()
+    let i = new.rules.find_index({ r => r.name == from }) ?? fail refused("42704", "constraint \"$from\" for domain $shown does not exist")
+    if new.rules.any({ r => r.name == to }) { fail refused("42710", "constraint \"$to\" for domain $shown already exists") }
+    new.rules[i].name = to.clone()
+    c.put_domain(s, own.schema_id, old, mut new)?
+}
