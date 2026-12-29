@@ -363,6 +363,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `t LEFT JOIN u ON .. JOIN LATERAL (SELECT .. WHERE x.a = u.a) .. FOR SHARE`: the inner condition can't hold where `u` has no row | `0A000`, as it doesn't look into the `LATERAL` query for that | Works, and locks the rows it gives |
 | `FOR KEY SHARE`, read committed: a row's other columns were changed, and that was committed after the statement began | Gives the new row if it had to wait for it, and otherwise the one before | Always the new one |
 | `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` or deleted it | Waits all the same | Fails or skips it |
+| Repeatable read: a row got another `b`, which is unique, after the snapshot, and then a row is added that refers to its `a` | `40001` | Works, because `a` stayed the same |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001`, or `40P01` if they wait for this one |
 | `MERGE` would give a row a value that it can't have, such as a null for `NOT NULL`, while another transaction is changing that row | Told at once | Waits for them, and then looks again which `WHEN` fits. So it's told only if it's still so |
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |
@@ -375,7 +376,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `DROP` or `TRUNCATE` of something that an open transaction has only read | Waits for it, and those who want to read wait for the `DROP` | Doesn't wait. The transaction goes on with what its snapshot has |
 | An `INSERT .. SELECT` of several outputs fails: which numbers are used up, and which of two mistakes is told | A simple query's outputs are worked out together with the defaults, in the order of the columns | The query's outputs come first |
 | `nextval` in a query in `FROM`, with a `WHERE` around it on its other columns | May drop rows first, and so take fewer numbers | Takes a number for each row |
-| Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
+| Two transactions wait for the same key or table, and it comes free | One of them goes first. For a table it's the one that came first | One goes first here too, but it may be the other: a `TRUNCATE` can go before an `INSERT` that waited longer |
 | Two transactions make a table or schema of the same name | The second gets `23505` about an index of the catalog, even with `IF NOT EXISTS` | The second gets what it would get later: `42P07`, or the notice that it exists |
 | `random() BETWEEN 0.2 AND 0.4` | Takes two numbers, one for each side | Takes one, so it's true for a fifth of the rows |
 | Rows without `ORDER BY` | In its order | In the order of the key or of the index it uses, and after a join in whatever order it was done |
