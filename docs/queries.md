@@ -237,6 +237,7 @@ A query on one table goes straight from the table to its answer. Everything else
 - **Read committed:** if someone changed the row since, it's waited for, followed if it moved, and the `ON` and the `WHEN`s are asked again with the row as it is now and the same source row. If they no longer belong together, both are left over: the first `NOT MATCHED BY SOURCE` that fits is done with the row, and the first `NOT MATCHED BY TARGET` that fits with the source row. If the row was deleted, only the latter is done. This is as in Postgres.
 - **It isn't an upsert.** Two sessions that both find no row for a key both insert, and the second gets `23505`, as in Postgres. `INSERT .. ON CONFLICT` is made for that.
 - **Repeatable read:** a row that changed since gives `40001`.
+- **Rules about rows:** the join sees the rows that a `SELECT` does. What a `WHEN` does to a row is asked once it's chosen (`Edit.before`), and is an error (`42501`) if the rule for `UPDATE` or `DELETE` forbids it. A row that was waited for is asked again whether it's there (`Combine.rule`), and if it isn't, it's as good as gone.
 - **`RETURNING`** can name columns of the source, `old`, `new` and `merge_action()`. What it needs of the source is kept beside the row.
 
 ### Changes that read other tables
@@ -369,6 +370,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | An `UPDATE` or `DELETE` waited for a row, which then no longer fits, and its transaction goes on | Keeps the row locked until the transaction ends | Doesn't lock it |
 | A `MERGE` gives rows other keys, or adds some that others give up | In the order of its join | Rows that are there first, in the order of their key, then new ones. So either may meet a key that's still in use (`23505`) where the other doesn't |
 | `MERGE .. WHEN NOT MATCHED BY SOURCE` with a row that met a source row until someone else changed it | `RETURNING` still shows that source row | `RETURNING` shows nulls for it, as for every row without a source |
+| `MERGE .. WHEN NOT MATCHED BY SOURCE`, and while a row was waited for it became one that a rule hides | Goes on with it, and fails with `42501` or even changes it, depending on the rules for `UPDATE` and `DELETE` | Leaves it alone, as it does with a row that was hidden from the start |
 | `MERGE .. ON` something that isn't a boolean | Takes it for one, whatever it holds | `42804` |
 | `MERGE INTO` a system table with only `DO NOTHING` | Works | `42501` |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
