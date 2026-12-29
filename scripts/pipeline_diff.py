@@ -297,7 +297,7 @@ def reason(a, b, show):
         return "a BEGIN that's given a parameter, which counts as a query"
     # We say that there's no such type.
     missing = re.match(r"E CXX000 \| Mcache lookup failed for type (\d+)$", x)
-    if missing and y == f"E C42704 | Mtype with OID {missing[1]} does not exist" or x.startswith("1 ") and re.match(r"E C42704 \| Mtype with OID \d+ does not exist$", y):
+    if missing and y == f"E C42704 | Mtype with OID {missing[1]} does not exist" or x.startswith(("1 ", "E ")) and re.match(r"E C42704 \| Mtype with OID \d+ does not exist$", y):
         return "a type that isn't there"
     # These end their transaction at once, though others of the pipeline follow.
     if any(m.startswith("C b'VACUUM") for m in a[:at]) and (x.startswith(("n ", "E C55000 | Mportal")) and y.startswith("E C34000 | Mportal") or x.startswith("E C42P03")):
