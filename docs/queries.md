@@ -406,6 +406,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `(ARRAY[1 / a])[NULL]`, `json_extract_path(x, NULL)`: a constant null as a subscript or in a path, which makes the answer null | Works out the rest all the same, so a mistake in it is told | Doesn't, so it isn't told |
 | `x[1 / a]` where `x` is null | Doesn't look at the subscripts | Works them out, so a mistake in them is told |
 | `tz::date` and `tz::time` of the first instant of 4714 BC, in a time zone west of Greenwich | `4714-11-23 BC`, a date that it won't read back | `22008`, as for `tz::timestamp` |
+| A generated column whose value is always null, but only through something that depends on the session: `ts::timestamptz` in `nullif(NULL, ts)` | Taken, because it's simplified first | `42P17` |
 | `OVERRIDING USER VALUE` with several rows of `VALUES` | Works out the values that it then throws away | Doesn't, so a mistake in them isn't told |
 | A default names something that isn't a sequence, as in `nextval('some_table')` | Told with the first row | Told when the table is made |
 | A generated value would be worked out from a null that the row isn't allowed to have | The message shows the row with it or without it | It may be the other |

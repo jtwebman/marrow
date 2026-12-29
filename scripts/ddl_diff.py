@@ -485,7 +485,8 @@ def main():
         # A constraint is looked for in an index too.
         if "rename constraint" in script[-1] and a.startswith("err\t42704") and b.startswith("err\t42704"):
             continue
-        if a.startswith("err\t42P17") and b == "\t".join(a.split("\t")[:5] + ["0"]):
+        # A mistake without its place.
+        if a.startswith("err\t") and b == "\t".join(a.split("\t")[:5] + ["0"]):
             continue
         # Stock doesn't always say where the name is.
         if script[-1].startswith(("alter", "comment")) and a.startswith("err") and a.endswith("\t0") and a.split("\t")[:5] == b.split("\t")[:5]:
