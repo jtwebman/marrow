@@ -4,6 +4,7 @@ every difference in what they say. Run it through scripts/serve-diff.sh.
 pipeline_diff.py SEED COUNT STOCK_PORT OURS_PORT
 """
 import random
+import re
 import socket
 import struct
 import sys
@@ -262,7 +263,7 @@ def main():
             wrong += 1
             if wrong <= 12:
                 at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-                print("\n".join(shown[-24:]), "\n  same:", *a[max(0, at - 3) : at], "\n  stock:", *(x[:400] for x in a[at : at + 4]), "\n  ours: ", *(x[:400] for x in b[at : at + 4]), "\n", sep="\n         ")
+                print("\n".join(shown[-80:]), "\n  same:", *a[max(0, at - 3) : at], "\n  stock:", *(x[:400] for x in a[at : at + 4]), "\n  ours: ", *(x[:400] for x in b[at : at + 4]), "\n", sep="\n         ")
             break
     print("%d messages in %d scripts, %d scripts differ" % (sent, count, wrong), dict(reasons), "equal:", dict(kinds))
     sys.exit(1 if wrong else 0)
@@ -294,6 +295,17 @@ def reason(a, b, show):
         return "a mistake found sooner"
     if "must be called before any query" in x and y.startswith("C b'BEGIN"):
         return "a BEGIN that's given a parameter, which counts as a query"
+    # We say that there's no such type.
+    missing = re.match(r"E CXX000 \| Mcache lookup failed for type (\d+)$", x)
+    if missing and y == f"E C42704 | Mtype with OID {missing[1]} does not exist":
+        return "a type that isn't there"
+    # These end their transaction at once, though others of the pipeline follow.
+    if at and any(m.startswith(("C b'DISCARD ALL", "C b'VACUUM")) for m in a[:at]):
+        gone = ("n ", "E C34000 | Mportal", "E C55000 | Mportal")
+        if x.startswith(gone) and y.startswith(gone):
+            return "a portal that DISCARD ALL or VACUUM ended"
+        if x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL"):
+            return "a second DISCARD ALL in a pipeline"
     others = [[m for m in side if not m.startswith("D ")] for side in (a, b)]
     if x[:2] == y[:2] == "D " and others[0] == others[1] and any("returning" in s for s in show):
         return "the first rows of a change, in no order that was asked for"

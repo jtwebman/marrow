@@ -357,6 +357,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `DISTINCT ON (2)` where output 2 is there twice, and `ORDER BY` names it by what it is | `42P10`, because it takes the first of them for `ORDER BY` | Works |
 | `json_to_recordset('[{"a": 1}, {"a": "x"}]') AS x(a int) LIMIT 1`: a mistake in a record that isn't asked for | Told, because it makes all rows first | Not told |
 | A prepared `json_populate_record(null::people, $1)`, and then a column of `people` gets another name or type, is added or dropped | May go on with the old columns, and if the table is gone, it's `XX000` | `0A000`, `cached plan must not change result type`, as for `SELECT *`, and `42704` |
+| `a IN (ARRAY['x'], '{y}')` with a `varchar[]` column `a`: arrays of types that differ | `42883`, because it compares `a` with each of them by itself | Works, because it finds a type for all of them, as it does for values that aren't arrays |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
 | `SELECT .. FROM (SELECT .. FOR UPDATE) x WHERE ..`, or a query in `FROM` with an `ORDER BY` or `WITH`: which rows are held | Those that meet the outer `WHERE` too, if there's no `LIMIT` inside | All that the inner query gives |
 | `FOR KEY SHARE`, read committed: a row's other columns were changed, and that was committed after the statement began | Gives the new row if it had to wait for it, and otherwise the one before | Always the new one |
