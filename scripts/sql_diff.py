@@ -980,12 +980,14 @@ MONTH = re.compile(r"(?<=\t)(1 mon|30 days|720:00:00)(?=\t|$)")
 
 
 def same_but_for_ties(statement, a, b):
-    """Whether `select * from t order by ..` has the same rows, and those that differ in place are alike in what it sorts by."""
-    m = re.fullmatch(r"select \* from t order by ([a-z]+(?:, [a-z]+)*)", statement)
+    """Whether `select * from t order by ..`, or a query that ends with `order by 1, 2`, has the same rows, and those that
+    differ in place are alike in what it sorts by."""
+    m = re.fullmatch(r"select \* from t order by ([a-z]+(?:, [a-z]+)*)", statement) or re.search(r"^select .* order by (\d+(?:, \d+)*) *$", statement)
     x, y = [z.split("\t|\t") for z in (a, b)]
     if not m or x[0] != y[0] or sorted(x[1:]) != sorted(y[1:]):
         return False
-    names = [z.split(":")[0] for z in x[0].split("\t")[2:]]
+    columns = x[0].split("\t")[2:]
+    names = [str(n + 1) for n in range(len(columns))] if m[1][0].isdigit() else [z.split(":")[0] for z in columns]
     if any(n not in names for n in m[1].split(", ")):
         return False
     keys = [names.index(n) for n in m[1].split(", ")]
@@ -1011,12 +1013,14 @@ def equal_intervals(statement, a, b):
 
 
 def mixes_up_groups(statement, a, b):
-    """Whether they only differ in which cells are null, where a query has grouping sets of several COALESCEs of one column.
-    Stock makes the column itself of each if it can't be null."""
+    """Whether they only differ in which cells are null, where a query has grouping sets of a column and its COALESCE, of
+    several of these, or of `a is null` twice. Stock makes the column itself of each COALESCE if it can't be null, and false of `a is null`."""
     sets = re.search(r"\bgroup by .*\b(cube|rollup|grouping sets) *\(.*", statement)
     if not sets or not (a.startswith("ok") and b.startswith("ok")):
         return False
     columns = re.findall(r"\bcoalesce\(([a-z0-9_.]+),", sets[0])
+    columns += [c for c in set(columns) if re.search(r"[(,] *%s *[,)]" % re.escape(c), re.sub(r"\bcoalesce\([^()]*\)", "", sets[0]))]
+    columns += [c.split(".")[-1] + " is null" for c in re.findall(r"([a-z0-9_.]+) is null\b", sets[0])]
     x, y = [z.split("\t|\t") for z in (a, b)]
     if len(columns) == len(set(columns)) or x[0] != y[0] or len(x) != len(y):
         return False
@@ -1214,7 +1218,7 @@ def changes_a_view(statement, a, b, script):
         return None
     x, y = a.split("\t"), b.split("\t")
     twice, unset = "multiple assignments to same column", re.compile(r"cannot (insert into|update|merge into) column .* of view")
-    if a.startswith("err") and " check option" in script and {"44000"} < {x[1], y[1]} <= {"44000", "23502", "23505", "23514"}:
+    if a.startswith("err") and " check option" in script and ({"44000"} < {x[1], y[1]} or x[1] == y[1] == "44000" and x[3] != y[3] and changes_several(statement)) and {x[1], y[1]} <= {"44000", "23502", "23505", "23514"}:
         return "the first of two mistakes"
     if a.startswith("err") and x[2].startswith(twice) and y[1][:2] in ("22", "23"):
         return "the first of two mistakes"
@@ -1320,6 +1324,8 @@ def allowed(statement, a, b, before, script):
         return "either of those that wait for each other is told"
     if "nullable side of an outer join" in a and b.startswith("ok\tSELECT 0"):
         return "a query that can't give rows isn't looked at any further"
+    if "nullable side of an outer join" in a and b.startswith("ok\tSELECT") and re.search(r"\blateral \(select [^()]* where ", statement):
+        return "the WHERE of a LATERAL query leaves no row that an outer join filled up"
     if key_share_met_a_commit(a, b, before, script):
         return "FOR KEY SHARE gives the newest row, though it didn't have to wait for it"
     if a.startswith("err") and b.startswith("err") and any(re.match(r"err\t0A000\tFOR [A-Z ]+ (is not allowed with|cannot be applied to) ", x) for x in (a, b)):
@@ -1352,7 +1358,7 @@ def allowed(statement, a, b, before, script):
     if "Perhaps you misplaced ORDER BY" in a and a.split("\t")[:3] == b.split("\t")[:3]:
         return "a hint about ORDER BY in an aggregate"
     if mixes_up_groups(statement, a, b):
-        return "stock takes two COALESCEs of a column that's never null for one in grouping sets"
+        return "stock mixes up two parts of grouping sets that are the same for a column that's never null"
     if cuts_equal_numbers(statement, a, b):
         return "which of several equal numbers a limit leaves"
     # How a query in a WITH may read itself is checked before anything else there.
@@ -1485,7 +1491,7 @@ def allowed(statement, a, b, before, script):
             return "a table that's called excluded itself"
     if a.startswith("err\t40P01") and b.startswith("err\t23505"):
         return "a taken key is told at once"
-    if (b.startswith("err\t40P01") or a == "waits" and (b.startswith(("ok\tUPDATE", "ok\tDELETE")) or b.startswith("ok\tINSERT") and " on conflict" in statement) or a.startswith("ok") and b == "waits" and re.match("update|delete", statement) or re.search(r"\b(skip locked|nowait)\b", statement)) and someone_is_halfway(before, script):
+    if (b.startswith("err\t40P01") or a == "waits" and (b.startswith(("ok\tUPDATE", "ok\tDELETE")) or b.startswith("ok\tINSERT") and " on conflict" in statement) or a.startswith("ok") and b == "waits" and changes_or_has_parts(statement) or re.search(r"\b(skip locked|nowait)\b", statement)) and someone_is_halfway(before, script):
         return "goes by what a waiting statement has changed already"
     stuck = [z == "waits" or z.startswith("err\t40P01") for z in (a, b)]
     if stuck[0] != stuck[1] and someone_is_halfway(before, script) and any(z.startswith("merge ") for z in [without_with(statement), *map(without_with, who_waits(before, script).values())]):
@@ -1525,7 +1531,10 @@ def allowed(statement, a, b, before, script):
     # Stock goes on with the key, and may stop at a later row.
     if "concurrent delete" in b and a.startswith(("ok", "err\t23505", "err\t21000\tON CONFLICT")):
         return "a key that was given up after the snapshot"
-    if b == "waits" and a.startswith("err\t40001"):
+    # What it waits for may wait for this one in turn.
+    if (b == "waits" or b.startswith("err\t40P01")) and a.startswith("err\t40001"):
+        return "waits before it's refused"
+    if b == "waits" and re.match(r"err\t(22|23502|23514|44000)", a) and without_with(statement).startswith("merge "):
         return "waits before it's refused"
     if statement.startswith("select") and " order by " in statement and " limit " in statement and (a[:3], b[:3]) in (("ok\t", "err"), ("err", "ok\t")) and "\t22" in (a if a[:3] == "err" else b)[:6]:
         return "a mistake in a row past the limit"
