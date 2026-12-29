@@ -4,7 +4,7 @@ import random
 KEYS = ["a", "b", "aa", "", "é", 'q"', "1", "-1", "0", "a b", "\\", "\t"]
 SCALARS = ["null", "true", "false", "0", "-0.00", "1", "1.0", "1.50", "-7", "1e3", "12345678901234567890.5", "1E-3", '""', '"a"', '"b"', '"é"', '"q\\""', '"\\u00e9\\n"', '"1"', '"x\\\\y"']
 BROKEN = ["", " ", "{", "[1,]", '{"a"}', "{a:1}", "'a'", "tru", "1.", "01", '"\\u0000"', '"\\ud800"', "[1 2]", "{\"a\":1,}", "nul", '"\\x"', "1 2", "NaN"]
-VALUES = ["i2", "i4", "i8", "f8", "num", "txt", "vc", "b", "ts", "tz", "u", "ch", "bp", "r4", "ob", "nm", "qc", "xd", "dt", "tm", "iv", "by", "nn", "null", "null::int", "'x'::text", "1.50", "'{1,null}'::int[]",
+VALUES = ["i2", "i4", "i8", "f8", "num", "txt", "vc", "b", "ts", "tz", "u", "ch", "bp", "r4", "ob", "nm", "qc", "xd", "dt", "tm", "iv", "by", "ip", "nt", "mc", "m8", "nn", "null", "null::int", "'x'::text", "1.50", "'{1,null}'::int[]",
           "'{{a,\"b c\"},{NULL,\"q\\\"\"}}'::text[]", "'{}'::int[]", "'[0:1]={t,f}'::bool[]", "'1 2'::int2vector", "array[tz]", "array[num, 1.0]", "array[f8]", "'NaN'::float4", "'infinity'::date"]
 WAYS = ["use_json_null", "delete_key", "return_target", "raise_exception", "nope"]
 

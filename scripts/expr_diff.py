@@ -21,20 +21,21 @@ from types_diff import ARRAY_OID, OID, esc, lit, named, read, unesc, write
 
 T = [("id", "int4"), ("i2", "int2"), ("i4", "int4"), ("i8", "int8"), ("f8", "float8"), ("num", "numeric"), ("txt", "text"), ("vc", "varchar"),
      ("b", "bool"), ("ts", "timestamp"), ("tz", "timestamptz"), ("u", "uuid"), ("ch", "bpchar"), ("bp", "bpchar"), ("r4", "float4"), ("ob", "oid"),
-     ("nm", "name"), ("qc", "char"), ("xd", "xid"), ("dt", "date"), ("tm", "time"), ("iv", "interval"), ("by", "bytea"), ("nn", "int4")]
+     ("nm", "name"), ("qc", "char"), ("xd", "xid"), ("dt", "date"), ("tm", "time"), ("iv", "interval"), ("by", "bytea"), ("ip", "inet"), ("nt", "cidr"),
+     ("mc", "macaddr"), ("m8", "macaddr8"), ("nn", "int4")]
 O = [("id", "int4"), ("k", "text"), ("flag", "bool")]
 NULL = "<null>"
 ROWS = [
-    ["1", "0", "0", "0", "0", "0", "", "", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "00000000-0000-0000-0000-000000000000", "    ", "", "0", "0", "", "z", "0", "2000-01-01", "00:00:00", "00:00:00", "", "0"],
-    ["2", "1", "1", "1", "1", "1.0", "a", "a", "t", "2020-02-29 12:34:56.789", "2020-02-29 12:34:56.789+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a   ", "a", "1", "1", "a", "a", "1", "2020-02-29", "12:34:56.789", "1 day", "a", "1"],
-    ["3"] + [NULL] * 22 + ["2"],
-    ["4", "-1", "-1", "-1", "-1.5", "-1.50", "abc", "abc", "t", "1999-12-31 23:59:59.999999", "2000-01-01 00:00:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "abc ", "abc", "-1.5", "4294967295", "abc", "-", "3", "1999-12-31", "23:59:59.999999", "-1 mon +2 days -03:04:05.6", "\\x00ff", "-1"],
-    ["5", "32767", "2147483647", "9223372036854775807", "Infinity", "NaN", "a%b_c\\d", "A%_\\", "f", "infinity", "-infinity", "ffffffff-ffff-ffff-ffff-ffffffffffff", "a%  ", "a%b_c\\d ", "Infinity", "2147483648", "a%b_c\\d", "%", "4294967295", "infinity", "24:00:00", "infinity", "\\xdeadbeef00", "2147483647"],
-    ["6", "-32768", "-2147483648", "-9223372036854775808", "-Infinity", "-Infinity", "42", "42", NULL, "-infinity", "infinity", NULL, "42  ", "42    ", "-Infinity", "42", "42", "4", NULL, "-infinity", "01:02:03", "-infinity", "42", "-2147483648"],
-    ["7", "2", NULL, "2147483648", "1e308", "12345678901234567890.123456789", "héllo", "日本", "t", "294276-12-31 23:59:59", "294276-12-31 23:59:59+00", NULL, "日本  ", "abc  ", "3.4028235e+38", "2147483647", "héllo", "\\101", "7", "5874897-12-31", "10:00:00", "1 year 2 mons 3 days 04:05:06", "\\xe6", "3"],
-    ["8", NULL, "2", "32768", "0.1", "0.00", "ABC", " a ", "f", "2020-03-08 02:30:00", "2020-03-08 07:30:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12", " a  ", " a ", "0.1", "7", NULL, " ", "2", "2020-03-08", "02:30:00", "30 days", "abc", "2"],
-    ["9", "3", "32768", NULL, "NaN", "2.5", "true", "t", NULL, NULL, "2020-01-01 10:00:00+00", NULL, "t   ", "true ", "NaN", "3", "true", "t", "3", "2020-01-01", NULL, "1 mon", NULL, "0"],
-    ["10", "7", "7", "7", "2.5", NULL, NULL, "x", "t", "2020-01-01 00:00:00", NULL, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a\t  ", NULL, NULL, NULL, "x", NULL, "7", NULL, "10:00:00", "24:00:00", "\\x616263", "7"],
+    ["1", "0", "0", "0", "0", "0", "", "", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "00000000-0000-0000-0000-000000000000", "    ", "", "0", "0", "", "z", "0", "2000-01-01", "00:00:00", "00:00:00", "", "0.0.0.0", "0.0.0.0/0", "00:00:00:00:00:00", "00:00:00:00:00:00:00:00", "0"],
+    ["2", "1", "1", "1", "1", "1.0", "a", "a", "t", "2020-02-29 12:34:56.789", "2020-02-29 12:34:56.789+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a   ", "a", "1", "1", "a", "a", "1", "2020-02-29", "12:34:56.789", "1 day", "a", "1.2.3.4", "1.2.3.0/24", "08:00:2b:01:02:03", "08:00:2b:ff:fe:01:02:03", "1"],
+    ["3"] + [NULL] * 26 + ["2"],
+    ["4", "-1", "-1", "-1", "-1.5", "-1.50", "abc", "abc", "t", "1999-12-31 23:59:59.999999", "2000-01-01 00:00:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "abc ", "abc", "-1.5", "4294967295", "abc", "-", "3", "1999-12-31", "23:59:59.999999", "-1 mon +2 days -03:04:05.6", "\\x00ff", "1.2.3.4/24", "1.2.3.4", "08:00:2b:01:02:04", "08:00:2b:01:02:03:04:05", "-1"],
+    ["5", "32767", "2147483647", "9223372036854775807", "Infinity", "NaN", "a%b_c\\d", "A%_\\", "f", "infinity", "-infinity", "ffffffff-ffff-ffff-ffff-ffffffffffff", "a%  ", "a%b_c\\d ", "Infinity", "2147483648", "a%b_c\\d", "%", "4294967295", "infinity", "24:00:00", "infinity", "\\xdeadbeef00", "::1", "::/0", "ff:ff:ff:ff:ff:ff", "ff:ff:ff:ff:ff:ff:ff:ff", "2147483647"],
+    ["6", "-32768", "-2147483648", "-9223372036854775808", "-Infinity", "-Infinity", "42", "42", NULL, "-infinity", "infinity", NULL, "42  ", "42    ", "-Infinity", "42", "42", "4", NULL, "-infinity", "01:02:03", "-infinity", "42", "255.255.255.255", "10.0.0.0/8", NULL, NULL, "-2147483648"],
+    ["7", "2", NULL, "2147483648", "1e308", "12345678901234567890.123456789", "héllo", "日本", "t", "294276-12-31 23:59:59", "294276-12-31 23:59:59+00", NULL, "日本  ", "abc  ", "3.4028235e+38", "2147483647", "héllo", "\\101", "7", "5874897-12-31", "10:00:00", "1 year 2 mons 3 days 04:05:06", "\\xe6", "2001:db8::1/32", "2001:db8::/32", "08:00:2b:00:00:00", NULL, "3"],
+    ["8", NULL, "2", "32768", "0.1", "0.00", "ABC", " a ", "f", "2020-03-08 02:30:00", "2020-03-08 07:30:00+00", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12", " a  ", " a ", "0.1", "7", NULL, " ", "2", "2020-03-08", "02:30:00", "30 days", "abc", "1.2.200.4/16", NULL, "00:00:00:00:00:01", "02:00:00:00:00:00:00:01", "2"],
+    ["9", "3", "32768", NULL, "NaN", "2.5", "true", "t", NULL, NULL, "2020-01-01 10:00:00+00", NULL, "t   ", "true ", "NaN", "3", "true", "t", "3", "2020-01-01", NULL, "1 mon", NULL, NULL, "1.2.0.0/16", "01:02:03:04:05:06", "01:02:03:ff:fe:04:05:06", "0"],
+    ["10", "7", "7", "7", "2.5", NULL, NULL, "x", "t", "2020-01-01 00:00:00", NULL, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a\t  ", NULL, NULL, NULL, "x", NULL, "7", NULL, "10:00:00", "24:00:00", "\\x616263", "::ffff:1.2.3.4", "::ffff:1.2.3.4", "aa:bb:cc:dd:ee:ff", "aa:bb:cc:dd:ee:ff:00:11", "7"],
 ]
 OTHERS = [["7", "abc", "t"]]
 SAMPLES = {
@@ -45,6 +46,7 @@ SAMPLES = {
     "float4": ["0", "1.5", "0.1", "NaN", "3e38", NULL], "oid": ["0", "1", "2147483648", "4294967295", NULL], "name": ["", "a", "abc", "42", NULL], "char": ["a", "4", NULL],
     "xid": ["0", "1", "4294967295", NULL], "date": ["2020-01-01", "infinity", "2020-02-29", NULL], "time": ["00:00:00", "12:34:56.789", "24:00:00", NULL],
     "interval": ["00:00:00", "1 mon", "-1 days +02:00:00", "infinity", NULL], "bytea": ["", "\\x00ff", "abc", NULL],
+    "inet": ["1.2.3.4", "1.2.3.4/24", "::1", NULL], "cidr": ["1.2.3.0/24", "10.0.0.0/8", "::/0", NULL], "macaddr": ["08:00:2b:01:02:03", "00:00:00:00:00:00", NULL], "macaddr8": ["08:00:2b:ff:fe:01:02:03", "01:02:03:04:05:06:07:08", NULL],
 }
 # No empty "char": stock makes a zero byte of it when it's cast to bpchar, and types_diff.py covers it.
 LITERALS = {
@@ -60,19 +62,24 @@ LITERALS = {
     "time": ["00:00", "12:34:56.789", "24:00:00", "23:59:59.999999", "04:05 PM", "010203", "2020-01-01 10:20", "25:00", "x"],
     "interval": ["1 day", "1 mon", "1 year 2 mons 3 days 04:05:06.789", "-1 day +02:00", "P1Y2M3DT4H5M6S", "1-2", "3 4:05", "90 minutes", "1.5 months", "2 weeks ago", "30 days", "24:00", "infinity", "-infinity", "0", "178956970 years", "x"],
     "bytea": ["", "a", "abc", "\\x00ff", "\\xdeadbeef", "\\000\\377a", "a%", "\\x616263", "\\x0g", "\\9"],
+    "inet": ["1.2.3.4", "1.2.3.4/24", "1.2.3.0/24", "1.2.3.5", "10/8", "0/0", "255.255.255.255", "1.2.3.4/33", "::", "::1", "::1/64", "::/0", "2001:db8::1/32", "::ffff:1.2.3.4", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "x"],
+    "cidr": ["1.2.3.4", "1.2.3.0/24", "1.2.3", "1.2/16", "10", "0/0", "224", "1.2.3.4/24", "::", "::1", "::/0", "2001:db8::/32", "1:2::/33", "1:0:0:4::/64", "::ffff:1.2.0.0/112", "x"],
+    "macaddr": ["08:00:2b:01:02:03", "08-00-2b-01-02-03", "08002b010203", "8:0:2b:1:2:3", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00", "0800.2b01.0203", "1:2:3:4:5:600", "x"],
+    "macaddr8": ["08:00:2b:01:02:03", "08:00:2b:ff:fe:01:02:03", "01:02:03:04:05:06:07:08", "01020304.05060708", "ff:ff:ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00:00:00", "8:0:2b:1:2:3", "x"],
 }
 NAMES = dict(bool=["bool", "boolean"], int2=["int2", "smallint"], int4=["int", "int4", "integer"], int8=["bigint", "int8"], float8=["float8", "double precision", "float"],
              numeric=["numeric", "numeric(5,2)", "numeric(3)", "decimal(38,10)", "numeric(4,-2)"], text=["text"], varchar=["varchar", "varchar(3)", "varchar(5)", "character varying"],
              bpchar=["bpchar", "char(4)", "char(2)", "char", "character(3)", "character", "pg_catalog.bpchar"], timestamp=["timestamp", "timestamp(0)", "timestamp(3)", "timestamp without time zone"], timestamptz=["timestamptz", "timestamptz(0)", "timestamp with time zone"], uuid=["uuid"],
              float4=["float4", "real", "float(1)", "float(24)"], oid=["oid", "pg_catalog.oid"], name=["name"], char=['"char"', "pg_catalog.char"], xid=["xid"], date=["date"], time=["time", "time(0)", "time(3)", "time without time zone"],
-             interval=["interval", "interval(0)", "interval day", "interval year to month", "interval hour to second(2)", "interval minute"], bytea=["bytea"])
+             interval=["interval", "interval(0)", "interval day", "interval year to month", "interval hour to second(2)", "interval minute"], bytea=["bytea"], inet=["inet"], cidr=["cidr"], macaddr=["macaddr"], macaddr8=["macaddr8"])
 TYPES = list(NAMES)
 WHOLE = ["int2", "int4", "int8"]
 NUMBERS = WHOLE + ["numeric", "float8", "float4"]
 TIMES = ["timestamp", "timestamptz", "date"]
 TEXTS = ["text", "varchar", "bpchar", "name"]
-OTHERWISE = {"oid": ["oid", "oid", "int4", "int8", "int2"], "char": ["char", "char", "text"], "xid": ["xid", "xid", "int4"], "time": ["time", "time", "time", "interval"], "interval": ["interval", "interval", "interval", "time"]}
-KINDS = ["double precision", "timestamp with(?:out)? time zone", "time without time zone", "interval", "bytea", r"\bdate\b", "character varying", "character", "integer", "bigint", "smallint", "numeric", "text", "boolean", "uuid", "unknown", r"\breal\b", r"\boid\b", r"\bname\b", r"\bxid\b"]
+OTHERWISE = {"oid": ["oid", "oid", "int4", "int8", "int2"], "char": ["char", "char", "text"], "xid": ["xid", "xid", "int4"], "time": ["time", "time", "time", "interval"], "interval": ["interval", "interval", "interval", "time"],
+             "inet": ["inet", "inet", "cidr"], "cidr": ["cidr", "cidr", "inet"], "macaddr": ["macaddr", "macaddr", "macaddr8"], "macaddr8": ["macaddr8", "macaddr8", "macaddr"]}
+KINDS = [r"\binet\b", r"\bcidr\b", r"\bmacaddr8?\b", "double precision", "timestamp with(?:out)? time zone", "time without time zone", "interval", "bytea", r"\bdate\b", "character varying", "character", "integer", "bigint", "smallint", "numeric", "text", "boolean", "uuid", "unknown", r"\breal\b", r"\boid\b", r"\bname\b", r"\bxid\b"]
 COMPARE = ["=", "<>", "!=", "<", "<=", ">", ">="]
 
 
@@ -337,7 +344,9 @@ for name, last in (("regexp_like", 2), ("regexp_match", 2), ("regexp_count", 3),
 SPECIAL_AT["regexp_replace", 2] = ["", "x", "<\\1>", "\\&", "\\", "\\9"]
 YEARS = [2020, 2021, 1999, 1, 0, -1, -44, 4713, -4714, 5874897, 5874898, 294276, 294277, 2147483647]
 # Calls with a syntax of their own, or with named arguments.
-WRITTEN = ["extract(PART from TIMEISH)", "extract('PART' from TIMEISH)", "TIMEISH at time zone ZONE", "TIMEISH at time zone INTERVAL", "TIMEISH at local", "(DATE, DATE) overlaps (DATE, INTERVAL)", "(TIMEISH, INTERVAL) overlaps (TIMEISH, TIMEISH)", "(TIME, TIME) overlaps (TIME, INTERVAL)",
+WRITTEN = ["NET << NET", "NET <<= NET", "NET >> NET", "NET >>= NET", "NET && NET", "NET + INT", "INT + NET", "NET - INT", "NET - NET", "NET & NET", "NET | NET", "~ NET", "MAC & MAC", "MAC | MAC", "~ MAC", "set_masklen(NET, INT)", "inet_merge(NET, NET)",
+           "abbrev(NET)", "text(NET)", "NET || NET", "NET + (INT)::bigint", "NET = NET", "MAC < MAC", "NET << 'x'", "'1.2.3.4' << NET", "NET - '1.2.3.4'", "inet(NET)", "cidr(NET)", "macaddr(MAC)", "macaddr8(MAC)", "trunc(MAC)",
+           "extract(PART from TIMEISH)", "extract('PART' from TIMEISH)", "TIMEISH at time zone ZONE", "TIMEISH at time zone INTERVAL", "TIMEISH at local", "(DATE, DATE) overlaps (DATE, INTERVAL)", "(TIMEISH, INTERVAL) overlaps (TIMEISH, TIMEISH)", "(TIME, TIME) overlaps (TIME, INTERVAL)",
            "make_interval(days => INT)", "make_interval(INT, INT, hours => INT, secs => FLOAT)", "make_interval(weeks => INT, mins => INT)", "make_interval(day => INT)", "make_interval(years => INT, INT)", "make_interval(years => INT, years => INT)", "make_interval(INT, years => INT)", "make_interval()",
            "make_interval(INT, INT, INT, INT, INT, INT, FLOAT)", "abs(x => INT)", "substring(BYTEA from INT for INT)", "substring(BYTEA from INT)", "position(BYTEA in BYTEA)", "overlay(BYTEA placing BYTEA from INT for INT)", "overlay(BYTEA placing BYTEA from INT)", "trim(both BYTEA from BYTEA)", "trim(leading BYTEA from BYTEA)",
            "TIMEISH + INTERVAL", "TIMEISH - INTERVAL", "TIMEISH - TIMEISH", "INTERVAL + TIMEISH", "DATE + INT", "DATE - INT", "DATE + TIME", "DATE - DATE", "TIME - TIME", "INTERVAL * FLOAT", "FLOAT * INTERVAL", "INTERVAL / FLOAT", "- INTERVAL", "INTERVAL * INT", "BYTEA || BYTEA", "BYTEA like BYTEA", "BYTEA not like BYTEA",
@@ -412,6 +421,7 @@ def written(r, m):
     small = lambda: str(r.choice([0, 1, 2, 3, 12, 29, 31, 59, 60, 100, 2147483647])) if r.random() < 0.8 else "(-%d)" % r.choice([1, 2, 30, 2147483648])
     makes = {"PART": lambda: r.choice([p for p in PARTS if p]), "TIMEISH": lambda: argument(r, m, r.choice(["timestamp", "timestamptz", "date", "date", "time", "interval"]), "", 0), "TIME": lambda: argument(r, m, "time", "", 0),
              "DATE": lambda: argument(r, m, "date", "", 0), "INTERVAL": lambda: argument(r, m, "interval", "", 0), "ZONE": lambda: lit(r.choice(ZONES)), "INT": small, "FLOAT": lambda: argument(r, m, "float8", "", 0),
+             "NET": lambda: argument(r, m, r.choice(["inet", "inet", "cidr"]), "", 0), "MAC": lambda: argument(r, m, r.choice(["macaddr", "macaddr8"]), "", 0),
              "BYTEA": lambda: argument(r, m, "bytea", "", 0), "TEXTISH": lambda: r.choice(LITERALS["interval"] + LITERALS["date"])}
     return re.sub(r"[A-Z]{3,}", lambda x: makes[x[0]](), r.choice(WRITTEN))
 
@@ -695,6 +705,8 @@ def compare(cases, stock, ours):
                 seen["the same SQLSTATE in other words"] += 1
             elif s != o and o.startswith("err\t42883\tcould not identify a comparison function for type xid"):
                 seen["refused before any row is read"] += 1
+            elif s.startswith("ok") and o.startswith("err\t22003\tresult is out of range") and "ffff:ffff" in f[2] and " - " in f[2]:
+                seen["a distance too great for bigint, which stock gets wrong"] += 1
             elif s != o and same_but_rounding(f[2], s, o):
                 seen["last digits differ"] += 1
             elif s != o and "\ufffd" not in s:
