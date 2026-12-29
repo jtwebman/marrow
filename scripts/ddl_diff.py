@@ -5,6 +5,7 @@ ddl_diff.py ask CASES ANSWERS         answer them with stock
 ddl_diff.py compare CASES STOCK OURS  report every difference
 """
 import random
+import re
 import sys
 
 from types_diff import esc, read, unesc, write
@@ -493,6 +494,16 @@ def main():
             continue
         # The second of two mistakes.
         if a.startswith("err\t42P17") and b.startswith("err\t42804") or a.startswith("err\t42601\tconflicting NULL") and b.startswith("err\t42601"):
+            continue
+        # Either of a generated column and a check with an unknown column can be told first.
+        if a.startswith("err\t42703") and b.startswith("err\t42P17\tgeneration expression is not immutable") and "stored" in script[-1] and "check (" in script[-1]:
+            continue
+        # The same missing column, which is looked for in USING first or in the table first.
+        missing = re.match(r'err\t42703\tcolumn "(\w+)" does not exist', a)
+        if missing and " using " in script[-1] and b.startswith(f'err\t42703\tcolumn "{missing[1]}" of relation'):
+            continue
+        # A thing that's dropped twice in one statement counts as several in stock.
+        if a.startswith("err\t2BP01\tcannot drop desired object(s)") and b.startswith("err\t2BP01\tcannot drop ") and a.split("\t")[3:] == b.split("\t")[3:]:
             continue
         if b.startswith("err\t0A000\tnot supported yet"):
             not_yet += 1
