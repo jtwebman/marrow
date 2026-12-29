@@ -1198,7 +1198,7 @@ After step 6. No benchmarks and no connection tests before it.
 ### S2-8g A big rollback reads the disk once for each row
 - status: todo
 - deps: S2-8f
-- do: once a transaction's old versions are only on disk, a session asks a reader for each one (`Desk.ask` with `.Old`), and that opens the file every time. Rolling back a delete of 80,000 rows with two indexes took 43 s with `--memory 14` and 1.6 s with 1000 (Windows, 2026-12-29). `Near` already does this for the sweeper. A reader could keep one too, but only read more than one row if whoever asks goes backwards through the file: readers of a snapshot need single rows from anywhere. Its memory counts in `Shares`.
+- do: once a transaction's old versions are only on disk, a session asks a reader for each one (`Desk.ask` with `.Old`), and that opens the file every time. Rolling back a delete of 80,000 rows with two indexes took 43 s with `--memory 14` and 1.6 s with 1000 (Windows, 2026-12-29). `Near` already does this for the sweeper. A reader could keep one too, but only read more than one row if whoever asks goes backwards through the file: readers of a snapshot need single rows from anywhere. Its memory is taken from the budget. S2-8i probably has the same cause: a file that's opened anew for each block or old version. Look at both together.
 - done when: that rollback takes at most twice as long as with enough memory, and single old rows are read as fast as before.
 
 ### S4-1j Cleaning that meets a damaged page

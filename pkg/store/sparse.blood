@@ -3,7 +3,7 @@
 /// it runs empty.
 namespace store
 
-/// It's part of what `Shares.fixed` counts.
+/// What the list takes at most. Each entry's memory is taken before it goes on the list.
 const SPARSE_BYTES: u64 = 64 << 10
 /// What an entry takes beside its key.
 priv const SPARSE_COST: u64 = 96
@@ -26,20 +26,29 @@ fn Sparse.free(move x: Sparse) {
 
 priv fn SparsePage.cost(x: SparsePage) -> u64 { SPARSE_COST + x.key.len() }
 
+/// Puts the page on the list, if there's room for it and memory. It's no harm if there isn't: only its space stays taken.
 /// Rollbacks get only half of the list, so that the cleaner always has some of it.
-fn Sparse.put(x: Sparse, page: u64, tree: Tree, key: [u8], txn: u64) { x.list.with { mut l => l.put(page, tree, key, txn) } }
+fn Store.note_sparse(s: Store, page: u64, tree: Tree, key: [u8], txn: u64) {
+    if !s.take(SPARSE_COST + key.len(), .Modest, 0) { return }
+    s.give_shared(s.sparse.list.with { mut l => l.put(page, tree, key, txn) })
+}
 
-priv fn SparseList.put(mut l: SparseList, page: u64, tree: Tree, key: [u8], txn: u64) {
+fn Store.forget_sparse(s: Store, page: u64) { s.give_shared(s.sparse.list.with { mut l => if l.place_of(page) is .Some(i) { l.remove(i) } else { 0 } }) }
+
+/// Returns how much memory isn't needed after all.
+priv fn SparseList.put(mut l: SparseList, page: u64, tree: Tree, key: [u8], txn: u64) -> u64 {
+    let back: u64 = 0
+    let cost = SPARSE_COST + key.len()
     if l.place_of(page) is .Some(i) {
-        if l.all[i].tree == tree { return }
+        if l.all[i].tree == tree { return cost }
         // The number has gone to another tree since.
-        l.remove(i)
+        back = l.remove(i)
     }
-    let new = SparsePage { page, tree, key: key.to_vec(), txn, stops: 0 }
     let most = if txn == 0 { SPARSE_BYTES } else { SPARSE_BYTES / 2 }
-    if l.bytes + new.cost() > most { return }
-    l.bytes += new.cost()
-    l.all.push(new)
+    if l.bytes + cost > most { return back + cost }
+    l.bytes += cost
+    l.all.push(SparsePage { page, tree, key: key.to_vec(), txn, stops: 0 })
+    back
 }
 
 priv fn SparseList.place_of(l: SparseList, page: u64) -> Option<u64> {
@@ -47,9 +56,13 @@ priv fn SparseList.place_of(l: SparseList, page: u64) -> Option<u64> {
     .None
 }
 
-priv fn SparseList.remove(mut l: SparseList, i: u64) {
-    l.bytes -= l.all[i].cost()
+/// Returns the memory that it had.
+priv fn SparseList.remove(mut l: SparseList, i: u64) -> u64 {
+    let had = l.all[i].cost()
+    l.bytes -= had
     let _ = try l.all.swap_remove(i)
+    if l.all.is_empty() { l.all = [] }
+    had
 }
 
 /// One that may be merged now. It stays on the list.
@@ -65,17 +78,13 @@ priv fn SparseList.next(l: SparseList, txns: Txns) -> Option<SparsePage> {
     .None
 }
 
-fn Sparse.forget(x: Sparse, page: u64) { x.list.with { mut l => if l.place_of(page) is .Some(i) { l.remove(i) } } }
-
-/// Counts a stop for this page. False if there were so many that it's off the list now.
+/// Counts a stop for this page. False once there were so many that it should be forgotten.
 fn Sparse.may_stop(x: Sparse, page: u64) -> bool { x.list.with { mut l => l.may_stop(page) } }
 
 priv fn SparseList.may_stop(mut l: SparseList, page: u64) -> bool {
     let .Some(i) = l.place_of(page) else { return false }
     l.all[i].stops += 1
-    if l.all[i].stops < MOST_STOPS { return true }
-    l.remove(i)
-    false
+    l.all[i].stops < MOST_STOPS
 }
 
 /// Whether the cleaner should merge some before it goes on, or soon there's no place for more.
@@ -97,11 +106,11 @@ fn Store.merge_sparse(s: Store, mut w: Worker, waits: bool) fails { Stop } {
     while s.sparse.next(s.txns) is .Some(x) {
         match try s.merge_listed(mut w, x) {
             // Whoever needs that page will meet the damage and say so.
-            .Ok(_) | .Err(.Damaged { .. }) => s.sparse.forget(x.page)
+            .Ok(_) | .Err(.Damaged { .. }) => s.forget_sparse(x.page)
             .Err(stop) => {
                 let counts = stop is .Read { .. } | .Again || waits && stop is .Memory | .NoRoom { .. }
-                if counts && !s.sparse.may_stop(x.page) { continue }
-                fail stop
+                if !counts || s.sparse.may_stop(x.page) { fail stop }
+                s.forget_sparse(x.page)
             }
         }
     }
