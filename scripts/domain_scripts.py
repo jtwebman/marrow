@@ -643,6 +643,11 @@ CHOSEN += [
         "alter view v alter column a set default 50", "insert into v (id, c) values (20, 'v') returning *", "alter view v alter column a set default 0", "insert into v (id, c) values (21, 'v') returning *", "alter view v alter column a drop default", "alter view v alter column c set default 'bad'", "insert into v (id) values (22)", "insert into v (id, a, c) values (1, 5, 'x') on conflict (id) do update set a = excluded.a - 5",
         "insert into v (id, a, c) values (1, 9, 'x') on conflict (id) do update set a = excluded.a + 5, c = 'up' returning *", "insert into w (id, x, c) values (2, 1, 'x') on conflict (id) do update set x = 1", "delete from v where a = 14::pos returning *", "select * from t order by id",
     ],
+    # the default of a domain counts as the view's own
+    POS + [
+        "create table g (id int, b small default 50, c int)", "create view v as select * from g", "create view w as select id, b + 1 as x, c::small as y from g", "create view x as select id, b::int as b from g", "insert into g (id) values (1) returning *", "insert into v (id) values (2) returning *", "insert into v values (3, default) returning *", "update v set b = default where id = 1 returning *", "insert into x (id) values (4) returning *",
+        "insert into w (id) values (5)", "alter view v alter b set default 9", "insert into v (id) values (6) returning *", "alter view v alter b drop default", "merge into v using (values (7)) s (i) on id = i when not matched then insert (id) values (i) returning *", "alter domain small drop default", "insert into v (id) values (8) returning *", "insert into w (id) values (9) returning *",
+    ],
     # what goes, and what's said of it
     POS + [
         "create view v as select a from t", "create view w as select id, b from t where a > 5", "create view x as select 5::pos as p", "create view y as select id from t where d[1]::int > 0", "create view z as select * from x", "create view o as select id from t where a::small > 3", "create view e as select 5::pos::int as p", KEPT, LEANING,
@@ -855,7 +860,7 @@ def script(r):
         many = columns[c][1]
         i = r.randint(at + 1, at + 40)
         return r.choice(["insert into vw (id, %s) values (%d, %s)%s" % (c, i, value(c), r.choice(["", " returning *"])), "update vw set %s = %s where id < %d" % (c, value(c), r.randint(2, 9)), "update vw set id = id + 100 where %s is null" % c, "select * from vw order by id", "select e, pg_typeof(e) from vw order by id",
-                         "select id, pg_typeof(%s) from vw order by id" % c, "delete from vw where %s = %s returning *" % (c, value(c) if many else r.choice(WORTH[over[columns[c][0]]][:3])),
+                         "select id, pg_typeof(%s) from vw order by id" % c, "delete from vw where %s returning *" % ("%s is null" % c if many else "%s = %s" % (c, r.choice(WORTH[over[columns[c][0]]][:3]))),
                          "merge into vw using (values (%d), (%d)) s (i) on vw.id = s.i when matched then update set %s = %s when not matched then insert (id, %s) values (s.i, %s)" % (max(at, 1), i, c, value(c), c, value(c)), "create or replace view vw as select id, %s, %s as e from t" % (", ".join(shown), one())])
 
     at = 0

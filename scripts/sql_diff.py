@@ -1227,6 +1227,8 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes"
     if "pg_get_expr(adbin" in statement and "create domain" in script and a.startswith("ok") and without_casts(a) == without_casts(b):
         return "a default that says the same with other casts"
+    if statement.startswith("alter table") and a.startswith("err\t42") and b.startswith("err\t0A000\tcannot alter type of a column used by a view or rule"):
+        return "the first of two mistakes"
     if statement.startswith("prepare ") and a == "ok\tPREPARE" and b.startswith("err\t22"):
         return "a constant that doesn't fit is told at PREPARE"
     if statement.startswith("prepare ") and a.startswith("err\t42704") and b.startswith("err\t42P01"):
