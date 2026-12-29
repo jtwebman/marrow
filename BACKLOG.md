@@ -656,6 +656,13 @@ Before step 5, because everything should work before we test connections and spe
 - to know: whoever adds something that can be refused without harm must take it as `.Elastic`. It can't be promised to the last kilobyte: a sort may have its first few blocks whatever's left, or every small ORDER BY went to disk on a busy server. `pkg/marrow/less_tests.blood` allows for 16 KB, and it was up to 120 KB before.
 - done when: a test takes away a little more memory each time, and once a query fails it keeps failing.
 
+### S6-3o Views that a statement names more than once
+- status: done
+- landed 2026-12-29: planning counted a view once, but checks its query anew wherever it's named. Each further time is counted before it's made, by what the first took (`Binder.view_query`). Joins made a node for every column of both sides, at each level of a FROM: now a column gets one when it's named. In the Linux box a view of 400 columns joined with itself 40 times had 39 MB in use at the most, and 88 before. Making a view, table, index or policy asks for all there is before it gives up, not only for four times as much.
+- to know: views over a join were noted as reading all columns of its tables, so `DROP COLUMN` refused ones that no view reads. A view that was made before keeps what was noted until it's replaced.
+- open: a statement near the limit that names a big view several times can now be refused where it used to take memory that nobody had counted.
+- done when: `pkg/expr/often_tests.blood` shows that it grows with the number of times, and is refused at the same point however often it's named.
+
 ### S6-3i Long values that a join hands on
 - status: doing
 - deps: S6-1
