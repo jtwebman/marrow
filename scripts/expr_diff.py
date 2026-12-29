@@ -705,8 +705,12 @@ def compare(cases, stock, ours):
                 seen["the same SQLSTATE in other words"] += 1
             elif s != o and o.startswith("err\t42883\tcould not identify a comparison function for type xid"):
                 seen["refused before any row is read"] += 1
-            elif s.startswith("ok") and o.startswith("err\t22003\tresult is out of range") and "ffff:ffff" in f[2] and " - " in f[2]:
+            elif s.startswith("ok") and o.startswith("err\t22003\tresult is out of range") and "ffff:ffff" in f[2] and (" - " in f[2] or "inetmi(" in f[2]):
                 seen["a distance too great for bigint, which stock gets wrong"] += 1
+            elif s.startswith("err\t22P05\t") and o.startswith("err\t22023\t") and "key must not be null" in o:
+                seen["the first of two mistakes in an object's keys and values"] += 1
+            elif s.startswith("err\t2201B\t") and o.startswith("ok") and re.search(r" (or|and|case|when) ", f[2]):
+                seen["a bad pattern that no row gets to, which stock reads for its plan"] += 1
             elif s != o and same_but_rounding(f[2], s, o):
                 seen["last digits differ"] += 1
             elif s != o and "\ufffd" not in s:

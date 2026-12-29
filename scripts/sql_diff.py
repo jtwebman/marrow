@@ -1254,6 +1254,8 @@ def allowed(statement, a, b, before, script):
         return "arrays of two kinds of text"
     if a.startswith("err\t2201B") and a.split("\t")[2].endswith("too complex") and b.startswith("ok"):
         return "a pattern that's too big for stock"
+    if a.startswith("err\t22003\tmacaddr8 data out of range") and b.startswith("err\t23503"):
+        return "a long address that no key of six bytes can be"
     if a.startswith("err\t2202E") and b.startswith("err\t2202E"):
         return "the first of two mistakes in subscripts"
     if statement.startswith("update") and a.startswith("ok") and b.startswith("err\t2202E\tupper bound"):

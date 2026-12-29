@@ -679,7 +679,12 @@ def compare(cases, stock, ours):
             # behind the last byte of a `macaddr8`.
             if not s.startswith("err\t22P02") and o.startswith("err\t22P02") and any(odd_mac(x) for x in f[2:] if x and x not in TYPES) and any(x in MACS for x in f[1:4]):
                 continue
-            bad.append("%s\n  zone  %s %s\n  stock %s\n  ours  %s" % (q[:300], zone, order, s[:400], o[:400]))
+            # A long value is cut short in our messages.
+            if s.startswith("err\t22") and '..." ' in o and len(s) > len(o) > 200 and s.startswith(o[:o.index('..." ')]) and s.endswith(o[o.index('..." ') + 3:]):
+                continue
+            # Where long answers part.
+            at = max(0, next((i for i, (x, y) in enumerate(zip(s, o)) if x != y), min(len(s), len(o))) - 200)
+            bad.append("%s\n  zone  %s %s\n  stock %s\n  ours  %s" % (q[:300], zone, order, s[at:at + 400], o[at:at + 400]))
     for b in bad[:60]:
         print(b)
     print("compared %d: %s" % (len(cases), ", ".join("%s %d" % x for x in sorted(asked.items()))))
