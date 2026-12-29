@@ -1,0 +1,167 @@
+/// A query sees one moment, also if it's stopped again and again while others commit and old versions go.
+namespace sql_diff
+
+/// Questions whose answers no transaction of `shifts` changes. HALF is a key in the middle.
+const LASTING: [str; 16] = [
+    "select count(*), sum(v) from acct"
+    "select count(*), sum(v) from acct where k >= 0"
+    "select count(*), sum(v) from acct where g >= 0"
+    "select count(*), sum(v) from (select v from acct order by pad, v, id offset 0) x"
+    "select sum(n), sum(s) from (select g, count(*) n, sum(v) s from acct group by g) x"
+    "select count(*), sum(b.v) from acct a join acct b on b.id = a.id"
+    "select count(*), sum(b.v) from acct a join acct b on b.k = a.k"
+    "select (select count(*) from acct where k < HALF) + (select count(*) from acct where k >= HALF)"
+    "select (select coalesce(sum(v), 0) from acct where id < HALF) + (select coalesce(sum(v), 0) from acct where id >= HALF)"
+    "select count(*) from l full join r on r.pair = l.pair where l.id is null or r.id is null"
+    "select count(*) from l where pair not in (select pair from r)"
+    "select count(*) from l where not exists (select 1 from r where r.pair = l.pair and r.n = l.n)"
+    "select count(*) from (select pair, n from r except select pair, n from l) x"
+    "select count(distinct k), count(distinct id) from acct"
+    "select count(*) from (select row_number() over (partition by id) n from acct) x where n > 1"
+    "select sum((select b.v from acct b where b.k = a.k)) from acct a"
+]
+
+/// Questions about everything, which only have the same answer at the same moment.
+const PASSING: [str; 8] = [
+    "select id, k, v, g from acct"
+    "select id, k, v, g from acct order by k"
+    "select id, v from acct order by pad, id desc"
+    "select g, count(*), sum(v), sum(k * id) from acct group by g order by g"
+    "select a.id, b.k, b.v from acct a join acct b on b.id = a.k order by a.id"
+    "select l.id, r.id, l.n from l join r on r.pair = l.pair order by l.pair"
+    "select id, v from acct where k between 100 and HALF or g = 2 order by id"
+    "select id, sum(v) over (partition by g order by k) from acct order by id"
+]
+
+/// What one transaction does. Every step must change as many rows as the first, and at least one, or it's rolled back.
+fn shifts(mut r: std.rand.Rng, rows: u64) -> Vec<str> {
+    let (a, b, d, g) = (r.below(rows * 2), r.below(rows * 2), r.below(50), r.below(8))
+    let pair = r.below(rows / 4)
+    let some = "(select min(id) from acct where id >= $a)"
+    match r.below(11) {
+        0 | 1 => ["update acct set v = v - $d where id = $some", "update acct set v = v + $d where id = (select max(id) from acct where id <= $b)"]
+        2 => ["update acct set id = $b where id = $some"]
+        3 => ["update acct set k = $b where id = $some"]
+        4 => ["update acct set v = v + $d where g = $g", "update acct set v = v - $d where g = $g"]
+        5 => ["update acct set g = (g + 1) % 8, pad = pad || 'z' where id between $a and ${a + 40}"]
+        6 => ["with gone as (delete from acct where id = $some returning v) insert into acct select $b, $a, v, $g, 'new' from gone"]
+        7 => ["insert into l values ($pair, $pair, 0)", "insert into r values (${pair + rows}, $pair, 0)"]
+        8 => ["delete from l where pair = $pair", "delete from r where pair = $pair"]
+        9 => ["update l set n = n + 1 where pair between $pair and ${pair + 20}", "update r set n = n + 1 where pair between $pair and ${pair + 20}"]
+        _ => ["update l set id = id + 1000 - 2000 * (id / 1000) where pair < $pair"]
+    }
+}
+
+/// How many rows a statement of `shifts` changed, or "" if it was refused.
+fn rows_changed(said: str) -> str {
+    if !said.starts_with("ok\t") { return "" }
+    let tag = said.split("\t")[1].clone()
+    let words = tag.split(" ")
+    words[words.len() - 1].clone()
+}
+
+/// The second client's transaction. True if it committed.
+fn Crowd.shift(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, numbers: run.RowNumbers, rows: u64, mut r: std.rand.Rng) -> bool needs { std.sys.Fs, Listener } fails { Bug } {
+    let steps = shifts(mut r, rows)
+    let _ = c.answer(s, mut pw, numbers, "@2 begin")?
+    let is_fine = true
+    let first: str = ""
+    for i in 0..steps.len() {
+        if !is_fine { break }
+        let said = c.answer(s, mut pw, numbers, "@2 ${steps[i]}")?
+        if said == "waits" || said.starts_with("err\t") && !said.starts_with("err\t23505") { fail Bug { what: "${steps[i]}: $said" } }
+        let n = rows_changed(said)
+        if i == 0 { first = n.clone() }
+        if n == "" || n == "0" || n != first { is_fine = false }
+    }
+    is_fine = is_fine && r.below(8) != 0
+    let _ = c.answer(s, mut pw, numbers, if is_fine { "@2 commit" } else { "@2 rollback" })?
+    is_fine
+}
+
+struct Trouble { stops: u64, shifts: u64, cuts: u64 }
+
+/// The more there are, the more old versions a query reads, and each of those gives time for more.
+const MOST_SHIFTS: u64 = 40
+
+/// The first client's query, step by step. After one stop in `calm` others commit, and if it `may_cut`, the oldest snapshot
+/// may go then.
+fn Crowd.ask_harassed(mut c: Crowd, s: store.Store, mut pw: store.PageWriter, numbers: run.RowNumbers, line: str, rows: u64, calm: u64, may_cut: bool, mut r: std.rand.Rng, mut t: Trouble) -> str needs { std.sys.Fs, Listener } fails { Bug } {
+    c.all[0].start(mut c.plans, line)
+    let most = t.shifts + MOST_SHIFTS
+    loop {
+        let reply = c.all[0].step(s, mut c.w, numbers)
+        if reply is .Rows | .Stopped { .. } {
+            t.stops += 1
+            if t.shifts < most && r.below(calm) == 0 {
+                if c.shift(s, mut pw, numbers, rows, mut r)? { t.shifts += 1 }
+                while (try s.clean(mut c.w, mut c.cleaner)) is .Err(why) { clear(s, mut c.w, mut pw, why)? }
+                if may_cut && r.below(4) == 0 && s.cut_oldest() {
+                    t.cuts += 1
+                    while (try s.clean(mut c.w, mut c.cleaner)) is .Err(why) { clear(s, mut c.w, mut pw, why)? }
+                }
+            }
+        }
+        match reply {
+            .Rows => ()
+            .Stopped { stop: .TimedOut } => c.all[0].c.refuse(run.error_for(.TimedOut))
+            .Stopped { stop } => c.clear(s, mut pw, stop)?
+            .End { how } => c.end(s, mut pw, 0, how)?
+            .Done { tag } => {
+                c.all[0].busy = false
+                return "ok\t$tag${show_columns(c.all[0].c)}${c.all[0].rows}${c.all[0].notices()}"
+            }
+            .Refused { error } => {
+                c.all[0].busy = false
+                return error_line(error)
+            }
+            _ => fail Bug { what: "only queries are asked" }
+        }
+    }
+}
+
+test "a query that's stopped again and again sees one moment, or says that it's gone" (seed: u64) {
+    provide { std.sys.MemFs, NoOne } {
+        let open: Option<store.PageWriter> = .None
+        let s = created(64, mut open)?
+        defer s.close()
+        let .Some(pw) = open else { assert false; return }
+        prepare(s, mut pw)?
+        let numbers = run.RowNumbers.new([7; 32])
+        defer numbers.free()
+        let c = Crowd.new(.Some(seed))?
+        // Seeds with little memory write a block for every few rows. The others get a table that's bigger than the cache.
+        let rows: u64 = if seed % 3 == 0 { 1024 } else { 160 }
+        for line in [
+            "create table acct (id int primary key, k int unique not null, v int not null, g int not null, pad text)", "create index acct_g on acct (g, v)"
+            "create table l (id int primary key, pair int unique not null, n int not null)", "create table r (id int primary key, pair int unique not null, n int not null)"
+            "insert into acct select n, (n * 7) % ${rows * 2}, 100, n % 8, repeat('long ', 30) from generate_series(0, ${rows - 1}) n"
+            "insert into l select n * 2, n * 2, 0 from generate_series(0, ${rows / 8 - 1}) n", "insert into r select n * 2, n * 2, 0 from generate_series(0, ${rows / 8 - 1}) n"
+        ] { c.assert_said(s, mut pw, numbers, line, "ok\t")? }
+        // This one never commits, so nobody may see it.
+        for line in ["@3 begin", "@3 insert into acct values (-1, -1, 1000, 3, 'never')", "@3 insert into l values (-1, -1, 0)"] { c.assert_said(s, mut pw, numbers, line, "ok\t")? }
+        let r = std.rand.seeded(std.hash.mix64(seed))
+        let t = Trouble { stops: 0, shifts: 0, cuts: 0 }
+        let (good, gone, rounds) = (0u64, 0u64, 0u64)
+        while (good < 12 || gone < 2) && rounds < 400 {
+            rounds += 1
+            let keeps = r.below(2) == 0
+            let line = (if keeps { PASSING[r.below(PASSING.len)] } else { LASTING[r.below(LASTING.len)] }).replace("HALF", "$rows")
+            if keeps { c.assert_said(s, mut pw, numbers, "begin isolation level repeatable read", "ok\t")? }
+            let want = c.answer(s, mut pw, numbers, line)?
+            if want.starts_with("err") { std.test.fail_msg("seed $seed: $line: $want") }
+            let asked = try c.ask_harassed(s, mut pw, numbers, line, rows, [2u64, 10, 100][r.below(3)], r.below(3) == 0, mut r, mut t)
+            if asked is .Err(e) { std.test.fail_msg("seed $seed: $line, kept $keeps, after ${t.stops} stops, ${t.shifts} commits and ${t.cuts} cuts: ${e.what}") }
+            let got = asked?
+            if keeps { let _ = c.answer(s, mut pw, numbers, if got.starts_with("err") { "rollback" } else { "commit" })? }
+            if got.starts_with("err\t72000") {
+                gone += 1
+                continue
+            }
+            if got != want { std.test.fail_msg("seed $seed: $line, kept $keeps, after ${t.stops} stops, ${t.shifts} commits and ${t.cuts} cuts:\n${got[0..std.num.min(got.len(), 600)]}\nand not\n${want[0..std.num.min(want.len(), 600)]}") }
+            good += 1
+        }
+        std.test.assert_eq("seed $seed: tried enough: $good right, $gone gone, ${t.stops} stops, ${t.shifts} commits, ${t.cuts} cuts", good >= 12 && gone >= 2 && t.shifts > 20, true)
+        c.leave(s, mut pw)?
+    }
+}
