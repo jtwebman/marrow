@@ -447,6 +447,14 @@ None right now.
 - do: `oid`, `name`, `"char"`, `real` and `xid`: text, binary and stored forms, keys, casts, operators and totals, as in stock.
 - done when: `types-diff.sh`, `expr-diff.sh` and `sql-diff.sh` find no difference with them among the types.
 
+### S0-M Random tests that spend their time beside the query
+- status: todo (after 0.2.0)
+- deps: S6-3i
+- do: make the helper work in `apps/sql_diff` cheaper. `Crowd.shake` does some of what helper threads do after every stop, and with 0 bytes of memory for sorts there's a stop for each block of the temporary file. In a profile of one slow query of seed 750002, 87% of the time went there and 11% to the query. `History.spill` alone took about half: it locks every slot, also when there's hardly anything to spill.
+- done when: seed 750020 of `long values that steps hand on are the ones that short ones would be` takes less than 100 s on a quiet machine, and the helper work still comes after stops of every kind, at odd moments. A test shows that, or fewer stops with helper work would only look faster.
+- to know: until then run random seeds of `apps/sql_diff` with `BLOOD_TEST_TIMEOUT_MS=400000`, as `scripts/check.sh` does with `--timeout 400`. With the usual 30 s some run out of time.
+- note: measured 2026-12-29 in the Linux box with nothing of ours beside it, about 20 s of building included: 750020 254 s, 750002 71 s, seed 1 23 s.
+
 ### S0-C Build with our own fixes to Blood
 - status: done
 - deps: none
@@ -1189,18 +1197,38 @@ After step 6. No benchmarks and no connection tests before it.
 - done when: the server warns before a file can't grow, tested with a pretend disk that fills up, on Windows, Linux and the Mac.
 
 ### S2-8f Pages that stay nearly empty
-- status: todo
+- status: done
 - deps: S2-8b
-- do: a page that's nearly empty is merged with the one beside it only if that one is in memory and changed pages have room just then (`Store.try_tidy`). Otherwise nobody tries again, and `VACUUM` does nothing. In a table four times the size of the cache, 26 rows of 2,535 were left after a delete, all cleaned up, and they kept 499 of 513 pages. With the whole table in memory the pages went. Nothing is lost, and new rows with keys in between use them, but the file doesn't get room for others.
-- why it matters: a job queue, a table of sessions or a log with a retention time adds rows at the end and deletes them at the front, all day. If such a table is larger than the cache and its pages don't come back, the file grows for ever though the table stays small. First measure exactly that, then remember which pages were passed over and merge them when there's time.
-- to see it: in `pkg/store/full_tests.blood`, "however many pages there are or were, a disk that gets full leaves room for deletes" has memory for the whole table (`40 * MIN_FRAMES`). With `2 * MIN_FRAMES` it fails at `s.pages() < most / 4`.
-- done when: deleting nearly all of a table many times the size of the cache frees nearly all its pages, on a full disk too, without slowing down who deletes.
+- did: pages that ran nearly empty and couldn't be merged at once are remembered (`pkg/store/sparse.blood`), and the desk's sweeper goes back to them. `VACUUM` goes through every page of a table and its indexes (`Store.go_round`, `pkg/run/rounds.blood`) and finds what a crash or a very big rollback left. Cleaning reads old versions from disk a block at a time (`pkg/store/near.blood`): it opened the file for each one, so after a big delete it fell behind for good.
+- measured (2026-12-29, Windows, `--memory 14`, 80,000 rows of 230 bytes with two indexes, before and after): a queue after 20 rounds has 4,767 and 2,517 pages of 8 KB in its table (2,509 at the start). Deleting everything each night, the file has 157 MB and 84 MB after 4 nights. `VACUUM` of a table that the old code had left took 0.4 s, and a write beside it 4 ms at most. Deleting is as fast as before, with one client and with eight.
+- know: the list is only in memory and takes at most 64 KB, from the budget. A page with changes of an open transaction isn't merged, so that a rollback on a full disk has room.
+
+### S2-8h A big rollback reads the disk once for each row
+- status: todo
+- deps: S2-8f
+- do: once a transaction's old versions are only on disk, a session asks a reader for each one (`Desk.ask` with `.Old`), and that opens the file every time. Rolling back a delete of 80,000 rows with two indexes took 60 s with the default memory and 1.6 s with 1000 MB on Windows, 3 to 5 s and 0.2 to 2 s on Linux (2026-12-29). `Near` already does this for the sweeper. A reader could keep one too, but only read more than one row if whoever asks goes backwards through the file: readers of a snapshot need single rows from anywhere. Its memory is taken from the budget. S2-8i probably has the same cause: a file that's opened anew for each block or old version. Look at both together.
+- done when: that rollback takes at most twice as long as with enough memory, and single old rows are read as fast as before.
 
 ### S4-1j Cleaning that meets a damaged page
 - status: todo
 - deps: S4-1i
 - do: cleaning up after a commit that needs a page damaged for good waits for the next opening. Find out what it does while the database is open, and test it.
 - done when: one damaged page costs only its own rows and room, and cleaning goes on with everything else.
+
+### S2-8g A store that checks itself in tests
+- status: todo
+- deps: S2-8b
+- do: a build option or a test layer that has the store compare its slots with the page map after each write, checkpoint and opening: every used slot has exactly one page, list or map page in it, unchanged map pages in memory are what's on disk, and after a checkpoint none counts as changed. Branch `slot-check` has it built in for good, which is why it's not merged; `slots_wrong` and `notes_hold` in `slots_walk_tests.blood` are its core. Whatever changes storage next runs with it from the first day.
+- done when: it's off in every release build and costs nothing there, one command runs the seeded tests of `pkg/store`, `pkg/catalog`, `pkg/marrow` and `pkg/desk` with it, and it notices when `write_some` no longer passes over map pages and the guards in `write_out` and `write_map` are gone.
+- note: found in the first runs, so nobody has to find it again. A damaged map page is right after a fault that spoils the disk (`Damage`, `LostWrite`, `MisplacedWrite`). A frame's page number and its bytes must be read under one lock, or a client thread swaps the page in between. Only index 0 exists on the top level. It must not mark pages as used, or it changes what's pushed out of memory. The tests that try every crash in turn need more than 30 seconds with it.
+
+### S2-8i Temporary and history files are slow on Windows
+- status: todo (the first speed task for Windows after 0.2.0)
+- deps: S2-8
+- do: keep a handle open for the temporary file (`Temp.carry_out`) and for each history file, instead of opening them for every block or old version. On Windows each opening after a write costs milliseconds, probably because what scans files for viruses looks at the whole file again; that wasn't checked with it off. S2-8h (rolling back a big change) probably has the same cause: undoing 80,000 deletes took 60 s on Windows and 3.3 s on Linux, and it opens the history file for each old version. Look at both together.
+- to know: Blood opens files on Windows so that they can still be deleted, and on NTFS the name is gone at once. Where a disk can't do that, such as exFAT, the name stays until the last handle is closed, so making a file of the same name again could fail. On every system a deleted file keeps its disk space until then, so close the handle before deleting, or space that was given back isn't there. `trim_temp` may cut through the same handle, but no helper may be writing past the end at that time (`TempList.cut` sees to that; history has `cut_history`). A handle that failed must be opened again.
+- done when: a sort of 18 MB with little memory takes about as long on Windows as on Linux, files are deleted and cut as before on Windows and Linux, also while a helper writes and when the database closes, and the tests with crashes and full disks pass.
+- note: measured 2026-12-29 on this PC. A `GROUP BY` on 864 rows with texts of 9,000 characters takes 4.2 s, of which the processor works 0.8 s; on Linux 0.17 s, stock Postgres there 0.08 s. Without Marrow, 18 MB in blocks of 64 KB: 1.2 to 1.5 s when the file is opened for each, 0.01 s with one handle.
 
 ### S2-9b Backups that get along
 - status: todo

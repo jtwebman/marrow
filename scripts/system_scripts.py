@@ -171,7 +171,49 @@ TAKEN = ["reset session authorization", "revoke select on t from team", "revoke 
     "revoke usage on sequence s from team", "revoke usage on domain pos from team", "revoke usage on domain feeling from public", "revoke ann from bob", "revoke trigger, truncate on t from ann"]
 LEFT = ["reset session authorization", "revoke all on t from ann", "revoke all on u, v from ann, team, eve, public", "revoke team from dora"]
 
+# The type of each table's and view's rows. That it has no array type is in docs/system-tables.md.
+ROWS_OF = "c.relnamespace in (select oid from pg_namespace where nspname in ('public', 'app'))"
+ROW_TYPES = [
+    f"select c.relname, c.relnamespace::regnamespace, c.relkind, c.reltype > 0, c.reltype::regtype, y.typname, y.typrelid::regclass from pg_class c left join pg_type y on y.oid = c.reltype where {ROWS_OF} order by c.relnamespace::regnamespace::text, 1",
+    f"select c.relname, y.typname, y.typnamespace::regnamespace, (select rolname from pg_roles r where r.oid = y.typowner) = current_user, y.typlen, y.typbyval, y.typtype, y.typcategory, y.typispreferred, y.typisdefined, y.typdelim, y.typsubscript, y.typelem, y.typinput, y.typoutput, y.typreceive, y.typsend, y.typmodin, y.typmodout, y.typanalyze, y.typalign, y.typstorage, y.typnotnull, y.typbasetype, y.typtypmod, y.typndims, y.typcollation, y.typdefault, y.typacl is null from pg_type y join pg_class c on c.oid = y.typrelid where {ROWS_OF} order by y.typnamespace::regnamespace::text, 1",
+    f"select c.relname, format_type(c.reltype, null), format_type(c.reltype, -1), pg_type_is_visible(c.reltype) from pg_class c where {ROWS_OF} and c.reltype <> 0 order by c.relnamespace::regnamespace::text, 1",
+    f"select c.relname, d.classid::regclass, d.objsubid, d.refclassid::regclass, d.refobjsubid, d.deptype from pg_depend d join pg_class c on c.oid = d.refobjid and d.refclassid = 'pg_class'::regclass where d.classid = 'pg_type'::regclass and {ROWS_OF} and (select typtype from pg_type where oid = d.objid) = 'c' order by c.relnamespace::regnamespace::text, 1",
+    f"select c.relname, a.attname, a.attnum, a.atttypid::regtype from pg_type y join pg_attribute a on a.attrelid = y.typrelid join pg_class c on c.oid = y.typrelid where {ROWS_OF} and a.attnum > 0 and not a.attisdropped order by c.relnamespace::regnamespace::text, 1, 3",
+    "select count(*) - count(distinct oid) from pg_type", "select count(*) from pg_class c left join pg_type y on y.oid = c.reltype and y.typrelid = c.oid and y.typname = c.relname and y.typnamespace = c.relnamespace where c.relkind in ('r', 'v', 'c') and y.oid is null",
+    "select count(*) from pg_type y left join pg_class c on c.oid = y.typrelid and c.reltype = y.oid where y.typrelid <> 0 and c.oid is null", "select count(*) from pg_class where relkind in ('i', 'S') and reltype <> 0",
+]
+BY_NAME = ["select to_regtype('t'), to_regtype('u'), to_regtype('v'), to_regtype('app.t'), to_regtype('app.u'), to_regtype('s'), to_regtype('\"Odd one\"')", "select 't'::regtype", "select 'v'::regtype", "select 'app.u'::regtype", "select 's'::regtype"]
+TABLES = [
+    "create schema app", "create table t (id int primary key, b text)", "create table app.t (x numeric(5, 2), y date)", "create view v as select id, b as other from t", "create table \"Odd one\" (\"A b\" int)", "create sequence s", "create type mood as enum ('sad')", "create domain pos as int check (value > 0)", "create table bare ()", "insert into t values (1, 'x')",
+]
+ROW_TYPE_CHANGES = [TABLES + part for part in [
+    # what's asked of them
+    [*ROW_TYPES, *BY_NAME,
+    "select c.relname, c.relkind, c.reltype::regtype, y.typtype, y.typrelid = c.oid, y.typcategory, y.typlen from pg_class c join pg_type y on y.oid = c.reltype where c.relnamespace in ('pg_catalog'::regnamespace, 'information_schema'::regnamespace) and c.relname in ('pg_class', 'pg_type', 'pg_attribute', 'pg_tables', 'tables', 'columns') order by 1",
+    "select pg_typeof(t), pg_typeof(t)::oid = (select reltype from pg_class where oid = 't'::regclass), t, pg_typeof(t.id) from t", "select pg_typeof(v), v from v", "select pg_typeof(x) from (select t as x from t) y",
+    ],
+    # one name for two
+    ["create type t as enum ('a')", "create domain t as int", "create type v as enum ('a')", "create table mood (a int)", "create table pos (a int)", "create view mood as select 1 as a", "create type s as enum ('a')", "select typname, typtype from pg_type where typname = 's' order by 1",
+    ],
+    ["drop type t", "drop type v", "drop type if exists t", "drop type app.t cascade", "alter type t rename to z", "alter type bare set schema app", "alter type t owner to current_user", *ROW_TYPES[:2],
+    ],
+    # other names
+    ["alter table t rename to u", *ROW_TYPES[:2], *BY_NAME, "alter table u rename column b to c", "alter table u add d int", ROW_TYPES[4], "alter table u drop column d", ROW_TYPES[4], "alter view v rename to w", "select to_regtype('v'), to_regtype('w')", "create or replace view w as select id, c as other, 1 as more from u", ROW_TYPES[0], ROW_TYPES[4],
+    "alter table u rename to mood", "alter type mood rename to u", "alter type mood rename to t", "select to_regtype('t'), to_regtype('u'), to_regtype('mood')", "alter type t rename to mood",
+    ],
+    # other schemas and owners
+    ["alter table t rename to u", "alter table u set schema app", *ROW_TYPES[:3], *BY_NAME, "alter table app.u set schema public", "alter table app.t set schema public", ROW_TYPES[0], "alter table t set schema app",
+    "create role ann", "alter table u owner to ann", ROW_TYPES[1], "select has_type_privilege('ann', 'u', 'usage'), has_type_privilege('u', 'usage'), has_type_privilege('ann', 'app.t', 'usage')", "alter table u owner to current_user",
+    ],
+    # in transactions
+    ["alter table t rename to u", "begin", "create table fresh (a int)", "select to_regtype('fresh') is null, count(*) from pg_type where typname = 'fresh'", "@2 select to_regtype('fresh') is null, count(*) from pg_type where typname = 'fresh'", "savepoint x", "alter table fresh rename to other", "select to_regtype('fresh'), to_regtype('other')", "drop table u cascade", ROW_TYPES[0], "rollback to x", "select to_regtype('fresh'), to_regtype('other'), to_regtype('u')", "@2 " + ROW_TYPES[0], "rollback", "select to_regtype('fresh'), to_regtype('other'), to_regtype('u')", ROW_TYPES[0],
+    "begin", "create table fresh (a int)", "commit", "@2 select to_regtype('fresh'), pg_typeof(f) from fresh f right join (select 1) x on true", "truncate fresh", "vacuum fresh", "select to_regtype('fresh')", "alter table fresh alter a type int8", ROW_TYPES[4], "drop table fresh", "@2 select to_regtype('fresh')", "create type fresh as enum ('a')", "select typtype from pg_type where typname = 'fresh'", "create table fresh (a int)",
+    ],
+    ["drop view v", "drop table t, app.t, \"Odd one\", bare", *ROW_TYPES, "select typname from pg_type where typnamespace = 'app'::regnamespace", "drop schema app cascade", "select typname, typtype from pg_type where typnamespace = 'public'::regnamespace and typname !~ '^_' order by 1"],
+]]
+
 CHOSEN = [
+    *ROW_TYPE_CHANGES,
     SETTINGS, SIZES, ACCESS,
     OWNED + SEES + EVERYONE + GIVEN + SEES + EVERYONE + TAKEN + EVERYONE + LEFT + EVERYONE,
     MADE + QUESTIONS,

@@ -11,7 +11,7 @@
 - **Many writers at once:** any number of transactions can be open and writing. Only two that change the same row wait for each other, never the whole file or table. Readers never block writers, and writers never block readers.
 - **Read from your start point:** a repeatable read transaction sees the database exactly as it was at its first query, plus its own changes.
 - **Old row versions go in a history area, not the tables:** updates change the row in place and copy the old version to append-only history files. A long reader never bloats the database, and cleaning up is deleting a file once nobody needs it. Hot history stays in memory and the rest spills to disk, so memory doesn't limit transaction size.
-- **Cleanup happens as you go:** each commit frees a little history that nobody needs any more. There's no vacuum job, so `VACUUM` checks its options and tables and has nothing to do. `VACUUM FULL` is refused, because it promises to give space back to the disk and we don't do that yet (decided 2026-12-27). After a crash, history is used to undo half-finished transactions, then cleared.
+- **Cleanup happens as you go:** each commit frees a little history that nobody needs any more. There's no vacuum job. `VACUUM` is for what a crash or a very big rollback leaves: pages that stayed nearly empty (S2-8f, 2026-12-29; before that it did nothing). `VACUUM FULL` is refused, because it promises to give space back to the disk and we don't do that yet (decided 2026-12-27). After a crash, history is used to undo half-finished transactions, then cleared.
 - **Time limit:** a transaction can stay open for 10 minutes by default, idle or busy, then it's rolled back with a clear error. Set it per database, user or session with Postgres's own `transaction_timeout`; `0` means no limit. A limit that a client sets inside a transaction replaces the default from then on, because Postgres has no default that could stand in its way; one the client chose earlier isn't replaced, as in Postgres (decided 2026-12-27). Backups, `COPY` loads and index builds are exempt: a load or a build gets 10 more minutes whenever it gets further, so only one that's stuck is ended. A limit that a client chose counts for them too, as in Postgres (2026-12-27).
 - **Time travel (later):** keep history for a chosen time, so you can query a table as it was an hour ago or undo a bad `DELETE`.
 - **Fast by design:** cache plans by query shape, skip the planner for key lookups, and save many commits with one disk flush.
@@ -67,7 +67,7 @@ The user wants to hear of each of these when it's made, and can change any of th
   - A `MERGE` or `UPDATE` that names no column of its table goes by the rules for `UPDATE` and `DELETE` alone, as in Postgres: it reads nothing, so what a `SELECT` shows doesn't count.
   - A query in a rule, a sequence, and `'name'::regclass` are refused in rules for now. The first comes with views, which keep a query's tables by number: by name, somebody could put another table in its place.
   - `marrow dump` writes the rules with the names of their roles, warns which users must be there first, and has them after the rows. A rule for the database's owner is written as `current_user`.
-- **`VACUUM` does nothing and `VACUUM FULL` is refused.**
+- **Nobody needs `VACUUM`,** it only gives back nearly empty pages, and `VACUUM FULL` is refused.
 - **One file is one database,** and other names are refused.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.
 - **The library starts no threads.**

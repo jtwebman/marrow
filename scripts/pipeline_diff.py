@@ -295,17 +295,23 @@ def reason(a, b, show):
         return "a mistake found sooner"
     if "must be called before any query" in x and y.startswith("C b'BEGIN"):
         return "a BEGIN that's given a parameter, which counts as a query"
+    if y.startswith("E C0A000 | Mcached plan must not change result type") and x.startswith(("C b'FETCH", "C b'SELECT", "D ")):
+        return "a cursor or statement that came or changed between Bind and Execute"
     # We say that there's no such type.
     missing = re.match(r"E CXX000 \| Mcache lookup failed for type (\d+)$", x)
     if missing and y == f"E C42704 | Mtype with OID {missing[1]} does not exist" or x.startswith(("1 ", "E ")) and re.match(r"E C42704 \| Mtype with OID \d+ does not exist$", y):
         return "a type that isn't there"
     # These end their transaction at once, though others of the pipeline follow.
-    if any(m.startswith("C b'VACUUM") for m in a[:at]) and (x.startswith(("n ", "E C55000 | Mportal")) and y.startswith("E C34000 | Mportal") or x.startswith("E C42P03")):
+    if any(m.startswith("C b'VACUUM") for m in a[:at]) and (x.startswith(("n ", "E C55000 | Mportal")) and y.startswith("E C34000 | Mportal") or y.startswith("E C34000 | Mcursor") or x.startswith("E C42P03")):
         return "a portal that VACUUM ended"
-    if x.startswith("D ") and y.startswith("E C55000 | Mportal") and any("returning" in s for s in show) and any("fetch" in s for s in show):
+    if x.startswith(("D ", "C b'MOVE", "C b'FETCH")) and y.startswith("E C55000 | Mportal") and any("returning" in s for s in show) and any("fetch" in s or "move" in s for s in show):
         return "a FETCH from a portal that changes rows and has not run"
-    if x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL"):
-        return "a second DISCARD ALL in a pipeline"
+    if any(m.startswith("C b'DISCARD ALL") for m in a[:at]) and (x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL") or x.startswith("C b'VACUUM") and y.startswith("E C25001 | MVACUUM")):
+        return "DISCARD ALL or VACUUM after DISCARD ALL in a pipeline"
+    if x.startswith("E C55000 | Mportal") and y.startswith("E C25P02"):
+        return "a portal that a failure left behind"
+    if x.startswith("E C34000 | Mcursor") and y.startswith("n ") and at and a[at - 1].startswith("t "):
+        return "what a prepared FETCH gives whose cursor is gone"
     # Stock read the statement while the table was there, and looks for it by its number once it runs.
     if x.startswith("E CXX000 | Mcould not open relation with OID") and y.startswith("E C42P01 | Mrelation"):
         return "a table that was dropped before the statement ran"
