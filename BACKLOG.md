@@ -449,7 +449,10 @@ None right now.
 - done when: random patterns and texts match stock, stock's own regression patterns pass, and the parser and the matcher have fuzz tests.
 
 ### S4-3j Formatting numbers and dates
-- status: todo
+- status: doing
+- landed 2026-12-28: all four, with every pattern of the manual. How it works: `docs/queries.md`. `scripts/expr-diff.sh SEED COUNT patterns` compares random patterns, values and texts with stock, and every unit of `extract`, `date_part` and `date_trunc`, which only lacked `timetz` (S6-10f). That found a wrong answer, now fixed: `extract(ms from time '00:00:10')` was `1.000`.
+- to know: `types.Pattern` gives the pieces of a pattern one by one and keeps none. `types.pattern_room` says how much memory an answer takes. `.Pattern` in `types.Error` has a detail and a hint.
+- left: the full set, before it's `done`.
 - deps: S4-3h
 - do: `to_char`, `to_number`, `to_timestamp` and `to_date` with every pattern in the manual (9.8). `extract`, `date_part` and `date_trunc` come here too.
 - done when: random patterns and values match stock, and the pattern reader has a fuzz test.
@@ -471,7 +474,8 @@ None right now.
 - note: `scripts/expr-diff.sh SEED COUNT arrays` asks random questions, `sql-diff.sh` has tables with arrays. `array_agg` is left to S6-2, `unnest` and `VARIADIC` to S6-3b, looking up `= ANY` in an index to S3-6c.
 
 ### S3-6c Several keys at once
-- status: todo
+- status: done
+- landed 2026-12-28 with S6-4b: also for `IN (SELECT ..)` and arrays from a query. "Choosing an index" in `docs/queries.md` has how. The test that counts pages: "looking a user's few posts up" in `apps/sql_diff/index_tests.blood`.
 - deps: S4-3g, S6-4
 - do: `id IN (1, 2, 3)`, `id = ANY ($1)` and `id = 1 OR id = 2` look each key up instead of reading the table, in the order of the key and each once, also for the first columns of a longer key and in `UPDATE` and `DELETE`. ORMs load related rows this way.
 - done when: `sql-diff.sh` finds the same rows and errors as before, and a test counts the pages read.
@@ -589,7 +593,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3e Fast subqueries
 - status: todo
 - deps: S6-3
-- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`, also into those that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). `Tree.merge` (`pkg/expr/merge.blood`) makes one query of two, so far only for `FOR UPDATE`. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. `(a, b) IN (SELECT ..)` compares each row with every row of the query (`Kind.Each` with `others`), even if the query needs nothing from outside: 10,000 with 10,000 are 100 million comparisons. Then aggregates of the query around.
+- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM` that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). Into others they go since S6-4b. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. `(a, b) IN (SELECT ..)` compares each row with every row of the query (`Kind.Each` with `others`), even if the query needs nothing from outside: 10,000 with 10,000 are 100 million comparisons. Then aggregates of the query around.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
@@ -646,7 +650,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: the storage tests with crashes and random changes run with such indexes, every index has exactly its table's rows, and each query gives the same rows with and without them.
 
 ### S6-4b What the indexes' work left over
-- status: todo
+- status: doing
+- landed 2026-12-28: all five. Waits for the full set.
+- to know: 4 was a trap that any client could cause: a portal that failed partway, followed by a query that can't be read (`Client.finish`). 5: a script whose first line has `/* pages of 8 KB */` gets those (`page_for` in `apps/sql_diff/crowd.blood`), and `KIND=keys` has such scripts. A key with its row's number takes at most 1,014 bytes there, so stock takes some that we refuse.
+- more on 1 to 3: Of 3 only what stock takes from outside `VALUES`: identity numbers of several rows. `KIND=boxes scripts/sql-diff.sh` compares both with stock, and `box_tests.blood` and `index_tests.blood` run each line with and without. For S6-11: a query with window functions must not take conditions in (`Inner.open_columns`, `pkg/expr/sending.blood`), except on what all its `PARTITION BY` have, and must not be merged (`Inner.is_like_a_table`, `pkg/expr/merge.blood`).
 - deps: S6-4
 - do: 1. A condition outside a query in a FROM picks an index inside it: `select * from (select a, b from t) x where b = 5` reads the whole table now, and ORMs write such queries. 2. `b in (select ..)` and `b = any(array(select ..))` use an index on `b`. 3. An INSERT of several rows that fails on `currval` has taken an identity number already, and stock hasn't. 4. "random big values leave nothing behind" fails on extra seeds (the `starved` branch of its helper): find out why. 5. Keys over 512 bytes with pages of 8 KB in the random SQL scripts.
 - done when: each has a test that failed before.
@@ -680,16 +687,20 @@ Before step 5, because everything should work before we test connections and spe
 - note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ended both.
 
 ### S6-6c `ON CONFLICT DO SELECT`
-- status: todo
+- status: doing
 - deps: S6-6, S2-10
 - do: new in Postgres 19: gives back the row that's in the way, with `FOR UPDATE` and its kin if asked, and `WHERE`. It's refused with `0A000` until then.
 - done when: random statements give the same as stock, also while others change the same rows.
+- note: `pkg/run/peek.blood` reads the index and the row with one new snapshot, and locks with the `Claim` of `FOR UPDATE`; the `Editor` then does `WHERE` and `RETURNING` (`Errand.Selects`). `scripts/select_scripts.py` has the scripts. `docs/queries.md` has the rest under "`ON CONFLICT`".
+- note: waits for the same fix of Blood as S6-6d. Still to run then: `KIND=selects scripts/sql-diff.sh` through a real server.
 
 ### S6-6d `MERGE`
-- status: todo
+- status: doing
 - deps: S6-6
 - do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
 - done when: random statements give the same as stock, also while others change the same rows.
+- note: `pkg/expr/combined.blood` reads it, `pkg/run/combine.blood` plans it and `pkg/run/combiner.blood` runs it, with the `Editor` and `Inserter` of the other changes. Whole rows of `old` and `new` in `RETURNING` are still `0A000`, as everywhere. `docs/queries.md` has the rest under "`MERGE`".
+- note: waits for Blood to compile types nested deeper than 64: with `MERGE`, `pkg/front`, `pkg/session`'s tests and `apps/sql_diff` are refused. Still to run then: `KIND=merge scripts/sql-diff.sh`, `apps/sql_diff/change_tests.blood` (crashes), the tests of `pkg/session` and `pkg/front`, and new `answers.txt`.
 
 ### S6-6e `LISTEN` and `NOTIFY`
 - status: doing
@@ -803,6 +814,26 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S4-2
 - do: `date`, `time`, `interval` and `bytea` with their operators and functions, `extract`, `date_trunc`, `date_bin`, `age`, `OVERLAPS`, `AT TIME ZONE`, `make_interval(days => 3)` and other named arguments, and all of it in keys, `COPY` and the drivers. Enums and domains are S6-10c.
 - done when: text and binary values match stock in both directions, and each parser has a fuzz test.
+
+### S6-8g Which number a row takes first
+- status: todo
+- deps: S6-8
+- note: found by random scripts, 2026-12-28, and older than JSON as rows. Stock works out a row's values from left to right and an identity number where its column stands, but after a value that fails. Here the row has taken its number by then, so a failed `INSERT` leaves a gap that stock doesn't have:
+  ```sql
+  CREATE TABLE t (k int UNIQUE, a int GENERATED ALWAYS AS IDENTITY, b serial, w text DEFAULT 'w');
+  CREATE SEQUENCE q CYCLE;
+  INSERT INTO t (a, b, w) VALUES (DEFAULT, DEFAULT, DEFAULT), (DEFAULT, currval('q'), DEFAULT) RETURNING *;  -- 55000 in both
+  INSERT INTO t (w) OVERRIDING SYSTEM VALUE VALUES ('v') RETURNING *;  -- stock: a = 2, b = 2; Marrow: a = 3, b = 2
+  ```
+- do: find stock's order for one row and for several, with defaults, identity and `serial`, and take numbers in the same one. Gaps are allowed in both, so this is no wrong answer, only a difference that random scripts keep meeting. If the right order costs speed, write it down in `docs/queries.md` and teach the comparison instead.
+- done when: this script gives the same as stock, or the docs say why not, and random scripts with failing defaults show no difference.
+
+### S6-10f `time with time zone`
+- status: todo
+- deps: S6-10
+- note: Postgres's own manual advises against the type, so few use it. Until then it's `0A000`.
+- do: the type `timetz` with its text and binary forms, casts, operators, `AT TIME ZONE`, `extract` and `date_part`, in keys, arrays and `COPY`, and `current_time`.
+- done when: `scripts/types-diff.sh` and `scripts/expr-diff.sh` cover it and match stock.
 
 ### S6-10c Enums and domains
 - status: doing

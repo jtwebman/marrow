@@ -2,7 +2,7 @@
 namespace run
 
 /// A statement that's checked against the tables as some snapshot shows them.
-pub enum Plan { Query(Query), Insert(Insert), Edit(Edit) }
+pub enum Plan { Query(Query), Insert(Insert), Edit(Edit), Combine(Combine) }
 
 /// The tables that a statement names, for whoever looks them up.
 pub struct Names {
@@ -33,6 +33,7 @@ pub fn names_in(ast: sql.Ast, stmt: sql.Id<sql.Stmt>) -> Names fails { expr.Erro
         .Insert { insert } => .Some(ast.insert(insert).into)
         .Update(u) => .Some(u.table)
         .Delete(d) => .Some(d.table)
+        .Merge { merge } => .Some(ast.merge(merge).table)
         .Copy(c) => {
             check_copy(ast, c)?
             if c.query is .Some(query) { return names_in(ast, query)? }
@@ -191,7 +192,7 @@ fn Setting.shape(set: Setting, origin: expr.Origin) -> Option<Shape> {
 pub fn check_target(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: catalog.Table) fails { expr.Error } {
     if target.is_system() { fail refused("42501", "permission denied: \"${target.name}\" is a system catalog") }
     match ast.stmt(stmt) {
-        .Insert { insert } => { let _ = insert_columns(ast, ast.insert(insert), target)? }
+        .Insert { insert } => { let _ = insert_columns(ast, ast.insert(insert).columns, target)? }
         .Copy(c) => if c.query is .Some(query) { check_target(ast, query, target)? }
         _ => ()
     }
@@ -225,6 +226,7 @@ priv fn Plan.set_notes(mut p: Plan, move all: Vec<str>, move rows: Vec<types.Row
         .Query(q) => .Query(Query { warnings: all, rows, ..q })
         .Insert(i) => .Insert(Insert { warnings: all, rows, ..i })
         .Edit(e) => .Edit(Edit { warnings: all, rows, ..e })
+        .Combine(c) => .Combine(Combine { warnings: all, rows, ..c })
     }
 }
 
@@ -233,6 +235,7 @@ pub fn Plan.params(p: Plan) -> [types.Type] {
         .Query(q) => q.params
         .Insert(i) => i.params
         .Edit(e) => e.params
+        .Combine(c) => c.params
     }
 }
 
@@ -241,6 +244,7 @@ pub fn Plan.warnings(p: Plan) -> [str] {
         .Query(q) => q.warnings
         .Insert(i) => i.warnings
         .Edit(e) => e.warnings
+        .Combine(c) => c.warnings
     }
 }
 
@@ -249,6 +253,7 @@ fn Plan.rows(p: Plan) -> [types.RowShape] {
         .Query(q) => q.rows
         .Insert(i) => i.rows
         .Edit(e) => e.rows
+        .Combine(c) => c.rows
     }
 }
 
@@ -267,6 +272,7 @@ pub fn Plan.outputs(p: Plan) -> Vec<Output> {
         .Query(q) => q.outputs.clone()
         .Insert(i) => if i.returned is .Some(r) { r.outputs.clone() } else { [] }
         .Edit(e) => if e.returned is .Some(r) { r.outputs.clone() } else { [] }
+        .Combine(c) => c.outputs.clone() ?? []
     }
 }
 
@@ -276,11 +282,12 @@ pub fn Plan.gives_rows(p: Plan) -> bool {
         .Query(_) => true
         .Insert(i) => i.returned.is_some()
         .Edit(e) => e.returned.is_some()
+        .Combine(c) => c.outputs.is_some()
     }
 }
 
-/// A plan at work. It has just the one of the three that suits the plan: making all of them would cost every lookup.
-pub struct Run { reader: Vec<Reader>, inserter: Vec<Inserter>, editor: Vec<Editor>, x: With, purse: Purse, shelves: Shelves, locks_rows: bool, before: Option<u32>, has_begun: bool, is_over: bool, count: u64 }
+/// A plan at work. It has just the one of the four that suits the plan: making all of them would cost every lookup.
+pub struct Run { reader: Vec<Reader>, inserter: Vec<Inserter>, editor: Vec<Editor>, combiner: Vec<Combiner>, x: With, purse: Purse, shelves: Shelves, locks_rows: bool, before: Option<u32>, has_begun: bool, is_over: bool, count: u64 }
 
 pub enum Outcome {
     /// `out` has rows. There may be more.
@@ -304,13 +311,14 @@ pub fn Run.new(p: Plan, move x: With) -> Run fails { expr.Error } {
     let shelves = p.shelves().len
     // Each shelf has as much as the rest of the statement.
     x.most_memory /= shelves + 1
-    let r = Run { reader: [], inserter: [], editor: [], purse: Purse.new(x.most_memory), x, shelves: Shelves.new(shelves), locks_rows: false, before: .None, has_begun: false, is_over: false, count: 0 }
+    let r = Run { reader: [], inserter: [], editor: [], combiner: [], purse: Purse.new(x.most_memory), x, shelves: Shelves.new(shelves), locks_rows: false, before: .None, has_begun: false, is_over: false, count: 0 }
     // What its queries give has the other half.
     if p.asks_while_changing() { r.purse.most /= 2 }
     match p {
         .Query(_) => r.reader.push(Reader.new())
         .Insert(i) => r.inserter.push(Inserter.new(i, r.x, r.purse.most))
         .Edit(e) => r.editor.push(Editor.new(e, r.x, mut r.purse))
+        .Combine(c) => r.combiner.push(Combiner.new(c, r.x, mut r.purse))
     }
     r
 }
@@ -334,11 +342,12 @@ fn Plan.asks_while_changing(p: Plan) -> bool {
         .Query(_) => false
         .Insert(i) => i.returned is .Some(r) && !r.asks.is_empty() || i.conflict is .Some(c) && c.view().edit is .Some(e) && !e.asks.is_empty()
         .Edit(e) => !e.asks.is_empty()
+        .Combine(c) => !c.asks.is_empty()
     }
 }
 
 /// Whether it must tell its own changes from those that the transaction made before.
-priv fn Plan.needs_step(p: Plan) -> bool { p.has_parts() || p.asks_while_changing() || p is .Insert(i) && i.conflict is .Some(c) && c.view().edit.is_some() }
+priv fn Plan.needs_step(p: Plan) -> bool { p.has_parts() || p.asks_while_changing() || p is .Combine(_) || p is .Insert(i) && i.conflict is .Some(c) && c.view().edit.is_some() }
 
 /// Goes on until `out` is full, it's done or it can't. The same plan must be given every time. Only a statement that
 /// changes rows uses the transaction.
@@ -367,7 +376,7 @@ priv fn Run.attempt(mut r: Run, s: store.Store, mut w: store.Worker, mut t: stor
 /// Where a row breaks a rule, only the rule is known. The table is the one that changes, unless a part of the statement told
 /// its own.
 fn about_table(p: Plan, move about: Vec<expr.About>) -> Vec<expr.About> {
-    let t = match p { .Query(_) => return about, .Insert(i) => i.target.shape.table, .Edit(e) => e.target.shape.table }
+    let t = match p { .Query(_) => return about, .Insert(i) => i.target.shape.table, .Edit(e) => e.target.shape.table, .Combine(c) => c.target.shape.table }
     for i in 0..about.len() {
         if !about[i].table.is_empty() { continue }
         about[i].schema = t.schema.clone()
@@ -430,6 +439,11 @@ priv fn Run.go_on(mut r: Run, s: store.Store, mut w: store.Worker, mut t: store.
             r.count = r.editor[0].done
             more
         }
+        .Combine(c) => {
+            let more = r.combiner[0].step(s, mut w, mut t, sight, c.shelves, mut r.shelves, c, r.x, numbers, mut b, mut r.purse, mut out)?
+            r.count = r.combiner[0].done
+            more
+        }
     }
 }
 
@@ -449,6 +463,7 @@ pub fn Run.close(mut r: Run, s: store.Store) {
     for i in 0..r.reader.len() { r.reader[i].close(s, mut r.purse) }
     for i in 0..r.inserter.len() { r.inserter[i].close(s, mut r.purse) }
     for i in 0..r.editor.len() { r.editor[i].close(s, mut r.purse) }
+    for i in 0..r.combiner.len() { r.combiner[i].close(s, mut r.purse) }
     r.shelves.close(s)
     r.purse.close(s)
 }

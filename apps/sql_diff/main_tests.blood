@@ -52,8 +52,11 @@ priv fn without_spaces(answer: str) -> str {
     out.trim_end()
 }
 
+/// Of equal texts, one with more spaces at its end, `min` and `max` give the one that came first.
+priv fn picks_a_text(line: str, answer: str) -> bool { (line.contains("min(") || line.contains("max(")) && answer.contains(":bpchar") }
+
 /// Whether the answers differ only as far as a join leaves it open.
-priv fn is_as_good(line: str, a: str, b: str) -> bool { reads_several(line) && any_order(a) == any_order(b) && (!is_sorted(line) || without_spaces(a) == without_spaces(b)) }
+priv fn is_as_good(line: str, a: str, b: str) -> bool { reads_several(line) && (any_order(a) == any_order(b) || picks_a_text(line, b) && any_order(without_spaces(a)) == any_order(without_spaces(b))) && (!is_sorted(line) || without_spaces(a) == without_spaces(b)) }
 
 /// Without a key, a table gives its rows in the order they came in, which for rows from a join is any order.
 priv fn fills_from_a_join(line: str) -> bool { line.contains("insert into ") && line.contains(" select ") && reads_several(line) }
@@ -83,6 +86,27 @@ test "answers don't depend on how little memory there is, or on what helper thre
     for n in 0u64..40 {
         let i = std.hash.mix64(seed * 100 + n) % s.scripts.len()
         assert_answers(s, i, Setup { frames: 64, shake: .Some(seed + n) })?
+    }
+}
+
+test "what an INSERT takes from a UNION becomes what the columns are" {
+    let got = answer_script([
+        "create table t (b int, v varchar(3), n numeric(4,1))", "insert into t (b, n) select 1.6, 1.25 union all select 5000000000 - 4999999999, 2 returning b, n", "insert into t (v) select 'abcdef' union all select 'x'", "insert into t (v) (select 'x') except select 'y' returning v"
+        "insert into t (b) select '1' union all select '2'"
+    ], Setup {})?
+    std.test.assert_eq("${std.text.join(got, "\n")}", got[1..] == [
+        "ok\tINSERT 0 2\tb:integer\tn:numeric(4,1)\t|\t2\t1.3\t|\t1\t2.0", "err\t22001\tvalue too long for type character varying(3)\t\t\t0", "ok\tINSERT 0 1\tv:character varying(3)\t|\tx"
+        "err\t42804\tcolumn \"b\" is of type integer but expression is of type text\t\tYou will need to rewrite or cast the expression.\t0"
+    ], true)
+}
+
+test "an EXECUTE may be given values of any size" {
+    let sizes = [1u64, 100_000, 3_000_000]
+    for how in [Setup {}, Setup { shake: .Some(1) }] {
+        for n in sizes {
+            let got = answer_script(["prepare p (text, text) as select length($$1), length($$2)", "execute p(repeat('x', $n), repeat('y', 7))"], how)?
+            std.test.assert_eq("$n", got[1], "ok\tSELECT 1\tlength:integer\tlength:integer\t|\t$n\t7")
+        }
     }
 }
 
@@ -206,7 +230,7 @@ priv layer Crashed(scripts: Vec<Vec<str>>): faultdisk.Scenario needs { std.sys.F
 
 priv fn crash_run(script: Vec<str>, seed: u64) needs { std.sys.Fs, Listener } fails { Bug } {
     let open: Option<store.PageWriter> = .None
-    let s = created(64, mut open)?
+    let s = created(64, mut open, "", page_for(script))?
     defer s.close()
     let .Some(pw) = open else { return }
     let _ = tell(s, mut pw, script, seed, std.u64.MAX)?
@@ -217,7 +241,7 @@ priv fn tell(s: store.Store, mut pw: store.PageWriter, script: Vec<str>, seed: u
     prepare(s, mut pw)?
     let numbers = run.RowNumbers.new([7; 32])
     defer numbers.free()
-    let c = Crowd.new(.Some(seed))?
+    let c = Crowd.new(.Some(seed), "", s.page_size())?
     c.last = last
     if last > 0 { c.count_commits(s, mut pw, numbers)? }
     for line in script { if c.commits < last { let _ = c.answer(s, mut pw, numbers, line)? } }
@@ -233,18 +257,18 @@ priv fn crash_read(script: Vec<str>, seed: u64) -> faultdisk.Found needs { std.s
     defer s.close()
     let .Some(pw) = open else { return .Refused { why: "no writer" } }
     if (try prepare(s, mut pw)).is_err() { return .Refused { why: "no catalog" } }
-    let w = store.Worker.new(PAGE, 4)
+    let w = store.Worker.new(s.page_size(), 4)
     let commits = count_in(s, mut w, mut pw)?
     let (shown, want): (str, str) = ("", "")
     let numbers = run.RowNumbers.new([7; 32])
     defer numbers.free()
     provide { NoOne } {
-        let c = Crowd.new(.None)?
+        let c = Crowd.new(.None, "", s.page_size())?
         shown = c.look(s, mut pw, numbers)?
     }
     provide { std.sys.MemFs, NoOne } {
         let other: Option<store.PageWriter> = .None
-        let healthy = created(64, mut other)?
+        let healthy = created(64, mut other, "", page_for(script))?
         defer healthy.close()
         if other is .Some(second) { want = tell(healthy, mut second, script, seed, commits)? }
     }
@@ -273,4 +297,20 @@ test "random crashes and faults in random scripts leave all of a commit or nothi
     let small = s.scripts.filter { x => !x[0].contains("/* big */") }
     assert small.len() > 80
     provide { faultdisk.Disk, std.sys.SimFs, Counted, Crashed(small) } { faultdisk.random(seed, 3, 12).expect_passed() }
+}
+
+test "random crashes and faults with long keys leave all of a commit or nothing" (seed: u64) {
+    let s = Saved { scripts: [], answers: [] }
+    provide { std.sys.SystemFs } { s = saved()? }
+    let long = s.scripts.filter { x => x[0].contains(BIG_PAGES) }
+    assert long.len() >= 5
+    provide { faultdisk.Disk, std.sys.SimFs, Counted, Crashed(long) } { faultdisk.random(seed, 3, 12).expect_passed() }
+}
+
+test "long keys give the same answers with little memory" (seed: u64) {
+    let s = Saved { scripts: [], answers: [] }
+    provide { std.sys.SystemFs } { s = saved()? }
+    for i in 0..s.scripts.len() {
+        if s.scripts[i][0].contains(BIG_PAGES) { assert_answers(s, i, Setup { frames: 64, shake: .Some(seed + i) })? }
+    }
 }
