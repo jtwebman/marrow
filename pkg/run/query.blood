@@ -56,10 +56,12 @@ pub struct Query {
     /// For the INSERT that it's the source of.
     returned: Option<Returned>
     conflict: Option<Box<Conflict>>
+    /// How much of the stack it needs: see `stack.blood`.
+    stack: u32
 }
 
 fn Query.empty() -> Query {
-    Query { outputs: [], params: [], warnings: [], rows: [], source: .Nothing, path: whole_table(), filter: .None, totals: .None, having: .None, values: [], late: [], locking: .None, sort: [], sorts_if_told: false, shared: 0, limit: .None, offset: .None, enough: .None, heads: .None, asks: [], own: [], shelves: [], returned: .None, conflict: .None }
+    Query { outputs: [], params: [], warnings: [], rows: [], source: .Nothing, path: whole_table(), filter: .None, totals: .None, having: .None, values: [], late: [], locking: .None, sort: [], sorts_if_told: false, shared: 0, limit: .None, offset: .None, enough: .None, heads: .None, asks: [], own: [], shelves: [], returned: .None, conflict: .None, stack: 0 }
 }
 
 /// Adds an INSERT's RETURNING and ON CONFLICT.
@@ -114,7 +116,7 @@ fn plan_table(ast: sql.Ast, t: catalog.Table, columns: [u32], mut set: Setting) 
     let c = expr.Checked.new(targets)
     c.froms = .Some(f)
     let tree = (move b).finish()?
-    compile_query(c, mut tree, set)?
+    compile_whole(c, mut tree, set)?
 }
 
 /// The number of the array of a domain that values are, or 0.
@@ -142,18 +144,58 @@ fn fit_into(mut c: expr.Checked, mut b: expr.Binder, ast: sql.Ast, into: Into) f
 }
 
 /// Makes a query that can run.
-fn compile_query(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
+fn compile_whole(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
+    let q = compile_query(c, mut t, set)?
+    q.take()
+}
+
+/// The same for one in another. All from here to the next one inside it is on the stack at once, for every level of the
+/// statement. So a query is in a box, and what else is big stays in functions that are over by then: those that never call
+/// this one. They aren't inlined, or it would all be here again. `apps/sql_diff/deep_tests.blood` measures it.
+fn compile_query(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Box<Query> fails { expr.Error } {
     let q = compile_on_shelves(c, mut t, set)?
-    q.make_shelves(mut t, set)?
+    let (all, own) = shelves_of(mut t, set)?
+    put_shelves(mut q, move all, move own)
     q
 }
 
 /// The same without the queries of its WITH.
-fn compile_on_shelves(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
-    let q = compile_alone(c, mut t, set)?
-    q.put_off()
-    q.asks = compile_asks(q.questions(), mut t, set)?
+fn compile_on_shelves(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Box<Query> fails { expr.Error } {
+    let whole = merged(c, mut t, set)?
+    let q = compile_alone(whole.view(), mut t, set)?
+    let questions = last_questions(mut q)
+    let asks = compile_asks(questions, mut t, set)?
+    put_asks(mut q, move asks)?
     q
+}
+
+@inline(never)
+priv fn merged(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Box<expr.Checked> fails { expr.Error } {
+    let whole = c.clone()
+    merge_queries(mut whole, mut t, set)?
+    if whole.froms is .Some(f) { set.rule_tables(mut t, f)? }
+    Box.new(whole)
+}
+
+@inline(never)
+priv fn last_questions(mut q: Box<Query>) -> Vec<expr.Question> {
+    let own = q.view_of_mut()
+    own[0].put_off()
+    own[0].questions()
+}
+
+@inline(never)
+priv fn put_asks(mut q: Box<Query>, move asks: Vec<Ask>) fails { expr.Error } {
+    let own = q.view_of_mut()
+    own[0].asks = asks
+    own[0].weigh_stack()?
+}
+
+@inline(never)
+priv fn put_shelves(mut q: Box<Query>, move all: Vec<Shelved>, move own: Vec<(u32, Handed)>) {
+    let x = q.view_of_mut()
+    x[0].shelves = all
+    x[0].own = own
 }
 
 /// Makes the queries of its WITH.
@@ -167,55 +209,116 @@ fn Query.make_shelves(mut q: Query, mut t: expr.Tree, set: Setting) fails { expr
 fn shelves_of(mut t: expr.Tree, set: Setting) -> (Vec<Shelved>, Vec<(u32, Handed)>) fails { expr.Error } {
     let all: Vec<Shelved> = []
     let own: Vec<(u32, Handed)> = []
-    for x in t.shelves.clone() {
-        let columns: Vec<u32> = []
-        for i in 0..t.inner[x.at].columns.len() { columns.push(i.to_u32()) }
-        t.spend(std.mem.size_of<Shelved>())?
-        let query = compile_inner(mut t, x.at, columns, set)?
-        let at_once = if query.inquires() { 1 } else { ENOUGH_ROWS }
-        all.push(Shelved { number: x.number, query, at_once, change: .None, given: .None })
-        own.push((x.number, given_to(t, x.at, [])))
+    for i in 0..t.shelves.len() {
+        let columns = all_columns(mut t, i)?
+        let query = compile_inner(mut t, t.shelves[i].at, columns, set)?
+        add_shelf(mut all, mut own, t, i, move query)
     }
     (all, own)
 }
 
-/// The same without what it asks. In the order in which Postgres works out what's constant, since that can fail.
-priv fn compile_alone(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
-    let whole = c.clone()
-    merge_queries(mut whole, mut t, set)?
-    if whole.froms is .Some(f) { set.rule_tables(mut t, f)? }
-    if whole.froms is .Some(f) && locks_tables(f, t) { return compile_locking(whole, f.clone(), mut t, set)? }
-    compile_reading(whole, mut t, set)?
+@inline(never)
+priv fn all_columns(mut t: expr.Tree, shelf: u64) -> Vec<u32> fails { expr.Error } {
+    let columns: Vec<u32> = []
+    for i in 0..t.inner[t.shelves[shelf].at].columns.len() { columns.push(i.to_u32()) }
+    t.spend(std.mem.size_of<Shelved>())?
+    columns
+}
+
+@inline(never)
+priv fn add_shelf(mut all: Vec<Shelved>, mut own: Vec<(u32, Handed)>, t: expr.Tree, shelf: u64, move query: Box<Query>) {
+    let x = t.shelves[shelf]
+    let q = query
+    let at_once = if q.view().inquires() { 1 } else { ENOUGH_ROWS }
+    all.push(Shelved { number: x.number, query: q.take(), at_once, change: .None, given: .None })
+    own.push((x.number, given_to(t, x.at, [])))
+}
+
+/// The same without what it asks. In the order in which Postgres works out what's constant, since that can fail. The queries
+/// in its FROM are merged with it.
+priv fn compile_alone(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Box<Query> fails { expr.Error } {
+    if c.froms is .Some(f) && locks_tables(f, t) { return compile_locking(c, f, mut t, set)? }
+    compile_reading(c, mut t, set)?
 }
 
 /// The same for one that locks no rows itself.
-priv fn compile_reading(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
-    let q = Query.empty()
-    q.outputs = outputs_of(c.targets, set.env, t.shapes)
-    q.params = t.params.clone()
-    if c.lists is .Some(lists) {
-        let _ = t.columns_of(c)?
-        let rows: Vec<Vec<expr.Program>> = []
-        for l in lists {
-            let row: Vec<expr.Program> = []
-            for x in l { row.push(t.compile(x, .Value)?) }
-            rows.push(row)
-        }
-        q.source = .Lists { rows }
-        return q
-    }
+fn compile_reading(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Box<Query> fails { expr.Error } {
+    if c.lists is .Some(lists) { return compile_lists(c, lists, mut t, set)? }
     if c.set is .Some(x) {
-        q.source = .Steps { steps: compile_set(x, mut t, set)? }
-        for i in 0..c.targets.values.len() { q.values.push(expr.Program.column(expr.Place { table: 0, column: i.to_u32() }, c.targets.values[i])) }
-        return q
+        let steps = compile_set(x, mut t, set)?
+        return as_they_come(c, move steps, t, set)
     }
     if c.rows is .Some(r) {
-        q.source = .Steps { steps: compile_rows(r, c.targets, mut t, set)? }
-        for i in 0..c.targets.values.len() { q.values.push(expr.Program.column(expr.Place { table: 0, column: i.to_u32() }, c.targets.values[i])) }
-        return q
+        let steps = compile_rows(r, c.targets, mut t, set)?
+        return as_they_come(c, move steps, t, set)
     }
     if !c.sets.is_empty() { return compile_spread(c, mut t, set)? }
     if c.has_windows { return compile_windows(c, mut t, set)? }
+    compile_plain(c, mut t, set)?
+}
+
+fn begun(c: expr.Checked, t: expr.Tree, set: Setting) -> Query {
+    let q = Query.empty()
+    q.outputs = outputs_of(c.targets, set.env, t.shapes)
+    q.params = t.params.clone()
+    q
+}
+
+@inline(never)
+priv fn compile_lists(c: expr.Checked, lists: Vec<Vec<expr.Bound>>, mut t: expr.Tree, set: Setting) -> Box<Query> fails { expr.Error } {
+    let q = begun(c, t, set)
+    let _ = t.columns_of(c)?
+    let rows: Vec<Vec<expr.Program>> = []
+    for l in lists {
+        let row: Vec<expr.Program> = []
+        for x in l { row.push(t.compile(x, .Value)?) }
+        rows.push(row)
+    }
+    q.source = .Lists { rows }
+    Box.new(q)
+}
+
+/// Its outputs are the columns of what the last step gives.
+@inline(never)
+priv fn as_they_come(c: expr.Checked, move steps: Steps, t: expr.Tree, set: Setting) -> Box<Query> {
+    let q = begun(c, t, set)
+    q.source = .Steps { steps }
+    for i in 0..c.targets.values.len() { q.values.push(expr.Program.column(expr.Place { table: 0, column: i.to_u32() }, c.targets.values[i])) }
+    Box.new(q)
+}
+
+/// What an ordinary query still needs once it's begun.
+priv enum Missing {
+    Nothing
+    Groups { by: Box<expr.Grouping>, froms: expr.Froms }
+    Steps { froms: expr.Froms, sort: Vec<(expr.Bound, types.SortOrder)> }
+}
+
+priv fn compile_plain(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Box<Query> fails { expr.Error } {
+    let (q, need) = begin_plain(c, mut t, set)?
+    match need {
+        .Nothing => q
+        .Groups { by, froms } => compile_groups(move q, by.view(), move froms, c.filter, mut t, set)?
+        .Steps { froms, sort } => {
+            let columns = q.view().columns()
+            let (steps, order) = steps_of(mut t, move froms, c.filter, set, columns, sort)?
+            let whole = Steps.of(move steps, mut t, set)?
+            read_ordered(mut q, move whole, order)
+            q
+        }
+    }
+}
+
+@inline(never)
+priv fn read_ordered(mut q: Box<Query>, move steps: Steps, order: Order) {
+    let own = q.view_of_mut()
+    own[0].read_steps(move steps)
+    own[0].take_order(order)
+}
+
+@inline(never)
+priv fn begin_plain(c: expr.Checked, mut t: expr.Tree, set: Setting) -> (Box<Query>, Missing) fails { expr.Error } {
+    let q = begun(c, t, set)
     for v in c.targets.values { q.values.push(t.compile(v, .Value)?) }
     for k in c.sort { q.sort.push(SortKey { by: if k.at is .Some(at) { .Output { at } } else { .Value { program: t.compile(k.value, .Value)? } }, order: k.order, text: t.text_order(k.value)? }) }
     q.shared = c.shared
@@ -240,18 +343,12 @@ priv fn compile_reading(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Quer
     if c.groups.is_some() || puts_in_order {
         let whole = expr.Grouping { by: [], sets: [], asks: [], carried: [], spreads: [] }
         q.filter = .None
-        q.read_groups(mut t, if c.groups is .Some(g) { g } else { whole }, move froms, c.filter, set)?
-        return q
+        return (Box.new(q), .Groups { by: Box.new(if c.groups is .Some(g) { g.clone() } else { whole }), froms })
     }
     let want = Wanted { is_limited: c.limit.is_some() || c.is_cut, ..anything() }
     if !total && (q.shared == 0 || tells_rows_apart(c, only, t)) { for k in c.sort { want.sort.push((k.value, k.order)) } }
-    if !is_plain {
-        let (steps, gives_order) = steps_of(mut t, move froms, c.filter, set, q.columns(), if want.is_limited { want.sort } else { [] })?
-        q.read_steps(Steps.of(move steps, mut t, set)?)
-        q.take_order(gives_order)
-        return q
-    }
-    let .Some(x) = only else { return q }
+    if !is_plain { return (Box.new(q), .Steps { froms, sort: if want.is_limited { want.sort } else { [] } }) }
+    let .Some(x) = only else { return (Box.new(q), .Nothing) }
     t.spend(x.shape.weight())?
     q.source = .Table { shape: x.shape.clone() }
     let (path, gives_order, spent) = path_for(t, filter, x.shape, x.at, want, set.blind)?
@@ -263,7 +360,7 @@ priv fn compile_reading(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Quer
     }
     // An INSERT has its own table before the one it reads.
     if x.at > 0 { q.move_columns { y => expr.Place { table: 0, column: y.column } } }
-    q
+    (Box.new(q), .Nothing)
 }
 
 /// What's left to sort if its steps give their rows in this order.
@@ -324,9 +421,30 @@ fn Query.read_steps(mut q: Query, move steps: Steps) {
     q.source = .Steps { steps: move steps }
 }
 
+/// What a query puts in groups before its rows are found: the keys, what's added up, and the columns that these need.
+priv struct Gathering { totals: expr.Totals, layers: Vec<Layer>, by: Vec<GroupKey>, summed: Vec<expr.Place>, wanted: Vec<expr.Place>, read: Vec<expr.Place> }
+
 /// Makes it read the rows of a step that puts them in groups.
-priv fn Query.read_groups(mut q: Query, mut t: expr.Tree, g: expr.Grouping, move f: expr.Froms, filter: Option<expr.Bound>, set: Setting) fails { expr.Error } {
-    let .Some(totals) = std.mem.take(mut q.totals) else { return }
+priv fn compile_groups(move from: Box<Query>, g: expr.Grouping, move f: expr.Froms, filter: Option<expr.Bound>, mut t: expr.Tree, set: Setting) -> Box<Query> fails { expr.Error } {
+    let q = from
+    let .Some(x) = begin_groups(mut q, g, mut t)? else { return q }
+    let (steps, _) = steps_of(mut t, move f, filter, set, x.view().read, [])?
+    let all = end_groups(mut q, g, move x, move steps, t)
+    let whole = Steps.of(move all, mut t, set)?
+    put_steps(mut q, move whole)
+    q
+}
+
+@inline(never)
+fn put_steps(mut q: Box<Query>, move steps: Steps) {
+    let own = q.view_of_mut()
+    own[0].source = .Steps { steps }
+}
+
+@inline(never)
+priv fn begin_groups(mut from: Box<Query>, g: expr.Grouping, mut t: expr.Tree) -> Option<Box<Gathering>> fails { expr.Error } {
+    let q = from.view_of_mut()
+    let .Some(totals) = std.mem.take(mut q[0].totals) else { return .None }
     let layers = compile_layers(mut t, g.spreads)?
     let by: Vec<GroupKey> = []
     for x in g.by { by.push(GroupKey { value: t.compile(x, .Value)?, text: t.text_order(x)? }) }
@@ -338,7 +456,15 @@ priv fn Query.read_groups(mut q: Query, mut t: expr.Tree, g: expr.Grouping, move
     let read: Vec<expr.Place> = []
     for x in wanted { if x.table != expr.ROWS_TABLE { read.push(x) } }
     add_read(layers, mut read)
-    let (steps, _) = steps_of(mut t, move f, filter, set, read, [])?
+    .Some(Box.new(Gathering { totals, layers, by, summed, wanted, read }))
+}
+
+@inline(never)
+priv fn end_groups(mut into: Box<Query>, g: expr.Grouping, move x: Box<Gathering>, move from: Vec<Step>, t: expr.Tree) -> Vec<Step> {
+    let q = into.view_of_mut()
+    let own = x
+    let Gathering { totals, layers, by, summed, wanted, read } = own.take()
+    let steps = from
     wanted = spread_over(mut steps, move layers, move read, wanted)
     for i in 0..by.len() { by[i].value.move_columns { x => found_at(wanted, x) } }
     let carried: Vec<u32> = []
@@ -355,10 +481,10 @@ priv fn Query.read_groups(mut q: Query, mut t: expr.Tree, g: expr.Grouping, move
     }
     totals.move_columns { x => expr.Place { table: 0, column: places[found_at(summed, x).column] } }
     let having: Option<expr.Program> = .None
-    if q.having is .Some(h) { having = .Some(h.grouped(count)) }
-    q.having = .None
-    for i in 0..q.values.len() { q.values[i] = q.values[i].grouped(count) }
-    for i in 0..q.sort.len() { if q.sort[i].by is .Value { program } { q.sort[i].by = .Value { program: program.grouped(count) } } }
+    if q[0].having is .Some(h) { having = .Some(h.grouped(count)) }
+    q[0].having = .None
+    for i in 0..q[0].values.len() { q[0].values[i] = q[0].values[i].grouped(count) }
+    for i in 0..q[0].sort.len() { if q[0].sort[i].by is .Value { program } { q[0].sort[i].by = .Value { program: program.grouped(count) } } }
     let marks: Vec<Vec<types.Value>> = []
     for set in g.sets {
         let row: Vec<types.Value> = []
@@ -368,7 +494,7 @@ priv fn Query.read_groups(mut q: Query, mut t: expr.Tree, g: expr.Grouping, move
     if g.sets.is_empty() { marks.push(Vec.filled<types.Value>(g.asks.len(), .Int4(0))) }
     let from = steps.len() - 1
     steps.push(.Group { group: Group { from, by, sets: g.sets.clone(), marks, carried, read, totals, having } })
-    q.source = .Steps { steps: Steps.of(move steps, mut t, set)? }
+    steps
 }
 
 fn found_at(columns: [expr.Place], x: expr.Place) -> expr.Place {
