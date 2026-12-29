@@ -195,6 +195,8 @@ None right now.
 - done when: with the disk full at any write, nothing traps or is lost, reads, commits, rollbacks and deletes still work, a restart works, and changes go on once there's room.
 - note: works; `docs/storage.md`, "Disk space" (R16, R32 to R36), and `room.blood`. A change calls `Store.start(rank)` first and `done` after. `Stop.NoRoom { rank }` means `make_room` on the writer thread, `HistoryFull { rank }` means `spill(rank)` on a helper; if those fail with a full disk it's `53100`. A new database takes 9 MB, and 11 after its first change (it was 1). One transaction can't delete more than 2 MB of old rows on a full disk. The crash sweeps take two to three times as long, because every opening writes zeros. Passed on Windows and Linux; waits for the Mac.
 
+- found 2026-12-29 by a random run (seed 700019): a new database whose disk was full before its files ever grew could refuse a delete with 30 slots free. The list of page numbers jumped to 1,024 with the first page, and that length says how many map pages a checkpoint may write. Now it's as long as the highest number ever used.
+
 ### S2-8d Replay looked for old versions that were gone
 - status: done
 - deps: S2-8b
@@ -1159,6 +1161,14 @@ After step 6. No benchmarks and no connection tests before it.
 - deps: S0-B
 - do: `std.sys.Fs` can't tell how much room is left on a disk (anomalyco/blood#3692). Add it in our fork, and warn once less than a settable part is free.
 - done when: the server warns before a file can't grow, tested with a pretend disk that fills up, on Windows, Linux and the Mac.
+
+### S2-8f Pages that stay nearly empty
+- status: todo
+- deps: S2-8b
+- do: a page that's nearly empty is merged with the one beside it only if that one is in memory and changed pages have room just then (`Store.try_tidy`). Otherwise nobody tries again, and `VACUUM` does nothing. In a table four times the size of the cache, 26 rows of 2,535 were left after a delete, all cleaned up, and they kept 499 of 513 pages. With the whole table in memory the pages went. Nothing is lost, and new rows with keys in between use them, but the file doesn't get room for others.
+- why it matters: a job queue, a table of sessions or a log with a retention time adds rows at the end and deletes them at the front, all day. If such a table is larger than the cache and its pages don't come back, the file grows for ever though the table stays small. First measure exactly that, then remember which pages were passed over and merge them when there's time.
+- to see it: in `pkg/store/full_tests.blood`, "however many pages there are or were, a disk that gets full leaves room for deletes" has memory for the whole table (`40 * MIN_FRAMES`). With `2 * MIN_FRAMES` it fails at `s.pages() < most / 4`.
+- done when: deleting nearly all of a table many times the size of the cache frees nearly all its pages, on a full disk too, without slowing down who deletes.
 
 ### S4-1j Cleaning that meets a damaged page
 - status: todo
