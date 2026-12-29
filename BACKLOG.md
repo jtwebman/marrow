@@ -1215,6 +1215,12 @@ After step 6. No benchmarks and no connection tests before it.
 - do: cleaning up after a commit that needs a page damaged for good waits for the next opening. Find out what it does while the database is open, and test it.
 - done when: one damaged page costs only its own rows and room, and cleaning goes on with everything else.
 
+### S2-8j `Store.trace` that knows the transaction's own changes
+- status: todo (after 0.2.0)
+- deps: S6-7
+- `Store.trace` finds where a row went since a snapshot, and passes over the caller's own changes. So a statement mustn't ask it about a row that its transaction has changed itself before: it would get the row as it was before that. Three places got that wrong before 0.2.0: `UPDATE` and `DELETE`, `MERGE`, and `SELECT .. FOR UPDATE`. Now each of them makes sure of it, some by a check and some because it can't happen.
+- done when: the caller tells its transaction, and trace gives the newest version if that's the transaction's own from an earlier step; no caller has to know; and a test for each kind of statement that comes to such a row fails if trace doesn't do it.
+
 ### S2-8g A store that checks itself in tests
 - status: todo
 - deps: S2-8b
