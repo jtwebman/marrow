@@ -27,6 +27,7 @@ import join_scripts
 import rows_scripts
 import record_scripts
 import grant_scripts
+import key_scripts
 import lock_scripts
 import merge_scripts
 import moved_scripts
@@ -642,6 +643,7 @@ KINDS = {
     "whole": (whole_scripts, 2),
     "windows": (window_scripts, 3),
     "boxes": (box_scripts, 2),
+    "keys": (key_scripts, 2),
 }
 
 
