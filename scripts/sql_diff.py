@@ -50,6 +50,7 @@ import window_scripts
 import enum_scripts
 import system_scripts
 import types_diff
+from answering import is_lost
 from types_diff import read, write
 
 TEXT = "long " * 1200
@@ -1630,7 +1631,7 @@ def main():
         script.append(esc(spelled_out(unesc(x), a, named)))
         said += a + "\n"
         i += 1
-        if skip:
+        if skip and not is_lost(b):
             counts["after a difference that's allowed"] += 1
             continue
         counts["same error" if a.startswith("err") else "same answer"] += 1
@@ -1640,7 +1641,7 @@ def main():
         if alike(statement, a, b):
             continue
         # What we can't do yet may differ, and so may everything after it.
-        reason = allowed(statement, a, b, said, "\n".join(script))
+        reason = "" if is_lost(b) else allowed(statement, a, b, said, "\n".join(script))
         if reason:
             skipped[reason] += 1
             reads = reason not in (USED_UP, THROWN_AWAY) and (reason in ("a mistake without its place", IN_PIECES) or statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script))

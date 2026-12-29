@@ -16,6 +16,6 @@ exec scripts/linux.sh bash -c '
   mkdir -p build
   blood pkg fetch
   blood build ddl_diff.main -o build/ddl_diff
-  build/ddl_diff < /tmp/cases > /tmp/ours
+  python3 scripts/answering.py /tmp/cases /tmp/ours build/ddl_diff
   python3 scripts/spell_diff.py "${3:-compare}" /tmp/cases /tmp/stock /tmp/ours ${4:-} >&3
 ' _ "${1:-1}" "${2:-3000}" "${3:-}" "${4:-}"
