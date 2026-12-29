@@ -34,9 +34,18 @@ pub async fn checked() -> Result<Vec<String>, Any> {
 async fn schema() {
     migrate().await;
     step("migrate again", sqlx_tool(&["migrate", "run"])).await;
-    step("migrate info", sqlx_tool(&["migrate", "info"])).await;
+    step("migrate info", async { Ok(tool("sqlx", &["migrate", "info"])?.lines().map(String::from).collect()) }).await;
     step("queries checked while compiling", checked()).await;
-    step("sqlx prepare", async { tool("cargo", &["sqlx", "prepare", "--", "--features", "checked"]).map(|_| vec![]) }).await;
+    step("sqlx prepare", async {
+        tool("cargo", &["sqlx", "prepare", "--", "--features", "checked"])?;
+        let mut files: Vec<_> = std::fs::read_dir(".sqlx")?.filter_map(|d| d.ok()).map(|d| d.path()).collect();
+        files.sort();
+        let mut found = vec![];
+        for f in files {
+            found.extend(std::fs::read_to_string(f)?.lines().map(String::from));
+        }
+        Ok(found)
+    }).await;
     step("migrate revert", sqlx_tool(&["migrate", "revert", "--target-version", "0"])).await;
     step("a type that sqlx doesn't know", async {
         let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;

@@ -1,7 +1,7 @@
 import { cpSync, rmSync } from 'node:fs';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Prisma, PrismaClient } from './generated/client.ts';
-import { code, main, show, step, tool } from './steps.mjs';
+import { code, main, show, showText, step, tool } from './steps.mjs';
 
 const open = (max) => new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL, max }) });
 
@@ -185,10 +185,13 @@ main({
 
   async tools() {
     process.env.SCHEMA = 'schema2.prisma';
-    await step('prisma migrate status', () => prisma('migrate', 'status'));
+    await step('prisma migrate status', () => showText(prisma('migrate', 'status').replace(/127\.0\.0\.1:\d+/g, 'the server')));
     await step('prisma migrate dev', () => prisma('migrate', 'dev'));
-    await step('prisma db push', () => prisma('db', 'push'));
-    await step('prisma db pull', () => prisma('db', 'pull', '--print'));
+    await step('prisma db push', () => {
+      prisma('db', 'push');
+      showText(prisma('db', 'pull', '--print'));
+    });
+    await step('prisma db pull', () => showText(prisma('db', 'pull', '--print')));
   },
 
   async schema() {
@@ -197,15 +200,18 @@ main({
     process.env.MIGRATIONS = 'migrations';
     await step('prisma migrate deploy, one more', () => prisma('migrate', 'deploy'));
     await step('prisma migrate deploy, nothing to do', () => prisma('migrate', 'deploy'));
-    await step('prisma migrate status', () => prisma('migrate', 'status'));
+    await step('prisma migrate status', () => showText(prisma('migrate', 'status').replace(/127\.0\.0\.1:\d+/g, 'the server')));
     process.env.SCHEMA = 'schema2.prisma';
     await step('prisma migrate dev, nothing to do', () => prisma('migrate', 'dev'));
-    await step('prisma db pull', () => prisma('db', 'pull', '--print'));
+    await step('prisma db pull', () => showText(prisma('db', 'pull', '--print')));
     await step('prisma db push, nothing to do', () => prisma('db', 'push'));
     await step('prisma migrate reset', () => prisma('migrate', 'reset', '--force'));
     process.env.SCHEMA = 'schema.prisma';
     await step('prisma db push, forced', () => prisma('db', 'push', '--force-reset'));
     process.env.SCHEMA = 'schema2.prisma';
-    await step('prisma db push, a new column', () => prisma('db', 'push'));
+    await step('prisma db push, a new column', () => {
+      prisma('db', 'push');
+      showText(prisma('db', 'pull', '--print'));
+    });
   },
 });

@@ -168,7 +168,8 @@ main({
     await step('migrate to the latest', () => migrated(migrator.migrateToLatest()));
     await step('migrate again with nothing to do', () => migrated(migrator.migrateToLatest()));
     await step('list the migrations', () => migrator.getMigrations());
-    await step('introspection.getSchemas', () => db.introspection.getSchemas());
+    // Marrow keeps large values elsewhere, so it has no pg_toast.
+    await step('introspection.getSchemas', async () => show((await db.introspection.getSchemas()).map((s) => s.name).filter((n) => n !== 'pg_toast').sort()));
     await step('introspection.getTables', async () => show(await db.introspection.getTables()));
     await step('migrate down', () => migrated(migrator.migrateDown()));
   },

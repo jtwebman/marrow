@@ -1058,6 +1058,13 @@ Before step 5, because everything should work before we test connections and spe
 - note: `dotnet ef database update` and `Migrate()` of Entity Framework Core (Npgsql) send one before the first migration, in a transaction that has begun with READ COMMITTED, so no migration of theirs runs without it: `DO $EFHistory$ BEGIN IF pg_catalog.to_regclass('"__EFMigrationsHistory"') IS NULL THEN BEGIN CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (migration_id character varying(150) NOT NULL, product_version character varying(32) NOT NULL, CONSTRAINT pk___ef_migrations_history PRIMARY KEY (migration_id)); EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL; END; PERFORM 1 FROM pg_catalog.pg_class LIMIT 1; END IF; END $EFHistory$`.
 - done when: `compat/efcore` gives the same as stock, and random blocks do too.
 
+### S6-14e `pg_stat_activity`
+- status: todo
+- deps: S6-14
+- do: who is connected, since when, from where, as what application, in which state and with which query, seen by others as rights allow. What a session is doing is only known to the thread that serves it (`Seat` in `pkg/front/host.blood`), so it needs a list that all threads can read, kept without slowing down small queries, with the memory for query texts counted. Until then it's `0A000`: no rows that are made up.
+- note: Laravel's `php artisan db:show` counts its rows and fails without it, with and without `--counts`.
+- done when: `compat/laravel` gives the same as stock, and with many clients on many threads each row is what that client is doing or just did.
+
 ### S6-14b `ltree`: paths in a tree
 - status: todo
 - deps: S6-4, S4-3g
