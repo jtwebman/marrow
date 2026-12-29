@@ -128,8 +128,45 @@ ACCESS = [
     "select pg_backend_pid() > 0, pg_postmaster_start_time() < now(), pg_conf_load_time() <= now(), txid_current_if_assigned()", "begin", "select txid_current() = txid_current()", "select txid_current_if_assigned() = txid_current()", "commit",
 ]
 
+# Who sees what. ann owns it, bob belongs to ann, carl belongs to the group but doesn't inherit, dora does, and eve is nobody.
+OWNED = ["create role ann", "create role bob in role ann", "create role team", "create role carl noinherit in role team", "create role dora in role team", "create role eve",
+    "grant create on schema public to ann", "create schema app authorization ann", "set session authorization ann",
+    "create table t (id serial primary key, a int unique check (a > 0), b text not null)", "create table u (x int constraint ux references t, y int references t (a) on delete cascade, z int)", "create table app.t (id int primary key, a int)",
+    "create view v as select id, a from t where b is not null", "create view w as select v.id, u.x from v join u on u.x = v.id", "create view app.v as select a from app.t with check option",
+    "create sequence s", "create policy p on t for select to team using (id > 1)", "create policy q on t as restrictive for update to eve, bob using (id > 1) with check (a < 5)", "create policy r on u with check (z < 5)"]
+SEES = [f"select {what} from information_schema.{view} where {where} order by {by}" for view, what, where, by in (
+    ("tables", "table_schema, table_name, table_type, is_insertable_into", "table_schema in ('public', 'app')", "1, 2"),
+    ("columns", "table_schema, table_name, column_name, column_default, is_nullable, is_updatable", "table_schema in ('public', 'app')", "1, 2, 3"),
+    ("views", "table_schema, table_name, view_definition is null, check_option, is_updatable, is_insertable_into", "table_schema in ('public', 'app')", "1, 2"),
+    ("sequences", "sequence_schema, sequence_name", "sequence_schema in ('public', 'app')", "1, 2"),
+    ("schemata", "schema_name, schema_owner", "schema_name in ('public', 'app')", "1"),
+    ("table_constraints", "table_schema, table_name, constraint_type, count(*)", "table_schema in ('public', 'app') group by 1, 2, 3", "1, 2, 3"),
+    ("check_constraints", "constraint_schema, check_clause", "constraint_schema in ('public', 'app')", "1, 2"),
+    ("referential_constraints", "constraint_name, unique_constraint_name, delete_rule", "constraint_schema in ('public', 'app')", "1"),
+    ("key_column_usage", "constraint_name, table_schema, table_name, column_name, ordinal_position, position_in_unique_constraint", "constraint_schema in ('public', 'app')", "1, 2, 3, 4"),
+    ("constraint_column_usage", "constraint_name, table_schema, table_name, column_name", "constraint_schema in ('public', 'app') and constraint_name !~ 'not_null'", "1, 2, 3, 4"),
+    ("constraint_table_usage", "constraint_name, table_schema, table_name", "constraint_schema in ('public', 'app')", "1, 2, 3"),
+    ("table_privileges", "grantor, grantee, table_schema, table_name, privilege_type, is_grantable, with_hierarchy", "table_schema in ('public', 'app')", "1, 2, 3, 4, 5"),
+    ("column_privileges", "grantor, grantee, table_schema, table_name, column_name, privilege_type, is_grantable", "table_schema in ('public', 'app')", "1, 2, 3, 4, 5, 6"),
+    ("role_table_grants", "grantor, grantee, table_schema, table_name, privilege_type, is_grantable", "table_schema in ('public', 'app')", "1, 2, 3, 4, 5"),
+    ("role_column_grants", "grantor, grantee, table_schema, table_name, column_name, privilege_type", "table_schema in ('public', 'app')", "1, 2, 3, 4, 5, 6"),
+    ("view_table_usage", "view_schema, view_name, table_schema, table_name", "view_schema in ('public', 'app')", "1, 2, 3, 4"),
+    ("view_column_usage", "view_schema, view_name, table_schema, table_name, column_name", "view_schema in ('public', 'app')", "1, 2, 3, 4, 5"),
+    ("applicable_roles", "grantee, role_name, is_grantable", "role_name !~ '^pg_'", "1, 2"),
+    ("enabled_roles", "role_name", "role_name !~ '^pg_'", "1"))] + [
+    "select schemaname, tablename, policyname, permissive, roles, cmd, qual, with_check from pg_policies order by 1, 2, 3",
+    "select schemaname, viewname, viewowner from pg_views where schemaname in ('public', 'app') order by 1, 2",
+    "select groname, array(select rolname from pg_roles where oid = any (grolist) order by 1) from pg_group where groname !~ '^pg_' order by 1"]
+EVERYONE = [x for who in ("ann", "bob", "carl", "dora", "eve") for x in [f"set session authorization {who}"] + SEES]
+GIVEN = ["reset session authorization", "grant select on t to team", "grant insert, delete on u to team with grant option", "grant select (a), update (a, b) on t to eve with grant option", "grant references (x) on u to public", "grant select on v to eve", "grant update on w to public",
+    "grant usage on schema app to team", "grant select on app.v to team", "grant usage on sequence s to team", "grant ann to dora with admin option"]
+TAKEN = ["reset session authorization", "revoke select on t from team", "revoke grant option for insert on u from team", "revoke select (a) on t from eve", "revoke update on w from public", "revoke select on v from eve", "revoke usage on schema app from team",
+    "revoke usage on sequence s from team", "revoke ann from bob", "revoke trigger, truncate on t from ann"]
+LEFT = ["reset session authorization", "revoke all on t from ann", "revoke all on u, v from ann, team, eve, public", "revoke team from dora"]
+
 CHOSEN = [
     SETTINGS, SIZES, ACCESS,
+    OWNED + SEES + EVERYONE + GIVEN + SEES + EVERYONE + TAKEN + EVERYONE + LEFT + EVERYONE,
     MADE + QUESTIONS,
     MADE + [TYPED] + LINKED + SEEN + VIEWS,
     MADE[:6] + CHANGES,
