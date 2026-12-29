@@ -30,23 +30,42 @@ pub async fn checked() -> Result<Vec<String>, Any> {
     Ok(tool("target/debug/checked", &[])?.lines().map(String::from).collect())
 }
 
+async fn types_of(pool: &sqlx::PgPool, table: &str, columns: &[&str]) -> Result<Vec<String>, Any> {
+    let mut found = vec![];
+    for column in columns {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("select {column} from {table}"))).fetch_one(pool).await?;
+        found.push(format!("{column} {}", sqlx::TypeInfo::name(sqlx::Column::type_info(&sqlx::Row::columns(&row)[0]))));
+    }
+    Ok(found)
+}
+
 /// What sqlx and its tool ask about the tables.
 async fn schema() {
     migrate().await;
     step("migrate again", sqlx_tool(&["migrate", "run"])).await;
-    step("migrate info", sqlx_tool(&["migrate", "info"])).await;
+    step("migrate info", async { Ok(tool("sqlx", &["migrate", "info"])?.lines().map(String::from).collect()) }).await;
     step("queries checked while compiling", checked()).await;
-    step("sqlx prepare", async { tool("cargo", &["sqlx", "prepare", "--", "--features", "checked"]).map(|_| vec![]) }).await;
+    step("sqlx prepare", async {
+        tool("cargo", &["sqlx", "prepare", "--", "--features", "checked"])?;
+        let mut files: Vec<_> = std::fs::read_dir(".sqlx")?.filter_map(|d| d.ok()).map(|d| d.path()).collect();
+        files.sort();
+        let mut found = vec![];
+        for f in files {
+            found.extend(std::fs::read_to_string(f)?.lines().map(String::from));
+        }
+        Ok(found)
+    }).await;
     step("migrate revert", sqlx_tool(&["migrate", "revert", "--target-version", "0"])).await;
     step("a type that sqlx doesn't know", async {
         let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
         sqlx::raw_sql(include_str!("../../shared/own-types.sql")).execute(&pool).await?;
-        let mut found = vec![];
-        for column in ["state", "states", "home", "many", "length"] {
-            let row = sqlx::query(sqlx::AssertSqlSafe(format!("select {column} from owned"))).fetch_one(&pool).await?;
-            found.push(format!("{column} {}", sqlx::TypeInfo::name(sqlx::Column::type_info(&sqlx::Row::columns(&row)[0]))));
-        }
-        Ok(found)
+        types_of(&pool, "owned", &["state", "states", "many"]).await
+    })
+    .await;
+    step("composite types and ranges", async {
+        let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+        sqlx::raw_sql(include_str!("../../shared/own-shapes.sql")).execute(&pool).await?;
+        types_of(&pool, "shaped", &["home", "length"]).await
     })
     .await;
 }

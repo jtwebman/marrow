@@ -2,6 +2,8 @@ package main
 
 import (
 	"os"
+	"slices"
+	"strings"
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -55,11 +57,14 @@ func schema(db *gorm.DB) {
 	})
 	Step("migrator, tables", func() error {
 		tables, err := m.GetTables()
+		slices.Sort(tables)
 		Show(tables)
 		return err
 	})
 	Step("migrator, columns", func() error {
 		columns, err := m.ColumnTypes(&Post{})
+		// GORM asks without ORDER BY, and stock doesn't always give them in the table's order either.
+		slices.SortFunc(columns, func(a, b gorm.ColumnType) int { return strings.Compare(a.Name(), b.Name()) })
 		for _, c := range columns {
 			null, _ := c.Nullable()
 			key, _ := c.PrimaryKey()

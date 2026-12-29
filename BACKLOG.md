@@ -76,7 +76,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 ### S4-1o Notice clients that vanished
 - status: todo
 - deps: S4-1
-- found (2026-12-29): the server never turns on TCP keepalive, as Postgres always does. A client whose computer or network goes away in a transaction keeps its locks until the server restarts, unless `idle_in_transaction_session_timeout` is set. macOS also loses the news of some ordinary leaves: 21 of 400 in plain Python without Marrow, when a client closed with data still on its way. Linux lost none of 400.
+- found (2026-12-29): the server never turns on TCP keepalive, as Postgres always does. A client whose computer or network goes away in a transaction keeps its locks until `transaction_timeout` ends it, 10 minutes unless set otherwise; that works, also with a client that's really gone (measured with a limit of 4 s: free after 4.1 s at most). Outside a transaction nothing ends its connection, so it takes one of the `--connections` until the server stops, unless `idle_session_timeout` is set. macOS also loses the news of some ordinary leaves: 21 of 400 in plain Python without Marrow, when a client closed with data still on its way. Linux lost none of 400.
 - do: `SO_KEEPALIVE` on each connection, and `tcp_keepalives_idle`, `_interval`, `_count` and `tcp_user_timeout` as in Postgres. Blood's `std.sys.Net` can't set these, so that comes first, in Blood.
 - done when: a client whose packets are dropped (a firewall rule in the Linux box) is gone after the time that was set, and its locks with it.
 
@@ -987,6 +987,12 @@ Before step 5, because everything should work before we test connections and spe
 - do: `OVER`, `WINDOW`, every frame, and the built-in functions.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with partitions that don't fit in memory.
 
+### S6-10h Composite types and ranges
+- status: todo
+- deps: S6-10
+- do: `CREATE TYPE .. AS (..)` as the type of columns, parameters and arrays, and the ranges, also with `CREATE TYPE .. AS RANGE`. Both are `0A000` until then. The type of a table's rows is in the system tables already, but has no array type of its own.
+- done when: the step "composite types and ranges" of `compat/pgx`, `npgsql`, `tokio-postgres` and `sqlx` gives the same as stock, and random values do too.
+
 ### S6-12 Serializable
 - status: todo
 - deps: S6-4
@@ -1070,6 +1076,13 @@ Before step 5, because everything should work before we test connections and spe
 - do: anonymous blocks in PL/pgSQL, properly: variables, IF, loops, PERFORM, INTO, EXECUTE, RAISE, blocks with EXCEPTION, each a savepoint. Nothing that only knows one tool's text. Until then `DO` is `0A000`.
 - note: `dotnet ef database update` and `Migrate()` of Entity Framework Core (Npgsql) send one before the first migration, in a transaction that has begun with READ COMMITTED, so no migration of theirs runs without it: `DO $EFHistory$ BEGIN IF pg_catalog.to_regclass('"__EFMigrationsHistory"') IS NULL THEN BEGIN CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (migration_id character varying(150) NOT NULL, product_version character varying(32) NOT NULL, CONSTRAINT pk___ef_migrations_history PRIMARY KEY (migration_id)); EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL; END; PERFORM 1 FROM pg_catalog.pg_class LIMIT 1; END IF; END $EFHistory$`.
 - done when: `compat/efcore` gives the same as stock, and random blocks do too.
+
+### S6-14e `pg_stat_activity`
+- status: todo
+- deps: S6-14
+- do: who is connected, since when, from where, as what application, in which state and with which query, seen by others as rights allow. What a session is doing is only known to the thread that serves it (`Seat` in `pkg/front/host.blood`), so it needs a list that all threads can read, kept without slowing down small queries, with the memory for query texts counted. Until then it's `0A000`: no rows that are made up.
+- note: Laravel's `php artisan db:show` counts its rows and fails without it, with and without `--counts`.
+- done when: `compat/laravel` gives the same as stock, and with many clients on many threads each row is what that client is doing or just did.
 
 ### S6-14b `ltree`: paths in a tree
 - status: todo
