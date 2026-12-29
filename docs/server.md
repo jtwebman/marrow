@@ -45,7 +45,7 @@ psql "host=192.168.1.20 dbname=app user=ann"
 - **`GRANT` and `REVOKE` work as in Postgres** for tables, their columns, sequences, schemas, types, domains and the database, also for `ALL TABLES IN SCHEMA`, with `WITH GRANT OPTION`, `GRANTED BY`, `CASCADE` and `PUBLIC`. So does `ALTER DEFAULT PRIVILEGES`. `relacl` and its like show the rights, and `has_table_privilege` and its like answer by them.
 - **Where rights differ from Postgres:**
   - Rights on Postgres's own tables, schemas (`public` aside) and types, on functions, on system columns such as `ctid`, on a sequence's columns and on the type of a table's rows can't be changed (`0A000`).
-  - If you revoke a right on a table that you may not revoke, you're warned once, not once more for each column. If you may revoke only some, `REVOKE ALL` revokes those, where Postgres can refuse with `permission denied for column "tableoid"`.
+  - If you revoke a right on a table that you may not revoke, you're warned once, not once more for each column. If you may revoke only some, `REVOKE ALL` revokes those. Postgres can refuse both with `permission denied for column "tableoid"`.
   - `ALTER DEFAULT PRIVILEGES` can leave the owner of new objects no rights at all. Postgres then gives them the usual ones.
   - All settings of a user, a database or `ALL` together take at most 64 KB (`54000`).
   - Two sessions that change the rights on one object wait for each other. In Postgres the second one can fail with `tuple concurrently updated`.
