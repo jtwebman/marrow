@@ -1292,6 +1292,7 @@ def allowed(statement, a, b, before, script):
         return "a hint about a name that can't be used there"
     if a.startswith("err\t42803\tsubquery uses ungrouped column") and b.startswith("err\t42803"):
         return "other words for a column that isn't grouped"
+    head = lambda x: re.sub(r":character(?: varying)?\(\d+\)|:character varying(?=\t|$)|:bpchar", ":", x.split("\t|")[0])
     if re.search(r"\b(union|intersect|except)\b", statement) and head(a) == head(b) and (a.split("\t|")[1:] == b.split("\t|")[1:] or "order by" not in outermost(statement) and rows_sorted(a)[1:] == rows_sorted(b)[1:]):
         return "the length of a type if only one side of a UNION is left"
     if " on conflict" in statement:
