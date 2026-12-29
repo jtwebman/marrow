@@ -7,23 +7,25 @@ types_diff.py compare CASES STOCK OURS report every difference
 types_diff.py sample COUNT CASES STOCK OURS
                                        print at most COUNT questions of each sort with stock's answers, for the repo
 """
+import ipaddress
 import random
 import struct
 import sys
 from collections import Counter
 from datetime import datetime, timedelta
 
-TYPES = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid date time interval bytea".split()
+TYPES = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid date time interval bytea inet cidr".split()
+NETS = ("inet", "cidr")
 NUMBERS = "int2 int4 int8 numeric float8 float4".split()
 TEXTS = ("text", "varchar", "bpchar")
 OID = dict(bool=16, int2=21, int4=23, int8=20, float8=701, numeric=1700, text=25, varchar=1043, bpchar=1042,
            timestamp=1114, timestamptz=1184, uuid=2950, float4=700, oid=26, name=19, char=18, xid=28,
-           date=1082, time=1083, interval=1186, bytea=17, json=114, jsonb=3802)
+           date=1082, time=1083, interval=1186, bytea=17, json=114, jsonb=3802, inet=869, cidr=650)
 ARRAY_OID = dict(_bool=1000, _int2=1005, _int4=1007, _int8=1016, _float8=1022, _numeric=1231, _text=1009, _varchar=1015, _bpchar=1014,
                  _timestamp=1115, _timestamptz=1185, _uuid=2951, _float4=1021, _oid=1028, _name=1003, _char=1002, _xid=1011,
-                 _date=1182, _time=1183, _interval=1187, _bytea=1001, _json=199, _jsonb=3807)
+                 _date=1182, _time=1183, _interval=1187, _bytea=1001, _json=199, _jsonb=3807, _inet=1041, _cidr=651)
 # Arithmetic with the others is compared by expr_diff.py.
-PLAIN = [t for t in TYPES if t[:4] not in ("date", "time", "inte")]
+PLAIN = [t for t in TYPES if t[:4] not in ("date", "time", "inte") and t not in NETS]
 TIMES = {("date", "timestamp"), ("date", "timestamptz"), ("timestamp", "date"), ("timestamptz", "date"), ("timestamp", "time"), ("timestamptz", "time"), ("time", "interval"), ("interval", "time"),
          ("time", "time"), ("interval", "interval")}
 ZONES = ["UTC", "EST5EDT4,M3.2.0,M11.1.0", "<+0530>-5:30", "-3", "AAA-10BBB,M10.1.0,M4.1.0/3", "XXX3YYY2,J60/0,300",
@@ -128,7 +130,14 @@ EDGES["interval"] = [
     "1.3 years 1.3 mons", "0.7 weeks", "0.123456789 days", "0.33 mon", "6.4 weeks", "1 day 0.5", "1 mon 0.5", "\u00e9", "1 \u00e9", "1 day\x01"]
 EDGES["bytea"] = ["", " ", "abc", "\\x", "\\x0", "\\x00", "\\x0aFf", "\\X0a", "\\x0g", "\\xg0", "\\x 0a 0b ", "\\x0 a", "\\x0a\n0b\t", "\\x0a\v0b", "\\x\u00e9", "\\x0\u00e9", "\\", "\\\\", "\\\\\\", "\\0", "\\00", "\\000", "\\001", "\\377", "\\400", "\\378", "\\387",
                   "a\\101b", "\\1234", "\u00e9", "a\\", "a\\b", "\\x" + "ab" * 40, " \\x00", "x00", "\x01\x7f", "'\"", "\\xx"]
-LETTERS = {"bool": "truefalsyno10 ", "uuid": "0123456789abcdefABCDEF-{} g", "text": "ab é'\\\t", "varchar": "ab é日", "bpchar": "ab é日 ",
+EDGES["inet"] = EDGES["cidr"] = (
+    "1.2.3.4 1.2.3.4/24 1.2.3.0/24 1.2.3 1.2.3/24 1.2 1 10 10/8 10/7 10/15 10/16 10/24 10.1/16 192.168 192.168.1 128 223 224 224/8 224.0 224.1 225 239 240 255 127 1.2.3.4/32 1.2.3.4/33 1.2.3.4/0 0/0 0.0.0.0/0 0 "
+    "1.2.3.4/ 01.02.03.04 1.2.3.256 1.2.3.4.5 1..2 .1.2 1.2.3. 1.2.3.4/024 1.2.3.4/a 1.2.3.4/24a 0x0a 0x0a01 0x0a0b0c0d 0x0a0b0c0d0e 0xa 0x 0xg 0x0a/8 0X0a0b 0x0a0b.1 0x0a0b0c0 0x/8 1.2.3.4/255.255.255.0 a 1.2.3.4/+8 1.2.3.4/-1 "
+    "0000001.2.3.4 1.0000002.3.4 300 1.2.3.4x 1.2.3.4/32/8 255.255.255.255/31 255.255.255.254/31 :: ::1 ::/0 ::1/128 ::1/129 ::1/64 1:2:3:4:5:6:7:8 1:2:3:4:5:6:7:8:9 1:2:3:4:5:6:7 1::8 1:2:: ::1:2 1::2::3 :1 1: : ::: :::: 1::2:/64 1:2:/64 "
+    "ABCD:ef01:: 12345:: 00001:: 0001:: ::1.2.3.4 ::ffff:1.2.3.4 ::ffff:1.2.3.4/96 ::ffff:1.2.3 ::ffff:1.2.3.4.5 ::ffff:1.2.3.256 ::ffff:01.2.3.4 1:2:3:4:5:6:1.2.3.4 1:2:3:4:5:6:7:1.2.3.4 1:2:3:4:5:6:7:8.1 ::1.2.3.4:5 g:: ::1%eth0 [::1] ::1/ ::1/a "
+    "::1/064 2001:db8::/32 2001:db8::1/32 2001:db8:0:0:1:0:0:1 2001:0:0:1:0:0:0:1 1:0:2:3:4:5:6:7 0:0:0:0:0:0:1:2 ::5:0:0 ::ffff:0:0 ::ffff:0:1.2.3.4 1:2:3:4:5:6:7:: ::2:3:4:5:6:7:8 1:2:3:4:5:6:7:8:: ::1:2:3:4:5:6:7:8 1:2:3:4::5:6:7:8 fe80::1/10 fe80::/10 "
+    "::0.0.0.1 ::0.1.0.0 ::1.0 0::0/00 ::/+1 ::ffff:1.2.3.4/33 ::0.0.1.2 1.2.3.4\u00e9 ::1.2.3.4/ ::1.2.3./8 ::1.2..4 ::1. ::1.2.3.4/0 ::1.2.3.0/120 1::1.2.3.4 1:2:3:4:5::1.2.3.4 1:2:3:4:5:6::1.2.3.4 1:0:0:0:0:0:0:0 0:0:0:1:0:0:0:0 0:0:1:0:0:0:0:0").split() + ["", " "]
+LETTERS = {"inet": "0123456789abcdef.:/x ", "cidr": "0123456789abcdef.:/x ", "bool": "truefalsyno10 ", "uuid": "0123456789abcdefABCDEF-{} g", "text": "ab é'\\\t", "varchar": "ab é日", "bpchar": "ab é日 ",
            "timestamp": "0123456789-/.: +TZapmbcjJdBC", "timestamptz": "0123456789-/.: +TZapmbcjJdBC",
            "date": "0123456789-/.: +TZapmbcjJdBC", "time": "0123456789-.: +TZapmst", "interval": "0123456789-.: +PTYMDHSWdayshmonw@", "bytea": "\\x0123789abfg "}
 
@@ -232,6 +241,25 @@ def interval_text(r):
     return " ".join(parts)
 
 
+def net_text(r, t):
+    """Few different bytes, so that two of them are often in each other's network."""
+    v6 = r.random() < 0.5
+    size = 16 if v6 else 4
+    b = bytes(r.choice([0, 0, 0, 1, 1, 255, r.randint(0, 255)]) for _ in range(size))
+    bits = r.choice([8 * size, 8 * size, r.randint(0, 8 * size), 8 * r.randint(0, size)])
+    if t == "cidr" and r.random() < 0.95:
+        b = (int.from_bytes(b, "big") >> (8 * size - bits) << (8 * size - bits)).to_bytes(size, "big")
+    if not v6:
+        s = ".".join(map(str, b))
+        if r.random() < 0.15:
+            s = ".".join(s.split(".")[:r.randint(1, 4)])
+        elif t == "cidr" and r.random() < 0.05:
+            s = "0x" + b.hex()[:r.randint(1, 8)]
+    else:
+        s = r.choice([lambda: str(ipaddress.ip_address(b)), lambda: ":".join(b[i:i + 2].hex() for i in range(0, 16, 2)), lambda: ":".join("%x" % (b[i] * 256 + b[i + 1]) for i in range(0, 12, 2)) + ":" + ".".join(map(str, b[12:]))])()
+    return s + ("/%d" % bits if bits != 8 * size or r.random() < 0.2 else "")
+
+
 def value_text(r, t, clean=False):
     """A text for the type; `clean` ones are mostly valid."""
     if r.random() < (0.05 if clean else 0.2):
@@ -248,6 +276,8 @@ def value_text(r, t, clean=False):
         s = time_text(r) if r.random() < 0.3 else r.choice(["%02d:%02d:%02d.%s" % (r.randint(0, 23), r.randint(0, 59), r.randint(0, 60), digits(r, r.randint(0, 8))), time_text(r).split(" ")[-1]])
     elif t == "interval":
         s = interval_text(r)
+    elif t in NETS:
+        s = net_text(r, t)
     elif t == "bytea" and r.random() < 0.7:
         b = r.randbytes(r.randint(0, 9))
         s = "\\x" + b.hex() if r.random() < 0.6 else "".join(r.choice(["\\%03o" % x, "\\%03o" % x, "\\\\", "a", "\u00e9"]) for x in b)
@@ -270,7 +300,7 @@ def value_text(r, t, clean=False):
         for _ in range(r.randint(1, 3)):
             i = r.randint(0, len(s))
             s = r.choice([s[:i] + r.choice(letters) + s[i:], s[:i] + s[i + 1:], s[:i] + r.choice(letters) + s[i + 1:]])
-    if not clean:
+    if not clean and (t not in NETS or r.random() < 0.1):
         s = r.choice(SPACES) + s + r.choice(SPACES)
     return s
 
@@ -314,6 +344,11 @@ def binary(r, t):
         else:
             b = r.randbytes(size)
         return b if r.random() < 0.9 else r.randbytes(r.randint(0, 20))
+    if t in NETS:
+        v6 = r.random() < 0.5
+        b = bytes([r.choice([2, 3, 3, 0, 4]) if r.random() < 0.1 else 2 + v6, r.randint(0, 255) if r.random() < 0.1 else r.randint(0, 128 if v6 else 32), r.choice([0, 1, 1, 7]), r.randint(0, 20) if r.random() < 0.1 else 16 if v6 else 4])
+        b += bytes(r.choice([0, 0, 0, 1, 255]) for _ in range(16 if v6 else 4)) if t == "inet" or r.random() < 0.5 else bytes(16 if v6 else 4)
+        return b if r.random() < 0.9 else b[:r.randint(0, len(b))] + r.randbytes(r.randint(0, 2))
     if t == "numeric":
         n = r.randint(0, 6)
         sign = r.choice([0, 0, 0, 0x4000, 0x4000, 0xC000, 0xD000, 0xF000, 0x1000])
@@ -378,7 +413,7 @@ def make(seed, count):
         elif kind < 0.68:
             to = r.choice(TYPES)
             stores = (to in TEXTS + ("name",) or t in NUMBERS and to in NUMBERS or (t, to) in TIMES or t[:9] == to[:9] == "timestamp" or t in ("int2", "int4", "int8") and to == "oid"
-                      or t == "oid" and to in ("int4", "int8") or t in TEXTS and to == "char")
+                      or t == "oid" and to in ("int4", "int8") or t in TEXTS and to == "char" or t in NETS and to in NETS)
             ask("cast", t, to, typmod(r, to), 0 if stores and r.random() < 0.5 else 1, value_text(r, t if r.random() < 0.7 or t not in TEXTS else to, True))
         elif kind < 0.85:
             a, b = (r.choice(NUMBERS), r.choice(NUMBERS)) if r.random() < 0.95 else (r.choice(PLAIN), r.choice(PLAIN))
@@ -390,7 +425,7 @@ def make(seed, count):
             a = t
             if a == "xid":
                 a = "oid"
-            b = r.choice(NUMBERS) if a in NUMBERS else r.choice(["name", "text"]) if a in ("name", "text") else a
+            b = r.choice(NUMBERS) if a in NUMBERS else r.choice(["name", "text"]) if a in ("name", "text") else r.choice(NETS) if a in NETS else a
             x = value_text(r, a, True)
             ask("cmp", a, b, x, x if r.random() < 0.2 else value_text(r, b, True))
         else:
@@ -403,6 +438,8 @@ def make(seed, count):
                 t = r.choice(["int2", "int4", "int8", "numeric", "numeric", "numeric", "float4", "float8"])
             if t in ("name", "char") and how in ("min", "max"):
                 t = "text"  # as the binder casts it
+            if t == "cidr" and how in ("min", "max"):
+                t = "inet"
             if t == "time" and how in ("sum", "avg"):
                 t = "interval"
             values = [value_text(r, t, True) if r.random() < 0.9 else "<null>" for _ in range(r.randint(0, 6))]
@@ -464,10 +501,10 @@ def zones(seed, count):
 INPUT = dict(bool="boolin(%s)", int2="int2in(%s)", int4="int4in(%s)", int8="int8in(%s)", float8="float8in(%s)", numeric="numeric_in(%s,0,%d)",
              text="textin(%s)", varchar="varcharin(%s,0,%d)", bpchar="bpcharin(%s,0,%d)", timestamp="timestamp_in(%s,0,%d)", timestamptz="timestamptz_in(%s,0,%d)", uuid="uuid_in(%s)",
              float4="float4in(%s)", oid="oidin(%s)", name="namein(%s)", char="charin(%s)", xid="xidin(%s)", date="date_in(%s)", time="time_in(%s,0,%d)",
-             interval="interval_in(%s,0,%d)", bytea="byteain(%s)")
+             interval="interval_in(%s,0,%d)", bytea="byteain(%s)", inet="inet_in(%s)", cidr="cidr_in(%s)")
 SEND = dict(bool="boolsend", int2="int2send", int4="int4send", int8="int8send", float8="float8send", numeric="numeric_send", text="textsend",
             varchar="varcharsend", bpchar="bpcharsend", timestamp="timestamp_send", timestamptz="timestamptz_send", uuid="uuid_send", float4="float4send", oid="oidsend", name="namesend",
-            char="charsend", xid="xidsend", date="date_send", time="time_send", interval="interval_send", bytea="byteasend")
+            char="charsend", xid="xidsend", date="date_send", time="time_send", interval="interval_send", bytea="byteasend", inet="inet_send", cidr="cidr_send")
 
 
 def lit(s):
@@ -604,6 +641,9 @@ def compare(cases, stock, ours):
                 continue
             # Stock can't read the abbreviation of Guam, because it isn't all in upper case.
             if q.lower().endswith(" chst") and s.startswith("err\t22007") and o.startswith("ok"):
+                continue
+            # Stock lets an `inet` that leaves out bytes end in a dot: 10./8.
+            if f[1] in NETS and "./" in q and s.startswith("ok") and o.startswith("err\t22P02"):
                 continue
             bad.append("%s\n  zone  %s %s\n  stock %s\n  ours  %s" % (q[:300], zone, order, s[:400], o[:400]))
     for b in bad[:60]:

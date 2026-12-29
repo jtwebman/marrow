@@ -12,7 +12,7 @@ NOTICE = """// Postgres's operators, implicit casts, functions, and names: read 
 """
 
 # In the order of `types.ALL`, so that a type's place is its code.
-OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid int2vector oidvector date time interval bytea json jsonb regclass regtype regnamespace regproc pg_node_tree void".split()
+OURS = "bool int2 int4 int8 float8 numeric text varchar bpchar timestamp timestamptz uuid float4 oid name char xid int2vector oidvector date time interval bytea json jsonb inet cidr regclass regtype regnamespace regproc pg_node_tree void".split()
 # Then the arrays of them, in the same order, and `unknown`.
 OURS += ["_" + x for x in OURS] + ["unknown"]
 

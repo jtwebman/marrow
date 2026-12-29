@@ -28,6 +28,7 @@ import record_scripts
 import grant_scripts
 import lock_scripts
 import moved_scripts
+import network_scripts
 import prepared_scripts
 import regex_scripts
 import sequence_scripts
@@ -628,6 +629,7 @@ KINDS = {
     "enums": (enum_scripts, 2),
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
+    "networks": (network_scripts, 2),
     "grants": (grant_scripts, 2),
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),

@@ -1,0 +1,365 @@
+/// `inet` and `cidr`: an IPv4 or IPv6 address and how many of its bits name the network.
+namespace types
+
+/// The address stands at the top of the 128 bits, also a short one, so that masks work alike for both.
+@derive(Copy)
+pub struct Net {
+    pub hi: u64
+    pub lo: u64
+    pub bits: u8
+    pub v6: bool
+    pub is_cidr: bool
+}
+
+/// Compares as Postgres does, where a `cidr` equals the `inet` of the same address and mask.
+impl std.Eq for Net {
+    fn eq(a: Net, b: Net) -> bool { a.hi == b.hi && a.lo == b.lo && a.bits == b.bits && a.v6 == b.v6 }
+}
+
+pub fn Net.max_bits(n: Net) -> u64 { if n.v6 { 128 } else { 32 } }
+
+fn Net.of(n: Net) -> Type { if n.is_cidr { .Cidr } else { .Inet } }
+
+/// The first `count` of 64 bits.
+priv fn top_bits(count: u64) -> u64 { if count == 0 { 0 } else if count >= 64 { std.u64.MAX } else { std.u64.MAX << (64 - count) } }
+
+/// The first `count` bits of an address.
+fn Net.masked(n: Net, count: u64) -> (u64, u64) { (n.hi & top_bits(count), n.lo & top_bits(count.saturating_sub(64))) }
+
+/// The network alone, as a `cidr`.
+pub fn Net.network(n: Net) -> Net {
+    let (hi, lo) = n.masked(n.bits.to_u64())
+    Net { hi, lo, is_cidr: true, ..n }
+}
+
+fn Net.is_network(n: Net) -> bool { n.masked(n.bits.to_u64()) == (n.hi, n.lo) }
+
+/// IPv4 first; then by the bits that both name; the wider network first; then by the whole address.
+pub fn Net.cmp(a: Net, b: Net) -> std.Ordering {
+    if a.v6 != b.v6 { return a.v6.cmp(b.v6) }
+    let shared = std.num.min(a.bits, b.bits).to_u64()
+    let ((a_hi, a_lo), (b_hi, b_lo)) = (a.masked(shared), b.masked(shared))
+    if a_hi != b_hi { return a_hi.cmp(b_hi) }
+    if a_lo != b_lo { return a_lo.cmp(b_lo) }
+    if a.bits != b.bits { return a.bits.cmp(b.bits) }
+    if a.hi != b.hi { a.hi.cmp(b.hi) } else { a.lo.cmp(b.lo) }
+}
+
+// ---- text ----
+
+priv fn parse_net(text: str, is_cidr: bool) -> Net fails { Error } {
+    let of: Type = if is_cidr { .Cidr } else { .Inet }
+    let s: [u8] = text
+    let n = (if s.contains(':') { read_v6(s) } else { read_v4(s, is_cidr) }) ?? fail .BadText { of, text: told(text) }
+    if is_cidr && !n.is_network() { fail .Array { code: "22P02", message: "invalid cidr value: \"${told(text)}\"", detail: "Value has bits set to right of mask." } }
+    Net { is_cidr, ..n }
+}
+
+/// Decimal digits from `i`, up to `most`, or `.None` if there are none or it's more.
+priv fn read_number(s: [u8], mut i: u64, most: u64) -> Option<u64> {
+    if !is_digit(at(s, i)) { return .None }
+    let x: u64 = 0
+    while is_digit(at(s, i)) {
+        x = x * 10 + digit_value(at(s, i))
+        if x > most { return .None }
+        i += 1
+    }
+    .Some(x)
+}
+
+/// Some of the four bytes may be left out: for an `inet` those that the mask doesn't reach, for a `cidr` any of the last.
+priv fn read_v4(s: [u8], is_cidr: bool) -> Option<Net> {
+    let (address, count, i) = (0u64, 0u64, 0u64)
+    if is_cidr && at(s, 0) == '0' && lower(at(s, 1)) == 'x' {
+        i = 2
+        let digits: u64 = 0
+        while digit_value(at(s, i)) < 16 {
+            if digits == 8 { return .None }
+            address = address << 4 | digit_value(at(s, i))
+            digits += 1
+            i += 1
+        }
+        if digits == 0 { return .None }
+        if digits % 2 == 1 { address = address << 4 }
+        count = (digits + 1) / 2
+    } else {
+        loop {
+            if count == 4 { return .None }
+            let .Some(byte) = read_number(s, mut i, 255) else { return .None }
+            address = address << 8 | byte
+            count += 1
+            if at(s, i) != '.' { break }
+            i += 1
+        }
+    }
+    address = address << (8 * (4 - count))
+    let bits: u64 = if at(s, i) == '/' {
+        i += 1
+        read_number(s, mut i, 32) ?? { return .None }
+    } else if is_cidr { usual_bits(address >> 24, count) } else if count == 4 { 32 } else { return .None }
+    if i != s.len() || (!is_cidr && bits / 8 > count) { return .None }
+    .Some(Net { hi: address << 32, lo: 0, bits: bits.to_u8(), v6: false, is_cidr })
+}
+
+/// A `cidr` without a mask has that of its class, or of the bytes that were written.
+priv fn usual_bits(first: u64, count: u64) -> u64 {
+    let class: u64 = if first >= 240 { 32 } else if first >= 224 { 8 } else if first >= 192 { 24 } else if first >= 128 { 16 } else { 8 }
+    let bits = std.num.max(class, 8 * count)
+    if first == 224 && bits == 8 { 4 } else { bits }
+}
+
+/// The mask behind a slash, which ends the text. No zeros in front.
+priv fn read_mask(s: [u8], from: u64) -> Option<u64> {
+    let i = from
+    if at(s, i) == '0' && i + 1 != s.len() { return .None }
+    let .Some(bits) = read_number(s, mut i, 128) else { return .None }
+    if i == s.len() { .Some(bits) } else { .None }
+}
+
+/// The IPv4 address that an IPv6 one may end with, and the mask behind it. Postgres takes bytes that are left out for 0.
+priv fn read_tail(s: [u8], from: u64) -> Option<(u64, u64)> {
+    let (address, count, i, bits) = (0u64, 0u64, from, 128u64)
+    loop {
+        if count == 4 { return .None }
+        let byte: u64 = 0
+        if is_digit(at(s, i)) {
+            if at(s, i) == '0' && is_digit(at(s, i + 1)) { return .None }
+            byte = read_number(s, mut i, 255) ?? { return .None }
+        } else if i == s.len() { return .None }
+        address = address << 8 | byte
+        count += 1
+        if at(s, i) == '.' {
+            i += 1
+        } else if at(s, i) == '/' {
+            bits = read_mask(s, i + 1) ?? { return .None }
+            break
+        } else if i == s.len() { break } else { return .None }
+    }
+    .Some((address << (8 * (4 - count)), bits))
+}
+
+priv fn read_v6(s: [u8]) -> Option<Net> {
+    let words: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let count: u64 = 0
+    // Where `::` stands.
+    let gap: Option<u64> = .None
+    let bits: u64 = 128
+    let i: u64 = 0
+    if at(s, 0) == ':' {
+        if at(s, 1) != ':' { return .None }
+        i = 1
+    }
+    while i < s.len() {
+        let start = i
+        let word: u64 = 0
+        while digit_value(at(s, i)) < 16 {
+            if i - start == 4 { return .None }
+            word = word << 4 | digit_value(at(s, i))
+            i += 1
+        }
+        let c = at(s, i)
+        if c == '.' {
+            if count > 6 { return .None }
+            let (tail, mask) = read_tail(s, start) ?? { return .None }
+            words[count] = tail >> 16
+            words[count + 1] = tail & 0xffff
+            count += 2
+            bits = mask
+            break
+        }
+        if i > start {
+            if count == 8 { return .None }
+            words[count] = word
+            count += 1
+        } else if c == ':' {
+            if gap.is_some() { return .None }
+            gap = .Some(count)
+        }
+        if c == '/' {
+            bits = read_mask(s, i + 1) ?? { return .None }
+            break
+        }
+        if i == s.len() { break }
+        if c != ':' { return .None }
+        i += 1
+        if i == s.len() && i - start > 1 { return .None }
+    }
+    if gap is .Some(g) {
+        if count == 8 { return .None }
+        let moved = count - g
+        for k in 0..moved {
+            words[7 - k] = words[count - 1 - k]
+            words[count - 1 - k] = 0
+        }
+    } else if count != 8 { return .None }
+    let (hi, lo) = (0u64, 0u64)
+    for k in 0..4 {
+        hi = hi << 16 | words[k]
+        lo = lo << 16 | words[4 + k]
+    }
+    .Some(Net { hi, lo, bits: bits.to_u8(), v6: true, is_cidr: false })
+}
+
+/// Its text as a value. Only an `inet` leaves out the mask of a single address.
+priv fn push_net(mut out: str, n: Net) { push_net_as(mut out, n, n.is_cidr || n.bits.to_u64() != n.max_bits()) }
+
+priv fn push_net_as(mut out: str, n: Net, with_mask: bool) {
+    if n.v6 { push_v6(mut out, n) } else { push_v4(mut out, n.hi >> 32) }
+    if with_mask {
+        out.push("/")
+        std.text.push_u64(mut out, n.bits.to_u64())
+    }
+}
+
+/// What a cast to text gives.
+pub fn net_text(n: Net) -> str {
+    let out: str = ""
+    push_net_as(mut out, n, true)
+    out
+}
+
+priv fn push_v4(mut out: str, address: u64) {
+    for i in 0..4 {
+        if i > 0 { out.push(".") }
+        std.text.push_u64(mut out, (address >> (24 - 8 * i)) & 255)
+    }
+}
+
+priv fn Net.word(n: Net, i: u64) -> u64 { ((if i < 4 { n.hi } else { n.lo }) >> (48 - 16 * (i % 4))) & 0xffff }
+
+/// The first of the longest runs of zeros becomes `::`, if it's more than one.
+priv fn push_v6(mut out: str, n: Net) {
+    let (from, to) = (8u64, 8u64)
+    let i: u64 = 0
+    while i < 8 {
+        let end = i
+        while end < 8 && n.word(end) == 0 { end += 1 }
+        if end - i > std.num.max(to - from, 1) {
+            from = i
+            to = end
+        }
+        i = end + 1
+    }
+    let ends_in_v4 = from == 0 && (to == 6 || to == 5 && n.word(5) == 0xffff)
+    let k: u64 = 0
+    while k < 8 {
+        if k == from {
+            out.push("::")
+            k = to
+            continue
+        }
+        if k > 0 && k != to { out.push(":") }
+        if k == 6 && ends_in_v4 {
+            push_v4(mut out, n.lo & 0xffff_ffff)
+            break
+        }
+        push_word(mut out, n.word(k))
+        k += 1
+    }
+}
+
+priv fn push_word(mut out: str, word: u64) {
+    let shift: u64 = 12
+    while shift > 0 && word >> shift == 0 { shift -= 4 }
+    loop {
+        let digit = ((word >> shift) & 15).to_u8()
+        out.push_byte((if digit < 10 { '0' + digit } else { 'a' + (digit - 10) }) & 127)
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+// ---- bytes ----
+
+/// The mask, then the 4 or 16 bytes of the address. It's the stored form.
+priv fn push_net_stored(mut out: Vec<u8>, n: Net) {
+    out.push_byte(n.bits)
+    push_address(mut out, n)
+}
+
+priv fn push_address(mut out: Vec<u8>, n: Net) {
+    if n.v6 {
+        out.push_u64_be(n.hi)
+        out.push_u64_be(n.lo)
+    } else { out.push_u32_be((n.hi >> 32).to_u32()) }
+}
+
+fn Net.stored_len(n: Net) -> u64 { if n.v6 { 17 } else { 5 } }
+
+priv fn net_from_stored(bytes: [u8], of: Type) -> Net fails { Error } {
+    let v6 = bytes.len() == 17
+    if !v6 && bytes.len() != 5 { fail .Damaged { of } }
+    let (hi, lo) = if v6 { (std.bytes.load_u64_be(bytes, 1), std.bytes.load_u64_be(bytes, 9)) } else { (std.bytes.load_u32_be(bytes, 1).to_u64() << 32, 0u64) }
+    sound_net(Net { hi, lo, bits: bytes[0], v6, is_cidr: of is .Cidr })?
+}
+
+priv fn sound_net(n: Net) -> Net fails { Error } {
+    if n.bits.to_u64() > n.max_bits() || (n.is_cidr && !n.is_network()) { fail .Damaged { of: n.of() } }
+    n
+}
+
+priv const WIRE_V4: u64 = 2
+priv const WIRE_V6: u64 = 3
+
+/// The family, the mask, whether it's a `cidr`, how long the address is, and the address.
+priv fn push_net_binary(mut out: Vec<u8>, n: Net) {
+    out.push_byte((if n.v6 { WIRE_V6 } else { WIRE_V4 }).to_u8())
+    out.push_byte(n.bits)
+    out.push_byte(if n.is_cidr { 1 } else { 0 })
+    out.push_byte(if n.v6 { 16 } else { 4 })
+    push_address(mut out, n)
+}
+
+priv fn net_from_binary(bytes: [u8], is_cidr: bool) -> Net fails { Error } {
+    let of: Type = if is_cidr { .Cidr } else { .Inet }
+    // Postgres reads it byte by byte, so that's how it tells of one that's cut short.
+    let len = bytes.len()
+    if len == 0 { fail .NoBinary }
+    let family = read_be(bytes, 0, 1)?
+    if family != WIRE_V4 && family != WIRE_V6 { fail bad_net("address family", of) }
+    let n = Net { hi: 0, lo: 0, bits: 0, v6: family == WIRE_V6, is_cidr }
+    if len == 1 { fail .NoBinary }
+    let bits = read_be(bytes, 1, 1)?
+    if bits > n.max_bits() { fail bad_net("bits", of) }
+    // What the third byte says is left to the type, as in Postgres.
+    if len < 4 { fail .NoBinary }
+    if 8 * read_be(bytes, 3, 1)? != n.max_bits() { fail bad_net("length", of) }
+    let whole: u64 = if n.v6 { 20 } else { 8 }
+    if len < whole { fail .NoBinary }
+    n.bits = bits.to_u8()
+    if n.v6 {
+        n.hi = read_be(bytes, 4, 8)?
+        n.lo = read_be(bytes, 12, 8)?
+    } else { n.hi = read_be(bytes, 4, 4)? << 32 }
+    if is_cidr && !n.is_network() { fail .Array { code: "22P03", message: "invalid external \"cidr\" value", detail: "Value has bits set to right of mask." } }
+    if len > whole { fail .LongBinary }
+    n
+}
+
+priv fn bad_net(what: str, of: Type) -> Error { .Undefined { code: "22P03", message: "invalid $what in external \"${of.name()}\" value" } }
+
+/// The family, the network with zeros behind it, the mask, and the whole address if the mask leaves some of it.
+priv fn push_net_key(mut out: Vec<u8>, n: Net) {
+    out.push_byte(if n.v6 { 6 } else { 4 })
+    push_address(mut out, n.network())
+    out.push_byte(n.bits)
+    if n.bits.to_u64() < n.max_bits() { push_address(mut out, n) }
+}
+
+fn KeyReader.net(mut r: KeyReader, of: Type, flip: u64) -> Net fails { Error } {
+    let family = r.take(of, 1, flip)?
+    if family != 4 && family != 6 { fail .Damaged { of } }
+    let (hi, lo) = r.address(of, family == 6, flip)?
+    let network = sound_net(Net { hi, lo, bits: r.take(of, 1, flip)?.to_u8(), v6: family == 6, is_cidr: true })?
+    if network.bits.to_u64() == network.max_bits() { return Net { is_cidr: of is .Cidr, ..network } }
+    let (whole_hi, whole_lo) = r.address(of, network.v6, flip)?
+    let n = Net { hi: whole_hi, lo: whole_lo, is_cidr: of is .Cidr, ..network }
+    if n.network() != network { fail .Damaged { of } }
+    sound_net(n)?
+}
+
+priv fn KeyReader.address(mut r: KeyReader, of: Type, v6: bool, flip: u64) -> (u64, u64) fails { Error } {
+    if !v6 { return (r.take(of, 4, flip)? << 32, 0) }
+    let hi = r.take(of, 8, flip)?
+    (hi, r.take(of, 8, flip)?)
+}
