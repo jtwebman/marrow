@@ -1,0 +1,87 @@
+/// Rules about rows, from the policies of tables: which rows a statement finds, and which it may leave behind.
+///
+/// A rule belongs to its table, whatever joins and conditions the statement has around that: it's checked where the table's
+/// rows are read, before anything else sees them. An index may find rows by the statement's own conditions first, because
+/// that only compares.
+namespace run
+
+/// What must hold for a row that a statement leaves behind, or for one that's in the way of a new one.
+struct RowRule {
+    /// Of the policy, if that alone forbids the row.
+    name: Option<str>
+    program: expr.Program
+    is_in_the_way: bool
+}
+
+fn RowRule.refusal(g: RowRule, t: catalog.Table) -> expr.Error {
+    let name = if g.name is .Some(n) { " \"$n\"" } else { "" }
+    refused("42501", "new row violates row-level security policy$name${if g.is_in_the_way { " (USING expression)" } else { "" }} for table \"${t.name}\"")
+}
+
+/// The conditions for each of some commands, all of which a row must pass.
+priv fn Setting.groups(set: Setting, t: catalog.Table, by: [catalog.Policy], commands: [sql.PolicyFor]) -> Vec<Vec<expr.Ruling>> fails { expr.Error } {
+    let out: Vec<Vec<expr.Ruling>> = []
+    for command in commands {
+        let all: Vec<expr.Ruling> = []
+        for (_, r) in move t.rulings(by, command, .Using, set.env)? { all.push(r) }
+        out.push(all)
+    }
+    out
+}
+
+/// Lets a query see only the rows that are there for the user, once the queries in its FROM are merged. Rows that it locks
+/// must also be there to be changed.
+fn Setting.rule_tables(set: Setting, mut t: expr.Tree, f: expr.Froms) fails { expr.Error } {
+    for part in f.parts {
+        let .Table { at } = part else { continue }
+        let .Stored { at: place } = t.origins[at] else { continue }
+        let .Ruled { by } = set.rows[place] else { continue }
+        let .Some(shape) = set.shapes[place] else { continue }
+        if t.rule_of(at).is_some() { continue }
+        let commands: Vec<sql.PolicyFor> = [.Select]
+        if f.locks.any({ x => x.at == at }) { commands.push(.Update) }
+        t.add_rule(at, set.groups(shape.table, by, commands)?)?
+    }
+}
+
+/// The same for the table that a statement changes, which is the first of its tree.
+fn Setting.rule_target(set: Setting, mut t: expr.Tree, table: catalog.Table, command: sql.PolicyFor, reads: bool) fails { expr.Error } {
+    let .Ruled { by } = set.target_rows else { return }
+    let commands: Vec<sql.PolicyFor> = [command]
+    if reads { commands.push(.Select) }
+    t.add_rule(0, set.groups(table, by, commands)?)?
+}
+
+/// Fails if a table has rules that nobody added. Whoever plans a way to a table's rows asks this first.
+fn Setting.must_be_ruled(set: Setting, t: expr.Tree, at: u32) fails { expr.Error } {
+    let rows: view catalog.Rows = match t.origins[at] { .Itself => set.target_rows, .Stored { at: place } => set.rows[place], _ => return }
+    let is_known = match rows {
+        .All => true
+        .Ruled { .. } => t.rule_of(at).is_some()
+        .Unknown => if set.shape(t.origins[at]) is .Some(shape) { !shape.table.row_security } else { true }
+    }
+    if !is_known { fail refused("XX000", "the rules about a table's rows were left out") }
+}
+
+/// What a row must pass that a command leaves behind, or with `.Using` one that's there already. Those that strict policies
+/// forbid come last, by the policies' names.
+fn Setting.guards_for(mut set: Setting, t: catalog.Table, command: sql.PolicyFor, side: catalog.Side, is_in_the_way: bool) -> Vec<RowRule> fails { expr.Error } {
+    let .Ruled { by } = set.target_rows.clone() else { return [] }
+    let (enough, strict): (Vec<expr.Ruling>, Vec<(str, expr.Ruling)>) = ([], [])
+    for (name, r) in move t.rulings(by, command, side, set.env)? { if r.permissive { enough.push(r) } else { strict.push((name, r)) } }
+    let out: Vec<RowRule> = []
+    let first = match expr.any_of(move enough)? {
+        .Some((tree, x)) => compiled_rule(move tree, x)?
+        .None => expr.Program.never()
+    }
+    out.push(RowRule { name: .None, program: move first, is_in_the_way })
+    strict.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    for (name, r) in move strict { out.push(RowRule { name: .Some(name), program: compiled_rule(r.tree, r.x)?, is_in_the_way }) }
+    for g in out { set.spend(g.program.weight()) }
+    out
+}
+
+priv fn compiled_rule(move tree: expr.Tree, x: expr.Bound) -> expr.Program fails { expr.Error } {
+    let t = tree
+    t.compile(x, .Filter)?
+}
