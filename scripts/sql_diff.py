@@ -1324,6 +1324,8 @@ def allowed(statement, a, b, before, script):
         return "either of those that wait for each other is told"
     if "nullable side of an outer join" in a and b.startswith("ok\tSELECT 0"):
         return "a query that can't give rows isn't looked at any further"
+    if "nullable side of an outer join" in a and b.startswith("ok\tSELECT") and re.search(r"\blateral \(select [^()]* where ", statement):
+        return "the WHERE of a LATERAL query leaves no row that an outer join filled up"
     if key_share_met_a_commit(a, b, before, script):
         return "FOR KEY SHARE gives the newest row, though it didn't have to wait for it"
     if a.startswith("err") and b.startswith("err") and any(re.match(r"err\t0A000\tFOR [A-Z ]+ (is not allowed with|cannot be applied to) ", x) for x in (a, b)):

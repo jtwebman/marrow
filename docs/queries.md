@@ -360,6 +360,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `a IN (ARRAY['x'], '{y}')` with a `varchar[]` column `a`: arrays of types that differ | `42883`, because it compares `a` with each of them by itself | Works, because it finds a type for all of them, as it does for values that aren't arrays |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
 | `SELECT .. FROM (SELECT .. FOR UPDATE) x WHERE ..`, or a query in `FROM` with an `ORDER BY` or `WITH`: which rows are held | Those that meet the outer `WHERE` too, if there's no `LIMIT` inside | All that the inner query gives |
+| `t LEFT JOIN u ON .. JOIN LATERAL (SELECT .. WHERE x.a = u.a) .. FOR SHARE`: the inner condition can't hold where `u` has no row | `0A000`, as it doesn't look into the `LATERAL` query for that | Works, and locks the rows it gives |
 | `FOR KEY SHARE`, read committed: a row's other columns were changed, and that was committed after the statement began | Gives the new row if it had to wait for it, and otherwise the one before | Always the new one |
 | `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` or deleted it | Waits all the same | Fails or skips it |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001`, or `40P01` if they wait for this one |
