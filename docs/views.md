@@ -72,6 +72,8 @@ A dump writes each view after those that it reads. That's not always the order t
 - A view with the name of an object as a constant, such as `'people'::regclass`, is refused (`0A000`), unless it's one of the system's with its schema in front (`'pg_catalog.pg_class'::regclass`). It would mean another object once that's renamed.
 - Materialized views, triggers and rules on views: `0A000`.
 - `WITH CHECK OPTION`, and `ON CONFLICT DO UPDATE`, on a view whose condition has a query in it: `0A000` for now.
+- If a view shows a column twice, an `INSERT` that names both is refused (`42601`), also if one of them is `DEFAULT`. Postgres passes over a `DEFAULT` there in some cases.
+- If a row breaks a constraint of the table and the view's `CHECK OPTION`, the `CHECK OPTION` is told first.
 - Every error here has Postgres's SQLSTATE. Some have other words.
 
 ## How it's tested

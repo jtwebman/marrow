@@ -1163,11 +1163,30 @@ THROWN_AWAY = "values that are thrown away, so nobody works them out"
 USED_UP = "numbers that a failed INSERT used up"
 
 
+def changes_a_view(statement, a, b, script):
+    """Why what two say of a change through a view differs, if that's all right (docs/views.md)."""
+    if "create view " not in script or not b.startswith("err"):
+        return None
+    x, y = a.split("\t"), b.split("\t")
+    twice, unset = "multiple assignments to same column", re.compile(r"cannot (insert into|update|merge into) column .* of view")
+    if a.startswith("err") and " check option" in script and {"44000"} < {x[1], y[1]} <= {"44000", "23502", "23505", "23514"}:
+        return "the first of two mistakes"
+    if a.startswith("err") and all(z[2].startswith(twice) or unset.match(z[2]) for z in (x, y)):
+        return "the first of two mistakes"
+    if y[2].startswith(twice) and "default" in statement:
+        return "a column that a view shows twice, set twice"
+    if x[1:2] == y[1:2] == ["55000"] and all(z[2].startswith("conflicting row is not visible through view") for z in (x, y)):
+        return "either of two views that don't show a row"
+    return None
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
     if b.startswith("err\tXX"):
         return None
+    if through := changes_a_view(statement, a, b, script):
+        return through
     if a.startswith("ok\tFETCH ") and a.split("\t|")[0] == b.split("\t|")[0] and statement not in cursor_scripts.QUERIES:
         return IN_PIECES
     if a.startswith("err\t55006") and b.startswith("ok"):
