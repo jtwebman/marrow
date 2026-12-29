@@ -1202,6 +1202,13 @@ After step 6. No benchmarks and no connection tests before it.
 - do: cleaning up after a commit that needs a page damaged for good waits for the next opening. Find out what it does while the database is open, and test it.
 - done when: one damaged page costs only its own rows and room, and cleaning goes on with everything else.
 
+### S2-8g A store that checks itself in tests
+- status: todo
+- deps: S2-8b
+- do: a build option or a test layer that has the store compare its slots with the page map after each write, checkpoint and opening: every used slot has exactly one page, list or map page in it, unchanged map pages in memory are what's on disk, and after a checkpoint none counts as changed. Branch `slot-check` has it built in for good, which is why it's not merged; `slots_wrong` and `notes_hold` in `slots_walk_tests.blood` are its core. Whatever changes storage next runs with it from the first day.
+- done when: it's off in every release build and costs nothing there, one command runs the seeded tests of `pkg/store`, `pkg/catalog`, `pkg/marrow` and `pkg/desk` with it, and it notices when `write_some` no longer passes over map pages and the guards in `write_out` and `write_map` are gone.
+- note: found in the first runs, so nobody has to find it again. A damaged map page is right after a fault that spoils the disk (`Damage`, `LostWrite`, `MisplacedWrite`). A frame's page number and its bytes must be read under one lock, or a client thread swaps the page in between. Only index 0 exists on the top level. It must not mark pages as used, or it changes what's pushed out of memory. The tests that try every crash in turn need more than 30 seconds with it.
+
 ### S2-9b Backups that get along
 - status: todo
 - deps: S2-9, S4-1, step 6
