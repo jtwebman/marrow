@@ -44,6 +44,13 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - do: run `scripts/race-sample.sh` with longer rounds on the released 0.2.0, stock Postgres 19 beside it, at least twice, with memory in use and the time to load. Put the numbers in `docs/speed.md` and a short table in `README.md`, beside what works and what doesn't yet. Say what machine it was, and where Postgres wins.
 - done when: two runs agree well enough to quote, both files have the numbers, and it's pushed.
 
+### S0-L A smaller program
+- status: todo
+- deps: S0-K
+- found (2026-12-29): the Windows program has 12.7 MB (6.2 zipped), 6.5 around 0.0.1. Machine code went from 4.3 to 9.7 MB, and tables of languages and time zones from 2.2 to 2.9. SQLite has 1.6 MB, and the `postgres` program 11 MB of the 48 that Postgres installs.
+- do: find what the code is made of, by function, and what's there many times: generic code made anew for each type, functions copied into their callers, and drops and clones of big enums. Fix in Blood what belongs there. Measure what the library adds to a small app, too.
+- done when: `docs/speed.md` says where the bytes go, what can go without losing speed is gone, and the full set says when the program grows by more than a tenth.
+
 ### S0-H The Windows installer waits for other programs
 - status: todo
 - deps: S0-D
