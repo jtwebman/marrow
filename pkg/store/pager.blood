@@ -18,7 +18,8 @@ pub struct PageWriter {
     priv slots: Slots
     priv bits_slots: Vec<u64>
     priv buffer: Vec<u8>
-    /// Changed map pages and their frames.
+    /// Changed map pages and their frames. Each stays until `write_map` has written it: if one were missing, a checkpoint
+    /// would point to slots that others use by then.
     priv map_changes: Map<u64, u64>
     /// Page numbers that are free again. See `take_freed`.
     priv freed: Vec<u64>
@@ -342,27 +343,43 @@ priv fn PageWriter.write_map(mut w: PageWriter, p: Pager) needs { std.sys.Fs } f
         let due: Vec<u64> = []
         for page in w.map_changes.keys_view() { if level_of(page) == level { due.push(page) } }
         for page in due {
-            if w.map_changes.lookup(page) is .Some(frame) { let _ = w.write_frame(p, frame, std.u64.MAX)? }
+            if w.map_changes.lookup(page) is .Some(frame) {
+                // A note that's wrong means that others may be missing, so nothing on disk may point to this map.
+                if !(w.write_frame(p, frame, std.u64.MAX, .Some(page))? is .Wrote) {
+                    w.writer.stop()
+                    fail .WritesStopped
+                }
+            }
             let _ = w.map_changes.remove(page)
         }
         level += 1
     }
 }
 
-/// Writes the page in `frame` to a free slot if it was first changed before `before`. Returns whether it wrote anything.
+/// Writes the page in `frame` to a free slot if it was first changed before `before`. Returns whether it wrote anything:
+/// map pages have to wait for `write_map`.
 /// A crash can't show the page before the next checkpoint points to it, so nothing has to be flushed first.
 pub fn PageWriter.write_out(mut w: PageWriter, p: Pager, frame: u64, before: u64) -> bool needs { std.sys.Fs } fails { Error } {
     // Each page changes a map page, and those must never fill all the frames kept for them.
     if w.map_changes.len() >= p.cache.for_map / 2 { w.write_map(p)? }
-    w.write_frame(p, frame, before)?
+    w.write_frame(p, frame, before, .None)? is .Wrote
 }
 
-priv fn PageWriter.write_frame(mut w: PageWriter, p: Pager, frame: u64, before: u64) -> bool needs { std.sys.Fs } fails { Error } {
-    let .Some(copy) = p.cache.copy_out(frame, before, mut w.buffer) else { return false }
+@derive(Copy, Eq)
+priv enum FrameDone { Wrote, Nothing, OtherPage }
+
+/// `map_page` is what must be in the frame, or `.None` for any page that isn't the map's.
+priv fn PageWriter.write_frame(mut w: PageWriter, p: Pager, frame: u64, before: u64, map_page: Option<u64>) -> FrameDone needs { std.sys.Fs } fails { Error } {
+    let .Some(copy) = p.cache.copy_out(frame, before, mut w.buffer) else { return .Nothing }
+    // Only now is it certain which page that is.
+    if if map_page is .Some(page) { copy.page != page } else { is_map_page(copy.page) } {
+        p.cache.not_written(copy)
+        return .OtherPage
+    }
     w.top_lsn = std.num.max(w.top_lsn, copy.lsn)
     if copy.freed {
         w.clear_place(p, copy)?
-        return true
+        return .Wrote
     }
     let sum = seal_labelled(mut w.buffer, copy.page, copy.lsn, p.file.database)
     match try w.place(p, copy.page, sum) {
@@ -375,7 +392,7 @@ priv fn PageWriter.write_frame(mut w: PageWriter, p: Pager, frame: u64, before: 
             fail e
         }
     }
-    true
+    .Wrote
 }
 
 /// Takes a freed page out of the map.
