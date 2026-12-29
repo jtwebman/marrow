@@ -17,7 +17,7 @@ COLUMNS = """with recursive t (of, typmod, base) as (select oid, -1, oid from pg
     select a.attname::text, format_type(t.base, case when a.atttypmod >= 0 then a.atttypmod else t.typmod end), a.attcollation
     from pg_attribute a join t on t.of = a.atttypid join pg_type b on b.oid = t.base and b.typtype <> 'd' where a.attrelid = %s::regclass and a.attnum > 0 order by a.attnum"""
 # Postgres's own roles and extensions, which Marrow doesn't have.
-OTHERS = {"pg_catalog.pg_available_extensions", "pg_catalog.pg_group", "information_schema.applicable_roles", "information_schema.enabled_roles", "pg_catalog.pg_roles"}
+OTHERS = {"pg_catalog.pg_available_extensions", "information_schema.enabled_roles", "pg_catalog.pg_roles"}
 MORE = [
     """create table every (a smallint, b int, c bigint, d real, e float8, f numeric, g numeric(7), h numeric(9, 4), i numeric(3, -2), j varchar, k varchar(9), l char(4), m text, n name,
         o date, p time, q time(2), r timetz(1), s timestamp(0), t timestamptz, u interval, v interval(2), w interval day to second(3), x interval year, y bit(5), z varbit(7), aa varbit, ab bytea, ac bool,
@@ -27,6 +27,10 @@ MORE = [
     "select nextval('s')",
     "create domain pos as int not null default 3 constraint more check (value > 0)", "create domain small as pos check (value < 100)", "create domain word as varchar(5) collate \"C\" not null", "create domain price as numeric(9, 4)", "create domain spans as interval second(2)", "create domain at as timestamp(3)[]", "create domain bits as bit(7)",
     "create type mood as enum ('sad', 'ok')", "create domain feeling as mood default 'ok'", "create domain app.own as text[] collate \"C\"", "create domain words as text", "create table typed (a pos, b small not null, c word, d price, e spans, f at, g bits, h feeling, i app.own, j words, k pos[], l char(3), m mood)",
+    "create view seen as select id, a as word from t where b is not null", "create view \"Above it\" as select s.id, p.p from seen s join pair p on p.q = s.id", "create view app.far as select id from app.t with check option",
+    "create role ann", "create role \"B o\"\"b\"", "create role carl login", "grant ann to carl with admin option", "grant ann to \"B o\"\"b\"",
+    "grant select on t, seen to ann", "grant select (id), update (id, a) on t to \"B o\"\"b\" with grant option", "grant insert, delete on seen to public", "grant all on bare to carl", "revoke select on bare from postgres", "alter table plain owner to carl",
+    "create policy one on t for select to ann, carl using (id > 1)", "create policy two on t as restrictive with check (id < 9)", "create policy three on t for update using (true) with check (id < 9)",
 ]
 OWN = "('public', 'app')"
 SCHEMA_OF = {"schemaname", "table_schema", "constraint_schema", "sequence_schema", "object_schema", "schema_name", "domain_schema", "specific_schema"}
@@ -84,7 +88,7 @@ def compare(conn, full, query, names):
     if full in OTHERS:
         return
     keys = [n for n in names if n in SCHEMA_OF]
-    where = f" where {keys[0]}::text in {OWN}" if keys else ""
+    where = f" where {keys[0]}::text in {OWN}" if keys else " where groname !~ '^pg_'" if "groname" in names else " where role_name !~ '^pg_'" if "role_name" in names else ""
     ask = lambda source: sorted(repr(r) for r in conn.execute(f"select * from {source} v{where}").fetchall())
     stock, ours = ask(full), ask(f"({query})")
     if stock != ours:

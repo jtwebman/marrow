@@ -172,7 +172,7 @@ def script(r):
         s = r.choice([insert, insert, update, update, delete, merge])(r, view)
         if r.random() < 0.15:
             s = "with w as (%s) select count(*) from w" % (s if " returning " in s else s + " returning *")
-        out += r.choice([[s, ALL], [s, "select * from %s order by 1" % view.name], ["begin", s, ALL, r.choice(["rollback", "rollback", "commit"])]])
+        out += r.choice([[s, ALL], [s, "select * from %s order by %s" % (view.name, ", ".join(str(i + 1) for i in range(len(view.columns))))], ["begin", s, ALL, r.choice(["rollback", "rollback", "commit"])]])
         if r.random() < 0.05:
             out.append(r.choice(["alter table t alter a set default 8", "alter table t alter b drop default", "alter table t alter c set default 77", "alter view %s alter %s drop default" % (view.name, view.columns[0][0]), "create index on t (a)"]))
     return out + [ALL]

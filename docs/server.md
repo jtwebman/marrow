@@ -94,7 +94,7 @@ Then the app says for each request whose it is, with `SET LOCAL app.tenant = '7'
 - **`SET row_security = off`** makes it an error (`42501`) when a rule would leave rows out, for those who must be sure to get them all.
 - **`COPY .. TO` goes by the rules, `COPY .. FROM` is `0A000`** if there are any for you, as in Postgres. Use `INSERT`.
 - **A change of rules, roles or memberships counts at once,** also for prepared statements. In a transaction that keeps to an old snapshot (`REPEATABLE READ`), a table whose rules changed since gives `40001`. Postgres would put the new rules on the old rows.
-- **Not yet:** a query, a sequence, a whole row as a value (`ROW(a, b)`, `t.*`) or a name as `regclass` in a rule, and the view `pg_policies` (`pg_policy` is there).
+- **Not yet:** a query, a sequence, a whole row as a value (`ROW(a, b)`, `t.*`), or a name as `regclass` in a rule.
 
 ### For whoever adds a feature
 
