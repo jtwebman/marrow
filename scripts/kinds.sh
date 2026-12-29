@@ -3,7 +3,7 @@
 # Postgres of its own. Says one line for each kind, and ends with 1 if one of them couldn't be compared.
 # Usage: scripts/kinds.sh SEED COUNT [KIND..]      default: every kind there is
 # AT_ONCE=3 runs three at a time (2). More than the machine can do makes stock run out of time, and what it doesn't
-# answer in time isn't compared: each line says how many statements that were.
+# answer in time isn't compared: each line says how many statements that were. If we don't answer, that's a difference.
 # The differences are in build/kinds/SEED/KIND.txt.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,11 +20,11 @@ DOCKER_ARGS="${DOCKER_ARGS:-} -v $here/$out:/out" scripts/linux.sh bash -c '
     install -d -o postgres "$dir"
     su postgres -c "$bin/initdb -D $dir -A trust -E UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 --locale=C >/dev/null && $bin/pg_ctl -D $dir -o \"-p $PGPORT\" -w -l $dir/log start >/dev/null" || return 1
     python3 scripts/sql_diff.py make "$SEED" "$COUNT" $f.cases "$kind" && python3 scripts/sql_diff.py ask $f.cases $f.stock 2> $f.late \
-      && build/sql_diff < $f.cases > $f.ours && python3 scripts/sql_diff.py compare $f.cases $f.stock $f.ours > /out/$kind.txt 2>&1
+      && python3 scripts/answering.py $f.cases $f.ours build/sql_diff 2> $f.told && python3 scripts/sql_diff.py compare $f.cases $f.stock $f.ours > /out/$kind.txt 2>&1
     code=$?
     su postgres -c "$bin/pg_ctl -D $dir -m immediate stop >/dev/null" || true
-    [ $code = 0 ] || tail -3 $f.late
-    echo "$kind: exit $code, $(tail -1 $f.late), $(tail -1 /out/$kind.txt | cut -c1-200)"
+    [ $code = 0 ] || tail -3 $f.late $f.told
+    echo "$kind: exit $code, $(tail -1 $f.late), $(tail -1 $f.told), $(tail -1 /out/$kind.txt | cut -c1-200)"
     rm -rf "$dir"; return $code
   }
   export -f one

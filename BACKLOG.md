@@ -864,6 +864,13 @@ Before step 5, because everything should work before we test connections and spe
 - do: `pkg/store/advisory.blood` remembers only one waiter that wants a lock alone (`wants`), so of several any can get it next, and one of them may never. Keep them in the order they came, as `Lock.line` in `pkg/store/locks.blood` does for tables.
 - done when: a test shows the order, the model in its tests knows the line, and `KIND=advice` agrees with stock also on who gets a freed lock first.
 
+### S2-10g A fair line for tables
+- status: todo
+- deps: S2-10b
+- note: for after 0.2.0. Only the strong ways to hold a table line up (`Hold.has_line`, `pkg/store/locks.blood`). So a `TRUNCATE` that came later can go before an `INSERT` that waited longer for the same table, and one after the other could keep it waiting for ever. The answers are right either way. Stock serves them in the order they came ("Two transactions wait for the same key or table" in `docs/queries.md`). Found with `KIND=foreign`, seed 14001.
+- do: whoever waits longest goes first, also with the weaker ways to hold a table. Those that go together may go at once, and who waits only for their turn must still not make a deadlock (S2-10b). Do it together with S2-10f if they can share the line.
+- done when: the model in `pkg/store/locks_tests.blood` knows the order for all eight ways, a threaded test shows that a writer gets its turn beside a stream of `TRUNCATE`s, the comparison no longer passes over who goes first for a table (`two_were_let_go`, `scripts/sql_diff.py`), and the docs say so.
+
 ### S6-10e `inet`, `cidr` and `macaddr`
 - status: doing
 - deps: S6-10

@@ -123,7 +123,12 @@ def allowed(sql, a, b):
 
 
 def compare(sides, sql, pieces, end=DONE, extended=False, eager=False, counts=None, most=0):
-    got = [s.ask(sql, pieces, end, extended, eager, most) for s in sides]
+    got = []
+    for name, s in zip(("stock", "ours"), sides):
+        try:
+            got.append(s.ask(sql, pieces, end, extended, eager, most))
+        except (TimeoutError, EOFError, ConnectionError) as e:
+            sys.exit("%s: no answer from %s (%r). Nothing after it was compared" % (sql, name, e))
     why = allowed(sql, *got)
     counts[why if why else "DIFFERENT"] += 1
     if not why:

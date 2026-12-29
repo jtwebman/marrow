@@ -18,7 +18,7 @@ exec scripts/linux.sh bash -c '
   mkdir -p build
   blood pkg fetch
   blood build sql_diff.main -o build/sql_diff
-  build/sql_diff $4 < /tmp/cases > /tmp/ours
+  python3 scripts/answering.py /tmp/cases /tmp/ours build/sql_diff $4
   if [ "$3" = save ]; then
     python3 scripts/sql_diff.py compare /tmp/cases /tmp/stock /tmp/ours
     # Each statement, then what we say to it, which stock agrees with or has a reason not to.

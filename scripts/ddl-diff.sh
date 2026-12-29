@@ -15,7 +15,7 @@ exec scripts/linux.sh bash -c '
   mkdir -p build
   blood pkg fetch
   blood build ddl_diff.main -o build/ddl_diff
-  build/ddl_diff < /tmp/cases > /tmp/ours
+  python3 scripts/answering.py /tmp/cases /tmp/ours build/ddl_diff
   if [ "$3" = save ]; then
     python3 scripts/ddl_diff.py compare /tmp/cases /tmp/stock /tmp/ours
     # Each statement, then what we say to it, which stock agrees with or has a reason not to. Where we cannot do it yet, what stock says.
