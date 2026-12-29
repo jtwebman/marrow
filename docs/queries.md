@@ -362,7 +362,8 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `SELECT .. FROM (SELECT .. FOR UPDATE) x WHERE ..`, or a query in `FROM` with an `ORDER BY` or `WITH`: which rows are held | Those that meet the outer `WHERE` too, if there's no `LIMIT` inside | All that the inner query gives |
 | `FOR KEY SHARE`, read committed: a row's other columns were changed, and that was committed after the statement began | Gives the new row if it had to wait for it, and otherwise the one before | Always the new one |
 | `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` or deleted it | Waits all the same | Fails or skips it |
-| Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |
+| Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001`, or `40P01` if they wait for this one |
+| `MERGE` would give a row a value that it can't have, such as a null for `NOT NULL`, while another transaction is changing that row | Told at once | Waits for them, and then looks again which `WHEN` fits. So it's told only if it's still so |
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |
 | A condition such as `a = 1 or a > a + 1 and a = 58` fails for some row (`22003`), and an index could keep that row out | Skips the row, if it uses the index | The same, but it may choose another index |
 | `b = 100 and c = (select ..)` with an index on `(b, c)`: no row has that `b`, and the inner query fails | Fails (`21000`) if it uses the index, and gives no rows if it reads the table | Gives no rows |
@@ -408,7 +409,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `x[1 / a]` where `x` is null | Doesn't look at the subscripts | Works them out, so a mistake in them is told |
 | `tz::date` and `tz::time` of the first instant of 4714 BC, in a time zone west of Greenwich | `4714-11-23 BC`, a date that it won't read back | `22008`, as for `tz::timestamp` |
 | A generated column whose value is always null, but only through something that depends on the session: `ts::timestamptz` in `nullif(NULL, ts)` | Taken, because it's simplified first | `42P17` |
-| `SELECT coalesce(a, 2) + 1 .. GROUP BY CUBE (coalesce(a, 1), coalesce(a, 2))` where `a` can't be null | Takes both for `a`, so inside another expression it mixes them up: a value where `GROUPING` says that there's none, and the other way round | Keeps them apart |
+| `SELECT coalesce(a, 2) + 1 .. GROUP BY CUBE (coalesce(a, 1), coalesce(a, 2))` where `a` can't be null. The same with `coalesce(a, 1)` beside `a`, and with `a IS NULL` twice | Takes both for `a`, so inside another expression it mixes them up: a value where `GROUPING` says that there's none, and the other way round | Keeps them apart |
 | `OVERRIDING USER VALUE` with several rows of `VALUES` | Works out the values that it then throws away | Doesn't, so a mistake in them isn't told |
 | A default names something that isn't a sequence, as in `nextval('some_table')` | Told with the first row | Told when the table is made |
 | A generated value would be worked out from a null that the row isn't allowed to have | The message shows the row with it or without it | It may be the other |
