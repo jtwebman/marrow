@@ -284,6 +284,9 @@ def is_known(statement, a, b, script):
     # Which of the things that one may not touch is told first, and whether a column's table is called a relation.
     if all(re.match(r"err\t42501\t(permission denied for table|must be owner of (table|relation)) ", x) for x in (a, b)):
         return True
+    # Why one may not change a role: there can be several reasons.
+    if all(x.startswith("err\t42501\tpermission denied to alter role\t") for x in (a, b)):
+        return True
     # A part of WITH that nobody reads takes the rights here too.
     if re.match(r"(prepare p\d+ as |execute p\d+)?with x as \(select [^()]*\) select 1$", statement) and b.startswith("err\t42501\tpermission denied for table"):
         return True
