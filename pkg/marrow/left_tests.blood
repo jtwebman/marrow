@@ -1,0 +1,103 @@
+/// Statements that end before their last row. All that they took comes back, and only once.
+namespace marrow
+
+/// They read system tables one after the other, again for each row, sorted, and beside tables of one's own.
+priv const BROWSED: [str; 12] = [
+    "select oid, relname, relkind from pg_class"
+    "select a.attrelid, a.attname, t.typname from pg_attribute a join pg_type t on t.oid = a.atttypid"
+    "select table_name, column_name, data_type, column_default from information_schema.columns"
+    "select table_name, column_name from information_schema.columns where table_schema = 'public' order by column_name desc, table_name"
+    "select c.relname, (select count(*) from pg_attribute a where a.attrelid = c.oid) from pg_class c"
+    "select c.relname, x.attname from pg_class c, lateral (select a.attname from pg_attribute a where a.attrelid = c.oid and a.attnum > 0 limit 2) x"
+    "select relname from pg_class union all select typname from pg_type union all select proname from pg_proc"
+    "select c.relname, i.indexrelid from pg_class c left join pg_index i on i.indrelid = c.oid"
+    "select relname from pg_class c where exists (select 1 from pg_constraint k where k.conrelid = c.oid)"
+    "select t.id, c.relname from t join pg_class c on c.oid::bigint % 50 = t.a"
+    "select t.id, u.w from t join u on u.t_id = t.id order by u.w, t.id"
+    "with x as materialized (select oid, relname from pg_class) select a.relname, b.oid from x a join x b on a.oid = b.oid"
+]
+
+/// Starts it in a session of its own, and leaves in the middle.
+priv fn walk_out(db: Db, query: str, batches: u64) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let c = db.connect()?
+    defer c.close()
+    c.start(query, [])?
+    for _ in 0..batches { if !c.fetch()? { break } }
+}
+
+/// Nothing if it went well.
+priv fn trouble(mut c: Connection, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let got = heard(mut c, text)
+    if got == "ok" { "" } else { "$text: $got" }
+}
+
+/// Ends it early in one of the ways there are. Returns what went wrong, if anything did.
+priv fn stop_early(db: Db, mut c: Connection, query: str, how: u64, mut r: std.rand.Rng) -> str needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let few = r.below(300)
+    match how {
+        0 | 1 => {
+            if how == 1 && !heard(mut c, "begin").starts_with("ok") { return "no transaction" }
+            c.start(query, [])?
+            for _ in 0..r.below(4) { if !c.fetch()? { break } }
+            c.cancel()
+            if how == 1 { return if heard(mut c, "rollback") == "ok" { "" } else { "no rollback" } }
+        }
+        2 => {
+            let got = heard(mut c, "select count(*) from (select * from ($query) q limit $few) z")
+            if got.starts_with("ok") || (std.text.parse_u64(got) ?? 999) > few { return "limit $few: $got" }
+        }
+        3 | 4 => {
+            let hold = if how == 4 { "with hold " } else { "" }
+            for text in ["begin", "declare d cursor ${hold}for $query"] {
+                let what = trouble(mut c, text)
+                if what != "" { return what }
+            }
+            let _ = heard(mut c, "fetch $few from d")
+            let end = ["close d; commit", "commit", "rollback"][r.below(3)]
+            for text in std.text.split(end, "; ") {
+                let what = trouble(mut c, text)
+                if what != "" { return what }
+            }
+            if how == 4 { let _ = heard(mut c, "close all") }
+        }
+        5 => {
+            // Some row in the middle divides by nothing, or none does.
+            let got = heard(mut c, "select sum(1 / (length(q::text) % ${2 + few})) from ($query) q")
+            if got.len() > 5 && got.starts_with("22012") == false && got.starts_with("ok") { return got }
+        }
+        _ => walk_out(db, query, r.below(4))?
+    }
+    ""
+}
+
+test "whenever a statement is stopped, and however, all its memory is back and nothing is given back twice" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 16, most_connections: 3 })?
+        defer db.close()
+        {
+            let c = db.connect()?
+            defer c.close()
+            for text in FILLED { std.test.assert_eq(text, heard(mut c, text), "ok") }
+        }
+        for _ in 0u64..12 {
+            let query = BROWSED[r.below(BROWSED.len())]
+            let c = db.connect()?
+            defer c.close()
+            let want = heard(mut c, query)
+            let how = r.below(7)
+            let script = r.next()
+            // The first time leaves a plan or two behind. The second leaves nothing more.
+            let used: Vec<u64> = []
+            for _ in 0u64..3 {
+                let same = std.rand.seeded(script)
+                let wrong = stop_early(db, mut c, query, how, mut same)?
+                std.test.assert_eq("way $how: $wrong", wrong, "")
+                used.push(db.house.store.memory_used())
+                std.test.assert_eq("way $how, blocks and calls of the temporary file: $query", db.house.store.temp_used(), (0, 0))
+            }
+            std.test.assert_eq("way $how, memory ${used[0]}, then ${used[1]} and ${used[2]}: $query", used[1] == used[2], true)
+            std.test.assert_eq("way $how changed the answer: $query", heard(mut c, query) == want, true)
+        }
+    }
+}
