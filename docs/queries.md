@@ -130,6 +130,16 @@ UPDATE jobs SET state = 'taken' WHERE id =
 - **The clock:** `now()` is when the transaction began, `statement_timestamp()` when the client's message came, and `clock_timestamp()` goes on while a query runs.
 - **Each row gets its own,** also as a column's default, with `COPY` and in a query inside a query.
 
+## Network addresses
+
+`inet` holds an address, IPv4 or IPv6, and may have a mask (`10.1.2.3/16`). `cidr` holds a network, with nothing behind its mask. `macaddr` and `macaddr8` hold the address of a network card. They have the text, the binary form, the operators and the functions that Postgres has, and work in keys, indexes, foreign keys, arrays and `COPY`. The code is `pkg/types/network.blood`, `network_ops.blood` and `mac.blood`.
+
+- **Small:** an `inet` or `cidr` takes 5 bytes for IPv4 and 17 for IPv6, and a `macaddr` 6.
+- **They sort as in Postgres:** IPv4 first, then by network, then the wider network, then the address. An index compares only bytes: the family, the network, the mask, and the whole address if there's anything behind the mask.
+- **Is it in this network?** `a << '10/8'` and its kin (`<<=`, `>>`, `>>=`, `&&`) look at every row for now. Postgres can use an index on `a` for the first two.
+- **`inet_client_addr()`** and the three like it tell both ends of the session's connection, and NULL in the library.
+- **What differs:** some text that's more likely a mistake is refused: `10./8` for an `inet`, a mask such as `/4294967304`, a `macaddr` with a sign, `0x` or a digit missing, and a `macaddr8` with something behind its last byte. And `ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff - ::` fails with `22003`, where Postgres says -1.
+
 ## Numbers and times as text
 
 `to_char`, `to_number`, `to_timestamp` and `to_date` take the patterns of [Postgres's manual](https://www.postgresql.org/docs/current/functions-formatting.html), all of them, and give the same answers, odd ones too. `pkg/types/pattern.blood` reads a pattern piece by piece, `time_pattern.blood` and `number_pattern.blood` write, and `time_read.blood` and `number_read.blood` read.

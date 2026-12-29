@@ -111,7 +111,7 @@ Forgetting a check should be a refusal and not a hole, so there are few places t
 
 - **`COPY` with files or programs on the server:** `42501`, as for a Postgres user without special rights. Encodings other than UTF-8 are `0A000`.
 - **`WHERE CURRENT OF`** a cursor: `0A000`.
-- **Parameters of types we don't have,** such as `inet`: `0A000`.
+- **Parameters of types we don't have,** such as `point`: `0A000`.
 - **`SET`, `SHOW` and `RESET`** work as in Postgres, with `SET LOCAL`, savepoints and rollback, and clients are told of changes. A client can also give them at its login, in `options=-c name=value` (libpq's `PGOPTIONS`). `pkg/settings/known.blood` lists every setting. These do something: `application_name`, `client_min_messages`, `DateStyle` (ISO only), `TimeZone`, `search_path`, `extra_float_digits` (1 to 3) and the `default_transaction_` ones. Hints for the planner, `work_mem` and `synchronous_commit` are taken and change nothing: commits are always flushed. The timeouts are below. Those that would change an answer or a promise, such as `client_encoding` and `bytea_output`, only take the value they have, and anything else is `0A000`. `SHOW ALL` isn't there yet.
 - **`\d` in `psql`**, which needs Postgres's catalog tables.
 

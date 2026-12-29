@@ -48,7 +48,7 @@ The numbers mean the same. EF Core and Npgsql first ask for every type there is,
 | subqueries | 3 | 3 | 3 | - |
 | enum | 10c | 3, 10c, S | 10c, S | 3, 10c, S |
 | cancelling | yes | yes | - | yes |
-| only in some | `FOR UPDATE`: yes | related rows in a second query: yes | `FOR UPDATE`: yes; `diesel setup`: 2, 3, 3b, S and functions in PL/pgSQL | insert from arrays: 3b; `listen`: yes; `inet`; `query!`, which checks queries while compiling: 2, 3b, 10c, S6-11 window functions, S |
+| only in some | `FOR UPDATE`: yes | related rows in a second query: yes | `FOR UPDATE`: yes; `diesel setup`: 2, 3, 3b, S and functions in PL/pgSQL | insert from arrays: 3b; `listen`: yes; `inet`: the type is there now, not run again since; `query!`, which checks queries while compiling: 2, 3b, 10c, S6-11 window functions, S |
 
 The drivers pgx 5, lib/pq, Npgsql 11 with Dapper, and tokio-postgres do the rest as with Postgres: prepared statements in every mode, batches and pipelines, `COPY` in both directions, transactions, cancelling, pools, connections that the server closed, and all the fields of an error. `LISTEN` works with all of them. What they still miss is serializable transactions (S6-12), `inet`, `pg_sleep` (**F**) and, in Npgsql, `"char"` when it doesn't load types.
 

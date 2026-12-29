@@ -44,6 +44,13 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - do: run `scripts/race-sample.sh` with longer rounds on the released 0.2.0, stock Postgres 19 beside it, at least twice, with memory in use and the time to load. Put the numbers in `docs/speed.md` and a short table in `README.md`, beside what works and what doesn't yet. Say what machine it was, and where Postgres wins.
 - done when: two runs agree well enough to quote, both files have the numbers, and it's pushed.
 
+### S0-L A smaller program
+- status: todo
+- deps: S0-K
+- found (2026-12-29): the Windows program has 12.7 MB (6.2 zipped), 6.5 around 0.0.1. Machine code went from 4.3 to 9.7 MB, and tables of languages and time zones from 2.2 to 2.9. SQLite has 1.6 MB, and the `postgres` program 11 MB of the 48 that Postgres installs.
+- do: find what the code is made of, by function, and what's there many times: generic code made anew for each type, functions copied into their callers, and drops and clones of big enums. Fix in Blood what belongs there. Measure what the library adds to a small app, too.
+- done when: `docs/speed.md` says where the bytes go, what can go without losing speed is gone, and the full set says when the program grows by more than a tenth.
+
 ### S0-H The Windows installer waits for other programs
 - status: todo
 - deps: S0-D
@@ -820,11 +827,19 @@ Before step 5, because everything should work before we test connections and spe
 - done when: a test shows the order, the model in its tests knows the line, and `KIND=advice` agrees with stock also on who gets a freed lock first.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
-- status: todo
+- status: doing
 - deps: S6-10
 - note: pgx and sqlx have types for them, and apps that log requests use `inet`.
+- note: written, and compared with stock on their own (`types-diff.sh`, `expr-diff.sh`, `KIND=networks scripts/sql-diff.sh`, "Network addresses" in `docs/queries.md`). Still to come before it's `done`: the full set. `inet_client_addr` needs `std.sys.Net.peer_addr`, which is a fix of ours in Blood.
 - do: the types with their text, binary and stored forms, order, operators and functions.
 - done when: `types-diff.sh` and `expr-diff.sh` find no difference with them among the types.
+
+### S6-10g `inet` in a network by an index
+- status: todo
+- deps: S6-10e
+- note: `a << '10/8'` and `a <<= '10/8'` read every row. Postgres turns them into a range of the index and checks what it finds.
+- do: the same in `pkg/expr/pin.blood`: from the network itself up to the last address in it, for `inet` and `cidr` columns, with the network known only when the query runs too.
+- done when: such a query finds its rows by the index, agrees with stock in `KIND=networks`, and reads no more than what's in the network.
 
 ### S6-7 Foreign keys
 - status: doing
