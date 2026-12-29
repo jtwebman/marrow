@@ -39,7 +39,7 @@ struct Add { insert: Insert, values: Vec<expr.Program> }
 
 /// A MERGE whose names are known, but which isn't made yet.
 struct CheckedCombine {
-    target: Shape
+    aim: Aim
     froms: expr.Froms
     on: expr.Bound
     /// Tables of the source: it has a row if any of these has.
@@ -48,7 +48,6 @@ struct CheckedCombine {
     returned: Option<expr.Targets>
     /// How many tables it has beside those of RETURNING.
     base: u64
-    rows: catalog.Rows
     /// It reads columns of the table, so rows must be there for a SELECT.
     reads: bool = false
 }
@@ -64,9 +63,9 @@ enum CheckedDeed {
 }
 
 /// Checks a MERGE. The binder is at a level of its own, where only the queries of its WITH are known.
-fn check_combine(mut b: expr.Binder, ast: sql.Ast, m: sql.Merge, target: Shape, rows: catalog.Rows) -> CheckedCombine fails { expr.Error } {
+fn check_combine(mut b: expr.Binder, ast: sql.Ast, m: sql.Merge, move aim: Aim) -> CheckedCombine fails { expr.Error } {
     check_order(ast, m)?
-    let table = expr.renamed(ast, m.table, target.table.named(.None))?
+    let table = expr.renamed(ast, m.table, aim.named())?
     let alias = if table.alias is .Some(a) { a.clone() } else { table.name.clone() }
     let froms = expr.Froms.new()
     let sides = b.read_sides(mut froms, move table, m.source)?
@@ -76,7 +75,7 @@ fn check_combine(mut b: expr.Binder, ast: sql.Ast, m: sql.Merge, target: Shape, 
     let returned: Option<expr.Targets> = .None
     if m.returning.is_some() {
         check_row_names(b, ast, m.returning)?
-        b.now.scope.returning = returning_tables(ast, m.table, target, m.returning)?
+        b.now.scope.returning = returning_tables(ast, m.table, aim, m.returning)?
         let before = b.see_merged(sides, acts(ast, m, .BySource))
         returned = check_returning(mut b, ast, m.returning)?
         b.forget_returned(move before)
@@ -86,9 +85,9 @@ fn check_combine(mut b: expr.Binder, ast: sql.Ast, m: sql.Merge, target: Shape, 
         let w = ast.merge_when(ast.item(m.whens, i))
         b.see_side(sides, match w.kind { .Matched => .Both, .BySource => .Target, .ByTarget => .Source })
         let condition: Option<expr.Bound> = if w.condition is .Some(x) { .Some(b.condition(x, .MergeWhen)?) } else { .None }
-        whens.push(CheckedWhen { kind: w.kind, condition, does: check_deed(mut b, ast, w.action, target.table, alias)? })
+        whens.push(CheckedWhen { kind: w.kind, condition, does: check_deed(mut b, ast, w.action, aim, alias)? })
     }
-    CheckedCombine { target: target.clone(), froms, on, surest: sides.surest.clone(), whens, returned, base: b.now.scope.tables.len(), rows: rows.clone() }
+    CheckedCombine { aim, froms, on, surest: sides.surest.clone(), whens, returned, base: b.now.scope.tables.len() }
 }
 
 /// Refuses a WHEN that comes after one of its kind without a condition.
@@ -121,7 +120,8 @@ priv fn joined_as(ast: sql.Ast, m: sql.Merge) -> sql.JoinKind {
     }
 }
 
-priv fn check_deed(mut b: expr.Binder, ast: sql.Ast, a: sql.MergeWhen.Action, t: catalog.Table, alias: str) -> CheckedDeed fails { expr.Error } {
+priv fn check_deed(mut b: expr.Binder, ast: sql.Ast, a: sql.MergeWhen.Action, aim: Aim, alias: str) -> CheckedDeed fails { expr.Error } {
+    let t = aim.table()
     match a {
         .Nothing => .Nothing
         .Delete => .Delete
@@ -130,7 +130,7 @@ priv fn check_deed(mut b: expr.Binder, ast: sql.Ast, a: sql.MergeWhen.Action, t:
             .Update { set: place_sets(mut b, ast, sets, t, alias, 0)? }
         }
         .Insert { columns, overriding, values } => {
-            let into = Into { table: t.named(.None), columns: insert_columns(ast, columns, t)?, is_named: columns.len > 0, sees: [], conflict: .None }
+            let into = Into { table: aim.named(), columns: insert_columns(ast, columns, t)?, is_named: columns.len > 0, sees: [], conflict: .None }
             let .Some(items) = values else { return .Insert { into, values: .None } }
             let (bound, given) = bind_row(mut b, ast, items, .ValuesRow)?
             check_count(b, ast, bound, into)?
@@ -147,13 +147,20 @@ priv fn check_deed(mut b: expr.Binder, ast: sql.Ast, a: sql.MergeWhen.Action, t:
 
 /// Makes it ready to run. `t` is the tree of its level.
 fn CheckedCombine.compile(move c: CheckedCombine, mut t: expr.Tree, mut set: Setting) -> Combine fails { expr.Error } {
-    let CheckedCombine { target: shape, froms, on, surest, whens, returned: asked, base, rows, reads } = c
+    let CheckedCombine { aim, froms, on, surest, whens, returned: asked, base, reads } = c
+    let seen = returned_rows(base, asked.is_some())
+    seen.push((0, false))
+    let lens = aim.open(mut t, seen)?
+    let shape = aim.shape
     set.target = .Some(shape.clone())
-    set.target_rows = rows
+    set.target_rows = aim.rows.clone()
     set.rule_merged(mut t, shape.table, reads)?
+    // Rows that the view doesn't show aren't there for ON.
+    if lens is .Some(l) && t.seen_by(0, l)? is .Some(x) { t.add_condition(0, x) }
     set.rule_tables(mut t, froms)?
     let rule: Option<expr.Program> = if t.rule_of(0) is .Some(x) { .Some(t.compile(x, .Filter)?) } else { .None }
     let target = Target.new(shape.table, mut set)?
+    let checks = aim.checks(lens, mut set)?
     let returned = compile_returning(mut t, base, asked)?
     let all: Vec<When> = []
     let edits: Vec<Edit> = []
@@ -169,8 +176,15 @@ fn CheckedCombine.compile(move c: CheckedCombine, mut t: expr.Tree, mut set: Set
         match w.does {
             .Nothing => ()
             .Delete => edits.push(told_edit(target, [], true, reads, returned, mut t, mut set)?)
-            .Update { set: given } => edits.push(told_edit(target, given, false, reads, returned, mut t, mut set)?)
-            .Insert { into, values } => adds.push(told_insert(target, into, values, reads, returned, mut t, mut set)?)
+            .Update { set: given } => {
+                edits.push(told_edit(target, aim.place_given(given.clone(), .Merge, mut set)?, false, reads, returned, mut t, mut set)?)
+                edits[edits.len() - 1].target.guards.append_cloned(checks)
+            }
+            .Insert { into, values } => {
+                let at = Into { columns: aim.place_columns(if values is .Some(list) { into.columns[..list.len()].to_vec() } else { [] }, .Merge, mut set)?, ..into }
+                adds.push(told_insert(target, at, values, reads, returned, mut t, mut set)?)
+                adds[adds.len() - 1].insert.target.guards.append_cloned(checks)
+            }
         }
         all.push(When { kind: w.kind, condition, does })
     }

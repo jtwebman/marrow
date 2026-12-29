@@ -8,7 +8,7 @@ How `CREATE VIEW` works, for whoever changes the code. What a user could notice 
 - **So nothing that's renamed later changes a view.** Columns added later don't show in its `SELECT *`.
 - **What a view uses can't be dropped** without `CASCADE`, which drops the view too.
 - **Reading a view is reading its query,** as if it stood there in brackets. Locks, `FOR UPDATE` and memory go by the tables below.
-- Rows can't be changed through a view yet (`0A000`).
+- **Rows can be changed through a simple view:** one that shows rows of one table, or of another such view, as they are.
 
 ## What's kept
 
@@ -46,6 +46,17 @@ A dump writes each view after those that it reads. That's not always the order t
 - A view that would read itself is refused with `42P17`.
 - Everyone who uses a view locks it like a table, and the tables below it too.
 
+## Changing rows
+
+`INSERT`, `UPDATE`, `DELETE` and `MERGE` on a view change the table below it.
+
+- **Which views:** those that read one table or one such view, without `WITH`, `DISTINCT`, `GROUP BY`, `HAVING`, `LIMIT`, `OFFSET`, `UNION`, aggregates, window functions or functions that give rows. For others it's `55000`, with a detail that names the reason. A column that's an expression can be read but not set (`0A000`).
+- **How:** the statement is checked against the view's columns, and `Aim` (`pkg/run/through.blood`) knows what's below. When it's made ready, `Aim.open` puts the table in the view's place, and `Lens` (`pkg/expr/lens.blood`) has what the view's columns are and which rows it shows. From then on it's a change of the table like any other.
+- **Rows that the view doesn't show** are left alone by `UPDATE` and `DELETE`, and aren't there for a `MERGE`. If one is in the way of an `INSERT .. ON CONFLICT DO UPDATE`, it's `55000`.
+- **A new row needn't show in the view,** unless `WITH CHECK OPTION` says so (`44000`). `CASCADED`, the default, asks the views below too. `LOCAL` asks only the view and those below that have the option themselves.
+- **What a column starts as:** the view's own default (`ALTER VIEW .. ALTER .. SET DEFAULT`), then that of the views below, then the table's.
+- **Rights:** the user needs them on the view, and the owner of each view on what's below it. With `security_invoker` it's the user there too. `SELECT` below is needed only if the statement reads something.
+
 ## Rights
 
 - Whoever reads a view needs `SELECT` on the view, or on the columns they read.
@@ -59,10 +70,12 @@ A dump writes each view after those that it reads. That's not always the order t
 
 - `pg_get_viewdef` gives the author's words, comments and all, not Postgres's own layout of the query.
 - A view with the name of an object as a constant, such as `'people'::regclass`, is refused (`0A000`), unless it's one of the system's with its schema in front (`'pg_catalog.pg_class'::regclass`). It would mean another object once that's renamed.
-- `WITH CHECK OPTION`, defaults for a view's columns, `INSERT`, `UPDATE` and `DELETE` through a view, and materialized views: `0A000`.
+- Materialized views, triggers and rules on views: `0A000`.
+- `WITH CHECK OPTION`, and `ON CONFLICT DO UPDATE`, on a view whose condition has a query in it: `0A000` for now.
 - Every error here has Postgres's SQLSTATE. Some have other words.
 
 ## How it's tested
 
 - `KIND=views scripts/sql-diff.sh` makes views of random queries, renames, adds and drops what they read, and compares every answer with stock Postgres 19, system tables included.
+- `pkg/marrow/through_tests.blood` has stock's answers for changes through views, their rights and rules about rows among them.
 - `pkg/marrow/view_tests.blood` closes and opens the database, and builds a database from another one's dump, and a third from that.

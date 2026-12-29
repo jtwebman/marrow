@@ -41,6 +41,7 @@ import semi_scripts
 import advice_scripts
 import chance_scripts
 import composite_scripts
+import through_scripts
 import view_scripts
 import whole_scripts
 import window_scripts
@@ -649,6 +650,7 @@ KINDS = {
     "composite": (composite_scripts, 2),
     "whole": (whole_scripts, 2),
     "views": (view_scripts, 3),
+    "through": (through_scripts, 3),
     "windows": (window_scripts, 3),
     "boxes": (box_scripts, 2),
     "keys": (key_scripts, 2),
