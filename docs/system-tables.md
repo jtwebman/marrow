@@ -25,7 +25,9 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 - Nobody can change them. `INSERT`, `UPDATE` and `DELETE` get `42501`, where Postgres lets a superuser break the database, and has other codes for its views.
 - `information_schema` gives its columns' plain types (`varchar`, `int4`, `name`), which is also what a client of Postgres is told, and not the domains `sql_identifier` and so on.
 - Numbers of objects differ. Those of Postgres's own tables, types and functions are the same.
-- Columns for things that Marrow doesn't have are 0, null or false: sizes in pages, toast tables, `relfrozenxid`, and the type that each table has in Postgres (`reltype`). `reltuples` is -1, "not counted".
+- Columns for things that Marrow doesn't have are 0, null or false: sizes in pages, toast tables and `relfrozenxid`. `reltuples` is -1, "not counted".
+- `regproc` and `pg_proc` know the functions that types are made of, such as `array_in`. Other functions, such as `now`, are `0A000` as a `regproc`.
+- The type of a table's or view's rows has the same number as the table itself (`pg_class.reltype` is `pg_class.oid`), where Postgres gives it one of its own. It has no array type: its `typarray` is 0, and an array of a table's rows is a `record[]`.
 - `adbin`, `conbin`, `indexprs`, `indpred`, `polqual` and `polwithcheck` hold the expression as SQL, and not Postgres's inner form. `pg_get_expr` gives the same text as in Postgres.
 - `pg_get_constraintdef(oid, true)` and `pg_get_indexdef(oid, 0, true)` give the same text as without `true`. Postgres leaves out some parentheses there.
 - `conpfeqop`, `conppeqop` and `conffeqop`, the operators that a foreign key compares with, are null, because there's no `pg_operator`. Postgres keeps foreign keys with triggers, and we don't, so `pg_trigger` has none, but `relhastriggers` is true for both tables as in Postgres.
