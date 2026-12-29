@@ -1117,6 +1117,7 @@ After step 6. No benchmarks and no connection tests before it.
 ### S5-1 Race stock Postgres **DECISION**
 - status: todo
 - deps: S3-6, S4-4, S4-5, S4-6, S2-9, step 6
+- found (2026-12-28, a rough sample on a busy machine, `docs/speed.md`): stock is 2 to 5 times faster at nearly everything. Look first at a small join by key (0.7 ms) and at a lookup over the network (0.1 ms, where the library needs 2 us): both are what every app does most.
 - do: run every ACID and low-resource test, then `pgbench` lookups and writes at 1, 8 and 32 clients with full durability on, against stock Postgres 19.
 - done when: the results are in `docs/speed.md`, and the choice to carry on or tune more is in `plan.md`.
 
