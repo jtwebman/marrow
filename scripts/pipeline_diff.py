@@ -300,12 +300,13 @@ def reason(a, b, show):
     if missing and y == f"E C42704 | Mtype with OID {missing[1]} does not exist":
         return "a type that isn't there"
     # These end their transaction at once, though others of the pipeline follow.
-    if at and any(m.startswith(("C b'DISCARD ALL", "C b'VACUUM")) for m in a[:at]):
-        gone = ("n ", "E C34000 | Mportal", "E C55000 | Mportal")
-        if x.startswith(gone) and y.startswith(gone):
-            return "a portal that DISCARD ALL or VACUUM ended"
-        if x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL"):
-            return "a second DISCARD ALL in a pipeline"
+    if any(m.startswith("C b'VACUUM") for m in a[:at]) and x.startswith(("n ", "E C55000 | Mportal")) and y.startswith("E C34000 | Mportal"):
+        return "a portal that VACUUM ended"
+    if x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL"):
+        return "a second DISCARD ALL in a pipeline"
+    # Stock read the statement while the table was there, and looks for it by its number once it runs.
+    if x.startswith("E CXX000 | Mcould not open relation with OID") and y.startswith("E C42P01 | Mrelation"):
+        return "a table that was dropped before the statement ran"
     others = [[m for m in side if not m.startswith("D ")] for side in (a, b)]
     if x[:2] == y[:2] == "D " and others[0] == others[1] and any("returning" in s for s in show):
         return "the first rows of a change, in no order that was asked for"
