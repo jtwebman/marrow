@@ -19,7 +19,7 @@ A view is a `catalog.Table` with a `ViewBody` (`pkg/catalog/view.blood`) and no 
 | `query` | Its words, and the time, time zone and date order they were written in, as for a default (`Written`) |
 | `uses` | For every table in the query, in the order they're written: its number, its name then, the names of all its columns then, and which of them the query reads |
 | `keys` | The primary keys it can't do without: `GROUP BY id` lets the other columns be used only while `id` is the key |
-| `kinds` | The enums of what it reads |
+| `kinds` | The enums and domains of the columns that it reads |
 
 - When a statement names a view, the tables in the view's query are found by number, and the binder gets them under the names that the query knows (`Sources`, `Use`). A column that came later has no name there, so nothing can mean it by mistake.
 - Names of types and sequences keep their numbers too, as in defaults.

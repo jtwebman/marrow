@@ -847,8 +847,24 @@ def script(r):
             return "select %s from %s_populate_record%s(null::t, %s) x" % (what, kind, "set" if many else "", text)
         return "select %s from %s_to_record%s(%s) as x(%s)" % (what, kind, "set" if many else "", text, ", ".join("%s %s%s" % (n, *of[n]) for n in of))
 
+    shown = r.sample(list(columns), r.randint(1, len(columns))) if r.random() < 0.4 else []
+
+    def through():
+        """Something with the view."""
+        c = r.choice(shown)
+        many = columns[c][1]
+        i = r.randint(at + 1, at + 40)
+        return r.choice(["insert into vw (id, %s) values (%d, %s)%s" % (c, i, value(c), r.choice(["", " returning *"])), "update vw set %s = %s where id < %d" % (c, value(c), r.randint(2, 9)), "update vw set id = id + 100 where %s is null" % c, "select * from vw order by id", "select e, pg_typeof(e) from vw order by id",
+                         "select id, pg_typeof(%s) from vw order by id" % c, "delete from vw where %s = %s returning *" % (c, value(c) if many else r.choice(WORTH[over[columns[c][0]]][:3])),
+                         "merge into vw using (values (%d), (%d)) s (i) on vw.id = s.i when matched then update set %s = %s when not matched then insert (id, %s) values (s.i, %s)" % (max(at, 1), i, c, value(c), c, value(c)), "create or replace view vw as select id, %s, %s as e from t" % (", ".join(shown), one())])
+
     at = 0
+    if shown:
+        out.append("create view vw as select id, %s, %s as e from t%s" % (", ".join(shown), one(), r.choice(["", " where " + cond(), " where %s with check option" % cond()])))
     for _ in range(r.randint(12, 26)):
+        if shown and r.random() < 0.2:
+            out.append(through())
+            continue
         if r.random() < 0.12:
             out += retype()
             continue
@@ -883,7 +899,9 @@ def script(r):
             at += 1
         else:
             out.append(r.choice(["select id, %s, %s from t where %s order by id" % (one(), one(), cond()), "select id, %s from t order by id" % one(), "select %s, count(*) from t group by 1 order by 1" % r.choice(list(columns)), "select %s" % ", ".join("%s::%s" % (r.choice(WORTH[over[d]]), d) for d in over),
-                                 "select a.id, b.id from t a join t b on a.x = b.x order by 1, 2", "select distinct y, pg_typeof(y) from t order by y", "select id, x from t union all select id + 1000, x from t order by 1"]))
+                                 "select a.id, b.id from t a join t b on a.x = b.x order by 1, 2", "select distinct y, pg_typeof(y) from t order by y", "select id, x from t union all select id + 1000, x from t order by 1",
+                                 "select q.id, q.v from (select id, %s as v from t where %s) q where q.id < 9 order by 1" % (one(), cond()), "select t.id, q.v from t left join (select id, %s as v from t) q on q.id = t.id + 1 order by 1" % r.choice(list(columns)),
+                                 "select id from t where exists (select from t u where u.id = t.id and (%s) is not null) order by 1" % one()]))
     out += ["rollback", *SHOWN, "select * from t order by id"]
     if r.random() < 0.4:
         d = r.choice(list(over))
