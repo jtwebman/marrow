@@ -899,7 +899,14 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-13
 - do: owners of tables, schemas and sequences (`OWNER TO`, `ALTER DEFAULT PRIVILEGES`), `GRANT` and `REVOKE` of rights and of roles, `SET ROLE`, roles in roles, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and users that aren't superusers. `has_table_privilege` and its like answer for real. Rights are checked when a statement is planned, and kept plans are checked again when rights change.
 - done when: with random users, rights and statements, each gets what stock gives them, `42501` at the same places, and nobody reads or changes what they may not, also through `COPY`, `RETURNING`, error messages, kept plans and foreign keys.
-- note: landed: owners, `OWNER TO`, `REASSIGN OWNED`, `DROP OWNED`, `SET ROLE`, roles in roles (`pkg/catalog/deeds.blood`, `bonds.blood`, `Session.act_as`), rights on objects and their defaults (`acl.blood` has the rules, `grants.blood` the statements), and **users that aren't superusers**, with a check wherever something is read or changed. What a new feature has to do for that is in `docs/server.md`: `Need` for a query's tables (`pkg/run/needs.blood`; `whom` is there for views), `guard_of` and `fee_of` for new kinds of statements and functions (`pkg/run/guards.blood`), and `pkg/catalog/guard.blood` for changes to the catalog. New statements belong in `pkg/marrow/rights_tests.blood` and `scripts/grant_scripts.py` too. Left: `ALTER ROLE .. SET` and `CONNECTION LIMIT`, and the views `pg_roles`, `pg_user`, `pg_shadow` and `pg_group`, because a user who isn't a superuser can't read `pg_authid`. Postgres's own roles, such as `pg_read_all_data`, aren't there either: granting one says that the role doesn't exist.
+- note: landed: owners, `OWNER TO`, `REASSIGN OWNED`, `DROP OWNED`, `SET ROLE`, roles in roles (`pkg/catalog/deeds.blood`, `bonds.blood`, `Session.act_as`), rights on objects and their defaults (`acl.blood` has the rules, `grants.blood` the statements), and **users that aren't superusers**, with a check wherever something is read or changed. What a new feature has to do for that is in `docs/server.md`: `Need` for a query's tables (`pkg/run/needs.blood`; `whom` is there for views), `guard_of` and `fee_of` for new kinds of statements and functions (`pkg/run/guards.blood`), and `pkg/catalog/guard.blood` for changes to the catalog. New statements belong in `pkg/marrow/rights_tests.blood` and `scripts/grant_scripts.py` too. Settings kept with `ALTER ROLE .. SET` and `ALTER DATABASE .. SET` are in `pkg/catalog/role_settings.blood`, and `Client.start_of` applies them at the login. `Front.lodge` counts sessions for `CONNECTION LIMIT`. What's left is S6-13f. Before this is `done` it needs the full set of tests.
+
+### S6-13f The rest about roles
+- status: todo
+- deps: S6-13d
+- note: the views `pg_roles`, `pg_user`, `pg_shadow` and `pg_group` are there (S6-14).
+- do: `GRANT` on system tables and their views, which is `0A000` now; pgbouncer is often given `pg_shadow`. `information_schema` shows a user who isn't a superuser only what they have a right to. `\du`. Postgres's own roles, such as `pg_read_all_data` and `pg_database_owner`: granting one now says that the role doesn't exist. `ALTER DATABASE .. OWNER TO`.
+- done when: `\du` works for every user, and scripts with these say the same as stock.
 
 ### S6-13e TLS
 - status: todo
@@ -908,11 +915,12 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `psql`, psycopg and node-postgres connect with `sslmode=verify-full`, or `docs/server.md` shows a tested way with a proxy.
 
 ### S6-13b Who sees which rows and columns
-- status: todo
+- status: doing (row-security)
 - deps: S6-13, S6-3
 - note: the user's idea (2026-12-27), off unless a table asks for it. Apps with many customers in one table rely on it, and so does what's built for Supabase, so the syntax is Postgres's.
 - do: `CREATE`, `ALTER` and `DROP POLICY`, `ENABLE` and `FORCE ROW LEVEL SECURITY`, permissive and restrictive rules, `USING` and `WITH CHECK`, `current_setting` and `set_config` for who's asking, and `GRANT` and `REVOKE` for single columns. A rule such as `tenant_id = current_setting('app.tenant')` uses an index. An error, a constraint, a plan that's kept, `COPY`, `RETURNING`, a rollup or a function that fails must not tell of rows that a client may not see, apart from what Postgres's manual says can't be helped, which our docs repeat. Say so when a rule doesn't hold for the table's owner, which surprises people in Postgres.
 - done when: with random rules, roles and queries, each client gets exactly what a query with the rule written out by hand gives, and changes only what it may.
+- done so far: piece 1 of 3, the rules themselves (`pkg/catalog/policy.blood`): `CREATE`, `ALTER` and `DROP POLICY`, `COMMENT ON POLICY`, `pg_policy`, dumps, and what follows when a column, type or role goes. `KIND=policies scripts/sql-diff.sh` compares them with stock. `ENABLE` and `FORCE` are `0A000` in `Altering.apply` until piece 2 (every query goes by the rules) and piece 3 (kept plans, what errors tell) are in.
 
 ### S6-13c Request context: which user and which trace a query is for
 - status: todo
@@ -936,7 +944,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `\d` of one table takes as long with 10,000 tables as with 10.
 
 ### S6-14 System tables for ORMs and `\d`, `EXPLAIN`
-- status: todo
+- status: doing (systables)
+- done so far: the system views and `information_schema`, written as queries of our own over the system tables (`pkg/catalog/system_views.sql`, `docs/system-tables.md`).
 - deps: S4-3c, S6-3, S6-9
 - do: What `psql`'s `\d` family, `pg_dump`, SQLAlchemy, Django and the apps of S4-2d ask for. `EXPLAIN` shows our own plans.
 - done when: each of those runs its own checks or migrations against Marrow.
