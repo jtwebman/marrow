@@ -58,7 +58,11 @@ The user wants to hear of each of these when it's made, and can change any of th
   - All that's kept for one role in one database takes at most 64 KB, because every login reads it before its memory is counted.
 - **Rules about rows** (S6-13b, 2026-12-28), with Postgres's `CREATE POLICY`.
   - They're kept in the row of their table, as their own words, like a `CHECK`. So whatever changes a table changes its rules in the same step, and old snapshots see the old ones.
-  - `ENABLE` and `FORCE ROW LEVEL SECURITY` are refused (`0A000`) until every way to a row goes by the rules. A rule that's kept but doesn't hold must not look as if it does.
+  - A rule belongs to its table, whatever joins and queries are around it: it's checked where the rows are read, before every other condition, even one that needs no row. Postgres lets functions that it knows to tell nothing go first. We don't need that list, because an index only compares, and nothing else goes before a rule.
+  - Whoever plans a way to a table's rows asks whether its rules were added, and fails (`XX000`) if not. So a new kind of statement that forgets them is refused and not a hole.
+  - In a transaction that keeps to an old snapshot, a table whose rules changed since gives `40001`. Postgres puts the new rules on the old rows, but the old table may lack what they name, and the old rules would show what somebody may no longer see.
+  - The catalog's format went up with this, or an older Marrow would open the file and show every row.
+  - A plan is kept with what it asked of the session, such as `current_setting('app.tenant')`, and made again when that's another. So the setting is a plain value in the plan and finds an index.
   - A query in a rule, a sequence, and `'name'::regclass` are refused in rules for now. The first comes with views, which keep a query's tables by number: by name, somebody could put another table in its place.
   - `marrow dump` writes the rules with the names of their roles, warns which users must be there first, and has them after the rows. A rule for the database's owner is written as `current_user`.
 - **`VACUUM` does nothing and `VACUUM FULL` is refused.**
