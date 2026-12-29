@@ -1283,7 +1283,7 @@ def allowed(statement, a, b, before, script):
         return "either of two equal rows"
     if all(re.match(r"err\t42883\tcould not identify an? \w+ (operator|function) for type ", x) for x in (a, b)) and " for type record\t" in b:
         return "a table's row type is called record"
-    if re.match(r"err\t42703\tcolumn \w+\.\w+ does not exist\t", a) and re.match(r'err\t42703\tcolumn "\w+" not found in data type ', b):
+    if re.match(r"err\t42703\tcolumn \w+\.\w+ does not exist\t", a) and re.match(r'err\t42703\tcolumn "\w+" (not found in data type |does not exist\t)', b):
         return "a field that a table's row doesn't have, in other words"
     if a.startswith("ok") and b.startswith("ok") and re.search(r"from \(select b, nextval\(.*\) x where b ", statement):
         return "numbers for rows that are left out later"
