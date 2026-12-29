@@ -40,7 +40,7 @@ priv fn columns_for_view(ast: sql.Ast, names: sql.Names, given: [expr.Column], e
         if !seen.insert(name.clone()) { fail refused("42701", "column \"$name\" specified more than once") }
         if x.of.is_row() || x.of is .Void { fail refused("42P16", "column \"$name\" has pseudo-type ${env.name_of(x.of)}") }
         if x.undecided { fail hinted(refused("42P22", "no collation was derived for view column \"$name\" with collatable type ${env.name_of(x.of)}"), "Use the COLLATE clause to set the collation explicitly.") }
-        out.push(Column { name, of: x.of, typmod: x.typmod, not_null: false, collation: x.collation.clone() ?? env.collation.clone(), default: .None })
+        out.push(Column { name, of: x.of, typmod: x.typmod, domain: x.domain, not_null: false, collation: x.collation.clone() ?? env.collation.clone(), default: .None })
     }
     out
 }
@@ -54,8 +54,8 @@ priv fn check_replaced(old: Table, new: [Column], env: types.Env) fails { expr.E
         if was.name != is_now.name {
             fail hinted(refused("42P16", "cannot change name of view column \"${was.name}\" to \"${is_now.name}\""), "Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead.")
         }
-        if was.of != is_now.of || was.typmod != is_now.typmod {
-            fail refused("42P16", "cannot change data type of view column \"${was.name}\" from ${env.full_name_of(was.of, was.typmod)} to ${env.full_name_of(is_now.of, is_now.typmod)}")
+        if was.declared() != is_now.declared() || was.typmod != is_now.typmod {
+            fail refused("42P16", "cannot change data type of view column \"${was.name}\" from ${env.full_name_of(was.declared(), was.declared_typmod())} to ${env.full_name_of(is_now.declared(), is_now.declared_typmod())}")
         }
         if was.collation != is_now.collation { fail refused("42P16", "cannot change collation of view column \"${was.name}\" from \"${was.collation.name}\" to \"${is_now.collation.name}\"") }
     }
@@ -171,7 +171,7 @@ priv fn uses_of(sources: Sources, bound: BoundView) -> Vec<Use> {
     out
 }
 
-/// The keys that it relies on, and the enums of what it reads.
+/// The keys that it relies on, and the types of users that its columns are of.
 priv fn ViewBody.note_needs(mut body: ViewBody, sources: Sources, bound: BoundView) {
     for x in sources.all {
         let .Ok(t) = x.table else { continue }
@@ -179,7 +179,7 @@ priv fn ViewBody.note_needs(mut body: ViewBody, sources: Sources, bound: BoundVi
         if bound.notes.keyed.contains(t.id) { for r in t.rules { if r.kind is .PrimaryKey && !body.keys.contains(r.id) { body.keys.push(r.id) } } }
         for i in 0..t.columns.len() {
             if !bound.notes.reads.contains((t.id, i.to_u32())) { continue }
-            if enum_in(t.columns[i].of) is .Some(e) && !body.kinds.contains(e) { body.kinds.push(e) }
+            if own_in(t.columns[i].declared()) is .Some(e) && !body.kinds.contains(e) { body.kinds.push(e) }
         }
     }
 }
@@ -207,8 +207,8 @@ fn Change.plan_create_view(mut c: Change, s: store.Store, mut w: store.Worker, m
         return c.ask_for_more()
     }
     if c.stale || !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
-    for one in sources.all { if one.table is .Ok(table) { know_enums(mut who.env, table) } }
-    c.reader.show_enums(s, mut w, v, x, mut who.env.enums)?
+    for one in sources.all { if one.table is .Ok(table) { know_types_of(mut who.env, table) } }
+    c.reader.show_types(s, mut w, v, x, mut who.env.enums, mut who.env.domains)?
     sources.settle(who.env)?
     who.env.most = c.most
     c.take_room(s)?
@@ -239,10 +239,11 @@ fn Change.plan_create_view(mut c: Change, s: store.Store, mut w: store.Worker, m
     }
 
     let env = who.env
-    let query = Written { text: query_text(ast, create), now: env.now, zone: env.zone.name.clone(), order: env.order }
-    let .Some(kept) = expr.View.of(query.parse_whole()?) else { fail damaged("a view that isn't a query") }
+    let query = types.Written { text: query_text(ast, create), now: env.now, zone: env.zone.name.clone(), order: env.order }
+    let .Some(kept) = expr.View.of(expr.parse_whole(query)?) else { fail damaged("a view that isn't a query") }
     if kept.tables().len() != own.len() { fail damaged("a view that reads something else once it's kept") }
-    query.learn_names_of(kept.tree(), env)
+    expr.learn_names_in(mut query, kept.tree(), env)
+    c.must_use_for_view(s, mut w, v, x, columns, query)?
     let body = ViewBody { query, uses: uses_of(sources, bound), through: bound.through.clone(), rule: if old is .Some(was) && was.query is .Some(b) { b.view().rule } else { c.id(s, 0)? } }
     body.note_needs(sources, bound)
 
@@ -257,7 +258,7 @@ fn Change.plan_create_view(mut c: Change, s: store.Store, mut w: store.Worker, m
             table.columns[i].default_id = was.columns[i].default_id
         }
     }
-    table.take_enums(env)?
+    table.take_types(env)?
     table.date_expressions(table.stamp)
     if old is .Some(was) { return c.put_in_place(was, table, [])? }
     check_size(table)?
@@ -292,9 +293,14 @@ fn Change.alter_view(mut c: Change, s: store.Store, mut w: store.Worker, mut t: 
 /// Adds the views that can't be there without this object, or without one of its columns if there's a `place`, and then all
 /// that read those.
 fn Change.follow_views(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, object: u32, place: Option<u32>, on: Entity, mut k: Cascade) fails { store.Stop, expr.Error } {
+    let readers = c.readers_of(s, mut w, v, object, place)?
+    readers.reverse()
+    for view in readers { c.follow_view(s, mut w, v, view, on, mut k)? }
+}
+
+fn Change.follow_view(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, view: u32, on: Entity, mut k: Cascade) fails { store.Stop, expr.Error } {
     // Each comes twice: once to add those that read it, and then to be added itself.
-    let work: Vec<(u32, Entity, bool)> = []
-    for view in c.readers_of(s, mut w, v, object, place)? { work.push((view, on, false)) }
+    let work: Vec<(u32, Entity, bool)> = [(view, on, false)]
     while (try work.pop()) is .Ok(next) {
         let (view, needs, is_ready) = next
         if is_ready {

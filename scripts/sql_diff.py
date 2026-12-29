@@ -42,6 +42,7 @@ import semi_scripts
 import advice_scripts
 import chance_scripts
 import composite_scripts
+import domain_scripts
 import through_scripts
 import view_scripts
 import whole_scripts
@@ -641,6 +642,7 @@ KINDS = {
     "advice": (advice_scripts, 1),
     "chance": (chance_scripts, 1),
     "enums": (enum_scripts, 2),
+    "domains": (domain_scripts, 2),
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
     "networks": (network_scripts, 2),
@@ -1176,6 +1178,11 @@ def spelled_out(line, answer, named):
     return line
 
 
+def without_casts(text):
+    """What an expression says without the types that it names."""
+    return re.sub(r"::(double precision|character varying|\w+\.\w+|\w+)(\(\d+(,\d+)?\))?(\[\])?|[()]", "", text)
+
+
 THROWN_AWAY = "values that are thrown away, so nobody works them out"
 USED_UP = "numbers that a failed INSERT used up"
 
@@ -1244,6 +1251,26 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes"
     if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t((UPDATE|DELETE|SELECT) 0(\t[^|]*)?|SELECT 1\tmax:[^|]*\|\t\\N\t\\N\t0\t0\t\\N ?)$", b) and "::text::" in statement:
         return "a value that no row asked for"
+    if a.startswith(("err\t23514\tvalue for domain", "err\t23502\tdomain")) and re.sub(r"domain \S+ ", "", a) == re.sub(r"domain \S+ ", "", b) and " default " in script:
+        return "a default of a domain is checked as a value of that domain, and not first of the one it's over"
+    if re.match(r"insert into \w+ \(", statement) and " default " in script and a.startswith(("err\t23514\tvalue for domain", "err\t23502\tdomain")) and b.startswith(("err\t22001", "err\t22003")):
+        return "the first of two mistakes"
+    if "pg_get_expr(adbin" in statement and "create domain" in script and a.startswith("ok") and without_casts(a) == without_casts(b):
+        return "a default that says the same with other casts"
+    if statement.startswith("alter table") and a.startswith("err\t42") and b.startswith("err\t0A000\tcannot alter type of a column used by a view or rule"):
+        return "the first of two mistakes"
+    if statement.startswith("prepare ") and a == "ok\tPREPARE" and b.startswith("err\t22"):
+        return "a constant that doesn't fit is told at PREPARE"
+    if statement.startswith("prepare ") and a.startswith("err\t42704") and b.startswith("err\t42P01"):
+        return "the first of two mistakes"
+    if re.match(r"alter (domain|type) \S+ set schema ", statement) and a.startswith("err\t42501\tpermission denied for schema") and b.startswith("err\t42501\tmust be owner of type"):
+        return "the first of two mistakes"
+    if a.startswith(("err\t23514\tvalue for domain", "err\t23502\tdomain")) and b.replace("domain public.", "domain ") == a:
+        return "a type's name with its schema"
+    if a.startswith("err\t23514\tvalue for domain") and b.startswith("err\t40001") and re.search(r"(?m)^(@\d )?alter domain", script):
+        return "a domain that others changed after the snapshot"
+    if statement.startswith("alter domain") and a.startswith("err") and re.sub(r'column "[^"]*"( of table "[^"]*")?', "", a) == re.sub(r'column "[^"]*"( of table "[^"]*")?', "", b):
+        return "which of several columns is in the way of a domain"
     if ("referenced type was concurrently dropped" in a or "cache lookup failed for type" in a) and "err\t42704" in b:
         return "a type that's gone by then"
     if a == "waits" and b.startswith("err\t42703") and re.search(r"\balter table\b", script):
@@ -1479,8 +1506,13 @@ def allowed(statement, a, b, before, script):
         return "a prepared statement about the row type of a table that's gone"
     if "_to_record" in statement and "int2vector" in statement and a.startswith("ok") and b.startswith("err\t42804\tarray is not a valid int2vector"):
         return "an array that's no int2vector is refused though nobody prints it"
-    if statement.startswith("select") and "_recordset(" in statement and " limit " in statement and a.startswith("err\t22") and b.startswith("ok"):
+    if statement.startswith("select") and "_recordset(" in statement and " limit " in statement and a.startswith(("err\t22", "err\t23")) and b.startswith("ok"):
         return "a mistake in a row past the limit"
+    # Ours reads a whole row before it checks what domains want of it.
+    if re.search("_(record|recordset)\\(", statement) and "create domain" in script and all(x.startswith(("err\t22", "err\t23")) for x in (a, b)):
+        return "which of a record's mistakes is told first"
+    if statement.startswith("alter table") and " type " in statement and "create domain" in script and all(x.startswith(("err\t22", "err\t23502\tdomain", "err\t23514\tvalue for domain")) for x in (a, b)):
+        return "which row's mistake is told first"
     if a.startswith("ok") and b.startswith("err\t22003") and contradicts_itself(statement):
         return "conditions that contradict each other"
     if reads_several(statement) or re.search(r"\b(intersect|except)\b", statement):

@@ -17,8 +17,13 @@ pub struct Txn {
     /// The blocks of history it has something in.
     priv blocks: Vec<u64>
     priv locks: Vec<u32>
-    /// The lock it waits to have for itself.
+    /// The lock it waits for.
     priv sought: Option<Sought>
+    /// Where it stands in line. A statement that waited goes through its steps from the start, and mustn't lose its place
+    /// before it comes back to this one.
+    priv place: Option<Sought>
+    /// It left a line, or gave something back, and nobody has told those who may go because of that.
+    priv freed: bool
     /// The session it belongs to, if others may wait for that: `Store.advise`.
     pub session: u64
     priv asked: Option<Asked>
@@ -38,7 +43,7 @@ pub struct Txn {
 /// Whether it holds a table, or anything else that `Store.lock` gives.
 pub fn Txn.holds_any(t: Txn) -> bool { !t.locks.is_empty() }
 
-pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, step: 0, waits: false, cleans: false, drops_trees: false, changes_tables: false, blocks: [], locks: [], sought: .None, session: 0, asked: .None, advice: [], held: [], keeps: [], whole: [], wish: .None, speech: [] } }
+pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, step: 0, waits: false, cleans: false, drops_trees: false, changes_tables: false, blocks: [], locks: [], sought: .None, place: .None, freed: false, session: 0, asked: .None, advice: [], held: [], keeps: [], whole: [], wish: .None, speech: [] } }
 
 /// Lets whoever asks for this tell its own changes from those that the transaction made before: a row that it changed
 /// says `step` from now on. The first step is free, and later ones cost each row four bytes. False if there were too many.
@@ -122,7 +127,7 @@ priv enum Did {
 pub fn Store.write(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], what: Write, seen: Option<Snapshot>) -> Wrote fails { Stop } {
     s.ready()?
     s.begin(mut t, if what is .Delete { .Urgent } else { .Ordinary })?
-    s.stop_waiting(mut t)
+    s.go_on(mut t)
     w.rank = if what is .Delete { .Delete } else { .Ordinary }
     let frames: [Frame] = s.pager.cache.frames.view_linear()
     let tries: u64 = 0
@@ -432,7 +437,10 @@ pub fn Store.undo_to(s: Store, mut w: Worker, mut t: Txn, to: Option<row.Past>) 
     s.stop_waiting(mut t)
     let any = t.last != to
     while t.last != to && t.last is .Some(at) { s.undo_one(mut w, mut t, at)? }
-    if any { s.waits.look_again(t.id) }
+    if any {
+        s.waits.look_again(t.id)
+        t.freed = true
+    }
 }
 
 /// Where a transaction is, for a savepoint.
@@ -576,7 +584,8 @@ pub fn Store.lock(s: Store, mut t: Txn, id: u32, how: Hold) -> bool fails { Stop
     s.begin(mut t, need)?
     if !s.has_room_for_lock(need) && !t.locks.contains(id) { fail .OverBudget }
     let sought = Sought { id, how }
-    if t.sought != .Some(sought) { s.stop_waiting(mut t) }
+    if t.sought != .Some(sought) { s.go_on(mut t) }
+    if t.place is .Some(p) && p.id == id && p.how != how { s.leave_line(mut t) }
     let got = s.locks.take(id, t.id, how, true, s.wal.log.flushed())
     if got is .Held { .. } && s.is_stuck_in_line(t.id, .Table { sought }, t.session_name()) { got = s.locks.take(id, t.id, how, false, s.wal.log.flushed()) }
     let new = match got {
@@ -588,11 +597,17 @@ pub fn Store.lock(s: Store, mut t: Txn, id: u32, how: Hold) -> bool fails { Stop
         .HadIt => false
         .Unflushed => fail .Unflushed
         .Held { by } => {
+            if t.place != .Some(sought) { s.leave_line(mut t) }
             t.sought = .Some(sought)
+            t.place = if how.has_line() { t.sought } else { .None }
             fail .Wait { txn: by }
         }
     }
-    s.stop_waiting(mut t)
+    s.go_on(mut t)
+    if t.place == .Some(sought) {
+        s.locks.stop_wanting(id, t.id)
+        t.place = .None
+    }
     new
 }
 
@@ -602,10 +617,11 @@ pub struct HeldAs { priv modes: u8 }
 
 pub fn Store.held_as(s: Store, t: Txn, id: u32) -> HeldAs { HeldAs { modes: s.locks.modes_of(id, t.id) } }
 
-/// Undoes the calls of `lock` for the object since `held_as`, if nothing was done with it. Whoever waits looks again.
+/// Undoes the calls of `lock` for the object since `held_as`, if nothing was done with it.
 pub fn Store.hold_less(s: Store, mut t: Txn, id: u32, was: HeldAs) {
     if was.modes == 0 { t.locks.retain { x => x != id } }
     s.locks.give_back(id, t.id, was.modes)
+    t.freed = true
 }
 
 /// Notes that `t` waits for `holder`, which a step stopped for, or fails if that would be a deadlock. Do the step again
@@ -640,22 +656,37 @@ pub fn Store.may_go(s: Store, t: Txn) -> bool {
 /// Whether what stopped the last step is someone who holds the row, and not a change of it.
 pub fn Txn.waits_for_holder(t: Txn) -> bool { t.wish.is_some() }
 
+/// It won't do again what it waited to do.
 pub fn Store.stop_waiting(s: Store, mut t: Txn) {
+    s.go_on(mut t)
+    s.leave_line(mut t)
+}
+
+/// It does something, so it doesn't wait any more. It keeps its place in line for a table.
+fn Store.go_on(s: Store, mut t: Txn) {
     t.wish = .None
+    t.sought = .None
     if t.waits {
         s.waits.remove(t.id)
         if t.session != 0 { s.waits.remove(t.session_name()) }
         t.waits = false
     }
-    if t.sought is .Some(x) {
-        s.locks.stop_wanting(x.id, t.id)
-        t.sought = .None
-    }
     if t.asked is .Some(x) {
         s.advisory.stop_wanting(x.of, t.id)
         t.asked = .None
+        t.freed = true
     }
 }
+
+priv fn Store.leave_line(s: Store, mut t: Txn) {
+    let .Some(x) = t.place else { return }
+    s.locks.stop_wanting(x.id, t.id)
+    t.place = .None
+    t.freed = true
+}
+
+/// Whether those who wait for `t` may go now, though it isn't over. Tell them.
+pub fn Txn.take_freed(mut t: Txn) -> bool { std.mem.replace(mut t.freed, false) }
 
 // ---- old versions ----
 

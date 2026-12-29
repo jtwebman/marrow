@@ -134,7 +134,8 @@ OWNED = ["create role ann", "create role bob in role ann", "create role team", "
     "grant create on schema public to ann", "create schema app authorization ann", "set session authorization ann",
     "create table t (id serial primary key, a int unique check (a > 0), b text not null)", "create table u (x int constraint ux references t, y int references t (a) on delete cascade, z int)", "create table app.t (id int primary key, a int)",
     "create view v as select id, a from t where b is not null", "create view w as select v.id, u.x from v join u on u.x = v.id", "create view app.v as select a from app.t with check option",
-    "create sequence s", "create policy p on t for select to team using (id > 1)", "create policy q on t as restrictive for update to eve, bob using (id > 1) with check (a < 5)", "create policy r on u with check (z < 5)"]
+    "create sequence s", "create policy p on t for select to team using (id > 1)", "create policy q on t as restrictive for update to eve, bob using (id > 1) with check (a < 5)", "create policy r on u with check (z < 5)",
+    "create type mood as enum ('sad', 'ok')", "create domain pos as int constraint more check (value > 0)", "create domain feeling as mood not null default 'ok'", "create domain app.own as pos[]", "revoke usage on domain pos from public", "revoke usage on type mood from public", "create table d (a pos, b feeling, c app.own, d mood)", "create view dv as select a, b from d"]
 SEES = [f"select {what} from information_schema.{view} where {where} order by {by}" for view, what, where, by in (
     ("tables", "table_schema, table_name, table_type, is_insertable_into", "table_schema in ('public', 'app')", "1, 2"),
     ("columns", "table_schema, table_name, column_name, column_default, is_nullable, is_updatable", "table_schema in ('public', 'app')", "1, 2, 3"),
@@ -153,6 +154,11 @@ SEES = [f"select {what} from information_schema.{view} where {where} order by {b
     ("role_column_grants", "grantor, grantee, table_schema, table_name, column_name, privilege_type", "table_schema in ('public', 'app')", "1, 2, 3, 4, 5, 6"),
     ("view_table_usage", "view_schema, view_name, table_schema, table_name", "view_schema in ('public', 'app')", "1, 2, 3, 4"),
     ("view_column_usage", "view_schema, view_name, table_schema, table_name, column_name", "view_schema in ('public', 'app')", "1, 2, 3, 4, 5"),
+    ("domains", "domain_schema, domain_name, data_type, domain_default, udt_schema, udt_name", "domain_schema in ('public', 'app')", "1, 2"),
+    ("domain_constraints", "domain_schema, domain_name, constraint_name", "domain_schema in ('public', 'app')", "1, 2, 3"),
+    ("domain_udt_usage", "domain_schema, domain_name, udt_schema, udt_name", "domain_schema in ('public', 'app')", "1, 2, 3, 4"),
+    ("column_domain_usage", "domain_schema, domain_name, table_schema, table_name, column_name", "table_schema in ('public', 'app')", "1, 2, 3, 4, 5"),
+    ("column_udt_usage", "udt_schema, udt_name, table_schema, table_name, column_name", "table_schema in ('public', 'app')", "1, 2, 3, 4, 5"),
     ("applicable_roles", "grantee, role_name, is_grantable", "role_name !~ '^pg_'", "1, 2"),
     ("enabled_roles", "role_name", "role_name !~ '^pg_'", "1"))] + [
     "select schemaname, tablename, policyname, permissive, roles, cmd, qual, with_check from pg_policies order by 1, 2, 3",
@@ -160,9 +166,9 @@ SEES = [f"select {what} from information_schema.{view} where {where} order by {b
     "select groname, array(select rolname from pg_roles where oid = any (grolist) order by 1) from pg_group where groname !~ '^pg_' order by 1"]
 EVERYONE = [x for who in ("ann", "bob", "carl", "dora", "eve") for x in [f"set session authorization {who}"] + SEES]
 GIVEN = ["reset session authorization", "grant select on t to team", "grant insert, delete on u to team with grant option", "grant select (a), update (a, b) on t to eve with grant option", "grant references (x) on u to public", "grant select on v to eve", "grant update on w to public",
-    "grant usage on schema app to team", "grant select on app.v to team", "grant usage on sequence s to team", "grant ann to dora with admin option"]
+    "grant usage on schema app to team", "grant select on app.v to team", "grant usage on sequence s to team", "grant usage on domain pos to team", "grant usage on type mood to eve", "grant ann to dora with admin option"]
 TAKEN = ["reset session authorization", "revoke select on t from team", "revoke grant option for insert on u from team", "revoke select (a) on t from eve", "revoke update on w from public", "revoke select on v from eve", "revoke usage on schema app from team",
-    "revoke usage on sequence s from team", "revoke ann from bob", "revoke trigger, truncate on t from ann"]
+    "revoke usage on sequence s from team", "revoke usage on domain pos from team", "revoke usage on domain feeling from public", "revoke ann from bob", "revoke trigger, truncate on t from ann"]
 LEFT = ["reset session authorization", "revoke all on t from ann", "revoke all on u, v from ann, team, eve, public", "revoke team from dora"]
 
 CHOSEN = [

@@ -5,7 +5,7 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 ## What's there
 
 - About the database's own objects: `pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_sequence`, `pg_enum`, `pg_depend`, `pg_policy`, `pg_namespace`, `pg_database`, `pg_authid` and `pg_collation`.
-- The same in every database: `pg_proc`, `pg_am`, `pg_opclass` and others. They only list what Marrow has. `pg_type` has the enums too, and the array of each.
+- The same in every database: `pg_proc`, `pg_am`, `pg_opclass` and others. They only list what Marrow has. `pg_type` has the enums and domains too, and the array of each.
 - Always empty, because Marrow has no such things yet: `pg_trigger`, `pg_inherits` and others.
 - The views `pg_tables`, `pg_indexes`, `pg_sequences`, `pg_roles`, `pg_user`, `pg_views`, `pg_policies`, `pg_stat_user_tables` and others, and those of `information_schema` that tools ask for: `tables`, `columns`, `table_constraints`, `key_column_usage`, `referential_constraints`, `views`, `view_column_usage`, `table_privileges`, `applicable_roles` and more. As in Postgres, those of `information_schema` show each user only what they own or have some right on, and a view's definition only to its owner. Those about things that Marrow doesn't have, such as triggers and routines, are there and empty.
 - Any other system table or view gets `0A000`.

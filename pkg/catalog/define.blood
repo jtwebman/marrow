@@ -134,13 +134,20 @@ fn Defining.warned(d: Defining) -> Vec<Notice> {
 
 // ---- columns ----
 
+/// How a column of a type compares, if the statement may name a collation.
+fn Defining.collation_of(d: Defining, t: expr.TypeOf, named: Option<sql.Names>, at: u32) -> types.Collation fails { expr.Error } {
+    let env = d.session.env
+    if named is .Some(names) { return collation_for(d.ast, names, t.of, env.name_of(t.declared()), env.collation, at)? }
+    if t.declared().domain() is .Some(id) && env.domain_with(id) is .Some(of) { of.collation.clone() } else { env.collation.clone() }
+}
+
 fn Defining.add_column(mut d: Defining, c: sql.Column) fails { expr.Error } {
     let name = d.ast.text(c.name).to_owned()
     let serial = serial_type(d.ast, d.ast.type_name(c.type_name))?
     let t = if serial is .Some(of) { expr.TypeOf { of, typmod: types.NO_TYPMOD } } else { expr.type_named(d.ast, c.type_name, d.session.env)? }
-    if !t.of.is_for_tables() { fail unsupported("columns of type ${d.session.env.name_of(t.of)}", d.ast.position(c.at)) }
+    if !t.of.is_for_tables() { fail unsupported("columns of type ${d.session.env.name_of(t.declared())}", d.ast.position(c.at)) }
     if t.warning is .Some(w) { d.warnings.push(w.clone()) }
-    let collation = if c.collation is .Some(names) { collation_for(d.ast, names, t.of, d.session.env.name_of(t.of), d.session.env.collation, d.ast.position(c.collation_at))? } else { d.session.env.collation.clone() }
+    let collation = d.collation_of(t, c.collation, d.ast.position(c.collation_at))?
     let conflict = "conflicting NULL/NOT NULL declarations for column \"$name\" of table \"${d.table}\""
     let not_null: Option<bool> = .None
     let null_at: u32 = 0
@@ -217,7 +224,7 @@ fn Defining.add_column(mut d: Defining, c: sql.Column) fails { expr.Error } {
         d.not_nulls.push(NotNull { name: .None, column: name.clone() })
     }
     if !d.places.contains(name) { d.places.insert(name.clone(), d.columns.len()) }
-    d.columns.push(Column { name, of: t.of, typmod: t.typmod, not_null: not_null == .Some(true), collation, default: .None })
+    d.columns.push(Column { name, of: t.of, typmod: t.typmod, domain: t.domain, not_null: not_null == .Some(true), collation, default: .None })
     d.defaults.push(if generated.is_some() { generated } else { default })
 }
 
@@ -240,7 +247,7 @@ fn Defining.make_sequences(mut d: Defining, mut facts: Facts) fails { expr.Error
     let all = d.numbered.clone()
     for n in all {
         let c = d.columns[n.column].clone()
-        let o = read_sequence_options(d.ast, n.options, d.session.env, .Some(c.of))?
+        let o = read_sequence_options(d.ast, n.options, d.session.env, .Some(c.declared()))?
         if o.owned_by is .Some((_, at)) { fail refused_at("42601", "conflicting or redundant options", at) }
         let name = if o.name is .Some((names, at)) { d.own_name(names, at)? } else { d.pick_sequence_name(c.name, mut facts) }
         let (sequence, start) = new_sequence(o, name, true)?
@@ -248,7 +255,7 @@ fn Defining.make_sequences(mut d: Defining, mut facts: Facts) fails { expr.Error
         let _ = d.made.insert(name.clone())
         if n.always is .Some(always) { d.columns[n.column].identity = .Some(Identity { sequence: 0, always }) } else {
             let env = d.session.env
-            d.columns[n.column].default = .Some(Box.new(Written { text: "nextval(${sql.quoted_text(sql.quoted(name))}::regclass)", now: env.now, zone: env.zone.name.clone(), order: env.order, sequences: [0] }))
+            d.columns[n.column].default = .Some(Box.new(types.Written { text: "nextval(${sql.quoted_text(sql.quoted(name))}::regclass)", now: env.now, zone: env.zone.name.clone(), order: env.order, sequences: [0] }))
         }
         d.sequences.push(Made { column: n.column, always: n.always, sequence, start })
     }
@@ -353,10 +360,11 @@ fn Defining.check_columns(d: Defining) fails { expr.Error } {
 
 // ---- expressions ----
 
-fn Defining.written(d: Defining, source: sql.Text) -> Written fails { expr.Error } {
-    let env = d.session.env
-    let w = Written { text: d.ast.text(source).trim(), now: env.now, zone: env.zone.name.clone(), order: env.order }
-    w.learn_names(env)?
+fn Defining.written(d: Defining, source: sql.Text) -> types.Written fails { expr.Error } { written_as(d.ast, source, d.session.env)? }
+
+fn written_as(ast: sql.Ast, source: sql.Text, env: types.Env) -> types.Written fails { expr.Error } {
+    let w = types.Written { text: ast.text(source).trim(), now: env.now, zone: env.zone.name.clone(), order: env.order }
+    expr.learn_names(mut w, env)?
     w
 }
 
@@ -373,8 +381,20 @@ fn Defining.add_default(mut d: Defining, i: u64) fails { expr.Error } {
     let warned = b.warnings.clone()
     let _ = (move b).finish()?
     d.warnings.append_move(move warned)
-    let is_null = d.ast.expr(value) is .Const { value: .Null, .. } && d.columns[i].typmod == types.NO_TYPMOD
+    // A domain can have a default that this takes the place of.
+    let is_null = is_only_null(d.ast, value, d.session.env)? && d.columns[i].declared_typmod() == types.NO_TYPMOD && !(d.columns[i].declared() is .Domain(_))
     if !is_null { d.columns[i].default = .Some(Box.new(d.written(r.source)?)) }
+}
+
+/// Whether it's `NULL`, also with types that change nothing about that, as in `NULL::int`.
+priv fn is_only_null(ast: sql.Ast, value: sql.Id<sql.Expr>, env: types.Env) -> bool fails { expr.Error } {
+    let at = value
+    while ast.expr(at) is .Cast { arg, to } {
+        let t = expr.type_named(ast, to, env)?
+        if t.domain == 0 && t.typmod != types.NO_TYPMOD || t.declared() is .Domain(_) { return false }
+        at = arg
+    }
+    ast.expr(at) is .Const { value: .Null, .. }
 }
 
 /// To find what an expression uses, so nothing may be left out of it because a column is never null.

@@ -6,17 +6,17 @@ WHO = ["ann", "bob", "carl", "dora"]
 MAKE = ["create role %s superuser%s" % (n, " noinherit" if n == "carl" else "") for n in WHO]
 SEE = ["select relname, relkind, pg_get_userbyid(relowner) from pg_class where relnamespace = 'public'::regnamespace and relkind <> 'i' order by 1",
        "select nspname, pg_get_userbyid(nspowner) from pg_namespace where nspname like 's_' order by 1",
-       "select typname, pg_get_userbyid(typowner) from pg_type where typnamespace = 'public'::regnamespace and typtype = 'e' order by 1"]
+       "select typname, pg_get_userbyid(typowner) from pg_type where typnamespace = 'public'::regnamespace and typtype in ('d', 'e') order by 1"]
 BONDS = ["select pg_get_userbyid(roleid), pg_get_userbyid(member), pg_get_userbyid(grantor), admin_option, inherit_option, set_option from pg_auth_members where roleid >= 16384 order by 1, 2, 3"]
 IS = ["select current_user, session_user, user, current_role, current_setting('role'), current_setting('session_authorization'), current_setting('is_superuser')"]
 PLAIN = ["create role ann", "create role bob", "create role carl noinherit", "create role dora"]
 RIGHTS = ["select relname, relacl::text from pg_class where relnamespace = 'public'::regnamespace and relkind in ('r', 'S') order by 1",
           "select relname, attname, attacl::text from pg_attribute join pg_class c on c.oid = attrelid where relnamespace = 'public'::regnamespace and attacl is not null order by 1, 2",
-          "select nspname, nspacl::text from pg_namespace where nspname like 's_' order by 1", "select typname, typacl::text from pg_type where typnamespace = 'public'::regnamespace and typname like 'e_' order by 1"]
+          "select nspname, nspacl::text from pg_namespace where nspname like 's_' order by 1", "select typname, typacl::text from pg_type where typnamespace = 'public'::regnamespace and typname ~ '^[ed].$' order by 1"]
 USUAL = ["select pg_get_userbyid(defaclrole), case when defaclnamespace = 0 then '-' else defaclnamespace::regnamespace::text end, defaclobjtype, defaclacl::text from pg_default_acl order by 1, 2, 3"]
-THINGS = ["create table t1 (a int, b int)", "create table t2 (a int, b int)", "create sequence q1", "create type e1 as enum ('x')", "create schema s1", "create table s1.t (a int)"]
+THINGS = ["create table t1 (a int, b int)", "create table t2 (a int, b int)", "create sequence q1", "create type e1 as enum ('x')", "create domain d1 as int", "create schema s1", "create table s1.t (a int)"]
 HAS = ["select r, has_table_privilege(r, 't1', 'select') s, has_table_privilege(r, 't1', 'insert, delete with grant option') i, has_any_column_privilege(r, 't1', 'select') c, has_column_privilege(r, 't1', 'a', 'update') u, has_sequence_privilege(r, 'q1', 'usage') q, "
-       "has_schema_privilege(r, 's1', 'usage') n, has_type_privilege(r, 'e1', 'usage') t from unnest(array['ann', 'bob', 'carl', 'dora']) r order by 1"]
+       "has_schema_privilege(r, 's1', 'usage') n, has_type_privilege(r, 'e1', 'usage') t, has_type_privilege(r, 'd1', 'usage') d from unnest(array['ann', 'bob', 'carl', 'dora']) r order by 1"]
 END = ["rollback", "reset session authorization", "drop owned by ann, bob, carl, dora cascade", "drop role ann, bob, carl, dora", "select rolname from pg_authid where oid >= 16384"]
 
 CHOSEN = [
@@ -24,6 +24,14 @@ CHOSEN = [
     MAKE + ["create table t0 (a serial primary key, b int generated always as identity)", "set role ann", "create table t1 (a serial primary key, b int generated always as identity)", "create index on t1 (b)", "create sequence q1", "create type e1 as enum ('x')",
             "create schema s1", "create schema authorization bob", "create schema s2 authorization carl", "create table s2.t (a serial)"] + SEE + ["select relname, pg_get_userbyid(relowner) from pg_class where relnamespace = 's2'::regnamespace order by 1",
             "select nspname, pg_get_userbyid(nspowner) from pg_namespace where nspname in ('ann', 'bob', 'public') and nspname <> 'public' order by 1", "select relname, pg_get_userbyid(relowner) from pg_class where relname in ('t1_pkey', 't1_b_idx', 't0_pkey') order by 1", "drop schema bob"] + END,
+    # domains
+    MAKE + ["create domain d1 as int check (value > 0)", "set role ann", "create domain d2 as d1 constraint c check (value < 9)", "create table t1 (a d2)", "comment on constraint c on domain d2 is 'c'"] + SEE + ["reset role", "alter domain d1 owner to bob", "alter type d2 owner to carl", "alter domain d2 owner to nobody", "alter domain t1 owner to ann", "alter domain nope owner to ann", "alter domain d2 owner to current_user"] + SEE + ["alter domain d2 owner to ann", "drop role bob", "drop role ann", "reassign owned by ann, bob to dora"] + SEE
+         + ["drop owned by ann", "drop owned by dora", "alter domain d1 owner to postgres", "drop owned by dora", "create domain d3 as int", "alter domain d3 owner to dora", "create table t2 (a d3, b int)", "insert into t2 values (1, 2)", "drop owned by dora", "drop owned by dora cascade", "select * from t2"] + SEE + END,
+    MAKE + ["create schema s1 authorization ann", "set role bob", "create domain s1.d1 as int", "create domain d2 as s1.d1", "create table t1 (a d2, b s1.d1, c int)", "reset role", "drop owned by ann, bob", "drop owned by ann", "drop owned by ann cascade"] + SEE + ["select * from t1", "drop owned by bob cascade"] + SEE + END,
+    MAKE + ["create sequence q1", "create domain d1 as int default nextval('q1')", "alter sequence q1 owner to ann", "create table t1 (a d1, b int)", "drop owned by ann", "drop owned by ann cascade"] + SEE + ["insert into t1 values (default, 3) returning b"] + END,
+    PLAIN + THINGS + ["grant usage on domain d1 to ann", "grant all on domain d1 to bob with grant option", "grant usage on type d1 to carl", "grant usage on domain e1 to ann", "grant usage on domain t1 to ann", "grant usage on domain int4 to ann", "grant usage on domain nope to ann", "grant usage on type _d1 to ann", "grant select on domain d1 to ann", "grant usage on domain d1, e1 to dora", "revoke usage on domain d1 from public"] + RIGHTS + HAS
+          + ["drop role ann", "alter domain d1 owner to carl"] + RIGHTS + HAS + ["alter domain d1 rename to d9", "alter domain d9 rename to d1", "alter domain d1 set not null", "alter domain d1 add constraint c check (value > 0)"] + RIGHTS + ["set role bob", "grant usage on domain d1 to dora", "reset role", "revoke all on domain d1 from bob", "revoke all on domain d1 from bob cascade"] + RIGHTS + ["drop owned by ann"] + RIGHTS + ["drop domain d1", "drop role carl", "create role carl", "create domain d1 as text"] + RIGHTS + END,
+    PLAIN + ["alter default privileges grant usage on types to ann with grant option", "alter default privileges revoke usage on types from public", "create domain d1 as int", "create type e1 as enum ('x')"] + RIGHTS + ["drop domain d1", "create domain d1 as int", "drop owned by ann"] + RIGHTS + USUAL + ["alter default privileges grant usage on types to public"] + END,
     # OWNER TO
     MAKE + ["create table t1 (a serial, b int)", "create index i1 on t1 (b)", "create sequence q1", "create type e1 as enum ('x')", "create schema s1", "alter table t1 owner to ann", "alter sequence q1 owner to bob", "alter type e1 owner to carl", "alter schema s1 owner to dora"] + SEE
          + ["alter table t1 owner to ann", "alter table t1 owner to nobody", "alter table t1 owner to public", "alter sequence t1_a_seq owner to bob", "alter sequence t1_a_seq owner to ann", "alter table q1 owner to ann", "alter index i1 owner to bob", "alter index i1 owner to ann",
@@ -165,6 +173,23 @@ LIMITED = [
     # the database itself
     SAFE + ["revoke connect on database postgres from public", "grant create on database postgres to bob"] + AS + ["select pg_database_size('postgres')", "create schema own", "set role bob", "create schema own", "create table own.t (a int)", "drop schema own cascade", "reset role", "grant connect on database postgres to public", "revoke create on database postgres from bob"] + OVER,
 ]
+DOMS = ["create domain d1 as int check (value > 0)", "create domain d2 as text default 'a' constraint c2 check (value <> 'b')", "create domain d3 as e1", "create domain d4 as int default nextval('q1')", "create domain d5 as d1", "revoke usage on type e1, d1, d2, d3, d4, d5 from public",
+        "create table t4 (a d1, b d2, c int)", "insert into t4 values (1, 'x', 5), (2, 'y', -6)", "create table t5 (a int, b d4)", "create table mine (a int, b d1, c text)", "alter table mine owner to ann"]
+USES = ["select 5::d1", "select '{1}'::d1[]", "select (-5)::d1", "select 'x'::d3", "select a, b from t4 order by a", "insert into t4 (c) values (1)", "insert into t4 (a) values (-1)", "update t4 set a = c", "update t4 set a = c where c > 0", "update t4 set b = 'b'", "insert into t4 (a) select c from t4", "insert into t5 (a) values (1)", "prepare pd (d1) as select $1", "execute pd (-1)"]
+MAKES = ["create table own (a d1)", "create table own (a d1[])", "create table own (a d3)", "create table own (a d5)", "create domain own as d1", "create domain own as e1", "create domain own as d1[]", "create domain own as int check (value::d1 > 0)", "create domain own as int default 5::d1", "create domain own as int", "create domain s1.own as int", "create domain nope.own as int", "create table own (a int check (a::d1 > 0))", "create table own (a int default 5::d1)",
+         "alter table mine add x d1", "alter table mine alter a type d1", "alter table mine alter b set default 5", "alter table mine add check (b > 0)", "alter table mine add check (a::d1 > 0)", "alter table mine alter c set default 'x'::e1", "alter table mine alter a type text using a::d1::text"]
+OWNS = ["alter domain d1 set default 5", "alter domain d1 drop default", "alter domain d1 set not null", "alter domain d1 drop not null", "alter domain d1 add check (value < 100)", "alter domain d2 drop constraint c2", "alter domain d2 rename constraint c2 to k", "alter domain d2 validate constraint c2", "alter domain d1 rename to own", "alter domain d1 owner to bob", "alter type d1 rename to own", "drop domain d1", "drop domain if exists d5", "drop type d5",
+        "comment on domain d1 is 'own'", "comment on constraint c2 on domain d2 is 'own'", "grant usage on domain d1 to bob", "revoke usage on domain d1 from bob", "alter domain nope set not null", "alter domain d1 set schema s1"]
+apart = lambda all: ["begin", "savepoint a"] + [y for x in all for y in (x, "rollback to a")] + ["rollback"]
+GONE = ["reset role", "drop table t4, t5, mine", "drop domain d5, d4, d3, d2, d1"]
+LIMITED += [
+    SAFE + DOMS + AS + apart(USES + MAKES + OWNS) + GONE + OVER,
+    SAFE + DOMS + ["grant all on t4, t5 to ann", "grant create on schema public to ann"] + AS + apart(USES + MAKES + OWNS) + GONE + OVER,
+    SAFE + DOMS + ["grant all on t4, t5 to ann", "grant usage on q1 to ann", "grant create on schema public, s1 to ann", "grant usage on type e1, d1, d3, d5 to ann"] + AS + apart(USES + MAKES + OWNS) + GONE + OVER,
+    SAFE + DOMS + ["alter domain d%d owner to ann" % i for i in range(1, 6)] + ["grant create on schema public to ann", "grant select, insert on t4 to ann"] + AS + apart(USES + MAKES + OWNS) + GONE + OVER,
+    # the right to a type goes, and so does its owner
+    SAFE + DOMS + ["grant create on schema public to ann", "grant usage on type d1 to ann"] + AS + ["create domain own as d1", "create table own2 (a own, b d1)", "insert into own2 values (1, 1)", "@2 revoke usage on type d1 from ann", "insert into own2 values (2, 2)", "insert into own2 values (0, 2)", "alter domain own add constraint k check (value < 9)", "insert into own2 values (9, 2)", "create domain own3 as d1", "create domain own3 as own", "alter table own2 add c d1", "grant usage on domain own to bob", "@2 alter domain own owner to bob", "alter domain own drop constraint k", "drop domain own", "select * from own2 order by a", "drop table own2", "drop domain own3", "reset role", "drop domain own"] + GONE + OVER,
+]
 CHOSEN += LIMITED
 
 # What settings a role begins with. No script logs in: that's for `pkg/front/front_tests.blood`.
@@ -242,12 +267,12 @@ def script(r):
     if k < 0.7:
         return rights_script(r)
     out = list(MAKE)
-    objects = ["table t1", "table t2", "sequence q1", "type e1", "schema s1"]
+    objects = ["table t1", "table t2", "sequence q1", "type e1", "domain d1", "type d1", "schema s1"]
     for _ in range(r.randint(8, 25)):
         k = r.random()
         a, b = r.choice(WHO), r.choice(WHO)
         if k < 0.2:
-            s = r.choice(["create table t1 (a serial primary key, b int)", "create table t2 (a int, b int default 1)", "create sequence q1", "create type e1 as enum ('x')", "create schema s1", "create schema s1 authorization " + a, "create table s1.t (a int)"])
+            s = r.choice(["create table t1 (a serial primary key, b int)", "create domain d1 as int", "create domain d1 as int default 5", "create table t2 (a d1, b int)", "create table t2 (a int, b int default 1)", "create sequence q1", "create type e1 as enum ('x')", "create schema s1", "create schema s1 authorization " + a, "create table s1.t (a int)"])
         elif k < 0.3:
             s = "alter %s owner to %s" % (r.choice(objects), r.choice([a, a, "postgres", "current_user", "session_user"]))
         elif k < 0.42:
@@ -286,16 +311,16 @@ def rights_script(r):
         elif k < 0.55:
             s = "revoke %s%s on %s from %s%s%s" % (r.choice(["", "", "grant option for "]), rights, table, to(), r.choice(["", "", "", " granted by " + r.choice(WHO)]), r.choice(["", " cascade"]))
         elif k < 0.62:
-            s = "%s %s to %s" % ("grant", r.choice(["usage on schema s1", "all on schema s1", "usage on type e1", "usage on q1", "all on sequence q1"]), to())
+            s = "%s %s to %s" % ("grant", r.choice(["usage on schema s1", "all on schema s1", "usage on type e1", "usage on type d1", "all on domain d1", "usage on q1", "all on sequence q1"]), to())
         elif k < 0.67:
-            s = "revoke %s from %s" % (r.choice(["usage on schema s1", "all on schema s1", "usage on type e1", "usage on q1", "all on sequence q1"]), to())
+            s = "revoke %s from %s" % (r.choice(["usage on schema s1", "all on schema s1", "usage on type e1", "usage on type d1", "all on domain d1", "usage on q1", "all on sequence q1"]), to())
         elif k < 0.72:
             s = r.choice(["grant %s to %s", "revoke %s from %s"]) % (r.choice(WHO), r.choice(WHO))
         elif k < 0.82:
             s = r.choice(["set role " + r.choice(WHO), "set role " + r.choice(WHO), "reset role"])
         elif k < 0.86:
             out.append("reset role")
-            s = "alter table %s owner to %s" % (r.choice(["t1", "t2"]), r.choice(WHO))
+            s = "alter %s owner to %s" % (r.choice(["table t1", "table t2", "domain d1"]), r.choice(WHO))
         elif k < 0.92:
             s = "alter default privileges %s%s %s on tables %s %s" % (r.choice(["", "for role " + r.choice(WHO) + " "]), r.choice(["", "in schema public "]), *r.choice([("grant select", "to"), ("grant all", "to"), ("revoke all", "from"), ("revoke select", "from")]), to())
 

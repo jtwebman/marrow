@@ -19,7 +19,7 @@ A view is a `catalog.Table` with a `ViewBody` (`pkg/catalog/view.blood`) and no 
 | `query` | Its words, and the time, time zone and date order they were written in, as for a default (`Written`) |
 | `uses` | For every table in the query, in the order they're written: its number, its name then, the names of all its columns then, and which of them the query reads |
 | `keys` | The primary keys it can't do without: `GROUP BY id` lets the other columns be used only while `id` is the key |
-| `kinds` | The enums of what it reads |
+| `kinds` | The enums and domains of the columns that it reads |
 
 - When a statement names a view, the tables in the view's query are found by number, and the binder gets them under the names that the query knows (`Sources`, `Use`). A column that came later has no name there, so nothing can mean it by mistake.
 - Names of types and sequences keep their numbers too, as in defaults.
@@ -54,7 +54,7 @@ A dump writes each view after those that it reads. That's not always the order t
 - **How:** the statement is checked against the view's columns, and `Aim` (`pkg/run/through.blood`) knows what's below. When it's made ready, `Aim.open` puts the table in the view's place, and `Lens` (`pkg/expr/lens.blood`) has what the view's columns are and which rows it shows. From then on it's a change of the table like any other.
 - **Rows that the view doesn't show** are left alone by `UPDATE` and `DELETE`, and aren't there for a `MERGE`. If one is in the way of an `INSERT .. ON CONFLICT DO UPDATE`, it's `55000`.
 - **A new row needn't show in the view,** unless `WITH CHECK OPTION` says so (`44000`). `CASCADED`, the default, asks the views below too. `LOCAL` asks only the view and those below that have the option themselves.
-- **What a column starts as:** the view's own default (`ALTER VIEW .. ALTER .. SET DEFAULT`), then that of the views below, then the table's.
+- **What a column starts as:** the view's own default (`ALTER VIEW .. ALTER .. SET DEFAULT`), then that of the views below, then the table's. The default of a column's domain counts as the view's own, so it goes before the table's, as in Postgres.
 - **Rights:** the user needs them on the view, and the owner of each view on what's below it. With `security_invoker` it's the user there too. `SELECT` below is needed only if the statement reads something.
 
 ## Rights
