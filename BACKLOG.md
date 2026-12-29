@@ -33,9 +33,16 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 ### S0-I Release 0.2.0
 - status: doing
 - deps: S0-D
-- note: the user's call (2026-12-28): get everything we have into `main`, then get all tests passing, then release 0.2.0. So no new features until it's out. TLS (S6-13e) and moving to Blood's `dev` branch come right after it.
-- do: 1. merge `next`, `systables`, `views`, `view-changes`, domains and what else is finished, with quick tests. 2. Then, on one commit of `main` and one Blood: the full set on Windows, Linux and the Mac (ARM Linux if its Docker is on), long fuzzing and crash runs, the data race check, every `KIND` of `scripts/sql-diff.sh` and the other comparisons, and every driver and ORM under `compat/`. 3. Fix what that finds, and run again what a fix touches. 4. Write `docs/releases/0.2.0.md`, the README and the site, and build as in `docs/building.md`.
+- note: the user's call (2026-12-28): get everything we have into `main`, then get all tests passing, then release 0.2.0. So no new features until it's out. S0-K comes right after it, then TLS (S6-13e) and moving to Blood's `dev` branch.
+- do: 1. merge what's finished into `main` (all but domains, network addresses and rights in the system views is in). 2. Cut `release/0.2.0` from `main`. `main` goes on meanwhile. On that branch, with one Blood: the full set on Windows, Linux and the Mac (ARM Linux if its Docker is on), long fuzzing and crash runs, the data race check, every `KIND` of `scripts/sql-diff.sh` and the other comparisons, and every driver and ORM under `compat/`. 3. Fix what that finds there, run again what a fix touches, and merge the fixes back into `main`. 4. Write `docs/releases/0.2.0.md`, the README and the site, and build as in `docs/building.md`.
 - done when: all of that passes on the commit that's released, the installers are tried on clean systems, and the release says how many steps each driver and ORM passes.
+
+### S0-K Say how fast we are
+- status: todo
+- deps: S0-I
+- note: the user's call (2026-12-29). Before any other work goes on: helpers, builds and containers all stopped, so the machine is quiet.
+- do: run `scripts/race-sample.sh` with longer rounds on the released 0.2.0, stock Postgres 19 beside it, at least twice, with memory in use and the time to load. Put the numbers in `docs/speed.md` and a short table in `README.md`, beside what works and what doesn't yet. Say what machine it was, and where Postgres wins.
+- done when: two runs agree well enough to quote, both files have the numbers, and it's pushed.
 
 ### S0-H The Windows installer waits for other programs
 - status: todo
@@ -432,7 +439,8 @@ None right now.
 - note: a recursion that changes more than 256 places has them cut short, and Blood then took a value that owns all it holds for something borrowed. Fixed in our fork with a test (`own-truncated-owned-writes`), and told on anomalyco/blood#8553, where someone else had met it. Groups fetch their own rows again, as first written.
 
 ### S0-J Reading through what a call returned copies nothing
-- status: doing
+- status: todo
+- note: not in 0.2.0, so that S0-K measures without it and the difference shows. The branch passes all of Blood's plan tests, and its own fail with the old rule. Still to run: the rest of the ownership set, and the new compiler building itself.
 - deps: S0-C
 - do: in Blood, `rows(x)[i] == "y"`, `rows(x)[i].name.len()` and `whole(r).name.len()` each copied the whole text, and `.clone()` of one copied it twice, on 0.0.26 too. Our branch `lend-through-calls` lends them instead. Left: a list inside what the call returned (`whole(r).cells[0].len()`), where nothing proves yet that the list stays as it is between fetching the element and its use.
 - done when: none of these copies, reads that need their copy still have it, both are tested in Blood's suite, there's an issue with the diff, the fix is on the fork's `marrow` branch, and Marrow's queries are measured before and after.
