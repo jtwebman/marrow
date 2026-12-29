@@ -13,6 +13,31 @@ DOCUMENTS = [
 ]
 
 CHOSEN = [
+    # Long values beside many rows.
+    ["create table t (id int primary key, a text[], d text, j jsonb)",
+     "create table u (id int, tid int, w text)",
+     "insert into t select n, array(select repeat('e', 40) || i from generate_series(1, n * 30) i), case when n % 3 = 0 then null else repeat(chr(96 + n), 700 * n) end, jsonb_build_object('k', n, 'l', repeat('j', 900)) from generate_series(1, 6) n",
+     "insert into u select n, n % 8, case when n % 5 = 0 then repeat('w', 600 + n) else 'w' || n end from generate_series(1, 60) n",
+     "select t.id, cardinality(a), count(*), max(length(x)), max(length(d)) from t, unnest(a) x group by 1, 2 order by 1",
+     "select t.id, cardinality(a), length(x), length(d), i from t, unnest(a) with ordinality as x(x, i) where i % 29 = 0 order by 1, i",
+     "select t.id, length(t.d), length(u.w), u.id from t join u on u.tid = t.id order by u.id, t.id",
+     "select t.id, length(t.d), length(u.w), u.id, cardinality(a) from t left join u on u.tid = t.id and u.w > t.d order by u.id, t.id",
+     "select t.id, length(t.d), length(u.w), u.id, x = any (a) from t full join u on u.tid = t.id left join lateral unnest(t.a) x on x like '%7' where u.id % 7 < 3 or u.id is null order by t.id, u.id, x",
+     "select u.id, length(q.d), cardinality(q.a), u.w = any (q.a), length(q.d || u.w) from (select * from t where id = 4) q, u order by u.id",
+     "select sum(length(q.d)), sum(cardinality(q.a)), count(*), count(distinct q.d) from t q, u, unnest(q.a) x",
+     "select t.id, y.n, length(y.x), length(t.d), length(y.w) from t, lateral (select u.w, x, u.id as n from u, unnest(t.a) x where u.tid = t.id and x like '%5' and u.w <> t.d) y order by 1, 2, 3, x",
+     "select t.id, length(d), y.* from t left join lateral (select u.id, length(u.w || t.d) from u where u.tid = t.id and length(u.w) < length(t.d)) y on true order by 1, 3",
+     "select t.id, length(d), length(e), length(f) from t, unnest(array[d, d || 'x']) e, unnest(array[e, d, 'k']) f order by 1, 2, 3, 4",
+     "select t.id, length(d), length(e), v.id, length(v.w) from t, unnest(array[d, 'y', d]) e, u v where v.id < 4 and t.id < 5 order by 1, 2, 3, 4",
+     "select length(d), length(j ->> 'l'), count(*) from t, generate_series(1, 700) g group by d, j order by 1",
+     "select length(max(d)), length(min(d)), max(cardinality(a)) from t, generate_series(1, 700) g",
+     "select id, length(d), g from t, generate_series(1, 600) g where g > 597 or d is null and g = 1 order by 1, 3",
+     "select a.id, b.id, length(a.d), length(b.d) from t a join t b on a.d <= b.d order by 1, 2",
+     "with recursive r(n, d) as (select id, d from t union all select n + 1, d from r where n < 9) select n, length(d), count(*) from r group by 1, 2 order by 1, 2",
+     "with recursive r(n, d) as (select n, repeat('q', 900) from generate_series(1, 2) n union all select n + 1, d from r where n < 9) select n, length(d) from r order by 1, 2",
+     "select length(d), x from t, unnest(array[1, 2]) x union all select length(d), x from t, unnest(array[3]) x order by 1, 2",
+     "select d is null, x, length(d) from (select d, x from t, unnest(array[1, 2, 3]) x union all select w, id from u) q order by 3, 2",
+     "select id, length(d) from t where exists (select from u, unnest(t.a) x where u.tid = t.id and x like '%' || u.id) order by id"],
     LISTS + [
         "select * from unnest(array[1,2,3])", "select * from unnest(array['a','b']) with ordinality as x(v, n)", "select * from unnest(array[1,2], array['a','b','c']) with ordinality", "select * from unnest(array[1,2], array['a','b','c']) as u(a, b)", "select * from unnest(array[1,2], array['a','b','c']) as u(a, b, c)", "select * from unnest(array[1,2], array['a','b','c']) with ordinality as u(a, b, c, d)",
         "select * from unnest('{1,2}')", "select * from unnest(null)", "select * from unnest(null::int[])", "select * from unnest('{}'::int[]) with ordinality", "select * from unnest('[3:4][2:3]={{1,2},{3,null}}'::int[]) with ordinality", "select * from unnest(1)", "select * from unnest()", "select * from unnest('{ab,c}'::varchar(1)[]) x where x = 'a'", "select * from unnest(array[1,2]) a join unnest(array[2,3]) b on a = b", "select * from unnest(array[1,2]) a (x) full join unnest(array[2,3]) b (x) using (x) order by 1",
