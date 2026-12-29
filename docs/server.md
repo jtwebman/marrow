@@ -92,7 +92,7 @@ Then the app says for each request whose it is, with `SET LOCAL app.tenant = '7'
 - **`SET row_security = off`** makes it an error (`42501`) when a rule would leave rows out, for those who must be sure to get them all.
 - **`COPY .. TO` goes by the rules, `COPY .. FROM` is `0A000`** if there are any for you, as in Postgres. Use `INSERT`.
 - **A change of rules, roles or memberships counts at once,** also for prepared statements. In a transaction that keeps to an old snapshot (`REPEATABLE READ`), a table whose rules changed since gives `40001`. Postgres would put the new rules on the old rows.
-- **Not yet:** a query, a sequence, a whole row as a value (`ROW(a, b)`, `t.*`) or a name as `regclass` in a rule, and the view `pg_policies` (`pg_policy` is there).
+- **Not yet:** a query, a sequence, a whole row as a value (`ROW(a, b)`, `t.*`), or a name as `regclass` in a rule.
 
 ### For whoever adds a feature
 
@@ -111,7 +111,7 @@ Forgetting a check should be a refusal and not a hole, so there are few places t
 
 - **`COPY` with files or programs on the server:** `42501`, as for a Postgres user without special rights. Encodings other than UTF-8 are `0A000`.
 - **`WHERE CURRENT OF`** a cursor: `0A000`.
-- **Parameters of types we don't have,** such as `inet`: `0A000`.
+- **Parameters of types we don't have,** such as `point`: `0A000`.
 - **`SET`, `SHOW` and `RESET`** work as in Postgres, with `SET LOCAL`, savepoints and rollback, and clients are told of changes. A client can also give them at its login, in `options=-c name=value` (libpq's `PGOPTIONS`). `pkg/settings/known.blood` lists every setting. These do something: `application_name`, `client_min_messages`, `DateStyle` (ISO only), `TimeZone`, `search_path`, `extra_float_digits` (1 to 3) and the `default_transaction_` ones. Hints for the planner, `work_mem` and `synchronous_commit` are taken and change nothing: commits are always flushed. The timeouts are below. Those that would change an answer or a promise, such as `client_encoding` and `bytea_output`, only take the value they have, and anything else is `0A000`. `SHOW ALL` isn't there yet.
 - **`\d` in `psql`**, which needs Postgres's catalog tables.
 

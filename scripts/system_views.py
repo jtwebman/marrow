@@ -17,7 +17,7 @@ COLUMNS = """with recursive t (of, typmod, base) as (select oid, -1, oid from pg
     select a.attname::text, format_type(t.base, case when a.atttypmod >= 0 then a.atttypmod else t.typmod end), a.attcollation
     from pg_attribute a join t on t.of = a.atttypid join pg_type b on b.oid = t.base and b.typtype <> 'd' where a.attrelid = %s::regclass and a.attnum > 0 order by a.attnum"""
 # Postgres's own roles and extensions, which Marrow doesn't have.
-OTHERS = {"pg_catalog.pg_available_extensions", "pg_catalog.pg_group", "information_schema.applicable_roles", "information_schema.enabled_roles", "pg_catalog.pg_roles"}
+OTHERS = {"pg_catalog.pg_available_extensions", "information_schema.enabled_roles", "pg_catalog.pg_roles"}
 MORE = [
     """create table every (a smallint, b int, c bigint, d real, e float8, f numeric, g numeric(7), h numeric(9, 4), i numeric(3, -2), j varchar, k varchar(9), l char(4), m text, n name,
         o date, p time, q time(2), r timetz(1), s timestamp(0), t timestamptz, u interval, v interval(2), w interval day to second(3), x interval year, y bit(5), z varbit(7), aa varbit, ab bytea, ac bool,
@@ -25,6 +25,10 @@ MORE = [
     "create table child (x int references t, y varchar(5), z int, w uuid references app.t on delete cascade on update set null, foreign key (y) references t (b) match full on delete restrict on update set default)",
     "create table pair (p int, q int, primary key (q, p), unique (p, q) deferrable initially deferred)", "create table other (r int, s int, constraint two foreign key (r, s) references pair (p, q), constraint turned foreign key (s, r) references pair (q, p) not enforced)",
     "select nextval('s')",
+    "create view seen as select id, a as word from t where b is not null", "create view \"Above it\" as select s.id, p.p from seen s join pair p on p.q = s.id", "create view app.far as select id from app.t with check option",
+    "create role ann", "create role \"B o\"\"b\"", "create role carl login", "grant ann to carl with admin option", "grant ann to \"B o\"\"b\"",
+    "grant select on t, seen to ann", "grant select (id), update (id, a) on t to \"B o\"\"b\" with grant option", "grant insert, delete on seen to public", "grant all on bare to carl", "revoke select on bare from postgres", "alter table plain owner to carl",
+    "create policy one on t for select to ann, carl using (id > 1)", "create policy two on t as restrictive with check (id < 9)", "create policy three on t for update using (true) with check (id < 9)",
 ]
 OWN = "('public', 'app')"
 SCHEMA_OF = {"schemaname", "table_schema", "constraint_schema", "sequence_schema", "object_schema", "schema_name", "domain_schema", "specific_schema"}
@@ -82,7 +86,7 @@ def compare(conn, full, query, names):
     if full in OTHERS:
         return
     keys = [n for n in names if n in SCHEMA_OF]
-    where = f" where {keys[0]}::text in {OWN}" if keys else ""
+    where = f" where {keys[0]}::text in {OWN}" if keys else " where groname !~ '^pg_'" if "groname" in names else " where role_name !~ '^pg_'" if "role_name" in names else ""
     ask = lambda source: sorted(repr(r) for r in conn.execute(f"select * from {source} v{where}").fetchall())
     stock, ours = ask(full), ask(f"({query})")
     if stock != ours:

@@ -130,6 +130,16 @@ UPDATE jobs SET state = 'taken' WHERE id =
 - **The clock:** `now()` is when the transaction began, `statement_timestamp()` when the client's message came, and `clock_timestamp()` goes on while a query runs.
 - **Each row gets its own,** also as a column's default, with `COPY` and in a query inside a query.
 
+## Network addresses
+
+`inet` holds an address, IPv4 or IPv6, and may have a mask (`10.1.2.3/16`). `cidr` holds a network, with nothing behind its mask. `macaddr` and `macaddr8` hold the address of a network card. They have the text, the binary form, the operators and the functions that Postgres has, and work in keys, indexes, foreign keys, arrays and `COPY`. The code is `pkg/types/network.blood`, `network_ops.blood` and `mac.blood`.
+
+- **Small:** an `inet` or `cidr` takes 5 bytes for IPv4 and 17 for IPv6, and a `macaddr` 6.
+- **They sort as in Postgres:** IPv4 first, then by network, then the wider network, then the address. An index compares only bytes: the family, the network, the mask, and the whole address if there's anything behind the mask.
+- **Is it in this network?** `a << '10/8'` and its kin (`<<=`, `>>`, `>>=`, `&&`) look at every row for now. Postgres can use an index on `a` for the first two.
+- **`inet_client_addr()`** and the three like it tell both ends of the session's connection, and NULL in the library.
+- **What differs:** some text that's more likely a mistake is refused: `10./8` for an `inet`, a mask such as `/4294967304`, a `macaddr` with a sign, `0x` or a digit missing, and a `macaddr8` with something behind its last byte. And `ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff - ::` fails with `22003`, where Postgres says -1.
+
 ## Numbers and times as text
 
 `to_char`, `to_number`, `to_timestamp` and `to_date` take the patterns of [Postgres's manual](https://www.postgresql.org/docs/current/functions-formatting.html), all of them, and give the same answers, odd ones too. `pkg/types/pattern.blood` reads a pattern piece by piece, `time_pattern.blood` and `number_pattern.blood` write, and `time_read.blood` and `number_read.blood` read.
@@ -374,6 +384,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Going back to a savepoint, or a mistake after one, when a table was locked, changed, emptied, dropped or got an index since | Lets go of the table | Holds the table until the transaction ends |
 | `GROUP BY` or `DISTINCT` where equal values look different, such as `1.0` and `1.00` | Shows any of them | So do we, but it may be another |
 | A condition or value fails for some rows of a join (`1 / a`) | Depends on its plan: rows may be dropped before they get there | Depends on ours, but not on memory, unless something like `LIMIT` or `EXISTS` stops a join early: one that sorts has read both sides by then. `ON`, then `WHERE`, are simplified in the same order, so a mistake in a constant is the same one |
+| The length of a column of `EXCEPT` or `INTERSECT`, such as `varchar(4)`, that only the left side has | Told to clients, though `pg_attribute` has none for a view of it | None |
 | `FULL JOIN` on something that isn't an equality, such as `ON a.x < b.x` | `0A000` | Works |
 | A row waited for someone who changed its `b`, and the condition is `b IN (SELECT ..)`, `NOT IN` or a correlated `EXISTS` | May look for the new `b` only among the rows that matched the old one, depending on its plan. So it can leave a row out, or with `NOT` change one that no longer fits | Looks at all rows of the query |
 | `WITH x AS (INSERT ..) SELECT .. FROM x LIMIT 1`, and a later row of `x` can't be stored | Gives rows until it meets that one, so a client that reads few at a time gets some before the error | All of `x` runs before its first row is read, so there's only the error |
@@ -392,6 +403,9 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `SELECT nextval('s'), generate_series(1, 2)` | Takes three numbers and shows two | Takes two |
 | `CACHE` with more than 1 | Each session sets that many numbers aside, and leaves out those it doesn't use | It's kept and shown, but every session gets the next number. Memory holds more than that for all of them anyway |
 | A crash | May leave out up to 32 numbers of a sequence | May leave out up to 2,048 |
+| `(ARRAY[1 / a])[NULL]`, `json_extract_path(x, NULL)`: a constant null as a subscript or in a path, which makes the answer null | Works out the rest all the same, so a mistake in it is told | Doesn't, so it isn't told |
+| `x[1 / a]` where `x` is null | Doesn't look at the subscripts | Works them out, so a mistake in them is told |
+| `tz::date` and `tz::time` of the first instant of 4714 BC, in a time zone west of Greenwich | `4714-11-23 BC`, a date that it won't read back | `22008`, as for `tz::timestamp` |
 | `OVERRIDING USER VALUE` with several rows of `VALUES` | Works out the values that it then throws away | Doesn't, so a mistake in them isn't told |
 | A default names something that isn't a sequence, as in `nextval('some_table')` | Told with the first row | Told when the table is made |
 | A generated value would be worked out from a null that the row isn't allowed to have | The message shows the row with it or without it | It may be the other |

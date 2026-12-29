@@ -69,7 +69,7 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **[Views](docs/views.md)** that go on meaning the same when tables and columns are renamed or added. `INSERT`, `UPDATE`, `DELETE` and `MERGE` work through simple ones, also with `WITH CHECK OPTION`.
 - **Indexes** on columns and expressions, unique, partial and with `INCLUDE`. Queries, joins and changes pick the one that helps most. Paging with `(created_at, id) < ($1, $2)` starts right at the page.
 - **`SELECT`** with every kind of join, `WHERE`, `GROUP BY` (also `ROLLUP`, `CUBE` and `GROUPING SETS`), `HAVING`, `DISTINCT`, aggregates such as `count(DISTINCT ..)`, `string_agg(.. ORDER BY ..)`, `array_agg`, `json_agg`, `bool_or` and `stddev`, `UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY` and `LIMIT`, `WITH` (also `RECURSIVE`), and subqueries in `FROM` (also `LATERAL`), `WHERE`, `IN`, `EXISTS`, `ANY` and anywhere else a value goes, also in statements that change rows, statements in `WITH` that change rows (`WITH gone AS (DELETE .. RETURNING ..) INSERT ..`), rows compared as in `(a, b) IN ((1, 2), (3, 4))`, whole rows as values (`json_agg(t)`, `row_to_json(t)`, `(t).name`), window functions with every frame (`rank() OVER (PARTITION BY ..)`, `lag`, running totals), functions that give rows (`unnest`, `generate_series`, `jsonb_array_elements`, `jsonb_to_recordset` ..); `INSERT` (also `ON CONFLICT`, with `DO SELECT` too), `UPDATE`, `DELETE`, `MERGE` and `RETURNING`.
-- **Types:** numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, enums that you make with `CREATE TYPE` and change with `ALTER TYPE` ([how they work](docs/types.md)), and arrays of all of them, with about 450 of Postgres's functions, such as `to_char` with all its patterns, and their operators.
+- **Types:** numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, [network addresses](docs/queries.md#network-addresses) (`inet`, `cidr`, `macaddr`, `macaddr8`), enums that you make with `CREATE TYPE` and change with `ALTER TYPE` ([how they work](docs/types.md)), and arrays of all of them, with about 450 of Postgres's functions, such as `to_char` with all its patterns, and their operators.
 - **UUIDs:** `uuidv7()`, which sort by time, `uuidv4()` and `gen_random_uuid()`, also as a column's default. [How they're made](docs/queries.md#uuids-random-numbers-and-the-clock).
 - **[Regular expressions](docs/regex.md)** as in Postgres: `~`, `~*`, `SIMILAR TO` and the `regexp_` functions.
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
@@ -85,6 +85,14 @@ Only programs on the same computer can connect until someone has a password. [Ho
 ## Tell us what breaks
 
 [Open an issue](https://github.com/jtwebman/marrow/issues): a wrong answer, a crash, a file that won't open, or something your app needs. What people try to build decides what comes next. We don't take pull requests, but a good report is worth as much.
+
+## Built on Blood, with our own patches
+
+Blood is moving fast, and so are we. A database asks a lot of a young language, so we keep running into bugs that nobody has met yet. We don't work around them. We fix them in the compiler and [tell Blood's makers](https://github.com/anomalyco/blood/issues?q=author%3Ajtwebman), with a small program that shows the bug and a link to our fix, so that the next project doesn't hit it too.
+
+**So Marrow doesn't build with an official Blood release right now.** It needs [our fork](https://github.com/jtwebman/blood/tree/marrow), which is Blood 0.0.25 with about 45 fixes on top. The build script fetches and builds the exact version for you. When a fix lands in Blood, we drop ours.
+
+After Marrow 0.2.0 we'll follow Blood's `dev` branch instead of its releases, still with the patches it lacks, so that we find problems while they're new. If you only want to use Marrow, none of this matters: the installer brings one finished program.
 
 To build it yourself, see [docs/building.md](docs/building.md).
 

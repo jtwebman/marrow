@@ -31,6 +31,7 @@ import key_scripts
 import lock_scripts
 import merge_scripts
 import moved_scripts
+import network_scripts
 import policy_scripts
 import rule_scripts
 import prepared_scripts
@@ -642,6 +643,7 @@ KINDS = {
     "enums": (enum_scripts, 2),
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
+    "networks": (network_scripts, 2),
     "grants": (grant_scripts, 2),
     "policies": (policy_scripts, 2),
     "rules": (rule_scripts, 2),
@@ -998,6 +1000,15 @@ def equal_intervals(statement, a, b):
     return a.startswith("ok") and b.startswith("ok") and rows[0] == rows[1]
 
 
+def cuts_equal_numbers(statement, a, b):
+    """Whether they only differ in how many zeros some numbers end with, where a limit leaves some of several that are equal."""
+    if not re.search(r"\border by\b.*\b(limit|offset)\b", statement) or not (a.startswith("ok") and b.startswith("ok")):
+        return False
+    number = re.compile(r"(?<=\t)(-?\d+)(?:\.0+|(\.\d*?[1-9])0*)?(?=\t|$)")
+    rows = [sorted(number.sub(lambda m: m[1] + (m[2] or ""), x).split("\t|\t")[1:]) for x in (a, b)]
+    return a.split("\t|\t")[0] == b.split("\t|\t")[0] and rows[0] == rows[1]
+
+
 def items(text):
     """The items of a list, up to its end or whatever closes it, and what's left of the text."""
     out, start, deep, i, quoted = [], 0, 0, 0, False
@@ -1169,11 +1180,30 @@ THROWN_AWAY = "values that are thrown away, so nobody works them out"
 USED_UP = "numbers that a failed INSERT used up"
 
 
+def changes_a_view(statement, a, b, script):
+    """Why what two say of a change through a view differs, if that's all right (docs/views.md)."""
+    if "create view " not in script or not b.startswith("err"):
+        return None
+    x, y = a.split("\t"), b.split("\t")
+    twice, unset = "multiple assignments to same column", re.compile(r"cannot (insert into|update|merge into) column .* of view")
+    if a.startswith("err") and " check option" in script and {"44000"} < {x[1], y[1]} <= {"44000", "23502", "23505", "23514"}:
+        return "the first of two mistakes"
+    if a.startswith("err") and all(z[2].startswith(twice) or unset.match(z[2]) for z in (x, y)):
+        return "the first of two mistakes"
+    if y[2].startswith(twice) and "default" in statement:
+        return "a column that a view shows twice, set twice"
+    if x[1:2] == y[1:2] == ["55000"] and all(z[2].startswith("conflicting row is not visible through view") for z in (x, y)):
+        return "either of two views that don't show a row"
+    return None
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
     if b.startswith("err\tXX"):
         return None
+    if through := changes_a_view(statement, a, b, script):
+        return through
     if a.startswith("ok\tFETCH ") and a.split("\t|")[0] == b.split("\t|")[0] and statement not in cursor_scripts.QUERIES:
         return IN_PIECES
     if a.startswith("err\t55006") and b.startswith("ok"):
@@ -1269,6 +1299,14 @@ def allowed(statement, a, b, before, script):
         return "a key that's too long"
     if "Perhaps you misplaced ORDER BY" in a and a.split("\t")[:3] == b.split("\t")[:3]:
         return "a hint about ORDER BY in an aggregate"
+    if cuts_equal_numbers(statement, a, b):
+        return "which of several equal numbers a limit leaves"
+    # How a query in a WITH may read itself is checked before anything else there.
+    in_rounds = re.compile(r"err\t(42P19\trecursive reference|0A000\t(mutual recursion|\S.* in a recursive query is not implemented))")
+    if "with recursive " in statement and in_rounds.match(a) and b.startswith(("err\t42", "err\t0A000")):
+        return "the first of two mistakes in a WITH"
+    if re.match(r"err\t42P10\ttable \S+ has \d+ columns available", a) and b.startswith(("err\t42702", "err\t42703")):
+        return "the first of two mistakes"
     if equal_intervals(statement, a, b):
         return "either of two equal intervals"
     if a.startswith("err\t42P17") and b.startswith("ok\tCREATE INDEX") and re.search(r" where .* and .*\bnull\b", statement):
@@ -1339,6 +1377,8 @@ def allowed(statement, a, b, before, script):
         return "arrays of two kinds of text"
     if a.startswith("err\t2201B") and a.split("\t")[2].endswith("too complex") and b.startswith("ok"):
         return "a pattern that's too big for stock"
+    if a.startswith("err\t22003\tmacaddr8 data out of range") and b.startswith("err\t23503"):
+        return "a long address that no key of six bytes can be"
     if a.startswith("err\t2202E") and b.startswith("err\t2202E"):
         return "the first of two mistakes in subscripts"
     if statement.startswith("update") and a.startswith("ok") and b.startswith("err\t2202E\tupper bound"):
@@ -1394,6 +1434,22 @@ def allowed(statement, a, b, before, script):
     stuck = [z == "waits" or z.startswith("err\t40P01") for z in (a, b)]
     if stuck[0] != stuck[1] and someone_is_halfway(before, script) and any(z.startswith("merge ") for z in [without_with(statement), *map(without_with, who_waits(before, script).values())]):
         return "goes by what a waiting statement has changed already"
+    if statement.startswith(("alter table", "alter view")) and x[:2] == y[:2] == ["err", "42809"] and re.sub(r"ALTER action .* cannot", "ALTER action cannot", x[2]) == y[2]:
+        return "which action it was"
+    if a.startswith("err\t0A000\tviews must not contain data-modifying") and b.startswith("err\t0A000\tWITH clause containing a data-modifying"):
+        return "other words for a WITH that changes rows in a view"
+    if statement.startswith("create or replace view") and a.startswith("ok") and b.startswith("err\t42P17"):
+        return "a view that would read itself"
+    if "create view " in script and " full " in script and a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith("ok"):
+        return "a full join without an equality"
+    if statement.startswith("create or replace view") and a.startswith("err\t42P16\tcannot change collation of view column") and b.startswith("err\t42704\tcollation "):
+        return "a collation that we don't have"
+    if " pg_typeof(" in statement and "information_schema." in statement and a.startswith("ok") and b.startswith("ok"):
+        return "plain types in information_schema"
+    if a.startswith("ok") and re.search(r"\b(except|intersect)\b", script) and re.sub(r"(character varying|character|numeric|bit)\([\d,]+\)", r"\1", a.split("\t|\t")[0]) == b.split("\t|\t")[0] and a.split("\t|\t")[1:] == b.split("\t|\t")[1:]:
+        return "the length that the left side of an EXCEPT or INTERSECT has"
+    if re.match(r"alter table .* type ", statement) and x[0] == y[0] == "err" and x[1] == y[1] and x[1].startswith("22") and x[2].split(': "')[0] == y[2].split(': "')[0]:
+        return "the first of several rows that can't be"
     if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"} | ({"21000"} if " on conflict" in statement else set()):
         return "the first of several rows that can't be"
     if "merge into " in statement and "create policy" in script and x[0] == y[0] == "err" and all(z[1] in ("23505", "21000") or z[1] == "42501" and " row violates row-level security policy" in z[2] for z in (x, y)):
@@ -1428,7 +1484,7 @@ def allowed(statement, a, b, before, script):
     if a.startswith("ok") and b.startswith("err\t22003") and contradicts_itself(statement):
         return "conditions that contradict each other"
     if reads_several(statement) or re.search(r"\b(intersect|except)\b", statement):
-        if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith(("ok", "err\t22")):
+        if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith(("ok", "err\t22", "err\t21")):
             return "a full join without an equality"
         if any(x.startswith("err\t22") for x in (a, b)) and all(x.startswith(("ok", "err\t22")) for x in (a, b)):
             return "a mistake in rows that needn't be compared"
