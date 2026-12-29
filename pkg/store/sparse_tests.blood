@@ -428,3 +428,116 @@ priv fn set_entry(s: Store, page: u64, e: Entry) needs { std.sys.Fs } fails { Er
     let frames: [Frame] = s.pager.cache.frames.view_linear()
     frames[s.pager.cache.seek(at.map_page, NO_PAGE)].body.with { mut b => write_entry(mut b.bytes, at.entry, e) }
 }
+
+// ---- with threads ----
+
+priv const CLERKS: u64 = 3
+
+/// One of those who work on the same queue. Each has rows of its own, among everyone else's.
+priv struct Clerk {
+    priv w: Worker
+    priv waits: u64 = 0
+    priv rows: Vec<u64> = []
+    priv added: u64 = 0
+}
+
+priv fn Clerk.wait(mut c: Clerk, s: Store, stop: Stop) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    if stop is .Old { at } { s.fetch_old(mut c.w, at)? } else { wait_out(s, stop, mut c.waits)? }
+}
+
+priv fn Clerk.set(mut c: Clerk, s: Store, mut x: Txn, t: Tree, key: u64, what: Write) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let bytes = story_key(key)
+    loop { match try s.write(mut c.w, mut x, t, bytes, what, .None) { .Ok(how) => { assert how is .Done; return }, .Err(stop) => c.wait(s, stop)? } }
+}
+
+priv fn Clerk.end(mut c: Clerk, s: Store, mut x: Txn, commits: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    if commits { loop { match try s.commit(mut c.w, mut x) { .Ok(_) => return, .Err(stop) => c.wait(s, stop)? } } }
+    while (try s.roll_back(mut c.w, mut x)) is .Err(stop) { c.wait(s, stop)? }
+}
+
+/// Adds and takes many rows at once, takes back every third time, and makes tables that go again.
+priv fn Clerk.work(mut c: Clerk, s: Store, seed: u64, me: u64, turns: u64, mut ids: std.sync.Atomic<u32>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let r = std.rand.seeded(std.hash.mix64(seed ^ (me << 40)))
+    for turn in 0..turns {
+        let x = Txn.new()
+        let rows = c.rows.clone()
+        let commits = r.below(3) > 0
+        for _ in 0..40 + r.below(200) {
+            c.added += 1
+            let n = c.added * CLERKS + me
+            let key = if me == 0 { n } else { std.hash.mix64(n) >> 20 << 16 | n }
+            c.set(s, mut x, TREE, key, .Insert { body: row_of(key, QUEUE_ROW) })?
+            rows.push(key)
+        }
+        if turn % 4 == me {
+            let id = ids.fetch_add(1, .AcqRel)
+            let t = loop { match try s.make_tree(mut c.w, mut x, id) { .Ok(t) => break t, .Err(stop) => c.wait(s, stop)? } }
+            for n in 0..r.below(120) { c.set(s, mut x, t, n, .Insert { body: row_of(n, QUEUE_ROW) })? }
+            if commits { while (try s.drop_tree(mut c.w, mut x, t)) is .Err(stop) { c.wait(s, stop)? } }
+        }
+        while rows.len() > 60 {
+            let key = rows.remove(0) ?? 0
+            c.set(s, mut x, TREE, key, .Delete)?
+        }
+        c.end(s, mut x, commits)?
+        if commits { c.rows = rows }
+        s.flush()?
+    }
+    s.retire(mut c.w)
+}
+
+/// As the desk's sweeper does, for as long as there are clerks.
+priv fn Clerk.sweep(mut c: Clerk, s: Store, clerks: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Stop } {
+    let cleaner = Cleaner.new()
+    let left: u64 = 3
+    while left > 0 {
+        // Once more after the last one has gone, and again for what only became safe with that flush.
+        if clerks.load(.Acquire) == 0 { left -= 1 }
+        s.flush()?
+        while (try s.clean(mut c.w, mut cleaner)) is .Err(stop) { c.wait(s, stop)? }
+        while (try s.merge_left_over(mut c.w)) is .Err(stop) { c.wait(s, stop)? }
+        s.drop_history()
+    }
+}
+
+test "on several threads, pages are given back while others fill and empty the same table, and nothing is lost" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let kept: Vec<u64> = []
+        {
+            let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES, .Share)?
+            defer s.close()
+            let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
+            let clerks = std.sync.Atomic.new<u64>(CLERKS)
+            let working = std.sync.Atomic.new<u64>(1)
+            let ids = std.sync.Atomic.new<u32>(1000)
+            let all_of_them = crew.Crew.new(CLERKS + 2)
+            let done = std.tasks.for_n_bounded(CLERKS + 2, CLERKS + 2, { job =>
+                all_of_them.gather()
+                let c = Clerk { w: Worker.new(4096, 6) }
+                let went = true
+                if job == CLERKS {
+                    if hand_over.with({ mut o => std.mem.take(mut o) }) is .Some(given) {
+                        let mine = given
+                        went = (try busy_writer(s, mut mine, working)).is_ok()
+                    }
+                } else if job > CLERKS {
+                    went = (try c.sweep(s, clerks)).is_ok()
+                    working.store(0, .Release)
+                } else {
+                    went = (try c.work(s, seed, job, 12, ids)).is_ok()
+                    let _ = clerks.fetch_sub(1, .AcqRel)
+                }
+                (went, c.rows)
+            })
+            let _ = std.sync.Mutex.into_inner(move hand_over)
+            for (went, rows) in done {
+                assert went
+                for key in rows { kept.push(key) }
+            }
+            assert s.sparse.len() == 0 && s.txns.all().is_empty()
+            s.flush()?
+        }
+        let q = Intake { rows: kept, ..Intake.new(0) }
+        assert reopened_wrong(2 * MIN_FRAMES, q)? == .None
+    }
+}
