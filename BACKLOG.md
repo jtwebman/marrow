@@ -1209,6 +1209,13 @@ After step 6. No benchmarks and no connection tests before it.
 - done when: it's off in every release build and costs nothing there, one command runs the seeded tests of `pkg/store`, `pkg/catalog`, `pkg/marrow` and `pkg/desk` with it, and it notices when `write_some` no longer passes over map pages and the guards in `write_out` and `write_map` are gone.
 - note: found in the first runs, so nobody has to find it again. A damaged map page is right after a fault that spoils the disk (`Damage`, `LostWrite`, `MisplacedWrite`). A frame's page number and its bytes must be read under one lock, or a client thread swaps the page in between. Only index 0 exists on the top level. It must not mark pages as used, or it changes what's pushed out of memory. The tests that try every crash in turn need more than 30 seconds with it.
 
+### S2-8h The temporary file is slow on Windows
+- status: todo
+- deps: S2-8
+- do: keep the temporary file open instead of opening and closing it for each block (`Temp.carry_out`). On Windows each opening after a write costs milliseconds, probably because what scans files for viruses looks at the whole file again; that wasn't checked with it off. `trim_temp`, a file that someone deletes, and a database that closes while a helper writes must still work.
+- done when: a sort of 18 MB with little memory takes about as long on Windows as on Linux, and the tests with crashes and full disks pass.
+- note: measured 2026-12-29 on this PC. A `GROUP BY` on 864 rows with texts of 9,000 characters takes 4.2 s, of which the processor works 0.8 s; on Linux 0.17 s, stock Postgres there 0.08 s. Without Marrow, 18 MB in blocks of 64 KB: 1.2 to 1.5 s when the file is opened for each, 0.01 s with one handle.
+
 ### S2-9b Backups that get along
 - status: todo
 - deps: S2-9, S4-1, step 6
