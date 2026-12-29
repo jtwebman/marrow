@@ -98,6 +98,128 @@ test "whatever threads do to them at once, no row ever refers to one that isn't 
     }
 }
 
+test "a row that gets another primary key while a key it refers to is being deleted is still found" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 32, lock_wait_ms: 60_000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        for (rule, code) in [
+            ("references p", "23503"), ("references p on delete restrict on update restrict", "23001"), ("references p deferrable initially deferred", "23503")
+        ] {
+            for index in ["", "create index on k (a)"] {
+                for (change, is_left) in [
+                    ("update k set id = 9 where id = 1", true)
+                    ("update k set id = 9 where id = 1; update k set id = 10 where id = 9", true)
+                    ("update k set id = 9 where id = 1; insert into k values (1, 2)", true)
+                    ("update k set id = id + 1 where id = 1; insert into k values (1, 2)", true)
+                    ("update k set v = 'x' where id = 1", true)
+                    ("delete from k where id = 1", false)
+                    // As in Postgres, it doesn't wait for a change that leaves the row's own key alone.
+                    ("update k set a = 2 where id = 1", true)
+                    ("update k set id = 9, a = 2 where id = 1", false)
+                    ("update k set id = 9 where id = 1; delete from k where id = 9", false)
+                    ("delete from k where id = 1; insert into k values (1, 2)", false)
+                ] {
+                    for ask in ["delete from p where a = 1", "update p set a = 7 where a = 1"] {
+                        let made = try c.run("drop table if exists k, p; create table p (a int primary key); create table k (id int primary key, a int $rule, v text); $index; insert into p values (1), (2); insert into k values (1, 1), (5, 2)")
+                        if made is .Err(e) { std.test.assert_eq("$rule; $index; $change; $ask: made: ${e.code} ${e.message}", "wrong", "") }
+                        let all = crew.Crew.new(2)
+                        let ends = std.tasks.for_n_bounded(2, 2, { who => if who == 0 { change_and_wait(db, all, change) } else { ask_after(db, all, ask) } })
+                        let what = "$rule; $index; $change; $ask"
+                        std.test.assert_eq(what, (ends[0].clone().ok() ?? "failed").clone(), "changed")
+                        let said = match ends[1] { .Ok(_) => "", .Err(why) => why.clone() }
+                        std.test.assert_eq("$what: orphans", asked(mut c, "select count(*) from k left join p on p.a = k.a where p.a is null"), "0")
+                        std.test.assert_eq("$what: $said", if said.len() >= 5 { said[..5].clone() } else { "" }, if is_left { code } else { "" })
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a row that refers to its own table is found too, whatever happens to its own key" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 32, lock_wait_ms: 60_000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        for (rule, change, ask, code, left) in [
+            ("on delete set null", "update s set id = 2 where id = 3", "update s set id = 4 where id = 5", "23503", "2|5/5|0")
+            ("on delete set null", "update s set id = 2 where id = 3", "delete from s where id = 5", "", "2|0")
+            ("on delete set null on update cascade", "update s set id = 2 where id = 3", "update s set id = 4 where id = 5", "", "2|4/4|0")
+            ("on delete cascade", "update s set id = 2 where id = 3; insert into s values (3, null)", "delete from s where id = 5", "", "3|0")
+            ("", "update s set id = 2 where id = 3; insert into s values (3, null)", "delete from s where id = 5", "23503", "2|5/3|0/5|0")
+        ] {
+            let _ = c.run("drop table if exists s; create table s (id int primary key, boss int references s $rule); insert into s values (5, null), (3, 5)")?
+            let all = crew.Crew.new(2)
+            let ends = std.tasks.for_n_bounded(2, 2, { who => if who == 0 { change_and_wait(db, all, change) } else { ask_after(db, all, ask) } })
+            let said = match ends[1] { .Ok(_) => "", .Err(why) => why.clone() }
+            std.test.assert_eq("$rule; $change; $ask: $said", if said.len() >= 5 { said[..5].clone() } else { "" }, code)
+            let rows = asked(mut c, "select id, coalesce(boss, 0) from s order by id")
+            std.test.assert_eq("$rule; $change; $ask: $rows", rows, left)
+        }
+    }
+}
+
+/// Changes a row, lets another transaction hold it, and then wants to do what that one has to wait for.
+fn change_twice(db: Db, changed: crew.Crew, held: crew.Crew, begin: str, first: str, then: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let ready = try c.run("$begin; $first")
+    changed.gather()
+    held.gather()
+    if ready is .Err(e) { return .Err("first: ${e.message}") }
+    match try c.run("$then; commit") { .Ok(_) => .Ok(""), .Err(e) => .Err("${e.code} ${e.message}") }
+}
+
+fn hold_between(db: Db, changed: crew.Crew, held: crew.Crew, hold: str, end: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    changed.gather()
+    let got = try c.run("begin; $hold")
+    held.gather()
+    let _ = try std.tasks.sleep(std.time.millis(50))
+    if got is .Err(e) { return .Err("hold: ${e.message}") }
+    match try c.run(end) { .Ok(_) => .Ok(""), .Err(e) => .Err(e.message.clone()) }
+}
+
+test "a transaction that waits for someone who holds a row keeps what it did to that row before" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 32, lock_wait_ms: 60_000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        for begin in ["begin", "begin isolation level repeatable read"] {
+            for index in ["", "create index on homes (pad)"] {
+                for (hold, end) in [("insert into people values (1, 1)", "rollback"), ("select from homes where id = 1 for key share", "commit"), ("select from homes where id = 1 for key share", "rollback")] {
+                    for (then, left) in [
+                        ("update homes set id = 3 where id = 1", "2|20|old/3|10|new")
+                        ("update homes set id = 3 where pad = 'new'", "2|20|old/3|10|new")
+                        ("update homes set id = 3, pad = pad || '!' where id = 1", "2|20|old/3|10|new!")
+                        ("update homes set id = 3 from (values (1)) v (x) where homes.id = v.x", "2|20|old/3|10|new")
+                        ("delete from homes where id = 1 and pad = 'new'", "2|20|old")
+                        ("delete from homes where pad = 'old'", "1|10|new")
+                        ("merge into homes h using (values (1)) v (x) on h.id = v.x when matched then update set id = 3", "2|20|old/3|10|new")
+                        ("merge into homes h using (values (1)) v (x) on h.id = v.x when matched and h.pad = 'new' then delete", "2|20|old")
+                        ("insert into homes values (1, 10, 'x') on conflict (id) do update set id = 3", "2|20|old/3|10|new")
+                    ] {
+                        let _ = c.run("drop table if exists people, homes; create table homes (id int primary key, code int, pad text); $index; create table people (id int primary key, home int references homes); insert into homes values (1, 10, 'old'), (2, 20, 'old')")?
+                        let (changed, held) = (crew.Crew.new(2), crew.Crew.new(2))
+                        let ends = std.tasks.for_n_bounded(2, 2, { who =>
+                            if who == 0 { change_twice(db, changed, held, begin, "update homes set pad = 'new' where id = 1", then) } else { hold_between(db, changed, held, hold, end) }
+                        })
+                        let what = "$begin; $index; $hold; $end; $then"
+                        for x in ends { if x is .Err(why) { std.test.assert_eq("$what: $why", "wrong", "") } }
+                        std.test.assert_eq(what, asked(mut c, "select * from homes order by id"), left)
+                        std.test.assert_eq("$what: by pad", asked(mut c, "select count(*) from homes where pad >= 'a'"), asked(mut c, "select count(*) from homes"))
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- crashes ----
 
 priv layer Related: faultdisk.Scenario needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } {
