@@ -858,11 +858,12 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `psql`, psycopg and node-postgres connect with `sslmode=verify-full`, or `docs/server.md` shows a tested way with a proxy.
 
 ### S6-13b Who sees which rows and columns
-- status: todo
+- status: doing (row-security)
 - deps: S6-13, S6-3
 - note: the user's idea (2026-12-27), off unless a table asks for it. Apps with many customers in one table rely on it, and so does what's built for Supabase, so the syntax is Postgres's.
 - do: `CREATE`, `ALTER` and `DROP POLICY`, `ENABLE` and `FORCE ROW LEVEL SECURITY`, permissive and restrictive rules, `USING` and `WITH CHECK`, `current_setting` and `set_config` for who's asking, and `GRANT` and `REVOKE` for single columns. A rule such as `tenant_id = current_setting('app.tenant')` uses an index. An error, a constraint, a plan that's kept, `COPY`, `RETURNING`, a rollup or a function that fails must not tell of rows that a client may not see, apart from what Postgres's manual says can't be helped, which our docs repeat. Say so when a rule doesn't hold for the table's owner, which surprises people in Postgres.
 - done when: with random rules, roles and queries, each client gets exactly what a query with the rule written out by hand gives, and changes only what it may.
+- done so far: piece 1 of 3, the rules themselves (`pkg/catalog/policy.blood`): `CREATE`, `ALTER` and `DROP POLICY`, `COMMENT ON POLICY`, `pg_policy`, dumps, and what follows when a column, type or role goes. `KIND=policies scripts/sql-diff.sh` compares them with stock. `ENABLE` and `FORCE` are `0A000` in `Altering.apply` until piece 2 (every query goes by the rules) and piece 3 (kept plans, what errors tell) are in.
 
 ### S6-13c Request context: which user and which trace a query is for
 - status: todo
