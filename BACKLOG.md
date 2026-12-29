@@ -1263,6 +1263,13 @@ After step 6. No benchmarks and no connection tests before it.
 - do: ask for it in our fork's std on Linux (the container's limit too), macOS and Windows. Refuse to start with more than that, in `marrow serve` and in the library, and say both numbers.
 - done when: tests in a container with a limit, and one on each system, show the message instead of an end without a word.
 
+### S3-6e Old names of languages
+- status: todo (after 0.2.0)
+- deps: none
+- note: `--collation iw` is refused as unknown since 0.2.0, and so are `in` and `mo`. ICU takes them for `he`, `id` and `ro`, their names today.
+- do: take CLDR's list of language aliases into `pkg/collate` with the other data, and look a name up there before it's refused. Say the new name in the catalog.
+- done when: every alias in that list that stock Postgres 19 accepts sorts here as it does there, and a test goes over the whole list.
+
 ### S3-6b Plans for queries with other literals
 - status: todo
 - deps: S3-6, S4-1, step 6
