@@ -8,7 +8,7 @@ computer. One that's made with `"C"` sorts by bytes.
 
 - **The whole database,** when it's made: `marrow.Options { collation: "sv" }`, `marrow --collation sv app.db` or
   `marrow serve app.db --collation sv`. It takes `unicode` (the default), `C`, a language as ICU names it (`de`, `de-AT`, `zh-Hant`), and
-  ICU's options (`und-u-kn` sorts `file2` before `file10`). A language that Unicode doesn't know, such as `xx` or `english`, is refused. A database keeps what it was made with, and doesn't open if it's asked for
+  ICU's options (`und-u-kn` sorts `file2` before `file10`). A language that Unicode doesn't know, such as `xx` or `english`, is refused. (0.0.1 took any name and sorted by `unicode`. `marrow load` does the same with a dump of such a database, and says so.) A database keeps what it was made with, and doesn't open if it's asked for
   another.
 - **A column:** `name text COLLATE "sv-x-icu"`. Its keys sort that way too.
 - **A key of an index:** `CREATE INDEX ON t (name COLLATE "C")`. Without a COLLATE it sorts like the column or expression, and with `text_pattern_ops` by bytes.
