@@ -46,6 +46,15 @@ A dump writes each view after those that it reads. That's not always the order t
 - A view that would read itself is refused with `42P17`.
 - Everyone who uses a view locks it like a table, and the tables below it too.
 
+## Rights
+
+- Whoever reads a view needs `SELECT` on the view, or on the columns they read.
+- **What the view reads it reads for its owner,** who needs `SELECT` on every column that the query names, also those that nobody asks for. The owner is looked up each time, so `OWNER TO` and `REVOKE` count at once, for kept plans too (`Need.reader`).
+- With `security_invoker` it reads for whoever runs the statement, also when another view reads it.
+- `FOR UPDATE` takes `UPDATE` as well, on the view and, for its owner, on the tables below. `LOCK TABLE` goes down the same way.
+- Making a view takes `CREATE` on its schema, and no right on what it reads. Replacing one takes its owner.
+- Postgres's own views read everything. All may read them but `pg_shadow`, which has the passwords.
+
 ## What's different from Postgres
 
 - `pg_get_viewdef` gives the author's words, comments and all, not Postgres's own layout of the query.
