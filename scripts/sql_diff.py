@@ -1413,6 +1413,20 @@ def allowed(statement, a, b, before, script):
     stuck = [z == "waits" or z.startswith("err\t40P01") for z in (a, b)]
     if stuck[0] != stuck[1] and someone_is_halfway(before, script) and any(z.startswith("merge ") for z in [without_with(statement), *map(without_with, who_waits(before, script).values())]):
         return "goes by what a waiting statement has changed already"
+    if statement.startswith(("alter table", "alter view")) and x[:2] == y[:2] == ["err", "42809"] and re.sub(r"ALTER action .* cannot", "ALTER action cannot", x[2]) == y[2]:
+        return "which action it was"
+    if a.startswith("err\t0A000\tviews must not contain data-modifying") and b.startswith("err\t0A000\tWITH clause containing a data-modifying"):
+        return "other words for a WITH that changes rows in a view"
+    if statement.startswith("create or replace view") and a.startswith("ok") and b.startswith("err\t42P17"):
+        return "a view that would read itself"
+    if "create view " in script and " full " in script and a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith("ok"):
+        return "a full join without an equality"
+    if statement.startswith("create or replace view") and a.startswith("err\t42P16\tcannot change collation of view column") and b.startswith("err\t42704\tcollation "):
+        return "a collation that we don't have"
+    if " pg_typeof(" in statement and "information_schema." in statement and a.startswith("ok") and b.startswith("ok"):
+        return "plain types in information_schema"
+    if a.startswith("ok") and re.search(r"\b(except|intersect)\b", script) and re.sub(r"(character varying|character|numeric|bit)\([\d,]+\)", r"\1", a.split("\t|\t")[0]) == b.split("\t|\t")[0] and a.split("\t|\t")[1:] == b.split("\t|\t")[1:]:
+        return "the length that the left side of an EXCEPT or INTERSECT has"
     if re.match(r"alter table .* type ", statement) and x[0] == y[0] == "err" and x[1] == y[1] and x[1].startswith("22") and x[2].split(': "')[0] == y[2].split(': "')[0]:
         return "the first of several rows that can't be"
     if " references " in script and x[0] == y[0] == "err" and {x[1], y[1]} <= {"23503", "23001", "23505", "23502"} | ({"21000"} if " on conflict" in statement else set()):
