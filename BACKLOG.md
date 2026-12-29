@@ -536,6 +536,12 @@ None right now.
 - do: `information_schema.columns` takes about 33 ms with 40 tables and 40 views (21 before it asked who may see what), because it goes through every column of the system tables even if the query wants one schema, and asks for rights row by row. `column_privileges` allocates 48 MB for everything. ORMs ask both at every start. Look up the schema or table first, and work out a table's rights once.
 - done when: both are measured beside stock, `columns` of one schema doesn't read the others, and `KIND=system` still gives the same as stock for every kind of user.
 
+### S4-3c5 A table that's named often is held once while a statement is planned
+- status: todo
+- deps: S4-3c4
+- do: planning may take 1 MB when others hold everything, and `information_schema.columns` with four more of its views joined to it (`key_column_usage`, `table_constraints`, `referential_constraints`, `constraint_column_usage`) counts 920 KB before the binder has even begun: 600 KB for system tables, 256 KB for the five views' queries, 64 KB for their columns. The five name system tables 33 times, 10 different ones, and each mention has a table of its own, counted four times (`Sources.to_plan`): 6 times `pg_constraint` at 7 KB, 5 times `pg_class` at 8.5 KB, 12 times `pg_namespace` at 1.3 KB. Hold each once and let the mentions share it. So it's refused with `53200` on a full server with 64 MB or 256 MB, though it works on an idle one with 20 MB.
+- done when: that query works with 1 MB for planning, and a test asks it with nothing left for big statements.
+
 ### S4-3c1 Definitions as text, as tools read them
 - status: done
 - deps: S3-4d
