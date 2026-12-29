@@ -229,7 +229,8 @@ from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in
 -- information_schema.view_table_usage
 
 -- information_schema.views
-select current_database(), n.nspname, c.relname, pg_get_viewdef(c.oid), 'NONE'
+select current_database(), n.nspname, c.relname, pg_get_viewdef(c.oid)
+    , case when 'check_option=cascaded' = any (c.reloptions) then 'CASCADED' when 'check_option=local' = any (c.reloptions) then 'LOCAL' else 'NONE' end
     , case when pg_relation_is_updatable(c.oid, false) & 20 = 20 then 'YES' else 'NO' end, case when pg_relation_is_updatable(c.oid, false) & 8 = 8 then 'YES' else 'NO' end
     , 'NO', 'NO', 'NO'
 from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind = 'v'

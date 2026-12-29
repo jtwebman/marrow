@@ -2,14 +2,14 @@
 namespace catalog
 
 /// The columns of a view's query, and what was noted about it.
-struct BoundView { columns: Vec<expr.Column>, notes: expr.Notes, warnings: Vec<str> }
+struct BoundView { columns: Vec<expr.Column>, through: expr.Through, notes: expr.Notes, warnings: Vec<str> }
 
 fn bind_view(ast: sql.Ast, select: sql.Id<sql.Select>, named: [expr.NamedTable], views: Vec<expr.View>, env: types.Env) -> BoundView fails { expr.Error } {
     let b = expr.Binder.over(ast, views, expr.Scope {}, expr.Params.none(), env)
     b.know(named.to_vec())
     b.take_notes()
-    let columns = b.view_columns(select)?
-    BoundView { columns, notes: b.notes.clone(), warnings: b.warnings.clone() }
+    let (columns, through) = b.view_columns(select)?
+    BoundView { columns, through, notes: b.notes.clone(), warnings: b.warnings.clone() }
 }
 
 fn Sources.named(x: Sources) -> Vec<expr.NamedTable> {
@@ -61,18 +61,31 @@ priv fn check_replaced(old: Table, new: [Column], env: types.Env) fails { expr.E
     }
 }
 
-priv const VIEW_OPTIONS: [str; 2] = ["security_barrier", "security_invoker"]
+priv const VIEW_OPTIONS: [str; 3] = ["security_barrier", "security_invoker", "check_option"]
 
 /// Whether a view reads its tables with the rights of whoever asks it.
 fn Table.is_invoker(t: Table) -> bool {
-    for x in t.options.split(",") {
-        let name = "security_invoker="
-        if !x.starts_with(name) { continue }
-        let text: str = x[name.len()..x.len()].clone()
-        let value = try types.Value.parse(.Bool, text, types.NO_TYPMOD, types.Env.new(0, types.Zone.utc()))
-        return value is .Ok(.Bool(true))
-    }
-    false
+    let .Some(text) = option_in(t.options, "security_invoker") else { return false }
+    let value = try types.Value.parse(.Bool, text, types.NO_TYPMOD, types.Env.new(0, types.Zone.utc()))
+    value is .Ok(.Bool(true))
+}
+
+/// WITH CHECK OPTION: whether what's changed through the view must still show in it.
+pub fn Table.view_check(t: Table) -> sql.ViewCheck { if option_in(t.options, "check_option") is .Some(text) { check_named(text) ?? .None } else { .None } }
+
+priv fn check_named(text: str) -> Option<sql.ViewCheck> {
+    match std.text.ascii_lower_str(text) { "local" => .Some(.Local), "cascaded" => .Some(.Cascaded), _ => .None }
+}
+
+priv fn option_in(options: str, name: str) -> Option<str> {
+    for x in options.split(",") { if x.starts_with("$name=") { return .Some(x[name.len() + 1..x.len()].clone()) } }
+    .None
+}
+
+/// Rows must be changeable through a view that checks them.
+priv fn check_checking(t: Table) fails { expr.Error } {
+    let .Some(body) = t.query else { return }
+    if !(t.view_check() is .None) && body.view().through.obstacle is .Some(why) { fail hinted(refused("0A000", "WITH CHECK OPTION is supported only on automatically updatable views"), why.text()) }
 }
 
 /// Adds the options of a view to those it has, which come as `a=true,b=false`.
@@ -82,11 +95,12 @@ priv fn view_options(ast: sql.Ast, given: sql.List<sql.Setting>, had: str) -> st
         let o = ast.setting(ast.item(given, i))
         if o.prefix is .Some(p) { fail refused("22023", "unrecognized parameter namespace \"${ast.text(p)}\"") }
         let name = ast.text(o.name).to_owned()
-        if name == "check_option" { fail unsupported("WITH CHECK OPTION", 0) }
         if !VIEW_OPTIONS.contains(name) { fail refused("22023", "unrecognized parameter \"$name\"") }
         let text = setting_text(ast, o.value)
         let value = try types.Value.parse(.Bool, text, types.NO_TYPMOD, types.Env.new(0, types.Zone.utc()))
-        if !(value is .Ok(_)) { fail refused("22023", "invalid value for boolean option \"$name\": $text") }
+        if name == "check_option" {
+            if check_named(text).is_none() { fail detailed(refused("22023", "invalid value for enum option \"$name\": $text"), "Valid values are \"local\" and \"cascaded\".") }
+        } else if !(value is .Ok(_)) { fail refused("22023", "invalid value for boolean option \"$name\": $text") }
         for k in 0..i { if ast.text(ast.setting(ast.item(given, k)).name) == name { fail refused("22023", "parameter \"$name\" specified more than once") } }
         out = out.filter { x => !x.starts_with("$name=") }
         out.push("$name=$text")
@@ -178,8 +192,12 @@ fn Change.plan_create_view(mut c: Change, s: store.Store, mut w: store.Worker, m
     c.lock(s, mut t, schema_id, .Together)?
     c.hold_role(s, mut w, mut t, v, x, x.role)?
     if c.stale { return }
-    if !(create.check is .None) { fail unsupported("WITH CHECK OPTION", 0) }
     let options = view_options(ast, create.options, "")?
+    let check: str = match create.check { .None => "", .Local => "check_option=local", .Cascaded => "check_option=cascaded" }
+    if !check.is_empty() {
+        if option_in(options, "check_option").is_some() { fail refused("22023", "parameter \"check_option\" specified more than once") }
+        options = if options.is_empty() { check } else { "$options,$check" }
+    }
 
     let who = x.clone()
     let own = ast.tables_named(create.query)
@@ -225,13 +243,15 @@ fn Change.plan_create_view(mut c: Change, s: store.Store, mut w: store.Worker, m
     let .Some(kept) = expr.View.of(query.parse_whole()?) else { fail damaged("a view that isn't a query") }
     if kept.tables().len() != own.len() { fail damaged("a view that reads something else once it's kept") }
     query.learn_names_of(kept.tree(), env)
-    let body = ViewBody { query, uses: uses_of(sources, bound), rule: if old is .Some(was) && was.query is .Some(b) { b.view().rule } else { c.id(s, 0)? } }
+    let body = ViewBody { query, uses: uses_of(sources, bound), through: bound.through.clone(), rule: if old is .Some(was) && was.query is .Some(b) { b.view().rule } else { c.id(s, 0)? } }
     body.note_needs(sources, bound)
 
     let id = if old is .Some(was) { was.id } else { c.id(s, 1)? }
     let table = Table {
         id, stamp: c.id(s, 2)?, schema_id, schema, name: n.name.clone(), usual: x.env.collation.clone(), tree: store.Tree { id: 0, root: 0 }, options, columns, rules: [], query: .Some(Box.new(body))
     }
+    check_checking(table)?
+    if old is .Some(was) { for i in 0..was.columns.len() { table.columns[i].default = was.columns[i].default.clone() } }
     table.take_enums(env)?
     table.date_expressions(table.stamp)
     if old is .Some(was) { return c.put_in_place(was, table, [])? }
@@ -241,18 +261,22 @@ fn Change.plan_create_view(mut c: Change, s: store.Store, mut w: store.Worker, m
     for row in table.rows() { c.tasks.push(.Put(row.clone())) }
 }
 
-/// ALTER VIEW, and ALTER TABLE for a view.
-fn Change.alter_view(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, actions: sql.List<sql.Action>, old: Table, x: Session) fails { store.Stop, expr.Error } {
+/// ALTER VIEW, and ALTER TABLE for a view. The defaults of its columns are changed as a table's.
+fn Change.alter_view(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, actions: sql.List<sql.Action>, old: Table, x: Session, counters: Counters) fails { store.Stop, expr.Error } {
     let new = old.clone()
+    let is_of_columns = false
+    for i in 0..actions.len { is_of_columns = is_of_columns || ast.action(ast.item(actions, i)) is .SetDefault { .. } | .DropDefault { .. } }
     for i in 0..actions.len {
         match ast.action(ast.item(actions, i)) {
             .SetOptions { options } => new.options = view_options(ast, options, new.options)?
             .ResetOptions { options } => new.options = without_options(ast, options, new.options)?
-            .SetOwner { owner } => c.set_owner(s, mut w, mut t, v, ast, old.id, PG_CLASS, owner, x)?
-            .SetDefault { .. } | .DropDefault { .. } => fail unsupported("defaults for a view's columns", 0)
+            .SetOwner { owner } => if !is_of_columns { c.set_owner(s, mut w, mut t, v, ast, old.id, PG_CLASS, owner, x)? }
+            .SetDefault { .. } | .DropDefault { .. } => ()
             _ => fail detailed(refused("42809", "ALTER action cannot be performed on relation \"${old.name}\""), "This operation is not supported for views.")
         }
     }
+    check_checking(new)?
+    if is_of_columns { return c.alter_table(s, mut w, mut t, v, ast, actions, old, x, counters)? }
     if new.options == old.options { return }
     new.stamp = c.id(s, 0)?
     c.put_in_place(old, new, [])?
