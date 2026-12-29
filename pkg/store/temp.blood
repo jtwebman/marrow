@@ -36,15 +36,17 @@ priv struct TempList {
     priv used: Bits
     priv calls: Map<u64, TempCall>
     priv next: u64
-    /// Blocks that a helper is still busy with, though nobody wants them any more.
-    priv left: Vec<u64>
+    /// How many calls that aren't done are about a block.
+    priv pending: Map<u64, u64>
+    /// Blocks whose owner is gone while such calls are still about them. The last of those frees the block.
+    priv given_up: Set<u64>
     /// The file is being cut off here.
     priv cut: Option<u64>
     priv is_made: bool
 }
 
 @derive(Copy, Eq)
-priv enum CallState { Asked, Busy, Done }
+priv enum CallState { Asked, Busy, Left, Done }
 
 @derive(Copy)
 priv struct TempWhat {
@@ -78,7 +80,7 @@ priv fn temp_block_for(limit: u64) -> u64 {
 pub fn Temp.new(path: str, salt: u64, shares: Shares) -> Temp {
     Temp {
         path: temp_path(path), salt, block: std.sync.Atomic.new<u64>(temp_block_for(shares.limit)), most: std.sync.Atomic.new<u64>(TEMP_BYTES), tapes: std.sync.Atomic.new<u64>(1), blocks: std.sync.Atomic.new<u64>(0)
-        list: std.sync.Mutex.new<TempList>(TempList { used: Bits.new(0), calls: Map.new<u64, TempCall>(), next: 1, left: [], cut: .None, is_made: false }), gate: std.sync.Semaphore.new(1)
+        list: std.sync.Mutex.new<TempList>(TempList { used: Bits.new(0), calls: Map.new<u64, TempCall>(), next: 1, pending: Map.new<u64, u64>(), given_up: Set.new<u64>(), cut: .None, is_made: false }), gate: std.sync.Semaphore.new(1)
     }
 }
 
@@ -150,6 +152,8 @@ priv fn Temp.ask(t: Temp, what: TempWhat, move bytes: std.bytes.Bytes) -> u64 {
     t.list.with { mut l =>
         let call = l.next
         l.next += 1
+        let others = l.pending.remove(what.block) ?? 0
+        l.pending.insert(what.block, others + 1)
         l.calls.insert(call, TempCall { what, state: .Asked, bytes, owed: 0 })
         call
     }
@@ -166,24 +170,30 @@ pub fn Store.take_temp(s: Store, call: u64) -> Option<std.bytes.Bytes> {
     }
 }
 
-/// Nobody wants the result of a call any more. Do this before its block is freed. True if a helper is still busy with
+/// Nobody wants the result of a call any more. Its block stays with whoever owns it. True if a helper is still busy with
 /// it: then the `owed` bytes of memory that its buffer took are given back once it's done, and not by the caller.
 pub fn Store.leave_temp(s: Store, call: u64, owed: u64) -> bool {
     let is_busy = s.temp.list.with { mut l =>
         let .Some(c) = l.calls.remove(call) else { return false }
+        if c.state is .Asked { call_over(mut l, c.what.block) }
         if !(c.state is .Busy) { return false }
-        l.left.push(c.what.block)
-        l.calls.insert(call, TempCall { owed, ..c })
+        l.calls.insert(call, TempCall { owed, state: .Left, ..c })
         true
     }
     if is_busy { s.off_tab(owed) }
     is_busy
 }
 
+/// A call that was about a block is over.
+priv fn call_over(mut l: TempList, block: u64) {
+    let left = (l.pending.remove(block) ?? 1) - 1
+    if left > 0 { l.pending.insert(block, left) } else if l.given_up.remove(block) { l.used.remove(block) }
+}
+
 /// Lets go of blocks. One that a helper is busy with stays until it's done, or its write could land in someone else's.
 pub fn Store.free_temp(s: Store, blocks: [u32]) {
     if blocks.len() == 0 { return }
-    s.temp.list.with { mut l => for block in blocks { if !l.left.contains(block.to_u64()) { l.used.remove(block.to_u64()) } } }
+    s.temp.list.with { mut l => for block in blocks { if l.pending.contains(block.to_u64()) { let _ = l.given_up.insert(block.to_u64()) } else { l.used.remove(block.to_u64()) } } }
 }
 
 // ---- doing ----
@@ -226,11 +236,9 @@ priv fn begin_call(mut l: TempList, call: u64, mut bytes: std.bytes.Bytes) -> Be
 /// Returns how much memory to give back for an owner that's gone.
 priv fn end_call(mut l: TempList, call: u64, move bytes: std.bytes.Bytes, is_done: bool) -> u64 {
     let .Some(c) = l.calls.remove(call) else { return 0 }
-    if l.left.find_index({ x => x == c.what.block }) is .Some(i) {
-        let _ = l.left.try_remove(i)
-        l.used.remove(c.what.block)
-        return c.owed
-    }
+    let is_left = c.state is .Left
+    if is_left || is_done { call_over(mut l, c.what.block) }
+    if is_left { return c.owed }
     l.calls.insert(call, TempCall { what: c.what, state: if is_done { .Done } else { .Asked }, bytes, owed: 0 })
     0
 }
