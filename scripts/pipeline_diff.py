@@ -291,7 +291,7 @@ def reason(a, b, show):
     if any(m.startswith("s ") for m in a[:at]) and any("returning" in s for s in show):
         return "a change whose rows were only taken in part"
     # Stock works out what it can while it binds, and all rows before it sorts them. We do when they're read.
-    if x.startswith("E ") and y[:2] in ("2 ", "D "):
+    if x.startswith("E ") and y[:2] in ("2 ", "D ", "T "):
         return "a mistake found sooner"
     if "must be called before any query" in x and y.startswith("C b'BEGIN"):
         return "a BEGIN that's given a parameter, which counts as a query"
