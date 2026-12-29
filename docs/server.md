@@ -67,6 +67,8 @@ A user that isn't a superuser may do with their own tables what they like, and w
 - **`PUBLIC` may use the schema `public` but not make tables there,** as in Postgres since version 15: `GRANT CREATE ON SCHEMA public TO app`.
 - **`CREATEROLE`** lets a user make roles and manage those they made, but give nobody more than they have. Unlike in Postgres, **only a superuser can remove the last password**, because without any, programs on this computer get in by any name.
 - **As long as nobody has a password, rights protect nothing** from programs on this computer, since they can log in by any name. The same goes for whoever can open the file: the library, `marrow app.db` and `marrow dump` are always the owner. A program that uses the library can hold itself back with `SET ROLE`.
+- **Enums and domains take `USAGE`** from whoever builds on them: a column, another domain, or a check, a default, a generated column or an index that names one. Reading and writing such columns, and casts in queries, take nothing, as in Postgres. Unlike there, an expression that uses an enum or a domain without naming it (`check (state = 'new')`) takes no `USAGE`.
+- **Whoever owns a domain hears nothing of others' values.** If a new check fails with an error for a value in a table that they may not read, the message names only the column. Postgres shows the value.
 - **A bit stricter than Postgres:** a query in `WITH` that nobody reads takes its rights too. In a transaction that keeps to an old snapshot, `USAGE` on a schema goes by that snapshot, and all else by what's true now.
 
 ### For whoever adds a feature
@@ -78,7 +80,7 @@ Forgetting a check should be a refusal and not a hole, so there are few places t
 - **`Need.whom`** is whose rights count. For a view's tables it's the view's owner, unless it has `security_invoker`, and for the view itself whoever runs the query.
 - **A plan is checked each time that it runs,** unless nothing in the catalog has changed since the last time. Don't keep an answer about rights anywhere else.
 - **Changes to the catalog** ask in `pkg/catalog/guard.blood` before they lock anything. `Change.plan` refuses a statement of a user that isn't a superuser if it asked nothing.
-- **An error that shows a row's values** fills in `expr.Error.telling`, which says what one must be allowed to read for that.
+- **An error that shows a row's values** fills in `expr.Error.telling`, which says what one must be allowed to read for that, and in `message` what to say instead if the message itself shows one.
 - **Then add the statement to `WAYS_IN` or `OWNERS_ONLY`** in `pkg/marrow/rights_tests.blood`, which tries it without each of its rights, and to `scripts/grant_scripts.py`, which compares it with stock.
 
 ## What doesn't yet
