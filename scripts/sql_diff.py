@@ -15,6 +15,7 @@ from decimal import Decimal
 import aggregate_scripts
 import alter_scripts
 import ask_scripts
+import box_scripts
 import change_scripts
 import conflict_scripts
 import cursor_scripts
@@ -632,6 +633,7 @@ KINDS = {
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
+    "boxes": (box_scripts, 2),
 }
 
 
@@ -1115,6 +1117,10 @@ def spelled_out(line, answer, named):
     return line
 
 
+THROWN_AWAY = "values that are thrown away, so nobody works them out"
+USED_UP = "numbers that a failed INSERT used up"
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
@@ -1211,6 +1217,19 @@ def allowed(statement, a, b, before, script):
         return "either of two equal texts, one with more spaces"
     if re.match(r"err\t42703\tcolumn \w+\.count does not exist", b) and re.match(r"err\t42803\taggregate functions are not allowed", a):
         return "t.count as another way to write count(t)"
+    if a.startswith("ok") and b.startswith("ok") and re.search(r"from \(select b, nextval\(.*\) x where b ", statement):
+        return "numbers for rows that are left out later"
+    if a.startswith("ok") and b.startswith("ok") and re.search(r"from \(select (distinct d|d, .* group by d)\b.*where d::text", statement):
+        return "either of two equal numbers"
+    if a.startswith("err") and "overriding user value values (" in statement and "), (" in statement:
+        return THROWN_AWAY
+    # Which of a failing row's outputs were worked out.
+    asked = [x for x in script.split("\n") if x.startswith("insert into ")]
+    if asked and " values (" not in asked[-1]:
+        if re.match(r"select (next|curr)val\('\w+'\)$", statement) and any(x.startswith("err") for x in before.rstrip("\n").split("\n")[-3:]):
+            return USED_UP
+        if statement == asked[-1] and {x.split("\t")[1] for x in (a, b)} <= {"22012", "21000", "55000"}:
+            return "the first of two mistakes"
     if same_but_for_ties(statement, a, b):
         return "the order of rows that are sorted alike"
     if a.startswith("ok\tALTER TABLE") and b.startswith("err\t40001") and "not null" in statement:
@@ -1276,8 +1295,6 @@ def allowed(statement, a, b, before, script):
         return "a hint about a name that can't be used there"
     if a.startswith("err\t42803\tsubquery uses ungrouped column") and b.startswith("err\t42803"):
         return "other words for a column that isn't grouped"
-    if a.startswith("err\t42804\tUNION types") and "null" in statement and " values " in statement:
-        return "a null in VALUES can be of any type"
     head = lambda x: re.sub(r":character(?: varying)?\(\d+\)|:character varying(?=\t|$)|:bpchar", ":", x.split("\t|")[0])
     if re.search(r"\b(union|intersect|except)\b", statement) and head(a) == head(b) and (a.split("\t|")[1:] == b.split("\t|")[1:] or "order by" not in outermost(statement) and rows_sorted(a)[1:] == rows_sorted(b)[1:]):
         return "the length of a type if only one side of a UNION is left"
@@ -1414,8 +1431,8 @@ def main():
         reason = allowed(statement, a, b, said, "\n".join(script))
         if reason:
             skipped[reason] += 1
-            reads = reason in ("a mistake without its place", IN_PIECES) or statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script)
-            skip = not reads and (not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script))
+            reads = reason not in (USED_UP, THROWN_AWAY) and (reason in ("a mistake without its place", IN_PIECES) or statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script))
+            skip = reason in (USED_UP, THROWN_AWAY) or not reads and (not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script))
             continue
         skip = True
         wrong += 1
