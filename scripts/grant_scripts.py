@@ -173,6 +173,23 @@ LIMITED = [
     # the database itself
     SAFE + ["revoke connect on database postgres from public", "grant create on database postgres to bob"] + AS + ["select pg_database_size('postgres')", "create schema own", "set role bob", "create schema own", "create table own.t (a int)", "drop schema own cascade", "reset role", "grant connect on database postgres to public", "revoke create on database postgres from bob"] + OVER,
 ]
+DOMS = ["create domain d1 as int check (value > 0)", "create domain d2 as text default 'a' constraint c2 check (value <> 'b')", "create domain d3 as e1", "create domain d4 as int default nextval('q1')", "create domain d5 as d1", "revoke usage on type e1, d1, d2, d3, d4, d5 from public",
+        "create table t4 (a d1, b d2, c int)", "insert into t4 values (1, 'x', 5), (2, 'y', -6)", "create table t5 (a int, b d4)", "create table mine (a int, b d1, c text)", "alter table mine owner to ann"]
+USES = ["select 5::d1", "select '{1}'::d1[]", "select (-5)::d1", "select 'x'::d3", "select a, b from t4 order by a", "insert into t4 (c) values (1)", "insert into t4 (a) values (-1)", "update t4 set a = c", "update t4 set a = c where c > 0", "update t4 set b = 'b'", "insert into t4 (a) select c from t4", "insert into t5 (a) values (1)", "prepare pd (d1) as select $1", "execute pd (-1)"]
+MAKES = ["create table own (a d1)", "create table own (a d1[])", "create table own (a d3)", "create table own (a d5)", "create domain own as d1", "create domain own as e1", "create domain own as d1[]", "create domain own as int check (value::d1 > 0)", "create domain own as int default 5::d1", "create domain own as int", "create domain s1.own as int", "create domain nope.own as int", "create table own (a int check (a::d1 > 0))", "create table own (a int default 5::d1)", "create table own as select 1::d1 a",
+         "alter table mine add x d1", "alter table mine alter a type d1", "alter table mine alter b set default 5", "alter table mine add check (b > 0)", "alter table mine add check (a::d1 > 0)", "alter table mine alter c set default 'x'::e1", "alter table mine alter a type text using a::d1::text"]
+OWNS = ["alter domain d1 set default 5", "alter domain d1 drop default", "alter domain d1 set not null", "alter domain d1 drop not null", "alter domain d1 add check (value < 100)", "alter domain d2 drop constraint c2", "alter domain d2 rename constraint c2 to k", "alter domain d2 validate constraint c2", "alter domain d1 rename to own", "alter domain d1 set schema s1", "alter domain d1 owner to bob", "alter type d1 rename to own", "drop domain d1", "drop domain if exists d5", "drop type d5",
+        "comment on domain d1 is 'own'", "comment on constraint c2 on domain d2 is 'own'", "grant usage on domain d1 to bob", "revoke usage on domain d1 from bob", "alter domain nope set not null"]
+apart = lambda all: ["begin", "savepoint a"] + [y for x in all for y in (x, "rollback to a")] + ["rollback"]
+GONE = ["reset role", "drop table t4, t5, mine", "drop domain d5, d4, d3, d2, d1"]
+LIMITED += [
+    SAFE + DOMS + AS + apart(USES + MAKES + OWNS) + GONE + OVER,
+    SAFE + DOMS + ["grant all on t4, t5 to ann", "grant create on schema public to ann"] + AS + apart(USES + MAKES + OWNS) + GONE + OVER,
+    SAFE + DOMS + ["grant all on t4, t5 to ann", "grant usage on q1 to ann", "grant create on schema public, s1 to ann", "grant usage on type e1, d1, d3, d5 to ann"] + AS + apart(USES + MAKES + OWNS) + GONE + OVER,
+    SAFE + DOMS + ["alter domain d%d owner to ann" % i for i in range(1, 6)] + ["grant create on schema public to ann", "grant select, insert on t4 to ann"] + AS + apart(USES + MAKES + OWNS) + GONE + OVER,
+    # the right to a type goes, and so does its owner
+    SAFE + DOMS + ["grant create on schema public to ann", "grant usage on type d1 to ann"] + AS + ["create domain own as d1", "create table own2 (a own, b d1)", "insert into own2 values (1, 1)", "@2 revoke usage on type d1 from ann", "insert into own2 values (2, 2)", "insert into own2 values (0, 2)", "alter domain own add constraint k check (value < 9)", "insert into own2 values (9, 2)", "create domain own3 as d1", "create domain own3 as own", "alter table own2 add c d1", "grant usage on domain own to bob", "@2 alter domain own owner to bob", "alter domain own drop constraint k", "drop domain own", "select * from own2 order by a", "drop table own2", "drop domain own3", "reset role", "drop domain own"] + GONE + OVER,
+]
 CHOSEN += LIMITED
 
 
