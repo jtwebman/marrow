@@ -864,6 +864,13 @@ Before step 5, because everything should work before we test connections and spe
 - do: `pkg/store/advisory.blood` remembers only one waiter that wants a lock alone (`wants`), so of several any can get it next, and one of them may never. Keep them in the order they came, as `Lock.line` in `pkg/store/locks.blood` does for tables.
 - done when: a test shows the order, the model in its tests knows the line, and `KIND=advice` agrees with stock also on who gets a freed lock first.
 
+### S2-10g A fair line for tables
+- status: todo
+- deps: S2-10b
+- note: for after 0.2.0. Only the strong ways to hold a table line up (`Hold.has_line`, `pkg/store/locks.blood`). So a `TRUNCATE` that came later can go before an `INSERT` that waited longer for the same table, and one after the other could keep it waiting for ever. The answers are right either way. Stock serves them in the order they came ("Two transactions wait for the same key or table" in `docs/queries.md`). Found with `KIND=foreign`, seed 14001.
+- do: whoever waits longest goes first, also with the weaker ways to hold a table. Those that go together may go at once, and who waits only for their turn must still not make a deadlock (S2-10b). Do it together with S2-10f if they can share the line.
+- done when: the model in `pkg/store/locks_tests.blood` knows the order for all eight ways, a threaded test shows that a writer gets its turn beside a stream of `TRUNCATE`s, the comparison no longer passes over who goes first for a table (`two_were_let_go`, `scripts/sql_diff.py`), and the docs say so.
+
 ### S6-10e `inet`, `cidr` and `macaddr`
 - status: doing
 - deps: S6-10
@@ -1261,6 +1268,20 @@ After step 6. No benchmarks and no connection tests before it.
 - note: measured on the Mac, optimised, idle, with the default memory (2026-12-29). `a IN ($1, ..)` with 32,767 parameters took 23 to 30 MB and 0.7 to 0.8 s, and with as many literals 24 to 38 MB and 0.03 to 0.2 s. 65,535 and 100,000 gave `53200`. `= ANY($1)` with 100,000 took 20 to 36 MB. The tree needs 40 bytes for each element, 80 with the room that its lists grow by, plus the text. But `parse_within` reckons `TOKEN_COST` (256 bytes) for each token before it reads, so 512 for an element and its comma. That's 33.5 MB for 65,535 elements, about all that one client may take there.
 - do: a price for each kind of token, still held to the worst case by the tests in `pkg/sql/limits_tests.blood`; a comma can't add as much as a name. Measure what the finished plan takes for each element, which isn't known yet. Measure why a parameter takes about 20 µs, up to ten times as long as a literal.
 - done when: 65,535 parameters, the most that the protocol allows, work on an idle server with the default memory, and the notes say what they take.
+
+### S3-6d More memory asked for than there is
+- status: todo (after 0.2.0)
+- deps: none
+- note: found by giving every option its largest values (2026-12-29). With `--memory 65536` on a computer with 2 GB, Linux ends the server at the start (exit 137) and nothing says why. With 4096 it starts and is ended once it's used. Nothing committed is lost. The docs say to give it less. Blood has no way to ask how much memory there is, nor a container's limit (anomalyco/blood#5755).
+- do: ask for it in our fork's std on Linux (the container's limit too), macOS and Windows. Refuse to start with more than that, in `marrow serve` and in the library, and say both numbers.
+- done when: tests in a container with a limit, and one on each system, show the message instead of an end without a word.
+
+### S3-6e Old names of languages
+- status: todo (after 0.2.0)
+- deps: none
+- note: `--collation iw` is refused as unknown since 0.2.0, and so are `in` and `mo`. ICU takes them for `he`, `id` and `ro`, their names today.
+- do: take CLDR's list of language aliases into `pkg/collate` with the other data, and look a name up there before it's refused. Say the new name in the catalog.
+- done when: every alias in that list that stock Postgres 19 accepts sorts here as it does there, and a test goes over the whole list.
 
 ### S3-6b Plans for queries with other literals
 - status: todo

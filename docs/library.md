@@ -91,7 +91,7 @@ while c.fetch()? { for i in 0..c.rows() { use_it(c.row(i)) } }
 - **Errors** have Postgres's code, message, detail, hint and position.
 - **A parameter has the type of its value.** `.Text("1")` isn't a number, and `.Null` fits anywhere. Working the types out from the statement comes with S4-2.
 - **Text sorts as people expect,** in every language. `collation` in the options chooses another order when the database is made: `docs/collations.md`.
-- **`memory_mb` is for everything** the database uses. The least is 13 MB with 8 KB pages.
+- **`memory_mb` is for everything** the database uses. The least is 13 MB with 8 KB pages. Marrow doesn't check yet whether the computer has that much, and Linux ends a program that takes more than there is.
 - **Sorts that don't fit in memory use `app.db-temp`,** which goes when the database closes. `temp_mb` says how big it may get: 10 GB unless you change it. Past that a statement fails with `53400`.
 - **A new database takes about 1 MB,** and some of that is room set aside so that deletes and rollbacks still work on a full disk. It grows with the database. `reserve_mb` sets about how much it is. With 0 nothing is set aside, and a full disk stops all changes until there's room, but nothing committed is lost.
 - **A full disk** fails what needs more room with `53100`. A commit can fail with `08007`: it will last as soon as there's room, unless the program ends before that.

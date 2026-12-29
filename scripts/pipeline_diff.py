@@ -252,7 +252,10 @@ def main():
                 stock, ours = (Side(int(p)) for p in sys.argv[3:5])
                 reasons["stock hung up"] += 1
                 break
-            b = ours.ask(all)
+            try:
+                b = ours.ask(all)
+            except (TimeoutError, EOFError, ConnectionError) as e:
+                sys.exit("\n".join(shown[-80:] + ["ours: no answer (%r). Nothing after it was compared" % e]))
             if a == b:
                 kinds.update(x[0] for x in a)
                 continue

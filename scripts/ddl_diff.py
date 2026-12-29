@@ -8,6 +8,7 @@ import random
 import re
 import sys
 
+from answering import is_lost
 from types_diff import esc, read, unesc, write
 
 # Each script starts with nothing but the schema public. `\d` asks for everything that's there.
@@ -459,7 +460,7 @@ def main():
         script.append(x)
         a, b = stock[i], ours[i]
         i += 1
-        if skip or a == b:
+        if (skip or a == b) and not is_lost(b):
             continue
         # What we can't do yet may differ, and so may everything after it.
         skip = True
