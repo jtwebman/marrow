@@ -745,11 +745,19 @@ Before step 5, because everything should work before we test connections and spe
 - done when: a test shows the order, the model in its tests knows the line, and `KIND=advice` agrees with stock also on who gets a freed lock first.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
-- status: todo
+- status: doing
 - deps: S6-10
 - note: pgx and sqlx have types for them, and apps that log requests use `inet`.
+- note: written, and compared with stock on their own (`types-diff.sh`, `expr-diff.sh`, `KIND=networks scripts/sql-diff.sh`, "Network addresses" in `docs/queries.md`). Still to come before it's `done`: the full set. `inet_client_addr` needs `std.sys.Net.peer_addr`, which is a fix of ours in Blood.
 - do: the types with their text, binary and stored forms, order, operators and functions.
 - done when: `types-diff.sh` and `expr-diff.sh` find no difference with them among the types.
+
+### S6-10g `inet` in a network by an index
+- status: todo
+- deps: S6-10e
+- note: `a << '10/8'` and `a <<= '10/8'` read every row. Postgres turns them into a range of the index and checks what it finds.
+- do: the same in `pkg/expr/pin.blood`: from the network itself up to the last address in it, for `inet` and `cidr` columns, with the network known only when the query runs too.
+- done when: such a query finds its rows by the index, agrees with stock in `KIND=networks`, and reads no more than what's in the network.
 
 ### S6-7 Foreign keys
 - status: doing
