@@ -284,6 +284,9 @@ def is_known(statement, a, b, script):
     # Which of the things that one may not touch is told first, and whether a column's table is called a relation.
     if all(re.match(r"err\t42501\t(permission denied for table|must be owner of (table|relation)) ", x) for x in (a, b)):
         return True
+    # Ours says when the first password shuts the server to those without one.
+    if b == a + "\tnotice\t00000\tfrom now on, whoever connects to this database's server needs a password\t":
+        return True
     # Why one may not change a role: there can be several reasons.
     if all(x.startswith("err\t42501\tpermission denied to alter role\t") for x in (a, b)):
         return True
