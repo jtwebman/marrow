@@ -224,6 +224,10 @@ test "with the disk full from any write on and a megabyte set aside, what frees 
     provide { faultdisk.Disk, std.sys.SimFs } { let _ = full_from_any_write_on(.Bytes { bytes: 1 << 20 })? }
 }
 
+test "a new database whose disk was full before its files ever grew still deletes rows" {
+    provide { faultdisk.Disk, std.sys.SimFs } { let _ = full_run(FullRun { script: 3955206840925153478, fills_at: 45, cut: 66 })? }
+}
+
 test "whatever happens before and after the disk gets full, nothing is lost" (seed: u64) {
     let r = std.rand.seeded(seed)
     provide { faultdisk.Disk, std.sys.SimFs } {
@@ -351,11 +355,14 @@ test "a transaction that filled the disk with old versions can be rolled back, a
             if key < 30 || key % 3 == 0 { left.insert(key, Cell { seed: key, len: 500, big: [] }) }
         }
         h.commit(s, mut x)?
-        faultdisk.Control.fill(r.below(400))
+        let fills_at = r.below(400)
+        faultdisk.Control.fill(fills_at)
         let long = Txn.new()
         let changes: u64 = 0
         while h.put(s, mut long, r.below(30), .Update { body: row_of(changes, 500) })? { changes += 1 }
-        assert faultdisk.Control.is_full() && changes > if reserve == PLENTY { 1000 } else { 30 }
+        // Room for old versions of changes is made ahead by what's in use, so a new database has little of it.
+        let least = if reserve == PLENTY && fills_at >= 60 { 1000 } else { 30 }
+        std.test.assert_eq("$changes changes, full after $fills_at writes", faultdisk.Control.is_full() && changes > least, true)
         for key in 30u64..60 {
             let x = Txn.new()
             assert h.put(s, mut x, key, .Delete)?
@@ -618,7 +625,8 @@ test "on a full disk a smaller delete works right after one that was too big" (s
         defer s.close()
         let h = Hands.new(move pw)
         let x = Txn.new()
-        let count = 8000 + r.below(2000)
+        // 8 MB set aside have room for about 8,500.
+        let count = 9000 + r.below(2000)
         for key in 0..count { assert h.put(s, mut x, key, .Insert { body: row_of(key, 500) })? }
         h.commit(s, mut x)?
         save(s, mut h.pw)?
@@ -1098,6 +1106,68 @@ test "threads that change rows on a full disk never keep a checkpoint, a delete,
         }
     }
     assert refused > 0
+}
+
+/// The disk is full for a while. Rows take all the room that they may have, and then one can still be deleted.
+priv fn Hands.deletes_when_full(mut h: Hands, s: Store, mut next: u64) needs { std.sys.Fs, faultdisk.Control } fails { Error, Stop } {
+    faultdisk.Control.fill(0)
+    next = h.fill_up(s, next)?
+    save(s, mut h.pw)?
+    assert s.is_roomy(.Delete)
+    let x = Txn.new()
+    assert h.put(s, mut x, next - 1, .Delete)?
+    h.roll_back(s, mut x)?
+    save(s, mut h.pw)?
+    assert s.is_roomy(.Delete)
+    faultdisk.Control.make_space()
+}
+
+/// Adds rows until there are so many pages.
+priv fn Hands.grow_to(mut h: Hands, s: Store, mut next: u64, pages: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    while s.pages() < pages {
+        let x = Txn.new()
+        for _ in 0u64..4 {
+            assert h.put(s, mut x, next, .Insert { body: row_of(next, 600) })?
+            next += 1
+        }
+        h.commit(s, mut x)?
+        if next % 200 == 0 { h.clean(s)? }
+    }
+}
+
+test "however many pages there are or were, a disk that gets full leaves room for deletes" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        // All pages fit in memory: a nearly empty one is only merged if the one beside it is there.
+        let OpenStore { store: s, writer: pw } = with_tree(40 * MIN_FRAMES, .Bytes { bytes: 0 })?
+        defer s.close()
+        let h = Hands.new(move pw)
+        let next: u64 = 0
+        let per = entries_per_page(4096)
+        // Where the map gets another page or level, and where the list of numbers once got longer by 1,024.
+        let corners = [per, 2 * per, 1024, 5 * per, 2048]
+        for corner in corners {
+            for pages in corner - 24..corner + 8 {
+                h.grow_to(s, mut next, pages)?
+                h.deletes_when_full(s, mut next)?
+            }
+        }
+        let most = s.pages()
+        for key in 0..next {
+            if key % 100 == 0 { continue }
+            let x = Txn.new()
+            assert h.put(s, mut x, key, .Delete)?
+            h.commit(s, mut x)?
+            if key % 200 == 1 { h.clean(s)? }
+        }
+        h.clean(s)?
+        save(s, mut h.pw)?
+        assert s.pages() < most / 4 && s.numbers.with({ mut n => n.len() }) >= most
+        for corner in corners {
+            h.grow_to(s, mut next, corner)?
+            h.deletes_when_full(s, mut next)?
+        }
+        assert look_at_count(s, mut h.pw)? > 0
+    }
 }
 
 // ---- counting ----
