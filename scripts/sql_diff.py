@@ -27,6 +27,7 @@ import join_scripts
 import rows_scripts
 import record_scripts
 import grant_scripts
+import key_scripts
 import lock_scripts
 import moved_scripts
 import prepared_scripts
@@ -634,6 +635,7 @@ KINDS = {
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
     "boxes": (box_scripts, 2),
+    "keys": (key_scripts, 2),
 }
 
 
