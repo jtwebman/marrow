@@ -25,5 +25,5 @@ exec scripts/linux.sh bash -c '
   python3 scripts/collation_tables.py /root/.cache/blood/unicode --rules /tmp/rules $([ "$3" != same ] || echo --like-stock)
   blood pkg fetch
   blood build collate_diff.main -o build/collate_diff
-  python3 scripts/collate_diff.py $([ "$3" = save ] && echo save || echo stock) "$1" "$2" build/collate_diff /tmp/rules >&3
+  python3 scripts/collate_diff.py "${3:-stock}" "$1" "$2" build/collate_diff /tmp/rules >&3
 ' _ "${1:-1}" "${2:-400}" "${3:-}"

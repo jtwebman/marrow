@@ -62,21 +62,12 @@ priv struct TapeOwner {
 /// Work that a helper is in the middle of.
 priv struct Midway { call: u64, what: TempWhat, bytes: std.bytes.Bytes, is_done: bool }
 
-priv struct TapeOwners { all: Vec<TapeOwner>, busy: Vec<Midway>, r: std.rand.Rng, left: u64, reads: u64, trims: u64 }
+priv struct TapeOwners { all: Vec<TapeOwner>, busy: Vec<Midway>, r: std.rand.Rng, left: u64, between: u64, reads: u64, trims: u64 }
 
 priv fn TapeOwners.act(mut m: TapeOwners, s: Store) needs { std.sys.Fs } fails { Error, TempFull } {
     let i = m.r.below(m.all.len())
     match m.r.below(12) {
-        0 | 1 | 2 => {
-            if m.all[i].call.is_some() { return }
-            let len = m.r.below(SMALL_BLOCK - TEMP_HEAD + 1)
-            let seed = m.r.below(1 << 40)
-            let (block, call) = s.write_temp(m.all[i].tape, m.all[i].all.len(), temp_bytes(seed, len))?
-            for o in m.all { for w in o.all { assert w.block != block } }
-            m.all[i].all.push(Written { block, seed, len })
-            m.all[i].call = .Some(call)
-            m.all[i].reads = .None
-        }
+        0 | 1 | 2 => m.write(s, i)?
         3 | 4 => {
             if m.all[i].call.is_some() || m.all[i].all.is_empty() { return }
             let nth = m.r.below(m.all[i].all.len())
@@ -95,8 +86,9 @@ priv fn TapeOwners.act(mut m: TapeOwners, s: Store) needs { std.sys.Fs } fails {
         }
         8 | 9 => m.finish_one(s)?
         10 => {
-            if m.r.below(3) > 0 { return }
-            m.leave(s, i)
+            // Who only reads may go while the blocks stay. What was never written can't be read, so a writer takes them along.
+            if m.all[i].reads.is_some() && m.r.below(2) == 0 { return m.give_up_call(s, i)? }
+            if m.r.below(3) == 0 { m.leave(s, i)? }
         }
         _ => {
             let owned: u64 = 0
@@ -107,6 +99,17 @@ priv fn TapeOwners.act(mut m: TapeOwners, s: Store) needs { std.sys.Fs } fails {
         }
     }
     m.collect(s, i)
+}
+
+priv fn TapeOwners.write(mut m: TapeOwners, s: Store, i: u64) fails { Error, TempFull } {
+    if m.all[i].call.is_some() { return }
+    let len = m.r.below(SMALL_BLOCK - TEMP_HEAD + 1)
+    let seed = m.r.below(1 << 40)
+    let (block, call) = s.write_temp(m.all[i].tape, m.all[i].all.len(), temp_bytes(seed, len))?
+    for o in m.all { for w in o.all { assert w.block != block } }
+    m.all[i].all.push(Written { block, seed, len })
+    m.all[i].call = .Some(call)
+    m.all[i].reads = .None
 }
 
 priv fn temp_size_at_most(most: u64) -> bool needs { std.sys.Fs } { ((try temp_size()).ok() ?? std.u64.MAX) <= most }
@@ -146,18 +149,34 @@ priv fn TapeOwners.collect(mut m: TapeOwners, s: Store, i: u64) {
     m.all[i].call = .None
 }
 
+/// Nobody waits for the call any more. A helper may be done before anything else happens, and someone else may ask for a block.
+priv fn TapeOwners.give_up_call(mut m: TapeOwners, s: Store, i: u64) needs { std.sys.Fs } fails { Error, TempFull } {
+    let .Some(call) = m.all[i].call else { return }
+    assert s.take_memory(100, .Ordinary)
+    let is_busy = m.is_busy(call)
+    assert s.leave_temp(call, 100) == is_busy
+    m.all[i].call = .None
+    if is_busy { m.left += 1 } else { s.give_memory(100) }
+    if is_busy && m.r.below(2) == 0 { m.go_between(s, i, call)? }
+}
+
+priv fn TapeOwners.go_between(mut m: TapeOwners, s: Store, i: u64, call: u64) needs { std.sys.Fs } fails { Error, TempFull } {
+    while m.is_busy(call) { m.finish_one(s)? }
+    m.between += 1
+    if m.r.below(2) == 0 { m.write(s, (i + 1) % m.all.len())? }
+}
+
 /// The owner goes, whatever it waits for, and another takes its place.
-priv fn TapeOwners.leave(mut m: TapeOwners, s: Store, i: u64) {
-    if m.all[i].call is .Some(call) {
-        assert s.take_memory(100, .Ordinary)
-        let is_busy = m.is_busy(call)
-        assert s.leave_temp(call, 100) == is_busy
-        if is_busy { m.left += 1 } else { s.give_memory(100) }
-    }
+priv fn TapeOwners.leave(mut m: TapeOwners, s: Store, i: u64) needs { std.sys.Fs } fails { Error, TempFull } {
+    let calls_first = m.r.below(2) == 0
+    if calls_first { m.give_up_call(s, i)? }
     let blocks: Vec<u32> = []
     for w in m.all[i].all { blocks.push(w.block) }
     s.free_temp(blocks)
-    m.all[i] = TapeOwner { tape: s.new_tape(), all: [], call: .None, reads: .None }
+    let call = m.all[i].call
+    m.all[i] = TapeOwner { tape: s.new_tape(), all: [], call, reads: .None }
+    if call is .Some(number) && m.is_busy(number) && m.r.below(2) == 0 { m.go_between(s, i, number)? }
+    m.give_up_call(s, i)?
 }
 
 test "blocks are read back as written while owners come and go, helpers are slow and the file is cut" (seed: u64) {
@@ -165,17 +184,17 @@ test "blocks are read back as written while owners come and go, helpers are slow
         let s = with_temp()?
         defer s.close()
         let was = s.memory_used()
-        let m = TapeOwners { all: [], busy: [], r: std.rand.seeded(seed), left: 0, reads: 0, trims: 0 }
+        let m = TapeOwners { all: [], busy: [], r: std.rand.seeded(seed), left: 0, between: 0, reads: 0, trims: 0 }
         for _ in 0u64..6 { m.all.push(TapeOwner { tape: s.new_tape(), all: [], call: .None, reads: .None }) }
         for turn in 0u64..40_000 {
-            if turn >= 4000 && m.left > 0 && m.reads > 50 && m.trims > 50 { break }
+            if turn >= 4000 && m.left > 0 && m.between > 20 && m.reads > 50 && m.trims > 50 { break }
             m.act(s)?
         }
-        assert m.left > 0 && m.reads > 50 && m.trims > 50
-        for i in 0..m.all.len() { m.leave(s, i) }
+        assert m.left > 0 && m.between > 20 && m.reads > 50 && m.trims > 50
+        for i in 0..m.all.len() { m.leave(s, i)? }
         while m.busy.len() > 0 { m.finish_one(s)? }
         std.test.assert_eq("nothing is left", s.temp_used(), (0u64, 0u64))
-        assert s.temp.list.with({ mut l => l.left.is_empty() })
+        assert s.temp.list.with({ mut l => l.pending.len() + l.given_up.len() == 0 })
         s.trim_temp()
         assert !s.has_temp_slack()
         std.test.assert_eq("size", temp_size()?, 0)
@@ -183,7 +202,119 @@ test "blocks are read back as written while owners come and go, helpers are slow
     }
 }
 
+/// A helper that has begun with a call, and is done with it later.
+priv fn begin(s: Store, call: u64) -> Midway {
+    let bytes = std.bytes.Bytes.new()
+    let .Now(what) = s.temp.list.with({ mut l => begin_call(mut l, call, mut bytes) }) else { assert false }
+    Midway { call, what, bytes, is_done: false }
+}
+
+priv fn end(s: Store, move b: Midway) needs { std.sys.Fs } fails { Error } {
+    let bytes = b.bytes
+    s.temp.carry_out(SMALL_BLOCK, b.what, mut bytes)?
+    let _ = s.temp.list.with { mut l => end_call(mut l, b.call, move bytes, true) }
+}
+
+test "a block is someone else's only once its owner gave it up and no helper is at it, whichever comes first" {
+    provide { std.sys.MemFs } {
+        let s = with_temp()?
+        defer s.close()
+        for writes in [true, false] {
+            // 0 leaves the call, 1 gives up the block, and 2 is the helper that's done.
+            for order in [[0u64, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+                let tape = s.new_tape()
+                let (block, call) = if writes { s.write_temp(tape, 0, temp_bytes(1, 200))? } else {
+                    let block = put_block(s, tape, 0, 1, 200)?
+                    (block, s.read_temp(tape, 0, block, std.bytes.Bytes.new()))
+                }
+                let work: Option<Midway> = .Some(begin(s, call))
+                let (is_owned, is_busy) = (true, true)
+                let others: Vec<(u64, u32)> = []
+                for step in order {
+                    match step {
+                        0 => assert s.leave_temp(call, 0) == is_busy
+                        1 => {
+                            s.free_temp([block])
+                            is_owned = false
+                        }
+                        _ => {
+                            if std.mem.take(mut work) is .Some(w) { end(s, w)? }
+                            is_busy = false
+                        }
+                    }
+                    let other = s.new_tape()
+                    let got = put_block(s, other, 0, other, 150)?
+                    std.test.assert_eq("${order[0]}, ${order[1]}, ${order[2]}, $writes, $step: who has the block", got == block, !is_owned && !is_busy && !others.any({ x => x.1 == block }))
+                    others.push((other, got))
+                }
+                for x in others { assert holds(get_block(s, x.0, 0, x.1)?, x.0, 150) }
+                for x in others { s.free_temp([x.1]) }
+                std.test.assert_eq("nothing is left", s.temp_used(), (0u64, 0u64))
+            }
+        }
+    }
+}
+
+test "a reader that goes leaves the block to its owner and to other readers" {
+    provide { std.sys.MemFs } {
+        let s = with_temp()?
+        defer s.close()
+        let tape = s.new_tape()
+        let block = put_block(s, tape, 0, 1, 200)?
+        let (one, two) = (s.read_temp(tape, 0, block, std.bytes.Bytes.new()), s.read_temp(tape, 0, block, std.bytes.Bytes.new()))
+        let (a, b) = (begin(s, one), begin(s, two))
+        assert s.leave_temp(one, 0)
+        end(s, a)?
+        assert put_block(s, s.new_tape(), 0, 2, 10)? != block
+        end(s, b)?
+        assert holds(s.take_temp(two) ?? std.bytes.Bytes.new(), 1, 200)
+        assert holds(get_block(s, tape, 0, block)?, 1, 200)
+        s.free_temp([block])
+        assert put_block(s, s.new_tape(), 0, 2, 10)? == block
+    }
+}
+
 // ---- damage ----
+
+/// What the file has where a block is, with zeros past its end.
+priv fn whole_block(block: u32) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.sys.Fs.read(temp_path(TREE_PATH))?
+    let at = block.to_u64() * SMALL_BLOCK
+    let out = all.view_of()[std.num.min(at, all.len())..std.num.min(at + SMALL_BLOCK, all.len())].to_vec()
+    while out.len() < SMALL_BLOCK { out.push(0) }
+    out
+}
+
+test "whoever loses a block to someone else is told so, and never given the other's rows" {
+    provide { std.sys.MemFs } {
+        let s = with_temp()?
+        defer s.close()
+        let (mine, other) = (s.new_tape(), s.new_tape())
+        for same_place in [true, false] {
+            for len in [0u64, 100, SMALL_BLOCK - TEMP_HEAD] {
+                let nth: u64 = if same_place { 0 } else { 3 }
+                let block = put_block(s, mine, 0, 1, 200)?
+                let was = whole_block(block)?
+                // As a mistake in here would do it.
+                s.free_temp([block])
+                assert put_block(s, other, nth, 2, len)? == block
+                assert (try get_block(s, mine, 0, block)) is .Err(.TempDamaged { .. })
+                assert holds(get_block(s, other, nth, block)?, 2, len)
+                // Both wrote at once, and the file has the start of one and the end of the other.
+                let now = whole_block(block)?
+                for cut in 1..SMALL_BLOCK {
+                    let mixed = now[..cut].to_vec()
+                    mixed.push_bytes(was[cut..])
+                    spoil(block.to_u64() * SMALL_BLOCK, mixed)?
+                    if (try get_block(s, mine, 0, block)) is .Ok(got) { assert holds(got, 1, 200) }
+                    if (try get_block(s, other, nth, block)) is .Ok(got) { assert holds(got, 2, len) }
+                }
+                s.free_temp([block])
+            }
+        }
+    }
+}
+
 
 test "a block that isn't what was written there is refused, whatever is wrong with it" {
     provide { std.sys.MemFs } {
@@ -350,6 +481,79 @@ test "threads that share the file never get each other's blocks, also while it's
         std.test.assert_eq("nothing is left", s.temp_used(), (0u64, 0u64))
         s.trim_temp()
         std.test.assert_eq("size", temp_size()?, 0)
+    }
+}
+
+/// Statements that ask helpers for their blocks, and go at any point. Returns how many blocks were right, and how many
+/// calls it left.
+priv fn leave_tapes(s: Store, seed: u64, queue: std.sync.Mutex<Vec<u64>>) -> (u64, u64) fails { TempFull } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let (right, left) = (0u64, 0u64)
+    for _ in 0u64..300 {
+        let tape = s.new_tape()
+        let all: Vec<Written> = []
+        let steps = 1 + r.below(12)
+        for step in 0..steps {
+            let reads = all.len() > 0 && r.below(2) == 0
+            let nth = if reads { r.below(all.len()) } else { all.len() }
+            let call = if reads { s.read_temp(tape, nth, all[nth].block, std.bytes.Bytes.new()) } else {
+                let (seed, len) = (r.below(1 << 40), r.below(SMALL_BLOCK - TEMP_HEAD + 1))
+                let (block, call) = s.write_temp(tape, nth, temp_bytes(seed, len))?
+                all.push(Written { block, seed, len })
+                call
+            }
+            queue.with { mut q => q.push(call) }
+            if step + 1 == steps {
+                for _ in 0..r.below(200) { let _ = s.new_tape() }
+                if s.leave_temp(call, 0) { left += 1 }
+                break
+            }
+            loop {
+                let .Some(got) = s.take_temp(call) else { continue }
+                if reads {
+                    if !holds(got, all[nth].seed, all[nth].len) { return (0, 0) }
+                    right += 1
+                }
+                break
+            }
+        }
+        let blocks: Vec<u32> = []
+        for w in all { blocks.push(w.block) }
+        s.free_temp(blocks)
+    }
+    (right, left)
+}
+
+/// Does what the others ask for until they're gone. False if anything failed.
+priv fn serve_tapes(s: Store, queue: std.sync.Mutex<Vec<u64>>, going: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } {
+    loop {
+        let next = queue.with { mut q => (try q.pop()).ok() }
+        if next is .Some(call) { if (try s.do_temp(call)).is_err() { return false } } else if going.load(.Acquire) == 0 { return true }
+    }
+}
+
+test "statements go at any point while helpers are at their blocks, and nobody loses or keeps one" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = with_temp()?
+        defer s.close()
+        let (all, queue, going) = (crew.Crew.new(5), std.sync.Mutex.new<Vec<u64>>([]), std.sync.Atomic.new<u64>(3))
+        let done = std.tasks.for_n_bounded(5, 5, { job =>
+            all.gather()
+            if job >= 3 { if serve_tapes(s, queue, going) { (1u64, 1u64) } else { (0u64, 0u64) } } else {
+                let got = (try leave_tapes(s, seed * 3 + job, queue)).ok() ?? (0, 0)
+                let _ = going.fetch_sub(1, .AcqRel)
+                got
+            }
+        })
+        assert std.sync.Mutex.into_inner(move queue).is_empty()
+        let left: u64 = 0
+        for x in done {
+            assert x.0 > 0
+            left += x.1
+        }
+        std.test.assert_eq("some were left while a helper was busy: $left", left > 2, true)
+        std.test.assert_eq("nothing is left", s.temp_used(), (0u64, 0u64))
+        assert s.temp.list.with({ mut l => l.pending.len() + l.given_up.len() == 0 })
     }
 }
 
