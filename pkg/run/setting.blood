@@ -144,12 +144,23 @@ fn put_to_use(mut x: catalog.Session, all: settings.Settings) -> Usual {
 
 priv fn number_of(word: str) -> Option<u32> { if word.is_empty() { .None } else { .Some((std.num.parse_u64(word) ?? 0).to_u32()) } }
 
-/// The session, or with `speaks` also whoever speaks in it, is this role from now on, or without one whoever it was at first.
-fn Client.be(mut c: Client, speaks: bool, who: Option<catalog.Who>, local: bool) {
-    let id: str = if who is .Some(x) { "${x.id}" } else { "" }
-    if who is .Some(x) { c.session.know(x.clone()) }
-    if speaks { c.settings.set(settings.SPEAKER, id, local) }
-    c.settings.set(settings.ROLE, if speaks { "" } else { id }, local)
+enum Whom {
+    Role(catalog.Who)
+    /// Whoever speaks in it.
+    Speaker
+    /// Whoever it was as it began.
+    AtFirst
+}
+
+/// The session, or with `speaks` also whoever speaks in it, is this role from now on.
+fn Client.be(mut c: Client, speaks: bool, whom: Whom, local: bool) {
+    let id: str = match whom { .Role(x) => "${x.id}", .Speaker => "", .AtFirst => c.settings.usual(if speaks { settings.SPEAKER } else { settings.ROLE }) }
+    if whom is .Role(x) { c.session.know(x.clone()) }
+    if speaks {
+        c.settings.set(settings.SPEAKER, id, local)
+        id = if whom is .AtFirst { c.settings.usual(settings.ROLE) } else { "" }
+    }
+    c.settings.set(settings.ROLE, id, local)
     c.usual = put_to_use(mut c.session, c.settings)
     c.settings.set("session_authorization", c.session.speaker.name, local)
     c.settings.set("is_superuser", if c.session.is_super { "on" } else { "off" }, local)
@@ -172,7 +183,7 @@ fn Client.take_role(mut c: Client, s: store.Store, mut w: store.Worker, speaks: 
     }
     c.rights = .Some(g)
     let mark = c.settings.mark()
-    c.be(speaks, .Some(who), local)
+    c.be(speaks, .Role(who), local)
     c.pay_for_settings(s, mark)?
 }
 
@@ -183,9 +194,55 @@ priv fn may_become(mut r: catalog.Reader, s: store.Store, mut w: store.Worker, v
         if role.id != x.login && !(me is .Some(m) && m.is_super) { fail refused("42501", "permission denied to set session authorization \"$name\"") }
     } else {
         let me = r.role_at(s, mut w, v, x, x.speaker.id)? ?? fail refused("22023", "role \"${x.speaker.name}\" does not exist")
-        if !r.is_like(s, mut w, v, me.who(), role.id, .Sets)? { fail refused("42501", "permission denied to set role \"$name\"") }
+        must_set(mut r, s, mut w, v, me, role)?
     }
     role.who()
+}
+
+priv fn must_set(mut r: catalog.Reader, s: store.Store, mut w: store.Worker, v: store.View, me: catalog.Role, role: catalog.Role) fails { store.Stop, expr.Error } {
+    if !r.is_like(s, mut w, v, me.who(), role.id, .Sets)? { fail refused("42501", "permission denied to set role \"${role.name}\"") }
+}
+
+/// The role that someone who logs in takes on at once.
+fn role_to_begin_as(mut r: catalog.Reader, s: store.Store, mut w: store.Worker, v: store.View, x: catalog.Session, me: catalog.Role, name: str) -> catalog.Who fails { store.Stop, expr.Error } {
+    let role = r.role_named(s, mut w, v, x, name)? ?? fail refused("22023", "role \"$name\" does not exist")
+    must_set(mut r, s, mut w, v, me, role)?
+    role.who()
+}
+
+/// What ALTER ROLE .. SET keeps: the words as they were given, once they've been checked.
+fn Client.new_habit(c: Client, ast: sql.Ast, what: sql.Id<sql.Stmt>) -> catalog.NewHabit fails { expr.Error } {
+    let (given, to): (sql.Text, sql.SetTo) = match ast.stmt(what) {
+        .Reset { name: .None } => return catalog.NewHabit { name: .None, value: .None }
+        .Reset { name: .Some(name) } => (name, .Default)
+        .Set { name, to, .. } => (name, to)
+        _ => fail unsupported("this setting", 0)
+    }
+    let asked = ast.text(given).to_owned()
+    let name: str = std.text.ascii_lower_str(asked)
+    if name.starts_with("transaction_") && name != "transaction_timeout" {
+        if to is .Default { fail refused("0A000", "parameter \"$name\" cannot be reset") }
+        if settings.find("default_$name").is_none() { fail unknown(name) }
+        fail expr.Error { code: "0A000", message: "\"$name\" can't be set for a role", hint: "Set \"default_$name\" instead." }
+    }
+    if name == "session_authorization" { fail refused("0A000", "\"$name\" can't be set for a role") }
+    let value: Option<str> = match to { .Default => .None, .Current => .Some(c.shown_setting(asked)?.1), .Values(list) => .Some(whole_of(ast, name, list)?) }
+    if name == settings.ASKED_ROLE { return catalog.NewHabit { name: .Some(name), value } }
+    let known = settings.find(name)
+    if known is .Some(k) {
+        if value is .Some(v) { let _ = checked_setting(k, v)? } else { let _ = c.usual_of(k.name, known)? }
+        return catalog.NewHabit { name: .Some(k.name.clone()), value }
+    }
+    check_custom(asked)?
+    if !c.session.is_super { fail refused("42501", "permission denied to set parameter \"$name\"") }
+    catalog.NewHabit { name: .Some(name), value }
+}
+
+/// A name that nobody knows is fine if it has a dot in it.
+priv fn check_custom(given: str) fails { expr.Error } {
+    if is_custom(given) { return }
+    if !given.contains(".") { fail unknown(std.text.ascii_lower_str(given)) }
+    fail expr.Error { code: "42602", message: "invalid configuration parameter name \"$given\"", detail: "Custom parameter names must be two or more simple identifiers separated by dots." }
 }
 
 /// Looks up who its roles are now, if that may have changed.
@@ -292,16 +349,13 @@ fn Client.put_setting(mut c: Client, given: str, to: NewSetting, local: bool) fa
         // Whom a name means is for `take_role` to find out.
         "role" | "session_authorization" => {
             if to is .Text(who) && !(name == "role" && who == "none") { fail unsupported("other users here", 0) }
-            if !(to is .Current) { c.be(name == "session_authorization", .None, local) }
+            if !(to is .Current) { c.be(name == "session_authorization", if to is .Text(_) { .Speaker } else { .AtFirst }, local) }
             return
         }
         _ => ()
     }
     let known = settings.find(name)
-    if known is .None && !is_custom(name) {
-        if name.contains(".") { fail expr.Error { code: "42602", message: "invalid configuration parameter name \"$given\"", detail: "Custom parameter names must be two or more simple identifiers separated by dots." } }
-        fail unknown(name)
-    }
+    if known is .None { check_custom(given)? }
     let shown = if known is .Some(k) { k.name.clone() } else { name.clone() }
     let value = match to {
         .Current => c.settings.get(shown)
@@ -330,7 +384,7 @@ fn Client.reset_setting(mut c: Client, given: Option<str>) fails { expr.Error } 
     if name.starts_with("transaction_") && (name == "transaction_isolation" || name == "transaction_read_only" || name == "transaction_deferrable") {
         fail refused("0A000", "parameter \"$name\" cannot be reset")
     }
-    if name == "role" || name == "session_authorization" { return c.be(name == "session_authorization", .None, false) }
+    if name == "role" || name == "session_authorization" { return c.be(name == "session_authorization", .AtFirst, false) }
     let known = settings.find(name)
     // One with a dot is known from then on.
     if known is .None && !is_custom(name) { fail unknown(name) }

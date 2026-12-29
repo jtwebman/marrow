@@ -79,7 +79,7 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **Users, passwords and rights:** `CREATE USER .. PASSWORD ..` with SCRAM, `GRANT` and `REVOKE` for tables, columns, sequences, schemas and types, and roles in roles, as in Postgres ([Rights](docs/server.md#rights)). Views and rules about rows aren't there yet, and neither is TLS.
 - **Drivers:** psycopg and node-postgres are tested.
 
-**Not yet:** domains, views, users with fewer rights, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** domains, views, TLS, `information_schema`, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 

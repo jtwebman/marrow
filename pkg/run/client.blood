@@ -233,6 +233,10 @@ pub struct Visitor {
     pub role: Option<catalog.Role>
     /// CONNECT on the database.
     pub may_connect: bool
+    /// Why it can't begin as its settings say.
+    pub trouble: Option<expr.Error>
+    /// Settings of its role that it has to do without.
+    pub notices: Vec<catalog.Notice>
 }
 
 /// All that a session keeps between transactions.
@@ -254,6 +258,8 @@ pub fn Habits.let_go(mut h: Habits, s: store.Store) -> bool { h.grips.release(s,
 pub fn Habits.stop_listening(mut h: Habits, s: store.Store) { if std.mem.replace(mut h.may_hear, false) { s.stop_listening(h.session.number) } }
 
 pub fn Habits.may_hear(h: Habits) -> bool { h.may_hear }
+
+pub fn Habits.get(h: Habits, name: str) -> str { h.settings.get(name) }
 
 pub fn Habits.limits(h: Habits) -> Limits { h.usual.limits }
 
@@ -764,6 +770,7 @@ priv fn word_for(stmt: sql.Stmt, ast: sql.Ast) -> str {
         .CreateSchema { .. } => "CREATE SCHEMA"
         .CreateRole { .. } => "CREATE ROLE"
         .AlterRole { .. } | .RenameRole { .. } => "ALTER ROLE"
+        .SetForRole { names_role, .. } => if names_role { "ALTER ROLE" } else { "ALTER DATABASE" }
         .DropRole { .. } => "DROP ROLE"
         .ReassignOwned { .. } => "REASSIGN OWNED"
         .DefaultRights { .. } => "ALTER DEFAULT PRIVILEGES"
@@ -822,7 +829,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, numbers: RowNumber
             if what is .All {
                 if c.state is .Open || c.in_batch { return c.fail_with("25001", "DISCARD ALL cannot run inside a transaction block") }
                 let done: Result<(), expr.Error> = try c.reset_setting(.None)
-                c.be(true, .None, false)
+                c.be(true, .AtFirst, false)
                 c.drawn = Drawn.nothing()
                 c.unadvise_all(s)
                 if done.is_ok() { done = try c.change_hearing(s, .EndAll) }
@@ -847,7 +854,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, numbers: RowNumber
                 .Err(e) => c.refuse(e.clone())
             }
         }
-        .CreateTable(_) | .CreateSchema { .. } | .CreateIndex { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .CreateEnum { .. } | .AddLabel { .. } | .RenameLabel { .. } | .SetTypeOwner { .. } | .Drop { .. } | .Truncate { .. } | .Alter { .. } | .Rename { .. } | .SetSchema { .. } | .SetOwner { .. } | .Comment(_) | .CreateRole { .. } | .AlterRole { .. } | .RenameRole { .. } | .DropRole { .. } | .Grant { .. } | .ReassignOwned { .. } | .DropOwned { .. } | .DefaultRights { .. } => {
+        .CreateTable(_) | .CreateSchema { .. } | .CreateIndex { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .CreateEnum { .. } | .AddLabel { .. } | .RenameLabel { .. } | .SetTypeOwner { .. } | .Drop { .. } | .Truncate { .. } | .Alter { .. } | .Rename { .. } | .SetSchema { .. } | .SetOwner { .. } | .Comment(_) | .CreateRole { .. } | .AlterRole { .. } | .RenameRole { .. } | .SetForRole { .. } | .DropRole { .. } | .Grant { .. } | .ReassignOwned { .. } | .DropOwned { .. } | .DefaultRights { .. } => {
             if c.modes.read_only { return c.fail_with("25006", "cannot execute ${word_for(stmt, ast)} in a read-only transaction") }
             c.keep_snapshot(s)
             return c.begin_change(s, numbers, ast)
@@ -963,7 +970,7 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, numbers: RowNumber
             c.finish_with("SET")
         }
         _ => {
-            c.refuse(unsupported(match stmt { .SetForRole { .. } => "settings of a role", _ => "this statement" }, 0))
+            c.refuse(unsupported("this statement", 0))
         }
     }
     .None
@@ -974,6 +981,7 @@ priv fn Client.begin_change(mut c: Client, s: store.Store, numbers: RowNumbers, 
     let change = catalog.Change.new(ast, c.stmt, c.txn)
     change.awaited = c.bonds.awaited()
     if ast.stmt(c.stmt) is .CreateRole { .. } | .AlterRole { .. } { change.random = numbers.luck.secret() }
+    if ast.stmt(c.stmt) is .SetForRole { what, .. } { change.habit = .Some(try c.new_habit(ast, what)) }
     c.change.push(change)
     // Whoever changes tables does it as who they are now.
     c.doing = if c.known_at is .Some(at) && !c.txn.has_changed_tables() && s.same_tables(at, at) { .Change } else { .Recall }
@@ -1211,14 +1219,50 @@ priv fn Client.look_up_visitor(mut c: Client, s: store.Store, mut w: store.Worke
         let me = c.reader.kin(s, mut w, v, r.who())?
         may_connect = c.reader.rights_on(s, mut w, v, me, .Database, catalog.DATABASE)? & catalog.MAY_CONNECT != 0
     }
+    let start = if role is .Some(r) { c.start_of(s, mut w, v, r)? } else { Start {} }
     c.session.log_in(role)
+    for (name, value) in start.habits { c.settings.at_login(name, value) }
+    if start.becomes is .Some(who) {
+        c.settings.at_login(settings.ROLE, "${who.id}")
+        c.session.know(who.clone())
+    }
     c.usual = put_to_use(mut c.session, c.settings)
     c.settings.at_login("session_authorization", c.session.speaker.name)
     c.settings.at_login("is_superuser", if c.session.is_super { "on" } else { "off" })
+    c.pay_for_settings(s, c.settings.mark())?
     c.known_at = .Some(at.at)
-    c.visitor = [Visitor { is_anyone: is_open, gate: owner.gate, role, may_connect }]
+    c.visitor = [Visitor { is_anyone: is_open, gate: owner.gate, role, may_connect, trouble: start.trouble, notices: start.notices }]
     c.finish_with("")
 }
+
+/// What a role's settings, and what the client asks for, come to.
+priv struct Start { habits: Vec<(str, str)> = [], becomes: Option<catalog.Who> = .None, trouble: Option<expr.Error> = .None, notices: Vec<catalog.Notice> = [] }
+
+priv fn Client.start_of(mut c: Client, s: store.Store, mut w: store.Worker, v: store.View, role: catalog.Role) -> Start fails { store.Stop, expr.Error } {
+    let out = Start {}
+    let asked = c.settings.has_asked(settings.ASKED_ROLE)
+    let wanted = c.settings.usual(settings.ASKED_ROLE)
+    for (name, value) in c.reader.habits_at_login(s, mut w, v, role.id)? {
+        if c.settings.has_asked(name) { continue }
+        if name == settings.ASKED_ROLE { wanted = value.clone() }
+        let kept: Result<str, expr.Error> = if settings.find(name) is .Some(k) { try checked_setting(k, value) } else { .Ok(value.clone()) }
+        // Another version of Marrow may have let it in.
+        match kept {
+            .Ok(good) => out.habits.push((name.clone(), good.clone()))
+            .Err(e) => out.notices.push(warning_of(e))
+        }
+    }
+    if wanted.is_empty() || wanted == "none" { return out }
+    try {
+        out.becomes = .Some(role_to_begin_as(mut c.reader, s, mut w, v, c.session, role, wanted)?)
+    } catch {
+        e: expr.Error => if asked { out.trouble = .Some(e) } else { out.notices.push(warning_of(e)) }
+        _ => ?
+    }
+    out
+}
+
+priv fn warning_of(e: expr.Error) -> catalog.Notice { catalog.Notice { code: e.code.clone(), message: e.message.clone(), detail: e.detail.clone(), hint: e.hint.clone(), warning: true } }
 
 /// SET CONSTRAINTS.
 priv fn Client.defer_checks(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast) fails { store.Stop, expr.Error } {
