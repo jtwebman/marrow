@@ -53,6 +53,14 @@ The user wants to hear of each of these when it's made, and can change any of th
   - A kind of statement or function that nobody has thought through is `0A000` for users that aren't superusers. The compiler or `Change.plan` finds the ones that were forgotten.
   - A right that's gone counts at once, also in a transaction that keeps to an old snapshot. Only `USAGE` on a schema goes by the snapshot there, because that's how names are found, and rights on the table itself still count.
   - A query in `WITH` that nobody reads takes its rights too, where Postgres doesn't look. Too strict is safe, and it's a query without use.
+  - Settings kept for a role or the database count for logins to the server, not for the library, `marrow shell` or `marrow dump`. Those open the file as its owner, and a `statement_timeout` or `role` meant for an app shouldn't change what they do.
+  - What's kept is the text as it was given, as in Postgres. It's checked when it's kept and again at each login, so one that a later version of Marrow doesn't take is a warning, not a login that fails.
+  - All that's kept for one role in one database takes at most 64 KB, because every login reads it before its memory is counted.
+- **Rules about rows** (S6-13b, 2026-12-28), with Postgres's `CREATE POLICY`.
+  - They're kept in the row of their table, as their own words, like a `CHECK`. So whatever changes a table changes its rules in the same step, and old snapshots see the old ones.
+  - `ENABLE` and `FORCE ROW LEVEL SECURITY` are refused (`0A000`) until every way to a row goes by the rules. A rule that's kept but doesn't hold must not look as if it does.
+  - A query in a rule, a sequence, and `'name'::regclass` are refused in rules for now. The first comes with views, which keep a query's tables by number: by name, somebody could put another table in its place.
+  - `marrow dump` writes the rules with the names of their roles, warns which users must be there first, and has them after the rows. A rule for the database's owner is written as `current_user`.
 - **`VACUUM` does nothing and `VACUUM FULL` is refused.**
 - **One file is one database,** and other names are refused.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.

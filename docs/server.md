@@ -30,13 +30,15 @@ psql "host=192.168.1.20 dbname=app user=ann"
 
 - **As soon as one user has a password, everyone needs one** who connects to the server, also from this computer. A notice says so. If nobody has one any more, programs on this computer get in without, and the server won't listen beyond it: it doesn't start with `--listen`, and if it already listens, it lets nobody in.
 - **Whoever can open the file can do everything**, as with SQLite: `marrow app.db` and the library ask for no password. That's also the way back in if you forget yours.
-- **`CREATE`, `ALTER` and `DROP` `ROLE`, `USER` and `GROUP`** work as in Postgres, with `LOGIN`, `VALID UNTIL` and the other options, and `\password` in `psql`. `CONNECTION LIMIT` is kept but not followed yet.
+- **`CREATE`, `ALTER` and `DROP` `ROLE`, `USER` and `GROUP`** work as in Postgres, with `LOGIN`, `VALID UNTIL` and the other options, and `\password` in `psql`.
+- **`CONNECTION LIMIT`** says how many sessions may log in as a user (`53300` for the next one). It doesn't hold for superusers, and isn't for those who only `SET ROLE`.
+- **Settings of a user** (`ALTER ROLE app SET statement_timeout = '5s'`, also `IN DATABASE`, `ALTER ROLE ALL` and `ALTER DATABASE .. SET`) count from the next login on. What's said for the user in the database wins, then the user, then the database, then `ALL`, and what the client asks for itself comes before all of them. `RESET` and `DISCARD ALL` go back to them. `role` works too: the session then begins as that role. `pg_db_role_setting` lists them.
 - **Only a `SUPERUSER` may do everything.** Others get what they're given, see [Rights](#rights).
 - **The first statement about users writes down the owner** too, by the name that you're connected with. From then on, names that don't exist are refused.
 - **Passwords go through SCRAM-SHA-256,** as in Postgres: neither the network nor the file has the password itself. A wrong password, a name that doesn't exist, a user without a password and one that's expired all look the same from outside (`28P01`). A login may take a minute.
 - **The connection isn't encrypted.** Everything but the password can be read, and changed, on the way. Between computers, put it in a private network, a tunnel (SSH, WireGuard) or behind a proxy that does TLS.
-- **Not yet, `0A000`:** passwords with letters beyond ASCII, those that are already scrambled with MD5, and settings of a user (`ALTER ROLE .. SET`).
-- **`marrow dump` leaves out users**, as `pg_dump` does, and also who owns what. It warns of that.
+- **Not yet, `0A000`:** passwords with letters beyond ASCII, those that are already scrambled with MD5, and `ALTER ROLE .. SET` for `session_authorization` and `transaction_read_only` and its like, which do nothing in Postgres either. Use `default_transaction_read_only`.
+- **`marrow dump` leaves out users**, as `pg_dump` does, and also who owns what and the settings kept for a user or the database. It warns of that.
 - **Whoever makes a table, sequence, schema or type owns it.** `OWNER TO`, `REASSIGN OWNED` and `DROP OWNED` work as in Postgres, and a user who still owns something can't be dropped (`2BP01`).
 - **`SET ROLE`, `SET SESSION AUTHORIZATION`** and their `RESET`, `SET LOCAL` and `set_config` work too, and end with the transaction or savepoint as other settings do. `current_user` changes with the next statement, not within the one that calls `set_config`.
 - **Users can be members of others** (`GRANT ann TO bob`, `CREATE ROLE .. IN ROLE`), with `ADMIN`, `INHERIT` and `SET` as in Postgres 19. `pg_has_role` and `pg_auth_members` tell. Two sessions that do this at once wait for each other, so they can't make a circle, which they can in Postgres.
@@ -45,6 +47,7 @@ psql "host=192.168.1.20 dbname=app user=ann"
   - Rights on Postgres's own tables, schemas (`public` aside) and types, on functions, on system columns such as `ctid`, on a sequence's columns and on the type of a table's rows can't be changed (`0A000`).
   - If you revoke a right on a table that you may not revoke, you're warned once, not once more for each column. If you may revoke only some, `REVOKE ALL` revokes those, where Postgres can refuse with `permission denied for column "tableoid"`.
   - `ALTER DEFAULT PRIVILEGES` can leave the owner of new objects no rights at all. Postgres then gives them the usual ones.
+  - All settings of a user, a database or `ALL` together take at most 64 KB (`54000`).
   - Two sessions that change the rights on one object wait for each other. In Postgres the second one can fail with `tuple concurrently updated`.
 - **`scripts/grant_scripts.py`** compares all of that with stock Postgres 19: `KIND=grants scripts/sql-diff.sh 1 1500`.
 - **`scripts/login-check.sh`** logs in with `psql` and psycopg, with right and wrong passwords.
@@ -66,8 +69,12 @@ A user that isn't a superuser may do with their own tables what they like, and w
 - **A user needs `CONNECT`** on the database to log in. Everyone has it until you `REVOKE CONNECT ON DATABASE app FROM PUBLIC`.
 - **`PUBLIC` may use the schema `public` but not make tables there,** as in Postgres since version 15: `GRANT CREATE ON SCHEMA public TO app`.
 - **`CREATEROLE`** lets a user make roles and manage those they made, but give nobody more than they have. Unlike in Postgres, **only a superuser can remove the last password**, because without any, programs on this computer get in by any name.
-- **As long as nobody has a password, rights protect nothing** from programs on this computer, since they can log in by any name. The same goes for whoever can open the file: the library, `marrow app.db` and `marrow dump` are always the owner. A program that uses the library can hold itself back with `SET ROLE`.
+- **As long as nobody has a password, rights protect nothing** from programs on this computer, since they can log in by any name. The same goes for whoever can open the file: the library, `marrow app.db` and `marrow dump` are always the owner. They don't log in, so settings of a user or the database don't count there. A program that uses the library can hold itself back with `SET ROLE`.
 - **A bit stricter than Postgres:** a query in `WITH` that nobody reads takes its rights too. In a transaction that keeps to an old snapshot, `USAGE` on a schema goes by that snapshot, and all else by what's true now.
+
+### Rules about rows
+
+`CREATE`, `ALTER` and `DROP POLICY` work, and `pg_policy` shows them, but **they don't hold yet**: `ENABLE ROW LEVEL SECURITY` is refused (`0A000`) until every query goes by them. A rule can't have a query in it yet, nor a sequence or a name as `regclass`.
 
 ### For whoever adds a feature
 

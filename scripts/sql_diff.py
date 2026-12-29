@@ -31,6 +31,7 @@ import key_scripts
 import lock_scripts
 import merge_scripts
 import moved_scripts
+import policy_scripts
 import prepared_scripts
 import regex_scripts
 import select_scripts
@@ -637,6 +638,7 @@ KINDS = {
     "moved": (moved_scripts, 1),
     "locks": (lock_scripts, 2),
     "grants": (grant_scripts, 2),
+    "policies": (policy_scripts, 2),
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
@@ -1162,6 +1164,12 @@ def allowed(statement, a, b, before, script):
         return IN_PIECES
     if a.startswith("err\t55006") and b.startswith("ok"):
         return "a table changes under a cursor"
+    if a.startswith("err\t42809") and a.split("\t")[3] == "" and b.split("\t")[:3] == a.split("\t")[:3]:
+        return "a detail that stock doesn't give"
+    if a.startswith("err\t0A000\tcannot alter type of a column used in a policy definition") and a.split("\t")[:3] == b.split("\t")[:3]:
+        return "another of the policies that use the column"
+    if a.startswith("err\t2BP01\trole ") and a.split("\t")[:3] == b.split("\t")[:3] and set(a.split("\t")[3].split("\\n")) == set(b.split("\t")[3].split("\\n")):
+        return "what goes along in another order"
     if a.startswith("err\t55000\tcursor can only scan forward") and b.startswith("ok"):
         return "a cursor that goes back though nobody said that it must"
     if b.startswith("err\t0A000\tnot supported yet"):

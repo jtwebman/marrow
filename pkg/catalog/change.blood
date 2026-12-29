@@ -55,6 +55,8 @@ pub struct Change {
     is_checked: bool
     /// The role that it makes, or 0.
     made_role: u32
+    /// What ALTER ROLE .. SET changes, or why it can't.
+    pub habit: Option<Result<NewHabit, expr.Error>>
 }
 
 /// What a statement needs from the rows that a table has already.
@@ -137,6 +139,8 @@ priv enum Task {
     /// Drops some of a table's foreign keys. Whom they refer to must hear of it by `Unrefer`, or go too.
     DropRules { id: u32, schema: str, rules: Vec<u32> }
     Lose { id: u32, schema: str, loss: Loss }
+    /// Leaves roles out of a table's policies.
+    LeavePolicies { id: u32, schema: str, roles: Vec<u32> }
     /// Forgets some of the foreign keys that refer to a table.
     Unrefer { id: u32, schema: str, rules: Vec<u32> }
 }
@@ -155,7 +159,7 @@ pub fn Change.new(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, t: store.Txn) -> Change 
 priv fn blank(stmt: sql.Id<sql.Stmt>) -> Change {
     Change {
         stmt, notices: [], before: .None, view: .None, stale: false, look_again: false, most: 64 << 10, planned: false, tasks: [], reader: Reader.new()
-        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: [], parents: [], fills: [], retyped: [], children: [], answers: [], wants: .None, awaited: [], locked: [], took: [], random: [0; 32], kin: Kin { id: 0, is_super: false, all: [] }, is_checked: false, made_role: 0
+        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: [], parents: [], fills: [], retyped: [], children: [], answers: [], wants: .None, awaited: [], locked: [], took: [], random: [0; 32], kin: Kin { id: 0, is_super: false, all: [] }, is_checked: false, habit: .None, made_role: 0
     }
 }
 
@@ -286,12 +290,16 @@ priv fn Change.plan_as(mut c: Change, s: store.Store, mut w: store.Worker, mut t
         .CreateSchema { name, owner, if_not_exists } => c.plan_schema(s, mut w, mut t, v, ast, name, owner, if_not_exists, x)?
         .CreateRole { word, name, options } => c.plan_create_role(s, mut w, mut t, v, ast, word, ast.text(name).to_owned(), options, x)?
         .AlterRole { who, options } => c.plan_alter_role(s, mut w, mut t, v, ast, who, options, x)?
+        .SetForRole { who, database, .. } => c.plan_role_setting(s, mut w, mut t, v, ast, who, database, x)?
         .RenameRole { name, to } => c.plan_rename_role(s, mut w, mut t, v, ast.text(name).to_owned(), ast.text(to).to_owned(), x)?
         .DropRole { roles, if_exists, .. } => c.plan_drop_role(s, mut w, mut t, v, ast, roles, if_exists, x)?
         .ReassignOwned { roles, to } => c.plan_reassign(s, mut w, mut t, v, ast, roles, to, x)?
         .DropOwned { roles, cascade } => c.plan_drop_owned(s, mut w, mut t, v, ast, roles, cascade, x)?
         .DefaultRights { schemas, roles, grant } => c.plan_default_rights(s, mut w, mut t, v, ast, schemas, roles, ast.grant(grant), x)?
         .Grant { grant } => c.plan_grant(s, mut w, mut t, v, ast, ast.grant(grant), x)?
+        .CreatePolicy { policy } => c.plan_create_policy(s, mut w, mut t, v, ast, ast.policy(policy), x)?
+        .AlterPolicy { policy } => c.plan_alter_policy(s, mut w, mut t, v, ast, ast.policy(policy), x)?
+        .DropPolicy { name, table, if_exists, .. } => c.plan_drop_policy(s, mut w, mut t, v, ast, ast.text(name).to_owned(), table, if_exists, x)?
         .CreateIndex { index } => c.plan_index(s, mut w, mut t, v, ast, ast.index(index), x)?
         .Drop { kind: .Index, names, if_exists, cascade } => c.plan_drop_index(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .CreateSequence { name, if_not_exists, options } => c.plan_create_sequence(s, mut w, mut t, v, ast, name, if_not_exists, options, x)?
@@ -858,7 +866,7 @@ pub fn Table.index_name_row(t: Table, name: str, id: u32) -> Put {
 fn Table.home_row(t: Table, id: u32) -> Put { Put { key: home_key(id), part: .Home, values: [number(t.id)], is_new: true } }
 
 pub fn Table.own_row(t: Table, is_new: bool) -> Put {
-    Put { key: table_key(t.id), part: .Table, values: [number(t.schema_id), text(t.name), number(t.stamp), number(t.tree.id), root_of(t.tree), text(t.options)], is_new }
+    Put { key: table_key(t.id), part: .Table, values: [number(t.schema_id), text(t.name), number(t.stamp), number(t.tree.id), root_of(t.tree), text(t.options), if t.row_security { .Bool(true) } else { .Null }, if t.forces_row_security { .Bool(true) } else { .Null }], is_new }
 }
 
 pub fn Table.column_row(t: Table, i: u64, is_new: bool) -> Put {
@@ -1026,6 +1034,15 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
             if (try table.rename_within(.Table)).is_err() { return .None }
             for names in [true, false] { for x in changes(old.rows(), table.rows(), names) { c.tasks.push(x.clone()) } }
         }
+        .LeavePolicies { id, schema, roles } => {
+            let table = c.load(s, mut w, v, id, schema)? ?? return .None
+            let old = table.clone()
+            let taken: u64 = 0
+            table.stamp = c.next_id(s, mut taken)? ?? return .None
+            c.ids.clear()
+            table.without_roles(roles)
+            for names in [true, false] { for x in changes(old.rows(), table.rows(), names) { c.tasks.push(x.clone()) } }
+        }
         .Undefault { id, schema, columns } => {
             let table = c.load(s, mut w, v, id, schema)? ?? return .None
             let taken: u64 = 0
@@ -1083,6 +1100,8 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
                 if table.columns[i].default is .Some(w) { for q in w.view().sequences { c.tasks.push(.Clear { key: need_key(q, id, i.to_u32()) }) } }
             }
             for need in table.type_need_rows() { c.tasks.push(.Clear { key: need.key.clone() }) }
+            for need in table.policy_need_rows() { c.tasks.push(.Clear { key: need.key.clone() }) }
+            for p in table.policies { c.tasks.push(.Cut { key: policy_key(id, p.id) }) }
             for tree in table.trees() { c.tasks.push(.DropTree { tree }) }
             c.tasks.push(.Cut { key: table_key(id) })
             for i in 0..table.columns.len() { c.tasks.push(.Cut { key: column_key(id, i) }) }

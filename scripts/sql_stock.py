@@ -70,7 +70,8 @@ KINDS = ["", "any", "all", "distinct", "not-distinct", "nullif", "in", "like", "
          "between", "not-between", "between-symmetric", "not-between-symmetric"]
 TAGS = ["ANY", "ALL", "DISTINCT", "NOT_DISTINCT", "NULLIF", "IN", "LIKE", "ILIKE", "SIMILAR",
         "BETWEEN", "NOT_BETWEEN", "BETWEEN_SYM", "NOT_BETWEEN_SYM"]
-DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence", "50": "drop-type"}
+DROPPED = {"42": "drop-table", "20": "drop-index", "37": "drop-schema", "38": "drop-sequence", "50": "drop-type", "28": "drop-policy"}
+ROW_SECURITY = {"54": "enable-row-security", "55": "disable-row-security", "56": "force-row-security", "57": "no-force-row-security"}
 SESSION = ["current_date", "current_time", "current_time", "current_timestamp", "current_timestamp",
            "localtime", "localtime", "localtimestamp", "localtimestamp", "current_role", "current_user",
            "user", "session_user", "current_catalog", "current_schema"]
@@ -679,16 +680,20 @@ def action(c):
         return group("owner", role(c["newowner"]))
     if kind in ("34", "35"):
         return group("set" if kind == "34" else "reset", settings("options", d))
+    if kind in ROW_SECURITY:
+        return group(ROW_SECURITY[kind])
     if kind == "62":
         return group("add-identity", name, constraint(d))
     if kind == "63":
         return group("set-identity", name, *sequence_options(d))
-    raise Unknown("action")
+    raise Unknown("action " + kind)
 
 
 def commented(n):
     if n["objtype"] == "41":
         what = "constraint"
+    elif n["objtype"] == "28":
+        what = "policy"
     else:
         what = "column" if n["objtype"] == "6" else kind_of(n["objtype"])
     name = named(n["object"])
@@ -814,6 +819,8 @@ def statement(n):
         return group("alter-role", role(n["role"]), *[o.replace("(rolemembers", "(leaves") if n["action"] == "-1" else o for o in role_options(n["options"])])
     if kind == "ALTERROLESETSTMT":
         return group("set-for-role", role(n["role"]) if n["role"] else "ALL", ":in " + word(n["database"]) if n["database"] is not None else "", set_or_reset(n["setstmt"]))
+    if kind == "ALTERDATABASESETSTMT":
+        return group("set-for-database", "ALL", ":in " + word(n["dbname"]), set_or_reset(n["setstmt"]))
     if kind == "GRANTSTMT":
         return grant(n)
     if kind == "GRANTROLESTMT":
@@ -838,10 +845,15 @@ def statement(n):
         return group("create-sequence", table(n["sequence"]), flag(n["if_not_exists"], "if-not-exists"), *sequence_options(n["options"]))
     if kind == "ALTERSEQSTMT":
         return group("alter-sequence", table(n["sequence"]), flag(n["missing_ok"], "if-exists"), *sequence_options(n["options"]))
+    if kind in ("CREATEPOLICYSTMT", "ALTERPOLICYSTMT"):
+        new = kind == "CREATEPOLICYSTMT"
+        roles = "(to " + " ".join(map(role, n["roles"])) + ")" if n["roles"] and not (new and [r["roletype"] for r in n["roles"]] == ["4"]) else ""
+        return group("create-policy" if new else "alter-policy", word(n["policy_name"]), table(n["table"]), n["cmd_name"] if new else "",
+                     flag("true" if n["permissive"] == "false" else "", "restrictive") if new else "", roles, optional("using", n["qual"]), optional("check", n["with_check"]))
     if kind == "ALTERTABLESTMT":
         return group("alter-" + kind_of(n["objtype"]), table(n["relation"]), flag(n["missing_ok"], "if-exists"), *[action(c) for c in n["cmds"]])
     if kind == "RENAMESTMT":
-        what = {"6": "column-of-" + KIND.get(n["relationType"], "?"), "41": "constraint"}.get(n["renameType"]) or kind_of(n["renameType"])
+        what = {"6": "column-of-" + KIND.get(n["relationType"], "?"), "41": "constraint", "28": "policy"}.get(n["renameType"]) or kind_of(n["renameType"])
         if what == "schema":
             return group("rename-schema", word(n["subname"]), ":to " + word(n["newname"]))
         return group("rename-" + what, subject(n), flag(n["missing_ok"], "if-exists"),
