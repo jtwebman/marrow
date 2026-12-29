@@ -946,6 +946,14 @@ def goes_by_order(statement, a, b):
     return "23505" in codes or (len(codes) == 2 or both) and codes <= {"23505", "23502", "23514", "22003", "22001", "0A000"} or both and codes == {"21000", "23502"} and without_with(statement).startswith("update")
 
 
+def meets_another_row(statement, a, b, script):
+    """Whether one says that a domain takes no null and the other that a value breaks its check. No value is both, so they
+    speak of two rows, and which one is read first is up to them. A check of nulls could make it one."""
+    met = [re.match(r"err\t(?:23502\tdomain (\S+) does not allow null|23514\tvalue for domain (\S+) violates)", x) for x in (a, b)]
+    return bool(statement.startswith("select") and re.search(r"\bfrom (t|vw)\b", statement) and all(met) and a[:9] != b[:9]
+        and len({m[1] or m[2] for m in met}) == 1 and not re.search(r"\bcheck \([^\n]*\bis (not )?null", script))
+
+
 COMPARED = re.compile(r"\(*([a-z][a-z0-9_ *+-]*?)\)* (=|<>|<=|>=|<|>) (-?\d+)\)*")
 HOLDS = {"=": operator.eq, "<>": operator.ne, "<": operator.lt, ">": operator.gt, "<=": operator.le, ">=": operator.ge}
 
@@ -1508,6 +1516,8 @@ def allowed(statement, a, b, before, script):
         return "a prepared statement about the row type of a table that's gone"
     if "_to_record" in statement and "int2vector" in statement and a.startswith("ok") and b.startswith("err\t42804\tarray is not a valid int2vector"):
         return "an array that's no int2vector is refused though nobody prints it"
+    if meets_another_row(statement, a, b, script):
+        return "goes by the order of rows"
     if statement.startswith("select") and "_recordset(" in statement and " limit " in statement and a.startswith(("err\t22", "err\t23")) and b.startswith("ok"):
         return "a mistake in a row past the limit"
     # Ours reads a whole row before it checks what domains want of it.
