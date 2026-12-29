@@ -292,7 +292,6 @@ A statement that comes again with the same text isn't parsed or planned again.
 | A prepared `json_populate_record(null::people, $1)`, and then a column of `people` gets another name or type, is added or dropped | May go on with the old columns, and if the table is gone, it's `XX000` | `0A000`, `cached plan must not change result type`, as for `SELECT *`, and `42704` |
 | Two collations are in each other's way in a comparison, and no row gets as far as that | Works | `42P22` |
 | `SELECT .. FROM (SELECT .. FOR UPDATE) x WHERE ..`, or a query in `FROM` with an `ORDER BY` or `WITH`: which rows are held | Those that meet the outer `WHERE` too, if there's no `LIMIT` inside | All that the inner query gives |
-| `FOR UPDATE` and the like of a table that an outer join may fill with nulls, if only an `EXISTS` in the `WHERE` drops those rows | Works | `0A000`, as without the `EXISTS` |
 | `FOR KEY SHARE`, read committed: a row's other columns were changed, and that was committed after the statement began | Gives the new row if it had to wait for it, and otherwise the one before | Always the new one |
 | `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` or deleted it | Waits all the same | Fails or skips it |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001` |

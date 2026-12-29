@@ -1180,8 +1180,6 @@ def allowed(statement, a, b, before, script):
         return "a deadlock with one of several that share a row is told at once"
     if any(x.startswith("err\t40P01") and re.search(r"\t@\d\terr\t40P01", y) for x, y in ((a, b), (b, a))):
         return "either of those that wait for each other is told"
-    if "nullable side of an outer join" in b and a.startswith("ok") and re.search(r"\bwhere\b.*\bexists \(", statement):
-        return "an outer join that only an EXISTS makes a plain one"
     if "nullable side of an outer join" in a and b.startswith("ok\tSELECT 0"):
         return "a query that can't give rows isn't looked at any further"
     if key_share_met_a_commit(a, b, before, script):
