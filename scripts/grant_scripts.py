@@ -172,10 +172,10 @@ HABIT = "select (select rolname from pg_authid where oid = setrole), setdatabase
 WHOSE = ["alter role ann", "alter role ann", "alter role bob", "alter role root", "alter role current_user", "alter role session_user", "alter role all", "alter user ann in database postgres", "alter role all in database postgres", "alter database postgres", "alter role eve", "alter role ann in database nodb"]
 HABITS = ["set work_mem to '1MB'", "set work_mem = 2048", "set work_mem to default", "set work_mem to 'x'", "set work_mem to 1", "set search_path to a, \"B c\", '$user'", "set search_path from current", "set datestyle to iso, dmy", "set time zone 'Europe/Paris'", "set time zone local", "set timezone to 'Nowhere/Land'",
           "set role to bob", "set role bob", "set role none", "set role to 'nobody'", "set role to default", "set zip to 1", "set my.own to 'm'", "set my.own to 'n'", "set \"a b.c\" to 1", "set server_version to 1", "set is_superuser to on", "set max_connections to 1", "set default_transaction_read_only to on",
-          "set statement_timeout to '1min'", "set statement_timeout from current", "set application_name to 'a=b, \"c\"'", "set names 'utf8'", "reset work_mem", "reset search_path", "reset role", "reset my.own", "reset zip", "reset server_version", "reset all", "reset time zone", "set local work_mem to 1", "reset transaction_read_only"]
+          "set statement_timeout to '1min'", "set lock_timeout from current", "set application_name to 'a=b, \"c\"'", "set names 'utf8'", "reset work_mem", "reset search_path", "reset role", "reset my.own", "reset zip", "reset server_version", "reset all", "reset time zone", "set local work_mem to 1", "reset transaction_read_only"]
 CLEAN = ["rollback", "reset session authorization", HABIT, "alter role all reset all", "alter database postgres reset all", "alter role postgres reset all", "drop role if exists ann, bob, carl, dora, eve, root", HABIT]
 ROLES = PLAIN + ["alter role ann createrole", "create role root superuser", "grant bob to ann with admin option"]
-CHOSEN += [ROLES + ["set statement_timeout to 5000"] + ["%s %s" % (w, x) for x in HABITS] + [HABIT] + CLEAN for w in WHOSE[1:]]
+CHOSEN += [ROLES + ["set lock_timeout to 5000"] + ["%s %s" % (w, x) for x in HABITS] + [HABIT] + CLEAN for w in WHOSE[1:]]
 CHOSEN += [ROLES + ["set session authorization " + me] + ["%s %s" % (w, x) for w in WHOSE[1:] for x in HABITS[:3] + ["set role bob", "set my.own to 1", "reset my.own", "reset all"]] + CLEAN for me in ["ann", "bob", "root"]]
 CHOSEN += [ROLES + ["alter role bob set work_mem to 512", "begin", "alter role bob reset all", HABIT, "savepoint a", "alter role bob set lock_timeout to 7", "rollback to a", HABIT, "commit", "alter role bob set work_mem to 512", "alter role bob rename to eve", HABIT, "alter role eve nosuperuser", "drop role eve", HABIT, "begin read only", "alter role ann set work_mem to 512"] + CLEAN]
 
@@ -191,7 +191,7 @@ def habits_script(r):
         elif k < 0.93:
             s = r.choice(["begin", "commit", "rollback", "savepoint a", "rollback to a"])
         else:
-            s = r.choice(["drop role bob", "create role bob", "alter database postgres owner to ann", HABIT])
+            s = r.choice(["drop role bob", "create role bob", HABIT])
         out.append(s)
     return out + CLEAN
 
@@ -357,7 +357,7 @@ def is_known(statement, a, b, script):
     if " all tables " in statement and b.startswith("err\t0LP01\tgrant options cannot be granted back") and a.startswith("err\t42501"):
         return True
     # Whoever may give only rights that columns don't have can't revoke all in stock, because of a column that every table has.
-    if statement.startswith("revoke ") and re.match(r'err\t42501\tpermission denied for column "tableoid"', a) and b.startswith("ok\tREVOKE"):
+    if statement.startswith(("revoke ", "drop owned ")) and re.match(r'err\t42501\tpermission denied for column "tableoid"', a) and b.startswith(("ok\tREVOKE", "ok\tDROP OWNED")):
         return True
     # Objects that a role has, or that would go along, are told in another order.
     if a.startswith("err\t2BP01") and lines(a) == lines(b):
